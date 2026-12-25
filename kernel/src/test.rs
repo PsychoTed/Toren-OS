@@ -79,6 +79,8 @@ const CASE_XHCI_DRIVER: u8 = 244;
 const CASE_HIGH_MEMORY: u8 = 243;
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
 const CASE_SPARSE_MEMORY: u8 = 242;
+#[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+const CASE_IOMMU_ATTACK: u8 = 219;
 #[cfg(feature = "selftest")]
 const CASE_XHCI_DRIVER_WRAP: u8 = 241;
 #[cfg(feature = "selftest")]
@@ -166,6 +168,8 @@ pub fn set(value: &str) {
         "high_memory" => CASE_HIGH_MEMORY,
         #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
         "sparse_memory" => CASE_SPARSE_MEMORY,
+        #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+        "iommu_attack" => CASE_IOMMU_ATTACK,
         "boot_map_fail" => CASE_BOOT_MAP,
         "ap_alloc_fail" => CASE_AP_ALLOC,
         "boot" => CASE_BOOT,
@@ -411,6 +415,13 @@ pub fn run() -> ! {
         line(format_args!("sdhci_driver {}", if ok { "pass" } else { "fail" }));
         exit(ok);
     }
+    #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+    if case == CASE_IOMMU_ATTACK {
+        let protected = arch::iommu::attack::run();
+        let word = protected.map_or("fail", |protected| if protected { "pass protected" } else { "pass open" });
+        line(format_args!("iommu_attack {word}"));
+        exit(protected.is_some());
+    }
     #[cfg(feature = "selftest")]
     if case == CASE_SESSION_LAUNCHER {
         let ok = crate::programs::session_launcher::test();
@@ -427,7 +438,11 @@ pub fn run() -> ! {
     // first core and on each of the others (`arch::BOOT_STACKS`). A stack
     // leaked by a failed core start shows here (DOS-023).
     let boot_stacks = crate::mm::stack::count();
-    let stacks_ok = boot_stacks == arch::BOOT_STACKS.0 + arch::BOOT_STACKS.1 * (arch::smp::online_count() - 1);
+    #[cfg(target_arch = "x86_64")]
+    let watcher = usize::from(arch::iommu::watched());
+    #[cfg(not(target_arch = "x86_64"))]
+    let watcher = 0;
+    let stacks_ok = boot_stacks == watcher + arch::BOOT_STACKS.0 + arch::BOOT_STACKS.1 * (arch::smp::online_count() - 1);
     line(format_args!("boot_stacks {} count={}", if stacks_ok { "pass" } else { "fail" }, boot_stacks));
     resources("idle");
     if case == CASE_SELFTEST || case == CASE_BOOT {

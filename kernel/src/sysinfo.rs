@@ -59,7 +59,7 @@ pub const SYSTEM_LOG: u64 = 14;
 pub const HARDWARE_LOG: u64 = 15;
 /// How busy the computer is, in one record that names no program (ABI 0.76).
 pub const TOTALS: u64 = 16;
-/// The IOMMUs and what they can do (ABI 0.79). They are not used yet (ADR-0062).
+/// The IOMMUs and what they can do (ABI 0.79), and what they do (ABI 0.80, ADR-0062).
 pub const IOMMU: u64 = 17;
 
 /// PCI driver states (kind PCI, `driver`).
@@ -605,17 +605,22 @@ fn acpi(out: &mut Out) {
 /// No record if the firmware describes no IOMMU, or not in a way that can be read.
 #[cfg(target_arch = "x86_64")]
 fn iommu(out: &mut Out) {
-    use crate::arch::iommu::{self, Covers, Vendor};
+    use crate::arch::iommu::{self, Covers, State, Vendor};
     // Under a lock while visiting: all the room first. At most 16 units and 32 ranges.
     out.reserve(4096);
-    iommu::with(|iommu| {
+    let mut add = |iommu: &iommu::Iommu, states: &[State], stopped: u64, pages: u64| {
         let vendor = match iommu.vendor {
             Vendor::Intel => 1,
             Vendor::Amd => 2,
         };
         let flags = u32::from(iommu.interrupts) | u32::from(iommu.opt_out) << 1;
-        out.push_reserved(Rec::new(1).u32(vendor).u32(flags));
-        for (unit, registers) in &iommu.units {
+        out.push_reserved(Rec::new(1).u32(vendor).u32(flags).u64(stopped).u64(pages));
+        for (index, (unit, registers)) in iommu.units.iter().enumerate() {
+            let (on, why) = match states.get(index) {
+                Some(State::On) => (1, ""),
+                Some(State::Off(why)) => (0, *why),
+                None => (0, "not started"),
+            };
             let (covers, [bus, device, function]) = match unit.covers {
                 Covers::Rest => (0, [0; 3]),
                 Covers::One(bus, device, function) => (1, [bus, device, function]),
@@ -630,19 +635,21 @@ fn iommu(out: &mut Out) {
                     .u8(device)
                     .u8(function)
                     .u8(u8::from(registers.is_some()))
-                    .u8(0)
+                    .u8(on)
                     .u64(unit.base)
                     .u64(unit.size)
                     .u64(first)
                     .u64(second)
                     .u32(version)
-                    .u32(0),
+                    .u32(0)
+                    .str(why, 48),
             );
         }
         for range in &iommu.ranges {
             out.push_reserved(Rec::new(3).u64(range.base).u64(range.end));
         }
-    });
+    };
+    iommu::with(|iommu| iommu::status(|states, stopped, pages| add(iommu, states, stopped, pages)));
 }
 
 #[cfg(not(target_arch = "x86_64"))]

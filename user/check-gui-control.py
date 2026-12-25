@@ -1851,12 +1851,14 @@ def check_guest(args, idle, monitor, input_failure):
         "-vga", "none", "-device",
         f"VGA,xres={args.screen[0]},yres={args.screen[1]},vgamem_mb=256",
     ] if args.screen else []
+    # Virtual devices go past the IOMMU unless told not to.
+    iommu = ["-device", "intel-iommu", "-global", "virtio-device.iommu_platform=on"] if args.iommu else []
     with subprocess.Popen(
         [
             args.qemu, *(["-bios", args.uefi] if args.uefi else []),
             "-M", "q35,i8042=off" if args.test_boot_usb else "q35", "-cpu", "max", "-m", "512M", "-smp", "2",
             "-nic", "none", "-cdrom", args.iso, "-display", "none",
-            *usb_devices, *settings_disk, *screen, "-serial", "stdio", "-monitor", "none", "-qmp", f"unix:{monitor},server,nowait", "-no-reboot",
+            *usb_devices, *settings_disk, *screen, *iommu, "-serial", "stdio", "-monitor", "none", "-qmp", f"unix:{monitor},server,nowait", "-no-reboot",
         ],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
     ) as qemu, selectors.DefaultSelector() as selector:
@@ -2421,6 +2423,7 @@ if __name__ == "__main__":
     mode.add_argument("--test-boot-fallback", action="store_true")
     parser.add_argument("--test-boot-usb", action="store_true")
     parser.add_argument("--swedish-keymap", action="store_true")
+    parser.add_argument("--iommu", action="store_true", help="with an Intel IOMMU in front of every device")
     parser.add_argument("--screen", type=lambda text: tuple(int(n) for n in text.split("x")),
                         help="with --test-wallpaper: screen size, e.g. 3840x2160")
     parser.add_argument("--uefi", help="boot with this UEFI firmware (e.g. OVMF.fd)")

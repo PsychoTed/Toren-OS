@@ -412,10 +412,8 @@ VRAM pools later, and programs will ask for properties, not for hardware.
 
 ## Not built yet (intentionally)
 
-- **IOMMU:** `security` displays whether the machine has one (ACPI tables DMAR/IVRS), and `hwinfo` what it can do. A
-  driver cannot get the pages of its registers. Drivers already run in
-  user mode (0.5), but the IOMMU is not programmed yet, so DMA-capable drivers are trusted (the Basic tier,
-  [SECURITY\_MODEL.md](SECURITY_MODEL.md)). QEMU: `-device intel-iommu` or `amd-iommu`.
+- **AMD's IOMMU:** it is found and shown, not used, so drivers that do DMA are trusted there (the Basic tier,
+  [SECURITY\_MODEL.md](SECURITY_MODEL.md)). Intel's is used, see "DMA buffers". QEMU: `-device intel-iommu` or `amd-iommu`.
 - **Memory encryption (AMD SME/SEV, Intel TME):** `security` displays whether the CPU supports it. SME requires that
   firmware has enabled it and a C-bit in each page table entry. TME is enabled in firmware and is then
   invisible to the OS.
@@ -512,8 +510,16 @@ search all suitable high-memory orders before using a low-memory block.
 Write-back mappings
 require coherent DMA. PCIe No Snoop must be disabled or overridden by
 platform enforcement before bus mastering is enabled. The xHCI activation
-syscall verifies No Snoop before setting the bus master bit. IOMMU mappings
-are planned.
+syscall verifies No Snoop before setting the bus master bit.
+
+**With an Intel IOMMU** ([ADR-0062](adr/0062-devices-reach-only-their-drivers-memory.md)) a device reaches nothing until its
+driver turns bus mastering on, and then only the buffers that the driver was given. The driver gets addresses from a window
+below 4 GiB, not physical ones, so all buffers must be there before bus mastering. Memory that the firmware reserves for a
+device stays reachable for it, except for USB controllers, which the kernel takes over. When the driver ends, the
+device is detached and the unit must confirm it. Then the pages are free, also if the device could not be reset. If it
+does not confirm, they are kept as orphaned. The tables take 28 KiB for one disk driver; 12 KiB of them for the unit itself
+(`ram_iommu_kib` in `tests/budget.txt`).
+
 The xHCI retirement path
 already removes userspace MMIO, verifies controller halt, and disables
 bus mastering before releasing an assignment (see ROADMAP). For PCIe
@@ -569,10 +575,8 @@ device domain.
   (HCRST completes, CNR clears and the controller stays halted with bus
   mastering off) is a valid device-specific alternative to FLR. The reset
   and reclamation path runs on the retirement worker for xHCI functions
-  with verified PCIe drain status and direct physical DMA backing. Toren
-  does not program IOMMU translation yet. The presence of DMAR or IVRS
-  does not block this path. Any future translated backing requires
-  verified unmap and completed invalidation before reuse.
+  with verified PCIe drain status. Behind an IOMMU that is on, the unit must also
+  confirm that the device is detached; that alone is enough to free the pages.
   Lack of FLR alone does not quarantine a function. The first retirement
   that retains exposed pages quarantines the function before another driver
   can obtain an assignment, so automatic restarts cannot accumulate

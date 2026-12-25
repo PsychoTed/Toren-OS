@@ -1258,6 +1258,30 @@ fn arm_bus_master(
     Ok(())
 }
 
+/// Turn off address translation in the device (ATS), which would let it name physical addresses. For
+/// a caller that holds the alias of the function.
+fn ats_off(config: u64) -> bool {
+    const ENABLE: u16 = 1 << 15;
+    let mut at = 0x100;
+    // Without extended capabilities the first one reads as 0, or as all ones.
+    for _ in 0..(PAGE_SIZE as usize - 0x100) / 8 {
+        let header = read_ecam(config, at as u64);
+        if header == u32::MAX {
+            return true;
+        }
+        if header as u16 == 0x000f {
+            let control = probe_config_halfword(at + 6, None);
+            return control & ENABLE == 0 || probe_config_halfword(at + 6, Some(control & !ENABLE)) & ENABLE == 0;
+        }
+        at = (header >> 20) as usize & !3;
+        if at < 0x100 {
+            return true;
+        }
+    }
+    // The list goes in a circle.
+    false
+}
+
 fn prepare_coherent_dma(config: u64) -> Result<(), ClaimError> {
     let Some(offset) = pcie_device_control(|reg| read_ecam(config, reg as u64))
         .map_err(|_| ClaimError::Handoff)?
@@ -1795,7 +1819,23 @@ fn reset_virtio(device: Option<&Device>, function: &Function, access: AliasAcces
             function.segment, function.bus, function.device, function.function, error
         );
         ClaimError::Handoff
-    })
+    })?;
+    if device.is_none() {
+        return Ok(());
+    }
+    // Before the driver gets addresses: does an IOMMU stand between this device and memory?
+    // A device that does not say so gets physical ones, and stays blocked if there is one after all.
+    let common = register.start - super::pci_virtio::DEVICE_STATUS;
+    let uses_iommu = common >= page && common.is_multiple_of(4) && with_pci_alias(page, access, || {
+        let common = core::ptr::without_provenance_mut::<u32>((PROBE_VA + (common - page)) as usize);
+        // SAFETY: the two registers lie before `device_status` in the same structure and page.
+        unsafe {
+            common.write_volatile(super::pci_virtio::SECOND_HALF);
+            super::pci_virtio::uses_iommu(common.add(1).read_volatile())
+        }
+    })?;
+    super::dma_passes(function.address(), !uses_iommu);
+    Ok(())
 }
 
 pub fn init(trace: bool) {
@@ -2179,6 +2219,10 @@ impl Device {
             if reg.is_none() && !function.logged_no_pcie {
                 function.logged_no_pcie = true;
                 log_no_pcie = Some(address);
+            }
+            // From here on the device reaches its buffers, if an IOMMU stands before it.
+            if !ats_off(self.config) || !super::dma_attach(address) {
+                return Err(CapError::Denied);
             }
             let result = arm_bus_master(
                 probe_command(None),
@@ -3234,11 +3278,11 @@ fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
                             let done = if reset.is_ok() { "ok" } else { "failed, its DMA memory is kept" };
                             hardware_step(function.address(), format_args!("reset {done}"));
                             match reset {
-                                Ok(reset) => {
+                                Ok(reset) if super::dma_detach(function.address()) != Detach::Failed => {
                                     super::pci_dma::reclaim(reset);
                                     None
                                 }
-                                Err(()) => Some(Quarantine::DmaRetained),
+                                _ => Some(Quarantine::DmaRetained),
                             }
                         } else {
                             quarantine
@@ -3275,6 +3319,18 @@ fn drain_status(config: u64) -> Result<Option<(usize, bool)>, DrainError> {
     }
 }
 
+/// What an IOMMU says about a device that is taken from its driver.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+pub(crate) enum Detach {
+    /// None stands before it: only a reset stops it.
+    Unprotected,
+    /// The device reaches none of its buffers any more, and nothing is on its way to them.
+    Confirmed,
+    /// No confirmation. The buffers may still be written to.
+    Failed,
+}
+
 /// Proof for this retirement only, while its supervisor root is still live.
 pub(super) struct VerifiedDirectDmaReset(super::pci_dma::Address);
 
@@ -3287,9 +3343,6 @@ impl VerifiedDirectDmaReset {
 fn reset_device_dma(
     class: DriverClass, function: &Function, status_reg: Option<usize>,
 ) -> Result<VerifiedDirectDmaReset, ()> {
-    // The DMA backing registry only owns direct physical allocations.
-    // Toren does not install DMA translations. Firmware table presence
-    // does not imply that these allocations have Toren-managed mappings.
     let alias = AliasAccess::Wait(RETIRE_ALIAS_TIMEOUT_NS);
     verify_dma_reset(
         status_reg,
@@ -3363,6 +3416,14 @@ fn finish_retire(table: &Table, root: u32, function: &Function, mut quarantine: 
         Some(Quarantine::Retirement) => RetentionReason::Quiescence,
         _ => RetentionReason::Reset,
     };
+    // An IOMMU that confirms that the device reaches nothing is enough to free the pages, also
+    // when the device itself did not stop. The device stays in quarantine then.
+    if super::dma_detach(address) == Detach::Confirmed
+        && super::pci_dma::reclaim_detached(address)
+        && quarantine.is_none()
+    {
+        quarantine = Some(Quarantine::DmaRetained);
+    }
     // Allow no restart after a retirement leaves backing pinned. This
     // bounds retention to one assignment per function, including failures
     // after a verified drain.
@@ -3694,7 +3755,8 @@ fn test_driver_dma_mapping(function: Function, module: &'static crate::limine::M
         if driver.space().copy_from_user(VA, &mut bytes).is_ok()
             && bytes[..8] == SENTINEL.to_le_bytes()
             && let Some((phys, flags)) = driver.space().translate(VA)
-            && bytes[8..] == phys.to_le_bytes()
+            // Behind an IOMMU the driver must not learn where its memory lies.
+            && (bytes[8..] == phys.to_le_bytes()) != super::dma_translates(address)
         {
             break Some((phys, flags));
         }
@@ -3932,9 +3994,61 @@ pub fn snapshot(visit: &mut dyn FnMut(&FunctionInfo)) -> (usize, bool) {
     (functions.len(), complete)
 }
 
+/// Where every function is, for the IOMMU. `None` without memory.
+#[cfg(target_arch = "x86_64")]
+pub(super) fn places() -> Option<Vec<super::iommu::Place>> {
+    use super::iommu::{Bridge, Kind, Place};
+    let functions = FUNCTIONS.lock();
+    let mut places = Vec::new();
+    places.try_reserve_exact(functions.len()).ok()?;
+    places.extend(functions.iter().map(|function| {
+        let mut read = |register| read_ecam(function.config, register as u64);
+        let header = (read(0x0c) >> 16) as u8;
+        let bridge = (header & 0x7f == 1).then(|| {
+            // PCI Express capability: the kind of port is in bits 7:4 of its flags.
+            let port = conventional_capability(&mut read, header, 0x10).ok().flatten().map(|at| read(at) >> 20 & 0xf);
+            let numbers = read(0x18);
+            Bridge {
+                kind: match port {
+                    Some(7) => Kind::ToPci,
+                    Some(8) | None => Kind::Pci,
+                    Some(_) => Kind::Express,
+                },
+                first: (numbers >> 8) as u8,
+                last: (numbers >> 16) as u8,
+            }
+        });
+        Place { address: function.address(), class: function.class, bridge }
+    }));
+    Some(places)
+}
+
+/// Take a device back from its driver: it has gone on trying to reach memory that is not its own.
+#[cfg(target_arch = "x86_64")]
+pub(super) fn retire_trespasser(address: super::pci_dma::Address) {
+    retire(|function| function.address() == address);
+}
+
 /// How many functions [`snapshot`] visits.
 pub fn function_count() -> usize {
     FUNCTIONS.lock().len()
+}
+
+#[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+pub(super) fn test_find(id: (u16, u16)) -> Option<super::pci_dma::Address> {
+    FUNCTIONS.lock().iter().find(|function| (function.vendor, function.product) == id).map(Function::address)
+}
+
+/// Turn a device that no driver takes on or off, and get the address of its registers.
+#[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+pub(super) fn test_bus_master(address: super::pci_dma::Address, on: bool) -> Option<u64> {
+    const MEMORY: u16 = 1 << 1;
+    let config = FUNCTIONS.lock().iter().find(|function| function.address() == address)?.config;
+    with_pci_alias(config, AliasAccess::START, || {
+        let command = probe_command(None) & !COMMAND_MASTER | MEMORY;
+        probe_command(Some(if on { command | COMMAND_MASTER } else { command }));
+    }).ok()?;
+    Some(u64::from(read_ecam(config, 0x10) & !0xf))
 }
 
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
@@ -5036,6 +5150,11 @@ fn test_legacy_reset_failure(function: Function) -> bool {
         cancel_assignment(&device, root);
         return false;
     };
+    // Behind an IOMMU the device is cut off, so the page is free although the reset failed.
+    let cut_off = super::dma_translates(address);
+    if cut_off && (super::dma_address(address, phys, PAGE_SIZE).is_none() || !super::dma_attach(address)) {
+        return false;
+    }
     RESET_FAIL_FIXTURE.store(function.config, Ordering::Release);
     cancel_assignment(&device, root);
     drop(device);
@@ -5052,8 +5171,9 @@ fn test_legacy_reset_failure(function: Function) -> bool {
     let reset_attempted = RESET_FAIL_FIXTURE.swap(0, Ordering::AcqRel) == 0;
     let pinned = page_state(phys) == PageState::Allocated && orphan_pages() == before + 1
         && charge.load(Ordering::Acquire) == 0;
-    crate::println!("TEST: pci_legacy_reset_failure attempted={reset_attempted} quarantined={quarantined} pinned={pinned}");
-    reset_attempted && quarantined && pinned
+    let freed = orphan_pages() == before && charge.load(Ordering::Acquire) == 0;
+    crate::println!("TEST: pci_legacy_reset_failure attempted={reset_attempted} quarantined={quarantined} pinned={pinned} freed={freed}");
+    reset_attempted && quarantined && if cut_off { freed } else { pinned }
 }
 
 #[cfg(feature = "selftest")]

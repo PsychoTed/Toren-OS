@@ -110,6 +110,8 @@ extern "C" fn kmain2() -> ! {
     let single_cpu = has("nosmp");
     let skip_ps2 = has("nops2");
     let skip_pci = has("pci=off");
+    #[cfg(target_arch = "x86_64")]
+    let iommu_off = has("iommu=off");
     let usb_probe = has("usb-keyboard-probe");
     let usb_input = !usb_probe && !skip_pci && !has("nousb");
     // Every flag is read here: the command line lies in bootloader memory,
@@ -177,6 +179,8 @@ extern "C" fn kmain2() -> ! {
     } else {
         mark("PCI begin");
         arch::pci::init(trace);
+        #[cfg(target_arch = "x86_64")]
+        arch::iommu::start(iommu_off);
         mark("PCI done");
     }
     boot_stage(BootStage::Ready);

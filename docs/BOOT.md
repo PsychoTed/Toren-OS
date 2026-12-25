@@ -188,13 +188,12 @@ That is intentional: that version had a security flaw.
 
 ## DMA protection during boot
 
-On x86, Toren currently discovers IOMMU information through ACPI DMAR/IVRS
-tables. Discovery alone gives no DMA isolation. Before a userspace driver
-or guest can control a DMA-capable device, the planned kernel path must
-establish and enforce the device's DMA domain. A device without enforceable
-isolation cannot be handed to an untrusted driver or guest. Enable translation
-as early as possible with DMA denied until a domain is configured. If no
-IOMMU is available, warn and block external hot-plug PCIe ports such as
+Toren finds the IOMMUs through ACPI DMAR/IVRS tables. Intel's are turned on after the
+PCI scan, before the first driver, with all devices blocked; a driver's device then reaches that driver's
+buffers ([ADR-0062](adr/0062-devices-reach-only-their-drivers-memory.md)). Limine turns off what the firmware had on, so until
+then a device can reach memory. AMD's are not used yet. A device without enforceable
+isolation cannot be handed to an untrusted driver or guest. If no
+IOMMU is available, the plan is to warn and block external hot-plug PCIe ports such as
 Thunderbolt. The planned
 mapping and revocation sequence is described in [MEMORY.md](MEMORY.md), and the
 whole design in [ADR-0062](adr/0062-devices-reach-only-their-drivers-memory.md)
@@ -302,6 +301,7 @@ record the last line, then try the relevant bypass independently.
   ([ADR-0046](adr/0046-logs-for-crashes-the-system-and-the-hardware.md)).
 - `pci=off` skips enumeration and BAR inventory. Devices are unavailable
   through the PCI driver interface in this mode.
+- `iommu=off` leaves the IOMMUs off, for a computer whose firmware describes them wrongly. `security` and `hwinfo` show it.
 - `nosmp` leaves secondary CPUs parked and keeps Limine memory they may
   still use. The BSP still uses its local APIC and timer.
 

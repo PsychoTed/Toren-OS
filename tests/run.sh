@@ -17,7 +17,9 @@
 # TEST_JOBS (QEMU instances in parallel), TEST_FILTER (only run cases whose
 # name contains the text), TEST_GROUP (all, general, or timer), TEST_SHARD
 # (`i/n`: part i of n of the selected cases, for parallel CI jobs), TEST_LIST=1
-# (print the selected cases' names and stop, needs no build).
+# (print the selected cases' names and stop, needs no build), TEST_IOMMU=1 (every
+# case gets an Intel IOMMU, except those that check a computer without one and those
+# on QEMU's older machine type, which cannot have one).
 
 set -u
 cd "$(dirname "$0")/.."
@@ -97,6 +99,7 @@ pci-mcfg-in-ram          bios max     1 boot            release
 pci-device               uefi max     2 pci_device      selftest
 pci-device-dmar          uefi max     2 pci_device      selftest
 pci-device-legacy        uefi max     2 pci_device_legacy selftest
+pci-device-legacy-iommu-intel uefi max 2 pci_device_legacy selftest
 xhci-driver              uefi max     2 xhci_driver     selftest
 xhci-driver-wrap         uefi max     2 xhci_driver_wrap selftest
 xhci-driver-empty        uefi max     2 xhci_driver     selftest
@@ -104,6 +107,9 @@ virtio-blk-driver        uefi max     2 virtio_blk_driver selftest
 ahci-driver              uefi max     2 ahci_driver     selftest
 nvme-driver              uefi max     2 nvme_driver     selftest
 sdhci-driver             uefi max     2 sdhci_driver    selftest
+attack-iommu-intel       uefi max     2 iommu_attack    selftest
+attack-iommu-intel-off   uefi max     2 iommu_attack_off selftest
+attack-no-iommu          uefi max     2 iommu_attack    selftest
 session-launcher         bios max     2 session_launcher selftest
 selftest-bios-epyc-rsb   bios EPYC,+ibpb 1 amd_rsb_fill  selftest
 selftest-bios-intel      bios Skylake-Client 4 selftest  selftest
@@ -182,6 +188,7 @@ tfs-disk-ahci-blank      uefi max     2 tfs_disk        cases
 tfs-disk-gpt             uefi max     2 tfs_disk        cases
 tfs-disk-gpt-backup      bios max     2 tfs_disk        cases
 tfs-disk-iommu-intel     uefi max     2 tfs_disk        cases
+tfs-disk-iommu-intel-past uefi max    2 tfs_disk        cases
 tfs-disk-iommu-amd       uefi max     2 tfs_disk        cases
 foreign-fs               bios max     2 foreign_fs      cases
 foreign-fs-mbr           bios max     2 foreign_fs_mbr  cases
@@ -254,6 +261,7 @@ make_iso() {
     case "$value" in
         boot_diag_pci) cmdline="test=boot boottrace" ;;
         boot_diag_pci_off) cmdline="test=boot boottrace pci=off" ;;
+        iommu_attack_off) cmdline="test=iommu_attack iommu=off" ;;
         boot_diag_nosmp) cmdline="test=boot boottrace nosmp" ;;
         boot_diag_no_i8042) cmdline="test=boot boottrace" ;;
         boot_diag_nops2) cmdline="test=boot boottrace nops2" ;;
@@ -597,7 +605,7 @@ run_case_once() {
         # kernel must refuse it without touching it, and say so.
         printf '\0\0\0\0\0\0\0\0\0\0\0\x10\0\0\0\0\0\0\0\xff\0\0\0\0' > "$OUT/$name.mcfg" || return 1
         devices=(-acpitable "sig=MCFG,rev=1,oem_id=TOREN,oem_table_id=TEST,data=$OUT/$name.mcfg")
-    elif [[ "$name" = pci-device-legacy ]]; then
+    elif [[ "$name" = pci-device-legacy* ]]; then
         devices=(-device pcie-root-port,id=pci-test-port
             -device pcie-pci-bridge,bus=pci-test-port,id=legacy-pci
             -device nec-usb-xhci,bus=legacy-pci,msi=on)
@@ -683,6 +691,8 @@ run_case_once() {
             -drive "if=none,id=nvme-unused,format=raw,file=$unused"
             -device nvme-ns,bus=nvme-ctrl,nsid=2,drive=nvme-unused)
     fi
+    # QEMU's teaching device, which copies to any address that it is told.
+    [[ "$name" = attack-* ]] && devices=(-device edu,dma_mask=0xffffffff)
     if [[ "$name" = sdhci-driver ]]; then
         # A memory card of 4 MiB, which counts in bytes (tests/aarch64.sh has a large one).
         local scratch="$OUT/$name-disk.raw"
@@ -854,7 +864,12 @@ run_case_once() {
         machine+=,memory-backend=matrix-ram
         devices+=(-object "memory-backend-ram,id=matrix-ram,size=$memory,reserve=off")
     fi
-    [[ "$name" = pci-device-dmar || "$name" = tfs-disk-iommu-intel ]] && devices+=(-device intel-iommu)
+    if [[ "$name" = pci-device-dmar || "$name" = *-iommu-intel* ||
+        ( -n "${TEST_IOMMU:-}" && "$name" != @(*-iommu-amd|*-no-iommu|tfs-disk-ahci|pci-no-mcfg|pci-mcfg-in-ram) ) ]]; then
+        devices+=(-device intel-iommu)
+        # Virtual devices go past the IOMMU unless told not to: `-past` checks that Toren sees it.
+        [[ "$name" = *-past ]] || devices+=(-global virtio-device.iommu_platform=on)
+    fi
     [[ "$name" = tfs-disk-iommu-amd ]] && devices+=(-device amd-iommu)
     [ "$VIRTUAL_GUEST" = 1 ] && accelerator=(-accel "$VIRTUAL_GUEST_ACCEL")
     # Timer cases (DOS-057): guest time from the instruction count, not the
@@ -1079,6 +1094,16 @@ sys.exit(0 if ok else 1)
             verdict="FAIL (AHCI writes, interrupts, or the foreign disk)"
         fi
     fi
+    if [[ "$name" = attack-* && "$verdict" = OK ]]; then
+        # The same attack does its harm without an IOMMU: so the test would see it.
+        local held=open
+        [ "$name" = attack-iommu-intel ] && held=protected
+        if ! grep -aqE "^TEST: iommu_attack pass $held" "$OUT/$name.log" ||
+            { [ "$held" = protected ] &&
+                ! grep -aqE '^IOMMU: stopped 0000:[0-9a-f]{2}:[0-9a-f]{2}\.0 from writing to 0x[0-9a-f]+000 \(reason ' "$OUT/$name.log"; }; then
+            verdict="FAIL (the device was not held: expected $held)"
+        fi
+    fi
     if [[ "$name" = sdhci-driver && "$verdict" = OK ]]; then
         # The writes reached the image, and retirement stopped the card's clock.
         if ! grep -aqF 'sdhci: write, read back and flush OK' "$OUT/$name.log" ||
@@ -1260,19 +1285,19 @@ sys.exit(0 if ok else 1)
             verdict="FAIL (hwinfo report lines missing)"
         fi
     fi
-    # An IOMMU that is found and not used (ADR-0062): `hwinfo` shows it and what its registers say,
-    # and the disk works as without one.
+    # `hwinfo` shows the IOMMU and what its registers say, and the disk works as without one
+    # (ADR-0062). Intel's is on, AMD's is not used yet.
     if [[ "$name" = tfs-disk-iommu-* && "$verdict" = OK ]]; then
         local table=DMAR maker='Intel VT-d'
-        local unit='fed90000 for listed devices, version 1\.0, cap [1-9a-f][0-9a-f]{8,15} ecap [1-9a-f][0-9a-f]*'
+        local on=1 unit='fed90000 for listed devices on, version 1\.0, cap [1-9a-f][0-9a-f]{8,15} ecap [1-9a-f][0-9a-f]*'
         if [[ "$name" = tfs-disk-iommu-amd ]]; then
-            table=IVRS maker=AMD-Vi
-            unit='fed80000 for listed devices, features [1-9a-f][0-9a-f]*'
+            table=IVRS maker=AMD-Vi on=0
+            unit='fed80000 for listed devices .*off: AMD not used yet.*, features [1-9a-f][0-9a-f]*'
         fi
         if ! grep -aqE '^TEST: tfs_disk phase=write pass' "$OUT/$name.log" ||
             ! grep -aqE '^Security  Basic: ' "$OUT/$name.log" ||
             ! grep -aqE "^ACPI      [1-9][0-9]* tables, IOMMU table: $table[[:space:]]*\$" "$OUT/$name.log" ||
-            ! grep -aqE "^IOMMU     $maker, 1 unit\(s\), 0 reserved range\(s\), not used yet[[:space:]]*\$" "$OUT/$name.log" ||
+            ! grep -aqE "^IOMMU     $maker, $on of 1 unit\(s\) on, 0 reserved range\(s\), [0-9]+ KiB tables[[:space:]]*\$" "$OUT/$name.log" ||
             ! grep -aqE "^  $unit[[:space:]]*\$" "$OUT/$name.log" ||
             grep -aqF 'Skipped: IOMMU' "$OUT/$name.log"; then
             verdict="FAIL (the IOMMU is not described as it is)"
@@ -2084,6 +2109,7 @@ bss_kib=$(m bss_kib)
 ram_kib=$(m ram_used_kib)
 ram_kernel_kib=$(m ram_kernel_kib)
 page_tables_kib=$(m page_tables_kib)
+ram_iommu_kib=$(m ram_iommu_kib)
 heap_kib=$(m heap_kib)
 ram_per_cpu_kib=$(m ram_per_cpu_kib)
 per_thread_bytes=$(m ram_per_thread_b)
@@ -2127,6 +2153,7 @@ check_budget bss_kib "$bss_kib" KiB
 check_budget ram_used_kib "$ram_kib" KiB
 check_budget ram_kernel_kib "$ram_kernel_kib" KiB
 check_budget page_tables_kib "$page_tables_kib" KiB
+check_budget ram_iommu_kib "$ram_iommu_kib" KiB
 check_budget heap_kib "$heap_kib" KiB
 check_budget ram_per_cpu_kib "$ram_per_cpu_kib" KiB
 check_budget ram_per_thread_b "$per_thread_bytes" B

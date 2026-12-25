@@ -29,22 +29,38 @@ pub enum Covers {
     Listed,
 }
 
+/// A device that the table names by the way to it: its number is only known once every bridge on
+/// the way has said which bus is behind it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Scope {
+    /// A bridge, with everything behind it.
+    pub bridge: bool,
+    pub bus: u8,
+    /// Device and function of each bridge on the way, and last of the device.
+    pub path: Vec<(u8, u8)>,
+}
+
 /// One IOMMU.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Unit {
     pub segment: u16,
     /// Physical address of its registers, and how many bytes they take.
     pub base: u64,
     pub size: u64,
     pub covers: Covers,
+    /// Intel only.
+    pub devices: Vec<Scope>,
 }
 
 /// Memory that the firmware wants a device to keep reaching (Intel RMRR, AMD IVMD).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Range {
     pub base: u64,
     /// The first address after it.
     pub end: u64,
+    /// The devices, Intel only.
+    pub segment: u16,
+    pub devices: Vec<Scope>,
 }
 
 #[derive(Debug)]
@@ -132,7 +148,7 @@ impl Tables {
     }
 
     /// `end` is `None` if it does not fit in 64 bits.
-    fn range(&mut self, base: u64, end: Option<u64>) -> Result<(), Error> {
+    fn range(&mut self, base: u64, end: Option<u64>, segment: u16, devices: Vec<Scope>) -> Result<(), Error> {
         self.ranges_seen += 1;
         if let Some(end) = end
             && base < end
@@ -141,7 +157,7 @@ impl Tables {
             && self.ranges.len() < MAX_RANGES
         {
             self.ranges.try_reserve(1).map_err(|_| Error::Memory)?;
-            self.ranges.push(Range { base, end });
+            self.ranges.push(Range { base, end, segment, devices });
         }
         Ok(())
     }
@@ -151,15 +167,17 @@ impl Tables {
             // DRHD: a unit.
             0 => {
                 let base = u64_at(entry, 8).ok_or(Error::Entry)?;
-                let covers = if entry[4] & 1 != 0 { Covers::Rest } else { listed(&entry[16..])? };
+                let (only, devices) = listed(&entry[16..])?;
+                let covers = if entry[4] & 1 != 0 { Covers::Rest } else { only };
                 let size = PAGE << (entry[5] & 0xf);
-                self.unit(Unit { segment: u16_at(entry, 6).ok_or(Error::Entry)?, base, size, covers })
+                self.unit(Unit { segment: u16_at(entry, 6).ok_or(Error::Entry)?, base, size, covers, devices })
             }
             // RMRR: the limit is the last address in the range.
             1 => {
                 let base = u64_at(entry, 8).ok_or(Error::Entry)?;
                 let limit = u64_at(entry, 16).ok_or(Error::Entry)?;
-                self.range(base, limit.checked_add(1))
+                let (_, devices) = listed(entry.get(24..).ok_or(Error::Entry)?)?;
+                self.range(base, limit.checked_add(1), u16_at(entry, 6).ok_or(Error::Entry)?, devices)
             }
             // The rest is about address translation in devices, NUMA and ACPI names. The
             // specification says to skip types that are not known.
@@ -178,7 +196,7 @@ impl Tables {
                     return Ok(());
                 }
                 // 16 KiB of registers. Those after them are performance counters.
-                self.unit(Unit { segment, base, size: 4 * PAGE, covers: Covers::Listed })
+                self.unit(Unit { segment, base, size: 4 * PAGE, covers: Covers::Listed, devices: Vec::new() })
             }
             // IVMD. Neither readable nor writable, or an exclusion range: nothing to keep open.
             0x20..=0x22 => {
@@ -188,16 +206,16 @@ impl Tables {
                     return Ok(());
                 }
                 let end = base.checked_add(length).and_then(|end| end.checked_next_multiple_of(PAGE));
-                self.range(base, end)
+                self.range(base, end, 0, Vec::new())
             }
             _ => Ok(()),
         }
     }
 }
 
-/// The devices of an Intel unit that does not cover the rest.
-fn listed(mut scopes: &[u8]) -> Result<Covers, Error> {
-    let mut only = None;
+/// The devices that an entry of Intel's lists, and the same in short.
+fn listed(mut scopes: &[u8]) -> Result<(Covers, Vec<Scope>), Error> {
+    let mut devices = Vec::new();
     let mut count = 0;
     while !scopes.is_empty() {
         let length = usize::from(*scopes.get(1).ok_or(Error::Entry)?);
@@ -208,13 +226,21 @@ fn listed(mut scopes: &[u8]) -> Result<Covers, Error> {
         let scope = scopes.get(..length).ok_or(Error::Entry)?;
         scopes = &scopes[length..];
         count += 1;
-        // An endpoint that sits directly on the bus it names.
-        only = (scope[0] == 1 && length == 8).then_some((scope[5], scope[6], scope[7]));
+        // The other kinds are interrupt controllers, timers and devices that are not on PCI.
+        if matches!(scope[0], 1 | 2) {
+            let mut path = Vec::new();
+            path.try_reserve_exact((length - 6) / 2).map_err(|_| Error::Memory)?;
+            path.extend(scope[6..].as_chunks().0.iter().map(|&[device, function]| (device, function)));
+            devices.try_reserve(1).map_err(|_| Error::Memory)?;
+            devices.push(Scope { bridge: scope[0] == 2, bus: scope[5], path });
+        }
     }
-    Ok(match only {
-        Some((bus, device, function)) if count == 1 => Covers::One(bus, device, function),
+    let covers = match &devices[..] {
+        // An endpoint that sits directly on the bus it names.
+        [Scope { bridge: false, bus, path }] if count == 1 && path.len() == 1 => Covers::One(*bus, path[0].0, path[0].1),
         _ => Covers::Listed,
-    })
+    };
+    Ok((covers, devices))
 }
 
 #[cfg(test)]
@@ -281,10 +307,12 @@ mod tests {
     #[test]
     fn qemu() {
         let intel = parse(Vendor::Intel, QEMU_DMAR).unwrap();
-        assert_eq!(intel.units, [Unit { segment: 0, base: 0xfed9_0000, size: PAGE, covers: Covers::Listed }]);
+        assert!(matches!(intel.units[..], [Unit { segment: 0, base: 0xfed9_0000, size: PAGE, covers: Covers::Listed, .. }]));
+        // The machine's own devices, and nothing by a way over a bridge.
+        assert!(!intel.units[0].devices.is_empty() && intel.units[0].devices.iter().all(|scope| scope.path.len() == 1));
         assert!(!intel.opt_out && intel.ranges.is_empty());
         let amd = parse(Vendor::Amd, QEMU_IVRS).unwrap();
-        assert_eq!(amd.units, [Unit { segment: 0, base: 0xfed8_0000, size: 4 * PAGE, covers: Covers::Listed }]);
+        assert_eq!(amd.units, [Unit { segment: 0, base: 0xfed8_0000, size: 4 * PAGE, covers: Covers::Listed, devices: vec![] }]);
         assert_eq!(amd.units_seen, 1);
     }
 
@@ -300,7 +328,7 @@ mod tests {
         assert!(found.interrupts);
         assert_eq!(found.units[0].covers, Covers::One(0, 2, 0));
         assert_eq!(found.units[1].covers, Covers::Rest);
-        assert_eq!(found.ranges, [Range { base: 0x7a00_0000, end: 0x7a02_0000 }]);
+        assert_eq!(found.ranges, [Range { base: 0x7a00_0000, end: 0x7a02_0000, segment: 0, devices: vec![Scope { bridge: false, bus: 0, path: vec![(0x14, 0)] }] }]);
     }
 
     #[test]
@@ -311,6 +339,9 @@ mod tests {
         assert_eq!(covers(&[2, 8, 0, 0, 0, 0, 1, 0]), Covers::Listed);
         assert_eq!(covers(&[2, 8, 0, 0, 0, 0, 1, 0, 1, 8, 0, 0, 0, 0, 2, 0]), Covers::Listed);
         assert_eq!(covers(&[]), Covers::Listed);
+        // Behind a bridge, next to an interrupt controller that is not a device.
+        let found = parse(Vendor::Intel, &table(0, &[&drhd(0, PAGE, &[3, 8, 0, 0, 2, 0xf0, 31, 0, 2, 10, 0, 0, 0, 0, 1, 0, 3, 1])])).unwrap();
+        assert_eq!(found.units[0].devices, [Scope { bridge: true, bus: 0, path: vec![(1, 0), (3, 1)] }]);
     }
 
     #[test]
@@ -336,7 +367,7 @@ mod tests {
             // Exclusion range, no access, and past the end of memory.
             &ivmd(0b1111, 0x1000, 0x1000), &ivmd(0, 0x1000, 0x1000), &ivmd(0b111, u64::MAX - 0xfff, 0x1000),
         ])).unwrap();
-        assert_eq!(found.ranges, [Range { base: 0x1000, end: 0x3000 }]);
+        assert_eq!(found.ranges, [Range { base: 0x1000, end: 0x3000, segment: 0, devices: vec![] }]);
         assert_eq!(found.ranges_seen, 2);
     }
 
