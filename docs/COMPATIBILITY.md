@@ -313,6 +313,11 @@ locks, the numbers of the programs, their parents and groups, the signals betwee
 each `linux` command ([ADR-0051](adr/0051-a-service-for-what-linux-programs-share.md)). It gives back what a process had,
 however that ends. The programs of one command see each other; others do not exist for them.
 
+The service can mark a process as confined, for good and for all that it starts
+([ADR-0063](adr/0063-confining-chromiums-processes.md), step 1; `linux/src/shared/confined.rs`). It then answers that process
+only about what it holds already: open files, for reading or writing as whoever sent them had them open, pipes and its own children. Finding files, named sockets,
+the window server and all other programs are refused. No Linux call uses the mark yet.
+
 What only one process has stays there, so a program without children needs no messages for its files. A thread that waits looks
 again when the service says that something changed. One that computes hears of a signal from another program after 20 ms at the latest.
 

@@ -2,7 +2,7 @@
 
 use super::group::Group;
 use super::memory::tests::{Bytes, ROOM};
-use super::wire::{Call, Wire};
+use super::wire::{Call, FileAccess, Wire};
 use super::{BadRequest, Channel, FromProgram, HasOpenFiles, Member, WindowFile, is_system};
 use crate::files::{Hold, Object, Open};
 use crate::ram::{OpenFiles, Tree};
@@ -638,6 +638,15 @@ fn event() -> impl Strategy<Value = FileEvent<'static>> {
     ]
 }
 
+fn access() -> impl Strategy<Value = FileAccess> {
+    let file = prop_oneof![Just(1), Just(2), Just(1 << 63)];
+    (file, any::<bool>(), any::<bool>()).prop_map(|(file, read, write)| FileAccess {
+        file,
+        read,
+        write,
+    })
+}
+
 const NAMES: &[&[u8]] = &[b"7", b"stat", b"fd", b"proc"];
 
 fn call() -> impl Strategy<Value = Call<'static>> {
@@ -773,6 +782,7 @@ fn call() -> impl Strategy<Value = Call<'static>> {
             .prop_map(|(folder, name)| Call::Lookup { folder, name }),
         system.prop_map(|file| Call::SetSize { file, size: 0 }),
         Just(Call::WakeMe),
+        prop::collection::vec(access(), 0..3).prop_map(|files| Call::Confine { files }),
         hold().prop_map(Call::Hold),
         hold().prop_map(Call::Release),
         hold().prop_map(Call::Release),
@@ -801,6 +811,25 @@ proptest! {
         prop_assert_eq!(group.files().held(), 0);
         prop_assert!(group.files().opens.is_empty() && group.pipes_are_empty());
         prop_assert!(group.memories_are_empty());
+    }
+
+    /// A confined process that holds nothing asks for everything, by every number. It changes and learns nothing of
+    /// what the others have.
+    #[test]
+    fn any_calls_of_a_confined_process(calls in prop::collection::vec(prop_oneof![call(), file_call()], 0..100)) {
+        let mut scene = Scene::new();
+        let (near, process) = (scene.near.clone(), scene.process);
+        for call in calls {
+            let mut group = near.0.borrow_mut();
+            // Its own files in memory get numbers after the browser's.
+            let _ = group.call(process, &request(scene.pid, &call));
+            if group.map_memory(process, scene.memory, 0, 1, false).is_ok() {
+                return Err(TestCaseError::fail("it got the browser's memory"));
+            }
+        }
+        scene.check();
+        near.0.borrow_mut().process_ended(process);
+        scene.check();
     }
 
     #[test]
@@ -1023,4 +1052,413 @@ fn programs_as_files() {
     Files::release(&mut parent, file);
     parent.flush();
     assert_eq!(near.0.borrow().holds(0), 0);
+}
+
+/// All calls about files, on those of [`Scene`] too.
+fn file_call() -> impl Strategy<Value = Call<'static>> {
+    let node = prop_oneof![1..4u64, (1 << 63)..(1u64 << 63) + 3];
+    (node.clone(), node, 0..21u8, 0..4u64).prop_map(|(file, other, which, open)| {
+        let (folder, name, data) = (other, &b"a"[..], &b"hostile"[..]);
+        match which {
+            0 => Call::Lookup { folder, name },
+            1 => Call::Metadata { node: file },
+            2 => Call::List { folder },
+            3 => Call::ReadFile {
+                file,
+                offset: 0,
+                len: 9,
+            },
+            4 => Call::WriteFile {
+                file,
+                offset: 0,
+                data,
+            },
+            5 => Call::SetSize { file, size: 0 },
+            6 => Call::ReadLink { link: file },
+            7 => Call::Create {
+                folder,
+                name: b"new",
+                kind: Kind::File,
+                permissions: 0,
+            },
+            8 => Call::CreateLink {
+                folder,
+                name: b"new",
+                target: b"a",
+            },
+            9 => Call::AddName {
+                file,
+                folder,
+                name: b"new",
+            },
+            10 => Call::Remove { folder, name },
+            11 => Call::Rename {
+                folder,
+                name,
+                to: 1,
+                new: b"new",
+            },
+            12 => Call::SetPermissions {
+                node: file,
+                permissions: 0,
+            },
+            13 => Call::SetModified {
+                node: file,
+                time: 9,
+            },
+            14 => Call::Append { file, data },
+            15 => Call::AddSeals {
+                file,
+                seals: raw::F_SEAL_WRITE,
+            },
+            16 => Call::ReadNext { open, file, len: 9 },
+            17 => Call::WriteNext { open, file, data },
+            18 => Call::Hold(Hold::Node(file)),
+            19 => Call::Open {
+                flags: 0,
+                file: None,
+            },
+            _ => Call::Send {
+                target: Target::Process(PID),
+                info: TERMINATE,
+            },
+        }
+    })
+}
+
+const TERMINATE: Info = Info {
+    signal: raw::SIGTERM,
+    code: 0,
+    detail: Detail::None,
+};
+
+/// A browser with a file, a file in memory, a listening socket and a pipe, and a confined process that holds none
+/// of them.
+struct Scene {
+    near: Near,
+    browser: Member<Near>,
+    file: Node,
+    memory: Node,
+    listener: Listener,
+    pipe: Pipe,
+    pid: u32,
+    process: u32,
+}
+
+impl Scene {
+    const SECRET: &[u8] = b"cookies";
+
+    fn new() -> Scene {
+        let near = group();
+        let mut browser = Member::new(near.clone(), PID);
+        let root = browser.root();
+        let file = Files::create(&mut browser, root, b"a", Kind::File, 0o644).unwrap();
+        let memory = browser.create_memory(0o600, 0, 0).unwrap();
+        for file in [file, memory] {
+            assert_eq!(browser.write_file(file, 0, Scene::SECRET), Ok(7));
+        }
+        let listener = browser
+            .bind(Address::Name(b"bus".to_vec()), Flow::Bytes)
+            .unwrap();
+        browser.listen(listener, 5, Peer::default());
+        let pipe = Pipes::create(&mut browser, Flow::Bytes).unwrap();
+        let (pid, process) = browser.fork(Vec::new()).unwrap();
+        browser.flush();
+        let confine = Call::Confine { files: Vec::new() };
+        let mut group = near.0.borrow_mut();
+        group.call(process, &request(pid, &confine)).unwrap();
+        drop(group);
+        Scene {
+            near,
+            browser,
+            file,
+            memory,
+            listener,
+            pipe,
+            pid,
+            process,
+        }
+    }
+
+    /// The browser has all it had, and got no signal but those about its child.
+    fn check(&mut self) {
+        let browser = &mut self.browser;
+        let root = browser.root();
+        let entries = browser.list(root).unwrap();
+        let names: Vec<&[u8]> = entries.iter().map(|entry| &*entry.name).collect();
+        assert_eq!(names, [&b"a"[..], b"proc"]);
+        for file in [self.file, self.memory] {
+            let mut buf = [0; 9];
+            let n = browser.read_file(file, 0, &mut buf);
+            assert_eq!((n, &buf[..7]), (Ok(7), Scene::SECRET));
+        }
+        assert_eq!(browser.metadata(self.file).unwrap().permissions, 0o644);
+        assert_eq!(browser.seals(self.memory), Ok(0));
+        assert_eq!(browser.accept(self.listener).map(|_| ()), None);
+        assert_eq!(browser.state(self.pipe).bytes, 0);
+        while let Some(info) = browser.next_signal() {
+            assert_eq!(info.signal, raw::SIGCHLD);
+        }
+    }
+
+    /// `None`: the process is ended for this.
+    fn ask(&self, process: u32, pid: u32, call: &Call<'_>) -> Option<Vec<u8>> {
+        let answer = self.near.0.borrow_mut().call(process, &request(pid, call));
+        // Without what is at the end of every answer.
+        answer
+            .ok()
+            .map(|answer| answer[..answer.len() - 2].to_vec())
+    }
+
+    /// The error that the confined process gets.
+    fn refused(&self, call: &Call<'_>) -> bool {
+        let mut denied = Vec::new();
+        Err::<(), _>(HostError::Denied).put(&mut denied);
+        self.ask(self.process, self.pid, call) == Some(denied)
+    }
+
+    fn send(&mut self, file: Node, flags: u32) -> Passed {
+        Files::hold(&mut self.browser, file);
+        let shared = self.browser.open(0, None);
+        Passed(Open {
+            object: Object::File(file),
+            flags,
+            shared,
+            listing: None,
+        })
+    }
+}
+
+#[test]
+fn what_a_confined_process_is_refused() {
+    let mut scene = Scene::new();
+    let (file, memory) = (scene.file, scene.memory);
+    let address = Address::Name(b"bus".to_vec());
+    let from = Peer::default();
+    let flow = Flow::Bytes;
+    let refused = [
+        Call::Lookup {
+            folder: 1,
+            name: b"a",
+        },
+        Call::Lookup {
+            folder: 1,
+            name: b"proc",
+        },
+        Call::List { folder: 1 },
+        Call::Metadata { node: file },
+        Call::ReadFile {
+            file,
+            offset: 0,
+            len: 9,
+        },
+        Call::ReadFile {
+            file: memory,
+            offset: 0,
+            len: 9,
+        },
+        Call::WriteFile {
+            file,
+            offset: 0,
+            data: b"x",
+        },
+        Call::Create {
+            folder: 1,
+            name: b"b",
+            kind: Kind::File,
+            permissions: 0,
+        },
+        Call::Remove {
+            folder: 1,
+            name: b"a",
+        },
+        Call::Sync,
+        Call::Connect {
+            address: address.clone(),
+            flow,
+            from: from.clone(),
+        },
+        Call::Connect {
+            address: Address::WindowServer,
+            flow,
+            from,
+        },
+        Call::Bind {
+            address: Address::Name(b"new".to_vec()),
+            flow,
+        },
+        Call::CreatePair,
+        Call::CreateWatcher,
+        Call::Group { pid: PID },
+        Call::SetGroup {
+            pid: scene.pid,
+            group: PID,
+        },
+        Call::Send {
+            target: Target::Process(PID),
+            info: TERMINATE,
+        },
+        Call::Send {
+            target: Target::Group(PID),
+            info: TERMINATE,
+        },
+        Call::Send {
+            target: Target::Others,
+            info: TERMINATE,
+        },
+    ];
+    for call in &refused {
+        assert!(scene.refused(call), "{call:?}");
+    }
+    // What nobody asks for who does not have it ends the process.
+    let ended = [
+        Call::Hold(Hold::Node(file)),
+        Call::Hold(Hold::Node(memory)),
+        Call::ReadPipe {
+            pipe: scene.pipe,
+            len: 9,
+        },
+        Call::Accept {
+            listener: scene.listener,
+        },
+        Call::Listener {
+            listener: scene.listener,
+        },
+        Call::AreReady {
+            sources: vec![Source::ListenerChanged(scene.listener, 0)],
+        },
+        Call::Confine {
+            files: vec![FileAccess {
+                file,
+                read: true,
+                write: true,
+            }],
+        },
+    ];
+    for call in &ended {
+        let answer = scene.ask(scene.process, scene.pid, call);
+        assert_eq!(answer, None, "{call:?}");
+    }
+    // It learns nothing about others, but goes on.
+    let nobody = scene.ask(scene.process, scene.pid, &Call::Known { pid: PID });
+    assert_eq!(nobody, Some(vec![0]));
+    let itself = scene.ask(scene.process, scene.pid, &Call::Known { pid: scene.pid });
+    assert_ne!(itself, Some(vec![0]));
+    let myself = Target::Process(scene.pid);
+    let send = Call::Send {
+        target: myself,
+        info: TERMINATE,
+    };
+    assert_eq!(scene.ask(scene.process, scene.pid, &send), Some(vec![1]));
+    scene.check();
+}
+
+/// What others send it can be used as they had it open, by it and by what it starts.
+#[test]
+fn files_sent_to_a_confined_process() {
+    let mut scene = Scene::new();
+    // The way from the browser to it.
+    let pipe = Pipes::create(&mut scene.browser, Flow::Bytes).unwrap();
+    for end in [End::Read, End::Write] {
+        Pipes::hold(&mut scene.browser, pipe, end);
+    }
+    let ends = vec![Hold::End(pipe, End::Read), Hold::End(pipe, End::Write)];
+    let (pid, process) = scene.browser.fork(ends).unwrap();
+    (scene.pid, scene.process) = (pid, process);
+    let nothing = Call::Confine { files: Vec::new() };
+    assert_eq!(scene.ask(process, pid, &nothing), Some(vec![]));
+
+    let (file, memory) = (scene.file, scene.memory);
+    let send = |scene: &mut Scene, file| {
+        let mut sent = vec![scene.send(file, raw::O_RDONLY)];
+        let shared = sent[0].0.shared;
+        let written = scene.browser.write(pipe, b"x", &mut sent);
+        assert_eq!(written, Ok(Some(1)));
+        scene.browser.flush();
+        let receive = Call::ReadPipe { pipe, len: 9 };
+        assert!(scene.ask(process, pid, &receive).is_some());
+        shared
+    };
+
+    let read = |file| Call::ReadFile {
+        file,
+        offset: 0,
+        len: 9,
+    };
+    let write = |file| Call::WriteFile {
+        file,
+        offset: 0,
+        data: b"hostile",
+    };
+    let mut cookies = vec![1];
+    Scene::SECRET.put(&mut cookies);
+    for file in [file, memory] {
+        let shared = send(&mut scene, file);
+        assert_eq!(scene.ask(process, pid, &read(file)), Some(cookies.clone()));
+        assert!(scene.refused(&write(file)));
+        assert!(scene.refused(&Call::SetSize { file, size: 0 }));
+        // It cannot tell others that it may do more.
+        let more = Passed(Open {
+            object: Object::File(file),
+            flags: raw::O_RDWR,
+            shared,
+            listing: None,
+        });
+        assert!(scene.refused(&Call::WritePipe {
+            pipe,
+            data: b"x",
+            passed: vec![more]
+        }));
+        // Nor get more by being confined again.
+        let again = FileAccess {
+            file,
+            read: true,
+            write: true,
+        };
+        let again = Call::Confine { files: vec![again] };
+        assert_eq!(scene.ask(process, pid, &again), Some(vec![]));
+        assert!(scene.refused(&write(file)));
+        assert_eq!(scene.ask(process, pid, &read(file)), Some(cookies.clone()));
+    }
+    let map = |process, writable| {
+        let mut group = scene.near.0.borrow_mut();
+        let mapped = group.map_memory(process, memory, 0, 1, writable);
+        mapped.map(|_| ())
+    };
+    assert_eq!(map(process, false), Ok(()));
+    assert_eq!(map(process, true), Err(HostError::Denied));
+
+    // A copy that gets one of them has the same right to it, and none to the other.
+    let hold = Hold::Node(memory);
+    assert_eq!(scene.ask(process, pid, &Call::Hold(hold)), Some(vec![]));
+    let fork = |scene: &Scene, holds| {
+        let answer = scene.ask(process, pid, &Call::Fork { holds }).unwrap();
+        let answer = Result::<(u32, u32), HostError>::take(&mut &answer[..]);
+        answer.unwrap().unwrap()
+    };
+    // The only hold goes with the child, and comes back.
+    let (child, _) = fork(&scene, vec![hold, hold]);
+    assert!(scene.refused(&read(memory)));
+    let undo = Call::UndoFork { child };
+    assert_eq!(scene.ask(process, pid, &undo), Some(vec![]));
+    assert_eq!(
+        scene.ask(process, pid, &read(memory)),
+        Some(cookies.clone())
+    );
+    assert!(scene.refused(&write(memory)));
+
+    let (child, copy) = fork(&scene, vec![hold]);
+    assert!(scene.near.0.borrow().has_made(process, copy));
+    assert!(!scene.near.0.borrow().has_made(0, copy));
+    (scene.pid, scene.process) = (child, copy);
+    assert_eq!(scene.ask(copy, child, &read(memory)), Some(cookies));
+    assert!(scene.refused(&write(memory)));
+    assert!(scene.refused(&read(file)));
+    // The parent may signal its child, and not the other way round.
+    let send = |pid| Call::Send {
+        target: Target::Process(pid),
+        info: TERMINATE,
+    };
+    assert_eq!(scene.ask(process, pid, &send(child)), Some(vec![1]));
+    assert!(scene.refused(&send(pid)));
 }
