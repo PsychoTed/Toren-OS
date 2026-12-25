@@ -8,7 +8,7 @@
 //! Panics inside the crates that are known and reported upstream are listed
 //! in [`KNOWN_UPSTREAM_PANICS`] and tolerated; any other panic fails.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io::Read as _;
 use std::panic;
 use std::sync::{Once, OnceLock};
@@ -47,25 +47,26 @@ impl DiskWrite for ImageDisk {
 /// `crate-version/src/file.rs:line` of panics in the parsers that damaged
 /// volumes reach, found by this test, with the upstream report. Remove an
 /// entry when the crate is upgraded to a version that fixes it.
-const KNOWN_UPSTREAM_PANICS: [&str; 3] = [
+const KNOWN_UPSTREAM_PANICS: [&str; 1] = [
     // A file whose size is larger than its extents map: `file_blocks.next().unwrap()`.
     "ext4-view-1.0.0/src/file.rs:132",
-    // An index entry whose key length exceeds the entry: slice out of range.
-    "ntfs-0.4.0/src/index_entry.rs:205",
-    // A failed read (device error or exhausted budget) inside a binrw-derived
-    // structure arrives as a non-I/O binrw error: `unreachable!`.
-    "ntfs-0.4.0/src/error.rs:236",
 ];
 
 thread_local! {
     static PANIC_AT: RefCell<Option<String>> = const { RefCell::new(None) };
+    static RECORDING: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Remember where a panic happened instead of printing it.
+/// Remember where a panic in [`no_new_panic`] happened instead of printing it. Others are
+/// printed as usual: the tests report their failing case that way.
 fn record_panics() {
     static HOOK: Once = Once::new();
     HOOK.call_once(|| {
-        panic::set_hook(Box::new(|info| {
+        let usual = panic::take_hook();
+        panic::set_hook(Box::new(move |info| {
+            if !RECORDING.get() {
+                return usual(info);
+            }
             let at = info
                 .location()
                 .map(|l| format!("{}:{}", l.file(), l.line()))
@@ -80,7 +81,10 @@ fn record_panics() {
 fn no_new_panic(f: impl FnOnce()) -> Result<(), String> {
     record_panics();
     PANIC_AT.with(|cell| *cell.borrow_mut() = None);
-    if panic::catch_unwind(panic::AssertUnwindSafe(f)).is_ok() {
+    RECORDING.set(true);
+    let returned = panic::catch_unwind(panic::AssertUnwindSafe(f)).is_ok();
+    RECORDING.set(false);
+    if returned {
         return Ok(());
     }
     let at = PANIC_AT
@@ -342,6 +346,64 @@ fn exfat_sets_with_wrong_numbers_never_panic_or_hang() {
             if let Ok(mut volume) = WritableVolume::open(ImageDisk(data)) {
                 change_all(&mut volume, &tree);
                 let _ = volume.close();
+            }
+        });
+        prop_assert!(outcome.is_ok(), "panic at {}", outcome.unwrap_err());
+        Ok(())
+    });
+    if let Err(failure) = result {
+        panic!("{failure}");
+    }
+}
+
+/// Random bytes rarely make a length wrong by just a little, or put it at the end of its record.
+/// Here every damage is a number in an NTFS file or index record, near the limits (DOS-282).
+#[test]
+fn ntfs_records_with_wrong_numbers_never_panic_or_hang() {
+    let image = &images()[IMAGES.iter().position(|&name| name == "ntfs").unwrap()];
+    // A record starts on a sector; its own size does not matter here.
+    let records: Vec<usize> = (0..image.len())
+        .step_by(512)
+        .filter(|&at| matches!(&image[at..at + 4], b"FILE" | b"INDX"))
+        .collect();
+    assert!(records.len() > 300, "only {} records found", records.len());
+    let number = prop_oneof![
+        0u64..64,
+        (0u64..64).prop_map(|n| u64::MAX - n),
+        (0u64..16).prop_map(|n| 1016 + n),
+        (0u32..64).prop_map(|n| 1 << n),
+        any::<u64>(),
+    ];
+    let strategy = prop::collection::vec(
+        (
+            // A few records are read by every walk: the first ones, up to the root directory.
+            prop_oneof![
+                (0usize..12).prop_map(Ok),
+                any::<prop::sample::Index>().prop_map(Err)
+            ],
+            // Numbers are aligned to their size.
+            (0usize..256, prop::sample::select(vec![1usize, 2, 4, 8])),
+            number,
+        ),
+        1..6,
+    );
+    let mut runner = TestRunner::new(ProptestConfig {
+        cases: cases(),
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    });
+    let result = runner.run(&strategy, |damage| {
+        let mut data = image.clone();
+        for (which, (place, len), value) in &damage {
+            let at = match which {
+                Ok(first) => records[*first],
+                Err(any) => records[any.index(records.len())],
+            } + place * 2 / len * len;
+            data[at..at + len].copy_from_slice(&value.to_le_bytes()[..*len]);
+        }
+        let outcome = no_new_panic(|| {
+            if let Ok(mut volume) = Volume::open(ImageDisk(data)) {
+                walk(&mut volume);
             }
         });
         prop_assert!(outcome.is_ok(), "panic at {}", outcome.unwrap_err());

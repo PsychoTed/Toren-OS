@@ -1333,6 +1333,7 @@ def check_settings(monitor, scenario, screenshots=None):
     def await_theme(name, terminal="terminal"):
         colours = THEMES[name]
         deadline = time.monotonic() + 8
+        mismatch = None
         while time.monotonic() < deadline:
             # Sample one frame so a transition cannot mix two themes.
             width, pixels = read_framebuffer(monitor)
@@ -1346,23 +1347,22 @@ def check_settings(monitor, scenario, screenshots=None):
             cell = terminal_cell(width, pixels)
             if (title == colours["raised"] and title_ink(width, pixels, colours["text"])
                     and cell == {colours[terminal]}):
-                if scenario == "save":  # A fresh disk with default component positions.
-                    for x, y, role in (
-                        (12, 20, "raised"),
-                        (tray_rect(width)[0] - 8 - USAGE_WIDTH + 8, 9, "surface"),
-                        (tray_rect(width)[0] + 8, 9, "surface"),
-                        (clock_rect(width)[0] + 8, 9, "surface"),
-                        (dock_x(width) + 10, height - 31, "raised"),
-                    ):
-                        if pixel(x, y) != colours[role]:
-                            raise ValueError(f"{name} {role} at {x},{y}: {pixel(x, y).hex()}")
+                # Scanout can catch a partial publication (#830): the title in the new colours and
+                # the frame below it in the old. All of it must be right in the same capture.
                 try:
+                    if scenario == "save":  # A fresh disk with default component positions.
+                        for x, y, role in (
+                            (12, 20, "raised"),
+                            (tray_rect(width)[0] - 8 - USAGE_WIDTH + 8, 9, "surface"),
+                            (tray_rect(width)[0] + 8, 9, "surface"),
+                            (clock_rect(width)[0] + 8, 9, "surface"),
+                            (dock_x(width) + 10, height - 31, "raised"),
+                        ):
+                            if pixel(x, y) != colours[role]:
+                                raise ValueError(f"{name} {role} at {x},{y}: {pixel(x, y).hex()}")
                     check_frame(pixel, width, height, name)
-                except ValueError:
-                    # The compositor copies a frame from the top down, so the picture can have the new
-                    # title bar and the old bottom edge. A frame that stays wrong still fails.
-                    if time.monotonic() >= deadline - 0.5:
-                        raise
+                except ValueError as error:
+                    mismatch = error
                     time.sleep(0.1)
                     continue
                 capture(name)
@@ -1370,6 +1370,8 @@ def check_settings(monitor, scenario, screenshots=None):
                     check_pointer(name)
                 return
             time.sleep(0.1)
+        if mismatch:
+            raise mismatch
         raise ValueError(f"desktop and terminal did not show theme {name} ({scenario}): title bar "
                          f"{title.hex()}, terminal {sorted(c.hex() for c in cell)}")
 

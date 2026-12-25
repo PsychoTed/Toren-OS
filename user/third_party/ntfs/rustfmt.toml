@@ -1,0 +1,2 @@
+# Toren: vendored code keeps upstream formatting (THIRD_PARTY_NOTICES.md).
+disable_all_formatting = true
