@@ -87,6 +87,13 @@ fn stopped() -> u64 {
     count
 }
 
+/// How many have been reported, once those of earlier steps are. A unit can have room for only one
+/// report, and drops the next until that one has been read.
+fn settled() -> u64 {
+    crate::sched::sleep_ms(1500);
+    stopped()
+}
+
 /// Did an interrupt come for nobody while `send` ran?
 fn arrives(send: impl FnOnce() -> Option<bool>) -> Option<bool> {
     let before = pci_irq::UNCLAIMED.load(Ordering::Relaxed);
@@ -167,24 +174,23 @@ pub fn run() -> Option<bool> {
     crate::println!("TEST: iommu_attack interrupts are {}", if checked { "checked" } else { "open" });
     fill(source, 0x5a);
     let mut ok = step("copies within its own memory", edu.read(from) && edu.store(to) && holds(target, 0x5a));
+    let mut before = if behind { settled() } else { 0 };
     // Its own memory by the physical address, and memory that it was never given.
     let done = edu.store(victim);
     let protected = holds(victim, 0xc3);
     crate::println!("TEST: iommu_attack the kernel's page is {}", if protected { "unchanged" } else { "OVERWRITTEN" });
     ok &= step("the device was done", done) && (protected || holds(victim, 0x5a));
     if behind {
-        crate::sched::sleep_ms(1500);
-        let before = stopped();
-        ok &= step("the attempt was reported", before != 0);
+        ok &= step("the attempt was reported", settled() > before);
         // A page of the kernel is not to be read either: the device keeps what it had.
         ok &= step("cannot read the kernel's page", edu.read(victim) && edu.store(to) && !holds(target, 0xc3));
         // More buffers would come too late: the device is running.
         ok &= step("no buffers once it runs", active::address(device, victim, PAGE_SIZE).is_none());
         ok &= step("detached", active::detach(device) == Detach::Confirmed);
         fill(target, 0x11);
+        before = settled();
         ok &= step("reaches nothing afterwards", edu.store(to) && edu.store(target) && holds(target, 0x11));
-        crate::sched::sleep_ms(1500);
-        ok &= step("that was reported too", stopped() > before);
+        ok &= step("that was reported too", settled() > before);
     }
     ok &= pci::test_bus_master(device, false).is_some();
     // The pages stay with the test: without an IOMMU nothing proves that the device is done.

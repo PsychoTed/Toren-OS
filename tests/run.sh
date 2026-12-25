@@ -1108,8 +1108,9 @@ sys.exit(0 if ok else 1)
             ! grep -aqF "TEST: iommu_attack interrupts are $interrupts" "$OUT/$name.log" ||
             { [ "$interrupts" = checked ] &&
                 ! grep -aqE '^IOMMU: stopped [0-9a-f:.]+ from sending an interrupt \(reason ' "$OUT/$name.log"; } ||
+            # One write to memory that the device never had, and one to what it had before it was detached.
             { [ "$held" = protected ] &&
-                ! grep -aqE '^IOMMU: stopped 0000:[0-9a-f]{2}:[0-9a-f]{2}\.0 from writing to 0x[0-9a-f]+000 \(reason ' "$OUT/$name.log"; }; then
+                [ "$(grep -acE '^IOMMU: stopped 0000:[0-9a-f]{2}:[0-9a-f]{2}\.0 from writing to 0x[0-9a-f]+000 \(reason ' "$OUT/$name.log")" -lt 2 ]; }; then
             verdict="FAIL (the device was not held: expected $held)"
         fi
     fi
