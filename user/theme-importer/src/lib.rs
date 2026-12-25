@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! One theme import: read the picked file, let the isolated reader parse it,
 //! save the checked values as a new theme. Lists the saved themes, and puts one
-//! or a scale on trial. Never keeps either: only the user does, on the desktop's panel.
+//! or a scale or resolution on trial. Never keeps either: only the user does, on the desktop's panel.
 #![no_std]
 
 use libtoren::{Deadline, Handle, clock_get};
 use theme_reader::{ImportFailed, Rejection};
 use toren_fs::{FileError, FileHandle};
 use toren_settings::{
-    Client, Scale, ThemeOp, ThemeResult,
+    Client, ThemeOp, ThemeResult, Value,
     import::{Installed, Look, Outcome, Trial},
 };
 
@@ -98,9 +98,9 @@ pub fn installed(settings: Client) -> Option<Installed> {
     }
 }
 
-/// Show the desktop at `scale` for `TRIAL_NS`. Returns whether it does.
-pub fn try_scale(scale: Scale, settings: Client) -> bool {
-    deadline().is_some_and(|deadline| settings.try_scale(scale, deadline).is_ok())
+/// Show the desktop at this scale or resolution for `TRIAL_NS`. Returns whether it does.
+pub fn try_display(value: Value, settings: Client) -> bool {
+    deadline().is_some_and(|deadline| settings.try_display(value, deadline).is_ok())
 }
 
 /// Show `look` for `TRIAL_NS`.

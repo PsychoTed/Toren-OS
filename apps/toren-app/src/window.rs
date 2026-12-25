@@ -567,6 +567,9 @@ fn run_window<A: App>(
             CompositorEvent::Page(page) => ui.set_page(page.as_str()),
             _ => return Err(Error::InvalidArgument),
         }
+        if let CompositorEvent::Screen { width, height } = request(ep, ClientEvent::AskScreen)? {
+            ui.set_screen(width, height);
+        }
     }
     // The app's data folder (GUI-115): asked once; again on a new
     // connection if the old one never answered.

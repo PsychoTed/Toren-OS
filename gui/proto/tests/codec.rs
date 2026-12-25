@@ -98,7 +98,7 @@ proptest! {
         width in 1u32..10_000, height in 1u32..10_000,
     ) {
         for event in [
-            ClientEvent::Connect, ClientEvent::NextEvent, ClientEvent::ReadKey, ClientEvent::WaitEvent, ClientEvent::SelectPointer, ClientEvent::SelectActivity, ClientEvent::AskPage, ClientEvent::SelectWake { bits: buffer }, ClientEvent::RegisterBuffer { buffer },
+            ClientEvent::Connect, ClientEvent::NextEvent, ClientEvent::ReadKey, ClientEvent::WaitEvent, ClientEvent::SelectPointer, ClientEvent::SelectActivity, ClientEvent::AskPage, ClientEvent::AskScreen, ClientEvent::SelectWake { bits: buffer }, ClientEvent::RegisterBuffer { buffer },
             ClientEvent::GetOutput { index: x },
             ClientEvent::RequestSize(SizeSpec::DEFAULT),
             ClientEvent::RequestSize(SizeSpec {
@@ -146,7 +146,7 @@ proptest! {
             CompositorEvent::Activity { focused: true, minimized: false },
             CompositorEvent::Activity { focused: false, minimized: false },
             CompositorEvent::Activity { focused: false, minimized: true },
-            CompositorEvent::Page(Page::default()), CompositorEvent::Page(Page::new("localisation").unwrap()),
+            CompositorEvent::Screen { width: 3840, height: 2160 }, CompositorEvent::Page(Page::default()), CompositorEvent::Page(Page::new("localisation").unwrap()),
             CompositorEvent::Page(Page::new("sixteen-letters-").unwrap()),
             CompositorEvent::Rejected(Rejection::NotAllowed),
             CompositorEvent::Pointer { x: -(x as i32), y: y as i32, event: PointerEvent::Motion },

@@ -45,8 +45,10 @@ display = Bildschirm
 scale-hint = Die Größe von Texten, Schaltflächen und Fenstern:
 scale-automatic = Automatisch
 scale-automatic-hint = Automatisch wählt die Größe danach, wie viele Pixel Ihr Bildschirm hat und wie groß er ist.
-scale-trial = Ihre Auswahl ist sofort zu sehen. Bestätigen Sie sie oben am Bildschirm, sonst gilt nach 15 Sekunden die alte.
-scale-failed = Die Größe konnte nicht geändert werden. Versuchen Sie es erneut.
+resolution = Zu zeichnende Bildpunkte:
+resolution-hint = Toren vergrößert das Bild auf den ganzen Bildschirm. Dessen Modus bleibt gleich. Die Hälfte ist am schnellsten.
+display-trial = Ihre Auswahl ist sofort zu sehen. Bestätigen Sie sie oben am Bildschirm, sonst gilt nach 15 Sekunden die alte.
+display-failed = Das ließ sich nicht ändern. Versuchen Sie es noch einmal.
 
 logs = Protokolle
 logs-hint = Die Protokolle zeigen, was System und Programme getan haben. Sie helfen, Fehler zu finden.

@@ -44,8 +44,10 @@ display = Skärm
 scale-hint = Storleken på texter, knappar och fönster:
 scale-automatic = Automatisk
 scale-automatic-hint = Automatisk väljer storlek efter hur många pixlar skärmen har och hur stor den är.
-scale-trial = Valet syns direkt. Svara högst upp på skärmen för att behålla det, annars är den gamla storleken tillbaka efter 15 sekunder.
-scale-failed = Storleken kunde inte ändras. Försök igen.
+resolution = Bildpunkter att rita:
+resolution-hint = Toren förstorar bilden till hela skärmen. Skärmens eget läge ändras inte. Hälften är snabbast.
+display-trial = Ditt val syns direkt. Svara högst upp på skärmen för att behålla det, annars är det gamla tillbaka efter 15 sekunder.
+display-failed = Det gick inte att ändra. Försök igen.
 
 logs = Loggar
 logs-hint = Loggarna berättar vad systemet och programmen har gjort. De hjälper till att hitta varför något gick fel.

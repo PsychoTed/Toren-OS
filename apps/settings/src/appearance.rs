@@ -16,7 +16,7 @@ use toren_settings::import::{Look, Outcome, Trial};
 use toren_settings::logs;
 use toren_settings::reader::Rejection;
 use toren_settings::theme_text::EXTENSION;
-use toren_settings::{Scale, Theme, ThemeId, Values};
+use toren_settings::{Theme, ThemeId, Value, Values};
 
 /// How often the page looks for the answer to a request it sent.
 const POLL: Duration = Duration::from_millis(100);
@@ -51,7 +51,8 @@ pub enum Job {
     List,
     Try(Look),
     Import(PickedFile),
-    Scale(Scale),
+    /// A scale or a resolution.
+    Display(Value),
 }
 
 pub enum Answer {
@@ -60,7 +61,7 @@ pub enum Answer {
     Try(Look, Trial),
     Import(Outcome),
     /// Whether the desktop shows it.
-    Scale(bool),
+    Display(bool),
 }
 
 /// Runs one job at a time without holding up the window.
@@ -189,7 +190,7 @@ where
                 }
             }
             // The page Display has a worker of its own.
-            Answer::Scale(_) => {}
+            Answer::Display(_) => {}
         }
     }
 
@@ -458,6 +459,11 @@ where
     fn page_opened(&self, page: &str) -> Option<Msg> {
         // The name in the Apps menu.
         (page == "localisation" && self.locale.is_some()).then_some(Msg::Open(Section::Locale))
+    }
+
+    fn screen(&self, width: u32, height: u32) -> Option<Msg> {
+        let page = self.display.as_ref();
+        page.map(|_| Msg::Display(crate::display::Msg::Screen(width, height)))
     }
 
     fn view(&self) -> Element<'_, Msg> {

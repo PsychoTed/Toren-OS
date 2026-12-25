@@ -62,6 +62,7 @@ trusted-unlock-failed = Das ging nicht. Nichts ist freigegeben.
 # Theme preview (ADR-0043): the question, with the seconds left after it.
 trusted-trial-question = Dieses Aussehen behalten?
 trusted-trial-scale = Diese Größe behalten?
+trusted-trial-resolution = Diese Auflösung behalten?
 trusted-trial-keep = Behalten (Super+K)
 trusted-trial-back = Zurück
 

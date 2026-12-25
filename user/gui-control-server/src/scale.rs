@@ -12,8 +12,33 @@
 //! drawn stretched meanwhile.
 
 use core::sync::atomic::{AtomicU16, Ordering};
+use toren_settings::Resolution;
 
 static PERCENT: AtomicU16 = AtomicU16::new(100);
+/// `display.resolution` in use, in percent.
+static RESOLUTION: AtomicU16 = AtomicU16::new(100);
+
+/// What a window's size and pixels were chosen for. A change of either gives it another size, or
+/// other pixels at the same size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Setup {
+    pub percent: u16,
+    pub resolution: u16,
+}
+
+impl Setup {
+    pub fn current() -> Self {
+        Self {
+            percent: percent(),
+            resolution: RESOLUTION.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// The desktop is drawn in this much of the screen's resolution.
+pub fn set_resolution(part: Resolution) {
+    RESOLUTION.store(part.of(100) as u16, Ordering::Relaxed);
+}
 
 /// The scale in percent (100 = one physical pixel per logical pixel).
 pub fn percent() -> u16 {
@@ -92,6 +117,19 @@ pub fn usable(percent: u16, width: u32, height: u32) -> u16 {
     steps.find(fits).unwrap_or(100)
 }
 
+/// `part` of a screen of `width` x `height` pixels, or the next step above it that leaves room for a
+/// desktop at 100 %.
+pub fn roomy(part: Resolution, width: u32, height: u32) -> Resolution {
+    let (least_width, least_height) = LEAST;
+    let mut steps = Resolution::STEPS.into_iter().rev();
+    let fits = steps.find_map(|step| {
+        let step = Resolution::percent(step)?;
+        let room = step.of(width) >= least_width && step.of(height) >= least_height;
+        (room && step.of(width) >= part.of(width)).then_some(step)
+    });
+    fits.unwrap_or(Resolution::FULL)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,6 +147,27 @@ mod tests {
             (100, 320, 200, 100),
         ] {
             assert_eq!(usable(percent, width, height), used, "{width}x{height}");
+        }
+    }
+
+    #[test]
+    fn a_resolution_never_leaves_the_desktop_without_room() {
+        for (percent, width, height, used) in [
+            (50, 3840, 2160, 50),
+            (67, 3840, 2160, 67),
+            (50, 1280, 800, 50),
+            (50, 1024, 768, 50),
+            (50, 800, 600, 67),
+            (50, 640, 480, 100),
+            (50, 480, 320, 100),
+            (50, 320, 200, 100),
+        ] {
+            let part = Resolution::percent(percent).unwrap();
+            assert_eq!(
+                Some(roomy(part, width, height)),
+                Resolution::percent(used),
+                "{width}x{height}"
+            );
         }
     }
 

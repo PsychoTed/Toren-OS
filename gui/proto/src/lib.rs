@@ -17,7 +17,7 @@ pub mod toolkit;
 use libtoren::wire::{DecodeError, HEADER_SIZE, Packet, header};
 
 pub const PROTOCOL: u16 = 2;
-pub const VERSION: u16 = 19;
+pub const VERSION: u16 = 20;
 /// The largest message in either direction: a pick request (three words,
 /// a name, a filter label and an extension list).
 pub const MAX_ENCODED: usize = HEADER_SIZE
@@ -217,6 +217,9 @@ pub enum ClientEvent {
     /// Op 49 (protocol 17): which of its pages the user opened the app for.
     /// The answer is [`CompositorEvent::Page`].
     AskPage,
+    /// Op 53 (protocol 20): how many pixels the screen has. The answer is
+    /// [`CompositorEvent::Screen`].
+    AskScreen,
     /// Op 45 (protocol 14): raise `bits` (not zero) in the notification that
     /// comes along whenever this window has an event to read, so the app can
     /// sleep on it together with its own sources instead of polling.
@@ -303,6 +306,12 @@ pub enum CompositorEvent {
     },
     /// Op 50 (protocol 17): the answer to `AskPage`.
     Page(Page),
+    /// Op 54 (protocol 20): the answer to `AskScreen`, the screen's own columns and rows. The
+    /// desktop may be drawn in fewer (`display.resolution`).
+    Screen {
+        width: u32,
+        height: u32,
+    },
     /// Op 33: the size wish was recorded. The size itself arrives in a
     /// `Configure`.
     SizeRequested,
@@ -386,6 +395,7 @@ impl ClientMessage {
             ClientEvent::SelectPointer => encode_words(output, 28, &[generation]),
             ClientEvent::SelectActivity => encode_words(output, 42, &[generation]),
             ClientEvent::AskPage => encode_words(output, 49, &[generation]),
+            ClientEvent::AskScreen => encode_words(output, 53, &[generation]),
             ClientEvent::SelectWake { bits } => {
                 encode_words(output, 45, &[generation, nonzero(bits)?])
             }
@@ -453,7 +463,7 @@ impl ClientMessage {
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
         let packet = decode_packet(bytes)?;
         match packet.op {
-            1 | 14 | 25 | 27 | 28 | 42 | 49 => {
+            1 | 14 | 25 | 27 | 28 | 42 | 49 | 53 => {
                 let [generation] = decode_words(packet.payload)?;
                 let event = match packet.op {
                     1 => ClientEvent::Connect,
@@ -462,6 +472,7 @@ impl ClientMessage {
                     27 => ClientEvent::WaitEvent,
                     42 => ClientEvent::SelectActivity,
                     49 => ClientEvent::AskPage,
+                    53 => ClientEvent::AskScreen,
                     _ => ClientEvent::SelectPointer,
                 };
                 Ok(Self { generation, event })
@@ -723,6 +734,9 @@ impl CompositorMessage {
                 let [low, high] = page.words();
                 encode_words(output, 50, &[g, low, high])
             }
+            CompositorEvent::Screen { width, height } if width != 0 && height != 0 => {
+                encode_words(output, 54, &[g, pair(width, height)])
+            }
             CompositorEvent::SizeRequested => encode_words(output, 33, &[g]),
             CompositorEvent::StateRequested => encode_words(output, 34, &[g]),
             CompositorEvent::PickStarted { serial } => {
@@ -819,6 +833,14 @@ impl CompositorMessage {
             50 => {
                 let [g, low, high] = decode_words(packet.payload)?;
                 (g, CompositorEvent::Page(Page::from_words([low, high])?))
+            }
+            54 => {
+                let [g, size] = decode_words(packet.payload)?;
+                let (width, height) = split(size);
+                if width == 0 || height == 0 {
+                    return Err(DecodeError::Value);
+                }
+                (g, CompositorEvent::Screen { width, height })
             }
             26 => {
                 let [g, code, pressed] = decode_words(packet.payload)?;

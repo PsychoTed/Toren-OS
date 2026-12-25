@@ -2,6 +2,7 @@
 
 use core::cell::Cell;
 
+use super::enlarge::{self, Axis};
 use super::pixels::{BYTES, DAMAGE, MAPPING_START, ROW};
 use super::rect::Rect;
 use super::scale;
@@ -31,8 +32,12 @@ const _: () = assert!(ADDRESS + DISPLAY_ARENA_BYTES <= COMPOSITE);
 const _: () = assert!(COMPOSITE + (256 << 20) <= MAPPING_START);
 
 pub struct Display {
-    /// The framebuffer in physical pixels.
-    output: Output,
+    /// What is drawn, in physical pixels: the screen, or less of it (`display.resolution`).
+    output: Cell<Output>,
+    /// `output` is this much of the screen.
+    resolution: Cell<toren_settings::Resolution>,
+    /// The framebuffer's width and height.
+    screen: (u32, u32),
     /// Panel size in centimetres from EDID (0 = unknown).
     size_cm: (u8, u8),
     pitch: usize,
@@ -109,13 +114,15 @@ impl Display {
         }
         Ok(Self {
             size_cm: (info[19], info[20]),
-            output: Output {
+            output: Cell::new(Output {
                 id: 1,
                 x: 0,
                 y: 0,
                 width: width as u32,
                 height: height as u32,
-            },
+            }),
+            resolution: Cell::new(toren_settings::Resolution::FULL),
+            screen: (width as u32, height as u32),
             pitch,
             bytes_per_pixel,
             channels,
@@ -132,15 +139,58 @@ impl Display {
     /// except the pixel rows of `present_at`, `present` and `present_title`.
     pub fn output(&self) -> Output {
         Output {
-            width: scale::logical(self.output.width),
-            height: scale::logical(self.output.height),
-            ..self.output
+            width: scale::logical(self.drawn().width),
+            height: scale::logical(self.drawn().height),
+            ..self.drawn()
         }
     }
 
-    /// The framebuffer in physical pixels.
+    /// What is drawn, in physical pixels: "physical" everywhere in the compositor.
     pub fn physical_output(&self) -> Output {
-        self.output
+        self.drawn()
+    }
+
+    fn drawn(&self) -> Output {
+        self.output.get()
+    }
+
+    /// The screen's own width and height in pixels.
+    pub fn screen(&self) -> (u32, u32) {
+        self.screen
+    }
+
+    /// The desktop is drawn in fewer pixels than the screen has. Then nothing is drawn on the screen
+    /// directly: only [`Self::publish`] writes there.
+    fn enlarged(&self) -> bool {
+        (self.drawn().width, self.drawn().height) != self.screen
+    }
+
+    /// Whether drawing goes to the staged picture.
+    fn stages(&self) -> bool {
+        self.staging.get() || self.enlarged()
+    }
+
+    /// Draw in this much of the screen's resolution from now on. Returns whether that is a change;
+    /// everything has to be drawn anew then. Only after [`Self::prepare_composition`].
+    pub fn set_resolution(&self, part: toren_settings::Resolution) -> bool {
+        let (width, height) = self.screen;
+        let part = scale::roomy(part, width, height);
+        let old = self.drawn();
+        let new = Output {
+            width: part.of(width),
+            height: part.of(height),
+            ..old
+        };
+        if self.staging_pitch.get() == 0 || new == old {
+            return false;
+        }
+        debug_assert!(self.clip.get().is_none());
+        self.output.set(new);
+        self.resolution.set(part);
+        scale::set_resolution(part);
+        self.staging_pitch
+            .set(new.width as usize * self.bytes_per_pixel);
+        true
     }
 
     /// The physical rectangle being drawn: the clip, or the whole screen.
@@ -148,7 +198,7 @@ impl Display {
     pub fn physical_clip(&self) -> Rect {
         self.clip
             .get()
-            .unwrap_or(Rect(0, 0, self.output.width, self.output.height))
+            .unwrap_or(Rect(0, 0, self.drawn().width, self.drawn().height))
     }
 
     /// Draw one row of tightly packed BGRA at physical (`x`, `y`), clipped.
@@ -157,8 +207,8 @@ impl Display {
         if row.is_empty()
             || !row.len().is_multiple_of(4)
             || x.checked_add((row.len() / 4) as u32)
-                .is_none_or(|right| right > self.output.width)
-            || y >= self.output.height
+                .is_none_or(|right| right > self.drawn().width)
+            || y >= self.drawn().height
         {
             return Err(Error::InvalidArgument);
         }
@@ -188,10 +238,14 @@ impl Display {
             height: logical_height,
             ..
         } = self.output();
-        let left = edge(x, logical_width, self.output.width);
-        let top = edge(y, logical_height, self.output.height);
-        let right = edge(x.saturating_add(width), logical_width, self.output.width);
-        let bottom = edge(y.saturating_add(height), logical_height, self.output.height);
+        let left = edge(x, logical_width, self.drawn().width);
+        let top = edge(y, logical_height, self.drawn().height);
+        let right = edge(x.saturating_add(width), logical_width, self.drawn().width);
+        let bottom = edge(
+            y.saturating_add(height),
+            logical_height,
+            self.drawn().height,
+        );
         Rect(left, top, right - left, bottom - top)
     }
 
@@ -205,7 +259,7 @@ impl Display {
         // Clear any previous window pixels and marker before drawing the
         // trusted controls.
         self.fill_physical(
-            Rect(0, 0, self.output.width, self.output.height),
+            Rect(0, 0, self.drawn().width, self.drawn().height),
             TRUSTED.background,
         );
         Ok(())
@@ -215,11 +269,15 @@ impl Display {
         const MARKER: [u8; 3] = TRUSTED.accent;
         // The marker stays eight physical rows at every scale: the checks
         // that look for it read physical pixels.
-        self.fill_physical(Rect(0, 1, self.output.width, 7), MARKER);
-        self.fill_physical(Rect(1, 0, self.output.width - 1, 1), MARKER);
+        self.fill_physical(Rect(0, 1, self.drawn().width, 7), MARKER);
+        self.fill_physical(Rect(1, 0, self.drawn().width - 1, 1), MARKER);
         // Publish the readiness pixel only after the rest of the trusted
         // screen has reached the framebuffer.
         self.write_pixel(0, 0, &self.encode_rgb(MARKER));
+        if self.enlarged() {
+            // The controls too: nothing of them was on the screen yet.
+            self.publish(Rect(0, 0, self.drawn().width, self.drawn().height));
+        }
         Self::flush();
         Ok(())
     }
@@ -231,16 +289,23 @@ impl Display {
     ) -> Result<(), Error> {
         debug_assert!(self.clip.get().is_none());
         self.clip.set(Some(self.physical(rect)));
+        let clip = self.clip.get();
         let result = draw();
         self.clip.set(None);
+        if self.enlarged()
+            && let Some(rect) = clip
+        {
+            self.publish(rect);
+        }
         Self::flush();
         result
     }
 
     pub fn prepare_composition(&self) -> Result<(), Error> {
-        let pitch = self.output.width as usize * self.bytes_per_pixel;
-        let length =
-            (pitch as u64 * u64::from(self.output.height)).div_ceil(PAGE_BYTES) * PAGE_BYTES;
+        let pitch = self.drawn().width as usize * self.bytes_per_pixel;
+        // And two rows as wide as the screen, for `enlarge`.
+        let length = (self.rows_offset() + self.screen.0 as usize * 8) as u64;
+        let length = length.div_ceil(PAGE_BYTES) * PAGE_BYTES;
         let mut mapped = 0;
         while mapped < length {
             let chunk = MAP_CHUNK.min(length - mapped);
@@ -284,6 +349,23 @@ impl Display {
         self.clip.set(None);
         self.staging.set(false);
         result?;
+        self.publish(Rect(x, y, width, height));
+        Self::flush();
+        Ok(())
+    }
+
+    /// Where in the staging arena the two rows for `enlarge` begin.
+    fn rows_offset(&self) -> usize {
+        let (width, height) = self.screen;
+        (width as usize * self.bytes_per_pixel * height as usize).next_multiple_of(8)
+    }
+
+    /// Copy this finished part of the staged picture to the screen, in physical pixels.
+    fn publish(&self, Rect(x, y, width, height): Rect) {
+        if self.enlarged() {
+            return self.enlarge(Rect(x, y, width, height));
+        }
+        let pitch = self.staging_pitch.get();
         let left = x as usize * self.bytes_per_pixel;
         let bytes = width as usize * self.bytes_per_pixel;
         for row in y as usize..(y + height) as usize {
@@ -331,8 +413,111 @@ impl Display {
                 }
             }
         }
-        Self::flush();
-        Ok(())
+    }
+
+    /// `publish` when the screen has more pixels than the picture.
+    fn enlarge(&self, Rect(x, y, width, height): Rect) {
+        // Only whole bytes can be mixed.
+        let mix = self
+            .channels
+            .iter()
+            .all(|&(shift, bits)| bits == 8 && shift.is_multiple_of(8));
+        let columns = Axis::new(self.resolution.get(), self.screen.0, mix);
+        let rows = Axis::new(self.resolution.get(), self.screen.1, mix);
+        let (left, right) = columns.shown(x, x + width);
+        let (top, bottom) = rows.shown(y, y + height);
+        let long = (right - left) as usize;
+        let own = libtoren::window(COMPOSITE) as usize + self.rows_offset();
+        // SAFETY: `prepare_composition` mapped two rows as wide as the screen here, after the picture,
+        // and only this function uses them.
+        let wide = unsafe {
+            core::slice::from_raw_parts_mut(
+                core::ptr::without_provenance_mut::<u32>(own),
+                2 * self.screen.0 as usize,
+            )
+        };
+        let (even, odd) = wide.split_at_mut(self.screen.0 as usize);
+        let wide = [&mut even[..long], &mut odd[..long]];
+        // The drawn row that each holds.
+        let mut held = [None; 2];
+        for line in top..bottom {
+            let (first, part) = rows.source(line);
+            for row in first..=first + u32::from(part != 0) {
+                let slot = row as usize % 2;
+                if held[slot] != Some(row) {
+                    self.widen(columns, row, left, wide[slot]);
+                    held[slot] = Some(row);
+                }
+            }
+            let slot = first as usize % 2;
+            self.write_screen(left, line, wide[slot], wide[1 - slot], part);
+        }
+    }
+
+    /// One drawn row, enlarged: the screen's pixels from `left` on.
+    fn widen(&self, columns: Axis, row: u32, left: u32, out: &mut [u32]) {
+        let (width, pitch) = (self.drawn().width as usize, self.staging_pitch.get());
+        let from = libtoren::window(COMPOSITE) as usize + row as usize * pitch;
+        if self.bytes_per_pixel == 4 {
+            // SAFETY: the staged picture holds this row, and nothing writes to it meanwhile.
+            let drawn = unsafe {
+                core::slice::from_raw_parts(core::ptr::without_provenance::<u32>(from), width)
+            };
+            return enlarge::row(columns, drawn, left, out);
+        }
+        for (at, pixel) in (left..).zip(out) {
+            let (first, part) = columns.source(at);
+            *pixel = match part {
+                0 => self.staged(first, row),
+                part => {
+                    let next = self.staged(first + 1, row);
+                    enlarge::mix(self.staged(first, row).into(), next.into(), part) as u32
+                }
+            };
+        }
+    }
+
+    /// Write a row on the screen from `left` on: `part` of 256 from `next`, the rest from `first`.
+    fn write_screen(&self, left: u32, line: u32, first: &[u32], next: &[u32], part: u32) {
+        let mixed = |first: u64, next: u64| match part {
+            0 => first,
+            part => enlarge::mix(first, next, part),
+        };
+        let to = libtoren::window(ADDRESS) as usize
+            + line as usize * self.pitch
+            + left as usize * self.bytes_per_pixel;
+        if self.bytes_per_pixel != 4 || !to.is_multiple_of(4) {
+            for (at, (&first, &next)) in first.iter().zip(next).enumerate() {
+                let pixel = (mixed(first.into(), next.into()) as u32).to_le_bytes();
+                for (byte, value) in pixel[..self.bytes_per_pixel].iter().enumerate() {
+                    let to = to + at * self.bytes_per_pixel + byte;
+                    // SAFETY: `Axis::shown` ends at the screen's edge, and so do the rows.
+                    unsafe { core::ptr::without_provenance_mut::<u8>(to).write_volatile(*value) };
+                }
+            }
+            return;
+        }
+        let single = |at: usize| {
+            let pixel = mixed(first[at].into(), next[at].into()) as u32;
+            // SAFETY: as above, and aligned.
+            unsafe { core::ptr::without_provenance_mut::<u32>(to + at * 4).write_volatile(pixel) };
+        };
+        // Two pixels a store once the screen side is aligned.
+        let head = usize::from(!to.is_multiple_of(8)).min(first.len());
+        if head != 0 {
+            single(0);
+        }
+        let pair = |[low, high]: [u32; 2]| u64::from(low) | u64::from(high) << 32;
+        let pairs = first[head..].as_chunks().0.iter();
+        for (at, (&first, &next)) in pairs.zip(next[head..].as_chunks().0).enumerate() {
+            let pixels = mixed(pair(first), pair(next));
+            let to = to + (head + at * 2) * 4;
+            // SAFETY: as above, aligned to eight bytes.
+            unsafe { core::ptr::without_provenance_mut::<u64>(to).write_volatile(pixels) };
+        }
+        if (first.len() - head) % 2 != 0 {
+            single(first.len() - 1);
+        }
     }
 
     fn clipped(&self, rect: Rect) -> Option<Rect> {
@@ -379,7 +564,7 @@ impl Display {
         };
         let pixel = self.encode_rgb(rgb);
         for row in y..y + h {
-            if self.bytes_per_pixel == 4 && self.staging.get() {
+            if self.bytes_per_pixel == 4 && self.stages() {
                 let start = libtoren::window(COMPOSITE) as usize
                     + row as usize * self.staging_pitch.get()
                     + x as usize * 4;
@@ -475,7 +660,7 @@ impl Display {
         edge: [u8; 3],
         core: [u8; 3],
     ) {
-        let Some(clip) = self.clipped(Rect(0, 0, self.output.width, self.output.height)) else {
+        let Some(clip) = self.clipped(Rect(0, 0, self.drawn().width, self.drawn().height)) else {
             return;
         };
         let (edge, core) = (self.encode_rgb(edge), self.encode_rgb(core));
@@ -483,7 +668,7 @@ impl Display {
         shape.paint(tip, clip, scale::percent(), |x, y, outline, inside| {
             let below = if outline == 255 {
                 edge
-            } else if self.staging.get() {
+            } else if self.stages() {
                 self.mix(self.staged(x, y), edge, outline)
             } else if outline >= 128 {
                 edge
@@ -497,7 +682,7 @@ impl Display {
     }
 
     fn staged(&self, x: u32, y: u32) -> u32 {
-        assert!(self.staging.get() && x < self.output.width && y < self.output.height);
+        assert!(self.stages() && x < self.drawn().width && y < self.drawn().height);
         let address = libtoren::window(COMPOSITE) as usize
             + y as usize * self.staging_pitch.get()
             + x as usize * self.bytes_per_pixel;
@@ -516,7 +701,7 @@ impl Display {
 
     fn write_pixel(&self, x: u32, y: u32, pixel: &[u8; 4]) {
         let offset = x as usize * self.bytes_per_pixel;
-        if self.staging.get() {
+        if self.stages() {
             let address = libtoren::window(COMPOSITE) as usize
                 + y as usize * self.staging_pitch.get()
                 + offset;
@@ -607,9 +792,9 @@ impl Display {
         if row == 0
             || !frame.len().is_multiple_of(row)
             || x.checked_add(width)
-                .is_none_or(|right| right > self.output.width)
+                .is_none_or(|right| right > self.drawn().width)
             || y.checked_add((frame.len() / row) as u32)
-                .is_none_or(|bottom| bottom > self.output.height)
+                .is_none_or(|bottom| bottom > self.drawn().height)
         {
             return Err(Error::InvalidArgument);
         }
@@ -638,7 +823,7 @@ impl Display {
         );
         let Some(Rect(left, top, columns, rows)) = self
             .clipped(area)
-            .and_then(|rect| rect.intersect(Rect(0, 0, self.output.width, self.output.height)))
+            .and_then(|rect| rect.intersect(Rect(0, 0, self.drawn().width, self.drawn().height)))
         else {
             return Ok(());
         };
@@ -666,7 +851,7 @@ impl Display {
         let area = self.physical(Rect(x, y, 16, 16));
         let Some(Rect(left, top, width, height)) = self
             .clipped(area)
-            .and_then(|rect| rect.intersect(Rect(0, 0, self.output.width, self.output.height)))
+            .and_then(|rect| rect.intersect(Rect(0, 0, self.drawn().width, self.drawn().height)))
         else {
             return;
         };
@@ -709,7 +894,7 @@ impl Display {
         }
         let Some(Rect(left, top, width, height)) = self
             .clipped(area)
-            .and_then(|rect| rect.intersect(Rect(0, 0, self.output.width, self.output.height)))
+            .and_then(|rect| rect.intersect(Rect(0, 0, self.drawn().width, self.drawn().height)))
         else {
             return;
         };
@@ -828,7 +1013,7 @@ impl Display {
         let direct = self.bytes_per_pixel == 4 && self.channels == [(16, 8), (8, 8), (0, 8)];
         let rows = pixels.chunks_exact(stride).skip(top as usize - y);
         for (row, source) in rows.take(height as usize).enumerate() {
-            if direct && self.staging.get() {
+            if direct && self.stages() {
                 let destination = libtoren::window(COMPOSITE) as usize
                     + (top as usize + row) * self.staging_pitch.get()
                     + left as usize * 4;

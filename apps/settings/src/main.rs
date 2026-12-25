@@ -112,16 +112,17 @@ mod target {
         // page about the logs.
         let importer = start.capability("theme-import");
         let themes = importer.and_then(worker::themes);
-        let scale = move || {
+        let screen = move || {
             let deadline = Deadline::At(clock_get().ok()?.saturating_add(READ_NS));
-            match client?.get(Key::DisplayScale, deadline).ok()? {
-                (Value::Scale(scale), _) => Some(scale),
+            let get = |key| Some(client?.get(key, deadline).ok()?.0);
+            match (get(Key::DisplayScale)?, get(Key::DisplayResolution)?) {
+                (Value::Scale(scale), Value::Resolution(part)) => Some((scale, part)),
                 _ => None,
             }
         };
         let display = importer
             .and_then(worker::display)
-            .map(|worker| Display::new(worker, scale));
+            .map(|worker| Display::new(worker, screen));
         let log_worker = start.capability("logs");
         let logs = log_worker.and_then(worker::logs);
         let time = log_worker

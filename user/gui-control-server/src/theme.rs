@@ -11,11 +11,11 @@
 //! endpoint and signals [`THEME_READY`] when the selected theme changes,
 //! so a change applies live with one repaint.
 
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use libtoren::{Deadline, Endpoint, Error, Handle, Notification, clock_get};
 use toren_settings::{
-    Client, ClientError, HardwareClock, Key, Keymap, Language, MAX_WATCH_NS, Palette, Running,
-    Scale, Status, ThemeCache, Tried, Value,
+    Client, ClientError, HardwareClock, Key, Keymap, Language, MAX_WATCH_NS, Palette, Resolution,
+    Running, Scale, Status, ThemeCache, Tried, Value,
 };
 
 use toren_keymap::Layout;
@@ -75,10 +75,12 @@ static REVISION: AtomicU64 = AtomicU64::new(0);
 static WRITER: AtomicU32 = AtomicU32::new(0);
 /// When what is on trial goes away again (ADR-0043), 0 without a trial.
 static TRIAL: AtomicU64 = AtomicU64::new(0);
-/// It is a scale, not a look.
-static TRIAL_OF_SCALE: AtomicBool = AtomicBool::new(false);
+/// The [`Tried`] it is.
+static TRIED: AtomicU8 = AtomicU8::new(Tried::Look as u8);
 /// The scale from the settings, 0 for automatic.
 static SCALE: AtomicU16 = AtomicU16::new(0);
+/// The resolution from the settings, in percent of the screen's.
+static RESOLUTION: AtomicU16 = AtomicU16::new(100);
 static LANGUAGE_CHANGED: AtomicBool = AtomicBool::new(false);
 
 pub fn style() -> toren_settings::Style {
@@ -172,10 +174,10 @@ pub fn reset() {
 /// The trial that is shown, if any.
 pub fn trial() -> Option<Running> {
     let until = TRIAL.load(Ordering::Acquire);
-    let tried = if TRIAL_OF_SCALE.load(Ordering::Relaxed) {
-        Tried::Scale
-    } else {
-        Tried::Look
+    let tried = match TRIED.load(Ordering::Relaxed) {
+        scale if scale == Tried::Scale as u8 => Tried::Scale,
+        resolution if resolution == Tried::Resolution as u8 => Tried::Resolution,
+        _ => Tried::Look,
     };
     (until != 0).then_some(Running { until, tried })
 }
@@ -225,22 +227,27 @@ extern "C" fn writer_main(arg: u64) -> ! {
     libtoren::thread_exit()
 }
 
-/// Read `display.scale`. Without an answer the last one stays.
-fn load_scale(client: Client, deadline: Deadline) {
+/// Read `display.scale` and `display.resolution`. Without an answer the last one stays.
+fn load_screen(client: Client, deadline: Deadline) {
     if let Ok((Value::Scale(scale), _)) = client.get(Key::DisplayScale, deadline) {
         SCALE.store(scale.fixed().unwrap_or(0), Ordering::Release);
     }
+    if let Ok((Value::Resolution(part), _)) = client.get(Key::DisplayResolution, deadline) {
+        RESOLUTION.store(part.of(100) as u16, Ordering::Release);
+    }
 }
 
-/// The first [`scale`], before the watcher runs.
-pub fn initial_scale(settings: Option<Handle>, display: &crate::display::Display) -> u16 {
+/// Read the scale and the resolution for the first time, before the watcher runs.
+pub fn load_initial_screen(settings: Option<Handle>) {
     if let (Some(handle), Ok(now)) = (settings, clock_get()) {
         let deadline = Deadline::At(now.saturating_add(CALL_NS));
-        load_scale(Client(Endpoint(handle)), deadline);
+        load_screen(Client(Endpoint(handle)), deadline);
     }
-    let percent = scale(display);
-    report_scale(percent, display);
-    percent
+}
+
+/// `display.resolution`: how much of the screen's own resolution to draw in.
+pub fn resolution() -> Resolution {
+    Resolution::percent(RESOLUTION.load(Ordering::Acquire)).unwrap_or(Resolution::FULL)
 }
 
 /// The scale to lay the desktop out at (`display.scale`, ADR-0033 section
@@ -258,7 +265,7 @@ pub fn scale(display: &crate::display::Display) -> u16 {
     percent
 }
 
-/// Say on the serial port which scale is used, and why.
+/// Say on the serial port which scale is used and why, and the resolution unless it is the screen's.
 pub fn report_scale(percent: u16, display: &crate::display::Display) {
     let output = display.physical_output();
     let size_cm = display.size_cm();
@@ -278,6 +285,20 @@ pub fn report_scale(percent: u16, display: &crate::display::Display) {
             size_cm.1,
         ),
     );
+    if let Ok(line) = core::str::from_utf8(&text.0[..text.1]) {
+        let _ = libtoren::debug_write(line);
+    }
+    let (width, height) = display.screen();
+    let mut text = Line([0; 96], 0);
+    if (width, height) != (output.width, output.height) {
+        let _ = core::fmt::write(
+            &mut text,
+            format_args!(
+                "gui-control-server: {}x{} px enlarged to {width}x{height}\n",
+                output.width, output.height,
+            ),
+        );
+    }
     if let Ok(line) = core::str::from_utf8(&text.0[..text.1]) {
         let _ = libtoren::debug_write(line);
     }
@@ -331,10 +352,10 @@ fn load(client: Client) -> Option<u64> {
     if i18n::select(language) {
         LANGUAGE_CHANGED.store(true, Ordering::Release);
     }
-    load_scale(client, deadline);
+    load_screen(client, deadline);
     let trial = client.trial(deadline).ok()?;
-    let of_scale = trial.is_some_and(|trial| trial.tried == Tried::Scale);
-    TRIAL_OF_SCALE.store(of_scale, Ordering::Relaxed);
+    let tried = trial.map_or(Tried::Look, |trial| trial.tried);
+    TRIED.store(tried as u8, Ordering::Relaxed);
     TRIAL.store(trial.map_or(0, |trial| trial.until), Ordering::Release);
     SELECTED.publish(snapshot);
     Some(revision)
@@ -367,7 +388,13 @@ extern "C" fn watch_main(arg: u64) -> ! {
                     let before = SELECTED.generation();
                     let pins = dock_pins();
                     let trial = trial();
-                    let scale = SCALE.load(Ordering::Acquire);
+                    let screen = || {
+                        (
+                            SCALE.load(Ordering::Acquire),
+                            RESOLUTION.load(Ordering::Acquire),
+                        )
+                    };
+                    let shown = screen();
                     let Some(applied) = load(client) else {
                         failures += 1;
                         if failures > 8 {
@@ -385,7 +412,7 @@ extern "C" fn watch_main(arg: u64) -> ! {
                         || language
                         || pins != dock_pins()
                         || trial != self::trial()
-                        || scale != SCALE.load(Ordering::Acquire))
+                        || shown != screen())
                         && completion.signal(THEME_READY).is_err()
                     {
                         break;

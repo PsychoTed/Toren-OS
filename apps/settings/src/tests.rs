@@ -15,7 +15,7 @@ use toren_settings::import::{Look, Outcome, Trial};
 use toren_settings::logs::{self, Trouble};
 use toren_settings::reader::Rejection;
 use toren_settings::{
-    HardwareClock, Key, Scale, Theme, ThemeId, ThemeResult, Value, Values, defaults,
+    HardwareClock, Key, Resolution, Scale, Theme, ThemeId, ThemeResult, Value, Values, defaults,
 };
 use toren_time::Zone;
 
@@ -982,12 +982,12 @@ fn the_language_page_fits_in_every_language() {
 struct DisplayPage {
     ui: Ui<Page<ReadLook, Calls, LogCalls>>,
     calls: Calls,
-    now: Arc<Mutex<Option<Scale>>>,
+    now: Arc<Mutex<Option<(Scale, Resolution)>>>,
     time: std::time::Duration,
 }
 
 impl DisplayPage {
-    fn new(language: &'static str, now: Option<Scale>) -> Self {
+    fn new(language: &'static str, now: Option<(Scale, Resolution)>) -> Self {
         let environment = Environment {
             language,
             translations: &crate::TRANSLATIONS,
@@ -1015,6 +1015,7 @@ impl DisplayPage {
         let mut buttons = nodes.filter(|n| n.role == SemanticRole::Button);
         let name = buttons.nth(1).unwrap().name;
         press(&mut ui, &name);
+        ui.set_screen(3840, 2160);
         Self {
             ui,
             calls,
@@ -1023,13 +1024,13 @@ impl DisplayPage {
         }
     }
 
-    fn asked(&self) -> Vec<Scale> {
+    fn asked(&self) -> Vec<Value> {
         let jobs = std::mem::take(&mut self.calls.0.lock().unwrap().0);
-        let scale = |job| match job {
-            Job::Scale(scale) => scale,
+        let value = |job| match job {
+            Job::Display(value) => value,
             other => panic!("{other:?}"),
         };
-        jobs.into_iter().map(scale).collect()
+        jobs.into_iter().map(value).collect()
     }
 
     /// A second passes.
@@ -1040,13 +1041,13 @@ impl DisplayPage {
     }
 
     fn answer(&mut self, shown: bool) -> String {
-        self.calls.0.lock().unwrap().1.push(Answer::Scale(shown));
+        self.calls.0.lock().unwrap().1.push(Answer::Display(shown));
         self.wait();
         assert!(self.calls.0.lock().unwrap().1.is_empty(), "not polled");
         status(&self.ui)
     }
 
-    /// The chosen size, without the page's own button at the top.
+    /// The chosen size and resolution, without the page's own button at the top.
     fn chosen(&self) -> Vec<String> {
         let nodes = self.ui.semantics().into_iter();
         let nodes = nodes.filter(|n| n.role == SemanticRole::Button && n.selected);
@@ -1056,32 +1057,44 @@ impl DisplayPage {
 
 #[test]
 fn a_press_on_a_size_tries_it_and_the_page_follows_the_desktop() {
-    let percent = |n| Scale::percent(n).unwrap();
-    let mut page = DisplayPage::new("en", Some(Scale::AUTO));
-    assert_eq!(page.chosen(), ["Automatic"]);
+    let percent = |n| Value::Scale(Scale::percent(n).unwrap());
+    let shown = |scale, part| Some((scale, Resolution::percent(part).unwrap()));
+    let (large, larger) = (Scale::percent(150).unwrap(), Scale::percent(200).unwrap());
+    let whole = "3840 \u{d7} 2160";
+    let mut page = DisplayPage::new("en", shown(Scale::AUTO, 100));
+    assert_eq!(page.chosen(), ["Automatic", whole]);
     press(&mut page.ui, "150 %");
     assert_eq!(page.asked(), [percent(150)]);
     // Presses meanwhile: the last one is done after it.
     press(&mut page.ui, "175 %");
     press(&mut page.ui, "200 %");
     assert!(page.asked().is_empty());
-    *page.now.lock().unwrap() = Some(percent(150));
+    *page.now.lock().unwrap() = shown(large, 100);
     assert_eq!(page.answer(true), "");
-    assert_eq!(page.chosen(), ["150 %"]);
+    assert_eq!(page.chosen(), ["150 %", whole]);
     assert_eq!(page.asked(), [percent(200)]);
-    *page.now.lock().unwrap() = Some(percent(200));
+    *page.now.lock().unwrap() = shown(larger, 100);
     assert_eq!(page.answer(true), "");
-    assert_eq!(page.chosen(), ["200 %"]);
+    assert_eq!(page.chosen(), ["200 %", whole]);
     // Nobody has answered the desktop's question.
-    *page.now.lock().unwrap() = Some(Scale::AUTO);
+    *page.now.lock().unwrap() = shown(Scale::AUTO, 100);
     page.wait();
-    assert_eq!(page.chosen(), ["Automatic"]);
+    assert_eq!(page.chosen(), ["Automatic", whole]);
 
     press(&mut page.ui, "125 %");
-    let failed = "The size could not be changed. Try again.";
+    let failed = "It could not be changed. Try again.";
     assert_eq!(page.answer(false), failed);
     press(&mut page.ui, "125 %");
     assert_eq!(status(&page.ui), "");
+    page.answer(true);
+    page.asked();
+
+    press(&mut page.ui, "1920 \u{d7} 1080");
+    let half = Resolution::percent(50).unwrap();
+    assert_eq!(page.asked(), [Value::Resolution(half)]);
+    *page.now.lock().unwrap() = shown(Scale::AUTO, 50);
+    assert_eq!(page.answer(true), "");
+    assert_eq!(page.chosen(), ["Automatic", "1920 \u{d7} 1080"]);
 }
 
 #[test]
@@ -1094,7 +1107,7 @@ fn without_the_settings_service_the_display_page_says_so() {
 #[test]
 fn the_display_page_fits_in_every_language() {
     for language in ["en", "sv", "de", "fr"] {
-        let page = DisplayPage::new(language, Some(Scale::AUTO));
+        let page = DisplayPage::new(language, Some((Scale::AUTO, Resolution::FULL)));
         let nodes = page.ui.semantics();
         for node in &nodes {
             let b = node.bounds;

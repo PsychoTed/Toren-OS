@@ -27,6 +27,8 @@ pub enum Request {
     SelectActivity,
     /// The caller replies with the `Page` the user opened the app for.
     AskPage,
+    /// The caller replies with the `Screen`'s own size in pixels.
+    AskScreen,
     /// The caller checks the attached notification, then replies
     /// `WakeSelected` and raises `bits` in it when an event waits.
     SelectWake {
@@ -133,6 +135,7 @@ impl Session {
                     return Request::SelectActivity;
                 }
                 (Startup::Ready, ClientEvent::AskPage) => return Request::AskPage,
+                (Startup::Ready, ClientEvent::AskScreen) => return Request::AskScreen,
                 (Startup::Ready, ClientEvent::SelectWake { bits }) => {
                     return Request::SelectWake { bits };
                 }

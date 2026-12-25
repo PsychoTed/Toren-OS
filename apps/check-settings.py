@@ -37,6 +37,7 @@ And the page Display:
 
 12. A press on 150 % shows it at once, in the desktop and in this window. Without an answer it goes away
     after 15 seconds. Pressed again and answered with Super+K, it stays and is saved.
+13. Half the resolution: each pixel is drawn four times, and the screen's mode is the same.
 """
 import os
 import pathlib
@@ -297,6 +298,26 @@ def check_scale(iso):
         command(toren, "settings get display.scale")
         wait_text(toren, mark, b"\n150\r")
         print("Settings: Super+K keeps the size, in the open window")
+
+        # QEMU's screen has 1280 x 800 pixels, and half of them have room for a desktop at 100 %.
+        command(toren, "settings set display.scale auto")
+        toren.wait(lambda nodes: any(n.name == "Automatic" and "selected" in n.flags for n in nodes))
+        mark = len(toren.transcript)
+        focus(toren, "640 \u00d7 400")
+        toren.key("ret")
+        wait_text(toren, mark, b"gui-control-server: 640x400 px enlarged to 1280x800")
+        toren.wait(lambda nodes: any(n.name == "640 \u00d7 400" and "selected" in n.flags for n in nodes))
+        width, pixels = toren.picture()
+        rows = [pixels[at:at + width * 3] for at in range(0, len(pixels), width * 3)]
+        if (width, len(rows)) != (1280, 800):
+            raise AssertionError(f"the screen's mode changed: {width}x{len(rows)}")
+        if any(rows[y] != rows[y + 1] for y in range(0, 800, 2)):
+            raise AssertionError("the rows are not drawn twice")
+        if any(row[x:x + 3] != row[x + 3:x + 6] for row in rows for x in range(0, width * 3, 6)):
+            raise AssertionError("the columns are not drawn twice")
+        time.sleep(16)
+        toren.wait(lambda nodes: any(n.name == "1280 \u00d7 800" and "selected" in n.flags for n in nodes))
+        print("Settings: half the resolution fills the screen, and goes away without an answer")
 
 
 def main(iso):

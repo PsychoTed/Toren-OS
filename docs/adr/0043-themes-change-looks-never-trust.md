@@ -36,7 +36,7 @@ Two facts about today's code matter here:
    service, and a freshly written copy. Foreign bytes are never stored. Import never activates.
 6. **Import has import-only authority.** The importer can read the one picked file, start the
    reader, ask to save a new theme, list the saved ones and start a timed preview of one, or
-   of a display scale. It cannot keep a preview, change the saved look or touch any other setting.
+   of a display scale or resolution. It cannot keep a preview, change the saved look or touch any other setting.
 7. **There is always a way back that does not use the active theme.** The bundled themes are compiled
    in and cannot be deleted or replaced. Two ways back are reachable from trusted surfaces:
 
@@ -49,8 +49,8 @@ Two facts about today's code matter here:
 
 Both are built (2026-12-22). A preview lives only in the settings service's memory; keeping it needs
 the general settings right, which the desktop uses when the user answers on the trusted surface.
-The display scale can be previewed in the same way since 2026-12-25, with "Keep this size?". There is
-one preview at a time, so a new look ends a size on trial and the reverse.
+The display scale can be previewed in the same way since 2026-12-25, with "Keep this size?", and
+so can the drawing resolution. There is one preview at a time, so a new one ends the one before it.
 An app that starts previews over and over can flicker the look, but never save one: a new preview
 replaces the running one, and the saved look stays underneath.
 

@@ -33,7 +33,7 @@ worker through `toren_settings::import::Importer`. The call moves the picked
 file's capability, so the sender carries `GRANT`. It is not transferable.
 
 `settings-import` saves a checked theme under a new ID, lists the saved ones
-starts a 15-second preview of one or of a display scale (never keeps it), and
+starts a 15-second preview of one, of a display scale or of a resolution (never keeps it), and
 nothing else.
 The theme keeps the ID inside the file, whatever the file is called.
 

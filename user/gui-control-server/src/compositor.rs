@@ -375,6 +375,10 @@ pub enum Wish {
 
 pub trait PixelTransport<T> {
     fn output(&self, index: usize) -> Option<Output>;
+    /// The screen's own columns and rows; what is drawn may have fewer.
+    fn screen(&self) -> Option<(u32, u32)> {
+        None
+    }
     fn set_title(&mut self, client: u64, title: Title) -> Result<(), Error>;
     fn validate(&self, memory: &T, area: Damage) -> Result<bool, Error>;
     /// Whether the capability is a notification this process may only raise.
@@ -395,7 +399,7 @@ pub trait PixelTransport<T> {
         &mut self,
         client: u64,
         area: Damage,
-        scale: u16,
+        setup: crate::scale::Setup,
         damage: Damage,
     ) -> Result<Option<u64>, Error>;
     /// The app's size wish arrived (ADR-0033 section 8). Returns the
@@ -781,6 +785,10 @@ impl<T> Compositor<T> {
                     .session
                     .response(CompositorEvent::Page(page.unwrap_or_default()))
             }
+            Request::AskScreen => client.session.response(match transport.screen() {
+                Some((width, height)) => CompositorEvent::Screen { width, height },
+                None => CompositorEvent::Rejected(Rejection::Unavailable),
+            }),
             Request::RequestSize(spec) => {
                 reply.size_spec = Some(spec);
                 client.session.response(CompositorEvent::SizeRequested)
@@ -1031,7 +1039,7 @@ impl<T> Compositor<T> {
         let presented = match reply.staged {
             Some((area, damage)) => {
                 let geometry = reply.resized.unwrap_or(client.geometry());
-                let presented = transport.present(client.id, area, geometry.scale, damage)?;
+                let presented = transport.present(client.id, area, geometry.setup, damage)?;
                 client.kept = presented.map(|_| geometry.epoch);
                 presented
             }
@@ -1187,7 +1195,7 @@ mod tests {
             &mut self,
             _: u64,
             _: Damage,
-            _: u16,
+            _: crate::scale::Setup,
             damage: Damage,
         ) -> Result<Option<u64>, Error> {
             assert_eq!(self.4, Some(damage));

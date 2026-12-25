@@ -41,7 +41,34 @@ impl Cache {
         visible: u32,
     ) -> Result<(), Error> {
         self.clear();
-        let decoded = Decoded::map(handle)?;
+        self.place(Decoded::map(handle)?, width, height, visible)
+    }
+
+    /// The screen is drawn in `width` x `height` pixels now. Without memory for that the background
+    /// has one colour.
+    pub fn fit(&mut self, width: u32, height: u32) {
+        let same = |plan: &Plan| (plan.width, plan.height) == (width, height);
+        if self.plan.as_ref().is_some_and(same) {
+            return;
+        }
+        if let Some(decoded) = self.decoded.take() {
+            self.clear();
+            if self.place(decoded, width, height, height).is_err() {
+                let _ = libtoren::debug_write(
+                    "gui-desktop: wallpaper unavailable; using solid background\n",
+                );
+            }
+        }
+    }
+
+    /// Show it in `width` x `height` pixels, with nothing mapped yet.
+    fn place(
+        &mut self,
+        decoded: Decoded,
+        width: u32,
+        height: u32,
+        visible: u32,
+    ) -> Result<(), Error> {
         let theme = Self::theme(&decoded).ok_or(Error::InvalidArgument)?;
         if width == 0 || height == 0 {
             return Err(Error::InvalidArgument);

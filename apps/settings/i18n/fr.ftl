@@ -45,8 +45,10 @@ display = Écran
 scale-hint = La taille des textes, des boutons et des fenêtres :
 scale-automatic = Automatique
 scale-automatic-hint = Automatique choisit la taille selon le nombre de pixels et les dimensions de votre écran.
-scale-trial = Votre choix s'affiche aussitôt. Confirmez-le en haut de l'écran, sinon l'ancien revient après 15 secondes.
-scale-failed = La taille n'a pas pu être modifiée. Réessayez.
+resolution = Pixels à dessiner :
+resolution-hint = Toren agrandit l'image à tout l'écran. Le mode de l'écran ne change pas. La moitié est la plus rapide.
+display-trial = Votre choix s'affiche aussitôt. Confirmez-le en haut de l'écran, sinon l'ancien revient après 15 secondes.
+display-failed = La modification a échoué. Réessayez.
 
 logs = Journaux
 logs-hint = Les journaux indiquent ce que le système et ses programmes ont fait. Ils aident à trouver les erreurs.
