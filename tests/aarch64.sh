@@ -155,7 +155,10 @@ case_devices() {
                 -device usb-hub,bus=xhci.0,port=1
                 -device usb-kbd,bus=xhci.0,port=1.1,id=usbkbd
                 -device usb-hub,bus=xhci.0,port=1.3
-                -device usb-mouse,bus=xhci.0,port=1.3.2) ;;
+                -device usb-mouse,bus=xhci.0,port=1.3.2
+                -device usb-mouse,bus=xhci.0,port=1.3.3 -device usb-mouse,bus=xhci.0,port=1.3.4
+                -device usb-mouse,bus=xhci.0,port=1.3.5 -device usb-mouse,bus=xhci.0,port=1.3.6
+                -device usb-mouse,bus=xhci.0,port=1.3.7) ;;
         *)  devices=() ;;
     esac
 }
