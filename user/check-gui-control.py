@@ -1337,7 +1337,15 @@ def check_settings(monitor, scenario, screenshots=None):
                     ):
                         if pixel(x, y) != colours[role]:
                             raise ValueError(f"{name} {role} at {x},{y}: {pixel(x, y).hex()}")
-                check_frame(pixel, width, height, name)
+                try:
+                    check_frame(pixel, width, height, name)
+                except ValueError:
+                    # The compositor copies a frame from the top down, so the picture can have the new
+                    # title bar and the old bottom edge. A frame that stays wrong still fails.
+                    if time.monotonic() >= deadline - 0.5:
+                        raise
+                    time.sleep(0.1)
+                    continue
                 capture(name)
                 if scenario == "save":
                     check_pointer(name)
