@@ -59,26 +59,39 @@ signed with that key must reach the shell's prompt, also through BIOS. The firmw
 kernel, in the shell or in `limine.conf`, Limine must refuse. Then disks as the installer leaves them (`make esp-image` with the key): the usual slot starts, a
 person can choose the other, and a slot with an unsigned Limine is refused and the other version started. A damaged menu starts nothing by itself, and a slot with a changed kernel does not start. The kernel must take the settings in `toren/boot.conf`, and start with the defaults when the file is missing, broken, or full of other values and kernel arguments. Needs `sbsigntool` and `python3-virt-firmware` besides the usual tools. CI runs it in shard 3.
 
-### Two kernels
+### Three kernels
 
-The self-tests are built in only with the cargo feature `selftest` (decided by John 2026-12-11, on the
-condition that everything stays tested just as rigorously). The release kernel, the one `make` puts on the
-ISO, has no test code: no self-tests, no user-mode test programs and no fault-injection setters (the checks
-those setters arm stay in both kernels, so the code paths are the same). That took ~108 KiB of test code out
-of the shipped kernel (when decided: 380 KiB with self-tests, 272 KiB without).
+The kernel that ships has no test code (decided by John 2026-12-11, on the condition that everything stays tested
+just as rigorously): no self-tests, no user-mode test programs, no fault-injection setters (the checks those setters
+arm stay, so the code paths are the same), and since 2026-12-24 none of the cases that type into the shell and use
+disks. Those had grown to 68 KiB of it (732 KiB with them, 664 without).
 
 - **Self-test kernel** (`make iso-selftest`, `make run-selftest`; `--features selftest`, own target
-  directory `kernel/target/selftest`): every case below that is not `release-*` runs on it, exactly as before.
+  directory `kernel/target/selftest`): the cases that `tests/run.sh` lists with `selftest`.
+- **Test case kernel** (`make kernel-cases`; `--features test-cases`, `kernel/target/test-cases`): the shipped
+  kernel, built the same way, plus `kernel/src/test/cases.rs`: the shell, the file service, foreign file systems,
+  the installer and updates, USB keyboards, power-off and restart, and `test=json` (every command with `--json`). `tests/run.sh` puts it
+  on a copy of the shipped ISO. The installer there still carries the shipped system, so what the install cases put on
+  the disk, and compare with `build/system.img`, is what ships. To run a case from the installed disk they then change its boot line and its kernel.
 - **Release kernel** (`make`): the `release-*` cases boot it with `test=boot` (boot stacks, idle
-  resources, cost per thread, leak and event checks, BIOS + UEFI, with and without protections), `test=json`
-  (every command with `--json`) and two crash cases (W^X, panic on several cores). The budget's sizes and
-  idle RAM are measured on it, since it is what ships. The shell's `selftest` says the tests are not built in.
-- **Guards.** Each kernel prints `TEST: build selftest=<0|1> tests=<n>` first of all (also in cases that
+  resources, cost per thread, leak and event checks, BIOS + UEFI, with and without protections)
+  and with crash cases (W^X, RELRO, panic on several cores). The Linux, network, USB log, driver VM and `update-file` cases also run on it.
+  The budget's sizes and idle RAM are measured on it, since it is what ships.
+- **`install-by-hand`** (`tests/install_by_hand.py`) starts the ISO of `make iso` with nothing changed and has only a
+  keyboard: it chooses "Install Toren OS" in the boot menu, installs an encrypted system with the 24 words read off the
+  screen, and starts the disk alone twice. It unlocks it with the password, writes a file, turns the machine off with
+  `shutdown`, and finds the file again. The kernel on the disk must be the one of `make iso`, byte for byte.
+- **Test code stays out.** `tests/check-shipped-kernel.py` looks at the kernel's symbols. It fails if there is a test
+  function in the shipped kernel, or more than 12 KiB of test mode (`kernel::test`, `kernel::selftest`). `make iso` and
+  `make update-file` run it, so no image can be made with `test-cases` on. `make iso-hwtest`
+  checks that the hardware test, which has the self-tests on purpose, does not have the cases. `tests/run.sh` also
+  requires that the check finds the test code in the test case kernel.
+- **Guards.** Each kernel prints `TEST: build selftest=<0|1> tests=<n> cases=<0|1>` first of all (also in cases that
   stop during boot), and `tests/run.sh` fails a case that ran on the wrong kernel. On the self-test kernel
   `n` must equal `tests/selftests.txt` exactly, so a self-test cannot be lost to a wrong `cfg` without that
-  file changing in the same PR. A case that needs the self-tests (`selftest`, `parked`, `ap_alloc_fail`)
-  fails on a kernel without them (`error selftests_not_built`), never an empty pass.
-- `make check-arm` builds the aarch64 kernel with and without the feature. Both kernels build without warnings.
+  file changing in the same PR. A case that needs the self-tests (`selftest`, `stress`, `parked`, `ap_alloc_fail`)
+  fails on a kernel without them (`error selftests_not_built`), and one of `cases.rs` on a kernel without that (`error unknown_case`), never an empty pass.
+- `make check-arm` builds all three for aarch64.
 
 - The kernel writes machine-readable lines starting with `TEST: ` on the serial port and exits QEMU via
   the `isa-debug-exit` device (port 0xF4): QEMU code **33 = pass, 35 = fail**. Timeout, panic,
@@ -141,7 +154,7 @@ of the shipped kernel (when decided: 380 KiB with self-tests, 272 KiB without).
   `user_fpu` runs more programs than CPUs with every x87 and SSE register full, checks that each keeps its own
   through system calls, preemption and moves between CPUs, and that new processes and threads find only the
   initial values (DOS-233). QEMU's TCG never raises #XM, so that part is only tested under KVM and on hardware.
-  Before the first case, `tests/check-kernel-simd.py` disassembles both kernels and fails if an instruction uses
+  Before the first case, `tests/check-kernel-simd.py` disassembles the kernels and fails if an instruction uses
   those registers. The line `fpu_switch_cost` is the time a switch takes for them, for information. `syscall_cost` is
   one system call that does nothing, from a program and back, in TSC ticks (meaningful only under KVM or on hardware).
   The stack test fills all slots, reuses a slot 200 times and simulates a page fault mid-allocation
@@ -194,7 +207,7 @@ of the shipped kernel (when decided: 380 KiB with self-tests, 272 KiB without).
   functions (DOS-019); add arbitrary memory as free or reclaim bootloader memory
   without `unsafe` (DOS-022). Takes a few seconds.
 - `make check-arm` is included.
-- **aarch64** (`make test-arm`, `tests/aarch64.sh`, [AARCH64.md](AARCH64.md)): boots both aarch64 kernels in
+- **aarch64** (`make test-arm`, `tests/aarch64.sh`, [AARCH64.md](AARCH64.md)): boots the aarch64 kernels in
   QEMU `virt`, in EL1 and EL2, with one, four and eight cores: the self-tests,
   the stress test, the PCI, USB and storage driver cases, typing in the shell on a USB keyboard (also behind a hub),
   the shell, the file service, a restart, a core that cannot start and the crash cases. QEMU code 16 = pass, 17 = fail
@@ -304,7 +317,7 @@ first successful USB boot on real hardware.
 | `irq_latency` | Time from when the timer fires until the handler runs (average, maximum), self-test kernel | informational only |
 | `ipc_roundtrip` | IPC round trip between two user processes, same core and across cores: fastest batch of 200 and mean of 1000 calls, µs (`TEST: ipc_roundtrip_us`); a failed measurement fails `selftest` cases | informational only |
 | `ipc_same_mean_tsc`, `ipc_cross_mean_tsc` | x86 TSC ticks per user IPC round trip averaged over 1,000 calls, recorded in metrics history. TSC reference ticks measure elapsed time and can differ from retired core cycles. TCG results include host scheduling latency. | informational only |
-| `kernel_selftest_kib` | The self-test kernel's image (never shipped; see "Two kernels") | informational only |
+| `kernel_selftest_kib` | The self-test kernel's image (never shipped; see "Three kernels") | informational only |
 
 The value after the self-test is also logged (`when=after_selftest`). There it is visible that the heap grows to just over
 3 MiB during the test and does not return the memory: the heap never shrinks today. That is known and
@@ -378,8 +391,9 @@ The kernel modules where system calls arrive (`syscall.rs`, `arch/x86_64/user.rs
 `launcher.rs`, `terminal.rs`, `input.rs` and the ring index in `ring.rs`) deny clippy's
 `arithmetic_side_effects` (DOS-229). Plain arithmetic that could overflow does not pass CI there: values
 from user space use `checked_*` and return an error, intended wrapping is written `wrapping_*`, and an
-exception is an `#[expect]` with its reason. `make kernel-lint` runs clippy on both kernels and the
-aarch64 kernel; other clippy warnings are shown but do not fail.
+exception is an `#[expect]` with its reason. `make kernel-lint` runs clippy on all three kernels and the
+aarch64 kernel; unused code and values fail too, because in a self-test that can be a check
+whose answer nobody looks at. Other clippy warnings are shown but do not fail.
 
 The TFS library denies the lint as a whole, in the clippy step of the CI job `tfs`. `tree.rs` and `cache.rs`
 have not been gone through yet and allow it in `tfs/src/lib.rs`. The rest is tracked in

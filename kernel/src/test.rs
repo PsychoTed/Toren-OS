@@ -29,13 +29,18 @@
 //!
 //! Utan `test=` på bootraden gör modulen ingenting.
 //!
-//! Two kernels: the self-tests are only built in with the cargo feature
-//! `selftest`. `make test` runs every case on that kernel and the boot,
-//! JSON and crash cases on the release kernel too (docs/TESTING.md, "Two
-//! kernels"). The first line says which kernel it is (`build selftest=`), and
-//! a case that needs the self-tests fails on a kernel without them.
+//! Three kernels (docs/TESTING.md, "Three kernels"): the self-tests are only
+//! built in with the cargo feature `selftest`, and the cases that type into
+//! the shell, install or read disks (`test/cases.rs`) only with `test-cases`.
+//! The release kernel has neither: it knows the boot, crash and driver VM
+//! cases. The first line says which kernel it is (`build selftest= tests=
+//! cases=`), and a case that a kernel does not have fails on it.
 //!
 //! Raderna på serieporten är avsiktligt oöversatta (de läses av skript).
+
+/// The cases that drive the system as a person would, only in the kernel for them.
+#[cfg(feature = "test-cases")]
+mod cases;
 
 use crate::selftest::{Crash, Expected};
 use crate::{arch, mm};
@@ -46,6 +51,7 @@ use core::sync::atomic::{AtomicU8, Ordering};
 /// kärnor, 5.. = krasch nummer (värde - 5) i `Crash::ALL`.
 static CASE: AtomicU8 = AtomicU8::new(0);
 const CASE_SELFTEST: u8 = 1;
+#[cfg(feature = "test-support")]
 const CASE_JSON: u8 = 2;
 const CASE_STRESS: u8 = 3;
 const CASE_PARKED: u8 = 4;
@@ -59,42 +65,6 @@ const CASE_HWTEST: u8 = 223;
 const CASE_AP_ALLOC: u8 = 254;
 const CASE_BOOT: u8 = 253;
 const CASE_USB_KEYBOARD_BOOT: u8 = 240;
-const CASE_USB_KEYBOARD_SHELL: u8 = 238;
-/// The file service: TFS in RAM through `tfs-server` and `tfs-client`.
-const CASE_TFS: u8 = 237;
-/// The file service on a virtio-blk disk, across two boots (tests/run.sh).
-const CASE_TFS_DISK: u8 = 235;
-const CASE_INSTALL: u8 = 232;
-/// An encrypted pool on a virtio-blk disk unlocked at boot by `unlock`
-/// (tests/run.sh makes the disk): with the password, or the recovery key.
-const CASE_TFS_UNLOCK: u8 = 228;
-const CASE_TFS_UNLOCK_RECOVERY: u8 = 227;
-/// `shutdown` with the file service on a disk, across two boots (tests/run.sh).
-const CASE_POWEROFF: u8 = 231;
-/// `reboot`: the ACPI reset register restarts the machine (tests/run.sh).
-const CASE_REBOOT: u8 = 230;
-/// The shell in user mode (`crate::user_shell`): typed lines and output.
-const CASE_USER_SHELL: u8 = 229;
-/// Foreign file systems on the disk's other partitions through `fsread` (tests/run.sh makes
-/// the disk): a GPT disk with a Toren partition, and an MBR disk with logical partitions.
-const CASE_FOREIGN_FS: u8 = 226;
-const CASE_FOREIGN_FS_MBR: u8 = 225;
-/// `test=install_*`: how to type the confirmation code, and the exit code
-/// the installer must give for it.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum InstallTyping {
-    /// The code as shown.
-    Code,
-    /// The code in lower case with spaces between the characters.
-    CodeLoose,
-    /// The code with its first character changed.
-    WrongCode,
-    /// The code as shown, then a disk that is not encrypted (choice 2).
-    Plain,
-    /// The code as shown, in the "Update Toren OS" boot: no questions.
-    Update,
-}
-static INSTALL_CASE: crate::sync::Mutex<(InstallTyping, u32)> = crate::sync::Mutex::new((InstallTyping::Code, 0));
 #[cfg(feature = "selftest")]
 const CASE_PCI_DEVICE_LEGACY: u8 = 239;
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
@@ -150,6 +120,7 @@ const CASE_DRIVER_VM: u8 = 221;
 /// tests/check_json.py requires there; last, after the self-tests, for the
 /// JSON of many kinds of events. The self-tests alone fill the log, so the
 /// boot event cannot be required at the end.
+#[cfg(feature = "test-support")]
 const JSON_COMMANDS: &[&str] = &[
     "ver", "mem", "cpu", "date", "uptime", "locale", "ls", "pools", "security", "acpi", "log", "selftest", "ps", "cap list", "run hello", "irq", "log",
 ];
@@ -165,6 +136,7 @@ const EXIT_FAIL: u8 = 0x11;
 pub fn set(value: &str) {
     let case = match value {
         "selftest" => CASE_SELFTEST,
+        #[cfg(feature = "test-support")]
         "json" => CASE_JSON,
         "stress" => CASE_STRESS,
         "parked" => CASE_PARKED,
@@ -195,32 +167,9 @@ pub fn set(value: &str) {
         #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
         "sparse_memory" => CASE_SPARSE_MEMORY,
         "boot_map_fail" => CASE_BOOT_MAP,
-        "tfs" => CASE_TFS,
-        "tfs_disk" => CASE_TFS_DISK,
-        "tfs_unlock" => CASE_TFS_UNLOCK,
-        "tfs_unlock_recovery" => CASE_TFS_UNLOCK_RECOVERY,
-        "poweroff" => CASE_POWEROFF,
-        "reboot" => CASE_REBOOT,
-        "user_shell" => CASE_USER_SHELL,
-        "foreign_fs" => CASE_FOREIGN_FS,
-        "foreign_fs_mbr" => CASE_FOREIGN_FS_MBR,
-        "install_virtio" | "install_ahci" | "install_cancel" | "install_refused" | "install_plain" | "update" | "update_cancel" | "update_refused" => {
-            *INSTALL_CASE.lock() = match value {
-                "install_virtio" => (InstallTyping::Code, 0),
-                "install_plain" => (InstallTyping::Plain, 0),
-                // Case and spaces do not matter.
-                "install_ahci" => (InstallTyping::CodeLoose, 0),
-                "install_cancel" | "update_cancel" => (InstallTyping::WrongCode, 2),
-                "update" => (InstallTyping::Update, 0),
-                "update_refused" => (InstallTyping::Update, 1),
-                _ => (InstallTyping::Code, 2),
-            };
-            CASE_INSTALL
-        }
         "ap_alloc_fail" => CASE_AP_ALLOC,
         "boot" => CASE_BOOT,
         "usb_keyboard_boot" => CASE_USB_KEYBOARD_BOOT,
-        "usb_keyboard_shell" => CASE_USB_KEYBOARD_SHELL,
         #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
         "timer_cpuid" | "timer_cpuid_delayed" | "timer_cpuid_mismatch" | "timer_pm" | "timer_hpet" | "timer_pit" | "timer_pit_retry" | "timer_failure" => {
             let source = match value {
@@ -250,6 +199,8 @@ pub fn set(value: &str) {
         "virtual_machine" => CASE_VIRTUAL_MACHINE,
         #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
         "driver_vm" => CASE_DRIVER_VM,
+        #[cfg(feature = "test-cases")]
+        value if cases::set(value) != 0 => cases::set(value),
         _ => match value.strip_prefix("crash:").and_then(Crash::from_code) {
             Some(c) => CASE_CRASH + Crash::ALL.iter().position(|&x| x == c).unwrap_or(0) as u8,
             None => {
@@ -261,7 +212,10 @@ pub fn set(value: &str) {
     CASE.store(case, Ordering::Relaxed);
     // Which kernel this is, first of all (even cases that stop during boot
     // print it): tests/run.sh checks it against the kernel the case names.
-    line(format_args!("build selftest={} tests={}", crate::selftest::BUILT_IN as u8, crate::selftest::TESTS.len()));
+    line(format_args!(
+        "build selftest={} tests={} cases={}",
+        crate::selftest::BUILT_IN as u8, crate::selftest::TESTS.len(), cfg!(feature = "test-cases") as u8
+    ));
 }
 
 /// The hardware test boot: its lines go to the screen as well.
@@ -353,10 +307,11 @@ pub fn run() -> ! {
         line(format_args!("usb_keyboard_boot {}", if ok { "pass" } else { "fail" }));
         exit(ok);
     }
-    if case == CASE_USB_KEYBOARD_SHELL {
-        exit(usb_keyboard_shell());
+    #[cfg(feature = "test-cases")]
+    if case == cases::USB_KEYBOARD_SHELL {
+        exit(cases::usb_keyboard_shell());
     }
-    let needs_selftests = matches!(case, CASE_SELFTEST | CASE_PARKED | CASE_AP_ALLOC);
+    let needs_selftests = matches!(case, CASE_SELFTEST | CASE_STRESS | CASE_PARKED | CASE_AP_ALLOC);
     if needs_selftests && !crate::selftest::BUILT_IN {
         // Never an empty pass: the case would otherwise run zero tests.
         line(format_args!("error selftests_not_built"));
@@ -489,38 +444,10 @@ pub fn run() -> ! {
         line(format_args!("result fail reason=no_exception"));
         exit(false);
     }
-    if case == CASE_TFS {
-        exit(tfs_case());
-    }
-    if case == CASE_TFS_DISK {
-        exit(tfs_disk_case());
-    }
-    if case == CASE_USER_SHELL {
-        exit(crate::user_shell::test_case());
-    }
-    if case == CASE_FOREIGN_FS || case == CASE_FOREIGN_FS_MBR {
-        exit(foreign_fs_case(case == CASE_FOREIGN_FS_MBR));
-    }
-    if case == CASE_TFS_UNLOCK || case == CASE_TFS_UNLOCK_RECOVERY {
-        exit(tfs_unlock_case(case == CASE_TFS_UNLOCK_RECOVERY));
-    }
-    if case == CASE_INSTALL {
-        exit(install_case());
-    }
-    if case == CASE_POWEROFF {
-        exit(poweroff_case());
-    }
-    if case == CASE_REBOOT {
-        // As a normal boot: the file service runs, and `reboot` stops it.
-        if let Err(e) = crate::fs::start() {
-            line(format_args!("reboot file service not started: {e:?}"));
-        }
-        line(format_args!("reboot requested"));
-        crate::user_shell::run_lines(&["reboot"]);
-        line(format_args!("result fail reason=still_running"));
-        exit(false);
-    }
-    if CASE.load(Ordering::Relaxed) == CASE_JSON {
+    #[cfg(feature = "test-cases")]
+    cases::run(case);
+    #[cfg(feature = "test-support")]
+    if case == CASE_JSON {
         // Utdata går till konsolen (och serieporten). Skriptet plockar ut
         // texten mellan markörerna och tolkar den som JSON.
         // Start the file service first, as a normal boot does: its disk
@@ -554,12 +481,7 @@ pub fn run() -> ! {
     FAILED.lock().reserve(crate::selftest::TESTS.len());
     let before = usage();
     let (passed, total) = if CASE.load(Ordering::Relaxed) == CASE_STRESS {
-        let r = crate::selftest::stress(3000);
-        line(format_args!(
-            "stress {} threads={} cpus={} cpus_used={} ops={}",
-            if r.ok { "pass" } else { "fail" }, r.threads, arch::smp::online_count(), r.cpus_used, r.ops
-        ));
-        (r.ok as usize, 1)
+        stress_case()
     } else if case == CASE_BOOT {
         (0, 0)
     } else {
@@ -746,6 +668,23 @@ pub fn run() -> ! {
         hwtest_report(ok, passed, total);
     }
     exit(ok)
+}
+
+/// `test=stress`: how many of its checks passed, and how many there are.
+#[cfg(feature = "selftest")]
+fn stress_case() -> (usize, usize) {
+    let r = crate::selftest::stress(3000);
+    line(format_args!(
+        "stress {} threads={} cpus={} cpus_used={} ops={}",
+        if r.ok { "pass" } else { "fail" }, r.threads, arch::smp::online_count(), r.cpus_used, r.ops
+    ));
+    (r.ok as usize, 1)
+}
+
+/// Not in this kernel, which `run` has refused by now: never a pass.
+#[cfg(not(feature = "selftest"))]
+fn stress_case() -> (usize, usize) {
+    (0, 1)
 }
 
 /// The rest of the hardware test (docs/HWTEST.md), after the self-test
@@ -1089,643 +1028,9 @@ pub(crate) fn line(args: fmt::Arguments) {
     let _ = write!(Serial, "\r\nTEST: {}\r\n", args);
 }
 
-/// The default-boot USB keyboard: start the persistent driver as a normal
-/// boot does, then read console keys the way the shell does until Enter.
-/// tests/xhci_input.py types "toren", Shift+a, holds k (key repeat),
-/// unplugs and plugs the keyboard back in, then types "ok" and Enter. Then
-/// the test takes the screen, as the compositor would, and the script
-/// moves the USB mouse and clicks: pointer events reach the owner's queue.
-fn usb_keyboard_shell() -> bool {
-    use crate::arch::Key;
-    if arch::pci::start_usb_input() == 0 {
-        line(format_args!("usb_keyboard_shell fail no_driver"));
-        return false;
-    }
-    let deadline = crate::sched::deadline_after_ms(60_000);
-    let mut typed = [0u8; 64];
-    let mut len = 0;
-    let done = loop {
-        if crate::time::ticks() >= deadline {
-            break false;
-        }
-        match crate::input::poll_console() {
-            Some(Key::Enter) => break true,
-            Some(Key::Char(c)) if c.is_ascii() && len < typed.len() => {
-                typed[len] = c as u8;
-                len += 1;
-            }
-            Some(_) => {}
-            None => crate::sched::sleep_ms(1),
-        }
-    };
-    let typed = core::str::from_utf8(&typed[..len]).unwrap_or("");
-    let repeats = typed.strip_prefix("torenA").and_then(|rest| rest.strip_suffix("ok"))
-        .filter(|held| held.bytes().all(|b| b == b'k'))
-        .map_or(0, str::len);
-    // Holding k for 1.5 s: one press, then about 10 repeats (500 ms delay,
-    // 92 ms period). Five or more (a press and four repeats) leaves room
-    // for a slow CI host.
-    let pass = done && repeats >= 5;
-    line(format_args!("usb_keyboard_shell {} typed={typed} held={repeats}", if pass { "pass" } else { "fail" }));
-    pass && usb_pointer()
-}
-
-fn usb_pointer() -> bool {
-    use crate::input::{AXIS_X, AXIS_Y, BUTTON_LEFT, Event, KIND_BUTTON, KIND_MOVE};
-    let Ok(_claimed) = crate::display::claim() else {
-        line(format_args!("usb_pointer fail claim"));
-        return false;
-    };
-    // A pid no process has: the test thread itself reads the queue.
-    crate::display::bind(u64::MAX >> 1);
-    let Some(queue) = crate::display::input_owner() else { return false };
-    line(format_args!("usb_pointer ready"));
-    let deadline = crate::sched::deadline_after_ms(30_000);
-    let (mut x, mut y, mut pressed, mut released) = (0i64, 0i64, false, false);
-    let mut announced = false;
-    let mut events = [Event { kind: 0, code: 0, value: 0, time_ms: 0 }; 16];
-    while !(released && x > 0 && y > 0) && crate::time::ticks() < deadline {
-        let n = queue.read(&mut events);
-        for e in &events[..n] {
-            match (e.kind, e.code) {
-                (KIND_MOVE, AXIS_X) => x += i64::from(e.value),
-                (KIND_MOVE, AXIS_Y) => y += i64::from(e.value),
-                (KIND_BUTTON, BUTTON_LEFT) if e.value == 1 => pressed = true,
-                (KIND_BUTTON, BUTTON_LEFT) if pressed => released = true,
-                _ => {}
-            }
-        }
-        if !announced && x > 0 && y > 0 {
-            announced = true;
-            line(format_args!("usb_pointer moved"));
-        }
-        if n == 0 {
-            crate::sched::sleep_ms(1);
-        }
-    }
-    let pass = released && x > 0 && y > 0;
-    line(format_args!("usb_pointer {} x={x} y={y} pressed={pressed} released={released}", if pass { "pass" } else { "fail" }));
-    pass
-}
-
-/// `test=tfs`: the shell's file commands against the RAM volume, each run
-/// through `tfs-client` as the shell does: (command, exit code, text the
-/// output must contain). Ends with a failed request, then checks that the
-/// volume still works after it (the server remounts on errors).
-fn tfs_case() -> bool {
-    const STEPS: &[(&str, u32, &str)] = &[
-        ("ls /", 0, "readme.txt"),
-        ("cat /readme.txt", 0, "Welcome to Toren OS"),
-        ("mkdir /docs", 0, ""),
-        ("mkdir /docs", 1, "already exists"),
-        ("write /docs/a.txt hello from tfs", 0, ""),
-        ("cat docs/a.txt", 0, "hello from tfs\n"),
-        ("ls /docs", 0, "a.txt"),
-        ("ls --json /docs", 0, "{\"path\":\"/docs\",\"entries\":[{\"name\":\"a.txt\",\"kind\":\"file\",\"size\":15}]}"),
-        ("rm /docs", 1, "not empty"),
-        ("rm /docs/a.txt", 0, ""),
-        ("rm /docs", 0, ""),
-        ("cat /docs/a.txt", 1, "no such file"),
-        ("write /readme.txt/x y", 1, "not a directory"),
-        ("ls /", 0, "1 file(s), 0 dir(s)"),
-    ];
-    // ADR-0028: the settings directories, through the two endpoints. `true`:
-    // with the settings service's rights (`tfs-settings`), else an ordinary
-    // client's. A save is a write to a temporary file and a rename over the
-    // old file.
-    const SETTINGS_STEPS: &[(bool, &str, u32, &str)] = &[
-        (false, "mkdir /system/settings", 1, "permission denied"),
-        (true, "mkdir /system", 0, ""),
-        (true, "mkdir /system/settings", 0, ""),
-        (true, "write /system/settings/a.tmp v=1", 0, ""),
-        (true, "mv /system/settings/a.tmp /system/settings/a.conf", 0, ""),
-        (true, "write /system/settings/a.tmp v=2", 0, ""),
-        (true, "mv /system/settings/a.tmp /system/settings/a.conf", 0, ""),
-        (true, "cat /system/settings/a.conf", 0, "v=2\n"),
-        (true, "ls /system/settings", 0, "1 file(s), 0 dir(s)"),
-        (false, "cat /system/settings/a.conf", 1, "permission denied"),
-        (false, "cat /docs/../system/./settings/a.conf", 1, "permission denied"),
-        (false, "write /system/settings/a.conf x", 1, "permission denied"),
-        (false, "mv /system /old", 1, "permission denied"),
-        (false, "rm /system", 1, "not empty"),
-        (false, "ls /system", 0, "settings"),
-        (true, "cat /readme.txt", 1, "permission denied"),
-        (true, "write /evil.txt x", 1, "permission denied"),
-        (true, "mv /system/settings/a.conf /a.conf", 1, "permission denied"),
-        (true, "lsblk", 1, "permission denied"),
-        (false, "write /b.tmp hi", 0, ""),
-        (false, "mv /b.tmp /b.txt", 0, ""),
-        (false, "cat /b.txt", 0, "hi\n"),
-        (true, "cat /system/settings/a.conf", 0, "v=2\n"),
-    ];
-    if let Err(e) = crate::fs::start() {
-        line(format_args!("tfs fail start {:?}", e));
-        return false;
-    }
-    let mut pass = true;
-    let steps = STEPS.iter().map(|&(cmd, code, want)| (false, cmd, code, want)).chain(SETTINGS_STEPS.iter().copied());
-    for (settings, cmd, want_code, want) in steps {
-        let mut result = None;
-        let output = crate::syscall::capture_debug_write(|| {
-            result = Some(if settings { crate::fs::run_as_settings(cmd) } else { crate::fs::run(cmd) })
-        });
-        let output = alloc::string::String::from_utf8_lossy(&output);
-        let ok = matches!(result, Some(Ok(crate::process::ExitStatus::Exited(c))) if c == want_code) && output.contains(want);
-        let who = if settings { "settings " } else { "" };
-        line(format_args!("tfs {} {who}{cmd} -> {:?} {:?}", if ok { "ok" } else { "FAIL" }, result, output));
-        pass &= ok;
-    }
-    // ADR-0037: the powerbox endpoint. Unbadged it is an ordinary client
-    // (never the settings); `powerbox-check` grants a folder and then works
-    // only through the badged capabilities the server minted.
-    const POWERBOX_STEPS: &[(bool, &str, u32, &str)] = &[
-        (false, "mkdir /pb", 0, ""),
-        (true, "powerbox-check /pb", 0, "powerbox-check pass"),
-        (false, "cat /pb/picked.txt", 0, "saved through a grant"),
-        (true, "cat /system/settings/a.conf", 1, "permission denied"),
-        (true, "powerbox-check /system/settings", 1, "permission denied"),
-        (false, "rm /pb/picked.txt", 0, ""),
-        (false, "rm /pb", 0, ""),
-    ];
-    for &(powerbox, cmd, want_code, want) in POWERBOX_STEPS {
-        let mut result = None;
-        let output = crate::syscall::capture_debug_write(|| {
-            result = Some(if powerbox { crate::fs::run_as_powerbox(cmd) } else { crate::fs::run(cmd) })
-        });
-        let output = alloc::string::String::from_utf8_lossy(&output);
-        let ok = matches!(result, Some(Ok(crate::process::ExitStatus::Exited(c))) if c == want_code) && output.contains(want);
-        let who = if powerbox { "powerbox " } else { "" };
-        line(format_args!("tfs {} {who}{cmd} -> {:?} {:?}", if ok { "ok" } else { "FAIL" }, result, output));
-        pass &= ok;
-    }
-    // ADR-0028 section 6: the compositor's layout endpoint is not the one
-    // every desktop process gets.
-    let grants = crate::settings::test_grants();
-    line(format_args!("tfs {} settings grants -> {:?}", if grants == Some(true) { "ok" } else { "FAIL" }, grants));
-    pass &= grants == Some(true);
-    line(format_args!("result {}", if pass { "pass" } else { "fail" }));
-    pass
-}
-
-/// `test=tfs_disk`: boot twice on the same disk image (tests/run.sh). The
-/// first boot finds no `/a.txt` and writes it; the second must read it back.
-/// The script checks which boot did what from the server's console lines, so
-/// a pool that was formatted again on the second boot fails the case.
-/// The recovery key of the test disk tests/run.sh makes (key bytes 0x42),
-/// four letters per word, as a person may type it.
-const TEST_RECOVERY_WORDS: &str = "dras bamb moun loya cate canc anim emba dras bamb moun loya \
-    cate canc anim emba dras bamb moun loya cate canc anim emba";
-
-/// `test=tfs_unlock[_recovery]`: an encrypted pool (tests/run.sh writes it
-/// into the disk's Toren partition; password `test`) is locked after the
-/// file service starts, so file commands fail and nothing is kept in RAM;
-/// `unlock` refuses a wrong password (a full Argon2id run, so its memory is
-/// mapped and given back) and then opens the pool with the password or,
-/// after Tab, the recovery words; files then read and write, and `unlock`
-/// run again ends at once (nothing to unlock).
-fn tfs_unlock_case(recovery: bool) -> bool {
-    let run = |cmd: &str| {
-        let mut result = None;
-        let output = crate::syscall::capture_debug_write(|| result = Some(crate::fs::run(cmd)));
-        let code = match result {
-            Some(Ok(crate::process::ExitStatus::Exited(c))) => Some(c),
-            _ => None,
-        };
-        (code, alloc::string::String::from_utf8_lossy(&output).into_owned())
-    };
-    if let Err(e) = crate::fs::start() {
-        line(format_args!("tfs_unlock fail start {:?}", e));
-        return false;
-    }
-    let (code, out) = run("cat /readme.txt");
-    let locked = code == Some(1) && out.contains("locked");
-    line(format_args!("tfs_unlock locked {} {code:?}", if locked { "pass" } else { "fail" }));
-    let script: &[&str] = if recovery { &["nope", "\t", TEST_RECOVERY_WORDS] } else { &["nope", "test"] };
-    let status = crate::user_shell::unlock_disk_typed(script);
-    let unlocked = status == Some(crate::process::ExitStatus::Exited(0));
-    line(format_args!("tfs_unlock unlocked {} {status:?}", if unlocked { "pass" } else { "fail" }));
-    let (code, out) = run("cat /readme.txt");
-    let read = code == Some(0) && out.contains("Welcome to Toren OS");
-    let written = run("write /a.txt unlocked").0 == Some(0) && run("cat /a.txt").1.contains("unlocked");
-    line(format_args!("tfs_unlock files {}", if read && written { "pass" } else { "fail" }));
-    let again = crate::user_shell::unlock_disk_typed(&[]) == Some(crate::process::ExitStatus::Exited(0));
-    line(format_args!("tfs_unlock again {}", if again { "pass" } else { "fail" }));
-    let pass = locked && unlocked && read && written && again;
-    line(format_args!("result {}", if pass { "pass" } else { "fail" }));
-    pass
-}
-
-fn tfs_disk_case() -> bool {
-    const TEXT: &str = "persisted across reboot";
-    let run = |cmd: &str| {
-        let mut result = None;
-        let output = crate::syscall::capture_debug_write(|| result = Some(crate::fs::run(cmd)));
-        let code = match result {
-            Some(Ok(crate::process::ExitStatus::Exited(c))) => Some(c),
-            _ => None,
-        };
-        (code, alloc::string::String::from_utf8_lossy(&output).into_owned())
-    };
-    if let Err(e) = crate::fs::start() {
-        line(format_args!("tfs_disk fail start {:?}", e));
-        return false;
-    }
-    let (mut code, mut output) = run("cat /a.txt");
-    // A disk the installer made is encrypted: unlock it with the password
-    // the install case chose, as a person would at the prompt.
-    if code == Some(1) && output.contains("locked") {
-        let status = crate::user_shell::unlock_disk_typed(&[INSTALL_TEST_PASSWORD]);
-        line(format_args!("tfs_disk unlock {status:?}"));
-        (code, output) = run("cat /a.txt");
-    }
-    let pass = match code {
-        Some(0) if output.contains(TEXT) => {
-            line(format_args!("tfs_disk phase=read pass"));
-            true
-        }
-        Some(1) if output.contains("no such file") => {
-            let written = run("write /a.txt persisted across reboot").0 == Some(0);
-            let (code, back) = run("cat /a.txt");
-            let pass = written && code == Some(0) && back.contains(TEXT);
-            line(format_args!("tfs_disk phase=write {}", if pass { "pass" } else { "fail" }));
-            pass
-        }
-        _ => {
-            line(format_args!("tfs_disk fail cat {code:?} {output:?}"));
-            false
-        }
-    };
-    // The disk listing goes straight to the console; tests/run.sh checks it.
-    let listed = matches!(crate::fs::run("lsblk"), Ok(crate::process::ExitStatus::Exited(0)));
-    line(format_args!("tfs_disk lsblk {}", if listed { "pass" } else { "fail" }));
-    // The hardware report goes to the console too; tests/run.sh checks its lines.
-    #[cfg(target_arch = "x86_64")]
-    crate::user_shell::run_lines(&["hwinfo"]);
-    line(format_args!("result {}", if pass { "pass" } else { "fail" }));
-    pass
-}
-
-/// `test=foreign_fs` and `test=foreign_fs_mbr`: read the file systems of tests/foreign-fs
-/// images placed in the disk's partitions (tests/gpt_disk.py `foreign` and `foreign-mbr`)
-/// through `fsread`, copy files into TFS, and check what must be refused. The listing and the
-/// `copy` lines (with each file's CRC-32) go to the console; tests/run.sh checks them, and that
-/// the disk did not change outside the Toren partition.
-fn foreign_fs_case(mbr: bool) -> bool {
-    const HELLO: &str = "Hello from Toren!";
-    let run = |cmd: &str| {
-        let mut result = None;
-        let output = crate::syscall::capture_debug_write(|| result = Some(crate::fs::foreign_run(cmd)));
-        let code = match result {
-            Some(Ok(crate::process::ExitStatus::Exited(c))) => Some(c),
-            _ => None,
-        };
-        let output = alloc::string::String::from_utf8_lossy(&output).into_owned();
-        crate::print!("{output}");
-        (code, output)
-    };
-    if let Err(e) = crate::fs::start() {
-        line(format_args!("foreign_fs fail start {:?}", e));
-        return false;
-    }
-    let mut pass = true;
-    let mut check = |what: &str, ok: bool| {
-        line(format_args!("foreign_fs {what} {}", if ok { "pass" } else { "fail" }));
-        pass &= ok;
-    };
-    check("list", run("list").0 == Some(0));
-    // (partition, file system): the GPT disk has all four, the MBR disk a primary FAT16 at
-    // LBA 63 and two logical partitions.
-    let parts: &[(u32, &str)] = if mbr {
-        &[(1, "fat16"), (5, "ext2"), (6, "exfat")]
-    } else {
-        &[(1, "fat32"), (2, "ext4"), (3, "ntfs"), (4, "exfat")]
-    };
-    for &(part, fs) in parts {
-        let (code, out) = run(&alloc::format!("cat {part} /hello.txt"));
-        check(&alloc::format!("cat {fs}"), code == Some(0) && out.contains(HELLO));
-        let ls = run(&alloc::format!("ls {part} /Docs"));
-        check(&alloc::format!("ls {fs}"), ls.0 == Some(0) && ls.1.contains("sub/"));
-        let copied = run(&alloc::format!("copy {part} /Docs/sub/deep/pattern.bin /{fs}.bin"));
-        check(&alloc::format!("copy {fs}"), copied.0 == Some(0));
-    }
-    // A large, fragmented file (FAT32 on the GPT disk, exFAT on the MBR one).
-    let big = if mbr { 6 } else { 1 };
-    check("copy big", run(&alloc::format!("copy {big} /big.bin /big.bin")).0 == Some(0));
-    let (code, listing) = {
-        let mut result = None;
-        let out = crate::syscall::capture_debug_write(|| result = Some(crate::fs::run("ls --json /")));
-        (result, alloc::string::String::from_utf8_lossy(&out).into_owned())
-    };
-    check(
-        "tfs has big",
-        matches!(code, Some(Ok(crate::process::ExitStatus::Exited(0))))
-            && listing.contains("\"name\":\"big.bin\",\"kind\":\"file\",\"size\":307200"),
-    );
-    // The driver's own checks on the read-only endpoint (ranges, window, every write).
-    for &(part, fs) in parts {
-        check(&alloc::format!("limits {fs}"), run(&alloc::format!("limits {part}")).0 == Some(0));
-    }
-    // The FAT/exFAT write endpoint (`block-fat`): it writes, reads back and restores one
-    // sector of each FAT and exFAT partition (tests/run.sh then checks that the image is
-    // unchanged), and refuses ext, NTFS and Toren's partition. On a read-only disk (NVMe for
-    // now) it refuses everything; tests/run.sh checks which of the two happened.
-    let (writable, denied): (&[u32], &[u32]) =
-        if mbr { (&[1, 6], &[5]) } else { (&[1, 4], &[2, 3, 5]) };
-    for &part in writable {
-        let (code, out) = run(&alloc::format!("fatcheck {part}"));
-        check(&alloc::format!("fatcheck {part}"), code == Some(0) || out.contains("the disk is read-only"));
-    }
-    for &part in denied {
-        check(&alloc::format!("fatdeny {part}"), run(&alloc::format!("fatdeny {part}")).0 == Some(0));
-    }
-    // FAT and exFAT writing (`put`, `mkdir`, `rm`) on the GPT disk's FAT32 (1) and exFAT (4)
-    // partitions: tests/run.sh then checks them with `fsck.fat` (and mtools) and `fsck.exfat`.
-    if !mbr {
-        // (command, exit code, text the output must hold), in order. A table, not a check per
-        // line: these cases are in the release kernel.
-        const FAT: [(&str, u32, &str); 14] = [
-            ("mkdir 1 /Toren", 0, "created /Toren"),
-            ("put 1 /big.bin /Toren/big.bin", 0, "CRC-32 91f8b90d, read back"),
-            ("put 1 /big.bin /toren/BIG.BIN", 1, "already exists"),
-            ("put 1 /fat32.bin /Toren/gone.bin", 0, "read back"),
-            ("rm 1 /Toren/gone.bin", 0, "removed"),
-            ("rm 1 /Toren", 1, "not empty"),
-            ("mkdir 1 /CON", 1, "does not allow"),
-            ("mkdir 2 /x", 1, "only FAT and exFAT"),
-            ("mkdir 4 /Toren", 0, "created /Toren"),
-            ("put 4 /big.bin /Toren/big.bin", 0, "CRC-32 91f8b90d, read back"),
-            ("put 4 /big.bin /TOREN/Big.bin", 1, "already exists"),
-            ("put 4 /fat32.bin /Toren/gone.bin", 0, "read back"),
-            ("rm 4 /Toren/gone.bin", 0, "removed"),
-            ("ls 1 /Toren", 0, "big.bin"),
-        ];
-        for (cmd, want, text) in FAT {
-            let (code, out) = run(cmd);
-            check(cmd, code == Some(want) && out.contains(text));
-        }
-    }
-    // Refused: Toren's own partition (GPT) or the extended container (MBR), a missing
-    // partition, a missing file.
-    let (code, out) = run(if mbr { "ls 2 /" } else { "ls 5 /" });
-    let why = if mbr { "no such partition" } else { "Toren's own partition" };
-    check("refused", code == Some(1) && out.contains(why));
-    check("missing partition", run("ls 40 /").0 == Some(1));
-    check("missing file", run(&alloc::format!("cat {} /nope.txt", parts[0].0)).0 == Some(1));
-    // The same through the user shell's `foreign` (it starts `fsread` with its own copy of
-    // `block-ro`); tests/run.sh checks the listing it prints.
-    #[cfg(target_arch = "x86_64")]
-    crate::user_shell::run_lines(&[&alloc::format!("foreign ls {} /Docs/sub", parts[0].0)]);
-    // A write through the shell: it passes `block-fat` to `fsread` for `mkdir`.
-    #[cfg(target_arch = "x86_64")]
-    if !mbr {
-        crate::user_shell::run_lines(&["foreign mkdir 1 /FromShell"]);
-    }
-    line(format_args!("result {}", if pass { "pass" } else { "fail" }));
-    pass
-}
-
-/// `test=poweroff`: boot twice on the same disk image (tests/run.sh). The
-/// first boot writes `/s.txt` and runs `shutdown`, which must end QEMU
-/// through ACPI S5 (the script checks QEMU's shutdown reason); the second
-/// must read the file back from a pool the first left committed.
-fn poweroff_case() -> bool {
-    const TEXT: &str = "saved before power-off";
-    let run = |cmd: &str| {
-        let mut result = None;
-        let output = crate::syscall::capture_debug_write(|| result = Some(crate::fs::run(cmd)));
-        let code = match result {
-            Some(Ok(crate::process::ExitStatus::Exited(c))) => Some(c),
-            _ => None,
-        };
-        (code, alloc::string::String::from_utf8_lossy(&output).into_owned())
-    };
-    if let Err(e) = crate::fs::start() {
-        line(format_args!("poweroff fail start {:?}", e));
-        return false;
-    }
-    let (code, output) = run("cat /s.txt");
-    match code {
-        Some(0) if output.contains(TEXT) => {
-            line(format_args!("poweroff phase=read pass"));
-            line(format_args!("result pass"));
-            true
-        }
-        Some(1) if output.contains("no such file") => {
-            if run("write /s.txt saved before power-off").0 != Some(0) {
-                line(format_args!("poweroff phase=write fail"));
-                return false;
-            }
-            line(format_args!("poweroff phase=write pass"));
-            crate::user_shell::run_lines(&["shutdown"]);
-            line(format_args!("result fail reason=still_running"));
-            false
-        }
-        _ => {
-            line(format_args!("poweroff fail cat {code:?} {output:?}"));
-            false
-        }
-    }
-}
-
-/// `test=install_*` (tests/run.sh): `install` lists the disk, then
-/// `install <text>` must give the expected exit code. `install_refused` runs
-/// in a normal boot, where the installer has no disk access at all.
-/// `test=update*` is the same in the "Update Toren OS" boot; `update_refused`
-/// has a disk that must not be updated.
-fn install_case() -> bool {
-    let (typing, want) = *INSTALL_CASE.lock();
-    // The installed disk's `toren/boot.conf` gets the current language and
-    // layout (ADR-0028): tests/run.sh checks them on the ESP and at its boot.
-    // An update keeps the disk's own, so there this boot has others.
-    if !crate::fs::update_boot() {
-        crate::user_shell::set_lang("sv");
-        crate::arch::set_keymap(crate::arch::Keymap::Se);
-    }
-    let code = crate::fs::install_code();
-    let mut typed = alloc::string::String::new();
-    for (i, &c) in code.iter().enumerate() {
-        match typing {
-            InstallTyping::Code | InstallTyping::Plain | InstallTyping::Update => typed.push(char::from(c)),
-            InstallTyping::CodeLoose => {
-                typed.push(' ');
-                typed.push(char::from(c.to_ascii_lowercase()));
-            }
-            // Another character of the alphabet in the first place.
-            InstallTyping::WrongCode => {
-                let wrong = if c == b'A' { b'B' } else { b'A' };
-                typed.push(char::from(if i == 0 { wrong } else { c }));
-            }
-        }
-    }
-    let typed = typed.as_str();
-    let list_want = match (crate::fs::install_boot(), typing) {
-        (false, _) => 2,
-        (true, InstallTyping::Update) => want,
-        (true, _) => 0,
-    };
-    let code = |r: Result<crate::process::ExitStatus, crate::fs::Error>| match r {
-        Ok(crate::process::ExitStatus::Exited(c)) => Some(c),
-        _ => None,
-    };
-    let listed = code(crate::fs::install("", None));
-    line(format_args!("install list -> {listed:?}"));
-    let Some(t) = crate::terminal::Terminal::create() else {
-        line(format_args!("install fail no terminal"));
-        return false;
-    };
-    // `install-ahci` also types a wrong word and two different passwords
-    // first, so both are asked again.
-    let mut answers = InstallAnswers::new(t.clone(), typing == InstallTyping::CodeLoose, typing == InstallTyping::Plain);
-    let mut result = None;
-    let rest = crate::syscall::capture_debug_write(|| {
-        result = Some(crate::fs::install_driven(typed, Some(t.clone()), Some(&mut || answers.step())));
-    });
-    crate::print!("{}", alloc::string::String::from_utf8_lossy(&rest));
-    t.unbind();
-    let done = result.and_then(code);
-    line(format_args!("install confirm -> {done:?}"));
-    let asked = want != 0 || typing == InstallTyping::Update || answers.done();
-    line(format_args!("install questions {}", if asked { "pass" } else { "fail" }));
-    let pass = listed == Some(list_want) && done == Some(want) && asked;
-    line(format_args!("result {}", if pass { "pass" } else { "fail" }));
-    pass
-}
-
-/// The password the install cases choose (short: it needs `weak`); the
-/// installed disk's boots (`tfs_disk`) unlock with it.
-const INSTALL_TEST_PASSWORD: &str = "test";
-
-/// Answers the installer's questions as a person would, from its output
-/// (`crate::syscall::capture_drain`), which is passed on to the console for
-/// tests/run.sh: the recovery words are read off the screen and typed back.
-struct InstallAnswers {
-    t: crate::mm::tryarc::TryArc<crate::terminal::Terminal>,
-    seen: alloc::string::String,
-    at: usize,
-    words: alloc::vec::Vec<(usize, alloc::string::String)>,
-    /// Type a wrong word, differing passwords and an unknown choice once each first.
-    mistakes: bool,
-    /// Choose a disk that is not encrypted (no further questions).
-    plain: bool,
-    /// The encrypted-or-not question was answered (after an unknown answer, if `mistakes`).
-    chose: bool,
-    wrong_choice: bool,
-    wrong_word: bool,
-    mismatch: bool,
-    weak: bool,
-    confirmed: usize,
-}
-
-impl InstallAnswers {
-    fn new(t: crate::mm::tryarc::TryArc<crate::terminal::Terminal>, mistakes: bool, plain: bool) -> Self {
-        Self { t, seen: alloc::string::String::new(), at: 0, words: alloc::vec::Vec::new(), mistakes, plain, chose: false, wrong_choice: false, wrong_word: false, mismatch: false, weak: false, confirmed: 0 }
-    }
-
-    /// Every question was asked and answered (and the mistakes noticed).
-    fn done(&self) -> bool {
-        if self.plain {
-            return self.chose && self.words.is_empty() && self.confirmed == 0;
-        }
-        self.chose && (!self.mistakes || self.wrong_choice) && self.words.len() == 24 && self.confirmed >= 4 && self.weak && (!self.mistakes || (self.wrong_word && self.mismatch))
-    }
-
-    fn step(&mut self) {
-        let new = crate::syscall::capture_drain();
-        if !new.is_empty() {
-            let text = alloc::string::String::from_utf8_lossy(&new);
-            crate::print!("{text}");
-            self.seen.push_str(&text);
-        }
-        const MARKERS: [&str; 7] = ["(Enter: 1): ", "written them down", "Word ", "Press Enter.\n", "New password: ", "Again: ", "Type weak"];
-        loop {
-            let rest = &self.seen[self.at..];
-            let Some((pos, marker)) = MARKERS.iter().filter_map(|m| rest.find(m).map(|p| (p, *m))).min_by_key(|(p, _)| *p) else { return };
-            let after = self.at + pos + marker.len();
-            match marker {
-                "(Enter: 1): " => {
-                    self.at = after;
-                    if self.mistakes && !self.wrong_choice {
-                        self.wrong_choice = true;
-                        self.type_line("3");
-                    } else {
-                        self.chose = true;
-                        self.type_line(if self.plain { "2" } else { "" });
-                    }
-                }
-                "written them down" => {
-                    let upto = alloc::string::String::from(&self.seen[..self.at + pos]);
-                    self.read_words(&upto);
-                    self.at = after;
-                    self.type_line("");
-                }
-                "Word " => {
-                    let Some(colon) = self.seen[after..].find(": ") else { return };
-                    let n = self.seen[after..after + colon].parse::<usize>().unwrap_or(0);
-                    self.at = after + colon + 2;
-                    let word = self.words.iter().find(|(i, _)| *i == n).map(|(_, w)| w.clone()).unwrap_or_default();
-                    if self.mistakes && !self.wrong_word {
-                        self.wrong_word = true;
-                        // A real word, but not this one.
-                        self.type_line(if word == "zoo" { "abandon" } else { "zoo" });
-                    } else {
-                        self.confirmed += 1;
-                        self.type_line(&word);
-                    }
-                }
-                "Press Enter.\n" => {
-                    self.at = after;
-                    self.type_line("");
-                }
-                "New password: " => {
-                    self.at = after;
-                    self.type_line(INSTALL_TEST_PASSWORD);
-                }
-                "Again: " => {
-                    self.at = after;
-                    if self.mistakes && !self.mismatch {
-                        self.mismatch = true;
-                        self.type_line("tset");
-                    } else {
-                        self.type_line(INSTALL_TEST_PASSWORD);
-                    }
-                }
-                _ => {
-                    self.at = after;
-                    self.weak = true;
-                    self.type_line("weak");
-                }
-            }
-        }
-    }
-
-    /// The numbered words after the last "Your recovery key" before `upto`.
-    fn read_words(&mut self, upto: &str) {
-        let Some(start) = upto.rfind("Your recovery key") else { return };
-        // The grid ends where the explanation starts ("Write these 24 words").
-        let grid = &upto[start..];
-        let grid = &grid[..grid.find("Write").unwrap_or(grid.len())];
-        let tokens: alloc::vec::Vec<&str> = grid.split_whitespace().collect();
-        let mut words = alloc::vec::Vec::new();
-        let mut i = 0;
-        while i + 1 < tokens.len() {
-            match tokens[i].parse::<usize>() {
-                Ok(n @ 1..=24) => {
-                    words.push((n, alloc::string::String::from(tokens[i + 1])));
-                    i += 2;
-                }
-                _ => i += 1,
-            }
-        }
-        self.words = words;
-    }
-
-    fn type_line(&self, text: &str) {
-        crate::user_shell::type_into(&self.t, text);
-    }
-}
-
 /// `selftest --json` for `test=json`: every self-test's id and outcome
 /// (an empty list in a kernel built without them).
+#[cfg(feature = "test-support")]
 fn selftest_json() {
     crate::json::print(&mut |j| {
         j.begin_obj().key("tests").begin_arr();

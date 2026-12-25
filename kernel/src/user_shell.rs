@@ -97,6 +97,7 @@ pub enum Error {
 
 /// Start the shell on `terminal`; `script` puts it in script mode
 /// (`script=json`, the protocol of `test=json`).
+#[cfg(feature = "test-support")]
 pub fn start(terminal: &crate::mm::tryarc::TryArc<Terminal>, script: bool) -> Result<Arc<crate::process::Process>, Error> {
     start_module(MODULE, terminal, None, script)
 }
@@ -224,6 +225,7 @@ pub fn unlock_disk() {
 /// `unlock_disk` for the test cases: type `lines` into `unlock` (`"\t"`
 /// is the Tab key alone), then wait. The exit status, or `None` when it did
 /// not start.
+#[cfg(feature = "test-cases")]
 pub fn unlock_disk_typed(lines: &[&str]) -> Option<ExitStatus> {
     unlock_with(Some(lines))
 }
@@ -418,12 +420,14 @@ fn type_line(t: &Terminal, line: &str) {
 }
 
 /// [`type_line`] for the install test case (`crate::test`).
+#[cfg(feature = "test-cases")]
 pub fn type_into(t: &Terminal, line: &str) {
     type_line(t, line);
 }
 
 /// Wait until the shell has started a child (a process named
 /// `spawn::CHILD_NAME`) and every such child has ended, at most 10 s.
+#[cfg(feature = "test-cases")]
 fn wait_spawned_done() {
     let spawned = || crate::sched::processes().iter().any(|p| p.name() == crate::programs::spawn::CHILD_NAME);
     let now = crate::time::uptime_ms();
@@ -442,6 +446,7 @@ fn wait_spawned_done() {
 /// and wait for it to end, at most 30 s. Its output goes to the console
 /// (and serial port), where tests/run.sh checks it. `reboot` and
 /// `shutdown` never come back here. None if the shell could not start.
+#[cfg(feature = "test-support")]
 pub fn run_lines(lines: &[&str]) -> Option<ExitStatus> {
     use crate::test::line;
     let t = Terminal::create()?;
@@ -464,6 +469,7 @@ pub fn run_lines(lines: &[&str]) -> Option<ExitStatus> {
 /// mode, then `exit`. The shell prints the `TEST: json-begin`/`json-end`
 /// markers and the JSON itself on the console (serial port), which
 /// tests/check_json.py checks. True if the shell ended with 0.
+#[cfg(feature = "test-support")]
 pub fn script_json(commands: &[&str]) -> bool {
     use crate::test::line;
     let Some(t) = Terminal::create() else { return false };
@@ -490,6 +496,7 @@ pub fn script_json(commands: &[&str]) -> bool {
 /// `test=user_shell`: type lines into the user shell and check what it
 /// prints, then that it ends cleanly on `exit` and leaves nothing behind
 /// (children ended, budget back). Uses the file service in RAM.
+#[cfg(feature = "test-cases")]
 pub fn test_case() -> bool {
     use crate::test::line;
     /// What the same line answers on x86-64 and on aarch64, where nothing reads PCI, a clock or
@@ -716,6 +723,7 @@ pub fn test_case() -> bool {
 /// The recovery screen with keys from a list: only Enter, R and S act, in
 /// either case; a shell that cannot start reaches the screen after
 /// [`MAX_QUICK_FAILS`] tries, and Enter tries that many again.
+#[cfg(feature = "test-cases")]
 fn test_recovery() -> bool {
     use crate::arch::Key;
     use crate::test::line;
@@ -763,6 +771,7 @@ fn test_recovery() -> bool {
 /// reach it, its output and its children's come back through the host and
 /// never on the screen's console, `exit` ends it and the host then reads
 /// `PEER_DEAD`; closing the host kills a running shell.
+#[cfg(feature = "test-cases")]
 fn test_pty() -> bool {
     use crate::test::line;
     let check = |what: &str, ok: bool| {

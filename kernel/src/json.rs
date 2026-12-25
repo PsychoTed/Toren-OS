@@ -13,7 +13,7 @@
 //! - Adresser är strängar i hex (`"0xffff800000000000"`), eftersom JSON-tal
 //!   över 2^53 tappar precision i många språk (t.ex. JavaScript).
 
-use core::fmt::{self, Write};
+use core::fmt::Write;
 
 pub struct Json<'a> {
     /// Ett enda `dyn`-mål i stället för generiskt: en kopia av koden i kärnan,
@@ -51,6 +51,7 @@ impl<'a> Json<'a> {
         self
     }
 
+    #[cfg(feature = "test-support")]
     #[inline(never)]
     pub fn begin_arr(&mut self) -> &mut Self {
         self.sep();
@@ -59,6 +60,7 @@ impl<'a> Json<'a> {
         self
     }
 
+    #[cfg(feature = "test-support")]
     #[inline(never)]
     pub fn end_arr(&mut self) -> &mut Self {
         let _ = self.out.write_char(']');
@@ -90,6 +92,7 @@ impl<'a> Json<'a> {
         self
     }
 
+    #[cfg(feature = "test-support")]
     #[inline(never)]
     pub fn bool(&mut self, v: bool) -> &mut Self {
         self.sep();
@@ -120,6 +123,7 @@ impl<'a> Json<'a> {
     pub fn field_u64(&mut self, k: &str, v: u64) -> &mut Self {
         self.key(k).u64(v)
     }
+    #[cfg(feature = "test-support")]
     pub fn field_bool(&mut self, k: &str, v: bool) -> &mut Self {
         self.key(k).bool(v)
     }
@@ -144,16 +148,19 @@ impl<'a> Json<'a> {
 }
 
 /// Skriver till konsolen (skärm och serieport), utan färgkoder.
+#[cfg(feature = "test-support")]
 pub struct Console;
 
+#[cfg(feature = "test-support")]
 impl Write for Console {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
         crate::print!("{}", s);
         Ok(())
     }
 }
 
 /// Skriv ett JSON-värde till konsolen, följt av radbrytning.
+#[cfg(feature = "test-support")]
 pub fn print(f: &mut dyn FnMut(&mut Json)) {
     let mut out = Console;
     f(&mut Json::new(&mut out));
