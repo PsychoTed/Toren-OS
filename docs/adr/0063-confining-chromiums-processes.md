@@ -1,6 +1,6 @@
 # ADR-0063: Chromium's processes are confined by taking away their capabilities
 
-- **Status:** Proposal
+- **Status:** Decided (John, 2026-12-25)
 - **Type:** Security policy, architecture
 - **Supplements:** [ADR-0017](0017-personalities-and-abi-preparations.md) (requirement 10), [ADR-0027](0027-app-sandboxing-policy.md) (item 8), [ADR-0032](0032-network-stack-and-browser-track.md) (section 4), [ADR-0050](0050-a-copy-of-a-process-shares-its-pages.md), [ADR-0051](0051-a-service-for-what-linux-programs-share.md)
 - **Date:** 2026-12-25

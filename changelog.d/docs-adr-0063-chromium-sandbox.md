@@ -1,4 +1,4 @@
-### Docs: how Chromium's processes will be locked in (ADR-0063, proposal)
+### Docs: how Chromium's processes will be locked in (ADR-0063)
 
 - Design for confining the processes that show web pages: Chromium's own Linux calls take away their capabilities, and
   the services refuse them everything that they do not hold already. Nothing is built yet: Chromium still runs with `--no-sandbox`.

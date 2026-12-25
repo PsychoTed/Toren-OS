@@ -266,7 +266,7 @@ Later alternatives, not replacing that track:
 
 * **A Chromium-based browser through the Linux personality**, installed from the app library.
   It needs the GPU (or software rendering) and Chromium's own sandbox. How Toren
-  enforces that is proposed in [ADR-0063](adr/0063-confining-chromiums-processes.md); until it is
+  enforces that is decided in [ADR-0063](adr/0063-confining-chromiums-processes.md); until it is
   built, the browser runs without its inner sandbox and is not for logins. For sites that only
   work in Chromium.
 * **The same browser in a Linux driver VM** (ADR-0022) when the personality is not far enough.
