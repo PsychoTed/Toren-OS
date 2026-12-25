@@ -50,7 +50,8 @@ Each step ends with something that runs in a test. K = needs the kernel, U = use
 7. **U: choosing a Wi-Fi network** in Settings and at first start. **Begun:** the shell's `wifi` joins a network by name
    ("Wi-Fi" below), tried in QEMU with an imitated access point (`make test-driver-vm-wifi`). It remembers
    those the user wants remembered (ADR-0048). `wifi --scan` lists those in reach. Left: Settings.
-8. **K: IOMMU** (Intel VT-d, then AMD-Vi): DMA and interrupt remapping, device groups, function reset. Then
+8. **K: IOMMU** (Intel VT-d, then AMD-Vi; design in [ADR-0062](adr/0062-devices-reach-only-their-drivers-memory.md)): DMA
+   and interrupt remapping, device groups, function reset. Then
    PCIe Wi-Fi and wired cards go to the guest.
 
 What is left of the risk: Linux in Toren directly on real processors, tried on one (a Surface Pro 2 with an Intel CPU), and

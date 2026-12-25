@@ -196,7 +196,10 @@ isolation cannot be handed to an untrusted driver or guest. Enable translation
 as early as possible with DMA denied until a domain is configured. If no
 IOMMU is available, warn and block external hot-plug PCIe ports such as
 Thunderbolt. The planned
-mapping and revocation sequence is described in [MEMORY.md](MEMORY.md).
+mapping and revocation sequence is described in [MEMORY.md](MEMORY.md), and the
+whole design in [ADR-0062](adr/0062-devices-reach-only-their-drivers-memory.md)
+(not built yet). Limine turns the IOMMU off before it starts the kernel, so DMA
+protection that the firmware had set up does not last until Toren runs.
 
 ## Raspberry Pi 5
 
