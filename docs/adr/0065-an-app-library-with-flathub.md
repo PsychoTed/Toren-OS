@@ -11,7 +11,7 @@ Ordinary Linux programs run on Toren ([COMPATIBILITY.md](../COMPATIBILITY.md)), 
 together by hand. The goal is a window where the user finds a program, installs it with a click, starts it from the Apps menu and removes it again.
 
 [APPS.md](../APPS.md#app-library-for-linux-programs) recommends Flathub as the source and says why the others do not fit. The owner has decided what the library
-shows (2026-12-18): apps of verified makers first, the others apart with a warning. This ADR says how it is built.
+shows (2026-12-18 and 2026-12-25): all of it, apps of verified makers first, the others apart with a warning. This ADR says how it is built.
 
 How a Flatpak repository works, as far as it matters here:
 
@@ -53,8 +53,12 @@ So one signature covers everything, and it does not matter which server or cache
    | The user's files | No. Later the file dialog ([ADR-0037](0037-powerbox-file-open-and-save.md)) |
    | X11, devices, the system's D-Bus | No, and the library says that the app may not work |
 
-6. **The library is honest about what works.** Toren cannot run most of Flathub yet. A list in Toren says which apps have been tried and with what result. The first page shows those that work. All
-   others can be installed too, marked "Not tried on Toren". Without this most first impressions would be a window that never opens.
+6. **Nothing is hidden, and the user decides.** Everything in Flathub's list for the processor can be found and installed. The library follows Flathub's own split, and Toren does not test or approve apps:
+   - Verified apps are the first page. Unverified ones have a tab of their own with a short warning there, and install just as easily.
+   - The words say what the mark means: "The publisher is confirmed" and "The publisher is not confirmed". Flathub confirms that the developer owns the app's name;
+     it reviews all apps in the same way, and neither mark is a promise that an app is safe. What protects the user is point 5.
+   - An app that nobody looks after any more, or whose runtime is out of date, says so on its page in either tab.
+   - If an app is known to work or to fail on Toren, its page may say so. That is information, never a filter or a condition.
 7. **Linux and native apps in one place.** The window and the service know apps by kind and id (`linux/org.gnome.Calculator`). Apps made for Toren can come later, from another source and with another
    signature, without a new window.
 8. **Where things lie:** `/apps/linux/<id>/<version>/`, as decided in ADR-0038. Shared runtimes in `/apps/runtimes/<id>/<branch>/`, which was an open question there. Until the file service has more than one
@@ -75,7 +79,7 @@ So one signature covers everything, and it does not matter which server or cache
 
 - **Ubuntu's or Debian's packages.** The programs that have been tried on Toren come from there. But every package expects the whole system's file layout, runs scripts as root when it is
   installed, and says nothing about what the program needs access to.
-- **Our own collection of packed apps.** We would choose what works, and would have to build, sign and update each one for every security fix. Too much for a small team, and point 6 gives most of the use.
+- **Our own collection of packed apps.** We would choose what works, and would have to build, sign and update each one for every security fix. Too much for a small team, and a small closed collection is one that few would want.
 - **Run the `flatpak` program itself.** Needs Linux namespaces, D-Bus and a helper with root's rights.
 - **Flathub's website API for the catalogue.** Not signed, and it would see every search.
 - **The window first, with a few apps in the image.** Something to look at sooner, but it would prove nothing that is hard.
@@ -96,5 +100,5 @@ So one signature covers everything, and it does not matter which server or cache
 ## Sources
 
 Read 2026-12-25: [Flatpak's list format](https://www.foleosoft.com/firmware/aramis/sh/tmp/flatpak-1.18.0.2/doc/flatpak-summaries.txt) (a copy of the documentation in its release), [OSTree's repository](https://ostreedev.github.io/ostree/repo/),
-[`ostrya`](https://docs.rs/crate/ostrya/0.2.8) (MIT, written without reading OSTree's source), [verification at Flathub](https://docs.flathub.org/docs/for-app-authors/verification), [Flathub's terms](https://flathub.org/terms-and-conditions).
+[`ostrya`](https://docs.rs/crate/ostrya/0.2.8) (MIT, written without reading OSTree's source), [verification](https://docs.flathub.org/docs/for-users/verification) and [review](https://docs.flathub.org/blog/app-safety-layered-approach-source-to-user) at Flathub, [Flathub's terms](https://flathub.org/terms-and-conditions).
 OpenPGP: RFC 9580.
