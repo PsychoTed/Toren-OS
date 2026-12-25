@@ -32,6 +32,8 @@ pub mod mapped;
 pub mod objects;
 #[path = "shipped.rs"]
 pub mod shipped;
+#[path = "starts.rs"]
+mod starts;
 #[path = "trash.rs"]
 mod trash;
 #[path = "trees.rs"]
@@ -110,6 +112,10 @@ pub struct Service<D: BlockDevice = MemDevice> {
     changed: Vec<Option<changes::Changed>>,
     /// Show those files. Off in a start without the user's changes.
     use_changes: bool,
+    /// Do not show them: the desktop did not start with them ([`starts`]).
+    skipped: bool,
+    /// Takes a line for the system log.
+    logger: fn(&str),
     /// Who may change the system ([`gate`]).
     gate: gate::Gate,
     /// The request being answered may go into the apps' private data (`objects.rs`).
@@ -469,6 +475,8 @@ impl<D: BlockDevice> Service<D> {
             random: || None,
             changed: Vec::new(),
             use_changes: true,
+            skipped: false,
+            logger: |_| {},
             gate: gate::Gate::default(),
             apps_open: false,
             // Nothing is ever unlocked by a clock that has reached the end.
@@ -529,6 +537,8 @@ impl<D: BlockDevice> Service<D> {
             random: || None,
             changed: Vec::new(),
             use_changes: true,
+            skipped: false,
+            logger: |_| {},
             gate: gate::Gate::default(),
             apps_open: false,
             // Nothing is ever unlocked by a clock that has reached the end.
@@ -549,6 +559,16 @@ impl<D: BlockDevice> Service<D> {
     #[allow(dead_code)] // the installer unlocks nothing
     pub fn set_clock(&mut self, clock: fn() -> u64) {
         self.clock = clock;
+    }
+
+    /// Where lines for the system log go, each with a line break.
+    #[allow(dead_code)] // the installer logs none
+    pub fn set_logger(&mut self, logger: fn(&str)) {
+        self.logger = logger;
+    }
+
+    fn log(&self, text: core::fmt::Arguments<'_>) {
+        (self.logger)(&alloc::format!("tfs-server: {text}\n"));
     }
 
     /// Where the service gets random bytes from.

@@ -75,3 +75,6 @@ window-trusted-mark = System
 
 # En app kraschade (DOS-202): ett fel i programmet eller en panik. { $app } är dess namn i menyn.
 app-stopped-unexpectedly = { $app } avslutades oväntat
+
+# Användarens egna systemfiler används inte: skrivbordet varade två gånger inte en minut med dem (ADR-0064).
+system-files-skipped = Dina egna systemfiler används inte: skrivbordet stannade två gånger. Se System i Filer.

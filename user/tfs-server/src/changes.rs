@@ -7,7 +7,7 @@
 //! another original, the user's file is set aside until the user has chosen (section 6). Whatever is
 //! wrong with the volume, the original is shown.
 //!
-//! The system must be unlocked first (`gate.rs`), and nothing asks for the password yet.
+//! The system must be unlocked first (`gate.rs`).
 //!
 //! The volume is made with the first snapshot, so a disk where nothing was ever unlocked has none.
 //! It is a volume of its own because going back returns a whole volume: the user's files are in
@@ -21,6 +21,7 @@ use crate::protocol::{
     CHANGE_SET_ASIDE, CHANGE_USED, CHANGES_BACK, CHANGES_LIST, CHANGES_SAVE, ERR_BUSY, ERR_DENIED,
     ERR_INTERNAL, ERR_IS_A_DIRECTORY, ERR_IS_A_LINK, ERR_MALFORMED, ERR_NOT_FOUND, ERR_TOO_LARGE,
     MAX_CHANGES_KEPT, MAX_SYSTEM_FILE, SYSTEM_ASK, SYSTEM_CHANGES, SYSTEM_LOCK, SYSTEM_RESTORE,
+    SYSTEM_SAVED, SYSTEM_UNDO, SYSTEM_USE,
 };
 use alloc::vec::Vec;
 use sha2::{Digest, Sha256};
@@ -38,18 +39,21 @@ pub(super) struct Changed {
     pub size: u64,
     pub mtime_ns: u64,
     /// The original is still the one that was changed.
-    used: bool,
+    pub(super) used: bool,
 }
 
 pub const VOLUME: &[u8] = b"system-local";
 
-/// A name that no snapshot in `kept` has: one more than the highest number among them.
-fn next_name(kept: &[SnapshotInfo]) -> Vec<u8> {
+/// A name that no snapshot in `kept` has: one more than the highest number among them, and then what the
+/// snapshot holds ([`Service::contents`]).
+fn next_name(kept: &[SnapshotInfo], contents: &str) -> Vec<u8> {
     let last = kept
         .iter()
-        .filter_map(|s| core::str::from_utf8(&s.name).ok()?.parse::<u64>().ok())
+        .filter_map(|s| core::str::from_utf8(&s.name).ok())
+        .filter_map(|name| name.split(' ').next()?.parse::<u64>().ok())
         .max();
-    alloc::format!("{}", last.map_or(1, |n| n.saturating_add(1))).into_bytes()
+    let number = last.map_or(1, |n| n.saturating_add(1));
+    alloc::format!("{number} {contents}").into_bytes()
 }
 
 impl<D: BlockDevice> Service<D> {
@@ -76,24 +80,96 @@ impl<D: BlockDevice> Service<D> {
             };
         }
         let id = u64::from_le_bytes(payload.try_into().map_err(|_| ERR_MALFORMED)?);
+        if op == CHANGES_BACK {
+            return self.go_back(id);
+        }
         let (vol, kept) = self.kept_changes()?;
         let vol = vol.ok_or(ERR_NOT_FOUND)?;
         if !kept.iter().any(|s| s.id == id) {
             return Err(ERR_NOT_FOUND);
         }
         let (fs, _) = self.fs()?;
-        let result = if op == CHANGES_BACK {
-            // The library goes back to the latest one only.
-            kept.iter()
-                .filter(|s| s.id > id)
-                .try_for_each(|s| fs.remove_snapshot(vol, s.id))
-                .and_then(|()| fs.rollback(vol))
-        } else {
-            fs.remove_snapshot(vol, id)
-        };
+        let result = fs.remove_snapshot(vol, id);
+        self.finish(result)
+    }
+
+    /// The changes as they were in the snapshot `id`. The newer ones go.
+    fn go_back(&mut self, id: u64) -> Result<usize, Code> {
+        let (vol, kept) = self.kept_changes()?;
+        let vol = vol.ok_or(ERR_NOT_FOUND)?;
+        if !kept.iter().any(|s| s.id == id) {
+            return Err(ERR_NOT_FOUND);
+        }
+        let (fs, _) = self.fs()?;
+        // The library goes back to the latest one only.
+        let result = kept
+            .iter()
+            .filter(|s| s.id > id)
+            .try_for_each(|s| fs.remove_snapshot(vol, s.id))
+            .and_then(|()| fs.rollback(vol));
         let done = self.finish(result);
         self.load_changed();
-        done
+        done?;
+        self.try_changes_again()
+    }
+
+    /// The original of every file again. The snapshots stay, and get one more where that can be made, so
+    /// this can be undone too.
+    fn all_originals(&mut self) -> Result<usize, Code> {
+        let _ = self.save_new_changes();
+        if let Some(vol) = self.kept_changes()?.0 {
+            let (fs, _) = self.fs()?;
+            let result = (|| {
+                let Some(dir) = fs.lookup(vol, ROOT_OBJ, FOLDER)? else {
+                    return Ok(());
+                };
+                for entry in fs.read_dir(vol, dir.obj)? {
+                    fs.unlink(vol, dir.obj, &entry.name)?;
+                }
+                Ok(())
+            })();
+            let done = self.finish(result);
+            self.load_changed();
+            done?;
+        }
+        self.try_changes_again()
+    }
+
+    /// Tells the state of the changes from the one in the latest snapshot: a change always makes a new
+    /// file, and its object number is higher than all that the volume had then.
+    fn contents(&mut self, vol: VolId) -> Result<alloc::string::String, FsError> {
+        let mut hash = Sha256::new();
+        if let Some(fs) = &mut self.fs
+            && let Some(dir) = fs.lookup(vol, ROOT_OBJ, FOLDER)?
+        {
+            let mut files = fs.read_dir(vol, dir.obj)?;
+            files.sort_by(|a, b| a.name.cmp(&b.name));
+            for file in files {
+                let mtime = fs.stat(vol, file.obj)?.mtime_ns;
+                for number in [file.name.len() as u64, file.obj, mtime] {
+                    hash.update(number.to_le_bytes());
+                }
+                hash.update(&file.name);
+            }
+        }
+        Ok(hash.finalize()[..8]
+            .iter()
+            .fold(alloc::string::String::new(), |text, byte| {
+                alloc::format!("{text}{byte:02x}")
+            }))
+    }
+
+    /// A snapshot, unless the latest one holds the same.
+    pub(super) fn save_new_changes(&mut self) -> Result<(), Code> {
+        if let (Some(vol), kept) = self.kept_changes()?
+            && let Some(last) = kept.last()
+            && let Ok(name) = core::str::from_utf8(&last.name)
+            && let Ok(contents) = self.contents(vol)
+            && name.split(' ').nth(1) == Some(&contents)
+        {
+            return Ok(());
+        }
+        self.save_changes().map(drop)
     }
 
     /// The volume, if there is one, and its snapshots, the oldest first.
@@ -113,15 +189,18 @@ impl<D: BlockDevice> Service<D> {
             Some(vol) => vol,
             None => self.create_changes()?,
         };
+        let contents = self.contents(vol).map_err(code)?;
         let (fs, _) = self.fs()?;
         let mut id = 0;
-        let result = fs.snapshot(vol, &next_name(&kept)).and_then(|new| {
-            id = new;
-            let too_many = (kept.len() + 1).saturating_sub(MAX_CHANGES_KEPT);
-            kept.iter()
-                .take(too_many)
-                .try_for_each(|s| fs.remove_snapshot(vol, s.id))
-        });
+        let result = fs
+            .snapshot(vol, &next_name(&kept, &contents))
+            .and_then(|new| {
+                id = new;
+                let too_many = (kept.len() + 1).saturating_sub(MAX_CHANGES_KEPT);
+                kept.iter()
+                    .take(too_many)
+                    .try_for_each(|s| fs.remove_snapshot(vol, s.id))
+            });
         self.finish(result)?;
         Ok(id)
     }
@@ -161,13 +240,24 @@ impl<D: BlockDevice> Service<D> {
             let mut at = 0;
             for (asset, changed) in self.assets.iter().zip(&self.changed) {
                 let Some(changed) = changed else { continue };
-                let state = match changed.used {
+                let state = match changed.used && self.use_changes && !self.skipped {
                     true => CHANGE_USED,
                     false => CHANGE_SET_ASIDE,
                 };
                 let len = u8::try_from(asset.name.len()).map_err(|_| ERR_INTERNAL)?;
                 at = put(out, at, &[state, len])?;
                 at = put(out, at, asset.name)?;
+            }
+            return Ok(at);
+        }
+        if op == SYSTEM_SAVED {
+            if !payload.is_empty() {
+                return Err(ERR_MALFORMED);
+            }
+            let mut at = put(out, 0, &[self.skipped.into()])?;
+            for s in self.kept_changes()?.1 {
+                at = put(out, at, &s.id.to_le_bytes())?;
+                at = put(out, at, &s.created_ns.to_le_bytes())?;
             }
             return Ok(at);
         }
@@ -190,6 +280,27 @@ impl<D: BlockDevice> Service<D> {
             return Ok(0);
         }
         self.unlocked(badge)?;
+        if op == SYSTEM_USE {
+            if !payload.is_empty() {
+                return Err(ERR_MALFORMED);
+            }
+            self.try_changes_again()?;
+            self.log(format_args!("the user's own system files are used again"));
+            return Ok(0);
+        }
+        if op == SYSTEM_UNDO {
+            let id = u64::from_le_bytes(payload.try_into().map_err(|_| ERR_MALFORMED)?);
+            if id == 0 {
+                self.all_originals()?;
+                self.log(format_args!("every system file is the original again"));
+            } else {
+                self.go_back(id)?;
+                self.log(format_args!(
+                    "the user went back to earlier system files of their own"
+                ));
+            }
+            return Ok(0);
+        }
         if op == SYSTEM_RESTORE {
             return self.restore(payload);
         }
@@ -245,9 +356,7 @@ impl<D: BlockDevice> Service<D> {
             let of = fs.create_at(volume, dir, &original_name(name), Some(CHUNK_LOG2))?;
             fs.write(volume, of, 0, &original)
         })();
-        let done = self.finish(result);
-        self.load_changed();
-        done
+        self.changed_file_done(name, "a file of the user's is used instead", result)
     }
 
     /// Show the shipped file `name` again.
@@ -263,9 +372,23 @@ impl<D: BlockDevice> Service<D> {
             Ok(None) => Ok(()),
             Err(e) => Err(e),
         };
+        self.changed_file_done(name, "the original is used again", result)
+    }
+
+    /// The end of a change of the file `name`: on the disk, in use and in the system log.
+    fn changed_file_done(
+        &mut self,
+        name: &[u8],
+        what: &str,
+        result: Result<(), FsError>,
+    ) -> Result<usize, Code> {
         let done = self.finish(result);
         self.load_changed();
-        done
+        done?;
+        // The name is one of a shipped file, never a text of the user's.
+        let name = core::str::from_utf8(name).unwrap_or("?");
+        self.log(format_args!("/system/assets/{name}: {what}"));
+        self.try_changes_again()
     }
 
     /// Find out which shipped files the user has changed. What cannot be read is not changed.
@@ -287,7 +410,7 @@ impl<D: BlockDevice> Service<D> {
     /// The user's file that is shown for the shipped file `obj`.
     pub(super) fn changed_file(&self, obj: u64) -> Option<&Changed> {
         let changed = self.changed.get(Self::asset_index(obj)?)?.as_ref()?;
-        (self.use_changes && changed.used).then_some(changed)
+        (self.use_changes && !self.skipped && changed.used).then_some(changed)
     }
 
     /// `SYSTEM_OWN`: the size of the user's file that is shown at `path`, 0 for an original.
@@ -302,6 +425,9 @@ impl<D: BlockDevice> Service<D> {
             return Err(ERR_DENIED);
         }
         let file = self.look(path)?;
+        if self.changed_file(file).is_some() {
+            self.desktop_starts();
+        }
         let size = self.changed_file(file).map_or(0, |changed| changed.size);
         out.get_mut(..8)
             .ok_or(ERR_INTERNAL)?
@@ -592,6 +718,116 @@ mod tests {
         u64::from_le_bytes(reply[..8].try_into().unwrap())
     }
 
+    /// Unlocked for Files' grant on the home, in a pool with the logo and the wallpaper.
+    fn unlocked() -> (Service, u64) {
+        let mut s = service(4096);
+        s.set_clock(|| 1);
+        call(&mut s, 0, MKDIR, b"/user").unwrap();
+        write(&mut s, b"/user/mine.png", b"mine");
+        s.show_assets(assets(LOGO));
+        let badge = grant(&mut s, RIGHT_READ | RIGHT_WRITE, b"/user");
+        call(&mut s, badge, SYSTEM_ASK, &[1]).unwrap();
+        let attempt = s.unlock_begin().unwrap();
+        s.unlock_end(&attempt, Ok(())).unwrap();
+        (s, badge)
+    }
+
+    fn replace(s: &mut Service, badge: u64, name: &[u8]) {
+        let payload = [&[name.len() as u8][..], name, b"mine.png"].concat();
+        call(s, badge, SYSTEM_CHANGE, &payload).unwrap();
+    }
+
+    /// As the desktop asks at its start: whether the user's file is used.
+    fn starts_with(s: &mut Service) -> bool {
+        let mut out = [0; 64];
+        let (op, len) = s.handle(Access::General, SYSTEM_OWN, ASSET, &mut out, 1);
+        assert_eq!((op, len), (SYSTEM_OWN, 8));
+        out[..8] == 4u64.to_le_bytes()
+    }
+
+    #[test]
+    fn everything_is_undone_and_saves_without_a_change_are_not_made() {
+        let (mut s, badge) = unlocked();
+        assert_eq!(call(&mut s, badge, SYSTEM_SAVED, b""), Ok(alloc::vec![0]));
+        s.save_new_changes().unwrap();
+        s.save_new_changes().unwrap();
+        assert_eq!(list(&mut s).len(), 2);
+        replace(&mut s, badge, b"logo.png");
+        s.save_new_changes().unwrap();
+        s.save_new_changes().unwrap();
+        let kept = list(&mut s);
+        assert_eq!(kept.len(), 4);
+        replace(&mut s, badge, b"wallpaper.png");
+        assert_eq!(call(&mut s, badge, SYSTEM_SAVED, b"").unwrap().len(), 33);
+
+        // Back to the logo alone, to nothing at all, and to the logo again.
+        let changes = |s: &mut Service| call(s, badge, SYSTEM_CHANGES, b"").unwrap();
+        let logo = b"\x01\x08logo.png".to_vec();
+        call(&mut s, badge, SYSTEM_UNDO, &kept[2].to_le_bytes()).unwrap();
+        assert_eq!(changes(&mut s), logo);
+        call(&mut s, badge, SYSTEM_UNDO, &[0; 8]).unwrap();
+        assert!(changes(&mut s).is_empty() && !starts_with(&mut s));
+        assert_eq!(list(&mut s), kept);
+        call(&mut s, badge, SYSTEM_UNDO, &kept[2].to_le_bytes()).unwrap();
+        assert_eq!(changes(&mut s), logo);
+        call(&mut s, badge, SYSTEM_UNDO, &kept[0].to_le_bytes()).unwrap();
+        assert!(changes(&mut s).is_empty());
+
+        let gone = kept[2].to_le_bytes();
+        assert_eq!(call(&mut s, badge, SYSTEM_UNDO, &gone), Err(ERR_NOT_FOUND));
+        assert_eq!(call(&mut s, badge, SYSTEM_UNDO, b"1"), Err(ERR_MALFORMED));
+        call(&mut s, badge, SYSTEM_LOCK, b"").unwrap();
+        for (op, payload) in [(SYSTEM_UNDO, &[0; 8][..]), (SYSTEM_USE, b"")] {
+            assert_eq!(call(&mut s, badge, op, payload), Err(ERR_SYSTEM_LOCKED));
+        }
+    }
+
+    #[test]
+    fn two_failed_starts_leave_the_changes_out_until_the_user_acts() {
+        let (mut s, badge) = unlocked();
+        // Without changes nothing is counted.
+        for _ in 0..5 {
+            assert!(!starts_with(&mut s) && !s.changes_skipped());
+        }
+        replace(&mut s, badge, b"logo.png");
+        // A start that worked in between begins the count anew.
+        assert!(starts_with(&mut s));
+        s.desktop_ran();
+        assert!(starts_with(&mut s) && starts_with(&mut s));
+        assert!(!starts_with(&mut s) && s.changes_skipped());
+        // To have run without them says nothing about them.
+        s.desktop_ran();
+        assert!(!starts_with(&mut s));
+        let state = call(&mut s, badge, SYSTEM_CHANGES, b"").unwrap();
+        assert_eq!(state[0], CHANGE_SET_ASIDE);
+        assert_eq!(call(&mut s, badge, SYSTEM_SAVED, b"").unwrap()[0], 1);
+
+        call(&mut s, badge, SYSTEM_USE, b"").unwrap();
+        assert!(starts_with(&mut s) && starts_with(&mut s) && !starts_with(&mut s));
+        // Any change counts as trying again.
+        replace(&mut s, badge, b"wallpaper.png");
+        assert!(starts_with(&mut s) && starts_with(&mut s));
+
+        // The count is on the disk, and the next start of the service knows it.
+        let mut s = Service::mount(s.fs.take().unwrap().into_device(), 900).unwrap();
+        s.show_assets(assets(LOGO));
+        assert!(s.changes_skipped() && !starts_with(&mut s));
+    }
+
+    #[test]
+    fn a_start_without_the_changes_counts_nothing() {
+        let (mut s, badge) = unlocked();
+        replace(&mut s, badge, b"logo.png");
+        assert!(starts_with(&mut s));
+        s.use_changes(false);
+        for _ in 0..3 {
+            assert!(!starts_with(&mut s));
+        }
+        s.desktop_ran();
+        s.use_changes(true);
+        assert!(starts_with(&mut s) && !starts_with(&mut s));
+    }
+
     fn write(s: &mut Service, path: &[u8], data: &[u8]) {
         for (i, part) in data.chunks(2048).enumerate() {
             let at = (i as u64 * 2048).to_le_bytes();
@@ -679,7 +915,8 @@ mod tests {
         s.use_changes(false);
         assert_eq!(read(&mut s, ASSET), LOGO);
         assert_eq!(own(&mut s, ASSET), Ok(0));
-        assert_eq!(call(&mut s, home, SYSTEM_CHANGES, b""), Ok(used));
+        let unused = [&[CHANGE_SET_ASIDE], &used[1..]].concat();
+        assert_eq!(call(&mut s, home, SYSTEM_CHANGES, b""), Ok(unused));
         s.use_changes(true);
         call(&mut s, home, SYSTEM_RESTORE, b"logo.png").unwrap();
         assert_eq!(read(&mut s, ASSET), LOGO);

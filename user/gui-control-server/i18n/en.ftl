@@ -76,3 +76,6 @@ window-trusted-mark = System
 
 # An app crashed (DOS-202): a fault, or a panic. { $app } is its menu label.
 app-stopped-unexpectedly = { $app } stopped unexpectedly
+
+# The user's own system files are left out, because the desktop did not last a minute with them, twice (ADR-0064).
+system-files-skipped = Your own system files are not used: the desktop stopped twice. See System in Files.

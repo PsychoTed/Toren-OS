@@ -76,3 +76,6 @@ window-trusted-mark = System
 
 # Eine App ist abgestürzt (DOS-202). { $app } ist ihr Name im Menü.
 app-stopped-unexpectedly = { $app } wurde unerwartet beendet
+
+# Die eigenen Systemdateien werden weggelassen: Der Desktop hielt damit zweimal keine Minute (ADR-0064).
+system-files-skipped = Ihre eigenen Systemdateien sind außer Gebrauch: Der Desktop endete zweimal. Siehe System in Dateien.

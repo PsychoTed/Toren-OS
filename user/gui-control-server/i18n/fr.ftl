@@ -76,3 +76,6 @@ window-trusted-mark = Système
 
 # Une application a planté (DOS-202). { $app } est son nom dans le menu.
 app-stopped-unexpectedly = { $app } s'est arrêté de manière inattendue
+
+# Les fichiers du système propres à l'utilisateur sont écartés : le bureau n'a pas tenu une minute, deux fois (ADR-0064).
+system-files-skipped = Vos fichiers du système ne servent pas : le bureau s'est arrêté deux fois. Voir Système dans Fichiers.

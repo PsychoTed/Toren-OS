@@ -132,21 +132,35 @@ fn commands(files: &Files) -> Element<'_, Msg> {
             ),
         ]);
     }
+    if files.shown == Shown::Saved {
+        let chosen = files.may_undo() && files.chosen_state().is_some();
+        return command_row(&[
+            (ids::GO_BACK, chosen, Msg::Undo),
+            (ids::CANCEL, true, Msg::Back),
+        ]);
+    }
     if files.looking() {
         return match files.lock {
             SystemLock::Locked => {
                 command_row(&[(ids::SYSTEM_UNLOCK, files.may_unlock(), Msg::Unlock)])
             }
             SystemLock::Waits(_) => command_row(&[(ids::CANCEL, true, Msg::Lock)]),
-            SystemLock::Unlocked(_) => command_row(&[
-                (ids::REPLACE, files.may_replace(), Msg::Replace),
-                (
-                    ids::RESTORE_ORIGINAL,
-                    files.may_restore_original(),
-                    Msg::RestoreOriginal,
-                ),
-                (ids::LOCK_NOW, true, Msg::Lock),
-            ]),
+            SystemLock::Unlocked(_) => {
+                let mut items = vec![
+                    (ids::REPLACE, files.may_replace(), Msg::Replace),
+                    (
+                        ids::RESTORE_ORIGINAL,
+                        files.may_restore_original(),
+                        Msg::RestoreOriginal,
+                    ),
+                    (ids::UNDO_CHANGES, files.may_undo(), Msg::Saved),
+                    (ids::LOCK_NOW, true, Msg::Lock),
+                ];
+                if files.saved.skipped {
+                    items.insert(3, (ids::USE_AGAIN, files.may_undo(), Msg::UseAgain));
+                }
+                command_row(&items)
+            }
         };
     }
     if files.closed() {
@@ -225,6 +239,9 @@ fn folder(files: &Files) -> Element<'_, Msg> {
     }
     if files.closed() {
         return message(ids::APPS_CLOSED, Some(ids::APPS_CLOSED_HELP));
+    }
+    if files.shown == Shown::Saved {
+        return states(files);
     }
     let trash = files.shown == Shown::Trash;
     let (order, descending) = files.order();
@@ -340,6 +357,32 @@ fn folder(files: &Files) -> Element<'_, Msg> {
     column(vec![headings, Element::from(entries).id("files")]).spacing(4)
 }
 
+/// What the system's changes can go back to.
+fn states(files: &Files) -> Element<'_, Msg> {
+    let states: Vec<(u64, u64)> = files.states().collect();
+    let entries = list(states.len(), move |index| {
+        let text = match states[index] {
+            (0, _) => Text::id(ids::STATE_ORIGINAL),
+            (_, at) => Text::id(ids::STATE_AT).with("time", format::time(at)),
+        };
+        label(text).align(Align::Start).truncate()
+    })
+    .row_height(ROW)
+    .name(Text::id(ids::STATES))
+    .selected(files.selected)
+    .on_select(Msg::Select)
+    .on_activate(Msg::Open);
+    column(vec![
+        label(Text::id(ids::STATES))
+            .align(Align::Start)
+            .color(Role::TextDim)
+            .truncate()
+            .length(Length::Fixed(ROW)),
+        Element::from(entries).id("files"),
+    ])
+    .spacing(4)
+}
+
 /// What the user is asked, with the buttons that answer it.
 fn question<'a>(asked: Element<'a, Msg>, yes: MsgId, on: bool) -> Element<'a, Msg> {
     let answer = |name: MsgId, on: bool, message: Msg| {
@@ -405,6 +448,17 @@ fn answer(files: &Files) -> Element<'_, Msg> {
             };
             question(line(text, Role::Warning), ids::REMOVE_FOR_GOOD, true)
         }
+        (Some(Ask::Undo { state, later }), ..) => {
+            let text = match state {
+                (0, _) => Text::id(ids::UNDO_ALL_QUESTION),
+                (_, at) => Text::id(match later {
+                    true => ids::UNDO_LATER_QUESTION,
+                    false => ids::UNDO_QUESTION,
+                })
+                .with("time", format::time(*at)),
+            };
+            question(line(text, Role::Warning), ids::GO_BACK, true)
+        }
         (None, Some(job), _) => row(vec![
             line(
                 Text::id(job.label).with("n", job.work.done as i64),
@@ -426,6 +480,10 @@ fn answer(files: &Files) -> Element<'_, Msg> {
                 files.entries.len()
             };
             let text = match count {
+                _ if files.shown == Shown::Saved => Text::id(ids::STATES_HELP),
+                _ if files.saved.skipped && files.looking() && files.lock == SystemLock::Locked => {
+                    Text::id(ids::SYSTEM_SKIPPED)
+                }
                 _ if files.closed() => match files.lock {
                     SystemLock::Waits(_) => Text::id(ids::SYSTEM_WAITS),
                     _ => Text::data(""), // i18n: data (the window says it)

@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 use core::time::Duration;
 use toren_gui::app::{
     Activity, App, Element, EntryKind, FileError, Home, HomeEntry, Key, KeyEvent, Modifiers, MsgId,
-    Named, PickError, SystemLock, Task, Text, Timer, WindowSpec, every,
+    Named, PickError, SystemLock, SystemSaved, Task, Text, Timer, WindowSpec, every,
 };
 
 /// What a place in the sidebar shows, and what the window shows now.
@@ -22,6 +22,8 @@ pub enum Shown {
     /// the root. In the window: the open folder, whatever it is.
     Folder(&'static [u8]),
     Trash,
+    /// The states of the system's changes to go back to. Not a place.
+    Saved,
     /// There is nothing there yet.
     Network,
 }
@@ -140,6 +142,12 @@ pub enum Msg {
     Replace,
     /// The original of the chosen file of the system again.
     RestoreOriginal,
+    /// Show the states of the system's changes to go back to.
+    Saved,
+    /// Go back to the chosen one.
+    Undo,
+    /// Use the changes again that the desktop did not start with.
+    UseAgain,
     /// Yes to the name being typed or the question asked.
     Confirm,
     Cancel,
@@ -175,6 +183,12 @@ pub enum Ask {
         name: Option<Vec<u8>>,
         ids: Vec<u64>,
     },
+    /// Go back to this state of the system's changes: number and time, 0 for the originals.
+    Undo {
+        state: (u64, u64),
+        /// Later states are lost.
+        later: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -199,6 +213,8 @@ pub struct Files {
     pub lock: SystemLock,
     /// The names in [`ASSETS`] with a file of the user's, and whether it is used.
     pub changes: Vec<(Vec<u8>, bool)>,
+    /// What the changes can go back to, and whether they are left out.
+    pub saved: SystemSaved,
     /// The folder of the system to show once it is there.
     wanted: Vec<u8>,
     /// The open folder below the home, empty for the home itself. With a `/`
@@ -235,6 +251,7 @@ impl Default for Files {
             system: None,
             lock: SystemLock::Locked,
             changes: Vec::new(),
+            saved: SystemSaved::default(),
             wanted: Vec::new(),
             folder: Vec::new(),
             shown: FOLDER,
@@ -326,6 +343,47 @@ impl Files {
         self.changes.iter().find(of).map(|(_, used)| *used)
     }
 
+    /// The user can go back in the system's changes now.
+    pub fn may_undo(&self) -> bool {
+        self.free()
+            && (self.looking() || self.shown == Shown::Saved)
+            && matches!(self.lock, SystemLock::Unlocked(_))
+    }
+
+    /// The states in the order of the list: the latest first, and last the originals.
+    pub fn states(&self) -> impl Iterator<Item = (u64, u64)> {
+        self.saved.states.iter().rev().copied().chain([(0, 0)])
+    }
+
+    /// The chosen state.
+    pub fn chosen_state(&self) -> Option<(u64, u64)> {
+        self.states()
+            .nth(self.selected?)
+            .filter(|_| self.shown == Shown::Saved)
+    }
+
+    fn show_saved(&mut self) -> Task {
+        self.shown = Shown::Saved;
+        self.selected = None;
+        self.ask = None;
+        self.notice = None;
+        match self.refresh() {
+            Task::None => Task::ScrollTo("files", 0),
+            task => task,
+        }
+    }
+
+    /// The end of a change to all of the system's changes: back to the folder, which says so.
+    fn all_changed(&mut self, result: Result<(), FileError>, done: Text) -> Task {
+        self.shown = FOLDER;
+        self.selected = None;
+        let task = self.after(result);
+        if result.is_ok() {
+            self.notice = Some((done, false));
+        }
+        task
+    }
+
     /// Ask for an unlock, or only look whether there is one.
     fn look_at_lock(&mut self, ask: bool) -> Task {
         let Some(home) = &self.home else {
@@ -338,6 +396,12 @@ impl Files {
                 }
                 let was = self.closed();
                 self.lock = lock;
+                if self.shown == Shown::Saved && !matches!(lock, SystemLock::Unlocked(_)) {
+                    self.shown = FOLDER;
+                    self.selected = None;
+                    self.ask = None;
+                    return self.refresh();
+                }
                 // The apps' data opens or closes. A question about it is over.
                 if self.closed() != was {
                     self.ask = None;
@@ -357,7 +421,10 @@ impl Files {
         self.lock = SystemLock::Locked;
         match self.home.as_ref().map(Home::lock_system) {
             Some(Err(error)) => self.failed(error),
-            _ if self.private() => self.refresh(),
+            _ if self.private() || self.shown == Shown::Saved => {
+                self.shown = FOLDER;
+                self.refresh()
+            }
             _ => Task::None,
         }
     }
@@ -484,6 +551,10 @@ impl Files {
         if self.shown == Shown::Trash {
             return self.refresh_trash();
         }
+        if self.shown == Shown::Saved {
+            self.read_changes();
+            return Task::None;
+        }
         if self.home.is_none() {
             return Task::None;
         }
@@ -516,11 +587,16 @@ impl Files {
         }
     }
 
-    /// Which of the shown files are the user's own. Without an answer none is marked.
+    /// Which of the shown files are the user's own, and what there is to go back to. Without an answer
+    /// none is marked.
     fn read_changes(&mut self) {
         self.changes = match &self.home {
             Some(home) if self.folder == ASSETS => home.system_changes().unwrap_or_default(),
             _ => Vec::new(),
+        };
+        self.saved = match &self.home {
+            Some(home) if in_system(&self.folder) => home.system_saved().unwrap_or_default(),
+            _ => SystemSaved::default(),
         };
     }
 
@@ -813,6 +889,14 @@ impl Files {
                     task => task,
                 }
             }
+            Ask::Undo { state, .. } => {
+                let done = match state {
+                    (0, _) => Text::id(ids::UNDONE_ALL),
+                    (_, at) => Text::id(ids::UNDONE).with("time", format::time(at)),
+                };
+                let result = home.undo_system(state.0);
+                self.all_changed(result, done)
+            }
             Ask::Purge { ids: purged, .. } => {
                 match self.start(ids::REMOVING, Work::purge(purged.into_iter())) {
                     Task::None => Task::Focus("files"),
@@ -820,6 +904,16 @@ impl Files {
                 }
             }
         }
+    }
+
+    fn ask_undo(&mut self) -> Task {
+        let Some(state) = self.chosen_state().filter(|_| self.may_undo()) else {
+            return Task::None;
+        };
+        let later = state.0 != 0 && self.selected != Some(0);
+        self.ask = Some(Ask::Undo { state, later });
+        self.notice = None;
+        Task::Unfocus
     }
 
     /// Say why the file [`Self::open`] asked for did not open.
@@ -836,6 +930,9 @@ impl Files {
         if self.shown == Shown::Trash {
             self.notice = Some((Text::id(ids::RESTORE_FIRST), false));
             return Task::None;
+        }
+        if self.shown == Shown::Saved {
+            return self.ask_undo();
         }
         let Some(entry) = self.entries.get(index) else {
             return Task::None;
@@ -984,6 +1081,7 @@ impl App for Files {
             Msg::Entries => {
                 let empty = match self.shown {
                     Shown::Trash => self.thrown.is_empty(),
+                    Shown::Saved => false,
                     _ => self.entries.is_empty(),
                 };
                 if self.selected.is_none() && !empty {
@@ -1074,6 +1172,14 @@ impl App for Files {
             Msg::Paste if self.ready() => return self.paste(),
             Msg::Paste | Msg::Replace if self.may_replace() => return self.change_system(false),
             Msg::RestoreOriginal if self.may_restore_original() => return self.change_system(true),
+            Msg::Saved if self.may_undo() => return self.show_saved(),
+            Msg::Undo => return self.ask_undo(),
+            Msg::UseAgain if self.may_undo() && self.saved.skipped => {
+                if let Some(home) = &self.home {
+                    let result = home.use_system();
+                    return self.all_changed(result, Text::id(ids::USED_AGAIN));
+                }
+            }
             Msg::Unlock if self.may_unlock() => {
                 self.notice = None;
                 return self.look_at_lock(true);
@@ -1119,6 +1225,8 @@ impl App for Files {
             | Msg::Copy
             | Msg::Paste
             | Msg::Unlock
+            | Msg::Saved
+            | Msg::UseAgain
             | Msg::Replace
             | Msg::RestoreOriginal => {}
         }
