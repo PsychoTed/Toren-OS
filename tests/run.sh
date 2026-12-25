@@ -351,14 +351,18 @@ extra_boot() {
     timeout "$TIMEOUT" qemu-system-x86_64 -M "$machine" -cpu "$cpu" -m "$memory" -smp "$smp" \
         "${devices[@]}" "${cd[@]}" -no-reboot -display none -serial "file:$OUT/$name-$1.log" \
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 "${fwflag[@]}" >/dev/null 2>&1
-    [[ $? = 33 ]]
+    local rc=$?
+    [[ $rc = 33 ]] && return
+    # 0: the guest reset itself (-no-reboot), 124: timeout, 134 and 139: QEMU crashed.
+    echo "TEST: boot $1 ended with QEMU exit code $rc" >> "$OUT/$name-$1.log"
+    return 1
 }
 
 # `install-by-hand`: the ISO of `make iso`, a disk, and a keyboard (tests/install_by_hand.py).
 install_by_hand_case() {
     local name=$1 cpu=$2 smp=$3 dir="$OUT/$1" start=$SECONDS verdict=OK
     rm -rf "$dir" && mkdir -p "$dir"
-    timeout $((5 * TIMEOUT)) python3 -I tests/install_by_hand.py "$dir" "$ISO" "$KERNEL" \
+    timeout $((5 * TIMEOUT)) python3 -I tests/install_by_hand.py "$dir" "$ISO" "$ISO_ROOT/boot/kernel" \
         qemu-system-x86_64 -M q35 -cpu "$cpu" -m 512M -smp "$smp" -bios "$OVMF" \
         > "$OUT/$name.log" 2>&1 || verdict="FAIL (the end of $OUT/$name.log says where)"
     rm -f "$dir"/*.raw "$dir"/*.img
