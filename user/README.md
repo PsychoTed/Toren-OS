@@ -144,6 +144,10 @@ or more each get their own mapping, `tfs-server/src/heap.rs`). A password slot t
 skipped (error 16); the recovery key needs no Argon2id. Only `unlock` (below) gets a sender on
 `tfs-unlock`.
 
+**What comes with Toren (`tfs-server/src/shipped.rs`).** `/system/assets` lists `logo.png` (in the program itself)
+and, in a boot with a desktop, `wallpaper.png` (the boot module, given as `wallpaper` with its length in the argument
+`wallpaper=<bytes>`). They are not on the volume. `LIST`, `READ` and read grants see them; every change is refused.
+
 **Per-object access for the powerbox (ADR-0037).** A fifth endpoint, `tfs-powerbox` (RECEIVE and
 SEND, transferable, since a badged child needs its parent's SEND; its own thread on a 256 KiB stack at `0x300C_4000`), serves the powerbox. Unbadged
 it is an ordinary client (`tfs`'s path ops, never the settings directories) plus `GRANT` (op 10):
@@ -170,6 +174,11 @@ in memory and are gone at restart. The client side is the L3 crate `toren-fs` (`
 `Grantor`). The kernel gives an unbadged sender only to the powerbox (`apps/powerbox`) and to the
 test case `tfs`, whose `tfs-client powerbox-check <folder>` grants a folder and then works only
 through the badged capabilities.
+
+**Snapshots of changes to the system.** `CHANGES_SAVE`, `_LIST`, `_BACK` and `_FORGET` (ops 15-18, the
+powerbox alone; `tfs-server/src/changes.rs`) save the volume `system-local` as it is, list the ten latest,
+go back to one and remove one (ADR-0064). The first save makes the volume. The user's files are in another
+volume and never go back. Nothing uses these ops yet.
 
 **Folders for Linux programs.** `TREE` (op 14, path based) opens a folder as a *tree*: the server makes
 an endpoint for it and replies with a transferable SEND capability and the folder's object number. The

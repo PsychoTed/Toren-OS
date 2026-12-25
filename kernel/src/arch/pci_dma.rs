@@ -1,6 +1,6 @@
-//! Ownership of direct physical DMA backing through PCI assignment retirement.
-//! Buffers with IOMMU mappings require separate proof of unmap and completed
-//! invalidation before entering the allocator.
+//! Ownership of DMA backing through PCI assignment retirement. Pages go back to the allocator
+//! when the device is verified to be reset, or when an IOMMU has confirmed that the device does not
+//! reach them. With an IOMMU before the device, both are asked for if the device can be reset.
 
 
 use crate::mm::frame::{self, PhysicalBlock};
@@ -124,14 +124,15 @@ struct Buffer {
 
 /// Returns the buffer's address for the device.
 pub(super) fn commit(staged: Staged) -> Result<u64, Staged> {
-    let offset = super::dma_offset(staged.address);
     let mut buffers = BUFFERS.lock();
     if buffers.try_reserve(1).is_err() {
         return Err(staged);
     }
+    let Some(seen) = super::dma_address(staged.address, staged.backing.phys(), staged.backing.pages() * crate::mm::PAGE_SIZE) else {
+        return Err(staged);
+    };
     let Staged { address, backing, charge } = staged;
     backing.pin();
-    let seen = backing.phys() + offset;
     buffers.push(Buffer { address, backing, owner: Owner::Driver { _charge: charge } });
     Ok(seen)
 }
@@ -167,15 +168,22 @@ pub(super) fn needs_reset(address: Address) -> bool {
 }
 
 pub(super) fn reclaim(reset: super::pci::VerifiedDirectDmaReset) {
-    let address = reset.address();
+    reclaim_detached(reset.address());
+}
+
+/// As [`reclaim`], when `dma_detach` has answered `Confirmed`. `true` if the device had known the
+/// address of any of them.
+pub(super) fn reclaim_detached(address: Address) -> bool {
+    let mut exposed = false;
     loop {
         let buffer = {
             let mut buffers = BUFFERS.lock();
             let Some(index) = buffers.iter().position(|buffer| buffer.address == address) else {
-                break;
+                return exposed;
             };
             buffers.swap_remove(index)
         };
+        exposed |= buffer.backing.pinned();
         buffer.backing.state.store(RECLAIMABLE, Ordering::Release);
         drop(buffer);
     }

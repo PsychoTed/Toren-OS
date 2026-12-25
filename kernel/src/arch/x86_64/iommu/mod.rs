@@ -1,10 +1,20 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! IOMMUs (Intel VT-d and AMD-Vi), ADR-0062 step 1: find them and read what they can do. Nothing
-//! is written to them, so they protect nothing yet.
+//! IOMMUs (Intel VT-d and AMD-Vi), ADR-0062. Intel's are used ([`active`]): a device reaches the
+//! memory that its driver was given and no other. AMD's are found and described, not used yet.
 
+mod active;
+#[cfg(feature = "selftest")]
+pub mod attack;
+mod domain;
+mod intel;
+mod routes;
 mod tables;
 
+pub use active::{State, address, attach, detach, passes, start, status, watched};
+#[cfg(feature = "selftest")]
+pub use active::translates;
+pub use routes::{Bridge, Kind, Place};
 pub use tables::{Covers, Range, Unit, Vendor};
 
 use crate::mm::PAGE_SIZE;
@@ -33,7 +43,7 @@ pub struct Iommu {
 static FOUND: Mutex<Option<Iommu>> = Mutex::new(None);
 
 /// Take what is needed from the firmware's table, which is not kept, and read the units'
-/// registers. Runs once, before other cores and drivers start.
+/// registers. Runs once, before other cores and drivers start. [`start`] turns them on.
 pub fn init(vendor: Vendor, table: &[u8]) {
     let nothing = |why| crate::skipped::note("IOMMU table", 1, 0, why);
     let found = match tables::parse(vendor, table) {
@@ -50,10 +60,13 @@ pub fn init(vendor: Vendor, table: &[u8]) {
     if units.try_reserve_exact(described.len()).is_err() {
         return nothing("no memory");
     }
-    units.extend(described.into_iter().map(|unit| (unit, registers(vendor, &unit))));
+    units.extend(described.into_iter().map(|unit| {
+        let registers = registers(vendor, &unit);
+        (unit, registers)
+    }));
     let readable = units.iter().filter(|(_, registers)| registers.is_some()).count();
     crate::skipped::note("IOMMU registers", units.len() as u64, readable as u64, "in memory or no answer");
-    crate::println!("IOMMU: {vendor:?}, {} unit(s), {} reserved range(s), not used yet", units.len(), ranges.len());
+    crate::println!("IOMMU: {vendor:?}, {} unit(s), {} reserved range(s)", units.len(), ranges.len());
     *FOUND.lock() = Some(Iommu { vendor, interrupts, opt_out, units, ranges });
 }
 

@@ -68,6 +68,8 @@ Three ways were considered. John chose the first.
    - The home inside it (`/user`) opens as the home, where the user can change things.
    - A file opens in its app as in section 7. Its path then starts with `/`, and the app gets that one
      file to read.
+   - `/system/assets` shows the logo and the wallpaper of the running system. They are not on the volume:
+     `tfs-server` shows its own copy of the logo and the wallpaper's boot module, read only for everybody.
    - Copying from the system to the home is not possible yet: a copy works inside one grant (section 6).
    - Changing system files is left out on purpose. John decided the direction on 2026-12-25: the user may do
      it after unlocking with the password in a trusted dialog, for a limited time, and after a snapshot. That

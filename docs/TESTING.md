@@ -313,6 +313,7 @@ first successful USB boot on real hardware.
 | `text_kib`, `rodata_kib`, `data_kib`, `bss_kib` | Same per section: code, constants, initialized data, zeroed data | measured |
 | `ram_used_kib` | Physical memory taken by the kernel from the allocator at rest after boot (heap, page tables, stacks), 512 MiB RAM, one core. 0.2.1: 1,244 KiB | measured (hard 1,370 until #592) |
 | `ram_kernel_kib` | `ram_used_kib` without page tables. The same on every run; the page tables are not (random heap and stack placement, boot module layout in the direct map) | hard 1,242 |
+| `ram_iommu_kib` | What the tables of an Intel IOMMU take with one disk driver, from `hwinfo` in the case `tfs-disk-iommu-intel` | hard 48 |
 | `page_tables_kib` | The page tables in `ram_used_kib`, 4 KiB each | hard 192 (catches a leak) |
 | `heap_kib` | The heap's size at rest (included in `ram_used_kib`) | measured |
 | `ram_per_cpu_kib` | Extra RAM per core: (4 cores − 1 core) / 3 | measured |
@@ -368,7 +369,7 @@ only the sizes exist.
 | Syscalls | Random and invalid arguments return error code, never kernel crash (I8) | 0.4 |
 | Capabilities | Unauthorized operations are denied (I1), no privilege escalation (I2, I3), revocation reaches all descendants (I5) | 0.5 |
 | IPC | Malformed messages cannot crash the kernel or service | 0.5 |
-| Drivers | A driver crash is isolated and the driver can be restarted. DMA outside assigned region is stopped by IOMMU (I7) | 0.6 |
+| Drivers | A driver crash is isolated and the driver can be restarted. DMA outside assigned region is stopped by IOMMU (I7; `attack-iommu-intel`) | 0.6 |
 | Filesystem | Interrupted writes yield latest committed state. Tampered blocks are detected (D1). Nonce rule (D2) | The TFS library |
 | Recovery | `tfs-recovery` reads test images from all earlier format versions (D3) | The TFS library |
 | Updates | Corrupt, wrongly signed and older versions are denied. A/B rolls back after failed boot | 0.8 |
@@ -387,8 +388,14 @@ The case `hwtest-usb-log` runs the same test in QEMU on every pull request, with
 system, with nothing outside the partition changed (DOS-235).
 `hwtest-skipped-acpi` is the same with 60 extra ACPI tables, more than the kernel keeps: the boot log,
 `hwinfo` and the summary's `Warnings` row must all say so, while the plain case must report none (DOS-239).
-`tfs-disk-iommu-intel` and `tfs-disk-iommu-amd` give the machine an IOMMU, which Toren finds and does not use:
-`hwinfo` must show it with what its registers say, and the disk must work as without one. The tables are untrusted
+`tfs-disk-iommu-intel` and `tfs-disk-iommu-amd` give the machine an IOMMU. Toren uses Intel's and only finds AMD's:
+`hwinfo` must say so with what the registers say, and the disk must work as without one. In `tfs-disk-iommu-intel-past` the
+virtual disk goes past the IOMMU, which the kernel must notice. `TEST_IOMMU=1 make test` runs every x86 case with Intel's, except those that check a computer without one and those on QEMU's older machine type.
+`pci-device-legacy-iommu-intel` checks that the memory of a device whose reset fails is free again once the IOMMU has cut the device off,
+and that the device stays in quarantine.
+`attack-iommu-intel` lets a device copy to and from a page of the kernel. The page must be unchanged, the attempt reported, and after
+the device is detached it must not reach its old buffer either. `attack-no-iommu` and `attack-iommu-intel-off` (`iommu=off`) run
+the same attack and must find the page overwritten, or the first would prove nothing. The tables are untrusted
 input: `tools/kernel-host-tests` runs their parser on damaged ones.
 
 ## Crash logs

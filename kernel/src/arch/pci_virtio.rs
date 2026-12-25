@@ -11,7 +11,17 @@ const VIRTIO_BLOCK_MODERN: u16 = 0x1042;
 pub(super) const VENDOR_CAPABILITY: u8 = 0x09;
 const COMMON_CFG: u8 = 1;
 /// `device_status` in the common configuration structure.
-const DEVICE_STATUS: u64 = 0x14;
+pub(super) const DEVICE_STATUS: u64 = 0x14;
+/// VIRTIO_F_ACCESS_PLATFORM (bit 33, virtio 1.2 section 6): the device is behind the IOMMU like
+/// real ones. Without it a virtual device takes every address as a physical one. This is the bit
+/// in the second half of the features.
+const ACCESS_PLATFORM: u32 = 1 << 1;
+/// What to write to `device_feature_select`, at 0, to see that half in `device_feature`, at 4.
+pub(super) const SECOND_HALF: u32 = 1;
+
+pub(super) fn uses_iommu(second_half: u32) -> bool {
+    second_half & ACCESS_PLATFORM != 0
+}
 /// Reset is complete when `device_status` reads 0. QEMU completes it
 /// synchronously; hardware virtio functions are given 100 ms.
 pub(super) const RESET_TIMEOUT_NS: u64 = 100_000_000;

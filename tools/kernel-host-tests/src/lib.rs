@@ -7,8 +7,14 @@ extern crate alloc;
 #[path = "../../../kernel/src/virtual_guest/lapic.rs"]
 pub mod lapic;
 
-#[path = "../../../kernel/src/arch/x86_64/iommu/tables.rs"]
-pub mod iommu_tables;
+/// As the modules know each other in the kernel.
+#[path = "../../../kernel/src/arch/x86_64/iommu"]
+pub mod iommu {
+    pub mod domain;
+    pub mod intel;
+    pub mod routes;
+    pub mod tables;
+}
 
 #[path = "../../../kernel/src/syslog/ring.rs"]
 pub mod syslog_ring;

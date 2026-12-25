@@ -113,6 +113,8 @@ group_boot() {
     { echo 'default_entry: 3'; sed 's/gui-desktop$/gui-demo nops2/' limine.conf; } > build/limine-gui-usb.conf
     make iso USER_FEATURES=gui-control-server/test-trace LIMINE_CONFIG=build/limine-gui-usb.conf ISO=build/toren-gui-usb.iso
     check build/toren-gui-usb.iso --test-boot-usb
+    # Keyboard, mouse and desktop with the device behind an IOMMU (ADR-0062).
+    check build/toren-gui-usb.iso --test-boot-usb --iommu
     make iso USER_FEATURES=gui-control-server/test-launcher-start-failure
     check $ISO --test-launcher-start-failure
     make iso USER_FEATURES=gui-control-server/test-budget,gui-control-client/test-budget

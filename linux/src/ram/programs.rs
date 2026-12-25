@@ -145,6 +145,15 @@ impl ProgramTable {
         self.get(pid).parent
     }
 
+    /// Whether `pid` is `from`, or was started by it or by one that it started, as far as those still run.
+    pub fn descends(&self, pid: u32, from: u32) -> bool {
+        let parent = |pid: &u32| self.programs.get(pid).map(|program| program.parent);
+        let mut line = core::iter::successors(Some(pid), parent);
+        // Never longer than all programs and what is above them.
+        let most = self.programs.len().saturating_add(1);
+        line.by_ref().take(most).any(|above| above == from)
+    }
+
     pub fn group(&self, of: u32) -> Result<u32, HostError> {
         self.programs
             .get(&of)

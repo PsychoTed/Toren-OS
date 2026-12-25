@@ -14,6 +14,7 @@
 //! crash leaves the old or the new contents. A temporary file and `RENAME` would give it a new
 //! object number instead.
 
+use super::shipped::is_shipped;
 use super::{Code, Service, code};
 use crate::access::{self, APPS_ROOT, Access, PROTECTED_ROOTS, TRASH_ROOT};
 use crate::protocol::{
@@ -176,8 +177,8 @@ impl<D: BlockDevice> Service<D> {
     }
 
     /// Handle one request on `tfs-powerbox`. `badge` 0 is the powerbox itself: the path ops of
-    /// an ordinary client (and its private directory) plus `GRANT`, `GRANT_OBJECT`, `REVOKE`
-    /// and `REVOKE_APP`. Any other badge may only use the object ops, on its own row.
+    /// an ordinary client (and its private directory) plus `GRANT`, `GRANT_OBJECT`, `REVOKE`,
+    /// `REVOKE_APP` and the `CHANGES_*` ops. Any other badge may only use the object ops, on its own row.
     pub fn handle_powerbox(
         &mut self,
         badge: u64,
@@ -186,13 +187,21 @@ impl<D: BlockDevice> Service<D> {
         out: &mut [u8],
         now_ns: u64,
     ) -> Answer {
-        use crate::protocol::{GRANT, GRANT_OBJECT, LIST_BELOW, REVOKE, REVOKE_APP, TRASH_LIST};
+        use crate::protocol::{
+            CHANGES_BACK, CHANGES_FORGET, CHANGES_LIST, CHANGES_SAVE, GRANT, GRANT_OBJECT,
+            LIST_BELOW, REVOKE, REVOKE_APP, TRASH_LIST,
+        };
         let done = |(op, len)| Answer {
             op,
             len,
             mint: None,
         };
-        if badge == 0 && !matches!(op, GRANT | GRANT_OBJECT | REVOKE | REVOKE_APP) {
+        let own = matches!(op, GRANT | GRANT_OBJECT | REVOKE | REVOKE_APP);
+        let changes = matches!(
+            op,
+            CHANGES_SAVE | CHANGES_LIST | CHANGES_BACK | CHANGES_FORGET
+        );
+        if badge == 0 && !own && !changes {
             return done(self.handle(Access::Powerbox, op, payload, out, now_ns));
         }
         // A list changes nothing, and what it kept for its next part must stay.
@@ -204,6 +213,7 @@ impl<D: BlockDevice> Service<D> {
         }
         let result = if badge == 0 {
             match op {
+                _ if changes => self.changes(op, payload, out).map(|len| (len, None)),
                 GRANT => self.grant(payload, out),
                 GRANT_OBJECT => self.grant_object(payload, out),
                 REVOKE => match <[u8; 8]>::try_from(payload) {
@@ -234,9 +244,11 @@ impl<D: BlockDevice> Service<D> {
         let write = write_right(rights)?;
         let app = u64_at(payload, 1)?;
         let path = super::path(&payload[9..])?;
-        let (fs, vol) = self.fs()?;
-        let obj = fs.resolve(vol, path).map_err(code)?;
-        let kind = fs.stat(vol, obj).map_err(code)?.kind;
+        let obj = self.look(path)?;
+        let kind = self.info(obj)?.kind;
+        if write && is_shipped(obj) {
+            return Err(ERR_DENIED);
+        }
         // A file as `tfs` would read or write it; a folder as `tfs` would list it. What is
         // opened or created below a folder is checked against the settings directories by
         // object ([`Self::protected_objects`]).
@@ -248,7 +260,7 @@ impl<D: BlockDevice> Service<D> {
         };
         access::check(Access::General, as_op, &[path])?;
         let (parent, name) = match super::split(path) {
-            Ok((folder, name)) => (fs.resolve(vol, folder).map_err(code)?, name.to_vec()),
+            Ok((folder, name)) => (self.look(folder)?, name.to_vec()),
             Err(_) => (obj, b"/".to_vec()),
         };
         self.granted(obj, parent, kind, write, app, name, out)
@@ -376,21 +388,20 @@ impl<D: BlockDevice> Service<D> {
         match op {
             STAT if payload.is_empty() => {
                 let name = row.name.clone();
-                let (fs, vol) = self.fs()?;
-                let inode = fs.stat(vol, obj).map_err(code)?;
+                let info = self.info(obj)?;
                 let rights = if write {
                     RIGHT_READ | RIGHT_WRITE
                 } else {
                     RIGHT_READ
                 };
-                let size = if inode.kind == ObjKind::File {
-                    inode.size
+                let size = if info.kind == ObjKind::File {
+                    info.size
                 } else {
                     0
                 };
-                put(out, 0, &[kind_byte(inode.kind), rights])?;
+                put(out, 0, &[kind_byte(info.kind), rights])?;
                 put(out, 2, &size.to_le_bytes())?;
-                put(out, 10, &inode.mtime_ns.to_le_bytes())?;
+                put(out, 10, &info.mtime_ns.to_le_bytes())?;
                 Ok((put(out, 18, &name)?, None))
             }
             READ_AT => {
@@ -414,6 +425,9 @@ impl<D: BlockDevice> Service<D> {
                     return Err(ERR_DENIED);
                 }
                 let (child, child_kind, name) = self.walk(obj, &payload[1..])?;
+                if child_write && is_shipped(child) {
+                    return Err(ERR_DENIED);
+                }
                 let badge = self.grants.insert(Grant {
                     obj: child,
                     kind: child_kind,
@@ -595,30 +609,24 @@ impl<D: BlockDevice> Service<D> {
             Some(entries) => entries,
             None => {
                 let closed = self.protected_objects()?;
-                let (fs, vol) = self.fs()?;
-                let mut entries = fs.read_dir(vol, dir).map_err(code)?;
+                let mut entries = self.entries(dir)?;
                 entries.retain(|e| !closed.contains(&e.obj));
                 entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
                 entries
             }
         };
-        let (fs, vol) = self.fs()?;
         let total = u32::try_from(entries.len()).map_err(|_| ERR_INTERNAL)?;
         let mut at = put(out, 0, &total.to_le_bytes())?;
         for e in entries.iter().skip(start) {
             if at + TIMED_ENTRY_HEADER + e.name.len() > out.len() {
                 break;
             }
-            let inode = fs.stat(vol, e.obj).map_err(code)?;
-            let size = if e.kind == ObjKind::Dir {
-                0
-            } else {
-                inode.size
-            };
+            let info = self.info(e.obj)?;
+            let size = if e.kind == ObjKind::Dir { 0 } else { info.size };
             let name_len = u8::try_from(e.name.len()).map_err(|_| ERR_INTERNAL)?;
             at = put(out, at, &[kind_byte(e.kind), name_len])?;
             at = put(out, at, &size.to_le_bytes())?;
-            at = put(out, at, &inode.mtime_ns.to_le_bytes())?;
+            at = put(out, at, &info.mtime_ns.to_le_bytes())?;
             at = put(out, at, &e.name)?;
         }
         self.last_list = super::LastList {
@@ -712,7 +720,6 @@ impl<D: BlockDevice> Service<D> {
     /// directory. Returns the object, its kind and its last name.
     fn walk(&mut self, dir: u64, rel: &[u8]) -> Result<(u64, ObjKind, Vec<u8>), Code> {
         let settings = self.protected_objects()?;
-        let (fs, vol) = self.fs()?;
         let mut at = (dir, ObjKind::Dir);
         let mut last: &[u8] = &[];
         for (i, name) in rel.split(|&b| b == b'/').enumerate() {
@@ -723,10 +730,7 @@ impl<D: BlockDevice> Service<D> {
             if at.1 != ObjKind::Dir {
                 return Err(ERR_NOT_A_DIRECTORY);
             }
-            let entry = fs
-                .lookup(vol, at.0, name)
-                .map_err(code)?
-                .ok_or(ERR_NOT_FOUND)?;
+            let entry = self.find(at.0, name)?.ok_or(ERR_NOT_FOUND)?;
             if settings.contains(&entry.obj) {
                 return Err(ERR_DENIED);
             }
@@ -759,10 +763,13 @@ impl<D: BlockDevice> Service<D> {
 
     /// Would `name` in `dir` be a protected directory or one above it (`/system`, `/user`,
     /// `/user/settings`, `/config`, `/config/powerbox`)? `CREATE` must not put anything there,
-    /// as `tfs` may not (`access::check`).
+    /// as `tfs` may not (`access::check`). The same for what comes with Toren (`shipped.rs`).
     fn settings_link(&mut self, dir: u64, name: &[u8]) -> Result<bool, Code> {
+        if is_shipped(dir) {
+            return Ok(true);
+        }
         let (fs, vol) = self.fs()?;
-        for root in closed_roots() {
+        for root in closed_roots().chain([access::ASSETS_ROOT]) {
             let mut at = ROOT_OBJ;
             for part in root.split(|&b| b == b'/').filter(|p| !p.is_empty()) {
                 if at == dir && part == name {
@@ -1703,6 +1710,52 @@ mod tests {
                 Some(ERR_DENIED),
                 "{op}"
             );
+        }
+    }
+
+    #[test]
+    fn grants_reach_what_comes_with_toren_only_to_look() {
+        let mut s = service();
+        home(&mut s, RW);
+        s.show_assets(vec![crate::service::shipped::Asset {
+            name: b"logo.png",
+            data: b"picture",
+        }]);
+        // Before and after the volume has a `/system` of its own.
+        for _ in 0..2 {
+            let b = grant(&mut s, RW, 3, b"/");
+            assert!(names(&mut s, b, b"").contains(&b"system".to_vec()));
+            assert_eq!(names(&mut s, b, b"system"), [b"assets"]);
+            let logo = &list_below(&mut s, b, b"system/assets")[0];
+            assert_eq!((logo.0, logo.1), (KIND_FILE, 7));
+            let rel = &b"system/assets/logo.png"[..];
+            let opened = call(&mut s, b, OPEN, &[&[RIGHT_READ], rel].concat());
+            let stat = ok(&mut s, opened.0.mint.unwrap(), STAT, b"");
+            assert_eq!(&stat[..2], [KIND_FILE, RIGHT_READ]);
+            let file = grant(&mut s, RIGHT_READ, 4, b"/system/assets/logo.png");
+            assert_eq!(&ok(&mut s, file, READ_AT, &[0; 8])[8..], b"picture");
+            for (op, payload) in [
+                (OPEN, [&[RW], rel].concat()),
+                (OPEN, [&[RW], &b"system/assets"[..]].concat()),
+                (MKDIR_BELOW, b"system/assets/new".to_vec()),
+                (MKDIR_BELOW, b"system/assets".to_vec()),
+                (REMOVE_BELOW, rel.to_vec()),
+                (RENAME_BELOW, two(rel, b"mine.png")),
+                (RENAME_BELOW, two(b"user/a.txt", rel)),
+            ] {
+                let reply = call(&mut s, b, op, &payload);
+                assert_eq!(code(&reply), Some(ERR_DENIED), "{op}");
+            }
+            let assets = call(&mut s, 0, GRANT, &grant_payload(RW, 3, b"/system/assets"));
+            assert_eq!(code(&assets), Some(ERR_DENIED));
+            let file = call(
+                &mut s,
+                0,
+                GRANT,
+                &grant_payload(RW, 3, b"/system/assets/logo.png"),
+            );
+            assert_eq!(code(&file), Some(ERR_DENIED));
+            let _ = call(&mut s, 0, MKDIR, b"/system");
         }
     }
 

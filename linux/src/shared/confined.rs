@@ -1,0 +1,285 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Processes that have locked themselves in for good, as Chromium's do before they show a page (ADR-0063).
+//!
+//! Nothing in such a process is trusted, the library included. It can use what it holds, and what others send it. It
+//! cannot find a file, connect to a name, or do anything to a program that it did not start itself.
+
+use super::group::{BadRequest, Group, HasOpenFiles, Process};
+use super::memory::Memory;
+use super::wire::{Call, FileAccess, Wire};
+use crate::files::{Hold, Object, Open};
+use crate::ram::ProgramTable;
+use crate::{HostError, Node, Passed, Target, Terminal};
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
+
+/// What a confined process may do with the contents of the files that it holds. Those that are not here it only holds.
+#[derive(Clone, Default)]
+pub(super) struct Files(BTreeMap<Node, Access>);
+
+#[derive(Clone, Copy, Default)]
+struct Access {
+    read: bool,
+    write: bool,
+}
+
+impl Files {
+    fn allow(&mut self, file: Node, read: bool, write: bool) {
+        let access = self.0.entry(file).or_default();
+        access.read |= read;
+        access.write |= write;
+    }
+
+    fn access(&self, file: Node) -> Access {
+        self.0.get(&file).copied().unwrap_or_default()
+    }
+
+    pub fn may_map(&self, file: Node, writable: bool) -> bool {
+        let access = self.access(file);
+        access.read && (access.write || !writable)
+    }
+
+    /// A new file, which the process has made.
+    pub fn made(&mut self, file: Node) {
+        self.allow(file, true, true);
+    }
+
+    /// It gets no more than the sender had it open for.
+    pub fn received(&mut self, passed: &[Passed]) {
+        for Passed(open) in passed {
+            if let Object::File(file) = open.object {
+                self.allow(file, open.readable(), open.writable());
+            }
+        }
+    }
+
+    /// What a process has that was never started, and that gives back what it holds.
+    pub fn take_back(&mut self, files: Files) {
+        for (file, Access { read, write }) in files.0 {
+            self.allow(file, read, write);
+        }
+    }
+
+    /// Whether the process may send this. Whoever gets it believes what it says about itself.
+    fn may_send(&self, open: &Open) -> bool {
+        match open.object {
+            Object::File(file) => {
+                let access = self.access(file);
+                (access.read || !open.readable()) && (access.write || !open.writable())
+            }
+            // Other files can be found from it, also by numbers in it that nobody has checked.
+            Object::Folder(_) => false,
+            _ => true,
+        }
+    }
+
+    /// Forget what the process does not hold any more.
+    pub fn keep_held(&mut self, holds: &BTreeMap<Hold, u32>) {
+        self.0
+            .retain(|file, _| holds.contains_key(&Hold::Node(*file)));
+    }
+}
+
+/// What to do with a call of a confined process.
+enum Verdict {
+    Answer,
+    /// The answer is this error.
+    Refuse,
+    /// It has no answer, and nothing happens.
+    Ignore,
+}
+
+fn only_if(allowed: bool) -> Verdict {
+    if allowed {
+        Verdict::Answer
+    } else {
+        Verdict::Refuse
+    }
+}
+
+/// `Err` for what no library asks for, as in [`Group::call`].
+///
+/// This has no `_`: whoever adds a call has to decide here.
+fn judge(
+    own: &Process,
+    files: &Files,
+    programs: &ProgramTable,
+    pid: u32,
+    call: &Call<'_>,
+) -> Result<Verdict, BadRequest> {
+    let holds = |file: Node| own.has(Hold::Node(file)).is_ok();
+    let reads = |file: Node| only_if(holds(file) && files.access(file).read);
+    let writes = |file: Node| only_if(holds(file) && files.access(file).write);
+    let is_own = |other: u32| programs.descends(other, pid);
+    Ok(match call {
+        // Finding files, and everything about names.
+        Call::Lookup { .. }
+        | Call::List { .. }
+        | Call::ReadLink { .. }
+        | Call::Create { .. }
+        | Call::CreateLink { .. }
+        | Call::AddName { .. }
+        | Call::Remove { .. }
+        | Call::Rename { .. }
+        // For all files.
+        | Call::Sync
+        // Names of sockets, and the window server.
+        | Call::Bind { .. }
+        | Call::Connect { .. }
+        // Pseudoterminals, but for those that it holds.
+        | Call::CreatePair
+        | Call::OpenPair { .. }
+        // What others do with files.
+        | Call::CreateWatcher
+        | Call::Watch { .. }
+        // Out of its own programs, or into another's group.
+        | Call::SetGroup { .. } => Verdict::Refuse,
+        // The terminal of all programs, events for those that watch files, and who gets a terminal's signals.
+        Call::SetTerminal { .. } | Call::Happened(_) | Call::ChangePair { .. } => Verdict::Ignore,
+
+        // Files that it has. An open file can be used with any, so each is looked at.
+        Call::Metadata { node } => only_if(holds(*node)),
+        Call::ReadFile { file, .. } | Call::ReadNext { file, .. } => reads(*file),
+        Call::WriteFile { file, .. }
+        | Call::WriteNext { file, .. }
+        | Call::Append { file, .. }
+        | Call::SetSize { file, .. }
+        | Call::AddSeals { file, .. } => writes(*file),
+        Call::SetPermissions { node, .. } | Call::SetModified { node, .. } => writes(*node),
+        Call::Seals { file } | Call::Lock { file, .. } => only_if(holds(*file)),
+        Call::Unlock { file, .. } if !holds(*file) => Verdict::Ignore,
+        Call::FindLock { file, .. } if !holds(*file) => return Err(BadRequest),
+        Call::Hold(Hold::Node(node)) if !holds(*node) => return Err(BadRequest),
+        // It opens no files, so there is nothing to tell those that watch them.
+        Call::Open { file: Some(_), .. } => return Err(BadRequest),
+        Call::WritePipe { passed, .. } => only_if(passed.iter().all(|p| files.may_send(&p.0))),
+        Call::Listener { listener } => {
+            own.has(Hold::Listener(*listener))?;
+            Verdict::Answer
+        }
+
+        // Only itself and what it has started.
+        Call::Send { target, .. } | Call::Session { of: target } => {
+            only_if(matches!(target, Target::Process(other) if is_own(*other)))
+        }
+        Call::Group { pid } => only_if(is_own(*pid)),
+
+        // These have other answers than errors.
+        Call::Known { .. }
+        | Call::HasPair { .. }
+        | Call::PairOf { .. }
+        | Call::Terminal
+        | Call::Space
+        | Call::Lost
+        // Its own things, or what it holds, which is checked where they are answered.
+        | Call::Root
+        | Call::Hold(_)
+        | Call::Release(_)
+        | Call::Open { file: None, .. }
+        | Call::OpenState { .. }
+        | Call::SetOpenState { .. }
+        | Call::Unlock { .. }
+        | Call::FindLock { .. }
+        | Call::CreatePipe { .. }
+        | Call::PipeState { .. }
+        | Call::Look { .. }
+        | Call::ReadPipe { .. }
+        | Call::Peek { .. }
+        | Call::Shut { .. }
+        | Call::NameWriters { .. }
+        | Call::CreateCounter { .. }
+        | Call::Counter { .. }
+        | Call::Add { .. }
+        | Call::Take { .. }
+        | Call::SetTimer { .. }
+        | Call::TakeRings { .. }
+        | Call::Listen { .. }
+        | Call::StopListening { .. }
+        | Call::Accept { .. }
+        | Call::Pair { .. }
+        | Call::ReadPair { .. }
+        | Call::WritePair { .. }
+        | Call::NewSession
+        | Call::Unwatch { .. }
+        | Call::Watcher { .. }
+        | Call::ReadEvents { .. }
+        | Call::Parent
+        | Call::Introduce { .. }
+        | Call::NextSignal
+        | Call::Reap { .. }
+        | Call::Stop { .. }
+        | Call::Borrow
+        | Call::End { .. }
+        | Call::Fork { .. }
+        | Call::UndoFork { .. }
+        | Call::MoveOut { .. }
+        | Call::NewNumbers
+        | Call::AreReady { .. }
+        | Call::WakeMe
+        | Call::CreateMemory { .. }
+        | Call::Confine { .. } => Verdict::Answer,
+    })
+}
+
+impl<F: HasOpenFiles, M: Memory> Group<F, M> {
+    /// Answer the calls of a confined process that it may not make, and those with another answer for it. Returns
+    /// the ones that are answered as for everybody.
+    pub(super) fn answer_confined<'a>(
+        &mut self,
+        process: u32,
+        pid: u32,
+        call: Call<'a>,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<Call<'a>>, BadRequest> {
+        let own = self.processes.entry(process).or_default();
+        let Some(files) = &own.confined else {
+            return Ok(Some(call));
+        };
+        match judge(own, files, &self.programs, pid, &call)? {
+            Verdict::Answer => {}
+            Verdict::Refuse => {
+                // All of these are answered with a `Result`, and its error does not depend on the type.
+                Err::<(), _>(HostError::Denied).put(out);
+                return Ok(None);
+            }
+            Verdict::Ignore => return Ok(None),
+        }
+        match call {
+            Call::Known { pid: of } if !self.programs.descends(of, pid) => false.put(out),
+            Call::HasPair { .. } => false.put(out),
+            Call::PairOf { .. } => None::<u32>.put(out),
+            Call::Terminal => Terminal::default().put(out),
+            Call::Space => (0u64, 0u64).put(out),
+            // They can be another program's.
+            Call::Lost => {
+                self.release_lost();
+                Vec::<Passed>::new().put(out);
+            }
+            call => return Ok(Some(call)),
+        }
+        Ok(None)
+    }
+
+    /// From now on the process is confined, and so is every process that it starts. It has `files` for what is said
+    /// there. If it was confined before, it keeps only what it had already.
+    pub(super) fn confine(
+        &mut self,
+        process: u32,
+        files: Vec<FileAccess>,
+    ) -> Result<(), BadRequest> {
+        let own = self.processes.entry(process).or_default();
+        let mut now = Files::default();
+        for FileAccess { file, read, write } in files {
+            own.has(Hold::Node(file))?;
+            let before = own.confined.as_ref().map(|files| files.access(file));
+            let before = before.unwrap_or(Access {
+                read: true,
+                write: true,
+            });
+            now.allow(file, read && before.read, write && before.write);
+        }
+        own.confined = Some(now);
+        Ok(())
+    }
+}
