@@ -263,6 +263,9 @@ its entry in the partition table is never changed. The slots have a partition ty
 **Two images** (`make esp-image`) are built into the installer: the selector (FAT32, 36 MiB) and the system (FAT32, 109 MiB,
 the same for both slot sizes; the slot's last MiB is kept for the manifest of step 3). Toren still never writes into a FAT:
 an image is written whole, except the selector's two files of one sector each, whose places the locator gives.
+So the installer is a little larger than the system. The kernel starts programs of at most 128 MiB, and
+`tools/system_size.py` stops the build when the installer or the system does not fit, and warns from 90 % (DOS-277).
+In QEMU an encrypted install works on a computer with 320 MB of memory; less was not tried.
 
 **The start menu** (`user/boot-slots.rs`) says in its first line which slot is the usual one and what the other one holds:
 nothing, a new version on trial, or the previous version. The first entry starts the usual one. With only one version

@@ -536,6 +536,14 @@ fn files_that_are_loaded_later() {
 }
 
 #[test]
+fn a_program_that_takes_all_shared_memory() {
+    for linked in [Linked::Static, Linked::Dynamic] {
+        let ours = compare(compile("greedy", linked), &[], b"");
+        assert_eq!(ours.status, Some(0));
+    }
+}
+
+#[test]
 fn shared_files() {
     for linked in [Linked::Static, Linked::Dynamic] {
         let ours = compare(compile("shared", linked), &[], b"");

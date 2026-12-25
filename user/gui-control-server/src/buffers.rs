@@ -2,12 +2,11 @@
 
 use toren_gui_proto::Rejection;
 
-// Keep space for non-buffer handles, including the screen and at least the
-// four free receive slots required by ipc_recv.
+/// More than all windows together register, each at most `PER_CLIENT`. Each is a capability.
 #[cfg(not(all(target_os = "none", feature = "test-budget")))]
-const RESERVED_CAPABILITIES: usize = 32;
+const TOTAL: usize = 223;
 #[cfg(not(all(target_os = "none", feature = "test-budget")))]
-const TOTAL: usize = libtoren::CAPABILITY_SLOTS - RESERVED_CAPABILITIES;
+const _: () = assert!(TOTAL < libtoren::CAPABILITY_SLOTS / 2);
 #[cfg(all(target_os = "none", feature = "test-budget"))]
 const TOTAL: usize = 3;
 const PER_CLIENT: usize = 2;

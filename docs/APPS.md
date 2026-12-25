@@ -105,6 +105,15 @@ surface of the system, not Files itself (ADR-0027).
 The first version (`apps/files`, [ADR-0045](adr/0045-the-file-managers-access-to-the-home-folder.md))
 shows the home folder. Snapshots and foreign disks are not in it yet.
 
+### Image viewer
+
+The first version exists (2026-12-24): `apps/picture-viewer`, called Pictures in the menu. It shows one PNG or
+JPEG file that the user picks in the system's dialog, as large as fits the window. The app has no network
+and sees no other file, so the decoders run in the app itself. Limits: files up to 32 MiB, 24.5 megapixels
+and 16,384 pixels a side. Not yet: zoom, the next picture in the folder, turning a photo as its camera
+says, other formats, and opening a picture from Files
+([#759](https://github.com/PsychoTed/Toren-OS/issues/759)).
+
 ### Text editor
 
 Tabs are the key requirement (John). Notepad++ is the model for features only: it is GPL-3.0

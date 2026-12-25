@@ -161,7 +161,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
     /// A file in memory with this text and a zero after it, which nobody can change. Held until
     /// [`Group::release_window_file`].
     pub fn create_window_text(&mut self, text: &str) -> Result<WindowFile, HostError> {
-        let file = self.memories.create(0o400, 0, 0);
+        let file = self.memories().create(None, 0o400, 0, 0);
         let mut data = Vec::from(text);
         data.push(0);
         let seals = F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE;
@@ -202,7 +202,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
         if at.checked_add(len).is_none_or(|end| end > size) {
             return Err(HostError::TooLarge);
         }
-        self.memories.map(file, at, len, false)
+        self.memories().map(file, at, len, false)
     }
 
     pub fn release_window_file(&mut self, file: WindowFile) {

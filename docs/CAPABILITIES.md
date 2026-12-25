@@ -99,7 +99,7 @@ capabilities yet, so today the list is empty outside the self-tests):
 
 ```
 $ cap list
-PID 3  ipc-demo  2 created, of 255
+PID 3  ipc-demo  2 created, of 1023
   HANDLE     KIND          OBJECT  RIGHTS                 FLAGS              DEPTH  ORIGIN
   0x1        endpoint           4  grant,revoke,send,receive transferable    0  PID 3
   0x10002    revoked

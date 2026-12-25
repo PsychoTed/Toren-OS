@@ -177,6 +177,19 @@ Versions and SHA-256 checksums are locked in `user/Cargo.lock`.
 | zune-inflate | 0.2.55 | MIT OR Apache-2.0 OR Zlib |
 | simd-adler32 | 0.3.10 | MIT |
 
+## Pictures' decoders
+
+The app `picture-viewer` decodes PNG and JPEG files with these crates, in its own process. Versions and
+SHA-256 checksums are locked in `apps/Cargo.lock`.
+
+| Crate | Version | License |
+| --- | --- | --- |
+| zune-jpeg | 0.5.19 | MIT OR Apache-2.0 OR Zlib |
+| zune-png | 0.5.3 | MIT OR Apache-2.0 OR Zlib |
+| zune-core | 0.5.6 | MIT OR Apache-2.0 OR Zlib |
+| zune-inflate | 0.2.56 | MIT OR Apache-2.0 OR Zlib |
+| simd-adler32 | 0.3.10 | MIT |
+
 ## Lucide dock icons
 
 The nine SVGs under `assets/dock` and their raster derivatives come from
