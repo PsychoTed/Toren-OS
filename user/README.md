@@ -183,7 +183,9 @@ volume and never go back. Nothing uses these ops yet.
 **The user's own files instead of the shipped ones.** `SYSTEM_CHANGE` (op 37) copies a file of the home into
 `system-local`, and `/system/assets` then shows it in place of the original; `SYSTEM_RESTORE` (38) removes it
 and `SYSTEM_CHANGES` (39) lists them. They work through a grant that may write the whole home, and the first two
-only once the user has unlocked the system for that grant. Nothing unlocks it yet, so they are refused. Beside
+only once the user has unlocked the system for that grant (`tfs-server/src/gate.rs`): the file manager asks with
+`SYSTEM_ASK` (60), and `SYSTEM_UNLOCK` (63) on `tfs-unlock` takes the password, saves a snapshot and opens for ten
+minutes. After five wrong passwords there is a wait. Nothing sends the password yet, so they are refused. Beside
 the user's file lies the SHA-256 of the original it stands for: if an update brings another, the new original is shown.
 
 **Folders for Linux programs.** `TREE` (op 14, path based) opens a folder as a *tree*: the server makes

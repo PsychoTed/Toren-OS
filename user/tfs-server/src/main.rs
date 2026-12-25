@@ -149,6 +149,7 @@ mod target {
     /// What every service needs, however its pool was opened.
     fn set_up(service: &mut Service<Device>) {
         service.set_random(seed);
+        service.set_clock(|| clock_get().unwrap_or(u64::MAX));
         service.use_changes(ORIGINAL.load(Ordering::Acquire) == 0);
         service.show_assets(assets());
     }
@@ -1011,8 +1012,51 @@ mod target {
                     Err(code) => failure(out, code),
                 })
             }
+            protocol::SYSTEM_ASKED if payload.is_empty() && out.len() >= 2 => {
+                let (asked, password) = with_pool(|pool| {
+                    let service = pool.service.as_ref();
+                    service.map_or((false, false), |service| service.unlock_asked())
+                })?;
+                out[..2].copy_from_slice(&[u8::from(asked), u8::from(password)]);
+                Ok((protocol::SYSTEM_ASKED, 2))
+            }
+            protocol::SYSTEM_UNLOCK => {
+                let result = unlock_system(payload, unlock_limits(budget))?;
+                Ok(match result {
+                    Ok(()) => (protocol::SYSTEM_UNLOCK, 0),
+                    Err(code) => failure(out, code),
+                })
+            }
             _ => Ok(failure(out, ERR_MALFORMED)),
         }
+    }
+
+    /// `SYSTEM_UNLOCK`. The pool is free for others while the password is checked.
+    fn unlock_system(
+        password: &[u8],
+        limits: tfs::keys::UnlockLimits,
+    ) -> Result<Result<(), u32>, Error> {
+        if password.len() > protocol::MAX_PASSWORD {
+            return Ok(Err(ERR_MALFORMED));
+        }
+        let begun = with_pool(|pool| match &mut pool.service {
+            Some(service) => service.unlock_begin(),
+            None => Err(protocol::ERR_LOCKED),
+        })?;
+        let attempt = match begun {
+            Ok(attempt) => attempt,
+            Err(code) => return Ok(Err(code)),
+        };
+        let result = attempt.try_password(password, limits);
+        let done = with_pool(|pool| match &mut pool.service {
+            Some(service) => service.unlock_end(&attempt, result),
+            None => Err(protocol::ERR_INTERNAL),
+        })?;
+        let _ = debug_write(match done {
+            Ok(()) => "tfs-server: the user unlocked the system for changes\n",
+            Err(_) => "tfs-server: the system stays locked for changes\n",
+        });
+        Ok(done)
     }
 
     /// A `FAILURE` reply with `code`.

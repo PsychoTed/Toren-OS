@@ -103,6 +103,10 @@ impl Grants {
         self.remove(badge)
     }
 
+    pub(super) fn has(&self, badge: u64) -> bool {
+        self.rows.contains_key(&badge)
+    }
+
     /// Remove the row of `badge` alone. `false` if there was none.
     pub fn remove(&mut self, badge: u64) -> bool {
         match self.rows.remove(&badge) {
@@ -363,8 +367,9 @@ impl<D: BlockDevice> Service<D> {
     ) -> Result<(usize, Option<u64>), Code> {
         use crate::protocol::{
             COPY_BELOW, CREATE, LIST_AT, LIST_BELOW, MKDIR_BELOW, OPEN, READ_AT, REMOVE_BELOW,
-            RENAME_BELOW, REPLACE_BEGIN, REPLACE_CHUNK, REPLACE_COMMIT, STAT, SYSTEM_CHANGE,
-            SYSTEM_CHANGES, SYSTEM_RESTORE, TRASH_BELOW, TRASH_LIST, TRASH_PURGE, TRASH_RESTORE,
+            RENAME_BELOW, REPLACE_BEGIN, REPLACE_CHUNK, REPLACE_COMMIT, STAT, SYSTEM_ASK,
+            SYSTEM_CHANGE, SYSTEM_CHANGES, SYSTEM_LOCK, SYSTEM_RESTORE, TRASH_BELOW, TRASH_LIST,
+            TRASH_PURGE, TRASH_RESTORE,
         };
         let row = self.grants.rows.get(&badge).ok_or(ERR_REVOKED)?;
         let (obj, kind, write, app) = (row.obj, row.kind, row.write, row.app);
@@ -557,7 +562,7 @@ impl<D: BlockDevice> Service<D> {
                 };
                 Ok((len, None))
             }
-            SYSTEM_CHANGE | SYSTEM_RESTORE | SYSTEM_CHANGES => {
+            SYSTEM_CHANGE | SYSTEM_RESTORE | SYSTEM_CHANGES | SYSTEM_ASK | SYSTEM_LOCK => {
                 need_dir(kind)?;
                 need_write?;
                 Ok((self.system_files(badge, obj, op, payload, out)?, None))

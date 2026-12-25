@@ -163,6 +163,22 @@ pub const SYSTEM_RESTORE: u32 = 38;
 /// Empty. Reply: for each changed file `u8` ([`CHANGE_USED`] or [`CHANGE_SET_ASIDE`]), `u8 name_len`, name.
 pub const SYSTEM_CHANGES: u32 = 39;
 
+/// Ops 60-63: the user unlocks the system for changes (ADR-0064 section 3). The file manager can only
+/// ask; the password comes through another endpoint, from the view behind Ctrl+Alt+Del.
+///
+/// Object op as `SYSTEM_CHANGE`. `u8`: 1 to ask, 0 only to look. The question stands for
+/// [`SYSTEM_ASK_SECONDS`], and a new one replaces it. Reply: `u8` (`SYSTEM_*` state), `u32` seconds that it lasts.
+pub const SYSTEM_ASK: u32 = 60;
+/// Object op as `SYSTEM_CHANGE`. Empty. Locks the system again, and takes back a question. Reply: empty.
+pub const SYSTEM_LOCK: u32 = 61;
+/// Only on the `tfs-unlock` endpoint. Empty. Reply: `u8`, 1 if an unlock is asked for; `u8`, 1 if it needs a
+/// password.
+pub const SYSTEM_ASKED: u32 = 62;
+/// Only on the `tfs-unlock` endpoint: the password, or nothing where none is needed. Unlocks the system
+/// for the one that asked, for [`SYSTEM_UNLOCK_SECONDS`], after a snapshot of the changes. Reply: empty.
+/// `ERR_NOT_FOUND` if nobody asks, `ERR_WRONG_SECRET`, `ERR_UNLOCK_COST`, `ERR_TRY_LATER`.
+pub const SYSTEM_UNLOCK: u32 = 63;
+
 /// Tree ops, through a capability from `TREE`: files as Linux programs use them. They name objects
 /// by number (`node`), which only works for those that the client found from the folder down, and
 /// has not forgotten: the server keeps the last few thousand and those that are held. A symbolic
@@ -283,6 +299,13 @@ pub const CHANGE_SET_ASIDE: u8 = 2;
 /// The largest file `SYSTEM_CHANGE` takes: what the desktop takes as a wallpaper.
 pub const MAX_SYSTEM_FILE: u64 = 4 << 20;
 
+/// `SYSTEM_ASK` states.
+pub const SYSTEM_LOCKED: u8 = 0;
+pub const SYSTEM_WAITS: u8 = 1;
+pub const SYSTEM_UNLOCKED: u8 = 2;
+pub const SYSTEM_ASK_SECONDS: u64 = 120;
+pub const SYSTEM_UNLOCK_SECONDS: u64 = 600;
+
 /// Snapshots that `CHANGES_SAVE` keeps.
 pub const MAX_CHANGES_KEPT: usize = 10;
 
@@ -345,6 +368,8 @@ pub const ERR_LOST: u32 = 24;
 pub const ERR_NOT_ENCRYPTED: u32 = 25;
 /// `SYSTEM_CHANGE` and `SYSTEM_RESTORE`: the user has not unlocked the system.
 pub const ERR_SYSTEM_LOCKED: u32 = 26;
+/// `SYSTEM_UNLOCK`: too many wrong passwords; wait before the next.
+pub const ERR_TRY_LATER: u32 = 27;
 
 #[allow(dead_code)] // the server does not print errors
 pub fn error_text(code: u32) -> &'static str {
@@ -376,6 +401,7 @@ pub fn error_text(code: u32) -> &'static str {
         ERR_LOST => "earlier changes could not be saved",
         ERR_NOT_ENCRYPTED => "the disk is not encrypted",
         ERR_SYSTEM_LOCKED => "the system is locked for changes",
+        ERR_TRY_LATER => "too many wrong passwords, wait a while",
         _ => "internal error",
     }
 }
