@@ -91,7 +91,11 @@ impl Process {
     }
 
     /// Only the thread's name. The other options are about features that are not there.
-    pub(crate) fn prctl(&mut self, host: &mut impl Host, option: u64, arg: u64) -> Reply {
+    pub(crate) fn prctl(&mut self, host: &mut impl Host, option: u64, args: [u64; 4]) -> Reply {
+        if let Some(reply) = self.rights_control(int(option), args) {
+            return reply;
+        }
+        let [arg, ..] = args;
         match int(option) {
             prctl::PR_SET_NAME => {
                 let name = self.memory.read_text(host, arg, 16)?;
