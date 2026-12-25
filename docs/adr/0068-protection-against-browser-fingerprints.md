@@ -124,12 +124,21 @@ it is a timing claim, not a privacy one.
    Linux programs give the same answer and no single call is forgotten. Proposed values, chosen to be
    common *outside* Toren as well, not merely equal on Toren (point 2 of the roadmap):
    - **Processors:** today fixed at 1, which is uniform but unusual and makes the page start fewer
-     workers. A flat constant is wrong the other way too: 4 on a real two-core machine is a lie that a
-     timing test can expose, and (without KVM) a VM with fewer host cores cannot back it. So the proposal
-     is **`min(real core count, a common cap such as 4)`**, not a constant — it stays common at the top
-     end while never claiming more than the machine has. One gap: the runtime does not know the real core
-     count today, so a small addition (the kernel telling the runtime the count) is needed first. The
-     reported count must also agree with the model name below, or the pair gives itself away.
+     workers. Two ways to raise it, and they pull against each other:
+     - **`min(real count, 4)`** never claims more cores than the machine has, so its timing is honest.
+       But it shows a two-core machine (such as the owner's HP) `2` and a four-core machine `4`, which
+       **splits Toren into a two-core crowd and a four-core crowd** — against the whole point of one
+       profile for everyone.
+     - **A flat `4`** shows every Toren machine the same number, so the crowd stays whole. The cost falls
+       on a two-core machine: a page that starts four workers gets four threads time-sharing two real
+       cores (the kernel still runs them), so it loses a little to oversubscription, and a page that
+       *times* parallel work could notice it scales like two cores while claiming four — a rare, minor
+       tell, since few sites run such a test and `4` is a common, unremarkable value.
+     - **Recommendation: the flat `4`.** The goal is that Toren machines are indistinguishable from each
+       other; dividing them by core count to buy honest timing trades the main prize for a small one.
+       The residual (a parallel-timing test spotting a two-core machine) goes under "honesty of the
+       pretence" below, to revisit only if a real site is found to use it. The reported count must agree
+       with the model name below, or the pair gives itself away.
    - **CPU model and flags:** one common model name and a flag set that a four-core machine of that
      model really has, rather than the host's `cpuid`. The name and flags must agree with each other
      and with the count, or the lie shows.
@@ -214,8 +223,9 @@ it is a timing claim, not a privacy one.
 
 1. One profile for all, or a few profiles by hardware class? (The crowd-size against honest-timing
    trade-off.)
-2. How far to push the core count on a big machine before timing gives it away, and whether to let a
-   trusted site see more.
+2. The flat `4` is recommended for the core count (above); the open part is only whether a real site is
+   ever found to time parallel work finely enough to spot a two-core machine behind it, and whether to
+   let a trusted site see the true count.
 3. Whether to add Brave-style farbling to the canvas/audio hashes on top of the common profile.
 4. Which exact common values (CPU model, flag set, memory, font set, screen) are both common on the
    web today and self-consistent — to be fixed from the measurements above, not chosen now.
