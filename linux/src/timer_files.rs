@@ -5,7 +5,7 @@
 
 use crate::calls::{Reply, clock, int};
 use crate::files::{Object, Open};
-use crate::{Clock, Errno, Host, Pipes, Process, Source, layout};
+use crate::{Clock, CounterState, Errno, Host, Pipes, Process, Source, layout};
 use alloc::vec::Vec;
 use linux_raw_sys::general as raw;
 
@@ -147,7 +147,8 @@ impl Process {
             if rings != 0 {
                 break rings;
             }
-            let ((rang, _), sources) = Self::timer_state(host, counter);
+            let state = host.pipes().counter(counter);
+            let ((rang, _), sources) = Self::timer_state(host, counter, state);
             if rang {
                 // Just now, and the sources know that already, so they would not end a wait.
                 continue;
@@ -166,9 +167,12 @@ impl Process {
     }
 
     /// Whether it has rung, with a number that changes each time, and what to wait for.
-    pub(crate) fn timer_state(host: &mut impl Host, counter: u64) -> ((bool, u64), Vec<Source>) {
+    pub(crate) fn timer_state(
+        host: &mut impl Host,
+        counter: u64,
+        state: CounterState,
+    ) -> ((bool, u64), Vec<Source>) {
         let now = host.now(Clock::Monotonic);
-        let state = host.pipes().counter(counter);
         let (rings, timer) = state.timer.at(now);
         let mut sources = alloc::vec![Source::CounterChanged(counter, state.changes)];
         if timer.next != 0 {

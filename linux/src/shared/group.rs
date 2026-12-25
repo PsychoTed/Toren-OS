@@ -8,8 +8,8 @@ use crate::pair_calls;
 use crate::ram::{OpenFiles, PipeTable, ProgramTable};
 use crate::system_files::{self, MAX_ARGUMENTS, is_system};
 use crate::{
-    Address, Connect, Connection, End, FileEvent, Files, HostError, LockOwner, MAX_MESSAGE, Node,
-    PairNumber, Passed, Pipe, Pipes, Side, Source, Status, Terminal, Watching,
+    Address, Connect, Connection, Counter, End, FileEvent, Files, HostError, LockOwner,
+    MAX_MESSAGE, Node, PairNumber, Passed, Pipe, Pipes, Side, Source, Status, Terminal, Watching,
 };
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -24,6 +24,8 @@ const FOR_PROCESSES: usize = 16;
 /// Of what a program tells about itself, for hosts with little memory.
 const MAX_NAME: usize = 15;
 const MAX_PATH: usize = 4096;
+/// What is kept of what a process waits for. A program that waits for more is woken by everything.
+const MAX_ANSWERS: usize = 1 << 14;
 /// The device number of `/dev/console`.
 const CONSOLE_DEVICE: u32 = 0x501;
 /// The most bytes of one answer. The program asks again for the rest.
@@ -58,7 +60,8 @@ pub struct Group<F, M> {
     next_process: u32,
     /// How many capabilities the host has for all of this.
     capabilities: usize,
-    pub(super) changes: u64,
+    /// What happened since [`Group::find_news`].
+    pub(super) touched: Vec<Touched>,
     pub(super) windows: Windows,
 }
 
@@ -66,8 +69,52 @@ pub struct Group<F, M> {
 struct Process {
     /// How often it holds each thing.
     holds: BTreeMap<Hold, u32>,
-    /// It wants to be woken when [`Group::changes`] is not this number any more, unless a call of its own did that.
-    sleeps: Option<u64>,
+    /// It wants to be woken when one of these is different, unless it hears that in an answer.
+    asked: Option<Asked>,
+    /// One was, and it has not heard it yet.
+    has_news: bool,
+}
+
+/// What a process was told since [`Call::WakeMe`].
+struct Asked {
+    /// The program that asked. Another one in the same process has other children and locks.
+    pid: u32,
+    answers: BTreeMap<Source, bool>,
+}
+
+/// Where a call can have changed whether something is ready.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Touched {
+    Pipe(Pipe),
+    Counter(Counter),
+    Anything,
+}
+
+impl Touched {
+    /// Those of `answers` that it is about.
+    fn among(self, answers: &BTreeMap<Source, bool>) -> impl Iterator<Item = (&Source, &bool)> {
+        let ranges = match self {
+            Touched::Pipe(pipe) => [
+                Some(Source::PipeReadable(pipe)..=Source::PipeReadable(pipe)),
+                Some(Source::PipeWritable(pipe)..=Source::PipeWritable(pipe)),
+                Some(
+                    Source::PipeChanged(pipe, End::Read, 0)
+                        ..=Source::PipeChanged(pipe, End::Write, u64::MAX),
+                ),
+            ],
+            Touched::Counter(counter) => {
+                let all =
+                    Source::CounterChanged(counter, 0)..=Source::CounterChanged(counter, u64::MAX);
+                [Some(all), None, None]
+            }
+            Touched::Anything => [None, None, None],
+        };
+        let all = (self == Touched::Anything).then_some(answers);
+        let some = ranges.into_iter().flatten();
+        all.into_iter()
+            .flatten()
+            .chain(some.flat_map(|range| answers.range(range)))
+    }
 }
 
 impl Process {
@@ -149,21 +196,15 @@ impl Process {
     }
 }
 
-/// Whether another program that waits may be able to go on.
-fn changes_something(call: &Call<'_>) -> bool {
+/// What is different after the call, for those who wait. `None` if nothing is.
+fn touches(call: &Call<'_>) -> Option<Touched> {
     match call {
-        Call::Hold(_)
-        | Call::Open { .. }
-        | Call::OpenState { .. }
+        call if only_looks(call) => None,
+        // What a program can wait for is not in these.
+        Call::Open { .. }
         | Call::SetOpenState { .. }
-        | Call::Root
-        | Call::Lookup { .. }
-        | Call::Metadata { .. }
-        | Call::List { .. }
-        | Call::ReadFile { .. }
         | Call::WriteFile { .. }
         | Call::SetSize { .. }
-        | Call::ReadLink { .. }
         | Call::Create { .. }
         | Call::CreateLink { .. }
         | Call::AddName { .. }
@@ -174,72 +215,45 @@ fn changes_something(call: &Call<'_>) -> bool {
         | Call::ReadNext { .. }
         | Call::WriteNext { .. }
         | Call::Append { .. }
-        | Call::FindLock { .. }
         | Call::Sync
-        | Call::Space
-        | Call::CreatePipe { .. }
-        | Call::PipeState { .. }
-        | Call::Peek { .. }
-        | Call::Lost
-        | Call::CreateCounter { .. }
-        | Call::Counter { .. }
-        | Call::SetTimer { .. }
-        | Call::TakeRings { .. }
-        | Call::Bind { .. }
-        | Call::Listener { .. }
-        | Call::Parent
-        | Call::Group { .. }
-        | Call::NextSignal
-        | Call::Borrow
-        | Call::Fork { .. }
-        | Call::MoveOut { .. }
-        | Call::NewNumbers
-        | Call::AreReady { .. }
         | Call::CreateMemory { .. }
-        | Call::Seals { .. }
         | Call::AddSeals { .. }
-        | Call::Terminal
         | Call::SetTerminal { .. }
-        | Call::CreatePair
-        | Call::Pair { .. }
-        | Call::PairOf { .. }
-        | Call::HasPair { .. }
-        | Call::Session { .. }
-        | Call::NewSession
         | Call::Introduce { .. }
-        | Call::Known { .. }
-        // Those that make an event count as a change after they have.
-        | Call::Happened(_)
+        | Call::NextSignal
+        // Nobody can have asked about what is new, and one who holds more waits for the same.
+        | Call::CreatePipe { .. }
+        | Call::CreateCounter { .. }
         | Call::CreateWatcher
-        | Call::Watch { .. }
-        | Call::Unwatch { .. }
-        | Call::Watcher { .. }
-        | Call::ReadEvents { .. }
-        | Call::WakeMe => false,
-        Call::Release(hold) => !matches!(hold, Hold::Node(_)),
-        // Also a lock that lets go of a part.
-        Call::Lock { .. }
-        | Call::Unlock { .. }
-        | Call::ReadPipe { .. }
-        | Call::WritePipe { .. }
-        | Call::Shut { .. }
-        | Call::NameWriters { .. }
-        | Call::Add { .. }
-        | Call::Take { .. }
-        | Call::Listen { .. }
-        | Call::StopListening { .. }
-        | Call::Connect { .. }
-        | Call::Accept { .. }
-        | Call::OpenPair { .. }
-        | Call::ReadPair { .. }
-        | Call::WritePair { .. }
-        | Call::ChangePair { .. }
-        | Call::SetGroup { .. }
-        | Call::Send { .. }
-        | Call::Reap { .. }
-        | Call::Stop { .. }
-        | Call::End { .. }
-        | Call::UndoFork { .. } => true,
+        | Call::Hold(_)
+        | Call::Release(Hold::Node(_)) => None,
+        Call::ReadPipe { pipe, .. } => Some(Touched::Pipe(*pipe)),
+        // Who sends files does not hold them any more.
+        Call::WritePipe { pipe, passed, .. } if passed.is_empty() => Some(Touched::Pipe(*pipe)),
+        Call::Add { counter, .. }
+        | Call::Take { counter, .. }
+        | Call::SetTimer { counter, .. }
+        | Call::TakeRings { counter, .. } => Some(Touched::Counter(*counter)),
+        // Also a lock that lets go of a part. Those that make an event for a watcher count after they have.
+        _ => Some(Touched::Anything),
+    }
+}
+
+/// Whether `source`, which the group knows about, is ready for the program `pid`.
+fn is_ready(
+    files: &mut impl HasOpenFiles,
+    pipes: &mut PipeTable,
+    programs: &ProgramTable,
+    pid: u32,
+    source: Source,
+) -> bool {
+    match source {
+        Source::Child(which, events) => programs.can_reap(pid, which, events),
+        Source::Unlocked(file, lock) => files.open_files().locks.find(pid, file, lock).is_none(),
+        Source::WatcherChanged(watcher, seen) => {
+            files.open_files().watcher(watcher).changes != seen
+        }
+        source => pipes.is_ready(source),
     }
 }
 
@@ -257,6 +271,7 @@ pub(super) fn only_looks(call: &Call<'_>) -> bool {
             | Call::FindLock { .. }
             | Call::Space
             | Call::PipeState { .. }
+            | Call::Look { .. }
             | Call::Peek { .. }
             | Call::Counter { .. }
             | Call::Listener { .. }
@@ -299,7 +314,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             processes: [(0, Process::default())].into(),
             next_process: 1,
             capabilities: usize::MAX,
-            changes: 0,
+            touched: Vec::new(),
             windows: Windows::default(),
         }
     }
@@ -339,43 +354,90 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             if self.places.get(&pid) != Some(&process) {
                 return Err(BadRequest);
             }
-            if changes_something(&call) {
-                self.changes = self.changes.wrapping_add(1);
-            }
+            // Another program has the process now, and what the last one was told is not for it.
+            let of_another = |asked: &mut Asked| asked.pid != pid;
+            self.process(process).asked.take_if(of_another);
+            self.touched.extend(touches(&call));
             self.answer(process, pid, call, &mut answer)?;
             self.deliver_signals(pid);
             if self.files.open_files().watches.take_news() {
-                self.changes = self.changes.wrapping_add(1);
+                self.touched.push(Touched::Anything);
             }
         }
-        // For [`Member::set_watched`](super::Member::set_watched), and whether everything is as it was when the
-        // process asked to be woken.
-        let (watched, changes) = (self.has_watches(), self.changes);
+        self.find_news();
+        // For [`Member::set_watched`](super::Member::set_watched), and whether all that the process was told since it
+        // asked to be woken is still so.
+        let watched = self.has_watches();
         let process = self.processes.get_mut(&process);
         let still_sleeps = process.is_some_and(|process| {
-            process.sleeps = process.sleeps.filter(|seen| *seen == changes);
-            process.sleeps.is_some()
+            process.has_news = false;
+            process.asked.is_some()
         });
         (watched, still_sleeps).put(&mut answer);
         Ok(answer)
     }
 
-    /// The processes that slept until now, because something has changed since they looked.
-    pub fn woken(&mut self) -> Vec<u32> {
-        let mut woken = Vec::new();
-        for (number, process) in &mut self.processes {
-            if process.sleeps.is_some_and(|seen| seen != self.changes) {
-                process.sleeps = None;
-                woken.push(*number);
+    /// Look again at what the processes were told, as far as it was touched. One for which something is different has
+    /// to ask for everything again.
+    fn find_news(&mut self) {
+        let touched = core::mem::take(&mut self.touched);
+        self.compare(touched);
+        // Otherwise a program can sleep for ever.
+        debug_assert_eq!(
+            self.compare([Touched::Anything].into()),
+            0,
+            "`touches` forgot something"
+        );
+    }
+
+    /// Returns how many have something new.
+    fn compare(&mut self, mut touched: Vec<Touched>) -> usize {
+        let mut found = 0usize;
+        if touched.contains(&Touched::Anything) {
+            touched = [Touched::Anything].into();
+        }
+        for process in self.processes.values_mut() {
+            let Some(asked) = &process.asked else {
+                continue;
+            };
+            let mut is_same = |(source, ready): (&Source, &bool)| {
+                // What it does not hold any more can be gone.
+                process.may_ask(*source).is_ok()
+                    && *ready
+                        == is_ready(
+                            &mut self.files,
+                            &mut self.pipes,
+                            &self.programs,
+                            asked.pid,
+                            *source,
+                        )
+            };
+            let mut touched = touched.iter().map(|touched| touched.among(&asked.answers));
+            let all_same = touched.all(|mut told| told.all(&mut is_same));
+            if !all_same {
+                process.asked = None;
+                process.has_news = true;
+                found = found.saturating_add(1);
             }
         }
-        woken
+        found
+    }
+
+    /// The processes that slept until now, because something that they wait for has changed since they looked.
+    pub fn woken(&mut self) -> Vec<u32> {
+        self.find_news();
+        let processes = self.processes.iter_mut();
+        processes
+            .filter_map(|(number, process)| {
+                core::mem::take(&mut process.has_news).then_some(*number)
+            })
+            .collect()
     }
 
     /// Whether this process waits to be woken.
     pub fn sleeps(&self, process: u32) -> bool {
         let process = self.processes.get(&process);
-        process.is_some_and(|process| process.sleeps.is_some())
+        process.is_some_and(|process| process.asked.is_some())
     }
 
     /// Whether a program watches files. A process that has asked nothing since then does not know it, and
@@ -710,6 +772,21 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                 own.has_pipe(pipe)?;
                 pipes.state(pipe).put(out);
             }
+            Call::Look {
+                pipes: some,
+                counters,
+            } => {
+                some.len().put(out);
+                for pipe in some {
+                    own.has_pipe(pipe)?;
+                    pipes.state(pipe).put(out);
+                }
+                counters.len().put(out);
+                for counter in counters {
+                    own.has(Hold::Counter(counter))?;
+                    pipes.counter(counter).put(out);
+                }
+            }
             Call::ReadPipe { pipe, len } => {
                 own.has(Hold::End(pipe, End::Read))?;
                 let mut buf = piece(len);
@@ -971,22 +1048,21 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                 sources.len().put(out);
                 for source in sources {
                     own.may_ask(source)?;
-                    match source {
-                        Source::Child(which, events) => self.programs.can_reap(pid, which, events),
-                        Source::Unlocked(file, lock) => {
-                            files.open_files().locks.find(pid, file, lock).is_none()
-                        }
-                        Source::WatcherChanged(watcher, seen) => {
-                            files.open_files().watcher(watcher).changes != seen
-                        }
-                        source => pipes.is_ready(source),
+                    let ready = is_ready(files, pipes, &self.programs, pid, source);
+                    ready.put(out);
+                    if let Some(asked) = &mut own.asked {
+                        asked.answers.insert(source, ready);
                     }
-                    .put(out);
                 }
+                let too_many = |asked: &mut Asked| asked.answers.len() > MAX_ANSWERS;
+                own.asked.take_if(too_many);
             }
             Call::Terminal => self.terminal.put(out),
             Call::SetTerminal { terminal } => self.terminal = terminal,
-            Call::WakeMe => own.sleeps = Some(self.changes),
+            Call::WakeMe => {
+                let answers = BTreeMap::new();
+                own.asked = Some(Asked { pid, answers });
+            }
         }
         Ok(())
     }
@@ -1025,7 +1101,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
     /// The process is gone. If a program in it did not say that it ends, it was killed. Everything that it held is
     /// given back.
     pub fn process_ended(&mut self, process: u32) {
-        self.changes = self.changes.wrapping_add(1);
+        self.touched.push(Touched::Anything);
         let programs = self.places.iter().filter(|(_, place)| **place == process);
         // A child that borrowed ends before the program that waits for it.
         for pid in programs.map(|(pid, _)| *pid).rev().collect::<Vec<_>>() {

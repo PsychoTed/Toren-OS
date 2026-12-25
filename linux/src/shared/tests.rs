@@ -172,16 +172,19 @@ fn a_process_that_dies() {
     assert!(group.files().opens.is_empty() && !group.files().exists(file));
 }
 
+/// Counts the questions.
+struct Counts(Near, Rc<Cell<usize>>);
+
+impl Channel for Counts {
+    fn call(&mut self, request: &[u8], answer: &mut Vec<u8>) {
+        self.1.set(self.1.get() + 1);
+        self.0.call(request, answer);
+    }
+}
+
 /// The group is asked about something to wait for again only when something has changed, and about all of it at once.
 #[test]
 fn questions() {
-    struct Counts(Near, Rc<Cell<usize>>);
-    impl Channel for Counts {
-        fn call(&mut self, request: &[u8], answer: &mut Vec<u8>) {
-            self.1.set(self.1.get() + 1);
-            self.0.call(request, answer);
-        }
-    }
     let near = group();
     let asked = Rc::new(Cell::new(0));
     let mut parent = Member::new(Counts(near.clone(), asked.clone()), PID);
@@ -219,22 +222,56 @@ fn questions() {
     assert!(parent.has_news());
     assert_eq!(look(&mut parent), ([true, true, true], 1));
     assert!(near.0.borrow_mut().woken().is_empty());
+    // Not if everything that this one asked about is as it was.
+    assert_eq!(child.write(a, b"y", &mut Vec::new()), Ok(Some(1)));
+    let c = Pipes::create(&mut child, Flow::Bytes).unwrap();
+    assert_eq!(child.write(c, b"y", &mut Vec::new()), Ok(Some(1)));
+    assert!(near.0.borrow_mut().woken().is_empty());
+    assert_eq!(look(&mut parent), ([true, true, true], 0));
+    let seen = parent.state(a).reader_changes;
+    let changed = Source::PipeChanged(a, End::Read, seen);
+    assert!(!parent.is_ready(changed));
     assert_eq!(child.write(a, b"y", &mut Vec::new()), Ok(Some(1)));
     assert_eq!(near.0.borrow_mut().woken(), [0]);
+    assert!(near.0.borrow_mut().woken().is_empty());
     parent.woken();
+    assert!(parent.is_ready(changed));
     assert_eq!(look(&mut parent), ([true, true, true], 1));
     // One that was known before the change is asked about again too.
+    assert!(matches!(parent.read(a, &mut [0; 9]), Ok(Some(read)) if read.bytes == 3));
+    assert_eq!(look(&mut parent).0, [false, true, true]);
     assert_eq!(child.write(a, b"y", &mut Vec::new()), Ok(Some(1)));
     parent.look(&[sources[0], Source::PipeWritable(a)]);
-    assert!(!parent.has_news());
+    assert!(!parent.has_news() && parent.is_ready(sources[0]));
     // More than fit in one question.
     let many: Vec<Source> = (0..2500)
         .map(|seen| Source::PipeChanged(a, End::Read, seen))
         .collect();
+    let now = parent.state(a).reader_changes as usize;
     parent.look(&many);
     asked.set(0);
-    assert!(!parent.has_news() && !parent.is_ready(many[3]) && parent.is_ready(many[4]));
+    assert!(!parent.has_news() && !parent.is_ready(many[now]) && parent.is_ready(many[now + 1]));
     assert_eq!(asked.get(), 0);
+}
+
+/// A child that borrowed the process and got its own leaves nothing of what it was told to the parent.
+#[test]
+fn what_a_borrower_was_told() {
+    let near = group();
+    let mut parent = Member::new(near.clone(), PID);
+    let pid = parent.borrow().unwrap();
+    let children = Source::Child(Children::Any, raw::WEXITED);
+    // It has none, and need not wait.
+    assert!(parent.is_ready(children));
+    let process = parent.move_out(Vec::new()).unwrap();
+    parent.give_back(None);
+    let mut child = Member::new(Near(near.0.clone(), process), pid);
+    parent.flush();
+    assert!(!parent.is_ready(children));
+    child.end(Status::Exit(3));
+    assert_eq!(near.0.borrow_mut().woken(), [0]);
+    parent.woken();
+    assert!(parent.is_ready(children));
 }
 
 #[test]
@@ -318,6 +355,14 @@ fn what_belongs_to_others() {
         Call::Release(Hold::Open(open)),
         Call::ReadPipe { pipe, len: 1 },
         Call::PipeState { pipe },
+        Call::Look {
+            pipes: vec![pipe],
+            counters: vec![],
+        },
+        Call::Look {
+            pipes: vec![],
+            counters: vec![1],
+        },
         Call::OpenState { open },
         Call::Listen {
             listener,
@@ -820,7 +865,8 @@ fn pseudoterminals() {
 #[test]
 fn watched_files() {
     let near = group();
-    let mut program = Member::new(near.clone(), PID);
+    let asked = Rc::new(Cell::new(0));
+    let mut program = Member::new(Counts(near.clone(), asked.clone()), PID);
     let root = program.root();
     let file = Files::create(&mut program, root, b"a", Kind::File, 0o644).unwrap();
     let opened = Opened {
@@ -836,10 +882,10 @@ fn watched_files() {
     };
     program.flush();
     // Nobody watches, so nothing is asked for this.
-    let before = near.0.borrow().changes;
+    let before = asked.get();
     program.happened(written(open));
     program.flush();
-    assert_eq!(near.0.borrow().changes, before);
+    assert_eq!(asked.get(), before);
 
     let (pid, process) = program.fork(vec![]).unwrap();
     let mut other = Member::new(Near(near.0.clone(), process), pid);

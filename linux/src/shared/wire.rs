@@ -7,10 +7,10 @@ use crate::files::{Device, Hold, Object, Open};
 use crate::paths::Location;
 use crate::sockets::Socket;
 use crate::{
-    About, Address, Children, Connect, Connection, CounterState, Detail, End, Entry, FileEvent,
-    Flow, HostError, Info, Kind, Known, Listener, ListenerState, Lock, LockOwner, Metadata, News,
-    Node, OpenFile, OpenState, Opened, PairChange, PairNumber, PairState, Passed, Peer, Pipe,
-    PipeState, Session, Side, Source, Status, Stream, Target, Terminal, Timer, Watcher,
+    About, Address, Children, Connect, Connection, Counter, CounterState, Detail, End, Entry,
+    FileEvent, Flow, HostError, Info, Kind, Known, Listener, ListenerState, Lock, LockOwner,
+    Metadata, News, Node, OpenFile, OpenState, Opened, PairChange, PairNumber, PairState, Passed,
+    Peer, Pipe, PipeState, Session, Side, Source, Status, Stream, Target, Terminal, Timer, Watcher,
     WatcherState,
 };
 use alloc::sync::Arc;
@@ -369,6 +369,7 @@ variants! {
         83 Known(pid: pid)
         84 Stop(signal: signal)
         85 NameWriters(pipe: pipe, named: named)
+        86 Look(pipes: pipes, counters: counters)
     }
 }
 
@@ -573,6 +574,11 @@ pub enum Call<'a> {
     PipeState {
         pipe: Pipe,
     }, // PipeState
+    /// The states of all these.
+    Look {
+        pipes: Vec<Pipe>,
+        counters: Vec<Counter>,
+    }, // (Vec<PipeState>, Vec<CounterState>)
     ReadPipe {
         pipe: Pipe,
         len: u64,
