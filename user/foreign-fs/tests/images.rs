@@ -496,6 +496,35 @@ fn exfat_bad_entry_set_is_an_error_not_a_short_listing() {
     );
 }
 
+/// DOS-276: the first cluster in an entry set is a number anyone may have written there.
+#[test]
+fn exfat_first_cluster_outside_the_heap_is_corrupt() {
+    let count = le32(&image("exfat"), 92);
+    for first in [0, 1, count + 2, u32::MAX] {
+        for contiguous in [false, true] {
+            let mut data = image("exfat");
+            for name in ["big.bin", "Docs"] {
+                let (file, stream) = exfat_set(&data, name);
+                data[stream + 20..stream + 24].copy_from_slice(&first.to_le_bytes());
+                data[stream + 1] = data[stream + 1] & !0x02 | u8::from(contiguous) << 1;
+                exfat_fix_checksum(&mut data, file);
+            }
+            let mut volume = exfat_open(data);
+            let mut buf = [0; 100];
+            assert_eq!(
+                volume.read("/big.bin", 0, &mut buf),
+                Err(Error::Corrupt),
+                "first cluster {first}, contiguous {contiguous}"
+            );
+            assert_eq!(
+                volume.read_dir("/Docs", &mut |_| true),
+                Err(Error::Corrupt),
+                "first cluster {first}, contiguous {contiguous}"
+            );
+        }
+    }
+}
+
 #[test]
 fn exfat_dirty_flag_and_boot_checksum() {
     let mut data = image("exfat");

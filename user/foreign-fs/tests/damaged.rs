@@ -13,7 +13,7 @@ use std::io::Read as _;
 use std::panic;
 use std::sync::{Once, OnceLock};
 
-use foreign_fs::{BLOCK, Disk, EntryKind, IoError, Volume};
+use foreign_fs::{BLOCK, Disk, DiskWrite, EntryKind, IoError, Volume, WritableVolume};
 use proptest::prelude::*;
 use proptest::test_runner::TestRunner;
 
@@ -28,6 +28,18 @@ impl Disk for ImageDisk {
         let start = usize::try_from(offset).unwrap();
         assert_eq!(start % BLOCK, 0);
         buf.copy_from_slice(&self.0[start..start + buf.len()]);
+        Ok(())
+    }
+}
+
+impl DiskWrite for ImageDisk {
+    fn write_block(&mut self, offset: u64, buf: &[u8]) -> Result<(), IoError> {
+        let start = usize::try_from(offset).unwrap();
+        self.0[start..start + buf.len()].copy_from_slice(buf);
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), IoError> {
         Ok(())
     }
 }
@@ -195,6 +207,144 @@ fn damaged_volumes_never_panic_or_hang() {
             IMAGES[which],
             outcome.unwrap_err()
         );
+        Ok(())
+    });
+    if let Err(failure) = result {
+        panic!("{failure}");
+    }
+}
+
+/// Every exFAT entry set in `image`: the offset of its File entry and its length in bytes.
+fn exfat_sets(image: &[u8]) -> Vec<(usize, usize)> {
+    (0..image.len() - 64)
+        .step_by(32)
+        .filter(|&at| image[at] == 0x85 && image[at + 32] == 0xC0)
+        .map(|at| (at, (usize::from(image[at + 1]) + 1) * 32))
+        .filter(|&(at, len)| at + len <= image.len())
+        .filter(|&(at, len)| exfat_checksum(&image[at..at + len]) == image[at + 2..at + 4])
+        .collect()
+}
+
+fn exfat_checksum(set: &[u8]) -> [u8; 2] {
+    let mut sum: u16 = 0;
+    for (i, &byte) in set.iter().enumerate() {
+        if i != 2 && i != 3 {
+            sum = sum.rotate_right(1).wrapping_add(u16::from(byte));
+        }
+    }
+    sum.to_le_bytes()
+}
+
+/// Change what is there: a file and a directory in every directory, then remove everything.
+fn change_all(volume: &mut WritableVolume<ImageDisk>, tree: &[(String, EntryKind)]) {
+    for (path, kind) in tree {
+        if *kind == EntryKind::Directory {
+            let mut left = 3000;
+            let _ = volume.create_file(&format!("{path}/new file.bin"), &mut |buf| {
+                let n = buf.len().min(left);
+                left -= n;
+                Ok(n)
+            });
+            let _ = volume.create_dir(&format!("{path}/new directory"));
+        }
+    }
+    for (path, _) in tree.iter().rev() {
+        let _ = volume.remove(path);
+    }
+}
+
+/// The names in the image, parents first. Taken from the undamaged one.
+fn tree(image: &[u8]) -> Vec<(String, EntryKind)> {
+    let mut volume = Volume::open(ImageDisk(image.to_vec())).unwrap();
+    let mut found = vec![(String::new(), EntryKind::Directory)];
+    let mut next = 0;
+    while next < found.len() {
+        let (dir, kind) = found[next].clone();
+        next += 1;
+        if kind == EntryKind::Directory {
+            let path = if dir.is_empty() { "/" } else { &dir };
+            volume
+                .read_dir(path, &mut |entry| {
+                    found.push((format!("{dir}/{}", entry.name), entry.kind));
+                    true
+                })
+                .unwrap();
+        }
+    }
+    found
+}
+
+/// Random bytes in an exFAT entry set almost never pass its checksum, so the test above does
+/// not reach what is behind it. Here the numbers in the sets are wrong and the checksums right,
+/// as on a stick that someone has prepared (DOS-276). Reads and writes.
+#[test]
+fn exfat_sets_with_wrong_numbers_never_panic_or_hang() {
+    let image = &images()[IMAGES.iter().position(|&name| name == "exfat").unwrap()];
+    let sets = exfat_sets(image);
+    let tree = tree(image);
+    assert!(sets.len() > 5, "only {} entry sets found", sets.len());
+    // Fields of the File and Stream Extension entries: offset in the set and length.
+    const FIELDS: [(usize, usize); 9] = [
+        (1, 1),       // SecondaryCount
+        (4, 2),       // FileAttributes
+        (12, 4),      // LastModifiedTimestamp
+        (23, 1),      // LastModifiedUtcOffset
+        (32 + 1, 1),  // GeneralSecondaryFlags
+        (32 + 3, 1),  // NameLength
+        (32 + 8, 8),  // ValidDataLength
+        (32 + 20, 4), // FirstCluster
+        (32 + 24, 8), // DataLength
+    ];
+    const FIRST_CLUSTER: usize = 7;
+    let number = prop_oneof![
+        0u64..8,
+        (0u64..8).prop_map(|n| u64::MAX - n),
+        (0u32..64).prop_map(|n| 1 << n),
+        (0u64..4096).prop_map(|n| n * 512),
+        any::<u64>(),
+    ];
+    let strategy = prop::collection::vec(
+        (
+            any::<prop::sample::Index>(),
+            // Half of the damage is to where the data is: that is what is followed.
+            prop_oneof![0..FIELDS.len(), Just(FIRST_CLUSTER)],
+            number,
+            prop::option::of(any::<bool>()),
+        ),
+        1..6,
+    );
+    let mut runner = TestRunner::new(ProptestConfig {
+        // Each case also writes, so it takes twice as long as one above.
+        cases: cases().div_ceil(2),
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    });
+    let result = runner.run(&strategy, |damage| {
+        let mut data = image.clone();
+        for (which, field, value, contiguous) in &damage {
+            let (at, _) = sets[which.index(sets.len())];
+            let (offset, len) = FIELDS[*field];
+            data[at + offset..at + offset + len].copy_from_slice(&value.to_le_bytes()[..len]);
+            // A chain in the FAT or not (NoFatChain); a set without either is refused early.
+            if let Some(contiguous) = contiguous {
+                data[at + 33] = 1 | u8::from(*contiguous) << 1;
+            }
+            let len = (usize::from(data[at + 1]) + 1) * 32;
+            if let Some(set) = data.get(at..at + len) {
+                let sum = exfat_checksum(set);
+                data[at + 2..at + 4].copy_from_slice(&sum);
+            }
+        }
+        let outcome = no_new_panic(|| {
+            if let Ok(mut volume) = Volume::open(ImageDisk(data.clone())) {
+                walk(&mut volume);
+            }
+            if let Ok(mut volume) = WritableVolume::open(ImageDisk(data)) {
+                change_all(&mut volume, &tree);
+                let _ = volume.close();
+            }
+        });
+        prop_assert!(outcome.is_ok(), "panic at {}", outcome.unwrap_err());
         Ok(())
     });
     if let Err(failure) = result {

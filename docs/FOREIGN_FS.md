@@ -135,6 +135,11 @@ and are not planned yet.
     an NTFS disk with a bad sector stops the server instead of returning
     `Io`. The FAT and ext tests check that a failing disk gives `Io`.
 
+  Random bytes almost never pass the checksum of an exFAT entry set. So a
+  second test there puts wrong numbers into the sets and corrects the
+  checksums, then reads the tree and also creates and removes files in it
+  (DOS-276).
+
   In Toren a panic aborts `fsread-server` (`panic = "abort"`): the volume
   becomes unavailable, nothing else is affected. Both should be reported
   upstream with the reproducer.
