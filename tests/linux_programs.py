@@ -130,6 +130,22 @@ after: [0, 0, 0]
 ended true 0
 ended true 0
 """
+# As an app it has a capability for each of its folders, and keeps only the files that it had open. The numbers are errors
+# of Linux: EBADF, EACCES and ESRCH.
+IN_APP = b"""-- an app
+locked in: true 0 chroot 0 chdir 0 umask 22 storage true
+read a file to read: 11 "of the app\\n"
+more than that: -9
+read a file to read: 12 "the runtime\\n"
+more than that: -9
+write: 3
+read the data: 4 "newa"
+open "/app/share/text": -3
+open "/usr/etc/platform": -3
+open "/home/kept": -3
+ended true 0
+afterwards: Ok("newa")
+"""
 # A script with its own `#!` line, started by its name (`tests/run.sh`), and a file that is no program.
 STARTED = [
     ("linux /linux/bin/hello-script 1 2", b"/bin/hello-script got 2: 1 2\n"),
@@ -138,6 +154,9 @@ STARTED = [
     ("linux /linux/bin/linux-locked-in", (PRINTED / "locked_in.txt").read_bytes()),
     ("linux /linux/bin/linux-locked-in refused", (PRINTED / "locked_in_refused.txt").read_bytes()),
     ("linux /linux/bin/linux-locked-in leftovers", LEFTOVERS),
+    ("apps run org.example.locked", (PRINTED / "locked_in.txt").read_bytes()),
+    ("apps run org.example.locked refused", (PRINTED / "locked_in_refused.txt").read_bytes()),
+    ("apps run org.example.locked app", IN_APP),
     ("linux /linux/script", b"Could not start the Linux program: not a program for Linux on x86-64\n"),
 ]
 

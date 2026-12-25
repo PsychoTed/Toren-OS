@@ -726,7 +726,9 @@ run_case_once() {
         [[ "$name" = linux-windows ]] && files="$LINUX_WINDOWS"
         [[ "$name" = linux-gtk ]] && files="$LINUX_GTK"
         rm -f "$tfs_disk" "$pool"
-        TFS_LINUX_BLOCKS=32768 TFS_LINUX_FOLDER="$PWD/$files" TFS_LINUX_POOL="$PWD/$pool" cargo test --locked --quiet \
+        local apps=()
+        [[ "$name" = linux-shell ]] && apps=("TFS_LINUX_APPS=$PWD/$LINUX_APPS")
+        env "${apps[@]}" TFS_LINUX_BLOCKS=32768 TFS_LINUX_FOLDER="$PWD/$files" TFS_LINUX_POOL="$PWD/$pool" cargo test --locked --quiet \
             --release --manifest-path user/Cargo.toml -p tfs-server write_linux_test_pool -- --ignored \
             > "$OUT/$name-pool.log" 2>&1 || return 1
         python3 -I tests/gpt_disk.py sealed "$tfs_disk" "$pool" || return 1
@@ -1911,6 +1913,7 @@ linux-terminal terminal static"
 fi
 # And for `linux-shell`: programs that start others, and BusyBox as the shell. It is GPL software, only run here.
 LINUX_SHELL=$OUT/linux-shell-disk
+LINUX_APPS=$OUT/linux-shell-apps
 if grep -q '^linux-shell ' <<< "$selected"; then
     rm -rf "$LINUX_SHELL"
     linux_programs "$LINUX_SHELL/bin" <<< "linux-processes processes static
@@ -1934,6 +1937,14 @@ linux-locked-in locked_in static"
         { echo "BusyBox is missing (apt install busybox-static)." >&2; exit 2; }
     printf '#!/usr/bin/busybox sh\necho "$0 got $#: $*"\n' > "$LINUX_SHELL/bin/hello-script"
     chmod +x "$LINUX_SHELL/bin/hello-script"
+    # An app as `apps install` leaves it, with a runtime.
+    rm -rf "$LINUX_APPS"
+    app=$LINUX_APPS/linux/org.example.locked/1 runtime=$LINUX_APPS/runtimes/org.example.Platform/1/1
+    mkdir -p "$app/files/bin" "$app/files/share" "$runtime/files/etc"
+    printf '[Application]\nname=org.example.locked\nruntime=org.example.Platform/x86_64/1\ncommand=locked-in\n' > "$app/metadata"
+    cp "$LINUX_SHELL/bin/linux-locked-in" "$app/files/bin/locked-in"
+    echo "of the app" > "$app/files/share/text"
+    echo "the runtime" > "$runtime/files/etc/platform"
 fi
 # And for `linux-wine`: a Windows program, built with Rust's own linker, and the Wine of this computer. It is LGPL
 # software, only run here.
@@ -2020,7 +2031,7 @@ run_case() {
 }
 
 export -f run_case_once run_case update_file_case install_by_hand_case tfs_recovery_check extra_boot installed_sum same_files update_check menu_of new_system new_selector
-export ISO_ROOT TFS_RECOVERY SIGN_UPDATE UPDATE_KEYS TEST_UPDATER LINUX_PROGRAMS LINUX_DISK LINUX_SHELL LINUX_WINE LINUX_WINDOWS LINUX_GTK OUT TIMEOUT OVMF ISO KERNEL KERNEL_SELFTEST KERNEL_CASES SELFTESTS VIRTUAL_GUEST VIRTUAL_GUEST_ACCEL
+export ISO_ROOT TFS_RECOVERY SIGN_UPDATE UPDATE_KEYS TEST_UPDATER LINUX_PROGRAMS LINUX_DISK LINUX_SHELL LINUX_APPS LINUX_WINE LINUX_WINDOWS LINUX_GTK OUT TIMEOUT OVMF ISO KERNEL KERNEL_SELFTEST KERNEL_CASES SELFTESTS VIRTUAL_GUEST VIRTUAL_GUEST_ACCEL
 # Keep the timer and 20-vCPU parking cases away from the parallel batch.
 # DOS-192: the parking case has aborted in QEMU's host RAM code under load.
 # Keep the vCPU count and accelerator, and propagate any repeat abort.
