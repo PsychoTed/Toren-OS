@@ -28,6 +28,7 @@ mod inet;
 mod layout;
 mod locks;
 mod memory;
+mod namespaces;
 mod network;
 mod pair_calls;
 mod paths;

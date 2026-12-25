@@ -6,7 +6,7 @@
 //! capability. The service for the programs only knows what is open, held and locked.
 
 use super::NOT_STARTED;
-use super::host::FileService;
+use super::host::{FileService, Folders};
 use crate::files::Disk;
 use crate::text::label;
 use alloc::vec::Vec;
@@ -236,16 +236,23 @@ impl Shared {
     }
 
     /// In a copy of the process, with what it got.
-    pub fn became(&mut self, service: Handle, wake: Handle, pid: u32, files: Handle) {
+    pub fn became(&mut self, service: Handle, wake: Handle, pid: u32, files: Folders) {
         let link = Link {
             service: Endpoint(service),
             first: false,
         };
         self.member = Member::new(link, pid);
         self.wake = Notification(wake);
-        self.disk.set_service(FileService(Endpoint(files)));
+        let services = files.into_iter().flatten();
+        self.disk
+            .set_services(services.map(|files| FileService(Endpoint(files))));
         self.alone = false;
         self.signals = true;
+    }
+
+    /// Where the files are.
+    pub fn files(&self) -> &Disk<FileService> {
+        &self.disk
     }
 
     pub fn wake(&self) -> Notification {
@@ -470,9 +477,9 @@ impl Processes for Shared {
         signal
     }
 
-    fn borrow(&mut self) -> Result<u32, HostError> {
+    fn borrow(&mut self, first: bool) -> Result<u32, HostError> {
         self.alone = false;
-        self.member.borrow()
+        self.member.borrow(first)
     }
 
     fn give_back(&mut self, ended: Option<Status>) {
@@ -495,10 +502,15 @@ impl Processes for Shared {
 
 /// The program becomes two.
 impl Shared {
-    /// The numbers of the new program and its process, which holds the same as this program.
-    pub fn fork(&mut self, holds: Vec<toren_linux::Hold>) -> Result<(u32, u32), HostError> {
+    /// The numbers of the new program and its process, which holds the same as this program. `first` as in
+    /// [`Processes::borrow`].
+    pub fn fork(
+        &mut self,
+        holds: Vec<toren_linux::Hold>,
+        first: bool,
+    ) -> Result<(u32, u32), HostError> {
         self.alone = false;
-        self.member.fork(holds)
+        self.member.fork(holds, first)
     }
 
     /// There is no process for the child from [`Shared::fork`].

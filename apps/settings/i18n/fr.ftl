@@ -41,6 +41,13 @@ try-missing = { $name } n'est plus enregistré.
 try-unusable = { $name } est endommagé et ne peut pas être utilisé.
 try-failed = Impossible d'afficher { $name }. Réessayez.
 
+display = Écran
+scale-hint = La taille des textes, des boutons et des fenêtres :
+scale-automatic = Automatique
+scale-automatic-hint = Automatique choisit la taille selon le nombre de pixels et les dimensions de votre écran.
+scale-trial = Votre choix s'affiche aussitôt. Confirmez-le en haut de l'écran, sinon l'ancien revient après 15 secondes.
+scale-failed = La taille n'a pas pu être modifiée. Réessayez.
+
 logs = Journaux
 logs-hint = Les journaux indiquent ce que le système et ses programmes ont fait. Ils aident à trouver les erreurs.
 hardware-log = Noter ce que fait le matériel
@@ -62,6 +69,7 @@ logs-not-saved = Les journaux n'ont pas pu être enregistrés. Réessayez.
 logs-no-answer = Le service des journaux ne répond pas. Réessayez.
 
 time = Date et heure
+time-page = Heure
 city-search = Tapez pour chercher une ville ou un pays : { $text }|
 cities = Villes
 no-city = Aucune ville ne correspond. Essayez une autre ville du même fuseau.

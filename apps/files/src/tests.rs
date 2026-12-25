@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use toren_gui::Size;
 use toren_gui::app::{
     Button, EntryKind, Environment, FileError, Home, HomeAccess, HomeEntry, Layout, Palette,
-    PickError, Pointer, SemanticRole, TrashEntry, Ui,
+    PickError, Pointer, SemanticRole, SystemLock, TrashEntry, Ui,
 };
 
 /// Bytes one call copies in [`Disk`].
@@ -32,6 +32,9 @@ struct State {
     broken: Option<FileError>,
     copies: usize,
     trash: Vec<Removed>,
+    lock: SystemLock,
+    /// Name of a system file, and the file at home that is used instead.
+    changes: Vec<(Vec<u8>, Vec<u8>)>,
     trashed: u64,
 }
 
@@ -68,6 +71,14 @@ impl Disk {
         let state = self.0.lock().unwrap();
         let text = |path: &Vec<u8>| String::from_utf8_lossy(path).into_owned();
         state.files.keys().map(text).collect()
+    }
+
+    fn unlocked(&self) -> Result<std::sync::MutexGuard<'_, State>, FileError> {
+        let state = self.change()?;
+        match state.lock {
+            SystemLock::Unlocked(_) => Ok(state),
+            _ => Err(FileError::SystemLocked),
+        }
     }
 
     fn change(&self) -> Result<std::sync::MutexGuard<'_, State>, FileError> {
@@ -121,6 +132,10 @@ impl HomeAccess for Disk {
         if state.revoked {
             return Err(FileError::Revoked);
         }
+        let open = matches!(state.lock, SystemLock::Unlocked(_));
+        if folder.starts_with(b"apps") && !open {
+            return Err(FileError::Denied);
+        }
         if !folder.is_empty() {
             match state.files.get(folder) {
                 None => return Err(FileError::NotFound),
@@ -128,7 +143,8 @@ impl HomeAccess for Disk {
                 Some(None) => {}
             }
         }
-        let inside = state.files.iter().filter(|(p, _)| parent(p) == folder);
+        let shown = |p: &[u8]| parent(p) == folder && p != b"apps";
+        let inside = state.files.iter().filter(|(p, _)| shown(p));
         Ok(inside
             .map(|(path, content)| HomeEntry {
                 name: path.rsplit(|&b| b == b'/').next().unwrap().to_vec(),
@@ -245,6 +261,38 @@ impl HomeAccess for Disk {
             state.trash.remove(at);
         }
         Ok(done)
+    }
+
+    fn system(&self, ask: bool) -> Result<SystemLock, FileError> {
+        let mut state = self.change()?;
+        if ask && state.lock == SystemLock::Locked {
+            state.lock = SystemLock::Waits(120);
+        }
+        Ok(state.lock)
+    }
+
+    fn lock_system(&self) -> Result<(), FileError> {
+        self.change()?.lock = SystemLock::Locked;
+        Ok(())
+    }
+
+    fn system_changes(&self) -> Result<Vec<(Vec<u8>, bool)>, FileError> {
+        let state = self.change()?;
+        let used = |(name, _): &(Vec<u8>, Vec<u8>)| (name.clone(), true);
+        Ok(state.changes.iter().map(used).collect())
+    }
+
+    fn change_system(&self, name: &[u8], from: &[u8]) -> Result<(), FileError> {
+        let mut state = self.unlocked()?;
+        state.changes.retain(|(changed, _)| changed != name);
+        state.changes.push((name.to_vec(), from.to_vec()));
+        Ok(())
+    }
+
+    fn restore_system(&self, name: &[u8]) -> Result<(), FileError> {
+        let mut state = self.unlocked()?;
+        state.changes.retain(|(changed, _)| changed != name);
+        Ok(())
     }
 }
 
@@ -537,7 +585,7 @@ fn places_back_forward_and_up_move_between_folders() {
     window.click("Documents");
     assert_eq!(window.folder(), "Documents");
     // Network is there, with nothing in it yet.
-    sidebar(&mut window, 8);
+    sidebar(&mut window, 9);
     let nodes = window.ui.semantics();
     assert!(nodes.iter().any(|n| n.name == "Toren has no network yet"));
     assert!(!window.ui.app().ready());
@@ -588,10 +636,8 @@ fn the_system_is_asked_for_once_and_only_looked_at() {
     window.select("readme.txt");
     let nodes = window.ui.semantics();
     for name in ["New folder", "Rename", "Cut", "Copy", "Paste", "Delete"] {
-        let button = nodes
-            .iter()
-            .find(|n| n.role == SemanticRole::Button && n.name == name);
-        assert!(button.unwrap().disabled, "{name}");
+        let named = nodes.iter().any(|n| button_named(n, name));
+        assert!(!named, "{name}");
     }
     for (held, key) in [(SHIFT, DELETE), (CONTROL, X), (CONTROL, C), (CONTROL, V)] {
         window.chord(held, key);
@@ -631,6 +677,140 @@ fn the_system_is_asked_for_once_and_only_looked_at() {
     open_place(&mut window, "System");
     assert!(window.ui.take_pick().is_none(), "asked once");
     assert_eq!(window.folder(), "/");
+}
+
+fn button_named(node: &toren_gui::app::SemanticNode, name: &str) -> bool {
+    node.role == SemanticRole::Button && node.name == name
+}
+
+/// Let one second pass.
+fn wait(window: &mut Window) {
+    window.now += Duration::from_secs(1);
+    window.ui.tick(window.now);
+}
+
+#[test]
+fn a_system_file_is_replaced_after_an_unlock_and_comes_back() {
+    let home = everything();
+    let set = |lock| home.0.lock().unwrap().lock = lock;
+    let mut window = open(&home);
+    window.select("A.png");
+    window.chord(CONTROL, C);
+    open_system(&mut window, &system());
+    for name in ["system", "assets"] {
+        window.select(name);
+        window.tap(ENTER);
+    }
+    window.select("logo.png");
+    window.chord(CONTROL, V);
+    assert!(window.status().contains("not change it"));
+    // The question can be taken back.
+    window.click("Change system files…");
+    assert!(window.status().starts_with("Press Ctrl+Alt+Del"));
+    window.click("Cancel");
+    assert_eq!(home.0.lock().unwrap().lock, SystemLock::Locked);
+    window.click("Change system files…");
+    wait(&mut window);
+    assert!(window.status().starts_with("Press Ctrl+Alt+Del"));
+    set(SystemLock::Unlocked(599));
+    wait(&mut window);
+    assert!(window.status().starts_with("Unlocked for 10 more min."));
+    window.select("logo.png");
+    window.click("Replace");
+    assert!(
+        window
+            .status()
+            .starts_with("“logo.png” is now your own file.")
+    );
+    let changes = [(b"logo.png".to_vec(), b"A.png".to_vec())];
+    assert_eq!(home.0.lock().unwrap().changes, changes);
+    let marked = |window: &Window| {
+        let nodes = window.ui.semantics();
+        nodes.iter().any(|n| n.name.contains("Your own"))
+    };
+    assert!(marked(&window));
+    window.click("Restore the original");
+    assert_eq!(window.status(), "“logo.png” is the original again.");
+    assert!(!marked(&window));
+    // Nothing else can be done to it.
+    window.tap(DELETE);
+    assert!(window.status().contains("Nothing else in the system"));
+    window.chord(CONTROL, V);
+    // The time is over.
+    set(SystemLock::Locked);
+    wait(&mut window);
+    assert_eq!(window.status(), "The system is locked again.");
+    assert!(marked(&window), "a change stays");
+    window.click("Change system files…");
+    set(SystemLock::Unlocked(599));
+    wait(&mut window);
+    window.click("Lock now");
+    assert_eq!(home.0.lock().unwrap().lock, SystemLock::Locked);
+}
+
+#[test]
+fn app_data_opens_after_an_unlock_and_closes_with_it() {
+    let home = everything();
+    for path in ["apps/", "apps/game/", "apps/game/best"] {
+        home.put(path);
+    }
+    let set = |lock| home.0.lock().unwrap().lock = lock;
+    let says = |window: &Window, text: &str| {
+        let nodes = window.ui.semantics();
+        nodes.iter().any(|n| n.name == text)
+    };
+    let mut window = open(&home);
+    assert!(!window.names().contains(&"apps".to_string()));
+    open_place(&mut window, "App data");
+    assert!(says(&window, "Here is what your apps have saved"));
+    assert!(window.names().is_empty() && !window.ui.app().ready());
+    window.click("Open app data…");
+    assert!(window.status().starts_with("Press Ctrl+Alt+Del"));
+    set(SystemLock::Unlocked(599));
+    wait(&mut window);
+    assert_eq!(window.names(), ["game"]);
+    assert!(window.status().starts_with("Unlocked for 10 more min."));
+    window.select("game");
+    window.tap(ENTER);
+    window.select("best");
+    // No app gets it as it lies here.
+    window.tap(ENTER);
+    assert!(window.ui.take_pick().is_none());
+    assert!(window.status().starts_with("Copy “best” to a folder"));
+    window.chord(CONTROL, C);
+    // The time is over while it is shown.
+    set(SystemLock::Locked);
+    wait(&mut window);
+    assert_eq!(window.status(), "The system is locked again.");
+    assert!(window.names().is_empty() && !window.ui.app().ready());
+    window.click("Open app data…");
+    set(SystemLock::Unlocked(599));
+    wait(&mut window);
+    assert_eq!(window.names(), ["best"]);
+    window.click("Lock now");
+    assert!(window.names().is_empty());
+    assert_eq!(home.0.lock().unwrap().lock, SystemLock::Locked);
+}
+
+#[test]
+fn a_folder_or_a_folder_elsewhere_replaces_nothing() {
+    let home = everything();
+    let mut window = open(&home);
+    window.select("Documents");
+    window.chord(CONTROL, C);
+    open_system(&mut window, &system());
+    home.0.lock().unwrap().lock = SystemLock::Unlocked(599);
+    window.click("Change system files…");
+    window.select("readme.txt");
+    assert!(!window.ui.app().may_replace());
+    for name in ["system", "assets"] {
+        window.select(name);
+        window.tap(ENTER);
+    }
+    window.select("logo.png");
+    assert!(!window.ui.app().may_replace() && !window.ui.app().may_restore_original());
+    window.chord(CONTROL, V);
+    assert!(home.0.lock().unwrap().changes.is_empty());
 }
 
 #[test]

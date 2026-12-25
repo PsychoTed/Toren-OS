@@ -19,22 +19,30 @@ USER_FEATURES=gui-control-server/test-menu-trace` (tools/app-ci.py runs it).
 7. A place that did not exist is made when it is clicked.
 8. The place System shows the volume from its root, and nothing in
    it can be changed. The home in it opens as the home.
-9. The shell walks into a folder with `cd`, and its commands start there.
+9. A file in /system/assets is replaced after a yes behind Ctrl+Alt+Del, and
+   the original comes back.
+10. What an app has saved shows after such a yes, and not after "Lock now".
+11. The shell walks into a folder with `cd`, and its commands start there.
+12. On a disk: a picture of the user's instead of the wallpaper is on the
+    desktop after the next start. A file that is no picture is not used.
 
 Usage: check-files.py ISO [--screenshot PNG]
 """
 import argparse
 import os
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+import zlib
 
+from fat16 import beside_toren
 from toren_qemu import Toren
 
 TEXT = "the same bytes"
 # Rows in the sidebar, which come before the open folder's in the tree.
-PLACES = 9
+PLACES = 10
 
 
 def command(toren, line, folder="/"):
@@ -86,6 +94,147 @@ def screenshot(toren, path):
         dump = os.path.join(directory, "screen.png")
         toren.qmp("screendump", {"filename": dump, "format": "png"})
         subprocess.run(["cp", dump, path], check=True)
+
+
+def panel_shows(toren, state, mark):
+    """Wait until the panel says that the system is `state`, open or locked, after `mark`."""
+    deadline = time.monotonic() + 30
+    while f"gui-tray: system {state}".encode() not in toren.transcript[mark:]:
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"the panel does not show that the system is {state}")
+        toren.pump()
+
+
+def replace_system_file(toren, source, target, picture=None):
+    """From the home: put a copy of the user's file `source` in the place of the system's `target`."""
+    toren.key("f5")
+    toren.wait(lambda nodes: any(n.startswith(source) for n in rows(nodes)))
+    toren.click(row(toren, source))
+    toren.key("ctrl", "c")
+    toren.wait_for("Status", f"“{source}” is copied when you paste it.")
+    place(toren, "System")
+    toren.wait(lambda nodes: any(n.startswith("system") for n in rows(nodes)))
+    for name, inside in (("system", "assets"), ("assets", target)):
+        toren.click(row(toren, name))
+        toren.key("ret")
+        toren.wait(lambda nodes: any(n.startswith(inside) for n in rows(nodes)))
+    toren.click(toren.find("Button", "Change system files…"))
+    toren.wait(lambda nodes: any(n.name.startswith("Press Ctrl+Alt+Del") for n in nodes))
+    mark = len(toren.transcript)
+    toren.key("ctrl", "alt", "delete")
+    time.sleep(3)
+    if picture:
+        screenshot(toren, picture.replace(".png", "-unlock.png"))
+    toren.key("ret")
+    toren.wait(lambda nodes: any(n.name.startswith("Unlocked for 10 more min.") for n in nodes))
+    panel_shows(toren, "open", mark)
+    toren.click(row(toren, target))
+    toren.click(toren.find("Button", "Replace"))
+    toren.wait(lambda nodes: any("is now your own file" in n.name for n in nodes))
+
+
+def change_system_file(toren, picture):
+    """From the home: replace the logo with a file of the user's, and go back to the original."""
+    command(toren, f"write /user/mine.png {TEXT}")
+    replace_system_file(toren, "mine.png", "logo.png", picture)
+    if TEXT not in command(toren, "cat /system/assets/logo.png"):
+        raise AssertionError("the user's file is not shown")
+    if picture:
+        screenshot(toren, picture.replace(".png", "-changed.png"))
+    toren.click(toren.find("Button", "Restore the original"))
+    toren.wait_for("Status", "“logo.png” is the original again.")
+    if TEXT in command(toren, "cat /system/assets/logo.png"):
+        raise AssertionError("the original is not back")
+    mark = len(toren.transcript)
+    toren.click(toren.find("Button", "Lock now"))
+    toren.wait(lambda nodes: any(n.name == "Change system files…" for n in nodes))
+    panel_shows(toren, "locked", mark)
+    print("Files: a system file is replaced after an unlock, and its original comes back")
+
+
+def open_app_data(toren):
+    """What an app saved shows only after the unlock, and can be copied out. Locking closes it."""
+    for line in ("mkdir /user/apps", "mkdir /user/apps/game", f"write /user/apps/game/best.txt {TEXT}"):
+        command(toren, line)
+    place(toren, "App data")
+    toren.wait(lambda nodes: any(n.name == "Here is what your apps have saved" for n in nodes))
+    toren.click(toren.find("Button", "Open app data…"))
+    toren.wait(lambda nodes: any(n.name.startswith("Press Ctrl+Alt+Del") for n in nodes))
+    toren.key("ctrl", "alt", "delete")
+    time.sleep(3)
+    toren.key("ret")
+    toren.wait(lambda nodes: any(n.startswith("game") for n in rows(nodes)))
+    toren.click(row(toren, "game"))
+    toren.key("ret")
+    toren.wait(lambda nodes: any(n.startswith("best.txt") for n in rows(nodes)))
+    toren.click(row(toren, "best.txt"))
+    toren.key("ctrl", "c")
+    toren.wait_for("Status", "“best.txt” is copied when you paste it.")
+    toren.click(toren.find("Button", "Lock now"))
+    toren.wait(lambda nodes: any(n.name == "Here is what your apps have saved" for n in nodes))
+    print("Files: the apps' private data opens after an unlock, and closes again")
+
+
+def red_png(width, height):
+    """A PNG file that is red all over."""
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress((b"\0" + b"\xff\0\0" * width) * height)) + chunk(b"IEND", b""))
+
+
+def red_share(toren):
+    """How much of the screen is red."""
+    path = os.path.join(toren.directory.name, "screen.ppm")
+    toren.qmp("screendump", {"filename": path, "format": "ppm"})
+    with open(path, "rb") as dump:
+        assert dump.readline() == b"P6\n"
+        dump.readline(), dump.readline()
+        pixels = dump.read()
+    red = sum(r > 240 and g < 15 and b < 15 for r, g, b in zip(pixels[::3], pixels[1::3], pixels[2::3]))
+    return red * 3 / len(pixels)
+
+
+def desktop(toren):
+    toren.shell("session --desktop gui-control-server")
+    toren.wait_serial(b"gui-launcher: ready", timeout=90)
+    time.sleep(3)
+
+
+def change_wallpaper(iso, picture):
+    """A wallpaper of the user's is on the desktop from its next start, and one that is no picture is not."""
+    with tempfile.TemporaryDirectory() as directory:
+        disk = os.path.join(directory, "toren.raw")
+        with open(disk, "wb") as image:
+            # Larger than the system's own: the memory for it follows the picture.
+            image.write(beside_toren({"RED.PNG": red_png(3840, 2160)}))
+        with Toren(iso, disk=disk) as toren:
+            command(toren, "mkdir /user")
+            mark = len(toren.transcript)
+            toren.shell("foreign copy 1 /RED.PNG /user/red.png")
+            deadline = time.monotonic() + 60
+            while b"read back) to /user/red.png" not in toren.transcript[mark:]:
+                assert time.monotonic() < deadline, bytes(toren.transcript[mark:])
+                toren.pump()
+            command(toren, f"write /user/text.png {TEXT}")
+            toren.launch("files", timeout=120)
+            toren.home()
+            assert red_share(toren) < 0.01
+            replace_system_file(toren, "red.png", "wallpaper.png")
+        with Toren(iso, disk=disk) as toren:
+            desktop(toren)
+            share = red_share(toren)
+            assert share > 0.8, f"the wallpaper is not the user's: {share}"
+            if picture:
+                screenshot(toren, picture.replace(".png", "-wallpaper.png"))
+            toren.open("files", timeout=120)
+            toren.home()
+            replace_system_file(toren, "text.png", "wallpaper.png")
+        with Toren(iso, disk=disk) as toren:
+            desktop(toren)
+            assert b"Your own wallpaper cannot be used (size)" in toren.transcript
+            assert red_share(toren) < 0.01
+    print("Desktop: a wallpaper of the user's is used from the next start, a file that is none is not")
 
 
 def main():
@@ -218,6 +367,9 @@ def main():
         wait_rows(toren, "Pictures")
         print("Files: System shows the volume, and changes nothing")
 
+        change_system_file(toren, args.screenshot)
+        open_app_data(toren)
+
         command(toren, "cd /tools", "/tools")
         if TEXT not in command(toren, "cat a.bin", "/tools"):
             raise AssertionError("a path does not start in the shell's folder")
@@ -228,6 +380,7 @@ def main():
         command(toren, "cd", "/user")
         command(toren, "cd ..")
         print("Shell: cd goes to a folder, and commands start there")
+    change_wallpaper(args.iso, args.screenshot)
 
 
 if __name__ == "__main__":

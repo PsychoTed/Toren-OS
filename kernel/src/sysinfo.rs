@@ -59,7 +59,7 @@ pub const SYSTEM_LOG: u64 = 14;
 pub const HARDWARE_LOG: u64 = 15;
 /// How busy the computer is, in one record that names no program (ABI 0.76).
 pub const TOTALS: u64 = 16;
-/// The IOMMUs and what they can do (ABI 0.79), and what they do (ABI 0.80, ADR-0062).
+/// The IOMMUs and what they can do (ABI 0.79), and what they do (ABI 0.80 and 0.81, ADR-0062).
 pub const IOMMU: u64 = 17;
 
 /// PCI driver states (kind PCI, `driver`).
@@ -616,10 +616,11 @@ fn iommu(out: &mut Out) {
         let flags = u32::from(iommu.interrupts) | u32::from(iommu.opt_out) << 1;
         out.push_reserved(Rec::new(1).u32(vendor).u32(flags).u64(stopped).u64(pages));
         for (index, (unit, registers)) in iommu.units.iter().enumerate() {
-            let (on, why) = match states.get(index) {
-                Some(State::On) => (1, ""),
-                Some(State::Off(why)) => (0, *why),
-                None => (0, "not started"),
+            let (on, interrupts, why) = match states.get(index) {
+                Some(State::On(Ok(()))) => (1, 1, ""),
+                Some(State::On(Err(why))) => (1, 0, *why),
+                Some(State::Off(why)) => (0, 0, *why),
+                None => (0, 0, "not started"),
             };
             let (covers, [bus, device, function]) = match unit.covers {
                 Covers::Rest => (0, [0; 3]),
@@ -641,7 +642,7 @@ fn iommu(out: &mut Out) {
                     .u64(first)
                     .u64(second)
                     .u32(version)
-                    .u32(0)
+                    .u32(interrupts)
                     .str(why, 48),
             );
         }

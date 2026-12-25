@@ -103,6 +103,10 @@ impl Grants {
         self.remove(badge)
     }
 
+    pub(super) fn has(&self, badge: u64) -> bool {
+        self.rows.contains_key(&badge)
+    }
+
     /// Remove the row of `badge` alone. `false` if there was none.
     pub fn remove(&mut self, badge: u64) -> bool {
         match self.rows.remove(&badge) {
@@ -363,8 +367,9 @@ impl<D: BlockDevice> Service<D> {
     ) -> Result<(usize, Option<u64>), Code> {
         use crate::protocol::{
             COPY_BELOW, CREATE, LIST_AT, LIST_BELOW, MKDIR_BELOW, OPEN, READ_AT, REMOVE_BELOW,
-            RENAME_BELOW, REPLACE_BEGIN, REPLACE_CHUNK, REPLACE_COMMIT, STAT, SYSTEM_CHANGE,
-            SYSTEM_CHANGES, SYSTEM_RESTORE, TRASH_BELOW, TRASH_LIST, TRASH_PURGE, TRASH_RESTORE,
+            RENAME_BELOW, REPLACE_BEGIN, REPLACE_CHUNK, REPLACE_COMMIT, STAT, SYSTEM_ASK,
+            SYSTEM_CHANGE, SYSTEM_CHANGES, SYSTEM_LOCK, SYSTEM_RESTORE, TRASH_BELOW, TRASH_LIST,
+            TRASH_PURGE, TRASH_RESTORE,
         };
         let row = self.grants.rows.get(&badge).ok_or(ERR_REVOKED)?;
         let (obj, kind, write, app) = (row.obj, row.kind, row.write, row.app);
@@ -385,6 +390,13 @@ impl<D: BlockDevice> Service<D> {
             }
         };
         let need_write = if write { Ok(()) } else { Err(ERR_DENIED) };
+        // The owner opens the apps' private data with the unlock for system files (ADR-0045 section 10).
+        // Not `OPEN` and `CREATE`: what they give would last longer than the unlock.
+        let below = matches!(
+            op,
+            LIST_BELOW | REMOVE_BELOW | RENAME_BELOW | COPY_BELOW | MKDIR_BELOW | TRASH_BELOW
+        );
+        self.apps_open = below && self.unlocked(badge).is_ok();
         match op {
             STAT if payload.is_empty() => {
                 let name = row.name.clone();
@@ -557,7 +569,7 @@ impl<D: BlockDevice> Service<D> {
                 };
                 Ok((len, None))
             }
-            SYSTEM_CHANGE | SYSTEM_RESTORE | SYSTEM_CHANGES => {
+            SYSTEM_CHANGE | SYSTEM_RESTORE | SYSTEM_CHANGES | SYSTEM_ASK | SYSTEM_LOCK => {
                 need_dir(kind)?;
                 need_write?;
                 Ok((self.system_files(badge, obj, op, payload, out)?, None))
@@ -722,7 +734,7 @@ impl<D: BlockDevice> Service<D> {
     }
 
     /// `OPEN`: follow `rel` from the folder `dir`, name by name, never into a protected
-    /// directory. Returns the object, its kind and its last name.
+    /// directory, but into the apps' private data while the user has unlocked it. Returns the object, its kind and its last name.
     pub(super) fn walk(&mut self, dir: u64, rel: &[u8]) -> Result<(u64, ObjKind, Vec<u8>), Code> {
         let settings = self.protected_objects()?;
         let mut at = (dir, ObjKind::Dir);
@@ -736,7 +748,7 @@ impl<D: BlockDevice> Service<D> {
                 return Err(ERR_NOT_A_DIRECTORY);
             }
             let entry = self.find(at.0, name)?.ok_or(ERR_NOT_FOUND)?;
-            if settings.contains(&entry.obj) {
+            if settings.contains(&entry.obj) && !(self.apps_open && self.is_apps_root(entry.obj)?) {
                 return Err(ERR_DENIED);
             }
             at = (entry.obj, entry.kind);
@@ -746,6 +758,11 @@ impl<D: BlockDevice> Service<D> {
             return Err(ERR_IS_A_LINK);
         }
         Ok((at.0, at.1, last.to_vec()))
+    }
+
+    fn is_apps_root(&mut self, obj: u64) -> Result<bool, Code> {
+        let (fs, vol) = self.fs()?;
+        Ok(fs.resolve(vol, APPS_ROOT).map_err(code)? == obj)
     }
 
     /// The objects of the directories no folder grant reaches ([`closed_roots`]) that exist now:
@@ -1664,6 +1681,43 @@ mod tests {
             assert_eq!(code(&reply), Some(want), "{rel:?}");
         }
         assert_eq!(s.grants().len(), 1);
+    }
+
+    #[test]
+    fn the_unlock_opens_app_data_for_the_file_manager_alone_and_only_while_it_lasts() {
+        use crate::protocol::{SYSTEM_ASK, SYSTEM_LOCK, TRASH_BELOW};
+        let mut s = service();
+        s.set_clock(|| 1);
+        let b = home(&mut s, RW);
+        let other = grant(&mut s, RW, 4, b"/user");
+        call(&mut s, b, SYSTEM_ASK, &[1]);
+        let attempt = s.unlock_begin().unwrap();
+        s.unlock_end(&attempt, Ok(())).unwrap();
+
+        // The home looks as before: the folder has a place of its own.
+        assert_eq!(names(&mut s, b, b""), [&b"Documents"[..], b"a.txt"]);
+        assert_eq!(names(&mut s, b, b"apps"), [&b"game"[..]]);
+        assert_eq!(names(&mut s, b, b"apps/game"), [&b"best"[..]]);
+        copy(&mut s, b, b"apps/game/best", b"Documents/best").unwrap();
+        ok(&mut s, b, MKDIR_BELOW, b"apps/game/new");
+        ok(&mut s, b, TRASH_BELOW, b"apps/game/new");
+
+        let denied = |s: &mut Service, badge, op, payload: &[u8]| {
+            assert_eq!(code(&call(s, badge, op, payload)), Some(ERR_DENIED), "{op}");
+        };
+        let list = |rel: &[u8]| [&[0; 4], rel].concat();
+        // Nothing that lasts, not the folder itself, and nothing else that is closed.
+        denied(&mut s, b, OPEN, &[&[RIGHT_READ][..], b"apps/game"].concat());
+        denied(&mut s, b, REMOVE_BELOW, b"apps");
+        denied(&mut s, b, RENAME_BELOW, &two(b"apps", b"mine"));
+        denied(&mut s, b, LIST_BELOW, &list(b"settings"));
+        denied(&mut s, b, LIST_BELOW, &list(b".trash"));
+        denied(&mut s, other, LIST_BELOW, &list(b"apps"));
+
+        call(&mut s, b, SYSTEM_LOCK, b"");
+        denied(&mut s, b, LIST_BELOW, &list(b"apps"));
+        denied(&mut s, b, LIST_BELOW, &list(b"apps/game"));
+        denied(&mut s, b, REMOVE_BELOW, b"apps/game/best");
     }
 
     /// The file manager's look at the system (ADR-0045 section 10): the grant is on the root.

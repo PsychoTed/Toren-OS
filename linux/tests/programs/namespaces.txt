@@ -1,0 +1,161 @@
+-- as it starts
+uid_map: Ok(33) "         0          0 4294967295\n"
+gid_map: Ok(33) "         0          0 4294967295\n"
+setgroups: Ok(6) "allow\n"
+capget 0 [0, 0, 0, 0, 0, 0]
+capset [0, 0, 0]: 0
+capset [1, 0, 0]: -1
+capset [0, 1, 0]: -1
+uid_map = "USER USER 1\n": Err(("write", Some(1)))
+setgroups = "deny": Err(("open", Some(13)))
+truncate: 0
+ftruncate: 0
+fallocate: -95
+pwrite: -29
+chroot: -1
+chroot nowhere: -2
+unshare nothing: 0
+unshare unknown: -22
+dumpable: 1
+set dumpable: 0
+dumpable: 0
+set dumpable: -22
+set dumpable: 0
+no new privileges: 0
+set no new privileges: -22
+set no new privileges: -22
+set no new privileges: 0
+no new privileges: 1
+-- Chromium's first look
+ids [65534, 65534, 65534, 65534]
+uid_map: Ok(0) ""
+gid_map: Ok(0) ""
+setgroups: Ok(6) "allow\n"
+capget 0 [ffffffff, ffffffff, 0, 1ff, 1ff, 0]
+setgroups = "deny": Ok(4)
+gid_map = "USER USER 1\n": Ok(12)
+uid_map = "USER USER 1\n": Ok(12)
+ids [USER, USER, USER, USER]
+uid_map: Ok(33) "      USER       USER          1\n"
+gid_map: Ok(33) "      USER       USER          1\n"
+setgroups: Ok(5) "deny\n"
+capset [0, 0, 0]: 0
+capget 0 [0, 0, 0, 0, 0, 0]
+unshare: 0
+uid_map: Ok(0) ""
+gid_map: Ok(0) ""
+setgroups: Ok(5) "deny\n"
+capget 0 [ffffffff, ffffffff, 0, 1ff, 1ff, 0]
+setgroups = "deny": Ok(4)
+gid_map = "USER USER 1\n": Ok(12)
+uid_map = "USER USER 1\n": Ok(12)
+capset [200000, 200000, 0]: 0
+capget 0 [200000, 200000, 0, 0, 0, 0]
+-- a child
+capget 0 [200000, 200000, 0, 0, 0, 0]
+ids [USER, USER, USER, USER]
+ended true 0
+capset [40000, 40000, 0]: -1
+capset [0, 0, 0]: 0
+capset [200000, 200000, 0]: -1
+ended true 0
+-- maps that are refused
+unshare: 0
+gid_map = "USER USER 1\n": Err(("write", Some(1)))
+uid_map = "0 0 1\n": Err(("write", Some(1)))
+uid_map = "1 2\n": Err(("write", Some(22)))
+uid_map = "a b c\n": Err(("write", Some(22)))
+uid_map = "USER USER 0\n": Err(("write", Some(22)))
+uid_map = "USER USER 2\n": Err(("write", Some(1)))
+setgroups = "maybe": Err(("write", Some(22)))
+setgroups = "allow": Ok(5)
+setgroups = "deny\n": Ok(5)
+setgroups = "allow": Err(("write", Some(1)))
+uid_map = "USER USER 1\n": Ok(12)
+uid_map = "USER USER 1\n": Err(("write", Some(1)))
+ids [USER, USER, 65534, 65534]
+unshare without a map for groups: -1
+capset [0, 0, 0]: 0
+gid_map = "USER USER 1\n": Err(("write", Some(1)))
+uid_map: Ok(33) "      USER       USER          1\n"
+gid_map: Ok(0) ""
+setgroups: Ok(5) "deny\n"
+ended true 0
+-- a program that it starts
+unshare: 0
+uid_map = "USER USER 1\n": Ok(12)
+set dumpable: 0
+capget 0 [0, 0, 0, 0, 0, 0]
+ids [USER, USER, 65534, 65534]
+uid_map: Ok(33) "      USER       USER          1\n"
+gid_map: Ok(0) ""
+setgroups: Ok(6) "allow\n"
+dumpable: 1
+no new privileges: 1
+ended true 0
+-- in each other
+true -28
+ended true 0
+own numbers without the right: -1
+-- own numbers
+[("pid", 1), ("tid", 1), ("parent", 0), ("group", 0)]
+another thread is another: true
+the program is 1
+to the first thread: 0
+kill outside: -3
+group outside: -3
+session outside: -3
+session: 0
+group of the first: 0
+kill all: -3
+kill itself: 0
+tgkill itself: 0
+kill itself: 0
+tgkill itself: 0
+kill itself: 0
+tgkill itself: 0
+kill itself: 0
+tgkill itself: 0
+kill itself: 0
+tgkill itself: 0
+handle: 0
+caught 15
+kill itself: 0
+-- a child in it
+its parent 1, its group 0
+kill the first: 0
+a group: 0
+its own: true
+the group of the first: -1
+kill the group outside: -3
+ended true 0
+new session: 1
+[("pid", 1), ("tid", 1), ("parent", 0), ("group", 1)]
+session: 1
+kill its group: -3
+-- a parent that ends
+ended true 0
+orphan true 700
+nobody -10
+setgroups = "deny": Ok(4)
+gid_map = "USER USER 1\n": Ok(12)
+uid_map = "USER USER 1\n": Ok(12)
+-- deeper
+[("pid", 1), ("tid", 1), ("parent", 0), ("group", 0)]
+kill the one above: -3
+ended true 0
+-- faults end it
+ended true 4
+-- without a new one for users
+[("pid", 1), ("tid", 1), ("parent", 0), ("group", 0)]
+ended true 0
+ended true 0
+-- the first ends
+ended true 0
+the others are gone: 0
+-- killed from outside
+SIGTERM: 0
+still there: (0, 0)
+SIGKILL: 0
+ended true 9
+unshare with two threads: -22

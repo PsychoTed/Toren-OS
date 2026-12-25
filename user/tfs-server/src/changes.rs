@@ -7,7 +7,7 @@
 //! another original, the user's file is set aside until the user has chosen (section 6). Whatever is
 //! wrong with the volume, the original is shown.
 //!
-//! Nothing unlocks the system yet, so nothing can be changed.
+//! The system must be unlocked first (`gate.rs`), and nothing asks for the password yet.
 //!
 //! The volume is made with the first snapshot, so a disk where nothing was ever unlocked has none.
 //! It is a volume of its own because going back returns a whole volume: the user's files are in
@@ -19,9 +19,8 @@ use super::{CHUNK_LOG2, Code, Service, code, uuids};
 use crate::access::HOME_ROOT;
 use crate::protocol::{
     CHANGE_SET_ASIDE, CHANGE_USED, CHANGES_BACK, CHANGES_LIST, CHANGES_SAVE, ERR_BUSY, ERR_DENIED,
-    ERR_INTERNAL, ERR_IS_A_DIRECTORY, ERR_IS_A_LINK, ERR_MALFORMED, ERR_NOT_FOUND,
-    ERR_SYSTEM_LOCKED, ERR_TOO_LARGE, MAX_CHANGES_KEPT, MAX_SYSTEM_FILE, SYSTEM_CHANGES,
-    SYSTEM_RESTORE,
+    ERR_INTERNAL, ERR_IS_A_DIRECTORY, ERR_IS_A_LINK, ERR_MALFORMED, ERR_NOT_FOUND, ERR_TOO_LARGE,
+    MAX_CHANGES_KEPT, MAX_SYSTEM_FILE, SYSTEM_ASK, SYSTEM_CHANGES, SYSTEM_LOCK, SYSTEM_RESTORE,
 };
 use alloc::vec::Vec;
 use sha2::{Digest, Sha256};
@@ -108,7 +107,7 @@ impl<D: BlockDevice> Service<D> {
         Ok((Some(vol), kept))
     }
 
-    fn save_changes(&mut self) -> Result<u64, Code> {
+    pub(super) fn save_changes(&mut self) -> Result<u64, Code> {
         let (vol, kept) = self.kept_changes()?;
         let vol = match vol {
             Some(vol) => vol,
@@ -172,9 +171,25 @@ impl<D: BlockDevice> Service<D> {
             }
             return Ok(at);
         }
-        if self.unlocked != Some(badge) {
-            return Err(ERR_SYSTEM_LOCKED);
+        if op == SYSTEM_ASK {
+            let now = (self.clock)();
+            match payload {
+                [0] => {}
+                [1] => self.gate.ask(badge, now),
+                _ => return Err(ERR_MALFORMED),
+            }
+            let (state, seconds) = self.gate.state(badge, now);
+            put(out, 0, &[state])?;
+            return put(out, 1, &seconds.to_le_bytes());
         }
+        if op == SYSTEM_LOCK {
+            if !payload.is_empty() {
+                return Err(ERR_MALFORMED);
+            }
+            self.gate.lock(badge);
+            return Ok(0);
+        }
+        self.unlocked(badge)?;
         if op == SYSTEM_RESTORE {
             return self.restore(payload);
         }
@@ -275,6 +290,25 @@ impl<D: BlockDevice> Service<D> {
         (self.use_changes && changed.used).then_some(changed)
     }
 
+    /// `SYSTEM_OWN`: the size of the user's file that is shown at `path`, 0 for an original.
+    pub(super) fn own_size(
+        &mut self,
+        access: crate::access::Access,
+        path: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, Code> {
+        use crate::access::Access;
+        if !matches!(access, Access::General | Access::Powerbox) {
+            return Err(ERR_DENIED);
+        }
+        let file = self.look(path)?;
+        let size = self.changed_file(file).map_or(0, |changed| changed.size);
+        out.get_mut(..8)
+            .ok_or(ERR_INTERNAL)?
+            .copy_from_slice(&size.to_le_bytes());
+        Ok(8)
+    }
+
     /// Read the user's file that is shown for `obj`. `None` if there is none.
     pub(super) fn read_changed(
         &mut self,
@@ -338,13 +372,13 @@ mod tests {
     use super::*;
     use crate::access::Access;
     use crate::protocol::{
-        CHANGES_FORGET, ERR_NO_SPACE, FAILURE, GRANT, LIST, MKDIR, READ, REMOVE, REVOKE,
-        RIGHT_READ, RIGHT_WRITE, SYSTEM_CHANGE, WRITE,
+        CHANGES_FORGET, ERR_NO_SPACE, ERR_SYSTEM_LOCKED, FAILURE, GRANT, LIST, MKDIR, READ, REMOVE,
+        REVOKE, RIGHT_READ, RIGHT_WRITE, SYSTEM_CHANGE, SYSTEM_OWN, WRITE,
     };
     use crate::service::{NewKeys, unlock_limits};
     use alloc::boxed::Box;
     use tfs::dev::MemDevice;
-    use tfs::keys::{Argon2Params, Secret};
+    use tfs::keys::{Argon2Params, Secret, UnlockLimits};
 
     fn service(blocks: u64) -> Service {
         let mut s = Service::new(blocks, [7; 32], 1).unwrap();
@@ -523,6 +557,10 @@ mod tests {
         assert!(!out[..len].windows(VOLUME.len()).any(|w| w == VOLUME));
     }
 
+    const LIMITS: UnlockLimits = UnlockLimits {
+        max_memory_kib: Argon2Params::MIN.m_kib,
+        max_passes: Argon2Params::DEFAULT.t,
+    };
     const LOGO: &[u8] = b"the logo";
     const ASSET: &[u8] = b"/system/assets/logo.png";
 
@@ -579,6 +617,15 @@ mod tests {
         call(s, badge, SYSTEM_CHANGE, &[b"\x08logo.png", from].concat())
     }
 
+    /// Unlock the system for `badge`, as the user does in a pool without a password.
+    fn unlock(s: &mut Service, badge: u64) {
+        s.set_clock(|| 1);
+        s.gate.ask(badge, 1);
+        let attempt = s.unlock_begin().unwrap();
+        s.unlock_end(&attempt, attempt.try_password(b"", LIMITS))
+            .unwrap();
+    }
+
     /// A service with a home, and the grant of the file manager on it.
     fn with_home() -> (Service, u64) {
         let mut s = service(2048);
@@ -591,7 +638,7 @@ mod tests {
     #[test]
     fn a_changed_file_is_shown_until_the_original_is_restored() {
         let (mut s, home) = with_home();
-        s.unlocked = Some(home);
+        unlock(&mut s, home);
         let mine: Vec<u8> = (0..40_000u32).map(|i| (i % 251) as u8).collect();
         write(&mut s, b"/user/mine.png", &mine);
         change(&mut s, home, b"mine.png").unwrap();
@@ -602,6 +649,14 @@ mod tests {
         );
         let used = [&[CHANGE_USED, 8][..], b"logo.png"].concat();
         assert_eq!(call(&mut s, home, SYSTEM_CHANGES, b""), Ok(used.clone()));
+        let own = |s: &mut Service<MemDevice>, path: &[u8]| {
+            let size = call(s, 0, SYSTEM_OWN, path)?;
+            Ok(u64::from_le_bytes(size.try_into().unwrap()))
+        };
+        assert_eq!(own(&mut s, ASSET), Ok(mine.len() as u64));
+        assert_eq!(own(&mut s, b"/system/assets/wallpaper.png"), Ok(0));
+        assert_eq!(own(&mut s, b"/user/mine.png"), Ok(0));
+        assert_eq!(own(&mut s, b"/system/assets/none"), Err(ERR_NOT_FOUND));
         let list = call(&mut s, 0, LIST, b"\0\0\0\0/system/assets").unwrap();
         assert_eq!(list[6..14], (mine.len() as u64).to_le_bytes());
 
@@ -619,10 +674,11 @@ mod tests {
         assert_eq!(read(&mut s, ASSET), b"short");
 
         let home = grant(&mut s, RIGHT_READ | RIGHT_WRITE, b"/user");
-        s.unlocked = Some(home);
+        unlock(&mut s, home);
         // A start without the changes shows the original and keeps the list, to restore from.
         s.use_changes(false);
         assert_eq!(read(&mut s, ASSET), LOGO);
+        assert_eq!(own(&mut s, ASSET), Ok(0));
         assert_eq!(call(&mut s, home, SYSTEM_CHANGES, b""), Ok(used));
         s.use_changes(true);
         call(&mut s, home, SYSTEM_RESTORE, b"logo.png").unwrap();
@@ -635,7 +691,7 @@ mod tests {
     #[test]
     fn going_back_brings_the_changed_files_of_then() {
         let (mut s, home) = with_home();
-        s.unlocked = Some(home);
+        unlock(&mut s, home);
         write(&mut s, b"/user/a", b"first");
         write(&mut s, b"/user/b", b"second");
         let none = save(&mut s, 1);
@@ -652,7 +708,7 @@ mod tests {
     #[test]
     fn an_update_of_the_original_sets_the_change_aside() {
         let (mut s, home) = with_home();
-        s.unlocked = Some(home);
+        unlock(&mut s, home);
         write(&mut s, b"/user/a", b"mine");
         change(&mut s, home, b"a").unwrap();
         s.show_assets(assets(b"a newer logo"));
@@ -677,7 +733,7 @@ mod tests {
 
         // Another grant than the one the user unlocked for, also on the same folder.
         let other = grant(&mut s, RIGHT_READ | RIGHT_WRITE, b"/user");
-        s.unlocked = Some(home);
+        unlock(&mut s, home);
         assert_eq!(change(&mut s, other, b"a"), Err(ERR_SYSTEM_LOCKED));
         // One that is not on the home, or may not write there.
         call(&mut s, 0, MKDIR, b"/user/docs").unwrap();
@@ -687,11 +743,11 @@ mod tests {
             (RIGHT_READ, b"/"),
         ] {
             let badge = grant(&mut s, rights, path);
-            s.unlocked = Some(badge);
+            unlock(&mut s, badge);
             assert_eq!(change(&mut s, badge, b"a"), Err(ERR_DENIED));
             assert_eq!(call(&mut s, badge, SYSTEM_CHANGES, b""), Err(ERR_DENIED));
         }
-        s.unlocked = Some(home);
+        unlock(&mut s, home);
         // The settings and other apps' data cannot be copied out this way.
         call(&mut s, 0, MKDIR, b"/user/apps").unwrap();
         write(&mut s, b"/user/apps/secret", b"x");
@@ -718,7 +774,7 @@ mod tests {
     #[test]
     fn a_file_that_does_not_fit_leaves_the_one_before() {
         let (mut s, home) = with_home();
-        s.unlocked = Some(home);
+        unlock(&mut s, home);
         write(&mut s, b"/user/a", b"mine");
         change(&mut s, home, b"a").unwrap();
         let (fs, vol) = s.fs().unwrap();

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! IOMMUs (Intel VT-d and AMD-Vi), ADR-0062. Intel's are used ([`active`]): a device reaches the
-//! memory that its driver was given and no other. AMD's are found and described, not used yet.
+//! memory that its driver was given and no other, and sends no interrupt but its own. AMD's are found and described, not used yet.
 
 mod active;
 #[cfg(feature = "selftest")]
@@ -11,7 +11,7 @@ mod intel;
 mod routes;
 mod tables;
 
-pub use active::{State, address, attach, detach, passes, start, status, watched};
+pub use active::{State, address, attach, detach, message, passes, pin, silence, start, status, watched};
 #[cfg(feature = "selftest")]
 pub use active::translates;
 pub use routes::{Bridge, Kind, Place};

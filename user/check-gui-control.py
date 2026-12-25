@@ -1833,6 +1833,29 @@ def check_scale(monitor, percent, screenshot=None):
     print(f"Scale {percent}%: title bar and terminal drawn at scale")
 
 
+def check_live_scale(monitor, percent, opened):
+    """The terminal that opened at `opened` percent keeps its left edge on the
+    screen, and its title bar has the height of the scale in use."""
+    x = 16 * opened // 100 + 2  # Left of the title.
+    raised, marker = THEMES["night"]["raised"], bytes.fromhex("56c8e8")
+    stripe, title = 2 * percent // 100, MANAGED_TITLE_HEIGHT * percent // 100
+    deadline = time.monotonic() + 30
+    while True:
+        width, pixels = read_framebuffer(monitor)
+        column = [pixels[i:i + 3] for i in range(x * 3, len(pixels), width * 3)]
+        end = next((y for y, rgb in enumerate(column) if rgb == marker), 0) + stripe
+        above = column[max(0, end - title):end - stripe]
+        # The first row can be the window's edge, and edges are rounded down.
+        if (len(above) == title - stripe and all(rgb == raised for rgb in above[2:])
+                and column[end - stripe:end] == [marker] * stripe and column[end] != marker
+                and column[end - title - 2] != raised):
+            break
+        if time.monotonic() > deadline:
+            raise ValueError(f"no title bar {title} rows high at {percent}%")
+        time.sleep(0.2)
+    print(f"Scale {percent}%: the open terminal follows")
+
+
 def check_guest(args, idle, monitor, input_failure):
     usb_devices = [
         "-device", "pcie-root-port,id=pci-test-port",
@@ -2133,6 +2156,13 @@ def check_guest(args, idle, monitor, input_failure):
                         scale_launched = True
                     if scale_launched and b"gui-terminal: ready" in transcript:
                         check_scale(monitor, args.test_scale, args.screenshot)
+                        # A new scale shows at once, and the old one gives the window its old frame.
+                        for percent in (100, 200):
+                            send(b"settings set display.scale %d" % percent)
+                            check_live_scale(monitor, percent, args.test_scale)
+                        send(b"settings set display.scale %d" % args.test_scale)
+                        check_scale(monitor, args.test_scale)
+                        print("Scale: three changes without a restart of the desktop")
                         return True
                     continue
                 if args.test_window_management or args.test_launcher or args.test_terminal_resize:

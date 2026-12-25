@@ -15,6 +15,7 @@ pub enum Icon {
     Videos,
     Trash,
     System,
+    Apps,
     Network,
     Back,
     Forward,
@@ -140,6 +141,12 @@ pub fn icon<M>(icon: Icon, role: Role) -> Canvas<M> {
             )
             .line(10.2, 10.5, 10.2, 17.0, 1.4, role)
             .line(13.8, 10.5, 13.8, 17.0, 1.4, role),
+        // Four tiles, one of them open.
+        Icon::Apps => c
+            .fill_rect(3.5, 3.5, 7.0, 7.0, role)
+            .fill_rect(13.5, 3.5, 7.0, 7.0, role)
+            .fill_rect(3.5, 13.5, 7.0, 7.0, role)
+            .stroke_rect(14.3, 14.3, 5.4, 5.4, 1.6, role),
         // A disk with its light.
         Icon::System => c
             .stroke_rect(3.0, 4.0, 18.0, 7.0, LINE, role)

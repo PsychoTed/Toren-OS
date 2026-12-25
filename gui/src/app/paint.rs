@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Drawing widgets into the window buffer: flat rectangles and text shaped
 //! and rasterized by Cosmic Text with Swash; canvases rasterized by
-//! tiny-skia (no tiny-skia type leaves this module).
+//! tiny-skia (no tiny-skia type leaves this module), pictures by `stretch`.
 
 use super::canvas::{Area, Mapping, Paint, Segment, Shape};
 use super::layout::{Placed, Rect, Widget};
 use super::scene::{Piece, intersect, union};
+use super::stretch;
 use super::theme::{Palette, Role};
 use super::view::Align;
 use crate::Size;
@@ -622,6 +623,17 @@ fn draw_shape(
     palette: &Palette,
     shape: &Shape,
 ) {
+    if let Shape::Image(area, image) = shape {
+        let place = stretch::Place {
+            x: transform.tx + area.x * transform.sx,
+            y: transform.ty + area.y * transform.sy,
+            width: area.width * transform.sx,
+            height: area.height * transform.sy,
+        };
+        let mask = band.mask.as_ref().map(tiny_skia::Mask::data);
+        stretch::draw(pixels, band.width as usize, mask, &image.0, &place);
+        return;
+    }
     let Some(mut pixmap) =
         tiny_skia::PixmapMut::from_bytes(pixels.as_flattened_mut(), band.width, band.height)
     else {
@@ -689,25 +701,7 @@ fn draw_shape(
                 pixmap.stroke_path(&path, &paint(p), &stroke(*line), transform, mask);
             }
         }
-        Shape::Image(area, image) => {
-            let data = &image.0;
-            let (Some(source), true) = (
-                tiny_skia::PixmapRef::from_bytes(&data.pixels, data.width, data.height),
-                area.width > 0.0 && area.height > 0.0,
-            ) else {
-                return;
-            };
-            let placed = transform.pre_translate(area.x, area.y).pre_scale(
-                area.width / data.width as f32,
-                area.height / data.height as f32,
-            );
-            let quality = tiny_skia::PixmapPaint {
-                quality: tiny_skia::FilterQuality::Bilinear,
-                ..tiny_skia::PixmapPaint::default()
-            };
-            pixmap.draw_pixmap(0, 0, source, &quality, placed, mask);
-        }
-        Shape::Text(..) => {}
+        Shape::Image(..) | Shape::Text(..) => {}
     }
 }
 

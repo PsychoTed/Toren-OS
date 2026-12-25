@@ -316,6 +316,7 @@ pub enum Msg {
     SecRandom,
     SecRandomWeak,
     SecIommu,
+    SecIommuInterrupts,
     SecIommuOff,
     SecIommuPartly,
     SecIommuStopped,
@@ -324,6 +325,7 @@ pub enum Msg {
     SecTierNoIommu,
     SecTierIommuOff,
     SecTierIommuPartly,
+    SecTierInterrupts,
     SecTierNoTpm,
     SecMemEnc,
     SecMemEncSupported,
@@ -632,12 +634,12 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
             "anslutningen tog slut för tidigt, så slutet av sidan kan saknas",
         ),
         Msg::HelpApps => (
-            "Linux apps from Flathub: find, install and remove them",
-            "Linux-appar från Flathub: sök, installera och ta bort",
+            "Linux apps from Flathub: find, install, start and remove them",
+            "Linux-appar från Flathub: sök, installera, starta och ta bort",
         ),
         Msg::ArgApps => (
-            "list | find <text> | install <app> | remove <app>",
-            "list | find <text> | install <app> | remove <app>",
+            "list | find <text> | install <app> | run <app> | remove <app>",
+            "list | find <text> | install <app> | run <app> | remove <app>",
         ),
         Msg::AppsMarks => (
             "+ Flathub has confirmed who publishes the app, ? it has not, (!) no longer maintained",
@@ -1063,6 +1065,10 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
             "saknas, använder timer (svagt)",
         ),
         Msg::SecIommu => ("IOMMU (protection against DMA)", "IOMMU (skydd mot DMA)"),
+        Msg::SecIommuInterrupts => (
+            "IOMMU (protection against false interrupts)",
+            "IOMMU (skydd mot falska avbrott)",
+        ),
         Msg::SecIommuOff => ("found, off (see hwinfo)", "finns, av (se hwinfo)"),
         Msg::SecIommuPartly => (
             "on for some devices (see hwinfo)",
@@ -1074,6 +1080,10 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         Msg::SecTierNoIommu => ("Basic: no IOMMU", "Basic: ingen IOMMU"),
         Msg::SecTierIommuOff => ("Basic: IOMMU off", "Basic: IOMMU av"),
         Msg::SecTierIommuPartly => ("Basic: IOMMU partly on", "Basic: IOMMU delvis på"),
+        Msg::SecTierInterrupts => (
+            "Basic: IOMMU does not check all interrupts",
+            "Basic: IOMMU kontrollerar inte alla avbrott",
+        ),
         Msg::SecTierNoTpm => (
             "Basic: TPM and Secure Boot not used yet",
             "Basic: TPM och Secure Boot används inte än",

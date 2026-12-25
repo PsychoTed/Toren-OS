@@ -245,7 +245,7 @@ structures! {
 variants! {
     HostError {
         0 Fault 1 NoMemory 2 Denied 3 NotSupported 4 Io 5 NotFound 6 Exists 7 NotFolder 8 IsFolder
-        9 NotEmpty 10 NoSpace 11 ReadOnly 12 TooLarge 13 Broken 14 BadName 15 Sealed
+        9 NotEmpty 10 NoSpace 11 ReadOnly 12 TooLarge 13 Broken 14 BadName 15 Sealed 16 OtherPlace 17 Busy
     }
     Kind { 0 File 1 Folder 2 Link 3 Socket }
     LockOwner { 0 Program 1 Open(0: open) 2 Whole(0: open) }
@@ -335,9 +335,9 @@ variants! {
         48 Send(target: target, info: info)
         49 NextSignal
         50 Reap(which: which, events: events)
-        51 Borrow
+        51 Borrow(first: first)
         52 End(status: status)
-        53 Fork(holds: holds)
+        53 Fork(holds: holds, first: first)
         54 UndoFork(child: child)
         55 MoveOut(holds: holds)
         56 NewNumbers
@@ -740,7 +740,10 @@ pub enum Call<'a> {
         signal: u32,
     }, // bool
     /// A child in the same process.
-    Borrow, // Result<u32>
+    Borrow {
+        /// It is the first of a new namespace for the numbers of programs.
+        first: bool,
+    }, // Result<u32>
     /// The program has ended. No answer.
     End {
         status: Status,
@@ -748,6 +751,8 @@ pub enum Call<'a> {
     /// A child in a process of its own, which gets these of what this one holds.
     Fork {
         holds: Vec<Hold>,
+        /// As for `Borrow`.
+        first: bool,
     }, // Result<(u32, u32)>: the program, the process
     /// The child never came to be. No answer: the parent has what it was given again.
     UndoFork {

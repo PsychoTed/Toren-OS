@@ -47,9 +47,21 @@ menu-power-confirm = Bestätigen
 # Secure attention view (Ctrl+Alt+Del): the letter in brackets is the key.
 trusted-reset-appearance = Design zurücksetzen (T)
 trusted-back = Zum Desktop (Esc)
+# Files asks for an unlock (ADR-0064): two lines, the button, and what may go wrong.
+trusted-unlock-ask = Dateien möchte System und App-Daten öffnen
+trusted-unlock-password = Das Passwort erlaubt es 10 Minuten.
+trusted-unlock-confirm = Dies erlaubt es 10 Minuten.
+trusted-unlock-yes = Erlauben (Enter)
+trusted-unlock-checking = Passwort wird geprüft...
+trusted-unlock-caps = Caps Lock ist an
+trusted-unlock-wrong = Falsches Passwort
+trusted-unlock-wait = Zu viele falsche Passwörter. Bitte warten.
+trusted-unlock-gone = Dateien fragt nicht mehr. Dort neu beginnen.
+trusted-unlock-failed = Das ging nicht. Nichts ist freigegeben.
 
 # Theme preview (ADR-0043): the question, with the seconds left after it.
 trusted-trial-question = Dieses Aussehen behalten?
+trusted-trial-scale = Diese Größe behalten?
 trusted-trial-keep = Behalten (Super+K)
 trusted-trial-back = Zurück
 

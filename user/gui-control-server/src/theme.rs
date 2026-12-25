@@ -4,19 +4,21 @@
 //! theme text. It receives resolved numeric roles and style settings. Without the service
 //! it stays on Toren Night.
 //!
-//! The same reads select the desktop's language (`locale.language`), so
-//! a language change repaints like a theme change.
+//! The same reads select the desktop's language (`locale.language`) and its
+//! scale (`display.scale`), so a change of those applies like a theme change.
 //!
 //! A watcher thread holds one `watch` call open on the general `settings`
 //! endpoint and signals [`THEME_READY`] when the selected theme changes,
 //! so a change applies live with one repaint.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use libtoren::{Deadline, Endpoint, Error, Handle, Notification, clock_get};
 use toren_settings::{
-    Client, ClientError, HardwareClock, Key, Language, MAX_WATCH_NS, Palette, Scale, Status,
-    ThemeCache, Value,
+    Client, ClientError, HardwareClock, Key, Keymap, Language, MAX_WATCH_NS, Palette, Running,
+    Scale, Status, ThemeCache, Tried, Value,
 };
+
+use toren_keymap::Layout;
 
 use crate::{connections::THEME_READY, i18n};
 
@@ -33,6 +35,20 @@ static MENU_DELAY_MS: AtomicU32 = AtomicU32::new(200);
 
 pub fn menu_delay_ns() -> u64 {
     u64::from(MENU_DELAY_MS.load(Ordering::Relaxed)) * 1_000_000
+}
+
+/// `input.keymap`, 0 while it is `Auto`: the layout that the desktop started with.
+static KEYMAP: AtomicU32 = AtomicU32::new(0);
+const SWEDISH: u32 = 1;
+const US: u32 = 2;
+
+/// The keyboard layout that the user has chosen in Settings.
+pub fn chosen_layout() -> Option<Layout> {
+    match KEYMAP.load(Ordering::Relaxed) {
+        SWEDISH => Some(Layout::Swedish),
+        US => Some(Layout::Us),
+        _ => None,
+    }
 }
 
 static LOCAL_RTC: AtomicBool = AtomicBool::new(false);
@@ -57,8 +73,12 @@ static NOTIFY: AtomicU32 = AtomicU32::new(0);
 static REVISION: AtomicU64 = AtomicU64::new(0);
 /// Wakes the thread that writes; 0 until it runs.
 static WRITER: AtomicU32 = AtomicU32::new(0);
-/// When the look on trial goes away again (ADR-0043), 0 without one.
+/// When what is on trial goes away again (ADR-0043), 0 without a trial.
 static TRIAL: AtomicU64 = AtomicU64::new(0);
+/// It is a scale, not a look.
+static TRIAL_OF_SCALE: AtomicBool = AtomicBool::new(false);
+/// The scale from the settings, 0 for automatic.
+static SCALE: AtomicU16 = AtomicU16::new(0);
 static LANGUAGE_CHANGED: AtomicBool = AtomicBool::new(false);
 
 pub fn style() -> toren_settings::Style {
@@ -149,12 +169,18 @@ pub fn reset() {
     write(RESET_LOOK);
 }
 
-/// When the look on trial goes away again, if one is shown.
-pub fn trial() -> Option<u64> {
-    Some(TRIAL.load(Ordering::Acquire)).filter(|&until| until != 0)
+/// The trial that is shown, if any.
+pub fn trial() -> Option<Running> {
+    let until = TRIAL.load(Ordering::Acquire);
+    let tried = if TRIAL_OF_SCALE.load(Ordering::Relaxed) {
+        Tried::Scale
+    } else {
+        Tried::Look
+    };
+    (until != 0).then_some(Running { until, tried })
 }
 
-/// The user's answer to a trial: save the look, or go back now.
+/// The user's answer to a trial: save what it shows, or go back now.
 pub fn end_trial(keep: bool) {
     TRIAL.store(0, Ordering::Release);
     write(if keep { KEEP_LOOK } else { GO_BACK });
@@ -188,7 +214,7 @@ extern "C" fn writer_main(arg: u64) -> ! {
             } else if actions & GO_BACK != 0 {
                 (client.end_trial(false, deadline), "gui-theme: went back\n")
             } else {
-                (client.end_trial(true, deadline), "gui-theme: look kept\n")
+                (client.end_trial(true, deadline), "gui-theme: kept\n")
             };
             let _ = libtoren::debug_write(match result {
                 Ok(_) => line,
@@ -199,29 +225,49 @@ extern "C" fn writer_main(arg: u64) -> ! {
     libtoren::thread_exit()
 }
 
-/// The scale to lay the desktop out at (`display.scale`, ADR-0033 section
-/// 8): the saved percent, or `auto` resolved from the panel's EDID size
-/// and resolution. Read once at startup; a change applies when the
-/// desktop starts again.
+/// Read `display.scale`. Without an answer the last one stays.
+fn load_scale(client: Client, deadline: Deadline) {
+    if let Ok((Value::Scale(scale), _)) = client.get(Key::DisplayScale, deadline) {
+        SCALE.store(scale.fixed().unwrap_or(0), Ordering::Release);
+    }
+}
+
+/// The first [`scale`], before the watcher runs.
 pub fn initial_scale(settings: Option<Handle>, display: &crate::display::Display) -> u16 {
-    let saved = settings.and_then(|handle| {
-        let now = clock_get().ok()?;
-        match Client(Endpoint(handle)).get(Key::DisplayScale, Deadline::At(now + CALL_NS)) {
-            Ok((Value::Scale(scale), _)) => Some(scale),
-            _ => None,
-        }
-    });
+    if let (Some(handle), Ok(now)) = (settings, clock_get()) {
+        let deadline = Deadline::At(now.saturating_add(CALL_NS));
+        load_scale(Client(Endpoint(handle)), deadline);
+    }
+    let percent = scale(display);
+    report_scale(percent, display);
+    percent
+}
+
+/// The scale to lay the desktop out at (`display.scale`, ADR-0033 section
+/// 8): the percent in the settings, or `auto` resolved from the panel's EDID
+/// size and resolution. Less if the desktop would have no room.
+pub fn scale(display: &crate::display::Display) -> u16 {
+    let output = display.physical_output();
+    let wanted = Scale::percent(SCALE.load(Ordering::Acquire)).unwrap_or(Scale::AUTO);
+    let wanted = wanted.resolve(output.width, output.height, display.size_cm());
+    let percent = crate::scale::usable(wanted, output.width, output.height);
+    if percent != wanted && percent != crate::scale::percent() {
+        let _ =
+            libtoren::debug_write("gui-control-server: the screen is too small for that scale\n");
+    }
+    percent
+}
+
+/// Say on the serial port which scale is used, and why.
+pub fn report_scale(percent: u16, display: &crate::display::Display) {
     let output = display.physical_output();
     let size_cm = display.size_cm();
-    let percent = saved
-        .unwrap_or(Scale::AUTO)
-        .resolve(output.width, output.height, size_cm);
     let mut text = Line([0; 96], 0);
     let _ = core::fmt::write(
         &mut text,
         format_args!(
             "gui-control-server: scale {percent}% ({}, {}x{} px, {}x{} cm)\n",
-            if saved.is_some_and(|scale| !scale.is_auto()) {
+            if SCALE.load(Ordering::Acquire) != 0 {
                 "set"
             } else {
                 "auto"
@@ -235,7 +281,6 @@ pub fn initial_scale(settings: Option<Handle>, display: &crate::display::Display
     if let Ok(line) = core::str::from_utf8(&text.0[..text.1]) {
         let _ = libtoren::debug_write(line);
     }
-    percent
 }
 
 /// A one-line formatting buffer; text past its end is dropped.
@@ -271,6 +316,14 @@ fn load(client: Client) -> Option<u64> {
     if let Ok((Value::HardwareClock(clock), _)) = client.get(Key::HardwareClock, deadline) {
         LOCAL_RTC.store(clock == HardwareClock::Local, Ordering::Relaxed);
     }
+    if let Ok((Value::Keymap(keymap), _)) = client.get(Key::Keymap, deadline) {
+        let raw = match keymap {
+            Keymap::Auto => 0,
+            Keymap::Swedish => SWEDISH,
+            Keymap::Us => US,
+        };
+        KEYMAP.store(raw, Ordering::Relaxed);
+    }
     let language = match snapshot.language() {
         Language::Swedish => i18n::Language::Swedish,
         Language::English | Language::Auto => i18n::Language::English,
@@ -278,7 +331,11 @@ fn load(client: Client) -> Option<u64> {
     if i18n::select(language) {
         LANGUAGE_CHANGED.store(true, Ordering::Release);
     }
-    TRIAL.store(client.trial(deadline).ok()?.unwrap_or(0), Ordering::Release);
+    load_scale(client, deadline);
+    let trial = client.trial(deadline).ok()?;
+    let of_scale = trial.is_some_and(|trial| trial.tried == Tried::Scale);
+    TRIAL_OF_SCALE.store(of_scale, Ordering::Relaxed);
+    TRIAL.store(trial.map_or(0, |trial| trial.until), Ordering::Release);
     SELECTED.publish(snapshot);
     Some(revision)
 }
@@ -310,6 +367,7 @@ extern "C" fn watch_main(arg: u64) -> ! {
                     let before = SELECTED.generation();
                     let pins = dock_pins();
                     let trial = trial();
+                    let scale = SCALE.load(Ordering::Acquire);
                     let Some(applied) = load(client) else {
                         failures += 1;
                         if failures > 8 {
@@ -326,7 +384,8 @@ extern "C" fn watch_main(arg: u64) -> ! {
                     if (SELECTED.generation() != before
                         || language
                         || pins != dock_pins()
-                        || trial != self::trial())
+                        || trial != self::trial()
+                        || scale != SCALE.load(Ordering::Acquire))
                         && completion.signal(THEME_READY).is_err()
                     {
                         break;

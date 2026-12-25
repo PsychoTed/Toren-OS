@@ -149,6 +149,7 @@ mod target {
     /// What every service needs, however its pool was opened.
     fn set_up(service: &mut Service<Device>) {
         service.set_random(seed);
+        service.set_clock(|| clock_get().unwrap_or(u64::MAX));
         service.use_changes(ORIGINAL.load(Ordering::Acquire) == 0);
         service.show_assets(assets());
     }
@@ -598,8 +599,12 @@ mod target {
         Ok(())
     }
 
-    /// `TREE`: a new endpoint for the folder, and the capability to send there.
-    fn open_tree(path: &[u8], out: &mut [u8]) -> Result<(usize, Option<OwnedHandle>), Error> {
+    /// `TREE` and `TREE_TO_READ`: a new endpoint for the folder, and the capability to send there.
+    fn open_tree(
+        path: &[u8],
+        only_to_read: bool,
+        out: &mut [u8],
+    ) -> Result<(usize, Option<OwnedHandle>), Error> {
         let root = Endpoint::create()?;
         let receiver = root.handle().derive(libtoren::rights::RECEIVE, 0)?;
         let sender = root
@@ -628,7 +633,7 @@ mod target {
             let Some(answer) = out.first_chunk_mut() else {
                 return Err(Error::InvalidArgument);
             };
-            let node = match service.open_tree(id, path, file_time_ns()) {
+            let node = match service.open_tree(id, path, file_time_ns(), only_to_read) {
                 Ok(node) => node,
                 Err(code) => return refuse(out, code),
             };
@@ -1011,8 +1016,54 @@ mod target {
                     Err(code) => failure(out, code),
                 })
             }
+            protocol::SYSTEM_ASKED if payload.is_empty() && out.len() >= 3 => {
+                let answer = with_pool(|pool| {
+                    let service = pool.service.as_ref();
+                    service.map_or([false; 3], |service| {
+                        let (asked, password) = service.unlock_asked();
+                        [asked, password, service.any_unlocked()]
+                    })
+                })?;
+                out[..3].copy_from_slice(&answer.map(u8::from));
+                Ok((protocol::SYSTEM_ASKED, 3))
+            }
+            protocol::SYSTEM_UNLOCK => {
+                let result = unlock_system(payload, unlock_limits(budget))?;
+                Ok(match result {
+                    Ok(()) => (protocol::SYSTEM_UNLOCK, 0),
+                    Err(code) => failure(out, code),
+                })
+            }
             _ => Ok(failure(out, ERR_MALFORMED)),
         }
+    }
+
+    /// `SYSTEM_UNLOCK`. The pool is free for others while the password is checked.
+    fn unlock_system(
+        password: &[u8],
+        limits: tfs::keys::UnlockLimits,
+    ) -> Result<Result<(), u32>, Error> {
+        if password.len() > protocol::MAX_PASSWORD {
+            return Ok(Err(ERR_MALFORMED));
+        }
+        let begun = with_pool(|pool| match &mut pool.service {
+            Some(service) => service.unlock_begin(),
+            None => Err(protocol::ERR_LOCKED),
+        })?;
+        let attempt = match begun {
+            Ok(attempt) => attempt,
+            Err(code) => return Ok(Err(code)),
+        };
+        let result = attempt.try_password(password, limits);
+        let done = with_pool(|pool| match &mut pool.service {
+            Some(service) => service.unlock_end(&attempt, result),
+            None => Err(protocol::ERR_INTERNAL),
+        })?;
+        let _ = debug_write(match done {
+            Ok(()) => "tfs-server: the user unlocked the system for changes\n",
+            Err(_) => "tfs-server: the system stays locked for changes\n",
+        });
+        Ok(done)
     }
 
     /// A `FAILURE` reply with `code`.
@@ -1239,8 +1290,12 @@ mod target {
             let out = &mut reply[HEADER_SIZE..capacity];
             let mut tree = None;
             let (op, len) = match protocol::decode(message.bytes()) {
-                Ok(p) if !has_caps && p.op == protocol::TREE && access == Access::General => {
-                    match open_tree(p.payload, out) {
+                Ok(p)
+                    if !has_caps
+                        && matches!(p.op, protocol::TREE | protocol::TREE_TO_READ)
+                        && access == Access::General =>
+                {
+                    match open_tree(p.payload, p.op == protocol::TREE_TO_READ, out) {
                         Ok((len, Some(sender))) => {
                             tree = Some(sender);
                             (p.op, len)

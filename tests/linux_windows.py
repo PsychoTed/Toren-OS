@@ -6,8 +6,8 @@
 The programs are on the Toren partition: `linux-window` of linux/tests/programs, whose colours are known, and
 `weston-simple-shm`, a real one with the usual library for windows. Checked are the pictures, that a part of one can
 change, that the program hears of the mouse and the keyboard, a menu, more windows than there is room for, the buttons to close
-and to maximize, and that the windows go with their program. With `gtk` it is `linux-gtk`, a program with GTK 4: typing, a
-drop-down list, a button, and the window's own button to close it. Then the Linux terminal `foot`, with a program in it that
+and to maximize, that the windows go with their program, and that an open one follows another display scale. With `gtk` it is
+`linux-gtk`, a program with GTK 4: typing, a drop-down list, a button, and the window's own button to close it. Then the Linux terminal `foot`, with a program in it that
 reads a line and hears of Ctrl+C. Exit status 0 if all of it was seen; QEMU is stopped at the end in either case.
 """
 import re
@@ -17,7 +17,7 @@ import tempfile
 import time
 from pathlib import Path
 
-KEYS = {" ": "spc", "-": "minus", "/": "slash"}
+KEYS = {" ": "spc", ".": "dot", "-": "minus", "/": "slash"}
 # The colours of linux/tests/programs/window.rs, and how large its windows and the field in the middle are.
 RED, GREEN, BLUE, YELLOW = [bytes.fromhex(c) for c in ("d03010", "10c040", "2040e0", "e0c020")]
 MIDDLE = bytes.fromhex("e010d0")
@@ -323,6 +323,26 @@ def test_windows(toren):
     toren.click(left + SIDE - MAXIMIZE, top - BAR)
     wide = toren.look().width * 3 // 4
     toren.wait_until("It draws in the size of the screen", lambda s: next(s.rows(WHITE, wide), None))
+    place = next(toren.look().rows(WHITE, wide))
+    toren.click(toren.look().width - 2 * CLOSE, place[1] - BAR)
+    toren.wait_until("And was closed", lambda s: next(s.rows(WHITE, SIDE), None) is None)
+
+    # Another display scale, chosen while a window is open.
+    toren.type_line("linux /linux/bin/linux-window")
+    toren.wait_until("A window at the usual scale", lambda s: s.count(MIDDLE) == FIELD)
+    toren.open_terminal(2)
+    for scale, times in ((200, 2), (100, 1)):
+        toren.type_line(f"settings set display.scale {scale}")
+        toren.wait_for(b"gui-control-server: scale %d%%" % scale, count=1 if scale == 200 else 2)
+        # The terminal lies over it.
+        toren.key("alt-tab")
+        toren.wait_until(
+            f"The open window at {scale} %",
+            lambda s: s.count(MIDDLE) == FIELD * times**2 and next(s.rows(RED, WIDTH // 2 * times), None))
+        # Past the other two, back to that terminal.
+        for _ in range(2):
+            toren.key("alt-tab")
+            time.sleep(1)
 
 
 def run(test):
@@ -336,7 +356,8 @@ def run(test):
             toren.open_terminal()
             test(toren)
         except TimeoutError as error:
-            print(error)
+            # Now: this process is stopped when QEMU ends.
+            print(error, flush=True)
             return 1
         finally:
             toren.send("quit")

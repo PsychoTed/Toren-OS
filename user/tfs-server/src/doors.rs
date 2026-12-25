@@ -61,6 +61,9 @@ impl<D: BlockDevice> Service<D> {
         if rights & !(RIGHT_READ | RIGHT_WRITE) != 0 {
             return Err(ERR_MALFORMED);
         }
+        if rights & RIGHT_WRITE != 0 {
+            self.may_change(id)?;
+        }
         if rights != 0 {
             self.trees.holds(id, file)?;
             // A folder leads to other files.

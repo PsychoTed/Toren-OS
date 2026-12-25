@@ -5,11 +5,12 @@
 //! The launcher (`linux` in the shell) starts it from a file that it bundles with `../linux-image`,
 //! with the personality for Linux and the capabilities `program` (that same file), `input`
 //! (a page with what the user types, `linux_image::input`), `console` (to write to, also with the cursor moved),
-//! `files` (the folder that is the program's `/`, `files.rs`), `new-code` (to make code, ADR-0047), `copier` (to copy this
+//! `files` (the folder that is the program's `/`, `files.rs`, and up to three more for folders in it,
+//! `linux_image::places`), `new-code` (to make code, ADR-0047), `copier` (to copy this
 //! process for `fork`, ADR-0050), `service` (what the programs share) and `wake` (raised when something of that or the
-//! input changes; the runtime raises it too, to wake its own thread that waits for it). The arguments are five numbers: where in
+//! input changes; the runtime raises it too, to wake its own thread that waits for it). The arguments are five words: where in
 //! memory the program's code is, where its own file starts in the bundle, how long that is, the
-//! folder's object number, and whether there is a desktop for windows. Then come the program's name and its arguments.
+//! folders' object numbers, and whether there is a desktop for windows. Then come the program's name and its arguments.
 //!
 //! The program can overwrite everything here. That gains it nothing: the process has only the
 //! capabilities that the launcher gave it (ADR-0017 requirement 10).
@@ -27,6 +28,9 @@ extern crate alloc;
 #[cfg(not(target_os = "none"))]
 fn main() {}
 
+#[cfg(any(test, target_os = "none"))]
+#[cfg_attr(not(target_os = "none"), allow(dead_code))]
+mod app;
 #[cfg(target_os = "none")]
 mod files;
 #[cfg(any(test, target_os = "none"))]

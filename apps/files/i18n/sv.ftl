@@ -102,3 +102,27 @@ system-items = { $n } objekt. Här kan du titta, men inte ändra något.
 system-empty = Inget att visa. Inställningar och sparade lösenord listas aldrig här.
 system-only-look = Här kan du titta på systemet, men inte ändra det.
 system-closed = Systemet går inte att visa just nu.
+
+# Changing files of the system, after an unlock (ADR-0064).
+system-unlock = Ändra systemfiler…
+system-waits = Tryck Ctrl+Alt+Del och svara där. Inget program kan lyssna på det du skriver i den vyn.
+system-open = Upplåst i { $n } min till. Kopiera en egen fil och ersätt sedan en i system/assets med den.
+system-locked-again = Systemet är låst igen.
+system-only-replace = Filer i system/assets kan ersättas. Inget annat i systemet kan ändras.
+replace = Ersätt
+restore-original = Återställ originalet
+lock-now = Lås nu
+replaced = ”{ $name }” är nu din egen fil. Originalet är kvar.
+original-back = ”{ $name }” är originalet igen.
+kind-own = Din egen
+kind-own-aside = Din egen, används ej
+error-too-large = Filen är för stor för det här.
+
+# The apps' private data, after the same unlock (ADR-0045 section 10).
+place-apps = Appdata
+apps-closed = Här ligger det som dina appar har sparat
+apps-closed-help = Där kan finnas lösenord och kakor, så det öppnas först efter Ctrl+Alt+Del.
+apps-unlock = Öppna appdata…
+apps-open = Upplåst i { $n } min till. Ändringar här kan få en app att sluta fungera.
+apps-copy-first = Kopiera ”{ $name }” till en egen mapp först, och öppna den där.
+apps-empty = Ingen app har sparat något än.

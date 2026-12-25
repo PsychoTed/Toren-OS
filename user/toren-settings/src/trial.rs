@@ -1,29 +1,69 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! A look on trial (ADR-0043): shown at once, saved only when someone with the
-//! general endpoint says so. The settings service holds the timer.
-use super::{BUFFER, Client, ClientError, Request, Theme, header, packet};
+//! A look or a scale on trial (ADR-0043): shown at once, saved only when someone
+//! with the general endpoint says so. The settings service holds the timer.
+use super::{BUFFER, Client, ClientError, Key, Request, Scale, Theme, header, packet};
 use libtoren::{Deadline, Error, Message};
 
-/// How long a look is shown before the saved one returns.
+/// How long a trial is shown before what was saved returns.
 pub const TRIAL_NS: u64 = 15_000_000_000;
 
-/// The answer to `Request::Trial`: when the running trial ends (monotonic
-/// ns), 0 without one.
-pub fn write_trial(until: u64, buf: &mut [u8; BUFFER]) -> Result<usize, Error> {
-    buf[16..24].copy_from_slice(&until.to_le_bytes());
-    header(buf, 17, 8)
+/// What a trial changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Tried {
+    /// The theme and the style.
+    Look = 0,
+    /// `display.scale`.
+    Scale = 1,
 }
 
-fn decode_trial(bytes: &[u8]) -> Result<Option<u64>, Error> {
+impl Tried {
+    pub fn covers(self, key: Key) -> bool {
+        match self {
+            Self::Look => key.is_theme(),
+            Self::Scale => key == Key::DisplayScale,
+        }
+    }
+}
+
+/// The running trial.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Running {
+    /// When it ends (monotonic ns).
+    pub until: u64,
+    pub tried: Tried,
+}
+
+/// The answer to `Request::Trial`: the time when the running trial ends and what
+/// it changes, or nothing without one.
+pub fn write_trial(trial: Option<Running>, buf: &mut [u8; BUFFER]) -> Result<usize, Error> {
+    let Some(Running { until, tried }) = trial else {
+        return header(buf, 17, 0);
+    };
+    buf[16..24].copy_from_slice(&until.to_le_bytes());
+    buf[24] = tried as u8;
+    header(buf, 17, 9)
+}
+
+fn decode_trial(bytes: &[u8]) -> Result<Option<Running>, Error> {
     let packet = packet(bytes)?;
-    let until = packet
+    if packet.op != 17 {
+        return Err(Error::InvalidArgument);
+    }
+    if packet.payload.is_empty() {
+        return Ok(None);
+    }
+    let (until, tried) = packet
         .payload
-        .try_into()
-        .map(u64::from_le_bytes)
-        .map_err(|_| Error::InvalidArgument)?;
-    (packet.op == 17)
-        .then_some((until != 0).then_some(until))
-        .ok_or(Error::InvalidArgument)
+        .split_first_chunk()
+        .ok_or(Error::InvalidArgument)?;
+    let tried = match tried {
+        [0] => Tried::Look,
+        [1] => Tried::Scale,
+        _ => return Err(Error::InvalidArgument),
+    };
+    let until = u64::from_le_bytes(*until);
+    Ok(Some(Running { until, tried }))
 }
 
 impl Client {
@@ -35,7 +75,14 @@ impl Client {
             .revision)
     }
 
-    /// Save the look on trial, or drop it. `Status::Expired` when the trial
+    /// Show the desktop at this scale for [`TRIAL_NS`].
+    pub fn try_scale(self, scale: Scale, deadline: Deadline) -> Result<u64, ClientError> {
+        Ok(self
+            .call(Request::TryScale(scale), None, deadline)?
+            .revision)
+    }
+
+    /// Save what is on trial, or drop it. `Status::Expired` when the trial
     /// had ended by itself.
     pub fn end_trial(self, keep: bool, deadline: Deadline) -> Result<u64, ClientError> {
         Ok(self
@@ -43,8 +90,8 @@ impl Client {
             .revision)
     }
 
-    /// When the running trial ends.
-    pub fn trial(self, deadline: Deadline) -> Result<Option<u64>, ClientError> {
+    /// The running trial.
+    pub fn trial(self, deadline: Deadline) -> Result<Option<Running>, ClientError> {
         let mut bytes = [0; BUFFER];
         let len = Request::Trial.write(&mut bytes)?;
         let mut message = Message::new(&mut bytes)?;
@@ -70,6 +117,9 @@ mod tests {
         let id = ThemeId::new("mine").unwrap();
         for (request, import) in [
             (Request::TryTheme(Theme::Day), true),
+            (Request::TryScale(Scale::AUTO), true),
+            (Request::TryScale(Scale::percent(150).unwrap()), true),
+            (Request::Set(crate::Value::Scale(Scale::AUTO)), false),
             (Request::ThemeFile(ThemeOp::Try, id), true),
             (Request::ThemeList(0), true),
             (Request::ThemeFile(ThemeOp::Apply, id), false),
@@ -95,17 +145,26 @@ mod tests {
             (15, &[2]),
             (15, &[]),
             (16, &[0]),
+            (18, &[]),
+            (18, &[125]),
+            (18, &[126, 0]),
+            (18, &[125, 0, 0]),
         ] {
             let mut buf = [0; BUFFER];
             buf[16..16 + payload.len()].copy_from_slice(payload);
             let len = header(&mut buf, op, payload.len()).unwrap();
             assert!(Request::decode(&buf[..len]).is_err(), "{op} {payload:?}");
         }
-        for until in [0, 5] {
+        let running = |tried| Some(Running { until: 5, tried });
+        for trial in [None, running(Tried::Look), running(Tried::Scale)] {
             let mut buf = [0; BUFFER];
-            let len = write_trial(until, &mut buf).unwrap();
-            assert_eq!(decode_trial(&buf[..len]), Ok((until != 0).then_some(until)));
+            let len = write_trial(trial, &mut buf).unwrap();
+            assert_eq!(decode_trial(&buf[..len]), Ok(trial));
             assert!(decode_trial(&buf[..len - 1]).is_err());
         }
+        let mut buf = [0; BUFFER];
+        let len = write_trial(running(Tried::Look), &mut buf).unwrap();
+        buf[24] = 2;
+        assert!(decode_trial(&buf[..len]).is_err());
     }
 }

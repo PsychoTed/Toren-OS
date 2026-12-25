@@ -287,6 +287,13 @@ from the start, the app proposes it and the user has the last word.
   toolkit API everything is logical (`WindowSpec`, layout, `Rect`, `SemanticNode::bounds`) except the
   window buffer and `Ui::pointer`, which are physical: physical = logical × scale / 100, and
   `Ui::to_buffer` rounds up so the point lands back in the same logical pixel (GUI-092).
+* **A new scale applies at once.** Desktop, title bars and windows are drawn at it in the next
+  frame. Every window keeps its logical size when there is room, and its place on the screen, and gets a
+  new `Configure`.
+  Until its app has drawn at the new scale, its last picture is shown stretched. A Linux program
+  gets the nearest whole scale through `wl_output`. A scale that leaves less than 480 × 320 logical
+  pixels of the screen is not used: the desktop takes the largest step that leaves that much, so the
+  way back can always be read.
 * **The compositor decides.** It clamps the request to the app's minimum and maximum and to the work
   area (between the desktop's top and bottom rows). A request is a wish, never a command: the
   compositor may give less, and an app that gets a smaller size than it asked for still has to draw.

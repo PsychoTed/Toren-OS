@@ -362,6 +362,14 @@ impl Scale {
         self.0 == 0
     }
 
+    /// The percent, unless it is chosen from the screen.
+    pub const fn fixed(self) -> Option<u16> {
+        match self.0 {
+            0 => None,
+            percent => Some(percent),
+        }
+    }
+
     /// The percent to draw at on a screen of `width` x `height` pixels and
     /// `size_cm` (0 = unknown, from EDID).
     pub fn resolve(self, width: u32, height: u32, size_cm: (u8, u8)) -> u16 {
@@ -779,11 +787,13 @@ pub enum Request {
     ResetTheme,
     /// Show a bundled theme for [`TRIAL_NS`] without saving it.
     TryTheme(Theme),
-    /// End the trial: save the look it shows, or go back at once.
+    /// Show the desktop at this scale for [`TRIAL_NS`] without saving it.
+    TryScale(Scale),
+    /// End the trial: save what it shows, or go back at once.
     EndTrial {
         keep: bool,
     },
-    /// When the running trial ends.
+    /// The running trial.
     Trial,
     Get(Key),
     Set(Value),
@@ -834,13 +844,14 @@ impl Request {
     pub fn authorize(self, authority: Authority) -> Result<Self, Error> {
         let desktop = authority == Authority::Desktop;
         let allowed = match self {
-            // An imported theme can be shown for a moment, never kept.
+            // A theme or a scale can be shown for a moment, never kept.
             _ if authority == Authority::Import => matches!(
                 self,
                 Self::ImportTheme(..)
                     | Self::ThemeList(_)
                     | Self::ThemeFile(ThemeOp::Try, _)
                     | Self::TryTheme(_)
+                    | Self::TryScale(_)
             ),
             Self::Snapshot => !desktop,
             Self::ImportTheme(..)
@@ -848,6 +859,7 @@ impl Request {
             | Self::ThemeFile(..)
             | Self::ResetTheme
             | Self::TryTheme(_)
+            | Self::TryScale(_)
             | Self::EndTrial { .. }
             | Self::Trial => authority == Authority::General,
             Self::SetBatch(batch) => Self::Set(batch.values()[0]).authorize(authority).is_ok(),
@@ -869,6 +881,7 @@ impl Request {
             Self::TryTheme(_) => 14,
             Self::EndTrial { .. } => 15,
             Self::Trial => 16,
+            Self::TryScale(_) => 18,
             Self::Get(_) => 1,
             Self::Set(_) => 2,
             Self::SetBatch(_) => 8,
@@ -908,6 +921,11 @@ impl Request {
                 .ok_or(Error::InvalidArgument),
             (15, [keep @ (0 | 1)]) => Ok(Self::EndTrial { keep: *keep == 1 }),
             (16, []) => Ok(Self::Trial),
+            (18, raw) => <[u8; 2]>::try_from(raw)
+                .ok()
+                .and_then(|raw| Scale::from_raw(u16::from_le_bytes(raw).into()))
+                .map(Self::TryScale)
+                .ok_or(Error::InvalidArgument),
             (1, [a, b, c, d]) => Key::decode(u32::from_le_bytes([*a, *b, *c, *d]))
                 .map(Self::Get)
                 .ok_or(Error::InvalidArgument),
@@ -960,6 +978,10 @@ impl Request {
             Self::TryTheme(theme) => {
                 buf[16] = theme as u8;
                 1
+            }
+            Self::TryScale(scale) => {
+                buf[16..18].copy_from_slice(&scale.0.to_le_bytes());
+                2
             }
             Self::EndTrial { keep } => {
                 buf[16] = u8::from(keep);

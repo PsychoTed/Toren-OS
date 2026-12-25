@@ -141,12 +141,14 @@ kept. Argon2id may use at most the memory in the argument `argon2-kib=<KiB>`: th
 half the RAM free at start, at most 1 GiB, and raises the server's page limit by that much. The
 working memory is mapped for the unlock alone and given back right after (allocations of 32 MiB
 or more each get their own mapping, `tfs-server/src/heap.rs`). A password slot that needs more is
-skipped (error 16); the recovery key needs no Argon2id. Only `unlock` (below) gets a sender on
-`tfs-unlock`.
+skipped (error 16); the recovery key needs no Argon2id. Only `unlock` (below) and the
+managed compositor get a sender on `tfs-unlock`, the latter for `SYSTEM_ASKED` and `SYSTEM_UNLOCK`.
 
 **What comes with Toren (`tfs-server/src/shipped.rs`).** `/system/assets` lists `logo.png` (in the program itself)
 and, in a boot with a desktop, `wallpaper.png` (the boot module, given as `wallpaper` with its length in the argument
-`wallpaper=<bytes>`). They are not on the volume. `LIST`, `READ` and read grants see them; every change is refused.
+`wallpaper=<bytes>`). They are not on the volume. `LIST`, `READ` and read grants see them; every change is refused. `SYSTEM_OWN` (op 74) says
+whether the user has a file of their own in the place of one of them. The kernel asks for the wallpaper before the desktop
+starts, with `tfs-client own-file <path>`: that copies the file into the memory object `copy`, and its exit code is the length.
 
 **Per-object access for the powerbox (ADR-0037).** A fifth endpoint, `tfs-powerbox` (RECEIVE and
 SEND, transferable, since a badged child needs its parent's SEND; its own thread on a 256 KiB stack at `0x300C_4000`), serves the powerbox. Unbadged
@@ -183,7 +185,9 @@ volume and never go back. Nothing uses these ops yet.
 **The user's own files instead of the shipped ones.** `SYSTEM_CHANGE` (op 37) copies a file of the home into
 `system-local`, and `/system/assets` then shows it in place of the original; `SYSTEM_RESTORE` (38) removes it
 and `SYSTEM_CHANGES` (39) lists them. They work through a grant that may write the whole home, and the first two
-only once the user has unlocked the system for that grant. Nothing unlocks it yet, so they are refused. Beside
+only once the user has unlocked the system for that grant (`tfs-server/src/gate.rs`): the file manager asks with
+`SYSTEM_ASK` (70), and `SYSTEM_UNLOCK` (73) on `tfs-unlock` takes the password, saves a snapshot and opens for ten
+minutes. After five wrong passwords there is a wait. The compositor's view behind Ctrl+Alt+Del sends it. Beside
 the user's file lies the SHA-256 of the original it stands for: if an update brings another, the new original is shown.
 
 **Folders for Linux programs.** `TREE` (op 14, path based) opens a folder as a *tree*: the server makes
@@ -191,8 +195,9 @@ an endpoint for it and replies with a transferable SEND capability and the folde
 ops 40-62 on that endpoint (`tfs-server/src/trees.rs`) are what a Linux file system needs: they name
 objects by number, and only those that this client found by name from the root, or made, are accepted.
 Symbolic links are read, never followed. `/`, settings directories, the server's own directories and
-every folder above one of them are refused. The tree ends when the last capability is gone. At most 8
-at a time, served by a thread of their own.
+every folder above one of them are refused. The tree ends when the last capability is gone. At most 24
+at a time, served by a thread of their own. `TREE_TO_READ` (op 70) does the same for a client that may change
+nothing: an installed app has its own files and its runtime that way (docs/COMPATIBILITY.md).
 
 A client can hold an object, so that it stays when its last name goes: it then moves to
 `/config/unlinked`, which no client can reach, and is removed when nobody holds it or at the next mount.

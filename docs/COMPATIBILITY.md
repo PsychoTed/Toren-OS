@@ -190,6 +190,23 @@ for that folder only, and no path: it names objects by number, and the file serv
 links to elsewhere lead to nothing outside, whatever the runtime does. A link to `/a` means `/linux/a`,
 as the runtime follows it and the file service never does.
 
+**An installed app has a root of its own**, made of four folders (`apps run`,
+[ADR-0065](adr/0065-an-app-library-with-flathub.md)):
+
+| The app sees | It is | |
+|---|---|---|
+| `/app` | `/apps/linux/<id>/<version>/files` | only to read |
+| `/usr` | `/apps/runtimes/<id>/<branch>/<version>/files` | only to read |
+| `/home` | `/user/apps/linux/<id>/data` | what the app keeps for the user; `apps remove` leaves it |
+| `/` with the rest | `/user/apps/linux/<id>/cache` | what the app or Toren can make again: `/tmp`, `/var/cache`, `/etc` |
+
+There is one capability for each. The file service refuses every change through the first two (`TREE_TO_READ`), so an app
+cannot change itself, its runtime or another app, whatever happens in its process. The runtime puts the folders together
+(`user/linux-runtime/src/files.rs`): a node's number says which of them it is in. As between disks on Linux, a rename or a hard
+link from one to another gets `EXDEV`. At every start the runtime makes what is missing in `/` (`app.rs` there): the links
+`/bin`, `/lib` and so on into `/usr`, a user in `/etc/passwd`, a `machine-id` that is another one in each app, and a link in
+`/etc` to each of the runtime's settings. It reaches the internet only if it says that it wants to (`shared=network`).
+
 * A file that is removed or replaced while a program has it open stays until it is closed. Until then it
   lies in `/config/unlinked`, which nobody can open, and which is emptied (except for the list of sockets below) when the disk is mounted.
 * Changes are visible to others at once, and are saved after at most a second or a megabyte, when
@@ -331,13 +348,31 @@ Known differences from Linux:
 * A program cannot give up the terminal of its session unless it began the session (`TIOCNOTTY`).
 * `clone3`, `clone` with shared memory for anything but a thread, and `execveat` with flags get `ENOSYS`.
 
+### Namespaces and capabilities
+
+Programs lock themselves in with these on Linux, and Chromium does
+([ADR-0063](adr/0063-confining-chromiums-processes.md), step 3; `linux/src/namespaces.rs`).
+
+* **Namespaces for users** (`CLONE_NEWUSER` in `clone` and `unshare`, `uid_map`, `gid_map` and `setgroups` in `/proc/self`,
+  `capget`, `capset`) answer as on Linux, for a program that maps its own number to itself. This is bookkeeping: a program that "has all
+  capabilities" there can do nothing that it could not do before.
+* **Namespaces for the numbers of programs** (`CLONE_NEWPID` in `clone`) are real: the first program has the number 1 there, gets the orphans, cannot be ended
+  from inside, and takes all with it when it ends. The service that all share keeps whom a program can name, so the library cannot
+  get around that. As on Linux, `/proc` still shows the numbers outside.
+* **The other kinds** take something away from a program too, and Toren does not do that yet. They get `EINVAL`, as from a Linux that was built without them, so
+  that no program believes in a lock that is not there. `chroot` gets `EPERM` for the same reason.
+* **`seccomp`** gets `EINVAL` too. Toren is to have its own limit on kernel calls (step 6).
+* Differences: a map to another number, such as `unshare --map-root-user`, is refused (`EPERM`), and a program cannot write the map of its child.
+  In a namespace for numbers all but the first program have numbers that do not begin at 2, and `SO_PEERCRED` gives the
+  number outside for a program that was started there later, where Linux gives 0. `unshare` does not know `CLONE_NEWPID`.
+
 ### Users, priorities and locked memory
 
 `make`, GDB and FFmpeg call these when they start, and `make` stops when they are missing. The answers
 (`linux/src/small_calls.rs`) say how it is on Toren:
 
 * There is one user, without privileges: `setresuid` and its relatives take that user only (`EPERM` for others), and `capget` says
-  that there are no capabilities.
+  that there are no capabilities, unless the program made a [namespace](#namespaces-and-capabilities).
 * All programs have the same priority. `getpriority` and `sched_getscheduler` say so, and another priority or policy gets `EACCES`
   or `EPERM`, where Linux lets every program lower its own.
 * `mlock` succeeds without doing anything, because Toren never writes a program's memory to a disk. When it does one day

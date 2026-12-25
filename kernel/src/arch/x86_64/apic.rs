@@ -133,6 +133,8 @@ fn ioapic_read(base: u64, reg: u32) -> u32 {
 pub(super) const RTE_ACTIVE_LOW: u32 = 1 << 13;
 pub(super) const RTE_LEVEL: u32 = 1 << 15;
 pub(super) const RTE_MASKED: u32 = 1 << 16;
+/// In the high word: the rest of it is the number of an entry of the IOMMU's.
+const RTE_REMAPPED: u32 = 1 << 16;
 
 /// Run `f` with the base and redirection register of `gsi`'s pin, under the lock.
 fn with_pin<T>(gsi: u32, f: impl FnOnce(u64, u32) -> T) -> Option<T> {
@@ -151,11 +153,21 @@ pub(super) fn has_gsi(gsi: u32) -> bool {
 /// with Local APIC ID `dest`. Masked first, so a half-written entry never fires. True if
 /// the entry reads back as written.
 pub(super) fn program_gsi(gsi: u32, low: u32, dest: u32) -> bool {
+    let chip = IOAPICS.lock().iter().position(|chip| {
+        chip.is_some_and(|(_, first, pins)| gsi >= first && gsi - first < pins)
+    });
+    let Some(chip) = chip else { return false };
+    // With an IOMMU that checks interrupts the pin names an entry of the IOMMU's, not a CPU.
+    let Some(high) = super::iommu::pin(chip, low as u8, low & RTE_LEVEL != 0, dest) else {
+        mask_gsi(gsi, true);
+        return false;
+    };
+    let kept = if high & RTE_REMAPPED != 0 { u32::MAX } else { 0xff << 24 };
     with_pin(gsi, |base, reg| {
         ioapic_write(base, reg, ioapic_read(base, reg) | RTE_MASKED);
-        ioapic_write(base, reg + 1, dest << 24);
+        ioapic_write(base, reg + 1, high);
         ioapic_write(base, reg, low);
-        ioapic_read(base, reg) & 0x1_afff == low & 0x1_afff && ioapic_read(base, reg + 1) >> 24 == dest & 0xff
+        ioapic_read(base, reg) & 0x1_afff == low & 0x1_afff && ioapic_read(base, reg + 1) & kept == high & kept
     }).unwrap_or(false)
 }
 
@@ -282,7 +294,7 @@ fn disable_pic() {
     }
 }
 
-fn route(info: &acpi::Info, irq: u8, vector: u8, dest: u32) {
+fn route(info: &acpi::Info, irq: u8, vector: u8, dest: u32) -> bool {
     let (gsi, flags) = info.gsi_for_irq(irq);
     let mut low = vector as u32;
     if flags & 0b11 == 0b11 {
@@ -291,7 +303,7 @@ fn route(info: &acpi::Info, irq: u8, vector: u8, dest: u32) {
     if (flags >> 2) & 0b11 == 0b11 {
         low |= RTE_LEVEL;
     }
-    program_gsi(gsi, low, dest);
+    program_gsi(gsi, low, dest)
 }
 
 pub fn init(info: &acpi::Info, trace: bool) {
@@ -334,6 +346,30 @@ pub fn init(info: &acpi::Info, trace: bool) {
         route(info, 4, VEC_COM1, me);
         if trace { crate::println!("Boot: I/O APIC serial route done"); }
     }
+}
+
+/// Program the pins that are in use again, after `change` in how interrupts reach the CPUs.
+pub(super) fn reroute(change: impl FnOnce()) {
+    let info = acpi::info();
+    let lines = [(4, VEC_COM1), (1, VEC_KEYBOARD), (12, VEC_MOUSE)].map(|(irq, vector)| {
+        let gsi = info.gsi_for_irq(irq).0;
+        let used = with_pin(gsi, ioapic_read).is_some_and(|low| low & RTE_MASKED == 0);
+        if used {
+            mask_gsi(gsi, true);
+        }
+        (irq, vector, used)
+    });
+    change();
+    for (irq, vector, used) in lines {
+        if used && !route(&info, irq, vector, lapic_id()) {
+            crate::println!("I/O APIC: interrupt line {irq} is lost");
+        }
+    }
+    // A line that rose meanwhile does not rise again until its device has been read.
+    crate::sync::without_interrupts(|| {
+        super::serial::irq();
+        super::keyboard::irq();
+    });
 }
 
 pub fn route_ps2(info: &acpi::Info) {

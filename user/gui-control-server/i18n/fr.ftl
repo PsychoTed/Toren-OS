@@ -47,9 +47,21 @@ menu-power-confirm = Confirmer
 # Secure attention view (Ctrl+Alt+Del): the letter in brackets is the key.
 trusted-reset-appearance = Rétablir le style (T)
 trusted-back = Retour au bureau (Esc)
+# Files asks for an unlock (ADR-0064): two lines, the button, and what may go wrong.
+trusted-unlock-ask = Fichiers veut ouvrir système et données d'apps
+trusted-unlock-password = Le mot de passe l'autorise 10 min.
+trusted-unlock-confirm = Autorisé pendant 10 minutes.
+trusted-unlock-yes = Autoriser (Entrée)
+trusted-unlock-checking = Vérification du mot de passe...
+trusted-unlock-caps = Verr. Maj est activé
+trusted-unlock-wrong = Mot de passe incorrect
+trusted-unlock-wait = Trop d'erreurs. Attendez avant de réessayer.
+trusted-unlock-gone = Fichiers ne demande plus. Recommencez depuis Fichiers.
+trusted-unlock-failed = Échec. Rien n'est déverrouillé.
 
 # Theme preview (ADR-0043): the question, with the seconds left after it.
 trusted-trial-question = Garder cette apparence ?
+trusted-trial-scale = Garder cette taille ?
 trusted-trial-keep = Garder (Super+K)
 trusted-trial-back = Revenir
 

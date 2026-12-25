@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 use core::time::Duration;
 use toren_gui::app::{
     Activity, App, Element, EntryKind, FileError, Home, HomeEntry, Key, KeyEvent, Modifiers, MsgId,
-    Named, PickError, Task, Text, Timer, WindowSpec, every,
+    Named, PickError, SystemLock, Task, Text, Timer, WindowSpec, every,
 };
 
 /// What a place in the sidebar shows, and what the window shows now.
@@ -53,7 +53,7 @@ const fn folder(id: &'static str, label: MsgId, icon: Icon, folder: &'static [u8
 
 /// The sidebar. The folders' names on the disk are the same in every language
 /// (ADR-0038). Network waits for the network stack.
-pub const PLACES: [Place; 9] = [
+pub const PLACES: [Place; 10] = [
     folder("home", ids::PLACE_HOME, Icon::Home, b""),
     folder(
         "documents",
@@ -72,11 +72,18 @@ pub const PLACES: [Place; 9] = [
     folder("videos", ids::PLACE_VIDEOS, Icon::Videos, b"Videos"),
     place("trash", ids::PLACE_TRASH, Icon::Trash, Shown::Trash),
     folder("system", ids::PLACE_SYSTEM, Icon::System, SYSTEM),
+    folder("apps", ids::PLACE_APPS, Icon::Apps, APPS),
     place("network", ids::PLACE_NETWORK, Icon::Network, Shown::Network),
 ];
 
 /// The system's root folder.
 pub const SYSTEM: &[u8] = b"/";
+/// The folder of the system whose files the user can replace with their own (ADR-0064).
+pub const ASSETS: &[u8] = b"/system/assets";
+/// How often to look whether the user has answered, and how long the system stays unlocked.
+const LOOK: Duration = Duration::from_secs(1);
+/// The apps' private data, below the home. It opens only while the system is unlocked.
+pub const APPS: &[u8] = b"apps";
 /// The home as a path from the root.
 const HOME: &[u8] = b"/user";
 /// The longest name TFS stores, in bytes.
@@ -124,6 +131,15 @@ pub enum Msg {
     Cut,
     Copy,
     Paste,
+    /// Ask the user to unlock the system for changes.
+    Unlock,
+    /// Lock it again, or take the question back.
+    Lock,
+    LookAtLock,
+    /// Use the copied file instead of the chosen one of the system.
+    Replace,
+    /// The original of the chosen file of the system again.
+    RestoreOriginal,
     /// Yes to the name being typed or the question asked.
     Confirm,
     Cancel,
@@ -179,6 +195,10 @@ pub struct Files {
     pub access: Access,
     /// Everything from the root, only to look at (ADR-0045 section 10).
     system: Option<Home>,
+    /// Whether files of the system can be changed.
+    pub lock: SystemLock,
+    /// The names in [`ASSETS`] with a file of the user's, and whether it is used.
+    pub changes: Vec<(Vec<u8>, bool)>,
     /// The folder of the system to show once it is there.
     wanted: Vec<u8>,
     /// The open folder below the home, empty for the home itself. With a `/`
@@ -213,6 +233,8 @@ impl Default for Files {
             home: None,
             access: Access::Waiting,
             system: None,
+            lock: SystemLock::Locked,
+            changes: Vec::new(),
             wanted: Vec::new(),
             folder: Vec::new(),
             shown: FOLDER,
@@ -243,6 +265,8 @@ fn error_text(error: FileError) -> Text {
         FileError::InvalidName => ids::ERROR_NAME,
         FileError::IntoItself => ids::ERROR_INTO_ITSELF,
         FileError::Busy => ids::ERROR_BUSY,
+        FileError::TooLarge => ids::ERROR_TOO_LARGE,
+        FileError::SystemLocked => ids::SYSTEM_LOCKED_AGAIN,
         _ => ids::ERROR_FAILED,
     })
 }
@@ -255,12 +279,106 @@ impl Files {
 
     /// Commands that change something in the folder can be used now.
     pub fn ready(&self) -> bool {
-        self.free() && self.shown == FOLDER && !self.looking()
+        self.free() && self.shown == FOLDER && !self.looking() && !self.closed()
     }
 
-    /// The system is shown: nothing in it can be changed.
+    /// The apps' private data is shown.
+    pub fn private(&self) -> bool {
+        self.shown == FOLDER && inside(&self.folder, APPS)
+    }
+
+    /// It would be, but the user has not unlocked it.
+    pub fn closed(&self) -> bool {
+        self.private() && !matches!(self.lock, SystemLock::Unlocked(_))
+    }
+
+    /// The system is shown: no command of the home works in it.
     pub fn looking(&self) -> bool {
         self.shown == FOLDER && in_system(&self.folder)
+    }
+
+    /// The user can be asked to unlock the system.
+    pub fn may_unlock(&self) -> bool {
+        self.free() && (self.looking() || self.private()) && self.lock == SystemLock::Locked
+    }
+
+    /// The chosen file of the system, if files of it can be changed now.
+    fn changeable(&self) -> Option<&HomeEntry> {
+        let now = self.free() && matches!(self.lock, SystemLock::Unlocked(_));
+        let entry = self.chosen().filter(|e| e.kind == EntryKind::File)?;
+        (now && self.folder == ASSETS).then_some(entry)
+    }
+
+    /// The copied file can be used instead of the chosen one.
+    pub fn may_replace(&self) -> bool {
+        let file = |clip: &Clip| clip.kind == EntryKind::File;
+        self.changeable().is_some() && self.clip.as_ref().is_some_and(file)
+    }
+
+    pub fn may_restore_original(&self) -> bool {
+        self.changeable()
+            .is_some_and(|entry| self.changed(&entry.name).is_some())
+    }
+
+    /// Whether the user has a file instead of `name` in [`ASSETS`], and if so whether it is used.
+    pub fn changed(&self, name: &[u8]) -> Option<bool> {
+        let of = |(changed, _): &&(Vec<u8>, bool)| changed == name;
+        self.changes.iter().find(of).map(|(_, used)| *used)
+    }
+
+    /// Ask for an unlock, or only look whether there is one.
+    fn look_at_lock(&mut self, ask: bool) -> Task {
+        let Some(home) = &self.home else {
+            return Task::None;
+        };
+        match home.system(ask) {
+            Ok(lock) => {
+                if matches!(self.lock, SystemLock::Unlocked(_)) && lock == SystemLock::Locked {
+                    self.notice = Some((Text::id(ids::SYSTEM_LOCKED_AGAIN), false));
+                }
+                let was = self.closed();
+                self.lock = lock;
+                // The apps' data opens or closes. A question about it is over.
+                if self.closed() != was {
+                    self.ask = None;
+                    return self.refresh();
+                }
+                Task::None
+            }
+            Err(error) => {
+                self.lock = SystemLock::Locked;
+                self.failed(error)
+            }
+        }
+    }
+
+    fn lock_again(&mut self) -> Task {
+        self.notice = None;
+        self.lock = SystemLock::Locked;
+        match self.home.as_ref().map(Home::lock_system) {
+            Some(Err(error)) => self.failed(error),
+            _ if self.private() => self.refresh(),
+            _ => Task::None,
+        }
+    }
+
+    /// Use the copied file instead of the chosen one, or with `original` the original again.
+    fn change_system(&mut self, original: bool) -> Task {
+        self.notice = None;
+        let (Some(entry), Some(home)) = (self.changeable(), &self.home) else {
+            return Task::None;
+        };
+        let (result, done) = match &self.clip {
+            _ if original => (home.restore_system(&entry.name), ids::ORIGINAL_BACK),
+            Some(clip) => (home.change_system(&entry.name, &clip.path), ids::REPLACED),
+            None => return Task::None,
+        };
+        let done = Text::id(done).with("name", format::name(&entry.name));
+        let task = self.after(result);
+        if result.is_ok() {
+            self.notice = Some((done, false));
+        }
+        task
     }
 
     /// There is no folder above the open one.
@@ -271,13 +389,26 @@ impl Files {
     /// A copy can be taken of the chosen entry. Not from the system yet: a
     /// copy needs one grant that reaches both places.
     pub fn may_copy(&self) -> bool {
-        self.job.is_none() && !self.looking()
+        self.job.is_none() && !self.looking() && !self.closed()
     }
 
     /// The entries of `folder`, or `None` if its grant is not there.
     fn list(&self, folder: &[u8]) -> Option<Result<Vec<HomeEntry>, FileError>> {
         match folder.strip_prefix(SYSTEM) {
             Some(below) => self.system.as_ref().map(|system| system.list(below)),
+            None if inside(folder, APPS) => {
+                let home = self.home.as_ref()?;
+                if !matches!(self.lock, SystemLock::Unlocked(_)) {
+                    return Some(Ok(Vec::new()));
+                }
+                Some(match home.list(folder) {
+                    // The first app that saves something makes it.
+                    Err(FileError::NotFound) if folder == APPS => Ok(Vec::new()),
+                    // The time is over, and the next look says so.
+                    Err(FileError::Denied) => Ok(Vec::new()),
+                    listed => listed,
+                })
+            }
             None => self.home.as_ref().map(|home| home.list(folder)),
         }
     }
@@ -333,6 +464,7 @@ impl Files {
             self.selected = None;
             self.ask = None;
             self.job = None;
+            self.lock = SystemLock::Locked;
             return Task::OpenHome;
         }
         self.notice = Some((error_text(error), true));
@@ -366,6 +498,7 @@ impl Files {
             Ok(entries) => {
                 self.entries = entries;
                 self.sort(selected);
+                self.read_changes();
                 Task::None
             }
             // Somebody removed the open folder: show the nearest that is left.
@@ -381,6 +514,14 @@ impl Files {
                 self.failed(error)
             }
         }
+    }
+
+    /// Which of the shown files are the user's own. Without an answer none is marked.
+    fn read_changes(&mut self) {
+        self.changes = match &self.home {
+            Some(home) if self.folder == ASSETS => home.system_changes().unwrap_or_default(),
+            _ => Vec::new(),
+        };
     }
 
     fn refresh_trash(&mut self) -> Task {
@@ -443,6 +584,7 @@ impl Files {
                 self.folder = folder;
                 self.entries = entries;
                 self.sort(None);
+                self.read_changes();
                 Task::ScrollTo("files", 0)
             }
             Err(error) => self.after(Err(error)),
@@ -480,6 +622,7 @@ impl Files {
         if let Some(home) = &self.home
             && !folder.is_empty()
             && !in_system(folder)
+            && folder != APPS
             && home.writable()
         {
             match home.make_folder(folder) {
@@ -704,6 +847,11 @@ impl Files {
             }
             // The system chooses the app, and gives it this file as data to read. A program
             // never starts here only because it was clicked (ADR-0045 section 7).
+            EntryKind::File if self.private() => {
+                let text = Text::id(ids::APPS_COPY_FIRST);
+                self.notice = Some((text.with("name", format::name(&entry.name)), false));
+                Task::None
+            }
             EntryKind::File => {
                 self.opening = entry.name.clone();
                 match String::from_utf8(join(&self.folder, &entry.name)) {
@@ -924,6 +1072,14 @@ impl App for Files {
             Msg::Cut if self.ready() => self.take(true),
             Msg::Copy if self.may_copy() => self.take(false),
             Msg::Paste if self.ready() => return self.paste(),
+            Msg::Paste | Msg::Replace if self.may_replace() => return self.change_system(false),
+            Msg::RestoreOriginal if self.may_restore_original() => return self.change_system(true),
+            Msg::Unlock if self.may_unlock() => {
+                self.notice = None;
+                return self.look_at_lock(true);
+            }
+            Msg::Lock => return self.lock_again(),
+            Msg::LookAtLock => return self.look_at_lock(false),
             Msg::Confirm => return self.confirm(),
             Msg::Cancel => {
                 self.notice = None;
@@ -946,7 +1102,11 @@ impl App for Files {
             | Msg::Paste
                 if self.looking() =>
             {
-                self.notice = Some((Text::id(ids::SYSTEM_ONLY_LOOK), false));
+                let text = match self.lock {
+                    SystemLock::Unlocked(_) => ids::SYSTEM_ONLY_REPLACE,
+                    _ => ids::SYSTEM_ONLY_LOOK,
+                };
+                self.notice = Some((Text::id(text), false));
             }
             // A command that cannot be used now.
             Msg::NewFolder
@@ -957,7 +1117,10 @@ impl App for Files {
             | Msg::Empty
             | Msg::Cut
             | Msg::Copy
-            | Msg::Paste => {}
+            | Msg::Paste
+            | Msg::Unlock
+            | Msg::Replace
+            | Msg::RestoreOriginal => {}
         }
         Task::None
     }
@@ -1021,10 +1184,14 @@ impl App for Files {
     }
 
     fn timers(&self) -> Vec<Timer<Msg>> {
-        match self.job {
-            Some(_) => vec![every("step", STEP, Msg::Step)],
-            None => Vec::new(),
+        let mut timers = Vec::new();
+        if self.job.is_some() {
+            timers.push(every("step", STEP, Msg::Step));
         }
+        if self.lock != SystemLock::Locked {
+            timers.push(every("lock", LOOK, Msg::LookAtLock));
+        }
+        timers
     }
 
     fn window(&self) -> WindowSpec {

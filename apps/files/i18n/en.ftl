@@ -110,7 +110,7 @@ empty-question = Delete { $n ->
    *[other] all { $n } things
 } in the Trash for good?
 
-# The system, from its root folder. It can be looked at, never changed.
+# The system, from its root folder.
 system-items = { $n ->
     [one] 1 item
    *[other] { $n } items
@@ -118,3 +118,27 @@ system-items = { $n ->
 system-empty = Nothing to show. Settings and saved passwords are never listed here.
 system-only-look = You can look at the system here, but not change it.
 system-closed = The system cannot be shown right now.
+
+# Changing files of the system, after an unlock (ADR-0064).
+system-unlock = Change system files…
+system-waits = Press Ctrl+Alt+Del and answer there. No program can listen to what you type in that view.
+system-open = Unlocked for { $n } more min. Copy a file of yours, then replace one in system/assets with it.
+system-locked-again = The system is locked again.
+system-only-replace = Files in system/assets can be replaced. Nothing else in the system can be changed.
+replace = Replace
+restore-original = Restore the original
+lock-now = Lock now
+replaced = “{ $name }” is now your own file. The original is kept.
+original-back = “{ $name }” is the original again.
+kind-own = Your own
+kind-own-aside = Your own, not in use
+error-too-large = The file is too large for this.
+
+# The apps' private data, after the same unlock (ADR-0045 section 10).
+place-apps = App data
+apps-closed = Here is what your apps have saved
+apps-closed-help = It can hold passwords and cookies, so it opens only after Ctrl+Alt+Del.
+apps-unlock = Open app data…
+apps-open = Unlocked for { $n } more min. Changes here can break an app.
+apps-copy-first = Copy “{ $name }” to a folder of your own first, then open it.
+apps-empty = No app has saved anything yet.

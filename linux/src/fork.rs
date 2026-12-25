@@ -5,6 +5,7 @@
 use crate::calls::{Reply, int, short_name};
 use crate::files::Hold;
 use crate::memory::{AddressSpace, Mapping, PAGE};
+use crate::namespaces::{New, wanted};
 use crate::paths::{Found, Location, allowed, resolve};
 use crate::process::{ARGUMENT_SHARE, Contents, Loadable, Texts, joined};
 use crate::signals::{Detail, Info};
@@ -41,6 +42,8 @@ pub struct Fork {
     child_tid: u64,
     /// Where a zero goes when the child ends.
     clear: u64,
+    /// The namespaces that the child gets.
+    new: New,
 }
 
 /// A program that lent its memory to its child, as it was at that moment.
@@ -204,9 +207,11 @@ impl Process {
             let spawn = raw::CLONE_VM | raw::CLONE_VFORK;
             let shares = flags & spawn;
             borrows = shares == spawn;
+            let new = wanted(flags)?;
+            { self.rights }.enter(new)?;
             let tids =
                 raw::CLONE_PARENT_SETTID | raw::CLONE_CHILD_SETTID | raw::CLONE_CHILD_CLEARTID;
-            if shares == raw::CLONE_VM || flags & !(spawn | tids | raw::CSIGNAL) != 0 {
+            if shares == raw::CLONE_VM || flags & !(spawn | tids | raw::CSIGNAL | New::FLAGS) != 0 {
                 return Err(Errno::ENOSYS);
             }
             // A child that tells its parent by another signal, or by none.
@@ -219,6 +224,7 @@ impl Process {
                 parent_tid: when(raw::CLONE_PARENT_SETTID, r.rdx),
                 child_tid: when(raw::CLONE_CHILD_SETTID, r.r10),
                 clear: when(raw::CLONE_CHILD_CLEARTID, r.r10),
+                new,
             };
         }
         if borrows {
@@ -241,7 +247,10 @@ impl Process {
             return Err(Errno::EAGAIN);
         }
         let extended = host.extended_state()?;
-        let pid = host.processes().borrow().map_err(cannot_fork)?;
+        let pid = host
+            .processes()
+            .borrow(self.fork.new.numbers)
+            .map_err(cannot_fork)?;
         self.files.hold(host);
         host.files().hold(self.folder.node());
         self.tell_parent(host, pid);
@@ -350,15 +359,24 @@ impl Process {
             stack,
             child_tid,
             clear,
+            new,
             ..
         } = self.fork;
+        // Checked before the copy was made.
+        let _ = child.rights.enter(new);
+        if new.numbers {
+            child.first = pid;
+            child.signals.first = true;
+        }
         child.thread.clear = clear;
         if stack != 0 {
             registers.rsp = stack;
         }
         registers.rax = 0;
         if child_tid != 0 {
-            let _ = child.memory.write(host, child_tid, &pid.to_le_bytes());
+            let _ = child
+                .memory
+                .write(host, child_tid, &child.shown(pid).to_le_bytes());
         }
         child
     }
@@ -529,6 +547,7 @@ impl Process {
     fn replace(&mut self, host: &mut impl Host, exec: &Exec) -> Result<Registers, LoadError> {
         self.files.close_marked(host);
         self.signals.forget_handlers();
+        self.rights.after_exec();
         self.thread.bases = Bases::default();
         host.set_bases(self.thread.bases)?;
         // They were addresses in the old memory.
@@ -575,9 +594,9 @@ impl Process {
         }
         let which = match int(pid) as i32 {
             -1 => Children::Any,
-            0 => Children::Group(self.getpgid(host, 0)? as u32),
-            pid if pid > 0 => Children::Process(pid as u32),
-            group => Children::Group(group.unsigned_abs()),
+            0 => Children::Group(self.own_group(host)?),
+            pid if pid > 0 => Children::Process(self.meant(pid as u32)),
+            group => Children::Group(self.meant(group.unsigned_abs())),
         };
         let Some((pid, news)) = self.child_news(host, which, options | raw::WEXITED)? else {
             return Ok(0);
@@ -629,9 +648,9 @@ impl Process {
         }
         let which = match (int(kind), int(id)) {
             (raw::P_ALL, _) => Children::Any,
-            (raw::P_PID, pid) if pid as i32 > 0 => Children::Process(pid),
-            (raw::P_PGID, 0) => Children::Group(self.getpgid(host, 0)? as u32),
-            (raw::P_PGID, group) if group as i32 > 0 => Children::Group(group),
+            (raw::P_PID, pid) if pid as i32 > 0 => Children::Process(self.meant(pid)),
+            (raw::P_PGID, 0) => Children::Group(self.own_group(host)?),
+            (raw::P_PGID, group) if group as i32 > 0 => Children::Group(self.meant(group)),
             _ => return Err(Errno::EINVAL),
         };
         let answer = match self.child_news(host, which, options)? {
@@ -680,10 +699,12 @@ impl Process {
     pub(crate) fn kill(&mut self, host: &mut impl Host, target: u64, signal: u64) -> Reply {
         let code = raw::SI_USER as i32;
         let target = match int(target) as i32 {
-            pid if pid > 0 => return self.kill_one(host, pid as u32, int(signal), code),
-            0 => Target::Group(self.getpgid(host, 0)? as u32),
+            pid if pid > 0 => {
+                return self.kill_one(host, self.meant(pid as u32), int(signal), code);
+            }
+            0 => Target::Group(self.own_group(host)?),
             -1 => Target::Others,
-            group => Target::Group(group.unsigned_abs()),
+            group => Target::Group(self.meant(group.unsigned_abs())),
         };
         self.send_to(host, target, int(signal), code)
     }
@@ -693,11 +714,12 @@ impl Process {
             .ok()
             .filter(|pid| *pid != 0)
             .ok_or(Errno::EINVAL)?;
+        let target = self.meant(target);
         let (signal, code) = (int(signal), raw::SI_TKILL);
         if !self.has_thread(target) {
             return self.send_to(host, Target::Process(target), signal, code);
         }
-        if signal != 0 {
+        if signal != 0 && self.can_send_itself(signal) {
             let info = self.info(signal, code);
             self.send_to_thread(target, info).unwrap_or(Ok(()))?;
         }
@@ -715,11 +737,17 @@ impl Process {
             return Err(Errno::EINVAL);
         }
         // A thread of ours, or the first thread of another program.
-        let ours = int(program) == self.config.pid && self.has_thread(int(thread));
+        let ours =
+            self.meant(int(program)) == self.config.pid && self.has_thread(self.meant(int(thread)));
         if !ours && int(program) != int(thread) && int(thread) as i32 > 0 {
             return Err(Errno::ESRCH);
         }
         self.tkill(host, thread, signal)
+    }
+
+    /// The first program of a namespace cannot end or stop itself with a signal, as nobody else can there.
+    fn can_send_itself(&self, signal: u32) -> bool {
+        !self.signals.first || ![raw::SIGKILL, raw::SIGSTOP].contains(&signal)
     }
 
     fn kill_one(&mut self, host: &mut impl Host, pid: u32, signal: u32, code: i32) -> Reply {
@@ -727,7 +755,7 @@ impl Process {
         if pid != self.config.pid && !self.has_thread(pid) {
             return self.send_to(host, Target::Process(pid), signal, code);
         }
-        if signal != 0 {
+        if signal != 0 && self.can_send_itself(signal) {
             self.send(signal, code)?;
         }
         Ok(0)
@@ -738,14 +766,19 @@ impl Process {
             .processes()
             .group(self.or_self(pid))
             .map_err(|_| Errno::ESRCH)?;
-        Ok(group.into())
+        Ok(self.shown(group).into())
+    }
+
+    fn own_group(&self, host: &mut impl Host) -> Result<u32, Errno> {
+        let group = host.processes().group(self.config.pid);
+        group.map_err(|_| Errno::ESRCH)
     }
 
     /// 0 names the program itself.
     fn or_self(&self, pid: u64) -> u32 {
         match int(pid) {
             0 => self.config.pid,
-            pid => pid,
+            pid => self.meant(pid),
         }
     }
 
@@ -754,7 +787,7 @@ impl Process {
         let group = match int(group) {
             0 => pid,
             group if i32::try_from(group).is_err() => return Err(Errno::EINVAL),
-            group => group,
+            group => self.meant(group),
         };
         match host.processes().set_group(pid, group) {
             Ok(()) => Ok(0),
@@ -766,13 +799,19 @@ impl Process {
     pub(crate) fn getsid(&mut self, host: &mut impl Host, pid: u64) -> Reply {
         let pid = Target::Process(self.or_self(pid));
         let session = host.processes().session(pid).map_err(|_| Errno::ESRCH)?;
-        Ok(session.number.into())
+        Ok(self.shown(session.number).into())
     }
 
     pub(crate) fn setsid(&mut self, host: &mut impl Host) -> Reply {
         let pid = self.config.pid;
         host.processes().new_session().map_err(|_| Errno::EPERM)?;
-        Ok(pid.into())
+        Ok(self.shown(pid).into())
+    }
+
+    /// After [`Outcome::Fork`]: whether the child is the first of a new namespace for numbers, for
+    /// [`Processes::borrow`](crate::Processes::borrow) and what a host has like it for copies.
+    pub fn child_is_first(&self) -> bool {
+        self.fork.new.numbers
     }
 
     /// The program's memory, for a host that has to copy it.
@@ -783,10 +822,11 @@ impl Process {
 
 /// Why there is no child.
 fn cannot_fork(e: HostError) -> Errno {
-    if e == HostError::NoMemory {
-        Errno::ENOMEM
-    } else {
-        Errno::EAGAIN
+    match e {
+        HostError::NoMemory => Errno::ENOMEM,
+        // Too many namespaces in each other.
+        HostError::NoSpace => Errno::ENOSPC,
+        _ => Errno::EAGAIN,
     }
 }
 

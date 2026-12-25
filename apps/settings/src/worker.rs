@@ -16,6 +16,7 @@ const THEMES_STACK: u64 = 0x2310_1000;
 const LOGS_STACK: u64 = 0x2312_1000;
 const TIME_STACK: u64 = 0x2314_1000;
 const LOCALE_STACK: u64 = 0x2316_1000;
+const DISPLAY_STACK: u64 = 0x2318_1000;
 const STACK_BYTES: u64 = 32 * 1024;
 /// Another program's request may be running first.
 const WAIT_NS: u64 = 2 * LIMIT_NS;
@@ -59,6 +60,13 @@ pub fn themes(importer: Handle) -> Option<Calls<Job, Answer>> {
     unsafe { start(importer, THEMES_STACK, settings_themes_entry, ask_importer) }
 }
 
+/// For the page Display: the same worker, on a thread of its own, since each page has one question
+/// at a time. The worker takes them in turn.
+pub fn display(importer: Handle) -> Option<Calls<Job, Answer>> {
+    // SAFETY: as above.
+    unsafe { start(importer, DISPLAY_STACK, settings_themes_entry, ask_importer) }
+}
+
 type LogCalls = Calls<logs::Request, Option<logs::Answer>>;
 
 /// For the page Logs.
@@ -67,8 +75,7 @@ pub fn logs(worker: Handle) -> Option<LogCalls> {
     unsafe { start(worker, LOGS_STACK, settings_logs_entry, ask_log_worker) }
 }
 
-/// For the page about the time: the same worker, on a thread of its own, since each page has one
-/// question at a time. The worker takes them in turn.
+/// For the page about the time, on a thread of its own likewise.
 pub fn time(worker: Handle) -> Option<LogCalls> {
     // SAFETY: as above.
     unsafe { start(worker, TIME_STACK, settings_logs_entry, ask_log_worker) }
@@ -144,6 +151,7 @@ fn ask_importer(to: Endpoint, job: Job) -> Answer {
             let trial = importer.try_look(look, deadline);
             Answer::Try(look, trial.unwrap_or(Trial::Failed))
         }
+        Job::Scale(scale) => Answer::Scale(importer.try_scale(scale, deadline).unwrap_or(false)),
         // The app's own reference to the picked file ends here too.
         Job::Import(file) => {
             let outcome = file
@@ -165,7 +173,7 @@ unsafe extern "C" {
 }
 
 extern "C" fn themes_main(shared: u64) -> ! {
-    // SAFETY: `themes` started this thread with a `Shared` of these types.
+    // SAFETY: `themes` or `display` started this thread with a `Shared` of these types.
     serve(unsafe { &*(shared as *const Shared<Job, Answer>) })
 }
 

@@ -52,10 +52,24 @@ pub trait Service {
     }
 }
 
-pub struct Disk<S> {
+/// A node's number has the place that it is in above these bits, and below bit 62, which marks what is not on a disk
+/// (`toren_linux::shared`). So the numbers of the first place are the service's own.
+const PLACE_BITS: u32 = 56;
+
+/// A folder of the file service, somewhere in what the program sees as one.
+struct Place<S> {
     service: S,
-    message: [u8; PAYLOAD],
+    /// The service's number for it.
     root: Node,
+    /// What it is called in the first place, which itself is `/`.
+    name: Vec<u8>,
+    /// The program changes nothing there. The service sees to that; here it gets the right answers.
+    to_read: bool,
+}
+
+pub struct Disk<S> {
+    places: Vec<Place<S>>,
+    message: [u8; PAYLOAD],
     /// How often each node is held here. The service only knows that it is.
     held: BTreeMap<Node, u32>,
     opens: OpenFiles,
@@ -106,6 +120,22 @@ impl<'a> Fields<'a> {
     }
 }
 
+/// The place that `node` is in, and the service's number for it.
+fn split(node: Node) -> (usize, Node) {
+    (
+        (node >> PLACE_BITS) as usize,
+        node & ((1 << PLACE_BITS) - 1),
+    )
+}
+
+/// The other way.
+fn join(place: usize, node: Node) -> Result<Node, HostError> {
+    if split(node).0 != 0 {
+        return Err(HostError::Io);
+    }
+    Ok((place as u64) << PLACE_BITS | node)
+}
+
 fn metadata(reply: &[u8]) -> Result<(Node, Metadata), HostError> {
     if reply.len() != META_SIZE {
         return Err(HostError::Io);
@@ -139,23 +169,107 @@ fn metadata(reply: &[u8]) -> Result<(Node, Metadata), HostError> {
 impl<S: Service> Disk<S> {
     /// `root` came with the capability.
     pub fn new(service: S, root: Node) -> Disk<S> {
-        Disk {
+        let first = Place {
             service,
-            message: [0; PAYLOAD],
             root,
+            name: Vec::new(),
+            to_read: false,
+        };
+        Disk {
+            places: Vec::from([first]),
+            message: [0; PAYLOAD],
             held: BTreeMap::new(),
             opens: OpenFiles::default(),
         }
     }
 
-    /// Go on with another capability for the same folder.
-    pub fn set_service(&mut self, service: S) {
-        self.service = service;
+    /// Show the folder `root` of another capability as `name` in `/`, instead of what may be there.
+    pub fn add_place(&mut self, name: &[u8], service: S, root: Node, to_read: bool) {
+        self.places.push(Place {
+            service,
+            root,
+            name: name.into(),
+            to_read,
+        });
+    }
+
+    /// Go on with other capabilities for the same places.
+    #[allow(dead_code)] // as below
+    pub fn set_services(&mut self, services: impl IntoIterator<Item = S>) {
+        for (place, service) in self.places.iter_mut().zip(services) {
+            place.service = service;
+        }
+    }
+
+    #[allow(dead_code)] // as below
+    pub fn has_one_place(&self) -> bool {
+        self.places.len() == 1
     }
 
     #[allow(dead_code)] // tfs-server's tests, which share this file, know their service
     pub fn service(&self) -> &S {
-        &self.service
+        &self.places[0].service
+    }
+
+    /// Who has `node`, and its number there.
+    #[allow(dead_code)] // as above
+    pub fn service_of(&self, node: Node) -> Result<(&S, Node), HostError> {
+        let (place, node) = split(node);
+        let place = self.places.get(place).ok_or(HostError::NotFound)?;
+        Ok((&place.service, node))
+    }
+
+    /// The place that has this name in `folder`.
+    fn place_at(&self, folder: Node, name: &[u8]) -> Option<usize> {
+        if folder != self.places[0].root {
+            return None;
+        }
+        let named = |place: &Place<S>| !place.name.is_empty() && place.name == name;
+        self.places.iter().position(named)
+    }
+
+    /// Whether the program may change anything where `node` is.
+    fn may_change(&self, node: Node) -> Result<(), HostError> {
+        match self.places.get(split(node).0) {
+            Some(place) if place.to_read => Err(HostError::ReadOnly),
+            Some(_) => Ok(()),
+            None => Err(HostError::NotFound),
+        }
+    }
+
+    /// The service's number for `other`, which has to be in the same place as `node`.
+    fn beside(&self, node: Node, other: Node) -> Result<Node, HostError> {
+        let ((place, _), (other_place, other)) = (split(node), split(other));
+        match place == other_place {
+            true => Ok(other),
+            false if place.max(other_place) < self.places.len() => Err(HostError::OtherPlace),
+            false => Err(HostError::NotFound),
+        }
+    }
+
+    /// Whether `folder` can have something new called `name`.
+    fn may_create(&self, folder: Node, name: &[u8]) -> Result<(), HostError> {
+        if self.place_at(folder, name).is_some() {
+            return Err(HostError::Exists);
+        }
+        self.may_change(folder)
+    }
+
+    /// Whether `name` can go from `folder`.
+    fn may_remove(&self, folder: Node, name: &[u8]) -> Result<(), HostError> {
+        if self.place_at(folder, name).is_some() {
+            return Err(HostError::Busy);
+        }
+        self.may_change(folder)
+    }
+
+    /// What the service says about a node, as the program sees it.
+    fn seen(&self, place: usize, reply: (Node, Metadata)) -> Result<(Node, Metadata), HostError> {
+        let (node, mut metadata) = reply;
+        if self.places[place].to_read && metadata.kind != Kind::Link {
+            metadata.permissions &= !0o222;
+        }
+        Ok((join(place, node)?, metadata))
     }
 
     /// From now on `door` leads to `file`, which is held here, for no more than this. For neither: not any more.
@@ -167,26 +281,44 @@ impl<S: Service> Disk<S> {
         write: bool,
     ) -> Result<(), HostError> {
         let rights = if read { RIGHT_READ } else { 0 } | if write { RIGHT_WRITE } else { 0 };
-        let parts: [&[u8]; 3] = [&door.to_le_bytes(), &file.to_le_bytes(), &[rights]];
-        self.change(TREE_DOOR_FILE, &parts)
+        // A door belongs to one capability.
+        if split(file).0 != 0 {
+            return Err(HostError::NotSupported);
+        }
+        let parts: [&[u8]; 2] = [&file.to_le_bytes(), &[rights]];
+        self.send(0, TREE_DOOR_FILE, &door.to_le_bytes(), &parts)
+            .map(drop)
     }
 
     /// Whoever is behind it has no files from now on.
     pub fn close_door(&mut self, door: u64) -> Result<(), HostError> {
-        self.change(TREE_CLOSE_DOOR, &[&door.to_le_bytes()])
+        self.send(0, TREE_CLOSE_DOOR, &door.to_le_bytes(), &[])
+            .map(drop)
     }
 
-    /// Send the parts in one request, and get the reply's payload.
-    fn call(&mut self, op: u32, parts: &[&[u8]]) -> Result<&[u8], HostError> {
+    /// Send a request about `node`, which goes first, to who has it, and get the reply's payload.
+    fn call(&mut self, node: Node, op: u32, parts: &[&[u8]]) -> Result<&[u8], HostError> {
+        let (place, node) = split(node);
+        self.send(place, op, &node.to_le_bytes(), parts)
+    }
+
+    fn send(
+        &mut self,
+        place: usize,
+        op: u32,
+        first: &[u8],
+        parts: &[&[u8]],
+    ) -> Result<&[u8], HostError> {
+        let place = self.places.get_mut(place).ok_or(HostError::NotFound)?;
         let mut len = 0;
-        for part in parts {
+        for part in [&[first], parts].into_iter().flatten() {
             let end = len + part.len();
             // Only names and targets can be too long.
             let room = self.message.get_mut(len..end).ok_or(HostError::BadName)?;
             room.copy_from_slice(part);
             len = end;
         }
-        let (answer, len) = self.service.call(op, &mut self.message, len)?;
+        let (answer, len) = place.service.call(op, &mut self.message, len)?;
         let reply = self.message.get(..len).ok_or(HostError::Io)?;
         if answer == op {
             return Ok(reply);
@@ -197,8 +329,14 @@ impl<S: Service> Disk<S> {
         }
     }
 
-    fn change(&mut self, op: u32, parts: &[&[u8]]) -> Result<(), HostError> {
-        self.call(op, parts).map(drop)
+    fn change(&mut self, node: Node, op: u32, parts: &[&[u8]]) -> Result<(), HostError> {
+        self.call(node, op, parts).map(drop)
+    }
+
+    fn read_shared(&mut self, file: Node, offset: u64, buf: &mut [u8]) -> Option<usize> {
+        let (place, file) = split(file);
+        let service = &mut self.places.get_mut(place)?.service;
+        service.read_shared(file, offset, buf)
     }
 
     /// Write at `offset`, or with [`APPEND`] at the end. Returns how much, and where that ends.
@@ -208,12 +346,12 @@ impl<S: Service> Disk<S> {
         offset: u64,
         data: &[u8],
     ) -> Result<(usize, u64), HostError> {
+        self.may_change(file)?;
         let mut done = 0;
         let mut end = offset;
         for piece in data.chunks(PIECE) {
             let at = if offset == APPEND { APPEND } else { end };
-            let parts: [&[u8]; 3] = [&file.to_le_bytes(), &at.to_le_bytes(), piece];
-            let reply = self.call(TREE_WRITE, &parts);
+            let reply = self.call(file, TREE_WRITE, &[&at.to_le_bytes(), piece]);
             end = match reply.and_then(|r| Fields(r).u64()) {
                 Ok(end) => end,
                 // The program tries again with the rest, and gets the error then.
@@ -240,24 +378,29 @@ impl<S: Service> HasOpenFiles for Disk<S> {
 
 impl<S: Service> Files for Disk<S> {
     fn root(&mut self) -> Node {
-        self.root
+        self.places[0].root
     }
 
     fn lookup(&mut self, folder: Node, name: &[u8]) -> Result<(Node, Metadata), HostError> {
-        let reply = self.call(TREE_LOOKUP, &[&folder.to_le_bytes(), name])?;
-        metadata(reply)
+        if let Some(place) = self.place_at(folder, name) {
+            let node = join(place, self.places[place].root)?;
+            return Ok((node, self.metadata(node)?));
+        }
+        let found = metadata(self.call(folder, TREE_LOOKUP, &[name])?)?;
+        self.seen(split(folder).0, found)
     }
 
     fn metadata(&mut self, node: Node) -> Result<Metadata, HostError> {
-        let reply = self.call(TREE_STAT, &[&node.to_le_bytes()])?;
-        Ok(metadata(reply)?.1)
+        let found = metadata(self.call(node, TREE_STAT, &[])?)?;
+        Ok(self.seen(split(node).0, found)?.1)
     }
 
     fn list(&mut self, folder: Node) -> Result<Vec<Entry>, HostError> {
+        let place = split(folder).0;
         let mut entries = Vec::new();
         loop {
             let start = u32::try_from(entries.len()).map_err(|_| HostError::NoMemory)?;
-            let reply = self.call(TREE_LIST, &[&folder.to_le_bytes(), &start.to_le_bytes()])?;
+            let reply = self.call(folder, TREE_LIST, &[&start.to_le_bytes()])?;
             let mut fields = Fields(reply);
             let total = u32::from_le_bytes(fields.take()?);
             let before = entries.len();
@@ -265,15 +408,26 @@ impl<S: Service> Files for Disk<S> {
                 let node = fields.u64()?;
                 let [kind_byte, len] = fields.take()?;
                 entries.push(Entry {
-                    node,
+                    node: join(place, node)?,
                     kind: kind(kind_byte)?,
                     name: fields.bytes(len.into())?.into(),
                 });
             }
             if entries.len() >= total as usize || entries.len() == before {
-                return Ok(entries);
+                break;
             }
         }
+        if folder == self.root() {
+            entries.retain(|entry| self.place_at(folder, &entry.name).is_none());
+            for (at, place) in self.places.iter().enumerate().skip(1) {
+                entries.push(Entry {
+                    node: join(at, place.root)?,
+                    kind: Kind::Folder,
+                    name: place.name.clone(),
+                });
+            }
+        }
+        Ok(entries)
     }
 
     fn read_file(&mut self, file: Node, offset: u64, buf: &mut [u8]) -> Result<usize, HostError> {
@@ -285,7 +439,7 @@ impl<S: Service> Files for Disk<S> {
             let rest = &mut buf[done..];
             if rest.len() >= SHARED_FROM {
                 let len = rest.len().min(SHARED_BYTES);
-                if let Some(n) = self.service.read_shared(file, at, &mut rest[..len]) {
+                if let Some(n) = self.read_shared(file, at, &mut rest[..len]) {
                     done += n;
                     if n < len {
                         break;
@@ -296,8 +450,8 @@ impl<S: Service> Files for Disk<S> {
             let len = rest.len().min(PAYLOAD);
             let piece = &mut rest[..len];
             let len = len as u32;
-            let parts: [&[u8]; 3] = [&file.to_le_bytes(), &at.to_le_bytes(), &len.to_le_bytes()];
-            let reply = match self.call(TREE_READ, &parts) {
+            let parts: [&[u8]; 2] = [&at.to_le_bytes(), &len.to_le_bytes()];
+            let reply = match self.call(file, TREE_READ, &parts) {
                 Ok(reply) => reply,
                 Err(_) if done > 0 => break,
                 Err(e) => return Err(e),
@@ -320,11 +474,12 @@ impl<S: Service> Files for Disk<S> {
     }
 
     fn set_size(&mut self, file: Node, size: u64) -> Result<(), HostError> {
-        self.change(TREE_SIZE, &[&file.to_le_bytes(), &size.to_le_bytes()])
+        self.may_change(file)?;
+        self.change(file, TREE_SIZE, &[&size.to_le_bytes()])
     }
 
     fn read_link(&mut self, link: Node) -> Result<Vec<u8>, HostError> {
-        Ok(self.call(TREE_READ_LINK, &[&link.to_le_bytes()])?.into())
+        Ok(self.call(link, TREE_READ_LINK, &[])?.into())
     }
 
     fn create(
@@ -340,38 +495,44 @@ impl<S: Service> Files for Disk<S> {
             Kind::Socket => KIND_SOCKET,
             Kind::Link => return Err(HostError::NotSupported),
         };
-        let folder = folder.to_le_bytes();
+        self.may_create(folder, name)?;
         let permissions = permissions.to_le_bytes();
-        let reply = self.call(TREE_CREATE, &[&folder, &[kind], &permissions, name])?;
-        Ok(metadata(reply)?.0)
+        let reply = self.call(folder, TREE_CREATE, &[&[kind], &permissions, name])?;
+        join(split(folder).0, metadata(reply)?.0)
     }
 
     fn create_link(&mut self, folder: Node, name: &[u8], target: &[u8]) -> Result<(), HostError> {
-        let parts: [&[u8]; 4] = [&folder.to_le_bytes(), &counted(name)?, name, target];
-        self.change(TREE_CREATE_LINK, &parts)
+        self.may_create(folder, name)?;
+        self.change(folder, TREE_CREATE_LINK, &[&counted(name)?, name, target])
     }
 
     fn add_name(&mut self, file: Node, folder: Node, name: &[u8]) -> Result<(), HostError> {
-        let parts: [&[u8]; 3] = [&file.to_le_bytes(), &folder.to_le_bytes(), name];
-        self.change(TREE_ADD_NAME, &parts)
+        self.may_create(folder, name)?;
+        let to = self.beside(file, folder)?;
+        self.change(file, TREE_ADD_NAME, &[&to.to_le_bytes(), name])
     }
 
     fn remove(&mut self, folder: Node, name: &[u8]) -> Result<(), HostError> {
-        self.change(TREE_REMOVE, &[&folder.to_le_bytes(), name])
+        self.may_remove(folder, name)?;
+        self.change(folder, TREE_REMOVE, &[name])
     }
 
     fn rename(&mut self, folder: Node, name: &[u8], to: Node, new: &[u8]) -> Result<(), HostError> {
-        let (from, to) = (folder.to_le_bytes(), to.to_le_bytes());
-        self.change(TREE_RENAME, &[&from, &to, &counted(name)?, name, new])
+        let there = self.beside(folder, to)?;
+        self.may_remove(folder, name)?;
+        self.may_remove(to, new)?;
+        let parts: [&[u8]; 4] = [&there.to_le_bytes(), &counted(name)?, name, new];
+        self.change(folder, TREE_RENAME, &parts)
     }
 
     fn set_permissions(&mut self, node: Node, permissions: u16) -> Result<(), HostError> {
-        let parts: [&[u8]; 2] = [&node.to_le_bytes(), &permissions.to_le_bytes()];
-        self.change(TREE_PERMISSIONS, &parts)
+        self.may_change(node)?;
+        self.change(node, TREE_PERMISSIONS, &[&permissions.to_le_bytes()])
     }
 
     fn set_modified(&mut self, node: Node, time: u64) -> Result<(), HostError> {
-        self.change(TREE_MODIFIED, &[&node.to_le_bytes(), &time.to_le_bytes()])
+        self.may_change(node)?;
+        self.change(node, TREE_MODIFIED, &[&time.to_le_bytes()])
     }
 
     /// If the service cannot hold it, or it is gone, the program finds out when it uses the node.
@@ -379,7 +540,7 @@ impl<S: Service> Files for Disk<S> {
         let count = self.held.entry(node).or_default();
         *count += 1;
         if *count == 1 {
-            let _ = self.change(TREE_HOLD, &[&node.to_le_bytes()]);
+            let _ = self.change(node, TREE_HOLD, &[]);
         }
     }
 
@@ -388,7 +549,7 @@ impl<S: Service> Files for Disk<S> {
         *count -= 1;
         if *count == 0 {
             self.held.remove(&node);
-            let _ = self.change(TREE_RELEASE, &[&node.to_le_bytes()]);
+            let _ = self.change(node, TREE_RELEASE, &[]);
         }
     }
 
@@ -455,7 +616,8 @@ impl<S: Service> Files for Disk<S> {
     }
 
     fn sync(&mut self) -> Result<(), HostError> {
-        self.change(TREE_SYNC, &[])
+        // The places are all of one disk.
+        self.send(0, TREE_SYNC, &[], &[]).map(drop)
     }
 
     fn space(&mut self) -> (u64, u64) {
@@ -463,7 +625,7 @@ impl<S: Service> Files for Disk<S> {
             let mut fields = Fields(reply);
             Ok((fields.u64()?, fields.u64()?))
         };
-        self.call(TREE_SPACE, &[])
+        self.send(0, TREE_SPACE, &[], &[])
             .and_then(both)
             .unwrap_or_default()
     }

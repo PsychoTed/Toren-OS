@@ -35,5 +35,6 @@ toren-i18n = { path = "../../gui/i18n" }
 libtoren = { path = "../libtoren" }
 toren-settings = { path = "../toren-settings" }
 toren-gui-proto = { path = "../../gui/proto" }
+toren-keymap = { path = "../../gui/keymap" }
 [target.'cfg(target_os = "none")'.dependencies]
 noto-sans-mono-bitmap = { version = "=0.4.0", default-features = false, features = ["regular", "size_16", "size_20", "size_24", "size_32", "unicode-basic-latin", "unicode-latin-1-supplement"] }

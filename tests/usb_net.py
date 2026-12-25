@@ -36,6 +36,16 @@ another program: exit status: 0, GET /other HTTP/1.0
 nobody there: Err(ConnectionRefused)
 listen: Err(PermissionDenied)
 toren:/>"""
+# user/toren-flatpak/tests/app/hello.rs. The numbers are errors of Linux: EACCES, EXDEV and ENOENT.
+APP = """Hello, world
+Platform 1
+user:x:1000:1000:user:/home:/bin/sh
+nobody:x:65534:65534:nobody:{} times started: {:02}
+a new file of the app: 13
+a file of the app to write: 13
+moved out of the data: 18
+the files of the user: 02
+toren:/>"""
 SERVE_PORT = 8080
 
 # Before it the kernel may say what the guest did (kernel/src/virtual_guest/vm.rs).
@@ -139,8 +149,16 @@ def main():
             wait_for(rf"\n{re.escape(app)}  \(org.example.Platform/x86_64/1\)\ntoren:/>".encode(), start, 30)
             start = command(f"apps install {app}")
             wait_for(rb": the newest version is already installed\ntoren:/>", start, 30)
+            for times in 1, 2:
+                start = command(f"apps run {app}")
+                end = wait_for(rb"\ntoren:/>", start, 60)
+                output = text()[start:end].decode(errors="replace").split("\n", 1)[1]
+                if output.rstrip() != APP.format("x" * times, times):
+                    raise ValueError(f"the app wrote\n{output}")
             start = command(f"apps remove {app}")
             wait_for(rb": removed\ntoren:/>", start, 30)
+            start = command(f"apps run {app}")
+            wait_for(rb": not installed\ntoren:/>", start, 30)
             start = command("ls /apps/runtimes")
             wait_for(rb"\ntoren:/>", start, 30)
             if b"example" in text()[start:].split(b"\n", 1)[1]:

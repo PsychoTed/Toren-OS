@@ -63,6 +63,12 @@ pub fn over(top: u32, bottom: u32) -> u32 {
     high << 8 | low
 }
 
+/// Pixels for each of a program's units on a screen with this scale. Programs know only whole numbers, so theirs is
+/// the next one up, and what they draw is made smaller.
+pub fn whole_scale(percent: u32) -> i32 {
+    percent.div_ceil(100).max(1) as i32
+}
+
 /// The program's units in so many pixels of a window, at least 1.
 pub fn window_units(pixels: u32, percent: u32) -> u32 {
     let units = u64::from(pixels) * 100 / u64::from(percent.max(1));
@@ -119,6 +125,7 @@ mod tests {
             picture: 2,
             percent: 150,
         };
+        assert_eq!([100, 125, 200, 201].map(whole_scale), [1, 2, 2, 3]);
         assert_eq!(window_units(300, 150), 200);
         assert_eq!(window_units(1, 400), 1);
         assert_eq!(window_place(3, 200), 384);

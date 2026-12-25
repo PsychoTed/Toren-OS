@@ -773,7 +773,7 @@ impl Process {
                         return Err(Errno::EINVAL);
                     }
                     // A program can only tell the truth about itself.
-                    if !numbers.eq([self.config.pid, user, user]) {
+                    if !numbers.eq([self.shown(self.config.pid), user, user]) {
                         return Err(Errno::EPERM);
                     }
                 }
@@ -983,7 +983,7 @@ impl Process {
             net::SO_PEERCRED => {
                 let user = self.config.user;
                 let who = match &socket.connection {
-                    Some(connection) => [connection.peer.program, user, user],
+                    Some(connection) => [self.shown(connection.peer.program), user, user],
                     None => [0, u32::MAX, u32::MAX],
                 };
                 who.map(u32::to_le_bytes).concat()

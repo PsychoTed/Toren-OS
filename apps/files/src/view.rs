@@ -2,15 +2,15 @@
 //! The window: the bar with the path, the commands, the places beside the
 //! folder, and the line that answers the user.
 
-use crate::files::{Access, Ask, FOLDER, Files, Msg, PLACES, SYSTEM, Shown};
+use crate::files::{APPS, Access, Ask, FOLDER, Files, Msg, PLACES, SYSTEM, Shown};
 use crate::format::{self, Column, leaf, parent};
 use crate::icons::{Icon, icon};
 use crate::ids;
 use alloc::vec;
 use alloc::vec::Vec;
 use toren_gui::app::{
-    Align, Element, EntryKind, Length, MsgId, Role, SCROLL_BAR, SemanticRole, Text, button, column,
-    label, list, region, row,
+    Align, Element, EntryKind, Length, MsgId, Role, SCROLL_BAR, SemanticRole, SystemLock, Text,
+    button, column, label, list, region, row,
 };
 
 const SIDEBAR: u32 = 176;
@@ -132,10 +132,37 @@ fn commands(files: &Files) -> Element<'_, Msg> {
             ),
         ]);
     }
+    if files.looking() {
+        return match files.lock {
+            SystemLock::Locked => {
+                command_row(&[(ids::SYSTEM_UNLOCK, files.may_unlock(), Msg::Unlock)])
+            }
+            SystemLock::Waits(_) => command_row(&[(ids::CANCEL, true, Msg::Lock)]),
+            SystemLock::Unlocked(_) => command_row(&[
+                (ids::REPLACE, files.may_replace(), Msg::Replace),
+                (
+                    ids::RESTORE_ORIGINAL,
+                    files.may_restore_original(),
+                    Msg::RestoreOriginal,
+                ),
+                (ids::LOCK_NOW, true, Msg::Lock),
+            ]),
+        };
+    }
+    if files.closed() {
+        return command_row(&[match files.lock {
+            SystemLock::Waits(_) => (ids::CANCEL, true, Msg::Lock),
+            _ => (ids::APPS_UNLOCK, files.may_unlock(), Msg::Unlock),
+        }]);
+    }
     let ready = files.ready();
     let chosen = files.chosen().is_some();
+    let first = match files.private() {
+        true => (ids::LOCK_NOW, true, Msg::Lock),
+        false => (ids::NEW_FOLDER, ready, Msg::NewFolder),
+    };
     command_row(&[
-        (ids::NEW_FOLDER, ready, Msg::NewFolder),
+        first,
         (ids::RENAME, ready && chosen, Msg::Rename),
         (ids::CUT, ready && chosen, Msg::Cut),
         (ids::COPY, files.may_copy() && chosen, Msg::Copy),
@@ -184,7 +211,7 @@ fn message<'a>(text: MsgId, help: Option<MsgId>) -> Element<'a, Msg> {
     if let Some(help) = help {
         items.push(label(Text::id(help)).color(Role::TextDim));
     }
-    if text != ids::OPENING && text != ids::NETWORK_LATER {
+    if ![ids::OPENING, ids::NETWORK_LATER, ids::APPS_CLOSED].contains(&text) {
         items.push(button(Text::id(ids::TRY_AGAIN)).on_press(Msg::Retry));
     }
     items.push(label(Text::data("")).fill()); // i18n: data (space below)
@@ -195,6 +222,9 @@ fn message<'a>(text: MsgId, help: Option<MsgId>) -> Element<'a, Msg> {
 fn folder(files: &Files) -> Element<'_, Msg> {
     if files.shown == Shown::Network {
         return message(ids::NETWORK_LATER, Some(ids::NETWORK_LATER_HELP));
+    }
+    if files.closed() {
+        return message(ids::APPS_CLOSED, Some(ids::APPS_CLOSED_HELP));
     }
     let trash = files.shown == Shown::Trash;
     let (order, descending) = files.order();
@@ -259,7 +289,12 @@ fn folder(files: &Files) -> Element<'_, Msg> {
             (&thrown.entry, was_in)
         } else {
             let entry = &files.entries[index];
-            (entry, format::kind(entry))
+            let kind = match files.changed(&entry.name) {
+                Some(true) => Text::id(ids::KIND_OWN),
+                Some(false) => Text::id(ids::KIND_OWN_ASIDE),
+                None => format::kind(entry),
+            };
+            (entry, kind)
         };
         let folder = entry.kind == EntryKind::Folder;
         let cell = |text: Text, width: u32, align: Align| {
@@ -391,9 +426,27 @@ fn answer(files: &Files) -> Element<'_, Msg> {
                 files.entries.len()
             };
             let text = match count {
+                _ if files.closed() => match files.lock {
+                    SystemLock::Waits(_) => Text::id(ids::SYSTEM_WAITS),
+                    _ => Text::data(""), // i18n: data (the window says it)
+                },
+                0 if files.private() && files.folder == APPS => Text::id(ids::APPS_EMPTY),
                 0 if trash => Text::id(ids::TRASH_IS_EMPTY),
                 0 if files.looking() => Text::id(ids::SYSTEM_EMPTY),
                 0 => Text::id(ids::EMPTY),
+                _ if files.private() => {
+                    let left = match files.lock {
+                        SystemLock::Unlocked(seconds) => seconds,
+                        _ => 0,
+                    };
+                    Text::id(ids::APPS_OPEN).with("n", i64::from(left.div_ceil(60)))
+                }
+                _ if files.looking() && files.lock != SystemLock::Locked => match files.lock {
+                    SystemLock::Unlocked(seconds) => {
+                        Text::id(ids::SYSTEM_OPEN).with("n", i64::from(seconds.div_ceil(60)))
+                    }
+                    _ => Text::id(ids::SYSTEM_WAITS),
+                },
                 count if files.looking() => Text::id(ids::SYSTEM_ITEMS).with("n", count as i64),
                 count => Text::id(ids::ITEMS).with("n", count as i64),
             };

@@ -82,7 +82,7 @@ impl Process {
             signal,
             code,
             detail: Detail::Sender {
-                pid: self.config.pid,
+                pid: self.shown(self.config.pid),
                 user: self.config.user,
             },
         }
@@ -90,7 +90,10 @@ impl Process {
 
     /// Take what others sent, and look at the timer.
     pub(crate) fn collect(&mut self, host: &mut impl Host) {
-        while let Some(info) = host.processes().next_signal() {
+        while let Some(mut info) = host.processes().next_signal() {
+            if let Detail::Sender { pid, .. } = &mut info.detail {
+                *pid = self.shown(*pid);
+            }
             let about_stop = info.signal == raw::SIGCHLD
                 && [raw::CLD_STOPPED, raw::CLD_CONTINUED].contains(&(info.code as u32));
             if about_stop

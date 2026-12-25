@@ -48,6 +48,17 @@ try-missing = { $name } is no longer saved.
 try-unusable = { $name } is damaged and cannot be used.
 try-failed = { $name } could not be shown. Try again.
 
+# The page about the screen. It is also the button that opens it, with room for 11 letters.
+display = Display
+# Above a button for each size, such as 125 %.
+scale-hint = The size of texts, buttons and windows:
+# A button: the size is chosen from the screen.
+scale-automatic = Automatic
+scale-automatic-hint = Automatic chooses the size from how many pixels your screen has and how large it is.
+# The question is in a panel at the top of the screen.
+scale-trial = Your choice shows at once. Answer at the top of the screen to keep it, or the old size is back after 15 seconds.
+scale-failed = The size could not be changed. Try again.
+
 # The page about the logs. It is also the button that opens it.
 logs = Logs
 logs-hint = The logs tell what the system and its programs did. They help to find out what went wrong.
@@ -72,8 +83,9 @@ logs-usb-off = USB is turned off in this start of Toren. Nothing was saved.
 logs-not-saved = The logs could not be saved. Try again.
 logs-no-answer = The log service does not answer. Try again.
 
-# The page about the time. It is also the button that opens it.
+# The page about the time, and the button that opens it, with room for 11 letters.
 time = Date and time
+time-page = Time
 # $text is what the user has typed, and | marks where the next letter comes.
 city-search = Type to search for a city or country: { $text }|
 # The list's name, for screen readers.

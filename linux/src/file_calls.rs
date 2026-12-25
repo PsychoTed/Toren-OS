@@ -221,7 +221,10 @@ impl Process {
             Object::File(node) => {
                 let metadata = host.files().metadata(*node)?;
                 self.allowed(&metadata, wanted)?;
-                if flags & raw::O_TRUNC != 0 && mode != raw::O_RDONLY {
+                if mode != raw::O_RDONLY {
+                    self.check_writing(*node)?;
+                }
+                if flags & raw::O_TRUNC != 0 && mode != raw::O_RDONLY && !is_system(*node) {
                     host.files().set_size(*node, 0)?;
                     self.tell(host, fd, raw::IN_MODIFY);
                 }
@@ -312,7 +315,10 @@ impl Process {
             if metadata.kind == Kind::Socket {
                 return Err(Errno::ENXIO);
             }
-            if has(raw::O_TRUNC) && writes {
+            if writes {
+                self.check_writing(node)?;
+            }
+            if has(raw::O_TRUNC) && writes && !is_system(node) {
                 host.files().set_size(node, 0)?;
                 changed(host, node, &found, raw::IN_MODIFY);
             }
@@ -506,6 +512,15 @@ impl Process {
                 ..
             } => Ok(host.write_console(*stream, data)?),
             Object::Device(_) => Ok(data.len()),
+            Object::File(node) if is_system(*node) => match at {
+                At::Next(open) => {
+                    let position = host.files().open_state(open).position;
+                    let n = self.write_system(*node, position, data)?;
+                    set_position(host, open, position.saturating_add(n as u64));
+                    Ok(n)
+                }
+                At::Offset(_) => Err(Errno::ESPIPE),
+            },
             Object::File(node) if flags & raw::O_APPEND != 0 => {
                 let (written, end) = host.files().append(*node, data)?;
                 if let At::Next(open) = at {
@@ -1835,6 +1850,9 @@ impl Process {
             return Err(Errno::EINVAL);
         }
         self.allowed(&metadata, raw::W_OK)?;
+        if is_system(node) {
+            return Ok(0);
+        }
         host.files().set_size(node, size)?;
         changed(host, node, &found, raw::IN_MODIFY);
         Ok(0)
@@ -1846,6 +1864,7 @@ impl Process {
         }
         let open = self.files.get(fd)?;
         match open.object {
+            Object::File(node) if open.writable() && is_system(node) => {}
             Object::File(node) if open.writable() => host.files().set_size(node, size)?,
             _ => return Err(Errno::EINVAL),
         }
@@ -1874,6 +1893,7 @@ impl Process {
             return Err(Errno::EBADF);
         }
         let node = match open.object {
+            Object::File(node) if is_system(node) => return Err(Errno::EOPNOTSUPP),
             Object::File(node) => node,
             Object::Pipe(..) => return Err(Errno::ESPIPE),
             _ => return Err(Errno::ENODEV),

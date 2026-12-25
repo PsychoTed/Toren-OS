@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! "Keep this look?" (ADR-0043): the question over the desktop while a theme
-//! is on trial. A trusted surface: the compositor draws it in system colours
+//! or a scale is on trial. A trusted surface: the compositor draws it in system colours
 //! above every window. The settings service holds the timer, so no answer,
-//! or a crash here, brings the saved look back.
+//! or a crash here, brings back what was saved.
 #![forbid(unsafe_code)]
 
 use crate::{dialog_guard::DELAY_NS, placement::Point, rect::Rect};
+use toren_settings::{Running, Tried};
 
 const WIDTH: u32 = 416;
 const HEIGHT: u32 = 72;
@@ -23,11 +24,10 @@ const BUTTONS: [(Answer, &str); 2] = [
     (Answer::Keep, "trusted-trial-keep"),
     (Answer::GoBack, "trusted-trial-back"),
 ];
-pub const QUESTION: &str = "trusted-trial-question";
 
 pub struct Panel {
     pub rect: Rect,
-    until: u64,
+    trial: Running,
     shown: u64,
     /// Whole seconds left, as drawn.
     pub seconds: u64,
@@ -36,30 +36,38 @@ pub struct Panel {
 }
 
 impl Panel {
-    pub fn new(until: u64, now: u64, screen_width: u32, top: u32) -> Self {
+    pub fn new(trial: Running, now: u64, screen_width: u32, top: u32) -> Self {
         let width = WIDTH.min(screen_width);
         Self {
             rect: Rect((screen_width - width) / 2, top, width, HEIGHT),
-            until,
+            trial,
             shown: now,
-            seconds: until.saturating_sub(now).div_ceil(SECOND),
+            seconds: trial.until.saturating_sub(now).div_ceil(SECOND),
             pressed: None,
         }
     }
 
-    pub fn until(&self) -> u64 {
-        self.until
+    pub fn trial(&self) -> Running {
+        self.trial
+    }
+
+    /// The message ID of the question.
+    pub fn question(&self) -> &'static str {
+        match self.trial.tried {
+            Tried::Look => "trusted-trial-question",
+            Tried::Scale => "trusted-trial-scale",
+        }
     }
 
     /// Follow the clock. Returns true if the number changed.
     pub fn tick(&mut self, now: u64) -> bool {
-        let seconds = self.until.saturating_sub(now).div_ceil(SECOND);
+        let seconds = self.trial.until.saturating_sub(now).div_ceil(SECOND);
         core::mem::replace(&mut self.seconds, seconds) != seconds
     }
 
     /// When the number changes next, or the trial ends.
     pub fn next(&self) -> u64 {
-        self.until - self.seconds.saturating_sub(1) * SECOND
+        self.trial.until - self.seconds.saturating_sub(1) * SECOND
     }
 
     pub fn buttons(&self) -> impl Iterator<Item = (Rect, Answer, &'static str)> + use<> {
@@ -109,8 +117,13 @@ mod tests {
 
     const NOW: u64 = 100 * SECOND;
 
+    fn trial(until: u64) -> Running {
+        let tried = Tried::Look;
+        Running { until, tried }
+    }
+
     fn panel() -> Panel {
-        Panel::new(NOW + 15 * SECOND, NOW, 640, 32)
+        Panel::new(trial(NOW + 15 * SECOND), NOW, 640, 32)
     }
 
     fn centre(answer: Answer) -> Point {
@@ -128,7 +141,7 @@ mod tests {
             now = panel.next();
             assert!(panel.tick(now));
         }
-        assert_eq!((panel.seconds, now), (0, panel.until()));
+        assert_eq!((panel.seconds, now), (0, panel.trial().until));
     }
 
     #[test]
@@ -164,7 +177,16 @@ mod tests {
             }
             assert!(rect.intersect(panel().rect) == Some(rect));
         }
-        for text in crate::i18n::all(QUESTION) {
+        let questions = [Tried::Look, Tried::Scale].map(|tried| {
+            let trial = Running {
+                tried,
+                ..trial(NOW)
+            };
+            Panel::new(trial, NOW, 640, 32).question()
+        });
+        assert_ne!(questions[0], questions[1]);
+        for text in questions.into_iter().flat_map(crate::i18n::all) {
+            assert!(!questions.contains(&text));
             // With the longest number, " 15 s".
             assert!(
                 (text.chars().count() as u32 + 5) * 8 <= WIDTH - 24,
@@ -172,7 +194,7 @@ mod tests {
             );
         }
         for width in [1, 200, 416, 7680] {
-            let panel = Panel::new(NOW + SECOND, NOW, width, 0);
+            let panel = Panel::new(trial(NOW + SECOND), NOW, width, 0);
             assert!(panel.rect.0 + panel.rect.2 <= width);
         }
     }

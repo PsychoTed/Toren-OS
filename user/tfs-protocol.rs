@@ -67,6 +67,9 @@ pub const GRANT_OBJECT: u32 = 13;
 /// Refused for a folder with a protected directory in it, so also for `/`.
 /// `ERR_GRANTS_FULL` when the server serves too many trees, and `ERR_BUSY` for `/apps` while another client has it.
 pub const TREE: u32 = 14;
+/// As `TREE`, but the client changes nothing: tree ops that would get `ERR_DENIED`. For programs and what they share
+/// (ADR-0065).
+pub const TREE_TO_READ: u32 = 70;
 /// Ops 15-18: snapshots of the user's own changes to the system (ADR-0064 section 4), never of the
 /// user's files. Only unbadged on `tfs-powerbox`.
 ///
@@ -162,6 +165,25 @@ pub const SYSTEM_CHANGE: u32 = 37;
 pub const SYSTEM_RESTORE: u32 = 38;
 /// Empty. Reply: for each changed file `u8` ([`CHANGE_USED`] or [`CHANGE_SET_ASIDE`]), `u8 name_len`, name.
 pub const SYSTEM_CHANGES: u32 = 39;
+
+/// Ops 70-73: the user unlocks the system for changes (ADR-0064 section 3). The file manager can only
+/// ask; the password comes through another endpoint, from the view behind Ctrl+Alt+Del.
+///
+/// Object op as `SYSTEM_CHANGE`. `u8`: 1 to ask, 0 only to look. The question stands for
+/// [`SYSTEM_ASK_SECONDS`], and a new one replaces it. Reply: `u8` (`SYSTEM_*` state), `u32` seconds that it lasts.
+pub const SYSTEM_ASK: u32 = 70;
+/// Object op as `SYSTEM_CHANGE`. Empty. Locks the system again, and takes back a question. Reply: empty.
+pub const SYSTEM_LOCK: u32 = 71;
+/// Only on the `tfs-unlock` endpoint. Empty. Reply: `u8`, 1 if an unlock is asked for; `u8`, 1 if it needs a
+/// password; `u8`, 1 while the system is unlocked for anyone.
+pub const SYSTEM_ASKED: u32 = 72;
+/// Only on the `tfs-unlock` endpoint: the password, or nothing where none is needed. Unlocks the system
+/// for the one that asked, for [`SYSTEM_UNLOCK_SECONDS`], after a snapshot of the changes. Reply: empty.
+/// `ERR_NOT_FOUND` if nobody asks, `ERR_WRONG_SECRET`, `ERR_UNLOCK_COST`, `ERR_TRY_LATER`.
+pub const SYSTEM_UNLOCK: u32 = 73;
+/// Path op on the `tfs` endpoint, for the desktop's start. Path of a file in `/system/assets`. Reply: `u64`, the
+/// size of the user's file that is shown there, or 0: the original is.
+pub const SYSTEM_OWN: u32 = 74;
 
 /// Tree ops, through a capability from `TREE`: files as Linux programs use them. They name objects
 /// by number (`node`), which only works for those that the client found from the folder down, and
@@ -281,7 +303,14 @@ pub const COPY_STEP: u64 = 1024 * 1024;
 pub const CHANGE_USED: u8 = 1;
 pub const CHANGE_SET_ASIDE: u8 = 2;
 /// The largest file `SYSTEM_CHANGE` takes: what the desktop takes as a wallpaper.
-pub const MAX_SYSTEM_FILE: u64 = 4 << 20;
+pub const MAX_SYSTEM_FILE: u64 = 16 << 20;
+
+/// `SYSTEM_ASK` states.
+pub const SYSTEM_LOCKED: u8 = 0;
+pub const SYSTEM_WAITS: u8 = 1;
+pub const SYSTEM_UNLOCKED: u8 = 2;
+pub const SYSTEM_ASK_SECONDS: u64 = 120;
+pub const SYSTEM_UNLOCK_SECONDS: u64 = 600;
 
 /// Snapshots that `CHANGES_SAVE` keeps.
 pub const MAX_CHANGES_KEPT: usize = 10;
@@ -345,6 +374,8 @@ pub const ERR_LOST: u32 = 24;
 pub const ERR_NOT_ENCRYPTED: u32 = 25;
 /// `SYSTEM_CHANGE` and `SYSTEM_RESTORE`: the user has not unlocked the system.
 pub const ERR_SYSTEM_LOCKED: u32 = 26;
+/// `SYSTEM_UNLOCK`: too many wrong passwords; wait before the next.
+pub const ERR_TRY_LATER: u32 = 27;
 
 #[allow(dead_code)] // the server does not print errors
 pub fn error_text(code: u32) -> &'static str {
@@ -376,6 +407,7 @@ pub fn error_text(code: u32) -> &'static str {
         ERR_LOST => "earlier changes could not be saved",
         ERR_NOT_ENCRYPTED => "the disk is not encrypted",
         ERR_SYSTEM_LOCKED => "the system is locked for changes",
+        ERR_TRY_LATER => "too many wrong passwords, wait a while",
         _ => "internal error",
     }
 }

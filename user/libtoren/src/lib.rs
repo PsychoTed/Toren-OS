@@ -674,6 +674,7 @@ pub fn sys_info(handle: Handle, kind: u64, buf: &mut [u8], arg: u64) -> Result<u
 /// One capability passed to a spawned child (ADR-0030): its name in the
 /// child's startup block, the caller's handle, and the subset of rights and
 /// flags the child's copy gets.
+#[derive(Clone, Copy)]
 pub struct SpawnGrant<'a> {
     pub name: &'a str,
     pub handle: Handle,

@@ -395,7 +395,11 @@ virtual disk goes past the IOMMU, which the kernel must notice. `TEST_IOMMU=1 ma
 and that the device stays in quarantine.
 `attack-iommu-intel` lets a device copy to and from a page of the kernel. The page must be unchanged, the attempt reported, and after
 the device is detached it must not reach its old buffer either. `attack-no-iommu` and `attack-iommu-intel-off` (`iommu=off`) run
-the same attack and must find the page overwritten, or the first would prove nothing. The tables are untrusted
+the same attack and must find the page overwritten, or the first would prove nothing.
+The device also sends interrupts: with the IOMMU only its own arrives, not one from an entry that nobody has, that belongs to another
+device, or that was taken back. `attack-iommu-intel-dma` and `tfs-disk-iommu-intel-dma` have an IOMMU that cannot check
+interrupts: memory must be protected all the same, and `hwinfo` must say what is missing. QEMU lets interrupts of the old format
+through also when it is told not to (seen in 8.2), so only the model in `intel.rs` tests that they are refused. The tables are untrusted
 input: `tools/kernel-host-tests` runs their parser on damaged ones.
 
 ## Crash logs

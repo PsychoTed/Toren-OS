@@ -1,8 +1,7 @@
 ### GUI: display scale (`display.scale`)
 
 - New setting `display.scale` = `auto` (default) or 100, 125, 150, 175, 200 percent, set with
-  `settings set display.scale 125`. Read when the desktop starts: a change applies the next time
-  the desktop starts (a live change is a follow-up).
+  `settings set display.scale 125`. A change applies at once (see "Change the size of everything").
 - `auto` picks the scale from the panel's pixel density when its EDID reports a size (a 10.6-inch
   1080p tablet such as the Surface Pro 2 gets 125 %), and from the resolution otherwise or for
   screens wider than 100 cm (a 4K television gets 200 %).

@@ -8,7 +8,7 @@ use crate::protocol::{
     ENTRY_HEADER, ERR_EXISTS, ERR_INTERNAL, ERR_INVALID_NAME, ERR_INVALID_RENAME,
     ERR_IS_A_DIRECTORY, ERR_IS_A_LINK, ERR_MALFORMED, ERR_NO_SPACE, ERR_NOT_A_DIRECTORY,
     ERR_NOT_EMPTY, ERR_NOT_ENCRYPTED, ERR_NOT_FOUND, FAILURE, KIND_DIR, KIND_FILE, KIND_LINK, LIST,
-    MAPPED_BYTES, MKDIR, READ, REMOVE, RENAME, WRITE,
+    MAPPED_BYTES, MKDIR, READ, REMOVE, RENAME, SYSTEM_OWN, WRITE,
 };
 use alloc::boxed::Box;
 use alloc::vec;
@@ -24,6 +24,8 @@ use tfs::tree::TreeError;
 mod changes;
 #[path = "doors.rs"]
 pub mod doors;
+#[path = "gate.rs"]
+pub mod gate;
 #[path = "mapped.rs"]
 pub mod mapped;
 #[path = "objects.rs"]
@@ -108,8 +110,12 @@ pub struct Service<D: BlockDevice = MemDevice> {
     changed: Vec<Option<changes::Changed>>,
     /// Show those files. Off in a start without the user's changes.
     use_changes: bool,
-    /// The grant that the user unlocked the system for (ADR-0064 section 3).
-    unlocked: Option<u64>,
+    /// Who may change the system ([`gate`]).
+    gate: gate::Gate,
+    /// The request being answered may go into the apps' private data (`objects.rs`).
+    apps_open: bool,
+    /// Nanoseconds of a clock that only goes forward.
+    clock: fn() -> u64,
 }
 
 /// The secrets of a new encrypted pool (docs/CRYPTO.md, "Key slots"). The recovery key is
@@ -463,7 +469,10 @@ impl<D: BlockDevice> Service<D> {
             random: || None,
             changed: Vec::new(),
             use_changes: true,
-            unlocked: None,
+            gate: gate::Gate::default(),
+            apps_open: false,
+            // Nothing is ever unlocked by a clock that has reached the end.
+            clock: || u64::MAX,
         };
         for (path, data) in SEED {
             service.write(path, 0, data).map_err(|_| FsError::Aborted)?;
@@ -520,7 +529,10 @@ impl<D: BlockDevice> Service<D> {
             random: || None,
             changed: Vec::new(),
             use_changes: true,
-            unlocked: None,
+            gate: gate::Gate::default(),
+            apps_open: false,
+            // Nothing is ever unlocked by a clock that has reached the end.
+            clock: || u64::MAX,
         };
         service.clean_up();
         Ok(service)
@@ -531,6 +543,12 @@ impl<D: BlockDevice> Service<D> {
     #[allow(dead_code)] // the installer shows none
     pub fn use_changes(&mut self, use_changes: bool) {
         self.use_changes = use_changes;
+    }
+
+    /// A clock that only goes forward, in nanoseconds. Without one nothing can be unlocked.
+    #[allow(dead_code)] // the installer unlocks nothing
+    pub fn set_clock(&mut self, clock: fn() -> u64) {
+        self.clock = clock;
     }
 
     /// Where the service gets random bytes from.
@@ -561,6 +579,12 @@ impl<D: BlockDevice> Service<D> {
         }
         if let Some(fs) = &mut self.fs {
             fs.set_time(now_ns);
+        }
+        if op == SYSTEM_OWN {
+            return match self.own_size(access, payload, out) {
+                Ok(len) => (op, len),
+                Err(code) => failure(out, code),
+            };
         }
         let result = Request::parse(op, payload)
             .and_then(|request| {

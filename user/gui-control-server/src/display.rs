@@ -379,11 +379,38 @@ impl Display {
         };
         let pixel = self.encode_rgb(rgb);
         for row in y..y + h {
+            if self.bytes_per_pixel == 4 && self.staging.get() {
+                let start = libtoren::window(COMPOSITE) as usize
+                    + row as usize * self.staging_pitch.get()
+                    + x as usize * 4;
+                // SAFETY: The clipped row lies in the private staging
+                // buffer, whose rows are whole pixels from a page boundary,
+                // and nothing else refers to it during the fill.
+                let span = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        core::ptr::without_provenance_mut::<u32>(start),
+                        w as usize,
+                    )
+                };
+                span.fill(u32::from_ne_bytes(pixel));
+                continue;
+            }
             for column in x..x + w {
                 self.write_pixel(column, row, &pixel);
             }
         }
         self.flush_if_unclipped();
+    }
+
+    /// Fill what a frame of `width` by `height` physical pixels, drawn at
+    /// the corner of `rect`, leaves uncovered: at a fractional scale the
+    /// last row or column of the rectangle. The frame draws the rest, so
+    /// filling below it as well would only cost time.
+    pub fn fill_beyond(&self, rect: Rect, width: u32, height: u32, rgb: [u8; 3]) {
+        let Rect(x, y, w, h) = self.physical(rect);
+        let (width, height) = (width.min(w), height.min(h));
+        self.fill_physical(Rect(x + width, y, w - width, h), rgb);
+        self.fill_physical(Rect(x, y + height, width, h - height), rgb);
     }
 
     /// Blend only over the already composed lower layers, never scanout.
@@ -493,13 +520,16 @@ impl Display {
             let address = libtoren::window(COMPOSITE) as usize
                 + y as usize * self.staging_pitch.get()
                 + offset;
+            // A store of a known size: a copy of `bytes_per_pixel` bytes is a
+            // call to `memcpy`, about 60 times slower for a single pixel.
             // SAFETY: Drawing primitives clip to the validated staging extent.
             unsafe {
-                core::ptr::copy_nonoverlapping(
-                    pixel.as_ptr(),
-                    core::ptr::without_provenance_mut::<u8>(address),
-                    self.bytes_per_pixel,
-                );
+                if self.bytes_per_pixel == 4 {
+                    core::ptr::without_provenance_mut::<[u8; 4]>(address).write(*pixel);
+                } else {
+                    let [a, b, c, _] = *pixel;
+                    core::ptr::without_provenance_mut::<[u8; 3]>(address).write([a, b, c]);
+                }
             }
             return;
         }
@@ -584,6 +614,50 @@ impl Display {
             return Err(Error::InvalidArgument);
         }
         self.write_rows_with_stride(x as usize, y as usize, row, frame);
+        Ok(())
+    }
+
+    #[cfg(target_os = "none")]
+    /// Draw a frame of `width` x `height` pixels stretched over a logical rectangle: a window whose
+    /// app has not drawn for the scale in use yet.
+    pub fn present_stretched(
+        &self,
+        Rect(x, y, columns, rows): Rect,
+        (width, height): (u32, u32),
+        frame: &[u8],
+    ) -> Result<(), Error> {
+        let row = width as usize * 4;
+        if row == 0 || height == 0 || frame.len() != row * height as usize {
+            return Err(Error::InvalidArgument);
+        }
+        let area = Rect(
+            scale::physical(x),
+            scale::physical(y),
+            scale::buffer(columns),
+            scale::buffer(rows),
+        );
+        let Some(Rect(left, top, columns, rows)) = self
+            .clipped(area)
+            .and_then(|rect| rect.intersect(Rect(0, 0, self.output.width, self.output.height)))
+        else {
+            return Ok(());
+        };
+        // The frame's pixel under one of the screen's.
+        let source = |at: u32, start: u32, long: u32, pixels: u32| {
+            (u64::from(at - start) * u64::from(pixels) / u64::from(long)) as usize
+        };
+        let mut part = [0; 64 * 4];
+        for y in top..top + rows {
+            let line = &frame[source(y, area.1, area.3, height) * row..][..row];
+            for x in (left..left + columns).step_by(64) {
+                let count = (left + columns - x).min(64);
+                let part = &mut part[..count as usize * 4];
+                for (x, pixel) in (x..).zip(part.as_chunks_mut::<4>().0) {
+                    pixel.copy_from_slice(&line[source(x, area.0, area.2, width) * 4..][..4]);
+                }
+                self.write_rows_with_stride(x as usize, y as usize, part.len(), part);
+            }
+        }
         Ok(())
     }
 

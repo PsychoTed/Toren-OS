@@ -46,9 +46,21 @@ menu-power-confirm = Bekräfta
 # Secure attention view (Ctrl+Alt+Del): the letter in brackets is the key.
 trusted-reset-appearance = Återställ utseende (T)
 trusted-back = Till skrivbordet (Esc)
+# Files asks for an unlock (ADR-0064): two lines, the button, and what may go wrong.
+trusted-unlock-ask = Filer vill öppna systemet och appdata
+trusted-unlock-password = Lösenordet tillåter det i 10 minuter.
+trusted-unlock-confirm = Det tillåts i 10 minuter.
+trusted-unlock-yes = Tillåt (Enter)
+trusted-unlock-checking = Kontrollerar lösenordet...
+trusted-unlock-caps = Caps Lock är på
+trusted-unlock-wrong = Fel lösenord
+trusted-unlock-wait = För många fel lösenord. Vänta innan du försöker igen.
+trusted-unlock-gone = Filer frågar inte längre. Börja om från Filer.
+trusted-unlock-failed = Det gick inte. Inget är upplåst.
 
 # Theme preview (ADR-0043): the question, with the seconds left after it.
 trusted-trial-question = Behålla utseendet?
+trusted-trial-scale = Behålla storleken?
 trusted-trial-keep = Behåll (Super+K)
 trusted-trial-back = Gå tillbaka
 

@@ -135,6 +135,7 @@ mod layout;
 mod list;
 mod paint;
 mod scene;
+mod stretch;
 mod text;
 mod theme;
 mod timer;
@@ -145,7 +146,7 @@ pub use canvas::{
 };
 pub use files::{
     EntryKind, FileAccess, FileError, FileFilter, Home, HomeAccess, HomeEntry, OpenFile, PickError,
-    PickedFile, SaveFile, TrashEntry, WantedPick, visible,
+    PickedFile, SaveFile, SystemLock, TrashEntry, WantedPick, visible,
 };
 pub use layout::{Rect, WidgetKey};
 pub use list::{List, SCROLL_BAR, list};

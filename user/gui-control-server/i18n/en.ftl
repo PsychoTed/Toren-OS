@@ -47,9 +47,21 @@ menu-power-confirm = Confirm
 # Secure attention view (Ctrl+Alt+Del): the letter in brackets is the key.
 trusted-reset-appearance = Reset appearance (T)
 trusted-back = Back to desktop (Esc)
+# Files asks for an unlock (ADR-0064): two lines, the button, and what may go wrong.
+trusted-unlock-ask = Files asks to open the system and app data
+trusted-unlock-password = Your password allows it for 10 minutes.
+trusted-unlock-confirm = This allows it for 10 minutes.
+trusted-unlock-yes = Allow (Enter)
+trusted-unlock-checking = Checking the password...
+trusted-unlock-caps = Caps Lock is on
+trusted-unlock-wrong = Wrong password
+trusted-unlock-wait = Too many wrong passwords. Wait before you try again.
+trusted-unlock-gone = Files no longer asks. Start again from Files.
+trusted-unlock-failed = That did not work. Nothing is unlocked.
 
 # Theme preview (ADR-0043): the question, with the seconds left after it.
 trusted-trial-question = Keep this look?
+trusted-trial-scale = Keep this size?
 trusted-trial-keep = Keep (Super+K)
 trusted-trial-back = Go back
 
