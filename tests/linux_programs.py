@@ -127,6 +127,22 @@ STARTED = [
 ]
 
 
+def told_of_memory(log, type_line):
+    """Whether programs see the memory that the machine has. They size their caches by it (DOS-287)."""
+    outputs = []
+    for line in ["mem", "linux /linux/usr/bin/busybox cat /proc/meminfo"]:
+        start = len(text(log))
+        type_line(line)
+        outputs.append(wait_for(log, start, 30).decode(errors="replace"))
+    # The first two lines are what there is and what is free.
+    total, free = map(int, re.findall(r"(\d+) MiB", outputs[0])[:2])
+    told = {name: int(kib) // 1024 for name, kib in re.findall(r"(\w+): +(\d+) kB", outputs[1])}
+    # The reserve is not for programs, and what is free changes a little all the time.
+    right = told.get("MemTotal") == total and total // 4 < told.get("MemAvailable", 0) <= free
+    print(f"memory: {total} MiB, {free} free; programs are told {told}", "" if right else ": wrong")
+    return right
+
+
 def in_shell(log, type_line, disk):
     """Run `disk`/script, which uses the programs in `disk`/bin, on Linux and on Toren. Returns whether they agreed."""
     for line, expected in STARTED:
@@ -136,6 +152,8 @@ def in_shell(log, type_line, disk):
         if output != line.encode() + b"\n" + expected:
             print(f"{line}: differs\n{output.decode(errors='replace')}")
             return False
+    if not told_of_memory(log, type_line):
+        return False
     folder = Path(tempfile.mkdtemp())
     shutil.copytree(disk, folder, dirs_exist_ok=True)
     folder.chmod(0o777)

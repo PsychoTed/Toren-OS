@@ -20,6 +20,12 @@ pub const CHUNK: u64 = 128 * 1024;
 const PART: u64 = 64 * 1024;
 /// Shorter mappings are loaded at once: a few faults would take longer than that.
 const LOAD_AT_ONCE: u64 = 4 * PART;
+/// Programs ask for more than this at once without using most of it: V8 makes 512 MiB for code ready in every process.
+/// So pages without contents in a longer mapping are made when the program touches them, as on Linux, and there can be
+/// too little memory then. Shorter ones are there when the call returns.
+const LARGE: u64 = 32 << 20;
+/// How much is made then.
+const LARGE_PART: u64 = 2 << 20;
 
 pub type Range = core::ops::Range<u64>;
 
@@ -79,7 +85,41 @@ struct Area {
     /// The file whose pages these are, for all programs that map it.
     file: Option<SharedFile>,
     /// The host has no pages here yet, and what they will hold.
-    unloaded: Option<Unloaded>,
+    unloaded: Option<Contents>,
+}
+
+/// What pages hold when the program first touches them.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Contents {
+    Zeros,
+    File(Unloaded),
+}
+
+impl Contents {
+    fn skip(self, by: u64) -> Contents {
+        match self {
+            Contents::Zeros => Contents::Zeros,
+            Contents::File(file) => Contents::File(file.skip(by)),
+        }
+    }
+
+    fn file(self) -> Option<Unloaded> {
+        match self {
+            Contents::Zeros => None,
+            Contents::File(file) => Some(file),
+        }
+    }
+
+    /// As [`Unloaded::read`].
+    fn read(self, host: &mut impl Host, by: u64, buf: &mut [u8]) -> Result<usize, HostError> {
+        match self {
+            Contents::Zeros => {
+                buf.fill(0);
+                Ok(buf.len())
+            }
+            Contents::File(file) => file.read(host, by, buf),
+        }
+    }
 }
 
 impl Area {
@@ -94,8 +134,9 @@ impl Area {
 
     /// The file that this holds.
     fn node(&self) -> Option<Node> {
+        let later = self.unloaded.and_then(Contents::file);
         let shared = self.file.map(|file| file.node);
-        shared.or(self.unloaded.map(|part| part.node))
+        shared.or(later.map(|file| file.node))
     }
 }
 
@@ -212,6 +253,8 @@ pub struct AddressSpace {
     clock: u64,
     /// Some mapping was not loaded at once.
     loads_later: bool,
+    /// [`LARGE`], but less in tests.
+    large: u64,
 }
 
 impl AddressSpace {
@@ -224,6 +267,7 @@ impl AddressSpace {
             brk: 0,
             clock: 0,
             loads_later: false,
+            large: LARGE,
         };
         for range in reserved {
             space.reserve(range.clone());
@@ -335,7 +379,7 @@ impl AddressSpace {
         if !self.loads_later {
             return Ok(host.read_memory(addr, buf)?);
         }
-        // What is not loaded comes from the file, and stays there.
+        // What is not loaded stays so.
         let end = addr.saturating_add(buf.len() as u64);
         let mut rest = buf;
         for (start, area) in self.touching(&(addr..end)) {
@@ -347,8 +391,8 @@ impl AddressSpace {
             rest = others;
             match area.unloaded {
                 None => host.read_memory(from, part)?,
-                Some(file) => {
-                    let there = file.read(host, from.saturating_sub(start), part)? as u64;
+                Some(contents) => {
+                    let there = contents.read(host, from.saturating_sub(start), part)? as u64;
                     let last = from.saturating_add(there);
                     // The rest of the last page is zeros.
                     if align_up(last).is_none_or(|last| last < from.saturating_add(len as u64)) {
@@ -385,23 +429,32 @@ impl AddressSpace {
         let area = self.touching(&(addr..addr.saturating_add(1))).next();
         self.loads_later
             && area.is_some_and(|(_, area)| match area.usage {
-                Use::Program(access) => access.now.readable() && area.node().is_none(),
+                Use::Program(access) => {
+                    access.now.readable() && area.unloaded.is_none() && area.file.is_none()
+                }
                 _ => false,
             })
     }
 
-    /// The program touched `at`: load the part of the file around it, if that was all that was missing.
+    /// The program touched `at`: load the part around it, if that was all that was missing.
     pub fn load_part(&mut self, host: &mut impl Host, at: u64) -> Result<(), Missing> {
         let area = self.touching(&(at..at.saturating_add(1))).next();
         let Some((start, area)) = area else {
             return Err(Missing::Nothing);
         };
-        let (Some(file), Use::Program(access)) = (area.unloaded, area.usage) else {
+        let (Some(contents), Use::Program(access)) = (area.unloaded, area.usage) else {
             return Err(Missing::Nothing);
         };
         if !access.now.readable() || self.areas.len().saturating_add(2) > MAX_AREAS {
             return Err(Missing::Nothing);
         }
+        let Contents::File(file) = contents else {
+            let from = at.saturating_sub(at % LARGE_PART);
+            let range = from.max(start)..from.saturating_add(LARGE_PART).min(area.end);
+            return self
+                .fill_in(host, &range, access)
+                .map_err(|_| Missing::Memory);
+        };
         // The same parts of the file for every program, wherever they are mapped.
         let wanted = file.offset.saturating_add(at.saturating_sub(start));
         let first = wanted.saturating_sub(wanted % PART).max(file.offset);
@@ -423,18 +476,49 @@ impl AddressSpace {
                 HostError::NoMemory => Missing::Memory,
                 _ => Missing::Contents,
             })?;
-        for (start, area) in self.cut(&range) {
+        self.is_there(&range);
+        if !self.maps(file.node) {
+            host.files().release(file.node);
+        }
+        Ok(())
+    }
+
+    /// Make the pages of `range`, which are to be zeros.
+    fn fill_in(
+        &mut self,
+        host: &mut impl Host,
+        range: &Range,
+        access: Access,
+    ) -> Result<(), HostError> {
+        let len = range.end.saturating_sub(range.start);
+        host.map(range.start, len, access.now)?;
+        self.is_there(range);
+        Ok(())
+    }
+
+    fn is_there(&mut self, range: &Range) {
+        for (start, area) in self.cut(range) {
             let loaded = Area {
                 unloaded: None,
                 ..area
             };
             self.areas.insert(start, loaded);
         }
-        self.join(&range);
-        if !self.maps(file.node) {
-            host.files().release(file.node);
+        self.join(range);
+    }
+
+    /// Whether `len` bytes without contents are only made when the program touches them. As on Linux there can never
+    /// be more than the machine has.
+    fn is_made_later(&self, host: &mut impl Host, len: u64, access: Access) -> Result<bool, Errno> {
+        let later = len > self.large && host.can_map_filled();
+        if later && access.now != Protection::None {
+            // 0 if the host does not know.
+            let [total, _] = host.memory();
+            if total != 0 && len > total {
+                return Err(Errno::ENOMEM);
+            }
         }
-        Ok(())
+        Ok(later)
     }
 
     pub fn write(&mut self, host: &mut impl Host, addr: u64, data: &[u8]) -> Result<(), Errno> {
@@ -622,6 +706,23 @@ impl AddressSpace {
         self.add(host, range, access.into())
     }
 
+    /// Map pages that are there when this returns, however many, for the library to fill.
+    pub fn map_to_fill(
+        &mut self,
+        host: &mut impl Host,
+        place: Place,
+        len: u64,
+    ) -> Result<u64, Errno> {
+        let start = self.map(host, place, len, Protection::ReadWrite)?;
+        match self.load(host, &(start..start.saturating_add(len))) {
+            Ok(()) => Ok(start),
+            Err(e) => {
+                self.unmap(host, start, len)?;
+                Err(e)
+            }
+        }
+    }
+
     /// Map pages of a file that all programs share. `ENOSYS` if the host cannot do it.
     pub fn map_file(
         &mut self,
@@ -663,7 +764,7 @@ impl AddressSpace {
         }
         self.loads_later = true;
         let mut area = Area::new(range.end, Use::Program(prot.into()));
-        area.unloaded = Some(file);
+        area.unloaded = Some(Contents::File(file));
         self.areas.insert(range.start, area);
         self.join(&range);
         Ok(Some(range.start))
@@ -749,12 +850,16 @@ impl AddressSpace {
 
     /// Map a range that is known to be free.
     fn add(&mut self, host: &mut impl Host, range: Range, access: Access) -> Result<u64, Errno> {
-        host.map(
-            range.start,
-            range.end.saturating_sub(range.start),
-            access.now,
-        )?;
-        let start = range.start;
+        let (start, len) = (range.start, range.end.saturating_sub(range.start));
+        if self.is_made_later(host, len, access)? {
+            self.loads_later = true;
+            let mut area = Area::new(range.end, Use::Program(access));
+            area.unloaded = Some(Contents::Zeros);
+            self.areas.insert(start, area);
+            self.join(&range);
+            return Ok(start);
+        }
+        host.map(start, len, access.now)?;
         self.insert(range, access);
         Ok(start)
     }
@@ -823,8 +928,19 @@ impl AddressSpace {
         }
         for (start, area) in self.cut(&range) {
             let same = matches!(area.usage, Use::Program(old) if old.now == access.now);
-            if !same && area.unloaded.is_none() {
-                host.protect(start, area.end.saturating_sub(start), access.now)?;
+            let len = area.end.saturating_sub(start);
+            let mut area = area;
+            match area.unloaded {
+                None if !same => host.protect(start, len, access.now)?,
+                // A small part of a large mapping, which the program is going to use.
+                Some(Contents::Zeros)
+                    if access.now != Protection::None
+                        && !self.is_made_later(host, len, access)? =>
+                {
+                    host.map(start, len, access.now)?;
+                    area.unloaded = None;
+                }
+                _ => {}
             }
             let usage = Use::Program(access);
             self.areas.insert(start, Area { usage, ..area });
@@ -844,12 +960,11 @@ impl AddressSpace {
         }
         for (start, area) in self.cut(&range) {
             let len = area.end.saturating_sub(start);
-            // What is in a file stays.
-            if let (Use::Program(access), None) = (area.usage, area.node()) {
+            // What is in a file stays, and what is not there yet is zeros.
+            if let (Use::Program(access), None, None) = (area.usage, area.file, area.unloaded) {
                 host.unmap(start, len)?;
                 self.areas.remove(&start);
-                host.map(start, len, access.now)?;
-                self.areas.insert(start, area);
+                self.add(host, start..area.end, access)?;
             }
         }
         self.join(&range);
@@ -904,7 +1019,13 @@ impl AddressSpace {
         if file.is_some() {
             return Err(Errno::ENOMEM);
         }
-        self.load(host, &old)?;
+        // What comes from a file cannot go on as zeros in the same mapping.
+        if self
+            .touching(&old)
+            .any(|(_, area)| area.unloaded.and_then(Contents::file).is_some())
+        {
+            self.load(host, &old)?;
+        }
         let growth = old.end..new_end;
         if new_end <= self.bounds.end && self.is_free(&growth) {
             self.add(host, growth, access)?;
@@ -930,6 +1051,15 @@ impl AddressSpace {
         let mut at = from.start;
         while at < from.end {
             let n = from.end.saturating_sub(at).min(CHUNK);
+            let range = at..at.saturating_add(n);
+            // The new pages are zeros too.
+            if !self
+                .touching(&range)
+                .any(|(_, area)| area.unloaded != Some(Contents::Zeros))
+            {
+                at = at.saturating_add(n);
+                continue;
+            }
             let part = buf.get_mut(..n as usize).ok_or(Errno::EFAULT)?;
             self.read(host, at, part)?;
             let done = at.saturating_sub(from.start);
@@ -1156,6 +1286,63 @@ mod tests {
     }
 
     #[test]
+    fn a_large_mapping_takes_only_the_memory_that_is_used() {
+        let (mut m, mut h) = space();
+        m.large = 0x1_0000;
+        let at = m
+            .map(&mut h, Place::Replace(LOW), 0x6_0000, Protection::None)
+            .unwrap();
+        assert_eq!(m.load_part(&mut h, at), Err(Missing::Nothing));
+        // The whole of it, as V8 does.
+        m.protect(&mut h, at, 0x6_0000, Access::WRITE_AND_EXECUTE)
+            .unwrap();
+        m.protect(&mut h, at, 0x6_0000, Protection::None).unwrap();
+        assert!(h.pages.is_empty());
+
+        // A small part is there at once.
+        m.protect(&mut h, at + 0x1000, 0x1_0000, RW).unwrap();
+        assert_eq!(h.pages.len(), 0x10);
+        // Reading makes nothing, and a touch makes the part.
+        m.protect(&mut h, at + 0x2_0000, 0x2_0000, RW).unwrap();
+        let mut byte = [1];
+        m.read(&mut h, at + 0x2_0000, &mut byte).unwrap();
+        assert_eq!((byte, h.pages.len()), ([0], 0x10));
+        assert!(!m.is_loaded(at + 0x2_0000));
+        assert_eq!(m.load_part(&mut h, at + 0x2_0000), Ok(()));
+        assert_eq!(h.pages.len(), 0x30);
+        m.write(&mut h, at + 0x2_0000, &[7]).unwrap();
+        // Given back, and zeros again.
+        m.discard(&mut h, at + 0x2_0000, 0x2_0000).unwrap();
+        m.read(&mut h, at + 0x2_0000, &mut byte).unwrap();
+        assert_eq!((byte, h.pages.len()), ([0], 0x10));
+        // It grows, and moves, without what was not used.
+        m.map(&mut h, Place::Replace(0x9_0000), 0x3_0000, RW)
+            .unwrap();
+        let grown = m.remap(&mut h, 0x9_0000, 0x3_0000, 0x5_0000, false);
+        assert_eq!((grown, h.pages.len()), (Ok(0x9_0000), 0x10));
+        m.map(&mut h, Place::Replace(0xE_0000), 0x1000, RW).unwrap();
+        m.unmap(&mut h, at, 0x6_0000).unwrap();
+        let moved = m.remap(&mut h, 0x9_0000, 0x5_0000, 0x6_0000, true).unwrap();
+        assert_eq!((moved, h.pages.len()), (0x2_0000, 1));
+        m.unmap(&mut h, 0xE_0000, 0x1000).unwrap();
+        m.unmap(&mut h, moved, 0x6_0000).unwrap();
+        assert!(h.pages.is_empty());
+        // The library writes to all of these without asking again.
+        let full = m.map_to_fill(&mut h, Place::Any(0), 0x3_0000).unwrap();
+        assert_eq!(h.pages.len(), 0x30);
+        m.unmap(&mut h, full, 0x3_0000).unwrap();
+        // More than the machine has.
+        assert_eq!(
+            m.is_made_later(&mut h, 2 << 30, RW.into()),
+            Err(Errno::ENOMEM)
+        );
+        assert_eq!(
+            m.is_made_later(&mut h, 2 << 30, Protection::None.into()),
+            Ok(true)
+        );
+    }
+
+    #[test]
     fn a_part_that_cannot_be_loaded_changes_nothing() {
         let (mut m, mut h) = space();
         let node = file(&mut h, 100);
@@ -1230,6 +1417,7 @@ mod tests {
         #[test]
         fn the_map_always_agrees_with_the_host(ops in proptest::collection::vec(op(), 1..60)) {
             let (mut m, mut h) = space();
+            m.large = 0x4000;
             m.set_brk_start(0x3_0000);
             let node = file(&mut h, 100);
             let later = |m: &AddressSpace, page: u64| m
@@ -1245,7 +1433,7 @@ mod tests {
                     Op::Touch(addr) => {
                         let before = later(&m, addr);
                         if m.load_part(&mut h, addr).is_ok() {
-                            let page = before.unwrap().0.offset / PAGE;
+                            let page = before.unwrap().0.file().map_or(0, |file| file.offset / PAGE);
                             prop_assert_eq!(h.pages[&addr].data[0], page as u8);
                             prop_assert_eq!(later(&m, addr), None);
                         }

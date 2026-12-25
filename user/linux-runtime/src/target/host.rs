@@ -35,8 +35,6 @@ use toren_linux::{
 const MAX_MAP: u64 = 16 << 20;
 /// Longer parts of files that a program only reads are copied, or they would take the room of others.
 const MAX_READ_ONLY: u64 = 1 << 20;
-/// What a process can have (docs/MEMORY.md).
-const MEMORY: u64 = 64 << 20;
 
 /// In the order of [`linux_image::places::GRANTS`], the first ones.
 pub type Folders = [Option<Handle>; MOST];
@@ -837,7 +835,7 @@ impl Host for Toren {
     }
 
     fn memory(&mut self) -> [u64; 2] {
-        [MEMORY, MEMORY.saturating_sub(self.pages.used())]
+        self.input.memory()
     }
 
     fn is_ready(&mut self, source: Source) -> bool {

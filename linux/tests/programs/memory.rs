@@ -121,6 +121,44 @@ fn written_and_run() {
     });
 }
 
+/// Two mappings that together are larger than the machine's memory in Toren's test, and of which little is used.
+fn mostly_unused() {
+    const PAGES: usize = 300 << 8;
+    let data = map(PAGES, READ_WRITE);
+    let code = map(PAGES, 0);
+    show!("all of it to code", MPROTECT, code, PAGES * PAGE, ALL);
+    let middle = PAGES / 2 * PAGE;
+    write(code + middle, &returns(10));
+    println!("code in the middle: {}", run(code + middle));
+    let word = |at: usize| {
+        // SAFETY: mapped above.
+        unsafe { *((data + at) as *const u32) }
+    };
+    write(data + middle, &[1, 2, 3, 4]);
+    println!(
+        "{:#x} {:#x} {:#x}",
+        word(0),
+        word(middle),
+        word(middle + PAGE)
+    );
+    // The system is the first one to write there.
+    let zeroes = File::open("/dev/zero").unwrap();
+    show!(
+        "read",
+        READ,
+        zeroes.as_raw_fd() as usize,
+        data + middle / 2,
+        3 * PAGE
+    );
+    let status = child(|| {
+        write(data + 8 * PAGE, &[5]);
+        word(middle) + word(8 * PAGE)
+    });
+    println!("a child: {status:#x}, here: {:#x}", word(8 * PAGE));
+    show!("madvise", MADVISE, data, PAGES * PAGE, 4);
+    println!("empty: {}", word(middle));
+}
+
 /// The status of a child that ends with this result.
 fn child(run: impl FnOnce() -> u32) -> i32 {
     match call(FORK, [0; 6]) {
@@ -164,6 +202,7 @@ fn gs() {
     println!("after that: {}", first_word());
     // Its faults do not change GS, nor any other register.
     written_and_run();
+    mostly_unused();
     println!("after faults: {}", first_word());
 }
 
@@ -171,7 +210,10 @@ fn links() {
     let me = fs::read_link("/proc/self/exe").unwrap();
     println!("the same: {}", me == std::env::current_exe().unwrap());
     let number = fs::read_link("/proc/self").unwrap();
-    println!("a number: {}", number.as_os_str() == &*process::id().to_string());
+    println!(
+        "a number: {}",
+        number.as_os_str() == &*process::id().to_string()
+    );
     let by_number = format!("/proc/{}/exe", process::id());
     println!("by number: {}", me == fs::read_link(by_number).unwrap());
     for path in ["/proc", &format!("/proc/{}", process::id()), "/proc/exe"] {

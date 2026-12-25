@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! What the user types to a Linux program: one page that the launcher writes and the runtimes of the
-//! programs read, and in which they say what is wanted of the terminal.
+//! programs read, and in which they say what is wanted of the terminal. The launcher also writes there how much
+//! memory the machine has, which the programs cannot ask the kernel for.
 
-use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 /// How many bytes can wait. A power of two, so that the counts can wrap.
 const SIZE: usize = 2048;
@@ -21,6 +22,8 @@ pub struct Input {
     ended: AtomicU32,
     /// [`Mode`], by the runtime.
     mode: AtomicU32,
+    /// Of the machine and what programs can still get, in bytes, by the launcher.
+    memory: [AtomicU64; 2],
     bytes: [AtomicU8; SIZE],
 }
 
@@ -46,12 +49,27 @@ impl Input {
             read: AtomicU32::new(0),
             ended: AtomicU32::new(0),
             mode: AtomicU32::new(0),
+            memory: [const { AtomicU64::new(0) }; 2],
             bytes: [const { AtomicU8::new(0) }; SIZE],
         }
     }
 
     fn byte(&self, count: u32) -> Option<&AtomicU8> {
         self.bytes.get(count as usize % SIZE)
+    }
+
+    /// The launcher's side: the machine's memory and what programs can still get, in bytes. Programs that the user
+    /// started can write here too, so it is only for them to go by.
+    pub fn set_memory(&self, memory: [u64; 2]) {
+        for (to, bytes) in self.memory.iter().zip(memory) {
+            to.store(bytes, Ordering::Relaxed);
+        }
+    }
+
+    /// The runtime's side. What is left is never more than there is.
+    pub fn memory(&self) -> [u64; 2] {
+        let [total, left] = self.memory.each_ref().map(|m| m.load(Ordering::Relaxed));
+        [total, left.min(total)]
     }
 
     /// Whether a read would not wait: there is something, or there never will be.
@@ -233,6 +251,16 @@ mod tests {
         let mut buf = [0; 10];
         assert_eq!(input.read(&mut buf), 3);
         assert_eq!(&buf[..3], b"new");
+    }
+
+    #[test]
+    fn memory() {
+        let input = Input::new();
+        assert_eq!(input.memory(), [0, 0]);
+        input.set_memory([8 << 30, 5 << 30]);
+        assert_eq!(input.memory(), [8 << 30, 5 << 30]);
+        input.set_memory([1 << 30, 2 << 30]);
+        assert_eq!(input.memory(), [1 << 30, 1 << 30]);
     }
 
     #[test]
