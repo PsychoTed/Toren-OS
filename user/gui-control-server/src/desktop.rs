@@ -105,6 +105,8 @@ mod native {
         dock_drawn: Rect,
         dock_press: Option<Option<Entry>>,
         usage_press: bool,
+        /// The user has the system unlocked: the tray says so.
+        unlocked: bool,
         autohide: AutoHide,
         /// Edges whose components are hidden now (issue #491), a bit per
         /// [`Edge`].
@@ -153,6 +155,7 @@ mod native {
                 dock_drawn: Rect(0, 0, 0, 0),
                 dock_press: None,
                 usage_press: false,
+                unlocked: false,
                 autohide: AutoHide::new(Mode::Off),
                 hidden: 0,
             };
@@ -588,6 +591,10 @@ mod native {
                 let ink = self.wallpaper.tray_ink().unwrap_or(ink);
                 for (index, item) in tray::ITEMS.iter().enumerate() {
                     if let Some(icon @ Rect(ix, iy, ..)) = tray::rect(index, x, y) {
+                        if self.unlocked && matches!(item, tray::Item::Security) {
+                            display.shape_icon(ix, iy, &tray::OPEN_LOCK, p.warning);
+                            continue;
+                        }
                         // Tray icons whose status service does not exist yet (ADR-0031 s3).
                         display.shape_icon(ix, iy, item.shape(), ink);
                         // A question mark outside the glyph, never a charge or volume level.
@@ -755,6 +762,17 @@ mod native {
         /// Where the numbers come from; without it they stay placeholders.
         pub fn load_usage(&mut self, source: Option<libtoren::Handle>) {
             self.usage.read_from(source);
+        }
+
+        /// Whether the user has the system unlocked. Returns what to repaint when that changed.
+        pub fn set_unlocked(&mut self, unlocked: bool) -> Option<Rect> {
+            let changed = core::mem::replace(&mut self.unlocked, unlocked) != unlocked;
+            #[cfg(feature = "test-menu-trace")]
+            if changed {
+                let state = if unlocked { "open" } else { "locked" };
+                crate::input::trace_line(format_args!("gui-tray: system {state}\n"));
+            }
+            (changed && self.shown(Id::Tray)).then(|| self.rect(Id::Tray))
         }
 
         /// Read the numbers once a second, on the clock's wake. Returns the

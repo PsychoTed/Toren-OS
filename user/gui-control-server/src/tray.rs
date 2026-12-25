@@ -51,6 +51,26 @@ pub fn unavailable(Rect(x, y, w, h): Rect) -> Rect {
     Rect(x + w + 1, y + h - 5, 5, 7)
 }
 
+/// Drawn in place of the shield while the user has the system unlocked (ADR-0064 section 3).
+pub const OPEN_LOCK: [&[u8; 16]; 16] = [
+    b"................",
+    b"........####....",
+    b".......##..##...",
+    b".......#....#...",
+    b".......#....#...",
+    b".......#........",
+    b".......#........",
+    b"..###########...",
+    b"..###########...",
+    b"..#####.#####...",
+    b"..####...####...",
+    b"..#####.#####...",
+    b"..#####.#####...",
+    b"..###########...",
+    b"..###########...",
+    b"................",
+];
+
 impl Item {
     /// 16x16 shape: `#` is drawn, anything else is the bar behind it.
     pub fn shape(self) -> &'static [&'static [u8; 16]; 16] {
@@ -179,6 +199,7 @@ mod tests {
             for other in &ITEMS[index + 1..] {
                 assert_ne!(shape, other.shape(), "{item:?} and {other:?}");
             }
+            assert_ne!(shape, &OPEN_LOCK);
         }
     }
 }

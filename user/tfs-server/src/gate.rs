@@ -171,6 +171,13 @@ impl<D: BlockDevice> Service<D> {
         Ok(())
     }
 
+    /// Whether the system is open now, for the panel to show.
+    pub fn any_unlocked(&self) -> bool {
+        let now = (self.clock)();
+        let open = self.gate.open;
+        open.is_some_and(|(badge, _)| self.gate.is_open(badge, now) && self.grants.has(badge))
+    }
+
     pub(super) fn unlocked(&self, badge: u64) -> Result<(), Code> {
         match self.gate.is_open(badge, (self.clock)()) {
             true => Ok(()),
@@ -287,12 +294,12 @@ mod tests {
         assert!(!open(&mut s, other));
         assert_eq!(state(&mut s, other), (SYSTEM_LOCKED, 0));
         wait(599);
-        assert!(open(&mut s, badge));
+        assert!(open(&mut s, badge) && s.any_unlocked());
         assert_eq!(state(&mut s, badge), (SYSTEM_UNLOCKED, 1));
         // To ask again while it is open does not make it longer.
         call(&mut s, badge, SYSTEM_ASK, &[1]).unwrap();
         wait(1);
-        assert!(!open(&mut s, badge));
+        assert!(!open(&mut s, badge) && !s.any_unlocked());
         assert_eq!(state(&mut s, badge), (SYSTEM_LOCKED, 0));
     }
 
