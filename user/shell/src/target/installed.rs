@@ -10,8 +10,8 @@ use super::linux::{Arguments, Desktop, Failed, Keyboard, Programs, ask, protocol
 use super::{CHILD, KEYS, Shell};
 use libtoren::wire::MAX_MESSAGE;
 use libtoren::{
-    Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, process_bind,
-    process_status, startup::Startup,
+    Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, mem_map, process_bind,
+    process_status, startup::Startup, thread_create, window,
 };
 use toren_gui_proto::installed::{
     App, ID, MAX_ENCODED, Outcome, Request, encode_app, encode_outcome,
@@ -44,7 +44,53 @@ struct Running {
 
 type Apps = [Option<Running>; MOST];
 
+/// Offset of the worker's stack in the mapping window.
+const STACK_AT: u64 = 0x16_0000_0000;
+/// A start needs more than the 16 KiB of the first stack, which the shell's own state takes a part of.
+const STACK_BYTES: u64 = 64 * 1024;
+
+/// What the worker's thread gets.
+struct Job<'a> {
+    startup: &'a Startup<'a>,
+    requests: Handle,
+}
+
+/// Serve the desktop from a thread with a larger stack. That one ends the process.
 pub fn run(startup: &Startup<'_>, requests: Handle) -> u32 {
+    let Ok(never) = Notification::create() else {
+        return 1;
+    };
+    let job = Job { startup, requests };
+    let stack = window(STACK_AT);
+    // SAFETY: nothing else uses this place in the window, and the page below it is not mapped. `job` stays where it is: this
+    // thread does not leave this function once the other one runs.
+    let started = unsafe {
+        mem_map(stack, STACK_BYTES, 1).and_then(|_| {
+            let entry = installed_apps_worker as *const () as u64;
+            thread_create(entry, stack + STACK_BYTES, &raw const job as u64)
+        })
+    };
+    if started.is_err() {
+        return 1;
+    }
+    loop {
+        let _ = Notification(never.handle()).wait(Deadline::Never);
+    }
+}
+
+libtoren::thread_entry!("installed_apps_worker", worker);
+
+unsafe extern "C" {
+    fn installed_apps_worker();
+}
+
+extern "C" fn worker(job: u64) -> ! {
+    // SAFETY: from `run`, which keeps it there and does not change it.
+    let job = unsafe { &*(job as *const Job<'_>) };
+    libtoren::exit(serve(job.startup, job.requests))
+}
+
+fn serve(startup: &Startup<'_>, requests: Handle) -> u32 {
     let Ok(wake) = Notification::create() else {
         return 1;
     };
