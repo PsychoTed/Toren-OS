@@ -6,4 +6,7 @@
 - Baseline, measured in QEMU with Chromium 159 and read from the library: two Toren machines with different CPU,
   cores and memory already look identical to a web page, but `/proc/cpuinfo` leaks the real host CPU model and
   `/proc/meminfo` the real memory to a program; the core count is fixed at one. The canvas, audio and font set
-  differ from ordinary Linux, so a Toren machine stands out from a non-Toren one.
+  differ from ordinary Linux, so a Toren machine stands out from a non-Toren one. Over a secure origin
+  `deviceMemory` reads the real memory (4 for 4 GB, 2 for 2 GB), the one page value that already tells two
+  Toren machines apart. The reported processor count does not change how the kernel runs threads, only how
+  many a page starts; a proposed count is `min(real, cap)`, not a constant.

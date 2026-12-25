@@ -38,7 +38,7 @@ times each to show any flakiness. Measured values:
 |---|---|---|---|
 | `userAgent` | `…HeadlessChrome/159…` | same | same |
 | `hardwareConcurrency` | 4 | **1** | **1** |
-| `deviceMemory` | 16 | (hidden) | (hidden) |
+| `deviceMemory` (secure origin) | 16 | **4** (with 4 GB) | **2** (with 2 GB) |
 | `languages` | `en-US,en` | same | same |
 | `screen` | 800×600 | 800×600 | 800×600 |
 | colour depth, dpr | 24, 1 | same | same |
@@ -50,9 +50,12 @@ times each to show any flakiness. Measured values:
 
 What this shows:
 
-- **Two Toren machines are identical to a page.** Config A and config B agree on every value, including
-  the canvas and audio hashes, although their CPU, core count and memory all differ. So in this test a
-  page cannot tell two Toren machines apart.
+- **Two Toren machines agree on every value a plain page reads** — same canvas and audio hashes,
+  although their CPU, cores and memory all differ. **The one exception is memory:** `deviceMemory` is
+  not read over a plain-HTTP origin, but served over a secure origin (here with Chromium's
+  `--unsafely-treat-insecure-origin-as-secure` flag) it reads **4 on the 4 GB machine and 2 on the
+  2 GB machine**. So `deviceMemory` leaks the real memory to any HTTPS site, and it is the one
+  page-visible value that already tells two Toren machines apart.
 - **Core count is already fixed, not leaked.** Toren's library reports one processor to every program
   (`cpus: 1`, `user/linux-runtime/src/target/mod.rs:231`), so `hardwareConcurrency` is 1 on both
   machines regardless of the real count. That is uniform, but it is a lie that pretends to be
@@ -69,14 +72,11 @@ Caveats, so the numbers are not over-read:
 1. **QEMU TCG does floating-point in software, the same whatever `-cpu` says.** So the canvas and audio
    hashes being equal across configs A and B does *not* prove they would be equal on two different real
    processors; on hardware they may still differ. This is the main thing the real-site run below must check.
-2. **`deviceMemory` is hidden only because the probe was served over plain HTTP** (`http://10.0.2.2`),
-   which is not a secure context; the ordinary-Linux run saw it over `127.0.0.1`, which is. Over HTTPS
-   on real hardware a page *would* read `deviceMemory`, and it reflects the real memory, so it would
-   differ between machines. It is a real leak, not hidden.
-3. **Screen is the headless default (800×600).** On a real panel it is the real resolution and scale,
-   which differ between machines.
-4. **WebGL is "none" because the browser ran headless with `--disable-gpu`.** With Toren's own compositor
-   it may expose the SwiftShader renderer string; that still needs a run inside the desktop.
+2. **Screen is the headless default (800×600).** On a real panel it is the real resolution and scale,
+   which differ between machines — a known per-machine value, not measured here.
+3. **WebGL is "none" because the browser ran headless with `--disable-gpu`.** With Toren's own compositor
+   it may expose the SwiftShader renderer string; since the renderer is software, it is expected to be
+   the same on every Toren machine, but that still wants a run inside the desktop to confirm.
 
 #### B. What a Linux program reads from `/proc` (from the source)
 
@@ -93,6 +93,26 @@ So the processor model and the memory leak to a program today; a page does not r
 but the memory reaches it through `deviceMemory` over HTTPS, and the processor can reach it indirectly
 through canvas/audio timing and rounding.
 
+#### C. Does telling the page more processors help its speed?
+
+The count reported to the program (`cpus`) does **not** change how Toren runs the program's threads:
+the kernel already spreads a process's threads across every core, and `cpus` only changes what the
+program is *told* (`sched_getaffinity`, `/proc/cpuinfo`, `/proc/stat`), as confirmed by the thread that
+owns the runtime. So with the count at 1, Chromium's threads still run in parallel; it simply makes
+fewer workers. Raising the count makes it start more.
+
+That is not free. Each Linux process has a single lock in the runtime, taken on every system call and
+every page fault. Pure JavaScript and raster work scale with more threads; system-call-heavy work does
+not, and more worker threads can make that lock queue *longer*. The runtime thread measured, in QEMU
+without KVM on four CPUs, that 18.5 s of the browser main thread's first 47 s was spent queueing for
+that lock (held mostly by `fdatasync`, `open`, `stat`, `epoll_wait` and page faults). So raising the
+reported count may speed parallel JavaScript while slowing page start — the two must be weighed apart.
+
+A direct in-QEMU worker benchmark of this was attempted but did not finish reliably: under TCG, Chromium
+start plus the worker load plus that lock contention ran past a practical timeout. The numbers above are
+the runtime owner's measurement. This is the one claim in this ADR not confirmed by a run of my own, and
+it is a timing claim, not a privacy one.
+
 ## Decision (proposed)
 
 1. **One common profile, the same on every Toren machine (the Tor Browser approach), not a random
@@ -103,10 +123,13 @@ through canvas/audio timing and rounding.
 2. **The common values are served by the library, in one place**, so that native Toren programs and
    Linux programs give the same answer and no single call is forgotten. Proposed values, chosen to be
    common *outside* Toren as well, not merely equal on Toren (point 2 of the roadmap):
-   - **Processors:** a fixed small count in `/proc/cpuinfo`, `/proc/stat` and `_SC_NPROCESSORS_*`.
-     Today it is fixed at 1, which is uniform but unusual and takes parallelism away; proposed instead is
-     4, which is common, does not stand out, and lets a page split work. The count must agree with the
-     model name below, or the pair gives itself away.
+   - **Processors:** today fixed at 1, which is uniform but unusual and makes the page start fewer
+     workers. A flat constant is wrong the other way too: 4 on a real two-core machine is a lie that a
+     timing test can expose, and (without KVM) a VM with fewer host cores cannot back it. So the proposal
+     is **`min(real core count, a common cap such as 4)`**, not a constant — it stays common at the top
+     end while never claiming more than the machine has. One gap: the runtime does not know the real core
+     count today, so a small addition (the kernel telling the runtime the count) is needed first. The
+     reported count must also agree with the model name below, or the pair gives itself away.
    - **CPU model and flags:** one common model name and a flag set that a four-core machine of that
      model really has, rather than the host's `cpuid`. The name and flags must agree with each other
      and with the count, or the lie shows.
@@ -171,13 +194,18 @@ through canvas/audio timing and rounding.
 
 ## Before this is decided
 
-- **The QEMU measurement above is done** (section A). Three things it could not settle, which the next
-  runs must:
-  - **Real hardware, two different real processors**, to see whether the canvas and audio hashes move
-    with the CPU (QEMU's software floating-point hid that here).
-  - **A secure origin (HTTPS) and the real panel**, so that `deviceMemory` and `screen` are read as a
-    live site would read them.
-  - **Inside Toren's own compositor**, not headless, so that the WebGL renderer string is measured.
+- **The QEMU measurement (section A) is done, including `deviceMemory` over a secure origin.** Two
+  things it could not settle:
+  - **Screen, scale and the WebGL renderer string** want a run inside Toren's own desktop (a window,
+    not headless). Both are expected to be the real panel size and the software renderer; this only
+    confirms them.
+  - **Canvas and audio on two different real processors.** QEMU does floating-point in software
+    regardless of `-cpu`, so the two configs here could not show whether a real CPU leaks through those
+    hashes. This is the one open privacy question, and it needs hardware. A short test for the owner,
+    no sign-ins, USB only: on each of two machines with different processors, open the local probe page
+    (`drafts/chromium-sandbox/fingerprint-measure/probe.html`, served from `http://127.0.0.1`), and
+    read back its `canvas` and `audio` values. If they differ between the two machines, the CPU leaks
+    through the browser's own drawing and must be addressed; if they match, it does not.
 - **Measure before and after on EFF's [Cover Your Tracks](https://coveryourtracks.eff.org/about) and
   amiunique**, which compare a visit with their own recent visitors, on real hardware (the owner's
   machines), since those sites need the network.
