@@ -9,8 +9,8 @@
 
 use super::host::FileService;
 use super::link::{
-    ACCESS, CHANGED, LAST, LOST, MAP, MAP_REQUEST, MORE, PIECE, REFUSED, REST, SIGNAL, STARTED,
-    WATCHED, map_request, message, number, read,
+    ACCESS, CHANGED, DOOR, LAST, LOST, MAP, MAP_REQUEST, MORE, PIECE, REFUSED, REST, SIGNAL,
+    STARTED, WATCHED, map_request, message, number, read,
 };
 use super::lock::Lock;
 use super::memory::Object;
@@ -27,6 +27,7 @@ use libtoren::{
     clock_get, debug_write, flags, process_bind, process_kill, process_status, rights,
 };
 use linux_image::input::KEYS;
+use toren_linux::Node;
 use toren_linux::shared::Group;
 use toren_wayland::Layout;
 
@@ -49,6 +50,15 @@ struct Place {
     /// The parts of the answer that it has not fetched, and how many bytes it has.
     answer: Vec<u8>,
     fetched: usize,
+    /// Of a confined process, once it asked for it.
+    door: Option<Door>,
+}
+
+/// To single files at the file service (`TREE_DOOR`).
+struct Door {
+    number: u64,
+    /// What it leads to: whether to read, and whether to write.
+    files: BTreeMap<Node, (bool, bool)>,
 }
 
 impl Place {
@@ -61,6 +71,7 @@ impl Place {
             request: Vec::new(),
             answer: Vec::new(),
             fetched: 0,
+            door: None,
         }
     }
 }
@@ -243,6 +254,8 @@ impl Service {
                     *total = len.to_le_bytes();
                     place.fetched = 0;
                     answer.len = total.len() + place.fetch(rest);
+                    // Before it hears that it has a file, or that another one may have it for itself.
+                    self.update_door(process);
                 }
             }
             REST => answer.len = place.fetch(reply),
@@ -292,9 +305,44 @@ impl Service {
                     answer.caps[0] = Some(memory);
                 }
             }
+            DOOR => {
+                if place.door.is_some() || self.group.confined_files(process).is_none() {
+                    return None;
+                }
+                if let Some((number, door)) = self.group.files().service().door() {
+                    let files = BTreeMap::new();
+                    place.door = Some(Door { number, files });
+                    self.update_door(process);
+                    answer.caps[0] = Some(door);
+                }
+            }
             _ => return None,
         }
         Some(answer)
+    }
+
+    /// Let the door of `process` lead to what it may use now, and to nothing else.
+    fn update_door(&mut self, process: u32) {
+        let place = self.places.get_mut(&process);
+        let Some(door) = place.and_then(|place| place.door.as_mut()) else {
+            return;
+        };
+        let now = self.group.confined_files(process).unwrap_or_default();
+        let disk = self.group.files();
+        let gone = |file: &Node, _: &mut (bool, bool)| !now.contains_key(file);
+        for (file, _) in door.files.extract_if(.., gone) {
+            // This fails only when all files are lost.
+            let _ = disk.set_door_file(door.number, file, false, false);
+        }
+        for (file, access @ (read, write)) in now {
+            if door.files.get(&file) == Some(&access) {
+                continue;
+            }
+            // If there is no room, the process can still ask this service for it.
+            if disk.set_door_file(door.number, file, read, write).is_ok() {
+                door.files.insert(file, access);
+            }
+        }
     }
 
     /// The place of `new`, which `process` is starting.
@@ -337,7 +385,10 @@ impl Service {
         gone.retain(|number| *number != 0);
         gone.push(process);
         for process in gone {
-            self.places.remove(&process);
+            let door = self.places.remove(&process).and_then(|place| place.door);
+            if let Some(door) = door {
+                let _ = self.group.files().close_door(door.number);
+            }
             self.group.process_ended(process);
         }
     }

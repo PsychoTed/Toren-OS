@@ -14,15 +14,17 @@
 //! dropped what waited, the clients were told that changes were done which are gone, and new objects may
 //! get the numbers of lost ones. Every tree then ends: all its requests fail with `ERR_LOST`.
 
+use super::doors::Doors;
 use super::mapped::Mapped;
 use super::{Code, Service, code};
 use crate::access::{self, UNLINKED_ROOT};
 use crate::protocol::{
     APPEND, ERR_BUSY, ERR_GRANTS_FULL, ERR_INTERNAL, ERR_LOST, ERR_MALFORMED, ERR_NOT_A_DIRECTORY,
     ERR_NOT_FOUND, FAILURE, KIND_DIR, KIND_FILE, KIND_LINK, KIND_SOCKET, META_SIZE, NO_PERMISSIONS,
-    TREE_ADD_NAME, TREE_CREATE, TREE_CREATE_LINK, TREE_HOLD, TREE_LIST, TREE_LOOKUP, TREE_MODIFIED,
-    TREE_PERMISSIONS, TREE_READ, TREE_READ_LINK, TREE_RELEASE, TREE_REMOVE, TREE_RENAME, TREE_SIZE,
-    TREE_SPACE, TREE_STAT, TREE_SYNC, TREE_WRITE,
+    TREE_ADD_NAME, TREE_CLOSE_DOOR, TREE_CREATE, TREE_CREATE_LINK, TREE_DOOR_FILE, TREE_HOLD,
+    TREE_LIST, TREE_LOOKUP, TREE_MODIFIED, TREE_PERMISSIONS, TREE_READ, TREE_READ_LINK,
+    TREE_RELEASE, TREE_REMOVE, TREE_RENAME, TREE_SIZE, TREE_SPACE, TREE_STAT, TREE_SYNC,
+    TREE_WRITE,
 };
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
@@ -50,19 +52,20 @@ pub(super) const SAVE_AFTER_BYTES: u64 = 1 << 20;
 const REQUEST_BYTES: u64 = 4096;
 
 #[derive(Default)]
-struct Tree {
+pub(super) struct Tree {
     /// The folder.
     root: u64,
     held: BTreeSet<u64>,
     /// Folders that were removed while they were held, as they were.
     gone: BTreeMap<u64, Inode>,
     recent: VecDeque<u64>,
-    lost: bool,
+    pub(super) lost: bool,
+    pub(super) doors: Doors,
 }
 
 #[derive(Default)]
 pub struct Trees {
-    list: BTreeMap<usize, Tree>,
+    pub(super) list: BTreeMap<usize, Tree>,
     /// Files without a name that some client holds.
     unlinked: BTreeSet<u64>,
     /// Files that are sockets, as [`SOCKETS`] says too after each save. For all others they are empty files.
@@ -202,6 +205,14 @@ fn put_meta(out: &mut [u8], node: u64, inode: &Inode, is_socket: bool) -> Result
     put(out, 0, &b)
 }
 
+pub(super) fn kind_of<D: BlockDevice>(
+    service: &mut Service<D>,
+    node: u64,
+) -> Result<ObjKind, Code> {
+    let (fs, vol) = service.fs()?;
+    Ok(fs.stat(vol, node).map_err(code)?.kind)
+}
+
 /// The name of an object in [`UNLINKED_ROOT`].
 fn unlinked_name(obj: u64) -> [u8; 16] {
     let digit = |i: usize| b"0123456789abcdef"[(obj >> (60 - 4 * i)) as usize & 15];
@@ -236,6 +247,12 @@ impl<D: BlockDevice> Service<D> {
         };
         self.trees.list.insert(id, tree);
         Ok(root)
+    }
+
+    /// The tree `id`, unless its changes were lost.
+    pub(super) fn tree(&mut self, id: usize) -> Result<&mut Tree, Code> {
+        let tree = self.trees.list.get_mut(&id).ok_or(ERR_INTERNAL)?;
+        if tree.lost { Err(ERR_LOST) } else { Ok(tree) }
     }
 
     /// The client of tree `id` is gone.
@@ -546,6 +563,16 @@ impl<D: BlockDevice> Service<D> {
                 ];
                 let [all, free] = blocks.map(|n| (n * BLOCK_SIZE as u64).to_le_bytes());
                 return put(out, 0, &all).and_then(|at| put(out, at, &free));
+            }
+            TREE_DOOR_FILE => {
+                let (door, file, [rights]) = (fields.u64()?, fields.u64()?, fields.take()?);
+                fields.end()?;
+                return self.set_door_file(id, door, file, rights).map(|()| 0);
+            }
+            TREE_CLOSE_DOOR => {
+                let door = fields.u64()?;
+                fields.end()?;
+                return self.close_door(id, door).map(|()| 0);
             }
             _ => {}
         }

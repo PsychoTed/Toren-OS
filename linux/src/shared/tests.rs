@@ -1395,6 +1395,9 @@ fn files_sent_to_a_confined_process() {
     for file in [file, memory] {
         let shared = send(&mut scene, file);
         assert_eq!(scene.ask(process, pid, &read(file)), Some(cookies.clone()));
+        let through_door = scene.near.0.borrow().confined_files(process).unwrap();
+        // Files in memory have another way.
+        assert_eq!(through_door, [(scene.file, (true, false))].into());
         assert!(scene.refused(&write(file)));
         assert!(scene.refused(&Call::SetSize { file, size: 0 }));
         // It cannot tell others that it may do more.
@@ -1427,6 +1430,11 @@ fn files_sent_to_a_confined_process() {
     };
     assert_eq!(map(process, false), Ok(()));
     assert_eq!(map(process, true), Err(HostError::Denied));
+
+    // Only what the host has goes through its door.
+    let files = |process| scene.near.0.borrow().confined_files(process);
+    assert_eq!(files(0), None);
+    assert_eq!(files(process), Some([].into()));
 
     // A copy that gets one of them has the same right to it, and none to the other.
     let hold = Hold::Node(memory);

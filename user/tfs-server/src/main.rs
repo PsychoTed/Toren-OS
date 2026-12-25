@@ -77,7 +77,8 @@ mod target {
     use crate::access::{self, Access};
     use crate::block::BlockClient;
     use crate::protocol::{
-        self, ERR_MALFORMED, FAILURE, SHARED_BYTES, TREE_MAP, TREE_READ, TREE_READ_SHARED,
+        self, ERR_MALFORMED, FAILURE, SHARED_BYTES, TREE_DOOR, TREE_MAP, TREE_READ,
+        TREE_READ_SHARED,
     };
     use crate::service::{
         CHUNK_LOG2, DiskKind, POOL_BLOCKS, Service, classify,
@@ -131,8 +132,8 @@ mod target {
     static POWERBOX: AtomicU32 = AtomicU32::new(0);
     /// The `tfs-secrets` endpoint (0: none).
     static SECRETS: AtomicU32 = AtomicU32::new(0);
-    /// Raised for the trees' thread: bit `i` when tree `i` has a request or lost its client (0: there is
-    /// no such thread).
+    /// Raised for the trees' thread: bit `i` when tree `i` has a request or lost its client, and bit
+    /// `MAX_TREES + i` when one came through its doors (0: there is no such thread).
     static TREES: AtomicU32 = AtomicU32::new(0);
     /// Argon2id memory this program may use, in KiB (`argon2-kib=` argument; 0: none).
     static ARGON2_KIB: AtomicU32 = AtomicU32::new(0);
@@ -142,6 +143,15 @@ mod target {
     /// Where the wallpaper's boot module is mapped, and its length (0: none).
     const WALLPAPER_BASE: u64 = 0x5000_0000;
     static WALLPAPER: AtomicU32 = AtomicU32::new(0);
+    /// Not 0: the user started Toren without their changes to the system (`original=` argument).
+    static ORIGINAL: AtomicU32 = AtomicU32::new(0);
+
+    /// What every service needs, however its pool was opened.
+    fn set_up(service: &mut Service<Device>) {
+        service.set_random(seed);
+        service.use_changes(ORIGINAL.load(Ordering::Acquire) == 0);
+        service.show_assets(assets());
+    }
 
     /// What `/system/assets` shows.
     fn assets() -> Vec<Asset> {
@@ -188,6 +198,8 @@ mod target {
         locked: Option<Device>,
         /// What the trees are served on, by number.
         trees: [Option<OwnedHandle>; MAX_TREES],
+        /// What the doors of each tree are served on, once it has one. The badge is the door.
+        doors: [Option<OwnedHandle>; MAX_TREES],
     }
     struct Shared(UnsafeCell<Pool>);
     // SAFETY: every access holds the lock (`with_pool`), which only one thread can hold.
@@ -196,6 +208,7 @@ mod target {
         service: None,
         locked: None,
         trees: [const { None }; MAX_TREES],
+        doors: [const { None }; MAX_TREES],
     }));
 
     /// The lock bit in [`LOCK`]: set while the lock is free.
@@ -285,6 +298,7 @@ mod target {
                 .unwrap_or(0)
         };
         ARGON2_KIB.store(argument("argon2-kib="), Ordering::Release);
+        ORIGINAL.store(argument("original="), Ordering::Release);
         if map_wallpaper(&start, argument("wallpaper=")).is_err() {
             let _ = debug_write("tfs-server: WARNING the wallpaper is not shown as a file\n");
         }
@@ -356,18 +370,19 @@ mod target {
         let served = Handle::from_raw(TFS.load(Ordering::Acquire)).and_then(|endpoint| {
             let pool = match open_pool(block) {
                 Some(Opened::Service(mut service)) => {
-                    service.show_assets(assets());
-                    service.set_random(seed);
+                    set_up(&mut service);
                     Pool {
                         service: Some(*service),
                         locked: None,
                         trees: Default::default(),
+                        doors: Default::default(),
                     }
                 }
                 Some(Opened::Locked(device)) => Pool {
                     service: None,
                     locked: Some(device),
                     trees: Default::default(),
+                    doors: Default::default(),
                 },
                 None => {
                     let _ = debug_write("tfs-server: FAIL could not create the RAM pool\n");
@@ -638,7 +653,7 @@ mod target {
         // come: without a receiver, their calls fail.
         let _ = with_pool(|pool| {
             TREES.store(0, Ordering::Release);
-            pool.trees = Default::default();
+            (pool.trees, pool.doors) = Default::default();
             if let Some(service) = &mut pool.service {
                 (0..MAX_TREES).for_each(|id| service.close_tree(id));
             }
@@ -660,7 +675,11 @@ mod target {
                 Err(e) => return Err(e),
             };
             for id in (0..MAX_TREES).filter(|id| ready & (1 << id) != 0) {
-                serve_tree(id, &mut request, &mut reply, &mut buffers)?;
+                serve_tree(id, false, &mut request, &mut reply, &mut buffers)?;
+            }
+            // After the clients, who say what the doors lead to.
+            for id in (0..MAX_TREES).filter(|id| ready & (1 << (MAX_TREES + id)) != 0) {
+                serve_tree(id, true, &mut request, &mut reply, &mut buffers)?;
             }
             let now = clock_get()?;
             let waiting = with_pool(|pool| {
@@ -679,15 +698,19 @@ mod target {
         }
     }
 
-    /// Answer what waits on tree `id`, but let the others have their turn too.
+    /// Answer what waits on tree `id`, or on its doors, but let the others have their turn too.
     fn serve_tree(
         id: usize,
+        doors: bool,
         request: &mut [u8],
         reply: &mut [u8],
         buffers: &mut Buffers,
     ) -> Result<(), Error> {
         const TURN: usize = 64;
-        let endpoint = with_pool(|pool| pool.trees[id].as_ref().map(OwnedHandle::handle))?;
+        let endpoint = with_pool(|pool| {
+            let served = if doors { &pool.doors } else { &pool.trees };
+            served[id].as_ref().map(OwnedHandle::handle)
+        })?;
         let Some(endpoint) = endpoint else {
             return Ok(());
         };
@@ -698,7 +721,7 @@ mod target {
                 Err(Error::WouldBlock) => return Ok(()),
                 Err(Error::PeerDead) => {
                     return with_pool(|pool| {
-                        pool.trees[id] = None;
+                        (pool.trees[id], pool.doors[id]) = (None, None);
                         if let Some(service) = &mut pool.service {
                             service.close_tree(id);
                         }
@@ -716,28 +739,45 @@ mod target {
             }
             let capacity = token.capacity().max(HEADER_SIZE);
             let out = &mut reply[HEADER_SIZE..capacity];
-            let mut memory = None;
-            let (op, len) = match protocol::decode(message.bytes()) {
-                Ok(p) if !has_caps && p.op == TREE_READ_SHARED => {
+            // A capability for the answer.
+            let mut given = None;
+            let allowed = match protocol::decode(message.bytes()) {
+                Ok(p) if !has_caps && doors => {
+                    let door = token.badge()?;
+                    with_pool(|pool| {
+                        let service = pool.service.as_ref().ok_or(protocol::ERR_INTERNAL)?;
+                        service.check_door(id, door, p.op, p.payload).map(|()| p)
+                    })?
+                }
+                Ok(p) if !has_caps => Ok(p),
+                _ => Err(ERR_MALFORMED),
+            };
+            let (op, len) = match allowed {
+                Ok(p) if p.op == TREE_DOOR => {
+                    let (op, len, door) = open_door(id, out)?;
+                    given = door;
+                    (op, len)
+                }
+                Ok(p) if p.op == TREE_READ_SHARED => {
                     let (op, len, object) = read_shared(id, p.payload, out, buffers)?;
-                    memory = object;
+                    given = object;
                     (op, len)
                 }
-                Ok(p) if !has_caps && p.op == TREE_MAP => {
+                Ok(p) if p.op == TREE_MAP => {
                     let (op, len, object) = map_part(id, p.payload, out)?;
-                    memory = object;
+                    given = object;
                     (op, len)
                 }
-                Ok(p) if !has_caps => tree_request(id, p.op, p.payload, out)?,
-                _ => failure(out, ERR_MALFORMED),
+                Ok(p) => tree_request(id, p.op, p.payload, out)?,
+                Err(code) => failure(out, code),
             };
             let mut answer = Message::new(reply)?;
             if HEADER_SIZE + len <= token.capacity() {
                 let size = protocol::encode(answer.buffer_mut(), op, len)
                     .map_err(|_| Error::InvalidArgument)?;
                 answer.set_len(size)?;
-                if let Some(memory) = &memory {
-                    answer.push_cap(memory.handle())?;
+                if let Some(given) = &given {
+                    answer.push_cap(given.handle())?;
                 }
             }
             match token.reply(answer) {
@@ -746,7 +786,50 @@ mod target {
             }
         }
         // Look at this one again: the kernel raises the bit only for what comes from now on.
-        Notification(Handle::from_raw(TREES.load(Ordering::Acquire))?).signal(1 << id)
+        let bit = if doors { MAX_TREES + id } else { id };
+        Notification(Handle::from_raw(TREES.load(Ordering::Acquire))?).signal(1 << bit)
+    }
+
+    /// `TREE_DOOR`. All doors of a tree have one endpoint. The server keeps the right to send there, so it does
+    /// not tell when nobody else has it: the doors go with the tree.
+    fn open_door(id: usize, out: &mut [u8]) -> Result<(u32, usize, Option<OwnedHandle>), Error> {
+        let opened = with_pool(|pool| {
+            let service = pool.service.as_mut().ok_or(protocol::ERR_INTERNAL)?;
+            let door = service.open_door(id)?;
+            let minted = mint_door(&mut pool.doors[id], id, door);
+            if minted.is_err() {
+                service.close_door(id, door)?;
+            }
+            // Without room for one more capability.
+            Ok((door, minted.map_err(|_| protocol::ERR_GRANTS_FULL)?))
+        })?;
+        match (opened, out.first_chunk_mut()) {
+            (Ok((door, sender)), Some(answer)) => {
+                *answer = door.to_le_bytes();
+                Ok((TREE_DOOR, 8, Some(sender)))
+            }
+            (opened, _) => {
+                let code = opened.err().unwrap_or(protocol::ERR_INTERNAL);
+                let (op, len) = failure(out, code);
+                Ok((op, len, None))
+            }
+        }
+    }
+
+    fn mint_door(
+        endpoint: &mut Option<OwnedHandle>,
+        id: usize,
+        door: u64,
+    ) -> Result<OwnedHandle, Error> {
+        if endpoint.is_none() {
+            let new = Endpoint::create()?;
+            let wake = Notification(Handle::from_raw(TREES.load(Ordering::Acquire))?);
+            Endpoint(new.handle()).bind(Some((wake, 1 << (MAX_TREES + id))))?;
+            *endpoint = Some(new);
+        }
+        let endpoint = endpoint.as_ref().ok_or(Error::InvalidArgument)?;
+        let (send, pass_on) = (libtoren::rights::SEND, libtoren::flags::TRANSFERABLE);
+        Endpoint(endpoint.handle()).mint(send, pass_on, door)
     }
 
     fn tree_request(
@@ -903,8 +986,7 @@ mod target {
                     let limits = unlock_limits(budget);
                     match Service::unlock(device, secret, limits, Box::new(KernelEntropy), now) {
                         Ok(mut service) => {
-                            service.show_assets(assets());
-                            service.set_random(seed);
+                            set_up(&mut service);
                             pool.service = Some(service);
                             let _ = debug_write("tfs-server: encrypted pool unlocked\n");
                             if let Ok(block) = block {

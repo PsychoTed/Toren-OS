@@ -22,6 +22,8 @@ use tfs::tree::TreeError;
 
 #[path = "changes.rs"]
 mod changes;
+#[path = "doors.rs"]
+pub mod doors;
 #[path = "mapped.rs"]
 pub mod mapped;
 #[path = "objects.rs"]
@@ -102,6 +104,12 @@ pub struct Service<D: BlockDevice = MemDevice> {
     assets: Vec<shipped::Asset>,
     /// 32 random bytes for a new volume ([`changes`]), if there are any to be had.
     random: fn() -> Option<[u8; 32]>,
+    /// The user's own files instead of the shipped ones ([`changes`]), in the order of `assets`.
+    changed: Vec<Option<changes::Changed>>,
+    /// Show those files. Off in a start without the user's changes.
+    use_changes: bool,
+    /// The grant that the user unlocked the system for (ADR-0064 section 3).
+    unlocked: Option<u64>,
 }
 
 /// The secrets of a new encrypted pool (docs/CRYPTO.md, "Key slots"). The recovery key is
@@ -453,6 +461,9 @@ impl<D: BlockDevice> Service<D> {
             last_list: LastList::default(),
             assets: Vec::new(),
             random: || None,
+            changed: Vec::new(),
+            use_changes: true,
+            unlocked: None,
         };
         for (path, data) in SEED {
             service.write(path, 0, data).map_err(|_| FsError::Aborted)?;
@@ -507,9 +518,19 @@ impl<D: BlockDevice> Service<D> {
             last_list: LastList::default(),
             assets: Vec::new(),
             random: || None,
+            changed: Vec::new(),
+            use_changes: true,
+            unlocked: None,
         };
         service.clean_up();
         Ok(service)
+    }
+
+    /// Whether to show the user's own files instead of the shipped ones. Call before
+    /// [`Self::show_assets`].
+    #[allow(dead_code)] // the installer shows none
+    pub fn use_changes(&mut self, use_changes: bool) {
+        self.use_changes = use_changes;
     }
 
     /// Where the service gets random bytes from.
@@ -641,6 +662,9 @@ impl<D: BlockDevice> Service<D> {
         let room = out.len().checked_sub(8).ok_or(ERR_INTERNAL)?;
         let len = info.size.saturating_sub(offset).min(room as u64) as usize;
         out[..8].copy_from_slice(&info.size.to_le_bytes());
+        if let Some(read) = self.read_changed(obj, offset, &mut out[8..8 + len]) {
+            return Ok(8 + read?);
+        }
         if let Some(data) = self.shipped_file(obj) {
             let from = offset.min(info.size) as usize;
             out[8..8 + len].copy_from_slice(&data[from..from + len]);
@@ -815,6 +839,7 @@ impl<D: BlockDevice> Service<D> {
             fs.tree().cache_nodes(CACHED_NODES);
             self.fs = Some(fs);
             self.vol = vol;
+            self.load_changed();
         }
     }
 
