@@ -112,6 +112,7 @@ pub(in crate::arch) fn ack(config: u64) -> Result<(), CapError> {
     }
     if line.waiting {
         line.waiting = false;
+        super::apic::end_level(line.gsi);
         if !super::apic::mask_gsi(line.gsi, false) {
             line.stormed = true;
             return Err(CapError::Denied);

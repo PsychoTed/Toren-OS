@@ -1,17 +1,19 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! IOMMUs (Intel VT-d and AMD-Vi), ADR-0062. Intel's are used ([`active`]): a device reaches the
-//! memory that its driver was given and no other, and sends no interrupt but its own. AMD's are found and described, not used yet.
+//! IOMMUs (Intel VT-d and AMD-Vi), ADR-0062. A device behind one ([`active`]) reaches the memory
+//! that its driver was given and no other, and sends no interrupt but its own.
 
 mod active;
+mod amd;
 #[cfg(feature = "selftest")]
 pub mod attack;
 mod domain;
 mod intel;
 mod routes;
 mod tables;
+mod unit;
 
-pub use active::{State, address, attach, detach, message, passes, pin, silence, start, status, watched};
+pub use active::{State, address, attach, detach, ends_by_hand, message, passes, pin, silence, start, status, watched};
 #[cfg(feature = "selftest")]
 pub use active::translates;
 pub use routes::{Bridge, Kind, Place};
@@ -89,7 +91,7 @@ fn registers(vendor: Vendor, unit: &Unit) -> Option<Registers> {
             let [version, a, b, c, d] = super::super::pci::peek(unit.base, [0, 0x8, 0xc, 0x10, 0x14])?;
             Registers { version, features: [wide(a, b), wide(c, d)] }
         }
-        // AMD specification 2.62, MMIO offset 0030h. An IOMMU without the register reads as 0.
+        // AMD specification 3.10, MMIO offset 0030h. An IOMMU without the register reads as 0.
         Vendor::Amd => {
             let [a, b] = super::super::pci::peek(unit.base, [0x30, 0x34])?;
             Registers { version: 0, features: [wide(a, b), 0] }

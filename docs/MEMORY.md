@@ -412,8 +412,6 @@ VRAM pools later, and programs will ask for properties, not for hardware.
 
 ## Not built yet (intentionally)
 
-- **AMD's IOMMU:** it is found and shown, not used, so drivers that do DMA are trusted there (the Basic tier,
-  [SECURITY\_MODEL.md](SECURITY_MODEL.md)). Intel's is used, see "DMA buffers". QEMU: `-device intel-iommu` or `amd-iommu`.
 - **Memory encryption (AMD SME/SEV, Intel TME):** `security` displays whether the CPU supports it. SME requires that
   firmware has enabled it and a C-bit in each page table entry. TME is enabled in firmware and is then
   invisible to the OS.
@@ -512,13 +510,14 @@ require coherent DMA. PCIe No Snoop must be disabled or overridden by
 platform enforcement before bus mastering is enabled. The xHCI activation
 syscall verifies No Snoop before setting the bus master bit.
 
-**With an Intel IOMMU** ([ADR-0062](adr/0062-devices-reach-only-their-drivers-memory.md)) a device reaches nothing until its
+**With an IOMMU** ([ADR-0062](adr/0062-devices-reach-only-their-drivers-memory.md)) a device reaches nothing until its
 driver turns bus mastering on, and then only the buffers that the driver was given. The driver gets addresses from a window
 below 4 GiB, not physical ones, so all buffers must be there before bus mastering. Memory that the firmware reserves for a
 device stays reachable for it, except for USB controllers, which the kernel takes over. When the driver ends, the
 device is detached and the unit must confirm it. Then the pages are free, also if the device could not be reset. If it
 does not confirm, they are kept as orphaned. The tables take 32 KiB for one disk driver; 16 KiB of them for the unit itself
-(`ram_iommu_kib` in `tests/budget.txt`).
+(`ram_iommu_kib` in `tests/budget.txt`). With AMD's the same takes 44 KiB: 8 KiB for each bus up to the highest in use,
+rounded up to a power of two, 12 for the unit, 1 for each number that sends interrupts, and the disk's own. QEMU: `-device intel-iommu` or `amd-iommu`.
 
 The xHCI retirement path
 already removes userspace MMIO, verifies controller halt, and disables

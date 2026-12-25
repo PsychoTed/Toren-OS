@@ -375,7 +375,7 @@ vectors, legacy INTx and interrupt remapping are separate work.
 Each route delivers at most 256 notifications in a 10 ms kernel tick. Exceeding that
 limit suppresses further notifications and queues kernel retirement and quarantine
 for the assignment. The hardware source is disabled by the retirement worker, so
-interrupts may still reach the APIC before the worker runs. Behind an Intel IOMMU that
+interrupts may still reach the APIC before the worker runs. Behind an IOMMU that
 checks interrupts, a device can send only the one bound here (ADR-0062). Without that,
 it can forge MSI messages, including kernel interrupt vectors. This limit applies only to Toren's PCI MSI notification routes.
 
@@ -389,7 +389,7 @@ bidirectional direct DMA backing. Allocate buffers and map the controller BAR be
 enabling bus mastering. Handoff resets PCIe xHCI before providing the grant and clears
 and verifies the Device Control Enable No Snoop bit. Allocation and syscall 30 recheck
 No Snoop. Activation is serialized with supervisor revocation, and an unverified write
-quarantines the function and retires the assignment. Behind an Intel IOMMU that is on, the device reaches only the buffers of
+quarantines the function and retires the assignment. Behind an IOMMU that is on, the device reaches only the buffers of
 this assignment, by the returned addresses, and allocation after bus mastering is refused as without one. Otherwise DMA is direct (ADR-0062). Drivers receive no raw
 configuration write access. Treat the returned device address as opaque.
 
@@ -595,7 +595,7 @@ code below is stable (`user/libtoren/src/sysinfo.rs` reads them). Offsets are in
 | 15 hardware log (ABI 0.55) | 2 | a line, as in kind 14. Record 1 has one more field: 16 whether the log is on (u64; always 1 in kind 14) |
 | | 1 | last: 0 lines since start, 8 writes lost because the log was busy (u64) |
 | 16 totals (ABI 0.76) | 1 | 0 uptime ms, 8 the time that the cores had nothing to do, added up over all of them, in ms, 16 RAM managed, 24 free (both as in kind 1; u64), 32 cores that run threads u32. The processor use between two answers is what the idle time did not grow by, of the uptime times the cores. It says nothing about which programs run |
-| 17 IOMMU (ABI 0.79) | 1 | 0 vendor (1 Intel, 2 AMD), 4 bits (0 the table offers interrupt remapping, Intel only; 1 the firmware asks to leave the IOMMU off) (u32), 8 how many accesses and interrupts were stopped (a device that goes on counts once each half second), 16 pages that the units' tables take (u64; both ABI 0.80). No records at all if there is no IOMMU or its table cannot be read; then kind 13 says why |
+| 17 IOMMU (ABI 0.79) | 1 | 0 vendor (1 Intel, 2 AMD), 4 bits (0 the table offers interrupt remapping, for AMD: it names the I/O APICs; 1 the firmware asks to leave the IOMMU off) (u32), 8 how many accesses and interrupts were stopped (a device that goes on counts once each half second), 16 pages that the units' tables take (u64; both ABI 0.80). No records at all if there is no IOMMU or its table cannot be read; then kind 13 says why |
 | | 2 | a unit: 0 segment u16, 2 which devices it stands in front of (0 all that no other unit lists, 1 the one that follows, 2 a list in the table), 3 bus, 4 device, 5 function, 6 1 if its registers were read, 7 1 if it is on (ABI 0.80; u8), 8 address of the registers, 16 their size, 24 Intel `CAP_REG` or AMD's extended feature register, 32 Intel `ECAP_REG` (u64), 40 Intel `VER_REG` (u32), 44 1 if it checks interrupts too (u32, ABI 0.81), 48 why it is off, or why it is on but does not check interrupts (48 bytes, ABI 0.80 and 0.81) |
 | | 3 | memory that the firmware wants devices to keep reaching: 0 first address, 8 the one after the last (u64) |
 

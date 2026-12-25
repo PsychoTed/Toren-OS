@@ -5,7 +5,7 @@
 - **Supplements:** [ADR-0026](0026-user-space-driver-abi.md), [ADR-0022](0022-driver-strategy.md) section 6, [ADR-0044](0044-virtual-machine-capability.md)
 - **Date:** 2026-12-25
 
-Steps 1 to 3 are built and tried in QEMU, not on real machines. What came out differently is under "As built".
+Steps 1 to 4 are built and tried in QEMU, not on real machines. What came out differently is under "As built".
 
 ## Context
 
@@ -206,7 +206,20 @@ What the processor supports, according to Intel's own pages on 2026-12-25. The f
   rose meanwhile would otherwise never rise again.
 - **QEMU does not refuse the old format** (seen in 8.2, and in its source up to 10.2). The code asks for it, and the model in
   `intel.rs` checks that it does. Only a real machine can show that it works.
-- **Cost.** Kernel 24 KiB for step 2, 8 for step 1 and 4 for step 3 (estimate for all of Intel: 14–22). Tables 32 KiB with one disk.
+- **AMD's entries.** All are written as blocked before the unit is turned on, and a detached device goes back to that. Each device has a
+  table of interrupts of its own (1 KiB), so the binding to the device comes with it. The message itself is the ordinary one: the unit
+  reads the entry's number from the vector's place.
+- **What AMD's firmware asks for.** Its table can say that a device needs NMI, INIT and other special messages. Only the I/O APICs and
+  timers get them, since a driver could use them against the CPUs. An "exclusion range" is given to the device by its page tables,
+  so that nothing goes past them.
+- **System management interrupts** pass AMD's units unless a filter of their own is on. It is left as the firmware set it.
+- **Pins that go by level** behind AMD's: the kernel ends the interrupt in the I/O APIC itself, since the CPU's message does not always reach it.
+  Only touchpads use such pins, and this has not been tried.
+- **QEMU's AMD unit** never reports what it stops in 8.2, and looks for devices behind a PCIe port under the wrong number. Both are right in
+  10.2, which passes the same attack with its reports. But 10.2 lets every device through unless it is started with `dma-remap=on`, and
+  the guest cannot see that: Toren then says that the unit is on. The tests set the option.
+- **Cost.** Kernel 24 KiB for step 2, 8 for step 1, 4 for step 3 and 8 for step 4 (estimate: Intel 14–22, AMD 10–16). Tables
+  with one disk: 32 KiB with Intel's, 44 with AMD's.
 - Groups of devices that may reach each other are not named in the log yet (step 5).
 
 ## Alternatives considered
@@ -233,9 +246,11 @@ What the processor supports, according to Intel's own pages on 2026-12-25. The f
 
 ## Checked against the specifications
 
-Read on 2026-12-25: Intel's 5.20 (April 2026) [9] and AMD's 2.62 (February 2015) [10]. AMD's newest is 3.10 (February 2025) [11], of which only the
-first part could be read, so its changes to the table entries are to be read before step 4. What matters for the code:
+Read on 2026-12-25: Intel's 5.20 (April 2026) [9] and AMD's 2.62 (February 2015) [10], and before step 4 also AMD's
+3.10 (February 2025) and what changed in 3.11 (April 2026) [11]: nothing that Toren uses. What matters for the code:
 
+- AMD: after a device's entry has changed, the pages of its domain must be forgotten too, also if other devices have the domain. 2.62 did not say so.
+- AMD: the unit reads an entry in one piece, so an entry whose last write is the one that opens it is never seen half open.
 - Intel, turning on: set the root table, empty the caches unless the unit does that itself (`ESRTPS`), then enable. The interrupt table likewise.
 - Intel: old-format interrupts are refused only if `CFI` is 0. Interrupt remapping requires the command queue.
 - Intel: when `ECAP.C` is 0 the unit does not see the CPU's caches, so each table that the kernel writes must be flushed to memory.
@@ -255,4 +270,4 @@ Still open: whether AMD's integrated graphics reads the picture through the IOMM
 8. i5-4300U: <https://www.intel.com/content/www/us/en/products/sku/76308/intel-core-i54300u-processor-3m-cache-up-to-2-90-ghz/specifications.html>
 9. Intel VT-d specification: <https://cdrdv2-public.intel.com/919688/D51397-019-vt-directed-io-spec.pdf>
 10. AMD I/O Virtualization Technology specification 2.62: <https://kib.kiev.ua/x86docs/AMD/IOMMU/48882-2.62.pdf>
-11. The same, 3.10: <https://www.amd.com/content/dam/amd/en/documents/processor-tech-docs/specifications/48882_IOMMU.pdf>
+11. The same, 3.10: <https://kib.kiev.ua/x86docs/AMD/IOMMU/48882-3.10.pdf>, and 3.11: <https://kib.kiev.ua/x86docs/AMD/IOMMU/48882-3.11.pdf>

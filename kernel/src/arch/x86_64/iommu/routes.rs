@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Which IOMMU a device's accesses go through, and with which numbers they arrive there. Pure
-//! logic: `tools/kernel-host-tests` runs the tests. VT-d specification 5.20, sections 3.12.1 and 8.3.
+//! logic: `tools/kernel-host-tests` runs the tests. VT-d specification 5.20, sections 3.12.1 and 8.3,
+//! and AMD's 3.10, section 5.2.2.
 
-use super::tables::{Covers, Scope, Unit};
+use super::tables::{Covers, Range, Scope, Unit};
 use alloc::vec::Vec;
 
 /// Segment, bus, device and function.
@@ -63,11 +64,37 @@ pub fn means(places: &[Place], segment: u16, scope: &Scope, address: Address) ->
 
 /// The unit that a device's accesses go through: one that lists it, or the one for all others.
 pub fn unit(units: &[Unit], places: &[Place], address: Address) -> Option<usize> {
-    let lists = |unit: &Unit| unit.devices.iter().any(|scope| means(places, unit.segment, scope, address));
+    let lists = |unit: &Unit| {
+        unit.devices.iter().any(|scope| means(places, unit.segment, scope, address))
+            || unit.segment == address.0 && unit.amd.devices.iter().any(|numbers| numbers.have(number(address)))
+    };
     units
         .iter()
         .position(lists)
         .or_else(|| units.iter().position(|unit| unit.segment == address.0 && unit.covers == Covers::Rest))
+}
+
+/// Does the firmware want the device to keep reaching the range?
+pub fn keeps(range: &Range, places: &[Place], address: Address) -> bool {
+    range.devices.iter().any(|scope| means(places, range.segment, scope, address))
+        || range.numbers.is_some_and(|(first, last)| {
+            range.segment == address.0 && (first..=last).contains(&number(address))
+        })
+}
+
+/// Bus, device and function as an IOMMU sees them.
+fn number((_, bus, device, function): Address) -> u16 {
+    u16::from(bus) << 8 | u16::from(device) << 3 | u16::from(function)
+}
+
+/// The highest number that arrives at one of AMD's units, from the devices that are there.
+pub fn highest(unit: &Unit, places: &[Place]) -> u16 {
+    let listed = places.iter().filter(|place| place.address.0 == unit.segment).map(|place| number(place.address));
+    let numbers = listed.flat_map(|number| {
+        let mine = unit.amd.devices.iter().filter(move |numbers| numbers.have(number));
+        mine.flat_map(move |numbers| [number, numbers.alias.unwrap_or(0)])
+    });
+    numbers.chain(unit.amd.special.iter().map(|special| special.0)).max().unwrap_or(0)
 }
 
 /// Is a unit there for graphics alone?
@@ -80,22 +107,26 @@ pub fn only_graphics(unit: &Unit, places: &[Place]) -> bool {
 }
 
 /// The numbers that a device's accesses can arrive with: its own, and those that older PCI bridges
-/// on the way put there. `None` without memory for them.
-pub fn sources(places: &[Place], address: Address) -> Option<Vec<u16>> {
-    let number = |bus: u8, device: u8, function: u8| u16::from(bus) << 8 | u16::from(device) << 3 | u16::from(function);
-    let (segment, mut bus, device, function) = address;
+/// on the way put there, or that AMD's table says. `None` without memory for them.
+pub fn sources(unit: &Unit, places: &[Place], address: Address) -> Option<Vec<u16>> {
+    let (segment, mut bus, ..) = address;
     let mut sources = Vec::new();
     // Each step goes to a lower bus.
-    sources.try_reserve_exact(256).ok()?;
-    sources.push(number(bus, device, function));
+    sources.try_reserve_exact(256 + unit.amd.devices.len()).ok()?;
+    sources.push(number(address));
+    for alias in unit.amd.devices.iter().filter(|numbers| numbers.have(number(address))).filter_map(|numbers| numbers.alias) {
+        if !sources.contains(&alias) {
+            sources.push(alias);
+        }
+    }
     while let Some((above, bridge)) = places.iter().find_map(|place| {
         let bridge = place.bridge.filter(|bridge| bridge.first == bus && place.address.1 < bus)?;
         (place.address.0 == segment).then_some((place.address, bridge))
     }) {
         let more = match bridge.kind {
             Kind::Express => None,
-            Kind::ToPci => Some(number(bridge.first, 0, 0)),
-            Kind::Pci => Some(number(above.1, above.2, above.3)),
+            Kind::ToPci => Some(number((segment, bridge.first, 0, 0))),
+            Kind::Pci => Some(number(above)),
         };
         if let Some(more) = more.filter(|more| !sources.contains(more)) {
             sources.push(more);
@@ -129,6 +160,7 @@ pub enum Senders {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tables::{Amd, Numbers};
     use super::*;
     use alloc::vec;
 
@@ -156,7 +188,7 @@ mod tests {
     }
 
     fn listing(devices: Vec<Scope>) -> Unit {
-        Unit { segment: 0, base: 0x1000, size: 0x1000, covers: Covers::Listed, devices, chips: vec![] }
+        Unit { segment: 0, base: 0x1000, size: 0x1000, covers: Covers::Listed, devices, chips: vec![], amd: Amd::default() }
     }
 
     fn scope(bridge: bool, path: &[(u8, u8)]) -> Scope {
@@ -201,14 +233,36 @@ mod tests {
     #[test]
     fn numbers_behind_older_bridges() {
         let places = places();
-        assert_eq!(sources(&places, (0, 0, 0x14, 0)).unwrap(), [0x00a0]);
-        assert_eq!(sources(&places, (0, 1, 0, 0)).unwrap(), [0x0100]);
-        assert_eq!(sources(&places, (0, 3, 5, 0)).unwrap(), [0x0328, 0x0300]);
-        assert_eq!(sources(&places, (0, 4, 1, 0)).unwrap(), [0x0408, 0x0330, 0x0300]);
+        let plain = listing(vec![]);
+        assert_eq!(sources(&plain, &places, (0, 0, 0x14, 0)).unwrap(), [0x00a0]);
+        assert_eq!(sources(&plain, &places, (0, 1, 0, 0)).unwrap(), [0x0100]);
+        assert_eq!(sources(&plain, &places, (0, 3, 5, 0)).unwrap(), [0x0328, 0x0300]);
+        assert_eq!(sources(&plain, &places, (0, 4, 1, 0)).unwrap(), [0x0408, 0x0330, 0x0300]);
         assert_eq!(senders(&[0x00a0]), Senders::One(0x00a0));
         assert_eq!(senders(&[0x0408, 0x0330, 0x0300]), Senders::Buses(3, 4));
         // Bridges that say they are behind each other.
         let loops = [bridge(1, 0, Kind::Pci, 2, 2), bridge(2, 0, Kind::Pci, 1, 1), device(2, 1, 0)];
-        assert_eq!(sources(&loops, (0, 2, 1, 0)).unwrap(), [0x0208, 0x0100]);
+        assert_eq!(sources(&plain, &loops, (0, 2, 1, 0)).unwrap(), [0x0208, 0x0100]);
+    }
+
+    #[test]
+    fn numbers_from_the_table() {
+        let places = places();
+        let all = Numbers { first: 0, last: 0x3ff, alias: None };
+        let mut unit = Unit { amd: Amd { devices: vec![all], special: vec![(0xa0, 0)], ..Amd::default() }, ..listing(vec![]) };
+        let of = |unit: &Unit, address| super::unit(core::slice::from_ref(unit), &places, address);
+        assert_eq!((of(&unit, (0, 3, 5, 0)), of(&unit, (0, 4, 1, 0)), of(&unit, (1, 0, 2, 0))), (Some(0), None, None));
+        assert_eq!(highest(&unit, &places), 0x0330);
+        // The disk uses the number of something that is not there.
+        unit.amd.devices.push(Numbers { first: 0x100, last: 0x1ff, alias: Some(0x0500) });
+        assert_eq!(sources(&unit, &places, (0, 1, 0, 0)).unwrap(), [0x0100, 0x0500]);
+        assert_eq!(sources(&unit, &places, (0, 0, 2, 0)).unwrap(), [0x0010]);
+        assert_eq!(highest(&unit, &places), 0x0500);
+        unit.amd.devices.clear();
+        assert_eq!(highest(&unit, &places), 0xa0);
+
+        let range = Range { base: 0x1000, end: 0x2000, segment: 0, devices: vec![], numbers: Some((0x10, 0xff)) };
+        assert!(keeps(&range, &places, (0, 0, 2, 0)) && keeps(&range, &places, (0, 0, 31, 7)));
+        assert!(!keeps(&range, &places, (0, 1, 0, 0)) && !keeps(&range, &places, (1, 0, 2, 0)));
     }
 }

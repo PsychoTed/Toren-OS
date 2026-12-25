@@ -6,6 +6,7 @@
 
 use super::domain::{Domain, Memory, PAGE};
 use super::routes::Senders;
+use super::unit::{Error, Fault, Interrupt, Registers, Source, until};
 
 /// Registers, section 11.4.
 const GCMD: u64 = 0x18;
@@ -35,33 +36,6 @@ const QUEUE_ERRORS: u32 = 0b111 << 4;
 
 /// Commands of 16 bytes in the queue's page.
 const COMMANDS: u64 = PAGE / 16;
-
-/// How long the unit has for any one thing. It takes microseconds.
-pub const PATIENCE_NS: u64 = 100_000_000;
-
-/// The unit's registers, and what else touches the world.
-pub trait Registers {
-    fn read32(&self, at: u64) -> u32;
-    fn write32(&mut self, at: u64, value: u32);
-    fn read64(&self, at: u64) -> u64;
-    fn write64(&mut self, at: u64, value: u64);
-    /// The number that the unit last wrote to [`Setup::answer`].
-    fn answer(&self) -> u32;
-    fn now_ns(&self) -> u64;
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Error {
-    /// The unit cannot do what is needed, so it is left off.
-    Unsupported(&'static str),
-    /// No answer in time. What the unit still remembers is unknown.
-    Timeout,
-    /// It refused a command or stopped its queue.
-    Queue,
-    Memory,
-    /// Something that failed cannot be turned off either.
-    Stuck,
-}
 
 /// What `CAP_REG` and `ECAP_REG` say.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -117,19 +91,9 @@ impl Features {
 /// How many interrupts a unit's table has room for: a page.
 const ENTRIES: u64 = PAGE / 16;
 
-/// An interrupt that a device may send.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Interrupt {
-    pub vector: u8,
-    /// The CPU's local APIC.
-    pub cpu: u8,
-    pub level: bool,
-    pub from: Senders,
-}
-
 impl Interrupt {
     /// Section 9.9: the low half with the "present" bit, and the high one with who may send it.
-    fn entry(self) -> [u64; 2] {
+    fn intel(self) -> [u64; 2] {
         let from = match self.from {
             Senders::One(source) => 0b01 << 18 | u64::from(source),
             Senders::Buses(first, last) => 0b10 << 18 | u64::from(first) << 8 | u64::from(last),
@@ -156,10 +120,6 @@ pub struct Unit {
     /// The table of interrupts, once they are checked.
     interrupts: Option<u64>,
 }
-
-/// A device: its bus, and device and function in one byte.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Source(pub u16);
 
 impl Unit {
     /// Turn it on, with every device blocked. After an error it must be [stopped](stop).
@@ -273,7 +233,7 @@ impl Unit {
     ) -> Result<(), Error> {
         let Some(table) = self.interrupts else { return Ok(()) };
         let at = table + u64::from(number) * 16;
-        let [low, high] = interrupt.map_or([0; 2], Interrupt::entry);
+        let [low, high] = interrupt.map_or([0; 2], Interrupt::intel);
         // Never present with one half old and one new.
         memory.write(at, 0);
         memory.write(at + 8, high);
@@ -332,29 +292,14 @@ impl Unit {
                 address: registers.read64(at) & !(PAGE - 1),
                 // T1 alone is a read; T2 marks page requests and atomic operations.
                 write: high & 1 << 62 == 0,
+                // Section 5.1.4.1, table 15.
+                interrupt: matches!((high >> 32) as u8, 0x20..=0x2f),
                 reason: (high >> 32) as u8,
             });
             registers.write32(at + 12, 1 << 31);
         }
         registers.write32(FSTS, FAULT_OVERFLOW);
         status & FAULT_OVERFLOW != 0
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Fault {
-    pub source: Source,
-    /// The page that the device asked for.
-    pub address: u64,
-    pub write: bool,
-    /// Section 7.1.3, table 30.
-    pub reason: u8,
-}
-
-impl Fault {
-    /// It was an interrupt, and the address means nothing (section 5.1.4.1, table 15).
-    pub fn interrupt(&self) -> bool {
-        matches!(self.reason, 0x20..=0x2f)
     }
 }
 
@@ -389,21 +334,6 @@ fn command(registers: &mut impl Registers, bit: u32, on: bool) -> Result<(), Err
     until(registers, |registers| ((registers.read32(GSTS) & bit != 0) == on).then_some(()))
 }
 
-fn until<R: Registers, T>(registers: &mut R, check: impl Fn(&R) -> Option<T>) -> Result<T, Error> {
-    let end = registers.now_ns().saturating_add(PATIENCE_NS);
-    loop {
-        // The time first: a CPU that was away for long still looks once more.
-        let late = registers.now_ns() > end;
-        if let Some(value) = check(registers) {
-            return Ok(value);
-        }
-        if late {
-            return Err(Error::Timeout);
-        }
-        core::hint::spin_loop();
-    }
-}
-
 fn clear_faults(registers: &mut impl Registers, features: &Features) {
     let (first, count) = features.faults;
     for index in 0..u64::from(count) {
@@ -414,37 +344,19 @@ fn clear_faults(registers: &mut impl Registers, features: &Features) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::domain::tests::Ram;
-    use super::super::domain::{Domain, WINDOW};
+    use super::super::domain::tests::{Ram, Shared};
+    use super::super::domain::{Domain, Format, WINDOW};
+    use super::super::unit::PATIENCE_NS;
     use super::*;
-    use alloc::collections::{BTreeMap};
-    use alloc::rc::Rc;
+    use alloc::collections::BTreeMap;
     use alloc::vec::Vec;
-    use core::cell::{Cell, RefCell};
+    use core::cell::Cell;
 
     /// As QEMU 8.2 reports them.
     const CAP: u64 = 0x00d2_008c_2226_0206;
     const ECAP: u64 = 0x00f0_0f4a;
     const DISK: Source = Source(0x0010);
     const USB: Source = Source(0x03a0);
-
-    #[derive(Clone)]
-    struct Shared(Rc<RefCell<Ram>>);
-
-    impl Memory for Shared {
-        fn page(&mut self) -> Option<u64> {
-            self.0.borrow_mut().page()
-        }
-        fn free(&mut self, page: u64) {
-            self.0.borrow_mut().free(page);
-        }
-        fn read(&self, entry: u64) -> u64 {
-            self.0.borrow().read(entry)
-        }
-        fn write(&mut self, entry: u64, value: u64) {
-            self.0.borrow_mut().write(entry, value);
-        }
-    }
 
     #[derive(Clone, Copy, PartialEq)]
     enum Mood {
@@ -605,7 +517,7 @@ mod tests {
                 let number = (context[1] >> 8) as u16;
                 assert_ne!(number, 0);
                 let page = *self.addresses.entry((number, at & !0xfff)).or_insert_with(|| {
-                    ram.0.borrow().walk(context[0] & !0xfff, (context[1] & 7) as u32 + 2, at & !0xfff)
+                    ram.0.borrow().walk(Format::Intel, context[0] & !0xfff, (context[1] & 7) as u32 + 2, at & !0xfff)
                 });
                 found = page.map(|page| page | at & 0xfff);
             }
@@ -696,7 +608,7 @@ mod tests {
     }
 
     fn started(pages: usize) -> (Shared, Model, Unit) {
-        let mut ram = Shared(Rc::new(RefCell::new(Ram::new(pages))));
+        let mut ram = Shared::new(Ram::new(pages));
         let mut model = Model::new(&ram);
         let setup = setup(&mut ram);
         let unit = Unit::start(&mut model, &mut ram, features(), setup).unwrap();
@@ -727,7 +639,7 @@ mod tests {
 
     #[test]
     fn what_was_on_is_turned_off_first() {
-        let mut ram = Shared(Rc::new(RefCell::new(Ram::new(10))));
+        let mut ram = Shared::new(Ram::new(10));
         let mut model = Model::new(&ram);
         model.status = TRANSLATE | QUEUE | INTERRUPTS | OLD_FORMAT;
         model.answer = 1;
@@ -746,12 +658,12 @@ mod tests {
         let (mut ram, mut model, mut unit) = started(20);
         // Both have tried before, and the unit remembers that there was nothing.
         assert_eq!((model.access(DISK, WINDOW.start), model.access(USB, WINDOW.start)), (None, None));
-        let mut first = Domain::new(&mut ram, 3).unwrap();
+        let mut first = Domain::new(&mut ram, Format::Intel, 3).unwrap();
         let at = first.add(&mut ram, 0x1000_0000, PAGE, &[]).unwrap();
         unit.attach(&mut model, &mut ram, DISK, &first, 1).unwrap();
         assert_eq!(model.access(DISK, at + 5), Some(0x1000_0005));
         assert_eq!(model.access(USB, at), None);
-        let mut second = Domain::new(&mut ram, 3).unwrap();
+        let mut second = Domain::new(&mut ram, Format::Intel, 3).unwrap();
         second.add(&mut ram, 0x2000_0000, PAGE, &[]).unwrap();
         unit.attach(&mut model, &mut ram, USB, &second, 2).unwrap();
         assert_eq!(model.access(USB, at), Some(0x2000_0000));
@@ -766,7 +678,7 @@ mod tests {
     fn the_queue_goes_round() {
         let (mut ram, mut model, mut unit) = started(20);
         for round in 0..1000 {
-            let mut domain = Domain::new(&mut ram, 3).unwrap();
+            let mut domain = Domain::new(&mut ram, Format::Intel, 3).unwrap();
             let at = domain.add(&mut ram, 0x1000_0000 + round * PAGE, PAGE, &[]).unwrap();
             unit.attach(&mut model, &mut ram, DISK, &domain, 1).unwrap();
             assert_eq!(model.access(DISK, at), Some(0x1000_0000 + round * PAGE));
@@ -778,7 +690,7 @@ mod tests {
     #[test]
     fn no_answer_is_never_taken_for_a_yes() {
         let (mut ram, mut model, mut unit) = started(20);
-        let mut domain = Domain::new(&mut ram, 3).unwrap();
+        let mut domain = Domain::new(&mut ram, Format::Intel, 3).unwrap();
         let at = domain.add(&mut ram, 0x1000_0000, PAGE, &[]).unwrap();
         unit.attach(&mut model, &mut ram, DISK, &domain, 1).unwrap();
         assert!(model.access(DISK, at).is_some());
@@ -804,7 +716,7 @@ mod tests {
     #[test]
     fn a_unit_that_does_not_start_is_reported() {
         for mood in [Mood::Silent, Mood::Refuses, Mood::Dead] {
-            let mut ram = Shared(Rc::new(RefCell::new(Ram::new(10))));
+            let mut ram = Shared::new(Ram::new(10));
             let mut model = Model::new(&ram);
             model.mood = mood;
             let setup = setup(&mut ram);
@@ -852,7 +764,7 @@ mod tests {
         assert_eq!(model.interrupt(DISK, message(64), 0), None);
         let mut seen = Vec::new();
         unit.faults(&mut model, |fault| seen.push(fault));
-        assert!(matches!(seen[..], [Fault { source: DISK, reason: 0x22, .. }]) && seen[0].interrupt());
+        assert!(matches!(seen[..], [Fault { source: DISK, reason: 0x22, .. }]) && seen[0].interrupt);
     }
 
     #[test]
@@ -884,7 +796,7 @@ mod tests {
         model.access(USB, 0x1000);
         let mut seen = Vec::new();
         assert!(unit.faults(&mut model, |fault| seen.push(fault)));
-        assert_eq!(seen, [Fault { source: USB, address: 0x7777_7000, write: true, reason: 5 }]);
+        assert_eq!(seen, [Fault { source: USB, address: 0x7777_7000, write: true, interrupt: false, reason: 5 }]);
         assert!(!none(&mut model));
     }
 }

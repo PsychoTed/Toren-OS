@@ -1875,7 +1875,8 @@ def check_guest(args, idle, monitor, input_failure):
         f"VGA,xres={args.screen[0]},yres={args.screen[1]},vgamem_mb=256",
     ] if args.screen else []
     # Virtual devices go past the IOMMU unless told not to.
-    iommu = ["-device", "intel-iommu", "-global", "virtio-device.iommu_platform=on"] if args.iommu else []
+    unit = {"intel": "intel-iommu", "amd": "amd-iommu,dma-remap=on"}.get(args.iommu)
+    iommu = ["-device", unit, "-global", "virtio-device.iommu_platform=on"] if unit else []
     with subprocess.Popen(
         [
             args.qemu, *(["-bios", args.uefi] if args.uefi else []),
@@ -2453,7 +2454,8 @@ if __name__ == "__main__":
     mode.add_argument("--test-boot-fallback", action="store_true")
     parser.add_argument("--test-boot-usb", action="store_true")
     parser.add_argument("--swedish-keymap", action="store_true")
-    parser.add_argument("--iommu", action="store_true", help="with an Intel IOMMU in front of every device")
+    parser.add_argument("--iommu", nargs="?", const="intel", choices=("intel", "amd"),
+        help="with an IOMMU in front of every device, Intel's unless said; amd takes QEMU 10.2")
     parser.add_argument("--screen", type=lambda text: tuple(int(n) for n in text.split("x")),
                         help="with --test-wallpaper: screen size, e.g. 3840x2160")
     parser.add_argument("--uefi", help="boot with this UEFI firmware (e.g. OVMF.fd)")

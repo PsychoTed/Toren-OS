@@ -180,6 +180,26 @@ pub(super) fn mask_gsi(gsi: u32, masked: bool) -> bool {
     }).unwrap_or(false)
 }
 
+/// Where a newer I/O APIC takes the vector of an interrupt that has been handled.
+const IOAPIC_EOI: u64 = 0x40;
+
+/// Let a pin that goes by level fire again, before it is unmasked. Without an IOMMU of AMD's the
+/// CPU's end of interrupt has done it.
+pub(super) fn end_level(gsi: u32) {
+    let chip = IOAPICS.lock().iter().position(|chip| chip.is_some_and(|(_, first, pins)| gsi >= first && gsi - first < pins));
+    if !chip.is_some_and(super::iommu::ends_by_hand) {
+        return;
+    }
+    with_pin(gsi, |base, reg| {
+        // Version 0x20 and later have the register (82093AA and its successors).
+        if ioapic_read(base, 1) & 0xff >= 0x20 {
+            let vector = ioapic_read(base, reg) & 0xff;
+            // SAFETY: as in `ioapic_write`: a register of the I/O APIC, under its lock.
+            unsafe { core::ptr::write_volatile((base + IOAPIC_EOI) as *mut u32, vector) }
+        }
+    });
+}
+
 /// `gsi`'s redirection entry, low word (self-tests).
 #[cfg(feature = "selftest")]
 pub(super) fn read_gsi(gsi: u32) -> Option<u32> {

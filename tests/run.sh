@@ -17,8 +17,8 @@
 # TEST_JOBS (QEMU instances in parallel), TEST_FILTER (only run cases whose
 # name contains the text), TEST_GROUP (all, general, or timer), TEST_SHARD
 # (`i/n`: part i of n of the selected cases, for parallel CI jobs), TEST_LIST=1
-# (print the selected cases' names and stop, needs no build), TEST_IOMMU=1 (every
-# case gets an Intel IOMMU, except those that check a computer without one and those
+# (print the selected cases' names and stop, needs no build), TEST_IOMMU=intel or
+# amd (every case gets such an IOMMU, except those that check a computer without one and those
 # on QEMU's older machine type, which cannot have one).
 
 set -u
@@ -109,6 +109,7 @@ nvme-driver              uefi max     2 nvme_driver     selftest
 sdhci-driver             uefi max     2 sdhci_driver    selftest
 attack-iommu-intel       uefi max     2 iommu_attack    selftest
 attack-iommu-intel-dma   uefi max     2 iommu_attack    selftest
+attack-iommu-amd         uefi max     2 iommu_attack    selftest
 attack-iommu-intel-off   uefi max     2 iommu_attack_off selftest
 attack-no-iommu          uefi max     2 iommu_attack    selftest
 session-launcher         bios max     2 session_launcher selftest
@@ -866,16 +867,22 @@ run_case_once() {
         machine+=,memory-backend=matrix-ram
         devices+=(-object "memory-backend-ram,id=matrix-ram,size=$memory,reserve=off")
     fi
-    if [[ "$name" = pci-device-dmar || "$name" = *-iommu-intel* ||
-        ( -n "${TEST_IOMMU:-}" && "$name" != @(*-iommu-amd|*-no-iommu|tfs-disk-ahci|pci-no-mcfg|pci-mcfg-in-ram) ) ]]; then
+    if [[ "$name" = pci-device-dmar || "$name" = *-iommu-intel* || "$name" = *-iommu-amd ||
+        ( -n "${TEST_IOMMU:-}" && "$name" != @(*-iommu-*|*-no-iommu|tfs-disk-ahci|pci-no-mcfg|pci-mcfg-in-ram) ) ]]; then
         # An IOMMU with `-dma` cannot check interrupts.
         local intremap=on
         [[ "$name" = *-iommu-intel-dma ]] && intremap=off
-        devices+=(-device "intel-iommu,intremap=$intremap")
+        if [[ "$name" = *-iommu-amd || ( "${TEST_IOMMU:-}" = amd && "$name" != @(pci-device-dmar|*-iommu-intel*) ) ]]; then
+            # QEMU 10.2 lets every device through without this, and says nothing about it. 8.2 has no such option.
+            local remap=''
+            qemu-system-x86_64 -device amd-iommu,help 2>&1 | grep -q '^ *dma-remap=' && remap=,dma-remap=on
+            devices+=(-device "amd-iommu,intremap=$intremap$remap")
+        else
+            devices+=(-device "intel-iommu,intremap=$intremap")
+        fi
         # Virtual devices go past the IOMMU unless told not to: `-past` checks that Toren sees it.
         [[ "$name" = *-past ]] || devices+=(-global virtio-device.iommu_platform=on)
     fi
-    [[ "$name" = tfs-disk-iommu-amd ]] && devices+=(-device amd-iommu)
     [ "$VIRTUAL_GUEST" = 1 ] && accelerator=(-accel "$VIRTUAL_GUEST_ACCEL")
     # Timer cases (DOS-057): guest time from the instruction count, not the
     # host clock. Under TCG the TSC, LAPIC timer, ACPI PM timer, HPET and PIT
@@ -1102,14 +1109,17 @@ sys.exit(0 if ok else 1)
     if [[ "$name" = attack-* && "$verdict" = OK ]]; then
         # The same attack does its harm without an IOMMU: so the test would see it.
         local held=open interrupts=open
-        [[ "$name" = attack-iommu-intel?(-dma) ]] && held=protected
-        [ "$name" = attack-iommu-intel ] && interrupts=checked
+        [[ "$name" = attack-iommu-@(intel|intel-dma|amd) ]] && held=protected
+        [[ "$name" = attack-iommu-@(intel|amd) ]] && interrupts=checked
+        # QEMU 8.2's AMD unit stops accesses but never reports one.
+        local reports=no
+        [[ "$name" = attack-iommu-intel?(-dma) ]] && reports=yes
         if ! grep -aqE "^TEST: iommu_attack pass $held" "$OUT/$name.log" ||
             ! grep -aqF "TEST: iommu_attack interrupts are $interrupts" "$OUT/$name.log" ||
-            { [ "$interrupts" = checked ] &&
+            { [ "$interrupts" = checked ] && [ "$reports" = yes ] &&
                 ! grep -aqE '^IOMMU: stopped [0-9a-f:.]+ from sending an interrupt \(reason ' "$OUT/$name.log"; } ||
             # One write to memory that the device never had, and one to what it had before it was detached.
-            { [ "$held" = protected ] &&
+            { [ "$reports" = yes ] &&
                 [ "$(grep -acE '^IOMMU: stopped 0000:[0-9a-f]{2}:[0-9a-f]{2}\.0 from writing to 0x[0-9a-f]+000 \(reason ' "$OUT/$name.log")" -lt 2 ]; }; then
             verdict="FAIL (the device was not held: expected $held)"
         fi
@@ -1296,13 +1306,13 @@ sys.exit(0 if ok else 1)
         fi
     fi
     # `hwinfo` shows the IOMMU and what its registers say, and the disk works as without one
-    # (ADR-0062). Intel's is on, AMD's is not used yet.
+    # (ADR-0062).
     if [[ "$name" = tfs-disk-iommu-* && "$verdict" = OK ]]; then
         local table=DMAR maker='Intel VT-d'
         local on=1 no='' unit='fed90000 for listed devices on, checks interrupts, version 1\.0, cap [1-9a-f][0-9a-f]{8,15} ecap [1-9a-f][0-9a-f]*'
         if [[ "$name" = tfs-disk-iommu-amd ]]; then
-            table=IVRS maker=AMD-Vi on=0
-            unit='fed80000 for listed devices .*off: AMD not used yet.*, features [1-9a-f][0-9a-f]*'
+            table=IVRS maker=AMD-Vi
+            unit='fed80000 for listed devices on, checks interrupts, features [1-9a-f][0-9a-f]*'
         elif [[ "$name" = *-dma ]]; then
             no=', no interrupt remapping'
             unit='fed90000 for listed devices on, .*interrupts not checked: not offered by the firmware.*, version 1\.0, cap .*'

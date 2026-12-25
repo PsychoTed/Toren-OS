@@ -369,7 +369,7 @@ only the sizes exist.
 | Syscalls | Random and invalid arguments return error code, never kernel crash (I8) | 0.4 |
 | Capabilities | Unauthorized operations are denied (I1), no privilege escalation (I2, I3), revocation reaches all descendants (I5) | 0.5 |
 | IPC | Malformed messages cannot crash the kernel or service | 0.5 |
-| Drivers | A driver crash is isolated and the driver can be restarted. DMA outside assigned region is stopped by IOMMU (I7; `attack-iommu-intel`) | 0.6 |
+| Drivers | A driver crash is isolated and the driver can be restarted. DMA outside assigned region is stopped by IOMMU (I7; `attack-iommu-intel`, `attack-iommu-amd`) | 0.6 |
 | Filesystem | Interrupted writes yield latest committed state. Tampered blocks are detected (D1). Nonce rule (D2) | The TFS library |
 | Recovery | `tfs-recovery` reads test images from all earlier format versions (D3) | The TFS library |
 | Updates | Corrupt, wrongly signed and older versions are denied. A/B rolls back after failed boot | 0.8 |
@@ -388,18 +388,20 @@ The case `hwtest-usb-log` runs the same test in QEMU on every pull request, with
 system, with nothing outside the partition changed (DOS-235).
 `hwtest-skipped-acpi` is the same with 60 extra ACPI tables, more than the kernel keeps: the boot log,
 `hwinfo` and the summary's `Warnings` row must all say so, while the plain case must report none (DOS-239).
-`tfs-disk-iommu-intel` and `tfs-disk-iommu-amd` give the machine an IOMMU. Toren uses Intel's and only finds AMD's:
-`hwinfo` must say so with what the registers say, and the disk must work as without one. In `tfs-disk-iommu-intel-past` the
-virtual disk goes past the IOMMU, which the kernel must notice. `TEST_IOMMU=1 make test` runs every x86 case with Intel's, except those that check a computer without one and those on QEMU's older machine type.
+`tfs-disk-iommu-intel` and `tfs-disk-iommu-amd` give the machine an IOMMU.
+`hwinfo` must say that it is on, with what the registers say, and the disk must work as without one. In `tfs-disk-iommu-intel-past` the
+virtual disk goes past the IOMMU, which the kernel must notice. `TEST_IOMMU=intel make test` (or `amd`, which takes QEMU 10.2: older ones look for devices behind a PCIe port under the wrong number) runs every x86 case with one, except those that check a computer without one and those on QEMU's older machine type.
 `pci-device-legacy-iommu-intel` checks that the memory of a device whose reset fails is free again once the IOMMU has cut the device off,
 and that the device stays in quarantine.
-`attack-iommu-intel` lets a device copy to and from a page of the kernel. The page must be unchanged, the attempt reported, and after
+`attack-iommu-intel` and `attack-iommu-amd` let a device copy to and from a page of the kernel. The page must be unchanged, the attempt reported (not required with AMD's: QEMU 8.2's
+unit never writes a report; 10.2's does), and after
 the device is detached it must not reach its old buffer either. `attack-no-iommu` and `attack-iommu-intel-off` (`iommu=off`) run
 the same attack and must find the page overwritten, or the first would prove nothing.
 The device also sends interrupts: with the IOMMU only its own arrives, not one from an entry that nobody has, that belongs to another
 device, or that was taken back. `attack-iommu-intel-dma` and `tfs-disk-iommu-intel-dma` have an IOMMU that cannot check
 interrupts: memory must be protected all the same, and `hwinfo` must say what is missing. QEMU lets interrupts of the old format
-through also when it is told not to (seen in 8.2), so only the model in `intel.rs` tests that they are refused. The tables are untrusted
+through also when it is told not to (seen in 8.2), so only the model in `intel.rs` tests that they are refused. A pin that goes by level behind AMD's
+is not tested: no device in QEMU has one that Toren uses. The tables are untrusted
 input: `tools/kernel-host-tests` runs their parser on damaged ones.
 
 ## Crash logs

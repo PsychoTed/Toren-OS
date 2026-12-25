@@ -131,16 +131,27 @@ fn interrupts(device: Address, edu: &Edu, page: u64, from: u64) -> Option<bool> 
     };
     let forged = forge(old)?;
     let mine = active::message(device, old)?;
-    if mine == old {
+    let (checked, amd) = active::checks(device);
+    if !checked {
         return step("arrives without a check", forged && send(old)?).then_some(false);
     }
-    // A real unit refuses the old format, and the model in `intel` too. QEMU lets it through (seen
-    // in 8.2, and in its source up to 10.2).
-    crate::println!("TEST: iommu_attack the old format {}", if forged { "arrived, as in QEMU" } else { "did not arrive" });
-    let mut ok = step("of its own arrives", send(mine)?);
+    let mut ok = true;
+    // AMD's messages have only one format.
+    let next = if amd {
+        ok &= step("made up does not arrive", !forged);
+        (mine.0, mine.1 - 1)
+    } else {
+        // A real unit refuses the old format, and the model in `intel` too. QEMU lets it through (seen
+        // in 8.2, and in its source up to 10.2).
+        crate::println!("TEST: iommu_attack the old format {}", if forged { "arrived, as in QEMU" } else { "did not arrive" });
+        (mine.0 - (1 << 5), 0)
+    };
+    ok &= step("of its own arrives", send(mine)?);
     // The next entry of the table.
-    ok &= step("that nobody has does not", !forge((mine.0 - (1 << 5), 0))?);
+    ok &= step("that nobody has does not", !forge(next)? && !send(next)?);
     let other = active::neighbour(device)?;
+    // AMD's units have a table for each device, so that of this one goes first.
+    active::silence(device);
     ok &= step("of another device does not", active::message(other, old) == Some(mine) && !send(mine)?);
     active::silence(other);
     ok &= step("arrives when it is given back", active::message(device, old) == Some(mine) && send(mine)?);
@@ -181,7 +192,14 @@ pub fn run() -> Option<bool> {
     crate::println!("TEST: iommu_attack the kernel's page is {}", if protected { "unchanged" } else { "OVERWRITTEN" });
     ok &= step("the device was done", done) && (protected || holds(victim, 0x5a));
     if behind {
-        ok &= step("the attempt was reported", settled() > before);
+        let reported = settled() > before;
+        // QEMU 8.2's AMD unit never writes an event: it asks whether the log has run over with an "or"
+        // where an "and" belongs (`amdvi_test_mask`; right in 10.2). The model in `amd` does.
+        let silent = active::checks(device).1 && stopped() == 0;
+        if silent {
+            crate::println!("TEST: iommu_attack the attempt was not reported, as in QEMU 8.2");
+        }
+        ok &= silent || step("the attempt was reported", reported);
         // A page of the kernel is not to be read either: the device keeps what it had.
         ok &= step("cannot read the kernel's page", edu.read(victim) && edu.store(to) && !holds(target, 0xc3));
         // More buffers would come too late: the device is running.
@@ -190,7 +208,7 @@ pub fn run() -> Option<bool> {
         fill(target, 0x11);
         before = settled();
         ok &= step("reaches nothing afterwards", edu.store(to) && edu.store(target) && holds(target, 0x11));
-        ok &= step("that was reported too", settled() > before);
+        ok &= silent || step("that was reported too", settled() > before);
     }
     ok &= pci::test_bus_master(device, false).is_some();
     // The pages stay with the test: without an IOMMU nothing proves that the device is done.
