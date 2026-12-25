@@ -104,6 +104,8 @@ pub struct Service<D: BlockDevice = MemDevice> {
     random: fn() -> Option<[u8; 32]>,
     /// The user's own files instead of the shipped ones ([`changes`]), in the order of `assets`.
     changed: Vec<Option<changes::Changed>>,
+    /// Show those files. Off in a start without the user's changes.
+    use_changes: bool,
     /// The grant that the user unlocked the system for (ADR-0064 section 3).
     unlocked: Option<u64>,
 }
@@ -458,6 +460,7 @@ impl<D: BlockDevice> Service<D> {
             assets: Vec::new(),
             random: || None,
             changed: Vec::new(),
+            use_changes: true,
             unlocked: None,
         };
         for (path, data) in SEED {
@@ -514,10 +517,18 @@ impl<D: BlockDevice> Service<D> {
             assets: Vec::new(),
             random: || None,
             changed: Vec::new(),
+            use_changes: true,
             unlocked: None,
         };
         service.clean_up();
         Ok(service)
+    }
+
+    /// Whether to show the user's own files instead of the shipped ones. Call before
+    /// [`Self::show_assets`].
+    #[allow(dead_code)] // the installer shows none
+    pub fn use_changes(&mut self, use_changes: bool) {
+        self.use_changes = use_changes;
     }
 
     /// Where the service gets random bytes from.

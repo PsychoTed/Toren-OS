@@ -101,7 +101,8 @@ original is used, until the user has chosen. Otherwise an old copy of a file cou
 2. Snapshots in `tfs-server`: take, list, go back, remove. Built, for `system-local` alone: going back returns a whole volume.
    The first snapshot makes the volume.
 3. Files in `system-local` and the lookup, with "Restore the original" and the boot menu entry. Built in
-   `tfs-server`: change, restore, list and setting aside after an update. Left: the boot menu entry, the desktop using
+   `tfs-server`: change, restore, list and setting aside after an update. The word
+   `original` on the boot line leaves the changes out. Left: its menu entry (with step 4, as before that there is nothing to leave out), the desktop using
    the changed files, and the commands in Files.
 4. The unlock, for data files.
 

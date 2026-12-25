@@ -272,7 +272,7 @@ impl<D: BlockDevice> Service<D> {
     /// The user's file that is shown for the shipped file `obj`.
     pub(super) fn changed_file(&self, obj: u64) -> Option<&Changed> {
         let changed = self.changed.get(Self::asset_index(obj)?)?.as_ref()?;
-        changed.used.then_some(changed)
+        (self.use_changes && changed.used).then_some(changed)
     }
 
     /// Read the user's file that is shown for `obj`. `None` if there is none.
@@ -620,6 +620,11 @@ mod tests {
 
         let home = grant(&mut s, RIGHT_READ | RIGHT_WRITE, b"/user");
         s.unlocked = Some(home);
+        // A start without the changes shows the original and keeps the list, to restore from.
+        s.use_changes(false);
+        assert_eq!(read(&mut s, ASSET), LOGO);
+        assert_eq!(call(&mut s, home, SYSTEM_CHANGES, b""), Ok(used));
+        s.use_changes(true);
         call(&mut s, home, SYSTEM_RESTORE, b"logo.png").unwrap();
         assert_eq!(read(&mut s, ASSET), LOGO);
         assert_eq!(call(&mut s, home, SYSTEM_CHANGES, b""), Ok(Vec::new()));

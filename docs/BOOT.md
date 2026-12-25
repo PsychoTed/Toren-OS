@@ -296,6 +296,8 @@ record the last line, then try the relevant bypass independently.
 - `boottrace` prints progress on either side of the early initialization
   stages. PCI tracing reports MCFG ranges, each bus mapping, the first
   config-space access for a BDF and the BAR inventory of each function.
+- `original` (no menu entry yet: it comes with the unlock) shows and uses the system's own files instead of the ones the
+  user has put in their place ([ADR-0064](adr/0064-changing-system-files.md)). The changes stay on the disk.
 - `hwlog` (the entry **hardware log**, a normal boot) shows the lines of the hardware log on the
   screen, each beginning with `hw`. The log itself (`log hw`) is on in every boot unless
   it is turned off in Settings, and here always: what the kernel and the drivers do with the hardware, step by step

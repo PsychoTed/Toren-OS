@@ -121,6 +121,9 @@ extern "C" fn kmain2() -> ! {
     if update || has("install") {
         fs::set_install_boot(update);
     }
+    if has("original") {
+        fs::set_original_boot();
+    }
     let mark = |stage| {
         if trace {
             crate::println!("Boot: {stage}");
