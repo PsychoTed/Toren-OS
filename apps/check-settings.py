@@ -32,6 +32,11 @@ And the page Language and keyboard, on a disk:
 
 11. The Apps menu opens the page itself. A press on Swedish changes the layout in this window and in the
     shell, and one on Svenska the language. Both are there after a restart, also in the text console.
+
+And the page Display:
+
+12. A press on 150 % shows it at once, in the desktop and in this window. Without an answer it goes away
+    after 15 seconds. Pressed again and answered with Super+K, it stays and is saved.
 """
 import os
 import pathlib
@@ -133,7 +138,7 @@ def open_logs(toren):
 
 
 def check_time(toren):
-    focus(toren, "Date and time")
+    focus(toren, "Time")
     toren.key("ret")
     toren.wait_for("Label", "UTC (+00:00)")
     for letter in "stock":
@@ -264,7 +269,38 @@ def check_logs(iso, folder):
         check_time(toren)
 
 
+def check_scale(iso):
+    with Toren(iso) as toren:
+        def drawn_at(percent):
+            wait_text(toren, 0, f"gui-control-server: scale {percent}%".encode())
+            toren.wait(lambda nodes: any(n.name == f"{percent} %" and "selected" in n.flags for n in nodes))
+
+        toren.shell("mkdir /user")
+        toren.launch("settings")
+        focus(toren, "Display")
+        toren.key("ret")
+        toren.wait_for("Button", "Automatic")
+        began = time.monotonic()
+        focus(toren, "150 %")
+        toren.key("ret")
+        drawn_at(150)
+        time.sleep(16)
+        toren.wait(lambda nodes: not any(n.name == "150 %" and "selected" in n.flags for n in nodes))
+        print(f"Settings: a size on trial goes away by itself ({time.monotonic() - began:.0f} s in all)")
+        toren.key("ret")
+        drawn_at(150)
+        time.sleep(1)
+        toren.key("meta_l", "k")
+        time.sleep(16)
+        drawn_at(150)
+        mark = len(toren.transcript)
+        command(toren, "settings get display.scale")
+        wait_text(toren, mark, b"\n150\r")
+        print("Settings: Super+K keeps the size, in the open window")
+
+
 def main(iso):
+    check_scale(iso)
     with tempfile.TemporaryDirectory(prefix="toren-settings-") as folder:
         check_language(iso, folder)
         check_logs(iso, folder)

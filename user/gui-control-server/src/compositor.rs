@@ -178,6 +178,12 @@ impl Client {
         self.resize.active
     }
 
+    /// Whether the client has to hear of the scale in use.
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn outdated(&self) -> bool {
+        self.resize.outdated()
+    }
+
     pub fn prompt(&self) -> bool {
         self.close.prompt()
     }
@@ -383,9 +389,15 @@ pub trait PixelTransport<T> {
         area: Damage,
         damage: Damage,
     ) -> Result<CopyResult, Error>;
-    /// Show the staged frame. `Some` means it is on the screen and kept, so
+    /// Show the staged frame, drawn for `scale` percent. `Some` means it is on the screen and kept, so
     /// the next one may damage less than the window.
-    fn present(&mut self, client: u64, area: Damage, damage: Damage) -> Result<Option<u64>, Error>;
+    fn present(
+        &mut self,
+        client: u64,
+        area: Damage,
+        scale: u16,
+        damage: Damage,
+    ) -> Result<Option<u64>, Error>;
     /// The app's size wish arrived (ADR-0033 section 8). Returns the
     /// clamped first size in physical pixels, if the transport places windows.
     fn size_wish(&mut self, _client: u64, _spec: SizeSpec) -> Option<(u32, u32)> {
@@ -856,7 +868,7 @@ impl<T> Compositor<T> {
                 let ack = client.resize.ack(configure_serial);
                 let geometry = ack.unwrap_or(client.geometry());
                 let state_only =
-                    damage.is_empty() && ack.is_some() && geometry.area == client.geometry().area;
+                    damage.is_empty() && ack.is_some() && geometry.shows_same(client.geometry());
                 let deferred = !state_only && ack.is_some() && client.prompt();
                 let registration = self
                     .buffers
@@ -1018,9 +1030,9 @@ impl<T> Compositor<T> {
         }
         let presented = match reply.staged {
             Some((area, damage)) => {
-                let presented = transport.present(client.id, area, damage)?;
-                let epoch = reply.resized.unwrap_or(client.geometry()).epoch;
-                client.kept = presented.map(|_| epoch);
+                let geometry = reply.resized.unwrap_or(client.geometry());
+                let presented = transport.present(client.id, area, geometry.scale, damage)?;
+                client.kept = presented.map(|_| geometry.epoch);
                 presented
             }
             None => None,
@@ -1171,7 +1183,13 @@ mod tests {
             matches!(notification, Buffer::Valid(_))
         }
 
-        fn present(&mut self, _: u64, _: Damage, damage: Damage) -> Result<Option<u64>, Error> {
+        fn present(
+            &mut self,
+            _: u64,
+            _: Damage,
+            _: u16,
+            damage: Damage,
+        ) -> Result<Option<u64>, Error> {
             assert_eq!(self.4, Some(damage));
             self.0.set(self.2.take());
             Ok(self.5)

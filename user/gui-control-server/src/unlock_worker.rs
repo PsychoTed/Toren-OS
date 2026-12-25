@@ -30,8 +30,12 @@ const UNLOCK: u64 = 2;
 
 /// What the worker found out.
 pub enum Answer {
-    /// `None`: nobody asks. Otherwise whether it needs a password.
-    Look(Option<bool>),
+    Look {
+        /// `None`: nobody asks. Otherwise whether it needs a password.
+        asks: Option<bool>,
+        /// Whether the system is unlocked now; `None` if the file service did not say.
+        unlocked: Option<bool>,
+    },
     /// A message ID of `unlock_view` if the system stays locked.
     Unlock(Result<(), &'static str>),
 }
@@ -153,7 +157,7 @@ extern "C" fn worker_main(arg: u64) -> ! {
             // SAFETY: the desktop signalled a request, and leaves the slot alone until it hears.
             let slot = unsafe { &mut *SLOT.0.get() };
             let answer = if slot.kind == LOOK {
-                Answer::Look(look(files))
+                look(files)
             } else {
                 Answer::Unlock(unlock(files, slot))
             };
@@ -168,13 +172,14 @@ extern "C" fn worker_main(arg: u64) -> ! {
     libtoren::thread_exit()
 }
 
-fn look(files: Handle) -> Option<bool> {
+fn look(files: Handle) -> Answer {
     let mut storage = [0; HEADER + 4];
-    let packet = call(files, &mut storage, protocol::SYSTEM_ASKED, 0, LOOK_NS).ok()?;
-    match packet.payload {
-        [1, password] => Some(*password != 0),
-        _ => None,
-    }
+    let packet = call(files, &mut storage, protocol::SYSTEM_ASKED, 0, LOOK_NS);
+    let (asks, unlocked) = match packet.as_ref().map(|packet| packet.payload) {
+        Ok([asked, password, open]) => ((*asked == 1).then_some(*password != 0), Some(*open == 1)),
+        _ => (None, None),
+    };
+    Answer::Look { asks, unlocked }
 }
 
 fn unlock(files: Handle, slot: &mut Slot) -> Result<(), &'static str> {

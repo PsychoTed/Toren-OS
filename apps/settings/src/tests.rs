@@ -3,6 +3,7 @@
 //! service's own strict parser.
 
 use crate::appearance::{Answer, Job, Page, Worker};
+use crate::display::Display;
 use crate::export::{snapshot, theme_file};
 use crate::locale::Locale;
 use crate::theme;
@@ -13,7 +14,9 @@ use toren_gui::app::*;
 use toren_settings::import::{Look, Outcome, Trial};
 use toren_settings::logs::{self, Trouble};
 use toren_settings::reader::Rejection;
-use toren_settings::{HardwareClock, Key, Theme, ThemeId, ThemeResult, Value, Values, defaults};
+use toren_settings::{
+    HardwareClock, Key, Scale, Theme, ThemeId, ThemeResult, Value, Values, defaults,
+};
 use toren_time::Zone;
 
 fn look() -> Values {
@@ -169,7 +172,7 @@ fn open_page<L: Fn() -> Option<Values>>(
     let now = Arc::new(Mutex::new(("en", Layout::Us)));
     let locale = logs.clone().map(|calls| locale(calls, now));
     Ui::new(
-        Page::new(look, worker, time, locale, logs),
+        Page::new(look, worker, None, time, locale, logs),
         environment,
         size,
     )
@@ -799,7 +802,7 @@ fn without_the_settings_service_the_time_page_says_so() {
     let mut page = TimePage::new("en");
     *page.settings.lock().unwrap() = None;
     press(&mut page.ui, "Logs");
-    press(&mut page.ui, "Date and time");
+    press(&mut page.ui, "Time");
     let status = status(&page.ui);
     assert!(status.starts_with("The settings service"), "{status}");
     press(&mut page.ui, "More options");
@@ -861,7 +864,7 @@ impl LocalePage {
         let other = LogCalls::default();
         let time = Time::new(other.clone(), || Reading::UNKNOWN);
         let locale = locale(calls.clone(), now.clone());
-        let page = Page::new(look, None, Some(time), Some(locale), Some(other));
+        let page = Page::new(look, None, None, Some(time), Some(locale), Some(other));
         let mut ui = Ui::new(page, environment, THEMES).unwrap();
         ui.set_page("localisation");
         Self {
@@ -971,6 +974,140 @@ fn the_language_page_fits_in_every_language() {
             let lines = label.name.chars().count().div_ceil(62);
             let height = label.bounds.height as usize;
             assert!(lines * 22 <= height, "{language}: {}", label.name);
+        }
+    }
+}
+
+/// The page Display, with every other page there is.
+struct DisplayPage {
+    ui: Ui<Page<ReadLook, Calls, LogCalls>>,
+    calls: Calls,
+    now: Arc<Mutex<Option<Scale>>>,
+    time: std::time::Duration,
+}
+
+impl DisplayPage {
+    fn new(language: &'static str, now: Option<Scale>) -> Self {
+        let environment = Environment {
+            language,
+            translations: &crate::TRANSLATIONS,
+            keyboard: Layout::Us,
+            palette: Palette::NIGHT,
+            fonts: Vec::new(),
+        };
+        let (calls, now) = (Calls::default(), Arc::new(Mutex::new(now)));
+        let shown = now.clone();
+        let display = Display::new(calls.clone(), move || *shown.lock().unwrap());
+        let logs = LogCalls::default();
+        let time = Time::new(logs.clone(), || Reading::UNKNOWN);
+        let locale = locale(logs.clone(), Arc::new(Mutex::new(("en", Layout::Us))));
+        let look: ReadLook = || Some(look());
+        let page = Page::new(
+            look,
+            Some(Calls::default()),
+            Some(display),
+            Some(time),
+            Some(locale),
+            Some(logs),
+        );
+        let mut ui = Ui::new(page, environment, THEMES).unwrap();
+        let nodes = ui.semantics().into_iter();
+        let mut buttons = nodes.filter(|n| n.role == SemanticRole::Button);
+        let name = buttons.nth(1).unwrap().name;
+        press(&mut ui, &name);
+        Self {
+            ui,
+            calls,
+            now,
+            time: std::time::Duration::ZERO,
+        }
+    }
+
+    fn asked(&self) -> Vec<Scale> {
+        let jobs = std::mem::take(&mut self.calls.0.lock().unwrap().0);
+        let scale = |job| match job {
+            Job::Scale(scale) => scale,
+            other => panic!("{other:?}"),
+        };
+        jobs.into_iter().map(scale).collect()
+    }
+
+    /// A second passes.
+    fn wait(&mut self) {
+        self.ui.tick(self.time);
+        self.time += std::time::Duration::from_secs(1);
+        self.ui.tick(self.time);
+    }
+
+    fn answer(&mut self, shown: bool) -> String {
+        self.calls.0.lock().unwrap().1.push(Answer::Scale(shown));
+        self.wait();
+        assert!(self.calls.0.lock().unwrap().1.is_empty(), "not polled");
+        status(&self.ui)
+    }
+
+    /// The chosen size, without the page's own button at the top.
+    fn chosen(&self) -> Vec<String> {
+        let nodes = self.ui.semantics().into_iter();
+        let nodes = nodes.filter(|n| n.role == SemanticRole::Button && n.selected);
+        nodes.skip(1).map(|n| n.name).collect()
+    }
+}
+
+#[test]
+fn a_press_on_a_size_tries_it_and_the_page_follows_the_desktop() {
+    let percent = |n| Scale::percent(n).unwrap();
+    let mut page = DisplayPage::new("en", Some(Scale::AUTO));
+    assert_eq!(page.chosen(), ["Automatic"]);
+    press(&mut page.ui, "150 %");
+    assert_eq!(page.asked(), [percent(150)]);
+    // Presses meanwhile: the last one is done after it.
+    press(&mut page.ui, "175 %");
+    press(&mut page.ui, "200 %");
+    assert!(page.asked().is_empty());
+    *page.now.lock().unwrap() = Some(percent(150));
+    assert_eq!(page.answer(true), "");
+    assert_eq!(page.chosen(), ["150 %"]);
+    assert_eq!(page.asked(), [percent(200)]);
+    *page.now.lock().unwrap() = Some(percent(200));
+    assert_eq!(page.answer(true), "");
+    assert_eq!(page.chosen(), ["200 %"]);
+    // Nobody has answered the desktop's question.
+    *page.now.lock().unwrap() = Some(Scale::AUTO);
+    page.wait();
+    assert_eq!(page.chosen(), ["Automatic"]);
+
+    press(&mut page.ui, "125 %");
+    let failed = "The size could not be changed. Try again.";
+    assert_eq!(page.answer(false), failed);
+    press(&mut page.ui, "125 %");
+    assert_eq!(status(&page.ui), "");
+}
+
+#[test]
+fn without_the_settings_service_the_display_page_says_so() {
+    let page = DisplayPage::new("en", None);
+    assert!(page.chosen().is_empty());
+    assert!(status(&page.ui).starts_with("The settings service does not answer"));
+}
+
+#[test]
+fn the_display_page_fits_in_every_language() {
+    for language in ["en", "sv", "de", "fr"] {
+        let page = DisplayPage::new(language, Some(Scale::AUTO));
+        let nodes = page.ui.semantics();
+        for node in &nodes {
+            let b = node.bounds;
+            assert!(
+                b.x + b.width <= THEMES.width as _ && b.y + b.height <= THEMES.height as _,
+                "{language}: {node:?}"
+            );
+            let lines = node.name.chars().count().div_ceil(match node.role {
+                SemanticRole::Label => 62,
+                SemanticRole::Button => (b.width as usize - 8) / 8,
+                _ => continue,
+            });
+            assert!(lines * 22 <= b.height as usize, "{language}: {node:?}");
         }
     }
 }
