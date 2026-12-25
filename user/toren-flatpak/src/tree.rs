@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 
 const BAD: Error = Error::Malformed("folder");
 const DEPTH: usize = 64;
-/// The largest runtimes have some 30,000. One small folder that is named in itself many times could make billions.
+/// The largest runtimes have some 60,000. One small folder that is named in itself many times could make billions.
 const ENTRIES: usize = 400_000;
 const NAME_MAX: usize = 255;
 

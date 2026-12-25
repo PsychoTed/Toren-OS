@@ -67,13 +67,29 @@ So one signature covers everything, and it does not matter which server or cache
 ## Steps, one small pull request each
 
 1. `user/toren-flatpak`: reads and checks a repository. **Built,** tested against a repository that Flatpak's own tools made.
-2. **Try real apps on a Linux machine first.** Fetch some from Flathub with step 1 and run them through the Linux library's test host. This shows early whether the runtimes work, before anything is built on
-   top of them.
+2. **Try real apps first,** before anything is built on top of them. **Done by hand,** see [below](#what-real-apps-showed).
 3. The package service, with a shell command: install, list, remove. Needs downloads that go to the disk as they come, and several files over one connection. `toren-web` has neither.
 4. Linux programs with a root made of several folders: the runtime as `/usr`, the app as `/app`, both only to read, and the app's own data. Together with step 4 of ADR-0063, which needs the same for Chromium.
-5. Installed apps in the Apps menu, with their own icon, started without a terminal.
-6. The window: the list, search, what an app asks for, install with progress, remove.
-7. Updates. Then what more apps need: a session bus, and portals to Toren's own dialogs.
+   What an app expects there besides its files is made at the start: a user in `/etc/passwd`, a `machine-id`, and the variables that point into `/app`.
+5. A session bus for each app. Most KDE apps end without one.
+6. Installed apps in the Apps menu, with their own icon, started without a terminal.
+7. The window: the list, search, what an app asks for, install with progress, remove.
+8. Updates. Then portals to Toren's own dialogs, and a way for apps to load pictures (see below).
+
+### What real apps showed
+
+2026-12-25, with Flathub's own server. The signature, both lists and everything fetched were right at the first try, with the code of step 1: 4,397 apps for x86-64, 2,626 of them verified. Three runtimes and six apps were
+unpacked. The runtimes take 225 to 372 MB to fetch and have up to 57,000 files and folders, the apps 1 to 3 MB.
+
+The apps ran on Toren in QEMU, unchanged, with the files that they and their runtime open, at `/app` and `/usr` of `/linux`. They were started from the terminal by a script that sets the variables. On a real computer none was tried.
+
+| App | Runtime | On Toren |
+|---|---|---|
+| GNOME Calculator | GNOME 51 | Runs, and computes what is typed |
+| GNOME Text Editor, GNOME Clocks | GNOME 51 | The window opens. Nothing more was tried |
+| KCalc | KDE 6.11 | The window opens |
+| KMines | KDE 6.11 | The window opens, but only with a session bus (`dbus-daemon` from the GNOME runtime, added by hand) and a user in `/etc/passwd` |
+| Mousepad | freedesktop 26.08 | Not tried. It ends on Linux too when it is started like this: the runtime loads pictures in a second program inside a sandbox, and asks `bwrap` or Flatpak's portal for that |
 
 ## Alternatives considered
 
@@ -95,7 +111,8 @@ So one signature covers everything, and it does not matter which server or cache
 
 ## To check
 
-- Flathub's own files. This was built without access to their server, so their key, the sizes and whether every app and runtime has a delta from nothing are not confirmed.
+- Whether every app and runtime has a delta from nothing. All nine that were fetched have one.
+- How long a start takes on a real computer, and with a runtime that lies on the disk as a whole.
 
 ## Sources
 
