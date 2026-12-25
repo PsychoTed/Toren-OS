@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! A process that works for the apps of a managed desktop, on an endpoint of its own: the theme
-//! import worker ([`super::theme_import`]) and the log worker ([`super::log_worker`]).
+//! import worker ([`super::theme_import`]) and the log worker ([`super::log_worker`]). The one that starts
+//! installed apps ([`super::installed_apps`]) works for the desktop itself.
 //!
 //! The kernel holds a sender while it has the [`Worker`]. When that and the apps' are gone, the
 //! worker sees its last sender go and exits. A crashed worker is started again on the same

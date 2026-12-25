@@ -10,7 +10,7 @@ use crate::ipc::{self, Deadline, Pending, Received};
 use crate::process::{Process, SpawnError};
 use crate::programs::session_worker::Worker;
 use crate::programs::spawn::ChildRecordRef;
-use crate::programs::{log_worker, theme_import};
+use crate::programs::{installed_apps, log_worker, theme_import};
 use crate::mm::tryarc::TryArc;
 use crate::sysinfo::SystemInfoCap;
 use crate::{arch, display, sched, syscall};
@@ -178,7 +178,8 @@ pub(super) fn start(module: &'static Module) -> Result<Arc<Process>, StartError>
     let claim = display::claim_session().map_err(StartError::Display)?;
     // Without memory for it the desktop runs, and Linux programs get no windows.
     let windows = Windows::create();
-    let compositor = launch_compositor(module, claim, object, windows.as_ref())?;
+    let installed = installed_apps::start();
+    let compositor = launch_compositor(module, claim, object, windows.as_ref(), installed.as_ref())?;
     let importer = theme_import::start();
     log_worker::apply_saved_choice();
     let started = arch::monotonic_ns();
@@ -187,14 +188,14 @@ pub(super) fn start(module: &'static Module) -> Result<Arc<Process>, StartError>
         let mut admission = Admission::default();
         let mut budget = RestartBudget::default();
         let (mut current, mut receiver, mut started) = (original, receiver, started);
-        let (mut importer, mut windows) = (importer, windows);
+        let (mut importer, mut windows, mut installed) = (importer, windows, installed);
         loop {
             serve(&table, receiver, &mut admission, importer.as_ref(), windows.as_ref(), &|| {
                 current.status().is_some()
             });
             current.wait_for_exit();
-            // Its worker ends with it; a new desktop gets a new one.
-            drop(importer.take());
+            // Its workers end with it; a new desktop gets new ones.
+            drop((importer.take(), installed.take()));
             let reservation = display::take_restart_at(current.id);
             drop(current);
             let Some((claim, exited_at)) = reservation else {
@@ -208,7 +209,8 @@ pub(super) fn start(module: &'static Module) -> Result<Arc<Process>, StartError>
                 break;
             };
             windows = Windows::create();
-            match launch_compositor(module, claim, object, windows.as_ref()) {
+            installed = installed_apps::start();
+            match launch_compositor(module, claim, object, windows.as_ref(), installed.as_ref()) {
                 Ok(replacement) => {
                     started = arch::monotonic_ns();
                     current = replacement;
@@ -233,6 +235,7 @@ fn launch_compositor(
     claim: display::Claimed,
     object: Object,
     windows: Option<&Windows>,
+    installed: Option<&Worker>,
 ) -> Result<Arc<Process>, StartError> {
     // The desktop alone may power off or restart (its Apps menu and SAK
     // view): SEND only, so it can never hand the right to an app.
@@ -245,7 +248,7 @@ fn launch_compositor(
     // and `settings-desktop`, the only way to write the desktop layout. The
     // managed compositor alone gets the latter, again at every restart.
     let mut grants = alloc::vec::Vec::new();
-    if grants.try_reserve_exact(8).is_err() {
+    if grants.try_reserve_exact(9).is_err() {
         display::abandon();
         return Err(StartError::NoMemory);
     }
@@ -254,6 +257,7 @@ fn launch_compositor(
     // The two numbers in its bar, and no more than them: the process list is the Performance app's.
     grants.extend(totals_grant());
     grants.extend(windows.map(Windows::compositor_grant));
+    grants.extend(installed.map(Worker::app_grant));
     grants.extend(crate::settings::client_grant());
     grants.extend(crate::settings::client_grant().and(crate::settings::desktop_grant()));
     // The file dialog service (ADR-0037), when the ISO has it and the file
@@ -892,4 +896,5 @@ pub(crate) fn test() -> bool {
             sched::SpawnError::TooManyThreads,
         ))) == syscall::WOULD_BLOCK;
     errors && test_restart_budget() && run() == Some(true) && theme_import::test() && log_worker::test()
+        && installed_apps::test()
 }

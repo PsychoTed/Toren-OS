@@ -4,7 +4,9 @@
 //! - `tfs`, for every ordinary client (the shell, the terminal, later apps): the whole volume
 //!   except the protected directories;
 //! - `tfs-settings`, for `settings-server` alone: only the settings directories;
-//! - `tfs-secrets`, for `vm-host` alone: only [`SECRETS_ROOT`] (ADR-0048).
+//! - `tfs-secrets`, for `vm-host` alone: only [`SECRETS_ROOT`] (ADR-0048);
+//! - `tfs-apps`, for the worker that starts installed apps from the desktop (ADR-0065): it reads
+//!   [`INSTALLED_ROOT`] and makes and opens the apps' own folders in [`LINUX_APPS_ROOT`].
 //!
 //! The powerbox's own sender on `tfs-powerbox` (badge 0, ADR-0037) is an ordinary client that
 //! may also use the powerbox's private directory ([`POWERBOX_ROOT`]), where it keeps the grants
@@ -18,7 +20,7 @@
 //! exactly one parent, so a path that resolves at all names the same object as its normalized
 //! form; one that does not resolve fails in TFS anyway.
 
-use crate::protocol::{DISKS, ERR_DENIED, LIST, MKDIR, READ, REMOVE};
+use crate::protocol::{DISKS, ERR_DENIED, LIST, MKDIR, READ, REMOVE, TREE, TREE_TO_READ};
 #[cfg(test)]
 use crate::protocol::{RENAME, WRITE};
 
@@ -55,6 +57,9 @@ pub const PROTECTED_ROOTS: &[&[u8]] = &[
 /// never sees another app's data. The app's own grant starts below it.
 pub const APPS_ROOT: &[u8] = b"/user/apps";
 
+/// The part of [`APPS_ROOT`] for installed Linux programs, with a folder for each.
+pub const LINUX_APPS_ROOT: &[u8] = b"/user/apps/linux";
+
 /// Installed programs (ADR-0065). Whoever installs has the whole folder as a tree, and only one at a time does.
 pub const INSTALLED_ROOT: &[u8] = b"/apps";
 
@@ -78,6 +83,8 @@ pub enum Access {
     Powerbox,
     /// `tfs-secrets`: only inside [`SECRETS_ROOT`], plus creating the directory above it.
     Secrets,
+    /// `tfs-apps`: only what starting an installed app takes ([`check_apps`]).
+    Apps,
 }
 
 /// Where a path lies relative to the protected directories.
@@ -194,9 +201,48 @@ pub fn hidden(access: Access, path: &[u8]) -> Option<&'static [u8]> {
     (access != Access::Secrets && path[..len] == *above).then_some(*name)
 }
 
+/// May a request `op` on `path` come through `tfs-apps`? It reads the installed programs, of which it
+/// can hand on a folder that nobody changes, and hands on the folder of one app in
+/// [`LINUX_APPS_ROOT`], which it can make.
+fn check_apps(op: u32, path: &[u8]) -> Option<bool> {
+    let (path, len) = parts(path)?;
+    let path = &path[..len];
+    let (installed, installed_len) = parts(INSTALLED_ROOT)?;
+    if path.starts_with(&installed[..installed_len]) {
+        return Some(matches!(op, LIST | READ | TREE_TO_READ));
+    }
+    let (own, own_len) = parts(LINUX_APPS_ROOT)?;
+    let own = &own[..own_len];
+    let one_app = path.starts_with(own) && len > own_len;
+    let above = own.starts_with(path) && len > 0;
+    Some(match op {
+        MKDIR => one_app || above,
+        TREE => one_app,
+        _ => false,
+    })
+}
+
+/// May `TREE` or `TREE_TO_READ` (`op`) of `path` come through an endpoint with `access`? Whether the
+/// folder can be a tree at all is for [`check_tree`].
+pub fn check_open_tree(access: Access, op: u32, path: &[u8]) -> Result<(), u32> {
+    let allowed = match access {
+        Access::General => true,
+        Access::Apps => check_apps(op, path).unwrap_or(false),
+        Access::Settings | Access::Powerbox | Access::Secrets => false,
+    };
+    if allowed { Ok(()) } else { Err(ERR_DENIED) }
+}
+
 /// May a request `op` on `paths` (one path, two for `RENAME`, none for `DISKS`) come through an
 /// endpoint with `access`? `Err(ERR_DENIED)` if not.
 pub fn check(access: Access, op: u32, paths: &[&[u8]]) -> Result<(), u32> {
+    if access == Access::Apps {
+        // Nothing that takes two paths, or none, starts an app.
+        return match paths {
+            [path] if check_apps(op, path) == Some(true) => Ok(()),
+            _ => Err(ERR_DENIED),
+        };
+    }
     let mut allowed = true;
     for path in paths {
         let place = place(path).ok_or(ERR_DENIED)?;
@@ -222,7 +268,7 @@ pub fn check(access: Access, op: u32, paths: &[&[u8]]) -> Result<(), u32> {
             // A secret is for its one service, and that service has no other business here.
             (Access::Secrets, Place::Secret) => true,
             (Access::Secrets, Place::Above) => op == MKDIR,
-            (_, Place::Secret) | (Access::Secrets, _) => false,
+            (_, Place::Secret) | (Access::Secrets | Access::Apps, _) => false,
         };
     }
     // The disk list is not these services' business.
@@ -410,6 +456,57 @@ mod tests {
         assert!(ok(Access::Secrets, MKDIR, &[b"/system"]));
         assert!(!ok(Access::Secrets, LIST, &[b"/system"]));
         assert!(!ok(Access::Secrets, DISKS, &[]));
+    }
+
+    #[test]
+    fn the_worker_that_starts_apps_reaches_only_them() {
+        const APP: &[u8] = b"/apps/linux/org.kde.kmines/1/metadata";
+        const RUNTIME: &[u8] = b"/apps/runtimes/org.kde.Platform/6.10/1/files";
+        const DATA: &[u8] = b"/user/apps/linux/org.kde.kmines/data";
+        let tree = |op, path| check_open_tree(Access::Apps, op, path).is_ok();
+        for path in [&b"/apps"[..], APP, RUNTIME] {
+            for op in [LIST, READ] {
+                assert!(ok(Access::Apps, op, &[path]), "op {op} {path:?}");
+            }
+            for op in [WRITE, MKDIR, REMOVE] {
+                assert!(!ok(Access::Apps, op, &[path]), "op {op} {path:?}");
+            }
+            assert!(tree(TREE_TO_READ, path) && !tree(TREE, path), "{path:?}");
+        }
+        // The apps' own folders: made and handed on, and not looked into.
+        for path in [&b"/user"[..], b"/user/apps", b"/user/apps/linux", DATA] {
+            assert!(ok(Access::Apps, MKDIR, &[path]), "{path:?}");
+            for op in [LIST, READ, WRITE, REMOVE] {
+                assert!(!ok(Access::Apps, op, &[path]), "op {op} {path:?}");
+            }
+            assert_eq!(tree(TREE, path), path == DATA, "{path:?}");
+            assert!(!tree(TREE_TO_READ, path), "{path:?}");
+        }
+        for path in [
+            &b"/"[..],
+            b"/readme.txt",
+            b"/linux/bin/sh",
+            b"/apps2",
+            b"/apps/../user/letter.txt",
+            b"/user/letter.txt",
+            b"/user/apps/toren/clock",
+            b"/user/apps/linux/../../letter.txt",
+            b"/user/settings/a.conf",
+            b"/system/secrets/wifi",
+            b"/config/powerbox/grants",
+        ] {
+            for op in [LIST, READ, WRITE, MKDIR, REMOVE] {
+                assert!(!ok(Access::Apps, op, &[path]), "op {op} {path:?}");
+            }
+            assert!(!tree(TREE, path) && !tree(TREE_TO_READ, path), "{path:?}");
+        }
+        assert!(!ok(Access::Apps, RENAME, &[APP, DATA]));
+        assert!(!ok(Access::Apps, DISKS, &[]));
+        // The others open trees as before: an ordinary client, and nobody else.
+        assert!(check_open_tree(Access::General, TREE, b"/linux").is_ok());
+        for access in [Access::Settings, Access::Powerbox, Access::Secrets] {
+            assert!(check_open_tree(access, TREE, b"/linux").is_err());
+        }
     }
 
     #[test]

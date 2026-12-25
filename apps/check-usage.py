@@ -69,6 +69,14 @@ class Bar:
         toren.button(False)
 
 
+def last_names_first(toren):
+    """Sort by name, from the end: the list shows nine rows, and this app and the shell are among the last names."""
+    toren.click(toren.find("Button", "Program"))
+    toren.wait(lambda nodes: any(n.name == "Smallest first" for n in nodes))
+    toren.click(toren.find("Button", "Program"))
+    return toren.wait(lambda nodes: any(n.name == "Largest first" for n in nodes))
+
+
 def check_bar(iso):
     with Toren(iso) as toren:
         toren.app = "usage"
@@ -92,8 +100,11 @@ def check_bar(iso):
         def alone_and_in_front(name):
             """The one window takes a click where a window that was opened from the menu has its content."""
             toren.content = LAUNCHED
-            toren.click(toren.find("Button", name))
-            toren.wait(lambda nodes: any(n.name in ("Smallest first", "Largest first") for n in nodes))
+            if name == "Program":
+                last_names_first(toren)
+            else:
+                toren.click(toren.find("Button", name))
+                toren.wait(lambda nodes: any(n.name == "Largest first" for n in nodes))
             assert program(toren.tree(), "usage")[-1] == "1", rows(toren.tree())
 
         alone_and_in_front("Program")
@@ -145,8 +156,7 @@ def check(iso, picture):
 
         # By name, so that no row moves before the click.
         toren.home()
-        toren.click(toren.find("Button", "Program"))
-        nodes = toren.wait(lambda nodes: any(n.name == "Smallest first" for n in nodes))
+        nodes = last_names_first(toren)
         toren.click(next(n for n in nodes if n.role == "ListItem" and n.name.startswith("usage,")))
         toren.wait(lambda nodes: any(n.role == "Label" and re.match(r"Chosen program: \d+ %$", n.name) for n in nodes))
         print("usage: a selected program has its share under the graphs")

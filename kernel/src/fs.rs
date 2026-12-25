@@ -52,6 +52,9 @@ const POWERBOX_CAP: &str = "tfs-powerbox";
 /// The fifth endpoint (ADR-0048): calls on it reach only the directory for secrets, and calls on
 /// the others never do. Only `vm-host` gets a sender ([`secrets_grant`]).
 const SECRETS_CAP: &str = "tfs-secrets";
+/// The sixth endpoint (ADR-0065): what starting an installed app takes, for the worker that does it
+/// from the desktop ([`apps_grant`]).
+const APPS_CAP: &str = "tfs-apps";
 /// The partition server's block service endpoint (the Toren partition), in its
 /// and the file server's startup blocks.
 const BLOCK_CAP: &str = "block";
@@ -314,6 +317,8 @@ struct Service {
     settings_send: u32,
     secrets: TryArc<Endpoint>,
     secrets_send: u32,
+    apps: TryArc<Endpoint>,
+    apps_send: u32,
     /// The unlock endpoint and the kernel's sender on it ([`unlock_grant`]).
     unlock: TryArc<Endpoint>,
     unlock_send: u32,
@@ -389,6 +394,9 @@ fn create() -> Result<Service, Error> {
     let secrets = Endpoint::create().ok_or(Error::NoMemory)?;
     let secrets_send = holder.insert_root(Object::Endpoint(secrets.clone()), rights::SEND, 0).map_err(|_| Error::NoMemory)?;
     let secrets_grant = Grant { name: SECRETS_CAP, object: Object::Endpoint(secrets.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
+    let apps = Endpoint::create().ok_or(Error::NoMemory)?;
+    let apps_send = holder.insert_root(Object::Endpoint(apps.clone()), rights::SEND, 0).map_err(|_| Error::NoMemory)?;
+    let apps_grant = Grant { name: APPS_CAP, object: Object::Endpoint(apps.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
     let unlock = Endpoint::create().ok_or(Error::NoMemory)?;
     let unlock_send = holder.insert_root(Object::Endpoint(unlock.clone()), rights::SEND, 0).map_err(|_| Error::NoMemory)?;
     let unlock_grant = Grant { name: UNLOCK_CAP, object: Object::Endpoint(unlock.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
@@ -420,9 +428,9 @@ fn create() -> Result<Service, Error> {
     let server = match &disk {
         Some((block, _)) => {
             let to_disk = Grant { name: BLOCK_CAP, object: Object::Endpoint(block.clone()), rights: rights::SEND | rights::GRANT, under: None, flags: 0 };
-            crate::programs::start_module_with_boot_modules(server, args, &[grant, settings_grant, secrets_grant, unlock_grant, powerbox_grant, to_disk], wallpaper.as_slice())
+            crate::programs::start_module_with_boot_modules(server, args, &[grant, settings_grant, secrets_grant, apps_grant, unlock_grant, powerbox_grant, to_disk], wallpaper.as_slice())
         }
-        None => crate::programs::start_module_with_boot_modules(server, args, &[grant, settings_grant, secrets_grant, unlock_grant, powerbox_grant], wallpaper.as_slice()),
+        None => crate::programs::start_module_with_boot_modules(server, args, &[grant, settings_grant, secrets_grant, apps_grant, unlock_grant, powerbox_grant], wallpaper.as_slice()),
     }
     .map_err(Error::Start)?;
     // Argon2id's working memory is mapped only while a password slot is
@@ -438,7 +446,7 @@ fn create() -> Result<Service, Error> {
     }
     // Lives as long as the kernel: the service is never torn down.
     let holder = Box::leak(Box::new(holder));
-    Ok(Service { endpoint, holder, send, settings, settings_send, secrets, secrets_send, unlock, unlock_send, powerbox, powerbox_send, server })
+    Ok(Service { endpoint, holder, send, settings, settings_send, secrets, secrets_send, apps, apps_send, unlock, unlock_send, powerbox, powerbox_send, server })
 }
 
 /// What the heap of `tfs-server` maps at a time (user/tfs-server/src/heap.rs).
@@ -772,6 +780,15 @@ pub fn secrets_grant() -> Result<Grant<'static>, Error> {
     let guard = SERVICE.lock();
     let service = guard.as_ref().ok_or(Error::NoMemory)?;
     Ok(Grant { name: SECRETS_CAP, object: Object::Endpoint(service.secrets.clone()), rights: rights::SEND, under: Some((service.holder, service.secrets_send)), flags: 0 })
+}
+
+/// A send-only grant for the worker that starts installed apps (`crate::programs::installed_apps`) and nobody
+/// else. A shell takes it for the file service, which answers what an app's start takes and refuses the rest.
+pub fn apps_grant() -> Result<Grant<'static>, Error> {
+    start()?;
+    let guard = SERVICE.lock();
+    let service = guard.as_ref().ok_or(Error::NoMemory)?;
+    Ok(Grant { name: CAP, object: Object::Endpoint(service.apps.clone()), rights: rights::SEND, under: Some((service.holder, service.apps_send)), flags: 0 })
 }
 
 /// A send-only grant on the unlock endpoint: for the boot module `unlock`
