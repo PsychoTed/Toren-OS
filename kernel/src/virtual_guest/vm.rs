@@ -257,6 +257,8 @@ pub struct Vm {
     memory: Memory,
     /// The CPU is Intel's, and the guest knows.
     intel: bool,
+    /// See [`emulated_flags_race`].
+    not_on_first: bool,
     stop: TryArc<Stop>,
     /// A thread is in `vm_run`, and `cpu` is its.
     busy: AtomicBool,
@@ -317,6 +319,10 @@ impl Vm {
     }
 
     fn run_cpu(&self, cpu: &mut Cpu, process: &crate::process::Process, answer: u64) -> Result<Exit, u64> {
+        if self.not_on_first {
+            // Also when it is elsewhere now: it could be moved between two turns.
+            crate::sched::stay_on(1);
+        }
         let mut answer = Some(answer);
         loop {
             if self.stop.stopped.load(Ordering::SeqCst) {
@@ -379,6 +385,10 @@ impl Vm {
     fn burst(&self, cpu: &mut Cpu, pid: u64, answer: &mut Option<u64>) -> Result<Burst, X86VcpuError> {
         crate::sync::without_interrupts(|| {
             self.stop.running_on.store(arch::cpu_index(), Ordering::SeqCst);
+            #[cfg(feature = "selftest")]
+            if self.not_on_first && arch::cpu_index() == 0 {
+                ON_FIRST.store(true, Ordering::Relaxed);
+            }
             let result = if self.stop.stopped.load(Ordering::SeqCst) { Ok(Burst::Revoked) } else { self.enter(cpu, pid, answer) };
             self.stop.running_on.store(NO_CPU, Ordering::SeqCst);
             // An interrupt that the CPU has already taken. Any other waits until they are enabled.
@@ -577,6 +587,14 @@ pub(super) fn supported() -> Option<X86NestedPagingFormat> {
     }.then_some(format)
 }
 
+/// QEMU without KVM (8.2 to 10.2 at least) keeps flags of its first CPU that every CPU writes to when it loads
+/// floating point registers (`cpu_clear_ignne`), without a lock. One of them says that a guest's addresses go through
+/// the nested page tables. If it changes in the same moment, the guest runs without them, or the host with them, and
+/// the guest ends (DOS-259, DOS-288). On another CPU nothing happens to it. No real CPU is like this.
+fn emulated_flags_race() -> bool {
+    core::arch::x86_64::__cpuid(0x4000_0000).ebx.to_le_bytes() == *b"TCGT" && smp::online_count() > 1
+}
+
 fn create(process: &crate::process::Process, description: &Description) -> Result<TryArc<Vm>, u64> {
     let format = supported().ok_or(NOT_SUPPORTED)?;
     let stop = TryArc::new(Stop {
@@ -647,6 +665,7 @@ fn create(process: &crate::process::Process, description: &Description) -> Resul
         memory,
         intel: matches!(format, X86NestedPagingFormat::Ept),
         stop,
+        not_on_first: emulated_flags_race(),
         busy: AtomicBool::new(false),
         requested: [const { AtomicU32::new(0) }; 8],
         called: AtomicBool::new(false),
@@ -725,9 +744,13 @@ pub fn sys_interrupt([value, vector, rest @ ..]: [u64; 6]) -> (u64, u64) {
     })())
 }
 
+/// A guest ran on the first CPU although [`emulated_flags_race`] forbids it.
+#[cfg(feature = "selftest")]
+static ON_FIRST: AtomicBool = AtomicBool::new(false);
+
 #[cfg(feature = "selftest")]
 /// The case `virtual_machine`: the program `elftest` runs guests, and two are killed: one that never stops and
-/// one that sleeps for good. All memory comes back.
+/// one that sleeps for good. All memory comes back, and no guest ran on a CPU where the emulator can break it.
 pub(crate) fn test() -> bool {
     use crate::process::ExitStatus;
     let Some(crate::programs::Target::Module(module)) = crate::programs::find_any("elftest") else { return false };
@@ -761,6 +784,10 @@ pub(crate) fn test() -> bool {
             return false;
         }
         free = Some(now);
+    }
+    if ON_FIRST.load(Ordering::Relaxed) {
+        crate::test::line(format_args!("virtual_machine a guest ran on the first CPU"));
+        return false;
     }
     true
 }
