@@ -37,6 +37,7 @@ const CHDIR: usize = 80;
 const FCHDIR: usize = 81;
 const MKDIR: usize = 83;
 const UMASK: usize = 95;
+const SYSINFO: usize = 99;
 const CAPSET: usize = 126;
 const CHROOT: usize = 161;
 const GETDENTS: usize = 217;
@@ -340,6 +341,10 @@ fn own_things(proc: usize) {
     let mut kinds: Vec<_> = kinds.flatten().collect();
     kinds.retain(|kind| *kind == 4);
     println!("folders among its files: {}", kinds.len());
+    // The machine's memory and what is free. Chromium's pages choose the size of their heaps by it.
+    let mut info = [0u64; 14];
+    show!("sysinfo", SYSINFO, info.as_mut_ptr() as usize);
+    println!("memory: {}", info[4] > 1 << 20 && info[5] > 0);
 }
 
 fn files_after(had: &Had) {

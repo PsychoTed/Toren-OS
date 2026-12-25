@@ -33,6 +33,8 @@ mkdir: -3
 stat "self/task/": 0 40555 3 links
 1 thread
 folders among its files: 1
+sysinfo: 0
+memory: true
 read a: 7 "to read"
 write a: -9
 write b: 3

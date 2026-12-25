@@ -98,6 +98,8 @@ pub struct Toren {
     output: [Output; 2],
     /// What the user types. A program that locked itself in does not see it.
     input: Option<&'static Input>,
+    /// The machine's memory when it did that ([`Host::memory`]), which it still asks for.
+    memory: [u64; 2],
     /// The program has just locked itself in, and what its other threads left on their stacks has to go.
     pub must_wipe: bool,
     pub threads: Threads,
@@ -284,6 +286,7 @@ impl Toren {
             capabilities,
             output: Default::default(),
             input: Some(input),
+            memory: [0; 2],
             must_wipe: false,
             threads,
             net,
@@ -858,7 +861,7 @@ impl Host for Toren {
     }
 
     fn memory(&mut self) -> [u64; 2] {
-        self.input.memory()
+        self.input.map_or(self.memory, Input::memory)
     }
 
     fn is_ready(&mut self, source: Source) -> bool {
@@ -906,6 +909,7 @@ impl Host for Toren {
         };
         self.finish();
         self.shared.confine(files);
+        self.memory = self.memory();
         // From here on the program goes on without these, or not at all.
         (self.capabilities.open, self.input) = (None, None);
         // SAFETY: `input` was the only reference to the page.
