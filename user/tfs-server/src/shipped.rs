@@ -2,7 +2,8 @@
 //! `/system/assets`: pictures that come with Toren, shown among the files to look at (ADR-0045
 //! section 10). They are not on the volume: they lie in this program or in a boot module, so they are the
 //! ones of the running system, take no room on the disk, and nothing can change them
-//! ([`crate::access`] refuses it by path, `objects.rs` by object).
+//! ([`crate::access`] refuses it by path, `objects.rs` by object). What the user has instead of one of
+//! them is a file of its own, shown in its place (`changes.rs`).
 
 use super::*;
 use crate::access::Shipped;
@@ -43,14 +44,20 @@ fn folder(name: &[u8], obj: u64) -> DirEntry {
 }
 
 impl<D: BlockDevice> Service<D> {
-    /// Show `assets` in `/system/assets`. Without any the folder is not there.
+    /// Show `assets` in `/system/assets`, or what the user has instead of them. Without any the folder is not there.
     pub fn show_assets(&mut self, assets: Vec<Asset>) {
         self.assets = assets;
+        self.load_changed();
+    }
+
+    /// Where `obj` is in `assets`, if it is one of the files.
+    pub(super) fn asset_index(obj: u64) -> Option<usize> {
+        usize::try_from(obj.checked_sub(FILES)?).ok()
     }
 
     fn asset(&self, obj: u64) -> Result<&Asset, Code> {
-        let index = obj.checked_sub(FILES).ok_or(ERR_NOT_FOUND)?;
-        self.assets.get(index as usize).ok_or(ERR_NOT_FOUND)
+        let index = Self::asset_index(obj).ok_or(ERR_NOT_FOUND)?;
+        self.assets.get(index).ok_or(ERR_NOT_FOUND)
     }
 
     /// The bytes of `obj` if it is one of the shipped files.
@@ -88,6 +95,13 @@ impl<D: BlockDevice> Service<D> {
     }
 
     pub(super) fn info(&mut self, obj: u64) -> Result<Info, Code> {
+        if let Some(changed) = self.changed_file(obj) {
+            return Ok(Info {
+                kind: ObjKind::File,
+                size: changed.size,
+                mtime_ns: changed.mtime_ns,
+            });
+        }
         if is_shipped(obj) {
             let size = match obj {
                 SYSTEM | ASSETS => None,

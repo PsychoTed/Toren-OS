@@ -1,20 +1,46 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The user's own changes to the system (ADR-0064): the volume [`VOLUME`] and its snapshots, for
-//! the powerbox alone. Nothing writes files there yet.
+//! the powerbox alone, and the files in it, for the file manager.
+//!
+//! [`FOLDER`] holds the user's own copies of files in `/system/assets`, under the same names. Beside each,
+//! with [`ORIGINAL`] after the name, is the SHA-256 of the original it stands for: when an update brings
+//! another original, the user's file is set aside until the user has chosen (section 6). Whatever is
+//! wrong with the volume, the original is shown.
+//!
+//! Nothing unlocks the system yet, so nothing can be changed.
 //!
 //! The volume is made with the first snapshot, so a disk where nothing was ever unlocked has none.
 //! It is a volume of its own because going back returns a whole volume: the user's files are in
 //! another one and stay as they are.
 
 use super::objects::put;
-use super::{Code, Service, code, uuids};
+use super::shipped::Asset;
+use super::{CHUNK_LOG2, Code, Service, code, uuids};
+use crate::access::HOME_ROOT;
 use crate::protocol::{
-    CHANGES_BACK, CHANGES_LIST, CHANGES_SAVE, ERR_INTERNAL, ERR_MALFORMED, ERR_NOT_FOUND,
-    MAX_CHANGES_KEPT,
+    CHANGE_SET_ASIDE, CHANGE_USED, CHANGES_BACK, CHANGES_LIST, CHANGES_SAVE, ERR_BUSY, ERR_DENIED,
+    ERR_INTERNAL, ERR_IS_A_DIRECTORY, ERR_IS_A_LINK, ERR_MALFORMED, ERR_NOT_FOUND,
+    ERR_SYSTEM_LOCKED, ERR_TOO_LARGE, MAX_CHANGES_KEPT, MAX_SYSTEM_FILE, SYSTEM_CHANGES,
+    SYSTEM_RESTORE,
 };
 use alloc::vec::Vec;
+use sha2::{Digest, Sha256};
 use tfs::dev::BlockDevice;
-use tfs::fs::{SnapshotInfo, VolId, VolumeOptions};
+use tfs::fs::{Fs, FsError, ObjKind, ROOT_OBJ, SnapshotInfo, VolId, VolumeOptions};
+
+/// The folder of the volume that stands for `/system/assets`.
+const FOLDER: &[u8] = b"assets";
+const ORIGINAL: &[u8] = b".original";
+
+/// A file that the user has instead of a shipped one.
+pub(super) struct Changed {
+    volume: VolId,
+    obj: u64,
+    pub size: u64,
+    pub mtime_ns: u64,
+    /// The original is still the one that was changed.
+    used: bool,
+}
 
 pub const VOLUME: &[u8] = b"system-local";
 
@@ -66,7 +92,9 @@ impl<D: BlockDevice> Service<D> {
         } else {
             fs.remove_snapshot(vol, id)
         };
-        self.finish(result)
+        let done = self.finish(result);
+        self.load_changed();
+        done
     }
 
     /// The volume, if there is one, and its snapshots, the oldest first.
@@ -114,6 +142,195 @@ impl<D: BlockDevice> Service<D> {
         self.finish(made.map(drop))?;
         vol.ok_or(ERR_INTERNAL)
     }
+    /// `SYSTEM_*`, through a grant with the number `badge` on the folder `home` that may write.
+    pub(super) fn system_files(
+        &mut self,
+        badge: u64,
+        home: u64,
+        op: u32,
+        payload: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, Code> {
+        let (fs, vol) = self.fs()?;
+        if fs.resolve(vol, HOME_ROOT).map_err(code)? != home {
+            return Err(ERR_DENIED);
+        }
+        if op == SYSTEM_CHANGES {
+            if !payload.is_empty() {
+                return Err(ERR_MALFORMED);
+            }
+            let mut at = 0;
+            for (asset, changed) in self.assets.iter().zip(&self.changed) {
+                let Some(changed) = changed else { continue };
+                let state = match changed.used {
+                    true => CHANGE_USED,
+                    false => CHANGE_SET_ASIDE,
+                };
+                let len = u8::try_from(asset.name.len()).map_err(|_| ERR_INTERNAL)?;
+                at = put(out, at, &[state, len])?;
+                at = put(out, at, asset.name)?;
+            }
+            return Ok(at);
+        }
+        if self.unlocked != Some(badge) {
+            return Err(ERR_SYSTEM_LOCKED);
+        }
+        if op == SYSTEM_RESTORE {
+            return self.restore(payload);
+        }
+        let (&len, rest) = payload.split_first().ok_or(ERR_MALFORMED)?;
+        let (name, from) = rest.split_at_checked(len.into()).ok_or(ERR_MALFORMED)?;
+        let (source, kind, _) = self.walk(home, from)?;
+        match kind {
+            ObjKind::File => self.change(name, source),
+            ObjKind::Dir => Err(ERR_IS_A_DIRECTORY),
+            ObjKind::Symlink => Err(ERR_IS_A_LINK),
+        }
+    }
+
+    /// Which of the shipped files is called `name`.
+    fn asset_named(&self, name: &[u8]) -> Result<usize, Code> {
+        let at = self.assets.iter().position(|asset| asset.name == name);
+        at.ok_or(ERR_NOT_FOUND)
+    }
+
+    /// Show a copy of the user's file `source` instead of the shipped file `name`.
+    fn change(&mut self, name: &[u8], source: u64) -> Result<usize, Code> {
+        let original = Sha256::digest(self.assets[self.asset_named(name)?].data);
+        let volume = match self.kept_changes()?.0 {
+            Some(volume) => volume,
+            None => self.create_changes()?,
+        };
+        let (fs, home) = self.fs()?;
+        let size = fs.stat(home, source).map_err(code)?.size;
+        if size > MAX_SYSTEM_FILE {
+            return Err(ERR_TOO_LARGE);
+        }
+        let mut chunk = Vec::new();
+        chunk
+            .try_reserve_exact(1 << CHUNK_LOG2)
+            .map_err(|_| ERR_BUSY)?;
+        chunk.resize(1 << CHUNK_LOG2, 0);
+        let result = (|| {
+            let dir = match fs.lookup(volume, ROOT_OBJ, FOLDER)? {
+                Some(dir) => dir.obj,
+                None => fs.mkdir(volume, ROOT_OBJ, FOLDER)?,
+            };
+            remove(fs, volume, dir, name)?;
+            let file = fs.create_at(volume, dir, name, Some(CHUNK_LOG2))?;
+            let mut at = 0;
+            while at < size {
+                let len = fs.read_into(home, source, at, &mut chunk)?;
+                if len == 0 {
+                    break;
+                }
+                fs.write(volume, file, at, &chunk[..len])?;
+                at += len as u64;
+            }
+            let of = fs.create_at(volume, dir, &original_name(name), Some(CHUNK_LOG2))?;
+            fs.write(volume, of, 0, &original)
+        })();
+        let done = self.finish(result);
+        self.load_changed();
+        done
+    }
+
+    /// Show the shipped file `name` again.
+    fn restore(&mut self, name: &[u8]) -> Result<usize, Code> {
+        let index = self.asset_named(name)?;
+        if !matches!(self.changed.get(index), Some(Some(_))) {
+            return Err(ERR_NOT_FOUND);
+        }
+        let volume = self.kept_changes()?.0.ok_or(ERR_NOT_FOUND)?;
+        let (fs, _) = self.fs()?;
+        let result = match fs.lookup(volume, ROOT_OBJ, FOLDER) {
+            Ok(Some(dir)) => remove(fs, volume, dir.obj, name),
+            Ok(None) => Ok(()),
+            Err(e) => Err(e),
+        };
+        let done = self.finish(result);
+        self.load_changed();
+        done
+    }
+
+    /// Find out which shipped files the user has changed. What cannot be read is not changed.
+    pub(super) fn load_changed(&mut self) {
+        self.changed.clear();
+        let Ok((Some(volume), _)) = self.kept_changes() else {
+            return;
+        };
+        let Some(fs) = &mut self.fs else { return };
+        let Ok(Some(dir)) = fs.lookup(volume, ROOT_OBJ, FOLDER) else {
+            return;
+        };
+        for asset in &self.assets {
+            let changed = find_changed(fs, volume, dir.obj, asset).ok().flatten();
+            self.changed.push(changed);
+        }
+    }
+
+    /// The user's file that is shown for the shipped file `obj`.
+    pub(super) fn changed_file(&self, obj: u64) -> Option<&Changed> {
+        let changed = self.changed.get(Self::asset_index(obj)?)?.as_ref()?;
+        changed.used.then_some(changed)
+    }
+
+    /// Read the user's file that is shown for `obj`. `None` if there is none.
+    pub(super) fn read_changed(
+        &mut self,
+        obj: u64,
+        offset: u64,
+        out: &mut [u8],
+    ) -> Option<Result<usize, Code>> {
+        let (volume, file) = self.changed_file(obj).map(|c| (c.volume, c.obj))?;
+        let fs = self.fs.as_mut()?;
+        Some(fs.read_into(volume, file, offset, out).map_err(code))
+    }
+}
+
+fn original_name(name: &[u8]) -> Vec<u8> {
+    [name, ORIGINAL].concat()
+}
+
+/// Remove the user's file `name` and what is beside it, as far as they are there.
+fn remove<D: BlockDevice>(
+    fs: &mut Fs<D>,
+    volume: VolId,
+    dir: u64,
+    name: &[u8],
+) -> Result<(), FsError> {
+    for name in [name, &original_name(name)] {
+        if fs.lookup(volume, dir, name)?.is_some() {
+            fs.unlink(volume, dir, name)?;
+        }
+    }
+    Ok(())
+}
+
+fn find_changed<D: BlockDevice>(
+    fs: &mut Fs<D>,
+    volume: VolId,
+    dir: u64,
+    asset: &Asset,
+) -> Result<Option<Changed>, FsError> {
+    let Some(file) = fs.lookup(volume, dir, asset.name)? else {
+        return Ok(None);
+    };
+    let inode = fs.stat(volume, file.obj)?;
+    if inode.kind != ObjKind::File {
+        return Ok(None);
+    }
+    let of = match fs.lookup(volume, dir, &original_name(asset.name))? {
+        Some(of) => fs.read(volume, of.obj, 0, 33)?,
+        None => Vec::new(),
+    };
+    Ok(Some(Changed {
+        volume,
+        obj: file.obj,
+        size: inode.size,
+        mtime_ns: inode.mtime_ns,
+        used: of == Sha256::digest(asset.data)[..],
+    }))
 }
 
 #[cfg(test)]
@@ -121,12 +338,12 @@ mod tests {
     use super::*;
     use crate::access::Access;
     use crate::protocol::{
-        CHANGES_FORGET, ERR_NO_SPACE, FAILURE, GRANT, LIST, MKDIR, RIGHT_READ, WRITE,
+        CHANGES_FORGET, ERR_NO_SPACE, FAILURE, GRANT, LIST, MKDIR, READ, REMOVE, REVOKE,
+        RIGHT_READ, RIGHT_WRITE, SYSTEM_CHANGE, WRITE,
     };
     use crate::service::{NewKeys, unlock_limits};
     use alloc::boxed::Box;
     use tfs::dev::MemDevice;
-    use tfs::fs::ROOT_OBJ;
     use tfs::keys::{Argon2Params, Secret};
 
     fn service(blocks: u64) -> Service {
@@ -304,6 +521,214 @@ mod tests {
         let (op, len) = s.handle(Access::General, LIST, b"\0\0\0\0/", &mut out, 1);
         assert_eq!(op, LIST);
         assert!(!out[..len].windows(VOLUME.len()).any(|w| w == VOLUME));
+    }
+
+    const LOGO: &[u8] = b"the logo";
+    const ASSET: &[u8] = b"/system/assets/logo.png";
+
+    fn assets(logo: &'static [u8]) -> Vec<Asset> {
+        alloc::vec![
+            Asset {
+                name: b"logo.png",
+                data: logo,
+            },
+            Asset {
+                name: b"wallpaper.png",
+                data: b"the wallpaper",
+            },
+        ]
+    }
+
+    fn call(s: &mut Service, badge: u64, op: u32, payload: &[u8]) -> Result<Vec<u8>, Code> {
+        let mut out = [0; crate::service::MAX_REPLY];
+        let answer = s.handle_powerbox(badge, op, payload, &mut out, 5);
+        match answer.op {
+            FAILURE => Err(u32::from_le_bytes(out[..4].try_into().unwrap())),
+            _ => Ok(out[..answer.len].to_vec()),
+        }
+    }
+
+    fn grant(s: &mut Service, rights: u8, path: &[u8]) -> u64 {
+        let payload = [&[rights][..], &1u64.to_le_bytes(), path].concat();
+        let reply = call(s, 0, GRANT, &payload).unwrap();
+        u64::from_le_bytes(reply[..8].try_into().unwrap())
+    }
+
+    fn write(s: &mut Service, path: &[u8], data: &[u8]) {
+        for (i, part) in data.chunks(2048).enumerate() {
+            let at = (i as u64 * 2048).to_le_bytes();
+            let len = (path.len() as u16).to_le_bytes();
+            call(s, 0, WRITE, &[&at[..], &len, path, part].concat()).unwrap();
+        }
+    }
+
+    fn read(s: &mut Service, path: &[u8]) -> Vec<u8> {
+        let mut data = Vec::new();
+        loop {
+            let at = (data.len() as u64).to_le_bytes();
+            let part = call(s, 0, READ, &[&at[..], path].concat()).unwrap();
+            data.extend_from_slice(&part[8..]);
+            if data.len() as u64 >= u64::from_le_bytes(part[..8].try_into().unwrap()) {
+                return data;
+            }
+        }
+    }
+
+    /// `SYSTEM_CHANGE` of the logo to a file in the home.
+    fn change(s: &mut Service, badge: u64, from: &[u8]) -> Result<Vec<u8>, Code> {
+        call(s, badge, SYSTEM_CHANGE, &[b"\x08logo.png", from].concat())
+    }
+
+    /// A service with a home, and the grant of the file manager on it.
+    fn with_home() -> (Service, u64) {
+        let mut s = service(2048);
+        s.show_assets(assets(LOGO));
+        call(&mut s, 0, MKDIR, b"/user").unwrap();
+        let home = grant(&mut s, RIGHT_READ | RIGHT_WRITE, b"/user");
+        (s, home)
+    }
+
+    #[test]
+    fn a_changed_file_is_shown_until_the_original_is_restored() {
+        let (mut s, home) = with_home();
+        s.unlocked = Some(home);
+        let mine: Vec<u8> = (0..40_000u32).map(|i| (i % 251) as u8).collect();
+        write(&mut s, b"/user/mine.png", &mine);
+        change(&mut s, home, b"mine.png").unwrap();
+        assert_eq!(read(&mut s, ASSET), mine);
+        assert_eq!(
+            read(&mut s, b"/system/assets/wallpaper.png"),
+            b"the wallpaper"
+        );
+        let used = [&[CHANGE_USED, 8][..], b"logo.png"].concat();
+        assert_eq!(call(&mut s, home, SYSTEM_CHANGES, b""), Ok(used.clone()));
+        let list = call(&mut s, 0, LIST, b"\0\0\0\0/system/assets").unwrap();
+        assert_eq!(list[6..14], (mine.len() as u64).to_le_bytes());
+
+        // It is a copy: what happens to the user's own file changes nothing.
+        call(&mut s, 0, REMOVE, b"/user/mine.png").unwrap();
+        assert_eq!(read(&mut s, ASSET), mine);
+
+        // A second change replaces the first, also with a shorter file.
+        write(&mut s, b"/user/b", b"short");
+        change(&mut s, home, b"b").unwrap();
+        assert_eq!(read(&mut s, ASSET), b"short");
+
+        let mut s = Service::mount(s.fs.take().unwrap().into_device(), 9).unwrap();
+        s.show_assets(assets(LOGO));
+        assert_eq!(read(&mut s, ASSET), b"short");
+
+        let home = grant(&mut s, RIGHT_READ | RIGHT_WRITE, b"/user");
+        s.unlocked = Some(home);
+        call(&mut s, home, SYSTEM_RESTORE, b"logo.png").unwrap();
+        assert_eq!(read(&mut s, ASSET), LOGO);
+        assert_eq!(call(&mut s, home, SYSTEM_CHANGES, b""), Ok(Vec::new()));
+        let again = call(&mut s, home, SYSTEM_RESTORE, b"logo.png");
+        assert_eq!(again, Err(ERR_NOT_FOUND));
+    }
+
+    #[test]
+    fn going_back_brings_the_changed_files_of_then() {
+        let (mut s, home) = with_home();
+        s.unlocked = Some(home);
+        write(&mut s, b"/user/a", b"first");
+        write(&mut s, b"/user/b", b"second");
+        let none = save(&mut s, 1);
+        change(&mut s, home, b"a").unwrap();
+        let first = save(&mut s, 2);
+        change(&mut s, home, b"b").unwrap();
+        ask(&mut s, 0, CHANGES_BACK, &first.to_le_bytes(), 3).unwrap();
+        assert_eq!(read(&mut s, ASSET), b"first");
+        ask(&mut s, 0, CHANGES_BACK, &none.to_le_bytes(), 4).unwrap();
+        assert_eq!(read(&mut s, ASSET), LOGO);
+    }
+
+    /// Otherwise an old copy could keep a hole open that the update closed.
+    #[test]
+    fn an_update_of_the_original_sets_the_change_aside() {
+        let (mut s, home) = with_home();
+        s.unlocked = Some(home);
+        write(&mut s, b"/user/a", b"mine");
+        change(&mut s, home, b"a").unwrap();
+        s.show_assets(assets(b"a newer logo"));
+        assert_eq!(read(&mut s, ASSET), b"a newer logo");
+        let aside = [&[CHANGE_SET_ASIDE, 8][..], b"logo.png"].concat();
+        assert_eq!(call(&mut s, home, SYSTEM_CHANGES, b""), Ok(aside));
+        // The user may choose either.
+        change(&mut s, home, b"a").unwrap();
+        assert_eq!(read(&mut s, ASSET), b"mine");
+        s.show_assets(assets(LOGO));
+        call(&mut s, home, SYSTEM_RESTORE, b"logo.png").unwrap();
+        assert_eq!(read(&mut s, ASSET), LOGO);
+    }
+
+    #[test]
+    fn only_the_unlocked_home_can_change_a_file() {
+        let (mut s, home) = with_home();
+        write(&mut s, b"/user/a", b"mine");
+        assert_eq!(change(&mut s, home, b"a"), Err(ERR_SYSTEM_LOCKED));
+        let restore = call(&mut s, home, SYSTEM_RESTORE, b"logo.png");
+        assert_eq!(restore, Err(ERR_SYSTEM_LOCKED));
+
+        // Another grant than the one the user unlocked for, also on the same folder.
+        let other = grant(&mut s, RIGHT_READ | RIGHT_WRITE, b"/user");
+        s.unlocked = Some(home);
+        assert_eq!(change(&mut s, other, b"a"), Err(ERR_SYSTEM_LOCKED));
+        // One that is not on the home, or may not write there.
+        call(&mut s, 0, MKDIR, b"/user/docs").unwrap();
+        for (rights, path) in [
+            (RIGHT_READ | RIGHT_WRITE, &b"/user/docs"[..]),
+            (RIGHT_READ, b"/user"),
+            (RIGHT_READ, b"/"),
+        ] {
+            let badge = grant(&mut s, rights, path);
+            s.unlocked = Some(badge);
+            assert_eq!(change(&mut s, badge, b"a"), Err(ERR_DENIED));
+            assert_eq!(call(&mut s, badge, SYSTEM_CHANGES, b""), Err(ERR_DENIED));
+        }
+        s.unlocked = Some(home);
+        // The settings and other apps' data cannot be copied out this way.
+        call(&mut s, 0, MKDIR, b"/user/apps").unwrap();
+        write(&mut s, b"/user/apps/secret", b"x");
+        assert!(change(&mut s, home, b"apps/secret").is_err());
+        assert_eq!(change(&mut s, home, b"docs"), Err(ERR_IS_A_DIRECTORY));
+        assert_eq!(change(&mut s, home, b"gone"), Err(ERR_NOT_FOUND));
+        for payload in [&b""[..], b"\x09logo.png", b"\x08logo.png"] {
+            assert!(call(&mut s, home, SYSTEM_CHANGE, payload).is_err());
+        }
+        // Only what comes with Toren has a place there.
+        let new = call(&mut s, home, SYSTEM_CHANGE, b"\x03newa");
+        assert_eq!(new, Err(ERR_NOT_FOUND));
+        // The ordinary ops still change nothing.
+        let denied = call(&mut s, 0, REMOVE, ASSET);
+        assert_eq!(denied, Err(ERR_DENIED));
+        call(&mut s, 0, REVOKE, &home.to_le_bytes()).unwrap();
+        assert_eq!(
+            change(&mut s, home, b"a"),
+            Err(crate::protocol::ERR_REVOKED)
+        );
+        assert_eq!(read(&mut s, ASSET), LOGO);
+    }
+
+    #[test]
+    fn a_file_that_does_not_fit_leaves_the_one_before() {
+        let (mut s, home) = with_home();
+        s.unlocked = Some(home);
+        write(&mut s, b"/user/a", b"mine");
+        change(&mut s, home, b"a").unwrap();
+        let (fs, vol) = s.fs().unwrap();
+        let dir = fs.resolve(vol, b"/user").unwrap();
+        let big = fs.create_at(vol, dir, b"big", None).unwrap();
+        fs.truncate(vol, big, MAX_SYSTEM_FILE + 1).unwrap();
+        s.finish(Ok(())).unwrap();
+        assert_eq!(change(&mut s, home, b"big"), Err(ERR_TOO_LARGE));
+        // Small enough, but a pool of 8 MiB does not hold it twice.
+        let noise: Vec<u8> = (0..3_500_000u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        write(&mut s, b"/user/large", &noise);
+        assert_eq!(change(&mut s, home, b"large"), Err(ERR_NO_SPACE));
+        assert_eq!(read(&mut s, ASSET), b"mine");
     }
 
     #[test]

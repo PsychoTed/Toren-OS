@@ -100,7 +100,9 @@ original is used, until the user has chosen. Otherwise an old copy of a file cou
 1. `/system/assets` shows the wallpaper and the logo, read only (follows ADR-0045 section 10).
 2. Snapshots in `tfs-server`: take, list, go back, remove. Built, for `system-local` alone: going back returns a whole volume.
    The first snapshot makes the volume.
-3. Files in `system-local` and the lookup, with "Restore the original" and the boot menu entry.
+3. Files in `system-local` and the lookup, with "Restore the original" and the boot menu entry. Built in
+   `tfs-server`: change, restore, list and setting aside after an update. Left: the boot menu entry, the desktop using
+   the changed files, and the commands in Files.
 4. The unlock, for data files.
 
 Nothing can be changed before step 4, and step 4 does not come before 2 and 3.

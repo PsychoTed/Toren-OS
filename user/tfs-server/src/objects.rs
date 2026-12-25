@@ -363,8 +363,8 @@ impl<D: BlockDevice> Service<D> {
     ) -> Result<(usize, Option<u64>), Code> {
         use crate::protocol::{
             COPY_BELOW, CREATE, LIST_AT, LIST_BELOW, MKDIR_BELOW, OPEN, READ_AT, REMOVE_BELOW,
-            RENAME_BELOW, REPLACE_BEGIN, REPLACE_CHUNK, REPLACE_COMMIT, STAT, TRASH_BELOW,
-            TRASH_LIST, TRASH_PURGE, TRASH_RESTORE,
+            RENAME_BELOW, REPLACE_BEGIN, REPLACE_CHUNK, REPLACE_COMMIT, STAT, SYSTEM_CHANGE,
+            SYSTEM_CHANGES, SYSTEM_RESTORE, TRASH_BELOW, TRASH_LIST, TRASH_PURGE, TRASH_RESTORE,
         };
         let row = self.grants.rows.get(&badge).ok_or(ERR_REVOKED)?;
         let (obj, kind, write, app) = (row.obj, row.kind, row.write, row.app);
@@ -557,6 +557,11 @@ impl<D: BlockDevice> Service<D> {
                 };
                 Ok((len, None))
             }
+            SYSTEM_CHANGE | SYSTEM_RESTORE | SYSTEM_CHANGES => {
+                need_dir(kind)?;
+                need_write?;
+                Ok((self.system_files(badge, obj, op, payload, out)?, None))
+            }
             TRASH_BELOW | TRASH_LIST | TRASH_RESTORE | TRASH_PURGE => {
                 need_dir(kind)?;
                 need_write?;
@@ -718,7 +723,7 @@ impl<D: BlockDevice> Service<D> {
 
     /// `OPEN`: follow `rel` from the folder `dir`, name by name, never into a protected
     /// directory. Returns the object, its kind and its last name.
-    fn walk(&mut self, dir: u64, rel: &[u8]) -> Result<(u64, ObjKind, Vec<u8>), Code> {
+    pub(super) fn walk(&mut self, dir: u64, rel: &[u8]) -> Result<(u64, ObjKind, Vec<u8>), Code> {
         let settings = self.protected_objects()?;
         let mut at = (dir, ObjKind::Dir);
         let mut last: &[u8] = &[];
