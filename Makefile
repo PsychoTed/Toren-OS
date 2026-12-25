@@ -126,6 +126,10 @@ SELECTOR_IMAGE := build/selector.img
 SELECTOR_SPARSE := build/selector.sparse
 SYSTEM_IMAGE := build/system.img
 SYSTEM_SPARSE := build/system.sparse
+# The kernel and the programs as they go on a disk or an ISO, without symbols, and the symbols of
+# each build (docs/TESTING.md, "Crash logs").
+PACKED := build/packed
+SYMBOLS := build/symbols/$(or $(TOREN_COMMIT),unknown)
 QEMU_FLAGS := -M q35 -cpu max -m 512M -cdrom $(ISO) -no-reboot
 
 .PHONY: all driver-vm-guest user user-sse test-fetch test-updater update-file installer esp-image kernel kernel-selftest kernel-cases iso iso-selftest iso-hwtest img-hwtest pack-iso test-secure-boot run run-selftest run-uefi run-serial check-arm user-arm test-arm run-arm kernel-lint app-docs test test-build-checks metrics metrics-add \
@@ -187,10 +191,14 @@ esp-image: kernel user driver-vm-guest $(ISO_LIMINE) $(if $(SECURE_BOOT_KEY),sel
 	mcopy -i $(SYSTEM_IMAGE) $(ISO_LIMINE)/BOOTX64.EFI ::/EFI/BOOT/BOOTX64.EFI
 	awk '/^\//{ skip = ($$0 ~ /^\/(Install|Update) /) } !skip' "$(LIMINE_CONFIG)" | $(wallpaper_config) | $(apps_config) | $(boot_conf_config) > build/limine-disk.conf
 	mcopy -i $(SYSTEM_IMAGE) build/limine-disk.conf ::/boot/limine/limine.conf
-	mcopy -i $(SYSTEM_IMAGE) $(KERNEL) ::/boot/kernel
-	for p in $(USER_PROGRAMS); do mcopy -i $(SYSTEM_IMAGE) user/$$p/target/$(USER_TARGET)/release/$$p ::/boot/user/$$p || exit 1; done
-	mcopy -i $(SYSTEM_IMAGE) $(foreach p,$(USER_WORKSPACE_PROGRAMS),$(call user_program,$p)) ::/boot/user/
-	for p in $(APP_PROGRAMS) $(APP_SERVICES); do mcopy -i $(SYSTEM_IMAGE) apps/target/$(USER_TARGET)/release/$$p ::/boot/user/$$p || exit 1; done
+	rm -rf $(PACKED)
+	tools/strip-programs.sh $(PACKED) $(SYMBOLS) $(KERNEL)
+	tools/strip-programs.sh $(PACKED)/user $(SYMBOLS) \
+		$(foreach p,$(USER_PROGRAMS),user/$p/target/$(USER_TARGET)/release/$p) \
+		$(foreach p,$(USER_WORKSPACE_PROGRAMS),$(call user_program,$p)) \
+		$(foreach p,$(APP_PROGRAMS) $(APP_SERVICES),apps/target/$(USER_TARGET)/release/$p)
+	mcopy -i $(SYSTEM_IMAGE) $(PACKED)/kernel ::/boot/kernel
+	mcopy -i $(SYSTEM_IMAGE) $(PACKED)/user/* ::/boot/user/
 	$(if $(WALLPAPER_PNG),mcopy -i $(SYSTEM_IMAGE) "assets/wallpaper/$(WALLPAPER_PNG)" ::/boot/user/wallpaper.png)
 	$(if $(WALLPAPER_OVERLAY),mcopy -i $(SYSTEM_IMAGE) "assets/logo/$(WALLPAPER_OVERLAY)" ::/boot/user/overlay.png)
 	$(if $(DRIVER_VM),mmd -i $(SYSTEM_IMAGE) ::/licenses)
@@ -264,16 +272,15 @@ define pack_iso
 	   --protective-msdos-label $(1) -o $(2) 2>/dev/null
 endef
 
-# make_iso <kernel> <iso root directory> <ISO file>
+# make_iso <kernel> <iso root directory> <ISO file> <folder for the kernel's symbols>
 define make_iso
 	rm -rf $(2)
 	mkdir -p $(2)/boot/limine $(2)/EFI/BOOT
-	cp $(1) $(2)/boot/kernel
+	tools/strip-programs.sh $(2)/boot $(4) $(1)
 	$(wallpaper_config) "$(LIMINE_CONFIG)" | $(apps_config) > $(2)/boot/limine/limine.conf
 	mkdir -p $(2)/boot/user
-	for p in $(USER_PROGRAMS); do cp user/$$p/target/$(USER_TARGET)/release/$$p $(2)/boot/user/ || exit 1; done
-	cp $(foreach p,$(USER_WORKSPACE_PROGRAMS) $(INSTALLER),$(call user_program,$p)) $(2)/boot/user/
-	for p in $(APP_PROGRAMS) $(APP_SERVICES); do cp apps/target/$(USER_TARGET)/release/$$p $(2)/boot/user/ || exit 1; done
+	cp $(PACKED)/user/* $(2)/boot/user/
+	tools/strip-programs.sh $(2)/boot/user $(SYMBOLS) $(call user_program,$(INSTALLER))
 	$(if $(WALLPAPER_PNG),cp "assets/wallpaper/$(WALLPAPER_PNG)" $(2)/boot/user/wallpaper.png)
 	$(if $(WALLPAPER_OVERLAY),cp "assets/logo/$(WALLPAPER_OVERLAY)" $(2)/boot/user/overlay.png)
 	$(if $(DRIVER_VM),mkdir -p $(2)/licenses)
@@ -284,7 +291,7 @@ define make_iso
 endef
 
 iso: kernel user installer driver-vm-guest $(ISO_LIMINE)
-	$(call make_iso,$(KERNEL),$(ISO_ROOT),$(ISO))
+	$(call make_iso,$(KERNEL),$(ISO_ROOT),$(ISO),$(SYMBOLS))
 
 # An ISO of the folder ISO_ROOT as it is, for tests that change what is in it.
 pack-iso: $(ISO_LIMINE)
@@ -295,7 +302,7 @@ test-secure-boot: iso
 	python3 -I tests/secure_boot.py $(ISO_ROOT) $(ISO)
 
 iso-selftest: kernel-selftest user installer $(ISO_LIMINE)
-	$(call make_iso,$(KERNEL_SELFTEST),build/iso_root_selftest,$(ISO_SELFTEST))
+	$(call make_iso,$(KERNEL_SELFTEST),build/iso_root_selftest,$(ISO_SELFTEST),$(SYMBOLS)/selftest)
 
 # The hardware test ISO (docs/HWTEST.md): the self-test kernel, booting straight into
 # `test=hwtest` (self-tests, stress, hardware report; disks read-only). Its limine.conf is the
@@ -312,7 +319,7 @@ iso-hwtest: kernel-selftest user installer $(ISO_LIMINE)
 	          printf "/Toren OS hardware test\n%s", body; usb = body; sub(/test=hwtest/, "test=hwtest nousb", usb); \
 	          printf "/Toren OS hardware test (USB off)\n%s", usb }' limine.conf > $(LIMINE_CONFIG)
 	grep -q 'test=hwtest nousb' $(LIMINE_CONFIG)
-	$(call make_iso,$(KERNEL_SELFTEST),build/iso_root_hwtest,$(ISO_HWTEST))
+	$(call make_iso,$(KERNEL_SELFTEST),build/iso_root_hwtest,$(ISO_HWTEST),$(SYMBOLS)/selftest)
 
 # The hardware test as a USB stick image (docs/HWTEST.md): GPT with a FAT32 boot partition
 # (Limine for BIOS and UEFI, the hardware test files), a FAT32 partition named TOREN-LOGS,

@@ -385,6 +385,19 @@ system, with nothing outside the partition changed (DOS-235).
 `hwtest-skipped-acpi` is the same with 60 extra ACPI tables, more than the kernel keeps: the boot log,
 `hwinfo` and the summary's `Warnings` row must all say so, while the plain case must report none (DOS-239).
 
+## Crash logs
+
+A crash report gives an address in the program's file. The kernel and the programs on an ISO and on an installed
+disk have no symbols (#920), so the build keeps them in `build/symbols/<commit>/`, a file for each program,
+and in `selftest/` there the kernel with self-tests. The commit is in the boot banner, `ver` and `hwinfo`:
+
+```
+addr2line -f -C -e build/symbols/<commit>/weather.debug 0x12345
+```
+
+It names the function. Keep that folder (about 8 MB) together with an ISO that you give to somebody: `make clean`
+removes it, and a second build of the same commit writes over it. The files that Cargo built have the symbols too, until the next build.
+
 ## Checked arithmetic (`make kernel-lint`)
 
 The kernel modules where system calls arrive (`syscall.rs`, `arch/x86_64/user.rs`, `sysinfo.rs`,
