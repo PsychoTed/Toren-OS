@@ -99,6 +99,13 @@ syscalls `cap_derive`, `cap_revoke`, `cap_close`, `cap_info`, with the resource-
 * Changed with ABI 0.71, for large Linux programs: a mapping's node counts in a budget of its own, 1024 for each process,
   and the arena has at most 256 chunks. Ordinary programs cannot take the last quarter of the nodes, so Toren's own services
   can go on whatever the programs do.
+* Changed with ABI 0.77, for the service that Linux programs share (DOS-275): a table has up to 1024 entries, and the budget
+  is 1023. A table starts with 256 entries and doubles when a new capability finds none free. The longer one is allocated outside
+  the lock and then swapped in; without memory for it the answer is `NO_MEMORY` and the old one stays. Entries keep their
+  index, so handles do not change. The limit is the same for every process: the service is started by an ordinary shell, and a
+  larger limit for some would need a right of its own to give away. It does not let programs take more from Toren's own
+  services, which still have the last quarter of the nodes to themselves. But six programs that use everything they may (1023
+  capabilities and 1024 mappings) now fill the part for ordinary programs, where ten did before.
 * Revocation of a large tree is slower than a recursive walk because of the batches; it stays
   bounded and never blocks other CPUs for long.
 * Until the shell and services move out (later in 0.5), the kernel's `run` acts as the parent that
