@@ -22,6 +22,8 @@ use tfs::tree::TreeError;
 
 #[path = "changes.rs"]
 mod changes;
+#[path = "doors.rs"]
+pub mod doors;
 #[path = "mapped.rs"]
 pub mod mapped;
 #[path = "objects.rs"]

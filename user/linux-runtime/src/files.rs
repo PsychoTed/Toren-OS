@@ -6,12 +6,13 @@
 //! only program that uses them.
 
 use crate::protocol::{
-    APPEND, ERR_EXISTS, ERR_GRANTS_FULL, ERR_INVALID_NAME, ERR_INVALID_RENAME, ERR_IS_A_DIRECTORY,
-    ERR_NO_SPACE, ERR_NOT_A_DIRECTORY, ERR_NOT_EMPTY, ERR_NOT_FOUND, FAILURE, KIND_DIR, KIND_FILE,
-    KIND_LINK, KIND_SOCKET, META_SIZE, NO_PERMISSIONS, SHARED_BYTES, TREE_ADD_NAME, TREE_CREATE,
-    TREE_CREATE_LINK, TREE_HOLD, TREE_LIST, TREE_LOOKUP, TREE_MODIFIED, TREE_PERMISSIONS,
-    TREE_READ, TREE_READ_LINK, TREE_RELEASE, TREE_REMOVE, TREE_RENAME, TREE_SIZE, TREE_SPACE,
-    TREE_STAT, TREE_SYNC, TREE_WRITE,
+    APPEND, ERR_DENIED, ERR_EXISTS, ERR_GRANTS_FULL, ERR_INVALID_NAME, ERR_INVALID_RENAME,
+    ERR_IS_A_DIRECTORY, ERR_NO_SPACE, ERR_NOT_A_DIRECTORY, ERR_NOT_EMPTY, ERR_NOT_FOUND, FAILURE,
+    KIND_DIR, KIND_FILE, KIND_LINK, KIND_SOCKET, META_SIZE, NO_PERMISSIONS, RIGHT_READ,
+    RIGHT_WRITE, SHARED_BYTES, TREE_ADD_NAME, TREE_CLOSE_DOOR, TREE_CREATE, TREE_CREATE_LINK,
+    TREE_DOOR_FILE, TREE_HOLD, TREE_LIST, TREE_LOOKUP, TREE_MODIFIED, TREE_PERMISSIONS, TREE_READ,
+    TREE_READ_LINK, TREE_RELEASE, TREE_REMOVE, TREE_RENAME, TREE_SIZE, TREE_SPACE, TREE_STAT,
+    TREE_SYNC, TREE_WRITE,
 };
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -63,6 +64,7 @@ pub struct Disk<S> {
 fn host_error(code: u32) -> HostError {
     match code {
         ERR_NOT_FOUND => HostError::NotFound,
+        ERR_DENIED => HostError::Denied,
         ERR_EXISTS => HostError::Exists,
         ERR_NOT_A_DIRECTORY => HostError::NotFolder,
         ERR_IS_A_DIRECTORY => HostError::IsFolder,
@@ -149,6 +151,29 @@ impl<S: Service> Disk<S> {
     /// Go on with another capability for the same folder.
     pub fn set_service(&mut self, service: S) {
         self.service = service;
+    }
+
+    #[allow(dead_code)] // tfs-server's tests, which share this file, know their service
+    pub fn service(&self) -> &S {
+        &self.service
+    }
+
+    /// From now on `door` leads to `file`, which is held here, for no more than this. For neither: not any more.
+    pub fn set_door_file(
+        &mut self,
+        door: u64,
+        file: Node,
+        read: bool,
+        write: bool,
+    ) -> Result<(), HostError> {
+        let rights = if read { RIGHT_READ } else { 0 } | if write { RIGHT_WRITE } else { 0 };
+        let parts: [&[u8]; 3] = [&door.to_le_bytes(), &file.to_le_bytes(), &[rights]];
+        self.change(TREE_DOOR_FILE, &parts)
+    }
+
+    /// Whoever is behind it has no files from now on.
+    pub fn close_door(&mut self, door: u64) -> Result<(), HostError> {
+        self.change(TREE_CLOSE_DOOR, &[&door.to_le_bytes()])
     }
 
     /// Send the parts in one request, and get the reply's payload.

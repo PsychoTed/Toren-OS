@@ -9,7 +9,7 @@ use super::{PAGE, SHARED};
 use crate::files::Service;
 use crate::pages::{FilePages, Pages, State};
 use crate::protocol::{
-    self, ERR_GRANTS_FULL, FAILURE, MAP_OR_COPY, MAPPED_BYTES, SHARED_PAGES, TREE_MAP,
+    self, ERR_GRANTS_FULL, FAILURE, MAP_OR_COPY, MAPPED_BYTES, SHARED_PAGES, TREE_DOOR, TREE_MAP,
     TREE_READ_SHARED,
 };
 use crate::text::{Output, for_console};
@@ -126,6 +126,20 @@ impl FileService {
             (FAILURE, code) if *code == full => HostError::NoMemory,
             _ => HostError::Io,
         })
+    }
+
+    /// A door that leads to no file yet (`TREE_DOOR`): its number, and the capability for whoever gets it.
+    pub fn door(&self) -> Option<(u64, OwnedHandle)> {
+        // Room for the number.
+        let mut bytes = [0; HEADER_SIZE + 8];
+        let size = protocol::encode(&mut bytes, TREE_DOOR, 0).ok()?;
+        let mut message = Message::new(&mut bytes).ok()?;
+        message.set_len(size).ok()?;
+        self.0.call(&mut message, Deadline::Never).ok()?;
+        let door = message.caps().next().map(OwnedHandle::from_received)?;
+        let reply = protocol::decode(message.bytes()).ok()?;
+        let number = reply.payload.first_chunk()?;
+        (reply.op == TREE_DOOR).then_some((u64::from_le_bytes(*number), door))
     }
 }
 

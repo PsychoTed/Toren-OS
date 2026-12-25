@@ -6,10 +6,11 @@
 //! cannot find a file, connect to a name, or do anything to a program that it did not start itself.
 
 use super::group::{BadRequest, Group, HasOpenFiles, Process};
-use super::memory::Memory;
+use super::memory::{Memory, is_in_memory};
 use super::wire::{Call, FileAccess, Wire};
 use crate::files::{Hold, Object, Open};
 use crate::ram::ProgramTable;
+use crate::system_files::is_system;
 use crate::{HostError, Node, Passed, Target, Terminal};
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -259,6 +260,19 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             call => return Ok(Some(call)),
         }
         Ok(None)
+    }
+
+    /// If the process is confined: the host's files that it holds, and whether it may read and write each. Files that
+    /// are only memory are not among them, nor those that it only holds.
+    pub fn confined_files(&self, process: u32) -> Option<BTreeMap<Node, (bool, bool)>> {
+        let own = self.processes.get(&process)?;
+        let files = own.confined.as_ref()?.0.iter();
+        let files = files.map(|(file, access)| (*file, (access.read, access.write)));
+        let of_host = |file: Node| !is_in_memory(file) && !is_system(file);
+        let usable = files.filter(|(file, (read, write))| {
+            (*read || *write) && of_host(*file) && own.has(Hold::Node(*file)).is_ok()
+        });
+        Some(usable.collect())
     }
 
     /// From now on the process is confined, and so is every process that it starts. It has `files` for what is said

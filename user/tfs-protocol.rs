@@ -4,7 +4,7 @@
 //! Ops 10-12 (`GRANT`, `REVOKE`, `REVOKE_APP`) come only through the `tfs-powerbox` endpoint
 //! without a badge; ops 20-32 only through a capability that `GRANT`, `OPEN` or `CREATE`
 //! minted (a badged sender on `tfs-powerbox`, ADR-0037): they name no path, the badge selects
-//! one file or folder. Op 14 (`TREE`) mints a capability of another kind, for the ops 40-57 only: they
+//! one file or folder. Op 14 (`TREE`) mints a capability of another kind, for the ops 40-62 only: they
 //! name objects by number inside one folder. See user/README.md, "TFS file service".
 
 use libtoren::wire::{DecodeError, Packet, header};
@@ -213,6 +213,17 @@ pub const TREE_READ_SHARED: u32 = 58;
 /// out of the file. What programs change there is saved with `TREE_SYNC`, when nobody holds the file any
 /// more, and with other changes.
 pub const TREE_MAP: u32 = 59;
+/// Empty: a door, for a client that may not have the whole folder (ADR-0063). Reply: `u64` its number, and a
+/// capability that takes only `TREE_STAT`, `TREE_READ`, `TREE_READ_SHARED`, `TREE_WRITE`, `TREE_SIZE`,
+/// `TREE_PERMISSIONS`, `TREE_MODIFIED` and `TREE_MAP`, and those only for files that `TREE_DOOR_FILE` named.
+/// Everything else gets `ERR_DENIED`. `ERR_GRANTS_FULL` when the tree has too many doors.
+pub const TREE_DOOR: u32 = 60;
+/// `u64 door`, `u64 file`, `u8 rights` (`RIGHT_*`; to write there does not need `RIGHT_READ`): the door leads
+/// to that file with these rights instead of those it had. 0: not any more. The file must be held, and the
+/// door leads there only as long as it is. Reply: empty.
+pub const TREE_DOOR_FILE: u32 = 61;
+/// `u64 door`. All doors close with the tree too. Memory that was mapped through it stays mapped. Reply: empty.
+pub const TREE_CLOSE_DOOR: u32 = 62;
 /// The program is as well served with a copy of the file, so the last places are kept for others.
 pub const MAP_OR_COPY: u8 = 2;
 
