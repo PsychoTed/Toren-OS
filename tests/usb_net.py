@@ -33,6 +33,7 @@ two threads: 151091 bytes
 without waiting: ok
 the copy: GET /copy HTTP/1.0
 another program: exit status: 0, GET /other HTTP/1.0
+without a network: 0
 nobody there: Err(ConnectionRefused)
 listen: Err(PermissionDenied)
 toren:/>"""

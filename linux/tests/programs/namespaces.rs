@@ -6,6 +6,8 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 
@@ -41,6 +43,7 @@ const SIGSTOP: usize = 19;
 const SIGTSTP: usize = 20;
 const NEWNS: usize = 0x2_0000;
 const NEWPID: usize = 0x2000_0000;
+const NEWIPC: usize = 0x800_0000;
 const NEWNET: usize = 0x4000_0000;
 const SIGCHLD: usize = 17;
 const VERSION: u32 = 0x2008_0522;
@@ -129,8 +132,8 @@ fn child(what: &str, number: usize, flags: usize, run: impl FnOnce()) {
 fn refused() {
     for (name, flag) in [
         ("NEWNS", NEWNS),
-        ("NEWNET", NEWNET),
-        ("both", NEWPID | NEWNET),
+        ("NEWIPC", NEWIPC),
+        ("both", NEWPID | NEWIPC),
     ] {
         child(name, CLONE, NEWUSER | flag | SIGCHLD, || {
             println!("a lock that is none")
@@ -244,6 +247,50 @@ fn own_numbers(outside: usize, user: isize) {
         NEWPID | SIGCHLD,
         numbers,
     );
+}
+
+/// Names of sockets without a file, which belong to the network.
+fn own_network() {
+    let name = SocketAddr::from_abstract_name(format!("toren {}", call(39, [0; 6]))).unwrap();
+    let connect = |who: &str| {
+        let connected = UnixStream::connect_addr(&name).map(drop);
+        println!("{who}: {:?}", connected.map_err(|e| e.raw_os_error()));
+    };
+    let bind = |who: &str| {
+        let bound = UnixListener::bind_addr(&name);
+        println!(
+            "{who} binds: {:?}",
+            bound.as_ref().map(drop).map_err(|e| e.raw_os_error())
+        );
+        bound.ok()
+    };
+    let _outside = bind("outside");
+    connect("outside");
+    child("a child with the same", FORK, 0, || {
+        connect("child");
+        bind("child");
+    });
+    child("own network", CLONE, NEWUSER | NEWNET | SIGCHLD, || {
+        connect("inside");
+        let _inside = bind("inside");
+        connect("inside");
+        child("its child", FORK, 0, || {
+            connect("child inside");
+            bind("child inside");
+        });
+        child("another one", CLONE, NEWNET | SIGCHLD, || connect("deeper"));
+    });
+    // An open socket still works.
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    child(
+        "a socket from before",
+        CLONE,
+        NEWUSER | NEWNET | SIGCHLD,
+        || {
+            println!("{:?}", (&theirs).write(b"x").is_ok());
+        },
+    );
+    println!("{:?}", (&ours).read(&mut [0; 4]).unwrap());
 }
 
 fn ends_together() {
@@ -413,7 +460,9 @@ fn main() {
     child("own numbers", CLONE, NEWUSER | NEWPID | SIGCHLD, || {
         own_numbers(own_number, user);
     });
+    show!("own network without the right", CLONE, NEWNET | SIGCHLD);
     ends_together();
+    own_network();
     let other = std::thread::spawn(|| std::thread::sleep(std::time::Duration::from_millis(200)));
     show!("unshare with two threads", UNSHARE, NEWUSER);
     other.join().unwrap();

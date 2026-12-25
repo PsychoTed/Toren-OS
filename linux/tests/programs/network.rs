@@ -22,6 +22,10 @@ use std::time::{Duration, Instant};
 use std::{env, io, thread};
 
 const FORK: usize = 57;
+const CLONE: usize = 56;
+const NEWUSER: usize = 0x1000_0000;
+const NEWNET: usize = 0x4000_0000;
+const SIGCHLD: usize = 17;
 const WAIT4: usize = 61;
 
 /// Longer than a server needs, also on a busy test machine.
@@ -105,6 +109,20 @@ fn with_a_copy(server: SocketAddr) -> io::Result<()> {
     stream.read_to_string(&mut page)?;
     println!("the copy: {}", question(&page));
     Ok(())
+}
+
+/// A child in a namespace of its own for the network does not get out.
+fn without_a_network(server: SocketAddr) {
+    let pid = call(CLONE, [NEWUSER | NEWNET | SIGCHLD, 0, 0, 0, 0, 0]);
+    if pid == 0 {
+        let again = call(FORK, [0; 6]);
+        let gets_out = TcpStream::connect(server).is_ok();
+        if again == 0 {
+            exit(gets_out.into());
+        }
+        exit(wait(again) + i32::from(gets_out));
+    }
+    println!("without a network: {}", wait(pid));
 }
 
 fn wait(pid: isize) -> i32 {
@@ -208,6 +226,7 @@ fn get(server: SocketAddr) -> io::Result<()> {
     without_waiting(server)?;
     with_a_copy(server)?;
     with_another_program(server)?;
+    without_a_network(server);
     let nobody = SocketAddr::new(server.ip(), 81);
     println!(
         "nobody there: {:?}",

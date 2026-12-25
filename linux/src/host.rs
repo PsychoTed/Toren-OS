@@ -630,10 +630,10 @@ pub trait Processes {
     /// Make a child that borrows this program's memory and processor (`vfork`), and return its
     /// number. Until [`Processes::give_back`] this program does not run, and the host acts for the
     /// child: this whole trait and [`Files::lock`] are about that. A child can do the same again.
-    /// It is the `first` of a new namespace for numbers if the program asked for that ([`Process::child_is_first`]):
+    /// It is the `first` of a new namespace for numbers if the program asked for that ([`Process::new_namespaces`]):
     /// it can name nobody outside of it. `NoSpace` when there are too many of those in each other.
     ///
-    /// [`Process::child_is_first`]: crate::Process::child_is_first
+    /// [`Process::new_namespaces`]: crate::Process::new_namespaces
     fn borrow(&mut self, first: bool) -> Result<u32, HostError>;
     /// The child has ended, or has a process of its own (`None`, after [`Outcome::Spawn`]). The host
     /// acts for its parent again.

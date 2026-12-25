@@ -150,6 +150,7 @@ ended true 4
 [("pid", 1), ("tid", 1), ("parent", 0), ("group", 0)]
 ended true 0
 ended true 0
+own network without the right: -1
 -- the first ends
 ended true 0
 the others are gone: 0
@@ -158,4 +159,26 @@ SIGTERM: 0
 still there: (0, 0)
 SIGKILL: 0
 ended true 9
+outside binds: Ok(())
+outside: Ok(())
+-- a child with the same
+child: Ok(())
+child binds: Err(Some(98))
+ended true 0
+-- own network
+inside: Err(Some(111))
+inside binds: Ok(())
+inside: Ok(())
+-- its child
+child inside: Ok(())
+child inside binds: Err(Some(98))
+ended true 0
+-- another one
+deeper: Err(Some(111))
+ended true 0
+ended true 0
+-- a socket from before
+true
+ended true 0
+1
 unshare with two threads: -22

@@ -371,12 +371,16 @@ Programs lock themselves in with these on Linux, and Chromium does
 * **Namespaces for the numbers of programs** (`CLONE_NEWPID` in `clone`) are real: the first program has the number 1 there, gets the orphans, cannot be ended
   from inside, and takes all with it when it ends. The service that all share keeps whom a program can name, so the library cannot
   get around that. As on Linux, `/proc` still shows the numbers outside.
+* **Namespaces for the network** (`CLONE_NEWNET` in `clone`) are real too: the copy of the process does not get the `net`
+  capability, so nothing in it can reach a network. It does not find the sockets that others have given an abstract name, and
+  they do not find its own.
 * **The other kinds** take something away from a program too, and Toren does not do that yet. They get `EINVAL`, as from a Linux that was built without them, so
   that no program believes in a lock that is not there. `chroot` gets `EPERM` for the same reason.
 * **`seccomp`** gets `EINVAL` too. Toren is to have its own limit on kernel calls (step 6).
 * Differences: a map to another number, such as `unshare --map-root-user`, is refused (`EPERM`), and a program cannot write the map of its child.
   In a namespace for numbers all but the first program have numbers that do not begin at 2, and `SO_PEERCRED` gives the
-  number outside for a program that was started there later, where Linux gives 0. `unshare` does not know `CLONE_NEWPID`.
+  number outside for a program that was started there later, where Linux gives 0. `unshare` does not know `CLONE_NEWPID` and `CLONE_NEWNET`.
+  With a new namespace for the network, internet sockets that are open are lost, and new ones get `EAFNOSUPPORT`: there is not even a loopback.
 
 ### Users, priorities and locked memory
 

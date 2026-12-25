@@ -41,7 +41,7 @@ fn a_greedy_program() {
     let near = group();
     near.0.borrow_mut().set_capabilities(100);
     let mut parent = Member::new(near.clone(), PID);
-    let (pid, process) = parent.fork(Vec::new(), false).unwrap();
+    let (pid, process) = parent.fork(Vec::new(), Namespaces::default()).unwrap();
     let mut child = Member::new(Near(near.0.clone(), process), pid);
     let take_all = |member: &mut Member<Near>| {
         let take = || {
@@ -73,13 +73,16 @@ fn a_greedy_program() {
     assert!(near.0.borrow_mut().create_window_text("keys").is_ok());
     // When both have what they can get, there is still room for new processes, but not without end.
     take_all(&mut parent);
-    let started =
-        core::iter::repeat_with(|| parent.fork(Vec::new(), false)).take_while(Result::is_ok);
+    let started = core::iter::repeat_with(|| parent.fork(Vec::new(), Namespaces::default()))
+        .take_while(Result::is_ok);
     assert_eq!(started.count(), 10);
-    assert_eq!(parent.fork(Vec::new(), false), Err(HostError::NoMemory));
+    assert_eq!(
+        parent.fork(Vec::new(), Namespaces::default()),
+        Err(HostError::NoMemory)
+    );
     // What the greedy one had is free when it ends.
     near.0.borrow_mut().process_ended(process);
-    assert!(parent.fork(Vec::new(), false).is_ok());
+    assert!(parent.fork(Vec::new(), Namespaces::default()).is_ok());
     assert!(!take_all(&mut parent).is_empty());
 }
 
@@ -88,7 +91,7 @@ fn a_greedy_program() {
 fn a_child_that_is_taken_back() {
     let near = group();
     let mut parent = Member::new(near.clone(), PID);
-    let (pid, process) = parent.fork(Vec::new(), false).unwrap();
+    let (pid, process) = parent.fork(Vec::new(), Namespaces::default()).unwrap();
     let mut child = Member::new(Near(near.0.clone(), process), pid);
     let lock = |start| Lock {
         owner: LockOwner::Program,
@@ -125,7 +128,7 @@ fn a_process_that_dies() {
     // Like the library before `fork`, for one end of the pipe.
     let holds = vec![Hold::End(pipe, End::Write)];
     Pipes::hold(&mut parent, pipe, End::Write);
-    let (pid, process) = parent.fork(holds, false).unwrap();
+    let (pid, process) = parent.fork(holds, Namespaces::default()).unwrap();
     Pipes::release(&mut parent, pipe, End::Write);
 
     let mut child = Member::new(Near(near.0.clone(), process), pid);
@@ -192,7 +195,7 @@ fn questions() {
     let [a, b] = [(); 2].map(|()| Pipes::create(&mut parent, Flow::Bytes).unwrap());
     let holds = vec![Hold::End(a, End::Write)];
     Pipes::hold(&mut parent, a, End::Write);
-    let (pid, process) = parent.fork(holds, false).unwrap();
+    let (pid, process) = parent.fork(holds, Namespaces::default()).unwrap();
     let mut child = Member::new(Near(near.0.clone(), process), pid);
     let sources = [
         Source::PipeReadable(a),
@@ -281,7 +284,9 @@ fn a_child_that_is_not_started() {
     let mut parent = Member::new(near.clone(), PID);
     let open = parent.open(0, None);
     parent.hold_open(open);
-    let (child, process) = parent.fork(vec![Hold::Open(open)], false).unwrap();
+    let (child, process) = parent
+        .fork(vec![Hold::Open(open)], Namespaces::default())
+        .unwrap();
     assert_eq!(
         (near.0.borrow().holds(0), near.0.borrow().holds(process)),
         (1, 1)
@@ -324,7 +329,9 @@ fn positions() {
     assert_eq!((shared(kept), shared(sent)), (0, 2));
 
     parent.hold_open(kept);
-    let (pid, process) = parent.fork(vec![Hold::Open(kept)], false).unwrap();
+    let (pid, process) = parent
+        .fork(vec![Hold::Open(kept)], Namespaces::default())
+        .unwrap();
     assert_eq!(shared(kept), 6);
     let mut child = Member::new(Near(near.0.clone(), process), pid);
     assert_eq!(child.write_next(kept, file, b"gh"), Ok(2));
@@ -339,6 +346,37 @@ fn positions() {
     assert_eq!(&buf[..3], b"fgh");
 }
 
+/// Abstract names of sockets belong to a namespace for the network, which copies share.
+#[test]
+fn names_in_another_network() {
+    let near = group();
+    let mut parent = Member::new(near.clone(), PID);
+    let network = Namespaces {
+        network: true,
+        ..Namespaces::default()
+    };
+    let fork = |of: &mut Member<Near>, new| {
+        let (pid, process) = of.fork(Vec::new(), new).unwrap();
+        Member::new(Near(near.0.clone(), process), pid)
+    };
+    let mut inside = fork(&mut parent, network);
+    let mut copy = fork(&mut inside, Namespaces::default());
+    let mut other = fork(&mut inside, network);
+    let name = || Address::Name(b"x".into());
+    for member in [&mut parent, &mut inside, &mut other] {
+        assert!(member.bind(name(), Flow::Bytes).is_ok());
+    }
+    assert_eq!(copy.bind(name(), Flow::Bytes), Err(HostError::Exists));
+    // Not even with the name that the group makes of it.
+    let long = Address::Name(vec![0; 109]);
+    let call = Call::Bind {
+        address: long,
+        flow: Flow::Bytes,
+    };
+    let answer = near.0.borrow_mut().call(0, &request(PID, &call));
+    assert_eq!(answer, Err(BadRequest));
+}
+
 /// One process cannot touch what another one has, or act as another program.
 #[test]
 fn what_belongs_to_others() {
@@ -349,7 +387,7 @@ fn what_belongs_to_others() {
     let listener = parent
         .bind(Address::Name(b"x".into()), Flow::Bytes)
         .unwrap();
-    let (pid, process) = parent.fork(Vec::new(), false).unwrap();
+    let (pid, process) = parent.fork(Vec::new(), Namespaces::default()).unwrap();
     let peer = Peer::default();
     for call in [
         Call::Hold(Hold::End(pipe, End::Read)),
@@ -376,6 +414,7 @@ fn what_belongs_to_others() {
         Call::Fork {
             holds: vec![Hold::Open(open)],
             first: false,
+            network: false,
         },
         Call::UndoFork { child: pid },
     ] {
@@ -786,6 +825,7 @@ fn call() -> impl Strategy<Value = Call<'static>> {
         }),
         prop::collection::vec(hold(), 0..3).prop_map(|holds| Call::Fork {
             first: holds.len() == 1,
+            network: holds.is_empty(),
             holds,
         }),
         prop::collection::vec(hold(), 0..3).prop_map(|holds| Call::MoveOut { holds }),
@@ -885,7 +925,7 @@ fn pseudoterminals() {
     let pair = screen.create_pair().unwrap();
     assert_eq!(screen.open_pair(pair, false), Err(HostError::Io));
     screen.change_pair(pair, PairChange::Locked(false));
-    let (pid, process) = screen.fork(vec![], false).unwrap();
+    let (pid, process) = screen.fork(vec![], Namespaces::default()).unwrap();
     let mut shell = Member::new(Near(near.0.clone(), process), pid);
     let mut bad = Vec::new();
     1000_u32.put(&mut bad);
@@ -948,7 +988,7 @@ fn watched_files() {
     program.flush();
     assert_eq!(asked.get(), before);
 
-    let (pid, process) = program.fork(vec![], false).unwrap();
+    let (pid, process) = program.fork(vec![], Namespaces::default()).unwrap();
     let mut other = Member::new(Near(near.0.clone(), process), pid);
     let watcher = other.create_watcher().unwrap();
     assert_eq!(other.watch(watcher, root, raw::IN_ALL_EVENTS), Ok(1));
@@ -1015,7 +1055,7 @@ fn watched_files() {
 fn programs_as_files() {
     let near = group();
     let mut parent = Member::new(near.clone(), PID);
-    let (pid, process) = parent.fork(Vec::new(), false).unwrap();
+    let (pid, process) = parent.fork(Vec::new(), Namespaces::default()).unwrap();
     let mut child = Member::new(Near(near.0.clone(), process), pid);
     let about = About {
         name: b"a name that is too long".into(),
@@ -1194,7 +1234,7 @@ impl Scene {
             .unwrap();
         browser.listen(listener, 5, Peer::default());
         let pipe = Pipes::create(&mut browser, Flow::Bytes).unwrap();
-        let (pid, process) = browser.fork(Vec::new(), false).unwrap();
+        let (pid, process) = browser.fork(Vec::new(), Namespaces::default()).unwrap();
         browser.flush();
         let confine = Call::Confine { files: Vec::new() };
         let mut group = near.0.borrow_mut();
@@ -1395,7 +1435,7 @@ fn files_sent_to_a_confined_process() {
         Pipes::hold(&mut scene.browser, pipe, end);
     }
     let ends = vec![Hold::End(pipe, End::Read), Hold::End(pipe, End::Write)];
-    let (pid, process) = scene.browser.fork(ends, false).unwrap();
+    let (pid, process) = scene.browser.fork(ends, Namespaces::default()).unwrap();
     (scene.pid, scene.process) = (pid, process);
     let nothing = Call::Confine { files: Vec::new() };
     assert_eq!(scene.ask(process, pid, &nothing), Some(vec![]));
@@ -1479,6 +1519,7 @@ fn files_sent_to_a_confined_process() {
                 &Call::Fork {
                     holds,
                     first: false,
+                    network: false,
                 },
             )
             .unwrap();

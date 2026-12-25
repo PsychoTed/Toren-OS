@@ -338,7 +338,7 @@ variants! {
         50 Reap(which: which, events: events)
         51 Borrow(first: first)
         52 End(status: status)
-        53 Fork(holds: holds, first: first)
+        53 Fork(holds: holds, first: first, network: network)
         54 UndoFork(child: child)
         55 MoveOut(holds: holds)
         56 NewNumbers
@@ -754,6 +754,8 @@ pub enum Call<'a> {
         holds: Vec<Hold>,
         /// As for `Borrow`.
         first: bool,
+        /// It gets a new namespace for the network, in which the abstract names of sockets are.
+        network: bool,
     }, // Result<(u32, u32)>: the program, the process
     /// The child never came to be. No answer: the parent has what it was given again.
     UndoFork {

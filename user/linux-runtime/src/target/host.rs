@@ -58,8 +58,8 @@ pub struct Capabilities {
 
 /// How a copy of this process goes on.
 pub enum Start {
-    /// As the program's child, which has this number.
-    Child(u32),
+    /// As the program's child, which has this number, and perhaps the network of its parent.
+    Child { pid: u32, network: bool },
     /// With another program, for the child that borrowed this process and has this number.
     Program(u32, Box<Spawn>),
 }
@@ -67,8 +67,12 @@ pub enum Start {
 impl Start {
     pub fn pid(&self) -> u32 {
         match self {
-            Start::Child(pid) | Start::Program(pid, _) => *pid,
+            Start::Child { pid, .. } | Start::Program(pid, _) => *pid,
         }
+    }
+
+    fn has_network(&self) -> bool {
+        !matches!(self, Start::Child { network: false, .. })
     }
 }
 
@@ -283,7 +287,7 @@ impl Toren {
     }
 
     /// Start a copy of this process as `process` of the group. It goes on in `threads::go_on`.
-    /// It gets `sockets`, as many as there is room for.
+    /// It gets `sockets`, as many as there is room for, if it gets the network.
     pub fn copy(
         &mut self,
         process: u32,
@@ -323,8 +327,10 @@ impl Toren {
         let files = GRANTS.into_iter().zip(files);
         grants.extend(files.filter_map(|(name, files)| Some(pass(name, files?, rights::SEND))));
         grants.extend(console.map(|console| pass("console", console, rights::WRITE)));
-        let net = self.net.service();
+        let has_network = start.has_network();
+        let net = self.net.service().filter(|_| has_network);
         grants.extend(net.map(|net| pass("net", net, rights::SEND)));
+        let sockets = if has_network { sockets } else { Vec::new() };
         let sockets = self.net.hand_over(sockets, MAX_GRANTS - grants.len());
         let sockets = sockets.into_iter();
         grants.extend(sockets.map(|door| pass("socket", door, rights::SEND | rights::GRANT)));
@@ -342,7 +348,7 @@ impl Toren {
 
     /// In the copy: use the handles that it got.
     /// `sockets`: those for the network that its program holds.
-    pub fn become_copy(&mut self, pid: u32, sockets: &[NetSocket]) -> Result<(), Error> {
+    pub fn become_copy(&mut self, start: &Start, sockets: &[NetSocket]) -> Result<(), Error> {
         let [service, wake, new_code, copier, input, others @ ..] = &HANDLES;
         let handle = |at: &AtomicU32| Handle::from_raw(at.load(Ordering::Relaxed));
         let mut others = others.iter().map(handle);
@@ -354,7 +360,7 @@ impl Toren {
             }
         }
         let console = next(self.capabilities.console)?;
-        let net = next(self.net.service())?;
+        let net = next(self.net.service().filter(|_| start.has_network()))?;
         self.capabilities = Capabilities {
             files,
             new_code: handle(new_code)?,
@@ -365,7 +371,7 @@ impl Toren {
         self.shared.became(
             handle(service)?,
             handle(wake)?,
-            pid,
+            start.pid(),
             self.capabilities.files,
         );
         let doors = others.map_while(|door| door.ok().map(OwnedHandle::from_received));
