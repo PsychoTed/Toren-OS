@@ -379,11 +379,38 @@ impl Display {
         };
         let pixel = self.encode_rgb(rgb);
         for row in y..y + h {
+            if self.bytes_per_pixel == 4 && self.staging.get() {
+                let start = libtoren::window(COMPOSITE) as usize
+                    + row as usize * self.staging_pitch.get()
+                    + x as usize * 4;
+                // SAFETY: The clipped row lies in the private staging
+                // buffer, whose rows are whole pixels from a page boundary,
+                // and nothing else refers to it during the fill.
+                let span = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        core::ptr::without_provenance_mut::<u32>(start),
+                        w as usize,
+                    )
+                };
+                span.fill(u32::from_ne_bytes(pixel));
+                continue;
+            }
             for column in x..x + w {
                 self.write_pixel(column, row, &pixel);
             }
         }
         self.flush_if_unclipped();
+    }
+
+    /// Fill what a frame of `width` by `height` physical pixels, drawn at
+    /// the corner of `rect`, leaves uncovered: at a fractional scale the
+    /// last row or column of the rectangle. The frame draws the rest, so
+    /// filling below it as well would only cost time.
+    pub fn fill_beyond(&self, rect: Rect, width: u32, height: u32, rgb: [u8; 3]) {
+        let Rect(x, y, w, h) = self.physical(rect);
+        let (width, height) = (width.min(w), height.min(h));
+        self.fill_physical(Rect(x + width, y, w - width, h), rgb);
+        self.fill_physical(Rect(x, y + height, width, h - height), rgb);
     }
 
     /// Blend only over the already composed lower layers, never scanout.
@@ -493,13 +520,16 @@ impl Display {
             let address = libtoren::window(COMPOSITE) as usize
                 + y as usize * self.staging_pitch.get()
                 + offset;
+            // A store of a known size: a copy of `bytes_per_pixel` bytes is a
+            // call to `memcpy`, about 60 times slower for a single pixel.
             // SAFETY: Drawing primitives clip to the validated staging extent.
             unsafe {
-                core::ptr::copy_nonoverlapping(
-                    pixel.as_ptr(),
-                    core::ptr::without_provenance_mut::<u8>(address),
-                    self.bytes_per_pixel,
-                );
+                if self.bytes_per_pixel == 4 {
+                    core::ptr::without_provenance_mut::<[u8; 4]>(address).write(*pixel);
+                } else {
+                    let [a, b, c, _] = *pixel;
+                    core::ptr::without_provenance_mut::<[u8; 3]>(address).write([a, b, c]);
+                }
             }
             return;
         }
