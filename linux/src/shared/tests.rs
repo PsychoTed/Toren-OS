@@ -915,6 +915,117 @@ proptest! {
         }
         let _ = group().0.borrow_mut().call(0, &bytes);
     }
+
+    /// Two confined clients at once, churning the holds they do have between and during calls, must
+    /// never reach the browser's private memory, and the browser must keep everything it had. One
+    /// client holds nothing; the other holds only its own pipe, so a successful op on anything of the
+    /// browser's is a breach. proptest records a failing case under `proptest-regressions/` so it can
+    /// be replayed, and `PROPTEST_CASES` scales the run: the default is a short pass for CI, a large
+    /// value the long sweep kept out of it.
+    #[test]
+    fn many_confined_clients_with_reused_holds(
+        actions in prop::collection::vec(
+            (
+                any::<bool>(),
+                prop_oneof![
+                    3 => call(),
+                    3 => file_call(),
+                    1 => hold().prop_map(Call::Hold),
+                    1 => hold().prop_map(Call::Release),
+                ],
+            ),
+            0..160,
+        ),
+    ) {
+        let mut scene = Scene::new();
+        let clients = [(scene.pid, scene.process), confined_with_a_pipe(&mut scene)];
+        for (which, call) in actions {
+            let (pid, process) = clients[usize::from(which)];
+            let _ = scene.near.0.borrow_mut().call(process, &request(pid, &call));
+            for (_, probe) in clients {
+                if scene.near.0.borrow_mut().map_memory(probe, scene.memory, 0, 1, false).is_ok() {
+                    return Err(TestCaseError::fail("a confined process mapped the browser's memory"));
+                }
+            }
+        }
+        scene.check();
+        // The browser's secret never comes back from a read by a process that was not granted it.
+        let read = Call::ReadFile { file: scene.memory, offset: 0, len: 7 };
+        for (pid, process) in clients {
+            if let Some(answer) = scene.ask(process, pid, &read)
+                && answer.windows(Scene::SECRET.len()).any(|w| w == Scene::SECRET)
+            {
+                return Err(TestCaseError::fail("the browser's memory leaked through a read"));
+            }
+        }
+    }
+}
+
+/// A confined child of the browser that holds only its own fresh pipe (both ends), nothing of the
+/// browser's. It gives the fuzz a client with real holds to drop and take again.
+fn confined_with_a_pipe(scene: &mut Scene) -> (u32, u32) {
+    let pipe = Pipes::create(&mut scene.browser, Flow::Bytes).unwrap();
+    for end in [End::Read, End::Write] {
+        Pipes::hold(&mut scene.browser, pipe, end);
+    }
+    let ends = vec![Hold::End(pipe, End::Read), Hold::End(pipe, End::Write)];
+    let (pid, process) = scene.browser.fork(ends, Namespaces::default()).unwrap();
+    scene.browser.flush();
+    scene
+        .near
+        .0
+        .borrow_mut()
+        .call(process, &request(pid, &Call::Confine { files: Vec::new() }))
+        .unwrap();
+    (pid, process)
+}
+
+/// A dropped hold does not come back (ADR-0063): once a confined child releases a file it was given,
+/// it can neither read the file nor take the hold again.
+#[test]
+fn a_released_hold_cannot_be_retaken() {
+    let mut scene = Scene::new();
+    // A confined child the browser can hand files to down a pipe (as in `files_sent_to_a_confined_process`).
+    let pipe = Pipes::create(&mut scene.browser, Flow::Bytes).unwrap();
+    for end in [End::Read, End::Write] {
+        Pipes::hold(&mut scene.browser, pipe, end);
+    }
+    let ends = vec![Hold::End(pipe, End::Read), Hold::End(pipe, End::Write)];
+    let (pid, process) = scene.browser.fork(ends, Namespaces::default()).unwrap();
+    (scene.pid, scene.process) = (pid, process);
+    assert_eq!(
+        scene.ask(process, pid, &Call::Confine { files: Vec::new() }),
+        Some(vec![])
+    );
+
+    // Hand it the on-disk file, read only, and confirm it can read it.
+    let file = scene.file;
+    let mut sent = vec![scene.send(file, raw::O_RDONLY)];
+    assert_eq!(scene.browser.write(pipe, b"x", &mut sent), Ok(Some(1)));
+    scene.browser.flush();
+    assert!(
+        scene
+            .ask(process, pid, &Call::ReadPipe { pipe, len: 9 })
+            .is_some()
+    );
+    let read = Call::ReadFile {
+        file,
+        offset: 0,
+        len: 9,
+    };
+    let mut cookies = vec![1];
+    Scene::SECRET.put(&mut cookies);
+    assert_eq!(scene.ask(process, pid, &read), Some(cookies));
+
+    // Release the hold: the read is refused, and the hold cannot be taken back.
+    scene.ask(process, pid, &Call::Release(Hold::Node(file)));
+    assert!(scene.refused(&read));
+    assert_ne!(
+        scene.ask(process, pid, &Call::Hold(Hold::Node(file))),
+        Some(Vec::new())
+    );
+
+    scene.check();
 }
 
 /// A terminal ends with the screen, and only who has a side may use it.
