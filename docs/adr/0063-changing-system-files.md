@@ -1,0 +1,121 @@
+# ADR-0063: The user can change system files, after unlocking them
+
+- **Status:** Decided (John, 2026-12-25): changes beside the original, 10 minutes, pictures, themes, fonts and translations first. Not built yet
+- **Type:** Architecture, security policy
+- **Supplements:** [ADR-0025](0025-secure-attention-key-and-display-path.md), [ADR-0038](0038-filesystem-layout-and-volume-names.md) sections 1 and 3, [ADR-0045](0045-the-file-managers-access-to-the-home-folder.md) section 10, [ADR-0058](0058-updates-without-erasing-the-disk.md)
+- **Date:** 2026-12-25
+
+## Context
+
+It is the user's computer, so the user may change the system. It must still be hard to do by mistake, impossible for a
+program to do alone, and possible to undo. John decided the direction on 2026-12-25:
+
+1. Reading is always allowed and gives no warning (ADR-0045 section 10).
+2. Changing needs an unlock: the password, in a dialog that no program can fake, and only for a while.
+3. A snapshot is saved first.
+
+What the system looks like today decides how that can be built:
+
+| Fact | What follows |
+|---|---|
+| There are no system files on the TFS volume. The kernel, programs and pictures are boot modules in a slot, or on the stick | There is nothing to unlock yet |
+| A slot is one image, replaced whole. The partition server refuses to write the running one (ADR-0058 section 4) | Writing into the running slot would break a protection that updates rest on |
+| On an image made for Secure Boot, Limine checks the hash of the kernel **and of every program and picture** (BOOT.md) | One changed byte in any file stops the start, not only in the kernel |
+| Snapshots work in the TFS library, but `tfs-server` has no call for them. Nothing in a running Toren can take one | They must be built first |
+| A rollback returns a whole volume, and there is one volume, `home`. TFS snapshots do not cover the slots at all | A rollback today would also undo the user's own documents, and would not restore the system |
+
+The last three rows mean that "take a snapshot, then change the file in place" cannot be built as it sounds.
+
+## Alternatives
+
+- **A. Change the files in the slot.** What people expect. But it breaks Secure Boot and the update's checks, no snapshot
+  covers it, and one mistake can leave a computer that does not start.
+- **B. Keep the changes beside the original (chosen).** The original is never touched. A changed file lies in a volume of its own and is
+  used instead of the original.
+- **C. Refuse, and send the user to a build of their own.** Simple and safe, but not what John asked for.
+
+## Decision
+
+### 1. Changes lie beside the original
+
+A new TFS volume, `system-local`, holds only the files that the user has changed or added. A path in `/system` is looked up
+there first, then in the image. Files shows both as one folder and marks what is changed.
+
+- "Restore the original" removes the changed file. It always works, also without a snapshot.
+- The image keeps its hashes and signatures, so Secure Boot and updates work as before.
+- The volume is on the encrypted disk, so nobody can plant a change on a computer that is turned off.
+
+### 2. What can be changed
+
+| Kind | Examples | Changed how |
+|---|---|---|
+| Data | wallpaper, logo, icons, fonts, themes, translations | After unlocking. The first step |
+| Programs that start after the disk is unlocked | the apps that come with Toren | Not now. See Open questions |
+| What starts before the disk is unlocked, and what guards the rest | kernel, disk and input drivers, `tfs-server`, compositor, powerbox, updater | Not here. An image of one's own, signed with one's own key (ADR-0058 section 5) |
+
+The last row is a real limit, and the dialog says so. These programs run before `system-local` can be read, or are the ones that
+enforce the unlock. With Secure Boot on, a changed one that is not signed does not start. The user is still in
+charge of them, through a build of their own.
+
+Settings, saved passwords, the powerbox's records and other apps' private data are never opened by this unlock.
+
+### 3. The unlock
+
+1. In System, Files offers "Change system files...". Files can only ask.
+2. The system says "Press Ctrl+Alt+Del to go on". That key never reaches a program (ADR-0025), so a program can draw the same words
+   but not what comes after them. The password is typed only in the view that the key opens.
+3. The view says who asks, what becomes possible, for how long, and what does not work with Secure Boot. Then the password.
+4. `tfs-server` checks the password against the disk's key slots, with the same slow Argon2id as at start. No other
+   program sees it, and it is not kept. After five wrong tries it waits a minute, longer each time.
+5. `tfs-server` takes the snapshot (section 4). If that fails, for example because the disk is full, nothing is unlocked.
+6. The powerbox gives Files, and only that running Files, a grant to write in `/system`.
+
+The grant ends after **10 minutes**, when the user presses "Lock now", when the screen is locked, when Files closes, and at restart.
+`tfs-server` ends it by its own clock, so a hung powerbox cannot keep it open. While it lasts, the panel shows an open lock that no window
+can cover. A save that is under way when the time ends either finishes whole or changes nothing.
+
+Every unlock, and every changed file by name, is written to the system log.
+
+**Without a password.** Toren run from a stick has no encrypted disk and so no password. There the changes lie in memory and
+are gone at restart. The same view asks for a yes instead of a password, and there is no snapshot.
+
+### 4. The snapshot
+
+- It is of `system-local` only. The user's files are never rolled back with it.
+- One is taken at each unlock. The latest ten are kept, and the oldest goes first. They hold only what has changed, so they are small.
+- Files gets "Undo all changes since ...". Going back is itself a change, so it needs the unlock too.
+
+### 5. When a change breaks something
+
+The boot menu gets "Toren OS without my changes", which ignores `system-local` for that start. After two starts in a
+row in which the desktop has not run for 60 seconds, Toren ignores the changes by itself and says so. Nothing is deleted.
+
+### 6. Updates
+
+An update never touches `system-local`. If the new version has another original for a changed file, the change is set aside and the new
+original is used, until the user has chosen. Otherwise an old copy of a file could keep a hole open that the update closed.
+
+## Order
+
+1. `/system/assets` shows the wallpaper and the logo, read only (follows ADR-0045 section 10).
+2. Snapshots in `tfs-server`: take, list, go back, remove. Also useful for the home folder ("previous versions").
+3. The volume `system-local` and the lookup, with "Restore the original" and the boot menu entry.
+4. The unlock, for data files.
+
+Nothing can be changed before step 4, and step 4 does not come before 2 and 3.
+
+## Consequences
+
+- The user can change how the system looks without being able to lock themself out.
+- Two layers make "which file is used?" a real question. Files must always show the answer.
+- Whoever knows the password can change the system. The password already opens all files, so this gives nobody a new way in,
+  but it does make a stolen password able to leave something behind.
+- A program can still persuade a user to unlock and change a file by hand. The view's text is the only protection against that.
+- Checking the password in a running system needs a new function in the TFS library: today a password is only checked when the pool
+  is opened.
+
+## Open questions
+
+1. **Programs too?** Decided after the first kind has been used. A changed app would have the rights of the original, for example
+   Files' right to the whole home folder.
+2. **The terminal too?** Files alone at first. The desktop's terminal runs whatever is typed or pasted into it.
