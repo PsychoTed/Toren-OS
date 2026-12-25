@@ -653,7 +653,7 @@ share a new endpoint (until there is an init process, this is how programs get c
 At most 16 `PT_LOAD` segments, none both writable and executable, each with file offset and address
 in the same position within a page, no two in the same page. No `PT_INTERP` or `PT_TLS`. An
 `ET_EXEC` image must stay out of the stack region (`0x7000_0000_0000` up to 2 MiB below the end of
-user space), and any image below 64 MiB in total with the stack. Bytes past a segment's file size
+user space), and any image below 128 MiB in total with the stack. Bytes past a segment's file size
 are zero (`.bss`). With Rust, `-C relocation-model=pic` for `x86_64-unknown-none` gives a static PIE
 (`make` passes it for the `user/` and `apps/` workspaces; `user/check-elf.py` checks the result).
 A file that breaks a rule is refused with a stable code (`truncated`, `bad_magic`, `wrong_kind`,
