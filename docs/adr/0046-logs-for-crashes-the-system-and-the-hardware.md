@@ -60,7 +60,8 @@ is told how many.
 
 ### 3. Who may read
 
-Reading needs a `system-info` capability, which today only the shell and the log worker (section 5) have. An app cannot read any log, not even its own.
+Reading needs a `system-info` capability. The shell and the log worker (section 5) have one that answers everything, and
+the Event Viewer (section 6) one that answers only the logs. No other app can read any log, not even its own.
 
 ### 4. Keeping a log
 
@@ -89,6 +90,21 @@ state, the name of the saved file or the number of a reason.
 - The page says before the press that a USB mouse and keyboard stop during a save and that the file is not encrypted.
 - What the USB keyboard and mouse held down when their driver ended is released for the desktop. Otherwise the Enter that
   starts a save would stay down for good.
+
+### 6. The Event Viewer
+
+An app in the Apps menu (`apps/event-viewer`, John 2026-12-25) shows the three logs in one list, in the order of time, or a
+part of it: the system services, the programs, the kernel or the hardware, and of each of them everything or only crashes
+and errors.
+
+- Its right is the grant `log-read`, for this app only: a `system-info` that answers the events, the system log and the
+  hardware log, and no other kind. It cannot see what runs now, turn a log on or off, save one or pass the right on.
+- The logs tell something about the machine and what is done with it, so the app must not be able to send them anywhere. It
+  has no other grant than its window, the theme and language, and the keyboard layout, and the desktop's build refuses
+  `log-read` together with `network`.
+- Whether a crash was in a system service or in a program is said by the kernel in each event, from the list that also
+  decides who writes to the system log (section 2). The app does not guess from names.
+- "Programs" holds only crashes: what programs print is still never logged.
 
 ## Order
 

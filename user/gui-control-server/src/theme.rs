@@ -83,6 +83,11 @@ pub fn palette() -> Palette {
     ACTIVE.read().palette()
 }
 
+/// The terminal's colours, for what shows until its frame covers the window.
+pub fn terminal() -> Palette {
+    ACTIVE.read().terminal()
+}
+
 /// Read the selected theme once, then follow changes from a thread. An
 /// unreachable service leaves Toren Night and no watcher.
 pub fn start(settings: Option<Handle>, completion: Notification) {

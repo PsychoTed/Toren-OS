@@ -65,7 +65,7 @@ a reviewed change.
 | File system | Crate | Licence | `unsafe` | Notes |
 |---|---|---|---|---|
 | ext2/3/4 | [`ext4-view`](https://crates.io/crates/ext4-view) 1.0.0 (2026-09) | MIT OR Apache-2.0 | none (`forbid(unsafe_code)`) | Read-only by design; replays the journal in memory. |
-| NTFS | [`ntfs`](https://crates.io/crates/ntfs) 0.4.0 (2023-06, Colin Finck) | MIT OR Apache-2.0 | none (`forbid(unsafe_code)`) | Read-only. No release since 2023. Does not decompress or decrypt (refused, above). Its `binrw` 0.11 triggers a future-incompatibility warning on current Rust. |
+| NTFS | [`ntfs`](https://crates.io/crates/ntfs) 0.4.0 (2023-06, Colin Finck) | MIT OR Apache-2.0 | none (`forbid(unsafe_code)`) | Read-only. No release since 2023, so vendored with patches for damaged volumes (`user/third_party/ntfs`). Does not decompress or decrypt (refused, above). Its `binrw` 0.11 triggers a future-incompatibility warning on current Rust. |
 | FAT12/16/32 | [`hadris-fat`](https://crates.io/crates/hadris-fat) 2.5.0 (2026-10) | MIT | 103 in the crate, about 15 in the read path: reads of a `repr(C)` union of 32-byte plain-data directory records, all bit patterns valid | Built with `read`, `write`, `lfn`, `alloc`, `sync` (`write` since 2026-12-18, used only by `WritableVolume`; about 15 more union reads in `write.rs`). 3.0 is in release candidates. |
 
 Rejected:
@@ -122,26 +122,22 @@ and are not planned yet.
   panic. 256 cases per run (fixed, not `PROPTEST_CASES`; about 15 s with the
   parsers optimized in the test profile; `DAMAGED_CASES` for longer runs); a
   local run of 18 000 cases (optimized) on the crate-backed file systems
-  and 3 000 on exFAT found no hang and two panics inside
-  the crates (a third came from the budget test), listed in `KNOWN_UPSTREAM_PANICS` and tolerated by the test
-  until the crates fix them:
-  * `ext4-view` 1.0.0 `src/file.rs:132`: a file whose size is larger than
-    its extents map (`file_blocks.next().unwrap()`).
-  * `ntfs` 0.4.0 `src/index_entry.rs:205`: an index entry whose key length
-    runs past the entry (slice out of range).
-  * `ntfs` 0.4.0 `src/error.rs:236`: a read that fails (a bad sector, or
-    the work budget running out) inside one of its binrw-derived structures
-    reaches `unreachable!`. Found by the budget test, not by damage; it means
-    an NTFS disk with a bad sector stops the server instead of returning
-    `Io`. The FAT and ext tests check that a failing disk gives `Io`.
+  and 3 000 on exFAT found no hang. One panic inside a crate is left, listed in
+  `KNOWN_UPSTREAM_PANICS` and tolerated by the test until the crate fixes it:
+  `ext4-view` 1.0.0 `src/file.rs:132`, a file whose size is larger than its
+  extents map (`file_blocks.next().unwrap()`).
+
+  `ntfs` panicked in several places. Toren carries a patched copy
+  (`user/third_party/ntfs`, patches in `THIRD_PARTY_NOTICES.md`; DOS-282), and
+  a second test puts numbers near the limits into its file and index records.
 
   Random bytes almost never pass the checksum of an exFAT entry set. So a
-  second test there puts wrong numbers into the sets and corrects the
+  third test puts wrong numbers into the sets and corrects the
   checksums, then reads the tree and also creates and removes files in it
   (DOS-276).
 
   In Toren a panic aborts `fsread-server` (`panic = "abort"`): the volume
-  becomes unavailable, nothing else is affected. Both should be reported
+  becomes unavailable, nothing else is affected. The panics should be reported
   upstream with the reproducer.
 
 ## Reading from Toren: `block-ro`, `fsread` and `foreign`

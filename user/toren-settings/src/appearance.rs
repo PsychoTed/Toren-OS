@@ -10,11 +10,15 @@ use libtoren::{Deadline, Error, Message};
 const INHERIT: u32 = 1 << 24;
 const MODES: [&str; 2] = ["off", "wallpaper"];
 const STRENGTHS: [&str; 3] = ["light", "medium", "strong"];
+/// `theme.terminal.colors`: where the terminal gets the colours it does not set itself.
+const TERMINALS: [&str; 3] = ["auto", "theme", "console"];
 const SURFACES: [&str; 5] = ["top_bar", "dock", "menu", "overview", "titlebars"];
 
 impl Key {
     pub const fn is_style(self) -> bool {
-        self as u32 >= Self::OverrideBackground as u32 && self as u32 <= Self::GlassSurfaces as u32
+        let key = self as u32;
+        (key >= Self::OverrideBackground as u32 && key <= Self::GlassSurfaces as u32)
+            || (key >= Self::TerminalColors as u32 && key <= Self::TerminalError as u32)
     }
     pub fn is_theme(self) -> bool {
         self == Self::Theme || self.is_style()
@@ -33,6 +37,7 @@ impl Setting {
                 WindowShadow | GlassMode | GlassStrength => 1,
                 GlassOpacity => 70,
                 GlassSurfaces => 15,
+                TerminalColors => 0,
                 _ => INHERIT,
             },
         )
@@ -48,7 +53,7 @@ impl Setting {
         let valid = match k {
             CornerRadius => n <= 16,
             WindowShadow | GlassMode => n <= 1,
-            GlassStrength => n <= 2,
+            GlassStrength | TerminalColors => n <= 2,
             GlassOpacity => (55..=90).contains(&n),
             GlassSurfaces => n < 32,
             _ => k.is_style() && n <= INHERIT,
@@ -64,6 +69,7 @@ impl Setting {
             WindowShadow => u32::from(s.parse::<bool>().ok()?),
             GlassMode => index(&MODES)?,
             GlassStrength => index(&STRENGTHS)?,
+            TerminalColors => index(&TERMINALS)?,
             GlassSurfaces => {
                 let mut bits = 0;
                 let list = s.strip_prefix('[')?.strip_suffix(']')?.trim();
@@ -100,6 +106,7 @@ impl fmt::Display for Setting {
             WindowShadow => write!(f, "{}", n != 0),
             GlassMode => f.write_str(MODES[n as usize]),
             GlassStrength => f.write_str(STRENGTHS[n as usize]),
+            TerminalColors => f.write_str(TERMINALS[n as usize]),
             GlassSurfaces => {
                 f.write_str("[")?;
                 let mut sep = "";
@@ -214,12 +221,27 @@ fn reserved(colour: [u8; 3]) -> bool {
             < MIN_DELTA_E_OK.pow(2)
     })
 }
+/// In the order of the `theme.terminal.*` colour keys.
+fn terminal_roles(p: &Palette) -> [[u8; 3]; 8] {
+    [
+        p.background,
+        p.text,
+        p.text_bright,
+        p.text_dim,
+        p.accent,
+        p.ok,
+        p.warning,
+        p.error,
+    ]
+}
 fn pack([r, g, b]: [u8; 3]) -> u32 {
     u32::from_be_bytes([0, r, g, b])
 }
 
-// One IPC revision contains ten resolved colours, seven style fields and language.
-const WORDS: usize = 18;
+// One IPC revision contains ten resolved colours, seven style fields, language
+// and the terminal's eight resolved colours.
+const TERMINAL: usize = 18;
+const WORDS: usize = TERMINAL + 8;
 pub const SNAPSHOT_BYTES: usize = 24 + WORDS * 4;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Appearance([u32; WORDS]);
@@ -292,8 +314,24 @@ impl Appearance {
         words[15] = raw(GlassStrength);
         words[16] = raw(GlassSurfaces);
         words[17] = u32::from(v[Language as usize] == Value::Language(super::Language::Swedish));
+        let p = Self(words).palette();
+        // A light theme leaves the terminal the console's colours; a dark one
+        // colours it too, unless the theme says otherwise. High Contrast
+        // always reaches the terminal.
+        let follows = theme == super::Theme::HighContrast
+            || match raw(TerminalColors) {
+                0 => luminance(p.background) < luminance(p.text),
+                n => n == 1,
+            };
+        let source = if follows { p } else { NIGHT };
+        for (i, colour) in terminal_roles(&source).into_iter().enumerate() {
+            let n = v[TerminalBackground as usize + i].raw();
+            if n != INHERIT && reserved(super::rgb(n)) {
+                return Err(Status::ReservedColour);
+            }
+            words[TERMINAL + i] = if n == INHERIT { pack(colour) } else { n };
+        }
         let snapshot = Self(words);
-        let p = snapshot.palette();
         let minimum = if theme == super::Theme::HighContrast {
             70
         } else {
@@ -325,6 +363,21 @@ impl Appearance {
                 }
             }
         }
+        let [ground, inks @ ..] = terminal_roles(&snapshot.terminal());
+        for (i, ink) in inks.into_iter().enumerate() {
+            // Night's inherited hint colour is below 4.5:1 also here. On a
+            // background made for the terminal it must still reach 3:1.
+            let hint =
+                i == 2 && raw(TerminalTextDim) == INHERIT && source.text_dim == NIGHT.text_dim;
+            let required = match hint {
+                true if raw(TerminalBackground) == INHERIT => continue,
+                true => 30,
+                false => minimum,
+            };
+            if !meets_contrast(ink, ground, required) {
+                *failed |= 1 << (24 + i);
+            }
+        }
         if *failed != 0 {
             return Err(Status::Contrast);
         }
@@ -343,6 +396,22 @@ impl Appearance {
             ok: c(7),
             warning: c(8),
             error: c(9),
+        }
+    }
+    /// The terminal's colours. It has one background, so its surfaces are that.
+    pub fn terminal(&self) -> Palette {
+        let c = |i: usize| super::rgb(self.0[TERMINAL + i]);
+        Palette {
+            background: c(0),
+            surface: c(0),
+            surface_raised: c(0),
+            text: c(1),
+            text_bright: c(2),
+            text_dim: c(3),
+            accent: c(4),
+            ok: c(5),
+            warning: c(6),
+            error: c(7),
         }
     }
     /// Effective style after inheritance and accessibility policy. Rendering
@@ -392,7 +461,11 @@ impl Appearance {
         for (dst, chunk) in words.iter_mut().zip(bytes[24..].as_chunks::<4>().0) {
             *dst = u32::from_le_bytes(*chunk);
         }
-        if words[..10].iter().any(|n| *n >= INHERIT) || words[13] >= INHERIT || words[17] > 1 {
+        if words[..10].iter().any(|n| *n >= INHERIT)
+            || words[13] >= INHERIT
+            || words[17] > 1
+            || words[TERMINAL..].iter().any(|n| *n >= INHERIT)
+        {
             return Err(Error::InvalidArgument);
         }
         for (key, n) in Key::ALL[Key::CornerRadius as usize..]
@@ -477,6 +550,14 @@ impl ThemeCache {
                     1,
                     15,
                     0,
+                    pack(NIGHT.background),
+                    pack(NIGHT.text),
+                    pack(NIGHT.text_bright),
+                    pack(NIGHT.text_dim),
+                    pack(NIGHT.accent),
+                    pack(NIGHT.ok),
+                    pack(NIGHT.warning),
+                    pack(NIGHT.error),
                 ]);
             }
             if seq & 1 != 0 {
@@ -535,6 +616,50 @@ mod tests {
         let mut bad = a.encode(2);
         bad[24 + 10 * 4] = 17;
         assert!(Appearance::decode(&bad).is_err());
+    }
+    #[test]
+    fn a_light_theme_leaves_the_terminal_dark() {
+        let look = |settings: &[(Key, &str)]| {
+            let mut v = defaults();
+            for (k, text) in settings {
+                v[*k as usize] = k.parse(text).unwrap();
+            }
+            Appearance::resolve(&v)
+        };
+        let ground = |settings: &[(Key, &str)]| look(settings).map(|a| a.terminal().background);
+        let (day, high) = ((Key::Theme, "day"), (Key::Theme, "high-contrast"));
+        let mode = |text| (Key::TerminalColors, text);
+        let rgb = super::super::rgb;
+        // The console's colours by default, in Night and in Day.
+        assert_eq!(ground(&[]), Ok(NIGHT.background));
+        let a = look(&[day]).unwrap();
+        assert_eq!(terminal_roles(&a.terminal()), terminal_roles(&NIGHT));
+        assert_eq!(a.palette(), crate::DAY);
+        assert_eq!(ground(&[day, mode("theme")]), Ok(crate::DAY.background));
+        // A dark theme from before these keys colours the terminal as it did.
+        let amber = (Key::OverrideBackground, "#14110D");
+        assert_eq!(ground(&[amber]), Ok(rgb(0x14110D)));
+        assert_eq!(ground(&[amber, mode("console")]), Ok(NIGHT.background));
+        // Night made light by hand counts as light.
+        let mut light = [(Key::Theme, "night"); 10];
+        for (i, slot) in light.iter_mut().enumerate() {
+            let colour = if i < 3 { "#FFFFFF" } else { "#000000" };
+            *slot = (Key::ALL[Key::OverrideBackground as usize + i], colour);
+        }
+        assert_eq!(ground(&light), Ok(NIGHT.background));
+        // The terminal's own colours, checked against its own background.
+        let own = |text| (Key::TerminalBackground, text);
+        assert_eq!(ground(&[day, own("#000000")]), Ok([0; 3]));
+        assert_eq!(ground(&[day, own("#FFFFFF")]), Err(Status::Contrast));
+        assert_eq!(ground(&[own("#303848")]), Err(Status::Contrast));
+        assert_eq!(
+            ground(&[(Key::TerminalAccent, "#55C8E8")]),
+            Err(Status::ReservedColour)
+        );
+        // High Contrast also holds in the terminal.
+        assert_eq!(ground(&[high, mode("console")]), Ok([0; 3]));
+        let grey = (Key::TerminalText, "#808080");
+        assert_eq!(ground(&[high, grey]), Err(Status::Contrast));
     }
     #[test]
     fn bundles_and_wire() {

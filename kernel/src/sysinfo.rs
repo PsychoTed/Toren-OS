@@ -85,6 +85,9 @@ const USAGE: [u64; 4] = [MEMORY, CPU, PROCESSES, CLOCK];
 /// What the desktop's bar may read (ABI 0.76).
 const BAR: [u64; 1] = [TOTALS];
 
+/// What the Event Viewer may read (ABI 0.78): the logs, and nothing about what runs now.
+const LOGS: [u64; 3] = [EVENTS, SYSTEM_LOG, HARDWARE_LOG];
+
 /// The object behind a `system-info` capability: the right to read, everything or a few kinds.
 pub struct SystemInfoCap {
     /// For `cap list`.
@@ -108,6 +111,11 @@ impl SystemInfoCap {
     /// Only how busy the computer is (`BAR`), for the managed desktop.
     pub fn totals() -> Option<TryArc<SystemInfoCap>> {
         Self::with(Some(&BAR))
+    }
+
+    /// Only the logs (`LOGS`), for the launch grant `log-read`.
+    pub fn logs() -> Option<TryArc<SystemInfoCap>> {
+        Self::with(Some(&LOGS))
     }
 
     fn with(only: Option<&'static [u64]>) -> Option<TryArc<SystemInfoCap>> {
@@ -495,13 +503,18 @@ const EVENT_RECORD: usize = 32 + 32 * crate::event::MAX_FIELDS;
 const _: () = assert!(EVENT_RECORD <= RECORD);
 
 fn events(out: &mut Out) {
-    use crate::event::Value;
+    use crate::event::{Key, Value};
     // The log's lock is held while visiting: reserve first, never allocate
     // under it (a failing allocation emits an event).
     out.reserve(16 + EVENT_RECORD * crate::event::CAPACITY);
     let mut events = Rec::new(2);
     let (total, dropped) = crate::event::for_each(&mut |ev| {
         let fields = ev.fields();
+        // Whom it is about (ABI 0.78): 0 the kernel, 1 a driver or a system service, 2 another program.
+        let about = ev.fields().find_map(|(k, v)| match v {
+            Value::Text(name) if k == Key::Program => Some(if crate::syslog::is_service(name.as_str()) { 1 } else { 2 }),
+            _ => None,
+        });
         events = Rec::new(2);
         events
             .u32(ev.id.number())
@@ -509,7 +522,7 @@ fn events(out: &mut Out) {
             .u16(fields.len() as u16)
             .u64(ev.time_ms)
             .u32(ev.pid)
-            .u32(0);
+            .u32(about.unwrap_or(0));
         for (k, v) in fields {
             events.u16(k.number());
             match v {
@@ -700,16 +713,22 @@ fn pools(out: &mut Out) {
 #[cfg(feature = "test-cases")]
 pub fn test_cap_and_records() -> bool {
     let Ok(t) = Table::with_owner(1) else { return false };
-    let (Some(cap), Some(usage), Some(bar), Some(power)) =
-        (SystemInfoCap::create(), SystemInfoCap::usage(), SystemInfoCap::totals(), crate::power::PowerCap::create())
+    let (Some(cap), Some(usage), Some(bar), Some(logs), Some(power)) = (
+        SystemInfoCap::create(),
+        SystemInfoCap::usage(),
+        SystemInfoCap::totals(),
+        SystemInfoCap::logs(),
+        crate::power::PowerCap::create(),
+    )
     else {
         return false;
     };
-    let (Ok(info), Ok(weak), Ok(usage), Ok(bar), Ok(wrong)) = (
+    let (Ok(info), Ok(weak), Ok(usage), Ok(bar), Ok(logs), Ok(wrong)) = (
         t.insert_root(Object::SystemInfo(cap.clone()), rights::READ, 0),
         t.insert_root(Object::SystemInfo(cap), rights::SEND, 0),
         t.insert_root(Object::SystemInfo(usage), rights::READ, 0),
         t.insert_root(Object::SystemInfo(bar), rights::READ, 0),
+        t.insert_root(Object::SystemInfo(logs), rights::READ, 0),
         t.insert_root(Object::Power(power), rights::READ, 0),
     ) else {
         return false;
@@ -719,17 +738,20 @@ pub fn test_cap_and_records() -> bool {
         && authorized(&t, wrong) == Err(CAP_DENIED)
         && authorized(&t, info.wrapping_add(1000)).is_err()
         && t.detach(&[info]).is_err();
-    // The limited ones: four kinds and one, no other that exists or may come, and nothing that `authorized` guards.
+    // The limited ones: four kinds, one and three, no other that exists or may come, and nothing that `authorized` guards.
     let limited_ok = (0..64).all(|kind| {
         let only = |answers: bool| if answers { Ok(()) } else { Err(CAP_DENIED) };
         allowed(&t, info, Some(kind)).is_ok()
             && allowed(&t, usage, Some(kind)) == only(matches!(kind, MEMORY | CPU | PROCESSES | CLOCK))
             && allowed(&t, bar, Some(kind)) == only(kind == TOTALS)
+            && allowed(&t, logs, Some(kind)) == only(matches!(kind, EVENTS | SYSTEM_LOG | HARDWARE_LOG))
     }) && allowed(&t, weak, Some(MEMORY)).is_err()
         && authorized(&t, usage) == Err(CAP_DENIED)
         && authorized(&t, bar) == Err(CAP_DENIED)
+        && authorized(&t, logs) == Err(CAP_DENIED)
         && t.detach(&[usage]).is_err()
-        && t.detach(&[bar]).is_err();
+        && t.detach(&[bar]).is_err()
+        && t.detach(&[logs]).is_err();
     t.close_all();
     // A 3-byte payload is padded to 8 and the size written; a record that
     // does not fit is counted but not stored, and nothing after it is.

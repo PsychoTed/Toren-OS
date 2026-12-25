@@ -31,8 +31,9 @@ impl Rejection {
     }
 }
 
-pub const SIZE: usize = 80;
-const MAGIC: &[u8; 4] = b"THM1";
+/// Eight bytes of header, then one word for each theme key.
+pub const SIZE: usize = 8 + 4 * super::MAX_BATCH;
+const MAGIC: &[u8; 4] = b"THM2";
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Candidate {

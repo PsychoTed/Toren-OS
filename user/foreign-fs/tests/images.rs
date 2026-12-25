@@ -277,6 +277,32 @@ fn ntfs_details() {
     );
 }
 
+/// An index root's record size is a number from the disk, and that much memory is taken (DOS-282).
+#[test]
+fn ntfs_index_record_of_4_gib_is_corrupt() {
+    let mut data = image("ntfs");
+    // Every $INDEX_ROOT of file names: type of attribute, collation rule 1, 4 KiB records.
+    let mut root = Vec::new();
+    for number in [0x30u32, 1, 4096] {
+        root.extend(number.to_le_bytes());
+    }
+    let roots: Vec<usize> = (0..data.len() - root.len())
+        .step_by(8)
+        .filter(|&at| data[at..at + root.len()] == root)
+        .collect();
+    assert!(!roots.is_empty());
+    for at in roots {
+        data[at + 8..at + 12].copy_from_slice(&u32::MAX.to_le_bytes());
+    }
+    let disk = ImageDisk {
+        data,
+        reads: Rc::new(Cell::new(0)),
+        bad_from: Rc::new(Cell::new(u64::MAX)),
+    };
+    // Opening looks for hiberfil.sys in the root directory.
+    assert_eq!(Volume::open(disk).err(), Some(Error::Corrupt));
+}
+
 #[test]
 fn probe_recognizes_every_image() {
     for (name, kind) in [
@@ -338,17 +364,16 @@ fn fat_file_longer_than_its_cluster_chain_is_corrupt() {
 
 #[test]
 fn work_budget_is_per_call_and_refilled_per_entry() {
-    // NTFS is left out: the `ntfs` crate panics when a read fails inside one
-    // of its binrw-derived structures, and an exhausted budget is a failed
-    // read (docs/FOREIGN_FS.md, known upstream panics).
-    for name in ["fat32", "exfat", "ext4"] {
+    for (name, limit) in [("fat32", 40), ("exfat", 40), ("ext4", 40), ("ntfs", 200)] {
         let (mut volume, _) = open(name);
         // Listing the 300 entries of /many needs more than 40 block reads in
         // all (about 200 on FAT32, 50 on ext4) but far fewer per entry: the
-        // budget is refilled for each one.
-        volume.set_work_limit(40);
+        // budget is refilled for each one. The NTFS crate reads a block in
+        // many small pieces, and each of them counts.
+        volume.set_work_limit(limit);
         assert_eq!(list(&mut volume, "/many").len(), 300, "{name}");
         // Reading 300 KiB needs at least 75 blocks: not within 40.
+        volume.set_work_limit(40);
         let mut buf = vec![0u8; 300 * 1024];
         assert_eq!(
             volume.read("/big.bin", 0, &mut buf),
@@ -363,8 +388,7 @@ fn work_budget_is_per_call_and_refilled_per_entry() {
 
 #[test]
 fn disk_errors_are_io_errors() {
-    // NTFS is left out for the reason given in the budget test above.
-    for name in ["fat12", "fat32", "exfat", "ext2", "ext4"] {
+    for name in ["fat12", "fat32", "exfat", "ext2", "ext4", "ntfs"] {
         let bad_from = Rc::new(Cell::new(u64::MAX));
         let disk = ImageDisk {
             data: image(name),

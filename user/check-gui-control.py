@@ -1139,17 +1139,36 @@ def check_apps_button_layout(monitor, scenario):
         print("Off-screen layout: Apps button, transparent clock and dock clamped fully on screen")
 
 
+def floating_menu_rows(top, height):
+    """Where the menu opens for a button at `top`, as launcher::Menu::menu_rect decides: above it, or below it when
+    the installed apps' rows (ADR-0036) have no room there. (whether it is below, its first line, its height)"""
+    rows = 24 * len(program_rows())
+    above, below = top - 4, top + 24 + 4
+    room = height - below
+    if rows + 8 > above and (room >= rows or room > above):
+        return True, below, min(rows, room) // 24 * 24
+    shown = min(rows, above) // 24 * 24
+    return False, above - shown, shown
+
+
 def restart_from_floating_menu(monitor):
     # Open the menu with Super; it must follow the floating button.
     keys = lambda *codes: {"keys": [{"type": "qcode", "data": code} for code in codes], "hold-time": 30}
     qmp(monitor, "send-key", keys("meta_l"))
-    wait_for_frame(monitor, "Apps menu above the floating button",
-                   lambda w, h, pixel: pixel(w // 2 + 4, h // 2 - 12 - 4 - 72 + 1) == APPS_BUTTON
-                   and pixel(w // 2 - 20, h // 2 - 12 - 4) == DESKTOP_BACKGROUND)
+    side = []
+
+    def opened(w, h, pixel):
+        below, top, shown = floating_menu_rows(h // 2 - 12, h)
+        side[:] = ["below" if below else "above"]
+        # The third row from the end, where the groups' pane is empty, and the gap to the button.
+        gap = h // 2 + 13 if below else h // 2 - 12 - 4
+        return (pixel(w // 2 + 4, top + shown - 72 + 1) == APPS_BUTTON
+                and pixel(w // 2 - 20, gap) == DESKTOP_BACKGROUND)
+    wait_for_frame(monitor, "Apps menu beside the floating button", opened)
     qmp(monitor, "send-key", keys("r"))
     time.sleep(0.5)
     qmp(monitor, "send-key", keys("ret"), shutdown="guest-reset")
-    print("Floating Apps button: menu opened above it and restarted the guest")
+    print(f"Floating Apps button: menu opened {side[0]} it and restarted the guest")
 
 
 # Bundled theme colours (user/toren-settings/src/lib.rs), as framebuffer RGB.
@@ -1159,18 +1178,22 @@ THEMES = {
         "surface": bytes.fromhex("1c2430"),
         "raised": bytes.fromhex("304258"),
         "text": bytes.fromhex("c8ccd4"),
+        "terminal": bytes.fromhex("10141c"),
     },
     "day": {
         "background": bytes.fromhex("f4f5f7"),
         "surface": bytes.fromhex("ffffff"),
         "raised": bytes.fromhex("dbeafe"),
         "text": bytes.fromhex("1f2937"),
+        # A light theme leaves the terminal the console's colours.
+        "terminal": bytes.fromhex("10141c"),
     },
     "high-contrast": {
         "background": bytes.fromhex("000000"),
         "surface": bytes.fromhex("000000"),
         "raised": bytes.fromhex("00205c"),
         "text": bytes.fromhex("ffffff"),
+        "terminal": bytes.fromhex("000000"),
     },
 }
 
@@ -1307,9 +1330,10 @@ def check_settings(monitor, scenario, screenshots=None):
                 raise ValueError("radius zero or shadow off left stale pixels")
             time.sleep(0.1)
 
-    def await_theme(name):
+    def await_theme(name, terminal="terminal"):
         colours = THEMES[name]
         deadline = time.monotonic() + 8
+        mismatch = None
         while time.monotonic() < deadline:
             # Sample one frame so a transition cannot mix two themes.
             width, pixels = read_framebuffer(monitor)
@@ -1322,23 +1346,32 @@ def check_settings(monitor, scenario, screenshots=None):
             title = pixel(20, WINDOW_TOP + 1)
             cell = terminal_cell(width, pixels)
             if (title == colours["raised"] and title_ink(width, pixels, colours["text"])
-                    and cell == {colours["background"]}):
-                if scenario == "save":  # A fresh disk with default component positions.
-                    for x, y, role in (
-                        (12, 20, "raised"),
-                        (tray_rect(width)[0] - 8 - USAGE_WIDTH + 8, 9, "surface"),
-                        (tray_rect(width)[0] + 8, 9, "surface"),
-                        (clock_rect(width)[0] + 8, 9, "surface"),
-                        (dock_x(width) + 10, height - 31, "raised"),
-                    ):
-                        if pixel(x, y) != colours[role]:
-                            raise ValueError(f"{name} {role} at {x},{y}: {pixel(x, y).hex()}")
-                check_frame(pixel, width, height, name)
+                    and cell == {colours[terminal]}):
+                # Scanout can catch a partial publication (#830): the title in the new colours and
+                # the frame below it in the old. All of it must be right in the same capture.
+                try:
+                    if scenario == "save":  # A fresh disk with default component positions.
+                        for x, y, role in (
+                            (12, 20, "raised"),
+                            (tray_rect(width)[0] - 8 - USAGE_WIDTH + 8, 9, "surface"),
+                            (tray_rect(width)[0] + 8, 9, "surface"),
+                            (clock_rect(width)[0] + 8, 9, "surface"),
+                            (dock_x(width) + 10, height - 31, "raised"),
+                        ):
+                            if pixel(x, y) != colours[role]:
+                                raise ValueError(f"{name} {role} at {x},{y}: {pixel(x, y).hex()}")
+                    check_frame(pixel, width, height, name)
+                except ValueError as error:
+                    mismatch = error
+                    time.sleep(0.1)
+                    continue
                 capture(name)
                 if scenario == "save":
                     check_pointer(name)
                 return
             time.sleep(0.1)
+        if mismatch:
+            raise mismatch
         raise ValueError(f"desktop and terminal did not show theme {name} ({scenario}): title bar "
                          f"{title.hex()}, terminal {sorted(c.hex() for c in cell)}")
 
@@ -1381,7 +1414,7 @@ def check_settings(monitor, scenario, screenshots=None):
     time.sleep(0.25)
     inject_key(monitor, "ret")
     deadline = time.monotonic() + 8
-    while not cursor_shown(THEMES[initial]["background"]):
+    while not cursor_shown(THEMES[initial]["terminal"]):
         if time.monotonic() > deadline:
             raise ValueError(f"terminal did not draw its first frame in theme {initial}")
         time.sleep(0.1)
@@ -1443,6 +1476,11 @@ def check_settings(monitor, scenario, screenshots=None):
         # (ADR-0043). The terminal must still take input after both.
         leave_secure_attention("esc")
         await_theme("day")
+        # The terminal can follow a light theme; the reset below undoes it.
+        type_keys([*"settings", "spc", *"set", "spc", *"theme", "dot", *"terminal", "dot",
+                   *"colors", "spc", *"theme", "ret"])
+        await_theme("day", terminal="background")
+        print("Terminal: dark in Day, light when it follows the theme")
         leave_secure_attention("t")
         await_theme("night")
         print("Secure attention: left with Esc, and with Reset appearance back to Night")

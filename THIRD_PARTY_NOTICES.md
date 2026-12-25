@@ -15,7 +15,7 @@ third-party components are used:
 |[blake2](https://crates.io/crates/blake2) and [chacha20](https://crates.io/crates/chacha20) (RustCrypto, with `digest`, `cipher`, `inout`, `block-buffer`, `crypto-common`, `hybrid-array`, `typenum`, `cpufeatures`, `cmov`, `ctutils`, `cfg-if`, `zeroize`)|0.11.0, 0.10.2|MIT OR Apache-2.0|The kernel's random generator (`kernel/src/entropy.rs`): BLAKE2s-256 seeding, ChaCha20 output, software backend only|
 |[blake3](https://crates.io/crates/blake3)|1.8|CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception|Block checksums in `tfs/`|
 |[ext4-view](https://crates.io/crates/ext4-view)|1.0.0|MIT OR Apache-2.0|Reading ext2/3/4 in `user/foreign-fs` (with `bitflags`, `crc`, `crc-catalog`)|
-|[ntfs](https://crates.io/crates/ntfs) (Colin Finck)|0.4.0|MIT OR Apache-2.0|Reading NTFS in `user/foreign-fs` (with `binrw` and `binrw_derive` 0.11.3 (MIT), `nt-string`, `arrayvec`, `derive_more` (MIT), `displaydoc`, `enumn`, `memoffset` (MIT), `strum_macros` (MIT), `widestring`)|
+|[ntfs](https://crates.io/crates/ntfs) (Colin Finck)|0.4.0, vendored and patched (see below)|MIT OR Apache-2.0|Reading NTFS in `user/foreign-fs` (with `binrw` and `binrw_derive` 0.11.3 (MIT), `nt-string`, `arrayvec`, `derive_more` (MIT), `displaydoc`, `enumn`, `memoffset` (MIT), `strum_macros` (MIT), `widestring`)|
 |[hadris-fat](https://crates.io/crates/hadris-fat)|2.5.0|MIT|Reading FAT12/16/32 in `user/foreign-fs` (with `hadris-common`, `hadris-fixed`, `hadris-io`, `hadris-macros`, `hadris-path` (MIT), `embedded-io`, `bytemuck`, `chrono`, `heapless`, `spin` (MIT), `zerocopy`)|
 |[Noto Sans](https://github.com/notofonts/latin-greek-cyrillic) Regular (Google, Noto project)|TTF in `assets/fonts/`|SIL Open Font License 1.1 (`assets/fonts/OFL.txt`)|Default app font, embedded in apps built with the `toren-gui` feature `bundled-font`|
 |[Cosmic Text](https://crates.io/crates/cosmic-text) with [Swash](https://crates.io/crates/swash), `fontdb`, `rustybuzz`, `ttf-parser`, `unicode-*` and their helpers|0.19.0, 0.2.9|MIT OR Apache-2.0 (helpers listed in `gui/Cargo.lock`; `self_cell` used under Apache-2.0; `unicode-ident` adds Unicode-3.0)|Text shaping and glyph rendering in the app toolkit (`toren-gui` feature `app`)|
@@ -97,6 +97,33 @@ Paths are relative to `user/third_party/acpi/`. Recheck every patch and rerun
 | `src/aml/mod.rs` | `pci_address_for_device` returns an error for a device over 31 or a function over 7 | `PciAddress::new` panicked on them (`_INI` of a Dell Inspiron 3558) |
 | `src/aml/namespace.rs` | `add_level` turns a level that a `Scope` created into the `Device` (or processor, power resource, thermal zone) that a later table defines there | With loads going on past errors, an SSDT's `Scope` that came before the defining table hid the device from the namespace walk |
 | `rustfmt.toml` | Replaced by `disable_all_formatting = true` | Keep upstream formatting under `cargo fmt --all` |
+
+## ntfs (reading NTFS in `foreign-fs`)
+
+Version 0.4.0, MIT OR Apache-2.0 (Colin Finck). Published source: https://crates.io/crates/ntfs/0.4.0,
+repository https://github.com/ColinFinck/ntfs. Upstream commit: `3110cafc0440a84f2593b5d3691e0b23b68ccb8f`.
+SHA-256 of the published archive: `26fe2140f3b6eef2648fa331ca7af7652da1bf3bb84f715878bf50f2f8f03c38`.
+The licenses are in `user/third_party/ntfs/LICENSE-MIT` and `LICENSE-APACHE`.
+
+Why vendored: it panics on damaged volumes (DOS-282), and there is no release after 0.4.0 (2023).
+
+### Local patches against upstream 0.4.0
+
+Paths are relative to `user/third_party/ntfs/`; each patch has a comment that begins with "Toren:". Recheck
+them and rerun the tests of `user/foreign-fs` with `DAMAGED_CASES=20000` when updating. Upstreaming would remove them.
+
+| Files | Local change | Why |
+| --- | --- | --- |
+| `src/index_entry.rs` | Refuse an index entry shorter than its header | Its getters read past the end |
+| `src/attribute.rs` | Refuse an attribute without room for the header fields that are read | The same, for an attribute at the end of its record |
+| `src/index_record.rs`, `src/structured_values/index_root.rs` | Refuse entries that begin after their end; sizes are added without overflow | Slices with the end before the start |
+| `src/index_record.rs`, `src/boot_sector.rs`, `src/record.rs` | A file or index record is at most 64 KiB, and an index record holds its headers | Up to 4 GiB was allocated on the disk's word |
+| `src/index.rs`, `src/error.rs` | An index has at most 32 levels (new error `IndexTooDeep`) | A subnode that points to itself, kept in memory once per level |
+| `src/record.rs`, `src/attribute_value/non_resident.rs` | Two sums of numbers from the disk cannot overflow | Toren builds with overflow checks |
+| `src/error.rs` | Any error from `binrw` becomes an I/O error | A failed read inside a structure reached `unreachable!` |
+| `src/index_record.rs`, `src/structured_values/` (three files) | `<'_>` in four signatures | A warning in current Rust |
+| `Cargo.toml`, `examples/`, `img/`, `testdata/`, `.github/`, `Cargo.lock`, `Cargo.toml.orig` (all but the first removed) | No example, dev-dependencies or test images | Not used; `user/foreign-fs` has the tests |
+| `rustfmt.toml` | New, `disable_all_formatting = true` | Keep upstream formatting under `cargo fmt --all` |
 
 ## x86_vcpu (virtual machines in the kernel)
 
@@ -192,9 +219,9 @@ SHA-256 checksums are locked in `apps/Cargo.lock`.
 
 ## Lucide dock icons
 
-The nine SVGs under `assets/dock` and their raster derivatives come from
+The ten SVGs under `assets/dock` and their raster derivatives come from
 [lucide-static 0.468.0](https://www.npmjs.com/package/lucide-static/v/0.468.0).
-They are terminal, calculator, grid-3x3, club, orbit, folder, app-window, cloud-sun and activity.
+They are terminal, calculator, grid-3x3, club, orbit, folder, app-window, cloud-sun, activity and scroll-text.
 
 ISC License
 
