@@ -316,12 +316,7 @@ mod tests {
         }
         list.sort();
         let ids: Vec<_> = (0..list.len()).map(|i| list.id(i)).collect();
-        let expected = [
-            "org.gnome.Clocks",
-            "org.kde.kmines",
-            "a.Notes",
-            "b.Notes",
-        ];
+        let expected = ["org.gnome.Clocks", "org.kde.kmines", "a.Notes", "b.Notes"];
         assert_eq!(ids, expected);
         assert_eq!(list.name(1), "KMines");
         list.clear();
