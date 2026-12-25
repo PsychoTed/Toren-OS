@@ -348,7 +348,7 @@ The service can mark a process as confined, for good and for all that it starts
 ([ADR-0063](adr/0063-confining-chromiums-processes.md), step 1; `linux/src/shared/confined.rs`). It then answers that process
 only about what it holds already: open files, for reading or writing as whoever sent them had them open, pipes and its own children. Finding files, named sockets,
 the window server and all other programs are refused. It can get a capability for exactly those of its files that are on the disk (a *door*,
-step 2; [user/README.md](../user/README.md)), which takes the place of the one for the whole folder. No Linux call uses the mark yet.
+step 2; [user/README.md](../user/README.md)), which takes the place of the one for the whole folder. `chroot` sets the mark (below).
 
 What only one process has stays there, so a program without children needs no messages for its files. A thread that waits looks
 again when the service says that something changed. One that computes hears of a signal from another program after 20 ms at the latest.
