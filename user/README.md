@@ -116,7 +116,8 @@ stack at `0x3004_2000`. Both threads sleep in `recv` and take a lock (a notifica
 semaphore) around each request, so requests are still handled one at a time. `tfs-client` runs one
 command (`ls [--json] [path]`, `cat <path>`, `write <path> <text>`, `mkdir <path>`, `rm <path>`,
 `mv <from> <to>`, `lsblk`) with a SEND capability derived from the kernel's and prints the result;
-the shell starts it for its file commands.
+the shell starts it for its file commands. The folder of `cd` lives in the shell alone (`shell/src/cwd.rs`):
+it makes every path absolute before the client sees it.
 
 **Settings directories (ADR-0028).** `/system/settings` and `/user/settings` belong to
 `settings-server`. Requests on `tfs` never reach them: reading, listing, writing, removing or

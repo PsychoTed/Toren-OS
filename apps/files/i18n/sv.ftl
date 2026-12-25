@@ -24,6 +24,7 @@ place-pictures = Bilder
 place-downloads = Hämtat
 place-music = Musik
 place-videos = Videor
+place-system = System
 place-network = Nätverk
 network-later = Toren har inget nätverk än
 network-later-help = Delade mappar kommer att visas här.
@@ -96,3 +97,8 @@ empty-question = Ta bort { $n ->
     [one] det enda
    *[other] alla { $n } objekt
 } i papperskorgen för gott?
+
+system-items = { $n } objekt. Här kan du titta, men inte ändra något.
+system-empty = Inget att visa. Inställningar och sparade lösenord listas aldrig här.
+system-only-look = Här kan du titta på systemet, men inte ändra det.
+system-closed = Systemet går inte att visa just nu.

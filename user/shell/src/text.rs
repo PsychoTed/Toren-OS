@@ -61,6 +61,10 @@ pub enum Msg {
     HelpClear,
     HelpEcho,
     HelpLs,
+    HelpCd,
+    HelpPwd,
+    PathTooLong,
+    PathWithSpace,
     HelpCat,
     HelpWrite,
     HelpMkdir,
@@ -404,6 +408,16 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         ),
         Msg::HelpEcho => ("Print text", "Skriver ut text"),
         Msg::HelpLs => ("List files", "Listar filer"),
+        Msg::HelpCd => (
+            "Go to a folder ('..' is the one above; alone: home)",
+            "Går till en mapp ('..' är den ovanför; ensamt: hem)",
+        ),
+        Msg::HelpPwd => ("Show which folder you are in", "Visar vilken mapp du är i"),
+        Msg::PathTooLong => ("The path is too long", "Sökvägen är för lång"),
+        Msg::PathWithSpace => (
+            "This command cannot use a path with a space in it",
+            "Kommandot kan inte använda en sökväg med mellanslag",
+        ),
         Msg::HelpCat => ("Show the contents of a file", "Visar innehållet i en fil"),
         Msg::HelpWrite => (
             "Write a line of text to a file (replaces it)",

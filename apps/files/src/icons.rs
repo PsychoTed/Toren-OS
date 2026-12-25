@@ -14,6 +14,7 @@ pub enum Icon {
     Music,
     Videos,
     Trash,
+    System,
     Network,
     Back,
     Forward,
@@ -139,6 +140,14 @@ pub fn icon<M>(icon: Icon, role: Role) -> Canvas<M> {
             )
             .line(10.2, 10.5, 10.2, 17.0, 1.4, role)
             .line(13.8, 10.5, 13.8, 17.0, 1.4, role),
+        // A disk with its light.
+        Icon::System => c
+            .stroke_rect(3.0, 4.0, 18.0, 7.0, LINE, role)
+            .stroke_rect(3.0, 13.0, 18.0, 7.0, LINE, role)
+            .circle(17.0, 7.5, 1.3, role)
+            .circle(17.0, 16.5, 1.3, role)
+            .line(6.5, 7.5, 12.0, 7.5, 1.4, role)
+            .line(6.5, 16.5, 12.0, 16.5, 1.4, role),
         Icon::Network => c
             .stroke_circle(12.0, 12.0, 9.0, LINE, role)
             .line(3.0, 12.0, 21.0, 12.0, 1.4, role)

@@ -63,10 +63,10 @@ def wait_text(toren, mark, text, timeout=60):
         toren.pump()
 
 
-def copy(toren, source, target):
+def copy(toren, source, target, folder="/user/"):
     mark = len(toren.transcript)
-    toren.shell(f"foreign copy 1 /{source} /user/{target}")
-    wait_text(toren, mark, f"read back) to /user/{target}".encode())
+    toren.shell(f"foreign copy 1 /{source} {folder}{target}")
+    wait_text(toren, mark, f"read back) to {folder}{target}".encode())
 
 
 def pick(toren, down):
@@ -105,6 +105,18 @@ def double_click(toren, name):
     toren.click(target)
 
 
+def system_opens(toren):
+    """The same for a file outside the home, in the place System (ADR-0045 section 10)."""
+    toren.launch("files")
+    toren.home()
+    toren.click(next(n for n in toren.tree() if n.role == "ListItem" and n.name == "System"))
+    double_click(toren, "aad.jpg")
+    toren.app = "picture-viewer"
+    toren.wait_for("Window", "aad.jpg")
+    toren.wait_for("Label", "48 × 32")
+    print("Pictures: a file of the system opens from Files too")
+
+
 def files_opens(toren):
     """A double click in Files (ADR-0045 section 7)."""
     toren.launch("files")
@@ -135,6 +147,7 @@ def fill_home(toren):
     copy(toren, "PHOTO.JPG", "aaa.jpg")
     copy(toren, "TEXT.PNG", "aab.png")
     copy(toren, "TEXT.PNG", "aac.bin")
+    copy(toren, "PHOTO.JPG", "aad.jpg", "/")
 
 
 def main():
@@ -167,6 +180,9 @@ def main():
         with Toren(options.iso, qemu=options.qemu, devices=devices) as toren:
             fill_home(toren)
             files_opens(toren)
+        with Toren(options.iso, qemu=options.qemu, devices=devices) as toren:
+            fill_home(toren)
+            system_opens(toren)
 
 
 if __name__ == "__main__":

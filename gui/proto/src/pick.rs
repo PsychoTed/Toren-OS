@@ -83,10 +83,15 @@ pub enum PickKind {
     /// Op 51 (protocol 18): open a file of the home in the app for its type,
     /// which gets that one file, read only, as if the user had picked it
     /// (ADR-0045 section 7). Only for an app with the grant `home`. The name
-    /// is the path below the home. The compositor chooses the app. The
+    /// is the path below the home, or since protocol 19 with a `/` in front
+    /// the path from the root ([`Self::System`]). The compositor chooses the app. The
     /// answer is `StateRequested` or a rejection, never `PickStarted`: the
     /// file goes to the other app, unasked, as one more pick there.
     OpenInApp = 51,
+    /// Op 52 (protocol 19): everything that programs may see, from the root
+    /// `/`, read only; no dialog. Only for an app with the grant `home`
+    /// (ADR-0045 section 10). The answer is one `FileChosen` folder.
+    System = 52,
 }
 
 impl PickKind {
@@ -99,6 +104,7 @@ impl PickKind {
             44 => Self::AppData,
             47 => Self::Home,
             51 => Self::OpenInApp,
+            52 => Self::System,
             _ => return None,
         })
     }
@@ -107,7 +113,7 @@ impl PickKind {
     pub fn shows_dialog(self) -> bool {
         !matches!(
             self,
-            Self::RecentFiles | Self::AppData | Self::Home | Self::OpenInApp
+            Self::RecentFiles | Self::AppData | Self::Home | Self::OpenInApp | Self::System
         )
     }
 
@@ -176,6 +182,14 @@ impl PickRequest {
         }
     }
 
+    pub const fn system() -> Self {
+        Self {
+            kind: PickKind::System,
+            write: false,
+            multiple: false,
+        }
+    }
+
     pub const fn open_in_app() -> Self {
         Self {
             kind: PickKind::OpenInApp,
@@ -198,7 +212,9 @@ impl PickRequest {
                 self.write && !self.multiple && (no_name || valid_name(texts.name)) && filter
             }
             PickKind::OpenFolder => !self.multiple && no_name && no_filter,
-            PickKind::RecentFiles => !self.write && !self.multiple && no_name && no_filter,
+            PickKind::RecentFiles | PickKind::System => {
+                !self.write && !self.multiple && no_name && no_filter
+            }
             PickKind::AppData => self.write && !self.multiple && no_name && no_filter,
             // The name is the compositor's word to the powerbox: a place.
             PickKind::Home => {
@@ -209,7 +225,7 @@ impl PickRequest {
             PickKind::OpenInApp => {
                 !self.write
                     && !self.multiple
-                    && valid_path(texts.name)
+                    && valid_path(texts.name.strip_prefix('/').unwrap_or(texts.name))
                     && texts.filter.is_empty()
                     && texts.label.len() <= MAX_FILTER_LABEL_BYTES
                     && !texts.label.chars().any(char::is_control)

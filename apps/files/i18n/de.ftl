@@ -25,6 +25,7 @@ place-pictures = Bilder
 place-downloads = Downloads
 place-music = Musik
 place-videos = Videos
+place-system = System
 place-network = Netzwerk
 network-later = Toren hat noch kein Netzwerk
 network-later-help = Freigegebene Ordner werden hier angezeigt.
@@ -100,3 +101,11 @@ empty-question = { $n ->
     [one] Das einzige Element
    *[other] Alle { $n } Elemente
 } im Papierkorb endgültig löschen?
+
+system-items = { $n ->
+    [one] 1 Objekt
+   *[other] { $n } Objekte
+}. Hier können Sie nur ansehen, nichts ändern.
+system-empty = Nichts anzuzeigen. Einstellungen und Passwörter stehen hier nie.
+system-only-look = Sie können das System hier ansehen, aber nicht ändern.
+system-closed = Das System kann gerade nicht angezeigt werden.

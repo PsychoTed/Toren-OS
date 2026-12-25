@@ -111,6 +111,7 @@ It never writes to the computer's own disks, takes a few minutes, and saves a lo
 |-|-|-|
 |`help`, `?`|`man`|lists commands|
 |`cls`|`clear`|clears the screen|
+|`cd`, `chdir`|`cd \[path]`, `pwd`|goes to a folder (without a path to your home); the prompt shows where you are. Paths without a `/` in front start there|
 |`dir`|`ls \[path]`|lists files (TFS, through the file service)|
 |`type`|`cat`|displays a file|
 ||`write <path> <text>`|writes a line of text to a file (replaces it)|

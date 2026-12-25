@@ -39,6 +39,9 @@ fn main() {}
 // On the host only the tests use them.
 #[cfg(any(test, target_os = "none"))]
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
+mod cwd;
+#[cfg(any(test, target_os = "none"))]
+#[cfg_attr(not(target_os = "none"), allow(dead_code))]
 mod devices;
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
 mod json;
@@ -55,6 +58,7 @@ mod wifi_protocol;
 
 #[cfg(target_os = "none")]
 mod target {
+    use crate::cwd::{self, Path, Unfit};
     use crate::line::{self, Completion, Edit, Editor, History, keys};
     use crate::text::{Lang, Msg, t};
     use core::fmt::Write;
@@ -79,7 +83,8 @@ mod target {
 
     libtoren::entry!(run);
 
-    const PROMPT: &str = "toren:/> ";
+    /// The user's home folder (ADR-0038: one until there are accounts), for `cd` alone.
+    const HOME: &str = "/user";
     /// Notification bits: console keys, child ended.
     const KEYS: u64 = 1;
     const CHILD: u64 = 2;
@@ -94,6 +99,10 @@ mod target {
     const CYAN: &str = "\x1b[96m";
     const YELLOW: &str = "\x1b[93m";
     const RED: &str = "\x1b[91m";
+
+    macro_rules! out {
+        ($s:expr, $($arg:tt)*) => {{ let _ = write!($s.out, $($arg)*); }};
+    }
 
     enum Usage {
         None,
@@ -131,37 +140,49 @@ mod target {
             names: &["ls", "dir"],
             usage: Usage::Lit("[path]"),
             help: Msg::HelpLs,
-            run: |s, a| s.file("ls", a, None),
+            run: Shell::ls,
+        },
+        Command {
+            names: &["cd", "chdir"],
+            usage: Usage::Lit("[path]"),
+            help: Msg::HelpCd,
+            run: Shell::cd,
+        },
+        Command {
+            names: &["pwd"],
+            usage: Usage::None,
+            help: Msg::HelpPwd,
+            run: |s, _| out!(s, "{}\n", s.folder.as_str()),
         },
         Command {
             names: &["cat", "type"],
             usage: Usage::Arg(Msg::ArgPath),
             help: Msg::HelpCat,
-            run: |s, a| s.file("cat", a, Some(Msg::ArgPath)),
+            run: |s, a| s.file("cat", a),
         },
         Command {
             names: &["write"],
             usage: Usage::Arg(Msg::ArgPathText),
             help: Msg::HelpWrite,
-            run: |s, a| s.file("write", a, Some(Msg::ArgPathText)),
+            run: |s, a| s.write_file(a),
         },
         Command {
             names: &["mkdir", "md"],
             usage: Usage::Arg(Msg::ArgPath),
             help: Msg::HelpMkdir,
-            run: |s, a| s.file("mkdir", a, Some(Msg::ArgPath)),
+            run: |s, a| s.file("mkdir", a),
         },
         Command {
             names: &["rm", "del", "rmdir"],
             usage: Usage::Arg(Msg::ArgPath),
             help: Msg::HelpRm,
-            run: |s, a| s.file("rm", a, Some(Msg::ArgPath)),
+            run: |s, a| s.file("rm", a),
         },
         Command {
             names: &["lsblk", "disks"],
             usage: Usage::None,
             help: Msg::HelpLsblk,
-            run: |s, _| s.file("lsblk", "", None),
+            run: |s, _| s.file_command("lsblk"),
         },
         Command {
             names: &["foreign"],
@@ -507,6 +528,8 @@ mod target {
 
     struct Shell {
         out: Out,
+        /// Where `cd` went.
+        folder: Path,
         lang: Lang,
         history: &'static mut History,
         /// Keys read ahead (a ring).
@@ -553,8 +576,13 @@ mod target {
         boot: Boot,
     }
 
-    macro_rules! out {
-        ($s:expr, $($arg:tt)*) => {{ let _ = write!($s.out, $($arg)*); }};
+    /// `first` and `second` as one text in `buf`.
+    fn join<'a>(buf: &'a mut [u8], first: &str, second: &str) -> Option<&'a str> {
+        let dst = buf.get_mut(..first.len().checked_add(second.len())?)?;
+        let (a, b) = dst.split_at_mut(first.len());
+        a.copy_from_slice(first.as_bytes());
+        b.copy_from_slice(second.as_bytes());
+        core::str::from_utf8(dst).ok()
     }
 
     fn arg<'a>(args: &'a str, key: &str) -> Option<&'a str> {
@@ -681,6 +709,7 @@ mod target {
                     len: 0,
                     file: None,
                 },
+                folder: Path::ROOT,
                 lang: arg(args, "lang")
                     .and_then(Lang::from_code)
                     .unwrap_or(Lang::En),
@@ -723,7 +752,7 @@ mod target {
         }
 
         fn prompt(&mut self) {
-            out!(self, "{GREEN}{PROMPT}{NORMAL}");
+            out!(self, "{GREEN}toren:{}> {NORMAL}", self.folder.as_str());
         }
 
         /// The next key: one read ahead, else from the console, sleeping
@@ -1051,28 +1080,86 @@ mod target {
             self.exit = true;
         }
 
-        /// A file command through `tfs-client`; `usage` when it needs an
-        /// argument.
-        fn file(&mut self, cmd: &str, args: &str, usage: Option<Msg>) {
-            if let (Some(usage), true) = (usage, args.is_empty()) {
-                out!(self, "{} {cmd} {}\n", self.t(Msg::Usage), self.t(usage));
+        /// A path that cannot be used.
+        fn unfit(&mut self, why: Unfit) {
+            let text = self.t(match why {
+                Unfit::TooLong => Msg::PathTooLong,
+                Unfit::Space => Msg::PathWithSpace,
+            });
+            out!(self, "{RED}{text}{NORMAL}\n");
+        }
+
+        /// `cd [path]`: without a path to the user's home folder, if there is one.
+        fn cd(&mut self, args: &str) {
+            let Some(tfs) = self.tfs else {
+                out!(self, "{RED}{}{NORMAL}\n", self.t(Msg::FsUnavailable));
+                return;
+            };
+            let home = args.is_empty();
+            let Some(to) = self.folder.join(if home { HOME } else { args }) else {
+                self.unfit(Unfit::TooLong);
+                return;
+            };
+            match linux::check_folder(tfs, to.as_str()) {
+                Ok(()) => self.folder = to,
+                // Nobody has saved anything there yet.
+                Err(_) if home => self.folder = Path::ROOT,
+                Err(why) => out!(self, "cd: {why}\n"),
+            }
+        }
+
+        fn ls(&mut self, args: &str) {
+            match args.strip_prefix("--json") {
+                Some(path) => self.file("ls --json", path.trim()),
+                None => self.file("ls", args),
+            }
+        }
+
+        /// A file command whose whole argument is one path; only `ls` does without.
+        fn file(&mut self, cmd: &str, path: &str) {
+            if path.is_empty() && !cmd.starts_with("ls") {
+                out!(
+                    self,
+                    "{} {cmd} {}\n",
+                    self.t(Msg::Usage),
+                    self.t(Msg::ArgPath)
+                );
                 return;
             }
+            match cwd::Command::rest(cmd, path, &self.folder) {
+                Ok(command) => self.file_command(command.as_str()),
+                Err(why) => self.unfit(why),
+            }
+        }
+
+        /// `write <path> <text>`
+        fn write_file(&mut self, args: &str) {
+            if args.is_empty() {
+                out!(
+                    self,
+                    "{} write {}\n",
+                    self.t(Msg::Usage),
+                    self.t(Msg::ArgPathText)
+                );
+                return;
+            }
+            match cwd::Command::word(args, 0, &self.folder) {
+                Ok(args) => {
+                    let mut line = [0u8; cwd::PATH_MAX + line::LINE_MAX + 32];
+                    if let Some(command) = join(&mut line, "write ", args.as_str()) {
+                        self.file_command(command);
+                    }
+                }
+                Err(why) => self.unfit(why),
+            }
+        }
+
+        /// Run `command` in `tfs-client`, which takes absolute paths.
+        fn file_command(&mut self, command: &str) {
             let (Some(spawner), Some(tfs), Some((image, len))) =
                 (self.spawner, self.tfs, self.tfs_client)
             else {
                 out!(self, "{RED}{}{NORMAL}\n", self.t(Msg::FsUnavailable));
-                return;
-            };
-            let mut line = [0u8; line::LINE_MAX + 8];
-            let total = cmd.len() + 1 + args.len();
-            let Some(dst) = line.get_mut(..total) else {
-                return;
-            };
-            dst[..cmd.len()].copy_from_slice(cmd.as_bytes());
-            dst[cmd.len()] = b' ';
-            dst[cmd.len() + 1..].copy_from_slice(args.as_bytes());
-            let Ok(command) = core::str::from_utf8(dst) else {
                 return;
             };
             let grants = [SpawnGrant {
@@ -1106,7 +1193,23 @@ mod target {
                 rights: rights::SEND | rights::GRANT,
                 flags: 0,
             };
-            let command = if args.trim().is_empty() { "list" } else { args };
+            // The path in Toren's own files.
+            let own = match args.split_whitespace().next() {
+                Some("copy") => 3,
+                Some("put") => 2,
+                _ => usize::MAX,
+            };
+            let command = match cwd::Command::word(args, own, &self.folder) {
+                Ok(command) => command,
+                Err(why) => {
+                    self.unfit(why);
+                    return;
+                }
+            };
+            let command = match command.as_str().trim() {
+                "" => "list",
+                command => command,
+            };
             // The write endpoint goes only with a command that writes: the command, typed with
             // its partition and path, is the confirmation (fsread refuses volumes another
             // system may still have mounted, and never writes over an existing name).
@@ -1171,17 +1274,19 @@ mod target {
                 out!(self, "{RED}{}{NORMAL}\n", self.t(Msg::RhaiUnavailable));
                 return;
             };
-            let mut line = [0u8; line::LINE_MAX + 16];
-            let lang = self.lang.code();
-            let total = 5 + lang.len() + 1 + args.len();
-            let Some(dst) = line.get_mut(..total) else {
-                return;
+            let args = match cwd::Command::word(args, 0, &self.folder) {
+                Ok(args) => args,
+                Err(why) => {
+                    self.unfit(why);
+                    return;
+                }
             };
-            dst[..5].copy_from_slice(b"lang=");
-            dst[5..5 + lang.len()].copy_from_slice(lang.as_bytes());
-            dst[5 + lang.len()] = b' ';
-            dst[6 + lang.len()..].copy_from_slice(args.as_bytes());
-            let Ok(command) = core::str::from_utf8(dst) else {
+            let mut line = [0u8; cwd::PATH_MAX + line::LINE_MAX + 32];
+            let lang = match self.lang {
+                Lang::En => "lang=en ",
+                Lang::Sv => "lang=sv ",
+            };
+            let Some(command) = join(&mut line, lang, args.as_str()) else {
                 return;
             };
             let grants = [SpawnGrant {

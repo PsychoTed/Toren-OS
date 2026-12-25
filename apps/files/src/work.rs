@@ -13,10 +13,10 @@ const CALLS: usize = 16;
 /// A step ends once it has copied this many bytes.
 const BYTES: u64 = 1024 * 1024;
 
-/// `folder` + `name` as a path below the home.
+/// `folder` + `name` as a path, below the home or from the root as `folder` is.
 pub fn join(folder: &[u8], name: &[u8]) -> Vec<u8> {
-    if folder.is_empty() {
-        name.to_vec()
+    if folder.is_empty() || folder == b"/" {
+        [folder, name].concat()
     } else {
         [folder, b"/", name].concat()
     }

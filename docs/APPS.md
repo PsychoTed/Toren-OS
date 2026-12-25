@@ -103,7 +103,7 @@ It is the powerbox's natural home: when another app asks for a file, the picker 
 surface of the system, not Files itself (ADR-0027).
 
 The first version (`apps/files`, [ADR-0045](adr/0045-the-file-managers-access-to-the-home-folder.md))
-shows the home folder. Snapshots and foreign disks are not in it yet.
+shows the home folder, and under System the whole volume, to look at. Snapshots and foreign disks are not in it yet.
 
 ### Image viewer
 

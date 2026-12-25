@@ -537,13 +537,151 @@ fn places_back_forward_and_up_move_between_folders() {
     window.click("Documents");
     assert_eq!(window.folder(), "Documents");
     // Network is there, with nothing in it yet.
-    sidebar(&mut window, 7);
+    sidebar(&mut window, 8);
     let nodes = window.ui.semantics();
     assert!(nodes.iter().any(|n| n.name == "Toren has no network yet"));
     assert!(!window.ui.app().ready());
     window.click("Back");
     assert_eq!(window.folder(), "Documents");
     assert!(window.ui.app().ready());
+}
+
+/// Click a place; the sidebar comes first in the tree.
+fn open_place(window: &mut Window, name: &str) {
+    let (x, y) = window.place_of(SemanticRole::ListItem, name);
+    window.click_at(x, y);
+}
+
+/// The system as the file service shows it, only to look at.
+fn system() -> Disk {
+    let disk = Disk::with(&[
+        "linux/",
+        "system/",
+        "system/assets/",
+        "system/assets/logo.png",
+        "user/",
+        "user/Documents/",
+        "readme.txt",
+    ]);
+    disk.0.lock().unwrap().read_only = true;
+    disk
+}
+
+fn open_system(window: &mut Window, disk: &Disk) {
+    open_place(window, "System");
+    let wanted = window.ui.take_pick().unwrap();
+    assert!(wanted.system && !wanted.home && !wanted.write);
+    window.ui.set_home_opened(Ok(Home::new(disk.clone())));
+    assert_eq!(window.folder(), "/");
+}
+
+#[test]
+fn the_system_is_asked_for_once_and_only_looked_at() {
+    let mut window = open(&everything());
+    open_system(&mut window, &system());
+    assert_eq!(window.names(), ["linux", "system", "user", "readme.txt"]);
+    assert_eq!(
+        window.status(),
+        "4 items. You can look here, but not change anything."
+    );
+    // `Disk` panics if the app tries to change it.
+    window.select("readme.txt");
+    let nodes = window.ui.semantics();
+    for name in ["New folder", "Rename", "Cut", "Copy", "Paste", "Delete"] {
+        let button = nodes
+            .iter()
+            .find(|n| n.role == SemanticRole::Button && n.name == name);
+        assert!(button.unwrap().disabled, "{name}");
+    }
+    for (held, key) in [(SHIFT, DELETE), (CONTROL, X), (CONTROL, C), (CONTROL, V)] {
+        window.chord(held, key);
+        assert_eq!(
+            window.status(),
+            "You can look at the system here, but not change it."
+        );
+    }
+    window.tap(F2);
+    window.tap(DELETE);
+    assert!(window.ui.app().ask.is_none() && window.ui.app().clip.is_none());
+    // Down to a file, which opens by its path from the root.
+    for (name, folder) in [("system", "/system"), ("assets", "/system/assets")] {
+        window.select(name);
+        window.tap(ENTER);
+        assert_eq!(window.folder(), folder);
+    }
+    window.select("logo.png");
+    window.tap(ENTER);
+    let wanted = window.ui.take_pick().unwrap();
+    assert!(wanted.in_app && !wanted.write);
+    assert_eq!(wanted.name, "/system/assets/logo.png");
+    window.ui.set_opened_in_app(Ok(()));
+    // Back up to the root, and no further.
+    window.click("system");
+    assert_eq!(window.folder(), "/system");
+    window.tap(BACKSPACE);
+    window.tap(BACKSPACE);
+    assert_eq!(
+        (window.folder().as_str(), window.selected().as_deref()),
+        ("/", Some("system"))
+    );
+    window.chord(ALT, LEFT);
+    assert_eq!(window.folder(), "/system");
+    open_place(&mut window, "Home");
+    assert!(window.ui.app().ready());
+    open_place(&mut window, "System");
+    assert!(window.ui.take_pick().is_none(), "asked once");
+    assert_eq!(window.folder(), "/");
+}
+
+#[test]
+fn the_home_inside_the_system_is_the_home() {
+    let home = everything();
+    let mut window = open(&home);
+    open_system(&mut window, &system());
+    window.select("user");
+    window.tap(ENTER);
+    assert_eq!(
+        (window.folder().as_str(), window.ui.app().ready()),
+        ("", true)
+    );
+    assert_eq!(window.ui.app().place(), Some(0));
+    window.chord(ALT, LEFT);
+    assert_eq!(window.folder(), "/");
+}
+
+#[test]
+fn the_system_closes_with_the_same_switch() {
+    let (home, disk) = (everything(), system());
+    let mut window = open(&home);
+    // Refused: it stays where it was, and says so.
+    open_place(&mut window, "System");
+    window.ui.take_pick().unwrap();
+    window.ui.set_home_opened(Err(PickError::Unavailable));
+    assert_eq!(window.folder(), "");
+    assert_eq!(window.status(), "The system cannot be shown right now.");
+    open_system(&mut window, &disk);
+    window.select("system");
+    window.tap(ENTER);
+    disk.0.lock().unwrap().revoked = true;
+    window.tap(F5);
+    assert!(window.names().is_empty(), "nothing stays on the screen");
+    // The home first, then the system again, in the same folder.
+    assert!(window.ui.take_pick().unwrap().home);
+    window.ui.set_home_opened(Ok(Home::new(home.clone())));
+    assert!(window.ui.take_pick().unwrap().system);
+    disk.0.lock().unwrap().revoked = false;
+    window.ui.set_home_opened(Ok(Home::new(disk.clone())));
+    assert_eq!(window.folder(), "/system");
+    assert_eq!(window.names(), ["assets"]);
+    // Refused this time: the home is shown, not an empty system.
+    disk.0.lock().unwrap().revoked = true;
+    window.tap(F5);
+    window.ui.take_pick().unwrap();
+    window.ui.set_home_opened(Ok(Home::new(home)));
+    window.ui.take_pick().unwrap();
+    window.ui.set_home_opened(Err(PickError::NotAllowed));
+    assert_eq!(window.folder(), "");
+    assert!(window.names().contains(&"b.txt".to_string()));
 }
 
 #[test]

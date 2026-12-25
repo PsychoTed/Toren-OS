@@ -2,7 +2,7 @@
 //! The app: which folder is open, what is selected, and what happens on each
 //! message. `view.rs` draws it.
 
-use crate::format::{self, Column, Thrown, leaf, parent};
+use crate::format::{self, Column, Thrown, in_system, leaf, parent};
 use crate::icons::Icon;
 use crate::ids;
 use crate::work::{Work, inside, join};
@@ -18,8 +18,8 @@ use toren_gui::app::{
 /// What a place in the sidebar shows, and what the window shows now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shown {
-    /// In a place: this folder below the home. In the window: the open
-    /// folder, whatever it is.
+    /// In a place: this folder below the home, or with a `/` in front from
+    /// the root. In the window: the open folder, whatever it is.
     Folder(&'static [u8]),
     Trash,
     /// There is nothing there yet.
@@ -53,7 +53,7 @@ const fn folder(id: &'static str, label: MsgId, icon: Icon, folder: &'static [u8
 
 /// The sidebar. The folders' names on the disk are the same in every language
 /// (ADR-0038). Network waits for the network stack.
-pub const PLACES: [Place; 8] = [
+pub const PLACES: [Place; 9] = [
     folder("home", ids::PLACE_HOME, Icon::Home, b""),
     folder(
         "documents",
@@ -71,9 +71,14 @@ pub const PLACES: [Place; 8] = [
     folder("music", ids::PLACE_MUSIC, Icon::Music, b"Music"),
     folder("videos", ids::PLACE_VIDEOS, Icon::Videos, b"Videos"),
     place("trash", ids::PLACE_TRASH, Icon::Trash, Shown::Trash),
+    folder("system", ids::PLACE_SYSTEM, Icon::System, SYSTEM),
     place("network", ids::PLACE_NETWORK, Icon::Network, Shown::Network),
 ];
 
+/// The system's root folder.
+pub const SYSTEM: &[u8] = b"/";
+/// The home as a path from the root.
+const HOME: &[u8] = b"/user";
 /// The longest name TFS stores, in bytes.
 const MAX_NAME: usize = 255;
 /// Folders remembered for Back.
@@ -84,6 +89,8 @@ const STEP: Duration = Duration::from_millis(1);
 #[derive(Clone, Debug)]
 pub enum Msg {
     Opened(Result<Home, PickError>),
+    /// The system to look at, asked for the first time somebody goes there.
+    SystemOpened(Result<Home, PickError>),
     /// The app for a file starts, or why not.
     OpenedInApp(Result<(), PickError>),
     /// Ask for the home again.
@@ -170,7 +177,12 @@ pub struct Job {
 pub struct Files {
     pub home: Option<Home>,
     pub access: Access,
-    /// The open folder below the home, empty for the home itself.
+    /// Everything from the root, only to look at (ADR-0045 section 10).
+    system: Option<Home>,
+    /// The folder of the system to show once it is there.
+    wanted: Vec<u8>,
+    /// The open folder below the home, empty for the home itself. With a `/`
+    /// in front it is a folder of the system.
     pub folder: Vec<u8>,
     /// Not always the folder.
     pub shown: Shown,
@@ -200,6 +212,8 @@ impl Default for Files {
         Self {
             home: None,
             access: Access::Waiting,
+            system: None,
+            wanted: Vec::new(),
             folder: Vec::new(),
             shown: FOLDER,
             thrown: Vec::new(),
@@ -241,7 +255,37 @@ impl Files {
 
     /// Commands that change something in the folder can be used now.
     pub fn ready(&self) -> bool {
-        self.free() && self.shown == FOLDER
+        self.free() && self.shown == FOLDER && !self.looking()
+    }
+
+    /// The system is shown: nothing in it can be changed.
+    pub fn looking(&self) -> bool {
+        self.shown == FOLDER && in_system(&self.folder)
+    }
+
+    /// There is no folder above the open one.
+    pub fn at_top(&self) -> bool {
+        self.folder.is_empty() || self.folder == SYSTEM
+    }
+
+    /// A copy can be taken of the chosen entry. Not from the system yet: a
+    /// copy needs one grant that reaches both places.
+    pub fn may_copy(&self) -> bool {
+        self.job.is_none() && !self.looking()
+    }
+
+    /// The entries of `folder`, or `None` if its grant is not there.
+    fn list(&self, folder: &[u8]) -> Option<Result<Vec<HomeEntry>, FileError>> {
+        match folder.strip_prefix(SYSTEM) {
+            Some(below) => self.system.as_ref().map(|system| system.list(below)),
+            None => self.home.as_ref().map(|home| home.list(folder)),
+        }
+    }
+
+    /// Ask for the system, to show `folder` of it.
+    fn ask_system(&mut self, folder: Vec<u8>) -> Task {
+        self.wanted = folder;
+        Task::OpenSystem
     }
 
     /// Commands for the trash can be used now.
@@ -282,6 +326,7 @@ impl Files {
     fn failed(&mut self, error: FileError) -> Task {
         if error == FileError::Revoked {
             self.home = None;
+            self.system = None;
             self.access = Access::Waiting;
             self.entries.clear();
             self.thrown.clear();
@@ -307,21 +352,24 @@ impl Files {
         if self.shown == Shown::Trash {
             return self.refresh_trash();
         }
-        let Some(home) = &self.home else {
+        if self.home.is_none() {
             return Task::None;
+        }
+        let Some(listed) = self.list(&self.folder) else {
+            return self.ask_system(self.folder.clone());
         };
         let selected = self
             .selected
             .and_then(|i| self.entries.get(i))
             .map(|e| e.name.clone());
-        match home.list(&self.folder) {
+        match listed {
             Ok(entries) => {
                 self.entries = entries;
                 self.sort(selected);
                 Task::None
             }
             // Somebody removed the open folder: show the nearest that is left.
-            Err(FileError::NotFound | FileError::WrongKind) if !self.folder.is_empty() => {
+            Err(FileError::NotFound | FileError::WrongKind) if !self.at_top() => {
                 self.folder = parent(&self.folder).to_vec();
                 self.selected = None;
                 self.ask = None;
@@ -376,12 +424,19 @@ impl Files {
     }
 
     /// Open `folder` if it can be read; if not, stay.
-    fn show(&mut self, folder: Vec<u8>) -> Task {
-        let Some(home) = &self.home else {
+    fn show(&mut self, mut folder: Vec<u8>) -> Task {
+        // The home is one place, where the user can change things.
+        if inside(&folder, HOME) {
+            folder.drain(..folder.len().min(HOME.len() + 1));
+        }
+        if self.home.is_none() {
             return Task::None;
+        }
+        let Some(listed) = self.list(&folder) else {
+            return self.ask_system(folder);
         };
         self.notice = None;
-        match home.list(&folder) {
+        match listed {
             Ok(entries) => {
                 self.shown = FOLDER;
                 self.ask = None;
@@ -424,6 +479,7 @@ impl Files {
         // The usual folders exist from the first time somebody opens them.
         if let Some(home) = &self.home
             && !folder.is_empty()
+            && !in_system(folder)
             && home.writable()
         {
             match home.make_folder(folder) {
@@ -698,6 +754,24 @@ impl App for Files {
                     _ => Access::Unavailable,
                 }
             }
+            Msg::SystemOpened(Ok(system)) => {
+                self.system = Some(system);
+                let wanted = core::mem::take(&mut self.wanted);
+                return match self.go(wanted) {
+                    Task::ScrollTo(..) => Task::Focus("files"),
+                    task => task,
+                };
+            }
+            Msg::SystemOpened(Err(_)) => {
+                // Not a folder whose contents nobody can see.
+                let task = if in_system(&self.folder) {
+                    self.show(Vec::new())
+                } else {
+                    Task::None
+                };
+                self.notice = Some((Text::id(ids::SYSTEM_CLOSED), true));
+                return task;
+            }
             Msg::OpenedInApp(Ok(())) => self.notice = None,
             Msg::OpenedInApp(Err(why)) => self.not_opened(why),
             Msg::Retry => {
@@ -733,7 +807,7 @@ impl App for Files {
                 }
             }
             Msg::Up => {
-                if !self.folder.is_empty() && self.shown == FOLDER {
+                if !self.at_top() && self.shown == FOLDER {
                     let child = leaf(&self.folder).to_vec();
                     let task = self.go(parent(&self.folder).to_vec());
                     self.select(Some(&child));
@@ -848,7 +922,7 @@ impl App for Files {
                 }
             }
             Msg::Cut if self.ready() => self.take(true),
-            Msg::Copy if self.job.is_none() => self.take(false),
+            Msg::Copy if self.may_copy() => self.take(false),
             Msg::Paste if self.ready() => return self.paste(),
             Msg::Confirm => return self.confirm(),
             Msg::Cancel => {
@@ -863,6 +937,17 @@ impl App for Files {
                 }
             }
             Msg::Step => return self.step(),
+            Msg::NewFolder
+            | Msg::Rename
+            | Msg::Remove
+            | Msg::RemoveForGood
+            | Msg::Cut
+            | Msg::Copy
+            | Msg::Paste
+                if self.looking() =>
+            {
+                self.notice = Some((Text::id(ids::SYSTEM_ONLY_LOOK), false));
+            }
             // A command that cannot be used now.
             Msg::NewFolder
             | Msg::Rename
@@ -925,6 +1010,10 @@ impl App for Files {
 
     fn home_opened(&self, result: Result<Home, PickError>) -> Option<Msg> {
         Some(Msg::Opened(result))
+    }
+
+    fn system_opened(&self, result: Result<Home, PickError>) -> Option<Msg> {
+        Some(Msg::SystemOpened(result))
     }
 
     fn opened_in_app(&self, result: Result<(), PickError>) -> Option<Msg> {

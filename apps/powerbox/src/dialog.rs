@@ -283,9 +283,11 @@ impl<F: Folders> Dialog<F> {
                 path: self.folder_path(),
             }),
             // Answered without a dialog.
-            PickKind::RecentFiles | PickKind::AppData | PickKind::Home | PickKind::OpenInApp => {
-                self.finish(Outcome::Cancelled)
-            }
+            PickKind::RecentFiles
+            | PickKind::AppData
+            | PickKind::Home
+            | PickKind::System
+            | PickKind::OpenInApp => self.finish(Outcome::Cancelled),
         }
     }
 

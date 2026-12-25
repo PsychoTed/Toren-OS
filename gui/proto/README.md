@@ -1,6 +1,6 @@
 # GUI control protocol
 
-Protocol 2, version 18, with the 16-byte little-endian IPC header. Length counts
+Protocol 2, version 19, with the 16-byte little-endian IPC header. Length counts
 bytes after the header. Flags and padding are zero. The first eight payload
 bytes carry the connection generation.
 
@@ -292,7 +292,8 @@ for exactly the chosen object.
 | 38 | Client to compositor | RecentFiles | as 35 |
 | 44 | Client to compositor | AppData | as 35 (protocol 13) |
 | 47 | Client to compositor | Home | as 35 (protocol 15) |
-| 51 | Client to compositor | OpenInApp | as 35, read only, name = the path below the home, at most 319 bytes (protocol 18) |
+| 51 | Client to compositor | OpenInApp | as 35, read only, name = the path below the home, at most 319 bytes (protocol 18), or from the root with a `/` in front (protocol 19) |
+| 52 | Client to compositor | System | as 35 (protocol 19) |
 | 39 | Compositor to client | PickStarted | serial u64 (nonzero) |
 | 40 | Compositor to client | FileChosen | serial u64, kind u32 (File 0, Folder 1), name length u32, then the name; one capability in IPC slot zero |
 | 41 | Compositor to client | PickEnded | serial u64, reason u64 (Done 0, Cancelled 1, NotAllowed 2, Unavailable 3) |
@@ -305,9 +306,9 @@ not `.` or `..`. The extension list is 1–8 extensions of 1–16 of `a-z`,
 `0-9`, separated by single spaces, at most 64 bytes; the label is at most
 64 bytes without control characters, and the two are both empty or both
 set. Per op: OpenFile names no file; SaveFile is always read-write, never
-multiple, and the name is a suggestion or empty; OpenFolder and
-RecentFiles carry no texts and are never multiple; RecentFiles is
-read-only; AppData and Home carry no texts, are read-write and never
+multiple, and the name is a suggestion or empty; OpenFolder,
+RecentFiles and System carry no texts and are never multiple; RecentFiles
+and System are read-only; AppData and Home carry no texts, are read-write and never
 multiple. In the compositor's job for the powerbox the name of a Home is
 the place the user chose in the Apps menu; an app's own is ignored.
 Anything else is rejected.
@@ -317,7 +318,7 @@ app's manifest has no `files` grant, or no `files-rw` for a read-write
 open or a folder, or the window had no key or button press in the last
 second; RecentFiles shows no dialog and needs no input; AppData needs no
 grant and no input, only a window the launcher started for an app; Home
-needs the `home` grant and no input),
+and System need the `home` grant and no input),
 PickerBusy (9:
 the window has a pick open) or Unavailable (10: the file dialog service
 does not run). A started pick sends zero or more FileChosen, then one
@@ -341,6 +342,11 @@ gives to the bundled Files app alone. The answer is one FileChosen folder,
 read-write, or read-only if the user turned changing off on the app's
 Permissions page, or PickEnded NotAllowed if the user turned the access
 off. Its name is that place (`documents`), or `home`. The folder never shows or reaches the settings and `/user/apps`.
+
+System (op 52, version 19, ADR-0045 section 10) asks for the root folder
+of the volume, read-only, under the same grant and the same switch as Home.
+What is left out of Home is left out here too, as are the powerbox's own
+records and saved passwords.
 
 The texts are not part of the decoded enums: `ClientEvent::Pick` holds the
 kind and flags, `CompositorEvent::FileChosen` the serial and kind. The

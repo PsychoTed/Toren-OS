@@ -115,7 +115,7 @@
 //!   and [`Canvas::on_pointer`], [`App::timers`], focus with [`Task::Focus`];
 //! - files the user picks: [`Task::OpenFile`], [`Task::SaveFile`],
 //!   [`App::file_picked`]; the whole home for the file manager,
-//!   [`Task::OpenHome`];
+//!   [`Task::OpenHome`], and the system to look at, [`Task::OpenSystem`];
 //! - the semantic tree ([`Ui::semantics`]), Fluent texts ([`Text`]), theme
 //!   roles ([`Palette`]), logical pixels and output scale.
 //!
@@ -206,8 +206,12 @@ pub enum Task {
     /// gets [`PickError::NotAllowed`]. The answer comes to
     /// [`App::home_opened`]. Ignored while a pick is open.
     OpenHome,
-    /// Open the file at this path below the home in the app for its type,
-    /// which gets that one file, read only. Only for the file manager, as
+    /// Open everything that programs may see, from the root folder, only to
+    /// look at. For the file manager alone, as [`Task::OpenHome`]. The answer
+    /// comes to [`App::system_opened`]. Ignored while a pick is open.
+    OpenSystem,
+    /// Open the file at this path below the home, or with a `/` in front from
+    /// the root folder, in the app for its type, which gets that one file, read only. Only for the file manager, as
     /// [`Task::OpenHome`], and straight from the click or key, as
     /// [`Task::OpenFile`]. The answer comes to [`App::opened_in_app`].
     /// Ignored while a pick is open.
@@ -437,6 +441,11 @@ pub trait App {
     fn home_opened(&self, _result: Result<Home, PickError>) -> Option<Self::Message> {
         None
     }
+
+    /// The answer to [`Task::OpenSystem`], once each time.
+    fn system_opened(&self, _result: Result<Home, PickError>) -> Option<Self::Message> {
+        None
+    }
 }
 
 /// What a window knows about its place on the desktop
@@ -595,6 +604,7 @@ enum Pick {
     /// The backend has it and owes the app an answer.
     Open {
         home: bool,
+        system: bool,
         in_app: bool,
     },
 }
@@ -917,6 +927,7 @@ impl<A: App> Ui<A> {
             Task::SaveFile(save) => self.ask_file(true, true, save.name, save.filter),
             Task::OpenInApp(path) => self.ask(WantedPick {
                 home: false,
+                system: false,
                 in_app: true,
                 save: false,
                 write: false,
@@ -924,8 +935,9 @@ impl<A: App> Ui<A> {
                 label: String::new(),
                 extensions: &[],
             }),
-            Task::OpenHome => self.ask(WantedPick {
-                home: true,
+            task @ (Task::OpenHome | Task::OpenSystem) => self.ask(WantedPick {
+                home: matches!(task, Task::OpenHome),
+                system: matches!(task, Task::OpenSystem),
                 in_app: false,
                 save: false,
                 write: false,
@@ -944,6 +956,7 @@ impl<A: App> Ui<A> {
         });
         self.ask(WantedPick {
             home: false,
+            system: false,
             in_app: false,
             save,
             write,
@@ -967,6 +980,7 @@ impl<A: App> Ui<A> {
             Pick::Wanted(wanted) => {
                 self.pick = Pick::Open {
                     home: wanted.home,
+                    system: wanted.system,
                     in_app: wanted.in_app,
                 };
                 Some(wanted)
@@ -982,12 +996,17 @@ impl<A: App> Ui<A> {
     /// Ignored if none is open. An error may also be the home's, so that a
     /// backend can end any pick without knowing which it was.
     pub fn set_file_picked(&mut self, result: Result<PickedFile, PickError>) {
-        let Pick::Open { home, in_app } = self.pick else {
+        let Pick::Open {
+            home,
+            system,
+            in_app,
+        } = self.pick
+        else {
             return;
         };
         let failed =
             |result: Result<PickedFile, PickError>| result.err().unwrap_or(PickError::Failed);
-        if home {
+        if home || system {
             return self.set_home_opened(Err(failed(result)));
         }
         if in_app {
@@ -1020,14 +1039,22 @@ impl<A: App> Ui<A> {
         }
     }
 
-    /// The answer to [`Task::OpenHome`] ([`App::home_opened`]). Ignored if
-    /// the app does not wait for it.
+    /// The answer to [`Task::OpenHome`] ([`App::home_opened`]) or
+    /// [`Task::OpenSystem`] ([`App::system_opened`]), whichever was asked.
+    /// Ignored if the app does not wait for one.
     pub fn set_home_opened(&mut self, result: Result<Home, PickError>) {
-        if !matches!(self.pick, Pick::Open { home: true, .. }) {
+        let Pick::Open { home, system, .. } = self.pick else {
+            return;
+        };
+        if !home && !system {
             return;
         }
         self.pick = Pick::None;
-        if let Some(message) = self.app.home_opened(result) {
+        let message = match system {
+            true => self.app.system_opened(result),
+            false => self.app.home_opened(result),
+        };
+        if let Some(message) = message {
             self.send(message);
         }
     }

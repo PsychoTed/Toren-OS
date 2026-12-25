@@ -236,7 +236,9 @@ pub trait HomeAccess: Send + Sync {
 }
 
 /// The user's whole home folder, for the file manager alone
-/// ([`Task::OpenHome`](super::Task::OpenHome), ADR-0045). The settings and
+/// ([`Task::OpenHome`](super::Task::OpenHome), ADR-0045), or everything from
+/// the root, never [writable](Home::writable)
+/// ([`Task::OpenSystem`](super::Task::OpenSystem)). The settings and
 /// other apps' private data are not in it. Paths are relative: names
 /// separated by `/`, the home itself empty. Each call is short, but the
 /// window waits meanwhile. Every call fails with [`FileError::Revoked`] from
@@ -340,6 +342,9 @@ pub struct WantedPick {
     /// The home folder without a dialog ([`Task::OpenHome`](super::Task::OpenHome));
     /// nothing else is set then.
     pub home: bool,
+    /// The whole system to look at ([`Task::OpenSystem`](super::Task::OpenSystem));
+    /// nothing else is set then.
+    pub system: bool,
     /// Open the file at the path `name` in the app for its type
     /// ([`Task::OpenInApp`](super::Task::OpenInApp)); nothing else is set then.
     pub in_app: bool,

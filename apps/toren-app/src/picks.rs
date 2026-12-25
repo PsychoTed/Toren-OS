@@ -14,7 +14,11 @@ use toren_gui_proto::{CompositorEvent, ObjectKind, PickEnd, PickRequest, PickTex
 pub(crate) fn request(wanted: &WantedPick) -> Option<(PickRequest, String)> {
     if wanted.in_app {
         let request = PickRequest::open_in_app();
-        return valid_path(&wanted.name).then_some((request, String::new()));
+        let path = wanted.name.strip_prefix('/').unwrap_or(&wanted.name);
+        return valid_path(path).then_some((request, String::new()));
+    }
+    if wanted.system {
+        return Some((PickRequest::system(), String::new()));
     }
     if wanted.home {
         return Some((PickRequest::home(), String::new()));
@@ -72,7 +76,7 @@ pub(crate) fn started(event: CompositorEvent) -> Result<(), PickError> {
 
 struct Open<H> {
     serial: u64,
-    /// The home was asked for: the one answer is a folder, not a file.
+    /// The home or the system was asked for: the one answer is a folder, not a file.
     kind: ObjectKind,
     file: Option<(String, H)>,
     /// The wrong kind or a second one came: the pick fails, whatever follows.
@@ -87,6 +91,7 @@ impl<H> Picks<H> {
         Self(None)
     }
 
+    /// `home`: the home or the system.
     pub fn started(&mut self, serial: u64, home: bool) {
         self.0 = Some(Open {
             serial,
@@ -128,7 +133,7 @@ impl<H> Picks<H> {
             })
     }
 
-    /// The open pick is for the home.
+    /// The open pick is for the home or the system.
     pub fn home(&self) -> bool {
         self.0
             .as_ref()
@@ -167,6 +172,7 @@ mod tests {
     fn wanted(save: bool) -> WantedPick {
         WantedPick {
             home: false,
+            system: false,
             in_app: false,
             save,
             write: save,
@@ -277,13 +283,15 @@ mod tests {
     }
 
     #[test]
-    fn only_a_path_below_the_home_is_sent() {
+    fn only_a_plain_path_is_sent() {
         let mut open = wanted(false);
         (open.in_app, open.label, open.extensions) = (true, String::new(), &[]);
         for (path, good) in [
             ("a.png", true),
             ("Photos/2026/a.png", true),
-            ("/user/a.png", false),
+            ("/system/assets/a.png", true),
+            ("//a.png", false),
+            ("/", false),
             ("../a.png", false),
             ("a//b", false),
             ("", false),
@@ -310,9 +318,17 @@ mod tests {
             extensions: &[],
             ..wanted(false)
         };
-        let (request, extensions) = request(&wanted).unwrap();
-        assert_eq!(request, PickRequest::home());
-        assert!(request.valid(&texts(&wanted, &extensions)));
+        let (asked, extensions) = request(&wanted).unwrap();
+        assert_eq!(asked, PickRequest::home());
+        assert!(asked.valid(&texts(&wanted, &extensions)));
+        let system = WantedPick {
+            home: false,
+            system: true,
+            ..wanted
+        };
+        let (asked, extensions) = request(&system).unwrap();
+        assert_eq!(asked, PickRequest::system());
+        assert!(asked.valid(&texts(&system, &extensions)));
         for (kind, good) in [(ObjectKind::Folder, true), (ObjectKind::File, false)] {
             let mut picks = Picks::new();
             assert!(!picks.home());

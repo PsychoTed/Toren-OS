@@ -1641,7 +1641,7 @@ impl Shell {
             (w, h) => out!(self, "Screen    {w}x{h}\n"),
         }
         out!(self, "Disks\n");
-        self.file("lsblk", "--short", None);
+        self.file_command("lsblk --short");
     }
 
     /// The storage, network, USB and display functions, one line each, with the

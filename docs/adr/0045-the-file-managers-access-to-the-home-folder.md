@@ -1,6 +1,6 @@
 # ADR-0045: The file manager's access to the home folder
 
-- **Status:** Decided (John, 2026-12-22)
+- **Status:** Decided (John, 2026-12-22; section 10 John, 2026-12-25)
 - **Type:** Architecture
 - **Amends:** [ADR-0037](0037-powerbox-file-open-and-save.md) section 6, [ADR-0038](0038-filesystem-layout-and-volume-names.md) section 5
 - **Date:** 2026-12-22
@@ -58,6 +58,20 @@ Three ways were considered. John chose the first.
    list, restore and empty it. An app that has the removed file open keeps it, because a grant follows
    its file; that ends with the app. Nothing leaves the trash by itself: it grows until the user empties
    it. What other programs and the shell remove does not go there.
+10. **The rest of the system, to look at.** The user may browse the whole system in Files, not only the
+   home (John, 2026-12-25). The place System starts at the root folder `/`. Files asks for it with the
+   GUI operation System (52, protocol 19) when somebody goes there the first time, and the powerbox gives
+   a grant on `/` with the right to read and nothing more. `tfs-server` refuses every change through it.
+   - It is part of the grant `home`: no other app can have it, and the switch "see the home" turns off both.
+   - What section 4 closes stays closed here, and so do saved passwords (ADR-0048), the powerbox's records
+     and the trash. The user is not warned for looking, since looking changes nothing.
+   - The home inside it (`/user`) opens as the home, where the user can change things.
+   - A file opens in its app as in section 7. Its path then starts with `/`, and the app gets that one
+     file to read.
+   - Copying from the system to the home is not possible yet: a copy works inside one grant (section 6).
+   - Changing system files is left out on purpose. John decided the direction on 2026-12-25: the user may do
+     it after unlocking with the password in a trusted dialog, for a limited time, and after a snapshot. That
+     needs a design of its own.
 
 ## Consequences
 

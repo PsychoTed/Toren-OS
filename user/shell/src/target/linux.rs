@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! `linux [--home] [--listen] <program> [arguments]`: run a program that was made for Linux (ADR-0017), a boot module or,
-//! with a path from `/`, a file. A file in the folder that Linux programs see is started by the runtime
+//! with a path (from `/`, or `./program` from the shell's folder), a file. A file in the folder that Linux programs see is started by the runtime
 //! (`linux_image::starter`), so it can be large, a script or a link.
 //!
 //! The process starts from a bundle of `linux-runtime` and the program (`linux-image`), and gets the
@@ -217,6 +217,18 @@ fn ask<'a>(
     Ok((reply.payload, capability))
 }
 
+/// Whether there is a folder at `path` that this shell may look into, or why not. Its own function, as
+/// [`read_file`].
+#[inline(never)]
+pub(super) fn check_folder(tfs: Handle, path: &str) -> Result<(), &'static str> {
+    let mut buf = [0; MAX_MESSAGE];
+    match ask(tfs, &mut buf, protocol::LIST, [&[0; 4], path.as_bytes()]) {
+        Ok(_) => Ok(()),
+        Err(Failed::File(code)) => Err(protocol::error_text(code)),
+        Err(_) => Err("the file service does not answer"),
+    }
+}
+
 /// The folder for Linux programs, made if it is not there, and its object number. Its own function, as
 /// [`read_file`].
 #[inline(never)]
@@ -384,6 +396,12 @@ impl Shell {
             out!(self, "{usage} linux {program}\n");
             return;
         }
+        // `./program` and `bin/program` are files from here; a plain name is a boot module.
+        let here = match name.contains('/') {
+            true => self.folder.join(name),
+            false => None,
+        };
+        let name = here.as_ref().map_or(name, |path| path.as_str());
         let names = [RUNTIME, name];
         let from_disk = name.starts_with('/');
         if !self.known(&programs, if from_disk { &names[..1] } else { &names }) {

@@ -39,8 +39,14 @@ pub(crate) fn never_granted(path: &[u8]) -> bool {
         || path == b"/"
 }
 
-/// The file at `path` below the home, or `None` for a place no app gets.
-pub(crate) fn home_file(path: &str) -> Option<Vec<u8>> {
-    let whole = [HOME, b"/", path.as_bytes()].concat();
+/// The file at `path` below the home, or from the root if it starts with `/`;
+/// `None` for a place no app gets. `tfs-server` refuses the settings and the
+/// system's own records.
+pub(crate) fn opened_file(path: &str) -> Option<Vec<u8>> {
+    let (folder, path) = match path.strip_prefix('/') {
+        Some(path) => (&b""[..], path),
+        None => (HOME, path),
+    };
+    let whole = [folder, b"/", path.as_bytes()].concat();
     (toren_gui_proto::pick::valid_path(path) && !never_granted(&whole)).then_some(whole)
 }
