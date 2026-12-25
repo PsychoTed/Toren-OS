@@ -9,20 +9,27 @@
 //!
 //! Those for the numbers of programs are real: whoever keeps the programs ([`Processes`](crate::Processes)) decides whom a
 //! program can name. Here are only the numbers that it sees. So are those for the network: a child does not get its parent's
-//! network from the host. The other kinds are refused until Toren really does what they promise
+//! network from the host. And so is `chroot`, but only to an empty folder: it locks the program in ([`Host::confine`]).
+//! The other kinds are refused until Toren really does what they promise
 //! (ADR-0063, point 2), so that no program believes in a lock that is not there.
 
 use crate::calls::{Reply, int};
+use crate::files::Object;
 use crate::memory::PAGE;
-use crate::{Errno, Files, Host, Process};
+use crate::shared::FileAccess;
+use crate::system_files::NOWHERE;
+use crate::{Errno, Files, Host, Node, Process};
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 use core::cmp::Ordering;
 use linux_raw_sys::{general as raw, prctl};
 
 /// All that a Linux of this age knows, up to `CAP_CHECKPOINT_RESTORE`. From `linux/capability.h`, as the numbers below.
 pub(crate) const ALL: u64 = (1 << 41) - 1;
 const CAP_SETPCAP: u64 = 1 << 8;
+const CAP_SYS_CHROOT: u64 = 1 << 18;
 const CAP_SYS_ADMIN: u64 = 1 << 21;
 /// The user and the group that a program sees while its namespace has no map.
 const NOBODY: u32 = 65534;
@@ -279,14 +286,58 @@ impl Process {
         }
     }
 
-    /// Nobody gets another root folder yet. A program that wants to lock itself in this way learns that it did not work.
+    /// Only to lock itself in for good: the new root has to be an empty folder, and the program, which can have no network
+    /// any more, loses everything but what it has open ([`Host::confine`]). Other root folders are refused, because a
+    /// program could believe that they protect something. The empty folder is then one that nobody can put a file in.
     pub(crate) fn chroot(&mut self, host: &mut impl Host, path: u64) -> Reply {
         let path = self.path(host, path)?;
         let folder = self
             .find(host, u64::from(raw::AT_FDCWD as u32), &path, true)?
             .into_folder()?;
         self.allowed(&host.files().metadata(folder.node())?, raw::X_OK)?;
-        Err(Errno::EPERM)
+        if folder.node() == NOWHERE {
+            return Err(Errno::ESRCH);
+        }
+        if self.rights.capabilities.effective & CAP_SYS_CHROOT == 0
+            || !host.files().list(folder.node())?.is_empty()
+        {
+            return Err(Errno::EPERM);
+        }
+        if self.root == NOWHERE {
+            return Ok(0);
+        }
+        // All that run in this process are locked in with it, so they must have asked for the same.
+        let is_alone = self
+            .with_lenders()
+            .all(|process| process.threads.is_empty());
+        if !is_alone || !self.all_share_folder() || host.network().is_some() {
+            return Err(Errno::EPERM);
+        }
+        host.confine(self.usable_files())
+            .map_err(|_| Errno::EPERM)?;
+        self.root = NOWHERE;
+        Ok(0)
+    }
+
+    /// The files that this process has open or in memory, and what it can do with each.
+    fn usable_files(&self) -> Vec<FileAccess> {
+        let mut files = BTreeMap::<Node, (bool, bool)>::new();
+        let mut allow = |file, read, write| {
+            let access = files.entry(file).or_default();
+            *access = (access.0 || read, access.1 || write);
+        };
+        for process in self.with_lenders() {
+            for open in process.files.all() {
+                if let Object::File(file) = open.object {
+                    allow(file, open.readable(), open.writable());
+                }
+            }
+            for (file, write) in process.memory.files() {
+                allow(file, true, write);
+            }
+        }
+        let access = |(file, (read, write))| FileAccess { file, read, write };
+        files.into_iter().map(access).collect()
     }
 
     /// The number of the user or group that the program sees.

@@ -2,6 +2,7 @@
 
 //! From a path to a node: `path_resolution(7)`.
 
+use crate::system_files::NOWHERE;
 use crate::{Errno, Files, Host, HostError, Kind, Metadata, Node, Place};
 use alloc::vec::Vec;
 use linux_raw_sys::general as raw;
@@ -157,9 +158,10 @@ fn ends_as_folder(path: &[u8]) -> bool {
     matches!(path.rsplit(|b| *b == b'/').next(), Some(b"" | b"." | b".."))
 }
 
-/// Follow `path` from `start`. A link as the last name is followed only if `follow`.
+/// Follow `path` from `start`, or from `root` if it is absolute. A link as the last name is followed only if `follow`.
 pub fn resolve(
     host: &mut impl Host,
+    root: Node,
     start: &Location,
     path: &[u8],
     follow: bool,
@@ -169,7 +171,7 @@ pub fn resolve(
         return Err(Errno::ENOENT);
     }
     let mut folder = if path.starts_with(b"/") {
-        Location::root(host.files().root())
+        Location::root(root)
     } else {
         start.clone()
     };
@@ -182,6 +184,8 @@ pub fn resolve(
 
     while let Some(name) = names.pop() {
         match name.as_slice() {
+            // As Linux says about names in the folder of a program that has ended.
+            _ if folder.node() == NOWHERE => return Err(Errno::ESRCH),
             b"." => continue,
             b".." => {
                 folder.steps_up();
@@ -217,7 +221,7 @@ pub fn resolve(
                 }
                 let target = host.files().read_link(node)?;
                 if target.starts_with(b"/") {
-                    folder = Location::root(host.files().root());
+                    folder = Location::root(root);
                     known = None;
                 }
                 must_be_folder |= last && ends_as_folder(&target);

@@ -19,7 +19,7 @@ use crate::files::Disk;
 use alloc::format;
 use alloc::vec::Vec;
 use core::ops::Range;
-use host::{Capabilities, FileService, Toren};
+use host::{Capabilities, FileService, OpenCapabilities, Toren};
 use libtoren::{Endpoint, Handle, debug_write, exit, startup::Startup, window};
 use link::Shared;
 use linux_image::input::Input;
@@ -143,15 +143,18 @@ extern "C" fn begin(startup: u64) -> ! {
     };
     let folder_handles = places::GRANTS.map(|name| startup.capability(name));
     let capabilities = Capabilities {
-        files: folder_handles,
+        open: Some(OpenCapabilities {
+            files: folder_handles,
+            input,
+            console: startup.capability("console"),
+        }),
         new_code,
         copier,
-        input,
-        console: startup.capability("console"),
     };
     let at = window(INPUT);
-    // SAFETY: nothing else uses this part of the window, and it is never unmapped. The object is as
-    // long as a page, which has room for an `Input`, whose fields can all be changed by others.
+    // SAFETY: nothing else uses this part of the window, and it is only unmapped when nobody has the reference any
+    // more (`Toren::confine`). The object is as long as a page, which has room for an `Input`, whose fields can all be
+    // changed by others.
     let input: &'static Input = unsafe {
         if libtoren::mem_map_object(input, at, true).is_err() {
             fail("cannot map the input");

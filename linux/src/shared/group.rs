@@ -751,9 +751,12 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             }
             Call::SetModified { node, time } => files.set_modified(node, time).put(out),
             Call::Hold(hold) => {
-                // Any file may be held, and only what the program has already of the others.
-                if !matches!(hold, Hold::Node(_)) {
-                    own.has(hold)?;
+                // Any file may be held, and only what the program has already of the others. On Linux it can open the other
+                // end of a pipe by the number of its descriptor.
+                match hold {
+                    Hold::Node(_) => {}
+                    Hold::End(pipe, _) if own.confined.is_none() => own.has_pipe(pipe)?,
+                    _ => own.has(hold)?,
                 }
                 match hold {
                     Hold::Node(node) => files.hold(node),

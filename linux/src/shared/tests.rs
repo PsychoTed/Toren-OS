@@ -1425,6 +1425,53 @@ fn what_a_confined_process_is_refused() {
     scene.check();
 }
 
+/// `/proc` is about itself and those that it has started. It does not even see that there are others.
+#[test]
+fn what_a_confined_process_sees_of_programs() {
+    let scene = Scene::new();
+    let (pid, process) = (scene.pid, scene.process);
+    let mut browser = scene.browser;
+    let root = browser.root();
+    let (proc, _) = browser.lookup(root, b"proc").unwrap();
+    let mut at = |of: u32| {
+        let (folder, _) = browser.lookup(proc, of.to_string().as_bytes()).unwrap();
+        browser.flush();
+        folder
+    };
+    let (own, others) = (at(pid), at(PID));
+
+    let ask = |call: &Call<'_>| {
+        let answer = scene.near.0.borrow_mut().call(process, &request(pid, call));
+        answer.unwrap()
+    };
+    type Looked = Result<(Node, Metadata), HostError>;
+    let look =
+        |name: &[u8]| Looked::take(&mut &ask(&Call::Lookup { folder: proc, name })[..]).unwrap();
+    assert_eq!(
+        look(pid.to_string().as_bytes()).map(|found| found.0),
+        Ok(own)
+    );
+    assert_eq!(
+        look(PID.to_string().as_bytes()).map(|found| found.0),
+        Err(HostError::NotFound)
+    );
+    let list = ask(&Call::List { folder: proc });
+    let list = Result::<Vec<Entry>, HostError>::take(&mut &list[..]).unwrap();
+    let programs = list
+        .unwrap()
+        .into_iter()
+        .filter(|entry| entry.name[0].is_ascii_digit());
+    assert_eq!(programs.map(|entry| entry.node).collect::<Vec<_>>(), [own]);
+    for (node, refused) in [(proc, false), (own, false), (others, true)] {
+        for call in [Call::Metadata { node }, Call::List { folder: node }] {
+            let answer = ask(&call);
+            let mut denied = Vec::new();
+            Err::<(), _>(HostError::Denied).put(&mut denied);
+            assert_eq!(answer.starts_with(&denied), refused, "{call:?}");
+        }
+    }
+}
+
 /// What others send it can be used as they had it open, by it and by what it starts.
 #[test]
 fn files_sent_to_a_confined_process() {

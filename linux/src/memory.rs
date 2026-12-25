@@ -781,6 +781,13 @@ impl AddressSpace {
         files.any(|file| file.node == node && file.writable)
     }
 
+    /// The files that the program still reads through its memory, and whether it can write to each.
+    pub(crate) fn files(&self) -> impl Iterator<Item = (Node, bool)> {
+        self.areas
+            .values()
+            .filter_map(|area| Some((area.node()?, area.file.is_some_and(|file| file.writable))))
+    }
+
     /// Whether all pages from `addr` are mapped, and whether some of them are a file's that programs share.
     pub fn shares_file(&self, addr: u64, len: u64) -> Result<(bool, bool), Errno> {
         let end = align_up(len).and_then(|len| addr.checked_add(len));

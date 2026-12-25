@@ -20,3 +20,4 @@ pub use group::{BadRequest, Group, HasOpenFiles};
 pub use member::{Channel, Member};
 pub use memory::{Memory, is_in_memory};
 pub use servers::{FromProgram, SentFile, Served};
+pub use wire::FileAccess;

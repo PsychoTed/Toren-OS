@@ -23,7 +23,7 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 pub use toren_linux::ram::Tree;
-use toren_linux::shared::Member;
+use toren_linux::shared::{FileAccess, Member};
 use toren_linux::{
     AddressSpace, Bases, Clock, Config, ExtendedState, Fault, Host, HostError, LoadError, Mapping,
     Outcome, Process, Program, Protection, Range, Registers, SharedFile, Source, Spawn, Status,
@@ -571,6 +571,11 @@ impl Host for Tracee {
         let mut regs = self.registers().map_err(|_| HostError::Io)?;
         (regs.fs_base, regs.gs_base) = (bases.fs, bases.gs);
         self.set_registers(&regs).map_err(|_| HostError::Io)
+    }
+
+    fn confine(&mut self, files: Vec<FileAccess>) -> Result<(), HostError> {
+        self.member.confine(files);
+        Ok(())
     }
 
     fn write_console(&mut self, stream: Stream, data: &[u8]) -> Result<usize, HostError> {

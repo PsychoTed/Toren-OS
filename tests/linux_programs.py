@@ -117,12 +117,27 @@ def on_terminal(command, answers=(), **options):
 
 
 # What the program of the same name printed on Linux, for a user with a number of four digits.
-NAMESPACES = (Path(__file__).parent.parent / "linux/tests/programs/namespaces.txt").read_text()
+PRINTED = Path(__file__).parent.parent / "linux/tests/programs"
+NAMESPACES = (PRINTED / "namespaces.txt").read_text()
+# What a program looks for that has locked itself in: its secret in the memory of the runtime, in the three parts of it.
+LEFTOVERS = b"""handler: 0
+-- leftovers
+before: true
+locked in: true 0 chroot 0 chdir 0 umask 22 storage true
+after: [0, 0, 0]
+-- its child
+after: [0, 0, 0]
+ended true 0
+ended true 0
+"""
 # A script with its own `#!` line, started by its name (`tests/run.sh`), and a file that is no program.
 STARTED = [
     ("linux /linux/bin/hello-script 1 2", b"/bin/hello-script got 2: 1 2\n"),
     # Not started on this computer: some systems give programs no namespaces. A Linux that does said this.
     ("linux /linux/bin/linux-namespaces", NAMESPACES.replace("USER", str(USER)).encode()),
+    ("linux /linux/bin/linux-locked-in", (PRINTED / "locked_in.txt").read_bytes()),
+    ("linux /linux/bin/linux-locked-in refused", (PRINTED / "locked_in_refused.txt").read_bytes()),
+    ("linux /linux/bin/linux-locked-in leftovers", LEFTOVERS),
     ("linux /linux/script", b"Could not start the Linux program: not a program for Linux on x86-64\n"),
 ]
 

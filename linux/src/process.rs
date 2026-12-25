@@ -180,6 +180,8 @@ pub struct Process {
     pub(crate) started: u64,
     /// The current folder.
     pub(crate) folder: Location,
+    /// Its `/`.
+    pub(crate) root: Node,
     pub(crate) umask: u16,
     /// What it says about its rights, which are always the same.
     pub(crate) rights: Rights,
@@ -415,7 +417,7 @@ impl Process {
     ) -> Result<(Process, Start), LoadError> {
         let image = Image::parse(program.file)?;
         let root = Location::root(host.files().root());
-        let loader = crate::fork::loader(host, &root, &image, config.user)
+        let loader = crate::fork::loader(host, root.node(), &root, &image, config.user)
             .map_err(|_| LoadError::Interpreter)?;
         let file = Contents::Memory(program.file);
         let texts = Texts {
@@ -426,7 +428,7 @@ impl Process {
         let (memory, start) =
             Process::load_memory(host, &config, &image, loader.as_ref(), file, texts)?;
 
-        let folder = resolve(host, &root, program.folder, true, config.user)
+        let folder = resolve(host, root.node(), &root, program.folder, true, config.user)
             .and_then(Found::into_folder)
             .map_err(|_| LoadError::Folder)?;
         host.files().hold(folder.node());
@@ -450,6 +452,7 @@ impl Process {
             limits,
             started: host.now(Clock::Monotonic),
             folder,
+            root: root.node(),
             umask: 0o022,
             rights: Rights::default(),
             first: 0,
@@ -527,8 +530,8 @@ impl Process {
             _ => return outcome,
         };
         self.files.close_all(host);
-        host.files().release(self.folder.node());
         if self.parent.is_none() {
+            host.files().release(self.folder.node());
             self.memory.each_file(|node| host.files().release(node));
             return outcome;
         }

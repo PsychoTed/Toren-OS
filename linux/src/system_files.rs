@@ -55,10 +55,16 @@ const PLACES: &[(&str, Kind)] = &[
     ("#/comm", Kind::File),
     ("#/exe", Kind::Link),
     ("#/fd", Kind::Folder),
+    ("#/fdinfo", Kind::Folder),
     ("#/gid_map", Kind::File),
     ("#/maps", Kind::File),
     ("#/mountinfo", Kind::File),
     ("#/mounts", Kind::File),
+    // Links on Linux, to what tells one namespace from another. Here they only say which kinds there are.
+    ("#/ns", Kind::Folder),
+    ("#/ns/net", Kind::File),
+    ("#/ns/pid", Kind::File),
+    ("#/ns/user", Kind::File),
     ("#/setgroups", Kind::File),
     ("#/stat", Kind::File),
     ("#/statm", Kind::File),
@@ -69,7 +75,13 @@ const PLACES: &[(&str, Kind)] = &[
     ("#/task/#/stat", Kind::File),
     ("#/task/#/status", Kind::File),
     ("#/uid_map", Kind::File),
+    // No program can find it by a name.
+    (NOWHERE_PATH, Kind::Folder),
 ];
+
+const NOWHERE_PATH: &str = "nowhere#";
+/// The root folder of a program that has locked itself in ([`Process::chroot`]): nothing is there, and never will be.
+pub const NOWHERE: Node = MARK | (PLACES.len() as u64 - 1);
 
 /// What a program can write, if it is about itself.
 const WRITABLE: &[&str] = &["#/gid_map", "#/setgroups", "#/uid_map"];
@@ -181,6 +193,12 @@ fn number(name: &[u8]) -> Option<u32> {
     let text = core::str::from_utf8(name).ok()?;
     let number: u32 = text.parse().ok()?;
     (format!("{number}") == text).then_some(number)
+}
+
+/// Whether the node tells something about another program than `pid` and those that it has started.
+pub fn is_about_others(programs: &ProgramTable, pid: u32, node: Node) -> bool {
+    let program = place(node).map_or(0, |place| place.program);
+    program != 0 && !programs.descends(program, pid)
 }
 
 fn existing(programs: &ProgramTable, node: Node) -> Result<Place, HostError> {

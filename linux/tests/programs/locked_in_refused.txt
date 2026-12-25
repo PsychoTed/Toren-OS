@@ -1,0 +1,21 @@
+-- another root
+a folder with files: -1
+list []
+ended true 0
+-- not shared
+locked in: true 0 chroot -1 chdir 0 umask 22 storage true
+still there: true
+ended true 0
+-- ways out
+locked in: true 0 chroot 0 chdir 0 umask 22 storage true
+the old root: -13
+the old root: 0
+from there: -13
+above /proc: -13
+programs 1
+the parent: -2
+more than it had: -13
+signal: -3
+connect: -13
+ended true 0
+what is still there: Ok("to read")

@@ -5,7 +5,7 @@ use super::heap::{MAP_ON_DEMAND, MAP_WRITE};
 use super::link::{Link, Shared};
 use super::network::Net;
 use super::threads::Threads;
-use super::{PAGE, SHARED};
+use super::{PAGE, SHARED, fail};
 use crate::files::Service;
 use crate::pages::{FilePages, Pages, State};
 use crate::protocol::{
@@ -25,7 +25,7 @@ use libtoren::{
 };
 use linux_image::input::{Input, Mode};
 use linux_image::places::{GRANTS, MOST};
-use toren_linux::shared::{Member, is_in_memory};
+use toren_linux::shared::{FileAccess, Member, is_in_memory};
 use toren_linux::{
     Bases, Clock, CounterClock, Exception, ExtendedState, Host, HostError, NetSocket, Network,
     Node, Protection, Registers, SharedFile, Source, Spawn, Stream, Terminal, Watching,
@@ -36,18 +36,25 @@ const MAX_MAP: u64 = 16 << 20;
 /// Longer parts of files that a program only reads are copied, or they would take the room of others.
 const MAX_READ_ONLY: u64 = 1 << 20;
 
-/// In the order of [`linux_image::places::GRANTS`], the first ones.
-pub type Folders = [Option<Handle>; MOST];
-
 /// What every program of the group has, by handles that only mean something in its own process.
 #[derive(Clone, Copy)]
 pub struct Capabilities {
-    /// The folder that is the program's `/`, and those in it.
-    pub files: Folders,
+    /// What a process gives up when it locks itself in ([`Host::confine`]).
+    pub open: Option<OpenCapabilities>,
     /// The right to turn pages into code (`new-code`, ADR-0047).
     pub new_code: Handle,
     /// The right to make copies of this process (`copier`, ADR-0050).
     pub copier: Handle,
+}
+
+/// In the order of [`linux_image::places::GRANTS`], the first ones.
+pub type Folders = [Option<Handle>; MOST];
+
+/// What is of no use to a program that only works with what it is given.
+#[derive(Clone, Copy)]
+pub struct OpenCapabilities {
+    /// The folder that is the program's `/`, and those in it.
+    pub files: Folders,
     /// The page for what the user types.
     pub input: Handle,
     /// The program's terminal. Without one it writes as other programs do.
@@ -74,8 +81,8 @@ impl Start {
     }
 }
 
-/// The handles of a copy: for the service, its notification, the [`Capabilities`], and the network. The last two
-/// are only there if this process has them. Then come the sockets for the network.
+/// The handles of a copy: for the service, its notification, the [`Capabilities`], and the network. Those from the
+/// folder on are only there if this process has them. Then come the sockets for the network.
 static HANDLES: [AtomicU32; MAX_GRANTS] = [const { AtomicU32::new(0) }; MAX_GRANTS];
 
 pub struct Toren {
@@ -89,8 +96,10 @@ pub struct Toren {
     /// The other capabilities that a copy gets.
     capabilities: Capabilities,
     output: [Output; 2],
-    /// What the user types.
-    input: &'static Input,
+    /// What the user types. A program that locked itself in does not see it.
+    input: Option<&'static Input>,
+    /// The program has just locked itself in, and what its other threads left on their stacks has to go.
+    pub must_wipe: bool,
     pub threads: Threads,
     pub net: Net,
     /// When the library wants to look again ([`Host::interrupt_at`]), and whether that has changed
@@ -274,7 +283,8 @@ impl Toren {
             start: None,
             capabilities,
             output: Default::default(),
-            input,
+            input: Some(input),
+            must_wipe: false,
             threads,
             net,
             deadline: u64::MAX,
@@ -294,11 +304,9 @@ impl Toren {
     ) -> Result<(), HostError> {
         let [service, wake] = self.shared.link().access(process);
         let Capabilities {
-            files,
+            open,
             new_code,
             copier,
-            input,
-            console,
         } = self.capabilities;
         let pass = |name, handle, rights| SpawnGrant {
             name,
@@ -320,11 +328,14 @@ impl Toren {
             pass("wake", wake.handle(), rights::SEND | rights::RECEIVE),
             pass("new-code", new_code, rights::EXECUTE),
             pass("copier", copier, rights::EXECUTE),
-            pass("input", input, page),
         ]);
-        let files = GRANTS.into_iter().zip(files);
-        grants.extend(files.filter_map(|(name, files)| Some(pass(name, files?, rights::SEND))));
-        grants.extend(console.map(|console| pass("console", console, rights::WRITE)));
+        if let Some(open) = open {
+            let files = GRANTS.into_iter().zip(open.files);
+            grants.extend(files.filter_map(|(name, files)| Some(pass(name, files?, rights::SEND))));
+            grants.push(pass("input", open.input, page));
+            let console = open.console;
+            grants.extend(console.map(|console| pass("console", console, rights::WRITE)));
+        }
         let has_network = start.has_network();
         let net = self.net.service().filter(|_| has_network);
         grants.extend(net.map(|net| pass("net", net, rights::SEND)));
@@ -347,35 +358,35 @@ impl Toren {
     /// In the copy: use the handles that it got.
     /// `sockets`: those for the network that its program holds.
     pub fn become_copy(&mut self, start: &Start, sockets: &[NetSocket]) -> Result<(), Error> {
-        let [service, wake, new_code, copier, input, others @ ..] = &HANDLES;
+        let [service, wake, new_code, copier, others @ ..] = &HANDLES;
         let handle = |at: &AtomicU32| Handle::from_raw(at.load(Ordering::Relaxed));
         let mut others = others.iter().map(handle);
         let mut next = |had: Option<Handle>| had.and_then(|_| others.next()).transpose();
-        let mut files = self.capabilities.files;
-        for files in &mut files {
-            if files.is_some() {
-                *files = Some(next(*files)?.ok_or(Error::InvalidHandle)?);
+        if let Some(open) = &mut self.capabilities.open {
+            for files in &mut open.files {
+                if files.is_some() {
+                    *files = Some(next(*files)?.ok_or(Error::InvalidHandle)?);
+                }
             }
+            open.input = next(Some(open.input))?.ok_or(Error::InvalidHandle)?;
+            open.console = next(open.console)?;
         }
-        let console = next(self.capabilities.console)?;
         let net = next(self.net.service().filter(|_| start.has_network()))?;
-        self.capabilities = Capabilities {
-            files,
-            new_code: handle(new_code)?,
-            copier: handle(copier)?,
-            input: handle(input)?,
-            console,
-        };
+        self.capabilities.new_code = handle(new_code)?;
+        self.capabilities.copier = handle(copier)?;
+        let open = self.capabilities.open;
         self.shared.became(
             handle(service)?,
             handle(wake)?,
             start.pid(),
-            self.capabilities.files,
+            open.map(|open| open.files),
         );
         let doors = others.map_while(|door| door.ok().map(OwnedHandle::from_received));
         self.net.became(net, self.shared.wake(), doors, sockets);
-        // SAFETY: the page was there before, and is not in the copy.
-        unsafe { libtoren::mem_map_object(self.capabilities.input, window(super::INPUT), true)? };
+        if let Some(open) = open {
+            // SAFETY: the page was there before, and is not in the copy.
+            unsafe { libtoren::mem_map_object(open.input, window(super::INPUT), true)? };
+        }
         self.output = Default::default();
         self.deadline = u64::MAX;
         self.deadline_is_new = false;
@@ -485,8 +496,11 @@ impl Toren {
 
     /// Write what is left of the output.
     pub fn finish(&mut self) {
+        let Some(open) = self.capabilities.open else {
+            return;
+        };
         for output in &mut self.output {
-            let _ = show(self.capabilities.console, &output.finish());
+            let _ = show(open.console, &output.finish());
         }
     }
 }
@@ -787,22 +801,26 @@ impl Host for Toren {
     }
 
     fn write_console(&mut self, stream: Stream, data: &[u8]) -> Result<usize, HostError> {
+        let Some(open) = self.capabilities.open else {
+            return Ok(data.len());
+        };
         let output = match stream {
             Stream::Output => &mut self.output[0],
             Stream::Error => &mut self.output[1],
         };
         // At most three times as long as text for the console, whose limit is 4096 bytes in one piece.
         let data = data.get(..1024).unwrap_or(data);
-        show(self.capabilities.console, &output.write(data)).map_err(host_error)?;
+        show(open.console, &output.write(data)).map_err(host_error)?;
         Ok(data.len())
     }
 
     fn read_console(&mut self, buf: &mut [u8]) -> Result<usize, HostError> {
-        Ok(self.input.read(buf))
+        // Without it, this is the end of what was typed.
+        Ok(self.input.map_or(0, |input| input.read(buf)))
     }
 
     fn console_size(&mut self) -> Option<(u16, u16)> {
-        let size = console_size(self.capabilities.console?);
+        let size = console_size(self.capabilities.open?.console?);
         Some(size.ok().flatten().unwrap_or((0, 0)))
     }
 
@@ -811,8 +829,11 @@ impl Host for Toren {
     }
 
     fn set_terminal(&mut self, terminal: &Terminal) {
+        let Some(input) = self.input else {
+            return;
+        };
         self.shared.member.set_terminal(*terminal);
-        self.input.set_mode(Mode {
+        input.set_mode(Mode {
             raw: !terminal.lines(),
             silent: !terminal.echo(),
             no_interrupt: !terminal.signals(),
@@ -821,7 +842,9 @@ impl Host for Toren {
     }
 
     fn drop_console_input(&mut self) {
-        self.input.drop_waiting();
+        if let Some(input) = self.input {
+            input.drop_waiting();
+        }
     }
 
     fn now(&mut self, clock: Clock) -> u64 {
@@ -840,7 +863,7 @@ impl Host for Toren {
 
     fn is_ready(&mut self, source: Source) -> bool {
         match source {
-            Source::ConsoleInput => self.input.is_ready(),
+            Source::ConsoleInput => self.input.is_none_or(Input::is_ready),
             Source::NetChanged(socket, came, went) => self.net.has_changed(socket, [came, went]),
             source => self.shared.member.is_ready(source),
         }
@@ -869,6 +892,34 @@ impl Host for Toren {
 
     fn yield_now(&mut self) {
         self.yields = true;
+    }
+
+    fn confine(&mut self, files: Vec<FileAccess>) -> Result<(), HostError> {
+        // The first process has more capabilities than the library knows here, from the shell.
+        // A door leads to the files of one capability only.
+        let has_one_place = self.shared.files().has_one_place();
+        if self.shared.is_first() || self.net.service().is_some() || !has_one_place {
+            return Err(HostError::NotSupported);
+        }
+        let Some(open) = self.capabilities.open else {
+            return Err(HostError::NotSupported);
+        };
+        self.finish();
+        self.shared.confine(files);
+        // From here on the program goes on without these, or not at all.
+        (self.capabilities.open, self.input) = (None, None);
+        // SAFETY: `input` was the only reference to the page.
+        let unmapped = unsafe { libtoren::mem_unmap(window(super::INPUT), PAGE) };
+        let others = [Some(open.input), open.console];
+        let handles = open.files.into_iter().chain(others).flatten();
+        let mut closed = handles.map(Handle::close);
+        if unmapped.is_err() || !closed.all(|closed| closed.is_ok()) {
+            fail("a program that wanted to lock itself in could not");
+        }
+        self.output = Default::default();
+        self.net.wipe();
+        self.must_wipe = true;
+        Ok(())
     }
 
     fn random(&mut self, buf: &mut [u8]) -> Result<(), HostError> {

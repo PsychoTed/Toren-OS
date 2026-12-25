@@ -1926,7 +1926,8 @@ linux-asking asking static
 linux-stopping stopping static
 linux-later later static
 linux-greedy greedy static
-linux-namespaces namespaces static"
+linux-namespaces namespaces static
+linux-locked-in locked_in static"
     cp tests/linux_shell.sh "$LINUX_SHELL/script"
     mkdir -p "$LINUX_SHELL/usr/bin"
     cp /usr/bin/busybox "$LINUX_SHELL/usr/bin/" ||

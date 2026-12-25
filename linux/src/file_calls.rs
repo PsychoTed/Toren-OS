@@ -8,7 +8,7 @@ use crate::layout::{self, Stat, bytes, words};
 use crate::memory::{CHUNK, check_user};
 use crate::paths::{Found, Location, allowed, resolve};
 use crate::shared::is_in_memory;
-use crate::system_files::is_system;
+use crate::system_files::{NOWHERE, is_system};
 use crate::watching::{folder_bit, opened};
 use crate::{
     Clock, End, Entry, Errno, FileEvent, Files, Flow, Host, HostError, Kind, Metadata, Node,
@@ -127,10 +127,20 @@ impl Process {
                 _ => return Err(Errno::ENOTDIR),
             }
         };
-        let found = resolve(host, start, path, follow, self.config.user)?;
+        let found = resolve(host, self.root, start, path, follow, self.config.user)?;
         match found.node {
             Some((node, _)) if !self.has_place(node) => Err(Errno::ENOENT),
             _ => Ok(found),
+        }
+    }
+
+    /// The path that was found, for what has its place only here. If nothing was found it is the path as the program
+    /// gave it, unless it is in another root folder.
+    fn absolute(&self, path: &[u8], found: &Result<Found, Errno>) -> Vec<u8> {
+        match found {
+            Ok(found) => found.path(),
+            Err(_) if self.root == NOWHERE => Vec::new(),
+            Err(_) => path.into(),
         }
     }
 
@@ -174,7 +184,7 @@ impl Process {
         let exclusive = flags & (raw::O_CREAT | raw::O_EXCL) == raw::O_CREAT | raw::O_EXCL;
         let follow = flags & raw::O_NOFOLLOW == 0 && !exclusive;
         let found = self.find(host, at, &path, follow);
-        let absolute = found.as_ref().map_or_else(|_| path.clone(), Found::path);
+        let absolute = self.absolute(&path, &found);
         let terminal = self.open_terminal(host, &absolute, flags)?;
         let is_new = terminal.is_some();
         let number = self.descriptor(&absolute);
@@ -244,6 +254,11 @@ impl Process {
                     // Both ends at once, or an end that is gone for good.
                     _ => return Err(Errno::ENXIO),
                 };
+                // More than it was given, which others may not have expected.
+                let has_it = |open: &Open| matches!(open.object, Object::Pipe(p, e) if (p, e) == (*pipe, end));
+                if self.root == NOWHERE && !self.files.all().any(has_it) {
+                    return Err(Errno::EACCES);
+                }
                 return Ok(Object::Pipe(*pipe, end));
             }
             // As on Linux, these can only be passed on.
@@ -1356,7 +1371,7 @@ impl Process {
             path
         };
         let found = self.find(host, at, &path, flags & raw::AT_SYMLINK_NOFOLLOW == 0);
-        let absolute = found.as_ref().map_or_else(|_| path.clone(), Found::path);
+        let absolute = self.absolute(&path, &found);
         if let Some(device) = device(&absolute) {
             return Ok(self.device_stat(device));
         }
@@ -1413,7 +1428,7 @@ impl Process {
             return Err(Errno::EINVAL);
         }
         let found = self.find(host, at, &path, int(flags) & raw::AT_SYMLINK_NOFOLLOW == 0);
-        let absolute = found.as_ref().map_or_else(|_| path.clone(), Found::path);
+        let absolute = self.absolute(&path, &found);
         let pair = self.pair_at(host, &absolute).transpose()?;
         if device(&absolute).is_some() || pair.is_some() {
             return if wanted & raw::X_OK == 0 {
@@ -1448,7 +1463,8 @@ impl Process {
             .filter(|len| *len != 0)
             .ok_or(Errno::EINVAL)?;
         let path = self.path(host, path)?;
-        let target = if let Some(target) = self.own_link(&path) {
+        let own = self.own_link(&path).filter(|_| self.root != NOWHERE);
+        let target = if let Some(target) = own {
             target?
         } else {
             let (node, metadata) = self.find(host, at, &path, false)?.existing()?;
@@ -2372,7 +2388,7 @@ pub mod tests {
             if !ended && host.tree.metadata(p.folder.node()).unwrap().links != 0 {
                 let path = p.folder.path();
                 let root = Location::root(host.tree.root());
-                let again = resolve(&mut host, &root, &path, false, 0).unwrap().into_folder();
+                let again = resolve(&mut host, root.node(), &root, &path, false, 0).unwrap().into_folder();
                 prop_assert_eq!(again, Ok(p.folder.clone()));
             }
         }

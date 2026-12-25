@@ -140,11 +140,6 @@ fn refused() {
         });
         println!("unshare {}", call(UNSHARE, [flag, 0, 0, 0, 0, 0]));
     }
-    child("chroot", CLONE, NEWUSER | SIGCHLD, || {
-        capget();
-        show!("chroot", CHROOT, c"/proc/self/fdinfo/".as_ptr() as usize);
-        show!("chroot", CHROOT, c"/".as_ptr() as usize);
-    });
     show!("seccomp", SECCOMP, 1, 1, 0);
     show!("PR_SET_SECCOMP", PRCTL, 22, 2, 0);
 }
@@ -386,6 +381,13 @@ fn main() {
     show!("set no new privileges", PRCTL, 38, 1, 1);
     show!("set no new privileges", PRCTL, 38, 1);
     show!("no new privileges", PRCTL, 39);
+
+    // How Chromium finds out which kinds there are.
+    let kinds = ["net", "pid", "user"];
+    println!(
+        "kinds {:?}",
+        kinds.map(|kind| fs::exists(format!("/proc/self/ns/{kind}")).unwrap())
+    );
 
     child("Chromium's first look", CLONE, NEWUSER | SIGCHLD, || {
         ids();

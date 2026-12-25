@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use crate::files::Open;
+use crate::shared::FileAccess;
 use crate::{
     About, Info, Known, NetSocket, Network, Opened, Registers, SharedFile, Terminal, Timer,
     Watcher, Watching,
@@ -795,6 +796,14 @@ pub trait Host {
     /// program. Replaces the deadline from before, `u64::MAX` for none.
     fn interrupt_at(&mut self, deadline: u64);
     fn yield_now(&mut self);
+    /// Take away from this process, and from all that it starts from now on, everything but what it holds: it finds no
+    /// more files, sockets or programs, and has no terminal. Of the files that it holds it can use these. There is no way
+    /// back, and nothing that the process had read before may be left in the host's memory. After an error it is as it was;
+    /// a host that cannot go back ends the process instead.
+    fn confine(&mut self, files: Vec<FileAccess>) -> Result<(), HostError> {
+        let _ = files;
+        Err(HostError::NotSupported)
+    }
     fn random(&mut self, buf: &mut [u8]) -> Result<(), HostError>;
 }
 

@@ -205,7 +205,8 @@ cannot change itself, its runtime or another app, whatever happens in its proces
 (`user/linux-runtime/src/files.rs`): a node's number says which of them it is in. As between disks on Linux, a rename or a hard
 link from one to another gets `EXDEV`. At every start the runtime makes what is missing in `/` (`app.rs` there): the links
 `/bin`, `/lib` and so on into `/usr`, a user in `/etc/passwd`, a `machine-id` that is another one in each app, and a link in
-`/etc` to each of the runtime's settings. It reaches the internet only if it says that it wants to (`shared=network`).
+`/etc` to each of the runtime's settings. It reaches the internet only if it says that it wants to (`shared=network`). A program in an app cannot lock
+itself in yet as Chromium's do ([ADR-0063](adr/0063-confining-chromiums-processes.md)): a door leads to the files of one capability.
 
 Each app also has **a session bus of its own** (D-Bus, `linux/bus`), at `/run/flatpak/bus` as in Flatpak. KDE's programs end at once
 without one. The service that the app's processes share answers for it, like for the window server, but without a thread of
@@ -375,12 +376,21 @@ Programs lock themselves in with these on Linux, and Chromium does
   capability, so nothing in it can reach a network. It does not find the sockets that others have given an abstract name, and
   they do not find its own.
 * **The other kinds** take something away from a program too, and Toren does not do that yet. They get `EINVAL`, as from a Linux that was built without them, so
-  that no program believes in a lock that is not there. `chroot` gets `EPERM` for the same reason.
+  that no program believes in a lock that is not there.
+* **`/proc/self/ns`** has `net`, `pid` and `user`, since Chromium looks there for what it can use, and ends if they are missing. They are
+  empty files, not links: they do not tell whether two programs are in the same namespace.
+* **`chroot` to an empty folder is the lock** (`Process::chroot`, `Host::confine`). It works for a program with `CAP_SYS_CHROOT` in its namespace, one thread and no network,
+  as Chromium calls it: from a child that shares memory and folder with its parent (`CLONE_VM`, `CLONE_VFORK`, `CLONE_FS`). Then Toren takes the capabilities for the folder,
+  the keyboard and the terminal from the process, for good and for all that it starts. It keeps what it has open, through a way to single files, and what
+  others send it. What it writes to the terminal goes nowhere. What the runtime had in its memory of files and messages from before is wiped. Every other `chroot` gets
+  `EPERM`, also one to an empty folder by the first program of the command.
 * **`seccomp`** gets `EINVAL` too. Toren is to have its own limit on kernel calls (step 6).
 * Differences: a map to another number, such as `unshare --map-root-user`, is refused (`EPERM`), and a program cannot write the map of its child.
   In a namespace for numbers all but the first program have numbers that do not begin at 2, and `SO_PEERCRED` gives the
   number outside for a program that was started there later, where Linux gives 0. `unshare` does not know `CLONE_NEWPID` and `CLONE_NEWNET`.
   With a new namespace for the network, internet sockets that are open are lost, and new ones get `EAFNOSUPPORT`: there is not even a loopback.
+  A program that has locked itself in can do less than on Linux: a folder that it still has open leads to no files, a descriptor cannot be opened again for more than it was
+  open for, and `/proc` shows only itself and what it started. `/proc/self/fdinfo` is always empty.
 
 ### Users, priorities and locked memory
 
@@ -468,7 +478,7 @@ Known differences from Linux:
 has these folders (`linux/src/system_files.rs`): the host's own files do not contain them, and nothing is written to a disk. Each program
 tells the others its name, path and arguments when it starts. What a file says is written by the library of the program that
 reads it. There are `cpuinfo`, `filesystems`, `loadavg`, `meminfo`, `mounts`, `stat`, `uptime`, `version`, four names below `sys/kernel` and the
-limits of `inotify` below `sys/fs`, and for each program `cmdline` (4,096 bytes at most), `comm`, `exe`, `fd`, `maps`, `mountinfo`, `mounts`, `stat`, `statm` and `status`, and
+limits of `inotify` below `sys/fs`, and for each program `cmdline` (4,096 bytes at most), `comm`, `exe`, `fd`, `maps`, `mountinfo`, `mounts`, `ns`, `stat`, `statm` and `status`, and
 `task` with a folder for each thread (`comm`, `stat` and `status`). Browsers count their threads by the links of `task` before they give up
 rights, and end if it is missing.
 
