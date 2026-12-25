@@ -236,13 +236,43 @@ pub(super) fn json_flag(args: &str) -> (bool, &str) {
 }
 
 /// The security tier and its reason (ADR-0026). Full needs enforced IOMMU
-/// isolation, TPM 2.0 and Secure Boot; Toren enforces none of them yet, so
+/// isolation, TPM 2.0 and Secure Boot; Toren uses only the first of them yet, so
 /// every machine is Basic for now and only the reason differs.
-fn security_tier(iommu: bool) -> Msg {
-    if iommu {
-        Msg::SecTierNotEnforced
-    } else {
-        Msg::SecTierNoIommu
+fn security_tier(iommu: Iommu) -> Msg {
+    match iommu {
+        Iommu::Missing => Msg::SecTierNoIommu,
+        Iommu::Off => Msg::SecTierIommuOff,
+        Iommu::Partly => Msg::SecTierIommuPartly,
+        Iommu::On => Msg::SecTierNoTpm,
+    }
+}
+
+/// What the IOMMUs do, all of them together (ADR-0062).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Iommu {
+    Missing,
+    Off,
+    Partly,
+    On,
+}
+
+impl Iommu {
+    /// `bits` from the security record: there is a table, also if it could not be read.
+    fn found(self, bits: u32) -> Iommu {
+        match self {
+            Iommu::Missing if bits & (SEC_DMAR | SEC_IVRS) != 0 => Iommu::Off,
+            state => state,
+        }
+    }
+
+    /// The word in JSON.
+    fn word(self) -> &'static str {
+        match self {
+            Iommu::Missing => "missing",
+            Iommu::Off => "off",
+            Iommu::Partly => "partly",
+            Iommu::On => "on",
+        }
     }
 }
 
@@ -1190,11 +1220,12 @@ impl Shell {
 
     pub fn security(&mut self, args: &str) {
         let (json, _) = json_flag(args);
+        let iommu = self.iommu_state();
         self.info(kind::SECURITY, 0, |s, records, cut| {
             if json {
-                s.security_json(records);
+                s.security_json(records, iommu);
             } else {
-                s.security_text(records);
+                s.security_text(records, iommu);
             }
             s.truncated(cut);
         });
@@ -1206,7 +1237,7 @@ impl Shell {
         out!(self, "{colour}{detail}{NORMAL}\n");
     }
 
-    fn security_text(&mut self, records: Records<'_>) {
+    fn security_text(&mut self, records: Records<'_>, (iommu, stopped): (Iommu, u64)) {
         let Some(r) = records.clone().find(|r| r.tag == 1) else {
             return;
         };
@@ -1275,13 +1306,19 @@ impl Shell {
             random,
             format_args!("{}", if random { on } else { weak }),
         );
-        let iommu = bits & (SEC_DMAR | SEC_IVRS) != 0;
-        let found = self.t(if iommu {
-            Msg::SecIommuFound
+        let iommu = iommu.found(bits);
+        let state = match iommu {
+            Iommu::Missing => self.t(Msg::SecIommuNone),
+            Iommu::Off => self.t(Msg::SecIommuOff),
+            Iommu::Partly => self.t(Msg::SecIommuPartly),
+            Iommu::On => on,
+        };
+        if stopped == 0 {
+            self.status_line(Msg::SecIommu, iommu == Iommu::On, format_args!("{state}"));
         } else {
-            Msg::SecIommuNone
-        });
-        self.status_line(Msg::SecIommu, iommu, format_args!("{found}"));
+            let word = self.t(Msg::SecIommuStopped);
+            self.status_line(Msg::SecIommu, false, format_args!("{state}; {word}: {stopped}"));
+        }
         let tier = self.t(security_tier(iommu));
         self.status_line(Msg::SecTier, false, format_args!("{tier}"));
         match r.str(56, 16) {
@@ -1317,7 +1354,7 @@ impl Shell {
         );
     }
 
-    fn security_json(&mut self, records: Records<'_>) {
+    fn security_json(&mut self, records: Records<'_>, (iommu, stopped): (Iommu, u64)) {
         let Some(r) = records.clone().find(|r| r.tag == 1) else {
             return;
         };
@@ -1352,7 +1389,9 @@ impl Shell {
             }
             j.field_bool("guard_pages", true)
                 .field_bool("zero_on_free", true)
-                .field_bool("iommu_present", bits & (SEC_DMAR | SEC_IVRS) != 0);
+                .field_bool("iommu_present", bits & (SEC_DMAR | SEC_IVRS) != 0)
+                .field_str("iommu", iommu.found(bits).word())
+                .field_u64("iommu_stopped", stopped);
             j.key("mem_encryption_supported");
             match r.str(56, 16) {
                 "" => j.null(),
@@ -1576,13 +1615,14 @@ impl Shell {
             "Firmware  {firmware_name}, Secure Boot {secure_boot}\n"
         );
         let mut iommu = "none";
+        let (state, _) = self.iommu_state();
         self.info(kind::SECURITY, 0, |s, mut records, _| {
             let Some(r) = records.find(|r| r.tag == 1) else {
                 return;
             };
             let bits = r.u32(0);
             let on = |i: u32| if bits & (1 << i) != 0 { "+" } else { "-" };
-            let tier = s.t(security_tier(bits & (SEC_DMAR | SEC_IVRS) != 0));
+            let tier = s.t(security_tier(state.found(bits)));
             let meltdown = match (bits & SEC_ISOLATION != 0, bits & SEC_MELTDOWN != 0) {
                 (true, _) => "isolated",
                 (false, false) => "not affected",
@@ -1652,6 +1692,24 @@ impl Shell {
         self.file_command("lsblk --short");
     }
 
+    /// What the IOMMUs do together, and how many accesses they have stopped.
+    fn iommu_state(&mut self) -> (Iommu, u64) {
+        let mut answer = (Iommu::Missing, 0);
+        self.info(kind::IOMMU, 0, |_, records, _| {
+            let units = records.clone().filter(|r| r.tag == 2).count();
+            let on = records.clone().filter(|r| r.tag == 2 && r.u8(7) == 1).count();
+            let state = match on {
+                _ if units == 0 => Iommu::Missing,
+                0 => Iommu::Off,
+                on if on == units => Iommu::On,
+                _ => Iommu::Partly,
+            };
+            let mut records = records;
+            answer = (state, records.find(|r| r.tag == 1).map_or(0, |r| r.u64(8)));
+        });
+        answer
+    }
+
     /// What the IOMMUs can do, with the raw registers for whoever reads a photo of it.
     fn hwinfo_iommu(&mut self, records: Records<'_>) {
         let Some(summary) = records.clone().find(|r| r.tag == 1) else {
@@ -1661,10 +1719,12 @@ impl Shell {
         let flags = summary.u32(4);
         out!(
             self,
-            "IOMMU     {}, {} unit(s), {} reserved range(s), not used yet{}{}\n",
+            "IOMMU     {}, {} of {} unit(s) on, {} reserved range(s), {} KiB tables{}{}\n",
             if intel { "Intel VT-d" } else { "AMD-Vi" },
+            records.clone().filter(|r| r.tag == 2 && r.u8(7) == 1).count(),
             records.clone().filter(|r| r.tag == 2).count(),
             records.clone().filter(|r| r.tag == 3).count(),
+            summary.u64(16) * 4,
             if intel && flags & 1 == 0 {
                 ", no interrupt remapping"
             } else {
@@ -1687,6 +1747,11 @@ impl Shell {
                     }
                     if r.u16(0) != 0 {
                         out!(self, " in segment {}", r.u16(0));
+                    }
+                    if r.u8(7) == 1 {
+                        out!(self, " on");
+                    } else {
+                        out!(self, " {YELLOW}off: {}{NORMAL}", r.str(48, 48));
                     }
                     let (first, second) = (r.u64(24), r.u64(32));
                     if r.u8(6) == 0 {

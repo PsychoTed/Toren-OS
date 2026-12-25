@@ -53,6 +53,8 @@
 # tables get their own ceiling, 192 KiB (main: 128-140 KiB).
 # 2026-12-22 (decided by John): hard 768 KiB, so that virtual machines (the driver VM: Wi-Fi) fit in the ordinary
 # kernel. They take 56 KiB; the kernel is 672 KiB with them. Soft stays 512.
+# 2026-12-25 (ADR-0062): ram_iommu_kib is new. ram_kernel_kib is measured without an IOMMU, so it cannot see its tables:
+# 28 KiB with one disk driver. The limit leaves room for a second device.
 kernel_kib           316    512    768
 text_kib             181    -      -
 rodata_kib           72     -      -
@@ -61,6 +63,7 @@ bss_kib              17     -      -
 ram_used_kib         1304   -      -
 ram_kernel_kib       -      -      1242
 page_tables_kib      -      -      192
+ram_iommu_kib        -      -      48
 heap_kib             1024   -      -
 ram_per_cpu_kib      65     -      -
 ram_per_thread_b     16896  -      -

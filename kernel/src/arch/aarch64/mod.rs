@@ -282,9 +282,26 @@ pub(super) fn no_pci_host() -> Result<(), &'static str> {
     }
 }
 
-/// What a device adds to the address of memory it is given.
-pub(super) fn dma_offset(device: super::pci_dma::Address) -> u64 {
-    super::pci::fixed_dma_offset(device)
+/// The address by which a device reaches memory it is given. Some add to it.
+pub(super) fn dma_address(device: super::pci_dma::Address, phys: u64, _bytes: u64) -> Option<u64> {
+    Some(phys + super::pci::fixed_dma_offset(device))
+}
+
+/// A virtual device that goes past the IOMMU, or not. There is none here.
+pub(super) fn dma_passes(_device: super::pci_dma::Address, _past: bool) {}
+
+#[cfg(feature = "selftest")]
+pub(super) fn dma_translates(_device: super::pci_dma::Address) -> bool {
+    false
+}
+
+/// No IOMMU is used here.
+pub(super) fn dma_attach(_device: super::pci_dma::Address) -> bool {
+    true
+}
+
+pub(super) fn dma_detach(_device: super::pci_dma::Address) -> super::pci::Detach {
+    super::pci::Detach::Unprotected
 }
 
 /// How drivers map the memory they share with a device.

@@ -69,6 +69,9 @@ out bss_kib "$(section_kib .bss)"
 out ram_used_kib "$ram_kib"
 out ram_kernel_kib "$ram_kernel_kib"
 out page_tables_kib "$page_tables_kib"
+# What the IOMMU's tables take with one disk driver running (ADR-0062).
+out ram_iommu_kib "$([ -f "$LOGS/tfs-disk-iommu-intel.log" ] &&
+    grep -aoE '^IOMMU     Intel VT-d, .* [0-9]+ KiB tables' "$LOGS/tfs-disk-iommu-intel.log" | grep -oE '[0-9]+ KiB' | cut -d' ' -f1 | head -1)"
 out heap_kib "$(field "$one" "resources when=idle" heap_kib)"
 out ram_per_cpu_kib "$ram_per_cpu_kib"
 out ram_per_thread_b "$(field "$four" "per_thread" ram_bytes)"

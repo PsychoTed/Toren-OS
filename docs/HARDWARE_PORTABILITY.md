@@ -28,7 +28,7 @@ This affects all layers below:
 | 2 | All RAM costs the same to reach | One buddy allocator, `frame::alloc_block(order)` | `alloc_pages(order, policy)` with policy `Any`, `Local`, `PreferredNode(id)`, `StrictNode(id)` | Interface early, multiple nodes when needed |
 | 3 | One NUMA node is one processor socket | No NUMA | Nodes come from SRAT (ACPI) or Device Tree and can be several per socket | With 2 |
 | 4 | All devices have coherent DMA | x86 only: DMA buffers are granted per device assignment (ABI, [MEMORY.md](MEMORY.md) "DMA buffers"); x86 DMA is coherent, no cache maintenance yet | DMA interface with direction and owner, cache maintenance in the runtime library | Before the first non-coherent platform (aarch64) |
-| 5 | Physical address = DMA address | Without IOMMU the published device address is the physical address | Three address types that must not be confused: virtual, physical, DMA address (IOVA) | With IOMMU support |
+| 5 | Physical address = DMA address | The published device address is the IOMMU's where one is on, otherwise the physical address | Three address types that must not be confused: virtual, physical, DMA address (IOVA) | Done for Intel VT-d |
 | 6 | All external interrupts go to CPU 0 | Keyboard and COM1 go to BSP via IOAPIC; user-mode drivers get MSI or MSI-X (`pci_irq_bind`) delivered as notifications | Generic interrupt layer with allocation, affinity, masking | Affinity early |
 | 7 | All cores must have periodic timer interrupts | LAPIC timer 100 Hz on each core; time (`time::ticks`, `uptime_ms`) comes from the clock source (TSC, aarch64 Generic Counter), not from one core's interrupts, and any core's tick wakes sleepers (DOS-222) | Separation ClockSource / ClockEvent / scheduler; tickless later | ClockSource separated (DOS-222); tickless later |
 | 8 | TSC is synchronous between cores because it is invariant | TSC is used for the random seed and, calibrated against PIT, for `monotonic_ns` (timeouts); invariance is not checked yet | Clock source is checked per core before being trusted | With 7 |
@@ -117,9 +117,9 @@ The driver never needs to know which cache instructions the processor has.
 ## IOMMU
 
 IOMMU (Intel VT-d, AMD-Vi, ARM SMMU) is what prevents a device from bypassing W^X, guard pages
-and memory ownership. Without it, a PCIe device can read and write all memory. The kernel finds the units and
-reads what they can do (`arch/x86_64/iommu`), but does not turn them on yet ([ROADMAP.md](ROADMAP.md), "Moved, not yet done"), but the DMA interface shall be able to
-use it from the start. Until then every machine runs in the Basic tier, and `security` and `hwinfo` say so
+and memory ownership. Without it, a PCIe device can read and write all memory. With Intel VT-d the kernel turns the units on
+before the first driver starts (`arch/x86_64/iommu`, [ADR-0062](adr/0062-devices-reach-only-their-drivers-memory.md)). AMD's are
+found and not used yet, and there is no interrupt remapping. Every machine is still in the Basic tier, and `security` and `hwinfo` say why
 (see [SECURITY\_MODEL.md](SECURITY_MODEL.md), "Hardware security tiers").
 
 ### When a driver crashes

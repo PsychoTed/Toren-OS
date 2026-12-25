@@ -5,7 +5,7 @@
 - **Supplements:** [ADR-0026](0026-user-space-driver-abi.md), [ADR-0022](0022-driver-strategy.md) section 6, [ADR-0044](0044-virtual-machine-capability.md)
 - **Date:** 2026-12-25
 
-Nothing in this ADR is built yet.
+Steps 1 and 2 are built and tried in QEMU, not on real machines. What came out differently is under "As built".
 
 ## Context
 
@@ -185,6 +185,18 @@ What the processor supports, according to Intel's own pages on 2026-12-25. The f
 | Desktop, X570 | Ryzen 7 5700X3D | Not checked |
 | ThinkPad | i5-3230M | No (ADR-0022) |
 | Surface Pro 2 | i5-4200U or i5-4300U; both were sold | **i5-4200U: no** [7]. i5-4300U: yes [8]. `hwinfo` shows which one it is |
+
+## As built
+
+- **Virtual disks can go past the IOMMU.** Such a device says so itself (it does not offer `VIRTIO_F_ACCESS_PLATFORM`) and takes
+  every address as a physical one. An IOVA would then have hit the wrong memory, so the kernel asks the device before its driver gets a buffer,
+  uses physical addresses, and logs that it is not protected.
+- **All buffers come before bus mastering.** The driver ABI has that rule already, so a domain does not change once it is
+  attached, and no unit has to be told about new pages.
+- **A shared unit gets no mapping of the frame buffer.** Integrated graphics reads the picture from memory that the firmware reserves
+  for it, and that range is kept.
+- **Cost.** Kernel 24 KiB for step 2 (estimate for all of Intel: 14–22) and 8 for step 1. Tables 28 KiB with one disk.
+- Groups of devices that may reach each other are not named in the log yet (step 5).
 
 ## Alternatives considered
 

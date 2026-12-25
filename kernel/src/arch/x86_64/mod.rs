@@ -112,11 +112,11 @@ pub use apic::user_counter;
 #[inline(always)]
 pub fn show_pixels(_from: *const u8, _len: usize) {}
 
-/// Devices see the CPU's addresses and caches.
-#[inline]
-pub(super) fn dma_offset(_device: super::pci_dma::Address) -> u64 {
-    0
-}
+pub(super) use iommu::{address as dma_address, attach as dma_attach, detach as dma_detach, passes as dma_passes};
+#[cfg(feature = "selftest")]
+pub(super) use iommu::translates as dma_translates;
+
+/// Devices see the CPU's caches.
 
 #[inline]
 pub fn dma_cache() -> crate::mm::CacheMode {
