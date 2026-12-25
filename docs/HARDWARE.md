@@ -27,7 +27,8 @@ only from a real run.
    that begin with `hw`. Note which entries you tried.
 2. If you reach the shell, run `hwinfo` and take one photo of the
    screen. It shows the Toren version and commit, CPU (brand, family,
-   model), RAM, firmware type, security tier, ACPI/IOMMU, the storage,
+   model), RAM, firmware type, security tier, ACPI, the IOMMUs and what their
+   registers say they can do, the storage,
    network, USB and display controllers with their PCI address, vendor:device and
    driver state (running, ended and why, crashed with vector and
    address, denied, not started), the disk

@@ -32,7 +32,7 @@ This affects all layers below:
 | 6 | All external interrupts go to CPU 0 | Keyboard and COM1 go to BSP via IOAPIC; user-mode drivers get MSI or MSI-X (`pci_irq_bind`) delivered as notifications | Generic interrupt layer with allocation, affinity, masking | Affinity early |
 | 7 | All cores must have periodic timer interrupts | LAPIC timer 100 Hz on each core; time (`time::ticks`, `uptime_ms`) comes from the clock source (TSC, aarch64 Generic Counter), not from one core's interrupts, and any core's tick wakes sleepers (DOS-222) | Separation ClockSource / ClockEvent / scheduler; tickless later | ClockSource separated (DOS-222); tickless later |
 | 8 | TSC is synchronous between cores because it is invariant | TSC is used for the random seed and, calibrated against PIT, for `monotonic_ns` (timeouts); invariance is not checked yet | Clock source is checked per core before being trusted | With 7 |
-| 9 | All hardware information comes from ACPI | ACPI (MADT, DMAR/IVRS) is read directly in `acpi.rs`; aarch64 reads the device tree in `arch/aarch64/platform.rs` (serial port, GIC, timer, PSCI) | Normalized hardware description from ACPI, Device Tree and CPUID | Step by step, at latest with aarch64 (0.10) |
+| 9 | All hardware information comes from ACPI | ACPI is read directly in `acpi.rs`, and its DMAR/IVRS in `arch/x86_64/iommu`; aarch64 reads the device tree in `arch/aarch64/platform.rs` (serial port, GIC, timer, PSCI) | Normalized hardware description from ACPI, Device Tree and CPUID | Step by step, at latest with aarch64 (0.10) |
 | 10 | x86_64 means UEFI | BIOS and UEFI are both tested (Limine) | Nothing in the kernel may require UEFI services | Applies already |
 | 11 | All processors have x86's memory model | Principle in [ARCHITECTURE.md](ARCHITECTURE.md), "The memory model" | Synchronization according to Rust's memory model | Applies already |
 | 12 | The scheduler knows how a core sleeps or changes frequency | `sti; hlt` in idle | Separate mechanism for sleep state and frequency; highest frequency is not always highest performance | Considerably later |
@@ -117,8 +117,8 @@ The driver never needs to know which cache instructions the processor has.
 ## IOMMU
 
 IOMMU (Intel VT-d, AMD-Vi, ARM SMMU) is what prevents a device from bypassing W^X, guard pages
-and memory ownership. Without it, a PCIe device can read and write all memory. It is not built yet (planned,
-QEMU `intel-iommu`; [ROADMAP.md](ROADMAP.md), "Moved, not yet done"), but the DMA interface shall be able to
+and memory ownership. Without it, a PCIe device can read and write all memory. The kernel finds the units and
+reads what they can do (`arch/x86_64/iommu`), but does not turn them on yet ([ROADMAP.md](ROADMAP.md), "Moved, not yet done"), but the DMA interface shall be able to
 use it from the start. Until then every machine runs in the Basic tier, and `security` and `hwinfo` say so
 (see [SECURITY\_MODEL.md](SECURITY_MODEL.md), "Hardware security tiers").
 

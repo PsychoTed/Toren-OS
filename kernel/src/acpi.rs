@@ -1,9 +1,9 @@
 //! ACPI: firmwarens tabeller som beskriver maskinen.
 //!
 //! v0.2 läser bara det som behövs för avbrott (MADT: var APIC:arna finns och
-//! hur gamla IRQ-nummer mappas) och listar övriga tabeller. Bland dem syns om
-//! maskinen har en IOMMU (DMAR = Intel VT-d, IVRS = AMD-Vi), som krävs för att
-//! drivrutiner i användarläge inte ska kunna läsa allt minne via DMA.
+//! hur gamla IRQ-nummer mappas) och listar övriga tabeller. DMAR (Intel VT-d) and
+//! IVRS (AMD-Vi) describe the IOMMU that can keep user-space drivers from reaching
+//! all memory by DMA: `arch::iommu` reads them.
 //!
 //! ACPI finns även på ARM-servrar; Raspberry Pi använder i stället en
 //! enhetsträd-fil (DTB). Därför ligger den här modulen utanför `arch`.
@@ -180,8 +180,7 @@ fn map_table(phys: u64) -> Option<(*const u8, usize)> {
     Some((mm::map_phys(phys, len as u64, MapFlags::READ).ok()?, len))
 }
 
-/// Parse firmware tables into an owned snapshot. Only the DMAR/IVRS
-/// signatures are needed until an IOMMU driver exists. Table addresses and
+/// Parse firmware tables into an owned snapshot. Table addresses and
 /// borrows never leave this function.
 pub fn init() -> Info {
     let mut info = Info::EMPTY;
@@ -217,6 +216,8 @@ pub fn init() -> Info {
     let n = (len - 36) / entry_size;
     info.tables_seen = n;
     let (mut unreadable, mut rejected) = (0u64, 0u64);
+    #[cfg(target_arch = "x86_64")]
+    let mut iommu = false;
     for i in 0..n {
         let phys = if entry_size == 8 { read::<u64>(sdt, 36 + i * 8) } else { read::<u32>(sdt, 36 + i * 4) as u64 };
         let Some((t, tlen)) = map_table(phys) else {
@@ -230,6 +231,16 @@ pub fn init() -> Info {
         }
         if &sig == b"SSDT" {
             info.add_aml(phys, tlen);
+        }
+        #[cfg(target_arch = "x86_64")]
+        if let Some(vendor) = match &sig {
+            b"DMAR" => Some(crate::arch::iommu::Vendor::Intel),
+            b"IVRS" => Some(crate::arch::iommu::Vendor::Amd),
+            _ => None,
+        } && !core::mem::replace(&mut iommu, true)
+        {
+            // SAFETY: map_table mapped the full SDT, and `init` keeps nothing of the slice.
+            crate::arch::iommu::init(vendor, unsafe { core::slice::from_raw_parts(t, tlen) });
         }
         if &sig == b"APIC" {
             parse_madt(t, tlen, &mut info);
