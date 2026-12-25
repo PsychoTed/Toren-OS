@@ -2,7 +2,7 @@
 //! The window: the bar with the path, the commands, the places beside the
 //! folder, and the line that answers the user.
 
-use crate::files::{Access, Ask, FOLDER, Files, Msg, PLACES, Shown};
+use crate::files::{Access, Ask, FOLDER, Files, Msg, PLACES, SYSTEM, Shown};
 use crate::format::{self, Column, leaf, parent};
 use crate::icons::{Icon, icon};
 use crate::ids;
@@ -78,17 +78,21 @@ fn bar(files: &Files) -> Element<'_, Msg> {
         tool(
             ids::UP,
             Icon::Up,
-            open && files.shown == FOLDER && !files.folder.is_empty(),
+            open && files.shown == FOLDER && !files.at_top(),
             Msg::Up,
         ),
         tool(ids::REFRESH, Icon::Refresh, open, Msg::Refresh),
     ];
     // The path, one button per folder.
-    let mut crumbs = vec![(Text::id(ids::PLACE_HOME), 4, Vec::new())];
+    let mut crumbs = if files.looking() {
+        vec![(Text::id(ids::PLACE_SYSTEM), 6, SYSTEM.to_vec())]
+    } else {
+        vec![(Text::id(ids::PLACE_HOME), 4, Vec::new())]
+    };
     if files.shown != FOLDER {
         crumbs = Vec::new();
-    } else if !files.folder.is_empty() {
-        let cuts = (0..files.folder.len()).filter(|&i| files.folder[i] == b'/');
+    } else if !files.at_top() {
+        let cuts = (1..files.folder.len()).filter(|&i| files.folder[i] == b'/');
         let all: Vec<&[u8]> = cuts
             .map(|cut| &files.folder[..cut])
             .chain([&files.folder[..]])
@@ -134,7 +138,7 @@ fn commands(files: &Files) -> Element<'_, Msg> {
         (ids::NEW_FOLDER, ready, Msg::NewFolder),
         (ids::RENAME, ready && chosen, Msg::Rename),
         (ids::CUT, ready && chosen, Msg::Cut),
-        (ids::COPY, files.job.is_none() && chosen, Msg::Copy),
+        (ids::COPY, files.may_copy() && chosen, Msg::Copy),
         (ids::PASTE, ready && files.clip.is_some(), Msg::Paste),
         (ids::REMOVE, ready && chosen, Msg::Remove),
     ])
@@ -388,7 +392,9 @@ fn answer(files: &Files) -> Element<'_, Msg> {
             };
             let text = match count {
                 0 if trash => Text::id(ids::TRASH_IS_EMPTY),
+                0 if files.looking() => Text::id(ids::SYSTEM_EMPTY),
                 0 => Text::id(ids::EMPTY),
+                count if files.looking() => Text::id(ids::SYSTEM_ITEMS).with("n", count as i64),
                 count => Text::id(ids::ITEMS).with("n", count as i64),
             };
             line(text, Role::Text)

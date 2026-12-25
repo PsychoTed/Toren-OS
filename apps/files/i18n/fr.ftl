@@ -25,6 +25,7 @@ place-pictures = Images
 place-downloads = Téléchargements
 place-music = Musique
 place-videos = Vidéos
+place-system = Système
 place-network = Réseau
 network-later = Toren n’a pas encore de réseau
 network-later-help = Les dossiers partagés seront affichés ici.
@@ -100,3 +101,11 @@ empty-question = Supprimer définitivement { $n ->
     [one] l’unique élément
    *[other] les { $n } éléments
 } de la corbeille ?
+
+system-items = { $n ->
+    [one] 1 élément
+   *[other] { $n } éléments
+}. Vous pouvez regarder ici, mais rien modifier.
+system-empty = Rien à afficher. Les réglages et mots de passe ne sont jamais listés ici.
+system-only-look = Vous pouvez regarder le système ici, mais pas le modifier.
+system-closed = Le système ne peut pas être affiché pour le moment.

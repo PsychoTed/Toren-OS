@@ -61,6 +61,11 @@ fn every_pick_kind_roundtrips_with_its_own_op() {
         (PickRequest::app_data(), PickTexts::NONE),
         (PickRequest::open_in_app(), texts("Photos/a.png", "", "")),
         (PickRequest::open_in_app(), texts(&path, "files", "")),
+        (
+            PickRequest::open_in_app(),
+            texts("/system/assets/a.png", "", ""),
+        ),
+        (PickRequest::system(), PickTexts::NONE),
         (PickRequest::home(), PickTexts::NONE),
         (PickRequest::home(), texts("documents", "", "")),
     ];
@@ -121,6 +126,15 @@ fn combinations_the_constructors_never_build_are_rejected() {
             PickTexts::NONE,
         ),
         (PickRequest::home(), texts("a/b", "", "")),
+        // The system is only looked at.
+        (
+            PickRequest {
+                write: true,
+                ..PickRequest::system()
+            },
+            PickTexts::NONE,
+        ),
+        (PickRequest::system(), texts("linux", "", "")),
         (PickRequest::home(), texts("", "Text", "txt")),
         (PickRequest::open_folder(false), texts("", "Text", "txt")),
         // A save is always read-write and single.
@@ -367,10 +381,12 @@ fn pick_kinds_match_their_ops() {
 }
 
 #[test]
-fn a_file_for_another_app_is_a_plain_path_below_the_home() {
+fn a_file_for_another_app_is_a_plain_path() {
     let open = PickRequest::open_in_app();
     let long = "n/".repeat(160);
-    for path in ["", "/a", "a/", "a//b", "..", "a/../b", "./a", "a\0b", &long] {
+    for path in [
+        "", "/", "//a", "/a/", "/../a", "a/", "a//b", "..", "a/../b", "./a", "a\0b", &long,
+    ] {
         assert!(!open.valid(&texts(path, "", "")), "{path:?}");
     }
     assert!(!open.valid(&texts("a.png", "", "png")));
@@ -383,5 +399,5 @@ fn a_file_for_another_app_is_a_plain_path_below_the_home() {
     );
     // No dialog, but still only in answer to the user.
     assert!(!open.kind.shows_dialog() && open.kind.needs_input());
-    assert!(!PickKind::Home.needs_input());
+    assert!(!PickKind::Home.needs_input() && !PickKind::System.needs_input());
 }

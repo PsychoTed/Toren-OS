@@ -28,6 +28,7 @@ place-pictures = Pictures
 place-downloads = Downloads
 place-music = Music
 place-videos = Videos
+place-system = System
 place-network = Network
 network-later = Toren has no network yet
 network-later-help = Shared folders will be shown here.
@@ -108,3 +109,12 @@ empty-question = Delete { $n ->
     [one] the only thing
    *[other] all { $n } things
 } in the Trash for good?
+
+# The system, from its root folder. It can be looked at, never changed.
+system-items = { $n ->
+    [one] 1 item
+   *[other] { $n } items
+}. You can look here, but not change anything.
+system-empty = Nothing to show. Settings and saved passwords are never listed here.
+system-only-look = You can look at the system here, but not change it.
+system-closed = The system cannot be shown right now.

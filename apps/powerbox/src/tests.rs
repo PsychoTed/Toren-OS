@@ -778,17 +778,24 @@ mod page {
 
 #[test]
 fn a_file_from_files_is_never_app_data_or_trash() {
-    use crate::appdata::home_file;
-    assert_eq!(home_file("Photos/a.png").unwrap(), b"/user/Photos/a.png");
+    use crate::appdata::opened_file;
+    let photo = opened_file("Photos/a.png").unwrap();
+    assert_eq!(photo, b"/user/Photos/a.png");
+    let logo = opened_file("/system/assets/logo.png").unwrap();
+    assert_eq!(logo, b"/system/assets/logo.png");
     for path in [
         "",
-        "/config/powerbox/grants",
+        "/",
+        "/user",
+        "/user/apps/notes/data/a.png",
+        "/user/.trash/1/a.png",
+        "/linux/../user/apps/a.png",
         "../config/powerbox/grants",
         "apps",
         "apps/notes/data/a.png",
         ".trash/1/a.png",
         "Photos/../apps/a.png",
     ] {
-        assert!(home_file(path).is_none(), "{path}");
+        assert!(opened_file(path).is_none(), "{path}");
     }
 }

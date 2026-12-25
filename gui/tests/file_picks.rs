@@ -146,17 +146,20 @@ fn an_app_may_ask_again_from_the_answer() {
     assert!(ui.take_pick().unwrap().write);
 }
 
-/// Asks for the home at `h`, and again when it is refused.
+/// Asks for the system at `s`, and for the home at any other key.
 #[derive(Default)]
 struct Browser {
     home: Option<Home>,
+    system: Option<Home>,
     refused: Vec<PickError>,
 }
 
 #[derive(Clone, Debug)]
 enum HomeMsg {
     Ask,
+    AskSystem,
     Opened(Result<Home, PickError>),
+    SystemOpened(Result<Home, PickError>),
 }
 
 impl App for Browser {
@@ -167,19 +170,27 @@ impl App for Browser {
     fn view(&self) -> Element<'_, HomeMsg> {
         label(Text::id(MsgId("title")))
     }
-    fn key(&self, _: &KeyEvent) -> Option<HomeMsg> {
-        Some(HomeMsg::Ask)
+    fn key(&self, event: &KeyEvent) -> Option<HomeMsg> {
+        Some(match event.key {
+            Key::Character('s') => HomeMsg::AskSystem,
+            _ => HomeMsg::Ask,
+        })
     }
     fn update(&mut self, message: HomeMsg) -> Task {
         match message {
             HomeMsg::Ask => return Task::OpenHome,
             HomeMsg::Opened(Ok(home)) => self.home = Some(home),
-            HomeMsg::Opened(Err(why)) => self.refused.push(why),
+            HomeMsg::AskSystem => return Task::OpenSystem,
+            HomeMsg::SystemOpened(Ok(system)) => self.system = Some(system),
+            HomeMsg::SystemOpened(Err(why)) | HomeMsg::Opened(Err(why)) => self.refused.push(why),
         }
         Task::None
     }
     fn home_opened(&self, result: Result<Home, PickError>) -> Option<HomeMsg> {
         Some(HomeMsg::Opened(result))
+    }
+    fn system_opened(&self, result: Result<Home, PickError>) -> Option<HomeMsg> {
+        Some(HomeMsg::SystemOpened(result))
     }
 }
 
@@ -238,8 +249,9 @@ fn the_home_is_answered_apart_from_files() {
     // A backend that lost its desktop ends any pick the same way.
     ui.set_file_picked(Err(PickError::Unavailable));
     ui.key(S, true);
-    ui.take_pick().unwrap();
-    // A file is no home.
+    let wanted = ui.take_pick().unwrap();
+    assert!(wanted.system && !wanted.home && !wanted.write);
+    // A file is no folder.
     ui.set_file_picked(Ok(PickedFile::new("a", Fake(Arc::default()))));
     assert_eq!(
         ui.app().refused,
@@ -251,4 +263,9 @@ fn the_home_is_answered_apart_from_files() {
     let home = ui.app().home.as_ref().unwrap();
     assert!(!home.writable());
     assert_eq!(home.list(b""), Ok(Vec::new()));
+    assert!(ui.app().system.is_none());
+    ui.key(S, true);
+    ui.take_pick().unwrap();
+    ui.set_home_opened(Ok(Home::new(Empty)));
+    assert!(ui.app().system.is_some());
 }

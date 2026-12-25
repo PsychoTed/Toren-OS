@@ -1654,6 +1654,58 @@ mod tests {
         assert_eq!(s.grants().len(), 1);
     }
 
+    /// The file manager's look at the system (ADR-0045 section 10): the grant is on the root.
+    #[test]
+    fn a_read_grant_on_the_root_shows_no_closed_folder_and_changes_nothing() {
+        let mut s = service();
+        home(&mut s, RW);
+        let mut out = vec![0; MAX_REPLY];
+        for (access, folder) in [
+            (Access::General, &b"/system"[..]),
+            (Access::Settings, b"/system/settings"),
+            (Access::General, b"/config"),
+        ] {
+            s.handle(access, MKDIR, folder, &mut out, 2);
+        }
+        let protected: Vec<_> = closed_roots().map(<[u8]>::to_vec).collect();
+        let b = grant(&mut s, RIGHT_READ, 3, b"/");
+        let top = names(&mut s, b, b"");
+        for folder in [&b"config"[..], b"system", b"user"] {
+            assert!(top.iter().any(|n| n == folder), "{folder:?}");
+            for name in names(&mut s, b, folder) {
+                let path = [b"/", folder, b"/", &name].concat();
+                assert!(!protected.contains(&path), "{path:?} is listed");
+            }
+        }
+        for (rel, want) in [
+            (&b"user/a.txt"[..], None),
+            (b"user/settings", Some(ERR_DENIED)),
+            (b"user/apps", Some(ERR_DENIED)),
+            (b"user/apps/game/best", Some(ERR_DENIED)),
+            (b"system/settings", Some(ERR_DENIED)),
+        ] {
+            let open = call(&mut s, b, OPEN, &[&[RIGHT_READ], rel].concat());
+            assert_eq!(code(&open), want, "{rel:?}");
+            let write = call(&mut s, b, OPEN, &[&[RW], rel].concat());
+            assert!(code(&write).is_some(), "{rel:?}");
+        }
+        for (op, payload) in [
+            (MKDIR_BELOW, b"new".to_vec()),
+            (REMOVE_BELOW, b"user/a.txt".to_vec()),
+            (RENAME_BELOW, two(b"user/a.txt", b"b.txt")),
+            (
+                COPY_BELOW,
+                [&[0; 8][..], &two(b"user/a.txt", b"b.txt")].concat(),
+            ),
+        ] {
+            assert_eq!(
+                code(&call(&mut s, b, op, &payload)),
+                Some(ERR_DENIED),
+                "{op}"
+            );
+        }
+    }
+
     #[test]
     fn a_large_folder_lists_whole_and_shows_a_change_at_once() {
         let mut s = service();

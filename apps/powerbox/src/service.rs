@@ -9,7 +9,7 @@
 //! exited app's grants away the moment the compositor reports it, so that
 //! never waits behind an open dialog or page.
 
-use crate::appdata::{APP_DATA, HOME, app_data_path, home_file, never_granted};
+use crate::appdata::{APP_DATA, HOME, app_data_path, never_granted, opened_file};
 use crate::dialog::{self, Dialog, Entry, Folders, Outcome};
 use crate::page::{self, GRANT_FILES_RW, GRANT_HOME, Grants, Page};
 use crate::state::{Session, Shared};
@@ -292,6 +292,14 @@ fn pick(
             home(link, ctx, job, write_off, pause)
         };
     }
+    // One switch for both: it says what the app may see at all.
+    if request.kind == PickKind::System {
+        return if files_off || job.info.grants & GRANT_HOME == 0 {
+            PickEnd::NotAllowed
+        } else {
+            system(link, ctx, job, pause)
+        };
+    }
     let wants_write = request.write && request.kind != PickKind::SaveFile;
     if files_off || (wants_write && write_off) {
         return PickEnd::NotAllowed;
@@ -375,10 +383,10 @@ fn app_data(link: &Endpoint, ctx: &mut Ctx<'_>, job: &Job<'_>, pause: Notificati
 
 /// A file that the user opened in Files (ADR-0045 section 7): the app for its
 /// type gets that one file, read only. The path came from Files, which may do
-/// no more this way than it can with its own grant on the home.
+/// no more this way than it can with its own grants (`Home`, `System`).
 fn open_in_app(link: &Endpoint, ctx: &mut Ctx<'_>, job: &Job<'_>, pause: Notification) -> PickEnd {
     let (asker_off, _) = ctx.switches(job.texts.label);
-    let Some(path) = home_file(job.texts.name).filter(|_| !asker_off) else {
+    let Some(path) = opened_file(job.texts.name).filter(|_| !asker_off) else {
         return PickEnd::NotAllowed;
     };
     let files = ctx.files;
@@ -450,6 +458,34 @@ fn home(
         }
         Err(why) => {
             let _ = libtoren::debug_write("powerbox: home failed: ");
+            let _ = libtoren::debug_write(why.map_or("compositor", FileError::text));
+            let _ = libtoren::debug_write("\n");
+            PickEnd::Unavailable
+        }
+    }
+}
+
+/// `System` (ADR-0045 section 10): everything from the root, only to look at,
+/// for the file manager. tfs-server keeps the settings, saved passwords, the
+/// powerbox's records, the apps' private folders and the trash out of it.
+fn system(link: &Endpoint, ctx: &mut Ctx<'_>, job: &Job<'_>, pause: Notification) -> PickEnd {
+    let files = ctx.files;
+    let offered = offer(
+        link,
+        files,
+        job.serial,
+        ObjectKind::Folder,
+        Some("system"),
+        pause,
+        || files.grant(b"/", Access::Read, job.app),
+    );
+    match offered {
+        Ok(given) => {
+            ctx.record(job, &given, true, false);
+            PickEnd::Done
+        }
+        Err(why) => {
+            let _ = libtoren::debug_write("powerbox: system failed: ");
             let _ = libtoren::debug_write(why.map_or("compositor", FileError::text));
             let _ = libtoren::debug_write("\n");
             PickEnd::Unavailable

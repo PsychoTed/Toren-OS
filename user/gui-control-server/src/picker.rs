@@ -336,7 +336,7 @@ impl Picker {
         // no manifest grant, but never a window the session started itself.
         let allowed = match request.kind {
             PickKind::AppData => app.is_some(),
-            PickKind::Home | PickKind::OpenInApp => grants & GRANT_HOME != 0,
+            PickKind::Home | PickKind::System | PickKind::OpenInApp => grants & GRANT_HOME != 0,
             _ => grants & GRANT_FILES != 0 && (!needs_rw || grants & GRANT_FILES_RW != 0),
         };
         if !allowed || (request.kind.needs_input() && !input_recent) {
@@ -587,6 +587,20 @@ mod tests {
             picker.admit(1, app(GRANT_HOME), true, &OPEN),
             Err(Rejection::NotAllowed)
         );
+    }
+
+    #[test]
+    fn only_the_home_grant_gives_the_system() {
+        let picker = connected();
+        let system = PickRequest::system();
+        let app = |grants| Some(AppIdentity { grants, ..EDITOR });
+        for asker in [None, app(!GRANT_HOME)] {
+            assert_eq!(
+                picker.admit(1, asker, true, &system),
+                Err(Rejection::NotAllowed)
+            );
+        }
+        assert_eq!(picker.admit(1, app(GRANT_HOME), false, &system), Ok(1));
     }
 
     #[test]

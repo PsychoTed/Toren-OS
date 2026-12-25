@@ -17,6 +17,9 @@ USER_FEATURES=gui-control-server/test-menu-trace` (tools/app-ci.py runs it).
    Restore puts it back with its contents, and Empty takes it for
    good.
 7. A place that did not exist is made when it is clicked.
+8. The place System shows the volume from its root, and nothing in
+   it can be changed. The home in it opens as the home.
+9. The shell walks into a folder with `cd`, and its commands start there.
 
 Usage: check-files.py ISO [--screenshot PNG]
 """
@@ -31,15 +34,15 @@ from toren_qemu import Toren
 
 TEXT = "the same bytes"
 # Rows in the sidebar, which come before the open folder's in the tree.
-PLACES = 8
+PLACES = 9
 
 
-def command(toren, line):
-    """Type `line` for the shell and wait until it is done; what it wrote."""
+def command(toren, line, folder="/"):
+    """Type `line` for the shell and wait until it is done, in `folder`; what it wrote."""
     mark = len(toren.transcript)
     toren.shell(line)
     deadline = time.monotonic() + 60
-    while b"toren:/>" not in toren.transcript[mark:]:
+    while f"toren:{folder}>".encode() not in toren.transcript[mark:]:
         if time.monotonic() > deadline:
             raise TimeoutError(f"no prompt after {line!r}: {bytes(toren.transcript[mark:])!r}")
         toren.pump()
@@ -187,6 +190,44 @@ def main():
         if "Pictures" not in command(toren, "ls /user"):
             raise AssertionError("Pictures was not made")
         print("Files: a place is made when it is first opened")
+
+        command(toren, "mkdir /tools")
+        command(toren, f"write /tools/a.bin {TEXT}")
+        place(toren, "System")
+        toren.wait(lambda nodes: any(n.startswith("tools") for n in rows(nodes)))
+        top = rows(toren.tree())
+        for name in ("readme.txt", "tools", "user"):
+            if not any(shown.startswith(name) for shown in top):
+                raise AssertionError(f"{name} is not in {top}")
+        if args.screenshot:
+            screenshot(toren, args.screenshot.replace(".png", "-system.png"))
+        toren.click(row(toren, "tools"))
+        for keys in (("delete",), ("shift", "delete"), ("f2",), ("ctrl", "x"), ("ctrl", "shift", "n")):
+            toren.key(*keys)
+            toren.wait_for("Status", "You can look at the system here, but not change it.")
+        toren.key("ret")
+        wait_rows(toren, "a.bin")
+        toren.key("home")
+        toren.key("ret")
+        toren.wait_for("Status", "No app can open “a.bin” yet.")
+        toren.key("backspace")
+        toren.wait(lambda nodes: any(n.startswith("user") for n in rows(nodes)))
+        # The home in it opens as the home: `ls` lists the trash and the apps' data here, Files does not.
+        toren.click(row(toren, "user"))
+        toren.key("ret")
+        wait_rows(toren, "Pictures")
+        print("Files: System shows the volume, and changes nothing")
+
+        command(toren, "cd /tools", "/tools")
+        if TEXT not in command(toren, "cat a.bin", "/tools"):
+            raise AssertionError("a path does not start in the shell's folder")
+        if "a.bin" not in command(toren, "ls ../tools", "/tools"):
+            raise AssertionError("ls does not follow ..")
+        command(toren, "cd /tools/a.bin", "/tools")
+        command(toren, "cd gone", "/tools")
+        command(toren, "cd", "/user")
+        command(toren, "cd ..")
+        print("Shell: cd goes to a folder, and commands start there")
 
 
 if __name__ == "__main__":

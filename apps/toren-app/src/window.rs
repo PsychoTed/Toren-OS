@@ -747,7 +747,7 @@ fn run_window<A: App>(
                 None => Err(PickError::Failed),
             };
             match started {
-                Ok(serial) => picks.started(serial, wanted.home),
+                Ok(serial) => picks.started(serial, wanted.home || wanted.system),
                 Err(why) => ui.set_file_picked(Err(why)),
             }
         }

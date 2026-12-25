@@ -108,11 +108,18 @@ impl Sorted for Thrown {
     }
 }
 
-/// The folder a path is in.
+/// The path is from the system's root folder, not below the home.
+pub fn in_system(path: &[u8]) -> bool {
+    path.starts_with(b"/")
+}
+
+/// The folder a path is in. Paths from the root end at `/`, the others at the
+/// home, which is empty.
 pub fn parent(path: &[u8]) -> &[u8] {
+    let top = usize::from(in_system(path));
     path.iter()
         .rposition(|&b| b == b'/')
-        .map_or(&[], |cut| &path[..cut])
+        .map_or(&[], |cut| &path[..cut.max(top)])
 }
 
 /// The last name of a path.
