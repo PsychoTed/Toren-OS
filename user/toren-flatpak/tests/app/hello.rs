@@ -11,6 +11,8 @@ use core::mem::MaybeUninit;
 const READ: usize = 0;
 const WRITE: usize = 1;
 const OPEN: usize = 2;
+const SOCKET: usize = 41;
+const CONNECT: usize = 42;
 const EXIT: usize = 60;
 const RENAME: usize = 82;
 
@@ -69,6 +71,21 @@ fn show(path: &CStr) -> isize {
     read
 }
 
+/// Says who this is to the session bus. Returns how long the answer is.
+fn greet_bus() -> isize {
+    // The kind of address, and the path.
+    let address = b"\x01\0/run/flatpak/bus";
+    let bus = call(SOCKET, [1, 1, 0]) as usize;
+    let connected = call(CONNECT, [bus, address.as_ptr() as usize, address.len()]);
+    if connected != 0 {
+        return connected;
+    }
+    // User 1000, in the hexadecimal digits of its digits.
+    write(bus, b"\0AUTH EXTERNAL 31303030\r\n");
+    let mut answer = [const { MaybeUninit::<u8>::uninit() }; 64];
+    call(READ, [bus, answer.as_mut_ptr() as usize, answer.len()])
+}
+
 extern "C" fn main() -> ! {
     show(c"/app/share/text");
     show(c"/etc/platform");
@@ -84,6 +101,7 @@ extern "C" fn main() -> ! {
         call(RENAME, [paths[0], paths[1], 0]),
     );
     say("the files of the user: ", open(c"/user", 0));
+    say("bytes from the bus: ", greet_bus());
     call(EXIT, [0; 3]);
     loop {}
 }

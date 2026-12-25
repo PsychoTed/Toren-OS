@@ -17,7 +17,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use libtoren::{Deadline, Endpoint, Error, Handle, Message, Notification, clock_get, debug_write};
 use toren_gui_proto::windows::{MAX_ENCODED, Request, Screen};
-use toren_linux::shared::{FromProgram, WindowFile, WindowProgram};
+use toren_linux::Server;
+use toren_linux::shared::{FromProgram, SentFile, Served};
 use toren_wayland::{Client, Content, Host, Rect, States, Types, Window, Wish};
 
 /// In the notification that the thread waits for: a program did something.
@@ -90,7 +91,9 @@ extern "C" fn serve(arg: u64) -> ! {
     let mut programs: Vec<Program> = Vec::new();
     let mut clipboard = Clipboard::default();
     loop {
-        while let Some(connection) = with_service(|service| service.group.accept_window_program()) {
+        while let Some(connection) =
+            with_service(|service| service.group.accept_for(Server::Windows))
+        {
             match ask_screen(server) {
                 Ok(screen) => {
                     let mut program = Program::new(connection, screen, server, events);
@@ -100,7 +103,7 @@ extern "C" fn serve(arg: u64) -> ! {
                 }
                 Err(e) => {
                     log(&format!("no windows, the desktop does not answer ({e:?})"));
-                    with_service(|service| service.group.disconnect_window_program(connection));
+                    with_service(|service| service.group.disconnect(connection));
                 }
             }
         }
@@ -183,18 +186,13 @@ struct Gone;
 struct Program {
     /// No other one has had it.
     number: u64,
-    connection: WindowProgram,
+    connection: Served,
     client: Client<Desk>,
     desk: Desk,
 }
 
 impl Program {
-    fn new(
-        connection: WindowProgram,
-        screen: Screen,
-        server: Endpoint,
-        events: Notification,
-    ) -> Program {
+    fn new(connection: Served, screen: Screen, server: Endpoint, events: Notification) -> Program {
         let layout = with_service(|service| service.layout);
         let side = |n: u32| i32::try_from(n).unwrap_or(i32::MAX);
         let screen = toren_wayland::Screen {
@@ -264,7 +262,7 @@ impl Program {
     fn send(&mut self) -> Result<(), Gone> {
         let output = self.client.output();
         let files = self.client.output_files().iter().flatten();
-        let files: Vec<&WindowFile> = files.filter_map(|file| file.0.as_ref()).collect();
+        let files: Vec<&SentFile> = files.filter_map(|file| file.0.as_ref()).collect();
         let sent = with_service(|service| service.group.send_to(&self.connection, output, &files));
         self.client.sent(sent.map_err(|_| Gone)?);
         Ok(())
@@ -347,7 +345,7 @@ impl Program {
     fn end(mut self) -> Copies {
         self.client.end(&mut self.desk);
         let connection = self.connection;
-        with_service(|service| service.group.disconnect_window_program(connection));
+        with_service(|service| service.group.disconnect(connection));
         self.desk.clipboard
     }
 }
@@ -377,10 +375,10 @@ struct Open {
 
 /// A file that a program sent, or that it gets. It is held as long as this is here, so this must not be dropped with
 /// the service's lock.
-struct File(Option<WindowFile>);
+struct File(Option<SentFile>);
 
 impl File {
-    fn new(file: WindowFile) -> File {
+    fn new(file: SentFile) -> File {
         File(Some(file))
     }
 }
@@ -388,7 +386,7 @@ impl File {
 impl Drop for File {
     fn drop(&mut self) {
         if let Some(file) = self.0.take() {
-            with_service(|service| service.group.release_window_file(file));
+            with_service(|service| service.group.release_sent_file(file));
         }
     }
 }
@@ -415,8 +413,7 @@ impl Memory {
         while self.len < end {
             let mapped = with_service(|service| {
                 let group = &mut service.group;
-                let (start, long, memory) =
-                    group.map_window_file(file, self.len, size - self.len)?;
+                let (start, long, memory) = group.map_sent_file(file, self.len, size - self.len)?;
                 let skip = self.len - start;
                 let pages = (long - skip).min(end - self.len) / PAGE;
                 let place = self.range.start() + self.len;

@@ -73,7 +73,8 @@ So one signature covers everything, and it does not matter which server or cache
 4. Linux programs with a root made of several folders: the runtime as `/usr`, the app as `/app`, both only to read, and the app's own data. Together with step 4 of ADR-0063, which needs the same for Chromium.
    What an app expects there besides its files is made at the start: a user in `/etc/passwd`, a `machine-id`, and the variables that point into `/app`. **Built:** `apps run <app>`
    ([COMPATIBILITY.md](../COMPATIBILITY.md) says what an app sees). The variables are the same for all runtimes; those that an app asks for itself are not read yet.
-5. A session bus for each app. KMines ends at once without one, and other KDE apps may too.
+5. A session bus for each app. KMines ends at once without one, and other KDE apps may too. Done: `linux/bus`, a bus of Toren's own
+   (see "Alternatives").
 6. Installed apps in the Apps menu, with their own icon, started without a terminal.
 7. The window: the list, search, what an app asks for, install with progress, remove.
 8. Updates. Then portals to Toren's own dialogs, and a way for apps to load pictures (see below).
@@ -96,12 +97,15 @@ The apps ran on Toren in QEMU, unchanged, with the files that they and their run
 The same day `apps install org.gnome.Calculator` on Toren in QEMU fetched, checked and installed the app and the whole GNOME runtime (373 MB), from a copy of Flathub's files on the
 test machine, because QEMU had no way out to the internet. It took about 17 minutes, in an emulated processor; a real computer has not been measured. With step 4,
 `apps run org.gnome.Calculator` started that installation, and its window opened, with nothing added by hand.
+With step 5 the same goes for KMines and KCalc, in QEMU, with the whole KDE runtime. Their files had been put on the disk by the test computer.
 
 ## Alternatives considered
 
 - **Ubuntu's or Debian's packages.** The programs that have been tried on Toren come from there. But every package expects the whole system's file layout, runs scripts as root when it is
   installed, and says nothing about what the program needs access to.
 - **Our own collection of packed apps.** We would choose what works, and would have to build, sign and update each one for every security fix. Too much for a small team, and a small closed collection is one that few would want.
+- **`dbus-daemon` as the session bus.** Not every runtime has it (KDE's does not), so it would come with Toren, and it is under the GPL or the AFL. A bus
+  for one app needs neither its rules nor its services. What is left is small, and `dbus-daemon` is what its tests compare it with.
 - **Run the `flatpak` program itself.** Needs Linux namespaces, D-Bus and a helper with root's rights.
 - **Flathub's website API for the catalogue.** Not signed, and it would see every search.
 - **The window first, with a few apps in the image.** Something to look at sooner, but it would prove nothing that is hard.

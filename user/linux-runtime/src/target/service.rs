@@ -7,6 +7,7 @@
 //! process belongs to the shell. The others are kept here, and end with this process, which
 //! the shell ends after the first program.
 
+use super::bus::AppBus;
 use super::host::FileService;
 use super::link::{
     ACCESS, CHANGED, DOOR, LAST, LOST, MAP, MAP_REQUEST, MORE, PIECE, REFUSED, REST, SIGNAL,
@@ -24,12 +25,12 @@ use libtoren::startup::Startup;
 use libtoren::wire::MAX_MESSAGE;
 use libtoren::{
     CAPABILITY_SLOTS, Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle,
-    clock_get, debug_write, flags, process_bind, process_kill, process_status, rights,
+    clock_get, debug_write, flags, process_bind, process_kill, process_status, random_fill, rights,
 };
 use linux_image::input::KEYS;
 use linux_image::places::GRANTS;
-use toren_linux::Node;
 use toren_linux::shared::Group;
+use toren_linux::{Node, Server};
 use toren_wayland::Layout;
 
 /// In the notification that this process waits for, beside [`KEYS`] from the shell.
@@ -87,6 +88,8 @@ pub struct Service {
     /// Raised for everything that the first thread waits for.
     events: Notification,
     windows: WindowServer,
+    /// Only for an installed app.
+    bus: Option<AppBus>,
     /// The processes know that a program watches files.
     watched: bool,
     /// Of the keyboard, for windows.
@@ -135,12 +138,18 @@ pub fn run(startup: &Startup<'_>, requests: Handle) -> ! {
         fail("the service cannot start");
     }
     let disk = open_folders(folders, GRANTS.map(|name| startup.capability(name)));
+    let is_app = !disk.has_one_place();
     let mut group = Group::new(disk, PID, USER);
     group.set_capabilities(CAPABILITY_SLOTS - OWN_CAPABILITIES);
     let windows = startup.capability("windows").map(Endpoint);
-    let windows = match windows.filter(|_| group.serve_windows().is_ok()) {
+    let windows = match windows.filter(|_| group.serve(Server::Windows).is_ok()) {
         Some(server) => WindowServer::NotStarted(server),
         None => WindowServer::None,
+    };
+    let mut random = [0; 16];
+    let bus = match is_app && random_fill(&mut random).is_ok() {
+        true => AppBus::start(&mut group, random).ok(),
+        false => None,
     };
     let service = Service {
         group,
@@ -148,6 +157,7 @@ pub fn run(startup: &Startup<'_>, requests: Handle) -> ! {
         requests,
         events,
         windows,
+        bus,
         watched: false,
         layout,
     };
@@ -393,8 +403,11 @@ impl Service {
 
     /// After every change of what the programs share.
     pub fn wake_others(&mut self) {
-        if self.group.windows_have_news() {
+        if self.group.has_news(Server::Windows) {
             self.wake_windows();
+        }
+        if let Some(bus) = &mut self.bus {
+            bus.serve(&mut self.group);
         }
         // Those who ask see it in the answer. Others would not tell what they do with their files.
         let watched = self.group.has_watches();

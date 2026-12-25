@@ -1444,6 +1444,7 @@ dependencies = [
  "libtoren",
  "linked_list_allocator",
  "linux-image",
+ "toren-bus",
  "toren-gui-proto",
  "toren-linux",
  "toren-wayland",
@@ -2520,6 +2521,10 @@ checksum = "2c9d3793400a45f954c52e73d068316d76b6f4e36977e3fcebb13a2721e80237"
 dependencies = [
  "crunchy",
 ]
+
+[[package]]
+name = "toren-bus"
+version = "0.1.0"
 
 [[package]]
 name = "toren-flatpak"

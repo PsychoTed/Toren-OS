@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! An installed app's own session bus (D-Bus), where its processes find each other, with the crate `linux/bus`. It
+//! leads to nothing outside the app. It answers in the thread that saw the request, because it never waits for anything.
+
+use super::USER;
+use alloc::vec::Vec;
+use toren_bus::{Bus, Program};
+use toren_linux::shared::{FromProgram, Group, HasOpenFiles, Memory, Served};
+use toren_linux::{HostError, Server};
+
+pub struct AppBus {
+    bus: Bus,
+    programs: Vec<(Served, Program)>,
+}
+
+impl AppBus {
+    /// Programs can connect from now on.
+    pub fn start<F: HasOpenFiles, M: Memory>(
+        group: &mut Group<F, M>,
+        random: [u8; 16],
+    ) -> Result<AppBus, HostError> {
+        group.serve(Server::Bus)?;
+        Ok(AppBus {
+            bus: Bus::new(random, USER),
+            programs: Vec::new(),
+        })
+    }
+
+    /// Do everything that can be done now.
+    pub fn serve<F: HasOpenFiles, M: Memory>(&mut self, group: &mut Group<F, M>) {
+        while group.has_news(Server::Bus) {
+            while let Some(program) = group.accept_for(Server::Bus) {
+                let number = self.bus.connect(program.program());
+                self.programs.push((program, number));
+            }
+            for (program, number) in &self.programs {
+                if receive(&mut self.bus, group, program, *number).is_err() {
+                    self.bus.end(*number);
+                }
+            }
+            self.send(group);
+        }
+    }
+
+    /// Those who are gone or have to go can leave something to say to the others.
+    fn send<F: HasOpenFiles, M: Memory>(&mut self, group: &mut Group<F, M>) {
+        loop {
+            for (program, number) in &self.programs {
+                if send(&mut self.bus, group, program, *number).is_err() {
+                    self.bus.end(*number);
+                }
+            }
+            let has_ended = |(_, number): &mut (Served, Program)| self.bus.has_ended(*number);
+            let ended: Vec<_> = self.programs.extract_if(.., has_ended).collect();
+            if ended.is_empty() {
+                return;
+            }
+            for (program, number) in ended {
+                self.bus.disconnect(number);
+                group.disconnect(program);
+            }
+        }
+    }
+}
+
+fn receive<F: HasOpenFiles, M: Memory>(
+    bus: &mut Bus,
+    group: &mut Group<F, M>,
+    program: &Served,
+    number: Program,
+) -> Result<(), HostError> {
+    let mut data = [0; 4096];
+    while !bus.has_ended(number) {
+        match group.receive_from(program, &mut data) {
+            FromProgram::Nothing => break,
+            FromProgram::Data(len, files) => {
+                // Programs are told that the bus passes no files on.
+                for file in files.into_iter().flatten() {
+                    group.release_sent_file(file);
+                }
+                bus.receive(number, data.get(..len).unwrap_or_default());
+            }
+            FromProgram::End => return Err(HostError::Broken),
+        }
+    }
+    Ok(())
+}
+
+fn send<F: HasOpenFiles, M: Memory>(
+    bus: &mut Bus,
+    group: &mut Group<F, M>,
+    program: &Served,
+    number: Program,
+) -> Result<(), HostError> {
+    loop {
+        match group.send_to(program, bus.output(number), &[])? {
+            0 => return Ok(()),
+            len => bus.sent(number, len),
+        }
+    }
+}

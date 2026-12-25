@@ -1,0 +1,13 @@
+[package]
+name = "toren-bus"
+version = "0.1.0"
+edition = "2024"
+description = "The session bus (D-Bus) of a Linux app on Toren, no_std + alloc"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dev-dependencies]
+proptest = { version = "1.12", default-features = false, features = ["std"] }
+
+[profile.release]
+overflow-checks = true

@@ -1103,6 +1103,13 @@ when the user closes them. `PICTURES=<folder> cargo test` saves what they drew. 
 limits, and a property test sends random requests in random pieces: nothing may panic, every picture must be inside the program's
 memory, and no window may be left when the connection ends.
 
+### The session bus of Linux apps (`linux/bus`)
+
+`cd linux/bus && cargo test`, in the same CI workflow. A property test lets three programs do the same random things on this bus and on
+`dbus-daemon` (only run, from the package of that name): ask for names and give them up, listen, call, answer and leave. After each step
+all three have to have heard the same on both. `gdbus` and `dbus-send` use the bus over a real socket. Random bytes and rules may not make it panic, and a
+program that never reads may not fill the memory. That an installed app finds it on Toren is part of the QEMU case `usb-net`.
+
 ## Unsafe audit (K5)
 
 Target state; not built yet. `docs/UNSAFE.md` does not exist, and in the kernel only a few modules carry

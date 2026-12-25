@@ -10,13 +10,13 @@ mod confined;
 mod group;
 mod member;
 mod memory;
+mod servers;
 #[cfg(test)]
 mod tests;
-mod windows;
 mod wire;
 
 pub use crate::system_files::{add_entry, enter, is_system};
 pub use group::{BadRequest, Group, HasOpenFiles};
 pub use member::{Channel, Member};
 pub use memory::{Memory, is_in_memory};
-pub use windows::{FromProgram, WindowFile, WindowProgram};
+pub use servers::{FromProgram, SentFile, Served};
