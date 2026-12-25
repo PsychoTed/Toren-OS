@@ -15,6 +15,7 @@ pub fn call(number: usize, args: [usize; 6]) -> isize {
     result
 }
 
+#[allow(unused_macros)]
 macro_rules! show {
     ($what:literal, $number:expr $(, $arg:expr)*) => {{
         #[allow(unused_mut)]

@@ -1,6 +1,6 @@
 # ADR-0061: Files that a Linux program maps are loaded when it touches them
 
-- **Status:** Proposal
+- **Status:** Decided (John, 2026-12-24)
 - **Type:** Kernel interface, security policy, performance
 - **Supplements:** [ADR-0039](0039-shared-memory-model-and-swap.md), [ADR-0052](0052-the-file-service-owns-shared-file-pages.md)
 - **Changes:** [ADR-0047](0047-code-made-while-a-program-runs.md), points 1 and 6

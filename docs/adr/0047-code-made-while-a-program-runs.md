@@ -16,7 +16,7 @@ and Wine make code themselves. ADR-0015 left room for this, behind a capability,
 1. **`mem_protect` can make pages readable and executable** (`access` 5, ABI 0.56). Only a process's own pages from
    `mem_map` can change. Pages of memory objects, devices and DMA buffers cannot, because another process or a
    device could still write to them.
-   *Proposed change:* `mem_map` can too, for pages that it fills itself ([ADR-0061](0061-files-are-loaded-when-a-program-touches-them.md)).
+   *Changed:* `mem_map` can too, for pages that it fills itself ([ADR-0061](0061-files-are-loaded-when-a-program-touches-them.md)).
 2. **It takes a capability, `new-code`** (kind 16, right `EXECUTE`), and names it in the call. The shell gets one that it can
    pass on, and gives it to the runtime when somebody types `linux`. No app, service or driver has it.
 3. **For now the capability works only in a process with the Linux personality.** The shell can therefore hand it out but not
@@ -29,7 +29,7 @@ and Wine make code themselves. ADR-0015 left room for this, behind a capability,
    Linux for that is served by switching, page by page, with the faults that the runtime gets
    ([ADR-0049](0049-faults-and-interruptions-to-the-linux-runtime.md)).
 6. **`mem_map` still refuses executable memory.** New pages are empty, so there is no use for it.
-   *Proposed change:* except for pages that it fills in the same call, under the conditions of points 2, 3 and 5
+   *Changed:* except for pages that it fills in the same call, under the conditions of points 2, 3 and 5
    ([ADR-0061](0061-files-are-loaded-when-a-program-touches-them.md)).
 
 ## What this protects against, and what not
