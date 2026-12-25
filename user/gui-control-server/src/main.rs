@@ -232,6 +232,7 @@ mod target {
             visible: [WindowView::Normal; 8],
             managed,
             store: managed_desktop.then(WindowStore::default),
+            drawn: [Drawn::default(); 8],
             launcher: launcher.is_some(),
             #[cfg(feature = "test-latency")]
             meter: super::latency::Meter::new(),
@@ -330,27 +331,7 @@ mod target {
             Placement::with_extent(output.width, output.height, count, Point(WIDTH, HEIGHT))
                 .ok_or(Error::InvalidArgument)?;
         if launcher.is_some() {
-            // A launched app without a size wish (the terminal) opens at
-            // the ADR-0033 default size, in whole terminal cells of 8 x
-            // 16 logical pixels, and may grow to the whole work area;
-            // maximize and full screen fill the screen. The terminal
-            // sizes its buffer to the window.
-            let limits = layout.fit(SizeSpec::DEFAULT);
-            let cells = |length: u32, min: u32, max: u32, cell: u32| {
-                min + (length.clamp(min, max) - min) / cell * cell
-            };
-            #[cfg(not(feature = "test-glass"))]
-            let Point(width, height) = limits.extent;
-            #[cfg(feature = "test-glass")]
-            let (width, height) = (3200, 1760);
-            layout.resizable_default(
-                Point(
-                    cells(width, WIDTH, limits.max.0, 8),
-                    cells(height, HEIGHT, limits.max.1, 16),
-                ),
-                Point(WIDTH, HEIGHT),
-                limits.max,
-            );
+            layout.launcher_default();
         }
         let mut desktop = super::desktop::Desktop::new(
             display,
@@ -946,9 +927,11 @@ mod target {
                                         // A moving Apps button takes its press from the menu.
                                         menu.dismiss();
                                     }
-                                    managed.route_pointer(slots, |r, under, grabbed| {
-                                        r.motion(under, grabbed)
-                                    });
+                                    managed.route_pointer(
+                                        slots,
+                                        &pixels.drawn,
+                                        |r, under, grabbed| r.motion(under, grabbed),
+                                    );
                                     pointer_changed = true;
                                 }
                             }
@@ -965,9 +948,11 @@ mod target {
                                     {
                                         return Ok(());
                                     }
-                                    managed.route_pointer(slots, |r, under, grabbed| {
-                                        r.wheel(steps, under, grabbed)
-                                    });
+                                    managed.route_pointer(
+                                        slots,
+                                        &pixels.drawn,
+                                        |r, under, grabbed| r.wheel(steps, under, grabbed),
+                                    );
                                 }
                             }
                             Update::PointerOtherButton { button, pressed } => {
@@ -982,13 +967,17 @@ mod target {
                                 if let Some(managed) = pixels.managed.as_mut()
                                     && !(pressed && managed.holds_press(time)?)
                                 {
-                                    managed.route_pointer(slots, |r, under, grabbed| {
-                                        if pressed {
-                                            r.press(button, under, grabbed)
-                                        } else {
-                                            r.release(button, under, grabbed)
-                                        }
-                                    });
+                                    managed.route_pointer(
+                                        slots,
+                                        &pixels.drawn,
+                                        |r, under, grabbed| {
+                                            if pressed {
+                                                r.press(button, under, grabbed)
+                                            } else {
+                                                r.release(button, under, grabbed)
+                                            }
+                                        },
+                                    );
                                 }
                             }
                             Update::PointerButton { pressed } => {
@@ -1009,9 +998,13 @@ mod target {
                                     } else {
                                         // A window holding the grab hears the
                                         // release before anything else acts on it.
-                                        managed.route_pointer(slots, |r, under, grabbed| {
-                                            r.release(PointerButton::Left, under, grabbed)
-                                        });
+                                        managed.route_pointer(
+                                            slots,
+                                            &pixels.drawn,
+                                            |r, under, grabbed| {
+                                                r.release(PointerButton::Left, under, grabbed)
+                                            },
+                                        );
                                     }
                                     // A full-screen window covers the components.
                                     let covered = managed.layout.fullscreen_top().is_some();
@@ -1120,9 +1113,13 @@ mod target {
                                         && action == Action::None
                                         && !managed.holds_press(time)?
                                     {
-                                        managed.route_pointer(slots, |r, under, grabbed| {
-                                            r.press(PointerButton::Left, under, grabbed)
-                                        });
+                                        managed.route_pointer(
+                                            slots,
+                                            &pixels.drawn,
+                                            |r, under, grabbed| {
+                                                r.press(PointerButton::Left, under, grabbed)
+                                            },
+                                        );
                                     }
                                     if let Action::Close(slot) = action
                                         && let Some(connection) = &mut slots[slot]
@@ -1455,6 +1452,7 @@ mod target {
                     menu.dismiss();
                 }
                 if (bits & THEME_READY != 0 || left_trusted) && !trusted.get() {
+                    pixels.follow_scale(slots)?;
                     pixels.sync_dock()?;
                 }
                 // A new theme repaints everything once. In the secure
@@ -1479,6 +1477,9 @@ mod target {
                     let _ = debug_write("gui-control-server: secure attention left\n");
                 }
                 if !trusted.get() {
+                    if let Some(managed) = pixels.managed.as_deref() {
+                        tell_scale(managed, slots, compositor, &mut window_serial)?;
+                    }
                     for slot in 0..slots.len().min(8) {
                         let Some(managed) = pixels.managed.as_deref_mut() else {
                             break;
@@ -2463,7 +2464,7 @@ mod target {
 
     const F11_BIT: u8 = 1;
     const ESC_BIT: u8 = 2;
-    /// With Super: keep the look on trial (K).
+    /// With Super: keep what is on trial (K).
     const KEEP_LOOK: u16 = 0x25;
     const ENTER: u16 = 0x1c;
     const KEYPAD_ENTER: u16 = 0x11c;
@@ -2510,6 +2511,13 @@ mod target {
     }
 
     impl Notice {
+        /// The screen has another width.
+        fn centre(&mut self, screen_width: u32) {
+            let Rect(x, _, width, _) = &mut self.rect;
+            *width = (*width).min(screen_width);
+            *x = (screen_width - *width) / 2;
+        }
+
         fn new(app: &str, screen_width: u32, top: u32, now: u64) -> Self {
             let mut text = [0; super::app_end::TEXT_MAX];
             let template = super::i18n::text(super::app_end::MESSAGE);
@@ -2539,7 +2547,7 @@ mod target {
             bytes: [0; 64],
             len: 0,
         };
-        let question = super::i18n::text(super::trial_view::QUESTION);
+        let question = super::i18n::text(panel.question());
         let _ = write!(line, "{question} {} s", panel.seconds);
         // A glyph the font lacks must not stop the compositor.
         let _ = display.text_in(x + 12, y + 12, w - 24, line.as_str(), TRUSTED.text);
@@ -2692,6 +2700,35 @@ mod target {
         Ok(())
     }
 
+    /// Ask every window that is drawn for another scale to draw for the one in use, at the size
+    /// that the layout has already. One that cannot be asked yet is asked in a later pass.
+    fn tell_scale(
+        managed: &Managed,
+        slots: &mut [Option<Connection>],
+        compositor: &mut Compositor<OwnedHandle>,
+        serial: &mut u64,
+    ) -> Result<(), Error> {
+        for (slot, connection) in slots.iter_mut().enumerate().take(8) {
+            let Some(client) = connection.as_mut().map(|connection| &mut connection.client) else {
+                continue;
+            };
+            if !client.outdated() || client.prompt() {
+                continue;
+            }
+            let next = serial.checked_add(1).ok_or(Error::InvalidArgument)?;
+            let Point(width, height) = managed.layout.extent(slot);
+            let area = Damage {
+                width: super::scale::buffer(width),
+                height: super::scale::buffer(height),
+                ..DAMAGE
+            };
+            if compositor.configure(client, next, area, managed.layout.state(slot)) {
+                *serial = next;
+            }
+        }
+        Ok(())
+    }
+
     fn window_key(
         slots: &mut [Option<Connection>],
         compositor: &mut Compositor<OwnedHandle>,
@@ -2832,7 +2869,7 @@ mod target {
         watch: super::app_end::Watch<OwnedHandle>,
         /// The "stopped unexpectedly" notice: its place, text and end.
         notice: Option<Notice>,
-        /// "Keep this look?" while a theme is on trial (ADR-0043).
+        /// "Keep this look?" while a theme or a scale is on trial (ADR-0043).
         trial: Option<super::trial_view::Panel>,
         pointer: super::pointer::Route,
         /// Keeps presses from a trusted dialog that just came to the front.
@@ -2955,6 +2992,7 @@ mod target {
         fn route_pointer(
             &mut self,
             slots: &mut [Option<Connection>],
+            drawn: &[Drawn; 8],
             route: impl FnOnce(&mut super::pointer::Route, Option<At>, Option<At>) -> Deliveries,
         ) {
             let focus = self.layout.focus();
@@ -2980,11 +3018,9 @@ mod target {
                 .flatten()
             {
                 if let Some(connection) = slots.get_mut(target.slot).and_then(Option::as_mut) {
-                    connection.client.pointer(
-                        super::scale::pointer(target.x),
-                        super::scale::pointer(target.y),
-                        event,
-                    );
+                    let place = (target.x, target.y);
+                    let (x, y) = drawn[target.slot].pointer(place, self.layout.extent(target.slot));
+                    connection.client.pointer(x, y, event);
                 }
             }
         }
@@ -3160,6 +3196,37 @@ mod target {
         }
     }
 
+    /// The size of a window's last frame, and the scale it is drawn for.
+    #[derive(Clone, Copy, Default)]
+    struct Drawn {
+        scale: u16,
+        width: u32,
+        height: u32,
+    }
+
+    impl Drawn {
+        /// Whether the frame is for another scale than the one in use: it is stretched until the
+        /// app has drawn again.
+        fn stretched(&self) -> bool {
+            self.scale != 0 && self.scale != super::scale::percent()
+        }
+
+        /// The frame's pixel at a logical place in a window of this size.
+        fn pointer(&self, (x, y): (i32, i32), Point(width, height): Point) -> (i32, i32) {
+            if !self.stretched() {
+                return (super::scale::pointer(x), super::scale::pointer(y));
+            }
+            let axis = |at: i32, pixels: u32, long: u32| {
+                (i64::from(at) * i64::from(pixels) / i64::from(long.max(1))) as i32
+            };
+            (axis(x, self.width, width), axis(y, self.height, height))
+        }
+
+        fn length(&self) -> usize {
+            self.width as usize * self.height as usize * 4
+        }
+    }
+
     struct NativePixels<'a> {
         displays: &'a [Display],
         snapshot: &'static mut [u8; BYTES],
@@ -3169,6 +3236,8 @@ mod target {
         /// Per-window pixels on the managed desktop, where every window
         /// has its own size.
         store: Option<WindowStore>,
+        /// What each window's pixels in there are.
+        drawn: [Drawn; 8],
         /// The desktop launches apps from its menu.
         launcher: bool,
         /// Times each key press until its frame is on the screen.
@@ -3338,9 +3407,11 @@ mod target {
             let store = self.store.as_ref()?;
             managed.layout.order().into_iter().rev().find(|&slot| {
                 let Point(width, height) = managed.layout.extent(slot);
-                let length = super::scale::buffer(width) as usize
-                    * super::scale::buffer(height) as usize
-                    * 4;
+                let length = if self.drawn[slot].stretched() {
+                    self.drawn[slot].length()
+                } else {
+                    super::scale::buffer(width) as usize * super::scale::buffer(height) as usize * 4
+                };
                 managed.layout.origin(slot).is_some_and(|Point(x, y)| {
                     let content = Rect(x, y + managed.layout.title_height(slot), width, height);
                     damage.intersect(content) == Some(damage)
@@ -3554,7 +3625,12 @@ mod target {
                             } else {
                                 let (buffer_width, buffer_height) =
                                     (super::scale::buffer(width), super::scale::buffer(height));
-                                let length = (buffer_width * buffer_height * 4) as usize;
+                                let drawn = self.drawn[slot];
+                                let length = if drawn.stretched() {
+                                    drawn.length()
+                                } else {
+                                    (buffer_width * buffer_height * 4) as usize
+                                };
                                 let frame = match self.store.as_ref() {
                                     Some(store) => store.frame(slot),
                                     None => Some(self.windows[slot].as_slice()),
@@ -3575,7 +3651,15 @@ mod target {
                                     display.fill_rect(x, y, width, height, fill)?;
                                 }
                                 if let Some(frame) = frame {
-                                    display.present_at(x, y, buffer_width, &frame[..length])?;
+                                    if drawn.stretched() {
+                                        display.present_stretched(
+                                            Rect(x, y, width, height),
+                                            (drawn.width, drawn.height),
+                                            &frame[..length],
+                                        )?;
+                                    } else {
+                                        display.present_at(x, y, buffer_width, &frame[..length])?;
+                                    }
                                 }
                             }
                         }
@@ -3678,6 +3762,45 @@ mod target {
             }
         }
 
+        /// Lay the desktop out for the scale in the settings, if that is another than the one in
+        /// use. The caller repaints everything. What the apps have drawn is stretched until they
+        /// draw for the new one.
+        fn follow_scale(&mut self, slots: &mut [Option<Connection>]) -> Result<(), Error> {
+            let (Some(display), Some(managed)) =
+                (self.displays.first(), self.managed.as_deref_mut())
+            else {
+                return Ok(());
+            };
+            let percent = super::theme::scale(display);
+            if percent == super::scale::percent() {
+                return Ok(());
+            }
+            super::scale::set(percent);
+            let output = display.output();
+            managed.layout.rescale(output.width, output.height);
+            managed.desktop.rescale(&managed.layout, display);
+            if let Some(menu) = managed.menu.as_mut() {
+                menu.dismiss();
+            }
+            if let Some(notice) = managed.notice.as_mut() {
+                notice.centre(output.width);
+            }
+            // The question comes back at its new place, and takes no answer meant for the old one.
+            managed.trial = None;
+            managed.drawn_pointer = None;
+            for (slot, connection) in slots.iter_mut().enumerate().take(8) {
+                if let Some(connection) = connection {
+                    // One that has not been told its size yet gets the right one at once.
+                    let Point(width, height) = managed.layout.extent(slot);
+                    connection
+                        .client
+                        .rescale(super::scale::buffer(width), super::scale::buffer(height));
+                }
+            }
+            super::theme::report_scale(percent, display);
+            Ok(())
+        }
+
         /// A watched app has ended: drop every ended app from the watch and,
         /// if one crashed, show the notice (DOS-202). The newest crash
         /// replaces an older notice.
@@ -3720,17 +3843,17 @@ mod target {
                 return Ok(None);
             };
             let now = clock_get()?;
-            let until = super::theme::trial().filter(|&until| now < until);
+            let trial = super::theme::trial().filter(|trial| now < trial.until);
             let old = managed.trial.as_ref().map(|panel| panel.rect);
-            let changed = match (&mut managed.trial, until) {
-                (Some(panel), Some(until)) if panel.until() == until => panel.tick(now),
+            let changed = match (&mut managed.trial, trial) {
+                (Some(panel), Some(trial)) if panel.trial() == trial => panel.tick(now),
                 (None, None) => false,
-                (panel, until) => {
+                (panel, trial) => {
                     let width = managed.desktop.output().width;
                     // Below the place of the "stopped unexpectedly" notice.
                     let top = super::placement::TOP_ROW + 44;
                     *panel =
-                        until.map(|until| super::trial_view::Panel::new(until, now, width, top));
+                        trial.map(|trial| super::trial_view::Panel::new(trial, now, width, top));
                     true
                 }
             };
@@ -3843,6 +3966,7 @@ mod target {
                     if let Some(store) = self.store.as_mut() {
                         store.close(slot)?;
                     }
+                    self.drawn[slot] = Drawn::default();
                 }
                 self.visible[slot] = view;
                 if let Some(Point(x, y)) = origin {
@@ -3927,7 +4051,7 @@ mod target {
             self.store.as_ref()?;
             let layout = &mut self.managed.as_mut()?.layout;
             let slot = client as usize;
-            layout.set_limits(slot, layout.fit(spec));
+            layout.wish(slot, spec);
             let Point(width, height) = layout.extent(slot);
             Some((super::scale::buffer(width), super::scale::buffer(height)))
         }
@@ -4006,6 +4130,7 @@ mod target {
             &mut self,
             client: u64,
             area: Damage,
+            scale: u16,
             damage: Damage,
         ) -> Result<Option<u64>, Error> {
             let Some(display) = self.displays.first() else {
@@ -4035,6 +4160,12 @@ mod target {
                     let _ = debug_write("gui-control-server: no memory for a window frame\n");
                     return Ok(None);
                 }
+                self.drawn[slot] = Drawn {
+                    scale,
+                    width: area.width,
+                    height: area.height,
+                };
+                let stretched = self.drawn[slot].stretched();
                 let managed = self.managed.as_mut().ok_or(Error::InvalidArgument)?;
                 let new = !managed.layout.has_window(slot);
                 managed.open_window(slot);
@@ -4050,15 +4181,27 @@ mod target {
                     managed.layout.focus_window(slot);
                 }
                 let before = managed.layout.state(slot);
-                // The layout is logical; the buffer is physical.
+                // The layout is logical; the buffer is physical. A frame for another scale fills
+                // the place that the window has.
+                let (extent, damage) = if stretched {
+                    (managed.layout.extent(slot), None)
+                } else {
+                    let extent = Point(
+                        super::scale::from_buffer(area.width),
+                        super::scale::from_buffer(area.height),
+                    );
+                    (extent, Some(damage))
+                };
                 let area = Damage {
-                    width: super::scale::from_buffer(area.width),
-                    height: super::scale::from_buffer(area.height),
+                    width: extent.0,
+                    height: extent.1,
                     ..area
                 };
-                let old = managed
-                    .layout
-                    .commit_resize(slot, Point(area.width, area.height));
+                let old = if stretched {
+                    None
+                } else {
+                    managed.layout.commit_resize(slot, extent)
+                };
                 let Some(Point(x, y)) = managed.layout.origin(slot) else {
                     return Ok(None);
                 };
@@ -4081,12 +4224,10 @@ mod target {
                     if new || focus {
                         self.repaint_title(slot)?;
                     }
-                    let part = super::scale::covering(damage).intersect(Rect(
-                        0,
-                        0,
-                        area.width,
-                        area.height,
-                    ));
+                    let whole = Rect(0, 0, area.width, area.height);
+                    let part = damage.map_or(Some(whole), |damage| {
+                        super::scale::covering(damage).intersect(whole)
+                    });
                     if new {
                         // Its frame and shadow appear with it.
                         self.repaint_managed(Rect(x, y + bar, area.width, area.height))?;

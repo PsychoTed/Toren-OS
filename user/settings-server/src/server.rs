@@ -91,7 +91,7 @@ struct Storage {
     endpoint: Option<Endpoint>,
     /// The saved settings.
     values: [Value; Key::ALL.len()],
-    /// A look shown over them (ADR-0043). Never saved unless kept.
+    /// A look or a scale shown over them (ADR-0043). Never saved unless kept.
     trial: Option<Trial>,
     revision: u64,
     watchers: [Option<Watch>; WATCHERS],
@@ -288,7 +288,7 @@ fn serve(settings: Endpoint, authority: Authority) -> Result<(), Error> {
                         .iter()
                         .flatten()
                         .map(|watch| watch.until)
-                        .chain(store.trial.map(|trial| trial.until()))
+                        .chain(store.trial.map(|trial| trial.running().until))
                         .min()
                         .map_or(Deadline::Never, Deadline::At),
                 )
@@ -346,7 +346,16 @@ fn serve(settings: Endpoint, authority: Authority) -> Result<(), Error> {
                     let mut look = previous;
                     toren_settings::reset_theme(&mut look);
                     look[Key::Theme as usize] = Value::Theme(theme);
-                    store.trial = Some(Trial::new(look, clock_get()?));
+                    store.trial = Some(Trial::look(look, clock_get()?));
+                    store.notify_changes(previous, true)?;
+                    respond(token, Status::Ok, store.revision, None);
+                }
+                Ok(Request::TryScale(scale)) => {
+                    let previous = store.shown();
+                    // Going back to the saved one leaves nothing to ask about.
+                    let saved = store.values[Key::DisplayScale as usize] == Value::Scale(scale);
+                    let now = clock_get()?;
+                    store.trial = (!saved).then(|| Trial::scale(scale, now));
                     store.notify_changes(previous, true)?;
                     respond(token, Status::Ok, store.revision, None);
                 }
@@ -365,9 +374,11 @@ fn serve(settings: Endpoint, authority: Authority) -> Result<(), Error> {
                     respond(token, status, store.revision, None);
                 }
                 Ok(Request::Trial) => {
-                    let until = store.trial.map_or(0, |trial| trial.until());
                     let mut buf = [0; BUFFER];
-                    let len = toren_settings::write_trial(until, &mut buf)?;
+                    let len = toren_settings::write_trial(
+                        store.trial.map(|trial| trial.running()),
+                        &mut buf,
+                    )?;
                     let mut reply = Message::new(&mut buf)?;
                     reply.set_len(len)?;
                     let mut token = token;
@@ -460,7 +471,7 @@ fn respond(mut token: ReplyToken, status: Status, revision: u64, value: Option<V
 }
 
 impl Storage {
-    /// The settings in effect: the saved ones, and the look on trial.
+    /// The settings in effect: the saved ones, and what is on trial.
     fn shown(&self) -> Values {
         match &self.trial {
             Some(trial) => trial.over_saved(&self.values),
@@ -601,7 +612,7 @@ impl Storage {
         if let Some(values) = parsed
             && matches!(op, ThemeOp::Apply | ThemeOp::Try)
         {
-            let trial = Trial::new(values, clock_get().map_err(|_| FileError::Protocol)?);
+            let trial = Trial::look(values, clock_get().map_err(|_| FileError::Protocol)?);
             if op == ThemeOp::Try {
                 self.trial = Some(trial);
                 return Ok(report);
@@ -665,8 +676,11 @@ impl Storage {
 
     fn set(&mut self, endpoint: Endpoint, changes: &[Value]) -> Status {
         let key = changes.first().copied().map_or(Key::Theme, Value::key);
-        if key.is_theme() {
-            // Choosing a look ends a trial of another.
+        if self
+            .trial
+            .is_some_and(|trial| trial.running().tried.covers(key))
+        {
+            // Choosing a look or a scale ends a trial of another.
             self.trial = None;
         }
         let scope = key.scope();

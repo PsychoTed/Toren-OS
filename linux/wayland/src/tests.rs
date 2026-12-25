@@ -1283,3 +1283,40 @@ proptest! {
         prop_assert!(s.log.open.is_empty());
     }
 }
+
+#[test]
+fn another_scale_is_told_and_the_last_picture_drawn_again() {
+    const OLD: u32 = 60;
+    const NEW: u32 = 61;
+    let mut s = Session::with_part();
+    for (version, object) in [(1, OLD), (3, NEW)] {
+        let bind = |e: &mut Event<'_>| {
+            e.uint(3);
+            e.string("wl_output");
+            e.uint(version);
+            e.uint(object);
+        };
+        s.try_send(REGISTRY, 0, bind).unwrap();
+    }
+    s.events();
+    s.client.set_scale(1);
+    assert_eq!(s.events(), []);
+    s.client.set_scale(2);
+    // The first version has no event for it.
+    assert_eq!(s.events(), [(NEW, 3, vec![2]), (NEW, 2, vec![])]);
+
+    s.client.show_again(&mut s.log, SURFACE);
+    let all = [
+        "0: 100x100 at 0,0",
+        "1: 10x10 at 20,30",
+        "100x100: 0,0 100x100",
+    ];
+    assert_eq!(s.lines(), all);
+    assert_eq!(s.events(), []);
+    // A window that shows nothing, and one that is not there.
+    s.show(SURFACE, 0);
+    s.lines();
+    s.client.show_again(&mut s.log, SURFACE);
+    s.client.show_again(&mut s.log, 999);
+    assert_eq!(s.lines(), [""; 0]);
+}

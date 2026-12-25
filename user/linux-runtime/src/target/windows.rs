@@ -202,7 +202,7 @@ impl Program {
             height: side(screen.height),
             millimetres: (0, 0),
             refresh: REFRESH,
-            scale: screen.scale.div_ceil(100).into(),
+            scale: crate::pixels::whole_scale(screen.scale.into()),
         };
         Program {
             number: 0,
@@ -288,6 +288,10 @@ impl Program {
             let has_focus = window.has_focus();
             if news.closed {
                 return Err(Gone);
+            }
+            self.client.set_scale(window.scale());
+            if news.rescaled {
+                self.client.show_again(&mut self.desk, name);
             }
             if let Some(told) = news.told {
                 let (width, height) = told.size;

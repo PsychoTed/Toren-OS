@@ -50,6 +50,7 @@ trusted-back = Back to desktop (Esc)
 
 # Theme preview (ADR-0043): the question, with the seconds left after it.
 trusted-trial-question = Keep this look?
+trusted-trial-scale = Keep this size?
 trusted-trial-keep = Keep (Super+K)
 trusted-trial-back = Go back
 

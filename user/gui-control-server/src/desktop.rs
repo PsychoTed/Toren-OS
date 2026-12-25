@@ -306,6 +306,16 @@ mod native {
             }
         }
 
+        /// The scale changed, so the output has another logical size. A component on its way
+        /// stays where it is. The wallpaper is in physical pixels and stays as it is.
+        pub fn rescale(&mut self, windows: &Windows, display: &Display) {
+            let _ = self.release(windows.cursor());
+            let output = display.output();
+            (self.width, self.height) = (output.width, output.height);
+            self.sync_dock(windows);
+            self.dock_drawn = self.rect(Id::Dock);
+        }
+
         pub fn output(&self) -> Output {
             Output {
                 width: self.width,
