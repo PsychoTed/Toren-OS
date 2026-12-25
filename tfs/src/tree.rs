@@ -317,35 +317,42 @@ enum KeySource<'a> {
     Unlocked(Box<Keystore>),
 }
 
-/// Adds the key generation of every block reachable from `p` to `used`. Blocks already in
-/// `seen` (shared between transactions or with snapshots) are walked once.
+/// Adds the key generation of every block reachable from `p` to `used`, and the owner of every
+/// subtree, empty ones too, to `owners`. Blocks already in `seen` (shared between transactions or
+/// with snapshots) are walked once.
 fn used_gens<D: BlockDevice>(
     dev: &mut D,
     stats: &mut Reads,
     p: &BlockPtr,
     seen: &mut BTreeSet<u64>,
     used: &mut BTreeSet<u32>,
+    owners: &mut BTreeSet<u64>,
 ) -> Result<(), TreeError> {
+    used.insert(p.key_gen);
     if !seen.insert(p.addr0.block) {
         return Ok(());
     }
-    used.insert(p.key_gen);
     let node = load(dev, p, stats)?;
     match &node.entries {
         Entries::Interior(e) => {
             for (_, c) in e {
                 if let Child::Clean(q) = c {
-                    used_gens(dev, stats, q, seen, used)?;
+                    used_gens(dev, stats, q, seen, used, owners)?;
                 }
             }
         }
         Entries::Leaf(e) => {
-            for (_, v) in e {
+            for (k, v) in e {
+                if matches!(v, Val::Tree(_)) {
+                    owners.insert(k.obj);
+                }
                 match v {
                     Val::Data(Data::Clean(q)) => {
                         used.insert(q.key_gen);
                     }
-                    Val::Tree(Some(Child::Clean(q))) => used_gens(dev, stats, q, seen, used)?,
+                    Val::Tree(Some(Child::Clean(q))) => {
+                        used_gens(dev, stats, q, seen, used, owners)?;
+                    }
                     _ => {}
                 }
             }
@@ -2046,7 +2053,14 @@ impl<D: BlockDevice> Tree<D> {
     }
 
     /// Key generations that no block of the pool uses any more are removed from the key table
-    /// and the key area is written (the pool's and each owner's newest generation always stay).
+    /// and the key area is written. The pool's newest generation always stays, and so does the
+    /// newest one of every owner of a subtree. What goes is what re-encryption replaced, the keys
+    /// of removed volumes, and a key that an interruption left between the key area and the
+    /// superblock (TFS-024). An owner that got a key ([`new_key_gen`](Self::new_key_gen)) but has
+    /// no subtree in a committed transaction loses it.
+    ///
+    /// In doubt nothing is removed: a tree that cannot be read is an error, and while a copy of a
+    /// superblock is damaged or unreadable the answer is 0. A commit into its slot settles that.
     /// Walks every tree of every transaction in the superblock ring, snapshots included, so a
     /// generation stays until the ring has moved past the last transaction that used it (32
     /// commits); needs a committed tree. Returns how many were removed. Once removed, an old copy of the key area is the only place such a key remains.
@@ -2056,8 +2070,11 @@ impl<D: BlockDevice> Tree<D> {
         }
         // Every transaction in the superblock ring counts, not only the newest: mounting reads
         // them all, and an older one may be needed after an interruption.
+        if self.pool.has_doubtful_slots() {
+            return Ok(0);
+        }
         let roots: Vec<BlockPtr> = self.pool.on_disk().iter().filter_map(|u| u.root).collect();
-        let (mut seen, mut used) = (BTreeSet::new(), BTreeSet::new());
+        let (mut seen, mut used, mut live) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
         for r in &roots {
             used_gens(
                 self.pool.device_unchecked(),
@@ -2065,9 +2082,10 @@ impl<D: BlockDevice> Tree<D> {
                 r,
                 &mut seen,
                 &mut used,
+                &mut live,
             )?;
         }
-        let removed = self.change_keys(|ks, _| Ok(ks.retire(&used)))?;
+        let removed = self.change_keys(|ks, _| Ok(ks.retire(&used, &live)))?;
         self.rebuild_ring()?;
         Ok(removed)
     }
@@ -2722,8 +2740,8 @@ impl<D: BlockDevice> Tree<D> {
             self.key_area_retry = true;
             self.write_key_area()?;
         }
-        // TODO(TFS-024, #147): Reclaim unused volume keys left by a crash
-        // after the key area was flushed and before the superblock was published.
+        // An interruption here leaves the key of a volume that never came to be. It harms
+        // nothing, and `retire_key_gens` removes it.
         let committed = self.pool.commit(root_ptr)?;
         self.pending_volume_keys = false;
         self.key_area_retry = false;
