@@ -7,8 +7,10 @@ use crate::calls::{Reply, int};
 use crate::fork::RUSAGE;
 use crate::layout::{self, bytes};
 use crate::memory::PAGE;
+use crate::namespaces::{ALL, Capabilities};
 use crate::{Clock, Errno, Host, Process};
 use alloc::vec;
+use alloc::vec::Vec;
 use linux_raw_sys::general as raw;
 
 /// Linux counts `times` in hundredths of a second (`USER_HZ`).
@@ -45,20 +47,41 @@ impl Process {
             None if data == 0 => return Ok(0),
             None => return Err(Errno::EINVAL),
         };
-        self.put_optional(host, data, &vec![0; size])?;
+        let Capabilities {
+            effective,
+            permitted,
+            inheritable,
+        } = self.rights.capabilities;
+        // The lower halves of all three, and then the upper ones.
+        let mut answer = Vec::new();
+        for half in [0, 32] {
+            for set in [effective, permitted, inheritable] {
+                answer.extend_from_slice(&((set >> half) as u32).to_le_bytes());
+            }
+        }
+        answer.truncate(size);
+        self.put_optional(host, data, &answer)?;
         Ok(0)
     }
 
     pub(crate) fn capset(&mut self, host: &mut impl Host, header: u64, data: u64) -> Reply {
         let size = self.capabilities(host, header)?.ok_or(Errno::EINVAL)?;
-        let mut wanted = vec![0; size];
-        self.memory.read(host, data, &mut wanted)?;
-        // A program can always give up what it does not have.
-        if wanted.iter().all(|byte| *byte == 0) {
-            Ok(0)
-        } else {
-            Err(Errno::EPERM)
-        }
+        let mut wanted = [0; 24];
+        let given = wanted.get_mut(..size).ok_or(Errno::EINVAL)?;
+        self.memory.read(host, data, given)?;
+        let (halves, _) = wanted.as_chunks();
+        let half = |i: usize| {
+            halves
+                .get(i)
+                .map_or(0, |half| u32::from_le_bytes(*half).into())
+        };
+        let set = |i: usize| half(i) | half(i.saturating_add(3)) << 32;
+        self.rights.set_capabilities(Capabilities {
+            effective: set(0) & ALL,
+            permitted: set(1) & ALL,
+            inheritable: set(2) & ALL,
+        })?;
+        Ok(0)
     }
 
     /// Check the header, and return the size of the data. For an unknown version write the newest one there.

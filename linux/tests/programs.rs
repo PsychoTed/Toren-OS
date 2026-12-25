@@ -590,6 +590,69 @@ fn users_priorities_and_locked_memory() {
     }
 }
 
+/// Some systems give programs without rights no namespaces, such as Ubuntu 24.04 with its AppArmor rules.
+fn has_namespaces() -> bool {
+    let mut command = Command::new("/usr/bin/unshare");
+    if is_root() {
+        command.uid(user()).gid(user());
+    }
+    let status = command
+        .args(["--user", "--map-current-user", "true"])
+        .status();
+    status.is_ok_and(|status| status.success())
+}
+
+#[test]
+fn namespaces_for_users() {
+    for linked in [Linked::Static, Linked::Dynamic] {
+        let program = compile("namespaces", linked);
+        if has_namespaces() {
+            assert_eq!(compare(program.clone(), &[], b"").status, Some(0));
+        } else {
+            eprintln!("compared only with what a Linux answered earlier");
+        }
+
+        let file = fs::read(&program).unwrap();
+        let folder = Folder::new("namespaces");
+        let (mut tree, _) = folder.tree();
+        install(&mut tree, &program);
+        let mut tree = Some(tree);
+        let name = program.to_str().unwrap().as_bytes();
+        let mut run = |args: &[&[u8]]| {
+            let asked = Program {
+                file: &file,
+                name,
+                args,
+                env: &[],
+                folder: b"/",
+            };
+            let (ours, left) = host::run(asked, user(), b"", tree.take().unwrap()).unwrap();
+            tree = Some(left);
+            assert_eq!(ours.status, Some(0));
+            String::from_utf8(ours.stdout).unwrap()
+        };
+        // From Linux 6.18, with the number of the user replaced.
+        let user = user().to_string();
+        let recorded = include_str!("programs/namespaces.txt");
+        let answers = run(&[name]);
+        assert_eq!(
+            answers
+                .replace(&format!("{user:>10}"), "      USER")
+                .replace(&user, "USER"),
+            recorded
+        );
+
+        // What takes something away from a program on Linux must not seem to work here.
+        let expected = "\
+            -- NEWNS\nno child: -22\nunshare -22\n\
+            -- NEWPID\nno child: -22\nunshare -22\n\
+            -- NEWNET\nno child: -22\nunshare -22\n\
+            -- chroot\ncapget 0 [ffffffff, ffffffff, 0, 1ff, 1ff, 0]\nchroot: -2\nchroot: -1\nended true 0\n\
+            seccomp: -22\nPR_SET_SECCOMP: -22\n";
+        assert_eq!(run(&[name, b"refused"]), expected);
+    }
+}
+
 #[test]
 fn programs_that_stop() {
     for linked in [Linked::Static, Linked::Dynamic] {
