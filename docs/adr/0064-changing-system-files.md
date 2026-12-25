@@ -73,8 +73,8 @@ view behind Ctrl+Alt+Del says that it opens this too.
 6. `tfs-server` opens `/system` for the grant that asked: Files' own right to the home, in that running Files.
 
 The grant ends after **10 minutes**, when the user presses "Lock now", when the screen is locked, when Files closes, and at restart.
-`tfs-server` ends it by its own clock, so a hung powerbox cannot keep it open. While it lasts, the panel shows an open lock that no window
-can cover. A save that is under way when the time ends either finishes whole or changes nothing.
+`tfs-server` ends it by its own clock, so a hung powerbox cannot keep it open. While it lasts, the panel shows an open lock in
+place of the shield, drawn by the desktop itself. An ordinary window cannot cover it; a full-screen one hides the whole panel. A save that is under way when the time ends either finishes whole or changes nothing.
 
 Every unlock, and every changed file by name, is written to the system log.
 

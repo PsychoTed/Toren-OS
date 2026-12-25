@@ -175,7 +175,7 @@ pub const SYSTEM_ASK: u32 = 70;
 /// Object op as `SYSTEM_CHANGE`. Empty. Locks the system again, and takes back a question. Reply: empty.
 pub const SYSTEM_LOCK: u32 = 71;
 /// Only on the `tfs-unlock` endpoint. Empty. Reply: `u8`, 1 if an unlock is asked for; `u8`, 1 if it needs a
-/// password.
+/// password; `u8`, 1 while the system is unlocked for anyone.
 pub const SYSTEM_ASKED: u32 = 72;
 /// Only on the `tfs-unlock` endpoint: the password, or nothing where none is needed. Unlocks the system
 /// for the one that asked, for [`SYSTEM_UNLOCK_SECONDS`], after a snapshot of the changes. Reply: empty.

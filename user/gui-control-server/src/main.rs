@@ -590,6 +590,10 @@ mod target {
             }
             worker.ok()
         });
+        // The desktop may have started again while the system is unlocked.
+        if let Some(files) = &mut trusted_power.files {
+            let _ = files.look();
+        }
         let displays = service.1.displays;
         for (index, connection) in connections.iter().enumerate() {
             if let Some(connection) = connection {
@@ -644,6 +648,8 @@ mod target {
                     let now = clock_get()?;
                     let (deadline, changed) = managed.desktop.refresh_clock(now);
                     let usage = managed.desktop.refresh_usage(now);
+                    trusted_power.watch(now);
+                    let tray = managed.desktop.set_unlocked(trusted_power.unlocked);
                     // Nothing to draw under a full-screen window or while
                     // auto-hide has the component away.
                     let covered = managed.layout.fullscreen_top().is_some();
@@ -651,6 +657,9 @@ mod target {
                     let clock = clock.then(|| managed.desktop.clock_rect());
                     if !covered {
                         if let Some(rect) = clock {
+                            pixels.repaint_managed(rect)?;
+                        }
+                        if let Some(rect) = tray {
                             pixels.repaint_managed(rect)?;
                         }
                         if let Some(rect) = usage {
@@ -2303,7 +2312,14 @@ mod target {
         ask_again: bool,
         /// The keyboard layout until the user chooses one in Settings.
         layout: Layout,
+        /// The system is unlocked, as far as is known.
+        unlocked: bool,
+        /// When to ask the file service whether it still is.
+        next_look: u64,
     }
+
+    /// Files' own "Lock now" shows in the panel after this long at most.
+    const UNLOCKED_LOOK_NS: u64 = 2_000_000_000;
 
     /// Where the question of Files shows, below the buttons.
     const QUESTION_TOP: u32 = 104;
@@ -2329,6 +2345,20 @@ mod target {
                 files: None,
                 ask_again: false,
                 layout: Layout::default(),
+                unlocked: false,
+                next_look: 0,
+            }
+        }
+
+        /// While the system is unlocked, ask now and then whether it still is. Not in the view,
+        /// which asks for itself.
+        fn watch(&mut self, now: u64) {
+            if self.unlocked
+                && now >= self.next_look
+                && let Some(files) = &mut self.files
+                && files.look().is_ok()
+            {
+                self.next_look = now.saturating_add(UNLOCKED_LOOK_NS);
             }
         }
 
@@ -2356,6 +2386,14 @@ mod target {
                 return Ok(false);
             };
             let answer = files.complete();
+            match answer {
+                Some(UnlockAnswer::Look {
+                    unlocked: Some(unlocked),
+                    ..
+                }) => self.unlocked = unlocked,
+                Some(UnlockAnswer::Unlock(Ok(()))) => self.unlocked = true,
+                _ => {}
+            }
             if core::mem::take(&mut self.ask_again) {
                 // This was for the view before.
                 if shown && files.look().is_err() {
@@ -2367,7 +2405,7 @@ mod target {
                 return Ok(false);
             }
             match answer {
-                Some(UnlockAnswer::Look(asks)) => {
+                Some(UnlockAnswer::Look { asks, .. }) => {
                     let held = self.prompt.looked(asks);
                     if let Some(action) = held
                         && self.act(action)

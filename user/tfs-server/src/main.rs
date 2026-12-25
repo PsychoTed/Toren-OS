@@ -1016,13 +1016,16 @@ mod target {
                     Err(code) => failure(out, code),
                 })
             }
-            protocol::SYSTEM_ASKED if payload.is_empty() && out.len() >= 2 => {
-                let (asked, password) = with_pool(|pool| {
+            protocol::SYSTEM_ASKED if payload.is_empty() && out.len() >= 3 => {
+                let answer = with_pool(|pool| {
                     let service = pool.service.as_ref();
-                    service.map_or((false, false), |service| service.unlock_asked())
+                    service.map_or([false; 3], |service| {
+                        let (asked, password) = service.unlock_asked();
+                        [asked, password, service.any_unlocked()]
+                    })
                 })?;
-                out[..2].copy_from_slice(&[u8::from(asked), u8::from(password)]);
-                Ok((protocol::SYSTEM_ASKED, 2))
+                out[..3].copy_from_slice(&answer.map(u8::from));
+                Ok((protocol::SYSTEM_ASKED, 3))
             }
             protocol::SYSTEM_UNLOCK => {
                 let result = unlock_system(payload, unlock_limits(budget))?;

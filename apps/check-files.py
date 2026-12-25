@@ -96,6 +96,15 @@ def screenshot(toren, path):
         subprocess.run(["cp", dump, path], check=True)
 
 
+def panel_shows(toren, state, mark):
+    """Wait until the panel says that the system is `state`, open or locked, after `mark`."""
+    deadline = time.monotonic() + 30
+    while f"gui-tray: system {state}".encode() not in toren.transcript[mark:]:
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"the panel does not show that the system is {state}")
+        toren.pump()
+
+
 def replace_system_file(toren, source, target, picture=None):
     """From the home: put a copy of the user's file `source` in the place of the system's `target`."""
     toren.key("f5")
@@ -111,12 +120,14 @@ def replace_system_file(toren, source, target, picture=None):
         toren.wait(lambda nodes: any(n.startswith(inside) for n in rows(nodes)))
     toren.click(toren.find("Button", "Change system files…"))
     toren.wait(lambda nodes: any(n.name.startswith("Press Ctrl+Alt+Del") for n in nodes))
+    mark = len(toren.transcript)
     toren.key("ctrl", "alt", "delete")
     time.sleep(3)
     if picture:
         screenshot(toren, picture.replace(".png", "-unlock.png"))
     toren.key("ret")
     toren.wait(lambda nodes: any(n.name.startswith("Unlocked for 10 more min.") for n in nodes))
+    panel_shows(toren, "open", mark)
     toren.click(row(toren, target))
     toren.click(toren.find("Button", "Replace"))
     toren.wait(lambda nodes: any("is now your own file" in n.name for n in nodes))
@@ -134,8 +145,10 @@ def change_system_file(toren, picture):
     toren.wait_for("Status", "“logo.png” is the original again.")
     if TEXT in command(toren, "cat /system/assets/logo.png"):
         raise AssertionError("the original is not back")
+    mark = len(toren.transcript)
     toren.click(toren.find("Button", "Lock now"))
     toren.wait(lambda nodes: any(n.name == "Change system files…" for n in nodes))
+    panel_shows(toren, "locked", mark)
     print("Files: a system file is replaced after an unlock, and its original comes back")
 
 
