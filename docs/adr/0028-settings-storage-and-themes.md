@@ -290,7 +290,7 @@ follows from its next line, when it also gives the layout to the kernel for the 
   Only local caches use indices. The number of installed apps no longer
   determines the wire capacity (GUI-155).
 - Keys worth adding soon: `locale.clock_24h`, `locale.timezone`,
-  `input.keymap`, `input.repeat_rate`, `display.scale`, `accessibility.text_scale`,
+  `input.keymap`, `input.repeat_rate`, `display.scale`, `display.resolution`, `accessibility.text_scale`,
   `accessibility.reduced_motion`, `power.idle_sleep_min`.
 
 Later, not in the first step: a Settings app with a GUI, more image formats, widgets, per-app settings volumes and manifests, the privacy /

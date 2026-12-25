@@ -11,6 +11,9 @@ mod pixels;
 
 #[cfg(target_os = "none")]
 mod display;
+#[cfg(any(target_os = "none", test))]
+#[cfg_attr(test, allow(dead_code))]
+mod enlarge;
 
 #[cfg(any(target_os = "none", test))]
 mod desktop;
@@ -326,18 +329,19 @@ mod target {
         launcher: Option<Endpoint>,
         power: Option<Handle>,
     ) -> Result<&'static mut Managed, SessionError> {
-        // The scale comes first: every layout below is logical.
-        super::scale::set(super::theme::initial_scale(
-            start.capability("settings"),
-            display,
-        ));
+        // The resolution and the scale come first: every layout below is logical.
+        super::theme::load_initial_screen(start.capability("settings"));
+        display.prepare_composition()?;
+        display.set_resolution(super::theme::resolution());
+        let percent = super::theme::scale(display);
+        super::theme::report_scale(percent, display);
+        super::scale::set(percent);
         // The slots connected above get buffers at this scale.
         for connection in connections.iter_mut().flatten() {
             connection
                 .client
                 .rescale(super::scale::buffer(WIDTH), super::scale::buffer(HEIGHT));
         }
-        display.prepare_composition()?;
         let output = display.output();
         let count = if launcher.is_some() {
             2 // Slot zero and the app button each occupy one panel entry.
@@ -560,10 +564,11 @@ mod target {
         if service.1.store.is_some() && service.1.managed.is_some() {
             // Placement keeps every window within its own limits and the
             // buffer limit; a full-screen window is the largest of them.
-            let output = service.1.displays[0].physical_output();
+            // At the screen's own resolution, which can be chosen at any time.
+            let (width, height) = service.1.displays[0].screen();
             service.0.set_resize_limit(Damage {
-                width: output.width,
-                height: output.height,
+                width,
+                height,
                 ..DAMAGE
             });
         }
@@ -2891,7 +2896,7 @@ mod target {
         Ok(())
     }
 
-    /// Ask every window that is drawn for another scale to draw for the one in use, at the size
+    /// Ask every window drawn for another scale or resolution to draw for the one in use, at the size
     /// that the layout has already. One that cannot be asked yet is asked in a later pass.
     fn tell_scale(
         managed: &Managed,
@@ -3387,24 +3392,30 @@ mod target {
         }
     }
 
-    /// The size of a window's last frame, and the scale it is drawn for.
+    /// The size of a window's last frame, and what it is drawn for.
     #[derive(Clone, Copy, Default)]
     struct Drawn {
-        scale: u16,
+        setup: Option<super::scale::Setup>,
         width: u32,
         height: u32,
     }
 
     impl Drawn {
-        /// Whether the frame is for another scale than the one in use: it is stretched until the
-        /// app has drawn again.
-        fn stretched(&self) -> bool {
-            self.scale != 0 && self.scale != super::scale::percent()
+        /// Whether the frame is for another scale than the one in use, or for the size that a
+        /// window of this size had in another resolution: it is stretched until the app has drawn
+        /// again.
+        fn stretched(&self, Point(width, height): Point) -> bool {
+            let now = super::scale::Setup::current();
+            self.setup.is_some_and(|setup| {
+                let size = (super::scale::buffer(width), super::scale::buffer(height));
+                setup.percent != now.percent || setup != now && (self.width, self.height) != size
+            })
         }
 
         /// The frame's pixel at a logical place in a window of this size.
-        fn pointer(&self, (x, y): (i32, i32), Point(width, height): Point) -> (i32, i32) {
-            if !self.stretched() {
+        fn pointer(&self, (x, y): (i32, i32), extent: Point) -> (i32, i32) {
+            let Point(width, height) = extent;
+            if !self.stretched(extent) {
                 return (super::scale::pointer(x), super::scale::pointer(y));
             }
             let axis = |at: i32, pixels: u32, long: u32| {
@@ -3598,7 +3609,7 @@ mod target {
             let store = self.store.as_ref()?;
             managed.layout.order().into_iter().rev().find(|&slot| {
                 let Point(width, height) = managed.layout.extent(slot);
-                let length = if self.drawn[slot].stretched() {
+                let length = if self.drawn[slot].stretched(Point(width, height)) {
                     self.drawn[slot].length()
                 } else {
                     super::scale::buffer(width) as usize * super::scale::buffer(height) as usize * 4
@@ -3817,7 +3828,8 @@ mod target {
                                 let (buffer_width, buffer_height) =
                                     (super::scale::buffer(width), super::scale::buffer(height));
                                 let drawn = self.drawn[slot];
-                                let length = if drawn.stretched() {
+                                let stretched = drawn.stretched(Point(width, height));
+                                let length = if stretched {
                                     drawn.length()
                                 } else {
                                     (buffer_width * buffer_height * 4) as usize
@@ -3847,7 +3859,7 @@ mod target {
                                     display.fill_beyond(content, wide, high, fill);
                                 }
                                 if let Some(frame) = frame {
-                                    if drawn.stretched() {
+                                    if stretched {
                                         display.present_stretched(
                                             Rect(x, y, width, height),
                                             (drawn.width, drawn.height),
@@ -3967,8 +3979,10 @@ mod target {
             else {
                 return Ok(());
             };
+            // The first: the automatic scale depends on it.
+            let resolution = display.set_resolution(super::theme::resolution());
             let percent = super::theme::scale(display);
-            if percent == super::scale::percent() {
+            if percent == super::scale::percent() && !resolution {
                 return Ok(());
             }
             super::scale::set(percent);
@@ -4193,6 +4207,10 @@ mod target {
     }
 
     impl PixelTransport<OwnedHandle> for NativePixels<'_> {
+        fn screen(&self) -> Option<(u32, u32)> {
+            self.displays.first().map(Display::screen)
+        }
+
         fn output(&self, index: usize) -> Option<Output> {
             self.displays.get(index).map(Display::output)
         }
@@ -4326,7 +4344,7 @@ mod target {
             &mut self,
             client: u64,
             area: Damage,
-            scale: u16,
+            setup: super::scale::Setup,
             damage: Damage,
         ) -> Result<Option<u64>, Error> {
             let Some(display) = self.displays.first() else {
@@ -4357,12 +4375,12 @@ mod target {
                     return Ok(None);
                 }
                 self.drawn[slot] = Drawn {
-                    scale,
+                    setup: Some(setup),
                     width: area.width,
                     height: area.height,
                 };
-                let stretched = self.drawn[slot].stretched();
                 let managed = self.managed.as_mut().ok_or(Error::InvalidArgument)?;
+                let stretched = self.drawn[slot].stretched(managed.layout.extent(slot));
                 let new = !managed.layout.has_window(slot);
                 managed.open_window(slot);
                 // The first frame of the app the user started takes the

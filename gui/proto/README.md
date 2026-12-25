@@ -1,6 +1,6 @@
 # GUI control protocol
 
-Protocol 2, version 19, with the 16-byte little-endian IPC header. Length counts
+Protocol 2, version 20, with the 16-byte little-endian IPC header. Length counts
 bytes after the header. Flags and padding are zero. The first eight payload
 bytes carry the connection generation.
 
@@ -45,6 +45,8 @@ bytes carry the connection generation.
 | 48 | Client to compositor | RequestAction | action u64 (Move 0, Minimize 1) |
 | 49 | Client to compositor | AskPage | Empty |
 | 50 | Compositor to client | Page | 16 bytes: the page of the app that the user chose in the Apps menu, lower-case letters and `-`, zero-padded; all zero for none |
+| 53 | Client to compositor | AskScreen | Empty (protocol 20) |
+| 54 | Compositor to client | Screen | the screen's own width and height as u32, in pixels, not zero; the desktop may be drawn in fewer (protocol 20) |
 
 The codec validates message shape. The future compositor still owns geometry,
 validates damage against the registered buffer and associates an endpoint with

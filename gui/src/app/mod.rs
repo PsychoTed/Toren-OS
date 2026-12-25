@@ -370,6 +370,12 @@ pub trait App {
         None
     }
 
+    /// How many pixels the screen has, whatever `display.resolution` draws in. Called once, soon after
+    /// the window opens. The default does nothing.
+    fn screen(&self, _width: u32, _height: u32) -> Option<Self::Message> {
+        None
+    }
+
     /// The app's private data folder became usable (`true`), or will not
     /// be this session (`false`: no disk, a locked disk, no file service).
     /// Called once, soon after the window opens. On Toren the folder is
@@ -1563,6 +1569,13 @@ impl<A: App> Ui<A> {
         if !page.is_empty()
             && let Some(message) = self.app.page_opened(page)
         {
+            self.send(message);
+        }
+    }
+
+    /// How many pixels the screen has ([`App::screen`]).
+    pub fn set_screen(&mut self, width: u32, height: u32) {
+        if let Some(message) = self.app.screen(width, height) {
             self.send(message);
         }
     }

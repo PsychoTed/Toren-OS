@@ -350,12 +350,12 @@ fn serve(settings: Endpoint, authority: Authority) -> Result<(), Error> {
                     store.notify_changes(previous, true)?;
                     respond(token, Status::Ok, store.revision, None);
                 }
-                Ok(Request::TryScale(scale)) => {
+                Ok(Request::TryDisplay(value)) => {
                     let previous = store.shown();
                     // Going back to the saved one leaves nothing to ask about.
-                    let saved = store.values[Key::DisplayScale as usize] == Value::Scale(scale);
+                    let saved = store.values[value.key() as usize] == value;
                     let now = clock_get()?;
-                    store.trial = (!saved).then(|| Trial::scale(scale, now));
+                    store.trial = (!saved).then(|| Trial::display(value, now)).flatten();
                     store.notify_changes(previous, true)?;
                     respond(token, Status::Ok, store.revision, None);
                 }

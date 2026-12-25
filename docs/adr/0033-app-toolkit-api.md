@@ -294,6 +294,19 @@ from the start, the app proposes it and the user has the last word.
   gets the nearest whole scale through `wl_output`. A scale that leaves less than 480 × 320 logical
   pixels of the screen is not used: the desktop takes the largest step that leaves that much, so the
   way back can always be read.
+* **The desktop can draw fewer pixels than the screen has** (`display.resolution`: 100, 67 or 50 %,
+  since protocol 20). The compositor then draws everything at that size and enlarges the finished
+  picture to the whole screen, also in the secure attention view. "Physical" above means these drawn
+  pixels; no app needs to know. An app that wants to name the sizes asks for the screen's own with
+  op 53 (`AskScreen`). This is not a screen mode: the firmware sets that before the kernel starts,
+  and it cannot be changed later without a driver for the graphics card. A resolution that leaves
+  too few logical pixels lowers the scale, as above. One is not used if it would leave too few even
+  at 100 %.
+* **What a lower resolution costs.** Whole 3840 × 2160 frames, drawing one window and copying to the
+  screen, in a host build with ordinary memory instead of a real framebuffer (2026-12-25): 10.8 ms
+  at 100 %, 14.3 ms at 67 % and 8.1 ms at 50 %. The Settings app's own drawing took 4.1, 1.2 and
+  0.8 ms. So half is faster, and two thirds is about even. Three quarters took 20.1 ms and is
+  therefore not offered.
 * **The compositor decides.** It clamps the request to the app's minimum and maximum and to the work
   area (between the desktop's top and bottom rows). A request is a wish, never a command: the
   compositor may give less, and an app that gets a smaller size than it asked for still has to draw.

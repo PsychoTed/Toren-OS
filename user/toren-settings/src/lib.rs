@@ -74,6 +74,7 @@ pub enum Key {
     TerminalOk = 41,
     TerminalWarning = 42,
     TerminalError = 43,
+    DisplayResolution = 44,
 }
 
 /// A movable desktop component (ADR-0028 section 6).
@@ -330,6 +331,8 @@ pub enum Value {
     ClockLook(Look),
     /// `display.scale`: percent, or `Scale::AUTO` (chosen from the screen).
     Scale(Scale),
+    /// `display.resolution`: how much of the screen's own resolution the desktop is drawn in.
+    Resolution(Resolution),
     AutoHide(AutoHide),
     Appearance(Setting),
 }
@@ -381,6 +384,40 @@ impl Scale {
     }
 }
 
+/// The drawing resolution: the desktop is drawn in this many percent of the screen's own columns and
+/// rows, and enlarged to the whole screen. The screen's mode stays the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Resolution(u16);
+
+impl Resolution {
+    pub const FULL: Self = Self(100);
+    /// Three quarters is not among them: enlarging it takes longer than drawing all of the screen.
+    pub const STEPS: [u16; 3] = [100, 67, 50];
+
+    pub const fn percent(percent: u16) -> Option<Self> {
+        match percent {
+            100 | 67 | 50 => Some(Self(percent)),
+            _ => None,
+        }
+    }
+
+    /// The columns or rows to draw for `length` of the screen's: 3840 x 2160 gives 2560 x 1440 and
+    /// 1920 x 1080.
+    pub const fn of(self, length: u32) -> u32 {
+        let (part, whole) = self.ratio();
+        (length as u64 * part as u64).div_ceil(whole as u64) as u32
+    }
+
+    /// So many columns drawn for so many of the screen's.
+    pub const fn ratio(self) -> (u32, u32) {
+        match self.0 {
+            67 => (2, 3),
+            50 => (1, 2),
+            _ => (1, 1),
+        }
+    }
+}
+
 /// The automatic scale (ADR-0033 section 8): from pixel density when EDID
 /// gives the panel size, else from the resolution alone.
 ///
@@ -413,7 +450,7 @@ pub fn auto_scale(width: u32, height: u32, (width_cm, height_cm): (u8, u8)) -> u
 }
 
 impl Key {
-    pub const ALL: [Self; 44] = [
+    pub const ALL: [Self; 45] = [
         Self::Language,
         Self::Theme,
         Self::LayoutLocked,
@@ -458,6 +495,7 @@ impl Key {
         Self::TerminalOk,
         Self::TerminalWarning,
         Self::TerminalError,
+        Self::DisplayResolution,
     ];
 
     /// The component whose placement this key stores.
@@ -493,6 +531,7 @@ impl Key {
             Self::UsagePosition => "desktop.primary.usage.position",
             Self::DockPosition => "desktop.primary.dock.position",
             Self::DisplayScale => "display.scale",
+            Self::DisplayResolution => "display.resolution",
             Self::AutoHide => "desktop.autohide",
             Self::OverrideBackground => "theme.override.background",
             Self::OverrideSurface => "theme.override.surface",
@@ -581,6 +620,7 @@ impl Key {
             Self::UsagePosition => Value::Position(Component::Usage, Placement::Docked),
             Self::DockPosition => Value::Position(Component::Dock, Placement::Docked),
             Self::DisplayScale => Value::Scale(Scale::AUTO),
+            Self::DisplayResolution => Value::Resolution(Resolution::FULL),
             Self::AutoHide => Value::AutoHide(AutoHide::Off),
             key => Value::Appearance(Setting::default_for(key)),
         }
@@ -613,6 +653,9 @@ impl Key {
             (Self::MenuHoverDelay, 150..=250) => Value::MenuHoverDelay(raw as u16),
             (Self::RepeatDelay, 100..=2000) => Value::RepeatDelay(raw as u16),
             (Self::DisplayScale, raw) => Value::Scale(Scale::from_raw(raw)?),
+            (Self::DisplayResolution, raw) => {
+                Value::Resolution(Resolution::percent(raw.try_into().ok()?)?)
+            }
             (Self::AutoHide, 0) => Value::AutoHide(AutoHide::Off),
             (Self::AutoHide, 1) => Value::AutoHide(AutoHide::Maximized),
             (key, _) if key.is_style() => Value::Appearance(Setting::decode(key, raw)?),
@@ -645,7 +688,7 @@ impl Key {
             (Self::DisplayScale, "auto") => 0,
             (Self::AutoHide, "off") => 0,
             (Self::AutoHide, "maximized") => 1,
-            (Self::DisplayScale, percent) if percent != "0" => {
+            (Self::DisplayScale | Self::DisplayResolution, percent) if percent != "0" => {
                 u32::from(percent.trim_end_matches('%').parse::<u16>().ok()?)
             }
             _ => return None,
@@ -670,6 +713,7 @@ impl Value {
             Self::Position(component, _) => component.key(),
             Self::ClockLook(_) => Key::ClockLook,
             Self::Scale(_) => Key::DisplayScale,
+            Self::Resolution(_) => Key::DisplayResolution,
             Self::AutoHide(_) => Key::AutoHide,
             Self::Appearance(v) => v.key(),
         }
@@ -687,7 +731,9 @@ impl Value {
             Self::RepeatDelay(ms) | Self::MenuHoverDelay(ms) => u32::from(ms),
             Self::Position(_, placement) => placement.raw(),
             Self::ClockLook(look) => look as u32,
-            Self::Scale(Scale(percent)) => u32::from(percent),
+            Self::Scale(Scale(percent)) | Self::Resolution(Resolution(percent)) => {
+                u32::from(percent)
+            }
             Self::AutoHide(mode) => mode as u32,
             Self::Appearance(v) => v.raw(),
         }
@@ -720,7 +766,9 @@ impl fmt::Display for Value {
             Self::ClockLook(Look::Panel) => text.write_str("panel"),
             Self::ClockLook(Look::Transparent) => text.write_str("transparent"),
             Self::Scale(scale) if scale.is_auto() => text.write_str("auto"),
-            Self::Scale(Scale(percent)) => percent.fmt(text),
+            Self::Scale(Scale(percent)) | Self::Resolution(Resolution(percent)) => {
+                percent.fmt(text)
+            }
             Self::AutoHide(AutoHide::Off) => text.write_str("off"),
             Self::AutoHide(AutoHide::Maximized) => text.write_str("maximized"),
         }
@@ -787,8 +835,8 @@ pub enum Request {
     ResetTheme,
     /// Show a bundled theme for [`TRIAL_NS`] without saving it.
     TryTheme(Theme),
-    /// Show the desktop at this scale for [`TRIAL_NS`] without saving it.
-    TryScale(Scale),
+    /// Show the desktop at this scale or resolution for [`TRIAL_NS`] without saving it.
+    TryDisplay(Value),
     /// End the trial: save what it shows, or go back at once.
     EndTrial {
         keep: bool,
@@ -802,6 +850,18 @@ pub enum Request {
         after: u64,
         until: u64,
     },
+}
+
+/// The key and the value of a setting of the screen that can be on trial.
+fn display_bytes(value: Value) -> [u8; 8] {
+    (u64::from(value.raw()) << 32 | value.key() as u64).to_le_bytes()
+}
+
+fn display_value(bytes: &[u8]) -> Option<Value> {
+    let (key, raw) = bytes.split_first_chunk()?;
+    let key = Key::decode(u32::from_le_bytes(*key))?;
+    Tried::of(key).filter(|tried| *tried != Tried::Look)?;
+    key.value(u32::from_le_bytes(raw.try_into().ok()?))
 }
 
 // A scalar occupies four bytes. DockPins uses a u32 byte count followed
@@ -851,7 +911,7 @@ impl Request {
                     | Self::ThemeList(_)
                     | Self::ThemeFile(ThemeOp::Try, _)
                     | Self::TryTheme(_)
-                    | Self::TryScale(_)
+                    | Self::TryDisplay(_)
             ),
             Self::Snapshot => !desktop,
             Self::ImportTheme(..)
@@ -859,7 +919,7 @@ impl Request {
             | Self::ThemeFile(..)
             | Self::ResetTheme
             | Self::TryTheme(_)
-            | Self::TryScale(_)
+            | Self::TryDisplay(_)
             | Self::EndTrial { .. }
             | Self::Trial => authority == Authority::General,
             Self::SetBatch(batch) => Self::Set(batch.values()[0]).authorize(authority).is_ok(),
@@ -881,7 +941,7 @@ impl Request {
             Self::TryTheme(_) => 14,
             Self::EndTrial { .. } => 15,
             Self::Trial => 16,
-            Self::TryScale(_) => 18,
+            Self::TryDisplay(_) => 18,
             Self::Get(_) => 1,
             Self::Set(_) => 2,
             Self::SetBatch(_) => 8,
@@ -921,10 +981,8 @@ impl Request {
                 .ok_or(Error::InvalidArgument),
             (15, [keep @ (0 | 1)]) => Ok(Self::EndTrial { keep: *keep == 1 }),
             (16, []) => Ok(Self::Trial),
-            (18, raw) => <[u8; 2]>::try_from(raw)
-                .ok()
-                .and_then(|raw| Scale::from_raw(u16::from_le_bytes(raw).into()))
-                .map(Self::TryScale)
+            (18, raw) => display_value(raw)
+                .map(Self::TryDisplay)
                 .ok_or(Error::InvalidArgument),
             (1, [a, b, c, d]) => Key::decode(u32::from_le_bytes([*a, *b, *c, *d]))
                 .map(Self::Get)
@@ -979,9 +1037,9 @@ impl Request {
                 buf[16] = theme as u8;
                 1
             }
-            Self::TryScale(scale) => {
-                buf[16..18].copy_from_slice(&scale.0.to_le_bytes());
-                2
+            Self::TryDisplay(value) => {
+                buf[16..24].copy_from_slice(&display_bytes(value));
+                8
             }
             Self::EndTrial { keep } => {
                 buf[16] = u8::from(keep);
@@ -1308,6 +1366,23 @@ mod tests {
         assert_eq!(key.value(175), Scale::percent(175).map(Value::Scale));
         assert_eq!(key.value(99), None);
         assert_eq!(key.default_value(), Value::Scale(Scale::AUTO));
+    }
+
+    #[test]
+    fn a_resolution_is_a_part_of_the_screen() {
+        let key = Key::DisplayResolution;
+        assert_eq!(key.default_value(), Value::Resolution(Resolution::FULL));
+        for (text, width, height) in [("100", 3840, 2160), ("67%", 2560, 1440), ("50", 1920, 1080)]
+        {
+            let Some(Value::Resolution(part)) = key.parse(text) else {
+                panic!("{text}");
+            };
+            assert_eq!((part.of(3840), part.of(2160)), (width, height), "{text}");
+        }
+        assert_eq!(Resolution::percent(50).unwrap().of(1367), 684);
+        for bad in ["0", "auto", "101", "75", "33", "-50", ""] {
+            assert_eq!(key.parse(bad), None, "{bad}");
+        }
     }
 
     #[test]

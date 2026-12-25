@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! What is on trial (ADR-0043): a look, or a scale. It lies over the saved settings in memory and
+//! What is on trial (ADR-0043): a look, or a scale or resolution. It lies over the saved settings in memory and
 //! is never written to disk, so the end of the timer, a crash or a restart all
 //! bring back what was saved.
 #![forbid(unsafe_code)]
 
-use toren_settings::{Key, MAX_BATCH, Running, Scale, TRIAL_NS, Tried, Value, Values};
+use toren_settings::{Key, MAX_BATCH, Running, TRIAL_NS, Tried, Value, Values};
 
 #[derive(Clone, Copy)]
 pub struct Trial {
@@ -18,10 +18,12 @@ impl Trial {
         Self::new(look, Tried::Look, now)
     }
 
-    pub fn scale(scale: Scale, now: u64) -> Self {
+    /// `None` for a setting that cannot be on trial by itself.
+    pub fn display(value: Value, now: u64) -> Option<Self> {
+        let tried = Tried::of(value.key()).filter(|tried| *tried != Tried::Look)?;
         let mut values = toren_settings::defaults();
-        values[Key::DisplayScale as usize] = Value::Scale(scale);
-        Self::new(values, Tried::Scale, now)
+        values[value.key() as usize] = value;
+        Some(Self::new(values, tried, now))
     }
 
     fn new(values: Values, tried: Tried, now: u64) -> Self {
@@ -69,7 +71,7 @@ impl Trial {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use toren_settings::{Theme, defaults};
+    use toren_settings::{Resolution, Scale, Theme, defaults};
 
     #[test]
     fn a_trial_covers_only_the_look_and_ends_by_itself() {
@@ -99,21 +101,27 @@ mod tests {
     }
 
     #[test]
-    fn a_trial_of_a_scale_leaves_the_look_alone() {
+    fn a_trial_of_the_screen_leaves_everything_else_alone() {
         let mut saved = defaults();
         saved[Key::Theme as usize] = Value::Theme(Theme::Day);
-        let scale = Value::Scale(Scale::percent(150).unwrap());
-        let trial = Trial::scale(Scale::percent(150).unwrap(), 0);
-        let shown = trial.over_saved(&saved);
-        for key in Key::ALL {
-            let expected = if key == Key::DisplayScale {
-                scale
-            } else {
-                saved[key as usize]
-            };
-            assert_eq!(shown[key as usize], expected, "{key:?}");
+        for value in [
+            Value::Scale(Scale::percent(150).unwrap()),
+            Value::Resolution(Resolution::percent(50).unwrap()),
+        ] {
+            let trial = Trial::display(value, 0).unwrap();
+            let shown = trial.over_saved(&saved);
+            for key in Key::ALL {
+                let expected = if key == value.key() {
+                    value
+                } else {
+                    saved[key as usize]
+                };
+                assert_eq!(shown[key as usize], expected, "{key:?}");
+            }
+            let (changes, count) = trial.changes();
+            assert_eq!(changes[..count], [value]);
         }
-        let (changes, count) = trial.changes();
-        assert_eq!(changes[..count], [scale]);
+        assert!(Trial::display(Value::Theme(Theme::Day), 0).is_none());
+        assert!(Trial::display(Value::LayoutLocked(true), 0).is_none());
     }
 }

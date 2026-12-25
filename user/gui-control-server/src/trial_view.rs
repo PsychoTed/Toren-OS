@@ -56,6 +56,7 @@ impl Panel {
         match self.trial.tried {
             Tried::Look => "trusted-trial-question",
             Tried::Scale => "trusted-trial-scale",
+            Tried::Resolution => "trusted-trial-resolution",
         }
     }
 
@@ -177,7 +178,7 @@ mod tests {
             }
             assert!(rect.intersect(panel().rect) == Some(rect));
         }
-        let questions = [Tried::Look, Tried::Scale].map(|tried| {
+        let questions = [Tried::Look, Tried::Scale, Tried::Resolution].map(|tried| {
             let trial = Running {
                 tried,
                 ..trial(NOW)
@@ -185,6 +186,7 @@ mod tests {
             Panel::new(trial, NOW, 640, 32).question()
         });
         assert_ne!(questions[0], questions[1]);
+        assert_ne!(questions[1], questions[2]);
         for text in questions.into_iter().flat_map(crate::i18n::all) {
             assert!(!questions.contains(&text));
             // With the longest number, " 15 s".

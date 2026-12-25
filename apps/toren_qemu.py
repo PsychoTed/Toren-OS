@@ -367,6 +367,14 @@ class Toren:
                         break
                 return response["return"]
 
+    def picture(self):
+        """The screen: how many pixels wide it is, and all of them, three bytes each."""
+        path = os.path.join(self.directory.name, "screen.ppm")
+        self.qmp("screendump", {"filename": path, "format": "ppm"})
+        with open(path, "rb") as image:
+            _, size, _, pixels = image.read().split(b"\n", 3)
+        return int(size.split()[0]), pixels
+
     def key(self, *names):
         """One key, or a chord (`key("shift", "f10")`), by QEMU key name."""
         self.qmp("send-key", {"keys": [{"type": "qcode", "data": n} for n in names]})

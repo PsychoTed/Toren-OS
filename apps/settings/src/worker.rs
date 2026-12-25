@@ -151,7 +151,9 @@ fn ask_importer(to: Endpoint, job: Job) -> Answer {
             let trial = importer.try_look(look, deadline);
             Answer::Try(look, trial.unwrap_or(Trial::Failed))
         }
-        Job::Scale(scale) => Answer::Scale(importer.try_scale(scale, deadline).unwrap_or(false)),
+        Job::Display(value) => {
+            Answer::Display(importer.try_display(value, deadline).unwrap_or(false))
+        }
         // The app's own reference to the picked file ends here too.
         Job::Import(file) => {
             let outcome = file

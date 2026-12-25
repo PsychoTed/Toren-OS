@@ -55,9 +55,12 @@ scale-hint = The size of texts, buttons and windows:
 # A button: the size is chosen from the screen.
 scale-automatic = Automatic
 scale-automatic-hint = Automatic chooses the size from how many pixels your screen has and how large it is.
+# Above the buttons with how many columns and rows the desktop is drawn in, such as 1920 × 1080.
+resolution = Pixels to draw:
+resolution-hint = Toren enlarges the picture to the whole screen. The screen's own mode does not change. Half is the fastest.
 # The question is in a panel at the top of the screen.
-scale-trial = Your choice shows at once. Answer at the top of the screen to keep it, or the old size is back after 15 seconds.
-scale-failed = The size could not be changed. Try again.
+display-trial = Your choice shows at once. Answer at the top of the screen to keep it, or the old one is back after 15 seconds.
+display-failed = It could not be changed. Try again.
 
 # The page about the logs. It is also the button that opens it.
 logs = Logs

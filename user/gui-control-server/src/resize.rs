@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use crate::scale::Setup;
 use toren_gui_proto::{CompositorEvent, Damage, WindowState};
 
 const RETRY_NS: u64 = 1_000_000_000;
@@ -8,8 +9,8 @@ const RETRY_NS: u64 = 1_000_000_000;
 pub struct Geometry {
     pub area: Damage,
     pub state: WindowState,
-    /// The scale that the pixels are drawn for.
-    pub scale: u16,
+    /// The scale and the resolution that the pixels are drawn for.
+    pub setup: Setup,
     // The buffer epoch changes only when pixel dimensions change.
     pub epoch: u64,
 }
@@ -17,7 +18,7 @@ pub struct Geometry {
 impl Geometry {
     /// Whether the same pixels do for both.
     pub fn shows_same(&self, other: Geometry) -> bool {
-        (self.area, self.scale) == (other.area, other.scale)
+        (self.area, self.setup.percent) == (other.area, other.setup.percent)
     }
 }
 
@@ -46,7 +47,7 @@ impl Resize {
                     height,
                 },
                 state: WindowState::Normal,
-                scale: crate::scale::percent(),
+                setup: Setup::current(),
                 epoch: 0,
             },
             pending: None,
@@ -59,7 +60,7 @@ impl Resize {
             geometry: Geometry {
                 area,
                 state,
-                scale: crate::scale::percent(),
+                setup: Setup::current(),
                 epoch: if area == self.active.area {
                     self.active.epoch
                 } else {
@@ -98,13 +99,14 @@ impl Resize {
             height: p.geometry.area.height,
             serial: p.serial,
             state: p.geometry.state,
-            scale: p.geometry.scale,
+            scale: p.geometry.setup.percent,
         })
     }
 
-    /// Whether what the client was last asked to draw is for another scale than the one in use.
+    /// Whether what the client was last asked to draw is for another scale or resolution than the
+    /// one in use.
     pub fn outdated(&self) -> bool {
-        self.pending.map_or(self.active, |p| p.geometry).scale != crate::scale::percent()
+        self.pending.map_or(self.active, |p| p.geometry).setup != Setup::current()
     }
 
     pub fn deadline(&self) -> Option<u64> {
@@ -150,7 +152,7 @@ mod tests {
         let mut resize = Resize::new(1920, 1080);
         assert!(!resize.outdated());
         // It was drawn before the scale changed to the one in use.
-        resize.active.scale = 150;
+        resize.active.setup.percent = 150;
         assert!(resize.outdated());
         let area = resize.active.area;
         resize.configure(7, area, WindowState::Fullscreen);
@@ -166,7 +168,20 @@ mod tests {
         assert!(!resize.outdated());
         // What it was asked for before the change is no answer either.
         resize.configure(8, area, WindowState::Normal);
-        resize.pending.as_mut().unwrap().geometry.scale = 150;
+        resize.pending.as_mut().unwrap().geometry.setup.percent = 150;
         assert!(resize.outdated());
+    }
+
+    #[test]
+    fn another_resolution_asks_for_a_new_size_at_the_same_scale() {
+        let mut resize = Resize::new(600, 620);
+        resize.active.setup.resolution = 50;
+        assert!(resize.outdated());
+        resize.configure(7, resize.active.area, WindowState::Normal);
+        assert!(!resize.outdated());
+        // The app may answer with the pixels it has if the size is the same.
+        let now = resize.event().unwrap();
+        resize.delivered(now, 0);
+        assert!(resize.ack(7).unwrap().shows_same(resize.active));
     }
 }
