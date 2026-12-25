@@ -518,7 +518,15 @@ fn input<A: App>(ui: &mut Ui<A>, event: CompositorEvent) -> bool {
         }
         CompositorEvent::KeyInput { code, pressed } => ui.key(code, pressed),
         CompositorEvent::Pointer { x, y, event } => {
-            ui.pointer(x, y, pointer(event));
+            let event = pointer(event);
+            // A double click is two presses close in time. The pass may have begun long before
+            // this one: the app has perhaps read a folder since (GUI-178).
+            if matches!(event, Pointer::Press(_))
+                && let Ok(now) = clock_get()
+            {
+                ui.tick(Duration::from_nanos(now));
+            }
+            ui.pointer(x, y, event);
         }
         // Focus or minimize changed (protocol 13, GUI-112).
         CompositorEvent::Activity { focused, minimized } => ui.set_activity(focused, minimized),

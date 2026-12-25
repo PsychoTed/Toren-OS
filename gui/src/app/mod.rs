@@ -135,6 +135,7 @@ mod layout;
 mod list;
 mod paint;
 mod scene;
+mod stretch;
 mod text;
 mod theme;
 mod timer;
