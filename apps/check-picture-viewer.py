@@ -16,10 +16,10 @@ Usage: check-picture-viewer.py ISO [--qemu qemu-system-x86_64]
 import argparse
 import os
 import pathlib
-import struct
 import tempfile
 import time
 
+from fat16 import fat16
 from toren_qemu import Toren
 
 SAMPLES = pathlib.Path(__file__).resolve().parent / "picture-viewer" / "samples"
@@ -28,33 +28,6 @@ DIALOG = b'powerbox: semantics [Window "Open file"'
 DIALOG_DELAY = 1
 LOGO = "256 × 171"
 WALLPAPER = "1672 × 941"
-SECTOR = 512
-START = 63
-
-
-def fat16(files):
-    """A disk with an MBR and one FAT16 partition with `files` (8.3 name: bytes) in its root."""
-    clusters, per_fat, roots = 5000, 20, 32
-    boot = bytearray(SECTOR)
-    boot[:62] = struct.pack(
-        "<3s8sHBHBHHBHHHIIBBBI11s8s", b"\xeb\x3c\x90", b"TOREN   ", SECTOR, 1, 1, 2, roots, 0, 0xF8,
-        per_fat, 63, 255, START, 1 + 2 * per_fat + roots * 32 // SECTOR + clusters, 0x80, 0, 0x29, 1,
-        b"PHOTOS     ", b"FAT16   ")
-    boot[510:] = b"\x55\xaa"
-    fat, root, data, cluster = [0xFFF8, 0xFFFF], b"", b"", 2
-    for name, content in files.items():
-        stem, extension = name.split(".")
-        count = -(-len(content) // SECTOR)
-        root += struct.pack("<8s3sB10xHHHI", stem.ljust(8).encode(), extension.encode(), 0x20,
-                            0, 0x5D98, cluster, len(content))
-        fat += list(range(cluster + 1, cluster + count)) + [0xFFFF]
-        data += content.ljust(count * SECTOR, b"\0")
-        cluster += count
-    table = struct.pack(f"<{len(fat)}H", *fat).ljust(per_fat * SECTOR, b"\0")
-    volume = bytes(boot) + table * 2 + root.ljust(roots * 32, b"\0") + data.ljust(clusters * SECTOR, b"\0")
-    entry = struct.pack("<B3sB3sII", 0, b"\0" * 3, 6, b"\0" * 3, START, len(volume) // SECTOR)
-    mbr = (b"\0" * 446 + entry).ljust(510, b"\0") + b"\x55\xaa"
-    return mbr.ljust(START * SECTOR, b"\0") + volume
 
 
 def wait_text(toren, mark, text, timeout=60):

@@ -47,9 +47,9 @@ menu-power-confirm = Bekräfta
 trusted-reset-appearance = Återställ utseende (T)
 trusted-back = Till skrivbordet (Esc)
 # Files asks for an unlock (ADR-0064): two lines, the button, and what may go wrong.
-trusted-unlock-ask = Filer vill ändra systemfiler
-trusted-unlock-password = Lösenordet tillåter det i 10 minuter. Originalen är kvar.
-trusted-unlock-confirm = Det tillåts i 10 minuter. Originalen är kvar.
+trusted-unlock-ask = Filer vill öppna systemet och appdata
+trusted-unlock-password = Lösenordet tillåter det i 10 minuter.
+trusted-unlock-confirm = Det tillåts i 10 minuter.
 trusted-unlock-yes = Tillåt (Enter)
 trusted-unlock-checking = Kontrollerar lösenordet...
 trusted-unlock-caps = Caps Lock är på

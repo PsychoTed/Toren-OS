@@ -539,15 +539,27 @@ pub fn hwtest_touchpad() {
     crate::sched::sleep_ms(10_000);
 }
 
+/// A picture for the decoder: the grants for it, its length, and the pages that its pixels need.
+struct Picture<'a> {
+    own: Option<Object>,
+    base: Option<BootModuleGrant<'a>>,
+    overlay: Option<BootModuleGrant<'a>>,
+    len: usize,
+    pages: u64,
+}
+
+/// The largest picture of the user's (`MAX_SYSTEM_FILE` and `MAX_PIXELS` in the programs).
+const OWN_WALLPAPER_MAX: u64 = 16 << 20;
+const OWN_WALLPAPER_PIXELS: u64 = 3840 * 2160;
+
 /// Boot wallpaper helper. Only the decoder receives the compressed files
 /// and writable output. A compositor can receive that object only after
 /// the decoder has exited and every writer is gone.
 fn wallpaper_grant() -> Option<Grant<'static>> {
-    use crate::cap::rights;
-    use crate::mm::memobj::MemObject;
-    use core::sync::atomic::AtomicU64;
     const OUTPUT_PAGES: u64 = (8 << 20) / PAGE_SIZE;
     const DEADLINE_MS: u64 = 2000;
+    // The user's own picture may be five times as large.
+    const OWN_DEADLINE_MS: u64 = 5000;
 
     // An image built without a wallpaper (CI) has no such module: that is
     // no fault. Every other way to the solid color is logged as
@@ -559,6 +571,16 @@ fn wallpaper_grant() -> Option<Grant<'static>> {
     let Some(Target::Module(decoder)) = find_any("image-decoder") else {
         return wallpaper_unavailable("no_decoder", 0);
     };
+    // The user's own picture first (ADR-0064), without the logo that belongs to ours. The system's
+    // is there for every fault in it.
+    match own_wallpaper() {
+        Ok(None) => {}
+        Ok(Some(own)) => match decode_wallpaper(decoder, own, OWN_DEADLINE_MS) {
+            Ok(grant) => return Some(grant),
+            Err((reason, _)) => own_wallpaper_unusable(reason),
+        },
+        Err(reason) => own_wallpaper_unusable(reason),
+    }
     let Some(base) = BootModuleGrant::find("wallpaper.png", "base-png", 4 << 20) else {
         return wallpaper_unavailable("base_rejected", 0);
     };
@@ -568,39 +590,109 @@ fn wallpaper_grant() -> Option<Grant<'static>> {
     if overlay.is_none() && present("overlay.png") {
         return wallpaper_unavailable("overlay_rejected", 0);
     }
-    let args = alloc::format!("{} {}", base.len(), overlay.as_ref().map_or(0, BootModuleGrant::len));
-    let charge = Arc::new(AtomicU64::new(0));
-    let Ok(pixels) = MemObject::create(Account::Trusted, OUTPUT_PAGES, &charge, 0, OUTPUT_PAGES) else {
-        return wallpaper_unavailable("no_memory", 0);
+    let len = base.len();
+    let picture = Picture { own: None, base: Some(base), overlay, len, pages: OUTPUT_PAGES };
+    match decode_wallpaper(decoder, picture, DEADLINE_MS) {
+        Ok(grant) => Some(grant),
+        Err((reason, value)) => wallpaper_unavailable(reason, value),
+    }
+}
+
+fn own_wallpaper_unusable(reason: &str) {
+    crate::println!("Your own wallpaper cannot be used ({reason}). The system's is shown.");
+}
+
+/// The picture that the user has instead of the system's, if any. `tfs-client` copies it: the decoder
+/// reads files that anybody may have made, and gets no way to the file service.
+fn own_wallpaper() -> Result<Option<Picture<'static>>, &'static str> {
+    use crate::cap::rights;
+    use crate::mm::memobj::MemObject;
+    use core::sync::atomic::AtomicU64;
+    const PAGES: u64 = OWN_WALLPAPER_MAX / PAGE_SIZE;
+    const DEADLINE_MS: u64 = 5000;
+    // Without a file service nothing is changed.
+    let (Ok(client), Ok(service)) = (crate::fs::module(crate::fs::CLIENT), crate::fs::client_grant()) else {
+        return Ok(None);
     };
-    let pixels = Object::Memory(pixels);
-    let output = Grant {
-        name: "pixels", object: pixels.clone(),
+    let copy = MemObject::create(Account::Trusted, PAGES, &Arc::new(AtomicU64::new(0)), 0, PAGES).map_err(|_| "no_memory")?;
+    let to = Grant {
+        name: "copy", object: Object::Memory(copy.clone()),
         rights: rights::READ | rights::WRITE | rights::MAP, under: None, flags: 0,
     };
-    let child = match overlay {
-        Some(overlay) => start_module_with_boot_modules(decoder, &args, &[output], &[base, overlay]),
-        None => start_module_with_boot_modules(decoder, &args, &[output], &[base]),
+    let child = start_module(client, "own-file /system/assets/wallpaper.png", &[service, to]).map_err(|_| "start_failed")?;
+    let len = match child.wait(DEADLINE_MS) {
+        Some(process::ExitStatus::Exited(0)) => return Ok(None),
+        Some(process::ExitStatus::Exited(len)) if len > 1 && u64::from(len) <= OWN_WALLPAPER_MAX => len as usize,
+        None => {
+            child.cancel_startup_helper();
+            return Err("timeout");
+        }
+        Some(_) => return Err("not_read"),
     };
-    let Ok(child) = child else {
-        return wallpaper_unavailable("start_failed", 0);
-    };
-    match child.wait(DEADLINE_MS) {
+    let mut start = [0u8; 24];
+    // SAFETY: the object's first page is its own and larger than `start`. The one program that could
+    // write there has ended, and nobody else has the object yet.
+    unsafe {
+        core::ptr::copy_nonoverlapping(crate::mm::phys_to_virt(copy.frame(0)), start.as_mut_ptr(), start.len());
+    }
+    let pages = picture_pages(&start).ok_or("size")?;
+    Ok(Some(Picture { own: Some(Object::Memory(copy)), base: None, overlay: None, len, pages }))
+}
+
+/// The pages for the pixels of the PNG file that starts with `start`, by the size it says it has; the
+/// decoder holds it to that. `None`: it is no PNG file, or the picture is too large.
+fn picture_pages(start: &[u8; 24]) -> Option<u64> {
+    let (signature, sizes) = start.split_first_chunk::<16>()?;
+    if !signature.starts_with(b"\x89PNG\r\n\x1a\n") || !signature.ends_with(b"IHDR") {
+        return None;
+    }
+    let (width, height) = sizes.split_first_chunk::<4>()?;
+    let width = u64::from(u32::from_be_bytes(*width));
+    let height = u64::from(u32::from_be_bytes(height.try_into().ok()?));
+    let pixels = width.checked_mul(height).filter(|n| (1..=OWN_WALLPAPER_PIXELS).contains(n))?;
+    // Four numbers go before the pixels.
+    Some((16 + pixels * 4).div_ceil(PAGE_SIZE))
+}
+
+fn decode_wallpaper(
+    decoder: &'static Module, picture: Picture, deadline_ms: u64,
+) -> Result<Grant<'static>, (&'static str, u64)> {
+    use crate::cap::rights;
+    use crate::mm::memobj::MemObject;
+    use core::sync::atomic::AtomicU64;
+    let args = alloc::format!("{} {}", picture.len, picture.overlay.as_ref().map_or(0, BootModuleGrant::len));
+    let charge = Arc::new(AtomicU64::new(0));
+    let pixels = MemObject::create(Account::Trusted, picture.pages, &charge, 0, picture.pages).map_err(|_| ("no_memory", 0))?;
+    let pixels = Object::Memory(pixels);
+    let mut grants = Vec::new();
+    let mut files = Vec::new();
+    if grants.try_reserve_exact(2).is_err() || files.try_reserve_exact(2).is_err() {
+        return Err(("no_memory", 0));
+    }
+    grants.push(Grant {
+        name: "pixels", object: pixels.clone(),
+        rights: rights::READ | rights::WRITE | rights::MAP, under: None, flags: 0,
+    });
+    grants.extend(picture.own.map(|object| Grant { name: "base-png", object, rights: rights::READ | rights::MAP, under: None, flags: 0 }));
+    files.extend(picture.base);
+    files.extend(picture.overlay);
+    let child = start_module_with_boot_modules(decoder, &args, &grants, &files).map_err(|_| ("start_failed", 0))?;
+    match child.wait(deadline_ms) {
         Some(process::ExitStatus::Exited(0)) => {
             drop(child);
-            Some(Grant { name: "wallpaper-pixels", object: pixels, rights: rights::READ | rights::MAP, under: None, flags: 0 })
+            Ok(Grant { name: "wallpaper-pixels", object: pixels, rights: rights::READ | rights::MAP, under: None, flags: 0 })
         }
         None => {
             child.cancel_startup_helper();
             crate::println!("Wallpaper decoder timed out");
-            wallpaper_unavailable("timeout", DEADLINE_MS)
+            Err(("timeout", deadline_ms))
         }
         Some(status) => {
             crate::println!("Wallpaper decoder failed: {:?}", status);
-            match status {
-                process::ExitStatus::Exited(code) => wallpaper_unavailable("decoder_exit", u64::from(code)),
-                _ => wallpaper_unavailable("decoder_fault", 0),
-            }
+            Err(match status {
+                process::ExitStatus::Exited(code) => ("decoder_exit", u64::from(code)),
+                _ => ("decoder_fault", 0),
+            })
         }
     }
 }

@@ -48,9 +48,9 @@ menu-power-confirm = Confirm
 trusted-reset-appearance = Reset appearance (T)
 trusted-back = Back to desktop (Esc)
 # Files asks for an unlock (ADR-0064): two lines, the button, and what may go wrong.
-trusted-unlock-ask = Files asks to change system files
-trusted-unlock-password = Your password allows it for 10 minutes. The originals stay.
-trusted-unlock-confirm = This allows it for 10 minutes. The originals stay.
+trusted-unlock-ask = Files asks to open the system and app data
+trusted-unlock-password = Your password allows it for 10 minutes.
+trusted-unlock-confirm = This allows it for 10 minutes.
 trusted-unlock-yes = Allow (Enter)
 trusted-unlock-checking = Checking the password...
 trusted-unlock-caps = Caps Lock is on

@@ -53,7 +53,7 @@ const fn folder(id: &'static str, label: MsgId, icon: Icon, folder: &'static [u8
 
 /// The sidebar. The folders' names on the disk are the same in every language
 /// (ADR-0038). Network waits for the network stack.
-pub const PLACES: [Place; 9] = [
+pub const PLACES: [Place; 10] = [
     folder("home", ids::PLACE_HOME, Icon::Home, b""),
     folder(
         "documents",
@@ -72,6 +72,7 @@ pub const PLACES: [Place; 9] = [
     folder("videos", ids::PLACE_VIDEOS, Icon::Videos, b"Videos"),
     place("trash", ids::PLACE_TRASH, Icon::Trash, Shown::Trash),
     folder("system", ids::PLACE_SYSTEM, Icon::System, SYSTEM),
+    folder("apps", ids::PLACE_APPS, Icon::Apps, APPS),
     place("network", ids::PLACE_NETWORK, Icon::Network, Shown::Network),
 ];
 
@@ -81,6 +82,8 @@ pub const SYSTEM: &[u8] = b"/";
 pub const ASSETS: &[u8] = b"/system/assets";
 /// How often to look whether the user has answered, and how long the system stays unlocked.
 const LOOK: Duration = Duration::from_secs(1);
+/// The apps' private data, below the home. It opens only while the system is unlocked.
+pub const APPS: &[u8] = b"apps";
 /// The home as a path from the root.
 const HOME: &[u8] = b"/user";
 /// The longest name TFS stores, in bytes.
@@ -276,7 +279,17 @@ impl Files {
 
     /// Commands that change something in the folder can be used now.
     pub fn ready(&self) -> bool {
-        self.free() && self.shown == FOLDER && !self.looking()
+        self.free() && self.shown == FOLDER && !self.looking() && !self.closed()
+    }
+
+    /// The apps' private data is shown.
+    pub fn private(&self) -> bool {
+        self.shown == FOLDER && inside(&self.folder, APPS)
+    }
+
+    /// It would be, but the user has not unlocked it.
+    pub fn closed(&self) -> bool {
+        self.private() && !matches!(self.lock, SystemLock::Unlocked(_))
     }
 
     /// The system is shown: no command of the home works in it.
@@ -286,7 +299,7 @@ impl Files {
 
     /// The user can be asked to unlock the system.
     pub fn may_unlock(&self) -> bool {
-        self.free() && self.looking() && self.lock == SystemLock::Locked
+        self.free() && (self.looking() || self.private()) && self.lock == SystemLock::Locked
     }
 
     /// The chosen file of the system, if files of it can be changed now.
@@ -323,7 +336,13 @@ impl Files {
                 if matches!(self.lock, SystemLock::Unlocked(_)) && lock == SystemLock::Locked {
                     self.notice = Some((Text::id(ids::SYSTEM_LOCKED_AGAIN), false));
                 }
+                let was = self.closed();
                 self.lock = lock;
+                // The apps' data opens or closes. A question about it is over.
+                if self.closed() != was {
+                    self.ask = None;
+                    return self.refresh();
+                }
                 Task::None
             }
             Err(error) => {
@@ -338,6 +357,7 @@ impl Files {
         self.lock = SystemLock::Locked;
         match self.home.as_ref().map(Home::lock_system) {
             Some(Err(error)) => self.failed(error),
+            _ if self.private() => self.refresh(),
             _ => Task::None,
         }
     }
@@ -369,13 +389,26 @@ impl Files {
     /// A copy can be taken of the chosen entry. Not from the system yet: a
     /// copy needs one grant that reaches both places.
     pub fn may_copy(&self) -> bool {
-        self.job.is_none() && !self.looking()
+        self.job.is_none() && !self.looking() && !self.closed()
     }
 
     /// The entries of `folder`, or `None` if its grant is not there.
     fn list(&self, folder: &[u8]) -> Option<Result<Vec<HomeEntry>, FileError>> {
         match folder.strip_prefix(SYSTEM) {
             Some(below) => self.system.as_ref().map(|system| system.list(below)),
+            None if inside(folder, APPS) => {
+                let home = self.home.as_ref()?;
+                if !matches!(self.lock, SystemLock::Unlocked(_)) {
+                    return Some(Ok(Vec::new()));
+                }
+                Some(match home.list(folder) {
+                    // The first app that saves something makes it.
+                    Err(FileError::NotFound) if folder == APPS => Ok(Vec::new()),
+                    // The time is over, and the next look says so.
+                    Err(FileError::Denied) => Ok(Vec::new()),
+                    listed => listed,
+                })
+            }
             None => self.home.as_ref().map(|home| home.list(folder)),
         }
     }
@@ -589,6 +622,7 @@ impl Files {
         if let Some(home) = &self.home
             && !folder.is_empty()
             && !in_system(folder)
+            && folder != APPS
             && home.writable()
         {
             match home.make_folder(folder) {
@@ -813,6 +847,11 @@ impl Files {
             }
             // The system chooses the app, and gives it this file as data to read. A program
             // never starts here only because it was clicked (ADR-0045 section 7).
+            EntryKind::File if self.private() => {
+                let text = Text::id(ids::APPS_COPY_FIRST);
+                self.notice = Some((text.with("name", format::name(&entry.name)), false));
+                Task::None
+            }
             EntryKind::File => {
                 self.opening = entry.name.clone();
                 match String::from_utf8(join(&self.folder, &entry.name)) {

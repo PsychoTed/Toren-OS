@@ -18,9 +18,15 @@ mod native {
 
     const INPUT: u64 = 0x2200_0000;
     const OVERLAY: u64 = 0x2300_0000;
-    const OUTPUT: u64 = 0x2400_0000;
+    const OUTPUT: u64 = 0x2800_0000;
     const PAGE: usize = 4096;
-    const OUTPUT_BYTES: usize = 8 << 20;
+    /// The largest file: what the file service takes as the user's own (`MAX_SYSTEM_FILE`).
+    const MAX_FILE: usize = 16 << 20;
+    /// The largest picture: 3840 x 2160, in either direction.
+    const MAX_PIXELS: usize = 3840 * 2160;
+    /// The largest output: the sizes, that picture and an overlay. The launcher makes it as large as
+    /// the picture needs.
+    const MAX_OUTPUT: usize = (16 + MAX_PIXELS * 4 + 256 * 256 * 4usize).next_multiple_of(PAGE);
 
     const STACK_BASE: u64 = 0x2500_1000;
     const STACK_BYTES: u64 = 256 << 10;
@@ -71,17 +77,22 @@ mod native {
             "base-png",
             libtoren::window(INPUT),
             base_len,
-            4 << 20,
+            MAX_FILE,
         )?;
         let handle = start.capability("pixels").ok_or(Error::CapDenied)?;
-        map(handle, libtoren::window(OUTPUT), true, OUTPUT_BYTES)?;
+        // SAFETY: This address has its own private arena, as in `map`.
+        let pages = unsafe { mem_map_object(handle, libtoren::window(OUTPUT), true) }?;
+        let output_bytes = pages as usize * PAGE;
+        if output_bytes > MAX_OUTPUT {
+            return Err(Error::InvalidArgument);
+        }
         // SAFETY: The launcher gives write access exclusively to this process
         // and waits for all its threads to exit before anyone can read it.
         let output = unsafe {
-            core::slice::from_raw_parts_mut(libtoren::window(OUTPUT) as *mut u8, OUTPUT_BYTES)
+            core::slice::from_raw_parts_mut(libtoren::window(OUTPUT) as *mut u8, output_bytes)
         };
         let (header, pixels) = output.split_at_mut(16);
-        let (width, height, length) = super::png::decode(base, pixels, 4 << 20, 4096, 1_600_000)
+        let (width, height, length) = super::png::decode(base, pixels, MAX_FILE, 4096, MAX_PIXELS)
             .ok_or(Error::InvalidArgument)?;
         let (overlay_w, overlay_h) = if overlay_len == 0 {
             (0, 0)
@@ -113,7 +124,8 @@ mod native {
         // SAFETY: Each fixed address has its own private arena. Mappings
         // and all references are kept only until this one-shot process exits.
         let pages = unsafe { mem_map_object(handle, address, writable) }?;
-        if pages != length.div_ceil(PAGE) as u64 {
+        // The user's own picture comes in memory made for the largest one.
+        if pages < length.div_ceil(PAGE) as u64 {
             return Err(Error::InvalidArgument);
         }
         Ok(())

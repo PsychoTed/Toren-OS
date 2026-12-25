@@ -48,9 +48,9 @@ menu-power-confirm = Confirmer
 trusted-reset-appearance = Rétablir le style (T)
 trusted-back = Retour au bureau (Esc)
 # Files asks for an unlock (ADR-0064): two lines, the button, and what may go wrong.
-trusted-unlock-ask = Fichiers veut modifier des fichiers système
-trusted-unlock-password = Le mot de passe l'autorise 10 min. Les originaux restent.
-trusted-unlock-confirm = Autorisé pendant 10 minutes. Les originaux restent.
+trusted-unlock-ask = Fichiers veut ouvrir système et données d'apps
+trusted-unlock-password = Le mot de passe l'autorise 10 min.
+trusted-unlock-confirm = Autorisé pendant 10 minutes.
 trusted-unlock-yes = Autoriser (Entrée)
 trusted-unlock-checking = Vérification du mot de passe...
 trusted-unlock-caps = Verr. Maj est activé

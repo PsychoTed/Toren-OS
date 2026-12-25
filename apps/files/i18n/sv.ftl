@@ -117,3 +117,12 @@ original-back = ”{ $name }” är originalet igen.
 kind-own = Din egen
 kind-own-aside = Din egen, används ej
 error-too-large = Filen är för stor för det här.
+
+# The apps' private data, after the same unlock (ADR-0045 section 10).
+place-apps = Appdata
+apps-closed = Här ligger det som dina appar har sparat
+apps-closed-help = Där kan finnas lösenord och kakor, så det öppnas först efter Ctrl+Alt+Del.
+apps-unlock = Öppna appdata…
+apps-open = Upplåst i { $n } min till. Ändringar här kan få en app att sluta fungera.
+apps-copy-first = Kopiera ”{ $name }” till en egen mapp först, och öppna den där.
+apps-empty = Ingen app har sparat något än.
