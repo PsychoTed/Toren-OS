@@ -188,7 +188,7 @@ the user's file lies the SHA-256 of the original it stands for: if an update bri
 
 **Folders for Linux programs.** `TREE` (op 14, path based) opens a folder as a *tree*: the server makes
 an endpoint for it and replies with a transferable SEND capability and the folder's object number. The
-ops 40-57 on that endpoint (`tfs-server/src/trees.rs`) are what a Linux file system needs: they name
+ops 40-62 on that endpoint (`tfs-server/src/trees.rs`) are what a Linux file system needs: they name
 objects by number, and only those that this client found by name from the root, or made, are accepted.
 Symbolic links are read, never followed. `/`, settings directories, the server's own directories and
 every folder above one of them are refused. The tree ends when the last capability is gone. At most 8
@@ -199,6 +199,12 @@ A client can hold an object, so that it stays when its last name goes: it then m
 Changes through a tree wait in the open transaction for at most a second or 1 MiB, and are committed
 before any other client's change, so that a failure of one cannot discard the other. If waiting changes
 are lost anyway, every tree fails with error 24 for good. The only client is `linux-runtime`.
+
+**Doors to single files.** For a process that may not have the whole folder (ADR-0063, point 4), the client of a tree opens a
+*door* (`TREE_DOOR`, `tfs-server/src/doors.rs`) and says which files it leads to, each to read, to write or both. The capability
+for it takes only the ops that use an open file, and only for those files: it cannot look up, list, create, rename, remove or
+hold anything, or open another door. A door leads to a file only while the client holds it. All doors of a tree share one endpoint, where the badge says
+which door it is, and they close with the tree.
 
 ## Unlocking the disk at boot (`unlock`)
 

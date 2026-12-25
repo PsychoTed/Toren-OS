@@ -44,6 +44,10 @@ pub const LOST: u32 = 6;
 /// which can be less than asked for. Empty, and without a capability, if there is none.
 pub const MAP: u32 = 7;
 pub const MAP_REQUEST: usize = 25;
+/// Only from a confined process, and once: the capability for the files that it may use (ADR-0063, point 4), instead of the one
+/// for the folder. The service keeps it in step with what the process holds. Without a capability if there is
+/// none; the files can then be read and written through the service.
+pub const DOOR: u32 = 8;
 
 /// In a process's notification: there may be something for a thread that waits.
 pub const CHANGED: u64 = 1;

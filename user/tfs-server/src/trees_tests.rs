@@ -5,9 +5,13 @@
 use super::*;
 use crate::files::{Disk, Service as Channel};
 use crate::protocol::{
-    ERR_GRANTS_FULL, ERR_LOST, KIND_FILE, MAP_OR_COPY, SHARED_BYTES, TREE_CREATE, TREE_HOLD,
-    TREE_LOOKUP, TREE_READ, TREE_STAT, TREE_SYNC, TREE_WRITE,
+    ERR_DENIED, ERR_GRANTS_FULL, ERR_LOST, ERR_MALFORMED, KIND_FILE, MAP_OR_COPY, RIGHT_READ,
+    RIGHT_WRITE, SHARED_BYTES, TREE_ADD_NAME, TREE_CLOSE_DOOR, TREE_CREATE, TREE_CREATE_LINK,
+    TREE_DOOR_FILE, TREE_HOLD, TREE_LIST, TREE_LOOKUP, TREE_MAP, TREE_MODIFIED, TREE_PERMISSIONS,
+    TREE_READ, TREE_READ_SHARED, TREE_REMOVE, TREE_RENAME, TREE_SIZE, TREE_STAT, TREE_SYNC,
+    TREE_WRITE,
 };
+use crate::service::doors::{MAX_DOOR_FILES, MAX_DOORS};
 use crate::service::mapped::{PARTS_FOR_COPIES, Pages};
 use alloc::rc::Rc;
 use alloc::vec::Vec;
@@ -1034,4 +1038,202 @@ fn write_linux_test_pool() {
     let (fs, _) = service.fs().unwrap();
     let device = fs.tree().pool().device_mut().unwrap().clone();
     std::fs::write(var("TFS_LINUX_POOL"), device.into_image()).unwrap();
+}
+
+/// A request through a door, as `serve_tree` in main.rs answers it.
+fn through(shared: &Shared, door: u64, op: u32, parts: &[&[u8]]) -> (u32, Vec<u8>) {
+    let checked = shared.borrow().0.check_door(0, door, op, &parts.concat());
+    match checked {
+        Ok(()) => request(shared, 0, op, parts),
+        Err(code) => refused(code),
+    }
+}
+
+/// All tree ops, the ones for doors too, and some that there are not.
+const ALL_OPS: core::ops::Range<u32> = TREE_LOOKUP..TREE_CLOSE_DOOR + 10;
+
+/// A request of the right form for each op, about `node`.
+fn sample(op: u32, node: Node, writable: bool) -> Vec<u8> {
+    let node = node.to_le_bytes();
+    let rest: &[&[u8]] = match op {
+        TREE_LOOKUP | TREE_REMOVE => &[b"secret"],
+        TREE_LIST => &[&[0; 4]],
+        TREE_READ | TREE_READ_SHARED => &[&[0; 8], &[4, 0, 0, 0]],
+        TREE_WRITE => &[&[0; 8], b"evil"],
+        TREE_SIZE | TREE_MODIFIED => &[&[3, 0, 0, 0, 0, 0, 0, 0]],
+        TREE_CREATE => &[&[KIND_FILE, 0, 0], b"new"],
+        TREE_CREATE_LINK => &[&[3], b"new", b"/"],
+        TREE_ADD_NAME => &[&node, b"new"],
+        TREE_RENAME => &[&node, &[6], b"secret", b"new"],
+        TREE_PERMISSIONS => &[&[0, 0]],
+        TREE_MAP if writable => &[&[0; 8], &[1]],
+        TREE_MAP => &[&[0; 8], &[0]],
+        TREE_DOOR_FILE => &[&node, &[RIGHT_READ | RIGHT_WRITE]],
+        _ => &[],
+    };
+    [&node[..], &rest.concat()].concat()
+}
+
+#[test]
+fn a_door_leads_only_to_its_files() {
+    let shared = service();
+    let mut files = open(&shared, 0);
+    let root = files.root();
+    let mut make = |name: &[u8]| {
+        let file = files.create(root, name, Kind::File, 0o600).unwrap();
+        files.write_file(file, 0, b"text").unwrap();
+        files.hold(file);
+        file
+    };
+    let [read_only, write_only, both, unlisted] =
+        [&b"r"[..], b"w", b"rw", b"secret"].map(&mut make);
+    let [door, other] = [(); 2].map(|()| shared.borrow_mut().0.open_door(0).unwrap());
+    assert!(door != 0 && other != door);
+    files.set_door_file(door, read_only, true, false).unwrap();
+    files.set_door_file(door, write_only, false, true).unwrap();
+    files.set_door_file(door, both, true, true).unwrap();
+
+    let (reads, writes) = (
+        [TREE_READ, TREE_READ_SHARED],
+        [TREE_WRITE, TREE_SIZE, TREE_PERMISSIONS, TREE_MODIFIED],
+    );
+    let check = |door, op, node, writable| {
+        let request = sample(op, node, writable);
+        shared.borrow().0.check_door(0, door, op, &request)
+    };
+    for op in ALL_OPS {
+        for writable in [false, true] {
+            for (node, read, write) in [
+                (read_only, true, false),
+                (write_only, false, true),
+                (both, true, true),
+                (unlisted, false, false),
+                (root, false, false),
+                (ROOT_OBJ, false, false),
+                (0, false, false),
+                (u64::MAX, false, false),
+                // Its own number, which it could take for a file.
+                (door, false, false),
+            ] {
+                let allowed = match op {
+                    TREE_STAT => read || write,
+                    TREE_MAP => read && (write || !writable),
+                    op if reads.contains(&op) => read,
+                    op if writes.contains(&op) => write,
+                    _ => false,
+                };
+                let expected = if allowed { Ok(()) } else { Err(ERR_DENIED) };
+                assert_eq!(check(door, op, node, writable), expected, "{op} {node}");
+                // Nothing through another one, or one that there is not.
+                for door in [other, 0, u64::MAX] {
+                    assert_eq!(check(door, op, node, writable), Err(ERR_DENIED));
+                }
+            }
+        }
+        let nothing = shared.borrow().0.check_door(0, door, op, &[0; 7]);
+        assert!(matches!(nothing, Err(ERR_DENIED | ERR_MALFORMED)));
+    }
+
+    // And what is allowed works.
+    let numbers = |file: Node| [file.to_le_bytes(), [0; 8]].concat();
+    let four = 4u32.to_le_bytes();
+    let read = through(&shared, door, TREE_READ, &[&numbers(both), &four]);
+    assert_eq!(read, (TREE_READ, b"text".to_vec()));
+    let written = through(&shared, door, TREE_WRITE, &[&numbers(both), b"next"]);
+    assert_eq!(written.0, TREE_WRITE);
+    assert_eq!(all(&mut files, both), b"next");
+    assert_eq!(all(&mut files, read_only), b"text");
+}
+
+#[test]
+fn a_door_that_changes() {
+    let shared = service();
+    let mut files = open(&shared, 0);
+    let root = files.root();
+    let file = files.create(root, b"f", Kind::File, 0o600).unwrap();
+    let door = shared.borrow_mut().0.open_door(0).unwrap();
+    // Only what the client holds, and only files.
+    let set = files.set_door_file(door, file, true, true);
+    assert_eq!(set, Err(HostError::NotFound));
+    files.hold(file);
+    files.create_link(root, b"l", b"/f").unwrap();
+    let link = files.lookup(root, b"l").unwrap().0;
+    for node in [root, link] {
+        files.hold(node);
+        let set = files.set_door_file(door, node, true, false);
+        assert_eq!(set, Err(HostError::Denied));
+    }
+    let set = files.set_door_file(door + 1, file, true, true);
+    assert_eq!(set, Err(HostError::NotFound));
+    let rights = [&door.to_le_bytes()[..], &file.to_le_bytes(), &[4]];
+    let unknown = request(&shared, 0, TREE_DOOR_FILE, &rights);
+    assert_eq!(unknown, refused(ERR_MALFORMED));
+
+    let may = |op| {
+        let request = sample(op, file, false);
+        shared.borrow().0.check_door(0, door, op, &request).is_ok()
+    };
+    files.set_door_file(door, file, true, true).unwrap();
+    assert!(may(TREE_READ) && may(TREE_WRITE));
+    // The new rights are instead of the old ones.
+    files.set_door_file(door, file, true, false).unwrap();
+    assert!(may(TREE_READ) && !may(TREE_WRITE));
+    files.set_door_file(door, file, false, false).unwrap();
+    assert!(!may(TREE_READ) && !may(TREE_STAT));
+
+    // It is still there without a name, but not when the client lets go.
+    files.set_door_file(door, file, true, false).unwrap();
+    files.remove(root, b"f").unwrap();
+    assert!(may(TREE_READ));
+    files.release(file);
+    assert!(!may(TREE_READ) && !may(TREE_STAT));
+
+    // A closed one stays closed, and its number is not used again.
+    files.close_door(door).unwrap();
+    assert_eq!(files.close_door(door), Err(HostError::NotFound));
+    let next = shared.borrow_mut().0.open_door(0).unwrap();
+    assert!(next > door);
+    // Another tree has its own.
+    let _other = open(&shared, 1);
+    let there = request(&shared, 1, TREE_CLOSE_DOOR, &[&next.to_le_bytes()]);
+    assert_eq!(there, refused(ERR_NOT_FOUND));
+    // They close with the tree.
+    let service = &mut shared.borrow_mut().0;
+    service.close_tree(0);
+    assert!(service.check_door(0, next, TREE_STAT, &[0; 8]).is_err());
+    assert!(service.open_door(0).is_err());
+}
+
+#[test]
+fn too_many_doors() {
+    let shared = service();
+    let mut files = open(&shared, 0);
+    let root = files.root();
+    let made: Vec<Node> = (0..=MAX_DOOR_FILES / MAX_DOORS)
+        .map(|i| {
+            let name = format!("{i}");
+            let file = files.create(root, name.as_bytes(), Kind::File, 0o600);
+            let file = file.unwrap();
+            files.hold(file);
+            file
+        })
+        .collect();
+    let (one_more, most) = made.split_last().unwrap();
+    let open = || shared.borrow_mut().0.open_door(0);
+    let doors: Vec<u64> = (0..MAX_DOORS).map(|_| open().unwrap()).collect();
+    assert_eq!(open(), Err(ERR_GRANTS_FULL));
+    for door in &doors {
+        for file in most {
+            files.set_door_file(*door, *file, true, false).unwrap();
+        }
+    }
+    let full = Err(HostError::NoMemory);
+    assert_eq!(files.set_door_file(doors[0], *one_more, true, false), full);
+    // Those that are there can still change, and closing one makes room.
+    files.set_door_file(doors[0], most[0], true, true).unwrap();
+    files.close_door(doors[1]).unwrap();
+    assert!(open().is_ok());
+    files
+        .set_door_file(doors[0], *one_more, true, false)
+        .unwrap();
 }
