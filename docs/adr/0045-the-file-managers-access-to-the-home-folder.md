@@ -65,6 +65,9 @@ Three ways were considered. John chose the first.
    - It is part of the grant `home`: no other app can have it, and the switch "see the home" turns off both.
    - What section 4 closes stays closed here, and so do saved passwords (ADR-0048), the powerbox's records
      and the trash. The user is not warned for looking, since looking changes nothing.
+     **Changed for the apps' private data** (John, 2026-12-25: "it is the user's system, and the user owns what is
+     in it"): the owner can open it in Files, after the same unlock as for system files (ADR-0064). It can
+     hold passwords and cookies, so whoever only gets hold of Files must not reach it. Not built yet.
    - The home inside it (`/user`) opens as the home, where the user can change things.
    - A file opens in its app as in section 7. Its path then starts with `/`, and the app gets that one
      file to read.
@@ -81,6 +84,7 @@ Three ways were considered. John chose the first.
   lose files, so it shows names as text only and never opens contents itself.
 - Symbolic links are shown and can be moved or removed, never followed: a link cannot lead out of the
   home.
-- "Show app data" (ADR-0038) is not possible under this right. It would need the user's own choice.
+- "Show app data" (ADR-0038) is not possible under this right alone. It needs the user's own choice: the unlock
+  in section 10.
 - Turning off changing takes the running app's grant away, as with every other grant. Files then asks
   again and gets a read-only home.

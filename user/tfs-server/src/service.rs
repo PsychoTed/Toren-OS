@@ -8,7 +8,7 @@ use crate::protocol::{
     ENTRY_HEADER, ERR_EXISTS, ERR_INTERNAL, ERR_INVALID_NAME, ERR_INVALID_RENAME,
     ERR_IS_A_DIRECTORY, ERR_IS_A_LINK, ERR_MALFORMED, ERR_NO_SPACE, ERR_NOT_A_DIRECTORY,
     ERR_NOT_EMPTY, ERR_NOT_ENCRYPTED, ERR_NOT_FOUND, FAILURE, KIND_DIR, KIND_FILE, KIND_LINK, LIST,
-    MAPPED_BYTES, MKDIR, READ, REMOVE, RENAME, WRITE,
+    MAPPED_BYTES, MKDIR, READ, REMOVE, RENAME, SYSTEM_OWN, WRITE,
 };
 use alloc::boxed::Box;
 use alloc::vec;
@@ -575,6 +575,12 @@ impl<D: BlockDevice> Service<D> {
         }
         if let Some(fs) = &mut self.fs {
             fs.set_time(now_ns);
+        }
+        if op == SYSTEM_OWN {
+            return match self.own_size(access, payload, out) {
+                Ok(len) => (op, len),
+                Err(code) => failure(out, code),
+            };
         }
         let result = Request::parse(op, payload)
             .and_then(|request| {

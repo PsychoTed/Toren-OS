@@ -178,6 +178,9 @@ pub const SYSTEM_ASKED: u32 = 72;
 /// for the one that asked, for [`SYSTEM_UNLOCK_SECONDS`], after a snapshot of the changes. Reply: empty.
 /// `ERR_NOT_FOUND` if nobody asks, `ERR_WRONG_SECRET`, `ERR_UNLOCK_COST`, `ERR_TRY_LATER`.
 pub const SYSTEM_UNLOCK: u32 = 73;
+/// Path op on the `tfs` endpoint, for the desktop's start. Path of a file in `/system/assets`. Reply: `u64`, the
+/// size of the user's file that is shown there, or 0: the original is.
+pub const SYSTEM_OWN: u32 = 74;
 
 /// Tree ops, through a capability from `TREE`: files as Linux programs use them. They name objects
 /// by number (`node`), which only works for those that the client found from the folder down, and
@@ -297,7 +300,7 @@ pub const COPY_STEP: u64 = 1024 * 1024;
 pub const CHANGE_USED: u8 = 1;
 pub const CHANGE_SET_ASIDE: u8 = 2;
 /// The largest file `SYSTEM_CHANGE` takes: what the desktop takes as a wallpaper.
-pub const MAX_SYSTEM_FILE: u64 = 4 << 20;
+pub const MAX_SYSTEM_FILE: u64 = 16 << 20;
 
 /// `SYSTEM_ASK` states.
 pub const SYSTEM_LOCKED: u8 = 0;

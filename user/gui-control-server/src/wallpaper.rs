@@ -36,6 +36,9 @@ pub struct Theme<'a> {
     pub overlay: Option<Overlay<'a>>,
 }
 
+/// The largest picture the decoder gives: 3840 x 2160, in either direction.
+pub const MAX_PIXELS: u32 = 3840 * 2160;
+
 /// The startup helper has exited. Validate its fixed header and bound both
 /// images before allowing the composition code to index their pixels.
 pub fn from_decoded(bytes: &[u8], anchor: Anchor, scale: u32) -> Option<Theme<'_>> {
@@ -53,7 +56,7 @@ pub fn from_decoded(bytes: &[u8], anchor: Anchor, scale: u32) -> Option<Theme<'_
             && data.len() >= count as usize * 4)
             .then_some(count as usize * 4)
     };
-    let base_len = image(width, height, 4096, 1_600_000, pixels)?;
+    let base_len = image(width, height, 4096, MAX_PIXELS, pixels)?;
     let (base, tail) = pixels.split_at(base_len);
     let overlay = if (overlay_w, overlay_h) == (0, 0) {
         None

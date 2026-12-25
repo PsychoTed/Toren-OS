@@ -146,7 +146,9 @@ managed compositor get a sender on `tfs-unlock`, the latter for `SYSTEM_ASKED` a
 
 **What comes with Toren (`tfs-server/src/shipped.rs`).** `/system/assets` lists `logo.png` (in the program itself)
 and, in a boot with a desktop, `wallpaper.png` (the boot module, given as `wallpaper` with its length in the argument
-`wallpaper=<bytes>`). They are not on the volume. `LIST`, `READ` and read grants see them; every change is refused.
+`wallpaper=<bytes>`). They are not on the volume. `LIST`, `READ` and read grants see them; every change is refused. `SYSTEM_OWN` (op 74) says
+whether the user has a file of their own in the place of one of them. The kernel asks for the wallpaper before the desktop
+starts, with `tfs-client own-file <path>`: that copies the file into the memory object `copy`, and its exit code is the length.
 
 **Per-object access for the powerbox (ADR-0037).** A fifth endpoint, `tfs-powerbox` (RECEIVE and
 SEND, transferable, since a badged child needs its parent's SEND; its own thread on a 256 KiB stack at `0x300C_4000`), serves the powerbox. Unbadged

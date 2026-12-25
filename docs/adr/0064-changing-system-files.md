@@ -57,7 +57,9 @@ The last row is a real limit, and the dialog says so. These programs run before 
 enforce the unlock. With Secure Boot on, a changed one that is not signed does not start. The user is still in
 charge of them, through a build of their own.
 
-Settings, saved passwords, the powerbox's records and other apps' private data are never opened by this unlock.
+Settings, saved passwords and the powerbox's records are never opened by this unlock. Other apps' private data is to be:
+John decided on 2026-12-25 that the owner can open it in Files, and the same unlock guards it (ADR-0045 section 10). Not
+built yet. The view must then say that it opens this too.
 
 ### 3. The unlock
 
@@ -102,8 +104,10 @@ original is used, until the user has chosen. Otherwise an old copy of a file cou
    The first snapshot makes the volume.
 3. Files in `system-local` and the lookup, with "Restore the original" and the boot menu entry. Built in
    `tfs-server`: change, restore, list and setting aside after an update. The word
-   `original` on the boot line leaves the changes out. The boot menu has the entry. Left: the desktop using the changed files, and ignoring the
-   changes by itself after two failed starts.
+   `original` on the boot line leaves the changes out. The boot menu has the entry. The desktop uses a changed wallpaper from its next start: PNG, at
+   most 16 MiB and as many pixels as 3840 x 2160, without the logo that belongs to the system's. If it cannot be read, the
+   system's is shown. `tfs-client` copies the file for `image-decoder`, which still has no way to the file service. Left:
+   the desktop using a changed logo, and ignoring the changes by itself after two failed starts.
 4. The unlock, for data files. Built in `tfs-server`: the question, the password, the waits, the snapshot and the ten
    minutes. The view behind Ctrl+Alt+Del and the commands in Files are built. Left: the open lock in the
    panel, "Undo all changes since ...", and the names of changed files in the system log.
