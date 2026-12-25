@@ -421,6 +421,7 @@ fn hand_over(p: &Process, child: Result<Arc<Process>, SpawnError>, record: TryAr
 }
 
 /// `process_spawn(spawner, request, request_len)` → process handle.
+#[inline(never)] // its own stack frame: see `syscall::dispatch`
 pub fn sys_spawn(spawner: u64, request: u64, request_len: u64) -> (u64, u64) {
     let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
     match spawn(&p, spawner, request, request_len) {
@@ -524,6 +525,7 @@ fn spawn(p: &Process, spawner: u64, request: u64, request_len: u64) -> Result<u3
 
 /// `process_clone(spawner, request, request_len)` → process handle (ADR-0050).
 #[cfg(target_arch = "x86_64")]
+#[inline(never)] // its own stack frame: see `syscall::dispatch`
 pub fn sys_clone(spawner: u64, request: u64, request_len: u64) -> (u64, u64) {
     let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
     match clone(&p, spawner, request, request_len) {

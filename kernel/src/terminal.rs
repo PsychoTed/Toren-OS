@@ -82,7 +82,8 @@ pub const WRITE_MAX: usize = 4096;
 pub const OUTPUT_MAX: usize = 16 * 1024;
 
 struct Inner {
-    keys: [u32; QUEUE_KEYS],
+    /// `QUEUE_KEYS` long. In a `Vec`, not an array: a `Terminal` is built on the kernel stack before it moves to the heap.
+    keys: Vec<u32>,
     ring: RingIndex<QUEUE_KEYS>,
     notify: Option<(TryArc<Notification>, u64)>,
 }
@@ -141,11 +142,20 @@ impl Drop for ConsoleHost {
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+impl Inner {
+    fn new() -> Option<Inner> {
+        let mut keys = Vec::new();
+        keys.try_reserve_exact(QUEUE_KEYS).ok()?;
+        keys.resize(QUEUE_KEYS, 0);
+        Some(Inner { keys, ring: RingIndex::new(), notify: None })
+    }
+}
+
 impl Terminal {
     pub fn create() -> Option<TryArc<Terminal>> {
         TryArc::new(Terminal {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
-            inner: Mutex::new(Inner { keys: [0; QUEUE_KEYS], ring: RingIndex::new(), notify: None }),
+            inner: Mutex::new(Inner::new()?),
             pty: None,
         })
         .ok()
@@ -158,7 +168,7 @@ impl Terminal {
         buf.resize(OUTPUT_MAX, 0);
         let term = TryArc::new(Terminal {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
-            inner: Mutex::new(Inner { keys: [0; QUEUE_KEYS], ring: RingIndex::new(), notify: None }),
+            inner: Mutex::new(Inner::new()?),
             pty: Some(Pty {
                 out: Mutex::new(Output { buf, ring: RingIndex::new(), notify: None }),
                 leader_id: AtomicU64::new(0),

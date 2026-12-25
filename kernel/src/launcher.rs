@@ -378,6 +378,7 @@ pub fn setting_changed(setting: &str, value: &str) {
 /// `launch(handle, op, in, in_len, out, out_len)`: see the module comment
 /// and docs/ABI.md. The out buffer gets at most `out_len` bytes; the value
 /// depends on the operation.
+#[inline(never)] // its own stack frame: see `syscall::dispatch`
 pub fn sys_call(args: [u64; 6]) -> (u64, u64) {
     let [handle, op, input, in_len, out_ptr, out_len] = args;
     if in_len < 8 || in_len > REQUEST_MAX as u64 || crate::mm::addrspace::user_range_end(input, in_len).is_none() {

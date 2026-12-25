@@ -86,6 +86,9 @@ disks. Those had grown to 68 KiB of it (732 KiB with them, 664 without).
   `make update-file` run it, so no image can be made with `test-cases` on. `make iso-hwtest`
   checks that the hardware test, which has the self-tests on purpose, does not have the cases. `tests/run.sh` also
   requires that the check finds the test code in the test case kernel.
+- **Kernel stack.** A kernel thread has 16 KiB, and what the compiler inlines decides how much a system call needs.
+  `tests/check-kernel-stack.py` adds up the frames of the deepest chain of calls in the shipped kernel, and `make iso`
+  fails above 13.5 KiB. It does not see calls through pointers, so it complements the cases, not replaces them.
 - **Guards.** Each kernel prints `TEST: build selftest=<0|1> tests=<n> cases=<0|1>` first of all (also in cases that
   stop during boot), and `tests/run.sh` fails a case that ran on the wrong kernel. On the self-test kernel
   `n` must equal `tests/selftests.txt` exactly, so a self-test cannot be lost to a wrong `cfg` without that
