@@ -1139,17 +1139,36 @@ def check_apps_button_layout(monitor, scenario):
         print("Off-screen layout: Apps button, transparent clock and dock clamped fully on screen")
 
 
+def floating_menu_rows(top, height):
+    """Where the menu opens for a button at `top`, as launcher::Menu::menu_rect decides: above it, or below it when
+    the installed apps' rows (ADR-0036) have no room there. (whether it is below, its first line, its height)"""
+    rows = 24 * len(program_rows())
+    above, below = top - 4, top + 24 + 4
+    room = height - below
+    if rows + 8 > above and (room >= rows or room > above):
+        return True, below, min(rows, room) // 24 * 24
+    shown = min(rows, above) // 24 * 24
+    return False, above - shown, shown
+
+
 def restart_from_floating_menu(monitor):
     # Open the menu with Super; it must follow the floating button.
     keys = lambda *codes: {"keys": [{"type": "qcode", "data": code} for code in codes], "hold-time": 30}
     qmp(monitor, "send-key", keys("meta_l"))
-    wait_for_frame(monitor, "Apps menu above the floating button",
-                   lambda w, h, pixel: pixel(w // 2 + 4, h // 2 - 12 - 4 - 72 + 1) == APPS_BUTTON
-                   and pixel(w // 2 - 20, h // 2 - 12 - 4) == DESKTOP_BACKGROUND)
+    side = []
+
+    def opened(w, h, pixel):
+        below, top, shown = floating_menu_rows(h // 2 - 12, h)
+        side[:] = ["below" if below else "above"]
+        # The third row from the end, where the groups' pane is empty, and the gap to the button.
+        gap = h // 2 + 13 if below else h // 2 - 12 - 4
+        return (pixel(w // 2 + 4, top + shown - 72 + 1) == APPS_BUTTON
+                and pixel(w // 2 - 20, gap) == DESKTOP_BACKGROUND)
+    wait_for_frame(monitor, "Apps menu beside the floating button", opened)
     qmp(monitor, "send-key", keys("r"))
     time.sleep(0.5)
     qmp(monitor, "send-key", keys("ret"), shutdown="guest-reset")
-    print("Floating Apps button: menu opened above it and restarted the guest")
+    print(f"Floating Apps button: menu opened {side[0]} it and restarted the guest")
 
 
 # Bundled theme colours (user/toren-settings/src/lib.rs), as framebuffer RGB.
