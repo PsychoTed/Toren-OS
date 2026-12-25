@@ -17,6 +17,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt::Display;
 
+pub mod icons;
 #[cfg(test)]
 mod tests;
 

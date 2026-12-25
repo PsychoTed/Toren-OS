@@ -2,14 +2,16 @@
 //! The list of apps, the search in it, and what the package service is asked to do.
 
 use crate::trouble::explain;
-use crate::{ids, page};
+use crate::{ids, page, picture};
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 use core::time::Duration;
 use toren_gui::app::{
-    Align, App, Element, Key, KeyEvent, Length, Modifiers, MsgId, Named, Role, SCROLL_BAR, Task,
-    Text, TextSize, Timer, WindowSpec, button, column, every, label, list, row,
+    Align, App, Element, Image, Key, KeyEvent, Length, Modifiers, MsgId, Named, Role, SCROLL_BAR,
+    Task, Text, TextSize, Timer, WindowSpec, button, column, every, label, list, row,
 };
 use toren_gui_proto::library::{Request, State, Work};
 use toren_shelf::{About, apps, at, find};
@@ -24,6 +26,8 @@ const PAGE: &str = "page";
 /// More than any name has.
 const TYPED_LETTERS: usize = 40;
 const ROW_HEIGHT: u32 = 46;
+/// How many pictures are kept to be drawn again. More than are seen at once.
+const PICTURES: usize = 128;
 
 /// The words that Flathub sorts apps by, and what they are called here. Most apps have several.
 const CATEGORIES: [(&[&str], MsgId); 10] = [
@@ -44,6 +48,7 @@ const CATEGORIES: [(&[&str], MsgId); 10] = [
 pub struct Now {
     pub shelf: u32,
     pub installed: u32,
+    pub icons: u32,
     pub work: Work,
     pub trouble: u32,
     pub done: u64,
@@ -56,6 +61,7 @@ impl From<State<'_>> for Now {
         Now {
             shelf: state.shelf,
             installed: state.installed,
+            icons: state.icons,
             work: state.work,
             trouble: state.trouble,
             done: state.done,
@@ -71,6 +77,10 @@ pub trait System {
     fn now(&mut self) -> Option<Now>;
     /// The answer to `Request::Shelf` or `Request::Installed`.
     fn text(&mut self, request: Request<'_>) -> Option<String>;
+    /// Takes the pictures that the service has now. `false` if there are none to be had.
+    fn take_icons(&mut self) -> bool;
+    /// An app's picture among them, a PNG file.
+    fn icon(&self, id: &str) -> Option<Vec<u8>>;
     /// Whether the service does it.
     fn order(&mut self, request: Request<'_>) -> bool;
     /// The user's, as a tag.
@@ -114,6 +124,8 @@ pub struct Library<S> {
     page: Option<String>,
     /// What the service was last asked to install or remove from here, until the user goes on.
     ordered: Option<String>,
+    /// Those that were drawn lately. `None`: there is none, or it is damaged.
+    pictures: RefCell<BTreeMap<String, Option<Image>>>,
 }
 
 #[derive(Clone, Debug)]
@@ -151,11 +163,29 @@ impl<S: System> Library<S> {
             is_other_list: false,
             page: None,
             ordered: None,
+            pictures: RefCell::default(),
         }
     }
 
     fn work(&self) -> Work {
         self.now.as_ref().map_or(Work::Nothing, |now| now.work)
+    }
+
+    /// Whether the service would do something now. It leaves the pictures for that.
+    fn is_free(&self) -> bool {
+        self.now.is_some() && matches!(self.work(), Work::Nothing | Work::FetchesIcons)
+    }
+
+    /// An app's picture, or its first letter.
+    fn picture<'a>(&self, id: &str, name: &str, size: u32) -> Element<'a, Msg> {
+        let mut pictures = self.pictures.borrow_mut();
+        if pictures.len() >= PICTURES && !pictures.contains_key(id) {
+            pictures.clear();
+        }
+        let image = pictures
+            .entry(id.into())
+            .or_insert_with(|| picture::decode(&self.system.icon(id)?));
+        picture::draw(image.as_ref(), name).length(Length::Fixed(size))
     }
 
     /// Asks the service how it is, and for the texts that are new.
@@ -165,6 +195,13 @@ impl<S: System> Library<S> {
         let Some(now) = self.now.as_mut() else {
             return;
         };
+        if now.icons != old.icons {
+            if self.system.take_icons() {
+                self.pictures.borrow_mut().clear();
+            } else {
+                now.icons = old.icons;
+            }
+        }
         let mut is_new = false;
         for (then, number, request, text) in [
             (old.shelf, &mut now.shelf, Request::Shelf, &mut self.shelf),
@@ -327,6 +364,7 @@ impl<S: System> Library<S> {
                 None => text,
             }
         };
+        let mut can_stop = !matches!(self.work(), Work::Nothing | Work::Removes | Work::CleansUp);
         let (text, role) = match &self.now {
             None if self.is_asked => (Text::id(ids::NO_SERVICE), Role::Warning),
             None => (Text::data(""), Role::Text), // i18n: data (not asked yet)
@@ -337,17 +375,25 @@ impl<S: System> Library<S> {
                 Work::Installs => (app(ids::INSTALLING), Role::Text),
                 Work::Removes => (app(ids::REMOVING), Role::Text),
                 Work::CleansUp => (app(ids::CLEANING_UP), Role::Text),
-                Work::Nothing if now.trouble != 0 => (explain(now.trouble), Role::Warning),
-                Work::Nothing => match &self.ordered {
-                    Some(id) if self.installed(id).is_some() => (app(ids::DONE), Role::Ok),
-                    Some(_) => (app(ids::GONE), Role::Text),
-                    None => (Text::data(""), Role::Text), // i18n: data (nothing to say)
+                Work::FetchesIcons if now.trouble == 0 && self.ordered.is_none() => match now.of {
+                    0 => (Text::id(ids::FETCHING_NEW_ICONS), Role::TextDim),
+                    _ => (app(ids::FETCHING_ICONS), Role::TextDim),
                 },
+                Work::Nothing | Work::FetchesIcons => {
+                    // What happened to the app is more to the user than the pictures.
+                    can_stop = false;
+                    match &self.ordered {
+                        _ if now.trouble != 0 => (explain(now.trouble), Role::Warning),
+                        Some(id) if self.installed(id).is_some() => (app(ids::DONE), Role::Ok),
+                        Some(_) => (app(ids::GONE), Role::Text),
+                        None => (Text::data(""), Role::Text), // i18n: data (nothing to say)
+                    }
+                }
             },
         };
         let text = label(text).align(Align::Start).color(role).status().fill();
         let mut items = vec![text];
-        if !matches!(self.work(), Work::Nothing | Work::Removes | Work::CleansUp) {
+        if can_stop {
             items.push(
                 button(Text::id(ids::STOP))
                     .on_press(Msg::Stop)
@@ -366,7 +412,7 @@ impl<S: System> Library<S> {
                 .fill()
         };
         let mut look = button(Text::id(ids::REFRESH));
-        if self.work() == Work::Nothing {
+        if self.is_free() {
             look = look.on_press(Msg::Look);
         }
         let typed = Text::id(ids::SEARCH).with("text", self.typed.clone());
@@ -449,8 +495,9 @@ impl<S: System> Library<S> {
         } else {
             app.over().map(|_| (ids::IS_OVER, Role::TextDim))
         };
-        // i18n: data (the app's own words)
-        let name = label(Text::data(app.name(language).unwrap_or(app.id)));
+        let name = app.name(language).unwrap_or(app.id);
+        let picture = self.picture(app.id, name, 32);
+        let name = label(Text::data(name)); // i18n: data (the app's own words)
         let about = label(Text::data(app.summary(language).unwrap_or(""))); // i18n: data (the app's own words)
         let texts = column(vec![
             name.align(Align::Start)
@@ -463,7 +510,7 @@ impl<S: System> Library<S> {
                 .truncate()
                 .length(Length::Fixed(16)),
         ]);
-        let mut cells = vec![room(2), texts.fill()];
+        let mut cells = vec![room(2), picture, texts.fill()];
         if let Some((id, role)) = mark {
             let mark = label(Text::id(id)).size(TextSize::Small).color(role);
             cells.push(mark.align(Align::End).truncate().length(Length::Fixed(150)));
@@ -478,9 +525,10 @@ impl<S: System> Library<S> {
         let listed = self.listed(id);
         let id: &str = self.page.as_deref().unwrap_or_default();
         let app = listed.or(installed).unwrap_or(About::nothing(id));
-        // i18n: data (the app's own words)
-        let name = label(Text::data(app.name(language).unwrap_or(app.id)));
-        let is_free = self.now.is_some() && self.work() == Work::Nothing;
+        let name = app.name(language).unwrap_or(app.id);
+        let picture = self.picture(app.id, name, 40);
+        let name = label(Text::data(name)); // i18n: data (the app's own words)
+        let is_free = self.is_free();
         let act = if installed.is_some() {
             let remove = button(Text::id(ids::REMOVE));
             if is_free {
@@ -509,6 +557,7 @@ impl<S: System> Library<S> {
         let rows = rows.row_height(24).name(Text::id(ids::ABOUT));
         let mut items = vec![
             row(vec![
+                picture,
                 name.size(TextSize::Title)
                     .align(Align::Start)
                     .truncate()
@@ -518,7 +567,8 @@ impl<S: System> Library<S> {
                     .on_press(Msg::Back)
                     .length(Length::Fixed(130)),
             ])
-            .spacing(8),
+            .spacing(8)
+            .length(Length::Fixed(40)),
         ];
         if listed.is_some() {
             let (text, role) = page::publisher(&app);
@@ -562,10 +612,11 @@ impl<S: System> App for Library<S> {
                 self.order(Request::Look { now: false });
             }
             Msg::Poll => {
-                let (was, had_apps) = (self.work(), !self.shown().is_empty());
+                let (was_free, had_apps) = (self.is_free(), !self.shown().is_empty());
+                let was = self.work();
                 self.poll();
                 // It went on with an app since the window was last open, and can look now.
-                let is_free = was != Work::Nothing && self.work() == Work::Nothing;
+                let is_free = !was_free && self.is_free();
                 if is_free && self.shelf.is_empty() && was != Work::Looks {
                     self.order(Request::Look { now: false });
                 }

@@ -11,8 +11,10 @@
 //! | 5 `INSTALL` | an app's id | the same |
 //! | 6 `REMOVE` | an app's id | the same |
 //! | 7 `STOP` | | the same; 0 if there is nothing to stop |
+//! | 8 `ICONS` | | as for `SHELF`: the apps' pictures, as `toren_shelf::icons` reads them |
 //!
-//! The service does one thing at a time and goes on with it when the window closes. The window asks for the state now and
+//! The service does one thing at a time and goes on with it when the window closes. The pictures make way for everything else.
+//! The window asks for the state now and
 //! then. There is one window; the kernel lets no other program ask.
 
 use libtoren::wire::{DecodeError, HEADER_SIZE, Packet, header};
@@ -22,7 +24,7 @@ pub const VERSION: u16 = 1;
 /// As long as a file's name can be.
 pub const ID: usize = 255;
 /// What comes before the id in a state.
-const NUMBERS: usize = 4 + 4 + 1 + 4 + 8 + 8;
+const NUMBERS: usize = 4 + 4 + 4 + 1 + 4 + 8 + 8;
 /// The longest message in either direction.
 pub const MAX_ENCODED: usize = HEADER_SIZE + NUMBERS + ID;
 
@@ -33,12 +35,14 @@ const LOOK: u32 = 4;
 const INSTALL: u32 = 5;
 const REMOVE: u32 = 6;
 const STOP: u32 = 7;
+const ICONS: u32 = 8;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Request<'a> {
     State,
     Shelf,
     Installed,
+    Icons,
     Look { now: bool },
     Install(&'a str),
     Remove(&'a str),
@@ -61,10 +65,12 @@ pub enum Work {
     Removes = 5,
     /// Removes what it fetched, after it was stopped or could not go on.
     CleansUp = 6,
+    /// Fetches the apps' pictures. It does other things as if it did nothing.
+    FetchesIcons = 7,
 }
 
 impl Work {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Work::Nothing,
         Work::Looks,
         Work::FetchesRuntime,
@@ -72,6 +78,7 @@ impl Work {
         Work::Installs,
         Work::Removes,
         Work::CleansUp,
+        Work::FetchesIcons,
     ];
 }
 
@@ -81,6 +88,8 @@ pub struct State<'a> {
     pub shelf: u32,
     /// The same for `INSTALLED`.
     pub installed: u32,
+    /// The same for `ICONS`.
+    pub icons: u32,
     pub work: Work,
     /// Why the last thing failed, as `user/packages-exit.rs` has it. 0: it did not.
     pub trouble: u32,
@@ -145,6 +154,7 @@ impl<'a> Request<'a> {
             Request::State => STATE,
             Request::Shelf => SHELF,
             Request::Installed => INSTALLED,
+            Request::Icons => ICONS,
             Request::Look { .. } => LOOK,
             Request::Install(_) => INSTALL,
             Request::Remove(_) => REMOVE,
@@ -171,6 +181,7 @@ impl<'a> Request<'a> {
             STATE => Request::State,
             SHELF => Request::Shelf,
             INSTALLED => Request::Installed,
+            ICONS => Request::Icons,
             STOP => Request::Stop,
             _ => return Err(DecodeError::Operation),
         };
@@ -180,7 +191,7 @@ impl<'a> Request<'a> {
         Ok(request)
     }
 
-    /// The answer to `SHELF` and `INSTALLED`: how long the text in the memory object is, or `None` without one.
+    /// The answer to `SHELF`, `INSTALLED` and `ICONS`: how long what is in the memory object is, or `None` without one.
     pub fn encode_text(self, len: Option<u64>, out: &mut [u8]) -> Result<usize, DecodeError> {
         let len = len.map(u64::to_le_bytes);
         let len = len.as_ref().map_or(&[][..], |len| len);
@@ -218,10 +229,11 @@ impl<'a> State<'a> {
         let mut numbers = [0; NUMBERS];
         numbers[..4].copy_from_slice(&self.shelf.to_le_bytes());
         numbers[4..8].copy_from_slice(&self.installed.to_le_bytes());
-        numbers[8] = self.work as u8;
-        numbers[9..13].copy_from_slice(&self.trouble.to_le_bytes());
-        numbers[13..21].copy_from_slice(&self.done.to_le_bytes());
-        numbers[21..].copy_from_slice(&self.of.to_le_bytes());
+        numbers[8..12].copy_from_slice(&self.icons.to_le_bytes());
+        numbers[12] = self.work as u8;
+        numbers[13..17].copy_from_slice(&self.trouble.to_le_bytes());
+        numbers[17..25].copy_from_slice(&self.done.to_le_bytes());
+        numbers[25..].copy_from_slice(&self.of.to_le_bytes());
         encode(STATE, [&numbers, self.id.as_bytes()], out)
     }
 
@@ -232,6 +244,7 @@ impl<'a> State<'a> {
         }
         let (shelf, rest) = rest.split_first_chunk().ok_or(DecodeError::Length)?;
         let (installed, rest) = rest.split_first_chunk().ok_or(DecodeError::Length)?;
+        let (icons, rest) = rest.split_first_chunk().ok_or(DecodeError::Length)?;
         let ([work], rest) = rest.split_first_chunk().ok_or(DecodeError::Length)?;
         let (trouble, rest) = rest.split_first_chunk().ok_or(DecodeError::Length)?;
         let (done, rest) = rest.split_first_chunk().ok_or(DecodeError::Length)?;
@@ -240,6 +253,7 @@ impl<'a> State<'a> {
         Ok(State {
             shelf: u32::from_le_bytes(*shelf),
             installed: u32::from_le_bytes(*installed),
+            icons: u32::from_le_bytes(*icons),
             work: all
                 .find(|known| *known as u8 == *work)
                 .ok_or(DecodeError::Value)?,
@@ -267,6 +281,7 @@ mod tests {
             Request::State,
             Request::Shelf,
             Request::Installed,
+            Request::Icons,
             Request::Look { now: false },
             Request::Look { now: true },
             Request::Install(APP),
@@ -304,6 +319,7 @@ mod tests {
                 let state = State {
                     shelf: 1,
                     installed: 2,
+                    icons: 6,
                     work,
                     trouble: 3 << 24,
                     done: 4,
@@ -316,7 +332,7 @@ mod tests {
         }
         let len = State::default().encode(&mut bytes).unwrap();
         assert!(State::decode(&bytes[..len - 1]).is_err());
-        bytes[HEADER_SIZE + 8] = 7;
+        bytes[HEADER_SIZE + 12] = 8;
         assert_eq!(State::decode(&bytes[..len]), Err(DecodeError::Value));
     }
 }

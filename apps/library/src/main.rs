@@ -17,6 +17,8 @@ mod exit;
 mod library;
 #[cfg(any(target_os = "none", test))]
 mod page;
+#[cfg(any(target_os = "none", test))]
+mod picture;
 #[cfg(target_os = "none")]
 mod service;
 #[cfg(test)]
@@ -49,7 +51,10 @@ mod target {
     libtoren::entry!(run);
 
     fn run(start: Startup<'_>) -> u32 {
-        let service = crate::service::Service(start.capability("packages").map(Endpoint));
+        let service = crate::service::Service {
+            endpoint: start.capability("packages").map(Endpoint),
+            icons: None,
+        };
         let app = crate::library::Library::new(service);
         toren_app::run(start, "library", app, &crate::TRANSLATIONS)
     }

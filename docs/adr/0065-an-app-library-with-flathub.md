@@ -84,7 +84,8 @@ So one signature covers everything, and it does not matter which server or cache
    endpoint `packages`, which an app can call only with the grant of that name. It does one thing at a time, and goes on when the window closes.
    The window (`apps/library`): apps with a confirmed publisher and the others in a tab each, with a short warning over the others, and the installed ones in a third. None is left out: one that cannot be installed or that nobody
    maintains says so. Search and categories run in the window, so Flathub does not see what somebody looks for. The page of an app says who publishes it, what it asks for and whether Toren gives it that, and how much is
-   fetched, with what it runs on counted only if it is not there. **Missing:** the apps' icons.
+   fetched, with what it runs on counted only if it is not there. All apps' pictures are fetched, for the same
+   reason: the first time in the delta of the catalogue (39 MB in three files instead of 3,400, of which 12 MB are kept), then only those that are new. Whatever the user asks for goes first. The window decodes them.
 8. Updates. Then portals to Toren's own dialogs, and a way for apps to load pictures (see below).
 
 ### What real apps showed

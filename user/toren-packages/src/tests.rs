@@ -5,7 +5,7 @@ use super::*;
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::PathBuf;
-use toren_shelf::Wish;
+use toren_shelf::{Wish, icons};
 
 const HELLO: &str = "org.example.Hello";
 const OTHER: &str = "org.example.Other";
@@ -633,4 +633,81 @@ fn a_changed_catalogue_is_refused() {
             "{path}: {result:?}"
         );
     }
+}
+
+/// The app's picture in what [`Packages::icons`] gives.
+fn picture<'a>(file: &'a [u8], id: &str) -> Option<&'a [u8]> {
+    let end = icons::FRONT + icons::head(file)?;
+    let all = icons::icons(&file[icons::FRONT..end], file.len())?;
+    Some(&file[icons::icon(&all, id)?.place.clone()])
+}
+
+const PNG: &[u8] = b"\x89PNG";
+
+#[test]
+fn pictures_come_from_the_delta_or_alone_and_are_kept() {
+    let mut files = Vec::new();
+    for (few, asks) in [(0, "deltas/"), (1, "objects/")] {
+        let mut disk = Memory::new();
+        // Which pictures there are is in the catalogue.
+        let (none, asked) = with(&mut disk, Files::default(), |p| p.icons(&mut |_, _| ()));
+        assert!(none == Ok(None) && asked.is_empty());
+        with(&mut disk, Files::default(), |p| p.shelf()).0.unwrap();
+        let (icons, asked) = with(&mut disk, Files::default(), |p| {
+            p.fetch_icons(few, &mut |done, of| assert!(done <= of))
+        });
+        let icons = icons.unwrap().unwrap();
+        // The commit, three folders, and then the picture.
+        assert!(asked[4..].iter().all(|path| path.starts_with(asks)));
+        assert!(asked.len() > 4, "{asked:?}");
+        assert!(picture(&icons, HELLO).unwrap().starts_with(PNG));
+        assert_eq!(picture(&icons, OTHER), None);
+
+        let (kept, asked) = with(&mut disk, Files::default(), |p| {
+            assert_eq!(p.icons(&mut |_, _| ()), Ok(None));
+            assert_eq!(p.has_all_icons(), Ok(true));
+            p.kept_icons().unwrap()
+        });
+        assert!(asked.is_empty());
+        assert_eq!(kept.as_ref(), Some(&icons));
+        files.push(icons);
+
+        // One that was not written whole is no file.
+        let names = (&mut disk).list(0).unwrap();
+        let (name, _) = names
+            .iter()
+            .find(|(n, _)| n.starts_with(".icons-"))
+            .unwrap();
+        let file = (&mut disk).lookup(0, name).unwrap().unwrap();
+        (&mut disk).write(file, 20, b"?").unwrap();
+        let (kept, _) = with(&mut disk, Files::default(), |p| p.kept_icons());
+        assert_eq!(kept, Ok(None));
+        let again = with(&mut disk, Files::default(), |p| p.icons(&mut |_, _| ()));
+        assert_eq!(again.0, Ok(Some(files[0].clone())));
+    }
+    assert_eq!(files[0], files[1]);
+}
+
+#[test]
+fn a_picture_that_does_not_come_is_asked_for_again() {
+    let mut disk = Memory::new();
+    with(&mut disk, Files::default(), |p| p.shelf()).0.unwrap();
+    let (_, asked) = with(&mut disk, Files::default(), |p| {
+        let commit = p.catalogue_kept().unwrap().unwrap();
+        p.wanted(&commit).unwrap()
+    });
+    for instead in [None, Some(b"wrong".to_vec())] {
+        let server = Files {
+            ends: instead.is_none().then_some(asked.len()),
+            instead: BTreeMap::from_iter(instead.map(|data| {
+                let picture = "objects/86/ad2859b37ad42ee2ab44e143cbd6f6682abc3e5798288740f747a8cc88617b.filez";
+                (picture.into(), data)
+            })),
+            ..Files::default()
+        };
+        let (icons, _) = with(&mut disk, server, |p| p.icons(&mut |_, _| ()));
+        assert_eq!(icons, Ok(None));
+    }
+    let (icons, _) = with(&mut disk, Files::default(), |p| p.icons(&mut |_, _| ()));
+    assert!(picture(&icons.unwrap().unwrap(), HELLO).is_some());
 }

@@ -11,6 +11,7 @@
 //! | `.new/` | What is being installed or removed. Emptied first by every command that changes something |
 //! | `.list-*`, `.verified-*` | The last lists of apps, by their checksums |
 //! | `.catalogue-*` | What people read about the apps ([`toren_flatpak::Condenser`]) |
+//! | `.icons-*` | The apps' pictures ([`toren_shelf::icons`]) |
 //! | `.shelf` | All of it together, as the window of the app library reads it ([`toren_shelf`]) |
 //! | `.index` | When the newest index was signed. An older one is refused from then on |
 //!
@@ -24,6 +25,7 @@
 extern crate alloc;
 
 mod fetch;
+mod icons;
 mod place;
 mod shelf;
 #[cfg(test)]

@@ -29,18 +29,22 @@ const PAGE: u64 = 4096;
 /// Where a text is written before others can read it.
 const TEXT_AT: u64 = 0x6000_0000;
 
-/// A text for the window, and how long it is.
+/// A text or the pictures for the window, and how long it is.
 type Text = (OwnedHandle, u64);
 
 struct Board {
     shelf: Option<Text>,
     installed: Option<Text>,
+    icons: Option<Text>,
     /// How often they were replaced.
     shelves: u32,
     changes: u32,
+    pictures: u32,
     work: Work,
     /// Whether the second thread has seen what `work` says.
     is_new: bool,
+    /// Whether there can be newer pictures. They are fetched when there is nothing else to do.
+    wants_icons: bool,
     /// Ask the server although the list is fresh.
     now: bool,
     trouble: u32,
@@ -52,10 +56,13 @@ struct Board {
 static BOARD: Lock<Board> = Lock::new(Board {
     shelf: None,
     installed: None,
+    icons: None,
     shelves: 0,
     changes: 0,
+    pictures: 0,
     work: Work::Nothing,
     is_new: false,
+    wants_icons: false,
     now: false,
     trouble: 0,
     done: 0,
@@ -109,7 +116,7 @@ fn answer(requests: Endpoint, wake: Notification) -> SystemError {
         let mut out = [0; MAX_ENCODED];
         let mut text = None;
         let len = match Request::decode(message.bytes()) {
-            Ok(request @ (Request::Shelf | Request::Installed)) => {
+            Ok(request @ (Request::Shelf | Request::Installed | Request::Icons)) => {
                 let shared = BOARD.with(|board| board.share(request));
                 let len = shared.as_ref().map(|(_, len)| *len);
                 text = shared.map(|(text, _)| text);
@@ -149,6 +156,7 @@ impl Board {
         State {
             shelf: self.shelves,
             installed: self.changes,
+            icons: self.pictures,
             work: self.work,
             trouble: self.trouble,
             done: self.done,
@@ -161,6 +169,7 @@ impl Board {
     fn share(&self, request: Request<'_>) -> Option<Text> {
         let text = match request {
             Request::Shelf => self.shelf.as_ref(),
+            Request::Icons => self.icons.as_ref(),
             _ => self.installed.as_ref(),
         };
         let (text, len) = text?;
@@ -173,10 +182,17 @@ impl Board {
     fn order(&mut self, request: Request<'_>) -> bool {
         if request == Request::Stop {
             let can_stop = !matches!(self.work, Work::Nothing | Work::Removes | Work::CleansUp);
+            if self.work == Work::FetchesIcons {
+                self.wants_icons = false;
+            }
+            if can_stop && self.is_new {
+                // It has not begun.
+                (self.is_new, self.work) = (false, Work::Nothing);
+            }
             STOP.store(can_stop, Ordering::Release);
             return can_stop;
         }
-        if self.work != Work::Nothing {
+        if !matches!(self.work, Work::Nothing | Work::FetchesIcons) {
             return false;
         }
         let (work, id) = match request {
@@ -188,7 +204,8 @@ impl Board {
             Request::Remove(id) => (Work::Removes, id),
             _ => return false,
         };
-        STOP.store(false, Ordering::Release);
+        // The second thread ends what it does with the pictures, and clears this when it begins.
+        STOP.store(self.work == Work::FetchesIcons, Ordering::Release);
         (self.work, self.is_new, self.id) = (work, true, id.into());
         (self.trouble, self.done, self.of) = (0, 0, 0);
         true
@@ -207,6 +224,9 @@ pub fn work() -> ! {
     loop {
         let (new, work, now, id) = BOARD.with(|board| {
             let new = core::mem::take(&mut board.is_new);
+            if new {
+                STOP.store(false, Ordering::Release);
+            }
             (new, board.work, board.now, board.id.clone())
         });
         if !new {
@@ -216,14 +236,8 @@ pub fn work() -> ! {
             }
             continue;
         }
-        let trouble = match do_it(work, now, &id) {
-            Ok(()) | Err(Error::Stopped) => 0,
-            Err(error) => code(error),
-        };
-        BOARD.with(|board| {
-            board.trouble = trouble;
-            board.work = Work::Nothing;
-        });
+        let result = do_it(work, now, &id);
+        BOARD.with(|board| board.ends(work, result));
     }
 }
 
@@ -245,6 +259,7 @@ fn do_it(work: Work, now: bool, id: &str) -> Result<()> {
     let keys = Keys::parse(KEY)?;
     let mut packages = packages(&keys)?;
     match work {
+        Work::FetchesIcons => show_icons(&mut packages),
         Work::Looks => {
             // The terminal can have installed something.
             show_installed(&mut packages)?;
@@ -269,6 +284,31 @@ fn do_it(work: Work, now: bool, id: &str) -> Result<()> {
 }
 
 impl Board {
+    /// The second thread has done `work`.
+    fn ends(&mut self, work: Work, result: Result<()>) {
+        match work {
+            // Else they were stopped for something else, and go on after it. Nobody waits for them, so why they did not come
+            // is not said.
+            Work::FetchesIcons => self.wants_icons &= result == Err(Error::Stopped),
+            Work::Looks => self.wants_icons = true,
+            _ => {}
+        }
+        if self.is_new {
+            return;
+        }
+        if work != Work::FetchesIcons {
+            self.trouble = match result {
+                Ok(()) | Err(Error::Stopped) => 0,
+                Err(error) => code(error),
+            };
+        }
+        (self.work, self.is_new) = match self.wants_icons {
+            true => (Work::FetchesIcons, true),
+            false => (Work::Nothing, false),
+        };
+        (self.done, self.of) = (0, 0);
+    }
+
     fn show(&mut self, progress: Progress<'_>) {
         match progress {
             Progress::Begins { name, bytes } => {
@@ -314,8 +354,36 @@ fn look(packages: &mut Service<'_>, now: bool) -> Result<()> {
     show_shelf(&shelf)
 }
 
+/// The pictures as they were last time, and then those that are new.
+fn show_icons(packages: &mut Service<'_>) -> Result<()> {
+    let has_some = BOARD.with(|board| board.icons.is_some());
+    if has_some && packages.has_all_icons()? {
+        return Ok(());
+    }
+    if !has_some && let Some(kept) = packages.kept_icons()? {
+        put_icons(&kept)?;
+    }
+    let new = packages.icons(&mut |done, of| {
+        BOARD.with(|board| {
+            if board.work == Work::FetchesIcons {
+                (board.done, board.of) = (done, of);
+            }
+        });
+    })?;
+    new.map_or(Ok(()), |new| put_icons(&new))
+}
+
+fn put_icons(icons: &[u8]) -> Result<()> {
+    let icons = publish(icons)?;
+    let _old = BOARD.with(|board| {
+        board.pictures = board.pictures.wrapping_add(1).max(1);
+        board.icons.replace(icons)
+    });
+    Ok(())
+}
+
 fn show_shelf(shelf: &str) -> Result<()> {
-    let text = publish(shelf)?;
+    let text = publish(shelf.as_bytes())?;
     // The old one closes after the board is free again.
     let _old = BOARD.with(|board| {
         board.shelves = board.shelves.wrapping_add(1).max(1);
@@ -325,7 +393,7 @@ fn show_shelf(shelf: &str) -> Result<()> {
 }
 
 fn show_installed(packages: &mut Service<'_>) -> Result<()> {
-    let text = publish(&packages.installed_shelf()?)?;
+    let text = publish(packages.installed_shelf()?.as_bytes())?;
     let _old = BOARD.with(|board| {
         board.changes = board.changes.wrapping_add(1).max(1);
         board.installed.replace(text)
@@ -333,8 +401,8 @@ fn show_installed(packages: &mut Service<'_>) -> Result<()> {
     Ok(())
 }
 
-/// Puts a text where the window can read it.
-fn publish(text: &str) -> Result<Text> {
+/// Puts a text or the pictures where the window can read it.
+fn publish(text: &[u8]) -> Result<Text> {
     const NO_MEMORY: Error = Error::Disk(0);
     let len = text.len() as u64;
     let object = mem_create(len.div_ceil(PAGE).max(1)).map_err(|_| NO_MEMORY)?;
