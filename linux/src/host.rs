@@ -80,6 +80,10 @@ pub enum HostError {
     BadName,
     /// The file was sealed against that ([`Files::add_seals`]).
     Sealed,
+    /// The program sees one tree of files, but the two are in different places ([`Files::rename`]).
+    OtherPlace,
+    /// Something begins there that cannot go, such as another place.
+    Busy,
 }
 
 /// The host's name for a file, folder or link. It names the same object as long as the object

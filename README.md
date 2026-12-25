@@ -37,7 +37,7 @@ The reasons are in [docs/DESIGN.md](docs/DESIGN.md).
 |✅|**Secure attention key**|Ctrl+Alt+Del always reaches the real system, never an app|
 |✅|**Random memory layout**|New addresses for the kernel at each boot and for programs at each start|
 |✅|**No memory both writable and executable**|In the kernel and in programs. Linux programs can switch a page from one to the other|
-|🟡|**Sandboxed apps**|The apps on the image run in their own boxes. Other people's apps cannot be installed yet|
+|🟡|**Sandboxed apps**|The apps on the image run in their own boxes. Linux apps from Flathub can be installed and started with the command `apps`, so far tried only in an emulator|
 |🟡|**Window frame drawn by the system**|An app cannot draw or hide it, and system dialogs are marked there. It does not show an app's sandbox yet|
 |🟡|**Linux programs without a Linux kernel**|They run unprivileged (ring 3) and see one folder. Text-mode programs with one process so far|
 |🟡|**Drivers outside the kernel**|USB and disk drivers are ordinary programs, but those that use DMA must still be trusted|
@@ -59,7 +59,7 @@ reading FAT, exFAT, ext4 and NTFS disks; Wi-Fi on a Surface Pro 2, the only comp
 
 **Only tried in QEMU:** getting online through a USB network adapter (CDC-ECM), and writing to NVMe disks.
 
-**Does not work yet:** most Wi-Fi cards and all wired network cards, sound, graphics acceleration, a web browser, a store or installer for apps, and
+**Does not work yet:** most Wi-Fi cards and all wired network cards, sound, graphics acceleration, a web browser, a window to find and install apps, and
 ARM computers (the shell and the desktop run in QEMU, no real machine has been tried: [docs/AARCH64.md](docs/AARCH64.md)). Without a Toren disk, files live in memory and are gone at
 restart. The machines that have been tried are in [docs/HARDWARE.md](docs/HARDWARE.md), and what comes next is in the
 [roadmap](docs/ROADMAP.md).

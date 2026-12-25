@@ -67,6 +67,9 @@ pub const GRANT_OBJECT: u32 = 13;
 /// Refused for a folder with a protected directory in it, so also for `/`.
 /// `ERR_GRANTS_FULL` when the server serves too many trees, and `ERR_BUSY` for `/apps` while another client has it.
 pub const TREE: u32 = 14;
+/// As `TREE`, but the client changes nothing: tree ops that would get `ERR_DENIED`. For programs and what they share
+/// (ADR-0065).
+pub const TREE_TO_READ: u32 = 70;
 /// Ops 15-18: snapshots of the user's own changes to the system (ADR-0064 section 4), never of the
 /// user's files. Only unbadged on `tfs-powerbox`.
 ///

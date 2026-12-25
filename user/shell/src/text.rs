@@ -634,12 +634,12 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
             "anslutningen tog slut för tidigt, så slutet av sidan kan saknas",
         ),
         Msg::HelpApps => (
-            "Linux apps from Flathub: find, install and remove them",
-            "Linux-appar från Flathub: sök, installera och ta bort",
+            "Linux apps from Flathub: find, install, start and remove them",
+            "Linux-appar från Flathub: sök, installera, starta och ta bort",
         ),
         Msg::ArgApps => (
-            "list | find <text> | install <app> | remove <app>",
-            "list | find <text> | install <app> | remove <app>",
+            "list | find <text> | install <app> | run <app> | remove <app>",
+            "list | find <text> | install <app> | run <app> | remove <app>",
         ),
         Msg::AppsMarks => (
             "+ Flathub has confirmed who publishes the app, ? it has not, (!) no longer maintained",

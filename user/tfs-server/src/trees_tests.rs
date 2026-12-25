@@ -55,7 +55,11 @@ fn service() -> Shared {
 }
 
 fn open(shared: &Shared, id: usize) -> Disk<Client> {
-    let root = shared.borrow_mut().0.open_tree(id, b"/linux", 5).unwrap();
+    let root = shared
+        .borrow_mut()
+        .0
+        .open_tree(id, b"/linux", 5, false)
+        .unwrap();
     Disk::new(Client(shared.clone(), id), root)
 }
 
@@ -135,19 +139,19 @@ fn trees_are_refused_where_they_could_show_too_much() {
     let (service, _) = &mut *shared.borrow_mut();
     for path in [&b"/"[..], b"/config", b"/config/powerbox", b"/linux/.."] {
         assert_eq!(
-            service.open_tree(0, path, 5),
+            service.open_tree(0, path, 5, false),
             Err(crate::protocol::ERR_DENIED)
         );
     }
-    assert_eq!(service.open_tree(0, b"/none", 5), Err(ERR_NOT_FOUND));
+    assert_eq!(service.open_tree(0, b"/none", 5, false), Err(ERR_NOT_FOUND));
     assert_eq!(
-        service.open_tree(0, b"/readme.txt", 5),
+        service.open_tree(0, b"/readme.txt", 5, false),
         Err(ERR_NOT_A_DIRECTORY)
     );
     for id in 0..trees::MAX_TREES {
-        service.open_tree(id, b"/linux", 5).unwrap();
+        service.open_tree(id, b"/linux", 5, false).unwrap();
     }
-    let more = service.open_tree(trees::MAX_TREES, b"/linux", 5);
+    let more = service.open_tree(trees::MAX_TREES, b"/linux", 5, false);
     assert_eq!(more, Err(ERR_GRANTS_FULL));
 }
 
@@ -159,12 +163,12 @@ fn one_at_a_time_installs() {
         |fs: &mut tfs::fs::Fs<MemDevice>, vol, dir, name: &[u8]| fs.mkdir(vol, dir, name).map(drop);
     service.mutate(b"/apps", make).unwrap();
     service.mutate(b"/apps/linux", make).unwrap();
-    service.open_tree(0, b"/apps", 5).unwrap();
-    assert_eq!(service.open_tree(1, b"/apps/", 5), Err(ERR_BUSY));
+    service.open_tree(0, b"/apps", 5, false).unwrap();
+    assert_eq!(service.open_tree(1, b"/apps/", 5, false), Err(ERR_BUSY));
     // Who only runs a program has a folder further down.
-    service.open_tree(1, b"/apps/linux", 5).unwrap();
+    service.open_tree(1, b"/apps/linux", 5, false).unwrap();
     service.close_tree(0);
-    service.open_tree(0, b"/apps", 5).unwrap();
+    service.open_tree(0, b"/apps", 5, false).unwrap();
 }
 
 /// What was removed stays for those who hold it, whoever removed it, and leaves nothing behind.
@@ -653,7 +657,10 @@ fn a_file_read_in_order_is_read_once() {
             fs.mkdir(vol, dir, name).map(drop)
         })
         .unwrap();
-    let root = service.open_tree(0, b"/linux", 5).unwrap().to_le_bytes();
+    let root = service
+        .open_tree(0, b"/linux", 5, false)
+        .unwrap()
+        .to_le_bytes();
     let mut out = [0; MAX_REPLY];
     let mut ask = |op, parts: &[&[u8]]| {
         let (answer, len) = service.handle_tree(0, op, &parts.concat(), &mut out, 5);
@@ -715,7 +722,11 @@ impl Channel for Sharing {
 fn large_reads_use_shared_memory_when_it_works() {
     const SIZE: usize = 300_001;
     let shared = service();
-    let root = shared.borrow_mut().0.open_tree(0, b"/linux", 5).unwrap();
+    let root = shared
+        .borrow_mut()
+        .0
+        .open_tree(0, b"/linux", 5, false)
+        .unwrap();
     let reads = Rc::new(RefCell::new(Vec::new()));
     let client = Sharing(Client(shared.clone(), 0), 0, reads.clone());
     let mut files = Disk::new(client, root);
@@ -744,7 +755,7 @@ fn large_reads_use_shared_memory_when_it_works() {
     assert!(reads.borrow().is_empty());
 
     // The copy of a process goes on with another capability for the same folder.
-    files.set_service(Sharing(Client(shared, 0), 2, reads.clone()));
+    files.set_services([Sharing(Client(shared, 0), 2, reads.clone())]);
     assert_eq!(files.read_file(file, 7, &mut buf[..20_000]), Ok(20_000));
     assert!(buf[..20_000] == data[7..20_007]);
     assert_eq!(*reads.borrow(), [(7, 20_000)]);
@@ -936,7 +947,7 @@ fn sockets_have_names() {
     files.create(root, b"x", Kind::Socket, 0o700).unwrap();
     let mut service = after_crash(&shared);
     assert_eq!(service.trees.sockets(), [u]);
-    service.open_tree(0, b"/linux", 5).unwrap();
+    service.open_tree(0, b"/linux", 5, false).unwrap();
     let mut again = Disk::new(Client(Rc::new(RefCell::new((service, 9))), 0), root);
     assert_eq!(again.lookup(root, b"u").map(|found| found.0), Ok(u));
     assert_eq!(again.lookup(root, b"v").map(|found| found.0), Ok(v));
@@ -1088,6 +1099,178 @@ fn sample(op: u32, node: Node, writable: bool) -> Vec<u8> {
         _ => &[],
     };
     [&node[..], &rest.concat()].concat()
+}
+
+/// What a program may only read stays as it is, also through a door or shared memory.
+#[test]
+fn a_tree_to_read_changes_nothing() {
+    let shared = service();
+    let mut files = open(&shared, 0);
+    let root = files.root();
+    let file = files.create(root, b"secret", Kind::File, 0o600).unwrap();
+    files.write_file(file, 0, b"text").unwrap();
+    let opened = shared.borrow_mut().0.open_tree(1, b"/linux", 5, true);
+    assert_eq!(opened, Ok(root));
+    let door = shared.borrow_mut().0.open_door(1).unwrap();
+    let mut reader = Disk::new(Client(shared.clone(), 1), root);
+    assert_eq!(reader.lookup(root, b"secret").unwrap().0, file);
+    reader.hold(file);
+
+    let all = |shared: &Shared| {
+        let list = request(shared, 0, TREE_LIST, &[&root.to_le_bytes(), &[0; 4]]);
+        let stat = |node: Node| request(shared, 0, TREE_STAT, &[&node.to_le_bytes()]);
+        (list, stat(root), stat(file))
+    };
+    let before = all(&shared);
+    let changes = [
+        TREE_WRITE,
+        TREE_SIZE,
+        TREE_CREATE,
+        TREE_CREATE_LINK,
+        TREE_ADD_NAME,
+        TREE_REMOVE,
+        TREE_RENAME,
+        TREE_PERMISSIONS,
+        TREE_MODIFIED,
+    ];
+    for op in changes {
+        for node in [root, file] {
+            let answer = request(&shared, 1, op, &[&sample(op, node, true)]);
+            assert_eq!(answer, refused(ERR_DENIED), "{op}");
+        }
+    }
+    for rights in [RIGHT_WRITE, RIGHT_READ | RIGHT_WRITE] {
+        let asked: [&[u8]; 3] = [&door.to_le_bytes(), &file.to_le_bytes(), &[rights]];
+        let answer = request(&shared, 1, TREE_DOOR_FILE, &asked);
+        assert_eq!(answer, refused(ERR_DENIED));
+    }
+    let map = sample(TREE_MAP, file, true);
+    let mapped = shared.borrow_mut().0.map_part(1, &map, || None).map(drop);
+    assert_eq!(mapped, Err(ERR_DENIED));
+    let mut text = [0; 4];
+    assert_eq!(reader.read_file(file, 0, &mut text), Ok(4));
+    assert_eq!((&text, all(&shared)), (b"text", before));
+}
+
+/// An installed app has its runtime, its own files and its data in one tree of files.
+#[test]
+fn several_places_in_one_root() {
+    let shared = service();
+    let root = open(&shared, 0).root();
+    let mut ids = 1..;
+    let mut place = |path: &[u8], to_read| {
+        let (service, _) = &mut *shared.borrow_mut();
+        let make = |fs: &mut tfs::fs::Fs<MemDevice>, vol, dir, name: &[u8]| {
+            fs.mkdir(vol, dir, name).map(drop)
+        };
+        service.mutate(path, make).unwrap();
+        let id = ids.next().unwrap();
+        let root = service.open_tree(id, path, 5, to_read).unwrap();
+        (Client(shared.clone(), id), root)
+    };
+    let (writer, runtime) = place(b"/runtime", false);
+    let mut writer = Disk::new(writer, runtime);
+    let lib = writer.create(runtime, b"lib", Kind::Folder, 0o755).unwrap();
+    let large = vec![7; 100_000];
+    let library = writer.create(lib, b"libc", Kind::File, 0o755).unwrap();
+    writer.write_file(library, 0, &large).unwrap();
+    writer.create_link(runtime, b"link", b"lib").unwrap();
+
+    let mut files = Disk::new(Client(shared.clone(), 0), root);
+    // What the program had there before is behind the place.
+    files.create(root, b"usr", Kind::File, 0o644).unwrap();
+    assert!(files.has_one_place());
+    let reader = shared.borrow_mut().0.open_tree(9, b"/runtime", 5, true);
+    assert_eq!(reader, Ok(runtime));
+    files.add_place(b"usr", Client(shared.clone(), 9), runtime, true);
+    let (client, data) = place(b"/data", false);
+    files.add_place(b"home", client, data, false);
+    assert!(!files.has_one_place());
+
+    // Every node has a number of its own, and the same one from everywhere.
+    let own = files.create(root, b"own", Kind::File, 0o644).unwrap();
+    let (usr, about) = files.lookup(root, b"usr").unwrap();
+    assert_eq!((about.kind, about.permissions), (Kind::Folder, 0o555));
+    let (home, about) = files.lookup(root, b"home").unwrap();
+    assert_eq!((about.kind, about.permissions), (Kind::Folder, 0o755));
+    let list = files.list(root).unwrap();
+    let mut list: Vec<_> = list.iter().map(|e| (&e.name[..], e.node)).collect();
+    list.sort_unstable();
+    assert_eq!(list, [(&b"home"[..], home), (b"own", own), (b"usr", usr)]);
+    let (lib, _) = files.lookup(usr, b"lib").unwrap();
+    let (link, _) = files.lookup(usr, b"link").unwrap();
+    assert_eq!(files.read_link(link).unwrap(), b"lib");
+    let (library, about) = files.lookup(lib, b"libc").unwrap();
+    assert_eq!((about.permissions, about.size), (0o555, 100_000));
+    assert_eq!(files.metadata(library), Ok(about));
+    assert_eq!(files.list(lib).unwrap()[0].node, library);
+    assert!([usr, home, lib, library].iter().all(|n| n >> 62 == 0));
+    // A name that is a place only in the root.
+    assert_eq!(files.lookup(home, b"usr"), Err(HostError::NotFound));
+    files.create(home, b"usr", Kind::Folder, 0o755).unwrap();
+
+    // Large and small, and held while its name goes.
+    files.hold(library);
+    writer.remove(split_off(lib), b"libc").unwrap();
+    assert_eq!(all(&mut files, library), large);
+    let mut few = [0; 9];
+    assert_eq!(files.read_file(library, 99_995, &mut few), Ok(5));
+    files.release(library);
+    assert_eq!(files.metadata(library), Err(HostError::NotFound));
+
+    // The runtime stays as it is.
+    let refused = Err(HostError::ReadOnly);
+    assert_eq!(files.create(lib, b"x", Kind::File, 0o644), refused);
+    assert_eq!(files.create_link(usr, b"x", b"y"), Err(HostError::ReadOnly));
+    assert_eq!(files.write_file(link, 0, b"x"), Err(HostError::ReadOnly));
+    assert_eq!(files.append(link, b"x"), Err(HostError::ReadOnly));
+    let changes = [
+        files.set_size(link, 0),
+        files.set_permissions(lib, 0o700),
+        files.set_modified(lib, 1),
+        files.remove(usr, b"link"),
+        files.rename(usr, b"link", lib, b"link"),
+        files.add_name(link, lib, b"link"),
+    ];
+    assert_eq!(changes, [Err(HostError::ReadOnly); 6]);
+    // Nothing goes from one place to another, and the places stay.
+    let between = [
+        files.rename(root, b"own", home, b"own"),
+        files.rename(home, b"usr", root, b"other"),
+        files.add_name(own, home, b"own"),
+    ];
+    assert_eq!(between, [Err(HostError::OtherPlace); 3]);
+    let places = [
+        files.remove(root, b"home"),
+        files.rename(root, b"usr", root, b"other"),
+        files.rename(root, b"own", root, b"home"),
+    ];
+    assert_eq!(places, [Err(HostError::Busy); 3]);
+    let made = [
+        files.create(root, b"home", Kind::File, 0o644).map(drop),
+        files.create_link(root, b"usr", b"x"),
+        files.add_name(own, root, b"usr"),
+    ];
+    assert_eq!(made, [Err(HostError::Exists); 3]);
+
+    // Everything works in the writable place.
+    let file = files.create(home, b"a", Kind::File, 0o644).unwrap();
+    assert_eq!(files.write_file(file, 0, b"text"), Ok(4));
+    files.rename(home, b"a", home, b"b").unwrap();
+    files.add_name(file, home, b"c").unwrap();
+    assert_eq!(files.lookup(home, b"c").unwrap().0, file);
+    files.sync().unwrap();
+    assert!(files.space().0 > 0);
+    // Numbers that belong to no place.
+    for node in [3 << 56 | 1, 1 << 62, u64::MAX] {
+        assert_eq!(files.metadata(node), Err(HostError::NotFound));
+        assert_eq!(files.set_size(node, 0), Err(HostError::NotFound));
+    }
+}
+
+/// The file service's own number.
+fn split_off(node: Node) -> Node {
+    node & ((1 << 56) - 1)
 }
 
 #[test]

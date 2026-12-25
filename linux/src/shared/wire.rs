@@ -245,7 +245,7 @@ structures! {
 variants! {
     HostError {
         0 Fault 1 NoMemory 2 Denied 3 NotSupported 4 Io 5 NotFound 6 Exists 7 NotFolder 8 IsFolder
-        9 NotEmpty 10 NoSpace 11 ReadOnly 12 TooLarge 13 Broken 14 BadName 15 Sealed
+        9 NotEmpty 10 NoSpace 11 ReadOnly 12 TooLarge 13 Broken 14 BadName 15 Sealed 16 OtherPlace 17 Busy
     }
     Kind { 0 File 1 Folder 2 Link 3 Socket }
     LockOwner { 0 Program 1 Open(0: open) 2 Whole(0: open) }

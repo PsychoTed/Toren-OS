@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 # Makes the small repository that the tests read (tests/repository, tests/key.gpg), with the tools that Flathub uses too:
 #   sudo apt install flatpak ostree gnupg
+#   rustup target add x86_64-unknown-none
 #   tests/make-repository.sh
 # The secret key is thrown away afterwards. tests/expected.txt is what the tools themselves read from the repository.
 set -euo pipefail
@@ -18,12 +19,13 @@ make_key --quick-add-key "$key" rsa3072 sign never
 sign=(--gpg-sign="$key" --gpg-homedir="$work/keys")
 
 runtime=$work/runtime
-mkdir -p "$runtime/files/bin" "$runtime/files/lib/empty"
+mkdir -p "$runtime/files/bin" "$runtime/files/etc" "$runtime/files/lib/empty"
 printf '[Runtime]\nname=org.example.Platform\nruntime=org.example.Platform/x86_64/1\nsdk=org.example.Platform/x86_64/1\n' > "$runtime/metadata"
 # Too large for a delta, and small when it is packed.
 { yes 'a line of a large library' || true; } | head -c 3000000 > "$runtime/files/lib/large.so"
 printf '#!/bin/busybox sh\n' > "$runtime/files/bin/sh"
 chmod 755 "$runtime/files/bin/sh"
+printf 'Platform 1\n' > "$runtime/files/etc/platform"
 ln -s ../bin/sh "$runtime/files/lib/shell"
 # Its header needs wider offsets.
 ln -s "$(printf 'long/%.0s' {1..60})end" "$runtime/files/lib/far"
@@ -31,8 +33,7 @@ ln -s "$(printf 'long/%.0s' {1..60})end" "$runtime/files/lib/far"
 app=$work/app
 mkdir -p "$app/files/bin" "$app/files/share" "$app/export"
 printf '[Application]\nname=org.example.Hello\nruntime=org.example.Platform/x86_64/1\nsdk=org.example.Platform/x86_64/1\ncommand=hello\n\n[Context]\nshared=network;ipc;\nsockets=wayland;pulseaudio;\nfilesystems=home;\n' > "$app/metadata"
-printf '#!/bin/sh\necho hello\n' > "$app/files/bin/hello"
-chmod 755 "$app/files/bin/hello"
+rustc --edition 2024 --target x86_64-unknown-none -C opt-level=s -C strip=symbols -C panic=abort -o "$app/files/bin/hello" app/hello.rs
 printf 'Hello, world\n' > "$app/files/share/text"
 cp "$app/files/share/text" "$app/files/share/same text"
 

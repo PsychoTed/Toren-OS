@@ -6,7 +6,7 @@
 //! capability. The service for the programs only knows what is open, held and locked.
 
 use super::NOT_STARTED;
-use super::host::FileService;
+use super::host::{FileService, Folders};
 use crate::files::Disk;
 use crate::text::label;
 use alloc::vec::Vec;
@@ -236,16 +236,23 @@ impl Shared {
     }
 
     /// In a copy of the process, with what it got.
-    pub fn became(&mut self, service: Handle, wake: Handle, pid: u32, files: Handle) {
+    pub fn became(&mut self, service: Handle, wake: Handle, pid: u32, files: Folders) {
         let link = Link {
             service: Endpoint(service),
             first: false,
         };
         self.member = Member::new(link, pid);
         self.wake = Notification(wake);
-        self.disk.set_service(FileService(Endpoint(files)));
+        let services = files.into_iter().flatten();
+        self.disk
+            .set_services(services.map(|files| FileService(Endpoint(files))));
         self.alone = false;
         self.signals = true;
+    }
+
+    /// Where the files are.
+    pub fn files(&self) -> &Disk<FileService> {
+        &self.disk
     }
 
     pub fn wake(&self) -> Notification {

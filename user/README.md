@@ -193,8 +193,9 @@ an endpoint for it and replies with a transferable SEND capability and the folde
 ops 40-62 on that endpoint (`tfs-server/src/trees.rs`) are what a Linux file system needs: they name
 objects by number, and only those that this client found by name from the root, or made, are accepted.
 Symbolic links are read, never followed. `/`, settings directories, the server's own directories and
-every folder above one of them are refused. The tree ends when the last capability is gone. At most 8
-at a time, served by a thread of their own.
+every folder above one of them are refused. The tree ends when the last capability is gone. At most 24
+at a time, served by a thread of their own. `TREE_TO_READ` (op 70) does the same for a client that may change
+nothing: an installed app has its own files and its runtime that way (docs/COMPATIBILITY.md).
 
 A client can hold an object, so that it stays when its last name goes: it then moves to
 `/config/unlinked`, which no client can reach, and is removed when nobody holds it or at the next mount.

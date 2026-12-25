@@ -30,6 +30,7 @@ use libtoren::{
     random_fill, rights, window,
 };
 use linux_image::input::{Input, KEYS, Mode, Writer};
+use linux_image::places::{self, GRANTS};
 use linux_image::starter::{STARTER, can_start};
 use linux_image::{Bundle, BundleError, PAGE, bundle};
 use toren_gui_proto::windows::{MAX_ENCODED, Request};
@@ -117,14 +118,36 @@ impl Mapping {
     }
 }
 
+/// A folder of the program's files.
+pub(super) struct Folder {
+    /// Where the program sees it, in the first folder, which is `/` and has no name.
+    pub name: &'static str,
+    pub handle: OwnedHandle,
+    pub root: u64,
+    pub to_read: bool,
+}
+
+/// What to start.
+pub(super) struct Program<'a> {
+    /// The program's own name for its file.
+    pub name: &'a str,
+    pub args: &'a str,
+    /// The first process's file, and how long it is.
+    pub file: (OwnedHandle, u64),
+    /// At most [`places::MOST`].
+    pub folders: &'a [Folder],
+    /// What the program may do in the network (`np::rights`). `None`: nothing.
+    pub reach: Option<u64>,
+}
+
 /// Both end when this is dropped.
-struct Programs {
+pub(super) struct Programs {
     first: OwnedHandle,
     _service: OwnedHandle,
 }
 
 /// The page that the program reads what the user types from.
-struct Keyboard {
+pub(super) struct Keyboard {
     object: OwnedHandle,
     map: Mapping,
     /// Wakes the programs' service.
@@ -135,7 +158,7 @@ struct Keyboard {
 }
 
 impl Keyboard {
-    fn new() -> Result<Keyboard, Error> {
+    pub(super) fn new() -> Result<Keyboard, Error> {
         let object = mem_create(1)?;
         Ok(Keyboard {
             map: Mapping::object(object.handle(), INPUT_AT, true)?,
@@ -189,7 +212,7 @@ impl Keyboard {
 }
 
 /// Ask the file service. Returns what it answers with, if that is not an error.
-fn ask<'a>(
+pub(super) fn ask<'a>(
     tfs: Handle,
     buf: &'a mut [u8; MAX_MESSAGE],
     op: u32,
@@ -229,17 +252,35 @@ pub(super) fn check_folder(tfs: Handle, path: &str) -> Result<(), &'static str> 
     }
 }
 
-/// The folder at `path`, made if it is not there, and its object number. Its own function, as
-/// [`read_file`].
+/// Make the folder at `path` if it is not there. Its own function, as [`read_file`].
 #[inline(never)]
-pub(super) fn open_folder(tfs: Handle, path: &str) -> Result<(OwnedHandle, u64), Failed> {
+pub(super) fn make_folder(tfs: Handle, path: &str) -> Result<(), Failed> {
     let mut buf = [0; MAX_MESSAGE];
-    let path = [path.as_bytes(), &[]];
-    match ask(tfs, &mut buf, protocol::MKDIR, path) {
-        Ok(_) | Err(Failed::File(protocol::ERR_EXISTS)) => {}
-        Err(e) => return Err(e),
+    match ask(tfs, &mut buf, protocol::MKDIR, [path.as_bytes(), &[]]) {
+        Ok(_) | Err(Failed::File(protocol::ERR_EXISTS)) => Ok(()),
+        Err(e) => Err(e),
     }
-    let (reply, folder) = ask(tfs, &mut buf, protocol::TREE, path)?;
+}
+
+/// The folder at `path`, made if it is not there, and its object number.
+pub(super) fn open_folder(tfs: Handle, path: &str) -> Result<(OwnedHandle, u64), Failed> {
+    make_folder(tfs, path)?;
+    open_tree(tfs, path, false)
+}
+
+/// The folder at `path`, for whoever gets it to change, or only to read. Its own function, as [`read_file`].
+#[inline(never)]
+pub(super) fn open_tree(
+    tfs: Handle,
+    path: &str,
+    to_read: bool,
+) -> Result<(OwnedHandle, u64), Failed> {
+    let mut buf = [0; MAX_MESSAGE];
+    let op = match to_read {
+        true => protocol::TREE_TO_READ,
+        false => protocol::TREE,
+    };
+    let (reply, folder) = ask(tfs, &mut buf, op, [path.as_bytes(), &[]])?;
     let node = reply.first_chunk().ok_or(Error::InvalidArgument)?;
     let folder = folder.ok_or(Error::InvalidArgument)?;
     Ok((folder, u64::from_le_bytes(*node)))
@@ -285,7 +326,7 @@ fn read_file(tfs: Handle, path: &str) -> Result<(OwnedHandle, u64), Failed> {
 /// The first program for a file that Linux programs can see: it starts that file. What is not there or is no program is
 /// found here, so that the user hears which it is. Its own function, as [`read_file`].
 #[inline(never)]
-fn starter(tfs: Handle, path: &str) -> Result<(OwnedHandle, u64), Failed> {
+pub(super) fn starter(tfs: Handle, path: &str) -> Result<(OwnedHandle, u64), Failed> {
     let mut buf = [0; MAX_MESSAGE];
     match ask(tfs, &mut buf, protocol::READ, [&[0; 8], path.as_bytes()]) {
         Ok((reply, _)) => {
@@ -338,6 +379,34 @@ impl Write for Arguments {
         room.copy_from_slice(s.as_bytes());
         self.len = end;
         Ok(())
+    }
+}
+
+/// What a process gets. Every list here is shorter than this.
+struct Grants<'a> {
+    list: [SpawnGrant<'a>; 16],
+    len: usize,
+}
+
+impl<'a> Grants<'a> {
+    fn new<const N: usize>(first: [SpawnGrant<'a>; N]) -> Grants<'a> {
+        let mut grants = Grants {
+            list: [first[0]; 16],
+            len: 0,
+        };
+        grants.add(first);
+        grants
+    }
+
+    fn add(&mut self, more: impl IntoIterator<Item = SpawnGrant<'a>>) {
+        for grant in more {
+            self.list[self.len] = grant;
+            self.len += 1;
+        }
+    }
+
+    fn as_slice(&self) -> &[SpawnGrant<'a>] {
+        &self.list[..self.len]
     }
 }
 
@@ -425,29 +494,27 @@ impl Shell {
             .and_then(|k| Ok((self.start_linux(launcher, name, rest, reach, &k)?, k)));
         match started {
             Ok((programs, keyboard)) => self.wait_linux(programs, keyboard),
-            Err(e) => {
-                let text = self.t(Msg::LinuxFailed);
-                let _ = match e {
-                    Failed::Toren(e) => writeln!(self.out, "{RED}{text}: {e:?}{NORMAL}"),
-                    Failed::Program(e) => {
-                        let e = match e {
-                            BundleError::Invalid => "not a program for Linux on x86-64",
-                            BundleError::Address => "it needs addresses that are not free",
-                            BundleError::Segments => "it has too many parts",
-                        };
-                        writeln!(self.out, "{RED}{text}: {e}{NORMAL}")
-                    }
-                    Failed::File(code) => {
-                        let e = protocol::error_text(code);
-                        writeln!(self.out, "{RED}{text}: {e}{NORMAL}")
-                    }
-                };
-            }
+            Err(e) => self.linux_failed(e),
         }
     }
 
+    pub(super) fn linux_failed(&mut self, why: Failed) {
+        let text = self.t(Msg::LinuxFailed);
+        let why = match why {
+            Failed::Toren(e) => {
+                out!(self, "{RED}{text}: {e:?}{NORMAL}\n");
+                return;
+            }
+            Failed::Program(BundleError::Invalid) => "not a program for Linux on x86-64",
+            Failed::Program(BundleError::Address) => "it needs addresses that are not free",
+            Failed::Program(BundleError::Segments) => "it has too many parts",
+            Failed::File(code) => protocol::error_text(code),
+        };
+        out!(self, "{RED}{text}: {why}{NORMAL}\n");
+    }
+
     /// Hand the program what is typed until it ends. Ctrl+C ends it.
-    fn wait_linux(&mut self, programs: Programs, mut keyboard: Keyboard) {
+    pub(super) fn wait_linux(&mut self, programs: Programs, mut keyboard: Keyboard) {
         let child = &programs.first;
         let bound = process_bind(child.handle(), Some((self.wake, CHILD)));
         if bound.is_err() {
@@ -552,31 +619,72 @@ impl Shell {
         reach: u64,
         keyboard: &Keyboard,
     ) -> Result<Programs, Failed> {
-        let spawner = self.spawner.ok_or(Error::CapDenied)?;
-        let new_code = self.new_code.ok_or(Error::CapDenied)?;
-        let copier = self.copier.ok_or(Error::CapDenied)?;
-        let console = self.out.console.ok_or(Error::CapDenied)?;
-        let (runtime, runtime_len) = launch::image(launcher, RUNTIME)?;
         let tfs = self.tfs.ok_or(Error::CapDenied)?;
         // The program knows its own file by the path that it can see, if there is one.
         let inside = name.strip_prefix(FOLDER);
         let inside = inside.filter(|n| n.starts_with('/'));
-        let (program, len) = if inside.is_some() {
+        let file = if inside.is_some() {
             starter(tfs, name)?
         } else if name.starts_with('/') {
             read_file(tfs, name)?
         } else {
             launch::image(launcher, name)?
         };
+        let (handle, root) = open_folder(tfs, FOLDER)?;
+        let folder = Folder {
+            name: "",
+            handle,
+            root,
+            to_read: false,
+        };
+        let program = Program {
+            name: inside.unwrap_or(name),
+            args,
+            file,
+            folders: &[folder],
+            reach: Some(reach),
+        };
+        self.start_program(launcher, program, keyboard)
+    }
+
+    pub(super) fn start_program(
+        &mut self,
+        launcher: Handle,
+        program: Program<'_>,
+        keyboard: &Keyboard,
+    ) -> Result<Programs, Failed> {
+        let spawner = self.spawner.ok_or(Error::CapDenied)?;
+        let new_code = self.new_code.ok_or(Error::CapDenied)?;
+        let copier = self.copier.ok_or(Error::CapDenied)?;
+        let console = self.out.console.ok_or(Error::CapDenied)?;
+        let (runtime, runtime_len) = launch::image(launcher, RUNTIME)?;
+        let Program {
+            name,
+            args,
+            file: (program, len),
+            folders,
+            reach,
+        } = program;
         let (image, plan) = make_bundle((runtime.handle(), runtime_len), (program.handle(), len))?;
         let mut line = Arguments::EMPTY;
-        let (folder, root) = open_folder(tfs, FOLDER)?;
-        let name = inside.unwrap_or(name);
+        let (first, others) = folders.split_first().ok_or(Error::InvalidArgument)?;
+        let mut places = Arguments::EMPTY;
+        write!(places, "{:x}", first.root).map_err(|_| Error::InvalidArgument)?;
+        for folder in others {
+            let (name, root, to_read) = (folder.name, folder.root, folder.to_read);
+            let place = places::Place {
+                name,
+                root,
+                to_read,
+            };
+            write!(places, "{place}").map_err(|_| Error::InvalidArgument)?;
+        }
+        let places = places.as_str();
         let (base, at) = (plan.program_base, plan.program_at);
         let desktop = u8::from(self.windows.is_some());
         write!(
             line,
-            "{base:x} {at:x} {len:x} {root:x} {desktop} {name} {args}"
+            "{base:x} {at:x} {len:x} {places} {desktop} {name} {args}"
         )
         .map_err(|_| Error::InvalidArgument)?;
         let line = line.as_str();
@@ -603,7 +711,7 @@ impl Shell {
         let mut keymap = [0; 8];
         let len = launch::keymap(launcher, None, &mut keymap).unwrap_or(0);
         let keymap = core::str::from_utf8(&keymap[..len]).unwrap_or_default();
-        write!(service_text, "{root:x} {keymap}").map_err(|_| Error::InvalidArgument)?;
+        write!(service_text, "{places} {keymap}").map_err(|_| Error::InvalidArgument)?;
         let service_line = service_text.as_str();
         let own_windows = self.windows.and_then(|w| start_command(w, self.entered));
         let ask_windows = own_windows.as_ref().map(OwnedHandle::handle);
@@ -613,54 +721,50 @@ impl Shell {
             rights: rights::SEND,
             flags: 0,
         };
-        let grants = [
+        let named = || GRANTS.into_iter().zip(folders);
+        let mut grants = Grants::new([
             // It makes the ways to ask for the other programs.
             shared("requests", requests.handle(), rights::RECEIVE | ask),
             own("events", &keyboard.wake, hear),
             own("wake", &wake, rights::SEND),
-            own("files", &folder, rights::SEND),
-            // The way to the desktop (ADR-0055), for the service alone, and only from a terminal window.
-            windows,
-        ];
-        let without = usize::from(self.windows.is_none());
-        let grants = &grants[..grants.len() - without];
+        ]);
+        grants.add(named().map(|(name, folder)| own(name, &folder.handle, rights::SEND)));
+        // The way to the desktop (ADR-0055), for the service alone, and only from a terminal window.
+        grants.add(self.windows.map(|_| windows));
         let service_process = process_spawn(
             spawner,
             runtime.handle(),
             runtime_len,
             KILL_ON_CLOSE,
-            grants,
+            grants.as_slice(),
             service_line,
         )?;
         let _ = process_label(service_process.handle(), RUNTIME);
         let page = rights::READ | rights::WRITE | rights::MAP;
         // Without a network service the program runs too, and has no network.
-        let net = self.net.and_then(|net| limit(Endpoint(net), reach).ok());
-        let grants = [
+        let net = self.net.zip(reach);
+        let net = net.and_then(|(net, reach)| limit(Endpoint(net), reach).ok());
+        let mut grants = Grants::new([
             own("program", &image, rights::READ | rights::MAP),
             own("service", &service, ask),
             // Transferable: the network service gets a copy.
             shared("wake", wake.handle(), hear),
             shared("input", keyboard.object.handle(), page),
-            shared("files", folder.handle(), rights::SEND),
             shared("console", console, rights::WRITE),
             shared("new-code", new_code, rights::EXECUTE),
             shared("copier", copier, rights::EXECUTE),
-            // Last, because it is left out without a network.
-            shared(
-                "net",
-                net.as_ref().map_or(console, OwnedHandle::handle),
-                rights::SEND,
-            ),
-        ];
-        let count = grants.len() - usize::from(net.is_none());
+        ]);
+        grants
+            .add(named().map(|(name, folder)| shared(name, folder.handle.handle(), rights::SEND)));
+        let net = net.as_ref().map(OwnedHandle::handle);
+        grants.add(net.map(|net| shared("net", net, rights::SEND)));
         let first = process_spawn_as(
             LINUX,
             spawner,
             image.handle(),
             plan.len,
             KILL_ON_CLOSE,
-            &grants[..count],
+            grants.as_slice(),
             line,
         )?;
         Ok(Programs {

@@ -1,18 +1,30 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! `apps`: Linux programs from Flathub (ADR-0065). A program of its own (`user/packages`) does it: what comes is a
 //! stranger's, and that program has the internet and the folder `/apps`, and nothing else of the user's.
+//!
+//! `apps run` starts one as `linux` does with a program, but with its own files and those of its runtime to read, and with a
+//! folder of its own for its data instead of the one that the programs of `linux` share.
 
 use super::launch::program_and_args;
-use super::linux::{Arguments, Failed, open_folder, protocol};
+use super::linux::{
+    Arguments, Failed, Folder, Keyboard, Program, Programs, ask, make_folder, open_folder,
+    open_tree, protocol, starter,
+};
 use super::{NORMAL, RED, Shell};
 use crate::text::Msg;
 use core::fmt::Write;
+use libtoren::wire::MAX_MESSAGE;
 use libtoren::{Error, ExitStatus, KILL_ON_CLOSE, OwnedHandle, SpawnGrant, launch, rights};
 use libtoren::{Handle, process_label, process_spawn};
+use linux_image::places::{APP, HOME, RUNTIME};
+use manifest::Manifest;
 use toren_net::{protocol as np, why};
 
 #[path = "../../../packages-exit.rs"]
 mod exit;
+#[path = "../../../toren-flatpak/src/manifest.rs"]
+#[allow(dead_code)] // what the package service reads
+mod manifest;
 
 macro_rules! out {
     ($s:expr, $($arg:tt)*) => {{ let _ = write!($s.out, $($arg)*); }};
@@ -20,6 +32,9 @@ macro_rules! out {
 
 const PROGRAM: &str = "packages";
 const FOLDER: &str = "/apps";
+/// The user's side of the apps: what they keep (ADR-0038).
+const DATA: &str = "/user/apps";
+const KIND: &str = "linux";
 /// The internet, not the home network, where the server of the test is.
 const NET: u64 = if cfg!(feature = "test-repository") {
     np::rights::CONNECT | np::rights::LOCAL
@@ -27,12 +42,85 @@ const NET: u64 = if cfg!(feature = "test-repository") {
     np::rights::CONNECT
 };
 
+/// What the shell needs of what an app says about itself.
+struct About {
+    /// Its program in `/app/bin`.
+    command: Arguments,
+    /// The folder with the versions of its runtime.
+    runtime: Arguments,
+    wants_network: bool,
+}
+
+/// Whether it can be one name in a path.
+fn is_name(name: &str) -> bool {
+    let fits = |b: u8| b.is_ascii_alphanumeric() || b"._-+".contains(&b);
+    !name.is_empty() && !name.starts_with('.') && name.bytes().all(fits)
+}
+
+fn text(what: core::fmt::Arguments<'_>) -> Result<Arguments, Failed> {
+    let mut text = Arguments::EMPTY;
+    match text.write_fmt(what) {
+        Ok(()) => Ok(text),
+        Err(_) => Err(Failed::File(protocol::ERR_INVALID_NAME)),
+    }
+}
+
+/// The version in `folder`. There are two only while a newer one is being installed, and both are whole.
+#[inline(never)]
+fn installed(tfs: Handle, folder: Arguments) -> Result<Arguments, Failed> {
+    /// Before each name: its kind, how long it is, and the size of the file.
+    const HEAD: usize = 10;
+    let mut buf = [0; MAX_MESSAGE];
+    let path = folder.as_str();
+    let (reply, _) = ask(tfs, &mut buf, protocol::LIST, [&[0; 4], path.as_bytes()])?;
+    let name = || {
+        let len = usize::from(*reply.get(5)?);
+        core::str::from_utf8(reply.get(4 + HEAD..)?.get(..len)?).ok()
+    };
+    let name = name().ok_or(Failed::File(protocol::ERR_NOT_FOUND))?;
+    text(format_args!("{path}/{name}"))
+}
+
+/// What the app in the folder `app` says about itself, from the start of the file, where the most important things are.
+#[inline(never)]
+fn about(tfs: Handle, app: &str) -> Result<About, Failed> {
+    let path = text(format_args!("{app}/metadata"))?;
+    let path = [&[0; 8], path.as_str().as_bytes()];
+    let mut buf = [0; MAX_MESSAGE];
+    let (reply, _) = ask(tfs, &mut buf, protocol::READ, path)?;
+    let about = reply.get(8..).unwrap_or_default();
+    let about = about.utf8_chunks().next().map_or("", |c| c.valid());
+    let about = Manifest::new(about);
+    let wrong = || Failed::File(protocol::ERR_MALFORMED);
+    let command = about.command().ok_or_else(wrong)?;
+    let command = command.strip_prefix("/app/bin/").unwrap_or(command);
+    let mut runtime = about.runtime().ok_or_else(wrong)?.split('/');
+    let (Some(base), Some(_), Some(branch)) = (runtime.next(), runtime.next(), runtime.next())
+    else {
+        return Err(wrong());
+    };
+    if ![command, base, branch].into_iter().all(is_name) {
+        return Err(wrong());
+    }
+    Ok(About {
+        command: text(format_args!("{command}"))?,
+        runtime: text(format_args!("{FOLDER}/runtimes/{base}/{branch}"))?,
+        wants_network: about
+            .list("Context", "shared")
+            .any(|what| what == "network"),
+    })
+}
+
 impl Shell {
     /// `apps list`, `apps find <text>`, `apps install <app>`, `apps remove <app>`. Ctrl+C ends it, and leaves nothing half
     /// done that counts as installed.
     pub(super) fn apps(&mut self, args: &str) {
         let (command, what) = program_and_args(args.trim());
         let what = what.trim();
+        if command == "run" && !what.is_empty() {
+            let (id, args) = program_and_args(what);
+            return self.run_app(id, args);
+        }
         let (is_good, done) = match command {
             "list" => (what.is_empty(), None),
             "find" => (!what.is_empty(), None),
@@ -80,6 +168,87 @@ impl Shell {
             }
             Some(status) => self.show_status(status),
         }
+    }
+
+    fn run_app(&mut self, id: &str, args: &str) {
+        let Some(launcher) = self.launcher() else {
+            return;
+        };
+        self.out.flush();
+        let app = match self.find_app(id) {
+            Ok(app) => app,
+            Err(Failed::File(protocol::ERR_NOT_FOUND)) => {
+                return self.apps_failed(id, exit::NOT_INSTALLED);
+            }
+            Err(why) => return self.linux_failed(why),
+        };
+        let started = Keyboard::new()
+            .map_err(Failed::Toren)
+            .and_then(|k| Ok((self.start_app(launcher, id, app.as_str(), args, &k)?, k)));
+        match started {
+            Ok((programs, keyboard)) => self.wait_linux(programs, keyboard),
+            Err(why) => self.linux_failed(why),
+        }
+    }
+
+    fn find_app(&self, id: &str) -> Result<Arguments, Failed> {
+        if !is_name(id) {
+            return Err(Failed::File(protocol::ERR_NOT_FOUND));
+        }
+        let tfs = self.tfs.ok_or(Error::CapDenied)?;
+        installed(tfs, text(format_args!("{FOLDER}/{KIND}/{id}"))?)
+    }
+
+    fn start_app(
+        &mut self,
+        launcher: Handle,
+        id: &str,
+        app: &str,
+        args: &str,
+        keyboard: &Keyboard,
+    ) -> Result<Programs, Failed> {
+        let tfs = self.tfs.ok_or(Error::CapDenied)?;
+        let about = about(tfs, app)?;
+        let runtime = installed(tfs, about.runtime)?;
+        let runtime = runtime.as_str();
+        let file = text(format_args!("{app}/files/bin/{}", about.command.as_str()))?;
+        let file = starter(tfs, file.as_str())?;
+        let name = text(format_args!("/app/bin/{}", about.command.as_str()))?;
+
+        let own = text(format_args!("{DATA}/{KIND}/{id}"))?;
+        let own = own.as_str();
+        for (end, _) in own.match_indices('/').skip(1) {
+            make_folder(tfs, &own[..end])?;
+        }
+        make_folder(tfs, own)?;
+        let folder = |name, path: Arguments, to_read| {
+            let path = path.as_str();
+            let (handle, root) = match to_read {
+                true => open_tree(tfs, path, true)?,
+                false => open_folder(tfs, path)?,
+            };
+            Ok::<_, Failed>(Folder {
+                name,
+                handle,
+                root,
+                to_read,
+            })
+        };
+        let folders = [
+            // What the app can make again, and what is made for it at every start.
+            folder("", text(format_args!("{own}/cache"))?, false)?,
+            folder(HOME, text(format_args!("{own}/data"))?, false)?,
+            folder(APP, text(format_args!("{app}/files"))?, true)?,
+            folder(RUNTIME, text(format_args!("{runtime}/files"))?, true)?,
+        ];
+        let program = Program {
+            name: name.as_str(),
+            args,
+            file,
+            folders: &folders,
+            reach: about.wants_network.then_some(np::rights::CONNECT),
+        };
+        self.start_program(launcher, program, keyboard)
     }
 
     fn start_packages(

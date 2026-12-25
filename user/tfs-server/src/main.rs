@@ -599,8 +599,12 @@ mod target {
         Ok(())
     }
 
-    /// `TREE`: a new endpoint for the folder, and the capability to send there.
-    fn open_tree(path: &[u8], out: &mut [u8]) -> Result<(usize, Option<OwnedHandle>), Error> {
+    /// `TREE` and `TREE_TO_READ`: a new endpoint for the folder, and the capability to send there.
+    fn open_tree(
+        path: &[u8],
+        only_to_read: bool,
+        out: &mut [u8],
+    ) -> Result<(usize, Option<OwnedHandle>), Error> {
         let root = Endpoint::create()?;
         let receiver = root.handle().derive(libtoren::rights::RECEIVE, 0)?;
         let sender = root
@@ -629,7 +633,7 @@ mod target {
             let Some(answer) = out.first_chunk_mut() else {
                 return Err(Error::InvalidArgument);
             };
-            let node = match service.open_tree(id, path, file_time_ns()) {
+            let node = match service.open_tree(id, path, file_time_ns(), only_to_read) {
                 Ok(node) => node,
                 Err(code) => return refuse(out, code),
             };
@@ -1283,8 +1287,12 @@ mod target {
             let out = &mut reply[HEADER_SIZE..capacity];
             let mut tree = None;
             let (op, len) = match protocol::decode(message.bytes()) {
-                Ok(p) if !has_caps && p.op == protocol::TREE && access == Access::General => {
-                    match open_tree(p.payload, out) {
+                Ok(p)
+                    if !has_caps
+                        && matches!(p.op, protocol::TREE | protocol::TREE_TO_READ)
+                        && access == Access::General =>
+                {
+                    match open_tree(p.payload, p.op == protocol::TREE_TO_READ, out) {
                         Ok((len, Some(sender))) => {
                             tree = Some(sender);
                             (p.op, len)
