@@ -7,11 +7,15 @@ extern crate alloc;
 
 use alloc::string::String;
 use toren_gui::app::{PickError, WantedPick};
-use toren_gui_proto::pick::{MAX_FILTER_LABEL_BYTES, valid_filter, valid_name};
+use toren_gui_proto::pick::{MAX_FILTER_LABEL_BYTES, valid_filter, valid_name, valid_path};
 use toren_gui_proto::{CompositorEvent, ObjectKind, PickEnd, PickRequest, PickTexts, Rejection};
 
 /// The request and its extension list, or `None` for an app's bad filter.
 pub(crate) fn request(wanted: &WantedPick) -> Option<(PickRequest, String)> {
+    if wanted.in_app {
+        let request = PickRequest::open_in_app();
+        return valid_path(&wanted.name).then_some((request, String::new()));
+    }
     if wanted.home {
         return Some((PickRequest::home(), String::new()));
     }
@@ -36,7 +40,7 @@ pub(crate) fn texts<'a>(wanted: &'a WantedPick, extensions: &'a str) -> PickText
         end -= 1;
     }
     PickTexts {
-        name: if wanted.save && valid_name(&wanted.name) {
+        name: if wanted.in_app || (wanted.save && valid_name(&wanted.name)) {
             &wanted.name
         } else {
             ""
@@ -53,8 +57,17 @@ pub(crate) fn answer(event: CompositorEvent) -> Result<u64, PickError> {
         CompositorEvent::Rejected(Rejection::NotAllowed) => PickError::NotAllowed,
         CompositorEvent::Rejected(Rejection::PickerBusy) => PickError::Busy,
         CompositorEvent::Rejected(Rejection::Unavailable) => PickError::Unavailable,
+        CompositorEvent::Rejected(Rejection::NoApp) => PickError::NoApp,
         _ => PickError::Failed,
     })
+}
+
+/// The compositor's answer to "open this file in its app".
+pub(crate) fn started(event: CompositorEvent) -> Result<(), PickError> {
+    match event {
+        CompositorEvent::StateRequested => Ok(()),
+        other => Err(answer(other).err().unwrap_or(PickError::Failed)),
+    }
 }
 
 struct Open<H> {
@@ -85,6 +98,34 @@ impl<H> Picks<H> {
             file: None,
             broken: false,
         });
+    }
+
+    /// This pick is open here.
+    pub fn holds(&self, serial: u64) -> bool {
+        self.0.as_ref().is_some_and(|open| open.serial == serial)
+    }
+
+    /// `FileChosen` for a pick the app never asked for: the user opened the
+    /// file in Files, and the compositor started this app for it.
+    pub fn given(&mut self, serial: u64, kind: ObjectKind, name: String, file: H) {
+        if !self.holds(serial) {
+            self.started(serial, false);
+        }
+        self.chosen(serial, kind, name, file);
+    }
+
+    /// The end of such a pick. There was no dialog that could be missing, so
+    /// the app hears only that it did not work.
+    pub fn given_ended(&mut self, serial: u64, end: PickEnd) -> Result<(String, H), PickError> {
+        self.ended(serial, end)
+            .unwrap_or(match end {
+                PickEnd::NotAllowed => Err(PickError::NotAllowed),
+                _ => Err(PickError::Failed),
+            })
+            .map_err(|why| match why {
+                PickError::Unavailable => PickError::Failed,
+                why => why,
+            })
     }
 
     /// The open pick is for the home.
@@ -126,6 +167,7 @@ mod tests {
     fn wanted(save: bool) -> WantedPick {
         WantedPick {
             home: false,
+            in_app: false,
             save,
             write: save,
             name: String::from("mine.conf"),
@@ -213,6 +255,50 @@ mod tests {
         picks.chosen(2, ObjectKind::File, name(), file.clone());
         drop(picks);
         assert_eq!(Rc::strong_count(&file), 1);
+    }
+
+    #[test]
+    fn a_file_from_files_needs_no_pick_of_the_app() {
+        let file = Rc::new(());
+        let mut given = Picks::new();
+        given.given(4, ObjectKind::File, String::from("a.png"), file.clone());
+        assert_eq!(given.given_ended(4, PickEnd::Done).unwrap().0, "a.png");
+        // Nothing came: gone, or refused.
+        for (end, why) in [
+            (PickEnd::Unavailable, PickError::Failed),
+            (PickEnd::Done, PickError::Failed),
+            (PickEnd::NotAllowed, PickError::NotAllowed),
+        ] {
+            assert_eq!(given.given_ended(5, end), Err(why));
+        }
+        given.given(6, ObjectKind::Folder, String::from("a"), file.clone());
+        assert_eq!(given.given_ended(6, PickEnd::Done), Err(PickError::Failed));
+        assert_eq!(Rc::strong_count(&file), 1);
+    }
+
+    #[test]
+    fn only_a_path_below_the_home_is_sent() {
+        let mut open = wanted(false);
+        (open.in_app, open.label, open.extensions) = (true, String::new(), &[]);
+        for (path, good) in [
+            ("a.png", true),
+            ("Photos/2026/a.png", true),
+            ("/user/a.png", false),
+            ("../a.png", false),
+            ("a//b", false),
+            ("", false),
+            (&"n/".repeat(200), false),
+        ] {
+            open.name = String::from(path);
+            let request = request(&open);
+            assert_eq!(request.is_some(), good, "{path}");
+            if let Some((request, extensions)) = request {
+                assert!(request.valid(&texts(&open, &extensions)));
+            }
+        }
+        assert_eq!(started(CompositorEvent::StateRequested), Ok(()));
+        let no_app = CompositorEvent::Rejected(Rejection::NoApp);
+        assert_eq!(started(no_app), Err(PickError::NoApp));
     }
 
     #[test]

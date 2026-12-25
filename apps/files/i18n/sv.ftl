@@ -61,6 +61,7 @@ links-skipped = Kopierat, men utan { $n ->
    *[other] { $n } länkar
 }.
 no-app = Ingen app kan öppna ”{ $name }” än.
+not-opened = ”{ $name }” kunde inte öppnas.
 link-closed = Det här är en länk från ett Linuxprogram. Filer följer inte länkar.
 
 error-not-found = Den finns inte längre.

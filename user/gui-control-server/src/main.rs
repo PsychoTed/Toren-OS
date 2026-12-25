@@ -383,6 +383,7 @@ mod target {
             launch: None,
             launch_app: 0,
             launch_place: "",
+            launch_opens: false,
             app_instances: 0,
             watch: super::app_end::Watch::default(),
             notice: None,
@@ -1324,6 +1325,33 @@ mod target {
                         notification.signal(INPUT_READY)?;
                     }
                 }
+                // A file from Files: start the app for its type. While another
+                // app starts, it waits.
+                if let Some(index) = compositor.picker().opening()
+                    && let Some(managed) = pixels.managed.as_deref_mut()
+                    && managed.launch.is_none()
+                {
+                    let slot = super::launcher::launch_slot(index as u32, |slot| {
+                        slots.get(slot).is_some_and(Option::is_none)
+                    });
+                    match (worker.as_mut(), slot) {
+                        (Some(worker), Some(slot)) => match worker.submit(index as u32) {
+                            Ok(()) => {
+                                managed.launch_focus.start();
+                                managed.launch = Some(slot);
+                                managed.launch_app = index as u32;
+                                managed.launch_place = "";
+                                managed.launch_opens = true;
+                            }
+                            Err(Error::WouldBlock) => {}
+                            Err(error) => return Err(error.into()),
+                        },
+                        _ => {
+                            compositor.picker().cancel_opening();
+                            let _ = debug_write("gui-launcher: no room to open a file\n");
+                        }
+                    }
+                }
                 if bits & LAUNCH_READY != 0
                     && let Some(worker) = worker.as_mut()
                 {
@@ -1339,6 +1367,10 @@ mod target {
                         .as_deref_mut()
                         .and_then(|managed| managed.launch.take())
                         .filter(|&slot| slots[slot].is_none());
+                    let opens = pixels
+                        .managed
+                        .as_deref_mut()
+                        .is_some_and(|managed| core::mem::take(&mut managed.launch_opens));
                     if !trusted.get()
                         && let Some(slot) = slot
                     {
@@ -1361,13 +1393,17 @@ mod target {
                             {
                                 managed.desktop.dock_apps[slot] = Some(managed.launch_app as usize);
                                 managed.app_instances += 1;
-                                connection.client.set_app(super::picker::AppIdentity {
+                                let identity = super::picker::AppIdentity {
                                     instance: managed.app_instances,
                                     grants: app.grants,
                                     id: app.id,
                                     label: app.label,
                                     place: managed.launch_place,
-                                });
+                                };
+                                connection.client.set_app(identity);
+                                if opens {
+                                    compositor.picker().opened(slot as u64, identity);
+                                }
                                 // Every launched app's window gets the
                                 // Permissions button (ADR-0037 section 5),
                                 // except the system terminal (APPS[0]),
@@ -1400,6 +1436,10 @@ mod target {
                             }
                             let _ = debug_write("gui-launcher: app start unavailable\n");
                         }
+                    }
+                    if opens {
+                        // Nothing is left if the app started.
+                        compositor.picker().cancel_opening();
                     }
                 }
                 // In the secure attention view the notice is only kept: the
@@ -2783,6 +2823,8 @@ mod target {
         launch_app: u32,
         /// The place in the home the pending launch is for, or empty.
         launch_place: &'static str,
+        /// It starts for a file from Files (`Picker::opening`).
+        launch_opens: bool,
         /// Apps launched so far: names each running app to the powerbox
         /// (ADR-0037), never reused in a session.
         app_instances: u64,

@@ -17,7 +17,7 @@ pub mod toolkit;
 use libtoren::wire::{DecodeError, HEADER_SIZE, Packet, header};
 
 pub const PROTOCOL: u16 = 2;
-pub const VERSION: u16 = 17;
+pub const VERSION: u16 = 18;
 /// The largest message in either direction: a pick request (three words,
 /// a name, a filter label and an extension list).
 pub const MAX_ENCODED: usize = HEADER_SIZE
@@ -359,6 +359,8 @@ pub enum Rejection {
     PickerBusy = 9,
     /// The file dialog service is not running (protocol 12).
     Unavailable = 10,
+    /// No installed app opens this type of file (protocol 18).
+    NoApp = 11,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -519,7 +521,7 @@ impl ClientMessage {
                     event: ClientEvent::GetOutput { index },
                 })
             }
-            35..=38 | 44 | 47 => {
+            35..=38 | 44 | 47 | 51 => {
                 let kind = PickKind::from_op(packet.op).ok_or(DecodeError::Operation)?;
                 let (generation, request) = pick::decode_request(kind, packet.payload)?;
                 Ok(Self {
@@ -967,6 +969,7 @@ impl CompositorMessage {
                     8 => Rejection::NotAllowed,
                     9 => Rejection::PickerBusy,
                     10 => Rejection::Unavailable,
+                    11 => Rejection::NoApp,
                     _ => return Err(DecodeError::Value),
                 };
                 (g, CompositorEvent::Rejected(reason))

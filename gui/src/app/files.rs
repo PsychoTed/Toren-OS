@@ -83,6 +83,8 @@ pub enum PickError {
     Busy,
     /// There is no file dialog now (no file service, or it went away).
     Unavailable,
+    /// No installed app opens this type of file ([`Task::OpenInApp`](super::Task::OpenInApp)).
+    NoApp,
     /// The answer made no sense. Nothing was kept.
     Failed,
 }
@@ -338,6 +340,9 @@ pub struct WantedPick {
     /// The home folder without a dialog ([`Task::OpenHome`](super::Task::OpenHome));
     /// nothing else is set then.
     pub home: bool,
+    /// Open the file at the path `name` in the app for its type
+    /// ([`Task::OpenInApp`](super::Task::OpenInApp)); nothing else is set then.
+    pub in_app: bool,
     /// Read-write instead of read only. Always set for a save.
     pub write: bool,
     /// The suggested name of a save, as the app gave it.

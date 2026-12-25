@@ -88,10 +88,13 @@ impl App for Viewer {
             Msg::Picked(Ok(file)) => self.show(&file),
             // The user closed the dialog: what was shown stays.
             Msg::Picked(Err(PickError::Cancelled)) => {}
-            Msg::Picked(Err(_)) => {
+            Msg::Picked(Err(why)) => {
                 self.shown = Shown::Failed {
                     name: String::new(),
-                    why: ids::NO_DIALOG,
+                    why: match why {
+                        PickError::Failed | PickError::NotAllowed => ids::NOT_OPENED,
+                        _ => ids::NO_DIALOG,
+                    },
                 };
             }
         }

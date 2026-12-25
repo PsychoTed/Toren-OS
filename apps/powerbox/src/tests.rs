@@ -775,3 +775,20 @@ mod page {
         ui.key(code, false);
     }
 }
+
+#[test]
+fn a_file_from_files_is_never_app_data_or_trash() {
+    use crate::appdata::home_file;
+    assert_eq!(home_file("Photos/a.png").unwrap(), b"/user/Photos/a.png");
+    for path in [
+        "",
+        "/config/powerbox/grants",
+        "../config/powerbox/grants",
+        "apps",
+        "apps/notes/data/a.png",
+        ".trash/1/a.png",
+        "Photos/../apps/a.png",
+    ] {
+        assert!(home_file(path).is_none(), "{path}");
+    }
+}

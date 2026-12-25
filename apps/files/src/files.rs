@@ -84,6 +84,8 @@ const STEP: Duration = Duration::from_millis(1);
 #[derive(Clone, Debug)]
 pub enum Msg {
     Opened(Result<Home, PickError>),
+    /// The app for a file starts, or why not.
+    OpenedInApp(Result<(), PickError>),
     /// Ask for the home again.
     Retry,
     /// Show the place with this number.
@@ -185,6 +187,8 @@ pub struct Files {
     pub job: Option<Job>,
     /// The answer to the last thing the user did, and whether it is an error.
     pub notice: Option<(Text, bool)>,
+    /// The name of the file last opened in its app, for a notice.
+    opening: Vec<u8>,
     pub back: Vec<Vec<u8>>,
     pub forward: Vec<Vec<u8>>,
     /// The place the user chose in the Apps menu was shown.
@@ -208,6 +212,7 @@ impl Default for Files {
             clip: None,
             job: None,
             notice: None,
+            opening: Vec::new(),
             back: Vec::new(),
             forward: Vec::new(),
             started: false,
@@ -618,6 +623,16 @@ impl Files {
         }
     }
 
+    /// Say why the file [`Self::open`] asked for did not open.
+    fn not_opened(&mut self, why: PickError) {
+        let (id, error) = match why {
+            PickError::NoApp => (ids::NO_APP, false),
+            _ => (ids::NOT_OPENED, true),
+        };
+        let text = Text::id(id).with("name", format::name(&self.opening));
+        self.notice = Some((text, error));
+    }
+
     fn open(&mut self, index: usize) -> Task {
         if self.shown == Shown::Trash {
             self.notice = Some((Text::id(ids::RESTORE_FIRST), false));
@@ -631,12 +646,17 @@ impl Files {
                 let folder = join(&self.folder, &entry.name);
                 self.go(folder)
             }
-            // No app can take a file yet (GUI-172). A program must never start here only
-            // because it was clicked (ADR-0045 section 7).
+            // The system chooses the app, and gives it this file as data to read. A program
+            // never starts here only because it was clicked (ADR-0045 section 7).
             EntryKind::File => {
-                let text = Text::id(ids::NO_APP).with("name", format::name(&entry.name));
-                self.notice = Some((text, false));
-                Task::None
+                self.opening = entry.name.clone();
+                match String::from_utf8(join(&self.folder, &entry.name)) {
+                    Ok(path) => Task::OpenInApp(path),
+                    Err(_) => {
+                        self.not_opened(PickError::Failed);
+                        Task::None
+                    }
+                }
             }
             EntryKind::Link => {
                 self.notice = Some((Text::id(ids::LINK_CLOSED), false));
@@ -678,6 +698,8 @@ impl App for Files {
                     _ => Access::Unavailable,
                 }
             }
+            Msg::OpenedInApp(Ok(())) => self.notice = None,
+            Msg::OpenedInApp(Err(why)) => self.not_opened(why),
             Msg::Retry => {
                 self.access = Access::Waiting;
                 return Task::OpenHome;
@@ -903,6 +925,10 @@ impl App for Files {
 
     fn home_opened(&self, result: Result<Home, PickError>) -> Option<Msg> {
         Some(Msg::Opened(result))
+    }
+
+    fn opened_in_app(&self, result: Result<(), PickError>) -> Option<Msg> {
+        Some(Msg::OpenedInApp(result))
     }
 
     fn timers(&self) -> Vec<Timer<Msg>> {

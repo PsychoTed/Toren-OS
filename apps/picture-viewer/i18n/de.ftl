@@ -7,3 +7,4 @@ too-large = „{ $name }“ ist zu groß, um angezeigt zu werden.
 damaged = „{ $name }“ ist beschädigt und kann nicht angezeigt werden.
 not-read = „{ $name }“ konnte nicht gelesen werden.
 no-dialog = Der Dateidialog ist zurzeit nicht verfügbar.
+not-opened = Die Datei konnte nicht geöffnet werden.
