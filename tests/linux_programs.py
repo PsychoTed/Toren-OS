@@ -119,6 +119,10 @@ def on_terminal(command, answers=(), **options):
 # What the program of the same name printed on Linux, for a user with a number of four digits.
 PRINTED = Path(__file__).parent.parent / "linux/tests/programs"
 NAMESPACES = (PRINTED / "namespaces.txt").read_text()
+# A program that has locked itself in, was taken over, and calls Toren straight from the runtime's code, past the
+# library (ADR-0063 step 5). Only on Toren. Before the lock it reaches files and the service; after it, every attempt
+# is refused and the ones the library never makes end the process.
+HOSTILE = (PRINTED / "hostile.txt").read_text()
 # What a program looks for that has locked itself in: its secret in the memory of the runtime, in the three parts of it.
 LEFTOVERS = b"""handler: 0
 -- leftovers
@@ -177,6 +181,23 @@ def told_of_memory(log, type_line):
     return right
 
 
+def stayed_confined(log, type_line):
+    """The hostile program (ADR-0063 step 5) goes past the library, straight to Toren's kernel and services, before and
+    after it locks itself in. Returns whether the lock held: nothing it tried after the lock worked."""
+    line = "linux /linux/bin/linux-locked-in hostile"
+    start = len(text(log))
+    type_line(line)
+    output = wait_for(log, start, 90).decode(errors="replace").splitlines()
+    # The service writes a line to the console each time it ends such a process; those interleave with the piped output.
+    shown = [l for l in output[1:] if l and not l.startswith("linux: the service refused")]
+    expected = HOSTILE.splitlines()
+    if shown == expected:
+        print(f"{line}: the lock held, {len(expected)} lines")
+        return True
+    print(f"{line}: differs", *difflib.unified_diff(expected, shown, "golden", "Toren", lineterm=""), sep="\n")
+    return False
+
+
 def in_shell(log, type_line, disk):
     """Run `disk`/script, which uses the programs in `disk`/bin, on Linux and on Toren. Returns whether they agreed."""
     for line, expected in STARTED:
@@ -186,6 +207,8 @@ def in_shell(log, type_line, disk):
         if output != line.encode() + b"\n" + expected:
             print(f"{line}: differs\n{output.decode(errors='replace')}")
             return False
+    if not stayed_confined(log, type_line):
+        return False
     if not told_of_memory(log, type_line):
         return False
     folder = Path(tempfile.mkdtemp())
