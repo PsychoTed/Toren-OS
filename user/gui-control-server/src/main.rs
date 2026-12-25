@@ -70,6 +70,9 @@ mod app_end;
 mod i18n;
 
 #[cfg(any(target_os = "none", test))]
+mod usage;
+
+#[cfg(any(target_os = "none", test))]
 mod window_switch;
 
 #[cfg(any(target_os = "none", test))]
@@ -126,6 +129,7 @@ mod target {
         receive_error, serve_connections,
     };
     use super::cursor::Shape;
+    use super::desktop::Click;
     use super::display::Display;
     use super::dock::Entry;
     use super::input::{Keyboard, Update, drain_batch};
@@ -152,7 +156,7 @@ mod target {
         SizeSpec, Title, WindowAction, WindowState,
     };
     use toren_settings::AutoHide as AutoHideMode;
-    use toren_settings::Component::{AppsButton as AppsId, Dock as DockId};
+    use toren_settings::Component::{AppsButton as AppsId, Clock as ClockId, Dock as DockId};
 
     libtoren::entry!(run);
 
@@ -354,6 +358,7 @@ mod target {
             launcher.is_some(),
         )?;
         desktop.load_settings(start.capability("settings-desktop"));
+        desktop.load_usage(start.capability("system-info"));
         let autohide = desktop.autohide() == AutoHideMode::Maximized;
         layout.set_autohide(autohide);
         // SAFETY: The sole entry invocation owns the desktop state. It
@@ -629,10 +634,26 @@ mod target {
                     && let (Some(_), Some(managed)) =
                         (pixels.displays.first(), pixels.managed.as_mut())
                 {
-                    let (deadline, changed) = managed.desktop.refresh_clock(clock_get()?);
-                    if changed {
-                        let rect = managed.desktop.clock_rect();
-                        pixels.repaint_managed(rect)?;
+                    let now = clock_get()?;
+                    let (deadline, changed) = managed.desktop.refresh_clock(now);
+                    let usage = managed.desktop.refresh_usage(now);
+                    // Nothing to draw under a full-screen window or while
+                    // auto-hide has the component away.
+                    let covered = managed.layout.fullscreen_top().is_some();
+                    let clock = changed && managed.desktop.shown(ClockId);
+                    let clock = clock.then(|| managed.desktop.clock_rect());
+                    if !covered {
+                        if let Some(rect) = clock {
+                            pixels.repaint_managed(rect)?;
+                        }
+                        if let Some(rect) = usage {
+                            pixels.compose_exactly(rect)?;
+                            pixels.sync_pointer()?;
+                            #[cfg(feature = "test-menu-trace")]
+                            if let Some(managed) = pixels.managed.as_ref() {
+                                managed.desktop.trace_usage(rect);
+                            }
+                        }
                     }
                     Some(deadline)
                 } else {
@@ -994,12 +1015,25 @@ mod target {
                                     // A full-screen window covers the components.
                                     let covered = managed.layout.fullscreen_top().is_some();
                                     if !pressed && !covered {
-                                        let (consumed, entry) =
+                                        let (consumed, click) =
                                             managed.desktop.release(managed.layout.cursor());
                                         if consumed {
                                             if let Some(menu) = managed.menu.as_mut() {
                                                 menu.dismiss();
                                             }
+                                            // The numbers open Performance, or show
+                                            // the window it has.
+                                            let performance = (click == Some(Click::Usage))
+                                                .then(super::launcher::performance)
+                                                .flatten();
+                                            let entry = match click {
+                                                Some(Click::Dock(entry)) => Some(entry),
+                                                _ => performance.map(|app| {
+                                                    managed
+                                                        .running(app)
+                                                        .map_or(Entry::App(app), Entry::Window)
+                                                }),
+                                            };
                                             match entry {
                                                 Some(Entry::App(index)) => {
                                                     menu_action = Some(MenuAction::Launch {
@@ -1009,7 +1043,15 @@ mod target {
                                                 }
                                                 Some(Entry::Window(slot)) => {
                                                     let old_focus = managed.layout.focus();
-                                                    managed.layout.toggle_window(slot);
+                                                    if performance.is_none() {
+                                                        managed.layout.toggle_window(slot);
+                                                    } else if managed.layout.has_window(slot) {
+                                                        managed.layout.focus_window(slot);
+                                                    } else {
+                                                        // Started, but not drawn yet.
+                                                        managed.launch_focus.start();
+                                                        managed.launch_focus.connected(slot);
+                                                    }
                                                     let focus = managed.layout.focus();
                                                     selected = focus.unwrap_or(usize::MAX);
                                                     if focus != old_focus {
@@ -2774,6 +2816,13 @@ mod target {
     }
 
     impl Managed {
+        /// The topmost window of the app with this launch index, or the slot
+        /// where it is starting.
+        fn running(&self, app: usize) -> Option<usize> {
+            let mut order = self.layout.order().into_iter().rev();
+            order.find(|&slot| self.desktop.dock_apps[slot] == Some(app))
+        }
+
         fn open_window(&mut self, slot: usize) {
             if self.linux & (1 << slot) != 0 {
                 let others = self.linux & !(1 << slot);

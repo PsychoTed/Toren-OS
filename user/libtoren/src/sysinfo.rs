@@ -30,6 +30,8 @@ pub mod kind {
     pub const SYSTEM_LOG: u64 = 14;
     /// The hardware log's lines (ABI 0.55), as `SYSTEM_LOG`, and whether it is on.
     pub const HARDWARE_LOG: u64 = 15;
+    /// How busy the computer is, in one record that names no program (ABI 0.76).
+    pub const TOTALS: u64 = 16;
 }
 
 /// Most bytes one call returns.

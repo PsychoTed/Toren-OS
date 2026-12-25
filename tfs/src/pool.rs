@@ -119,6 +119,13 @@ pub struct OpenReport {
     pub unsupported_txgs: u32,
 }
 
+const _: () = assert!(RING_SLOTS <= u64::BITS);
+
+/// The bit of ring slot `slot` in `Pool::doubtful`.
+const fn slot_bit(slot: u32) -> u64 {
+    1u64.wrapping_shl(slot)
+}
+
 /// En monterad pool. Äger enheten.
 #[derive(Debug)]
 pub struct Pool<D> {
@@ -131,6 +138,9 @@ pub struct Pool<D> {
     /// The valid uberblocks in the ring on disk now, highest txg first: the mount-time ring,
     /// minus each one a later commit overwrote, plus every commit since.
     on_disk: Vec<Uberblock>,
+    /// Ring slots, one bit each, where a copy was damaged, unreadable or contradicted another at
+    /// the mount and no commit has written since: they may hold a transaction not in `on_disk`.
+    doubtful: u64,
     /// Högsta txg som någonsin setts eller skrivits. Nästa transaktion får ett högre nummer,
     /// även efter en återgång, så att numren alltid ökar.
     max_txg: u64,
@@ -215,6 +225,7 @@ impl<D: BlockDevice> Pool<D> {
             },
             ring: Vec::new(),
             on_disk: Vec::new(),
+            doubtful: 0,
             max_txg: 0,
             committed_since_open: false,
             newest_mode: MountMode::ReadWrite,
@@ -264,10 +275,12 @@ impl<D: BlockDevice> Pool<D> {
         // txg → (överblock, antal kopior), eller None om txg:n har motstridiga överblock.
         let mut found: BTreeMap<u64, Option<(Uberblock, u32)>> = BTreeMap::new();
         let mut buf: Block = [0; BLOCK_SIZE];
+        let mut doubtful = 0;
         for ring in [g.ring_a, g.ring_b] {
             for slot in 0..RING_SLOTS {
                 if dev.read(ring.start + slot as u64, &mut buf).is_err() {
                     report.bad_slots += 1;
+                    doubtful |= slot_bit(slot);
                     continue;
                 }
                 match Uberblock::decode(&buf, slot) {
@@ -293,12 +306,18 @@ impl<D: BlockDevice> Pool<D> {
                             }
                         }
                     }
-                    Err(_) => report.bad_slots += 1,
+                    Err(_) => {
+                        report.bad_slots += 1;
+                        doubtful |= slot_bit(slot);
+                    }
                 }
             }
         }
         // Högsta nummer som setts, även motstridiga: nästa transaktion får ett högre.
         let max_txg = *found.keys().next_back().ok_or(PoolError::NoUberblock)?;
+        for (txg, _) in found.iter().filter(|(_, e)| e.is_none()) {
+            doubtful |= slot_bit(Uberblock::slot_for(*txg));
+        }
         report.conflicting_txgs = found.values().filter(|e| e.is_none()).count() as u32;
         let (best, copies_of_best) = found
             .values()
@@ -336,6 +355,7 @@ impl<D: BlockDevice> Pool<D> {
                 label,
                 current,
                 on_disk: ring.clone(),
+                doubtful,
                 ring,
                 max_txg,
                 committed_since_open: false,
@@ -385,6 +405,7 @@ impl<D: BlockDevice> Pool<D> {
                 self.on_disk
                     .retain(|u| Uberblock::slot_for(u.txg) != Uberblock::slot_for(txg));
                 self.on_disk.insert(0, next);
+                self.doubtful &= !slot_bit(Uberblock::slot_for(txg));
                 self.max_txg = txg;
                 self.committed_since_open = true;
                 Ok(txg)
@@ -406,6 +427,12 @@ impl<D: BlockDevice> Pool<D> {
     /// find, so every tree they point at must stay readable.
     pub fn on_disk(&self) -> &[Uberblock] {
         &self.on_disk
+    }
+
+    /// Whether [`on_disk`](Self::on_disk) may miss a transaction: a copy of a superblock was
+    /// damaged or unreadable at the mount, and no commit has replaced it.
+    pub fn has_doubtful_slots(&self) -> bool {
+        self.doubtful != 0
     }
 
     /// Går tillbaka till en äldre transaktion i ringen, t.ex. för att den senastes träd är

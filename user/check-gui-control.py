@@ -376,6 +376,7 @@ WINDOW_TOP = TOP_ROW + 16
 APPS_RECT = (8, 8, 40, 24)
 CLOCK_WIDTH = 4 + 12 * 7 + 8
 TRAY_WIDTH = 8 + 4 * 16 + 3 * 8 + 8
+USAGE_WIDTH = 2 * (8 + 8 * 8 + 2)
 DOCK_ENTRY = 44
 TRAY_IDLE = bytes.fromhex("6b7280")  # theme role text_dim (Toren Night)
 
@@ -1325,7 +1326,7 @@ def check_settings(monitor, scenario, screenshots=None):
                 if scenario == "save":  # A fresh disk with default component positions.
                     for x, y, role in (
                         (12, 20, "raised"),
-                        (tray_rect(width)[0] - 8 - 114 + 8, 9, "surface"),
+                        (tray_rect(width)[0] - 8 - USAGE_WIDTH + 8, 9, "surface"),
                         (tray_rect(width)[0] + 8, 9, "surface"),
                         (clock_rect(width)[0] + 8, 9, "surface"),
                         (dock_x(width) + 10, height - 31, "raised"),
@@ -1562,7 +1563,7 @@ def check_glass_pixels(width, name, on, off, opened, plain):
     left, top, _, h = tray_rect(width)
     dim = bytes.fromhex({"night": "6b7280", "day": "4b5563", "high-contrast": "e0e0e0"}[name])
     for frame in (on, off):
-        if any(pixel(frame, left - 8 - 57, y) != dim for y in range(top + 7, top + 17)):
+        if any(pixel(frame, left - 8 - USAGE_WIDTH // 2, y) != dim for y in range(top + 7, top + 17)):
             raise ValueError(f"{name} missing CPU/RAM divider")
         for slot in range(4):
             x = left + 8 + slot * 24

@@ -26,6 +26,7 @@
 
 use aes_gcm_siv::Aes256GcmSiv;
 use aes_gcm_siv::aead::{AeadInOut, KeyInit};
+use alloc::collections::BTreeSet;
 use alloc::vec;
 use alloc::vec::Vec;
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -795,12 +796,13 @@ impl Keystore {
     }
 
     /// Removes every generation not in `used`, except the newest one of the pool and of each
-    /// owner (new blocks are written with those). Returns how many were removed.
+    /// owner in `live` (new blocks are written with those). Returns how many were removed.
     #[expect(
         clippy::arithmetic_side_effects,
         reason = "retain visits every entry once"
     )]
-    pub fn retire(&mut self, used: &alloc::collections::BTreeSet<u32>) -> usize {
+    pub fn retire(&mut self, used: &BTreeSet<u32>, live: &BTreeSet<u64>) -> usize {
+        let live = |e: &Entry| e.owner.is_none_or(|owner| live.contains(&owner));
         let newest = |e: &Entry, all: &[Entry]| {
             !all.iter()
                 .any(|x| x.owner == e.owner && x.key_gen > e.key_gen)
@@ -808,7 +810,7 @@ impl Keystore {
         let keep: Vec<bool> = self
             .entries
             .iter()
-            .map(|e| used.contains(&e.key_gen) || newest(e, &self.entries))
+            .map(|e| used.contains(&e.key_gen) || (live(e) && newest(e, &self.entries)))
             .collect();
         let before = self.entries.len();
         let mut i = 0;
@@ -908,6 +910,11 @@ impl Keystore {
             }
         }
         Ok(ring)
+    }
+
+    /// No room for another generation.
+    pub fn is_full(&self) -> bool {
+        self.entries.len() >= MAX_ENTRIES
     }
 
     /// The generations in the table, oldest first.

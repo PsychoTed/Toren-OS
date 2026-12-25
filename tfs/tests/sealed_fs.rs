@@ -561,6 +561,176 @@ fn crash_after_volume_key_area_before_superblock() {
     assert_eq!(complete.volumes().unwrap().len(), 2);
 }
 
+fn salt(seed: u64) -> [u8; SALT_SIZE] {
+    let mut rng = SimRng::new(seed);
+    std::array::from_fn(|_| rng.next_u64() as u8)
+}
+
+/// Like `put`, over a file that may be there.
+fn set(fs: &mut Fs<MemDevice>, v: VolId, name: &[u8], data: &[u8]) {
+    match fs.lookup(v, ROOT_OBJ, name).unwrap() {
+        Some(f) => {
+            fs.write(v, f.obj, 0, data).unwrap();
+        }
+        None => put(fs, v, name, data),
+    }
+}
+
+fn on_crash_device(img: &MemDevice, seed: u64) -> Fs<CrashDevice> {
+    Fs::open_sealed(
+        CrashDevice::from_image(img.clone()),
+        false,
+        Secret::Recovery(&RECOVERY),
+        TestRng::new(seed).boxed(),
+    )
+    .unwrap()
+    .0
+}
+
+/// Two volumes, one with a snapshot, every kind of block, and a third volume that is gone.
+fn lived_in(seed: u64) -> (MemDevice, VolId, VolId) {
+    let mut fs = sealed_fs(seed);
+    let home = fs.create_volume(b"home", [1; 16], salt(31)).unwrap();
+    let docs = fs.create_volume(b"docs", [2; 16], salt(32)).unwrap();
+    put(&mut fs, home, b"a", &marked(b'a'));
+    put(&mut fs, docs, b"b", b"small");
+    fs.snapshot(home, b"before").unwrap();
+    set(&mut fs, home, b"a", &marked(b'c'));
+    let gone = fs.create_volume(b"gone", [3; 16], salt(33)).unwrap();
+    put(&mut fs, gone, b"x", &marked(b'x'));
+    fs.commit().unwrap();
+    fs.remove_volume(gone).unwrap();
+    fs.commit().unwrap();
+    (fs.into_device(), home, docs)
+}
+
+/// Everything `lived_in` left is there, and both volumes and the pool can still be written.
+fn check_lived_in(img: Vec<u8>, home: VolId, docs: VolId) -> Fs<MemDevice> {
+    let mut fs = open(img, Secret::Recovery(&RECOVERY)).unwrap();
+    assert_eq!(get(&mut fs, home, b"a"), marked(b'c'));
+    assert_eq!(get(&mut fs, docs, b"b"), b"small");
+    let sid = fs.snapshots(home).unwrap()[0].id;
+    let old = fs.open_snapshot(home, sid).unwrap();
+    assert_eq!(get(&mut fs, old, b"a"), marked(b'a'));
+    set(&mut fs, home, b"new", &marked(b'n'));
+    set(&mut fs, docs, b"new", b"n");
+    fs.commit().unwrap();
+    assert_eq!(get(&mut fs, home, b"new"), marked(b'n'));
+    fs
+}
+
+/// TFS-024: the power goes at every write of a commit that makes a volume, with any part of the
+/// unflushed writes on the disk. Whatever key that leaves, removing the unused ones never takes
+/// one that a volume or a snapshot needs, and in the end none is left over.
+#[test]
+fn a_key_without_a_volume_goes_after_a_crash_and_no_other() {
+    let (image, home, docs) = lived_in(41);
+    let make = |cut: Option<u64>| {
+        let mut fs = on_crash_device(&image, 42);
+        fs.create_volume(b"pending", [4; 16], salt(34)).unwrap();
+        let start = fs.tree().pool().device_mut().unwrap().ops();
+        if let Some(cut) = cut {
+            fs.tree().pool().device_mut().unwrap().cut_power_after(cut);
+        }
+        assert_eq!(fs.commit().is_ok(), cut.is_none());
+        (fs.into_device(), start)
+    };
+    let (complete, start) = make(None);
+    let mut rng = SimRng::new(43);
+    let mut leftovers = 0;
+    for cut in start..complete.ops() {
+        let (dev, _) = make(Some(cut));
+        for torn in [false, true] {
+            let img = dev.crash_image(&mut rng, torn).into_image();
+            let mut fs = check_lived_in(img, home, docs);
+            let volumes = fs.volumes().unwrap().len();
+            leftovers += usize::from(volumes == 2 && gens(&mut fs).len() == 5);
+            for _ in 0..tfs::format::RING_SLOTS {
+                fs.commit().unwrap();
+            }
+            fs.tree().retire_key_gens().unwrap();
+            assert_eq!(gens(&mut fs).len(), 1 + volumes, "cut {cut}, torn {torn}");
+            check_lived_in(fs.into_device().into_image(), home, docs);
+        }
+    }
+    assert!(leftovers > 0, "no cut left a key without a volume");
+}
+
+/// The power goes at every write while the unused keys are removed.
+#[test]
+fn a_crash_while_keys_are_removed_loses_nothing() {
+    let (image, home, docs) = lived_in(44);
+    let mut fs = on_crash_device(&image, 45);
+    for _ in 0..tfs::format::RING_SLOTS {
+        fs.commit().unwrap();
+    }
+    let image = fs.into_device().durable_image();
+    let retire = |cut: Option<u64>| {
+        let mut fs = on_crash_device(&image, 46);
+        let start = fs.tree().pool().device_mut().unwrap().ops();
+        if let Some(cut) = cut {
+            fs.tree().pool().device_mut().unwrap().cut_power_after(cut);
+        }
+        let removed = fs.tree().retire_key_gens();
+        assert_eq!(removed.is_ok(), cut.is_none());
+        assert!(cut.is_some() || removed == Ok(1));
+        (fs.into_device(), start)
+    };
+    let (complete, start) = retire(None);
+    assert!(complete.ops() > start);
+    let mut rng = SimRng::new(47);
+    for cut in start..complete.ops() {
+        let (dev, _) = retire(Some(cut));
+        for torn in [false, true, true, true] {
+            let img = dev.crash_image(&mut rng, torn).into_image();
+            check_lived_in(img, home, docs);
+        }
+    }
+    check_lived_in(complete.durable_image().into_image(), home, docs);
+}
+
+/// A removed volume's key stays while a transaction that has the volume can still be mounted,
+/// and while a superblock copy is damaged, which may hide one.
+#[test]
+fn an_unused_key_stays_while_there_is_doubt() {
+    let (image, home, docs) = lived_in(48);
+    let mut fs = check_lived_in(image.into_image(), home, docs);
+    assert_eq!(fs.tree().retire_key_gens(), Ok(0), "still in the ring");
+    for _ in 0..tfs::format::RING_SLOTS {
+        fs.commit().unwrap();
+    }
+    let geometry = fs.tree().pool().label().geometry;
+    let slot = tfs::format::Uberblock::slot_for(fs.tree().pool().txg());
+    let mut img = fs.into_device().into_image();
+    img[(geometry.ring_b.start as usize + slot as usize) * tfs::format::BLOCK_SIZE + 100] ^= 1;
+    let mut fs = check_lived_in(img, home, docs);
+    assert_eq!(gens(&mut fs).len(), 4);
+    assert_eq!(fs.tree().retire_key_gens(), Ok(0), "a damaged superblock");
+    for _ in 0..tfs::format::RING_SLOTS {
+        fs.commit().unwrap();
+    }
+    assert_eq!(fs.tree().retire_key_gens(), Ok(1));
+    check_lived_in(fs.into_device().into_image(), home, docs);
+}
+
+/// Volumes can come and go for ever: when the key table is full, the keys of removed ones make
+/// room.
+#[test]
+fn a_full_key_table_makes_room() {
+    let (image, home, docs) = lived_in(49);
+    let mut fs = check_lived_in(image.into_image(), home, docs);
+    for i in 0..MAX_ENTRIES as u64 + 40 {
+        let vol = fs
+            .create_volume(b"passing", [5; 16], salt(1000 + i))
+            .unwrap_or_else(|e| panic!("volume {i}: {e:?}"));
+        fs.commit().unwrap();
+        fs.remove_volume(vol).unwrap();
+        fs.commit().unwrap();
+    }
+    assert!(gens(&mut fs).len() <= MAX_ENTRIES);
+    check_lived_in(fs.into_device().into_image(), home, docs);
+}
+
 /// `try_unlock` gives the device back after a wrong secret, unchanged, so a disk behind a
 /// one-client driver can be tried again; the right secret then mounts it.
 #[test]

@@ -473,14 +473,16 @@ returns the count; `Fs::read` is a wrapper that allocates only up to the end of 
 chunks are found by a range query, one lookup per stored chunk, so holes cost no lookups. Memory
 per call is the caller's buffer plus one stored chunk. tfs-server still uses `Fs::read`; moving
 it to `read_into` is a follow-up.
-* A crash after the key area is flushed and before the new superblock is published can
-  leave an unused volume key generation in the table. Reclaiming that entry is a follow-up.
 * **TFS-020 (open, low priority): temporary HKDF/HMAC buffers.** SHA-384 clears the
 keyed digest states on drop. Temporary key-derived buffers in HKDF-Extract, HKDF-Expand,
 and HMAC still need explicit wiping. See [issue #140](https://github.com/PsychoTed/Toren-OS/issues/140).
-* **TFS-024 (open, low priority): unused volume keys after a crash.** An interruption
-  between the key-area flush and superblock publication can leave a volume key without a
-  committed volume. See [issue #147](https://github.com/PsychoTed/Toren-OS/issues/147).
+* **TFS-024 (fixed): unused volume keys.** An interruption between the key-area flush and the
+  superblock leaves a key without a volume, and a removed volume leaves its key.
+  `Tree::retire_key_gens` removes a generation when no block of any transaction in the superblock
+  ring uses it, snapshots included, and it is not the newest one of the pool or of an owner that has a
+  subtree in one of them. In doubt it stays: nothing is removed after a read error, or while a copy of
+  a superblock is damaged or unreadable. It runs after re-encryption, and when a new volume finds the
+  key table full. The format is unchanged.
 * **Encryption, what step 1 (format v0.10) leaves open.** (a) Mounting needs every key the pool
 uses, because the allocator is rebuilt by walking all trees and their child pointers sit in sealed
 nodes. A volume that stays locked while the pool is mounted (Vault Lock, CRYPTO.md) therefore needs
