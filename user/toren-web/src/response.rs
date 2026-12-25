@@ -52,23 +52,113 @@ pub fn get(
     collect(most, || stream.receive())
 }
 
-/// `more` gives the next bytes, none at the end.
-fn collect(most: usize, mut more: impl FnMut() -> Result<Vec<u8>, u32>) -> Result<Response, u32> {
-    let mut bytes = Vec::new();
-    let (end, status, length) = loop {
-        if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
-            let (status, length) = head(&bytes[..end]).ok_or(why::ANSWER)?;
-            break (end, status, length);
+/// Several files of one server, one after the other over the same connection.
+pub struct Server<'a> {
+    service: Endpoint,
+    /// Its path is what the paths of all files begin with.
+    page: Page<'a>,
+    stream: Option<Stream>,
+}
+
+impl<'a> Server<'a> {
+    pub fn new(service: Endpoint, page: Page<'a>) -> Self {
+        Server {
+            service,
+            page,
+            stream: None,
         }
-        let piece = more()?;
-        if piece.is_empty() || bytes.len() > HEAD_MAX {
+    }
+
+    /// Asks for the file at `path` and hands its bytes to `give` as they come. Any status but 200 is an error
+    /// (`why::ANSWER`, or `ERR_NOT_FOUND` for 404), and so is a file with more than `most` bytes (`ERR_TOO_LONG`), which
+    /// can be seen late. The outer error is the connection's, the inner one what `give` said.
+    pub fn get<E>(
+        &mut self,
+        path: &str,
+        most: u64,
+        give: &mut dyn FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<Result<(), E>, u32> {
+        let page = &self.page;
+        let question = [
+            "GET ",
+            page.path,
+            path,
+            " HTTP/1.1\r\nHost: ",
+            page.place,
+            "\r\n\r\n",
+        ]
+        .concat();
+        let mut old = self.stream.take();
+        let (mut stream, first) = loop {
+            let is_old = old.is_some();
+            let mut stream = match old.take() {
+                Some(stream) => stream,
+                None => Stream::open(self.service, page)?,
+            };
+            let first = stream
+                .send(question.as_bytes())
+                .and_then(|()| stream.receive());
+            match first {
+                Ok(first) if !first.is_empty() => break (stream, first),
+                // The server hung up in the meantime. It may, and says nothing of it.
+                _ if is_old => {}
+                Ok(_) => return Err(why::CUT),
+                Err(code) => return Err(code),
+            }
+        };
+        let mut first = Some(first);
+        let more = || first.take().map_or_else(|| stream.receive(), Ok);
+        let (given, can_go_on) = pass_on(most, more, give)?;
+        if can_go_on {
+            self.stream = Some(stream);
+        }
+        Ok(given)
+    }
+}
+
+/// Reads one answer and hands out its content. Also says whether the connection can be used again: only if the server
+/// said how much it sends and stays.
+fn pass_on<E>(
+    most: u64,
+    mut more: impl FnMut() -> Result<Vec<u8>, u32>,
+    give: &mut dyn FnMut(&[u8]) -> Result<(), E>,
+) -> Result<(Result<(), E>, bool), u32> {
+    let (_, status, length, mut piece) = read_head(&mut more)?;
+    match status {
+        200 => {}
+        404 => return Err(np::ERR_NOT_FOUND),
+        _ => return Err(why::ANSWER),
+    }
+    // Without it nobody could tell a whole file from one that was cut.
+    let length = length.ok_or(why::ANSWER)? as u64;
+    if length > most {
+        return Err(np::ERR_TOO_LONG);
+    }
+    let mut left = length;
+    loop {
+        if piece.len() as u64 > left {
+            // More than was asked for.
             return Err(why::ANSWER);
         }
-        bytes.extend_from_slice(&piece);
-    };
-    let mut body = bytes.split_off(end + 4);
-    bytes.truncate(end);
-    let head = String::from_utf8(bytes).map_err(|_| why::ANSWER)?;
+        left -= piece.len() as u64;
+        if !piece.is_empty()
+            && let Err(error) = give(&piece)
+        {
+            return Ok((Err(error), false));
+        }
+        if left == 0 {
+            return Ok((Ok(()), true));
+        }
+        piece = more()?;
+        if piece.is_empty() {
+            return Err(why::CUT);
+        }
+    }
+}
+
+/// `more` gives the next bytes, none at the end.
+fn collect(most: usize, mut more: impl FnMut() -> Result<Vec<u8>, u32>) -> Result<Response, u32> {
+    let (head, status, length, mut body) = read_head(&mut more)?;
     // A server that has said how much it sends does not have to say that it is done.
     while length.is_none_or(|length| body.len() < length) {
         if length.unwrap_or(body.len()) > most {
@@ -90,6 +180,29 @@ fn collect(most: usize, mut more: impl FnMut() -> Result<Vec<u8>, u32>) -> Resul
         return Err(np::ERR_TOO_LONG);
     }
     Ok(Response { status, head, body })
+}
+
+/// The status line and the headers, the status, the length of the content if the server says it, and what came of the content
+/// already.
+type Head = (String, u16, Option<usize>, Vec<u8>);
+
+fn read_head(more: &mut impl FnMut() -> Result<Vec<u8>, u32>) -> Result<Head, u32> {
+    let mut bytes = Vec::new();
+    let (end, status, length) = loop {
+        if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+            let (status, length) = head(&bytes[..end]).ok_or(why::ANSWER)?;
+            break (end, status, length);
+        }
+        let piece = more()?;
+        if piece.is_empty() || bytes.len() > HEAD_MAX {
+            return Err(why::ANSWER);
+        }
+        bytes.extend_from_slice(&piece);
+    };
+    let body = bytes.split_off(end + 4);
+    bytes.truncate(end);
+    let head = String::from_utf8(bytes).map_err(|_| why::ANSWER)?;
+    Ok((head, status, length, body))
 }
 
 /// The status, and the length of the content if the server says it. `None` for what is not HTTP, and for a content in
@@ -156,6 +269,43 @@ mod tests {
         assert_eq!(answer.header("date"), Some("Thu, 24 Dec 2026 10:30:42 GMT"));
         assert_eq!(answer.header("A"), Some("b"));
         assert_eq!(answer.header("C"), None);
+    }
+
+    #[test]
+    fn files_one_after_the_other() {
+        // What is given out, with an answer in pieces of `size` bytes.
+        let pass = |text: &str, size: usize| {
+            let mut pieces = text.as_bytes().chunks(size);
+            let more = || Ok(pieces.next().unwrap_or_default().to_vec());
+            let mut all = Vec::new();
+            let result = pass_on(10, more, &mut |piece| {
+                all.extend_from_slice(piece);
+                if all.contains(&b'!') { Err(()) } else { Ok(()) }
+            });
+            result.map(|r| (r, String::from_utf8(all).unwrap()))
+        };
+        let with = |status: &str, length: &str, content: &str| {
+            format!("HTTP/1.1 {status} x\r\nContent-Length: {length}\r\n\r\n{content}")
+        };
+        for size in [1, 7, 1000] {
+            let good = |text: &str, content: &str| {
+                assert_eq!(pass(text, size), Ok(((Ok(()), true), content.into())));
+            };
+            good(&with("200", "4", "four"), "four");
+            good(&with("200", "0", ""), "");
+            let (stopped, _) = pass(&with("200", "4", "fo!r"), size).unwrap();
+            assert_eq!(stopped, (Err(()), false));
+            for (text, code) in [
+                (with("404", "4", "four"), np::ERR_NOT_FOUND),
+                (with("302", "4", "four"), why::ANSWER),
+                (with("200", "4", "fou"), why::CUT),
+                (with("200", "11", "a"), np::ERR_TOO_LONG),
+                ("HTTP/1.1 200 OK\r\n\r\nfour".into(), why::ANSWER),
+            ] {
+                assert_eq!(pass(&text, size), Err(code), "{text:?} in {size}");
+            }
+        }
+        assert_eq!(pass(&with("200", "4", "fours"), 1000), Err(why::ANSWER));
     }
 
     #[test]

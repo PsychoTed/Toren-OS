@@ -55,6 +55,9 @@ pub const PROTECTED_ROOTS: &[&[u8]] = &[
 /// never sees another app's data. The app's own grant starts below it.
 pub const APPS_ROOT: &[u8] = b"/user/apps";
 
+/// Installed programs (ADR-0065). Whoever installs has the whole folder as a tree, and only one at a time does.
+pub const INSTALLED_ROOT: &[u8] = b"/apps";
+
 /// The home of the one user there is until there are accounts (ADR-0038).
 pub const HOME_ROOT: &[u8] = b"/user";
 

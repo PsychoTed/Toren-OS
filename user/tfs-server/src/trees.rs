@@ -18,7 +18,7 @@ use super::mapped::Mapped;
 use super::{Code, Service, code};
 use crate::access::{self, UNLINKED_ROOT};
 use crate::protocol::{
-    APPEND, ERR_GRANTS_FULL, ERR_INTERNAL, ERR_LOST, ERR_MALFORMED, ERR_NOT_A_DIRECTORY,
+    APPEND, ERR_BUSY, ERR_GRANTS_FULL, ERR_INTERNAL, ERR_LOST, ERR_MALFORMED, ERR_NOT_A_DIRECTORY,
     ERR_NOT_FOUND, FAILURE, KIND_DIR, KIND_FILE, KIND_LINK, KIND_SOCKET, META_SIZE, NO_PERMISSIONS,
     TREE_ADD_NAME, TREE_CREATE, TREE_CREATE_LINK, TREE_HOLD, TREE_LIST, TREE_LOOKUP, TREE_MODIFIED,
     TREE_PERMISSIONS, TREE_READ, TREE_READ_LINK, TREE_RELEASE, TREE_REMOVE, TREE_RENAME, TREE_SIZE,
@@ -34,8 +34,8 @@ use tfs::fs::{DirEntry, FsError, Inode, ObjKind, ROOT_OBJ};
 pub const MAX_TREES: usize = 8;
 /// Objects that one client can hold.
 const MAX_HELD: usize = 4096;
-/// Objects that are known without being held. The client looks a path up again for each use, so this
-/// needs to be no more than the parts of a long path.
+/// Objects that are known without being held: the ones that were used last. The client looks a path up again for each use, or
+/// uses the same folder again and again.
 const MAX_RECENT: usize = 4096;
 /// Sockets with names.
 const MAX_SOCKETS: usize = 4096;
@@ -110,12 +110,23 @@ impl Trees {
 }
 
 impl Tree {
-    fn knows(&self, node: u64) -> bool {
-        node == self.root || self.held.contains(&node) || self.recent.contains(&node)
+    /// Whether the client may name it. One that is used is not forgotten for the next half of [`MAX_RECENT`].
+    fn uses(&mut self, node: u64) -> bool {
+        if node == self.root || self.held.contains(&node) {
+            return true;
+        }
+        let Some(at) = self.recent.iter().rposition(|n| *n == node) else {
+            return false;
+        };
+        if at < self.recent.len() / 2 {
+            self.recent.remove(at);
+            self.recent.push_back(node);
+        }
+        true
     }
 
     fn learn(&mut self, node: u64) {
-        if !self.knows(node) {
+        if !self.uses(node) {
             if self.recent.len() >= MAX_RECENT {
                 self.recent.pop_front();
             }
@@ -210,6 +221,11 @@ impl<D: BlockDevice> Service<D> {
         let root = fs.resolve(vol, path).map_err(code)?;
         if fs.stat(vol, root).map_err(code)?.kind != ObjKind::Dir {
             return Err(ERR_NOT_A_DIRECTORY);
+        }
+        // Two that install at once would remove what the other has not finished.
+        let is_apps = fs.resolve(vol, access::INSTALLED_ROOT) == Ok(root);
+        if is_apps && self.trees.list.values().any(|tree| tree.root == root) {
+            return Err(ERR_BUSY);
         }
         // Made now, so that removing a file later needs no room for it.
         let made = self.unlinked_folder(true).map(drop);
@@ -500,15 +516,15 @@ impl<D: BlockDevice> Service<D> {
         out: &mut [u8],
         now_ns: u64,
     ) -> Result<usize, Code> {
-        let tree = self.trees.list.get(&id).ok_or(ERR_INTERNAL)?;
+        let tree = self.trees.list.get_mut(&id).ok_or(ERR_INTERNAL)?;
         if tree.lost {
             return Err(ERR_LOST);
         }
         let (fs, vol) = (self.fs.as_mut().ok_or(ERR_INTERNAL)?, self.vol);
         fs.set_time(now_ns);
         let mut fields = Fields(payload);
-        let known = |node: u64| {
-            if tree.knows(node) {
+        let mut known = |node: u64| {
+            if tree.uses(node) {
                 Ok(node)
             } else {
                 Err(ERR_NOT_FOUND)
@@ -636,7 +652,7 @@ impl<D: BlockDevice> Service<D> {
     ) -> Result<usize, Code> {
         self.forget_read();
         let (fs, vol) = (self.fs.as_mut().ok_or(ERR_INTERNAL)?, self.vol);
-        let tree = self.trees.list.get(&id).ok_or(ERR_INTERNAL)?;
+        let tree = self.trees.list.get_mut(&id).ok_or(ERR_INTERNAL)?;
         let mut bytes = 0;
         // What a write or a new size changed.
         let mut range = None;
@@ -698,7 +714,7 @@ impl<D: BlockDevice> Service<D> {
             }
             TREE_ADD_NAME => {
                 let folder = fields.u64()?;
-                if !tree.knows(folder) {
+                if !tree.uses(folder) {
                     return Err(ERR_NOT_FOUND);
                 }
                 // One without a name does not get one again, as on Linux.
@@ -717,7 +733,7 @@ impl<D: BlockDevice> Service<D> {
             }
             TREE_RENAME => {
                 let to = fields.u64()?;
-                if !tree.knows(to) {
+                if !tree.uses(to) {
                     return Err(ERR_NOT_FOUND);
                 }
                 let name = fields.counted()?;
@@ -769,5 +785,24 @@ impl<D: BlockDevice> Service<D> {
             self.lose();
         }
         code(e)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Tree;
+
+    /// Whoever fills a folder names it for each file, and it is the oldest thing that the server knows of.
+    #[test]
+    fn a_folder_in_use_is_not_forgotten() {
+        let mut tree = Tree::default();
+        let (used, unused) = (1, 2);
+        tree.learn(used);
+        tree.learn(unused);
+        for file in 100..5100 {
+            tree.learn(file);
+            assert!(tree.uses(used), "at {file}");
+        }
+        assert!(!tree.uses(unused));
     }
 }

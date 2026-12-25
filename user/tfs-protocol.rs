@@ -65,7 +65,7 @@ pub const GRANT_OBJECT: u32 = 13;
 /// Only on `tfs`: path of a folder. Reply: `u64 node` of that folder, and one capability
 /// (attached) for the tree ops below, which reach everything in the folder and nothing else.
 /// Refused for a folder with a protected directory in it, so also for `/`.
-/// `ERR_GRANTS_FULL` when the server serves too many trees.
+/// `ERR_GRANTS_FULL` when the server serves too many trees, and `ERR_BUSY` for `/apps` while another client has it.
 pub const TREE: u32 = 14;
 /// Ops 15-18: snapshots of the user's own changes to the system (ADR-0064 section 4), never of the
 /// user's files. Only unbadged on `tfs-powerbox`.

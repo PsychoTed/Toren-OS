@@ -1,0 +1,19 @@
+[package]
+name = "packages"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[features]
+# Installs from the repository of toren-flatpak's tests, on the server of the QEMU case `usb-net`. Never in an image that
+# somebody uses.
+test-repository = []
+
+[target.'cfg(target_os = "none")'.dependencies]
+libtoren = { path = "../libtoren" }
+linked_list_allocator = { version = "0.10", default-features = false }
+toren-flatpak = { path = "../toren-flatpak" }
+toren-net = { path = "../toren-net" }
+toren-packages = { path = "../toren-packages" }
+toren-web = { path = "../toren-web" }

@@ -93,7 +93,8 @@ def main():
         def command(line):
             start = len(text())
             for key in line:
-                send(f"sendkey {KEYS.get(key, key)} 40")
+                name = f"shift-{key.lower()}" if key.isupper() else KEYS.get(key, key)
+                send(f"sendkey {name} 40")
             send("sendkey ret 40")
             return start
 
@@ -126,6 +127,26 @@ def main():
             wait_for(rb"\nnot the end\n.*the connection ended early.*\ntoren:/>", start, 60)
             start = command(f"fetch https://{SERVER}:444/a")
             wait_for(REFUSED, start, 60)
+
+        def apps():
+            """The app of toren-flatpak's test repository, with its runtime: installed, there, and removed."""
+            app = "org.example.Hello"
+            start = command("apps find example")
+            wait_for(rf"\n[+?] {re.escape(app)}  1 MB\n(.*\n)*toren:/>".encode(), start, 60)
+            start = command(f"apps install {app}")
+            wait_for(rf"\n[+?] {re.escape(app)}\n(.*\n)*{re.escape(app)}: installed\ntoren:/>".encode(), start, 60)
+            start = command("apps list")
+            wait_for(rf"\n{re.escape(app)}  \(org.example.Platform/x86_64/1\)\ntoren:/>".encode(), start, 30)
+            start = command(f"apps install {app}")
+            wait_for(rb": the newest version is already installed\ntoren:/>", start, 30)
+            start = command(f"apps remove {app}")
+            wait_for(rb": removed\ntoren:/>", start, 30)
+            start = command("ls /apps/runtimes")
+            wait_for(rb"\ntoren:/>", start, 30)
+            if b"example" in text()[start:].split(b"\n", 1)[1]:
+                raise ValueError("the runtime is still there, and no app needs it")
+            start = command("apps install org.example.Nothing")
+            wait_for(rb"no such app.*\ntoren:/>", start, 30)
 
         def linux():
             start = command(f"linux linux-network get {SERVER}:80")
@@ -171,6 +192,8 @@ def main():
             encrypted()
             step("the certificate refused" if guest else "the same over https, and another authority refused")
             if not guest:
+                apps()
+                step("an app installed, listed and removed")
                 linux()
                 step("the same for a Linux program")
                 serve()

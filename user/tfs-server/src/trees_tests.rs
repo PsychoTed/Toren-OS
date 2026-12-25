@@ -5,8 +5,8 @@
 use super::*;
 use crate::files::{Disk, Service as Channel};
 use crate::protocol::{
-    ERR_GRANTS_FULL, ERR_LOST, KIND_FILE, MAP_OR_COPY, SHARED_BYTES, TREE_CREATE, TREE_HOLD,
-    TREE_LOOKUP, TREE_READ, TREE_STAT, TREE_SYNC, TREE_WRITE,
+    ERR_BUSY, ERR_GRANTS_FULL, ERR_LOST, KIND_FILE, MAP_OR_COPY, SHARED_BYTES, TREE_CREATE,
+    TREE_HOLD, TREE_LOOKUP, TREE_READ, TREE_STAT, TREE_SYNC, TREE_WRITE,
 };
 use crate::service::mapped::{PARTS_FOR_COPIES, Pages};
 use alloc::rc::Rc;
@@ -145,6 +145,22 @@ fn trees_are_refused_where_they_could_show_too_much() {
     }
     let more = service.open_tree(trees::MAX_TREES, b"/linux", 5);
     assert_eq!(more, Err(ERR_GRANTS_FULL));
+}
+
+#[test]
+fn one_at_a_time_installs() {
+    let shared = service();
+    let (service, _) = &mut *shared.borrow_mut();
+    let make =
+        |fs: &mut tfs::fs::Fs<MemDevice>, vol, dir, name: &[u8]| fs.mkdir(vol, dir, name).map(drop);
+    service.mutate(b"/apps", make).unwrap();
+    service.mutate(b"/apps/linux", make).unwrap();
+    service.open_tree(0, b"/apps", 5).unwrap();
+    assert_eq!(service.open_tree(1, b"/apps/", 5), Err(ERR_BUSY));
+    // Who only runs a program has a folder further down.
+    service.open_tree(1, b"/apps/linux", 5).unwrap();
+    service.close_tree(0);
+    service.open_tree(0, b"/apps", 5).unwrap();
 }
 
 /// What was removed stays for those who hold it, whoever removed it, and leaves nothing behind.

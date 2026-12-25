@@ -105,6 +105,7 @@ USB adapter / phone          Linux driver VM         native driver, if any
 * **`fetch` is a program of its own** (`user/fetch`), because what a server sends is a stranger's: it gets a capability for the
   internet and the home network, the page's address, and nothing else. What it receives is written as plain text, without control characters. Its
   exit code tells the shell what went wrong. `toren-net` (calls, no heap) and `toren-web` (connections with or without TLS) are for other programs too.
+* **`packages`** does the same for the shell command `apps` ([ADR-0065](adr/0065-an-app-library-with-flathub.md)): it gets the internet, not the home network, and the folder `/apps`.
 * **An app** gets the internet when its manifest asks for `network` (apps/README.md). The kernel makes the capability, with
   the one right `connect` and a number of the app's own in the badge.
 * **The weather app** (`apps/weather`) is the first one. `user/toren-weather` asks for the forecast and reads the answer, and has no

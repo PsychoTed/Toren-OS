@@ -1,0 +1,529 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! With the repository that Flatpak's own tools made for `toren-flatpak`, and a disk in memory.
+
+use super::*;
+use std::collections::{BTreeMap, VecDeque};
+use std::fs;
+use std::path::PathBuf;
+
+const HELLO: &str = "org.example.Hello";
+const OTHER: &str = "org.example.Other";
+const PLATFORM: &str = "org.example.Platform";
+const NOW: u64 = 1_900_000_000;
+const SPARE: u64 = 64 << 20;
+
+fn fixture() -> PathBuf {
+    [env!("CARGO_MANIFEST_DIR"), "../toren-flatpak/tests"]
+        .iter()
+        .collect()
+}
+
+fn keys() -> Keys {
+    Keys::parse(&fs::read(fixture().join("key.gpg")).unwrap()).unwrap()
+}
+
+/// Sends the files in pieces, and counts them.
+#[derive(Default)]
+struct Files {
+    asked: Vec<String>,
+    /// Sent instead of the file.
+    instead: BTreeMap<String, Vec<u8>>,
+    /// Hangs up after so many files.
+    ends: Option<usize>,
+}
+
+impl Server for Files {
+    fn get(
+        &mut self,
+        path: &str,
+        most: u64,
+        give: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        if self.ends == Some(self.asked.len()) {
+            return Err(Error::Server(1));
+        }
+        self.asked.push(path.into());
+        let data = match self.instead.get(path) {
+            Some(data) => data.clone(),
+            None => {
+                fs::read(fixture().join("repository").join(path)).map_err(|_| Error::Server(404))?
+            }
+        };
+        assert!(data.len() as u64 <= most, "{path}");
+        data.chunks(1000).try_for_each(give)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Thing {
+    Folder(BTreeMap<String, Node>),
+    File(bool, Vec<u8>),
+    Link(String),
+}
+
+const NO_ROOM: Error = Error::Disk(7);
+/// How many numbers the disk remembers.
+const KNOWN: usize = 5;
+
+/// Stricter than the file service: numbers that were not used for a short while are forgotten.
+struct Memory {
+    things: BTreeMap<Node, Thing>,
+    next: Node,
+    known: VecDeque<Node>,
+    /// Changes that are left before the disk fails.
+    changes: Option<usize>,
+    free: u64,
+}
+
+impl Memory {
+    fn new() -> Self {
+        Memory {
+            things: BTreeMap::from([(0, Thing::Folder(BTreeMap::new()))]),
+            next: 1,
+            known: VecDeque::new(),
+            changes: None,
+            free: 1 << 40,
+        }
+    }
+
+    fn know(&mut self, node: Node) -> Node {
+        self.known.retain(|n| *n != node);
+        self.known.push_back(node);
+        if self.known.len() > KNOWN {
+            self.known.pop_front();
+        }
+        node
+    }
+
+    fn thing(&mut self, node: Node) -> &mut Thing {
+        assert!(
+            node == 0 || self.known.contains(&node),
+            "a number that was forgotten"
+        );
+        if node != 0 {
+            self.know(node);
+        }
+        self.things.get_mut(&node).unwrap()
+    }
+
+    fn folder(&mut self, node: Node) -> &mut BTreeMap<String, Node> {
+        match self.thing(node) {
+            Thing::Folder(names) => names,
+            other => panic!("not a folder: {other:?}"),
+        }
+    }
+
+    fn change(&mut self) -> Result<()> {
+        if let Some(left) = &mut self.changes {
+            *left = left.checked_sub(1).ok_or(NO_ROOM)?;
+        }
+        Ok(())
+    }
+
+    fn add(&mut self, folder: Node, name: &str, thing: Thing) -> Result<Node> {
+        self.change()?;
+        let node = self.next;
+        if self.folder(folder).contains_key(name) {
+            return Err(Error::Disk(3));
+        }
+        self.folder(folder).insert(name.into(), node);
+        self.next += 1;
+        self.things.insert(node, thing);
+        Ok(self.know(node))
+    }
+
+    /// Everything, as `x path size`.
+    fn show(&self) -> Vec<String> {
+        fn into(disk: &Memory, node: Node, path: &str, out: &mut Vec<String>) {
+            match &disk.things[&node] {
+                Thing::Folder(names) => {
+                    out.push(format!("d {path}"));
+                    for (name, node) in names {
+                        into(disk, *node, &format!("{path}/{name}"), out);
+                    }
+                }
+                Thing::File(program, data) => {
+                    let kind = if *program { 'x' } else { '-' };
+                    out.push(format!("{kind} {path} {}", data.len()));
+                }
+                Thing::Link(to) => out.push(format!("l {path} -> {to}")),
+            }
+        }
+        let mut out = Vec::new();
+        into(self, 0, "", &mut out);
+        out
+    }
+}
+
+impl Disk for &mut Memory {
+    fn root(&self) -> Node {
+        0
+    }
+
+    fn lookup(&mut self, folder: Node, name: &str) -> Result<Option<Node>> {
+        let found = self.folder(folder).get(name).copied();
+        Ok(found.map(|node| self.know(node)))
+    }
+
+    fn list(&mut self, folder: Node) -> Result<Vec<(String, bool)>> {
+        let names = self.folder(folder).clone();
+        let is_folder = |node| matches!(self.things[&node], Thing::Folder(_));
+        Ok(names
+            .into_iter()
+            .map(|(name, node)| (name, is_folder(node)))
+            .collect())
+    }
+
+    fn create(&mut self, folder: Node, name: &str, kind: Kind) -> Result<Node> {
+        let thing = match kind {
+            Kind::Folder => Thing::Folder(BTreeMap::new()),
+            Kind::File(program) => Thing::File(program, Vec::new()),
+        };
+        self.add(folder, name, thing)
+    }
+
+    fn create_link(&mut self, folder: Node, name: &str, target: &str) -> Result<()> {
+        self.add(folder, name, Thing::Link(target.into())).map(drop)
+    }
+
+    fn write(&mut self, file: Node, offset: u64, data: &[u8]) -> Result<()> {
+        self.change()?;
+        let Thing::File(_, content) = self.thing(file) else {
+            panic!("not a file");
+        };
+        let end = offset as usize + data.len();
+        content.resize(content.len().max(end), 0);
+        content[offset as usize..end].copy_from_slice(data);
+        Ok(())
+    }
+
+    fn read(&mut self, file: Node, most: usize) -> Result<Vec<u8>> {
+        let Thing::File(_, content) = self.thing(file) else {
+            panic!("not a file");
+        };
+        assert!(content.len() <= most);
+        Ok(content.clone())
+    }
+
+    fn make_program(&mut self, file: Node) -> Result<()> {
+        self.change()?;
+        if let Thing::File(program, _) = self.thing(file) {
+            *program = true;
+        }
+        Ok(())
+    }
+
+    fn add_name(&mut self, file: Node, folder: Node, name: &str) -> Result<()> {
+        self.change()?;
+        self.thing(file);
+        assert_eq!(self.folder(folder).insert(name.into(), file), None);
+        Ok(())
+    }
+
+    fn rename(&mut self, from: Node, name: &str, to: Node, new: &str) -> Result<()> {
+        self.change()?;
+        let node = self.folder(from).remove(name).expect("something to move");
+        assert_eq!(self.folder(to).insert(new.into(), node), None);
+        Ok(())
+    }
+
+    fn remove(&mut self, folder: Node, name: &str) -> Result<()> {
+        self.change()?;
+        let node = self
+            .folder(folder)
+            .remove(name)
+            .expect("something to remove");
+        if let Thing::Folder(names) = &self.things[&node] {
+            assert!(names.is_empty(), "{name} is not empty");
+        }
+        Ok(())
+    }
+
+    fn save(&mut self) -> Result<()> {
+        self.change()
+    }
+
+    fn free(&mut self) -> Result<u64> {
+        Ok(self.free)
+    }
+}
+
+/// Does something with the disk, and gives back what was asked of the server too.
+fn with<R>(
+    disk: &mut Memory,
+    server: Files,
+    work: impl FnOnce(&mut Packages<'_, Files, &mut Memory>) -> R,
+) -> (R, Vec<String>) {
+    let keys = keys();
+    let mut packages = Packages {
+        server,
+        disk,
+        keys: &keys,
+        now: NOW,
+        spare: SPARE,
+    };
+    let result = work(&mut packages);
+    (result, packages.server.asked)
+}
+
+fn install(disk: &mut Memory, id: &str) -> Result<bool> {
+    with(disk, Files::default(), |p| p.install(id, &mut |_| ())).0
+}
+
+fn remove(disk: &mut Memory, id: &str) -> Result<()> {
+    with(disk, Files::default(), |p| p.remove(id)).0
+}
+
+fn installed(disk: &mut Memory) -> Vec<String> {
+    let found = with(disk, Files::default(), |p| p.installed()).0.unwrap();
+    found.into_iter().map(|app| app.id).collect()
+}
+
+/// The commit of each, as Flatpak's tools say, and its files as [`Memory::show`] has them.
+fn expected(name: &str) -> (String, Vec<String>) {
+    let text = fs::read_to_string(fixture().join("expected.txt")).unwrap();
+    let mut lines = text.lines().skip_while(|line| !line.starts_with(name));
+    let commit = lines.next().unwrap().split_once(' ').unwrap().1;
+    let files = lines.take_while(|line| line.contains(" /")).map(|line| {
+        let (columns, path) = line.split_once(" /").unwrap();
+        let columns: Vec<_> = columns.split_whitespace().collect();
+        let path = format!("/{path}").trim_end_matches('/').to_string();
+        match (&columns[0][..1], columns[0].ends_with("755")) {
+            ("d", _) => format!("d {path}"),
+            ("l", _) => format!("l {path}"),
+            (_, true) => format!("x {path} {}", columns[3]),
+            _ => format!("- {path} {}", columns[3]),
+        }
+    });
+    let mut files: Vec<_> = files.collect();
+    files.sort();
+    (commit[..16].into(), files)
+}
+
+fn below(disk: &Memory, place: &str) -> Vec<String> {
+    let shown = disk.show().into_iter().filter_map(|line| {
+        let (kind, path) = line.split_once(' ')?;
+        let rest = path.strip_prefix(place)?;
+        (rest.is_empty() || rest.starts_with('/')).then(|| format!("{kind} {rest}"))
+    });
+    let mut shown: Vec<_> = shown.collect();
+    shown.sort();
+    shown
+}
+
+#[test]
+fn an_app_and_its_runtime_come_whole() {
+    let mut disk = Memory::new();
+    assert_eq!(install(&mut disk, HELLO), Ok(true));
+    for (name, place) in [
+        ("app/org.example.Hello", format!("/linux/{HELLO}")),
+        ("runtime/", format!("/runtimes/{PLATFORM}/1")),
+    ] {
+        let (version, files) = expected(name);
+        assert_eq!(below(&disk, &format!("{place}/{version}")), files);
+    }
+    assert_eq!(installed(&mut disk), [HELLO]);
+    assert!(below(&disk, "/.new").is_empty());
+    // Again: nothing is fetched but the index.
+    let again = with(&mut disk, Files::default(), |p| {
+        p.install(HELLO, &mut |_| ())
+    });
+    assert_eq!(again.0, Ok(false));
+    assert_eq!(again.1, ["summary.idx", "summary.idx.sig"]);
+}
+
+#[test]
+fn a_runtime_stays_as_long_as_it_is_needed() {
+    let mut disk = Memory::new();
+    assert_eq!(install(&mut disk, HELLO), Ok(true));
+    let mut said = Vec::new();
+    let (result, asked) = with(&mut disk, Files::default(), |p| {
+        p.install(OTHER, &mut |progress| {
+            if let Progress::EndOfLife { why, .. } = progress {
+                said.push(why.to_string());
+            }
+        })
+    });
+    assert_eq!(result, Ok(true));
+    assert_eq!(said, ["Nobody has time"]);
+    // The index, and the app itself.
+    assert_eq!(asked.len(), 4, "{asked:?}");
+    assert_eq!(installed(&mut disk), [HELLO, OTHER]);
+    assert_eq!(remove(&mut disk, HELLO), Ok(()));
+    assert_eq!(remove(&mut disk, HELLO), Err(Error::NotInstalled));
+    assert_eq!(installed(&mut disk), [OTHER]);
+    assert_eq!(disk.folder_names("/runtimes"), [PLATFORM]);
+    assert_eq!(remove(&mut disk, OTHER), Ok(()));
+    assert!(disk.folder_names("/runtimes").is_empty());
+    assert!(disk.folder_names("/linux").is_empty());
+}
+
+impl Memory {
+    fn folder_names(&self, place: &str) -> Vec<String> {
+        let lines = below(self, place).into_iter();
+        let names = lines.filter_map(|line| line.strip_prefix("d /").map(String::from));
+        names.filter(|name| !name.contains('/')).collect()
+    }
+}
+
+#[test]
+fn an_older_version_is_replaced() {
+    let mut disk = Memory::new();
+    assert_eq!(install(&mut disk, HELLO), Ok(true));
+    let (version, _) = expected("app/org.example.Hello");
+    let folder = with(&mut disk, Files::default(), |p| {
+        p.find_folder(&[APPS], HELLO)
+    })
+    .0;
+    let folder = folder.unwrap().unwrap();
+    (&mut disk)
+        .rename(folder, &version, folder, "0123456789abcdef")
+        .unwrap();
+    assert_eq!(install(&mut disk, HELLO), Ok(true));
+    assert_eq!(disk.folder_names(&format!("/linux/{HELLO}")), [version]);
+}
+
+/// Whatever is interrupted, a folder at an app's place is whole, and the next command goes well.
+#[test]
+fn the_disk_can_fail_at_any_moment() {
+    let mut whole = Memory::new();
+    assert_eq!(install(&mut whole, HELLO), Ok(true));
+    let (version, files) = expected("app/org.example.Hello");
+    let place = format!("/linux/{HELLO}/{version}");
+    let mut failures = 0;
+    for changes in 0.. {
+        let mut disk = Memory::new();
+        disk.changes = Some(changes);
+        let result = install(&mut disk, HELLO);
+        let there = below(&disk, &place);
+        assert!(there.is_empty() || there == files, "after {changes}");
+        disk.changes = None;
+        disk.known.clear();
+        let _ = install(&mut disk, HELLO).unwrap();
+        assert_eq!(disk.show(), whole.show(), "after {changes}");
+        if result.is_ok() {
+            break;
+        }
+        failures += 1;
+    }
+    assert!(failures > 30, "{failures}");
+    for changes in 0.. {
+        let mut disk = Memory::new();
+        assert_eq!(install(&mut disk, HELLO), Ok(true));
+        disk.changes = Some(changes);
+        let result = remove(&mut disk, HELLO);
+        let there = below(&disk, &place);
+        assert!(there.is_empty() || there == files, "after {changes}");
+        disk.changes = None;
+        let again = remove(&mut disk, HELLO);
+        assert!(matches!(again, Ok(()) | Err(Error::NotInstalled)));
+        if result.is_ok() {
+            break;
+        }
+    }
+}
+
+#[test]
+fn the_server_can_hang_up_at_any_file() {
+    for ends in 0.. {
+        let mut disk = Memory::new();
+        let server = Files {
+            ends: Some(ends),
+            ..Files::default()
+        };
+        let (result, _) = with(&mut disk, server, |p| p.install(HELLO, &mut |_| ()));
+        if result.is_ok() {
+            assert!(ends > 5);
+            break;
+        }
+        assert_eq!(result, Err(Error::Server(1)));
+        assert!(installed(&mut disk).is_empty());
+        assert_eq!(install(&mut disk, HELLO), Ok(true));
+    }
+}
+
+#[test]
+fn nothing_that_was_changed_is_installed() {
+    let (_, asked) = with(&mut Memory::new(), Files::default(), |p| {
+        p.install(HELLO, &mut |_| ()).unwrap()
+    });
+    for path in asked {
+        let mut data = fs::read(fixture().join("repository").join(&path)).unwrap();
+        let middle = data.len() / 2;
+        data[middle] ^= 4;
+        let server = Files {
+            instead: BTreeMap::from([(path.clone(), data)]),
+            ..Files::default()
+        };
+        let mut disk = Memory::new();
+        let (result, _) = with(&mut disk, server, |p| p.install(HELLO, &mut |_| ()));
+        assert!(
+            matches!(result, Err(Error::Repository(_))),
+            "{path}: {result:?}"
+        );
+        assert!(installed(&mut disk).is_empty(), "{path}");
+    }
+}
+
+#[test]
+fn an_older_index_is_refused() {
+    let mut disk = Memory::new();
+    assert_eq!(install(&mut disk, HELLO), Ok(true));
+    let file = (&mut disk).lookup(0, INDEX).unwrap().unwrap();
+    (&mut disk)
+        .write(file, 0, &(NOW - 1).to_le_bytes())
+        .unwrap();
+    assert_eq!(install(&mut disk, HELLO), Err(Error::Old));
+}
+
+#[test]
+fn a_full_disk_is_seen_before() {
+    let mut disk = Memory::new();
+    disk.free = SPARE;
+    let (result, asked) = with(&mut disk, Files::default(), |p| {
+        p.install(HELLO, &mut |_| ())
+    });
+    assert!(matches!(result, Err(Error::NoSpace(1..))));
+    assert_eq!(asked.len(), 3);
+}
+
+#[test]
+fn unknown_names() {
+    let mut disk = Memory::new();
+    for id in [
+        "org.example.Nothing",
+        "",
+        "..",
+        "../linux",
+        ".new",
+        PLATFORM,
+    ] {
+        assert_eq!(install(&mut disk, id), Err(Error::Unknown), "{id}");
+        assert_eq!(remove(&mut disk, id), Err(Error::NotInstalled), "{id}");
+    }
+}
+
+#[test]
+fn a_list_says_who_is_known() {
+    let mut disk = Memory::new();
+    let find = |disk: &mut Memory, text: &str| {
+        let (found, asked) = with(disk, Files::default(), |p| p.find(text));
+        let lines = found.unwrap().into_iter();
+        let lines = lines.map(|f| (f.id, f.is_verified, f.is_end_of_life));
+        (lines.collect::<Vec<_>>(), asked.len())
+    };
+    let both = [(HELLO.into(), true, false), (OTHER.into(), false, true)];
+    assert_eq!(find(&mut disk, "EXAMPLE"), (both.to_vec(), 4));
+    // The lists are on the disk now.
+    assert_eq!(find(&mut disk, "hello"), (both[..1].to_vec(), 2));
+    assert_eq!(find(&mut disk, "Platform"), (Vec::new(), 2));
+    // One that was not written whole is fetched again.
+    let name = (&mut disk)
+        .list(0)
+        .unwrap()
+        .into_iter()
+        .find(|n| n.0.starts_with(".list-"));
+    let file = (&mut disk).lookup(0, &name.unwrap().0).unwrap().unwrap();
+    (&mut disk).write(file, 20, &[0; 20]).unwrap();
+    assert_eq!(find(&mut disk, ""), (both.to_vec(), 3));
+}

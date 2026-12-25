@@ -61,7 +61,7 @@ AAVMF      ?= /usr/share/qemu-efi-aarch64/QEMU_EFI.fd
 # flags for static PIE are given here: the kernel loads each program at a random
 # address (docs/ABI.md "Process startup").
 USER_PROGRAMS := elftest
-USER_WORKSPACE_PROGRAMS := ipc-demo-server ipc-demo-client gui-control-server gui-control-client gui-control-client-alt xhci-driver virtio-blk-driver ahci-driver nvme-driver sdhci-driver gem-driver part-server updater tfs-server tfs-client terminal fsread rhai-runner settings-server theme-reader theme-importer shell unlock hello ticker crash acpi-server i2c-hid-driver linux-runtime net-service fetch
+USER_WORKSPACE_PROGRAMS := ipc-demo-server ipc-demo-client gui-control-server gui-control-client gui-control-client-alt xhci-driver virtio-blk-driver ahci-driver nvme-driver sdhci-driver gem-driver part-server updater tfs-server tfs-client terminal fsread rhai-runner settings-server theme-reader theme-importer shell unlock hello ticker crash acpi-server i2c-hid-driver linux-runtime net-service fetch packages
 # The driver VM (docs/DRIVER_VM.md): its program, and the Linux that it runs, which is published apart from Toren and
 # fetched into this directory. `make DRIVER_VM=` leaves both out. Test images have it only where a case needs it.
 DRIVER_VM ?= vendor/driver-vm
@@ -132,7 +132,7 @@ PACKED := build/packed
 SYMBOLS := build/symbols/$(or $(TOREN_COMMIT),unknown)
 QEMU_FLAGS := -M q35 -cpu max -m 512M -cdrom $(ISO) -no-reboot
 
-.PHONY: all driver-vm-guest user user-sse test-fetch test-updater update-file installer esp-image kernel kernel-selftest kernel-cases iso iso-selftest iso-hwtest img-hwtest pack-iso test-secure-boot run run-selftest run-uefi run-serial check-arm user-arm test-arm run-arm kernel-lint app-docs test test-build-checks metrics metrics-add \
+.PHONY: all driver-vm-guest user user-sse test-fetch test-packages test-updater update-file installer esp-image kernel kernel-selftest kernel-cases iso iso-selftest iso-hwtest img-hwtest pack-iso test-secure-boot run run-selftest run-uefi run-serial check-arm user-arm test-arm run-arm kernel-lint app-docs test test-build-checks metrics metrics-add \
         changelog-check changelog-preview changelog-release test-virtual-guest test-virtual-guest-extended test-virtual-guest-restrictions test-virtual-machine \
         test-virtual-guest-emulated test-driver-vm test-driver-vm-emulated test-driver-vm-wifi clean
 
@@ -233,6 +233,13 @@ driver-vm-guest:
 test-fetch:
 	RUSTFLAGS='$(USER_RUSTFLAGS)' cargo build --locked --manifest-path user/Cargo.toml --release --target $(USER_TARGET) --target-dir build/test-fetch -p fetch --features test-authority
 	cp build/test-fetch/$(USER_TARGET)/release/fetch "$(TEST_FETCH)"
+
+# `packages` that installs from the repository in toren-flatpak's tests, for the same case, as the file TEST_PACKAGES, and a
+# `shell` that lets it reach the home network, where the test's server is, as TEST_SHELL.
+test-packages:
+	RUSTFLAGS='$(USER_RUSTFLAGS)' cargo build --locked --manifest-path user/Cargo.toml --release --target $(USER_TARGET) --target-dir build/test-fetch -p packages -p shell --features packages/test-repository,shell/test-repository
+	cp build/test-fetch/$(USER_TARGET)/release/packages "$(TEST_PACKAGES)"
+	cp build/test-fetch/$(USER_TARGET)/release/shell "$(TEST_SHELL)"
 
 # `updater` that trusts the key in the file TEST_UPDATE_KEY too, for the case `update-file` (tests/run.sh), as the file TEST_UPDATER.
 test-updater:

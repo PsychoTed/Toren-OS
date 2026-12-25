@@ -1667,6 +1667,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "packages"
+version = "0.1.0"
+dependencies = [
+ "libtoren",
+ "linked_list_allocator",
+ "toren-flatpak",
+ "toren-net",
+ "toren-packages",
+ "toren-web",
+]
+
+[[package]]
 name = "parse-size"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2560,6 +2572,13 @@ version = "0.1.0"
 dependencies = [
  "libtoren",
  "proptest",
+]
+
+[[package]]
+name = "toren-packages"
+version = "0.1.0"
+dependencies = [
+ "toren-flatpak",
 ]
 
 [[package]]
