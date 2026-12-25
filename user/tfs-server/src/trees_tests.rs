@@ -1085,7 +1085,8 @@ fn a_door_leads_only_to_its_files() {
         files.hold(file);
         file
     };
-    let [read_only, write_only, both, secret] = [&b"r"[..], b"w", b"rw", b"secret"].map(&mut make);
+    let [read_only, write_only, both, unlisted] =
+        [&b"r"[..], b"w", b"rw", b"secret"].map(&mut make);
     let [door, other] = [(); 2].map(|()| shared.borrow_mut().0.open_door(0).unwrap());
     assert!(door != 0 && other != door);
     files.set_door_file(door, read_only, true, false).unwrap();
@@ -1106,7 +1107,7 @@ fn a_door_leads_only_to_its_files() {
                 (read_only, true, false),
                 (write_only, false, true),
                 (both, true, true),
-                (secret, false, false),
+                (unlisted, false, false),
                 (root, false, false),
                 (ROOT_OBJ, false, false),
                 (0, false, false),
