@@ -16,7 +16,7 @@ A Linux guest needs these things that Toren does not have:
 |---|---|---|
 | A guest image | `tools/driver-vm` | Kernel, init program and Wi-Fi login build and run in QEMU. `fetch-firmware.sh` gets the firmware for the Surface Pro 2's Wi-Fi |
 | Handing over a real USB device | `xhci-driver` | Works with QEMU's network adapter and the Surface Pro 2's Wi-Fi ("USB devices" below) |
-| IOMMU: DMA and interrupt remapping, function reset | kernel | Tables are found (DMAR, IVRS), nothing is enforced |
+| IOMMU: DMA and interrupt remapping, function reset | kernel | Intel: DMA and interrupts are checked for Toren's own drivers. AMD: found, not used. No reset yet |
 
 The guest keeps x87/SSE only (AVX stays hidden), which 64-bit Linux accepts.
 

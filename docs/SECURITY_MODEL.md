@@ -48,7 +48,7 @@ Checked against the code on 2026-12-22 (`main` at b76ac40). A row changes in the
 |The kernel cannot run or read program memory by mistake (SMEP, SMAP, UMIP)|Works|Where the CPU has them. The bits are pinned and checked. `security` shows the state.|
 |Guard pages, zeroed memory, overflow checks|Works|Below stacks and before the heap, for every new owner, and in release builds.|
 |Barriers against CPU leaks|Partly|IBPB between programs and buffer clearing (`VERW`) on affected CPUs. On Intel CPUs open to Meltdown a program runs without the kernel in its page tables ([ARCHITECTURE.md](ARCHITECTURE.md#page-table-isolation-meltdown-dos-247)); no attack has been run against it. Meltdown can still reveal where the kernel is. Attacks between two threads of the same core (SMT) are not covered (DOS-267, [#858](https://github.com/PsychoTed/Toren-OS/issues/858)).|
-|Device isolation (IOMMU)|Partly|Intel VT-d: a device reaches only the memory that its driver was given ([ADR-0062](adr/0062-devices-reach-only-their-drivers-memory.md)). Interrupts are not checked yet, so a driver that is taken over can still make its device send any interrupt. Integrated graphics that has a unit of its own is left out; no program is given it. From when the boot loader hands over until Toren turns the units on, a device can reach memory. AMD: found, not used. Tried in QEMU, not yet on real machines.|
+|Device isolation (IOMMU)|Partly|Intel VT-d: a device reaches only the memory that its driver was given ([ADR-0062](adr/0062-devices-reach-only-their-drivers-memory.md)). It sends only the interrupt that the kernel gave it, if the unit can check that; `security` says so. Integrated graphics that has a unit of its own is left out; no program is given it. From when the boot loader hands over until Toren turns the units on, a device can reach memory. AMD: found, not used. Tried in QEMU, not yet on real machines.|
 |Drivers from Linux in a virtual machine|Partly|Linux gets USB devices for the network, over Toren's own USB driver, and never sees an address of Toren's memory. Other cards need device isolation (IOMMU) first. Runs on the ordinary image, on CPUs with VT-x or AMD-V. The kernel that runs the guest is trusted, the guest is not ([DRIVER_VM.md](DRIVER_VM.md)). This is something else than running Linux programs, which needs no virtual machine.|
 
 ### Data and cryptography
@@ -136,9 +136,10 @@ defined in [ADR-0026](adr/0026-user-space-driver-abi.md).
   hotplug on unused ports at boot, and uses AMD SME where available. These measures leave the DMA part of I7 unenforced on
   hardware without effective IOMMU isolation.
 
-Interrupt remapping, TPM and Secure Boot are not used yet, so every machine is Basic for
+TPM and Secure Boot are not used yet, so every machine is Basic for
 now. `security` and `hwinfo` report the tier and its reason (no IOMMU, one that
-is off, one that is on for some devices, or what else is missing), and `security` how many accesses the IOMMU has stopped. Listing DMAR or IVRS is hardware discovery. It does not
+is off, one that is on for some devices or does not check interrupts, or what else is missing), and `security` how many accesses
+and interrupts the IOMMU has stopped. Listing DMAR or IVRS is hardware discovery. It does not
 demonstrate active isolation or qualify a system for Full. Tier selection
 does not block installation.
 

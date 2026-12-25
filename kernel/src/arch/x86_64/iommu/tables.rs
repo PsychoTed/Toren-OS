@@ -50,6 +50,9 @@ pub struct Unit {
     pub covers: Covers,
     /// Intel only.
     pub devices: Vec<Scope>,
+    /// The I/O APICs whose interrupts go through it: the number that the MADT gives each, and the
+    /// one that its messages arrive with. Intel only.
+    pub chips: Vec<(u8, u16)>,
 }
 
 /// Memory that the firmware wants a device to keep reaching (Intel RMRR, AMD IVMD).
@@ -167,16 +170,16 @@ impl Tables {
             // DRHD: a unit.
             0 => {
                 let base = u64_at(entry, 8).ok_or(Error::Entry)?;
-                let (only, devices) = listed(&entry[16..])?;
+                let Listed { covers: only, devices, chips } = listed(&entry[16..])?;
                 let covers = if entry[4] & 1 != 0 { Covers::Rest } else { only };
                 let size = PAGE << (entry[5] & 0xf);
-                self.unit(Unit { segment: u16_at(entry, 6).ok_or(Error::Entry)?, base, size, covers, devices })
+                self.unit(Unit { segment: u16_at(entry, 6).ok_or(Error::Entry)?, base, size, covers, devices, chips })
             }
             // RMRR: the limit is the last address in the range.
             1 => {
                 let base = u64_at(entry, 8).ok_or(Error::Entry)?;
                 let limit = u64_at(entry, 16).ok_or(Error::Entry)?;
-                let (_, devices) = listed(entry.get(24..).ok_or(Error::Entry)?)?;
+                let Listed { devices, .. } = listed(entry.get(24..).ok_or(Error::Entry)?)?;
                 self.range(base, limit.checked_add(1), u16_at(entry, 6).ok_or(Error::Entry)?, devices)
             }
             // The rest is about address translation in devices, NUMA and ACPI names. The
@@ -196,7 +199,7 @@ impl Tables {
                     return Ok(());
                 }
                 // 16 KiB of registers. Those after them are performance counters.
-                self.unit(Unit { segment, base, size: 4 * PAGE, covers: Covers::Listed, devices: Vec::new() })
+                self.unit(Unit { segment, base, size: 4 * PAGE, covers: Covers::Listed, devices: Vec::new(), chips: Vec::new() })
             }
             // IVMD. Neither readable nor writable, or an exclusion range: nothing to keep open.
             0x20..=0x22 => {
@@ -213,9 +216,17 @@ impl Tables {
     }
 }
 
-/// The devices that an entry of Intel's lists, and the same in short.
-fn listed(mut scopes: &[u8]) -> Result<(Covers, Vec<Scope>), Error> {
+/// What an entry of Intel's lists.
+struct Listed {
+    /// The devices in short.
+    covers: Covers,
+    devices: Vec<Scope>,
+    chips: Vec<(u8, u16)>,
+}
+
+fn listed(mut scopes: &[u8]) -> Result<Listed, Error> {
     let mut devices = Vec::new();
+    let mut chips = Vec::new();
     let mut count = 0;
     while !scopes.is_empty() {
         let length = usize::from(*scopes.get(1).ok_or(Error::Entry)?);
@@ -226,7 +237,13 @@ fn listed(mut scopes: &[u8]) -> Result<(Covers, Vec<Scope>), Error> {
         let scope = scopes.get(..length).ok_or(Error::Entry)?;
         scopes = &scopes[length..];
         count += 1;
-        // The other kinds are interrupt controllers, timers and devices that are not on PCI.
+        // An I/O APIC. One behind a bridge is not known from anywhere, so its unit does not get it.
+        if scope[0] == 3 && length == 8 {
+            chips.try_reserve(1).map_err(|_| Error::Memory)?;
+            let number = u16::from(scope[6]) << 3 | u16::from(scope[7] & 7);
+            chips.push((scope[4], u16::from(scope[5]) << 8 | number & 0xff));
+        }
+        // The other kinds are timers and devices that are not on PCI.
         if matches!(scope[0], 1 | 2) {
             let mut path = Vec::new();
             path.try_reserve_exact((length - 6) / 2).map_err(|_| Error::Memory)?;
@@ -240,7 +257,7 @@ fn listed(mut scopes: &[u8]) -> Result<(Covers, Vec<Scope>), Error> {
         [Scope { bridge: false, bus, path }] if count == 1 && path.len() == 1 => Covers::One(*bus, path[0].0, path[0].1),
         _ => Covers::Listed,
     };
-    Ok((covers, devices))
+    Ok(Listed { covers, devices, chips })
 }
 
 #[cfg(test)]
@@ -311,8 +328,9 @@ mod tests {
         // The machine's own devices, and nothing by a way over a bridge.
         assert!(!intel.units[0].devices.is_empty() && intel.units[0].devices.iter().all(|scope| scope.path.len() == 1));
         assert!(!intel.opt_out && intel.ranges.is_empty());
+        assert_eq!(intel.units[0].chips, [(0, 0xff00)]);
         let amd = parse(Vendor::Amd, QEMU_IVRS).unwrap();
-        assert_eq!(amd.units, [Unit { segment: 0, base: 0xfed8_0000, size: 4 * PAGE, covers: Covers::Listed, devices: vec![] }]);
+        assert_eq!(amd.units, [Unit { segment: 0, base: 0xfed8_0000, size: 4 * PAGE, covers: Covers::Listed, devices: vec![], chips: vec![] }]);
         assert_eq!(amd.units_seen, 1);
     }
 
@@ -328,6 +346,7 @@ mod tests {
         assert!(found.interrupts);
         assert_eq!(found.units[0].covers, Covers::One(0, 2, 0));
         assert_eq!(found.units[1].covers, Covers::Rest);
+        assert_eq!((&found.units[0].chips[..], &found.units[1].chips[..]), (&[][..], &[(2, 0xf0f8)][..]));
         assert_eq!(found.ranges, [Range { base: 0x7a00_0000, end: 0x7a02_0000, segment: 0, devices: vec![Scope { bridge: false, bus: 0, path: vec![(0x14, 0)] }] }]);
     }
 
@@ -342,6 +361,9 @@ mod tests {
         // Behind a bridge, next to an interrupt controller that is not a device.
         let found = parse(Vendor::Intel, &table(0, &[&drhd(0, PAGE, &[3, 8, 0, 0, 2, 0xf0, 31, 0, 2, 10, 0, 0, 0, 0, 1, 0, 3, 1])])).unwrap();
         assert_eq!(found.units[0].devices, [Scope { bridge: true, bus: 0, path: vec![(1, 0), (3, 1)] }]);
+        // An I/O APIC behind a bridge.
+        let found = parse(Vendor::Intel, &table(0, &[&drhd(0, PAGE, &[3, 10, 0, 0, 2, 0, 1, 0, 3, 1])])).unwrap();
+        assert_eq!(found.units[0].chips, []);
     }
 
     #[test]

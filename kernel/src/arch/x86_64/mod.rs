@@ -113,6 +113,7 @@ pub use apic::user_counter;
 pub fn show_pixels(_from: *const u8, _len: usize) {}
 
 pub(super) use iommu::{address as dma_address, attach as dma_attach, detach as dma_detach, passes as dma_passes};
+pub(super) use iommu::{message as irq_message, silence as irq_silence};
 #[cfg(feature = "selftest")]
 pub(super) use iommu::translates as dma_translates;
 
