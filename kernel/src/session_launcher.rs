@@ -41,6 +41,9 @@ pub(super) const GRANT_NETWORK: u32 = 1 << 6;
 /// `usage` (ADR-0027 item 6): the app may see which programs run and how much processor time and memory they
 /// use. The desktop's build gives it to the Performance app only.
 pub(super) const GRANT_USAGE: u32 = 1 << 7;
+/// `log-read` (ADR-0046 section 6): the app may read the events, the system log and the hardware log. The
+/// desktop's build gives it to the Event Viewer only.
+pub(super) const GRANT_LOG_READ: u32 = 1 << 8;
 const GRANTS: u32 = GRANT_SETTINGS_READ
     | GRANT_KEYMAP
     | GRANT_FILES
@@ -48,7 +51,8 @@ const GRANTS: u32 = GRANT_SETTINGS_READ
     | GRANT_THEME_IMPORT
     | GRANT_LOGS
     | GRANT_NETWORK
-    | GRANT_USAGE;
+    | GRANT_USAGE
+    | GRANT_LOG_READ;
 /// The longest module name a request may carry (a startup block name).
 const NAME_MAX: usize = 24;
 /// Apps from the launcher that may run at once (ADR-0033 section 8). Each
@@ -441,14 +445,14 @@ fn start_recorded(module: &'static Module, args: &str, grants: &[Grant], record:
 /// Start an app with its window capabilities and the grants its manifest
 /// asks for (`GRANT_*`, ADR-0036): settings read access, the keyboard
 /// layout as its argument, the theme import worker, when `importer` runs, a log worker of its
-/// own, the internet, when the network service runs, and what the programs use.
+/// own, the internet, when the network service runs, what the programs use, and the logs.
 /// Nothing else, whatever the manifest says.
 pub(super) fn start_app(
     module: &'static Module, requested: u32, gui: &[Grant], importer: Option<&Worker>,
     record: Option<&ChildRecordRef>,
 ) -> Result<Arc<Process>, StartError> {
     let mut grants = alloc::vec::Vec::new();
-    grants.try_reserve_exact(gui.len() + 5).map_err(|_| StartError::NoMemory)?;
+    grants.try_reserve_exact(gui.len() + 6).map_err(|_| StartError::NoMemory)?;
     grants.extend(gui.iter().map(|g| Grant { name: g.name, object: g.object.clone(), rights: g.rights, under: g.under, flags: g.flags }));
     if requested & GRANT_SETTINGS_READ != 0 {
         // Get and watch only (GUI-082): an app cannot change the theme or language.
@@ -465,6 +469,9 @@ pub(super) fn start_app(
     if requested & GRANT_USAGE != 0 {
         grants.push(usage_grant().ok_or(StartError::NoMemory)?);
     }
+    if requested & GRANT_LOG_READ != 0 {
+        grants.push(logs_grant().ok_or(StartError::NoMemory)?);
+    }
     let args = if requested & GRANT_KEYMAP != 0 { arch::keymap().code() } else { "" };
     start_recorded(module, args, &grants, record)
 }
@@ -472,6 +479,11 @@ pub(super) fn start_app(
 /// A `system-info` that answers only what [`SystemInfoCap::usage`] allows. The app cannot pass it on.
 fn usage_grant() -> Option<Grant<'static>> {
     SystemInfoCap::usage().map(info_grant)
+}
+
+/// The same for the logs ([`SystemInfoCap::logs`]).
+fn logs_grant() -> Option<Grant<'static>> {
+    SystemInfoCap::logs().map(info_grant)
 }
 
 /// The same for what the desktop's bar shows ([`SystemInfoCap::totals`]).
@@ -673,7 +685,7 @@ pub(crate) fn test() -> bool {
         let parsed = parse(&request_bytes("some-app", all)) == Ok(("some-app", all))
             && parse(&request_bytes("app-2", 0)) == Ok(("app-2", 0))
             && [
-                request_bytes("some-app", 1 << 8),
+                request_bytes("some-app", 1 << 9),
                 request_bytes("some-app", GRANT_FILES_RW),
                 request_bytes(TERMINAL, GRANT_SETTINGS_READ),
                 request_bytes("Some-App", 0),
@@ -684,7 +696,7 @@ pub(crate) fn test() -> bool {
             ]
             .iter()
             .all(|data| parse(data) == Err(syscall::INVALID_ARGUMENT));
-        // What the programs use, and the totals of the desktop's bar, and nothing more: read only, not to be passed on.
+        // What the programs use, the logs, and the totals of the desktop's bar, and nothing more: read only, not to be passed on.
         let limited = |grant: Grant<'_>| {
             let holder = Table::with_owner(0).ok()?;
             let held = holder.insert_root(grant.object.clone(), grant.rights, grant.flags).ok()?;
@@ -695,9 +707,9 @@ pub(crate) fn test() -> bool {
                     && holder.detach(&[held]).is_err(),
             )
         };
-        let (usage, totals) = (limited(usage_grant()?)?, limited(totals_grant()?)?);
-        if !(usage && totals) {
-            crate::test::line(format_args!("session_launcher system info usage={usage} totals={totals}"));
+        let (usage, totals, logs) = (limited(usage_grant()?)?, limited(totals_grant()?)?, limited(logs_grant()?)?);
+        if !(usage && totals && logs) {
+            crate::test::line(format_args!("session_launcher system info usage={usage} totals={totals} logs={logs}"));
         }
         // The window's shell gets the file service, as the screen's does.
         crate::fs::start().ok()?;

@@ -12,6 +12,7 @@ fn main() {
         "app-window",
         "cloud-sun",
         "activity",
+        "scroll-text",
     ] {
         raster(&format!("../../assets/dock/{name}.alpha"), name);
     }
@@ -214,7 +215,7 @@ mod apps {
     /// (docs/ABI.md, "Session launcher"). `window` is the reason an app is
     /// launched from the desktop at all, so it must be asked for.
     /// `home` is `picker::GRANT_HOME`, which the kernel never gets.
-    const GRANTS: [(&str, u32); 10] = [
+    const GRANTS: [(&str, u32); 11] = [
         ("window", 0),
         ("settings-read", 1 << 0),
         ("keymap", 1 << 1),
@@ -224,6 +225,7 @@ mod apps {
         ("logs", 1 << 5),
         ("network", 1 << 6),
         ("usage", 1 << 7),
+        ("log-read", 1 << 8),
         ("home", 1 << 31),
     ];
     /// The one app that may ask the import worker (ADR-0043).
@@ -232,6 +234,8 @@ mod apps {
     const LOGS: &str = "settings";
     /// The one app that may see which programs run (ADR-0027 item 6).
     const USAGE: &str = "usage";
+    /// The one app that may read the logs (ADR-0046 section 6).
+    const LOG_READ: &str = "event-viewer";
     /// The one app that may have the whole home folder (ADR-0045).
     const HOME: &str = "files";
     /// The freedesktop.org main categories (Desktop Menu Specification),
@@ -318,6 +322,7 @@ mod apps {
                     | "app-window"
                     | "cloud-sun"
                     | "activity"
+                    | "scroll-text"
             ),
             "{name}: unknown icon {icon}"
         );
@@ -393,6 +398,11 @@ mod apps {
         assert!(
             bits & 1 << 7 == 0 || id == USAGE,
             "{name}: `usage` is for `{USAGE}` only"
+        );
+        // What it reads stays in its window.
+        assert!(
+            bits & 1 << 8 == 0 || (id == LOG_READ && bits & 1 << 6 == 0),
+            "{name}: `log-read` is for `{LOG_READ}` only, and never with `network`"
         );
         assert!(
             bits & 1 << 31 == 0 || (id == HOME && bits & 1 << 2 == 0),

@@ -547,6 +547,9 @@ pub fn test_case() -> bool {
         ("cap list --json", "\"kind\":\"console\""),
         ("log", "Events since start:"),
         ("log --json", "\"events\":["),
+        // A crash with all of its fields: the reason is the last of six.
+        ("run crash fault", ""),
+        ("log", " reason=null"),
         // The lines of programs are there, with the program (ADR-0046).
         ("log system", on("ahci-driver[", "tfs-server[")),
         ("log system 1", "\n\x1b[90m1/"),
