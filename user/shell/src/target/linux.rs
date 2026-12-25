@@ -37,7 +37,7 @@ use toren_net::{limit, protocol as np};
 
 #[path = "../../../tfs-protocol.rs"]
 #[allow(dead_code)] // Only reading is needed.
-mod protocol;
+pub(super) mod protocol;
 
 macro_rules! out {
     ($s:expr, $($arg:tt)*) => {{ let _ = write!($s.out, $($arg)*); }};
@@ -65,7 +65,7 @@ const FULL_TIME: u64 = 50_000_000;
 /// The longest arguments for the runtime, as long as a line can be and five numbers.
 const ARGUMENTS: usize = LINE_MAX + 80;
 
-enum Failed {
+pub(super) enum Failed {
     Toren(Error),
     Program(BundleError),
     /// The file service's error number.
@@ -229,12 +229,12 @@ pub(super) fn check_folder(tfs: Handle, path: &str) -> Result<(), &'static str> 
     }
 }
 
-/// The folder for Linux programs, made if it is not there, and its object number. Its own function, as
+/// The folder at `path`, made if it is not there, and its object number. Its own function, as
 /// [`read_file`].
 #[inline(never)]
-fn open_folder(tfs: Handle) -> Result<(OwnedHandle, u64), Failed> {
+pub(super) fn open_folder(tfs: Handle, path: &str) -> Result<(OwnedHandle, u64), Failed> {
     let mut buf = [0; MAX_MESSAGE];
-    let path = [FOLDER.as_bytes(), &[]];
+    let path = [path.as_bytes(), &[]];
     match ask(tfs, &mut buf, protocol::MKDIR, path) {
         Ok(_) | Err(Failed::File(protocol::ERR_EXISTS)) => {}
         Err(e) => return Err(e),
@@ -315,9 +315,20 @@ impl Drop for Mapping {
 }
 
 /// A fixed buffer for the arguments.
-struct Arguments {
+pub(super) struct Arguments {
     bytes: [u8; ARGUMENTS],
     len: usize,
+}
+
+impl Arguments {
+    pub(super) const EMPTY: Arguments = Arguments {
+        bytes: [0; ARGUMENTS],
+        len: 0,
+    };
+
+    pub(super) fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..self.len]).unwrap_or_default()
+    }
 }
 
 impl Write for Arguments {
@@ -558,11 +569,8 @@ impl Shell {
             launch::image(launcher, name)?
         };
         let (image, plan) = make_bundle((runtime.handle(), runtime_len), (program.handle(), len))?;
-        let mut line = Arguments {
-            bytes: [0; ARGUMENTS],
-            len: 0,
-        };
-        let (folder, root) = open_folder(tfs)?;
+        let mut line = Arguments::EMPTY;
+        let (folder, root) = open_folder(tfs, FOLDER)?;
         let name = inside.unwrap_or(name);
         let (base, at) = (plan.program_base, plan.program_at);
         let desktop = u8::from(self.windows.is_some());
@@ -571,7 +579,7 @@ impl Shell {
             "{base:x} {at:x} {len:x} {root:x} {desktop} {name} {args}"
         )
         .map_err(|_| Error::InvalidArgument)?;
-        let line = core::str::from_utf8(&line.bytes[..line.len]).unwrap_or_default();
+        let line = line.as_str();
         // The program's copies of itself get them too.
         let shared = |name, handle, rights| SpawnGrant {
             name,
@@ -591,16 +599,12 @@ impl Shell {
         let service = Endpoint(requests.handle()).mint(ask, flags::TRANSFERABLE, 1)?;
         let wake = Notification::create()?;
         let hear = rights::RECEIVE | rights::SEND;
-        let mut service_text = Arguments {
-            bytes: [0; ARGUMENTS],
-            len: 0,
-        };
+        let mut service_text = Arguments::EMPTY;
         let mut keymap = [0; 8];
         let len = launch::keymap(launcher, None, &mut keymap).unwrap_or(0);
         let keymap = core::str::from_utf8(&keymap[..len]).unwrap_or_default();
         write!(service_text, "{root:x} {keymap}").map_err(|_| Error::InvalidArgument)?;
-        let service_line =
-            core::str::from_utf8(&service_text.bytes[..service_text.len]).unwrap_or_default();
+        let service_line = service_text.as_str();
         let own_windows = self.windows.and_then(|w| start_command(w, self.entered));
         let ask_windows = own_windows.as_ref().map(OwnedHandle::handle);
         let windows = SpawnGrant {

@@ -184,6 +184,10 @@ pub(super) fn unbind(config: u64) -> Option<Control> {
     Some(binding.control)
 }
 
+/// Interrupts that came for nobody.
+#[cfg(feature = "selftest")]
+pub(super) static UNCLAIMED: AtomicU64 = AtomicU64::new(0);
+
 pub(super) fn dispatch(slot: usize) {
     dispatch_at(slot, crate::time::ticks());
 }
@@ -193,7 +197,11 @@ fn dispatch_at(slot: usize, tick: u64) {
         let mut routes = ROUTES.lock();
         let Some(binding) = routes.get_mut(slot).and_then(Option::as_mut)
             .and_then(|route| route.binding.as_mut()).filter(|binding| binding.active)
-        else { return };
+        else {
+            #[cfg(feature = "selftest")]
+            UNCLAIMED.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
         match binding.budget.record(tick) {
             Delivery::Notify => {
                 binding.notification.raise(binding.bits);

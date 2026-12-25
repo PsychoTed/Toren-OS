@@ -27,6 +27,7 @@ members = [
     "toren-tls",
     "toren-update", "updater",
     "toren-flatpak",
+    "toren-packages",
     "toren-web",
     "toren-weather",
     "settings-server",
@@ -35,6 +36,7 @@ members = [
     "shell",
     "demos",
     "fetch",
+    "packages",
     "foreign-fs",
     "fsread",
     "rhai-runner",
@@ -64,6 +66,11 @@ opt-level = 3
 [profile.test.package.sha2]
 opt-level = 3
 [profile.test.package.fips205]
+opt-level = 3
+# The tests in toren-packages cut hundreds of installs short.
+[profile.test.package.toren-packages]
+opt-level = 3
+[profile.test.package.toren-flatpak]
 opt-level = 3
 # The damaged-image test in foreign-fs walks whole file systems per case.
 [profile.test.package.foreign-fs]

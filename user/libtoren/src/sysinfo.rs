@@ -32,7 +32,7 @@ pub mod kind {
     pub const HARDWARE_LOG: u64 = 15;
     /// How busy the computer is, in one record that names no program (ABI 0.76).
     pub const TOTALS: u64 = 16;
-    /// The IOMMUs and what they can do (ABI 0.79), and what they do (ABI 0.80).
+    /// The IOMMUs and what they can do (ABI 0.79), and what they do (ABI 0.80 and 0.81).
     pub const IOMMU: u64 = 17;
 }
 

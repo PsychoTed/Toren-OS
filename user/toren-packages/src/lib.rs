@@ -1,0 +1,396 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Installs and removes Linux programs from a Flatpak repository (ADR-0065, step 3), without a network or a disk of its own:
+//! the caller has them ([`Server`], [`Disk`]).
+//!
+//! The disk is the folder `/apps`, and looks like this:
+//!
+//! | Path | |
+//! |---|---|
+//! | `linux/<id>/<version>/` | An app: `metadata`, what it says about itself, and `files`, which it sees as `/app` |
+//! | `runtimes/<id>/<branch>/<version>/` | What several apps share: `files`, which they see as `/usr` |
+//! | `.new/` | What is being installed or removed. Emptied first by every command that changes something |
+//! | `.list-*`, `.verified-*` | The last lists of apps, by their checksums |
+//! | `.index` | When the newest index was signed. An older one is refused from then on |
+//!
+//! A version is the first 16 digits of the commit. An app is moved to its place when all of it is there and on the disk, and
+//! a folder for it that is there is therefore whole.
+#![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
+#![deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+#![cfg_attr(test, allow(clippy::arithmetic_side_effects, clippy::indexing_slicing))]
+
+extern crate alloc;
+
+mod fetch;
+mod place;
+#[cfg(test)]
+mod tests;
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use toren_flatpak::{Checksum, Index, Keys, Manifest, Summary, path, unpack};
+
+/// The processor that the apps are for.
+const PROCESSOR: &str = "x86_64";
+/// What the name of the list with the verified apps begins with.
+const VERIFIED: &str = "verified-";
+const APPS: &str = "linux";
+const RUNTIMES: &str = "runtimes";
+const NEW: &str = ".new";
+const INDEX: &str = ".index";
+/// The index and its signature have a few KiB, the lists a few MiB.
+const INDEX_MAX: usize = 1 << 20;
+const LIST_MAX: usize = 32 << 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// What [`Server`] says.
+    Server(u32),
+    /// What [`Disk`] says.
+    Disk(u32),
+    /// The server sent something that is wrong or that Toren cannot read.
+    Repository(toren_flatpak::Error),
+    /// The server sent an older index than the last time.
+    Old,
+    /// There is no such app on the server.
+    Unknown,
+    NotInstalled,
+    /// The app downloads the rest of itself from its maker.
+    Incomplete,
+    /// Bytes that are missing on the disk.
+    NoSpace(u64),
+}
+
+pub type Result<T> = core::result::Result<T, Error>;
+
+impl From<toren_flatpak::Error> for Error {
+    fn from(error: toren_flatpak::Error) -> Self {
+        Error::Repository(error)
+    }
+}
+
+/// Where the repository is.
+pub trait Server {
+    /// Fetches a file, named from the repository's address, and hands out its bytes as they come. More than `most` are an
+    /// error.
+    fn get(
+        &mut self,
+        path: &str,
+        most: u64,
+        give: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()>;
+}
+
+/// The number of a file or a folder.
+pub type Node = u64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Folder,
+    /// Whether it is a program.
+    File(bool),
+}
+
+/// The folder `/apps`. A number may be forgotten when some thousand others were used since.
+pub trait Disk {
+    fn root(&self) -> Node;
+    fn lookup(&mut self, folder: Node, name: &str) -> Result<Option<Node>>;
+    /// The names in a folder, sorted, and whether each is a folder.
+    fn list(&mut self, folder: Node) -> Result<Vec<(String, bool)>>;
+    /// It is an error if the name is there.
+    fn create(&mut self, folder: Node, name: &str, kind: Kind) -> Result<Node>;
+    fn create_link(&mut self, folder: Node, name: &str, target: &str) -> Result<()>;
+    fn write(&mut self, file: Node, offset: u64, data: &[u8]) -> Result<()>;
+    fn read(&mut self, file: Node, most: usize) -> Result<Vec<u8>>;
+    fn make_program(&mut self, file: Node) -> Result<()>;
+    /// One more name for a file.
+    fn add_name(&mut self, file: Node, folder: Node, name: &str) -> Result<()>;
+    fn rename(&mut self, from: Node, name: &str, to: Node, new: &str) -> Result<()>;
+    /// A file, a link or an empty folder.
+    fn remove(&mut self, folder: Node, name: &str) -> Result<()>;
+    /// Returns when everything until now is on the disk.
+    fn save(&mut self) -> Result<()>;
+    fn free(&mut self) -> Result<u64>;
+}
+
+/// What the user can be shown while it goes on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress<'a> {
+    /// Before anything of the app is fetched: whether Flathub knows who publishes it ([`Found::is_verified`]).
+    Publisher { id: &'a str, is_verified: bool },
+    /// Fetching begins, of an app or of its runtime.
+    Begins { name: &'a str, bytes: u64 },
+    /// So much of it is there.
+    Fetched(u64),
+    /// Nobody looks after the app or the runtime any more, and why.
+    EndOfLife { name: &'a str, why: &'a str },
+}
+
+/// One line of a list of apps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Found {
+    pub id: String,
+    /// Flathub knows who publishes it. Not a promise that it is safe.
+    pub is_verified: bool,
+    /// Bytes on the disk, without the runtime.
+    pub installed: u64,
+    pub is_end_of_life: bool,
+}
+
+/// An app that is there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Installed {
+    pub id: String,
+    pub version: String,
+    /// `org.gnome.Platform/x86_64/51`
+    pub runtime: String,
+}
+
+pub struct Packages<'a, S, D> {
+    pub server: S,
+    pub disk: D,
+    pub keys: &'a Keys,
+    /// Seconds since 1970.
+    pub now: u64,
+    /// Bytes that must stay free besides the content of the files. What the disk itself needs for them comes out of it.
+    pub spare: u64,
+}
+
+impl<S: Server, D: Disk> Packages<'_, S, D> {
+    /// The apps whose id contains `text`, in capitals or not.
+    pub fn find(&mut self, text: &str) -> Result<Vec<Found>> {
+        let index = self.index()?;
+        let (all, verified) = (self.list(&index, "")?, self.list(&index, VERIFIED)?);
+        let text = text.to_ascii_lowercase();
+        let mut found = Vec::new();
+        let mut ids: Vec<&str> = Vec::new();
+        for app in Summary::parse(&verified.0, &verified.1)?.apps()? {
+            ids.extend(app_id(app?.name));
+        }
+        ids.sort_unstable();
+        for app in Summary::parse(&all.0, &all.1)?.apps()? {
+            let app = app?;
+            if let Some(id) = app_id(app.name)
+                && id.to_ascii_lowercase().contains(&text)
+            {
+                found.push(Found {
+                    id: id.into(),
+                    is_verified: ids.binary_search(&id).is_ok(),
+                    installed: app.installed,
+                    is_end_of_life: app.end_of_life.is_some(),
+                });
+            }
+        }
+        Ok(found)
+    }
+
+    /// Installs the newest version of an app and of its runtime, and removes the older ones. `false`: they were there.
+    pub fn install(&mut self, id: &str, show: &mut dyn FnMut(Progress<'_>)) -> Result<bool> {
+        if !is_name(id) {
+            return Err(Error::Unknown);
+        }
+        let index = self.index()?;
+        let (checksum, list) = self.list(&index, "")?;
+        let list = Summary::parse(&checksum, &list)?;
+        let name = format!("app/{id}/{PROCESSOR}/stable");
+        let app = list.find(&name)?.ok_or(Error::Unknown)?;
+        let manifest = Manifest::new(app.manifest);
+        if manifest.get("Extra Data", "uri").is_some() {
+            return Err(Error::Incomplete);
+        }
+        let wanted = manifest.runtime().and_then(runtime);
+        let (base, branch) = wanted.ok_or(BAD)?;
+        let runtime_name = format!("runtime/{base}/{PROCESSOR}/{branch}");
+        let shared = list.find(&runtime_name)?.ok_or(BAD)?;
+
+        self.clean()?;
+        let runtime_place = [RUNTIMES, base, branch];
+        let app_place = [APPS, id];
+        let mut missing = Vec::new();
+        for (app, place) in [(&shared, &runtime_place[..]), (&app, &app_place)] {
+            if self.find_folder(place, &version(&app.commit))?.is_none() {
+                missing.push((app, place));
+            }
+        }
+        let needed = missing.iter().map(|(app, _)| app.installed);
+        let needed = needed.fold(self.spare, u64::saturating_add);
+        let free = self.disk.free()?;
+        if !missing.is_empty() && needed > free {
+            return Err(Error::NoSpace(needed.saturating_sub(free)));
+        }
+        if missing.iter().any(|(_, place)| *place == app_place) {
+            let (checksum, verified) = self.list(&index, VERIFIED)?;
+            let is_verified = Summary::parse(&checksum, &verified)?.find(&name)?.is_some();
+            show(Progress::Publisher { id, is_verified });
+        }
+        for (app, place) in &missing {
+            self.fetch(app, place, show)?;
+        }
+        for (app, place) in &missing {
+            self.keep_only(place, &version(&app.commit))?;
+        }
+        self.remove_unused_runtimes()?;
+        self.clean()?;
+        Ok(!missing.is_empty())
+    }
+
+    /// Removes an app, and its runtime if no other app needs it. The user's data is elsewhere, and stays.
+    pub fn remove(&mut self, id: &str) -> Result<()> {
+        if !is_name(id) {
+            return Err(Error::NotInstalled);
+        }
+        self.clean()?;
+        let root = self.disk.root();
+        let apps = self.disk.lookup(root, APPS)?.ok_or(Error::NotInstalled)?;
+        self.disk.lookup(apps, id)?.ok_or(Error::NotInstalled)?;
+        self.discard(&[APPS], id)?;
+        self.remove_unused_runtimes()?;
+        self.clean()
+    }
+
+    pub fn installed(&mut self) -> Result<Vec<Installed>> {
+        let root = self.disk.root();
+        let mut found = Vec::new();
+        let Some(apps) = self.disk.lookup(root, APPS)? else {
+            return Ok(found);
+        };
+        for (id, _) in self.disk.list(apps)? {
+            let Some(app) = self.disk.lookup(apps, &id)? else {
+                continue;
+            };
+            for (version, _) in self.disk.list(app)? {
+                let runtime = self.runtime_of(app, &version)?;
+                let id = id.clone();
+                found.push(Installed {
+                    id,
+                    version,
+                    runtime,
+                });
+            }
+        }
+        Ok(found)
+    }
+
+    fn runtime_of(&mut self, app: Node, version: &str) -> Result<String> {
+        let folder = self.disk.lookup(app, version)?.ok_or(GONE)?;
+        let file = self.disk.lookup(folder, "metadata")?.ok_or(GONE)?;
+        let text = self.disk.read(file, INDEX_MAX)?;
+        let text = String::from_utf8(text).map_err(|_| GONE)?;
+        Ok(Manifest::new(&text).runtime().unwrap_or_default().into())
+    }
+
+    /// The signed index, not older than any before.
+    fn index(&mut self) -> Result<Vec<u8>> {
+        // The server can put a new one there between the two questions.
+        let mut tries = 0;
+        loop {
+            let index = self.whole(path::INDEX, INDEX_MAX)?;
+            let signature = self.whole(path::INDEX_SIGNATURE, INDEX_MAX)?;
+            match self.keys.check(&index, &signature, self.now) {
+                Ok((_, made)) => {
+                    self.not_older(made)?;
+                    return Ok(index);
+                }
+                Err(error) if tries == 2 => return Err(error.into()),
+                Err(_) => tries = i32::saturating_add(tries, 1),
+            }
+        }
+    }
+
+    fn not_older(&mut self, made: u64) -> Result<()> {
+        let root = self.disk.root();
+        if let Some(file) = self.disk.lookup(root, INDEX)? {
+            let last = self.disk.read(file, 8)?;
+            // Cut short when the power went: as if there was none.
+            let last = last.first_chunk().map_or(0, |l| u64::from_le_bytes(*l));
+            if made < last {
+                return Err(Error::Old);
+            }
+            if made > last {
+                self.disk.write(file, 0, &made.to_le_bytes())?;
+            }
+            return Ok(());
+        }
+        let file = self.disk.create(root, INDEX, Kind::File(false))?;
+        self.disk.write(file, 0, &made.to_le_bytes())
+    }
+
+    /// A list of apps and its checksum: `""` has all, `"verified-"` those whose publisher is known.
+    fn list(&mut self, index: &[u8], which: &str) -> Result<(Checksum, Vec<u8>)> {
+        let name = format!("{which}{PROCESSOR}");
+        let checksum = Index::parse(index)?.list(&name)?;
+        let checksum = checksum.ok_or(Error::Repository(toren_flatpak::Error::Malformed(
+            "no list for this processor",
+        )))?;
+        let front = if which.is_empty() {
+            ".list-"
+        } else {
+            ".verified-"
+        };
+        let kept = format!("{front}{checksum}");
+        let root = self.disk.root();
+        if let Some(file) = self.disk.lookup(root, &kept)? {
+            let list = unpack(&self.disk.read(file, LIST_MAX)?);
+            // Else it was not written whole, and is fetched again.
+            if let Ok(list) = list
+                && Checksum::of(&list) == checksum
+            {
+                return Ok((checksum, list));
+            }
+        }
+        let packed = self.whole(&path::list(&checksum), LIST_MAX)?;
+        let list = unpack(&packed)?;
+        Summary::parse(&checksum, &list)?;
+        for (name, _) in self.disk.list(root)? {
+            if name.starts_with(front) {
+                self.disk.remove(root, &name)?;
+            }
+        }
+        let file = self.disk.create(root, &kept, Kind::File(false))?;
+        self.disk.write(file, 0, &packed)?;
+        Ok((checksum, list))
+    }
+
+    /// A whole file from the server.
+    fn whole(&mut self, path: &str, most: usize) -> Result<Vec<u8>> {
+        let mut all = Vec::new();
+        self.server.get(path, most as u64, &mut |piece| {
+            all.extend_from_slice(piece);
+            Ok(())
+        })?;
+        Ok(all)
+    }
+}
+
+const BAD: Error = Error::Repository(toren_flatpak::Error::Malformed("runtime"));
+/// Something that was there a moment ago.
+const GONE: Error = Error::Disk(0);
+
+/// How an app's folder is called.
+fn version(commit: &Checksum) -> String {
+    let mut text = format!("{commit}");
+    text.truncate(16);
+    text
+}
+
+/// The id in `app/<id>/x86_64/stable`.
+fn app_id(name: &str) -> Option<&str> {
+    let id = name.strip_prefix("app/")?.strip_suffix("/stable")?;
+    let id = id.strip_suffix(PROCESSOR)?.strip_suffix('/')?;
+    is_name(id).then_some(id)
+}
+
+/// The id and the branch in `org.gnome.Platform/x86_64/51`.
+fn runtime(text: &str) -> Option<(&str, &str)> {
+    let mut parts = text.split('/');
+    let (id, processor, branch) = (parts.next()?, parts.next()?, parts.next()?);
+    let good = parts.next().is_none() && processor == PROCESSOR && is_name(id) && is_name(branch);
+    good.then_some((id, branch))
+}
+
+/// Whether it can be the name of a folder: ids and branches have only these characters.
+fn is_name(text: &str) -> bool {
+    let allowed = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_');
+    !text.is_empty() && text.len() < 200 && !text.starts_with('.') && text.bytes().all(allowed)
+}

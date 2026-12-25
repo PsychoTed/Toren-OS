@@ -190,15 +190,13 @@ That is intentional: that version had a security flaw.
 
 Toren finds the IOMMUs through ACPI DMAR/IVRS tables. Intel's are turned on after the
 PCI scan, before the first driver, with all devices blocked; a driver's device then reaches that driver's
-buffers ([ADR-0062](adr/0062-devices-reach-only-their-drivers-memory.md)). Limine turns off what the firmware had on, so until
+buffers and sends only its own interrupt ([ADR-0062](adr/0062-devices-reach-only-their-drivers-memory.md)). Limine turns off what the firmware had on, so until
 then a device can reach memory. AMD's are not used yet. A device without enforceable
 isolation cannot be handed to an untrusted driver or guest. If no
 IOMMU is available, the plan is to warn and block external hot-plug PCIe ports such as
 Thunderbolt. The planned
 mapping and revocation sequence is described in [MEMORY.md](MEMORY.md), and the
-whole design in [ADR-0062](adr/0062-devices-reach-only-their-drivers-memory.md)
-(not built yet). Limine turns the IOMMU off before it starts the kernel, so DMA
-protection that the firmware had set up does not last until Toren runs.
+whole design in [ADR-0062](adr/0062-devices-reach-only-their-drivers-memory.md).
 
 ## Raspberry Pi 5
 

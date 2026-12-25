@@ -39,7 +39,7 @@ So one signature covers everything, and it does not matter which server or cache
 
 3. **What is checked, and when.** `user/toren-flatpak` does it:
    - The signature of the index, with Flathub's key, which is part of Toren. A new key at Flathub needs a new Toren.
-   - Every object against its checksum before anything is written under `/apps`. An app is visible only when all of it is there.
+   - Every object against its checksum before it becomes part of an app. An app is collected in `/apps/.new` and moved to its place only when all of it is there and saved.
    - That a commit says it is the app that was asked for.
    - That the index is not older than the last one, by the time in its signature, and that an app is never replaced by an older version. Otherwise somebody
      between Toren and Flathub could hand out an old version with a known hole.
@@ -61,14 +61,15 @@ So one signature covers everything, and it does not matter which server or cache
    - If an app is known to work or to fail on Toren, its page may say so. That is information, never a filter or a condition.
 7. **Linux and native apps in one place.** The window and the service know apps by kind and id (`linux/org.gnome.Calculator`). Apps made for Toren can come later, from another source and with another
    signature, without a new window.
-8. **Where things lie:** `/apps/linux/<id>/<version>/`, as decided in ADR-0038. Shared runtimes in `/apps/runtimes/<id>/<branch>/`, which was an open question there. Until the file service has more than one
+8. **Where things lie:** `/apps/linux/<id>/<version>/`, as decided in ADR-0038. Shared runtimes in `/apps/runtimes/<id>/<branch>/<version>/`, which was an open question there. A runtime gets a new folder at an update too, because apps that run may still use the old one. Until the file service has more than one
    volume these are ordinary folders, and "previous version" waits for volumes.
 
 ## Steps, one small pull request each
 
 1. `user/toren-flatpak`: reads and checks a repository. **Built,** tested against a repository that Flatpak's own tools made.
 2. **Try real apps first,** before anything is built on top of them. **Done by hand,** see [below](#what-real-apps-showed).
-3. The package service, with a shell command: install, list, remove. Needs downloads that go to the disk as they come, and several files over one connection. `toren-web` has neither.
+3. The package service, with the shell command `apps`: find, install, list, remove. **Built** (`user/toren-packages`, `user/packages`): a program that runs for one command and has only the internet and `/apps`. The file service lets one program at a time have
+   that folder. Not yet as point 2 says: the shell, which starts it, can still write to `/apps` itself, as to all folders of the user's.
 4. Linux programs with a root made of several folders: the runtime as `/usr`, the app as `/app`, both only to read, and the app's own data. Together with step 4 of ADR-0063, which needs the same for Chromium.
    What an app expects there besides its files is made at the start: a user in `/etc/passwd`, a `machine-id`, and the variables that point into `/app`.
 5. A session bus for each app. KMines ends at once without one, and other KDE apps may too.
@@ -91,6 +92,9 @@ The apps ran on Toren in QEMU, unchanged, with the files that they and their run
 | KMines | KDE 6.11 | The window opens, but only with a session bus (`dbus-daemon` from the GNOME runtime, added by hand) and a user in `/etc/passwd` |
 | Mousepad | freedesktop 26.08 | Not tried. It ends on Linux too when it is started like this: the runtime loads pictures in a second program inside a sandbox, and asks `bwrap` or Flatpak's portal for that |
 
+The same day `apps install org.gnome.Calculator` on Toren in QEMU fetched, checked and installed the app and the whole GNOME runtime (373 MB), from a copy of Flathub's files on the
+test machine, because QEMU had no way out to the internet. It took about 17 minutes, in an emulated processor; a real computer has not been measured.
+
 ## Alternatives considered
 
 - **Ubuntu's or Debian's packages.** The programs that have been tried on Toren come from there. But every package expects the whole system's file layout, runs scripts as root when it is
@@ -108,6 +112,8 @@ The apps ran on Toren in QEMU, unchanged, with the files that they and their run
 - The signature is RSA, which a large quantum computer could forge. That is Flathub's choice, and TLS with Toren's hybrid key exchange (ADR-0059) does not replace it.
 - **Before a release,** Flathub has to be asked: their [terms](https://flathub.org/terms-and-conditions) forbid copying the service without written permission, and do not mention clients other than their own.
   Their name and logo are not used as if they were behind Toren's library.
+
+- Flathub's key in Toren ends on 2027-06-14. From then on nothing can be installed until Toren gets the next one with an update. What is installed stays.
 
 ## To check
 

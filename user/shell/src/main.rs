@@ -68,6 +68,7 @@ mod target {
         process_kill, process_label, process_spawn, process_status, rights, startup::Startup,
     };
 
+    mod apps;
     mod clock;
     mod fetch;
     mod info;
@@ -329,6 +330,12 @@ mod target {
             usage: Usage::Arg(Msg::ArgPage),
             help: Msg::HelpFetch,
             run: Shell::fetch,
+        },
+        Command {
+            names: &["apps"],
+            usage: Usage::Arg(Msg::ArgApps),
+            help: Msg::HelpApps,
+            run: Shell::apps,
         },
         Command {
             names: &["udp"],

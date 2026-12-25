@@ -3,11 +3,16 @@
 //! A device that writes where it should not (ADR-0062). QEMU's `edu` copies between memory and a
 //! buffer of its own, at any address it is told, as a device does that is broken or taken over.
 
+use super::super::msi;
 use super::active;
+use super::routes::Address;
 use crate::arch::pci::{self, Detach};
+use crate::arch::pci_irq;
 use crate::mm::{self, MapFlags, PAGE_SIZE, frame};
+use core::sync::atomic::Ordering;
 
 const EDU: (u16, u16) = (0x1234, 0x11e8);
+const RAISE: usize = 0x60;
 const SOURCE: usize = 0x80;
 const TARGET: usize = 0x88;
 const COUNT: usize = 0x90;
@@ -28,9 +33,13 @@ impl Edu {
 
     /// Copy a page, and wait until the device says that it is done.
     fn copy(&self, from: u64, to: u64, direction: u64) -> bool {
+        self.copy_bytes(from, to, direction, PAGE_SIZE)
+    }
+
+    fn copy_bytes(&self, from: u64, to: u64, direction: u64, bytes: u64) -> bool {
         self.write(SOURCE, from);
         self.write(TARGET, to);
-        self.write(COUNT, PAGE_SIZE);
+        self.write(COUNT, bytes);
         self.write(COMMAND, START | direction);
         let end = crate::arch::monotonic_ns() + WAIT_NS;
         loop {
@@ -44,6 +53,12 @@ impl Edu {
             }
             crate::sched::sleep_ms(10);
         }
+    }
+
+    /// Send the interrupt that its registers say.
+    fn interrupt(&self) {
+        // SAFETY: as in `write`.
+        unsafe { core::ptr::without_provenance_mut::<u32>(self.0 + RAISE).write_volatile(1) }
     }
 
     fn read(&self, from: u64) -> bool {
@@ -72,6 +87,61 @@ fn stopped() -> u64 {
     count
 }
 
+/// Did an interrupt come for nobody while `send` ran?
+fn arrives(send: impl FnOnce() -> Option<bool>) -> Option<bool> {
+    let before = pci_irq::UNCLAIMED.load(Ordering::Relaxed);
+    if !send()? {
+        return None;
+    }
+    crate::sched::sleep_ms(50);
+    Some(pci_irq::UNCLAIMED.load(Ordering::Relaxed) != before)
+}
+
+/// Interrupts that the device was not given, and one that it was. `None`: something went wrong.
+/// Otherwise whether they are checked. `page` is reached at `from`.
+fn interrupts(device: Address, edu: &Edu, page: u64, from: u64) -> Option<bool> {
+    // The last of the vectors for devices, which none has in this test.
+    let slot = msi::SLOTS - 1;
+    let old = msi::message(slot)?;
+    let step = |what: &str, ok: bool| {
+        crate::println!("TEST: iommu_attack interrupt {what}: {}", if ok { "yes" } else { "NO" });
+        ok
+    };
+    // Any device that writes to memory can make one up. QEMU does not say who wrote it, so an
+    // emulated IOMMU cannot tell that the sender is wrong.
+    let forge = |(address, data): (u64, u16)| {
+        // SAFETY: as in `fill`.
+        unsafe { (mm::phys_to_virt(page) as *mut u32).write_volatile(u32::from(data)) };
+        arrives(|| Some(edu.read(from) && edu.copy_bytes(BUFFER, address, TO_MEMORY, 4)))
+    };
+    // The interrupt that the device has of its own comes with its number.
+    let send = |message| {
+        arrives(|| {
+            pci::test_msi(device, message)?;
+            edu.interrupt();
+            Some(true)
+        })
+    };
+    let forged = forge(old)?;
+    let mine = active::message(device, old)?;
+    if mine == old {
+        return step("arrives without a check", forged && send(old)?).then_some(false);
+    }
+    // A real unit refuses the old format, and the model in `intel` too. QEMU lets it through (seen
+    // in 8.2, and in its source up to 10.2).
+    crate::println!("TEST: iommu_attack the old format {}", if forged { "arrived, as in QEMU" } else { "did not arrive" });
+    let mut ok = step("of its own arrives", send(mine)?);
+    // The next entry of the table.
+    ok &= step("that nobody has does not", !forge((mine.0 - (1 << 5), 0))?);
+    let other = active::neighbour(device)?;
+    ok &= step("of another device does not", active::message(other, old) == Some(mine) && !send(mine)?);
+    active::silence(other);
+    ok &= step("arrives when it is given back", active::message(device, old) == Some(mine) && send(mine)?);
+    active::silence(device);
+    ok &= step("does not arrive once it is taken", !send(mine)? && !forge(mine)?);
+    ok.then_some(true)
+}
+
 /// `None`: the test could not be done. Otherwise whether the kernel's memory was protected.
 pub fn run() -> Option<bool> {
     let device = pci::test_find(EDU)?;
@@ -93,6 +163,9 @@ pub fn run() -> Option<bool> {
         ok
     };
 
+    let checked = interrupts(device, &edu, source, from)?;
+    crate::println!("TEST: iommu_attack interrupts are {}", if checked { "checked" } else { "open" });
+    fill(source, 0x5a);
     let mut ok = step("copies within its own memory", edu.read(from) && edu.store(to) && holds(target, 0x5a));
     // Its own memory by the physical address, and memory that it was never given.
     let done = edu.store(victim);

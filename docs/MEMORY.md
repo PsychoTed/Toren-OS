@@ -517,7 +517,7 @@ driver turns bus mastering on, and then only the buffers that the driver was giv
 below 4 GiB, not physical ones, so all buffers must be there before bus mastering. Memory that the firmware reserves for a
 device stays reachable for it, except for USB controllers, which the kernel takes over. When the driver ends, the
 device is detached and the unit must confirm it. Then the pages are free, also if the device could not be reset. If it
-does not confirm, they are kept as orphaned. The tables take 28 KiB for one disk driver; 12 KiB of them for the unit itself
+does not confirm, they are kept as orphaned. The tables take 32 KiB for one disk driver; 16 KiB of them for the unit itself
 (`ram_iommu_kib` in `tests/budget.txt`).
 
 The xHCI retirement path

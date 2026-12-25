@@ -395,7 +395,11 @@ virtual disk goes past the IOMMU, which the kernel must notice. `TEST_IOMMU=1 ma
 and that the device stays in quarantine.
 `attack-iommu-intel` lets a device copy to and from a page of the kernel. The page must be unchanged, the attempt reported, and after
 the device is detached it must not reach its old buffer either. `attack-no-iommu` and `attack-iommu-intel-off` (`iommu=off`) run
-the same attack and must find the page overwritten, or the first would prove nothing. The tables are untrusted
+the same attack and must find the page overwritten, or the first would prove nothing.
+The device also sends interrupts: with the IOMMU only its own arrives, not one from an entry that nobody has, that belongs to another
+device, or that was taken back. `attack-iommu-intel-dma` and `tfs-disk-iommu-intel-dma` have an IOMMU that cannot check
+interrupts: memory must be protected all the same, and `hwinfo` must say what is missing. QEMU lets interrupts of the old format
+through also when it is told not to (seen in 8.2), so only the model in `intel.rs` tests that they are refused. The tables are untrusted
 input: `tools/kernel-host-tests` runs their parser on damaged ones.
 
 ## Crash logs
@@ -1067,7 +1071,7 @@ the last byte, and the right stick must hold one whole file and no change outsid
 the hardware log is there after a restart.
 
 The QEMU case `usb-net` boots Toren with a USB network adapter on a network inside QEMU. `tests/usb_net.py` waits for the
-address, pings the router, fetches a short page and one of 200 KB with `fetch`, over HTTP and HTTPS, does the same and more with a Linux program
+address, pings the router, fetches a short page and one of 200 KB with `fetch`, over HTTP and HTTPS, finds, installs, lists and removes an app with `apps` (from the small repository in `user/toren-flatpak/tests`, with a `packages` and a `shell` built for it by `make test-packages`), does the same and more with a Linux program
 (`linux/tests/programs/network.rs`), which must be refused without `--home`, connects three times to the same program as a server (`--listen`), unplugs the adapter, plugs it in again and
 pings once more. The web server is `tests/http_answer.py`, which QEMU starts for each connection, with OpenSSL for HTTPS.
 Its certificates come from `user/toren-tls/tests/certificates`, so this case has a `fetch` that trusts one of the two authorities there

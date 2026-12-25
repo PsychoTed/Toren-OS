@@ -5,7 +5,7 @@
 - **Supplements:** [ADR-0026](0026-user-space-driver-abi.md), [ADR-0022](0022-driver-strategy.md) section 6, [ADR-0044](0044-virtual-machine-capability.md)
 - **Date:** 2026-12-25
 
-Steps 1 and 2 are built and tried in QEMU, not on real machines. What came out differently is under "As built".
+Steps 1 to 3 are built and tried in QEMU, not on real machines. What came out differently is under "As built".
 
 ## Context
 
@@ -195,7 +195,17 @@ What the processor supports, according to Intel's own pages on 2026-12-25. The f
   attached, and no unit has to be told about new pages.
 - **A shared unit gets no mapping of the frame buffer.** Integrated graphics reads the picture from memory that the firmware reserves
   for it, and that range is kept.
-- **Cost.** Kernel 24 KiB for step 2 (estimate for all of Intel: 14–22) and 8 for step 1. Tables 28 KiB with one disk.
+- **An interrupt's entry has the number of its vector.** Each of Toren's interrupts has a vector of its own, so nothing has to be
+  handed out, and one page for each unit is enough.
+- **Behind an older PCI bridge** the entry takes any device on the buses there, since their messages can arrive with either number
+  (VT-d 5.1.1).
+- **All I/O APICs must be in the firmware's table,** or no unit checks interrupts: a unit that nobody told us about would silence
+  the serial port and the keyboard. Units that only take x2APIC numbers do not check them either. `hwinfo` says why.
+- **The pins in use are off while the units change,** and the serial port and keyboard are read once afterwards. A line that
+  rose meanwhile would otherwise never rise again.
+- **QEMU does not refuse the old format** (seen in 8.2, and in its source up to 10.2). The code asks for it, and the model in
+  `intel.rs` checks that it does. Only a real machine can show that it works.
+- **Cost.** Kernel 24 KiB for step 2, 8 for step 1 and 4 for step 3 (estimate for all of Intel: 14–22). Tables 32 KiB with one disk.
 - Groups of devices that may reach each other are not named in the log yet (step 5).
 
 ## Alternatives considered

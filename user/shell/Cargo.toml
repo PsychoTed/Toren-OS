@@ -17,6 +17,8 @@ theme-importer = { path = "../theme-importer", optional = true }
 toren-fs = { path = "../toren-fs", optional = true }
 
 [features]
+# `apps` may reach the home network, where the server of the QEMU case `usb-net` is. Never in an image that somebody uses.
+test-repository = []
 test-theme-reader = ["dep:theme-reader", "dep:theme-importer", "dep:toren-fs"]
 
 [dev-dependencies]

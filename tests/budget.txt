@@ -54,7 +54,7 @@
 # 2026-12-22 (decided by John): hard 768 KiB, so that virtual machines (the driver VM: Wi-Fi) fit in the ordinary
 # kernel. They take 56 KiB; the kernel is 672 KiB with them. Soft stays 512.
 # 2026-12-25 (ADR-0062): ram_iommu_kib is new. ram_kernel_kib is measured without an IOMMU, so it cannot see its tables:
-# 28 KiB with one disk driver. The limit leaves room for a second device.
+# 28 KiB with one disk driver, 32 since interrupts are checked too. The limit leaves room for a second device.
 kernel_kib           316    512    768
 text_kib             181    -      -
 rodata_kib           72     -      -

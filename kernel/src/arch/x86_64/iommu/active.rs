@@ -1,18 +1,22 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The IOMMUs that are on, and what each device reaches through them (ADR-0062, step 2).
+//! The IOMMUs that are on, and what each device reaches through them (ADR-0062, steps 2 and 3).
 //!
 //! From [`start`] on a device behind such a unit reaches nothing, until its driver has buffers and
-//! turns on bus mastering. Lock order: the PCI registry, the DMA buffers, then [`ACTIVE`].
+//! turns on bus mastering, and it can send only the interrupt that the kernel chose for it. An
+//! interrupt has the number of its vector in the units' tables: no two devices share a vector.
+//! Lock order: the PCI registry, the DMA buffers, then [`ACTIVE`].
 
 use super::domain::{Domain, Memory, PAGE, Span};
-use super::intel::{self, Error, Features, Fault, Registers, Setup, Source, Unit as Hardware};
-use super::routes::{self, Address, Place};
+use super::intel::{self, Error, Fault, Features, Interrupt, Registers, Setup, Source, Unit as Hardware};
+use super::routes::{self, Address, Place, Senders};
 use super::tables::{Range, Unit};
 use super::{FOUND, Vendor};
+use crate::acpi::MAX_IOAPICS;
 use crate::arch::pci::Detach;
 use crate::mm::{self, MapFlags, frame};
 use crate::sync::Mutex;
+use super::super::apic;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -28,7 +32,8 @@ const LOOKS: u32 = 20;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum State {
     Off(&'static str),
-    On,
+    /// Whether it checks interrupts too, or why not.
+    On(Result<(), &'static str>),
 }
 
 /// The unit's registers, mapped for good.
@@ -148,6 +153,9 @@ struct Active {
     /// Every device from the PCI scan behind a unit that is on.
     devices: Vec<Seat>,
     live: Vec<Live>,
+    /// The I/O APICs, in the order of the MADT, whose interrupts are checked: by which unit, and
+    /// the number that they arrive with.
+    chips: [Option<(usize, u16)>; MAX_IOAPICS],
 }
 
 struct Seat {
@@ -158,6 +166,8 @@ struct Seat {
     reserved: Vec<Span>,
     /// A virtual device that goes past the unit: it takes physical addresses.
     passes: bool,
+    /// The vector that it may send.
+    interrupt: Option<u8>,
 }
 
 static ACTIVE: Mutex<Option<Active>> = Mutex::new(None);
@@ -180,7 +190,7 @@ pub fn start(asked_off: bool) {
     }) else {
         return;
     };
-    let mut active = Active { units: Vec::new(), states: Vec::new(), devices: Vec::new(), live: Vec::new() };
+    let mut active = Active { units: Vec::new(), states: Vec::new(), devices: Vec::new(), live: Vec::new(), chips: [None; MAX_IOAPICS] };
     let places = crate::arch::pci::places();
     if active.units.try_reserve_exact(units).is_err() || active.states.try_reserve_exact(units).is_err() {
         return;
@@ -203,7 +213,7 @@ pub fn start(asked_off: bool) {
             }
         };
         active.states.push(match result {
-            Ok(_) => State::On,
+            Ok(_) => State::On(Err("not started")),
             Err(why) => State::Off(why),
         });
         active.units.push(result.ok());
@@ -229,19 +239,31 @@ pub fn start(asked_off: bool) {
     } else {
         PAGES.fetch_add(1, Ordering::Relaxed);
     }
-    *ACTIVE.lock() = Some(active);
+    if on != 0 {
+        // The pins that the kernel uses already must not be silent for longer than the change takes.
+        apic::reroute(|| {
+            active.check_interrupts(&found.units, found.interrupts);
+            *ACTIVE.lock() = Some(active);
+        });
+    } else {
+        *ACTIVE.lock() = Some(active);
+    }
     if on != 0 && crate::sched::spawn("iommu", watch).is_err() {
         crate::println!("IOMMU: no thread to report stopped accesses");
     }
 }
 
-fn turn_on(unit: &Unit, [cap, ecap]: [u64; 2], answer: u64) -> Result<Running, &'static str> {
-    let why = |error| match error {
+fn why(error: Error) -> &'static str {
+    match error {
         Error::Unsupported(why) => why,
         Error::Timeout => "did not answer",
         Error::Queue => "refused its commands",
         Error::Memory => "no memory",
-    };
+        Error::Stuck => "cannot be turned off",
+    }
+}
+
+fn turn_on(unit: &Unit, [cap, ecap]: [u64; 2], answer: u64) -> Result<Running, &'static str> {
     let features = Features::new(cap, ecap, unit.size).map_err(why)?;
     let base = mm::map_phys(unit.base, unit.size, MapFlags::MMIO).map_err(|_| "registers cannot be mapped")?;
     let mut registers = Mapped { base: base as usize, answer: mm::phys_to_virt(answer) as usize };
@@ -264,6 +286,24 @@ fn turn_on(unit: &Unit, [cap, ecap]: [u64; 2], answer: u64) -> Result<Running, &
     }
 }
 
+impl Running {
+    fn check_interrupts(&mut self) -> Result<(), &'static str> {
+        let table = self.pages.page().ok_or("no memory")?;
+        self.unit.check_interrupts(&mut self.registers, &mut self.pages, table).map_err(|error| {
+            // Otherwise the unit may still read it.
+            if error != Error::Stuck {
+                self.pages.free(table);
+            }
+            why(error)
+        })
+    }
+
+    /// The entry has the vector's number.
+    fn allow(&mut self, interrupt: Interrupt) -> bool {
+        self.unit.allow(&mut self.registers, &mut self.pages, interrupt.vector, interrupt).is_ok()
+    }
+}
+
 /// Memory that the firmware may keep for a device: never the kernel's or a program's.
 fn firmware_memory(range: &Range) -> bool {
     use crate::limine::{MEMMAP_BAD_MEMORY, MEMMAP_FRAMEBUFFER, MEMMAP_RESERVED};
@@ -276,6 +316,38 @@ fn firmware_memory(range: &Range) -> bool {
 }
 
 impl Active {
+    /// Let the units check interrupts too, those that can. No driver has one yet, and the I/O APICs'
+    /// pins are off. `offered`: the firmware's table says that the computer can do it.
+    fn check_interrupts(&mut self, units: &[(Unit, Option<super::Registers>)], offered: bool) {
+        let acpi = crate::acpi::info();
+        let chips = &acpi.ioapic_ids[..acpi.ioapic_count];
+        let find = |id: u8| {
+            let mut all = units.iter().enumerate().flat_map(|(index, (unit, _))| unit.chips.iter().map(move |chip| (index, chip)));
+            all.find(|(_, chip)| chip.0 == id).map(|(index, chip)| (index, chip.1))
+        };
+        // Its unit would stop such an I/O APIC, and nobody knows which unit that is.
+        let known = chips.iter().all(|&id| find(id).is_some());
+        for (index, running) in self.units.iter_mut().enumerate() {
+            let Some(running) = running else { continue };
+            let result = if !offered {
+                Err("not offered by the firmware")
+            } else if !known {
+                Err("an I/O APIC has no unit")
+            } else {
+                running.features.interrupts.and_then(|()| running.check_interrupts())
+            };
+            if let Err(why) = result {
+                crate::println!("IOMMU: unit {index} does not check interrupts: {why}");
+            }
+            self.states[index] = State::On(result);
+        }
+        let units = &self.units;
+        let checks = |unit: usize| units[unit].as_ref().is_some_and(|running| running.unit.checks_interrupts());
+        for (chip, &id) in self.chips.iter_mut().zip(chips) {
+            *chip = find(id).filter(|&(unit, _)| checks(unit));
+        }
+    }
+
     /// Note which unit each device is behind, and let those with ranges of the firmware reach them.
     fn seat(&mut self, units: &[(Unit, Option<super::Registers>)], places: &[Place], ranges: &[Range]) {
         let mut plain = Vec::new();
@@ -312,7 +384,7 @@ impl Active {
                     reserved.push(Span { base: range.base, end: range.end });
                 }
             }
-            let seat = Seat { device: place.address, unit, sources, reserved, passes: false };
+            let seat = Seat { device: place.address, unit, sources, reserved, passes: false, interrupt: None };
             let count = seat.reserved.len();
             let opened = count != 0 && self.open(&seat, true).is_some();
             let usb = place.class == USB;
@@ -463,6 +535,60 @@ pub fn detach(device: Address) -> Detach {
     ACTIVE.lock().as_mut().map_or(Detach::Unprotected, |active| active.detach(device))
 }
 
+/// What a device is to write, and where, to send an interrupt: `old` gives the vector and the CPU, and
+/// is the answer itself if nothing checks the device's interrupts. `None`: it cannot have one.
+pub fn message(device: Address, old: (u64, u16)) -> Option<(u64, u16)> {
+    let mut active = ACTIVE.lock();
+    let Some(Active { units, devices, .. }) = active.as_mut() else { return Some(old) };
+    let Some(seat) = devices.iter_mut().find(|seat| seat.device == device) else { return Some(old) };
+    let Some(running) = units[seat.unit].as_mut().filter(|running| running.unit.checks_interrupts()) else {
+        return Some(old);
+    };
+    let vector = old.1 as u8;
+    // First, so that `silence` also takes back what only came half the way.
+    seat.interrupt = Some(vector);
+    let interrupt = Interrupt { vector, cpu: (old.0 >> 12) as u8, level: false, from: routes::senders(&seat.sources) };
+    // Section 5.1.2.2. The data is not used.
+    running.allow(interrupt).then_some((0xfee0_0010 | u64::from(vector) << 5, 0))
+}
+
+/// Take a device's interrupt from it.
+pub fn silence(device: Address) {
+    let mut active = ACTIVE.lock();
+    let Some(Active { units, devices, .. }) = active.as_mut() else { return };
+    let Some(seat) = devices.iter_mut().find(|seat| seat.device == device) else { return };
+    if let Some(vector) = seat.interrupt.take()
+        && let Some(running) = units[seat.unit].as_mut()
+        && let Err(error) = running.unit.disallow(&mut running.registers, &mut running.pages, vector)
+    {
+        // The vector stays with the device until reboot, and nobody listens to it.
+        let (s, b, d, f) = device;
+        crate::println!("IOMMU: {s:04x}:{b:02x}:{d:02x}.{f} may still send its interrupt: {error:?}");
+    }
+}
+
+/// The high half of the entry of an I/O APIC's pin that sends `vector` to `cpu`. `None`: it cannot.
+pub fn pin(chip: usize, vector: u8, level: bool, cpu: u32) -> Option<u32> {
+    let mut active = ACTIVE.lock();
+    let checked = active.as_mut().and_then(|active| {
+        let (unit, source) = active.chips.get(chip).copied()??;
+        Some((active.units[unit].as_mut()?, source))
+    });
+    let Some((running, source)) = checked else { return Some(cpu << 24) };
+    let interrupt = Interrupt { vector, cpu: u8::try_from(cpu).ok()?, level, from: Senders::One(source) };
+    // Section 5.1.5.1.
+    running.allow(interrupt).then_some(u32::from(vector) << 17 | 1 << 16)
+}
+
+/// Another device behind the same unit.
+#[cfg(feature = "selftest")]
+pub fn neighbour(device: Address) -> Option<Address> {
+    let active = ACTIVE.lock();
+    let devices = &active.as_ref()?.devices;
+    let unit = devices.iter().find(|seat| seat.device == device)?.unit;
+    devices.iter().find(|seat| seat.unit == unit && seat.device != device).map(|seat| seat.device)
+}
+
 /// Whether the thread that reports stopped accesses runs.
 pub fn watched() -> bool {
     ACTIVE.lock().as_ref().is_some_and(|active| active.units.iter().any(Option::is_some))
@@ -505,12 +631,19 @@ fn watch() {
             let (s, b, d, f) = device;
             if lines < LINES {
                 lines += 1;
-                crate::println!(
-                    "IOMMU: stopped {s:04x}:{b:02x}:{d:02x}.{f} from {} {:#x} (reason {})",
-                    if fault.write { "writing to" } else { "reading" },
-                    fault.address,
-                    fault.reason
-                );
+                if fault.interrupt() {
+                    crate::println!(
+                        "IOMMU: stopped {s:04x}:{b:02x}:{d:02x}.{f} from sending an interrupt (reason {})",
+                        fault.reason
+                    );
+                } else {
+                    crate::println!(
+                        "IOMMU: stopped {s:04x}:{b:02x}:{d:02x}.{f} from {} {:#x} (reason {})",
+                        if fault.write { "writing to" } else { "reading" },
+                        fault.address,
+                        fault.reason
+                    );
+                }
                 if lines == LINES {
                     crate::println!("IOMMU: more stopped accesses are only counted");
                 }

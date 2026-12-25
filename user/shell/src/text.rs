@@ -143,6 +143,21 @@ pub enum Msg {
     TlsIncompatible,
     TlsBroken,
     TlsCut,
+    HelpApps,
+    ArgApps,
+    AppsMarks,
+    AppsNone,
+    AppsThere,
+    AppsDone,
+    AppsRemoved,
+    AppsServer,
+    AppsDisk,
+    AppsRepository,
+    AppsOld,
+    AppsUnknown,
+    AppsNotInstalled,
+    AppsIncomplete,
+    AppsNoSpace,
     HelpUdp,
     ArgUdp,
     NetTooLong,
@@ -301,6 +316,7 @@ pub enum Msg {
     SecRandom,
     SecRandomWeak,
     SecIommu,
+    SecIommuInterrupts,
     SecIommuOff,
     SecIommuPartly,
     SecIommuStopped,
@@ -309,6 +325,7 @@ pub enum Msg {
     SecTierNoIommu,
     SecTierIommuOff,
     SecTierIommuPartly,
+    SecTierInterrupts,
     SecTierNoTpm,
     SecMemEnc,
     SecMemEncSupported,
@@ -615,6 +632,51 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         Msg::TlsCut => (
             "the connection ended early, so the end of the page may be missing",
             "anslutningen tog slut för tidigt, så slutet av sidan kan saknas",
+        ),
+        Msg::HelpApps => (
+            "Linux apps from Flathub: find, install and remove them",
+            "Linux-appar från Flathub: sök, installera och ta bort",
+        ),
+        Msg::ArgApps => (
+            "list | find <text> | install <app> | remove <app>",
+            "list | find <text> | install <app> | remove <app>",
+        ),
+        Msg::AppsMarks => (
+            "+ Flathub has confirmed who publishes the app, ? it has not, (!) no longer maintained",
+            "+ Flathub har bekräftat vem som ger ut appen, ? inte bekräftat, (!) underhålls inte längre",
+        ),
+        Msg::AppsNone => ("nothing found", "inget hittades"),
+        Msg::AppsThere => (
+            "the newest version is already installed",
+            "den nyaste versionen är redan installerad",
+        ),
+        Msg::AppsDone => ("installed", "installerad"),
+        Msg::AppsRemoved => ("removed", "borttagen"),
+        Msg::AppsServer => (
+            "Flathub does not answer as it should",
+            "Flathub svarar inte som det ska",
+        ),
+        Msg::AppsDisk => ("the disk", "disken"),
+        Msg::AppsRepository => (
+            "what Flathub sent is not right, and nothing was installed",
+            "det som Flathub skickade stämmer inte, och inget installerades",
+        ),
+        Msg::AppsOld => (
+            "Flathub sent an older list than before, and it is not used",
+            "Flathub skickade en äldre lista än förut, och den används inte",
+        ),
+        Msg::AppsUnknown => (
+            "no such app; look for its name with `apps find`",
+            "appen finns inte; sök efter namnet med `apps find`",
+        ),
+        Msg::AppsNotInstalled => ("not installed", "inte installerad"),
+        Msg::AppsIncomplete => (
+            "the app fetches the rest of itself from its maker, which Toren cannot do yet",
+            "appen hämtar resten av sig själv från tillverkaren, vilket Toren inte klarar än",
+        ),
+        Msg::AppsNoSpace => (
+            "too little space on the disk, missing MB:",
+            "för lite plats på disken, det saknas MB:",
         ),
         Msg::HelpUdp => (
             "Send a text in one UDP packet and show the answers",
@@ -1003,6 +1065,10 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
             "saknas, använder timer (svagt)",
         ),
         Msg::SecIommu => ("IOMMU (protection against DMA)", "IOMMU (skydd mot DMA)"),
+        Msg::SecIommuInterrupts => (
+            "IOMMU (protection against false interrupts)",
+            "IOMMU (skydd mot falska avbrott)",
+        ),
         Msg::SecIommuOff => ("found, off (see hwinfo)", "finns, av (se hwinfo)"),
         Msg::SecIommuPartly => (
             "on for some devices (see hwinfo)",
@@ -1014,6 +1080,10 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         Msg::SecTierNoIommu => ("Basic: no IOMMU", "Basic: ingen IOMMU"),
         Msg::SecTierIommuOff => ("Basic: IOMMU off", "Basic: IOMMU av"),
         Msg::SecTierIommuPartly => ("Basic: IOMMU partly on", "Basic: IOMMU delvis på"),
+        Msg::SecTierInterrupts => (
+            "Basic: IOMMU does not check all interrupts",
+            "Basic: IOMMU kontrollerar inte alla avbrott",
+        ),
         Msg::SecTierNoTpm => (
             "Basic: TPM and Secure Boot not used yet",
             "Basic: TPM och Secure Boot används inte än",
