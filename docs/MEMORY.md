@@ -576,6 +576,8 @@ device domain.
   and reclamation path runs on the retirement worker for xHCI functions
   with verified PCIe drain status. Behind an IOMMU that is on, the unit must also
   confirm that the device is detached; that alone is enough to free the pages.
+  A function that does not stop, drain or reset the way of its own kind is reset as a whole if it has
+  FLR. Its pages are then free and it can be assigned again.
   Lack of FLR alone does not quarantine a function. The first retirement
   that retains exposed pages quarantines the function before another driver
   can obtain an assignment, so automatic restarts cannot accumulate

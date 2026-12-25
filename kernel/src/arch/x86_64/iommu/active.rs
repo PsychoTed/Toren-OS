@@ -199,6 +199,9 @@ pub fn start(asked_off: bool) {
         return;
     };
     let mut active = Active { units: Vec::new(), states: Vec::new(), devices: Vec::new(), live: Vec::new(), chips: [None; MAX_IOAPICS] };
+    if why.is_none() {
+        crate::arch::pci::guard();
+    }
     let places = crate::arch::pci::places();
     if active.units.try_reserve_exact(units).is_err() || active.states.try_reserve_exact(units).is_err() {
         return;
@@ -262,6 +265,37 @@ pub fn start(asked_off: bool) {
     }
     if on != 0 && crate::sched::spawn("iommu", watch).is_err() {
         crate::println!("IOMMU: no thread to report stopped accesses");
+    }
+}
+
+/// Say which devices the units do not protect from each other. Bridges are not named.
+fn name_groups(units: &[Unit], places: &[Place]) {
+    let Some(groups) = routes::groups(units, places) else {
+        crate::println!("IOMMU: no memory to see which devices reach each other");
+        return;
+    };
+    let members = |group: usize| {
+        let all = places.iter().zip(&groups).filter(move |(place, mine)| **mine == group && place.class >> 16 != 6);
+        all.map(|(place, _)| place.address)
+    };
+    for group in (0..places.len()).filter(|&group| members(group).nth(1).is_some()) {
+        crate::println!("IOMMU: not protected from each other: {}", Names(|| members(group)));
+    }
+}
+
+/// Addresses in one line, the first few of them.
+struct Names<F>(F);
+
+impl<I: Iterator<Item = Address>, F: Fn() -> I> core::fmt::Display for Names<F> {
+    fn fmt(&self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        const SHOWN: usize = 6;
+        for (at, (s, b, d, f)) in self.0().take(SHOWN).enumerate() {
+            write!(out, "{}{s:04x}:{b:02x}:{d:02x}.{f}", if at == 0 { "" } else { ", " })?;
+        }
+        match self.0().skip(SHOWN).count() {
+            0 => Ok(()),
+            more => write!(out, " and {more} more"),
+        }
     }
 }
 
@@ -473,6 +507,7 @@ impl Active {
             return;
         }
         plain.extend(units.iter().map(|(unit, _)| unit.clone()));
+        name_groups(&plain, places);
         let usable = ranges.iter().filter(|range| firmware_memory(range)).count();
         crate::skipped::note("IOMMU reserved ranges used", ranges.len() as u64, usable as u64, "in ordinary memory");
         let mut outside = 0;

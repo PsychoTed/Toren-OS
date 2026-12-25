@@ -1258,28 +1258,75 @@ fn arm_bus_master(
     Ok(())
 }
 
-/// Turn off address translation in the device (ATS), which would let it name physical addresses. For
-/// a caller that holds the alias of the function.
-fn ats_off(config: u64) -> bool {
-    const ENABLE: u16 = 1 << 15;
+/// Where a function has an extended capability. `Err`: the list goes in a circle.
+fn extended_capability(config: u64, id: u16) -> Result<Option<usize>, ()> {
     let mut at = 0x100;
     // Without extended capabilities the first one reads as 0, or as all ones.
     for _ in 0..(PAGE_SIZE as usize - 0x100) / 8 {
         let header = read_ecam(config, at as u64);
         if header == u32::MAX {
-            return true;
+            return Ok(None);
         }
-        if header as u16 == 0x000f {
-            let control = probe_config_halfword(at + 6, None);
-            return control & ENABLE == 0 || probe_config_halfword(at + 6, Some(control & !ENABLE)) & ENABLE == 0;
+        if header as u16 == id {
+            return Ok(Some(at));
         }
         at = (header >> 20) as usize & !3;
         if at < 0x100 {
-            return true;
+            return Ok(None);
         }
     }
-    // The list goes in a circle.
-    false
+    Err(())
+}
+
+/// Turn off address translation in the device (ATS), which would let it name physical addresses. For
+/// a caller that holds the alias of the function.
+fn ats_off(config: u64) -> bool {
+    const ENABLE: u16 = 1 << 15;
+    match extended_capability(config, 0x000f) {
+        Ok(Some(at)) => {
+            let control = probe_config_halfword(at + 6, None);
+            control & ENABLE == 0 || probe_config_halfword(at + 6, Some(control & !ENABLE)) & ENABLE == 0
+        }
+        Ok(None) => true,
+        Err(()) => false,
+    }
+}
+
+/// Access Control Services: what the function can do and what is on.
+const ACS: u16 = 0x000d;
+/// Requests with the number of a device that is not behind the port are refused (bit 0), and
+/// requests (2) and answers (3) that could turn go up, as does what comes from below for below (4).
+#[cfg(target_arch = "x86_64")]
+const ACS_UP: u16 = 1 | 1 << 2 | 1 << 3 | 1 << 4;
+
+/// Let ports and chips with several functions send everything up to the IOMMU, those that can.
+#[cfg(target_arch = "x86_64")]
+pub(super) fn guard() {
+    // No lock is held while the registers are written, and nobody changes the list this early.
+    let count = FUNCTIONS.lock().len();
+    for index in 0..count {
+        let config = FUNCTIONS.lock()[index].config;
+        if !matches!(pcie_device_control(|reg| read_ecam(config, reg as u64)), Ok(Some(_))) {
+            continue;
+        }
+        let Ok(Some(at)) = extended_capability(config, ACS) else { continue };
+        let _ = with_pci_alias(config, AliasAccess::START, || {
+            let can = probe_config_halfword(at + 4, None) & ACS_UP;
+            let on = probe_config_halfword(at + 6, None);
+            // `places` reads what came of it.
+            probe_config_halfword(at + 6, Some(on | can))
+        });
+    }
+}
+
+/// Does all that comes through the function go up to the IOMMU? `port`: one that leads down, which must be able to.
+/// Another function lacks only what it has no use for.
+#[cfg(target_arch = "x86_64")]
+fn guards(config: u64, port: bool) -> bool {
+    let Ok(Some(at)) = extended_capability(config, ACS) else { return false };
+    let both = read_ecam(config, at as u64 + 4);
+    let (can, on) = (both as u16, (both >> 16) as u16);
+    both != u32::MAX && if port { on & ACS_UP == ACS_UP } else { can & ACS_UP & !on == 0 }
 }
 
 fn prepare_coherent_dma(config: u64) -> Result<(), ClaimError> {
@@ -3195,6 +3242,74 @@ fn halt_assigned(class: DriverClass, device: &Device, function: &Function, acces
     }
 }
 
+/// The PCI Express Device Control register of a function that can reset itself (Function Level Reset).
+fn resets_itself(config: u64) -> Option<usize> {
+    const CAPABLE: u32 = 1 << 28;
+    let control = pcie_device_control(|reg| read_ecam(config, reg as u64)).ok()??;
+    let can = read_ecam(config, control as u64 - 4);
+    (can != u32::MAX && can & CAPABLE != 0).then_some(control)
+}
+
+/// Reset one function, whatever its driver left it doing, and set it up as the firmware had. It then
+/// sends no requests and no interrupts. For a function that nobody else uses, in a thread that may sleep.
+/// `control` comes from [`resets_itself`].
+#[inline(never)]
+fn reset_function(config: u64, control: usize) -> Result<(), &'static str> {
+    const RESET: u16 = 1 << 15;
+    const RETRY: u32 = 0xffff_0001;
+    /// Base addresses and the ROM's.
+    const BASES: [usize; 7] = [0x10, 0x14, 0x18, 0x1c, 0x20, 0x24, 0x30];
+    let access = AliasAccess::Wait(RETIRE_ALIAS_TIMEOUT_NS);
+    let read = |at: usize| read_ecam(config, at as u64);
+    let second = ((read(control - 8) >> 16) & 0xf >= 2).then_some(control + 0x20);
+    // An answer that comes after the reset could be taken for that of a new request. How long one
+    // can take is in Device Control 2: up to 210 ms, or seconds. The caller has waited 700 ms.
+    let slow = second.is_some_and(|at| read(at) & 0x10 != 0 || read(at) & 0xf > 6);
+    if slow && transactions_pending(read(control)) != Ok(false) {
+        return Err("it still waits for answers");
+    }
+    let acs = extended_capability(config, ACS).ok().flatten().map(|at| at + 6);
+    // Cache line, interrupt line, both Device Controls, and Access Control Services.
+    let halves = [Some(0x0c), Some(0x3c), Some(control), second, acs];
+    let half = |at: usize| (read(at & !3) >> (at % 4 * 8)) as u16;
+    let kept = halves.map(|at| at.map(|at| (at, half(at))));
+    let bases = BASES.map(read);
+    let command = read(4) as u16;
+    if command == u16::MAX {
+        return Err("it does not answer");
+    }
+    with_pci_alias(config, access, || {
+        probe_command(Some(command & !COMMAND_MASTER | COMMAND_INTX_DISABLE));
+        probe_config_halfword(control, Some(half(control) | RESET))
+    })
+    .map_err(|_| "its registers cannot be written")?;
+    // It has 100 ms, in which nobody may ask it anything, and can then ask for more.
+    crate::sched::sleep_ms(100);
+    let mut waited = 0;
+    while matches!(read(0), u32::MAX | RETRY) {
+        if waited == 5_000 {
+            return Err("it did not come back");
+        }
+        crate::sched::sleep_ms(50);
+        waited += 50;
+    }
+    if transactions_pending(read(control)) != Ok(false) || read(4) as u16 & COMMAND_MASTER != 0 {
+        return Err("it did not take effect");
+    }
+    let msix = conventional_capability(&mut |at| read(at), (read(0x0c) >> 16) as u8, 0x11).map_err(|()| "it came back damaged")?;
+    let same = with_pci_alias(config, access, || {
+        for (at, value) in kept.into_iter().flatten() {
+            probe_config_halfword(at, Some(value));
+        }
+        for (at, value) in BASES.into_iter().zip(bases) {
+            probe_config_dword(at, value);
+        }
+        probe_command(Some(command & !COMMAND_MASTER | COMMAND_INTX_DISABLE));
+        BASES.map(read) == bases && msix.is_none_or(|at| msix_off(at + 2))
+    });
+    if matches!(same, Ok(true)) { Ok(()) } else { Err("it did not take its addresses back") }
+}
+
 fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
     let Some(table) = *SUPERVISOR.lock() else {
         return false;
@@ -3245,6 +3360,8 @@ fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
         });
         super::irq_silence(function.address());
         let halted = match table.object(root, rights::READ) {
+            #[cfg(feature = "selftest")]
+            Ok(_) if HALT_FAIL_FIXTURE.compare_exchange(function.config, 0, Ordering::AcqRel, Ordering::Acquire).is_ok() => false,
             Ok(Object::PciDevice(device)) => halt_assigned(class, &device, &function, access),
             _ => false,
         };
@@ -3254,18 +3371,23 @@ fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
             function.address(),
             format_args!("{class:?} taken back: halted={halted} bus_master_off={master_off} irq_off={irq_off}"),
         );
-        let quarantine = if !halted || !master_off || !irq_off {
+        let broken = !halted || !master_off || !irq_off;
+        let resets = resets_itself(function.config);
+        if broken {
             crate::println!(
-                "PCI: {:04x}:{:02x}:{:02x}.{} {:?} quarantined: halted={} bus_master_off={} irq_off={}",
+                "PCI: {:04x}:{:02x}:{:02x}.{} {:?} {}: halted={} bus_master_off={} irq_off={}",
                 function.segment, function.bus, function.device, function.function, class,
+                if resets.is_some() { "does not stop, so it is reset" } else { "quarantined" },
                 halted, master_off, irq_off
             );
+        }
+        let quarantine = if broken && resets.is_none() {
             Some(Quarantine::Retirement)
         } else {
             let address = (function.segment, function.bus, function.device, function.function);
             let reset_needed = super::pci_dma::needs_reset(address);
             match drain_status(function.config) {
-                Ok(status) if status.is_some_and(|(_, pending)| pending) || reset_needed => {
+                Ok(status) if broken || status.is_some_and(|(_, pending)| pending) || reset_needed => {
                     // Retirement can start in a fault handler. Sleep in a
                     // kernel thread and keep the root through reset and reuse.
                     RETIRE_WORKERS.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
@@ -3278,6 +3400,7 @@ fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
                         } else {
                             None
                         };
+                        let quarantine = if broken { Some(Quarantine::Retirement) } else { quarantine };
                         let quarantine = if quarantine.is_none() && reset_needed {
                             let reset = reset_device_dma(class, &function, status.map(|(reg, _)| reg));
                             let done = if reset.is_ok() { "ok" } else { "failed, its DMA memory is kept" };
@@ -3291,6 +3414,10 @@ fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
                             }
                         } else {
                             quarantine
+                        };
+                        let quarantine = match (quarantine, resets) {
+                            (Some(_), Some(control)) => reset_stuck(&function, control).err().map(|()| Quarantine::DmaRetained),
+                            _ => quarantine,
                         };
                         finish_retire(table, root, &function, quarantine);
                         RETIRE_WORKERS.fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
@@ -3309,6 +3436,23 @@ fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
         finish_retire(table, root, &function, None);
     }
     true
+}
+
+/// The last way to stop a device: a reset of the whole function, after which its buffers are free and
+/// it can have a driver again.
+#[inline(never)]
+fn reset_stuck(function: &Function, control: usize) -> Result<(), ()> {
+    let (segment, bus, device, number) = function.address();
+    let result = reset_function(function.config, control);
+    match result {
+        Ok(()) => crate::println!("PCI: {segment:04x}:{bus:02x}:{device:02x}.{number} was reset and can be used again"),
+        Err(why) => crate::println!("PCI: {segment:04x}:{bus:02x}:{device:02x}.{number} quarantined: reset, but {why}"),
+    }
+    if result.is_err() || super::dma_detach(function.address()) == Detach::Failed {
+        return Err(());
+    }
+    super::pci_dma::reclaim(VerifiedDirectDmaReset(function.address()));
+    Ok(())
 }
 
 fn drain_status(config: u64) -> Result<Option<(usize, bool)>, DrainError> {
@@ -4009,21 +4153,25 @@ pub(super) fn places() -> Option<Vec<super::iommu::Place>> {
     places.extend(functions.iter().map(|function| {
         let mut read = |register| read_ecam(function.config, register as u64);
         let header = (read(0x0c) >> 16) as u8;
+        // PCI Express capability: the kind of port is in bits 7:4 of its flags.
+        let port = conventional_capability(&mut read, header, 0x10).ok().flatten().map(|at| read(at) >> 20 & 0xf);
         let bridge = (header & 0x7f == 1).then(|| {
-            // PCI Express capability: the kind of port is in bits 7:4 of its flags.
-            let port = conventional_capability(&mut read, header, 0x10).ok().flatten().map(|at| read(at) >> 20 & 0xf);
             let numbers = read(0x18);
             Bridge {
                 kind: match port {
                     Some(7) => Kind::ToPci,
                     Some(8) | None => Kind::Pci,
-                    Some(_) => Kind::Express,
+                    Some(4) => Kind::Root,
+                    Some(5) => Kind::Up,
+                    Some(_) => Kind::Down,
                 },
                 first: (numbers >> 8) as u8,
                 last: (numbers >> 16) as u8,
             }
         });
-        Place { address: function.address(), class: function.class, bridge }
+        let down = bridge.is_some_and(|bridge| matches!(bridge.kind, Kind::Root | Kind::Down));
+        let guards = port.is_some() && guards(function.config, down);
+        Place { address: function.address(), class: function.class, bridge, guards }
     }));
     Some(places)
 }
@@ -5084,9 +5232,18 @@ fn test_block_driver(class: DriverClass, name: &str, label: &str) -> bool {
     let orphans = super::pci_dma::orphan_pages();
     // First a driver that exits with the device live and bus mastering on:
     // retirement must reset the device and reclaim its DMA without
-    // quarantine. Then the full test on the same, reassigned function.
+    // quarantine. Then the same with a device that does not stop: only a reset of the whole
+    // function helps, if it has one. Then the full test on the same, reassigned function.
     let mut ok = true;
-    for (args, code) in [("selftest-abort", 3), ("selftest", 0)] {
+    let resets = resets_itself(function.config).is_some();
+    crate::println!("TEST: {label} resets_itself={resets}");
+    for (args, code, stuck) in [("selftest-abort", 3, false), ("selftest-abort", 3, true), ("selftest", 0, false)] {
+        if stuck {
+            if !resets {
+                continue;
+            }
+            HALT_FAIL_FIXTURE.store(function.config, Ordering::Release);
+        }
         let Ok(driver) = programs::start_pci_module(module, address, args) else { return false };
         let status = driver.wait(8_000);
         let completed = status == Some(ExitStatus::Exited(code));
@@ -5139,8 +5296,8 @@ fn test_block_driver(class: DriverClass, name: &str, label: &str) -> bool {
             && !super::pci_dma::needs_reset(address)
             && super::pci_irq::test_route(function.config).is_none()
             && entry.is_some_and(|f| f.quarantine.is_none());
-        crate::println!("TEST: {label} {args} completed={completed} retired={retired} clean={clean} msix_off={msix_off} halted={halted}");
-        ok &= completed && retired && clean && msix_off && halted;
+        crate::println!("TEST: {label} {args} stuck={stuck} completed={completed} retired={retired} clean={clean} msix_off={msix_off} halted={halted}");
+        ok &= completed && retired && clean && msix_off && halted && HALT_FAIL_FIXTURE.load(Ordering::Acquire) == 0;
     }
     ok
 }
@@ -5159,6 +5316,10 @@ fn test_msix_retired(device: &Device) -> bool {
             entry.read(3) & MSIX_VECTOR_MASKED != 0
         }), Ok(true))
 }
+
+/// A device that its driver's class cannot stop: it is left as the driver had it.
+#[cfg(feature = "selftest")]
+static HALT_FAIL_FIXTURE: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(feature = "selftest")]
 static RESET_FAIL_FIXTURE: AtomicU64 = AtomicU64::new(0);

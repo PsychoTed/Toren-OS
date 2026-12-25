@@ -5,7 +5,7 @@
 - **Supplements:** [ADR-0026](0026-user-space-driver-abi.md), [ADR-0022](0022-driver-strategy.md) section 6, [ADR-0044](0044-virtual-machine-capability.md)
 - **Date:** 2026-12-25
 
-Steps 1 to 4 are built and tried in QEMU, not on real machines. What came out differently is under "As built".
+Steps 1 to 5 are built and tried in QEMU, not on real machines. Lending a card to the driver VM is left, with an ADR of its own. What came out differently is under "As built".
 
 ## Context
 
@@ -71,7 +71,7 @@ The order in [MEMORY.md](../MEMORY.md) stays: registers and interrupts away, dev
 is detached, the IOMMU's caches are emptied, and the kernel **waits for the IOMMU to confirm** before a page is freed. Never lazily.
 
 This makes one thing better. Today the pages of a device that cannot be reset are lost until restart. With a confirmed
-detach they can be freed, since the device no longer reaches them. The device itself stays in quarantine. If the IOMMU does
+detach they can be freed, since the device no longer reaches them. The device itself stays in quarantine, unless it can reset itself. If the IOMMU does
 not confirm in time, the pages are kept as today.
 
 ### 4. Interrupts too
@@ -216,11 +216,20 @@ What the processor supports, according to Intel's own pages on 2026-12-25. The f
 - **Pins that go by level** behind AMD's: the kernel ends the interrupt in the I/O APIC itself, since the CPU's message does not always reach it.
   Only touchpads use such pins, and this has not been tried.
 - **QEMU's AMD unit** never reports what it stops in 8.2, and looks for devices behind a PCIe port under the wrong number. Both are right in
-  10.2, which passes the same attack with its reports. But 10.2 lets every device through unless it is started with `dma-remap=on`, and
+  10.2, which reports the attack but still not what a detached device tries. And 10.2 lets every device through unless it is started with `dma-remap=on`, and
   the guest cannot see that: Toren then says that the unit is on. The tests set the option.
 - **Cost.** Kernel 24 KiB for step 2, 8 for step 1, 4 for step 3 and 8 for step 4 (estimate: Intel 14–22, AMD 10–16). Tables
   with one disk: 32 KiB with Intel's, 44 with AMD's.
-- Groups of devices that may reach each other are not named in the log yet (step 5).
+- **Groups.** Toren asks PCI Express ports and chips with several functions to send everything up to the IOMMU, those that can
+  (Access Control Services [12]). The log names the devices, except bridges, that can still reach each other or look the same to the IOMMU.
+  A part that does not say that it sends everything up counts as one that does not, so a group can be larger than needed. Nothing is refused
+  yet: that comes with the first card for a virtual machine.
+- **Function reset.** A device that does not stop when its driver is gone used to be out of use until restart. If it can reset itself
+  (Function Level Reset), the kernel now does that, puts back what the firmware had set up, frees its buffers and lets it have a driver
+  again. That also holds without an IOMMU. A device that stops as it should is not reset this way: the reset of its own kind is enough. The
+  older variant for conventional PCI (Advanced Features) is not used, since QEMU has no device to try it with. No device's faults in
+  this reset are known to Toren.
+- **Cost of step 5.** Kernel 8 KiB.
 
 ## Alternatives considered
 
@@ -271,3 +280,4 @@ Still open: whether AMD's integrated graphics reads the picture through the IOMM
 9. Intel VT-d specification: <https://cdrdv2-public.intel.com/919688/D51397-019-vt-directed-io-spec.pdf>
 10. AMD I/O Virtualization Technology specification 2.62: <https://kib.kiev.ua/x86docs/AMD/IOMMU/48882-2.62.pdf>
 11. The same, 3.10: <https://kib.kiev.ua/x86docs/AMD/IOMMU/48882-3.10.pdf>, and 3.11: <https://kib.kiev.ua/x86docs/AMD/IOMMU/48882-3.11.pdf>
+12. PCI-SIG, change notice for Access Control Services, 2006: <https://pdos.csail.mit.edu/%7Esbw/links/ECN_access_control_061011.pdf>. The reset is in section 6.6.2 of the PCI Express specification, which is not public; its registers and the wait of 100 ms were checked against FreeBSD: <https://github.com/freebsd/freebsd-src/blob/main/sys/dev/pci/pci.c>
