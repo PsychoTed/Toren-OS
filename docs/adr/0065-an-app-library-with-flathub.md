@@ -89,7 +89,16 @@ So one signature covers everything, and it does not matter which server or cache
 8. Updates: **done.** An app has a newer version when the commit in Flathub's list is not the installed one, and so has a runtime. The installed apps say so, and "Update", "Update all" and the command `apps update` install
    the newer versions like new apps, checked the same way. Nothing is updated unless the user asks. An app that runs keeps the version it started with, also when it is removed: the old folder moves to `/apps/.old` and is
    deleted when no program has it open, at the latest when the package service starts next time. Tried in QEMU: Calculator went on computing and opened its menus after it was removed.
-9. Portals to Toren's own dialogs, and a way for apps to load pictures (see below).
+9. Files that the user picks, with Toren's own dialog ([ADR-0037](0037-powerbox-file-open-and-save.md)). An app asks for them on its bus, at the desktop portal's file chooser. The rules are those for Toren's own apps: the pick is the
+   consent, the app cannot open the dialog without a click or key in its window, it gets what was picked and never sees where that lies, and it loses it when it ends.
+   - **The bus: done** (`linux/bus`, `portal`). It takes "open", "open a folder" and "save", and nothing else of the portal. GTK 4 and GTK 3 on an ordinary Linux machine open and save through it, with `GDK_DEBUG=portals` and
+     `GTK_USE_PORTAL=1`, so the app needs no sign that it runs in Flatpak. Qt has a setting for it too, not tried. Not connected on Toren yet.
+   - **The file service:** a picked file as a tree with that one file, so that a Linux program can read, write and map it like its own. The other way, a copy in the app's folder, was left out: a long film would be copied to be
+     looked at, and what was changed would have to find its way back.
+   - **The app:** the file is in a folder of its own, `/run/flatpak/doc/<number>/<name>`. Many programs save by writing a second file beside it and renaming that over the first. The second file then stays in the app's cache, and
+     its contents replace those of the picked file. Open question: how that is one step on the disk for files over 1 MiB, the limit for Toren's own apps today.
+   - **The desktop:** the windows of installed apps may ask for a dialog, which names the app.
+10. A way for apps to load pictures (see below).
 
 ### What real apps showed
 
