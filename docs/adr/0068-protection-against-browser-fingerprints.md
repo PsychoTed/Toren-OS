@@ -151,7 +151,7 @@ it is a timing claim, not a privacy one.
      at 8, all 18 open tabs stayed alive, memory use and process count matched the real-size run, and the
      JS heap limit was already at its ceiling (~3.5 GiB) at 8 GiB — and on 8 GiB being a large, common
      `deviceMemory` bucket. It has **not** been measured on real hardware with more than 8 GiB of memory:
-     John's NUC reports ~7 GiB, below the cap, so the cap changes nothing there. The limit is a single
+     the test NUC reports ~7 GiB, below the cap, so the cap changes nothing there. The limit is a single
      value, easy to change if a later measurement on a larger-memory machine shows a cost. Free and
      available memory stay real but never exceed the reported total.
    - **Scope and its cost:** the cap is applied to every app — anything launched with more than one
