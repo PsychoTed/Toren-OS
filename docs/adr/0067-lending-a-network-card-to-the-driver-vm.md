@@ -1,11 +1,11 @@
 # ADR-0067: A network card is lent to the driver VM, and only its memory with it
 
-- **Status:** Proposal
+- **Status:** Decided (John, 2026-12-26)
 - **Type:** Security boundary, kernel interface
 - **Supplements:** [ADR-0022](0022-driver-strategy.md) section 6, [ADR-0044](0044-virtual-machine-capability.md), [ADR-0062](0062-devices-reach-only-their-drivers-memory.md)
 - **Date:** 2026-12-25
 
-Nothing here is built, except what "Tried" names.
+The guest that main publishes has the drivers (step 3). The rest is a prototype that works in QEMU and comes in the steps below.
 
 ## Context
 
@@ -30,7 +30,7 @@ i7-8750H laptop have is not written down; `hwinfo` shows it.
 
 A guest kernel with PCI and without ACPI, on 2026-12-25 in plain QEMU: Linux 6.18.70 finds the bus through the ports `0xcf8` and
 `0xcfc`, takes the addresses that the card already has, and starts its drivers for two imitated Intel cards (`e1000e`, `igb`). So the guest needs
-neither ACPI nor firmware. PCI and five drivers (three wired Intel, Realtek, Intel Wi-Fi) make the guest's kernel 0.48 MB larger, 2.66 instead of 2.18.
+neither ACPI nor firmware. PCI and five drivers (three wired Intel, Realtek, Intel Wi-Fi) made the guest's kernel 0.48 MB larger, 2.66 instead of 2.18.
 
 ## Decision
 
@@ -90,7 +90,7 @@ stopped by itself: an ordinary driver of ours is trusted to have set it up sensi
 
 A reset does not undo everything. Many network cards have a flash memory with an address and settings, some with firmware, and a hostile guest
 may be able to write there. It would last over a restart and reach whatever system uses the card next. The IOMMU still confines the card in Toren.
-This is the same for every system that lends out a card, and it is not solved here.
+This is the same for every system that lends out a card, and it is not solved here. **Accepted** (John, 2026-12-26).
 
 ### 5. The rest of the group stays free
 
@@ -124,7 +124,7 @@ imitated MSI register. The real message is the kernel's, and interrupt remapping
 ### 7. When it happens
 
 The kernel looks for a network card that has no driver of Toren's own, and gives `vm-host` the first one that can be lent. That starts the
-guest at boot with its 64 MiB, as a USB network adapter does today. The same guest serves both: one card and one USB device at
+guest at boot with its 64 MiB, as a USB network adapter does today: **decided** (John, 2026-12-26). The same guest serves both: one card and one USB device at
 a time. A guest for each device would isolate them from each other and cost 64 MiB more; it can come later without any change to the call.
 
 `wifi`, the frames to `net-service` and remembered networks work as with USB. The guest already waits for any network card.
