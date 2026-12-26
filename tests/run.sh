@@ -2076,7 +2076,11 @@ fail=0
 echo
 echo "Test cases ($(git describe --always --dirty 2>/dev/null || echo "no commit")):"
 while read -r name _; do
-    IFS='|' read -r n verdict secs note < "$OUT/$name.result"
+    # A case whose files could not be made never starts, and leaves no result.
+    if ! IFS='|' read -r n verdict secs note 2>/dev/null < "$OUT/$name.result"; then
+        n=$name verdict="FAIL (did not start)" secs=0 note=
+        tail -n 5 "$OUT/$name"-*.log 2>/dev/null | sed 's/^/      /'
+    fi
     printf '  %-24s %-28s %3s s%s\n' "$n" "$verdict" "$secs" "${note:+  [$note]}"
     if [[ -n "$note" && -n "${GITHUB_ACTIONS:-}" ]]; then
         echo "::warning::$n: $note (first attempt in build/test/$n.crash1/)"

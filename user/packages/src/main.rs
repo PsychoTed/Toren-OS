@@ -183,6 +183,14 @@ pub mod target {
                 let mut shown = Shown::default();
                 packages.install(text, &mut |progress| shown.show(progress))
             }
+            "update" => {
+                let outdated = packages.outdated()?;
+                for id in &outdated {
+                    let mut shown = Shown::default();
+                    packages.install(id, &mut |progress| shown.show(progress))?;
+                }
+                Ok(!outdated.is_empty())
+            }
             "remove" => packages.remove(text).map(|()| true),
             _ => Err(WRONG),
         }

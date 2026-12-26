@@ -13,8 +13,8 @@ use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE};
 use libtoren::{Deadline, Endpoint, Message, OwnedHandle, clock_get};
 use protocol::{
     ERR_INTERNAL, ERR_NOT_FOUND, ERR_TOO_LARGE, FAILURE, KIND_DIR, KIND_FILE, META_SIZE,
-    TREE_ADD_NAME, TREE_CREATE, TREE_CREATE_LINK, TREE_LIST, TREE_LOOKUP, TREE_PERMISSIONS,
-    TREE_READ, TREE_REMOVE, TREE_RENAME, TREE_SPACE, TREE_SYNC, TREE_WRITE,
+    TREE_ADD_NAME, TREE_CREATE, TREE_CREATE_LINK, TREE_IN_USE, TREE_LIST, TREE_LOOKUP,
+    TREE_PERMISSIONS, TREE_READ, TREE_REMOVE, TREE_RENAME, TREE_SPACE, TREE_SYNC, TREE_WRITE,
 };
 use toren_packages::{Disk, Error, Kind, Node, Result};
 
@@ -245,6 +245,17 @@ impl Disk for Folder {
     fn remove(&mut self, folder: Node, name: &str) -> Result<()> {
         let parts = [&folder.to_le_bytes()[..], name.as_bytes()];
         self.change(TREE_REMOVE, &parts)
+    }
+
+    fn is_used(&mut self, folder: Node) -> Result<bool> {
+        self.ask(
+            TREE_IN_USE,
+            &[&folder.to_le_bytes()],
+            |answer| match answer {
+                [used] => Ok(*used != 0),
+                _ => Err(BROKEN),
+            },
+        )
     }
 
     fn save(&mut self) -> Result<()> {

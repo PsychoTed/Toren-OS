@@ -845,6 +845,8 @@ dependencies = [
  "toren-gui-proto",
  "toren-i18n",
  "toren-shelf",
+ "zune-core",
+ "zune-png",
 ]
 
 [[package]]

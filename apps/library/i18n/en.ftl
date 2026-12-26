@@ -6,6 +6,8 @@ refresh = Update the list
 show = Show
 back = Back
 install = Install
+update = Update
+update-all = Update all
 remove = Remove
 stop = Stop
 apps = Apps
@@ -13,6 +15,7 @@ about = About the app
 confirmed = Confirmed publisher ({ $n })
 not-confirmed = Not confirmed ({ $n })
 installed = Installed ({ $n })
+outdated = Newer versions: { $n }
 categories = Categories
 all-apps = All
 games = Games
@@ -32,6 +35,7 @@ no-list = There is no list of apps yet. Choose Update the list.
 none-installed = No apps are installed yet.
 nothing-found = Nothing found
 is-installed = Installed
+is-outdated = Newer version
 is-over = No longer maintained
 not-possible = Cannot be installed
 
@@ -44,6 +48,7 @@ publisher-not-confirmed = Flathub has not confirmed who publishes this app. Inst
 # The page of an app. One line each: at most about 84 letters.
 over = Nobody maintains this app any longer:
 cannot-install = Toren cannot install it: it fetches a part of itself from somewhere else.
+newer = There is a newer version: { $fetch } MB to fetch. The app keeps its files.
 asks = What it asks for
 asks-internet = The internet. It gets that.
 asks-files = Your files. It does not get them, only a folder of its own.
@@ -61,12 +66,16 @@ version = Installed version: { $version }
 
 # What the service does.
 fetching-list = Fetching the list of apps…
+fetching-icons = Fetching the apps' pictures, { $done } of { $of } MB. You can install apps meanwhile.
+fetching-new-icons = Fetching new pictures of apps…
 fetching-runtime = { $app }: fetching what it runs on, { $done } of { $of } MB
 fetching-app = { $app }: fetching the app, { $done } of { $of } MB
 installing = { $app }: installing…
 removing = { $app }: removing…
-cleaning-up = { $app }: not installed, removing what was fetched…
+cleaning-up = { $app }: removing what was fetched…
 done = { $app } is installed. You find it in the menu, under Linux apps.
+updated = { $app } is updated. If it is open, start it again.
+all-updated = All apps have their newest version.
 gone = { $app } is not installed.
 
 # Why it failed.

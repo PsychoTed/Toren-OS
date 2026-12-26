@@ -16,7 +16,7 @@ use toren_flatpak::{App, Checksum, Commit, LooseFile, path};
 const FILES: &str = "files";
 const TREE: &str = "tree";
 /// The first file of a delta, which can have small parts in it.
-const FIRST_MAX: usize = 64 << 20;
+pub(crate) const FIRST_MAX: usize = 64 << 20;
 const MISSING: Error = Error::Repository(toren_flatpak::Error::Malformed("a file is missing"));
 
 /// What came, besides the files.
@@ -86,20 +86,10 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
         came: &mut Came,
         show: &mut dyn FnMut(Progress<'_>),
     ) -> Result<()> {
-        let path = path::part(commit, number);
-        let data = match delta.enclosed(&path)? {
-            Some(data) => data.into_owned(),
-            None => {
-                let mut data = Vec::new();
-                let before = came.bytes;
-                self.server.get(&path, part.size, &mut |piece| {
-                    data.extend_from_slice(piece);
-                    show(Progress::Fetched(before.saturating_add(data.len() as u64)));
-                    Ok(())
-                })?;
-                data
-            }
-        };
+        let before = came.bytes;
+        let data = self.part(delta, commit, number, part.size, &mut |bytes| {
+            show(Progress::Fetched(before.saturating_add(bytes)));
+        })?;
         came.bytes = came.bytes.saturating_add(part.size);
         show(Progress::Fetched(came.bytes));
         let files = self.folder(&[NEW, FILES])?;
@@ -114,6 +104,28 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
             Some(error) => Err(error),
             None => Ok(opened?),
         }
+    }
+
+    /// The file with one part of a delta, which can be in the first file.
+    pub(crate) fn part(
+        &mut self,
+        delta: &Delta<'_>,
+        commit: &Checksum,
+        number: usize,
+        size: u64,
+        show: &mut dyn FnMut(u64),
+    ) -> Result<Vec<u8>> {
+        let path = path::part(commit, number);
+        if let Some(data) = delta.enclosed(&path)? {
+            return Ok(data.into_owned());
+        }
+        let mut data = Vec::new();
+        self.server.get(&path, size, &mut |piece| {
+            data.extend_from_slice(piece);
+            show(data.len() as u64);
+            Ok(())
+        })?;
+        Ok(data)
     }
 
     fn store(

@@ -14,14 +14,36 @@ const NAME_MAX: usize = 255;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Entry {
-    Folder,
+    Folder(Checksum),
     /// A file or a symbolic link. The object says which.
     File(Checksum),
 }
 
+/// What is in one folder: files first, then folders. Names that lead elsewhere are refused, and so are two that are the same: a
+/// link and a folder with one name would send files to where the link leads.
+pub fn entries<'a>(folder: &Checksum, data: &'a [u8]) -> Result<Vec<(&'a str, Entry)>> {
+    let [files, folders] = Value::new("(a(say)a(sayay))", folder.check(data)?).fields()?;
+    let mut entries = Vec::new();
+    for file in files.items()? {
+        let [name, checksum] = file?.fields()?;
+        let file = Entry::File(Checksum::from_value(&checksum)?);
+        entries.push((check(name.text()?)?, file));
+    }
+    for inner in folders.items()? {
+        let [name, checksum, _] = inner?.fields()?;
+        let folder = Entry::Folder(Checksum::from_value(&checksum)?);
+        entries.push((check(name.text()?)?, folder));
+    }
+    let mut names: Vec<_> = entries.iter().map(|(name, _)| *name).collect();
+    names.sort_unstable();
+    if names.array_windows().any(|[a, b]| a == b) {
+        return Err(BAD);
+    }
+    Ok(entries)
+}
+
 /// Calls `visit` with the path of each entry, without a `/` in front, and always with a folder before what is in it.
-/// `folder` finds the object of a folder. Names that lead elsewhere are refused, and so are two that are the same: a link
-/// and a folder with one name would send files to where the link leads.
+/// `folder` finds the object of a folder.
 pub fn walk<'a>(
     root: &Checksum,
     folder: impl Fn(&Checksum) -> Option<&'a [u8]>,
@@ -31,37 +53,16 @@ pub fn walk<'a>(
     let mut ahead = Vec::from([(String::new(), *root, 0)]);
     while let Some((path, checksum, depth)) = ahead.pop() {
         let data = folder(&checksum).ok_or(Error::Malformed("a folder is missing"))?;
-        let [files, folders] = Value::new("(a(say)a(sayay))", checksum.check(data)?).fields()?;
-        let mut names = Vec::new();
-        for file in files.items()? {
-            let [name, checksum] = file?.fields()?;
-            let name = check(name.text()?)?;
+        for (name, entry) in entries(&checksum, data)? {
             left = left.checked_sub(1).ok_or(Error::TooLarge)?;
-            names.push(name);
-            visit(
-                &join(&path, name),
-                Entry::File(Checksum::from_value(&checksum)?),
-            )?;
-        }
-        for inner in folders.items()? {
-            let [name, checksum, _] = inner?.fields()?;
-            let name = check(name.text()?)?;
-            left = left.checked_sub(1).ok_or(Error::TooLarge)?;
-            if depth == DEPTH {
-                return Err(Error::TooLarge);
-            }
-            names.push(name);
             let path = join(&path, name);
-            visit(&path, Entry::Folder)?;
-            ahead.push((
-                path,
-                Checksum::from_value(&checksum)?,
-                depth.saturating_add(1),
-            ));
-        }
-        names.sort_unstable();
-        if names.array_windows().any(|[a, b]| a == b) {
-            return Err(BAD);
+            visit(&path, entry)?;
+            if let Entry::Folder(inner) = entry {
+                if depth == DEPTH {
+                    return Err(Error::TooLarge);
+                }
+                ahead.push((path, inner, depth.saturating_add(1)));
+            }
         }
     }
     Ok(())
