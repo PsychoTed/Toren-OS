@@ -899,9 +899,7 @@ impl Host for Toren {
 
     fn confine(&mut self, files: Vec<FileAccess>) -> Result<(), HostError> {
         // The first process has more capabilities than the library knows here, from the shell.
-        // A door leads to the files of one capability only.
-        let has_one_place = self.shared.files().has_one_place();
-        if self.shared.is_first() || self.net.service().is_some() || !has_one_place {
+        if self.shared.is_first() || self.net.service().is_some() {
             return Err(HostError::NotSupported);
         }
         let Some(open) = self.capabilities.open else {
