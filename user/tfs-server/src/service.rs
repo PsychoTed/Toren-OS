@@ -32,6 +32,8 @@ pub mod kept;
 pub mod mapped;
 #[path = "objects.rs"]
 pub mod objects;
+#[path = "picked.rs"]
+mod picked;
 #[path = "shipped.rs"]
 pub mod shipped;
 #[path = "starts.rs"]

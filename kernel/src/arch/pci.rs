@@ -182,6 +182,24 @@ pub enum DriverNote {
     Faulted { vector: u8, rip: u64, address: Option<u64> },
     /// The driver was stopped for a bad syscall return address.
     BadReturn,
+    /// A network card that no virtual machine can have (ADR-0067), and who stands in the way.
+    #[cfg(target_arch = "x86_64")]
+    NotLent(NotLent, Option<(u16, u8, u8, u8)>),
+}
+
+/// Why a network card is not lent to a virtual machine. The numbers are in docs/ABI.md.
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy, Debug)]
+pub enum NotLent {
+    NoIommu = 1,
+    PastIommu = 2,
+    InterruptsUnchecked = 3,
+    /// It can reach a device that is in use.
+    Neighbour = 4,
+    NoMessages = 5,
+    NoReset = 6,
+    /// The log says what.
+    Failed = 7,
 }
 
 static FUNCTIONS: Mutex<Vec<Function>> = Mutex::new(Vec::new());
@@ -2166,6 +2184,10 @@ enum DriverClass {
     Gem,
     /// Intel LPSS I2C (touchpads, issue #334): registers only, never DMA.
     LpssI2c,
+    /// A wired network card that only a virtual machine can use (ADR-0067). The guest has no firmware for Wi-Fi
+    /// cards on PCI yet.
+    #[cfg(target_arch = "x86_64")]
+    Lent,
 }
 
 fn driver_class(function: &Function) -> Option<DriverClass> {
@@ -2184,8 +2206,17 @@ fn driver_class(function: &Function) -> Option<DriverClass> {
     } else if super::pci_lpss::i2c_clock(function.vendor, function.product).is_some() {
         Some(DriverClass::LpssI2c)
     } else {
+        #[cfg(target_arch = "x86_64")]
+        if function.class >> 8 == 0x0200 {
+            return Some(DriverClass::Lent);
+        }
         None
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn is_lent(function: &Function) -> bool {
+    driver_class(function) == Some(DriverClass::Lent)
 }
 
 /// Maximum pinned backing per assignment, selected by device class.
@@ -2193,6 +2224,9 @@ fn dma_page_limit(function: &Function) -> u64 {
     match driver_class(function) {
         Some(DriverClass::Xhci) => (2 * 1024 * 1024) / PAGE_SIZE,
         Some(DriverClass::VirtioBlock | DriverClass::Ahci | DriverClass::Nvme | DriverClass::Sdhci | DriverClass::Gem) => (1024 * 1024) / PAGE_SIZE,
+        // A card that is lent out has the guest's memory instead.
+        #[cfg(target_arch = "x86_64")]
+        Some(DriverClass::Lent) => 0,
         // No DMA backing means `pci_enable_bus_master` always refuses.
         Some(DriverClass::LpssI2c) | None => 0,
     }
@@ -2269,6 +2303,34 @@ impl Device {
             return Err((error, staged));
         }
         super::pci_dma::commit(staged).map_err(|staged| (crate::cap::CapError::NoMemory, staged))
+    }
+
+    /// Can only a virtual machine have it? Then nobody maps its registers.
+    pub(crate) fn only_for_guests(&self) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        return is_lent(&FUNCTIONS.lock()[self.index]);
+        #[cfg(not(target_arch = "x86_64"))]
+        false
+    }
+
+    /// Let the card reach a guest's memory at the guest's addresses, once for each assignment. It starts
+    /// with [`Self::enable_bus_master`].
+    #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+    pub(crate) fn lend(&self, pid: u64, memory: &[super::pci_dma::GuestMemory]) -> Result<(), crate::cap::CapError> {
+        // As in `commit_dma`: retirement sees the loan, or there is none.
+        let functions = FUNCTIONS.lock();
+        let function = &functions[self.index];
+        self.check_dma_function(function, pid)?;
+        if !is_lent(function) {
+            return Err(crate::cap::CapError::Denied);
+        }
+        super::pci_dma::lend(function.address(), memory)
+    }
+
+    /// The size of a BAR in memory, or 0.
+    #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+    pub(crate) fn bar_size(&self, slot: usize) -> u64 {
+        FUNCTIONS.lock()[self.index].bars[slot].map_or(0, |bar| bar.size)
     }
 
     pub(crate) fn enable_bus_master(&self, pid: u64) -> Result<(), crate::cap::CapError> {
@@ -2982,6 +3044,18 @@ pub enum ClaimError {
     NoMemory = 5,
 }
 
+/// A lent card and a device that it can reach are not in use at the same time: a function in use that
+/// stands in the way of `function`.
+#[cfg(target_arch = "x86_64")]
+fn group_taken(functions: &[Function], function: &Function) -> Option<super::pci_dma::Address> {
+    // Without an IOMMU it is refused later, and with the right words.
+    let mine = is_lent(function) && super::iommu::lendable(function.address()).is_ok();
+    functions.iter()
+        .filter(|other| other.assigned && (mine || is_lent(other)))
+        .map(Function::address)
+        .find(|&other| super::iommu::together(function.address(), other))
+}
+
 pub fn claim(address: (u16, u8, u8, u8)) -> Result<TryArc<Device>, ClaimError> {
     let dma_pages = TryArc::new(core::sync::atomic::AtomicU64::new(0))
         .map_err(|_| ClaimError::NoMemory)?;
@@ -2998,6 +3072,21 @@ pub fn claim(address: (u16, u8, u8, u8)) -> Result<TryArc<Device>, ClaimError> {
         if function.assigned {
             return Err(ClaimError::Busy);
         }
+        #[cfg(target_arch = "x86_64")]
+        let function = {
+            let function = *function;
+            if let Some(other) = group_taken(&functions, &function) {
+                drop(functions);
+                let (s, b, d, f) = address;
+                let (s2, b2, d2, f2) = other;
+                crate::println!("PCI: {s:04x}:{b:02x}:{d:02x}.{f} is not given out: it can reach {s2:04x}:{b2:02x}:{d2:02x}.{f2}, which is in use");
+                if is_lent(&function) {
+                    note_driver(address, DriverNote::NotLent(NotLent::Neighbour, Some(other)));
+                }
+                return Err(ClaimError::Unusable);
+            }
+            &mut functions[index]
+        };
         function.assigned = true;
         Device {
             index,
@@ -3013,6 +3102,11 @@ pub fn note_driver(address: (u16, u8, u8, u8), note: DriverNote) {
     if let Some(f) = FUNCTIONS.lock().iter_mut()
         .find(|f| (f.segment, f.bus, f.device, f.function) == address)
     {
+        // It says more than that the assignment was refused.
+        #[cfg(target_arch = "x86_64")]
+        if matches!((f.note, note), (Some(DriverNote::NotLent(..)), DriverNote::Denied(_))) {
+            return;
+        }
         f.note = Some(note);
     }
 }
@@ -3028,6 +3122,12 @@ pub fn assign(
     address: (u16, u8, u8, u8),
 ) -> Result<(TryArc<Device>, &'static Table, u32), ClaimError> {
     let start = super::monotonic_ns();
+    #[cfg(target_arch = "x86_64")]
+    if let Some(f) = FUNCTIONS.lock().iter_mut().find(|f| f.address() == address)
+        && matches!(f.note, Some(DriverNote::NotLent(..)))
+    {
+        f.note = None;
+    }
     let result = assign_root(address);
     let us = super::monotonic_ns().saturating_sub(start) / 1000;
     match &result {
@@ -3152,6 +3252,17 @@ fn assign_root(
         );
         return Err(error);
     }
+    #[cfg(target_arch = "x86_64")]
+    if is_lent(&function)
+        && let Err((reason, why)) = prepare_lent(&function)
+    {
+        note_driver(address, DriverNote::NotLent(reason, None));
+        crate::println!(
+            "PCI: {:04x}:{:02x}:{:02x}.{} network card not lent to a virtual machine: {why}",
+            function.segment, function.bus, function.device, function.function
+        );
+        return Err(ClaimError::Handoff);
+    }
     let root = table
         .insert_root(
             Object::PciDevice(device.clone()),
@@ -3169,6 +3280,56 @@ fn assign_root(
     }
     FUNCTIONS.lock()[device.index].root = Some(root);
     Ok((device, table, root))
+}
+
+/// A network card for a virtual machine: checked by an IOMMU in every way, and reset.
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+fn prepare_lent(function: &Function) -> Result<(), (NotLent, &'static str)> {
+    let failed = |why| (NotLent::Failed, why);
+    super::iommu::lendable(function.address())?;
+    let mut read = |reg| read_ecam(function.config, reg as u64);
+    let header = (read(0x0c) >> 16) as u8;
+    let mut has = |id| conventional_capability(&mut read, header, id).is_ok_and(|at| at.is_some());
+    // What Linux sees is MSI. A driver sets a card up in another way for MSI-X.
+    if !has(0x05) {
+        return Err((NotLent::NoMessages, "it has no MSI"));
+    }
+    let control = resets_itself(function.config).ok_or((NotLent::NoReset, "it cannot reset itself"))?;
+    disable_bus_master(function.config, AliasAccess::START).map_err(|_| failed("it cannot be stopped"))?;
+    reset_function(function.config, control).map_err(failed)?;
+    prepare_coherent_dma(function.config).map_err(|_| failed("No Snoop cannot be turned off"))?;
+    let on = with_pci_alias(function.config, AliasAccess::START, || {
+        probe_command(Some(probe_command(None) | COMMAND_MEMORY)) & COMMAND_MEMORY != 0
+    });
+    if matches!(on, Ok(true)) { Ok(()) } else { Err(failed("its registers do not turn on")) }
+}
+
+/// The network cards that could be lent to a virtual machine.
+#[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+pub(crate) fn network_cards() -> Vec<(u16, u8, u8, u8)> {
+    FUNCTIONS.lock().iter().filter(|function| is_lent(function)).map(Function::address).collect()
+}
+
+/// The case `driver_vm_refused`: is a wired card there, and why did no guest get it?
+#[cfg(all(feature = "hypervisor", feature = "test-cases", target_arch = "x86_64"))]
+pub(crate) fn refusal() -> Option<(NotLent, Option<(u16, u8, u8, u8)>)> {
+    FUNCTIONS.lock().iter().filter(|function| is_lent(function)).find_map(|function| match function.note {
+        Some(DriverNote::NotLent(why, other)) if !function.assigned => Some((why, other)),
+        _ => None,
+    })
+}
+
+/// The USB controller, for the same case: a device with a driver of Toren's own.
+#[cfg(all(feature = "hypervisor", feature = "test-cases", target_arch = "x86_64"))]
+pub(crate) fn usb_controller() -> Option<(u16, u8, u8, u8)> {
+    FUNCTIONS.lock().iter().find(|function| function.class == XHCI_CLASS).map(Function::address)
+}
+
+/// A lent card may reach its guest's memory.
+#[cfg(all(feature = "hypervisor", feature = "test-cases", target_arch = "x86_64"))]
+pub(crate) fn lent_card_runs() -> bool {
+    FUNCTIONS.lock().iter().any(|function| is_lent(function) && function.root.is_some() && read_ecam(function.config, 4) as u16 & COMMAND_MASTER != 0)
 }
 
 fn returns_usb_ports(function: &Function) -> bool {
@@ -3265,6 +3426,9 @@ fn halt_assigned(class: DriverClass, device: &Device, function: &Function, acces
                 super::smp_poll();
                 core::hint::spin_loop();
             }).is_ok(),
+        // The kernel does not know how. It is always reset, once its accesses have been turned off.
+        #[cfg(target_arch = "x86_64")]
+        DriverClass::Lent => true,
     }
 }
 
@@ -3540,6 +3704,9 @@ fn reset_device_dma(
                 DriverClass::Sdhci => reset_sdhci(function, alias, &mut || crate::sched::sleep_ms(1)).map_err(|_| ()),
                 DriverClass::Gem => stop_gem(function, alias, &mut || crate::sched::sleep_ms(1)).map_err(|_| ()),
                 DriverClass::LpssI2c => stop_lpss(false, function, alias, &mut || crate::sched::sleep_ms(1)).map_err(|_| ()),
+                #[cfg(target_arch = "x86_64")]
+                DriverClass::Lent => resets_itself(function.config).ok_or(())
+                    .and_then(|control| reset_function(function.config, control).map_err(|_| ())),
             }
         },
     )?;
@@ -4145,7 +4312,16 @@ pub fn snapshot(visit: &mut dyn FnMut(&FunctionInfo)) -> (usize, bool) {
                 s::DRIVER_FAULTED
             }
             (None, Some(DriverNote::BadReturn)) => s::DRIVER_BAD_RETURN,
+            #[cfg(target_arch = "x86_64")]
+            (None, Some(DriverNote::NotLent(why, other))) => {
+                let (segment, bus, device, function) = other.unwrap_or_default();
+                detail = why as u64 | u64::from(segment) << 48 | u64::from(bus) << 40 | u64::from(device) << 35 | u64::from(function) << 32;
+                s::DRIVER_NOT_LENT
+            }
             (None, Some(DriverNote::Started | DriverNote::Serving)) => s::DRIVER_ENDED,
+            // Without a guest or virtualization nobody has asked for it.
+            #[cfg(target_arch = "x86_64")]
+            (None, None) if is_lent(f) => s::DRIVER_NONE,
             (None, None) if driver_class(f).is_some() => s::DRIVER_NOT_STARTED,
             (None, None) if f.class >> 16 == 0x03 => s::DRIVER_FIRMWARE_FRAMEBUFFER,
             (None, None) => s::DRIVER_NONE,
@@ -5440,15 +5616,23 @@ pub fn test_device_grant() -> bool {
         crate::println!("TEST: pci_probe_contention fail");
         return false;
     }
-    let Ok((lease, _, root)) = assign(address) else {
+    let assigned = assign(address);
+    let after = FUNCTIONS.lock().iter().find(|f| f.address() == address).copied();
+    let Some(after) = after else { return false };
+    // A network card that no guest can have: refused, but only once its BARs are known, and without a change to it.
+    #[cfg(target_arch = "x86_64")]
+    let as_expected = matches!(assigned, Err(ClaimError::Handoff)) && matches!(after.note, Some(DriverNote::NotLent(..))) && !after.assigned;
+    #[cfg(not(target_arch = "x86_64"))]
+    let as_expected = assigned.is_ok();
+    let verified = after.msix_pages.is_some();
+    let master_unchanged = read_ecam(endpoint.config, 4) as u16 & COMMAND_MASTER == command & COMMAND_MASTER;
+    if let Ok((lease, _, root)) = assigned {
+        cancel_assignment(&lease, root);
+    }
+    if !as_expected {
+        crate::println!("TEST: pci_bar_fixture assignment fail");
         return false;
-    };
-    let verified = FUNCTIONS.lock()[lease.index].msix_pages.is_some();
-    let master_unchanged = lease.read_config(4).is_some_and(|after| {
-        after as u16 & COMMAND_MASTER == command & COMMAND_MASTER
-    });
-    cancel_assignment(&lease, root);
-    drop(lease);
+    }
     let has_msix = matches!(endpoint.msix, Ok(Some(_)));
     let alias_removed = crate::arch::paging::mapping(PROBE_VA).is_none();
     crate::println!(

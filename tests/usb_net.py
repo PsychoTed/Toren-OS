@@ -5,9 +5,10 @@ and after the USB driver was started again.
 Then a page is fetched with `fetch`, over HTTP and HTTPS, and by a Linux program (linux/tests/programs/network.rs), which may only
 reach this network with `--home`. With `--listen` the same program is a server, and this script connects to it.
 
-    usb_net.py <QEMU monitor socket> <serial log> [driver-vm-usb]
+    usb_net.py <QEMU monitor socket> <serial log> [driver-vm-usb | driver-vm-pci-...]
 
-With the last argument the adapter must reach Toren through Linux in the driver VM (docs/DRIVER_VM.md), and not through
+With `driver-vm-pci-...` there is a network card on PCI instead, lent to Linux (ADR-0067), and nothing is unplugged.
+With `driver-vm-usb` the adapter must reach Toren through Linux in the driver VM (docs/DRIVER_VM.md), and not through
 Toren's own driver.
 
 QEMU's `usb-net` (CDC-ECM), id `adapter` on network `net0`, leads to a small network inside QEMU, which nothing
@@ -70,7 +71,8 @@ def check_page(output, count):
 
 def main():
     monitor, log = sys.argv[1], Path(sys.argv[2])
-    guest = sys.argv[3:] == ["driver-vm-usb"]
+    lent = sys.argv[3:4] != [] and sys.argv[3].startswith("driver-vm-pci")
+    guest = lent or sys.argv[3:] == ["driver-vm-usb"]
 
     def text():
         data = log.read_bytes() if log.exists() else b""
@@ -220,6 +222,8 @@ def main():
                 step("the same for a Linux program")
                 serve()
                 step("three connections to a Linux program that listens")
+            if lent:
+                return 0
             start = len(text())
             send("device_del adapter")
             start = wait_for(b"net-service: no network device", start, 30)

@@ -4,6 +4,7 @@
 
 use super::ioapic::{self, IoApic};
 use super::net::Net;
+use super::pci::Pci;
 use super::port::Port;
 use super::uart::{self, Uart};
 use super::virtio;
@@ -21,6 +22,7 @@ pub struct Devices {
     ioapic: IoApic,
     uart: Uart,
     pub net: Net,
+    pub pci: Pci,
     pub usb: Port,
     pub wifi: Port,
 }
@@ -52,6 +54,7 @@ impl Devices {
             ioapic: IoApic::new(),
             uart: Uart::new(),
             net: Net::new(NET_ADDRESS),
+            pci: Pci::new(),
             usb: Port::new("usb"),
             wifi: Port::new("wifi"),
         }
@@ -65,6 +68,7 @@ impl Devices {
     pub fn port_read(&mut self, port: u16, width: usize) -> u32 {
         match Self::uart_register(port, width) {
             Some(register) => self.uart.read(register).into(),
+            None if self.pci.owns(port) => self.pci.read(port, width),
             None if matches!(port, TIMER_CHANNEL_2 | CLOCK_DATA) => 0,
             None => u32::MAX,
         }
@@ -72,6 +76,9 @@ impl Devices {
 
     pub fn port_write(&mut self, port: u16, width: usize, value: u32) -> Effect {
         let Some(register) = Self::uart_register(port, width) else {
+            if self.pci.owns(port) {
+                self.pci.write(port, width, value);
+            }
             return Effect::default();
         };
         let effect = self.uart.write(register, value as u8);

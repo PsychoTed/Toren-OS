@@ -800,14 +800,13 @@ mod target {
             // A capability for the answer.
             let mut given = None;
             let allowed = match protocol::decode(message.bytes()) {
-                Ok(p) if !has_caps && doors => {
-                    let door = token.badge()?;
+                Ok(p) if !has_caps => {
+                    let door = if doors { Some(token.badge()?) } else { None };
                     with_pool(|pool| {
                         let service = pool.service.as_ref().ok_or(protocol::ERR_INTERNAL)?;
-                        service.check_door(id, door, p.op, p.payload).map(|()| p)
+                        service.check(id, door, p.op, p.payload).map(|()| p)
                     })?
                 }
-                Ok(p) if !has_caps => Ok(p),
                 _ => Err(ERR_MALFORMED),
             };
             let (op, len) = match allowed {

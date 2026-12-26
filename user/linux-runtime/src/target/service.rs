@@ -8,7 +8,7 @@
 //! the shell ends after the first program.
 
 use super::bus::AppBus;
-use super::host::FileService;
+use super::host::{FileService, PickKey};
 use super::link::{
     ACCESS, CHANGED, DOOR, LAST, LOST, MAP, MAP_REQUEST, MORE, PIECE, REFUSED, REST, SIGNAL,
     STARTED, WATCHED, map_request, message, number, read,
@@ -29,6 +29,7 @@ use libtoren::{
 };
 use linux_image::input::KEYS;
 use linux_image::places::{GRANTS, MOST};
+use toren_bus::portal::{self, Question};
 use toren_linux::shared::Group;
 use toren_linux::{Node, Server};
 use toren_wayland::Layout;
@@ -90,6 +91,8 @@ pub struct Service {
     windows: WindowServer,
     /// Only for an installed app.
     bus: Option<AppBus>,
+    /// So is this. Without it the user is not asked for files.
+    pub picks: Option<PickKey>,
     /// The processes know that a program watches files.
     watched: bool,
     /// Of the keyboard, for windows.
@@ -148,6 +151,13 @@ pub fn run(startup: &Startup<'_>, requests: Handle) -> ! {
         true => AppBus::start(&mut group, random).ok(),
         false => None,
     };
+    // For `/` itself, which is the first place.
+    let mut key = PickKey::default();
+    let has_key = bus.is_some() && random_fill(&mut key).is_ok();
+    let root = group.files().services().next().filter(|_| has_key);
+    let picks = root
+        .and_then(|root| root.take_picks(&key).ok())
+        .map(|()| key);
     let service = Service {
         group,
         places: [(0, Place::new(Notification(wake), None, 0))].into(),
@@ -155,6 +165,7 @@ pub fn run(startup: &Startup<'_>, requests: Handle) -> ! {
         events,
         windows,
         bus,
+        picks,
         watched: false,
         layout,
     };
@@ -460,6 +471,19 @@ impl Service {
         if let Some(bus) = &mut self.bus {
             bus.serve(&mut self.group);
         }
+        if self.bus.as_ref().is_some_and(AppBus::has_question) {
+            match self.windows {
+                WindowServer::Runs(events) => {
+                    let _ = events.signal(windows::PROGRAMS);
+                }
+                // Without a window of the app there is no dialog.
+                _ => {
+                    while let Some(question) = self.question() {
+                        self.answer_question(question.number, portal::Answer::Failed);
+                    }
+                }
+            }
+        }
         // Those who ask see it in the answer. Others would not tell what they do with their files.
         let watched = self.group.has_watches();
         if watched && !self.watched {
@@ -475,6 +499,19 @@ impl Service {
             for place in processes.iter().filter_map(|p| self.places.get(p)) {
                 let _ = place.wake.signal(bits);
             }
+        }
+    }
+}
+
+/// Questions for the user, which the window server's thread passes on.
+impl Service {
+    pub fn question(&mut self) -> Option<Question> {
+        self.bus.as_mut()?.question()
+    }
+
+    pub fn answer_question(&mut self, question: u32, answer: portal::Answer<'_>) {
+        if let Some(bus) = &mut self.bus {
+            bus.answer(&mut self.group, question, answer);
         }
     }
 }

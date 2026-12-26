@@ -1,0 +1,488 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! The part of the desktop portal (`org.freedesktop.portal.Desktop`) that asks the user for files (ADR-0065, step 9).
+//!
+//! An app sees none of the user's files. When it wants one, its toolkit asks the portal, and Toren's own file dialog opens:
+//! what the user picks there, the app gets, and nothing else. This is the side of the bus. It turns the programs' calls into
+//! [`Question`]s and the answers into theirs. Who draws the dialog, and how a file gets into the app, is up to the caller.
+//!
+//! It is a program on the bus like the others, only that it is here. So the bus needs no rules for it.
+//!
+//! Written from the documentation of the [file chooser](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.FileChooser.html)
+//! and of [requests](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Request.html).
+
+use super::wire::{self, Reader};
+use super::*;
+
+const NAME: &str = "org.freedesktop.portal.Desktop";
+const PLACE: &str = "/org/freedesktop/portal/desktop";
+const CHOOSER: &str = "org.freedesktop.portal.FileChooser";
+const REQUEST: &str = "org.freedesktop.portal.Request";
+/// Of the file chooser, as it is documented.
+const VERSION: u32 = 4;
+
+/// Questions of one app without an answer. One dialog can be open at a time, so more make no sense.
+const MAX_QUESTIONS: usize = 8;
+const MAX_TOKEN: usize = 64;
+/// As long as a file's name can be.
+const MAX_NAME: usize = 255;
+
+/// What a program wants the user to pick.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Wanted {
+    File {
+        multiple: bool,
+    },
+    Folder,
+    /// A file to write to, which may be new.
+    Save,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Question {
+    /// No other question gets the same.
+    pub number: u32,
+    pub wanted: Wanted,
+    /// What the program proposes to call the file, for [`Wanted::Save`]. Never a path.
+    pub name: String,
+    /// The endings of the files that the program can read, in small letters. Empty: any.
+    pub endings: Vec<String>,
+    /// What the program calls these files.
+    pub label: String,
+}
+
+/// How the user answered.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Answer<'a> {
+    /// Where the program finds the files: whole paths.
+    Files(&'a [&'a [u8]]),
+    Cancelled,
+    /// It could not be asked.
+    Failed,
+}
+
+struct Open {
+    number: u32,
+    /// Who asked, by its own name.
+    from: String,
+    /// Where the answer is told.
+    handle: String,
+}
+
+pub struct Portal {
+    program: Program,
+    serial: u32,
+    count: u32,
+    open: Vec<Open>,
+    /// Those that the caller has not seen yet.
+    new: VecDeque<Question>,
+}
+
+impl Portal {
+    /// Has to come before the programs, so that none can take its name.
+    pub fn start(bus: &mut Bus) -> Portal {
+        let program = bus.connect(1);
+        let mut portal = Portal {
+            program,
+            serial: 0,
+            count: 0,
+            open: Vec::new(),
+            new: VecDeque::new(),
+        };
+        let digits = format!("{}", bus.user);
+        let digits: String = digits.bytes().map(|b| format!("{b:02x}")).collect();
+        bus.receive(
+            program,
+            format!("\0AUTH EXTERNAL {digits}\r\nBEGIN\r\n").as_bytes(),
+        );
+        bus.sent(program, bus.output(program).len());
+        portal.ask_bus(bus, "Hello", Values::default());
+        let mut name = Values::text(NAME);
+        name.types.push('u');
+        name.values.u32(DO_NOT_QUEUE);
+        portal.ask_bus(bus, "RequestName", name);
+        // Programs that end. Their questions go with them.
+        let rule = "type='signal',member='NameOwnerChanged',arg2=''";
+        portal.ask_bus(bus, "AddMatch", Values::text(rule));
+        portal
+    }
+
+    fn ask_bus(&mut self, bus: &mut Bus, member: &str, values: Values) {
+        let header = Header {
+            kind: CALL,
+            path: Some(PATH.into()),
+            interface: Some(BUS.into()),
+            member: Some(member.into()),
+            destination: Some(BUS.into()),
+            ..Header::default()
+        };
+        self.send(bus, header, values);
+    }
+
+    fn send(&mut self, bus: &mut Bus, mut header: Header, values: Values) {
+        self.serial = self.serial.checked_add(1).unwrap_or(1);
+        header.serial = self.serial;
+        header.signature = values.types;
+        bus.receive(self.program, &header.write(&values.values.data));
+    }
+
+    /// Read what programs asked, after every [`Bus::receive`] and [`Bus::disconnect`].
+    pub fn serve(&mut self, bus: &mut Bus) {
+        loop {
+            // Only whole messages are put there, and all of it is read at once.
+            let data = bus.output(self.program).to_vec();
+            if data.is_empty() {
+                return;
+            }
+            bus.sent(self.program, data.len());
+            let mut rest = &data[..];
+            while let Some(len) = rest.first_chunk().and_then(wire::message_len) {
+                let Some((message, after)) = rest.split_at_checked(len) else {
+                    break;
+                };
+                rest = after;
+                if let Some((header, body)) = wire::read(message) {
+                    self.message(bus, &header, body);
+                }
+            }
+        }
+    }
+
+    /// Whether there is one that the caller has not seen.
+    pub fn has_question(&self) -> bool {
+        !self.new.is_empty()
+    }
+
+    /// The next question for the user.
+    pub fn question(&mut self) -> Option<Question> {
+        self.new.pop_front()
+    }
+
+    /// Whether somebody waits for the answer. If not, the dialog can close.
+    pub fn is_open(&self, number: u32) -> bool {
+        self.open.iter().any(|open| open.number == number)
+    }
+
+    pub fn answer(&mut self, bus: &mut Bus, number: u32, answer: Answer) {
+        const DONE: u32 = 0;
+        const CANCELLED: u32 = 1;
+        const OTHER: u32 = 2;
+        let Some(open) = self.close(|open| open.number == number) else {
+            return;
+        };
+        let (how, files) = match answer {
+            Answer::Files(files) => (DONE, files),
+            Answer::Cancelled => (CANCELLED, &[][..]),
+            Answer::Failed => (OTHER, &[][..]),
+        };
+        let mut values = Values::number(how);
+        values.types.push_str("a{sv}");
+        values.values.array(8, |list| {
+            if how == DONE {
+                property(list, "uris", "as");
+                list.array(4, |list| files.iter().for_each(|f| list.string(&uri(f))));
+            }
+        });
+        let header = Header {
+            kind: SIGNAL,
+            flags: NO_REPLY,
+            path: Some(open.handle),
+            interface: Some(REQUEST.into()),
+            member: Some("Response".into()),
+            destination: Some(open.from),
+            ..Header::default()
+        };
+        self.send(bus, header, values);
+    }
+
+    fn close(&mut self, is_it: impl Fn(&Open) -> bool) -> Option<Open> {
+        let place = self.open.iter().position(is_it)?;
+        let open = self.open.swap_remove(place);
+        self.new.retain(|question| question.number != open.number);
+        Some(open)
+    }
+
+    fn message(&mut self, bus: &mut Bus, header: &Header, body: &[u8]) {
+        let from = header.sender.as_deref().unwrap_or_default();
+        if header.kind == SIGNAL && from == BUS {
+            if header.member.as_deref() == Some("NameOwnerChanged")
+                && let Some((_, _, gone)) = header.arguments(body).next()
+            {
+                while self.close(|open| open.from == gone).is_some() {}
+            }
+            return;
+        }
+        if header.kind != CALL {
+            return;
+        }
+        let answer = self.call(from, header, body);
+        if header.flags & NO_REPLY != 0 {
+            return;
+        }
+        let mut reply = Header {
+            kind: RETURN,
+            flags: NO_REPLY,
+            destination: Some(from.into()),
+            reply_to: Some(header.serial),
+            ..Header::default()
+        };
+        let values = answer.unwrap_or_else(|Refusal(name, text)| {
+            reply.kind = ERROR;
+            reply.error = Some(name.into());
+            Values::text(&text)
+        });
+        self.send(bus, reply, values);
+    }
+
+    fn call(&mut self, from: &str, header: &Header, body: &[u8]) -> Result<Values, Refusal> {
+        let member = header.member.as_deref().unwrap_or_default();
+        let interface = header.interface.as_deref().unwrap_or_default();
+        let place = header.path.as_deref().unwrap_or_default();
+        let mut texts = header.arguments(body).map(|(_, _, text)| text);
+        match (interface, member) {
+            (PEER, "Ping") => return Ok(Values::default()),
+            (INTROSPECTABLE, "Introspect") => {
+                return Ok(Values::text(match place {
+                    PLACE => INTROSPECTION,
+                    _ => "<node/>",
+                }));
+            }
+            (REQUEST, "Close") => {
+                let is_it = |open: &Open| open.handle == place && open.from == from;
+                return match self.close(is_it) {
+                    Some(_) => Ok(Values::default()),
+                    None => Err(refusal(
+                        "org.freedesktop.DBus.Error.UnknownObject",
+                        "there is no such request",
+                    )),
+                };
+            }
+            (PROPERTIES, "GetAll") if place == PLACE && texts.next() == Some(CHOOSER) => {
+                return Ok(Values::properties(|list| {
+                    property(list, "version", "u");
+                    list.u32(VERSION);
+                }));
+            }
+            (PROPERTIES, "Get")
+                if place == PLACE
+                    && texts.next() == Some(CHOOSER)
+                    && texts.next() == Some("version") =>
+            {
+                let mut values = Values {
+                    types: "v".into(),
+                    ..Values::default()
+                };
+                values.values.signature("u");
+                values.values.u32(VERSION);
+                return Ok(values);
+            }
+            (CHOOSER, "OpenFile" | "SaveFile") if place == PLACE => {
+                if header.signature != "ssa{sv}" {
+                    return Err(not_so());
+                }
+                let handle = self.ask(from, member == "SaveFile", Reader::new(body, header.big))?;
+                return Ok(Values {
+                    types: "o".into(),
+                    ..Values::text(&handle)
+                });
+            }
+            _ => {}
+        }
+        // Toolkits look for the portals that they know, and do without those that are not there.
+        Err(refusal(
+            "org.freedesktop.DBus.Error.UnknownMethod",
+            format!("Toren's portal has no {interface}.{member}"),
+        ))
+    }
+
+    /// Note a question, and say where its answer is told.
+    fn ask(&mut self, from: &str, saves: bool, reader: Reader) -> Result<String, Refusal> {
+        let options = Options::read(reader).ok_or_else(not_so)?;
+        if self.open.len() >= MAX_QUESTIONS {
+            return Err(limit("too many questions without an answer"));
+        }
+        self.count = self.count.checked_add(1).ok_or_else(not_so)?;
+        let number = self.count;
+        let caller = from.trim_start_matches(':').replace('.', "_");
+        let handle = |token: &str| format!("{PLACE}/request/{caller}/{token}");
+        let is_token = |token: &&str| {
+            let fits = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+            !token.is_empty() && token.len() <= MAX_TOKEN && token.bytes().all(fits)
+        };
+        let wanted = options.token.filter(is_token).map(handle);
+        let is_free = |handle: &String| self.open.iter().all(|open| open.handle != *handle);
+        let handle = wanted
+            .filter(is_free)
+            .unwrap_or_else(|| handle(&format!("toren{number}")));
+        self.open.push(Open {
+            number,
+            from: from.into(),
+            handle: handle.clone(),
+        });
+        self.new.push_back(Question {
+            number,
+            wanted: match (saves, options.folder) {
+                (true, _) => Wanted::Save,
+                (_, true) => Wanted::Folder,
+                _ => Wanted::File {
+                    multiple: options.multiple,
+                },
+            },
+            name: options.name.map(file_name).unwrap_or_default().into(),
+            endings: options.filter.endings,
+            label: options.filter.label.into(),
+        });
+        Ok(handle)
+    }
+}
+
+fn not_so() -> Refusal {
+    refusal(
+        "org.freedesktop.DBus.Error.InvalidArgs",
+        "it is not asked like this",
+    )
+}
+
+/// The last part of what a program calls a file, if a file can be called so.
+fn file_name(name: &str) -> &str {
+    let name = name.rsplit('/').next().unwrap_or_default();
+    match name {
+        "." | ".." => "",
+        _ if name.len() > MAX_NAME || name.contains(char::is_control) => "",
+        _ => name,
+    }
+}
+
+/// A path as the address that programs expect.
+fn uri(path: &[u8]) -> String {
+    let mut uri = String::from("file://");
+    for byte in path {
+        match byte {
+            b'/' | b'-' | b'.' | b'_' | b'~' => uri.push(char::from(*byte)),
+            _ if byte.is_ascii_alphanumeric() => uri.push(char::from(*byte)),
+            _ => uri.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    uri
+}
+
+/// What a program says about its question. What is not here has no meaning in Toren's dialog.
+#[derive(Default)]
+struct Options<'a> {
+    token: Option<&'a str>,
+    multiple: bool,
+    folder: bool,
+    name: Option<&'a str>,
+    filter: Filter<'a>,
+}
+
+#[derive(Default)]
+struct Filter<'a> {
+    label: &'a str,
+    endings: Vec<String>,
+}
+
+impl<'a> Options<'a> {
+    /// `None` if it is not written as it should be.
+    fn read(mut reader: Reader<'a>) -> Option<Options<'a>> {
+        let mut options = Options::default();
+        let (mut first, mut current) = (None, None);
+        // Where the program's window is, which the caller knows, and a title that Toren's dialog does not show.
+        reader.string()?;
+        reader.string()?;
+        let mut list = reader.array(8)?;
+        while !list.is_empty() {
+            list.align(8)?;
+            let name = list.string()?;
+            let kind = list.signature()?;
+            match (name, kind) {
+                ("handle_token", "s") => options.token = Some(list.string()?),
+                ("multiple", "b") => options.multiple = list.u32()? != 0,
+                ("directory", "b") => options.folder = list.u32()? != 0,
+                ("current_name", "s") => options.name = Some(list.string()?),
+                ("filters", "a(sa(us))") => {
+                    let mut filters = list.array(8)?;
+                    if !filters.is_empty() {
+                        first = Some(Filter::read(&mut filters)?);
+                    }
+                }
+                ("current_filter", "(sa(us))") => current = Some(Filter::read(&mut list)?),
+                _ => {
+                    let mut types = kind.as_bytes();
+                    list.skip(&mut types)?;
+                    types.is_empty().then_some(())?;
+                }
+            }
+        }
+        options.filter = current.or(first).unwrap_or_default();
+        Some(options)
+    }
+}
+
+impl<'a> Filter<'a> {
+    fn read(reader: &mut Reader<'a>) -> Option<Filter<'a>> {
+        const PATTERN: u32 = 0;
+        reader.align(8)?;
+        let label = reader.string()?;
+        let mut patterns = reader.array(8)?;
+        let mut endings = Vec::new();
+        // The dialog knows files by their endings only. One that shows too few files is worse than one that shows all.
+        let mut is_known = true;
+        while !patterns.is_empty() {
+            patterns.align(8)?;
+            let kind = patterns.u32()?;
+            let pattern = patterns.string()?;
+            match ending(pattern) {
+                Some(ending) if kind == PATTERN => {
+                    if !endings.contains(&ending) {
+                        endings.push(ending);
+                    }
+                }
+                _ => is_known = false,
+            }
+        }
+        match is_known {
+            true => Some(Filter { label, endings }),
+            false => Some(Filter::default()),
+        }
+    }
+}
+
+/// `png` for `*.png`, and for `*.[pP][nN][gG]`, which is how a program says that the case does not matter.
+fn ending(pattern: &str) -> Option<String> {
+    let mut rest = pattern.strip_prefix("*.")?;
+    let mut ending = String::new();
+    while !rest.is_empty() {
+        let (letter, after) = match rest.strip_prefix('[') {
+            Some(inside) => {
+                let (both, after) = inside.split_once(']')?;
+                let mut both = both.chars();
+                let (one, other) = (both.next()?, both.next()?);
+                (both.next().is_none() && one.eq_ignore_ascii_case(&other)).then_some(())?;
+                (one, after)
+            }
+            None => {
+                let mut letters = rest.chars();
+                (letters.next()?, letters.as_str())
+            }
+        };
+        letter.is_ascii_alphanumeric().then_some(())?;
+        ending.push(letter.to_ascii_lowercase());
+        rest = after;
+    }
+    (!ending.is_empty()).then_some(ending)
+}
+
+const INTROSPECTION: &str = r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
+<node>
+  <interface name="org.freedesktop.portal.FileChooser">
+    <method name="OpenFile"><arg direction="in" type="s"/><arg direction="in" type="s"/><arg direction="in" type="a{sv}"/><arg direction="out" type="o"/></method>
+    <method name="SaveFile"><arg direction="in" type="s"/><arg direction="in" type="s"/><arg direction="in" type="a{sv}"/><arg direction="out" type="o"/></method>
+    <property name="version" type="u" access="read"/>
+  </interface>
+</node>
+"#;
+
+#[cfg(test)]
+#[path = "portal_tests.rs"]
+mod tests;

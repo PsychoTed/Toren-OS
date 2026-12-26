@@ -29,6 +29,10 @@ const USER_SHELL: u8 = 229;
 /// the disk): a GPT disk with a Toren partition, and an MBR disk with logical partitions.
 const FOREIGN_FS: u8 = 226;
 const FOREIGN_FS_MBR: u8 = 225;
+/// A network card lent to the driver VM, whose program is killed (ADR-0067).
+const DRIVER_VM_LEND: u8 = 180;
+/// A network card that is not lent.
+const DRIVER_VM_REFUSED: u8 = 179;
 /// `test=install_*`: how to type the confirmation code, and the exit code
 /// the installer must give for it.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -50,6 +54,8 @@ pub(super) fn set(value: &str) -> u8 {
     match value {
         "usb_keyboard_shell" => USB_KEYBOARD_SHELL,
         "tfs" => TFS,
+        "driver_vm_lend" => DRIVER_VM_LEND,
+        "driver_vm_refused" => DRIVER_VM_REFUSED,
         "tfs_disk" => TFS_DISK,
         "tfs_unlock" => TFS_UNLOCK,
         "tfs_unlock_recovery" => TFS_UNLOCK_RECOVERY,
@@ -81,6 +87,18 @@ pub(super) fn set(value: &str) -> u8 {
 pub(super) fn run(case: u8) {
     if case == TFS {
         exit(tfs_case());
+    }
+    #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+    if case == DRIVER_VM_LEND {
+        let ok = crate::virtual_guest::host::test_lend();
+        line(format_args!("driver_vm_lend {}", if ok { "pass" } else { "fail" }));
+        exit(ok);
+    }
+    #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+    if case == DRIVER_VM_REFUSED {
+        let ok = crate::virtual_guest::host::test_refused();
+        line(format_args!("driver_vm_refused {}", if ok { "pass" } else { "fail" }));
+        exit(ok);
     }
     if case == TFS_DISK {
         exit(tfs_disk_case());

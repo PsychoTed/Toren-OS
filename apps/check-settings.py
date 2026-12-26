@@ -51,8 +51,8 @@ from toren_qemu import Toren
 REPOSITORY = pathlib.Path(__file__).resolve().parent.parent
 
 NAME = "my-theme.toml"
-DIALOG = b'powerbox: semantics [Window "Save file"'
-OPEN_DIALOG = b'powerbox: semantics [Window "Open file"'
+DIALOG = b'powerbox: semantics [Window "Save file: '
+OPEN_DIALOG = b'powerbox: semantics [Window "Open file: '
 # The trusted dialog ignores keys for half a second after it opens (GUI-171).
 DIALOG_DELAY = 1
 
