@@ -85,3 +85,31 @@ fn an_app_is_found_again_at_its_place() {
     assert_eq!(at(SHELF, 1), None);
     assert_eq!(at(SHELF, SHELF.len() + 1), None);
 }
+
+#[test]
+fn pictures_there_and_back() {
+    use crate::icons::{FRONT, head, icon, icons, pack};
+    let all = [
+        ("a.b", "1", "one"),
+        ("c.d", "2", ""),
+        ("e.f.desktop", "3", "three"),
+    ];
+    let file = pack(
+        all.iter()
+            .map(|(id, sum, data)| (*id, (*sum).into(), data.as_bytes())),
+    );
+    let lines = &file[FRONT..FRONT + head(&file).unwrap()];
+    let found = icons(lines, file.len()).unwrap();
+    for (id, sum, data) in all {
+        let one = icon(&found, id).map(|icon| (&*icon.checksum, &file[icon.place.clone()]));
+        let wanted = (!data.is_empty()).then_some((sum, data.as_bytes()));
+        assert_eq!(one, wanted);
+    }
+    assert_eq!(icon(&found, "e.f"), icon(&found, "e.f.desktop"));
+    assert_eq!(icon(&found, "b"), None);
+    assert_eq!(icons(lines, file.len() + 1), None);
+    let huge = format!("a 1 {}\nb 1 {}\n", usize::MAX, usize::MAX);
+    assert_eq!(icons(huge.as_bytes(), 1), None);
+    assert_eq!(icons(b"b 1 0\na 1 0\n", FRONT + 12), None);
+    assert_eq!(head(&file[..FRONT - 1]), None);
+}

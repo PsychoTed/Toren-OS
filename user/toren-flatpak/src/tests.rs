@@ -123,7 +123,7 @@ fn everything_is_as_the_tools_see_it() {
         walk(&commit.root, folder, |path, entry| {
             let mut line = String::new();
             match entry {
-                Entry::Folder => write!(line, "d 0 /{path}").unwrap(),
+                Entry::Folder(_) => write!(line, "d 0 /{path}").unwrap(),
                 Entry::File(checksum) => {
                     let (is_executable, link, content) = &store.files[&checksum];
                     let kind = match (link, is_executable) {

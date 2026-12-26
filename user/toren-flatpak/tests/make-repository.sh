@@ -4,6 +4,7 @@
 #   sudo apt install flatpak ostree gnupg imagemagick
 #   rustup target add x86_64-unknown-none
 #   tests/make-repository.sh
+# tests/newer has what is different when the server has a newer version of the app.
 # The secret key is thrown away afterwards. tests/expected.txt is what the tools themselves read from the repository.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -43,42 +44,63 @@ gzip -n < app/about.xml > "$about/xmls/org.example.Hello.xml.gz"
 convert -size 64x64 xc:'#3465a4' -define png:exclude-chunks=all "$about/icons/flatpak/64x64/org.example.Hello.png"
 
 repository=$work/repository
-time=$(date --utc --date="@$SOURCE_DATE_EPOCH" --iso-8601=seconds)
-export_it() { flatpak build-export --timestamp="$time" "${sign[@]}" "$@" > /dev/null; }
+export_it() {
+    local time
+    time=$(date --utc --date="@$SOURCE_DATE_EPOCH" --iso-8601=seconds)
+    flatpak build-export --timestamp="$time" "${sign[@]}" "$@" > /dev/null
+}
 export_it --runtime --files=files "$repository" "$runtime" 1
 export_it --subset=verified "$repository" "$app" stable
 sed -i s/org.example.Hello/org.example.Other/ "$app/metadata"
 # Nothing is known of this one but its name.
-rm -r "$about"
+mv "$about" "$work/about"
 export_it --end-of-life='Nobody has time' "$repository" "$app" stable
-flatpak build-update-repo --generate-static-deltas "${sign[@]}" "$repository" > /dev/null
+# What Toren fetches, copied to the folder $1.
+publish() {
+    local to=$1 delta file object objects commit appstream
+    flatpak build-update-repo --generate-static-deltas "${sign[@]}" "$repository" > /dev/null
 
-rm -rf repository
-mkdir -p repository/summaries repository/objects
-cp "$repository"/summary.idx{,.sig} repository/
-cp "$repository"/summaries/*.gz repository/summaries/
-cp -r "$repository/deltas" repository/
-# Only the files that the deltas leave out.
-for delta in $(ostree --repo="$repository" static-delta list); do
-    for file in $(ostree --repo="$repository" static-delta show "$delta" | grep -E '^  [0-9a-f]{64}$'); do
-        mkdir -p "repository/objects/${file:0:2}"
-        cp "$repository/objects/${file:0:2}/${file:2}.filez" "repository/objects/${file:0:2}/"
+    rm -rf "$to"
+    mkdir -p "$to"/summaries "$to"/objects
+    cp "$repository"/summary.idx{,.sig} "$to"/
+    cp "$repository"/summaries/*.gz "$to"/summaries/
+    cp -r "$repository/deltas" "$to"/
+    # Those between two versions, which Toren does not read yet.
+    rm -rf "$to"/deltas/*/*-*
+    # Only the files that the deltas leave out.
+    for delta in $(ostree --repo="$repository" static-delta list); do
+        for file in $(ostree --repo="$repository" static-delta show "$delta" | grep -E '^  [0-9a-f]{64}$'); do
+            mkdir -p "$to/objects/${file:0:2}"
+            cp "$repository/objects/${file:0:2}/${file:2}.filez" "$to/objects/${file:0:2}/"
+        done
     done
-done
-# The list of what people read, which nobody fetches as a delta.
-appstream=appstream2/x86_64
-commit=$(ostree --repo="$repository" rev-parse "$appstream")
-objects=$(ostree --repo="$repository" ls -R -C -X "$commit" | grep -oE '[0-9a-f]{64}')
-for object in $commit $objects; do
-    for file in "$repository/objects/${object:0:2}/${object:2}".{commit,dirtree,filez}; do
-        [ -e "$file" ] || continue
-        mkdir -p "repository/objects/${object:0:2}"
-        cp "$file" "repository/objects/${object:0:2}/"
+    # The list of what people read, which nobody fetches as a delta.
+    appstream=appstream2/x86_64
+    commit=$(ostree --repo="$repository" rev-parse "$appstream")
+    objects=$(ostree --repo="$repository" ls -R -C -X "$commit" | grep -oE '[0-9a-f]{64}')
+    for object in $commit $objects; do
+        for file in "$repository/objects/${object:0:2}/${object:2}".{commit,dirtree,filez}; do
+            [ -e "$file" ] || continue
+            mkdir -p "$to/objects/${object:0:2}"
+            cp "$file" "$to/objects/${object:0:2}/"
+        done
     done
-done
+}
+publish repository
 gpg --homedir "$work/keys" --export "$key" > key.gpg
 for name in runtime/org.example.Platform/x86_64/1 app/org.example.{Hello,Other}/x86_64/stable; do
     commit=$(cat "$repository/refs/heads/$name")
     echo "$name $commit"
     ostree --repo="$repository" ls -R -C "$commit"
 done > expected.txt
+
+export SOURCE_DATE_EPOCH=$((SOURCE_DATE_EPOCH + 86400))
+sed -i s/org.example.Other/org.example.Hello/ "$app/metadata"
+mv "$work/about" "$about"
+printf 'Hello again, world\n' > "$app/files/share/text"
+export_it --subset=verified "$repository" "$app" stable
+publish newer
+(cd repository && find . -type f) | while read -r file; do
+    if cmp -s "repository/$file" "newer/$file"; then rm "newer/$file"; fi
+done
+find newer -type d -empty -delete

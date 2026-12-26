@@ -12,6 +12,7 @@ use core::time::Duration;
 use toren_gui::Size;
 use toren_gui::app::{Button, Environment, Layout, Palette, Pointer, SemanticRole, Ui};
 use toren_gui_proto::library::{Request, Work};
+use toren_shelf::icons::{self, FRONT};
 
 const LANGUAGES: [&str; 4] = ["en", "sv", "de", "fr"];
 const ENTER: u16 = 0x1c;
@@ -66,6 +67,8 @@ incomplete
 name Zinstaller
 app com.example.nameless
 ";
+/// A red PNG of 64 x 64 points.
+const ICON: &[u8] = include_bytes!("../tests/icon.png");
 const MAILER: &str = "\
 app org.example.Mailer
 version 0123456789abcdef
@@ -79,6 +82,8 @@ struct Inside {
     shelf: &'static str,
     installed: String,
     orders: Vec<String>,
+    /// The ids of the apps whose pictures were read.
+    read: RefCell<Vec<String>>,
 }
 
 #[derive(Clone, Default)]
@@ -94,6 +99,20 @@ impl System for World {
             Request::Shelf => inside.shelf.into(),
             _ => inside.installed.clone(),
         })
+    }
+    fn take_icons(&mut self) -> bool {
+        true
+    }
+    fn icon(&self, id: &str) -> Option<Vec<u8>> {
+        let inside = self.0.borrow();
+        inside.read.borrow_mut().push(id.into());
+        if let Ok(all) = std::env::var("ICONS_FILE") {
+            let all = std::fs::read(all).unwrap();
+            let end = FRONT + icons::head(&all)?;
+            let icons = icons::icons(&all[FRONT..end], all.len())?;
+            return Some(all[icons::icon(&icons, id)?.place.clone()].into());
+        }
+        (inside.now.as_ref()?.icons > 0).then(|| ICON.into())
     }
     fn order(&mut self, request: Request<'_>) -> bool {
         self.0.borrow_mut().orders.push(format!("{request:?}"));
@@ -322,6 +341,66 @@ fn an_app_is_installed_and_removed_from_its_page() {
 }
 
 #[test]
+fn an_old_app_is_updated_alone_or_with_the_others() {
+    let old = format!("{MAILER}outdated 12000000\n");
+    let id = || String::from("org.example.Mailer");
+    let open = || {
+        let mut test = Test::with_list("en");
+        test.world.0.borrow_mut().installed = old.clone();
+        test.world.0.borrow_mut().now = Some(works(Work::Looks, ""));
+        test.click("Update the list");
+        test.goes_on(Now {
+            installed: 1,
+            ..ready()
+        });
+        test.click("Installed (1)");
+        test.orders();
+        test
+    };
+    let new = Now {
+        installed: 2,
+        id: id(),
+        ..ready()
+    };
+
+    let mut test = open();
+    assert_eq!(
+        test.rows("Apps"),
+        ["Mailer, Read and write letters, Newer version"]
+    );
+    assert!(test.shows("Newer versions: 1"));
+    test.press(ENTER);
+    assert!(test.shows("There is a newer version: 12 MB to fetch. The app keeps its files."));
+    test.world.0.borrow_mut().now = Some(works(Work::Installs, &id()));
+    test.click("Update");
+    assert_eq!(test.orders(), ["Install(\"org.example.Mailer\")"]);
+    // Stopped: there is nothing to say.
+    test.goes_on(Now {
+        id: id(),
+        ..ready()
+    });
+    assert_eq!(test.status(), "");
+    test.world.0.borrow_mut().now = Some(works(Work::Installs, &id()));
+    test.click("Update");
+    test.world.0.borrow_mut().installed = MAILER.into();
+    test.goes_on(new.clone());
+    assert_eq!(
+        test.status(),
+        "Mailer is updated. If it is open, start it again."
+    );
+    assert!(!test.shows("Update"));
+
+    let mut test = open();
+    test.world.0.borrow_mut().now = Some(works(Work::Installs, &id()));
+    test.click("Update all");
+    assert_eq!(test.orders(), ["Update"]);
+    test.world.0.borrow_mut().installed = MAILER.into();
+    test.goes_on(new);
+    assert_eq!(test.status(), "All apps have their newest version.");
+    assert!(!test.shows("Update all"));
+}
+
+#[test]
 fn what_happened_is_said_until_the_user_goes_on() {
     let mut test = Test::with_list("en");
     test.press(ENTER);
@@ -337,10 +416,7 @@ fn what_happened_is_said_until_the_user_goes_on() {
     test.click("Stop");
     assert_eq!(test.orders(), ["Stop"]);
     test.goes_on(works(Work::CleansUp, "org.example.Abacus"));
-    assert_eq!(
-        test.status(),
-        "Abacus: not installed, removing what was fetched…"
-    );
+    assert_eq!(test.status(), "Abacus: removing what was fetched…");
     assert!(!test.shows("Stop"));
     test.goes_on(works(Work::Nothing, "org.example.Abacus"));
     assert_eq!(test.status(), "Abacus is not installed.");
@@ -448,7 +524,84 @@ fn the_apps_have_names_in_the_language_of_the_user() {
     }
 }
 
-/// With `SHELF_FILE`, a list that `toren-packages` made: how long things take, and pictures in `PICTURES`.
+#[test]
+fn pictures_are_read_when_they_are_seen_and_leave_the_service_free() {
+    let mut test = Test::with_list("en");
+    let read = |test: &Test| core::mem::take(&mut *test.world.0.borrow().read.borrow_mut());
+    let red = |test: &mut Test| {
+        let mut pixels = std::vec![[0; 4]; 880 * 660];
+        test.ui.paint(&mut pixels);
+        pixels
+            .iter()
+            .filter(|[r, g, b, _]| *r == 255 && (*g, *b) == (0, 0))
+            .count()
+    };
+    // Letters, as long as there is nothing else.
+    assert_eq!(red(&mut test), 0);
+    read(&test);
+    let fetches = Now {
+        done: 12_000_000,
+        of: 39_000_000,
+        ..works(Work::FetchesIcons, "")
+    };
+    test.world.0.borrow_mut().now = Some(fetches.clone());
+    test.click("Update the list");
+    assert_eq!(
+        test.status(),
+        "Fetching the apps' pictures, 12 of 39 MB. You can install apps meanwhile."
+    );
+    assert!(test.shows("Stop"));
+    test.goes_on(Now {
+        icons: 1,
+        ..fetches.clone()
+    });
+    assert_eq!(red(&mut test), 2 * 32 * 32);
+    // Only those of the apps in this tab, once.
+    let mut seen = read(&test);
+    seen.sort();
+    assert_eq!(seen, ["org.example.Abacus", "org.example.Mailer"]);
+    test.press(DOWN);
+    red(&mut test);
+    assert!(read(&test).is_empty());
+
+    test.press(ENTER);
+    assert_eq!(red(&mut test), 40 * 40);
+    test.click("Install");
+    assert_eq!(
+        test.orders().last().unwrap(),
+        "Install(\"org.example.Mailer\")"
+    );
+    test.world.0.borrow_mut().installed = MAILER.into();
+    // They go on when the app is there, and that is what the user wants to know.
+    let id = "org.example.Mailer".into();
+    test.goes_on(Now {
+        icons: 1,
+        installed: 1,
+        id,
+        ..fetches
+    });
+    assert_eq!(
+        test.status(),
+        "Mailer is installed. You find it in the menu, under Linux apps."
+    );
+    assert!(!test.shows("Stop"));
+}
+
+#[test]
+fn a_picture_that_is_wrong_is_no_picture() {
+    assert!(crate::picture::decode(ICON).is_some());
+    // Where the file ends is where the picture ends, or there is none.
+    for len in 0..ICON.len() {
+        let picture = crate::picture::decode(&ICON[..len]);
+        assert!(picture.is_none_or(|p| (p.width(), p.height()) == (64, 64)));
+    }
+    assert!(crate::picture::decode(b"").is_none());
+    let mut large = ICON.to_vec();
+    large[17] = 1;
+    assert!(crate::picture::decode(&large).is_none());
+}
+
+/// With `SHELF_FILE` and `ICONS_FILE`, what `toren-packages` made: how long things take, and pictures in `PICTURES`.
 #[test]
 #[ignore = "needs a list of apps"]
 fn with_a_real_list() {
@@ -461,12 +614,14 @@ fn with_a_real_list() {
         let mut pixels = std::vec![[0; 4]; 880 * 660];
         test.ui.paint(&mut pixels);
         let mut out = b"P6 880 660 255\n".to_vec();
-        out.extend(pixels.iter().flat_map(|[b, g, r, _]| [*r, *g, *b]));
+        out.extend(pixels.iter().flat_map(|[r, g, b, _]| [*r, *g, *b]));
         std::fs::write(format!("{folder}/{name}.ppm"), out).unwrap();
     };
     let begun = std::time::Instant::now();
     for language in LANGUAGES {
-        let mut test = Test::new(language, shelf, Some(ready()));
+        let mut now = ready();
+        now.icons = u32::from(std::env::var("ICONS_FILE").is_ok());
+        let mut test = Test::new(language, shelf, Some(now));
         std::println!("{language} open: {:?}", begun.elapsed());
         picture(&mut test, &format!("{language}-list"));
         test.write("clocks");
