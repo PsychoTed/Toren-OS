@@ -453,7 +453,10 @@ impl Process {
             "filesystems" => "nodev\tproc\n\ttfs\n".into(),
             // Not measured.
             "loadavg" => format!("0.00 0.00 0.00 1/1 {}\n", self.config.pid),
-            "meminfo" => memory(host.memory()),
+            "meminfo" => memory(crate::layout::seen_memory(
+                self.config.common_memory,
+                host.memory(),
+            )),
             "stat" => {
                 let started = host.now(Clock::Real) / 1_000_000_000;
                 let started = started.saturating_sub(uptime / 100);
@@ -708,4 +711,78 @@ fn describe_processor() -> String {
 #[cfg(not(target_arch = "x86_64"))]
 fn describe_processor() -> String {
     String::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::file_calls::tests::{DATA, start};
+    use crate::host::testing::{self, TestHost};
+    use crate::layout::{SYSINFO_SIZE, u64_at};
+    use crate::process::{Outcome, Registers};
+    use core::mem::offset_of;
+    use linux_raw_sys::general as nr;
+    use linux_raw_sys::system::sysinfo as sysinfo_raw;
+
+    /// The total that `/proc/meminfo` reports to `p`, in bytes, read through the real file path.
+    fn meminfo_total(p: &Process, host: &mut TestHost) -> u64 {
+        let file = node(p.config.pid, 0, "meminfo").expect("a meminfo node");
+        let text = String::from_utf8(p.system_text(host, file).expect("meminfo text")).unwrap();
+        let line = text.lines().find(|l| l.starts_with("MemTotal:")).unwrap();
+        let kb: u64 = line
+            .trim_end_matches(" kB")
+            .rsplit(' ')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        kb * 1024
+    }
+
+    /// The total that the `sysinfo` call reports to `p`, in bytes, read through the real syscall.
+    fn sysinfo_total(p: &mut Process, host: &mut TestHost) -> u64 {
+        let mut registers = Registers {
+            rax: nr::__NR_sysinfo.into(),
+            rdi: DATA,
+            ..Registers::default()
+        };
+        assert_eq!(testing::syscall(p, host, &mut registers), Outcome::Continue);
+        let mut info = [0u8; SYSINFO_SIZE];
+        p.memory()
+            .read(host, DATA, &mut info)
+            .expect("read sysinfo back");
+        u64_at(&info, offset_of!(sysinfo_raw, totalram)).unwrap()
+    }
+
+    #[test]
+    fn a_common_memory_size_reaches_both_proc_meminfo_and_sysinfo() {
+        let mut host = TestHost::default();
+        let real = host.memory()[0];
+        let common = 8 << 30;
+        assert_ne!(
+            common, real,
+            "the common size must differ from the host's real memory"
+        );
+
+        let mut p = start(&mut host);
+        p.config.common_memory = Some(common);
+
+        // Both the file and the call report the common total, not the host's real memory. This fails if
+        // either call site reads host.memory() directly again.
+        assert_eq!(meminfo_total(&p, &mut host), common);
+        assert_eq!(sysinfo_total(&mut p, &mut host), common);
+
+        // A child after fork keeps the setting, end to end.
+        let mut registers = Registers::default();
+        let child = p.child(&mut host, p.config.pid + 1, &mut registers);
+        assert_eq!(child.config.common_memory, Some(common));
+        assert_eq!(meminfo_total(&child, &mut host), common);
+
+        // Without the setting, the real memory shows through unchanged (a fresh host, since a program maps
+        // its pages into the host and two cannot share one test host).
+        let mut bare = TestHost::default();
+        let mut plain = start(&mut bare);
+        assert_eq!(meminfo_total(&plain, &mut bare), real);
+        assert_eq!(sysinfo_total(&mut plain, &mut bare), real);
+    }
 }
