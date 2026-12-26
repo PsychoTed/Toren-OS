@@ -5,6 +5,7 @@
 //! With `refused`: what works on Linux and not on Toren, where such a program can do less.
 //! With `leftovers`, only on Toren: whether something that it had read before is still in the memory of the runtime, which is
 //! in the same process.
+//! With `hostile`, only on Toren: goes past the library (`hostile.rs`).
 //! With `app`, only as an installed app on Toren: the files of each of its folders.
 
 use std::arch::asm;
@@ -15,6 +16,7 @@ use std::os::fd::{AsRawFd, FromRawFd};
 
 #[macro_use]
 mod call;
+mod hostile;
 use call::call;
 
 const READ: usize = 0;
@@ -603,7 +605,8 @@ fn look(stack: usize, code: usize) -> [usize; 3] {
     })
 }
 
-fn leftovers() {
+/// [`load`] can try any address.
+fn catch_faults() {
     // `SA_SIGINFO` and `SA_RESTORER`.
     let action = [
         cannot_read as *const () as usize,
@@ -612,6 +615,10 @@ fn leftovers() {
         0,
     ];
     show!("handler", 13, 11, action.as_ptr() as usize, 0, 8);
+}
+
+fn leftovers() {
+    catch_faults();
     let secret = || {
         HIDDEN
             .map(|word| (word ^ MASK).to_le_bytes())
@@ -661,6 +668,7 @@ fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("refused") => refused(),
         Some("app") => return app(),
+        Some("hostile") => return hostile::run(),
         Some(_) => return leftovers(),
         None => {
             child("Chromium's zygote", NEWUSER | NEWNET, zygote);
