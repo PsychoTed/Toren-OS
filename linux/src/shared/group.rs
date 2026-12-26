@@ -1253,6 +1253,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             }
             Call::Session { of } => self.programs.session(pid, of).put(out),
             Call::NewSession => self.programs.new_session(pid).put(out),
+            Call::EndWithParent { signal } => self.programs.end_with_parent(pid, signal),
 
             Call::Happened(event) => {
                 if let FileEvent::Open { open, .. } = event {

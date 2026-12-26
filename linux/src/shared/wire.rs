@@ -216,6 +216,26 @@ impl Wire<'_> for Terminal {
     }
 }
 
+/// Without its path: the one who gets the file could not check what the sender says about it.
+impl<'a> Wire<'a> for Open {
+    fn put(&self, out: &mut Vec<u8>) {
+        self.object.put(out);
+        self.flags.put(out);
+        self.shared.put(out);
+        self.listing.put(out);
+    }
+
+    fn take(from: &mut &'a [u8]) -> Option<Self> {
+        Some(Open {
+            object: Wire::take(from)?,
+            flags: Wire::take(from)?,
+            shared: Wire::take(from)?,
+            listing: Wire::take(from)?,
+            path: Vec::new(),
+        })
+    }
+}
+
 structures! {
     Metadata { kind size permissions links modified }
     Entry { node kind name }
@@ -238,7 +258,6 @@ structures! {
     Peer { name program }
     Info { signal code detail }
     Passed { 0 }
-    Open { object flags shared listing }
     Socket { name listener connection flow lost named netlink }
     Netlink { port groups raw }
     Location { root steps }
@@ -378,7 +397,8 @@ variants! {
         87 Confine(files: files)
         88 ThreadsEnded(numbers: numbers)
         89 News
-        90 Took(pipe: pipe, len: len)
+        90 EndWithParent(signal: signal)
+        91 Took(pipe: pipe, len: len)
     }
 }
 
@@ -878,5 +898,9 @@ pub enum Call<'a> {
     /// using these files, which it holds. No answer.
     Confine {
         files: Vec<FileAccess>,
+    },
+    /// No answer.
+    EndWithParent {
+        signal: u32,
     },
 }

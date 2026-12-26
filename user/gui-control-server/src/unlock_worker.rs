@@ -10,7 +10,7 @@ use libtoren::{
 };
 
 use crate::connections::UNLOCK_READY;
-use crate::unlock_view::{FAILED, GONE, MAX_PASSWORD, WAIT, WRONG, wipe};
+use crate::unlock_view::{FAILED, GONE, MAX_PASSWORD, Needs, WAIT, WRONG, wipe};
 
 #[allow(dead_code)] // The whole protocol; the desktop uses two operations.
 #[path = "../../tfs-protocol.rs"]
@@ -32,8 +32,8 @@ const RAN: u64 = 3;
 /// What the worker found out.
 pub enum Answer {
     Look {
-        /// `None`: nobody asks. Otherwise whether it needs a password.
-        asks: Option<bool>,
+        /// `None`: nobody asks.
+        asks: Option<Needs>,
         /// Whether the system is unlocked now; `None` if the file service did not say.
         unlocked: Option<bool>,
         /// The user's own system files are left out: the desktop did not start with them.
@@ -196,8 +196,12 @@ fn look(files: Handle) -> Answer {
     let mut storage = [0; HEADER + 4];
     let packet = call(files, &mut storage, protocol::SYSTEM_ASKED, 0, LOOK_NS);
     match packet.as_ref().map(|packet| packet.payload) {
-        Ok([asked, password, open, skipped]) => Answer::Look {
-            asks: (*asked == 1).then_some(*password != 0),
+        Ok([asked, needs, open, skipped]) => Answer::Look {
+            asks: (*asked == 1).then_some(match *needs {
+                protocol::NEEDS_NOTHING => Needs::Yes,
+                protocol::NEEDS_WORDS => Needs::Words,
+                _ => Needs::Password,
+            }),
             unlocked: Some(*open == 1),
             skipped: *skipped == 1,
         },

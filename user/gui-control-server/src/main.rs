@@ -159,7 +159,7 @@ mod target {
     use super::theme::palette;
     use super::trial_view::Answer;
     use super::trusted_colors::{TRUSTED, decoration, slot_fill};
-    use super::unlock_view::{Phase, Prompt};
+    use super::unlock_view::{Needs, Phase, Prompt};
     use super::unlock_worker::{Answer as UnlockAnswer, Worker as UnlockWorker};
     use super::window_store::WindowStore;
     use core::cell::Cell;
@@ -2622,22 +2622,25 @@ mod target {
                 display.text_in(16, y, width, text, colour)
             };
             let phase = self.prompt.phase();
-            if let Phase::Asks(password) = phase {
+            if let Phase::Asks(needs) = phase {
                 line(QUESTION_TOP, "trusted-unlock-ask", TRUSTED.text_bright)?;
-                let what = if password {
-                    "trusted-unlock-password"
-                } else {
-                    "trusted-unlock-confirm"
+                let what = match needs {
+                    Needs::Yes => "trusted-unlock-confirm",
+                    Needs::Password => "trusted-unlock-password",
+                    Needs::Words => "trusted-unlock-words",
                 };
                 line(QUESTION_TOP + QUESTION_LINE, what, TRUSTED.text)?;
-                if password {
+                if needs != Needs::Yes {
                     let Rect(x, y, w, h) = PASSWORD_FIELD;
                     display.fill_rect(x, y, w, h, TRUSTED.surface_raised)?;
                     // As many as fit; the count tells nobody much, as at startup.
                     const STARS: &str = "************************************************";
-                    let stars = &STARS[..self.prompt.characters().min(STARS.len())];
-                    display.text_in(x + 4, y + 4, w - 8, stars, TRUSTED.text)?;
-                    if self.prompt.caps_lock() {
+                    let shown = match needs {
+                        Needs::Words => self.prompt.tail(STARS.len()),
+                        _ => &STARS[..self.prompt.characters().min(STARS.len())],
+                    };
+                    display.text_in(x + 4, y + 4, w - 8, shown, TRUSTED.text)?;
+                    if needs == Needs::Password && self.prompt.caps_lock() {
                         let y = QUESTION_NOTES + QUESTION_LINE;
                         line(y, "trusted-unlock-caps", TRUSTED.text)?;
                     }

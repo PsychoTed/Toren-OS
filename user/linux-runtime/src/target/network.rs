@@ -92,6 +92,15 @@ impl Net {
         self.buffer.fill(0);
     }
 
+    /// Give the network back for good, with all sockets.
+    pub fn leave(&mut self) {
+        self.sockets.clear();
+        if let Some(service) = self.service.take() {
+            // It was the process's own, so there is nothing that could be wrong.
+            let _ = service.close();
+        }
+    }
+
     pub fn service(&self) -> Option<Handle> {
         self.service
     }
