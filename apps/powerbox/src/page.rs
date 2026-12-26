@@ -14,7 +14,7 @@
 //! the page on fakes. Keyboard: Up/Down select a grant, Delete removes it,
 //! Esc closes.
 
-use crate::dialog::{self, Dialog, Folders, Msg, Outcome, visible};
+use crate::dialog::{self, Dialog, Folders, Msg, Offer, Outcome, visible};
 use crate::ids;
 use crate::store::Kept;
 use alloc::string::String;
@@ -181,7 +181,7 @@ impl<G: Grants, F: Folders + Clone> Page<G, F> {
                     "",
                     crate::START,
                     &self.label,
-                    false,
+                    Offer::Nothing,
                 ));
             }
             PageMsg::Refresh => {}

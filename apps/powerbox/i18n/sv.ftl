@@ -25,6 +25,7 @@ more-below = { $count } till nedanför
 
 keep-file = Låt { $app } öppna filen igen senare
 keep-folder = Tillåt alltid { $app } i { $folder }
+read-only = Skrivskyddad: appen kan inte ändra den
 
 page-title = Behörigheter: { $app }
 page-intro = Det här får { $app } göra. Ändringar gäller direkt.

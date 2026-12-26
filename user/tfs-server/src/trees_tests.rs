@@ -1915,6 +1915,12 @@ fn a_picked_file_goes_with_its_grant() {
     assert_eq!(bring(&shared, to_write, &KEY), Ok(1));
     app.write_file(file, 0, b"new ").unwrap();
     let revoke = |badge: u64| shared.borrow_mut().0.grants().revoke(badge);
+    // And again, now only to be read. That holds for a program that has it open, too.
+    let again = grant(&shared, b"/film", RIGHT_READ);
+    bring(&shared, again, &KEY).unwrap();
+    assert_eq!(app.write_file(file, 0, b"text"), Err(HostError::Denied));
+    assert!(revoke(again));
+    app.write_file(file, 0, b"new ").unwrap();
     assert!(revoke(to_write));
     assert_eq!(app.write_file(file, 0, b"text"), Err(HostError::Denied));
     assert_eq!(contents(&mut app, file), Ok(b"new ".to_vec()));

@@ -30,6 +30,8 @@ more-below = { $count } more below
 # The check box under a pick (ADR-0037 section 4): off by default.
 keep-file = Let { $app } open this file again later
 keep-folder = Always allow { $app } in { $folder }
+# The check box when an installed Linux app opens a file, off by default.
+read-only = Read only: the app cannot change it
 
 # An app's Permissions page (ADR-0037 section 5).
 page-title = Permissions: { $app }

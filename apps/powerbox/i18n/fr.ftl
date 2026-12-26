@@ -26,6 +26,7 @@ more-below = { $count } de plus en dessous
 
 keep-file = Laisser { $app } rouvrir ce fichier plus tard
 keep-folder = Toujours autoriser { $app } dans { $folder }
+read-only = Lecture seule : l’app ne pourra pas le modifier
 
 page-title = Autorisations : { $app }
 page-intro = Ce que { $app } peut faire. Les changements s'appliquent tout de suite.

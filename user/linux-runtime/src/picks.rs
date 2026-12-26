@@ -19,12 +19,12 @@ pub struct Pick {
 }
 
 impl Pick {
-    /// `None` if an app cannot have that: a whole folder. A file to open is only to be read, since the app does not say
-    /// whether it wants to change it, and the user is not told that it could.
+    /// `None` if an app cannot have that: a whole folder. A file to open is asked for to be changed too, since the app does
+    /// not say whether it will: the dialog tells the user, who can say no.
     pub fn new(question: &Question) -> Option<Pick> {
         let (request, name) = match question.wanted {
             // The dialog has one file at a time, which is an answer to a question for several too.
-            Wanted::File { .. } => (PickRequest::open_file(false, false), ""),
+            Wanted::File { .. } => (PickRequest::open_file(true, false), ""),
             Wanted::Save => (PickRequest::save_file(), &question.name[..]),
             Wanted::Folder => return None,
         };
@@ -86,12 +86,11 @@ mod tests {
     }
 
     #[test]
-    fn a_file_is_opened_to_be_read_and_saved_to_be_written() {
+    fn a_file_is_asked_for_to_be_changed() {
         for multiple in [false, true] {
             let open = question(Wanted::File { multiple });
             let request = Pick::new(&open).unwrap().request;
-            assert_eq!(request, PickRequest::open_file(false, false));
-            assert!(!request.write);
+            assert_eq!(request, PickRequest::open_file(true, false));
             assert_eq!(texts(&open), ["", "Pictures", "png jpg"]);
         }
         let save = question(Wanted::Save);

@@ -118,7 +118,7 @@ pub struct AppIdentity {
 
 impl AppIdentity {
     /// The installed Linux app (ADR-0065) whose windows come with `ticket`. It
-    /// may ask for files to read, and for a place to save to.
+    /// may ask for files to open, and for a place to save to.
     pub fn installed(ticket: u64) -> Self {
         Self {
             // Toren's own apps count up from 1.
@@ -354,7 +354,10 @@ impl Picker {
         request: &PickRequest,
     ) -> Result<u64, Rejection> {
         let grants = app.map_or(0, |app| app.grants);
-        let needs_rw = request.write && request.kind != PickKind::SaveFile;
+        // What an installed app opens, the dialog says it can change, and has a box for "read only".
+        let asks_user =
+            request.kind == PickKind::OpenFile && app.is_some_and(|app| app.is_installed());
+        let needs_rw = request.write && request.kind != PickKind::SaveFile && !asks_user;
         // Every launched app has its own data folder (ADR-0038 section 5):
         // no manifest grant, but never a window the session started itself.
         let allowed = match request.kind {
@@ -919,17 +922,18 @@ mod tests {
         assert!(picker.next_undispatched(true).is_none());
     }
 
-    /// A Linux app from Flathub: files to read and a place to save to, and only
+    /// A Linux app from Flathub: files to open and a place to save to, and only
     /// right after a click or a key, as for the others.
     #[test]
-    fn an_installed_app_may_ask_for_files_but_not_to_change_them() {
+    fn an_installed_app_may_ask_for_files_but_not_for_folders_to_change() {
         let picker = connected();
         let app = AppIdentity::installed(5);
         assert!(app.is_installed() && !EDITOR.is_installed());
         assert_ne!(app.instance, AppIdentity::installed(6).instance);
         assert_ne!(app.instance, EDITOR.instance);
         let save = PickRequest::save_file();
-        for request in [OPEN, save] {
+        let open = PickRequest::open_file(true, false);
+        for request in [OPEN, open, save] {
             assert!(picker.admit(1, Some(app), true, &request).is_ok());
             assert_eq!(
                 picker.admit(1, Some(app), false, &request),
@@ -937,7 +941,6 @@ mod tests {
             );
         }
         for request in [
-            PickRequest::open_file(true, false),
             PickRequest::open_folder(true),
             PickRequest::app_data(),
             PickRequest::home(),

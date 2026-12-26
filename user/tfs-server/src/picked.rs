@@ -32,8 +32,8 @@ pub(super) struct Picks {
     key: [u8; 16],
     /// What is in each folder: the file, and its name when it was picked.
     folders: Vec<(u64, Vec<u8>)>,
-    /// The grants of each file. The user can pick one twice, once to be read and once to be written. One without grants stays
-    /// here, or it would count as a file of the app's own.
+    /// The grants of each file, the latest last: the user can pick one twice, once to be read and once to be written. One
+    /// without grants stays here, or it would count as a file of the app's own.
     files: BTreeMap<u64, Vec<u64>>,
 }
 
@@ -102,11 +102,11 @@ impl<D: BlockDevice> Service<D> {
         Ok((number, name))
     }
 
-    /// Whether `file` is there to be written, or only to be read. `None`: its grants are gone.
+    /// Whether `file` is there to be written, or only to be read: what the user said last counts. `None`: its grants are gone.
     fn is_writable(&self, picks: &Picks, file: u64) -> Option<bool> {
         let grants = picks.files.get(&file)?.iter();
-        let grants = grants.filter_map(|badge| self.grants.file(*badge));
-        grants.map(|(_, _, write)| write).reduce(|a, b| a || b)
+        let mut grants = grants.rev().filter_map(|badge| self.grants.file(*badge));
+        grants.next().map(|(_, _, write)| write)
     }
 
     /// Whether the client of tree `id` may ask for this, or through `door` one that has only a part of it.

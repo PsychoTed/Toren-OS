@@ -10,7 +10,7 @@
 //! never waits behind an open dialog or page.
 
 use crate::appdata::{APP_DATA, HOME, app_data_path, never_granted, opened_file};
-use crate::dialog::{self, Dialog, Entry, Folders, Outcome};
+use crate::dialog::{self, Dialog, Entry, Folders, Offer, Outcome};
 use crate::page::{self, GRANT_FILES_RW, GRANT_HOME, Grants, Page};
 use crate::state::{Session, Shared};
 use crate::store::{Kept, Store};
@@ -279,7 +279,7 @@ fn pick(
     window: Option<OwnedHandle>,
     pause: Notification,
 ) -> PickEnd {
-    let request = job.request;
+    let mut request = job.request;
     // The app's own data is not a user file: no switch and no dialog.
     if request.kind == PickKind::AppData {
         return app_data(link, ctx, job, pause);
@@ -300,6 +300,10 @@ fn pick(
             system(link, ctx, job, pause)
         };
     }
+    // One that is installed always asks to change what it opens, since the
+    // bus does not tell which it needs, and can do without.
+    let can_do_without = job.info.is_installed() && request.kind == PickKind::OpenFile;
+    request.write &= !(can_do_without && write_off);
     let wants_write = request.write && request.kind != PickKind::SaveFile;
     if files_off || (wants_write && write_off) {
         return PickEnd::NotAllowed;
@@ -322,17 +326,25 @@ fn pick(
         job.texts.filter,
         crate::START,
         job.info.label,
-        // One that is installed cannot ask for what the user let it keep.
-        !job.info.is_installed(),
+        match job.info.is_installed() {
+            false => Offer::Keep,
+            true if can_do_without && request.write => Offer::ReadOnly,
+            // It cannot ask for what the user let it keep.
+            true => Offer::Nothing,
+        },
     );
-    let (outcome, keep) = match host.window(window, None, dialog) {
-        Ok(dialog) => (dialog.outcome().cloned(), dialog.keep()),
-        Err(_) => (None, false),
+    let (outcome, write, keep) = match host.window(window, None, dialog) {
+        Ok(dialog) => (dialog.outcome().cloned(), dialog.write(), dialog.keep()),
+        Err(_) => (None, false, false),
     };
+    // A save always writes; an open or a folder as the app asked and the user
+    // allowed (the compositor checked `files-rw` for that, the powerbox the
+    // switch).
+    let write = write || request.kind == PickKind::SaveFile;
     match outcome {
         // The window went away first: the compositor ended the pick.
         None | Some(Outcome::Cancelled) => PickEnd::Cancelled,
-        Some(outcome) => match deliver(link, ctx, job, &outcome, keep, pause) {
+        Some(outcome) => match deliver(link, ctx, job, &outcome, write, keep, pause) {
             Ok(()) => PickEnd::Done,
             Err(why) => {
                 let _ = libtoren::debug_write("powerbox: grant failed: ");
@@ -548,6 +560,7 @@ fn deliver(
     ctx: &mut Ctx<'_>,
     job: &Job<'_>,
     outcome: &Outcome,
+    write: bool,
     keep: bool,
     pause: Notification,
 ) -> Result<(), &'static str> {
@@ -566,17 +579,14 @@ fn deliver(
     if never_granted(path) {
         return Err("app data and the trash are never granted");
     }
-    // A save always writes; an open or a folder as the app asked (the
-    // compositor checked `files-rw` for that, the powerbox the switch).
-    let write = job.request.write || job.request.kind == PickKind::SaveFile;
+    let leaf = path.rsplit(|&b| b == b'/').next().unwrap_or(b"");
+    let name = dialog::chosen_name(leaf);
+    let files = ctx.files;
     let access = if write {
         Access::ReadWrite
     } else {
         Access::Read
     };
-    let leaf = path.rsplit(|&b| b == b'/').next().unwrap_or(b"");
-    let name = dialog::chosen_name(leaf);
-    let files = ctx.files;
     let given = offer(link, files, job.serial, object, Some(&name), pause, || {
         files.grant(path, access, job.app)
     })
