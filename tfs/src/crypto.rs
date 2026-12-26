@@ -25,18 +25,17 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::fmt;
-use hkdf::Hkdf;
-use sha2::Sha384;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 // HKDF's HMAC stores keyed SHA-384 states.
 #[cfg(test)]
 const _: fn() = || {
     fn requires_wipe<T: zeroize::ZeroizeOnDrop>() {}
-    requires_wipe::<Sha384>();
+    requires_wipe::<sha2::Sha384>();
 };
 
 use crate::format::{BlockPtr, EncryptionAlg, Uuid};
+use crate::kdf;
 
 /// Length of a key in bytes (AES-256).
 pub const KEY_LEN: usize = 32;
@@ -236,14 +235,9 @@ fn subkey(key: &BlockKey, salt: &[u8; SALT_LEN], pool_uuid: &Uuid) -> Aes256GcmS
     let mut info = [0u8; SUBKEY_INFO.len() + 16];
     info[..SUBKEY_INFO.len()].copy_from_slice(SUBKEY_INFO);
     info[SUBKEY_INFO.len()..].copy_from_slice(pool_uuid);
-    let mut okm = [0u8; KEY_LEN];
-    // TODO(TFS-020, #140): Wipe the HKDF/HMAC intermediates in the dependency.
-    Hkdf::<Sha384>::new(Some(salt), &key.0)
-        .expand(&info, &mut okm)
-        .expect("32 bytes is a valid HKDF-SHA-384 output length");
-    let c = Aes256GcmSiv::new(&okm.into());
-    okm.zeroize();
-    c
+    let mut okm = Zeroizing::new([0u8; KEY_LEN]);
+    kdf::derive(Some(salt), &key.0, &info, &mut okm);
+    Aes256GcmSiv::new_from_slice(&okm[..]).expect("the subkey has the AES-256 key length")
 }
 
 /// The associated data for a block: pool and pointer fields (see the module documentation).

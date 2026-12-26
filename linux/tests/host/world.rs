@@ -88,8 +88,15 @@ impl Shared {
             tree,
             pages: BTreeMap::new(),
         };
+        let mut group = Group::new(files, PID, user);
+        group.set_clock(|| {
+            std::time::UNIX_EPOCH
+                .elapsed()
+                .unwrap_or_default()
+                .as_nanos() as u64
+        });
         let state = State {
-            group: Group::new(files, PID, user),
+            group,
             input: Cursor::new(input.to_vec()),
             output: Vec::new(),
             errors: Vec::new(),

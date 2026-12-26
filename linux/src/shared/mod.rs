@@ -7,6 +7,7 @@
 //! program a [`Member`], which turns what the library asks the host into messages for the group.
 
 mod confined;
+mod folders;
 mod group;
 mod member;
 mod memory;
@@ -15,9 +16,30 @@ mod servers;
 mod tests;
 mod wire;
 
-pub use crate::system_files::{add_entry, enter, is_system};
+use crate::system_files;
+use crate::{Entry, Node};
+use alloc::vec::Vec;
+
+pub use crate::system_files::is_system;
 pub use group::{BadRequest, Group, HasOpenFiles};
 pub use member::{Channel, Member};
 pub use memory::{Memory, is_in_memory};
 pub use servers::{FromProgram, SentFile, Served};
 pub use wire::FileAccess;
+
+/// Whether the group has this node, and not the host.
+pub fn is_of_group(node: Node) -> bool {
+    is_in_memory(node) || is_system(node)
+}
+
+/// What the group has in the root folder instead of the host's files: `/proc`, `/run` and `/dev`, if `name` in `folder` means
+/// one of them. `root` is the root folder.
+pub fn enter(root: Node, folder: Node, name: &[u8]) -> Option<Node> {
+    system_files::enter(root, folder, name).or_else(|| folders::enter(root, folder, name))
+}
+
+/// Add them to what is in `folder`, instead of files with those names.
+pub fn add_entries(root: Node, folder: Node, entries: &mut Vec<Entry>) {
+    system_files::add_entry(root, folder, entries);
+    folders::add_entries(root, folder, entries);
+}

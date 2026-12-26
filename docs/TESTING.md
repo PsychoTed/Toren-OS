@@ -468,6 +468,18 @@ checksums, so it also tries each file with the checksums put right, and files ma
 accepted picture must be within the limits, touch nothing after its last pixel and not depend on what was in
 the memory before. The job `image-fuzz` of the user workflow first runs the saved inputs (`regressions/`).
 
+**The picture viewer.** In `apps/picture-viewer/fuzz`, run
+`mkdir -p corpus/picture && cargo +nightly fuzz run picture corpus/picture seeds -- -max_total_time=60 -max_len=8192`.
+It gives the app's own decoder PNG and JPEG files as they are, with lower limits so that more are tried in a
+second. A file must give the same answer twice, and a picture must be within the limits.
+
+**File names.** In `apps/files/fuzz`, run
+`mkdir -p corpus/names && cargo +nightly fuzz run -s none names corpus/names seeds -- -max_total_time=60 -max_len=1500 -len_control=0`.
+It runs the whole Files app, without a window, on files with names, sizes and times that somebody else chose,
+and presses keys and clicks at random while the file service fails now and then. Nothing may stop the app, and
+no name in the list may have a character that is not shown. The app has no unsafe code, so the address
+sanitizer is off, which makes it many times faster. The job `fuzz` of the apps workflow runs both.
+
 **Theme snapshots.** In `user/settings-server/fuzz`, run
 `cargo +nightly fuzz run theme seeds -- -max_total_time=60 -max_len=65537`.
 The user workflow mutates a complete theme and a numeric boundary case.
