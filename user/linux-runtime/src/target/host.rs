@@ -10,7 +10,7 @@ use crate::files::Service;
 use crate::pages::{FilePages, Pages, State};
 use crate::protocol::{
     self, ERR_GRANTS_FULL, FAILURE, MAP_OR_COPY, MAPPED_BYTES, SHARED_PAGES, TREE_DOOR, TREE_MAP,
-    TREE_READ_SHARED,
+    TREE_PAGES, TREE_READ_SHARED,
 };
 use crate::text::{Output, for_console};
 use alloc::boxed::Box;
@@ -163,6 +163,27 @@ impl FileService {
             (FAILURE, code) if *code == full => HostError::NoMemory,
             _ => HostError::Io,
         })
+    }
+
+    /// Pages with the [`MAPPED_BYTES`] bytes of the file from `start`, and how many of them are the file's ([`TREE_PAGES`]).
+    fn pages(&self, file: Node, start: u64) -> Result<(OwnedHandle, u32), HostError> {
+        const REQUEST: usize = 16;
+        let mut bytes = [0; HEADER_SIZE + REQUEST];
+        let size = protocol::encode(&mut bytes, TREE_PAGES, REQUEST).map_err(|_| HostError::Io)?;
+        let payload = &mut bytes[HEADER_SIZE..size];
+        payload[..8].copy_from_slice(&file.to_le_bytes());
+        payload[8..].copy_from_slice(&start.to_le_bytes());
+        let mut message = Message::new(&mut bytes).map_err(host_error)?;
+        message.set_len(size).map_err(host_error)?;
+        self.0
+            .call(&mut message, Deadline::Never)
+            .map_err(host_error)?;
+        let pages = message.caps().next().map(OwnedHandle::from_received);
+        let reply = protocol::decode(message.bytes()).map_err(|_| HostError::Io)?;
+        match (pages, reply.op, reply.payload.first_chunk()) {
+            (Some(pages), TREE_PAGES, Some(len)) => Ok((pages, u32::from_le_bytes(*len))),
+            _ => Err(HostError::Io),
+        }
     }
 
     /// A door that leads to no file yet (`TREE_DOOR`): its number, and the capability for whoever gets it.
@@ -665,6 +686,45 @@ impl Host for Toren {
             .map_err(host_error)?;
         self.pages.insert(addr..addr + data.len() as u64, state);
         Ok(())
+    }
+
+    fn map_same(
+        &mut self,
+        addr: u64,
+        len: u64,
+        prot: Protection,
+        file: Node,
+        offset: u64,
+    ) -> Result<u64, HostError> {
+        const PART: u64 = MAPPED_BYTES as u64;
+        let (state, code) = match prot {
+            Protection::Read => (State::ReadOnly, None),
+            Protection::ReadExecute => (State::NewCode, Some(self.capabilities.new_code)),
+            _ => return Err(HostError::NotSupported),
+        };
+        if is_in_memory(file) {
+            return Err(HostError::NotSupported);
+        }
+        let within = offset % PART;
+        let (service, node) = self.shared.files().service_of(file)?;
+        let read_instead = |_| HostError::NotSupported;
+        let (pages, there) = service.pages(node, offset - within).map_err(read_instead)?;
+        let there = u64::from(there).saturating_sub(within).min(len);
+        if there == 0 {
+            return Ok(0);
+        }
+        let mapped = there.next_multiple_of(PAGE);
+        let first = (within / PAGE) as u32;
+        // SAFETY: as in `map_filled`.
+        unsafe { libtoren::mem_map_lent(addr, mapped, pages.handle(), first, code) }.map_err(
+            // The service may have taken the object back already.
+            |e| match e {
+                Error::NoMemory => HostError::NoMemory,
+                _ => HostError::NotSupported,
+            },
+        )?;
+        self.pages.insert(addr..addr + mapped, state);
+        Ok(there)
     }
 
     fn map_code(&mut self, addr: u64, len: u64, at: u64, code: &[u8]) -> Result<(), HostError> {

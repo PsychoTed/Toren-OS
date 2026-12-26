@@ -1,0 +1,116 @@
+# ADR-0066: Linux programs of one command share the file pages that they read
+
+- **Status:** Decided (John, 2026-12-26)
+- **Type:** Kernel interface, security policy, performance
+- **Supplements:** [ADR-0050](0050-a-copy-of-a-process-shares-its-pages.md), [ADR-0052](0052-the-file-service-owns-shared-file-pages.md),
+  [ADR-0061](0061-files-are-loaded-when-a-program-touches-them.md), [ADR-0063](0063-confining-chromiums-processes.md)
+- **Date:** 2026-12-25
+
+## Context
+
+A Linux program loads a file that it maps when it touches it, 64 KiB at a time (ADR-0061). Each process gets a copy of its own. Only a copy
+of a process (`fork`) shares what its original had loaded. Chromium starts about a dozen processes from one file of 311 MB, and in
+QEMU they read 924 MB in such parts in three minutes, of which 221 MB were different. The rest was the same bytes once more,
+from the disk and into new memory.
+
+Since ABI 0.58 the kernel can let up to 70 processes have the same page until one of them writes. What is missing is a way
+to give such pages to a process that is not a copy.
+
+## Decision
+
+1. **`tfs-server` keeps the parts of files that programs have read, and lends their pages** to whoever asks for the same part again (`TREE_PAGES`).
+   The program maps them as its own, to read or as code. After that they are ordinary pages of the program: `mprotect`,
+   `munmap` and `fork` work as before.
+2. **Only within one opened folder**, which is one `linux` command or one app. Two commands or apps never share a page this way, also when they use
+   the same library. See "What this protects against".
+3. **Nobody can change a page that another one has.** The kernel never makes a page with several owners writable. Whoever writes gets a copy at that
+   moment, `tfs-server` included. That is the rule of ADR-0050, and it does not depend on the program or its runtime being honest.
+4. **Only `tfs-server` decides what is in the pages.** A program can ask for a part. It cannot offer one.
+5. **The kernel gets three small additions (ABI 0.83):** `mem_map` with bit 4 makes filled pages that can be lent, `mem_create` with a source makes an object of the
+   caller's own pages, and `mem_map` with bit 5 takes the pages of such an object as the program's own. Code needs what it needs in
+   ADR-0061: the `new-code` capability and the Linux personality.
+6. **Mappings that are writable from the start stay copies**, and so do all when there is no room. Sharing saves time and memory, and no
+   program depends on it.
+
+### How much memory it may take
+
+Pages with several owners must come from the memory of ordinary programs. Otherwise a program could use up the system's own reserve by holding on to
+pages that `tfs-server` has let go. So `tfs-server`, which has a fixed budget as a trusted program, gets **a second limit beside it, usable for these pages only**:
+
+| Memory in the computer | At most lent | Refused when ordinary programs have less left than |
+|---|---|---|
+| 1 GiB | 128 MiB | 64 MiB |
+| 2 GiB | 256 MiB | 128 MiB |
+| 4 GiB | 256 MiB | 256 MiB |
+| 8 GiB | 256 MiB | 512 MiB |
+
+That is an eighth of the memory, never more than 256 MiB, and a sixteenth that must be left. Both are set in the kernel, so a fault in `tfs-server` cannot
+pass them. The budget for everything else in `tfs-server` is as before.
+
+- **When it is full,** the part that nobody has asked for the longest goes. If that does not help, others need the memory more, and all parts go.
+- **When memory runs short,** `tfs-server` finds out by asking for one page every two seconds, as long as it keeps parts. The kernel does not tell it. A program that takes
+  a lot of memory within those two seconds can be refused memory that would have been free a moment later.
+- **What it gives back** are the pages that no program has mapped. Those that are mapped stay with their programs, as their copies did before.
+- **Every program pays for the whole page** in its own limit, as after `fork`.
+- When the last program of a command lets go of the folder, all of its parts go.
+
+### When the file changes
+
+| What happens | `tfs-server` | Programs that have the pages |
+|---|---|---|
+| Somebody writes to the file or changes its size | Forgets the parts it touches | Keep the old contents, as with copies |
+| Another file is put in its place by a rename (how programs are updated) | The new file is another file | Keep the old file |
+| The file is removed and nobody has it open | Forgets its parts | Keep them until they unmap them |
+| Somebody maps it shared and writable (ADR-0052) | Lends none of what is mapped so, since nobody tells it what is stored there | Keep the old contents |
+| Changes are lost because the disk fails | Forgets all parts | Keep what they have |
+
+A program can then have old and new parts of a file that is written over while it runs. ADR-0061 already has that, and Linux promises nothing else.
+
+## What this protects against, and what not
+
+**A program that is confined (ADR-0063) gets no new way to files.** The request goes where `TREE_READ` goes. Through its door it needs the right to
+read that very file, and a file that is not behind the door gives the same answer whether it exists, is kept or neither. The object that it gets reaches
+those 64 KiB and nothing else, and what lies after the end of the file is zeros.
+
+**Time tells, and this is the price.** Two programs with the same page in memory can find out through the processor's cache when the other uses it (Flush+Reload). From
+that they may learn, for example, what a cryptography library is doing. Linux accepts it between all programs. Here it is only possible between the programs of one command or
+app. Inside Chromium the page's own processes shared pages before, as copies of one process. New is that they also share with the browser, network and
+graphics processes. A program can also notice from how fast the answer comes that another in the same command has read a part of a file that both may read.
+
+**A program can make `tfs-server` keep parts** of files that it may read, up to the limit, and so push out those of others. They lose the gain and nothing else.
+
+## Measured
+
+Chromium 159 loads a page from a file. QEMU without hardware support, 4 processors, 4 GiB, the same build with sharing turned off and on:
+
+| | Copies (2 runs) | Shared (2 runs) |
+|---|---|---|
+| Until the page shows | 70 and 76 s | 49 and 51 s |
+| Memory in use with the page open | 50 % | 38 and 39 % |
+
+| In the first 130 s | Copies (2 runs) | Shared (2 runs) |
+|---|---|---|
+| Read from the disk | 958 and 960 MB | 328 MB |
+| `tfs-server` at work | 67 and 73 s | 23 s |
+
+About 13,900 parts were lent and 3,400 of them read. None was refused. **Not measured on real hardware,** where the disk and the processor have other proportions.
+
+## Alternatives considered
+
+- **Keep the parts inside `tfs-server`'s present budget, and copy them.** No change in the kernel. Played back with the requests of the same start, 32 MB would have
+  answered 27 % of them, 64 MB 39 %, 128 MB 69 % and 192 MB 76 %. The budget has no such room, and the memory in each program would not get less.
+- **Share between all commands and apps.** Saves more when several apps use the same libraries, and opens the attack above between them. It can be added later. Taking it
+  back is harder.
+- **Memory objects as they are** (`mem_map_object`). Their pages cannot be code or be changed with `mem_protect`, they do not follow `fork`, and a process can have 1024 of them.
+  Chromium's largest process maps about 2,900 parts.
+- **The kernel knows files** and asks a service for pages. A thread would wait in the kernel for a program. Rejected in ADR-0052 and ADR-0061 too.
+- **The first program that reads a part shares it.** Nobody else could trust what is in it.
+- **The kernel tells `tfs-server` when memory runs short,** instead of the question every two seconds. Better, and other programs could use it too. It is a decision of its own.
+
+## Consequences
+
+- A program that runs alone gains nothing the first time it reads a part.
+- `free` memory looks smaller after a command has read much, until the command ends or others need the memory.
+- A page with 70 owners is copied for the 71st.
+- The process's lock is still held while a part is fetched, so its other threads can have to wait. In QEMU that queue is now the largest part of what
+  Chromium's main thread waits for.

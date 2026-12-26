@@ -1326,6 +1326,20 @@ impl UserTables {
         Ok(Share::Done { flush: e & W != 0 })
     }
 
+    /// The page at `virt`, for one more owner (`frame::share`): one of the program's own that it can read, and neither
+    /// write nor run, and that is of the memory for ordinary programs. From now on this program only writes to it as to
+    /// any other page that it shares.
+    pub fn lend(&mut self, virt: u64) -> Option<u64> {
+        let leaf = self.leaf(virt)?;
+        let e = leaf.load(Ordering::Acquire);
+        if e & (P | U | NX) != P | U | NX || e & (W | WRITABLE | BORROWED | UNTOUCHED) != 0 || !frame::is_for_apps(e & ADDR) {
+            return None;
+        }
+        // The CPU may set A/D bits meanwhile (DOS-014).
+        leaf.fetch_or(SHARED, Ordering::AcqRel);
+        Some(e & ADDR)
+    }
+
     /// Before the program's first write to the shared page at `virt` (`page` said so). If no other
     /// process has it any more, the program may write to it now. Else its entry is empty afterwards,
     /// and what `put` needs comes back, for after a TLB shootdown. The program is an owner of the page

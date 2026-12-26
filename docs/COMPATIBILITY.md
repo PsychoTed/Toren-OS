@@ -552,8 +552,9 @@ rest with ordinary calls: it opens the libraries in the program's own file tree 
 is always the program's own, so there is no list of supported versions.
 
 A private mapping of at most 256 KiB is filled when it is made. A longer one is loaded when the program touches it, 64 KiB at a time
-([ADR-0061](adr/0061-files-are-loaded-when-a-program-touches-them.md)). Every program that is started has its own copy of what it
-uses of glibc. Only copies made by `fork` share it.
+([ADR-0061](adr/0061-files-are-loaded-when-a-program-touches-them.md)). The programs of
+one command or app share what they only read of such a file, glibc for example, and each gets a copy of a page when it writes there
+([ADR-0066](adr/0066-linux-programs-share-the-file-pages-that-they-read.md)). Two commands share nothing.
 
 Programs are told how much memory the machine has and what they can still get of it, without the system's reserve (`sysinfo`,
 `/proc/meminfo`). Many of them size their caches by it. The runtime cannot ask the kernel for that, so the shell that started
@@ -616,6 +617,7 @@ None of these is only for Linux; [API.md](API.md) lists most of them for native 
      pages that are already filled, so that long files are loaded when they are touched (ADR-0061).
    * (b) *Several programs map the same pages of a file*, as `wineserver` does to tell the Windows programs things: *done
      (ABI 0.61, parts of an object in `mem_map_object`, [ADR-0052](adr/0052-the-file-service-owns-shared-file-pages.md))*.
+     Private mappings share pages too since ABI 0.83 (ADR-0066).
 9. **The time page** (requirement 4): *the need for it is met (ABI 0.70)*. A program gets the processor's counter's rate and
    start, which do not change. The Linux library gives programs the functions that Linux calls the vDSO, which read the
    clock from them without a system call. The time since 1970 is taken with a system call once a second, since somebody may

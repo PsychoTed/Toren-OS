@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 66cb7b0ed273f86ccad01b4040adf9cc1e778451c9a40f1d982c229adf2d8436 # shrinks to ops = [Create(0, 0, false)]
+cc be8a02103159869eafe1393954a90bb2f3c8383e80dc63ed2b338ee4d1571803 # shrinks to ops = [Link(0, 30, 1), Link(0, 5, 1), Create(0, 1, false), Create(0, 52, true), AddName(0, 0, 115), Size(0, 61877), Hold(34), Create(137, 141, false), AddName(10, 208, 195), Append(189, 3660)]
