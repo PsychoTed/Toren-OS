@@ -239,6 +239,11 @@ impl Notification {
         call(19, [self.0.raw().into(), bits, 0, 0, 0, 0]).map(|_| ())
     }
 
+    /// Whether anybody can still wait on it. `false` when the program that got the signals has ended.
+    pub fn is_heard(self) -> bool {
+        self.signal(0) != Err(Error::PeerDead)
+    }
+
     pub fn wait(self, deadline: Deadline) -> Result<u64, Error> {
         call(20, [self.0.raw().into(), deadline.encode()?, 0, 0, 0, 0])
     }

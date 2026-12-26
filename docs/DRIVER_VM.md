@@ -99,10 +99,18 @@ Tried on 2026-12-22 with QEMU's `microvm` machine, by taking devices away until 
 ## When the guest runs
 
 `vm-host` starts with Toren, but the guest and its 64 MiB only when `xhci-driver` offers a device or somebody names a
-Wi-Fi network. From then on it runs until Toren restarts. Until then `wifi` says that there is no card. What
+Wi-Fi network. From then on it runs until Toren restarts, or until it ends (below). Until then `wifi` says that there is no card. What
 Linux prints goes to the hardware log (`log hw`), which also gets the latest 32 KiB from a time when it was turned off.
 Half of each network address, and USB serial numbers, are replaced with `x`. On the screen it comes only if the guest ends by itself. On a machine
 without virtualization `vm-host` does not start, and the USB driver uses the adapters it can itself.
+
+**When Linux ends, it is started again**, at most three times. The kernel starts a new `vm-host`, and the log says
+`Driver VM: ended (...); starting it again`. The programs at the other end of its links (`xhci-driver`, `net-service`)
+look every two seconds whether it still runs, with a `notify_signal` that signals nothing. So Toren says that there is
+no network instead of waiting for one, and the USB driver offers its device to the new guest. A Wi-Fi network that is
+remembered on an encrypted disk is joined again. Any other went with the old guest, password included: `wifi` then says that
+Linux ended and that the network has to be named again. After the third time the network through Linux stays off
+until Toren restarts.
 
 ## USB devices
 

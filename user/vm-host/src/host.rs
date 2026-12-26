@@ -266,8 +266,13 @@ pub fn run(start: Startup<'_>) -> u32 {
     // SAFETY: just mapped, zeroed and writable, for as long as the program lives, and used only through this.
     let mut held =
         Held::new(unsafe { core::slice::from_raw_parts_mut(held as *mut u8, HELD as usize) });
-    let check = start.args() == "check";
-    match host(creator, linux, ramdisk, outside, &mut held, check) {
+    // The kernel says so when the guest before this one has ended.
+    if start.args() == "again" {
+        say(format_args!(
+            "vm-host: started again. A Wi-Fi network that is not remembered has to be joined again\n"
+        ));
+    }
+    match host(creator, linux, ramdisk, outside, &mut held, start.args()) {
         Ok(()) => 0,
         // No virtualization, or turned off in the firmware. Not a fault.
         Err(Failure::Create(Error::NotSupported)) => {
@@ -317,8 +322,9 @@ fn host(
     ramdisk: Handle,
     [service, usb, wifi, secrets]: [Option<Handle>; 4],
     held: &mut Held<'_>,
-    check: bool,
+    args: &str,
 ) -> Result<(), Failure> {
+    let check = args == "check";
     let bell = Notification::create()?;
     let wake = Notification(bell.handle());
     let mut devices = Devices::new();
@@ -326,7 +332,7 @@ fn host(
         network: service.map(|service| Network::new(service, wake)),
         usb: usb.map(|drivers| Usb::new(drivers, wake)).transpose()?,
         wifi: wifi
-            .map(|clients| Wifi::new(clients, wake, secrets))
+            .map(|clients| Wifi::new(clients, wake, secrets, args == "again"))
             .transpose()?,
     };
     if !check {

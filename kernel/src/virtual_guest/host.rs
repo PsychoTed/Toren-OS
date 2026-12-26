@@ -85,6 +85,9 @@ pub(crate) fn wifi_grant() -> Option<Grant<'static>> {
     client_grant("wifi", &WIFI, rights::SEND)
 }
 
+/// How often the guest is started again after it has ended.
+const MAX_RESTARTS: u32 = 3;
+
 /// The ordinary boot.
 pub(crate) fn start_at_boot() {
     if guest().is_some() && super::vm::supported().is_none() {
@@ -92,9 +95,62 @@ pub(crate) fn start_at_boot() {
         return;
     }
     match start("") {
-        Some(Ok(process)) => crate::println!("Driver VM: started as process {}", process.id),
+        Some(Ok(process)) => {
+            crate::println!("Driver VM: started as process {}", process.id);
+            if let Err(error) = crate::sched::spawn("vm-restart", move || watch(process)) {
+                crate::println!("Driver VM: it will not be started again if it ends: {error:?}");
+            }
+        }
         Some(Err(error)) => crate::println!("Driver VM: not started: {error:?}"),
         None => {}
+    }
+}
+
+/// The `vm-host` that runs, for the case `driver_vm_restart`.
+#[cfg(feature = "test-cases")]
+static RUNNING: Mutex<Option<Arc<crate::process::Process>>> = Mutex::new(None);
+
+/// Ends `vm-host`. `false`: none runs.
+#[cfg(feature = "test-cases")]
+pub(crate) fn kill() -> bool {
+    let process = RUNNING.lock().take();
+    process.is_some_and(|process| {
+        process.kill();
+        true
+    })
+}
+
+/// Starts `vm-host` again when it ends, whatever the reason: Linux is not trusted to stay up. The drivers see that the
+/// old one is gone and offer their devices to the new one.
+fn watch(mut process: Arc<crate::process::Process>) {
+    for _ in 0..MAX_RESTARTS {
+        #[cfg(feature = "test-cases")]
+        RUNNING.lock().replace(process.clone());
+        let status = process.wait_for_exit();
+        // Its memory comes back before the next guest needs as much.
+        drop(process);
+        crate::println!("Driver VM: ended ({status:?}); starting it again");
+        process = match start("again") {
+            Some(Ok(process)) => process,
+            other => {
+                crate::println!("Driver VM: not started again: {:?}", other.and_then(Result::err));
+                return give_up();
+            }
+        };
+    }
+    #[cfg(feature = "test-cases")]
+    RUNNING.lock().replace(process.clone());
+    let status = process.wait_for_exit();
+    crate::println!("Driver VM: ended ({status:?}); no Wi-Fi or other network through it until Toren restarts");
+    give_up();
+}
+
+/// Calls fail at once instead of waiting for nobody.
+fn give_up() {
+    for endpoint in [&USB_LINK, &WIFI] {
+        if let Some(endpoint) = endpoint.lock().as_ref() {
+            crate::ipc::close(endpoint);
+        }
     }
 }
 

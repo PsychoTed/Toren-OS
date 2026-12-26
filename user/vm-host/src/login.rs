@@ -5,7 +5,9 @@
 use super::memory::Memory;
 use super::nearby::{LOOK, Nearby};
 use super::port::Port;
-use super::wifi_protocol::{IDLE, JOIN_MAX, JOINED, NO_CARD, WAITING, WRONG_PASSWORD, is_join};
+use super::wifi_protocol::{
+    IDLE, JOIN_MAX, JOINED, LOST, NO_CARD, WAITING, WRONG_PASSWORD, is_join,
+};
 
 /// Writes zeros that the compiler may not leave out.
 pub fn wipe(bytes: &mut [u8]) {
@@ -25,11 +27,14 @@ pub struct Login {
     named: bool,
     /// There is a guest to ask.
     running: bool,
+    /// The guest before this one ended, and nobody has asked for a network since.
+    lost: bool,
     pub nearby: Nearby,
 }
 
 impl Login {
-    pub fn new() -> Self {
+    /// `again`: there was a guest before, and it ended.
+    pub fn new(again: bool) -> Self {
         Self {
             request: [0; JOIN_MAX],
             length: 0,
@@ -37,6 +42,7 @@ impl Login {
             named: false,
             status: NO_CARD,
             running: false,
+            lost: again,
             nearby: Nearby::new(),
         }
     }
@@ -53,7 +59,10 @@ impl Login {
     }
 
     pub fn status(&self) -> u8 {
-        self.status
+        match self.status {
+            IDLE if self.lost => LOST,
+            status => status,
+        }
     }
 
     /// `false`: nothing a guest should be asked.
@@ -66,6 +75,7 @@ impl Login {
         self.length = request.len();
         self.sent = false;
         self.named = request[0] != 0;
+        self.lost = false;
         if self.running {
             self.status = WAITING;
         }
@@ -136,7 +146,7 @@ mod tests {
     #[test]
     fn a_request_reaches_the_guest_once_and_its_answer_comes_back() {
         let mut guest = Guest::new("wifi");
-        let mut login = Login::new();
+        let mut login = Login::new(false);
         assert_eq!(login.status(), NO_CARD);
         let mut request = [0; JOIN_MAX];
         let length = encode(b"", false, b"", &mut request).unwrap();
@@ -179,9 +189,30 @@ mod tests {
     }
 
     #[test]
+    fn a_network_that_went_with_the_guest_is_told() {
+        let mut guest = Guest::new("wifi");
+        let mut login = Login::new(true);
+        assert_eq!(login.status(), NO_CARD);
+        login.guest_starts();
+        guest.open();
+        guest.room();
+        guest.write(&[IDLE]);
+        login.exchange(&mut guest.port, &mut guest.ram);
+        assert_eq!(login.status(), LOST);
+        let mut request = [0; JOIN_MAX];
+        let length = encode(b"home", false, b"correct horse", &mut request).unwrap();
+        assert!(login.ask(&request[..length]));
+        assert_eq!(login.status(), WAITING);
+        login.exchange(&mut guest.port, &mut guest.ram);
+        guest.write(&[JOINED]);
+        login.exchange(&mut guest.port, &mut guest.ram);
+        assert_eq!(login.status(), JOINED);
+    }
+
+    #[test]
     fn the_guest_looks_once_it_has_a_card() {
         let mut guest = Guest::new("wifi");
-        let mut login = Login::new();
+        let mut login = Login::new(false);
         login.guest_starts();
         guest.open();
         let at = guest.room();
@@ -230,7 +261,7 @@ mod tests {
             b"\xff",
         ] {
             assert!(!is_join(bytes), "{bytes:?}");
-            assert!(!Login::new().ask(bytes));
+            assert!(!Login::new(false).ask(bytes));
         }
     }
 }

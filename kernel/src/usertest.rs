@@ -637,7 +637,7 @@ core::arch::global_asm!(
     "mov eax, 12", "mov rdi, r13", "syscall", "test rax, rax", "jnz 7f",
     "mov eax, 13", "mov rdi, r13", "syscall", "cmp rax, 1", "jne 7f", "inc r15d",
     // 36: notifications: create, two signals merge, wait takes them,
-    // then empty (WOULD_BLOCK); 0 bits is refused; wait on an endpoint is
+    // then empty (WOULD_BLOCK), also after a signal of 0 bits; wait on an endpoint is
     // CAP_DENIED; mapping an endpoint as memory is CAP_DENIED; asking an
     // endpoint for display info or input is CAP_DENIED; syscall 27 does
     // not exist (NOT_SUPPORTED).
@@ -646,7 +646,8 @@ core::arch::global_asm!(
     "mov eax, 19", "mov rdi, r13", "mov esi, 4", "syscall", "test rax, rax", "jnz 7f",
     "mov eax, 20", "mov rdi, r13", "xor esi, esi", "syscall", "test rax, rax", "jnz 7f", "cmp rdx, 6", "jne 7f",
     "mov eax, 20", "mov rdi, r13", "xor esi, esi", "syscall", "cmp rax, 6", "jne 7f",
-    "mov eax, 19", "mov rdi, r13", "xor esi, esi", "syscall", "cmp rax, 5", "jne 7f",
+    "mov eax, 19", "mov rdi, r13", "xor esi, esi", "syscall", "test rax, rax", "jnz 7f",
+    "mov eax, 20", "mov rdi, r13", "xor esi, esi", "syscall", "cmp rax, 6", "jne 7f",
     "mov eax, 20", "mov rdi, r12", "xor esi, esi", "syscall", "cmp rax, 2", "jne 7f",
     "mov eax, 12", "mov rdi, r13", "syscall", "test rax, rax", "jnz 7f",
     "mov eax, 22", "mov rdi, r12", "mov esi, 0x10000000", "xor edx, edx", "xor r10d, r10d", "xor r8d, r8d", "syscall", "cmp rax, 2", "jne 7f",

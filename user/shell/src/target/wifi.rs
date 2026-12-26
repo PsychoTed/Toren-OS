@@ -331,6 +331,7 @@ impl Shell {
             wp::NOT_FOUND => (RED, Msg::WifiNotFound),
             wp::BAD_REQUEST => (RED, Msg::WifiBadRequest),
             wp::NO_CARD => (RED, Msg::WifiNoCard),
+            wp::LOST => (RED, Msg::WifiLost),
             _ => (NORMAL, Msg::WifiIdle),
         };
         out!(self, "{colour}{}{NORMAL}\n", self.t(text));
