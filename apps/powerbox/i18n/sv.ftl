@@ -1,8 +1,8 @@
 # Den betrodda fildialogen (apps/powerbox, ADR-0037).
 
-open-title = Öppna fil
-save-title = Spara fil
-folder-title = Välj mapp
+open-title = Öppna fil: { $app }
+save-title = Spara fil: { $app }
+folder-title = Välj mapp: { $app }
 open-hint = Välj en fil att öppna.
 open-write-hint = Välj en fil att öppna. Appen kommer att kunna ändra den.
 save-hint = Välj en mapp och skriv ett namn att spara som.

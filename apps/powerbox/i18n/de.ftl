@@ -1,9 +1,9 @@
 # status: machine-translated
 # Der vertrauenswürdige Dateidialog (apps/powerbox, ADR-0037).
 
-open-title = Datei öffnen
-save-title = Datei speichern
-folder-title = Ordner wählen
+open-title = Datei öffnen: { $app }
+save-title = Datei speichern: { $app }
+folder-title = Ordner wählen: { $app }
 open-hint = Wählen Sie eine Datei zum Öffnen.
 open-write-hint = Wählen Sie eine Datei zum Öffnen. Die App kann sie ändern.
 save-hint = Wählen Sie einen Ordner und geben Sie einen Namen zum Speichern ein.

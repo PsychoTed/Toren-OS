@@ -39,6 +39,10 @@ pub const ENVIRONMENT: &[&[u8]] = &[
     b"QT_QPA_PLATFORM=wayland",
     // `BUS`. A bus of the app's own, which only its processes reach.
     b"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/flatpak/bus",
+    // To ask Toren's file dialog, at the portal on that bus: GTK 3, GTK 4 and Qt.
+    b"GTK_USE_PORTAL=1",
+    b"GDK_DEBUG=portals",
+    b"QT_QPA_PLATFORMTHEME=xdgdesktopportal",
     b"GSK_RENDERER=cairo",
     b"GSETTINGS_BACKEND=memory",
     b"LANG=C.UTF-8",

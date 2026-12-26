@@ -148,6 +148,11 @@ impl Portal {
         }
     }
 
+    /// Whether there is one that the caller has not seen.
+    pub fn has_question(&self) -> bool {
+        !self.new.is_empty()
+    }
+
     /// The next question for the user.
     pub fn question(&mut self) -> Option<Question> {
         self.new.pop_front()

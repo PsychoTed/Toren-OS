@@ -7,15 +7,18 @@
 //! draw into memory that only it and the compositor can reach. So a program can change neither what the compositor
 //! reads nor how much of it. The programs get no capability for any of this.
 
+use super::host::bring;
 use super::lock::new_notification;
 use super::ranges::Range;
 use super::service::{SERVICE, Service};
-use super::window::{ToplevelWindow, Wanted};
+use super::window::{Picked, ToplevelWindow, Wanted};
 use super::{PAGE, STACK, STACK_SIZE, heap};
+use crate::picks::{self, Pick};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use libtoren::{Deadline, Endpoint, Error, Handle, Message, Notification, clock_get, debug_write};
+use toren_bus::portal::Answer;
 use toren_gui_proto::windows::{MAX_ENCODED, Request, Screen};
 use toren_linux::Server;
 use toren_linux::shared::{FromProgram, SentFile, Served};
@@ -90,6 +93,7 @@ extern "C" fn serve(arg: u64) -> ! {
     let (server, events) = (Endpoint(server), Notification(events));
     let mut programs: Vec<Program> = Vec::new();
     let mut clipboard = Clipboard::default();
+    let mut dialog = None;
     loop {
         while let Some(connection) =
             with_service(|service| service.group.accept_for(Server::Windows))
@@ -123,10 +127,83 @@ extern "C" fn serve(arg: u64) -> ! {
             };
             clipboard.serve(number, news, &mut programs);
         }
+        serve_dialog(&mut dialog, &mut programs);
         let until = again.map_or(Deadline::Never, |at| Deadline::At(at.min(u64::MAX - 1)));
         // It stays raised for what came since.
         let _ = events.wait(until);
     }
+}
+
+/// The dialog for files that is open.
+struct Dialog {
+    /// The question that it is for.
+    question: u32,
+    /// The window that it is over.
+    program: u64,
+    window: Window,
+}
+
+/// Ask the user for the files that programs want, and tell them what came of it.
+fn serve_dialog(dialog: &mut Option<Dialog>, programs: &mut [Program]) {
+    if let Some(open) = dialog {
+        let program = programs.iter_mut().find(|p| p.number == open.program);
+        let window = program.and_then(|program| program.desk.get(open.window));
+        let shown = window.filter(|open| open.window.is_some());
+        // The dialog closes with the window.
+        let picked = shown.map_or(Some(Picked::Cancelled), |open| open.picked.take());
+        if let Some(picked) = picked {
+            tell(open.question, picked);
+            *dialog = None;
+        }
+    }
+    while let Some(question) = with_service(Service::question) {
+        let pick = Pick::new(&question).filter(|_| dialog.is_none());
+        let opened = pick.and_then(|pick| open_dialog(&pick, programs));
+        match opened {
+            Some((program, window)) => {
+                *dialog = Some(Dialog {
+                    question: question.number,
+                    program,
+                    window,
+                });
+            }
+            None => tell(question.number, Picked::Failed),
+        }
+    }
+}
+
+/// Over the window that the user works in.
+fn open_dialog(pick: &Pick, programs: &mut [Program]) -> Option<(u64, Window)> {
+    for program in programs {
+        for (name, open) in &mut program.desk.open {
+            if let Some(window) = open.window.as_mut().filter(|w| w.has_focus()) {
+                open.picked = None;
+                // If the window is lost, the next look says so.
+                let opened = window.pick(pick).unwrap_or(false);
+                return opened.then_some((program.number, *name));
+            }
+        }
+    }
+    None
+}
+
+/// Bring the files to the app, and tell it where they are.
+fn tell(question: u32, picked: Picked) {
+    let key = with_service(|service| service.picks);
+    let paths: Vec<Vec<u8>> = match (&picked, key) {
+        (Picked::Files(files), Some(key)) => {
+            let answers = files.iter().map(|file| bring(file, &key).ok());
+            answers.filter_map(|a| picks::path(&a?)).collect()
+        }
+        _ => Vec::new(),
+    };
+    let files: Vec<&[u8]> = paths.iter().map(Vec::as_slice).collect();
+    let answer = match picked {
+        Picked::Cancelled => Answer::Cancelled,
+        _ if files.is_empty() => Answer::Failed,
+        _ => Answer::Files(&files),
+    };
+    with_service(|service| service.answer_question(question, answer));
 }
 
 /// What the programs of the command have copied. It is theirs alone: Toren's own windows do not see it.
@@ -287,6 +364,9 @@ impl Program {
             if news.closed {
                 return Err(Gone);
             }
+            if news.picked.is_some() {
+                open.picked = news.picked;
+            }
             self.client.set_scale(window.scale());
             if news.rescaled {
                 self.client.show_again(&mut self.desk, name);
@@ -371,6 +451,8 @@ struct Open {
     was_refused: bool,
     /// When the program is told to draw its next picture.
     waits: Option<u64>,
+    /// The dialog over it is over.
+    picked: Option<Picked>,
 }
 
 /// A file that a program sent, or that it gets. It is held as long as this is here, so this must not be dropped with

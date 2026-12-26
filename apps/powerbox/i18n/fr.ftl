@@ -1,9 +1,9 @@
 # status: machine-translated
 # La boîte de dialogue de fichiers de confiance (apps/powerbox, ADR-0037).
 
-open-title = Ouvrir un fichier
-save-title = Enregistrer un fichier
-folder-title = Choisir un dossier
+open-title = Ouvrir un fichier : { $app }
+save-title = Enregistrer un fichier : { $app }
+folder-title = Choisir un dossier : { $app }
 open-hint = Choisissez un fichier à ouvrir.
 open-write-hint = Choisissez un fichier à ouvrir. L’app pourra le modifier.
 save-hint = Choisissez un dossier et saisissez un nom d’enregistrement.

@@ -781,9 +781,10 @@ mod target {
                     && let Some(windows) = &windows
                 {
                     let commands = commands.as_ref();
-                    open_linux_windows(windows, commands, slots, pixels, notification)?;
+                    let picker = compositor.picker();
+                    open_linux_windows(windows, commands, slots, pixels, picker, notification)?;
                     if let Some(commands) = commands {
-                        open_linux_windows(commands, None, slots, pixels, notification)?;
+                        open_linux_windows(commands, None, slots, pixels, picker, notification)?;
                     }
                 }
                 let mut left_trusted = false;
@@ -2053,14 +2054,19 @@ mod target {
                     .picker()
                     .texts(job.serial)
                     .unwrap_or(toren_gui_proto::PickTexts::NONE);
+                let installed = pixels.managed.as_ref().filter(|_| job.id.is_empty());
+                let (id, label) = match installed {
+                    Some(managed) => managed.installed_app(job.client as usize),
+                    None => (job.id, super::i18n::text(job.label)),
+                };
                 Event::Job(Job {
                     serial: job.serial,
                     app: job.app,
                     request: job.request,
                     texts,
                     info: AppInfo {
-                        id: job.id,
-                        label: app_label(super::i18n::text(job.label)),
+                        id,
+                        label: app_label(label),
                         grants: job.grants,
                     },
                 })
@@ -2166,6 +2172,7 @@ mod target {
         commands: Option<&OwnedHandle>,
         slots: &mut [Option<Connection>],
         pixels: &mut NativePixels<'_>,
+        picker: &mut super::picker::Picker,
         notification: Notification,
     ) -> Result<(), Error> {
         use toren_gui_proto::windows::{MAX_ENCODED, Request, Screen};
@@ -2215,6 +2222,10 @@ mod target {
                 }
                 continue;
             }
+            if request == Ok(Request::Ended) && ticket != 0 {
+                let app = super::picker::AppIdentity::installed(ticket);
+                picker.app_exited(app.instance);
+            }
             let reserved = managed.launch;
             let slot = super::linux::free_slot(managed.linux, |slot| {
                 slots.get(slot).is_some_and(Option::is_none) && reserved != Some(slot)
@@ -2235,12 +2246,16 @@ mod target {
             // It moved with the reply.
             core::mem::forget(sender);
             let extent = managed.layout.extent(slot);
-            let connection = Connection::with_extent(receiver, slot as u64, extent)?;
+            let mut connection = Connection::with_extent(receiver, slot as u64, extent)?;
             let bit = endpoint_bit(slot)?;
             connection.endpoint.bind(Some((notification, bit)))?;
             managed.linux |= 1 << slot;
             managed.started_from[slot] = managed.launch_focus.opened(ticket, slot);
             managed.started.opened(ticket, slot);
+            if managed.started.app(slot).is_some() {
+                let app = super::picker::AppIdentity::installed(ticket);
+                connection.client.set_app(app);
+            }
             managed.show_pictures();
             pixels.visible[slot] = WindowView::Normal;
             slots[slot] = Some(connection);
@@ -3278,6 +3293,17 @@ mod target {
         fn running(&self, app: usize) -> Option<usize> {
             let mut order = self.layout.order().into_iter().rev();
             order.find(|&slot| self.desktop.dock_apps[slot] == Some(app))
+        }
+
+        /// The id and the name of the installed app that the window is of.
+        fn installed_app(&self, slot: usize) -> (&str, &str) {
+            // The dot is what tells them from Toren's own apps, for the powerbox.
+            let id = self.started.app(slot).filter(|id| id.contains('.'));
+            let id = id.unwrap_or_default();
+            let apps = self.menu.as_ref().map(|menu| menu.apps);
+            // One that was removed runs on, but is not in the menu any more.
+            let name = apps.and_then(|apps| Some(apps.name(apps.find(id)?)));
+            (id, name.unwrap_or(id))
         }
 
         /// Give the windows of installed apps their icons in the dock. True: some got one.

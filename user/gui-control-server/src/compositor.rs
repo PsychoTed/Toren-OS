@@ -638,7 +638,7 @@ impl<T> Compositor<T> {
             }
         }
         self.picker.close_window(client.id);
-        if let Some(app) = client.app {
+        if let Some(app) = client.app.filter(|app| !app.is_installed()) {
             self.picker.app_exited(app.instance);
         }
     }
@@ -2452,6 +2452,31 @@ mod tests {
             host.compositor.picker().take_closing().map(|c| c.dialog),
             Some(6)
         );
+    }
+
+    /// An installed app can save a file after its last window has closed.
+    #[test]
+    fn an_installed_app_keeps_its_files_without_a_window() {
+        let mut host = Harness::new();
+        for (id, app, gone) in [
+            (3, AppIdentity::installed(9), None),
+            (
+                4,
+                AppIdentity {
+                    instance: 5,
+                    id: "notepad",
+                    ..AppIdentity::installed(0)
+                },
+                Some(5),
+            ),
+        ] {
+            let mut client = ready(&mut host, id);
+            client.set_app(app);
+            client.request_close(1, 1);
+            client.request_close(2, 2);
+            host.compositor.confirm_close(&mut client);
+            assert_eq!(host.compositor.picker().take_gone(), gone);
+        }
     }
 
     #[test]

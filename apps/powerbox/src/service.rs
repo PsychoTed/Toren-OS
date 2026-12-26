@@ -322,7 +322,8 @@ fn pick(
         job.texts.filter,
         crate::START,
         job.info.label,
-        true,
+        // One that is installed cannot ask for what the user let it keep.
+        !job.info.is_installed(),
     );
     let (outcome, keep) = match host.window(window, None, dialog) {
         Ok(dialog) => (dialog.outcome().cloned(), dialog.keep()),

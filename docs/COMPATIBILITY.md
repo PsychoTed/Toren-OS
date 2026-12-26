@@ -200,6 +200,9 @@ as the runtime follows it and the file service never does.
 | `/home` | `/user/apps/linux/<id>/data` | what the app keeps for the user; `apps remove` leaves it |
 | `/` with the rest | `/user/apps/linux/<id>/cache` | what the app or Toren can make again: `/tmp`, `/var/cache`, `/etc` |
 
+A file that the user picks for the app in Toren's file dialog appears as `/picked/<number>/<name>`, a folder that is not on the
+disk ([user/README.md](../user/README.md)). The app can only read it, unless the user picked it as the place to save to.
+
 There is one capability for each. The file service refuses every change through the first two (`TREE_TO_READ`), so an app
 cannot change itself, its runtime or another app, whatever happens in its process. The runtime puts the folders together
 (`user/linux-runtime/src/files.rs`): a node's number says which of them it is in. As between disks on Linux, a rename or a hard

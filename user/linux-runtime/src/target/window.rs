@@ -5,6 +5,7 @@
 use super::PAGE;
 use super::ranges::Range;
 use super::windows::Memory;
+use crate::picks::Pick;
 use crate::pixels::{Scale, over, whole_scale, window_place, window_units};
 use alloc::vec::Vec;
 use libtoren::{
@@ -13,7 +14,7 @@ use libtoren::{
 };
 use toren_gui_proto::{
     ClientEvent, ClientMessage, CloseDecision, CompositorEvent, CompositorMessage, Damage,
-    LogicalSize, MAX_ENCODED, MAX_TITLE_BYTES, Rejection, SizeSpec, Title, WindowAction,
+    LogicalSize, MAX_ENCODED, MAX_TITLE_BYTES, PickEnd, Rejection, SizeSpec, Title, WindowAction,
     WindowState, windows,
 };
 use toren_wayland::{Button, Content, Layer, PointerEvent, Rect, States, Wish};
@@ -204,6 +205,14 @@ pub struct News {
     pub close: bool,
     /// The user has closed it without asking the program.
     pub closed: bool,
+    /// The dialog for files is over ([`ToplevelWindow::pick`]). It gives those that the user picked.
+    pub picked: Option<Picked>,
+}
+
+pub enum Picked {
+    Files(Vec<OwnedHandle>),
+    Cancelled,
+    Failed,
 }
 
 pub struct ToplevelWindow {
@@ -226,6 +235,8 @@ pub struct ToplevelWindow {
     frame: u64,
     state: WindowState,
     focused: bool,
+    /// What the user has picked in the dialog that is open.
+    chosen: Vec<OwnedHandle>,
 }
 
 /// Ask the compositor. `None` is an empty answer.
@@ -245,16 +256,25 @@ fn ask(
         None => request.write_ipc(&mut message),
     }
     .map_err(|_| Error::InvalidArgument)?;
+    let (answer, _) = call(endpoint, message)?;
+    Ok(answer)
+}
+
+/// Send the request. Only a file that the user picked comes with a capability.
+fn call(
+    endpoint: Handle,
+    mut message: Message<'_>,
+) -> Result<(Option<CompositorEvent>, Option<OwnedHandle>), Error> {
     Endpoint(endpoint).call(&mut message, Deadline::Never)?;
+    let mut file = None;
     for handle in message.caps() {
-        // Nothing here asks for one.
-        drop(OwnedHandle::from_received(handle));
+        file = Some(OwnedHandle::from_received(handle));
     }
     if message.bytes().is_empty() {
-        return Ok(None);
+        return Ok((None, None));
     }
     let answer = CompositorMessage::decode(message.bytes()).map_err(|_| Error::InvalidArgument)?;
-    Ok(Some(answer.event))
+    Ok((Some(answer.event), file))
 }
 
 /// An answer that can only be this one.
@@ -352,6 +372,7 @@ impl ToplevelWindow {
             frame: 1,
             state,
             focused: false,
+            chosen: Vec::new(),
         };
         window.set_title(name)?;
         register(ep, &window.active)?;
@@ -398,6 +419,32 @@ impl ToplevelWindow {
             Wish::Resize | Wish::Maximize(false) | Wish::Fullscreen(false) => return Ok(()),
         };
         ask(self.endpoint.handle(), event, None).map(drop)
+    }
+
+    /// Open Toren's dialog for files over the window. `false` if the compositor refuses, as it does when the user did
+    /// nothing in the window just before.
+    pub fn pick(&mut self, pick: &Pick) -> Result<bool, Error> {
+        let mut storage = [0; MAX_ENCODED];
+        let mut message = Message::new(&mut storage)?;
+        ClientMessage::write_pick(&mut message, 0, pick.request, &pick.texts())
+            .map_err(|_| Error::InvalidArgument)?;
+        self.chosen.clear();
+        let (answer, _) = call(self.endpoint.handle(), message)?;
+        Ok(matches!(answer, Some(CompositorEvent::PickStarted { .. })))
+    }
+
+    /// The next event, and the file that comes with it.
+    fn next_event(&self) -> Result<(Option<CompositorEvent>, Option<OwnedHandle>), Error> {
+        let mut storage = [0; MAX_ENCODED];
+        let mut message = Message::new(&mut storage)?;
+        let request = ClientMessage {
+            generation: 0,
+            event: ClientEvent::NextEvent,
+        };
+        request
+            .write_ipc(&mut message)
+            .map_err(|_| Error::InvalidArgument)?;
+        call(self.endpoint.handle(), message)
     }
 
     /// Whether it gets the keys.
@@ -475,11 +522,21 @@ impl ToplevelWindow {
             }
         }
         loop {
-            match ask(ep, ClientEvent::NextEvent, None)? {
+            let (event, file) = self.next_event()?;
+            match event {
                 None | Some(CompositorEvent::Rejected(Rejection::NoEvent)) => break,
                 Some(CompositorEvent::SurfaceClosed) => {
                     news.closed = true;
                     return Ok(news);
+                }
+                Some(CompositorEvent::FileChosen { .. }) => self.chosen.extend(file),
+                Some(CompositorEvent::PickEnded { reason, .. }) => {
+                    let files = core::mem::take(&mut self.chosen);
+                    news.picked = Some(match reason {
+                        PickEnd::Done if !files.is_empty() => Picked::Files(files),
+                        PickEnd::Cancelled => Picked::Cancelled,
+                        _ => Picked::Failed,
+                    });
                 }
                 Some(CompositorEvent::DrawNext) => (self.room, news.shown) = (true, true),
                 Some(CompositorEvent::CloseRequested { serial }) => {

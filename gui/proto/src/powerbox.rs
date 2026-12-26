@@ -55,8 +55,11 @@ const JOB: u32 = 10;
 const APP_GONE: u32 = 11;
 const PAGE: u32 = 12;
 
-/// The longest app ID (`app.conf`, ADR-0036: 1-24 of `a-z`, `0-9`, `-`).
-pub const MAX_APP_ID_BYTES: usize = 24;
+/// The longest app ID. Toren's own apps have 1-24 of `a-z`, `0-9`, `-`
+/// (`app.conf`, ADR-0036), installed Linux apps (ADR-0065) a longer one, with
+/// at least one dot in it and also `A-Z` and `_`.
+pub const MAX_APP_ID_BYTES: usize = crate::installed::ID;
+const MAX_OWN_ID_BYTES: usize = 24;
 /// The longest app label the compositor sends (cut on a character boundary).
 pub const MAX_APP_LABEL_BYTES: usize = 64;
 const OK: u32 = 20;
@@ -97,12 +100,23 @@ pub struct AppInfo<'a> {
 }
 
 impl AppInfo<'_> {
+    /// An installed Linux app, and not one of Toren's own.
+    pub fn is_installed(&self) -> bool {
+        self.id.contains('.')
+    }
+
+    fn valid_id(&self) -> bool {
+        let mut id = self.id.bytes();
+        if self.is_installed() {
+            let fits = |b: u8| b.is_ascii_alphanumeric() || b"._-".contains(&b);
+            return self.id.len() <= MAX_APP_ID_BYTES && id.all(fits);
+        }
+        (1..=MAX_OWN_ID_BYTES).contains(&self.id.len())
+            && id.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    }
+
     pub fn valid(&self) -> bool {
-        (1..=MAX_APP_ID_BYTES).contains(&self.id.len())
-            && self
-                .id
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        self.valid_id()
             && (1..=MAX_APP_LABEL_BYTES).contains(&self.label.len())
             && !self.label.chars().any(char::is_control)
     }
@@ -486,7 +500,7 @@ mod tests {
         let longest = "x".repeat(pick::MAX_PICK_NAME_BYTES);
         let label = "l".repeat(pick::MAX_FILTER_LABEL_BYTES);
         let filter = ["abcdefg"; 8].join(" ");
-        let id = "a".repeat(MAX_APP_ID_BYTES);
+        let id = [".", &"a".repeat(MAX_APP_ID_BYTES - 1)].concat();
         let app_label = "\u{e5}".repeat(MAX_APP_LABEL_BYTES / 2);
         let longest_job = Event::Job(Job {
             serial: u64::MAX,
@@ -526,6 +540,10 @@ mod tests {
                 id: "abcdefghijklmnopqrstuvwxy",
                 ..NOTES
             },
+            AppInfo {
+                id: "org.kde/a",
+                ..NOTES
+            },
             AppInfo { label: "", ..NOTES },
             AppInfo {
                 label: "a\nb",
@@ -534,6 +552,12 @@ mod tests {
         ] {
             assert!(Event::Page(bad).encode(&mut out).is_err(), "{bad:?}");
         }
+        assert!(!NOTES.is_installed());
+        let mines = AppInfo {
+            id: "io.github.Some-one.Mines_2",
+            ..NOTES
+        };
+        assert!(mines.is_installed() && Event::Page(mines).encode(&mut out).is_ok());
         assert_eq!(app_label("abc"), "abc");
         let long = "\u{e5}".repeat(40);
         assert_eq!(app_label(&long).len(), 64);

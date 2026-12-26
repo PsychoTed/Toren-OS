@@ -743,7 +743,7 @@ mod page {
     fn add_folder_picks_in_the_same_window_and_keeps_it() {
         let mut ui = page(grants(), GRANT_FILES | GRANT_FILES_RW, "en");
         press(&mut ui, "Add folder...");
-        assert_eq!(ui.title(), "Choose folder");
+        assert_eq!(ui.title(), "Choose folder: Notes");
         // No keep box: a folder added here is always kept.
         assert!(
             ui.semantics()

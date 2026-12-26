@@ -98,7 +98,7 @@ pub struct Dialog<F> {
     name: String,
     error: Option<MsgId>,
     outcome: Option<Outcome>,
-    /// The app's label, for the check box.
+    /// The app's label, for the title and the check box.
     app: String,
     /// Whether the dialog offers to keep the grant (not when a folder is
     /// added on the Permissions page: that is always kept).
@@ -331,6 +331,7 @@ impl<F: Folders> App for Dialog<F> {
             PickKind::OpenFolder => ids::FOLDER_TITLE,
             _ => ids::OPEN_TITLE,
         })
+        .with("app", visible(&self.app))
     }
 
     fn update(&mut self, message: Msg) -> Task {
