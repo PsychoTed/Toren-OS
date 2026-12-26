@@ -180,11 +180,16 @@ pub const SYSTEM_CHANGES: u32 = 39;
 pub const SYSTEM_ASK: u32 = 70;
 /// Object op as `SYSTEM_CHANGE`. Empty. Locks the system again, and takes back a question. Reply: empty.
 pub const SYSTEM_LOCK: u32 = 71;
-/// Only on the `tfs-unlock` endpoint. Empty. Reply: `u8`, 1 if an unlock is asked for; `u8`, 1 if it needs a
-/// password; `u8`, 1 while the system is unlocked for anyone; `u8`, 1 while the user's changes are left out
+/// Only on the `tfs-unlock` endpoint. Empty. Reply: `u8`, 1 if an unlock is asked for; `u8`, what it needs
+/// (`NEEDS_*`); `u8`, 1 while the system is unlocked for anyone; `u8`, 1 while the user's changes are left out
 /// because the desktop did not start with them.
 pub const SYSTEM_ASKED: u32 = 72;
-/// Only on the `tfs-unlock` endpoint: the password, or nothing where none is needed. Unlocks the system
+/// `SYSTEM_ASKED`: the disk is not encrypted, and a yes is enough.
+pub const NEEDS_NOTHING: u8 = 0;
+pub const NEEDS_PASSWORD: u8 = 1;
+/// The disk has no password: its 24 recovery words.
+pub const NEEDS_WORDS: u8 = 2;
+/// Only on the `tfs-unlock` endpoint: the password or the words as typed, or nothing where none is needed. Unlocks the system
 /// for the one that asked, for [`SYSTEM_UNLOCK_SECONDS`], after a snapshot of the changes. Reply: empty.
 /// `ERR_NOT_FOUND` if nobody asks, `ERR_WRONG_SECRET`, `ERR_UNLOCK_COST`, `ERR_TRY_LATER`.
 pub const SYSTEM_UNLOCK: u32 = 73;

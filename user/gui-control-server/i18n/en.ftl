@@ -51,11 +51,13 @@ trusted-back = Back to desktop (Esc)
 # Files asks for an unlock (ADR-0064): two lines, the button, and what may go wrong.
 trusted-unlock-ask = Files asks to open the system and app data
 trusted-unlock-password = Your password allows it for 10 minutes.
+trusted-unlock-words = Your 24 recovery words allow it for 10 minutes.
 trusted-unlock-confirm = This allows it for 10 minutes.
 trusted-unlock-yes = Allow (Enter)
-trusted-unlock-checking = Checking the password...
+trusted-unlock-checking = Checking...
 trusted-unlock-caps = Caps Lock is on
 trusted-unlock-wrong = Wrong password
+trusted-unlock-wrong-words = Those are not the 24 words. Check the spelling.
 trusted-unlock-wait = Too many wrong passwords. Wait before you try again.
 trusted-unlock-gone = Files no longer asks. Start again from Files.
 trusted-unlock-failed = That did not work. Nothing is unlocked.
