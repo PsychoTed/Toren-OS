@@ -146,7 +146,11 @@ fn main() {
     println!("linked: {:?}", linked.map_err(|e| e.kind()));
     println!(
         "copied: {:?}",
-        fs::copy("on-disk", own.join("on-disk")).unwrap()
+        {
+            let data = fs::read("on-disk").unwrap();
+            fs::write(own.join("on-disk"), &data).unwrap();
+            data.len()
+        }
     );
     fs::remove_file("on-disk").unwrap();
 
