@@ -8,7 +8,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 use toren_fs::FileHandle;
 use toren_gui::app::{
-    EntryKind, FileAccess, FileError, HomeAccess, HomeEntry, SystemLock, TrashEntry,
+    EntryKind, FileAccess, FileError, HomeAccess, HomeEntry, SystemLock, SystemSaved, TrashEntry,
 };
 
 pub(crate) struct Granted(pub FileHandle);
@@ -209,5 +209,22 @@ impl HomeAccess for Folder {
 
     fn restore_system(&self, name: &[u8]) -> Result<(), FileError> {
         self.handle.restore_system(name).map_err(error)
+    }
+
+    fn system_saved(&self) -> Result<SystemSaved, FileError> {
+        let mut states = Vec::new();
+        let skipped = self.handle.system_saved(|id, at| states.push((id, at)));
+        Ok(SystemSaved {
+            skipped: skipped.map_err(error)?,
+            states,
+        })
+    }
+
+    fn undo_system(&self, id: u64) -> Result<(), FileError> {
+        self.handle.undo_system(id).map_err(error)
+    }
+
+    fn use_system(&self) -> Result<(), FileError> {
+        self.handle.use_system().map_err(error)
     }
 }
