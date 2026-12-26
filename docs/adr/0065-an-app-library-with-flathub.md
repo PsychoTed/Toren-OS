@@ -93,10 +93,11 @@ So one signature covers everything, and it does not matter which server or cache
    consent, the app cannot open the dialog without a click or key in its window, it gets what was picked and never sees where that lies, and it loses it when it ends.
    - **The bus: done** (`linux/bus`, `portal`). It takes "open", "open a folder" and "save", and nothing else of the portal. GTK 4 and GTK 3 on an ordinary Linux machine open and save through it, with `GDK_DEBUG=portals` and
      `GTK_USE_PORTAL=1`, so the app needs no sign that it runs in Flatpak. Qt has a setting for it too, not tried. Not connected on Toren yet.
-   - **The file service:** a picked file as a tree with that one file, so that a Linux program can read, write and map it like its own. The other way, a copy in the app's folder, was left out: a long film would be copied to be
+   - **The file service: done** (`tfs-server/src/picked.rs`). A picked file appears in the app's own tree as `/picked/<number>/<name>`, in folders that are not on the disk, so that a Linux program can read, write and map it like its own. What was picked to be opened can only be read, and
+     only the place that was picked to save to can be written. A process that locked itself in ([ADR-0063](0063-confining-chromiums-processes.md)) gets a door to the file, which it cannot pass on. The other way, a copy in the app's folder, was left out: a long film would be copied to be
      looked at, and what was changed would have to find its way back.
-   - **The app:** the file is in a folder of its own, `/run/flatpak/doc/<number>/<name>`. Many programs save by writing a second file beside it and renaming that over the first. The second file then stays in the app's cache, and
-     its contents replace those of the picked file. Open question: how that is one step on the disk for files over 1 MiB, the limit for Toren's own apps today.
+   - **The app:** the runtime passes the bus's question to the desktop and answers with the path. Many programs save by writing a second file beside the first and renaming it over that. This is refused here, and those that then write
+     into the file itself can save (GLib does). A program that insists on the second file cannot save outside its own folder yet.
    - **The desktop:** the windows of installed apps may ask for a dialog, which names the app.
 10. A way for apps to load pictures (see below).
 

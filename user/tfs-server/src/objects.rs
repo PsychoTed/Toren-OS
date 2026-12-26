@@ -103,6 +103,12 @@ impl Grants {
         self.remove(badge)
     }
 
+    /// What the grant `badge` is for: the object, its name then, and whether it may be written.
+    pub(super) fn file(&self, badge: u64) -> Option<(u64, &[u8], bool)> {
+        let grant = self.rows.get(&badge)?;
+        Some((grant.obj, &grant.name, grant.write))
+    }
+
     pub(super) fn has(&self, badge: u64) -> bool {
         self.rows.contains_key(&badge)
     }
@@ -366,10 +372,10 @@ impl<D: BlockDevice> Service<D> {
         out: &mut [u8],
     ) -> Result<(usize, Option<u64>), Code> {
         use crate::protocol::{
-            COPY_BELOW, CREATE, LIST_AT, LIST_BELOW, MKDIR_BELOW, OPEN, READ_AT, REMOVE_BELOW,
-            RENAME_BELOW, REPLACE_BEGIN, REPLACE_CHUNK, REPLACE_COMMIT, STAT, SYSTEM_ASK,
-            SYSTEM_CHANGE, SYSTEM_CHANGES, SYSTEM_LOCK, SYSTEM_RESTORE, SYSTEM_SAVED, SYSTEM_UNDO,
-            SYSTEM_USE, TRASH_BELOW, TRASH_LIST, TRASH_PURGE, TRASH_RESTORE,
+            COPY_BELOW, CREATE, LIST_AT, LIST_BELOW, MKDIR_BELOW, OPEN, PICKED_FILE, READ_AT,
+            REMOVE_BELOW, RENAME_BELOW, REPLACE_BEGIN, REPLACE_CHUNK, REPLACE_COMMIT, STAT,
+            SYSTEM_ASK, SYSTEM_CHANGE, SYSTEM_CHANGES, SYSTEM_LOCK, SYSTEM_RESTORE, SYSTEM_SAVED,
+            SYSTEM_UNDO, SYSTEM_USE, TRASH_BELOW, TRASH_LIST, TRASH_PURGE, TRASH_RESTORE,
         };
         let row = self.grants.rows.get(&badge).ok_or(ERR_REVOKED)?;
         let (obj, kind, write, app) = (row.obj, row.kind, row.write, row.app);
@@ -398,6 +404,11 @@ impl<D: BlockDevice> Service<D> {
         );
         self.apps_open = below && self.unlocked(badge).is_ok();
         match op {
+            PICKED_FILE => {
+                let (folder, name) = self.add_pick(badge, payload)?;
+                let at = put(out, 0, &folder.to_le_bytes())?;
+                put(out, at, &name).map(|len| (len, None))
+            }
             STAT if payload.is_empty() => {
                 let name = row.name.clone();
                 let info = self.info(obj)?;
