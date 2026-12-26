@@ -5,6 +5,7 @@ use super::*;
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::PathBuf;
+use toren_shelf::{Wish, icons};
 
 const HELLO: &str = "org.example.Hello";
 const OTHER: &str = "org.example.Other";
@@ -28,6 +29,8 @@ struct Files {
     asked: Vec<String>,
     /// Sent instead of the file.
     instead: BTreeMap<String, Vec<u8>>,
+    /// Whether it has the newer version of the app.
+    is_newer: bool,
     /// Hangs up after so many files.
     ends: Option<usize>,
 }
@@ -46,7 +49,10 @@ impl Server for Files {
         let data = match self.instead.get(path) {
             Some(data) => data.clone(),
             None => {
-                fs::read(fixture().join("repository").join(path)).map_err(|_| Error::Server(404))?
+                let newer = self.is_newer.then_some("newer").into_iter();
+                let mut places = newer.chain(["repository"]);
+                let data = places.find_map(|place| fs::read(fixture().join(place).join(path)).ok());
+                data.ok_or(Error::Server(404))?
             }
         };
         assert!(data.len() as u64 <= most, "{path}");
@@ -73,6 +79,8 @@ struct Memory {
     /// Changes that are left before the disk fails.
     changes: Option<usize>,
     free: u64,
+    /// Files that a program has.
+    used: Option<Node>,
 }
 
 impl Memory {
@@ -83,6 +91,7 @@ impl Memory {
             known: VecDeque::new(),
             changes: None,
             free: 1 << 40,
+            used: None,
         }
     }
 
@@ -239,6 +248,20 @@ impl Disk for &mut Memory {
         Ok(())
     }
 
+    fn is_used(&mut self, folder: Node) -> Result<bool> {
+        self.thing(folder);
+        let mut ahead = vec![folder];
+        while let Some(node) = ahead.pop() {
+            if self.used == Some(node) {
+                return Ok(true);
+            }
+            if let Thing::Folder(names) = &self.things[&node] {
+                ahead.extend(names.values());
+            }
+        }
+        Ok(false)
+    }
+
     fn save(&mut self) -> Result<()> {
         self.change()
     }
@@ -379,8 +402,91 @@ fn an_older_version_is_replaced() {
     (&mut disk)
         .rename(folder, &version, folder, "0123456789abcdef")
         .unwrap();
+    let outdated = |disk: &mut Memory| {
+        // The window learns it without a question to the server.
+        let (shelf, asked) = with(disk, Files::default(), |p| p.installed_shelf().unwrap());
+        assert!(asked.is_empty());
+        let bytes = toren_shelf::apps(&shelf).next().unwrap().outdated();
+        let found = with(disk, Files::default(), |p| p.outdated()).0.unwrap();
+        assert_eq!(found.is_empty(), bytes.is_none());
+        bytes
+    };
+    let of_app = outdated(&mut disk).unwrap();
+    assert!(of_app > 0);
     assert_eq!(install(&mut disk, HELLO), Ok(true));
     assert_eq!(disk.folder_names(&format!("/linux/{HELLO}")), [version]);
+    assert_eq!(outdated(&mut disk), None);
+
+    // A newer runtime alone is something newer too.
+    let place = [RUNTIMES, PLATFORM];
+    let (folder, _) = with(&mut disk, Files::default(), |p| p.find_folder(&place, "1"));
+    let folder = folder.unwrap().unwrap();
+    let (version, _) = expected("runtime/org.example.Platform");
+    (&mut disk)
+        .rename(folder, &version, folder, "0123456789abcdef")
+        .unwrap();
+    assert_ne!(outdated(&mut disk), None);
+    assert_eq!(install(&mut disk, HELLO), Ok(true));
+    assert_eq!(outdated(&mut disk), None);
+}
+
+#[test]
+fn a_newer_version_is_fetched_and_never_an_older_one() {
+    let newer = || Files {
+        is_newer: true,
+        ..Files::default()
+    };
+    let mut disk = Memory::new();
+    assert_eq!(install(&mut disk, HELLO), Ok(true));
+    assert_eq!(install(&mut disk, OTHER), Ok(true));
+    let text = |disk: &mut Memory| {
+        let names = disk.folder_names(&format!("/linux/{HELLO}"));
+        let [version] = &names[..] else {
+            panic!("{names:?}")
+        };
+        let share = [APPS, HELLO, version, "files", "share"];
+        let file = with(disk, newer(), |p| p.find_folder(&share, "text")).0;
+        let mut disk = disk;
+        disk.read(file.unwrap().unwrap(), 100).unwrap()
+    };
+    assert_eq!(text(&mut disk), b"Hello, world\n");
+    let outdated = with(&mut disk, newer(), |p| p.outdated()).0;
+    assert_eq!(outdated, Ok(vec![HELLO.into()]));
+    let (updated, asked) = with(&mut disk, newer(), |p| p.install(HELLO, &mut |_| ()));
+    assert_eq!(updated, Ok(true));
+    // Its runtime is the same, and is not fetched again.
+    let deltas = asked.iter().filter(|path| path.ends_with("superblock"));
+    assert_eq!(deltas.count(), 1);
+    assert_eq!(text(&mut disk), b"Hello again, world\n");
+    assert_eq!(with(&mut disk, newer(), |p| p.outdated()).0, Ok(vec![]));
+    assert_eq!(install(&mut disk, HELLO), Err(Error::Old));
+}
+
+/// Who has started an app keeps its files until it ends, whatever happens to the app meanwhile.
+#[test]
+fn an_app_that_runs_keeps_its_files() {
+    let mut disk = Memory::new();
+    assert_eq!(install(&mut disk, HELLO), Ok(true));
+    let (version, files) = expected("app/org.example.Hello");
+    let place = [APPS, HELLO];
+    let (app, _) = with(&mut disk, Files::default(), |p| {
+        p.find_folder(&place, &version)
+    });
+    let app = app.unwrap().unwrap();
+    disk.used = (&mut disk).lookup(app, "files").unwrap();
+
+    assert_eq!(remove(&mut disk, HELLO), Ok(()));
+    assert!(installed(&mut disk).is_empty());
+    let kept = format!("/.old/0/{version}");
+    assert_eq!(below(&disk, &kept), files);
+    // Its runtime has nobody. Something else can come and go.
+    assert_eq!(install(&mut disk, HELLO), Ok(true));
+    assert_eq!(remove(&mut disk, HELLO), Ok(()));
+    assert_eq!(below(&disk, &kept), files);
+
+    disk.used = None;
+    with(&mut disk, Files::default(), |p| p.clean()).0.unwrap();
+    assert!(below(&disk, "/.old").is_empty());
 }
 
 /// Whatever is interrupted, a folder at an app's place is whole, and the next command goes well.
@@ -503,27 +609,210 @@ fn unknown_names() {
     }
 }
 
+fn find(disk: &mut Memory, text: &str) -> (Vec<(String, bool, bool)>, usize) {
+    let (shelf, asked) = with(disk, Files::default(), |p| p.shelf());
+    let shelf = shelf.unwrap();
+    let found = toren_shelf::find(toren_shelf::apps(&shelf), text, "sv").into_iter();
+    let found = found.map(|app| (app.id.into(), app.is_verified(), app.over().is_some()));
+    (found.collect(), asked.len())
+}
+
 #[test]
 fn a_list_says_who_is_known() {
     let mut disk = Memory::new();
-    let find = |disk: &mut Memory, text: &str| {
-        let (found, asked) = with(disk, Files::default(), |p| p.find(text));
-        let lines = found.unwrap().into_iter();
-        let lines = lines.map(|f| (f.id, f.is_verified, f.is_end_of_life));
-        (lines.collect::<Vec<_>>(), asked.len())
-    };
     let both = [(HELLO.into(), true, false), (OTHER.into(), false, true)];
-    assert_eq!(find(&mut disk, "EXAMPLE"), (both.to_vec(), 4));
-    // The lists are on the disk now.
+    assert_eq!(find(&mut disk, "EXAMPLE"), (both.to_vec(), 7));
+    // Everything is on the disk now.
     assert_eq!(find(&mut disk, "hello"), (both[..1].to_vec(), 2));
     assert_eq!(find(&mut disk, "Platform"), (Vec::new(), 2));
     // One that was not written whole is fetched again.
-    let name = (&mut disk)
-        .list(0)
-        .unwrap()
-        .into_iter()
-        .find(|n| n.0.starts_with(".list-"));
-    let file = (&mut disk).lookup(0, &name.unwrap().0).unwrap().unwrap();
-    (&mut disk).write(file, 20, &[0; 20]).unwrap();
-    assert_eq!(find(&mut disk, ""), (both.to_vec(), 3));
+    for (name, files) in [(".list-", 3), (".catalogue-", 5)] {
+        let names = (&mut disk).list(0).unwrap().into_iter();
+        let mut names = names.map(|n| n.0).filter(|n| n.starts_with(name));
+        let name = names.next().unwrap();
+        assert_eq!(names.next(), None);
+        let file = (&mut disk).lookup(0, &name).unwrap().unwrap();
+        (&mut disk).write(file, 20, &[0; 20]).unwrap();
+        assert_eq!(find(&mut disk, ""), (both.to_vec(), files));
+    }
+}
+
+#[test]
+fn an_app_says_what_it_needs() {
+    let mut disk = Memory::new();
+    let shelf = with(&mut disk, Files::default(), |p| p.shelf()).0.unwrap();
+    let apps: Vec<_> = toren_shelf::apps(&shelf).collect();
+    let [hello, other] = apps[..] else {
+        panic!("{shelf}");
+    };
+    assert_eq!(hello.name("sv"), Some("Hälsaren"));
+    assert_eq!(hello.publisher(), Some(("example.org", None)));
+    assert_eq!(other.name("sv"), None);
+    assert_eq!(other.over(), Some("Nobody has time"));
+    for app in apps {
+        let asked = Wish::ALL.into_iter().filter(|wish| app.asks(*wish));
+        assert!(asked.eq([Wish::Network, Wish::Files]));
+        assert!(app.size() > 3000 && app.download() > 1000);
+        let (name, size, download) = app.runtime().unwrap();
+        assert_eq!(name, "org.example.Platform/x86_64/1");
+        assert!(size > 3_000_000 && download > 1000);
+    }
+}
+
+#[test]
+fn the_shelf_is_kept() {
+    let mut disk = Memory::new();
+    let quiet = |disk: &mut Memory| {
+        let (kept, asked) = with(disk, Files::default(), |p| p.kept_shelf());
+        assert!(asked.is_empty());
+        kept.unwrap()
+    };
+    assert_eq!(quiet(&mut disk), None);
+    for _ in 0..2 {
+        let shelf = with(&mut disk, Files::default(), |p| p.shelf()).0;
+        assert_eq!(quiet(&mut disk), Some((NOW, shelf.unwrap())));
+    }
+    let file = (&mut disk).lookup(0, ".shelf").unwrap().unwrap();
+    (&mut disk).write(file, 40, b"x").unwrap();
+    assert_eq!(quiet(&mut disk), None);
+}
+
+#[test]
+fn installed_apps_are_a_shelf_too() {
+    let mut disk = Memory::new();
+    assert_eq!(install(&mut disk, HELLO), Ok(true));
+    let shelf = with(&mut disk, Files::default(), |p| p.installed_shelf());
+    let shelf = shelf.0.unwrap();
+    let app = toren_shelf::apps(&shelf).next().unwrap();
+    assert_eq!(app.id, HELLO);
+    assert_eq!(app.version(), Some(&*expected("app/org.example.Hello").0));
+    let runtime = app.runtime().map(|(name, ..)| name);
+    assert_eq!(runtime, Some("org.example.Platform/x86_64/1"));
+}
+
+#[test]
+fn wishes_are_what_matters_to_the_user() {
+    for (manifest, wanted) in [
+        ("shared=network;ipc;", &[Wish::Network][..]),
+        ("sockets=x11;pulseaudio;", &[Wish::X11]),
+        ("sockets=fallback-x11;wayland;x11;", &[]),
+        ("devices=dri;", &[]),
+        ("devices=dri;all;", &[Wish::Devices]),
+        (
+            "filesystems=xdg-config/kdeglobals:ro;xdg-run/pipewire-0;/tmp;!home;",
+            &[],
+        ),
+        ("filesystems=/tmp;xdg-download:ro;", &[Wish::Files]),
+        ("filesystems=~/Games;", &[Wish::Files]),
+        (
+            "\n[System Bus Policy]\norg.freedesktop.UPower=talk",
+            &[Wish::SystemBus],
+        ),
+        ("sockets=system-bus;", &[Wish::SystemBus]),
+    ] {
+        let text = format!("[Context]\n{manifest}\n");
+        assert!(
+            shelf::wishes(Manifest::new(&text)).eq(wanted.iter().copied()),
+            "{manifest}"
+        );
+    }
+}
+
+#[test]
+fn a_changed_catalogue_is_refused() {
+    let (_, asked) = with(&mut Memory::new(), Files::default(), |p| {
+        p.shelf().map(drop)
+    });
+    for path in asked {
+        let mut data = fs::read(fixture().join("repository").join(&path)).unwrap();
+        let middle = data.len() / 2;
+        data[middle] ^= 4;
+        let server = Files {
+            instead: BTreeMap::from([(path.clone(), data)]),
+            ..Files::default()
+        };
+        let mut disk = Memory::new();
+        let (result, _) = with(&mut disk, server, |p| p.shelf().map(drop));
+        assert!(
+            matches!(result, Err(Error::Repository(_))),
+            "{path}: {result:?}"
+        );
+    }
+}
+
+/// The app's picture in what [`Packages::icons`] gives.
+fn picture<'a>(file: &'a [u8], id: &str) -> Option<&'a [u8]> {
+    let end = icons::FRONT + icons::head(file)?;
+    let all = icons::icons(&file[icons::FRONT..end], file.len())?;
+    Some(&file[icons::icon(&all, id)?.place.clone()])
+}
+
+const PNG: &[u8] = b"\x89PNG";
+
+#[test]
+fn pictures_come_from_the_delta_or_alone_and_are_kept() {
+    let mut files = Vec::new();
+    for (few, asks) in [(0, "deltas/"), (1, "objects/")] {
+        let mut disk = Memory::new();
+        // Which pictures there are is in the catalogue.
+        let (none, asked) = with(&mut disk, Files::default(), |p| p.icons(&mut |_, _| ()));
+        assert!(none == Ok(None) && asked.is_empty());
+        with(&mut disk, Files::default(), |p| p.shelf()).0.unwrap();
+        let (icons, asked) = with(&mut disk, Files::default(), |p| {
+            p.fetch_icons(few, &mut |done, of| assert!(done <= of))
+        });
+        let icons = icons.unwrap().unwrap();
+        // The commit, three folders, and then the picture.
+        assert!(asked[4..].iter().all(|path| path.starts_with(asks)));
+        assert!(asked.len() > 4, "{asked:?}");
+        assert!(picture(&icons, HELLO).unwrap().starts_with(PNG));
+        assert_eq!(picture(&icons, OTHER), None);
+
+        let (kept, asked) = with(&mut disk, Files::default(), |p| {
+            assert_eq!(p.icons(&mut |_, _| ()), Ok(None));
+            assert_eq!(p.has_all_icons(), Ok(true));
+            p.kept_icons().unwrap()
+        });
+        assert!(asked.is_empty());
+        assert_eq!(kept.as_ref(), Some(&icons));
+        files.push(icons);
+
+        // One that was not written whole is no file.
+        let names = (&mut disk).list(0).unwrap();
+        let (name, _) = names
+            .iter()
+            .find(|(n, _)| n.starts_with(".icons-"))
+            .unwrap();
+        let file = (&mut disk).lookup(0, name).unwrap().unwrap();
+        (&mut disk).write(file, 20, b"?").unwrap();
+        let (kept, _) = with(&mut disk, Files::default(), |p| p.kept_icons());
+        assert_eq!(kept, Ok(None));
+        let again = with(&mut disk, Files::default(), |p| p.icons(&mut |_, _| ()));
+        assert_eq!(again.0, Ok(Some(files[0].clone())));
+    }
+    assert_eq!(files[0], files[1]);
+}
+
+#[test]
+fn a_picture_that_does_not_come_is_asked_for_again() {
+    let mut disk = Memory::new();
+    with(&mut disk, Files::default(), |p| p.shelf()).0.unwrap();
+    let (_, asked) = with(&mut disk, Files::default(), |p| {
+        let commit = p.catalogue_kept().unwrap().unwrap();
+        p.wanted(&commit).unwrap()
+    });
+    for instead in [None, Some(b"wrong".to_vec())] {
+        let server = Files {
+            ends: instead.is_none().then_some(asked.len()),
+            instead: BTreeMap::from_iter(instead.map(|data| {
+                let picture = "objects/86/ad2859b37ad42ee2ab44e143cbd6f6682abc3e5798288740f747a8cc88617b.filez";
+                (picture.into(), data)
+            })),
+            ..Files::default()
+        };
+        let (icons, _) = with(&mut disk, server, |p| p.icons(&mut |_, _| ()));
+        assert_eq!(icons, Ok(None));
+    }
+    let (icons, _) = with(&mut disk, Files::default(), |p| p.icons(&mut |_, _| ()));
+    assert!(picture(&icons.unwrap().unwrap(), HELLO).is_some());
 }

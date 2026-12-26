@@ -531,7 +531,6 @@ dependencies = [
  "aes-gcm-siv",
  "argon2",
  "blake3",
- "hkdf",
  "sha2",
  "zeroize",
 ]

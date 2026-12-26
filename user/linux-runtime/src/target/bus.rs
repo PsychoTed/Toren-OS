@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! An installed app's own session bus (D-Bus), where its processes find each other, with the crate `linux/bus`. It
-//! leads to nothing outside the app. It answers in the thread that saw the request, because it never waits for anything.
+//! leads to nothing outside the app, except that the user can be asked for a file there (`windows.rs`). It answers in the thread that saw the request, because it never waits for anything.
 
 use super::USER;
 use alloc::vec::Vec;
+use toren_bus::portal::{Answer, Portal, Question};
 use toren_bus::{Bus, Program};
 use toren_linux::shared::{FromProgram, Group, HasOpenFiles, Memory, Served};
 use toren_linux::{HostError, Server};
 
 pub struct AppBus {
     bus: Bus,
+    portal: Portal,
     programs: Vec<(Served, Program)>,
 }
 
@@ -20,8 +22,10 @@ impl AppBus {
         random: [u8; 16],
     ) -> Result<AppBus, HostError> {
         group.serve(Server::Bus)?;
+        let mut bus = Bus::new(random, USER);
         Ok(AppBus {
-            bus: Bus::new(random, USER),
+            portal: Portal::start(&mut bus),
+            bus,
             programs: Vec::new(),
         })
     }
@@ -42,9 +46,29 @@ impl AppBus {
         }
     }
 
+    /// There is something to ask the user.
+    pub fn has_question(&self) -> bool {
+        self.portal.has_question()
+    }
+
+    pub fn question(&mut self) -> Option<Question> {
+        self.portal.question()
+    }
+
+    pub fn answer<F: HasOpenFiles, M: Memory>(
+        &mut self,
+        group: &mut Group<F, M>,
+        question: u32,
+        answer: Answer<'_>,
+    ) {
+        self.portal.answer(&mut self.bus, question, answer);
+        self.send(group);
+    }
+
     /// Those who are gone or have to go can leave something to say to the others.
     fn send<F: HasOpenFiles, M: Memory>(&mut self, group: &mut Group<F, M>) {
         loop {
+            self.portal.serve(&mut self.bus);
             for (program, number) in &self.programs {
                 if send(&mut self.bus, group, program, *number).is_err() {
                     self.bus.end(*number);

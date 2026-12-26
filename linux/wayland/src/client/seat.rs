@@ -119,6 +119,9 @@ impl<H: Host> Client<H> {
                     place.into_iter().for_each(|n| e.int(n));
                 });
             }
+            let [x, y] = place;
+            let by = [x.saturating_sub(before[0]), y.saturating_sub(before[1])];
+            self.tell_moves(by, milliseconds);
         }
         match what {
             PointerEvent::Motion | PointerEvent::Leave => {}

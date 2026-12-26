@@ -17,15 +17,16 @@
 use super::doors::Doors;
 use super::kept::Kept;
 use super::mapped::Mapped;
+use super::picked::Picks;
 use super::{Code, Service, code};
 use crate::access::{self, UNLINKED_ROOT};
 use crate::protocol::{
     APPEND, ERR_BUSY, ERR_DENIED, ERR_GRANTS_FULL, ERR_INTERNAL, ERR_LOST, ERR_MALFORMED,
     ERR_NOT_A_DIRECTORY, ERR_NOT_FOUND, FAILURE, KIND_DIR, KIND_FILE, KIND_LINK, KIND_SOCKET,
     META_SIZE, NO_PERMISSIONS, TREE_ADD_NAME, TREE_CLOSE_DOOR, TREE_CREATE, TREE_CREATE_LINK,
-    TREE_DOOR_FILE, TREE_HOLD, TREE_LIST, TREE_LOOKUP, TREE_MODIFIED, TREE_PERMISSIONS, TREE_READ,
-    TREE_READ_LINK, TREE_RELEASE, TREE_REMOVE, TREE_RENAME, TREE_SIZE, TREE_SPACE, TREE_STAT,
-    TREE_SYNC, TREE_WALK, TREE_WRITE,
+    TREE_DOOR_FILE, TREE_HOLD, TREE_IN_USE, TREE_LIST, TREE_LOOKUP, TREE_MODIFIED,
+    TREE_PERMISSIONS, TREE_PICKS, TREE_READ, TREE_READ_LINK, TREE_RELEASE, TREE_REMOVE,
+    TREE_RENAME, TREE_SIZE, TREE_SPACE, TREE_STAT, TREE_SYNC, TREE_WALK, TREE_WRITE,
 };
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
@@ -55,9 +56,11 @@ const REQUEST_BYTES: u64 = 4096;
 #[derive(Default)]
 pub(super) struct Tree {
     /// The folder.
-    root: u64,
+    pub(super) root: u64,
     /// From `TREE_TO_READ`.
     only_to_read: bool,
+    /// Of an app, once it asked for them.
+    pub(super) picks: Option<Picks>,
     held: BTreeSet<u64>,
     /// Folders that were removed while they were held, as they were.
     gone: BTreeMap<u64, Inode>,
@@ -147,16 +150,16 @@ impl Tree {
 }
 
 /// A request's payload, read from the front.
-struct Fields<'a>(&'a [u8]);
+pub(super) struct Fields<'a>(pub(super) &'a [u8]);
 
 impl<'a> Fields<'a> {
-    fn take<const N: usize>(&mut self) -> Result<[u8; N], Code> {
+    pub(super) fn take<const N: usize>(&mut self) -> Result<[u8; N], Code> {
         let (first, rest) = self.0.split_first_chunk().ok_or(ERR_MALFORMED)?;
         self.0 = rest;
         Ok(*first)
     }
 
-    fn u64(&mut self) -> Result<u64, Code> {
+    pub(super) fn u64(&mut self) -> Result<u64, Code> {
         self.take().map(u64::from_le_bytes)
     }
 
@@ -172,7 +175,7 @@ impl<'a> Fields<'a> {
         Ok(first)
     }
 
-    fn end(&self) -> Result<(), Code> {
+    pub(super) fn end(&self) -> Result<(), Code> {
         if self.0.is_empty() {
             Ok(())
         } else {
@@ -190,7 +193,7 @@ fn kind_byte(kind: ObjKind, is_socket: bool) -> u8 {
     }
 }
 
-fn put(out: &mut [u8], at: usize, bytes: &[u8]) -> Result<usize, Code> {
+pub(super) fn put(out: &mut [u8], at: usize, bytes: &[u8]) -> Result<usize, Code> {
     let end = at + bytes.len();
     let room = out.get_mut(at..end).ok_or(ERR_INTERNAL)?;
     room.copy_from_slice(bytes);
@@ -198,15 +201,57 @@ fn put(out: &mut [u8], at: usize, bytes: &[u8]) -> Result<usize, Code> {
 }
 
 fn put_meta(out: &mut [u8], node: u64, inode: &Inode, is_socket: bool) -> Result<usize, Code> {
+    let permissions = inode.permissions.unwrap_or(NO_PERMISSIONS);
+    let kind = kind_byte(inode.kind, is_socket);
+    put_numbers(
+        out,
+        node,
+        inode.size,
+        inode.mtime_ns,
+        inode.nlink,
+        permissions,
+        kind,
+    )
+}
+
+/// Where `META` has the kind.
+const META_KIND: usize = 30;
+
+/// `META`.
+pub(super) fn put_numbers(
+    out: &mut [u8],
+    node: u64,
+    size: u64,
+    modified: u64,
+    links: u32,
+    permissions: u16,
+    kind: u8,
+) -> Result<usize, Code> {
     let mut b = [0; META_SIZE];
     b[..8].copy_from_slice(&node.to_le_bytes());
-    b[8..16].copy_from_slice(&inode.size.to_le_bytes());
-    b[16..24].copy_from_slice(&inode.mtime_ns.to_le_bytes());
-    b[24..28].copy_from_slice(&inode.nlink.to_le_bytes());
-    let permissions = inode.permissions.unwrap_or(NO_PERMISSIONS);
+    b[8..16].copy_from_slice(&size.to_le_bytes());
+    b[16..24].copy_from_slice(&modified.to_le_bytes());
+    b[24..28].copy_from_slice(&links.to_le_bytes());
     b[28..30].copy_from_slice(&permissions.to_le_bytes());
-    b[30] = kind_byte(inode.kind, is_socket);
+    b[META_KIND] = kind;
     put(out, 0, &b)
+}
+
+/// One entry of a list. `None`: there is no room for it.
+pub(super) fn put_entry(
+    out: &mut [u8],
+    at: usize,
+    node: u64,
+    kind: u8,
+    name: &[u8],
+) -> Result<Option<usize>, Code> {
+    if at + 10 + name.len() > out.len() {
+        return Ok(None);
+    }
+    let len = u8::try_from(name.len()).map_err(|_| ERR_INTERNAL)?;
+    let at = put(out, at, &node.to_le_bytes())?;
+    let at = put(out, at, &[kind, len])?;
+    put(out, at, name).map(Some)
 }
 
 pub(super) fn kind_of<D: BlockDevice>(
@@ -556,10 +601,12 @@ impl<D: BlockDevice> Service<D> {
         out: &mut [u8],
         now_ns: u64,
     ) -> Result<usize, Code> {
-        let tree = self.trees.list.get_mut(&id).ok_or(ERR_INTERNAL)?;
-        if tree.lost {
-            return Err(ERR_LOST);
+        if self.tree(id)?.picks.is_some()
+            && let Some(answer) = self.picks_request(id, op, payload, out)
+        {
+            return answer;
         }
+        let tree = self.trees.list.get_mut(&id).ok_or(ERR_INTERNAL)?;
         let (fs, vol) = (self.fs.as_mut().ok_or(ERR_INTERNAL)?, self.vol);
         fs.set_time(now_ns);
         let mut fields = Fields(payload);
@@ -571,6 +618,7 @@ impl<D: BlockDevice> Service<D> {
             }
         };
         match op {
+            TREE_PICKS => return self.start_picks(id, payload).map(|()| 0),
             TREE_SYNC => {
                 fields.end()?;
                 self.save()?;
@@ -586,6 +634,22 @@ impl<D: BlockDevice> Service<D> {
                 ];
                 let [all, free] = blocks.map(|n| (n * BLOCK_SIZE as u64).to_le_bytes());
                 return put(out, 0, &all).and_then(|at| put(out, at, &free));
+            }
+            TREE_IN_USE => {
+                let folder = known(fields.u64()?)?;
+                fields.end()?;
+                let others = self.trees.list.iter().filter(|(other, _)| **other != id);
+                let mut used = false;
+                for (_, tree) in others {
+                    // Its folder and every folder above that. One that was removed is in no other.
+                    let mut at = tree.root;
+                    while at != folder && at != ROOT_OBJ {
+                        let Ok(above) = fs.parent(vol, at) else { break };
+                        at = above;
+                    }
+                    used |= at == folder;
+                }
+                return put(out, 0, &[u8::from(used)]);
             }
             TREE_DOOR_FILE => {
                 let (door, file, [rights]) = (fields.u64()?, fields.u64()?, fields.take()?);
@@ -624,13 +688,11 @@ impl<D: BlockDevice> Service<D> {
                 let total = u32::try_from(entries.len()).map_err(|_| ERR_INTERNAL)?;
                 let mut at = put(out, 0, &total.to_le_bytes())?;
                 for e in entries.iter().skip(start) {
-                    if at + 10 + e.name.len() > out.len() {
-                        break;
+                    let kind = kind_byte(e.kind, sockets.contains(&e.obj));
+                    match put_entry(out, at, e.obj, kind, &e.name)? {
+                        Some(end) => at = end,
+                        None => break,
                     }
-                    let len = u8::try_from(e.name.len()).map_err(|_| ERR_INTERNAL)?;
-                    at = put(out, at, &e.obj.to_le_bytes())?;
-                    at = put(out, at, &[kind_byte(e.kind, sockets.contains(&e.obj)), len])?;
-                    at = put(out, at, &e.name)?;
                 }
                 Ok(at)
             }
@@ -676,7 +738,7 @@ impl<D: BlockDevice> Service<D> {
     }
 
     /// Reply with an object's `META`, and let the client use it from now on.
-    fn found(&mut self, id: usize, obj: u64, out: &mut [u8]) -> Result<usize, Code> {
+    pub(super) fn found(&mut self, id: usize, obj: u64, out: &mut [u8]) -> Result<usize, Code> {
         let tree = self.trees.list.get_mut(&id).ok_or(ERR_INTERNAL)?;
         let mut inode = match tree.gone.get(&obj) {
             Some(inode) => *inode,
@@ -688,6 +750,9 @@ impl<D: BlockDevice> Service<D> {
         tree.learn(obj);
         if self.trees.unlinked.contains(&obj) {
             inode.nlink = 0;
+        }
+        if let Some(permissions) = self.picked_permissions(id, obj) {
+            inode.permissions = Some(permissions);
         }
         put_meta(out, obj, &inode, self.trees.sockets.contains(&obj))
     }
@@ -701,26 +766,37 @@ impl<D: BlockDevice> Service<D> {
         out: &mut [u8],
     ) -> Result<usize, Code> {
         let mut folder = from;
-        let mut at = self.found(id, folder, out)?;
+        let mut at = match self.picks_request(id, TREE_STAT, &from.to_le_bytes(), out) {
+            Some(found) => found?,
+            None => self.found(id, from, out)?,
+        };
         for (i, name) in names.split(|byte| *byte == b'/').enumerate() {
-            let fs = self.fs.as_mut().ok_or(ERR_INTERNAL)?;
-            let entry = match fs.lookup(self.vol, folder, name) {
-                Ok(Some(entry)) => entry,
-                Ok(None) => return put(out, at, &[0]),
-                Err(e) if i == 0 => return Err(code(e)),
-                Err(_) => break,
-            };
             // One byte less than there is, for the end.
             let room = out.len().saturating_sub(1);
             let rest = out.get_mut(at..room).unwrap_or_default();
-            let Ok(len) = self.found(id, entry.obj, rest) else {
-                break;
+            let found = match self.find_pick(id, folder, name, rest) {
+                Some(found) => found,
+                None => {
+                    let (fs, vol) = self.fs()?;
+                    match fs.lookup(vol, folder, name) {
+                        Ok(Some(entry)) => self.found(id, entry.obj, rest),
+                        Ok(None) => Err(ERR_NOT_FOUND),
+                        Err(e) => Err(code(e)),
+                    }
+                }
+            };
+            let len = match found {
+                Ok(len) => len,
+                Err(ERR_NOT_FOUND) => return put(out, at, &[0]),
+                Err(e) if i == 0 => return Err(e),
+                Err(_) => break,
             };
             at += len;
-            if entry.kind != ObjKind::Dir {
+            let mut fields = Fields(rest);
+            folder = fields.u64()?;
+            if rest.get(META_KIND) != Some(&KIND_DIR) {
                 break;
             }
-            folder = entry.obj;
         }
         Ok(at)
     }

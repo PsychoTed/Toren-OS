@@ -468,6 +468,18 @@ checksums, so it also tries each file with the checksums put right, and files ma
 accepted picture must be within the limits, touch nothing after its last pixel and not depend on what was in
 the memory before. The job `image-fuzz` of the user workflow first runs the saved inputs (`regressions/`).
 
+**The picture viewer.** In `apps/picture-viewer/fuzz`, run
+`mkdir -p corpus/picture && cargo +nightly fuzz run picture corpus/picture seeds -- -max_total_time=60 -max_len=8192`.
+It gives the app's own decoder PNG and JPEG files as they are, with lower limits so that more are tried in a
+second. A file must give the same answer twice, and a picture must be within the limits.
+
+**File names.** In `apps/files/fuzz`, run
+`mkdir -p corpus/names && cargo +nightly fuzz run -s none names corpus/names seeds -- -max_total_time=60 -max_len=1500 -len_control=0`.
+It runs the whole Files app, without a window, on files with names, sizes and times that somebody else chose,
+and presses keys and clicks at random while the file service fails now and then. Nothing may stop the app, and
+no name in the list may have a character that is not shown. The app has no unsafe code, so the address
+sanitizer is off, which makes it many times faster. The job `fuzz` of the apps workflow runs both.
+
 **Theme snapshots.** In `user/settings-server/fuzz`, run
 `cargo +nightly fuzz run theme seeds -- -max_total_time=60 -max_len=65537`.
 The user workflow mutates a complete theme and a numeric boundary case.
@@ -1092,8 +1104,18 @@ line in the log and the shell's `time` must show 2031, after one question. Then 
 show its two answers but not what comes from another port. A Linux program looks up a name, which leads to an address outside,
 and talks UDP with it.
 
+The cases `driver-vm-pci-iommu-intel` and `-amd` run it with a network card on PCI that Toren lends to Linux (ADR-0067). With `-link` in the name the card
+cannot reset itself, and its port does it. `driver-vm-lend-iommu-intel` kills
+`vm-host` four times while Linux uses the card: all memory must come back, and the next guest gets the card. `driver-vm-refused-*` checks
+that no guest gets it without an IOMMU, with one that does not check interrupts, beside a USB controller that it can reach, or when neither it nor a port can reset it, and
+that `hwinfo` would give the right reason. In `driver-vm-restart-pci-iommu-intel` each new Linux
+gets the card of the one before. `make test-driver-vm-attack` has a guest that tells the card to write and read outside its memory and
+writes all over its configuration (`tools/driver-vm/try-lend`); the same orders must work inside its memory. It needs a guest that is built first, so
+only the workflow `driver-vm` runs it on GitHub. QEMU does not show real resets or how long anything takes.
+
 The case `driver-vm-usb` runs the same script: there the adapter must reach Toren through Linux in the driver VM, on AMD
-virtualization that QEMU emulates. `driver-vm` waits for Linux to start, and `install-virtio` ends by starting it from the installed
+virtualization that QEMU emulates. In `driver-vm-restart` the kernel kills `vm-host` four times (`tests/driver_vm_restart.py`): three times Toren
+must say that there is no network, start Linux again and be online through it, and the fourth time say that it gives up. `driver-vm` waits for Linux to start, and `install-virtio` ends by starting it from the installed
 disk. The other cases have no guest on their medium. `make test-driver-vm-emulated` and `make test-driver-vm` (with KVM) run
 the first two with a guest of your own. `make test-driver-vm-wifi` types `wifi` into the shell (`tests/driver_vm_wifi.py`): a password that is
 too short, a network that is not there, the list of those in reach, one that hides its name, a wrong password and the right one, against an access point imitated in the guest.

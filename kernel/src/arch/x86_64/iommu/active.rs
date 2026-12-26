@@ -14,7 +14,7 @@ use super::tables::{Range, Unit};
 use super::unit::{Error, Fault, Interrupt, Registers, Source};
 use super::{FOUND, Vendor, amd, intel};
 use crate::acpi::MAX_IOAPICS;
-use crate::arch::pci::Detach;
+use crate::arch::pci::{Detach, NotLent};
 use crate::mm::{self, MapFlags, frame};
 use crate::sync::Mutex;
 use super::super::apic;
@@ -163,6 +163,8 @@ struct Active {
     /// Every device from the PCI scan behind a unit that is on.
     devices: Vec<Seat>,
     live: Vec<Live>,
+    /// Devices that are not bridges. Those with the same number can reach each other.
+    groups: Vec<(Address, usize)>,
     /// The I/O APICs, in the order of the MADT, whose interrupts are checked: by which unit, and
     /// the number that they arrive with.
     chips: [Option<(usize, u16)>; MAX_IOAPICS],
@@ -198,7 +200,7 @@ pub fn start(asked_off: bool) {
     }) else {
         return;
     };
-    let mut active = Active { units: Vec::new(), states: Vec::new(), devices: Vec::new(), live: Vec::new(), chips: [None; MAX_IOAPICS] };
+    let mut active = Active { units: Vec::new(), states: Vec::new(), devices: Vec::new(), live: Vec::new(), groups: Vec::new(), chips: [None; MAX_IOAPICS] };
     if why.is_none() {
         crate::arch::pci::guard();
     }
@@ -269,11 +271,14 @@ pub fn start(asked_off: bool) {
 }
 
 /// Say which devices the units do not protect from each other. Bridges are not named.
-fn name_groups(units: &[Unit], places: &[Place]) {
-    let Some(groups) = routes::groups(units, places) else {
+fn name_groups(units: &[Unit], places: &[Place]) -> Vec<(Address, usize)> {
+    let mut known = Vec::new();
+    let groups = routes::groups(units, places).filter(|_| known.try_reserve_exact(places.len()).is_ok());
+    let Some(groups) = groups else {
         crate::println!("IOMMU: no memory to see which devices reach each other");
-        return;
+        return known;
     };
+    known.extend(places.iter().zip(&groups).filter(|(place, _)| place.class >> 16 != 6).map(|(place, group)| (place.address, *group)));
     let members = |group: usize| {
         let all = places.iter().zip(&groups).filter(move |(place, mine)| **mine == group && place.class >> 16 != 6);
         all.map(|(place, _)| place.address)
@@ -281,6 +286,63 @@ fn name_groups(units: &[Unit], places: &[Place]) {
     for group in (0..places.len()).filter(|&group| members(group).nth(1).is_some()) {
         crate::println!("IOMMU: not protected from each other: {}", Names(|| members(group)));
     }
+    known
+}
+
+/// Can two devices reach each other without passing an IOMMU, or are they the same to it? Yes if nobody knows.
+pub fn together(one: Address, other: Address) -> bool {
+    let active = ACTIVE.lock();
+    let group = |address| active.as_ref()?.groups.iter().find(|known| known.0 == address).map(|known| known.1);
+    match (group(one), group(other)) {
+        (Some(one), Some(other)) => one == other,
+        _ => true,
+    }
+}
+
+/// Is a device checked in every way that lending it to a virtual machine takes (ADR-0067)? If not, why.
+pub fn lendable(device: Address) -> Result<(), (NotLent, &'static str)> {
+    let active = ACTIVE.lock();
+    let active = active.as_ref().ok_or((NotLent::NoIommu, "no IOMMU is on"))?;
+    let seat = active.devices.iter().find(|seat| seat.device == device).ok_or((NotLent::PastIommu, "no IOMMU that is on stands before it"))?;
+    if seat.passes {
+        return Err((NotLent::PastIommu, "it goes past the IOMMU"));
+    }
+    if !active.units[seat.unit].as_ref().is_some_and(Running::checks_interrupts) {
+        return Err((NotLent::InterruptsUnchecked, "the IOMMU does not check interrupts"));
+    }
+    Ok(())
+}
+
+/// Give a card a guest's memory, each page at the guest's address, and nothing else. All or nothing.
+/// It reaches the memory after [`attach`].
+#[cfg(feature = "hypervisor")]
+pub fn lend(device: Address, memory: &[crate::arch::pci_dma::GuestMemory]) -> Result<(), ()> {
+    lendable(device).map_err(|_| ())?;
+    let mut active = ACTIVE.lock();
+    let active = active.as_mut().ok_or(())?;
+    if active.live.iter().any(|live| live.device == device && live.firmware) && active.detach(device) != Detach::Confirmed {
+        return Err(());
+    }
+    if active.live.iter().any(|live| live.device == device) {
+        return Err(());
+    }
+    let at = active.devices.iter().position(|seat| seat.device == device).ok_or(())?;
+    let seat = active.devices.swap_remove(at);
+    let live = active.open(&seat, false);
+    active.devices.push(seat);
+    let at = live.ok_or(())?;
+    let Live { unit, domain, .. } = &mut active.live[at];
+    let running = active.units[*unit].as_mut().ok_or(())?;
+    // A range that the firmware keeps for the card may be where the guest has memory: then this fails.
+    let done = memory.iter().all(|(start, object)| {
+        (0..object.pages()).all(|page| domain.map(&mut running.pages, start + page * PAGE, object.frame(page), PAGE).is_ok())
+    });
+    if !done {
+        // Never attached, so no unit has seen it.
+        active.live.swap_remove(at).domain.free(&mut running.pages);
+        return Err(());
+    }
+    Ok(())
 }
 
 /// Addresses in one line, the first few of them.
@@ -507,7 +569,7 @@ impl Active {
             return;
         }
         plain.extend(units.iter().map(|(unit, _)| unit.clone()));
-        name_groups(&plain, places);
+        self.groups = name_groups(&plain, places);
         let usable = ranges.iter().filter(|range| firmware_memory(range)).count();
         crate::skipped::note("IOMMU reserved ranges used", ranges.len() as u64, usable as u64, "in ordinary memory");
         let mut outside = 0;

@@ -5,11 +5,12 @@
 use super::*;
 use crate::files::{Disk, Service as Channel};
 use crate::protocol::{
-    ERR_BUSY, ERR_DENIED, ERR_GRANTS_FULL, ERR_LOST, ERR_MALFORMED, KIND_FILE, MAP_OR_COPY,
-    RIGHT_READ, RIGHT_WRITE, SHARED_BYTES, TREE_ADD_NAME, TREE_CLOSE_DOOR, TREE_CREATE,
-    TREE_CREATE_LINK, TREE_DOOR_FILE, TREE_HOLD, TREE_LIST, TREE_LOOKUP, TREE_MAP, TREE_MODIFIED,
-    TREE_PAGES, TREE_PERMISSIONS, TREE_READ, TREE_READ_SHARED, TREE_REMOVE, TREE_RENAME, TREE_SIZE,
-    TREE_STAT, TREE_SYNC, TREE_WRITE,
+    ERR_BUSY, ERR_DENIED, ERR_GRANTS_FULL, ERR_LOST, ERR_MALFORMED, ERR_REVOKED, GRANT, KIND_FILE,
+    MAP_OR_COPY, PICKED, PICKED_FILE, RIGHT_READ, RIGHT_WRITE, SHARED_BYTES, TREE_ADD_NAME,
+    TREE_CLOSE_DOOR, TREE_CREATE, TREE_CREATE_LINK, TREE_DOOR, TREE_DOOR_FILE, TREE_HOLD,
+    TREE_IN_USE, TREE_LIST, TREE_LOOKUP, TREE_MAP, TREE_MODIFIED, TREE_PAGES, TREE_PERMISSIONS,
+    TREE_PICKS, TREE_READ, TREE_READ_SHARED, TREE_RELEASE, TREE_REMOVE, TREE_RENAME, TREE_SIZE,
+    TREE_SPACE, TREE_STAT, TREE_SYNC, TREE_WALK, TREE_WRITE,
 };
 use crate::service::doors::{MAX_DOOR_FILES, MAX_DOORS};
 use crate::service::kept::Lent;
@@ -170,6 +171,39 @@ fn one_at_a_time_installs() {
     service.open_tree(1, b"/apps/linux", 5, false).unwrap();
     service.close_tree(0);
     service.open_tree(0, b"/apps", 5, false).unwrap();
+}
+
+/// What installs apps does not take away the files of one that runs.
+#[test]
+fn a_folder_that_a_program_has_is_in_use_wherever_it_is_moved() {
+    let shared = service();
+    let mut files = open(&shared, 0);
+    let root = files.root();
+    let folder = |files: &mut Disk<Client>, above, name| {
+        files.create(above, name, Kind::Folder, 0o755).unwrap()
+    };
+    let app = folder(&mut files, root, b"app");
+    let inner = folder(&mut files, app, b"files");
+    let other = folder(&mut files, root, b"other");
+    let is_used = |id, node: u64| request(&shared, id, TREE_IN_USE, &[&node.to_le_bytes()]);
+    let answer = |used| (TREE_IN_USE, Vec::from([u8::from(used)]));
+    // One's own tree does not count.
+    assert_eq!(is_used(0, app), answer(false));
+    shared
+        .borrow_mut()
+        .0
+        .open_tree(1, b"/linux/app/files", 5, true)
+        .unwrap();
+    files.rename(root, b"app", other, b"old").unwrap();
+    for (node, used) in [(app, true), (inner, true), (other, true), (root, true)] {
+        assert_eq!(is_used(0, node), answer(used));
+    }
+    let empty = folder(&mut files, app, b"empty");
+    assert_eq!(is_used(0, empty), answer(false));
+    // It learns nothing of what it does not know.
+    assert_eq!(is_used(1, root), refused(ERR_NOT_FOUND));
+    shared.borrow_mut().0.close_tree(1);
+    assert_eq!(is_used(0, app), answer(false));
 }
 
 /// What was removed stays for those who hold it, whoever removed it, and leaves nothing behind.
@@ -1332,7 +1366,7 @@ const ALL_OPS: core::ops::Range<u32> = TREE_LOOKUP..TREE_CLOSE_DOOR + 10;
 fn sample(op: u32, node: Node, writable: bool) -> Vec<u8> {
     let node = node.to_le_bytes();
     let rest: &[&[u8]] = match op {
-        TREE_LOOKUP | TREE_REMOVE => &[b"secret"],
+        TREE_LOOKUP | TREE_WALK | TREE_REMOVE => &[b"secret"],
         TREE_LIST => &[&[0; 4]],
         TREE_READ | TREE_READ_SHARED => &[&[0; 8], &[4, 0, 0, 0]],
         TREE_WRITE => &[&[0; 8], b"evil"],
@@ -1735,4 +1769,303 @@ fn too_many_doors() {
     files
         .set_door_file(&[doors[0]], *one_more, true, false)
         .unwrap();
+}
+
+const KEY: [u8; 16] = [9; 16];
+
+/// A grant as the powerbox makes it. Returns its badge.
+fn grant(shared: &Shared, path: &[u8], rights: u8) -> u64 {
+    let (service, now) = &mut *shared.borrow_mut();
+    let request = [&[rights][..], &7u64.to_le_bytes(), path].concat();
+    let answer = service.handle_powerbox(0, GRANT, &request, &mut [0; MAX_REPLY], *now);
+    answer.mint.unwrap()
+}
+
+/// `PICKED_FILE`.
+fn bring(shared: &Shared, badge: u64, key: &[u8]) -> Result<u32, Code> {
+    let (service, now) = &mut *shared.borrow_mut();
+    let mut out = [0; MAX_REPLY];
+    let answer = service.handle_powerbox(badge, PICKED_FILE, key, &mut out, *now);
+    let (number, name) = out[..answer.len].split_first_chunk().unwrap();
+    let number = u32::from_le_bytes(*number);
+    match answer.op {
+        PICKED_FILE => {
+            assert_eq!(name, service.grants().file(badge).unwrap().1);
+            Ok(number)
+        }
+        _ => Err(number),
+    }
+}
+
+/// As the server answers a request, also through a door.
+fn asked(shared: &Shared, door: Option<u64>, op: u32, payload: &[u8]) -> (u32, Vec<u8>) {
+    let checked = shared.borrow().0.check(0, door, op, payload);
+    match checked {
+        Ok(()) => request(shared, 0, op, &[payload]),
+        Err(code) => refused(code),
+    }
+}
+
+/// An app's client, whose requests are checked as the server does it.
+struct Checked(Shared);
+
+impl Channel for Checked {
+    fn call(
+        &mut self,
+        op: u32,
+        message: &mut [u8; 4080],
+        len: usize,
+    ) -> Result<(u32, usize), HostError> {
+        let (op, reply) = asked(&self.0, None, op, &message[..len]);
+        message[..reply.len()].copy_from_slice(&reply);
+        Ok((op, reply.len()))
+    }
+}
+
+fn an_app() -> (Shared, Disk<Checked>) {
+    let shared = service();
+    for path in [&b"/film"[..], b"/notes", b"/secret"] {
+        shared.borrow_mut().0.write(path, 0, b"text").unwrap();
+    }
+    drop(open(&shared, 0));
+    let root = shared.borrow().0.trees.list[&0].root;
+    let app = Disk::new(Checked(shared.clone()), root);
+    assert_eq!(asked(&shared, None, TREE_PICKS, &KEY), (TREE_PICKS, vec![]));
+    (shared, app)
+}
+
+fn find(files: &mut impl Files, path: &[&[u8]]) -> Result<Node, HostError> {
+    let root = files.root();
+    let mut found = files.metadata(root).map(|metadata| (root, metadata));
+    for (i, name) in path.iter().enumerate() {
+        let (folder, before) = found?;
+        found = files.lookup(folder, name);
+        // The rest of the way in one request leads to the same place, from each folder.
+        if let Ok(walk) = files.walk(folder, None, &path[i..=i]) {
+            assert_eq!(walk.folder, before);
+            assert_eq!(walk.missing, found == Err(HostError::NotFound));
+            assert_eq!(walk.found.first(), found.as_ref().ok());
+        }
+    }
+    if let (Ok(last), true) = (&found, path.len() > 1) {
+        let walk = files.walk(root, None, path).unwrap();
+        assert_eq!((walk.found.last(), walk.missing), (Some(last), false));
+    }
+    found.map(|(node, _)| node)
+}
+
+fn contents(files: &mut impl Files, file: Node) -> Result<Vec<u8>, HostError> {
+    let mut text = [0; 20];
+    let len = files.read_file(file, 0, &mut text)?;
+    Ok(text[..len].to_vec())
+}
+
+#[test]
+fn a_program_gets_only_what_was_picked() {
+    let (shared, mut app) = an_app();
+    let film = grant(&shared, b"/film", RIGHT_READ);
+    let notes = grant(&shared, b"/notes", RIGHT_READ | RIGHT_WRITE);
+    assert_eq!(bring(&shared, film, &KEY), Ok(1));
+    assert_eq!(bring(&shared, notes, &KEY), Ok(2));
+    assert_eq!(bring(&shared, notes, &KEY), Ok(2));
+    let film = find(&mut app, &[PICKED, b"1", b"film"]).unwrap();
+    let notes = find(&mut app, &[PICKED, b"2", b"notes"]).unwrap();
+    let picked = find(&mut app, &[PICKED]).unwrap();
+    let names = |app: &mut Disk<Checked>, folder| {
+        let entries = app.list(folder).unwrap().into_iter();
+        entries.map(|e| (e.name, e.kind)).collect::<Vec<_>>()
+    };
+    let folder = |name: &[u8]| (name.to_vec(), Kind::Folder);
+    assert_eq!(names(&mut app, picked), [folder(b"1"), folder(b"2")]);
+    let two = find(&mut app, &[PICKED, b"2"]).unwrap();
+    assert_eq!(names(&mut app, two), [(b"notes".to_vec(), Kind::File)]);
+    for path in [
+        [PICKED, b"3", b"film"],
+        [PICKED, b"0", b"film"],
+        [PICKED, b"01", b"film"],
+        [PICKED, b"1", b"notes"],
+        [PICKED, b"1", b"secret"],
+        [PICKED, b"1", b".."],
+    ] {
+        assert_eq!(find(&mut app, &path), Err(HostError::NotFound));
+    }
+
+    let seen = |app: &mut Disk<Checked>, node| app.metadata(node).unwrap().permissions;
+    assert_eq!([film, notes].map(|n| seen(&mut app, n)), [0o444, 0o644]);
+    assert_eq!(contents(&mut app, film), Ok(b"text".to_vec()));
+    app.hold(notes);
+    app.write_file(notes, 0, b"new ").unwrap();
+    app.set_size(notes, 2).unwrap();
+    assert_eq!(app.write_file(film, 0, b"new"), Err(HostError::Denied));
+    assert_eq!(app.set_size(film, 0), Err(HostError::Denied));
+    assert_eq!(asked(&shared, None, TREE_SYNC, &[]).0, TREE_SYNC);
+    let mut service = after_crash(&shared);
+    assert_eq!(read(&mut service, b"/notes"), Ok(b"ne".to_vec()));
+    assert_eq!(read(&mut service, b"/film"), Ok(b"text".to_vec()));
+}
+
+/// Every op, on the folders and the file, and with a folder of the app's own on the other side.
+#[test]
+fn a_picked_file_gets_no_other_name() {
+    let (shared, mut app) = an_app();
+    let badge = grant(&shared, b"/notes", RIGHT_READ | RIGHT_WRITE);
+    bring(&shared, badge, &KEY).unwrap();
+    let root = app.root();
+    let own = app.create(root, b"own", Kind::File, 0o644).unwrap();
+    let picked = find(&mut app, &[PICKED]).unwrap();
+    let folder = find(&mut app, &[PICKED, b"1"]).unwrap();
+    let file = find(&mut app, &[PICKED, b"1", b"notes"]).unwrap();
+    let on_folder = [
+        TREE_STAT,
+        TREE_LOOKUP,
+        TREE_WALK,
+        TREE_LIST,
+        TREE_HOLD,
+        TREE_RELEASE,
+    ];
+    let on_file = [
+        TREE_STAT,
+        TREE_READ,
+        TREE_READ_SHARED,
+        TREE_PAGES,
+        TREE_WRITE,
+        TREE_SIZE,
+        TREE_MODIFIED,
+        TREE_HOLD,
+        TREE_RELEASE,
+        TREE_MAP,
+        TREE_DOOR_FILE,
+    ];
+    let about_none = [
+        TREE_SYNC,
+        TREE_SPACE,
+        TREE_DOOR,
+        TREE_CLOSE_DOOR,
+        TREE_PICKS,
+    ];
+    for op in ALL_OPS.filter(|op| !about_none.contains(op)) {
+        for (node, allowed) in [
+            (picked, &on_folder[..]),
+            (folder, &on_folder),
+            (file, &on_file),
+        ] {
+            let payload = sample(op, node, true);
+            let checked = shared.borrow().0.check(0, None, op, &payload);
+            assert_eq!(checked.is_ok(), allowed.contains(&op), "{op} {node}");
+        }
+    }
+    let denied = Err(HostError::Denied);
+    assert_eq!(app.add_name(file, root, b"mine"), denied);
+    assert_eq!(app.rename(folder, b"notes", root, b"mine"), denied);
+    for to in [picked, folder] {
+        assert_eq!(app.rename(root, b"own", to, b"notes"), denied);
+        assert_eq!(app.add_name(own, to, b"new"), denied);
+        assert_eq!(app.create(to, b"new", Kind::File, 0).map(drop), denied);
+        assert_eq!(app.remove(to, b"notes"), denied);
+    }
+    // The app's own files are as before.
+    app.rename(root, b"own", root, b"other").unwrap();
+    app.remove(root, b"other").unwrap();
+}
+
+#[test]
+fn a_picked_file_goes_with_its_grant() {
+    let (shared, mut app) = an_app();
+    let read_only = grant(&shared, b"/film", RIGHT_READ);
+    bring(&shared, read_only, &KEY).unwrap();
+    let path = [PICKED, b"1", b"film"];
+    let file = find(&mut app, &path).unwrap();
+    app.hold(file);
+    assert_eq!(app.write_file(file, 0, b"new"), Err(HostError::Denied));
+    // Picked once more, as the place to save to.
+    let to_write = grant(&shared, b"/film", RIGHT_READ | RIGHT_WRITE);
+    assert_eq!(bring(&shared, to_write, &KEY), Ok(1));
+    app.write_file(file, 0, b"new ").unwrap();
+    let revoke = |badge: u64| shared.borrow_mut().0.grants().revoke(badge);
+    // And again, now only to be read. That holds for a program that has it open, too.
+    let again = grant(&shared, b"/film", RIGHT_READ);
+    bring(&shared, again, &KEY).unwrap();
+    assert_eq!(app.write_file(file, 0, b"text"), Err(HostError::Denied));
+    assert!(revoke(again));
+    app.write_file(file, 0, b"new ").unwrap();
+    assert!(revoke(to_write));
+    assert_eq!(app.write_file(file, 0, b"text"), Err(HostError::Denied));
+    assert_eq!(contents(&mut app, file), Ok(b"new ".to_vec()));
+    // The app has ended, as far as the desktop knows. It has the file open.
+    assert!(revoke(read_only));
+    for op in [
+        TREE_STAT,
+        TREE_HOLD,
+        TREE_READ,
+        TREE_MAP,
+        TREE_READ_SHARED,
+        TREE_PAGES,
+    ] {
+        let payload = sample(op, file, false);
+        assert_eq!(asked(&shared, None, op, &payload), refused(ERR_REVOKED));
+    }
+    assert_eq!(find(&mut app, &path), Err(HostError::NotFound));
+    let picked = find(&mut app, &[PICKED]).unwrap();
+    assert!(app.list(picked).unwrap().is_empty());
+    app.release(file);
+    assert_eq!(
+        asked(&shared, None, TREE_STAT, &file.to_le_bytes()),
+        refused(ERR_REVOKED)
+    );
+    assert_eq!(bring(&shared, read_only, &KEY), Err(ERR_REVOKED));
+}
+
+/// A process that locked itself in has a door, and what that leads to it cannot give to anybody.
+#[test]
+fn a_locked_process_does_not_pass_a_pick_on() {
+    let (shared, mut app) = an_app();
+    let badge = grant(&shared, b"/film", RIGHT_READ);
+    bring(&shared, badge, &KEY).unwrap();
+    let file = find(&mut app, &[PICKED, b"1", b"film"]).unwrap();
+    app.hold(file);
+    let [door, other] = [(); 2].map(|()| shared.borrow_mut().0.open_door(0).unwrap());
+    let both = app.set_door_file(&[door], file, true, true);
+    assert_eq!(both, Err(HostError::Denied));
+    app.set_door_file(&[door], file, true, false).unwrap();
+    let check = |door: u64, op: u32, payload: &[u8]| {
+        let service = &shared.borrow().0;
+        service.check(0, Some(door), op, payload)
+    };
+    let read = sample(TREE_READ, file, false);
+    assert_eq!(check(door, TREE_READ, &read), Ok(()));
+    assert_eq!(check(other, TREE_READ, &read), Err(ERR_DENIED));
+    let folder = find(&mut app, &[PICKED, b"1"]).unwrap();
+    for op in ALL_OPS {
+        if ![TREE_STAT, TREE_READ, TREE_READ_SHARED, TREE_PAGES, TREE_MAP].contains(&op) {
+            let payload = sample(op, file, true);
+            assert_eq!(check(door, op, &payload), Err(ERR_DENIED), "{op}");
+        }
+        assert!(check(door, op, &sample(op, folder, false)).is_err(), "{op}");
+    }
+    // Nor can it say where the next picks go.
+    assert_eq!(check(door, TREE_PICKS, &KEY), Err(ERR_DENIED));
+    assert!(shared.borrow_mut().0.grants().revoke(badge));
+    assert_eq!(check(door, TREE_READ, &read), Err(ERR_REVOKED));
+}
+
+#[test]
+fn picks_go_to_the_app_that_has_the_key() {
+    let (shared, mut app) = an_app();
+    let mut other = open(&shared, 1);
+    let start = |id: usize, key: &[u8]| request(&shared, id, TREE_PICKS, &[key]);
+    assert_eq!(start(0, &[8; 16]), refused(ERR_EXISTS));
+    assert_eq!(start(1, &KEY), refused(ERR_EXISTS));
+    assert_eq!(start(1, &KEY[1..]), refused(ERR_MALFORMED));
+    assert_eq!(find(&mut other, &[PICKED]), Err(HostError::NotFound));
+    let badge = grant(&shared, b"/film", RIGHT_READ);
+    for key in [&[8; 16][..], &KEY[1..], &[]] {
+        assert_eq!(bring(&shared, badge, key), Err(ERR_NOT_FOUND));
+    }
+    bring(&shared, badge, &KEY).unwrap();
+    let file = find(&mut app, &[PICKED, b"1", b"film"]).unwrap();
+    assert_eq!(other.metadata(file), Err(HostError::NotFound));
+    let folder = grant(&shared, b"/linux", RIGHT_READ);
+    assert_eq!(bring(&shared, folder, &KEY), Err(ERR_IS_A_DIRECTORY));
+    shared.borrow_mut().0.close_tree(0);
+    assert_eq!(bring(&shared, badge, &KEY), Err(ERR_NOT_FOUND));
 }

@@ -14,4 +14,6 @@ pub const INCOMPLETE: u32 = 7 << 24;
 pub const NO_SPACE: u32 = 8 << 24;
 /// Nothing was found, or the app was there already.
 pub const NOTHING_TO_DO: u32 = 9 << 24;
+/// The user stopped it.
+pub const STOPPED: u32 = 10 << 24;
 pub const DETAIL: u32 = (1 << 24) - 1;

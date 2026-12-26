@@ -1,9 +1,9 @@
 # The trusted file dialog (apps/powerbox, ADR-0037). English is the source
 # (ADR-0033 section 6). File and folder names are data, never translated.
 
-open-title = Open file
-save-title = Save file
-folder-title = Choose folder
+open-title = Open file: { $app }
+save-title = Save file: { $app }
+folder-title = Choose folder: { $app }
 open-hint = Choose a file to open.
 open-write-hint = Choose a file to open. The app will be able to change it.
 save-hint = Choose a folder and type a name to save under.
@@ -30,6 +30,8 @@ more-below = { $count } more below
 # The check box under a pick (ADR-0037 section 4): off by default.
 keep-file = Let { $app } open this file again later
 keep-folder = Always allow { $app } in { $folder }
+# The check box when an installed Linux app opens a file, off by default.
+read-only = Read only: the app cannot change it
 
 # An app's Permissions page (ADR-0037 section 5).
 page-title = Permissions: { $app }

@@ -412,6 +412,8 @@ impl Process {
         child.parent = None;
         child.started = host.now(Clock::Monotonic);
         child.introduce(host);
+        // What the program's other threads wait with.
+        child.files.end_other_waits(host, pid);
         let Fork {
             stack,
             child_tid,

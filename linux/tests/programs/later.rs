@@ -30,7 +30,9 @@ const PAGES: usize = 400;
 const READ: usize = 1;
 const READ_WRITE: usize = 3;
 const READ_EXECUTE: usize = 5;
+const EXECUTE: usize = 4;
 const PRIVATE: usize = 2;
+const ANONYMOUS: usize = 32;
 const NAME: &str = "long";
 
 /// A word at the start of each page of the file, and one near its end.
@@ -107,6 +109,31 @@ fn touches() {
     fs::remove_file(NAME).unwrap();
     make(NAME, 1);
     println!("from an offset: {}", (0..PAGES / 2).all(|page| word(part + page * PAGE) == first(PAGES / 2 + page)));
+}
+
+/// Access that a page does not allow, or not yet, before anybody touched it: it must not be taken for a page that another
+/// thread is just loading.
+fn not_allowed() {
+    const RETURN: u8 = 0xc3;
+    let new = |access| call(MMAP, [0, 2 * PAGE, access, PRIVATE | ANONYMOUS, usize::MAX, 0]) as usize;
+    let at = new(READ);
+    println!("a new page to read: {}", child(|| {
+        set(at, 1);
+        0
+    }));
+    // Code first, and nobody has seen the second page when it is written to.
+    let at = new(READ | EXECUTE);
+    show!("code to be written", MPROTECT, at, 2 * PAGE, READ_WRITE | EXECUTE);
+    println!("written: {}", child(|| {
+        for page in [at, at + PAGE] {
+            // SAFETY: mapped, to write and to execute, and then holds a function that only returns.
+            unsafe {
+                (page as *mut u8).write_volatile(RETURN);
+                std::mem::transmute::<usize, extern "C" fn()>(page)();
+            }
+        }
+        7
+    }));
 }
 
 /// System calls with memory that nobody touched yet.
@@ -295,6 +322,7 @@ fn main() {
     }
     touches();
     calls();
+    not_allowed();
     threads();
     signals_and_children();
     shorter();

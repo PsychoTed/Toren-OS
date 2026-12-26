@@ -8,8 +8,12 @@
 //! |---|---|
 //! | `linux/<id>/<version>/` | An app: `metadata`, what it says about itself, and `files`, which it sees as `/app` |
 //! | `runtimes/<id>/<branch>/<version>/` | What several apps share: `files`, which they see as `/usr` |
-//! | `.new/` | What is being installed or removed. Emptied first by every command that changes something |
+//! | `.new/` | What is being installed. Emptied first by every command that changes something |
+//! | `.old/` | What was removed or replaced. The files go when no program that runs has them any more |
 //! | `.list-*`, `.verified-*` | The last lists of apps, by their checksums |
+//! | `.catalogue-*` | What people read about the apps ([`toren_flatpak::Condenser`]) |
+//! | `.icons-*` | The apps' pictures ([`toren_shelf::icons`]) |
+//! | `.shelf` | All of it together, as the window of the app library reads it ([`toren_shelf`]) |
 //! | `.index` | When the newest index was signed. An older one is refused from then on |
 //!
 //! A version is the first 16 digits of the commit. An app is moved to its place when all of it is there and on the disk, and
@@ -22,23 +26,26 @@
 extern crate alloc;
 
 mod fetch;
+mod icons;
 mod place;
+mod shelf;
 #[cfg(test)]
 mod tests;
 
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use toren_flatpak::{Checksum, Index, Keys, Manifest, Summary, path, unpack};
+use toren_flatpak::{Checksum, Index, Keys, Manifest, PROCESSOR, Summary, is_name, path, unpack};
 
-/// The processor that the apps are for.
-const PROCESSOR: &str = "x86_64";
 /// What the name of the list with the verified apps begins with.
 const VERIFIED: &str = "verified-";
 const APPS: &str = "linux";
 const RUNTIMES: &str = "runtimes";
 const NEW: &str = ".new";
+const OLD: &str = ".old";
 const INDEX: &str = ".index";
+/// What the name of the kept list with all apps begins with.
+const LIST: &str = ".list-";
 /// The index and its signature have a few KiB, the lists a few MiB.
 const INDEX_MAX: usize = 1 << 20;
 const LIST_MAX: usize = 32 << 20;
@@ -58,6 +65,8 @@ pub enum Error {
     NotInstalled,
     /// The app downloads the rest of itself from its maker.
     Incomplete,
+    /// The caller's [`Server`] says that the user wants no more of it.
+    Stopped,
     /// Bytes that are missing on the disk.
     NoSpace(u64),
 }
@@ -109,6 +118,8 @@ pub trait Disk {
     fn rename(&mut self, from: Node, name: &str, to: Node, new: &str) -> Result<()>;
     /// A file, a link or an empty folder.
     fn remove(&mut self, folder: Node, name: &str) -> Result<()>;
+    /// Whether a program that runs has files in the folder.
+    fn is_used(&mut self, folder: Node) -> Result<bool>;
     /// Returns when everything until now is on the disk.
     fn save(&mut self) -> Result<()>;
     fn free(&mut self) -> Result<u64>;
@@ -117,7 +128,7 @@ pub trait Disk {
 /// What the user can be shown while it goes on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Progress<'a> {
-    /// Before anything of the app is fetched: whether Flathub knows who publishes it ([`Found::is_verified`]).
+    /// Before anything of the app is fetched: whether Flathub knows who publishes it ([`toren_shelf::About::is_verified`]).
     Publisher { id: &'a str, is_verified: bool },
     /// Fetching begins, of an app or of its runtime.
     Begins { name: &'a str, bytes: u64 },
@@ -127,17 +138,6 @@ pub enum Progress<'a> {
     EndOfLife { name: &'a str, why: &'a str },
 }
 
-/// One line of a list of apps.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Found {
-    pub id: String,
-    /// Flathub knows who publishes it. Not a promise that it is safe.
-    pub is_verified: bool,
-    /// Bytes on the disk, without the runtime.
-    pub installed: u64,
-    pub is_end_of_life: bool,
-}
-
 /// An app that is there.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Installed {
@@ -145,6 +145,8 @@ pub struct Installed {
     pub version: String,
     /// `org.gnome.Platform/x86_64/51`
     pub runtime: String,
+    /// Which one of that is there.
+    pub runtime_version: String,
 }
 
 pub struct Packages<'a, S, D> {
@@ -158,33 +160,6 @@ pub struct Packages<'a, S, D> {
 }
 
 impl<S: Server, D: Disk> Packages<'_, S, D> {
-    /// The apps whose id contains `text`, in capitals or not.
-    pub fn find(&mut self, text: &str) -> Result<Vec<Found>> {
-        let index = self.index()?;
-        let (all, verified) = (self.list(&index, "")?, self.list(&index, VERIFIED)?);
-        let text = text.to_ascii_lowercase();
-        let mut found = Vec::new();
-        let mut ids: Vec<&str> = Vec::new();
-        for app in Summary::parse(&verified.0, &verified.1)?.apps()? {
-            ids.extend(app_id(app?.name));
-        }
-        ids.sort_unstable();
-        for app in Summary::parse(&all.0, &all.1)?.apps()? {
-            let app = app?;
-            if let Some(id) = app_id(app.name)
-                && id.to_ascii_lowercase().contains(&text)
-            {
-                found.push(Found {
-                    id: id.into(),
-                    is_verified: ids.binary_search(&id).is_ok(),
-                    installed: app.installed,
-                    is_end_of_life: app.end_of_life.is_some(),
-                });
-            }
-        }
-        Ok(found)
-    }
-
     /// Installs the newest version of an app and of its runtime, and removes the older ones. `false`: they were there.
     pub fn install(&mut self, id: &str, show: &mut dyn FnMut(Progress<'_>)) -> Result<bool> {
         if !is_name(id) {
@@ -235,6 +210,15 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
         Ok(!missing.is_empty())
     }
 
+    /// The installed apps for which the server has something newer. [`Self::install`] fetches it.
+    pub fn outdated(&mut self) -> Result<Vec<String>> {
+        let index = self.index()?;
+        let list = self.list(&index, "")?;
+        let mut apps = self.installed()?;
+        apps.retain(|app| newer(&list, app).is_ok_and(|bytes| bytes.is_some()));
+        Ok(apps.into_iter().map(|app| app.id).collect())
+    }
+
     /// Removes an app, and its runtime if no other app needs it. The user's data is elsewhere, and stays.
     pub fn remove(&mut self, id: &str) -> Result<()> {
         if !is_name(id) {
@@ -266,8 +250,12 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
                     id,
                     version,
                     runtime,
+                    runtime_version: String::new(),
                 });
             }
+        }
+        for app in &mut found {
+            app.runtime_version = self.version_of(&app.runtime)?;
         }
         Ok(found)
     }
@@ -278,6 +266,18 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
         let text = self.disk.read(file, INDEX_MAX)?;
         let text = String::from_utf8(text).map_err(|_| GONE)?;
         Ok(Manifest::new(&text).runtime().unwrap_or_default().into())
+    }
+
+    /// The version of a runtime that is there, or nothing.
+    fn version_of(&mut self, name: &str) -> Result<String> {
+        let Some((id, branch)) = runtime(name) else {
+            return Ok(String::new());
+        };
+        let Some(folder) = self.find_folder(&[RUNTIMES, id], branch)? else {
+            return Ok(String::new());
+        };
+        let version = self.disk.list(folder)?.into_iter().next();
+        Ok(version.map(|(name, _)| name).unwrap_or_default())
     }
 
     /// The signed index, not older than any before.
@@ -323,11 +323,7 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
         let checksum = checksum.ok_or(Error::Repository(toren_flatpak::Error::Malformed(
             "no list for this processor",
         )))?;
-        let front = if which.is_empty() {
-            ".list-"
-        } else {
-            ".verified-"
-        };
+        let front = if which.is_empty() { LIST } else { ".verified-" };
         let kept = format!("{front}{checksum}");
         let root = self.disk.root();
         if let Some(file) = self.disk.lookup(root, &kept)? {
@@ -342,14 +338,24 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
         let packed = self.whole(&path::list(&checksum), LIST_MAX)?;
         let list = unpack(&packed)?;
         Summary::parse(&checksum, &list)?;
+        self.replace(front, &kept, &packed)?;
+        Ok((checksum, list))
+    }
+
+    /// The list with all apps as it was fetched last. It asks nobody.
+    pub(crate) fn kept_list(&mut self) -> Result<Option<(Checksum, Vec<u8>)>> {
+        let root = self.disk.root();
         for (name, _) in self.disk.list(root)? {
-            if name.starts_with(front) {
-                self.disk.remove(root, &name)?;
+            let checksum = name.strip_prefix(LIST).and_then(Checksum::from_text);
+            if let Some(checksum) = checksum
+                && let Some(file) = self.disk.lookup(root, &name)?
+                && let Ok(list) = unpack(&self.disk.read(file, LIST_MAX)?)
+                && Checksum::of(&list) == checksum
+            {
+                return Ok(Some((checksum, list)));
             }
         }
-        let file = self.disk.create(root, &kept, Kind::File(false))?;
-        self.disk.write(file, 0, &packed)?;
-        Ok((checksum, list))
+        Ok(None)
     }
 
     /// A whole file from the server.
@@ -363,6 +369,24 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
     }
 }
 
+/// How much there is to fetch if the list has a newer version of the app or of its runtime. One that is no longer in the list
+/// stays as it is.
+pub(crate) fn newer(list: &(Checksum, Vec<u8>), app: &Installed) -> Result<Option<u64>> {
+    let list = Summary::parse(&list.0, &list.1)?;
+    let mut bytes = None;
+    for (name, own) in [
+        (format!("app/{}/{PROCESSOR}/stable", app.id), &app.version),
+        (format!("runtime/{}", app.runtime), &app.runtime_version),
+    ] {
+        if let Some(found) = list.find(&name)?
+            && version(&found.commit) != *own
+        {
+            bytes = Some(found.download.saturating_add(bytes.unwrap_or(0)));
+        }
+    }
+    Ok(bytes)
+}
+
 const BAD: Error = Error::Repository(toren_flatpak::Error::Malformed("runtime"));
 /// Something that was there a moment ago.
 const GONE: Error = Error::Disk(0);
@@ -374,23 +398,10 @@ fn version(commit: &Checksum) -> String {
     text
 }
 
-/// The id in `app/<id>/x86_64/stable`.
-fn app_id(name: &str) -> Option<&str> {
-    let id = name.strip_prefix("app/")?.strip_suffix("/stable")?;
-    let id = id.strip_suffix(PROCESSOR)?.strip_suffix('/')?;
-    is_name(id).then_some(id)
-}
-
 /// The id and the branch in `org.gnome.Platform/x86_64/51`.
 fn runtime(text: &str) -> Option<(&str, &str)> {
     let mut parts = text.split('/');
     let (id, processor, branch) = (parts.next()?, parts.next()?, parts.next()?);
     let good = parts.next().is_none() && processor == PROCESSOR && is_name(id) && is_name(branch);
     good.then_some((id, branch))
-}
-
-/// Whether it can be the name of a folder: ids and branches have only these characters.
-fn is_name(text: &str) -> bool {
-    let allowed = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_');
-    !text.is_empty() && text.len() < 200 && !text.starts_with('.') && text.bytes().all(allowed)
 }

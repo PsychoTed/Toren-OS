@@ -179,6 +179,11 @@ sees only that tree; `/dev/null`, `/dev/zero`, `/dev/random`, `/dev/urandom`, `/
 `/proc/self` with `/proc/self/exe` are answered by the library, and so are open files by number (`/dev/stdin`,
 `/dev/fd/3`, `/proc/self/fd/3`).
 
+`/run` and `/dev/shm` are only memory, as on Linux, and belong to the service that the programs of one `linux` command share
+([ADR-0054](adr/0054-files-in-memory-belong-to-the-programs-service.md)). So `shm_open` and `sem_open` work. Two commands do not
+see each other's, and all of it is gone when the command ends. A folder `/linux/run` or `/linux/dev` on the disk does not show.
+A rename or a hard link between them and the disk gets `EXDEV`.
+
 TFS stores what a host over it needs: inodes, several names per file, atomic rename, changed times that
 can be set (`cp -p`, `tar` and `make` do that), symbolic links and permission bits. Owners are not
 needed: everything belongs to the program's one user, and giving a file away is refused.
@@ -199,6 +204,9 @@ as the runtime follows it and the file service never does.
 | `/usr` | `/apps/runtimes/<id>/<branch>/<version>/files` | only to read |
 | `/home` | `/user/apps/linux/<id>/data` | what the app keeps for the user; `apps remove` leaves it |
 | `/` with the rest | `/user/apps/linux/<id>/cache` | what the app or Toren can make again: `/tmp`, `/var/cache`, `/etc` |
+
+A file that the user picks for the app in Toren's file dialog appears as `/picked/<number>/<name>`, a folder that is not on the
+disk ([user/README.md](../user/README.md)). The app can only read it, unless the user picked it as the place to save to.
 
 There is one capability for each. The file service refuses every change through the first two (`TREE_TO_READ`), so an app
 cannot change itself, its runtime or another app, whatever happens in its process. The runtime puts the folders together
@@ -299,9 +307,11 @@ None was tried on a real computer yet. They warn that there is no session bus (D
 * Caps Lock pressed in another window is not noticed.
 * A program repeats a key that is held itself, as on other Wayland desktops, always after 500 ms and 11 times a second.
 * The pointer keeps Toren's shape: the picture that a program sets for it is not shown.
+* The mouse is never held in one place or inside a window. A program may ask for it, as games do, but never hears that it is held. It does hear how
+  far the mouse moved, as long as it is over the window.
 
 It has what a program needs for ordinary windows with pictures in shared memory: `wl_compositor`, `wl_shm`, `wl_output`, `wl_seat` (mouse and keyboard), `wl_subcompositor` (parts of a window with pictures of their own), `wl_data_device_manager` (the clipboard),
-`xdg_wm_base`, `zxdg_decoration_manager_v1` and, for GTK, the older `org_kde_kwin_server_decoration_manager`. The frame around a window is always Toren's
+`xdg_wm_base`, `zwp_relative_pointer_manager_v1`, `zwp_pointer_constraints_v1`, `zxdg_decoration_manager_v1` and, for GTK, the older `org_kde_kwin_server_decoration_manager`. The frame around a window is always Toren's
 ([ADR-0024](adr/0024-window-decorations.md)). Missing, roughly in the order in which programs need it:
 
 * dragging between programs, and what is only selected and pasted with the middle button (`zwp_primary_selection_device_manager_v1`),
@@ -432,8 +442,9 @@ Known differences from Linux:
 * While a child of `vfork` or `posix_spawn` borrows the memory, system calls of the other threads wait. That
   is until the child's `execve` or end.
 * A signal for the program goes to any thread that does not block it, not first to the first thread.
-* A call that waits on a descriptor uses what the number stands for when the wait is over. A program that closes
-  it in another thread at that moment gets `EBADF`.
+* `poll` and `select` read their list anew when the wait goes on. If another thread closed one of the descriptors meanwhile,
+  the answer says so. On Linux they wait for the old file, and `select(2)` tells programs not to count on either. All other
+  calls keep the file that they wait with, as on Linux.
 * A program tells the service that a thread has ended together with its next question. A signal for that thread from another
   program (`tgkill`) just before that is lost without an error.
 

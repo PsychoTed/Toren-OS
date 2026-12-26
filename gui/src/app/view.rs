@@ -5,6 +5,7 @@
 
 use super::canvas::Canvas;
 use super::list::List;
+use super::menu::Menus;
 use super::text::Text;
 use super::theme::Role;
 use alloc::boxed::Box;
@@ -77,6 +78,10 @@ pub enum SemanticRole {
     List,
     /// One row of a list.
     ListItem,
+    /// An open popup [`menu`](super::menu()); its items follow it.
+    Menu,
+    /// One command of a menu.
+    MenuItem,
 }
 
 #[derive(Debug)]
@@ -123,6 +128,7 @@ pub struct Element<'a, M> {
     pub(crate) size: TextSize,
     pub(crate) color: Role,
     pub(crate) truncate: bool,
+    pub(crate) menus: Menus<M>,
 }
 
 impl<'a, M> Element<'a, M> {
@@ -136,6 +142,7 @@ impl<'a, M> Element<'a, M> {
             size: TextSize::default(),
             color: Role::Text,
             truncate: false,
+            menus: Menus::default(),
         }
     }
 

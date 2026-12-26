@@ -10,7 +10,7 @@ use crate::ipc::{self, Deadline, Pending, Received};
 use crate::process::{Process, SpawnError};
 use crate::programs::session_worker::Worker;
 use crate::programs::spawn::ChildRecordRef;
-use crate::programs::{installed_apps, log_worker, theme_import};
+use crate::programs::{app_library, installed_apps, log_worker, theme_import};
 use crate::mm::tryarc::TryArc;
 use crate::sysinfo::SystemInfoCap;
 use crate::{arch, display, sched, syscall};
@@ -44,7 +44,10 @@ pub(super) const GRANT_USAGE: u32 = 1 << 7;
 /// `log-read` (ADR-0046 section 6): the app may read the events, the system log and the hardware log. The
 /// desktop's build gives it to the Event Viewer only.
 pub(super) const GRANT_LOG_READ: u32 = 1 << 8;
-const GRANTS: u32 = GRANT_SETTINGS_READ
+/// `packages` (ADR-0065): the app may ask the package service, which installs and removes programs. The desktop's
+/// build gives it to the app library only.
+pub(super) const GRANT_PACKAGES: u32 = 1 << 9;
+pub(super) const GRANTS: u32 = GRANT_SETTINGS_READ
     | GRANT_KEYMAP
     | GRANT_FILES
     | GRANT_FILES_RW
@@ -52,7 +55,8 @@ const GRANTS: u32 = GRANT_SETTINGS_READ
     | GRANT_LOGS
     | GRANT_NETWORK
     | GRANT_USAGE
-    | GRANT_LOG_READ;
+    | GRANT_LOG_READ
+    | GRANT_PACKAGES;
 /// The longest module name a request may carry (a startup block name).
 const NAME_MAX: usize = 24;
 /// Apps from the launcher that may run at once (ADR-0033 section 8). Each
@@ -189,13 +193,15 @@ pub(super) fn start(module: &'static Module) -> Result<Arc<Process>, StartError>
         let mut budget = RestartBudget::default();
         let (mut current, mut receiver, mut started) = (original, receiver, started);
         let (mut importer, mut windows, mut installed) = (importer, windows, installed);
+        // Started when an app first asks for it, since few need it.
+        let mut library = None;
         loop {
-            serve(&table, receiver, &mut admission, importer.as_ref(), windows.as_ref(), &|| {
+            serve(&table, receiver, &mut admission, importer.as_ref(), &mut library, windows.as_ref(), &|| {
                 current.status().is_some()
             });
             current.wait_for_exit();
             // Its workers end with it; a new desktop gets new ones.
-            drop((importer.take(), installed.take()));
+            drop((importer.take(), installed.take(), library.take()));
             let reservation = display::take_restart_at(current.id);
             drop(current);
             let Some((claim, exited_at)) = reservation else {
@@ -335,6 +341,7 @@ fn serve(
     receiver: u32,
     admission: &mut Admission,
     importer: Option<&Worker>,
+    library: &mut Option<Worker>,
     windows: Option<&Windows>,
     stopping: &dyn Fn() -> bool,
 ) {
@@ -345,7 +352,7 @@ fn serve(
             ipc::abort(&pending, request.token);
             break;
         }
-        if let Err(error) = launch(table, &pending, admission, importer, windows, &request) {
+        if let Err(error) = launch(table, &pending, admission, importer, library, windows, &request) {
             ipc::reject(&pending, request.token, error);
             sched::yield_now();
         }
@@ -358,6 +365,7 @@ fn launch(
     pending: &Pending,
     admission: &mut Admission,
     importer: Option<&Worker>,
+    library: &mut Option<Worker>,
     windows: Option<&Windows>,
     request: &Received,
 ) -> Result<(), u64> {
@@ -373,6 +381,9 @@ fn launch(
         return Err(syscall::NOT_SUPPORTED);
     };
     let (app, grants) = admission.request(&request.data, arch::monotonic_ns())?;
+    if grants & GRANT_PACKAGES != 0 && library.is_none() {
+        *library = app_library::start();
+    }
     let (object, gui_receiver) = endpoint(table).map_err(|_| syscall::NO_MEMORY)?;
     let gui = Grant {
         name: SESSION_GUI_CAP,
@@ -388,7 +399,7 @@ fn launch(
         let app = if app == TERMINAL {
             start_terminal(module, arch::keymap().code(), &[gui], windows.map(Windows::shell_grant), Some(&record))
         } else {
-            start_app(module, grants, &[gui], importer, Some(&record))
+            start_app(module, grants, &[gui], importer, library.as_ref(), Some(&record))
         }
         .map_err(start_status)?;
         Ok((app, record))
@@ -455,14 +466,15 @@ fn start_recorded(module: &'static Module, args: &str, grants: &[Grant], record:
 /// Start an app with its window capabilities and the grants its manifest
 /// asks for (`GRANT_*`, ADR-0036): settings read access, the keyboard
 /// layout as its argument, the theme import worker, when `importer` runs, a log worker of its
-/// own, the internet, when the network service runs, what the programs use, and the logs.
+/// own, the package service, when `library` runs, the internet, when the network service runs, what the programs use,
+/// and the logs.
 /// Nothing else, whatever the manifest says.
 pub(super) fn start_app(
-    module: &'static Module, requested: u32, gui: &[Grant], importer: Option<&Worker>,
+    module: &'static Module, requested: u32, gui: &[Grant], importer: Option<&Worker>, library: Option<&Worker>,
     record: Option<&ChildRecordRef>,
 ) -> Result<Arc<Process>, StartError> {
     let mut grants = alloc::vec::Vec::new();
-    grants.try_reserve_exact(gui.len() + 6).map_err(|_| StartError::NoMemory)?;
+    grants.try_reserve_exact(gui.len() + 7).map_err(|_| StartError::NoMemory)?;
     grants.extend(gui.iter().map(|g| Grant { name: g.name, object: g.object.clone(), rights: g.rights, under: g.under, flags: g.flags }));
     if requested & GRANT_SETTINGS_READ != 0 {
         // Get and watch only (GUI-082): an app cannot change the theme or language.
@@ -471,6 +483,7 @@ pub(super) fn start_app(
     if requested & GRANT_THEME_IMPORT != 0 {
         grants.extend(importer.map(Worker::app_grant));
     }
+    grants.extend(packages_grant(requested, library));
     // It ends with the app: from here on the app has the only sender.
     let logs = if requested & GRANT_LOGS != 0 { log_worker::start() } else { None };
     grants.extend(logs.as_ref().map(Worker::app_grant));
@@ -484,6 +497,11 @@ pub(super) fn start_app(
     }
     let args = if requested & GRANT_KEYMAP != 0 { arch::keymap().code() } else { "" };
     start_recorded(module, args, &grants, record)
+}
+
+/// The way to the package service, for an app that asked for it and no other.
+pub(super) fn packages_grant(requested: u32, library: Option<&Worker>) -> Option<Grant<'_>> {
+    library.filter(|_| requested & GRANT_PACKAGES != 0).map(Worker::app_grant)
 }
 
 /// A `system-info` that answers only what [`SystemInfoCap::usage`] allows. The app cannot pass it on.
@@ -695,7 +713,7 @@ pub(crate) fn test() -> bool {
         let parsed = parse(&request_bytes("some-app", all)) == Ok(("some-app", all))
             && parse(&request_bytes("app-2", 0)) == Ok(("app-2", 0))
             && [
-                request_bytes("some-app", 1 << 9),
+                request_bytes("some-app", 1 << 10),
                 request_bytes("some-app", GRANT_FILES_RW),
                 request_bytes(TERMINAL, GRANT_SETTINGS_READ),
                 request_bytes("Some-App", 0),
@@ -806,7 +824,7 @@ pub(crate) fn test() -> bool {
         .ok()?;
 
         let mut admission = Admission::default();
-        serve(&table, receiver, &mut admission, None, None, &|| {
+        serve(&table, receiver, &mut admission, None, &mut None, None, &|| {
             stopping.load(Ordering::Acquire)
         });
         let dead = matches!(
@@ -896,5 +914,5 @@ pub(crate) fn test() -> bool {
             sched::SpawnError::TooManyThreads,
         ))) == syscall::WOULD_BLOCK;
     errors && test_restart_budget() && run() == Some(true) && theme_import::test() && log_worker::test()
-        && installed_apps::test()
+        && installed_apps::test() && app_library::test()
 }

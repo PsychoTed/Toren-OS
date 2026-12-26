@@ -57,9 +57,9 @@ The reasons are in [docs/DESIGN.md](docs/DESIGN.md).
 have both DOS and Linux names; USB keyboards and mice, SATA disks, some laptop touchpads; installing to a disk;
 reading FAT, exFAT, ext4 and NTFS disks; Wi-Fi on a Surface Pro 2, the only computer whose network has been tried.
 
-**Only tried in QEMU:** getting online through a USB network adapter (CDC-ECM), and writing to NVMe disks.
+**Only tried in QEMU:** getting online through a USB network adapter (CDC-ECM), installing Linux apps from Flathub in a window, and writing to NVMe disks.
 
-**Does not work yet:** most Wi-Fi cards and all wired network cards, sound, graphics acceleration, a web browser, a window to find and install apps, and
+**Does not work yet:** most Wi-Fi cards and all wired network cards, sound, graphics acceleration, a web browser, and
 ARM computers (the shell and the desktop run in QEMU, no real machine has been tried: [docs/AARCH64.md](docs/AARCH64.md)). Without a Toren disk, files live in memory and are gone at
 restart. The machines that have been tried are in [docs/HARDWARE.md](docs/HARDWARE.md), and what comes next is in the
 [roadmap](docs/ROADMAP.md).

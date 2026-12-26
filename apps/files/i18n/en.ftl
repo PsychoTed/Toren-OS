@@ -8,8 +8,9 @@ back = Back
 forward = Forward
 up = Up
 refresh = Refresh
+menu = Menu
 
-# The commands. Each has a sixth of the window's width.
+# The commands, in the menus.
 new-folder = New folder
 rename = Rename
 cut = Cut
@@ -19,6 +20,14 @@ remove = Delete
 create = Create
 cancel = Cancel
 stop = Stop
+
+# The keys of a command, at the end of its line in a menu.
+keys-rename = F2
+keys-cut = Ctrl+X
+keys-copy = Ctrl+C
+keys-paste = Ctrl+V
+keys-remove = Delete
+keys-new-folder = Ctrl+Shift+N
 
 # The sidebar.
 places = Places
@@ -129,10 +138,25 @@ replace = Replace
 restore-original = Restore the original
 lock-now = Lock now
 replaced = “{ $name }” is now your own file. The original is kept.
+replaced-logo = “{ $name }” is now your own file. It is drawn on a wallpaper of your own.
 original-back = “{ $name }” is the original again.
 kind-own = Your own
 kind-own-aside = Your own, not in use
 error-too-large = The file is too large for this.
+undo-changes = Undo changes…
+go-back = Go back
+states = Go back in the changes of system files to:
+state-at = As it was { $time }
+state-original = The system as it came with Toren
+states-help = Your own files at home are not touched.
+undo-all-question = Use the original of every system file again?
+undo-question = Go back to how it was { $time }?
+undo-later-question = Go back to how it was { $time }? Later states are lost.
+undone = Your system files are as they were { $time }.
+undone-all = Every system file is the original again.
+use-again = Use them again
+used-again = Your own system files are used again from the next start.
+system-skipped = Your own system files are not used: the desktop stopped early twice with them.
 
 # The apps' private data, after the same unlock (ADR-0045 section 10).
 place-apps = App data

@@ -22,6 +22,7 @@ struct Xkb {
     symbol_name: unsafe extern "C" fn(u32, *mut c_char, usize) -> c_int,
     is_active: unsafe extern "C" fn(Pointer, *const c_char, c_int) -> c_int,
     repeats: unsafe extern "C" fn(Pointer, u32) -> c_int,
+    layout_name: unsafe extern "C" fn(Pointer, u32) -> *const c_char,
 }
 
 impl Xkb {
@@ -53,6 +54,7 @@ impl Xkb {
                 symbol_name: std::mem::transmute(find(c"xkb_keysym_get_name")),
                 is_active: std::mem::transmute(find(c"xkb_state_mod_name_is_active")),
                 repeats: std::mem::transmute(find(c"xkb_keymap_key_repeats")),
+                layout_name: std::mem::transmute(find(c"xkb_keymap_layout_get_name")),
             }
         }
     }
@@ -74,6 +76,12 @@ fn a_key_types_the_same_everywhere() {
             assert!(!map.is_null(), "the library does not understand the keymap");
             (map, (xkb.new_state)(map))
         };
+        // SAFETY: the name is there as long as the keymap, and ends with a zero.
+        unsafe {
+            let name = (xkb.layout_name)(map, 0);
+            assert!(!name.is_null(), "the layout has no name");
+            assert_eq!(CStr::from_ptr(name).to_str(), Ok(layout.xkb_name()));
+        }
         let mut typed = 0;
         // Shift, the right Alt, Caps Lock, and Num Lock, which is on before.
         for held in 0..16 {

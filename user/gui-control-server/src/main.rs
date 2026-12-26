@@ -781,9 +781,10 @@ mod target {
                     && let Some(windows) = &windows
                 {
                     let commands = commands.as_ref();
-                    open_linux_windows(windows, commands, slots, pixels, notification)?;
+                    let picker = compositor.picker();
+                    open_linux_windows(windows, commands, slots, pixels, picker, notification)?;
                     if let Some(commands) = commands {
-                        open_linux_windows(commands, None, slots, pixels, notification)?;
+                        open_linux_windows(commands, None, slots, pixels, picker, notification)?;
                     }
                 }
                 let mut left_trusted = false;
@@ -1584,6 +1585,11 @@ mod target {
                     trusted.set(false);
                     left_trusted = core::mem::take(&mut trusted_power.left);
                 }
+                if core::mem::take(&mut trusted_power.skipped) {
+                    let _ = debug_write("gui-desktop: the user's system files are left out\n");
+                    let paint = !trusted.get();
+                    pixels.show_notice(SKIPPED, "", SKIPPED_NS, paint)?;
+                }
                 // The releases sent as the view opened end with the Super of
                 // Super+Esc, a bare tap to the Apps menu.
                 if left_trusted
@@ -2048,14 +2054,19 @@ mod target {
                     .picker()
                     .texts(job.serial)
                     .unwrap_or(toren_gui_proto::PickTexts::NONE);
+                let installed = pixels.managed.as_ref().filter(|_| job.id.is_empty());
+                let (id, label) = match installed {
+                    Some(managed) => managed.installed_app(job.client as usize),
+                    None => (job.id, super::i18n::text(job.label)),
+                };
                 Event::Job(Job {
                     serial: job.serial,
                     app: job.app,
                     request: job.request,
                     texts,
                     info: AppInfo {
-                        id: job.id,
-                        label: app_label(super::i18n::text(job.label)),
+                        id,
+                        label: app_label(label),
                         grants: job.grants,
                     },
                 })
@@ -2161,6 +2172,7 @@ mod target {
         commands: Option<&OwnedHandle>,
         slots: &mut [Option<Connection>],
         pixels: &mut NativePixels<'_>,
+        picker: &mut super::picker::Picker,
         notification: Notification,
     ) -> Result<(), Error> {
         use toren_gui_proto::windows::{MAX_ENCODED, Request, Screen};
@@ -2210,6 +2222,10 @@ mod target {
                 }
                 continue;
             }
+            if request == Ok(Request::Ended) && ticket != 0 {
+                let app = super::picker::AppIdentity::installed(ticket);
+                picker.app_exited(app.instance);
+            }
             let reserved = managed.launch;
             let slot = super::linux::free_slot(managed.linux, |slot| {
                 slots.get(slot).is_some_and(Option::is_none) && reserved != Some(slot)
@@ -2230,12 +2246,16 @@ mod target {
             // It moved with the reply.
             core::mem::forget(sender);
             let extent = managed.layout.extent(slot);
-            let connection = Connection::with_extent(receiver, slot as u64, extent)?;
+            let mut connection = Connection::with_extent(receiver, slot as u64, extent)?;
             let bit = endpoint_bit(slot)?;
             connection.endpoint.bind(Some((notification, bit)))?;
             managed.linux |= 1 << slot;
             managed.started_from[slot] = managed.launch_focus.opened(ticket, slot);
             managed.started.opened(ticket, slot);
+            if managed.started.app(slot).is_some() {
+                let app = super::picker::AppIdentity::installed(ticket);
+                connection.client.set_app(app);
+            }
             managed.show_pictures();
             pixels.visible[slot] = WindowView::Normal;
             slots[slot] = Some(connection);
@@ -2425,7 +2445,15 @@ mod target {
         unlocked: bool,
         /// When to ask the file service whether it still is.
         next_look: u64,
+        /// When to tell the file service that the desktop works; `None` once it knows.
+        says_ran: Option<u64>,
+        /// Tell the user that their own system files are left out.
+        skipped: bool,
+        told_skipped: bool,
     }
+
+    /// The desktop works if it has run for this long (ADR-0064 section 5).
+    const RAN_NS: u64 = 60_000_000_000;
 
     /// Files' own "Lock now" shows in the panel after this long at most.
     const UNLOCKED_LOOK_NS: u64 = 2_000_000_000;
@@ -2456,12 +2484,22 @@ mod target {
                 layout: Layout::default(),
                 unlocked: false,
                 next_look: 0,
+                says_ran: clock_get().ok().map(|now| now.saturating_add(RAN_NS)),
+                skipped: false,
+                told_skipped: false,
             }
         }
 
         /// While the system is unlocked, ask now and then whether it still is. Not in the view,
-        /// which asks for itself.
+        /// which asks for itself. Also say once that the desktop works.
         fn watch(&mut self, now: u64) {
+            if self.says_ran.is_some_and(|at| now >= at)
+                && let Some(files) = &mut self.files
+                && files.ran().is_ok()
+            {
+                // Again after as long, should it not get there.
+                self.says_ran = Some(now.saturating_add(RAN_NS));
+            }
             if self.unlocked
                 && now >= self.next_look
                 && let Some(files) = &mut self.files
@@ -2498,9 +2536,15 @@ mod target {
             match answer {
                 Some(UnlockAnswer::Look {
                     unlocked: Some(unlocked),
+                    skipped,
                     ..
-                }) => self.unlocked = unlocked,
+                }) => {
+                    self.unlocked = unlocked;
+                    // Said once, not at every look.
+                    self.skipped = skipped && !core::mem::replace(&mut self.told_skipped, skipped);
+                }
                 Some(UnlockAnswer::Unlock(Ok(()))) => self.unlocked = true,
+                Some(UnlockAnswer::Ran(true)) => self.says_ran = None,
                 _ => {}
             }
             if core::mem::take(&mut self.ask_again) {
@@ -2531,7 +2575,7 @@ mod target {
                     return Ok(true);
                 }
                 Some(UnlockAnswer::Unlock(Err(why))) => self.prompt.refused(why),
-                None => return Ok(false),
+                Some(UnlockAnswer::Ran(_)) | None => return Ok(false),
             }
             self.repaint_question(display)?;
             Ok(false)
@@ -2541,6 +2585,10 @@ mod target {
             if let Some(handle) = self.handle
                 && !self.requested
             {
+                // Off so soon because the user wants it, not because the desktop failed.
+                if let (Some(_), Some(files)) = (self.says_ran, &self.files) {
+                    files.ran_now();
+                }
                 match libtoren::power(handle, action) {
                     Ok(()) => self.requested = true,
                     Err(_) => {
@@ -2838,7 +2886,12 @@ mod target {
         display.text_in(x + 8, y + 4, width - 16, text, TRUSTED.text)
     }
 
-    /// The "stopped unexpectedly" notice (DOS-202): top centre, below the
+    /// The notice that the user's own system files are left out (ADR-0064 section 5).
+    const SKIPPED: &str = "system-files-skipped";
+    /// Longer than the notice of an app: it comes while the desktop starts.
+    const SKIPPED_NS: u64 = 20_000_000_000;
+
+    /// A notice, as "stopped unexpectedly" (DOS-202): top centre, below the
     /// top bar, above the windows, in theme colours. Its text is kept, so
     /// the notice does not change with the language while it shows.
     struct Notice {
@@ -2856,16 +2909,15 @@ mod target {
             *x = (screen_width - *width) / 2;
         }
 
-        /// `message`: the ID of a text about the app `app`.
-        fn new(message: &'static str, app: &str, screen_width: u32, top: u32, now: u64) -> Self {
+        /// `template`: the message in the user's language, with a mark for `app` if it names one.
+        fn new(template: &str, app: &str, screen_width: u32, top: u32, until: u64) -> Self {
             let mut text = [0; super::app_end::TEXT_MAX];
-            let template = super::i18n::text(message);
             let len = super::app_end::text(template, app, &mut text).len();
             let chars = core::str::from_utf8(&text[..len]).map_or(0, |t| t.chars().count());
             let width = (chars as u32 * 8 + 24).min(screen_width);
             Self {
                 rect: Rect((screen_width - width) / 2, top + 8, width, 28),
-                until: now.saturating_add(super::app_end::NOTICE_NS),
+                until,
                 text,
                 len,
             }
@@ -3241,6 +3293,17 @@ mod target {
         fn running(&self, app: usize) -> Option<usize> {
             let mut order = self.layout.order().into_iter().rev();
             order.find(|&slot| self.desktop.dock_apps[slot] == Some(app))
+        }
+
+        /// The id and the name of the installed app that the window is of.
+        fn installed_app(&self, slot: usize) -> (&str, &str) {
+            // The dot is what tells them from Toren's own apps, for the powerbox.
+            let id = self.started.app(slot).filter(|id| id.contains('.'));
+            let id = id.unwrap_or_default();
+            let apps = self.menu.as_ref().map(|menu| menu.apps);
+            // One that was removed runs on, but is not in the menu any more.
+            let name = apps.and_then(|apps| Some(apps.name(apps.find(id)?)));
+            (id, name.unwrap_or(id))
         }
 
         /// Give the windows of installed apps their icons in the dock. True: some got one.
@@ -4280,14 +4343,28 @@ mod target {
 
         /// Show a notice about an app for a while.
         fn notify(&mut self, message: &'static str, app: &str, paint: bool) -> Result<(), Error> {
+            self.show_notice(message, app, super::app_end::NOTICE_NS, paint)
+        }
+
+        /// Show a message for `ns`, with the name of an app if it has a place for one. It replaces
+        /// an older notice. Without `paint` it shows when the desktop is painted again.
+        fn show_notice(
+            &mut self,
+            message: &'static str,
+            app: &str,
+            ns: u64,
+            paint: bool,
+        ) -> Result<(), Error> {
             let Some(managed) = self.managed.as_deref_mut() else {
                 return Ok(());
             };
             let width = managed.desktop.output().width;
             let top = super::placement::TOP_ROW;
+            let until = clock_get()?.saturating_add(ns);
+            let template = super::i18n::text(message);
             let old = managed
                 .notice
-                .replace(Notice::new(message, app, width, top, clock_get()?));
+                .replace(Notice::new(template, app, width, top, until));
             let new = managed.notice.as_ref().map(|n| n.rect);
             if !paint {
                 return Ok(());

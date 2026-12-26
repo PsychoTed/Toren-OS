@@ -7,6 +7,7 @@
 
 use super::canvas::{Image, Mapping, Segment, Shape};
 use super::layout::{Placed, Rect, Widget};
+use super::menu::Open;
 use super::paint::{LIST_PIECES, list_mark, scaled, scaled_rect};
 use super::theme::Palette;
 use super::view::Align;
@@ -175,6 +176,35 @@ pub(crate) fn list<M>(look: &Look<'_>, placed: &Placed<M>, focused: bool) -> [Pi
         .word(look.scale)
         .word(u32::from(row.is_some()) | u32::from(focused) << 1);
     [Piece::new(face, Some(rect)), Piece::new(mark, Some(place))]
+}
+
+/// The open menu: its face, then one piece for each line. All stay inside
+/// known bounds, so opening and closing it repaints no more than it covers.
+pub(crate) fn menu(look: &Look<'_>, menu: &Open, pieces: &mut Vec<Piece>) {
+    let p = look.palette;
+    let look_of = |kind| {
+        let colours = [p.background, p.surface, p.text_bright, p.text_dim, p.accent];
+        colours
+            .iter()
+            .fold(Key::new(kind).word(look.scale), |key, [r, g, b]| {
+                key.rgba([*r, *g, *b, 255])
+            })
+    };
+    let place = |rect| intersect(scaled_rect(rect, look.scale), look.window).unwrap_or_default();
+    let face = place(menu.rect);
+    pieces.push(Piece::new(look_of(16).rect(face), Some(face)));
+    for (at, line) in menu.lines.iter().enumerate() {
+        let rect = place(line.rect);
+        let state = u32::from(line.enabled)
+            | u32::from(line.separator) << 1
+            | u32::from(menu.is_active(at)) << 2;
+        let key = look_of(17)
+            .rect(rect)
+            .word(state)
+            .text(&line.text)
+            .text(&line.keys);
+        pieces.push(Piece::new(key, Some(rect)));
+    }
 }
 
 /// A canvas: its background, its shapes in order, then the focus ring.

@@ -79,6 +79,18 @@ Rules that every overlay follows (one implementation, not one per widget):
 `on_secondary_press` stays; `.context_menu(menu(..))` on an element or canvas region is the new
 shorthand that opens a menu `AtPointer` on the secondary press, Menu key or Shift+F10.
 
+**Built so far (GUI-174, issue #762): popup menus.** `menu(vec![menu_item(text).keys(text).on_press(msg),
+menu_separator()])`, attached with `.popup(..)` to a button and `.context_menu(..)` to a button, canvas or list. A list
+has `.row_menu(..)` too, for the selected row, since "Rename" and "New folder" belong to different places in it. What
+differs from the sketch above:
+
+- There is one menu at a time and no stack: no submenus, combo boxes, dialogs or tooltips yet.
+- `popup` takes no `Placement`: below the button, or where there is room.
+- A secondary click beside an open menu opens the menu of what is under the pointer.
+- The key that opened a menu or chose from it does nothing more until it is released.
+- A menu does not scroll. One that is higher than the window is cut off.
+- An app whose menu can be open should set `WindowSpec::uses_escape`, so that Esc in full screen closes the menu.
+
 ### 2. `scroll` and a virtual `list` whose rows are built on demand
 
 **Scroll.** `scroll(content)` with a vertical (default) or horizontal direction. The offset is toolkit

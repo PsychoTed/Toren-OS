@@ -170,6 +170,8 @@ pub fn text(layout: Layout) -> String {
         let _ = writeln!(text, "<K{key}> = {};", FIRST.saturating_add(key));
     }
     text.push_str(TYPES);
+    // Wine looks for the name in the list that `xkeyboard-config` has, and crashes without one.
+    let _ = writeln!(text, "name[Group1] = \"{}\";", layout.xkb_name());
     let mut symbols = |key: u16, kind: &str, symbols: &str| {
         let _ = writeln!(text, "key <K{key}> {{ type = \"{kind}\", [ {symbols} ] }};");
     };

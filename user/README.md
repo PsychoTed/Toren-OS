@@ -196,7 +196,7 @@ the user's file lies the SHA-256 of the original it stands for: if an update bri
 
 **Folders for Linux programs.** `TREE` (op 14, path based) opens a folder as a *tree*: the server makes
 an endpoint for it and replies with a transferable SEND capability and the folder's object number. The
-ops 40-62 on that endpoint (`tfs-server/src/trees.rs`) are what a Linux file system needs: they name
+ops 40-65 on that endpoint (`tfs-server/src/trees.rs`) are what a Linux file system needs: they name
 objects by number, and only those that this client found by name from the root, or made, are accepted.
 Symbolic links are read, never followed. `/`, settings directories, the server's own directories and
 every folder above one of them are refused. The tree ends when the last capability is gone. At most 24
@@ -214,6 +214,13 @@ are lost anyway, every tree fails with error 24 for good. The only client is `li
 for it takes only the ops that use an open file, and only for those files: it cannot look up, list, create, rename, remove or
 hold anything, or open another door. A door leads to a file only while the client holds it. All doors of a tree share one endpoint, where the badge says
 which door it is, and they close with the tree.
+
+**Files that the user picked, for a Linux program** (ADR-0065, step 9, `tfs-server/src/picked.rs`). The client of a tree chooses
+a random key (`TREE_PICKS`, op 65). `PICKED_FILE` (op 19) with that key, through a grant's capability, makes the file appear in the
+tree as `/picked/<number>/<name>`. Those folders are not on the disk: `picked` is found by name but not listed in the root, and an
+entry of that name on the disk is hidden by it. No process needs a capability more. The grant is asked at every request, so
+what was picked to be read is not written, and when the grant is revoked the next request fails, also through a door. Nothing can
+be created, renamed, removed or linked there: a second name on the disk would last longer than the grant.
 
 ## Unlocking the disk at boot (`unlock`)
 

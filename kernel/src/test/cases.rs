@@ -11,6 +11,9 @@ pub(super) const USB_KEYBOARD_SHELL: u8 = 238;
 const TFS: u8 = 237;
 /// The file service on a virtio-blk disk, across two boots (tests/run.sh).
 const TFS_DISK: u8 = 235;
+/// The driver VM ends without a word and is started again (tests/driver_vm_restart.py).
+#[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+const DRIVER_VM_RESTART: u8 = 218;
 const INSTALL: u8 = 232;
 /// An encrypted pool on a virtio-blk disk unlocked at boot by `unlock`
 /// (tests/run.sh makes the disk): with the password, or the recovery key.
@@ -26,6 +29,10 @@ const USER_SHELL: u8 = 229;
 /// the disk): a GPT disk with a Toren partition, and an MBR disk with logical partitions.
 const FOREIGN_FS: u8 = 226;
 const FOREIGN_FS_MBR: u8 = 225;
+/// A network card lent to the driver VM, whose program is killed (ADR-0067).
+const DRIVER_VM_LEND: u8 = 180;
+/// A network card that is not lent.
+const DRIVER_VM_REFUSED: u8 = 179;
 /// `test=install_*`: how to type the confirmation code, and the exit code
 /// the installer must give for it.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -47,9 +54,13 @@ pub(super) fn set(value: &str) -> u8 {
     match value {
         "usb_keyboard_shell" => USB_KEYBOARD_SHELL,
         "tfs" => TFS,
+        "driver_vm_lend" => DRIVER_VM_LEND,
+        "driver_vm_refused" => DRIVER_VM_REFUSED,
         "tfs_disk" => TFS_DISK,
         "tfs_unlock" => TFS_UNLOCK,
         "tfs_unlock_recovery" => TFS_UNLOCK_RECOVERY,
+        #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+        "driver_vm_restart" => DRIVER_VM_RESTART,
         "poweroff" => POWEROFF,
         "reboot" => REBOOT,
         "user_shell" => USER_SHELL,
@@ -77,6 +88,18 @@ pub(super) fn run(case: u8) {
     if case == TFS {
         exit(tfs_case());
     }
+    #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+    if case == DRIVER_VM_LEND {
+        let ok = crate::virtual_guest::host::test_lend();
+        line(format_args!("driver_vm_lend {}", if ok { "pass" } else { "fail" }));
+        exit(ok);
+    }
+    #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+    if case == DRIVER_VM_REFUSED {
+        let ok = crate::virtual_guest::host::test_refused();
+        line(format_args!("driver_vm_refused {}", if ok { "pass" } else { "fail" }));
+        exit(ok);
+    }
     if case == TFS_DISK {
         exit(tfs_disk_case());
     }
@@ -91,6 +114,10 @@ pub(super) fn run(case: u8) {
     }
     if case == INSTALL {
         exit(install_case());
+    }
+    #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+    if case == DRIVER_VM_RESTART {
+        driver_vm_restart_case();
     }
     if case == POWEROFF {
         exit(poweroff_case());
@@ -501,6 +528,29 @@ fn foreign_fs_case(mbr: bool) -> bool {
     }
     line(format_args!("result {}", if pass { "pass" } else { "fail" }));
     pass
+}
+
+/// As an ordinary boot, with a USB adapter that Linux brings online. Each Enter kills `vm-host`, as a crash would end
+/// it. The script reads what the programs say about it, and ends QEMU.
+#[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+fn driver_vm_restart_case() -> ! {
+    use crate::arch::Key;
+    arch::pci::start_usb_input();
+    crate::net::start();
+    crate::virtual_guest::host::start_at_boot();
+    line(format_args!("driver_vm_restart ready"));
+    loop {
+        match crate::input::poll_console() {
+            Some(Key::Enter) => {
+                let killed = crate::virtual_guest::host::kill();
+                // Not `line`, which writes past the console's lock: another processor says at the same moment that
+                // `vm-host` has ended, and the two lines would mix (DOS-291).
+                crate::println!("TEST: driver_vm_restart killed={killed}");
+            }
+            Some(_) => {}
+            None => crate::sched::sleep_ms(1),
+        }
+    }
 }
 
 /// `test=poweroff`: boot twice on the same disk image (tests/run.sh). The

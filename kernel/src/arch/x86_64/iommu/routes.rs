@@ -43,6 +43,8 @@ pub struct Place {
     pub bridge: Option<Bridge>,
     /// It sends up, to the IOMMU, also what a neighbour could take.
     pub guards: bool,
+    /// A port that also sends up what comes from below it for below it. Without, those devices reach each other.
+    pub forwards: bool,
 }
 
 fn behind(place: &Place, bus: u8) -> bool {
@@ -167,7 +169,9 @@ pub fn groups(units: &[Unit], places: &[Place]) -> Option<Vec<usize>> {
         };
         match place.bridge.map(|bridge| bridge.kind) {
             Some(Kind::ToPci | Kind::Pci) => reach(index),
-            Some(Kind::Root) if !place.guards => reach(index),
+            // What turns in the port stays below it, whatever it does towards its neighbours.
+            Some(Kind::Root) if !place.guards || !place.forwards => reach(index),
+            Some(Kind::Down) if place.guards && !place.forwards => reach(index),
             Some(Kind::Down) if !place.guards => {
                 // The switch may send it out through any of its ports.
                 let up = places.iter().position(|up| up.address.0 == segment && up.bridge.is_some_and(|bridge| bridge.first == bus) && up.address.1 < bus);
@@ -221,11 +225,11 @@ mod tests {
     use alloc::vec;
 
     fn device(bus: u8, device: u8, class: u32) -> Place {
-        Place { address: (0, bus, device, 0), class, bridge: None, guards: false }
+        Place { address: (0, bus, device, 0), class, bridge: None, guards: false, forwards: true }
     }
 
     fn bridge(bus: u8, device: u8, kind: Kind, first: u8, last: u8) -> Place {
-        Place { address: (0, bus, device, 0), class: 0x06_0400, bridge: Some(Bridge { kind, first, last }), guards: true }
+        Place { address: (0, bus, device, 0), class: 0x06_0400, bridge: Some(Bridge { kind, first, last }), guards: true, forwards: true }
     }
 
     /// Graphics and USB on the first bus, a disk behind a port, and an older PCI bus behind another.
@@ -335,6 +339,32 @@ mod tests {
         // The same numbers on another segment have nothing to do with it.
         places[5].address.0 = 1;
         assert_eq!(grouped(&[], &places), [0, 1, 1, 1, 1, 5, 6]);
+    }
+
+    #[test]
+    fn a_port_that_cannot_send_back_up() {
+        // As in Intel's 100 series: apart from its neighbours, but one group with all behind it.
+        let mut places = vec![
+            bridge(0, 0x1c, Kind::Root, 1, 1),
+            bridge(0, 0x1c, Kind::Root, 2, 5),
+            device(1, 0, 0x02_0000),
+            bridge(2, 0, Kind::Up, 3, 5),
+            bridge(3, 0, Kind::Down, 4, 4),
+            bridge(3, 1, Kind::Down, 5, 5),
+            device(4, 0, 0x02_8000),
+            device(5, 0, 0x01_0802),
+        ];
+        places[1].address.3 = 4;
+        assert_eq!(grouped(&[], &places), [0, 1, 2, 3, 4, 5, 6, 7]);
+        // The port of a switch keeps it to what is behind that port.
+        places[4].forwards = false;
+        assert_eq!(grouped(&[], &places), [0, 1, 2, 3, 4, 5, 4, 7]);
+        places[0].forwards = false;
+        places[1].forwards = false;
+        assert_eq!(grouped(&[], &places), [0, 1, 0, 1, 1, 1, 1, 1]);
+        // One that sends nothing up is one group with its neighbours too.
+        places[0].guards = false;
+        assert_eq!(grouped(&[], &places), [0; 8]);
     }
 
     #[test]
