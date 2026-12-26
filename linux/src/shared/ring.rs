@@ -83,7 +83,7 @@ impl Ring<'_> {
     }
 
     fn data(&self, at: u64) -> Option<&AtomicU64> {
-        let word = (at % ROOM as u64 / BYTES) as usize;
+        let word = (at.checked_rem(ROOM as u64)? / BYTES) as usize;
         self.0.get(HEADER.saturating_add(word))
     }
 
@@ -251,5 +251,166 @@ impl Ring<'_> {
             reader_changes: reader_base.wrapping_add(tail),
             writer_changes: writer_base.wrapping_add(head),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::End;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::thread;
+    use std::time::Duration;
+
+    fn new() -> Arc<[AtomicU64; WORDS]> {
+        Arc::new([const { AtomicU64::new(0) }; WORDS])
+    }
+
+    #[test]
+    fn full_and_empty() {
+        let words = new();
+        let ring = Ring(&words);
+        assert_eq!(
+            (ring.phase(), ring.write(b"x")),
+            (Phase::Early, Moved::Closed)
+        );
+        ring.start(b"abc", 7, 5);
+        let filled = |bytes, reader_changes, writer_changes| {
+            Phase::Active(Filled {
+                bytes,
+                reader_changes,
+                writer_changes,
+            })
+        };
+        assert_eq!(ring.phase(), filled(3, 10, 5));
+        let data: Vec<u8> = (0..ROOM).map(|i| i as u8).collect();
+        assert_eq!(ring.write(&data), Moved::Not);
+        ring.sleeps(End::Read);
+        let done = |bytes, wake| Moved::Done { bytes, wake };
+        assert_eq!(ring.write(&data[3..]), done(ROOM - 3, true));
+        assert_eq!(ring.write(b"x"), Moved::Not);
+        let mut buf = alloc::vec![0; ROOM + 9];
+        assert_eq!(ring.peek(&mut buf[..2]), Some(2));
+        assert_eq!(ring.read(&mut buf[..5]), done(5, false));
+        assert_eq!(&buf[..5], b"abc\x03\x04");
+        // Over the end, and not at the start of a word.
+        assert_eq!(ring.write(b"12345"), done(5, false));
+        ring.sleeps(End::Write);
+        assert_eq!(ring.read(&mut buf), done(ROOM, true));
+        assert_eq!(
+            &buf[ROOM - 7..ROOM],
+            &[data[ROOM - 2], data[ROOM - 1], 49, 50, 51, 52, 53]
+        );
+        assert_eq!(ring.read(&mut buf), Moved::Not);
+        ring.write(b"rest");
+        let left = ring.close(7, 5).unwrap();
+        assert_eq!(left.data, b"rest");
+        assert_eq!(left.reader_changes, 7 + ROOM as u64 + 9);
+        assert_eq!(left.writer_changes, 5 + ROOM as u64 + 5);
+        assert_eq!(
+            (ring.phase(), ring.write(b"x")),
+            (Phase::Closed, Moved::Closed)
+        );
+        assert_eq!(
+            (ring.read(&mut buf), ring.peek(&mut buf)),
+            (Moved::Closed, None)
+        );
+    }
+
+    /// What a sleeping thread waits for.
+    #[derive(Default)]
+    struct Bell(Mutex<bool>, Condvar);
+
+    impl Bell {
+        fn ring(&self) {
+            *self.0.lock().unwrap() = true;
+            self.1.notify_one();
+        }
+
+        fn wait(&self) {
+            let rung = self.0.lock().unwrap();
+            let long = Duration::from_secs(20);
+            let (mut rung, waited) = self.1.wait_timeout_while(rung, long, |r| !*r).unwrap();
+            assert!(!waited.timed_out(), "nobody wakes this thread");
+            *rung = false;
+        }
+    }
+
+    /// Move something with `turn` until the ring is closed. If it cannot, sleep until the other side has done something.
+    fn use_it(
+        ring: &Ring<'_>,
+        end: End,
+        own: &Bell,
+        other: &Bell,
+        mut turn: impl FnMut() -> Moved,
+    ) {
+        let mut listens = false;
+        loop {
+            match turn() {
+                Moved::Done { wake, .. } => {
+                    if wake {
+                        other.ring();
+                    }
+                    listens = false;
+                }
+                Moved::Not if listens => {
+                    own.wait();
+                    listens = false;
+                }
+                Moved::Not => {
+                    ring.sleeps(end);
+                    listens = true;
+                }
+                Moved::Closed => return,
+            }
+        }
+    }
+
+    /// Two threads use it, and a third one closes it. Everything that was written is read or left, once.
+    #[test]
+    fn closed_while_in_use() {
+        let byte = |i: usize| (i % 251) as u8;
+        let mut moved = 0;
+        for round in 0..200usize {
+            let words = new();
+            let ring = Ring(&words);
+            ring.start(&[], 0, 0);
+            let bells = [Bell::default(), Bell::default()];
+            let (mut written, mut read) = (0, Vec::new());
+            let left = thread::scope(|scope| {
+                scope.spawn(|| {
+                    use_it(&ring, End::Write, &bells[1], &bells[0], || {
+                        let len =
+                            1 + (written * 7 + round) % if round % 2 == 0 { 90 } else { 9000 };
+                        let data: Vec<u8> = (written..written + len).map(byte).collect();
+                        let moved = ring.write(&data);
+                        if let Moved::Done { bytes, .. } = moved {
+                            written += bytes;
+                        }
+                        moved
+                    });
+                });
+                scope.spawn(|| {
+                    use_it(&ring, End::Read, &bells[0], &bells[1], || {
+                        let mut buf = alloc::vec![0; 1 + (read.len() * 5 + round) % 4000];
+                        let moved = ring.read(&mut buf);
+                        if let Moved::Done { bytes, .. } = moved {
+                            read.extend_from_slice(&buf[..bytes]);
+                        }
+                        moved
+                    });
+                });
+                thread::sleep(Duration::from_micros(round as u64 * 20));
+                let left = ring.close(0, 0).unwrap();
+                bells.iter().for_each(Bell::ring);
+                left
+            });
+            assert_eq!(left.writer_changes, read.len() as u64);
+            read.extend(left.data);
+            assert_eq!((read.len(), left.reader_changes), (written, written as u64));
+            assert!(read.iter().enumerate().all(|(i, b)| *b == byte(i)));
+            moved += written;
+        }
+        assert!(moved > 1 << 20, "{moved}");
     }
 }
