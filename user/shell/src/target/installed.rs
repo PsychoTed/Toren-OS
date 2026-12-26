@@ -53,6 +53,8 @@ struct Running {
     programs: Programs,
     /// Where they read how much memory there is.
     page: OwnedHandle,
+    /// Its way to ask the desktop for windows.
+    windows: OwnedHandle,
 }
 
 type Apps = [Option<Running>; MOST];
@@ -154,10 +156,25 @@ fn serve(startup: &Startup<'_>, requests: Handle) -> u32 {
 fn end(apps: &mut Apps) {
     for app in apps {
         let ended = |app: &Running| !matches!(process_status(app.programs.first()), Ok(None));
-        if app.as_ref().is_some_and(ended) {
-            *app = None;
+        if app.as_ref().is_some_and(ended)
+            && let Some(app) = app.take()
+        {
+            drop(app.programs);
+            // Without a desktop nobody has to know.
+            let _ = say_ended(app.windows);
         }
     }
+}
+
+/// Tell the desktop, which takes back the files that the user picked for the app.
+#[inline(never)]
+fn say_ended(windows: OwnedHandle) -> Result<(), Error> {
+    use toren_gui_proto::windows;
+    let mut buf = [0; windows::MAX_ENCODED];
+    let mut message = Message::new(&mut buf)?;
+    let len = windows::Request::Ended.encode(message.buffer_mut());
+    message.set_len(len.map_err(|_| Error::InvalidArgument)?)?;
+    Endpoint(windows.handle()).call(&mut message, Deadline::Never)
 }
 
 /// The id at place `index` in the folder of the apps, in their order.
@@ -342,6 +359,7 @@ impl Shell {
             id: own_id,
             programs,
             page,
+            windows,
         });
         Outcome::Started
     }

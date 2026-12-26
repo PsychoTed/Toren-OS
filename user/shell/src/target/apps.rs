@@ -17,7 +17,7 @@ use libtoren::wire::MAX_MESSAGE;
 use libtoren::{Error, ExitStatus, KILL_ON_CLOSE, OwnedHandle, SpawnGrant, launch, rights};
 use libtoren::{Handle, process_label, process_spawn};
 use linux_image::places::{APP, HOME, RUNTIME};
-use manifest::Manifest;
+use manifest::{Manifest, Search};
 use toren_gui_proto::installed::Name;
 use toren_net::{protocol as np, why};
 
@@ -252,14 +252,32 @@ impl Shell {
     /// The app's name for people, which is a stranger's text, or the last part of its id. `app`: where it is.
     #[inline(never)]
     pub(super) fn name_of(&self, id: &str, app: &str) -> Name {
+        /// How far to look. The names in other languages can come first. One of GNOME's files has 23 KB.
+        const FAR: u64 = 64 * 1024;
         let mut buf = [0; MAX_MESSAGE];
         let path = text(format_args!("{app}/files/share/applications/{id}.desktop"));
         let own = self.tfs.zip(path.ok()).and_then(|(tfs, path)| {
-            let path = [&[0; 8], path.as_str().as_bytes()];
-            // The start of the file, where the name is.
-            let (reply, _) = ask(tfs, &mut buf, protocol::READ, path).ok()?;
-            let entry = reply.get(8..)?.utf8_chunks().next()?.valid();
-            Name::clean(Manifest::new(entry).get("Desktop Entry", "Name")?)
+            let mut name = Search::new("Desktop Entry", "Name");
+            let mut at = 0;
+            while at < FAR {
+                let request = [&at.to_le_bytes(), path.as_str().as_bytes()];
+                let (reply, _) = ask(tfs, &mut buf, protocol::READ, request).ok()?;
+                let (size, part) = reply.split_first_chunk()?;
+                let part = part.utf8_chunks().next()?.valid();
+                // The next part starts with a whole line.
+                let end = match at + part.len() as u64 >= u64::from_le_bytes(*size) {
+                    true => part.len(),
+                    false => part.rfind('\n')? + 1,
+                };
+                if let Some(name) = name.look(part.get(..end)?) {
+                    return Name::clean(name);
+                }
+                if end == 0 {
+                    break;
+                }
+                at += end as u64;
+            }
+            None
         });
         let last = || Name::clean(id.rsplit('.').next()?);
         own.or_else(last)

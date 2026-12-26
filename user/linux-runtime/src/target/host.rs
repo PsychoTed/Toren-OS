@@ -9,8 +9,8 @@ use super::{PAGE, SHARED, fail};
 use crate::files::Service;
 use crate::pages::{FilePages, Pages, State};
 use crate::protocol::{
-    self, ERR_GRANTS_FULL, FAILURE, MAP_OR_COPY, MAPPED_BYTES, SHARED_PAGES, TREE_DOOR, TREE_MAP,
-    TREE_PAGES, TREE_READ_SHARED,
+    self, ERR_GRANTS_FULL, FAILURE, MAP_OR_COPY, MAPPED_BYTES, PICKED_FILE, SHARED_PAGES,
+    TREE_DOOR, TREE_MAP, TREE_PAGES, TREE_PICKS, TREE_READ_SHARED,
 };
 use crate::text::{Output, for_console};
 use alloc::boxed::Box;
@@ -198,6 +198,42 @@ impl FileService {
         let reply = protocol::decode(message.bytes()).ok()?;
         let number = reply.payload.first_chunk()?;
         (reply.op == TREE_DOOR).then_some((u64::from_le_bytes(*number), door))
+    }
+}
+
+/// Whoever knows it can bring files that the user picked to the programs' tree (`TREE_PICKS`). Only this service does.
+pub type PickKey = [u8; 16];
+
+impl FileService {
+    /// Say with which key picked files come to this tree.
+    pub fn take_picks(&self, key: &PickKey) -> Result<(), HostError> {
+        ask_with_key(self.0, TREE_PICKS, key, |_| ())
+    }
+}
+
+/// Bring the file of the grant `file` to the tree that has `key` (`PICKED_FILE`). Returns the answer.
+pub fn bring(file: &OwnedHandle, key: &PickKey) -> Result<Vec<u8>, HostError> {
+    ask_with_key(Endpoint(file.handle()), PICKED_FILE, key, <[u8]>::to_vec)
+}
+
+fn ask_with_key<R>(
+    service: Endpoint,
+    op: u32,
+    key: &PickKey,
+    read: impl FnOnce(&[u8]) -> R,
+) -> Result<R, HostError> {
+    let mut bytes = [0; HEADER_SIZE + 4 + 255];
+    let size = protocol::encode(&mut bytes, op, key.len()).map_err(|_| HostError::Io)?;
+    bytes[HEADER_SIZE..size].copy_from_slice(key);
+    let mut message = Message::new(&mut bytes).map_err(host_error)?;
+    message.set_len(size).map_err(host_error)?;
+    service
+        .call(&mut message, Deadline::Never)
+        .map_err(host_error)?;
+    let reply = protocol::decode(message.bytes()).map_err(|_| HostError::Io)?;
+    match reply.op == op {
+        true => Ok(read(reply.payload)),
+        false => Err(HostError::Denied),
     }
 }
 

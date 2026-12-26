@@ -2,7 +2,7 @@
 //! The dialog without a window, on a fake volume, with the real Fluent
 //! files: browsing, filters, keys, saves and the visible-name rule.
 
-use crate::dialog::{Dialog, Entry, Folders, Outcome, visible};
+use crate::dialog::{Dialog, Entry, Folders, Offer, Outcome, visible};
 use alloc::string::String;
 use alloc::vec::Vec;
 use toren_gui::Size;
@@ -62,6 +62,17 @@ fn ui_in(
     label: &str,
     filter: &str,
 ) -> Ui<Dialog<Fake>> {
+    offering(language, request, name, label, filter, Offer::Keep)
+}
+
+fn offering(
+    language: &str,
+    request: PickRequest,
+    name: &str,
+    label: &str,
+    filter: &str,
+    offer: Offer,
+) -> Ui<Dialog<Fake>> {
     Ui::new(
         Dialog::new(
             volume(),
@@ -71,7 +82,7 @@ fn ui_in(
             filter,
             b"/user",
             "Notes",
-            true,
+            offer,
         ),
         Environment {
             language,
@@ -97,7 +108,9 @@ fn click(ui: &mut Ui<Dialog<Fake>>, name: &str) {
     let nodes = ui.semantics();
     let target = nodes
         .iter()
-        .find(|n| n.role == SemanticRole::Button && n.name == name)
+        .find(|n| {
+            [SemanticRole::Button, SemanticRole::CheckBox].contains(&n.role) && n.name == name
+        })
         .unwrap_or_else(|| panic!("no button {name:?} in {:?}", buttons(ui)));
     let (x, y) = (
         (target.bounds.x + target.bounds.width / 2) as i32,
@@ -227,6 +240,26 @@ fn a_save_without_a_valid_name_stays_open() {
     );
 }
 
+/// An installed Linux app always asks to change what it opens. The user can say no.
+#[test]
+fn a_file_can_be_opened_read_only() {
+    let says = |ui: &Ui<Dialog<Fake>>, text: &str| ui.semantics().iter().any(|n| n.name == text);
+    let warning = "Choose a file to open. The app will be able to change it.";
+    let mut ui = ui(PickRequest::open_file(true, false), "", "", "");
+    assert!(says(&ui, warning) && ui.app().write());
+    // Another box is not that one.
+    click(&mut ui, "Let Notes open this file again later");
+    assert!(ui.app().write() && ui.app().keep());
+
+    let request = PickRequest::open_file(true, false);
+    let mut ui = offering("en", request, "", "", "", Offer::ReadOnly);
+    assert!(says(&ui, warning) && ui.app().write());
+    click(&mut ui, "Read only: the app cannot change it");
+    assert!(!says(&ui, warning) && !ui.app().write() && !ui.app().keep());
+    click(&mut ui, "Read only: the app cannot change it");
+    assert!(says(&ui, warning) && ui.app().write());
+}
+
 #[test]
 fn a_folder_pick_shows_no_files_and_says_what_the_app_gets() {
     let mut ui = ui(PickRequest::open_folder(true), "", "", "");
@@ -259,7 +292,7 @@ fn an_unreadable_start_falls_back_to_the_root() {
             "",
             b"/nowhere",
             "Notes",
-            true,
+            Offer::Keep,
         ),
         Environment {
             language: "en",
@@ -376,7 +409,7 @@ fn the_list_fills_the_dialog_and_the_fullest_dialog_fits() {
             "txt",
             b"/user",
             "Notes",
-            true,
+            Offer::Keep,
         ),
         Environment {
             language: "en",
@@ -481,7 +514,7 @@ fn private_folders_and_the_trash_are_never_listed_or_granted() {
             "",
             b"/user",
             "Notes",
-            true,
+            Offer::Keep,
         ),
         Environment {
             language: "en",
@@ -543,7 +576,7 @@ fn the_powerbox_private_directory_is_never_listed() {
             "",
             b"/config",
             "Notes",
-            true,
+            Offer::Keep,
         ),
         Environment {
             language: "en",
@@ -743,7 +776,7 @@ mod page {
     fn add_folder_picks_in_the_same_window_and_keeps_it() {
         let mut ui = page(grants(), GRANT_FILES | GRANT_FILES_RW, "en");
         press(&mut ui, "Add folder...");
-        assert_eq!(ui.title(), "Choose folder");
+        assert_eq!(ui.title(), "Choose folder: Notes");
         // No keep box: a folder added here is always kept.
         assert!(
             ui.semantics()

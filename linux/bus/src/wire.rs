@@ -85,6 +85,23 @@ impl<'a> Reader<'a> {
         self.text(len.into())
     }
 
+    /// The values of an array, which are aligned to `alignment`, and nothing after them.
+    pub fn array(&mut self, alignment: usize) -> Option<Reader<'a>> {
+        let len = self.u32()? as usize;
+        self.align(alignment)?;
+        let at = self.at;
+        self.bytes(len)?;
+        Some(Reader {
+            data: self.data.get(..self.at)?,
+            at,
+            big: self.big,
+        })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.at >= self.data.len()
+    }
+
     /// Go past a value of the type that `types` begins with, and take that from `types`.
     pub fn skip(&mut self, types: &mut &[u8]) -> Option<()> {
         self.skip_in(types, 0)

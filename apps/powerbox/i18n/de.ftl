@@ -1,9 +1,9 @@
 # status: machine-translated
 # Der vertrauenswürdige Dateidialog (apps/powerbox, ADR-0037).
 
-open-title = Datei öffnen
-save-title = Datei speichern
-folder-title = Ordner wählen
+open-title = Datei öffnen: { $app }
+save-title = Datei speichern: { $app }
+folder-title = Ordner wählen: { $app }
 open-hint = Wählen Sie eine Datei zum Öffnen.
 open-write-hint = Wählen Sie eine Datei zum Öffnen. Die App kann sie ändern.
 save-hint = Wählen Sie einen Ordner und geben Sie einen Namen zum Speichern ein.
@@ -26,6 +26,7 @@ more-below = { $count } weitere unten
 
 keep-file = { $app } diese Datei später wieder öffnen lassen
 keep-folder = { $app } in { $folder } immer erlauben
+read-only = Schreibgeschützt: Die App kann sie nicht ändern
 
 page-title = Berechtigungen: { $app }
 page-intro = Was { $app } darf. Änderungen gelten sofort.

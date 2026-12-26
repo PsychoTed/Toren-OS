@@ -16,4 +16,6 @@ toren-wayland = { path = "../../linux/wayland" }
 
 [dev-dependencies]
 linux-image = { path = "../linux-image" }
+toren-bus = { path = "../../linux/bus" }
+toren-gui-proto = { path = "../../gui/proto" }
 toren-linux = { path = "../../linux" }

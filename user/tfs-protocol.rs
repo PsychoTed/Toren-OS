@@ -2,9 +2,9 @@
 //! The TFS file service protocol (protocol 3, version 3), shared by `tfs-server`, `tfs-client`
 //! and `toren-fs`. Ops 1-9 are path based and stateless: every request names an absolute path.
 //! Ops 10-12 (`GRANT`, `REVOKE`, `REVOKE_APP`) come only through the `tfs-powerbox` endpoint
-//! without a badge; ops 20-32 only through a capability that `GRANT`, `OPEN` or `CREATE`
+//! without a badge; ops 19-32 only through a capability that `GRANT`, `OPEN` or `CREATE`
 //! minted (a badged sender on `tfs-powerbox`, ADR-0037): they name no path, the badge selects
-//! one file or folder. Op 14 (`TREE`) mints a capability of another kind, for the ops 40-64 only: they
+//! one file or folder. Op 14 (`TREE`) mints a capability of another kind, for the ops 40-65 only: they
 //! name objects by number inside one folder. See user/README.md, "TFS file service".
 
 use libtoren::wire::{DecodeError, Packet, header};
@@ -84,6 +84,12 @@ pub const CHANGES_BACK: u32 = 17;
 /// `u64` number: removes the snapshot, and nothing of what it was made of. Reply: empty.
 /// `ERR_NOT_FOUND` if there is no such snapshot.
 pub const CHANGES_FORGET: u32 = 18;
+
+/// Object op on a file: 16 bytes, the key that `TREE_PICKS` gave a tree. The file appears there. Reply: `u32 number`, and
+/// the name that it was granted under: it is `/picked/<number>/<name>`. A program can use it like one of its own files, but only
+/// as far as the grant goes: `ERR_DENIED` for changes without `RIGHT_WRITE`, and `ERR_REVOKED` when the grant is gone. It
+/// cannot be renamed, removed or linked to from there. `ERR_NOT_FOUND`: no tree has the key.
+pub const PICKED_FILE: u32 = 19;
 
 /// Object op: empty. Reply: `u8 kind`, `u8 rights`, `u64 size` (0 for a folder),
 /// `u64 modified` (ns), display name (the name it was granted, opened or created under).
@@ -278,6 +284,10 @@ pub const TREE_PAGES: u32 = 63;
 /// `u64 folder`: whether somebody else has it, or a folder below it, as a tree. A program that runs has its own files so.
 /// Reply: `u8`, 1 or 0.
 pub const TREE_IN_USE: u32 = 64;
+/// 16 bytes, chosen at random by the client: from now on files can be brought to this tree with `PICKED_FILE` by those who know
+/// them, and its folder has a folder [`PICKED`] that is not on the disk. Once for each tree (`ERR_EXISTS`). Reply: empty.
+pub const TREE_PICKS: u32 = 65;
+pub const PICKED: &[u8] = b"picked";
 /// The program is as well served with a copy of the file, so the last places are kept for others.
 pub const MAP_OR_COPY: u8 = 2;
 

@@ -89,7 +89,20 @@ So one signature covers everything, and it does not matter which server or cache
 8. Updates: **done.** An app has a newer version when the commit in Flathub's list is not the installed one, and so has a runtime. The installed apps say so, and "Update", "Update all" and the command `apps update` install
    the newer versions like new apps, checked the same way. Nothing is updated unless the user asks. An app that runs keeps the version it started with, also when it is removed: the old folder moves to `/apps/.old` and is
    deleted when no program has it open, at the latest when the package service starts next time. Tried in QEMU: Calculator went on computing and opened its menus after it was removed.
-9. Portals to Toren's own dialogs, and a way for apps to load pictures (see below).
+9. Files that the user picks, with Toren's own dialog ([ADR-0037](0037-powerbox-file-open-and-save.md)). An app asks for them on its bus, at the desktop portal's file chooser. The rules are those for Toren's own apps: the pick is the
+   consent, the app cannot open the dialog without a click or key in its window, it gets what was picked and never sees where that lies, and it loses it when it ends.
+   - **The bus: done** (`linux/bus`, `portal`). It takes "open", "open a folder" and "save", and nothing else of the portal. GTK 4 and GTK 3 on an ordinary Linux machine open and save through it, with `GDK_DEBUG=portals` and
+     `GTK_USE_PORTAL=1`, so the app needs no sign that it runs in Flatpak. Qt has a setting for it too, not tried.
+   - **The file service: done** (`tfs-server/src/picked.rs`). A picked file appears in the app's own tree as `/picked/<number>/<name>`, in folders that are not on the disk, so that a Linux program can read, write and map it like its own. What the user
+     said last about a file decides whether it can be written. A process that locked itself in ([ADR-0063](0063-confining-chromiums-processes.md)) gets a door to the file, which it cannot pass on. The other way, a copy in the app's folder, was left out: a long film would be copied to be
+     looked at, and what was changed would have to find its way back.
+   - **The app: done** (`linux-runtime`, `picks.rs`). The service that an app's programs share passes the bus's question on to the desktop, over the window with the focus, and answers with the path. A question for a whole folder is
+     answered with "failed": a folder leads to every file in it, now and later. Many programs save by writing a second file beside the first and renaming it over that. This is refused here, and those that then write into the file
+     itself can save (GLib does). A program that insists on the second file cannot save outside its own folder yet. What is written into the file itself is lost in part if the program or the computer stops in the middle.
+   - **The desktop: done.** The windows of apps that were started from the Apps menu may ask for a file to open and for a place to save to, nothing else, and the dialog names the app. A file that was opened
+     can be saved to directly (decided 2026-12-26): the dialog says that the app will be able to change it, and has a box for "read only", off by default. The pictures in `/system/assets` are not on the disk and cannot be given to a Linux app. The app keeps the files until its first
+     program has ended, since it can go on saving after its last window has closed. One that was started with `apps run` in a terminal cannot ask yet.
+10. A way for apps to load pictures (see below).
 
 ### What real apps showed
 

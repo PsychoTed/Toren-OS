@@ -23,7 +23,7 @@ from fat16 import fat16
 from toren_qemu import Toren
 
 SAMPLES = pathlib.Path(__file__).resolve().parent / "picture-viewer" / "samples"
-DIALOG = b'powerbox: semantics [Window "Open file"'
+DIALOG = b'powerbox: semantics [Window "Open file: '
 # The trusted dialog ignores keys for half a second after it opens (GUI-171).
 DIALOG_DELAY = 1
 LOGO = "256 × 171"
