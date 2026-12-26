@@ -18,7 +18,8 @@ use libtoren::{
 use toren_linux::shared::{Channel, FileAccess, Member, add_entries, enter, is_of_group};
 use toren_linux::{
     About, Children, Entry, Files, HostError, Info, Kind, Known, Lock, LockOwner, Metadata,
-    Namespaces, News, Node, OpenFile, OpenState, Opened, Processes, Session, Status, Target,
+    Namespaces, News, Node, OpenFile, OpenState, Opened, Processes, Session, Status, Target, Walk,
+    walk_one,
 };
 
 const PROTOCOL: u16 = 0x4C58;
@@ -375,6 +376,23 @@ impl Files for Shared {
         match enter(self.disk.root(), folder, name) {
             Some(node) => Ok((node, self.member.metadata(node)?)),
             None => self.disk.lookup(folder, name),
+        }
+    }
+
+    fn walk(
+        &mut self,
+        folder: Node,
+        known: Option<Metadata>,
+        names: &[&[u8]],
+    ) -> Result<Walk, HostError> {
+        let first = names.first().ok_or(HostError::NotFound)?;
+        if is_of_group(folder) || enter(self.disk.root(), folder, first).is_some() {
+            return walk_one(self, folder, known, names);
+        }
+        match self.disk.walk(folder, known, names) {
+            // As for `metadata`.
+            Err(HostError::Denied) => walk_one(self, folder, known, names),
+            walk => walk,
         }
     }
 

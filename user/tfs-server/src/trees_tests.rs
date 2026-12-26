@@ -10,7 +10,7 @@ use crate::protocol::{
     TREE_CLOSE_DOOR, TREE_CREATE, TREE_CREATE_LINK, TREE_DOOR, TREE_DOOR_FILE, TREE_HOLD,
     TREE_IN_USE, TREE_LIST, TREE_LOOKUP, TREE_MAP, TREE_MODIFIED, TREE_PAGES, TREE_PERMISSIONS,
     TREE_PICKS, TREE_READ, TREE_READ_SHARED, TREE_RELEASE, TREE_REMOVE, TREE_RENAME, TREE_SIZE,
-    TREE_SPACE, TREE_STAT, TREE_SYNC, TREE_WRITE,
+    TREE_SPACE, TREE_STAT, TREE_SYNC, TREE_WALK, TREE_WRITE,
 };
 use crate::service::doors::{MAX_DOOR_FILES, MAX_DOORS};
 use crate::service::kept::Lent;
@@ -325,6 +325,54 @@ fn others_cannot_lose_what_waits() {
     let again = files.create(root, b"f", Kind::File, 0o600);
     assert_eq!(again, Err(HostError::Exists));
     assert_eq!(files.read_file(file, 0, &mut buf), Ok(5));
+}
+
+/// A whole path in one question is as its names one by one, up to the first that is not a folder.
+#[test]
+fn a_walk_is_as_its_steps() {
+    let shared = service();
+    let mut files = open(&shared, 0);
+    let root = files.root();
+    let a = files.create(root, b"a", Kind::Folder, 0o700).unwrap();
+    let b = files.create(a, b"b", Kind::Folder, 0o755).unwrap();
+    files.create(b, b"file", Kind::File, 0o600).unwrap();
+    files.create_link(a, b"link", b"b").unwrap();
+    let long = [b'x'; 255];
+    files.create(b, &long, Kind::Folder, 0o755).unwrap();
+    let many: Vec<&[u8]> = [b"a".as_slice(), b"b"]
+        .into_iter()
+        .chain([long.as_slice(); 20])
+        .collect();
+    let paths: [&[&[u8]]; 8] = [
+        &[b"a"],
+        &[b"a", b"b", b"file"],
+        &[b"a", b"b", b"file", b"more"],
+        &[b"a", b"link", b"file"],
+        &[b"none", b"b"],
+        &[b"a", b"b", b"none"],
+        &[b"a", b"none", b"b"],
+        &many,
+    ];
+    for path in paths {
+        let walk = files.walk(root, None, path).unwrap();
+        assert_eq!(walk.folder, files.metadata(root).unwrap());
+        let (mut folder, mut kind) = (root, Kind::Folder);
+        for (name, found) in path.iter().zip(&walk.found) {
+            assert_eq!(kind, Kind::Folder);
+            assert_eq!(files.lookup(folder, name), Ok(*found));
+            (folder, kind) = (found.0, found.1.kind);
+        }
+        let next = path.get(walk.found.len());
+        let gone = next.is_some_and(|name| {
+            kind == Kind::Folder && files.lookup(folder, name) == Err(HostError::NotFound)
+        });
+        assert_eq!(walk.missing, gone, "{path:?}");
+        let is_whole = walk.found.len() == path.len();
+        assert!(is_whole || gone || kind != Kind::Folder);
+    }
+    let file = files.lookup(b, b"file").unwrap().0;
+    let through = files.walk(file, None, &[b"x"]);
+    assert_eq!(through.unwrap_err(), HostError::NotFolder);
 }
 
 /// When changes are lost after they were answered, the client gets errors from then on, not old data
@@ -1318,7 +1366,7 @@ const ALL_OPS: core::ops::Range<u32> = TREE_LOOKUP..TREE_CLOSE_DOOR + 10;
 fn sample(op: u32, node: Node, writable: bool) -> Vec<u8> {
     let node = node.to_le_bytes();
     let rest: &[&[u8]] = match op {
-        TREE_LOOKUP | TREE_REMOVE => &[b"secret"],
+        TREE_LOOKUP | TREE_WALK | TREE_REMOVE => &[b"secret"],
         TREE_LIST => &[&[0; 4]],
         TREE_READ | TREE_READ_SHARED => &[&[0; 8], &[4, 0, 0, 0]],
         TREE_WRITE => &[&[0; 8], b"evil"],
@@ -1787,11 +1835,23 @@ fn an_app() -> (Shared, Disk<Checked>) {
 }
 
 fn find(files: &mut impl Files, path: &[&[u8]]) -> Result<Node, HostError> {
-    let mut node = files.root();
-    for name in path {
-        node = files.lookup(node, name)?.0;
+    let root = files.root();
+    let mut found = files.metadata(root).map(|metadata| (root, metadata));
+    for (i, name) in path.iter().enumerate() {
+        let (folder, before) = found?;
+        found = files.lookup(folder, name);
+        // The rest of the way in one request leads to the same place, from each folder.
+        if let Ok(walk) = files.walk(folder, None, &path[i..=i]) {
+            assert_eq!(walk.folder, before);
+            assert_eq!(walk.missing, found == Err(HostError::NotFound));
+            assert_eq!(walk.found.first(), found.as_ref().ok());
+        }
     }
-    Ok(node)
+    if let (Ok(last), true) = (&found, path.len() > 1) {
+        let walk = files.walk(root, None, path).unwrap();
+        assert_eq!((walk.found.last(), walk.missing), (Some(last), false));
+    }
+    found.map(|(node, _)| node)
 }
 
 fn contents(files: &mut impl Files, file: Node) -> Result<Vec<u8>, HostError> {
@@ -1855,7 +1915,14 @@ fn a_picked_file_gets_no_other_name() {
     let picked = find(&mut app, &[PICKED]).unwrap();
     let folder = find(&mut app, &[PICKED, b"1"]).unwrap();
     let file = find(&mut app, &[PICKED, b"1", b"notes"]).unwrap();
-    let on_folder = [TREE_STAT, TREE_LOOKUP, TREE_LIST, TREE_HOLD, TREE_RELEASE];
+    let on_folder = [
+        TREE_STAT,
+        TREE_LOOKUP,
+        TREE_WALK,
+        TREE_LIST,
+        TREE_HOLD,
+        TREE_RELEASE,
+    ];
     let on_file = [
         TREE_STAT,
         TREE_READ,

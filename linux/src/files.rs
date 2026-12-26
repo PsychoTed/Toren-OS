@@ -11,6 +11,7 @@ use crate::{
     Counter, End, Entry, Errno, Files, Host, Listener, LockOwner, Node, OpenFile, Opened,
     PairNumber, Passed, Pipe, Pipes, Side, Stream, Watcher,
 };
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use linux_raw_sys::general as raw;
 
@@ -252,9 +253,17 @@ struct Descriptor {
 #[derive(Clone, Debug)]
 pub struct Descriptors {
     table: Vec<Option<Descriptor>>,
-    /// Open files with the number of descriptors for each.
+    /// Open files with the number of descriptors for each, and of calls that wait with it.
     opens: Vec<Option<(Open, usize)>>,
+    /// The open files that the threads' calls wait with, by the thread. They keep them when another thread closes the
+    /// descriptor, or gives its number to another file.
+    waiting: BTreeMap<u32, Kept>,
+    /// Those of the call that is made again now.
+    kept: Kept,
 }
+
+/// A call has at most two: descriptors, and the places of what they stood for in [`Descriptors::opens`].
+type Kept = [Option<(u64, usize)>; 2];
 
 /// Closing any descriptor for a file ends all locks that the program has on it with `fcntl`, also when
 /// it has the file open in another way (POSIX).
@@ -291,6 +300,8 @@ impl Descriptors {
         let mut files = Descriptors {
             table: Vec::new(),
             opens: Vec::new(),
+            waiting: BTreeMap::new(),
+            kept: Kept::default(),
         };
         for output in [None, Some(Stream::Output), Some(Stream::Error)] {
             let (file, flags) = if terminal {
@@ -411,6 +422,7 @@ impl Descriptors {
     /// Close everything.
     pub fn close_all(&mut self, host: &mut impl Host) {
         self.table.clear();
+        self.waiting.clear();
         self.opens
             .drain(..)
             .flatten()
@@ -437,7 +449,59 @@ impl Descriptors {
         }
     }
 
+    /// A call of `thread` is made, perhaps again after it waited.
+    pub(crate) fn begin(&mut self, thread: u32) {
+        self.kept = self.waiting.get(&thread).copied().unwrap_or_default();
+    }
+
+    /// The call of `thread` waits, with these descriptors. It keeps what they stood for when it was made.
+    pub(crate) fn keep(&mut self, thread: u32, descriptors: [Option<u64>; 2]) {
+        self.kept = Kept::default();
+        if self.waiting.contains_key(&thread) {
+            return;
+        }
+        let kept = descriptors.map(|fd| Some((fd?, self.descriptor(fd?).ok()?.open)));
+        if kept == Kept::default() {
+            return;
+        }
+        for (_, place) in kept.into_iter().flatten() {
+            if let Some(Some((_, count))) = self.opens.get_mut(place) {
+                *count = count.saturating_add(1);
+            }
+        }
+        self.waiting.insert(thread, kept);
+    }
+
+    /// The call of `thread` is over.
+    pub(crate) fn end_wait(&mut self, host: &mut impl Host, thread: u32) {
+        self.kept = Kept::default();
+        let kept = self.waiting.remove(&thread).unwrap_or_default();
+        for (_, place) in kept.into_iter().flatten() {
+            if let Some(open) = self.let_go(place) {
+                open.release(host);
+            }
+        }
+    }
+
+    /// No other thread than `thread` is there any more.
+    pub(crate) fn end_other_waits(&mut self, host: &mut impl Host, thread: u32) {
+        let others = self
+            .waiting
+            .keys()
+            .copied()
+            .filter(|other| *other != thread);
+        for other in others.collect::<Vec<_>>() {
+            self.end_wait(host, other);
+        }
+    }
+
     fn descriptor(&self, fd: u64) -> Result<Descriptor, Errno> {
+        if let Some((_, open)) = self.kept.iter().flatten().find(|(kept, _)| *kept == fd) {
+            return Ok(Descriptor {
+                open: *open,
+                close_on_exec: false,
+            });
+        }
         self.table
             .get(index(fd)?)
             .copied()
@@ -497,18 +561,21 @@ impl Descriptors {
         if let Some(slot) = self.table.get_mut(index(fd)?) {
             *slot = None;
         }
-        let slot = self.opens.get_mut(place).ok_or(Errno::EBADF)?;
+        Ok(self.let_go(place))
+    }
+
+    /// One descriptor less, or a call less that waits. Returns the open file when that was the last.
+    fn let_go(&mut self, place: usize) -> Option<Open> {
+        let slot = self.opens.get_mut(place)?;
         match slot {
             Some((_, count)) if *count > 1 => {
                 *count = count.saturating_sub(1);
-                Ok(None)
+                None
             }
             _ => {
-                let closed = slot.take().map(|(open, _)| open);
-                if let Some(closed) = &closed {
-                    self.forget(closed.shared);
-                }
-                Ok(closed)
+                let (closed, _) = slot.take()?;
+                self.forget(closed.shared);
+                Some(closed)
             }
         }
     }

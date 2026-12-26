@@ -401,24 +401,39 @@ impl Process {
         self.open_pair(host, [read, write], limit, close_on_exec, addr)
     }
 
+    /// The flags of a file that is about to be used. Those of a pipe matter only when there is nothing in it, or no room,
+    /// and are asked for then: [`Process::patience`].
+    fn flags_of(host: &mut impl Host, file: &Object, shared: OpenFile, end: End) -> Option<u32> {
+        let is_pipe = file.pipe(end).is_some();
+        (!is_pipe).then(|| host.files().open_state(shared).flags)
+    }
+
+    /// Until when a file with these flags is waited for.
+    fn patience(host: &mut impl Host, flags: Option<u32>, at: At) -> u64 {
+        let flags = flags.unwrap_or_else(|| match at {
+            At::Next(open) => host.files().open_state(open).flags,
+            At::Offset(_) => 0,
+        });
+        if flags & raw::O_NONBLOCK != 0 {
+            0
+        } else {
+            u64::MAX
+        }
+    }
+
     /// Read once. Waits for the first byte from the console or a pipe, unless `flags` has
     /// `O_NONBLOCK`.
     fn read_some(
         &mut self,
         host: &mut impl Host,
         file: &Object,
-        flags: u32,
+        flags: Option<u32>,
         at: At,
         buf: &mut [u8],
     ) -> Result<usize, Errno> {
         // `readv` returns what it has.
         let call = self.call();
-        let deadline = if flags & raw::O_NONBLOCK != 0 || call.now || (call.done != 0 && !call.all)
-        {
-            0
-        } else {
-            u64::MAX
-        };
+        let at_once = call.now || (call.done != 0 && !call.all);
         if let Some(pipe) = file.pipe(End::Read) {
             return loop {
                 if self.call().peek {
@@ -445,11 +460,19 @@ impl Process {
                     }
                     break Ok(received.bytes);
                 }
+                let deadline = match at_once {
+                    true => 0,
+                    false => Self::patience(host, flags, at),
+                };
                 if !self.wait(host, &[Source::PipeReadable(pipe)], deadline)? {
                     break Err(Errno::EAGAIN);
                 }
             };
         }
+        let deadline = match at_once {
+            true => 0,
+            false => Self::patience(host, flags, at),
+        };
         let n = match file {
             Object::Pair(pair, side) => self.read_pair(host, (*pair, *side), deadline, buf)?,
             Object::Console { input: true, .. } => {
@@ -486,7 +509,10 @@ impl Process {
                 At::Next(open) => host.files().read_next(open, *node, buf)?,
                 At::Offset(offset) => self.read_node(host, *node, offset, buf)?,
             },
-            Object::Inet(inet) => self.receive_inet(host, inet, flags, buf)?.0,
+            Object::Inet(inet) => {
+                self.receive_inet(host, inet, flags.unwrap_or_default(), buf)?
+                    .0
+            }
             Object::Folder(_) => return Err(Errno::EISDIR),
             // Epoll; the others are not read here.
             _ => return Err(Errno::EINVAL),
@@ -499,15 +525,11 @@ impl Process {
         &mut self,
         host: &mut impl Host,
         file: &Object,
-        flags: u32,
+        flags: Option<u32>,
         at: At,
         data: &[u8],
     ) -> Result<usize, Errno> {
-        let deadline = if flags & raw::O_NONBLOCK != 0 || self.call().now {
-            0
-        } else {
-            u64::MAX
-        };
+        let at_once = self.call().now;
         if let Some(pipe) = file.pipe(End::Write) {
             return loop {
                 match host.pipes().write(pipe, data, &mut self.call().passed) {
@@ -520,11 +542,20 @@ impl Process {
                         break Err(e.into());
                     }
                 }
+                let deadline = match at_once {
+                    true => 0,
+                    false => Self::patience(host, flags, at),
+                };
                 if !self.wait(host, &[Source::PipeWritable(pipe)], deadline)? {
                     break Err(Errno::EAGAIN);
                 }
             };
         }
+        let deadline = match at_once {
+            true => 0,
+            false => Self::patience(host, flags, at),
+        };
+        let flags = flags.unwrap_or_default();
         match file {
             Object::Pair(pair, side) => self.write_pair(host, (*pair, *side), deadline, data),
             Object::Console {
@@ -576,7 +607,7 @@ impl Process {
             return Err(Errno::EBADF);
         }
         let (file, shared) = (open.object.clone(), open.shared);
-        let flags = host.files().open_state(shared).flags;
+        let flags = Self::flags_of(host, &file, shared, End::Read);
         let start = offset.map_or(At::Next(shared), At::Offset);
         check_user(addr, len)?;
         if matches!(file, Object::Folder(_)) {
@@ -587,13 +618,19 @@ impl Process {
             one_by_one,
         } = file
         {
-            return self.read_counter(host, counter, one_by_one, flags, [addr, len]);
+            return self.read_counter(
+                host,
+                counter,
+                one_by_one,
+                flags.unwrap_or_default(),
+                [addr, len],
+            );
         }
         if let Object::Timer { counter, .. } = file {
-            return self.read_timer(host, counter, flags, [addr, len]);
+            return self.read_timer(host, counter, flags.unwrap_or_default(), [addr, len]);
         }
         if let Object::Watcher(watcher) = file {
-            return self.read_watcher(host, watcher, flags, [addr, len]);
+            return self.read_watcher(host, watcher, flags.unwrap_or_default(), [addr, len]);
         }
         let len = len.min(MAX_TRANSFER);
         let mut buf = Vec::new();
@@ -644,13 +681,13 @@ impl Process {
         done
     }
 
-    /// Write from the program's memory, at `offset` or at the file's own position.
+    /// Write from the program's memory, at `offset` or at the file's own position. What is in several `parts` goes together:
+    /// a reader of the pipe gets no half of what has room in it, nor does another writer come between.
     fn write_at(
         &mut self,
         host: &mut impl Host,
         fd: u64,
-        addr: u64,
-        len: u64,
+        parts: &[[u64; 2]],
         offset: Option<u64>,
     ) -> Reply {
         let open = self.files.get(fd)?;
@@ -658,11 +695,13 @@ impl Process {
             return Err(Errno::EBADF);
         }
         let (file, shared) = (open.object.clone(), open.shared);
-        let flags = host.files().open_state(shared).flags;
+        let flags = Self::flags_of(host, &file, shared, End::Write);
         let start = offset.map_or(At::Next(shared), At::Offset);
-        check_user(addr, len)?;
-        if let Object::Counter { counter, .. } = file {
-            return self.write_counter(host, counter, flags, [addr, len]);
+        for [addr, len] in parts {
+            check_user(*addr, *len)?;
+        }
+        if let (Object::Counter { counter, .. }, [part]) = (&file, parts) {
+            return self.write_counter(host, *counter, flags.unwrap_or_default(), *part);
         }
         if matches!(file, Object::Timer { .. }) {
             return Err(Errno::EINVAL);
@@ -670,22 +709,22 @@ impl Process {
         if matches!(&file, Object::Socket(socket) if socket.connection().is_none()) {
             return Err(Errno::ENOTCONN);
         }
+        let len = parts.iter().map(|[_, len]| *len).sum::<u64>();
         let len = len.min(MAX_TRANSFER);
         let mut buf = Vec::new();
         let mut done = self.already_done(len);
         while done < len {
-            let at = addr.saturating_add(done);
-            let part = self
-                .memory
-                .accessible(at, len.saturating_sub(done).min(CHUNK), false);
-            let step = if part == 0 {
-                Err(Errno::EFAULT)
-            } else {
-                buf.resize(part as usize, 0);
-                self.memory
-                    .read(host, at, &mut buf)
-                    .and_then(|()| self.write_some(host, &file, flags, start.after(done), &buf))
-            };
+            let most = len.saturating_sub(done).min(CHUNK);
+            let step = self.gather(host, parts, done, most, &mut buf);
+            // A pipe takes whole pages up to an address that is not there, and a file every byte.
+            if matches!(file, Object::Pipe { .. }) && (buf.len() as u64) < most {
+                let rest = buf.len().checked_rem(raw::PIPE_BUF as usize).unwrap_or(0);
+                buf.truncate(buf.len().saturating_sub(rest));
+            }
+            let step = step.and_then(|()| match buf.is_empty() {
+                true => Err(Errno::EFAULT),
+                false => self.write_some(host, &file, flags, start.after(done), &buf),
+            });
             match step {
                 Ok(0) => break,
                 Ok(n) => {
@@ -704,6 +743,34 @@ impl Process {
         Ok(done)
     }
 
+    /// Fill `buf` with what is in `parts` after the first `skip` bytes, up to `most` or to what the program may not read.
+    fn gather(
+        &self,
+        host: &mut impl Host,
+        parts: &[[u64; 2]],
+        mut skip: u64,
+        most: u64,
+        buf: &mut Vec<u8>,
+    ) -> Result<(), Errno> {
+        buf.clear();
+        for [addr, len] in parts {
+            let passed = skip.min(*len);
+            skip = skip.saturating_sub(passed);
+            let (at, before) = (addr.saturating_add(passed), buf.len());
+            let wanted = len
+                .saturating_sub(passed)
+                .min(most.saturating_sub(before as u64));
+            let there = self.memory.accessible(at, wanted, false);
+            buf.resize(before.saturating_add(there as usize), 0);
+            let into = buf.get_mut(before..).unwrap_or_default();
+            self.memory.read(host, at, into)?;
+            if there < wanted {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn read(&mut self, host: &mut impl Host, fd: u64, addr: u64, len: u64) -> Reply {
         if self.has_messages(fd) {
             // As on Linux, this asks for nothing.
@@ -719,7 +786,7 @@ impl Process {
         if self.has_messages(fd) {
             return self.send_message(host, fd, &[[addr, len]]);
         }
-        self.write_at(host, fd, addr, len, None)
+        self.write_at(host, fd, &[[addr, len]], None)
     }
 
     pub(crate) fn readv(&mut self, host: &mut impl Host, [fd, vectors, count]: [u64; 3]) -> Reply {
@@ -734,11 +801,19 @@ impl Process {
     }
 
     pub(crate) fn writev(&mut self, host: &mut impl Host, [fd, vectors, count]: [u64; 3]) -> Reply {
-        if !self.has_messages(fd) {
+        let open = self.files.get(fd)?;
+        // Each part is a number of its own.
+        if matches!(open.object, Object::Counter { .. }) {
             return self.vectored(host, fd, vectors, count, Self::write);
         }
+        if !open.writable() {
+            return Err(Errno::EBADF);
+        }
         let parts = self.vectors(host, vectors, count)?;
-        self.send_message(host, fd, &parts)
+        match self.has_messages(fd) {
+            true => self.send_message(host, fd, &parts),
+            false => self.write_at(host, fd, &parts, None),
+        }
     }
 
     /// Check the arguments of `pread64` and `pwrite64`.
@@ -781,7 +856,7 @@ impl Process {
         offset: u64,
     ) -> Reply {
         let offset = self.position(fd, offset)?;
-        self.write_at(host, fd, addr, len, Some(offset))
+        self.write_at(host, fd, &[[addr, len]], Some(offset))
     }
 
     /// `preadv` and `pwritev`: `one` for each buffer, each behind the one before.
@@ -902,7 +977,7 @@ impl Process {
                 let written = match self.write_some(
                     host,
                     &target_file,
-                    target_flags,
+                    Some(target_flags),
                     At::Next(target_open),
                     rest,
                 ) {

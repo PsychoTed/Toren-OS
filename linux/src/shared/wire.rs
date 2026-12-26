@@ -11,8 +11,8 @@ use crate::{
     About, Address, Children, Connect, Connection, Counter, CounterState, Detail, End, Entry,
     FileEvent, Flow, HostError, Info, Kind, Known, Listener, ListenerState, Lock, LockOwner,
     Metadata, News, Node, OpenFile, OpenState, Opened, PairChange, PairNumber, PairState, Passed,
-    Peer, Pipe, PipeState, Server, Session, Side, Source, Status, Stream, Target, Terminal, Timer,
-    Watcher, WatcherState,
+    Peer, Pipe, PipeState, Seen, Server, Session, Side, Source, Status, Stream, Target, Terminal,
+    Timer, Watcher, WatcherState,
 };
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -253,6 +253,7 @@ structures! {
     WatcherState { bytes changes }
     Timer { next interval }
     ListenerState { listening waiting news changes }
+    Seen { pipes counters listeners }
     Connection { receive send peer }
     Peer { name program }
     Info { signal code detail }
@@ -392,10 +393,11 @@ variants! {
         83 Known(pid: pid)
         84 Stop(signal: signal)
         85 NameWriters(pipe: pipe, named: named)
-        86 Look(pipes: pipes, counters: counters)
+        86 Look(0: ends, 1: counters, 2: listeners)
         87 Confine(files: files)
         88 ThreadsEnded(numbers: numbers)
-        89 EndWithParent(signal: signal)
+        89 News
+        90 EndWithParent(signal: signal)
     }
 }
 
@@ -477,6 +479,58 @@ impl<'a> Wire<'a> for Object {
             9 => Object::Pair(Wire::take(from)?, Wire::take(from)?),
             10 => Object::Watcher(Wire::take(from)?),
             _ => return None,
+        })
+    }
+}
+
+/// What every answer ends with, after those to the calls.
+pub struct AnswerEnd {
+    /// What is different from what the process was told since [`Call::WakeMe`]. `None` if it has to ask for everything
+    /// again.
+    pub changed: Option<Vec<(Source, bool)>>,
+    /// Pipes as a reader finds them now, that the process looked at before and that have changed or were read since. It
+    /// has been told that their counts are still the same, as after [`Call::Look`].
+    pub states: Vec<(Pipe, PipeState)>,
+    /// A program watches files.
+    pub watched: bool,
+}
+
+impl AnswerEnd {
+    pub fn put(&self, out: &mut Vec<u8>) {
+        let start = out.len();
+        let changed = self.changed.as_deref().unwrap_or_default();
+        // Usually nothing has changed.
+        let differs = !changed.is_empty() || !self.states.is_empty();
+        if differs {
+            changed.len().put(out);
+            changed.iter().for_each(|one| one.put(out));
+            self.states.put(out);
+            out.len().saturating_sub(start).put(out);
+        }
+        self.watched.put(out);
+        self.changed.is_some().put(out);
+        differs.put(out);
+    }
+
+    /// Take it from the end.
+    pub fn take(answer: &mut Vec<u8>) -> Option<AnswerEnd> {
+        let mut flag = || Some(answer.pop()? != 0);
+        let (differs, listens, watched) = (flag()?, flag()?, flag()?);
+        let (changed, states) = if differs {
+            let (rest, len) = answer.split_last_chunk()?;
+            let len = usize::try_from(u64::from_le_bytes(*len)).ok()?;
+            let start = rest.len().checked_sub(len)?;
+            let mut both = rest.get(start..)?;
+            let both = (Vec::take(&mut both)?, Vec::take(&mut both)?);
+            answer.truncate(start);
+            both
+        } else {
+            Default::default()
+        };
+        Some(AnswerEnd {
+            changed: listens.then_some(changed),
+            states,
+            watched,
         })
     }
 }
@@ -609,10 +663,9 @@ pub enum Call<'a> {
         pipe: Pipe,
     }, // PipeState
     /// The states of all these.
-    Look {
-        pipes: Vec<Pipe>,
-        counters: Vec<Counter>,
-    }, // (Vec<PipeState>, Vec<CounterState>)
+    /// The process, if it asked to be woken, was told then that these have not changed since: for a pipe only as this
+    /// end sees it.
+    Look(Vec<(Pipe, End)>, Vec<Counter>, Vec<Listener>), // Seen
     ReadPipe {
         pipe: Pipe,
         len: u64,
@@ -804,6 +857,8 @@ pub enum Call<'a> {
     },
     /// Wake this process when something changes that a program may wait for. No answer.
     WakeMe,
+    /// Nothing: what is different is in every answer.
+    News,
     /// Held once.
     CreateMemory {
         permissions: u16,

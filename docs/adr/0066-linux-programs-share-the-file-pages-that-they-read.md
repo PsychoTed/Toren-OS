@@ -29,8 +29,9 @@ to give such pages to a process that is not a copy.
 5. **The kernel gets three small additions (ABI 0.83):** `mem_map` with bit 4 makes filled pages that can be lent, `mem_create` with a source makes an object of the
    caller's own pages, and `mem_map` with bit 5 takes the pages of such an object as the program's own. Code needs what it needs in
    ADR-0061: the `new-code` capability and the Linux personality.
-6. **Mappings that are writable from the start stay copies**, and so do all when there is no room. Sharing saves time and memory, and no
-   program depends on it.
+6. **Mappings that are writable from the start share too, while the program has one thread.** They are mapped to read, and made writable after that, so that
+   point 3 holds from the first moment. With several threads another one could write in between and be refused, so there they stay copies. So do all when there
+   is no room. Sharing saves time and memory, and no program depends on it.
 
 ### How much memory it may take
 

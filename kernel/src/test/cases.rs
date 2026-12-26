@@ -541,7 +541,12 @@ fn driver_vm_restart_case() -> ! {
     line(format_args!("driver_vm_restart ready"));
     loop {
         match crate::input::poll_console() {
-            Some(Key::Enter) => line(format_args!("driver_vm_restart killed={}", crate::virtual_guest::host::kill())),
+            Some(Key::Enter) => {
+                let killed = crate::virtual_guest::host::kill();
+                // Not `line`, which writes past the console's lock: another processor says at the same moment that
+                // `vm-host` has ended, and the two lines would mix (DOS-291).
+                crate::println!("TEST: driver_vm_restart killed={killed}");
+            }
             Some(_) => {}
             None => crate::sched::sleep_ms(1),
         }

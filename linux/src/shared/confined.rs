@@ -198,7 +198,8 @@ fn judge(
         | Call::FindLock { .. }
         | Call::CreatePipe { .. }
         | Call::PipeState { .. }
-        | Call::Look { .. }
+        | Call::Look(..)
+        | Call::News
         | Call::ReadPipe { .. }
         | Call::Peek { .. }
         | Call::Shut { .. }

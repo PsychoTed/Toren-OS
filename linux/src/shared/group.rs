@@ -4,16 +4,17 @@ use super::confined;
 use super::folders::{self, Folders, Tree};
 use super::memory::{Memories, Memory, is_in_memory};
 use super::servers::Servers;
-use super::wire::{Call, Wire};
+use super::wire::{AnswerEnd, Call, Wire};
 use crate::files::Hold;
 use crate::pair_calls;
 use crate::ram::{OpenFiles, PipeTable, ProgramTable};
 use crate::system_files::{self, MAX_ARGUMENTS, is_system};
 use crate::{
     Address, Connect, Connection, Counter, End, FileEvent, Files, HostError, LockOwner,
-    MAX_MESSAGE, Node, PairNumber, Passed, Pipe, Pipes, Side, Source, Status, Terminal, Watching,
+    MAX_MESSAGE, Node, PairNumber, Passed, Pipe, PipeState, Pipes, Side, Source, Status, Terminal,
+    Watching,
 };
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use linux_raw_sys::general::SIGKILL;
 
@@ -30,6 +31,9 @@ const MAX_PATH: usize = 4096;
 const MAX_ADDRESS: usize = 108;
 /// What is kept of what a process waits for. A program that waits for more is woken by everything.
 const MAX_ANSWERS: usize = 1 << 14;
+
+/// So many times a process is told the state of a pipe after it has asked once.
+const UNASKED: u8 = 16;
 /// The device number of `/dev/console`.
 const CONSOLE_DEVICE: u32 = 0x501;
 /// The most bytes of one answer. The program asks again for the rest.
@@ -82,7 +86,7 @@ pub(super) struct Process {
     holds: BTreeMap<Hold, u32>,
     /// It wants to be woken when one of these is different, unless it hears that in an answer.
     asked: Option<Asked>,
-    /// One was, and it has not heard it yet.
+    /// One was, and it has not been woken yet.
     has_news: bool,
 }
 
@@ -90,7 +94,15 @@ pub(super) struct Process {
 struct Asked {
     /// The program that asked. Another one in the same process has other children and locks.
     pid: u32,
+    /// As they are now.
     answers: BTreeMap<Source, bool>,
+    /// Those that are not what it was told. It hears them with its next answer.
+    changed: BTreeSet<Source>,
+    /// One of them is ready now, so it was woken, or will be.
+    woken: bool,
+    /// The pipes that it looked at as a reader, and how many more times it is told their state without asking. One that
+    /// it does not wait for any more must not wake it for ever.
+    looked: BTreeMap<Pipe, u8>,
 }
 
 /// Where a call can have changed whether something is ready.
@@ -98,6 +110,8 @@ struct Asked {
 pub(super) enum Touched {
     Pipe(Pipe),
     Counter(Counter),
+    /// Locks, and those who watch files.
+    Files,
     Anything,
 }
 
@@ -116,6 +130,10 @@ impl Touched {
             Touched::Counter(counter) => {
                 let all =
                     Source::CounterChanged(counter, 0)..=Source::CounterChanged(counter, u64::MAX);
+                [Some(all), None, None]
+            }
+            Touched::Files => {
+                let all = Source::WatcherChanged(0, 0)..=Source::NetChanged(0, 0, 0);
                 [Some(all), None, None]
             }
             Touched::Anything => [None, None, None],
@@ -215,6 +233,14 @@ impl Process {
         Ok(Address::Name(name))
     }
 
+    /// Its program knows from an answer whether `source` is ready.
+    fn told(&mut self, source: Source, ready: bool) {
+        if let Some(asked) = &mut self.asked {
+            asked.answers.insert(source, ready);
+            asked.changed.remove(&source);
+        }
+    }
+
     fn may_ask(&self, source: Source) -> Result<(), BadRequest> {
         match source {
             Source::ListenerChanged(listener, _) if self.confined.is_some() => {
@@ -276,8 +302,15 @@ fn touches(call: &Call<'_>) -> Option<Touched> {
         Call::Add { counter, .. }
         | Call::Take { counter, .. }
         | Call::SetTimer { counter, .. }
-        | Call::TakeRings { counter, .. } => Some(Touched::Counter(*counter)),
-        // Also a lock that lets go of a part. Those that make an event for a watcher count after they have.
+        | Call::TakeRings { counter, .. }
+        | Call::Release(Hold::Counter(counter)) => Some(Touched::Counter(*counter)),
+        // Files that were on their way in it are released by a program, one after the other.
+        Call::Release(Hold::End(pipe, _)) => Some(Touched::Pipe(*pipe)),
+        // Also a lock that lets go of a part.
+        Call::Release(Hold::Open(_)) | Call::Lock { .. } | Call::Unlock { .. } => {
+            Some(Touched::Files)
+        }
+        // Those that make an event for a watcher count after they have.
         _ => Some(Touched::Anything),
     }
 }
@@ -314,7 +347,7 @@ pub(super) fn only_looks(call: &Call<'_>) -> bool {
             | Call::FindLock { .. }
             | Call::Space
             | Call::PipeState { .. }
-            | Call::Look { .. }
+            | Call::Look(..)
             | Call::Peek { .. }
             | Call::Counter { .. }
             | Call::Listener { .. }
@@ -332,6 +365,7 @@ pub(super) fn only_looks(call: &Call<'_>) -> bool {
             | Call::Terminal
             | Call::AreReady { .. }
             | Call::WakeMe
+            | Call::News
     )
 }
 
@@ -403,6 +437,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
     pub fn call(&mut self, process: u32, request: &[u8]) -> Result<Vec<u8>, BadRequest> {
         let mut rest = request;
         let mut answer = Vec::new();
+        let mut read = Vec::new();
         while !rest.is_empty() {
             let pid = u32::take(&mut rest).ok_or(BadRequest)?;
             let call = Call::take(&mut rest).ok_or(BadRequest)?;
@@ -413,6 +448,9 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             let of_another = |asked: &mut Asked| asked.pid != pid;
             self.process(process).asked.take_if(of_another);
             self.touched.extend(touches(&call));
+            if let Call::ReadPipe { pipe, .. } = call {
+                read.push(pipe);
+            }
             self.answer(process, pid, call, &mut answer)?;
             self.deliver_signals(pid);
             if self.files.open_files().watches.take_news() {
@@ -420,20 +458,72 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             }
         }
         self.find_news();
-        // For [`Member::set_watched`](super::Member::set_watched), and whether all that the process was told since it
-        // asked to be woken is still so.
+        // What is different from what the process was told since it asked to be woken, and for
+        // [`Member::set_watched`](super::Member::set_watched).
         let watched = self.has_watches();
-        let process = self.processes.get_mut(&process);
-        let still_sleeps = process.is_some_and(|process| {
+        let news = self.processes.get_mut(&process).and_then(|process| {
             process.has_news = false;
-            process.asked.is_some()
+            process
+                .asked
+                .take_if(|asked| asked.answers.len() > MAX_ANSWERS);
+            let asked = process.asked.as_mut()?;
+            asked.woken = false;
+            let changed = core::mem::take(&mut asked.changed).into_iter();
+            let changed = changed.filter_map(|source| {
+                let ready = *asked.answers.get(&source)?;
+                if ready && source.stays_ready() {
+                    // Nothing about it can be new any more.
+                    asked.answers.remove(&source);
+                }
+                Some((source, ready))
+            });
+            Some(changed.collect::<Vec<_>>())
         });
-        (watched, still_sleeps).put(&mut answer);
+        let changed = news
+            .iter()
+            .flatten()
+            .filter_map(|(source, _)| match source {
+                Source::PipeChanged(pipe, End::Read, _) => Some(*pipe),
+                _ => None,
+            });
+        let states = self.states(process, changed.chain(read).collect());
+        let news = AnswerEnd {
+            changed: news,
+            states,
+            watched,
+        };
+        news.put(&mut answer);
         Ok(answer)
     }
 
-    /// Look again at what the processes were told, as far as it was touched. One for which something is different has
-    /// to ask for everything again.
+    /// For [`AnswerEnd::states`]: those of `pipes` that the process looked at.
+    fn states(&mut self, process: u32, pipes: BTreeSet<Pipe>) -> Vec<(Pipe, PipeState)> {
+        let Some(own) = self.processes.get_mut(&process) else {
+            return Vec::new();
+        };
+        let mut states = Vec::new();
+        for pipe in pipes {
+            let holds = own.has(Hold::End(pipe, End::Read)).is_ok();
+            let Some(asked) = own.asked.as_mut() else {
+                break;
+            };
+            match asked.looked.get_mut(&pipe) {
+                Some(left) if *left > 0 && holds => *left = left.saturating_sub(1),
+                Some(_) => {
+                    asked.looked.remove(&pipe);
+                    continue;
+                }
+                None => continue,
+            }
+            let state = self.pipes.state(pipe);
+            let source = Source::PipeChanged(pipe, End::Read, state.reader_changes);
+            own.told(source, false);
+            states.push((pipe, state));
+        }
+        states
+    }
+
+    /// Look again at what the processes were told, as far as it was touched.
     fn find_news(&mut self) {
         let touched = core::mem::take(&mut self.touched);
         self.compare(touched);
@@ -445,7 +535,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
         );
     }
 
-    /// Returns how many have something new.
+    /// Returns how much is new.
     fn compare(&mut self, mut touched: Vec<Touched>) -> usize {
         let mut found = 0usize;
         if touched.contains(&Touched::Anything) {
@@ -455,24 +545,31 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             let Some(asked) = &process.asked else {
                 continue;
             };
-            let mut is_same = |(source, ready): (&Source, &bool)| {
-                // What it does not hold any more can be gone.
-                process.may_ask(*source).is_ok()
-                    && *ready
-                        == is_ready(
-                            &mut self.files,
-                            &mut self.pipes,
-                            &self.programs,
-                            asked.pid,
-                            *source,
-                        )
-            };
-            let mut touched = touched.iter().map(|touched| touched.among(&asked.answers));
-            let all_same = touched.all(|mut told| told.all(&mut is_same));
-            if !all_same {
+            let told = touched.iter().flat_map(|t| t.among(&asked.answers));
+            let (files, pipes) = (&mut self.files, &mut self.pipes);
+            let different = told.filter_map(|(source, told)| {
+                if let Err(e) = process.may_ask(*source) {
+                    return Some(Err(e));
+                }
+                let ready = is_ready(files, pipes, &self.programs, asked.pid, *source);
+                (ready != *told).then_some(Ok((*source, ready)))
+            });
+            let different: Result<Vec<_>, _> = different.collect();
+            let (Ok(different), Some(asked)) = (different, &mut process.asked) else {
+                // What it does not hold any more can be gone. It has to ask for everything again.
                 process.asked = None;
                 process.has_news = true;
                 found = found.saturating_add(1);
+                continue;
+            };
+            found = found.saturating_add(different.len());
+            for (source, ready) in different {
+                asked.answers.insert(source, ready);
+                asked.changed.insert(source);
+                // Nobody sleeps until something is not ready any more.
+                if ready && !asked.woken {
+                    (asked.woken, process.has_news) = (true, true);
+                }
             }
         }
         found
@@ -492,7 +589,8 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
     /// Whether this process waits to be woken.
     pub fn sleeps(&self, process: u32) -> bool {
         let process = self.processes.get(&process);
-        process.is_some_and(|process| process.asked.is_some())
+        let asked = process.and_then(|process| process.asked.as_ref());
+        asked.is_some_and(|asked| !asked.woken)
     }
 
     /// Whether a program watches files. A process that has asked nothing since then does not know it, and
@@ -894,25 +992,43 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                 own.has_pipe(pipe)?;
                 pipes.state(pipe).put(out);
             }
-            Call::Look {
-                pipes: some,
-                counters,
-            } => {
-                some.len().put(out);
-                for pipe in some {
+            Call::Look(ends, counters, listeners) => {
+                // Whoever sees a count knows that it is still the same.
+                ends.len().put(out);
+                for (pipe, end) in ends {
                     own.has_pipe(pipe)?;
-                    pipes.state(pipe).put(out);
+                    let state = pipes.state(pipe);
+                    state.put(out);
+                    own.told(Source::PipeChanged(pipe, end, state.changes(end)), false);
+                    if end == End::Read
+                        && let Some(asked) = &mut own.asked
+                    {
+                        asked.looked.insert(pipe, UNASKED);
+                    }
                 }
                 counters.len().put(out);
                 for counter in counters {
                     own.has(Hold::Counter(counter))?;
-                    pipes.counter(counter).put(out);
+                    let state = pipes.counter(counter);
+                    state.put(out);
+                    own.told(Source::CounterChanged(counter, state.changes), false);
+                }
+                listeners.len().put(out);
+                for listener in listeners {
+                    let state = pipes.listener(listener);
+                    let source = Source::ListenerChanged(listener, state.changes);
+                    own.may_ask(source)?;
+                    state.put(out);
+                    own.told(source, false);
                 }
             }
             Call::ReadPipe { pipe, len } => {
                 own.has(Hold::End(pipe, End::Read))?;
                 let mut buf = piece(len);
                 let received = pipes.read(pipe, &mut buf);
+                if matches!(received, Ok(None)) {
+                    own.told(Source::PipeReadable(pipe), false);
+                }
                 let received = received.map(|received| {
                     let received = received?;
                     own.add_all(&received.passed);
@@ -1193,20 +1309,23 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                     own.may_ask(source)?;
                     let ready = is_ready(files, pipes, &self.programs, pid, source);
                     ready.put(out);
-                    if let Some(asked) = &mut own.asked {
-                        asked.answers.insert(source, ready);
-                    }
+                    own.told(source, ready);
                 }
-                let too_many = |asked: &mut Asked| asked.answers.len() > MAX_ANSWERS;
-                own.asked.take_if(too_many);
             }
             Call::Terminal => self.terminal.put(out),
             Call::SetTerminal { terminal } => self.terminal = terminal,
             Call::Confine { files } => self.confine(process, files)?,
             Call::WakeMe => {
-                let answers = BTreeMap::new();
-                own.asked = Some(Asked { pid, answers });
+                own.asked = Some(Asked {
+                    pid,
+                    answers: BTreeMap::new(),
+                    changed: BTreeSet::new(),
+                    woken: false,
+                    looked: BTreeMap::new(),
+                });
             }
+            // It is in every answer.
+            Call::News => {}
         }
         Ok(())
     }
