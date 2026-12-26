@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Files that are only memory (`memfd_create`). The group has them, so they never reach the host's disk,
+//! Files that are only memory (`memfd_create`, and those in [`folders`](super::folders)). The group has them, so they never reach the host's disk,
 //! and programs map the same pages.
 
 use crate::{HostError, Kind, Metadata, Node};
@@ -8,8 +8,8 @@ use alloc::collections::BTreeMap;
 use core::ops::Range;
 use linux_raw_sys::general as raw;
 
-/// In the number of every such file, and in no other [`Node`].
-const MARK: Node = 1 << 63;
+/// In the number of every such file or folder, and in no other [`Node`].
+pub(super) const MARK: Node = 1 << 63;
 /// Pieces start at multiples of this.
 const STEP: u64 = 64 << 10;
 /// The longest piece. More makes the next one.
@@ -22,7 +22,7 @@ const SEALS: u32 = raw::F_SEAL_SEAL
     | raw::F_SEAL_EXEC;
 const EXECUTE: u16 = 0o111;
 
-/// Whether the group has this file, and not the host.
+/// Whether the group has this file or folder in memory, and not the host.
 pub fn is_in_memory(node: Node) -> bool {
     node & MARK != 0
 }
@@ -50,6 +50,8 @@ struct File<M> {
     maker: Option<u32>,
     /// How often programs hold it.
     holds: u32,
+    /// How many names it has. It is there until it has none and nobody holds it.
+    names: u32,
     size: u64,
     permissions: u16,
     modified: u64,
@@ -261,11 +263,28 @@ impl<M: Memory> Memories<M> {
 
     /// An empty file, held once. `maker` is the process that it is for, `None` for the group itself.
     pub fn create(&mut self, maker: Option<u32>, permissions: u16, seals: u32, now: u64) -> Node {
+        self.add(maker, permissions, seals, now, [1, 0])
+    }
+
+    /// An empty file with one name that nobody holds. As on Linux, it cannot be sealed.
+    pub fn create_named(&mut self, maker: u32, permissions: u16, now: u64) -> Node {
+        self.add(Some(maker), permissions, raw::F_SEAL_SEAL, now, [0, 1])
+    }
+
+    fn add(
+        &mut self,
+        maker: Option<u32>,
+        permissions: u16,
+        seals: u32,
+        now: u64,
+        [holds, names]: [u32; 2],
+    ) -> Node {
         let node = MARK | self.made;
         self.made = self.made.wrapping_add(1);
         let file = File {
             maker,
-            holds: 1,
+            holds,
+            names,
             size: 0,
             permissions,
             modified: now,
@@ -289,9 +308,31 @@ impl<M: Memory> Memories<M> {
     pub fn release(&mut self, node: Node) {
         if let Ok(file) = self.file(node) {
             file.holds = file.holds.saturating_sub(1);
-            if file.holds == 0 {
-                self.files.remove(&node);
-            }
+            self.drop_unused(node);
+        }
+    }
+
+    pub fn add_name(&mut self, node: Node) -> Result<(), HostError> {
+        let file = self.file(node)?;
+        // One that has lost its last name does not get another.
+        if file.names == 0 {
+            return Err(HostError::NotFound);
+        }
+        file.names = file.names.saturating_add(1);
+        Ok(())
+    }
+
+    pub fn lose_name(&mut self, node: Node) {
+        if let Ok(file) = self.file(node) {
+            file.names = file.names.saturating_sub(1);
+            self.drop_unused(node);
+        }
+    }
+
+    fn drop_unused(&mut self, node: Node) {
+        let file = self.files.get(&node);
+        if file.is_some_and(|file| file.holds == 0 && file.names == 0) {
+            self.files.remove(&node);
         }
     }
 
@@ -301,7 +342,7 @@ impl<M: Memory> Memories<M> {
             kind: Kind::File,
             size: file.size,
             permissions: file.permissions,
-            links: 0,
+            links: file.names,
             modified: file.modified,
         })
     }

@@ -83,6 +83,12 @@ const NOWHERE_PATH: &str = "nowhere#";
 /// The root folder of a program that has locked itself in ([`Process::chroot`]): nothing is there, and never will be.
 pub const NOWHERE: Node = MARK | (PLACES.len() as u64 - 1);
 
+/// `/proc/mounts`.
+const MOUNTS: &str = "toren / tfs rw,relatime 0 0\n\
+    tmpfs /dev tmpfs rw,relatime 0 0\n\
+    tmpfs /run tmpfs rw,relatime 0 0\n\
+    proc /proc proc rw,relatime 0 0\n";
+
 /// What a program can write, if it is about itself.
 const WRITABLE: &[&str] = &["#/gid_map", "#/setgroups", "#/uid_map"];
 
@@ -524,7 +530,7 @@ impl Process {
             "#/uid_map" if own => self.rights.map_text(Ids::Users, self.config.user).into(),
             "#/setgroups" if own => self.rights.setgroups_text().into(),
             "#/maps" if own => self.maps().into_bytes(),
-            "#/mounts" => "toren / tfs rw,relatime 0 0\nproc /proc proc rw,relatime 0 0\n".into(),
+            "#/mounts" => MOUNTS.into(),
             // With the device numbers that `stat` gives.
             "#/mountinfo" => concat!(
                 "1 1 0:1 / / rw,relatime - tfs toren rw\n",

@@ -179,6 +179,11 @@ sees only that tree; `/dev/null`, `/dev/zero`, `/dev/random`, `/dev/urandom`, `/
 `/proc/self` with `/proc/self/exe` are answered by the library, and so are open files by number (`/dev/stdin`,
 `/dev/fd/3`, `/proc/self/fd/3`).
 
+`/run` and `/dev/shm` are only memory, as on Linux, and belong to the service that the programs of one `linux` command share
+([ADR-0054](adr/0054-files-in-memory-belong-to-the-programs-service.md)). So `shm_open` and `sem_open` work. Two commands do not
+see each other's, and all of it is gone when the command ends. A folder `/linux/run` or `/linux/dev` on the disk does not show.
+A rename or a hard link between them and the disk gets `EXDEV`.
+
 TFS stores what a host over it needs: inodes, several names per file, atomic rename, changed times that
 can be set (`cp -p`, `tar` and `make` do that), symbolic links and permission bits. Owners are not
 needed: everything belongs to the program's one user, and giving a file away is refused.
