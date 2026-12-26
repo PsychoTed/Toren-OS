@@ -1389,6 +1389,21 @@ impl Process {
         Ok(0)
     }
 
+    /// The files here have no handles, as those of some file systems on Linux. libudev asks, and does without.
+    pub(crate) fn name_to_handle(
+        &self,
+        host: &mut impl Host,
+        at: u64,
+        path: u64,
+        flags: u64,
+    ) -> Reply {
+        let flags = int(flags);
+        let follow = flags & raw::AT_SYMLINK_FOLLOW != 0;
+        let how = if follow { 0 } else { raw::AT_SYMLINK_NOFOLLOW };
+        self.path_stat(host, at, path, flags & !raw::AT_SYMLINK_FOLLOW | how)?;
+        Err(Errno::EOPNOTSUPP)
+    }
+
     fn path_stat(
         &self,
         host: &mut impl Host,
@@ -2267,6 +2282,22 @@ pub mod tests {
     }
 
     /// `tcgetattr`, `tcsetattr` and `tcflush`, and what they change for reading.
+    #[test]
+    fn files_have_no_handles() {
+        let mut host = TestHost::default();
+        let mut p = start(&mut host);
+        for (path, flags, errno) in [
+            (&b"/\0"[..], 0, Errno::EOPNOTSUPP),
+            (b"/\0", raw::AT_SYMLINK_FOLLOW, Errno::EOPNOTSUPP),
+            (b"/not-there\0", 0, Errno::ENOENT),
+            (b"/\0", 1, Errno::EINVAL),
+        ] {
+            p.memory.write(&mut host, DATA, path).unwrap();
+            let answer = p.name_to_handle(&mut host, HERE, DATA, flags.into());
+            assert_eq!(answer, Err(errno));
+        }
+    }
+
     #[test]
     fn terminal() {
         let mut host = TestHost::default();
