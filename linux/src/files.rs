@@ -182,6 +182,8 @@ pub struct Open {
     /// The folder's contents, read when the program starts to list it, so that removing files
     /// while listing never skips one.
     pub listing: Option<Vec<Entry>>,
+    /// Where it was when this program opened it. Empty if it had no name, or if another program did.
+    pub path: Vec<u8>,
 }
 
 impl Open {
@@ -202,6 +204,7 @@ impl Open {
             flags: flags & !CHANGEABLE,
             shared,
             listing: None,
+            path: Vec::new(),
         }
     }
 
@@ -216,6 +219,7 @@ impl Open {
         self.hold(host);
         Passed(Open {
             listing: None,
+            path: Vec::new(),
             ..self.clone()
         })
     }

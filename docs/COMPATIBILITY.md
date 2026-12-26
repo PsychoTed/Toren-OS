@@ -395,6 +395,10 @@ Programs lock themselves in with these on Linux, and Chromium does
   the keyboard and the terminal from the process, for good and for all that it starts. It keeps what it has open, through a way to single files, and what
   others send it. What it writes to the terminal goes nowhere. What the runtime had in its memory of files and messages from before is wiped. Every other `chroot` gets
   `EPERM`, also one to an empty folder by the first program of the command.
+* **`/usr/bin/bwrap`** is the library's own, whether the runtime has one or not (`linux/src/bubblewrap.rs`): it starts the program with that lock on, taken after the loader (`ld.so`) has put the libraries in memory
+  and before the program's first instruction. It understands the options that glycin uses for the helpers that read pictures. `--unshare-all` has to be among them, and `--share-net`, `--bind` and those that are not known are not served.
+  The program finds none of the folders that the options name. `--seccomp` is taken and not used, see the next point.
+* **`PR_SET_PDEATHSIG`** works, but the parent is the whole program, not the thread that started the child.
 * **`seccomp`** gets `EINVAL` too. Instead, when a Linux program has locked itself in, the runtime gives up the Toren kernel calls it no longer needs
   (`give_up_syscalls`, syscall 59, [ADR-0063](adr/0063-confining-chromiums-processes.md) step 6): from then on each returns `NOT_SUPPORTED`, for the process and
   for every copy it makes, and the confined code, its own runtime included, cannot take them back. This is Toren's equivalent of a seccomp filter, with a fixed

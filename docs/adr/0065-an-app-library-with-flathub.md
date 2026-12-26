@@ -102,7 +102,11 @@ So one signature covers everything, and it does not matter which server or cache
    - **The desktop: done.** The windows of apps that were started from the Apps menu may ask for a file to open and for a place to save to, nothing else, and the dialog names the app. A file that was opened
      can be saved to directly (decided 2026-12-26): the dialog says that the app will be able to change it, and has a box for "read only", off by default. The pictures in `/system/assets` are not on the disk and cannot be given to a Linux app. The app keeps the files until its first
      program has ended, since it can go on saving after its last window has closed. One that was started with `apps run` in a terminal cannot ask yet.
-10. A way for apps to load pictures (see below).
+10. **Pictures that apps load: done.** GTK's programs hand each picture to a helper (glycin), so that a faulty or hostile picture meets only a program that can do nothing. They start it through `bwrap`, which builds a tree of files for it with
+    Linux's mount namespaces. Toren has none, but it has a stronger lock ([ADR-0063](0063-confining-chromiums-processes.md)): `chroot` to an empty folder leaves a program only what it has open or in memory. So Toren's Linux layer does the work of `/usr/bin/bwrap` itself
+    (`linux/src/bubblewrap.rs`): the helper starts in place of `bwrap`, its loader puts the libraries in memory, and before its first own instruction it is locked in, without files, network or names of other programs. If the lock fails, the helper ends, and never runs without it.
+    Only what glycin asks for is understood. Whoever asks for more, such as a network or files to write to, finds no `bwrap` of Toren's. **What is lost:** the helper cannot open fonts, so letters inside SVG pictures are drawn as boxes.
+    Flatpak's own way, to ask its portal to start the helper, was left out: programs take it only when they see that they run in Flatpak, and then they expect all its portals.
 
 ### What real apps showed
 
@@ -117,7 +121,7 @@ The apps ran on Toren in QEMU, unchanged, with the files that they and their run
 | GNOME Text Editor, GNOME Clocks | GNOME 51 | The window opens. Nothing more was tried |
 | KCalc | KDE 6.11 | The window opens |
 | KMines | KDE 6.11 | The window opens, but only with a session bus (`dbus-daemon` from the GNOME runtime, added by hand) and a user in `/etc/passwd` |
-| Mousepad | freedesktop 26.08 | Not tried. It ends on Linux too when it is started like this: the runtime loads pictures in a second program inside a sandbox, and asks `bwrap` or Flatpak's portal for that |
+| Mousepad | freedesktop 26.08 | The window opens, since step 10. Before that it ended, because it found no `bwrap` to start the helper for its pictures with |
 
 The same day `apps install org.gnome.Calculator` on Toren in QEMU fetched, checked and installed the app and the whole GNOME runtime (373 MB), from a copy of Flathub's files on the
 test machine, because QEMU had no way out to the internet. It took about 17 minutes, in an emulated processor; a real computer has not been measured. With step 4,

@@ -538,6 +538,10 @@ impl Processes for Shared {
         self.member.new_session()
     }
 
+    fn end_with_parent(&mut self, signal: u32) {
+        self.member.end_with_parent(signal);
+    }
+
     fn send(&mut self, target: Target, info: Info) -> Result<(), HostError> {
         // It can be for this program too.
         self.signals = true;

@@ -26,6 +26,8 @@ struct Program {
     threads: BTreeSet<u32>,
     /// Each for one thread or for the program.
     signals: VecDeque<(Option<u32>, Info)>,
+    /// What it gets when its parent ends, 0 for none.
+    orphan_signal: u32,
     ended: Option<Status>,
     stopped: bool,
     /// It was stopped or continued, and the parent has not asked.
@@ -79,6 +81,7 @@ impl ProgramTable {
             session: first,
             threads: BTreeSet::new(),
             signals: VecDeque::new(),
+            orphan_signal: 0,
             ended: None,
             stopped: false,
             news: None,
@@ -153,6 +156,7 @@ impl ProgramTable {
             session,
             threads: BTreeSet::new(),
             signals: VecDeque::new(),
+            orphan_signal: 0,
             ended: None,
             stopped: false,
             news: None,
@@ -300,6 +304,10 @@ impl ProgramTable {
             let watches = |p: &Program| p.group != group && p.session == member.session;
             member.ended.is_none() && parent.is_some_and(watches)
         })
+    }
+
+    pub fn end_with_parent(&mut self, pid: u32, signal: u32) {
+        self.get(pid).orphan_signal = signal;
     }
 
     pub fn new_session(&mut self, pid: u32) -> Result<(), HostError> {
@@ -519,10 +527,12 @@ impl ProgramTable {
         // The first program of a namespace takes care of the orphans there.
         let heir = first.filter(|first| self.runs(*first)).unwrap_or(0);
         let mut inherited = Vec::new();
+        let mut told = Vec::new();
         self.programs.retain(|child, program| {
             let orphan = program.parent == pid;
             if orphan {
                 program.parent = heir;
+                told.push((*child, program.orphan_signal));
                 inherited.extend(program.ended.map(|status| (*child, status)));
             }
             !orphan || heir != 0 || program.ended.is_none()
@@ -534,6 +544,15 @@ impl ProgramTable {
         }
         if first == Some(pid) {
             self.end_namespace(pid);
+        }
+        for (child, signal) in told {
+            let info = Info {
+                signal,
+                code: raw::SI_KERNEL as i32,
+                detail: Detail::None,
+            };
+            // Those that have ended, or that asked for no signal, get none.
+            self.deliver(pid, child, None, info);
         }
         if self.programs.contains_key(&parent) {
             self.tell_parent(pid, News::Ended(status));
