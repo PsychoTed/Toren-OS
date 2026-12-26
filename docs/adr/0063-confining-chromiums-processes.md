@@ -99,6 +99,8 @@ check in the library stops nobody. Limits that hold are in other processes and i
    server, and to send on a file that it does not have. Each has to fail. Then Chromium itself starts without `--no-sandbox`, and its renderers' tables are compared with the same list.
 6. The kernel: giving up system calls (point 6), with the same test for each call that is gone.
 
+All six steps are built. Step 6 is `give_up_syscalls` (syscall 59, ABI 0.82): a Linux program that has locked itself in gives up the kernel calls it no longer needs, for good and for every copy it makes. The hostile test (step 5) now checks that each given-up call returns `NOT_SUPPORTED` after the lock, in the locked process and in a copy it starts. With the lock complete, the rule in point 7 applies: no menu entry or start script passes `--no-sandbox`. The list of calls a confined browser actually keeps, and separate lists for the GPU and network processes, are a later refinement (see "what not").
+
 ## What this protects against, and what not
 
 If a page takes over its renderer, it has what the browser process gives that page, and the files, network, terminal and windows of others are out of reach. Not covered:

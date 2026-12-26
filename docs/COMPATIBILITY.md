@@ -205,8 +205,9 @@ cannot change itself, its runtime or another app, whatever happens in its proces
 (`user/linux-runtime/src/files.rs`): a node's number says which of them it is in. As between disks on Linux, a rename or a hard
 link from one to another gets `EXDEV`. At every start the runtime makes what is missing in `/` (`app.rs` there): the links
 `/bin`, `/lib` and so on into `/usr`, a user in `/etc/passwd`, a `machine-id` that is another one in each app, and a link in
-`/etc` to each of the runtime's settings. It reaches the internet only if it says that it wants to (`shared=network`). A program in an app cannot lock
-itself in yet as Chromium's do ([ADR-0063](adr/0063-confining-chromiums-processes.md)): a door leads to the files of one capability.
+`/etc` to each of the runtime's settings. It reaches the internet only if it says that it wants to (`shared=network`). A program in an app that
+locks itself in as Chromium's do ([ADR-0063](adr/0063-confining-chromiums-processes.md)) loses all four capabilities, and gets
+a door to single files in place of each.
 
 Each app also has **a session bus of its own** (D-Bus, `linux/bus`), at `/run/flatpak/bus` as in Flatpak. KDE's programs end at once
 without one. The service that the app's processes share answers for it, like for the window server, but without a thread of
@@ -347,7 +348,7 @@ The service can mark a process as confined, for good and for all that it starts
 ([ADR-0063](adr/0063-confining-chromiums-processes.md), step 1; `linux/src/shared/confined.rs`). It then answers that process
 only about what it holds already: open files, for reading or writing as whoever sent them had them open, pipes and its own children. Finding files, named sockets,
 the window server and all other programs are refused. It can get a capability for exactly those of its files that are on the disk (a *door*,
-step 2; [user/README.md](../user/README.md)), which takes the place of the one for the whole folder. No Linux call uses the mark yet.
+step 2; [user/README.md](../user/README.md)), which takes the place of the one for the whole folder. `chroot` sets the mark (below).
 
 What only one process has stays there, so a program without children needs no messages for its files. A thread that waits looks
 again when the service says that something changed. One that computes hears of a signal from another program after 20 ms at the latest.
@@ -384,7 +385,10 @@ Programs lock themselves in with these on Linux, and Chromium does
   the keyboard and the terminal from the process, for good and for all that it starts. It keeps what it has open, through a way to single files, and what
   others send it. What it writes to the terminal goes nowhere. What the runtime had in its memory of files and messages from before is wiped. Every other `chroot` gets
   `EPERM`, also one to an empty folder by the first program of the command.
-* **`seccomp`** gets `EINVAL` too. Toren is to have its own limit on kernel calls (step 6).
+* **`seccomp`** gets `EINVAL` too. Instead, when a Linux program has locked itself in, the runtime gives up the Toren kernel calls it no longer needs
+  (`give_up_syscalls`, syscall 59, [ADR-0063](adr/0063-confining-chromiums-processes.md) step 6): from then on each returns `NOT_SUPPORTED`, for the process and
+  for every copy it makes, and the confined code, its own runtime included, cannot take them back. This is Toren's equivalent of a seccomp filter, with a fixed
+  list instead of a program the kernel runs.
 * Differences: a map to another number, such as `unshare --map-root-user`, is refused (`EPERM`), and a program cannot write the map of its child.
   In a namespace for numbers all but the first program have numbers that do not begin at 2, and `SO_PEERCRED` gives the
   number outside for a program that was started there later, where Linux gives 0. `unshare` does not know `CLONE_NEWPID` and `CLONE_NEWNET`.

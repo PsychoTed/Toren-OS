@@ -880,6 +880,26 @@ impl Display {
         );
     }
 
+    /// An app's own icon, `size` wide and high.
+    #[cfg(target_os = "none")]
+    pub fn picture(&self, x: u32, y: u32, size: u32, picture: &crate::picture::Picture) {
+        let area = self.physical(Rect(x, y, size, size));
+        let Some(Rect(left, top, width, height)) = self
+            .clipped(area)
+            .and_then(|rect| rect.intersect(Rect(0, 0, self.drawn().width, self.drawn().height)))
+        else {
+            return;
+        };
+        for row in top..top + height {
+            for column in left..left + width {
+                let at = ((column - area.0) as usize, (row - area.1) as usize);
+                let background = self.decode_rgb(self.staged(column, row));
+                let rgb = crate::picture::over(picture, at, area.2 as usize, background);
+                self.write_pixel(column, row, &self.encode_rgb(rgb));
+            }
+        }
+    }
+
     pub fn mask(&self, x: u32, y: u32, color: [u8; 3], mask: &[u8; 12900]) {
         let area = self.physical(Rect(x, y, 20, 20));
         // Pick the smallest pre-rendered raster covering this fractional scale.
@@ -906,11 +926,7 @@ impl Display {
                 if alpha == 0 {
                     continue;
                 }
-                let old = self.staged(column, row);
-                let background = self.channels.map(|(shift, bits)| {
-                    let mask = (1u32 << bits) - 1;
-                    ((((old >> shift) & mask) * 255 + mask / 2) / mask) as u8
-                });
+                let background = self.decode_rgb(self.staged(column, row));
                 let rgb = core::array::from_fn(|i| {
                     ((u16::from(color[i]) * alpha + u16::from(background[i]) * (255 - alpha) + 127)
                         / 255) as u8
@@ -918,6 +934,13 @@ impl Display {
                 self.write_pixel(column, row, &self.encode_rgb(rgb));
             }
         }
+    }
+
+    fn decode_rgb(&self, pixel: u32) -> [u8; 3] {
+        self.channels.map(|(shift, bits)| {
+            let mask = (1u32 << bits) - 1;
+            ((((pixel >> shift) & mask) * 255 + mask / 2) / mask) as u8
+        })
     }
 
     fn encode_rgb(&self, rgb: [u8; 3]) -> [u8; 4] {

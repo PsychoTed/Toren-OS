@@ -56,6 +56,8 @@ mod blockproto;
 #[cfg_attr(not(any(target_os = "none", toren)), allow(dead_code))]
 // only the host tests use it there
 mod access;
+#[cfg(any(test, target_os = "none", toren))]
+mod ahead;
 #[cfg(any(target_os = "none", toren))]
 mod block;
 #[cfg_attr(not(any(target_os = "none", toren)), allow(dead_code))]
@@ -78,6 +80,7 @@ mod peak;
 #[cfg(any(target_os = "none", toren))]
 mod target {
     use crate::access::{self, Access};
+    use crate::ahead::ReadsAhead;
     use crate::block::BlockClient;
     use crate::protocol::{
         self, ERR_MALFORMED, FAILURE, SHARED_BYTES, TREE_DOOR, TREE_MAP, TREE_PAGES, TREE_READ,
@@ -1165,7 +1168,7 @@ mod target {
     /// The pool's device: one type for both, so TFS is compiled once.
     enum Device {
         Ram(MemDevice),
-        Disk(BlockClient),
+        Disk(ReadsAhead<BlockClient>),
     }
 
     impl BlockDevice for Device {
@@ -1201,6 +1204,11 @@ mod target {
         }
     }
 
+    fn on_disk(disk: BlockClient) -> Device {
+        let most = crate::blockproto::WINDOW_BYTES as usize;
+        Device::Disk(ReadsAhead::new(disk, most))
+    }
+
     /// The pool on the disk behind `block`, or `None` (with a console line saying why) when
     /// there is no disk or it may not or cannot be used.
     fn open_disk(block: Handle) -> Option<Opened> {
@@ -1228,9 +1236,9 @@ mod target {
         match kind {
             DiskKind::Tfs if sealed(&mut disk) => {
                 say("tfs-server: the TFS pool on the disk is encrypted: locked until unlocked\n");
-                Some(Opened::Locked(Device::Disk(disk)))
+                Some(Opened::Locked(on_disk(disk)))
             }
-            DiskKind::Tfs => match Service::mount(Device::Disk(disk), now) {
+            DiskKind::Tfs => match Service::mount(on_disk(disk), now) {
                 Ok(service) => {
                     say("tfs-server: mounted TFS volume 'home' from disk\n");
                     crate::block::mounted(block);
@@ -1270,7 +1278,7 @@ mod target {
                     "tfs-server: the disk is marked as a Toren scratch disk: formatting it as a new TFS pool\n"
                 });
                 let seed = seed()?;
-                match Service::create(Device::Disk(disk), seed, now) {
+                match Service::create(on_disk(disk), seed, now) {
                     Ok(service) => {
                         say("tfs-server: TFS volume 'home' created on disk\n");
                         Some(Opened::Service(Box::new(service)))

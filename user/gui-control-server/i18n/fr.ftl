@@ -2,6 +2,7 @@
 # Bureau (gui-control-server) : arborescence du menu Démarrer, ADR-0031 section 2.
 
 menu-group-programs = Programmes
+menu-group-linux = Applis Linux
 menu-group-places = Emplacements
 menu-group-settings = Paramètres
 menu-group-power = Alimentation
@@ -76,3 +77,8 @@ window-trusted-mark = Système
 
 # Une application a planté (DOS-202). { $app } est son nom dans le menu.
 app-stopped-unexpectedly = { $app } s'est arrêté de manière inattendue
+
+linux-app-running = { $app } est déjà en cours d'exécution
+linux-app-full = { $app } ne peut pas démarrer : quatre applis Linux sont déjà ouvertes
+linux-app-gone = { $app } n'est plus installé
+linux-app-failed = { $app } n'a pas pu démarrer

@@ -334,9 +334,9 @@ pub(super) fn open_tree(
 }
 
 /// Read a whole file from the file service into a new memory object. Its own function, so that the
-/// message is not on the stack while the program starts.
+/// message is not on the stack while the program starts. `most`: how long it may be.
 #[inline(never)]
-fn read_file(tfs: Handle, path: &str) -> Result<(OwnedHandle, u64), Failed> {
+pub(super) fn read_file(tfs: Handle, path: &str, most: u64) -> Result<(OwnedHandle, u64), Failed> {
     let mut file: Option<(OwnedHandle, Mapping, u64)> = None;
     let mut at = 0;
     loop {
@@ -347,6 +347,9 @@ fn read_file(tfs: Handle, path: &str) -> Result<(OwnedHandle, u64), Failed> {
         let (size, data) = reply.split_first_chunk().ok_or(Error::InvalidArgument)?;
         let size = u64::from_le_bytes(*size);
         if file.is_none() {
+            if size > most {
+                return Err(Failed::File(protocol::ERR_TOO_LARGE));
+            }
             let object = mem_create(size.div_ceil(PAGE).max(1))?;
             let map = Mapping::object(object.handle(), PROGRAM_AT, true)?;
             file = Some((object, map, size));
@@ -678,7 +681,7 @@ impl Shell {
         let file = if inside.is_some() {
             starter(tfs, name)?
         } else if name.starts_with('/') {
-            read_file(tfs, name)?
+            read_file(tfs, name, u64::MAX)?
         } else {
             launch::image(launcher, name)?
         };
