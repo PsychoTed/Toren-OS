@@ -1,6 +1,6 @@
 # ADR-0066: Linux programs of one command share the file pages that they read
 
-- **Status:** Proposal
+- **Status:** Decided (John, 2026-12-26)
 - **Type:** Kernel interface, security policy, performance
 - **Supplements:** [ADR-0050](0050-a-copy-of-a-process-shares-its-pages.md), [ADR-0052](0052-the-file-service-owns-shared-file-pages.md),
   [ADR-0061](0061-files-are-loaded-when-a-program-touches-them.md), [ADR-0063](0063-confining-chromiums-processes.md)
