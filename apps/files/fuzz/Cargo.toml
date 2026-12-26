@@ -1,0 +1,31 @@
+[package]
+name = "files-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+libfuzzer-sys = "0.4.13"
+toren-gui = { path = "../../../gui", default-features = false, features = ["app", "bundled-font"] }
+toren-i18n = { path = "../../../gui/i18n" }
+toren-time = { path = "../../../user/toren-time" }
+
+[build-dependencies]
+toren-i18n = { path = "../../../gui/i18n" }
+
+[workspace]
+
+[[bin]]
+name = "names"
+path = "fuzz_targets/names.rs"
+test = false
+doc = false
+bench = false
+
+[profile.release]
+overflow-checks = true

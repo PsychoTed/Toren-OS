@@ -594,6 +594,7 @@ impl Process {
             nr::__NR_newfstatat => self.stat(host, a, b, c, d),
             nr::__NR_fstat => self.fstat(host, a, b),
             nr::__NR_statx => self.statx(host, a, b, c, d, e),
+            nr::__NR_name_to_handle_at => self.name_to_handle(host, a, b, e),
             nr::__NR_setxattr | nr::__NR_getxattr | nr::__NR_listxattr | nr::__NR_removexattr => {
                 self.attributes(host, a, Attributes::Follow)
             }

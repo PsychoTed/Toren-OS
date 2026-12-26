@@ -137,6 +137,8 @@ impl ProgramTable {
         let mut firsts = program.firsts.clone();
         let (group, session) = (program.group, program.session);
         let group_firsts = program.group_firsts.clone();
+        // Until it introduces itself.
+        let about = program.about.clone();
         if first && firsts.len() >= MAX_DEPTH {
             return Err(HostError::NoSpace);
         }
@@ -158,7 +160,7 @@ impl ProgramTable {
             ended: None,
             stopped: false,
             news: None,
-            about: About::default(),
+            about,
         }))
     }
 

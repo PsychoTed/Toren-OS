@@ -50,6 +50,7 @@ RUNS = [
     ("linux-memory", [], 60, ""),
     ("linux-shared", ["toren"], 60, ""),
     ("linux-memfd", [], 60, ""),
+    ("linux-shm", [], 60, ""),
     ("linux-clock", [], 60, ""),
     ("linux-threads", ["first-ends"], 30, ""),
     ("linux-threads", ["exit"], 30, ""),
