@@ -1,0 +1,2 @@
+### Fixed
+- **A tab in Chromium could freeze for good** (DOS-290, #1000): the page stood still and took no text, while the browser's own buttons still worked. When a program wrote to a page of generated code that nobody had touched yet, the Linux layer took it for a page that another thread was just loading, and let the program try again for ever. It now asks whether the page allows what the program did. A program that writes to a new page that is only for reading gets its signal again instead of hanging.

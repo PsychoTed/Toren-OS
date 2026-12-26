@@ -233,9 +233,12 @@ extern "C" fn begin(startup: u64) -> ! {
         hwcap: core::arch::x86_64::__cpuid(1).edx,
         clock,
         release: "5.15.0-toren",
-        // ADR-0068: a memory cap for the browser and apps (real size up to 8 GiB, 8 GiB above) is not
-        // turned on yet; it waits on a measurement of whether an 8 GiB cap hurts a machine with more.
-        memory_cap: None,
+        // ADR-0068: an app (anything with more than one folder, which includes any app that can show
+        // web pages, not only a dedicated browser) is told a memory cap of 8 GiB, so every machine with
+        // at least that much looks alike to a page (same deviceMemory, /proc/meminfo, JS heap limit). An
+        // ordinary `linux` command keeps its real size. The cap only lowers the reported total, never
+        // raises it, so it can starve no program; free and available stay real.
+        memory_cap: if is_app { Some(8 << 30) } else { None },
     };
     // Where the name of the window server is.
     const RUNTIME_FOLDER: &[u8] = b"XDG_RUNTIME_DIR=/run";

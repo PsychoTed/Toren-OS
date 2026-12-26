@@ -304,9 +304,11 @@ None was tried on a real computer yet. They warn that there is no session bus (D
 * Caps Lock pressed in another window is not noticed.
 * A program repeats a key that is held itself, as on other Wayland desktops, always after 500 ms and 11 times a second.
 * The pointer keeps Toren's shape: the picture that a program sets for it is not shown.
+* The mouse is never held in one place or inside a window. A program may ask for it, as games do, but never hears that it is held. It does hear how
+  far the mouse moved, as long as it is over the window.
 
 It has what a program needs for ordinary windows with pictures in shared memory: `wl_compositor`, `wl_shm`, `wl_output`, `wl_seat` (mouse and keyboard), `wl_subcompositor` (parts of a window with pictures of their own), `wl_data_device_manager` (the clipboard),
-`xdg_wm_base`, `zxdg_decoration_manager_v1` and, for GTK, the older `org_kde_kwin_server_decoration_manager`. The frame around a window is always Toren's
+`xdg_wm_base`, `zwp_relative_pointer_manager_v1`, `zwp_pointer_constraints_v1`, `zxdg_decoration_manager_v1` and, for GTK, the older `org_kde_kwin_server_decoration_manager`. The frame around a window is always Toren's
 ([ADR-0024](adr/0024-window-decorations.md)). Missing, roughly in the order in which programs need it:
 
 * dragging between programs, and what is only selected and pasted with the middle button (`zwp_primary_selection_device_manager_v1`),
@@ -408,6 +410,7 @@ Programs lock themselves in with these on Linux, and Chromium does
 
 * There is one user, without privileges: `setresuid` and its relatives take that user only (`EPERM` for others), and `capget` says
   that there are no capabilities, unless the program made a [namespace](#namespaces-and-capabilities).
+* `sched_setaffinity` accepts every set with the one processor that programs are told of, and changes nothing.
 * All programs have the same priority. `getpriority` and `sched_getscheduler` say so, and another priority or policy gets `EACCES`
   or `EPERM`, where Linux lets every program lower its own.
 * `mlock` succeeds without doing anything, because Toren never writes a program's memory to a disk. When it does one day
@@ -438,7 +441,8 @@ Known differences from Linux:
 * A signal for the program goes to any thread that does not block it, not first to the first thread.
 * A call that waits on a descriptor uses what the number stands for when the wait is over. A program that closes
   it in another thread at that moment gets `EBADF`.
-* A signal from another program reaches a program, or its first thread, but not another thread by its number.
+* A program tells the service that a thread has ended together with its next question. A signal for that thread from another
+  program (`tgkill`) just before that is lost without an error.
 
 ### Sockets and waiting for many descriptors
 
@@ -464,8 +468,8 @@ tell `epoll` what is new since the last report (`EPOLLET`).
 Known differences from Linux:
 
 * A `timerfd` with a time of the clock of the day does not notice when that clock is set.
-* With `AF_UNIX`, datagram sockets exist only in pairs: one that is made with `socket` and sends to a name, as for
-  `syslog`, is missing (`ESOCKTNOSUPPORT`). So are names that the system chooses.
+* With `AF_UNIX`, datagram sockets exist only in pairs: one that is made with `socket` can only be used for
+  `ioctl`, and `bind`, `connect` and sending to a name, as for `syslog`, are errors. Names that the system chooses are missing too.
 * One message is at most 64 KiB (`EMSGSIZE`), where Linux allows about 200 KB. `sendfile` to a socket that keeps
   messages apart answers `EINVAL`.
 * `MSG_PEEK` does not show the open files that come with a message, an `epoll` cannot be sent (`EOPNOTSUPP`), and two
@@ -535,14 +539,21 @@ A program started from the shell reaches the internet. The home network (private
 `linux/tests/programs/network.rs` uses it as Rust's standard library does, in the QEMU cases `usb-net` and `network-time`.
 Tried by hand in QEMU: Ubuntu's `curl` with glibc, for a page and for a name (2026-12-23). No real network yet.
 
+Which network interfaces there are is told by `AF_NETLINK` sockets (`linux/src/netlink.rs`), which `getifaddrs` uses, and by
+`ioctl` (`SIOCGIF…`): the loopback, and one network card with the machine's address when `net-service` has one. The library
+answers itself, without a call to the network. Only `RTM_GETLINK` and `RTM_GETADDR` are answered. Routes and all other questions get `EOPNOTSUPP`, changes get `EPERM`, and
+other kinds of netlink sockets `EPROTONOSUPPORT`.
+
 Known differences from Linux:
 
+* The card is always called `eth0`, and its hardware address is told as zeros: a program does not need it, and could recognize the
+  machine by it. A program that wants to be told when something changes hears nothing. The options for strict checks and longer error messages are refused, as by an older Linux.
 * `listen` without `--listen` gives `EACCES`. That a port is taken is told by `listen`, not by `bind`, and after `bind` to port 0
   `getsockname` knows the port only once the program listens. At most 16 connections wait for `accept`.
 * `bind` to one address of the machine gives `EADDRNOTAVAIL`, above all to 127.0.0.1: a program that wants to be reached only from
   this machine must not be open to others. Connections to 127.0.0.1 are refused, also between the programs of one command.
 * `connect` after `bind` to a port of one's own choice gives `EADDRNOTAVAIL`, and for UDP that `bind` gives `EACCES`.
-* No IPv6 (`EAFNOSUPPORT`), raw sockets, `ping`, broadcast or multicast, and no list of network interfaces.
+* No IPv6 (`EAFNOSUPPORT`), raw sockets, `ping`, broadcast or multicast.
 * A process gets at most 15 network sockets from the one that made it with `fork`, or that starts it, and more if there is no
   console to pass on. Any use of the others but closing them gives `EOPNOTSUPP`. Options and time limits that one process sets
   later are not seen by the other. A network socket cannot be sent with `SCM_RIGHTS`.
@@ -644,7 +655,28 @@ file and threads, and makes code while it runs (`linux/tests/programs/windows.rs
 Linux machine, with the smallest `C:` drive that Wine accepts and without its background programs.
 
 The same program runs on Toren in QEMU, with the same `C:` drive, directly in the terminal (the case `linux-wine`,
-[TESTING.md](TESTING.md)). It has not run on a real computer yet. For the terminal Wine needs its `conhost.exe`, on Linux too, and that needs seven more
+[TESTING.md](TESTING.md)).
+
+With all its background programs Wine also runs `cmd.exe` there, unchanged from Ubuntu: a batch file with loops, pipes and an exit status, the registry, which is still
+there when Wine starts again, and `ipconfig`. Tried by hand in the same way (2026-12-26, 4 GiB of memory): `hostname`, `whoami`, `findstr`, `fc`, `where`, `xcopy`, `attrib`, `net start`,
+`sc`, `tasklist`, `taskkill`, `wmic`, `systeminfo`, `reg export`, `cscript` with JScript and VBScript, and `msiexec`. They print what they print on Linux, but for the names and sizes of the machine, and
+for background programs that had already ended for lack of work. Nothing of this has run on a real computer yet.
+
+What stopped Wine, in the order in which it showed:
+
+1. Signals to single threads of other programs, by which `wineserver` reaches the threads of Windows programs. Without them it crashed at the end and lost the registry.
+2. Memory. Wine with its background programs takes about 550 MiB, so 768 MiB in the computer is enough and 512 MiB is not.
+3. `sched_setaffinity`, only a complaint.
+4. The list of network interfaces, without which `ipconfig` waited forever.
+
+What is left:
+
+* Speed. In QEMU without hardware virtualization Wine's first Windows program takes a minute to start, and each one after it about 15 seconds. The test's batch
+  file takes about 90 seconds with the start of Wine, and on Linux under 3. How much of that is QEMU is not known before it has run on a real computer.
+* Wine's own first start, which makes the `C:` drive (700 MB), works in the library's tests, in 54 seconds instead of 4. Not tried on Toren.
+* 32-bit Windows programs, windows, sound and graphics cards have not been tried.
+
+For the terminal Wine needs its `conhost.exe`, on Linux too, and that needs seven more
 DLLs.
 
 Measured on Linux with Wine 9.0 from Ubuntu 24.04 and a program

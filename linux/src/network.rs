@@ -88,8 +88,17 @@ pub struct NetState {
     pub changes: [u32; 2],
 }
 
+/// The machine's own address in its network, and how many bits of it all machines there have in common.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Interface {
+    pub address: [u8; 4],
+    pub prefix: u8,
+}
+
 /// Sockets for TCP and UDP. No function waits.
 pub trait Network {
+    /// `None` while the machine has no address.
+    fn interface(&mut self) -> Option<Interface>;
     fn open(&mut self, transport: Transport) -> Result<NetSocket, NetError>;
     fn hold(&mut self, socket: NetSocket);
     /// The last one ends the socket. What was sent still goes out.

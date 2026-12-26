@@ -405,10 +405,37 @@ impl Process {
             return Err(Errno::EINVAL);
         }
         self.is_self(pid)?;
-        let unused = 64u32.saturating_sub(self.config.cpus.clamp(1, 64));
         self.memory
-            .write(host, addr, &(u64::MAX >> unused).to_le_bytes())?;
+            .write(host, addr, &self.processors().to_le_bytes())?;
         Ok(8)
+    }
+
+    /// A bit for each processor that the program knows of.
+    fn processors(&self) -> u64 {
+        u64::MAX >> 64u32.saturating_sub(self.config.cpus.clamp(1, 64))
+    }
+
+    /// The program is told of one processor, so there is nothing to choose. The host decides which one it really is.
+    pub(crate) fn sched_setaffinity(
+        &mut self,
+        host: &mut impl Host,
+        pid: u64,
+        size: u64,
+        addr: u64,
+    ) -> Reply {
+        let mut wanted = [0; 8];
+        let size = (int(size) as usize).min(wanted.len());
+        if let Some(wanted) = wanted.get_mut(..size) {
+            self.memory.read(host, addr, wanted)?;
+        }
+        if self.is_self(pid).is_err() {
+            // Whether another program has such a thread.
+            self.tkill(host, pid, 0).map_err(|_| Errno::ESRCH)?;
+        }
+        match u64::from_le_bytes(wanted) & self.processors() {
+            0 => Err(Errno::EINVAL),
+            _ => Ok(0),
+        }
     }
 
     pub(crate) fn arch_prctl(&mut self, host: &mut impl Host, code: u64, addr: u64) -> Reply {

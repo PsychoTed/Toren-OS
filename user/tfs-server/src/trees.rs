@@ -23,9 +23,9 @@ use crate::protocol::{
     APPEND, ERR_BUSY, ERR_DENIED, ERR_GRANTS_FULL, ERR_INTERNAL, ERR_LOST, ERR_MALFORMED,
     ERR_NOT_A_DIRECTORY, ERR_NOT_FOUND, FAILURE, KIND_DIR, KIND_FILE, KIND_LINK, KIND_SOCKET,
     META_SIZE, NO_PERMISSIONS, TREE_ADD_NAME, TREE_CLOSE_DOOR, TREE_CREATE, TREE_CREATE_LINK,
-    TREE_DOOR_FILE, TREE_HOLD, TREE_LIST, TREE_LOOKUP, TREE_MODIFIED, TREE_PERMISSIONS, TREE_READ,
-    TREE_READ_LINK, TREE_RELEASE, TREE_REMOVE, TREE_RENAME, TREE_SIZE, TREE_SPACE, TREE_STAT,
-    TREE_SYNC, TREE_WRITE,
+    TREE_DOOR_FILE, TREE_HOLD, TREE_IN_USE, TREE_LIST, TREE_LOOKUP, TREE_MODIFIED,
+    TREE_PERMISSIONS, TREE_READ, TREE_READ_LINK, TREE_RELEASE, TREE_REMOVE, TREE_RENAME, TREE_SIZE,
+    TREE_SPACE, TREE_STAT, TREE_SYNC, TREE_WRITE,
 };
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
@@ -586,6 +586,22 @@ impl<D: BlockDevice> Service<D> {
                 ];
                 let [all, free] = blocks.map(|n| (n * BLOCK_SIZE as u64).to_le_bytes());
                 return put(out, 0, &all).and_then(|at| put(out, at, &free));
+            }
+            TREE_IN_USE => {
+                let folder = known(fields.u64()?)?;
+                fields.end()?;
+                let others = self.trees.list.iter().filter(|(other, _)| **other != id);
+                let mut used = false;
+                for (_, tree) in others {
+                    // Its folder and every folder above that. One that was removed is in no other.
+                    let mut at = tree.root;
+                    while at != folder && at != ROOT_OBJ {
+                        let Ok(above) = fs.parent(vol, at) else { break };
+                        at = above;
+                    }
+                    used |= at == folder;
+                }
+                return put(out, 0, &[u8::from(used)]);
             }
             TREE_DOOR_FILE => {
                 let (door, file, [rights]) = (fields.u64()?, fields.u64()?, fields.take()?);

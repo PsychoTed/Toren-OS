@@ -901,7 +901,7 @@ mod tests {
     use super::*;
     use crate::file_calls::tests::{DATA, start};
     use crate::host::testing::TestHost;
-    use crate::{Outcome, Registers};
+    use crate::{Interface, Outcome, Registers};
     use raw::*;
     use std::collections::{BTreeMap, VecDeque};
 
@@ -978,6 +978,13 @@ mod tests {
     }
 
     impl Network for Echo {
+        fn interface(&mut self) -> Option<Interface> {
+            Some(Interface {
+                address: [192, 0, 2, 66],
+                prefix: 26,
+            })
+        }
+
         fn open(&mut self, transport: Transport) -> Result<NetSocket, NetError> {
             self.last += 1;
             let far = Far {
@@ -1365,6 +1372,46 @@ mod tests {
             assert_eq!(w.connect(fd, [127, 0, 0, 1], 5353), 0);
             assert_eq!(w.send(fd, b"x"), error(Errno::ECONNREFUSED));
         }
+    }
+
+    #[test]
+    fn a_program_sees_the_address_of_the_machine() {
+        let mut w = World::new(0);
+        let (family, raw_kind) = (net::AF_NETLINK.into(), net::SOCK_RAW.into());
+        let fd = w.call(__NR_socket, &[family, raw_kind, 0]) as u64;
+        // `RTM_GETADDR`, all of them.
+        let mut request = [0; 20];
+        (request[0], request[4], request[6], request[7]) = (20, 22, 1, 3);
+        w.write(BUFFER, &request);
+        assert_eq!(w.call(__NR_sendto, &[fd, BUFFER, 20]), 20);
+        assert!(w.call(__NR_recvfrom, &[fd, BUFFER, 0x400]) > 0);
+        let all: [u8; 256] = w.bytes(BUFFER);
+        for found in [
+            &[2, 8, 128, 254, 1, 0, 0, 0, 8, 0, 1, 0, 127, 0, 0, 1][..],
+            &[2, 26, 128, 0, 2, 0, 0, 0, 8, 0, 1, 0, 192, 0, 2, 66],
+            &[8, 0, 4, 0, 192, 0, 2, 127],
+            b"\x09\0\x03\0eth0\0",
+        ] {
+            assert!(all.windows(found.len()).any(|part| part == found));
+        }
+        // The same by `ioctl`.
+        for (request, address) in [
+            (linux_raw_sys::ioctl::SIOCGIFADDR, [192, 0, 2, 66]),
+            (linux_raw_sys::ioctl::SIOCGIFNETMASK, [255, 255, 255, 192]),
+            (linux_raw_sys::ioctl::SIOCGIFBRDADDR, [192, 0, 2, 127]),
+        ] {
+            w.write(BUFFER, b"eth0\0");
+            assert_eq!(w.call(__NR_ioctl, &[fd, request.into(), BUFFER]), 0);
+            assert_eq!(w.bytes::<8>(BUFFER + 16)[4..], address);
+        }
+        let list = linux_raw_sys::ioctl::SIOCGIFCONF.into();
+        for (room, size) in [(100u64, 80u32), (79, 40)] {
+            w.write(AT, &[room, BUFFER].map(u64::to_le_bytes).concat());
+            assert_eq!(w.call(__NR_ioctl, &[fd, list, AT]), 0);
+            assert_eq!(w.bytes(AT), size.to_le_bytes());
+        }
+        assert_eq!(&w.bytes(BUFFER), b"lo\0");
+        assert_eq!(&w.bytes(BUFFER + 40), b"eth0\0");
     }
 
     fn ioctl(w: &mut World, fd: u64) -> u32 {

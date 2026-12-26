@@ -2,12 +2,12 @@
 //! Everything that the server has, to look at and to search. All of it is fetched at once and searched on this machine, so the
 //! server does not learn what somebody looks for or looks at.
 
-use crate::{Disk, Error, Kind, PROCESSOR, Packages, Result, Server, VERIFIED};
+use crate::{Disk, Error, Kind, PROCESSOR, Packages, Result, Server, VERIFIED, newer};
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use toren_flatpak::tree::{Entry, walk};
+use toren_flatpak::tree::{Entry, entries};
 use toren_flatpak::{
     Checksum, Commit, Condenser, LooseFile, Manifest, Summary, app_id, path, seal, whole,
 };
@@ -101,13 +101,18 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
         Ok(read())
     }
 
-    /// The installed apps in the same form.
+    /// The installed apps in the same form, and which are older than what the last list has.
     pub fn installed_shelf(&mut self) -> Result<String> {
         let mut out = String::new();
+        let list = self.kept_list()?;
         for app in self.installed()? {
             begin(&mut out, &app.id);
             write(&mut out, toren_shelf::VERSION, &app.version);
             write(&mut out, toren_shelf::RUNTIME, &app.runtime);
+            let bytes = list.as_ref().map(|list| newer(list, &app)).transpose()?;
+            if let Some(bytes) = bytes.flatten() {
+                write(&mut out, toren_shelf::OUTDATED, bytes);
+            }
         }
         Ok(out)
     }
@@ -139,27 +144,32 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
         Ok(short)
     }
 
+    /// What the version that `commit` is has in its top folder.
+    pub(crate) fn top(&mut self, commit: &Checksum) -> Result<Vec<(String, Entry)>> {
+        let data = self.whole(&path::commit(commit), SMALL)?;
+        self.names(&Commit::parse(commit, &data)?.root)
+    }
+
+    /// What is in one folder.
+    pub(crate) fn names(&mut self, folder: &Checksum) -> Result<Vec<(String, Entry)>> {
+        let data = self.whole(&path::names(folder), SMALL)?;
+        let names = entries(folder, &data)?.into_iter();
+        Ok(names.map(|(name, entry)| (name.into(), entry)).collect())
+    }
+
+    /// Which version the kept catalogue is.
+    pub(crate) fn catalogue_kept(&mut self) -> Result<Option<Checksum>> {
+        let root = self.disk.root();
+        let names = self.disk.list(root)?;
+        let mut kept = names.iter().filter_map(|(name, _)| name.strip_prefix(KEPT));
+        Ok(kept.find_map(Checksum::from_text))
+    }
+
     /// One file of the version that `commit` is. The rest of it is 80 MB of pictures.
     fn fetch_catalogue(&mut self, commit: &Checksum) -> Result<String> {
-        let data = self.whole(&path::commit(commit), SMALL)?;
-        let root = Commit::parse(commit, &data)?.root;
-        let names = self.whole(&path::names(&root), SMALL)?;
-        let mut found = None;
-        // Only the top folder is there, and the names in it come before those of the next.
-        let walked = walk(
-            &root,
-            |folder| (*folder == root).then_some(names.as_slice()),
-            |path, entry| {
-                if let Entry::File(checksum) = entry
-                    && path == FILE
-                {
-                    found = Some(checksum);
-                }
-                Ok(())
-            },
-        );
-        let Some(checksum) = found else {
-            walked?;
+        let top = self.top(commit)?;
+        let Some((_, Entry::File(checksum))) = top.into_iter().find(|(name, _)| name == FILE)
+        else {
             return Err(MISSING);
         };
         let mut file = LooseFile::new(checksum);

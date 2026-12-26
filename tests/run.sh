@@ -538,6 +538,11 @@ run_case_once() {
     elif [[ "$name" = high-memory ]]; then
         machine=q35,max-ram-below-4g=2G
         memory=5G
+    elif [[ "$name" = linux-wine ]]; then
+        # With 512 MiB Wine's background programs leave no room for others.
+        memory=768M
+        # It took 109 s alone and 171 s beside others.
+        local TIMEOUT=$((2 * TIMEOUT))
     elif [[ "$name" = ram-sparse ]]; then
         machine=q35,max-ram-below-4g=2G
         memory=16G
@@ -728,9 +733,10 @@ run_case_once() {
         [[ "$name" = linux-windows ]] && files="$LINUX_WINDOWS"
         [[ "$name" = linux-gtk ]] && files="$LINUX_GTK"
         rm -f "$tfs_disk" "$pool"
-        local apps=()
+        local blocks=32768 apps=()
+        [ "$name" = linux-wine ] && blocks=81920
         [[ "$name" = @(linux-shell|linux-confine) ]] && apps=("TFS_LINUX_APPS=$PWD/$LINUX_APPS")
-        env "${apps[@]}" TFS_LINUX_BLOCKS=32768 TFS_LINUX_FOLDER="$PWD/$files" TFS_LINUX_POOL="$PWD/$pool" cargo test --locked --quiet \
+        env "${apps[@]}" TFS_LINUX_BLOCKS=$blocks TFS_LINUX_FOLDER="$PWD/$files" TFS_LINUX_POOL="$PWD/$pool" cargo test --locked --quiet \
             --release --manifest-path user/Cargo.toml -p tfs-server write_linux_test_pool -- --ignored \
             > "$OUT/$name-pool.log" 2>&1 || return 1
         python3 -I tests/gpt_disk.py sealed "$tfs_disk" "$pool" || return 1
@@ -2077,7 +2083,11 @@ fail=0
 echo
 echo "Test cases ($(git describe --always --dirty 2>/dev/null || echo "no commit")):"
 while read -r name _; do
-    IFS='|' read -r n verdict secs note < "$OUT/$name.result"
+    # A case whose files could not be made never starts, and leaves no result.
+    if ! IFS='|' read -r n verdict secs note 2>/dev/null < "$OUT/$name.result"; then
+        n=$name verdict="FAIL (did not start)" secs=0 note=
+        tail -n 5 "$OUT/$name"-*.log 2>/dev/null | sed 's/^/      /'
+    fi
     printf '  %-24s %-28s %3s s%s\n' "$n" "$verdict" "$secs" "${note:+  [$note]}"
     if [[ -n "$note" && -n "${GITHUB_ACTIONS:-}" ]]; then
         echo "::warning::$n: $note (first attempt in build/test/$n.crash1/)"

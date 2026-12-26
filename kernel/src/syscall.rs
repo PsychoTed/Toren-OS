@@ -12,7 +12,8 @@
 
 /// ABI-versionen (major, minor). Major 0: inget stabilitetslöfte före 1.0.
 pub const ABI_MAJOR: u64 = 0;
-pub const ABI_MINOR: u64 = 86;
+/// Counted from the files in kernel/abi.d, never written here (kernel/abi.d/README.md).
+pub const ABI_MINOR: u64 = include!(concat!(env!("OUT_DIR"), "/abi_minor.rs"));
 
 /// Felkoder (docs/ABI.md). Nummer ändras aldrig.
 pub const OK: u64 = 0;
