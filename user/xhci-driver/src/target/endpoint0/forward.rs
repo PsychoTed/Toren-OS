@@ -60,6 +60,8 @@ const RETRY_MAX_NS: u64 = 16_000_000_000;
 /// Bytes carried at once, and for how long before the keyboard gets its turn.
 const CHUNK: usize = 512;
 const TURN_NS: u64 = 2_000_000;
+/// How often the driver looks whether the monitor still runs. It can end without a word.
+const LOOK_NS: u64 = 2_000_000_000;
 
 /// The controller's side of the device's pipes.
 struct Controller {
@@ -376,6 +378,8 @@ pub(in crate::target) struct Guest {
     owes_detach: bool,
     retry: u64,
     pause: u64,
+    /// The next time to look whether the monitor runs.
+    look: u64,
     forward: Forward,
     controller: Controller,
 }
@@ -414,6 +418,7 @@ impl Guest {
             owes_detach: false,
             retry: 0,
             pause: 0,
+            look: 0,
             forward: Forward::new(),
             controller: Controller::new(),
         }
@@ -440,6 +445,20 @@ impl Guest {
             self.slot = slot;
             (self.retry, self.pause) = (0, 0);
             self.controller = Controller::new();
+        }
+        if let Some((_, connection)) = &self.link {
+            if now >= self.look {
+                self.look = now.saturating_add(LOOK_NS);
+                if !Notification(connection.bell.handle()).is_heard() {
+                    report(format_args!(
+                        "xhci-driver: the driver VM has ended, waiting for the next\n"
+                    ));
+                    self.disconnect();
+                    // The next one never had the device.
+                    self.owes_detach = false;
+                }
+            }
+            *end = (*end).min(self.look);
         }
         if self.link.is_none() && (self.owes_detach || device.is_some()) {
             if now < self.retry {

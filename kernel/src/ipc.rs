@@ -607,6 +607,8 @@ pub struct Notification {
     pub id: u64,
     word: AtomicU64,
     senders: core::sync::atomic::AtomicUsize,
+    /// Capabilities that can wait on it.
+    receivers: core::sync::atomic::AtomicUsize,
     waiters: Mutex<Waiters>,
 }
 
@@ -624,12 +626,13 @@ const NO_WAITERS: Mutex<Waiters> = Mutex::new(Waiters::new());
 impl Notification {
     /// A new notification on the heap. `None` if the heap is out of memory.
     pub fn create() -> Option<TryArc<Notification>> {
-        // SAFETY: all four fields are written.
+        // SAFETY: all five fields are written.
         let n = unsafe {
             TryArc::new_init(|p: *mut Notification| {
                 core::ptr::addr_of_mut!((*p).id).write(NEXT_NOTIFICATION.fetch_add(1, Ordering::Relaxed));
                 core::ptr::addr_of_mut!((*p).word).write(AtomicU64::new(0));
                 core::ptr::addr_of_mut!((*p).senders).write(core::sync::atomic::AtomicUsize::new(0));
+                core::ptr::addr_of_mut!((*p).receivers).write(core::sync::atomic::AtomicUsize::new(0));
                 core::ptr::addr_of_mut!((*p).waiters).write(NO_WAITERS);
             })
         }?;
@@ -640,6 +643,9 @@ impl Notification {
     pub(crate) fn holder_added(&self, r: u32) {
         if r & rights::SEND != 0 {
             self.senders.fetch_add(1, Ordering::AcqRel);
+        }
+        if r & rights::RECEIVE != 0 {
+            self.receivers.fetch_add(1, Ordering::AcqRel);
         }
     }
 
@@ -661,6 +667,9 @@ impl Notification {
             // Waiters learn that no signal can come.
             self.waiters.lock().wake_all();
         }
+        if r & rights::RECEIVE != 0 {
+            self.receivers.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 }
 
@@ -677,13 +686,13 @@ fn notification(t: &Table, h: u32, need: u32) -> Result<TryArc<Notification>, u6
     }
 }
 
-/// OR `bits` (not 0) into the notification `h` (needs `SEND`) and wake
-/// whoever waits.
+/// OR `bits` into the notification `h` (needs `SEND`) and wake whoever waits. Without bits it only answers whether
+/// anybody can still wait on it: `PEER_DEAD` if not.
 pub fn signal(t: &Table, h: u32, bits: u64) -> Result<(), u64> {
-    if bits == 0 {
-        return Err(code::INVALID_ARGUMENT);
-    }
     let n = notification(t, h, rights::SEND)?;
+    if bits == 0 {
+        return if n.receivers.load(Ordering::Acquire) == 0 { Err(code::PEER_DEAD) } else { Ok(()) };
+    }
     n.word.fetch_or(bits, Ordering::AcqRel);
     // After the OR, under the lock a waiter registers under: a waiter that
     // saw 0 is in the list by now, or will see the bits.
@@ -744,7 +753,10 @@ pub fn test_notify() -> bool {
         let Ok(h) = t.insert_root(Object::Notification(n), SEND | RECEIVE | REVOKE, TRANSFERABLE) else { return false };
         let (sig, rcv) = (t.derive(h, SEND, 0).unwrap_or(0), t.derive(h, RECEIVE, 0).unwrap_or(0));
         check("kind", t.info(h).is_ok_and(|i| i.kind == cap::Kind::Notification));
-        check("zero_bits", signal(&t, sig, 0) == Err(code::INVALID_ARGUMENT));
+        check("zero_bits", signal(&t, sig, 0) == Ok(()) && wait(&t, rcv, Deadline::from_ns(0), &never) == Err(code::WOULD_BLOCK));
+        let dead = Notification::create().and_then(|n| t.insert_root(Object::Notification(n), SEND, 0).ok());
+        check("zero_bits_nobody", dead.is_some_and(|dead| signal(&t, dead, 0) == Err(code::PEER_DEAD) && signal(&t, dead, 1).is_ok() && t.close(dead).is_ok()));
+        check("zero_bits_right", signal(&t, rcv, 0) == Err(code::CAP_DENIED));
         check("signal_right", signal(&t, rcv, 1) == Err(code::CAP_DENIED));
         check("wait_right", wait(&t, sig, Deadline::from_ns(0), &never) == Err(code::CAP_DENIED));
         check("not_endpoint", call(&t, h, Vec::new(), &[], 0, Deadline::from_ns(0), &never).err() == Some(code::CAP_DENIED));

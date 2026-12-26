@@ -129,6 +129,7 @@ replace = Replace
 restore-original = Restore the original
 lock-now = Lock now
 replaced = “{ $name }” is now your own file. The original is kept.
+replaced-logo = “{ $name }” is now your own file. It is drawn on a wallpaper of your own.
 original-back = “{ $name }” is the original again.
 kind-own = Your own
 kind-own-aside = Your own, not in use

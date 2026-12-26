@@ -437,7 +437,14 @@ impl Files {
         };
         let (result, done) = match &self.clip {
             _ if original => (home.restore_system(&entry.name), ids::ORIGINAL_BACK),
-            Some(clip) => (home.change_system(&entry.name, &clip.path), ids::REPLACED),
+            Some(clip) => (
+                home.change_system(&entry.name, &clip.path),
+                // The system's own wallpaper has the logo painted in it.
+                match entry.name.as_slice() {
+                    b"logo.png" => ids::REPLACED_LOGO,
+                    _ => ids::REPLACED,
+                },
+            ),
             None => return Task::None,
         };
         let done = Text::id(done).with("name", format::name(&entry.name));

@@ -202,6 +202,7 @@ tfs-unlock-recovery      uefi max     2 tfs_unlock_recovery cases
 install-virtio           uefi max     2 install_virtio  cases
 driver-vm                uefi max,+svm,+npt 2 driver_vm     release
 driver-vm-usb            bios max,+svm,+npt 2 driver_vm_usb release
+driver-vm-restart        bios max,+svm,+npt 2 driver_vm_restart cases
 install-ahci             uefi max     2 install_ahci    cases
 install-nvme             uefi max     2 install_ahci    cases
 install-by-hand          uefi max     2 install_by_hand release
@@ -570,7 +571,7 @@ run_case_once() {
             -device usb-mouse,bus=xhci.0,port=1.3.3 -device usb-mouse,bus=xhci.0,port=1.3.4
             -device usb-mouse,bus=xhci.0,port=1.3.5 -device usb-mouse,bus=xhci.0,port=1.3.6
             -device usb-mouse,bus=xhci.0,port=1.3.7)
-    elif [[ "$name" = @(usb-net|driver-vm-usb) ]]; then
+    elif [[ "$name" = @(usb-net|driver-vm-usb|driver-vm-restart) ]]; then
         # QEMU's own network behind the adapter, which nothing outside sees, with a web server on three ports: HTTP,
         # and HTTPS with a certificate from the authority that TEST_FETCH trusts and from another.
         local web="guestfwd=tcp:10.0.2.100" answer="cmd:python3 -I tests/http_answer.py"
@@ -1007,6 +1008,10 @@ run_case_once() {
         timeout "$TIMEOUT" python3 -I tests/usb_net.py "$OUT/$name.mon" "$OUT/$name.log" "$name" >"$OUT/$name.input" 2>&1 &
         input_pid=$!
     fi
+    if [[ "$name" = driver-vm-restart ]]; then
+        timeout "$TIMEOUT" python3 -I tests/driver_vm_restart.py "$OUT/$name.mon" "$OUT/$name.log" >"$OUT/$name.input" 2>&1 &
+        input_pid=$!
+    fi
     if [[ "$name" = network-time ]]; then
         timeout "$TIMEOUT" python3 -I tests/net_time.py "$OUT/$name.mon" "$OUT/$name.log" "$OUT/$name.net" "$OUT/$name.qemu" >"$OUT/$name.input" 2>&1 &
         input_pid=$!
@@ -1041,7 +1046,7 @@ run_case_once() {
         wait "$input_pid" || input_rc=$?
     fi
     # These end when their input script has judged the run and stopped QEMU.
-    [[ "$name" = @(linux-programs|linux-libraries|linux-typing|linux-shell|linux-confine|linux-wine|linux-windows|linux-gtk|memory-full|usb-net|network-time|usb-log-save|driver-vm-usb|driver-vm-wifi*) && "$rc" = 0 && "$input_rc" = 0 ]] && rc=33
+    [[ "$name" = @(linux-programs|linux-libraries|linux-typing|linux-shell|linux-confine|linux-wine|linux-windows|linux-gtk|memory-full|usb-net|network-time|usb-log-save|driver-vm-usb|driver-vm-restart|driver-vm-wifi*) && "$rc" = 0 && "$input_rc" = 0 ]] && rc=33
     [[ -n "$events_pid" ]] && wait "$events_pid"
     kill "$wpid" 2>/dev/null
     wait "$wpid" 2>/dev/null

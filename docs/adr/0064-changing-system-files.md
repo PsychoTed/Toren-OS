@@ -93,11 +93,11 @@ are gone at restart. The same view asks for a yes instead of a password, and the
 The boot menu gets "Toren OS without my changes", which ignores `system-local` for that start. After two starts in a
 row in which the desktop has not run for 60 seconds, Toren ignores the changes by itself and says so. Nothing is deleted.
 
-`tfs-server` counts on the disk, before the desktop gets a file of the user's. The desktop says when it has run for a minute, and
-also when the user turns the computer off sooner than that, as the terminal does before `shutdown` and `reboot`; then the count is gone. The third start is without the changes, and so
-is every later one until the user changes something or presses "Use them again" in Files. A start where the desktop asks for no
-file of the user's counts nothing. Known limits: a power cut within the first minute counts as a
-start that failed; the wallpaper is so far the only file the desktop asks for.
+`tfs-server` counts on the disk, before the desktop gets a file of the user's; the desktop asks for the wallpaper first at every
+start, and that start counts if any file is changed. The desktop says when it has run for a minute, and also when the user turns
+the computer off sooner than that, as the terminal does before `shutdown` and `reboot`; then the count is gone. The third start
+is without the changes, and so is every later one until the user changes something or presses "Use them again" in Files. Known
+limit: a power cut within the first minute counts as a start that failed.
 
 ### 6. Updates
 
@@ -112,9 +112,10 @@ original is used, until the user has chosen. Otherwise an old copy of a file cou
 3. Files in `system-local` and the lookup, with "Restore the original" and the boot menu entry. Built in
    `tfs-server`: change, restore, list and setting aside after an update. The word
    `original` on the boot line leaves the changes out. The boot menu has the entry. The desktop uses a changed wallpaper from its next start: PNG, at
-   most 16 MiB and as many pixels as 3840 x 2160, without the logo that belongs to the system's. If it cannot be read, the
-   system's is shown. `tfs-client` copies the file for `image-decoder`, which still has no way to the file service. Two
-   failed starts leave the changes out (section 5). Left: the desktop using a changed logo.
+   most 16 MiB and as many pixels as 3840 x 2160, without the logo that belongs to the system's. A changed logo is
+   drawn on a wallpaper of the user's: PNG, at most 4 MiB and 2048 x 2048. On the system's it would be a second one, since that
+   picture has the logo painted in it. If the wallpaper cannot be read, the system's is shown. `tfs-client` copies the file for `image-decoder`, which still has no way to the file service. Two
+   failed starts leave the changes out (section 5).
 4. The unlock, for data files. Built in `tfs-server`: the question, the password, the waits, the snapshot and the ten
    minutes. The view behind Ctrl+Alt+Del, the commands in Files, "Undo changes...", the open lock in the panel and
    the names of changed files in the system log are built.
