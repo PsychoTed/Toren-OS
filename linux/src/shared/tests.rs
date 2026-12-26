@@ -839,7 +839,17 @@ fn call() -> impl Strategy<Value = Call<'static>> {
             target: Target::Others,
             info
         }),
+        Just(Call::Send {
+            target: Target::Thread {
+                program: 0,
+                thread: PID
+            },
+            info
+        }),
         Just(Call::NextSignal),
+        Just(Call::NewNumbers),
+        prop::collection::vec(PID..PID + 40, 0..3)
+            .prop_map(|numbers| Call::ThreadsEnded { numbers }),
         (1..12u32).prop_map(|pid| Call::Known { pid }),
         vec![any::<u8>(); 2].prop_map(|args| Call::Introduce {
             about: About {
@@ -947,14 +957,14 @@ fn pseudoterminals() {
         Ok(Some(4))
     );
     assert_eq!(near.0.borrow_mut().signalled(), [process]);
-    assert_eq!(shell.next_signal().map(|info| info.signal), Some(2));
+    assert_eq!(shell.next_signal().map(|(_, info)| info.signal), Some(2));
     // The interrupt took the line away.
     assert!(!shell.is_ready(Source::PairReadable(pair, side)));
 
     near.0.borrow_mut().process_ended(0);
     assert_eq!(near.0.borrow_mut().woken(), [process]);
     assert_eq!(near.0.borrow_mut().signalled(), [process, process]);
-    assert_eq!(shell.next_signal().map(|info| info.signal), Some(1));
+    assert_eq!(shell.next_signal().map(|(_, info)| info.signal), Some(1));
     assert_eq!(shell.read_pair(pair, side, &mut [0; 9]), Ok(Some(0)));
     assert_eq!(shell.write_pair(pair, side, b"x"), Err(HostError::Io));
     shell.release_pair(pair, side);
@@ -1268,7 +1278,7 @@ impl Scene {
         assert_eq!(browser.seals(self.memory), Ok(0));
         assert_eq!(browser.accept(self.listener).map(|_| ()), None);
         assert_eq!(browser.state(self.pipe).bytes, 0);
-        while let Some(info) = browser.next_signal() {
+        while let Some((_, info)) = browser.next_signal() {
             assert_eq!(info.signal, raw::SIGCHLD);
         }
     }
@@ -1376,6 +1386,21 @@ fn what_a_confined_process_is_refused() {
         },
         Call::Send {
             target: Target::Others,
+            info: TERMINATE,
+        },
+        Call::Send {
+            target: Target::Thread {
+                program: PID,
+                thread: PID,
+            },
+            info: TERMINATE,
+        },
+        // Also when it does not say whose thread it is.
+        Call::Send {
+            target: Target::Thread {
+                program: 0,
+                thread: PID,
+            },
             info: TERMINATE,
         },
     ];

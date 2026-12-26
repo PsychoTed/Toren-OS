@@ -173,7 +173,10 @@ fn judge(
 
         // Only itself and what it has started.
         Call::Send { target, .. } | Call::Session { of: target } => {
-            only_if(matches!(target, Target::Process(other) if is_own(*other)))
+            only_if(match target {
+                Target::Process(program) | Target::Thread { program, .. } => is_own(*program),
+                Target::Group(_) | Target::Others => false,
+            })
         }
         Call::Group { pid } => only_if(is_own(*pid)),
 
@@ -227,6 +230,7 @@ fn judge(
         | Call::UndoFork { .. }
         | Call::MoveOut { .. }
         | Call::NewNumbers
+        | Call::ThreadsEnded { .. }
         | Call::AreReady { .. }
         | Call::WakeMe
         | Call::CreateMemory { .. }

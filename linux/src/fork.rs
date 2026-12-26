@@ -777,10 +777,18 @@ impl Process {
             .ok()
             .filter(|pid| *pid != 0)
             .ok_or(Errno::EINVAL)?;
-        let target = self.meant(target);
+        self.send_one(host, 0, self.meant(target), signal)
+    }
+
+    /// To a thread of this program or of another one, `program`, which is 0 if that is not known.
+    fn send_one(&mut self, host: &mut impl Host, program: u32, target: u32, signal: u64) -> Reply {
         let (signal, code) = (int(signal), raw::SI_TKILL);
         if !self.has_thread(target) {
-            return self.send_to(host, Target::Process(target), signal, code);
+            let target = Target::Thread {
+                program,
+                thread: target,
+            };
+            return self.send_to(host, target, signal, code);
         }
         if signal != 0 && self.can_send_itself(signal) {
             let info = self.info(signal, code);
@@ -796,16 +804,16 @@ impl Process {
         thread: u64,
         signal: u64,
     ) -> Reply {
-        if int(program) as i32 <= 0 {
+        if [program, thread].iter().any(|n| int(*n) as i32 <= 0) {
             return Err(Errno::EINVAL);
         }
-        // A thread of ours, or the first thread of another program.
-        let ours =
-            self.meant(int(program)) == self.config.pid && self.has_thread(self.meant(int(thread)));
-        if !ours && int(program) != int(thread) && int(thread) as i32 > 0 {
+        let [program, thread] = [program, thread].map(|n| self.meant(int(n)));
+        // The first thread is there as long as the program, also when it has ended.
+        let ours = program == self.config.pid;
+        if thread != program && ours != self.has_thread(thread) {
             return Err(Errno::ESRCH);
         }
-        self.tkill(host, thread, signal)
+        self.send_one(host, program, thread, signal)
     }
 
     /// The first program of a namespace cannot end or stop itself with a signal, as nobody else can there.

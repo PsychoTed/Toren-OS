@@ -11,7 +11,9 @@ use crate::memory::check_user;
 use crate::signal_calls::Alarm;
 use crate::signals::{Info, Own, cancelled};
 use crate::timer_files::is_ready;
-use crate::{Bases, Clock, Errno, Host, OpenFile, Outcome, Passed, Process, Registers, Source};
+use crate::{
+    Bases, Clock, Errno, Host, OpenFile, Outcome, Passed, Process, Processes, Registers, Source,
+};
 use alloc::vec::Vec;
 use linux_raw_sys::general as raw;
 
@@ -343,8 +345,13 @@ impl Process {
             return Outcome::Exit(status);
         };
         let ended = self.thread.key;
+        let number = self.thread.number;
         self.make_current(next);
         self.threads.remove(&ended);
+        // The first one's is the program's.
+        if number != self.config.pid {
+            host.processes().threads_ended(&[number]);
+        }
         Outcome::EndThread
     }
 
@@ -570,6 +577,12 @@ impl Process {
 
     /// `execve` keeps only this thread, as the program's first.
     pub(crate) fn end_other_threads(&mut self, host: &mut impl Host) {
+        let others = self.threads.values().map(|thread| thread.number);
+        let mut ended: Vec<u32> = others.chain([self.thread.number]).collect();
+        ended.retain(|number| *number != self.config.pid);
+        if !ended.is_empty() {
+            host.processes().threads_ended(&ended);
+        }
         if !self.threads.is_empty() {
             self.threads.clear();
             host.end_other_threads();

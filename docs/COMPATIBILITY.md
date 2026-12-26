@@ -429,7 +429,8 @@ Known differences from Linux:
 * A signal for the program goes to any thread that does not block it, not first to the first thread.
 * A call that waits on a descriptor uses what the number stands for when the wait is over. A program that closes
   it in another thread at that moment gets `EBADF`.
-* A signal from another program reaches a program, or its first thread, but not another thread by its number.
+* A program tells the service that a thread has ended together with its next question. A signal for that thread from another
+  program (`tgkill`) just before that is lost without an error.
 
 ### Sockets and waiting for many descriptors
 
