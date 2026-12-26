@@ -78,8 +78,31 @@ So one signature covers everything, and it does not matter which server or cache
 6. Installed apps in the Apps menu, with their own icon, started without a terminal. **Built:** a group of their own, "Linux apps", which is
    there when an app is. A worker beside the desktop starts them ([ABI.md](../ABI.md), "Installed apps"). Name and icon are a stranger's: the name is cleaned and
    stands only in that group, and the icon is decoded in a process that gets nothing but the file. An app that already runs gets its window brought forward.
-7. The window: the list, search, what an app asks for, install with progress, remove.
-8. Updates. Then portals to Toren's own dialogs, and a way for apps to load pictures (see below).
+7. The window: the list, search, what an app asks for, install with progress, remove. **Built so far:** names, summaries and descriptions, and the search in them (`apps find`). Flathub has them in one signed file for
+   all apps, 12 MB to fetch and 54 MB of XML when it is unpacked. It is read while it comes, and what Toren shows is kept: 4 MB, in English, German, French and Swedish. Of 759 of the 4,231 apps that file says nothing (2026-12-25), and all but a few of those are no longer maintained;
+   they are found by their id. The package service itself: a program that the desktop starts when the window opens for the first time. It has the internet, a way to `/apps` that reaches nothing else of the user's, and the
+   endpoint `packages`, which an app can call only with the grant of that name. It does one thing at a time, and goes on when the window closes.
+   The window (`apps/library`): apps with a confirmed publisher and the others in a tab each, with a short warning over the others, and the installed ones in a third. None is left out: one that cannot be installed or that nobody
+   maintains says so. Search and categories run in the window, so Flathub does not see what somebody looks for. The page of an app says who publishes it, what it asks for and whether Toren gives it that, and how much is
+   fetched, with what it runs on counted only if it is not there. All apps' pictures are fetched, for the same
+   reason: the first time in the delta of the catalogue (39 MB in three files instead of 3,400, of which 12 MB are kept), then only those that are new. Whatever the user asks for goes first. The window decodes them.
+8. Updates: **done.** An app has a newer version when the commit in Flathub's list is not the installed one, and so has a runtime. The installed apps say so, and "Update", "Update all" and the command `apps update` install
+   the newer versions like new apps, checked the same way. Nothing is updated unless the user asks. An app that runs keeps the version it started with, also when it is removed: the old folder moves to `/apps/.old` and is
+   deleted when no program has it open, at the latest when the package service starts next time. Tried in QEMU: Calculator went on computing and opened its menus after it was removed.
+9. Files that the user picks, with Toren's own dialog ([ADR-0037](0037-powerbox-file-open-and-save.md)). An app asks for them on its bus, at the desktop portal's file chooser. The rules are those for Toren's own apps: the pick is the
+   consent, the app cannot open the dialog without a click or key in its window, it gets what was picked and never sees where that lies, and it loses it when it ends.
+   - **The bus: done** (`linux/bus`, `portal`). It takes "open", "open a folder" and "save", and nothing else of the portal. GTK 4 and GTK 3 on an ordinary Linux machine open and save through it, with `GDK_DEBUG=portals` and
+     `GTK_USE_PORTAL=1`, so the app needs no sign that it runs in Flatpak. Qt has a setting for it too, not tried.
+   - **The file service: done** (`tfs-server/src/picked.rs`). A picked file appears in the app's own tree as `/picked/<number>/<name>`, in folders that are not on the disk, so that a Linux program can read, write and map it like its own. What the user
+     said last about a file decides whether it can be written. A process that locked itself in ([ADR-0063](0063-confining-chromiums-processes.md)) gets a door to the file, which it cannot pass on. The other way, a copy in the app's folder, was left out: a long film would be copied to be
+     looked at, and what was changed would have to find its way back.
+   - **The app: done** (`linux-runtime`, `picks.rs`). The service that an app's programs share passes the bus's question on to the desktop, over the window with the focus, and answers with the path. A question for a whole folder is
+     answered with "failed": a folder leads to every file in it, now and later. Many programs save by writing a second file beside the first and renaming it over that. This is refused here, and those that then write into the file
+     itself can save (GLib does). A program that insists on the second file cannot save outside its own folder yet. What is written into the file itself is lost in part if the program or the computer stops in the middle.
+   - **The desktop: done.** The windows of apps that were started from the Apps menu may ask for a file to open and for a place to save to, nothing else, and the dialog names the app. A file that was opened
+     can be saved to directly (decided 2026-12-26): the dialog says that the app will be able to change it, and has a box for "read only", off by default. The pictures in `/system/assets` are not on the disk and cannot be given to a Linux app. The app keeps the files until its first
+     program has ended, since it can go on saving after its last window has closed. One that was started with `apps run` in a terminal cannot ask yet.
+10. A way for apps to load pictures (see below).
 
 ### What real apps showed
 
@@ -116,7 +139,8 @@ With step 6 both start from the Apps menu, and run at the same time.
 ## Consequences and accepted drawbacks
 
 - An app needs its runtime, which is large. The library shows the size and refuses when there is no room. Apps with the same runtime share it.
-- Only deltas from nothing are read at first, so an update fetches the whole app again.
+- Only deltas from nothing are read, so an update fetches the whole app again, and a new runtime too (225 to 372 MB).
+- Until the next time the package service cleans up, the files of an old version that ran take room on the disk.
 - Toren trusts Flathub's builds and reviews for what is in an app. What a bad app can reach is limited by point 5, not by a signature. The weak points are listed in APPS.md.
 - The signature is RSA, which a large quantum computer could forge. That is Flathub's choice, and TLS with Toren's hybrid key exchange (ADR-0059) does not replace it.
 - **Before a release,** Flathub has to be asked: their [terms](https://flathub.org/terms-and-conditions) forbid copying the service without written permission, and do not mention clients other than their own.

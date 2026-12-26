@@ -15,6 +15,7 @@ const POLL: usize = 7;
 const LSEEK: usize = 8;
 const IOCTL: usize = 16;
 const PREAD: usize = 17;
+const WRITEV: usize = 20;
 const PIPE: usize = 22;
 const DUP: usize = 32;
 const SENDFILE: usize = 40;
@@ -75,13 +76,27 @@ fn main() {
     show!("fill it", WRITE, w, b, 4096);
     show!("full", WRITE, w, b, 1);
 
+    println!("parts together");
+    let parts = |parts: [[usize; 2]; 3]| call(WRITEV, [w, parts.as_ptr() as usize, 3, 0, 0, 0]);
+    show!("empty it", READ, r, b, 100_000);
+    println!("all: {}", parts([[b"one ".as_ptr() as usize, 4], [0, 0], [b"two".as_ptr() as usize, 3]]));
+    show!("read", READ, r, b, 100);
+    println!("{:?}", std::str::from_utf8(&buf[..7]));
+    println!("a bad address: {}", parts([[b, 4], [usize::MAX / 4, 4], [b, 4]]));
+    println!("an address without memory: {}", parts([[b, 4], [4096, 4], [b, 4]]));
+    show!("read", READ, r, b, 100);
+    show!("leave little room", WRITE, w, b, 61_440);
+    show!("less", WRITE, w, b, 3000);
+    println!("the first fits: {}", parts([[b, 1000], [b, 500], [b, 500]]));
+    println!("all fit: {}", parts([[b, 500], [b, 300], [b, 200]]));
+
     let entry = |fd: usize, events: u32| fd as u64 | u64::from(events) << 32;
     let poll = |what: &str| {
         let mut table = [entry(r, 5), entry(w, 5)];
         let ready = call(POLL, [table.as_mut_ptr() as usize, 2, 0, 0, 0, 0]);
         println!("poll {what}: {ready}, {:x} {:x}", table[0] >> 48, table[1] >> 48);
     };
-    poll("full");
+    poll("nearly full");
     show!("empty it", READ, r, b, 100_000);
     poll("empty");
     show!("write", WRITE, w, b, 3);

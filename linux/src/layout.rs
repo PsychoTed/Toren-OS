@@ -152,6 +152,22 @@ impl Stat {
 
 pub const SYSINFO_SIZE: usize = 112;
 
+/// The memory a program is told it has, `[total, free]` in bytes, from the real `[total, free]`. With a
+/// cap set (ADR-0068, for the browser and apps under it) the total is the real total but no more than the
+/// cap: a machine with less than the cap shows its true size, and every machine with the cap or more shows
+/// the cap, so a web page cannot tell those apart. Free is held to no more than the reported total. `None`
+/// leaves the real memory unchanged, for ordinary Linux programs. The one place both `/proc/meminfo` and the
+/// `sysinfo` call pass through, so they always report the same total.
+pub fn seen_memory(cap: Option<u64>, [total, free]: [u64; 2]) -> [u64; 2] {
+    match cap {
+        Some(cap) => {
+            let total = total.min(cap);
+            [total, free.min(total)]
+        }
+        None => [total, free],
+    }
+}
+
 /// `struct sysinfo`: seconds since the start, and bytes of memory.
 pub fn sysinfo(uptime: u64, [total, free]: [u64; 2]) -> [u8; SYSINFO_SIZE] {
     // One program, and memory counted in units of one byte.
@@ -228,6 +244,30 @@ mod tests {
         assert_eq!(b[offset_of!(sysinfo_raw, procs)], 1);
         assert_eq!(b[offset_of!(sysinfo_raw, mem_unit)], 1);
     }
+
+    #[test]
+    fn a_memory_cap_holds_the_total_down_but_never_raises_it() {
+        // No cap: the real memory, unchanged.
+        assert_eq!(seen_memory(None, [2 << 30, 1 << 30]), [2 << 30, 1 << 30]);
+        // Real below the cap: the truth shows through (a 2 GiB machine stays 2 GiB under an 8 GiB cap).
+        assert_eq!(
+            seen_memory(Some(8 << 30), [2 << 30, 1 << 30]),
+            [2 << 30, 1 << 30]
+        );
+        // Real above the cap: held to the cap, and free held to no more than that.
+        assert_eq!(
+            seen_memory(Some(8 << 30), [16 << 30, 10 << 30]),
+            [8 << 30, 8 << 30]
+        );
+        // Free already below the cap stays real.
+        assert_eq!(
+            seen_memory(Some(8 << 30), [16 << 30, 3 << 30]),
+            [8 << 30, 3 << 30]
+        );
+    }
+
+    // That /proc/meminfo and the sysinfo call both report the common total end to end, from a real process
+    // and its child, is checked in system_files.rs (the call sites live there).
 
     #[test]
     fn stat_matches_the_linux_layout() {

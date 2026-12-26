@@ -41,6 +41,8 @@ mod net_device;
 #[allow(dead_code)] // shared with net-service
 mod net_link;
 #[cfg(any(test, target_os = "none"))]
+mod pci;
+#[cfg(any(test, target_os = "none"))]
 mod port;
 #[cfg(target_os = "none")]
 mod store;

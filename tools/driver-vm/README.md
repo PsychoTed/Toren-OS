@@ -24,7 +24,7 @@ init program runs, then with a USB network adapter of QEMU's that Toren hands ov
 drivers:
 
 ```sh
-tools/driver-vm/build-kernel.sh $W/linux $W/wifi wifi-usb
+tools/driver-vm/build-kernel.sh $W/linux $W/wifi wifi-usb pci
 make test-driver-vm DRIVER_VM_LINUX=$W/wifi/arch/x86/boot/bzImage DRIVER_VM_RAMDISK=$W/initramfs.gz
 ```
 
@@ -39,7 +39,7 @@ list of networks in reach:
 
 ```sh
 tools/driver-vm/build-login.sh $W/login
-tools/driver-vm/build-kernel.sh $W/linux $W/ap reference wifi-usb try-ap
+tools/driver-vm/build-kernel.sh $W/linux $W/ap reference wifi-usb pci try-ap
 tools/driver-vm/try-wifi.sh $W/ap/arch/x86/boot/bzImage $W/login   # as root
 ```
 
@@ -68,12 +68,14 @@ Needs `gcc`, `make`, `flex`, `bison`, `bc`, `cpio`, the headers of libelf and Op
 | `guest.txt` | The guest that main publishes |
 | `image.txt`, `fetch-guest.sh` | The published guest that `make iso` puts into an image |
 | `build-release.sh`, `licenses.txt` | The whole guest, its source and its licenses |
-| `build-test-guest.sh` | After it: the same guest with the imitated access point |
+| `build-test-guest.sh` | After it: the same guest with the imitated access point, and the one that attacks |
 | `base.config` | What every guest has. No IP, no loadable modules |
 | `reference.config` | PCI and the card QEMU imitates, only for `try.sh` |
+| `pci.config` | PCI and wired network cards on it, for a card that Toren lends to the guest |
 | `wifi-usb.config` | Wi-Fi drivers for USB devices and the port that Toren forwards them to |
 | `init/` | Passes frames between the network card and Toren, plugs in a forwarded USB device and joins the Wi-Fi network that Toren names |
 | `usb-card.py` | An imitated USB network adapter that answers forwarded transfers, for `try-usb.sh` |
+| `try-lend/`, `try-lend.config` | A guest that does its worst with the network card it is lent, only for `make test-driver-vm-attack` |
 | `try-ap/`, `try-ap.config` | The imitated access point, only for `try-wifi.sh` and `make test-driver-vm-wifi` |
 | `wifi-join.py` | Asks the guest to join a network, or which there are, for `try-wifi.sh` |
 | `peer/` | Toren's side in `try.sh`: the protocol code of `user/net-service` on the host |

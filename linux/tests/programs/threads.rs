@@ -11,6 +11,8 @@ use std::cell::Cell;
 use std::ffi::c_int;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::ptr::null_mut;
@@ -40,9 +42,11 @@ const READ: usize = 0;
 const CLOSE: usize = 3;
 const POLL: usize = 7;
 const SIGPROCMASK: usize = 14;
+const DUP2: usize = 33;
 const NANOSLEEP: usize = 35;
 const GETPID: usize = 39;
 const SENDFILE: usize = 40;
+const ACCEPT: usize = 43;
 const FORK: usize = 57;
 const EXECVE: usize = 59;
 const EXIT: usize = 60;
@@ -55,8 +59,10 @@ const GETTID: usize = 186;
 const TKILL: usize = 200;
 const FUTEX: usize = 202;
 const EXIT_GROUP: usize = 231;
+const EPOLL_WAIT: usize = 232;
 const TGKILL: usize = 234;
 const SET_ROBUST_LIST: usize = 273;
+const EPOLL_CREATE1: usize = 291;
 
 const WAIT: usize = 0;
 const WAKE: usize = 1;
@@ -366,6 +372,8 @@ fn pipes() {
         println!("read: {byte:?}");
     });
 
+    closed_meanwhile();
+
     // Locks belong to open files, so threads can wait for each other.
     let open = || std::fs::File::create("lock").unwrap();
     let (first, second) = (open(), open());
@@ -381,6 +389,73 @@ fn pipes() {
         free.store(true, SeqCst);
         lock(&first, 8);
     });
+}
+
+/// A thread that makes a call which waits, once it does.
+fn waits<R: Send + 'static>(call_it: impl FnOnce() -> R + Send + 'static) -> thread::JoinHandle<R> {
+    let (send, number) = mpsc::channel();
+    let waiting = thread::spawn(move || {
+        send.send(call(GETTID, [0; 6])).unwrap();
+        call_it()
+    });
+    let stat = format!("/proc/self/task/{}/stat", number.recv().unwrap());
+    while !std::fs::read_to_string(&stat).unwrap().contains(") S ") {
+        thread::sleep(Duration::from_millis(1));
+    }
+    waiting
+}
+
+/// What a `read` answers, and the first byte.
+fn read<F: AsRawFd>(file: &F) -> impl FnOnce() -> (isize, u8) + use<F> {
+    let fd = file.as_raw_fd() as usize;
+    move || {
+        let mut bytes = [0u8; 8];
+        let n = call(READ, [fd, bytes.as_mut_ptr() as usize, 8, 0, 0, 0]);
+        (n, bytes[0])
+    }
+}
+
+/// A call that waits keeps its file when another thread closes it, also when the number is for another file then.
+fn closed_meanwhile() {
+    let (from, mut to) = std::io::pipe().unwrap();
+    let waiting = waits(read(&from));
+    drop(from);
+    // Somebody still reads it.
+    println!("write: {:?}", to.write(b"a").map_err(|e| e.kind()));
+    println!("closed meanwhile: {:?}", waiting.join().unwrap());
+    println!("write: {:?}", to.write(b"a").map_err(|e| e.kind()));
+
+    let (from, mut to) = std::io::pipe().unwrap();
+    let (other, mut to_other) = std::io::pipe().unwrap();
+    to_other.write_all(b"b").unwrap();
+    let waiting = waits(read(&from));
+    call(DUP2, [other.as_raw_fd() as usize, from.as_raw_fd() as usize, 0, 0, 0, 0]);
+    to.write_all(b"a").unwrap();
+    println!("another file meanwhile: {:?}, then {:?}", waiting.join().unwrap(), read(&from)());
+
+    let (first, mut second) = UnixStream::pair().unwrap();
+    let waiting = waits(read(&first));
+    drop(first);
+    second.write_all(b"c").unwrap();
+    println!("a socket: {:?}", waiting.join().unwrap());
+    println!("its other end: {}", second.read(&mut [0]).unwrap());
+
+    let name = SocketAddr::from_abstract_name(format!("threads {}", std::process::id())).unwrap();
+    let listener = UnixListener::bind_addr(&name).unwrap();
+    let fd = listener.as_raw_fd() as usize;
+    let waiting = waits(move || call(ACCEPT, [fd, 0, 0, 0, 0, 0]));
+    drop(listener);
+    println!("connect: {}", UnixStream::connect_addr(&name).is_ok());
+    println!("accept: {}", waiting.join().unwrap() > 0);
+    println!("connect: {}", UnixStream::connect_addr(&name).is_ok());
+
+    let epoll = call(EPOLL_CREATE1, [0; 6]) as usize;
+    let waiting = waits(move || {
+        let mut events = [0u32; 3];
+        call(EPOLL_WAIT, [epoll, events.as_mut_ptr() as usize, 1, 60, 0, 0])
+    });
+    call(CLOSE, [epoll, 0, 0, 0, 0, 0]);
+    println!("epoll: {}", waiting.join().unwrap());
 }
 
 static HANDLED: AtomicUsize = AtomicUsize::new(0);
@@ -606,6 +681,16 @@ fn robust() {
 
 /// Children of a program with other threads that run and wait.
 fn children(own: &str) {
+    // One gets only what its program has a descriptor for, not what a thread still waits with.
+    let (from, mut to) = std::io::pipe().unwrap();
+    let waiting = waits(read(&from));
+    drop(from);
+    let mut child = Command::new(own).arg("sleeps").stdin(Stdio::null()).spawn().unwrap();
+    to.write_all(b"d").unwrap();
+    println!("beside a child: {:?}", waiting.join().unwrap());
+    println!("write: {:?}", to.write(b"a").map_err(|e| e.kind()));
+    child.wait().unwrap();
+
     let stop = AtomicBool::new(false);
     thread::scope(|scope| {
         scope.spawn(|| {
@@ -901,6 +986,7 @@ fn main() {
         }
         Some("signalled") => signalled(),
         Some("echo") => println!("{}", args[2]),
+        Some("sleeps") => thread::sleep(Duration::from_millis(100)),
         // The program goes on without its first thread, and ends with the last one.
         Some("first-ends") => {
             thread::spawn(|| {

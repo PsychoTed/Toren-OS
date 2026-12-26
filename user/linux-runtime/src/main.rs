@@ -41,6 +41,9 @@ mod files;
 mod pages;
 #[cfg(any(test, target_os = "none"))]
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
+mod picks;
+#[cfg(any(test, target_os = "none"))]
+#[cfg_attr(not(target_os = "none"), allow(dead_code))]
 mod pixels;
 #[cfg(target_os = "none")]
 #[path = "../../tfs-protocol.rs"]

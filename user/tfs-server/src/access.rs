@@ -85,6 +85,21 @@ pub enum Access {
     Secrets,
     /// `tfs-apps`: only what starting an installed app takes ([`check_apps`]).
     Apps,
+    /// `tfs-apps` with [`PACKAGES_BADGE`]: the package service, which gets [`INSTALLED_ROOT`] to change.
+    Packages,
+}
+
+/// The kernel gives it to the package service alone (`kernel/src/fs.rs`).
+pub const PACKAGES_BADGE: u64 = 1;
+
+impl Access {
+    /// What a request that came through an endpoint with `self` may do, by the badge of its sender.
+    pub fn of(self, badge: u64) -> Self {
+        match (self, badge) {
+            (Access::Apps, PACKAGES_BADGE) => Access::Packages,
+            _ => self,
+        }
+    }
 }
 
 /// Where a path lies relative to the protected directories.
@@ -222,12 +237,21 @@ fn check_apps(op: u32, path: &[u8]) -> Option<bool> {
     })
 }
 
+/// Whether `path` is [`INSTALLED_ROOT`] itself.
+fn is_installed_root(path: &[u8]) -> bool {
+    match (parts(path), parts(INSTALLED_ROOT)) {
+        (Some((path, len)), Some((root, root_len))) => path[..len] == root[..root_len],
+        _ => false,
+    }
+}
+
 /// May `TREE` or `TREE_TO_READ` (`op`) of `path` come through an endpoint with `access`? Whether the
 /// folder can be a tree at all is for [`check_tree`].
 pub fn check_open_tree(access: Access, op: u32, path: &[u8]) -> Result<(), u32> {
     let allowed = match access {
         Access::General => true,
         Access::Apps => check_apps(op, path).unwrap_or(false),
+        Access::Packages => op == TREE && is_installed_root(path),
         Access::Settings | Access::Powerbox | Access::Secrets => false,
     };
     if allowed { Ok(()) } else { Err(ERR_DENIED) }
@@ -240,6 +264,13 @@ pub fn check(access: Access, op: u32, paths: &[&[u8]]) -> Result<(), u32> {
         // Nothing that takes two paths, or none, starts an app.
         return match paths {
             [path] if check_apps(op, path) == Some(true) => Ok(()),
+            _ => Err(ERR_DENIED),
+        };
+    }
+    if access == Access::Packages {
+        // It is not there before the first app. All else goes through the tree.
+        return match paths {
+            [path] if op == MKDIR && is_installed_root(path) => Ok(()),
             _ => Err(ERR_DENIED),
         };
     }
@@ -268,7 +299,7 @@ pub fn check(access: Access, op: u32, paths: &[&[u8]]) -> Result<(), u32> {
             // A secret is for its one service, and that service has no other business here.
             (Access::Secrets, Place::Secret) => true,
             (Access::Secrets, Place::Above) => op == MKDIR,
-            (_, Place::Secret) | (Access::Secrets | Access::Apps, _) => false,
+            (_, Place::Secret) | (Access::Secrets | Access::Apps | Access::Packages, _) => false,
         };
     }
     // The disk list is not these services' business.
@@ -502,6 +533,34 @@ mod tests {
         }
         assert!(!ok(Access::Apps, RENAME, &[APP, DATA]));
         assert!(!ok(Access::Apps, DISKS, &[]));
+        // The package service: the whole folder, and nothing beside it.
+        let packages = Access::Apps.of(PACKAGES_BADGE);
+        assert_eq!(
+            (packages, Access::Apps.of(0)),
+            (Access::Packages, Access::Apps)
+        );
+        assert_eq!(Access::General.of(PACKAGES_BADGE), Access::General);
+        let root = &b"/apps"[..];
+        assert!(ok(packages, MKDIR, &[root]) && check_open_tree(packages, TREE, root).is_ok());
+        assert!(check_open_tree(packages, TREE_TO_READ, root).is_err());
+        for op in [LIST, READ, WRITE, REMOVE] {
+            assert!(!ok(packages, op, &[root]), "op {op}");
+        }
+        for path in [
+            &b"/"[..],
+            APP,
+            RUNTIME,
+            DATA,
+            b"/user",
+            b"/apps2",
+            b"/apps/../user",
+        ] {
+            for op in [LIST, READ, WRITE, MKDIR, REMOVE] {
+                assert!(!ok(packages, op, &[path]), "op {op} {path:?}");
+            }
+            assert!(check_open_tree(packages, TREE, path).is_err(), "{path:?}");
+        }
+        assert!(!ok(packages, RENAME, &[root, DATA]) && !ok(packages, DISKS, &[]));
         // The others open trees as before: an ordinary client, and nobody else.
         assert!(check_open_tree(Access::General, TREE, b"/linux").is_ok());
         for access in [Access::Settings, Access::Powerbox, Access::Secrets] {

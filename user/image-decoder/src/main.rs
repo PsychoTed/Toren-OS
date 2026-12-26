@@ -24,9 +24,13 @@ mod native {
     const MAX_FILE: usize = 16 << 20;
     /// The largest picture: 3840 x 2160, in either direction.
     const MAX_PIXELS: usize = 3840 * 2160;
+    /// The largest logo of the user's.
+    const MAX_OVERLAY_FILE: usize = 4 << 20;
+    const MAX_OVERLAY_EDGE: usize = 2048;
+    const MAX_OVERLAY: usize = MAX_OVERLAY_EDGE * MAX_OVERLAY_EDGE;
     /// The largest output: the sizes, that picture and an overlay. The launcher makes it as large as
     /// the picture needs.
-    const MAX_OUTPUT: usize = (16 + MAX_PIXELS * 4 + 256 * 256 * 4usize).next_multiple_of(PAGE);
+    const MAX_OUTPUT: usize = (16 + (MAX_PIXELS + MAX_OVERLAY) * 4).next_multiple_of(PAGE);
 
     const STACK_BASE: u64 = 0x2500_1000;
     const STACK_BYTES: u64 = 256 << 10;
@@ -102,11 +106,16 @@ mod native {
                 "overlay-png",
                 libtoren::window(OVERLAY),
                 overlay_len,
-                512 << 10,
+                MAX_OVERLAY_FILE,
             )?;
-            let (width, height, _) =
-                super::png::decode(overlay, &mut pixels[length..], 512 << 10, 256, 256 * 256)
-                    .ok_or(Error::InvalidArgument)?;
+            let (width, height, _) = super::png::decode(
+                overlay,
+                &mut pixels[length..],
+                MAX_OVERLAY_FILE,
+                MAX_OVERLAY_EDGE,
+                MAX_OVERLAY,
+            )
+            .ok_or(Error::InvalidArgument)?;
             (width, height)
         };
         for (field, value) in header

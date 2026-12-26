@@ -500,8 +500,11 @@ program caps
     want 0, 6
     sys 20, x20, #0
     want 6
+    // Without bits nothing arrives.
     sys 19, x20, #0
-    want 5
+    want 0
+    sys 20, x20, #0
+    want 6
     sys 20, x19, #0
     want 2
     sys 12, x20

@@ -20,6 +20,7 @@
 
 extern crate alloc;
 
+pub mod portal;
 mod rules;
 #[cfg(test)]
 mod tests;

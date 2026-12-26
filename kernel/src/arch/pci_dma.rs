@@ -139,10 +139,75 @@ pub(super) fn commit(staged: Staged) -> Result<u64, Staged> {
 
 static BUFFERS: Mutex<Vec<Buffer>> = Mutex::new(Vec::new());
 
+/// A part of a virtual machine's memory, and where the guest sees it.
+#[cfg(target_arch = "x86_64")]
+pub(crate) type GuestMemory = (u64, TryArc<crate::mm::memobj::MemObject>);
+
+/// The guest's memory that each lent card reaches (ADR-0067). Held here until the card cannot reach it, whatever
+/// becomes of the guest and the program that has it.
+#[cfg(target_arch = "x86_64")]
+static LOANS: Mutex<Vec<Loan>> = Mutex::new(Vec::new());
+
+#[cfg(target_arch = "x86_64")]
+struct Loan {
+    address: Address,
+    memory: Vec<GuestMemory>,
+    /// Why nobody can end it, when the driver is gone and the card has not stopped.
+    retained: Option<RetentionReason>,
+}
+
+/// Let a card reach a guest's memory and nothing else. Once: a second guest needs a new assignment.
+#[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+pub(super) fn lend(address: Address, memory: &[GuestMemory]) -> Result<(), crate::cap::CapError> {
+    use crate::cap::CapError;
+    let mut held = Vec::new();
+    held.try_reserve_exact(memory.len()).map_err(|_| CapError::NoMemory)?;
+    held.extend(memory.iter().cloned());
+    let mut loans = LOANS.lock();
+    if loans.iter().any(|loan| loan.address == address) {
+        return Err(CapError::Denied);
+    }
+    loans.try_reserve(1).map_err(|_| CapError::NoMemory)?;
+    super::iommu::lend(address, memory).map_err(|_| CapError::NoMemory)?;
+    loans.push(Loan { address, memory: held, retained: None });
+    Ok(())
+}
+
+fn lent(address: Address) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return LOANS.lock().iter().any(|loan| loan.address == address);
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = address;
+        false
+    }
+}
+
+/// The card cannot reach the guest's memory any more. `true` if it could.
+fn end_loan(address: Address) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let loan = {
+            let mut loans = LOANS.lock();
+            loans.iter().position(|loan| loan.address == address).map(|at| loans.swap_remove(at))
+        };
+        loan.is_some()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = address;
+        false
+    }
+}
+
 /// Move potentially exposed pages to system ownership before the supervisor
 /// releases the device. This path does not allocate and runs on driver fault.
 pub(super) fn retire(address: Address, reason: RetentionReason) -> bool {
-    let mut retained = false;
+    let mut retained = lent(address);
+    #[cfg(target_arch = "x86_64")]
+    if let Some(loan) = LOANS.lock().iter_mut().find(|loan| loan.address == address) {
+        loan.retained.get_or_insert(reason);
+    }
     BUFFERS.lock().retain_mut(|buffer| {
         if buffer.address != address {
             return true;
@@ -164,7 +229,7 @@ pub(super) fn retire(address: Address, reason: RetentionReason) -> bool {
 }
 
 pub(super) fn needs_reset(address: Address) -> bool {
-    BUFFERS.lock().iter().any(|buffer| buffer.address == address && buffer.backing.pinned())
+    lent(address) || BUFFERS.lock().iter().any(|buffer| buffer.address == address && buffer.backing.pinned())
 }
 
 pub(super) fn reclaim(reset: super::pci::VerifiedDirectDmaReset) {
@@ -174,7 +239,7 @@ pub(super) fn reclaim(reset: super::pci::VerifiedDirectDmaReset) {
 /// As [`reclaim`], when `dma_detach` has answered `Confirmed`. `true` if the device had known the
 /// address of any of them.
 pub(super) fn reclaim_detached(address: Address) -> bool {
-    let mut exposed = false;
+    let mut exposed = end_loan(address);
     loop {
         let buffer = {
             let mut buffers = BUFFERS.lock();
@@ -197,6 +262,13 @@ pub(crate) fn orphan_pages() -> u64 {
 /// The visitor must not call back into the registry.
 pub(crate) fn for_each_orphan(mut visit: impl FnMut(Address, u64, RetentionReason)) -> u64 {
     let mut total = 0;
+    #[cfg(target_arch = "x86_64")]
+    for loan in LOANS.lock().iter() {
+        let Some(reason) = loan.retained else { continue };
+        let pages = loan.memory.iter().map(|(_, object)| object.pages()).sum();
+        visit(loan.address, pages, reason);
+        total += pages;
+    }
     for buffer in BUFFERS.lock().iter() {
         match buffer.owner {
             Owner::System(reason) => {

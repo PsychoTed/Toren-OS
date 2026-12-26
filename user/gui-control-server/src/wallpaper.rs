@@ -38,6 +38,8 @@ pub struct Theme<'a> {
 
 /// The largest picture the decoder gives: 3840 x 2160, in either direction.
 pub const MAX_PIXELS: u32 = 3840 * 2160;
+/// The longest edge of a logo.
+pub const MAX_OVERLAY: u32 = 2048;
 
 /// The startup helper has exited. Validate its fixed header and bound both
 /// images before allowing the composition code to index their pixels.
@@ -61,7 +63,13 @@ pub fn from_decoded(bytes: &[u8], anchor: Anchor, scale: u32) -> Option<Theme<'_
     let overlay = if (overlay_w, overlay_h) == (0, 0) {
         None
     } else {
-        let length = image(overlay_w, overlay_h, 256, 256 * 256, tail)?;
+        let length = image(
+            overlay_w,
+            overlay_h,
+            MAX_OVERLAY,
+            MAX_OVERLAY * MAX_OVERLAY,
+            tail,
+        )?;
         Some(Overlay {
             image: Image {
                 width: overlay_w,

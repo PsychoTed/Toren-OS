@@ -81,3 +81,6 @@ linux-app-running = { $app } är redan igång
 linux-app-full = { $app } kan inte starta: fyra Linux-appar är redan igång
 linux-app-gone = { $app } är inte installerad längre
 linux-app-failed = { $app } gick inte att starta
+
+# Användarens egna systemfiler används inte: skrivbordet varade två gånger inte en minut med dem (ADR-0064).
+system-files-skipped = Dina egna systemfiler används inte: skrivbordet stannade två gånger. Se System i Filer.

@@ -9,9 +9,12 @@ use libtoren::{Error, Handle, OwnedHandle, mem_map, mem_map_object, mem_unmap};
 
 const OVERLAY: (Anchor, u32) = include!(concat!(env!("OUT_DIR"), "/wallpaper.rs"));
 const DECODED: u64 = 0x2800_0000;
-/// Room for the largest picture. The memory is as large as the picture.
-const DECODED_MAX: u64 = 34 << 20;
-const _: () = assert!(DECODED_MAX > crate::wallpaper::MAX_PIXELS as u64 * 4 + 256 * 256 * 4 + PAGE);
+/// Room for the largest picture and logo. The memory is as large as they are.
+const DECODED_MAX: u64 = 50 << 20;
+const _: () = {
+    let logo = crate::wallpaper::MAX_OVERLAY as u64;
+    assert!(DECODED_MAX > (crate::wallpaper::MAX_PIXELS as u64 + logo * logo) * 4 + PAGE);
+};
 const PAGE: u64 = 4096;
 // Private to the display thread. Above the framebuffer and launcher stack,
 // below the decoded pixels: the column tables and one row of pixels.

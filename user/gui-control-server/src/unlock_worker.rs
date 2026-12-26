@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Asks the file service whether an unlock is wanted, and hands it the password (ADR-0064
-//! section 3), from a thread of its own: the check takes seconds, and the desktop must read its
+//! Asks the file service whether an unlock is wanted, hands it the password (ADR-0064 section 3) and
+//! says that the desktop works (section 5), from a thread of its own: the check takes seconds, and the desktop must read its
 //! input meanwhile.
 
 use core::cell::UnsafeCell;
@@ -27,6 +27,7 @@ const UNLOCK_NS: u64 = 600_000_000_000;
 
 const LOOK: u64 = 1;
 const UNLOCK: u64 = 2;
+const RAN: u64 = 3;
 
 /// What the worker found out.
 pub enum Answer {
@@ -35,15 +36,19 @@ pub enum Answer {
         asks: Option<bool>,
         /// Whether the system is unlocked now; `None` if the file service did not say.
         unlocked: Option<bool>,
+        /// The user's own system files are left out: the desktop did not start with them.
+        skipped: bool,
     },
     /// A message ID of `unlock_view` if the system stays locked.
     Unlock(Result<(), &'static str>),
+    /// Whether the file service knows now that the desktop works.
+    Ran(bool),
 }
 
 /// The one request or its answer. It belongs to the desktop's thread while [`Worker::busy`] is
 /// `None`, and to the worker from the signal on `wake` to the one on `UNLOCK_READY`.
 struct Slot {
-    /// `LOOK` or `UNLOCK`.
+    /// `LOOK`, `UNLOCK` or `RAN`.
     kind: u64,
     message: [u8; HEADER + MAX_PASSWORD],
     /// Of the password.
@@ -70,6 +75,7 @@ static COMPLETION: AtomicU64 = AtomicU64::new(0);
 
 pub struct Worker {
     wake: OwnedHandle,
+    files: Handle,
     busy: Option<u64>,
 }
 
@@ -92,7 +98,11 @@ impl Worker {
                 return Err(error);
             }
         }
-        Ok(Self { wake, busy: None })
+        Ok(Self {
+            wake,
+            files,
+            busy: None,
+        })
     }
 
     pub fn busy(&self) -> bool {
@@ -106,6 +116,16 @@ impl Worker {
 
     pub fn look(&mut self) -> Result<(), Error> {
         self.submit(LOOK, &[])
+    }
+
+    /// Say that the desktop has run for a while.
+    pub fn ran(&mut self) -> Result<(), Error> {
+        self.submit(RAN, &[])
+    }
+
+    /// The same without the worker: the computer goes off next. Waits a second at most.
+    pub fn ran_now(&self) {
+        let _ = ran(self.files);
     }
 
     /// The caller wipes its own copy.
@@ -156,10 +176,10 @@ extern "C" fn worker_main(arg: u64) -> ! {
             fence(Ordering::Acquire);
             // SAFETY: the desktop signalled a request, and leaves the slot alone until it hears.
             let slot = unsafe { &mut *SLOT.0.get() };
-            let answer = if slot.kind == LOOK {
-                look(files)
-            } else {
-                Answer::Unlock(unlock(files, slot))
+            let answer = match slot.kind {
+                LOOK => look(files),
+                RAN => Answer::Ran(ran(files)),
+                _ => Answer::Unlock(unlock(files, slot)),
             };
             wipe(&mut slot.message);
             slot.answer = Some(answer);
@@ -175,11 +195,23 @@ extern "C" fn worker_main(arg: u64) -> ! {
 fn look(files: Handle) -> Answer {
     let mut storage = [0; HEADER + 4];
     let packet = call(files, &mut storage, protocol::SYSTEM_ASKED, 0, LOOK_NS);
-    let (asks, unlocked) = match packet.as_ref().map(|packet| packet.payload) {
-        Ok([asked, password, open]) => ((*asked == 1).then_some(*password != 0), Some(*open == 1)),
-        _ => (None, None),
-    };
-    Answer::Look { asks, unlocked }
+    match packet.as_ref().map(|packet| packet.payload) {
+        Ok([asked, password, open, skipped]) => Answer::Look {
+            asks: (*asked == 1).then_some(*password != 0),
+            unlocked: Some(*open == 1),
+            skipped: *skipped == 1,
+        },
+        _ => Answer::Look {
+            asks: None,
+            unlocked: None,
+            skipped: false,
+        },
+    }
+}
+
+fn ran(files: Handle) -> bool {
+    let mut storage = [0; HEADER + 4];
+    call(files, &mut storage, protocol::SYSTEM_RAN, 0, LOOK_NS).is_ok()
 }
 
 fn unlock(files: Handle, slot: &mut Slot) -> Result<(), &'static str> {

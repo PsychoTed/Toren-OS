@@ -49,7 +49,8 @@ Three ways were considered. John chose the first.
 8. **Starting a program from Files.** An installed app starts directly, as from the Apps menu. A program
    that is not installed starts locked in: no network and none of the user's files, except those the user
    picks for it in the dialog. The sandbox is the protection. A question the first time such a program
-   starts is a trial, and goes if it annoys people (John, 2026-12-22). Not built yet either (GUI-173, issue #760).
+   starts is a trial, and goes if it annoys people (John, 2026-12-22). Not built yet either (GUI-173, issue #760); a
+   [design](../research/start-a-program-from-files.md) waits for the app library's window.
 9. **The trash can.** Delete in Files moves to the trash without a question; Shift+Delete asks and then
    deletes for good (John, 2026-12-22). The trash is `/user/.trash`: one folder per removed thing, with the
    thing itself and the path it had. `tfs-server` makes both in one transaction, and puts things back the

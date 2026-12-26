@@ -50,6 +50,18 @@ pub trait Folders {
     fn list(&self, path: &[u8]) -> Result<Vec<Entry>, ()>;
 }
 
+/// The check box under a pick, off until the user ticks it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Offer {
+    /// None, as when a folder is added on the Permissions page: that is
+    /// always kept.
+    Nothing,
+    /// To keep the grant (ADR-0037 section 4).
+    Keep,
+    /// To open a file so that the app cannot change it.
+    ReadOnly,
+}
+
 /// What the user chose.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -75,8 +87,8 @@ pub enum Msg {
     Cancel,
     Type(char),
     Erase,
-    /// The "keep" check box: open again later / always allow here.
-    Keep,
+    /// The check box ([`Offer`]).
+    Tick,
     /// A message of the Permissions page around a dialog.
     Page(PageMsg),
 }
@@ -98,19 +110,17 @@ pub struct Dialog<F> {
     name: String,
     error: Option<MsgId>,
     outcome: Option<Outcome>,
-    /// The app's label, for the check box.
+    /// The app's label, for the title and the check box.
     app: String,
-    /// Whether the dialog offers to keep the grant (not when a folder is
-    /// added on the Permissions page: that is always kept).
-    offer_keep: bool,
-    /// The user ticked it (off by default, ADR-0037 section 4).
-    keep: bool,
+    offer: Offer,
+    /// The user ticked the check box.
+    ticked: bool,
 }
 
 impl<F: Folders> Dialog<F> {
     /// A dialog for `request` from the app labelled `app`, starting in
     /// `start` (absolute) or, if that cannot be listed, the root.
-    /// `offer_keep` shows the check box that keeps the grant.
+    /// `offer` is the check box it shows.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         folders: F,
@@ -120,7 +130,7 @@ impl<F: Folders> Dialog<F> {
         filter: &str,
         start: &[u8],
         app: &str,
-        offer_keep: bool,
+        offer: Offer,
     ) -> Self {
         let mut dialog = Self {
             folders,
@@ -140,8 +150,8 @@ impl<F: Folders> Dialog<F> {
             error: None,
             outcome: None,
             app: String::from(app),
-            offer_keep,
-            keep: false,
+            offer,
+            ticked: false,
         };
         if !dialog.load() {
             dialog.path.clear();
@@ -158,7 +168,12 @@ impl<F: Folders> Dialog<F> {
 
     /// Whether the user ticked "keep" (open again later, always allow).
     pub fn keep(&self) -> bool {
-        self.offer_keep && self.keep
+        self.offer == Offer::Keep && self.ticked
+    }
+
+    /// Whether the app may change what the user chose.
+    pub fn write(&self) -> bool {
+        self.write && !(self.offer == Offer::ReadOnly && self.ticked)
     }
 
     /// The current folder as an absolute path.
@@ -331,6 +346,7 @@ impl<F: Folders> App for Dialog<F> {
             PickKind::OpenFolder => ids::FOLDER_TITLE,
             _ => ids::OPEN_TITLE,
         })
+        .with("app", visible(&self.app))
     }
 
     fn update(&mut self, message: Msg) -> Task {
@@ -376,8 +392,8 @@ impl<F: Folders> App for Dialog<F> {
                     self.up();
                 }
             }
-            Msg::Keep => {
-                self.keep = !self.keep;
+            Msg::Tick => {
+                self.ticked = !self.ticked;
                 // Enter right after ticking the box confirms the pick
                 // instead of unticking it.
                 return Task::Unfocus;
@@ -413,7 +429,7 @@ impl<F: Folders> App for Dialog<F> {
     }
 
     fn view(&self) -> Element<'_, Msg> {
-        let hint = match (self.kind, self.write) {
+        let hint = match (self.kind, self.write()) {
             (PickKind::SaveFile, _) => ids::SAVE_HINT,
             (PickKind::OpenFolder, _) => ids::FOLDER_HINT,
             (_, true) => ids::OPEN_WRITE_HINT,
@@ -489,15 +505,18 @@ impl<F: Folders> App for Dialog<F> {
                 label(Text::id(warning).with("folder", visible(&where_))).color(Role::Warning),
             );
         }
-        if self.offer_keep {
-            let text = if self.kind == PickKind::OpenFolder {
+        let text = match self.offer {
+            Offer::Nothing => None,
+            Offer::Keep if self.kind == PickKind::OpenFolder => Some(
                 Text::id(ids::KEEP_FOLDER)
                     .with("app", visible(&self.app))
-                    .with("folder", visible(&where_))
-            } else {
-                Text::id(ids::KEEP_FILE).with("app", visible(&self.app))
-            };
-            items.push(checkbox(text, self.keep).on_press(Msg::Keep).id("keep"));
+                    .with("folder", visible(&where_)),
+            ),
+            Offer::Keep => Some(Text::id(ids::KEEP_FILE).with("app", visible(&self.app))),
+            Offer::ReadOnly => Some(Text::id(ids::READ_ONLY)),
+        };
+        if let Some(text) = text {
+            items.push(checkbox(text, self.ticked).on_press(Msg::Tick).id("keep"));
         }
         if let Some(error) = self.error {
             items.push(label(Text::id(error)).color(Role::Error).status());
@@ -521,7 +540,7 @@ impl<F: Folders> App for Dialog<F> {
 
     fn window(&self) -> WindowSpec {
         // Tall enough for ROWS entries, both "more" lines, a filter, the
-        // save name, the keep check box and an error at once; the list
+        // save name, the check box and an error at once; the list
         // area takes the rest.
         WindowSpec::new(520, 600).min(400, 600).uses_escape()
     }

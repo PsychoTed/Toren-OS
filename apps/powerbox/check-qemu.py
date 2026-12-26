@@ -165,7 +165,7 @@ def check(args, monitor):
             print("Powerbox: Enter pressed as the dialog opens does nothing")
             nodes = tree(transcript)
             buttons = [name for role, name in nodes if role == "Button"]
-            if nodes[0] != ("Window", "Open file") or buttons != [
+            if nodes[0][0] != "Window" or not nodes[0][1].startswith("Open file: ") or buttons != [
                     "Up", "Documents/", "notes.txt", "Cancel", "Open"]:
                 raise ValueError(f"unexpected dialog: {nodes}")
             if ("Label", "/user") not in nodes:
@@ -212,7 +212,7 @@ def check(args, monitor):
             def save_dialog(t):
                 """the save dialog with new.txt"""
                 nodes = tree(t)
-                return nodes and nodes[0] == ("Window", "Save file") and (
+                return nodes and nodes[0][1].startswith("Save file: ") and (
                     "Label", "File name: new.txt_") in nodes
             press_early(guest, lambda: calc.click(monitor), save_dialog,
                         b"gui-control-server: pick chosen new.txt")

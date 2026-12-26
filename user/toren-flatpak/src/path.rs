@@ -25,9 +25,23 @@ pub fn part(commit: &Checksum, number: usize) -> String {
 
 /// A file by itself.
 pub fn loose(checksum: &Checksum) -> String {
+    object(checksum, "filez")
+}
+
+/// A commit by itself.
+pub fn commit(checksum: &Checksum) -> String {
+    object(checksum, "commit")
+}
+
+/// The names in a folder.
+pub fn names(checksum: &Checksum) -> String {
+    object(checksum, "dirtree")
+}
+
+fn object(checksum: &Checksum, kind: &str) -> String {
     let hex = format!("{checksum}");
     let (first, rest) = hex.split_at(2);
-    format!("objects/{first}/{rest}.filez")
+    format!("objects/{first}/{rest}.{kind}")
 }
 
 /// The commit in base64, with `_` for `/` and nothing at the end, split after two characters.

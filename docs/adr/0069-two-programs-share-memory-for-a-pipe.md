@@ -1,6 +1,6 @@
 # ADR-0069: Two Linux programs that talk through a pipe share memory for it
 
-- **Status:** Proposal
+- **Status:** Decided (John, 2026-12-26)
 - **Type:** Architecture, performance, security policy
 - **Supplements:** [ADR-0051](0051-a-service-for-what-linux-programs-share.md), [ADR-0054](0054-files-in-memory-belong-to-the-programs-service.md),
   [ADR-0063](0063-confining-chromiums-processes.md)

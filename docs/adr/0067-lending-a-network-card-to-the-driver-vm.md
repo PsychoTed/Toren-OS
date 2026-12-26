@@ -1,11 +1,11 @@
 # ADR-0067: A network card is lent to the driver VM, and only its memory with it
 
-- **Status:** Proposal
+- **Status:** Decided (John, 2026-12-26)
 - **Type:** Security boundary, kernel interface
 - **Supplements:** [ADR-0022](0022-driver-strategy.md) section 6, [ADR-0044](0044-virtual-machine-capability.md), [ADR-0062](0062-devices-reach-only-their-drivers-memory.md)
 - **Date:** 2026-12-25
 
-Nothing here is built, except what "Tried" names.
+Steps 1 to 4 are built and tried in QEMU, for wired cards. Not on real machines.
 
 ## Context
 
@@ -30,7 +30,7 @@ i7-8750H laptop have is not written down; `hwinfo` shows it.
 
 A guest kernel with PCI and without ACPI, on 2026-12-25 in plain QEMU: Linux 6.18.70 finds the bus through the ports `0xcf8` and
 `0xcfc`, takes the addresses that the card already has, and starts its drivers for two imitated Intel cards (`e1000e`, `igb`). So the guest needs
-neither ACPI nor firmware. PCI and five drivers (three wired Intel, Realtek, Intel Wi-Fi) make the guest's kernel 0.48 MB larger, 2.66 instead of 2.18.
+neither ACPI nor firmware. PCI and five drivers (three wired Intel, Realtek, Intel Wi-Fi) made the guest's kernel 0.48 MB larger, 2.66 instead of 2.18.
 
 ## Decision
 
@@ -90,7 +90,7 @@ stopped by itself: an ordinary driver of ours is trusted to have set it up sensi
 
 A reset does not undo everything. Many network cards have a flash memory with an address and settings, some with firmware, and a hostile guest
 may be able to write there. It would last over a restart and reach whatever system uses the card next. The IOMMU still confines the card in Toren.
-This is the same for every system that lends out a card, and it is not solved here.
+This is the same for every system that lends out a card, and it is not solved here. **Accepted** (John, 2026-12-26).
 
 ### 5. The rest of the group stays free
 
@@ -124,14 +124,14 @@ imitated MSI register. The real message is the kernel's, and interrupt remapping
 ### 7. When it happens
 
 The kernel looks for a network card that has no driver of Toren's own, and gives `vm-host` the first one that can be lent. That starts the
-guest at boot with its 64 MiB, as a USB network adapter does today. The same guest serves both: one card and one USB device at
+guest at boot with its 64 MiB, as a USB network adapter does today: **decided** (John, 2026-12-26). The same guest serves both: one card and one USB device at
 a time. A guest for each device would isolate them from each other and cost 64 MiB more; it can come later without any change to the call.
 
 `wifi`, the frames to `net-service` and remembered networks work as with USB. The guest already waits for any network card.
 
 ### 8. When it is not possible
 
-`hwinfo` and `security` say why in words: no IOMMU, no interrupt remapping, no reset, or which device shares the group. There is no setting
+`hwinfo` says why in words: no IOMMU, no interrupt remapping, no reset, or which device shares the group. (`security` shows the state of the IOMMU.) There is no setting
 to lend a card anyway. The ways online that remain are USB and the native drivers that are planned ([NETWORK.md](../NETWORK.md)).
 
 ## Steps
@@ -140,8 +140,10 @@ Each is a PR of its own.
 
 1. **Intel's misplaced register** (section 5). Useful also without this ADR, since it separates Toren's own drivers.
 2. **Kernel: `vm_lend`** with cards that can reset themselves. Off until something uses it.
-3. **`vm-host` and the guest:** the imitated bus, PCI in the guest's kernel, and a case where Toren gets online in QEMU through a lent card.
-4. **Reset of the link,** for Realtek.
+3. **`vm-host` and the guest:** the imitated bus, PCI in the guest's kernel, and a case where Toren gets online in QEMU through a lent card. Built together with
+   step 2, because only the two together can be tested. Wi-Fi cards are left out until step 5, when the guest has firmware for one.
+4. **Reset of the link,** for Realtek. A reset clears the card's command register and addresses. If they are not clear afterwards, it did not
+   reach the card, and the card is not lent.
 5. **A real machine,** the GL753VD's Wi-Fi first, with firmware for it in the guest (1.0 MB, `iwlwifi-7265D-29.ucode`, if the card is the later of the two
    variants that share the number). Then more cards.
 

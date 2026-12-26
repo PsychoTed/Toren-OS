@@ -23,7 +23,8 @@
 //! capability reach only that object ([`service::objects`]).
 //!
 //! An endpoint `tfs-apps` serves the worker that starts installed apps from the desktop, and reaches
-//! what that takes and nothing else ([`access`], ADR-0065).
+//! what that takes and nothing else. The package service has a sender there too, with a badge, and gets
+//! the folder `/apps` ([`access`], ADR-0065).
 //!
 //! `TREE` on `tfs` makes one more endpoint per client, for one folder with everything in it
 //! ([`service::trees`]). The server learns from the endpoint when the client is gone.
@@ -159,6 +160,9 @@ mod target {
     /// What every service needs, however its pool was opened.
     fn set_up(service: &mut Service<Device>) {
         service.set_random(seed);
+        service.set_logger(|line| {
+            let _ = debug_write(line);
+        });
         service.set_clock(|| clock_get().unwrap_or(u64::MAX));
         service.use_changes(ORIGINAL.load(Ordering::Acquire) == 0);
         service.show_assets(assets());
@@ -796,14 +800,13 @@ mod target {
             // A capability for the answer.
             let mut given = None;
             let allowed = match protocol::decode(message.bytes()) {
-                Ok(p) if !has_caps && doors => {
-                    let door = token.badge()?;
+                Ok(p) if !has_caps => {
+                    let door = if doors { Some(token.badge()?) } else { None };
                     with_pool(|pool| {
                         let service = pool.service.as_ref().ok_or(protocol::ERR_INTERNAL)?;
-                        service.check_door(id, door, p.op, p.payload).map(|()| p)
+                        service.check(id, door, p.op, p.payload).map(|()| p)
                     })?
                 }
-                Ok(p) if !has_caps => Ok(p),
                 _ => Err(ERR_MALFORMED),
             };
             let (op, len) = match allowed {
@@ -1099,16 +1102,29 @@ mod target {
                     Err(code) => failure(out, code),
                 })
             }
-            protocol::SYSTEM_ASKED if payload.is_empty() && out.len() >= 3 => {
+            protocol::SYSTEM_ASKED if payload.is_empty() && out.len() >= 4 => {
                 let answer = with_pool(|pool| {
                     let service = pool.service.as_ref();
-                    service.map_or([false; 3], |service| {
+                    service.map_or([false; 4], |service| {
                         let (asked, password) = service.unlock_asked();
-                        [asked, password, service.any_unlocked()]
+                        [
+                            asked,
+                            password,
+                            service.any_unlocked(),
+                            service.changes_skipped(),
+                        ]
                     })
                 })?;
-                out[..3].copy_from_slice(&answer.map(u8::from));
-                Ok((protocol::SYSTEM_ASKED, 3))
+                out[..4].copy_from_slice(&answer.map(u8::from));
+                Ok((protocol::SYSTEM_ASKED, 4))
+            }
+            protocol::SYSTEM_RAN if payload.is_empty() => {
+                with_pool(|pool| {
+                    if let Some(service) = &mut pool.service {
+                        service.desktop_ran();
+                    }
+                })?;
+                Ok((protocol::SYSTEM_RAN, 0))
             }
             protocol::SYSTEM_UNLOCK => {
                 let result = unlock_system(payload, unlock_limits(budget))?;
@@ -1374,6 +1390,7 @@ mod target {
                 has_caps = true;
                 let _ = handle.close();
             }
+            let access = access.of(token.badge()?);
             let capacity = token.capacity().max(HEADER_SIZE);
             let out = &mut reply[HEADER_SIZE..capacity];
             let mut tree = None;

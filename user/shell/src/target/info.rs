@@ -157,6 +157,17 @@ const CLAIM_ERRORS: [&str; 6] = [
     "NoMemory",
 ];
 
+/// Why the driver VM cannot have a network card (state 14), from 1.
+const NOT_LENT: [&str; 7] = [
+    "no IOMMU is on",
+    "it goes past the IOMMU",
+    "the IOMMU does not check interrupts",
+    "it can reach a device in use",
+    "it has no MSI",
+    "it cannot be reset",
+    "failed, see the log",
+];
+
 fn name<'a>(names: &[&'a str], i: u64) -> &'a str {
     usize::try_from(i)
         .ok()
@@ -1921,6 +1932,25 @@ impl Shell {
             }
             12 => out!(self, "driver stopped: bad return address\n"),
             13 => out!(self, "driver listed its disks\n"),
+            14 => {
+                out!(
+                    self,
+                    "not lent to the driver VM: {}",
+                    name(&NOT_LENT, (detail & 0xffff_ffff).wrapping_sub(1))
+                );
+                if detail as u32 == 4 {
+                    let other = detail >> 32;
+                    out!(
+                        self,
+                        " ({:04x}:{:02x}:{:02x}.{})",
+                        other >> 16,
+                        other >> 8 & 0xff,
+                        other >> 3 & 31,
+                        other & 7
+                    );
+                }
+                out!(self, "\n");
+            }
             _ => out!(self, "no driver\n"),
         }
     }
