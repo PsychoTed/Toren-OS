@@ -294,9 +294,9 @@ def in_wine(log, type_line, disk):
     """Start the Windows program on Linux and on Toren. Returns whether they agreed."""
     folder = Path(tempfile.mkdtemp())
     shutil.copytree(disk / "w", folder / "w", symlinks=True)
-    native, status = on_terminal([BUSYBOX, "sh", disk.resolve() / "run"], env={}, cwd=folder)
+    native, status = on_terminal([BUSYBOX, "sh", disk.resolve() / "alone"], env={}, cwd=folder)
     theirs = as_text(native)
-    line = "linux /linux/usr/bin/busybox sh run"
+    line = "linux /linux/usr/bin/busybox sh alone"
     start = len(text(log))
     type_line(line)
     began = time.monotonic()
