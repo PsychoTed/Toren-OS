@@ -738,7 +738,7 @@ pub fn run(
         hwcap: std::arch::x86_64::__cpuid(1).edx,
         clock: world::fast_clock(),
         release: "5.15.0-toren",
-        common_memory: None,
+        memory_cap: None,
     };
     let (process, start) = Process::load(&mut host, config, program)?;
     let regs = Registers {

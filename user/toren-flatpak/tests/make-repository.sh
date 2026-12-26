@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT OR Apache-2.0
 # Makes the small repository that the tests read (tests/repository, tests/key.gpg), with the tools that Flathub uses too:
-#   sudo apt install flatpak ostree gnupg
+#   sudo apt install flatpak ostree gnupg imagemagick
 #   rustup target add x86_64-unknown-none
 #   tests/make-repository.sh
 # The secret key is thrown away afterwards. tests/expected.txt is what the tools themselves read from the repository.
@@ -36,6 +36,11 @@ printf '[Application]\nname=org.example.Hello\nruntime=org.example.Platform/x86_
 rustc --edition 2024 --target x86_64-unknown-none -C opt-level=s -C strip=symbols -C panic=abort -o "$app/files/bin/hello" app/hello.rs
 printf 'Hello, world\n' > "$app/files/share/text"
 cp "$app/files/share/text" "$app/files/share/same text"
+# What people read about the app, and its picture: a blue square.
+about=$app/files/share/app-info
+mkdir -p "$about/xmls" "$about/icons/flatpak/64x64"
+gzip -n < app/about.xml > "$about/xmls/org.example.Hello.xml.gz"
+convert -size 64x64 xc:'#3465a4' -define png:exclude-chunks=all "$about/icons/flatpak/64x64/org.example.Hello.png"
 
 repository=$work/repository
 time=$(date --utc --date="@$SOURCE_DATE_EPOCH" --iso-8601=seconds)
@@ -43,6 +48,8 @@ export_it() { flatpak build-export --timestamp="$time" "${sign[@]}" "$@" > /dev/
 export_it --runtime --files=files "$repository" "$runtime" 1
 export_it --subset=verified "$repository" "$app" stable
 sed -i s/org.example.Hello/org.example.Other/ "$app/metadata"
+# Nothing is known of this one but its name.
+rm -r "$about"
 export_it --end-of-life='Nobody has time' "$repository" "$app" stable
 flatpak build-update-repo --generate-static-deltas "${sign[@]}" "$repository" > /dev/null
 
@@ -56,6 +63,17 @@ for delta in $(ostree --repo="$repository" static-delta list); do
     for file in $(ostree --repo="$repository" static-delta show "$delta" | grep -E '^  [0-9a-f]{64}$'); do
         mkdir -p "repository/objects/${file:0:2}"
         cp "$repository/objects/${file:0:2}/${file:2}.filez" "repository/objects/${file:0:2}/"
+    done
+done
+# The list of what people read, which nobody fetches as a delta.
+appstream=appstream2/x86_64
+commit=$(ostree --repo="$repository" rev-parse "$appstream")
+objects=$(ostree --repo="$repository" ls -R -C -X "$commit" | grep -oE '[0-9a-f]{64}')
+for object in $commit $objects; do
+    for file in "$repository/objects/${object:0:2}/${object:2}".{commit,dirtree,filez}; do
+        [ -e "$file" ] || continue
+        mkdir -p "repository/objects/${object:0:2}"
+        cp "$file" "repository/objects/${object:0:2}/"
     done
 done
 gpg --homedir "$work/keys" --export "$key" > key.gpg

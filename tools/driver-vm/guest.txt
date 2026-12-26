@@ -1,6 +1,6 @@
 # The guest that main publishes: the name of its release, and the checksums of the files that go into an image.
 # Changed only together, with a new name. An image gets it when image.txt says so, in the next pull request.
-release driver-vm-6.18.70-2
-a0f7930bf3f6420d86f033e9a230ca82519065c97916dd0df051fd3bd6916774  driver-vm-linux
-9d508a6ad102030cb8848c17b6386ff1c6355d294750de0b6656c57ac97bfdca  driver-vm-ramdisk
+release driver-vm-6.18.70-3
+77d28001a0c72f3688b3978e3608b4564384dcdbeb4227ecc5aea40473fd566f  driver-vm-linux
+2a5803b003f0257982773b06dd1e064b2fa76201539437b4b78b4846868d2b3c  driver-vm-ramdisk
 ceeed9835d3b3433f7477be6f7a28224eb054effed8b4dff4efbcaa73e1e3afc  driver-vm-licenses.txt

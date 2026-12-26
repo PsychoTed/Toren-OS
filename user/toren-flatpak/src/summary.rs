@@ -8,6 +8,8 @@ use miniz_oxide::inflate::decompress_to_vec_with_limit;
 
 /// Flathub's list for one processor is some megabytes.
 const LIST_MAX: usize = 64 * 1024 * 1024;
+/// The processor that the apps are for.
+pub const PROCESSOR: &str = "x86_64";
 const BAD: Error = Error::Malformed("list of apps");
 
 /// `summary.idx`, whose signature the caller has checked ([`crate::Keys::check`]).
@@ -124,4 +126,17 @@ impl<'a> App<'a> {
             end_of_life: end.map(|e| e.text()).transpose()?,
         })
     }
+}
+
+/// The id in `app/<id>/x86_64/stable`.
+pub fn app_id(name: &str) -> Option<&str> {
+    let id = name.strip_prefix("app/")?.strip_suffix("/stable")?;
+    let id = id.strip_suffix(PROCESSOR)?.strip_suffix('/')?;
+    is_name(id).then_some(id)
+}
+
+/// Whether it can be the name of a folder: ids and branches have only these characters.
+pub fn is_name(text: &str) -> bool {
+    let allowed = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_');
+    !text.is_empty() && text.len() < 200 && !text.starts_with('.') && text.bytes().all(allowed)
 }

@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<components version="0.8" origin="flatpak">
+  <component type="desktop-application">
+    <id>org.example.Hello.desktop</id>
+    <name>Greeter</name>
+    <name xml:lang="sv">Hälsaren</name>
+    <summary>Says hello &amp; goodbye</summary>
+    <summary xml:lang="de-CH">Grüezi</summary>
+    <summary xml:lang="nl">Hallo</summary>
+    <description>
+      <p>Greets the <em>whole</em>
+        world.</p>
+      <ul>
+        <li>In one line</li>
+        <li>Without a window</li>
+      </ul>
+    </description>
+    <description xml:lang="sv">
+      <p>Hälsar på hela världen.</p>
+    </description>
+    <developer id="org.example">
+      <name>Example &lt;people&gt;</name>
+    </developer>
+    <developer_name>Somebody else</developer_name>
+    <project_license>MIT OR Apache-2.0</project_license>
+    <icon type="cached" width="64" height="64">org.example.Hello.png</icon>
+    <categories>
+      <category>Utility</category>
+    </categories>
+    <keywords>
+      <keyword>welcome</keyword>
+    </keywords>
+    <keywords xml:lang="sv">
+      <keyword>välkommen</keyword>
+    </keywords>
+    <releases>
+      <release version="1.0" timestamp="1798200000">
+        <description><p>The first</p></description>
+      </release>
+    </releases>
+    <custom>
+      <value key="flathub::verification::website">example.org</value>
+    </custom>
+  </component>
+</components>

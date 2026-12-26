@@ -1676,8 +1676,10 @@ dependencies = [
  "libtoren",
  "linked_list_allocator",
  "toren-flatpak",
+ "toren-gui-proto",
  "toren-net",
  "toren-packages",
+ "toren-shelf",
  "toren-web",
 ]
 
@@ -2535,6 +2537,7 @@ dependencies = [
  "proptest",
  "rsa",
  "sha2 0.11.3",
+ "toren-shelf",
 ]
 
 [[package]]
@@ -2587,6 +2590,7 @@ name = "toren-packages"
 version = "0.1.0"
 dependencies = [
  "toren-flatpak",
+ "toren-shelf",
 ]
 
 [[package]]
@@ -2596,6 +2600,10 @@ dependencies = [
  "libtoren",
  "toren-time",
 ]
+
+[[package]]
+name = "toren-shelf"
+version = "0.1.0"
 
 [[package]]
 name = "toren-time"

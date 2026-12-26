@@ -52,7 +52,8 @@ Each step ends with something that runs in a test. K = needs the kernel, U = use
    those the user wants remembered (ADR-0048). `wifi --scan` lists those in reach. Left: Settings.
 8. **K: IOMMU** (Intel VT-d, then AMD-Vi; design in [ADR-0062](adr/0062-devices-reach-only-their-drivers-memory.md)): DMA
    and interrupt remapping, device groups, function reset. Then
-   PCIe Wi-Fi and wired cards go to the guest (proposal: [ADR-0067](adr/0067-lending-a-network-card-to-the-driver-vm.md)).
+   PCIe Wi-Fi and wired cards go to the guest ([ADR-0067](adr/0067-lending-a-network-card-to-the-driver-vm.md)). The guest has drivers for wired cards from Intel and
+   Realtek (`tools/driver-vm/pci.config`); Toren does not lend it one yet.
 
 What is left of the risk: Linux in Toren directly on real processors, tried on one (a Surface Pro 2 with an Intel CPU), and
 the speed of USB forwarding.
@@ -218,7 +219,7 @@ Measured on 2026-12-22:
 
 | Part | Size |
 |---|---|
-| Kernel with eight USB network drivers | 2.2 MB |
+| Kernel with eight USB network drivers | 2.2 MB; 2.5 MB with those for wired cards on PCI (2026-12-26) |
 | RAM disk with the init program | 0.2 MB |
 | Wi-Fi login program, compressed | 2.4 MB, most of it unused parts of OpenSSL; can probably shrink |
 | Firmware those drivers can ask for, compressed | 1.9 MiB, without the Atheros file (not found in the maker's package) and the radio rules table |

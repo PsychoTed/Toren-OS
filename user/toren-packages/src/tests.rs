@@ -5,6 +5,7 @@ use super::*;
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::PathBuf;
+use toren_shelf::Wish;
 
 const HELLO: &str = "org.example.Hello";
 const OTHER: &str = "org.example.Other";
@@ -503,27 +504,133 @@ fn unknown_names() {
     }
 }
 
+fn find(disk: &mut Memory, text: &str) -> (Vec<(String, bool, bool)>, usize) {
+    let (shelf, asked) = with(disk, Files::default(), |p| p.shelf());
+    let shelf = shelf.unwrap();
+    let found = toren_shelf::find(toren_shelf::apps(&shelf), text, "sv").into_iter();
+    let found = found.map(|app| (app.id.into(), app.is_verified(), app.over().is_some()));
+    (found.collect(), asked.len())
+}
+
 #[test]
 fn a_list_says_who_is_known() {
     let mut disk = Memory::new();
-    let find = |disk: &mut Memory, text: &str| {
-        let (found, asked) = with(disk, Files::default(), |p| p.find(text));
-        let lines = found.unwrap().into_iter();
-        let lines = lines.map(|f| (f.id, f.is_verified, f.is_end_of_life));
-        (lines.collect::<Vec<_>>(), asked.len())
-    };
     let both = [(HELLO.into(), true, false), (OTHER.into(), false, true)];
-    assert_eq!(find(&mut disk, "EXAMPLE"), (both.to_vec(), 4));
-    // The lists are on the disk now.
+    assert_eq!(find(&mut disk, "EXAMPLE"), (both.to_vec(), 7));
+    // Everything is on the disk now.
     assert_eq!(find(&mut disk, "hello"), (both[..1].to_vec(), 2));
     assert_eq!(find(&mut disk, "Platform"), (Vec::new(), 2));
     // One that was not written whole is fetched again.
-    let name = (&mut disk)
-        .list(0)
-        .unwrap()
-        .into_iter()
-        .find(|n| n.0.starts_with(".list-"));
-    let file = (&mut disk).lookup(0, &name.unwrap().0).unwrap().unwrap();
-    (&mut disk).write(file, 20, &[0; 20]).unwrap();
-    assert_eq!(find(&mut disk, ""), (both.to_vec(), 3));
+    for (name, files) in [(".list-", 3), (".catalogue-", 5)] {
+        let names = (&mut disk).list(0).unwrap().into_iter();
+        let mut names = names.map(|n| n.0).filter(|n| n.starts_with(name));
+        let name = names.next().unwrap();
+        assert_eq!(names.next(), None);
+        let file = (&mut disk).lookup(0, &name).unwrap().unwrap();
+        (&mut disk).write(file, 20, &[0; 20]).unwrap();
+        assert_eq!(find(&mut disk, ""), (both.to_vec(), files));
+    }
+}
+
+#[test]
+fn an_app_says_what_it_needs() {
+    let mut disk = Memory::new();
+    let shelf = with(&mut disk, Files::default(), |p| p.shelf()).0.unwrap();
+    let apps: Vec<_> = toren_shelf::apps(&shelf).collect();
+    let [hello, other] = apps[..] else {
+        panic!("{shelf}");
+    };
+    assert_eq!(hello.name("sv"), Some("Hälsaren"));
+    assert_eq!(hello.publisher(), Some(("example.org", None)));
+    assert_eq!(other.name("sv"), None);
+    assert_eq!(other.over(), Some("Nobody has time"));
+    for app in apps {
+        let asked = Wish::ALL.into_iter().filter(|wish| app.asks(*wish));
+        assert!(asked.eq([Wish::Network, Wish::Files]));
+        assert!(app.size() > 3000 && app.download() > 1000);
+        let (name, size, download) = app.runtime().unwrap();
+        assert_eq!(name, "org.example.Platform/x86_64/1");
+        assert!(size > 3_000_000 && download > 1000);
+    }
+}
+
+#[test]
+fn the_shelf_is_kept() {
+    let mut disk = Memory::new();
+    let quiet = |disk: &mut Memory| {
+        let (kept, asked) = with(disk, Files::default(), |p| p.kept_shelf());
+        assert!(asked.is_empty());
+        kept.unwrap()
+    };
+    assert_eq!(quiet(&mut disk), None);
+    for _ in 0..2 {
+        let shelf = with(&mut disk, Files::default(), |p| p.shelf()).0;
+        assert_eq!(quiet(&mut disk), Some((NOW, shelf.unwrap())));
+    }
+    let file = (&mut disk).lookup(0, ".shelf").unwrap().unwrap();
+    (&mut disk).write(file, 40, b"x").unwrap();
+    assert_eq!(quiet(&mut disk), None);
+}
+
+#[test]
+fn installed_apps_are_a_shelf_too() {
+    let mut disk = Memory::new();
+    assert_eq!(install(&mut disk, HELLO), Ok(true));
+    let shelf = with(&mut disk, Files::default(), |p| p.installed_shelf());
+    let shelf = shelf.0.unwrap();
+    let app = toren_shelf::apps(&shelf).next().unwrap();
+    assert_eq!(app.id, HELLO);
+    assert_eq!(app.version(), Some(&*expected("app/org.example.Hello").0));
+    let runtime = app.runtime().map(|(name, ..)| name);
+    assert_eq!(runtime, Some("org.example.Platform/x86_64/1"));
+}
+
+#[test]
+fn wishes_are_what_matters_to_the_user() {
+    for (manifest, wanted) in [
+        ("shared=network;ipc;", &[Wish::Network][..]),
+        ("sockets=x11;pulseaudio;", &[Wish::X11]),
+        ("sockets=fallback-x11;wayland;x11;", &[]),
+        ("devices=dri;", &[]),
+        ("devices=dri;all;", &[Wish::Devices]),
+        (
+            "filesystems=xdg-config/kdeglobals:ro;xdg-run/pipewire-0;/tmp;!home;",
+            &[],
+        ),
+        ("filesystems=/tmp;xdg-download:ro;", &[Wish::Files]),
+        ("filesystems=~/Games;", &[Wish::Files]),
+        (
+            "\n[System Bus Policy]\norg.freedesktop.UPower=talk",
+            &[Wish::SystemBus],
+        ),
+        ("sockets=system-bus;", &[Wish::SystemBus]),
+    ] {
+        let text = format!("[Context]\n{manifest}\n");
+        assert!(
+            shelf::wishes(Manifest::new(&text)).eq(wanted.iter().copied()),
+            "{manifest}"
+        );
+    }
+}
+
+#[test]
+fn a_changed_catalogue_is_refused() {
+    let (_, asked) = with(&mut Memory::new(), Files::default(), |p| {
+        p.shelf().map(drop)
+    });
+    for path in asked {
+        let mut data = fs::read(fixture().join("repository").join(&path)).unwrap();
+        let middle = data.len() / 2;
+        data[middle] ^= 4;
+        let server = Files {
+            instead: BTreeMap::from([(path.clone(), data)]),
+            ..Files::default()
+        };
+        let mut disk = Memory::new();
+        let (result, _) = with(&mut disk, server, |p| p.shelf().map(drop));
+        assert!(
+            matches!(result, Err(Error::Repository(_))),
+            "{path}: {result:?}"
+        );
+    }
 }

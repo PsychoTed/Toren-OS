@@ -22,6 +22,7 @@ use toren_gui_proto::installed::Name;
 use toren_net::{protocol as np, why};
 
 #[path = "../../../packages-exit.rs"]
+#[allow(dead_code)] // Ctrl+C ends the program: it never says that it was stopped.
 mod exit;
 #[path = "../../../toren-flatpak/src/manifest.rs"]
 #[allow(dead_code)] // what the package service reads
@@ -291,7 +292,8 @@ impl Shell {
         };
         let grants = [grant("net", net), grant("apps", folder.handle())];
         let mut line = Arguments::EMPTY;
-        write!(line, "{root} {command} {what}").map_err(|_| Error::InvalidArgument)?;
+        let language = self.lang.code();
+        write!(line, "{root} {language} {command} {what}").map_err(|_| Error::InvalidArgument)?;
         let (image, line) = (image.handle(), line.as_str());
         let child = process_spawn(spawner, image, length, KILL_ON_CLOSE, &grants, line)?;
         let _ = process_label(child.handle(), PROGRAM);

@@ -2,6 +2,7 @@
 //! A list whose rows are built on demand (ADR-0041 section 2).
 
 use super::layout::{Rect, WidgetKey};
+use super::menu::Menu;
 use super::text::Text;
 use super::view::Element;
 use alloc::boxed::Box;
@@ -93,6 +94,8 @@ pub(crate) struct ListState<M> {
     pub on_select: Option<RowMessage<M>>,
     pub on_activate: Option<RowMessage<M>>,
     pub on_secondary: Option<RowMessage<M>>,
+    /// The menu of the selected row.
+    pub menu: Option<Menu<M>>,
 }
 
 /// A list of `count` rows; `row` builds one of them when it comes into view.
@@ -107,6 +110,7 @@ pub fn list<'a, M>(count: usize, row: impl Fn(usize) -> Element<'a, M> + 'a) -> 
             on_select: None,
             on_activate: None,
             on_secondary: None,
+            menu: None,
         },
     }
 }
@@ -146,6 +150,16 @@ impl<M> List<'_, M> {
     /// Shift+F10 on the selected one.
     pub fn on_secondary(mut self, message: impl Fn(usize) -> M + 'static) -> Self {
         self.state.on_secondary = Some(Box::new(message));
+        self
+    }
+
+    /// The menu of a row: a secondary click selects the row (`on_select`)
+    /// and opens this at the pointer; the Menu key and Shift+F10 open it at
+    /// the selected row. It is described for the row that is selected, so an
+    /// app that keeps no selection cannot have one. The part of the list
+    /// below the rows has [`Element::context_menu`].
+    pub fn row_menu(mut self, menu: Menu<M>) -> Self {
+        self.state.menu = Some(menu);
         self
     }
 }
