@@ -676,7 +676,9 @@ What is left:
   service that the programs share, now 18,900, and each of them switches processes twice. Most of them are the reads and writes of the pipes between Wine's own processes.
   The last step, with less work for each question, was measured alone, before and after side by side on a busier machine than the table: 72 to 59 s for the first program and 9.4 to 7.6 s for each
   one after it, with 20 % fewer instructions. What is left is spread out: the kernel's message passing is the largest part. Not measured on a real computer yet.
-* Wine's own first start, which makes the `C:` drive (700 MB), works in the library's tests, in 54 seconds instead of 4. Not tried on Toren.
+* Wine's own first start, which makes the `C:` drive (700 MB), works in the library's tests, in 54 seconds instead of 4. On Toren in QEMU it makes the
+  same 844 files (2026-12-26, one processor, 4 GiB of memory), and `cmd.exe` runs from that drive afterwards. It takes 440 seconds there, so the program that started it gives up after about 5 minutes
+  with status 53 (Wine's "DLL not found"), while the rest is written. The next program works. Not measured on a real computer yet.
 * 32-bit Windows programs, windows, sound and graphics cards have not been tried.
 
 For the terminal Wine needs its `conhost.exe`, on Linux too, and that needs seven more
