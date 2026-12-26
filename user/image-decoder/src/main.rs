@@ -62,7 +62,7 @@ mod native {
         if decode(start).is_ok() {
             0
         } else {
-            let _ = libtoren::debug_write("image-decoder: rejected wallpaper\n");
+            let _ = libtoren::debug_write("image-decoder: rejected a picture\n");
             1
         }
     }

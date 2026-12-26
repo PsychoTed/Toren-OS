@@ -52,7 +52,7 @@ Each step ends with something that runs in a test. K = needs the kernel, U = use
    those the user wants remembered (ADR-0048). `wifi --scan` lists those in reach. Left: Settings.
 8. **K: IOMMU** (Intel VT-d, then AMD-Vi; design in [ADR-0062](adr/0062-devices-reach-only-their-drivers-memory.md)): DMA
    and interrupt remapping, device groups, function reset. Then
-   PCIe Wi-Fi and wired cards go to the guest.
+   PCIe Wi-Fi and wired cards go to the guest (proposal: [ADR-0067](adr/0067-lending-a-network-card-to-the-driver-vm.md)).
 
 What is left of the risk: Linux in Toren directly on real processors, tried on one (a Surface Pro 2 with an Intel CPU), and
 the speed of USB forwarding.
