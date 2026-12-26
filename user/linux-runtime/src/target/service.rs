@@ -16,6 +16,7 @@ use super::link::{
 use super::lock::Lock;
 use super::memory::Object;
 use super::{PID, USER, fail, open_folders, windows};
+use crate::app;
 use crate::files::Disk;
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -25,7 +26,8 @@ use libtoren::startup::Startup;
 use libtoren::wire::MAX_MESSAGE;
 use libtoren::{
     CAPABILITY_SLOTS, Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle,
-    clock_get, debug_write, flags, process_bind, process_kill, process_status, random_fill, rights,
+    clock_get, debug_write, file_time_ns, flags, process_bind, process_kill, process_status,
+    random_fill, rights,
 };
 use linux_image::input::KEYS;
 use linux_image::places::{GRANTS, MOST};
@@ -141,7 +143,12 @@ pub fn run(startup: &Startup<'_>, requests: Handle) -> ! {
     let disk = open_folders(folders, GRANTS.map(|name| startup.capability(name)));
     let is_app = !disk.has_one_place();
     let mut group = Group::new(disk, PID, USER);
+    group.set_clock(file_time_ns);
     group.set_capabilities(CAPABILITY_SLOTS - OWN_CAPABILITIES);
+    if is_app {
+        let (name, target) = app::FROM_COMPUTER;
+        group.link_from_run(name, target);
+    }
     let windows = startup.capability("windows").map(Endpoint);
     let windows = match windows.filter(|_| group.serve(Server::Windows).is_ok()) {
         Some(server) => WindowServer::NotStarted(server),

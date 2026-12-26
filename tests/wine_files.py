@@ -5,7 +5,7 @@
 
 The folder becomes `/` for the programs on Toren. It gets the parts of this computer's Wine (the packages
 `wine64` and `libwine`) that the program uses, with the libraries that they need, and in `w` Wine's `C:` drive, as small
-as it can be. `run`, for BusyBox, starts the program on Toren and here. Wine is LGPL software and BusyBox GPL
+as it can be. `alone`, for BusyBox, starts the program on Toren and here. Wine is LGPL software and BusyBox GPL
 software: the test only runs them, and none of their code is in the repository.
 """
 import os
@@ -61,7 +61,7 @@ def main():
     os.symlink("../drive_c", folder / "w/dosdevices/c:")
     # Keeps Wine from filling the drive with everything it has.
     (folder / "w/.update-timestamp").write_text("disable\n")
-    (folder / "run").write_text(RUN)
+    (folder / "alone").write_text(RUN)
 
 
 if __name__ == "__main__":

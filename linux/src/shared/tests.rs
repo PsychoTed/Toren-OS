@@ -608,7 +608,7 @@ fn windows() {
     let text = near.0.borrow_mut().create_window_text("x").unwrap();
     assert_eq!(near.0.borrow_mut().send_to(&server, b"x", &[&text]), Ok(0));
     near.0.borrow_mut().release_sent_file(text);
-    assert!(near.0.borrow().memories_are_empty());
+    assert!(near.0.borrow_mut().memories_are_empty());
     near.0.borrow_mut().has_news(Server::Windows);
     let read = program
         .read(connection.receive, &mut [0; 70000])
@@ -1267,6 +1267,19 @@ fn watched_files() {
     assert!(near.0.borrow_mut().files().opens.is_empty());
 }
 
+/// As on Linux, a new program has the name of the one that made it until it says something else.
+#[test]
+fn a_child_has_its_parents_name() {
+    let mut parent = Member::new(group(), PID);
+    let name = b"parent".to_vec();
+    parent.introduce(&About {
+        name: name.clone(),
+        ..About::default()
+    });
+    let (pid, _) = parent.fork(Vec::new(), Namespaces::default()).unwrap();
+    assert_eq!(parent.known(pid).unwrap().about.name, name);
+}
+
 /// `/proc`: which programs there are, and what they say about themselves.
 #[test]
 fn programs_as_files() {
@@ -1291,7 +1304,7 @@ fn programs_as_files() {
         let names = entries.into_iter().map(|entry| entry.name);
         names.collect::<Vec<_>>()
     };
-    assert_eq!(names(&mut parent, root), [b"proc"]);
+    assert_eq!(names(&mut parent, root), [&b"proc"[..], b"dev", b"run"]);
     let listed = names(&mut parent, system);
     for name in ["7", "8", "self", "meminfo", "sys"] {
         assert!(listed.contains(&name.as_bytes().to_vec()), "{name}");
@@ -1475,7 +1488,7 @@ impl Scene {
         let root = browser.root();
         let entries = browser.list(root).unwrap();
         let names: Vec<&[u8]> = entries.iter().map(|entry| &*entry.name).collect();
-        assert_eq!(names, [&b"a"[..], b"proc"]);
+        assert_eq!(names, [&b"a"[..], b"proc", b"dev", b"run"]);
         for file in [self.file, self.memory] {
             let mut buf = [0; 9];
             let n = browser.read_file(file, 0, &mut buf);
@@ -1815,4 +1828,159 @@ fn files_sent_to_a_confined_process() {
     };
     assert_eq!(scene.ask(process, pid, &send(child)), Some(vec![1]));
     assert!(scene.refused(&send(pid)));
+}
+
+/// Two programs with a disk that has a file, and `/run` with a file that the first has made.
+fn with_folders() -> [Member<Near>; 2] {
+    let mut disk = Tree::default();
+    Files::create(&mut disk, 1, b"on-disk", Kind::File, 0o600).unwrap();
+    Files::create(&mut disk, 1, b"run", Kind::File, 0o600).unwrap();
+    let near = Near(Rc::new(RefCell::new(Group::new(disk, 7, 0))), 0);
+    let mut first = Member::new(near.clone(), 7);
+    near.0.borrow_mut().set_clock(|| 5);
+    let (pid, process) = first.fork(Vec::new(), Namespaces::default()).unwrap();
+    let second = Member::new(Near(near.0.clone(), process), pid);
+    [first, second]
+}
+
+#[test]
+fn folders_in_memory() {
+    let [mut first, mut second] = with_folders();
+    let root = first.root();
+    // Not the file of the disk with that name.
+    let (run, metadata) = first.lookup(root, b"run").unwrap();
+    assert_eq!((metadata.kind, metadata.permissions), (Kind::Folder, 0o700));
+    let (devices, _) = first.lookup(root, b"dev").unwrap();
+    let (shared, metadata) = first.lookup(devices, b"shm").unwrap();
+    assert_eq!(metadata.permissions, 0o1777);
+    let listed = first.list(root).unwrap();
+    let runs = listed.iter().filter(|entry| entry.name == b"run");
+    assert_eq!(runs.map(|entry| entry.node).collect::<Vec<_>>(), [run]);
+    let users = first.lookup(run, b"user").unwrap().0;
+    assert_eq!(first.list(users).unwrap().len(), 1);
+
+    // What one makes the other finds, and it stays without anybody who holds it.
+    let file = Files::create(&mut first, shared, b"a", Kind::File, 0o640).unwrap();
+    assert_eq!(first.write_file(file, 0, b"hello"), Ok(5));
+    let (found, metadata) = second.lookup(shared, b"a").unwrap();
+    let expected = Metadata {
+        kind: Kind::File,
+        size: 5,
+        permissions: 0o640,
+        links: 1,
+        modified: 5,
+    };
+    assert_eq!((found, metadata), (file, expected));
+    assert_eq!(
+        Files::create(&mut second, shared, b"a", Kind::File, 0o600),
+        Err(HostError::Exists)
+    );
+    // It is a file in memory like others, but cannot be sealed.
+    assert_eq!(second.add_seals(file, 1), Err(HostError::Sealed));
+
+    // More names, and none.
+    second.add_name(file, run, b"b").unwrap();
+    assert_eq!(first.metadata(file).unwrap().links, 2);
+    first.remove(shared, b"a").unwrap();
+    Files::hold(&mut first, file);
+    first.flush();
+    second.remove(run, b"b").unwrap();
+    let mut buf = [0; 5];
+    assert_eq!(first.read_file(file, 0, &mut buf), Ok(5));
+    assert_eq!(first.metadata(file).unwrap().links, 0);
+    // One without a name gets no new one.
+    assert_eq!(first.add_name(file, run, b"c"), Err(HostError::NotFound));
+    Files::release(&mut first, file);
+    assert_eq!(first.metadata(file), Err(HostError::NotFound));
+
+    // Links and sockets.
+    first.create_link(run, b"link", b"../dev/shm").unwrap();
+    let (link, metadata) = second.lookup(run, b"link").unwrap();
+    assert_eq!((metadata.kind, metadata.size), (Kind::Link, 10));
+    assert_eq!(second.read_link(link).unwrap(), b"../dev/shm");
+    let socket = Files::create(&mut first, run, b"socket", Kind::Socket, 0o755).unwrap();
+    let listener = first.bind(Address::File(socket), Flow::Bytes).unwrap();
+    Pipes::release_listener(&mut first, listener);
+    let mut kinds: Vec<_> = second.list(run).unwrap();
+    kinds.sort_by(|a, b| a.name.cmp(&b.name));
+    let kinds: Vec<_> = kinds.iter().map(|entry| entry.kind).collect();
+    assert_eq!(kinds, [Kind::Link, Kind::Socket, Kind::Folder]);
+
+    // What is on the disk stays there.
+    let on_disk = first.lookup(root, b"on-disk").unwrap().0;
+    let elsewhere = Err(HostError::OtherPlace);
+    assert_eq!(first.add_name(on_disk, run, b"d"), elsewhere);
+    assert_eq!(first.rename(root, b"on-disk", run, b"d"), elsewhere);
+    assert_eq!(first.rename(run, b"link", root, b"d"), elsewhere);
+}
+
+#[test]
+fn names_of_folders_in_memory() {
+    let [mut first, mut second] = with_folders();
+    let root = first.root();
+    let run = first.lookup(root, b"run").unwrap().0;
+    let a = Files::create(&mut first, run, b"a", Kind::Folder, 0o755).unwrap();
+    let b = Files::create(&mut first, a, b"b", Kind::Folder, 0o755).unwrap();
+    let file = Files::create(&mut first, b, b"file", Kind::File, 0o600).unwrap();
+    // `user` and `a`.
+    assert_eq!(first.metadata(run).unwrap().links, 4);
+    // Another program can have moved them since the library looked.
+    assert_eq!(second.rename(run, b"a", b, b"c"), Err(HostError::BadName));
+    assert_eq!(second.rename(run, b"a", a, b"c"), Err(HostError::BadName));
+    assert_eq!(first.remove(a, b"b"), Err(HostError::NotEmpty));
+    assert_eq!(
+        Files::create(&mut first, file, b"x", Kind::File, 0o600),
+        Err(HostError::NotFolder)
+    );
+    // One that is always there.
+    let devices = first.lookup(root, b"dev").unwrap().0;
+    assert_eq!(first.remove(devices, b"shm"), Err(HostError::Denied));
+    assert_eq!(
+        first.rename(devices, b"shm", run, b"c"),
+        Err(HostError::Denied)
+    );
+
+    // A name that is there is replaced by one of the same kind.
+    Files::create(&mut first, run, b"d", Kind::Folder, 0o755).unwrap();
+    let file_there = first.rename(b, b"file", run, b"d");
+    assert_eq!(file_there, Err(HostError::IsFolder));
+    assert_eq!(
+        first.rename(run, b"d", b, b"file"),
+        Err(HostError::NotFolder)
+    );
+    first.rename(a, b"b", run, b"d").unwrap();
+    assert_eq!(first.lookup(run, b"d").unwrap().0, b);
+    assert_eq!(first.lookup(b, b"file").unwrap().0, file);
+    // `b` is not in `a` any more.
+    first.rename(run, b"a", b, b"a").unwrap();
+
+    // A removed folder that a program still has open.
+    Files::hold(&mut first, a);
+    first.remove(b, b"a").unwrap();
+    assert_eq!(first.metadata(a).unwrap().links, 0);
+    assert_eq!(
+        Files::create(&mut first, a, b"x", Kind::File, 0o600),
+        Err(HostError::NotFound)
+    );
+    Files::release(&mut first, a);
+    assert_eq!(first.metadata(a), Err(HostError::NotFound));
+    for name in ["", ".", "..", "x/y"] {
+        let made = Files::create(&mut first, run, name.as_bytes(), Kind::File, 0o600);
+        assert_eq!(made, Err(HostError::BadName));
+    }
+
+    // There is an end to it, and removing one makes room again.
+    let mut made = 0;
+    let full = loop {
+        let name = format!("{made}");
+        match Files::create(&mut first, run, name.as_bytes(), Kind::Folder, 0o755) {
+            Ok(_) => made += 1,
+            Err(e) => break e,
+        }
+    };
+    assert_eq!(full, HostError::NoSpace);
+    assert!(made > 4000);
+    first.rename(run, b"0", b, b"0").unwrap();
+    first.remove(b, b"0").unwrap();
+    Files::create(&mut first, run, b"0", Kind::File, 0o755).unwrap();
 }

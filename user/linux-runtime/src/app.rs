@@ -16,7 +16,10 @@ const PASSWD: &[u8] =
     b"user:x:1000:1000:user:/home:/bin/sh\nnobody:x:65534:65534:nobody:/:/bin/false\n";
 const GROUP: &[u8] = b"user:x:1000:\nnogroup:x:65534:\n";
 const MACHINE: &[u8] = b"machine-id";
-/// Where Flatpak says which fonts of the computer an app may see. The runtimes' settings for fonts ask for it.
+/// Where Flatpak says what an app may see of the computer: a name in `/run`, which is only memory, and the folder of the
+/// app's own that it is a link to.
+pub const FROM_COMPUTER: (&[u8], &[u8]) = (b"host", b"/etc/host");
+/// Which fonts of the computer an app may see: `font-dirs.xml` there. The runtimes' settings for fonts ask for it.
 const FONTS: &[u8] = b"<?xml version=\"1.0\"?>\n<!DOCTYPE fontconfig SYSTEM \"urn:fontconfig:fonts.dtd\">\n<fontconfig/>\n";
 
 /// As Flatpak has it for its apps, and what the runtimes of GNOME, KDE and freedesktop.org ask for (`[Environment]` in what
@@ -70,8 +73,7 @@ pub fn prepare(files: &mut impl Files, random: [u8; 16]) -> Result<(), HostError
         .flat_map(|byte| [hex(byte >> 4), hex(byte & 15)])
         .collect();
     machine.push(b'\n');
-    let run = folder(files, root, b"run", 0o755)?;
-    let host = folder(files, run, b"host", 0o755)?;
+    let host = folder(files, etc, FROM_COMPUTER.0, 0o755)?;
     let texts: [(Node, &[u8], &[u8]); 4] = [
         (etc, b"passwd", PASSWD),
         (etc, b"group", GROUP),
@@ -142,6 +144,11 @@ mod tests {
         let machine = [&b"5a".repeat(16)[..], b"\n"].concat();
         assert_eq!(text(&mut files, etc, MACHINE), machine);
 
+        // `/run/host` leads there.
+        let folder = FROM_COMPUTER.1.strip_prefix(b"/etc/").unwrap();
+        let folder = files.lookup(etc, folder).unwrap().0;
+        assert_eq!(text(&mut files, folder, b"font-dirs.xml"), FONTS);
+
         // The next time there is a newer runtime, and what the app has changed stays.
         let group = files.lookup(etc, b"group").unwrap().0;
         files.set_size(group, 0).unwrap();
@@ -150,7 +157,7 @@ mod tests {
         assert_eq!(text(&mut files, etc, MACHINE), machine);
         assert_eq!(text(&mut files, etc, b"group"), GROUP);
         assert!(files.lookup(etc, b"new").is_ok());
-        assert_eq!(files.list(etc).unwrap().len(), 5);
+        assert_eq!(files.list(etc).unwrap().len(), 6);
     }
 
     #[test]

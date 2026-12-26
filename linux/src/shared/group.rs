@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::confined;
+use super::folders::{self, Folders, Tree};
 use super::memory::{Memories, Memory, is_in_memory};
 use super::servers::Servers;
 use super::wire::{Call, Wire};
@@ -54,6 +55,7 @@ pub struct Group<F, M> {
     pub(super) files: F,
     /// Files that are not among the host's.
     pub(super) memories: Memories<M>,
+    pub(super) folders: Folders,
     pub(super) pipes: PipeTable,
     pub(super) programs: ProgramTable,
     terminal: Terminal,
@@ -348,6 +350,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
         Group {
             files,
             memories: Memories::default(),
+            folders: Folders::new(user),
             pipes: PipeTable::default(),
             programs: ProgramTable::new(pid, user),
             terminal: Terminal::default(),
@@ -364,6 +367,16 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
     /// Without this there is no limit.
     pub fn set_capabilities(&mut self, most: usize) {
         self.capabilities = most;
+    }
+
+    /// What gives the time for changes in folders in memory, in nanoseconds since 1970.
+    pub fn set_clock(&mut self, clock: fn() -> u64) {
+        self.folders.set_clock(clock);
+    }
+
+    /// A link in `/run` that programs find there from the start, to something in the host's files.
+    pub fn link_from_run(&mut self, name: &[u8], target: &[u8]) {
+        self.folders.link_from_run(name, target);
     }
 
     /// The files in memory, which know how much room there is.
@@ -508,8 +521,9 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
     }
 
     #[cfg(test)]
-    pub fn memories_are_empty(&self) -> bool {
-        self.memories.is_empty()
+    pub fn memories_are_empty(&mut self) -> bool {
+        let (folders, memories) = (&mut self.folders, &mut self.memories);
+        Tree { folders, memories }.is_new()
     }
 
     /// Whether `maker` made the process `new`, which may not have started: [`Call::Fork`] and [`Call::MoveOut`]
@@ -548,7 +562,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
         self.memories().map(file, at, len, writable)
     }
 
-    /// Answer a call about a file in memory. Returns all others.
+    /// Answer a call about a file or folder in memory. Returns all others.
     fn answer_memory<'a>(
         &mut self,
         process: u32,
@@ -557,64 +571,115 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
     ) -> Result<Option<Call<'a>>, BadRequest> {
         self.memories();
         let own = self.processes.entry(process).or_default();
-        let memories = &mut self.memories;
+        let root = self.files.root();
         let positions = self.files.open_files();
+        let (folders, memories) = (&mut self.folders, &mut self.memories);
+        let mut tree = Tree { folders, memories };
         match call {
             Call::CreateMemory {
                 permissions,
                 seals,
                 now,
             } => {
-                let node = memories.create(Some(process), permissions, seals, now);
+                let node = tree.memories.create(Some(process), permissions, seals, now);
                 own.add(Hold::Node(node));
                 own.confined.iter_mut().for_each(|files| files.made(node));
                 Ok::<_, HostError>(node).put(out);
             }
-            Call::Seals { file } => memories.seals(file).put(out),
-            Call::AddSeals { file, seals } => memories.add_seals(file, seals).put(out),
+            Call::Seals { file } => tree.memories.seals(file).put(out),
+            Call::AddSeals { file, seals } => tree.memories.add_seals(file, seals).put(out),
             Call::Hold(hold @ Hold::Node(node)) if is_in_memory(node) => {
-                memories.hold(node);
+                tree.hold(node);
                 own.add(hold);
             }
-            Call::Metadata { node } if is_in_memory(node) => memories.metadata(node).put(out),
+            Call::Metadata { node } if is_in_memory(node) => tree.metadata(node).put(out),
             Call::ReadFile { file, offset, len } if is_in_memory(file) => {
                 let mut buf = piece(len);
-                put_read(memories.read(file, offset, &mut buf), &buf, out);
+                put_read(tree.memories.read(file, offset, &mut buf), &buf, out);
             }
             Call::WriteFile { file, offset, data } if is_in_memory(file) => {
-                memories.write(file, offset, data).put(out);
+                tree.write(file, offset, data).put(out);
             }
             Call::SetSize { file, size } if is_in_memory(file) => {
-                memories.set_size(file, size).put(out);
+                tree.set_size(file, size).put(out);
             }
             Call::SetPermissions { node, permissions } if is_in_memory(node) => {
-                memories.set_permissions(node, permissions).put(out);
+                tree.set_permissions(node, permissions).put(out);
             }
             Call::SetModified { node, time } if is_in_memory(node) => {
-                memories.set_modified(node, time).put(out);
+                tree.set_modified(node, time).put(out);
             }
             Call::ReadNext { open, file, len } if is_in_memory(file) => {
                 own.has(Hold::Open(open))?;
                 let mut buf = piece(len);
                 let position = &mut positions.state(open).position;
-                let read = memories.read(file, *position, &mut buf);
+                let read = tree.memories.read(file, *position, &mut buf);
                 *position = position.saturating_add(read.unwrap_or(0) as u64);
                 put_read(read, &buf, out);
             }
             Call::WriteNext { open, file, data } if is_in_memory(file) => {
                 own.has(Hold::Open(open))?;
                 let position = &mut positions.state(open).position;
-                let written = memories.write(file, *position, data);
+                let written = tree.write(file, *position, data);
                 *position = position.saturating_add(written.unwrap_or(0) as u64);
                 written.put(out);
             }
             Call::Append { file, data } if is_in_memory(file) => {
-                let end = memories.metadata(file).map(|metadata| metadata.size);
+                let end = tree.memories.metadata(file).map(|metadata| metadata.size);
                 let written = end.and_then(|end| {
-                    let n = memories.write(file, end, data)?;
+                    let n = tree.write(file, end, data)?;
                     Ok((n, end.saturating_add(n as u64)))
                 });
                 written.put(out);
+            }
+            Call::Lookup { folder, name } => {
+                let found = match folders::enter(root, folder, name) {
+                    Some(node) => tree.metadata(node).map(|metadata| (node, metadata)),
+                    None if is_in_memory(folder) => tree.lookup(folder, name),
+                    None => return Ok(Some(call)),
+                };
+                found.put(out);
+            }
+            Call::List { folder } if is_in_memory(folder) => tree.list(folder).put(out),
+            Call::ReadLink { link } if is_in_memory(link) => tree.read_link(link).put(out),
+            Call::Create {
+                folder,
+                name,
+                kind,
+                permissions,
+            } if is_in_memory(folder) => {
+                let made = tree.create(process, folder, name, kind, permissions);
+                made.put(out);
+            }
+            Call::CreateLink {
+                folder,
+                name,
+                target,
+            } if is_in_memory(folder) => tree.create_link(folder, name, target).put(out),
+            Call::Remove { folder, name } if is_in_memory(folder) => {
+                tree.remove(folder, name).put(out);
+            }
+            Call::AddName { file, folder, name } if is_in_memory(file) && is_in_memory(folder) => {
+                tree.add_name(file, folder, name).put(out);
+            }
+            Call::Rename {
+                folder,
+                name,
+                to,
+                new,
+            } if is_in_memory(folder) && is_in_memory(to) => {
+                tree.rename(folder, name, to, new).put(out);
+            }
+            // From memory to a disk, or the other way.
+            Call::AddName {
+                file: from,
+                folder: to,
+                ..
+            }
+            | Call::Rename {
+                folder: from, to, ..
+            } if is_in_memory(from) || is_in_memory(to) => {
+                Err::<(), _>(HostError::OtherPlace).put(out);
             }
             call => return Ok(Some(call)),
         }
@@ -649,7 +714,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             Call::List { folder } if folder == self.files.root() => {
                 let mut list = self.files.list(folder);
                 if let Ok(entries) = &mut list {
-                    system_files::add_entry(folder, folder, entries);
+                    super::add_entries(folder, folder, entries);
                 }
                 list.put(out);
             }
@@ -1162,7 +1227,10 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
     pub(super) fn release(&mut self, hold: Hold) {
         match hold {
             Hold::Node(node) if is_system(node) => {}
-            Hold::Node(node) if is_in_memory(node) => self.memories.release(node),
+            Hold::Node(node) if is_in_memory(node) => {
+                let (folders, memories) = (&mut self.folders, &mut self.memories);
+                Tree { folders, memories }.release(node);
+            }
             Hold::Node(node) => self.files.release(node),
             Hold::Open(open) => self.files.release_open(open),
             Hold::End(pipe, end) => self.pipes.release(pipe, end),

@@ -32,6 +32,11 @@ has 33 MB for each picture, and most programs have two or three.
 5. **Seals are kept and checked by the service**, so that a program can rely on what another one has sealed. When a file is sealed
    against writing, the service takes back the capabilities for writing that it has given out, and nothing else.
 6. **Whoever maps a file has to hold it.** The service checks that for each request, by the badge.
+7. *Added 2026-12-26:* **`/run` and `/dev/shm` are folders of the same service**, as they are memory on Linux (`tmpfs`). Their files are the
+   same files, only with names, so everything above holds for them too. `shm_open` and `sem_open` of the C library work with them, and
+   what programs put in `/run` never reaches the disk. The programs of one `linux` command or one installed app share them, and
+   nobody else sees them, unlike on Linux, where all of the computer's programs do. They are gone when the command ends. There can be 4096
+   names in all of them together (`ENOSPC`). `/tmp` stays on the disk, since programs keep large files there.
 
 ## Alternatives considered
 
@@ -40,6 +45,9 @@ has 33 MB for each picture, and most programs have two or three.
   the memory that everybody's files need, or they would need a limit that is too small for large windows.
 - **The program that makes the file owns the memory.** Then it counts where it is used. But it would be gone, or need a new owner, when that
   program ends before the others, and each of them would have to ask it.
+
+- **`/run` and `/dev/shm` on the disk, emptied at each start.** No new code for folders. But then memory that programs share would be written to
+  the disk, and could only be mapped as long as the file service has room for it (ADR-0052).
 
 ## Consequences
 
