@@ -155,13 +155,19 @@ STARTED = [
     ("linux /linux/bin/hello-script 1 2", b"/bin/hello-script got 2: 1 2\n"),
     # Not started on this computer: some systems give programs no namespaces. A Linux that does said this.
     ("linux /linux/bin/linux-namespaces", NAMESPACES.replace("USER", str(USER)).encode()),
+    ("linux /linux/script", b"Could not start the Linux program: not a program for Linux on x86-64\n"),
+]
+
+# The programs that lock themselves in (ADR-0063 steps 3 and 4), and the same through an installed app.
+# They run in the `linux-confine` case, not in `linux-shell`: the lock-in is slow under TCG, and keeping it
+# off the shell case leaves that case well inside its time budget.
+LOCKED_IN = [
     ("linux /linux/bin/linux-locked-in", (PRINTED / "locked_in.txt").read_bytes()),
     ("linux /linux/bin/linux-locked-in refused", (PRINTED / "locked_in_refused.txt").read_bytes()),
     ("linux /linux/bin/linux-locked-in leftovers", LEFTOVERS),
     ("apps run org.example.locked", (PRINTED / "locked_in.txt").read_bytes()),
     ("apps run org.example.locked refused", (PRINTED / "locked_in_refused.txt").read_bytes()),
     ("apps run org.example.locked app", IN_APP),
-    ("linux /linux/script", b"Could not start the Linux program: not a program for Linux on x86-64\n"),
 ]
 
 
@@ -224,23 +230,35 @@ def raced_safely(log, type_line):
     return False
 
 
-def confined(log, type_line):
-    """The confinement tests of ADR-0063 (the `linux-confine` case): the hostile escape test (step 5) and the
-    give_up_syscalls per-CPU-copy race (step 6). They run in a case of their own, not in `linux-shell`, because
-    the hostile program sweeps the whole capability table and that is too slow under TCG to share the shell
-    case's time budget. Returns whether all held."""
-    return stayed_confined(log, type_line) and raced_safely(log, type_line)
-
-
-def in_shell(log, type_line, disk):
-    """Run `disk`/script, which uses the programs in `disk`/bin, on Linux and on Toren. Returns whether they agreed."""
-    for line, expected in STARTED:
+def ran_lines(log, type_line, lines):
+    """Type each `line` and check its output is exactly `expected`. Returns whether they all matched."""
+    for line, expected in lines:
         start = len(text(log))
         type_line(line)
         output = wait_for(log, start, 30)
         if output != line.encode() + b"\n" + expected:
             print(f"{line}: differs\n{output.decode(errors='replace')}")
             return False
+    return True
+
+
+def confined(log, type_line):
+    """The confinement tests of ADR-0063 (the `linux-confine` case): a program that locks itself in, by hand
+    and through an installed app (steps 3-4, LOCKED_IN), the hostile escape test (step 5) and the
+    give_up_syscalls per-CPU-copy race (step 6). They run in a case of their own, not in `linux-shell`, because
+    the lock-in and the hostile program's capability-table sweep are too slow under TCG to share the shell
+    case's time budget. Returns whether all held."""
+    return (
+        ran_lines(log, type_line, LOCKED_IN)
+        and stayed_confined(log, type_line)
+        and raced_safely(log, type_line)
+    )
+
+
+def in_shell(log, type_line, disk):
+    """Run `disk`/script, which uses the programs in `disk`/bin, on Linux and on Toren. Returns whether they agreed."""
+    if not ran_lines(log, type_line, STARTED):
+        return False
     if not told_of_memory(log, type_line):
         return False
     folder = Path(tempfile.mkdtemp())
