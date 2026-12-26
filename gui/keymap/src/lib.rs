@@ -29,6 +29,14 @@ impl Layout {
         }
     }
 
+    /// What it is called in `xkeyboard-config`, whose names Linux programs know.
+    pub fn xkb_name(self) -> &'static str {
+        match self {
+            Self::Us => "English (US)",
+            Self::Swedish => "Swedish",
+        }
+    }
+
     /// The character on a key of the main block, for tables of the whole layout. [`Keyboard`] is for typing.
     pub fn character(self, code: u16, shift: bool, alt_graph: bool) -> Option<char> {
         match self {
