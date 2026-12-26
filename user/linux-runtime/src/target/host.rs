@@ -637,6 +637,10 @@ impl Host for Toren {
         Some(&mut self.net)
     }
 
+    fn leave_network(&mut self) {
+        self.net.leave();
+    }
+
     fn read_memory(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), HostError> {
         // A lock of the program, which another thread can change at this moment, is read whole.
         if let Ok(word) = <&mut [u8; 4]>::try_from(&mut *buf)

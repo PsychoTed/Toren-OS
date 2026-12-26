@@ -163,6 +163,7 @@ STARTED = [
 # off the shell case leaves that case well inside its time budget.
 LOCKED_IN = [
     ("linux /linux/bin/linux-locked-in", (PRINTED / "locked_in.txt").read_bytes()),
+    ("linux /linux/bin/linux-helper", (PRINTED / "helper.txt").read_bytes()),
     ("linux /linux/bin/linux-locked-in refused", (PRINTED / "locked_in_refused.txt").read_bytes()),
     ("linux /linux/bin/linux-locked-in leftovers", LEFTOVERS),
     ("apps run org.example.locked", (PRINTED / "locked_in.txt").read_bytes()),

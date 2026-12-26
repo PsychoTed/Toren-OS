@@ -193,6 +193,8 @@ pub struct Process {
     pub(crate) rights: Rights,
     /// The first program of the namespace whose numbers it uses, 0 if that is the one in which all are.
     pub(crate) first: u32,
+    /// It has not begun yet, and is locked in when it does ([`bubblewrap`](crate::bubblewrap)).
+    pub(crate) locks_at_start: bool,
     /// The program's path (`/proc/self/exe`).
     pub(crate) name: Vec<u8>,
     /// Its arguments, as [`About::args`](crate::About).
@@ -324,6 +326,7 @@ impl Process {
         loader: Option<&Loadable>,
         file: Contents<'_>,
         texts: Texts<'_>,
+        locks_at_start: bool,
     ) -> Result<(AddressSpace, Start), LoadError> {
         let base = if image.relocatable { config.base } else { 0 };
         let at = |addr: u64| base.checked_add(addr).ok_or(LoadError::NoSpace);
@@ -344,7 +347,10 @@ impl Process {
         memory.reserve(bottom.saturating_sub(STACK_GUARD)..bottom);
 
         // The loader starts first, finds the program through the auxiliary vector, and jumps to it.
-        let entry = at(image.entry)?;
+        let mut entry = at(image.entry)?;
+        if locks_at_start {
+            entry = crate::bubblewrap::load(host, &mut memory, entry)?;
+        }
         let (first, loader_base) = match loader {
             None => (entry, 0),
             Some(Loadable { file, image }) => {
@@ -432,7 +438,7 @@ impl Process {
             env: program.env,
         };
         let (memory, start) =
-            Process::load_memory(host, &config, &image, loader.as_ref(), file, texts)?;
+            Process::load_memory(host, &config, &image, loader.as_ref(), file, texts, false)?;
 
         let folder = resolve(host, root.node(), &root, program.folder, true, config.user)
             .and_then(Found::into_folder)
@@ -462,6 +468,7 @@ impl Process {
             umask: 0o022,
             rights: Rights::default(),
             first: 0,
+            locks_at_start: false,
             name: program.name.into(),
             args: joined(program.args),
             thread: Thread::new(config.pid, crate::calls::short_name(program.name)),
@@ -513,6 +520,7 @@ impl Process {
                 Ok(outcome) => outcome,
                 Err(e) => self.finish(host, registers, number, Err(e)),
             },
+            crate::bubblewrap::LOCK if self.locks_at_start => self.lock_helper(host),
             _ => {
                 let result = self.answer(host, number, registers);
                 self.release_passed(host);

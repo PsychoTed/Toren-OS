@@ -206,7 +206,11 @@ impl Process {
             file.hold(host);
         }
         let opened = opened(&file, place, flags);
-        let open = Open::with_file(host, file, flags & STATUS_FLAGS, opened);
+        let mut open = Open::with_file(host, file, flags & STATUS_FLAGS, opened);
+        open.path = match number.and_then(|fd| self.files.get(fd).ok()) {
+            Some(from) => from.path.clone(),
+            None => absolute,
+        };
         // There is room, as checked above.
         self.files.open(open, self.open_files(), close_on_exec)
     }
@@ -1472,6 +1476,8 @@ impl Process {
         let own = self.own_link(&path).filter(|_| self.root != NOWHERE);
         let target = if let Some(target) = own {
             target?
+        } else if let Some(target) = self.path_of_open(host, &path) {
+            target
         } else {
             let (node, metadata) = self.find(host, at, &path, false)?.existing()?;
             if metadata.kind != Kind::Link {
@@ -1484,6 +1490,27 @@ impl Process {
             .unwrap_or_default();
         self.memory.write(host, addr, part)?;
         Ok(part.len() as u64)
+    }
+
+    /// Where the file is that a link in `/proc/self/fd` leads to, if this program opened it by its name. When another file, or
+    /// none, has that name now, it says what Linux says of a removed file: nobody here follows a file to its new name.
+    fn path_of_open(&self, host: &mut impl Host, link: &[u8]) -> Option<Vec<u8>> {
+        let open = self.files.get(self.descriptor(link)?).ok()?;
+        if open.path.is_empty() || self.root == NOWHERE {
+            return None;
+        }
+        let mut path = open.path.clone();
+        let node = match &open.object {
+            Object::File(node) => *node,
+            Object::Folder(folder) => folder.node(),
+            _ => return Some(path),
+        };
+        let found = self.find(host, u64::from(raw::AT_FDCWD as u32), &path, false);
+        let now = found.and_then(|found| found.existing());
+        if !now.is_ok_and(|(now, _)| now == node) {
+            path.extend_from_slice(b" (deleted)");
+        }
+        Some(path)
     }
 
     /// Where a link below `/proc` leads: the C library and many programs find themselves with

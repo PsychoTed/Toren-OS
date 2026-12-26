@@ -681,6 +681,16 @@ fn programs_that_lock_themselves_in() {
     }
 }
 
+/// On Linux it would need `bwrap`, which gives the helper less protection than the library does.
+#[test]
+fn helpers_through_bwrap() {
+    for linked in [Linked::Static, Linked::Dynamic] {
+        let program = compile("helper", linked);
+        let expected = include_str!("programs/helper.txt");
+        assert_eq!(answers(&program, &[]), expected);
+    }
+}
+
 #[test]
 fn programs_that_stop() {
     for linked in [Linked::Static, Linked::Dynamic] {

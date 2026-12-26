@@ -16,6 +16,7 @@
 
 extern crate alloc;
 
+mod bubblewrap;
 mod calls;
 mod elf;
 mod errno;

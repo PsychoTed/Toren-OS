@@ -614,6 +614,8 @@ pub trait Processes {
     fn session(&mut self, of: Target) -> Result<Session, HostError>;
     /// Begin a session and a group with the program's own number. `Denied` if there is such a group.
     fn new_session(&mut self) -> Result<(), HostError>;
+    /// Send this program `signal` when its parent ends, 0 for none (`PR_SET_PDEATHSIG`). Its children start with none.
+    fn end_with_parent(&mut self, signal: u32);
     /// Signal 0 only checks that somebody is there (`NotFound`).
     fn send(&mut self, target: Target, info: Info) -> Result<(), HostError>;
     /// Take the next signal that somebody sent to this program, or to the thread with this number.
@@ -717,6 +719,8 @@ pub trait Host {
     fn network(&mut self) -> Option<&mut dyn Network> {
         None
     }
+    /// Take the network away from this process, which has no sockets there, and from all that it starts from now on.
+    fn leave_network(&mut self) {}
 
     fn read_memory(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), HostError>;
     fn write_memory(&mut self, addr: u64, data: &[u8]) -> Result<(), HostError>;
@@ -869,6 +873,8 @@ pub mod testing {
             Err(HostError::Denied)
         }
 
+        fn end_with_parent(&mut self, _signal: u32) {}
+
         fn send(&mut self, _target: Target, _info: Info) -> Result<(), HostError> {
             Err(HostError::NotFound)
         }
@@ -986,6 +992,10 @@ pub mod testing {
 
         fn network(&mut self) -> Option<&mut dyn Network> {
             Some(&mut **self.network.as_mut()?)
+        }
+
+        fn leave_network(&mut self) {
+            self.network = None;
         }
 
         fn pipes(&mut self) -> &mut PipeTable {

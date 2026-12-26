@@ -142,6 +142,7 @@ fn a_process_that_dies() {
         flags: 0,
         shared: held,
         listing: None,
+        path: Vec::new(),
     };
     assert_eq!(child.write(way, b"x", &mut vec![Passed(open)]), Ok(Some(1)));
     Files::hold(&mut child, file);
@@ -323,6 +324,7 @@ fn positions() {
         flags: 0,
         shared: sent,
         listing: None,
+        path: Vec::new(),
     };
     let written = parent.write(pipe, b"x", &mut vec![Passed(message)]);
     assert_eq!(written, Ok(Some(1)));
@@ -491,6 +493,7 @@ fn windows() {
                 flags: 0,
                 shared: program.open(0, None),
                 listing: None,
+                path: Vec::new(),
             })
         })
         .to_vec();
@@ -566,6 +569,7 @@ fn windows() {
                 flags: 0,
                 shared: program.open(0, None),
                 listing: None,
+                path: Vec::new(),
             })
         })
         .to_vec();
@@ -749,6 +753,7 @@ fn call() -> impl Strategy<Value = Call<'static>> {
                     flags: 0,
                     shared,
                     listing: None,
+                    path: Vec::new(),
                 })
             });
             Call::WritePipe {
@@ -1048,7 +1053,7 @@ proptest! {
                 Object::File(_) => !readable && !writable,
                 _ => false,
             };
-            let open = Open { object, flags, shared, listing: None };
+            let open = Open { object, flags, shared, listing: None, path: Vec::new() };
             let sent = scene.ask(
                 proc_a,
                 pid_a,
@@ -1524,6 +1529,7 @@ impl Scene {
             flags,
             shared,
             listing: None,
+            path: Vec::new(),
         })
     }
 }
@@ -1767,6 +1773,7 @@ fn files_sent_to_a_confined_process() {
             flags: raw::O_RDWR,
             shared,
             listing: None,
+            path: Vec::new(),
         });
         assert!(scene.refused(&Call::WritePipe {
             pipe,
@@ -1840,4 +1847,23 @@ fn files_sent_to_a_confined_process() {
     };
     assert_eq!(scene.ask(process, pid, &send(child)), Some(vec![1]));
     assert!(scene.refused(&send(pid)));
+}
+
+#[test]
+fn a_file_is_passed_without_what_the_sender_says_of_its_place() {
+    let mut tree = Tree::default();
+    let sent = Passed(Open {
+        object: Object::File(3),
+        flags: 0,
+        shared: tree.open(0, None),
+        listing: None,
+        path: b"/another/file".to_vec(),
+    });
+    let mut bytes = Vec::new();
+    sent.put(&mut bytes);
+    let mut from = &bytes[..];
+    let Passed(received) = Passed::take(&mut from).unwrap();
+    assert!(from.is_empty());
+    assert!(matches!(received.object, Object::File(3)));
+    assert!(received.path.is_empty());
 }

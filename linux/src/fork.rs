@@ -2,6 +2,7 @@
 
 //! More than one program: `fork`, `execve`, `wait4`, process groups and signals to others.
 
+use crate::bubblewrap;
 use crate::calls::{Reply, int, short_name};
 use crate::files::Hold;
 use crate::memory::{AddressSpace, Mapping, PAGE};
@@ -69,6 +70,7 @@ pub struct Exec {
     path: Vec<u8>,
     args: Vec<Vec<u8>>,
     env: Vec<Vec<u8>>,
+    locks_at_start: bool,
 }
 
 /// A program for a new process, see [`Outcome::Spawn`].
@@ -527,10 +529,18 @@ impl Process {
             _ if int(r8) != 0 => return Err(Errno::ENOSYS),
             _ => (rdi, rsi, rdx, r10),
         };
-        let path = self.path(host, path)?;
+        let mut path = self.path(host, path)?;
         let mut left = (self.config.stack_size / ARGUMENT_SHARE).saturating_sub(STACK_EXTRA);
         let mut args = self.strings(host, args, &mut left)?;
-        let env = self.strings(host, env, &mut left)?;
+        let mut env = self.strings(host, env, &mut left)?;
+        let mut ends_with_parent = false;
+        let helper = (path == bubblewrap::PATH).then_some(&args);
+        let helper = helper.and_then(|args| bubblewrap::helper(args, env.clone()));
+        let locks_at_start = helper.is_some();
+        if let Some(helper) = helper {
+            (args, env, ends_with_parent) = (helper.args, helper.env, helper.ends_with_parent);
+            path = args.first().cloned().ok_or(Errno::EINVAL)?;
+        }
 
         let (mut file, mut name) = self.program_file(host, at, &path)?;
         let mut interpreters = 0u32;
@@ -568,12 +578,16 @@ impl Process {
             path,
             args,
             env,
+            locks_at_start,
         };
         if self.parent.is_some() {
             host.processes().prepare()?;
         }
 
         // No way back from here. The files are needed until the program is in memory.
+        if ends_with_parent {
+            host.processes().end_with_parent(raw::SIGKILL);
+        }
         exec.files().for_each(|file| host.files().hold(file));
         self.name = name;
         self.args = joined(&exec.args);
@@ -632,8 +646,16 @@ impl Process {
         };
         let loader = exec.loader.as_ref();
         let file = Contents::File(exec.program.file);
-        let (memory, start) =
-            Process::load_memory(host, &self.config, &exec.program.image, loader, file, texts)?;
+        let (memory, start) = Process::load_memory(
+            host,
+            &self.config,
+            &exec.program.image,
+            loader,
+            file,
+            texts,
+            exec.locks_at_start,
+        )?;
+        self.locks_at_start = exec.locks_at_start;
         self.memory = memory;
         Ok(Registers {
             rip: start.entry,

@@ -2010,6 +2010,7 @@ linux-stopping stopping static
 linux-later later static
 linux-greedy greedy static
 linux-namespaces namespaces static
+linux-helper helper static
 linux-locked-in locked_in static"
     cp tests/linux_shell.sh "$LINUX_SHELL/script"
     mkdir -p "$LINUX_SHELL/usr/bin"

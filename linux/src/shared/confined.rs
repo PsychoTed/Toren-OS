@@ -216,6 +216,7 @@ fn judge(
         | Call::ReadPair { .. }
         | Call::WritePair { .. }
         | Call::NewSession
+        | Call::EndWithParent { .. }
         | Call::Unwatch { .. }
         | Call::Watcher { .. }
         | Call::ReadEvents { .. }

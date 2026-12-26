@@ -306,6 +306,11 @@ impl Process {
         if self.root == NOWHERE {
             return Ok(0);
         }
+        self.lock_in(host)
+    }
+
+    /// Take away all but what the process has open or in memory.
+    pub(crate) fn lock_in(&mut self, host: &mut impl Host) -> Reply {
         // All that run in this process are locked in with it, so they must have asked for the same.
         let is_alone = self
             .with_lenders()

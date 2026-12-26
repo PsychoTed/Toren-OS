@@ -1,0 +1,30 @@
+-- vfork
+a file that it was given: of the program
+HOME: Ok("/none"), others: 0
+folder: Ok("/")
+its own program: no, 3
+files in /: Ok(0)
+/tmp: no, 3
+a folder from here: no, 3
+sockets with a name: no, 3
+network: no, 97
+another program: no, 3
+threads: 499500
+sockets of its own: hello
+exit status: 3
+-- fork
+a file that it was given: of the program
+HOME: Ok("/none"), others: 0
+folder: Ok("/")
+its own program: no, 3
+files in /: Ok(0)
+/tmp: no, 3
+a folder from here: no, 3
+sockets with a name: no, 3
+network: no, 97
+another program: no, 3
+threads: 499500
+sockets of its own: hello
+exit status: 3
+-- its parent ended: exit status: 0
+-- not there: no, 2
