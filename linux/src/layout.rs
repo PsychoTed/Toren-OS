@@ -251,27 +251,8 @@ mod tests {
         assert_eq!(seen_memory(Some(1 << 30), real), [1 << 30, 1 << 30]);
     }
 
-    #[test]
-    fn meminfo_and_sysinfo_agree_on_the_total() {
-        // Both /proc/meminfo and the sysinfo call go through seen_memory, so they must show the same total.
-        let common = 8 << 30;
-        let seen = seen_memory(Some(common), [2 << 30, 1 << 30]);
-
-        let b = sysinfo(0, seen);
-        let totalram = u64_at(&b, offset_of!(sysinfo_raw, totalram)).unwrap();
-        assert_eq!(totalram, common); // bytes, mem_unit = 1.
-
-        let text = crate::system_files::memory(seen);
-        let total_line = text.lines().find(|l| l.starts_with("MemTotal:")).unwrap();
-        let total_kb: u64 = total_line
-            .trim_end_matches(" kB")
-            .rsplit(' ')
-            .next()
-            .unwrap()
-            .parse()
-            .unwrap();
-        assert_eq!(total_kb * 1024, common);
-    }
+    // That /proc/meminfo and the sysinfo call both report the common total end to end, from a real process
+    // and its child, is checked in system_files.rs (the call sites live there).
 
     #[test]
     fn stat_matches_the_linux_layout() {
