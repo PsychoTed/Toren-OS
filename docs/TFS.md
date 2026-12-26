@@ -424,6 +424,13 @@ and opened. Without them each lookup reads its way from the root through the dis
   replaced or the tree is dropped. An opened pool cannot be locked again before the next boot yet, so a node
   can stay until then, like the keys themselves.
   * If the memory cannot be had, the server works without it.
+* **Reading ahead:** a file's chunks of 16 KiB lie mostly side by side, and each was a request to the disk of its own. When a read
+starts where the last one ended, `tfs-server` asks for 64 KiB, the most that one request can have, and answers the next reads from that
+(`user/tfs-server/src/ahead.rs`).
+  * If something of it was used, the next read of a file elsewhere asks for as much. If not, for what is wanted only. So programs
+  that are loaded 64 KiB here and there gain, and small reads all over a database do not pay.
+  * What is kept is as it was on the disk, and TFS checks it as always. Each block is given out once, so a second try after damage reads the disk.
+  * A write or a discard that touches it makes the server forget it. If the longer read fails, the one that was wanted is tried alone.
 * **Cache for file contents** (ARC-like), shared with programs via memory capabilities.
 
 ## Indexing
