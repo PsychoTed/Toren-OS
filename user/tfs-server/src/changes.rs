@@ -44,6 +44,9 @@ pub(super) struct Changed {
 
 pub const VOLUME: &[u8] = b"system-local";
 
+/// What the desktop asks for first (`SYSTEM_OWN`), so once at each start.
+const FIRST: &[u8] = b"/system/assets/wallpaper.png";
+
 /// A name that no snapshot in `kept` has: one more than the highest number among them, and then what the
 /// snapshot holds ([`Service::contents`]).
 fn next_name(kept: &[SnapshotInfo], contents: &str) -> Vec<u8> {
@@ -425,7 +428,8 @@ impl<D: BlockDevice> Service<D> {
             return Err(ERR_DENIED);
         }
         let file = self.look(path)?;
-        if self.changed_file(file).is_some() {
+        let any = self.changed.iter().flatten().any(|changed| changed.used);
+        if path == FIRST && any && self.use_changes && !self.skipped {
             self.desktop_starts();
         }
         let size = self.changed_file(file).map_or(0, |changed| changed.size);
@@ -737,9 +741,10 @@ mod tests {
         call(s, badge, SYSTEM_CHANGE, &payload).unwrap();
     }
 
-    /// As the desktop asks at its start: whether the user's file is used.
+    /// As the desktop asks at its start, for the wallpaper and the logo: whether the user's logo is used.
     fn starts_with(s: &mut Service) -> bool {
         let mut out = [0; 64];
+        s.handle(Access::General, SYSTEM_OWN, FIRST, &mut out, 1);
         let (op, len) = s.handle(Access::General, SYSTEM_OWN, ASSET, &mut out, 1);
         assert_eq!((op, len), (SYSTEM_OWN, 8));
         out[..8] == 4u64.to_le_bytes()

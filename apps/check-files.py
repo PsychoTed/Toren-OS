@@ -23,8 +23,8 @@ USER_FEATURES=gui-control-server/test-menu-trace` (tools/app-ci.py runs it).
    the original comes back.
 10. What an app has saved shows after such a yes, and not after "Lock now".
 11. The shell walks into a folder with `cd`, and its commands start there.
-12. On a disk: a picture of the user's instead of the wallpaper is on the
-    desktop after the next start. A file that is no picture is not used.
+12. On a disk: pictures of the user's instead of the wallpaper and the logo
+    are on the desktop after the next start. A file that is no picture is not used.
 13. A desktop that has run for a minute counts as working. After two starts
     that ended sooner, but not by `shutdown`, the user's picture is left out, until the user asks for
     it again.
@@ -185,24 +185,28 @@ def open_app_data(toren):
     print("Files: the apps' private data opens after an unlock, and closes again")
 
 
-def red_png(width, height):
-    """A PNG file that is red all over."""
+def png(colour, width, height):
+    """A PNG file that is `colour` all over."""
     def chunk(kind, data):
         return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
     return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
-            + chunk(b"IDAT", zlib.compress((b"\0" + b"\xff\0\0" * width) * height)) + chunk(b"IEND", b""))
+            + chunk(b"IDAT", zlib.compress((b"\0" + colour * width) * height)) + chunk(b"IEND", b""))
 
 
-def red_share(toren):
-    """How much of the screen is red."""
+def share(toren, colour):
+    """How much of the screen is `colour`."""
     path = os.path.join(toren.directory.name, "screen.ppm")
     toren.qmp("screendump", {"filename": path, "format": "ppm"})
     with open(path, "rb") as dump:
         assert dump.readline() == b"P6\n"
         dump.readline(), dump.readline()
         pixels = dump.read()
-    red = sum(r > 240 and g < 15 and b < 15 for r, g, b in zip(pixels[::3], pixels[1::3], pixels[2::3]))
-    return red * 3 / len(pixels)
+    return sum(all(abs(shown - wanted) < 15 for shown, wanted in zip(pixel, colour))
+               for pixel in zip(pixels[::3], pixels[1::3], pixels[2::3])) * 3 / len(pixels)
+
+
+RED = b"\xff\0\0"
+BLUE = b"\0\0\xff"
 
 
 def desktop(toren):
@@ -271,24 +275,30 @@ def change_wallpaper(iso, picture):
         disk = os.path.join(directory, "toren.raw")
         with open(disk, "wb") as image:
             # Larger than the system's own: the memory for it follows the picture.
-            image.write(beside_toren({"RED.PNG": red_png(3840, 2160)}))
+            image.write(beside_toren({"RED.PNG": png(RED, 3840, 2160), "BLUE.PNG": png(BLUE, 512, 2048)}))
         with Toren(iso, disk=disk) as toren:
             command(toren, "mkdir /user")
-            mark = len(toren.transcript)
-            toren.shell("foreign copy 1 /RED.PNG /user/red.png")
-            deadline = time.monotonic() + 60
-            while b"read back) to /user/red.png" not in toren.transcript[mark:]:
-                assert time.monotonic() < deadline, bytes(toren.transcript[mark:])
-                toren.pump()
+            for name in ("red.png", "blue.png"):
+                mark = len(toren.transcript)
+                toren.shell(f"foreign copy 1 /{name.upper()} /user/{name}")
+                deadline = time.monotonic() + 60
+                while f"read back) to /user/{name}".encode() not in toren.transcript[mark:]:
+                    assert time.monotonic() < deadline, bytes(toren.transcript[mark:])
+                    toren.pump()
             command(toren, f"write /user/text.png {TEXT}")
             toren.launch("files", timeout=120)
             toren.home()
-            assert red_share(toren) < 0.01
+            assert share(toren, RED) < 0.01
             replace_system_file(toren, "red.png", "wallpaper.png")
+            toren.click(toren.find("Button", "Lock now"))
+            toren.wait(lambda nodes: any(n.name == "Change system files…" for n in nodes))
+            place(toren, "Home")
+            replace_system_file(toren, "blue.png", "logo.png")
         with Toren(iso, disk=disk) as toren:
             desktop(toren)
-            share = red_share(toren)
-            assert share > 0.8, f"the wallpaper is not the user's: {share}"
+            red, blue = share(toren, RED), share(toren, BLUE)
+            assert red > 0.8, f"the wallpaper is not the user's: {red}"
+            assert blue > 0.004, f"the logo is not the user's: {blue}"
             if picture:
                 screenshot(toren, picture.replace(".png", "-wallpaper.png"))
             # A minute, and time for the message to the file service.
@@ -299,13 +309,13 @@ def change_wallpaper(iso, picture):
         for start in ("fails", "off", "fails", "fails again"):
             with Toren(iso, disk=disk) as toren:
                 desktop(toren)
-                assert red_share(toren) > 0.8, f"left out too early, before the start that {start}"
+                assert share(toren, RED) > 0.8, f"left out too early, before the start that {start}"
                 if start == "off":
                     toren.shell("shutdown")
                     toren.wait_serial(b"Files: saved, file service stopped", timeout=30)
         with Toren(iso, disk=disk) as toren:
             desktop(toren)
-            assert red_share(toren) < 0.01, "a wallpaper that failed twice is used"
+            assert share(toren, RED) + share(toren, BLUE) < 0.01, "pictures that failed twice are used"
             toren.wait_serial(b"gui-desktop: the user's system files are left out", timeout=30)
             assert b"tfs-server: the desktop did not last a minute" in toren.transcript
             left_out(toren, picture)
@@ -314,9 +324,9 @@ def change_wallpaper(iso, picture):
         with Toren(iso, disk=disk) as toren:
             desktop(toren)
             assert b"Your own wallpaper cannot be used (size)" in toren.transcript
-            assert red_share(toren) < 0.01
+            assert share(toren, RED) + share(toren, BLUE) < 0.001
             undo_all(toren, picture)
-    print("Desktop: a wallpaper of the user's is used from the next start, a file that is none is not")
+    print("Desktop: a wallpaper and a logo of the user's are used from the next start, a file that is none is not")
 
 
 def main():

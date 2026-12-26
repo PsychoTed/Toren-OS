@@ -113,6 +113,7 @@ replace = Ersätt
 restore-original = Återställ originalet
 lock-now = Lås nu
 replaced = ”{ $name }” är nu din egen fil. Originalet är kvar.
+replaced-logo = ”{ $name }” är nu din egen fil. Den ritas på en egen bakgrundsbild.
 original-back = ”{ $name }” är originalet igen.
 kind-own = Din egen
 kind-own-aside = Din egen, används ej

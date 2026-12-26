@@ -120,6 +120,7 @@ replace = Remplacer
 restore-original = Rétablir l’original
 lock-now = Verrouiller
 replaced = « { $name } » est maintenant votre fichier. L’original est conservé.
+replaced-logo = « { $name } » est maintenant votre fichier. Il s’affiche sur un fond d’écran à vous.
 original-back = « { $name } » est de nouveau l’original.
 kind-own = Le vôtre
 kind-own-aside = Le vôtre, inutilisé
