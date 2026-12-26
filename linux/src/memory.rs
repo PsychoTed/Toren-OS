@@ -846,6 +846,7 @@ impl AddressSpace {
                 if !addr.is_multiple_of(PAGE) {
                     return Err(Errno::EINVAL);
                 }
+                // Not `EEXIST` above our part, although Linux has addresses there: Wine then tries them one by one.
                 self.range(addr, len).ok_or(Errno::ENOMEM)?
             }
         };

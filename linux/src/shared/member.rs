@@ -47,7 +47,7 @@ pub struct Member<C> {
     channel: C,
     pid: u32,
     /// The programs that wait while a child has their memory.
-    lenders: Vec<u32>,
+    lenders: Vec<(u32, Range<u32>)>,
     /// The open files that no other process has had, and how often this one holds them.
     own: BTreeMap<OpenFile, (OpenState, usize)>,
     /// For new threads.
@@ -879,16 +879,23 @@ impl<C: Channel> Processes for Member<C> {
         self.ask(&Call::Send { target, info })
     }
 
-    fn next_signal(&mut self) -> Option<Info> {
+    fn next_signal(&mut self) -> Option<(Option<u32>, Info)> {
         self.ask(&Call::NextSignal)
+    }
+
+    fn threads_ended(&mut self, numbers: &[u32]) {
+        self.tell(&Call::ThreadsEnded {
+            numbers: numbers.to_vec(),
+        });
     }
 
     fn borrow(&mut self, first: bool) -> Result<u32, HostError> {
         let child: Result<u32, HostError> = self.ask(&Call::Borrow { first });
         let child = child?;
-        // Those from before would be of somebody outside.
-        self.numbers = 0..0;
-        self.lenders.push(core::mem::replace(&mut self.pid, child));
+        // The numbers belong to the lender.
+        let numbers = core::mem::replace(&mut self.numbers, 0..0);
+        let lender = core::mem::replace(&mut self.pid, child);
+        self.lenders.push((lender, numbers));
         self.woken();
         Ok(child)
     }
@@ -898,7 +905,7 @@ impl<C: Channel> Processes for Member<C> {
         if let Some(status) = ended {
             self.tell(&Call::End { status });
         }
-        self.pid = self.lenders.pop().expect("a program that lent its memory");
+        (self.pid, self.numbers) = self.lenders.pop().expect("a program that lent its memory");
         // The children are others.
         self.woken();
     }

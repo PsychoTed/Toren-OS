@@ -90,7 +90,7 @@ impl Process {
 
     /// Take what others sent, and look at the timer.
     pub(crate) fn collect(&mut self, host: &mut impl Host) {
-        while let Some(mut info) = host.processes().next_signal() {
+        while let Some((thread, mut info)) = host.processes().next_signal() {
             if let Detail::Sender { pid, .. } = &mut info.detail {
                 *pid = self.shown(*pid);
             }
@@ -102,8 +102,11 @@ impl Process {
             {
                 continue;
             }
-            // Other programs send only valid numbers.
-            let _ = self.send_to_program(info);
+            // Other programs send only valid numbers. The thread can have ended since.
+            let _ = match thread {
+                Some(thread) => self.send_to_thread(thread, info).unwrap_or(Ok(())),
+                None => self.send_to_program(info),
+            };
         }
         let Alarm { deadline, interval } = self.alarm;
         if deadline == u64::MAX {

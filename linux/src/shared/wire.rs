@@ -4,6 +4,7 @@
 //! versions. The program can write what it wants, so nothing here panics or trusts a length.
 
 use crate::files::{Device, Hold, Object, Open};
+use crate::netlink::Netlink;
 use crate::paths::Location;
 use crate::sockets::Socket;
 use crate::{
@@ -237,7 +238,8 @@ structures! {
     Info { signal code detail }
     Passed { 0 }
     Open { object flags shared listing }
-    Socket { name listener connection flow lost named }
+    Socket { name listener connection flow lost named netlink }
+    Netlink { port groups raw }
     Location { root steps }
     FileAccess { file read write }
 }
@@ -259,7 +261,7 @@ variants! {
     Address { 0 File(0: node) 1 Name(0: name) 2 Server(0: server) }
     Server { 0 Windows 1 Bus }
     Connect { 0 Done(0: connection) 1 Full(0: listener, 1: changes) }
-    Target { 0 Process(0: pid) 1 Group(0: group) 2 Others }
+    Target { 0 Process(0: pid) 1 Group(0: group) 2 Others 3 Thread(program: program, thread: thread) }
     Children { 0 Any 1 Process(0: pid) 2 Group(0: group) }
     Status { 0 Exit(0: status) 1 Killed(0: signal) }
     News { 0 Ended(0: status) 1 Stopped(0: signal) 2 Continued }
@@ -373,6 +375,7 @@ variants! {
         85 NameWriters(pipe: pipe, named: named)
         86 Look(pipes: pipes, counters: counters)
         87 Confine(files: files)
+        88 ThreadsEnded(numbers: numbers)
     }
 }
 
@@ -732,7 +735,7 @@ pub enum Call<'a> {
         target: Target,
         info: Info,
     }, // Result<()>
-    NextSignal,    // Option<Info>
+    NextSignal,    // Option<(Option<u32>, Info)>
     Reap {
         which: Children,
         events: u32,
@@ -767,6 +770,10 @@ pub enum Call<'a> {
     }, // Result<u32>: the process
     /// [`NUMBERS`](super::group::NUMBERS) in a row.
     NewNumbers, // u32
+    /// Numbers from `NewNumbers`. No answer.
+    ThreadsEnded {
+        numbers: Vec<u32>,
+    },
     AreReady {
         sources: Vec<Source>,
     }, // Vec<bool>
