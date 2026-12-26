@@ -76,7 +76,8 @@ fn half(bytes: &[u8], at: usize) -> u16 {
     u16::from_le_bytes(bytes[at..at + 2].try_into().expect("two bytes"))
 }
 
-/// Print the messages that came, without those about others than the loopback.
+/// Print the messages that came, without those about others than the loopback. How many of them come together depends on
+/// how many interfaces the machine has, so where they came from is only told with something else to tell.
 fn hear(fd: usize) {
     loop {
         let mut buf = vec![0u8; 32768];
@@ -88,7 +89,7 @@ fn hear(fd: usize) {
             return println!("  {n}");
         }
         let mut rest = &std::hint::black_box(&buf)[..n as usize];
-        println!("  from {from:?} {size}");
+        let mut told = false;
         while rest.len() >= 16 {
             let len = word(rest, 0) as usize;
             let (kind, flags) = (half(rest, 4), half(rest, 6));
@@ -96,6 +97,9 @@ fn hear(fd: usize) {
             let body = &rest[16..len];
             let about = (kind == 16 || kind == 20).then(|| word(body, 4));
             if about.is_none_or(|index| index == 1) {
+                if !std::mem::replace(&mut told, true) {
+                    println!("  from {from:?} {size}");
+                }
                 println!("  kind {kind}, flags {flags:x}, {}, own {own}", word(rest, 8));
             }
             match kind {
@@ -191,7 +195,14 @@ fn main() {
     let mut message = [at(&mut source), 12, at(&vector), 1, 0, 0, 0];
     show!("part", RECVMSG, other, at(&mut message), DONTWAIT);
     println!("{source:?} {} {:x} {}", message[1], message[6], half(&buf, 4));
-    show!("end", RECVMSG, other, at(&mut message), DONTWAIT);
+    // More of the list comes first on a machine with many interfaces.
+    let end = loop {
+        let n = call(RECVMSG, [other, at(&mut message), DONTWAIT, 0, 0, 0]);
+        if n < 0 || half(&std::hint::black_box(buf), 4) != 16 {
+            break n;
+        }
+    };
+    println!("end {end}");
     println!("{:x} {}", message[6], half(&buf, 4));
     show!("nothing", RECVMSG, other, at(&mut message), DONTWAIT);
 
