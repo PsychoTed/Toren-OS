@@ -457,8 +457,8 @@ tell `epoll` what is new since the last report (`EPOLLET`).
 Known differences from Linux:
 
 * A `timerfd` with a time of the clock of the day does not notice when that clock is set.
-* With `AF_UNIX`, datagram sockets exist only in pairs: one that is made with `socket` and sends to a name, as for
-  `syslog`, is missing (`ESOCKTNOSUPPORT`). So are names that the system chooses.
+* With `AF_UNIX`, datagram sockets exist only in pairs: one that is made with `socket` can only be used for
+  `ioctl`, and `bind`, `connect` and sending to a name, as for `syslog`, are errors. Names that the system chooses are missing too.
 * One message is at most 64 KiB (`EMSGSIZE`), where Linux allows about 200 KB. `sendfile` to a socket that keeps
   messages apart answers `EINVAL`.
 * `MSG_PEEK` does not show the open files that come with a message, an `epoll` cannot be sent (`EOPNOTSUPP`), and two
@@ -528,14 +528,21 @@ A program started from the shell reaches the internet. The home network (private
 `linux/tests/programs/network.rs` uses it as Rust's standard library does, in the QEMU cases `usb-net` and `network-time`.
 Tried by hand in QEMU: Ubuntu's `curl` with glibc, for a page and for a name (2026-12-23). No real network yet.
 
+Which network interfaces there are is told by `AF_NETLINK` sockets (`linux/src/netlink.rs`), which `getifaddrs` uses, and by
+`ioctl` (`SIOCGIF…`): the loopback, and one network card with the machine's address when `net-service` has one. The library
+answers itself, without a call to the network. Only `RTM_GETLINK` and `RTM_GETADDR` are answered. Routes and all other questions get `EOPNOTSUPP`, changes get `EPERM`, and
+other kinds of netlink sockets `EPROTONOSUPPORT`.
+
 Known differences from Linux:
 
+* The card is always called `eth0`, and its hardware address is told as zeros: a program does not need it, and could recognize the
+  machine by it. A program that wants to be told when something changes hears nothing. The options for strict checks and longer error messages are refused, as by an older Linux.
 * `listen` without `--listen` gives `EACCES`. That a port is taken is told by `listen`, not by `bind`, and after `bind` to port 0
   `getsockname` knows the port only once the program listens. At most 16 connections wait for `accept`.
 * `bind` to one address of the machine gives `EADDRNOTAVAIL`, above all to 127.0.0.1: a program that wants to be reached only from
   this machine must not be open to others. Connections to 127.0.0.1 are refused, also between the programs of one command.
 * `connect` after `bind` to a port of one's own choice gives `EADDRNOTAVAIL`, and for UDP that `bind` gives `EACCES`.
-* No IPv6 (`EAFNOSUPPORT`), raw sockets, `ping`, broadcast or multicast, and no list of network interfaces.
+* No IPv6 (`EAFNOSUPPORT`), raw sockets, `ping`, broadcast or multicast.
 * A process gets at most 15 network sockets from the one that made it with `fork`, or that starts it, and more if there is no
   console to pass on. Any use of the others but closing them gives `EOPNOTSUPP`. Options and time limits that one process sets
   later are not seen by the other. A network socket cannot be sent with `SCM_RIGHTS`.

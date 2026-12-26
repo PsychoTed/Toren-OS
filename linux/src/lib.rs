@@ -29,6 +29,7 @@ mod layout;
 mod locks;
 mod memory;
 mod namespaces;
+mod netlink;
 mod network;
 mod pair_calls;
 mod paths;
@@ -63,7 +64,8 @@ pub use host::{
 };
 pub use memory::{AddressSpace, Mapping, Range, SharedFile};
 pub use namespaces::Namespaces;
-pub use network::{NetError, NetSocket, NetState, Network, Phase, Remote, Transport};
+pub use netlink::Netlink;
+pub use network::{Interface, NetError, NetSocket, NetState, Network, Phase, Remote, Transport};
 pub use process::{Config, LoadError, Outcome, Process, Program, Registers, Start};
 pub use signal_calls::Fault;
 pub use signals::{Detail, Info};

@@ -4,6 +4,7 @@
 //! versions. The program can write what it wants, so nothing here panics or trusts a length.
 
 use crate::files::{Device, Hold, Object, Open};
+use crate::netlink::Netlink;
 use crate::paths::Location;
 use crate::sockets::Socket;
 use crate::{
@@ -237,7 +238,8 @@ structures! {
     Info { signal code detail }
     Passed { 0 }
     Open { object flags shared listing }
-    Socket { name listener connection flow lost named }
+    Socket { name listener connection flow lost named netlink }
+    Netlink { port groups raw }
     Location { root steps }
     FileAccess { file read write }
 }

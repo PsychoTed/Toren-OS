@@ -348,6 +348,15 @@ impl Descriptors {
         })
     }
 
+    /// Whether a netlink socket has this number.
+    pub(crate) fn has_netlink(&self, port: u32) -> bool {
+        let mut opens = self.opens.iter().flatten();
+        opens.any(|(open, _)| match &open.object {
+            Object::Socket(socket) => socket.netlink.is_some_and(|link| link.port == port),
+            _ => false,
+        })
+    }
+
     /// The program's sockets for the network, each as often as it holds them.
     pub(crate) fn inet_sockets(&self) -> impl Iterator<Item = NetSocket> {
         let opens = self.opens.iter().flatten();
