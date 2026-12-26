@@ -10,3 +10,12 @@ requires), so that no thread of it on another CPU can keep a stale per-CPU copy 
 after the call returned; later threads and copies inherit the mask. A test on 4 CPUs (`linux-locked-in racing`) checks
 that: giving up a call while alone takes and the call is then refused here and on a thread started afterwards, and giving
 up while a second thread runs is refused.
+
+Kernel size: this feature adds only the per-CPU mask array (16 × `u64` = 128 bytes), one `u64` per process, the short
+guard at the top of `dispatch`, and `give_up_syscalls` itself: on the order of a few hundred bytes, below the budget's
+resolution. The whole Chromium-sandbox stack (ADR-0063 steps 4–6) changes the kernel only here, in step 6; steps 4 and 5
+are entirely in user space and do not link into the kernel. The release kernel now measures about 712 KiB, over the
+512 KiB soft budget but within the 768 KiB hard limit. That growth is not from this stack: it is the kernel's accumulated
+size since the 0.4 release (316 KiB in `tests/budget.txt`, a baseline that predates AHCI, the GUI, USB, the hypervisor,
+TFS-on-disk and the Linux layer, and that `tests/metrics.tsv` has not tracked since). A kernel-size review is already on
+the roadmap; this stack does not materially move the number.
