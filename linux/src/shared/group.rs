@@ -325,6 +325,7 @@ pub(super) fn only_looks(call: &Call<'_>) -> bool {
             | Call::Group { .. }
             | Call::Known { .. }
             | Call::NewNumbers
+            | Call::ThreadsEnded { .. }
             | Call::Seals { .. }
             | Call::Terminal
             | Call::AreReady { .. }
@@ -1118,7 +1119,8 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                 self.places.insert(pid, place);
                 Ok(place).put(out);
             }
-            Call::NewNumbers => self.programs.new_numbers(NUMBERS).put(out),
+            Call::NewNumbers => self.programs.new_threads(pid, NUMBERS).put(out),
+            Call::ThreadsEnded { numbers } => self.programs.threads_ended(pid, &numbers),
             Call::AreReady { sources } => {
                 sources.len().put(out);
                 for source in sources {

@@ -517,7 +517,11 @@ impl Processes for Shared {
         self.member.send(target, info)
     }
 
-    fn next_signal(&mut self) -> Option<Info> {
+    fn threads_ended(&mut self, numbers: &[u32]) {
+        self.member.threads_ended(numbers);
+    }
+
+    fn next_signal(&mut self) -> Option<(Option<u32>, Info)> {
         self.signals |= self.member.may_signal_itself();
         if !self.signals {
             return None;

@@ -6,6 +6,7 @@ use crate::calls::{Reply, int};
 use crate::files::{CHANGEABLE, Device, Object, Open, drop_locks};
 use crate::layout::{self, Stat, bytes, words};
 use crate::memory::{CHUNK, check_user};
+use crate::netlink::asks_for_interface;
 use crate::paths::{Found, Location, allowed, resolve};
 use crate::shared::is_in_memory;
 use crate::system_files::{NOWHERE, is_system};
@@ -1127,7 +1128,12 @@ impl Process {
                 .set_open_state(open, OpenState { flags, ..state });
             return Ok(0);
         }
-        match &self.files.get(fd)?.object {
+        let object = &self.files.get(fd)?.object;
+        let is_socket = matches!(object, Object::Socket(_) | Object::Inet(_));
+        if is_socket && asks_for_interface(int(request)) {
+            return self.interface_ioctl(host, int(request), arg);
+        }
+        match object {
             Object::Console { .. } => {}
             Object::Pair(pair, side) => return self.pair_ioctl(host, (*pair, *side), request, arg),
             Object::Watcher(watcher) if int(request) == ioctl::FIONREAD => {

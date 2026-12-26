@@ -9,7 +9,7 @@ mod call;
 use call::call;
 use std::cell::Cell;
 use std::ffi::c_int;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -48,9 +48,11 @@ const EXECVE: usize = 59;
 const EXIT: usize = 60;
 const WAIT4: usize = 61;
 const KILL: usize = 62;
+const SIGKILL: usize = 9;
 const FLOCK: usize = 73;
 const SIGTIMEDWAIT: usize = 128;
 const GETTID: usize = 186;
+const TKILL: usize = 200;
 const FUTEX: usize = 202;
 const EXIT_GROUP: usize = 231;
 const TGKILL: usize = 234;
@@ -653,6 +655,68 @@ fn children(own: &str) {
     });
 }
 
+/// Signals to single threads of another program.
+fn from_outside(own: &str) {
+    let mut child =
+        Command::new(own).arg("signalled").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut line = || lines.next().unwrap().unwrap();
+    let numbers: Vec<usize> = line().split(' ').map(|n| n.parse().unwrap()).collect();
+    let [pid, first, second, third] = numbers[..] else { panic!("{numbers:?}") };
+    let send = |thread, signal| call(TGKILL, [pid, thread, signal, 0, 0, 0]);
+    println!("there {} {}", send(second, 0), send(pid, 0));
+    println!("of another program {}", call(TGKILL, [getpid(), second, 0, 0, 0, 0]));
+    println!("bad signal {}", send(second, 65));
+    println!("to the second {}", send(second, SIGUSR1));
+    println!("{}", line());
+    println!("to the third {}", call(TKILL, [third, SIGUSR1, 0, 0, 0, 0]));
+    println!("{}", line());
+    // They end after that.
+    for ended in [second, third] {
+        while send(ended, 0) == 0 {
+            thread::sleep(Duration::from_millis(1));
+        }
+        println!("ended {} {}", send(ended, SIGUSR1), call(TKILL, [ended, 0, 0, 0, 0, 0]));
+    }
+    println!("to the program's {}", send(pid, SIGUSR1));
+    println!("{}", line());
+    println!("to all {} {}", send(first, SIGKILL), child.wait().unwrap());
+}
+
+/// The numbers of the threads in `signalled`, and whether each has got a signal.
+static THREADS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+static SIGNALS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+
+extern "C" fn who(_: c_int) {
+    let own = THREADS.iter().position(|number| number.load(SeqCst) as usize == gettid());
+    // No thread is printing when this comes.
+    println!("thread {own:?}");
+    SIGNALS[own.unwrap()].store(1, SeqCst);
+}
+
+/// The other side: threads that end when a signal has come to them.
+fn signalled() {
+    handle(SIGUSR1, who, 0);
+    let ready: &'static Barrier = Box::leak(Box::new(Barrier::new(4)));
+    let run = |i: usize| {
+        THREADS[i].store(gettid() as u32, SeqCst);
+        ready.wait();
+        while SIGNALS[i].load(SeqCst) == 0 {
+            call(FUTEX, [at(&SIGNALS[i]), WAIT, 0, 0, 0, 0]);
+        }
+    };
+    for i in 1..4 {
+        thread::spawn(move || run(i));
+    }
+    THREADS[0].store(gettid() as u32, SeqCst);
+    ready.wait();
+    let numbers = [0, 1, 2, 3].map(|i| THREADS[i].load(SeqCst).to_string());
+    println!("{}", numbers.join(" "));
+    loop {
+        call(FUTEX, [at(&SIGNALS[0]), WAIT, SIGNALS[0].load(SeqCst) as usize, 0, 0, 0]);
+    }
+}
+
 /// Threads that go on for ever, each in another way.
 fn company() {
     static WORD: AtomicU32 = AtomicU32::new(0);
@@ -821,6 +885,7 @@ fn main() {
             handle(SIGUSR1, handler, 0);
             computing();
             children(&args[0]);
+            from_outside(&args[0]);
             many();
             static ONCE: OnceLock<usize> = OnceLock::new();
             println!("{}", ONCE.get_or_init(|| 3));
@@ -834,6 +899,7 @@ fn main() {
             again();
             many();
         }
+        Some("signalled") => signalled(),
         Some("echo") => println!("{}", args[2]),
         // The program goes on without its first thread, and ends with the last one.
         Some("first-ends") => {

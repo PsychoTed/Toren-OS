@@ -553,6 +553,11 @@ pub trait Pipes {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Target {
     Process(u32),
+    /// One thread. The program is 0 when the sender did not say which one it belongs to.
+    Thread {
+        program: u32,
+        thread: u32,
+    },
     Group(u32),
     /// Every program that this one may reach, except itself.
     Others,
@@ -611,8 +616,10 @@ pub trait Processes {
     fn new_session(&mut self) -> Result<(), HostError>;
     /// Signal 0 only checks that somebody is there (`NotFound`).
     fn send(&mut self, target: Target, info: Info) -> Result<(), HostError>;
-    /// Take the next signal that somebody sent to this program.
-    fn next_signal(&mut self) -> Option<Info>;
+    /// Take the next signal that somebody sent to this program, or to the thread with this number.
+    fn next_signal(&mut self) -> Option<(Option<u32>, Info)>;
+    /// These threads have ended, and nobody can send them signals any more.
+    fn threads_ended(&mut self, numbers: &[u32]);
     /// Take the news from one of these children: `WEXITED`, `WSTOPPED` and `WCONTINUED` in `events`
     /// say which. With `WNOWAIT` it stays news. `None` when there is none, `NotFound` when there are no
     /// such children.
@@ -866,7 +873,9 @@ pub mod testing {
             Err(HostError::NotFound)
         }
 
-        fn next_signal(&mut self) -> Option<Info> {
+        fn threads_ended(&mut self, _: &[u32]) {}
+
+        fn next_signal(&mut self) -> Option<(Option<u32>, Info)> {
             None
         }
 

@@ -11,7 +11,7 @@ use core::mem::ManuallyDrop;
 use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE, Packet, header};
 use libtoren::{Deadline, Endpoint, Handle, Message, Notification, OwnedHandle, flags, rights};
 use protocol as np;
-use toren_linux::{NetError, NetSocket, NetState, Network, Phase, Remote, Transport};
+use toren_linux::{Interface, NetError, NetSocket, NetState, Network, Phase, Remote, Transport};
 
 #[path = "../../../net-protocol.rs"]
 #[allow(dead_code)] // Shared with the network service and its other users.
@@ -274,6 +274,17 @@ fn remote(bytes: &[u8]) -> Result<Remote, NetError> {
 }
 
 impl Network for Net {
+    fn interface(&mut self) -> Option<Interface> {
+        let service = self.service?;
+        let (size, _) = self.call(service, np::STATUS, [&[]; 2], None).ok()?;
+        let reply = self.buffer.get(HEADER_SIZE..HEADER_SIZE + size)?;
+        let status = np::Status::decode(reply)?;
+        (status.state == np::ONLINE).then_some(Interface {
+            address: status.address,
+            prefix: status.prefix,
+        })
+    }
+
     fn open(&mut self, transport: Transport) -> Result<NetSocket, NetError> {
         let service = self.service.ok_or(NetError::Offline)?;
         let kind = match transport {

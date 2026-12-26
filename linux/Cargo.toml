@@ -8,7 +8,7 @@ publish = false
 
 [dependencies]
 # Linux constants and struct layouts (docs/COMPATIBILITY.md), generated from the uapi headers.
-linux-raw-sys = { version = "=0.12.1", default-features = false, features = ["no_std", "general", "errno", "ioctl", "net", "auxvec", "prctl", "system"] }
+linux-raw-sys = { version = "=0.12.1", default-features = false, features = ["no_std", "general", "errno", "ioctl", "net", "netlink", "if_arp", "auxvec", "prctl", "system"] }
 
 [dev-dependencies]
 proptest = { version = "1.12", default-features = false, features = ["std"] }

@@ -8,7 +8,7 @@ use crate::file_calls::{HERE, created};
 use crate::files::{Hold, Object, Open};
 use crate::{
     Address, BUS, Connect, Connection, End, Errno, Files, Flow, Host, HostError, Kind, Listener,
-    MAX_MESSAGE, Passed, Peer, Pipe, Pipes, Process, Server, Source, WINDOW_SERVER,
+    MAX_MESSAGE, Netlink, Passed, Peer, Pipe, Pipes, Process, Server, Source, WINDOW_SERVER,
 };
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -44,7 +44,7 @@ const MSG_CMSG_CLOEXEC: u32 = 0x4000_0000;
 /// The most connections that wait to be accepted, as Linux sets it by default.
 const MAX_BACKLOG: u32 = 4096;
 /// The part of a socket type that is not flags. Not in `linux-raw-sys`.
-const KIND: u32 = 0xF;
+pub(crate) const KIND: u32 = 0xF;
 /// `sun_path`, which need not end with a zero.
 const MAX_NAME: usize = 108;
 
@@ -60,6 +60,8 @@ pub struct Socket {
     pub(crate) lost: bool,
     /// Who sends to it is told, once it is connected (`SO_PASSCRED`). Then its pipe knows whether.
     pub(crate) named: bool,
+    /// The other side is the library itself, which knows the network interfaces.
+    pub(crate) netlink: Option<Netlink>,
 }
 
 impl Socket {
@@ -230,11 +232,10 @@ impl Process {
         if int(family) == net::AF_INET {
             return self.new_inet(host, kind, protocol);
         }
-        let (options, flow) = check_kind(family, kind, protocol)?;
-        if flow == Flow::Datagrams {
-            // Only in pairs yet.
-            return Err(Errno::ESOCKTNOSUPPORT);
+        if int(family) == net::AF_NETLINK {
+            return self.new_link(host, kind, protocol);
         }
+        let (options, flow) = check_kind(family, kind, protocol)?;
         let socket = Socket {
             flow,
             ..Socket::default()
@@ -243,7 +244,12 @@ impl Process {
     }
 
     /// Give a socket the lowest number. If there is none it is released.
-    fn open_socket(&mut self, host: &mut impl Host, socket: Socket, options: u32) -> Reply {
+    pub(crate) fn open_socket(
+        &mut self,
+        host: &mut impl Host,
+        socket: Socket,
+        options: u32,
+    ) -> Reply {
         let limit = self.open_files();
         if let Err(e) = self.files.check_room(1, limit) {
             socket.holds().for_each(|hold| hold.release(host));
@@ -279,7 +285,14 @@ impl Process {
         if self.inet(fd).is_some() {
             return self.bind_inet(host, fd, addr, len);
         }
-        self.socket(fd)?;
+        if self.netlink(fd).is_some() {
+            return self.bind_link(host, fd, addr, len);
+        }
+        let socket = self.socket(fd)?;
+        if socket.flow == Flow::Datagrams && socket.connection.is_none() {
+            // Datagrams only go between pairs yet.
+            return Err(Errno::EOPNOTSUPP);
+        }
         let name = self.read_address(host, addr, len)?;
         let socket = self.socket(fd)?;
         let (is_bound, flow) = (socket.listener.is_some(), socket.flow);
@@ -349,6 +362,9 @@ impl Process {
     pub(crate) fn connect(&mut self, host: &mut impl Host, fd: u64, addr: u64, len: u64) -> Reply {
         if self.inet(fd).is_some() {
             return self.connect_inet(host, fd, addr, len);
+        }
+        if self.netlink(fd).is_some() {
+            return self.check_link(host, addr, len);
         }
         self.socket(fd)?;
         let name = self.read_address(host, addr, len)?;
@@ -444,7 +460,7 @@ impl Process {
             }
         };
         if addr != 0
-            && let Err(e) = self.put_address(host, &connection.peer.name, addr, len)
+            && let Err(e) = self.put_address(host, &address(&connection.peer.name), addr, len)
         {
             release(host, &connection);
             return Err(e);
@@ -461,6 +477,9 @@ impl Process {
     pub(crate) fn shutdown(&mut self, host: &mut impl Host, fd: u64, how: u64) -> Reply {
         if self.inet(fd).is_some() {
             return self.shutdown_inet(host, fd, how);
+        }
+        if self.netlink(fd).is_some() {
+            return Err(Errno::EOPNOTSUPP);
         }
         let how = int(how);
         let socket = self.socket(fd)?;
@@ -492,6 +511,13 @@ impl Process {
         if self.inet(fd).is_some() {
             self.set_message_flags(flags)?;
             return self.sendto_inet(host, [fd, addr, len], [to, to_len]);
+        }
+        if self.netlink(fd).is_some() {
+            self.set_message_flags(flags)?;
+            if to != 0 {
+                self.check_link(host, to, to_len)?;
+            }
+            return self.ask_link(host, fd, &[[addr, len]]);
         }
         let connected = self.socket(fd)?.connection.is_some();
         match (connected, to) {
@@ -549,7 +575,11 @@ impl Process {
         } else {
             self.read(host, fd, addr, len)?
         };
-        if from != 0 {
+        if from != 0 && self.netlink(fd).is_some() {
+            let room = u32::from_le_bytes(self.get(host, from_len)?);
+            let size = self.link_source(host, from, room)?;
+            self.memory.write(host, from_len, &size.to_le_bytes())?;
+        } else if from != 0 {
             self.put_optional(host, from_len, &[0; 4])?;
         }
         Ok(n)
@@ -568,6 +598,9 @@ impl Process {
         fd: u64,
         parts: &[[u64; 2]],
     ) -> Reply {
+        if self.netlink(fd).is_some() {
+            return self.ask_link(host, fd, parts);
+        }
         let deadline = self.message_deadline(host, fd)?;
         let len = parts
             .iter()
@@ -692,6 +725,14 @@ impl Process {
         }
         let connected = self.socket(fd)?.connection.is_some();
         let [name, vectors, count, control, size] = self.message(host, message)?;
+        if self.netlink(fd).is_some() {
+            if name != 0 {
+                let size = u32::from_le_bytes(self.get(host, message.saturating_add(8))?);
+                self.check_link(host, name, size.into())?;
+            }
+            self.set_message_flags(flags)?;
+            return self.writev(host, [fd, vectors, count]);
+        }
         if !connected {
             return Err(if name == 0 {
                 Errno::ENOTCONN
@@ -722,7 +763,7 @@ impl Process {
             return self.recvmsg_inet(host, fd, message, flags);
         }
         self.socket(fd)?;
-        let [_, vectors, count, control, room] = self.message(host, message)?;
+        let [name, vectors, count, control, room] = self.message(host, message)?;
         self.set_message_flags(flags)?;
         let n = if self.has_messages(fd) {
             let parts = self.vectors(host, vectors, count)?;
@@ -737,8 +778,18 @@ impl Process {
         let told = if cut { net::MSG_CTRUNC } else { 0 }
             | if self.call().cut { net::MSG_TRUNC } else { 0 }
             | int(flags) & MSG_CMSG_CLOEXEC;
-        // No name.
-        for (field, value, size) in [(8, 0, 4), (40, used, 8), (48, told.into(), 4)] {
+        // Others have no name.
+        let name_size = if name != 0 && self.netlink(fd).is_some() {
+            let room = u32::from_le_bytes(self.get(host, message.saturating_add(8))?);
+            self.link_source(host, name, room)?
+        } else {
+            0
+        };
+        for (field, value, size) in [
+            (8, name_size.into(), 4),
+            (40, used, 8),
+            (48, told.into(), 4),
+        ] {
             let at = message.saturating_add(field);
             let value = u64::to_le_bytes(value);
             self.memory
@@ -923,7 +974,10 @@ impl Process {
         if let Some(inet) = self.inet(fd) {
             return self.inet_name(host, &inet, [addr, len], false);
         }
-        let name = self.socket(fd)?.name.clone();
+        if let Some((link, _)) = self.netlink(fd) {
+            return self.put_address(host, &self.link_name(link, false), addr, len);
+        }
+        let name = address(&self.socket(fd)?.name);
         self.put_address(host, &name, addr, len)
     }
 
@@ -937,18 +991,20 @@ impl Process {
         if let Some(inet) = self.inet(fd) {
             return self.inet_name(host, &inet, [addr, len], true);
         }
+        if let Some((link, _)) = self.netlink(fd) {
+            return self.put_address(host, &self.link_name(link, true), addr, len);
+        }
         let connection = self.socket(fd)?.connection.as_ref();
-        let name = connection.ok_or(Errno::ENOTCONN)?.peer.name.clone();
+        let name = address(&connection.ok_or(Errno::ENOTCONN)?.peer.name);
         self.put_address(host, &name, addr, len)
     }
 
     /// Write an address to `addr`, as much as the number at `len` allows, and its whole size to `len`.
-    fn put_address(&mut self, host: &mut impl Host, name: &[u8], addr: u64, len: u64) -> Reply {
+    fn put_address(&mut self, host: &mut impl Host, address: &[u8], addr: u64, len: u64) -> Reply {
         let room = u32::from_le_bytes(self.get(host, len)?);
         if i32::try_from(room).is_err() {
             return Err(Errno::EINVAL);
         }
-        let address = address(name);
         let part = address.get(..address.len().min(room as usize));
         self.memory.write(host, addr, part.unwrap_or_default())?;
         self.memory
@@ -976,11 +1032,13 @@ impl Process {
         }
         let number = |n: u32| n.to_le_bytes().to_vec();
         let value: Vec<u8> = match int(option) {
+            net::SO_TYPE if socket.netlink.is_some_and(|link| link.raw) => number(net::SOCK_RAW),
             net::SO_TYPE => number(match socket.flow {
                 Flow::Bytes => net::SOCK_STREAM,
                 Flow::Messages => net::SOCK_SEQPACKET,
                 Flow::Datagrams => net::SOCK_DGRAM,
             }),
+            net::SO_DOMAIN if socket.netlink.is_some() => number(net::AF_NETLINK),
             net::SO_DOMAIN => number(net::AF_UNIX),
             net::SO_PEERCRED => {
                 let user = self.config.user;
@@ -1013,6 +1071,10 @@ impl Process {
     ) -> Reply {
         if self.inet(fd).is_some() {
             return self.setsockopt_inet(host, [fd, level, option], addr, len);
+        }
+        let which = [int(level), int(option)];
+        if let Some(reply) = self.link_option(host, fd, which, addr, len) {
+            return reply;
         }
         self.socket(fd)?;
         if int(level) != net::SOL_SOCKET {

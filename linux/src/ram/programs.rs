@@ -3,12 +3,15 @@
 //! The programs that know of each other.
 
 use crate::{About, Children, Detail, HostError, Info, Known, News, Session, Status, Target};
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 use linux_raw_sys::general as raw;
 
 /// Namespaces for numbers in each other (`MAX_PID_NS_LEVEL`).
 const MAX_DEPTH: usize = 32;
+/// A program with more numbers for threads than this loses the lowest ones: nobody can send those threads signals.
+/// The library never comes close.
+const MAX_THREADS: usize = 4096;
 
 struct Program {
     parent: u32,
@@ -19,7 +22,10 @@ struct Program {
     /// The namespaces of the program that began the group.
     group_firsts: Vec<u32>,
     session: u32,
-    signals: VecDeque<Info>,
+    /// Its other threads, and numbers for new ones.
+    threads: BTreeSet<u32>,
+    /// Each for one thread or for the program.
+    signals: VecDeque<(Option<u32>, Info)>,
     ended: Option<Status>,
     stopped: bool,
     /// It was stopped or continued, and the parent has not asked.
@@ -71,6 +77,7 @@ impl ProgramTable {
             group: first,
             group_firsts: Vec::new(),
             session: first,
+            threads: BTreeSet::new(),
             signals: VecDeque::new(),
             ended: None,
             stopped: false,
@@ -92,9 +99,28 @@ impl ProgramTable {
     }
 
     /// The first of `count` such numbers in a row.
-    pub fn new_numbers(&mut self, count: u32) -> u32 {
+    fn new_numbers(&mut self, count: u32) -> u32 {
         self.next += count;
         self.next - count
+    }
+
+    /// The first of `count` numbers in a row for threads of this program. From now on they can get signals: a
+    /// number that no thread has yet is one that nobody knows.
+    pub fn new_threads(&mut self, pid: u32, count: u32) -> u32 {
+        let first = self.new_numbers(count);
+        let threads = &mut self.get(pid).threads;
+        threads.extend(first..first + count);
+        while threads.len() > MAX_THREADS {
+            threads.pop_first();
+        }
+        first
+    }
+
+    pub fn threads_ended(&mut self, pid: u32, numbers: &[u32]) {
+        let threads = &mut self.get(pid).threads;
+        for number in numbers {
+            threads.remove(number);
+        }
     }
 
     /// A new child. If it is the `first` of a new namespace, it and its children cannot name those outside, and end
@@ -123,12 +149,24 @@ impl ProgramTable {
             group,
             group_firsts,
             session,
+            threads: BTreeSet::new(),
             signals: VecDeque::new(),
             ended: None,
             stopped: false,
             news: None,
             about: About::default(),
         }))
+    }
+
+    /// The program of [`Target::Thread`]. Its first thread has the same number.
+    fn with_thread(&self, program: u32, thread: u32) -> Option<u32> {
+        let has = |(pid, p): &(&u32, &Program)| **pid == thread || p.threads.contains(&thread);
+        let mut programs = self.programs.iter();
+        let found = match program {
+            0 => programs.find(has),
+            pid => self.programs.get_key_value(&pid).filter(has),
+        };
+        found.map(|(pid, _)| *pid)
     }
 
     /// Whether the program `pid` can name `other`.
@@ -242,7 +280,7 @@ impl ProgramTable {
             Target::Process(of) => self.programs.get(&of).filter(|_| self.sees(pid, of)),
             Target::Group(group) if !self.sees_group(pid, group) => None,
             Target::Group(group) => self.programs.values().find(|p| p.group == group),
-            Target::Others => None,
+            Target::Thread { .. } | Target::Others => None,
         };
         let Program { session, group, .. } = found.ok_or(HostError::NotFound)?;
         Ok(Session {
@@ -276,6 +314,11 @@ impl ProgramTable {
     pub fn send(&mut self, pid: u32, target: Target, info: Info) -> Result<(), HostError> {
         let sees = match target {
             Target::Process(of) => self.sees(pid, of),
+            Target::Thread { program, thread } => {
+                let of = self.with_thread(program, thread);
+                // It knows its own threads better.
+                of.is_some_and(|of| self.sees(pid, of) && (of != pid || thread == pid))
+            }
             // Also those outside, if that is the program's own group.
             Target::Group(group) => self.sees_group(pid, group),
             Target::Others => true,
@@ -290,8 +333,15 @@ impl ProgramTable {
     pub fn raise(&mut self, pid: u32, target: Target, info: Info) -> Result<(), HostError> {
         let own = self.programs.get(&pid);
         let first = own.and_then(|own| own.firsts.last());
+        // `SIGKILL` and `SIGSTOP` are for the whole program in any case, and `SIGCONT` continues it.
+        let one = |thread| (![raw::SIGKILL, raw::SIGSTOP].contains(&info.signal)).then_some(thread);
+        let (program_of, thread) = match target {
+            Target::Thread { program, thread } => (self.with_thread(program, thread), one(thread)),
+            _ => (None, None),
+        };
         let wanted = |(to, program): &(&u32, &Program)| match target {
             Target::Process(target) => **to == target,
+            Target::Thread { .. } => Some(**to) == program_of,
             Target::Group(group) => program.group == group,
             Target::Others => {
                 let sees = own.is_some_and(|own| own.sees(program));
@@ -308,12 +358,12 @@ impl ProgramTable {
             return Err(HostError::NotFound);
         }
         for to in found {
-            self.deliver(pid, to, info);
+            self.deliver(pid, to, thread, info);
         }
         Ok(())
     }
 
-    fn deliver(&mut self, from: u32, to: u32, info: Info) {
+    fn deliver(&mut self, from: u32, to: u32, thread: Option<u32>, info: Info) {
         // 0 is only a question.
         if info.signal == 0 || !self.runs(to) {
             return;
@@ -325,7 +375,7 @@ impl ProgramTable {
             return;
         }
         let program = self.get(to);
-        program.signals.push_back(info);
+        program.signals.push_back((thread, info));
         let continues = info.signal == raw::SIGCONT && program.stopped;
         if from != to {
             self.signalled.push(to);
@@ -341,7 +391,10 @@ impl ProgramTable {
         let program = self.get(pid);
         let group = program.group;
         // The program took all signals that were there before it asked.
-        let continued = program.signals.iter().any(|i| i.signal == raw::SIGCONT);
+        let continued = program
+            .signals
+            .iter()
+            .any(|(_, i)| i.signal == raw::SIGCONT);
         let nobody = if signal == raw::SIGSTOP {
             !self.numbers().any(|other| other != pid && self.runs(other))
         } else {
@@ -379,7 +432,7 @@ impl ProgramTable {
             code: code as i32,
             detail,
         };
-        self.deliver(pid, parent, info);
+        self.deliver(pid, parent, None, info);
     }
 
     /// The programs that got a signal from another one since the last call. They may be running, so the
@@ -388,7 +441,8 @@ impl ProgramTable {
         core::mem::take(&mut self.signalled)
     }
 
-    pub fn next_signal(&mut self, pid: u32) -> Option<Info> {
+    /// With the thread that it is for, if it is not for the program.
+    pub fn next_signal(&mut self, pid: u32) -> Option<(Option<u32>, Info)> {
         self.get(pid).signals.pop_front()
     }
 
@@ -441,7 +495,7 @@ impl ProgramTable {
         let programs = self.programs.iter().filter(inside);
         for pid in programs.map(|(pid, _)| *pid).collect::<Vec<_>>() {
             if self.runs(pid) {
-                self.get(pid).signals.push_back(kill);
+                self.get(pid).signals.push_back((None, kill));
                 self.signalled.push(pid);
             }
         }
@@ -457,6 +511,7 @@ impl ProgramTable {
 
         let program = self.get(pid);
         (program.ended, program.stopped) = (Some(status), false);
+        program.threads.clear();
         let parent = program.parent;
         let first = program.firsts.last().copied();
         // The first program of a namespace takes care of the orphans there.
@@ -535,7 +590,7 @@ mod tests {
         assert_eq!(t.signalled(), [b]);
         assert_eq!(
             (t.next_signal(a), t.next_signal(b)),
-            (Some(KILL), Some(KILL))
+            (Some((None, KILL)), Some((None, KILL)))
         );
         assert_eq!(
             t.send(a, Target::Others, Info { signal: 0, ..KILL }),
@@ -546,6 +601,57 @@ mod tests {
             t.send(a, Target::Process(thread), KILL),
             Err(HostError::NotFound)
         );
+    }
+
+    #[test]
+    fn signals_for_threads() {
+        let signal = |signal| Info { signal, ..KILL };
+        let hello = signal(raw::SIGUSR1);
+        let mut t = ProgramTable::new(10, 1000);
+        let a = t.fork(10, false).unwrap();
+        let [one, two] = [a, a].map(|pid| t.new_threads(pid, 1));
+        let own = t.new_threads(10, 2);
+        let to = |program, thread| Target::Thread { program, thread };
+        for program in [0, a] {
+            assert_eq!(t.send(10, to(program, two), hello), Ok(()));
+            assert_eq!(
+                (t.signalled(), t.next_signal(a)),
+                (vec![a], Some((Some(two), hello)))
+            );
+        }
+        // The first thread has the number of the program.
+        assert_eq!(t.send(10, to(a, a), hello), Ok(()));
+        assert_eq!(t.next_signal(a), Some((Some(a), hello)));
+        // These are for all threads.
+        assert_eq!(t.send(10, to(a, one), KILL), Ok(()));
+        assert_eq!(t.next_signal(a), Some((None, KILL)));
+
+        let nobody = Err(HostError::NotFound);
+        for target in [
+            to(10, one),
+            to(a, own),
+            to(99, one),
+            to(0, 99),
+            to(0, own),
+            to(10, own),
+        ] {
+            assert_eq!(t.send(10, target, hello), nobody, "{target:?}");
+        }
+        t.threads_ended(a, &[two, own]);
+        assert_eq!(t.send(10, to(0, two), hello), nobody);
+        assert_eq!(t.send(a, to(0, own), hello), Ok(()));
+        t.end(a, Status::Exit(0));
+        assert_eq!(t.send(10, to(0, one), hello), nobody);
+
+        // Nobody can name threads outside a namespace, and nobody can fill the memory with numbers.
+        let first = t.fork(10, true).unwrap();
+        let inside = t.new_threads(first, 1);
+        assert_eq!(t.send(first, to(0, own), hello), nobody);
+        assert_eq!(t.send(10, to(0, inside), hello), Ok(()));
+        for _ in 0..MAX_THREADS {
+            t.new_threads(first, 16);
+        }
+        assert_eq!(t.get(first).threads.len(), MAX_THREADS);
     }
 
     #[test]
@@ -569,7 +675,7 @@ mod tests {
             user: 1000,
             status: 3,
         };
-        assert_eq!(t.next_signal(a).map(|info| info.detail), Some(detail));
+        assert_eq!(t.next_signal(a).map(|(_, info)| info.detail), Some(detail));
         // It stays until its parent asks or ends.
         assert!(!t.runs(b) && t.send(a, Target::Process(b), KILL).is_ok());
         t.end(a, Status::Killed(9));
@@ -642,7 +748,7 @@ mod tests {
         }
         assert_eq!(t.next_signal(first), None);
         assert_eq!(t.send(10, Target::Process(first), KILL), Ok(()));
-        assert_eq!(t.next_signal(first), Some(KILL));
+        assert_eq!(t.next_signal(first), Some((None, KILL)));
 
         // It gets the orphans, also those that have ended.
         let ended = t.fork(b, false).unwrap();
@@ -652,14 +758,14 @@ mod tests {
         assert_eq!([running, a].map(|pid| t.parent(pid)), [first; 2]);
         let news = t.reap(first, Children::Process(ended), raw::WEXITED);
         assert_eq!(news, Ok(Some((ended, News::Ended(Status::Exit(5))))));
-        assert_eq!(t.next_signal(first).unwrap().signal, raw::SIGCHLD);
+        assert_eq!(t.next_signal(first).unwrap().1.signal, raw::SIGCHLD);
 
         // All end with it, and no others come.
         t.signalled();
         t.end(first, Status::Exit(0));
         assert_eq!(t.signalled(), [a, deeper, running, 10]);
         for pid in [a, deeper, running] {
-            while t.next_signal(pid).unwrap().signal != raw::SIGKILL {}
+            while t.next_signal(pid).unwrap().1.signal != raw::SIGKILL {}
         }
         assert_eq!(t.fork(a, false), Err(HostError::NoMemory));
         assert_eq!(t.parent(a), 0);
@@ -712,7 +818,7 @@ mod tests {
         t.end(a, Status::Exit(0));
         let heard = [t.next_signal(b), t.next_signal(b)];
         assert_eq!(
-            heard.map(|info| info.unwrap().signal),
+            heard.map(|info| info.unwrap().1.signal),
             [raw::SIGHUP, raw::SIGCONT]
         );
         assert!(!t.known(b).unwrap().stopped);

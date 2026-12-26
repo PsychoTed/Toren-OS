@@ -512,6 +512,14 @@ fn sockets_with_messages() {
 }
 
 #[test]
+fn network_interfaces() {
+    for linked in [Linked::Static, Linked::Dynamic] {
+        let ours = compare(compile("interfaces", linked), &[], b"");
+        assert_eq!(ours.status, Some(0));
+    }
+}
+
+#[test]
 fn passing_open_files() {
     for linked in [Linked::Static, Linked::Dynamic] {
         let ours = compare(compile("passing", linked), &[], b"");
