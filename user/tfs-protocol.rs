@@ -175,7 +175,8 @@ pub const SYSTEM_ASK: u32 = 70;
 /// Object op as `SYSTEM_CHANGE`. Empty. Locks the system again, and takes back a question. Reply: empty.
 pub const SYSTEM_LOCK: u32 = 71;
 /// Only on the `tfs-unlock` endpoint. Empty. Reply: `u8`, 1 if an unlock is asked for; `u8`, 1 if it needs a
-/// password; `u8`, 1 while the system is unlocked for anyone.
+/// password; `u8`, 1 while the system is unlocked for anyone; `u8`, 1 while the user's changes are left out
+/// because the desktop did not start with them.
 pub const SYSTEM_ASKED: u32 = 72;
 /// Only on the `tfs-unlock` endpoint: the password, or nothing where none is needed. Unlocks the system
 /// for the one that asked, for [`SYSTEM_UNLOCK_SECONDS`], after a snapshot of the changes. Reply: empty.
@@ -184,6 +185,17 @@ pub const SYSTEM_UNLOCK: u32 = 73;
 /// Path op on the `tfs` endpoint, for the desktop's start. Path of a file in `/system/assets`. Reply: `u64`, the
 /// size of the user's file that is shown there, or 0: the original is.
 pub const SYSTEM_OWN: u32 = 74;
+/// On the `tfs-unlock` and `tfs` endpoints. Empty. The desktop has run for a while, so it works with the user's
+/// changes, or the user turns the computer off, which says nothing against them. After two starts (each `SYSTEM_OWN` is one) without this, the changes are left out. Reply: empty.
+pub const SYSTEM_RAN: u32 = 75;
+/// Object op as `SYSTEM_CHANGES`. Empty. Reply: `u8`, 1 while the changes are left out as above; then for each
+/// snapshot of them, the oldest first: `u64` number, `u64` when it was made (ns).
+pub const SYSTEM_SAVED: u32 = 76;
+/// Object op as `SYSTEM_CHANGE`. `u64` number of a snapshot: the changes are again as they were then, and the newer
+/// snapshots go. 0: every file is the original again, after a new snapshot if one can be made. Reply: empty.
+pub const SYSTEM_UNDO: u32 = 77;
+/// Object op as `SYSTEM_CHANGE`. Empty. Use changes again that were left out. Reply: empty.
+pub const SYSTEM_USE: u32 = 78;
 
 /// Tree ops, through a capability from `TREE`: files as Linux programs use them. They name objects
 /// by number (`node`), which only works for those that the client found from the folder down, and
@@ -249,7 +261,7 @@ pub const TREE_READ_SHARED: u32 = 58;
 pub const TREE_MAP: u32 = 59;
 /// Empty: a door, for a client that may not have the whole folder (ADR-0063). Reply: `u64` its number, and a
 /// capability that takes only `TREE_STAT`, `TREE_READ`, `TREE_READ_SHARED`, `TREE_WRITE`, `TREE_SIZE`,
-/// `TREE_PERMISSIONS`, `TREE_MODIFIED` and `TREE_MAP`, and those only for files that `TREE_DOOR_FILE` named.
+/// `TREE_PERMISSIONS`, `TREE_MODIFIED`, `TREE_MAP` and `TREE_PAGES`, and those only for files that `TREE_DOOR_FILE` named.
 /// Everything else gets `ERR_DENIED`. `ERR_GRANTS_FULL` when the tree has too many doors.
 pub const TREE_DOOR: u32 = 60;
 /// `u64 door`, `u64 file`, `u8 rights` (`RIGHT_*`; to write there does not need `RIGHT_READ`): the door leads
@@ -258,6 +270,11 @@ pub const TREE_DOOR: u32 = 60;
 pub const TREE_DOOR_FILE: u32 = 61;
 /// `u64 door`. All doors close with the tree too. Memory that was mapped through it stays mapped. Reply: empty.
 pub const TREE_CLOSE_DOOR: u32 = 62;
+/// `u64 file` (held), `u64 offset` (a multiple of [`MAPPED_BYTES`]): the [`MAPPED_BYTES`] bytes of the file from there, for a
+/// program that wants a copy of them. Reply: `u32` bytes of the file, and a capability for a memory object with the pages
+/// that hold them, and zeros after them, to map with `mem_map` (`LENT`). It works only for a short time. `ERR_GRANTS_FULL`: read
+/// the file instead.
+pub const TREE_PAGES: u32 = 63;
 /// The program is as well served with a copy of the file, so the last places are kept for others.
 pub const MAP_OR_COPY: u8 = 2;
 
@@ -299,7 +316,7 @@ pub const MAX_REPLACE: u64 = 1024 * 1024;
 pub const COPY_STEP: u64 = 1024 * 1024;
 
 /// `SYSTEM_CHANGES`: the user's file is used, or the original is, because an update brought another one
-/// than the user changed.
+/// than the user changed, or because no changes are used in this start.
 pub const CHANGE_USED: u8 = 1;
 pub const CHANGE_SET_ASIDE: u8 = 2;
 /// The largest file `SYSTEM_CHANGE` takes: what the desktop takes as a wallpaper.

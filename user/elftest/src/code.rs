@@ -18,6 +18,9 @@ const CHANGING_CODE: u64 = CHANGING + PAGE;
 const STACK_END: u64 = SHARED + 8 * PAGE;
 /// Code that is there from the start (`MAP_FILLED`, ADR-0061).
 const FILLED: u64 = SHARED + 10 * PAGE;
+/// The page that is lent, and where it is mapped once more (ADR-0066).
+const TO_LEND: u64 = SHARED + 12 * PAGE;
+const LENT: u64 = SHARED + 14 * PAGE;
 
 /// A function that returns `value`. The kernel makes the instruction cache see it (`mem_protect`).
 fn write_code(at: u64, value: u32) {
@@ -88,6 +91,64 @@ fn filled(right: u64, weak: u64) {
     }
 }
 
+/// `mem_create` and `mem_map` with pages that a program lends: the refused calls, then the page with the code of `STEADY` as code in
+/// a second place, where it stays as it is when the first one is written to. `object` is an ordinary one.
+fn lent(right: u64, weak: u64, object: u64) {
+    let map = |at, flags, source, code, first| syscall6(SYS_MEM_MAP, at, PAGE, flags, source, code, first);
+    let lend = |from, pages| syscall(SYS_MEM_CREATE, pages, from, 0);
+    if map(TO_LEND, MAP_FILLED | MAP_TO_LEND, STEADY, 0, 0) != (0, 1) || syscall(SYS_RANDOM_FILL, TO_LEND, 8, 0).0 == 0 {
+        fail(141, b"a page to lend");
+    }
+    // Nothing there, code, a page that is open for writing, the middle of a page, one page too many, and the kernel's half.
+    let refused = [(LENT, 1), (STEADY, 1), (STACK_END - PAGE, 1), (TO_LEND + 8, 1), (TO_LEND, 2), (USER_END, 1), (u64::MAX, 1)];
+    for (from, pages) in refused {
+        if lend(from, pages) != (INVALID_ARGUMENT, 0) {
+            fail(142, b"lent what must stay");
+        }
+    }
+    let (made, page) = lend(TO_LEND, 1);
+    let (derived, only_read) = syscall(SYS_CAP_DERIVE, page, RIGHT_READ, 0);
+    if made != 0 || derived != 0 || lend(TO_LEND, u64::MAX) != (NO_MEMORY, 0) {
+        fail(143, b"lend");
+    }
+    if syscall(SYS_CAP_DERIVE, page, RIGHT_WRITE, 0).0 != CAP_DENIED || syscall(SYS_MEM_MAP_OBJECT, page, LENT, MAP_WRITE) != (CAP_DENIED, 0) {
+        fail(144, b"a lent page for writing");
+    }
+    for (flags, source, code, first, status) in [
+        (MAP_TO_LEND, STEADY, 0, 0, INVALID_ARGUMENT),
+        (MAP_FILLED | MAP_TO_LEND | MAP_WRITE, STEADY, 0, 0, INVALID_ARGUMENT),
+        (MAP_FILLED | MAP_TO_LEND | MAP_EXEC, STEADY, right, 0, INVALID_ARGUMENT),
+        (MAP_LENT | MAP_WRITE, page, 0, 0, INVALID_ARGUMENT),
+        (MAP_LENT | MAP_FILLED, page, 0, 0, INVALID_ARGUMENT),
+        (MAP_LENT | 1 << 6, page, 0, 0, INVALID_ARGUMENT),
+        (MAP_LENT, page, right, 0, INVALID_ARGUMENT),
+        (MAP_LENT, page, 0, 1, INVALID_ARGUMENT),
+        (MAP_LENT, page, 0, u64::MAX, INVALID_ARGUMENT),
+        (MAP_LENT, object, 0, 0, INVALID_ARGUMENT),
+        (MAP_LENT, 0, 0, 0, INVALID_HANDLE),
+        (MAP_LENT, right, 0, 0, CAP_DENIED),
+        (MAP_LENT, only_read, 0, 0, CAP_DENIED),
+        (MAP_LENT | MAP_EXEC, page, 0, 0, INVALID_HANDLE),
+        (MAP_LENT | MAP_EXEC, page, weak, 0, CAP_DENIED),
+    ] {
+        if map(LENT, flags, source, code, first) != (status, 0) {
+            fail(145, b"lent pages that must be refused");
+        }
+    }
+    if map(LENT, MAP_LENT | MAP_EXEC, page, right, 0) != (0, 1) || run(LENT) != 7 || syscall(SYS_RANDOM_FILL, LENT, 8, 0).0 == 0 {
+        fail(146, b"lent code");
+    }
+    // Whoever lent it writes to a page of its own.
+    if syscall5(SYS_MEM_PROTECT, TO_LEND, PAGE, READ_WRITE, 0, 0) != (0, 1) {
+        fail(147, b"open the page again");
+    }
+    write_code(TO_LEND, 9);
+    let closed = [page, only_read].iter().all(|handle| syscall(SYS_CAP_CLOSE, *handle, 0, 0).0 == 0);
+    if !closed || run(LENT) != 7 || syscall(SYS_MEM_UNMAP, TO_LEND, 3 * PAGE, 0) != (0, 2) {
+        fail(148, b"lent code changed");
+    }
+}
+
 /// The refused calls, new code in the same place many times with two threads that run it, and then
 /// `last`, which must fault. `native`: the program may not do any of this.
 pub fn probe(right: u64, last: &[u8]) -> ! {
@@ -102,6 +163,9 @@ pub fn probe(right: u64, last: &[u8]) -> ! {
         }
         if syscall5(SYS_MEM_MAP, FILLED, PAGE, MAP_FILLED | MAP_EXEC, STEADY, right) != (NOT_SUPPORTED, 0) {
             fail(121, b"a native program got filled code");
+        }
+        if syscall5(SYS_MEM_MAP, FILLED, PAGE, MAP_LENT | MAP_EXEC, right, right) != (NOT_SUPPORTED, 0) {
+            fail(121, b"a native program got lent code");
         }
         exit(0);
     }
@@ -136,6 +200,7 @@ pub fn probe(right: u64, last: &[u8]) -> ! {
         fail(126, b"first code");
     }
     filled(right, weak);
+    lent(right, weak, object);
     if protect(CHANGING, 3, READ_EXEC, right) != (0, 3) || writable(CHANGING) {
         fail(127, b"untouched pages");
     }

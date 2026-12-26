@@ -8,7 +8,7 @@ use crate::protocol::{
     ENTRY_HEADER, ERR_EXISTS, ERR_INTERNAL, ERR_INVALID_NAME, ERR_INVALID_RENAME,
     ERR_IS_A_DIRECTORY, ERR_IS_A_LINK, ERR_MALFORMED, ERR_NO_SPACE, ERR_NOT_A_DIRECTORY,
     ERR_NOT_EMPTY, ERR_NOT_ENCRYPTED, ERR_NOT_FOUND, FAILURE, KIND_DIR, KIND_FILE, KIND_LINK, LIST,
-    MAPPED_BYTES, MKDIR, READ, REMOVE, RENAME, SYSTEM_OWN, WRITE,
+    MAPPED_BYTES, MKDIR, READ, REMOVE, RENAME, SYSTEM_OWN, SYSTEM_RAN, WRITE,
 };
 use alloc::boxed::Box;
 use alloc::vec;
@@ -26,12 +26,16 @@ mod changes;
 pub mod doors;
 #[path = "gate.rs"]
 pub mod gate;
+#[path = "kept.rs"]
+pub mod kept;
 #[path = "mapped.rs"]
 pub mod mapped;
 #[path = "objects.rs"]
 pub mod objects;
 #[path = "shipped.rs"]
 pub mod shipped;
+#[path = "starts.rs"]
+mod starts;
 #[path = "trash.rs"]
 mod trash;
 #[path = "trees.rs"]
@@ -110,6 +114,10 @@ pub struct Service<D: BlockDevice = MemDevice> {
     changed: Vec<Option<changes::Changed>>,
     /// Show those files. Off in a start without the user's changes.
     use_changes: bool,
+    /// Do not show them: the desktop did not start with them ([`starts`]).
+    skipped: bool,
+    /// Takes a line for the system log.
+    logger: fn(&str),
     /// Who may change the system ([`gate`]).
     gate: gate::Gate,
     /// The request being answered may go into the apps' private data (`objects.rs`).
@@ -469,6 +477,8 @@ impl<D: BlockDevice> Service<D> {
             random: || None,
             changed: Vec::new(),
             use_changes: true,
+            skipped: false,
+            logger: |_| {},
             gate: gate::Gate::default(),
             apps_open: false,
             // Nothing is ever unlocked by a clock that has reached the end.
@@ -529,6 +539,8 @@ impl<D: BlockDevice> Service<D> {
             random: || None,
             changed: Vec::new(),
             use_changes: true,
+            skipped: false,
+            logger: |_| {},
             gate: gate::Gate::default(),
             apps_open: false,
             // Nothing is ever unlocked by a clock that has reached the end.
@@ -549,6 +561,16 @@ impl<D: BlockDevice> Service<D> {
     #[allow(dead_code)] // the installer unlocks nothing
     pub fn set_clock(&mut self, clock: fn() -> u64) {
         self.clock = clock;
+    }
+
+    /// Where lines for the system log go, each with a line break.
+    #[allow(dead_code)] // the installer logs none
+    pub fn set_logger(&mut self, logger: fn(&str)) {
+        self.logger = logger;
+    }
+
+    fn log(&self, text: core::fmt::Arguments<'_>) {
+        (self.logger)(&alloc::format!("tfs-server: {text}\n"));
     }
 
     /// Where the service gets random bytes from.
@@ -579,6 +601,10 @@ impl<D: BlockDevice> Service<D> {
         }
         if let Some(fs) = &mut self.fs {
             fs.set_time(now_ns);
+        }
+        if op == SYSTEM_RAN && access == Access::General && payload.is_empty() {
+            self.desktop_ran();
+            return (op, 0);
         }
         if op == SYSTEM_OWN {
             return match self.own_size(access, payload, out) {
@@ -845,6 +871,7 @@ impl<D: BlockDevice> Service<D> {
     /// Drop everything since the last commit.
     fn drop_changes(&mut self) {
         self.forget_read();
+        self.trees.kept.clear();
         if self.fs.as_mut().is_some_and(|fs| fs.discard().is_err()) {
             self.remount();
         }

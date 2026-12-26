@@ -24,7 +24,8 @@ use protocol::{
     LIST_AT, LIST_BELOW, MKDIR, MKDIR_BELOW, OPEN, READ_AT, REMOVE, REMOVE_BELOW, RENAME,
     RENAME_BELOW, REPLACE_BEGIN, REPLACE_CHUNK, REPLACE_COMMIT, REVOKE, REVOKE_APP, RIGHT_READ,
     RIGHT_WRITE, STAT, SYSTEM_ASK, SYSTEM_CHANGE, SYSTEM_CHANGES, SYSTEM_LOCK, SYSTEM_RESTORE,
-    TRASH_BELOW, TRASH_LIST, TRASH_PURGE, TRASH_RESTORE, WRITE,
+    SYSTEM_SAVED, SYSTEM_UNDO, SYSTEM_USE, TRASH_BELOW, TRASH_LIST, TRASH_PURGE, TRASH_RESTORE,
+    WRITE,
 };
 
 pub use protocol::MAX_REPLACE;
@@ -531,6 +532,33 @@ impl FileHandle {
     pub fn restore_system(&self, name: &[u8]) -> Result<(), FileError> {
         self.below(&mut [0; MAX_MESSAGE], SYSTEM_RESTORE, &[name])
             .map(drop)
+    }
+
+    /// Give `f` the number and time (ns) of each saved state of the changes, the oldest first. True if
+    /// no change is used now, because the desktop did not start with them.
+    pub fn system_saved(&self, mut f: impl FnMut(u64, u64)) -> Result<bool, FileError> {
+        let mut buf = [0; MAX_MESSAGE];
+        let reply = self.below(&mut buf, SYSTEM_SAVED, &[])?;
+        let (&[skipped], rest) = reply
+            .payload(&buf)
+            .split_first_chunk()
+            .ok_or(FileError::Transport)?;
+        for state in rest.as_chunks::<16>().0 {
+            let state = u128::from_le_bytes(*state);
+            f(state as u64, (state >> 64) as u64);
+        }
+        Ok(skipped != 0)
+    }
+
+    /// Go back to the saved state `id`, or with 0 to the original of every file.
+    pub fn undo_system(&self, id: u64) -> Result<(), FileError> {
+        self.below(&mut [0; MAX_MESSAGE], SYSTEM_UNDO, &[&id.to_le_bytes()])
+            .map(drop)
+    }
+
+    /// Use changes again that the system had left out.
+    pub fn use_system(&self) -> Result<(), FileError> {
+        self.below(&mut [0; MAX_MESSAGE], SYSTEM_USE, &[]).map(drop)
     }
 
     /// [`call`] with paths, which may be longer than a message.

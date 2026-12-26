@@ -83,7 +83,7 @@ mod target {
     use crate::ahead::ReadsAhead;
     use crate::block::BlockClient;
     use crate::protocol::{
-        self, ERR_MALFORMED, FAILURE, SHARED_BYTES, TREE_DOOR, TREE_MAP, TREE_READ,
+        self, ERR_MALFORMED, FAILURE, SHARED_BYTES, TREE_DOOR, TREE_MAP, TREE_PAGES, TREE_READ,
         TREE_READ_SHARED,
     };
     use crate::service::{
@@ -159,6 +159,9 @@ mod target {
     /// What every service needs, however its pool was opened.
     fn set_up(service: &mut Service<Device>) {
         service.set_random(seed);
+        service.set_logger(|line| {
+            let _ = debug_write(line);
+        });
         service.set_clock(|| clock_get().unwrap_or(u64::MAX));
         service.use_changes(ORIGINAL.load(Ordering::Acquire) == 0);
         service.show_assets(assets());
@@ -703,14 +706,18 @@ mod target {
         libtoren::thread_exit()
     }
 
+    /// While parts of files are kept, so often somebody looks whether there is still plenty of memory.
+    const LOOK_AFTER_NS: u64 = 2_000_000_000;
+
     /// Serve every tree, and save their changes when they have waited long enough.
     fn serve_trees(wake: Notification) -> Result<(), Error> {
         let mut request = [0; MAX_MESSAGE];
         let mut reply = [0; MAX_MESSAGE];
         let mut buffers = Buffers::default();
-        let mut save_at = None;
+        let (mut save_at, mut look_at) = (None, None);
         loop {
-            let deadline = save_at.map_or(Deadline::Never, Deadline::At);
+            let next: Option<u64> = [save_at, look_at].into_iter().flatten().min();
+            let deadline = next.map_or(Deadline::Never, Deadline::At);
             let ready = match wake.wait(deadline) {
                 Ok(bits) => bits,
                 Err(Error::TimedOut) => 0,
@@ -737,6 +744,14 @@ mod target {
                 (Some(()), Some(at)) if now < at => Some(at),
                 (Some(()), _) => Some(now.saturating_add(SAVE_AFTER_NS)),
             };
+            // The pages of files that are kept to lend are memory that programs may need.
+            if look_at.is_none_or(|at| now >= at) {
+                let keeps = with_pool(|pool| {
+                    let service = pool.service.as_mut();
+                    service.is_some_and(|s| s.keeps_parts(crate::shared::has_room))
+                })?;
+                look_at = keeps.then(|| now.saturating_add(LOOK_AFTER_NS));
+            }
         }
     }
 
@@ -807,6 +822,11 @@ mod target {
                 }
                 Ok(p) if p.op == TREE_MAP => {
                     let (op, len, object) = map_part(id, p.payload, out)?;
+                    given = object;
+                    (op, len)
+                }
+                Ok(p) if p.op == TREE_PAGES => {
+                    let (op, len, object) = lend_part(id, p.payload, out, buffers)?;
                     given = object;
                     (op, len)
                 }
@@ -902,6 +922,35 @@ mod target {
             Ok(object) => (TREE_MAP, 0, Some(object)),
             Err(code) => {
                 let (op, len) = failure(out, code);
+                (op, len, None)
+            }
+        })
+    }
+
+    /// `TREE_PAGES`.
+    fn lend_part(
+        id: usize,
+        payload: &[u8],
+        out: &mut [u8],
+        buffers: &mut Buffers,
+    ) -> Result<(u32, usize, Option<OwnedHandle>), Error> {
+        let lent = with_pool(|pool| {
+            let service = pool.service.as_mut().ok_or(protocol::ERR_INTERNAL)?;
+            let (pages, len) = service.keep_part(id, payload, crate::shared::kept)?;
+            Ok((pages.lend(), len))
+        })?;
+        let given = lent.and_then(|(object, len)| {
+            // Only without memory, and the client can read the file.
+            let given = object.and_then(|object| buffers.lend(object));
+            Ok((given.map_err(|_| protocol::ERR_GRANTS_FULL)?, len))
+        });
+        Ok(match (given, out.first_chunk_mut()) {
+            (Ok((object, len)), Some(count)) => {
+                *count = len.to_le_bytes();
+                (TREE_PAGES, 4, Some(object))
+            }
+            (given, _) => {
+                let (op, len) = failure(out, given.err().unwrap_or(protocol::ERR_INTERNAL));
                 (op, len, None)
             }
         })
@@ -1053,16 +1102,29 @@ mod target {
                     Err(code) => failure(out, code),
                 })
             }
-            protocol::SYSTEM_ASKED if payload.is_empty() && out.len() >= 3 => {
+            protocol::SYSTEM_ASKED if payload.is_empty() && out.len() >= 4 => {
                 let answer = with_pool(|pool| {
                     let service = pool.service.as_ref();
-                    service.map_or([false; 3], |service| {
+                    service.map_or([false; 4], |service| {
                         let (asked, password) = service.unlock_asked();
-                        [asked, password, service.any_unlocked()]
+                        [
+                            asked,
+                            password,
+                            service.any_unlocked(),
+                            service.changes_skipped(),
+                        ]
                     })
                 })?;
-                out[..3].copy_from_slice(&answer.map(u8::from));
-                Ok((protocol::SYSTEM_ASKED, 3))
+                out[..4].copy_from_slice(&answer.map(u8::from));
+                Ok((protocol::SYSTEM_ASKED, 4))
+            }
+            protocol::SYSTEM_RAN if payload.is_empty() => {
+                with_pool(|pool| {
+                    if let Some(service) = &mut pool.service {
+                        service.desktop_ran();
+                    }
+                })?;
+                Ok((protocol::SYSTEM_RAN, 0))
             }
             protocol::SYSTEM_UNLOCK => {
                 let result = unlock_system(payload, unlock_limits(budget))?;

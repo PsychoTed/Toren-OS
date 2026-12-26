@@ -48,6 +48,7 @@ impl<D: BlockDevice> Service<D> {
     pub fn show_assets(&mut self, assets: Vec<Asset>) {
         self.assets = assets;
         self.load_changed();
+        self.load_starts();
     }
 
     /// Where `obj` is in `assets`, if it is one of the files.

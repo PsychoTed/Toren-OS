@@ -349,10 +349,25 @@ Linux runtime uses it to load a part of a file while other threads of the progra
 - **At most 1 MiB** (`MAX_FILLED`) in one call.
 - Self-tests: `map_filled`, and `user_code` for the capability and what is refused.
 
+## Pages that a program lends to others (`mem_create` with `source`, `mem_map` with bits 4 and 5, ABI 0.83)
+
+`tfs-server` lends the parts of files that Linux programs have read, so that all processes of a command have the same pages
+([ADR-0066](adr/0066-linux-programs-share-the-file-pages-that-they-read.md)). The sharing is the one of the next section. Only how an owner is added is new.
+
+- **`AddressSpace::map_to_lend`** is `map_filled` with memory from `Account::Apps`, since only such pages can have several owners. In a
+  trusted program they are counted in `to_lend` and not in `pages`: at most `most_to_lend()`, and none while ordinary programs have less than `left_beside_lent()`
+  left. When a trusted program unmaps pages, the frame's byte says which count each belongs to (`frame::is_for_apps`).
+- **`AddressSpace::lend`** makes a `MemObject` that is one more owner of each page. The lender's entry gets the bit `SHARED`, so that a later write there makes a copy
+  too. The lender's table is locked meanwhile, and all CPUs forget the pages before it is given back, since another thread may have
+  closed them for writing just now.
+- **`AddressSpace::map_lent`** adds the caller as an owner and maps the pages as its own, without the object. A page with 70 owners is copied.
+  Only for ordinary programs: a trusted one would have pages in its budget that are of the other memory.
+- Self-tests: `lend`, `lend_limits`, `lend_smp`, and `user_code` for what a program can ask for.
+
 ## Pages shared until somebody writes (`process_clone`, ABI 0.58)
 
 `AddressSpace::copy` makes a new space with the caller's own pages, for a Linux program that starts a copy of itself
-([ADR-0050](adr/0050-a-copy-of-a-process-shares-its-pages.md)). It is the only thing that shares a page this way.
+([ADR-0050](adr/0050-a-copy-of-a-process-shares-its-pages.md)). Besides pages that are lent (above), nothing shares a page this way.
 
 - **Entries.** A shared page has the software bit `SHARED` and never `W`. Whether the program may write is in the software bit
   `WRITABLE`, which `mem_protect` and `mem_read_only` change instead of `W`. A page that nobody has touched stays a promise,
