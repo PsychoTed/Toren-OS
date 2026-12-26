@@ -5,7 +5,7 @@
 - **Supplements:** [ADR-0022](0022-driver-strategy.md) section 6, [ADR-0044](0044-virtual-machine-capability.md), [ADR-0062](0062-devices-reach-only-their-drivers-memory.md)
 - **Date:** 2026-12-25
 
-Steps 1 to 3 are built and tried in QEMU, for wired cards that can reset themselves. Not on real machines.
+Steps 1 to 4 are built and tried in QEMU, for wired cards. Not on real machines.
 
 ## Context
 
@@ -142,7 +142,8 @@ Each is a PR of its own.
 2. **Kernel: `vm_lend`** with cards that can reset themselves. Off until something uses it.
 3. **`vm-host` and the guest:** the imitated bus, PCI in the guest's kernel, and a case where Toren gets online in QEMU through a lent card. Built together with
    step 2, because only the two together can be tested. Wi-Fi cards are left out until step 5, when the guest has firmware for one.
-4. **Reset of the link,** for Realtek.
+4. **Reset of the link,** for Realtek. A reset clears the card's command register and addresses. If they are not clear afterwards, it did not
+   reach the card, and the card is not lent.
 5. **A real machine,** the GL753VD's Wi-Fi first, with firmware for it in the guest (1.0 MB, `iwlwifi-7265D-29.ucode`, if the card is the later of the two
    variants that share the number). Then more cards.
 

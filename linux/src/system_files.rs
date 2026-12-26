@@ -496,10 +496,13 @@ impl Process {
     fn program_text(&self, program: u32, thread: u32, known: &Known, path: &str) -> Vec<u8> {
         let own = program == self.config.pid;
         let about = &known.about;
+        let waits = |other: &Thread| {
+            other.number == thread && other.call.as_ref().is_some_and(|call| call.waits)
+        };
         let (state, state_name) = match known.ended {
             true => ('Z', "zombie"),
             false if known.stopped => ('T', "stopped"),
-            false if own => ('R', "running"),
+            false if own && !self.threads.values().any(waits) => ('R', "running"),
             false => ('S', "sleeping"),
         };
         let threads = if own { self.all_threads().count() } else { 1 };

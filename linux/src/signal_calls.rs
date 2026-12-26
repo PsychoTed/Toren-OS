@@ -81,6 +81,34 @@ fn restarts(number: u32) -> bool {
     )
 }
 
+/// The descriptors whose files a call keeps while it waits. A call that is made again reads the others anew, as those that
+/// `poll` and `select` have a list of: Linux promises nothing for them (`select(2)`).
+fn waits_with(number: u32, registers: &Registers) -> [Option<u64>; 2] {
+    let first = Some(registers.rdi);
+    match number {
+        raw::__NR_read
+        | raw::__NR_readv
+        | raw::__NR_write
+        | raw::__NR_writev
+        | raw::__NR_fcntl
+        | raw::__NR_ioctl
+        | raw::__NR_flock
+        | raw::__NR_connect
+        | raw::__NR_accept
+        | raw::__NR_accept4
+        | raw::__NR_recvfrom
+        | raw::__NR_recvmsg
+        | raw::__NR_sendto
+        | raw::__NR_sendmsg
+        | raw::__NR_sendmmsg
+        | raw::__NR_epoll_wait
+        | raw::__NR_epoll_pwait
+        | raw::__NR_epoll_pwait2 => [first, None],
+        raw::__NR_sendfile => [first, Some(registers.rsi)],
+        _ => [None; 2],
+    }
+}
+
 impl Process {
     pub(crate) fn send(&mut self, signal: u32, code: i32) -> Result<(), Errno> {
         self.send_to_program(self.info(signal, code))
@@ -284,8 +312,11 @@ impl Process {
             let call = self.call();
             call.waits = true;
             call.skip = call.done;
+            let descriptors = waits_with(number, registers);
+            self.files.keep(self.thread.key, descriptors);
             return Outcome::Wait;
         }
+        self.files.end_wait(host, self.thread.key);
         let call = self.thread.call.take();
         let limited = call.is_some_and(|call| call.deadline.is_some_and(|end| end != u64::MAX));
         registers.rax = result.unwrap_or_else(Errno::to_register);

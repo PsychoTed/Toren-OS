@@ -497,6 +497,7 @@ impl Process {
         if self.is_stopped(host) {
             return Outcome::Wait;
         }
+        self.files.begin(thread);
         // Linux looks at the lower half of the register only.
         let number = registers.rax as u32;
         let outcome = match number {
