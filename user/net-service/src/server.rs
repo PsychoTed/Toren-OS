@@ -37,6 +37,8 @@ const REQUEST_BURST: usize = 16;
 const PROGRAM_REQUESTS: usize = 4;
 /// The shortest sleep, so that a timer that cannot be served yet does not spin.
 const TICK_NS: u64 = 1_000_000;
+/// How often to look whether the driver of the link still runs. It can end without a word.
+const LOOK_NS: u64 = 2_000_000_000;
 
 pub fn run(start: Startup<'_>) -> u32 {
     let (Some(clients), Some(drivers)) = (start.capability("net"), start.capability("net-link"))
@@ -68,6 +70,9 @@ struct Attached {
     /// The badge of the capability it was attached through: the same driver, restarted, may
     /// replace it.
     badge: u64,
+    /// The next time to look whether it runs.
+    look: u64,
+    gone: bool,
     _mine: OwnedHandle,
 }
 
@@ -155,11 +160,15 @@ fn serve(clients: Endpoint, drivers: Endpoint, wall: Option<Handle>) -> Result<(
         let mut again = false;
         if let Some(attached) = &mut link {
             again = attached.poll(clock_get()?);
+            let now = clock_get()?;
+            if now >= attached.look {
+                attached.look = now.saturating_add(LOOK_NS);
+                attached.gone = !Notification(attached.port.wake.handle()).is_heard();
+            }
             // Requests of a broken link end here too: they are over before it goes.
-            if attached.port.broken {
+            if attached.port.broken || attached.gone {
                 attached.stack.set_carrier(false);
             }
-            let now = clock_get()?;
             while let Some((slot, result)) = attached.stack.finished(now) {
                 if slot == CLOCK {
                     let set = clock.finished(&mut attached.stack, result, now, &mut random);
@@ -197,8 +206,11 @@ fn serve(clients: Endpoint, drivers: Endpoint, wall: Option<Handle>) -> Result<(
                     ));
                 }
             }
-            if attached.port.broken {
-                let _ = debug_write("net-service: the network driver broke the protocol\n");
+            if attached.port.broken || attached.gone {
+                let _ = debug_write(match attached.gone {
+                    true => "net-service: the network driver has ended\n",
+                    false => "net-service: the network driver broke the protocol\n",
+                });
                 link = None;
                 doors.offline();
             }
@@ -231,7 +243,7 @@ fn serve(clients: Endpoint, drivers: Endpoint, wall: Option<Handle>) -> Result<(
         } else {
             let now = clock_get()?;
             let next = link.as_mut().and_then(|l| {
-                let timers = [l.stack.next_poll(now), clock.next_poll()];
+                let timers = [l.stack.next_poll(now), clock.next_poll(), Some(l.look)];
                 timers.into_iter().flatten().min()
             });
             next.map_or(Deadline::Never, |at| Deadline::At(at.max(now + TICK_NS)))
@@ -551,6 +563,8 @@ fn attach(
             },
             stack: Box::new(Stack::new(mac, mtu as usize, random, now)),
             badge,
+            look: now,
+            gone: false,
             _mine: mine,
         },
         ours,

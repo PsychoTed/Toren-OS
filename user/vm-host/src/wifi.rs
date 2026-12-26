@@ -29,12 +29,13 @@ impl Wifi {
         clients: Handle,
         wake: Notification,
         secrets: Option<Handle>,
+        again: bool,
     ) -> Result<Self, Error> {
         let clients = Endpoint(clients);
         clients.bind(Some((wake, 1)))?;
         Ok(Self {
             clients,
-            login: Login::new(),
+            login: Login::new(again),
             store: secrets.map(Store::new),
             unread: secrets.is_some(),
             place: None,

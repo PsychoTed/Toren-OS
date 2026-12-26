@@ -189,6 +189,7 @@ pub enum Msg {
     WifiBadRequest,
     WifiNoCard,
     WifiIdle,
+    WifiLost,
     HelpRun,
     ArgProgram,
     HelpLinux,
@@ -767,6 +768,10 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         Msg::WifiNoCard => (
             "The driver VM finds no Wi-Fi card that it can use",
             "Drivrutins-VM:en hittar inget Wi-Fi-kort som den kan använda",
+        ),
+        Msg::WifiLost => (
+            "Linux in the driver VM ended and was started again, so no network is joined. Join one with: wifi <network>",
+            "Linux i drivrutins-VM:en dog och startades om, så inget nätverk är anslutet. Anslut med: wifi <nätverk>",
         ),
         Msg::WifiIdle => (
             "The Wi-Fi card is ready. Join a network with: wifi <network>",
