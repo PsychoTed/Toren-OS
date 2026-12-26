@@ -639,6 +639,59 @@ fn write_amplification_for_files() {
     assert!(results[2] * 4 < results[1]);
 }
 
+/// Blocks written per small change in a volume of 3 000 files, when each change is a transaction of its own and when 8 or 64
+/// share one. This is what decides the cost of ordinary use, and not the 2 blocks of TFS-013 (TFS.md).
+#[test]
+fn blocks_written_per_small_change() {
+    let mut fs = mkfs(CountingDevice::new(MemDevice::new(65_536)), true).unwrap();
+    let mut dir = 0;
+    let mut files = Vec::new();
+    for i in 0..3000u64 {
+        if i % 100 == 0 {
+            dir = fs.mkdir(V, ROOT_OBJ, format!("d{i}").as_bytes()).unwrap();
+        }
+        let name = format!("file{i}");
+        let file = fs.create_at(V, dir, name.as_bytes(), Some(14)).unwrap();
+        fs.write(V, file, 0, &bytes(i, 2000)).unwrap();
+        files.push(file);
+        if i % 200 == 199 {
+            fs.commit().unwrap();
+        }
+    }
+    let mut rng = SimRng::new(5);
+    for (kind, budget) in [
+        ("overwrite a file of 2 KB", [12, 7, 4]),
+        ("append 100 bytes", [13, 2, 1]),
+        ("new file of 2 KB", [21, 6, 2]),
+    ] {
+        for (per_txg, max) in [1u64, 8, 64].into_iter().zip(budget) {
+            fs.tree().pool().device_mut().unwrap().reset_stats();
+            for i in 0..256u64 {
+                if kind.starts_with("overwrite") {
+                    let file = files[rng.below(files.len() as u64) as usize];
+                    fs.write(V, file, 0, &bytes(i, 2000)).unwrap();
+                } else if kind.starts_with("append") {
+                    let end = fs.stat(V, files[1]).unwrap().size;
+                    fs.write(V, files[1], end, &bytes(i, 100)).unwrap();
+                } else {
+                    let name = format!("new{per_txg}-{i}");
+                    let file = fs.create_at(V, dir, name.as_bytes(), Some(14)).unwrap();
+                    fs.write(V, file, 0, &bytes(i, 2000)).unwrap();
+                }
+                if (i + 1) % per_txg == 0 {
+                    fs.commit().unwrap();
+                }
+            }
+            let written = fs.tree().pool().device_ref().stats().blocks_written;
+            println!(
+                "{kind}, {per_txg} per transaction: {:.1} blocks each",
+                written as f64 / 256.0
+            );
+            assert!(written <= max * 256, "{kind}, {per_txg}: {written}");
+        }
+    }
+}
+
 /// Budget i tusendelar (uppmätt december 2026, avrundat uppåt). Raised in step 8b (John's
 /// decision, 2026-12-10) from 1 040 / 31 200 / 4 800: with volumes every commit also rewrites the
 /// pool tree's leaf that holds the volume's subtree pointer (two copies, 8 KiB per transaction).
