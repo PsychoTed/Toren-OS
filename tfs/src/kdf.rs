@@ -43,9 +43,10 @@ fn hmac(key: &[u8], parts: &[&[u8]]) -> Mac {
     finish(outer.chain_update(&finish(inner)[..]))
 }
 
-/// Fill `out` with the key that `key`, `salt` and `info` give.
-pub(crate) fn derive(salt: &[u8], key: &[u8], info: &[u8], out: &mut [u8; 32]) {
-    let extracted = hmac(salt, &[key]);
+/// Fill `out` with the key that `key`, `salt` and `info` give. Without a salt, `key` has to be random itself
+/// (RFC 5869, section 3.1).
+pub(crate) fn derive(salt: Option<&[u8]>, key: &[u8], info: &[u8], out: &mut [u8; 32]) {
+    let extracted = hmac(salt.unwrap_or_default(), &[key]);
     // The first block of the output is longer than the key, so there is no second.
     let block = hmac(&extracted[..], &[info, &[1]]);
     out.copy_from_slice(&block[..32]);
@@ -86,11 +87,10 @@ mod tests {
             info in proptest::collection::vec(any::<u8>(), 0..100),
         ) {
             let (mut ours, mut theirs) = ([0; 32], [0; 32]);
-            derive(&salt, &key, &info, &mut ours);
+            derive(Some(&salt), &key, &info, &mut ours);
             hkdf::Hkdf::<Sha384>::new(Some(&salt), &key).expand(&info, &mut theirs).unwrap();
             prop_assert_eq!(ours, theirs);
-            // No salt is the same as an empty one.
-            derive(&[], &key, &info, &mut ours);
+            derive(None, &key, &info, &mut ours);
             hkdf::Hkdf::<Sha384>::new(None, &key).expand(&info, &mut theirs).unwrap();
             prop_assert_eq!(ours, theirs);
         }

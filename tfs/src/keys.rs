@@ -366,7 +366,7 @@ fn slot_kek(secret: Secret<'_>, slot: &Slot, pool_uuid: &Uuid) -> Result<Aes256G
             let mut info = [0u8; SLOT_INFO.len() + 16];
             info[..SLOT_INFO.len()].copy_from_slice(SLOT_INFO);
             info[SLOT_INFO.len()..].copy_from_slice(pool_uuid);
-            kdf::derive(&slot.salt, k, &info, &mut kek);
+            kdf::derive(Some(&slot.salt), k, &info, &mut kek);
         }
     }
     Ok(Aes256GcmSiv::new_from_slice(&kek[..]).expect("slot KEK has the AES-256 key length"))
@@ -378,7 +378,8 @@ fn table_key(master: &BlockKey, pool_uuid: &Uuid) -> Aes256GcmSiv {
     info[..TABLE_INFO.len()].copy_from_slice(TABLE_INFO);
     info[TABLE_INFO.len()..].copy_from_slice(pool_uuid);
     let mut k = Zeroizing::new([0u8; KEY_LEN]);
-    kdf::derive(&[], master.bytes(), &info, &mut k);
+    // No salt: the master key is random.
+    kdf::derive(None, master.bytes(), &info, &mut k);
     Aes256GcmSiv::new_from_slice(&k[..]).expect("the table key has the AES-256 key length")
 }
 

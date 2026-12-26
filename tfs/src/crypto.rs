@@ -236,7 +236,7 @@ fn subkey(key: &BlockKey, salt: &[u8; SALT_LEN], pool_uuid: &Uuid) -> Aes256GcmS
     info[..SUBKEY_INFO.len()].copy_from_slice(SUBKEY_INFO);
     info[SUBKEY_INFO.len()..].copy_from_slice(pool_uuid);
     let mut okm = Zeroizing::new([0u8; KEY_LEN]);
-    kdf::derive(salt, &key.0, &info, &mut okm);
+    kdf::derive(Some(salt), &key.0, &info, &mut okm);
     Aes256GcmSiv::new_from_slice(&okm[..]).expect("the subkey has the AES-256 key length")
 }
 
