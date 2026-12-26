@@ -6,7 +6,9 @@
 //! |---|---|---|
 //! | 1 `APP` | `u32` where to look: 0 for the first app | `u32` where to look for the next one, `u8` the id's length, the id and the name; empty if there are no more |
 //! | 2 `START` | `u8` the length of the keyboard layout's name, the name (`se`) and the app's id, with an endpoint for its windows ([`crate::windows`], send) | `u8` an [`Outcome`] |
+//! | 3 `ICON` | the app's id | nothing, with a memory object to read if it has an icon that can be shown: `u32` width, `u32` height, eight bytes of nothing, and four bytes (red, green, blue, opacity) for each pixel |
 //!
+//! The icon has [`EDGE`] pixels on each side. It is a stranger's picture, decoded by a process that gets nothing but the file.
 //! The name is a stranger's. What the worker sends has been through [`Name::clean`], and the desktop does not rely on
 //! that.
 
@@ -20,6 +22,12 @@ pub const ID: usize = 255;
 pub const NAME: usize = 64;
 /// The longest name of a keyboard layout.
 pub const LAYOUT: usize = 8;
+/// An icon's width and height.
+pub const EDGE: usize = 64;
+/// How long what comes before an icon's pixels is.
+pub const ICON_HEAD: usize = 16;
+/// An icon with that.
+pub const ICON_BYTES: usize = ICON_HEAD + EDGE * EDGE * 4;
 /// The longest message in either direction.
 pub const MAX_ENCODED: usize = HEADER_SIZE + NEXT + 1 + ID + NAME;
 /// The length of the number before an app.
@@ -27,11 +35,13 @@ const NEXT: usize = 4;
 
 const APP: u32 = 1;
 const START: u32 = 2;
+const ICON: u32 = 3;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Request<'a> {
     App(u32),
     Start { layout: &'a str, id: &'a str },
+    Icon { id: &'a str },
 }
 
 /// An app's name for people.
@@ -183,6 +193,11 @@ impl<'a> Request<'a> {
                 Ok(len)
             }
             Request::Start { layout, id } => encode_two(START, &[], (layout, id), out),
+            Request::Icon { id } => {
+                let len = header(out, PROTOCOL, VERSION, ICON, 0, id.len())?;
+                out[HEADER_SIZE..len].copy_from_slice(id.as_bytes());
+                Ok(len)
+            }
         }
     }
 
@@ -199,6 +214,11 @@ impl<'a> Request<'a> {
                     return Err(DecodeError::Value);
                 }
                 Ok(Request::Start { layout, id })
+            }
+            (ICON, id) => {
+                let id = core::str::from_utf8(id).map_err(|_| DecodeError::Value)?;
+                check_id(id)?;
+                Ok(Request::Icon { id })
             }
             _ => Err(DecodeError::Operation),
         }
@@ -256,6 +276,19 @@ pub fn decode_outcome(bytes: &[u8]) -> Result<Outcome, DecodeError> {
     }
 }
 
+/// The answer to `ICON`, whose capability says the rest.
+pub fn encode_icon(out: &mut [u8]) -> Result<usize, DecodeError> {
+    header(out, PROTOCOL, VERSION, ICON, 0, 0)
+}
+
+pub fn decode_icon(bytes: &[u8]) -> Result<(), DecodeError> {
+    match payload(bytes)? {
+        (ICON, []) => Ok(()),
+        (ICON, _) => Err(DecodeError::Length),
+        _ => Err(DecodeError::Operation),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -271,11 +304,14 @@ mod tests {
         let mut bytes = [0; MAX_ENCODED];
         let long = "a".repeat(ID);
         let start = |layout, id| Request::Start { layout, id };
-        for request in [Request::App(7), start("se", KMINES), start("", &long)] {
+        let icon = Request::Icon { id: KMINES };
+        for request in [Request::App(7), start("se", KMINES), start("", &long), icon] {
             let len = request.encode(&mut bytes).unwrap();
             assert_eq!(Request::decode(&bytes[..len]), Ok(request));
             assert!(Request::decode(&bytes[..len - 1]).is_err());
         }
+        let len = Request::Icon { id: "" }.encode(&mut bytes).unwrap();
+        assert_eq!(Request::decode(&bytes[..len]), Err(DecodeError::Value));
         for wrong in [
             start("se", ""),
             start("se 1", KMINES),
@@ -302,6 +338,9 @@ mod tests {
         let len = encode_app(Some(app), &mut bytes).unwrap();
         assert_eq!(decode_app(&bytes[..len]), Ok(Some(app)));
         assert!(decode_outcome(&bytes[..len]).is_err());
+        let len = encode_icon(&mut bytes).unwrap();
+        assert_eq!(decode_icon(&bytes[..len]), Ok(()));
+        assert!(decode_app(&bytes[..len]).is_err());
         let len = encode_app(None, &mut bytes).unwrap();
         assert_eq!(decode_app(&bytes[..len]), Ok(None));
         for outcome in Outcome::ALL {

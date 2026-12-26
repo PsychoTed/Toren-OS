@@ -6,6 +6,8 @@
 //! pages. The menu never lists files, so the compositor needs no read grant
 //! to the user's data. Every visible text is a Fluent message ID from
 //! `i18n/en.ftl` (CONTRIBUTING rule 6); this module never holds a label.
+//! The installed Linux programs ([`LINUX`]) are the exception: the tree knows
+//! how many there are, and the menu has their names.
 //!
 //! An entry whose app or settings page does not exist yet stays in the
 //! tree, drawn dimmed; choosing it yields [`TreeAction::NotInstalled`] so the
@@ -41,6 +43,8 @@ pub enum Target {
     /// The Permissions page of the app with this ID, drawn by the
     /// powerbox (ADR-0037 section 5).
     Permissions(&'static str),
+    /// An installed Linux program, by its place in the menu's list.
+    Installed(usize),
 }
 
 impl Target {
@@ -51,7 +55,7 @@ impl Target {
             Self::Place(_) => Some(FILES),
             Self::Settings(page) if SETTINGS_PAGES.contains(&page) => Some(SETTINGS),
             Self::Settings(_) => Some(NO_APP),
-            Self::Power(_) | Self::AutoHide | Self::Permissions(_) => None,
+            Self::Power(_) | Self::AutoHide | Self::Permissions(_) | Self::Installed(_) => None,
         }
     }
 }
@@ -77,7 +81,12 @@ pub enum Row {
         hint: Option<&'static str>,
         target: Target,
     },
+    /// An installed Linux program, by its place in the menu's list.
+    Installed(usize),
 }
+
+/// The group with the installed Linux programs, which is hidden while there are none.
+pub const LINUX: &str = "linux";
 
 pub struct Group {
     /// The group's ID in `[component.apps_menu]` (read once desktop.conf
@@ -166,6 +175,12 @@ pub const DEFAULT: &[Group] = &[
         rows: crate::apps::PROGRAM_ROWS,
     },
     Group {
+        id: LINUX,
+        label: "menu-group-linux",
+        // Known only while Toren runs ([`Tree::set_installed`]).
+        rows: &[],
+    },
+    Group {
         id: "places",
         label: "menu-group-places",
         rows: &[
@@ -221,6 +236,8 @@ pub struct Tree {
     /// Groups shown: a group with no entries (Power without the power
     /// capability) is hidden.
     shown: u8,
+    /// How many Linux programs are installed.
+    installed: usize,
     group: usize,
     row: Option<usize>,
     pane: Pane,
@@ -238,18 +255,51 @@ impl Tree {
         Self {
             groups,
             shown: shown as u8,
+            installed: 0,
             group: 0,
             row: None,
             pane: Pane::Groups,
         }
     }
 
-    pub fn groups(&self) -> &'static [Group] {
-        &self.groups[..self.shown as usize]
+    /// The groups that are shown, with their places among all groups.
+    fn visible(&self) -> impl DoubleEndedIterator<Item = (usize, &'static Group)> + use<> {
+        let hide_linux = self.installed == 0;
+        let groups = self.groups[..self.shown as usize].iter().enumerate();
+        groups.filter(move |(_, group)| !(hide_linux && group.id == LINUX))
     }
 
+    pub fn groups(&self) -> impl Iterator<Item = &'static Group> + use<> {
+        self.visible().map(|(_, group)| group)
+    }
+
+    pub fn group_count(&self) -> usize {
+        self.visible().count()
+    }
+
+    /// The selected group, by its place among all groups: another number is another group.
     pub fn group(&self) -> usize {
         self.group
+    }
+
+    /// The row of the left pane that the selected group has.
+    pub fn group_row(&self) -> usize {
+        let before = |(place, _): &(usize, _)| *place < self.group;
+        self.visible().filter(before).count()
+    }
+
+    /// How many Linux programs there are now. The selection stays where it can.
+    pub fn set_installed(&mut self, count: usize) {
+        self.installed = count;
+        if self.groups[self.group].id != LINUX {
+            return;
+        }
+        if count == 0 {
+            self.select_group(0);
+        } else if self.row.is_some() {
+            // Another app may be there now.
+            self.enter_entries();
+        }
     }
 
     /// The selected entry row, when the right pane has focus.
@@ -267,12 +317,13 @@ impl Tree {
     /// launches the terminal.
     pub fn open(&mut self, installed: &dyn Fn(&str) -> bool) {
         self.select_group(0);
-        let usable = |i: &usize| match self.rows()[*i] {
-            Row::Entry { target, .. } => target.app().is_none_or(installed),
-            Row::Heading(_) => false,
+        let usable = |i: &usize| match self.row_at(*i) {
+            Some(Row::Entry { target, .. }) => target.app().is_none_or(installed),
+            Some(Row::Installed(_)) => true,
+            Some(Row::Heading(_)) | None => false,
         };
         let default = |i: &usize| {
-            matches!(self.rows()[*i], Row::Entry { target, .. }
+            matches!(self.row_at(*i), Some(Row::Entry { target, .. })
                 if target.app() == Some(DEFAULT_APP) && installed(DEFAULT_APP))
         };
         let row = self
@@ -292,26 +343,36 @@ impl Tree {
     #[cfg(any(test, feature = "test-menu-trace"))]
     pub fn selection(&self) -> (&'static str, &'static str, &'static str) {
         let group = self.groups[self.group].id;
-        match self.row.map(|row| self.rows()[row]) {
+        match self.row.and_then(|row| self.row_at(row)) {
             Some(Row::Entry {
                 target: Target::App(id),
                 ..
             }) => (group, "app:", id),
             Some(Row::Entry { label, .. } | Row::Heading(label)) => (group, "", label),
-            None => (group, "", "-"),
+            Some(Row::Installed(_)) | None => (group, "", "-"),
         }
     }
 
-    pub fn rows(&self) -> &'static [Row] {
-        self.groups[self.group].rows
+    /// How many rows the selected group has.
+    pub fn row_count(&self) -> usize {
+        let group = &self.groups[self.group];
+        match group.id {
+            LINUX => self.installed,
+            _ => group.rows.len(),
+        }
     }
 
-    fn entries(&self) -> impl DoubleEndedIterator<Item = usize> + use<> {
-        self.rows()
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| matches!(r, Row::Entry { .. }))
-            .map(|(i, _)| i)
+    /// Row `row` of the selected group.
+    pub fn row_at(&self, row: usize) -> Option<Row> {
+        let group = &self.groups[self.group];
+        match group.id {
+            LINUX => (row < self.installed).then_some(Row::Installed(row)),
+            _ => group.rows.get(row).copied(),
+        }
+    }
+
+    fn entries(&self) -> impl DoubleEndedIterator<Item = usize> + '_ {
+        (0..self.row_count()).filter(|row| !matches!(self.row_at(*row), Some(Row::Heading(_))))
     }
 
     fn select_group(&mut self, group: usize) {
@@ -321,22 +382,36 @@ impl Tree {
     }
 
     fn enter_entries(&mut self) {
-        if let Some(first) = self.entries().next() {
-            self.row = Some(first);
+        let first = self.entries().next();
+        if first.is_some() {
+            self.row = first;
             self.pane = Pane::Entries;
+        }
+    }
+
+    /// The first or the last group.
+    fn select_end(&mut self, last: bool) {
+        let mut groups = self.visible();
+        let end = if last {
+            groups.next_back()
+        } else {
+            groups.next()
+        };
+        if let Some((group, _)) = end {
+            self.select_group(group);
         }
     }
 
     fn step(&mut self, down: bool) {
         match self.pane {
             Pane::Groups => {
-                let last = self.groups().len() - 1;
+                let mut groups = self.visible().map(|(group, _)| group);
                 let next = if down {
-                    (self.group + 1).min(last)
+                    groups.find(|&group| group > self.group)
                 } else {
-                    self.group.saturating_sub(1)
+                    groups.rfind(|&group| group < self.group)
                 };
-                self.select_group(next);
+                self.select_group(next.unwrap_or(self.group));
             }
             Pane::Entries => {
                 let current = self.row.unwrap_or(0);
@@ -357,8 +432,7 @@ impl Tree {
     /// groups pane the first or last group, as there is no more than a page.
     pub fn page(&mut self, down: bool, rows: usize) {
         match (self.pane, down) {
-            (Pane::Groups, false) => self.select_group(0),
-            (Pane::Groups, true) => self.select_group(self.groups().len() - 1),
+            (Pane::Groups, last) => self.select_end(last),
             (Pane::Entries, _) => {
                 let current = self.row.unwrap_or(0);
                 let rows = rows.max(1);
@@ -380,8 +454,10 @@ impl Tree {
     }
 
     fn activate(&mut self, row: usize, installed: &dyn Fn(&str) -> bool) -> Option<TreeAction> {
-        let Row::Entry { target, .. } = *self.rows().get(row)? else {
-            return None;
+        let target = match self.row_at(row)? {
+            Row::Entry { target, .. } => target,
+            Row::Installed(app) => Target::Installed(app),
+            Row::Heading(_) => return None,
         };
         match target.app() {
             Some(app) if !installed(app) => Some(TreeAction::NotInstalled(app)),
@@ -398,10 +474,16 @@ impl Tree {
             (ESCAPE, _) => return Some(TreeAction::Close),
             (UP, _) => self.step(false),
             (DOWN, _) => self.step(true),
-            (HOME, Pane::Groups) => self.select_group(0),
-            (END, Pane::Groups) => self.select_group(self.groups().len() - 1),
-            (HOME, Pane::Entries) => self.row = self.entries().next(),
-            (END, Pane::Entries) => self.row = self.entries().next_back(),
+            (HOME, Pane::Groups) => self.select_end(false),
+            (END, Pane::Groups) => self.select_end(true),
+            (HOME, Pane::Entries) => {
+                let first = self.entries().next();
+                self.row = first;
+            }
+            (END, Pane::Entries) => {
+                let last = self.entries().next_back();
+                self.row = last;
+            }
             (RIGHT | ENTER, Pane::Groups) => self.enter_entries(),
             (LEFT, Pane::Entries) => {
                 self.row = None;
@@ -416,16 +498,21 @@ impl Tree {
         None
     }
 
-    /// A click on a group (hover selects too, as in most start menus).
-    pub fn point_group(&mut self, group: usize) {
-        if group < self.groups().len() && group != self.group {
+    /// A click on the group in a row of the left pane (hover selects too, as in most start menus).
+    pub fn point_group(&mut self, row: usize) {
+        if let Some((group, _)) = self.visible().nth(row)
+            && group != self.group
+        {
             self.select_group(group);
         }
     }
 
     /// Moving over an entry changes focus without activating it.
     pub fn point_row(&mut self, row: usize) {
-        if matches!(self.rows().get(row), Some(Row::Entry { .. })) {
+        if matches!(
+            self.row_at(row),
+            Some(Row::Entry { .. } | Row::Installed(_))
+        ) {
             self.row = Some(row);
             self.pane = Pane::Entries;
         }
@@ -461,6 +548,7 @@ fn message_ids(groups: &[Group]) -> impl Iterator<Item = &'static str> + '_ {
         core::iter::once(g.label).chain(g.rows.iter().flat_map(|r| {
             match *r {
                 Row::Heading(id) => [Some(id), None],
+                Row::Installed(_) => [None, None],
                 Row::Entry { label, hint, .. } => [Some(label), hint],
             }
             .into_iter()
@@ -625,7 +713,7 @@ mod tests {
     #[test]
     fn power_group_is_hidden_without_the_power_capability() {
         let mut tree = Tree::new(DEFAULT, false);
-        assert!(tree.groups().iter().all(|g| g.id != "power"));
+        assert!(tree.groups().all(|g| g.id != "power"));
         tree.key(press(END), &only_terminal);
         assert_eq!(DEFAULT[tree.group()].id, "settings");
         tree.point_group(3);
@@ -662,6 +750,37 @@ mod tests {
         let first = crate::apps::APPS[1].id;
         tree.open(&|app| app == first);
         assert_eq!(tree.row(), row_of(first));
+    }
+
+    #[test]
+    fn linux_programs_have_a_group_only_when_there_are_some() {
+        let mut tree = Tree::new(DEFAULT, true);
+        let ids = |tree: &Tree| tree.groups().map(|g| g.id).collect::<Vec<_>>();
+        assert_eq!(ids(&tree), ["programs", "places", "settings", "power"]);
+        // Down passes it by, and rows are counted without it.
+        tree.key(press(DOWN), &only_terminal);
+        assert_eq!((DEFAULT[tree.group()].id, tree.group_row()), ("places", 1));
+        tree.set_installed(2);
+        assert_eq!(ids(&tree)[1], LINUX);
+        assert_eq!((DEFAULT[tree.group()].id, tree.group_row()), ("places", 2));
+        tree.key(press(UP), &only_terminal);
+        assert_eq!((DEFAULT[tree.group()].id, tree.row_count()), (LINUX, 2));
+        tree.key(press(RIGHT), &only_terminal);
+        tree.key(press(DOWN), &only_terminal);
+        assert_eq!(
+            tree.key(press(ENTER), &only_terminal),
+            Some(TreeAction::Open(Target::Installed(1)))
+        );
+        // The list changed: the selection does not stay on what may be another app.
+        tree.set_installed(3);
+        assert_eq!((tree.pane(), tree.row()), (Pane::Entries, Some(0)));
+        assert_eq!(tree.click_row(3, &only_terminal), None);
+        assert_eq!(
+            tree.click_row(2, &only_terminal),
+            Some(TreeAction::Open(Target::Installed(2)))
+        );
+        tree.set_installed(0);
+        assert_eq!((tree.group(), tree.row()), (0, None));
     }
 
     #[test]

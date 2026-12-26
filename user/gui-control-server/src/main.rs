@@ -94,6 +94,10 @@ mod cursor;
 #[cfg(any(target_os = "none", test))]
 mod dialog_guard;
 
+#[cfg(any(target_os = "none", test))]
+mod installed;
+#[cfg(target_os = "none")]
+mod installed_worker;
 #[cfg(any(all(target_os = "none", feature = "test-latency"), test))]
 mod latency;
 #[cfg(target_os = "none")]
@@ -110,6 +114,8 @@ mod close;
 mod compositor;
 #[cfg(any(target_os = "none", test))]
 mod picker;
+#[cfg(any(target_os = "none", test))]
+mod picture;
 #[cfg(any(target_os = "none", test))]
 mod resize;
 
@@ -131,15 +137,16 @@ mod title;
 mod target {
     use super::compositor::{Client, Compositor, CopyResult, PixelTransport, Wish};
     use super::connections::{
-        APP_ENDED, ConnectionStatus, INPUT_READY, LAUNCH_READY, POWERBOX_READY, RESERVED,
-        SessionError, THEME_READY, UNLOCK_READY, WINDOWS_READY, endpoint_bit, finish_disconnect,
-        finish_reply, receive_error, serve_connections,
+        APP_ENDED, ConnectionStatus, INPUT_READY, INSTALLED_READY, LAUNCH_READY, POWERBOX_READY,
+        RESERVED, SessionError, THEME_READY, UNLOCK_READY, WINDOWS_READY, endpoint_bit,
+        finish_disconnect, finish_reply, receive_error, serve_connections,
     };
     use super::cursor::Shape;
     use super::desktop::Click;
     use super::display::Display;
     use super::dock::Entry;
     use super::input::{Keyboard, Update, drain_batch};
+    use super::installed_worker::{Done as InstalledDone, Worker as InstalledWorker};
     use super::launch_focus::LaunchFocus;
     use super::launch_worker::Worker;
     use super::launcher::{Menu, MenuAction};
@@ -160,6 +167,7 @@ mod target {
         Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, ReplyToken,
         clock_get, debug_write, input_bind, input_read, rights, startup::Startup,
     };
+    use toren_gui_proto::installed::Outcome as InstalledOutcome;
     use toren_gui_proto::{
         ClientEvent, ClientMessage, CompositorEvent, Damage, Output, PointerButton, Rejection,
         SizeSpec, Title, WindowAction, WindowState,
@@ -168,7 +176,31 @@ mod target {
     use toren_settings::AutoHide as AutoHideMode;
     use toren_settings::Component::{AppsButton as AppsId, Clock as ClockId, Dock as DockId};
 
-    libtoren::entry!(run);
+    /// The first stack has 16 KiB, of which the loop in `serve` takes most before it calls anything. A crash here takes
+    /// the whole desktop with it, so there is room to spare, and an unmapped page below.
+    const STACK: u64 = 0x2305_1000;
+    const STACK_BYTES: u64 = 64 * 1024;
+
+    libtoren::entry_on_stack!(map_stack, enter);
+
+    extern "C" fn map_stack() -> u64 {
+        let stack = libtoren::window(STACK);
+        // SAFETY: a place in the window that nothing else uses.
+        if unsafe { libtoren::mem_map(stack, STACK_BYTES, 1) }.is_err() {
+            libtoren::exit(1);
+        }
+        stack + STACK_BYTES
+    }
+
+    extern "C" fn enter(block: *const u8) -> ! {
+        // SAFETY: the entry kept the kernel's pointer to the startup block.
+        unsafe { libtoren::enter(block, run) }
+    }
+
+    #[panic_handler]
+    fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
+        libtoren::panic_exit(info)
+    }
 
     fn run(start: Startup<'_>) -> u32 {
         match run_session(start) {
@@ -277,10 +309,15 @@ mod target {
             .is_some()
             .then(|| start.capability("tfs-unlock"))
             .flatten();
+        let installed = pixels
+            .managed
+            .is_some()
+            .then(|| start.capability("installed-apps"))
+            .flatten();
         serve(
             connections,
             input,
-            launcher,
+            (launcher, installed),
             (power, files, layout),
             settings,
             [powerbox, windows],
@@ -380,6 +417,7 @@ mod target {
                 menu
             }),
             launch_focus: LaunchFocus::default(),
+            started: super::installed::Started::EMPTY,
             started_from: [None; 8],
             commands: 0,
             launch: None,
@@ -498,7 +536,7 @@ mod target {
     fn serve(
         connections: &mut [Option<Connection>],
         input: Option<Handle>,
-        launcher: Option<Endpoint>,
+        (launcher, installed): (Option<Endpoint>, Option<Handle>),
         (power, files, layout): (Option<Handle>, Option<Handle>, Layout),
         settings: Option<Handle>,
         [powerbox, windows]: [Option<OwnedHandle>; 2],
@@ -545,6 +583,15 @@ mod target {
                     None
                 }
             });
+        // Their windows come through `commands`.
+        let installed = installed.filter(|_| commands.is_some());
+        let mut installed = installed.and_then(|apps| {
+            let worker = InstalledWorker::start(apps, notification);
+            if worker.is_err() {
+                let _ = debug_write("gui-apps: no installed apps in the menu (worker)\n");
+            }
+            worker.ok()
+        });
         if let Some(display) = pixels.displays.first() {
             // Draw every component at its saved place, once the layout and
             // the windows are known.
@@ -1327,6 +1374,29 @@ mod target {
                                 pixels.repaint_managed(rect)?;
                             }
                         }
+                        if let Some(installed) = installed.as_mut()
+                            && let Some(managed) = pixels.managed.as_deref_mut()
+                            && let Some(menu) = managed.menu.as_mut()
+                        {
+                            if core::mem::take(&mut menu.opened) {
+                                installed.look()?;
+                            }
+                            if let Some(MenuAction::Installed(app)) = menu_action
+                                && let Some(commands) = commands.as_ref()
+                            {
+                                let apps = menu.apps;
+                                let layout = super::theme::chosen_layout().unwrap_or(layout);
+                                let layout = match layout {
+                                    Layout::Swedish => "se",
+                                    _ => "us",
+                                };
+                                let (ticket, windows) = new_command(commands, managed)?;
+                                let id = apps.id(app);
+                                managed.launch_focus.installed(ticket);
+                                managed.started.start(ticket, id);
+                                installed.launch(id, apps.name(app), layout, windows)?;
+                            }
+                        }
                         if let Some(MenuAction::Launch { index, place }) = menu_action
                             && let Some(worker) = worker.as_mut()
                             && let Some(slot) = super::launcher::launch_slot(index, |slot| {
@@ -1477,6 +1547,30 @@ mod target {
                         // Nothing is left if the app started.
                         compositor.picker().cancel_opening();
                     }
+                }
+                if bits & INSTALLED_READY != 0
+                    && let Some(installed) = installed.as_mut()
+                {
+                    match installed.complete() {
+                        Some(InstalledDone::List(apps)) => {
+                            pixels.show_installed(apps, !trusted.get())?;
+                        }
+                        Some(InstalledDone::Start(outcome, name)) => {
+                            let message = super::installed::message(outcome);
+                            if let Some(message) = message
+                                && !(outcome == InstalledOutcome::Running
+                                    && pixels.bring_forward()?)
+                            {
+                                if let Some(managed) = pixels.managed.as_deref_mut() {
+                                    managed.launch_focus.cancel();
+                                }
+                                let _ = debug_write("gui-apps: an installed app did not start\n");
+                                pixels.notify(message, name.as_str(), !trusted.get())?;
+                            }
+                        }
+                        None => {}
+                    }
+                    installed.go_on()?;
                 }
                 // In the secure attention view the notice is only kept: the
                 // repaint on leaving it shows it.
@@ -2031,13 +2125,11 @@ mod target {
         Ok(bit)
     }
 
-    /// The way for one command to ask for windows, with its ticket as the badge. Its first window gets the
-    /// focus if the user has just typed the command.
-    fn start_command(
+    /// The way for one command or installed app to ask for windows, with its ticket as the badge.
+    fn new_command(
         commands: &OwnedHandle,
         managed: &mut Managed,
-        read: u64,
-    ) -> Result<OwnedHandle, Error> {
+    ) -> Result<(u64, OwnedHandle), Error> {
         let ticket = managed.commands.checked_add(1).ok_or(Error::NoMemory)?;
         let own = Endpoint(commands.handle()).mint(
             rights::SEND,
@@ -2045,6 +2137,16 @@ mod target {
             ticket,
         )?;
         managed.commands = ticket;
+        Ok((ticket, own))
+    }
+
+    /// Its first window gets the focus if the user has just typed the command.
+    fn start_command(
+        commands: &OwnedHandle,
+        managed: &mut Managed,
+        read: u64,
+    ) -> Result<OwnedHandle, Error> {
+        let (ticket, own) = new_command(commands, managed)?;
         // `APPS[0]` is the system terminal.
         let terminal = managed.layout.focus();
         let terminal = terminal.filter(|&slot| managed.desktop.dock_apps[slot] == Some(0));
@@ -2133,6 +2235,8 @@ mod target {
             connection.endpoint.bind(Some((notification, bit)))?;
             managed.linux |= 1 << slot;
             managed.started_from[slot] = managed.launch_focus.opened(ticket, slot);
+            managed.started.opened(ticket, slot);
+            managed.show_pictures();
             pixels.visible[slot] = WindowView::Normal;
             slots[slot] = Some(connection);
             // Its first call may have come before that.
@@ -2752,9 +2856,10 @@ mod target {
             *x = (screen_width - *width) / 2;
         }
 
-        fn new(app: &str, screen_width: u32, top: u32, now: u64) -> Self {
+        /// `message`: the ID of a text about the app `app`.
+        fn new(message: &'static str, app: &str, screen_width: u32, top: u32, now: u64) -> Self {
             let mut text = [0; super::app_end::TEXT_MAX];
-            let template = super::i18n::text(super::app_end::MESSAGE);
+            let template = super::i18n::text(message);
             let len = super::app_end::text(template, app, &mut text).len();
             let chars = core::str::from_utf8(&text[..len]).map_or(0, |t| t.chars().count());
             let width = (chars as u32 * 8 + 24).min(screen_width);
@@ -3083,6 +3188,8 @@ mod target {
         menu: Option<Menu>,
         /// The focus the app the user started last gets with its first frame.
         launch_focus: LaunchFocus,
+        /// Which windows are of installed apps.
+        started: super::installed::Started,
         /// The terminal window that gets the focus back when the window of
         /// a Linux program closes that got it from there.
         started_from: [Option<usize>; 8],
@@ -3134,6 +3241,23 @@ mod target {
         fn running(&self, app: usize) -> Option<usize> {
             let mut order = self.layout.order().into_iter().rev();
             order.find(|&slot| self.desktop.dock_apps[slot] == Some(app))
+        }
+
+        /// Give the windows of installed apps their icons in the dock. True: some got one.
+        fn show_pictures(&mut self) -> bool {
+            use super::installed::Icon;
+            let Some(menu) = self.menu.as_ref() else {
+                return false;
+            };
+            let mut new = false;
+            for (slot, picture) in self.desktop.dock_pictures.iter_mut().enumerate() {
+                let app = self.started.app(slot).and_then(|id| menu.apps.find(id));
+                // One that is removed keeps its icon as long as it runs.
+                if let Some(Icon::At(number)) = app.map(|app| menu.apps.icon(app)) {
+                    new |= picture.replace(number) != Some(number);
+                }
+            }
+            new
         }
 
         fn open_window(&mut self, slot: usize) {
@@ -3390,6 +3514,28 @@ mod target {
             let first = menu.first_line(rows as usize);
             for (row, line) in menu.lines().skip(first).enumerate().take(rows as usize) {
                 let (label, colour) = match line {
+                    Line::Installed {
+                        name,
+                        icon,
+                        selected,
+                    } => {
+                        let hit = Hit::Entry(first + row);
+                        if selected || menu.pressed() == Some(hit) {
+                            mark(left, row, ENTRIES_WIDTH - SCROLLBAR_WIDTH, hit, false)?;
+                        }
+                        let colour = match selected {
+                            true => colours.text_bright,
+                            false => colours.text,
+                        };
+                        let top = row_y(row);
+                        if let super::installed::Icon::At(number) = icon {
+                            let picture = super::installed_worker::picture(number);
+                            display.picture(left + 10, top + 2, 20, picture);
+                        }
+                        // With no icon too, so that the names stand under each other.
+                        display.text_in(left + 38, top + 4, text_width - 30, name, colour)?;
+                        continue;
+                    }
                     Line::Heading(label) => {
                         if row > 0 {
                             display.fill_rect(left + 12, row_y(row), text_width - 12, 1, light)?;
@@ -4066,11 +4212,82 @@ mod target {
             let _ = debug_write("gui-desktop: app stopped unexpectedly: ");
             let _ = debug_write(app.id);
             let _ = debug_write("\n");
+            self.notify(super::app_end::MESSAGE, label, paint)
+        }
+
+        /// Show the window of the installed app that the user asked for last. False: it has none.
+        fn bring_forward(&mut self) -> Result<bool, Error> {
+            let Some(managed) = self.managed.as_deref_mut() else {
+                return Ok(false);
+            };
+            let windows = managed.started.windows(managed.started.latest());
+            let has = |slot: usize| windows & (1 << slot) != 0 && managed.layout.has_window(slot);
+            let Some(slot) = managed
+                .layout
+                .order()
+                .into_iter()
+                .rev()
+                .find(|&slot| has(slot))
+            else {
+                return Ok(false);
+            };
+            managed.launch_focus.cancel();
+            let front = managed.layout.focus();
+            if front.is_some_and(|front| managed.trusted & (1 << front) != 0) {
+                // A system dialog stays in front.
+                return Ok(true);
+            }
+            managed.layout.focus_window(slot);
+            let output = managed.desktop.output();
+            self.repaint_managed(Rect(0, 0, output.width, output.height))?;
+            self.sync_dock()?;
+            Ok(true)
+        }
+
+        /// The installed Linux programs, for the menu.
+        fn show_installed(
+            &mut self,
+            apps: &'static super::installed::List,
+            paint: bool,
+        ) -> Result<(), Error> {
+            let Some(managed) = self.managed.as_deref_mut() else {
+                return Ok(());
+            };
+            let Some(menu) = managed.menu.as_mut() else {
+                return Ok(());
+            };
+            let (button, output) = (managed.desktop.apps_rect(), managed.desktop.output());
+            let before = menu.menu_rect(button, output);
+            menu.set_apps(apps);
+            menu.fit(button, output);
+            let after = menu.menu_rect(button, output);
+            let open = menu.visible;
+            let dock = managed
+                .show_pictures()
+                .then(|| managed.desktop.rect(toren_settings::Component::Dock));
+            if !paint {
+                return Ok(());
+            }
+            if let Some(dock) = dock {
+                self.repaint_managed(dock)?;
+            }
+            if !open {
+                return Ok(());
+            }
+            self.repaint_managed(before)?;
+            self.repaint_managed(after)
+        }
+
+        /// Show a notice about an app for a while.
+        fn notify(&mut self, message: &'static str, app: &str, paint: bool) -> Result<(), Error> {
+            let Some(managed) = self.managed.as_deref_mut() else {
+                return Ok(());
+            };
             let width = managed.desktop.output().width;
             let top = super::placement::TOP_ROW;
             let old = managed
                 .notice
-                .replace(Notice::new(label, width, top, clock_get()?));
+                .replace(Notice::new(message, app, width, top, clock_get()?));
             let new = managed.notice.as_ref().map(|n| n.rect);
             if !paint {
                 return Ok(());
@@ -4204,6 +4421,8 @@ mod target {
                     }
                     managed.launch_focus.closed(slot);
                     managed.desktop.dock_apps[slot] = None;
+                    managed.desktop.dock_pictures[slot] = None;
+                    managed.started.closed(slot);
                     managed.titles[slot] = None;
                     managed.pending_titles[slot] = None;
                     managed.title_after[slot] = 0;

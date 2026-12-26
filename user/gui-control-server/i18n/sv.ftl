@@ -1,6 +1,7 @@
 # Skrivbordet (gui-control-server): startmenyns träd, ADR-0031 avsnitt 2.
 
 menu-group-programs = Program
+menu-group-linux = Linux-appar
 menu-group-places = Platser
 menu-group-settings = Inställningar
 menu-group-power = Ström
@@ -75,3 +76,8 @@ window-trusted-mark = System
 
 # En app kraschade (DOS-202): ett fel i programmet eller en panik. { $app } är dess namn i menyn.
 app-stopped-unexpectedly = { $app } avslutades oväntat
+
+linux-app-running = { $app } är redan igång
+linux-app-full = { $app } kan inte starta: fyra Linux-appar är redan igång
+linux-app-gone = { $app } är inte installerad längre
+linux-app-failed = { $app } gick inte att starta

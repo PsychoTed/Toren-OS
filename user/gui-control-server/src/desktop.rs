@@ -98,6 +98,8 @@ mod native {
         writer: Option<Writer>,
         pinned: bool,
         pub dock_apps: dock::Apps,
+        /// Installed apps' own icons, for their windows.
+        pub dock_pictures: [Option<u8>; dock::SLOTS],
         entries: Entries,
         /// Focused slot, minimized slots and slots with a window, as last
         /// drawn in the dock.
@@ -150,6 +152,7 @@ mod native {
                 writer: None,
                 pinned,
                 dock_apps: [None; dock::SLOTS],
+                dock_pictures: [None; dock::SLOTS],
                 entries,
                 dock_state: (None, 0, 0),
                 dock_drawn: Rect(0, 0, 0, 0),
@@ -731,12 +734,21 @@ mod native {
                         p.accent,
                     )?;
                 }
-                display.mask(
-                    centre - 10,
-                    y + 5 + u32::from(over && pressed),
-                    p.text,
-                    crate::apps::dock_mask(app),
-                );
+                let top = y + 5 + u32::from(over && pressed);
+                let picture = match entry {
+                    Entry::Window(slot) => self.dock_pictures[slot],
+                    Entry::App(_) => None,
+                };
+                match picture {
+                    Some(number) => {
+                        let picture = crate::installed_worker::picture(number);
+                        display.picture(centre - 10, top, 20, picture);
+                    }
+                    None => {
+                        let mask = crate::apps::dock_mask(app);
+                        display.mask(centre - 10, top, p.text, mask);
+                    }
+                }
                 if let Entry::Window(_) = entry {
                     if small {
                         for start in [centre - 6, centre + 2] {

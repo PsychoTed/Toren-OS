@@ -13,6 +13,8 @@ pub const APP_ENDED: u64 = 1 << (u64::BITS - 5);
 pub const WINDOWS_READY: u64 = 1 << (u64::BITS - 6);
 /// The file service answered the secure attention view (ADR-0064, `unlock_worker`).
 pub const UNLOCK_READY: u64 = 1 << (u64::BITS - 7);
+/// The worker for installed apps has answered (`installed_worker`).
+pub const INSTALLED_READY: u64 = 1 << (u64::BITS - 8);
 /// What no window's endpoint raises.
 pub const RESERVED: u64 = INPUT_READY
     | LAUNCH_READY
@@ -20,7 +22,8 @@ pub const RESERVED: u64 = INPUT_READY
     | POWERBOX_READY
     | APP_ENDED
     | WINDOWS_READY
-    | UNLOCK_READY;
+    | UNLOCK_READY
+    | INSTALLED_READY;
 
 pub fn endpoint_bit(index: usize) -> Result<u64, Error> {
     let bit = 1u64
@@ -201,10 +204,10 @@ mod tests {
 
     #[test]
     fn local_notification_bits_are_separate_from_endpoint_bits() {
-        for index in 0..57 {
+        for index in 0..56 {
             assert_eq!(endpoint_bit(index), Ok(1 << index));
         }
-        for index in 57..=64 {
+        for index in 56..=64 {
             assert_eq!(endpoint_bit(index), Err(Error::InvalidArgument));
         }
     }
