@@ -2,6 +2,7 @@
 
 mod clipboard;
 mod keys;
+mod moves;
 mod parts;
 mod popups;
 mod seat;
@@ -39,7 +40,7 @@ const DISPLAY: u32 = 1;
 
 /// What the program can bind: the interface, and the newest version of it that is known here. The names of the
 /// globals are the places in this table, from 1.
-const GLOBALS: [(&str, u32, Kind); 9] = [
+const GLOBALS: [(&str, u32, Kind); 11] = [
     ("wl_compositor", 4, Kind::Compositor),
     ("wl_shm", 1, Kind::Shm),
     ("wl_output", 3, Kind::Output(0)),
@@ -53,6 +54,8 @@ const GLOBALS: [(&str, u32, Kind); 9] = [
         1,
         Kind::OldDecorations,
     ),
+    ("zwp_relative_pointer_manager_v1", 1, Kind::MovesManager),
+    ("zwp_pointer_constraints_v1", 1, Kind::Holds),
 ];
 
 /// `wl_shm.format`: blue in the lowest byte.
@@ -90,6 +93,14 @@ enum Kind {
     // Both with their version.
     Seat(u32),
     Pointer(u32),
+    MovesManager,
+    /// With the number of its pointer.
+    Moves(u32),
+    Holds,
+    /// Whether the mouse is to stay in one place, and not only inside.
+    Hold {
+        in_place: bool,
+    },
     Keyboard,
     DataManager,
     DataSource,
@@ -450,8 +461,11 @@ impl<H: Host> Client<H> {
             (Kind::Popup(surface), _) => self.answer_popup(host, object, surface, opcode, args)?,
             (Kind::Seat(version), _) => self.answer_seat(host, object, version, opcode, args)?,
             (Kind::Pointer(_), _) => self.answer_pointer(object, opcode, args)?,
+            (Kind::MovesManager, _) => self.answer_moves(object, opcode, args)?,
+            (Kind::Holds, _) => self.answer_holds(object, opcode, args)?,
+            (Kind::Hold { in_place }, _) => self.answer_hold(object, in_place, opcode, args)?,
             // The only request that there is.
-            (Kind::Keyboard, 0) => self.remove(object),
+            (Kind::Keyboard | Kind::Moves(_), 0) => self.remove(object),
             (Kind::DataManager, _) => self.answer_data_manager(object, opcode, args)?,
             (Kind::DataSource, _) => self.answer_data_source(host, object, opcode, args)?,
             (Kind::DataDevice, _) => self.answer_data_device(host, object, opcode, args)?,
