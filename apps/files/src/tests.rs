@@ -7,13 +7,14 @@ use crate::format::{self, Column};
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::vec;
 use alloc::vec::Vec;
 use core::time::Duration;
 use std::sync::{Arc, Mutex};
 use toren_gui::Size;
 use toren_gui::app::{
     Button, EntryKind, Environment, FileError, Home, HomeAccess, HomeEntry, Layout, Palette,
-    PickError, Pointer, SemanticRole, SystemLock, TrashEntry, Ui,
+    PickError, Pointer, SemanticRole, SystemLock, SystemSaved, TrashEntry, Ui,
 };
 
 /// Bytes one call copies in [`Disk`].
@@ -35,6 +36,9 @@ struct State {
     lock: SystemLock,
     /// Name of a system file, and the file at home that is used instead.
     changes: Vec<(Vec<u8>, Vec<u8>)>,
+    saved: SystemSaved,
+    /// The last state gone back to.
+    undone: Option<u64>,
     trashed: u64,
 }
 
@@ -292,6 +296,23 @@ impl HomeAccess for Disk {
     fn restore_system(&self, name: &[u8]) -> Result<(), FileError> {
         let mut state = self.unlocked()?;
         state.changes.retain(|(changed, _)| changed != name);
+        Ok(())
+    }
+
+    fn system_saved(&self) -> Result<SystemSaved, FileError> {
+        Ok(self.change()?.saved.clone())
+    }
+
+    fn undo_system(&self, id: u64) -> Result<(), FileError> {
+        let mut state = self.unlocked()?;
+        state.changes.clear();
+        state.saved.skipped = false;
+        state.undone = Some(id);
+        Ok(())
+    }
+
+    fn use_system(&self) -> Result<(), FileError> {
+        self.unlocked()?.saved.skipped = false;
         Ok(())
     }
 }
@@ -746,6 +767,84 @@ fn a_system_file_is_replaced_after_an_unlock_and_comes_back() {
     wait(&mut window);
     window.click("Lock now");
     assert_eq!(home.0.lock().unwrap().lock, SystemLock::Locked);
+}
+
+/// The system, unlocked, with two saved states of its changes.
+fn unlocked_system(home: &Disk) -> Window {
+    let mut window = open(home);
+    open_system(&mut window, &system());
+    home.0.lock().unwrap().saved.states = vec![(7, 1_000_000_000), (9, 86_400_000_000_000)];
+    home.0.lock().unwrap().lock = SystemLock::Unlocked(599);
+    window.click("Change system files…");
+    window
+}
+
+#[test]
+fn the_systems_changes_go_back_after_a_question() {
+    let home = everything();
+    let mut window = unlocked_system(&home);
+    let undone = || home.0.lock().unwrap().undone.take();
+    // Nothing is chosen at first, and the list can be left.
+    window.click("Undo changes…");
+    assert_eq!(window.ui.app().states().count(), 3);
+    assert_eq!(window.ui.app().chosen_state(), None);
+    window.click("Cancel");
+    assert_eq!(window.folder(), "/");
+
+    // The latest first; an older one says that the later are lost.
+    for (down, id, later) in [(1, 9, false), (2, 7, true)] {
+        window.click("Undo changes…");
+        for _ in 0..down {
+            window.tap(DOWN);
+        }
+        window.click("Go back");
+        assert_eq!(window.status().contains("Later states are lost"), later);
+        assert_eq!(undone(), None);
+        window.tap(ENTER);
+        assert_eq!(undone(), Some(id));
+        assert!(window.status().starts_with("Your system files are as they"));
+        assert_eq!(window.folder(), "/");
+    }
+    window.click("Undo changes…");
+    for _ in 0..3 {
+        window.tap(DOWN);
+    }
+    window.tap(ENTER);
+    assert!(window.status().starts_with("Use the original of every"));
+    window.tap(ESC);
+    assert_eq!(undone(), None);
+    window.click("Go back");
+    window.tap(ENTER);
+    assert_eq!(undone(), Some(0));
+
+    // The time is over while the question stands.
+    window.click("Undo changes…");
+    window.tap(DOWN);
+    window.click("Go back");
+    home.0.lock().unwrap().lock = SystemLock::Locked;
+    wait(&mut window);
+    assert_eq!(window.status(), "The system is locked again.");
+    assert_eq!((window.folder().as_str(), undone()), ("/", None));
+}
+
+#[test]
+fn changes_that_were_left_out_are_used_again() {
+    let home = everything();
+    home.0.lock().unwrap().saved.skipped = true;
+    let mut window = open(&home);
+    open_system(&mut window, &system());
+    assert!(window.status().contains("stopped early twice"));
+    // What to do for the unlock is said instead, once it is asked for.
+    window.click("Change system files…");
+    assert!(window.status().starts_with("Press Ctrl+Alt+Del"));
+    home.0.lock().unwrap().lock = SystemLock::Unlocked(599);
+    wait(&mut window);
+    assert!(window.status().starts_with("Unlocked for 10 more min."));
+    window.click("Use them again");
+    assert!(window.status().contains("used again"));
+    assert!(!home.0.lock().unwrap().saved.skipped);
+    let nodes = window.ui.semantics();
+    assert!(!nodes.iter().any(|n| button_named(n, "Use them again")));
 }
 
 #[test]

@@ -159,6 +159,9 @@ mod target {
     /// What every service needs, however its pool was opened.
     fn set_up(service: &mut Service<Device>) {
         service.set_random(seed);
+        service.set_logger(|line| {
+            let _ = debug_write(line);
+        });
         service.set_clock(|| clock_get().unwrap_or(u64::MAX));
         service.use_changes(ORIGINAL.load(Ordering::Acquire) == 0);
         service.show_assets(assets());
@@ -1053,16 +1056,29 @@ mod target {
                     Err(code) => failure(out, code),
                 })
             }
-            protocol::SYSTEM_ASKED if payload.is_empty() && out.len() >= 3 => {
+            protocol::SYSTEM_ASKED if payload.is_empty() && out.len() >= 4 => {
                 let answer = with_pool(|pool| {
                     let service = pool.service.as_ref();
-                    service.map_or([false; 3], |service| {
+                    service.map_or([false; 4], |service| {
                         let (asked, password) = service.unlock_asked();
-                        [asked, password, service.any_unlocked()]
+                        [
+                            asked,
+                            password,
+                            service.any_unlocked(),
+                            service.changes_skipped(),
+                        ]
                     })
                 })?;
-                out[..3].copy_from_slice(&answer.map(u8::from));
-                Ok((protocol::SYSTEM_ASKED, 3))
+                out[..4].copy_from_slice(&answer.map(u8::from));
+                Ok((protocol::SYSTEM_ASKED, 4))
+            }
+            protocol::SYSTEM_RAN if payload.is_empty() => {
+                with_pool(|pool| {
+                    if let Some(service) = &mut pool.service {
+                        service.desktop_ran();
+                    }
+                })?;
+                Ok((protocol::SYSTEM_RAN, 0))
             }
             protocol::SYSTEM_UNLOCK => {
                 let result = unlock_system(payload, unlock_limits(budget))?;

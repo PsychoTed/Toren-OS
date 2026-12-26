@@ -1076,6 +1076,7 @@ mod target {
             };
             out!(self, "{YELLOW}{}{NORMAL}\n", self.t(msg));
             self.out.flush();
+            self.desktop_ran();
             if let Err(e) = libtoren::power(power, action) {
                 out!(self, "{RED}{}: {e:?}{NORMAL}\n", self.t(Msg::NoPower));
                 return;
@@ -1165,28 +1166,49 @@ mod target {
             }
         }
 
+        /// The user turns the computer off, so a desktop that has not run for long did not fail:
+        /// the file service forgets this start (ADR-0064 section 5). Nothing waits long for it.
+        fn desktop_ran(&mut self) {
+            const WAIT_NS: u64 = 2_000_000_000;
+            if let (Some(Ok(child)), Ok(now)) = (self.start_tfs_client("desktop-ran"), clock_get())
+            {
+                let _ = self.wait_status(child.handle(), Some(now.saturating_add(WAIT_NS)));
+            }
+        }
+
         /// Run `command` in `tfs-client`, which takes absolute paths.
         fn file_command(&mut self, command: &str) {
-            let (Some(spawner), Some(tfs), Some((image, len))) =
-                (self.spawner, self.tfs, self.tfs_client)
-            else {
-                out!(self, "{RED}{}{NORMAL}\n", self.t(Msg::FsUnavailable));
-                return;
-            };
-            let grants = [SpawnGrant {
-                name: "tfs",
-                handle: tfs,
-                rights: rights::SEND,
-                flags: 0,
-            }];
             self.out.flush();
-            match process_spawn(spawner, image, len, KILL_ON_CLOSE, &grants, command) {
-                Ok(child) => {
+            match self.start_tfs_client(command) {
+                Some(Ok(child)) => {
                     let _ = process_label(child.handle(), "tfs-client");
                     self.wait_child(child);
                 }
-                Err(e) => out!(self, "{RED}{}: {e:?}{NORMAL}\n", self.t(Msg::FsUnavailable)),
+                Some(Err(e)) => {
+                    out!(self, "{RED}{}: {e:?}{NORMAL}\n", self.t(Msg::FsUnavailable));
+                }
+                None => out!(self, "{RED}{}{NORMAL}\n", self.t(Msg::FsUnavailable)),
             }
+        }
+
+        /// `None` without a file service.
+        fn start_tfs_client(&self, command: &str) -> Option<Result<OwnedHandle, libtoren::Error>> {
+            let (image, len) = self.tfs_client?;
+            let grants = [SpawnGrant {
+                name: "tfs",
+                handle: self.tfs?,
+                rights: rights::SEND,
+                flags: 0,
+            }];
+            let spawner = self.spawner?;
+            Some(process_spawn(
+                spawner,
+                image,
+                len,
+                KILL_ON_CLOSE,
+                &grants,
+                command,
+            ))
         }
 
         /// `foreign`: start `fsread` with the arguments (none: `list`), the disk's read-only

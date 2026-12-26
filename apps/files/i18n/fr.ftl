@@ -124,6 +124,20 @@ original-back = « { $name } » est de nouveau l’original.
 kind-own = Le vôtre
 kind-own-aside = Le vôtre, inutilisé
 error-too-large = Le fichier est trop grand pour cela.
+undo-changes = Annuler des changements…
+go-back = Revenir
+states = Revenir, dans les changements des fichiers du système, à :
+state-at = Comme le { $time }
+state-original = Le système tel que livré avec Toren
+states-help = Vos propres fichiers ne sont pas touchés.
+undo-all-question = Reprendre l’original de chaque fichier du système ?
+undo-question = Revenir à l’état du { $time } ?
+undo-later-question = Revenir à l’état du { $time } ? Les états suivants seront perdus.
+undone = Vos fichiers du système sont comme le { $time }.
+undone-all = Chaque fichier du système est de nouveau l’original.
+use-again = Les réutiliser
+used-again = Vos propres fichiers du système serviront de nouveau au prochain démarrage.
+system-skipped = Vos fichiers du système ne servent pas : le bureau s’est arrêté tôt deux fois avec eux.
 
 # The apps' private data, after the same unlock (ADR-0045 section 10).
 place-apps = Données d’apps

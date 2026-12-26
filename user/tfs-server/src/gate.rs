@@ -161,7 +161,7 @@ impl<D: BlockDevice> Service<D> {
         }
         if self.sealed {
             self.settle();
-            self.save_changes()?;
+            self.save_new_changes()?;
         }
         self.gate.asked = None;
         self.gate.open = Some((
