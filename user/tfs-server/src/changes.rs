@@ -868,7 +868,7 @@ mod tests {
         s.set_clock(|| 1);
         s.gate.ask(badge, 1);
         let attempt = s.unlock_begin().unwrap();
-        s.unlock_end(&attempt, attempt.try_password(b"", LIMITS))
+        s.unlock_end(&attempt, attempt.try_typed(b"", LIMITS))
             .unwrap();
     }
 

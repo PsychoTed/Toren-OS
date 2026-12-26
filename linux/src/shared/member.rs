@@ -1333,6 +1333,10 @@ impl<C: Channel> Processes for Member<C> {
         self.ask(&Call::NewSession)
     }
 
+    fn end_with_parent(&mut self, signal: u32) {
+        self.tell(&Call::EndWithParent { signal });
+    }
+
     fn parent(&mut self) -> u32 {
         self.ask(&Call::Parent)
     }

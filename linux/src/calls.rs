@@ -6,7 +6,7 @@
 use crate::file_calls::fill;
 use crate::layout::{self, bytes, words};
 use crate::memory::{Access, CHUNK, Place, SharedFile, Unloaded};
-use crate::{Clock, Errno, Files, Host, HostError, Process, Protection};
+use crate::{Clock, Errno, Files, Host, HostError, Process, Processes, Protection};
 use linux_raw_sys::{general as raw, prctl};
 
 pub(crate) type Reply = Result<u64, Errno>;
@@ -103,6 +103,13 @@ impl Process {
                 if self.thread.number == self.config.pid {
                     self.introduce(host);
                 }
+            }
+            prctl::PR_SET_PDEATHSIG => {
+                let signal = u32::try_from(arg).map_err(|_| Errno::EINVAL)?;
+                if signal > raw::_NSIG {
+                    return Err(Errno::EINVAL);
+                }
+                host.processes().end_with_parent(signal);
             }
             prctl::PR_GET_NAME => self.memory.write(host, arg, &self.thread.name)?,
             _ => return Err(Errno::EINVAL),

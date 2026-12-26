@@ -1104,18 +1104,18 @@ mod target {
             }
             protocol::SYSTEM_ASKED if payload.is_empty() && out.len() >= 4 => {
                 let answer = with_pool(|pool| {
-                    let service = pool.service.as_ref();
-                    service.map_or([false; 4], |service| {
-                        let (asked, password) = service.unlock_asked();
+                    let service = pool.service.as_mut();
+                    service.map_or([0; 4], |service| {
+                        let (asked, needs) = service.unlock_asked();
                         [
-                            asked,
-                            password,
-                            service.any_unlocked(),
-                            service.changes_skipped(),
+                            asked.into(),
+                            needs,
+                            service.any_unlocked().into(),
+                            service.changes_skipped().into(),
                         ]
                     })
                 })?;
-                out[..4].copy_from_slice(&answer.map(u8::from));
+                out[..4].copy_from_slice(&answer);
                 Ok((protocol::SYSTEM_ASKED, 4))
             }
             protocol::SYSTEM_RAN if payload.is_empty() => {
@@ -1137,12 +1137,12 @@ mod target {
         }
     }
 
-    /// `SYSTEM_UNLOCK`. The pool is free for others while the password is checked.
+    /// `SYSTEM_UNLOCK`. The pool is free for others while what was typed is checked.
     fn unlock_system(
-        password: &[u8],
+        typed: &[u8],
         limits: tfs::keys::UnlockLimits,
     ) -> Result<Result<(), u32>, Error> {
-        if password.len() > protocol::MAX_PASSWORD {
+        if typed.len() > protocol::MAX_PASSWORD {
             return Ok(Err(ERR_MALFORMED));
         }
         let begun = with_pool(|pool| match &mut pool.service {
@@ -1153,7 +1153,7 @@ mod target {
             Ok(attempt) => attempt,
             Err(code) => return Ok(Err(code)),
         };
-        let result = attempt.try_password(password, limits);
+        let result = attempt.try_typed(typed, limits);
         let done = with_pool(|pool| match &mut pool.service {
             Some(service) => service.unlock_end(&attempt, result),
             None => Err(protocol::ERR_INTERNAL),

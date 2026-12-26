@@ -50,11 +50,13 @@ trusted-back = Till skrivbordet (Esc)
 # Files asks for an unlock (ADR-0064): two lines, the button, and what may go wrong.
 trusted-unlock-ask = Filer vill öppna systemet och appdata
 trusted-unlock-password = Lösenordet tillåter det i 10 minuter.
+trusted-unlock-words = Dina 24 återställningsord tillåter det i 10 minuter.
 trusted-unlock-confirm = Det tillåts i 10 minuter.
 trusted-unlock-yes = Tillåt (Enter)
-trusted-unlock-checking = Kontrollerar lösenordet...
+trusted-unlock-checking = Kontrollerar...
 trusted-unlock-caps = Caps Lock är på
 trusted-unlock-wrong = Fel lösenord
+trusted-unlock-wrong-words = Det är inte de 24 orden. Kontrollera stavningen.
 trusted-unlock-wait = För många fel lösenord. Vänta innan du försöker igen.
 trusted-unlock-gone = Filer frågar inte längre. Börja om från Filer.
 trusted-unlock-failed = Det gick inte. Inget är upplåst.

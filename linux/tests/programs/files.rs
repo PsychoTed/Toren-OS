@@ -494,6 +494,31 @@ fn newer_calls() {
     show!("nothing left", CLOSE_RANGE, 3, u32::MAX as usize);
 }
 
+/// The names of open files, as programs ask for them that only have the descriptor.
+fn names_of_descriptors() {
+    let folder = std::env::current_dir().unwrap();
+    let name = |what: &str, fd: usize| {
+        let link = std::fs::read_link(format!("/proc/self/fd/{fd}")).unwrap();
+        let link = link.strip_prefix(&folder).unwrap_or(&link);
+        println!("name of {what}: {}", link.display());
+    };
+    std::fs::create_dir("named").unwrap();
+    std::fs::write("named/one", "1").unwrap();
+    std::os::unix::fs::symlink("one", "named/link").unwrap();
+    let file = open(c"named/../named/link", RDONLY);
+    name("a file", file);
+    let path = std::ffi::CString::new(format!("/proc/self/fd/{file}")).unwrap();
+    name("the same", open(&path, RDONLY));
+    name("a folder", open(c"named", RDONLY));
+    name("a device", open(c"/dev/null", RDONLY));
+    std::fs::write("named/two", "2").unwrap();
+    std::fs::rename("named/two", "named/one").unwrap();
+    name("a replaced file", file);
+    let gone = open(c"named/one", RDONLY);
+    std::fs::remove_dir_all("named").unwrap();
+    name("a removed file", gone);
+}
+
 fn main() {
     opening();
     reading_and_writing();
@@ -502,4 +527,5 @@ fn main() {
     permissions_and_times();
     devices();
     newer_calls();
+    names_of_descriptors();
 }

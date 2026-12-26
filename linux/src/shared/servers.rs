@@ -160,6 +160,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                         flags: 0,
                         shared: self.files.open_files().open(0, None),
                         listing: None,
+                        path: Vec::new(),
                     }
                 }
                 SentFile::Writer(Passed(open)) => {

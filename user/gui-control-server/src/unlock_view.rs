@@ -14,9 +14,21 @@ pub const MAX_PASSWORD: usize = 1024;
 
 /// `trusted-unlock-*` messages for a password that did not open the system.
 pub const WRONG: &str = "trusted-unlock-wrong";
+/// Said instead of `WRONG` where the recovery words are typed.
+pub const WRONG_WORDS: &str = "trusted-unlock-wrong-words";
 pub const WAIT: &str = "trusted-unlock-wait";
 pub const GONE: &str = "trusted-unlock-gone";
 pub const FAILED: &str = "trusted-unlock-failed";
+
+/// What the file service takes for an unlock.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Needs {
+    /// Only a yes: the disk is not encrypted.
+    Yes,
+    Password,
+    /// The 24 recovery words, on a disk without a password. They show as they are typed, as at startup.
+    Words,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Phase {
@@ -24,8 +36,8 @@ pub enum Phase {
     Quiet,
     /// The file service has not said yet.
     Looking,
-    /// Files asks; `true` when it takes the password and not only a yes.
-    Asks(bool),
+    /// Files asks.
+    Asks(Needs),
     Checking,
 }
 
@@ -35,6 +47,8 @@ pub struct Prompt {
     note: Option<&'static str>,
     /// Letters are a password until the view opens again, also when the question is gone.
     typing: bool,
+    /// What the last question needed.
+    needs: Needs,
     /// The shortcut pressed while `Looking`.
     held: Option<TrustedAction>,
     /// Sees every key, also outside the view: Caps Lock may have been pressed there.
@@ -49,6 +63,7 @@ impl Prompt {
             phase: Phase::Quiet,
             note: None,
             typing: false,
+            needs: Needs::Yes,
             held: None,
             keyboard: Keyboard::new(Layout::Us),
             text: [0; MAX_PASSWORD],
@@ -85,6 +100,17 @@ impl Prompt {
             .count()
     }
 
+    /// The end of what is typed, at most `most` characters.
+    pub fn tail(&self, most: usize) -> &str {
+        let text = core::str::from_utf8(self.password()).unwrap_or("");
+        let skip = self.characters().saturating_sub(most);
+        let from = text
+            .char_indices()
+            .nth(skip)
+            .map_or(text.len(), |(at, _)| at);
+        &text[from..]
+    }
+
     /// The view opened. `checking`: a password from the last time is still being tried.
     pub fn open(&mut self, checking: bool, layout: Layout) {
         self.close();
@@ -112,7 +138,10 @@ impl Prompt {
         let caps = self.caps_lock();
         let key = self.keyboard.key(event.scancode, event.pressed);
         let caps_changed = caps != self.caps_lock();
-        let takes = matches!(self.phase, Phase::Looking | Phase::Asks(true));
+        let takes = matches!(
+            self.phase,
+            Phase::Looking | Phase::Asks(Needs::Password | Needs::Words)
+        );
         let Some(key) = key.filter(|key| in_view && takes && key.pressed) else {
             return in_view && caps_changed;
         };
@@ -131,7 +160,9 @@ impl Prompt {
         let mut utf8 = [0; 4];
         let bytes = character.encode_utf8(&mut utf8).as_bytes();
         let end = self.len + bytes.len();
-        let fits = !character.is_control() && end <= MAX_PASSWORD;
+        let words = self.phase == Phase::Asks(Needs::Words);
+        let taken = !words || character.is_ascii_alphabetic() || character == ' ';
+        let fits = taken && !character.is_control() && end <= MAX_PASSWORD;
         if fits {
             self.text[self.len..end].copy_from_slice(bytes);
             self.len = end;
@@ -161,9 +192,9 @@ impl Prompt {
         Some(action)
     }
 
-    /// The file service said whether an unlock is asked for, and if so whether it needs a
-    /// password. Returns the shortcut that waited for this.
-    pub fn looked(&mut self, asks: Option<bool>) -> Option<TrustedAction> {
+    /// The file service said whether an unlock is asked for, and if so what it
+    /// needs. Returns the shortcut that waited for this.
+    pub fn looked(&mut self, asks: Option<Needs>) -> Option<TrustedAction> {
         if self.phase != Phase::Looking {
             return None;
         }
@@ -177,10 +208,11 @@ impl Prompt {
                 self.wipe();
                 self.phase = Phase::Quiet;
             }
-            Some(password) => {
-                self.typing |= password;
-                self.phase = Phase::Asks(password);
-                if !password {
+            Some(needs) => {
+                self.typing |= needs != Needs::Yes;
+                self.needs = needs;
+                self.phase = Phase::Asks(needs);
+                if needs == Needs::Yes {
                     self.wipe();
                 }
             }
@@ -192,13 +224,16 @@ impl Prompt {
     /// the caller hands on before [`Self::submitted`].
     pub fn may_submit(&self) -> bool {
         match self.phase {
-            Phase::Asks(password) => !password || self.len != 0,
+            Phase::Asks(needs) => needs == Needs::Yes || self.len != 0,
             _ => false,
         }
     }
 
     pub fn submitted(&mut self) {
-        self.wipe();
+        // One mistyped word of 24 is put right, and not all of them typed again. The view wipes them when it closes.
+        if self.phase != Phase::Asks(Needs::Words) {
+            self.wipe();
+        }
         self.note = None;
         self.phase = Phase::Checking;
     }
@@ -206,11 +241,14 @@ impl Prompt {
     /// The password did not open the system.
     pub fn refused(&mut self, why: &'static str) {
         if self.phase == Phase::Checking {
-            self.note = Some(why);
+            self.note = Some(match why {
+                WRONG if self.needs == Needs::Words => WRONG_WORDS,
+                _ => why,
+            });
             self.phase = if why == GONE {
                 Phase::Quiet
             } else {
-                Phase::Asks(self.typing)
+                Phase::Asks(self.needs)
             };
         }
     }
@@ -255,7 +293,7 @@ mod tests {
     #[test]
     fn a_password_is_typed_in_the_users_layout_and_erased_by_the_character() {
         let mut prompt = opened(Layout::Swedish);
-        assert_eq!(prompt.looked(Some(true)), None);
+        assert_eq!(prompt.looked(Some(Needs::Password)), None);
         assert!(!prompt.may_submit());
         tap(&mut prompt, &[0x1e, 0x27, 0x1a]); // a ö å
         assert_eq!(prompt.password(), "aöå".as_bytes());
@@ -272,7 +310,7 @@ mod tests {
         prompt.refused(WRONG);
         assert_eq!(
             (prompt.phase(), prompt.note()),
-            (Phase::Asks(true), Some(WRONG))
+            (Phase::Asks(Needs::Password), Some(WRONG))
         );
         tap(&mut prompt, &[0x1e]);
         assert_eq!(prompt.note(), None);
@@ -289,7 +327,7 @@ mod tests {
             assert!(!prompt.key(caps, false));
         }
         prompt.open(false, Layout::Us);
-        prompt.looked(Some(true));
+        prompt.looked(Some(Needs::Password));
         assert!(prompt.caps_lock());
         tap(&mut prompt, &[0x1e]);
         assert_eq!(prompt.password(), b"A");
@@ -306,7 +344,7 @@ mod tests {
         let mut prompt = opened(Layout::Us);
         tap(&mut prompt, &[0x19]);
         assert_eq!(prompt.shortcut(OFF), None);
-        assert_eq!(prompt.looked(Some(true)), None);
+        assert_eq!(prompt.looked(Some(Needs::Password)), None);
         assert_eq!(prompt.password(), b"p");
 
         // Half a password when nobody asks any more must not turn the computer off.
@@ -319,7 +357,7 @@ mod tests {
     #[test]
     fn letters_stay_no_shortcuts_when_the_question_is_gone() {
         let mut prompt = opened(Layout::Us);
-        prompt.looked(Some(true));
+        prompt.looked(Some(Needs::Password));
         tap(&mut prompt, &[0x1e]);
         prompt.submitted();
         prompt.refused(GONE);
@@ -337,19 +375,39 @@ mod tests {
     fn a_disk_without_a_password_takes_a_yes() {
         let mut prompt = opened(Layout::Us);
         tap(&mut prompt, &[0x1e]);
-        prompt.looked(Some(false));
+        prompt.looked(Some(Needs::Yes));
         assert_eq!((prompt.password(), prompt.typing()), (&b""[..], false));
         assert!(prompt.may_submit());
         prompt.submitted();
         prompt.refused(FAILED);
-        assert_eq!(prompt.phase(), Phase::Asks(false));
+        assert_eq!(prompt.phase(), Phase::Asks(Needs::Yes));
+    }
+
+    #[test]
+    fn recovery_words_are_letters_and_spaces_and_their_end_shows() {
+        let mut prompt = opened(Layout::Us);
+        prompt.looked(Some(Needs::Words));
+        assert!(prompt.typing() && !prompt.may_submit());
+        tap(&mut prompt, &[0x1e, 0x02, 0x39, 0x30]); // a 1 space b
+        assert_eq!(prompt.password(), b"a b");
+        assert_eq!((prompt.tail(48), prompt.tail(2)), ("a b", " b"));
+        prompt.submitted();
+        tap(&mut prompt, &[0x1e]);
+        prompt.refused(WRONG);
+        assert_eq!(prompt.password(), b"a b");
+        assert_eq!(
+            (prompt.phase(), prompt.note()),
+            (Phase::Asks(Needs::Words), Some(WRONG_WORDS))
+        );
+        prompt.close();
+        assert!(prompt.text.iter().all(|&byte| byte == 0));
     }
 
     #[test]
     fn answers_after_the_view_closed_change_nothing() {
         let mut prompt = opened(Layout::Us);
         prompt.close();
-        assert_eq!(prompt.looked(Some(true)), None);
+        assert_eq!(prompt.looked(Some(Needs::Password)), None);
         prompt.refused(WRONG);
         assert_eq!((prompt.phase(), prompt.note()), (Phase::Quiet, None));
     }
@@ -359,10 +417,12 @@ mod tests {
         for id in [
             "trusted-unlock-ask",
             "trusted-unlock-password",
+            "trusted-unlock-words",
             "trusted-unlock-confirm",
             "trusted-unlock-checking",
             "trusted-unlock-caps",
             WRONG,
+            WRONG_WORDS,
             WAIT,
             GONE,
             FAILED,

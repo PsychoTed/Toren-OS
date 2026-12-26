@@ -1850,7 +1850,9 @@ fn test_slab() -> bool {
 fn test_reclaim() -> bool {
     use crate::limine::{self, MEMMAP_ACPI_RECLAIMABLE, MEMMAP_BOOTLOADER_RECLAIMABLE, MEMMAP_USABLE};
     let map = limine::memmap();
-    let pages = |kind| map.iter().filter(|e| e.kind == kind).map(|e| e.length / crate::mm::PAGE_SIZE).sum::<u64>();
+    // The allocator never has page 0 (DOS-292).
+    let of = |e: &limine::MemmapEntry| (e.length / crate::mm::PAGE_SIZE).saturating_sub(u64::from(e.base == 0));
+    let pages = |kind| map.iter().filter(|e| e.kind == kind).map(of).sum::<u64>();
     let (total, _) = crate::mm::frame::stats();
     // Hann inte alla kärnor lämna bootladdarens minne, eller parkerades någon
     // (DOS-015), ska inget av det ha lämnats till allokatorn.
@@ -1873,8 +1875,8 @@ fn test_reclaim() -> bool {
     // nedan i stället): när `freed` är sant finns inga sådana sidor kvar, och
     // anropet lägger inte till något.
     let again = if freed { unsafe { frame::reclaim_bootloader() } } else { 0 };
-    let marks_ok = map.iter().filter(|e| e.kind == MEMMAP_BOOTLOADER_RECLAIMABLE && e.length >= crate::mm::PAGE_SIZE).all(|e| {
-        let first = crate::mm::align_up(e.base, crate::mm::PAGE_SIZE);
+    let marks_ok = map.iter().filter(|e| e.kind == MEMMAP_BOOTLOADER_RECLAIMABLE && of(e) > 0).all(|e| {
+        let first = crate::mm::align_up(e.base, crate::mm::PAGE_SIZE).max(crate::mm::PAGE_SIZE);
         let st = frame::page_state(first);
         if freed { st != PageState::Reclaimable && st != PageState::Unmanaged } else { st == PageState::Reclaimable }
     });
