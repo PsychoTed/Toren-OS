@@ -8,11 +8,12 @@
 use super::{Code, Service};
 use crate::protocol::{
     ERR_INTERNAL, ERR_MALFORMED, ERR_NOT_FOUND, ERR_SYSTEM_LOCKED, ERR_TRY_LATER, ERR_UNLOCK_COST,
-    ERR_WRONG_SECRET, SYSTEM_ASK_SECONDS, SYSTEM_LOCKED, SYSTEM_UNLOCK_SECONDS, SYSTEM_UNLOCKED,
-    SYSTEM_WAITS,
+    ERR_WRONG_SECRET, NEEDS_NOTHING, NEEDS_PASSWORD, NEEDS_WORDS, SYSTEM_ASK_SECONDS,
+    SYSTEM_LOCKED, SYSTEM_UNLOCK_SECONDS, SYSTEM_UNLOCKED, SYSTEM_WAITS,
 };
 use tfs::dev::BlockDevice;
-use tfs::keys::{KeysError, Secret, SecretCheck, UnlockLimits};
+use tfs::keys::{KeysError, Secret, SecretCheck, SlotKind, UnlockLimits};
+use zeroize::Zeroizing;
 
 const SECOND: u64 = 1_000_000_000;
 /// Wrong passwords before there is a wait.
@@ -99,40 +100,64 @@ impl Gate {
 /// An unlock that has begun ([`Service::unlock_begin`]).
 pub struct Attempt {
     badge: u64,
+    /// `NEEDS_*`.
+    needs: u8,
     /// `None` in a pool that is not encrypted: there is no password.
     check: Option<SecretCheck>,
 }
 
 impl Attempt {
-    /// Whether `password` opens the pool. The recovery key does not do: it is for the day when the
-    /// password is lost.
-    pub fn try_password(&self, password: &[u8], limits: UnlockLimits) -> Result<(), Code> {
-        match &self.check {
-            None if password.is_empty() => Ok(()),
-            None => Err(ERR_MALFORMED),
-            Some(check) => check
-                .check(Secret::Password(password), limits)
-                .map_err(|e| match e {
-                    KeysError::WrongSecret => ERR_WRONG_SECRET,
-                    KeysError::UnlockCostExceeded | KeysError::Kdf => ERR_UNLOCK_COST,
-                    _ => ERR_INTERNAL,
-                }),
-        }
+    /// Whether what the user typed opens the pool. The recovery words do only in a pool without a password: otherwise
+    /// they are for the day when it is lost.
+    pub fn try_typed(&self, typed: &[u8], limits: UnlockLimits) -> Result<(), Code> {
+        let Some(check) = &self.check else {
+            return match typed {
+                [] => Ok(()),
+                _ => Err(ERR_MALFORMED),
+            };
+        };
+        let key;
+        let secret = if self.needs == NEEDS_WORDS {
+            let words = core::str::from_utf8(typed).map_err(|_| ERR_WRONG_SECRET)?;
+            key = tfs::words::parse_recovery_words(words)
+                .map(Zeroizing::new)
+                .map_err(|_| ERR_WRONG_SECRET)?;
+            Secret::Recovery(&key)
+        } else {
+            Secret::Password(typed)
+        };
+        check.check(secret, limits).map_err(|e| match e {
+            KeysError::WrongSecret => ERR_WRONG_SECRET,
+            KeysError::UnlockCostExceeded | KeysError::Kdf => ERR_UNLOCK_COST,
+            _ => ERR_INTERNAL,
+        })
     }
 }
 
 impl<D: BlockDevice> Service<D> {
-    /// Whether an unlock is asked for, and whether it needs a password.
-    pub fn unlock_asked(&self) -> (bool, bool) {
+    /// What an unlock needs (`NEEDS_*`).
+    fn needs(&mut self) -> u8 {
+        if !self.sealed {
+            return NEEDS_NOTHING;
+        }
+        let keys = self.fs.as_mut().and_then(|fs| fs.tree().keystore());
+        match keys.is_some_and(|keys| keys.slots().any(|(_, kind, _)| kind == SlotKind::Password)) {
+            true => NEEDS_PASSWORD,
+            false => NEEDS_WORDS,
+        }
+    }
+
+    /// Whether an unlock is asked for, and what it needs (`NEEDS_*`).
+    pub fn unlock_asked(&mut self) -> (bool, u8) {
         let asked = self.gate.asked((self.clock)());
         // A grant that is gone, because Files is, asks for nothing.
         (
             asked.is_some_and(|badge| self.grants.has(badge)),
-            self.sealed,
+            self.needs(),
         )
     }
 
-    /// The password is then checked without the service ([`Attempt::try_password`]): it takes seconds, and files are
+    /// What was typed is then checked without the service ([`Attempt::try_typed`]): it takes seconds, and files are
     /// to be had meanwhile.
     pub fn unlock_begin(&mut self) -> Result<Attempt, Code> {
         let now = (self.clock)();
@@ -140,17 +165,30 @@ impl<D: BlockDevice> Service<D> {
         if !self.grants.has(badge) {
             return Err(ERR_NOT_FOUND);
         }
-        if !self.sealed {
-            return Ok(Attempt { badge, check: None });
+        let needs = self.needs();
+        if needs == NEEDS_NOTHING {
+            let check = None;
+            return Ok(Attempt {
+                badge,
+                needs,
+                check,
+            });
         }
         let fs = self.fs.as_mut().ok_or(ERR_INTERNAL)?;
         let keys = fs.tree().keystore().ok_or(ERR_INTERNAL)?;
         let check = Some(keys.secret_check());
-        self.gate.try_password(now)?;
-        Ok(Attempt { badge, check })
+        // Nobody guesses a key of 256 bits, but a user can mistype one of 24 words more than five times.
+        if needs == NEEDS_PASSWORD {
+            self.gate.try_password(now)?;
+        }
+        Ok(Attempt {
+            badge,
+            needs,
+            check,
+        })
     }
 
-    /// `result` is what the password gave. Without a snapshot nothing is unlocked.
+    /// `result` is what [`Attempt::try_typed`] gave. Without a snapshot nothing is unlocked.
     pub fn unlock_end(&mut self, attempt: &Attempt, result: Result<(), Code>) -> Result<(), Code> {
         result?;
         self.gate.right_password();
@@ -259,7 +297,7 @@ mod tests {
 
     fn unlock(s: &mut Service, password: &[u8]) -> Result<(), Code> {
         let attempt = s.unlock_begin()?;
-        let result = attempt.try_password(password, unlock_limits(Argon2Params::MIN.m_kib));
+        let result = attempt.try_typed(password, unlock_limits(Argon2Params::MIN.m_kib));
         s.unlock_end(&attempt, result)
     }
 
@@ -275,18 +313,18 @@ mod tests {
     #[test]
     fn the_password_unlocks_for_ten_minutes_after_a_snapshot() {
         let (mut s, badge) = sealed();
-        assert_eq!(s.unlock_asked(), (false, true));
+        assert_eq!(s.unlock_asked(), (false, NEEDS_PASSWORD));
         assert_eq!(unlock(&mut s, b"right"), Err(ERR_NOT_FOUND));
         assert_eq!(state(&mut s, badge), (SYSTEM_LOCKED, 0));
         call(&mut s, badge, SYSTEM_ASK, &[1]).unwrap();
-        assert_eq!(s.unlock_asked(), (true, true));
+        assert_eq!(s.unlock_asked(), (true, NEEDS_PASSWORD));
         assert_eq!(state(&mut s, badge), (SYSTEM_WAITS, 120));
         assert_eq!(unlock(&mut s, b"wrong"), Err(ERR_WRONG_SECRET));
         assert!(!open(&mut s, badge));
         assert_eq!(call(&mut s, 0, CHANGES_LIST, b""), Ok(Vec::new()));
 
         assert_eq!(unlock(&mut s, b"right"), Ok(()));
-        assert_eq!(s.unlock_asked(), (false, true));
+        assert_eq!(s.unlock_asked(), (false, NEEDS_PASSWORD));
         assert_eq!(call(&mut s, 0, CHANGES_LIST, b"").unwrap().len(), 16);
         assert!(open(&mut s, badge));
         // Not for another grant, also of the same app.
@@ -308,7 +346,7 @@ mod tests {
         let (mut s, badge) = sealed();
         call(&mut s, badge, SYSTEM_ASK, &[1]).unwrap();
         wait(120);
-        assert_eq!(s.unlock_asked(), (false, true));
+        assert_eq!(s.unlock_asked(), (false, NEEDS_PASSWORD));
         assert_eq!(unlock(&mut s, b"right"), Err(ERR_NOT_FOUND));
 
         // While the password is being checked, too.
@@ -325,7 +363,7 @@ mod tests {
         assert!(!open(&mut s, other) && !open(&mut s, badge));
 
         call(&mut s, 0, REVOKE_APP, &8u64.to_le_bytes()).unwrap();
-        assert_eq!(s.unlock_asked(), (false, true));
+        assert_eq!(s.unlock_asked(), (false, NEEDS_PASSWORD));
         assert!(s.unlock_begin().is_err());
     }
 
@@ -365,7 +403,7 @@ mod tests {
     fn without_encryption_there_is_no_password_and_without_a_clock_no_unlock() {
         let (mut s, badge) = with_grant(Service::new(2048, [7; 32], 1).unwrap());
         call(&mut s, badge, SYSTEM_ASK, &[1]).unwrap();
-        assert_eq!(s.unlock_asked(), (true, false));
+        assert_eq!(s.unlock_asked(), (true, NEEDS_NOTHING));
         assert_eq!(unlock(&mut s, b"x"), Err(ERR_MALFORMED));
         assert_eq!(unlock(&mut s, b""), Ok(()));
         assert!(open(&mut s, badge));
@@ -375,5 +413,39 @@ mod tests {
         assert!(!open(&mut s, badge));
         call(&mut s, badge, SYSTEM_ASK, &[1]).unwrap();
         assert_eq!(unlock(&mut s, b""), Err(ERR_NOT_FOUND));
+    }
+
+    #[test]
+    fn a_disk_without_a_password_takes_its_recovery_words() {
+        let keys = NewKeys {
+            recovery: &[5; 32],
+            password: None,
+        };
+        let d = MemDevice::new(2048);
+        let s = Service::create_sealed(d, [9; 32], keys, Box::new(Count(1)), 1).unwrap();
+        let (mut s, badge) = with_grant(s);
+        call(&mut s, badge, SYSTEM_ASK, &[1]).unwrap();
+        assert_eq!(s.unlock_asked(), (true, NEEDS_WORDS));
+        let typed = |key| tfs::words::recovery_words(key).join(" ");
+        // Mistakes cost no wait.
+        for _ in 0..10 {
+            for wrong in ["", "right", "abandon abandon", &typed(&[6; 32])] {
+                assert_eq!(unlock(&mut s, wrong.as_bytes()), Err(ERR_WRONG_SECRET));
+            }
+        }
+        assert_eq!(unlock(&mut s, b"\xff"), Err(ERR_WRONG_SECRET));
+        assert!(!open(&mut s, badge));
+        assert_eq!(unlock(&mut s, typed(&[5; 32]).as_bytes()), Ok(()));
+        assert!(open(&mut s, badge));
+        assert_eq!(call(&mut s, 0, CHANGES_LIST, b"").unwrap().len(), 16);
+    }
+
+    #[test]
+    fn with_a_password_the_recovery_words_do_not_unlock() {
+        let (mut s, badge) = sealed();
+        call(&mut s, badge, SYSTEM_ASK, &[1]).unwrap();
+        let words = tfs::words::recovery_words(&[5; 32]).join(" ");
+        assert_eq!(unlock(&mut s, words.as_bytes()), Err(ERR_WRONG_SECRET));
+        assert!(!open(&mut s, badge));
     }
 }

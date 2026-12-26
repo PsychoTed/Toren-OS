@@ -78,6 +78,11 @@ place of the shield, drawn by the desktop itself. An ordinary window cannot cove
 
 Every unlock, and every changed file by name, is written to the system log.
 
+**With the recovery key alone.** On an encrypted disk that has no password, the view asks for the 24 recovery words instead
+(John, 2026-12-26). They open the whole disk already. They show as they are typed, four letters of each are
+enough, and a mistake costs no wait: nobody guesses a key of 256 bits. On a disk with a password the words do not
+unlock the system; they are for the day when the password is lost.
+
 **Without a password.** Toren run from a stick has no encrypted disk and so no password. There the changes lie in memory and
 are gone at restart. The same view asks for a yes instead of a password, and there is no snapshot.
 
@@ -136,5 +141,5 @@ Nothing can be changed before step 4, and step 4 does not come before 2 and 3.
 
 1. **Programs too?** Decided after the first kind has been used. A changed app would have the rights of the original, for example
    Files' right to the whole home folder.
-2. **A disk without a password?** One that is opened with the recovery key alone cannot be unlocked for changes yet.
+2. **A disk without a password?** Decided: its 24 recovery words (section 3).
 3. **The terminal too?** Files alone at first. The desktop's terminal runs whatever is typed or pasted into it.

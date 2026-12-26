@@ -536,6 +536,8 @@ pub fn init() {
 
     for entry in managed() {
         eligible_ranges(&entry, entries(), |mut p, end| {
+            // Never page 0, which UEFI firmware can have here: to drivers a DMA address of 0 means "none" (DOS-292).
+            p = p.max(1);
             while p < end {
                 // Same-kind overlaps are harmless. Never insert an existing
                 // frame twice or insert the allocator's own storage.
@@ -1063,7 +1065,9 @@ pub fn test_dma32_zone_choice() -> bool {
     buddy.heads[HIGH][MAX_ORDER] = NONE;
     let falls_back = buddy.find_general_block(0) == Some((low, 0));
     let rejects_small = buddy.find_general_block(1).is_none();
-    prefers_high && falls_back && rejects_small
+    // Page 0 is not in the live allocator: to drivers its address means "no memory".
+    let without_zero = BUDDY.lock().meta(0) == UNMANAGED;
+    prefers_high && falls_back && rejects_small && without_zero
 }
 
 /// A promise holds against every other allocation, up to the last free page. Uses an allocator of its own, over
