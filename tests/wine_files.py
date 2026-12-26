@@ -76,6 +76,8 @@ def new_drive(to):
     environment = dict(os.environ, WINEPREFIX=str(to), WINESERVER=str(PROGRAMS / "wineserver64"), WINEDEBUG="-all",
                        WINEDLLOVERRIDES="mscoree,mshtml=")
     environment.pop("DISPLAY", None)
+    # Ubuntu's Wine 9.0 crashes when this is set.
+    environment.pop("TMPDIR", None)
     subprocess.run([PROGRAMS / "wine64", "wineboot", "--init"], env=environment, check=True, timeout=120)
     subprocess.run([PROGRAMS / "wineserver64", "-w"], env=environment, check=True, timeout=60)
 
