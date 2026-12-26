@@ -10,6 +10,7 @@ refresh = Actualiser
 menu = Menu
 
 new-folder = Nouveau dossier
+start-file = Lancer enfermé…
 rename = Renommer
 cut = Couper
 copy = Copier

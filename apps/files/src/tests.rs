@@ -1377,7 +1377,10 @@ fn a_secondary_click_opens_the_commands() {
     let file = window.names().iter().position(|n| n == "b.txt");
     window.secondary(file);
     assert_eq!(window.selected().as_deref(), Some("b.txt"));
-    assert_eq!(window.items(), ["Rename", "Cut", "Copy", "Delete"]);
+    assert_eq!(
+        window.items(),
+        ["Start locked in…", "Rename", "Cut", "Copy", "Delete"]
+    );
     window.choose("Cut");
     window.secondary(None);
     assert_eq!(window.items(), ["New folder", "Paste"]);
@@ -1389,16 +1392,41 @@ fn a_secondary_click_opens_the_commands() {
     window.tap(MENU);
     window.tap(DOWN);
     window.tap(DOWN);
+    window.tap(DOWN);
     window.tap(ENTER);
     assert_eq!(window.status(), "“b.txt” is copied when you paste it.");
     // One button reaches all of them.
     window.click("Menu");
     assert_eq!(
         window.items(),
-        ["Rename", "Cut", "Copy", "Delete", "New folder", "Paste"]
+        [
+            "Start locked in…",
+            "Rename",
+            "Cut",
+            "Copy",
+            "Delete",
+            "New folder",
+            "Paste"
+        ]
     );
     window.tap(ESC);
     assert!(window.items().is_empty());
+}
+
+#[test]
+fn a_program_is_started_by_its_command_alone() {
+    let mut window = open(&everything());
+    window.select("b.txt");
+    window.command("Start locked in…");
+    let wanted = window.ui.take_pick().unwrap();
+    assert!(wanted.start && !wanted.in_app && !wanted.write);
+    assert_eq!(wanted.name, "b.txt");
+    window.ui.set_opened_in_app(Err(PickError::Busy));
+    assert_eq!(window.status(), "“b.txt” could not be opened.");
+    // A folder is no program.
+    window.select("Documents");
+    window.click("Menu");
+    assert_eq!(window.items()[0], "(Start locked in…)");
 }
 
 #[test]

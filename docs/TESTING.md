@@ -1079,6 +1079,10 @@ library of the computer that runs the tests (packages `libgtk-4-1`, `foot` and `
 drop-down list, a button, and the button of its own that closes the window. After that the Linux terminal `foot` starts `colours.rs` from the same folder in its
 window, which reads a line that was corrected with Backspace, hears of Ctrl+C, and ends.
 
+`apps/check-files.py` starts program files from Files, which lie on a FAT disk made for the test: `linux/tests/programs/alone.rs`, both static and
+with libraries from a small runtime, prints what it can reach and must find no network and none of the user's files. `window.rs` must show its
+window. A text file must be refused, and so must a program without its libraries. The title of the window is not checked. Cancel and Enter in the question must start nothing.
+
 The QEMU case `memory-full` runs `elftest hoard`, which takes all the memory that a program can have, in the terminal window
 (`tests/memory_full.py`). Meanwhile the menu and the secure attention view must open and close, and the terminal must take a
 command. When the program has ended, another terminal window must open.

@@ -12,6 +12,7 @@ menu = Menu
 
 # The commands, in the menus.
 new-folder = New folder
+start-file = Start locked in…
 rename = Rename
 cut = Cut
 copy = Copy

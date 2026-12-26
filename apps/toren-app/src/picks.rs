@@ -12,8 +12,11 @@ use toren_gui_proto::{CompositorEvent, ObjectKind, PickEnd, PickRequest, PickTex
 
 /// The request and its extension list, or `None` for an app's bad filter.
 pub(crate) fn request(wanted: &WantedPick) -> Option<(PickRequest, String)> {
-    if wanted.in_app {
-        let request = PickRequest::open_in_app();
+    if wanted.in_app || wanted.start {
+        let request = match wanted.start {
+            true => PickRequest::start_file(),
+            false => PickRequest::open_in_app(),
+        };
         let path = wanted.name.strip_prefix('/').unwrap_or(&wanted.name);
         return valid_path(path).then_some((request, String::new()));
     }
@@ -44,7 +47,7 @@ pub(crate) fn texts<'a>(wanted: &'a WantedPick, extensions: &'a str) -> PickText
         end -= 1;
     }
     PickTexts {
-        name: if wanted.in_app || (wanted.save && valid_name(&wanted.name)) {
+        name: if wanted.in_app || wanted.start || (wanted.save && valid_name(&wanted.name)) {
             &wanted.name
         } else {
             ""
@@ -66,7 +69,7 @@ pub(crate) fn answer(event: CompositorEvent) -> Result<u64, PickError> {
     })
 }
 
-/// The compositor's answer to "open this file in its app".
+/// The compositor's answer to "open this file in its app" or "start it".
 pub(crate) fn started(event: CompositorEvent) -> Result<(), PickError> {
     match event {
         CompositorEvent::StateRequested => Ok(()),
@@ -174,6 +177,7 @@ mod tests {
             home: false,
             system: false,
             in_app: false,
+            start: false,
             save,
             write: save,
             name: String::from("mine.conf"),
@@ -304,6 +308,10 @@ mod tests {
                 assert!(request.valid(&texts(&open, &extensions)));
             }
         }
+        (open.in_app, open.start, open.name) = (false, true, String::from("Downloads/tool"));
+        let (asked, extensions) = request(&open).unwrap();
+        assert_eq!(asked, PickRequest::start_file());
+        assert!(asked.valid(&texts(&open, &extensions)));
         assert_eq!(started(CompositorEvent::StateRequested), Ok(()));
         let no_app = CompositorEvent::Rejected(Rejection::NoApp);
         assert_eq!(started(no_app), Err(PickError::NoApp));
