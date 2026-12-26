@@ -48,6 +48,7 @@ $WINESERVER -w
 echo "server $?"
 /usr/bin/busybox grep '"Name"="kept"' ../user.reg
 """
+# `ipconfig` fails with 1 on a computer without IPv6, such as Toren and some that run the tests.
 BATCH = """@echo off
 echo first %1 second %2
 for %%i in (3 1 2) do echo line %%i>>c:\\list.txt
@@ -59,7 +60,7 @@ echo.
 reg add HKCU\\Software\\Toren /v Name /d kept /f
 reg query HKCU\\Software\\Toren
 ipconfig > nul
-echo ipconfig %errorlevel%
+if %errorlevel% geq 0 if %errorlevel% leq 1 echo ipconfig ended
 exit /b 7
 """
 
