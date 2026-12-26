@@ -126,7 +126,10 @@ impl State {
                 assert_eq!(unsafe { libc::kill(*process, libc::SIGSTOP) }, 0);
             }
         }
-        if is_news | !self.group.woken().is_empty() {
+        // The group does not say again whom it has woken.
+        let woken = self.group.woken();
+        if is_news | !woken.is_empty() {
+            self.woken.extend(woken);
             world.changed.notify_all();
         }
     }
