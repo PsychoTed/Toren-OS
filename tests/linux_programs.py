@@ -198,6 +198,13 @@ def stayed_confined(log, type_line):
     return False
 
 
+def confined(log, type_line):
+    """The confinement tests of ADR-0063 (the `linux-confine` case): the hostile escape test (step 5). They
+    run in a case of their own, not in `linux-shell`, because the hostile program sweeps the whole capability
+    table and that is too slow under TCG to share the shell case's time budget. Returns whether all held."""
+    return stayed_confined(log, type_line)
+
+
 def in_shell(log, type_line, disk):
     """Run `disk`/script, which uses the programs in `disk`/bin, on Linux and on Toren. Returns whether they agreed."""
     for line, expected in STARTED:
@@ -207,8 +214,6 @@ def in_shell(log, type_line, disk):
         if output != line.encode() + b"\n" + expected:
             print(f"{line}: differs\n{output.decode(errors='replace')}")
             return False
-    if not stayed_confined(log, type_line):
-        return False
     if not told_of_memory(log, type_line):
         return False
     folder = Path(tempfile.mkdtemp())
@@ -393,6 +398,8 @@ def main():
                 return 1 if typed_to(log, type_line, send, on_linux) else 0
             if sys.argv[5:] == ["shell"]:
                 return 0 if in_shell(log, type_line, disk) else 1
+            if sys.argv[5:] == ["confine"]:
+                return 0 if confined(log, type_line) else 1
             if sys.argv[5:] == ["wine"]:
                 return 0 if in_wine(log, type_line, disk) else 1
             start = len(text(log))
