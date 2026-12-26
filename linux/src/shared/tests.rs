@@ -10,6 +10,7 @@ use crate::*;
 use linux_raw_sys::general as raw;
 use proptest::prelude::*;
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::rc::Rc;
 
 const PID: u32 = 7;
@@ -231,8 +232,12 @@ fn questions() {
     assert!(parent.has_news());
     assert_eq!(look(&mut parent), ([true, true, true], 0));
     assert!(near.0.borrow_mut().woken().is_empty());
-    // Not if everything that this one asked about is as it was.
+    // It heard with the last answer how the pipe is now, so once more.
     assert_eq!(child.write(a, b"y", &mut Vec::new()), Ok(Some(1)));
+    assert_eq!(near.0.borrow_mut().woken(), [0]);
+    parent.woken();
+    parent.look(&sources);
+    // Not if everything that this one asked about is as it was.
     let c = Pipes::create(&mut child, Flow::Bytes).unwrap();
     assert_eq!(child.write(c, b"y", &mut Vec::new()), Ok(Some(1)));
     assert!(near.0.borrow_mut().woken().is_empty());
@@ -270,6 +275,71 @@ fn questions() {
     asked.set(0);
     assert!(!parent.has_news() && !parent.is_ready(many[now]) && parent.is_ready(many[now + 1]));
     assert_eq!(asked.get(), 0);
+}
+
+/// Whoever waits for an empty pipe has to know whether it may.
+#[test]
+fn flags_without_a_question() {
+    let near = group();
+    let asked = Rc::new(Cell::new(0));
+    let mut parent = Member::new(Counts(near.clone(), asked.clone()), PID);
+    let open = parent.open(raw::O_RDWR, None);
+    (0..2).for_each(|_| parent.hold_open(open));
+    let holds = vec![Hold::Open(open)];
+    let (pid, process) = parent.fork(holds, Namespaces::default()).unwrap();
+    let mut child = Member::new(Near(near.0.clone(), process), pid);
+    let questions = |parent: &mut Member<Counts>| {
+        asked.set(0);
+        (parent.open_flags(open), asked.get())
+    };
+    assert_eq!(questions(&mut parent), (raw::O_RDWR, 1));
+    assert_eq!(questions(&mut parent), (raw::O_RDWR, 0));
+    let mut set = |parent: &mut Member<Counts>, position, flags| {
+        child.set_open_state(open, OpenState { position, flags });
+        child.flush();
+        for _ in near.0.borrow_mut().woken() {
+            parent.woken();
+        }
+    };
+    // Others read and write there.
+    set(&mut parent, 5, raw::O_RDWR);
+    assert_eq!(questions(&mut parent), (raw::O_RDWR, 0));
+    assert_eq!(parent.open_state(open).position, 5);
+    let flags = raw::O_RDWR | raw::O_NONBLOCK;
+    set(&mut parent, 5, flags);
+    assert_eq!(questions(&mut parent), (flags, 1));
+    set(&mut parent, 5, raw::O_RDWR);
+    assert_eq!(questions(&mut parent), (raw::O_RDWR, 1));
+    let state = OpenState { position: 5, flags };
+    parent.set_open_state(open, state);
+    assert_eq!(parent.open_flags(open), flags);
+    // Who lets go of it hears nothing about it.
+    parent.release_open(open);
+    parent.flush();
+    set(&mut parent, 5, raw::O_RDWR);
+    assert_eq!(parent.open_flags(open), raw::O_RDWR);
+    parent.release_open(open);
+    parent.flush();
+    set(&mut parent, 5, flags);
+    parent.look(&[]);
+    assert!(!parent.has_news());
+}
+
+/// A server with one thread, which looks at everything that it waits for before it sleeps.
+#[test]
+fn many_that_are_quiet() {
+    let asked = Rc::new(Cell::new(0));
+    let mut server = Member::new(Counts(group(), asked.clone()), PID);
+    let mut pipe = || Pipes::create(&mut server, Flow::Bytes).unwrap();
+    let quiet: Vec<Source> = (0..200).map(|_| Source::PipeReadable(pipe())).collect();
+    let mut turn = || {
+        asked.set(0);
+        server.look(&[]);
+        assert!(!server.are_ready(&quiet).contains(&true));
+        asked.get()
+    };
+    (0..9).for_each(|_| _ = turn());
+    assert_eq!((0..200).map(|_| turn()).sum::<usize>(), 0);
 }
 
 /// As a server that waits with `epoll` for many pipes: what it needs to know comes with what it does.
@@ -338,6 +408,201 @@ fn states_without_a_question() {
     assert!(server.is_ready(quiet));
     let state = Pipes::look(&mut server, &ends, &[], &[]).pipes.remove(0);
     assert!(!state.writers && server.state(pipe) == state);
+}
+
+/// What comes with an answer is read without a question, and so is a pipe with nothing in it.
+#[test]
+fn reads_without_a_question() {
+    let near = group();
+    let asked = Rc::new(Cell::new(0));
+    let mut server = Member::new(Counts(near.clone(), asked.clone()), PID);
+    let to = Pipes::create(&mut server, Flow::Bytes).unwrap();
+    let back = Pipes::create(&mut server, Flow::Bytes).unwrap();
+    let holds = vec![Hold::End(to, End::Write), Hold::End(back, End::Read)];
+    let (pid, process) = server.fork(holds, Namespaces::default()).unwrap();
+    let questions = Rc::new(Cell::new(0));
+    let there = Near(near.0.clone(), process);
+    let mut client = Member::new(Counts(there, questions.clone()), pid);
+    let wake = |server: &mut Member<Counts>, client: &mut Member<Counts>| {
+        for woken in near.0.borrow_mut().woken() {
+            if woken == 0 {
+                &mut *server
+            } else {
+                &mut *client
+            }
+            .woken();
+        }
+    };
+    let read = |member: &mut Member<Counts>, pipe, len| {
+        let mut buf = [0; 9];
+        let read = member.read(pipe, &mut buf[..len]).unwrap();
+        read.map(|read| buf[..read.bytes].to_vec())
+    };
+    let nothing = &mut Vec::new();
+    for round in 0..8 {
+        // The server looks at the pipe and waits, as with epoll.
+        let state = Pipes::look(&mut server, &[(to, End::Read)], &[], &[]).pipes[0];
+        let quiet = Source::PipeChanged(to, End::Read, state.reader_changes);
+        server.look(&[quiet]);
+        assert!(!server.has_news());
+        wake(&mut server, &mut client);
+        asked.set(0);
+        questions.set(0);
+        assert_eq!(client.write(to, b"request", nothing), Ok(Some(7)));
+        assert_eq!(read(&mut client, back, 9), None);
+        client.look(&[Source::PipeReadable(back)]);
+        wake(&mut server, &mut client);
+        server.look(&[quiet]);
+        assert_eq!(server.are_ready(&[quiet]), [true]);
+        let state = Pipes::look(&mut server, &[(to, End::Read)], &[], &[]).pipes[0];
+        assert_eq!(state.next, Some(7));
+        // In parts, and then there is no more.
+        assert_eq!(read(&mut server, to, 3), Some(b"req".to_vec()));
+        assert_eq!(read(&mut server, to, 9), Some(b"uest".to_vec()));
+        assert_eq!(read(&mut server, to, 9), None);
+        server.flush_visible();
+        assert_eq!(asked.get(), 1);
+        assert_eq!(server.write(back, b"reply", nothing), Ok(Some(5)));
+        wake(&mut server, &mut client);
+        assert_eq!(read(&mut client, back, 9), Some(b"reply".to_vec()));
+        assert_eq!(asked.get(), 2);
+        // The first time it did not know yet.
+        assert!(questions.get() == 2 || round == 0, "{}", questions.get());
+        assert_eq!(near.0.borrow_mut().files().held(), 0);
+    }
+    // What was not read yet is there for a child too, and nothing twice.
+    client.write(to, b"abcd", nothing).unwrap();
+    wake(&mut server, &mut client);
+    server.look(&[]);
+    assert_eq!(read(&mut server, to, 1), Some(b"a".to_vec()));
+    Pipes::hold(&mut server, to, End::Read);
+    let holds = vec![Hold::End(to, End::Read)];
+    let (pid, process) = server.fork(holds, Namespaces::default()).unwrap();
+    let mut child = Member::new(Counts(Near(near.0.clone(), process), asked), pid);
+    assert_eq!(read(&mut child, to, 2), Some(b"bc".to_vec()));
+    assert_eq!(read(&mut server, to, 9), Some(b"d".to_vec()));
+    // Before it sleeps, it says what it took.
+    child.end(Status::Exit(0));
+    client.write(to, b"more", nothing).unwrap();
+    wake(&mut server, &mut client);
+    Pipes::look(&mut server, &[(to, End::Read)], &[], &[]);
+    server.look(&[]);
+    assert_eq!(read(&mut server, to, 9), Some(b"more".to_vec()));
+    server.flush();
+    assert_eq!(client.state(to).bytes, 0);
+}
+
+proptest! {
+    /// Several processes read and write one pipe, wait, and give its ends to each other. What is read is what a pipe
+    /// in one place would give, whether it came ahead or not.
+    #[test]
+    fn a_pipe_is_one_pipe(steps in proptest::collection::vec((0..3usize, 0..11u8, 1..6usize), 0..80)) {
+        let near = group();
+        let mut first = Member::new(near.clone(), PID);
+        let pipe = Pipes::create(&mut first, Flow::Bytes).unwrap();
+        let mut members = vec![first];
+        for _ in 0..2 {
+            let ends = [End::Read, End::Write];
+            ends.iter().for_each(|end| Pipes::hold(&mut members[0], pipe, *end));
+            let holds = ends.map(|end| Hold::End(pipe, end)).to_vec();
+            let (pid, process) = members[0].fork(holds, Namespaces::default()).unwrap();
+            members.push(Member::new(Near(near.0.clone(), process), pid));
+        }
+        let (mut reads, mut writes) = ([true; 3], [true; 3]);
+        // The changes that each writer knows of, and whether it has read since.
+        let mut then: [Option<(Source, bool)>; 3] = [None; 3];
+        let mut there: VecDeque<u8> = VecDeque::new();
+        let mut next = 0u8;
+        for (who, what, len) in steps {
+            for woken in near.0.borrow_mut().woken() {
+                if let Some(member) = members.get_mut(woken as usize) {
+                    member.woken();
+                }
+            }
+            let member = &mut members[who];
+            match what {
+                0..2 if writes[who] => {
+                    let data: Vec<u8> = (0..len).map(|i| next.wrapping_add(i as u8)).collect();
+                    next = next.wrapping_add(len as u8);
+                    prop_assert_eq!(member.write(pipe, &data, &mut Vec::new()), Ok(Some(len)));
+                    there.extend(data);
+                }
+                2..5 if reads[who] => {
+                    let mut buf = [0; 9];
+                    let read = member.read(pipe, &mut buf[..len]).unwrap();
+                    // One read can give less than there is, but never nothing.
+                    let n = read.map_or(0, |read| read.bytes);
+                    prop_assert_eq!(n == 0, there.is_empty());
+                    let expected: Vec<u8> = there.drain(..n).collect();
+                    prop_assert_eq!(&buf[..n], &expected[..]);
+                    if let Some((_, changed)) = then[who].as_mut() {
+                        *changed |= n != 0;
+                    }
+                }
+                9 if writes[who] => {
+                    if let Some((quiet, changed)) = then[who].take() {
+                        member.look(&[quiet]);
+                        let ready = member.are_ready(&[quiet]);
+                        // What another process took, it says before it sleeps or with its next question.
+                        prop_assert!(!changed || ready == [true]);
+                    }
+                    let state = Pipes::look(member, &[(pipe, End::Write)], &[], &[]).pipes[0];
+                    let quiet = Source::PipeChanged(pipe, End::Write, state.writer_changes);
+                    member.look(&[quiet]);
+                    then[who] = Some((quiet, false));
+                }
+                10 if writes[who] && writes.iter().filter(|writes| **writes).count() > 1 => {
+                    Pipes::release(member, pipe, End::Write);
+                    member.flush_visible();
+                    (writes[who], then[who]) = (false, None);
+                }
+                5..7 if reads[who] => {
+                    let state = Pipes::look(member, &[(pipe, End::Read)], &[], &[]).pipes[0];
+                    prop_assert_eq!(state.bytes, there.len());
+                    let quiet = Source::PipeChanged(pipe, End::Read, state.reader_changes);
+                    member.look(&[quiet, Source::PipeReadable(pipe)]);
+                    if what == 6 {
+                        prop_assert_eq!(
+                            member.are_ready(&[quiet, Source::PipeReadable(pipe)]),
+                            [false, !there.is_empty()]
+                        );
+                    }
+                }
+                7 if reads[who] && reads.iter().filter(|reads| **reads).count() > 1 => {
+                    Pipes::release(member, pipe, End::Read);
+                    member.flush_visible();
+                    reads[who] = false;
+                }
+                // The other one gets the end from this one, as over a socket.
+                8 if reads[who] && !reads[(who + 1) % 3] => {
+                    let shared = member.open(0, None);
+                    let object = Object::Pipe(pipe, End::Read);
+                    let socket = Pipes::create(member, Flow::Bytes).unwrap();
+                    let open = Open { object, flags: 0, shared, listing: None, path: Vec::new() };
+                    member.write(socket, b"x", &mut vec![Passed(open)]).unwrap();
+                    reads[who] = false;
+                    Pipes::hold(member, socket, End::Read);
+                    let holds = vec![Hold::End(socket, End::Read)];
+                    let (pid, process) = member.fork(holds, Namespaces::default()).unwrap();
+                    let mut new = Member::new(Near(near.0.clone(), process), pid);
+                    let passed = new.read(socket, &mut [0]).unwrap().unwrap().passed;
+                    prop_assert_eq!(passed.len(), 1);
+                    // It reads all that is there, and goes.
+                    let mut buf = [0; 900];
+                    let n = new.read(pipe, &mut buf).unwrap().map_or(0, |read| read.bytes);
+                    let expected: Vec<u8> = there.drain(..n).collect();
+                    prop_assert_eq!(&buf[..n], &expected[..]);
+                    prop_assert!(there.is_empty());
+                    new.end(Status::Exit(0));
+                    near.0.borrow_mut().process_ended(process);
+                }
+                _ => {}
+            }
+            if reads == [false; 3] {
+                break;
+            }
+        }
+    }
 }
 
 /// A child that borrowed the process and got its own leaves nothing of what it was told to the parent.
@@ -622,8 +887,13 @@ fn windows() {
         group.release_sent_file(own_text);
     }
     let mut buf = [0; 9];
+    // What it heard of came with that answer.
     let read = program.read(connection.receive, &mut buf).unwrap().unwrap();
-    assert_eq!((read.bytes, &buf[..7]), (7, &b"answerk"[..]));
+    assert_eq!((&buf[..read.bytes], read.passed.len()), (&b"answer"[..], 0));
+    assert_eq!(near.0.borrow_mut().woken(), [0]);
+    program.woken();
+    let read = program.read(connection.receive, &mut buf).unwrap().unwrap();
+    assert_eq!(&buf[..read.bytes], b"k");
     let [Passed(open)] = &read.passed[..] else {
         panic!("{read:?}");
     };
@@ -663,6 +933,9 @@ fn windows() {
         assert_eq!(group.send_to(&server, b"w", &[&writer]), Ok(1));
         group.release_sent_file(writer);
     }
+    // The host tells the process so before the program goes on.
+    assert_eq!(near.0.borrow_mut().woken(), [0]);
+    program.woken();
     let read = program.read(connection.receive, &mut buf).unwrap().unwrap();
     let [Passed(open)] = &read.passed[..] else {
         panic!("{read:?}");
@@ -689,6 +962,8 @@ fn windows() {
     near.0.borrow_mut().release_sent_file(text);
     assert!(near.0.borrow_mut().memories_are_empty());
     near.0.borrow_mut().has_news(Server::Windows);
+    assert_eq!(near.0.borrow_mut().woken(), [0]);
+    program.woken();
     let read = program
         .read(connection.receive, &mut [0; 70000])
         .unwrap()

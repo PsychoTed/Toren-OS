@@ -31,6 +31,9 @@ fn main() {}
 #[cfg(any(test, target_os = "none"))]
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
 mod app;
+#[cfg(any(test, target_os = "none"))]
+#[cfg_attr(not(target_os = "none"), allow(dead_code))]
+mod blocks;
 #[cfg(target_os = "none")]
 mod files;
 #[cfg(any(test, target_os = "none"))]

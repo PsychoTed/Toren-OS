@@ -280,7 +280,7 @@ impl Process {
     }
 
     fn inet_flags(&self, host: &mut impl Host, fd: u64) -> Result<u32, Errno> {
-        Ok(host.files().open_state(self.files.get(fd)?.shared).flags)
+        Ok(host.files().open_flags(self.files.get(fd)?.shared))
     }
 
     pub(crate) fn connect_inet(

@@ -242,6 +242,10 @@ pub trait Files {
     /// A new open file at position 0, held once. `file` is for those who watch it ([`Host::watching`]).
     fn open(&mut self, flags: u32, file: Option<Opened>) -> OpenFile;
     fn open_state(&mut self, open: OpenFile) -> OpenState;
+    /// [`OpenState::flags`] of `open_state`. They seldom change, so the host can know them without asking.
+    fn open_flags(&mut self, open: OpenFile) -> u32 {
+        self.open_state(open).flags
+    }
     fn set_open_state(&mut self, open: OpenFile, state: OpenState);
     fn hold_open(&mut self, open: OpenFile);
     fn release_open(&mut self, open: OpenFile);
@@ -726,6 +730,8 @@ pub enum Source {
     PipeWritable(Pipe),
     /// [`PipeState::reader_changes`] or `writer_changes`, for this end, is not this number any more.
     PipeChanged(Pipe, End, u64),
+    /// [`OpenState::flags`] are not these any more.
+    FlagsChanged(OpenFile, u32),
     /// [`CounterState::changes`] is not this number any more.
     CounterChanged(Counter, u64),
     /// [`ListenerState::changes`] is not this number any more.

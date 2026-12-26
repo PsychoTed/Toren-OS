@@ -153,7 +153,8 @@ impl PipeTable {
         match source {
             Source::PipeReadable(pipe) => {
                 let state = self.state(pipe);
-                state.next.is_some() || !state.writers
+                // Without readers this end was shut.
+                state.next.is_some() || !state.writers || !state.readers
             }
             Source::PipeWritable(pipe) => {
                 let state = self.state(pipe);
@@ -175,6 +176,19 @@ impl PipeTable {
     /// Whether the pipe keeps messages apart.
     pub fn has_messages(&mut self, pipe: Pipe) -> bool {
         self.pipe(pipe).flow != Flow::Bytes
+    }
+
+    /// Whether nobody can read but those who hold the end for it `held` times together.
+    pub fn is_read_only_by(&mut self, pipe: Pipe, held: u32) -> bool {
+        self.pipe(pipe).readers == held
+    }
+
+    /// Everything that waits in the pipe, if it is only bytes.
+    pub fn plain_bytes(&mut self, pipe: Pipe) -> Option<Vec<u8>> {
+        let pipe = self.pipe(pipe);
+        let is_plain = pipe.flow == Flow::Bytes && pipe.beside.is_empty() && !pipe.named;
+        let is_there = !pipe.data.is_empty() && !pipe.shut_read;
+        (is_plain && is_there).then(|| pipe.data.iter().copied().collect())
     }
 
     /// [`Pipes::write`], by the program `from`.

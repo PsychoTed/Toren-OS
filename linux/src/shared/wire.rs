@@ -295,7 +295,7 @@ variants! {
         5 ListenerChanged(0: listener, 1: seen) 6 Child(0: children, 1: events) 7 Unlocked(0: file, 1: lock)
         8 Time(0: time) 9 NetChanged(0: socket, 1: came, 2: went) 10 PairReadable(0: pair, 1: side)
         11 PairWritable(0: pair, 1: side) 12 PairChanged(0: pair, 1: side, 2: seen)
-        13 WatcherChanged(0: watcher, 1: seen)
+        13 WatcherChanged(0: watcher, 1: seen) 14 FlagsChanged(0: open, 1: flags)
     }
     FileEvent<'a> {
         0 Open(open: open, events: events) 1 Node(node: node, place: place, events: events)
@@ -398,6 +398,7 @@ variants! {
         88 ThreadsEnded(numbers: numbers)
         89 News
         90 EndWithParent(signal: signal)
+        91 Took(pipe: pipe, len: len)
     }
 }
 
@@ -491,6 +492,9 @@ pub struct AnswerEnd {
     /// Pipes as a reader finds them now, that the process looked at before and that have changed or were read since. It
     /// has been told that their counts are still the same, as after [`Call::Look`].
     pub states: Vec<(Pipe, PipeState)>,
+    /// All the bytes in some of them, of which this process is the only reader. They stay there until it says how much it
+    /// took ([`Call::Took`]).
+    pub ahead: Vec<(Pipe, Vec<u8>)>,
     /// A program watches files.
     pub watched: bool,
 }
@@ -505,6 +509,11 @@ impl AnswerEnd {
             changed.len().put(out);
             changed.iter().for_each(|one| one.put(out));
             self.states.put(out);
+            self.ahead.len().put(out);
+            for (pipe, data) in &self.ahead {
+                pipe.put(out);
+                data.as_slice().put(out);
+            }
             out.len().saturating_sub(start).put(out);
         }
         self.watched.put(out);
@@ -516,20 +525,28 @@ impl AnswerEnd {
     pub fn take(answer: &mut Vec<u8>) -> Option<AnswerEnd> {
         let mut flag = || Some(answer.pop()? != 0);
         let (differs, listens, watched) = (flag()?, flag()?, flag()?);
-        let (changed, states) = if differs {
+        let (changed, states, ahead) = if differs {
             let (rest, len) = answer.split_last_chunk()?;
             let len = usize::try_from(u64::from_le_bytes(*len)).ok()?;
             let start = rest.len().checked_sub(len)?;
-            let mut both = rest.get(start..)?;
-            let both = (Vec::take(&mut both)?, Vec::take(&mut both)?);
+            let mut all = rest.get(start..)?;
+            let all = (
+                Vec::take(&mut all)?,
+                Vec::take(&mut all)?,
+                Vec::<(Pipe, &[u8])>::take(&mut all)?
+                    .into_iter()
+                    .map(|(pipe, data)| (pipe, data.to_vec()))
+                    .collect(),
+            );
             answer.truncate(start);
-            both
+            all
         } else {
             Default::default()
         };
         Some(AnswerEnd {
             changed: listens.then_some(changed),
             states,
+            ahead,
             watched,
         })
     }
@@ -859,6 +876,11 @@ pub enum Call<'a> {
     WakeMe,
     /// Nothing: what is different is in every answer.
     News,
+    /// The program has read this much of what came with an answer ([`AnswerEnd::ahead`]). No answer.
+    Took {
+        pipe: Pipe,
+        len: u64,
+    },
     /// Held once.
     CreateMemory {
         permissions: u16,

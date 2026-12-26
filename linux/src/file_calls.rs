@@ -405,13 +405,13 @@ impl Process {
     /// and are asked for then: [`Process::patience`].
     fn flags_of(host: &mut impl Host, file: &Object, shared: OpenFile, end: End) -> Option<u32> {
         let is_pipe = file.pipe(end).is_some();
-        (!is_pipe).then(|| host.files().open_state(shared).flags)
+        (!is_pipe).then(|| host.files().open_flags(shared))
     }
 
     /// Until when a file with these flags is waited for.
     fn patience(host: &mut impl Host, flags: Option<u32>, at: At) -> u64 {
         let flags = flags.unwrap_or_else(|| match at {
-            At::Next(open) => host.files().open_state(open).flags,
+            At::Next(open) => host.files().open_flags(open),
             At::Offset(_) => 0,
         });
         if flags & raw::O_NONBLOCK != 0 {
@@ -948,7 +948,7 @@ impl Process {
         };
         let source_open = source.shared;
         let (target_file, target_open) = (target.object.clone(), target.shared);
-        let target_flags = host.files().open_state(target_open).flags;
+        let target_flags = host.files().open_flags(target_open);
         // What would be one message?
         if target_flags & raw::O_APPEND != 0 || self.has_messages(to) {
             return Err(Errno::EINVAL);
