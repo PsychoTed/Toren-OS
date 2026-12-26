@@ -116,6 +116,7 @@ pub const TESTS: &[Test] = &[
     Test { id: "ipc_badge", run: crate::ipc::test_ipc_badge },
     Test { id: "user_ipc", run: crate::usertest::test_user_ipc },
     Test { id: "notify", run: crate::ipc::test_notify },
+    Test { id: "serial_line", run: crate::arch::serial_line::test },
     Test { id: "unmap_batch", run: test_unmap_batch },
     Test { id: "table_quota", run: test_table_quota },
     Test { id: "stacks", run: test_stacks },
