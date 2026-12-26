@@ -110,6 +110,9 @@ pub const SYS_VM_CREATE: u64 = 51;
 pub const SYS_VM_RUN: u64 = 52;
 #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
 pub const SYS_VM_INTERRUPT: u64 = 53;
+/// `vm_lend` (ABI 0.85, ADR-0067).
+#[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+pub const SYS_VM_LEND: u64 = 60;
 /// The hardware log (ABI 0.55, ADR-0046): a driver's step, or on and off.
 pub const SYS_HW_LOG: u64 = 55;
 
@@ -271,6 +274,8 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
         SYS_VM_RUN => crate::virtual_guest::vm::sys_run(args),
         #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
         SYS_VM_INTERRUPT => crate::virtual_guest::vm::sys_interrupt(args),
+        #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+        SYS_VM_LEND => crate::virtual_guest::vm::sys_lend(args),
         _ => (NOT_SUPPORTED, 0),
     }
 }
@@ -1180,6 +1185,9 @@ fn pci_map_mmio([handle, bar, offset, addr, len, flags]: [u64; 6]) -> (u64, u64)
     let need = rights::READ | if flags & MAP_WRITE != 0 { rights::WRITE } else { 0 };
     let (node, object) = match process.caps().derive_mapping_with(handle, need, |object| {
         let Object::PciDevice(lease) = object else { return Err(CapError::Denied) };
+        if lease.only_for_guests() {
+            return Err(CapError::Denied);
+        }
         let (interval, small) = lease.mmio_range_checked(bar, offset, len).map_err(|(error, detail)| {
             denial = Some(detail);
             error

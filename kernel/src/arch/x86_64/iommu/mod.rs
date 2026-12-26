@@ -13,7 +13,9 @@ mod routes;
 mod tables;
 mod unit;
 
-pub use active::{State, address, attach, detach, ends_by_hand, message, passes, pin, silence, start, status, watched};
+#[cfg(feature = "hypervisor")]
+pub use active::lend;
+pub use active::{State, address, attach, detach, ends_by_hand, lendable, message, passes, pin, silence, start, status, together, watched};
 #[cfg(feature = "selftest")]
 pub use active::translates;
 pub use routes::{Bridge, Kind, Place};

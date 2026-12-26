@@ -203,6 +203,13 @@ install-virtio           uefi max     2 install_virtio  cases
 driver-vm                uefi max,+svm,+npt 2 driver_vm     release
 driver-vm-usb            bios max,+svm,+npt 2 driver_vm_usb release
 driver-vm-restart        bios max,+svm,+npt 2 driver_vm_restart cases
+driver-vm-restart-pci-iommu-intel bios max,+svm,+npt 2 driver_vm_restart cases
+driver-vm-pci-iommu-intel bios max,+svm,+npt 2 driver_vm_pci release
+driver-vm-pci-iommu-amd  uefi max,+svm,+npt 2 driver_vm_pci release
+driver-vm-lend-iommu-intel bios max,+svm,+npt 2 driver_vm_lend cases
+driver-vm-refused-iommu-intel bios max,+svm,+npt 2 driver_vm_refused cases
+driver-vm-refused-iommu-intel-dma bios max,+svm,+npt 2 driver_vm_refused cases
+driver-vm-refused-no-iommu bios max,+svm,+npt 2 driver_vm_refused cases
 install-ahci             uefi max     2 install_ahci    cases
 install-nvme             uefi max     2 install_ahci    cases
 install-by-hand          uefi max     2 install_by_hand release
@@ -238,6 +245,12 @@ if [ "$VIRTUAL_GUEST" = 1 ]; then
         CASES="
 driver-vm                  bios $guest_cpu 1 driver_vm                  release
 driver-vm-usb              bios $guest_cpu 1 driver_vm_usb              release
+driver-vm-pci-iommu-intel  bios $guest_cpu 2 driver_vm_pci              release
+"
+    elif [ "${TEST_GUEST_CASE:-}" = driver_vm_attack ]; then
+        CASES="
+driver-vm-attack-iommu-intel bios max,+svm,+npt 2 driver_vm_attack      release
+driver-vm-attack-iommu-amd bios max,+svm,+npt 2 driver_vm_attack        release
 "
     elif [ "${TEST_GUEST_CASE:-}" = driver_vm_wifi ]; then
         CASES="
@@ -295,9 +308,9 @@ make_iso() {
     [ "$value" = usb_net ] && { cp "$TEST_FETCH" "$dir/boot/user/fetch" && cp "$TEST_PACKAGES" "$dir/boot/user/packages" && cp "$TEST_SHELL" "$dir/boot/user/shell" || exit 2; }
     [[ "$value" = @(linux_shell|linux_wine|linux_windows|memory_full) ]] && cmdline="lang=en keymap=us"
     # The ordinary boot: the network service starts with the desktop's services.
-    [[ "$value" = @(usb_net|network_time|usb_log_save|driver_vm_usb|driver_vm_wifi*) ]] && cmdline="lang=en keymap=us"
+    [[ "$value" = @(usb_net|network_time|usb_log_save|driver_vm_usb|driver_vm_pci|driver_vm_attack|driver_vm_wifi*) ]] && cmdline="lang=en keymap=us"
     # What Linux says is in the hardware log, which this shows on the screen.
-    [ "$value" = driver_vm_usb ] && cmdline+=" hwlog"
+    [[ "$value" = @(driver_vm_usb|driver_vm_pci|driver_vm_attack) ]] && cmdline+=" hwlog"
     printf 'timeout: 0\n\n/Toren OS (test)\n    protocol: limine\n    path: boot():/boot/kernel\n    kaslr: yes\n    cmdline: %s\n' \
         "$cmdline" > "$dir/boot/limine/limine.conf"
     # The install and update boots get exactly the programs of the real boot entry, so a disk
@@ -578,6 +591,16 @@ run_case_once() {
         devices=(-device qemu-xhci,id=xhci
             -netdev "user,id=net0,restrict=on,$web:80-$answer,$web:443-$answer p256,$web:444-$answer rsa"
             -device usb-net,id=adapter,netdev=net0,bus=xhci.0)
+    elif [[ "$name" = driver-vm-@(pci|lend|attack|refused|restart-pci)-* ]]; then
+        # The same network behind a card on PCI, which can reset itself.
+        local web="guestfwd=tcp:10.0.2.100" answer="cmd:python3 -I tests/http_answer.py" bus=wired
+        # QEMU 8.2's AMD unit looks for a device behind a port under the wrong number (docs/adr/0062).
+        [[ "$name" = *-iommu-amd ]] && bus=pcie.0,addr=0x10
+        devices=(-device pcie-root-port,id=wired,chassis=1
+            -netdev "user,id=net0,restrict=on,$web:80-$answer,$web:443-$answer p256,$web:444-$answer rsa"
+            -device "igb,netdev=net0,bus=$bus,multifunction=on")
+        # A device with a driver of Toren's own that the card can reach.
+        [ "$name" = driver-vm-refused-iommu-intel ] && devices+=(-device qemu-xhci,bus=wired,addr=0.1)
     elif [[ "$name" = network-time ]]; then
         # tests/net_time.py is the network behind the adapter.
         rm -f "$OUT/$name.net" "$OUT/$name.qemu"
@@ -1004,12 +1027,19 @@ run_case_once() {
         timeout "$TIMEOUT" python3 -I tests/memory_full.py "$OUT/$name.mon" "$OUT/$name.log" >"$OUT/$name.input" 2>&1 &
         input_pid=$!
     fi
-    if [[ "$name" = @(usb-net|driver-vm-usb) ]]; then
+    if [[ "$name" = @(usb-net|driver-vm-usb|driver-vm-pci-*) ]]; then
         timeout "$TIMEOUT" python3 -I tests/usb_net.py "$OUT/$name.mon" "$OUT/$name.log" "$name" >"$OUT/$name.input" 2>&1 &
         input_pid=$!
     fi
-    if [[ "$name" = driver-vm-restart ]]; then
-        timeout "$TIMEOUT" python3 -I tests/driver_vm_restart.py "$OUT/$name.mon" "$OUT/$name.log" >"$OUT/$name.input" 2>&1 &
+    if [[ "$name" = driver-vm-restart* ]]; then
+        timeout "$TIMEOUT" python3 -I tests/driver_vm_restart.py "$OUT/$name.mon" "$OUT/$name.log" "$name" >"$OUT/$name.input" 2>&1 &
+        input_pid=$!
+    fi
+    if [[ "$name" = driver-vm-attack-* ]]; then
+        # QEMU 8.2's AMD unit stops accesses but never reports one.
+        local unit="${name##*-}"
+        [ "$unit" = amd ] && ! qemu-system-x86_64 -device amd-iommu,help 2>&1 | grep -q '^ *dma-remap=' && unit=amd-silent
+        timeout "$TIMEOUT" python3 -I tests/driver_vm_attack.py "$OUT/$name.mon" "$OUT/$name.log" "$unit" >"$OUT/$name.input" 2>&1 &
         input_pid=$!
     fi
     if [[ "$name" = network-time ]]; then
@@ -1046,7 +1076,7 @@ run_case_once() {
         wait "$input_pid" || input_rc=$?
     fi
     # These end when their input script has judged the run and stopped QEMU.
-    [[ "$name" = @(linux-programs|linux-libraries|linux-typing|linux-shell|linux-confine|linux-wine|linux-windows|linux-gtk|memory-full|usb-net|network-time|usb-log-save|driver-vm-usb|driver-vm-restart|driver-vm-wifi*) && "$rc" = 0 && "$input_rc" = 0 ]] && rc=33
+    [[ "$name" = @(linux-programs|linux-libraries|linux-typing|linux-shell|linux-confine|linux-wine|linux-windows|linux-gtk|memory-full|usb-net|network-time|usb-log-save|driver-vm-usb|driver-vm-restart*|driver-vm-pci-*|driver-vm-attack-*|driver-vm-wifi*) && "$rc" = 0 && "$input_rc" = 0 ]] && rc=33
     [[ -n "$events_pid" ]] && wait "$events_pid"
     kill "$wpid" 2>/dev/null
     wait "$wpid" 2>/dev/null
@@ -1133,6 +1163,16 @@ ok = data.startswith(b"TOREN-AHCI-TEST") and all(
 sys.exit(0 if ok else 1)
 ' "$OUT/$name-disk.raw"; then
             verdict="FAIL (AHCI writes, interrupts, or the foreign disk)"
+        fi
+    fi
+    if [[ "$name" = driver-vm-refused-* && "$verdict" = OK ]]; then
+        local why='Some((NoIommu, None))'
+        [ "$name" = driver-vm-refused-iommu-intel-dma ] && why='Some((InterruptsUnchecked, None))'
+        [ "$name" = driver-vm-refused-iommu-intel ] && why='Some((Neighbour, Some((0, 1, 0, 1))))'
+        if ! grep -aqF "TEST: driver_vm_refused none=true why=$why" "$OUT/$name.log" ||
+            { [ "$name" = driver-vm-refused-iommu-intel ] &&
+                ! grep -aqF 'TEST: driver_vm_refused other_way=true back=true usb=true' "$OUT/$name.log"; }; then
+            verdict="FAIL (the network card was not refused, or for another reason)"
         fi
     fi
     if [[ "$name" = attack-* && "$verdict" = OK ]]; then
@@ -1653,7 +1693,7 @@ sys.exit(0 if ok else 1)
     # The right kernel, and (self-test kernel) every self-test in it: a
     # self-test lost to a wrong `cfg` or a mixed-up ISO fails the case.
     # `linux-programs`, `linux-libraries`, `linux-typing`, `linux-shell`, `linux-confine`, `linux-wine`, `linux-windows`, `linux-gtk`, `memory-full`, `usb-net`, `network-time`, `usb-log-save`, `driver-vm-usb` and `driver-vm-wifi` are ordinary boots, where the kernel prints no test lines.
-    if [[ "$verdict" = OK && "$name" != @(linux-programs|linux-libraries|linux-typing|linux-shell|linux-confine|linux-wine|linux-windows|linux-gtk|memory-full|usb-net|network-time|usb-log-save|driver-vm-usb|driver-vm-wifi*) ]]; then
+    if [[ "$verdict" = OK && "$name" != @(linux-programs|linux-libraries|linux-typing|linux-shell|linux-confine|linux-wine|linux-windows|linux-gtk|memory-full|usb-net|network-time|usb-log-save|driver-vm-usb|driver-vm-pci-*|driver-vm-attack-*|driver-vm-wifi*) ]]; then
         local build want_built=0 want_tests=0 want_cases=0
         [ "$kernel" = cases ] && want_cases=1
         [ "$kernel" = selftest ] && { want_built=1; want_tests=$SELFTESTS; }
