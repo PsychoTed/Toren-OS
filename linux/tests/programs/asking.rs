@@ -20,6 +20,7 @@ const MINCORE: usize = 27;
 const PAUSE: usize = 34;
 const FORK: usize = 57;
 const EXIT: usize = 60;
+const WAIT4: usize = 61;
 const KILL: usize = 62;
 const GETRUSAGE: usize = 98;
 const TIMES: usize = 100;
@@ -42,6 +43,8 @@ const SCHED_SETSCHEDULER: usize = 144;
 const SCHED_GETSCHEDULER: usize = 145;
 const SCHED_GET_PRIORITY_MAX: usize = 146;
 const SCHED_GET_PRIORITY_MIN: usize = 147;
+const SCHED_SETAFFINITY: usize = 203;
+const SCHED_GETAFFINITY: usize = 204;
 const MLOCK: usize = 149;
 const MUNLOCK: usize = 150;
 const MLOCKALL: usize = 151;
@@ -103,6 +106,29 @@ fn capabilities() {
     show!("bad data", CAPSET, at, BAD);
 }
 
+/// Which processors the program runs on. How many there are differs from what Toren says.
+fn affinity() {
+    let mut all = [0u64; 128];
+    let size = size_of_val(&all);
+    let at = all.as_mut_ptr() as usize;
+    println!("processors {}", call(SCHED_GETAFFINITY, [0, size, at, 0, 0, 0]) > 0 && all[0] != 0);
+    show!("all that there are", SCHED_SETAFFINITY, 0, size, at);
+    show!("those of nobody", SCHED_SETAFFINITY, NOBODY, size, at);
+    show!("those of a negative process", SCHED_SETAFFINITY, KEEP, size, at);
+    show!("no bytes", SCHED_SETAFFINITY, 0, 0, at);
+    show!("from a bad address", SCHED_SETAFFINITY, 0, size, BAD);
+    show!("more than there can be", SCHED_SETAFFINITY, 0, size * 4, BAD);
+    let child = fork(|| {
+        std::thread::sleep(std::time::Duration::from_secs(20));
+        0
+    });
+    show!("a child's", SCHED_SETAFFINITY, child, size, at);
+    show!("end it", KILL, child, 9);
+    println!("it has ended {}", call(WAIT4, [child, 0, 0, 0, 0, 0]) == child as isize);
+    all.fill(0);
+    show!("none", SCHED_SETAFFINITY, 0, size, at);
+}
+
 fn priorities() {
     show!("of the program", GETPRIORITY, 0, 0);
     show!("of its group", GETPRIORITY, 1, 0);
@@ -117,6 +143,7 @@ fn priorities() {
     }
     let mut priority = 7u32;
     let at = &raw mut priority as usize;
+    affinity();
     show!("policy", SCHED_GETSCHEDULER, 0);
     show!("policy of nobody", SCHED_GETSCHEDULER, NOBODY);
     show!("policy of a negative process", SCHED_GETSCHEDULER, KEEP);

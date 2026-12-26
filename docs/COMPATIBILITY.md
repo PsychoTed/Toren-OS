@@ -399,6 +399,7 @@ Programs lock themselves in with these on Linux, and Chromium does
 
 * There is one user, without privileges: `setresuid` and its relatives take that user only (`EPERM` for others), and `capget` says
   that there are no capabilities, unless the program made a [namespace](#namespaces-and-capabilities).
+* `sched_setaffinity` accepts every set with the one processor that programs are told of, and changes nothing.
 * All programs have the same priority. `getpriority` and `sched_getscheduler` say so, and another priority or policy gets `EACCES`
   or `EPERM`, where Linux lets every program lower its own.
 * `mlock` succeeds without doing anything, because Toren never writes a program's memory to a disk. When it does one day

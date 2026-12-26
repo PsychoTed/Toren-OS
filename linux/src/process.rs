@@ -719,6 +719,7 @@ impl Process {
                 host.yield_now();
                 Ok(0)
             }
+            nr::__NR_sched_setaffinity => self.sched_setaffinity(host, a, b, c),
             nr::__NR_sched_getaffinity => self.sched_getaffinity(host, a, b, c),
             nr::__NR_sched_getscheduler => self.sched_getscheduler(a),
             nr::__NR_sched_getparam => self.sched_getparam(host, a, b),

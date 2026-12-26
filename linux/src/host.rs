@@ -619,7 +619,7 @@ pub trait Processes {
     /// Take the next signal that somebody sent to this program, or to the thread with this number.
     fn next_signal(&mut self) -> Option<(Option<u32>, Info)>;
     /// These threads have ended, and nobody can send them signals any more.
-    fn threads_ended(&mut self, _numbers: &[u32]) {}
+    fn threads_ended(&mut self, numbers: &[u32]);
     /// Take the news from one of these children: `WEXITED`, `WSTOPPED` and `WCONTINUED` in `events`
     /// say which. With `WNOWAIT` it stays news. `None` when there is none, `NotFound` when there are no
     /// such children.
@@ -872,6 +872,8 @@ pub mod testing {
         fn send(&mut self, _target: Target, _info: Info) -> Result<(), HostError> {
             Err(HostError::NotFound)
         }
+
+        fn threads_ended(&mut self, _: &[u32]) {}
 
         fn next_signal(&mut self) -> Option<(Option<u32>, Info)> {
             None
