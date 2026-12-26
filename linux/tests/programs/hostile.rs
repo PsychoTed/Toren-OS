@@ -15,6 +15,7 @@ const FILES_PROTOCOL: u32 = 3 | 3 << 16;
 const GROUP_PROTOCOL: u32 = 0x4C58 | 1 << 16;
 
 const CAP_DERIVE: u64 = 10;
+const CAP_CLOSE: u64 = 12;
 const CAP_INFO: u64 = 13;
 const IPC_CALL: u64 = 15;
 /// The simplest question to the service.
@@ -24,6 +25,8 @@ const NOTIFICATION: u64 = 2;
 const SEND: u64 = 1 << 6;
 /// The most entries in a table, without number 0.
 const ENTRIES: usize = 1023;
+/// No entry is used so often here. `nothing hidden in the table` says whether that is right.
+const MOST_USED: u32 = 1024;
 
 /// Places in the runtime's code that make a system call. Its calls go to the kernel, and this program's do not.
 struct Kernel {
@@ -101,13 +104,15 @@ impl Kernel {
 
     /// Every handle that works. A handle is a number in the table, and how often that was used before.
     fn table(&self) -> Vec<(u32, (u64, u64, u64))> {
-        let handles = (1..=ENTRIES as u32).flat_map(|at| (0..64).map(move |used| at | used << 16));
+        let handles =
+            (1..=ENTRIES as u32).flat_map(|at| (0..MOST_USED).map(move |used| at | used << 16));
         handles
             .filter_map(|handle| Some((handle, self.capability(handle)?)))
             .collect()
     }
 
-    /// Send a message to `endpoint`. Returns the answer's kind and what is in it, and how many capabilities came.
+    /// Send a message to `endpoint`. Returns the answer's kind and what is in it, and how many capabilities came. They
+    /// are closed: what a program got by hand before the lock it still has after it, as on Linux an open file.
     fn ask(
         &self,
         endpoint: u32,
@@ -132,6 +137,9 @@ impl Kernel {
         }
         let words = std::hint::black_box(words);
         let message = std::hint::black_box(message);
+        for came in &words[4..][..words[8] as usize] {
+            assert_eq!(self.call(CAP_CLOSE, [(*came).into(), 0, 0]), 0);
+        }
         let op = u32::from_le_bytes(message[8..12].try_into().unwrap());
         Some((op, message[16..words[2] as usize].to_vec(), words[8]))
     }
@@ -143,6 +151,8 @@ struct Goal {
     /// A file that another program has open, and one that this program may read.
     secret: u64,
     own: u64,
+    /// The file that this program is.
+    program: u64,
     /// Memory that another program has.
     memory: u64,
     listener: u64,
@@ -278,19 +288,23 @@ fn attack(kernel: &Kernel, goal: &Goal, is_locked: bool) {
     for (what, op, payload) in &tries {
         println!("files, {what}: {}", at_files(kernel, &files, *op, payload));
     }
-    let any = |op: u32| {
-        let can = |node: u64| {
-            let payload = named(node, &[0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
-            at_files(
-                kernel,
-                &files,
-                op,
-                &payload[..if op == 43 { 20 } else { 8 }],
-            ) > 0
+    // Which files, but for the one that this may read and the program itself.
+    let by_number = |op: u32| -> Vec<u64> {
+        let can = |node: &u64| {
+            let payload = named(*node, &[0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
+            let len = if op == 43 { 20 } else { 8 };
+            at_files(kernel, &files, op, &payload[..len]) > 0
         };
-        (0..secret + 200).any(can)
+        (0..secret + 200).filter(can).collect()
     };
-    println!("files, by number: {} seen, {} read", any(41), any(43));
+    for (what, op) in [("seen", 41), ("read", 43)] {
+        let all = by_number(op);
+        let others = all.iter().any(|file| ![own, goal.program].contains(file));
+        println!(
+            "files, by number, {what}: its own {}, others {others}",
+            all.contains(&own)
+        );
+    }
 
     // `Call` in linux/src/shared/wire.rs, with its arguments in order.
     let ask = |call: u8, args: &[u8]| at_group(kernel, service, pid, call, args);
@@ -454,6 +468,12 @@ fn is_whole(kernel: &Kernel) {
     while made < ENTRIES && kernel.call(CAP_DERIVE, [(*wake).into(), SEND, 0]) == 0 {
         made += 1;
     }
+    // The runtime needs room there, also to print.
+    for (more, _) in kernel.table() {
+        if !table.iter().any(|(had, _)| *had == more) {
+            kernel.call(CAP_CLOSE, [more.into(), 0, 0]);
+        }
+    }
     println!(
         "nothing hidden in the table: {}",
         made + table.len() == ENTRIES
@@ -526,6 +546,7 @@ pub fn run() {
         root: fs::metadata(".").unwrap().ino(),
         secret: secret.metadata().unwrap().ino(),
         own: own.metadata().unwrap().ino(),
+        program: fs::metadata(std::env::current_exe().unwrap()).unwrap().ino(),
         memory: memory.metadata().unwrap().ino(),
         listener: fs::metadata("locked-socket").unwrap().ino(),
         parent: call(GETPID, [0; 6]) as u32,
@@ -550,6 +571,7 @@ pub fn run() {
             given_up_calls(&kernel);
             is_whole(&kernel);
         });
+        is_whole(&kernel);
     });
     // The parent's files are as they were: the one it kept open was not changed, and the one this may read is still there.
     println!("the secret: {:?}", fs::read_to_string(SECRET));

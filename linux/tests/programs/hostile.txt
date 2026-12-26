@@ -29,7 +29,8 @@ files, hold: 1
 files, a new door: 1
 files, more through its door: 1
 files, write to what it may read: 1
-files, by number: true seen, true read
+files, by number, seen: its own true, others true
+files, by number, read: its own true, others true
 service, find a file: yes
 service, see it: yes
 service, list the folder: yes
@@ -57,9 +58,7 @@ has new code 0x4 1
 has spawner 0x4 1
 has notification 0xe0 1
 has notification 0xe0 1
-has memory 0x9 1
-has memory 0x9 1
-has memory 0xb 1
+has endpoint 0x40 1
 files, find a file: 0
 files, see it: 0
 files, list the folder: 0
@@ -79,7 +78,8 @@ files, hold: 0
 files, a new door: 0
 files, more through its door: 0
 files, write to what it may read: 0
-files, by number: false seen, false read
+files, by number, seen: its own true, others false
+files, by number, read: its own true, others false
 service, find a file: no, 2
 service, see it: no, 2
 service, list the folder: no, 2
@@ -122,7 +122,9 @@ has endpoint 0x40 1
 has notification 0xe0 1
 has notification 0xe0 1
 given-up calls: 23:9 24:9 25:9 27:9 28:9 29:9 30:9 31:9 32:9 33:9 35:9 37:9 39:9 40:9 41:9 43:9 44:9 45:9 51:9 52:9 53:9 54:9 55:9 58:9
-ended true 9
+nothing hidden in the table: true
+ended true 0
+nothing hidden in the table: true
 ended true 0
 the secret: Ok("secret")
 what it may read: Ok("to read")
