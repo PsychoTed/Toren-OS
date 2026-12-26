@@ -198,15 +198,22 @@ pub fn given_up_here() -> u64 {
 /// every copy it makes from now on (ADR-0063 step 6). Only a Linux-personality process; a native one gets
 /// `Err`. The mask only grows, and nothing takes a call back. Calls N >= 64 cannot be given up (there are
 /// none), and bits for them are ignored.
+///
+/// Refused unless the process is alone (`threads() == 1`), the same rule `redirect_syscalls` keeps and for
+/// the same reason: each CPU reads a per-CPU copy of the mask that the scheduler refreshes only at a
+/// switch, so a thread running on another CPU would keep a stale copy and could still make a given-up call
+/// after this returned. With one thread only this CPU runs the process, so its copy is the only one, and it
+/// is refreshed below before this returns. Copies (`copy`) and threads made later inherit `given_up` and so
+/// get the mask when the scheduler first runs them. The honest runtime gives up calls only while alone
+/// (`namespaces::chroot`), and the kernel does not trust it to: a multi-threaded caller is refused here.
 pub fn give_up_syscalls(mask: u64) -> Result<(), ()> {
     let p = crate::sched::current_process().ok_or(())?;
-    if p.personality != Personality::Linux {
+    if p.personality != Personality::Linux || p.threads() != 1 {
         return Err(());
     }
     let now = p.given_up.fetch_or(mask, Ordering::Relaxed) | mask;
-    // So this thread, which goes on running on this CPU, is held to it at once; other CPUs get it at their
-    // next switch. A process gives up calls while it has one thread (it has just locked itself in), so no
-    // other thread is running it elsewhere.
+    // This thread goes on running on this CPU, so hold it to the mask at once; no other CPU runs the
+    // process (it is alone), so no other per-CPU copy can be stale.
     crate::sync::without_interrupts(|| {
         if let Some(slot) = CURRENT_GIVEN_UP.get(crate::arch::cpu_index()) {
             slot.store(now, Ordering::Relaxed);
