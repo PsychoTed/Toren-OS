@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::confined;
+use super::direct::DirectPipe;
 use super::memory::{Memories, Memory, is_in_memory};
 use super::servers::Servers;
 use super::wire::{AnswerEnd, Call, Wire};
@@ -56,7 +57,7 @@ pub struct BadRequest;
 ///
 /// The host gives each process a number (see [`Group::call`]), and has to know for sure which one is asking.
 /// There can be several programs in a process, after `vfork`: only one of them runs.
-pub struct Group<F, M> {
+pub struct Group<F, M: Memory> {
     pub(super) files: F,
     /// Files that are not among the host's.
     pub(super) memories: Memories<M>,
@@ -72,6 +73,8 @@ pub struct Group<F, M> {
     /// What happened since [`Group::find_news`].
     pub(super) touched: Vec<Touched>,
     pub(super) servers: Servers,
+    /// Those that are not only in `pipes`.
+    pub(super) direct: BTreeMap<Pipe, DirectPipe<M::Ring>>,
 }
 
 #[derive(Default)]
@@ -83,11 +86,13 @@ pub(super) struct Process {
     /// The process that was the first in its namespace for the network, 0 if that is the one in which all are.
     network: u32,
     /// How often it holds each thing.
-    holds: BTreeMap<Hold, u32>,
+    pub(super) holds: BTreeMap<Hold, u32>,
     /// It wants to be woken when one of these is different, unless it hears that in an answer.
     asked: Option<Asked>,
     /// One was, and it has not been woken yet.
-    has_news: bool,
+    pub(super) has_news: bool,
+    /// For [`AnswerEnd::direct`].
+    pub(super) offered: Vec<Pipe>,
 }
 
 /// What a process was told since [`Call::WakeMe`].
@@ -209,6 +214,18 @@ impl Process {
             self.holds.remove(&hold);
         }
         Ok(())
+    }
+
+    /// What it was told of the pipe counts no more, and the group does not tell it more.
+    pub(super) fn forget_pipe(&mut self, pipe: Pipe) {
+        if let Some(asked) = &mut self.asked {
+            let told = Touched::Pipe(pipe).among(&asked.answers);
+            for source in told.map(|(source, _)| *source).collect::<Vec<_>>() {
+                asked.answers.remove(&source);
+                asked.changed.remove(&source);
+            }
+            asked.looked.remove(&pipe);
+        }
     }
 
     /// A process that let go of an open file asks again if it gets it back ([`Member::release_open`]).
@@ -412,6 +429,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             capabilities: usize::MAX,
             touched: Vec::new(),
             servers: Servers::default(),
+            direct: BTreeMap::new(),
         }
     }
 
@@ -455,10 +473,17 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             let of_another = |asked: &mut Asked| asked.pid != pid;
             self.process(process).asked.take_if(of_another);
             self.touched.extend(touches(&call));
-            if let Call::ReadPipe { pipe, .. } = call {
-                read.push(pipe);
+            self.close_direct_of(process, &call);
+            let mut written = None;
+            match call {
+                Call::ReadPipe { pipe, .. } => read.push(pipe),
+                Call::WritePipe { pipe, .. } => written = Some(pipe),
+                _ => {}
             }
             self.answer(process, pid, call, &mut answer)?;
+            if let Some(pipe) = written {
+                self.offer_direct(pipe, process);
+            }
             self.deliver_signals(pid);
             if self.files.open_files().watches.take_news() {
                 self.touched.push(Touched::Anything);
@@ -501,10 +526,13 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
         let arrived: BTreeSet<Pipe> = arrived.collect();
         let states = self.states(process, changed.chain(read).collect(), &arrived);
         let ahead = self.ahead(process, &states);
+        let own = self.processes.get_mut(&process);
+        let direct = own.map_or_else(Vec::new, |own| core::mem::take(&mut own.offered));
         let news = AnswerEnd {
             changed: news,
             states,
             ahead,
+            direct,
             watched,
         };
         news.put(&mut answer);
@@ -1359,7 +1387,10 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             Hold::Node(node) if is_in_memory(node) => self.memories.release(node),
             Hold::Node(node) => self.files.release(node),
             Hold::Open(open) => self.files.release_open(open),
-            Hold::End(pipe, end) => self.pipes.release(pipe, end),
+            Hold::End(pipe, end) => {
+                self.close_direct(pipe);
+                self.pipes.release(pipe, end);
+            }
             Hold::Listener(listener) => self.pipes.release_listener(listener),
             Hold::Counter(counter) => self.pipes.release_counter(counter),
             Hold::Pair(pair, side) => self.pipes.release_pair(pair, side),

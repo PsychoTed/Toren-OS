@@ -7,9 +7,11 @@
 //! program a [`Member`], which turns what the library asks the host into messages for the group.
 
 mod confined;
+mod direct;
 mod group;
 mod member;
 mod memory;
+pub mod ring;
 mod servers;
 #[cfg(test)]
 mod tests;
@@ -17,8 +19,10 @@ mod told;
 mod wire;
 
 pub use crate::system_files::{add_entry, enter, is_system};
+pub use direct::MAX_DIRECT;
 pub use group::{BadRequest, Group, HasOpenFiles};
-pub use member::{Channel, Member};
+pub use member::{Channel, Direct, Member};
 pub use memory::{Memory, is_in_memory};
+pub use ring::Left;
 pub use servers::{FromProgram, SentFile, Served};
 pub use wire::FileAccess;

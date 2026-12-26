@@ -8,14 +8,16 @@ use std::fs::File;
 use std::io::{Cursor, Read};
 use std::os::fd::FromRawFd;
 use std::os::unix::fs::FileExt;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use toren_linux::ram::{OpenFiles, Tree};
-use toren_linux::shared::{Channel, Group, HasOpenFiles, Member, Memory, is_in_memory};
+use toren_linux::shared::ring::{WORDS, Words};
+use toren_linux::shared::{Channel, Direct, Group, HasOpenFiles, Member, Memory, is_in_memory};
 use toren_linux::{
     Entry, FastClock, Files, HostError, Kind, Lock, LockOwner, Metadata, Node, OpenFile, OpenState,
-    Opened, ProcessorCounter, Stream,
+    Opened, Pipe, ProcessorCounter, Stream,
 };
 
 /// The number of the first program.
@@ -33,6 +35,8 @@ pub struct State {
     processes: BTreeMap<u32, i32>,
     /// These of the group's processes got a signal, and have not looked for it since.
     signalled: BTreeSet<u32>,
+    /// The same for those that others woke without the group.
+    woken: BTreeSet<u32>,
 }
 
 pub struct World {
@@ -57,11 +61,58 @@ impl Channel for Shared {
             .expect("the library asks only for what is its own");
         state.after_change(&self.world);
     }
+
+    type Direct = SharedRing;
+
+    fn join(&mut self, pipe: Pipe) -> Option<SharedRing> {
+        let mut state = self.state();
+        let (words, other) = state.group.join(self.process, pipe).ok()?;
+        let words = words.clone();
+        state.after_change(&self.world);
+        let world = self.world.clone();
+        let other = Shared {
+            world,
+            process: other,
+        };
+        Some(SharedRing { words, other })
+    }
+}
+
+/// The memory of a pipe between two processes, which are threads here.
+#[derive(Clone)]
+pub struct RingWords(Arc<[AtomicU64; WORDS]>);
+
+impl Words for RingWords {
+    fn words(&self) -> &[AtomicU64; WORDS] {
+        &self.0
+    }
+}
+
+pub struct SharedRing {
+    words: RingWords,
+    /// The process at the other end.
+    other: Shared,
+}
+
+impl Words for SharedRing {
+    fn words(&self) -> &[AtomicU64; WORDS] {
+        self.words.words()
+    }
+}
+
+impl Direct for SharedRing {
+    fn wake(&self) {
+        self.other.state().woken.insert(self.other.process);
+        self.other.world.changed.notify_all();
+    }
+
+    fn leave(self) {}
 }
 
 impl State {
     fn sleeps(&self, process: u32) -> bool {
-        self.group.sleeps(process) && !self.signalled.contains(&process)
+        let is_woken = self.signalled.contains(&process) || self.woken.contains(&process);
+        self.group.sleeps(process) && !is_woken
     }
 
     /// Wake those who wait, and interrupt the programs that got a signal.
@@ -96,6 +147,7 @@ impl Shared {
             threads: Vec::new(),
             processes: BTreeMap::new(),
             signalled: BTreeSet::new(),
+            woken: BTreeSet::new(),
         };
         let world = World {
             state: Mutex::new(state),
@@ -169,6 +221,7 @@ impl Shared {
         assert_eq!(state.group.holds(self.process), 0);
         state.processes.remove(&self.process);
         state.signalled.remove(&self.process);
+        state.woken.remove(&self.process);
         state.group.process_ended(self.process);
         state.after_change(&self.world);
     }
@@ -188,7 +241,9 @@ impl Shared {
     /// Before this process looks for signals: one that comes from now on wakes it. [`Member::look`] comes later, and
     /// would not tell of a signal that comes in between.
     pub fn looks_for_signals(&self) {
-        self.state().signalled.remove(&self.process);
+        let mut state = self.state();
+        state.signalled.remove(&self.process);
+        state.woken.remove(&self.process);
     }
 
     /// Whether nobody has woken this process since it last looked ([`Member::look`], and for signals).
@@ -226,6 +281,12 @@ fn memory_file() -> File {
 }
 
 impl Memory for MemoryFile {
+    type Ring = RingWords;
+
+    fn new_ring() -> Option<RingWords> {
+        Some(RingWords(Arc::new([const { AtomicU64::new(0) }; WORDS])))
+    }
+
     fn new(len: u64) -> Option<MemoryFile> {
         let file = memory_file();
         file.set_len(len).ok()?;

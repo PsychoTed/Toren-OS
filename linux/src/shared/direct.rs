@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! The group's part of pipes that two processes have in memory of their own ([`super::ring`]).
+//!
+//! The group offers it for a pipe that is used much. When both processes have the memory, what waits moves there. Every
+//! call about such a pipe, from whomever, and everything that happens to one of its ends, brings it back first. So the
+//! rest of the group knows nothing of this.
+
+use super::group::{Group, HasOpenFiles, Touched};
+use super::memory::Memory;
+use super::ring::{ROOM, Ring, Words};
+use super::wire::Call;
+use crate::files::Hold;
+use crate::{End, HostError, Pipe, Source};
+use alloc::vec::Vec;
+
+/// A group has so many at most, for hosts with little memory or few addresses.
+pub const MAX_DIRECT: usize = 256;
+
+pub(super) struct DirectPipe<R> {
+    ring: R,
+    /// The processes that read and write, and whether each has the memory.
+    sides: [(u32, bool); 2],
+    /// The counts of changes without what is counted in the memory, once that is the pipe.
+    bases: Option<[u64; 2]>,
+}
+
+/// The pipes that the call is about, but for all of a process, and whether others can have their ends after it.
+fn pipes_of(call: &Call<'_>) -> Vec<(Pipe, bool)> {
+    fn ends(holds: &[Hold]) -> impl Iterator<Item = (Pipe, bool)> {
+        holds.iter().filter_map(|hold| match hold {
+            Hold::End(pipe, _) => Some((*pipe, true)),
+            _ => None,
+        })
+    }
+    match call {
+        Call::Hold(hold) | Call::Release(hold) => ends(&[*hold]).collect(),
+        Call::Fork { holds, .. } | Call::MoveOut { holds } => ends(holds).collect(),
+        Call::PipeState { pipe }
+        | Call::ReadPipe { pipe, .. }
+        | Call::Took { pipe, .. }
+        | Call::Peek { pipe, .. } => [(*pipe, false)].into(),
+        Call::Shut { pipe, .. } | Call::NameWriters { pipe, .. } => [(*pipe, true)].into(),
+        Call::WritePipe { pipe, passed, .. } => {
+            let holds: Vec<Hold> = passed.iter().flat_map(|passed| passed.0.holds()).collect();
+            ends(&holds).chain([(*pipe, false)]).collect()
+        }
+        Call::Look(looked, ..) => looked.iter().map(|(pipe, _)| (*pipe, false)).collect(),
+        Call::AreReady { sources } => {
+            let pipes = sources.iter().filter_map(Source::pipe);
+            pipes.map(|(pipe, _)| (pipe, false)).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+impl<F: HasOpenFiles, M: Memory> Group<F, M> {
+    /// Before a call is answered.
+    pub(super) fn close_direct_of(&mut self, process: u32, call: &Call<'_>) {
+        if self.direct.is_empty() {
+            return;
+        }
+        for (pipe, changes_ends) in pipes_of(call) {
+            // One that both do not have yet stays as it is while its ends do.
+            let is_there = self.direct.get(&pipe).is_some_and(|d| d.bases.is_some());
+            if is_there || changes_ends {
+                self.close_direct(pipe);
+            }
+        }
+        if let Call::Confine { .. } = call {
+            let of_it = |d: &DirectPipe<M::Ring>| d.sides.iter().any(|(who, _)| *who == process);
+            let pipes = self.direct.iter().filter(|(_, d)| of_it(d));
+            for pipe in pipes.map(|(pipe, _)| *pipe).collect::<Vec<_>>() {
+                self.close_direct(pipe);
+            }
+        }
+    }
+
+    /// The group has the pipe itself again.
+    pub(super) fn close_direct(&mut self, pipe: Pipe) {
+        let Some(direct) = self.direct.remove(&pipe) else {
+            return;
+        };
+        let [reader, writer] = direct.bases.unwrap_or_default();
+        let left = Ring(direct.ring.words()).close(reader, writer);
+        if let (Some(_), Some(left)) = (direct.bases, left) {
+            self.pipes.take_back(pipe, left);
+            self.touched.push(Touched::Pipe(pipe));
+        }
+        self.wake_sides(&direct.sides);
+    }
+
+    /// Whoever sleeps there has to look at the pipe in another way.
+    fn wake_sides(&mut self, sides: &[(u32, bool); 2]) {
+        for (process, _) in sides {
+            if let Some(process) = self.processes.get_mut(process) {
+                process.has_news = true;
+            }
+        }
+    }
+
+    /// `process` has written to the pipe. Offer it to both if that is worth it, and possible: one process has each end, and
+    /// they trust each other as much as programs of one user do.
+    pub(super) fn offer_direct(&mut self, pipe: Pipe, process: u32) {
+        let own = self.processes.get(&process);
+        // Otherwise it was refused.
+        let writes = own.is_some_and(|own| own.has(Hold::End(pipe, End::Write)).is_ok());
+        if !writes
+            || !self.pipes.is_busy(pipe)
+            || self.direct.contains_key(&pipe)
+            || self.direct.len() >= MAX_DIRECT
+        {
+            return;
+        }
+        let holds = |end| {
+            let mut all = self.processes.iter().filter_map(move |(number, process)| {
+                let count = process.holds.get(&Hold::End(pipe, end))?;
+                Some((*number, *count, process.confined.is_some()))
+            });
+            // The only one, if it is.
+            all.next().filter(|_| all.next().is_none())
+        };
+        let (Some(reader), Some(writer)) = (holds(End::Read), holds(End::Write)) else {
+            return;
+        };
+        let is_all = self.pipes.is_held_only(pipe, [reader.1, writer.1]);
+        if reader.0 == writer.0 || writer.0 != process || reader.2 || writer.2 || !is_all {
+            return;
+        }
+        let Some(ring) = M::new_ring() else {
+            return;
+        };
+        let sides = [(reader.0, false), (writer.0, false)];
+        let direct = DirectPipe {
+            ring,
+            sides,
+            bases: None,
+        };
+        self.direct.insert(pipe, direct);
+        for (process, _) in sides {
+            if let Some(process) = self.processes.get_mut(&process) {
+                process.offered.push(pipe);
+            }
+        }
+    }
+
+    /// `process` takes what an answer offered. Returns the memory, and the process at the other end. Once both have come, it
+    /// is the pipe.
+    pub fn join(&mut self, process: u32, pipe: Pipe) -> Result<(&mut M::Ring, u32), HostError> {
+        let is_plain = self.direct.contains_key(&pipe) && self.pipes.is_plain(pipe, ROOM);
+        let direct = self.direct.get_mut(&pipe).ok_or(HostError::NotFound)?;
+        let [(reader, _), (writer, _)] = direct.sides;
+        let other = if process == reader { writer } else { reader };
+        let side = direct.sides.iter_mut().find(|(who, _)| *who == process);
+        side.ok_or(HostError::NotFound)?.1 = true;
+        let is_complete = direct.sides.iter().all(|(_, has)| *has);
+        if is_complete && direct.bases.is_none() {
+            if !is_plain {
+                self.close_direct(pipe);
+                return Err(HostError::NotFound);
+            }
+            let (data, reader_changes, writer_changes) = self.pipes.lend(pipe);
+            let reader_base = reader_changes.wrapping_sub(data.len() as u64);
+            direct.bases = Some([reader_base, writer_changes]);
+            Ring(direct.ring.words()).start(&data, reader_base, writer_changes);
+            let sides = direct.sides;
+            for (process, _) in sides {
+                if let Some(process) = self.processes.get_mut(&process) {
+                    process.forget_pipe(pipe);
+                }
+            }
+            self.wake_sides(&sides);
+        }
+        let direct = self.direct.get_mut(&pipe).ok_or(HostError::NotFound)?;
+        Ok((&mut direct.ring, other))
+    }
+
+    #[cfg(test)]
+    pub fn make_busy(&mut self, pipe: Pipe) {
+        self.pipes.make_busy(pipe);
+    }
+
+    #[cfg(test)]
+    pub fn never_busy(&mut self, pipe: Pipe) {
+        self.pipes.never_busy(pipe);
+    }
+
+    #[cfg(test)]
+    pub fn is_direct(&self, pipe: Pipe) -> bool {
+        self.direct.get(&pipe).is_some_and(|d| d.bases.is_some())
+    }
+
+    #[cfg(test)]
+    pub fn direct_is_empty(&self) -> bool {
+        self.direct.is_empty()
+    }
+}

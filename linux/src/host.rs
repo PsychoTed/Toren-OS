@@ -752,6 +752,16 @@ pub enum Source {
 }
 
 impl Source {
+    /// The pipe that it is about, and the end that waits.
+    pub(crate) fn pipe(&self) -> Option<(Pipe, End)> {
+        match *self {
+            Source::PipeReadable(pipe) => Some((pipe, End::Read)),
+            Source::PipeWritable(pipe) => Some((pipe, End::Write)),
+            Source::PipeChanged(pipe, end, _) => Some((pipe, end)),
+            _ => None,
+        }
+    }
+
     /// Whether it stays ready for ever once it is: something was counted since.
     pub(crate) fn stays_ready(&self) -> bool {
         matches!(

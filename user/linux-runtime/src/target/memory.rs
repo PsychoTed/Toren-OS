@@ -3,7 +3,7 @@
 //! which ends with the programs, and not in the file service's.
 
 use super::host::host_error;
-use super::{PAGE, SHARED};
+use super::{PAGE, SHARED, direct};
 use libtoren::{Error, OwnedHandle, flags, mem_create, rights, window};
 use toren_linux::HostError;
 use toren_linux::shared::Memory;
@@ -73,6 +73,12 @@ impl Object {
 }
 
 impl Memory for Object {
+    type Ring = direct::Memory;
+
+    fn new_ring() -> Option<direct::Memory> {
+        direct::Memory::new()
+    }
+
     fn new(len: u64) -> Option<Object> {
         let memory = mem_create(len / PAGE).ok()?;
         Some(Object {

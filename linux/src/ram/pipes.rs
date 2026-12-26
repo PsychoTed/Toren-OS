@@ -3,6 +3,7 @@
 //! Pipes in memory.
 
 use super::PairTable;
+use crate::shared::Left;
 use crate::{
     Address, Connect, Connection, Counter, CounterState, End, Flow, HostError, Listener,
     ListenerState, MAX_MESSAGE, PairChange, PairNumber, PairState, Passed, Peer, Pipe, PipeState,
@@ -12,12 +13,14 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 use core::ops::Range;
 
-const CAPACITY: usize = 65536;
+pub const CAPACITY: usize = 65536;
 /// The same for messages, and what each counts beside its bytes.
 const MESSAGES_CAPACITY: usize = 212_992;
 const MESSAGE_COST: usize = 256;
 /// Writes of up to this many bytes are not split.
 const WHOLE: usize = 4096;
+/// After so many writes a pipe is busy ([`PipeTable::is_busy`]).
+const FIRST: u32 = 32;
 
 struct Message {
     data: Vec<u8>,
@@ -50,6 +53,9 @@ struct Contents {
     shut_write: bool,
     reader_changes: u64,
     writer_changes: u64,
+    /// Writes since it was last asked whether it is worth to be [direct](crate::shared), and how often it was.
+    writes: u32,
+    asked: u32,
 }
 
 struct Value {
@@ -70,6 +76,11 @@ struct Door {
     holders: u32,
 }
 
+/// One more change. A process that has the pipe in memory can have written any number there.
+fn changed(changes: &mut u64) {
+    *changes = changes.wrapping_add(1);
+}
+
 impl Contents {
     /// The longest message that fits now.
     fn message_room(&self) -> usize {
@@ -88,7 +99,7 @@ impl Contents {
         };
         let n = message.data.len().min(buf.len());
         buf[..n].copy_from_slice(&message.data[..n]);
-        self.writer_changes += 1;
+        changed(&mut self.writer_changes);
         Some(Received {
             bytes: n,
             passed: message.passed,
@@ -120,7 +131,7 @@ impl Contents {
             passed: core::mem::take(passed),
             from: self.named.then_some(from),
         });
-        self.reader_changes += 1;
+        changed(&mut self.reader_changes);
         Ok(Some(data.len()))
     }
 }
@@ -183,6 +194,12 @@ impl PipeTable {
         self.pipe(pipe).readers == held
     }
 
+    /// Whether the read end is held only so many times, and the write end.
+    pub fn is_held_only(&mut self, pipe: Pipe, held: [u32; 2]) -> bool {
+        let pipe = self.pipe(pipe);
+        [pipe.readers, pipe.writers] == held
+    }
+
     /// Everything that waits in the pipe, if it is only bytes.
     pub fn plain_bytes(&mut self, pipe: Pipe) -> Option<Vec<u8>> {
         let pipe = self.pipe(pipe);
@@ -228,8 +245,55 @@ impl PipeTable {
             });
         }
         pipe.data.extend(&data[..n]);
-        pipe.reader_changes += 1;
+        changed(&mut pipe.reader_changes);
+        pipe.writes = pipe.writes.saturating_add(1);
         Ok(Some(n))
+    }
+
+    /// Whether so much was written that the two processes should have the pipe in memory of their own. It takes longer each
+    /// time until this says so again: with some pipes that does not last.
+    pub fn is_busy(&mut self, pipe: Pipe) -> bool {
+        const LAST_SHIFT: u32 = 12;
+        let pipe = self.pipe(pipe);
+        let is_busy = pipe.writes >= FIRST << (2 * pipe.asked).min(LAST_SHIFT);
+        if is_busy {
+            pipe.writes = 0;
+            pipe.asked = pipe.asked.saturating_add(1);
+        }
+        is_busy
+    }
+
+    #[cfg(test)]
+    pub fn never_busy(&mut self, pipe: Pipe) {
+        self.pipe(pipe).asked = 9;
+    }
+
+    #[cfg(test)]
+    pub fn make_busy(&mut self, pipe: Pipe) {
+        let pipe = self.pipe(pipe);
+        (pipe.writes, pipe.asked) = (FIRST, 0);
+    }
+
+    /// Whether it is only bytes that nobody has to be told the writer of, up to `most` of them, and both ends are open.
+    pub fn is_plain(&mut self, pipe: Pipe, most: usize) -> bool {
+        let pipe = self.pipe(pipe);
+        pipe.flow == Flow::Bytes
+            && pipe.beside.is_empty()
+            && !(pipe.named || pipe.shut_read || pipe.shut_write)
+            && pipe.data.len() <= most
+    }
+
+    /// The bytes are somewhere else from now on, until [`PipeTable::take_back`]. Returns them, and the counts of changes.
+    pub fn lend(&mut self, pipe: Pipe) -> (Vec<u8>, u64, u64) {
+        let pipe = self.pipe(pipe);
+        let data = core::mem::take(&mut pipe.data).into();
+        (data, pipe.reader_changes, pipe.writer_changes)
+    }
+
+    pub fn take_back(&mut self, pipe: Pipe, left: Left) {
+        let pipe = self.pipe(pipe);
+        pipe.data = left.data.into();
+        (pipe.reader_changes, pipe.writer_changes) = (left.reader_changes, left.writer_changes);
     }
 
     /// Whether some program still has a pipe.
@@ -311,7 +375,7 @@ impl Pipes for PipeTable {
         for (to, from) in buf.iter_mut().zip(pipe.data.drain(..n)) {
             *to = from;
         }
-        pipe.writer_changes += 1;
+        changed(&mut pipe.writer_changes);
         Ok(Some(received))
     }
 
@@ -337,8 +401,8 @@ impl Pipes for PipeTable {
         *count = count.checked_sub(1).expect("an end that is held");
         let contents = self.pipes.get_mut(&pipe).expect("a pipe that exists");
         match end {
-            End::Read if contents.readers == 0 => contents.writer_changes += 1,
-            End::Write if contents.writers == 0 => contents.reader_changes += 1,
+            End::Read if contents.readers == 0 => changed(&mut contents.writer_changes),
+            End::Write if contents.writers == 0 => changed(&mut contents.reader_changes),
             _ => {}
         }
         if contents.readers == 0 {
@@ -371,8 +435,8 @@ impl Pipes for PipeTable {
             End::Write => pipe.shut_write = true,
         }
         // Both sides can be waiting.
-        pipe.reader_changes += 1;
-        pipe.writer_changes += 1;
+        changed(&mut pipe.reader_changes);
+        changed(&mut pipe.writer_changes);
     }
 
     fn create_counter(&mut self, value: u64) -> Result<Counter, HostError> {

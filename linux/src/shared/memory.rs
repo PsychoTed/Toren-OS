@@ -3,6 +3,7 @@
 //! Files that are only memory (`memfd_create`). The group has them, so they never reach the host's disk,
 //! and programs map the same pages.
 
+use super::ring::Words;
 use crate::{HostError, Kind, Metadata, Node};
 use alloc::collections::BTreeMap;
 use core::ops::Range;
@@ -30,6 +31,10 @@ pub fn is_in_memory(node: Node) -> bool {
 /// Memory of the host's that programs can map. It is given back when this is dropped, also what they have
 /// mapped of it.
 pub trait Memory: Sized {
+    /// Memory for a pipe between two processes.
+    type Ring: Words;
+    /// `None` without room.
+    fn new_ring() -> Option<Self::Ring>;
     /// `len` zeros, a multiple of 64 KiB. `None` without room.
     fn new(len: u64) -> Option<Self>;
     /// `at` and what follows are inside, here and in `write`.
@@ -369,8 +374,11 @@ impl<M: Memory> Memories<M> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::shared::ring::WORDS;
+    use core::sync::atomic::AtomicU64;
     use proptest::prelude::*;
     use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
     use std::vec::Vec;
 
     thread_local! {
@@ -380,7 +388,23 @@ pub mod tests {
 
     pub struct Bytes(RefCell<Vec<u8>>, bool);
 
+    /// In the tests all processes are in one thread.
+    #[derive(Clone)]
+    pub struct RingWords(pub Rc<[AtomicU64; WORDS]>);
+
+    impl Words for RingWords {
+        fn words(&self) -> &[AtomicU64; WORDS] {
+            &self.0
+        }
+    }
+
     impl Memory for Bytes {
+        type Ring = RingWords;
+
+        fn new_ring() -> Option<RingWords> {
+            Some(RingWords(Rc::new([const { AtomicU64::new(0) }; WORDS])))
+        }
+
         fn new(len: u64) -> Option<Bytes> {
             assert!(len > 0 && len <= LONGEST && len.is_multiple_of(STEP));
             ROOM.set(ROOM.get().checked_sub(len)?);

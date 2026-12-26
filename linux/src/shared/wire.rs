@@ -475,6 +475,8 @@ pub struct AnswerEnd {
     /// All the bytes in some of them, of which this process is the only reader. They stay there until it says how much it
     /// took ([`Call::Took`]).
     pub ahead: Vec<(Pipe, Vec<u8>)>,
+    /// Pipes that the process can have in memory that it shares with the one at the other end ([`super::ring`]).
+    pub direct: Vec<Pipe>,
     /// A program watches files.
     pub watched: bool,
 }
@@ -484,7 +486,7 @@ impl AnswerEnd {
         let start = out.len();
         let changed = self.changed.as_deref().unwrap_or_default();
         // Usually nothing has changed.
-        let differs = !changed.is_empty() || !self.states.is_empty();
+        let differs = !(changed.is_empty() && self.states.is_empty() && self.direct.is_empty());
         if differs {
             changed.len().put(out);
             changed.iter().for_each(|one| one.put(out));
@@ -494,6 +496,7 @@ impl AnswerEnd {
                 pipe.put(out);
                 data.as_slice().put(out);
             }
+            self.direct.put(out);
             out.len().saturating_sub(start).put(out);
         }
         self.watched.put(out);
@@ -505,7 +508,7 @@ impl AnswerEnd {
     pub fn take(answer: &mut Vec<u8>) -> Option<AnswerEnd> {
         let mut flag = || Some(answer.pop()? != 0);
         let (differs, listens, watched) = (flag()?, flag()?, flag()?);
-        let (changed, states, ahead) = if differs {
+        let (changed, states, ahead, direct) = if differs {
             let (rest, len) = answer.split_last_chunk()?;
             let len = usize::try_from(u64::from_le_bytes(*len)).ok()?;
             let start = rest.len().checked_sub(len)?;
@@ -517,6 +520,7 @@ impl AnswerEnd {
                     .into_iter()
                     .map(|(pipe, data)| (pipe, data.to_vec()))
                     .collect(),
+                Vec::take(&mut all)?,
             );
             answer.truncate(start);
             all
@@ -527,6 +531,7 @@ impl AnswerEnd {
             changed: listens.then_some(changed),
             states,
             ahead,
+            direct,
             watched,
         })
     }
