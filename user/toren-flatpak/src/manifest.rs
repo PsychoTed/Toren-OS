@@ -25,6 +25,15 @@ impl<'a> Manifest<'a> {
         None
     }
 
+    pub fn has_heading(&self, heading: &str) -> bool {
+        let inside = |line: &str| {
+            line.strip_prefix('[')?
+                .strip_suffix(']')
+                .map(|h| h == heading)
+        };
+        self.0.lines().filter_map(inside).any(|same| same)
+    }
+
     /// The parts of a value with several, each followed by a semicolon.
     pub fn list(&self, heading: &str, key: &str) -> impl Iterator<Item = &'a str> + use<'a> {
         let value = self.get(heading, key).unwrap_or_default();

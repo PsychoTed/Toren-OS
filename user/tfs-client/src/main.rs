@@ -269,6 +269,10 @@ mod target {
                 let mut target = [0; MAX_PATH];
                 rename(ep, from, absolute(to, &mut target)?)
             }
+            // The shell, before it turns the computer off (ADR-0064 section 5).
+            "desktop-ran" if rest.is_empty() => {
+                call(ep, &mut [0; MAX_MESSAGE], protocol::SYSTEM_RAN, &[]).map(drop)
+            }
             "lsblk" if rest.is_empty() => lsblk(ep, out, false),
             "lsblk" if rest == "--short" => lsblk(ep, out, true),
             "powerbox-check" if !rest.is_empty() => {

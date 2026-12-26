@@ -17,6 +17,7 @@ import argparse
 import re
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 from toren_qemu import Toren
@@ -49,15 +50,26 @@ def screenshot(toren, path):
         subprocess.run(["cp", str(dump), path], check=True)
 
 
-def crash(toren):
+def crash(toren, times):
+    """Let the calculator crash for the `times`th time. Its window has to be there: an earlier one's tree does not count."""
+    ready, stopped = b"calculator: ready", b"gui-desktop: app stopped unexpectedly: calculator"
+    wait_times(toren, ready, times)
+    toren.wait(lambda nodes: toren.transcript.rfind(b"calculator: semantics") > toren.transcript.rfind(ready))
     toren.key("f12")
-    toren.wait_serial(b"gui-desktop: app stopped unexpectedly: calculator", timeout=30)
+    wait_times(toren, stopped, times)
+
+
+def wait_times(toren, text, times, timeout=60):
+    until = time.monotonic() + timeout
+    while toren.transcript.count(text) < times:
+        assert time.monotonic() < until, f"{text!r} not {times} times on the serial port"
+        toren.pump()
 
 
 def check(iso, picture):
     with Toren(iso) as toren:
         toren.launch("calculator", timeout=120)
-        crash(toren)
+        crash(toren, 1)
         nodes = toren.open(APP, timeout=120)
         toren.home()
         for name in ("System services", "Kernel", "Hardware"):
@@ -88,7 +100,7 @@ def check(iso, picture):
             screenshot(toren, picture.replace(".png", "-crash.png"))
 
         toren.open("calculator", timeout=120)
-        crash(toren)
+        crash(toren, 2)
         toren.app = APP
         new = lambda nodes: next((n for n in nodes if n.role == "Button" and n.name.startswith("Show ")), None)
         nodes = toren.wait(new, timeout=60)

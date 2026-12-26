@@ -15,13 +15,9 @@ address it runs itself in a network of its own (`unshare`), where nothing outsid
 
 Usage: check-weather.py ISO
 """
-import fcntl
 import os
 import re
-import shutil
 import socket
-import struct
-import subprocess
 import sys
 import tempfile
 import threading
@@ -33,10 +29,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT / "apps"), str(ROOT / "tests")]
 from http_answer import tls  # noqa: E402
+from own_network import SERVER, in_own_network  # noqa: E402
 from toren_qemu import Toren  # noqa: E402
 
-SERVER = "192.0.2.7"
-INSIDE = "--inside"
 NETWORK = ("-device", "qemu-xhci,id=xhci", "-netdev", "user,id=net0", "-device", "usb-net,netdev=net0,bus=xhci.0")
 OPEN_METEO = (
     "GET /v1/forecast?latitude=24.5&longitude=54.4"
@@ -145,26 +140,5 @@ def check(iso):
             print("weather: the town and the service are remembered, and a refusal is said")
 
 
-def give_address():
-    """`ip link set lo up` and `ip address add SERVER dev lo`, with no need for the program."""
-    set_flags, set_address, up = 0x8914, 0x8916, 1
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as control:
-        fcntl.ioctl(control, set_flags, struct.pack("16sh22x", b"lo", up))
-        address = struct.pack("16sHH4s16x", b"lo:1", socket.AF_INET, 0, socket.inet_aton(SERVER))
-        fcntl.ioctl(control, set_address, address)
-
-
-def main():
-    if sys.argv[1:2] == [INSIDE]:
-        give_address()
-        return check(sys.argv[2])
-    # An ordinary user may make one with a user namespace, unless the system forbids it, as Ubuntu 24.04 does.
-    alone = ["unshare", "--map-root-user", "--net"]
-    if subprocess.run([*alone, "true"], stderr=subprocess.DEVNULL).returncode:
-        keep = [f"{name}={os.environ[name]}" for name in ("PATH", "TMPDIR") if name in os.environ]
-        alone = ["sudo", "-n", "env", *keep, shutil.which("unshare"), "--net"]
-    return subprocess.run([*alone, sys.executable, __file__, INSIDE, sys.argv[1]]).returncode
-
-
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(in_own_network(check))

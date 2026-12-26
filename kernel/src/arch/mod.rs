@@ -42,6 +42,7 @@ mod pci_sdhci;
 mod pci_virtio;
 mod pci_xhci;
 mod ring;
+pub mod serial_line;
 mod serial_keys;
 
 pub use self::keymap::*;

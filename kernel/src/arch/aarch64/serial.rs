@@ -2,6 +2,7 @@
 //! debug connector. The firmware has set the speed; it is left as it is.
 
 use super::super::ring::Ring;
+use super::super::serial_line::{Line, Port};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const DR: u64 = 0x00;
@@ -17,9 +18,7 @@ const RX_INTERRUPTS: u32 = 1 << 4 | 1 << 6;
 static BASE: AtomicU64 = AtomicU64::new(0);
 static QUEUE: Ring = Ring::new();
 static IRQ_MODE: AtomicBool = AtomicBool::new(false);
-/// The port never made room. A port the firmware left switched off does that, and waiting in
-/// full for each byte would make the boot look dead on the screen.
-static STUCK: AtomicBool = AtomicBool::new(false);
+static LINE: Line = Line::new();
 
 /// # Safety
 /// `base` is 0 or the virtual address of a PL011's registers, mapped as device
@@ -32,21 +31,25 @@ fn base() -> Option<u64> {
     Some(BASE.load(Ordering::Acquire)).filter(|&b| b != 0)
 }
 
+/// The registers' address.
+struct Pl011(u64);
+
+impl Port for Pl011 {
+    const PATIENCE: u32 = 1_000_000;
+    const KEEPS_LAST: bool = false;
+    fn has_room(&self) -> bool {
+        // SAFETY: see `set_base`.
+        unsafe { super::read32(self.0 + FR) & FR_TXFF == 0 }
+    }
+    fn put(&self, byte: u8) {
+        // SAFETY: see `set_base`.
+        unsafe { super::write32(self.0 + DR, u32::from(byte)) }
+    }
+}
+
 pub fn write(byte: u8) {
     let Some(base) = base() else { return };
-    // SAFETY: see `set_base`.
-    unsafe {
-        let mut spins = if STUCK.load(Ordering::Relaxed) { 0 } else { 1_000_000u32 };
-        while super::read32(base + FR) & FR_TXFF != 0 {
-            if spins == 0 {
-                STUCK.store(true, Ordering::Relaxed);
-                return;
-            }
-            spins -= 1;
-        }
-        STUCK.store(false, Ordering::Relaxed);
-        super::write32(base + DR, u32::from(byte));
-    }
+    LINE.write(&Pl011(base), byte);
 }
 
 fn read_hw() -> Option<u8> {

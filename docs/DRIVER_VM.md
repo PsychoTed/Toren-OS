@@ -52,7 +52,8 @@ Each step ends with something that runs in a test. K = needs the kernel, U = use
    those the user wants remembered (ADR-0048). `wifi --scan` lists those in reach. Left: Settings.
 8. **K: IOMMU** (Intel VT-d, then AMD-Vi; design in [ADR-0062](adr/0062-devices-reach-only-their-drivers-memory.md)): DMA
    and interrupt remapping, device groups, function reset. Then
-   PCIe Wi-Fi and wired cards go to the guest (proposal: [ADR-0067](adr/0067-lending-a-network-card-to-the-driver-vm.md)).
+   PCIe Wi-Fi and wired cards go to the guest ([ADR-0067](adr/0067-lending-a-network-card-to-the-driver-vm.md)). The guest has drivers for wired cards from Intel and
+   Realtek (`tools/driver-vm/pci.config`); Toren does not lend it one yet.
 
 What is left of the risk: Linux in Toren directly on real processors, tried on one (a Surface Pro 2 with an Intel CPU), and
 the speed of USB forwarding.
@@ -99,10 +100,18 @@ Tried on 2026-12-22 with QEMU's `microvm` machine, by taking devices away until 
 ## When the guest runs
 
 `vm-host` starts with Toren, but the guest and its 64 MiB only when `xhci-driver` offers a device or somebody names a
-Wi-Fi network. From then on it runs until Toren restarts. Until then `wifi` says that there is no card. What
+Wi-Fi network. From then on it runs until Toren restarts, or until it ends (below). Until then `wifi` says that there is no card. What
 Linux prints goes to the hardware log (`log hw`), which also gets the latest 32 KiB from a time when it was turned off.
 Half of each network address, and USB serial numbers, are replaced with `x`. On the screen it comes only if the guest ends by itself. On a machine
 without virtualization `vm-host` does not start, and the USB driver uses the adapters it can itself.
+
+**When Linux ends, it is started again**, at most three times. The kernel starts a new `vm-host`, and the log says
+`Driver VM: ended (...); starting it again`. The programs at the other end of its links (`xhci-driver`, `net-service`)
+look every two seconds whether it still runs, with a `notify_signal` that signals nothing. So Toren says that there is
+no network instead of waiting for one, and the USB driver offers its device to the new guest. A Wi-Fi network that is
+remembered on an encrypted disk is joined again. Any other went with the old guest, password included: `wifi` then says that
+Linux ended and that the network has to be named again. After the third time the network through Linux stays off
+until Toren restarts.
 
 ## USB devices
 
@@ -134,6 +143,15 @@ device does not answer holds up the keyboard on the same controller for up to tw
 In QEMU with emulated virtualization and one CPU, ping took 7 to 26 ms this way, against 0.6 ms with Toren's own driver
 for the same adapter. Nothing waits for a clock there: the answer passes the guest in four steps of 1 to 4 ms, which is
 computing time on the emulated CPU. On the i5-3230M, with Toren itself in a virtual machine, it took 15 to 32 ms.
+
+**QEMU without KVM could end the guest** under load, and the network with it (DOS-259, DOS-288). The error is QEMU's
+(seen in 10.2.0; 8.2.2 shows the same symptoms): when any CPU loads floating point registers, `cpu_clear_ignne` reads
+and writes back flags that belong to the first CPU, without a lock. If the first CPU enters or leaves a guest at that
+moment, the flag for nested paging gets its old value back: the guest goes on without its nested page tables, or the
+host with them. Toren therefore runs guests on another CPU than the first when it sees that emulator (CPUID leaf
+0x40000000 says `TCGT`) and has more than one CPU. With a flood of packets to the USB adapter, on four QEMU at a time, 3
+of 4 guests ended within two minutes on a QEMU with tracing built in; none of 4 did in four minutes with only the error
+in QEMU corrected, and none of 4 with an uncorrected QEMU and Toren's change. Real CPUs and KVM do not have the error.
 
 ## Wi-Fi
 
@@ -201,7 +219,7 @@ Measured on 2026-12-22:
 
 | Part | Size |
 |---|---|
-| Kernel with eight USB network drivers | 2.2 MB |
+| Kernel with eight USB network drivers | 2.2 MB; 2.5 MB with those for wired cards on PCI (2026-12-26) |
 | RAM disk with the init program | 0.2 MB |
 | Wi-Fi login program, compressed | 2.4 MB, most of it unused parts of OpenSSL; can probably shrink |
 | Firmware those drivers can ask for, compressed | 1.9 MiB, without the Atheros file (not found in the maker's package) and the radio rules table |

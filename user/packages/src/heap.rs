@@ -2,10 +2,9 @@
 //! The heap: one fixed range of pages, which exist once they are touched, given to
 //! `linked_list_allocator`.
 
+use crate::lock::Lock;
 use core::alloc::{GlobalAlloc, Layout};
-use core::cell::UnsafeCell;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, Ordering};
 use linked_list_allocator::Heap;
 
 /// `mem_map` flags (docs/ABI.md): writable, and zeroed and mapped page by page at the first touch.
@@ -16,37 +15,16 @@ const BASE: u64 = 0x2000_0000;
 /// Unpacking takes the most: a part of 32 MiB, with its packed form and what the packing needs.
 const SIZE: u64 = 256 << 20;
 
-struct Locked {
-    busy: AtomicBool,
-    heap: UnsafeCell<Heap>,
-}
-
-// SAFETY: `heap` is only touched while `busy` is held.
-unsafe impl Sync for Locked {}
-
-impl Locked {
-    fn with<R>(&self, f: impl FnOnce(&mut Heap) -> R) -> R {
-        while self.busy.swap(true, Ordering::Acquire) {
-            core::hint::spin_loop();
-        }
-        // SAFETY: `busy` gives this thread exclusive access.
-        let r = f(unsafe { &mut *self.heap.get() });
-        self.busy.store(false, Ordering::Release);
-        r
-    }
-}
-
 #[global_allocator]
-static HEAP: Locked = Locked {
-    busy: AtomicBool::new(false),
-    heap: UnsafeCell::new(Heap::empty()),
-};
+static HEAP: Memory = Memory(Lock::new(Heap::empty()));
+
+struct Memory(Lock<Heap>);
 
 // SAFETY: `Heap` hands out disjoint, aligned blocks of the range mapped in `init` (before
 // `init` it is empty and every allocation fails).
-unsafe impl GlobalAlloc for Locked {
+unsafe impl GlobalAlloc for Memory {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        self.with(|h| {
+        self.0.with(|h| {
             h.allocate_first_fit(layout)
                 .map_or(core::ptr::null_mut(), NonNull::as_ptr)
         })
@@ -55,7 +33,7 @@ unsafe impl GlobalAlloc for Locked {
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         if let Some(p) = NonNull::new(ptr) {
             // SAFETY: `ptr` came from `alloc` with this `layout` (GlobalAlloc contract).
-            self.with(|h| unsafe { h.deallocate(p, layout) })
+            self.0.with(|h| unsafe { h.deallocate(p, layout) })
         }
     }
 }
@@ -65,6 +43,7 @@ pub fn init() -> Result<(), libtoren::Error> {
     // SAFETY: nothing else in this program uses `BASE..BASE + SIZE`.
     unsafe { libtoren::mem_map(libtoren::window(BASE), SIZE, MAP_WRITE | MAP_ON_DEMAND)? };
     // SAFETY: the range was just mapped writable, zeroed and is used by nothing else.
-    HEAP.with(|h| unsafe { h.init(libtoren::window(BASE) as *mut u8, SIZE as usize) });
+    HEAP.0
+        .with(|h| unsafe { h.init(libtoren::window(BASE) as *mut u8, SIZE as usize) });
     Ok(())
 }

@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""The driver VM is started again when it ends, and brings the network back (docs/DRIVER_VM.md).
+
+    driver_vm_restart.py <QEMU monitor socket> <serial log>
+
+The kernel case `driver_vm_restart` kills `vm-host` for each Enter, which nothing in Toren expects. Every time Toren must say
+that there is no network, and be online through the next Linux without help. The fourth time it gives up, and says so.
+Exit status 0 if all is well; QEMU is stopped at the end in either case.
+"""
+import re
+import socket
+import sys
+import time
+from pathlib import Path
+
+RESTARTS = 3
+
+
+def main():
+    monitor, log = sys.argv[1], Path(sys.argv[2])
+    began = time.monotonic()
+
+    def text():
+        data = log.read_bytes() if log.exists() else b""
+        return re.sub(rb"\x1b\[[0-9;]*m", b"", data).replace(b"\r", b"")
+
+    def wait_for(what, start, seconds):
+        """Waits for `what` after `start`. Answers where the output ends."""
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            new = text()
+            if re.search(what, new[start:]):
+                return len(new)
+            time.sleep(0.05)
+        raise TimeoutError(f"no {what} after {seconds} s; the output so far:\n{text()[start:].decode(errors='replace')}")
+
+    def online(start):
+        wait_for(rb"handed to the driver VM", start, 60)
+        wait_for(rb"net-service: online as 10\.0\.2\.15/24", start, 120)
+
+    with_monitor = socket.socket(socket.AF_UNIX)
+    while True:
+        try:
+            with_monitor.connect(monitor)
+            break
+        except OSError:
+            if time.monotonic() - began > 30:
+                raise
+            time.sleep(0.1)
+    with with_monitor as connection:
+        try:
+            wait_for(rb"driver_vm_restart ready", 0, 120)
+            online(0)
+            print(f"{time.monotonic() - began:5.1f} s  online", flush=True)
+            for ended in range(RESTARTS + 1):
+                start = len(text())
+                connection.sendall(b"sendkey ret 40\n")
+                wait_for(rb"driver_vm_restart killed=true", start, 30)
+                again = ended < RESTARTS
+                wait_for(rb"Driver VM: ended \(Killed\); " + (b"starting it again" if again else b"no Wi-Fi"), start, 30)
+                wait_for(rb"net-service: no network device", start, 30)
+                if again:
+                    wait_for(rb"vm-host: started again", start, 30)
+                    online(start)
+                print(f"{time.monotonic() - began:5.1f} s  " + ("online again" if again else "given up"), flush=True)
+            time.sleep(3)
+            if b"vm-host: started again" in text()[start:]:
+                raise ValueError("the driver VM was started again after the last time")
+        finally:
+            connection.sendall(b"quit\n")
+            time.sleep(0.5)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

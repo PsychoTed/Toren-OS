@@ -150,6 +150,7 @@ pub enum Msg {
     AppsThere,
     AppsDone,
     AppsRemoved,
+    AppsUpdated,
     AppsServer,
     AppsDisk,
     AppsRepository,
@@ -189,6 +190,7 @@ pub enum Msg {
     WifiBadRequest,
     WifiNoCard,
     WifiIdle,
+    WifiLost,
     HelpRun,
     ArgProgram,
     HelpLinux,
@@ -638,8 +640,8 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
             "Linux-appar från Flathub: sök, installera, starta och ta bort",
         ),
         Msg::ArgApps => (
-            "list | find <text> | install <app> | run <app> | remove <app>",
-            "list | find <text> | install <app> | run <app> | remove <app>",
+            "list | find <text> | install <app> | update | run <app> | remove <app>",
+            "list | find <text> | install <app> | update | run <app> | remove <app>",
         ),
         Msg::AppsMarks => (
             "+ Flathub has confirmed who publishes the app, ? it has not, (!) no longer maintained",
@@ -652,6 +654,10 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         ),
         Msg::AppsDone => ("installed", "installerad"),
         Msg::AppsRemoved => ("removed", "borttagen"),
+        Msg::AppsUpdated => (
+            "all have their newest version; what is open changes when it is started again",
+            "alla har sin nyaste version; det som är öppet byts när det startas igen",
+        ),
         Msg::AppsServer => (
             "Flathub does not answer as it should",
             "Flathub svarar inte som det ska",
@@ -767,6 +773,10 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         Msg::WifiNoCard => (
             "The driver VM finds no Wi-Fi card that it can use",
             "Drivrutins-VM:en hittar inget Wi-Fi-kort som den kan använda",
+        ),
+        Msg::WifiLost => (
+            "Linux in the driver VM ended and was started again, so no network is joined. Join one with: wifi <network>",
+            "Linux i drivrutins-VM:en dog och startades om, så inget nätverk är anslutet. Anslut med: wifi <nätverk>",
         ),
         Msg::WifiIdle => (
             "The Wi-Fi card is ready. Join a network with: wifi <network>",

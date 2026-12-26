@@ -15,7 +15,7 @@ USER_FEATURES=gui-control-server/test-menu-trace` (tools/app-ci.py runs it).
 5. Shift+Delete asks, and then removes a folder with everything in it.
 6. Delete moves a folder to the trash, out of the home;
    Restore puts it back with its contents, and Empty takes it for
-   good.
+   good. Delete is chosen in the menu of a row and in the one behind the button Menu.
 7. A place that did not exist is made when it is clicked.
 8. The place System shows the volume from its root, and nothing in
    it can be changed. The home in it opens as the home.
@@ -23,8 +23,12 @@ USER_FEATURES=gui-control-server/test-menu-trace` (tools/app-ci.py runs it).
    the original comes back.
 10. What an app has saved shows after such a yes, and not after "Lock now".
 11. The shell walks into a folder with `cd`, and its commands start there.
-12. On a disk: a picture of the user's instead of the wallpaper is on the
-    desktop after the next start. A file that is no picture is not used.
+12. On a disk: pictures of the user's instead of the wallpaper and the logo
+    are on the desktop after the next start. A file that is no picture is not used.
+13. A desktop that has run for a minute counts as working. After two starts
+    that ended sooner, but not by `shutdown`, the user's picture is left out, until the user asks for
+    it again.
+14. "Undo changes" brings every original back, and then the user's file again.
 
 Usage: check-files.py ISO [--screenshot PNG]
 """
@@ -105,6 +109,20 @@ def panel_shows(toren, state, mark):
         toren.pump()
 
 
+def unlock_system(toren, picture=None):
+    """In a folder of the system: ask for the unlock, and answer behind Ctrl+Alt+Del."""
+    toren.click(toren.find("Button", "Change system files…"))
+    toren.wait(lambda nodes: any(n.name.startswith("Press Ctrl+Alt+Del") for n in nodes))
+    mark = len(toren.transcript)
+    toren.key("ctrl", "alt", "delete")
+    time.sleep(3)
+    if picture:
+        screenshot(toren, picture.replace(".png", "-unlock.png"))
+    toren.key("ret")
+    panel_shows(toren, "open", mark)
+    toren.wait(lambda nodes: any(n.name == "Lock now" for n in nodes))
+
+
 def replace_system_file(toren, source, target, picture=None):
     """From the home: put a copy of the user's file `source` in the place of the system's `target`."""
     toren.key("f5")
@@ -118,16 +136,8 @@ def replace_system_file(toren, source, target, picture=None):
         toren.click(row(toren, name))
         toren.key("ret")
         toren.wait(lambda nodes: any(n.startswith(inside) for n in rows(nodes)))
-    toren.click(toren.find("Button", "Change system files…"))
-    toren.wait(lambda nodes: any(n.name.startswith("Press Ctrl+Alt+Del") for n in nodes))
-    mark = len(toren.transcript)
-    toren.key("ctrl", "alt", "delete")
-    time.sleep(3)
-    if picture:
-        screenshot(toren, picture.replace(".png", "-unlock.png"))
-    toren.key("ret")
+    unlock_system(toren, picture)
     toren.wait(lambda nodes: any(n.name.startswith("Unlocked for 10 more min.") for n in nodes))
-    panel_shows(toren, "open", mark)
     toren.click(row(toren, target))
     toren.click(toren.find("Button", "Replace"))
     toren.wait(lambda nodes: any("is now your own file" in n.name for n in nodes))
@@ -175,24 +185,28 @@ def open_app_data(toren):
     print("Files: the apps' private data opens after an unlock, and closes again")
 
 
-def red_png(width, height):
-    """A PNG file that is red all over."""
+def png(colour, width, height):
+    """A PNG file that is `colour` all over."""
     def chunk(kind, data):
         return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
     return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
-            + chunk(b"IDAT", zlib.compress((b"\0" + b"\xff\0\0" * width) * height)) + chunk(b"IEND", b""))
+            + chunk(b"IDAT", zlib.compress((b"\0" + colour * width) * height)) + chunk(b"IEND", b""))
 
 
-def red_share(toren):
-    """How much of the screen is red."""
+def share(toren, colour):
+    """How much of the screen is `colour`."""
     path = os.path.join(toren.directory.name, "screen.ppm")
     toren.qmp("screendump", {"filename": path, "format": "ppm"})
     with open(path, "rb") as dump:
         assert dump.readline() == b"P6\n"
         dump.readline(), dump.readline()
         pixels = dump.read()
-    red = sum(r > 240 and g < 15 and b < 15 for r, g, b in zip(pixels[::3], pixels[1::3], pixels[2::3]))
-    return red * 3 / len(pixels)
+    return sum(all(abs(shown - wanted) < 15 for shown, wanted in zip(pixel, colour))
+               for pixel in zip(pixels[::3], pixels[1::3], pixels[2::3])) * 3 / len(pixels)
+
+
+RED = b"\xff\0\0"
+BLUE = b"\0\0\xff"
 
 
 def desktop(toren):
@@ -201,40 +215,118 @@ def desktop(toren):
     time.sleep(3)
 
 
+def left_out(toren, picture):
+    """The user's wallpaper was left out: Files says so, and uses it again."""
+    if picture:
+        screenshot(toren, picture.replace(".png", "-left-out.png"))
+    toren.open("files", timeout=120)
+    toren.home()
+    place(toren, "System")
+    toren.wait(lambda nodes: any(n.name.startswith("Your own system files are not used") for n in nodes))
+    unlock_system(toren)
+    if picture:
+        screenshot(toren, picture.replace(".png", "-use-again.png"))
+    toren.click(toren.find("Button", "Use them again"))
+    toren.wait_for("Status", "Your own system files are used again from the next start.")
+    toren.click(toren.find("Button", "Lock now"))
+    toren.wait(lambda nodes: any(n.name == "Change system files…" for n in nodes))
+    place(toren, "Home")
+
+
+def undo_all(toren, picture):
+    """Every file of the system is the original again."""
+    toren.open("files", timeout=120)
+    toren.home()
+    place(toren, "System")
+    toren.wait(lambda nodes: any(n.startswith("system") for n in rows(nodes)))
+    unlock_system(toren)
+    toren.click(toren.find("Button", "Undo changes…"))
+    toren.wait(lambda nodes: any(n.startswith("The system as it came") for n in rows(nodes)))
+    toren.click(row(toren, "The system as it came"))
+    toren.click(toren.find("Button", "Go back"))
+    toren.wait(lambda nodes: any("Use the original of every" in n.name for n in nodes))
+    if picture:
+        screenshot(toren, picture.replace(".png", "-undo-question.png"))
+    mark = len(toren.transcript)
+    toren.key("ret")
+    toren.wait_for("Status", "Every system file is the original again.")
+    assert b"every system file is the original again" in toren.transcript[mark:]
+    for name, inside in (("system", "assets"), ("assets", "wallpaper.png")):
+        toren.click(row(toren, name))
+        toren.key("ret")
+        toren.wait(lambda nodes: any(n.startswith(inside) for n in rows(nodes)))
+    assert not any("Your own" in n.name for n in toren.tree())
+    # That was saved first, so it can be undone too.
+    toren.click(toren.find("Button", "Undo changes…"))
+    toren.wait(lambda nodes: len(rows(nodes)) == 2 and rows(nodes)[0].startswith("As it was 20"))
+    if picture:
+        screenshot(toren, picture.replace(".png", "-undo-list.png"))
+    toren.click(row(toren, "As it was"))
+    toren.key("ret")
+    toren.wait(lambda nodes: any(n.name.startswith("Go back to how it was") for n in nodes))
+    toren.key("ret")
+    toren.wait(lambda nodes: any(n.startswith("wallpaper.png") and "Your own" in n for n in rows(nodes)))
+    print("Files: every change of the system is undone at once")
+
+
 def change_wallpaper(iso, picture):
     """A wallpaper of the user's is on the desktop from its next start, and one that is no picture is not."""
     with tempfile.TemporaryDirectory() as directory:
         disk = os.path.join(directory, "toren.raw")
         with open(disk, "wb") as image:
             # Larger than the system's own: the memory for it follows the picture.
-            image.write(beside_toren({"RED.PNG": red_png(3840, 2160)}))
+            image.write(beside_toren({"RED.PNG": png(RED, 3840, 2160), "BLUE.PNG": png(BLUE, 512, 2048)}))
         with Toren(iso, disk=disk) as toren:
             command(toren, "mkdir /user")
-            mark = len(toren.transcript)
-            toren.shell("foreign copy 1 /RED.PNG /user/red.png")
-            deadline = time.monotonic() + 60
-            while b"read back) to /user/red.png" not in toren.transcript[mark:]:
-                assert time.monotonic() < deadline, bytes(toren.transcript[mark:])
-                toren.pump()
+            for name in ("red.png", "blue.png"):
+                mark = len(toren.transcript)
+                toren.shell(f"foreign copy 1 /{name.upper()} /user/{name}")
+                deadline = time.monotonic() + 60
+                while f"read back) to /user/{name}".encode() not in toren.transcript[mark:]:
+                    assert time.monotonic() < deadline, bytes(toren.transcript[mark:])
+                    toren.pump()
             command(toren, f"write /user/text.png {TEXT}")
             toren.launch("files", timeout=120)
             toren.home()
-            assert red_share(toren) < 0.01
+            assert share(toren, RED) < 0.01
             replace_system_file(toren, "red.png", "wallpaper.png")
+            toren.click(toren.find("Button", "Lock now"))
+            toren.wait(lambda nodes: any(n.name == "Change system files…" for n in nodes))
+            place(toren, "Home")
+            replace_system_file(toren, "blue.png", "logo.png")
         with Toren(iso, disk=disk) as toren:
             desktop(toren)
-            share = red_share(toren)
-            assert share > 0.8, f"the wallpaper is not the user's: {share}"
+            red, blue = share(toren, RED), share(toren, BLUE)
+            assert red > 0.8, f"the wallpaper is not the user's: {red}"
+            assert blue > 0.004, f"the logo is not the user's: {blue}"
             if picture:
                 screenshot(toren, picture.replace(".png", "-wallpaper.png"))
-            toren.open("files", timeout=120)
-            toren.home()
+            # A minute, and time for the message to the file service.
+            until = time.monotonic() + 70
+            while time.monotonic() < until:
+                toren.pump()
+        # That one worked. Then one fails, one is turned off by the user, and two fail.
+        for start in ("fails", "off", "fails", "fails again"):
+            with Toren(iso, disk=disk) as toren:
+                desktop(toren)
+                assert share(toren, RED) > 0.8, f"left out too early, before the start that {start}"
+                if start == "off":
+                    toren.shell("shutdown")
+                    toren.wait_serial(b"Files: saved, file service stopped", timeout=30)
+        with Toren(iso, disk=disk) as toren:
+            desktop(toren)
+            assert share(toren, RED) + share(toren, BLUE) < 0.01, "pictures that failed twice are used"
+            toren.wait_serial(b"gui-desktop: the user's system files are left out", timeout=30)
+            assert b"tfs-server: the desktop did not last a minute" in toren.transcript
+            left_out(toren, picture)
+            print("Desktop: a wallpaper is left out after two failed starts, until the user asks for it")
             replace_system_file(toren, "text.png", "wallpaper.png")
         with Toren(iso, disk=disk) as toren:
             desktop(toren)
             assert b"Your own wallpaper cannot be used (size)" in toren.transcript
-            assert red_share(toren) < 0.01
-    print("Desktop: a wallpaper of the user's is used from the next start, a file that is none is not")
+            assert share(toren, RED) + share(toren, BLUE) < 0.001
+            undo_all(toren, picture)
+    print("Desktop: a wallpaper and a logo of the user's are used from the next start, a file that is none is not")
 
 
 def main():
@@ -321,10 +413,20 @@ def main():
             raise AssertionError("the restored folder lost its file")
         place(toren, "Home")
         wait_rows(toren, "abc", "notes.txt")
-        for name in ("abc", "notes.txt"):
-            toren.click(row(toren, name))
-            toren.click(toren.find("Button", "Delete"))
-            toren.wait_for("Status", f"“{name}” is in the Trash.")
+        # The menu of a row, and the button that has every command.
+        toren.click(row(toren, "abc"), button="right")
+        toren.wait_for("MenuItem", "Delete")
+        if args.screenshot:
+            screenshot(toren, args.screenshot.replace(".png", "-menu.png"))
+        toren.click(toren.find("MenuItem", "Delete"))
+        toren.wait_for("Status", "“abc” is in the Trash.")
+        toren.click(row(toren, "notes.txt"))
+        toren.click(toren.find("Button", "Menu"))
+        toren.wait_for("MenuItem", "New folder")
+        if args.screenshot:
+            screenshot(toren, args.screenshot.replace(".png", "-menu-button.png"))
+        toren.click(toren.find("MenuItem", "Delete"))
+        toren.wait_for("Status", "“notes.txt” is in the Trash.")
         place(toren, "Trash")
         wait_rows(toren, "abc", "notes.txt")
         toren.click(toren.find("Button", "Empty the Trash"))

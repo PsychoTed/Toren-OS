@@ -1295,9 +1295,28 @@ fn ats_off(config: u64) -> bool {
 /// Access Control Services: what the function can do and what is on.
 const ACS: u16 = 0x000d;
 /// Requests with the number of a device that is not behind the port are refused (bit 0), and
-/// requests (2) and answers (3) that could turn go up, as does what comes from below for below (4).
+/// requests (2) and answers (3) that could turn go up.
 #[cfg(target_arch = "x86_64")]
-const ACS_UP: u16 = 1 | 1 << 2 | 1 << 3 | 1 << 4;
+const ACS_UP: u16 = 1 | 1 << 2 | 1 << 3;
+/// So does what comes from below a port for below the same port.
+#[cfg(target_arch = "x86_64")]
+const ACS_FORWARD: u16 = 1 << 4;
+
+/// Where the function has its Access Control Services: what it can do, and what is on.
+#[cfg(target_arch = "x86_64")]
+fn acs_registers(config: u64) -> Option<(usize, usize)> {
+    let at = extended_capability(config, ACS).ok()??;
+    // Each register of these ports is four bytes long, not two: Intel's 100 series specification update, erratum 23,
+    // and datasheets 332691 (section 12.1.49) and 335193 (13.1.49); 7th generation I/O for U and Y, erratum 22.
+    // The 6th generation's U and Y have the same numbers. Those are in the first volumes: 332690, 335192, 332995.
+    let wide = matches!(
+        read_ecam(config, 0),
+        0x9d10_8086..=0x9d1b_8086 // U and Y processors.
+            | 0xa110_8086..=0xa11f_8086 | 0xa167_8086..=0xa16a_8086 // 100 series.
+            | 0xa290_8086..=0xa29f_8086 | 0xa2e7_8086..=0xa2ee_8086 // 200 series and Z370.
+    );
+    Some((at + 4, at + if wide { 8 } else { 6 }))
+}
 
 /// Let ports and chips with several functions send everything up to the IOMMU, those that can.
 #[cfg(target_arch = "x86_64")]
@@ -1309,24 +1328,31 @@ pub(super) fn guard() {
         if !matches!(pcie_device_control(|reg| read_ecam(config, reg as u64)), Ok(Some(_))) {
             continue;
         }
-        let Ok(Some(at)) = extended_capability(config, ACS) else { continue };
+        let Some((can, on)) = acs_registers(config) else { continue };
         let _ = with_pci_alias(config, AliasAccess::START, || {
-            let can = probe_config_halfword(at + 4, None) & ACS_UP;
-            let on = probe_config_halfword(at + 6, None);
+            let wanted = probe_config_halfword(can, None) & (ACS_UP | ACS_FORWARD);
+            let already = probe_config_halfword(on, None);
             // `places` reads what came of it.
-            probe_config_halfword(at + 6, Some(on | can))
+            probe_config_halfword(on, Some(already | wanted))
         });
     }
 }
 
-/// Does all that comes through the function go up to the IOMMU? `port`: one that leads down, which must be able to.
-/// Another function lacks only what it has no use for.
+/// Does all that comes through the function go up to the IOMMU, and does a port send up also what is for below itself?
+/// `port`: one that leads down, which must be able to. Another function lacks only what it has no use for.
 #[cfg(target_arch = "x86_64")]
-fn guards(config: u64, port: bool) -> bool {
-    let Ok(Some(at)) = extended_capability(config, ACS) else { return false };
-    let both = read_ecam(config, at as u64 + 4);
-    let (can, on) = (both as u16, (both >> 16) as u16);
-    both != u32::MAX && if port { on & ACS_UP == ACS_UP } else { can & ACS_UP & !on == 0 }
+fn guards(config: u64, port: bool) -> (bool, bool) {
+    let Some((can, on)) = acs_registers(config) else { return (false, false) };
+    let read = |at: usize| (read_ecam(config, at as u64 & !3) >> (at % 4 * 8)) as u16;
+    let (can, on) = (read(can), read(on));
+    let all = ACS_UP | ACS_FORWARD;
+    if on == u16::MAX {
+        (false, false)
+    } else if port {
+        (on & ACS_UP == ACS_UP, on & all == all)
+    } else {
+        (can & all & !on == 0, true)
+    }
 }
 
 fn prepare_coherent_dma(config: u64) -> Result<(), ClaimError> {
@@ -4170,8 +4196,8 @@ pub(super) fn places() -> Option<Vec<super::iommu::Place>> {
             }
         });
         let down = bridge.is_some_and(|bridge| matches!(bridge.kind, Kind::Root | Kind::Down));
-        let guards = port.is_some() && guards(function.config, down);
-        Place { address: function.address(), class: function.class, bridge, guards }
+        let (guards, forwards) = if port.is_some() { guards(function.config, down) } else { (false, false) };
+        Place { address: function.address(), class: function.class, bridge, guards, forwards }
     }));
     Some(places)
 }

@@ -67,6 +67,8 @@ pub const BAD_REQUEST: u8 = 5;
 pub const NO_CARD: u8 = 6;
 /// The guest has not said anything yet: it is starting, or has just got the name of a network.
 pub const WAITING: u8 = 7;
+/// As [`IDLE`], but Linux has ended and was started again: a network that was joined is no longer.
+pub const LOST: u8 = 8;
 
 /// The standard's limits. A password has at least 8 characters, all printable ASCII; none means an open network.
 pub const NAME_MAX: usize = 32;

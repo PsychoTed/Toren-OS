@@ -6,6 +6,7 @@ back = Bakåt
 forward = Framåt
 up = Upp
 refresh = Uppdatera
+menu = Meny
 
 new-folder = Ny mapp
 rename = Byt namn
@@ -16,6 +17,13 @@ remove = Ta bort
 create = Skapa
 cancel = Avbryt
 stop = Stoppa
+
+keys-rename = F2
+keys-cut = Ctrl+X
+keys-copy = Ctrl+C
+keys-paste = Ctrl+V
+keys-remove = Delete
+keys-new-folder = Ctrl+Skift+N
 
 places = Platser
 place-home = Hem
@@ -113,10 +121,25 @@ replace = Ersätt
 restore-original = Återställ originalet
 lock-now = Lås nu
 replaced = ”{ $name }” är nu din egen fil. Originalet är kvar.
+replaced-logo = ”{ $name }” är nu din egen fil. Den ritas på en egen bakgrundsbild.
 original-back = ”{ $name }” är originalet igen.
 kind-own = Din egen
 kind-own-aside = Din egen, används ej
 error-too-large = Filen är för stor för det här.
+undo-changes = Ångra ändringar…
+go-back = Gå tillbaka
+states = Gå tillbaka i ändringarna av systemfiler till:
+state-at = Som det var { $time }
+state-original = Systemet som det kom med Toren
+states-help = Dina egna filer i hemmet rörs inte.
+undo-all-question = Använda originalet av alla systemfiler igen?
+undo-question = Gå tillbaka till hur det var { $time }?
+undo-later-question = Gå tillbaka till hur det var { $time }? Senare lägen försvinner.
+undone = Dina systemfiler är som de var { $time }.
+undone-all = Alla systemfiler är originalen igen.
+use-again = Använd dem igen
+used-again = Dina egna systemfiler används igen från nästa start.
+system-skipped = Dina egna systemfiler används inte: skrivbordet slutade tidigt två gånger med dem.
 
 # The apps' private data, after the same unlock (ADR-0045 section 10).
 place-apps = Appdata

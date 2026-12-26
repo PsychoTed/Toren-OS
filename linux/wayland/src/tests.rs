@@ -454,6 +454,113 @@ fn the_mouse() {
     assert_eq!(s.refused(SHELL, 2, &[FREE + 3, FREE + 2]), (SHELL, 0));
 }
 
+impl Session {
+    fn bind(&mut self, name: u32, interface: &str, object: u32) {
+        let bind = |e: &mut Event<'_>| {
+            e.uint(name);
+            e.string(interface);
+            e.uint(1);
+            e.uint(object);
+        };
+        self.try_send(REGISTRY, 0, bind).unwrap();
+    }
+
+    /// With what games ask of the mouse, on [`MOVES`] and [`HOLDS`].
+    fn with_moves() -> Session {
+        let mut s = Session::with_window();
+        s.bind(10, "zwp_relative_pointer_manager_v1", MOVES);
+        s.bind(11, "zwp_pointer_constraints_v1", HOLDS);
+        s.show(SURFACE, BUFFER);
+        s.lines();
+        s.events();
+        s
+    }
+}
+
+const MOVES: u32 = 21;
+const HOLDS: u32 = 22;
+
+#[test]
+fn how_far_the_mouse_moved() {
+    let mut s = Session::with_moves();
+    s.send(MOVES, 1, &[FREE, POINTER]);
+    let motion = PointerEvent::Motion;
+    s.client.pointer(SURFACE, [2560, 2560], motion, 1);
+    // It came from outside, so it has not moved in the window yet.
+    let what: Vec<_> = s.events().iter().map(|(o, n, _)| (*o, *n)).collect();
+    assert_eq!(what, [(POINTER, 0), (POINTER, 5)]);
+    // Later than 2^32 microseconds.
+    let late = 5_000_000;
+    s.client.pointer(SURFACE, [2580, 2550], motion, late);
+    let (low, back) = ((5_000_000_000u64 - (1 << 32)) as u32, -10i32 as u32);
+    let moved = [
+        (POINTER, 2, vec![late, 2580, 2550]),
+        (FREE, 0, vec![1, low, 20, back, 20, back]),
+        (POINTER, 5, vec![]),
+    ];
+    assert_eq!(s.events(), moved);
+    // Nothing moved.
+    s.client.pointer(SURFACE, [2580, 2550], motion, late);
+    assert!(s.events().iter().all(|(object, ..)| *object != FREE));
+    // Without its mouse it is silent, and nobody else's.
+    s.send(POINTER, 1, &[]);
+    s.events();
+    s.client.pointer(SURFACE, [0, 0], motion, late);
+    assert_eq!(s.events(), []);
+    s.send(MOVES, 0, &[]);
+    s.send(FREE, 0, &[]);
+    assert_eq!(s.events(), [(1, 1, vec![MOVES]), (1, 1, vec![FREE])]);
+}
+
+#[test]
+fn the_mouse_is_never_held() {
+    let mut s = Session::with_moves();
+    s.send(COMPOSITOR, 1, &[REGION]);
+    s.send(HOLDS, 1, &[FREE, SURFACE, POINTER, REGION, 2]);
+    s.send(FREE, 1, &[256, 256]);
+    s.send(FREE, 2, &[0]);
+    s.client.pointer(SURFACE, [1, 1], PointerEvent::Motion, 1);
+    s.client.pointer(SURFACE, [900, 1], PointerEvent::Motion, 2);
+    // It goes on like any other, and the program never hears that it is held.
+    let events = s.events();
+    assert!(events.iter().all(|(object, ..)| *object == POINTER));
+    assert!(events.contains(&(POINTER, 2, vec![2, 900, 1])));
+    // One for each surface, and another after that.
+    s.send(FREE, 0, &[]);
+    s.send(HOLDS, 2, &[FREE, SURFACE, POINTER, 0, 1]);
+    s.send(FREE, 1, &[REGION]);
+    assert_eq!(
+        s.refused(HOLDS, 1, &[FREE + 9, SURFACE, POINTER, 0, 1]),
+        (HOLDS, 1)
+    );
+    // It outlives its surface.
+    let mut s = Session::with_moves();
+    s.send(COMPOSITOR, 0, &[PART]);
+    s.send(HOLDS, 1, &[FREE, PART, POINTER, 0, 1]);
+    s.send(PART, 0, &[]);
+    s.send(HOLDS, 0, &[]);
+    s.send(FREE, 0, &[]);
+
+    for (object, opcode, words, error) in [
+        (MOVES, 1, &[FREE, SEAT][..], (1, 0)),
+        (MOVES, 1, &[SHM, POINTER], (1, 0)),
+        (MOVES, 2, &[], (MOVES, 1)),
+        (HOLDS, 1, &[FREE, SHM, POINTER, 0, 1], (1, 0)),
+        (HOLDS, 1, &[FREE, SURFACE, SHM, 0, 1], (1, 0)),
+        (HOLDS, 1, &[FREE, SURFACE, POINTER, SHM, 1], (1, 0)),
+        (HOLDS, 1, &[FREE, SURFACE, POINTER, 0, 3], (1, 1)),
+        (HOLDS, 1, &[SHM, SURFACE, POINTER, 0, 1], (1, 0)),
+        (HOLDS, 3, &[], (HOLDS, 1)),
+    ] {
+        let refused = Session::with_moves().refused(object, opcode, words);
+        assert_eq!(refused, error, "{object} {opcode} {words:?}");
+    }
+    let mut s = Session::with_moves();
+    s.send(HOLDS, 2, &[FREE, SURFACE, POINTER, 0, 1]);
+    // That is for the other kind only.
+    assert_eq!(s.refused(FREE, 2, &[0]), (FREE, 1));
+}
+
 #[test]
 fn the_keyboard() {
     let mut s = Session::with_window();
@@ -1229,7 +1336,7 @@ proptest! {
     /// and in the end no window is left.
     #[test]
     fn any_requests(
-        requests in prop::collection::vec((1..36u32, 0..14u16, prop::collection::vec(prop_oneof![4 => 0..36u32, 1 => 0..500u32, 1 => any::<u32>()], 0..7)), 0..60),
+        requests in prop::collection::vec((1..40u32, 0..14u16, prop::collection::vec(prop_oneof![4 => 0..40u32, 1 => 0..500u32, 1 => any::<u32>()], 0..7)), 0..60),
         cut in 1..40usize,
         kind in 0..3,
     ) {
@@ -1255,6 +1362,9 @@ proptest! {
         s.try_send(REGISTRY, 0, bind).unwrap();
         s.send(FREE, 0, &[FREE + 1]);
         s.send(FREE, 1, &[FREE + 2, SEAT]);
+        s.bind(10, "zwp_relative_pointer_manager_v1", 36);
+        s.bind(11, "zwp_pointer_constraints_v1", 37);
+        s.send(36, 1, &[38, POINTER]);
         for (object, opcode, words) in requests {
             let mut data = Vec::new();
             event(&mut data, object, opcode, |e| words.iter().for_each(|w| e.uint(*w)));

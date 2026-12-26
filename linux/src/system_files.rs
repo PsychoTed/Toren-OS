@@ -453,7 +453,10 @@ impl Process {
             "filesystems" => "nodev\tproc\n\ttfs\n".into(),
             // Not measured.
             "loadavg" => format!("0.00 0.00 0.00 1/1 {}\n", self.config.pid),
-            "meminfo" => memory(host.memory()),
+            "meminfo" => memory(crate::layout::seen_memory(
+                self.config.memory_cap,
+                host.memory(),
+            )),
             "stat" => {
                 let started = host.now(Clock::Real) / 1_000_000_000;
                 let started = started.saturating_sub(uptime / 100);
@@ -708,4 +711,86 @@ fn describe_processor() -> String {
 #[cfg(not(target_arch = "x86_64"))]
 fn describe_processor() -> String {
     String::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::file_calls::tests::{DATA, start};
+    use crate::host::testing::{self, TestHost};
+    use crate::layout::{SYSINFO_SIZE, u64_at};
+    use crate::process::{Outcome, Registers};
+    use core::mem::offset_of;
+    use linux_raw_sys::general as nr;
+    use linux_raw_sys::system::sysinfo as sysinfo_raw;
+
+    /// The total that `/proc/meminfo` reports to `p`, in bytes, read through the real file path.
+    fn meminfo_total(p: &Process, host: &mut TestHost) -> u64 {
+        let file = node(p.config.pid, 0, "meminfo").expect("a meminfo node");
+        let text = String::from_utf8(p.system_text(host, file).expect("meminfo text")).unwrap();
+        let line = text.lines().find(|l| l.starts_with("MemTotal:")).unwrap();
+        let kb: u64 = line
+            .trim_end_matches(" kB")
+            .rsplit(' ')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        kb * 1024
+    }
+
+    /// The total that the `sysinfo` call reports to `p`, in bytes, read through the real syscall.
+    fn sysinfo_total(p: &mut Process, host: &mut TestHost) -> u64 {
+        let mut registers = Registers {
+            rax: nr::__NR_sysinfo.into(),
+            rdi: DATA,
+            ..Registers::default()
+        };
+        assert_eq!(testing::syscall(p, host, &mut registers), Outcome::Continue);
+        let mut info = [0u8; SYSINFO_SIZE];
+        p.memory()
+            .read(host, DATA, &mut info)
+            .expect("read sysinfo back");
+        u64_at(&info, offset_of!(sysinfo_raw, totalram)).unwrap()
+    }
+
+    #[test]
+    fn a_memory_cap_reaches_both_proc_meminfo_and_sysinfo() {
+        let mut host = TestHost::default();
+        let real = host.memory()[0];
+        // A cap below the host's real memory, so it bites and the reported total must differ from real.
+        let cap = 512 << 20;
+        assert!(
+            cap < real,
+            "the cap must be below the host's real memory to bite"
+        );
+
+        let mut p = start(&mut host);
+        p.config.memory_cap = Some(cap);
+
+        // Both the file and the call report the capped total, not the host's real memory. This fails if
+        // either call site reads host.memory() directly again.
+        assert_eq!(meminfo_total(&p, &mut host), cap);
+        assert_eq!(sysinfo_total(&mut p, &mut host), cap);
+
+        // A child after fork keeps the setting, end to end.
+        let mut registers = Registers::default();
+        let child = p.child(&mut host, p.config.pid + 1, &mut registers);
+        assert_eq!(child.config.memory_cap, Some(cap));
+        assert_eq!(meminfo_total(&child, &mut host), cap);
+
+        // A cap above the real memory never raises it: the true size still shows. (Fresh host, since a
+        // program maps its pages into the host and two cannot share one test host.)
+        let mut big = TestHost::default();
+        let mut under = start(&mut big);
+        under.config.memory_cap = Some(real + (1 << 30));
+        assert_eq!(meminfo_total(&under, &mut big), real);
+        assert_eq!(sysinfo_total(&mut under, &mut big), real);
+
+        // Without the cap, the real memory shows through unchanged.
+        let mut bare = TestHost::default();
+        let mut plain = start(&mut bare);
+        assert_eq!(meminfo_total(&plain, &mut bare), real);
+        assert_eq!(sysinfo_total(&mut plain, &mut bare), real);
+    }
 }

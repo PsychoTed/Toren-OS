@@ -10,11 +10,11 @@ mkdir -p "$1" "$2"
 work=$(realpath "$1") out=$(realpath "$2")
 
 "$here/fetch-source.sh" "$work/linux"
-"$here/build-kernel.sh" "$work/linux" "$work/wifi" wifi-usb
+"$here/build-kernel.sh" "$work/linux" "$work/guest" wifi-usb pci
 "$here/build-login.sh" "$work/login"
 "$here/fetch-firmware.sh" "$work/firmware"
 "$here/build-initramfs.sh" "$work/initramfs.gz" "$work/login/wpa_supplicant" "$work/firmware"
-cp "$work/wifi/arch/x86/boot/bzImage" "$out/driver-vm-linux"
+cp "$work/guest/arch/x86/boot/bzImage" "$out/driver-vm-linux"
 cp "$work/initramfs.gz" "$out/driver-vm-ramdisk"
 
 sources=$work/sources
@@ -22,7 +22,7 @@ rm -rf "$sources"
 mkdir -p "$sources/libraries"
 ln "$work/linux.tar.gz" "$sources/linux.tar.gz"
 ln "$work/login/source.tar.xz" "$sources/wpa_supplicant.tar.xz"
-ln "$work/wifi/.config" "$sources/linux.config"
+ln "$work/guest/.config" "$sources/linux.config"
 mkdir "$sources/driver-vm"
 (cd "$here" && tar -c --exclude=target .) | tar -x -C "$sources/driver-vm"
 # Lists of source packages, apart from this machine's own. apt checks Ubuntu's signature.

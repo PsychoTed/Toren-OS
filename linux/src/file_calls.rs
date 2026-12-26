@@ -2215,6 +2215,7 @@ pub mod tests {
             hwcap: 0,
             clock: None,
             release: "5.15.0-toren",
+            memory_cap: None,
         };
         let program = Program {
             file: &file,
