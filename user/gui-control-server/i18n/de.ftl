@@ -2,6 +2,7 @@
 # Desktop (gui-control-server): Baum des Startmenüs, ADR-0031 Abschnitt 2.
 
 menu-group-programs = Programme
+menu-group-linux = Linux-Apps
 menu-group-places = Orte
 menu-group-settings = Einstellungen
 menu-group-power = Energie
@@ -76,6 +77,11 @@ window-trusted-mark = System
 
 # Eine App ist abgestürzt (DOS-202). { $app } ist ihr Name im Menü.
 app-stopped-unexpectedly = { $app } wurde unerwartet beendet
+
+linux-app-running = { $app } läuft bereits
+linux-app-full = { $app } kann nicht starten: Es laufen schon vier Linux-Apps
+linux-app-gone = { $app } ist nicht mehr installiert
+linux-app-failed = { $app } konnte nicht gestartet werden
 
 # Die eigenen Systemdateien werden weggelassen: Der Desktop hielt damit zweimal keine Minute (ADR-0064).
 system-files-skipped = Ihre eigenen Systemdateien sind außer Gebrauch: Der Desktop endete zweimal. Siehe System in Dateien.

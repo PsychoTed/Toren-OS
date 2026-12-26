@@ -3,24 +3,33 @@
 //! `kernel/src/installed_apps.rs`). It says which there are and starts one as `apps run` does. The apps end with it, and
 //! it ends with the desktop.
 //!
+//! It also has an app's icon decoded, in a process of its own (`user/image-decoder`), since the file is a stranger's.
+//!
 //! What an app writes goes to the system's log. Nobody types to it: its input is at its end.
 
 use super::apps::{FOLDER, KIND};
 use super::linux::{
-    Arguments, Desktop, Failed, Keyboard, MEMORY_TIME, Programs, ask, protocol, tell_memory,
+    Arguments, Desktop, Failed, Keyboard, MEMORY_TIME, Programs, ask, protocol, read_file,
+    tell_memory,
 };
 use super::{CHILD, KEYS, Shell};
 use libtoren::wire::MAX_MESSAGE;
 use libtoren::{
-    Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, clock_get, mem_map,
-    process_bind, process_status, startup::Startup, thread_create, window,
+    Deadline, Endpoint, Error, ExitStatus, Handle, KILL_ON_CLOSE, Message, Notification,
+    OwnedHandle, SpawnGrant, clock_get, flags, launch, mem_create, mem_map, process_bind,
+    process_spawn, process_status, rights, startup::Startup, thread_create, window,
 };
 use toren_gui_proto::installed::{
-    App, ID, MAX_ENCODED, Outcome, Request, encode_app, encode_outcome,
+    App, ICON_BYTES, ID, MAX_ENCODED, Outcome, Request, encode_app, encode_icon, encode_outcome,
 };
 
 /// The most apps that it runs at a time: as many as there can be windows of Linux programs.
 const MOST: usize = 4;
+const DECODER: &str = "image-decoder";
+/// The longest file for an icon. The largest that Flathub's apps have are about 20 KiB.
+const ICON_FILE: u64 = 256 * 1024;
+/// The longest that the decoder may take for one.
+const ICON_TIME: u64 = 5_000_000_000;
 /// The bit for requests, which nothing else in this process uses: there are no keys.
 const REQUESTS: u64 = KEYS;
 
@@ -183,11 +192,16 @@ impl Shell {
                 windows = Some(OwnedHandle::from_received(handle));
             }
             let mut out = [0; MAX_ENCODED];
+            let mut icon = None;
             let len = match Request::decode(message.bytes()) {
                 Ok(Request::App(index)) => self.describe(index, &mut out),
                 Ok(Request::Start { layout, id }) => {
                     let outcome = self.start_for_desktop(apps, id, layout, windows);
                     encode_outcome(outcome, &mut out)
+                }
+                Ok(Request::Icon { id }) => {
+                    icon = self.icon(id).ok();
+                    encode_icon(&mut out)
                 }
                 // Not a request: an empty answer.
                 Err(_) => Ok(0),
@@ -196,8 +210,16 @@ impl Shell {
             if let Ok(mut answer) = Message::new(&mut out)
                 && answer.set_len(len.unwrap_or(0)).is_ok()
             {
+                if let Some(icon) = &icon
+                    && answer.push_cap(icon.handle()).is_err()
+                {
+                    continue;
+                }
                 // A desktop that is gone does not stop the worker: the next `recv` does.
-                let _ = token.reply(answer);
+                if token.reply(answer).is_ok() {
+                    // It moved with the answer.
+                    core::mem::forget(icon);
+                }
             }
         }
     }
@@ -216,6 +238,71 @@ impl Shell {
             }
         }
         encode_app(None, out)
+    }
+
+    /// The app's icon, for the desktop to read.
+    #[inline(never)]
+    fn icon(&self, id: &str) -> Result<OwnedHandle, Failed> {
+        let tfs = self.tfs.ok_or(Error::CapDenied)?;
+        let app = self.find_app(id)?;
+        let app = app.as_str();
+        // Flathub's own copy for software centres comes first: it always has this size.
+        let shared = "files/share/app-info/icons/flatpak/64x64";
+        for (folder, end) in [
+            (shared, ".png"),
+            (shared, ".desktop.png"),
+            ("files/share/icons/hicolor/64x64/apps", ".png"),
+        ] {
+            let path = super::apps::text(format_args!("{app}/{folder}/{id}{end}"))?;
+            if let Ok(file) = read_file(tfs, path.as_str(), ICON_FILE)
+                && let Ok(pixels) = self.decode((file.0.handle(), file.1))
+            {
+                return Ok(pixels);
+            }
+        }
+        Err(Failed::File(protocol::ERR_NOT_FOUND))
+    }
+
+    /// The pixels of a PNG file. The decoder gets the file and the place for them, and nothing else.
+    fn decode(&self, (file, len): (Handle, u64)) -> Result<OwnedHandle, Failed> {
+        let launcher = self.launcher.ok_or(Error::CapDenied)?;
+        let spawner = self.spawner.ok_or(Error::CapDenied)?;
+        let (image, image_len) = launch::image(launcher, DECODER)?;
+        // A larger picture does not fit, which the decoder sees.
+        let pixels = mem_create((ICON_BYTES as u64).div_ceil(linux_image::PAGE))?;
+        let grant = |name, handle, rights| SpawnGrant {
+            name,
+            handle,
+            rights,
+            flags: 0,
+        };
+        let sizes = super::apps::text(format_args!("{len} 0"))?;
+        let ended = Notification::create()?;
+        let decoder = process_spawn(
+            spawner,
+            image.handle(),
+            image_len,
+            KILL_ON_CLOSE,
+            &[
+                grant("base-png", file, rights::READ | rights::MAP),
+                grant(
+                    "pixels",
+                    pixels.handle(),
+                    rights::READ | rights::WRITE | rights::MAP,
+                ),
+            ],
+            sizes.as_str(),
+        )?;
+        process_bind(decoder.handle(), Some((Notification(ended.handle()), 1)))?;
+        let deadline = clock_get()?.saturating_add(ICON_TIME);
+        Notification(ended.handle()).wait(Deadline::At(deadline))?;
+        match process_status(decoder.handle())? {
+            Some(ExitStatus::Exited(0)) => {
+                let read = rights::READ | rights::MAP;
+                Ok(pixels.handle().derive(read, flags::TRANSFERABLE)?)
+            }
+            _ => Err(Error::InvalidArgument.into()),
+        }
     }
 
     fn start_for_desktop(
