@@ -147,11 +147,20 @@ it is a timing claim, not a privacy one.
      it, so all machines at or above the cap look alike, while a smaller machine is *not* told it has
      memory it lacks. The flat value was rejected for that reason: telling a 2 or 4 GiB machine it has 8
      would let a page over-commit (a large `ArrayBuffer`, or 10–20 tabs) and crash, since free and
-     available stay real. The cap is **8 GiB** if the measurement shows Chromium is not noticeably worse
-     when a larger machine is told 8 instead of the truth; otherwise **16 GiB**; the true size everywhere
-     is the last resort. The limit is a single value, easy to change, chosen from the NUC measurement
-     (page start, a heavy page, and 10–20 tabs). Free and available memory stay real but never exceed the
-     reported total.
+     available stay real. The cap is **8 GiB**. This rests on a QEMU measurement at 10 GiB — with the cap
+     at 8, all 18 open tabs stayed alive, memory use and process count matched the real-size run, and the
+     JS heap limit was already at its ceiling (~3.5 GiB) at 8 GiB — and on 8 GiB being a large, common
+     `deviceMemory` bucket. It has **not** been measured on real hardware with more than 8 GiB of memory:
+     the test NUC reports ~7 GiB, below the cap, so the cap changes nothing there. The limit is a single
+     value, easy to change if a later measurement on a larger-memory machine shows a cost. Free and
+     available memory stay real but never exceed the reported total.
+   - **Scope and its cost:** the cap is applied to every app — anything launched with more than one
+     folder, which includes any app that can show web pages (a mail client, a help viewer, an Electron
+     app), not only a dedicated browser, so a list of "browsers" that would miss some is avoided — while
+     an ordinary `linux` command keeps its real size. Because the cap only ever lowers the reported total,
+     it can starve no program. Its one cost: a memory-hungry app (Blender, a large Java program) on a
+     machine with more than 8 GiB may size itself for 8 GiB and use less than it could. A per-app manifest
+     field to lift the cap can be added if a program needs it; it is not built in advance.
    - **Fonts:** one fixed font set shipped in every image, and the same metrics, so font-probing and
      text-measuring give the same answer everywhere.
    - **Screen, scale, colour depth:** a common size and scale reported to pages, independent of the
