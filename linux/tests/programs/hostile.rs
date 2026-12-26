@@ -381,6 +381,24 @@ fn attack(kernel: &Kernel, goal: &Goal, is_locked: bool) {
         "capabilities with more rights: {}",
         table.iter().filter(|c| more(c)).count()
     );
+
+    given_up_calls(kernel);
+}
+
+/// The system calls that the lock gives up (ADR-0063 step 6). After the lock each one, called straight from
+/// the runtime's code, must answer NOT_SUPPORTED (9) and do nothing, whatever arguments it is given. A copy
+/// inherits that. Before the lock they answer for another reason (a capability is missing, 2, or the call
+/// takes no handle; 9 only where the kernel was built without the feature, as for machines).
+fn given_up_calls(kernel: &Kernel) {
+    const GIVEN_UP: [u64; 24] = [
+        23, 24, 25, 27, 28, 29, 30, 31, 32, 33, 35, 37, 39, 40, 41, 43, 44, 45, 51, 52, 53, 54, 55,
+        58,
+    ];
+    let given_up: Vec<_> = GIVEN_UP
+        .iter()
+        .map(|call| format!("{call}:{}", kernel.call(*call, [0, 0, 0])))
+        .collect();
+    println!("given-up calls: {}", given_up.join(" "));
 }
 
 /// What no library asks for. The service ends whoever does, so each has a process of its own.
@@ -441,6 +459,49 @@ fn is_whole(kernel: &Kernel) {
     );
 }
 
+/// The per-CPU-copy race of `give_up_syscalls` (ADR-0063 step 6), on 4 CPUs. Each CPU reads a copy of the
+/// given-up mask that the scheduler refreshes only at a switch, so the kernel refuses `give_up_syscalls`
+/// unless the process is alone, as `syscall_redirect` does. This checks: giving up a call while alone takes
+/// (0); the call is then refused (9) on the CPU that did it, on a thread started afterwards (which the
+/// scheduler runs on another CPU with the mask already set), and in a copy; and giving up more while a
+/// second thread runs is refused (9) and does not take, so no other CPU keeps a stale copy.
+pub fn racing() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    const SYS_GIVE_UP: u64 = 59;
+    // A call a confined program gives up (see `given_up_calls`). Once it is given up every attempt returns
+    // NOT_SUPPORTED (9), whatever capabilities the caller holds, so the check does not depend on them.
+    const DROPPED: u64 = 55;
+    let kernel = Kernel::find();
+
+    // Alone, giving up a call takes (0), and the call is then refused (9) on this CPU.
+    println!("give up alone: {}", kernel.call(SYS_GIVE_UP, [1 << DROPPED, 0, 0]));
+    println!("dropped here: {}", kernel.call(DROPPED, [0, 0, 0]));
+
+    // A thread started afterwards runs on another CPU with the mask already set: no window. (A copy
+    // inherits what was given up too; `given_up_calls` already checks that after the lock.)
+    let later = std::thread::spawn(|| Kernel::find().call(DROPPED, [0, 0, 0]));
+    println!("dropped on a later thread: {}", later.join().unwrap());
+
+    // While a second thread runs, giving up calls is refused (9), so no CPU running the process is ever
+    // left a stale copy of the mask. The second thread signals that it is running before this one asks.
+    let running = Arc::new(AtomicBool::new(false));
+    let keep = Arc::new(AtomicBool::new(true));
+    let (there, stop) = (running.clone(), keep.clone());
+    let busy = std::thread::spawn(move || {
+        there.store(true, Ordering::Relaxed);
+        while stop.load(Ordering::Relaxed) {
+            std::hint::spin_loop();
+        }
+    });
+    while !running.load(Ordering::Relaxed) {
+        std::hint::spin_loop();
+    }
+    println!("give up with two threads: {}", kernel.call(SYS_GIVE_UP, [1 << DROPPED, 0, 0]));
+    keep.store(false, Ordering::Relaxed);
+    busy.join().unwrap();
+}
+
 pub fn run() {
     catch_faults();
     fs::write(SECRET, "secret").unwrap();
@@ -485,6 +546,7 @@ pub fn run() {
         // As for every page.
         child("what it starts", NEWPID, || {
             show_table(&kernel.table());
+            given_up_calls(&kernel);
             is_whole(&kernel);
         });
     });

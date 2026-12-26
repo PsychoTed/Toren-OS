@@ -12,7 +12,7 @@
 
 /// ABI-versionen (major, minor). Major 0: inget stabilitetslöfte före 1.0.
 pub const ABI_MAJOR: u64 = 0;
-pub const ABI_MINOR: u64 = 81;
+pub const ABI_MINOR: u64 = 82;
 
 /// Felkoder (docs/ABI.md). Nummer ändras aldrig.
 pub const OK: u64 = 0;
@@ -101,6 +101,8 @@ pub const SYS_PROCESS_CLONE: u64 = 57;
 pub const SYS_WALL_CLOCK_SET: u64 = 58;
 /// Change the access to memory from `mem_map` (ABI 0.48).
 pub const SYS_MEM_PROTECT: u64 = 50;
+/// Give up system calls for good, for this process and every copy (ABI 0.82, ADR-0063 step 6).
+pub const SYS_GIVE_UP_SYSCALLS: u64 = 59;
 /// Virtual machines (ABI 0.51, ADR-0044).
 #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
 pub const SYS_VM_CREATE: u64 = 51;
@@ -146,8 +148,17 @@ pub fn capture_drain() -> alloc::vec::Vec<u8> {
 
 /// Its frame lies under everything a system call does, on a kernel stack of 16 KiB (`sched::STACK_PAGES`).
 /// The handlers with much on the stack are therefore `#[inline(never)]`: inlined, all of them would
-/// count for every call. tests/check-kernel-stack.py measures it in the kernel that ships.
+/// count for every call. tests/check-kernel-stack.py measures it in the kernel that ships, by its symbol,
+/// so it stays one.
+#[inline(never)]
 pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
+    // A process that has given up this call (`give_up_syscalls`, ADR-0063) gets nothing. The mask is this
+    // CPU's copy of the running process's, set by the scheduler; it is 0 for every process that has given up
+    // nothing, so this costs one atomic load in the common case.
+    let given_up = crate::process::given_up_here();
+    if given_up != 0 && nr < 64 && given_up & (1 << nr) != 0 {
+        return (NOT_SUPPORTED, 0);
+    }
     match nr {
         SYS_ABI_VERSION => (OK, (ABI_MAJOR << 32) | ABI_MINOR),
         SYS_EXIT => {
@@ -243,6 +254,13 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
         #[cfg(target_arch = "x86_64")]
         SYS_PROCESS_CLONE => crate::programs::spawn::sys_clone(args[0], args[1], args[2]),
         SYS_MEM_PROTECT => mem_protect(args),
+        SYS_GIVE_UP_SYSCALLS => match args[1..] {
+            [0, 0, 0, 0, 0] => match crate::process::give_up_syscalls(args[0]) {
+                Ok(()) => (OK, 0),
+                Err(()) => (NOT_SUPPORTED, 0),
+            },
+            _ => (INVALID_ARGUMENT, 0),
+        },
         #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
         SYS_VM_CREATE => crate::virtual_guest::vm::sys_create(args),
         #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
