@@ -586,6 +586,7 @@ impl Process {
         if !self.threads.is_empty() {
             self.threads.clear();
             host.end_other_threads();
+            self.files.end_other_waits(host, self.thread.key);
         }
         self.thread.number = self.config.pid;
     }
