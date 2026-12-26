@@ -37,7 +37,7 @@ The reasons are in [docs/DESIGN.md](docs/DESIGN.md).
 |✅|**Secure attention key**|Ctrl+Alt+Del always reaches the real system, never an app|
 |✅|**Random memory layout**|New addresses for the kernel at each boot and for programs at each start|
 |✅|**No memory both writable and executable**|In the kernel and in programs. Linux programs can switch a page from one to the other|
-|🟡|**Sandboxed apps**|The apps on the image run in their own boxes. Linux apps from Flathub can be installed and started with the command `apps`, so far tried only in an emulator|
+|🟡|**Sandboxed apps**|The apps on the image run in their own boxes. Linux apps from Flathub are installed with the command `apps` and started from the Apps menu, so far tried only in an emulator|
 |🟡|**Window frame drawn by the system**|An app cannot draw or hide it, and system dialogs are marked there. It does not show an app's sandbox yet|
 |🟡|**Linux programs without a Linux kernel**|They run unprivileged (ring 3) and see one folder. Text-mode programs with one process so far|
 |🟡|**Drivers outside the kernel**|USB and disk drivers are ordinary programs, but those that use DMA must still be trusted|

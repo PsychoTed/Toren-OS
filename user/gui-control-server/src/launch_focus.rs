@@ -32,7 +32,8 @@ pub enum LaunchFocus {
     /// that has not drawn yet.
     Command {
         ticket: u64,
-        terminal: usize,
+        /// `None`: it was started from the Apps menu.
+        terminal: Option<usize>,
         waiting: u8,
     },
     /// The app is connected in this slot and has not drawn yet.
@@ -66,10 +67,19 @@ impl LaunchFocus {
         {
             *self = Self::Command {
                 ticket,
-                terminal: slot,
+                terminal: Some(slot),
                 waiting: 0,
             };
         }
+    }
+
+    /// The user started an installed app, whose windows come as those of a command with this ticket.
+    pub fn installed(&mut self, ticket: u64) {
+        *self = Self::Command {
+            ticket,
+            terminal: None,
+            waiting: 0,
+        };
     }
 
     /// The command with this ticket opens a window in `slot`. If it is to
@@ -82,7 +92,7 @@ impl LaunchFocus {
                 waiting,
             } if *ticket == by => {
                 *waiting |= 1 << slot;
-                Some(*terminal)
+                *terminal
             }
             _ => None,
         }
@@ -215,6 +225,19 @@ mod tests {
         assert!(launch.first_frame(7, false));
         launch.pressed(Some(7), false, ENTER + 9);
         assert_eq!(launch.opened(1, 6), None);
+        assert!(!launch.first_frame(6, false));
+    }
+
+    #[test]
+    fn an_installed_app_gets_the_focus_and_no_terminal_gets_it_back() {
+        let mut launch = LaunchFocus::default();
+        launch.installed(3);
+        assert_eq!(launch.opened(3, 7), None);
+        assert!(launch.first_frame(7, false));
+        // The user turned to something else while it started.
+        launch.installed(4);
+        launch.cancel();
+        launch.opened(4, 6);
         assert!(!launch.first_frame(6, false));
     }
 

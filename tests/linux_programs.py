@@ -119,6 +119,10 @@ def on_terminal(command, answers=(), **options):
 # What the program of the same name printed on Linux, for a user with a number of four digits.
 PRINTED = Path(__file__).parent.parent / "linux/tests/programs"
 NAMESPACES = (PRINTED / "namespaces.txt").read_text()
+# A program that has locked itself in, was taken over, and calls Toren straight from the runtime's code, past the
+# library (ADR-0063 step 5). Only on Toren. Before the lock it reaches files and the service; after it, every attempt
+# is refused and the ones the library never makes end the process.
+HOSTILE = (PRINTED / "hostile.txt").read_text()
 # What a program looks for that has locked itself in: its secret in the memory of the runtime, in the three parts of it.
 LEFTOVERS = b"""handler: 0
 -- leftovers
@@ -130,6 +134,22 @@ after: [0, 0, 0]
 ended true 0
 ended true 0
 """
+# As an app it has a capability for each of its folders, and keeps only the files that it had open. The numbers are errors
+# of Linux: EBADF, EACCES and ESRCH.
+IN_APP = b"""-- an app
+locked in: true 0 chroot 0 chdir 0 umask 22 storage true
+read a file to read: 11 "of the app\\n"
+more than that: -9
+read a file to read: 12 "the runtime\\n"
+more than that: -9
+write: 3
+read the data: 4 "newa"
+open "/app/share/text": -3
+open "/usr/etc/platform": -3
+open "/home/kept": -3
+ended true 0
+afterwards: Ok("newa")
+"""
 # A script with its own `#!` line, started by its name (`tests/run.sh`), and a file that is no program.
 STARTED = [
     ("linux /linux/bin/hello-script 1 2", b"/bin/hello-script got 2: 1 2\n"),
@@ -138,6 +158,9 @@ STARTED = [
     ("linux /linux/bin/linux-locked-in", (PRINTED / "locked_in.txt").read_bytes()),
     ("linux /linux/bin/linux-locked-in refused", (PRINTED / "locked_in_refused.txt").read_bytes()),
     ("linux /linux/bin/linux-locked-in leftovers", LEFTOVERS),
+    ("apps run org.example.locked", (PRINTED / "locked_in.txt").read_bytes()),
+    ("apps run org.example.locked refused", (PRINTED / "locked_in_refused.txt").read_bytes()),
+    ("apps run org.example.locked app", IN_APP),
     ("linux /linux/script", b"Could not start the Linux program: not a program for Linux on x86-64\n"),
 ]
 
@@ -156,6 +179,57 @@ def told_of_memory(log, type_line):
     right = told.get("MemTotal") == total and total // 4 < told.get("MemAvailable", 0) <= free
     print(f"memory: {total} MiB, {free} free; programs are told {told}", "" if right else ": wrong")
     return right
+
+
+def stayed_confined(log, type_line):
+    """The hostile program (ADR-0063 step 5) goes past the library, straight to Toren's kernel and services, before and
+    after it locks itself in. Returns whether the lock held: nothing it tried after the lock worked."""
+    line = "linux /linux/bin/linux-locked-in hostile"
+    start = len(text(log))
+    type_line(line)
+    output = wait_for(log, start, 90).decode(errors="replace").splitlines()
+    # The service writes a line to the console each time it ends such a process; those interleave with the piped output.
+    shown = [l for l in output[1:] if l and not l.startswith("linux: the service refused")]
+    expected = HOSTILE.splitlines()
+    if shown == expected:
+        print(f"{line}: the lock held, {len(expected)} lines")
+        return True
+    print(f"{line}: differs", *difflib.unified_diff(expected, shown, "golden", "Toren", lineterm=""), sep="\n")
+    return False
+
+
+# The per-CPU-copy race of give_up_syscalls (ADR-0063 step 6) on 4 CPUs: giving up a call alone takes (0) and it
+# is then refused (9) here, on a thread started afterwards, and in a copy; giving up while a second thread runs is
+# refused (9), so no CPU ever keeps a stale copy of the mask. 9 is NOT_SUPPORTED.
+RACING = """give up alone: 0
+dropped here: 9
+dropped on a later thread: 9
+give up with two threads: 9"""
+
+
+def raced_safely(log, type_line):
+    """give_up_syscalls is refused unless the process is alone, so a thread on another CPU cannot keep a stale
+    per-CPU copy of the mask and make a given-up call after the call returned. Returns whether that held."""
+    line = "linux /linux/bin/linux-locked-in racing"
+    start = len(text(log))
+    type_line(line)
+    output = wait_for(log, start, 90).decode(errors="replace").splitlines()
+    # The service may write a line each time it ends a process; those interleave with the piped output.
+    shown = [l for l in output[1:] if l and not l.startswith("linux: the service refused")]
+    expected = RACING.splitlines()
+    if shown == expected:
+        print(f"{line}: the mask never races, {len(expected)} lines")
+        return True
+    print(f"{line}: differs", *difflib.unified_diff(expected, shown, "golden", "Toren", lineterm=""), sep="\n")
+    return False
+
+
+def confined(log, type_line):
+    """The confinement tests of ADR-0063 (the `linux-confine` case): the hostile escape test (step 5) and the
+    give_up_syscalls per-CPU-copy race (step 6). They run in a case of their own, not in `linux-shell`, because
+    the hostile program sweeps the whole capability table and that is too slow under TCG to share the shell
+    case's time budget. Returns whether all held."""
+    return stayed_confined(log, type_line) and raced_safely(log, type_line)
 
 
 def in_shell(log, type_line, disk):
@@ -357,6 +431,8 @@ def main():
                 return 1 if typed_to(log, type_line, send, on_linux) else 0
             if sys.argv[5:] == ["shell"]:
                 return 0 if in_shell(log, type_line, disk) else 1
+            if sys.argv[5:] == ["confine"]:
+                return 0 if confined(log, type_line) else 1
             if sys.argv[5:] == ["wine"]:
                 return 0 if in_wine(log, type_line, disk) else 1
             start = len(text(log))

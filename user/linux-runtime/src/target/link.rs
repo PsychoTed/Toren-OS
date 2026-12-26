@@ -45,9 +45,9 @@ pub const LOST: u32 = 6;
 /// which can be less than asked for. Empty, and without a capability, if there is none.
 pub const MAP: u32 = 7;
 pub const MAP_REQUEST: usize = 25;
-/// Only from a confined process, and once: the capability for the files that it may use (ADR-0063, point 4), instead of the one
-/// for the folder. The service keeps it in step with what the process holds. Without a capability if there is
-/// none.
+/// Only from a confined process, and once: the capabilities for the files that it may use (ADR-0063, point 4), one for each of its
+/// folders, instead of those for the folders themselves. The service keeps them in step with what the process holds. Without
+/// capabilities if one is missing.
 pub const DOOR: u32 = 8;
 
 /// In a process's notification: there may be something for a thread that waits.
@@ -175,13 +175,13 @@ impl Link {
         found
     }
 
-    /// The way to the files that this process, which is confined, may use.
-    fn door(&mut self) -> Option<OwnedHandle> {
-        let mut door = None;
+    /// The ways to the files that this process, which is confined, may use.
+    fn doors(&mut self) -> Vec<OwnedHandle> {
+        let mut doors = Vec::new();
         self.ask(DOOR, &[], None, |_, caps| {
-            door = caps.next().map(OwnedHandle::from_received);
+            doors.extend(caps.map(OwnedHandle::from_received));
         });
-        door
+        doors
     }
 
     fn lost(&mut self, process: u32) {
@@ -260,29 +260,30 @@ impl Shared {
                 self.disk
                     .set_services(services.map(|files| FileService(Endpoint(files))));
             }
-            None => self.use_door(),
+            None => self.use_doors(),
         }
         self.alone = false;
         self.signals = true;
     }
 
-    /// Take away what [`Host::confine`](toren_linux::Host::confine) says at the service, and get the way to these files
-    /// instead of the one to all. The caller closes that.
+    /// Take away what [`Host::confine`](toren_linux::Host::confine) says at the service, and get the ways to these files
+    /// instead of those to all. The caller closes them.
     pub fn confine(&mut self, files: Vec<FileAccess>) {
         self.alone = false;
         self.member.confine(files);
-        self.use_door();
+        self.use_doors();
         self.disk.wipe();
     }
 
-    fn use_door(&mut self) {
-        let Some(door) = self.link().door() else {
+    fn use_doors(&mut self) {
+        let doors = self.link().doors();
+        if doors.len() != self.disk.services().len() {
             super::fail("a program that locked itself in cannot have its files");
-        };
+        }
+        // They stay as long as the process.
+        let doors = doors.into_iter().map(core::mem::ManuallyDrop::new);
         self.disk
-            .set_services([FileService(Endpoint(door.handle()))]);
-        // It stays as long as the process.
-        core::mem::forget(door);
+            .set_services(doors.map(|door| FileService(Endpoint(door.handle()))));
     }
 
     /// This is the process of the program that the shell started.

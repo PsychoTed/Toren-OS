@@ -28,7 +28,7 @@ use libtoren::{
     clock_get, debug_write, flags, process_bind, process_kill, process_status, random_fill, rights,
 };
 use linux_image::input::KEYS;
-use linux_image::places::GRANTS;
+use linux_image::places::{GRANTS, MOST};
 use toren_linux::shared::Group;
 use toren_linux::{Node, Server};
 use toren_wayland::Layout;
@@ -52,13 +52,14 @@ struct Place {
     answer: Vec<u8>,
     fetched: usize,
     /// Of a confined process, once it asked for it.
-    door: Option<Door>,
+    doors: Option<Doors>,
 }
 
 /// To single files at the file service (`TREE_DOOR`).
-struct Door {
-    number: u64,
-    /// What it leads to: whether to read, and whether to write.
+struct Doors {
+    /// One for each of the programs' folders.
+    numbers: Vec<u64>,
+    /// What they lead to: whether to read, and whether to write.
     files: BTreeMap<Node, (bool, bool)>,
 }
 
@@ -72,7 +73,7 @@ impl Place {
             request: Vec::new(),
             answer: Vec::new(),
             fetched: 0,
-            door: None,
+            doors: None,
         }
     }
 }
@@ -109,7 +110,7 @@ enum WindowServer {
 struct Answer {
     op: u32,
     len: usize,
-    caps: [Option<OwnedHandle>; 2],
+    caps: [Option<OwnedHandle>; MOST],
 }
 
 /// Of this process's capabilities, those that are not for programs' processes and files in memory: up to 4 for each of the
@@ -254,7 +255,7 @@ fn answer_all(requests: Endpoint) -> Result<Infallible, Error> {
                 Answer {
                     op: REFUSED,
                     len: 0,
-                    caps: [None, None],
+                    caps: Default::default(),
                 }
             });
         let mut buf = [0; MAX_MESSAGE];
@@ -282,7 +283,7 @@ impl Service {
         let mut answer = Answer {
             op,
             len: 0,
-            caps: [None, None],
+            caps: Default::default(),
         };
         match op {
             MORE | LAST => {
@@ -299,7 +300,7 @@ impl Service {
                     place.fetched = 0;
                     answer.len = total.len() + place.fetch(rest);
                     // Before it hears that it has a file, or that another one may have it for itself.
-                    self.update_door(process);
+                    self.update_doors(process);
                 }
             }
             REST => answer.len = place.fetch(reply),
@@ -319,7 +320,7 @@ impl Service {
                 let keep = Notification(wake.handle());
                 self.places
                     .insert(new, Place::new(keep, Some(wake), process));
-                answer.caps = [Some(ask), Some(theirs)];
+                answer.caps = [Some(ask), Some(theirs), None, None];
             }
             STARTED => {
                 let (new, _) = number(payload)?;
@@ -350,14 +351,21 @@ impl Service {
                 }
             }
             DOOR => {
-                if place.door.is_some() || self.group.confined_files(process).is_none() {
+                if place.doors.is_some() || self.group.confined_files(process).is_none() {
                     return None;
                 }
-                if let Some((number, door)) = self.group.files().service().door() {
-                    let files = BTreeMap::new();
-                    place.door = Some(Door { number, files });
-                    self.update_door(process);
-                    answer.caps[0] = Some(door);
+                let disk = self.group.files();
+                let opened: Vec<_> = disk.services().map_while(FileService::door).collect();
+                let is_complete = opened.len() == disk.services().len();
+                let (numbers, doors): (_, Vec<_>) = opened.into_iter().unzip();
+                // Those that are there close with the process.
+                let files = BTreeMap::new();
+                place.doors = Some(Doors { numbers, files });
+                if is_complete {
+                    self.update_doors(process);
+                    for (cap, door) in answer.caps.iter_mut().zip(doors) {
+                        *cap = Some(door);
+                    }
                 }
             }
             _ => return None,
@@ -365,26 +373,29 @@ impl Service {
         Some(answer)
     }
 
-    /// Let the door of `process` lead to what it may use now, and to nothing else.
-    fn update_door(&mut self, process: u32) {
+    /// Let the doors of `process` lead to what it may use now, and to nothing else.
+    fn update_doors(&mut self, process: u32) {
         let place = self.places.get_mut(&process);
-        let Some(door) = place.and_then(|place| place.door.as_mut()) else {
+        let Some(doors) = place.and_then(|place| place.doors.as_mut()) else {
             return;
         };
         let now = self.group.confined_files(process).unwrap_or_default();
         let disk = self.group.files();
         let gone = |file: &Node, _: &mut (bool, bool)| !now.contains_key(file);
-        for (file, _) in door.files.extract_if(.., gone) {
+        for (file, _) in doors.files.extract_if(.., gone) {
             // This fails only when all files are lost.
-            let _ = disk.set_door_file(door.number, file, false, false);
+            let _ = disk.set_door_file(&doors.numbers, file, false, false);
         }
         for (file, access @ (read, write)) in now {
-            if door.files.get(&file) == Some(&access) {
+            if doors.files.get(&file) == Some(&access) {
                 continue;
             }
             // If there is no room, the process can still ask this service for it.
-            if disk.set_door_file(door.number, file, read, write).is_ok() {
-                door.files.insert(file, access);
+            if disk
+                .set_door_file(&doors.numbers, file, read, write)
+                .is_ok()
+            {
+                doors.files.insert(file, access);
             }
         }
     }
@@ -429,9 +440,13 @@ impl Service {
         gone.retain(|number| *number != 0);
         gone.push(process);
         for process in gone {
-            let door = self.places.remove(&process).and_then(|place| place.door);
-            if let Some(door) = door {
-                let _ = self.group.files().close_door(door.number);
+            let place = self.places.remove(&process);
+            let doors = place.and_then(|place| place.doors);
+            for (place, door) in doors
+                .iter()
+                .flat_map(|doors| doors.numbers.iter().enumerate())
+            {
+                let _ = self.group.files().close_door(place, *door);
             }
             self.group.process_ended(process);
         }
