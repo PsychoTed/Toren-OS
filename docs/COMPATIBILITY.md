@@ -644,7 +644,28 @@ file and threads, and makes code while it runs (`linux/tests/programs/windows.rs
 Linux machine, with the smallest `C:` drive that Wine accepts and without its background programs.
 
 The same program runs on Toren in QEMU, with the same `C:` drive, directly in the terminal (the case `linux-wine`,
-[TESTING.md](TESTING.md)). It has not run on a real computer yet. For the terminal Wine needs its `conhost.exe`, on Linux too, and that needs seven more
+[TESTING.md](TESTING.md)).
+
+With all its background programs Wine also runs `cmd.exe` there, unchanged from Ubuntu: a batch file with loops, pipes and an exit status, the registry, which is still
+there when Wine starts again, and `ipconfig`. Tried by hand in the same way (2026-12-26, 4 GiB of memory): `hostname`, `whoami`, `findstr`, `fc`, `where`, `xcopy`, `attrib`, `net start`,
+`sc`, `tasklist`, `taskkill`, `wmic`, `systeminfo`, `reg export`, `cscript` with JScript and VBScript, and `msiexec`. They print what they print on Linux, but for the names and sizes of the machine, and
+for background programs that had already ended for lack of work. Nothing of this has run on a real computer yet.
+
+What stopped Wine, in the order in which it showed:
+
+1. Signals to single threads of other programs, by which `wineserver` reaches the threads of Windows programs. Without them it crashed at the end and lost the registry.
+2. Memory. Wine with its background programs takes about 550 MiB, so 768 MiB in the computer is enough and 512 MiB is not.
+3. `sched_setaffinity`, only a complaint.
+4. The list of network interfaces, without which `ipconfig` waited forever.
+
+What is left:
+
+* Speed. In QEMU without hardware virtualization Wine's first Windows program takes a minute to start, and each one after it about 15 seconds. The test's batch
+  file takes about 90 seconds with the start of Wine, and on Linux under 3. How much of that is QEMU is not known before it has run on a real computer.
+* Wine's own first start, which makes the `C:` drive (700 MB), works in the library's tests, in 54 seconds instead of 4. Not tried on Toren.
+* 32-bit Windows programs, windows, sound and graphics cards have not been tried.
+
+For the terminal Wine needs its `conhost.exe`, on Linux too, and that needs seven more
 DLLs.
 
 Measured on Linux with Wine 9.0 from Ubuntu 24.04 and a program

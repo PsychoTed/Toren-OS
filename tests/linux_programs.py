@@ -198,18 +198,24 @@ def as_text(output):
 
 
 def in_wine(log, type_line, disk):
-    """Start the Windows program on Linux and on Toren. Returns whether they agreed."""
+    """Start the Windows program, and then Wine's command prompt with its background programs, on Linux and on Toren.
+    Returns whether they agreed."""
+    alone = the_same_in_wine(log, type_line, disk, "w", "run", "status 3")
+    return the_same_in_wine(log, type_line, disk, "full", "services", '"Name"="kept"') and alone
+
+
+def the_same_in_wine(log, type_line, disk, prefix, script, last):
+    """Run `script` on Linux and on Toren, with Wine's drive in `prefix`. It ends with the line `last`."""
     folder = Path(tempfile.mkdtemp())
-    shutil.copytree(disk / "w", folder / "w", symlinks=True)
-    native, status = on_terminal([BUSYBOX, "sh", disk.resolve() / "run"], env={}, cwd=folder)
+    shutil.copytree(disk / prefix, folder / prefix, symlinks=True)
+    native, status = on_terminal([BUSYBOX, "sh", disk.resolve() / script], env={}, cwd=folder)
     theirs = as_text(native)
-    line = "linux /linux/usr/bin/busybox sh run"
+    line = f"linux /linux/usr/bin/busybox sh {script}"
     start = len(text(log))
     type_line(line)
     began = time.monotonic()
-    ours = as_text(wait_for(log, start, 150))[1:]
-    # The program ends with status 3.
-    if ours == theirs and status == 0 and theirs[-1] == "status 3":
+    ours = as_text(wait_for(log, start, 300))[1:]
+    if ours == theirs and status == 0 and theirs[-1] == last:
         print(f"{line}: {len(theirs)} lines, the same as on Linux, after {time.monotonic() - began:.0f} s")
         return True
     print(f"{line}: differs", *difflib.unified_diff(theirs, ours, "Linux", "Toren", lineterm=""), sep="\n")

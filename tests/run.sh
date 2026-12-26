@@ -536,6 +536,11 @@ run_case_once() {
     elif [[ "$name" = high-memory ]]; then
         machine=q35,max-ram-below-4g=2G
         memory=5G
+    elif [[ "$name" = linux-wine ]]; then
+        # With 512 MiB Wine's background programs leave no room for others.
+        memory=768M
+        # It took 109 s alone and 171 s beside others.
+        local TIMEOUT=$((2 * TIMEOUT))
     elif [[ "$name" = ram-sparse ]]; then
         machine=q35,max-ram-below-4g=2G
         memory=16G
@@ -726,7 +731,9 @@ run_case_once() {
         [[ "$name" = linux-windows ]] && files="$LINUX_WINDOWS"
         [[ "$name" = linux-gtk ]] && files="$LINUX_GTK"
         rm -f "$tfs_disk" "$pool"
-        TFS_LINUX_BLOCKS=32768 TFS_LINUX_FOLDER="$PWD/$files" TFS_LINUX_POOL="$PWD/$pool" cargo test --locked --quiet \
+        local blocks=32768
+        [ "$name" = linux-wine ] && blocks=81920
+        TFS_LINUX_BLOCKS=$blocks TFS_LINUX_FOLDER="$PWD/$files" TFS_LINUX_POOL="$PWD/$pool" cargo test --locked --quiet \
             --release --manifest-path user/Cargo.toml -p tfs-server write_linux_test_pool -- --ignored \
             > "$OUT/$name-pool.log" 2>&1 || return 1
         python3 -I tests/gpt_disk.py sealed "$tfs_disk" "$pool" || return 1
