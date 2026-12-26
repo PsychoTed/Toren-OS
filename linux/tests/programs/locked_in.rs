@@ -669,6 +669,7 @@ fn main() {
         Some("refused") => refused(),
         Some("app") => return app(),
         Some("hostile") => return hostile::run(),
+        Some("racing") => return hostile::racing(),
         Some(_) => return leftovers(),
         None => {
             child("Chromium's zygote", NEWUSER | NEWNET, zygote);

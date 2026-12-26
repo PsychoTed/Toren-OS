@@ -7,4 +7,6 @@ folder, no network) now calls this to give up the two dozen calls it no longer n
 enforced in the kernel. The hostile test (step 5) checks that each dropped call is refused after the lock, in the locked
 process and in a copy it starts. The call is refused unless the process has a single thread (as `syscall_redirect` already
 requires), so that no thread of it on another CPU can keep a stale per-CPU copy of the mask and still make a given-up call
-after the call returned; later threads and copies inherit the mask.
+after the call returned; later threads and copies inherit the mask. A test on 4 CPUs (`linux-locked-in racing`) checks
+that: giving up a call while alone takes and the call is then refused here and on a thread started afterwards, and giving
+up while a second thread runs is refused.
