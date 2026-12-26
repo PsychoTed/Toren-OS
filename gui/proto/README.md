@@ -1,6 +1,6 @@
 # GUI control protocol
 
-Protocol 2, version 20, with the 16-byte little-endian IPC header. Length counts
+Protocol 2, version 21, with the 16-byte little-endian IPC header. Length counts
 bytes after the header. Flags and padding are zero. The first eight payload
 bytes carry the connection generation.
 
@@ -296,6 +296,7 @@ for exactly the chosen object.
 | 47 | Client to compositor | Home | as 35 (protocol 15) |
 | 51 | Client to compositor | OpenInApp | as 35, read only, name = the path below the home, at most 319 bytes (protocol 18), or from the root with a `/` in front (protocol 19) |
 | 52 | Client to compositor | System | as 35 (protocol 19) |
+| 55 | Client to compositor | StartFile | as 51 (protocol 21) |
 | 39 | Compositor to client | PickStarted | serial u64 (nonzero) |
 | 40 | Compositor to client | FileChosen | serial u64, kind u32 (File 0, Folder 1), name length u32, then the name; one capability in IPC slot zero |
 | 41 | Compositor to client | PickEnded | serial u64, reason u64 (Done 0, Cancelled 1, NotAllowed 2, Unavailable 3) |
@@ -349,6 +350,10 @@ System (op 52, version 19, ADR-0045 section 10) asks for the root folder
 of the volume, read-only, under the same grant and the same switch as Home.
 What is left out of Home is left out here too, as are the powerbox's own
 records and saved passwords.
+
+StartFile (op 55, version 21, ADR-0045 section 8) asks to start the program in a
+file. The powerbox asks the user first. The answer is `StateRequested` or a
+rejection, and the app hears nothing more: the desktop tells the user how it went.
 
 The texts are not part of the decoded enums: `ClientEvent::Pick` holds the
 kind and flags, `CompositorEvent::FileChosen` the serial and kind. The

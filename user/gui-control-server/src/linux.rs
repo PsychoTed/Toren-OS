@@ -8,7 +8,8 @@ use toren_gui_proto::{MAX_TITLE_BYTES, Title};
 /// the system's dialogs.
 const MOST: u32 = 4;
 /// Before every title of theirs, so that none of them can look like one of Toren's own.
-const MARK: &str = "Linux: ";
+pub const MARK: &str = "Linux";
+const AFTER_MARK: &str = ": ";
 
 /// The slot for one more window, when the slots in `linux` (a bit each) have theirs. Never the terminal's.
 pub fn free_slot(linux: u8, free: impl Fn(usize) -> bool) -> Option<usize> {
@@ -17,15 +18,18 @@ pub fn free_slot(linux: u8, free: impl Fn(usize) -> bool) -> Option<usize> {
     room.then(|| slots.rev().find(|slot| free(*slot))).flatten()
 }
 
-/// The title with the mark. One that is too long loses its end.
-pub fn title(own: &Title) -> Title {
+/// `mark`, a colon and the title. One that is too long loses its end.
+pub fn title(own: &Title, mark: &str) -> Title {
     let own = own.as_str();
-    let end = own.floor_char_boundary(MAX_TITLE_BYTES - MARK.len());
+    let mark = &mark[..mark.floor_char_boundary(MAX_TITLE_BYTES - AFTER_MARK.len())];
     let mut bytes = [0; MAX_TITLE_BYTES];
-    let (mark, rest) = bytes.split_at_mut(MARK.len());
-    mark.copy_from_slice(MARK.as_bytes());
-    rest[..end].copy_from_slice(&own.as_bytes()[..end]);
-    let whole = core::str::from_utf8(&bytes[..MARK.len() + end]);
+    let mut len = 0;
+    for part in [mark, AFTER_MARK, own] {
+        let end = part.floor_char_boundary(MAX_TITLE_BYTES - len);
+        bytes[len..len + end].copy_from_slice(&part.as_bytes()[..end]);
+        len += end;
+    }
+    let whole = core::str::from_utf8(&bytes[..len]);
     whole
         .ok()
         .and_then(|title| Title::new(title).ok())
@@ -47,9 +51,14 @@ mod tests {
 
     #[test]
     fn titles_have_the_mark() {
-        let marked = |text: &str| title(&Title::new(text).unwrap());
+        let marked = |text: &str| title(&Title::new(text).unwrap(), MARK);
         assert_eq!(marked("flower").as_str(), "Linux: flower");
         assert_eq!(marked("").as_str(), "Linux: ");
+        let unknown = |mark| title(&Title::new("a").unwrap(), mark);
+        for mark in crate::i18n::all("linux-file-title") {
+            assert_eq!(unknown(mark).as_str(), format!("{mark}: a"));
+        }
+        assert!(unknown(&"å".repeat(200)).as_str().ends_with(": "));
         let long = marked(&"å".repeat(64));
         assert_eq!(long.as_str(), format!("Linux: {}", "å".repeat(60)));
     }

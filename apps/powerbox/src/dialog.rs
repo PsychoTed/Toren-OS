@@ -302,7 +302,8 @@ impl<F: Folders> Dialog<F> {
             | PickKind::AppData
             | PickKind::Home
             | PickKind::System
-            | PickKind::OpenInApp => self.finish(Outcome::Cancelled),
+            | PickKind::OpenInApp
+            | PickKind::StartFile => self.finish(Outcome::Cancelled),
         }
     }
 

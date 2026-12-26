@@ -16,6 +16,8 @@ extern crate alloc;
 #[cfg(any(target_os = "none", test))]
 mod appdata;
 #[cfg(any(target_os = "none", test))]
+mod ask;
+#[cfg(any(target_os = "none", test))]
 mod dialog;
 #[cfg(any(target_os = "none", test))]
 mod page;
