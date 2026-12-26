@@ -4,7 +4,7 @@ use crate::rect::Rect;
 
 const MAX_RADIUS: usize = 16 * 4;
 const SHADOW: u32 = 8;
-pub const DAMAGE_MARGIN: u32 = 6 + SHADOW;
+pub const DAMAGE_MARGIN: u32 = crate::placement::FRAME + SHADOW;
 
 // A row is a Q8 boundary instead of a run of transparent pixels, a partial
 // pixel and a run of solid ones. Even at 400% a mask takes at most 128 bytes.
