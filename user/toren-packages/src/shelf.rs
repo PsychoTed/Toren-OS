@@ -2,7 +2,7 @@
 //! Everything that the server has, to look at and to search. All of it is fetched at once and searched on this machine, so the
 //! server does not learn what somebody looks for or looks at.
 
-use crate::{Disk, Error, Kind, PROCESSOR, Packages, Result, Server, VERIFIED};
+use crate::{Disk, Error, Kind, PROCESSOR, Packages, Result, Server, VERIFIED, newer};
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
@@ -101,13 +101,18 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
         Ok(read())
     }
 
-    /// The installed apps in the same form.
+    /// The installed apps in the same form, and which are older than what the last list has.
     pub fn installed_shelf(&mut self) -> Result<String> {
         let mut out = String::new();
+        let list = self.kept_list()?;
         for app in self.installed()? {
             begin(&mut out, &app.id);
             write(&mut out, toren_shelf::VERSION, &app.version);
             write(&mut out, toren_shelf::RUNTIME, &app.runtime);
+            let bytes = list.as_ref().map(|list| newer(list, &app)).transpose()?;
+            if let Some(bytes) = bytes.flatten() {
+                write(&mut out, toren_shelf::OUTDATED, bytes);
+            }
         }
         Ok(out)
     }

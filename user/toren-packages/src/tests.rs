@@ -29,6 +29,8 @@ struct Files {
     asked: Vec<String>,
     /// Sent instead of the file.
     instead: BTreeMap<String, Vec<u8>>,
+    /// Whether it has the newer version of the app.
+    is_newer: bool,
     /// Hangs up after so many files.
     ends: Option<usize>,
 }
@@ -47,7 +49,10 @@ impl Server for Files {
         let data = match self.instead.get(path) {
             Some(data) => data.clone(),
             None => {
-                fs::read(fixture().join("repository").join(path)).map_err(|_| Error::Server(404))?
+                let newer = self.is_newer.then_some("newer").into_iter();
+                let mut places = newer.chain(["repository"]);
+                let data = places.find_map(|place| fs::read(fixture().join(place).join(path)).ok());
+                data.ok_or(Error::Server(404))?
             }
         };
         assert!(data.len() as u64 <= most, "{path}");
@@ -74,6 +79,8 @@ struct Memory {
     /// Changes that are left before the disk fails.
     changes: Option<usize>,
     free: u64,
+    /// Files that a program has.
+    used: Option<Node>,
 }
 
 impl Memory {
@@ -84,6 +91,7 @@ impl Memory {
             known: VecDeque::new(),
             changes: None,
             free: 1 << 40,
+            used: None,
         }
     }
 
@@ -240,6 +248,20 @@ impl Disk for &mut Memory {
         Ok(())
     }
 
+    fn is_used(&mut self, folder: Node) -> Result<bool> {
+        self.thing(folder);
+        let mut ahead = vec![folder];
+        while let Some(node) = ahead.pop() {
+            if self.used == Some(node) {
+                return Ok(true);
+            }
+            if let Thing::Folder(names) = &self.things[&node] {
+                ahead.extend(names.values());
+            }
+        }
+        Ok(false)
+    }
+
     fn save(&mut self) -> Result<()> {
         self.change()
     }
@@ -380,8 +402,91 @@ fn an_older_version_is_replaced() {
     (&mut disk)
         .rename(folder, &version, folder, "0123456789abcdef")
         .unwrap();
+    let outdated = |disk: &mut Memory| {
+        // The window learns it without a question to the server.
+        let (shelf, asked) = with(disk, Files::default(), |p| p.installed_shelf().unwrap());
+        assert!(asked.is_empty());
+        let bytes = toren_shelf::apps(&shelf).next().unwrap().outdated();
+        let found = with(disk, Files::default(), |p| p.outdated()).0.unwrap();
+        assert_eq!(found.is_empty(), bytes.is_none());
+        bytes
+    };
+    let of_app = outdated(&mut disk).unwrap();
+    assert!(of_app > 0);
     assert_eq!(install(&mut disk, HELLO), Ok(true));
     assert_eq!(disk.folder_names(&format!("/linux/{HELLO}")), [version]);
+    assert_eq!(outdated(&mut disk), None);
+
+    // A newer runtime alone is something newer too.
+    let place = [RUNTIMES, PLATFORM];
+    let (folder, _) = with(&mut disk, Files::default(), |p| p.find_folder(&place, "1"));
+    let folder = folder.unwrap().unwrap();
+    let (version, _) = expected("runtime/org.example.Platform");
+    (&mut disk)
+        .rename(folder, &version, folder, "0123456789abcdef")
+        .unwrap();
+    assert_ne!(outdated(&mut disk), None);
+    assert_eq!(install(&mut disk, HELLO), Ok(true));
+    assert_eq!(outdated(&mut disk), None);
+}
+
+#[test]
+fn a_newer_version_is_fetched_and_never_an_older_one() {
+    let newer = || Files {
+        is_newer: true,
+        ..Files::default()
+    };
+    let mut disk = Memory::new();
+    assert_eq!(install(&mut disk, HELLO), Ok(true));
+    assert_eq!(install(&mut disk, OTHER), Ok(true));
+    let text = |disk: &mut Memory| {
+        let names = disk.folder_names(&format!("/linux/{HELLO}"));
+        let [version] = &names[..] else {
+            panic!("{names:?}")
+        };
+        let share = [APPS, HELLO, version, "files", "share"];
+        let file = with(disk, newer(), |p| p.find_folder(&share, "text")).0;
+        let mut disk = disk;
+        disk.read(file.unwrap().unwrap(), 100).unwrap()
+    };
+    assert_eq!(text(&mut disk), b"Hello, world\n");
+    let outdated = with(&mut disk, newer(), |p| p.outdated()).0;
+    assert_eq!(outdated, Ok(vec![HELLO.into()]));
+    let (updated, asked) = with(&mut disk, newer(), |p| p.install(HELLO, &mut |_| ()));
+    assert_eq!(updated, Ok(true));
+    // Its runtime is the same, and is not fetched again.
+    let deltas = asked.iter().filter(|path| path.ends_with("superblock"));
+    assert_eq!(deltas.count(), 1);
+    assert_eq!(text(&mut disk), b"Hello again, world\n");
+    assert_eq!(with(&mut disk, newer(), |p| p.outdated()).0, Ok(vec![]));
+    assert_eq!(install(&mut disk, HELLO), Err(Error::Old));
+}
+
+/// Who has started an app keeps its files until it ends, whatever happens to the app meanwhile.
+#[test]
+fn an_app_that_runs_keeps_its_files() {
+    let mut disk = Memory::new();
+    assert_eq!(install(&mut disk, HELLO), Ok(true));
+    let (version, files) = expected("app/org.example.Hello");
+    let place = [APPS, HELLO];
+    let (app, _) = with(&mut disk, Files::default(), |p| {
+        p.find_folder(&place, &version)
+    });
+    let app = app.unwrap().unwrap();
+    disk.used = (&mut disk).lookup(app, "files").unwrap();
+
+    assert_eq!(remove(&mut disk, HELLO), Ok(()));
+    assert!(installed(&mut disk).is_empty());
+    let kept = format!("/.old/0/{version}");
+    assert_eq!(below(&disk, &kept), files);
+    // Its runtime has nobody. Something else can come and go.
+    assert_eq!(install(&mut disk, HELLO), Ok(true));
+    assert_eq!(remove(&mut disk, HELLO), Ok(()));
+    assert_eq!(below(&disk, &kept), files);
+
+    disk.used = None;
+    with(&mut disk, Files::default(), |p| p.clean()).0.unwrap();
+    assert!(below(&disk, "/.old").is_empty());
 }
 
 /// Whatever is interrupted, a folder at an app's place is whole, and the next command goes well.

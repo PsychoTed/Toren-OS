@@ -7,9 +7,9 @@ use crate::files::{Disk, Service as Channel};
 use crate::protocol::{
     ERR_BUSY, ERR_DENIED, ERR_GRANTS_FULL, ERR_LOST, ERR_MALFORMED, KIND_FILE, MAP_OR_COPY,
     RIGHT_READ, RIGHT_WRITE, SHARED_BYTES, TREE_ADD_NAME, TREE_CLOSE_DOOR, TREE_CREATE,
-    TREE_CREATE_LINK, TREE_DOOR_FILE, TREE_HOLD, TREE_LIST, TREE_LOOKUP, TREE_MAP, TREE_MODIFIED,
-    TREE_PAGES, TREE_PERMISSIONS, TREE_READ, TREE_READ_SHARED, TREE_REMOVE, TREE_RENAME, TREE_SIZE,
-    TREE_STAT, TREE_SYNC, TREE_WRITE,
+    TREE_CREATE_LINK, TREE_DOOR_FILE, TREE_HOLD, TREE_IN_USE, TREE_LIST, TREE_LOOKUP, TREE_MAP,
+    TREE_MODIFIED, TREE_PAGES, TREE_PERMISSIONS, TREE_READ, TREE_READ_SHARED, TREE_REMOVE,
+    TREE_RENAME, TREE_SIZE, TREE_STAT, TREE_SYNC, TREE_WRITE,
 };
 use crate::service::doors::{MAX_DOOR_FILES, MAX_DOORS};
 use crate::service::kept::Lent;
@@ -170,6 +170,39 @@ fn one_at_a_time_installs() {
     service.open_tree(1, b"/apps/linux", 5, false).unwrap();
     service.close_tree(0);
     service.open_tree(0, b"/apps", 5, false).unwrap();
+}
+
+/// What installs apps does not take away the files of one that runs.
+#[test]
+fn a_folder_that_a_program_has_is_in_use_wherever_it_is_moved() {
+    let shared = service();
+    let mut files = open(&shared, 0);
+    let root = files.root();
+    let folder = |files: &mut Disk<Client>, above, name| {
+        files.create(above, name, Kind::Folder, 0o755).unwrap()
+    };
+    let app = folder(&mut files, root, b"app");
+    let inner = folder(&mut files, app, b"files");
+    let other = folder(&mut files, root, b"other");
+    let is_used = |id, node: u64| request(&shared, id, TREE_IN_USE, &[&node.to_le_bytes()]);
+    let answer = |used| (TREE_IN_USE, Vec::from([u8::from(used)]));
+    // One's own tree does not count.
+    assert_eq!(is_used(0, app), answer(false));
+    shared
+        .borrow_mut()
+        .0
+        .open_tree(1, b"/linux/app/files", 5, true)
+        .unwrap();
+    files.rename(root, b"app", other, b"old").unwrap();
+    for (node, used) in [(app, true), (inner, true), (other, true), (root, true)] {
+        assert_eq!(is_used(0, node), answer(used));
+    }
+    let empty = folder(&mut files, app, b"empty");
+    assert_eq!(is_used(0, empty), answer(false));
+    // It learns nothing of what it does not know.
+    assert_eq!(is_used(1, root), refused(ERR_NOT_FOUND));
+    shared.borrow_mut().0.close_tree(1);
+    assert_eq!(is_used(0, app), answer(false));
 }
 
 /// What was removed stays for those who hold it, whoever removed it, and leaves nothing behind.

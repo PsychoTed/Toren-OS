@@ -102,6 +102,15 @@ struct Found {
     is_listed: bool,
 }
 
+/// What the user last asked for from here.
+#[derive(Clone)]
+enum Ordered {
+    /// To install or remove the app.
+    App(String),
+    Update(String),
+    UpdateAll,
+}
+
 pub struct Library<S> {
     system: S,
     /// `None` until the service has answered, and when it does not.
@@ -122,8 +131,8 @@ pub struct Library<S> {
     is_other_list: bool,
     /// The id of the app whose page is shown.
     page: Option<String>,
-    /// What the service was last asked to install or remove from here, until the user goes on.
-    ordered: Option<String>,
+    /// Until the user goes on.
+    ordered: Option<Ordered>,
     /// Those that were drawn lately. `None`: there is none, or it is damaged.
     pictures: RefCell<BTreeMap<String, Option<Image>>>,
 }
@@ -142,6 +151,7 @@ pub enum Msg {
     Open(usize),
     Back,
     Install,
+    UpdateAll,
     Remove,
     Stop,
 }
@@ -344,6 +354,17 @@ impl<S: System> Library<S> {
         apps(&self.installed).find(|app| app.id == id)
     }
 
+    fn is_outdated(&self, id: &str) -> bool {
+        self.installed(id)
+            .is_some_and(|app| app.outdated().is_some())
+    }
+
+    /// How many apps have a newer version.
+    fn outdated(&self) -> usize {
+        let old = apps(&self.installed).filter(|app| app.outdated().is_some());
+        old.count()
+    }
+
     /// What the user calls the app with this id.
     fn name(&self, id: &str) -> String {
         let name = self
@@ -384,9 +405,19 @@ impl<S: System> Library<S> {
                     can_stop = false;
                     match &self.ordered {
                         _ if now.trouble != 0 => (explain(now.trouble), Role::Warning),
-                        Some(id) if self.installed(id).is_some() => (app(ids::DONE), Role::Ok),
-                        Some(_) => (app(ids::GONE), Role::Text),
-                        None => (Text::data(""), Role::Text), // i18n: data (nothing to say)
+                        Some(Ordered::App(id)) if self.installed(id).is_some() => {
+                            (app(ids::DONE), Role::Ok)
+                        }
+                        Some(Ordered::App(_)) => (app(ids::GONE), Role::Text),
+                        Some(Ordered::Update(id)) if !self.is_outdated(id) => {
+                            (app(ids::UPDATED), Role::Ok)
+                        }
+                        Some(Ordered::UpdateAll) if self.outdated() == 0 => {
+                            (Text::id(ids::ALL_UPDATED), Role::Ok)
+                        }
+                        // The user stopped it.
+                        Some(_) => (Text::data(""), Role::Text), // i18n: data (nothing to say)
+                        None => (Text::data(""), Role::Text),    // i18n: data (nothing to say)
                     }
                 }
             },
@@ -433,6 +464,20 @@ impl<S: System> Library<S> {
         let mut right = Vec::new();
         if self.tab == Tab::NotConfirmed {
             right.push(hint(Text::id(ids::NOT_CONFIRMED_WARNING), Role::Warning));
+        }
+        let outdated = self.outdated();
+        if self.tab == Tab::Installed && outdated > 0 {
+            let count = i64::try_from(outdated).unwrap_or(i64::MAX);
+            let mut update = button(Text::id(ids::UPDATE_ALL));
+            if self.is_free() {
+                update = update.on_press(Msg::UpdateAll);
+            }
+            let text = label(Text::id(ids::OUTDATED).with("n", count)).align(Align::Start);
+            right.push(
+                row(vec![text.fill(), update.length(Length::Fixed(160))])
+                    .spacing(8)
+                    .length(Length::Fixed(36)),
+            );
         }
         right.push(if self.shown().is_empty() {
             let id = match self.tab {
@@ -488,7 +533,9 @@ impl<S: System> Library<S> {
             return label(Text::data("")); // i18n: data (cannot happen)
         };
         let language = self.system.language();
-        let mark = if self.installed(app.id).is_some() {
+        let mark = if self.is_outdated(app.id) {
+            Some((ids::IS_OUTDATED, Role::Accent))
+        } else if self.installed(app.id).is_some() {
             Some((ids::IS_INSTALLED, Role::Ok))
         } else if app.is_incomplete() {
             Some((ids::NOT_POSSIBLE, Role::TextDim))
@@ -555,21 +602,19 @@ impl<S: System> Library<S> {
             None => label(Text::data("")), // i18n: data (cannot happen)
         });
         let rows = rows.row_height(24).name(Text::id(ids::ABOUT));
-        let mut items = vec![
-            row(vec![
-                picture,
-                name.size(TextSize::Title)
-                    .align(Align::Start)
-                    .truncate()
-                    .fill(),
-                act.length(Length::Fixed(130)),
-                button(Text::id(ids::BACK))
-                    .on_press(Msg::Back)
-                    .length(Length::Fixed(130)),
-            ])
-            .spacing(8)
-            .length(Length::Fixed(40)),
-        ];
+        let name = name.size(TextSize::Title).align(Align::Start).truncate();
+        let mut top = vec![picture, name.fill()];
+        if self.is_outdated(id) {
+            let mut update = button(Text::id(ids::UPDATE));
+            if is_free {
+                update = update.on_press(Msg::Install);
+            }
+            top.push(update.length(Length::Fixed(130)));
+        }
+        top.push(act.length(Length::Fixed(130)));
+        let back = button(Text::id(ids::BACK)).on_press(Msg::Back);
+        top.push(back.length(Length::Fixed(130)));
+        let mut items = vec![row(top).spacing(8).length(Length::Fixed(40))];
         if listed.is_some() {
             let (text, role) = page::publisher(&app);
             items.push(hint(text, role));
@@ -669,14 +714,22 @@ impl<S: System> App for Library<S> {
             }
             Msg::Install => {
                 if let Some(id) = self.page.clone() {
+                    let is_update = self.installed(&id).is_some();
                     self.order(Request::Install(&id));
-                    self.ordered = Some(id);
+                    self.ordered = Some(match is_update {
+                        true => Ordered::Update(id),
+                        false => Ordered::App(id),
+                    });
                 }
+            }
+            Msg::UpdateAll => {
+                self.order(Request::Update);
+                self.ordered = Some(Ordered::UpdateAll);
             }
             Msg::Remove => {
                 if let Some(id) = self.page.clone() {
                     self.order(Request::Remove(&id));
-                    self.ordered = Some(id);
+                    self.ordered = Some(Ordered::App(id));
                 }
             }
             Msg::Stop => self.order(Request::Stop),

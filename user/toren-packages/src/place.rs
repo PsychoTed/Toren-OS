@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! What is done with folders in `/apps`.
 
-use crate::{APPS, Disk, Kind, NEW, Node, Packages, RUNTIMES, Result, Server, runtime};
+use crate::{APPS, Disk, Kind, NEW, Node, OLD, Packages, RUNTIMES, Result, Server, runtime};
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -66,16 +67,48 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
         Ok(())
     }
 
-    /// Takes a folder away at once, and then what is in it. Until [`Self::clean`] is through, some of it is in [`NEW`].
+    /// Takes a folder away. What is in it goes with [`Self::remove_old`].
     pub(crate) fn discard(&mut self, place: &[&str], name: &str) -> Result<()> {
-        let (from, new) = (self.folder(place)?, self.folder(&[NEW])?);
-        self.disk.rename(from, name, new, "old")?;
-        self.empty(&[NEW, "old"])?;
-        let new = self.folder(&[NEW])?;
-        self.disk.remove(new, "old")
+        let old = self.folder(&[OLD])?;
+        let names = self.disk.list(old)?;
+        let mut number = 0u32;
+        let free = loop {
+            let free = format!("{number}");
+            if !names.iter().any(|(name, _)| *name == free) {
+                break free;
+            }
+            number = number.saturating_add(1);
+        };
+        let (from, old) = (self.folder(place)?, self.folder(&[OLD])?);
+        self.disk.rename(from, name, old, &free)
     }
 
-    /// Removes what an earlier command did not finish. One that changes something does it itself.
+    /// Removes the files of what was taken away, except where a program that runs has them. It started before they were taken
+    /// away: none finds them now.
+    fn remove_old(&mut self) -> Result<()> {
+        let root = self.disk.root();
+        let Some(old) = self.disk.lookup(root, OLD)? else {
+            return Ok(());
+        };
+        let mut is_empty = true;
+        for (name, _) in self.disk.list(old)? {
+            let folder = self.folder(&[OLD, &name])?;
+            if self.disk.is_used(folder)? {
+                is_empty = false;
+                continue;
+            }
+            self.empty(&[OLD, &name])?;
+            let old = self.folder(&[OLD])?;
+            self.disk.remove(old, &name)?;
+        }
+        if is_empty {
+            self.disk.remove(root, OLD)?;
+        }
+        Ok(())
+    }
+
+    /// Removes what an earlier command did not finish, and what is not used any more. One that changes something does it
+    /// itself.
     pub fn clean(&mut self) -> Result<()> {
         let root = self.disk.root();
         self.folder(&[APPS])?;
@@ -83,6 +116,7 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
             self.empty(&[NEW])?;
             self.disk.remove(root, NEW)?;
         }
+        self.remove_old()?;
         self.disk.save()
     }
 

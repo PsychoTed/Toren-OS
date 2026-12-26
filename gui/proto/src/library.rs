@@ -12,6 +12,7 @@
 //! | 6 `REMOVE` | an app's id | the same |
 //! | 7 `STOP` | | the same; 0 if there is nothing to stop |
 //! | 8 `ICONS` | | as for `SHELF`: the apps' pictures, as `toren_shelf::icons` reads them |
+//! | 9 `UPDATE` | | as for `INSTALL`: every installed app that has a newer version |
 //!
 //! The service does one thing at a time and goes on with it when the window closes. The pictures make way for everything else.
 //! The window asks for the state now and
@@ -36,6 +37,7 @@ const INSTALL: u32 = 5;
 const REMOVE: u32 = 6;
 const STOP: u32 = 7;
 const ICONS: u32 = 8;
+const UPDATE: u32 = 9;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Request<'a> {
@@ -46,6 +48,7 @@ pub enum Request<'a> {
     Look { now: bool },
     Install(&'a str),
     Remove(&'a str),
+    Update,
     Stop,
 }
 
@@ -158,6 +161,7 @@ impl<'a> Request<'a> {
             Request::Look { .. } => LOOK,
             Request::Install(_) => INSTALL,
             Request::Remove(_) => REMOVE,
+            Request::Update => UPDATE,
             Request::Stop => STOP,
         }
     }
@@ -182,6 +186,7 @@ impl<'a> Request<'a> {
             SHELF => Request::Shelf,
             INSTALLED => Request::Installed,
             ICONS => Request::Icons,
+            UPDATE => Request::Update,
             STOP => Request::Stop,
             _ => return Err(DecodeError::Operation),
         };
@@ -286,6 +291,7 @@ mod tests {
             Request::Look { now: true },
             Request::Install(APP),
             Request::Remove(&long),
+            Request::Update,
             Request::Stop,
         ] {
             let len = request.encode(&mut bytes).unwrap();

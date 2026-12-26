@@ -79,6 +79,10 @@ pub fn lines(
     let fact = |id, name, value: &str| {
         Line::id(Text::id(id).with(name, String::from(value)), Role::TextDim)
     };
+    if let Some(bytes) = installed.and_then(About::outdated) {
+        let text = Text::id(ids::NEWER).with("fetch", mb(bytes));
+        lines.push(Line::id(text, Role::Accent));
+    }
     if app.is_incomplete() {
         lines.push(Line::id(Text::id(ids::CANNOT_INSTALL), Role::Warning));
     }

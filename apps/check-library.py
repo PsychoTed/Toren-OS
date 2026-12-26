@@ -9,7 +9,9 @@ the internet, and trusts the key of the repository in user/toren-flatpak/tests. 
 1. The window fetches the list and the apps' pictures by itself. A search finds the app by a word of its description, and the server hears nothing
    of it.
 2. The page says who publishes the app and what it asks for. The app is installed.
-3. After a restart the app is installed, and the list is shown without a question to the server. The app is removed.
+3. After a restart the app is installed, and the list is shown without a question to the server.
+4. The server gets a newer version of the app. The window says so when the user updates the list, and fetches it. The app is
+   removed.
 
 Usage: check-library.py ISO [PICTURES]
 """
@@ -36,10 +38,15 @@ BLUE = bytes.fromhex("3465a4")
 class Flathub(SimpleHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     asked = []
+    has_newer = False
 
     def do_GET(self):
         self.asked.append(self.path)
         super().do_GET()
+
+    def translate_path(self, path):
+        newer = super().translate_path(path.replace("/repository/", "/newer/", 1))
+        return newer if self.has_newer and os.path.isfile(newer) else super().translate_path(path)
 
     def log_message(self, *_):
         pass
@@ -110,12 +117,26 @@ def check(iso, pictures=None):
             shows_icon(toren)
             toren.key("ret")
             shows(toren, "What it runs on is there already.")
+            assert Flathub.asked == before, Flathub.asked[len(before):]
+            print("library: still there after a restart, without a question to anybody")
+            toren.key("esc")
+            Flathub.has_newer = True
+            click(toren, "Update the list")
+            shows(toren, f"{APP}, Newer version")
+            click(toren, "Installed (1)")
+            shows(toren, "Newer versions: 1", "Update all")
+            picture(toren, "newer")
+            toren.key("ret")
+            click(toren, "Update")
+            shows(toren, "Greeter is updated. If it is open, start it again.")
+            print("library: a newer version found and fetched")
+            before = list(Flathub.asked)
             click(toren, "Remove")
             shows(toren, "Greeter is not installed.")
             toren.key("esc")
-            shows(toren, "Installed (0)", APP)
+            shows(toren, "Installed (0)", "No apps are installed yet.")
             assert Flathub.asked == before, Flathub.asked[len(before):]
-            print("library: still there after a restart, and removed without a question to anybody")
+            print("library: removed without a question to anybody")
 
 
 if __name__ == "__main__":

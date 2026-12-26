@@ -202,6 +202,8 @@ impl Board {
             }
             Request::Install(id) => (Work::Installs, id),
             Request::Remove(id) => (Work::Removes, id),
+            // All that are old.
+            Request::Update => (Work::Installs, ""),
             _ => return false,
         };
         // The second thread ends what it does with the pictures, and clears this when it begins.
@@ -261,9 +263,15 @@ fn do_it(work: Work, now: bool, id: &str) -> Result<()> {
     match work {
         Work::FetchesIcons => show_icons(&mut packages),
         Work::Looks => {
+            // An app that was removed or updated while it ran can have ended.
+            packages.clean()?;
             // The terminal can have installed something.
             show_installed(&mut packages)?;
-            look(&mut packages, now)
+            if look(&mut packages, now)? {
+                // A new list can have newer versions.
+                show_installed(&mut packages)?;
+            }
+            Ok(())
         }
         Work::Removes => {
             let removed = packages.remove(id);
@@ -271,16 +279,37 @@ fn do_it(work: Work, now: bool, id: &str) -> Result<()> {
             removed
         }
         _ => {
-            let installed = packages.install(id, &mut |progress| BOARD.with(|b| b.show(progress)));
+            let installed = match id {
+                "" => update(&mut packages),
+                _ => install(&mut packages, id),
+            };
             if installed.is_err() {
                 BOARD.with(|board| board.work = Work::CleansUp);
                 // Hundreds of megabytes, perhaps. If this fails, the next command does it.
                 let _ = packages.clean();
             }
             show_installed(&mut packages)?;
-            installed.map(drop)
+            installed
         }
     }
+}
+
+fn install(packages: &mut Service<'_>, id: &str) -> Result<()> {
+    let installed = packages.install(id, &mut |progress| BOARD.with(|b| b.show(progress)));
+    installed.map(drop)
+}
+
+/// Fetches the newest version of every app that is old.
+fn update(packages: &mut Service<'_>) -> Result<()> {
+    for id in packages.outdated()? {
+        BOARD.with(|board| {
+            board.id.clone_from(&id);
+            board.work = Work::Installs;
+        });
+        install(packages, &id)?;
+        show_installed(packages)?;
+    }
+    Ok(())
 }
 
 impl Board {
@@ -331,8 +360,8 @@ impl Board {
     }
 }
 
-/// The list as it was last time, at once, and a newer one if that is old or `now`.
-fn look(packages: &mut Service<'_>, now: bool) -> Result<()> {
+/// The list as it was last time, at once, and a newer one if that is old or `now`: then `true`.
+fn look(packages: &mut Service<'_>, now: bool) -> Result<bool> {
     let has_one = BOARD.with(|board| board.shelf.is_some());
     let kept = packages.kept_shelf()?;
     // Not one from the future either: then the clock was wrong.
@@ -347,11 +376,12 @@ fn look(packages: &mut Service<'_>, now: bool) -> Result<()> {
         show_shelf(shelf)?;
     }
     if is_fresh && !now {
-        return Ok(());
+        return Ok(false);
     }
     drop(kept);
     let shelf = packages.shelf()?;
-    show_shelf(&shelf)
+    show_shelf(&shelf)?;
+    Ok(true)
 }
 
 /// The pictures as they were last time, and then those that are new.

@@ -114,7 +114,7 @@ fn about(tfs: Handle, app: &str) -> Result<About, Failed> {
 }
 
 impl Shell {
-    /// `apps list`, `apps find <text>`, `apps install <app>`, `apps remove <app>`. Ctrl+C ends it, and leaves nothing half
+    /// `apps list`, `apps find <text>`, `apps install <app>`, `apps update`, `apps remove <app>`. Ctrl+C ends it, and leaves nothing half
     /// done that counts as installed.
     pub(super) fn apps(&mut self, args: &str) {
         let (command, what) = program_and_args(args.trim());
@@ -127,6 +127,7 @@ impl Shell {
             "list" => (what.is_empty(), None),
             "find" => (!what.is_empty(), None),
             "install" => (!what.is_empty(), Some(Msg::AppsDone)),
+            "update" => (what.is_empty(), Some(Msg::AppsUpdated)),
             "remove" => (!what.is_empty(), Some(Msg::AppsRemoved)),
             _ => (false, None),
         };
@@ -141,7 +142,7 @@ impl Shell {
         let Some(launcher) = self.launcher() else {
             return;
         };
-        if matches!(command, "find" | "install") {
+        if matches!(command, "find" | "install" | "update") {
             out!(self, "{}\n", self.t(Msg::AppsMarks));
         }
         self.out.flush();

@@ -341,6 +341,66 @@ fn an_app_is_installed_and_removed_from_its_page() {
 }
 
 #[test]
+fn an_old_app_is_updated_alone_or_with_the_others() {
+    let old = format!("{MAILER}outdated 12000000\n");
+    let id = || String::from("org.example.Mailer");
+    let open = || {
+        let mut test = Test::with_list("en");
+        test.world.0.borrow_mut().installed = old.clone();
+        test.world.0.borrow_mut().now = Some(works(Work::Looks, ""));
+        test.click("Update the list");
+        test.goes_on(Now {
+            installed: 1,
+            ..ready()
+        });
+        test.click("Installed (1)");
+        test.orders();
+        test
+    };
+    let new = Now {
+        installed: 2,
+        id: id(),
+        ..ready()
+    };
+
+    let mut test = open();
+    assert_eq!(
+        test.rows("Apps"),
+        ["Mailer, Read and write letters, Newer version"]
+    );
+    assert!(test.shows("Newer versions: 1"));
+    test.press(ENTER);
+    assert!(test.shows("There is a newer version: 12 MB to fetch. The app keeps its files."));
+    test.world.0.borrow_mut().now = Some(works(Work::Installs, &id()));
+    test.click("Update");
+    assert_eq!(test.orders(), ["Install(\"org.example.Mailer\")"]);
+    // Stopped: there is nothing to say.
+    test.goes_on(Now {
+        id: id(),
+        ..ready()
+    });
+    assert_eq!(test.status(), "");
+    test.world.0.borrow_mut().now = Some(works(Work::Installs, &id()));
+    test.click("Update");
+    test.world.0.borrow_mut().installed = MAILER.into();
+    test.goes_on(new.clone());
+    assert_eq!(
+        test.status(),
+        "Mailer is updated. If it is open, start it again."
+    );
+    assert!(!test.shows("Update"));
+
+    let mut test = open();
+    test.world.0.borrow_mut().now = Some(works(Work::Installs, &id()));
+    test.click("Update all");
+    assert_eq!(test.orders(), ["Update"]);
+    test.world.0.borrow_mut().installed = MAILER.into();
+    test.goes_on(new);
+    assert_eq!(test.status(), "All apps have their newest version.");
+    assert!(!test.shows("Update all"));
+}
+
+#[test]
 fn what_happened_is_said_until_the_user_goes_on() {
     let mut test = Test::with_list("en");
     test.press(ENTER);
@@ -356,10 +416,7 @@ fn what_happened_is_said_until_the_user_goes_on() {
     test.click("Stop");
     assert_eq!(test.orders(), ["Stop"]);
     test.goes_on(works(Work::CleansUp, "org.example.Abacus"));
-    assert_eq!(
-        test.status(),
-        "Abacus: not installed, removing what was fetched…"
-    );
+    assert_eq!(test.status(), "Abacus: removing what was fetched…");
     assert!(!test.shows("Stop"));
     test.goes_on(works(Work::Nothing, "org.example.Abacus"));
     assert_eq!(test.status(), "Abacus is not installed.");

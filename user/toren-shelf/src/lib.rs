@@ -33,6 +33,7 @@ pub const SIZE: &str = "size";
 pub const DOWNLOAD: &str = "download";
 /// Of one that is installed.
 pub const VERSION: &str = "version";
+pub const OUTDATED: &str = "outdated";
 pub const RUNTIME: &str = "runtime";
 pub const RUNTIME_SIZE: &str = "runtime-size";
 pub const RUNTIME_DOWNLOAD: &str = "runtime-download";
@@ -220,6 +221,11 @@ impl<'a> About<'a> {
     /// The one that is installed.
     pub fn version(&self) -> Option<&'a str> {
         self.text(VERSION, "")
+    }
+
+    /// Whether there is a newer version of an installed app or of what it runs on, and how much there is to fetch.
+    pub fn outdated(&self) -> Option<u64> {
+        self.text(OUTDATED, "")?.parse().ok()
     }
 
     /// Whether it asks for it. Toren decides what it gets.
