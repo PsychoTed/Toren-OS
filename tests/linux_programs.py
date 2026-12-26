@@ -274,7 +274,7 @@ def as_text(output):
 def in_wine(log, type_line, disk):
     """Start the Windows program, and then Wine's command prompt with its background programs, on Linux and on Toren.
     Returns whether they agreed."""
-    alone = the_same_in_wine(log, type_line, disk, "w", "run", "status 3")
+    alone = the_same_in_wine(log, type_line, disk, "w", "alone", "status 3")
     return the_same_in_wine(log, type_line, disk, "full", "services", '"Name"="kept"') and alone
 
 
