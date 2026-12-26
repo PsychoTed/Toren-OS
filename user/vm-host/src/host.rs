@@ -293,7 +293,15 @@ pub fn run(start: Startup<'_>) -> u32 {
             "vm-host: started again. A Wi-Fi network that is not remembered has to be joined again\n"
         ));
     }
-    match host(creator, linux, ramdisk, card, outside, &mut held, start.args()) {
+    match host(
+        creator,
+        linux,
+        ramdisk,
+        card,
+        outside,
+        &mut held,
+        start.args(),
+    ) {
         Ok(()) => 0,
         // No virtualization, or turned off in the firmware. Not a fault.
         Err(Failure::Create(Error::NotSupported)) => {
