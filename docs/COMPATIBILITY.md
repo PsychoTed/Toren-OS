@@ -437,8 +437,9 @@ Known differences from Linux:
 * While a child of `vfork` or `posix_spawn` borrows the memory, system calls of the other threads wait. That
   is until the child's `execve` or end.
 * A signal for the program goes to any thread that does not block it, not first to the first thread.
-* A call that waits on a descriptor uses what the number stands for when the wait is over. A program that closes
-  it in another thread at that moment gets `EBADF`.
+* `poll` and `select` read their list anew when the wait goes on. If another thread closed one of the descriptors meanwhile,
+  the answer says so. On Linux they wait for the old file, and `select(2)` tells programs not to count on either. All other
+  calls keep the file that they wait with, as on Linux.
 * A program tells the service that a thread has ended together with its next question. A signal for that thread from another
   program (`tgkill`) just before that is lost without an error.
 
