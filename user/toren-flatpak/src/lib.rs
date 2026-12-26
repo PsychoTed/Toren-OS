@@ -9,6 +9,8 @@
 //! 3. [`Summary::find`]: the list names each app's commit by its SHA-256.
 //! 4. [`Commit`]: names the top folder, which names all others and all files ([`tree::walk`]).
 //!
+//! What people read about the apps is a file in the list too, and [`Condenser`] makes it short.
+//!
 //! How the files travel proves nothing and needs no trust: a [`delta`] and a [`LooseFile`] give out an object only if it has
 //! the checksum it is asked for by.
 //!
@@ -22,6 +24,7 @@
 
 extern crate alloc;
 
+mod catalogue;
 pub mod delta;
 mod loose;
 mod manifest;
@@ -31,12 +34,14 @@ mod signature;
 mod summary;
 pub mod tree;
 mod variant;
+mod xml;
 
+pub use catalogue::{Condenser, seal, whole};
 pub use loose::LooseFile;
 pub use manifest::Manifest;
 pub use object::{Checksum, Commit, FileInfo, Kind};
 pub use signature::Keys;
-pub use summary::{App, Apps, Index, Summary, unpack};
+pub use summary::{App, Apps, Index, PROCESSOR, Summary, app_id, is_name, unpack};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {

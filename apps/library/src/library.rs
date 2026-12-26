@@ -1,0 +1,670 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! The list of apps, the search in it, and what the package service is asked to do.
+
+use crate::trouble::explain;
+use crate::{ids, page};
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::time::Duration;
+use toren_gui::app::{
+    Align, App, Element, Key, KeyEvent, Length, Modifiers, MsgId, Named, Role, SCROLL_BAR, Task,
+    Text, TextSize, Timer, WindowSpec, button, column, every, label, list, row,
+};
+use toren_gui_proto::library::{Request, State, Work};
+use toren_shelf::{About, apps, at, find};
+
+/// How often the service is asked how far it is. Only while it does something.
+const POLL: Duration = Duration::from_millis(500);
+/// The names of the list of apps, for the focus. It has the other one when it shows something else: a new list begins at its
+/// top.
+const LISTS: [&str; 2] = ["list", "other-list"];
+/// The name of the list with what is said about one app.
+const PAGE: &str = "page";
+/// More than any name has.
+const TYPED_LETTERS: usize = 40;
+const ROW_HEIGHT: u32 = 46;
+
+/// The words that Flathub sorts apps by, and what they are called here. Most apps have several.
+const CATEGORIES: [(&[&str], MsgId); 10] = [
+    (&["Game"], ids::GAMES),
+    (&["Office"], ids::OFFICE),
+    (&["Graphics"], ids::GRAPHICS),
+    (&["AudioVideo", "Audio", "Video"], ids::SOUND_AND_VIDEO),
+    (&["Network"], ids::INTERNET),
+    (&["Education"], ids::EDUCATION),
+    (&["Science"], ids::SCIENCE),
+    (&["Development"], ids::DEVELOPMENT),
+    (&["Utility"], ids::UTILITIES),
+    (&["System", "Settings"], ids::SYSTEM),
+];
+
+/// What the service said about itself last.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Now {
+    pub shelf: u32,
+    pub installed: u32,
+    pub work: Work,
+    pub trouble: u32,
+    pub done: u64,
+    pub of: u64,
+    pub id: String,
+}
+
+impl From<State<'_>> for Now {
+    fn from(state: State<'_>) -> Self {
+        Now {
+            shelf: state.shelf,
+            installed: state.installed,
+            work: state.work,
+            trouble: state.trouble,
+            done: state.done,
+            of: state.of,
+            id: state.id.into(),
+        }
+    }
+}
+
+/// What the window needs from the system.
+pub trait System {
+    /// `None` if the service does not answer.
+    fn now(&mut self) -> Option<Now>;
+    /// The answer to `Request::Shelf` or `Request::Installed`.
+    fn text(&mut self, request: Request<'_>) -> Option<String>;
+    /// Whether the service does it.
+    fn order(&mut self, request: Request<'_>) -> bool;
+    /// The user's, as a tag.
+    fn language(&self) -> &'static str;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tab {
+    Confirmed = 0,
+    NotConfirmed = 1,
+    Installed = 2,
+}
+
+/// An app, by its place in one of the two texts.
+#[derive(Clone, Copy)]
+struct Found {
+    place: usize,
+    /// In the list of apps. Else it is installed, and the list does not have it.
+    is_listed: bool,
+}
+
+pub struct Library<S> {
+    system: S,
+    /// `None` until the service has answered, and when it does not.
+    now: Option<Now>,
+    is_asked: bool,
+    /// The apps there are, and those that are installed (`toren_shelf`).
+    shelf: String,
+    installed: String,
+    /// All of them, by name.
+    all: Vec<Found>,
+    /// Those that fit what is typed and the category, for each tab.
+    found: [Vec<Found>; 3],
+    tab: Tab,
+    category: usize,
+    typed: String,
+    selected: Option<usize>,
+    /// Which of [`LISTS`] is shown.
+    is_other_list: bool,
+    /// The id of the app whose page is shown.
+    page: Option<String>,
+    /// What the service was last asked to install or remove from here, until the user goes on.
+    ordered: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Msg {
+    Start,
+    Poll,
+    Look,
+    Show(Tab),
+    /// 0 is all.
+    Category(usize),
+    Type(char),
+    Erase,
+    Select(usize),
+    Open(usize),
+    Back,
+    Install,
+    Remove,
+    Stop,
+}
+
+impl<S: System> Library<S> {
+    pub fn new(system: S) -> Self {
+        Self {
+            system,
+            now: None,
+            is_asked: false,
+            shelf: String::new(),
+            installed: String::new(),
+            all: Vec::new(),
+            found: [const { Vec::new() }; 3],
+            tab: Tab::Confirmed,
+            category: 0,
+            typed: String::new(),
+            selected: None,
+            is_other_list: false,
+            page: None,
+            ordered: None,
+        }
+    }
+
+    fn work(&self) -> Work {
+        self.now.as_ref().map_or(Work::Nothing, |now| now.work)
+    }
+
+    /// Asks the service how it is, and for the texts that are new.
+    fn poll(&mut self) {
+        let old = self.now.take().unwrap_or_default();
+        self.now = self.system.now();
+        let Some(now) = self.now.as_mut() else {
+            return;
+        };
+        let mut is_new = false;
+        for (then, number, request, text) in [
+            (old.shelf, &mut now.shelf, Request::Shelf, &mut self.shelf),
+            (
+                old.installed,
+                &mut now.installed,
+                Request::Installed,
+                &mut self.installed,
+            ),
+        ] {
+            if *number != then {
+                match self.system.text(request) {
+                    Some(new) => (*text, is_new) = (new, true),
+                    // Asked for again the next time.
+                    None => *number = then,
+                }
+            }
+        }
+        if is_new {
+            self.sort();
+            self.refresh();
+        }
+    }
+
+    fn order(&mut self, request: Request<'_>) {
+        self.system.order(request);
+        self.poll();
+    }
+
+    fn sort(&mut self) {
+        let language = self.system.language();
+        let listed = apps(&self.shelf).filter_map(|app| Some((app, true, app.place(&self.shelf)?)));
+        let others = apps(&self.installed)
+            .filter(|app| self.listed(app.id).is_none())
+            .filter_map(|app| Some((app, false, app.place(&self.installed)?)));
+        let mut all: Vec<_> = listed
+            .chain(others)
+            .map(|(app, is_listed, place)| {
+                let name = app.name(language).map(str::to_lowercase);
+                // Those without a name come last.
+                let order = (name.is_none(), name.unwrap_or_else(|| app.id.into()));
+                (order, Found { place, is_listed })
+            })
+            .collect();
+        all.sort_by(|(a, _), (b, _)| a.cmp(b));
+        self.all = all.into_iter().map(|(_, found)| found).collect();
+    }
+
+    /// Finds what fits the typed words and the category, and shows it from the top.
+    fn search(&mut self) {
+        self.find();
+        self.show_from_top();
+    }
+
+    /// The same when there is something new about the apps: the user stays where they were.
+    fn refresh(&mut self) {
+        let selected = self.selected.and_then(|at| self.id_of(at));
+        self.find();
+        let mut shown = 0..self.shown().len();
+        let is_it = |at: &usize| selected.is_some() && self.id_of(*at) == selected;
+        self.selected = shown
+            .find(is_it)
+            .or((!self.shown().is_empty()).then_some(0));
+    }
+
+    fn show_from_top(&mut self) {
+        self.selected = (!self.shown().is_empty()).then_some(0);
+        self.is_other_list = !self.is_other_list;
+    }
+
+    /// The app in this row.
+    fn id_of(&self, row: usize) -> Option<String> {
+        let app = self.about(*self.shown().get(row)?)?;
+        Some(app.id.into())
+    }
+
+    fn list_name(&self) -> &'static str {
+        LISTS[usize::from(self.is_other_list)]
+    }
+
+    fn find(&mut self) {
+        let words = match self.category.checked_sub(1) {
+            Some(one) => CATEGORIES.get(one).map_or(&[][..], |(words, _)| words),
+            None => &[],
+        };
+        let fits = |app: &About<'_>| {
+            words.is_empty() || app.categories().any(|category| words.contains(&category))
+        };
+        let apps = self.all.iter().filter_map(|found| self.about(*found));
+        let apps = find(apps.filter(fits), &self.typed, self.system.language());
+        let mut found = [const { Vec::new() }; 3];
+        for app in apps {
+            // An app is in one of the texts, and the addresses in the other do not fit.
+            let listed = app
+                .place(&self.shelf)
+                .filter(|p| at(&self.shelf, *p) == Some(app));
+            let one = match listed {
+                Some(place) => Some(Found {
+                    place,
+                    is_listed: true,
+                }),
+                None => app.place(&self.installed).map(|place| Found {
+                    place,
+                    is_listed: false,
+                }),
+            };
+            let Some(one) = one else { continue };
+            if self.installed(app.id).is_some() {
+                found[Tab::Installed as usize].push(one);
+            }
+            if one.is_listed {
+                let tab = match app.is_verified() {
+                    true => Tab::Confirmed,
+                    false => Tab::NotConfirmed,
+                };
+                found[tab as usize].push(one);
+            }
+        }
+        self.found = found;
+    }
+
+    fn shown(&self) -> &[Found] {
+        &self.found[self.tab as usize]
+    }
+
+    fn about(&self, found: Found) -> Option<About<'_>> {
+        let text = match found.is_listed {
+            true => &self.shelf,
+            false => &self.installed,
+        };
+        at(text, found.place)
+    }
+
+    fn listed(&self, id: &str) -> Option<About<'_>> {
+        apps(&self.shelf).find(|app| app.id == id)
+    }
+
+    /// What is known of the app that is installed.
+    fn installed(&self, id: &str) -> Option<About<'_>> {
+        apps(&self.installed).find(|app| app.id == id)
+    }
+
+    /// What the user calls the app with this id.
+    fn name(&self, id: &str) -> String {
+        let name = self
+            .listed(id)
+            .and_then(|app| app.name(self.system.language()));
+        name.unwrap_or(id).into()
+    }
+
+    /// What the service does, why it failed, or what is there now, for the line at the bottom.
+    fn status(&self) -> Element<'_, Msg> {
+        let mb = |bytes: u64| i64::try_from(bytes.div_ceil(1_000_000)).unwrap_or(i64::MAX);
+        let app = |id| {
+            let now = self.now.as_ref();
+            let name = now.map_or(String::new(), |now| self.name(&now.id));
+            let text = Text::id(id).with("app", name);
+            match now {
+                Some(now) => text.with("done", mb(now.done)).with("of", mb(now.of)),
+                None => text,
+            }
+        };
+        let (text, role) = match &self.now {
+            None if self.is_asked => (Text::id(ids::NO_SERVICE), Role::Warning),
+            None => (Text::data(""), Role::Text), // i18n: data (not asked yet)
+            Some(now) => match now.work {
+                Work::Looks => (Text::id(ids::FETCHING_LIST), Role::Text),
+                Work::FetchesRuntime => (app(ids::FETCHING_RUNTIME), Role::Text),
+                Work::FetchesApp => (app(ids::FETCHING_APP), Role::Text),
+                Work::Installs => (app(ids::INSTALLING), Role::Text),
+                Work::Removes => (app(ids::REMOVING), Role::Text),
+                Work::CleansUp => (app(ids::CLEANING_UP), Role::Text),
+                Work::Nothing if now.trouble != 0 => (explain(now.trouble), Role::Warning),
+                Work::Nothing => match &self.ordered {
+                    Some(id) if self.installed(id).is_some() => (app(ids::DONE), Role::Ok),
+                    Some(_) => (app(ids::GONE), Role::Text),
+                    None => (Text::data(""), Role::Text), // i18n: data (nothing to say)
+                },
+            },
+        };
+        let text = label(text).align(Align::Start).color(role).status().fill();
+        let mut items = vec![text];
+        if !matches!(self.work(), Work::Nothing | Work::Removes | Work::CleansUp) {
+            items.push(
+                button(Text::id(ids::STOP))
+                    .on_press(Msg::Stop)
+                    .length(Length::Fixed(130)),
+            );
+        }
+        row(items).spacing(8).length(Length::Fixed(44))
+    }
+
+    fn all_apps(&self) -> Element<'_, Msg> {
+        let tab = |tab: Tab, id| {
+            let count = i64::try_from(self.found[tab as usize].len()).unwrap_or(i64::MAX);
+            button(Text::id(id).with("n", count))
+                .selected(self.tab == tab)
+                .on_press(Msg::Show(tab))
+                .fill()
+        };
+        let mut look = button(Text::id(ids::REFRESH));
+        if self.work() == Work::Nothing {
+            look = look.on_press(Msg::Look);
+        }
+        let typed = Text::id(ids::SEARCH).with("text", self.typed.clone());
+        let search = label(typed).align(Align::Start).truncate().fill();
+        let categories = list(CATEGORIES.len().saturating_add(1), |at| {
+            let one = at.checked_sub(1).and_then(|at| CATEGORIES.get(at));
+            let name = one.map_or(ids::ALL_APPS, |(_, name)| *name);
+            row(vec![
+                room(2),
+                label(Text::id(name)).align(Align::Start).truncate().fill(),
+            ])
+            .spacing(8)
+        });
+        let categories = categories
+            .name(Text::id(ids::CATEGORIES))
+            .selected(Some(self.category))
+            .on_select(Msg::Category);
+        let mut right = Vec::new();
+        if self.tab == Tab::NotConfirmed {
+            right.push(hint(Text::id(ids::NOT_CONFIRMED_WARNING), Role::Warning));
+        }
+        right.push(if self.shown().is_empty() {
+            let id = match self.tab {
+                _ if self.all.is_empty() && self.work() == Work::Looks => ids::FIRST_TIME,
+                _ if self.all.is_empty() => ids::NO_LIST,
+                Tab::Installed if self.typed.is_empty() && self.category == 0 => {
+                    ids::NONE_INSTALLED
+                }
+                _ => ids::NOTHING_FOUND,
+            };
+            label(Text::id(id)).color(Role::TextDim).fill()
+        } else {
+            let rows = list(self.shown().len(), |at| self.line(at))
+                .row_height(ROW_HEIGHT)
+                .name(Text::id(ids::APPS))
+                .selected(self.selected)
+                .on_select(Msg::Select)
+                .on_activate(Msg::Open);
+            Element::from(rows).id(self.list_name())
+        });
+        let mut show = button(Text::id(ids::SHOW));
+        if let Some(at) = self.selected {
+            show = show.on_press(Msg::Open(at));
+        }
+        column(vec![
+            row(vec![
+                search,
+                look.length(Length::Fixed(200)),
+                show.length(Length::Fixed(110)),
+            ])
+            .spacing(8),
+            row(vec![
+                tab(Tab::Confirmed, ids::CONFIRMED),
+                tab(Tab::NotConfirmed, ids::NOT_CONFIRMED),
+                tab(Tab::Installed, ids::INSTALLED),
+            ])
+            .spacing(8),
+            row(vec![
+                Element::from(categories).length(Length::Fixed(180)),
+                column(right).spacing(6).fill(),
+            ])
+            .spacing(12)
+            .fill(),
+            self.status(),
+            hint(Text::id(ids::PRIVACY), Role::TextDim),
+        ])
+    }
+
+    /// One app in the list: its name, what it is, and what sets it apart.
+    fn line(&self, at: usize) -> Element<'_, Msg> {
+        let app = self.shown().get(at).and_then(|found| self.about(*found));
+        let Some(app) = app else {
+            return label(Text::data("")); // i18n: data (cannot happen)
+        };
+        let language = self.system.language();
+        let mark = if self.installed(app.id).is_some() {
+            Some((ids::IS_INSTALLED, Role::Ok))
+        } else if app.is_incomplete() {
+            Some((ids::NOT_POSSIBLE, Role::TextDim))
+        } else {
+            app.over().map(|_| (ids::IS_OVER, Role::TextDim))
+        };
+        // i18n: data (the app's own words)
+        let name = label(Text::data(app.name(language).unwrap_or(app.id)));
+        let about = label(Text::data(app.summary(language).unwrap_or(""))); // i18n: data (the app's own words)
+        let texts = column(vec![
+            name.align(Align::Start)
+                .truncate()
+                .length(Length::Fixed(22)),
+            about
+                .align(Align::Start)
+                .size(TextSize::Small)
+                .color(Role::TextDim)
+                .truncate()
+                .length(Length::Fixed(16)),
+        ]);
+        let mut cells = vec![room(2), texts.fill()];
+        if let Some((id, role)) = mark {
+            let mark = label(Text::id(id)).size(TextSize::Small).color(role);
+            cells.push(mark.align(Align::End).truncate().length(Length::Fixed(150)));
+        }
+        cells.push(room(SCROLL_BAR));
+        row(cells).spacing(8)
+    }
+
+    fn one_app(&self, id: &str) -> Element<'_, Msg> {
+        let language = self.system.language();
+        let installed = self.installed(id);
+        let listed = self.listed(id);
+        let id: &str = self.page.as_deref().unwrap_or_default();
+        let app = listed.or(installed).unwrap_or(About::nothing(id));
+        // i18n: data (the app's own words)
+        let name = label(Text::data(app.name(language).unwrap_or(app.id)));
+        let is_free = self.now.is_some() && self.work() == Work::Nothing;
+        let act = if installed.is_some() {
+            let remove = button(Text::id(ids::REMOVE));
+            if is_free {
+                remove.on_press(Msg::Remove)
+            } else {
+                remove
+            }
+        } else {
+            let install = button(Text::id(ids::INSTALL));
+            let can = is_free && listed.is_some_and(|app| !app.is_incomplete());
+            if can {
+                install.on_press(Msg::Install)
+            } else {
+                install
+            }
+        };
+        let is_there = app.runtime().is_some_and(|(runtime, ..)| {
+            let mut others = apps(&self.installed).filter_map(|app| app.runtime());
+            others.any(|(other, ..)| other == runtime)
+        });
+        let lines = page::lines(&app, installed.as_ref(), is_there, language);
+        let rows = list(lines.len(), move |at| match lines.get(at) {
+            Some(line) => line.element(),
+            None => label(Text::data("")), // i18n: data (cannot happen)
+        });
+        let rows = rows.row_height(24).name(Text::id(ids::ABOUT));
+        let mut items = vec![
+            row(vec![
+                name.size(TextSize::Title)
+                    .align(Align::Start)
+                    .truncate()
+                    .fill(),
+                act.length(Length::Fixed(130)),
+                button(Text::id(ids::BACK))
+                    .on_press(Msg::Back)
+                    .length(Length::Fixed(130)),
+            ])
+            .spacing(8),
+        ];
+        if listed.is_some() {
+            let (text, role) = page::publisher(&app);
+            items.push(hint(text, role));
+        }
+        items.push(Element::from(rows).id(PAGE));
+        items.push(self.status());
+        column(items)
+    }
+}
+
+/// Room without anything in it.
+pub fn room<'a>(width: u32) -> Element<'a, Msg> {
+    label(Text::data("")).length(Length::Fixed(width)) // i18n: data (empty)
+}
+
+/// Small text of up to two lines.
+fn hint<'a>(text: Text, role: Role) -> Element<'a, Msg> {
+    label(text)
+        .size(TextSize::Small)
+        .color(role)
+        .align(Align::Start)
+        .length(Length::Fixed(32))
+}
+
+impl<S: System> App for Library<S> {
+    type Message = Msg;
+
+    fn title(&self) -> Text {
+        Text::id(ids::LIBRARY_TITLE)
+    }
+
+    fn window(&self) -> WindowSpec {
+        WindowSpec::new(880, 660).min(780, 520).uses_escape()
+    }
+
+    fn update(&mut self, message: Msg) -> Task {
+        match message {
+            Msg::Start => {
+                self.is_asked = true;
+                self.order(Request::Look { now: false });
+            }
+            Msg::Poll => {
+                let (was, had_apps) = (self.work(), !self.shown().is_empty());
+                self.poll();
+                // It went on with an app since the window was last open, and can look now.
+                let is_free = was != Work::Nothing && self.work() == Work::Nothing;
+                if is_free && self.shelf.is_empty() && was != Work::Looks {
+                    self.order(Request::Look { now: false });
+                }
+                // Else the focus stays where it is.
+                if had_apps || self.page.is_some() {
+                    return Task::None;
+                }
+            }
+            Msg::Look => {
+                self.ordered = None;
+                self.order(Request::Look { now: true });
+            }
+            Msg::Show(tab) => {
+                self.tab = tab;
+                self.show_from_top();
+            }
+            Msg::Category(category) => {
+                self.category = category;
+                self.search();
+                return Task::None;
+            }
+            Msg::Type(letter) => {
+                if self.typed.chars().count() < TYPED_LETTERS {
+                    self.typed.push(letter);
+                    self.search();
+                }
+            }
+            Msg::Erase => {
+                if self.typed.pop().is_some() {
+                    self.search();
+                }
+            }
+            Msg::Select(at) => {
+                self.selected = Some(at);
+                return Task::None;
+            }
+            Msg::Open(row) => {
+                if let Some(id) = self.id_of(row) {
+                    self.selected = Some(row);
+                    self.page = Some(id);
+                    self.ordered = None;
+                }
+            }
+            Msg::Back => {
+                self.ordered = None;
+                if self.page.take().is_none() && !self.typed.is_empty() {
+                    self.typed.clear();
+                    self.search();
+                }
+            }
+            Msg::Install => {
+                if let Some(id) = self.page.clone() {
+                    self.order(Request::Install(&id));
+                    self.ordered = Some(id);
+                }
+            }
+            Msg::Remove => {
+                if let Some(id) = self.page.clone() {
+                    self.order(Request::Remove(&id));
+                    self.ordered = Some(id);
+                }
+            }
+            Msg::Stop => self.order(Request::Stop),
+        }
+        // So that the arrows and Enter work in the list.
+        Task::Focus(match self.page {
+            Some(_) => PAGE,
+            None => self.list_name(),
+        })
+    }
+
+    fn view(&self) -> Element<'_, Msg> {
+        let shown = match &self.page {
+            Some(id) => self.one_app(id),
+            None => self.all_apps(),
+        };
+        shown.padding(12).spacing(8)
+    }
+
+    fn timers(&self) -> Vec<Timer<Msg>> {
+        match self.work() {
+            Work::Nothing => Vec::new(),
+            _ => vec![every("service", POLL, Msg::Poll)],
+        }
+    }
+
+    /// Typing searches, whatever has the focus.
+    fn key(&self, event: &KeyEvent) -> Option<Msg> {
+        let held = |modifier| event.modifiers.contains(modifier);
+        match event.key {
+            Key::Named(Named::Escape) => Some(Msg::Back),
+            _ if self.page.is_some() => None,
+            Key::Named(Named::Backspace) => Some(Msg::Erase),
+            _ if held(Modifiers::CONTROL) || held(Modifiers::ALT) => None,
+            _ => event.text.filter(|ch| !ch.is_control()).map(Msg::Type),
+        }
+    }
+
+    fn data_ready(&self, _: bool) -> Option<Msg> {
+        Some(Msg::Start)
+    }
+}

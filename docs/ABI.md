@@ -740,6 +740,7 @@ startup"), shows that the app stopped unexpectedly (DOS-202).
 | 6 | `network` (ABI 0.67) | `net`: SEND to the network service, not transferable, when it runs. Its badge has a number of the app's own and the one right `connect` (ADR-0053): the internet and name lookup, not the home network, and nothing that listens |
 | 7 | `usage` (ABI 0.73) | `system-info` with `READ`, not transferable, that answers only the kinds 1 (memory), 2 (cpu), 4 (processes) and 12 (clock). Any other kind, also one added later, and `hw_log` give `CAP_DENIED`. The list of programs is sensitive (ADR-0027 item 6), so the desktop's build allows it for the Performance app only |
 | 8 | `log-read` (ABI 0.78) | `system-info` with `READ`, not transferable, that answers only the kinds 6 (events), 14 (system log) and 15 (hardware log). Any other kind, also one added later, and `hw_log` give `CAP_DENIED`: it cannot turn the hardware log on or off. The desktop's build allows it for the Event Viewer only (ADR-0046 section 6) |
+| 9 | `packages` (ABI 0.84) | `packages`: SEND to the package service, not transferable, when it runs ("Package service"). It installs and removes programs, so the desktop's build allows it for the app library only (ADR-0065) |
 
 Any other bit, or bit 3 without bit 2, gives `INVALID_ARGUMENT`: the set is closed, and a new grant kind
 is a kernel change. The name `terminal` takes no bits and gets its own grants: the
@@ -795,6 +796,11 @@ The compositor gets the other end, SEND and GRANT, not transferable, and nobody 
 protocol 14). It asks which apps there are, has one started with an endpoint for its windows, and gets an app's icon as pixels. The worker has the icon decoded by the boot module
 `image-decoder`, which it starts itself with the file (READ) and a memory object for the pixels, and nothing else. The worker and the
 apps end with the compositor. After a crash the worker is started again as the import worker is.
+
+**Package service (ABI 0.84, ADR-0065).** The boot module `packages` is started when an app with the grant `packages` is first launched. It gets `packages`
+(RECEIVE), `net` as an app with `network` does, and `tfs`, which is a sender of its own, with badge 1, on the endpoint `tfs-apps` in the file service: through that it makes and
+opens the folder `/apps`, and nothing else. It fetches the list of apps, installs and removes, one thing at a time (GUI repository `gui/proto`, protocol 15). It goes on when the window closes and ends with the compositor. After a crash it is started again as
+the import worker is.
 
 **Windows for Linux programs (ABI 0.64, ADR-0055).** Every start of an empty managed session's compositor makes an
 endpoint `windows`. The compositor gets its RECEIVE side. The shell of each terminal window that is started from then

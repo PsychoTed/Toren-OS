@@ -144,8 +144,9 @@ def main():
         def apps():
             """The app of toren-flatpak's test repository, with its runtime: installed, there, and removed."""
             app = "org.example.Hello"
-            start = command("apps find example")
-            wait_for(rf"\n[+?] {re.escape(app)}  1 MB\n(.*\n)*toren:/>".encode(), start, 60)
+            # A word that only the app's own text has, not its id.
+            start = command("apps find goodbye")
+            wait_for(rf"\n[+?] {re.escape(app)}  1 MB\n    Greeter: Says hello & goodbye\ntoren:/>".encode(), start, 60)
             start = command(f"apps install {app}")
             wait_for(rf"\n[+?] {re.escape(app)}\n(.*\n)*{re.escape(app)}: installed\ntoren:/>".encode(), start, 60)
             start = command("apps list")

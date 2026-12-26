@@ -4,6 +4,7 @@
 
 pub mod control;
 pub mod installed;
+pub mod library;
 mod page;
 pub mod pick;
 pub mod powerbox;

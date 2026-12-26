@@ -9,6 +9,7 @@ use proptest::prelude::*;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::path::PathBuf;
+use toren_shelf::Block;
 
 const HELLO: &str = "app/org.example.Hello/x86_64/stable";
 const OTHER: &str = "app/org.example.Other/x86_64/stable";
@@ -465,4 +466,131 @@ fn variants_are_read_as_specified() {
     let words = Value::new("as", words).items().unwrap();
     let words: Vec<_> = words.map(|w| w.unwrap().text().unwrap()).collect();
     assert_eq!(words, ["i", "can", "has", "strings?"]);
+}
+
+/// The file that Flatpak's tools made of what the app has about itself (`tests/app/about.xml`).
+fn appstream() -> Vec<u8> {
+    let commit = commit_of("appstream2/x86_64");
+    let data = fetch(&path::commit(&commit));
+    let root = Commit::parse(&commit, &data).unwrap().root;
+    let names = fetch(&path::names(&root));
+    let names = Value::new("(a(say)a(sayay))", &names);
+    let [files, _] = names.fields().unwrap();
+    let mut files = files.items().unwrap().map(|file| {
+        let [name, checksum] = file.unwrap().fields().unwrap();
+        assert_eq!(name.text().unwrap(), "appstream.xml");
+        Checksum::from_value(&checksum).unwrap()
+    });
+    let checksum = files.next().unwrap();
+    let mut file = LooseFile::new(checksum);
+    let mut all = Vec::new();
+    file.push(&fetch(&path::loose(&checksum)), |piece| {
+        all.extend_from_slice(piece);
+        Ok(())
+    })
+    .unwrap();
+    file.finish().unwrap();
+    all
+}
+
+fn condense(text: &[u8]) -> Result<String> {
+    let mut condenser = Condenser::default();
+    for piece in text.chunks(100) {
+        condenser.push(piece)?;
+    }
+    condenser.finish()
+}
+
+#[test]
+fn the_catalogue_says_what_the_app_says() {
+    let short = condense(&appstream()).unwrap();
+    let apps: Vec<_> = toren_shelf::apps(whole(short.as_bytes()).unwrap()).collect();
+    let [app] = apps[..] else {
+        panic!("{apps:?}");
+    };
+    assert_eq!(app.id, "org.example.Hello");
+    assert_eq!(app.name("sv"), Some("Hälsaren"));
+    assert_eq!(app.name("fr"), Some("Greeter"));
+    assert_eq!(app.summary(""), Some("Says hello & goodbye"));
+    assert_eq!(app.summary("de"), Some("Grüezi"));
+    assert_eq!(app.developer("sv"), Some("Example <people>"));
+    assert_eq!(app.licence(), Some("MIT OR Apache-2.0"));
+    // Only the signed list can say this.
+    assert_eq!(app.publisher(), None);
+    assert!(app.lines().contains("\nsite example.org\n"));
+    assert!(app.categories().eq(["Utility"]));
+    assert!(app.keywords("sv").eq(["welcome", "välkommen"]));
+    assert!(app.keywords("").eq(["welcome"]));
+    let english = [
+        Block::Paragraph("Greets the whole world."),
+        Block::Item("In one line"),
+        Block::Item("Without a window"),
+    ];
+    assert_eq!(app.description("de"), english);
+    let swedish = [Block::Paragraph("Hälsar på hela världen.")];
+    assert_eq!(app.description("sv"), swedish);
+}
+
+fn component(inside: &str) -> String {
+    let bundle = r#"<bundle type="flatpak">app/a.b.C/x86_64/stable</bundle>"#;
+    format!("<components><component>{inside}{bundle}</component></components>")
+}
+
+#[test]
+fn a_strangers_text_stays_in_its_line() {
+    let text = "a\napp x.y.Z\nname\u{202e}&#10;&#27;[2J\u{200b} \u{7}";
+    let short = condense(component(&format!("<name>{text}</name>")).as_bytes()).unwrap();
+    let apps: Vec<_> = toren_shelf::apps(whole(short.as_bytes()).unwrap()).collect();
+    assert_eq!(apps.len(), 1);
+    assert_eq!(apps[0].name(""), Some("a app x.y.Z name [2J"));
+}
+
+#[test]
+fn a_catalogue_that_is_not_whole_is_refused() {
+    let all = component(
+        "<name>a</name><description>b<ul><li>c<ul><li>d</li></ul></li></ul></description>",
+    );
+    let short = condense(all.as_bytes()).unwrap();
+    let app = toren_shelf::apps(whole(short.as_bytes()).unwrap()).next();
+    let blocks = [
+        Block::Paragraph("b"),
+        Block::Paragraph("c"),
+        Block::Item("d"),
+    ];
+    assert_eq!(app.unwrap().description("sv"), blocks);
+    for end in 0..all.len() {
+        assert!(condense(&all.as_bytes()[..end]).is_err(), "{end}");
+    }
+    for end in 0..short.len() {
+        assert!(whole(&short.as_bytes()[..end]).is_err(), "{end}");
+    }
+    let crossed = component("<developer><name>a</developer></name>");
+    assert_eq!(
+        condense(crossed.as_bytes()),
+        Err(Error::Malformed("catalogue"))
+    );
+    let deep = component(&format!("<description>{}", "<ul>".repeat(100)));
+    assert_eq!(condense(deep.as_bytes()), Err(Error::TooLarge));
+    let long = component(&format!(
+        "<name>{}</name><summary>b</summary>",
+        "a ".repeat(200_000)
+    ));
+    assert!(condense(long.as_bytes()).unwrap().len() < 200_000);
+}
+
+proptest! {
+    #[test]
+    fn any_catalogue_is_survived(parts in proptest::collection::vec(0usize..14, 0..40)) {
+        const PARTS: [&str; 14] = [
+            "<components>", "</components>", "<component>", "</component>", "<name>", "</name>",
+            "<description>", "</description>", "<p>", "</p>", "text", "<x/>",
+            "<bundle type='flatpak'>app/a.B/x86_64/stable</bundle>", "<name xml:lang='sv'>",
+        ];
+        let text: String = parts.into_iter().map(|part| PARTS[part]).collect();
+        if let Ok(short) = condense(text.as_bytes()) {
+            for app in toren_shelf::apps(whole(short.as_bytes()).unwrap()) {
+                prop_assert_eq!(app.id, "a.B");
+            }
+        }
+    }
 }

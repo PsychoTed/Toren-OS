@@ -1,0 +1,24 @@
+[package]
+name = "library"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "The app library: finds, installs and removes Linux apps (ADR-0065)"
+
+[features]
+# Print the semantic tree after each frame (QEMU tests).
+test-trace = ["toren-app/test-trace"]
+
+[dependencies]
+toren-gui = { path = "../../gui", default-features = false, features = ["app", "bundled-font"] }
+toren-gui-proto = { path = "../../gui/proto" }
+toren-i18n = { path = "../../gui/i18n" }
+toren-shelf = { path = "../../user/toren-shelf" }
+
+[target.'cfg(target_os = "none")'.dependencies]
+toren-app = { path = "../toren-app" }
+libtoren = { path = "../../user/libtoren" }
+
+[build-dependencies]
+toren-i18n = { path = "../../gui/i18n" }

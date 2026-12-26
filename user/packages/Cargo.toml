@@ -9,11 +9,15 @@ publish = false
 # Installs from the repository of toren-flatpak's tests, on the server of the QEMU case `usb-net`. Never in an image that
 # somebody uses.
 test-repository = []
+# The same for the service that the app library's window asks, on the server of apps/check-library.py.
+test-service = ["test-repository"]
 
 [target.'cfg(target_os = "none")'.dependencies]
 libtoren = { path = "../libtoren" }
 linked_list_allocator = { version = "0.10", default-features = false }
+toren-gui-proto = { path = "../../gui/proto" }
 toren-flatpak = { path = "../toren-flatpak" }
 toren-net = { path = "../toren-net" }
 toren-packages = { path = "../toren-packages" }
+toren-shelf = { path = "../toren-shelf" }
 toren-web = { path = "../toren-web" }

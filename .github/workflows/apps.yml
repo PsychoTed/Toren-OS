@@ -19,6 +19,11 @@ on:
       - "user/toren-net/**"
       - "user/toren-tls/**"
       - "user/toren-weather/**"
+      - "user/packages/**"
+      - "user/packages-exit.rs"
+      - "user/toren-flatpak/**"
+      - "user/toren-packages/**"
+      - "user/toren-shelf/**"
       - "user/toren-web/**"
       - "user/net-protocol.rs"
       - "user/net-service/**"
@@ -28,6 +33,7 @@ on:
       - "kernel/src/session_launcher.rs"
       - "kernel/src/session_worker.rs"
       - "kernel/src/log_worker.rs"
+      - "kernel/src/app_library.rs"
       - "kernel/src/installed_apps.rs"
       - "kernel/src/usb_log.rs"
       - "user/shell/**"
@@ -58,6 +64,11 @@ on:
       - "user/toren-net/**"
       - "user/toren-tls/**"
       - "user/toren-weather/**"
+      - "user/packages/**"
+      - "user/packages-exit.rs"
+      - "user/toren-flatpak/**"
+      - "user/toren-packages/**"
+      - "user/toren-shelf/**"
       - "user/toren-web/**"
       - "user/net-protocol.rs"
       - "user/net-service/**"
@@ -67,6 +78,7 @@ on:
       - "kernel/src/session_launcher.rs"
       - "kernel/src/session_worker.rs"
       - "kernel/src/log_worker.rs"
+      - "kernel/src/app_library.rs"
       - "kernel/src/installed_apps.rs"
       - "kernel/src/usb_log.rs"
       - "user/shell/**"
@@ -135,7 +147,7 @@ jobs:
       - name: Run the apps in Toren
         run: |
           # The compositor's menu trace: Toren.launch walks the Apps menu by it (GUI-120).
-          make iso USER_FEATURES=gui-control-server/test-menu-trace APP_FEATURES="$(python3 -I tools/app-ci.py features .)"
+          make iso USER_FEATURES=gui-control-server/test-menu-trace,packages/test-service APP_FEATURES="$(python3 -I tools/app-ci.py features .)"
           python3 -I tools/check-apps.py --iso-root build/iso_root .
           python3 -I tools/app-ci.py qemu build/toren-x86_64.iso .
           # The desktop's crash notice (DOS-202), with the calculator's test build.

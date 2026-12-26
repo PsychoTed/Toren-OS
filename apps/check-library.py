@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""Boot the ISO with a USB network adapter, and install and remove an app in the app library, on a disk.
+
+The package service is built with `packages/test-service`: it asks http://192.0.2.7, which is nobody's address and counts as
+the internet, and trusts the key of the repository in user/toren-flatpak/tests. This script is that server
+(own_network.py).
+
+1. The window fetches the list by itself. A search finds the app by a word of its description, and the server hears nothing
+   of it.
+2. The page says who publishes the app and what it asks for. The app is installed.
+3. After a restart the app is installed, and the list is shown without a question to the server. The app is removed.
+
+Usage: check-library.py ISO [PICTURES]
+"""
+import os
+import sys
+import tempfile
+import threading
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path[:0] = [str(ROOT / "apps")]
+from own_network import SERVER, in_own_network  # noqa: E402
+from toren_qemu import Toren  # noqa: E402
+
+NETWORK = ("-device", "qemu-xhci,id=xhci", "-netdev", "user,id=net0", "-device", "usb-net,netdev=net0,bus=xhci.0")
+APP = "Greeter, Says hello & goodbye"
+
+
+class Flathub(SimpleHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    asked = []
+
+    def do_GET(self):
+        self.asked.append(self.path)
+        super().do_GET()
+
+    def log_message(self, *_):
+        pass
+
+
+def serve():
+    handler = partial(Flathub, directory=ROOT / "user/toren-flatpak/tests")
+    server = ThreadingHTTPServer((SERVER, 80), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+
+def shows(toren, *names, timeout=90):
+    toren.wait(lambda nodes: {n.name for n in nodes} >= set(names), timeout=timeout)
+
+
+def click(toren, name):
+    toren.home()
+    toren.click(toren.find("Button", name))
+
+
+def check(iso, pictures=None):
+    serve()
+
+    def picture(toren, name):
+        if pictures:
+            width, pixels = toren.picture()
+            head = b"P6 %d %d 255\n" % (width, len(pixels) // width // 3)
+            Path(pictures, f"library-{name}.ppm").write_bytes(head + pixels)
+
+    with tempfile.TemporaryDirectory() as folder:
+        disk = os.path.join(folder, "data.raw")
+        with Toren(iso, disk=disk, devices=NETWORK) as toren:
+            toren.wait_serial(b"net-service: online as", 120)
+            toren.launch("library")
+            shows(toren, "Installed (0)", APP)
+            before = list(Flathub.asked)
+            assert before, "nobody asked for the list"
+            for letter in "goodbye":
+                toren.key(letter)
+            shows(toren, "Type to search: goodbye|", APP)
+            picture(toren, "list")
+            assert Flathub.asked == before, Flathub.asked[len(before):]
+            print("library: the list came by itself, and the search asks nobody")
+            toren.key("ret")
+            shows(toren, "Greeter", "What it asks for")
+            picture(toren, "page")
+            click(toren, "Install")
+            shows(toren, "Greeter is installed. You find it in the menu, under Linux apps.")
+            picture(toren, "installed")
+            assert len(Flathub.asked) > len(before)
+            toren.key("esc")
+            shows(toren, "Installed (1)", f"{APP}, Installed")
+            print("library: an app installed")
+        before = list(Flathub.asked)
+        with Toren(iso, disk=disk, devices=NETWORK) as toren:
+            assert toren.pool == "mounted"
+            toren.wait_serial(b"net-service: online as", 120)
+            toren.launch("library")
+            shows(toren, "Installed (1)", f"{APP}, Installed")
+            toren.key("ret")
+            shows(toren, "What it runs on is there already.")
+            click(toren, "Remove")
+            shows(toren, "Greeter is not installed.")
+            toren.key("esc")
+            shows(toren, "Installed (0)", APP)
+            assert Flathub.asked == before, Flathub.asked[len(before):]
+            print("library: still there after a restart, and removed without a question to anybody")
+
+
+if __name__ == "__main__":
+    sys.exit(in_own_network(check))
