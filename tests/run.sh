@@ -1935,6 +1935,7 @@ linux-signals signals static
 linux-memory memory static
 linux-shared shared static
 linux-memfd memfd static
+linux-shm shm static
 linux-clock clock static
 linux-terminal terminal static"
     # One with this system's glibc, and the loader and the libraries that it needs.

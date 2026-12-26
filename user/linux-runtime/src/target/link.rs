@@ -15,7 +15,7 @@ use libtoren::{
     Deadline, Endpoint, Error, Handle, LABEL_MAX, Message, Notification, OwnedHandle, exit,
     own_label,
 };
-use toren_linux::shared::{Channel, FileAccess, Member, add_entry, enter, is_in_memory, is_system};
+use toren_linux::shared::{Channel, FileAccess, Member, add_entries, enter, is_of_group};
 use toren_linux::{
     About, Children, Entry, Files, HostError, Info, Kind, Known, Lock, LockOwner, Metadata,
     Namespaces, News, Node, OpenFile, OpenState, Opened, Processes, Session, Status, Target,
@@ -354,11 +354,11 @@ macro_rules! delegate {
     };
 }
 
-/// What the service has itself, files that are only memory, comes from there.
+/// What the service has itself, such as files that are only memory, comes from there.
 macro_rules! delegate_by_file {
     ($(fn $name:ident($file:ident: Node $(, $arg:ident: $type:ty)*) -> $result:ty;)*) => {
         $(fn $name(&mut self, $file: Node $(, $arg: $type)*) -> $result {
-            if is_in_memory($file) || is_system($file) {
+            if is_of_group($file) {
                 Files::$name(&mut self.member, $file $(, $arg)*)
             } else {
                 Files::$name(&mut self.disk, $file $(, $arg)*)
@@ -367,20 +367,9 @@ macro_rules! delegate_by_file {
     };
 }
 
-/// Changes that can remove a node wait for the service to hold it, if this program has just asked for
-/// that.
-macro_rules! delegate_after_holds {
-    ($(fn $name:ident($($arg:ident: $type:ty),*) $(-> $result:ty)?;)*) => {
-        $(fn $name(&mut self, $($arg: $type),*) $(-> $result)? {
-            self.member.flush();
-            self.disk.$name($($arg),*)
-        })*
-    };
-}
-
 impl Files for Shared {
     fn lookup(&mut self, folder: Node, name: &[u8]) -> Result<(Node, Metadata), HostError> {
-        if is_system(folder) {
+        if is_of_group(folder) {
             return self.member.lookup(folder, name);
         }
         match enter(self.disk.root(), folder, name) {
@@ -390,7 +379,7 @@ impl Files for Shared {
     }
 
     fn metadata(&mut self, node: Node) -> Result<Metadata, HostError> {
-        if is_in_memory(node) || is_system(node) {
+        if is_of_group(node) {
             return self.member.metadata(node);
         }
         match self.disk.metadata(node) {
@@ -401,12 +390,37 @@ impl Files for Shared {
     }
 
     fn list(&mut self, folder: Node) -> Result<Vec<Entry>, HostError> {
-        if is_system(folder) {
+        if is_of_group(folder) {
             return self.member.list(folder);
         }
         let mut entries = self.disk.list(folder)?;
-        add_entry(self.disk.root(), folder, &mut entries);
+        add_entries(self.disk.root(), folder, &mut entries);
         Ok(entries)
+    }
+
+    fn add_name(&mut self, file: Node, folder: Node, name: &[u8]) -> Result<(), HostError> {
+        if is_of_group(file) || is_of_group(folder) {
+            self.member.add_name(file, folder, name)
+        } else {
+            self.disk.add_name(file, folder, name)
+        }
+    }
+
+    // Changes that can remove a node wait for the service to hold it, if this program has just asked for that.
+    fn remove(&mut self, folder: Node, name: &[u8]) -> Result<(), HostError> {
+        if is_of_group(folder) {
+            return self.member.remove(folder, name);
+        }
+        self.member.flush();
+        self.disk.remove(folder, name)
+    }
+
+    fn rename(&mut self, folder: Node, name: &[u8], to: Node, new: &[u8]) -> Result<(), HostError> {
+        if is_of_group(folder) || is_of_group(to) {
+            return self.member.rename(folder, name, to, new);
+        }
+        self.member.flush();
+        self.disk.rename(folder, name, to, new)
     }
 
     fn read_next(
@@ -440,7 +454,6 @@ impl Files for Shared {
 
     delegate! { disk:
         fn root() -> Node;
-        fn add_name(file: Node, folder: Node, name: &[u8]) -> Result<(), HostError>;
         fn sync() -> Result<(), HostError>;
         fn space() -> (u64, u64);
     }
@@ -454,10 +467,6 @@ impl Files for Shared {
         fn set_size(file: Node, size: u64) -> Result<(), HostError>;
         fn set_permissions(node: Node, permissions: u16) -> Result<(), HostError>;
         fn set_modified(node: Node, time: u64) -> Result<(), HostError>;
-    }
-    delegate_after_holds! {
-        fn remove(folder: Node, name: &[u8]) -> Result<(), HostError>;
-        fn rename(folder: Node, name: &[u8], to: Node, new: &[u8]) -> Result<(), HostError>;
     }
     delegate! { member:
         fn create_memory(permissions: u16, seals: u32, now: u64) -> Result<Node, HostError>;
