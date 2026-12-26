@@ -124,6 +124,20 @@ original-back = „{ $name }“ ist wieder das Original.
 kind-own = Eigene
 kind-own-aside = Eigene, unbenutzt
 error-too-large = Die Datei ist dafür zu groß.
+undo-changes = Rückgängig machen…
+go-back = Zurückgehen
+states = In den Änderungen an Systemdateien zurückgehen zu:
+state-at = Wie es { $time } war
+state-original = Das System, wie es mit Toren kam
+states-help = Ihre Dateien im Persönlichen Ordner bleiben unberührt.
+undo-all-question = Wieder das Original jeder Systemdatei verwenden?
+undo-question = Zurück zum Stand von { $time }?
+undo-later-question = Zurück zum Stand von { $time }? Spätere Stände gehen verloren.
+undone = Ihre Systemdateien sind wieder auf dem Stand von { $time }.
+undone-all = Jede Systemdatei ist wieder das Original.
+use-again = Wieder verwenden
+used-again = Ihre eigenen Systemdateien werden ab dem nächsten Start wieder verwendet.
+system-skipped = Ihre eigenen Systemdateien sind außer Gebrauch: Der Desktop endete damit zweimal früh.
 
 # The apps' private data, after the same unlock (ADR-0045 section 10).
 place-apps = App-Daten

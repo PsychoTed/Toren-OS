@@ -119,6 +119,20 @@ pub struct AddressSpace {
     /// `shared` → an object's records). Dropped after `tables`, so the borrowed entries are gone
     /// first.
     shared: Mutex<alloc::vec::Vec<(TryArc<MemObject>, u64)>>,
+    /// In a trusted program's space: its pages of the memory for ordinary programs (`map_to_lend`). Not in `pages`.
+    to_lend: AtomicU64,
+}
+
+/// The pages that a trusted program may have to lend, beside its budget: an eighth of the machine's memory, and at most 256 MiB.
+/// Nothing else comes out of this, so a fault elsewhere in the program still meets the budget.
+pub fn most_to_lend() -> u64 {
+    (frame::stats().0 / 8).min((256 << 20) / PAGE_SIZE)
+}
+
+/// So much has to be left for ordinary programs when a trusted one asks for pages to lend: what it keeps is only a gain while there is
+/// plenty.
+pub fn left_beside_lent() -> u64 {
+    frame::stats().0 / 16
 }
 
 /// At most this many different memory objects mapped in one space.
@@ -150,6 +164,14 @@ pub enum ProtectError {
     /// Some page is not there, or its access cannot be changed.
     NotChangeable,
     NoMemory,
+}
+
+/// What the new pages of `map_step` hold, their access, and whether they are for `map_to_lend`.
+#[derive(Clone, Copy)]
+struct Filled {
+    source: u64,
+    access: Access,
+    to_lend: bool,
 }
 
 /// How many pages have to be promised before the program with the tables `t` may write to `pages` pages from `virt`.
@@ -201,6 +223,7 @@ impl AddressSpace {
             pages: AtomicU64::new(0),
             object_pages: Arc::new(AtomicU64::new(0)),
             shared: Mutex::new(alloc::vec::Vec::new()),
+            to_lend: AtomicU64::new(0),
         }))
     }
 
@@ -258,7 +281,95 @@ impl AddressSpace {
         page_range(virt, pages).ok_or(MapNewError::BadRange)?;
         let mut promise = self.promise_new(virt, pages, limit)?;
         let flags = if access == Access::ReadWrite { MapFlags::RW } else { MapFlags::READ };
-        self.map_step(virt, pages, flags, limit, &mut promise, Some((source, access)))
+        self.map_step(virt, pages, flags, limit, &mut promise, Some(Filled { source, access, to_lend: false }))
+    }
+
+    /// Like `map_filled`, to read, in memory for ordinary programs, so that it can be lent. A trusted program has a room of its own for such
+    /// pages (`most_to_lend`), and gets none when little memory is left (`left_beside_lent`).
+    pub fn map_to_lend(&self, virt: u64, pages: u64, source: u64, limit: u64) -> Result<(), MapNewError> {
+        if self.account == Account::Apps {
+            return self.map_filled(virt, pages, source, Access::Read, limit);
+        }
+        if pages > MAX_FILLED {
+            return Err(MapNewError::BadRange);
+        }
+        page_range(virt, pages).ok_or(MapNewError::BadRange)?;
+        let mut promise = Promise::new(Account::Apps);
+        if frame::available(Account::Apps) < left_beside_lent().saturating_add(pages) || !promise.add(pages) {
+            return Err(MapNewError::NoMemory);
+        }
+        self.to_lend.try_update(Ordering::AcqRel, Ordering::Acquire, |before| Some(before + pages).filter(|all| *all <= most_to_lend()))
+            .map_err(|_| MapNewError::Quota)?;
+        let mapped = self.map_step(virt, pages, MapFlags::READ, limit, &mut promise, Some(Filled { source, access: Access::Read, to_lend: true }));
+        if mapped.is_err() {
+            self.to_lend.fetch_sub(pages, Ordering::AcqRel);
+        }
+        mapped
+    }
+
+    /// A memory object with `pages` pages of the program's own from `virt`, which it shares with them instead of having
+    /// new ones (ADR-0066). The program can read the pages, and neither write nor run them, and they are of the memory
+    /// for ordinary programs. No owner of a page ever sees what another writes (`own`), so nobody can change what the object holds.
+    pub fn lend(&self, virt: u64, pages: u64, limit: u64) -> Result<TryArc<MemObject>, CreateError> {
+        if pages > MAX_FILLED {
+            // As for an object of new pages that is too big.
+            return Err(CreateError::Quota);
+        }
+        page_range(virt, pages).ok_or(CreateError::BadSize)?;
+        let (used, charge) = self.object_charge();
+        let mut t = self.tables.lock();
+        let object = MemObject::lend(pages, charge, used, limit, |i| t.lend(virt + i * PAGE_SIZE));
+        // Another thread may have closed the pages for writing just now, and some CPU not know it yet.
+        self.forget(virt, pages);
+        object
+    }
+
+    /// Map `part` of `object`, which `lend` made, from `virt`: to read, or as code. The program gets the pages as its
+    /// own, as if it were a copy of the one that lent them (`copy`), and nothing here remembers the object.
+    ///
+    /// The caller checks that the process may have new code before it asks for `ReadExecute`.
+    pub fn map_lent(&self, virt: u64, object: &MemObject, part: Part, access: Access, limit: u64) -> Result<(), MapNewError> {
+        // A trusted program's own pages are never of the memory for others, except those that it has to lend.
+        if !object.is_lent() || part.pages > MAX_FILLED || access == Access::ReadWrite || self.account != Account::Apps {
+            return Err(MapNewError::BadRange);
+        }
+        page_range(virt, part.pages).ok_or(MapNewError::BadRange)?;
+        let mut mapped = 0;
+        let result = {
+            let mut t = self.tables.lock();
+            if self.pages_after(&t, virt, part.pages) > limit {
+                return Err(MapNewError::Quota);
+            }
+            (0..part.pages).try_for_each(|i| {
+                let at = virt + i * PAGE_SIZE;
+                let phys = object.frame(part.first + i);
+                // The object is an owner of the page meanwhile, so it is there and nobody writes to it.
+                let (page, shared) = match frame::share(phys, false) {
+                    frame::Shared::Yes => (phys, true),
+                    frame::Shared::Full => (frame::copy_of(phys).ok_or(MapNewError::NoMemory)?.into_raw(), false),
+                    frame::Shared::NoMemory => return Err(MapNewError::NoMemory),
+                };
+                if let Err(e) = t.map_changeable(at, page, MapFlags::READ) {
+                    // SAFETY: the owner that was added, or the new page. No table names it.
+                    unsafe { frame::free_raw(page, 0) };
+                    return Err(MapNewError::Map(e));
+                }
+                self.pages.fetch_add(1, Ordering::Relaxed);
+                mapped += 1;
+                if shared {
+                    t.lend(at);
+                }
+                // As in `map_step`.
+                if access == Access::ReadExecute {
+                    t.protect(at, access);
+                }
+                Ok(())
+            })
+        };
+        if result.is_err() {
+            self.undo_steps(virt, virt + mapped * PAGE_SIZE);
+        }
+        result
     }
 
     /// The memory for `pages` new pages, if the quota allows them from `virt`.
@@ -281,8 +392,7 @@ impl AddressSpace {
         }
     }
 
-    /// One step of `map_new`, with pages from `promise`. `filled`: for `map_filled`, what the pages hold, and
-    /// their access.
+    /// One step of `map_new`, with pages from `promise`. `filled`: for `map_filled` and `map_to_lend`.
     fn map_step(
         &self,
         virt: u64,
@@ -290,7 +400,7 @@ impl AddressSpace {
         flags: MapFlags,
         limit: u64,
         promise: &mut Promise,
-        filled: Option<(u64, Access)>,
+        filled: Option<Filled>,
     ) -> Result<(), MapNewError> {
         // Sidorna (som nollställs) och platsen för återställningen tas före
         // låset: inget nollställande av upp till 16 MiB med låset hållet.
@@ -308,7 +418,7 @@ impl AddressSpace {
                 }
             }
         }
-        if let Some((source, _)) = filled {
+        if let Some(Filled { source, .. }) = filled {
             // Without the lock. `copy_from_user` takes it for each page, and finds out if another thread
             // unmapped the source meanwhile.
             let copied = frames.iter().zip((source..).step_by(PAGE_SIZE as usize)).try_for_each(|(page, from)| {
@@ -322,11 +432,13 @@ impl AddressSpace {
             }
         }
         let mut frames = frames.into_iter();
+        let to_lend = filled.is_some_and(|filled| filled.to_lend);
         let err = {
             let mut t = self.tables.lock();
             // The page tables the call creates count too (DOS-038): exactly
             // the missing ones, worked out under the same lock.
-            if self.pages_after(&t, virt, pages) > limit {
+            let after = self.pages_after(&t, virt, pages) - if to_lend { pages } else { 0 };
+            if after > limit {
                 drop(t);
                 frames.for_each(frame::free_block);
                 return Err(MapNewError::Quota);
@@ -338,9 +450,9 @@ impl AddressSpace {
                 match t.map_changeable(v, page.phys(), flags) {
                     Ok(()) => {
                         let _ = page.into_raw();
-                        self.pages.fetch_add(1, Ordering::Relaxed);
+                        self.pages.fetch_add((!to_lend).into(), Ordering::Relaxed);
                         mapped += 1;
-                        if let Some((_, Access::ReadExecute)) = filled {
+                        if let Some(Filled { access: Access::ReadExecute, .. }) = filled {
                             // Nobody could ever write to it. A core that looked in between knows it as a page that
                             // cannot be executed, faults, and goes on (`touch`).
                             t.protect(v, Access::ReadExecute);
@@ -370,7 +482,9 @@ impl AddressSpace {
         let Some(err) = err else { return Ok(()) };
         if !undo.is_empty() {
             crate::arch::smp::tlb_shootdown(virt, undo.len() as u64);
-            self.pages.fetch_sub(undo.len() as u64, Ordering::Relaxed);
+            if !to_lend {
+                self.pages.fetch_sub(undo.len() as u64, Ordering::Relaxed);
+            }
             for phys in undo {
                 // SAFETY: sidan mappades av det här anropet (into_raw ovan),
                 // posten är borta och ingen kärna har den kvar i sin TLB.
@@ -627,7 +741,9 @@ impl AddressSpace {
             // No TLB has an untouched page.
             if count + borrowed > 0 {
                 crate::arch::smp::tlb_shootdown(start, n);
-                self.pages.fetch_sub(count as u64, Ordering::Relaxed);
+                let lent = if self.account == Account::Apps { 0 } else { phys[..count].iter().filter(|p| frame::is_for_apps(**p)).count() };
+                self.to_lend.fetch_sub(lent as u64, Ordering::AcqRel);
+                self.pages.fetch_sub((count - lent) as u64, Ordering::Relaxed);
                 for &p in &phys[..count] {
                     // SAFETY: the page was given to the tables in `map`
                     // (into_raw), its entry is gone and no core has it in
@@ -949,7 +1065,7 @@ impl AddressSpace {
     /// objects that it created and that still exist.
     pub fn charged_pages(&self) -> u64 {
         let (used, objects) = self.object_charge();
-        used.saturating_add(objects.load(Ordering::Acquire))
+        used.saturating_add(objects.load(Ordering::Acquire)).saturating_add(self.to_lend.load(Ordering::Acquire))
     }
 
     /// Page-table pages this space owns, the root included (DOS-038).

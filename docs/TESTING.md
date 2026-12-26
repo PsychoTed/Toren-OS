@@ -1043,7 +1043,8 @@ key at once. On the host it runs on a pseudoterminal, with the same keys.
 
 The QEMU case `linux-shell` is about several programs at once. BusyBox (from the package `busybox-static`, only run) runs
 `tests/linux_shell.sh` on Toren and on the host, and both must print the same: pipelines, shared open files, how programs end, background
-jobs and signals, and then `processes`, `pipes`, `locks`, `sockets`, `timers` and `passing`. An ignored test in `user/tfs-server`
+jobs and signals, and then `processes`, `pipes`, `locks`, `sockets`, `timers` and `passing`. `later same` reads a file of 16 MiB through two
+mappings and looks at the memory that is left, so a runtime that quietly goes back to copies fails (ADR-0066). An ignored test in `user/tfs-server`
 writes the programs to the Toren partition first: typing the commands that copy them took more than half of the case.
 
 The QEMU case `linux-wine` runs a small Windows program (`linux/tests/programs/windows.rs`) through Wine, on Toren and on the

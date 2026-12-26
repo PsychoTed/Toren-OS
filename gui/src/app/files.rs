@@ -234,6 +234,15 @@ pub enum SystemLock {
     Unlocked(u32),
 }
 
+/// What the user can go back to in the changes of system files ([`Home::system_saved`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SystemSaved {
+    /// The changes are not used now: the desktop did not start with them.
+    pub skipped: bool,
+    /// Number and time (nanoseconds since 1970, UTC) of each saved state, the oldest first.
+    pub states: Vec<(u64, u64)>,
+}
+
 /// What a backend (or a test's fake) does for a [`Home`].
 pub trait HomeAccess: Send + Sync {
     fn writable(&self) -> bool;
@@ -260,6 +269,15 @@ pub trait HomeAccess: Send + Sync {
         Err(FileError::Denied)
     }
     fn restore_system(&self, _name: &[u8]) -> Result<(), FileError> {
+        Err(FileError::Denied)
+    }
+    fn system_saved(&self) -> Result<SystemSaved, FileError> {
+        Err(FileError::Denied)
+    }
+    fn undo_system(&self, _id: u64) -> Result<(), FileError> {
+        Err(FileError::Denied)
+    }
+    fn use_system(&self) -> Result<(), FileError> {
         Err(FileError::Denied)
     }
 }
@@ -382,6 +400,22 @@ impl Home {
     /// The original of `name` again.
     pub fn restore_system(&self, name: &[u8]) -> Result<(), FileError> {
         self.access.restore_system(name)
+    }
+
+    /// The states of the changes to go back to, and whether the changes are used.
+    pub fn system_saved(&self) -> Result<SystemSaved, FileError> {
+        self.access.system_saved()
+    }
+
+    /// Go back to the saved state `id`; the later ones are gone then. 0 is the original of every
+    /// file, and keeps them.
+    pub fn undo_system(&self, id: u64) -> Result<(), FileError> {
+        self.access.undo_system(id)
+    }
+
+    /// Use the changes again after the desktop did not start with them.
+    pub fn use_system(&self) -> Result<(), FileError> {
+        self.access.use_system()
     }
 }
 

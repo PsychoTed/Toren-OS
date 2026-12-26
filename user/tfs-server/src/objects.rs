@@ -368,8 +368,8 @@ impl<D: BlockDevice> Service<D> {
         use crate::protocol::{
             COPY_BELOW, CREATE, LIST_AT, LIST_BELOW, MKDIR_BELOW, OPEN, READ_AT, REMOVE_BELOW,
             RENAME_BELOW, REPLACE_BEGIN, REPLACE_CHUNK, REPLACE_COMMIT, STAT, SYSTEM_ASK,
-            SYSTEM_CHANGE, SYSTEM_CHANGES, SYSTEM_LOCK, SYSTEM_RESTORE, TRASH_BELOW, TRASH_LIST,
-            TRASH_PURGE, TRASH_RESTORE,
+            SYSTEM_CHANGE, SYSTEM_CHANGES, SYSTEM_LOCK, SYSTEM_RESTORE, SYSTEM_SAVED, SYSTEM_UNDO,
+            SYSTEM_USE, TRASH_BELOW, TRASH_LIST, TRASH_PURGE, TRASH_RESTORE,
         };
         let row = self.grants.rows.get(&badge).ok_or(ERR_REVOKED)?;
         let (obj, kind, write, app) = (row.obj, row.kind, row.write, row.app);
@@ -569,7 +569,8 @@ impl<D: BlockDevice> Service<D> {
                 };
                 Ok((len, None))
             }
-            SYSTEM_CHANGE | SYSTEM_RESTORE | SYSTEM_CHANGES | SYSTEM_ASK | SYSTEM_LOCK => {
+            SYSTEM_CHANGE | SYSTEM_RESTORE | SYSTEM_CHANGES | SYSTEM_ASK | SYSTEM_LOCK
+            | SYSTEM_SAVED | SYSTEM_UNDO | SYSTEM_USE => {
                 need_dir(kind)?;
                 need_write?;
                 Ok((self.system_files(badge, obj, op, payload, out)?, None))

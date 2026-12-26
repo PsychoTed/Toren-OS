@@ -13,6 +13,7 @@ use std::os::fd::AsRawFd;
 use std::sync::Barrier;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
+use std::time::Duration;
 
 const MMAP: usize = 9;
 const MPROTECT: usize = 10;
@@ -256,7 +257,42 @@ fn code() {
     }));
 }
 
+/// What programs can still get, in KiB.
+fn available() -> i64 {
+    // On Toren programs are told once a second.
+    thread::sleep(Duration::from_millis(1300));
+    let all = fs::read_to_string("/proc/meminfo").unwrap();
+    let line = all.lines().find(|l| l.starts_with("MemAvailable:")).unwrap();
+    line.split_whitespace().nth(1).unwrap().parse().unwrap()
+}
+
+/// Whoever only reads a file again takes no memory for it. Others use memory meanwhile, so it may take a few attempts.
+fn same_pages() {
+    const LONG: usize = 4096;
+    let file = make("same", LONG);
+    let read = || {
+        let at = map(&file, LONG, READ, 0);
+        assert!((0..LONG).all(|page| word(at + page * PAGE) == first(page)));
+        at
+    };
+    let taken = (0..5).any(|_| {
+        let once = read();
+        let before = available();
+        let again = read();
+        let less = before - available();
+        for at in [once, again] {
+            call(MUNMAP, [at, LONG * PAGE, 0, 0, 0, 0]);
+        }
+        less < (LONG * PAGE / 1024 / 2) as i64
+    });
+    println!("the same pages: {taken}");
+    fs::remove_file("same").unwrap();
+}
+
 fn main() {
+    if std::env::args().nth(1).is_some_and(|what| what == "same") {
+        return same_pages();
+    }
     touches();
     calls();
     threads();

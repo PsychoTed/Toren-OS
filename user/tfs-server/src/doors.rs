@@ -10,8 +10,8 @@ use super::trees::kind_of;
 use super::{Code, Service};
 use crate::protocol::{
     ERR_DENIED, ERR_GRANTS_FULL, ERR_INTERNAL, ERR_LOST, ERR_MALFORMED, ERR_NOT_FOUND, RIGHT_READ,
-    RIGHT_WRITE, TREE_MAP, TREE_MODIFIED, TREE_PERMISSIONS, TREE_READ, TREE_READ_SHARED, TREE_SIZE,
-    TREE_STAT, TREE_WRITE,
+    RIGHT_WRITE, TREE_MAP, TREE_MODIFIED, TREE_PAGES, TREE_PERMISSIONS, TREE_READ,
+    TREE_READ_SHARED, TREE_SIZE, TREE_STAT, TREE_WRITE,
 };
 use alloc::collections::BTreeMap;
 use tfs::dev::BlockDevice;
@@ -92,7 +92,7 @@ impl<D: BlockDevice> Service<D> {
         }
         let needed = match op {
             TREE_STAT => 0,
-            TREE_READ | TREE_READ_SHARED => RIGHT_READ,
+            TREE_READ | TREE_READ_SHARED | TREE_PAGES => RIGHT_READ,
             TREE_WRITE | TREE_SIZE | TREE_PERMISSIONS | TREE_MODIFIED => RIGHT_WRITE,
             // Memory that can be written can also be read.
             TREE_MAP if payload.get(16) == Some(&1) => RIGHT_READ | RIGHT_WRITE,
