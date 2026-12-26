@@ -276,7 +276,7 @@ variants! {
         5 ListenerChanged(0: listener, 1: seen) 6 Child(0: children, 1: events) 7 Unlocked(0: file, 1: lock)
         8 Time(0: time) 9 NetChanged(0: socket, 1: came, 2: went) 10 PairReadable(0: pair, 1: side)
         11 PairWritable(0: pair, 1: side) 12 PairChanged(0: pair, 1: side, 2: seen)
-        13 WatcherChanged(0: watcher, 1: seen)
+        13 WatcherChanged(0: watcher, 1: seen) 14 FlagsChanged(0: open, 1: flags)
     }
     FileEvent<'a> {
         0 Open(open: open, events: events) 1 Node(node: node, place: place, events: events)

@@ -418,7 +418,7 @@ impl Process {
 
     /// 0 for a socket that does not wait.
     fn socket_deadline(&self, host: &mut impl Host, fd: u64) -> Result<u64, Errno> {
-        let flags = host.files().open_state(self.files.get(fd)?.shared).flags;
+        let flags = host.files().open_flags(self.files.get(fd)?.shared);
         Ok(if flags & raw::O_NONBLOCK != 0 {
             0
         } else {

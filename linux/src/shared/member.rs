@@ -63,6 +63,12 @@ pub struct Member<C> {
     listens: bool,
     /// While `listens`: what is ready, and what is not.
     known: Told,
+    /// So many answers can be in `known` that no thread sleeps for.
+    most_old: usize,
+    /// How often [`Member::look`] was called since `known` had more.
+    looks: usize,
+    /// The flags of open files that other processes have too. `known` says whether they are still the same.
+    flags: BTreeMap<OpenFile, u32>,
     /// Pipes as a reader finds them, from the group's last answer. Of earlier ones only those with nothing to read: when
     /// that is over, their count changes, and `known` says so.
     states: BTreeMap<Pipe, PipeState>,
@@ -93,6 +99,9 @@ impl<C: Channel> Member<C> {
             watched: true,
             listens: false,
             known: Told::new(),
+            most_old: MAX_OLD,
+            looks: 0,
+            flags: BTreeMap::new(),
             states: BTreeMap::new(),
             ahead: BTreeMap::new(),
             woken: false,
@@ -144,6 +153,9 @@ impl<C: Channel> Member<C> {
                 self.states.clear();
                 self.ahead.clear();
             }
+            if self.flags.len() > MAX_OLD {
+                self.flags.clear();
+            }
             let ahead = &self.ahead;
             self.states
                 .retain(|pipe, state| state.next.is_none() || ahead.contains_key(pipe));
@@ -170,6 +182,7 @@ impl<C: Channel> Member<C> {
         self.known.clear();
         self.states.clear();
         self.ahead.clear();
+        self.flags.clear();
         (self.listens, self.news) = (false, true);
     }
 
@@ -380,10 +393,21 @@ impl<C: Channel> Member<C> {
     /// done, [`Member::has_news`] says whether it has to look again. If not, the group wakes this process at the next
     /// change.
     pub fn look(&mut self, sources: &[Source]) {
-        if self.known.len() > sources.len().saturating_mul(2).saturating_add(MAX_OLD) {
+        self.looks = self.looks.saturating_add(1);
+        let most = sources
+            .len()
+            .saturating_mul(2)
+            .saturating_add(self.most_old);
+        if self.known.len() > most {
             self.known.retain(|s, ready| !ready || !s.stays_ready());
             // Some that are not ready are of no use any more either. The group looks at all of them.
-            if self.known.len() > sources.len().saturating_mul(2).saturating_add(MAX_OLD) {
+            if self.known.len() > most {
+                // Unless they are back at once. Then the program waits for so many, though no thread sleeps now.
+                self.most_old = match self.looks < MAX_OLD {
+                    true => self.most_old.saturating_mul(2),
+                    false => MAX_OLD.max(self.most_old / 2),
+                };
+                self.looks = 0;
                 self.forget();
             }
         }
@@ -392,9 +416,10 @@ impl<C: Channel> Member<C> {
         self.news = !done;
     }
 
-    /// Whether something may have changed since the last [`Member::look`]. Sends what waits.
+    /// Whether something may have changed since the last [`Member::look`]. Sends what waits, as
+    /// [`Member::flush_visible`].
     pub fn has_news(&mut self) -> bool {
-        self.flush();
+        self.flush_visible();
         self.news
     }
 
@@ -602,14 +627,36 @@ impl<C: Channel> Files for Member<C> {
     fn open_state(&mut self, open: OpenFile) -> OpenState {
         match self.own.get(&open) {
             Some((state, _)) => *state,
-            None => self.ask(&Call::OpenState { open }),
+            None => {
+                let state: OpenState = self.ask(&Call::OpenState { open });
+                self.is_not_ready(Source::FlagsChanged(open, state.flags));
+                self.flags.insert(open, state.flags);
+                state
+            }
         }
+    }
+
+    fn open_flags(&mut self, open: OpenFile) -> u32 {
+        // Whoever changes them makes this known.
+        let known = self.flags.get(&open).copied().filter(|flags| {
+            let changed = Source::FlagsChanged(open, *flags);
+            self.listens && !self.woken && self.known.get(&changed) == Some(false)
+        });
+        known.unwrap_or_else(|| {
+            if !self.own.contains_key(&open) {
+                self.listen();
+            }
+            self.open_state(open).flags
+        })
     }
 
     fn set_open_state(&mut self, open: OpenFile, state: OpenState) {
         match self.own.get_mut(&open) {
             Some((own, _)) => *own = state,
-            None => self.tell(&Call::SetOpenState { open, state }),
+            None => {
+                self.flags.remove(&open);
+                self.tell(&Call::SetOpenState { open, state });
+            }
         }
     }
 
@@ -627,6 +674,7 @@ impl<C: Channel> Files for Member<C> {
                 self.own.remove(&open);
             }
         }
+        self.flags.remove(&open);
         self.tell(&Call::Release(Hold::Open(open)));
     }
 

@@ -20,6 +20,7 @@ fn slot(source: &Source) -> usize {
         Source::PipeReadable(pipe) => (1, pipe, 0),
         Source::PipeWritable(pipe) => (2, pipe, 0),
         Source::PipeChanged(pipe, _, count) => (3, pipe, count),
+        Source::FlagsChanged(open, flags) => (4, open, flags.into()),
         Source::CounterChanged(counter, count) => (5, counter, count),
         Source::ListenerChanged(listener, count) => (6, listener, count),
         Source::PairReadable(pair, _) => (7, pair.into(), 0),

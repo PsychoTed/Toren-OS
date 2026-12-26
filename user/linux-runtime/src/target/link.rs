@@ -492,6 +492,7 @@ impl Files for Shared {
         fn release(node: Node);
         fn open(flags: u32, file: Option<Opened>) -> OpenFile;
         fn open_state(open: OpenFile) -> OpenState;
+        fn open_flags(open: OpenFile) -> u32;
         fn set_open_state(open: OpenFile, state: OpenState);
         fn hold_open(open: OpenFile);
         fn release_open(open: OpenFile);

@@ -231,8 +231,12 @@ fn questions() {
     assert!(parent.has_news());
     assert_eq!(look(&mut parent), ([true, true, true], 0));
     assert!(near.0.borrow_mut().woken().is_empty());
-    // Not if everything that this one asked about is as it was.
+    // It heard with the last answer how the pipe is now, so once more.
     assert_eq!(child.write(a, b"y", &mut Vec::new()), Ok(Some(1)));
+    assert_eq!(near.0.borrow_mut().woken(), [0]);
+    parent.woken();
+    parent.look(&sources);
+    // Not if everything that this one asked about is as it was.
     let c = Pipes::create(&mut child, Flow::Bytes).unwrap();
     assert_eq!(child.write(c, b"y", &mut Vec::new()), Ok(Some(1)));
     assert!(near.0.borrow_mut().woken().is_empty());
@@ -270,6 +274,71 @@ fn questions() {
     asked.set(0);
     assert!(!parent.has_news() && !parent.is_ready(many[now]) && parent.is_ready(many[now + 1]));
     assert_eq!(asked.get(), 0);
+}
+
+/// Whoever waits for an empty pipe has to know whether it may.
+#[test]
+fn flags_without_a_question() {
+    let near = group();
+    let asked = Rc::new(Cell::new(0));
+    let mut parent = Member::new(Counts(near.clone(), asked.clone()), PID);
+    let open = parent.open(raw::O_RDWR, None);
+    (0..2).for_each(|_| parent.hold_open(open));
+    let holds = vec![Hold::Open(open)];
+    let (pid, process) = parent.fork(holds, Namespaces::default()).unwrap();
+    let mut child = Member::new(Near(near.0.clone(), process), pid);
+    let questions = |parent: &mut Member<Counts>| {
+        asked.set(0);
+        (parent.open_flags(open), asked.get())
+    };
+    assert_eq!(questions(&mut parent), (raw::O_RDWR, 1));
+    assert_eq!(questions(&mut parent), (raw::O_RDWR, 0));
+    let mut set = |parent: &mut Member<Counts>, position, flags| {
+        child.set_open_state(open, OpenState { position, flags });
+        child.flush();
+        for _ in near.0.borrow_mut().woken() {
+            parent.woken();
+        }
+    };
+    // Others read and write there.
+    set(&mut parent, 5, raw::O_RDWR);
+    assert_eq!(questions(&mut parent), (raw::O_RDWR, 0));
+    assert_eq!(parent.open_state(open).position, 5);
+    let flags = raw::O_RDWR | raw::O_NONBLOCK;
+    set(&mut parent, 5, flags);
+    assert_eq!(questions(&mut parent), (flags, 1));
+    set(&mut parent, 5, raw::O_RDWR);
+    assert_eq!(questions(&mut parent), (raw::O_RDWR, 1));
+    let state = OpenState { position: 5, flags };
+    parent.set_open_state(open, state);
+    assert_eq!(parent.open_flags(open), flags);
+    // Who lets go of it hears nothing about it.
+    parent.release_open(open);
+    parent.flush();
+    set(&mut parent, 5, raw::O_RDWR);
+    assert_eq!(parent.open_flags(open), raw::O_RDWR);
+    parent.release_open(open);
+    parent.flush();
+    set(&mut parent, 5, flags);
+    parent.look(&[]);
+    assert!(!parent.has_news());
+}
+
+/// A server with one thread, which looks at everything that it waits for before it sleeps.
+#[test]
+fn many_that_are_quiet() {
+    let asked = Rc::new(Cell::new(0));
+    let mut server = Member::new(Counts(group(), asked.clone()), PID);
+    let mut pipe = || Pipes::create(&mut server, Flow::Bytes).unwrap();
+    let quiet: Vec<Source> = (0..200).map(|_| Source::PipeReadable(pipe())).collect();
+    let mut turn = || {
+        asked.set(0);
+        server.look(&[]);
+        assert!(!server.are_ready(&quiet).contains(&true));
+        asked.get()
+    };
+    (0..9).for_each(|_| _ = turn());
+    assert_eq!((0..200).map(|_| turn()).sum::<usize>(), 0);
 }
 
 /// As a server that waits with `epoll` for many pipes: what it needs to know comes with what it does.
@@ -815,8 +884,13 @@ fn windows() {
         group.release_sent_file(own_text);
     }
     let mut buf = [0; 9];
+    // What it heard of came with that answer.
     let read = program.read(connection.receive, &mut buf).unwrap().unwrap();
-    assert_eq!((read.bytes, &buf[..7]), (7, &b"answerk"[..]));
+    assert_eq!((&buf[..read.bytes], read.passed.len()), (&b"answer"[..], 0));
+    assert_eq!(near.0.borrow_mut().woken(), [0]);
+    program.woken();
+    let read = program.read(connection.receive, &mut buf).unwrap().unwrap();
+    assert_eq!(&buf[..read.bytes], b"k");
     let [Passed(open)] = &read.passed[..] else {
         panic!("{read:?}");
     };

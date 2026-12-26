@@ -10,8 +10,8 @@ use crate::ram::{OpenFiles, PipeTable, ProgramTable};
 use crate::system_files::{self, MAX_ARGUMENTS, is_system};
 use crate::{
     Address, Connect, Connection, Counter, End, FileEvent, Files, HostError, LockOwner,
-    MAX_MESSAGE, Node, PairNumber, Passed, Pipe, PipeState, Pipes, Side, Source, Status, Terminal,
-    Watching,
+    MAX_MESSAGE, Node, OpenFile, PairNumber, Passed, Pipe, PipeState, Pipes, Side, Source, Status,
+    Terminal, Watching,
 };
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
@@ -110,6 +110,7 @@ struct Asked {
 pub(super) enum Touched {
     Pipe(Pipe),
     Counter(Counter),
+    Flags(OpenFile),
     /// Locks, and those who watch files.
     Files,
     Anything,
@@ -130,6 +131,10 @@ impl Touched {
             Touched::Counter(counter) => {
                 let all =
                     Source::CounterChanged(counter, 0)..=Source::CounterChanged(counter, u64::MAX);
+                [Some(all), None, None]
+            }
+            Touched::Flags(open) => {
+                let all = Source::FlagsChanged(open, 0)..=Source::FlagsChanged(open, u32::MAX);
                 [Some(all), None, None]
             }
             Touched::Files => {
@@ -206,6 +211,17 @@ impl Process {
         Ok(())
     }
 
+    /// A process that let go of an open file asks again if it gets it back ([`Member::release_open`]).
+    fn forget_flags(&mut self, released: Hold) {
+        if let (Hold::Open(open), Some(asked)) = (released, &mut self.asked) {
+            let told = Touched::Flags(open).among(&asked.answers);
+            let told: Vec<Source> = told.map(|(source, _)| *source).collect();
+            for source in told {
+                asked.answers.remove(&source);
+            }
+        }
+    }
+
     /// All or nothing.
     fn remove_all(&mut self, holds: &[Hold]) -> Result<(), BadRequest> {
         for (done, hold) in holds.iter().enumerate() {
@@ -253,6 +269,7 @@ impl Process {
             Source::PipeReadable(pipe)
             | Source::PipeWritable(pipe)
             | Source::PipeChanged(pipe, ..) => self.has_pipe(pipe),
+            Source::FlagsChanged(open, _) => self.has(Hold::Open(open)),
             Source::CounterChanged(counter, _) => self.has(Hold::Counter(counter)),
             Source::WatcherChanged(watcher, _) => self.has(Hold::Watcher(watcher)),
             Source::Unlocked(_, lock) => self.has_file_of(lock.owner),
@@ -271,7 +288,6 @@ fn touches(call: &Call<'_>) -> Option<Touched> {
         call if only_looks(call) => None,
         // What a program can wait for is not in these.
         Call::Open { .. }
-        | Call::SetOpenState { .. }
         | Call::WriteFile { .. }
         | Call::SetSize { .. }
         | Call::Create { .. }
@@ -296,6 +312,7 @@ fn touches(call: &Call<'_>) -> Option<Touched> {
         | Call::CreateWatcher
         | Call::Hold(_)
         | Call::Release(Hold::Node(_)) => None,
+        Call::SetOpenState { open, .. } => Some(Touched::Flags(*open)),
         Call::ReadPipe { pipe, .. } | Call::Took { pipe, .. } => Some(Touched::Pipe(*pipe)),
         // Who sends files does not hold them any more.
         Call::WritePipe { pipe, passed, .. } if passed.is_empty() => Some(Touched::Pipe(*pipe)),
@@ -329,6 +346,7 @@ fn is_ready(
         Source::WatcherChanged(watcher, seen) => {
             files.open_files().watcher(watcher).changes != seen
         }
+        Source::FlagsChanged(open, seen) => files.open_files().state(open).flags != seen,
         source => pipes.is_ready(source),
     }
 }
@@ -475,7 +493,13 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                 Source::PipeChanged(pipe, End::Read, _) => Some(*pipe),
                 _ => None,
             });
-        let states = self.states(process, changed.chain(read).collect());
+        // It waited to read these.
+        let arrived = news.iter().flatten().filter_map(|told| match told {
+            (Source::PipeReadable(pipe), true) => Some(*pipe),
+            _ => None,
+        });
+        let arrived: BTreeSet<Pipe> = arrived.collect();
+        let states = self.states(process, changed.chain(read).collect(), &arrived);
         let ahead = self.ahead(process, &states);
         let news = AnswerEnd {
             changed: news,
@@ -487,18 +511,24 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
         Ok(answer)
     }
 
-    /// For [`AnswerEnd::states`]: those of `pipes` that the process looked at.
-    fn states(&mut self, process: u32, pipes: BTreeSet<Pipe>) -> Vec<(Pipe, PipeState)> {
+    /// For [`AnswerEnd::states`]: those of `pipes` that the process looked at, and those that have `arrived`.
+    fn states(
+        &mut self,
+        process: u32,
+        pipes: BTreeSet<Pipe>,
+        arrived: &BTreeSet<Pipe>,
+    ) -> Vec<(Pipe, PipeState)> {
         let Some(own) = self.processes.get_mut(&process) else {
             return Vec::new();
         };
         let mut states = Vec::new();
-        for pipe in pipes {
+        for pipe in pipes.union(arrived).copied() {
             let held = own.holds.get(&Hold::End(pipe, End::Read)).copied();
             let Some(asked) = own.asked.as_mut() else {
                 break;
             };
             match asked.looked.get_mut(&pipe) {
+                _ if arrived.contains(&pipe) => {}
                 Some(left) if *left > 0 && held.is_some() => *left = left.saturating_sub(1),
                 Some(_) => {
                     asked.looked.remove(&pipe);
@@ -899,6 +929,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             }
             Call::Release(hold) => {
                 own.remove(hold)?;
+                own.forget_flags(hold);
                 own.forget_files();
                 self.release(hold);
             }
@@ -909,7 +940,9 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             }
             Call::OpenState { open } => {
                 own.has(Hold::Open(open))?;
-                files.open_state(open).put(out);
+                let state = files.open_state(open);
+                state.put(out);
+                own.told(Source::FlagsChanged(open, state.flags), false);
             }
             Call::SetOpenState { open, state } => {
                 own.has(Hold::Open(open))?;
