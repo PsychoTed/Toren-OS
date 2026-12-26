@@ -423,14 +423,14 @@ impl AddressSpace {
         Ok(())
     }
 
-    /// Whether the program can read at `addr`, and the host has a page there. Only known for a program that has
-    /// mappings that are loaded later.
-    pub fn is_loaded(&self, addr: u64) -> bool {
+    /// Whether the host has a page at `addr` that allows what the program wants, which `may` says of an access. Only known
+    /// for a program that has mappings that are loaded later.
+    pub fn is_loaded(&self, addr: u64, may: fn(Protection) -> bool) -> bool {
         let area = self.touching(&(addr..addr.saturating_add(1))).next();
         self.loads_later
             && area.is_some_and(|(_, area)| match area.usage {
                 Use::Program(access) => {
-                    access.now.readable() && area.unloaded.is_none() && area.file.is_none()
+                    may(access.now) && area.unloaded.is_none() && area.file.is_none()
                 }
                 _ => false,
             })
@@ -1303,7 +1303,8 @@ mod tests {
         // The program touches the last page, which the file does not fill.
         assert_eq!(m.load_part(&mut h, at + 99 * PAGE + 5), Ok(()));
         assert_eq!(h.pages.len(), 16 + 4);
-        assert!(m.is_loaded(at + 99 * PAGE) && !m.is_loaded(at + 95 * PAGE));
+        let is_loaded = |page| m.is_loaded(at + page * PAGE, Protection::readable);
+        assert!(is_loaded(99) && !is_loaded(95));
         assert_eq!(
             m.load_part(&mut h, at + 99 * PAGE),
             Err(Missing::Nothing),
@@ -1341,7 +1342,8 @@ mod tests {
         assert_eq!(m.load_part(&mut h, after), Err(Missing::Contents));
         assert_eq!((h.pages.len(), h.same), (14 + 8, Some(2)));
         assert_eq!(m.load_part(&mut h, after - PAGE), Err(Missing::Nothing));
-        assert!(m.is_loaded(after - PAGE) && !m.is_loaded(after));
+        let is_loaded = |at| m.is_loaded(at, Protection::readable);
+        assert!(is_loaded(after - PAGE) && !is_loaded(after));
         // Nothing of the file is there.
         let far = LOW + 50 * PAGE;
         assert_eq!(m.load_part(&mut h, far), Err(Missing::Contents));
@@ -1398,7 +1400,7 @@ mod tests {
         let mut byte = [1];
         m.read(&mut h, at + 0x2_0000, &mut byte).unwrap();
         assert_eq!((byte, h.pages.len()), ([0], 0x10));
-        assert!(!m.is_loaded(at + 0x2_0000));
+        assert!(!m.is_loaded(at + 0x2_0000, Protection::readable));
         assert_eq!(m.load_part(&mut h, at + 0x2_0000), Ok(()));
         assert_eq!(h.pages.len(), 0x30);
         m.write(&mut h, at + 0x2_0000, &[7]).unwrap();
