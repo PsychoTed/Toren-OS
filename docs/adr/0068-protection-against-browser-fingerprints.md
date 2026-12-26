@@ -175,6 +175,15 @@ it is a timing claim, not a privacy one.
   test like a sixteen-core machine, the profile is seen through. Values the user cannot feel (model
   name, memory size) are safe to fix; values tied to real speed (core count under a parallel workload)
   are harder and may have to stay closer to the truth. This is point 3 of the roadmap.
+- **A large allocation can still probe the real memory.** The fixed `MemTotal` covers only what a page
+  reads directly (`deviceMemory`, `/proc/meminfo`). It does not change how much memory the runtime will
+  actually give: one mapping larger than the real memory is refused with `ENOMEM`
+  (`is_made_later`, `memory.rs`). So a page that allocates, say, a 3 GB `ArrayBuffer` could fail on a
+  2 GB machine and succeed on a larger one, telling the two apart even though both report the same
+  `deviceMemory`. We keep free and available memory honest on purpose — a program must be able to see
+  that it is out of memory — so this cannot be closed by lying further without promising memory that is
+  not there. It is a narrow, active probe (a page must try a specific large size), not the passive read
+  that the fixed total closes. To be confirmed when the size is measured at `-m 2G`.
 
 ## What the user loses (point 4 of the roadmap)
 
