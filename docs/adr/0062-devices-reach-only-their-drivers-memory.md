@@ -222,7 +222,9 @@ What the processor supports, according to Intel's own pages on 2026-12-25. The f
   with one disk: 32 KiB with Intel's, 44 with AMD's.
 - **Groups.** Toren asks PCI Express ports and chips with several functions to send everything up to the IOMMU, those that can
   (Access Control Services [12]). The log names the devices, except bridges, that can still reach each other or look the same to the IOMMU.
-  A part that does not say that it sends everything up counts as one that does not, so a group can be larger than needed. Nothing is refused
+  A part that does not say that it sends everything up counts as one that does not, so a group can be larger than needed.  A port may keep to itself what goes between devices below it; those are then one group, apart from its neighbours'. Ports in Intel's
+  100 and 200 series, and in 7th generation U and Y processors (and the 6th's, which have the same numbers), are like that and also have the control register at
+  another place than the standard, which Intel lists as an error it will not fix. Toren knows them by number (`acs_registers`). Nothing is refused
   yet: that comes with the first card for a virtual machine.
 - **Function reset.** A device that does not stop when its driver is gone used to be out of use until restart. If it can reset itself
   (Function Level Reset), the kernel now does that, puts back what the firmware had set up, frees its buffers and lets it have a driver
