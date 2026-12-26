@@ -9,6 +9,7 @@ use crate::{
 
 use libtoren::PowerAction;
 
+use crate::installed::{Icon, List};
 use crate::menu_tree::{AUTOHIDE_ON, DEFAULT, Row, Target, Tree, TreeAction};
 
 const LEFT_SUPER: u16 = 0x15b;
@@ -80,6 +81,8 @@ pub enum MenuAction {
     Permissions {
         index: u32,
     },
+    /// Start the installed Linux program at this place in [`Menu::apps`].
+    Installed(usize),
 }
 
 /// What one row of the open menu shows, for drawing.
@@ -92,6 +95,12 @@ pub enum Line {
         selected: bool,
         /// The app is not installed: drawn dimmed.
         missing: bool,
+    },
+    /// An installed Linux program, by its own name.
+    Installed {
+        name: &'static str,
+        icon: Icon,
+        selected: bool,
     },
 }
 
@@ -122,6 +131,10 @@ pub struct Menu {
     page: usize,
     /// `desktop.autohide` is on: the toggle row says so.
     pub autohide: bool,
+    /// The installed Linux programs.
+    pub apps: &'static List,
+    /// The menu has opened: whoever takes this looks which programs are installed now.
+    pub opened: bool,
 }
 
 impl Default for Menu {
@@ -150,6 +163,8 @@ impl Menu {
             follow: true,
             page: 1,
             autohide: false,
+            apps: &List::EMPTY,
+            opened: false,
         }
     }
 
@@ -166,11 +181,23 @@ impl Menu {
     /// desktop components (ADR-0031 section 1).
     pub const BUTTON: Rect = Rect(8, TRUST_MARGIN, 40, ROW_HEIGHT);
 
+    /// Another list of installed programs. Forgets a press, which was on what the menu showed then.
+    pub fn set_apps(&mut self, apps: &'static List) {
+        let same = |i| (apps.id(i), apps.name(i)) == (self.apps.id(i), self.apps.name(i));
+        let is_same = apps.len() == self.apps.len() && (0..apps.len()).all(same);
+        self.apps = apps;
+        if !is_same {
+            self.tree.set_installed(apps.len());
+            self.pressed = None;
+            self.cancel_hover();
+        }
+    }
+
     /// Rows of the menu: as many as the longest pane, so switching groups
-    /// never changes its size.
+    /// never changes its size. The installed programs scroll in it.
     fn rows(&self) -> u32 {
-        let entries = self.tree.groups().iter().map(|g| g.rows.len()).max();
-        entries.unwrap_or(0).max(self.tree.groups().len()).max(3) as u32
+        let entries = self.tree.groups().map(|g| g.rows.len()).max();
+        entries.unwrap_or(0).max(self.tree.group_count()).max(3) as u32
     }
 
     /// The menu opens above the button, or below a button that has no room
@@ -201,7 +228,7 @@ impl Menu {
         if self.confirm.is_some() {
             3
         } else {
-            self.tree.rows().len()
+            self.tree.row_count()
         }
     }
 
@@ -232,11 +259,10 @@ impl Menu {
             } else if row < self.scroll {
                 // Show the headings right above the row too, so Home and
                 // Up into a category show what it is.
-                let rows = self.tree.rows();
                 let mut top = row;
                 while top > 0
                     && row - (top - 1) < capacity
-                    && matches!(rows[top - 1], Row::Heading(_))
+                    && matches!(self.tree.row_at(top - 1), Some(Row::Heading(_)))
                 {
                     top -= 1;
                 }
@@ -333,10 +359,7 @@ impl Menu {
     /// The groups of the left pane (message IDs) and the selected one.
     #[cfg_attr(test, allow(dead_code))]
     pub fn groups(&self) -> (impl Iterator<Item = &'static str>, usize) {
-        (
-            self.tree.groups().iter().map(|g| g.label),
-            self.tree.group(),
-        )
+        (self.tree.groups().map(|g| g.label), self.tree.group_row())
     }
 
     /// The rows of the right pane.
@@ -362,12 +385,15 @@ impl Menu {
         });
         let tree = confirm.is_none().then(|| {
             let selected = self.tree.row();
-            self.tree
-                .rows()
-                .iter()
-                .enumerate()
-                .map(move |(i, row)| match *row {
+            (0..self.tree.row_count())
+                .filter_map(|i| Some((i, self.tree.row_at(i)?)))
+                .map(move |(i, row)| match row {
                     Row::Heading(id) => Line::Heading(id),
+                    Row::Installed(app) => Line::Installed {
+                        name: self.apps.name(app),
+                        icon: self.apps.icon(app),
+                        selected: selected == Some(i),
+                    },
                     Row::Entry { label, target, .. } => {
                         let missing = target.app().is_some_and(|app| !installed(app));
                         let selected = selected == Some(i);
@@ -400,6 +426,11 @@ impl Menu {
     #[cfg(any(test, feature = "test-menu-trace"))]
     pub fn trace(&self, out: &mut [u8; 160]) -> usize {
         let (group, prefix, entry) = self.tree.selection();
+        let app = self.tree.row().and_then(|row| self.tree.row_at(row));
+        let (prefix, entry) = match app {
+            Some(Row::Installed(app)) => ("app:", self.apps.id(app)),
+            _ => (prefix, entry),
+        };
         let parts: [&str; 5] = if self.visible {
             ["gui-menu: ", group, " ", prefix, entry]
         } else {
@@ -416,6 +447,7 @@ impl Menu {
 
     fn open(&mut self) {
         self.visible = true;
+        self.opened = true;
         self.notice = false;
         self.scroll = 0;
         self.follow = true;
@@ -451,6 +483,10 @@ impl Menu {
                         _ => "",
                     },
                 });
+            }
+            TreeAction::Open(Target::Installed(app)) => {
+                self.close();
+                return Some(MenuAction::Installed(app));
             }
             TreeAction::Open(Target::Permissions(app)) => {
                 let index = APPS.iter().position(|a| a.id == app)?;
@@ -617,15 +653,18 @@ impl Menu {
             self.cancel_hover();
             let index = row + self.first_line(self.capacity(button, output));
             if self.tree.row() != Some(index)
-                && matches!(self.tree.rows().get(index), Some(Row::Entry { .. }))
+                && matches!(
+                    self.tree.row_at(index),
+                    Some(Row::Entry { .. } | Row::Installed(_))
+                )
             {
                 self.notice = false;
                 self.tree.point_row(index);
             }
-        } else if row == self.tree.group() {
+        } else if row == self.tree.group_row() {
             self.pending = None;
             self.anchor = Some(point);
-        } else if row >= self.tree.groups().len() {
+        } else if row >= self.tree.group_count() {
             self.cancel_hover();
         } else {
             let crossing = self
@@ -809,22 +848,22 @@ mod tests {
         menu.motion(places, b, o, 0, 200);
         assert_eq!(menu.hover_deadline(), Some(200));
         assert!(!menu.hover_due(199, b, o));
-        assert_eq!(menu.tree.group(), 0);
+        assert_eq!(menu.tree.group_row(), 0);
         assert!(menu.hover_due(200, b, o));
-        assert_eq!(menu.tree.group(), 1);
+        assert_eq!(menu.tree.group_row(), 1);
         let settings = Point(x + 12, y + 60);
         menu.motion(settings, b, o, 210, 200);
         for down in [true, false] {
             menu.pointer(settings, b, o, down);
         }
-        assert_eq!(menu.tree.group(), 2);
+        assert_eq!(menu.tree.group_row(), 2);
         assert_eq!(menu.hover_deadline(), None);
         menu.motion(places, b, o, 220, 200);
         menu.key(KeyEvent {
             scancode: 0x150,
             pressed: true,
         });
-        assert_eq!(menu.tree.group(), 3);
+        assert_eq!(menu.tree.group_row(), 3);
         assert!(!menu.hover_due(500, b, o));
     }
 
@@ -849,10 +888,59 @@ mod tests {
         );
         assert_eq!(menu.tree.row(), Some(row as usize));
         assert!(menu.visible && !menu.hover_due(500, b, o));
-        assert_eq!(menu.tree.group(), 0);
+        assert_eq!(menu.tree.group_row(), 0);
         menu.motion(Point(x + 16, y + 36), b, o, 501, 200);
         menu.dismiss();
         assert_eq!(menu.hover_deadline(), None);
+    }
+
+    fn apps(names: &[&str]) -> &'static List {
+        let mut list = Box::new(List::EMPTY);
+        for name in names {
+            let id = format!("org.example.{name}");
+            let name = toren_gui_proto::installed::Name::clean(name).unwrap();
+            assert!(list.add(&id, &name));
+        }
+        list.sort();
+        Box::leak(list)
+    }
+
+    #[test]
+    fn installed_programs_show_by_name_and_start() {
+        let mut menu = Menu::new(true);
+        menu.open();
+        assert!(core::mem::take(&mut menu.opened));
+        let (b, o) = (Menu::BUTTON, output(tall()));
+        let before = menu.menu_rect(b, o);
+        menu.set_apps(apps(&["Mines", "Calc"]));
+        // The menu keeps its size, and the programs' group is the second.
+        assert_eq!(menu.menu_rect(b, o), before);
+        let Rect(x, y, ..) = before;
+        let group = Point(x + 12, y + 36);
+        let second = Point(x + GROUPS_WIDTH + 12, y + 36);
+        for down in [true, false] {
+            assert_eq!(menu.pointer(group, b, o, down).1, None);
+        }
+        let shown = |menu: &Menu| {
+            let names = menu.lines().map(|line| match line {
+                Line::Installed { name, .. } => name,
+                _ => "-",
+            });
+            names.collect::<Vec<_>>()
+        };
+        assert_eq!(shown(&menu), ["Calc", "Mines"]);
+        // The list changes under a press: nothing starts.
+        menu.pointer(second, b, o, true);
+        menu.set_apps(apps(&["Another", "Calc", "Mines"]));
+        assert_eq!(menu.pointer(second, b, o, false).1, None);
+        assert!(menu.visible);
+        // The same list again leaves a press alone.
+        menu.pointer(second, b, o, true);
+        menu.set_apps(apps(&["Another", "Calc", "Mines"]));
+        let (_, action) = menu.pointer(second, b, o, false);
+        assert_eq!(action, Some(MenuAction::Installed(1)));
+        assert_eq!(menu.apps.id(1), "org.example.Calc");
+        assert!(!menu.visible);
     }
 
     #[test]
@@ -1402,7 +1490,7 @@ mod tests {
             output,
             false,
         );
-        assert_eq!(menu.tree.group(), 1);
+        assert_eq!(menu.tree.group_row(), 1);
         assert_eq!(menu.first_line(capacity), 0);
         assert_eq!(menu.scroll_thumb(rect), None);
     }

@@ -85,6 +85,26 @@ impl Start {
 /// folder on are only there if this process has them. Then come the sockets for the network.
 static HANDLES: [AtomicU32; MAX_GRANTS] = [const { AtomicU32::new(0) }; MAX_GRANTS];
 
+/// The system calls that [`Toren::confine`] gives up (ADR-0063 step 6), by their numbers in docs/ABI.md: the
+/// screen (23), what the user types (24, 25, 32, 33), the devices (27, 28, 29, 30, 31, 45), turning the
+/// machine off (35), starting a program from an image (37), the console (39, 40, 41, 44, 54), the launcher
+/// (43), other machines (51, 52, 53), the hardware log (55) and setting the clock (58). A confined renderer
+/// holds no capability for any of these, so giving them up stops nothing it does and closes them to whoever
+/// takes it over.
+const GIVEN_UP: u64 = {
+    let calls = [
+        23, 24, 25, 27, 28, 29, 30, 31, 32, 33, 35, 37, 39, 40, 41, 43, 44, 45, 51, 52, 53, 54, 55,
+        58,
+    ];
+    let mut mask = 0u64;
+    let mut i = 0;
+    while i < calls.len() {
+        mask |= 1 << calls[i];
+        i += 1;
+    }
+    mask
+};
+
 pub struct Toren {
     pages: Pages,
     /// The program's code, which the kernel mapped when it created the process.
@@ -899,9 +919,7 @@ impl Host for Toren {
 
     fn confine(&mut self, files: Vec<FileAccess>) -> Result<(), HostError> {
         // The first process has more capabilities than the library knows here, from the shell.
-        // A door leads to the files of one capability only.
-        let has_one_place = self.shared.files().has_one_place();
-        if self.shared.is_first() || self.net.service().is_some() || !has_one_place {
+        if self.shared.is_first() || self.net.service().is_some() {
             return Err(HostError::NotSupported);
         }
         let Some(open) = self.capabilities.open else {
@@ -923,6 +941,15 @@ impl Host for Toren {
         self.output = Default::default();
         self.net.wipe();
         self.must_wipe = true;
+        // The second layer (ADR-0063 step 6): give up the system calls a confined Linux program never needs,
+        // so that code which takes it over cannot reach them through the runtime either. These are the calls
+        // for devices, the screen, the console, what the user types, other machines, turning the computer
+        // off, and starting programs from an image; a confined renderer holds no capability for any of them.
+        // The runtime keeps the calls it still uses: messages, memory, its threads, the clock, randomness,
+        // and making copies of itself. The copies inherit what is given up.
+        if libtoren::give_up_syscalls(GIVEN_UP).is_err() {
+            fail("a program that locked itself in could not give up system calls");
+        }
         Ok(())
     }
 

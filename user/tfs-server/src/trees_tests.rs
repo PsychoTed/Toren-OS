@@ -1045,7 +1045,7 @@ fn import(files: &mut Disk<Client>, to: Node, from: &std::path::Path) {
 }
 
 #[test]
-#[ignore = "writes a QEMU test pool with the files of a folder"]
+#[ignore = "writes a QEMU test pool with the files of a folder, and installed apps if there are some"]
 fn write_linux_test_pool() {
     let var = |name| std::env::var(name).expect(name);
     let mut device = MemDevice::new(var("TFS_LINUX_BLOCKS").parse().unwrap());
@@ -1060,6 +1060,21 @@ fn write_linux_test_pool() {
     let mut files = open(&shared, 0);
     let root = files.root();
     import(&mut files, root, var("TFS_LINUX_FOLDER").as_ref());
+    if let Some(apps) = std::env::var_os("TFS_LINUX_APPS") {
+        let root = {
+            let (service, _) = &mut *shared.borrow_mut();
+            let make = |fs: &mut tfs::fs::Fs<MemDevice>, vol, dir, name: &[u8]| {
+                fs.mkdir(vol, dir, name).map(drop)
+            };
+            service.mutate(b"/apps", make).unwrap();
+            service.open_tree(1, b"/apps", 5, false).unwrap()
+        };
+        import(
+            &mut Disk::new(Client(shared.clone(), 1), root),
+            root,
+            apps.as_ref(),
+        );
+    }
     files.sync().unwrap();
     let (service, _) = &mut *shared.borrow_mut();
     let (fs, _) = service.fs().unwrap();
@@ -1268,6 +1283,47 @@ fn several_places_in_one_root() {
     }
 }
 
+/// A program that locks itself in has a door for each place, and none leads to a file of another.
+#[test]
+fn a_door_for_each_place() {
+    let shared = service();
+    let root = open(&shared, 0).root();
+    let opened = shared.borrow_mut().0.open_tree(1, b"/linux", 5, true);
+    let mut files = Disk::new(Client(shared.clone(), 0), root);
+    files.add_place(b"usr", Client(shared.clone(), 1), opened.unwrap(), true);
+    assert_eq!(files.services().len(), 2);
+    let own = files.create(root, b"own", Kind::File, 0o600).unwrap();
+    let other = files.create(root, b"other", Kind::File, 0o600).unwrap();
+    let (usr, _) = files.lookup(root, b"usr").unwrap();
+    let (library, _) = files.lookup(usr, b"other").unwrap();
+    assert_eq!(split_off(library), other);
+    for file in [own, library] {
+        files.hold(file);
+    }
+
+    // Each folder counts its own doors.
+    let doors = [0, 1].map(|id| shared.borrow_mut().0.open_door(id).unwrap());
+    assert_eq!(doors[0], doors[1]);
+    files.set_door_file(&doors, own, true, true).unwrap();
+    files.set_door_file(&doors, library, true, false).unwrap();
+    let set = files.set_door_file(&doors, library, true, true);
+    assert_eq!(set, Err(HostError::Denied));
+    let missing = files.set_door_file(&doors[..1], library, true, false);
+    assert_eq!(missing, Err(HostError::NotFound));
+    let may = |id: usize, op, file| {
+        let request = sample(op, split_off(file), false);
+        let service = &shared.borrow().0;
+        service.check_door(id, doors[id], op, &request).is_ok()
+    };
+    assert!(may(0, TREE_READ, own) && may(0, TREE_WRITE, own));
+    assert!(may(1, TREE_READ, library) && !may(1, TREE_WRITE, library));
+    assert!(!may(0, TREE_STAT, library) && !may(1, TREE_STAT, own));
+
+    files.close_door(1, doors[1]).unwrap();
+    assert!(!may(1, TREE_READ, library) && may(0, TREE_READ, own));
+    assert_eq!(files.close_door(2, doors[0]), Err(HostError::NotFound));
+}
+
 /// The file service's own number.
 fn split_off(node: Node) -> Node {
     node & ((1 << 56) - 1)
@@ -1288,9 +1344,13 @@ fn a_door_leads_only_to_its_files() {
         [&b"r"[..], b"w", b"rw", b"secret"].map(&mut make);
     let [door, other] = [(); 2].map(|()| shared.borrow_mut().0.open_door(0).unwrap());
     assert!(door != 0 && other != door);
-    files.set_door_file(door, read_only, true, false).unwrap();
-    files.set_door_file(door, write_only, false, true).unwrap();
-    files.set_door_file(door, both, true, true).unwrap();
+    files
+        .set_door_file(&[door], read_only, true, false)
+        .unwrap();
+    files
+        .set_door_file(&[door], write_only, false, true)
+        .unwrap();
+    files.set_door_file(&[door], both, true, true).unwrap();
 
     let (reads, writes) = (
         [TREE_READ, TREE_READ_SHARED],
@@ -1352,17 +1412,17 @@ fn a_door_that_changes() {
     let file = files.create(root, b"f", Kind::File, 0o600).unwrap();
     let door = shared.borrow_mut().0.open_door(0).unwrap();
     // Only what the client holds, and only files.
-    let set = files.set_door_file(door, file, true, true);
+    let set = files.set_door_file(&[door], file, true, true);
     assert_eq!(set, Err(HostError::NotFound));
     files.hold(file);
     files.create_link(root, b"l", b"/f").unwrap();
     let link = files.lookup(root, b"l").unwrap().0;
     for node in [root, link] {
         files.hold(node);
-        let set = files.set_door_file(door, node, true, false);
+        let set = files.set_door_file(&[door], node, true, false);
         assert_eq!(set, Err(HostError::Denied));
     }
-    let set = files.set_door_file(door + 1, file, true, true);
+    let set = files.set_door_file(&[door + 1], file, true, true);
     assert_eq!(set, Err(HostError::NotFound));
     let rights = [&door.to_le_bytes()[..], &file.to_le_bytes(), &[4]];
     let unknown = request(&shared, 0, TREE_DOOR_FILE, &rights);
@@ -1372,24 +1432,24 @@ fn a_door_that_changes() {
         let request = sample(op, file, false);
         shared.borrow().0.check_door(0, door, op, &request).is_ok()
     };
-    files.set_door_file(door, file, true, true).unwrap();
+    files.set_door_file(&[door], file, true, true).unwrap();
     assert!(may(TREE_READ) && may(TREE_WRITE));
     // The new rights are instead of the old ones.
-    files.set_door_file(door, file, true, false).unwrap();
+    files.set_door_file(&[door], file, true, false).unwrap();
     assert!(may(TREE_READ) && !may(TREE_WRITE));
-    files.set_door_file(door, file, false, false).unwrap();
+    files.set_door_file(&[door], file, false, false).unwrap();
     assert!(!may(TREE_READ) && !may(TREE_STAT));
 
     // It is still there without a name, but not when the client lets go.
-    files.set_door_file(door, file, true, false).unwrap();
+    files.set_door_file(&[door], file, true, false).unwrap();
     files.remove(root, b"f").unwrap();
     assert!(may(TREE_READ));
     files.release(file);
     assert!(!may(TREE_READ) && !may(TREE_STAT));
 
     // A closed one stays closed, and its number is not used again.
-    files.close_door(door).unwrap();
-    assert_eq!(files.close_door(door), Err(HostError::NotFound));
+    files.close_door(0, door).unwrap();
+    assert_eq!(files.close_door(0, door), Err(HostError::NotFound));
     let next = shared.borrow_mut().0.open_door(0).unwrap();
     assert!(next > door);
     // Another tree has its own.
@@ -1423,16 +1483,21 @@ fn too_many_doors() {
     assert_eq!(open(), Err(ERR_GRANTS_FULL));
     for door in &doors {
         for file in most {
-            files.set_door_file(*door, *file, true, false).unwrap();
+            files.set_door_file(&[*door], *file, true, false).unwrap();
         }
     }
     let full = Err(HostError::NoMemory);
-    assert_eq!(files.set_door_file(doors[0], *one_more, true, false), full);
+    assert_eq!(
+        files.set_door_file(&[doors[0]], *one_more, true, false),
+        full
+    );
     // Those that are there can still change, and closing one makes room.
-    files.set_door_file(doors[0], most[0], true, true).unwrap();
-    files.close_door(doors[1]).unwrap();
+    files
+        .set_door_file(&[doors[0]], most[0], true, true)
+        .unwrap();
+    files.close_door(0, doors[1]).unwrap();
     assert!(open().is_ok());
     files
-        .set_door_file(doors[0], *one_more, true, false)
+        .set_door_file(&[doors[0]], *one_more, true, false)
         .unwrap();
 }

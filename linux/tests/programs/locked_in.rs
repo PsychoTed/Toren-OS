@@ -5,6 +5,8 @@
 //! With `refused`: what works on Linux and not on Toren, where such a program can do less.
 //! With `leftovers`, only on Toren: whether something that it had read before is still in the memory of the runtime, which is
 //! in the same process.
+//! With `hostile`, only on Toren: goes past the library (`hostile.rs`).
+//! With `app`, only as an installed app on Toren: the files of each of its folders.
 
 use std::arch::asm;
 use std::ffi::{CStr, c_int, c_void};
@@ -14,6 +16,7 @@ use std::os::fd::{AsRawFd, FromRawFd};
 
 #[macro_use]
 mod call;
+mod hostile;
 use call::call;
 
 const READ: usize = 0;
@@ -478,6 +481,34 @@ fn refused() {
     });
 }
 
+/// An app's own files, its runtime's and its data are in folders with a capability for each.
+fn app() {
+    fs::write("/home/kept", "data").unwrap();
+    child("an app", NEWUSER | NEWNET, || {
+        let read_only =
+            ["/app/share/text", "/usr/etc/platform"].map(|name| File::open(name).unwrap());
+        let kept = File::options().read(true).write(true).open("/home/kept");
+        let kept = kept.unwrap();
+        let proc = File::open("/proc").unwrap();
+        borrowed_lock_in(FS);
+        let data = b"new".as_ptr() as usize;
+        for file in &read_only {
+            let fd = file.as_raw_fd() as usize;
+            read("a file to read", fd);
+            let path = std::ffi::CString::new(format!("self/fd/{fd}")).unwrap();
+            let more = open(proc.as_raw_fd() as usize, &path, O_RDWR) as usize;
+            show!("more than that", WRITE, more, data, 3);
+        }
+        let kept = kept.as_raw_fd() as usize;
+        show!("write", WRITE, kept, data, 3);
+        read("the data", kept);
+        for path in [c"/app/share/text", c"/usr/etc/platform", c"/home/kept"] {
+            println!("open {path:?}: {}", open(HERE, path, 0));
+        }
+    });
+    println!("afterwards: {:?}", fs::read_to_string("/home/kept"));
+}
+
 /// The secret, never as it is in the program's own memory or registers.
 const HIDDEN: [u64; 2] = [0x9be2_1f0c_73d5_a846, 0x2c61_d8f7_4e0b_935a];
 const MASK: u64 = 0x5555_aaaa_3333_cccc;
@@ -574,7 +605,8 @@ fn look(stack: usize, code: usize) -> [usize; 3] {
     })
 }
 
-fn leftovers() {
+/// [`load`] can try any address.
+fn catch_faults() {
     // `SA_SIGINFO` and `SA_RESTORER`.
     let action = [
         cannot_read as *const () as usize,
@@ -583,6 +615,10 @@ fn leftovers() {
         0,
     ];
     show!("handler", 13, 11, action.as_ptr() as usize, 0, 8);
+}
+
+fn leftovers() {
+    catch_faults();
     let secret = || {
         HIDDEN
             .map(|word| (word ^ MASK).to_le_bytes())
@@ -631,6 +667,9 @@ fn main() {
     drop(had_input);
     match std::env::args().nth(1).as_deref() {
         Some("refused") => refused(),
+        Some("app") => return app(),
+        Some("hostile") => return hostile::run(),
+        Some("racing") => return hostile::racing(),
         Some(_) => return leftovers(),
         None => {
             child("Chromium's zygote", NEWUSER | NEWNET, zygote);

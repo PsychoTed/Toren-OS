@@ -18,10 +18,10 @@ pub use ipc::{Endpoint, Message, Notification, ReplyToken};
 pub use sys::relocate;
 pub use sys::{
     Access, INTERRUPTED, PANIC_EXIT_CODE, PANIC_TEXT_MAX, WINDOW_SPAN, display_info,
-    end_with_fault, enter, mem_make_code, mem_map, mem_map_filled, mem_map_object,
-    mem_map_object_part, mem_protect, mem_read_only, mem_unmap, panic_exit, panic_text,
-    syscall_redirect, thread_create, thread_exit, thread_interrupt, thread_set_base, thread_upcall,
-    window,
+    end_with_fault, enter, give_up_syscalls, mem_make_code, mem_map, mem_map_filled,
+    mem_map_object, mem_map_object_part, mem_protect, mem_read_only, mem_unmap, panic_exit,
+    panic_text, syscall_redirect, thread_create, thread_exit, thread_interrupt, thread_set_base,
+    thread_upcall, window,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

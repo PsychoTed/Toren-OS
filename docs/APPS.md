@@ -211,7 +211,7 @@ written from the format documentation, not copied. Flathub's terms for third-par
 mirrors are checked before release.
 
 How it is built, and in which order: [ADR-0065](adr/0065-an-app-library-with-flathub.md). The part that reads and checks a
-repository exists (`user/toren-flatpak`), and so does the shell command `apps`, which finds, installs, starts and removes apps. There is no window for it yet, and installed apps are not in the Apps menu.
+repository exists (`user/toren-flatpak`), and so does the shell command `apps`, which finds, installs, starts and removes apps. Installed apps are in the Apps menu. There is no window for finding and installing them yet.
 
 What this needs, in order:
 
