@@ -200,7 +200,7 @@ mod tests {
         login.exchange(&mut guest.port, &mut guest.ram);
         assert_eq!(login.status(), LOST);
         let mut request = [0; JOIN_MAX];
-        let length = encode(b"home", false, b"correct horse", &mut request).unwrap();
+        let length = encode(b"home", false, b"", &mut request).unwrap();
         assert!(login.ask(&request[..length]));
         assert_eq!(login.status(), WAITING);
         login.exchange(&mut guest.port, &mut guest.ram);
