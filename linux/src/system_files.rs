@@ -454,7 +454,7 @@ impl Process {
             // Not measured.
             "loadavg" => format!("0.00 0.00 0.00 1/1 {}\n", self.config.pid),
             "meminfo" => memory(crate::layout::seen_memory(
-                self.config.common_memory,
+                self.config.memory_cap,
                 host.memory(),
             )),
             "stat" => {
@@ -755,31 +755,39 @@ mod tests {
     }
 
     #[test]
-    fn a_common_memory_size_reaches_both_proc_meminfo_and_sysinfo() {
+    fn a_memory_cap_reaches_both_proc_meminfo_and_sysinfo() {
         let mut host = TestHost::default();
         let real = host.memory()[0];
-        let common = 8 << 30;
-        assert_ne!(
-            common, real,
-            "the common size must differ from the host's real memory"
+        // A cap below the host's real memory, so it bites and the reported total must differ from real.
+        let cap = 512 << 20;
+        assert!(
+            cap < real,
+            "the cap must be below the host's real memory to bite"
         );
 
         let mut p = start(&mut host);
-        p.config.common_memory = Some(common);
+        p.config.memory_cap = Some(cap);
 
-        // Both the file and the call report the common total, not the host's real memory. This fails if
+        // Both the file and the call report the capped total, not the host's real memory. This fails if
         // either call site reads host.memory() directly again.
-        assert_eq!(meminfo_total(&p, &mut host), common);
-        assert_eq!(sysinfo_total(&mut p, &mut host), common);
+        assert_eq!(meminfo_total(&p, &mut host), cap);
+        assert_eq!(sysinfo_total(&mut p, &mut host), cap);
 
         // A child after fork keeps the setting, end to end.
         let mut registers = Registers::default();
         let child = p.child(&mut host, p.config.pid + 1, &mut registers);
-        assert_eq!(child.config.common_memory, Some(common));
-        assert_eq!(meminfo_total(&child, &mut host), common);
+        assert_eq!(child.config.memory_cap, Some(cap));
+        assert_eq!(meminfo_total(&child, &mut host), cap);
 
-        // Without the setting, the real memory shows through unchanged (a fresh host, since a program maps
-        // its pages into the host and two cannot share one test host).
+        // A cap above the real memory never raises it: the true size still shows. (Fresh host, since a
+        // program maps its pages into the host and two cannot share one test host.)
+        let mut big = TestHost::default();
+        let mut under = start(&mut big);
+        under.config.memory_cap = Some(real + (1 << 30));
+        assert_eq!(meminfo_total(&under, &mut big), real);
+        assert_eq!(sysinfo_total(&mut under, &mut big), real);
+
+        // Without the cap, the real memory shows through unchanged.
         let mut bare = TestHost::default();
         let mut plain = start(&mut bare);
         assert_eq!(meminfo_total(&plain, &mut bare), real);

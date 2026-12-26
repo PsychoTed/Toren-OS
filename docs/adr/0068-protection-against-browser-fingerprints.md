@@ -142,8 +142,16 @@ it is a timing claim, not a privacy one.
    - **CPU model and flags:** one common model name and a flag set that a four-core machine of that
      model really has, rather than the host's `cpuid`. The name and flags must agree with each other
      and with the count, or the lie shows.
-   - **Memory:** a fixed `MemTotal` that rounds to a common `deviceMemory` (proposed: 8 GB, which
-     Chromium caps and reports as 8).
+   - **Memory (decided, John 2026-12-26):** a **cap** on `MemTotal` (and so on `deviceMemory`), not one
+     flat value for every machine. A machine shows its **real** size up to the cap and the **cap** above
+     it, so all machines at or above the cap look alike, while a smaller machine is *not* told it has
+     memory it lacks. The flat value was rejected for that reason: telling a 2 or 4 GiB machine it has 8
+     would let a page over-commit (a large `ArrayBuffer`, or 10–20 tabs) and crash, since free and
+     available stay real. The cap is **8 GiB** if the measurement shows Chromium is not noticeably worse
+     when a larger machine is told 8 instead of the truth; otherwise **16 GiB**; the true size everywhere
+     is the last resort. The limit is a single value, easy to change, chosen from the NUC measurement
+     (page start, a heavy page, and 10–20 tabs). Free and available memory stay real but never exceed the
+     reported total.
    - **Fonts:** one fixed font set shipped in every image, and the same metrics, so font-probing and
      text-measuring give the same answer everywhere.
    - **Screen, scale, colour depth:** a common size and scale reported to pages, independent of the
