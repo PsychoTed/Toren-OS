@@ -249,6 +249,22 @@ impl Display {
         Rect(left, top, right - left, bottom - top)
     }
 
+    /// As [`Self::physical`], but an edge beyond the output stays there, so that a frame gets no corner where the
+    /// screen ends (GUI-146).
+    #[cfg(target_os = "none")]
+    fn physical_beyond(&self, window: Rect) -> Rect {
+        let Rect(left, top, mut width, mut height) = self.physical(window);
+        let Rect(x, y, w, h) = window;
+        let output = self.output();
+        if x + w > output.width {
+            width = scale::physical(x + w).max(left + width) - left;
+        }
+        if y + h > output.height {
+            height = scale::physical(y + h).max(top + height) - top;
+        }
+        Rect(left, top, width, height)
+    }
+
     /// Physical rows above the logical row `y`.
     #[cfg(feature = "bundled-wallpaper")]
     pub fn physical_rows(&self, y: u32) -> u32 {
@@ -615,7 +631,7 @@ impl Display {
             .ok_or(Error::InvalidArgument)?;
         let border = self.encode_rgb(border);
         let lining = self.encode_rgb(lining);
-        frame.paint(self.physical(window), clip, |x, y, ink| {
+        frame.paint(self.physical_beyond(window), clip, |x, y, ink| {
             let pixel = match ink {
                 Ink::Lining => lining,
                 Ink::Border(255) => border,

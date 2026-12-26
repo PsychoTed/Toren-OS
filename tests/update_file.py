@@ -141,8 +141,9 @@ class Machine:
             if found := re.search(what, self.text()[start:]):
                 return found
             time.sleep(0.05)
-        raise SystemExit(f"no {what} after {seconds} s; the output so far:\n"
-                         f"{self.text()[start:].decode(errors='replace')[-6000:]}")
+        # The reason last: tests/run.sh shows only the end.
+        raise SystemExit(f"{self.text()[start:].decode(errors='replace')[-6000:]}\n"
+                         f"FAIL no {what} after {seconds} s; the output from there is above")
 
     def keyboard(self, start):
         self.wait(rb"(?s)xhci-driver: keyboard input active.*report ring armed", start, 60)

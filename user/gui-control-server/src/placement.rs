@@ -20,6 +20,8 @@ pub const MAX_WINDOW_BYTES: u32 = 48 << 20;
 const FLOOR: Point = Point(64, 16);
 const SLOTS: usize = 8;
 const GRIP: u32 = 8;
+/// How far the frame of a floating window is drawn outside it at most (`window_style`).
+pub const FRAME: u32 = 6;
 /// Two presses on a title bar within this time are a double click.
 const DOUBLE_CLICK_NS: u64 = 500_000_000;
 /// Width of one title-bar button.
@@ -1031,11 +1033,14 @@ impl Placement {
             self.resizing = Some(drag);
             return Action::None;
         }
-        let Some(slot) = self.hit() else {
+        let Some((slot, inside)) = self.topmost() else {
             self.focus = None;
             return Action::None;
         };
         self.raise(slot);
+        if !inside {
+            return Action::None;
+        }
         if let Some(control) = self.control(slot) {
             self.armed = Some((slot, control));
         } else if let Some(Point(left, top)) = self.origin(slot)
@@ -1069,6 +1074,9 @@ impl Placement {
             let Point(width, height) = self.limits[slot].extent;
             let (right, bottom) = (left + width, top + TITLE + height);
             if x >= left && x < right && y >= top && y < bottom {
+                return None;
+            }
+            if !self.limits[slot].resizable() && self.in_frame(slot) {
                 return None;
             }
             if !self.limits[slot].resizable()
@@ -1179,12 +1187,37 @@ impl Placement {
         Some((drag.horizontal, drag.vertical))
     }
 
+    /// The window under the cursor.
     fn hit(&self) -> Option<usize> {
+        self.topmost()
+            .and_then(|(slot, inside)| inside.then_some(slot))
+    }
+
+    /// The topmost window that is drawn under the cursor, and whether that is the window itself: its frame belongs to
+    /// it too, and not to what lies below (GUI-146).
+    fn topmost(&self) -> Option<(usize, bool)> {
+        let mut slots = self.order.iter().rev().copied();
+        slots.find_map(|slot| {
+            if self.within(slot, 0) {
+                return Some((slot, true));
+            }
+            self.in_frame(slot).then_some((slot, false))
+        })
+    }
+
+    /// Whether the cursor is on the frame around a window that floats, or in the window.
+    fn in_frame(&self, slot: usize) -> bool {
+        self.state(slot) == WindowState::Normal && self.within(slot, FRAME)
+    }
+
+    /// Whether the cursor is at most `margin` outside the window.
+    fn within(&self, slot: usize, margin: u32) -> bool {
         let Point(x, y) = self.cursor;
-        self.order.iter().rev().copied().find(|&slot| {
-            self.outer(slot).is_some_and(|(left, top, width, height)| {
-                x >= left && x < left + width && y >= top && y < top + height
-            })
+        self.outer(slot).is_some_and(|(left, top, width, height)| {
+            x + margin >= left
+                && x < left + width + margin
+                && y + margin >= top
+                && y < top + height + margin
         })
     }
 
@@ -1446,6 +1479,31 @@ mod tests {
         assert_eq!(desktop.order().last(), Some(&2));
         desktop.switch_window();
         assert_eq!(desktop.focus(), Some(0));
+    }
+
+    #[test]
+    fn a_press_on_a_frame_goes_to_its_window_and_not_to_the_one_below() {
+        let mut desktop = Placement::new(800, 600, 2).unwrap();
+        desktop.open(0);
+        desktop.open(1);
+        assert!(!desktop.limits[1].resizable());
+        let Point(left, top) = desktop.origin(1).unwrap();
+        for (outside, hit) in [(1, None), (FRAME, None), (FRAME + 1, Some(0))] {
+            desktop.raise(0);
+            desktop.raise(1);
+            desktop.cursor = Point(left - outside, top + TITLE);
+            assert_eq!(desktop.hit(), hit, "{outside}");
+            assert_eq!(desktop.content_under(), None);
+            assert_eq!(desktop.button(true), Action::None);
+            assert_eq!(desktop.focus(), Some(usize::from(hit.is_none())));
+            assert!(desktop.drag.is_none() || hit.is_some());
+            desktop.button(false);
+        }
+        // Above it, where a press inside would be on the title bar.
+        desktop.raise(1);
+        desktop.cursor = Point(left + 20, top - 1);
+        desktop.button(true);
+        assert!(desktop.drag.is_none() && desktop.focus() == Some(1));
     }
 
     #[test]
