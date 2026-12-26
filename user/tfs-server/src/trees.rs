@@ -15,6 +15,7 @@
 //! get the numbers of lost ones. Every tree then ends: all its requests fail with `ERR_LOST`.
 
 use super::doors::Doors;
+use super::kept::Kept;
 use super::mapped::Mapped;
 use super::{Code, Service, code};
 use crate::access::{self, UNLINKED_ROOT};
@@ -77,6 +78,7 @@ pub struct Trees {
     /// When the oldest change was made that is not saved, and how many bytes wait.
     waiting: Option<(u64, u64)>,
     pub(super) mapped: Mapped,
+    pub(super) kept: Kept,
 }
 
 impl Trees {
@@ -276,6 +278,7 @@ impl<D: BlockDevice> Service<D> {
     /// The client of tree `id` is gone.
     pub fn close_tree(&mut self, id: usize) {
         self.forget_read();
+        self.trees.kept.close(id);
         if let Some(tree) = self.trees.list.remove(&id) {
             for node in tree.held {
                 // Nobody is left to tell.
@@ -437,6 +440,7 @@ impl<D: BlockDevice> Service<D> {
         };
         fs.unlink(vol, folder, &unlinked_name(obj))?;
         self.trees.unlinked.remove(&obj);
+        self.trees.kept.forget(obj);
         self.trees.forget_socket(obj);
         Ok(true)
     }
@@ -466,6 +470,7 @@ impl<D: BlockDevice> Service<D> {
                 let last = fs.stat(vol, obj)?.nlink == 1;
                 fs.unlink(vol, dir, name)?;
                 if last {
+                    self.trees.kept.forget(obj);
                     self.trees.forget_socket(obj);
                 }
                 Ok(())

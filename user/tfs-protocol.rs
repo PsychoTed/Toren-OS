@@ -261,7 +261,7 @@ pub const TREE_READ_SHARED: u32 = 58;
 pub const TREE_MAP: u32 = 59;
 /// Empty: a door, for a client that may not have the whole folder (ADR-0063). Reply: `u64` its number, and a
 /// capability that takes only `TREE_STAT`, `TREE_READ`, `TREE_READ_SHARED`, `TREE_WRITE`, `TREE_SIZE`,
-/// `TREE_PERMISSIONS`, `TREE_MODIFIED` and `TREE_MAP`, and those only for files that `TREE_DOOR_FILE` named.
+/// `TREE_PERMISSIONS`, `TREE_MODIFIED`, `TREE_MAP` and `TREE_PAGES`, and those only for files that `TREE_DOOR_FILE` named.
 /// Everything else gets `ERR_DENIED`. `ERR_GRANTS_FULL` when the tree has too many doors.
 pub const TREE_DOOR: u32 = 60;
 /// `u64 door`, `u64 file`, `u8 rights` (`RIGHT_*`; to write there does not need `RIGHT_READ`): the door leads
@@ -270,6 +270,11 @@ pub const TREE_DOOR: u32 = 60;
 pub const TREE_DOOR_FILE: u32 = 61;
 /// `u64 door`. All doors close with the tree too. Memory that was mapped through it stays mapped. Reply: empty.
 pub const TREE_CLOSE_DOOR: u32 = 62;
+/// `u64 file` (held), `u64 offset` (a multiple of [`MAPPED_BYTES`]): the [`MAPPED_BYTES`] bytes of the file from there, for a
+/// program that wants a copy of them. Reply: `u32` bytes of the file, and a capability for a memory object with the pages
+/// that hold them, and zeros after them, to map with `mem_map` (`LENT`). It works only for a short time. `ERR_GRANTS_FULL`: read
+/// the file instead.
+pub const TREE_PAGES: u32 = 63;
 /// The program is as well served with a copy of the file, so the last places are kept for others.
 pub const MAP_OR_COPY: u8 = 2;
 

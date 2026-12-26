@@ -738,6 +738,20 @@ pub trait Host {
     fn map_filled(&mut self, _addr: u64, _data: &[u8], _: Protection) -> Result<(), HostError> {
         Err(HostError::NotSupported)
     }
+    /// Map at exactly `addr`, where nothing is mapped, the pages of `file` from `offset`, whole pages inside one 64 KiB part of
+    /// it, to read or as code. For the program they are as from [`Host::map_filled`], but others can have the same ones as
+    /// long as nobody writes there. Returns how many bytes of the file there are from `offset`, at most `len`: no page is mapped
+    /// after the one with the last of them. With `NotSupported` the library reads the file instead.
+    fn map_same(
+        &mut self,
+        _addr: u64,
+        _len: u64,
+        _: Protection,
+        _file: Node,
+        _offset: u64,
+    ) -> Result<u64, HostError> {
+        Err(HostError::NotSupported)
+    }
     /// Map pages of a file at exactly `addr`, where nothing is mapped: all programs that map them, and
     /// all that read and write the file, see the same bytes. A host that cannot do it says
     /// `NotSupported`. The host keeps the pages as long as they are mapped.
@@ -906,6 +920,8 @@ pub mod testing {
         pub threads: u32,
         /// No page is left for `map_filled`.
         pub full: bool,
+        /// How often `map_same` worked, if it does.
+        pub same: Option<u32>,
         /// Another program, and how often this one uses the pipes before it does.
         pub other: Option<(u32, Other)>,
     }
@@ -1038,6 +1054,27 @@ pub mod testing {
             self.map(addr, data.len() as u64, Protection::ReadWrite)?;
             self.write_memory(addr, data)?;
             self.protect(addr, data.len() as u64, prot)
+        }
+
+        fn map_same(
+            &mut self,
+            addr: u64,
+            len: u64,
+            prot: Protection,
+            file: Node,
+            offset: u64,
+        ) -> Result<u64, HostError> {
+            assert!(offset % 0x1_0000 + len <= 0x1_0000 && offset.is_multiple_of(PAGE));
+            assert!(prot.readable() && !prot.writable());
+            let count = self.same.ok_or(HostError::NotSupported)?;
+            let mut data = vec![0; len as usize];
+            let there = self.tree.read_file(file, offset, &mut data)?;
+            data.truncate(there.next_multiple_of(PAGE as usize));
+            if there > 0 {
+                self.map_filled(addr, &data, prot)?;
+            }
+            self.same = Some(count + 1);
+            Ok(there as u64)
         }
 
         fn unmap(&mut self, addr: u64, len: u64) -> Result<(), HostError> {

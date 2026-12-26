@@ -26,6 +26,8 @@ pub mod account_test;
 pub mod copy_test;
 pub mod frame;
 pub mod heap;
+#[cfg(feature = "selftest")]
+pub mod lend_test;
 pub mod memobj;
 #[cfg(feature = "selftest")]
 pub mod on_demand_test;

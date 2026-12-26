@@ -925,6 +925,13 @@ pub fn is_shared(phys: u64) -> bool {
     BUDDY.lock().is_shared(phys / PAGE_SIZE)
 }
 
+/// Whether the page at `phys` is of the memory for ordinary programs. The caller is one of its owners.
+pub fn is_for_apps(phys: u64) -> bool {
+    let b = BUDDY.lock();
+    let pfn = phys / PAGE_SIZE;
+    b.meta(pfn) == ONE_OWNER || b.is_shared(pfn)
+}
+
 /// An owner of the page at `phys` wants to write to it. `None` if it has no other owner: write. Else
 /// a copy, which only the caller has, and `phys` has one owner less.
 ///

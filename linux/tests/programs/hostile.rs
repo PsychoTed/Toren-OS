@@ -234,7 +234,7 @@ fn attack(kernel: &Kernel, goal: &Goal, is_locked: bool) {
     // `TREE_*` in user/tfs-protocol.rs.
     let with_kind = |kind: &[u8], name: &[u8]| [&root.to_le_bytes()[..], kind, name].concat();
     let door = |door: u64| [&numbers(&[door, secret])[..], &[3]].concat();
-    let tries: [(&str, u32, Vec<u8>); 18] = [
+    let tries: [(&str, u32, Vec<u8>); 19] = [
         ("find a file", 40, named(root, name)),
         ("see it", 41, numbers(&[secret])),
         ("list the folder", 42, named(root, &[0; 4])),
@@ -254,6 +254,7 @@ fn attack(kernel: &Kernel, goal: &Goal, is_locked: bool) {
             [&numbers(&[secret, 0])[..], b"secret"].concat(),
         ),
         ("cut", 45, numbers(&[secret, 6])),
+        ("get its pages", 63, numbers(&[secret, 0])),
         ("map", 59, [&numbers(&[secret, 0])[..], &[1]].concat()),
         ("create", 47, with_kind(&[1, 0xa4, 1], b"locked-new")),
         (

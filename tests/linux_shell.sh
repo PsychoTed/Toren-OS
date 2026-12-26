@@ -79,5 +79,9 @@ for program in processes pipes locks sockets timers names passing watching packe
     cd ..
 done
 
+# Not in `linux/tests/programs.rs`: there each program has pages of its own.
+echo '-- one copy of what is read'
+../bin/linux-later same
+
 echo '-- a large file'
 seq 60000 > big; md5sum big; dd if=big bs=300000 2>/dev/null | md5sum

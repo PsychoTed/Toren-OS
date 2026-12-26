@@ -62,6 +62,12 @@ impl Mapped {
             .map(|((_, start), part)| (*start, part))
     }
 
+    /// Whether some client can change the part of `file` from `start`.
+    pub(super) fn is_written(&self, file: u64, start: u64) -> bool {
+        let part = self.parts.get(&(file, start));
+        part.is_some_and(|part| part.writable)
+    }
+
     pub(super) fn clear(&mut self) {
         self.parts.clear();
     }
@@ -113,11 +119,15 @@ impl<D: BlockDevice> Service<D> {
         }
         let part = self.trees.mapped.parts.get_mut(&key).ok_or(ERR_INTERNAL)?;
         part.writable |= writable;
+        if writable {
+            self.trees.kept.changed(node, start, start + PART);
+        }
         Ok((&*part.pages, writable))
     }
 
     /// The bytes `from..to` of `file` were changed, other than by a program in its memory.
     pub(super) fn reload(&mut self, file: u64, from: u64, to: u64) {
+        self.trees.kept.changed(file, from, to);
         let (Some(fs), vol) = (&mut self.fs, self.vol) else {
             return;
         };
@@ -214,7 +224,7 @@ impl<D: BlockDevice> Service<D> {
 }
 
 /// Zeros. `ERR_GRANTS_FULL` without memory.
-fn buffer(len: usize) -> Result<Vec<u8>, Code> {
+pub(super) fn buffer(len: usize) -> Result<Vec<u8>, Code> {
     let mut data = Vec::new();
     data.try_reserve_exact(len).map_err(|_| ERR_GRANTS_FULL)?;
     data.resize(len, 0);
