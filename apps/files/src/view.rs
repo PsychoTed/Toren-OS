@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The window: the bar with the path, the commands, the places beside the
-//! folder, and the line that answers the user.
+//! The window: the bar with the path and the menu, the commands of a place
+//! that has its own, the places beside the folder, and the line that answers
+//! the user.
 
 use crate::files::{APPS, Access, Ask, FOLDER, Files, Msg, PLACES, SYSTEM, Shown};
 use crate::format::{self, Column, leaf, parent};
@@ -9,8 +10,8 @@ use crate::ids;
 use alloc::vec;
 use alloc::vec::Vec;
 use toren_gui::app::{
-    Align, Element, EntryKind, Length, MsgId, Role, SCROLL_BAR, SemanticRole, SystemLock, Text,
-    button, column, label, list, region, row,
+    Align, Element, EntryKind, Length, List, MenuItem, MsgId, Role, SCROLL_BAR, SemanticRole,
+    SystemLock, Text, button, column, label, list, menu, menu_item, menu_separator, region, row,
 };
 
 const SIDEBAR: u32 = 176;
@@ -28,7 +29,8 @@ pub fn view(files: &Files) -> Element<'_, Msg> {
         Access::Off => message(ids::ACCESS_OFF, Some(ids::ACCESS_OFF_HELP)),
         Access::Unavailable => message(ids::ACCESS_NONE, None),
     };
-    let mut items = vec![bar(files), commands(files)];
+    let mut items = vec![bar(files)];
+    items.extend(command_row(files));
     items.push(
         row(vec![sidebar(files).length(Length::Fixed(SIDEBAR)), body])
             .spacing(8)
@@ -115,81 +117,186 @@ fn bar(files: &Files) -> Element<'_, Msg> {
         );
     }
     items.push(label(Text::data("")).fill()); // i18n: data (the empty rest)
+    items.push(menu_button(files));
     row(items).spacing(4).length(Length::Fixed(38))
 }
 
-fn commands(files: &Files) -> Element<'_, Msg> {
+/// A command, and the keys that do the same.
+struct Command {
+    name: MsgId,
+    keys: Option<MsgId>,
+    on: bool,
+    message: Msg,
+}
+
+fn command(name: MsgId, on: bool, message: Msg) -> Command {
+    Command {
+        name,
+        keys: None,
+        on,
+        message,
+    }
+}
+
+impl Command {
+    fn keys(self, keys: MsgId) -> Self {
+        Self {
+            keys: Some(keys),
+            ..self
+        }
+    }
+}
+
+/// What the user can do in the place that is shown.
+#[derive(Default)]
+struct Commands {
+    /// With the selected entry.
+    entry: Vec<Command>,
+    /// With the place itself.
+    place: Vec<Command>,
+}
+
+fn commands(files: &Files) -> Commands {
+    if files.access != Access::Open || files.shown == Shown::Network {
+        return Commands::default();
+    }
     if files.shown == Shown::Trash {
         let ready = files.trash_ready();
-        let chosen = files.chosen_thrown().is_some();
-        return command_row(&[
-            (ids::RESTORE, ready && chosen, Msg::Restore),
-            (ids::REMOVE_FOR_GOOD, ready && chosen, Msg::RemoveForGood),
-            (
+        let chosen = ready && files.chosen_thrown().is_some();
+        return Commands {
+            entry: vec![
+                command(ids::RESTORE, chosen, Msg::Restore),
+                command(ids::REMOVE_FOR_GOOD, chosen, Msg::RemoveForGood).keys(ids::KEYS_REMOVE),
+            ],
+            place: vec![command(
                 ids::EMPTY_TRASH,
                 ready && !files.thrown.is_empty(),
                 Msg::Empty,
-            ),
-        ]);
+            )],
+        };
     }
     if files.shown == Shown::Saved {
         let chosen = files.may_undo() && files.chosen_state().is_some();
-        return command_row(&[
-            (ids::GO_BACK, chosen, Msg::Undo),
-            (ids::CANCEL, true, Msg::Back),
-        ]);
+        return Commands {
+            entry: vec![command(ids::GO_BACK, chosen, Msg::Undo)],
+            place: vec![command(ids::CANCEL, true, Msg::Back)],
+        };
     }
-    if files.looking() {
+    if files.looking() || files.closed() {
         return match files.lock {
             SystemLock::Locked => {
-                command_row(&[(ids::SYSTEM_UNLOCK, files.may_unlock(), Msg::Unlock)])
-            }
-            SystemLock::Waits(_) => command_row(&[(ids::CANCEL, true, Msg::Lock)]),
-            SystemLock::Unlocked(_) => {
-                let mut items = vec![
-                    (ids::REPLACE, files.may_replace(), Msg::Replace),
-                    (
-                        ids::RESTORE_ORIGINAL,
-                        files.may_restore_original(),
-                        Msg::RestoreOriginal,
-                    ),
-                    (ids::UNDO_CHANGES, files.may_undo(), Msg::Saved),
-                    (ids::LOCK_NOW, true, Msg::Lock),
-                ];
-                if files.saved.skipped {
-                    items.insert(3, (ids::USE_AGAIN, files.may_undo(), Msg::UseAgain));
+                let name = match files.looking() {
+                    true => ids::SYSTEM_UNLOCK,
+                    false => ids::APPS_UNLOCK,
+                };
+                Commands {
+                    entry: Vec::new(),
+                    place: vec![command(name, files.may_unlock(), Msg::Unlock)],
                 }
-                command_row(&items)
+            }
+            SystemLock::Waits(_) => Commands {
+                entry: Vec::new(),
+                place: vec![command(ids::CANCEL, true, Msg::Lock)],
+            },
+            SystemLock::Unlocked(_) => {
+                let mut place = vec![command(ids::UNDO_CHANGES, files.may_undo(), Msg::Saved)];
+                if files.saved.skipped {
+                    place.push(command(ids::USE_AGAIN, files.may_undo(), Msg::UseAgain));
+                }
+                place.push(command(ids::LOCK_NOW, true, Msg::Lock));
+                Commands {
+                    entry: vec![
+                        command(ids::REPLACE, files.may_replace(), Msg::Replace),
+                        command(
+                            ids::RESTORE_ORIGINAL,
+                            files.may_restore_original(),
+                            Msg::RestoreOriginal,
+                        ),
+                    ],
+                    place,
+                }
             }
         };
     }
-    if files.closed() {
-        return command_row(&[match files.lock {
-            SystemLock::Waits(_) => (ids::CANCEL, true, Msg::Lock),
-            _ => (ids::APPS_UNLOCK, files.may_unlock(), Msg::Unlock),
-        }]);
-    }
     let ready = files.ready();
     let chosen = files.chosen().is_some();
-    let first = match files.private() {
-        true => (ids::LOCK_NOW, true, Msg::Lock),
-        false => (ids::NEW_FOLDER, ready, Msg::NewFolder),
-    };
-    command_row(&[
-        first,
-        (ids::RENAME, ready && chosen, Msg::Rename),
-        (ids::CUT, ready && chosen, Msg::Cut),
-        (ids::COPY, files.may_copy() && chosen, Msg::Copy),
-        (ids::PASTE, ready && files.clip.is_some(), Msg::Paste),
-        (ids::REMOVE, ready && chosen, Msg::Remove),
-    ])
+    let mut place = vec![
+        command(ids::NEW_FOLDER, ready, Msg::NewFolder).keys(ids::KEYS_NEW_FOLDER),
+        command(ids::PASTE, ready && files.clip.is_some(), Msg::Paste).keys(ids::KEYS_PASTE),
+    ];
+    if files.private() {
+        place.push(command(ids::LOCK_NOW, true, Msg::Lock));
+    }
+    Commands {
+        entry: vec![
+            command(ids::RENAME, ready && chosen, Msg::Rename).keys(ids::KEYS_RENAME),
+            command(ids::CUT, ready && chosen, Msg::Cut).keys(ids::KEYS_CUT),
+            command(ids::COPY, files.may_copy() && chosen, Msg::Copy).keys(ids::KEYS_COPY),
+            command(ids::REMOVE, ready && chosen, Msg::Remove).keys(ids::KEYS_REMOVE),
+        ],
+        place,
+    }
 }
 
-fn command_row<'a>(commands: &[(MsgId, bool, Msg)]) -> Element<'a, Msg> {
-    let button = |(name, on, message): &(MsgId, bool, Msg)| {
-        enabled(button(Text::id(*name)).truncate(), *on, message.clone())
+/// The commands that only this place has, as buttons: they say what it is
+/// for. What works in every folder is in the menus alone.
+fn command_row(files: &Files) -> Option<Element<'_, Msg>> {
+    let Commands { mut entry, place } = commands(files);
+    entry.extend(place);
+    if files.shown == FOLDER && !files.looking() && !files.closed() {
+        entry.retain(|command| matches!(command.message, Msg::Lock));
+    }
+    let button = |command: Command| {
+        enabled(
+            button(Text::id(command.name)).truncate(),
+            command.on,
+            command.message,
+        )
     };
-    row(commands.iter().map(button).collect()).spacing(4)
+    let buttons: Vec<_> = entry.into_iter().map(button).collect();
+    (!buttons.is_empty()).then(|| row(buttons).spacing(4))
+}
+
+fn items(commands: Vec<Command>) -> Vec<MenuItem<Msg>> {
+    let item = |command: Command| {
+        let mut item = menu_item(Text::id(command.name));
+        if let Some(keys) = command.keys {
+            item = item.keys(Text::id(keys));
+        }
+        match command.on {
+            true => item.on_press(command.message),
+            false => item,
+        }
+    };
+    commands.into_iter().map(item).collect()
+}
+
+/// Every command in one menu, for who has no second button on the pointer.
+fn menu_button(files: &Files) -> Element<'_, Msg> {
+    let Commands { entry, place } = commands(files);
+    let button = button(Text::id(ids::MENU)).truncate();
+    let button = button.length(Length::Fixed(88));
+    if entry.is_empty() && place.is_empty() {
+        return button;
+    }
+    let mut all = items(entry);
+    if !all.is_empty() {
+        all.push(menu_separator());
+    }
+    all.extend(items(place));
+    button.popup(menu(all))
+}
+
+/// The list of a place with its menus: of the selected entry, and of the
+/// place on the empty part.
+fn with_menus<'a>(files: &Files, mut entries: List<'a, Msg>) -> Element<'a, Msg> {
+    let Commands { entry, place } = commands(files);
+    if !entry.is_empty() {
+        entries = entries.row_menu(menu(items(entry)));
+    }
+    Element::from(entries)
+        .context_menu(menu(items(place)))
+        .id("files")
 }
 
 fn sidebar(files: &Files) -> Element<'_, Msg> {
@@ -354,7 +461,7 @@ fn folder(files: &Files) -> Element<'_, Msg> {
     .selected(files.selected)
     .on_select(Msg::Select)
     .on_activate(Msg::Open);
-    column(vec![headings, Element::from(entries).id("files")]).spacing(4)
+    column(vec![headings, with_menus(files, entries)]).spacing(4)
 }
 
 /// What the system's changes can go back to.
@@ -378,7 +485,7 @@ fn states(files: &Files) -> Element<'_, Msg> {
             .color(Role::TextDim)
             .truncate()
             .length(Length::Fixed(ROW)),
-        Element::from(entries).id("files"),
+        with_menus(files, entries),
     ])
     .spacing(4)
 }

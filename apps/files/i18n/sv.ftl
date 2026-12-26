@@ -6,6 +6,7 @@ back = Bakåt
 forward = Framåt
 up = Upp
 refresh = Uppdatera
+menu = Meny
 
 new-folder = Ny mapp
 rename = Byt namn
@@ -16,6 +17,13 @@ remove = Ta bort
 create = Skapa
 cancel = Avbryt
 stop = Stoppa
+
+keys-rename = F2
+keys-cut = Ctrl+X
+keys-copy = Ctrl+C
+keys-paste = Ctrl+V
+keys-remove = Delete
+keys-new-folder = Ctrl+Skift+N
 
 places = Platser
 place-home = Hem

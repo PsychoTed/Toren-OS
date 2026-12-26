@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use toren_gui::Size;
 use toren_gui::app::{
     Button, EntryKind, Environment, FileError, Home, HomeAccess, HomeEntry, Layout, Palette,
-    PickError, Pointer, SemanticRole, SystemLock, SystemSaved, TrashEntry, Ui,
+    PickError, Pointer, Rect, SemanticRole, SystemLock, SystemSaved, TrashEntry, Ui,
 };
 
 /// Bytes one call copies in [`Disk`].
@@ -364,6 +364,7 @@ const F2: u16 = 0x3c;
 const F5: u16 = 0x3f;
 const DELETE: u16 = 0x153;
 const DOWN: u16 = 0x150;
+const MENU: u16 = 0x15d;
 const LEFT: u16 = 0x14b;
 const RIGHT: u16 = 0x14d;
 const UP: u16 = 0x148;
@@ -423,6 +424,25 @@ impl Window {
     fn click(&mut self, name: &str) {
         let (x, y) = self.place_of(SemanticRole::Button, name);
         self.click_at(x, y);
+    }
+
+    /// Choose a command from the button that has them all.
+    fn command(&mut self, name: &str) {
+        self.click("Menu");
+        let (x, y) = self.place_of(SemanticRole::MenuItem, name);
+        self.click_at(x, y);
+    }
+
+    /// The items of the open menu, those that cannot be chosen in brackets.
+    fn items(&self) -> Vec<String> {
+        let nodes = self.ui.semantics().into_iter();
+        nodes
+            .filter(|n| n.role == SemanticRole::MenuItem)
+            .map(|n| match n.disabled {
+                true => format!("({})", n.name),
+                false => n.name,
+            })
+            .collect()
     }
 
     fn status(&self) -> String {
@@ -976,7 +996,7 @@ fn the_apps_menu_opens_it_at_a_place() {
 fn a_new_folder_and_a_new_name_are_typed() {
     let disk = everything();
     let mut window = open(&disk);
-    window.click("New folder");
+    window.command("New folder");
     // The letters go to the name, not to the commands.
     window.type_text("a c.");
     window.tap(BACKSPACE);
@@ -1070,8 +1090,8 @@ fn copy_and_paste_make_a_second_one_and_never_replace() {
     assert_eq!(state.files[&b"b (3).txt"[..]], state.files[&b"b.txt"[..]]);
     drop(state);
     window.select("Documents");
-    window.click("Copy");
-    window.click("Paste");
+    window.command("Copy");
+    window.command("Paste");
     window.finish();
     assert_eq!(window.status(), "Copied, but without a link.");
     let paths = disk.paths();
@@ -1079,11 +1099,11 @@ fn copy_and_paste_make_a_second_one_and_never_replace() {
     assert!(!paths.contains(&"Documents (2)/link".into()));
     // Never into itself: that would not end.
     window.select("Documents");
-    window.click("Copy");
+    window.command("Copy");
     window.select("Documents");
     window.tap(ENTER);
     let before = disk.paths();
-    window.click("Paste");
+    window.command("Paste");
     window.finish();
     assert_eq!(window.status(), "A folder cannot be put inside itself.");
     assert_eq!(disk.paths(), before);
@@ -1098,17 +1118,17 @@ fn cut_and_paste_move_and_a_taken_name_stays() {
     window.chord(CONTROL, X);
     window.select("Documents");
     window.tap(ENTER);
-    window.click("Paste");
+    window.command("Paste");
     assert_eq!(window.selected().as_deref(), Some("b.txt"));
     assert!(!disk.paths().contains(&"b.txt".into()));
     // Moved once: there is nothing more to paste.
     assert!(window.ui.app().clip.is_none());
     window.tap(BACKSPACE);
     window.select("c");
-    window.click("Cut");
+    window.command("Cut");
     window.select("Documents");
     window.tap(ENTER);
-    window.click("Paste");
+    window.command("Paste");
     assert_eq!(window.status(), "That name is already taken here.");
     assert!(disk.paths().contains(&"c".into()));
 }
@@ -1316,6 +1336,97 @@ fn select_thrown(window: &mut Window, name: &str) {
     assert_eq!(format::name(&chosen.entry.name), name);
 }
 
+impl Window {
+    /// The second button on a row of the open list, or below the last one.
+    fn secondary(&mut self, row: Option<usize>) {
+        let nodes = self.ui.semantics();
+        let of_list = nodes.iter().filter(|n| n.position.is_some());
+        let last = of_list.clone().next_back().unwrap().bounds;
+        let bounds = match row {
+            Some(row) => {
+                let mut rows = of_list.rev();
+                rows.find(|n| n.position.is_some_and(|p| p.0 == row))
+                    .unwrap()
+                    .bounds
+            }
+            None => Rect {
+                y: last.y + last.height,
+                ..last
+            },
+        };
+        let (x, y) = bounds.center();
+        self.ui.pointer(x, y, Pointer::Press(Button::Secondary));
+        self.ui.pointer(x, y, Pointer::Release(Button::Secondary));
+    }
+
+    fn choose(&mut self, item: &str) {
+        let (x, y) = self.place_of(SemanticRole::MenuItem, item);
+        self.click_at(x, y);
+    }
+}
+
+#[test]
+fn a_secondary_click_opens_the_commands() {
+    let disk = everything();
+    let mut window = open(&disk);
+    // No row of buttons above an ordinary folder.
+    for name in ["New folder", "Rename", "Cut", "Copy", "Paste", "Delete"] {
+        let nodes = window.ui.semantics();
+        assert!(!nodes.iter().any(|n| button_named(n, name)), "{name}");
+    }
+    let file = window.names().iter().position(|n| n == "b.txt");
+    window.secondary(file);
+    assert_eq!(window.selected().as_deref(), Some("b.txt"));
+    assert_eq!(window.items(), ["Rename", "Cut", "Copy", "Delete"]);
+    window.choose("Cut");
+    window.secondary(None);
+    assert_eq!(window.items(), ["New folder", "Paste"]);
+    window.choose("New folder");
+    assert!(window.ui.app().ask.is_some());
+    window.tap(ESC);
+    // The keyboard opens the same menu.
+    window.select("b.txt");
+    window.tap(MENU);
+    window.tap(DOWN);
+    window.tap(DOWN);
+    window.tap(ENTER);
+    assert_eq!(window.status(), "“b.txt” is copied when you paste it.");
+    // One button reaches all of them.
+    window.click("Menu");
+    assert_eq!(
+        window.items(),
+        ["Rename", "Cut", "Copy", "Delete", "New folder", "Paste"]
+    );
+    window.tap(ESC);
+    assert!(window.items().is_empty());
+}
+
+#[test]
+fn the_other_places_have_their_own_menus() {
+    let mut window = open(&everything());
+    open_system(&mut window, &system());
+    window.secondary(Some(0));
+    assert_eq!(window.items(), ["Change system files…"]);
+    window.tap(ESC);
+    open_place(&mut window, "Home");
+    window.select("b.txt");
+    window.tap(DELETE);
+    open_trash(&mut window);
+    window.secondary(Some(0));
+    assert_eq!(window.items(), ["Restore", "Delete for good"]);
+    window.choose("Restore");
+    window.click("Menu");
+    assert_eq!(
+        window.items(),
+        ["(Restore)", "(Delete for good)", "(Empty the Trash)"]
+    );
+    window.tap(ESC);
+    // Nothing to do where nothing is.
+    open_place(&mut window, "Network");
+    let nodes = window.ui.semantics();
+    assert!(nodes.iter().any(|n| n.name == "Menu" && n.disabled));
+}
+
 fn thrown(window: &Window) -> Vec<String> {
     let thrown = window.ui.app().thrown.iter();
     thrown.map(|t| format::name(&t.entry.name)).collect()
@@ -1335,10 +1446,10 @@ fn delete_moves_to_the_trash_and_restore_brings_it_back() {
     window.select("Documents");
     window.tap(ENTER);
     window.select("work");
-    window.click("Delete");
+    window.command("Delete");
     window.tap(BACKSPACE);
     window.select("Documents");
-    window.click("Delete");
+    window.command("Delete");
     assert_eq!(disk.paths(), ["A.png", "c", "old"]);
 
     open_trash(&mut window);

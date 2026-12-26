@@ -119,7 +119,10 @@
 //! - the semantic tree ([`Ui::semantics`]), Fluent texts ([`Text`]), theme
 //!   roles ([`Palette`]), logical pixels and output scale.
 //!
-//! Not yet: text input, scrolling anything but a list, tabs, menus.
+//! - popup menus: [`Element::popup`] on a button, [`Element::context_menu`] and
+//!   [`List::row_menu`] for a secondary click ([`menu`](menu()));
+//!
+//! Not yet: text input, scrolling anything but a list, tabs, submenus.
 //!
 //! # Units
 //!
@@ -133,6 +136,7 @@ mod canvas;
 mod files;
 mod layout;
 mod list;
+mod menu;
 mod paint;
 mod scene;
 mod stretch;
@@ -150,6 +154,7 @@ pub use files::{
 };
 pub use layout::{Rect, WidgetKey};
 pub use list::{List, SCROLL_BAR, list};
+pub use menu::{Menu, MenuItem, menu, menu_item, menu_separator};
 pub use text::{Arg, Text};
 pub use theme::{Palette, Role};
 pub use toren_i18n::MsgId;
@@ -658,6 +663,12 @@ pub struct Ui<A: App> {
     scrolling: Option<(WidgetKey, i32)>,
     /// The list row pressed last, and when: the first half of a double click.
     clicked: Option<(WidgetKey, usize, Duration)>,
+    /// The open popup menu.
+    menu: Option<menu::Open>,
+    /// The key that opened or closed it: its repeats are nobody's until it
+    /// is released, or holding Enter would open a menu, choose from it and
+    /// press what is behind it.
+    menu_code: Option<u16>,
     timers: timer::Timers<A::Message>,
     /// Keys whose press went to [`App::key`] and are still down, with that
     /// press: their release goes there too, and a reset or focus loss
@@ -745,6 +756,8 @@ impl<A: App> Ui<A> {
             positions: list::Positions::default(),
             scrolling: None,
             clicked: None,
+            menu: None,
+            menu_code: None,
             held: Vec::new(),
             activity: Activity::INITIAL,
             timers: timer::Timers::new(),
@@ -794,6 +807,7 @@ impl<A: App> Ui<A> {
     pub fn set_scale(&mut self, scale: u32) {
         if (100..=400).contains(&scale) && scale != self.scale {
             self.scale = scale;
+            self.close_menu();
             self.rebuild();
             self.refocus();
         }
@@ -829,6 +843,7 @@ impl<A: App> Ui<A> {
     pub fn resize(&mut self, size: Size) {
         if size != self.size {
             self.size = size;
+            self.close_menu();
             self.rebuild();
             self.refocus();
         }
@@ -900,6 +915,7 @@ impl<A: App> Ui<A> {
         if !alive(&self.scrolling.as_ref().map(|(key, _)| key.clone())) {
             self.scrolling = None;
         }
+        self.arrange_menu();
         self.timers.sync(self.app.timers());
         self.dirty = true;
     }
@@ -1265,6 +1281,21 @@ impl<A: App> Ui<A> {
         }
     }
 
+    /// The keyboard's click on what has focus: its message, then its menu.
+    /// True if it had either.
+    fn press_focused(&mut self, button: Button) -> bool {
+        let Some(key) = self.focus.clone() else {
+            return false;
+        };
+        let message = self.focused_message(button);
+        let used = message.is_some() || self.has_menu(&key, button);
+        if let Some(message) = message {
+            self.send(message);
+        }
+        self.click_menu(&key, button, None);
+        used
+    }
+
     /// Show row `first` of a list at its top, or as near as it gets.
     fn scroll(&mut self, key: &WidgetKey, first: usize) {
         if self
@@ -1305,7 +1336,9 @@ impl<A: App> Ui<A> {
         let (count, fits, selected) = (list.view.count, list.view.fits, list.state.selected);
         let (activates, menus) = (
             list.state.on_activate.is_some(),
-            list.state.on_secondary.is_some(),
+            list.state.on_secondary.is_some()
+                || list.state.menu.is_some()
+                || self.has_menu(&key, Button::Secondary),
         );
         let shift = event.modifiers.contains(Modifiers::SHIFT);
         let last = count.saturating_sub(1);
@@ -1318,16 +1351,10 @@ impl<A: App> Ui<A> {
                 return selected.is_some();
             }
             Key::Named(Named::ContextMenu) if !shift && menus => {
-                if let Some(row) = selected {
-                    self.list_message(&key, row, ListEvent::Secondary);
-                }
-                return selected.is_some();
+                return self.list_secondary(&key, selected, None);
             }
             Key::Named(Named::F(10)) if shift && menus => {
-                if let Some(row) = selected {
-                    self.list_message(&key, row, ListEvent::Secondary);
-                }
-                return selected.is_some();
+                return self.list_secondary(&key, selected, None);
             }
             _ if shift => return false,
             Key::Named(Named::ArrowUp) => step(usize::saturating_sub, 1),
@@ -1377,7 +1404,7 @@ impl<A: App> Ui<A> {
             let now = self.timers.now();
             self.list_message(key, row, ListEvent::Select);
             if button == Button::Secondary {
-                self.list_message(key, row, ListEvent::Secondary);
+                self.list_secondary(key, Some(row), Some((x, y)));
                 return;
             }
             let double = before.is_some_and(|(list, at, when)| {
@@ -1402,7 +1429,24 @@ impl<A: App> Ui<A> {
             };
             self.scrolling = Some((key.clone(), grip));
             self.drag_scroll_bar(y);
+        } else if button == Button::Secondary {
+            self.list_secondary(key, None, Some((x, y)));
         }
+    }
+
+    /// A secondary click on a list, on a row or below them; `at` is the
+    /// pointer, if it was not the keyboard. True if the list used it.
+    fn list_secondary(
+        &mut self,
+        key: &WidgetKey,
+        row: Option<usize>,
+        at: Option<(i32, i32)>,
+    ) -> bool {
+        if let Some(row) = row {
+            self.list_message(key, row, ListEvent::Secondary);
+        }
+        self.list_menu(key, row.is_some(), at);
+        row.is_some() || self.menu.is_some()
     }
 
     /// The scroll bar that is being dragged follows the pointer.
@@ -1466,12 +1510,22 @@ impl<A: App> Ui<A> {
     pub fn key(&mut self, code: u16, pressed: bool) {
         let Some(event) = self.keyboard.key(code, pressed) else {
             if code == 0 {
+                self.menu_code = None;
                 self.cancel_capture();
                 self.release_held();
             }
             self.armed = None;
             return;
         };
+        if self.menu_code == Some(code) {
+            if !event.pressed {
+                self.menu_code = None;
+            }
+            return;
+        }
+        if event.pressed {
+            self.menu_code = None;
+        }
         if !event.pressed {
             // A release goes where its press went: to the app if the app
             // heard the press, nowhere if a widget or the toolkit used it.
@@ -1491,6 +1545,12 @@ impl<A: App> Ui<A> {
             }
             return;
         }
+        if self.menu.is_some() {
+            if self.menu_key(&event) {
+                self.menu_code = Some(code);
+            }
+            return;
+        }
         // Esc ends a drag on a canvas (the app hears `Pointer::Cancel`).
         if event.key == Key::Named(Named::Escape) && self.cancel_capture() {
             return;
@@ -1499,6 +1559,7 @@ impl<A: App> Ui<A> {
             && !event.modifiers.contains(Modifiers::ALT);
         let shift = event.modifiers.contains(Modifiers::SHIFT);
         if plain && self.list_key(&event) {
+            self.menu_code = self.menu.is_some().then_some(code);
             return;
         }
         match event.key {
@@ -1512,8 +1573,8 @@ impl<A: App> Ui<A> {
             Key::Named(Named::Enter) | Key::Character(' ')
                 if plain && event.location != toren_keymap::Location::Keypad =>
             {
-                if let Some(message) = self.focused_message(Button::Primary) {
-                    self.send(message);
+                if self.press_focused(Button::Primary) {
+                    self.menu_code = self.menu.is_some().then_some(code);
                     return;
                 }
             }
@@ -1521,8 +1582,8 @@ impl<A: App> Ui<A> {
             Key::Named(Named::ContextMenu) | Key::Named(Named::F(10))
                 if plain && shift == (event.key == Key::Named(Named::F(10))) =>
             {
-                if let Some(message) = self.focused_message(Button::Secondary) {
-                    self.send(message);
+                if self.press_focused(Button::Secondary) {
+                    self.menu_code = self.menu.is_some().then_some(code);
                     return;
                 }
             }
@@ -1557,6 +1618,8 @@ impl<A: App> Ui<A> {
             return;
         }
         if !activity.focused {
+            self.close_menu();
+            self.menu_code = None;
             self.release_held();
         }
         self.activity = activity;
@@ -1618,6 +1681,9 @@ impl<A: App> Ui<A> {
     pub fn pointer(&mut self, x: i32, y: i32, event: Pointer) {
         let logical = |physical: i32| (i64::from(physical) * 100 / i64::from(self.scale)) as i32;
         let (lx, ly) = (logical(x), logical(y));
+        if self.menu_pointer(lx, ly, event) {
+            return;
+        }
         let hit = self
             .placed
             .iter()
@@ -1677,7 +1743,9 @@ impl<A: App> Ui<A> {
                 if self.armed.is_some() {
                     return;
                 }
-                let target = hit.filter(|key| self.message_of(key, button).is_some());
+                let target = hit.filter(|key| {
+                    self.message_of(key, button).is_some() || self.has_menu(key, button)
+                });
                 if target.is_some() {
                     self.set_focus(target.clone());
                 }
@@ -1690,10 +1758,11 @@ impl<A: App> Ui<A> {
                 let armed = self.armed.take().map(|(key, _)| key);
                 self.dirty = true;
                 // A click: press and release on the same widget.
-                if let Some(key) = armed.filter(|k| hit.as_ref() == Some(k))
-                    && let Some(message) = self.message_of(&key, button)
-                {
-                    self.send(message);
+                if let Some(key) = armed.filter(|k| hit.as_ref() == Some(k)) {
+                    if let Some(message) = self.message_of(&key, button) {
+                        self.send(message);
+                    }
+                    self.click_menu(&key, button, Some((lx, ly)));
                 }
             }
             Pointer::Leave | Pointer::Cancel => {
@@ -1761,6 +1830,7 @@ impl<A: App> Ui<A> {
             })
         });
         let mut click = None;
+        let mut menu = None;
         match event {
             Pointer::Press(Button::Middle)
             | Pointer::Release(Button::Middle)
@@ -1785,6 +1855,7 @@ impl<A: App> Ui<A> {
                     self.armed = None;
                     self.dirty = true;
                     let pressed = self.armed_region.take();
+                    menu = (!self.dragged).then_some(button);
                     // A click: press and release on the same region,
                     // without dragging in between.
                     if region.is_some() && region == pressed && !self.dragged {
@@ -1815,6 +1886,10 @@ impl<A: App> Ui<A> {
             && let Some(message) = self.region_message(id, button)
         {
             self.send(message);
+        }
+        if let Some(button) = menu {
+            let logical = |physical: i32| (i64::from(physical) * 100 / i64::from(scale)) as i32;
+            self.click_menu(key, button, Some((logical(x), logical(y))));
         }
     }
 
@@ -1884,6 +1959,9 @@ impl<A: App> Ui<A> {
                 pieces.push(scene::widget(&look, placed, text, focused, pressed));
             }
         }
+        if let Some(menu) = &self.menu {
+            scene::menu(&look, menu, &mut pieces);
+        }
         pieces
     }
 
@@ -1937,6 +2015,16 @@ impl<A: App> Ui<A> {
                 pressed,
             ));
         }
+        if let Some(menu) = &self.menu {
+            paint::menu(
+                self.scale,
+                canvas,
+                &mut self.text,
+                &self.palette,
+                menu,
+                &pieces[at..],
+            );
+        }
     }
 
     /// The semantic tree: the window, then every widget in reading order.
@@ -1958,7 +2046,7 @@ impl<A: App> Ui<A> {
             if p.row.is_some() {
                 continue;
             }
-            let focused = self.focus.as_ref() == Some(&p.key);
+            let focused = self.menu.is_none() && self.focus.as_ref() == Some(&p.key);
             let (role, disabled, selected, checked) = match &p.widget {
                 Widget::Label { role } => (*role, false, false, None),
                 Widget::Button {
@@ -2003,6 +2091,7 @@ impl<A: App> Ui<A> {
                 }
             }
         }
+        self.menu_semantics(&mut nodes);
         nodes
     }
 
