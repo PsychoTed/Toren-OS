@@ -10,7 +10,8 @@ use crate::ram::{OpenFiles, PipeTable, ProgramTable};
 use crate::system_files::{self, MAX_ARGUMENTS, is_system};
 use crate::{
     Address, Connect, Connection, Counter, End, FileEvent, Files, HostError, LockOwner,
-    MAX_MESSAGE, Node, PairNumber, Passed, Pipe, Pipes, Side, Source, Status, Terminal, Watching,
+    MAX_MESSAGE, Node, PairNumber, Passed, Pipe, PipeState, Pipes, Side, Source, Status, Terminal,
+    Watching,
 };
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
@@ -29,6 +30,9 @@ const MAX_PATH: usize = 4096;
 const MAX_ADDRESS: usize = 108;
 /// What is kept of what a process waits for. A program that waits for more is woken by everything.
 const MAX_ANSWERS: usize = 1 << 14;
+
+/// So many times a process is told the state of a pipe after it has asked once.
+const UNASKED: u8 = 16;
 /// The device number of `/dev/console`.
 const CONSOLE_DEVICE: u32 = 0x501;
 /// The most bytes of one answer. The program asks again for the rest.
@@ -94,6 +98,9 @@ struct Asked {
     changed: BTreeSet<Source>,
     /// One of them is ready now, so it was woken, or will be.
     woken: bool,
+    /// The pipes that it looked at as a reader, and how many more times it is told their state without asking. One that
+    /// it does not wait for any more must not wake it for ever.
+    looked: BTreeMap<Pipe, u8>,
 }
 
 /// Where a call can have changed whether something is ready.
@@ -417,6 +424,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
     pub fn call(&mut self, process: u32, request: &[u8]) -> Result<Vec<u8>, BadRequest> {
         let mut rest = request;
         let mut answer = Vec::new();
+        let mut read = Vec::new();
         while !rest.is_empty() {
             let pid = u32::take(&mut rest).ok_or(BadRequest)?;
             let call = Call::take(&mut rest).ok_or(BadRequest)?;
@@ -427,6 +435,9 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             let of_another = |asked: &mut Asked| asked.pid != pid;
             self.process(process).asked.take_if(of_another);
             self.touched.extend(touches(&call));
+            if let Call::ReadPipe { pipe, .. } = call {
+                read.push(pipe);
+            }
             self.answer(process, pid, call, &mut answer)?;
             self.deliver_signals(pid);
             if self.files.open_files().watches.take_news() {
@@ -453,14 +464,50 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                 }
                 Some((source, ready))
             });
-            Some(changed.collect())
+            Some(changed.collect::<Vec<_>>())
         });
+        let changed = news
+            .iter()
+            .flatten()
+            .filter_map(|(source, _)| match source {
+                Source::PipeChanged(pipe, End::Read, _) => Some(*pipe),
+                _ => None,
+            });
+        let states = self.states(process, changed.chain(read).collect());
         let news = AnswerEnd {
             changed: news,
+            states,
             watched,
         };
         news.put(&mut answer);
         Ok(answer)
+    }
+
+    /// For [`AnswerEnd::states`]: those of `pipes` that the process looked at.
+    fn states(&mut self, process: u32, pipes: BTreeSet<Pipe>) -> Vec<(Pipe, PipeState)> {
+        let Some(own) = self.processes.get_mut(&process) else {
+            return Vec::new();
+        };
+        let mut states = Vec::new();
+        for pipe in pipes {
+            let holds = own.has(Hold::End(pipe, End::Read)).is_ok();
+            let Some(asked) = own.asked.as_mut() else {
+                break;
+            };
+            match asked.looked.get_mut(&pipe) {
+                Some(left) if *left > 0 && holds => *left = left.saturating_sub(1),
+                Some(_) => {
+                    asked.looked.remove(&pipe);
+                    continue;
+                }
+                None => continue,
+            }
+            let state = self.pipes.state(pipe);
+            let source = Source::PipeChanged(pipe, End::Read, state.reader_changes);
+            own.told(source, false);
+            states.push((pipe, state));
+        }
+        states
     }
 
     /// Look again at what the processes were told, as far as it was touched.
@@ -888,6 +935,11 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                     let state = pipes.state(pipe);
                     state.put(out);
                     own.told(Source::PipeChanged(pipe, end, state.changes(end)), false);
+                    if end == End::Read
+                        && let Some(asked) = &mut own.asked
+                    {
+                        asked.looked.insert(pipe, UNASKED);
+                    }
                 }
                 counters.len().put(out);
                 for counter in counters {
@@ -1203,6 +1255,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                     answers: BTreeMap::new(),
                     changed: BTreeSet::new(),
                     woken: false,
+                    looked: BTreeMap::new(),
                 });
             }
             // It is in every answer.

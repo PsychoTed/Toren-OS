@@ -271,6 +271,74 @@ fn questions() {
     assert_eq!(asked.get(), 0);
 }
 
+/// As a server that waits with `epoll` for many pipes: what it needs to know comes with what it does.
+#[test]
+fn states_without_a_question() {
+    let near = group();
+    let asked = Rc::new(Cell::new(0));
+    let mut server = Member::new(Counts(near.clone(), asked.clone()), PID);
+    let pipe = Pipes::create(&mut server, Flow::Bytes).unwrap();
+    let (pid, process) = server
+        .fork(vec![Hold::End(pipe, End::Write)], Namespaces::default())
+        .unwrap();
+    let mut client = Member::new(Near(near.0.clone(), process), pid);
+    let ends = [(pipe, End::Read)];
+    let look = |server: &mut Member<Counts>| {
+        asked.set(0);
+        let state = Pipes::look(server, &ends, &[], &[]).pipes.remove(0);
+        assert_eq!(state, server.state(pipe));
+        (state.next, asked.get() - 1)
+    };
+    let changes = |server: &mut Member<Counts>| {
+        let state = Pipes::look(server, &ends, &[], &[]).pipes.remove(0);
+        Source::PipeChanged(pipe, End::Read, state.reader_changes)
+    };
+    let mut buf = [0; 9];
+    let mut questions = 0;
+    for _ in 0..40 {
+        let quiet = changes(&mut server);
+        assert!(!server.is_ready(quiet) && near.0.borrow().sleeps(0));
+        assert_eq!(client.write(pipe, b"xy", &mut Vec::new()), Ok(Some(2)));
+        assert_eq!(near.0.borrow_mut().woken(), [0]);
+        server.woken();
+        assert!(server.is_ready(quiet));
+        let (next, more) = look(&mut server);
+        assert_eq!(next, Some(2));
+        questions += more;
+        assert!(matches!(server.read(pipe, &mut buf[..1]), Ok(Some(_))));
+        let (next, more) = look(&mut server);
+        assert_eq!(next, Some(1));
+        questions += more;
+        assert!(matches!(server.read(pipe, &mut buf), Ok(Some(_))));
+        // Something else in between.
+        server.terminal();
+        let (next, more) = look(&mut server);
+        assert_eq!(next, None);
+        questions += more;
+    }
+    // Of 120.
+    assert!((1..15).contains(&questions), "{questions}");
+    // It does not look any more, and is left alone after a while.
+    let mut woken = 0;
+    for _ in 0..40 {
+        client.write(pipe, b"x", &mut Vec::new()).unwrap();
+        woken += near.0.borrow_mut().woken().len();
+        server.woken();
+        server.are_ready(&[]);
+    }
+    assert!(woken < 20, "{woken}");
+    // The end of the last writer is heard too.
+    changes(&mut server);
+    while !matches!(server.read(pipe, &mut buf), Ok(None)) {}
+    let quiet = changes(&mut server);
+    Pipes::release(&mut client, pipe, End::Write);
+    client.flush();
+    server.woken();
+    assert!(server.is_ready(quiet));
+    let state = Pipes::look(&mut server, &ends, &[], &[]).pipes.remove(0);
+    assert!(!state.writers && server.state(pipe) == state);
+}
+
 /// A child that borrowed the process and got its own leaves nothing of what it was told to the parent.
 #[test]
 fn what_a_borrower_was_told() {

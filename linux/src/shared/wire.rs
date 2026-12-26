@@ -468,6 +468,9 @@ pub struct AnswerEnd {
     /// What is different from what the process was told since [`Call::WakeMe`]. `None` if it has to ask for everything
     /// again.
     pub changed: Option<Vec<(Source, bool)>>,
+    /// Pipes as a reader finds them now, that the process looked at before and that have changed or were read since. It
+    /// has been told that their counts are still the same, as after [`Call::Look`].
+    pub states: Vec<(Pipe, PipeState)>,
     /// A program watches files.
     pub watched: bool,
 }
@@ -475,33 +478,38 @@ pub struct AnswerEnd {
 impl AnswerEnd {
     pub fn put(&self, out: &mut Vec<u8>) {
         let start = out.len();
+        let changed = self.changed.as_deref().unwrap_or_default();
         // Usually nothing has changed.
-        let changed = self.changed.as_ref().filter(|changed| !changed.is_empty());
-        if let Some(changed) = changed {
-            changed.put(out);
+        let differs = !changed.is_empty() || !self.states.is_empty();
+        if differs {
+            changed.len().put(out);
+            changed.iter().for_each(|one| one.put(out));
+            self.states.put(out);
             out.len().saturating_sub(start).put(out);
         }
         self.watched.put(out);
         self.changed.is_some().put(out);
-        changed.is_some().put(out);
+        differs.put(out);
     }
 
     /// Take it from the end.
     pub fn take(answer: &mut Vec<u8>) -> Option<AnswerEnd> {
         let mut flag = || Some(answer.pop()? != 0);
         let (differs, listens, watched) = (flag()?, flag()?, flag()?);
-        let changed = if differs {
+        let (changed, states) = if differs {
             let (rest, len) = answer.split_last_chunk()?;
             let len = usize::try_from(u64::from_le_bytes(*len)).ok()?;
             let start = rest.len().checked_sub(len)?;
-            let changed = Vec::take(&mut rest.get(start..)?)?;
+            let mut both = rest.get(start..)?;
+            let both = (Vec::take(&mut both)?, Vec::take(&mut both)?);
             answer.truncate(start);
-            changed
+            both
         } else {
-            Vec::new()
+            Default::default()
         };
         Some(AnswerEnd {
             changed: listens.then_some(changed),
+            states,
             watched,
         })
     }

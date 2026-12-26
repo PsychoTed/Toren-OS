@@ -62,6 +62,9 @@ pub struct Member<C> {
     listens: bool,
     /// While `listens`: what is ready, and what is not.
     known: BTreeMap<Source, bool>,
+    /// Pipes as a reader finds them, from the group's last answer. Of earlier ones only those with nothing to read: when
+    /// that is over, their count changes, and `known` says so.
+    states: BTreeMap<Pipe, PipeState>,
     /// The group woke this process, and nothing was asked since.
     woken: bool,
     /// A call in `request` can change that. The answer says whether it did.
@@ -87,6 +90,7 @@ impl<C: Channel> Member<C> {
             watched: true,
             listens: false,
             known: BTreeMap::new(),
+            states: BTreeMap::new(),
             woken: false,
             does_something: false,
             news: false,
@@ -132,11 +136,20 @@ impl<C: Channel> Member<C> {
             let end = AnswerEnd::take(&mut self.answer).expect("the end of the answer");
             self.watched = end.watched;
             (self.does_something, self.woken) = (false, false);
+            if self.states.len() > MAX_OLD {
+                self.states.clear();
+            }
+            self.states.retain(|_, state| state.next.is_none());
             match end.changed {
                 Some(changed) => {
                     self.listens = true;
                     self.news |= !changed.is_empty();
                     self.known.extend(changed);
+                    for (pipe, state) in end.states {
+                        let source = Source::PipeChanged(pipe, End::Read, state.reader_changes);
+                        self.known.insert(source, false);
+                        self.states.insert(pipe, state);
+                    }
                 }
                 None => self.forget(),
             }
@@ -146,7 +159,21 @@ impl<C: Channel> Member<C> {
     /// What the group said does not count any more.
     fn forget(&mut self) {
         self.known.clear();
+        self.states.clear();
         (self.listens, self.news) = (false, true);
+    }
+
+    /// The states of these pipes for readers, if nothing has to be asked for that.
+    fn seen(&self, ends: &[(Pipe, End)]) -> Option<Vec<PipeState>> {
+        if self.woken || self.does_something {
+            return None;
+        }
+        let state = |&(pipe, end): &(Pipe, End)| {
+            let state = self.states.get(&pipe).filter(|_| end == End::Read)?;
+            let source = Source::PipeChanged(pipe, end, state.reader_changes);
+            (self.known.get(&source) == Some(&false)).then_some(*state)
+        };
+        ends.iter().map(state).collect()
     }
 
     /// The next answer comes from a group that wakes this process.
@@ -734,6 +761,15 @@ impl<C: Channel> Pipes for Member<C> {
     }
 
     fn look(&mut self, ends: &[(Pipe, End)], counters: &[Counter], listeners: &[Listener]) -> Seen {
+        if counters.is_empty()
+            && listeners.is_empty()
+            && let Some(pipes) = self.seen(ends)
+        {
+            return Seen {
+                pipes,
+                ..Seen::default()
+            };
+        }
         self.listen();
         let mut seen = Seen::default();
         let mut ends = ends.chunks(MAX_SOURCES);
@@ -819,6 +855,7 @@ impl<C: Channel> Pipes for Member<C> {
     }
 
     fn release(&mut self, pipe: Pipe, end: End) {
+        self.states.remove(&pipe);
         self.tell(&Call::Release(Hold::End(pipe, end)));
     }
 
@@ -828,6 +865,7 @@ impl<C: Channel> Pipes for Member<C> {
     }
 
     fn shut(&mut self, pipe: Pipe, end: End) {
+        self.states.remove(&pipe);
         self.tell(&Call::Shut { pipe, end });
     }
 
