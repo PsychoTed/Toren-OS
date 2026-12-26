@@ -1,6 +1,6 @@
 # ADR-0068: Protection against browser fingerprints
 
-- **Status:** Proposal
+- **Status:** Decided (John, 2026-12-26)
 - **Type:** Security policy, privacy
 - **Supplements:** [ADR-0032](0032-network-stack-and-browser-track.md) (section 4), [ADR-0063](0063-confining-chromiums-processes.md)
 - **Date:** 2026-12-25
