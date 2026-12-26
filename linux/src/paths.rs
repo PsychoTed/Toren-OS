@@ -3,7 +3,7 @@
 //! From a path to a node: `path_resolution(7)`.
 
 use crate::system_files::NOWHERE;
-use crate::{Errno, Files, Host, HostError, Kind, Metadata, Node, Place};
+use crate::{Errno, Files, Host, Kind, Metadata, Node, Place};
 use alloc::vec::Vec;
 use linux_raw_sys::general as raw;
 
@@ -181,6 +181,9 @@ pub fn resolve(
     let mut links = 0u32;
     // What the host has just said about `folder`. Each question to it costs far more than the rest here.
     let mut known: Option<Metadata> = None;
+    // And about the names after it.
+    let mut ahead = Vec::new().into_iter();
+    let mut missing = false;
 
     while let Some(name) = names.pop() {
         match name.as_slice() {
@@ -195,23 +198,37 @@ pub fn resolve(
             _ if name.len() > raw::NAME_MAX as usize => return Err(Errno::ENAMETOOLONG),
             _ => {}
         }
+        let mut next = ahead.next();
         let of_folder = match known {
-            Some(metadata) => metadata,
-            None => host.files().metadata(folder.node())?,
+            Some(metadata) if next.is_some() || missing => metadata,
+            _ => {
+                let is_name = |name: &&Vec<u8>| {
+                    !matches!(name.as_slice(), b"." | b"..") && name.len() <= raw::NAME_MAX as usize
+                };
+                let run = names.iter().rev().take_while(is_name);
+                let run: Vec<&[u8]> = [&name].into_iter().chain(run).map(Vec::as_slice).collect();
+                let walk = host.files().walk(folder.node(), known, &run)?;
+                (ahead, missing) = (walk.found.into_iter(), walk.missing);
+                next = ahead.next();
+                walk.folder
+            }
         };
         allowed(&of_folder, user, raw::X_OK)?;
         known = Some(of_folder);
         let last = names.is_empty();
-        let (node, metadata) = match host.files().lookup(folder.node(), &name) {
-            Err(HostError::NotFound) if last => {
-                return Ok(Found {
-                    folder,
-                    name,
-                    node: None,
-                    must_be_folder,
-                });
+        let Some((node, metadata)) = next else {
+            if !missing {
+                return Err(Errno::EIO);
             }
-            other => other?,
+            if !last {
+                return Err(Errno::ENOENT);
+            }
+            return Ok(Found {
+                folder,
+                name,
+                node: None,
+                must_be_folder,
+            });
         };
         match metadata.kind {
             Kind::Link if !last || follow || must_be_folder => {

@@ -25,7 +25,7 @@ use crate::protocol::{
     META_SIZE, NO_PERMISSIONS, TREE_ADD_NAME, TREE_CLOSE_DOOR, TREE_CREATE, TREE_CREATE_LINK,
     TREE_DOOR_FILE, TREE_HOLD, TREE_LIST, TREE_LOOKUP, TREE_MODIFIED, TREE_PERMISSIONS, TREE_READ,
     TREE_READ_LINK, TREE_RELEASE, TREE_REMOVE, TREE_RENAME, TREE_SIZE, TREE_SPACE, TREE_STAT,
-    TREE_SYNC, TREE_WRITE,
+    TREE_SYNC, TREE_WALK, TREE_WRITE,
 };
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
@@ -606,6 +606,7 @@ impl<D: BlockDevice> Service<D> {
                 let obj = entry.ok_or(ERR_NOT_FOUND)?.obj;
                 self.found(id, obj, out)
             }
+            TREE_WALK => self.found_on_the_way(id, node, fields.0, out),
             TREE_STAT => {
                 fields.end()?;
                 self.found(id, node, out)
@@ -689,6 +690,39 @@ impl<D: BlockDevice> Service<D> {
             inode.nlink = 0;
         }
         put_meta(out, obj, &inode, self.trees.sockets.contains(&obj))
+    }
+
+    /// [`TREE_WALK`].
+    fn found_on_the_way(
+        &mut self,
+        id: usize,
+        from: u64,
+        names: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, Code> {
+        let mut folder = from;
+        let mut at = self.found(id, folder, out)?;
+        for (i, name) in names.split(|byte| *byte == b'/').enumerate() {
+            let fs = self.fs.as_mut().ok_or(ERR_INTERNAL)?;
+            let entry = match fs.lookup(self.vol, folder, name) {
+                Ok(Some(entry)) => entry,
+                Ok(None) => return put(out, at, &[0]),
+                Err(e) if i == 0 => return Err(code(e)),
+                Err(_) => break,
+            };
+            // One byte less than there is, for the end.
+            let room = out.len().saturating_sub(1);
+            let rest = out.get_mut(at..room).unwrap_or_default();
+            let Ok(len) = self.found(id, entry.obj, rest) else {
+                break;
+            };
+            at += len;
+            if entry.kind != ObjKind::Dir {
+                break;
+            }
+            folder = entry.obj;
+        }
+        Ok(at)
     }
 
     fn tree_change(

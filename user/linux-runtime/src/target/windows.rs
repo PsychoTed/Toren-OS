@@ -7,11 +7,11 @@
 //! draw into memory that only it and the compositor can reach. So a program can change neither what the compositor
 //! reads nor how much of it. The programs get no capability for any of this.
 
+use super::PAGE;
 use super::lock::new_notification;
 use super::ranges::Range;
-use super::service::{SERVICE, Service};
+use super::service::{SERVICE, Service, start_thread};
 use super::window::{ToplevelWindow, Wanted};
-use super::{PAGE, STACK, STACK_SIZE, heap};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -41,24 +41,10 @@ unsafe extern "C" {
 /// Start the thread. The answer is what to raise when [`PROGRAMS`] did something.
 pub fn start(server: Endpoint) -> Result<Notification, Error> {
     let events = new_notification()?;
-    // The service's first thread has the first of the runtime's stacks, and there are no others here.
-    let stack = window_stack();
     let arg = u64::from(server.0.raw()) | u64::from(events.0.raw()) << 32;
-    // SAFETY: nothing else uses this part of the window, and the thread never ends.
-    unsafe {
-        libtoren::mem_map(stack, STACK_SIZE, heap::MAP_WRITE | heap::MAP_ON_DEMAND)?;
-        let entry = linux_windows_entry as *const () as u64;
-        if let Err(e) = libtoren::thread_create(entry, stack + STACK_SIZE, arg) {
-            let _ = libtoren::mem_unmap(stack, STACK_SIZE);
-            return Err(e);
-        }
-    }
+    // SAFETY: the service has no other thread in this place, and this one never ends.
+    unsafe { start_thread(1, linux_windows_entry as *const () as u64, arg)? };
     Ok(events)
-}
-
-/// With a page without memory below it.
-fn window_stack() -> u64 {
-    libtoren::window(STACK) + STACK_SIZE + PAGE
 }
 
 /// Work with what the programs share.

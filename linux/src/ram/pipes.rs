@@ -159,14 +159,7 @@ impl PipeTable {
                 let state = self.state(pipe);
                 state.room >= WHOLE || !state.readers
             }
-            Source::PipeChanged(pipe, end, seen) => {
-                let state = self.state(pipe);
-                let changes = match end {
-                    End::Read => state.reader_changes,
-                    End::Write => state.writer_changes,
-                };
-                changes != seen
-            }
+            Source::PipeChanged(pipe, end, seen) => self.state(pipe).changes(end) != seen,
             Source::CounterChanged(counter, seen) => self.counter(counter).changes != seen,
             Source::ListenerChanged(listener, seen) => self.listener(listener).changes != seen,
             source => self.pairs.is_ready(source),

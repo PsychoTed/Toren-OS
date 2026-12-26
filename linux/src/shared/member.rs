@@ -2,13 +2,13 @@
 
 use super::group::{MAX_PIECE, NUMBERS, only_looks};
 use super::memory::is_in_memory;
-use super::wire::{Call, FileAccess, Wire};
+use super::wire::{AnswerEnd, Call, FileAccess, Wire};
 use crate::files::Hold;
 use crate::{
     About, Address, Children, Connect, Connection, Counter, CounterState, End, Entry, FileEvent,
     Files, Flow, HostError, Info, Kind, Known, Listener, ListenerState, Lock, LockOwner, Metadata,
     Namespaces, News, Node, OpenFile, OpenState, Opened, PairChange, PairNumber, PairState, Passed,
-    Peer, Pipe, PipeState, Pipes, Processes, Received, Session, Side, Source, Status, Target,
+    Peer, Pipe, PipeState, Pipes, Processes, Received, Seen, Session, Side, Source, Status, Target,
     Terminal, Timer, Watcher, WatcherState, Watching,
 };
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -58,13 +58,15 @@ pub struct Member<C> {
     typed: bool,
     /// A program may watch files.
     watched: bool,
-    /// The group wakes this process when an answer in `known` is not right any more.
+    /// The group says in its answers what is different from `known`, and wakes this process when something is ready.
     listens: bool,
     /// While `listens`: what is ready, and what is not.
     known: BTreeMap<Source, bool>,
+    /// The group woke this process, and nothing was asked since.
+    woken: bool,
     /// A call in `request` can change that. The answer says whether it did.
     does_something: bool,
-    /// Something was taken out of `known` since the last [`Member::look`].
+    /// Something is different in `known` since the last [`Member::look`].
     news: bool,
     request: Vec<u8>,
     answer: Vec<u8>,
@@ -85,6 +87,7 @@ impl<C: Channel> Member<C> {
             watched: true,
             listens: false,
             known: BTreeMap::new(),
+            woken: false,
             does_something: false,
             news: false,
             request: Vec::new(),
@@ -126,19 +129,39 @@ impl<C: Channel> Member<C> {
             self.answer.clear();
             self.channel.call(&self.request, &mut self.answer);
             self.request.clear();
-            // The end of every answer.
-            self.listens = self.answer.pop() == Some(1);
-            self.watched = self.answer.pop() != Some(0);
-            self.does_something = false;
-            if !self.listens {
-                self.forget();
+            let end = AnswerEnd::take(&mut self.answer).expect("the end of the answer");
+            self.watched = end.watched;
+            (self.does_something, self.woken) = (false, false);
+            match end.changed {
+                Some(changed) => {
+                    self.listens = true;
+                    self.news |= !changed.is_empty();
+                    self.known.extend(changed);
+                }
+                None => self.forget(),
             }
         }
     }
 
+    /// What the group said does not count any more.
     fn forget(&mut self) {
         self.known.clear();
-        self.news = true;
+        (self.listens, self.news) = (false, true);
+    }
+
+    /// The next answer comes from a group that wakes this process.
+    fn listen(&mut self) {
+        if !self.listens {
+            self.known.clear();
+            self.tell(&Call::WakeMe);
+        }
+    }
+
+    /// The last answer said that nothing has changed `source` yet.
+    fn is_not_ready(&mut self, source: Source) {
+        if self.listens {
+            self.known.insert(source, false);
+        }
     }
 
     fn put(&mut self, call: &Call<'_>) {
@@ -230,21 +253,42 @@ impl<C: Channel> Member<C> {
         first
     }
 
-    /// For all sources that the group knows about.
-    pub fn is_ready(&mut self, source: Source) -> bool {
-        self.ask_about(&[source]);
-        // It is not there only if everything changes all the time. Then there is news, and the host looks again.
-        self.known.get(&source).copied().unwrap_or(false)
+    /// Whether each of these is ready. For all sources that the group knows about.
+    pub fn are_ready(&mut self, sources: &[Source]) -> Vec<bool> {
+        if let Some(known) = self.known_now(sources) {
+            return known;
+        }
+        self.ask_about(sources);
+        // One is not there only if everything changes all the time. Then there is news, and the host looks again.
+        let known = |source| self.known.get(source).copied().unwrap_or(false);
+        sources.iter().map(known).collect()
     }
 
-    /// Before the host asks [`Member::is_ready`] about each of `sources`: one question for all of them. When it is
+    pub fn is_ready(&mut self, source: Source) -> bool {
+        self.are_ready(&[source]) == [true]
+    }
+
+    /// If nothing has to be asked.
+    fn known_now(&self, sources: &[Source]) -> Option<Vec<bool>> {
+        if !self.listens || self.woken || self.does_something {
+            return None;
+        }
+        let known = sources.iter().map(|source| self.known.get(source).copied());
+        known.collect()
+    }
+
+    /// Before the host asks [`Member::are_ready`] about `sources`: one question for all of them. When it is
     /// done, [`Member::has_news`] says whether it has to look again. If not, the group wakes this process at the next
     /// change.
     pub fn look(&mut self, sources: &[Source]) {
-        self.news = false;
         if self.known.len() > sources.len().saturating_mul(2).saturating_add(MAX_OLD) {
-            self.listens = false;
+            self.known.retain(|s, ready| !*ready || !s.stays_ready());
+            // Some that are not ready are of no use any more either. The group looks at all of them.
+            if self.known.len() > sources.len().saturating_mul(2).saturating_add(MAX_OLD) {
+                self.forget();
+            }
         }
+        self.news = false;
         let done = self.ask_about(sources);
         self.news = !done;
     }
@@ -255,32 +299,33 @@ impl<C: Channel> Member<C> {
         self.news
     }
 
-    /// The host was woken because something has changed. What the group said does not count any more.
+    /// The host was woken because something has changed. The next answer says what.
     pub fn woken(&mut self) {
-        self.listens = false;
-        self.forget();
+        (self.woken, self.news) = (true, true);
     }
 
-    /// Ask for the answers that [`Member::is_ready`] will give about `sources`, together. Returns whether all are
+    /// Ask for the answers that [`Member::are_ready`] will give about `sources`, together. Returns whether all are
     /// there, and nothing has changed since the first.
-    pub fn ask_about(&mut self, sources: &[Source]) -> bool {
+    fn ask_about(&mut self, sources: &[Source]) -> bool {
         // An answer can say that something has changed, and then the earlier ones do not count.
         for _ in 0..sources.len().div_ceil(MAX_SOURCES).saturating_add(2) {
+            // That is no news: the host would look again and again if its threads wait for nothing that the group has.
             if !self.listens {
-                self.forget();
+                self.known.clear();
             }
             let missing = sources.iter().filter(|s| !self.known.contains_key(s));
             let missing: BTreeSet<Source> = missing.copied().take(MAX_SOURCES).collect();
             if missing.is_empty() {
-                if !self.does_something {
+                if !self.does_something && !self.woken {
                     return true;
+                }
+                if self.request.is_empty() {
+                    self.put(&Call::News);
                 }
                 self.flush();
                 continue;
             }
-            if !self.listens {
-                self.tell(&Call::WakeMe);
-            }
+            self.listen();
             let sources: Vec<Source> = missing.into_iter().collect();
             let call = Call::AreReady { sources };
             let ready: Vec<bool> = self.ask(&call);
@@ -688,24 +733,34 @@ impl<C: Channel> Pipes for Member<C> {
         self.ask(&Call::PipeState { pipe })
     }
 
-    fn look(
-        &mut self,
-        pipes: &[Pipe],
-        counters: &[Counter],
-    ) -> (Vec<PipeState>, Vec<CounterState>) {
-        let mut found = (Vec::new(), Vec::new());
-        let (mut pipes, mut counters) = (pipes.chunks(MAX_SOURCES), counters.chunks(MAX_SOURCES));
+    fn look(&mut self, ends: &[(Pipe, End)], counters: &[Counter], listeners: &[Listener]) -> Seen {
+        self.listen();
+        let mut seen = Seen::default();
+        let mut ends = ends.chunks(MAX_SOURCES);
+        let mut counters = counters.chunks(MAX_SOURCES);
+        let mut listeners = listeners.chunks(MAX_SOURCES);
         loop {
-            let (some, others) = (pipes.next(), counters.next());
-            if some.is_none() && others.is_none() {
-                return found;
+            let some = (ends.next(), counters.next(), listeners.next());
+            if some == (None, None, None) {
+                return seen;
             }
-            let (some, others): (Vec<PipeState>, Vec<CounterState>) = self.ask(&Call::Look {
-                pipes: some.unwrap_or_default().into(),
-                counters: others.unwrap_or_default().into(),
-            });
-            found.0.extend(some);
-            found.1.extend(others);
+            let ends = some.0.unwrap_or_default();
+            let counters = some.1.unwrap_or_default();
+            let listeners = some.2.unwrap_or_default();
+            let call = Call::Look(ends.into(), counters.into(), listeners.into());
+            let more: Seen = self.ask(&call);
+            for (&(pipe, end), state) in ends.iter().zip(&more.pipes) {
+                self.is_not_ready(Source::PipeChanged(pipe, end, state.changes(end)));
+            }
+            for (&counter, state) in counters.iter().zip(&more.counters) {
+                self.is_not_ready(Source::CounterChanged(counter, state.changes));
+            }
+            for (&listener, state) in listeners.iter().zip(&more.listeners) {
+                self.is_not_ready(Source::ListenerChanged(listener, state.changes));
+            }
+            seen.pipes.extend(more.pipes);
+            seen.counters.extend(more.counters);
+            seen.listeners.extend(more.listeners);
         }
     }
 
@@ -713,7 +768,13 @@ impl<C: Channel> Pipes for Member<C> {
         type Answer<'a> =
             Result<Option<(&'a [u8], Vec<Passed>, (Option<u32>, usize), bool)>, HostError>;
         let len = buf.len() as u64;
+        self.listen();
         let received = self.ask::<Answer<'_>>(&Call::ReadPipe { pipe, len })?;
+        if received.is_none() {
+            // Whoever waits for it now needs not ask.
+            self.is_not_ready(Source::PipeReadable(pipe));
+            return Ok(None);
+        }
         Ok(received.map(|(data, passed, (from, rest), end)| Received {
             bytes: copy(data, buf),
             passed,
@@ -896,7 +957,7 @@ impl<C: Channel> Processes for Member<C> {
         let numbers = core::mem::replace(&mut self.numbers, 0..0);
         let lender = core::mem::replace(&mut self.pid, child);
         self.lenders.push((lender, numbers));
-        self.woken();
+        self.forget();
         Ok(child)
     }
 
@@ -907,7 +968,7 @@ impl<C: Channel> Processes for Member<C> {
         }
         (self.pid, self.numbers) = self.lenders.pop().expect("a program that lent its memory");
         // The children are others.
-        self.woken();
+        self.forget();
     }
 
     /// Whether there can be another process is up to the host.

@@ -465,7 +465,7 @@ impl AddressSpace {
         let all_of_file = file
             .zeros_from
             .is_none_or(|end| first.saturating_add(len) <= end);
-        let same = if all_of_file && !access.now.writable() {
+        let same = if all_of_file {
             host.map_same(from, len, access.now, file.node, first)
         } else {
             Err(HostError::NotSupported)
@@ -766,8 +766,8 @@ impl AddressSpace {
         Ok(range.start)
     }
 
-    /// Map pages that begin as a copy of a file, which is made when the program touches them. `None` if they have
-    /// to be loaded at once.
+    /// Map pages that begin as a copy of a file, which is made when the program touches them, or at once if they are few.
+    /// `None` if the host cannot do that.
     pub fn map_later(
         &mut self,
         host: &mut impl Host,
@@ -776,7 +776,7 @@ impl AddressSpace {
         prot: Protection,
         file: Unloaded,
     ) -> Result<Option<u64>, Errno> {
-        if len <= LOAD_AT_ONCE || !host.can_map_filled() || !file.offset.is_multiple_of(PAGE) {
+        if !host.can_map_filled() || !file.offset.is_multiple_of(PAGE) {
             return Ok(None);
         }
         let range = self.make_room(host, place, len)?;
@@ -788,6 +788,13 @@ impl AddressSpace {
         area.unloaded = Some(Contents::File(file));
         self.areas.insert(range.start, area);
         self.join(&range);
+        if len <= LOAD_AT_ONCE && prot.readable() {
+            // Pages after the end of the file are an error only when the program touches them.
+            if self.load(host, &range) == Err(Errno::ENOMEM) {
+                self.unmap(host, range.start, len)?;
+                return Err(Errno::ENOMEM);
+            }
+        }
         Ok(Some(range.start))
     }
 
@@ -1286,7 +1293,9 @@ mod tests {
         let (mut m, mut h) = space();
         let node = file(&mut h, 100);
         let short = m.map_later(&mut h, Place::Any(0), LOAD_AT_ONCE, RW, whole(node));
-        assert_eq!(short, Ok(None));
+        assert_eq!(h.pages.len() as u64 * PAGE, LOAD_AT_ONCE);
+        m.unmap(&mut h, short.unwrap().unwrap(), LOAD_AT_ONCE)
+            .unwrap();
         let at = LOW;
         let mapped = m.map_later(&mut h, Place::Replace(at), 100 * PAGE, RW, whole(node));
         assert_eq!(mapped, Ok(Some(at)));
@@ -1354,11 +1363,14 @@ mod tests {
         m.unmap(&mut h, LOW, len).unwrap();
         assert!(h.pages.is_empty());
 
-        // Not what the program can write to, or what ends in zeros that are not the file's.
+        // Also what the program can write to, but not what ends in zeros that are not the file's.
         h.same = Some(0);
         m.map_later(&mut h, Place::Replace(LOW), len, RW, whole(node))
             .unwrap();
         assert_eq!(m.load_part(&mut h, LOW), Ok(()));
+        assert_eq!(h.same, Some(1));
+        m.write(&mut h, LOW, &[9]).unwrap();
+        h.same = Some(0);
         let zeros = Unloaded {
             zeros_from: Some(20 * PAGE + 1),
             ..whole(node)

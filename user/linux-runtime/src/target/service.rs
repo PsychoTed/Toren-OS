@@ -13,9 +13,9 @@ use super::link::{
     ACCESS, CHANGED, DOOR, LAST, LOST, MAP, MAP_REQUEST, MORE, PIECE, REFUSED, REST, SIGNAL,
     STARTED, WATCHED, map_request, message, number, read,
 };
-use super::lock::Lock;
+use super::lock::{Lock, new_notification};
 use super::memory::Object;
-use super::{PID, USER, fail, open_folders, windows};
+use super::{PID, STACK_SIZE, USER, fail, heap, open_folders, threads, windows};
 use crate::files::Disk;
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -33,8 +33,7 @@ use toren_linux::shared::Group;
 use toren_linux::{Node, Server};
 use toren_wayland::Layout;
 
-/// In the notification that this process waits for, beside [`KEYS`] from the shell.
-const REQUESTS: u64 = 2;
+/// In the notification of [`watch`], beside [`KEYS`] from the shell.
 const ENDED: u64 = 4;
 /// The longest request: what may wait, and one call with the most that is written at once.
 const LONGEST: usize = 128 << 10;
@@ -85,7 +84,7 @@ pub struct Service {
     pub group: Group<Disk<FileService>, Object>,
     places: BTreeMap<u32, Place>,
     requests: Endpoint,
-    /// Raised for everything that the first thread waits for.
+    /// Raised for everything that is not a request.
     events: Notification,
     windows: WindowServer,
     /// Only for an installed app.
@@ -134,9 +133,6 @@ pub fn run(startup: &Startup<'_>, requests: Handle) -> ! {
         fail("a capability is missing");
     };
     let (requests, events) = (Endpoint(requests), Notification(events));
-    if requests.bind(Some((events, REQUESTS))).is_err() {
-        fail("the service cannot start");
-    }
     let disk = open_folders(folders, GRANTS.map(|name| startup.capability(name)));
     let is_app = !disk.has_one_place();
     let mut group = Group::new(disk, PID, USER);
@@ -165,19 +161,59 @@ pub fn run(startup: &Startup<'_>, requests: Handle) -> ! {
     if unsafe { SERVICE.fill(service) }.is_err() {
         fail("the service cannot start");
     }
+    // SAFETY: there is no other thread yet, and this one never ends.
+    let watching = unsafe {
+        let entry = linux_watch_entry as *const () as u64;
+        start_thread(2, entry, events.0.raw().into())
+    };
+    let (Ok(()), Ok(pause)) = (watching, new_notification()) else {
+        fail("the service cannot start");
+    };
     loop {
-        let until = match answer_all(requests) {
-            // The requests that wait raise nothing any more, and those who ask have no other way on.
-            Err(Error::NoMemory) => {
-                let now = clock_get().unwrap_or(0);
-                Deadline::At(now.saturating_add(AGAIN))
-            }
-            _ => Deadline::Never,
-        };
-        let bits = match events.wait(until) {
-            Ok(bits) => bits,
-            Err(Error::TimedOut) => 0,
-            Err(_) => fail("the service cannot wait"),
+        // It returns only when it could not receive a request: there may be room again later, and those who ask have no
+        // other way on.
+        let _ = answer_all(requests);
+        let now = clock_get().unwrap_or(0);
+        let _ = pause.wait(Deadline::At(now.saturating_add(AGAIN)));
+    }
+}
+
+/// A thread of the service beside the first one, on the stack of the runtime's thread `place`, which has a page without
+/// memory below it. The first one has 0, and programs have no threads here.
+///
+/// # Safety
+/// `entry` is a [`libtoren::thread_entry`] for a function that never returns and takes this `arg`, and nothing else has this
+/// place.
+pub unsafe fn start_thread(place: usize, entry: u64, arg: u64) -> Result<(), Error> {
+    let stack = threads::stack(place);
+    // SAFETY: from the contract.
+    unsafe {
+        libtoren::mem_map(stack, STACK_SIZE, heap::MAP_WRITE | heap::MAP_ON_DEMAND)?;
+        if let Err(e) = libtoren::thread_create(entry, stack + STACK_SIZE, arg) {
+            let _ = libtoren::mem_unmap(stack, STACK_SIZE);
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+libtoren::thread_entry!("linux_watch_entry", watch);
+
+unsafe extern "C" {
+    /// [`watch`], from a new thread.
+    fn linux_watch_entry();
+}
+
+/// Wait for everything that is not a request, so that the first thread can wait for those alone: several programs send
+/// thousands in a second.
+extern "C" fn watch(events: u64) -> ! {
+    let Ok(events) = Handle::from_raw(events as u32) else {
+        fail("the service has no notification");
+    };
+    let events = Notification(events);
+    loop {
+        let Ok(bits) = events.wait(Deadline::Never) else {
+            fail("the service cannot wait");
         };
         let mut service = SERVICE.take();
         if bits & KEYS != 0 {
@@ -191,12 +227,12 @@ pub fn run(startup: &Startup<'_>, requests: Handle) -> ! {
     }
 }
 
-/// Answer the requests that wait. Returns why there is not one more.
+/// Answer requests for ever. Returns why there is not one more.
 fn answer_all(requests: Endpoint) -> Result<Infallible, Error> {
     loop {
         let mut buf = [0; MAX_MESSAGE];
         let mut request = Message::new(&mut buf)?;
-        let mut token = requests.recv(&mut request, Deadline::Now)?;
+        let mut token = requests.recv(&mut request, Deadline::Never)?;
         let mut cap = None;
         for handle in request.caps() {
             cap = Some(OwnedHandle::from_received(handle));

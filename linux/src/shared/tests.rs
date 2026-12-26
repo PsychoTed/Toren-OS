@@ -2,7 +2,7 @@
 
 use super::group::Group;
 use super::memory::tests::{Bytes, ROOM};
-use super::wire::{Call, FileAccess, Wire};
+use super::wire::{AnswerEnd, Call, FileAccess, Wire};
 use super::{BadRequest, Channel, FromProgram, HasOpenFiles, Member, SentFile, is_system};
 use crate::files::{Hold, Object, Open};
 use crate::ram::{OpenFiles, Tree};
@@ -209,6 +209,10 @@ fn questions() {
         assert!(!parent.has_news());
         (ready, asked.get())
     };
+    // Threads that wait for nothing that the group has: the host must not look again.
+    child.look(&[]);
+    assert_eq!(child.are_ready(&[]), []);
+    assert!(!child.has_news());
     assert_eq!(look(&mut parent), ([false, false, true], 1));
     assert_eq!(look(&mut parent), ([false, false, true], 0));
     // Asking for something else changes nothing.
@@ -217,14 +221,14 @@ fn questions() {
     // What it does itself counts, with and without an answer.
     assert_eq!(parent.write(b, b"x", &mut Vec::new()), Ok(Some(1)));
     assert!(near.0.borrow_mut().woken().is_empty());
-    assert_eq!(look(&mut parent), ([false, true, true], 1));
+    assert_eq!(look(&mut parent), ([false, true, true], 0));
     Pipes::release(&mut parent, a, End::Write);
     assert_eq!(look(&mut parent), ([false, true, true], 1));
-    // Another process does something: it is heard with the next question, or when the group wakes this one.
+    // Another process does something: it is heard with the next answer, or when the group wakes this one.
     assert_eq!(child.write(a, b"y", &mut Vec::new()), Ok(Some(1)));
     parent.state(b);
     assert!(parent.has_news());
-    assert_eq!(look(&mut parent), ([true, true, true], 1));
+    assert_eq!(look(&mut parent), ([true, true, true], 0));
     assert!(near.0.borrow_mut().woken().is_empty());
     // Not if everything that this one asked about is as it was.
     assert_eq!(child.write(a, b"y", &mut Vec::new()), Ok(Some(1)));
@@ -240,10 +244,19 @@ fn questions() {
     assert!(near.0.borrow_mut().woken().is_empty());
     parent.woken();
     assert!(parent.is_ready(changed));
-    assert_eq!(look(&mut parent), ([true, true, true], 1));
-    // One that was known before the change is asked about again too.
+    assert_eq!(look(&mut parent), ([true, true, true], 0));
+    // One that was ready is not any more, for whoever reads and for others, whom that does not wake.
     assert!(matches!(parent.read(a, &mut [0; 9]), Ok(Some(read)) if read.bytes == 3));
-    assert_eq!(look(&mut parent).0, [false, true, true]);
+    assert_eq!(look(&mut parent), ([false, true, true], 0));
+    // Who found nothing to read, or saw the count, has nothing to ask before it waits.
+    assert!(matches!(parent.read(a, &mut [0; 9]), Ok(None)));
+    let seen = Pipes::look(&mut parent, &[(a, End::Read)], &[], &[]).pipes[0].reader_changes;
+    let changed = Source::PipeChanged(a, End::Read, seen);
+    asked.set(0);
+    parent.look(&[Source::PipeReadable(a), changed]);
+    assert!(!parent.has_news() && !parent.is_ready(Source::PipeReadable(a)));
+    assert!(!parent.is_ready(changed) && near.0.borrow().sleeps(0));
+    assert_eq!(asked.get(), 0);
     assert_eq!(child.write(a, b"y", &mut Vec::new()), Ok(Some(1)));
     parent.look(&[sources[0], Source::PipeWritable(a)]);
     assert!(!parent.has_news() && parent.is_ready(sources[0]));
@@ -394,14 +407,8 @@ fn what_belongs_to_others() {
         Call::Release(Hold::Open(open)),
         Call::ReadPipe { pipe, len: 1 },
         Call::PipeState { pipe },
-        Call::Look {
-            pipes: vec![pipe],
-            counters: vec![],
-        },
-        Call::Look {
-            pipes: vec![],
-            counters: vec![1],
-        },
+        Call::Look(vec![(pipe, End::Read)], vec![], vec![]),
+        Call::Look(vec![], vec![1], vec![]),
         Call::OpenState { open },
         Call::Listen {
             listener,
@@ -1287,9 +1294,10 @@ impl Scene {
     fn ask(&self, process: u32, pid: u32, call: &Call<'_>) -> Option<Vec<u8>> {
         let answer = self.near.0.borrow_mut().call(process, &request(pid, call));
         // Without what is at the end of every answer.
-        answer
-            .ok()
-            .map(|answer| answer[..answer.len() - 2].to_vec())
+        answer.ok().map(|mut answer| {
+            AnswerEnd::take(&mut answer).unwrap();
+            answer
+        })
     }
 
     /// The error that the confined process gets.

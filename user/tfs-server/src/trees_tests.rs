@@ -293,6 +293,54 @@ fn others_cannot_lose_what_waits() {
     assert_eq!(files.read_file(file, 0, &mut buf), Ok(5));
 }
 
+/// A whole path in one question is as its names one by one, up to the first that is not a folder.
+#[test]
+fn a_walk_is_as_its_steps() {
+    let shared = service();
+    let mut files = open(&shared, 0);
+    let root = files.root();
+    let a = files.create(root, b"a", Kind::Folder, 0o700).unwrap();
+    let b = files.create(a, b"b", Kind::Folder, 0o755).unwrap();
+    files.create(b, b"file", Kind::File, 0o600).unwrap();
+    files.create_link(a, b"link", b"b").unwrap();
+    let long = [b'x'; 255];
+    files.create(b, &long, Kind::Folder, 0o755).unwrap();
+    let many: Vec<&[u8]> = [b"a".as_slice(), b"b"]
+        .into_iter()
+        .chain([long.as_slice(); 20])
+        .collect();
+    let paths: [&[&[u8]]; 8] = [
+        &[b"a"],
+        &[b"a", b"b", b"file"],
+        &[b"a", b"b", b"file", b"more"],
+        &[b"a", b"link", b"file"],
+        &[b"none", b"b"],
+        &[b"a", b"b", b"none"],
+        &[b"a", b"none", b"b"],
+        &many,
+    ];
+    for path in paths {
+        let walk = files.walk(root, None, path).unwrap();
+        assert_eq!(walk.folder, files.metadata(root).unwrap());
+        let (mut folder, mut kind) = (root, Kind::Folder);
+        for (name, found) in path.iter().zip(&walk.found) {
+            assert_eq!(kind, Kind::Folder);
+            assert_eq!(files.lookup(folder, name), Ok(*found));
+            (folder, kind) = (found.0, found.1.kind);
+        }
+        let next = path.get(walk.found.len());
+        let gone = next.is_some_and(|name| {
+            kind == Kind::Folder && files.lookup(folder, name) == Err(HostError::NotFound)
+        });
+        assert_eq!(walk.missing, gone, "{path:?}");
+        let is_whole = walk.found.len() == path.len();
+        assert!(is_whole || gone || kind != Kind::Folder);
+    }
+    let file = files.lookup(b, b"file").unwrap().0;
+    let through = files.walk(file, None, &[b"x"]);
+    assert_eq!(through.unwrap_err(), HostError::NotFolder);
+}
+
 /// When changes are lost after they were answered, the client gets errors from then on, not old data
 /// or, under the same numbers, other files.
 #[test]

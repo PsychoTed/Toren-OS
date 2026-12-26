@@ -7,7 +7,7 @@ use crate::layout::{self, bytes, words};
 use crate::memory::{Missing, PAGE, align_down};
 use crate::signal_frame::{self, Context, RED_ZONE};
 use crate::signals::{Action, Delivery, Detail, Info};
-use crate::timer_files::is_ready;
+use crate::timer_files::are_ready;
 use crate::{Clock, Errno, Host, Outcome, Process, Processes, Protection, Registers, Source};
 use linux_raw_sys::general as raw;
 
@@ -144,8 +144,7 @@ impl Process {
         if self.signals.interrupt() {
             return Err(Errno::EINTR);
         }
-        host.will_ask(sources);
-        if sources.iter().any(|source| is_ready(host, *source)) {
+        if are_ready(host, sources).contains(&true) {
             return Ok(true);
         }
         if host.now(Clock::Monotonic) >= deadline {

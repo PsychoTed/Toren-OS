@@ -12,7 +12,7 @@ use crate::protocol::{
     RIGHT_WRITE, SHARED_BYTES, TREE_ADD_NAME, TREE_CLOSE_DOOR, TREE_CREATE, TREE_CREATE_LINK,
     TREE_DOOR_FILE, TREE_HOLD, TREE_LIST, TREE_LOOKUP, TREE_MODIFIED, TREE_PERMISSIONS, TREE_READ,
     TREE_READ_LINK, TREE_RELEASE, TREE_REMOVE, TREE_RENAME, TREE_SIZE, TREE_SPACE, TREE_STAT,
-    TREE_SYNC, TREE_WRITE,
+    TREE_SYNC, TREE_WALK, TREE_WRITE,
 };
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -21,6 +21,7 @@ use toren_linux::ram::OpenFiles;
 use toren_linux::shared::HasOpenFiles;
 use toren_linux::{
     Entry, Files, HostError, Kind, Lock, LockOwner, Metadata, Node, OpenFile, OpenState, Opened,
+    Walk, walk_one,
 };
 
 /// The most that a request or a reply holds.
@@ -394,6 +395,37 @@ impl<S: Service> Files for Disk<S> {
         }
         let found = metadata(self.call(folder, TREE_LOOKUP, &[name])?)?;
         self.seen(split(folder).0, found)
+    }
+
+    fn walk(
+        &mut self,
+        folder: Node,
+        known: Option<Metadata>,
+        names: &[&[u8]],
+    ) -> Result<Walk, HostError> {
+        let first = names.first().ok_or(HostError::NotFound)?;
+        if self.place_at(folder, first).is_some() {
+            return walk_one(self, folder, known, names);
+        }
+        let place = split(folder).0;
+        // As many as fit. The library asks for the others after these.
+        let mut len = size_of::<Node>();
+        let names = names.iter().take_while(|name| {
+            len += name.len() + 1;
+            len <= PAYLOAD
+        });
+        let path = names.copied().collect::<Vec<_>>().join(&b'/');
+        let reply = self.call(folder, TREE_WALK, &[&path])?;
+        let (parts, end) = reply.as_chunks::<META_SIZE>();
+        let missing = !end.is_empty();
+        let found: Result<Vec<_>, _> = parts.iter().map(|part| metadata(part)).collect();
+        let mut found = found?.into_iter().map(|found| self.seen(place, found));
+        let (_, folder) = found.next().ok_or(HostError::Io)??;
+        Ok(Walk {
+            folder,
+            found: found.collect::<Result<_, _>>()?,
+            missing,
+        })
     }
 
     fn metadata(&mut self, node: Node) -> Result<Metadata, HostError> {

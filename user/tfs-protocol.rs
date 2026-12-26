@@ -263,6 +263,10 @@ pub const TREE_CLOSE_DOOR: u32 = 62;
 /// that hold them, and zeros after them, to map with `mem_map` (`LENT`). It works only for a short time. `ERR_GRANTS_FULL`: read
 /// the file instead.
 pub const TREE_PAGES: u32 = 63;
+/// `u64 folder`, names with `/` between them. As `TREE_LOOKUP` for each name in the folder before it, up to the first that
+/// is not a folder. Reply: the `META` of `folder` and of each that is there, fewer if they do not fit or something else goes
+/// wrong with the next, and one byte 0 at the end if nothing has the next name.
+pub const TREE_WALK: u32 = 64;
 /// The program is as well served with a copy of the file, so the last places are kept for others.
 pub const MAP_OR_COPY: u8 = 2;
 

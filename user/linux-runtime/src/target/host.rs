@@ -680,6 +680,9 @@ impl Host for Toren {
         let (state, code) = match prot {
             Protection::Read => (State::ReadOnly, None),
             Protection::ReadExecute => (State::NewCode, Some(self.capabilities.new_code)),
+            // The kernel maps them to read, and lets the program write to its own copy of a page only after that. Another
+            // thread could try in between.
+            Protection::ReadWrite if self.threads.has_one() => (State::ReadOnly, None),
             _ => return Err(HostError::NotSupported),
         };
         if is_in_memory(file) {
@@ -704,6 +707,12 @@ impl Host for Toren {
             },
         )?;
         self.pages.insert(addr..addr + mapped, state);
+        if prot.writable()
+            && let Err(e) = self.protect(addr, mapped, prot)
+        {
+            self.unmap(addr, mapped)?;
+            return Err(e);
+        }
         Ok(there)
     }
 
@@ -932,9 +941,17 @@ impl Host for Toren {
         }
     }
 
-    fn will_ask(&mut self, sources: &[Source]) {
-        let sources: Vec<Source> = sources.iter().copied().filter(at_the_service).collect();
-        self.shared.member.ask_about(&sources);
+    fn are_ready(&mut self, sources: &[Source]) -> Vec<bool> {
+        if sources.iter().all(at_the_service) {
+            return self.shared.member.are_ready(sources);
+        }
+        // The questions about those at the service together, and then each.
+        let there: Vec<Source> = sources.iter().copied().filter(at_the_service).collect();
+        self.shared.member.are_ready(&there);
+        sources
+            .iter()
+            .map(|source| self.is_ready(*source))
+            .collect()
     }
 
     fn new_thread(&mut self, registers: &Registers, bases: Bases) -> Result<u32, HostError> {

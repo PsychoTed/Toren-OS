@@ -11,7 +11,7 @@
 
 use super::enter::{self, Area};
 use super::host::{Start, at_the_service};
-use super::link::GO_ON;
+use super::link::{CHANGED, GO_ON};
 use super::lock::{self, Lock, new_notification};
 use super::{Runtime, STACK, STACK_SIZE, fail, heap};
 use alloc::boxed::Box;
@@ -259,6 +259,12 @@ impl Threads {
         }
     }
 
+    /// Whether the program has no other thread than the current one.
+    pub fn has_one(&self) -> bool {
+        let mut others = (0..self.used).filter(|place| *place != self.current);
+        others.all(|place| PLACES[place].state.load(Ordering::Acquire) == FREE)
+    }
+
     /// Whether no thread but the current one is left, also for the kernel.
     fn is_alone(&self) -> bool {
         (0..THREADS).filter(|i| *i != self.current).all(|i| {
@@ -328,7 +334,7 @@ impl Threads {
     }
 }
 
-fn stack(place: usize) -> u64 {
+pub fn stack(place: usize) -> u64 {
     window(STACK) + place as u64 * STRIDE
 }
 
@@ -539,13 +545,9 @@ fn wipe_stacks(mut runtime: Guard, place: usize) -> Guard {
     runtime
 }
 
-/// Sleep, without the lock, until the thread can go on.
+/// Sleep, without the lock, until the thread can go on. The library has just said that it cannot now.
 fn wait(mut runtime: Guard, place: usize, key: u32) -> Guard {
     loop {
-        runtime.look_for_all(Some(key));
-        if runtime.can_continue(key) {
-            return runtime;
-        }
         let deadline = runtime.process.wakes_at(key).min(runtime.host.deadline);
         let threads = &mut runtime.host.threads;
         threads.known[place].sleeps = true;
@@ -583,6 +585,16 @@ fn wait(mut runtime: Guard, place: usize, key: u32) -> Guard {
         }
         threads.current = place;
         runtime.look();
+        // If it is the only one that sleeps, its call asks what is new. So one question less.
+        let is_for_it = bits & CHANGED != 0 && !runtime.process.waits_for(key).is_empty();
+        let mut known = runtime.host.threads.known.iter();
+        if is_for_it && !known.any(|known| known.sleeps) {
+            return runtime;
+        }
+        runtime.look_for_all(Some(key));
+        if runtime.can_continue(key) {
+            return runtime;
+        }
     }
 }
 

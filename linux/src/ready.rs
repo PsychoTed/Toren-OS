@@ -9,9 +9,10 @@
 use crate::calls::{Reply, int};
 use crate::files::{Object, Open};
 use crate::layout;
+use crate::timer_files::are_ready;
 use crate::{
-    Counter, CounterState, End, Errno, Flow, Host, OpenFile, Pipe, PipeState, Pipes, Process, Side,
-    Source,
+    Counter, CounterState, End, Errno, Flow, Host, Listener, ListenerState, OpenFile, Pipe,
+    PipeState, Pipes, Process, Seen, Side, Source,
 };
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
@@ -43,12 +44,14 @@ pub struct Epoll {
 
 type Watched = (u32, OpenFile);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct Interest {
     events: u32,
     data: [u8; 8],
     /// The counts at the last report, with `EPOLLET`.
     reported: Option<[u64; 2]>,
+    /// There was nothing to report, and that is so until one of these is ready.
+    quiet: Option<Vec<Source>>,
 }
 
 /// Something to report from an `epoll`.
@@ -59,49 +62,66 @@ struct Event {
     changes: [u64; 2],
 }
 
-/// What the host said about everything that some descriptors stand for, in one question.
-struct Seen {
-    pipes: BTreeMap<Pipe, PipeState>,
-    counters: BTreeMap<Counter, CounterState>,
+/// What [`Process::events`] found.
+#[derive(Default)]
+struct Found {
+    events: Vec<Event>,
+    /// For [`Interest::quiet`].
+    quiet: Vec<(Watched, Vec<Source>)>,
 }
 
-impl Seen {
-    fn new<'a>(host: &mut impl Host, opens: impl Iterator<Item = &'a Open>) -> Seen {
-        let (mut pipes, mut counters) = (BTreeSet::new(), BTreeSet::new());
+/// What the host said about everything that some descriptors stand for, in one question.
+struct Answers {
+    ends: BTreeMap<(Pipe, End), PipeState>,
+    counters: BTreeMap<Counter, CounterState>,
+    listeners: BTreeMap<Listener, ListenerState>,
+}
+
+impl Answers {
+    fn new<'a>(host: &mut impl Host, opens: impl Iterator<Item = &'a Open>) -> Answers {
+        let (mut ends, mut counters, mut listeners) =
+            (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
         for open in opens {
             match &open.object {
-                Object::Pipe(pipe, _) => drop(pipes.insert(*pipe)),
-                Object::Socket(socket) => {
-                    let connection = socket.connection();
-                    pipes.extend(connection.iter().flat_map(|c| [c.receive, c.send]));
-                }
+                Object::Pipe(pipe, end) => drop(ends.insert((*pipe, *end))),
+                Object::Socket(socket) => match socket.connection() {
+                    Some(c) => ends.extend([(c.receive, End::Read), (c.send, End::Write)]),
+                    None => listeners.extend(socket.listener()),
+                },
                 Object::Counter { counter, .. } | Object::Timer { counter, .. } => {
                     counters.insert(*counter);
                 }
                 _ => {}
             }
         }
-        let pipes: Vec<Pipe> = pipes.into_iter().collect();
+        let ends: Vec<(Pipe, End)> = ends.into_iter().collect();
         let counters: Vec<Counter> = counters.into_iter().collect();
-        let (states, values) = if pipes.is_empty() && counters.is_empty() {
-            (Vec::new(), Vec::new())
+        let listeners: Vec<Listener> = listeners.into_iter().collect();
+        let seen = if ends.is_empty() && counters.is_empty() && listeners.is_empty() {
+            Seen::default()
         } else {
-            host.pipes().look(&pipes, &counters)
+            host.pipes().look(&ends, &counters, &listeners)
         };
-        Seen {
-            pipes: pipes.into_iter().zip(states).collect(),
-            counters: counters.into_iter().zip(values).collect(),
+        Answers {
+            ends: ends.into_iter().zip(seen.pipes).collect(),
+            counters: counters.into_iter().zip(seen.counters).collect(),
+            listeners: listeners.into_iter().zip(seen.listeners).collect(),
         }
     }
 
-    fn pipe(&self, host: &mut impl Host, pipe: Pipe) -> PipeState {
-        let seen = self.pipes.get(&pipe).cloned();
+    fn pipe(&self, host: &mut impl Host, pipe: Pipe, end: End) -> PipeState {
+        let seen = self.ends.get(&(pipe, end)).cloned();
         seen.unwrap_or_else(|| host.pipes().state(pipe))
     }
 
     fn counter(&self, host: &mut impl Host, counter: Counter) -> CounterState {
         let seen = self.counters.get(&counter).cloned();
         seen.unwrap_or_else(|| host.pipes().counter(counter))
+    }
+
+    fn listener(&self, host: &mut impl Host, listener: Listener) -> ListenerState {
+        let seen = self.listeners.get(&listener).copied();
+        seen.unwrap_or_else(|| host.pipes().listener(listener))
     }
 }
 
@@ -130,9 +150,9 @@ pub(crate) fn when(ready: bool, events: u32) -> u32 {
 
 impl Process {
     /// `seen` was made for it.
-    fn state_of(&self, host: &mut impl Host, open: &Open, seen: &Seen) -> State {
+    fn state_of(&self, host: &mut impl Host, open: &Open, seen: &Answers) -> State {
         let input = |host: &mut _, pipe| {
-            let state = seen.pipe(host, pipe);
+            let state = seen.pipe(host, pipe, End::Read);
             let source = Source::PipeChanged(pipe, End::Read, state.reader_changes);
             (state, source)
         };
@@ -178,7 +198,7 @@ impl Process {
                 }
             }
             Object::Pipe(pipe, End::Write) => {
-                let state = seen.pipe(host, *pipe);
+                let state = seen.pipe(host, *pipe, End::Write);
                 State {
                     ready: when(state.room >= PIPE_BUF, OUTPUT)
                         | when(!state.readers, raw::POLLERR),
@@ -193,7 +213,7 @@ impl Process {
             Object::Socket(socket) => match (socket.connection(), socket.listener()) {
                 (Some(connection), _) => {
                     let (from, source) = input(host, connection.receive);
-                    let to = seen.pipe(host, connection.send);
+                    let to = seen.pipe(host, connection.send, End::Write);
                     // Datagrams only end when the program itself says so.
                     let ends = socket.flow != Flow::Datagrams;
                     let no_input = ends && !from.writers || !from.readers;
@@ -211,7 +231,7 @@ impl Process {
                     }
                 }
                 (None, Some(listener)) => {
-                    let state = host.pipes().listener(listener);
+                    let state = seen.listener(host, listener);
                     State {
                         ready: if state.listening {
                             when(state.waiting > 0, INPUT)
@@ -253,12 +273,14 @@ impl Process {
                 }
             }
             Object::Epoll(epoll) => {
-                let mut sources = Vec::new();
-                let found = !self.events(host, epoll, 1, &mut sources).is_empty();
+                let found = self.events(host, epoll, 1);
+                let ready = !found.events.is_empty();
+                let now = found.quiet.iter().map(|(_, sources)| sources);
+                let before = epoll.watched.values().filter_map(|i| i.quiet.as_ref());
                 State {
-                    ready: when(found, INPUT),
+                    ready: when(ready, INPUT),
                     changes: [0; 2],
-                    sources,
+                    sources: now.chain(before).flatten().copied().collect(),
                 }
             }
             Object::Device(_) | Object::File(_) | Object::Folder(_) => {
@@ -317,7 +339,7 @@ impl Process {
         let number = |[a, b, c, d, ..]: &[u8; POLLFD]| u32::from_le_bytes([*a, *b, *c, *d]);
         let fds = table.as_chunks().0.iter().map(number);
         let opens = fds.filter_map(|fd| self.files.get(fd.into()).ok());
-        let seen = Seen::new(host, opens);
+        let seen = Answers::new(host, opens);
         for entry in table.as_chunks_mut::<POLLFD>().0 {
             let [a, b, c, d, events, events_high, result, result_high] = entry;
             let fd = u32::from_le_bytes([*a, *b, *c, *d]);
@@ -427,7 +449,7 @@ impl Process {
             let fds = (0..count).filter(|fd| wanted.iter().any(|bits| has(bits, *fd)));
             let opens = fds.map(|fd| Ok((fd, self.files.get(fd)?)));
             let opens: Vec<(u64, &Open)> = opens.collect::<Result<_, Errno>>()?;
-            let seen = Seen::new(host, opens.iter().map(|(_, open)| *open));
+            let seen = Answers::new(host, opens.iter().map(|(_, open)| *open));
             for (fd, open) in opens {
                 let (place, bit) = ((fd / 8) as usize, 1u8 << (fd % 8));
                 let state = self.state_of(host, open, &seen);
@@ -499,6 +521,7 @@ impl Process {
             events: u32::from_le_bytes([e0, e1, e2, e3]) | ALWAYS,
             data,
             reported: None,
+            quiet: None,
         };
         let exclusive = interest.events & raw::EPOLLEXCLUSIVE != 0;
         match (operation, watching.get(&watched)) {
@@ -518,31 +541,33 @@ impl Process {
         Ok(0)
     }
 
-    /// Up to `count` descriptors to report, with their events. If there are none, `sources` has what to
-    /// wait for.
-    fn events(
-        &self,
-        host: &mut impl Host,
-        epoll: &Epoll,
-        count: usize,
-        sources: &mut Vec<Source>,
-    ) -> Vec<Event> {
-        let mut found = Vec::new();
+    /// Up to `count` descriptors to report, with their events, and those that have none now. Those that had none before
+    /// are looked at only if something has changed.
+    fn events(&self, host: &mut impl Host, epoll: &Epoll, count: usize) -> Found {
+        let sources: Vec<Source> = epoll.quiet().collect();
+        let mut ready = are_ready(host, &sources).into_iter();
+        // Those with something new.
+        let news = epoll.wanted().filter(|(_, interest)| {
+            let quiet = interest.quiet.as_ref();
+            quiet.is_none_or(|sources| {
+                let ready = ready.by_ref().take(sources.len());
+                ready.fold(false, |any, ready| any | ready)
+            })
+        });
+        let news: Vec<(&Watched, &Interest)> = news.collect();
         // In turn, beginning after the last one.
         let last = epoll.last.unwrap_or_default();
-        let after = epoll.watched.iter().filter(|(key, _)| **key > last);
-        let before = epoll.watched.iter().filter(|(key, _)| **key <= last);
-        // Reported once, and not wanted again yet.
-        let wanted = |(_, interest): &(&Watched, &Interest)| interest.events & !OPTIONS != 0;
-        let opens = after.chain(before).filter(wanted);
-        let opens = opens.filter_map(|(key, interest)| {
+        let after = news.iter().filter(|(key, _)| **key > last);
+        let before = news.iter().filter(|(key, _)| **key <= last);
+        let opens = after.chain(before).filter_map(|(key, interest)| {
             let open = self.files.with_shared(key.0.into(), key.1)?;
-            Some((key, interest, open))
+            Some((*key, *interest, open))
         });
         let opens: Vec<(&Watched, &Interest, &Open)> = opens.collect();
-        let seen = Seen::new(host, opens.iter().map(|(.., open)| *open));
+        let seen = Answers::new(host, opens.iter().map(|(.., open)| *open));
+        let mut found = Found::default();
         for (key, interest, open) in opens {
-            if found.len() == count {
+            if found.events.len() == count {
                 break;
             }
             let state = self.state_of(host, open, &seen);
@@ -555,14 +580,14 @@ impl Process {
                     .reported
                     .is_some_and(|then| !is_news(interest.events, ready, then, state.changes));
             if ready != 0 && !old {
-                found.push(Event {
+                found.events.push(Event {
                     key: *key,
                     ready,
                     data: interest.data,
                     changes: state.changes,
                 });
             } else {
-                sources.extend(state.sources);
+                found.quiet.push((*key, state.sources));
             }
         }
         found
@@ -586,13 +611,18 @@ impl Process {
         let deadline = self.deadline(host, wait);
         self.call().epoll = Some(shared);
         loop {
-            let mut sources = Vec::new();
             let Object::Epoll(epoll) = &self.files.get(fd)?.object else {
                 return Err(Errno::EINVAL);
             };
-            let found = self.events(host, epoll, count as usize, &mut sources);
+            let found = self.events(host, epoll, count as usize);
+            let epoll = self.epoll_mut(fd)?;
+            for (key, sources) in found.quiet {
+                if let Some(interest) = epoll.watched.get_mut(&key) {
+                    interest.quiet = Some(sources);
+                }
+            }
             let mut done = 0u64;
-            for event in found {
+            for event in found.events {
                 let [r0, r1, r2, r3] = event.ready.to_le_bytes();
                 let [d0, d1, d2, d3, d4, d5, d6, d7] = event.data;
                 let bytes: [u8; EVENT] = [r0, r1, r2, r3, d0, d1, d2, d3, d4, d5, d6, d7];
@@ -607,13 +637,18 @@ impl Process {
                 epoll.last = Some(event.key);
                 if let Some(interest) = epoll.watched.get_mut(&event.key) {
                     interest.reported = Some(event.changes);
+                    interest.quiet = None;
                     if interest.events & raw::EPOLLONESHOT != 0 {
                         interest.events &= OPTIONS;
                     }
                 }
             }
-            if done != 0 || !self.wait(host, &sources, deadline)? {
+            if done != 0 {
                 return Ok(done);
+            }
+            let sources: Vec<Source> = self.epoll_mut(fd)?.quiet().collect();
+            if !self.wait(host, &sources, deadline)? {
+                return Ok(0);
             }
         }
     }
@@ -645,6 +680,20 @@ impl Process {
 }
 
 impl Epoll {
+    /// Without those that were reported once, and are not wanted again yet.
+    fn wanted(&self) -> impl Iterator<Item = (&Watched, &Interest)> {
+        let watched = self.watched.iter();
+        watched.filter(|(_, interest)| interest.events & !OPTIONS != 0)
+    }
+
+    /// What those of them wait for that had nothing to report.
+    fn quiet(&self) -> impl Iterator<Item = Source> {
+        let quiet = self
+            .wanted()
+            .filter_map(|(_, interest)| interest.quiet.as_ref());
+        quiet.flatten().copied()
+    }
+
     /// The open file is gone.
     pub fn forget(&mut self, shared: OpenFile) {
         self.watched.retain(|(_, open), _| *open != shared);

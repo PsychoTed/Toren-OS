@@ -558,8 +558,9 @@ is always the program's own, so there is no list of supported versions.
 
 A private mapping of at most 256 KiB is filled when it is made. A longer one is loaded when the program touches it, 64 KiB at a time
 ([ADR-0061](adr/0061-files-are-loaded-when-a-program-touches-them.md)). The programs of
-one command or app share what they only read of such a file, glibc for example, and each gets a copy of a page when it writes there
-([ADR-0066](adr/0066-linux-programs-share-the-file-pages-that-they-read.md)). Two commands share nothing.
+one command or app share what they read of a file in both ways, glibc for example, and each gets a copy of a page when it writes there
+([ADR-0066](adr/0066-linux-programs-share-the-file-pages-that-they-read.md)). Two commands share nothing. A program with several
+threads gets a copy at once of a part that it may write to.
 
 Programs are told how much memory the machine has and what they can still get of it, without the system's reserve (`sysinfo`,
 `/proc/meminfo`). Many of them size their caches by it. The runtime cannot ask the kernel for that, so the shell that started
@@ -660,8 +661,16 @@ What stopped Wine, in the order in which it showed:
 
 What is left:
 
-* Speed. In QEMU without hardware virtualization Wine's first Windows program takes a minute to start, and each one after it about 15 seconds. The test's batch
-  file takes about 90 seconds with the start of Wine, and on Linux under 3. How much of that is QEMU is not known before it has run on a real computer.
+* Speed. Measured in QEMU without hardware virtualization and with one processor, and the same Wine in the same QEMU on Ubuntu's kernel (2026-12-26):
+
+  | | Linux | Toren before | Toren now |
+  |---|---|---|---|
+  | The first program, with the start of Wine | 6.6 s | 73 s | 55 to 59 s |
+  | Each one after it | 1.4 s | 14 s | 10 to 11 s |
+
+  So most of it is ours, not QEMU's. Wine's own code is 3 to 5 % of the time. The rest is questions between Toren's processes: one `hostname` made about 51,000 to the
+  service that the programs share, now 32,000 or fewer, and each of them switches processes twice. What is left is mostly spread over many small things in that service
+  and in the kernel's message passing. Not measured on a real computer yet.
 * Wine's own first start, which makes the `C:` drive (700 MB), works in the library's tests, in 54 seconds instead of 4. Not tried on Toren.
 * 32-bit Windows programs, windows, sound and graphics cards have not been tried.
 
