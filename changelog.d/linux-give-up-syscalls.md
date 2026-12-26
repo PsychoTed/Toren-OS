@@ -9,7 +9,7 @@ process and in a copy it starts. The call is refused unless the process has a si
 requires), so that no thread of it on another CPU can keep a stale per-CPU copy of the mask and still make a given-up call
 after the call returned; later threads and copies inherit the mask. A test on 4 CPUs (`linux-locked-in racing`) checks
 that: giving up a call while alone takes and the call is then refused here and on a thread started afterwards, and giving
-up while a second thread runs is refused.
+up while a second thread runs is refused. It runs in the `linux-confine` QEMU case, beside the step-5 hostile test.
 
 Kernel size: this feature adds only the per-CPU mask array (16 × `u64` = 128 bytes), one `u64` per process, the short
 guard at the top of `dispatch`, and `give_up_syscalls` itself: on the order of a few hundred bytes, below the budget's
