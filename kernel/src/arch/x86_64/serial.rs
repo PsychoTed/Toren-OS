@@ -2,9 +2,11 @@
 
 use super::port::{inb, outb};
 use super::ring::Ring;
+use crate::arch::serial_line::{Line, Port};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 static QUEUE: Ring = Ring::new();
+static LINE: Line = Line::new();
 static IRQ_MODE: AtomicBool = AtomicBool::new(false);
 
 const COM1: u16 = 0x3F8;
@@ -21,14 +23,23 @@ pub fn init() {
     }
 }
 
-pub fn write(byte: u8) {
-    unsafe {
-        let mut spins = 0u32;
-        while inb(COM1 + 5) & 0x20 == 0 && spins < 100_000 {
-            spins += 1;
-        }
-        outb(COM1, byte);
+struct Com1;
+
+impl Port for Com1 {
+    const PATIENCE: u32 = 100_000;
+    const KEEPS_LAST: bool = true;
+    fn has_room(&self) -> bool {
+        // SAFETY: the line status register; bit 5 says that the FIFO is empty.
+        unsafe { inb(COM1 + 5) & 0x20 != 0 }
     }
+    fn put(&self, byte: u8) {
+        // SAFETY: the port's own data register.
+        unsafe { outb(COM1, byte) }
+    }
+}
+
+pub fn write(byte: u8) {
+    LINE.write(&Com1, byte);
 }
 
 /// Avbrott när data tagits emot (IRQ4).
