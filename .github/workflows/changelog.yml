@@ -22,6 +22,11 @@ jobs:
           fetch-depth: 0
       - name: Format
         run: tools/changelog.sh check
+      - name: ABI changes (kernel/abi.d)
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: tools/abi.sh check "${BASE:+$(git merge-base "$BASE" "$HEAD")}"
       - name: Fragment required for kernel/ and tfs/
         if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'no-changelog')
         env:

@@ -10,7 +10,8 @@ the document describing it, plus an entry in the changelog. The entry is written
 a separate file in [`changelog.d/`](changelog.d/README.md), not directly under "Unreleased" in
 `CHANGELOG.md` (that way parallel PRs do not collide). A reviewer should be able to
 reject a change solely because the documentation did not follow. Documents describing something
-not yet built must state so explicitly ("plan", "target state").
+not yet built must state so explicitly ("plan", "target state"). A change of the kernel's ABI
+also adds a file in [`kernel/abi.d/`](kernel/abi.d/README.md), which gives it its version number.
 1. **Read the principles** in [docs/DESIGN.md](docs/DESIGN.md). A proposal that violates a principle
 needs an ADR (see [docs/adr/](docs/adr/)).
 2. **No loadable modules in ring 0.** No exceptions.

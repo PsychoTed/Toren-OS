@@ -1,3 +1,6 @@
+/// The last ABI version whose number was written by hand. Never changes (abi.d/README.md).
+const ABI_MINOR_BASE: usize = 86;
+
 // Väljer rätt länkskript beroende på målarkitektur.
 fn main() {
     let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap();
@@ -19,6 +22,14 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let out = std::env::var("OUT_DIR").unwrap();
     std::fs::write(format!("{out}/font.rs"), font()).unwrap();
+    println!("cargo:rerun-if-changed={dir}/abi.d");
+    std::fs::write(format!("{out}/abi_minor.rs"), abi_minor(&format!("{dir}/abi.d")).to_string()).unwrap();
+}
+
+/// The ABI's minor version: one more for each change in abi.d (abi.d/README.md).
+fn abi_minor(dir: &str) -> usize {
+    let names = std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap());
+    ABI_MINOR_BASE + names.filter(|name| name.ends_with(".md") && name != "README.md").count()
 }
 
 /// The tables of src/font.rs: the box around the ink of each character, and the pixels in it.
