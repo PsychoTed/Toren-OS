@@ -102,6 +102,37 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      NIGHTLY: nightly-2026-12-08
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install fuzzing tools
+        run: |
+          rustup toolchain install "$NIGHTLY" --profile minimal
+          cargo install cargo-fuzz --version 0.13.2 --locked
+      - name: Check and fuzz the picture viewer
+        working-directory: apps/picture-viewer/fuzz
+        run: |
+          cargo fmt --check
+          cargo fetch --locked
+          mkdir -p corpus/picture
+          cargo +"$NIGHTLY" fuzz run picture corpus/picture seeds -- -max_total_time=60 -max_len=8192 -rss_limit_mb=2048
+      - name: Check and fuzz the names in Files
+        working-directory: apps/files/fuzz
+        run: |
+          cargo fmt --check
+          cargo fetch --locked
+          mkdir -p corpus/names
+          cargo +"$NIGHTLY" fuzz run -s none names corpus/names seeds -- -max_total_time=60 -max_len=1500 -len_control=0 -rss_limit_mb=2048
+      - uses: actions/upload-artifact@v6
+        if: failure()
+        with:
+          name: app-fuzz-failures
+          path: apps/*/fuzz/artifacts/
+
   apps:
     runs-on: ubuntu-24.04
     timeout-minutes: 20

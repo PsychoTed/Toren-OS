@@ -277,8 +277,11 @@ class Toren:
             mark = len(self.transcript)
             self.key("down")
             self.wait_menu(after=mark)
+        # An earlier window of the same app has a tree in the transcript too: keys sent on that one's word
+        # would go to the window that still has the focus.
+        mark = len(self.transcript)
         self.key("ret")
-        nodes = self.wait(lambda nodes: True, timeout=timeout)
+        nodes = self.wait(lambda nodes: True, timeout=timeout, after=mark)
         self.cursor = None
         self.content = LAUNCHED
         return nodes
@@ -305,25 +308,25 @@ class Toren:
         self.button(False)
         time.sleep(0.5)  # two title clicks within 500 ms would maximize
 
-    def tree(self):
-        """The app's newest semantic tree (window first), or None."""
+    def tree(self, after=0):
+        """The app's newest semantic tree (window first) after transcript offset `after`, or None."""
         marker = f"{self.app}: semantics".encode()
         # Only whole lines: the newest one may still be arriving.
         complete = self.transcript[:self.transcript.rfind(b"\n") + 1]
-        start = complete.rfind(marker)
+        start = complete.rfind(marker, after)
         if start < 0:
             return None
         line = complete[start:].split(b"\n", 1)[0]
         return parse(line.decode(errors="replace"))
 
-    def wait(self, check, timeout=30):
+    def wait(self, check, timeout=30, after=0):
         """Wait until `check(nodes)` is true for the newest tree; the tree."""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             self.pump()
             if f"{self.app}: FAIL".encode() in self.transcript:
                 raise RuntimeError(f"{self.app} failed")
-            nodes = self.tree()
+            nodes = self.tree(after)
             if nodes and check(nodes):
                 return nodes
         raise TimeoutError(f"timed out; last tree: {self.tree()}")

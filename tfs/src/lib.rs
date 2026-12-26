@@ -25,6 +25,7 @@ pub mod crypto;
 pub mod dev;
 pub mod format;
 pub mod fs;
+mod kdf;
 pub mod keys;
 pub mod pool;
 pub mod space;

@@ -1,0 +1,28 @@
+[package]
+name = "picture-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+toren-gui = { path = "../../../gui", default-features = false, features = ["app"] }
+zune-core = { version = "=0.5.6", default-features = false }
+zune-jpeg = { version = "=0.5.19", default-features = false }
+zune-png = { version = "=0.5.3", default-features = false }
+
+[workspace]
+
+[[bin]]
+name = "picture"
+path = "fuzz_targets/picture.rs"
+test = false
+doc = false
+bench = false
+
+[profile.release]
+overflow-checks = true
