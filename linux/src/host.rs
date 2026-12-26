@@ -154,6 +154,39 @@ pub struct Lock {
     pub end: u64,
 }
 
+/// What [`Files::walk`] found.
+#[derive(Clone, Debug)]
+pub struct Walk {
+    pub folder: Metadata,
+    /// For the first names.
+    pub found: Vec<(Node, Metadata)>,
+    /// Nothing has the next name. Otherwise that is not known.
+    pub missing: bool,
+}
+
+/// [`Files::walk`] for a host with nothing better, and only the first name.
+pub fn walk_one(
+    files: &mut (impl Files + ?Sized),
+    folder: Node,
+    known: Option<Metadata>,
+    names: &[&[u8]],
+) -> Result<Walk, HostError> {
+    let above = match known {
+        Some(metadata) => metadata,
+        None => files.metadata(folder)?,
+    };
+    let name = names.first().ok_or(HostError::NotFound)?;
+    let (found, missing) = match files.lookup(folder, name) {
+        Err(HostError::NotFound) => (Vec::new(), true),
+        found => (Vec::from([found?]), false),
+    };
+    Ok(Walk {
+        folder: above,
+        found,
+        missing,
+    })
+}
+
 /// The files the program can reach: one tree, whose root is the program's `/`. The library
 /// resolves paths, so the host gets single names (never empty, `.` or `..`, never with a `/`).
 ///
@@ -164,6 +197,16 @@ pub trait Files {
     /// The node with this name and its metadata, which saves the question that always follows.
     fn lookup(&mut self, folder: Node, name: &[u8]) -> Result<(Node, Metadata), HostError>;
     fn metadata(&mut self, node: Node) -> Result<Metadata, HostError>;
+    /// The metadata of `folder`, unless it is `known`, and then [`Files::lookup`] for each of these names, at least one,
+    /// in the folder before it: up to the first that is not a folder, or fewer. A host where each question takes time asks once.
+    fn walk(
+        &mut self,
+        folder: Node,
+        known: Option<Metadata>,
+        names: &[&[u8]],
+    ) -> Result<Walk, HostError> {
+        walk_one(self, folder, known, names)
+    }
     /// Everything in the folder, in any order, without `.` and `..`.
     fn list(&mut self, folder: Node) -> Result<Vec<Entry>, HostError>;
 
@@ -291,6 +334,24 @@ pub struct PipeState {
     pub writer_changes: u64,
     /// The reader hears who wrote ([`Pipes::name_writers`]).
     pub named: bool,
+}
+
+impl PipeState {
+    /// The count that matters to this end.
+    pub fn changes(&self, end: End) -> u64 {
+        match end {
+            End::Read => self.reader_changes,
+            End::Write => self.writer_changes,
+        }
+    }
+}
+
+/// What [`Pipes::look`] found, in the order of the questions.
+#[derive(Clone, Debug, Default)]
+pub struct Seen {
+    pub pipes: Vec<PipeState>,
+    pub counters: Vec<CounterState>,
+    pub listeners: Vec<ListenerState>,
 }
 
 /// An open file on its way through a socket. It holds what the file stands for.
@@ -447,15 +508,14 @@ pub trait Pipes {
     /// A new pipe with both ends held once.
     fn create(&mut self, flow: Flow) -> Result<Pipe, HostError>;
     fn state(&mut self, pipe: Pipe) -> PipeState;
-    /// [`Pipes::state`] and [`Pipes::counter`] of all these. A host where each question takes time asks once.
-    fn look(
-        &mut self,
-        pipes: &[Pipe],
-        counters: &[Counter],
-    ) -> (Vec<PipeState>, Vec<CounterState>) {
-        let states = pipes.iter().map(|pipe| self.state(*pipe)).collect();
-        let counters = counters.iter().map(|counter| self.counter(*counter));
-        (states, counters.collect())
+    /// [`Pipes::state`], [`Pipes::counter`] and [`Pipes::listener`] of all these, for a program that then waits for a
+    /// change of them, of a pipe as this end sees it. A host where each question takes time asks once.
+    fn look(&mut self, ends: &[(Pipe, End)], counters: &[Counter], listeners: &[Listener]) -> Seen {
+        Seen {
+            pipes: ends.iter().map(|(pipe, _)| self.state(*pipe)).collect(),
+            counters: counters.iter().map(|c| self.counter(*c)).collect(),
+            listeners: listeners.iter().map(|l| self.listener(*l)).collect(),
+        }
     }
     /// `None` when there is nothing yet, 0 bytes when there will never be more. Stops where a write
     /// with open files ends, so that the program gets the files of one write at a time.
@@ -685,6 +745,20 @@ pub enum Source {
     Time(u64),
 }
 
+impl Source {
+    /// Whether it stays ready for ever once it is: something was counted since.
+    pub(crate) fn stays_ready(&self) -> bool {
+        matches!(
+            self,
+            Source::PipeChanged(..)
+                | Source::CounterChanged(..)
+                | Source::ListenerChanged(..)
+                | Source::PairChanged(..)
+                | Source::WatcherChanged(..)
+        )
+    }
+}
+
 /// Floating point and vector registers.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExtendedState {
@@ -746,7 +820,7 @@ pub trait Host {
         Err(HostError::NotSupported)
     }
     /// Map at exactly `addr`, where nothing is mapped, the pages of `file` from `offset`, whole pages inside one 64 KiB part of
-    /// it, to read or as code. For the program they are as from [`Host::map_filled`], but others can have the same ones as
+    /// it. For the program they are as from [`Host::map_filled`], but others can have the same ones as
     /// long as nobody writes there. Returns how many bytes of the file there are from `offset`, at most `len`: no page is mapped
     /// after the one with the last of them. With `NotSupported` the library reads the file instead.
     fn map_same(
@@ -805,8 +879,13 @@ pub trait Host {
     fn memory(&mut self) -> [u64; 2];
     /// Whether something can be done with `source` now, without waiting.
     fn is_ready(&mut self, source: Source) -> bool;
-    /// [`Host::is_ready`] comes next for these, so the host can ask others about all of them at once.
-    fn will_ask(&mut self, _sources: &[Source]) {}
+    /// [`Host::is_ready`] for each of these. A host where each question takes time asks once.
+    fn are_ready(&mut self, sources: &[Source]) -> Vec<bool> {
+        sources
+            .iter()
+            .map(|source| self.is_ready(*source))
+            .collect()
+    }
     /// Start a thread in the program's memory, with these registers and these bases, and return its
     /// number, which is also its key (see [`Process::thread`](crate::Process::thread)): one that no
     /// program and no thread has. It must not run before the current call has returned.
@@ -1074,7 +1153,7 @@ pub mod testing {
             offset: u64,
         ) -> Result<u64, HostError> {
             assert!(offset % 0x1_0000 + len <= 0x1_0000 && offset.is_multiple_of(PAGE));
-            assert!(prot.readable() && !prot.writable());
+            assert!(prot.readable());
             let count = self.same.ok_or(HostError::NotSupported)?;
             let mut data = vec![0; len as usize];
             let there = self.tree.read_file(file, offset, &mut data)?;

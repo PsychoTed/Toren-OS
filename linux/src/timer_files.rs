@@ -183,12 +183,20 @@ impl Process {
     }
 }
 
-/// Whether a wait for `source` is over.
-pub(crate) fn is_ready(host: &mut impl Host, source: Source) -> bool {
-    match source {
-        Source::Time(time) => host.now(Clock::Monotonic) >= time,
-        source => host.is_ready(source),
+/// For each of `sources`, whether a wait for it is over.
+pub(crate) fn are_ready(host: &mut impl Host, sources: &[Source]) -> Vec<bool> {
+    let is_time = |source: &Source| matches!(source, Source::Time(_));
+    if !sources.iter().any(is_time) {
+        return host.are_ready(sources);
     }
+    let now = host.now(Clock::Monotonic);
+    let others: Vec<Source> = sources.iter().filter(|s| !is_time(s)).copied().collect();
+    let mut others = host.are_ready(&others).into_iter();
+    let ready = sources.iter().map(|source| match source {
+        Source::Time(time) => now >= *time,
+        _ => others.next().unwrap_or(false),
+    });
+    ready.collect()
 }
 
 #[cfg(test)]

@@ -288,6 +288,10 @@ pub const TREE_IN_USE: u32 = 64;
 /// them, and its folder has a folder [`PICKED`] that is not on the disk. Once for each tree (`ERR_EXISTS`). Reply: empty.
 pub const TREE_PICKS: u32 = 65;
 pub const PICKED: &[u8] = b"picked";
+/// `u64 folder`, names with `/` between them. As `TREE_LOOKUP` for each name in the folder before it, up to the first that
+/// is not a folder. Reply: the `META` of `folder` and of each that is there, fewer if they do not fit or something else goes
+/// wrong with the next, and one byte 0 at the end if nothing has the next name.
+pub const TREE_WALK: u32 = 66;
 /// The program is as well served with a copy of the file, so the last places are kept for others.
 pub const MAP_OR_COPY: u8 = 2;
 

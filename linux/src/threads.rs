@@ -10,7 +10,7 @@ use crate::calls::{Reply, int};
 use crate::memory::check_user;
 use crate::signal_calls::Alarm;
 use crate::signals::{Info, Own, cancelled};
-use crate::timer_files::is_ready;
+use crate::timer_files::are_ready;
 use crate::{
     Bases, Clock, Errno, Host, OpenFile, Outcome, Passed, Process, Processes, Registers, Source,
 };
@@ -265,7 +265,7 @@ impl Process {
             || call.again
             || self.signals.waiting(own) & call.signals != 0
             || thread.is_woken()
-            || call.sources.iter().any(|source| is_ready(host, *source))
+            || are_ready(host, &call.sources).contains(&true)
             || call
                 .deadline
                 .is_some_and(|deadline| host.now(Clock::Monotonic) >= deadline)

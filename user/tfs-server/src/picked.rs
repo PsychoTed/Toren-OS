@@ -13,7 +13,7 @@ use crate::protocol::{
     ERR_MALFORMED, ERR_NOT_FOUND, ERR_REVOKED, KIND_DIR, KIND_FILE, PICKED, RIGHT_WRITE,
     TREE_ADD_NAME, TREE_CLOSE_DOOR, TREE_DOOR, TREE_DOOR_FILE, TREE_HOLD, TREE_LIST, TREE_LOOKUP,
     TREE_MAP, TREE_MODIFIED, TREE_PAGES, TREE_PICKS, TREE_READ, TREE_READ_SHARED, TREE_RELEASE,
-    TREE_RENAME, TREE_SIZE, TREE_SPACE, TREE_STAT, TREE_SYNC, TREE_WRITE,
+    TREE_RENAME, TREE_SIZE, TREE_SPACE, TREE_STAT, TREE_SYNC, TREE_WALK, TREE_WRITE,
 };
 use alloc::collections::BTreeMap;
 use alloc::string::ToString;
@@ -140,7 +140,7 @@ impl<D: BlockDevice> Service<D> {
         };
         if Picks::is_folder(node) {
             return match op {
-                TREE_STAT | TREE_LOOKUP | TREE_LIST | TREE_HOLD => Ok(()),
+                TREE_STAT | TREE_LOOKUP | TREE_WALK | TREE_LIST | TREE_HOLD => Ok(()),
                 _ => Err(ERR_DENIED),
             };
         }
@@ -190,12 +190,27 @@ impl<D: BlockDevice> Service<D> {
         let node = fields.u64().ok()?;
         let tree = self.trees.list.get(&id)?;
         tree.picks.as_ref()?;
-        let is_root = node == tree.root && op == TREE_LOOKUP && fields.0 == PICKED;
-        match is_root {
-            true => Some(put_folder(FOLDER, out)),
-            false if Picks::is_folder(node) => Some(self.in_picks(id, op, node, fields, out)),
-            false => None,
+        match op {
+            TREE_LOOKUP => self.find_pick(id, node, fields.0, out),
+            _ if Picks::is_folder(node) => Some(self.in_picks(id, op, node, fields, out)),
+            _ => None,
         }
+    }
+
+    /// `TREE_LOOKUP` in a folder that is not on the disk, or for the first of them. `None`: it is about something else.
+    pub(super) fn find_pick(
+        &mut self,
+        id: usize,
+        folder: u64,
+        name: &[u8],
+        out: &mut [u8],
+    ) -> Option<Result<usize, Code>> {
+        let tree = self.trees.list.get(&id)?;
+        tree.picks.as_ref()?;
+        if folder == tree.root && name == PICKED {
+            return Some(put_folder(FOLDER, out));
+        }
+        Picks::is_folder(folder).then(|| self.in_picks(id, TREE_LOOKUP, folder, Fields(name), out))
     }
 
     fn in_picks(

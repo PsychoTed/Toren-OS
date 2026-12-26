@@ -26,7 +26,7 @@ use crate::protocol::{
     META_SIZE, NO_PERMISSIONS, TREE_ADD_NAME, TREE_CLOSE_DOOR, TREE_CREATE, TREE_CREATE_LINK,
     TREE_DOOR_FILE, TREE_HOLD, TREE_IN_USE, TREE_LIST, TREE_LOOKUP, TREE_MODIFIED,
     TREE_PERMISSIONS, TREE_PICKS, TREE_READ, TREE_READ_LINK, TREE_RELEASE, TREE_REMOVE,
-    TREE_RENAME, TREE_SIZE, TREE_SPACE, TREE_STAT, TREE_SYNC, TREE_WRITE,
+    TREE_RENAME, TREE_SIZE, TREE_SPACE, TREE_STAT, TREE_SYNC, TREE_WALK, TREE_WRITE,
 };
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
@@ -214,6 +214,9 @@ fn put_meta(out: &mut [u8], node: u64, inode: &Inode, is_socket: bool) -> Result
     )
 }
 
+/// Where `META` has the kind.
+const META_KIND: usize = 30;
+
 /// `META`.
 pub(super) fn put_numbers(
     out: &mut [u8],
@@ -230,7 +233,7 @@ pub(super) fn put_numbers(
     b[16..24].copy_from_slice(&modified.to_le_bytes());
     b[24..28].copy_from_slice(&links.to_le_bytes());
     b[28..30].copy_from_slice(&permissions.to_le_bytes());
-    b[30] = kind;
+    b[META_KIND] = kind;
     put(out, 0, &b)
 }
 
@@ -667,6 +670,7 @@ impl<D: BlockDevice> Service<D> {
                 let obj = entry.ok_or(ERR_NOT_FOUND)?.obj;
                 self.found(id, obj, out)
             }
+            TREE_WALK => self.found_on_the_way(id, node, fields.0, out),
             TREE_STAT => {
                 fields.end()?;
                 self.found(id, node, out)
@@ -751,6 +755,50 @@ impl<D: BlockDevice> Service<D> {
             inode.permissions = Some(permissions);
         }
         put_meta(out, obj, &inode, self.trees.sockets.contains(&obj))
+    }
+
+    /// [`TREE_WALK`].
+    fn found_on_the_way(
+        &mut self,
+        id: usize,
+        from: u64,
+        names: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, Code> {
+        let mut folder = from;
+        let mut at = match self.picks_request(id, TREE_STAT, &from.to_le_bytes(), out) {
+            Some(found) => found?,
+            None => self.found(id, from, out)?,
+        };
+        for (i, name) in names.split(|byte| *byte == b'/').enumerate() {
+            // One byte less than there is, for the end.
+            let room = out.len().saturating_sub(1);
+            let rest = out.get_mut(at..room).unwrap_or_default();
+            let found = match self.find_pick(id, folder, name, rest) {
+                Some(found) => found,
+                None => {
+                    let (fs, vol) = self.fs()?;
+                    match fs.lookup(vol, folder, name) {
+                        Ok(Some(entry)) => self.found(id, entry.obj, rest),
+                        Ok(None) => Err(ERR_NOT_FOUND),
+                        Err(e) => Err(code(e)),
+                    }
+                }
+            };
+            let len = match found {
+                Ok(len) => len,
+                Err(ERR_NOT_FOUND) => return put(out, at, &[0]),
+                Err(e) if i == 0 => return Err(e),
+                Err(_) => break,
+            };
+            at += len;
+            let mut fields = Fields(rest);
+            folder = fields.u64()?;
+            if rest.get(META_KIND) != Some(&KIND_DIR) {
+                break;
+            }
+        }
+        Ok(at)
     }
 
     fn tree_change(
