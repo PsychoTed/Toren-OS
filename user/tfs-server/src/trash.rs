@@ -11,8 +11,8 @@ use super::{Code, Service, code};
 use crate::access::{HOME_ROOT, TRASH_ROOT};
 use crate::protocol::{
     ERR_DENIED, ERR_EXISTS, ERR_INTERNAL, ERR_INVALID_NAME, ERR_MALFORMED, ERR_NO_SPACE,
-    ERR_NOT_FOUND, KIND_FILE, TRASH_BELOW, TRASH_ENTRY_HEADER, TRASH_LIST, TRASH_PURGE,
-    TRASH_RESTORE,
+    ERR_NOT_A_DIRECTORY, ERR_NOT_FOUND, KIND_FILE, TRASH_BELOW, TRASH_ENTRY_HEADER, TRASH_LIST,
+    TRASH_PURGE, TRASH_RESTORE,
 };
 use alloc::vec::Vec;
 use tfs::dev::BlockDevice;
@@ -90,14 +90,39 @@ impl<D: BlockDevice> Service<D> {
         match op {
             TRASH_RESTORE => self.trash_restore(home, (trash, &name, folder), rest),
             TRASH_PURGE if rest.is_empty() => {
-                let done = match self.trash_purge((trash, &name, folder), PURGE_STEP) {
-                    // On a full disk a smaller step may fit where a large one does not.
-                    Err(ERR_NO_SPACE) => self.trash_purge((trash, &name, folder), 1)?,
-                    done => done?,
-                };
+                let done = self.purge((trash, &name, folder))?;
                 put(out, 0, &[u8::from(done)])
             }
             _ => Err(ERR_MALFORMED),
+        }
+    }
+
+    /// `CLEAR`: remove the folder at `path` with what is in it, a part at a time.
+    pub(super) fn clear(&mut self, path: &[u8], out: &mut [u8]) -> Result<usize, Code> {
+        let (parent, name) = super::split(path)?;
+        let (fs, vol) = self.fs()?;
+        let folder = match fs.resolve(vol, parent) {
+            Ok(parent) => {
+                let entry = fs.lookup(vol, parent, name).map_err(code)?;
+                entry.map(|entry| (parent, entry))
+            }
+            Err(FsError::NotFound { .. } | FsError::NoSuchName) => None,
+            Err(e) => return Err(code(e)),
+        };
+        let done = match folder {
+            None => true,
+            Some((parent, e)) if e.kind == ObjKind::Dir => self.purge((parent, name, e.obj))?,
+            Some(_) => return Err(ERR_NOT_A_DIRECTORY),
+        };
+        put(out, 0, &[u8::from(done)])
+    }
+
+    /// One part of removing a folder. True when it is gone.
+    fn purge(&mut self, folder: (u64, &[u8], u64)) -> Result<bool, Code> {
+        match self.trash_purge(folder, PURGE_STEP) {
+            // On a full disk a smaller step may fit where a large one does not.
+            Err(ERR_NO_SPACE) => self.trash_purge(folder, 1),
+            done => done,
         }
     }
 
@@ -384,6 +409,38 @@ mod tests {
         assert!(list(&mut s, b).is_empty());
         let inside = shows(&mut s, b, b"Documents/work");
         assert!(inside.ends_with(b"b.txt"));
+    }
+
+    #[test]
+    fn what_a_program_left_is_cleared_in_steps() {
+        use crate::{
+            access::Access,
+            protocol::{CLEAR, READ},
+        };
+        const FOLDER: &str = "/user/apps/linux/.files/0";
+        let (mut s, _) = home();
+        let clear = |s: &mut Service, path: &str| {
+            let mut out = [0; 16];
+            let (op, len) = s.handle(Access::Apps, CLEAR, path.as_bytes(), &mut out, NOW);
+            (op == CLEAR).then(|| out[..len].to_vec())
+        };
+        // Neither it nor what it is in.
+        assert_eq!(clear(&mut s, FOLDER), Some(vec![1]));
+        for (end, _) in FOLDER.match_indices('/').skip(2) {
+            call(&mut s, 0, MKDIR, &FOLDER.as_bytes()[..end]).unwrap();
+        }
+        call(&mut s, 0, MKDIR, FOLDER.as_bytes()).unwrap();
+        for i in 0..100 {
+            write(&mut s, &format!("{FOLDER}/{i}"), b"x");
+        }
+        write(&mut s, "/user/apps/linux/.files/kept", b"x");
+        assert_eq!(clear(&mut s, FOLDER), Some(vec![0]));
+        assert_eq!(clear(&mut s, FOLDER), Some(vec![1]));
+        assert_eq!(clear(&mut s, FOLDER), Some(vec![1]));
+        // A file, and what is no such folder.
+        assert_eq!(clear(&mut s, "/user/apps/linux/.files/kept"), None);
+        assert_eq!(clear(&mut s, "/user/Documents"), None);
+        assert!(call(&mut s, 0, READ, &[&[0; 8], &b"/user/a.txt"[..]].concat()).is_ok());
     }
 
     #[test]

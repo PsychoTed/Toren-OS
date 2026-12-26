@@ -20,7 +20,7 @@
 //! exactly one parent, so a path that resolves at all names the same object as its normalized
 //! form; one that does not resolve fails in TFS anyway.
 
-use crate::protocol::{DISKS, ERR_DENIED, LIST, MKDIR, READ, REMOVE, TREE, TREE_TO_READ};
+use crate::protocol::{CLEAR, DISKS, ERR_DENIED, LIST, MKDIR, READ, REMOVE, TREE, TREE_TO_READ};
 #[cfg(test)]
 use crate::protocol::{RENAME, WRITE};
 
@@ -59,6 +59,10 @@ pub const APPS_ROOT: &[u8] = b"/user/apps";
 
 /// The part of [`APPS_ROOT`] for installed Linux programs, with a folder for each.
 pub const LINUX_APPS_ROOT: &[u8] = b"/user/apps/linux";
+
+/// The name in [`LINUX_APPS_ROOT`] of what Linux programs that are not installed write (ADR-0045 section 8), with a folder for
+/// each that runs. No app has an id that starts with a dot.
+pub const LOOSE: &[u8] = b".files";
 
 /// Installed programs (ADR-0065). Whoever installs has the whole folder as a tree, and only one at a time does.
 pub const INSTALLED_ROOT: &[u8] = b"/apps";
@@ -218,7 +222,7 @@ pub fn hidden(access: Access, path: &[u8]) -> Option<&'static [u8]> {
 
 /// May a request `op` on `path` come through `tfs-apps`? It reads the installed programs, of which it
 /// can hand on a folder that nobody changes, and hands on the folder of one app in
-/// [`LINUX_APPS_ROOT`], which it can make.
+/// [`LINUX_APPS_ROOT`], which it can make. It can clear one of those in [`LOOSE`].
 fn check_apps(op: u32, path: &[u8]) -> Option<bool> {
     let (path, len) = parts(path)?;
     let path = &path[..len];
@@ -231,6 +235,7 @@ fn check_apps(op: u32, path: &[u8]) -> Option<bool> {
     let one_app = path.starts_with(own) && len > own_len;
     let above = own.starts_with(path) && len > 0;
     Some(match op {
+        CLEAR => one_app && matches!(path[own_len..], [LOOSE, _]),
         MKDIR => one_app || above,
         TREE => one_app,
         _ => false,
@@ -274,7 +279,7 @@ pub fn check(access: Access, op: u32, paths: &[&[u8]]) -> Result<(), u32> {
             _ => Err(ERR_DENIED),
         };
     }
-    let mut allowed = true;
+    let mut allowed = op != CLEAR;
     for path in paths {
         let place = place(path).ok_or(ERR_DENIED)?;
         allowed &= match (access, place) {
@@ -512,6 +517,24 @@ mod tests {
             }
             assert_eq!(tree(TREE, path), path == DATA, "{path:?}");
             assert!(!tree(TREE_TO_READ, path), "{path:?}");
+        }
+        // Cleared are only the folders of programs that are not installed, and by nobody else.
+        let loose = &b"/user/apps/linux/.files/0"[..];
+        assert!(ok(Access::Apps, CLEAR, &[loose]) && tree(TREE, loose));
+        for path in [
+            &b"/user/apps/linux/.files"[..],
+            b"/user/apps/linux/.files/0/home",
+            b"/user/apps/linux/.files/..",
+            b"/user/apps/linux/org.kde.kmines/data",
+            b"/apps/linux/org.kde.kmines",
+            b"/user/letter.txt",
+        ] {
+            assert!(!ok(Access::Apps, CLEAR, &[path]), "{path:?}");
+        }
+        for access in [Access::General, Access::Powerbox, Access::Settings] {
+            for path in [loose, b"/user/letter.txt", b"/user/settings/a.conf"] {
+                assert!(!ok(access, CLEAR, &[path]), "{access:?} {path:?}");
+            }
         }
         for path in [
             &b"/"[..],
