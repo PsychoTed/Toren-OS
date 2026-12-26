@@ -104,6 +104,8 @@ fn main() -> ExitCode {
         }
         _ => {}
     }
+    // The disk of a test on Linux only has the folders of its own files.
+    fs::create_dir_all(std::env::temp_dir()).unwrap();
     let file = std::env::temp_dir().join("helper-reads-this");
     fs::write(&file, "of the program").unwrap();
     for forks in [false, true] {
