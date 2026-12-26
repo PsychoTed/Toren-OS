@@ -476,7 +476,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                 _ => None,
             });
         let states = self.states(process, changed.chain(read).collect());
-        let ahead = self.ahead(&states);
+        let ahead = self.ahead(process, &states);
         let news = AnswerEnd {
             changed: news,
             states,
@@ -519,13 +519,16 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
     }
 
     /// For [`AnswerEnd::ahead`]: a process that waits for a pipe reads it next. With so little in a pipe no writer waits
-    /// for room, so nobody can tell that the process says only later what it took.
-    fn ahead(&mut self, states: &[(Pipe, PipeState)]) -> Vec<(Pipe, Vec<u8>)> {
+    /// for room, so nobody can tell that the process says only later what it took. Only itself could, if it writes there
+    /// too: `epoll` tells of every change.
+    fn ahead(&mut self, process: u32, states: &[(Pipe, PipeState)]) -> Vec<(Pipe, Vec<u8>)> {
+        let own = self.processes.get(&process);
         let mut room = MAX_AHEAD;
         let mut ahead = Vec::new();
         for (pipe, state) in states {
             // No other process reads those.
-            if state.bytes > room {
+            let writes = own.is_none_or(|own| own.has(Hold::End(*pipe, End::Write)).is_ok());
+            if state.bytes > room || writes {
                 continue;
             }
             if let Some(data) = self.pipes.plain_bytes(*pipe) {

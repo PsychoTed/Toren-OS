@@ -426,7 +426,7 @@ proptest! {
     /// Several processes read and write one pipe, wait, and give its ends to each other. What is read is what a pipe
     /// in one place would give, whether it came ahead or not.
     #[test]
-    fn a_pipe_is_one_pipe(steps in proptest::collection::vec((0..3usize, 0..9u8, 1..6usize), 0..80)) {
+    fn a_pipe_is_one_pipe(steps in proptest::collection::vec((0..3usize, 0..11u8, 1..6usize), 0..80)) {
         let near = group();
         let mut first = Member::new(near.clone(), PID);
         let pipe = Pipes::create(&mut first, Flow::Bytes).unwrap();
@@ -438,7 +438,9 @@ proptest! {
             let (pid, process) = members[0].fork(holds, Namespaces::default()).unwrap();
             members.push(Member::new(Near(near.0.clone(), process), pid));
         }
-        let mut reads = [true; 3];
+        let (mut reads, mut writes) = ([true; 3], [true; 3]);
+        // The changes that each writer knows of, and whether it has read since.
+        let mut then: [Option<(Source, bool)>; 3] = [None; 3];
         let mut there: VecDeque<u8> = VecDeque::new();
         let mut next = 0u8;
         for (who, what, len) in steps {
@@ -449,7 +451,7 @@ proptest! {
             }
             let member = &mut members[who];
             match what {
-                0..2 => {
+                0..2 if writes[who] => {
                     let data: Vec<u8> = (0..len).map(|i| next.wrapping_add(i as u8)).collect();
                     next = next.wrapping_add(len as u8);
                     prop_assert_eq!(member.write(pipe, &data, &mut Vec::new()), Ok(Some(len)));
@@ -463,6 +465,26 @@ proptest! {
                     prop_assert_eq!(n == 0, there.is_empty());
                     let expected: Vec<u8> = there.drain(..n).collect();
                     prop_assert_eq!(&buf[..n], &expected[..]);
+                    if let Some((_, changed)) = then[who].as_mut() {
+                        *changed |= n != 0;
+                    }
+                }
+                9 if writes[who] => {
+                    if let Some((quiet, changed)) = then[who].take() {
+                        member.look(&[quiet]);
+                        let ready = member.are_ready(&[quiet]);
+                        // What another process took, it says before it sleeps or with its next question.
+                        prop_assert!(!changed || ready == [true]);
+                    }
+                    let state = Pipes::look(member, &[(pipe, End::Write)], &[], &[]).pipes[0];
+                    let quiet = Source::PipeChanged(pipe, End::Write, state.writer_changes);
+                    member.look(&[quiet]);
+                    then[who] = Some((quiet, false));
+                }
+                10 if writes[who] && writes.iter().filter(|writes| **writes).count() > 1 => {
+                    Pipes::release(member, pipe, End::Write);
+                    member.flush_visible();
+                    (writes[who], then[who]) = (false, None);
                 }
                 5..7 if reads[who] => {
                     let state = Pipes::look(member, &[(pipe, End::Read)], &[], &[]).pipes[0];

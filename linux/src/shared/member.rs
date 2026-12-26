@@ -239,7 +239,7 @@ impl<C: Channel> Member<C> {
         }
     }
 
-    /// Others can read what this process reads from now on.
+    /// Others can read what this process reads from now on, or it can write there itself.
     fn share_pipes(&mut self) {
         self.ahead.clear();
         self.states.retain(|_, state| state.next.is_none());
@@ -894,13 +894,17 @@ impl<C: Channel> Pipes for Member<C> {
             self.is_not_ready(Source::PipeReadable(pipe));
             return Ok(None);
         }
-        Ok(received.map(|(data, passed, (from, rest), end)| Received {
+        let received = received.map(|(data, passed, (from, rest), end)| Received {
             bytes: copy(data, buf),
             passed,
             from,
             rest,
             end,
-        }))
+        });
+        if received.as_ref().is_some_and(|r| !r.passed.is_empty()) {
+            self.share_pipes();
+        }
+        Ok(received)
     }
 
     fn write(
@@ -938,6 +942,9 @@ impl<C: Channel> Pipes for Member<C> {
     }
 
     fn hold(&mut self, pipe: Pipe, end: End) {
+        if end == End::Write {
+            self.share_pipes();
+        }
         self.tell(&Call::Hold(Hold::End(pipe, end)));
     }
 
