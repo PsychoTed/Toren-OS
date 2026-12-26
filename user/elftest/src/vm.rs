@@ -10,6 +10,7 @@ use super::*;
 const SYS_VM_CREATE: u64 = 51;
 const SYS_VM_RUN: u64 = 52;
 const SYS_VM_INTERRUPT: u64 = 53;
+const SYS_VM_LEND: u64 = 60;
 const CAP_REVOKED: u64 = 3;
 const RIGHT_EXECUTE: u64 = 1 << 2;
 
@@ -262,9 +263,17 @@ pub fn probe(creator: u64, mode: &[u8]) -> ! {
     let only_run = syscall(SYS_CAP_DERIVE, vm, RIGHT_EXECUTE, 0).1;
     check(interrupt(only_run, 32) == CAP_DENIED, 122, b"right to interrupt");
 
+    // No card here, so it can only refuse, and before the guest runs it says what was wrong.
+    let mut bars = [0u64; 12];
+    let mut lend = |handle, device, base| syscall5(SYS_VM_LEND, handle, device, base, bars.as_mut_ptr() as u64, 0).0;
+    check(lend(vm, second, DEVICE) == CAP_DENIED && lend(vm, 0, DEVICE) == INVALID_HANDLE, 172, b"lent what is no card");
+    check(lend(vm, 0, DEVICE + 1) == INVALID_ARGUMENT && lend(second, 0, DEVICE) == CAP_DENIED, 173, b"lent wrongly");
+    check(syscall5(SYS_VM_LEND, vm, 0, DEVICE, USER_END, 0).0 == INVALID_ARGUMENT, 174, b"address for the registers");
+
     let exit_at = &mut answer;
     expect(vm, exit_at, PORT_WRITE, 4, 0x10, 0x1122_3344, 123);
     expect(vm, exit_at, PORT_READ, 1, 0x11, 0, 124);
+    check(lend(vm, 0, DEVICE) == CAP_DENIED, 175, b"lent to a guest that has run");
     exit_at.value = 0xffff_ff5a;
     expect(vm, exit_at, MEMORY_READ, 4, DEVICE, 0, 125);
     // SAFETY: mapped above, and the guest does not run now.

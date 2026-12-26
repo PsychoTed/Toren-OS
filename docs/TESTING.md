@@ -1091,6 +1091,14 @@ line in the log and the shell's `time` must show 2031, after one question. Then 
 show its two answers but not what comes from another port. A Linux program looks up a name, which leads to an address outside,
 and talks UDP with it.
 
+The cases `driver-vm-pci-iommu-intel` and `-amd` run it with a network card on PCI that Toren lends to Linux (ADR-0067). `driver-vm-lend-iommu-intel` kills
+`vm-host` four times while Linux uses the card: all memory must come back, and the next guest gets the card. `driver-vm-refused-*` checks
+that no guest gets it without an IOMMU, with one that does not check interrupts, or beside a USB controller that it can reach, and
+that `hwinfo` would give the right reason. In `driver-vm-restart-pci-iommu-intel` each new Linux
+gets the card of the one before. `make test-driver-vm-attack` has a guest that tells the card to write and read outside its memory and
+writes all over its configuration (`tools/driver-vm/try-lend`); the same orders must work inside its memory. It needs a guest that is built first, so
+only the workflow `driver-vm` runs it on GitHub. QEMU does not show real resets or how long anything takes.
+
 The case `driver-vm-usb` runs the same script: there the adapter must reach Toren through Linux in the driver VM, on AMD
 virtualization that QEMU emulates. In `driver-vm-restart` the kernel kills `vm-host` four times (`tests/driver_vm_restart.py`): three times Toren
 must say that there is no network, start Linux again and be online through it, and the fourth time say that it gives up. `driver-vm` waits for Linux to start, and `install-virtio` ends by starting it from the installed

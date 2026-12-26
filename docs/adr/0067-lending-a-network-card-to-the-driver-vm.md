@@ -5,7 +5,7 @@
 - **Supplements:** [ADR-0022](0022-driver-strategy.md) section 6, [ADR-0044](0044-virtual-machine-capability.md), [ADR-0062](0062-devices-reach-only-their-drivers-memory.md)
 - **Date:** 2026-12-25
 
-The guest that main publishes has the drivers (step 3). The rest is a prototype that works in QEMU and comes in the steps below.
+Steps 1 to 3 are built and tried in QEMU, for wired cards that can reset themselves. Not on real machines.
 
 ## Context
 
@@ -131,7 +131,7 @@ a time. A guest for each device would isolate them from each other and cost 64 M
 
 ### 8. When it is not possible
 
-`hwinfo` and `security` say why in words: no IOMMU, no interrupt remapping, no reset, or which device shares the group. There is no setting
+`hwinfo` says why in words: no IOMMU, no interrupt remapping, no reset, or which device shares the group. (`security` shows the state of the IOMMU.) There is no setting
 to lend a card anyway. The ways online that remain are USB and the native drivers that are planned ([NETWORK.md](../NETWORK.md)).
 
 ## Steps
@@ -140,7 +140,8 @@ Each is a PR of its own.
 
 1. **Intel's misplaced register** (section 5). Useful also without this ADR, since it separates Toren's own drivers.
 2. **Kernel: `vm_lend`** with cards that can reset themselves. Off until something uses it.
-3. **`vm-host` and the guest:** the imitated bus, PCI in the guest's kernel, and a case where Toren gets online in QEMU through a lent card.
+3. **`vm-host` and the guest:** the imitated bus, PCI in the guest's kernel, and a case where Toren gets online in QEMU through a lent card. Built together with
+   step 2, because only the two together can be tested. Wi-Fi cards are left out until step 5, when the guest has firmware for one.
 4. **Reset of the link,** for Realtek.
 5. **A real machine,** the GL753VD's Wi-Fi first, with firmware for it in the guest (1.0 MB, `iwlwifi-7265D-29.ucode`, if the card is the later of the two
    variants that share the number). Then more cards.

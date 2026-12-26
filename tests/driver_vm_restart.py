@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """The driver VM is started again when it ends, and brings the network back (docs/DRIVER_VM.md).
 
-    driver_vm_restart.py <QEMU monitor socket> <serial log>
+    driver_vm_restart.py <QEMU monitor socket> <serial log> <case>
 
 The kernel case `driver_vm_restart` kills `vm-host` for each Enter, which nothing in Toren expects. Every time Toren must say
 that there is no network, and be online through the next Linux without help. The fourth time it gives up, and says so.
-Exit status 0 if all is well; QEMU is stopped at the end in either case.
+With `pci` in the name of the case the network is a card on PCI, which Toren lends to each Linux in turn (ADR-0067). Exit status 0 if all is well; QEMU is stopped at the end in either case.
 """
 import re
 import socket
@@ -18,6 +18,7 @@ RESTARTS = 3
 
 def main():
     monitor, log = sys.argv[1], Path(sys.argv[2])
+    device = rb"Driver VM: gets the network card 0000:01:00\.0" if "pci" in sys.argv[3] else rb"handed to the driver VM"
     began = time.monotonic()
 
     def text():
@@ -35,7 +36,7 @@ def main():
         raise TimeoutError(f"no {what} after {seconds} s; the output so far:\n{text()[start:].decode(errors='replace')}")
 
     def online(start):
-        wait_for(rb"handed to the driver VM", start, 60)
+        wait_for(device, start, 60)
         wait_for(rb"net-service: online as 10\.0\.2\.15/24", start, 120)
 
     with_monitor = socket.socket(socket.AF_UNIX)

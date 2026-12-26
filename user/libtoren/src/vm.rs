@@ -83,6 +83,24 @@ impl Vm {
         Ok((Self(OwnedHandle::from_result(vm)?), words[0]))
     }
 
+    /// Give the guest the network card `device`, before it has run (ABI 0.85). Its BARs in memory come one after another
+    /// from `base` on. Answers the guest address and the size of each, or zeros.
+    pub fn lend(&self, device: Handle, base: u64) -> Result<[[u64; 2]; 6], Error> {
+        let mut bars = [[0; 2]; 6];
+        crate::pci_call(
+            60,
+            [
+                self.0.handle().raw().into(),
+                device.raw().into(),
+                base,
+                bars.as_mut_ptr() as u64,
+                0,
+                0,
+            ],
+        )?;
+        Ok(bars)
+    }
+
     /// The calling thread is the guest's CPU until something needs the program. `answer` is for the read
     /// that the last call returned, and ignored after anything else.
     pub fn run(&self, answer: u64) -> Result<Exit, Error> {
@@ -150,5 +168,13 @@ impl Caller {
     /// Make [`Vm::run`] return, now or at the next call. From any thread.
     pub fn call_back(self) -> Result<(), Error> {
         invoke(53, [self.0.raw().into(), 0, 0, 0, 0, 0]).map(|_| ())
+    }
+
+    /// [`Vm::interrupt`].
+    pub fn interrupt(self, vector: u8) -> Result<(), Error> {
+        if vector == 0 {
+            return Err(Error::InvalidArgument);
+        }
+        invoke(53, [self.0.raw().into(), vector.into(), 0, 0, 0, 0]).map(|_| ())
     }
 }

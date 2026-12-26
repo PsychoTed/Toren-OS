@@ -11,6 +11,8 @@ use x86_vcpu::X86NestedPagingFormat;
 const NPT_PRESENT: u64 = 1 << 0;
 const NPT_WRITE: u64 = 1 << 1;
 const NPT_USER: u64 = 1 << 2;
+/// Write-through and cache-disable: entry 3 of the host's PAT, which is uncached.
+const NPT_UNCACHED: u64 = 1 << 3 | 1 << 4;
 
 /// The guest's page is writable: its stack is there, and AMD CPUs treat every read of the guest's page
 /// tables as a write.

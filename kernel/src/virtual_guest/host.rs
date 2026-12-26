@@ -130,6 +130,13 @@ fn watch(mut process: Arc<crate::process::Process>) {
         // Its memory comes back before the next guest needs as much.
         drop(process);
         crate::println!("Driver VM: ended ({status:?}); starting it again");
+        // A card that it had is reset first, and then the next guest can have it. That takes at most some seconds.
+        for _ in 0..200 {
+            if !crate::arch::pci::retirement_pending() {
+                break;
+            }
+            crate::sched::sleep_ms(50);
+        }
         process = match start("again") {
             Some(Ok(process)) => process,
             other => {
@@ -166,7 +173,106 @@ fn start(args: &str) -> Option<Result<Arc<crate::process::Process>, StartError>>
     grants.extend(grant("wifi", &WIFI, rights::RECEIVE));
     // Where it keeps the networks that the user wants remembered (ADR-0048).
     grants.extend(crate::fs::secrets_grant().ok());
-    Some(crate::programs::start_module_with_boot_modules(program, args, &grants, &files))
+    let card = network_card();
+    grants.extend(card.as_ref().map(|(_, device, table, root)| Grant {
+        name: "pci-device",
+        object: Object::PciDevice(device.clone()),
+        rights: device.driver_rights(),
+        under: Some((*table, *root)),
+        flags: 0,
+    }));
+    let result = crate::programs::start_module_with_boot_modules(program, args, &grants, &files);
+    if let (Err(_), Some((address, device, _, root))) = (&result, card) {
+        crate::arch::pci::cancel_assignment(&device, root);
+        crate::arch::pci::note_driver(address, crate::arch::pci::DriverNote::StartFailed);
+    }
+    Some(result)
+}
+
+type Assigned = ((u16, u8, u8, u8), TryArc<crate::arch::pci::Device>, &'static Table, u32);
+
+/// The first network card that can be lent to the guest (ADR-0067). The log says why another cannot.
+fn network_card() -> Option<Assigned> {
+    super::vm::supported()?;
+    crate::arch::pci::network_cards().into_iter().find_map(|address| {
+        let (device, table, root) = crate::arch::pci::assign(address).ok()?;
+        let (s, b, d, f) = address;
+        crate::println!("Driver VM: gets the network card {s:04x}:{b:02x}:{d:02x}.{f}");
+        Some((address, device, table, root))
+    })
+}
+
+#[cfg(feature = "test-cases")]
+fn wait_until(ms: u64, done: impl Fn() -> bool) -> bool {
+    (0..ms / 50).any(|_| {
+        crate::sched::sleep_ms(50);
+        done()
+    })
+}
+
+/// The case `driver_vm_refused`: no guest gets the network card, and the reason is noted for `hwinfo`. With a USB controller
+/// that the card can reach, whichever of the two is in use keeps the other from being given out.
+#[cfg(feature = "test-cases")]
+pub(crate) fn test_refused() -> bool {
+    use crate::arch::pci;
+    let mut ok = true;
+    let mut held = None;
+    if let Some(usb) = pci::usb_controller() {
+        let Some((_, card, _, root)) = network_card() else { return false };
+        let refused = matches!(pci::claim(usb), Err(pci::ClaimError::Unusable));
+        pci::cancel_assignment(&card, root);
+        drop(card);
+        let back = wait_until(10_000, || !pci::retirement_pending());
+        held = pci::claim(usb).ok();
+        ok = refused && back && held.is_some();
+        crate::test::line(format_args!("driver_vm_refused other_way={refused} back={back} usb={}", held.is_some()));
+    }
+    let none = network_card().is_none();
+    let why = pci::refusal();
+    drop(held);
+    crate::test::line(format_args!("driver_vm_refused none={none} why={why:?}"));
+    ok && none && why.is_some()
+}
+
+/// The case `driver_vm_lend`: `vm-host` is killed while Linux uses the network card, and the next guest gets the card.
+/// All memory comes back.
+#[cfg(feature = "test-cases")]
+pub(crate) fn test_lend() -> bool {
+    use crate::process::ExitStatus;
+    let mut before: Option<(usize, u64)> = None;
+    for round in 0..4 {
+        let Some(Ok(process)) = start("") else { return false };
+        // Linux turns the card's accesses on when its driver has it, and a second later it has sent something.
+        let used = wait_until(60_000, || crate::arch::pci::lent_card_runs());
+        crate::sched::sleep_ms(1_000);
+        process.kill();
+        let status = process.wait(5_000);
+        drop(process);
+        let gone = wait_until(10_000, || !crate::arch::pci::retirement_pending());
+        // The first round starts threads that stay.
+        let threads_gone = match before {
+            Some((threads, _)) => crate::sched::wait_threads(threads, 3_000),
+            None => {
+                crate::sched::sleep_ms(1_000);
+                crate::sched::reap();
+                true
+            }
+        };
+        let threads = crate::sched::list().len();
+        let free = crate::mm::frame::stats().1;
+        let orphans = crate::arch::pci_dma::orphan_pages();
+        let ok = used && gone && threads_gone && status == Some(ExitStatus::Killed) && orphans == 0
+            // The first round warms up the heap and the page tables.
+            && (round < 2 || before == Some((threads, free)));
+        crate::test::line(format_args!(
+            "driver_vm_lend round={round} used={used} status={status:?} gone={gone} threads={threads}/{threads_gone} free={free} orphans={orphans}"
+        ));
+        if !ok {
+            return false;
+        }
+        before = Some((threads, free));
+    }
+    true
 }
 
 /// The case `driver_vm`: Linux boots until its first program says that it runs.
