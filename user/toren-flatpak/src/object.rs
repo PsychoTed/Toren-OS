@@ -25,6 +25,24 @@ impl Checksum {
             .map_err(|_| Error::Malformed("checksum"))
     }
 
+    /// The way [`fmt::Display`] writes it.
+    pub fn from_text(text: &str) -> Option<Self> {
+        let mut bytes = [0; 32];
+        let (pairs, rest) = text.as_bytes().as_chunks::<2>();
+        if pairs.len() != bytes.len() || !rest.is_empty() {
+            return None;
+        }
+        for (byte, [high, low]) in bytes.iter_mut().zip(pairs) {
+            let digit = |letter: &u8| match letter {
+                b'0'..=b'9' | b'a'..=b'f' => char::from(*letter).to_digit(16),
+                _ => None,
+            };
+            let number = digit(high)?.checked_mul(16)?.checked_add(digit(low)?)?;
+            *byte = u8::try_from(number).ok()?;
+        }
+        Some(Checksum(bytes))
+    }
+
     /// `data`, if this is its checksum.
     pub fn check<'a>(&self, data: &'a [u8]) -> Result<&'a [u8]> {
         if Checksum::of(data) == *self {

@@ -84,8 +84,12 @@ So one signature covers everything, and it does not matter which server or cache
    endpoint `packages`, which an app can call only with the grant of that name. It does one thing at a time, and goes on when the window closes.
    The window (`apps/library`): apps with a confirmed publisher and the others in a tab each, with a short warning over the others, and the installed ones in a third. None is left out: one that cannot be installed or that nobody
    maintains says so. Search and categories run in the window, so Flathub does not see what somebody looks for. The page of an app says who publishes it, what it asks for and whether Toren gives it that, and how much is
-   fetched, with what it runs on counted only if it is not there. **Missing:** the apps' icons.
-8. Updates. Then portals to Toren's own dialogs, and a way for apps to load pictures (see below).
+   fetched, with what it runs on counted only if it is not there. All apps' pictures are fetched, for the same
+   reason: the first time in the delta of the catalogue (39 MB in three files instead of 3,400, of which 12 MB are kept), then only those that are new. Whatever the user asks for goes first. The window decodes them.
+8. Updates: **done.** An app has a newer version when the commit in Flathub's list is not the installed one, and so has a runtime. The installed apps say so, and "Update", "Update all" and the command `apps update` install
+   the newer versions like new apps, checked the same way. Nothing is updated unless the user asks. An app that runs keeps the version it started with, also when it is removed: the old folder moves to `/apps/.old` and is
+   deleted when no program has it open, at the latest when the package service starts next time. Tried in QEMU: Calculator went on computing and opened its menus after it was removed.
+9. Portals to Toren's own dialogs, and a way for apps to load pictures (see below).
 
 ### What real apps showed
 
@@ -122,7 +126,8 @@ With step 6 both start from the Apps menu, and run at the same time.
 ## Consequences and accepted drawbacks
 
 - An app needs its runtime, which is large. The library shows the size and refuses when there is no room. Apps with the same runtime share it.
-- Only deltas from nothing are read at first, so an update fetches the whole app again.
+- Only deltas from nothing are read, so an update fetches the whole app again, and a new runtime too (225 to 372 MB).
+- Until the next time the package service cleans up, the files of an old version that ran take room on the disk.
 - Toren trusts Flathub's builds and reviews for what is in an app. What a bad app can reach is limited by point 5, not by a signature. The weak points are listed in APPS.md.
 - The signature is RSA, which a large quantum computer could forge. That is Flathub's choice, and TLS with Toren's hybrid key exchange (ADR-0059) does not replace it.
 - **Before a release,** Flathub has to be asked: their [terms](https://flathub.org/terms-and-conditions) forbid copying the service without written permission, and do not mention clients other than their own.

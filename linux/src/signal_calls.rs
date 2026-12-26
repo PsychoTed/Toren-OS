@@ -17,11 +17,21 @@ const SIGNAL_SET: u64 = 8;
 const PAGE_FAULT: u32 = 14;
 /// In the error code: there was a page, but not for that access.
 const PRESENT: u32 = 1;
+const WRITE: u32 = 1 << 1;
 const FETCH: u32 = 1 << 4;
 /// The length of the `syscall` instruction.
 const SYSCALL: u64 = 2;
 const USER_END: u64 = 1 << 47;
 const NS_PER_SEC: u64 = 1_000_000_000;
+
+/// Whether an access allows what the program did when it got a page fault with this error code.
+fn wanted(error: u32) -> fn(Protection) -> bool {
+    match error {
+        _ if error & FETCH != 0 => Protection::executable,
+        _ if error & WRITE != 0 => Protection::writable,
+        _ => Protection::readable,
+    }
+}
 
 /// What a processor exception in the program looks like (`struct siginfo` and `sigcontext`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -181,9 +191,12 @@ impl Process {
         if fault.trap == PAGE_FAULT && fault.signal == raw::SIGSEGV {
             match self.memory.load_part(host, fault.address) {
                 Ok(()) => return Outcome::Continue,
-                // Another thread touched the same part, and was first.
+                // Another thread touched the same part, and was first. Not if the page does not allow this: the program
+                // would come back for ever. The host can have a page that the processor does not see before it is
+                // touched, so the error code does not tell the two apart.
                 Err(Missing::Nothing)
-                    if fault.error & PRESENT == 0 && self.memory.is_loaded(fault.address) =>
+                    if fault.error & PRESENT == 0
+                        && self.memory.is_loaded(fault.address, wanted(fault.error)) =>
                 {
                     return Outcome::Continue;
                 }
@@ -662,7 +675,6 @@ mod tests {
             (goes_on, access)
         };
         let (data, code) = (Protection::ReadWrite, Protection::ReadExecute);
-        const WRITE: u32 = 6;
 
         assert_eq!(fault(&mut host, HERE, HERE, FETCH), (true, [code, data]));
         // Another thread was faster.
@@ -680,6 +692,54 @@ mod tests {
         assert_eq!(fault(&mut host, last, NEXT, FETCH), (true, [code, code]));
         assert_eq!(fault(&mut host, last, NEXT, WRITE), (false, [code, code]));
         assert_eq!(fault(&mut host, HERE, NEXT, WRITE), (true, [code, data]));
+    }
+
+    /// A page of these that nobody touched yet looks missing to the processor, whatever the program may do there.
+    #[test]
+    fn a_page_that_does_not_allow_it_is_not_taken_for_one_that_was_just_loaded() {
+        let mut host = TestHost::default();
+        let mut p = start(&mut host);
+        assert_eq!(map(&mut p, &mut host), HERE);
+        // From now on something is loaded later.
+        let mut registers = Registers {
+            rax: raw::__NR_mmap.into(),
+            rsi: 64 << 20,
+            rdx: raw::PROT_READ.into(),
+            r10: (raw::MAP_PRIVATE | raw::MAP_ANONYMOUS).into(),
+            ..Registers::default()
+        };
+        assert_eq!(
+            testing::syscall(&mut p, &mut host, &mut registers),
+            Outcome::Continue
+        );
+        let mut fault = |host: &mut TestHost, address, error| {
+            let mut registers = Registers {
+                rip: NEXT,
+                ..Registers::default()
+            };
+            let fault = Fault {
+                signal: raw::SIGSEGV,
+                code: 2,
+                address,
+                trap: PAGE_FAULT,
+                error,
+            };
+            let outcome = p.fault(host, 1, &mut registers, fault);
+            (outcome, host.pages.get(&HERE).unwrap().prot)
+        };
+        let user = 1 << 2;
+        assert_eq!(
+            fault(&mut host, HERE, FETCH | user),
+            (Outcome::Continue, Protection::ReadExecute)
+        );
+        assert_eq!(
+            fault(&mut host, HERE, WRITE | user),
+            (Outcome::Continue, Protection::ReadWrite)
+        );
+        assert_eq!(
+            fault(&mut host, HERE, user),
+            (Outcome::Continue, Protection::ReadWrite)
+        );
     }
 
     #[test]

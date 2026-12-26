@@ -1,4 +1,4 @@
-### A network card on PCI is lent to Linux in the driver VM (ABI 0.85, ADR-0067)
+### A network card on PCI is lent to Linux in the driver VM (ABI `vm-lend`, ADR-0067)
 
 - On a computer whose IOMMU checks both memory and interrupts, Toren gets online through a wired network card with Linux's
   own driver. Linux has the card's registers and only its own memory; the card reaches nothing else. The guest starts at boot then, with 64 MiB.

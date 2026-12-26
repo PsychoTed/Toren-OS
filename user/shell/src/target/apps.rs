@@ -113,8 +113,54 @@ fn about(tfs: Handle, app: &str) -> Result<About, Failed> {
     })
 }
 
+/// The program of the app at `app`, and how long it is. This and [`folders`] are functions of their own because the shell's
+/// stack has only 16 KiB: what one of them needs is not there any more when the next one asks the file service, or when the
+/// program starts.
+#[inline(never)]
+fn program_file(tfs: Handle, app: &str, command: &str) -> Result<(OwnedHandle, u64), Failed> {
+    let file = text(format_args!("{app}/files/bin/{command}"))?;
+    starter(tfs, file.as_str())
+}
+
+/// What the app `id` sees: its own folders, which are made if they are missing, the app and its runtime.
+#[inline(never)]
+fn folders(tfs: Handle, id: &str, app: &str, runtime: &str) -> Result<[Folder; 4], Failed> {
+    make_folders(tfs, id)?;
+    let folder = |name, path: core::fmt::Arguments<'_>, to_read| {
+        let path = text(path)?;
+        let (handle, root) = match to_read {
+            true => open_tree(tfs, path.as_str(), true)?,
+            false => open_folder(tfs, path.as_str())?,
+        };
+        Ok::<_, Failed>(Folder {
+            name,
+            handle,
+            root,
+            to_read,
+        })
+    };
+    Ok([
+        // What the app can make again, and what is made for it at every start.
+        folder("", format_args!("{DATA}/{KIND}/{id}/cache"), false)?,
+        folder(HOME, format_args!("{DATA}/{KIND}/{id}/data"), false)?,
+        folder(APP, format_args!("{app}/files"), true)?,
+        folder(RUNTIME, format_args!("{runtime}/files"), true)?,
+    ])
+}
+
+/// The app's own folder and those that it is in.
+#[inline(never)]
+fn make_folders(tfs: Handle, id: &str) -> Result<(), Failed> {
+    let own = text(format_args!("{DATA}/{KIND}/{id}"))?;
+    let own = own.as_str();
+    for (end, _) in own.match_indices('/').skip(1) {
+        make_folder(tfs, &own[..end])?;
+    }
+    make_folder(tfs, own)
+}
+
 impl Shell {
-    /// `apps list`, `apps find <text>`, `apps install <app>`, `apps remove <app>`. Ctrl+C ends it, and leaves nothing half
+    /// `apps list`, `apps find <text>`, `apps install <app>`, `apps update`, `apps remove <app>`. Ctrl+C ends it, and leaves nothing half
     /// done that counts as installed.
     pub(super) fn apps(&mut self, args: &str) {
         let (command, what) = program_and_args(args.trim());
@@ -127,6 +173,7 @@ impl Shell {
             "list" => (what.is_empty(), None),
             "find" => (!what.is_empty(), None),
             "install" => (!what.is_empty(), Some(Msg::AppsDone)),
+            "update" => (what.is_empty(), Some(Msg::AppsUpdated)),
             "remove" => (!what.is_empty(), Some(Msg::AppsRemoved)),
             _ => (false, None),
         };
@@ -141,7 +188,7 @@ impl Shell {
         let Some(launcher) = self.launcher() else {
             return;
         };
-        if matches!(command, "find" | "install") {
+        if matches!(command, "find" | "install" | "update") {
             out!(self, "{}\n", self.t(Msg::AppsMarks));
         }
         self.out.flush();
@@ -230,39 +277,11 @@ impl Shell {
     ) -> Result<Programs, Failed> {
         let launcher = self.launcher.ok_or(Error::CapDenied)?;
         let tfs = self.tfs.ok_or(Error::CapDenied)?;
-        let about = about(tfs, app)?;
-        let runtime = installed(tfs, about.runtime)?;
-        let runtime = runtime.as_str();
-        let file = text(format_args!("{app}/files/bin/{}", about.command.as_str()))?;
-        let file = starter(tfs, file.as_str())?;
+        let mut about = about(tfs, app)?;
+        about.runtime = installed(tfs, about.runtime)?;
+        let folders = folders(tfs, id, app, about.runtime.as_str())?;
+        let file = program_file(tfs, app, about.command.as_str())?;
         let name = text(format_args!("/app/bin/{}", about.command.as_str()))?;
-
-        let own = text(format_args!("{DATA}/{KIND}/{id}"))?;
-        let own = own.as_str();
-        for (end, _) in own.match_indices('/').skip(1) {
-            make_folder(tfs, &own[..end])?;
-        }
-        make_folder(tfs, own)?;
-        let folder = |name, path: Arguments, to_read| {
-            let path = path.as_str();
-            let (handle, root) = match to_read {
-                true => open_tree(tfs, path, true)?,
-                false => open_folder(tfs, path)?,
-            };
-            Ok::<_, Failed>(Folder {
-                name,
-                handle,
-                root,
-                to_read,
-            })
-        };
-        let folders = [
-            // What the app can make again, and what is made for it at every start.
-            folder("", text(format_args!("{own}/cache"))?, false)?,
-            folder(HOME, text(format_args!("{own}/data"))?, false)?,
-            folder(APP, text(format_args!("{app}/files"))?, true)?,
-            folder(RUNTIME, text(format_args!("{runtime}/files"))?, true)?,
-        ];
         let program = Program {
             name: name.as_str(),
             args,

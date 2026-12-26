@@ -299,9 +299,11 @@ None was tried on a real computer yet. They warn that there is no session bus (D
 * Caps Lock pressed in another window is not noticed.
 * A program repeats a key that is held itself, as on other Wayland desktops, always after 500 ms and 11 times a second.
 * The pointer keeps Toren's shape: the picture that a program sets for it is not shown.
+* The mouse is never held in one place or inside a window. A program may ask for it, as games do, but never hears that it is held. It does hear how
+  far the mouse moved, as long as it is over the window.
 
 It has what a program needs for ordinary windows with pictures in shared memory: `wl_compositor`, `wl_shm`, `wl_output`, `wl_seat` (mouse and keyboard), `wl_subcompositor` (parts of a window with pictures of their own), `wl_data_device_manager` (the clipboard),
-`xdg_wm_base`, `zxdg_decoration_manager_v1` and, for GTK, the older `org_kde_kwin_server_decoration_manager`. The frame around a window is always Toren's
+`xdg_wm_base`, `zwp_relative_pointer_manager_v1`, `zwp_pointer_constraints_v1`, `zxdg_decoration_manager_v1` and, for GTK, the older `org_kde_kwin_server_decoration_manager`. The frame around a window is always Toren's
 ([ADR-0024](adr/0024-window-decorations.md)). Missing, roughly in the order in which programs need it:
 
 * dragging between programs, and what is only selected and pasted with the middle button (`zwp_primary_selection_device_manager_v1`),

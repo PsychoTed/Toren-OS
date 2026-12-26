@@ -4,7 +4,7 @@
 //! Ops 10-12 (`GRANT`, `REVOKE`, `REVOKE_APP`) come only through the `tfs-powerbox` endpoint
 //! without a badge; ops 20-32 only through a capability that `GRANT`, `OPEN` or `CREATE`
 //! minted (a badged sender on `tfs-powerbox`, ADR-0037): they name no path, the badge selects
-//! one file or folder. Op 14 (`TREE`) mints a capability of another kind, for the ops 40-62 only: they
+//! one file or folder. Op 14 (`TREE`) mints a capability of another kind, for the ops 40-64 only: they
 //! name objects by number inside one folder. See user/README.md, "TFS file service".
 
 use libtoren::wire::{DecodeError, Packet, header};
@@ -275,6 +275,9 @@ pub const TREE_CLOSE_DOOR: u32 = 62;
 /// that hold them, and zeros after them, to map with `mem_map` (`LENT`). It works only for a short time. `ERR_GRANTS_FULL`: read
 /// the file instead.
 pub const TREE_PAGES: u32 = 63;
+/// `u64 folder`: whether somebody else has it, or a folder below it, as a tree. A program that runs has its own files so.
+/// Reply: `u8`, 1 or 0.
+pub const TREE_IN_USE: u32 = 64;
 /// The program is as well served with a copy of the file, so the last places are kept for others.
 pub const MAP_OR_COPY: u8 = 2;
 

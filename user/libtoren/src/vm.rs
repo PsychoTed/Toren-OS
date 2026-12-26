@@ -83,7 +83,7 @@ impl Vm {
         Ok((Self(OwnedHandle::from_result(vm)?), words[0]))
     }
 
-    /// Give the guest the network card `device`, before it has run (ABI 0.85). Its BARs in memory come one after another
+    /// Give the guest the network card `device`, before it has run (ABI `vm-lend`). Its BARs in memory come one after another
     /// from `base` on. Answers the guest address and the size of each, or zeros.
     pub fn lend(&self, device: Handle, base: u64) -> Result<[[u64; 2]; 6], Error> {
         let mut bars = [[0; 2]; 6];

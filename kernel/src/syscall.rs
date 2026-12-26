@@ -12,7 +12,8 @@
 
 /// ABI-versionen (major, minor). Major 0: inget stabilitetslöfte före 1.0.
 pub const ABI_MAJOR: u64 = 0;
-pub const ABI_MINOR: u64 = 86;
+/// Counted from the files in kernel/abi.d, never written here (kernel/abi.d/README.md).
+pub const ABI_MINOR: u64 = include!(concat!(env!("OUT_DIR"), "/abi_minor.rs"));
 
 /// Felkoder (docs/ABI.md). Nummer ändras aldrig.
 pub const OK: u64 = 0;
@@ -110,7 +111,7 @@ pub const SYS_VM_CREATE: u64 = 51;
 pub const SYS_VM_RUN: u64 = 52;
 #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
 pub const SYS_VM_INTERRUPT: u64 = 53;
-/// `vm_lend` (ABI 0.85, ADR-0067).
+/// `vm_lend` (ABI `vm-lend`, ADR-0067).
 #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
 pub const SYS_VM_LEND: u64 = 60;
 /// The hardware log (ABI 0.55, ADR-0046): a driver's step, or on and off.

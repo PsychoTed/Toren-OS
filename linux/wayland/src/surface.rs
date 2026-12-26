@@ -242,6 +242,8 @@ pub struct Surface<M> {
     pub popup: Option<Popup>,
     /// The program wants the mouse to look like it.
     pub is_cursor: bool,
+    /// The program wants the mouse to be held there.
+    pub hold: Option<u32>,
     pub next: Next<M>,
     pub scale: u32,
     pub geometry: Option<Area>,
@@ -296,6 +298,7 @@ impl<M> Default for Surface<M> {
             sub: None,
             popup: None,
             is_cursor: false,
+            hold: None,
             next: Next::default(),
             scale: 1,
             geometry: None,
