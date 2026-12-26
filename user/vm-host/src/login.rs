@@ -199,14 +199,13 @@ mod tests {
         guest.write(&[IDLE]);
         login.exchange(&mut guest.port, &mut guest.ram);
         assert_eq!(login.status(), LOST);
-        let mut request = [0; JOIN_MAX];
-        let length = encode(b"home", false, b"", &mut request).unwrap();
-        assert!(login.ask(&request[..length]));
+        // Until somebody asks for something: here, to leave.
+        assert!(login.ask(&[0, 0]));
         assert_eq!(login.status(), WAITING);
         login.exchange(&mut guest.port, &mut guest.ram);
-        guest.write(&[JOINED]);
+        guest.write(&[IDLE]);
         login.exchange(&mut guest.port, &mut guest.ram);
-        assert_eq!(login.status(), JOINED);
+        assert_eq!(login.status(), IDLE);
     }
 
     #[test]
