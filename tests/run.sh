@@ -209,6 +209,9 @@ driver-vm-pci-iommu-amd  uefi max,+svm,+npt 2 driver_vm_pci release
 driver-vm-lend-iommu-intel bios max,+svm,+npt 2 driver_vm_lend cases
 driver-vm-refused-iommu-intel bios max,+svm,+npt 2 driver_vm_refused cases
 driver-vm-refused-iommu-intel-dma bios max,+svm,+npt 2 driver_vm_refused cases
+driver-vm-pci-link-iommu-intel bios max,+svm,+npt 2 driver_vm_pci release
+driver-vm-lend-link-iommu-intel bios max,+svm,+npt 2 driver_vm_lend cases
+driver-vm-refused-reset-iommu-intel bios max,+svm,+npt 2 driver_vm_refused cases
 driver-vm-refused-no-iommu bios max,+svm,+npt 2 driver_vm_refused cases
 install-ahci             uefi max     2 install_ahci    cases
 install-nvme             uefi max     2 install_ahci    cases
@@ -597,13 +600,18 @@ run_case_once() {
             -netdev "user,id=net0,restrict=on,$web:80-$answer,$web:443-$answer p256,$web:444-$answer rsa"
             -device usb-net,id=adapter,netdev=net0,bus=xhci.0)
     elif [[ "$name" = driver-vm-@(pci|lend|attack|refused|restart-pci)-* ]]; then
-        # The same network behind a card on PCI, which can reset itself.
+        # The same network behind a card on PCI, which can reset itself, or with `-link` is reset through its port.
+        # (QEMU's e1000e has no reset of its own either, but its MSI fails Linux's test on plain QEMU too.)
+        local card=igb
+        [[ "$name" = *-@(link|reset)-* ]] && card+=,x-pcie-flr-init=off
         local web="guestfwd=tcp:10.0.2.100" answer="cmd:python3 -I tests/http_answer.py" bus=wired
         # QEMU 8.2's AMD unit looks for a device behind a port under the wrong number (docs/adr/0062).
         [[ "$name" = *-iommu-amd ]] && bus=pcie.0,addr=0x10
+        # No port above it that could reset it.
+        [[ "$name" = *-reset-* ]] && bus=pcie.0,addr=0x10
         devices=(-device pcie-root-port,id=wired,chassis=1
             -netdev "user,id=net0,restrict=on,$web:80-$answer,$web:443-$answer p256,$web:444-$answer rsa"
-            -device "igb,netdev=net0,bus=$bus,multifunction=on")
+            -device "$card,netdev=net0,bus=$bus,multifunction=on")
         # A device with a driver of Toren's own that the card can reach.
         [ "$name" = driver-vm-refused-iommu-intel ] && devices+=(-device qemu-xhci,bus=wired,addr=0.1)
     elif [[ "$name" = network-time ]]; then
@@ -1174,6 +1182,7 @@ sys.exit(0 if ok else 1)
     if [[ "$name" = driver-vm-refused-* && "$verdict" = OK ]]; then
         local why='Some((NoIommu, None))'
         [ "$name" = driver-vm-refused-iommu-intel-dma ] && why='Some((InterruptsUnchecked, None))'
+        [ "$name" = driver-vm-refused-reset-iommu-intel ] && why='Some((NoReset, None))'
         [ "$name" = driver-vm-refused-iommu-intel ] && why='Some((Neighbour, Some((0, 1, 0, 1))))'
         if ! grep -aqF "TEST: driver_vm_refused none=true why=$why" "$OUT/$name.log" ||
             { [ "$name" = driver-vm-refused-iommu-intel ] &&

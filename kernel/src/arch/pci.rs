@@ -3295,9 +3295,9 @@ fn prepare_lent(function: &Function) -> Result<(), (NotLent, &'static str)> {
     if !has(0x05) {
         return Err((NotLent::NoMessages, "it has no MSI"));
     }
-    let control = resets_itself(function.config).ok_or((NotLent::NoReset, "it cannot reset itself"))?;
+    let reset = way_to_reset(function).ok_or((NotLent::NoReset, "it cannot reset itself, and its port does not lead to it alone"))?;
     disable_bus_master(function.config, AliasAccess::START).map_err(|_| failed("it cannot be stopped"))?;
-    reset_function(function.config, control).map_err(failed)?;
+    reset_function(function.config, reset).map_err(failed)?;
     prepare_coherent_dma(function.config).map_err(|_| failed("No Snoop cannot be turned off"))?;
     let on = with_pci_alias(function.config, AliasAccess::START, || {
         probe_command(Some(probe_command(None) | COMMAND_MEMORY)) & COMMAND_MEMORY != 0
@@ -3440,11 +3440,93 @@ fn resets_itself(config: u64) -> Option<usize> {
     (can != u32::MAX && can & CAPABLE != 0).then_some(control)
 }
 
+/// How a function can be reset: its Device Control register, and the port above if that has to do it.
+#[derive(Clone, Copy)]
+struct Reset {
+    control: usize,
+    port: Option<u64>,
+}
+
+/// A card for a virtual machine that cannot reset itself is reset through its port, if nothing else is behind that.
+/// The caller does not hold the lock on [`FUNCTIONS`].
+fn way_to_reset(function: &Function) -> Option<Reset> {
+    if let Some(control) = resets_itself(function.config) {
+        return Some(Reset { control, port: None });
+    }
+    #[cfg(target_arch = "x86_64")]
+    if is_lent(function) {
+        let control = pcie_device_control(|reg| read_ecam(function.config, reg as u64)).ok()??;
+        return Some(Reset { control, port: Some(port_alone(function)?) });
+    }
+    None
+}
+
+/// The configuration of the PCI Express port that leads to the function and to nothing else.
+#[cfg(target_arch = "x86_64")]
+fn port_alone(function: &Function) -> Option<u64> {
+    let functions = FUNCTIONS.lock();
+    let port = functions.iter().find(|port| {
+        let read = |at| read_ecam(port.config, at);
+        port.segment == function.segment && port.bus < function.bus
+            && (read(0x0c) >> 16) & 0x7f == 1 && (read(0x18) >> 8) as u8 == function.bus
+    })?;
+    let mut read = |at: usize| read_ecam(port.config, at as u64);
+    let at = conventional_capability(&mut read, 1, 0x10).ok()??;
+    // A root port, or one of a switch that leads down.
+    let leads_down = matches!(read(at) >> 20 & 0xf, 4 | 6);
+    let last = (read(0x18) >> 16) as u8;
+    let others = functions.iter().any(|other| {
+        other.segment == function.segment && (function.bus..=last).contains(&other.bus) && other.address() != function.address()
+    });
+    (leads_down && last >= function.bus && !others).then_some(port.config)
+}
+
+/// Reset what is behind a port and wait until it may be asked something: 100 ms after the link is up.
+#[cfg(target_arch = "x86_64")]
+fn reset_link(port: u64) -> Result<(), &'static str> {
+    const BRIDGE_CONTROL: usize = 0x3e;
+    const BUS_RESET: u16 = 1 << 6;
+    const UNWRITABLE: &str = "the registers of its port cannot be written";
+    let access = AliasAccess::Wait(RETIRE_ALIAS_TIMEOUT_NS);
+    let mut read = |at: usize| read_ecam(port, at as u64);
+    let at = conventional_capability(&mut read, 1, 0x10).ok().flatten().ok_or("its port is damaged")?;
+    // Link Capabilities and Link Status: whether the port says that the link is up, and that it is. A port that did
+    // not say so before is not asked after (as in QEMU).
+    let up = || read_ecam(port, at as u64 + 0x10) & 1 << 29 != 0;
+    let tells = read(at + 0x0c) & 1 << 20 != 0 && up();
+    let set = |on: bool| {
+        with_pci_alias(port, access, || {
+            let control = probe_config_halfword(BRIDGE_CONTROL, None) & !BUS_RESET;
+            let wanted = if on { control | BUS_RESET } else { control };
+            probe_config_halfword(BRIDGE_CONTROL, Some(wanted)) == wanted
+        })
+    };
+    let began = set(true);
+    // At least 1 ms.
+    crate::sched::sleep_ms(2);
+    // The port must not stay in reset because someone else had the mapping for a while.
+    let ended = (0..3).any(|_| matches!(set(false), Ok(true)));
+    if !ended || !matches!(began, Ok(true)) {
+        return Err(UNWRITABLE);
+    }
+    let mut waited = 0;
+    while tells && !up() {
+        if waited == 1_000 {
+            return Err("its link did not come back");
+        }
+        crate::sched::sleep_ms(10);
+        waited += 10;
+    }
+    crate::sched::sleep_ms(100);
+    Ok(())
+}
+
 /// Reset one function, whatever its driver left it doing, and set it up as the firmware had. It then
 /// sends no requests and no interrupts. For a function that nobody else uses, in a thread that may sleep.
-/// `control` comes from [`resets_itself`].
+/// `reset` comes from [`way_to_reset`].
 #[inline(never)]
-fn reset_function(config: u64, control: usize) -> Result<(), &'static str> {
+fn reset_function(config: u64, reset: Reset) -> Result<(), &'static str> {
+    let control = reset.control;
     const RESET: u16 = 1 << 15;
     const RETRY: u32 = 0xffff_0001;
     /// Base addresses and the ROM's.
@@ -3462,19 +3544,36 @@ fn reset_function(config: u64, control: usize) -> Result<(), &'static str> {
     // Cache line, interrupt line, both Device Controls, and Access Control Services.
     let halves = [Some(0x0c), Some(0x3c), Some(control), second, acs];
     let half = |at: usize| (read(at & !3) >> (at % 4 * 8)) as u16;
+    // Link Control: that both ends have the same clock, and longer pauses. Its power saving stays off after a reset of
+    // the link, since the settings that go with it are gone.
+    let link = reset.port.map(|_| (control + 8, half(control + 8) & (1 << 6 | 1 << 7)));
     let kept = halves.map(|at| at.map(|at| (at, half(at))));
     let bases = BASES.map(read);
     let command = read(4) as u16;
     if command == u16::MAX {
         return Err("it does not answer");
     }
-    with_pci_alias(config, access, || {
-        probe_command(Some(command & !COMMAND_MASTER | COMMAND_INTX_DISABLE));
-        probe_config_halfword(control, Some(half(control) | RESET))
+    let quiet = with_pci_alias(config, access, || {
+        let quiet = probe_command(Some(command & !COMMAND_MASTER | COMMAND_INTX_DISABLE));
+        if reset.port.is_none() {
+            probe_config_halfword(control, Some(half(control) | RESET));
+        }
+        quiet
     })
     .map_err(|_| "its registers cannot be written")?;
     // It has 100 ms, in which nobody may ask it anything, and can then ask for more.
-    crate::sched::sleep_ms(100);
+    #[cfg(target_arch = "x86_64")]
+    if let Some(port) = reset.port {
+        // What a reset clears must be there before, or it would prove nothing.
+        if quiet & COMMAND_INTX_DISABLE == 0 || bases[..6].iter().all(|base| base & !0xf == 0) {
+            return Err("nothing would show that it was reset");
+        }
+        reset_link(port)?;
+    }
+    let _ = quiet;
+    if reset.port.is_none() {
+        crate::sched::sleep_ms(100);
+    }
     let mut waited = 0;
     while matches!(read(0), u32::MAX | RETRY) {
         if waited == 5_000 {
@@ -3486,9 +3585,13 @@ fn reset_function(config: u64, control: usize) -> Result<(), &'static str> {
     if transactions_pending(read(control)) != Ok(false) || read(4) as u16 & COMMAND_MASTER != 0 {
         return Err("it did not take effect");
     }
+    // Command and the addresses are 0 after a reset, apart from the bits that say what kind they are.
+    if reset.port.is_some() && (read(4) as u16 != 0 || BASES[..6].iter().any(|&at| read(at) & !0xf != 0)) {
+        return Err("the reset did not reach it");
+    }
     let msix = conventional_capability(&mut |at| read(at), (read(0x0c) >> 16) as u8, 0x11).map_err(|()| "it came back damaged")?;
     let same = with_pci_alias(config, access, || {
-        for (at, value) in kept.into_iter().flatten() {
+        for (at, value) in kept.into_iter().flatten().chain(link) {
             probe_config_halfword(at, Some(value));
         }
         for (at, value) in BASES.into_iter().zip(bases) {
@@ -3562,7 +3665,7 @@ fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
             format_args!("{class:?} taken back: halted={halted} bus_master_off={master_off} irq_off={irq_off}"),
         );
         let broken = !halted || !master_off || !irq_off;
-        let resets = resets_itself(function.config);
+        let resets = way_to_reset(&function);
         if broken {
             crate::println!(
                 "PCI: {:04x}:{:02x}:{:02x}.{} {:?} {}: halted={} bus_master_off={} irq_off={}",
@@ -3606,7 +3709,7 @@ fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
                             quarantine
                         };
                         let quarantine = match (quarantine, resets) {
-                            (Some(_), Some(control)) => reset_stuck(&function, control).err().map(|()| Quarantine::DmaRetained),
+                            (Some(_), Some(reset)) => reset_stuck(&function, reset).err().map(|()| Quarantine::DmaRetained),
                             _ => quarantine,
                         };
                         finish_retire(table, root, &function, quarantine);
@@ -3631,9 +3734,9 @@ fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
 /// The last way to stop a device: a reset of the whole function, after which its buffers are free and
 /// it can have a driver again.
 #[inline(never)]
-fn reset_stuck(function: &Function, control: usize) -> Result<(), ()> {
+fn reset_stuck(function: &Function, reset: Reset) -> Result<(), ()> {
     let (segment, bus, device, number) = function.address();
-    let result = reset_function(function.config, control);
+    let result = reset_function(function.config, reset);
     match result {
         Ok(()) => crate::println!("PCI: {segment:04x}:{bus:02x}:{device:02x}.{number} was reset and can be used again"),
         Err(why) => crate::println!("PCI: {segment:04x}:{bus:02x}:{device:02x}.{number} quarantined: reset, but {why}"),
@@ -3705,8 +3808,8 @@ fn reset_device_dma(
                 DriverClass::Gem => stop_gem(function, alias, &mut || crate::sched::sleep_ms(1)).map_err(|_| ()),
                 DriverClass::LpssI2c => stop_lpss(false, function, alias, &mut || crate::sched::sleep_ms(1)).map_err(|_| ()),
                 #[cfg(target_arch = "x86_64")]
-                DriverClass::Lent => resets_itself(function.config).ok_or(())
-                    .and_then(|control| reset_function(function.config, control).map_err(|_| ())),
+                DriverClass::Lent => way_to_reset(function).ok_or(())
+                    .and_then(|reset| reset_function(function.config, reset).map_err(|_| ())),
             }
         },
     )?;
