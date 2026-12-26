@@ -152,6 +152,18 @@ impl Stat {
 
 pub const SYSINFO_SIZE: usize = 112;
 
+/// The memory a program is told it has, `[total, free]` in bytes, from the real `[total, free]`. With a
+/// common total set (ADR-0068, for the browser and apps under it) the total is that fixed value -- the same
+/// on every Toren machine, so a web page cannot tell them apart -- and free is held to no more than it. `None`
+/// leaves the real memory unchanged, for ordinary Linux programs. The one place both `/proc/meminfo` and the
+/// `sysinfo` call pass through, so they always report the same total.
+pub fn seen_memory(common_total: Option<u64>, [total, free]: [u64; 2]) -> [u64; 2] {
+    match common_total {
+        Some(common) => [common, free.min(common)],
+        None => [total, free],
+    }
+}
+
 /// `struct sysinfo`: seconds since the start, and bytes of memory.
 pub fn sysinfo(uptime: u64, [total, free]: [u64; 2]) -> [u8; SYSINFO_SIZE] {
     // One program, and memory counted in units of one byte.
@@ -227,6 +239,38 @@ mod tests {
         assert_eq!(word(offset_of!(sysinfo_raw, freeram)), 3);
         assert_eq!(b[offset_of!(sysinfo_raw, procs)], 1);
         assert_eq!(b[offset_of!(sysinfo_raw, mem_unit)], 1);
+    }
+
+    #[test]
+    fn a_common_memory_size_replaces_the_total_and_caps_the_free() {
+        let real = [2 << 30, 3 << 30]; // free above a smaller common total, on purpose.
+        // No common size: the real memory, unchanged.
+        assert_eq!(seen_memory(None, real), real);
+        // A common size: that total, and free held to no more than it.
+        assert_eq!(seen_memory(Some(8 << 30), real), [8 << 30, 3 << 30]);
+        assert_eq!(seen_memory(Some(1 << 30), real), [1 << 30, 1 << 30]);
+    }
+
+    #[test]
+    fn meminfo_and_sysinfo_agree_on_the_total() {
+        // Both /proc/meminfo and the sysinfo call go through seen_memory, so they must show the same total.
+        let common = 8 << 30;
+        let seen = seen_memory(Some(common), [2 << 30, 1 << 30]);
+
+        let b = sysinfo(0, seen);
+        let totalram = u64_at(&b, offset_of!(sysinfo_raw, totalram)).unwrap();
+        assert_eq!(totalram, common); // bytes, mem_unit = 1.
+
+        let text = crate::system_files::memory(seen);
+        let total_line = text.lines().find(|l| l.starts_with("MemTotal:")).unwrap();
+        let total_kb: u64 = total_line
+            .trim_end_matches(" kB")
+            .rsplit(' ')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(total_kb * 1024, common);
     }
 
     #[test]

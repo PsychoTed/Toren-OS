@@ -453,7 +453,10 @@ impl Process {
             "filesystems" => "nodev\tproc\n\ttfs\n".into(),
             // Not measured.
             "loadavg" => format!("0.00 0.00 0.00 1/1 {}\n", self.config.pid),
-            "meminfo" => memory(host.memory()),
+            "meminfo" => memory(crate::layout::seen_memory(
+                self.config.common_memory,
+                host.memory(),
+            )),
             "stat" => {
                 let started = host.now(Clock::Real) / 1_000_000_000;
                 let started = started.saturating_sub(uptime / 100);
@@ -592,7 +595,7 @@ impl Process {
     }
 }
 
-fn memory([total, free]: [u64; 2]) -> String {
+pub(crate) fn memory([total, free]: [u64; 2]) -> String {
     let (total, free) = (total / 1024, free / 1024);
     let mut text = String::new();
     for (name, value) in [
