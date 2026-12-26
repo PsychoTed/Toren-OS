@@ -33,6 +33,8 @@ const MAX_ANSWERS: usize = 1 << 14;
 
 /// So many times a process is told the state of a pipe after it has asked once.
 const UNASKED: u8 = 16;
+/// The most bytes in [`AnswerEnd::ahead`], so that the answer is still one message.
+const MAX_AHEAD: usize = 1024;
 /// The device number of `/dev/console`.
 const CONSOLE_DEVICE: u32 = 0x501;
 /// The most bytes of one answer. The program asks again for the rest.
@@ -294,7 +296,7 @@ fn touches(call: &Call<'_>) -> Option<Touched> {
         | Call::CreateWatcher
         | Call::Hold(_)
         | Call::Release(Hold::Node(_)) => None,
-        Call::ReadPipe { pipe, .. } => Some(Touched::Pipe(*pipe)),
+        Call::ReadPipe { pipe, .. } | Call::Took { pipe, .. } => Some(Touched::Pipe(*pipe)),
         // Who sends files does not hold them any more.
         Call::WritePipe { pipe, passed, .. } if passed.is_empty() => Some(Touched::Pipe(*pipe)),
         Call::Add { counter, .. }
@@ -474,9 +476,11 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                 _ => None,
             });
         let states = self.states(process, changed.chain(read).collect());
+        let ahead = self.ahead(&states);
         let news = AnswerEnd {
             changed: news,
             states,
+            ahead,
             watched,
         };
         news.put(&mut answer);
@@ -490,12 +494,12 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
         };
         let mut states = Vec::new();
         for pipe in pipes {
-            let holds = own.has(Hold::End(pipe, End::Read)).is_ok();
+            let held = own.holds.get(&Hold::End(pipe, End::Read)).copied();
             let Some(asked) = own.asked.as_mut() else {
                 break;
             };
             match asked.looked.get_mut(&pipe) {
-                Some(left) if *left > 0 && holds => *left = left.saturating_sub(1),
+                Some(left) if *left > 0 && held.is_some() => *left = left.saturating_sub(1),
                 Some(_) => {
                     asked.looked.remove(&pipe);
                     continue;
@@ -503,11 +507,33 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                 None => continue,
             }
             let state = self.pipes.state(pipe);
+            // Another process could read it, and that is no change for a reader.
+            if state.next.is_some() && !self.pipes.is_read_only_by(pipe, held.unwrap_or(0)) {
+                continue;
+            }
             let source = Source::PipeChanged(pipe, End::Read, state.reader_changes);
             own.told(source, false);
             states.push((pipe, state));
         }
         states
+    }
+
+    /// For [`AnswerEnd::ahead`]: a process that waits for a pipe reads it next. With so little in a pipe no writer waits
+    /// for room, so nobody can tell that the process says only later what it took.
+    fn ahead(&mut self, states: &[(Pipe, PipeState)]) -> Vec<(Pipe, Vec<u8>)> {
+        let mut room = MAX_AHEAD;
+        let mut ahead = Vec::new();
+        for (pipe, state) in states {
+            // No other process reads those.
+            if state.bytes > room {
+                continue;
+            }
+            if let Some(data) = self.pipes.plain_bytes(*pipe) {
+                room = room.saturating_sub(data.len());
+                ahead.push((*pipe, data));
+            }
+        }
+        ahead
     }
 
     /// Look again at what the processes were told, as far as it was touched.
@@ -972,6 +998,17 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                     Some((data, received.passed, rest, received.end))
                 });
                 received.put(out);
+            }
+            Call::Took { pipe, len } => {
+                own.has(Hold::End(pipe, End::Read))?;
+                if pipes.has_messages(pipe) {
+                    return Err(BadRequest);
+                }
+                let mut buf = piece(len.min(MAX_AHEAD as u64));
+                // No runtime says this when there is something else than bytes.
+                if let Ok(Some(received)) = pipes.read(pipe, &mut buf) {
+                    own.add_all(&received.passed);
+                }
             }
             Call::WritePipe {
                 pipe,

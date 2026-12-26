@@ -13,6 +13,7 @@ mod memory;
 mod servers;
 #[cfg(test)]
 mod tests;
+mod told;
 mod wire;
 
 pub use crate::system_files::{add_entry, enter, is_system};

@@ -230,8 +230,10 @@ extern "C" fn watch(events: u64) -> ! {
 
 /// Answer requests for ever. Returns why there is not one more.
 fn answer_all(requests: Endpoint) -> Result<Infallible, Error> {
+    // Not cleared for each request: only what was written for this one is looked at or sent.
+    let mut buf = [0; MAX_MESSAGE];
+    let mut reply = [0; PIECE];
     loop {
-        let mut buf = [0; MAX_MESSAGE];
         let mut request = Message::new(&mut buf)?;
         let mut token = requests.recv(&mut request, Deadline::Never)?;
         let mut cap = None;
@@ -240,7 +242,6 @@ fn answer_all(requests: Endpoint) -> Result<Infallible, Error> {
         }
         let process = token.badge().ok().and_then(|b| b.checked_sub(1));
         let process = process.and_then(|p| u32::try_from(p).ok());
-        let mut reply = [0; PIECE];
         let mut service = SERVICE.take();
         let answer = process
             .and_then(|process| service.answer(process, request.bytes(), cap, &mut reply))
@@ -258,14 +259,16 @@ fn answer_all(requests: Endpoint) -> Result<Infallible, Error> {
                     caps: Default::default(),
                 }
             });
-        let mut buf = [0; MAX_MESSAGE];
         if let Ok(mut message) = message(&mut buf, answer.op, &[&reply[..answer.len]]) {
             for cap in answer.caps.iter().flatten() {
                 let _ = message.push_cap(cap.handle());
             }
+            // Others hear of the change before the program goes on that made it, and could tell them in another way.
+            service.wake_others();
             let _ = token.reply(message);
+        } else {
+            service.wake_others();
         }
-        service.wake_others();
     }
 }
 

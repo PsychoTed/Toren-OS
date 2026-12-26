@@ -45,8 +45,36 @@ pub enum Delivery {
     Stop,
 }
 
-/// At most one of each kind waits. Linux keeps several of the real-time ones.
-type Pending = [Option<Info>; LAST as usize];
+/// The signals that wait. At most one of each kind; Linux keeps several of the real-time ones.
+#[derive(Clone, Debug)]
+struct Pending {
+    /// Which ones, as a set: every system call asks.
+    set: u64,
+    infos: [Option<Info>; LAST as usize],
+}
+
+impl Pending {
+    const NONE: Pending = Pending {
+        set: 0,
+        infos: [None; LAST as usize],
+    };
+
+    fn put(&mut self, info: Info) {
+        let slot = index(info.signal).ok().and_then(|i| self.infos.get_mut(i));
+        if let Some(slot @ None) = slot {
+            *slot = Some(info);
+            self.set |= bit(info.signal);
+        }
+    }
+
+    /// Take the lowest signal in `wanted`.
+    fn take(&mut self, wanted: u64) -> Option<Info> {
+        let found = self.set & wanted;
+        let info = self.infos.get_mut(found.trailing_zeros() as usize)?.take();
+        self.set &= !found.isolate_lowest_one();
+        info
+    }
+}
 
 /// The part that each thread has for itself.
 #[derive(Clone, Debug)]
@@ -72,33 +100,12 @@ pub struct Signals {
     pub first: bool,
 }
 
-/// The signals that wait, as a set.
-fn set(pending: &Pending) -> u64 {
-    pending
-        .iter()
-        .flatten()
-        .fold(0, |set, info| set | bit(info.signal))
-}
-
-fn put(pending: &mut Pending, info: Info) {
-    let slot = index(info.signal).ok().and_then(|i| pending.get_mut(i));
-    if let Some(slot @ None) = slot {
-        *slot = Some(info);
-    }
-}
-
-/// Take the lowest signal in `wanted`.
-fn take(pending: &mut Pending, wanted: u64) -> Option<Info> {
-    let found = |slot: &&mut Option<Info>| slot.is_some_and(|info| wanted & bit(info.signal) != 0);
-    pending.iter_mut().find(found)?.take()
-}
-
 impl Own {
     pub fn new() -> Own {
         Own {
             mask: 0,
             mask_after: None,
-            pending: [None; LAST as usize],
+            pending: Pending::NONE,
             alt_stack: [0, SS_DISABLE, 0],
         }
     }
@@ -109,7 +116,7 @@ impl Own {
 
     /// Drop the signals in `set`.
     pub fn forget(&mut self, set: u64) {
-        while take(&mut self.pending, set).is_some() {}
+        while self.pending.take(set).is_some() {}
     }
 
     /// A thread starts with the mask of the one that made it.
@@ -160,7 +167,7 @@ impl Signals {
     pub fn new() -> Signals {
         Signals {
             actions: [[0; 4]; LAST as usize],
-            pending: [None; LAST as usize],
+            pending: Pending::NONE,
             own: Own::new(),
             first: false,
         }
@@ -168,8 +175,8 @@ impl Signals {
 
     /// For a program that `fork` made: nothing waits.
     pub fn child(mut self) -> Signals {
-        self.pending = [None; LAST as usize];
-        self.own.pending = [None; LAST as usize];
+        self.pending = Pending::NONE;
+        self.own.pending = Pending::NONE;
         self.first = false;
         self
     }
@@ -255,7 +262,7 @@ impl Signals {
 
     /// The signals that wait for this thread, blocked or not.
     pub fn waiting(&self, own: &Own) -> u64 {
-        set(&self.pending) | set(&own.pending)
+        self.pending.set | own.pending.set
     }
 
     /// Somebody sends the program a signal. It waits here until [`Signals::next`]. One that would be
@@ -263,7 +270,7 @@ impl Signals {
     pub fn send(&mut self, info: Info, blocked: u64) -> Result<(), Errno> {
         index(info.signal)?;
         if blocked & bit(info.signal) != 0 || self.delivery(info.signal) != Delivery::Ignored {
-            put(&mut self.pending, info);
+            self.pending.put(info);
         }
         Ok(())
     }
@@ -273,7 +280,7 @@ impl Signals {
         index(info.signal)?;
         let blocked = own.mask & bit(info.signal) != 0;
         if blocked || self.delivery(info.signal) != Delivery::Ignored {
-            put(&mut own.pending, info);
+            own.pending.put(info);
         }
         Ok(())
     }
@@ -281,14 +288,17 @@ impl Signals {
     pub fn send_to_current(&mut self, info: Info) -> Result<(), Errno> {
         index(info.signal)?;
         if self.is_blocked(info.signal) || self.delivery(info.signal) != Delivery::Ignored {
-            put(&mut self.own.pending, info);
+            self.own.pending.put(info);
         }
         Ok(())
     }
 
     /// Take the lowest waiting signal in `set`.
     pub fn take(&mut self, set: u64) -> Option<Info> {
-        take(&mut self.own.pending, set).or_else(|| take(&mut self.pending, set))
+        self.own
+            .pending
+            .take(set)
+            .or_else(|| self.pending.take(set))
     }
 
     /// Take a signal that is not blocked and does not stop the program.

@@ -673,8 +673,9 @@ What is left:
   | Each one after it | 1.4 s | 14 s | 10 to 11 s |
 
   So most of it is ours, not QEMU's. Wine's own code is 3 to 5 % of the time. The rest is questions between Toren's processes: one `hostname` made about 51,000 to the
-  service that the programs share, now 25,000, and each of them switches processes twice. Of these, 19,000 are the reads and writes of the pipes between Wine's own processes. What is left is mostly
-  what each question costs, in the kernel's message passing. Not measured on a real computer yet.
+  service that the programs share, now 18,900, and each of them switches processes twice. Most of them are the reads and writes of the pipes between Wine's own processes.
+  The last step, with less work for each question, was measured alone, before and after side by side on a busier machine than the table: 66 to 55 s for the first program and 8.7 to 7.3 s for each
+  one after it, with 20 % fewer instructions. What is left is spread out: the kernel's message passing is the largest part. Not measured on a real computer yet.
 * Wine's own first start, which makes the `C:` drive (700 MB), works in the library's tests, in 54 seconds instead of 4. Not tried on Toren.
 * 32-bit Windows programs, windows, sound and graphics cards have not been tried.
 

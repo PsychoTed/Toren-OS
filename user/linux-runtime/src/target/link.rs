@@ -9,6 +9,7 @@ use super::NOT_STARTED;
 use super::host::{FileService, Folders};
 use crate::files::Disk;
 use crate::text::label;
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE, Packet, header};
 use libtoren::{
@@ -103,6 +104,8 @@ pub struct Link {
     service: Endpoint,
     /// This is the process of the first program, which the shell waits for.
     first: bool,
+    /// For each request and its answer. Cleared after use as far as it was written, like the heap.
+    buffer: Box<[u8; MAX_MESSAGE]>,
 }
 
 fn gone() -> ! {
@@ -118,10 +121,10 @@ impl Link {
         cap: Option<OwnedHandle>,
         mut take: impl FnMut(&[u8], &mut dyn Iterator<Item = Handle>),
     ) {
-        let mut buf = [0; MAX_MESSAGE];
-        let Ok(mut request) = message(&mut buf, op, parts) else {
+        let Ok(mut request) = message(&mut self.buffer, op, parts) else {
             gone();
         };
+        let asked = request.bytes().len();
         if let Some(cap) = &cap
             && request.push_cap(cap.handle()).is_err()
         {
@@ -138,6 +141,8 @@ impl Link {
             Some((answer, payload)) if answer == op => take(payload, &mut request.caps()),
             _ => gone(),
         }
+        let used = asked.max(request.bytes().len());
+        self.buffer[..used].fill(0);
     }
 
     /// What the new process `process` needs, to be passed on to it.
@@ -234,6 +239,7 @@ impl Shared {
         let link = Link {
             service: Endpoint(service),
             first: true,
+            buffer: Box::new([0; MAX_MESSAGE]),
         };
         Shared {
             member: Member::new(link, pid),
@@ -251,6 +257,7 @@ impl Shared {
         let link = Link {
             service: Endpoint(service),
             first: false,
+            buffer: Box::new([0; MAX_MESSAGE]),
         };
         self.member = Member::new(link, pid);
         self.wake = Notification(wake);
@@ -342,7 +349,7 @@ impl Shared {
     pub fn flush(&mut self) {
         // Nobody else can see it before that.
         if !self.is_alone() {
-            self.member.flush();
+            self.member.flush_visible();
         }
     }
 }

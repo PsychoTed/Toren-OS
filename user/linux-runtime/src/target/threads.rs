@@ -555,6 +555,8 @@ fn wait(mut runtime: Guard, place: usize, key: u32) -> Guard {
         if listens {
             threads.listener = Some(place);
         }
+        // Then it can take long until the next question. The answer can say what this thread waits for.
+        runtime.host.shared.member.flush();
         runtime.wake_others();
         let wake = if listens {
             Some(runtime.host.shared.wake())

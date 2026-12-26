@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The heap: one fixed range of private pages in the mapping window, given to
-//! `linked_list_allocator`. The files that the program makes are here too.
+//! The heap: one fixed range of private pages in the mapping window, given to `blocks.rs`. The files that the program makes are here too.
 
+use crate::blocks::Blocks;
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, Ordering};
-use linked_list_allocator::Heap;
 
 /// `mem_map` flags (docs/ABI.md): writable, and zeroed and mapped page by page at the first touch. Most of
 /// a heap or a stack is never touched.
@@ -18,14 +17,14 @@ const SIZE: u64 = 4 << 20;
 
 struct Locked {
     busy: AtomicBool,
-    heap: UnsafeCell<Heap>,
+    heap: UnsafeCell<Blocks>,
 }
 
 // SAFETY: `heap` is only touched while `busy` is held.
 unsafe impl Sync for Locked {}
 
 impl Locked {
-    fn with<R>(&self, f: impl FnOnce(&mut Heap) -> R) -> R {
+    fn with<R>(&self, f: impl FnOnce(&mut Blocks) -> R) -> R {
         while self.busy.swap(true, Ordering::Acquire) {
             core::hint::spin_loop();
         }
@@ -39,15 +38,15 @@ impl Locked {
 #[global_allocator]
 static HEAP: Locked = Locked {
     busy: AtomicBool::new(false),
-    heap: UnsafeCell::new(Heap::empty()),
+    heap: UnsafeCell::new(Blocks::empty()),
 };
 
-// SAFETY: `Heap` hands out disjoint, aligned blocks of the range mapped in `init` (before
+// SAFETY: `Blocks` hands out disjoint, aligned blocks of the range mapped in `init` (before
 // `init` it is empty and every allocation fails).
 unsafe impl GlobalAlloc for Locked {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         self.with(|h| {
-            h.allocate_first_fit(layout)
+            h.allocate(layout)
                 .map_or(core::ptr::null_mut(), NonNull::as_ptr)
         })
     }
@@ -61,6 +60,31 @@ unsafe impl GlobalAlloc for Locked {
             // SAFETY: `ptr` came from `alloc` with this `layout` (GlobalAlloc contract).
             self.with(|h| unsafe { h.deallocate(p, layout) })
         }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        if Blocks::fits(layout, new_size) {
+            // `dealloc` will not clear what is behind the new end.
+            if let Some(rest @ 1..) = layout.size().checked_sub(new_size) {
+                // SAFETY: the block has `layout.size()` bytes, and the caller gives up those from `new_size` on.
+                unsafe { ptr.add(new_size).write_bytes(0, rest) };
+            }
+            return ptr;
+        }
+        let Ok(new) = Layout::from_size_align(new_size, layout.align()) else {
+            return core::ptr::null_mut();
+        };
+        // SAFETY: the caller promises that `new_size` is not 0.
+        let to = unsafe { self.alloc(new) };
+        if !to.is_null() {
+            // SAFETY: both blocks have at least this many bytes and are different, and nobody uses the old one after
+            // this (GlobalAlloc contract).
+            unsafe {
+                to.copy_from_nonoverlapping(ptr, layout.size().min(new_size));
+                self.dealloc(ptr, layout);
+            }
+        }
+        to
     }
 }
 

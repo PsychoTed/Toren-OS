@@ -201,6 +201,7 @@ fn judge(
         | Call::Look(..)
         | Call::News
         | Call::ReadPipe { .. }
+        | Call::Took { .. }
         | Call::Peek { .. }
         | Call::Shut { .. }
         | Call::NameWriters { .. }
