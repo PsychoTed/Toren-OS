@@ -135,6 +135,15 @@ In QEMU with emulated virtualization and one CPU, ping took 7 to 26 ms this way,
 for the same adapter. Nothing waits for a clock there: the answer passes the guest in four steps of 1 to 4 ms, which is
 computing time on the emulated CPU. On the i5-3230M, with Toren itself in a virtual machine, it took 15 to 32 ms.
 
+**QEMU without KVM could end the guest** under load, and the network with it (DOS-259, DOS-288). The error is QEMU's
+(seen in 10.2.0; 8.2.2 shows the same symptoms): when any CPU loads floating point registers, `cpu_clear_ignne` reads
+and writes back flags that belong to the first CPU, without a lock. If the first CPU enters or leaves a guest at that
+moment, the flag for nested paging gets its old value back: the guest goes on without its nested page tables, or the
+host with them. Toren therefore runs guests on another CPU than the first when it sees that emulator (CPUID leaf
+0x40000000 says `TCGT`) and has more than one CPU. With a flood of packets to the USB adapter, on four QEMU at a time, 3
+of 4 guests ended within two minutes on a QEMU with tracing built in; none of 4 did in four minutes with only the error
+in QEMU corrected, and none of 4 with an uncorrected QEMU and Toren's change. Real CPUs and KVM do not have the error.
+
 ## Wi-Fi
 
 ```text

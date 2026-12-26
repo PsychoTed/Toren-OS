@@ -66,6 +66,11 @@ pub struct Config {
     pub faults: bool,
     /// The kernel release `uname` reports.
     pub release: &'static str,
+    /// When set, the total memory the program is told it has, in bytes, in place of the real amount
+    /// (ADR-0068): the same on every Toren machine, so a web page cannot tell them apart. Free and
+    /// available memory stay real but are held to no more than this. `None` for ordinary Linux programs,
+    /// which see the real memory. Set per launch and kept across `fork` and `execve`.
+    pub common_memory: Option<u64>,
 }
 
 /// The program to start.
@@ -789,7 +794,8 @@ impl Process {
             nr::__NR_uname => self.uname(host, a),
             nr::__NR_sysinfo => {
                 let uptime = host.now(Clock::Monotonic) / 1_000_000_000;
-                let info = crate::layout::sysinfo(uptime, host.memory());
+                let memory = crate::layout::seen_memory(self.config.common_memory, host.memory());
+                let info = crate::layout::sysinfo(uptime, memory);
                 self.memory.write(host, a, &info).map(|()| 0)
             }
             nr::__NR_getrandom => self.getrandom(host, a, b, c),

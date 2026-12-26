@@ -654,6 +654,18 @@ pub fn exit() -> ! {
     unreachable!("dead thread ran again")
 }
 
+/// From now on the current thread runs on `cpu` alone, which has to be on. It runs there when this returns.
+#[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+pub fn stay_on(cpu: usize) {
+    with(|s, c| {
+        let current = c[arch::cpu_index()].current;
+        s.at(current).pinned = Some(cpu);
+    });
+    while arch::cpu_index() != cpu {
+        yield_now();
+    }
+}
+
 /// Lämna CPU:n till nästa tråd som kan köra. Får inte anropas med ett lås
 /// hållet (stoppar kärnan).
 pub fn yield_now() {

@@ -233,6 +233,9 @@ extern "C" fn begin(startup: u64) -> ! {
         hwcap: core::arch::x86_64::__cpuid(1).edx,
         clock,
         release: "5.15.0-toren",
+        // ADR-0068: a common memory size for the browser and apps is not turned on yet; it waits on a
+        // measurement of the value (told 8 GiB against the truth, at 4 GiB and 2 GiB of real memory).
+        common_memory: None,
     };
     // Where the name of the window server is.
     const RUNTIME_FOLDER: &[u8] = b"XDG_RUNTIME_DIR=/run";
