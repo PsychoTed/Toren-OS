@@ -75,7 +75,9 @@ So one signature covers everything, and it does not matter which server or cache
    ([COMPATIBILITY.md](../COMPATIBILITY.md) says what an app sees). The variables are the same for all runtimes; those that an app asks for itself are not read yet.
 5. A session bus for each app. KMines ends at once without one, and other KDE apps may too. Done: `linux/bus`, a bus of Toren's own
    (see "Alternatives").
-6. Installed apps in the Apps menu, with their own icon, started without a terminal.
+6. Installed apps in the Apps menu, with their own icon, started without a terminal. **Built:** a group of their own, "Linux apps", which is
+   there when an app is. A worker beside the desktop starts them ([ABI.md](../ABI.md), "Installed apps"). Name and icon are a stranger's: the name is cleaned and
+   stands only in that group, and the icon is decoded in a process that gets nothing but the file. An app that already runs gets its window brought forward.
 7. The window: the list, search, what an app asks for, install with progress, remove.
 8. Updates. Then portals to Toren's own dialogs, and a way for apps to load pictures (see below).
 
@@ -98,6 +100,7 @@ The same day `apps install org.gnome.Calculator` on Toren in QEMU fetched, check
 test machine, because QEMU had no way out to the internet. It took about 17 minutes, in an emulated processor; a real computer has not been measured. With step 4,
 `apps run org.gnome.Calculator` started that installation, and its window opened, with nothing added by hand.
 With step 5 the same goes for KMines and KCalc, in QEMU, with the whole KDE runtime. Their files had been put on the disk by the test computer.
+With step 6 both start from the Apps menu, and run at the same time.
 
 ## Alternatives considered
 

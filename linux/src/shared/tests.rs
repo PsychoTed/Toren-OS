@@ -925,6 +925,223 @@ proptest! {
         }
         let _ = group().0.borrow_mut().call(0, &bytes);
     }
+
+    /// Two confined clients at once, churning the holds they do have between and during calls, must
+    /// never reach the browser's private memory, and the browser must keep everything it had. One
+    /// client holds nothing; the other holds only its own pipe, so a successful op on anything of the
+    /// browser's is a breach. proptest records a failing case under `proptest-regressions/` so it can
+    /// be replayed, and `PROPTEST_CASES` scales the run: the default is a short pass for CI, a large
+    /// value the long sweep kept out of it.
+    #[test]
+    fn many_confined_clients_with_reused_holds(
+        actions in prop::collection::vec(
+            (
+                any::<bool>(),
+                prop_oneof![
+                    3 => call(),
+                    3 => file_call(),
+                    1 => hold().prop_map(Call::Hold),
+                    1 => hold().prop_map(Call::Release),
+                ],
+            ),
+            0..160,
+        ),
+    ) {
+        let mut scene = Scene::new();
+        let clients = [(scene.pid, scene.process), confined_with_a_pipe(&mut scene)];
+        for (which, call) in actions {
+            let (pid, process) = clients[usize::from(which)];
+            let _ = scene.near.0.borrow_mut().call(process, &request(pid, &call));
+            for (_, probe) in clients {
+                if scene.near.0.borrow_mut().map_memory(probe, scene.memory, 0, 1, false).is_ok() {
+                    return Err(TestCaseError::fail("a confined process mapped the browser's memory"));
+                }
+            }
+        }
+        scene.check();
+        // The browser's secret never comes back from a read by a process that was not granted it.
+        let read = Call::ReadFile { file: scene.memory, offset: 0, len: 7 };
+        for (pid, process) in clients {
+            if let Some(answer) = scene.ask(process, pid, &read)
+                && answer.windows(Scene::SECRET.len()).any(|w| w == Scene::SECRET)
+            {
+                return Err(TestCaseError::fail("the browser's memory leaked through a read"));
+            }
+        }
+    }
+
+    /// Collusion: a confined process holding one file read-only tries to pass capabilities down a
+    /// pipe to a confined peer. The service's `may_send` gate must let through only a capability no
+    /// stronger than what the sender itself has, so the peer never gains write on the file nor any
+    /// reach into the browser's private memory (ADR-0063). This generalizes the single hand-picked
+    /// case in `files_sent_to_a_confined_process` to the whole object × flags surface.
+    #[test]
+    fn a_confined_process_cannot_smuggle_more_than_it_has(
+        passes in prop::collection::vec(
+            (
+                prop_oneof![Just(0u8), Just(1u8), Just(2u8)],
+                prop_oneof![
+                    Just(raw::O_RDONLY),
+                    Just(raw::O_WRONLY),
+                    Just(raw::O_RDWR),
+                    Just(raw::O_PATH),
+                ],
+            ),
+            0..40,
+        ),
+    ) {
+        let mut scene = Scene::new();
+        let grant_pipe = Pipes::create(&mut scene.browser, Flow::Bytes).unwrap();
+        let smuggle_pipe = Pipes::create(&mut scene.browser, Flow::Bytes).unwrap();
+        for p in [grant_pipe, smuggle_pipe] {
+            for end in [End::Read, End::Write] {
+                Pipes::hold(&mut scene.browser, p, end);
+            }
+        }
+        let (pid_a, proc_a) = scene
+            .browser
+            .fork(
+                vec![Hold::End(grant_pipe, End::Read), Hold::End(smuggle_pipe, End::Write)],
+                Namespaces::default(),
+            )
+            .unwrap();
+        let (pid_b, proc_b) = scene
+            .browser
+            .fork(vec![Hold::End(smuggle_pipe, End::Read)], Namespaces::default())
+            .unwrap();
+        scene.browser.flush();
+        for (pid, process) in [(pid_a, proc_a), (pid_b, proc_b)] {
+            scene
+                .near
+                .0
+                .borrow_mut()
+                .call(process, &request(pid, &Call::Confine { files: Vec::new() }))
+                .unwrap();
+        }
+
+        // Grant A read-only on the browser's file, down the grant pipe.
+        let granted = scene.send(scene.file, raw::O_RDONLY);
+        let shared = granted.0.shared;
+        assert_eq!(scene.browser.write(grant_pipe, b"x", &mut vec![granted]), Ok(Some(1)));
+        scene.browser.flush();
+        assert!(scene.ask(proc_a, pid_a, &Call::ReadPipe { pipe: grant_pipe, len: 9 }).is_some());
+
+        let denied = {
+            let mut bytes = Vec::new();
+            Err::<(), _>(HostError::Denied).put(&mut bytes);
+            bytes
+        };
+        for (object, flags) in passes {
+            let object = match object {
+                0 => Object::File(scene.file),
+                1 => Object::File(scene.memory),
+                _ => Object::Folder(crate::paths::Location {
+                    root: scene.file,
+                    steps: Vec::new(),
+                }),
+            };
+            let readable = flags & raw::O_PATH == 0 && flags & raw::O_ACCMODE != raw::O_WRONLY;
+            let writable = flags & raw::O_PATH == 0 && flags & raw::O_ACCMODE != raw::O_RDONLY;
+            // A has read-only on the file and nothing on the memory; a folder may never be passed.
+            let may = match object {
+                Object::File(f) if f == scene.file => !writable,
+                Object::File(_) => !readable && !writable,
+                _ => false,
+            };
+            let open = Open { object, flags, shared, listing: None };
+            let sent = scene.ask(
+                proc_a,
+                pid_a,
+                &Call::WritePipe { pipe: smuggle_pipe, data: b"x", passed: vec![Passed(open)] },
+            );
+            // Safety direction only: a capability stronger than the sender's own (a writable cap on a
+            // read-only file, any reach into the untouched memory, or a folder) must always be
+            // refused. The service is in fact stricter still — it also checks the sender owns the
+            // handle — which only ever refuses more, never less.
+            if !may && sent != Some(denied.clone()) {
+                return Err(TestCaseError::fail("a confined process smuggled a capability stronger than its own"));
+            }
+            // Drain the peer so the pipe does not fill.
+            let _ = scene.ask(proc_b, pid_b, &Call::ReadPipe { pipe: smuggle_pipe, len: 64 });
+        }
+        scene.check();
+        // However it tried, the peer never got write on the file nor any reach into the memory.
+        if scene.ask(proc_b, pid_b, &Call::WriteFile { file: scene.file, offset: 0, data: b"x" })
+            != Some(denied)
+        {
+            return Err(TestCaseError::fail("the peer could write the browser's file"));
+        }
+        if scene.near.0.borrow_mut().map_memory(proc_b, scene.memory, 0, 1, false).is_ok() {
+            return Err(TestCaseError::fail("the peer reached the browser's memory"));
+        }
+    }
+}
+
+/// A confined child of the browser that holds only its own fresh pipe (both ends), nothing of the
+/// browser's. It gives the fuzz a client with real holds to drop and take again.
+fn confined_with_a_pipe(scene: &mut Scene) -> (u32, u32) {
+    let pipe = Pipes::create(&mut scene.browser, Flow::Bytes).unwrap();
+    for end in [End::Read, End::Write] {
+        Pipes::hold(&mut scene.browser, pipe, end);
+    }
+    let ends = vec![Hold::End(pipe, End::Read), Hold::End(pipe, End::Write)];
+    let (pid, process) = scene.browser.fork(ends, Namespaces::default()).unwrap();
+    scene.browser.flush();
+    scene
+        .near
+        .0
+        .borrow_mut()
+        .call(process, &request(pid, &Call::Confine { files: Vec::new() }))
+        .unwrap();
+    (pid, process)
+}
+
+/// A dropped hold does not come back (ADR-0063): once a confined child releases a file it was given,
+/// it can neither read the file nor take the hold again.
+#[test]
+fn a_released_hold_cannot_be_retaken() {
+    let mut scene = Scene::new();
+    // A confined child the browser can hand files to down a pipe (as in `files_sent_to_a_confined_process`).
+    let pipe = Pipes::create(&mut scene.browser, Flow::Bytes).unwrap();
+    for end in [End::Read, End::Write] {
+        Pipes::hold(&mut scene.browser, pipe, end);
+    }
+    let ends = vec![Hold::End(pipe, End::Read), Hold::End(pipe, End::Write)];
+    let (pid, process) = scene.browser.fork(ends, Namespaces::default()).unwrap();
+    (scene.pid, scene.process) = (pid, process);
+    assert_eq!(
+        scene.ask(process, pid, &Call::Confine { files: Vec::new() }),
+        Some(vec![])
+    );
+
+    // Hand it the on-disk file, read only, and confirm it can read it.
+    let file = scene.file;
+    let mut sent = vec![scene.send(file, raw::O_RDONLY)];
+    assert_eq!(scene.browser.write(pipe, b"x", &mut sent), Ok(Some(1)));
+    scene.browser.flush();
+    assert!(
+        scene
+            .ask(process, pid, &Call::ReadPipe { pipe, len: 9 })
+            .is_some()
+    );
+    let read = Call::ReadFile {
+        file,
+        offset: 0,
+        len: 9,
+    };
+    let mut cookies = vec![1];
+    Scene::SECRET.put(&mut cookies);
+    assert_eq!(scene.ask(process, pid, &read), Some(cookies));
+
+    // Release the hold: the read is refused, and the hold cannot be taken back.
+    scene.ask(process, pid, &Call::Release(Hold::Node(file)));
+    assert!(scene.refused(&read));
+    assert_ne!(
+        scene.ask(process, pid, &Call::Hold(Hold::Node(file))),
+        Some(Vec::new())
+    );
+
+    scene.check();
 }
 
 /// A terminal ends with the screen, and only who has a side may use it.

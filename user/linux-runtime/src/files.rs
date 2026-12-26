@@ -212,9 +212,10 @@ impl<S: Service> Disk<S> {
         self.message.fill(0);
     }
 
+    /// The services of all places, in their order.
     #[allow(dead_code)] // tfs-server's tests, which share this file, know their service
-    pub fn service(&self) -> &S {
-        &self.places[0].service
+    pub fn services(&self) -> impl ExactSizeIterator<Item = &S> {
+        self.places.iter().map(|place| &place.service)
     }
 
     /// Who has `node`, and its number there.
@@ -278,27 +279,26 @@ impl<S: Service> Disk<S> {
         Ok((join(place, node)?, metadata))
     }
 
-    /// From now on `door` leads to `file`, which is held here, for no more than this. For neither: not any more.
+    /// `doors` has one for each place. From now on the one where `file` is, which is held here, leads to it, for no more
+    /// than this. For neither: not any more.
     pub fn set_door_file(
         &mut self,
-        door: u64,
+        doors: &[u64],
         file: Node,
         read: bool,
         write: bool,
     ) -> Result<(), HostError> {
         let rights = if read { RIGHT_READ } else { 0 } | if write { RIGHT_WRITE } else { 0 };
-        // A door belongs to one capability.
-        if split(file).0 != 0 {
-            return Err(HostError::NotSupported);
-        }
+        let (place, file) = split(file);
+        let door = doors.get(place).ok_or(HostError::NotFound)?;
         let parts: [&[u8]; 2] = [&file.to_le_bytes(), &[rights]];
-        self.send(0, TREE_DOOR_FILE, &door.to_le_bytes(), &parts)
+        self.send(place, TREE_DOOR_FILE, &door.to_le_bytes(), &parts)
             .map(drop)
     }
 
-    /// Whoever is behind it has no files from now on.
-    pub fn close_door(&mut self, door: u64) -> Result<(), HostError> {
-        self.send(0, TREE_CLOSE_DOOR, &door.to_le_bytes(), &[])
+    /// Whoever is behind the door at `place` has no files there from now on.
+    pub fn close_door(&mut self, place: usize, door: u64) -> Result<(), HostError> {
+        self.send(place, TREE_CLOSE_DOOR, &door.to_le_bytes(), &[])
             .map(drop)
     }
 

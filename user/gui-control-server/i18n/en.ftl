@@ -1,6 +1,7 @@
 # Desktop (gui-control-server): start menu tree, ADR-0031 section 2.
 
 menu-group-programs = Programs
+menu-group-linux = Linux apps
 menu-group-places = Places
 menu-group-settings = Settings
 menu-group-power = Power
@@ -76,3 +77,9 @@ window-trusted-mark = System
 
 # An app crashed (DOS-202): a fault, or a panic. { $app } is its menu label.
 app-stopped-unexpectedly = { $app } stopped unexpectedly
+
+# An installed Linux program that did not start from the Apps menu (ADR-0065).
+linux-app-running = { $app } is already running
+linux-app-full = { $app } cannot start: four Linux apps run already
+linux-app-gone = { $app } is no longer installed
+linux-app-failed = { $app } could not be started
