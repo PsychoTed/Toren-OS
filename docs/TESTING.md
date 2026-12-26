@@ -1092,9 +1092,10 @@ line in the log and the shell's `time` must show 2031, after one question. Then 
 show its two answers but not what comes from another port. A Linux program looks up a name, which leads to an address outside,
 and talks UDP with it.
 
-The cases `driver-vm-pci-iommu-intel` and `-amd` run it with a network card on PCI that Toren lends to Linux (ADR-0067). `driver-vm-lend-iommu-intel` kills
+The cases `driver-vm-pci-iommu-intel` and `-amd` run it with a network card on PCI that Toren lends to Linux (ADR-0067). With `-link` in the name the card
+cannot reset itself, and its port does it. `driver-vm-lend-iommu-intel` kills
 `vm-host` four times while Linux uses the card: all memory must come back, and the next guest gets the card. `driver-vm-refused-*` checks
-that no guest gets it without an IOMMU, with one that does not check interrupts, or beside a USB controller that it can reach, and
+that no guest gets it without an IOMMU, with one that does not check interrupts, beside a USB controller that it can reach, or when neither it nor a port can reset it, and
 that `hwinfo` would give the right reason. In `driver-vm-restart-pci-iommu-intel` each new Linux
 gets the card of the one before. `make test-driver-vm-attack` has a guest that tells the card to write and read outside its memory and
 writes all over its configuration (`tools/driver-vm/try-lend`); the same orders must work inside its memory. It needs a guest that is built first, so

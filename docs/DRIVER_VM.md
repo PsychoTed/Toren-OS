@@ -54,7 +54,7 @@ Each step ends with something that runs in a test. K = needs the kernel, U = use
    and interrupt remapping, device groups, function reset. Then
    PCIe Wi-Fi and wired cards go to the guest ([ADR-0067](adr/0067-lending-a-network-card-to-the-driver-vm.md)). The guest has drivers for wired cards from Intel and
    Realtek (`tools/driver-vm/pci.config`). **Done in QEMU** with an imitated Intel card ("Network cards on PCI" below).
-   Left: cards that cannot reset themselves, Wi-Fi cards, and real machines.
+   Left: Wi-Fi cards, and real machines.
 
 What is left of the risk: Linux in Toren directly on real processors, tried on one (a Surface Pro 2 with an Intel CPU), and
 the speed of USB forwarding.
@@ -163,7 +163,7 @@ and the guest starts at boot with its 64 MiB ([ADR-0067](adr/0067-lending-a-netw
 * **Linux never sees the card's real configuration.** `vm-host` imitates a small PCI bus with a host bridge and the card
   (`user/vm-host/src/pci.rs`); what Linux writes there changes the imitation only. The kernel catches the card's interrupt, and `vm-host` passes
   it on with the number that Linux chose.
-* **The card is reset** before Linux gets it and when Linux is gone. The guest's memory is held until then, whatever becomes of `vm-host`.
+* **The card is reset** before Linux gets it and when Linux is gone, by itself or, when it cannot (Realtek), through the port that it alone is behind. The guest's memory is held until then, whatever becomes of `vm-host`.
 * **Nothing that the card can reach without passing the IOMMU is in use meanwhile,** and the other way round.
 * `hwinfo` says why a card is not lent, and the log which device is in the way.
 * A network card that nobody else has is used like the one on USB: the same frames, the same link to `net-service`.
