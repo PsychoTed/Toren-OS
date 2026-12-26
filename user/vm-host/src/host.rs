@@ -7,6 +7,7 @@
 //! * `net-link`, if Toren has a network service: the right to offer it a network card;
 //! * `usb-link`, if the USB driver can have a device for the guest: the right to receive it;
 //! * `wifi`, if somebody may name a Wi-Fi network: the right to receive it;
+//! * `pci-device`, if the machine has a network card that can be lent to the guest (ADR-0067);
 //! * `tfs-secrets`, if there is a file service: where it keeps the networks to remember (ADR-0048).
 //!
 //! Until a device or the name of a network comes, it only waits: a guest without work would take 64 MiB.
@@ -22,15 +23,18 @@ use crate::devices::{CARDS, Devices};
 use crate::memory::Memory;
 use crate::net;
 use crate::net_device::{Card, Link};
+use crate::pci;
 use crate::uplink::Uplink;
 use crate::usb::Usb;
 use crate::wifi::Wifi;
 use core::fmt::Write;
+use core::sync::atomic::{AtomicU8, Ordering};
 use libtoren::startup::Startup;
 use libtoren::vm::{Caller, Exit, Start, Vm};
 use libtoren::{
     Deadline, Error, Handle, Notification, OwnedHandle, clock_get, debug_write, hwlog, mem_create,
-    mem_map, mem_map_object, thread_create, thread_exit, window,
+    mem_map, mem_map_object, pci_config_read, pci_enable_bus_master, pci_irq_bind, thread_create,
+    thread_exit, window,
 };
 
 const PAGE: u64 = 4096;
@@ -56,6 +60,12 @@ pub const MAP_WRITE: u64 = 1;
 /// The link is looked after at least this often: a service that was started again is found, and a new
 /// attempt made after a failed one.
 const LOOK_NS: u64 = 1_000_000_000;
+/// Where the guest sees the registers of a network card that it has.
+const CARD: u64 = 0xe000_0000;
+/// What the kernel signals when the card has news.
+const CARD_NEWS: u64 = 1 << 40;
+/// The interrupt that Linux wants for it, or 0. The bell gives it to the guest without stopping it.
+static CARD_VECTOR: AtomicU8 = AtomicU8::new(0);
 /// What the guest's program prints when it runs (tools/driver-vm/init).
 const STARTED: &str = "driver-vm: started";
 
@@ -222,7 +232,17 @@ extern "C" fn bell(handles: u64) -> ! {
         loop {
             let end = clock_get().unwrap_or(0).saturating_add(LOOK_NS);
             match Notification(wake).wait(Deadline::At(end)) {
-                Ok(_) | Err(Error::TimedOut) => {}
+                Ok(news) => {
+                    let vector = CARD_VECTOR.load(Ordering::Relaxed);
+                    if news & CARD_NEWS != 0 && vector != 0 {
+                        // The guest chose the vector. One that does not exist is its own loss.
+                        let _ = Caller(guest).interrupt(vector);
+                    }
+                    if news & !CARD_NEWS == 0 {
+                        continue;
+                    }
+                }
+                Err(Error::TimedOut) => {}
                 Err(_) => break,
             }
             if Caller(guest).call_back().is_err() {
@@ -255,6 +275,7 @@ pub fn run(start: Startup<'_>) -> u32 {
         ));
         return 1;
     };
+    let card = start.capability("pci-device");
     let outside =
         ["net-link", "usb-link", "wifi", "tfs-secrets"].map(|name| start.capability(name));
     let held = window(HELD_VA);
@@ -272,7 +293,15 @@ pub fn run(start: Startup<'_>) -> u32 {
             "vm-host: started again. A Wi-Fi network that is not remembered has to be joined again\n"
         ));
     }
-    match host(creator, linux, ramdisk, outside, &mut held, start.args()) {
+    match host(
+        creator,
+        linux,
+        ramdisk,
+        card,
+        outside,
+        &mut held,
+        start.args(),
+    ) {
         Ok(()) => 0,
         // No virtualization, or turned off in the firmware. Not a fault.
         Err(Failure::Create(Error::NotSupported)) => {
@@ -320,6 +349,7 @@ fn host(
     creator: Handle,
     linux: Handle,
     ramdisk: Handle,
+    card: Option<Handle>,
     [service, usb, wifi, secrets]: [Option<Handle>; 4],
     held: &mut Held<'_>,
     args: &str,
@@ -335,7 +365,7 @@ fn host(
             .map(|clients| Wifi::new(clients, wake, secrets, args == "again"))
             .transpose()?,
     };
-    if !check {
+    if !check && card.is_none() {
         while !outside.needs_guest(&mut devices)? {
             let end = match &outside.wifi {
                 // Nobody says when the disk is unlocked.
@@ -383,6 +413,16 @@ fn host(
     )
     .map_err(Failure::Load)?;
 
+    if let Some(card) = card {
+        match lend(&vm, card, wake) {
+            Ok(card) => devices.pci.card = Some(card),
+            Err(error) => say(format_args!(
+                "vm-host: Linux does not get the network card: {error:?}\n"
+            )),
+        }
+    }
+    let mut master = false;
+
     let mut lines = Lines::new();
     let mut started = false;
     hang_bell(&vm, wake)?;
@@ -392,6 +432,13 @@ fn host(
             Exit::PortRead { port, width } => answer = devices.port_read(port, width).into(),
             Exit::PortWrite { port, width, value } => {
                 let effect = devices.port_write(port, width, value);
+                if let (Some(state), Some(handle)) = (&devices.pci.card, card) {
+                    CARD_VECTOR.store(state.vector().unwrap_or(0), Ordering::Relaxed);
+                    // Once on it stays on: the card reaches only the guest.
+                    if state.bus_master() && !core::mem::replace(&mut master, true) {
+                        pci_enable_bus_master(handle)?;
+                    }
+                }
                 let mut called = false;
                 if let Some(byte) = effect.printed {
                     lines.push(byte, |line| {
@@ -443,6 +490,16 @@ fn host(
             exit => return Err(Failure::Guest(exit)),
         }
     }
+}
+
+/// Gives the guest the network card.
+fn lend(vm: &Vm, card: Handle, wake: Notification) -> Result<pci::Card, Error> {
+    let bars = vm.lend(card, CARD)?;
+    pci_irq_bind(card, wake, CARD_NEWS)?;
+    Ok(pci::Card::new(
+        |at| pci_config_read(card, at).unwrap_or(u32::MAX),
+        &bars,
+    ))
 }
 
 /// Whom the guest's cards lead to.
