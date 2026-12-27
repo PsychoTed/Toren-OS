@@ -56,6 +56,8 @@ mod tests {
         let marked = |text: &str| title(&Title::new(text).unwrap(), MARK);
         assert_eq!(marked("flower").as_str(), "Linux: flower");
         assert_eq!(marked("").as_str(), "Linux: ");
+        let windows = title(&Title::new("a").unwrap(), WINDOWS_MARK);
+        assert_eq!(windows.as_str(), "Windows: a");
         let unknown = |mark| title(&Title::new("a").unwrap(), mark);
         for mark in crate::i18n::all("linux-file-title") {
             assert_eq!(unknown(mark).as_str(), format!("{mark}: a"));
