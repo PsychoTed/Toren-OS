@@ -340,7 +340,7 @@ fn no_card_and_no_answer_end_the_search() {
     assert_eq!(panel.note(), Some("wifi-broken"));
 
     // A list that is none.
-    service.nearby = vec![200, 1, 2];
+    service.nearby = b"\xc8\x01\x02".to_vec();
     let mut panel = opened(&mut service);
     assert_eq!(
         (panel.networks().count(), panel.note()),
