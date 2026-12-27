@@ -858,10 +858,10 @@ pub fn start_session(compositor: Target, clients: &[Target], managed: bool) -> R
                 crate::println!("Session restart failed: {:?}", err);
             }
         }
-        session_launcher::release_font();
+        session_launcher::release_fonts();
     }) {
         crate::display::cancel_restart(comp.id);
-        session_launcher::release_font();
+        session_launcher::release_fonts();
         return Err(StartError::Spawn(SpawnError::Thread(err)));
     }
     match first_err {

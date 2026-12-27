@@ -1016,7 +1016,7 @@ impl<A: App> Ui<A> {
                 palette: &self.palette,
                 texts,
                 title: &self.title,
-                title_width: self.text.width(&self.title, TextSize::Body.metrics()),
+                title_width: self.text.width(&self.title, TextSize::Body.metrics(), true),
                 focused: self.activity.focused,
                 state: self.state,
                 hot: self.hot,

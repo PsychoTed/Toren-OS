@@ -48,9 +48,10 @@ const INPUT_PER_PASS: usize = 64;
 const UI_STACK: u64 = 0x2200_1000;
 const UI_STACK_BYTES: u64 = 1024 * 1024;
 
-/// Where the system's font is mapped (at most 4 MiB, the kernel's limit for it): between the powerbox's exit stack
+/// Where the system's fonts are mapped (at most 4 MiB each, the kernel's limit for them): between the powerbox's exit stack
 /// (0x2401_0000) and the app library's pictures (0x2800_0000).
 const FONT_AT: u64 = 0x2500_0000;
+const BOLD_AT: u64 = 0x2540_0000;
 
 /// What the UI thread runs; set once before it starts.
 struct Main(UnsafeCell<Option<Box<dyn FnOnce() -> u32>>>);
@@ -80,10 +81,10 @@ pub fn run<A: App + 'static>(
     })
 }
 
-/// The system's font, from `font-regular`: the pages that every program with the toolkit maps (ADR-0033 section 5).
-fn font(object: Handle) -> Option<&'static [u8]> {
-    let at = libtoren::window(FONT_AT);
-    // SAFETY: called once, and nothing else is mapped there.
+/// One of the system's fonts, from `font-regular` or `font-bold`: the pages that every program with the toolkit maps (ADR-0033 section 5).
+fn font(object: Handle, at: u64) -> Option<&'static [u8]> {
+    let at = libtoren::window(at);
+    // SAFETY: called once for each place, and nothing else is mapped there.
     let pages = unsafe { libtoren::mem_map_object(object, at, false) }.ok()?;
     let len = usize::try_from(pages.checked_mul(4096)?).ok()?;
     // SAFETY: just mapped and never unmapped. Unlike other shared memory it does not change: the kernel filled the
@@ -124,9 +125,13 @@ fn on_ui_thread(
     if crate::heap::init().is_err() {
         return fail(program, "no memory for the heap");
     }
-    let Some(font) = start.capability("font-regular").and_then(font) else {
+    let regular = start.capability("font-regular");
+    let Some(regular) = regular.and_then(|object| font(object, FONT_AT)) else {
         return fail(program, "no font");
     };
+    // Without it the headings are in the ordinary one.
+    let bold = start.capability("font-bold");
+    let bold = bold.and_then(|object| font(object, BOLD_AT));
     let settings = start.capability("settings-read");
     // The kernel passes its keyboard layout as the argument, as to the
     // terminal.
@@ -141,7 +146,7 @@ fn on_ui_thread(
         let code = main(Host {
             program,
             translations,
-            font,
+            fonts: (regular, bold),
             notify,
         });
         drop(wake);
@@ -177,7 +182,8 @@ fn on_ui_thread(
 pub struct Host {
     program: &'static str,
     translations: &'static [(&'static str, &'static str)],
-    font: &'static [u8],
+    /// The ordinary one, and the bold one if there is any.
+    fonts: (&'static [u8], Option<&'static [u8]>),
     notify: Notification,
 }
 
@@ -226,7 +232,10 @@ fn window<A: App>(
         translations: host.translations,
         keyboard: crate::settings::keyboard(),
         palette: crate::settings::palette(),
-        fonts: vec![Cow::Borrowed(host.font)],
+        fonts: core::iter::once(host.fonts.0)
+            .chain(host.fonts.1)
+            .map(Cow::Borrowed)
+            .collect(),
     };
     let mut ui = Ui::new(
         app,

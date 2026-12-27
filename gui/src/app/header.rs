@@ -197,6 +197,7 @@ pub(super) fn place<M>(
                 .align(Align::Start)
                 .color(ink)
                 .truncate()
+                .bold()
                 .id(TITLE)
                 .fill(),
         );
@@ -220,7 +221,7 @@ pub(super) fn place<M>(
         placed.retain(|placed| placed.key != WidgetKey::Id(TITLE));
     }
     if header.title && !between {
-        let title = label(Text::data(look.title)).color(ink).truncate();
+        let title = label(Text::data(look.title)).color(ink).truncate().bold();
         let above = Rect {
             x: EDGE,
             width: sidebar.saturating_sub(2 * EDGE),
@@ -236,7 +237,7 @@ pub(super) fn place<M>(
             width: left.saturating_sub(sidebar + buttons),
             ..bar
         };
-        let name = label(name).color(Role::TextBright).truncate();
+        let name = label(name).color(Role::TextBright).truncate().bold();
         place_bar(name.id(PAGE), page, &mut placed);
     }
 

@@ -214,3 +214,57 @@ fn a_sidebar_goes_up_to_the_top_with_the_title_above_it() {
     ui.pointer(20, 20, Pointer::Press(Button::Primary));
     assert_eq!(ui.take_window_command(), Some(WindowCommand::Move));
 }
+
+/// One line of text, in bold or not.
+struct Line(bool);
+
+impl App for Line {
+    type Message = ();
+    fn title(&self) -> Text {
+        Text::data("Line") // i18n: data (test)
+    }
+    fn update(&mut self, (): ()) -> Task {
+        self.0 = true;
+        Task::None
+    }
+    fn view(&self) -> Element<'_, ()> {
+        let line = label(Text::data("Theme files")); // i18n: data (test)
+        if self.0 { line.bold() } else { line }
+    }
+    fn page_opened(&self, _page: &str) -> Option<()> {
+        Some(())
+    }
+}
+
+/// How much ink the line has.
+fn ink(ui: &mut Ui<Line>) -> u64 {
+    let mut pixels = vec![[0; 4]; SIZE.width * SIZE.height];
+    ui.paint(&mut pixels);
+    let above = |p: &[u8; 4]| u64::from(p[1].saturating_sub(Palette::NIGHT.background[1]));
+    pixels.iter().map(above).sum()
+}
+
+#[test]
+fn a_bold_text_has_more_ink_and_without_a_bold_font_it_is_as_the_others() {
+    let line = |fonts| {
+        let environment = Environment {
+            language: "en",
+            translations: &[("en", "")],
+            keyboard: Layout::Us,
+            palette: Palette::NIGHT,
+            fonts,
+        };
+        Ui::new(Line(false), environment, SIZE).unwrap()
+    };
+    let mut both = line(Vec::new());
+    let normal = ink(&mut both);
+    // The change alone paints it again.
+    both.set_page("bold");
+    assert!(ink(&mut both) > normal * 11 / 10);
+
+    let regular = include_bytes!("../../assets/fonts/NotoSans-Regular.ttf");
+    let mut one = line(vec![regular.as_slice().into()]);
+    assert_eq!(ink(&mut one), normal);
+    one.set_page("bold");
+    assert_eq!(ink(&mut one), normal);
+}

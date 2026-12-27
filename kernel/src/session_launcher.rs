@@ -230,10 +230,10 @@ pub(super) fn start(module: &'static Module) -> Result<Arc<Process>, StartError>
                 }
             }
         }
-        release_font();
+        release_fonts();
     }) {
         display::cancel_restart(compositor.id);
-        release_font();
+        release_fonts();
         return Err(StartError::Spawn(SpawnError::Thread(error)));
     }
     Ok(compositor)
@@ -309,36 +309,46 @@ fn powerbox_link() -> Option<(Object, &'static Module)> {
     Some((Object::Endpoint(endpoint), module))
 }
 
-/// The system's font as a boot module, and the name under which a program that draws text with the
+/// The system's fonts: the boot module, and the name under which a program that draws text with the
 /// toolkit gets it (ADR-0033 section 5).
-const FONT_FILE: &str = "font-regular.ttf";
-const FONT: &str = "font-regular";
+const FONTS: [(&str, &str); 2] = [("font-regular.ttf", "font-regular"), ("font-bold.ttf", "font-bold")];
+const REGULAR: usize = 0;
 const FONT_MAX: usize = 4 << 20;
-static FONT_OBJECT: Mutex<Option<Object>> = Mutex::new(None);
+static FONT_OBJECTS: Mutex<[Option<Object>; FONTS.len()]> = Mutex::new([const { None }; FONTS.len()]);
 
-/// The desktop is gone. The font's pages go when the last program that has them ends.
-pub(super) fn release_font() {
-    let font = FONT_OBJECT.lock().take();
-    drop(font);
+/// The desktop is gone. The fonts' pages go when the last program that has them ends.
+pub(super) fn release_fonts() {
+    let fonts = core::mem::replace(&mut *FONT_OBJECTS.lock(), [const { None }; FONTS.len()]);
+    drop(fonts);
 }
 
-/// Read access to the font. All programs map the same pages, made when the first one starts and kept while the
-/// desktop runs (`release_font`).
-pub(super) fn font_grant() -> Option<Grant<'static>> {
-    let made = FONT_OBJECT.lock().clone();
+/// Read access to a font. All programs map the same pages, made when the first one starts and kept while the
+/// desktop runs (`release_fonts`).
+fn font<'a>(at: usize) -> Option<Grant<'a>> {
+    let (file, name) = FONTS[at];
+    let made = FONT_OBJECTS.lock()[at].clone();
     let object = match made {
         Some(object) => object,
         None => {
-            let object = BootModuleGrant::find(FONT_FILE, FONT, FONT_MAX)?.shared()?;
-            FONT_OBJECT.lock().get_or_insert(object).clone()
+            let object = BootModuleGrant::find(file, name, FONT_MAX)?.shared()?;
+            FONT_OBJECTS.lock()[at].get_or_insert(object).clone()
         }
     };
-    Some(Grant { name: FONT, object, rights: rights::READ | rights::MAP, under: None, flags: 0 })
+    Some(Grant { name, object, rights: rights::READ | rights::MAP, under: None, flags: 0 })
+}
+
+/// The ordinary font only, for the worker that hands it on to Windows programs.
+pub(super) fn font_grant() -> Option<Grant<'static>> {
+    font(REGULAR)
+}
+
+fn font_grants<'a>() -> impl Iterator<Item = Grant<'a>> {
+    (0..FONTS.len()).filter_map(font)
 }
 
 /// Start the powerbox for a compositor that got the link: its end of the
 /// link, the unbadged `tfs-powerbox` sender (the whole user volume except
-/// the settings, and `GRANT`), settings read access and the font. A new one starts
+/// the settings, and `GRANT`), settings read access and the fonts. A new one starts
 /// with every compositor; the old one sees its link die and exits.
 fn start_powerbox(module: &'static Module, link: Object) {
     let files = match crate::fs::powerbox_grant("tfs-powerbox") {
@@ -351,13 +361,13 @@ fn start_powerbox(module: &'static Module, link: Object) {
     // GRANT: `CHOSEN` carries the chosen object's capability.
     let link = Grant { name: POWERBOX_COMPOSITOR, object: link, rights: rights::SEND | rights::GRANT, under: None, flags: 0 };
     let mut grants = alloc::vec::Vec::new();
-    if grants.try_reserve_exact(4).is_err() {
+    if grants.try_reserve_exact(5).is_err() {
         crate::println!("Powerbox not started: {:?}", StartError::NoMemory);
         return;
     }
     grants.extend([link, files]);
     grants.extend(crate::settings::read_grant());
-    grants.extend(font_grant());
+    grants.extend(font_grants());
     if let Err(error) = start_module(module, "", &grants) {
         crate::println!("Powerbox not started: {:?}", error);
     }
@@ -500,7 +510,7 @@ fn start_recorded(module: &'static Module, args: &str, grants: &[Grant], record:
     }
 }
 
-/// Start an app with its window capabilities, the system's font and the grants its manifest
+/// Start an app with its window capabilities, the system's fonts and the grants its manifest
 /// asks for (`GRANT_*`, ADR-0036): settings read access, the keyboard
 /// layout as its argument, the theme import worker, when `importer` runs, a log worker of its
 /// own, the package service, when `library` runs, the internet, when the network service runs, what the programs use,
@@ -511,9 +521,9 @@ pub(super) fn start_app(
     record: Option<&ChildRecordRef>,
 ) -> Result<Arc<Process>, StartError> {
     let mut grants = alloc::vec::Vec::new();
-    grants.try_reserve_exact(gui.len() + 8).map_err(|_| StartError::NoMemory)?;
+    grants.try_reserve_exact(gui.len() + 9).map_err(|_| StartError::NoMemory)?;
     grants.extend(gui.iter().map(|g| Grant { name: g.name, object: g.object.clone(), rights: g.rights, under: g.under, flags: g.flags }));
-    grants.extend(font_grant());
+    grants.extend(font_grants());
     if requested & GRANT_SETTINGS_READ != 0 {
         // Get and watch only (GUI-082): an app cannot change the theme or language.
         grants.extend(crate::settings::read_grant());
