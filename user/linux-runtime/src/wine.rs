@@ -15,8 +15,8 @@ const WINE: &[u8] = b"/app/bin/wine";
 /// Windows programs. The first start of all makes the user's `C:`. Wine itself waits only five minutes for that, and then starts
 /// the program without the files that are still missing, so it is a step of its own here. From the Apps menu there is no
 /// program to start, so there Wine shows its own window with the files.
-const TERMINAL: &[u8] =
-    b"[ -e \"$HOME/.wine/system.reg\" ] || { wine wineboot --init; wineserver -w; }
+const TERMINAL: &str =
+    "[ -e \"$HOME/.wine/system.reg\" ] || { wine wineboot --init; wineserver -w; }
 [ $# -gt 0 ] || set -- explorer
 wine \"$@\"
 status=$?
@@ -64,8 +64,8 @@ echo "$1" > "$HOME/.wine/toren-version"
 /// waits some seconds. On a slow or busy computer the program then goes on without, and never gets a window. So the desktop is
 /// started here, and has written down through what it draws before the first program starts. It ends a second after its last user,
 /// which can be while the next program still loads. So a `cmd` that waits for a key uses it as well. Its input ends when `starts`
-/// is empty: a minute after the last program that was started here. An installer that opens what it installed ends at once, and
-/// that one may need its time.
+/// is empty: a minute after `wine start` for the last program that was started here has ended. That waits for a program, but not
+/// for one that a shortcut names. An installer that opens what it installed ends at once, and that one may need its time.
 const START: &str = r#"
 exec 3<&0 </dev/null
 cd "$HOME/.wine/drive_c"
@@ -108,9 +108,17 @@ wineserver -w
 /// The word before Wine's version with which the desktop's worker asks for [`MAKE`]. Any other is for [`START`].
 const NEW: &[u8] = b"new";
 
-/// No notes about what Wine itself lacks, of which there are many. And no question at the first start whether to fetch
-/// Wine's parts for .NET and for web pages, which are packages of their own.
-pub const ENVIRONMENT: [&[u8]; 2] = [b"WINEDEBUG=fixme-all", b"WINEDLLOVERRIDES=mscoree,mshtml="];
+/// Wine's parts for .NET (Mono) and for web pages (Gecko) are packages of their own. Where one is missing, Wine would ask at the
+/// first start whether to fetch it, so it is told to do without.
+const PARTS: &str = r#"
+off=
+[ "$(ls -A /app/share/wine/mono 2>/dev/null)" ] || off=mscoree
+[ "$(ls -A /app/share/wine/gecko 2>/dev/null)" ] || off=$off,mshtml
+[ -z "$off" ] || export WINEDLLOVERRIDES="${off#,}="
+"#;
+
+/// No notes about what Wine itself lacks, of which there are many.
+pub const ENVIRONMENT: [&[u8]; 1] = [b"WINEDEBUG=fixme-all"];
 
 /// What Wine's folder has in it.
 const REGISTRY: &[u8] = b"user.reg";
@@ -133,15 +141,15 @@ pub fn makes_windows(args: &[&[u8]]) -> bool {
 /// command in a terminal.
 pub fn arguments(args: &[&[u8]], is_desktop: bool) -> Vec<Vec<u8>> {
     let (script, given) = match is_desktop {
-        true if makes_windows(args) => ([SHARE, MAKE].concat().into_bytes(), 2),
-        true => ([SHARE, START].concat().into_bytes(), 2),
-        false => (TERMINAL.to_vec(), 1),
+        true if makes_windows(args) => ([PARTS, SHARE, MAKE].concat(), 2),
+        true => ([PARTS, SHARE, START].concat(), 2),
+        false => ([PARTS, TERMINAL].concat(), 1),
     };
     let given = args.iter().skip(given).map(|arg| arg.to_vec());
     [
         b"/usr/bin/sh".to_vec(),
         b"-c".to_vec(),
-        script,
+        script.into_bytes(),
         b"wine".to_vec(),
     ]
     .into_iter()
