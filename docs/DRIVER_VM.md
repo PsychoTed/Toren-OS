@@ -15,7 +15,7 @@ A Linux guest needs these things that Toren does not have:
 | Missing | Where | Today |
 |---|---|---|
 | A guest image | `tools/driver-vm` | Kernel, init program and Wi-Fi login build and run in QEMU. `fetch-firmware.sh` gets the firmware for the Surface Pro 2's Wi-Fi |
-| Handing over a real USB device | `xhci-driver` | Works with QEMU's network adapter and the Surface Pro 2's Wi-Fi ("USB devices" below) |
+| Handing over a real USB device | `xhci-driver` | Works with QEMU's network adapter and the Surface Pro 2's Wi-Fi; 721 other adapters are known but not tried ("USB devices" below) |
 | IOMMU: DMA and interrupt remapping, function reset | kernel | DMA and interrupts are checked for Toren's own drivers, with Intel's and AMD's. Groups are known and a stuck device is reset. No card can be lent yet |
 
 The guest keeps x87/SSE only (AVX stays hidden), which 64-bit Linux accepts.
@@ -117,8 +117,8 @@ until Toren restarts.
 
 ## USB devices
 
-`xhci-driver` hands over one device, and only a kind that is on a short list in `user/xhci-driver/src/forward.rs`. It does
-so only when the boot medium has a guest; otherwise it uses what it can itself.
+`xhci-driver` hands over one device, and only one whose vendor and product are on a list ("Which USB adapters" below). An
+adapter that Toren has a driver for it keeps itself, and without a guest on the boot medium it hands over nothing.
 
 ```text
 Linux: driver, vhci-hcd -- init program -- virtio port `usb` | vm-host -- user/usb-link.rs -- xhci-driver -- device
@@ -129,7 +129,7 @@ Linux: driver, vhci-hcd -- init program -- virtio port `usb` | vm-host -- user/u
   controller and has tests with arbitrary input (`forward.rs`); the controller's side is
   `target/endpoint0/forward.rs`.
 * **The guest names an endpoint and a length, never an address.** Every byte is copied through a buffer of the USB
-  driver, one page for each endpoint. An endpoint that the device does not have is answered with an error, and a message
+  driver: 64 KiB for each of the first three endpoints that receive bulk data, and one page for each other. An endpoint that the device does not have is answered with an error, and a message
   that makes no sense ends the connection.
 * **Three requests are more than data:** choosing a configuration, choosing an interface's setting and clearing a halted
   endpoint. For them the driver also tells the controller to start those endpoints over, as the device does. Setting the
@@ -138,9 +138,10 @@ Linux: driver, vhci-hcd -- init program -- virtio port `usb` | vm-host -- user/u
 * **A USB driver that is started again** (`log save`) offers its device anew. `vm-host` knows the driver by the badge of
   its capability, and unplugs the old device first.
 
-Limits today: one device at a time, up to USB 2 speed; bulk, interrupt-in and control transfers, the last ones only
-with data from the device; one transfer of at most 4 KiB on each endpoint at a time. A control request that the
-device does not answer holds up the keyboard on the same controller for up to two seconds.
+Limits today: one device at a time; bulk, interrupt-in and control transfers; one transfer on each endpoint at a time, of
+at most 64 KiB in and 4 KiB out for bulk data, and 1 KiB of control data to the device. A control request that the
+device does not answer holds up the keyboard on the same controller for up to two seconds. USB 3 speed is written but not
+tried: QEMU's network adapter has USB 2 speed at most.
 
 In QEMU with emulated virtualization and one CPU, ping took 7 to 26 ms this way, against 0.6 ms with Toren's own driver
 for the same adapter. Nothing waits for a clock there: the answer passes the guest in four steps of 1 to 4 ms, which is
@@ -154,6 +155,29 @@ host with them. Toren therefore runs guests on another CPU than the first when i
 0x40000000 says `TCGT`) and has more than one CPU. With a flood of packets to the USB adapter, on four QEMU at a time, 3
 of 4 guests ended within two minutes on a QEMU with tracing built in; none of 4 did in four minutes with only the error
 in QEMU corrected, and none of 4 with an uncorrected QEMU and Toren's change. Real CPUs and KVM do not have the error.
+
+### Which USB adapters
+
+The list is `user/xhci-driver/src/adapters.rs`: the numbers that these drivers know in Linux 6.18. It is a list and no guess
+from the device's class, because a fingerprint reader or a security key also calls its class its maker's own, and must
+never reach Linux.
+
+| Kind | Linux drivers | Tried |
+|---|---|---|
+| Wired, Realtek RTL8152 to RTL8156 | `r8152` | no |
+| Wired, ASIX | `asix`, `ax88179_178a` | no |
+| Wired, Microchip LAN75xx, LAN95xx, LAN78xx | `smsc75xx`, `smsc95xx`, `lan78xx` | no |
+| Wired, Aquantia AQC111 and Davicom DM9601 | `aqc111`, `dm9601` | no |
+| Wi-Fi, Marvell 88W8797 | `mwifiex_usb` | Surface Pro 2, 2026-12-22 |
+| Wi-Fi, Realtek | `rtl8xxxu`, `rtw88` | no |
+| Wi-Fi, Ralink and MediaTek | `rt2800usb`, `mt7601u`, `mt76x0u`, `mt76x2u`, `mt7921u` | no |
+
+"No" means that Linux's own driver and its firmware are in the guest, and that nobody has seen it work in Toren. What does not
+work or is left out:
+
+* **Adapters that first show up as a CD with Windows drivers,** until something tells them to change over. Nothing in Toren does.
+* **Adapters whose description is longer than 1024 bytes.**
+* **Realtek's Wi-Fi 6 and 7 (`rtw89`), MediaTek's Wi-Fi 7 (`mt7925u`) and Atheros (`ath9k_htc`):** their firmware is not in the guest.
 
 ## Network cards on PCI
 
@@ -170,6 +194,31 @@ and the guest starts at boot with its 64 MiB ([ADR-0067](adr/0067-lending-a-netw
 * `hwinfo` says why a card is not lent, and the log which device is in the way. If the reset failed, `log hw all` has the card's registers
   from before and after it.
 * A network card that nobody else has is used like the one on USB: the same frames, the same link to `net-service`.
+
+### Which cards
+
+| Maker | Linux driver | Tried |
+|---|---|---|
+| Realtek 1 to 10 Gbit | `r8169` | RTL8168H in an Asus GL753VD, 2026-12-27 |
+| Intel 1 and 2.5 Gbit | `e1000e`, `igb`, `igc` | `igb` in QEMU |
+| Intel 10 Gbit | `ixgbe` | no |
+| Aquantia and Marvell 1 to 10 Gbit | `atlantic` | no |
+| Atheros and Killer | `alx`, `atl1c` | no |
+| Marvell Yukon 2 | `sky2` | no |
+
+"No" means that Linux's own driver is in the guest, and that its source needs nothing that the imitated bus lacks (one old
+revision in `atl1c` wants to change a setting that it cannot reach). Nobody has seen it work in Toren. Left out:
+
+* **Broadcom (`tg3`, `bnx2`) and Nvidia (`forcedeth`)** write settings to the card's real configuration, which the guest cannot reach.
+* **Cards that only have the old kind of interrupt** (Intel's `e1000`, Realtek's RTL8139, Atheros' `atl1e`): Toren needs MSI.
+* **Server cards above 10 Gbit.**
+
+**Built-in Wi-Fi is not lent yet.** The guest has the drivers for Intel (`iwlwifi`), Realtek (`rtw88`) and MediaTek (`mt76x2e`, `mt7921e`), and
+firmware for Intel's 7265, for Realtek's cards, and for MediaTek's MT7612 and MT7921. All of Intel's firmware up to Wi-Fi 6 is 12.5 MB
+packed and 30 MB unpacked: more than fits into the guest beside the rest, so it has to get only what the card in the computer needs.
+
+**With several cards** Linux passes on the frames of one: a wired one with a cable, then a Wi-Fi card that has joined a network, then the others. Of equal
+ones it keeps the one it has. Each has its own address, so Toren asks for a new one when the card changes.
 
 ## Wi-Fi
 
@@ -248,11 +297,11 @@ Measured on 2026-12-22:
 
 | Part | Size |
 |---|---|
-| Kernel with eight USB network drivers | 2.2 MB; 2.5 MB with those for wired cards on PCI (2026-12-26) |
+| Kernel with eight USB network drivers | 2.2 MB; 2.5 MB with four drivers for wired cards on PCI (2026-12-26); 2.7 MB with nine, nine more for wired adapters on USB; 2.9 MB with Wi-Fi on USB from Realtek and Ralink, and 3.2 MB with Wi-Fi on PCI from Intel, Realtek and MediaTek (2026-12-27) |
 | RAM disk with the init program | 0.2 MB |
 | Wi-Fi login program, compressed | 2.4 MB, most of it unused parts of OpenSSL; can probably shrink |
 | Firmware those drivers can ask for, compressed | 1.9 MiB, without the Atheros file (not found in the maker's package) and the radio rules table |
-| **Guest for Wi-Fi on USB** | **about 7 MB**; 5.2 MB with the one firmware file it has today |
+| **Guest for Wi-Fi on USB** | **about 7 MB**; 8.3 MB with the firmware of the Marvell, Realtek, Ralink and MediaTek cards that its drivers know, and Intel's 7265 (5.0 MB unpacked, 2026-12-27) |
 | Firmware for *all* Wi-Fi cards, whole Ubuntu packages | 195 MiB (Intel 97, Qualcomm 47, MediaTek 27, Broadcom 11, Marvell 7, Realtek 7) |
 
 So the first step costs the ISO almost nothing. The large number belongs to PCIe cards (step 8), and even

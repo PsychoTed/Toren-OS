@@ -32,14 +32,42 @@ pub fn attribute(name: &str, attribute: &str) -> Option<String> {
     Some(text.trim().to_owned())
 }
 
-/// The card with (`true`) or without the driver that leads to Toren.
-pub fn find(to_toren: bool) -> Option<Card> {
+/// How much a card is worth to Toren, more first: a cable, a Wi-Fi network that is joined, a wired card without a
+/// cable, a Wi-Fi card. Linux knows of a cable only when the card is switched on.
+pub fn worth(name: &str) -> u8 {
+    let connected = attribute(name, "carrier").as_deref() == Some("1");
+    let wired = !fs::exists(format!("/sys/class/net/{name}/phy80211")).unwrap_or(false);
+    u8::from(connected) << 1 | u8::from(wired)
+}
+
+/// The best of the real cards, all of which are switched on. Of equal ones `current` stays.
+pub fn best(current: Option<&str>) -> Option<Card> {
+    let cards = cards(false);
+    for card in &cards {
+        // One that is just disappearing cannot be.
+        let _ = switch_on(card);
+    }
+    cards
+        .into_iter()
+        // The last of equal ones wins, so the first by name comes last.
+        .rev()
+        .max_by_key(|card| (worth(&card.name), current == Some(&card.name)))
+}
+
+/// The card that leads to Toren.
+pub fn to_toren() -> Option<Card> {
+    cards(true).into_iter().next()
+}
+
+/// The cards with (`true`) or without the driver that leads to Toren, by name.
+fn cards(to_toren: bool) -> Vec<Card> {
     let mut names: Vec<String> = fs::read_dir("/sys/class/net")
-        .ok()?
+        .into_iter()
+        .flatten()
         .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
         .collect();
     names.sort();
-    names.into_iter().find_map(|name| {
+    let card = |name: String| {
         // The loopback device has no driver.
         let driver = fs::read_link(format!("/sys/class/net/{name}/device/driver")).ok()?;
         if driver.ends_with(TO_TOREN) != to_toren {
@@ -50,7 +78,18 @@ pub fn find(to_toren: bool) -> Option<Card> {
             mac: attribute(&name, "address")?,
             name,
         })
-    })
+    };
+    names.into_iter().filter_map(card).collect()
+}
+
+fn switch_on(card: &Card) -> io::Result<()> {
+    if attribute(&card.name, "flags")
+        .and_then(|flags| u32::from_str_radix(flags.trim_start_matches("0x"), 16).ok())
+        .is_some_and(|flags| flags & libc::IFF_UP as u32 != 0)
+    {
+        return Ok(());
+    }
+    open(card, false).map(drop)
 }
 
 /// A raw socket on `card`, with the card switched on. `everything`: also frames to other
