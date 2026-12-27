@@ -25,6 +25,7 @@ const SPACING: u32 = 4;
 const MARGIN: u32 = 3;
 
 const FACE: &str = "toren-title-bar";
+const SIDE: &str = "toren-sidebar";
 const TITLE: &str = "toren-title";
 
 pub(super) const TEXTS: &[(&str, &str)] = &[
@@ -44,6 +45,7 @@ pub struct Header<'a, M> {
     start: Vec<Element<'a, M>>,
     end: Vec<Element<'a, M>>,
     title: bool,
+    sidebar: u32,
 }
 
 impl<M> Default for Header<'_, M> {
@@ -59,6 +61,7 @@ impl<'a, M> Header<'a, M> {
             start: Vec::new(),
             end: Vec::new(),
             title: true,
+            sidebar: 0,
         }
     }
 
@@ -71,6 +74,14 @@ impl<'a, M> Header<'a, M> {
     /// Elements before the window buttons.
     pub fn end(mut self, elements: Vec<Element<'a, M>>) -> Self {
         self.end = elements;
+        self
+    }
+
+    /// The view has a sidebar at its left edge, this wide in logical pixels.
+    /// The bar goes on above it in the same colour, with the title there,
+    /// and the app's elements stand beside it.
+    pub fn sidebar(mut self, width: u32) -> Self {
+        self.sidebar = width;
         self
     }
 
@@ -137,23 +148,33 @@ pub(super) struct Look<'a> {
 /// and the window buttons, which go after it so that Tab comes to them last.
 pub(super) fn place<M>(
     header: Header<'_, M>,
-    width: u32,
+    window: Rect,
     look: &Look<'_>,
 ) -> (Vec<Placed<M>>, Vec<Placed<M>>) {
+    let width = window.width;
     let bar = Rect {
-        x: 0,
-        y: 0,
-        width,
         height: HEADER_HEIGHT,
+        ..window
     };
+    let sidebar = header.sidebar.min(width);
     let buttons = WindowButton::ALL.len() as u32 * BUTTON + EDGE;
     let left = width.saturating_sub(buttons);
 
     let mut placed = Vec::new();
-    let face = Element::from(face(width, look)).id(FACE);
+    let face = Element::from(face(width, sidebar != 0, look)).id(FACE);
     place_bar(face, bar, &mut placed);
+    if sidebar != 0 {
+        let side = Rect {
+            width: sidebar,
+            ..window
+        };
+        let (wide, high) = (sidebar as f32, window.height as f32);
+        let face = canvas(wide, high).background(Role::Surface);
+        place_bar(Element::from(face).id(SIDE), side, &mut placed);
+    }
 
-    let title = if header.title { look.title } else { "" };
+    let between = header.title && sidebar == 0;
+    let title = if between { look.title } else { "" };
     let ink = if look.focused {
         Role::TextBright
     } else {
@@ -161,7 +182,7 @@ pub(super) fn place<M>(
     };
     let mut items = header.start;
     // Between the two sides, unless something there already takes the room.
-    if header.title || items.iter().all(|item| item.length != Length::Fill) {
+    if between || items.iter().all(|item| item.length != Length::Fill) {
         items.push(
             label(Text::data(title))
                 .align(Align::Start)
@@ -172,14 +193,15 @@ pub(super) fn place<M>(
         );
     }
     items.extend(header.end);
+    let start = sidebar + EDGE;
     let room = Rect {
-        x: EDGE,
+        x: start,
         y: MARGIN,
-        width: left.saturating_sub(EDGE + SPACING),
+        width: left.saturating_sub(start + SPACING),
         height: HEADER_HEIGHT - 2 * MARGIN,
     };
     place_bar(row(items).spacing(SPACING), room, &mut placed);
-    if header.title {
+    if between {
         for placed in &mut placed {
             if placed.key == WidgetKey::Id(TITLE) {
                 centre(&mut placed.rect, look.title_width, width);
@@ -187,6 +209,15 @@ pub(super) fn place<M>(
         }
     } else {
         placed.retain(|placed| placed.key != WidgetKey::Id(TITLE));
+    }
+    if header.title && !between {
+        let title = label(Text::data(look.title)).color(ink).truncate();
+        let above = Rect {
+            x: EDGE,
+            width: sidebar.saturating_sub(2 * EDGE),
+            ..bar
+        };
+        place_bar(title.id(TITLE), above, &mut placed);
     }
 
     let mut after = Vec::new();
@@ -214,7 +245,7 @@ pub(super) fn place<M>(
 
 /// Whether a widget only paints the bar: nothing to tell about it.
 pub(super) fn is_face(key: &WidgetKey) -> bool {
-    *key == WidgetKey::Id(FACE)
+    [FACE, SIDE].iter().any(|id| *key == WidgetKey::Id(id))
 }
 
 /// Text this wide in the middle of the window, or as near as `room` allows.
@@ -225,9 +256,10 @@ fn centre(room: &mut Rect, text: u32, window: u32) {
     room.width = text;
 }
 
-fn face<M>(width: u32, look: &Look<'_>) -> Canvas<M> {
+fn face<M>(width: u32, sidebar: bool, look: &Look<'_>) -> Canvas<M> {
     let high = HEADER_HEIGHT as f32;
-    let role = if look.focused {
+    // Beside a sidebar the bar is a part of the view.
+    let role = if look.focused && !sidebar {
         Role::Surface
     } else {
         Role::Background

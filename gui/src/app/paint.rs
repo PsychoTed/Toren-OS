@@ -111,6 +111,86 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// A filled rectangle with round corners.
+    pub fn round(&mut self, rect: Rect, radius: u32, rgb: [u8; 3]) {
+        let radius = radius.min(rect.width / 2).min(rect.height / 2);
+        let straight = rect.height - 2 * radius;
+        self.fill(
+            Rect {
+                y: rect.y + radius,
+                height: straight,
+                ..rect
+            },
+            rgb,
+        );
+        for y in [rect.y, rect.y + radius + straight] {
+            let ends = Rect {
+                y,
+                height: radius,
+                ..rect
+            };
+            self.fill(
+                Rect {
+                    x: rect.x + radius,
+                    width: rect.width - 2 * radius,
+                    ..ends
+                },
+                rgb,
+            );
+            for x in [rect.x, rect.x + rect.width - radius] {
+                let corner = Rect {
+                    x,
+                    width: radius,
+                    ..ends
+                };
+                self.cover(corner, rgb, |x, y| coverage(rect, radius, x, y));
+            }
+        }
+    }
+
+    /// A `thickness`-pixel frame with round corners just inside `rect`.
+    pub fn ring(&mut self, rect: Rect, radius: u32, thickness: u32, rgb: [u8; 3]) {
+        let radius = radius.min(rect.width / 2).min(rect.height / 2);
+        let t = thickness.min(rect.width / 2).min(rect.height / 2);
+        let end = radius.max(t);
+        let inner = Rect {
+            x: rect.x + t,
+            y: rect.y + t,
+            width: rect.width - 2 * t,
+            height: rect.height - 2 * t,
+        };
+        let hole = radius.saturating_sub(t);
+        for y in [rect.y, (rect.y + rect.height).saturating_sub(end)] {
+            let band = Rect {
+                y,
+                height: end,
+                ..rect
+            };
+            self.cover(band, rgb, |x, y| {
+                let inside = coverage(inner, hole, x, y);
+                coverage(rect, radius, x, y).saturating_sub(inside)
+            });
+        }
+        for x in [rect.x, rect.x + rect.width - t] {
+            let side = Rect {
+                x,
+                y: rect.y + end,
+                width: t,
+                height: rect.height.saturating_sub(2 * end),
+            };
+            self.fill(side, rgb);
+        }
+    }
+
+    fn cover(&mut self, rect: Rect, rgb: [u8; 3], alpha: impl Fn(u32, u32) -> u8) {
+        let (x0, y0, x1, y1) = self.rows(rect);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                self.blend(x as i32, y as i32, rgb, alpha(x as u32, y as u32));
+            }
+        }
+    }
+
     /// Blend a coverage value of `rgb` over the opaque pixel at (x, y).
     fn blend(&mut self, x: i32, y: i32, rgb: [u8; 3], alpha: u8) {
         let (Ok(x), Ok(y)) = (usize::try_from(x), usize::try_from(y)) else {
@@ -130,6 +210,34 @@ impl<'a> Canvas<'a> {
         pixel[3] = 255;
     }
 }
+
+/// How much of pixel (x, y) a rectangle with round corners covers, 0 to 255:
+/// how many of 16 points in the pixel are inside.
+fn coverage(rect: Rect, radius: u32, x: u32, y: u32) -> u8 {
+    let outside = |at: u32, start: u32, length: u32| at < start || at >= start + length;
+    if outside(x, rect.x, rect.width) || outside(y, rect.y, rect.height) {
+        return 0;
+    }
+    // From the nearer edge, in eighths of a pixel.
+    let depth = |at: u32, start: u32, length: u32| (at - start).min(start + length - 1 - at) * 8;
+    let (dx, dy) = (depth(x, rect.x, rect.width), depth(y, rect.y, rect.height));
+    let r = radius * 8;
+    if dx >= r || dy >= r {
+        return 255;
+    }
+    let mut inside = 0u32;
+    for py in (1..8).step_by(2) {
+        for px in (1..8).step_by(2) {
+            let (ex, ey) = (r.saturating_sub(dx + px), r.saturating_sub(dy + py));
+            inside += u32::from(ex * ex + ey * ey <= r * r);
+        }
+    }
+    (inside * 255 / 16) as u8
+}
+
+/// The round corners of buttons and rows, and of menus, in logical pixels.
+const ROUND: u32 = 6;
+const MENU_ROUND: u32 = 8;
 
 pub(crate) struct TextEngine {
     fonts: FontSystem,
@@ -285,6 +393,7 @@ pub(crate) fn widget<M>(
     let rect = scaled_rect(placed.rect, scale);
     // At least one physical pixel apart, more at higher scales.
     let gap = scaled(1, scale).max(1);
+    let round = scaled(ROUND, scale);
     match &placed.widget {
         Widget::Label { .. } => text.draw(
             canvas,
@@ -313,9 +422,9 @@ pub(crate) fn widget<M>(
                 width: rect.width.saturating_sub(2 * gap),
                 height: rect.height.saturating_sub(2 * gap),
             };
-            canvas.fill(face_rect, palette.color(face));
+            canvas.round(face_rect, round, palette.color(face));
             if focused || pressed {
-                canvas.border(face_rect, scaled(2, scale).max(2), palette.accent);
+                canvas.ring(face_rect, round, scaled(2, scale).max(2), palette.accent);
             }
             // The box: a line high, at the start of the text, ticked by a
             // filled square in the accent (shape, not colour alone).
@@ -327,8 +436,9 @@ pub(crate) fn widget<M>(
                 width: side,
                 height: side,
             };
-            canvas.fill(mark, palette.color(Role::Background));
-            canvas.border(mark, scaled(2, scale).max(1), palette.color(ink));
+            let corner = scaled(4, scale);
+            canvas.round(mark, corner, palette.color(Role::Background));
+            canvas.ring(mark, corner, scaled(2, scale).max(1), palette.color(ink));
             if *checked {
                 let inset = side / 4;
                 canvas.fill(
@@ -360,10 +470,14 @@ pub(crate) fn widget<M>(
             union(face_rect, ink)
         }
         Widget::Button { selected, .. } => {
-            let (face, ink) = match (placed.focusable(), pressed || *selected) {
-                (false, _) => (Role::Surface, Role::TextDim),
-                (true, true) => (Role::Accent, Role::Background),
-                (true, false) => (Role::SurfaceRaised, Role::TextBright),
+            let on = pressed || *selected;
+            let (face, ink) = match (placed.focusable(), on, placed.flat) {
+                (false, _, true) => (None, Role::TextDim),
+                (false, _, false) => (Some(Role::Surface), Role::TextDim),
+                (true, true, true) => (Some(Role::SurfaceRaised), Role::TextBright),
+                (true, false, true) => (None, placed.color),
+                (true, true, false) => (Some(Role::Accent), Role::Background),
+                (true, false, false) => (Some(Role::SurfaceRaised), Role::TextBright),
             };
             // One pixel of the background between neighbouring buttons.
             let face_rect = Rect {
@@ -372,9 +486,11 @@ pub(crate) fn widget<M>(
                 width: rect.width.saturating_sub(2 * gap),
                 height: rect.height.saturating_sub(2 * gap),
             };
-            canvas.fill(face_rect, palette.color(face));
+            if let Some(face) = face {
+                canvas.round(face_rect, round, palette.color(face));
+            }
             if focused {
-                canvas.border(face_rect, scaled(2, scale).max(2), palette.accent);
+                canvas.ring(face_rect, round, scaled(2, scale).max(2), palette.accent);
             }
             let ink = text.draw(
                 canvas,
@@ -587,27 +703,30 @@ pub(crate) fn list<M>(
         return;
     };
     let [face, mark] = pieces;
-    if let Some(rect) = face.bounds {
-        window.fill(rect, palette.surface);
+    let round = scaled(ROUND, scale);
+    if let (Some(rect), false) = (face.bounds, placed.flat) {
+        window.round(rect, round, palette.surface);
     }
     if let Some(handle) = list.view.handle(placed.rect) {
-        window.fill(scaled_rect(handle, scale), palette.text_dim);
+        window.round(scaled_rect(handle, scale), round, palette.text_dim);
     }
     let Some(rect) = mark.bounds else {
         return;
     };
     let line = scaled(2, scale).max(2);
     if list_mark(placed).is_some() {
-        window.fill(rect, palette.surface_raised);
+        window.round(rect, round, palette.surface_raised);
         // A bar at the start of the row too, not colour alone.
         let bar = Rect {
+            y: rect.y + rect.height / 4,
             width: scaled(3, scale).max(2).min(rect.width),
+            height: rect.height - 2 * (rect.height / 4),
             ..rect
         };
-        window.fill(bar, palette.accent);
+        window.round(bar, round, palette.accent);
     }
     if focused {
-        window.border(rect, line, palette.accent);
+        window.ring(rect, round, line, palette.accent);
     }
 }
 
@@ -626,8 +745,9 @@ pub(crate) fn menu(
     };
     let clip = window.clip();
     if let Some(rect) = face.bounds {
-        window.fill(rect, palette.surface);
-        window.border(rect, scaled(1, scale).max(1), palette.text_dim);
+        let round = scaled(MENU_ROUND, scale);
+        window.round(rect, round, palette.surface);
+        window.ring(rect, round, scaled(1, scale).max(1), palette.text_dim);
     }
     let (size, line_height) = TextSize::Body.metrics();
     let factor = scale as f32 / 100.0;
@@ -652,7 +772,7 @@ pub(crate) fn menu(
             (true, false) => (palette.text_bright, palette.text_dim),
         };
         if menu.is_active(at) {
-            window.fill(rect, palette.accent);
+            window.round(rect, scaled(ROUND, scale), palette.accent);
         }
         let inner = scaled_rect(line.inner(), scale);
         let mut window = window.clipped(rect);
