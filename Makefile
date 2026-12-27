@@ -67,7 +67,12 @@ USER_WORKSPACE_PROGRAMS := ipc-demo-server ipc-demo-client gui-control-server gu
 DRIVER_VM ?= vendor/driver-vm
 DRIVER_VM_GUEST := driver-vm-linux driver-vm-ramdisk
 USER_WORKSPACE_PROGRAMS += vm-host
+# The apps that the installer puts on the disk, by their ids on Flathub (tools/app-bundle). They are about 330 MB, so CI leaves
+# them out, and so does `make LINUX_APPS=`.
+LINUX_APPS ?= $(if $(CI),,org.winehq.Wine)
+LINUX_APPS_BUNDLE ?= vendor/linux-apps.bundle
 iso-selftest iso-hwtest: DRIVER_VM :=
+iso-selftest iso-hwtest: LINUX_APPS :=
 # Built on their own they leave the images of `make iso` alone, which tests/run.sh compares with
 # what the installer wrote.
 iso-selftest iso-hwtest: SYSTEM_IMAGE := build/system-test.img
@@ -106,7 +111,7 @@ $(warning No wallpaper in $(WALLPAPER_THEME): the desktop gets its solid backgro
 endif
 endif
 endif
-# Keep only module entries for wallpaper assets and the driver VM if they are actually packaged.
+# Keep only module entries for wallpaper assets, the driver VM and the apps if they are actually packaged.
 # An installed disk takes language and keyboard layout from toren/boot.conf (ADR-0028), which
 # the installer writes: the default entries leave them off the boot line, which would win. The file
 # lies in the disk's first partition, the selector, and not in the system slot (ADR-0058).
@@ -116,7 +121,7 @@ boot_conf_config = sed -e 's/^\(    cmdline:.*\)lang=en keymap=us */\1/' -e '/^ 
 # Expand the `# apps` line of every boot entry into one module per app manifest.
 apps_config = awk -v apps="$(APP_PROGRAMS) $(APP_SERVICES)" '/^    \# apps: /{ n = split(apps, a, " "); \
 	for (i = 1; i <= n; i++) print "    module_path: boot():/boot/user/" a[i]; next } 1'
-wallpaper_config = sed $(if $(WALLPAPER_PNG),,-e '/module_path:.*\/wallpaper\.png$$/d' -e '/module_path:.*\/image-decoder$$/d') $(if $(WALLPAPER_OVERLAY),,-e '/module_path:.*\/overlay\.png$$/d') $(if $(DRIVER_VM),,-e '/module_path:.*\/vm-host$$/d' -e '/module_path:.*\/driver-vm-[a-z]*$$/d') -e ''
+wallpaper_config = sed $(if $(WALLPAPER_PNG),,-e '/module_path:.*\/wallpaper\.png$$/d' -e '/module_path:.*\/image-decoder$$/d') $(if $(WALLPAPER_OVERLAY),,-e '/module_path:.*\/overlay\.png$$/d') $(if $(DRIVER_VM),,-e '/module_path:.*\/vm-host$$/d' -e '/module_path:.*\/driver-vm-[a-z]*$$/d') $(if $(LINUX_APPS),,-e '/module_path:.*\/linux-apps\.bundle$$/d') -e ''
 # The target has no vector registers for the compiler: AVX2 code in curve25519-dalek crashes it, and
 # libcrux would build its own (user/toren-tls).
 USER_RUSTFLAGS := -C relocation-model=pic --cfg curve25519_dalek_backend="serial"
@@ -134,7 +139,7 @@ PACKED := build/packed
 SYMBOLS := build/symbols/$(or $(TOREN_COMMIT),unknown)
 QEMU_FLAGS := -M q35 -cpu max -m 512M -cdrom $(ISO) -no-reboot
 
-.PHONY: all driver-vm-guest user user-sse test-fetch test-packages test-updater update-file installer esp-image kernel kernel-selftest kernel-cases iso iso-selftest iso-hwtest img-hwtest pack-iso test-secure-boot run run-selftest run-uefi run-serial check-arm user-arm test-arm run-arm kernel-lint app-docs test test-build-checks metrics metrics-add \
+.PHONY: all driver-vm-guest linux-apps user user-sse test-fetch test-packages test-updater update-file installer esp-image kernel kernel-selftest kernel-cases iso iso-selftest iso-hwtest img-hwtest pack-iso test-secure-boot run run-selftest run-uefi run-serial check-arm user-arm test-arm run-arm kernel-lint app-docs test test-build-checks metrics metrics-add \
         changelog-check changelog-preview changelog-release test-virtual-guest test-virtual-guest-extended test-virtual-guest-restrictions test-virtual-machine \
         test-virtual-guest-emulated test-driver-vm test-driver-vm-emulated test-driver-vm-wifi test-driver-vm-wifi-panel test-driver-vm-attack clean
 
@@ -232,6 +237,11 @@ esp-image: kernel user driver-vm-guest $(ISO_LIMINE) $(if $(SECURE_BOOT_KEY),sel
 driver-vm-guest:
 	$(if $(DRIVER_VM),tools/driver-vm/fetch-guest.sh $(DRIVER_VM))
 
+# Asks Flathub for newer ones at most once a day.
+linux-apps:
+	$(if $(LINUX_APPS),mkdir -p $(dir $(LINUX_APPS_BUNDLE)))
+	$(if $(LINUX_APPS),cargo run --quiet --locked --release --manifest-path tools/app-bundle/Cargo.toml -- $(LINUX_APPS_BUNDLE) $(LINUX_APPS))
+
 # `fetch` that trusts an authority of toren-tls's tests, for the case `usb-net` (tests/run.sh), as the file TEST_FETCH.
 test-fetch:
 	RUSTFLAGS='$(USER_RUSTFLAGS)' cargo build --locked --manifest-path user/Cargo.toml --release --target $(USER_TARGET) --target-dir build/test-fetch -p fetch --features test-authority
@@ -298,11 +308,14 @@ define make_iso
 	$(if $(DRIVER_VM),mkdir -p $(2)/licenses)
 	$(if $(DRIVER_VM),cp $(addprefix $(DRIVER_VM)/,$(DRIVER_VM_GUEST)) $(2)/boot/user/)
 	$(if $(DRIVER_VM),cp $(DRIVER_VM)/driver-vm-licenses.txt $(2)/licenses/driver-vm.txt)
+	$(if $(LINUX_APPS),mkdir -p $(2)/licenses)
+	$(if $(LINUX_APPS),cp $(LINUX_APPS_BUNDLE) $(2)/boot/user/linux-apps.bundle)
+	$(if $(LINUX_APPS),cp tools/app-bundle/licenses.txt $(2)/licenses/linux-apps.txt)
 	$(call pack_iso,$(2),$(3))
 	@echo "Done: $(3)"
 endef
 
-iso: kernel user installer driver-vm-guest $(ISO_LIMINE)
+iso: kernel user installer driver-vm-guest linux-apps $(ISO_LIMINE)
 	$(call make_iso,$(KERNEL),$(ISO_ROOT),$(ISO),$(SYMBOLS))
 
 # An ISO of the folder ISO_ROOT as it is, for tests that change what is in it.

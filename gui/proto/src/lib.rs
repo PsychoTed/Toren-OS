@@ -19,7 +19,7 @@ pub mod toolkit;
 use libtoren::wire::{DecodeError, HEADER_SIZE, Packet, header};
 
 pub const PROTOCOL: u16 = 2;
-pub const VERSION: u16 = 21;
+pub const VERSION: u16 = 22;
 /// The largest message in either direction: a pick request (three words,
 /// a name, a filter label and an extension list).
 pub const MAX_ENCODED: usize = HEADER_SIZE
@@ -149,6 +149,9 @@ pub struct SizeSpec {
     /// The app handles Esc itself, so Esc does not leave fullscreen; F11
     /// always does.
     pub uses_escape: bool,
+    /// The app draws its title bar itself, with the window buttons in it
+    /// (protocol 22, ADR-0070). Decided when the window opens.
+    pub own_title: bool,
 }
 
 impl SizeSpec {
@@ -167,6 +170,7 @@ impl SizeSpec {
             height: 0,
         },
         uses_escape: false,
+        own_title: false,
     };
 
     /// Nonzero sides within [`MAX_LOGICAL_SIDE`], and min <= default <=
@@ -416,7 +420,7 @@ impl ClientMessage {
                     pair(spec.default.width, spec.default.height),
                     pair(spec.min.width, spec.min.height),
                     pair(spec.max.width, spec.max.height),
-                    u64::from(spec.uses_escape),
+                    u64::from(spec.uses_escape) | u64::from(spec.own_title) << 1,
                 ],
             ),
             ClientEvent::RequestState(state) if requestable(state) => {
@@ -489,13 +493,10 @@ impl ClientMessage {
                     default: size(default),
                     min: size(min),
                     max: size(max),
-                    uses_escape: match flags {
-                        0 => false,
-                        1 => true,
-                        _ => return Err(DecodeError::Value),
-                    },
+                    uses_escape: flags & 1 != 0,
+                    own_title: flags & 2 != 0,
                 };
-                if !spec.valid() {
+                if flags > 3 || !spec.valid() {
                     return Err(DecodeError::Value);
                 }
                 Ok(Self {

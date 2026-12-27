@@ -17,17 +17,21 @@ An app takes part by convention, never by a workflow edit:
 Usage:
   app-ci.py features [ROOT]     print APP_FEATURES for `make iso`
   app-ci.py elf [ROOT]          check-elf.py and size of every release app binary
-  app-ci.py qemu ISO [ROOT]     run every apps/check-<id>.py against ISO
+  app-ci.py qemu ISO [ROOT]     run every apps/check-<id>.py against ISO, two at a time
   app-ci.py list [ROOT]         show each app and what CI runs for it
 
 ROOT is the repository root (default "."). Exit 1 if anything fails.
 """
+import concurrent.futures
 import pathlib
 import re
 import subprocess
 import sys
+import time
 
 TARGET = "x86_64-unknown-none"
+# QEMU checks at a time. Each boots its own machine of up to two processors, and a runner has four.
+AT_ONCE = 2
 
 
 def apps(root):
@@ -88,18 +92,29 @@ def main(argv):
                 issues.append(f"{app}: check-elf.py failed")
             print(f"{app}: {binary.stat().st_size} bytes")
     else:
-        for app in ids:
-            check = qemu_check(root, app)
-            if check is None:
-                print(f"{app}: no apps/check-{app}.py, no QEMU check")
-                continue
-            print(f"::group::{check.relative_to(root)}", flush=True)
-            result = subprocess.run([sys.executable, str(check), iso])
-            print("::endgroup::", flush=True)
-            if result.returncode:
-                issues.append(f"{check.relative_to(root)} failed (exit {result.returncode})")
-            else:
-                print(f"{app}: QEMU check passed", flush=True)
+        def run(check):
+            start = time.monotonic()
+            result = subprocess.run([sys.executable, str(check), iso],
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            return result, time.monotonic() - start
+
+        found = [(app, qemu_check(root, app)) for app in ids]
+        with concurrent.futures.ThreadPoolExecutor(AT_ONCE) as pool:
+            runs = [(app, check, check and pool.submit(run, check)) for app, check in found]
+            for app, check, waiting in runs:
+                if check is None:
+                    print(f"{app}: no apps/check-{app}.py, no QEMU check")
+                    continue
+                result, seconds = waiting.result()
+                # In one piece, so that two checks never mix in the log.
+                print(f"::group::{check.relative_to(root)}", flush=True)
+                sys.stdout.buffer.write(result.stdout)
+                sys.stdout.buffer.flush()
+                print("::endgroup::", flush=True)
+                if result.returncode:
+                    issues.append(f"{check.relative_to(root)} failed (exit {result.returncode})")
+                else:
+                    print(f"{app}: QEMU check passed in {seconds:.0f} s", flush=True)
     for issue in issues:
         print(f"FAIL: {issue}")
     return 1 if issues else 0

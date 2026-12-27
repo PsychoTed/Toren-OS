@@ -7,7 +7,8 @@
 The other install cases (tests/run.sh) run a kernel that types for itself. This one starts the ISO of
 `make iso`, chooses "Install Toren OS" in its menu, installs an encrypted system (the recovery words
 are read off the screen and typed back), and then starts the disk alone twice: it is unlocked with the
-password, a file is written, and after a power-off the file is still there. Every boot ends with the
+password, a file is written, and after a power-off the file is still there. If the ISO has the apps that
+come with Toren (`make iso LINUX_APPS=...`), they have to be there too. Every boot ends with the
 shell's `shutdown`, so QEMU must end by itself. Exit status 0 if all is well.
 """
 import re
@@ -24,6 +25,7 @@ KEYS = {" ": "spc", "/": "slash", ".": "dot", "-": "minus"}
 PASSWORD = "test"
 SLOT_A = 3
 ENTRY = "Install Toren OS"
+APPS = "/linux-apps.bundle"
 PROMPT = rb"toren:/> "  # What the drivers log may come right after it.
 START = time.monotonic()
 
@@ -119,15 +121,15 @@ class Machine:
         say(f"{self.name}: turned off")
 
 
-def entries(iso, out):
-    """The names in the ISO's own boot menu, in order."""
+def menu(iso, out):
+    """The ISO's own boot menu."""
     conf = out / "limine.conf"
     subprocess.run(["xorriso", "-osirrox", "on", "-indev", iso, "-extract", "/boot/limine/limine.conf", conf],
                    check=True, capture_output=True)
-    return [line[1:].strip() for line in conf.read_text().splitlines() if line.startswith("/")]
+    return conf.read_text()
 
 
-def install(pc):
+def install(pc, has_apps):
     pc.wait(PROMPT, 150)
     pc.type("install")
     code = pc.wait(rb"type this code[^\n]*\n\s*install ([A-Z2-9]{4})\n")[1].decode()
@@ -146,7 +148,7 @@ def install(pc):
     pc.type("")
     asked = 0
     while True:
-        found = pc.wait(rb"Word (\d+): |Press Enter\.\n|New password: |Again: |Type weak|installer: done\.|FAIL", 180)
+        found = pc.wait(rb"Word (\d+): |Press Enter\.\n|New password: |Again: |Type weak|installer: done\.|FAIL|WARNING", 3600 if has_apps else 180)
         if found[1]:
             asked += 1
             pc.type(words[int(found[1])])
@@ -168,13 +170,15 @@ def main():
     out, iso, kernel = (Path(a) for a in sys.argv[1:4])
     qemu = sys.argv[4:]
     disk = out / "disk.raw"
+    config = menu(iso, out)
+    has_apps = APPS in config
     with open(disk, "wb") as file:
-        file.truncate(2 << 30)
+        file.truncate((6 if has_apps else 2) << 30)
 
-    names = entries(iso, out)
+    names = [line[1:].strip() for line in config.splitlines() if line.startswith("/")]
     with Machine(out, "installer", qemu, disk, iso) as pc:
         pc.choose(names)
-        install(pc)
+        install(pc, has_apps)
         pc.shut_down()
     slot = gpt_disk.partition(disk, SLOT_A)[0] * 512
     installed = subprocess.run(["mtype", "-i", f"{disk}@@{slot}", "::/boot/kernel"], check=True, capture_output=True).stdout
@@ -186,6 +190,11 @@ def main():
         pc.unlock()
         pc.type("write /a.txt written by hand")
         pc.wait(PROMPT)
+        if has_apps:
+            pc.type("ls /apps/linux")
+            pc.wait(rb"org\.winehq\.Wine")
+            pc.wait(PROMPT)
+            say("ok: Wine is there")
         pc.shut_down()
     with Machine(out, "second", qemu, disk) as pc:
         pc.unlock()

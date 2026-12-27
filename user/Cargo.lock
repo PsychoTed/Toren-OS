@@ -121,6 +121,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
+name = "app-bundle"
+version = "0.1.0"
+dependencies = [
+ "toren-packages",
+]
+
+[[package]]
 name = "argon2"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1269,11 +1276,14 @@ dependencies = [
 name = "installer"
 version = "0.1.0"
 dependencies = [
+ "app-bundle",
  "foreign-fs",
  "libtoren",
  "linked_list_allocator",
  "sha2 0.11.3",
  "tfs",
+ "toren-flatpak",
+ "toren-packages",
  "zeroize",
 ]
 

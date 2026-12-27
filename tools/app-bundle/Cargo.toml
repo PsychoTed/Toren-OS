@@ -1,0 +1,26 @@
+[package]
+name = "app-bundle-tool"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Fetches the apps that come with Toren OS from Flathub into one file for the installer"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[[bin]]
+name = "app-bundle"
+path = "src/main.rs"
+
+[dependencies]
+app-bundle = { path = "../../user/app-bundle" }
+toren-flatpak = { path = "../../user/toren-flatpak" }
+toren-packages = { path = "../../user/toren-packages" }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+# Unpacking hundreds of megabytes takes minutes unoptimized.
+[profile.dev]
+opt-level = 2
+
+[workspace]

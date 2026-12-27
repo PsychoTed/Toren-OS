@@ -106,13 +106,124 @@ fn mouse_command(cmd: u8) -> bool {
     mouse_answer(|byte| byte == 0xFA) == Some(0xFA)
 }
 
+/// The number the mouse calls itself: 3 with a wheel, 0 without.
+fn mouse_number() -> Option<u8> {
+    if !mouse_command(0xF2) { return None; }
+    mouse_answer(|byte| matches!(byte, 0 | 3))
+}
+
+/// What the mouse answers to `0xE9` (its state, three bytes) after `cmds`.
+fn mouse_state_after(cmds: &[u8]) -> Option<[u8; 3]> {
+    if !cmds.iter().all(|&cmd| mouse_command(cmd)) || !mouse_command(0xE9) { return None; }
+    let mut state = [0; 3];
+    for byte in &mut state {
+        *byte = mouse_answer(|_| false)?;
+    }
+    Some(state)
+}
+
+/// A question to a touchpad, two bits at a time as resolutions (Synaptics' way, which ELAN understands too).
+fn touchpad_query(query: u8) -> Option<[u8; 3]> {
+    let [a, b, c, d] = [6, 4, 2, 0].map(|shift| query >> shift & 3);
+    mouse_state_after(&[0xE6, 0xE8, a, 0xE8, b, 0xE8, c, 0xE8, d])
+}
+
+/// The register of an ELAN touchpad whose bit 0 makes it send the places of the fingers, in packets of six bytes,
+/// instead of what a mouse sends. It keeps its registers when the computer restarts.
+#[derive(Clone, Copy)]
+enum Elan {
+    /// Version 3 of the hardware: register 0x10.
+    V3,
+    /// Version 4: register 0x07.
+    V4,
+}
+
+impl Elan {
+    fn register(self) -> Option<u8> {
+        let (register, at) = match self { Elan::V3 => (0x10, 0), Elan::V4 => (0x07, 1) };
+        mouse_state_after(&[0xF8, 0, 0xF8, register]).map(|state| state[at])
+    }
+
+    /// Send what a mouse sends. `register` is what it holds now.
+    fn act_as_mouse(self, register: u8) -> bool {
+        let value = register & !1;
+        let cmds: &[u8] = match self {
+            Elan::V3 => &[0xF8, 0, 0xF8, 0x10, 0xF8, value, 0xE6],
+            Elan::V4 => &[0xF8, 0, 0xF8, 0x07, 0xF8, 0, 0xF8, value, 0xE6],
+        };
+        cmds.iter().all(|&cmd| mouse_command(cmd))
+    }
+}
+
+/// Ask which touchpad this is, and write the answers in the log. Touchpads act as an ordinary mouse until they are
+/// asked in their maker's way. A mouse takes the questions as settings and answers with its state. The caller
+/// resets the mouse after this.
+fn find_touchpad() -> Option<Elan> {
+    let synaptics = touchpad_query(0);
+    let elan = mouse_state_after(&[0xE6, 0xE6, 0xE6]);
+    let mut version = None;
+    let maker = match (synaptics, elan) {
+        (Some([_, 0x47, _]), _) => "Synaptics touchpad",
+        (_, Some([0x3C, 0x03, 0xC8 | 0x00])) => {
+            version = touchpad_query(1);
+            "ELAN touchpad"
+        }
+        _ => "maker not known",
+    };
+    crate::println!("PS/2 mouse: {maker}, answers {synaptics:02x?} {elan:02x?} {version:02x?}");
+    // Some mice answer as ELAN does, with a sample rate where a touchpad has its version.
+    match version {
+        // Newer touchpads have versions that look like the two lowest rates.
+        Some([major, minor, 10 | 20]) if major & 0x0F >= 6 && minor & 0xAF == 0x0F => Some(Elan::V4),
+        Some([_, minor, 10 | 20 | 40 | 60 | 80 | 100 | 200]) if minor != 0 => None,
+        Some([major, ..]) if major & 0x0F == 5 => Some(Elan::V3),
+        Some([major, ..]) if major & 0x0F >= 6 => Some(Elan::V4),
+        _ => None,
+    }
+}
+
+/// How long a mouse may take to test itself after a reset. Most need less than half a second.
+const RESET_MS: u64 = 2000;
+
+/// Start the mouse from the beginning: also what the firmware or another system had set in it is gone.
+fn reset_mouse() -> bool {
+    // What is left of an answer to a question it did not understand is not the answer to this.
+    if drain_pending().is_err() || !mouse_command(0xFF) { return false; }
+    let start = crate::time::uptime_ms();
+    loop {
+        // It says 0xAA when it is well, 0xFC if not, and then its number.
+        match mouse_answer(|_| false) {
+            Some(0xAA) => return mouse_answer(|_| false).is_some(),
+            Some(0xFC) => return false,
+            _ if crate::time::uptime_ms().saturating_sub(start) >= RESET_MS => return false,
+            _ => {}
+        }
+    }
+}
+
+/// Make whatever is in the mouse's place act as a mouse: a touchpad may still send what another system asked it for.
+fn start_as_mouse() {
+    let touchpad = find_touchpad();
+    let before = touchpad.and_then(Elan::register);
+    let start = crate::time::uptime_ms();
+    let reset = reset_mouse();
+    let ms = crate::time::uptime_ms().saturating_sub(start);
+    crate::println!("PS/2 mouse: reset {} in {ms} ms", if reset { "done" } else { "failed" });
+    let Some(touchpad) = touchpad else { return };
+    let after = touchpad.register();
+    crate::println!("PS/2 mouse: ELAN mode {before:02x?} before the reset, {after:02x?} after");
+    if let Some(register) = after.filter(|register| register & 1 != 0) {
+        let done = touchpad.act_as_mouse(register);
+        crate::println!("PS/2 mouse: ELAN told to act as a mouse, {done}, mode {:02x?}", touchpad.register());
+    }
+}
+
 /// Ask for packets with a wheel: a mouse that has one takes these sample rates as the question, and then calls
 /// itself number 3 instead of 0 (Microsoft's IntelliMouse; every mouse knows the commands). The packets are then
 /// four bytes long.
 fn ask_for_wheel() -> bool {
     [200, 100, 80].into_iter().all(|rate| mouse_command(0xF3) && mouse_command(rate))
-        && mouse_command(0xF2)
-        && mouse_answer(|byte| matches!(byte, 0 | 3)) == Some(3)
+        && mouse_number() == Some(3)
         // The rate it had after 0xF6.
         && mouse_command(0xF3)
         && mouse_command(100)
@@ -126,10 +237,18 @@ fn enable_mouse(cfg: u8) {
         if !wait_write() { return; }
         outb(0x64, 0xA8);
         if !mouse_command(0xF6) { return; }
-        let wheel = ask_for_wheel();
-        // Without one the mouse may have stopped in the middle of the question: from the start again.
-        if !wheel && (drain_pending().is_err() || !mouse_command(0xF6)) { return; }
+        start_as_mouse();
+        // An answer that came late is not the next one's.
+        if drain_pending().is_err() || !mouse_command(0xF6) { return; }
+        let mut wheel = ask_for_wheel();
+        if !wheel {
+            // The mouse may have stopped in the middle of the question: from the start again. The defaults do
+            // not take the wheel back from one that got as far as that, so ask what it is now.
+            if drain_pending().is_err() || !mouse_command(0xF6) { return; }
+            wheel = mouse_number() == Some(3);
+        }
         crate::input::mouse_has_wheel(wheel);
+        crate::println!("PS/2 mouse: packets of {} bytes", if wheel { 4 } else { 3 });
         if !(mouse_command(0xF4) && wait_write()) { return; }
         outb(0x64, 0x60);
         if !wait_write() { return; }

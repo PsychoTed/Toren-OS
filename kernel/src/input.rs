@@ -85,8 +85,18 @@ struct Inner {
     extended: bool,
     packet: [u8; 4],
     have: usize,
+    /// When the last byte of a packet was decoded.
+    packet_ms: u64,
+    /// Packets in a row whose fourth byte was the first of the next one.
+    short: u8,
     buttons: u8,
 }
+
+/// So many short packets in a row, and the mouse sends three bytes whatever it called itself. A lost
+/// byte makes one.
+const SHORT_PACKETS: u8 = 8;
+/// A packet that stands still for longer than this has lost a byte.
+const PACKET_GAP_MS: u64 = 500;
 
 pub struct InputQueue {
     /// For `cap list`.
@@ -123,6 +133,8 @@ impl InputQueue {
                     extended: false,
                     packet: [0; 4],
                     have: 0,
+                    packet_ms: 0,
+                    short: 0,
                     buttons: 0,
                 }));
             })
@@ -177,6 +189,7 @@ impl InputQueue {
             q.lost = 0;
             q.extended = false;
             q.have = 0;
+            q.short = 0;
             q.buttons = 0;
             q.notify.take()
         };
@@ -261,16 +274,42 @@ impl InputQueue {
         self.feed_packet(byte, false);
     }
 
+    /// A byte from the PS/2 mouse.
+    fn feed_ps2_mouse(&self, byte: u8) {
+        if self.feed_packet(byte, packet_has_wheel()) {
+            mouse_has_wheel(false);
+            crate::println!("PS/2 mouse: sends packets of 3 bytes, not 4: no wheel");
+        }
+    }
+
     /// A byte of a PS/2 mouse packet, which has a fourth for the wheel if the mouse has one.
-    fn feed_packet(&self, byte: u8, wheel: bool) {
+    /// True when the mouse is found to send three although `wheel` says four.
+    fn feed_packet(&self, byte: u8, wheel: bool) -> bool {
         let raise = {
             let mut q = self.inner.lock();
             if !q.active {
-                return;
+                return false;
+            }
+            let now = crate::time::uptime_ms();
+            if now.saturating_sub(core::mem::replace(&mut q.packet_ms, now)) > PACKET_GAP_MS {
+                q.have = 0;
             }
             // The first byte always has bit 3 set: resynchronise on it.
             if q.have == 0 && byte & 0x08 == 0 {
-                return;
+                return false;
+            }
+            // The wheel moves -8 to 7 steps in a packet. A first byte has bit 3 set and is not one of those
+            // (but for a mouse that overflows both ways): a byte was lost, or there is no fourth. What came
+            // before cannot be trusted, and the next packet begins here.
+            if q.have == 3 && byte & 0x08 != 0 && !(-8..8).contains(&(byte as i8)) {
+                q.packet[0] = byte;
+                q.have = 1;
+                q.short = q.short.saturating_add(1);
+                if q.short < SHORT_PACKETS {
+                    return false;
+                }
+                q.short = 0;
+                return true;
             }
             let k = q.have;
             q.packet[k] = byte;
@@ -281,10 +320,10 @@ impl InputQueue {
                 _ => 0,
             };
             if q.have != 0 {
-                return;
+                return false;
             }
+            q.short = 0;
             let [b0, bx, by, bz] = q.packet;
-            let now = crate::time::uptime_ms();
             let mut raise = None;
             // Overflowed packets carry no usable movement.
             if b0 & 0xC0 == 0 {
@@ -316,6 +355,7 @@ impl InputQueue {
         if let Some((n, bits)) = raise {
             n.raise(bits);
         }
+        false
     }
 }
 
@@ -462,7 +502,7 @@ fn feed_waiting_ps2(q: &InputQueue) {
     for _ in 0..PS2_WAITING {
         match crate::arch::raw_input() {
             Some(crate::arch::RawInput::Key(c)) => q.feed_key(c),
-            Some(crate::arch::RawInput::Mouse(b)) => q.feed_packet(b, packet_has_wheel()),
+            Some(crate::arch::RawInput::Mouse(b)) => q.feed_ps2_mouse(b),
             None => break,
         }
     }
@@ -604,7 +644,7 @@ fn next_console_key() -> Option<crate::arch::Key> {
         let owner = crate::display::input_owner();
         match (raw, owner) {
             (RawInput::Key(c), Some(q)) => q.feed_key(c),
-            (RawInput::Mouse(b), Some(q)) => q.feed_packet(b, packet_has_wheel()),
+            (RawInput::Mouse(b), Some(q)) => q.feed_ps2_mouse(b),
             (RawInput::Key(c), None) => {
                 let key = crate::arch::decode_key(c);
                 // A PS/2 prefix byte is logged with the code after it.
@@ -682,6 +722,18 @@ pub fn test_input() -> bool {
             q.feed_packet(b, true);
         }
         check("wheel", q.read(&mut out) == 2 && ev(&out, 0) == (KIND_MOVE, AXIS_X, 1) && ev(&out, 1) == (KIND_MOVE, AXIS_WHEEL, 1));
+        // The same mouse loses the second byte of a packet: that one is dropped, the next is right.
+        for b in [0x28, 0xF0, 0x00, 0x08, 0x02, 0x00, 0x00] {
+            q.feed_packet(b, true);
+        }
+        check("lost byte", q.read(&mut out) == 1 && ev(&out, 0) == (KIND_MOVE, AXIS_X, 2));
+        // It says that it has a wheel and sends three bytes: found out, and nothing has moved by then.
+        let found = (0..100).position(|i| q.feed_packet([0x08, 0x0A, 0x01][i % 3], true));
+        check("short packets", found == Some(3 * usize::from(SHORT_PACKETS)) && q.read(&mut out) == 0);
+        // The byte that told is the first of a packet.
+        q.feed_mouse(0x0A);
+        q.feed_mouse(0x01);
+        check("after short", q.read(&mut out) == 2 && ev(&out, 0) == (KIND_MOVE, AXIS_X, 10) && ev(&out, 1) == (KIND_MOVE, AXIS_Y, -1));
         // A burst of diagonal packets occupies one event per axis.
         for _ in 0..8_000 {
             for b in [0x08, 0x01, 0x02] {

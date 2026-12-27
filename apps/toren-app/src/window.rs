@@ -21,13 +21,15 @@ use libtoren::{
     Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, clock_get, flags,
     mem_create, rights, startup::Startup,
 };
-use toren_gui::app::{App, Button, Environment, Home, Layout, PickError, PickedFile, Pointer, Ui};
+use toren_gui::app::{
+    App, Button, Environment, Home, Layout, PickError, PickedFile, Pointer, Ui, WindowCommand,
+};
 use toren_gui::{CloseDecision, Size, WindowControl};
 use toren_gui_proto::pick::chosen_name;
 use toren_gui_proto::{
     ClientEvent, ClientMessage, CompositorEvent, CompositorMessage, Damage, MAX_ENCODED,
-    ObjectKind, PickRequest, PickTexts, PointerButton, PointerEvent, Rejection,
-    toolkit::WindowEndpoint,
+    ObjectKind, PickRequest, PickTexts, PointerButton, PointerEvent, Rejection, WindowAction,
+    WindowState, toolkit::WindowEndpoint,
 };
 
 /// Longest sleep while nothing happens. Everything wakes the loop by
@@ -366,7 +368,7 @@ fn session<A: App>(ep: Endpoint, ui: &mut Ui<A>, state: &mut State) -> Result<()
     if request(ep, ClientEvent::Connect)? != CompositorEvent::Connected {
         return Err(Error::InvalidArgument);
     }
-    let wish = crate::spec::size_spec(ui.app().window());
+    let wish = crate::spec::size_spec(ui.app().window(), ui.has_header());
     if request(ep, ClientEvent::RequestSize(wish))? != CompositorEvent::SizeRequested {
         return Err(Error::InvalidArgument);
     }
@@ -374,8 +376,8 @@ fn session<A: App>(ep: Endpoint, ui: &mut Ui<A>, state: &mut State) -> Result<()
         width,
         height,
         serial: 0,
+        state: place,
         scale,
-        ..
     } = request(ep, ClientEvent::NextEvent)?
     else {
         return Err(Error::InvalidArgument);
@@ -383,6 +385,7 @@ fn session<A: App>(ep: Endpoint, ui: &mut Ui<A>, state: &mut State) -> Result<()
     if request(ep, ClientEvent::NextEvent)? != CompositorEvent::DrawNext {
         return Err(Error::InvalidArgument);
     }
+    ui.set_window_state(window_state(place));
     let surface = Surface::allocate(width, height, 0, false, scale)?;
     run_window(ep, ui, state, surface)
 }
@@ -516,6 +519,15 @@ impl Drop for Surface {
         if let Some(pixels) = self.pixels.take() {
             let _ = pixels.close();
         }
+    }
+}
+
+fn window_state(state: WindowState) -> toren_gui::WindowState {
+    match state {
+        WindowState::Normal => toren_gui::WindowState::Normal,
+        WindowState::Maximized => toren_gui::WindowState::Maximized,
+        WindowState::Fullscreen => toren_gui::WindowState::Fullscreen,
+        WindowState::Tiled => toren_gui::WindowState::Tiled,
     }
 }
 
@@ -725,9 +737,10 @@ fn run_window<A: App>(
                     width,
                     height,
                     serial,
+                    state,
                     scale,
-                    ..
                 } => {
+                    ui.set_window_state(window_state(state));
                     if candidate
                         .as_ref()
                         .is_none_or(|surface| surface.configure != serial)
@@ -793,6 +806,22 @@ fn run_window<A: App>(
             match started {
                 Ok(serial) => picks.started(serial, wanted.home || wanted.system),
                 Err(why) => ui.set_file_picked(Err(why)),
+            }
+        }
+        // The title bar was used: ask at once, like for a file dialog. The
+        // compositor may refuse, and then the window stays as it is.
+        if let Some(command) = ui.take_window_command() {
+            busy = true;
+            let wish = match command {
+                WindowCommand::Move => ClientEvent::RequestAction(WindowAction::Move),
+                WindowCommand::Minimize => ClientEvent::RequestAction(WindowAction::Minimize),
+                WindowCommand::Maximize => ClientEvent::RequestState(WindowState::Maximized),
+                WindowCommand::Restore => ClientEvent::RequestState(WindowState::Normal),
+            };
+            match request(ep, wish)? {
+                CompositorEvent::StateRequested
+                | CompositorEvent::Rejected(Rejection::NotAllowed) => {}
+                _ => return Err(Error::InvalidArgument),
             }
         }
         if ui.closed() {

@@ -20,9 +20,15 @@ mod disk;
 #[path = "../../packages-exit.rs"]
 mod exit;
 #[cfg(target_os = "none")]
+mod files;
+#[cfg(target_os = "none")]
 mod heap;
 #[cfg(target_os = "none")]
 mod lock;
+#[cfg(target_os = "none")]
+#[path = "../../tfs-protocol.rs"]
+#[allow(dead_code)] // Only the tree ops and how to get there are needed.
+mod protocol;
 #[cfg(target_os = "none")]
 mod service;
 
@@ -32,6 +38,7 @@ pub mod target {
 
     use crate::disk::Folder;
     use crate::exit;
+    use crate::files::Service;
     use alloc::format;
     use alloc::string::String;
     use core::cell::UnsafeCell;
@@ -151,7 +158,7 @@ pub mod target {
         let net = Endpoint(net.map_err(|_| WRONG)?);
         let mut packages = Packages {
             server: Flathub::new(Some(net))?,
-            disk: Folder::new(Endpoint(apps.map_err(|_| WRONG)?), root),
+            disk: Folder::new(Service::new(Endpoint(apps.map_err(|_| WRONG)?)), root),
             keys: &keys,
             now: now()?,
             spare: SPARE,

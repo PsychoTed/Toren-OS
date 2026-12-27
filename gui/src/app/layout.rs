@@ -91,6 +91,8 @@ pub(crate) struct Placed<M> {
     pub truncate: bool,
     /// Part of this row of the list before it: shown, but no input.
     pub row: Option<usize>,
+    /// In the title bar: a canvas stands on the bar's own face.
+    pub bar: bool,
     pub menus: Menus<M>,
 }
 
@@ -258,6 +260,20 @@ pub(crate) fn place<M>(
     placing.out
 }
 
+/// Place a part of the title bar, after what is in `out`. A list there is
+/// always at its top.
+pub(crate) fn place_bar<M>(root: Element<'_, M>, area: Rect, out: &mut Vec<Placed<M>>) {
+    let mut placing = Placing {
+        // No path of the view starts like this.
+        path: Vec::from([u16::MAX]),
+        out: core::mem::take(out),
+        row: None,
+        positions: &mut Positions::default(),
+    };
+    place_into(root, area, &mut placing);
+    *out = placing.out;
+}
+
 struct Placing<'p, M> {
     path: Vec<u16>,
     out: Vec<Placed<M>>,
@@ -347,6 +363,7 @@ fn place_into<M>(element: Element<'_, M>, rect: Rect, placing: &mut Placing<'_, 
             padding: element.padding,
             truncate,
             row,
+            bar: false,
             menus: element.menus,
         }),
         Kind::Canvas(canvas) => placing.out.push(Placed {
@@ -363,6 +380,7 @@ fn place_into<M>(element: Element<'_, M>, rect: Rect, placing: &mut Placing<'_, 
             padding: 0,
             truncate,
             row,
+            bar: false,
             menus: element.menus,
         }),
         // A list in a list row is left out.
@@ -386,6 +404,7 @@ fn place_into<M>(element: Element<'_, M>, rect: Rect, placing: &mut Placing<'_, 
                 padding: 0,
                 truncate,
                 row,
+                bar: false,
                 menus: element.menus,
             });
             for (index, at) in view.rows().enumerate() {
@@ -421,6 +440,7 @@ fn place_into<M>(element: Element<'_, M>, rect: Rect, placing: &mut Placing<'_, 
             padding: element.padding,
             truncate,
             row,
+            bar: false,
             menus: element.menus,
         }),
     }
@@ -439,7 +459,8 @@ fn place_children<M>(
 }
 
 /// The widths of a row's children: the fixed ones as asked, the others
-/// equal shares of what is left.
+/// equal shares of what is left. Fixed ones that do not fit shrink alike, so
+/// that nothing lands outside the row.
 fn share_width<M>(children: &[Element<'_, M>], available: u32, spacing: u32) -> Vec<u32> {
     let fixed = |c: &Element<'_, M>| match c.length {
         Length::Fixed(n) => Some(n),
@@ -455,5 +476,14 @@ fn share_width<M>(children: &[Element<'_, M>], available: u32, spacing: u32) -> 
         .saturating_sub(used)
         .checked_div(sharing)
         .unwrap_or(0);
-    children.iter().map(|c| fixed(c).unwrap_or(share)).collect()
+    let room = u64::from(available.saturating_sub(gaps));
+    let wanted = u64::from(used.saturating_sub(gaps));
+    let fit = |n: u32| match wanted > room {
+        true => (u64::from(n) * room / wanted) as u32,
+        false => n,
+    };
+    children
+        .iter()
+        .map(|c| fixed(c).map_or(share, fit))
+        .collect()
 }

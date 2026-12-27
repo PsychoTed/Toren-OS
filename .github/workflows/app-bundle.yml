@@ -1,0 +1,62 @@
+# The apps that come with Toren (docs/INSTALLER.md): fetches them from Flathub, installs Toren with them from an ISO
+# in QEMU, and looks whether they are on the disk. Only when something changes that this depends on: it takes long. The ISO
+# is not kept, because whoever passes it on has to pass on the source of the apps too (THIRD_PARTY_NOTICES.md).
+name: app-bundle
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "tools/app-bundle/**"
+      - "user/app-bundle/**"
+      - "user/installer/**"
+      - "user/packages/**"
+      - "user/toren-flatpak/**"
+      - "user/toren-packages/**"
+      - "tests/install_by_hand.py"
+      - ".github/workflows/app-bundle.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  tool:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: tools/app-bundle
+    steps:
+      - uses: actions/checkout@v6
+      - name: Rust (per rust-toolchain.toml)
+        run: |
+          rustup show
+          rustup component add rustfmt clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+
+  install:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/qemu-build-setup
+      - name: Build an ISO with Wine
+        run: make iso LINUX_APPS=org.winehq.Wine
+      - name: Install it by hand, and look for Wine on the disk
+        run: |
+          mkdir -p build/test
+          python3 -I tests/install_by_hand.py build/test build/toren-x86_64.iso build/iso_root/boot/kernel \
+            qemu-system-x86_64 -M q35 -cpu max -m 4G -smp 2 -bios /usr/share/ovmf/OVMF.fd
+      - name: Save logs
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: app-bundle-logs
+          path: build/test/*.log
+          retention-days: 7

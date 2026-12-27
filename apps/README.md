@@ -328,7 +328,7 @@ fails `app-ci.py list`. Before pushing, run what the job runs:
 python3 tools/app-ci.py list                        # your app and what CI will run for it
 make iso APP_FEATURES="$(python3 tools/app-ci.py features)"
 python3 tools/app-ci.py elf                         # after make iso (release ELFs exist)
-python3 tools/app-ci.py qemu build/toren-x86_64.iso # every app's QEMU check
+python3 tools/app-ci.py qemu build/toren-x86_64.iso # every app's QEMU check (two at a time)
 ```
 
 Apps are only taken from the repository, at build time: there is no folder on a

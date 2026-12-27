@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The window: the bar with the path and the menu, the commands of a place
+//! The window: its title bar with the path and the menu, the commands of a place
 //! that has its own, the places beside the folder, and the line that answers
 //! the user.
 
@@ -10,8 +10,9 @@ use crate::ids;
 use alloc::vec;
 use alloc::vec::Vec;
 use toren_gui::app::{
-    Align, Element, EntryKind, Length, List, MenuItem, MsgId, Role, SCROLL_BAR, SemanticRole,
-    SystemLock, Text, button, column, label, list, menu, menu_item, menu_separator, region, row,
+    Align, Element, EntryKind, Header, Length, List, MenuItem, MsgId, Role, SCROLL_BAR,
+    SemanticRole, SystemLock, Text, button, column, label, list, menu, menu_item, menu_separator,
+    region, row,
 };
 
 const SIDEBAR: u32 = 176;
@@ -29,8 +30,7 @@ pub fn view(files: &Files) -> Element<'_, Msg> {
         Access::Off => message(ids::ACCESS_OFF, Some(ids::ACCESS_OFF_HELP)),
         Access::Unavailable => message(ids::ACCESS_NONE, None),
     };
-    let mut items = vec![bar(files)];
-    items.extend(command_row(files));
+    let mut items = Vec::from_iter(command_row(files));
     items.push(
         row(vec![sidebar(files).length(Length::Fixed(SIDEBAR)), body])
             .spacing(8)
@@ -48,42 +48,45 @@ fn enabled<'a>(element: Element<'a, Msg>, on: bool, message: Msg) -> Element<'a,
     }
 }
 
-/// A square button with a drawing.
-fn tool<'a>(name: MsgId, drawing: Icon, on: bool, message: Msg) -> Element<'a, Msg> {
+/// A square button with a drawing; without a message it cannot be pressed.
+fn tool<'a>(name: MsgId, drawing: Icon, message: Option<Msg>) -> Element<'a, Msg> {
+    let on = message.is_some();
+    drawn(name, drawing, on, message)
+}
+
+/// The same for a button that may have something else to do: a menu.
+fn drawn<'a>(name: MsgId, drawing: Icon, on: bool, message: Option<Msg>) -> Element<'a, Msg> {
     let role = if on { Role::Text } else { Role::TextDim };
     let mut button = region(0, 0.0, 0.0, 24.0, 24.0, Text::id(name))
         .role(SemanticRole::Button)
         .disabled(!on);
-    if on {
+    if let Some(message) = message {
         button = button.on_press(message);
     }
     Element::from(icon(drawing, role).region(button))
-        .padding(4)
-        .length(Length::Fixed(36))
+        .padding(5)
+        .length(Length::Fixed(34))
 }
 
-fn bar(files: &Files) -> Element<'_, Msg> {
+/// The title bar. The path says what the window shows, so the title is left out.
+pub fn header(files: &Files) -> Header<'_, Msg> {
     let open = files.access == Access::Open;
     let mut items = vec![
         tool(
             ids::BACK,
             Icon::Back,
-            open && (files.shown != FOLDER || !files.back.is_empty()),
-            Msg::Back,
+            (open && (files.shown != FOLDER || !files.back.is_empty())).then_some(Msg::Back),
         ),
         tool(
             ids::FORWARD,
             Icon::Forward,
-            open && !files.forward.is_empty(),
-            Msg::Forward,
+            (open && !files.forward.is_empty()).then_some(Msg::Forward),
         ),
         tool(
             ids::UP,
             Icon::Up,
-            open && files.shown == FOLDER && !files.at_top(),
-            Msg::Up,
+            (open && files.shown == FOLDER && !files.at_top()).then_some(Msg::Up),
         ),
-        tool(ids::REFRESH, Icon::Refresh, open, Msg::Refresh),
     ];
     // The path, one button per folder.
     let mut crumbs = if files.looking() {
@@ -106,9 +109,10 @@ fn bar(files: &Files) -> Element<'_, Msg> {
             crumbs.push((Text::data(name), width, path.to_vec()));
         }
     }
+    let mut path_row = Vec::new();
     for (text, chars, path) in crumbs {
         let here = path == files.folder;
-        items.push(
+        path_row.push(
             button(text)
                 .truncate()
                 .selected(here)
@@ -116,9 +120,12 @@ fn bar(files: &Files) -> Element<'_, Msg> {
                 .length(Length::Fixed((28 + chars * 10).clamp(56, 170))),
         );
     }
-    items.push(label(Text::data("")).fill()); // i18n: data (the empty rest)
-    items.push(menu_button(files));
-    row(items).spacing(4).length(Length::Fixed(38))
+    path_row.push(label(Text::data("")).fill()); // i18n: data (the empty rest)
+    items.push(row(path_row).spacing(4).fill());
+    Header::new()
+        .start(items)
+        .end(vec![menu_button(files)])
+        .without_title()
 }
 
 /// A command, and the keys that do the same.
@@ -279,17 +286,18 @@ fn items(commands: Vec<Command>) -> Vec<MenuItem<Msg>> {
 /// Every command in one menu, for who has no second button on the pointer.
 fn menu_button(files: &Files) -> Element<'_, Msg> {
     let Commands { entry, place } = commands(files);
-    let button = button(Text::id(ids::MENU)).truncate();
-    let button = button.length(Length::Fixed(88));
     if entry.is_empty() && place.is_empty() {
-        return button;
+        return drawn(ids::MENU, Icon::Menu, false, None);
     }
     let mut all = items(entry);
     if !all.is_empty() {
         all.push(menu_separator());
     }
     all.extend(items(place));
-    button.popup(menu(all))
+    all.push(menu_separator());
+    let refresh = command(ids::REFRESH, true, Msg::Refresh).keys(ids::KEYS_REFRESH);
+    all.extend(items(vec![refresh]));
+    drawn(ids::MENU, Icon::Menu, true, None).popup(menu(all))
 }
 
 /// The list of a place with its menus: of the selected entry, and of the
