@@ -428,6 +428,29 @@ ISO for everything, no separate installer stick.
   keyboard, and starts the unchanged disk (docs/TESTING.md, "Three kernels"). Not yet: `install-crash`,
   `install-4kn`, mode B cases.
 
+### Apps that come with Toren
+
+Windows programs shall run on a new installation without anything to fetch first (decided, John 2026-12-27). So the ISO brings Wine and the
+runtime that it needs, and the installer puts them on the disk.
+
+* **They are ordinary installed apps** in `/apps` ([ADR-0065](adr/0065-an-app-library-with-flathub.md)), not part of the system in
+  its slots. An update of Toren does not carry them, the app library updates them like any other app, and the user can remove them.
+* **The boot module `linux-apps.bundle`** (`user/app-bundle`) holds the files as Flathub sent them: the signed index, the list of
+  apps and the packed parts. `tools/app-bundle` makes it by installing the apps into nowhere and keeping what that asked for. The
+  installer runs the package service's code with the bundle in the place of the server, so it checks Flathub's signature and
+  every checksum itself, and trusts nothing on the way.
+* **`make iso` fetches them** when the ones in `vendor/` are more than a day old, so a new ISO has new versions.
+  `make iso LINUX_APPS=` leaves them out, and so do the builds on GitHub. With Wine the ISO is about 460 MB instead of 130 MB,
+  and the apps take about 900 MB on the disk.
+* **Only the entry "Install Toren OS" loads the bundle.** The kernel gives the installer a copy of it to read, if it needs no more than a
+  quarter of the free memory.
+* **It is done last, before the partition table is written.** If it fails, or if there is no room, Toren is installed without the
+  apps, the installer says so, and the app library has them.
+* A disk that is updated from the stick does not get them. They are in the app library.
+* The apps are in English, as Wine follows the language of its own accord. What the runtime has in the user's language
+  comes with the first update in the app library.
+* Flathub's key ends on 2027-06-14. An ISO that is older than that installs its apps only as long as the computer's clock is before it.
+
 ### Encryption (0.6)
 
 Decided (John, 2026-12-17, decisions A, C, D, F, G), changed 2026-12-18 (John): the first

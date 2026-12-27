@@ -11,8 +11,8 @@
 //! questions on the lent console (`ask.rs`: the 24-word recovery key, four of its words typed
 //! back, the password), still writing nothing; then, in this order, each step flushed: erase the
 //! partition table, write the system slot and the selector built into this program (ADR-0058, step
-//! 2) and read them back, format encrypted TFS in the Toren partition and open it again with each secret, write the new GPT,
-//! and read the table back. A crash before the last step leaves a disk without a partition table, never a
+//! 2) and read them back, format encrypted TFS in the Toren partition and open it again with each secret, install the apps that
+//! come with Toren (`target/apps.rs`), write the new GPT, and read the table back. A crash before the last step leaves a disk without a partition table, never a
 //! table pointing at half-written partitions.
 //!
 //! In the "Update Toren OS" boot (`mode=update` before the other arguments, the shell's
@@ -77,9 +77,19 @@ mod access;
 #[allow(dead_code)] // shared with the file service
 mod service;
 
+// The package service's, which gives back what unpacking the apps needed.
 #[cfg(target_os = "none")]
-#[path = "../../tfs-server/src/heap.rs"]
+#[path = "../../packages/src/heap.rs"]
 mod heap;
+
+#[cfg(target_os = "none")]
+#[path = "../../packages/src/lock.rs"]
+mod lock;
+
+#[cfg(target_os = "none")]
+#[path = "../../packages/src/disk.rs"]
+#[allow(dead_code)] // shared with the package service
+mod disk;
 
 /// The typed confirmation matches `expected` (the code): ASCII case and every space ignored.
 /// An empty `expected` never matches.
@@ -152,9 +162,9 @@ mod target {
     static SELECTOR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/selector.sparse"));
     static SYSTEM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/system.sparse"));
 
-    /// The working thread's stack: TFS keeps block buffers on the stack.
+    /// The working thread's stack: TFS keeps block buffers on the stack, and checking signatures needs much too.
     const STACK_BASE: u64 = 0x3000_1000;
-    const STACK_SIZE: u64 = 256 * 1024;
+    const STACK_SIZE: u64 = 1024 * 1024;
 
     /// The typed confirmation, copied for the working thread before it starts.
     struct Typed(core::cell::UnsafeCell<([u8; 128], usize)>);
@@ -171,6 +181,8 @@ mod target {
     static KEYMAP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
     /// `mode=update`, set like `TYPED`.
     static UPDATE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    /// The apps that come with Toren (0 = none), set like `TYPED`.
+    static APPS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
     fn pack(code: &str) -> u64 {
         let mut b = [0u8; 8];
@@ -213,6 +225,7 @@ mod target {
     }
 
     // After `say!`, which it uses.
+    mod apps;
     mod update;
     mod write;
 
@@ -248,6 +261,9 @@ mod target {
         }
         if let Some(console) = start.capability("console") {
             CONSOLE.store(console.raw(), core::sync::atomic::Ordering::Release);
+        }
+        if let Some(apps) = start.capability("apps") {
+            APPS.store(apps.raw(), core::sync::atomic::Ordering::Release);
         }
         let typed = args.as_bytes();
         if typed.len() > 128 {
@@ -638,7 +654,9 @@ mod target {
             let now = file_time_ns();
             drop(Service::create(tfs, seed()?, now).map_err(|_| "formatting TFS failed")?);
             let tfs = BlockClient::open_with(block, &PART_TOREN.to_le_bytes())?;
-            Service::mount(tfs, now).map_err(|_| "the new TFS pool does not open")?;
+            let mut files =
+                Service::mount(tfs, now).map_err(|_| "the new TFS pool does not open")?;
+            apps::install(&mut files);
             return finish(block);
         };
         say!("installer: 3/5 formatting the Toren partition (encrypted TFS)\n");
@@ -658,12 +676,15 @@ mod target {
         .map_err(|_| "formatting TFS failed")?;
         drop(created);
         let limits = service::unlock_limits(params.m_kib);
+        let mut files = None;
         for secret in [
             Secret::Recovery(&secrets.recovery),
             Secret::Password(&secrets.password),
         ] {
+            // One at a time.
+            drop(files.take());
             let tfs = BlockClient::open_with(block, &PART_TOREN.to_le_bytes())?;
-            Service::unlock(
+            let opened = Service::unlock(
                 tfs,
                 secret,
                 limits,
@@ -671,6 +692,10 @@ mod target {
                 now,
             )
             .map_err(|_| "the new TFS pool does not open with the recovery key and password")?;
+            files = Some(opened);
+        }
+        if let Some(files) = &mut files {
+            apps::install(files);
         }
 
         finish(block)

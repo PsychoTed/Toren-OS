@@ -1,113 +1,75 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The folder `/apps`, through the tree ops of the file service.
+//! The folder `/apps`, through the tree ops of the file service. The installer has this file too.
 
 extern crate alloc;
 
-#[path = "../../tfs-protocol.rs"]
-#[allow(dead_code)] // Only the tree ops and how to get there are needed.
-mod protocol;
-
-use alloc::string::String;
-use alloc::vec::Vec;
-use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE};
-use libtoren::{Deadline, Endpoint, Message, OwnedHandle, clock_get};
-use protocol::{
-    ERR_INTERNAL, ERR_NOT_FOUND, ERR_TOO_LARGE, FAILURE, KIND_DIR, KIND_FILE, META_SIZE,
+use crate::protocol::{
+    ERR_INTERNAL, ERR_INVALID_NAME, ERR_NOT_FOUND, ERR_TOO_LARGE, KIND_DIR, KIND_FILE, META_SIZE,
     TREE_ADD_NAME, TREE_CREATE, TREE_CREATE_LINK, TREE_IN_USE, TREE_LIST, TREE_LOOKUP,
     TREE_PERMISSIONS, TREE_READ, TREE_REMOVE, TREE_RENAME, TREE_SPACE, TREE_SYNC, TREE_WRITE,
 };
+use alloc::string::String;
+use alloc::vec::Vec;
+use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE};
 use toren_packages::{Disk, Error, Kind, Node, Result};
 
-/// Saving can take a while on a slow disk.
-const PATIENCE: u64 = 120_000_000_000;
 /// What fits in a request after the file and the offset.
 const PIECE: usize = MAX_MESSAGE - HEADER_SIZE - 16;
 const PROGRAM: u16 = 0o755;
 const FILE: u16 = 0o644;
 
-const BROKEN: Error = Error::Disk(ERR_INTERNAL);
+pub const BROKEN: Error = Error::Disk(ERR_INTERNAL);
 
-pub struct Folder {
-    service: Endpoint,
-    root: Node,
-    /// The service's own, for as long as it does something. The next one can have the folder afterwards.
-    _own: Option<OwnedHandle>,
+/// Who answers the requests: the file service, or its code in the same program (the installer).
+pub trait Files {
+    /// The request's payload is in `buffer` from `HEADER_SIZE` up to `end`. Returns the answer's.
+    fn ask<'a>(
+        &'a mut self,
+        op: u32,
+        buffer: &'a mut [u8; MAX_MESSAGE],
+        end: usize,
+    ) -> Result<&'a [u8]>;
 }
 
-impl Folder {
-    /// `root` came with the capability.
-    pub fn new(service: Endpoint, root: Node) -> Self {
-        Folder {
-            service,
-            root,
-            _own: None,
-        }
+pub struct Folder<F> {
+    files: F,
+    root: Node,
+}
+
+impl<F: Files> Folder<F> {
+    /// `root` came with the folder.
+    pub fn new(files: F, root: Node) -> Self {
+        Folder { files, root }
     }
 
-    /// The same from the file service, as the package service has it.
-    pub fn open(files: Endpoint) -> Result<Self> {
-        const APPS: &[u8] = b"/apps";
-        let empty = |_: &[u8]| Ok(());
-        match ask(files, protocol::MKDIR, &[APPS], empty) {
-            Ok(_) | Err(Error::Disk(protocol::ERR_EXISTS)) => {}
-            Err(error) => return Err(error),
-        }
-        let (root, own) = ask(files, protocol::TREE, &[APPS], |answer| {
-            let root = answer.first_chunk().ok_or(BROKEN)?;
-            Ok(u64::from_le_bytes(*root))
-        })?;
-        let own = own.ok_or(BROKEN)?;
-        Ok(Folder {
-            service: Endpoint(own.handle()),
-            root,
-            _own: Some(own),
-        })
+    fn ask<R>(
+        &mut self,
+        op: u32,
+        parts: &[&[u8]],
+        read: impl FnOnce(&[u8]) -> Result<R>,
+    ) -> Result<R> {
+        let mut buffer = [0; MAX_MESSAGE];
+        let end = put(&mut buffer, parts)?;
+        read(self.files.ask(op, &mut buffer, end)?)
     }
 
-    fn ask<R>(&self, op: u32, parts: &[&[u8]], read: impl FnOnce(&[u8]) -> Result<R>) -> Result<R> {
-        ask(self.service, op, parts, read).map(|(answer, _)| answer)
-    }
-
-    fn change(&self, op: u32, parts: &[&[u8]]) -> Result<()> {
+    fn change(&mut self, op: u32, parts: &[&[u8]]) -> Result<()> {
         self.ask(op, parts, |_| Ok(()))
     }
 }
 
-/// Sends the parts in one request, and hands the answer to `read`. With what it says comes the capability of the answer.
-fn ask<R>(
-    service: Endpoint,
-    op: u32,
-    parts: &[&[u8]],
-    read: impl FnOnce(&[u8]) -> Result<R>,
-) -> Result<(R, Option<OwnedHandle>)> {
-    let mut buffer = [0; MAX_MESSAGE];
+/// Writes a request's payload where [`Files::ask`] expects it, and returns its end.
+pub fn put(buffer: &mut [u8; MAX_MESSAGE], parts: &[&[u8]]) -> Result<usize> {
     let mut end = HEADER_SIZE;
     for part in parts {
         let start = end;
         end = start.saturating_add(part.len());
         let room = buffer.get_mut(start..end);
         // Only a name or a link's target can be too long.
-        let room = room.ok_or(Error::Disk(protocol::ERR_INVALID_NAME))?;
+        let room = room.ok_or(Error::Disk(ERR_INVALID_NAME))?;
         room.copy_from_slice(part);
     }
-    let size = protocol::encode(&mut buffer, op, end - HEADER_SIZE).map_err(|_| BROKEN)?;
-    let mut message = Message::new(&mut buffer).map_err(|_| BROKEN)?;
-    message.set_len(size).map_err(|_| BROKEN)?;
-    let now = clock_get().map_err(|_| BROKEN)?;
-    let deadline = Deadline::At(now.saturating_add(PATIENCE));
-    let sent = service.call(&mut message, deadline);
-    sent.map_err(|_| BROKEN)?;
-    let own = message.caps().map(OwnedHandle::from_received).last();
-    let length = message.bytes().len();
-    let answer = buffer.get(..length).ok_or(BROKEN)?;
-    let answer = protocol::decode(answer).map_err(|_| BROKEN)?;
-    if answer.op == op {
-        return Ok((read(answer.payload)?, own));
-    }
-    match (answer.op, answer.payload.first_chunk()) {
-        (FAILURE, Some(code)) => Err(Error::Disk(u32::from_le_bytes(*code))),
-        _ => Err(BROKEN),
-    }
+    Ok(end)
 }
 
 /// The number in a `META`.
@@ -122,7 +84,7 @@ fn length(name: &str) -> Result<[u8; 1]> {
     let length = u8::try_from(name.len());
     length
         .map(|l| [l])
-        .map_err(|_| Error::Disk(protocol::ERR_INVALID_NAME))
+        .map_err(|_| Error::Disk(ERR_INVALID_NAME))
 }
 
 /// One entry of `TREE_LIST`: a number, the kind, the name's length and the name.
@@ -134,7 +96,7 @@ fn entry(bytes: &[u8]) -> Option<((String, bool), &[u8])> {
     Some(((name, *kind == KIND_DIR), rest))
 }
 
-impl Disk for Folder {
+impl<F: Files> Disk for Folder<F> {
     fn root(&self) -> Node {
         self.root
     }

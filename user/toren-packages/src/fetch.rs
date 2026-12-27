@@ -68,6 +68,7 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
             let done = came.bytes.saturating_add(file.size);
             self.fetch_loose(&file.checksum, most, &mut came, show)?;
             came.bytes = done;
+            show(Progress::Fetched(done));
         }
         self.put_in_folders(&commit.root, &came)?;
         self.disk.save()?;

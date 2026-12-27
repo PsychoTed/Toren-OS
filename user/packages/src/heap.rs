@@ -25,8 +25,9 @@ const SIZE_MAX: u64 = 256 << 20;
 const LARGE: usize = 1 << 20;
 /// Where the large ranges are: far above everything else in this program.
 const LARGE_BASE: u64 = 0x10_0000_0000;
-/// Address space for each, and the longest.
-const LARGE_STRIDE: u64 = 256 << 20;
+/// Address space for each, and the longest: what Argon2id can want in the installer, which has this heap too. The kernel's
+/// page limit decides what can be mapped.
+const LARGE_STRIDE: u64 = 4 << 30;
 /// Large ranges that there can be at once. After that they come from the heap.
 const LARGE_SLOTS: u32 = u32::BITS;
 /// Which of them are in use, one bit each.
