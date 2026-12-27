@@ -345,8 +345,8 @@ def main():
         wait_rows(toren, "Documents", "notes.txt")
         print("Files: the home shows the user's files, and no settings or app data")
         width, pixels = toren.picture()
-        rows = range(240, 620)
-        window = b"".join(pixels[(row * width + 40) * 3:(row * width + 220) * 3] for row in rows)
+        window = b"".join(pixels[(y * width + 40) * 3:(y * width + 220) * 3]
+                          for y in range(240, 620))
         sidebar = {window[i:i + 3] for i in range(0, len(window), 3)}
         assert ACCENT in sidebar and GOLD not in sidebar, "Files has the system's colours"
         print("Files: the icons have the theme's accent, not the system's gold")
