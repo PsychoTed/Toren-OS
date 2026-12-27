@@ -16,6 +16,8 @@ mod display;
 mod enlarge;
 
 #[cfg(any(target_os = "none", test))]
+mod app_chip;
+#[cfg(any(target_os = "none", test))]
 mod desktop;
 #[cfg(target_os = "none")]
 mod desktop_settings;
@@ -598,6 +600,7 @@ mod target {
         super::theme::start(settings, notification);
         if let Some(m) = pixels.managed.as_mut() {
             m.desktop.sync_dock(&m.layout);
+            m.desktop.sync_chip(&m.layout);
         }
         let mut worker =
             launcher.and_then(|endpoint| match Worker::start(endpoint, notification) {
@@ -1174,6 +1177,23 @@ mod target {
                                                 menu.dismiss();
                                             }
                                             wifi_clicked |= click == Some(Click::Network);
+                                            // Not over a dialog the app has open: the
+                                            // page would stack on it.
+                                            if let Some(Click::Permissions(slot)) = click
+                                                && managed.layout.dialog_of(slot).is_none()
+                                                && let Some(app) = slots[slot]
+                                                    .as_ref()
+                                                    .and_then(|c| c.client.app())
+                                            {
+                                                compositor.picker().request_page(
+                                                    super::picker::Page {
+                                                        id: app.id,
+                                                        label: app.label,
+                                                        grants: app.grants,
+                                                        parent: Some(slot as u64),
+                                                    },
+                                                );
+                                            }
                                             // The numbers open Performance, or show
                                             // the window it has.
                                             let performance = (click == Some(Click::Usage))
@@ -1318,17 +1338,6 @@ mod target {
                                                 WindowState::Normal,
                                             );
                                         }
-                                    }
-                                    if let Action::Permissions(slot) = action
-                                        && let Some(app) =
-                                            slots[slot].as_ref().and_then(|c| c.client.app())
-                                    {
-                                        compositor.picker().request_page(super::picker::Page {
-                                            id: app.id,
-                                            label: app.label,
-                                            grants: app.grants,
-                                            parent: Some(slot as u64),
-                                        });
                                     }
                                     if let Action::State(slot, state) = action {
                                         request_state(
@@ -1606,13 +1615,6 @@ mod target {
                                 if opens {
                                     compositor.picker().opened(slot as u64, identity);
                                 }
-                                // Every launched app's window gets the
-                                // Permissions button (ADR-0037 section 5),
-                                // except the system terminal (APPS[0]),
-                                // which is part of the system, not sandboxed.
-                                managed
-                                    .layout
-                                    .set_permissions(slot, managed.launch_app != 0);
                             }
                             pixels.visible[slot] = WindowView::Normal;
                             slots[slot] = Some(connection);
@@ -1790,7 +1792,7 @@ mod target {
                 // setting changed, then hide or reveal the components.
                 if !trusted.get() {
                     // Moved windows (one per slot), then the components.
-                    let mut damage: [Option<Rect>; 13] = [None; 13];
+                    let mut damage: [Option<Rect>; 14] = [None; 14];
                     if let Some(managed) = pixels.managed.as_deref_mut() {
                         let count = slots.len().min(8);
                         for (slot, moved) in damage[..count].iter_mut().enumerate() {
@@ -3642,7 +3644,7 @@ mod target {
 
         /// Desktop component rects whose move needs a repaint, including
         /// the Apps menu, which follows its button.
-        fn component_rects(&self) -> [Rect; 6] {
+        fn component_rects(&self) -> [Rect; 7] {
             let apps = self.desktop.apps_rect();
             let menu = self
                 .menu
@@ -3651,8 +3653,8 @@ mod target {
                 .map_or(Rect(0, 0, 0, 0), |menu| {
                     menu.menu_rect(apps, self.desktop.output())
                 });
-            let [a, b, c, d, e] = self.desktop.rects();
-            [a, b, c, d, e, menu]
+            let [a, b, c, d, e, f] = self.desktop.rects();
+            [a, b, c, d, e, f, menu]
         }
 
         /// The start menu tree (ADR-0031 section 2): groups on the left,
@@ -4254,7 +4256,6 @@ mod target {
                         let sign = match index {
                             0 => vector::CLOSE,
                             i if i == layout.minimize_index(slot) => vector::MINIMIZE,
-                            i if i > layout.minimize_index(slot) => vector::PADLOCK,
                             _ if layout.state(slot) == WindowState::Normal => vector::MAXIMIZE,
                             _ => vector::RESTORE,
                         };
@@ -4388,10 +4389,12 @@ mod target {
             let Some(managed) = self.managed.as_mut() else {
                 return Ok(());
             };
-            match managed.desktop.sync_dock(&managed.layout) {
-                Some(rect) => self.repaint_managed(rect),
-                None => Ok(()),
+            let dock = managed.desktop.sync_dock(&managed.layout);
+            let [old, new] = managed.desktop.sync_chip(&managed.layout);
+            for rect in [dock, old, new].into_iter().flatten() {
+                self.repaint_managed(rect)?;
             }
+            Ok(())
         }
 
         /// Lay the desktop out for the scale in the settings, if that is another than the one in
