@@ -56,7 +56,8 @@ sync
 echo "$1" > "$HOME/.wine/toren-version"
 "#;
 
-/// Start a Windows program in its own `C:`. The desktop's worker (`user/shell/src/target/wine.rs`) says in a line for each start
+/// Start a Windows program in its own `C:`. `W:` is Wine's own folder with its parts ([`PARTS`]): it only finds Mono there through a
+/// drive, which `Z:` is elsewhere. The desktop's worker (`user/shell/src/target/wine.rs`) says in a line for each start
 /// where the file is: the first one is there from the start, and more come while programs run. `$1`: Wine's version. A newer one
 /// brings the `C:` up to date first.
 ///
@@ -69,6 +70,7 @@ echo "$1" > "$HOME/.wine/toren-version"
 const START: &str = r#"
 exec 3<&0 </dev/null
 cd "$HOME/.wine/drive_c"
+ln -sfn /app/share/wine ../dosdevices/w:
 if [ "$(cat "$HOME/.wine/toren-version")" != "$1" ]; then
     wine wineboot --update
     wineserver -w
@@ -439,6 +441,7 @@ mod tests {
         for folder in ["1", "2"] {
             std::fs::create_dir_all(copies.join(folder)).unwrap();
         }
+        std::fs::create_dir(home.join(".wine/dosdevices")).unwrap();
         std::fs::write(home.join(".wine/toren-version"), "v1\n").unwrap();
         for (name, script) in [
             (
@@ -487,6 +490,8 @@ mod tests {
                 format!("downloads: start /wait /unix {at}/b.lnk"),
             ]
         );
+        let parts = std::fs::read_link(home.join(".wine/dosdevices/w:")).unwrap();
+        assert_eq!(parts.as_os_str(), "/app/share/wine");
         std::fs::remove_dir_all(home).unwrap();
     }
 
