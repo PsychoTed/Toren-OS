@@ -3,7 +3,7 @@
 //! What a program draws on, and the arithmetic of its rectangles.
 
 use crate::positioner::Positioner;
-use crate::{Layer, Picture, Rect};
+use crate::{Layer, Picture, Rect, Stretch};
 use alloc::collections::VecDeque;
 use alloc::rc::Rc;
 use alloc::string::String;
@@ -71,6 +71,9 @@ pub struct Next<M> {
     /// The new picture with its number, or none.
     pub attached: Option<Option<Numbered<M>>>,
     pub scale: Option<u32>,
+    /// As in [`Surface`]. `None` inside to go back to the whole picture, or to its own size.
+    pub crop: Option<Option<[u32; 4]>>,
+    pub size: Option<Option<[u32; 2]>>,
     pub geometry: Option<Area>,
     /// Where it takes the mouse. `None` inside for everywhere.
     pub input: Option<Option<Rc<Region>>>,
@@ -86,6 +89,8 @@ impl<M> Default for Next<M> {
         Next {
             attached: None,
             scale: None,
+            crop: None,
+            size: None,
             geometry: None,
             input: None,
             damage: Vec::new(),
@@ -104,6 +109,8 @@ impl<M> Next<M> {
             None
         };
         self.scale = later.scale.or(self.scale);
+        self.crop = later.crop.or(self.crop);
+        self.size = later.size.or(self.size);
         self.geometry = later.geometry.or(self.geometry);
         self.input = later.input.or(self.input.take());
         for area in later.damage {
@@ -245,10 +252,19 @@ pub struct Surface<M> {
     /// The program wants the mouse to be held there.
     pub hold: Option<u32>,
     pub next: Next<M>,
+    /// Its `wp_viewport`.
+    pub viewport: Option<u32>,
+    /// Pixels of its pictures for each of the program's units, as the program says.
+    pub buffer_scale: u32,
+    /// The part of its pictures that it shows, in 256ths of a unit.
+    pub crop: Option<[u32; 4]>,
+    /// The size in which it shows that, in units.
+    pub size: Option<[u32; 2]>,
+    /// Pixels for each unit, as [`Fit`] has them. All that counts in pixels here and in a window counts in those.
     pub scale: u32,
     pub geometry: Option<Area>,
-    /// The part of the last picture that the window shows, and the whole picture's size.
-    pub view: Option<(Rect, (u32, u32))>,
+    /// The part of the last picture that the window shows, and how it shows the picture.
+    pub view: Option<(Rect, Fit)>,
     pub frames: Vec<u32>,
     pub input: Option<Rc<Region>>,
     /// The picture that it shows. Its number is 0 if the program has it back.
@@ -281,7 +297,7 @@ impl<M> Surface<M> {
     /// Remember that `part` changed.
     pub fn damage(&mut self, part: Rect) {
         if self.damage.len() >= 2 * MAX_PARTS {
-            let whole = self.held.as_ref().map(|(_, buffer)| buffer.whole());
+            let whole = self.view.map(|(_, fit)| fit.whole());
             self.damage.clear();
             self.damage.extend(whole);
         } else {
@@ -300,6 +316,10 @@ impl<M> Default for Surface<M> {
             is_cursor: false,
             hold: None,
             next: Next::default(),
+            viewport: None,
+            buffer_scale: 1,
+            crop: None,
+            size: None,
             scale: 1,
             geometry: None,
             view: None,
@@ -369,7 +389,90 @@ impl<M> Layer<'_, M> {
     }
 }
 
-impl<M> Buffer<M> {
+/// How a surface shows its picture. Its pixels are the picture's own, if the program asks for nothing else
+/// (`wp_viewport`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Fit {
+    pub width: u32,
+    pub height: u32,
+    /// Pixels for each of the program's units.
+    pub scale: u32,
+    /// The picture's pixel that is the first one here.
+    corner: [u32; 2],
+    /// If they are not the picture's own.
+    stretch: Option<Stretch>,
+}
+
+impl Fit {
+    /// `scale` is the picture's, `crop` in 256ths of a unit, `size` in units. The error is one of `wp_viewport`.
+    pub fn new<M>(
+        buffer: &Buffer<M>,
+        scale: u32,
+        crop: Option<[u32; 4]>,
+        size: Option<[u32; 2]>,
+    ) -> Result<Fit, (u32, &'static str)> {
+        let whole = [buffer.width, buffer.height];
+        if crop.is_none() && size.is_none() {
+            return Ok(Fit {
+                width: buffer.width,
+                height: buffer.height,
+                scale,
+                corner: [0, 0],
+                stretch: None,
+            });
+        }
+        // In 256ths of the picture's pixels, whose sides are at most `MAX_SIDE`.
+        let ends = whole.map(|side| side.saturating_mul(256));
+        let (start, len) = match crop {
+            Some(crop) => {
+                let [x, y, width, height] = crop.map(|n| n.saturating_mul(scale));
+                ([x, y], [width, height])
+            }
+            None => ([0, 0], ends),
+        };
+        let is_inside = |axis: usize| start[axis].saturating_add(len[axis]) <= ends[axis];
+        if !is_inside(0) || !is_inside(1) {
+            return Err((2, "a part that is not in the picture"));
+        }
+        let size = match (size, crop) {
+            (Some(size), _) => size,
+            (None, Some([_, _, width, height])) if width % 256 == 0 && height % 256 == 0 => {
+                [width >> 8, height >> 8]
+            }
+            _ => return Err((1, "a part whose size is no whole number")),
+        };
+        let most = MAX_SIDE.unsigned_abs();
+        if size.iter().any(|side| *side > most) {
+            return Err((0, "a size that is too large"));
+        }
+        // As many pixels as it takes to show all that the picture has.
+        let needed = |axis: usize| len[axis].div_ceil(size[axis].saturating_mul(256).max(1));
+        let room = |axis: usize| most.checked_div(size[axis]).unwrap_or(1);
+        let scale = needed(0).max(needed(1)).clamp(1, 8);
+        let scale = scale.min(room(0)).min(room(1));
+        let shown = size.map(|side| side.saturating_mul(scale));
+        let is_same = |axis: usize| {
+            start[axis].is_multiple_of(256) && len[axis] == shown[axis].saturating_mul(256)
+        };
+        let is_same = is_same(0) && is_same(1);
+        Ok(Fit {
+            width: shown[0],
+            height: shown[1],
+            scale,
+            corner: if is_same {
+                start.map(|n| n >> 8)
+            } else {
+                [0, 0]
+            },
+            stretch: (!is_same).then_some(Stretch {
+                start,
+                len,
+                shown,
+                first: [0, 0],
+            }),
+        })
+    }
+
     pub fn whole(&self) -> Rect {
         Rect {
             x: 0,
@@ -380,25 +483,63 @@ impl<M> Buffer<M> {
     }
 
     /// The part that a window shows: programs that draw their own shadows say where the window itself is.
-    pub fn view(&self, geometry: Option<Area>, scale: u32) -> Rect {
+    pub fn view(&self, geometry: Option<Area>) -> Rect {
         let whole = self.whole();
         geometry
-            .and_then(|area| clip(area, scale, whole))
+            .and_then(|area| clip(area, self.scale, whole))
             .unwrap_or(whole)
     }
 
-    /// The part of the picture. `None` if it is not in the memory, which `create_buffer` made impossible.
-    pub fn picture<'a>(&self, memory: &'a M, view: Rect, scale: u32) -> Option<Picture<'a, M>> {
-        let row = view.y.checked_mul(self.stride)?;
-        let column = view.x.checked_mul(4)?;
+    /// Where the picture's pixels `area` are here, with what is only partly in it.
+    pub fn shows(&self, area: Area) -> Area {
+        let [x, y, width, height] = area.map(i64::from);
+        let axis = |axis: usize, at: i64, len: i64| {
+            let end = at.saturating_add(len.max(0));
+            let (first, end) = match &self.stretch {
+                None => {
+                    let corner = i64::from(self.corner[axis]);
+                    (at.saturating_sub(corner), end.saturating_sub(corner))
+                }
+                Some(stretch) => (stretch.shows(axis, at), {
+                    // The pixel after the last one that shows some of it.
+                    let last = stretch.shows(axis, end);
+                    last.saturating_add(1)
+                }),
+            };
+            let clamp = |n: i64| n.clamp(i32::MIN.into(), i32::MAX.into()) as i32;
+            (clamp(first), clamp(end.saturating_sub(first)))
+        };
+        let ((x, width), (y, height)) = (axis(0, x, width), axis(1, y, height));
+        [x, y, width, height]
+    }
+
+    /// The part `view` of the picture. `None` if it is not in the memory, which [`Fit::new`] made impossible.
+    pub fn picture<'a, M>(
+        &self,
+        buffer: &Buffer<M>,
+        memory: &'a M,
+        view: Rect,
+    ) -> Option<Picture<'a, M>> {
+        let (column, row) = if self.stretch.is_some() {
+            (0, 0)
+        } else {
+            let [x, y] = self.corner;
+            (view.x.checked_add(x)?, view.y.checked_add(y)?)
+        };
+        let row = row.checked_mul(buffer.stride)?;
+        let column = column.checked_mul(4)?;
         Some(Picture {
             memory,
-            offset: self.offset.checked_add(row)?.checked_add(column)?,
-            stride: self.stride,
+            offset: buffer.offset.checked_add(row)?.checked_add(column)?,
+            stride: buffer.stride,
             width: view.width,
             height: view.height,
-            opaque: self.opaque,
-            scale,
+            opaque: buffer.opaque,
+            scale: self.scale,
+            stretch: self.stretch.map(|stretch| Stretch {
+                first: [view.x, view.y],
+                ..stretch
+            }),
         })
     }
 }

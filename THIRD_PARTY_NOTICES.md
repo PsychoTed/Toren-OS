@@ -17,7 +17,7 @@ third-party components are used:
 |[ext4-view](https://crates.io/crates/ext4-view)|1.0.0|MIT OR Apache-2.0|Reading ext2/3/4 in `user/foreign-fs` (with `bitflags`, `crc`, `crc-catalog`)|
 |[ntfs](https://crates.io/crates/ntfs) (Colin Finck)|0.4.0, vendored and patched (see below)|MIT OR Apache-2.0|Reading NTFS in `user/foreign-fs` (with `binrw` and `binrw_derive` 0.11.3 (MIT), `nt-string`, `arrayvec`, `derive_more` (MIT), `displaydoc`, `enumn`, `memoffset` (MIT), `strum_macros` (MIT), `widestring`)|
 |[hadris-fat](https://crates.io/crates/hadris-fat)|2.5.0|MIT|Reading FAT12/16/32 in `user/foreign-fs` (with `hadris-common`, `hadris-fixed`, `hadris-io`, `hadris-macros`, `hadris-path` (MIT), `embedded-io`, `bytemuck`, `chrono`, `heapless`, `spin` (MIT), `zerocopy`)|
-|[Noto Sans](https://github.com/notofonts/latin-greek-cyrillic) Regular (Google, Noto project)|TTF in `assets/fonts/`|SIL Open Font License 1.1 (`assets/fonts/OFL.txt`)|Default app font, embedded in apps built with the `toren-gui` feature `bundled-font`|
+|[Noto Sans](https://github.com/notofonts/latin-greek-cyrillic) Regular (Google, Noto project)|TTF in `assets/fonts/`|SIL Open Font License 1.1 (`assets/fonts/OFL.txt`)|Default app font: the boot module `font-regular.ttf`, which all apps read, and embedded in tests built with the `toren-gui` feature `bundled-font`|
 |[Cosmic Text](https://crates.io/crates/cosmic-text) with [Swash](https://crates.io/crates/swash), `fontdb`, `rustybuzz`, `ttf-parser`, `unicode-*` and their helpers|0.19.0, 0.2.9|MIT OR Apache-2.0 (helpers listed in `gui/Cargo.lock`; `self_cell` used under Apache-2.0; `unicode-ident` adds Unicode-3.0)|Text shaping and glyph rendering in the app toolkit (`toren-gui` feature `app`)|
 |[tiny-skia](https://crates.io/crates/tiny-skia) and `tiny-skia-path`, with `arrayref` (BSD-2-Clause), `arrayvec`, `bytemuck`, `log`, `libm` (MIT), `strict-num` (MIT)|0.12.0|BSD-3-Clause|Rasterizing the app toolkit's `canvas` (`toren-gui` feature `app`, `no-std-float`)|
 |[acpi](https://crates.io/crates/acpi) (rust-osdev)|7.0.0-pre2, vendored and patched (see below)|MIT OR Apache-2.0|AML interpreter in `user/acpi-server`|
@@ -161,6 +161,7 @@ patch and rerun the Intel and AMD guest tests when updating this dependency.
 | `src/pending_event.rs` | An exception goes before the interrupts that wait, so a blocked one cannot make the queue grow (DOS-253). |
 | `src/lib.rs`, `src/vmx/vcpu.rs`, `src/svm/vcpu.rs`, `src/svm/vmcb.rs` | #DB and #AC in the guest always leave it, since their delivery can keep the CPU busy for ever (DOS-256). |
 | `src/runtime.rs`, `src/vmx/vcpu.rs`, `src/svm/vcpu.rs` | `fault_context`: where the guest was when it reached outside its memory (DOS-259). |
+| `src/vmx/vcpu.rs` | Load the host's GDT register again after every VM exit, and clear the host's data segment selectors (DOS-297). |
 | `src/host.rs`, `src/vmx/vcpu.rs`, `src/svm/vcpu.rs` | Require a host protection check after VM exit and before restoring interrupts or dispatching the exit (DOS-054). |
 
 ## GUI component research spike

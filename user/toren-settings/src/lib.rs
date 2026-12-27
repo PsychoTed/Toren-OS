@@ -244,6 +244,10 @@ mod night;
 use night::rgb;
 pub use night::{NIGHT, Palette};
 
+/// The colour of system dialogs' frame and marker (ADR-0070). No theme and
+/// no app of Toren's own may use it or a colour close to it.
+pub const SYSTEM_GOLD: [u8; 3] = rgb(0xD99A45);
+
 impl Palette {
     /// Missing entries should recede while remaining readable on raised menus.
     /// Night's console hint colour alone falls short of AA on this surface.

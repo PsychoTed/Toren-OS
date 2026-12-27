@@ -11,11 +11,15 @@ description = "Shows one picture that the user opens"
 test-trace = ["toren-app/test-trace"]
 
 [dependencies]
-toren-gui = { path = "../../gui", default-features = false, features = ["app", "bundled-font"] }
+toren-gui = { path = "../../gui", default-features = false, features = ["app"] }
 toren-i18n = { path = "../../gui/i18n" }
 zune-core = { version = "=0.5.6", default-features = false }
 zune-jpeg = { version = "=0.5.19", default-features = false }
 zune-png = { version = "=0.5.3", default-features = false }
+
+[dev-dependencies]
+# On Toren the system hands over its font.
+toren-gui = { path = "../../gui", default-features = false, features = ["app", "bundled-font"] }
 
 [target.'cfg(target_os = "none")'.dependencies]
 toren-app = { path = "../toren-app" }

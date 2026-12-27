@@ -6,12 +6,12 @@
 //! `lang sv` apply to an open app at once. Without the service the app
 //! shows Toren Night in English.
 
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use libtoren::{Deadline, Endpoint, Error, Handle, Notification, clock_get};
 use toren_gui::app::Layout;
 use toren_settings::{
-    Client, ClientError, Key, Language, MAX_WATCH_NS, Palette, Status, ThemeCache, Value, Zone,
-    local_zone,
+    Client, ClientError, Key, Language, MAX_WATCH_NS, NIGHT, Palette, SYSTEM_GOLD, Status, Theme,
+    ThemeCache, Value, Zone, local_zone,
 };
 
 /// The window's notification bit for a theme or language change.
@@ -23,11 +23,27 @@ const CALL_NS: u64 = 500_000_000;
 
 static THEME: ThemeCache = ThemeCache::empty();
 static NOTIFY: AtomicU32 = AtomicU32::new(0);
+/// The program is a part of the system ([`system_colours`]).
+static SYSTEM: AtomicBool = AtomicBool::new(false);
 static REVISION: AtomicU64 = AtomicU64::new(0);
 /// The layout the program was started with, and the one the user has chosen, if any: numbers of
 /// [`number`].
 static STARTED_WITH: AtomicU32 = AtomicU32::new(0);
 static CHOSEN: AtomicU32 = AtomicU32::new(0);
+
+/// A system dialog's fixed colours: Night, as `gui-control-server` draws its
+/// frame, or High Contrast for who has chosen that (ADR-0028 section 5).
+/// Both have the system's gold as the accent. A theme that copies High
+/// Contrast gets this look too, never one of its own.
+fn system_dialog(selected: &Palette) -> Palette {
+    let contrast = Theme::HighContrast.palette();
+    let chosen = [selected.background, selected.surface_raised, selected.text]
+        == [contrast.background, contrast.surface_raised, contrast.text];
+    Palette {
+        accent: SYSTEM_GOLD,
+        ..if chosen { *contrast } else { NIGHT }
+    }
+}
 
 /// Zero is no layout.
 fn number(layout: Option<Layout>) -> u32 {
@@ -56,8 +72,15 @@ pub fn keyboard() -> Layout {
     }
 }
 
+/// Show the system's own colours whatever the theme, as the compositor's
+/// frame around a system dialog does (ADR-0043 point 1, ADR-0070).
+pub fn system_colours() {
+    SYSTEM.store(true, Ordering::Release);
+}
+
 /// The toolkit palette of the selected theme: the same roles by name.
 pub fn palette() -> toren_gui::app::Palette {
+    let selected = THEME.read().palette();
     let Palette {
         background,
         surface,
@@ -69,7 +92,11 @@ pub fn palette() -> toren_gui::app::Palette {
         ok,
         warning,
         error,
-    } = THEME.read().palette();
+    } = if SYSTEM.load(Ordering::Acquire) {
+        system_dialog(&selected)
+    } else {
+        selected
+    };
     toren_gui::app::Palette {
         background,
         surface,

@@ -200,10 +200,11 @@ or with the stack and its guard page (adjacent is fine), at most 16 segments and
 `MAX\_PAGES\_PER\_PROCESS` pages including the stack. The entry point must lie in an executable segment and
 is thus canonical and in the user half: `iretq` to a non-canonical address would otherwise raise #GP
 in ring 0. Nothing is allocated and no thread is created until everything passes.
-* **GDT:** kernel code (0x08), kernel data (0x10), **reserved slot for 32-bit user code (0x18,
-empty)**, user data (0x20), user code 64-bit (0x28), TSS (0x30). The order is fixed by
-`syscall`/`sysret`: the `sysret` base in STAR is 0x18, so 64-bit code sits at base + 16 and data at
-base + 8, and a future 32-bit path (base + 0) needs no move (ADR-0017 requirement 6). The slot is an
+* **GDT:** kernel code (0x08), kernel data (0x10), nothing (0x18), **reserved slot for 32-bit user code
+(0x20, empty)**, user data (0x28), user code 64-bit (0x30), TSS (0x38). The order is fixed by
+`syscall`/`sysret`: the `sysret` base in STAR is 0x20, so 64-bit code sits at base + 16 and data at
+base + 8, and a future 32-bit path (base + 0) needs no move (ADR-0017 requirement 6). The user's selectors
+have the numbers that Linux gives them, because programs can store them and jump by them. The slot is an
 empty entry: a selector there raises #GP (self-test `user\_faults`, case `user-cs32`).
 * **Personality per process** (ADR-0017 requirement 1): `process::Personality`, Native = 0 and Linux = 1,
 set in `process::spawn` and never changed. The kernel has no Linux calls. A process with the Linux

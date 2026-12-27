@@ -2,7 +2,11 @@
 //! Fixed, opaque compositor colours. Never read the active theme here.
 use toren_settings::Palette;
 
-pub const TRUSTED: Palette = toren_settings::NIGHT;
+/// Night with the system's gold as the accent (ADR-0070).
+pub const TRUSTED: Palette = Palette {
+    accent: toren_settings::SYSTEM_GOLD,
+    ..toren_settings::NIGHT
+};
 
 pub fn decoration(trusted: bool, selected: &Palette) -> &Palette {
     if trusted { &TRUSTED } else { selected }
@@ -41,6 +45,6 @@ mod tests {
             assert_eq!(decoration(false, selected), selected);
         }
         assert_eq!(TRUSTED.background, [0x10, 0x14, 0x1c]);
-        assert_eq!(TRUSTED.accent, [0x56, 0xc8, 0xe8]);
+        assert_eq!(TRUSTED.accent, [0xd9, 0x9a, 0x45]);
     }
 }

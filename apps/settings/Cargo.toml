@@ -11,10 +11,14 @@ description = "Settings: the pages Appearance (with theme export, ADR-0043), Dat
 test-trace = ["toren-app/test-trace"]
 
 [dependencies]
-toren-gui = { path = "../../gui", default-features = false, features = ["app", "bundled-font"] }
+toren-gui = { path = "../../gui", default-features = false, features = ["app"] }
 toren-i18n = { path = "../../gui/i18n" }
 toren-settings = { path = "../../user/toren-settings" }
 toren-time = { path = "../../user/toren-time" }
+
+[dev-dependencies]
+# On Toren the system hands over its font.
+toren-gui = { path = "../../gui", default-features = false, features = ["app", "bundled-font"] }
 
 [target.'cfg(target_os = "none")'.dependencies]
 toren-app = { path = "../toren-app" }

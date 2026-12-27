@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use crate::surface::{Buffer, Fit, Pool};
 use crate::wire::{Event, event};
 use crate::*;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 use proptest::prelude::*;
 
 const SCREEN: Screen = Screen {
@@ -92,17 +95,30 @@ impl Host for Log {
         for (i, layer) in content.layers.iter().enumerate() {
             let picture = &layer.picture;
             let Picture { width, height, .. } = *picture;
-            assert!(width > 0 && height > 0 && picture.stride >= width * 4);
+            assert!(width > 0 && height > 0);
+            // Of a stretched picture the memory has another number of pixels, and the last ones are the farthest.
+            let (width, height) = match &picture.stretch {
+                None => (width, height),
+                Some(stretch) => {
+                    let first = (stretch.source(0, 0), stretch.source(1, 0));
+                    let last = (stretch.source(0, width - 1), stretch.source(1, height - 1));
+                    assert!(first <= last);
+                    (last.0 + 1, last.1 + 1)
+                }
+            };
+            assert!(picture.stride >= width * 4);
             let end = picture.offset + picture.stride * (height - 1) + width * 4;
             assert!(end <= *picture.memory, "outside the memory");
             if content.layers.len() == 1 {
                 let whole = (content.width, content.height, content.scale);
-                assert_eq!(whole, (width, height, picture.scale));
+                assert_eq!(whole, (picture.width, picture.height, picture.scale));
                 assert_eq!((layer.x, layer.y), (0, 0));
                 continue;
             }
-            self.lines
-                .push(format!("{i}: {width}x{height} at {},{}", layer.x, layer.y));
+            self.lines.push(format!(
+                "{i}: {}x{} at {},{}",
+                picture.width, picture.height, layer.x, layer.y
+            ));
             for part in changed {
                 if let Some(covered) = layer.covers(*part, content.scale) {
                     assert!(part.x <= covered.x && part.y <= covered.y);
@@ -120,7 +136,14 @@ impl Host for Log {
         }
         let Content { width, height, .. } = *content;
         let mut line = match content.layers {
-            [layer] => format!("{width}x{height} at {}:", layer.picture.offset),
+            [layer] => match &layer.picture.stretch {
+                None => format!("{width}x{height} at {}:", layer.picture.offset),
+                Some(_) => {
+                    let source = |x, y| layer.source(x, y, content.scale);
+                    let ends = (source(0, 0), source(width - 1, height - 1));
+                    format!("{width}x{height} of {ends:?}:")
+                }
+            },
             _ => format!("{width}x{height}:"),
         };
         for part in changed {
@@ -361,6 +384,174 @@ fn a_window_from_its_first_picture_to_its_end() {
     assert_eq!(s.events(), gone);
     // The numbers are free.
     s.send(COMPOSITOR, 0, &[XDG]);
+}
+
+const VIEWPORTER: u32 = 23;
+const VIEWPORT: u32 = 24;
+const UNSET: u32 = -1i32 as u32;
+
+/// Numbers of pixels as the program sends the ones for a part of a picture.
+fn fixed<const N: usize>(numbers: [u32; N]) -> [u32; N] {
+    numbers.map(|n| n * 256)
+}
+
+/// A window with a viewport, and its first picture shown.
+fn with_viewport() -> Session {
+    let mut s = Session::with_window();
+    s.bind(12, "wp_viewporter", VIEWPORTER);
+    s.send(VIEWPORTER, 1, &[VIEWPORT, SURFACE]);
+    s.show(SURFACE, BUFFER);
+    s.lines();
+    s.events();
+    s
+}
+
+#[test]
+fn a_part_of_a_picture_in_its_own_size() {
+    let mut s = with_viewport();
+    s.send(VIEWPORT, 1, &fixed([10, 20, 30, 40]));
+    assert_eq!(s.lines(), [""; 0]);
+    // From the next commit on, and it needs no new picture.
+    s.send(SURFACE, 6, &[]);
+    assert_eq!(s.lines(), ["30x40 at 8040: 0,0 30x40"]);
+    // What changed is counted in the picture, or in what is shown.
+    s.send(SURFACE, 9, &[12, 23, 4, 5]);
+    s.send(SURFACE, 2, &[1, 1, 2, 2]);
+    s.send(SURFACE, 9, &[0, 0, 5, 5]);
+    s.show(SURFACE, BUFFER);
+    assert_eq!(s.lines(), ["30x40 at 8040: 1,1 2x2 2,3 4x5"]);
+    // The program's own shadow is cut off as well.
+    s.send(XDG, 3, &[5, 6, 20, 20]);
+    s.show(SURFACE, BUFFER);
+    assert_eq!(s.lines(), ["20x20 at 10460: 0,0 20x20"]);
+    s.send(XDG, 3, &[0, 0, 100, 100]);
+    s.send(VIEWPORT, 1, &[-256i32 as u32; 4]);
+    s.show(SURFACE, BUFFER);
+    assert_eq!(s.lines(), ["100x100 at 0: 0,0 100x100"]);
+}
+
+#[test]
+fn a_picture_in_another_size() {
+    let mut s = with_viewport();
+    // Larger: each pixel is there twice.
+    s.send(VIEWPORT, 2, &[200, 200]);
+    s.send(SURFACE, 6, &[]);
+    assert_eq!(s.lines(), ["200x200 of ((0, 0), (99, 99)): 0,0 200x200"]);
+    s.send(SURFACE, 9, &[10, 10, 1, 1]);
+    s.show(SURFACE, BUFFER);
+    // One more than it takes, for sizes that do not fit so well.
+    assert_eq!(s.lines(), ["200x200 of ((0, 0), (99, 99)): 20,20 3x3"]);
+    // Smaller, as programs do on a screen with two pixels for each unit: none of the pixels is lost.
+    s.send(VIEWPORT, 2, &[50, 50]);
+    s.send(SURFACE, 6, &[]);
+    assert_eq!(s.lines(), ["100x100 at 0: 0,0 100x100"]);
+    s.send(SURFACE, 2, &[1, 1, 1, 1]);
+    s.show(SURFACE, BUFFER);
+    assert_eq!(s.lines(), ["100x100 at 0: 2,2 2x2"]);
+    // One and a half pixels for each unit are shown as two.
+    s.send(VIEWPORT, 1, &fixed([0, 0, 90, 60]));
+    s.send(VIEWPORT, 2, &[60, 40]);
+    s.send(SURFACE, 6, &[]);
+    assert_eq!(s.lines(), ["120x80 of ((0, 0), (89, 59)): 0,0 120x80"]);
+    // A part that begins and ends in the middle of pixels.
+    s.send(VIEWPORT, 1, &[128, 128, 640, 640]);
+    s.send(VIEWPORT, 2, &[5, 5]);
+    s.send(SURFACE, 6, &[]);
+    assert_eq!(s.lines(), ["5x5 of ((0, 0), (2, 2)): 0,0 5x5"]);
+    // The last pixel, very large.
+    s.send(VIEWPORT, 1, &fixed([99, 99, 1, 1]));
+    s.send(VIEWPORT, 2, &[1000, 1000]);
+    s.send(SURFACE, 6, &[]);
+    assert_eq!(
+        s.lines(),
+        ["1000x1000 of ((99, 99), (99, 99)): 0,0 1000x1000"]
+    );
+    // Without the viewport it is as before.
+    s.send(VIEWPORT, 0, &[]);
+    assert_eq!(s.lines(), [""; 0]);
+    s.send(SURFACE, 6, &[]);
+    assert_eq!(s.lines(), ["100x100 at 0: 0,0 100x100"]);
+    // And there can be a new one.
+    s.send(VIEWPORTER, 1, &[VIEWPORT, SURFACE]);
+    s.send(VIEWPORTER, 0, &[]);
+    s.send(VIEWPORT, 2, &[100, 50]);
+    s.send(SURFACE, 6, &[]);
+    assert_eq!(s.lines().len(), 1);
+}
+
+#[test]
+fn a_part_of_the_window_in_another_size() {
+    let mut s = Session::with_part();
+    s.bind(12, "wp_viewporter", VIEWPORTER);
+    s.send(VIEWPORTER, 1, &[VIEWPORT, PART]);
+    s.send(VIEWPORT, 2, &[40, 20]);
+    s.send(PART, 6, &[]);
+    assert_eq!(s.lines(), [""; 0]);
+    s.send(SURFACE, 6, &[]);
+    let shown = [
+        "0: 100x100 at 0,0",
+        "1: 40x20 at 20,30",
+        "100x100: 20,30 10x10 20,30 40x20",
+    ];
+    assert_eq!(s.lines(), shown);
+}
+
+#[test]
+fn the_mouse_over_a_picture_in_another_size() {
+    let mut s = with_viewport();
+    s.send(VIEWPORT, 2, &[50, 50]);
+    s.send(XDG, 3, &[5, 6, 40, 40]);
+    s.show(SURFACE, BUFFER);
+    assert_eq!(s.lines(), ["80x80 at 4840: 0,0 80x80"]);
+    s.events();
+    s.client
+        .pointer(SURFACE, [256, 512], PointerEvent::Motion, 1);
+    let entered = s.events().into_iter().find(|event| event.0 == POINTER);
+    let (_, 0, words) = entered.unwrap() else {
+        panic!("not in the window");
+    };
+    assert_eq!(words[2..], fixed([6, 8]));
+}
+
+#[test]
+fn viewports_that_make_no_sense() {
+    let bad = UNSET;
+    for (object, opcode, words, error) in [
+        (VIEWPORTER, 1, &[FREE, SURFACE][..], (VIEWPORTER, 0)),
+        (VIEWPORTER, 1, &[FREE, BUFFER], (1, 0)),
+        (VIEWPORTER, 2, &[], (VIEWPORTER, 1)),
+        (VIEWPORT, 3, &[], (VIEWPORT, 1)),
+        (VIEWPORT, 1, &[0, 0, 0, 256], (VIEWPORT, 0)),
+        (VIEWPORT, 1, &[bad, 0, 256, 256], (VIEWPORT, 0)),
+        (VIEWPORT, 1, &[0, 0, 256, bad], (VIEWPORT, 0)),
+        (VIEWPORT, 2, &[0, 1], (VIEWPORT, 0)),
+        (VIEWPORT, 2, &[bad, 1], (VIEWPORT, 0)),
+        (VIEWPORT, 2, &[1, bad - 1], (VIEWPORT, 0)),
+    ] {
+        let refused = with_viewport().refused(object, opcode, words);
+        assert_eq!(refused, error, "{object} {opcode} {words:?}");
+    }
+    // These are only known to be wrong when they are used.
+    for (opcode, words, error) in [
+        (1, &[0, 0, 128, 256][..], 1),
+        (1, &fixed([1, 0, 100, 100]), 2),
+        (1, &[0, 1, 25_600, 25_600], 2),
+        (1, &[i32::MAX as u32; 4], 2),
+        (2, &[1 << 20, 1], 0),
+        (2, &[1, i32::MAX as u32], 0),
+    ] {
+        let mut s = with_viewport();
+        s.send(VIEWPORT, opcode, words);
+        let refused = s.refused(SURFACE, 6, &[]);
+        assert_eq!(refused, (VIEWPORT, error), "{opcode} {words:?}");
+    }
+    // The surface is gone, and its number is another one's.
+    let mut s = Session::bound();
+    s.bind(12, "wp_viewporter", VIEWPORTER);
+    s.send(VIEWPORTER, 1, &[VIEWPORT, SURFACE]);
+    s.send(SURFACE, 0, &[]);
+    s.send(COMPOSITOR, 0, &[SURFACE]);
+    assert_eq!(s.refused(VIEWPORT, 2, &[5, 5]), (VIEWPORT, 3));
 }
 
 #[test]
@@ -1332,6 +1523,43 @@ fn too_much() {
 }
 
 proptest! {
+    /// Each pixel of a picture in another size comes from one that the program meant, and what changed in the
+    /// picture is told where it is shown.
+    #[test]
+    fn any_viewport(
+        crop in prop::option::of([0..25_600u32, 0..25_600, 1..25_600, 1..25_600]),
+        size in prop::option::of([1..300u32, 1..300]),
+        scale in 1..4u32,
+        at in [0..100u32, 0..100],
+    ) {
+        let pool = Rc::new(RefCell::new(Pool { memory: 40_000u32, len: 40_000 }));
+        let buffer = Buffer { pool, offset: 0, stride: 400, width: 100, height: 100, opaque: true };
+        let Ok(fit) = Fit::new(&buffer, scale, crop, size) else {
+            return Ok(());
+        };
+        let memory = 40_000;
+        let picture = fit.picture(&buffer, &memory, fit.whole()).unwrap();
+        let start = [picture.offset % 400 / 4, picture.offset / 400];
+        let layer = Layer { picture, x: 0, y: 0 };
+        let [x, y] = at.map(|n| n as i32);
+        let [left, top, width, height] = fit.shows([x, y, 1, 1]);
+        for step in 0..fit.width.max(fit.height) {
+            let place = [step.min(fit.width - 1), step.min(fit.height - 1)];
+            let source = layer.source(place[0], place[1], fit.scale);
+            let source = [source.0 + start[0], source.1 + start[1]];
+            prop_assert!(source[0] < 100 && source[1] < 100);
+            if let Some([x, y, width, height]) = crop {
+                let [x, y, width, height] = [x, y, width, height].map(|n| n * scale);
+                prop_assert!(source[0] >= x / 256 && source[0] * 256 < x + width);
+                prop_assert!(source[1] >= y / 256 && source[1] * 256 < y + height);
+            }
+            for (axis, (from, len)) in [(left, width), (top, height)].into_iter().enumerate() {
+                let is_told = (from..from + len).contains(&(place[axis] as i32));
+                prop_assert!(source[axis] != at[axis] || is_told);
+            }
+        }
+    }
+
     /// Whatever a program sends, in whatever pieces, nothing panics, the host gets only what it was promised,
     /// and in the end no window is left.
     #[test]
@@ -1365,6 +1593,8 @@ proptest! {
         s.bind(10, "zwp_relative_pointer_manager_v1", 36);
         s.bind(11, "zwp_pointer_constraints_v1", 37);
         s.send(36, 1, &[38, POINTER]);
+        s.bind(12, "wp_viewporter", 39);
+        s.send(39, 1, &[35, SURFACE]);
         for (object, opcode, words) in requests {
             let mut data = Vec::new();
             event(&mut data, object, opcode, |e| words.iter().for_each(|w| e.uint(*w)));

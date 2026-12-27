@@ -280,7 +280,7 @@ mod tests {
         record[4] = 65;
         assert!(import(id(), &record, &mut out).is_none());
         for (key, s) in [
-            (Key::OverrideAccent, "#56C8E8"),
+            (Key::OverrideAccent, "#D99A45"),
             (Key::OverrideText, "#FFFFFF"),
         ] {
             let mut bad = v;
@@ -314,12 +314,12 @@ mod tests {
     #[test]
     fn the_terminal_has_its_own_section() {
         let text = format!(
-            "{HEAD}author=\"a\"\n[terminal]\ncolors=\"console\"\nbackground=\"#000000\"\ntext=\"#FFB000\"\n"
+            "{HEAD}author=\"a\"\n[terminal]\ncolors=\"console\"\nbackground=\"#000000\"\ntext=\"#FFC400\"\n"
         );
         let v = check(id(), text.as_bytes()).1.unwrap();
         let terminal = Appearance::resolve(&v).unwrap().terminal();
         assert_eq!(terminal.background, [0; 3]);
-        assert_eq!(terminal.text, [0xFF, 0xB0, 0]);
+        assert_eq!(terminal.text, [0xFF, 0xC4, 0]);
         // A file from before the section means the same as one with its defaults.
         let old = check(id(), HEAD.as_bytes()).1.unwrap();
         let new = format!("{HEAD}[terminal]\ncolors=\"auto\"\ntext=\"inherit\"");
@@ -362,7 +362,7 @@ mod tests {
         assert_eq!(
             check(
                 id(),
-                format!("{HEAD}[colors]\naccent=\"#56C8E8\"").as_bytes()
+                format!("{HEAD}[colors]\naccent=\"#D99A45\"").as_bytes()
             )
             .0
             .result,

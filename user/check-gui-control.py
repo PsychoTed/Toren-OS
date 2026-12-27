@@ -172,7 +172,7 @@ def check_close_flow(monitor):
     width, pixels = read_framebuffer(monitor)
     prompt_rows = [pixels[((16 + row) * width + 16) * 3:
                           ((16 + row) * width + 208) * 3] for row in range(80)]
-    if any(bytes.fromhex("56c8e8") not in b"".join(prompt_rows[start:start + 16])
+    if any(SYSTEM_GOLD not in b"".join(prompt_rows[start:start + 16])
            for start in (8, 30, 52)):
         raise ValueError("close prompt labels did not appear")
     # Put a prompt on the right while the left prompt is still visible.
@@ -322,7 +322,7 @@ def check_desktop_panel(monitor, wallpaper=False):
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         _, pixels = read_framebuffer(monitor)
-        if pixels[:3] == bytes.fromhex("56c8e8"):
+        if pixels[:3] == SYSTEM_GOLD:
             check_secure_attention(monitor, power=wallpaper)
             # A subsequent panel clock deadline must not repaint the trusted view.
             time.sleep(1.2)
@@ -339,7 +339,7 @@ def check_secure_attention(monitor, power=False):
     width, height = (int(value) for value in size.split())
     if magic != b"P6" or maximum != b"255" or width < 416 or height < 96:
         raise ValueError("unexpected secure attention framebuffer geometry")
-    marker = bytes.fromhex("56c8e8") * width * 8
+    marker = SYSTEM_GOLD * width * 8
     background = bytes.fromhex("10141c") * width * (height - 8)
     expected = bytearray(marker + background)
     if power:
@@ -639,7 +639,7 @@ def check_window_management(monitor, launch=False, check_files=False, swedish=Fa
     qmp(monitor, "send-key", {"keys": [
         {"type": "qcode", "data": key} for key in ("meta_l", "esc")
     ]})
-    pixels_are([(0, 0, bytes.fromhex("56c8e8"))])
+    pixels_are([(0, 0, SYSTEM_GOLD)])
     check_secure_attention(monitor, power=launch)
     print("Managed desktop: dragged, minimized, restored and closed the terminal, then activated SAK")
 
@@ -955,7 +955,7 @@ def check_power_controls(monitor, scenario, theme="night"):
         qmp(monitor, "send-key", keys("ret"), shutdown="guest-reset")
     else:
         qmp(monitor, "send-key", keys("meta_l", "esc"))
-        wait_for_sample(lambda _, pixels: pixels[:3] == bytes.fromhex("56c8e8"))
+        wait_for_sample(lambda _, pixels: pixels[:3] == SYSTEM_GOLD)
         check_secure_attention(monitor, power=True)
         qmp(monitor, "input-send-event", {"events": [
             {"type": "rel", "data": {"axis": "x", "value": 20}},
@@ -1172,6 +1172,8 @@ def restart_from_floating_menu(monitor):
 
 
 # Bundled theme colours (user/toren-settings/src/lib.rs), as framebuffer RGB.
+# System dialogs and views (ADR-0070), never a theme.
+SYSTEM_GOLD = bytes.fromhex("d99a45")
 THEMES = {
     "night": {
         "background": bytes.fromhex("10141c"),
@@ -1466,11 +1468,11 @@ def check_settings(monitor, scenario, screenshots=None):
                 {"type": "qcode", "data": key} for key in ("meta_l", "esc")
             ]})
             wait_for_frame(monitor, "secure attention", lambda w, h, pixel:
-                           pixel(0, 0) == bytes.fromhex("56c8e8"))
+                           pixel(0, 0) == SYSTEM_GOLD)
             check_secure_attention(monitor, power=True)
             type_keys([key])
             wait_for_frame(monitor, "leaving secure attention", lambda w, h, pixel:
-                           pixel(0, 0) != bytes.fromhex("56c8e8"))
+                           pixel(0, 0) != SYSTEM_GOLD)
 
         # Esc gives the same desktop back; T brings the built-in look too
         # (ADR-0043). The terminal must still take input after both.
@@ -1509,7 +1511,7 @@ TRIAL_TOP, TRIAL_WIDTH, TRIAL_HEIGHT = 84, 416, 72
 def check_theme_trial(monitor, type_keys, await_theme):
     """A look on trial goes away by itself, on a click and on Reset appearance;
     only Super+K keeps it (ADR-0043). Starts in Night and ends in saved Day."""
-    marker, buttons = bytes.fromhex("56c8e8"), THEMES["night"]["raised"]
+    marker, buttons = SYSTEM_GOLD, THEMES["night"]["raised"]
 
     def asks(width, height, pixel):
         left = (width - TRIAL_WIDTH) // 2

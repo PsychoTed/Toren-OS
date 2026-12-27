@@ -23,8 +23,7 @@ pub const MAP_WRITE: u64 = 1;
 /// thread's and the settings watcher's stacks (0x2200_0000..) and the
 /// powerbox's exit stack (0x2401_0000).
 const BASE: u64 = 0x4000_0000;
-/// Mapped on first use: the font (0.6 MiB), the shaping and glyph caches
-/// and the app's state.
+/// Mapped on first use: the shaping and glyph caches and the app's state.
 const INITIAL: u64 = 16 * 1024 * 1024;
 /// The most the heap grows to: up to the pixel arenas. The kernel says no
 /// before that only when the machine has no more memory for apps.
