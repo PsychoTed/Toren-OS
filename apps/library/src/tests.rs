@@ -454,7 +454,7 @@ fn what_happened_is_said_until_the_user_goes_on() {
     });
     assert_eq!(
         test.status(),
-        "Abacus is installed. You find it in the menu, under Linux apps."
+        "Abacus is installed. You find it in the menu, under Installed."
     );
     test.press(ESCAPE);
     assert_eq!(test.status(), "");
@@ -607,7 +607,7 @@ fn pictures_are_read_when_they_are_seen_and_leave_the_service_free() {
     });
     assert_eq!(
         test.status(),
-        "Mailer is installed. You find it in the menu, under Linux apps."
+        "Mailer is installed. You find it in the menu, under Installed."
     );
     assert!(!test.shows("Stop"));
 }

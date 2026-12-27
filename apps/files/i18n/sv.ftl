@@ -10,6 +10,7 @@ menu = Meny
 
 new-folder = Ny mapp
 start-file = Starta inlåst…
+start-windows = Starta…
 rename = Byt namn
 cut = Klipp ut
 copy = Kopiera

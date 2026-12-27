@@ -362,11 +362,17 @@ def foreign_copy(toren, source, target):
     assert f"read back) to {target}" in said, said
 
 
-def ask_start(toren, name, answer=("tab", "tab", "ret"), picture=None):
-    """Choose the command that starts the file `name`, and answer the powerbox. Where the transcript was then."""
-    toren.click(row(toren, name), button="right")
-    toren.wait_for("MenuItem", "Start locked in…")
-    toren.click(toren.find("MenuItem", "Start locked in…"))
+def ask_start(toren, name, answer=("tab", "tab", "ret"), picture=None, double=False):
+    """Choose the command that starts the file `name`, and answer the powerbox. Where the transcript was then.
+
+    `double`: with a double click, which asks only for a Windows program."""
+    if double:
+        toren.click(row(toren, name))
+        toren.click(row(toren, name))
+    else:
+        toren.click(row(toren, name), button="right")
+        toren.wait_for("MenuItem", "Start locked in…")
+        toren.click(toren.find("MenuItem", "Start locked in…"))
     time.sleep(3)
     if picture:
         screenshot(toren, picture.replace(".png", "-start.png"))
@@ -389,6 +395,7 @@ def start_program(iso, picture):
             image.write(beside_toren(files))
         with Toren(iso, disk=disk) as toren:
             command(toren, "mkdir /user")
+            foreign_copy(toren, "ALONE.BIN", "/user/setup.exe")
             for name in ("alone", "linked", "window"):
                 foreign_copy(toren, f"{name.upper()}.BIN", f"/user/{name}")
             command(toren, f"write /user/text {TEXT}")
@@ -401,7 +408,7 @@ def start_program(iso, picture):
                 foreign_copy(toren, name, f"{RUNTIME}/{path}")
             toren.launch("files", timeout=120)
             toren.home()
-            wait_rows(toren, "alone", "linked", "text", "window")
+            wait_rows(toren, "alone", "linked", "setup.exe", "text", "window")
             # Enter alone starts nothing, nor does Cancel.
             for answer in (("ret", "esc"), ("tab", "ret")):
                 mark = ask_start(toren, "alone", answer, picture)
@@ -415,6 +422,9 @@ def start_program(iso, picture):
                 said = bytes(toren.transcript[mark:]).decode(errors="replace")
                 assert "alone: from before: nothing" in said, said
                 assert "FILES" not in said and "CONNECTED" not in said, said
+            # A double click on a Windows program asks too, and without Wine nothing starts.
+            mark = ask_start(toren, "setup.exe", double=True)
+            wait_line(toren, "gui-apps: an installed app did not start", mark)
             # This one takes its libraries from the runtime.
             mark = ask_start(toren, "linked")
             wait_line(toren, "alone: done mine", mark)

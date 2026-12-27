@@ -474,6 +474,7 @@ dependencies = [
  "libtoren",
  "toren-app",
  "toren-gui",
+ "toren-gui-proto",
  "toren-i18n",
  "toren-time",
 ]

@@ -2,7 +2,7 @@
 # Desktop (gui-control-server): Baum des Startmenüs, ADR-0031 Abschnitt 2.
 
 menu-group-programs = Programme
-menu-group-linux = Linux-Apps
+menu-group-linux = Installiert
 menu-group-places = Orte
 menu-group-settings = Einstellungen
 menu-group-power = Energie
@@ -81,11 +81,13 @@ window-trusted-mark = System
 app-stopped-unexpectedly = { $app } wurde unerwartet beendet
 
 linux-app-running = { $app } läuft bereits
-linux-app-full = { $app } kann nicht starten: Es laufen schon vier Linux-Apps
+linux-app-full = { $app } kann nicht starten: Es laufen schon vier installierte Apps
 linux-app-gone = { $app } ist nicht mehr installiert
 linux-app-failed = { $app } konnte nicht gestartet werden
 linux-file-title = Unbekanntes Linux-Programm
-linux-file-no-program = { $app } ist kein Linux-Programm für diese Art Computer
+linux-file-no-program = { $app } ist kein Programm, das diese Art Computer ausführen kann
+linux-file-no-wine = { $app } ist ein Windows-Programm. Dafür braucht es Wine aus der App-Bibliothek
+linux-file-first = { $app } startet gleich. Das erste Windows-Programm braucht etwa eine Minute
 linux-file-no-libraries = { $app } braucht Bibliotheken, die hier fehlen. Sie kommen mit einer App aus der App-Bibliothek
 
 # Die eigenen Systemdateien werden weggelassen: Der Desktop hielt damit zweimal keine Minute (ADR-0064).

@@ -1,7 +1,7 @@
 # Desktop (gui-control-server): start menu tree, ADR-0031 section 2.
 
 menu-group-programs = Programs
-menu-group-linux = Linux apps
+menu-group-linux = Installed
 menu-group-places = Places
 menu-group-settings = Settings
 menu-group-power = Power
@@ -82,11 +82,13 @@ app-stopped-unexpectedly = { $app } stopped unexpectedly
 
 # An installed Linux program that did not start from the Apps menu (ADR-0065).
 linux-app-running = { $app } is already running
-linux-app-full = { $app } cannot start: four Linux apps run already
+linux-app-full = { $app } cannot start: four installed apps run already
 linux-app-gone = { $app } is no longer installed
 linux-app-failed = { $app } could not be started
 linux-file-title = Unknown Linux program
-linux-file-no-program = { $app } is not a program for Linux on this kind of computer
+linux-file-no-program = { $app } is not a program that this kind of computer can run
+linux-file-no-wine = { $app } is a Windows program. Those need Wine, which is in the app library
+linux-file-first = { $app } starts soon. The first Windows program takes about a minute
 linux-file-no-libraries = { $app } needs libraries that are not here. They come with an app from the app library
 
 # The user's own system files are left out, because the desktop did not last a minute with them, twice (ADR-0064).

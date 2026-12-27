@@ -11,6 +11,7 @@ menu = Menu
 
 new-folder = Nouveau dossier
 start-file = Lancer enfermé…
+start-windows = Lancer…
 rename = Renommer
 cut = Couper
 copy = Copier

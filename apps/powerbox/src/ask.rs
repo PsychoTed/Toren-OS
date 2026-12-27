@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The question before a program that is not installed starts (ADR-0045 section 8).
+//! The question before a program that is not installed starts (ADR-0045 section 8). A Windows program is not as locked in as
+//! others, since it runs in Wine, and the question says so.
 
 use crate::ids;
 use alloc::string::String;
@@ -12,6 +13,7 @@ use toren_gui::app::{
 pub struct Ask {
     /// The file's name.
     name: String,
+    for_windows: bool,
     yes: bool,
 }
 
@@ -22,8 +24,12 @@ pub enum Answer {
 }
 
 impl Ask {
-    pub fn new(name: String) -> Self {
-        Self { name, yes: false }
+    pub fn new(name: String, for_windows: bool) -> Self {
+        Self {
+            name,
+            for_windows,
+            yes: false,
+        }
     }
 
     /// The user wants it to start.
@@ -51,12 +57,16 @@ impl App for Ask {
 
     fn view(&self) -> Element<'_, Answer> {
         let name = visible(&self.name);
+        let (walls, folder) = match self.for_windows {
+            false => (ids::START_LOCKED, ids::START_FOLDER),
+            true => (ids::START_WINDOWS, ids::START_WINDOWS_FOLDER),
+        };
         column(vec![
             // A label has one line. One that is too long is cut.
             label(Text::id(ids::START_QUESTION).with("name", name)).align(Align::Start),
             label(Text::id(ids::START_FROM)).align(Align::Start),
-            label(Text::id(ids::START_LOCKED)).align(Align::Start),
-            label(Text::id(ids::START_FOLDER))
+            label(Text::id(walls)).align(Align::Start),
+            label(Text::id(folder))
                 .align(Align::Start)
                 .color(Role::TextDim),
             row(vec![

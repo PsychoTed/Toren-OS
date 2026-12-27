@@ -192,6 +192,7 @@ extern "C" fn begin(startup: u64) -> ! {
     let is_app = !files.has_one_place();
     let is_wine = is_app && wine::is_wine(&name);
     let mut locale = None;
+    let wine_args;
     if is_app {
         locale = app::locale(&mut files, language);
         let mut machine = [0; 16];
@@ -200,8 +201,23 @@ extern "C" fn begin(startup: u64) -> ! {
             fail(&format!("cannot prepare the app's folder ({e:?})"));
         }
         if is_wine {
-            prepare_wine(&mut files, colours, startup.capability("font-regular"));
-            args = wine::arguments(&args);
+            if !wine::makes_windows(&args) {
+                // Only a new one gets it, with the number of the folder after Wine's version.
+                let given = startup.capability(places::WINDOWS);
+                if let Some(given) = given {
+                    let root = args.get(3).and_then(|root| str::from_utf8(root).ok());
+                    let Some(root) = number(root) else {
+                        fail("no folder to begin with");
+                    };
+                    let mut given = Disk::new(FileService(Endpoint(given)), root);
+                    if let Err(e) = wine::begin(&mut given, &mut files) {
+                        fail(&format!("cannot make a new C: ({e:?})"));
+                    }
+                }
+                prepare_wine(&mut files, colours, startup.capability("font-regular"));
+            }
+            wine_args = wine::arguments(&args, wine::colours(colours).is_some());
+            args = wine_args.iter().map(Vec::as_slice).collect();
         }
     } else {
         // Programs count on it. Whether it can be made matters only to those that use it.
