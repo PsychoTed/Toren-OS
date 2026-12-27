@@ -165,7 +165,29 @@ const NOT_LENT: [&str; 7] = [
     "it can reach a device in use",
     "it has no MSI",
     "it cannot be reset",
-    "failed, see the log",
+    "see the log",
+];
+
+/// For the last of those: what failed, from 1. The same words as in the kernel's log.
+const NOT_LENT_STEPS: [&str; 18] = [
+    "it cannot be stopped",
+    "it still waits for answers",
+    "it does not answer",
+    "its registers cannot be written",
+    "nothing would show that it was reset",
+    "its port is damaged",
+    "the registers of its port cannot be written",
+    "its link did not come back after the reset",
+    "it did not come back after the reset",
+    "it waits for answers after the reset",
+    "it may still reach memory after the reset",
+    "its command register was not cleared by the reset",
+    "its addresses were not cleared by the reset",
+    "it came back damaged from the reset",
+    "it did not take its addresses back after the reset",
+    "its MSI-X does not turn off",
+    "No Snoop cannot be turned off",
+    "its registers do not turn on",
 ];
 
 fn name<'a>(names: &[&'a str], i: u64) -> &'a str {
@@ -1933,11 +1955,11 @@ impl Shell {
             12 => out!(self, "driver stopped: bad return address\n"),
             13 => out!(self, "driver listed its disks\n"),
             14 => {
-                out!(
-                    self,
-                    "not lent to the driver VM: {}",
-                    name(&NOT_LENT, (detail & 0xffff_ffff).wrapping_sub(1))
-                );
+                let why = match (detail as u32, detail >> 32) {
+                    (7, step @ 1..=18) => name(&NOT_LENT_STEPS, step - 1),
+                    (why, _) => name(&NOT_LENT, u64::from(why).wrapping_sub(1)),
+                };
+                out!(self, "not lent to the driver VM: {why}");
                 if detail as u32 == 4 {
                     let other = detail >> 32;
                     out!(

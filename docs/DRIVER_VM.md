@@ -166,7 +166,8 @@ and the guest starts at boot with its 64 MiB ([ADR-0067](adr/0067-lending-a-netw
   it on with the number that Linux chose.
 * **The card is reset** before Linux gets it and when Linux is gone, by itself or, when it cannot (Realtek), through the port that it alone is behind. The guest's memory is held until then, whatever becomes of `vm-host`.
 * **Nothing that the card can reach without passing the IOMMU is in use meanwhile,** and the other way round.
-* `hwinfo` says why a card is not lent, and the log which device is in the way.
+* `hwinfo` says why a card is not lent, and the log which device is in the way. If the reset failed, `log hw all` has the card's registers
+  from before and after it.
 * A network card that nobody else has is used like the one on USB: the same frames, the same link to `net-service`.
 
 ## Wi-Fi
