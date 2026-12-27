@@ -20,7 +20,7 @@ pub enum Icon {
     Back,
     Forward,
     Up,
-    Refresh,
+    Menu,
     Ascending,
     Descending,
 }
@@ -185,23 +185,9 @@ pub fn icon<M>(icon: Icon, role: Role) -> Canvas<M> {
                 .close(),
             role,
         ),
-        Icon::Refresh => c
-            .stroke_path(
-                path()
-                    .move_to(18.5, 9.0)
-                    .cubic_to(15.0, 3.0, 5.0, 5.0, 5.0, 12.0)
-                    .cubic_to(5.0, 19.5, 15.5, 21.0, 18.5, 15.0),
-                LINE,
-                role,
-            )
-            .stroke_path(
-                path()
-                    .move_to(19.0, 4.0)
-                    .line_to(19.0, 9.5)
-                    .line_to(13.5, 9.5),
-                LINE,
-                role,
-            ),
+        Icon::Menu => [7.0, 12.0, 17.0]
+            .into_iter()
+            .fold(c, |c, y| c.line(5.0, y, 19.0, y, LINE, role)),
     }
 }
 

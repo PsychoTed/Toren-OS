@@ -417,8 +417,8 @@ pub(crate) fn canvas<M>(
     // so tiny-skia draws into them; one that the clip cuts goes aside first.
     let clip = window.clip();
     let [r, g, b] = palette.background;
-    // A picture in a list row stands on the row.
-    if placed.row.is_none() {
+    // A picture in a list row or the title bar stands on that.
+    if placed.row.is_none() && !placed.bar {
         window.fill(rect, [r, g, b]);
     }
     let local = Rect {

@@ -176,6 +176,9 @@ pub struct Placement {
     /// Trusted system dialogs (ADR-0037): normal windows with only a close
     /// button and no dock entry, with or without a parent window.
     dialogs: [bool; SLOTS],
+    /// The height of each window's title bar: 0 for an app that draws its
+    /// own (ADR-0070), which has its buttons and moves the window by request.
+    bars: [u32; SLOTS],
 }
 
 /// Between a window and one that opens beside it.
@@ -219,6 +222,7 @@ impl Placement {
             autohide: false,
             modal: [None; SLOTS],
             dialogs: [false; SLOTS],
+            bars: [TITLE; SLOTS],
         })
     }
 
@@ -253,8 +257,13 @@ impl Placement {
     /// the title-bar controls. The layout is in logical pixels like the
     /// wish; only the buffer limit counts physical pixels.
     pub fn fit(&self, spec: SizeSpec) -> Limits {
+        self.fit_below(spec, TITLE)
+    }
+
+    /// The same below a title bar of this height.
+    fn fit_below(&self, spec: SizeSpec, bar: u32) -> Limits {
         let physical = |width: u32, height: u32| Point(width, height);
-        let work = self.work_bottom().saturating_sub(TOP_ROW + TITLE);
+        let work = self.work_bottom().saturating_sub(TOP_ROW + bar);
         let room_width = self.size.0.saturating_sub(2 * GRIP).max(FLOOR.0);
         let wished = physical(spec.max.width, spec.max.height);
         let max_width = match wished.0 {
@@ -326,7 +335,8 @@ impl Placement {
         self.default = Limits::fixed(Point(WIDTH, HEIGHT));
         self.launcher_default();
         for slot in 0..SLOTS {
-            let limits = self.specs[slot].map_or(self.default, |spec| self.fit(spec));
+            let limits =
+                self.specs[slot].map_or(self.default, |spec| self.fit_below(spec, self.bar(slot)));
             let Some(mut window) = self.windows[slot] else {
                 self.limits[slot] = limits;
                 continue;
@@ -394,7 +404,11 @@ impl Placement {
     /// Record what an app wishes for its window.
     pub fn wish(&mut self, slot: usize, spec: SizeSpec) {
         self.specs[slot] = Some(spec);
-        self.set_limits(slot, self.fit(spec));
+        // A window on the screen keeps the title bar it opened with.
+        if self.windows[slot].is_none() {
+            self.bars[slot] = if spec.own_title { 0 } else { TITLE };
+        }
+        self.set_limits(slot, self.fit_below(spec, self.bar(slot)));
     }
 
     /// Set the size of a window before it opens.
@@ -544,7 +558,7 @@ impl Placement {
         };
         let extent = Point(
             cap(self.size.0 / 2, limits.max.0),
-            cap(self.work_bottom() - TOP_ROW - TITLE, limits.max.1),
+            cap(self.work_bottom() - TOP_ROW - self.bar(slot), limits.max.1),
         );
         if extent.0 < limits.min.0 || extent.1 < limits.min.1 || !fits(extent) {
             return None;
@@ -568,12 +582,23 @@ impl Placement {
         }
     }
 
-    /// The title bar's height: none in full screen.
+    /// The title bar's height outside full screen. The system's dialogs
+    /// always have the system's bar.
+    fn bar(&self, slot: usize) -> u32 {
+        if self.dialogs[slot] {
+            TITLE
+        } else {
+            self.bars[slot]
+        }
+    }
+
+    /// The title bar's height: none in full screen, and none above an app
+    /// that draws its own.
     pub fn title_height(&self, slot: usize) -> u32 {
         if self.state(slot) == WindowState::Fullscreen {
             0
         } else {
-            TITLE
+            self.bar(slot)
         }
     }
 
@@ -771,6 +796,7 @@ impl Placement {
             }
         }
         self.limits[slot] = self.default;
+        self.bars[slot] = TITLE;
         (self.specs[slot], self.homes[slot]) = (None, None);
         if self.resizing.is_some_and(|drag| drag.slot == slot) {
             self.resizing = None;
@@ -838,7 +864,7 @@ impl Placement {
             origin: Point(0, top),
             extent: Point(
                 self.size.0.min(cap(limits.max.0)),
-                (bottom - top - TITLE).min(cap(limits.max.1)),
+                (bottom - top - self.bar(slot)).min(cap(limits.max.1)),
             ),
         }
     }
@@ -944,7 +970,7 @@ impl Placement {
         let right = self.size.0.saturating_sub(width + inset).max(inset);
         let bottom = self
             .work_bottom()
-            .saturating_sub(height + TITLE + inset)
+            .saturating_sub(height + self.bar(slot) + inset)
             .max(TOP_ROW + inset);
         Point(x.clamp(inset, right), y.clamp(TOP_ROW + inset, bottom))
     }
@@ -1077,7 +1103,7 @@ impl Placement {
             };
             let Point(left, top) = origin;
             let Point(width, height) = self.limits[slot].extent;
-            let (right, bottom) = (left + width, top + TITLE + height);
+            let (right, bottom) = (left + width, top + self.bar(slot) + height);
             if x >= left && x < right && y >= top && y < bottom {
                 return None;
             }
@@ -1155,6 +1181,7 @@ impl Placement {
             max: Point(max_width, max_height),
             ..
         } = self.limits[drag.slot];
+        let bar = self.bar(drag.slot);
         let delta = |now: u32, before: u32| (now as i32).saturating_sub(before as i32);
         let Frame {
             origin: Point(x, y),
@@ -1170,20 +1197,20 @@ impl Placement {
         );
         let (top, outer_height) = axis(
             y,
-            height + TITLE,
+            height + bar,
             delta(self.cursor.1, drag.cursor.1),
             drag.vertical,
             (
                 TOP_ROW,
                 self.work_bottom(),
-                min_height + TITLE,
-                max_height + TITLE,
+                min_height + bar,
+                max_height + bar,
             ),
             16,
         );
         Frame {
             origin: Point(left, top),
-            extent: Point(width, outer_height - TITLE),
+            extent: Point(width, outer_height - bar),
         }
     }
 
@@ -1718,6 +1745,7 @@ mod tests {
             min: size(min),
             max: size(max),
             uses_escape: false,
+            own_title: false,
         }
     }
 
@@ -2169,5 +2197,61 @@ mod tests {
         fixed.open(0);
         assert!(!fixed.maximizable(0));
         assert_eq!(fixed.state_frame(0, WindowState::Maximized), None);
+    }
+
+    #[test]
+    fn an_app_that_draws_its_own_title_bar_gets_none_and_uses_the_room() {
+        let mut desktop = Placement::new(1024, 768, 3).unwrap();
+        let wish = SizeSpec {
+            own_title: true,
+            ..SizeSpec::DEFAULT
+        };
+        desktop.wish(0, wish);
+        desktop.open(0);
+        assert_eq!(desktop.title_height(0), 0);
+        let Point(x, y) = desktop.origin(0).unwrap();
+        assert_eq!(desktop.outer(0), Some((x, y, 600, 400)));
+        // The top row is the app's: no button of the system's, and no drag by itself.
+        desktop.cursor = Point(x + 595, y + 5);
+        assert_eq!(desktop.relative(0), Some((595, 5)));
+        assert!(desktop.title_hover().is_none());
+        desktop.button(true);
+        assert_eq!(desktop.content_under(), Some(0));
+        desktop.motion(0, 30);
+        assert_eq!(desktop.origin(0), Some(Point(x, y)));
+        // It asks to be moved, and the window follows the pointer.
+        assert!(desktop.grab(0));
+        desktop.motion(0, 10);
+        assert_eq!(desktop.origin(0), Some(Point(x + 10, y)));
+        desktop.button(false);
+        // Its own row is part of the maximized window, and of a half.
+        let full = desktop.state_frame(0, WindowState::Maximized).unwrap();
+        assert_eq!(full.origin.1 + full.extent.1, desktop.work_bottom());
+        let (half, _) = desktop.half_frame(0, Side::Left).unwrap();
+        assert_eq!(half.origin.1 + half.extent.1, desktop.work_bottom());
+        // The grip is at the window's real edge.
+        desktop.cursor = Point(x + 100, y + 400 + 2);
+        assert_eq!(desktop.resize_cursor(), Some((0, 1)));
+
+        // An open window keeps its bar, and the next in the place starts anew.
+        desktop.wish(0, SizeSpec::DEFAULT);
+        assert_eq!(desktop.title_height(0), 0);
+        desktop.remove(0);
+        desktop.open(0);
+        assert_eq!(desktop.title_height(0), TITLE);
+    }
+
+    #[test]
+    fn a_system_dialog_always_has_the_systems_title_bar() {
+        let mut desktop = Placement::new(1024, 768, 3).unwrap();
+        desktop.open(0);
+        let wish = SizeSpec {
+            own_title: true,
+            ..SizeSpec::DEFAULT
+        };
+        desktop.set_modal(1, Some(0));
+        desktop.wish(1, wish);
+        desktop.open(1);
+        assert_eq!(desktop.title_height(1), TITLE);
     }
 }

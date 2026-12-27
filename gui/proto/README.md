@@ -1,6 +1,6 @@
 # GUI control protocol
 
-Protocol 2, version 21, with the 16-byte little-endian IPC header. Length counts
+Protocol 2, version 22, with the 16-byte little-endian IPC header. Length counts
 bytes after the header. Flags and padding are zero. The first eight payload
 bytes carry the connection generation.
 
@@ -34,7 +34,7 @@ bytes carry the connection generation.
 | 28 | Client to compositor | SelectPointer | Empty |
 | 29 | Compositor to client | Pointer | x/y as two i32, kind u32 (Motion 1, Press 2, Release 3, Wheel 4, Leave 5), argument u32 |
 | 30 | Compositor to client | PointerSelected | Empty |
-| 31 | Client to compositor | RequestSize | default, minimum and maximum width/height, each as two u32 logical pixels, flags u64 (bit 0: app uses Esc) |
+| 31 | Client to compositor | RequestSize | default, minimum and maximum width/height, each as two u32 logical pixels, flags u64 (bit 0: app uses Esc, bit 1: app draws its own title bar) |
 | 32 | Client to compositor | RequestState | state u64 (Normal 0, Maximized 1, Fullscreen 2) |
 | 33 | Compositor to client | SizeRequested | Empty |
 | 34 | Compositor to client | StateRequested | Empty |
@@ -258,7 +258,7 @@ Version 10 adds the window size rules of ADR-0033 section 8. RequestSize
 maximum (a maximum side of zero means none), and whether the app uses Esc
 itself, so Esc does not leave fullscreen (F11 always does). Every side is
 at most 16384, the minimum is nonzero and at most the default, and a
-maximum is at least the default; the flags word is 0 or 1. It may be sent
+maximum is at least the default; the flags word is 0 to 3 (0 or 1 before version 22). It may be sent
 right after Connected, before the first NextEvent, so the first Configure
 already has the right size, and again later. The compositor answers
 SizeRequested (33), clamps the wish to the limits and the work area, and
@@ -279,6 +279,13 @@ that is released, and the app hears that the pointer left. StateRequested
 means that the rules allow it. The compositor may still do nothing, for
 example with a maximized window that is to be moved, or one with an open
 dialog that is to be minimized.
+
+Version 22 adds bit 1 of RequestSize's flags: the app draws its title bar
+itself (ADR-0070), so its window has none of the compositor's. The app moves
+and minimizes it with RequestAction, maximizes it with RequestState and
+closes it by closing its session. The bit counts until the window opens; an
+open window keeps the title bar it has. The system's dialogs always have the
+compositor's.
 
 Version 11 adds the output scale to Configure (ADR-0033 section 8).
 

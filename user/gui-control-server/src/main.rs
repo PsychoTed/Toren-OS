@@ -4190,7 +4190,7 @@ mod target {
                 // (ADR-0024 sections 2 and 4), outside the client's
                 // pixels; full screen has none.
                 let trusted = managed.trusted & (1 << slot) != 0;
-                if bar != 0 {
+                if managed.layout.state(slot) != WindowState::Fullscreen {
                     let style = super::theme::style();
                     let shape = super::window_style::Frame::new(
                         style.corner_radius,

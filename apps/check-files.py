@@ -31,6 +31,7 @@ USER_FEATURES=gui-control-server/test-menu-trace` (tools/app-ci.py runs it).
 14. "Undo changes" brings every original back, and then the user's file again.
 15. A Linux program starts from its file after a yes to the powerbox: without a network and the user's files, and with nothing
     left from the last time. A file that is no program does not.
+16. The title bar that Files draws itself moves, maximizes, restores, minimizes and closes the window (ADR-0070).
 
 Usage: check-files.py ISO [--screenshot PNG]
 """
@@ -436,6 +437,72 @@ def start_program(iso, picture):
     print("Files: a program from a file starts after a yes, with no network and none of the user's files")
 
 
+def title_bar(toren):
+    """The title bar that Files draws itself moves, maximizes, minimizes and closes the window (ADR-0070)."""
+    def size(nodes):
+        return nodes[0].width, nodes[0].height
+
+    def press():
+        # Beside the menu, where nothing takes the press.
+        toren.point(toren.find("Button", "Menu").x - 20, 20)
+        toren.button(True)
+
+    def on_screen():
+        """Whether the window's title bar is where it was: its close button is brighter than any wallpaper there."""
+        close = toren.find("Button", "Close")
+        x, y = toren.content[0] + close.x + 17, toren.content[1] + 20
+        width, pixels = toren.picture()
+        at = 3 * (y * width + x)
+        return min(pixels[at:at + 3]) > 200
+
+    def wait(check, what):
+        limit = time.monotonic() + 10
+        while not check():
+            if time.monotonic() > limit:
+                raise TimeoutError(what)
+            time.sleep(0.2)
+
+    def click(name):
+        # The tree from before may still show the button by its other name.
+        toren.wait_for("Button", name)
+        toren.click(toren.find("Button", name))
+
+    place(toren, "Home")
+    normal = size(toren.tree())
+    press()
+    toren.move(120, 60)
+    toren.button(False)
+    left, top = toren.content
+    toren.content = left + 120, top + 60
+    place(toren, "Music")
+    toren.wait(lambda nodes: not rows(nodes))
+    time.sleep(1)  # Not half of a double click.
+
+    press()
+    toren.button(False)
+    press()
+    toren.button(False)
+    toren.wait(lambda nodes: size(nodes)[0] > normal[0] and any(n.name == "Restore" for n in nodes))
+    whole = toren.content
+    toren.content = 0, 40
+    click("Restore")
+    toren.wait(lambda nodes: size(nodes) == normal and any(n.name == "Maximize" for n in nodes))
+    toren.content = whole
+
+    wait(on_screen, "the window is not back where it was")
+    click("Minimize")
+    wait(lambda: not on_screen(), "the window is not minimized")
+    # Its place in the dock, beside the terminal's, on the screen of 1280 x 800.
+    x, y = toren.cursor
+    toren.move(657 - x, 779 - y)
+    toren.button(True)
+    toren.button(False)
+    wait(on_screen, "the dock does not bring the window back")
+    click("Close")
+    wait(lambda: not on_screen(), "the window is not closed")
+    print("Files: its own title bar moves, maximizes, restores, minimizes and closes the window")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("iso")
@@ -595,6 +662,7 @@ def main():
         command(toren, "cd", "/user")
         command(toren, "cd ..")
         print("Shell: cd goes to a folder, and commands start there")
+        title_bar(toren)
     start_program(args.iso, args.screenshot)
     change_wallpaper(args.iso, args.screenshot)
 

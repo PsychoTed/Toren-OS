@@ -134,6 +134,7 @@
 
 mod canvas;
 mod files;
+mod header;
 mod layout;
 mod list;
 mod menu;
@@ -152,6 +153,7 @@ pub use files::{
     EntryKind, FileAccess, FileError, FileFilter, Home, HomeAccess, HomeEntry, OpenFile, PickError,
     PickedFile, SaveFile, SystemLock, SystemSaved, TrashEntry, WantedPick, visible,
 };
+pub use header::{HEADER_HEIGHT, Header, WindowCommand};
 pub use layout::{Rect, WidgetKey};
 pub use list::{List, SCROLL_BAR, list};
 pub use menu::{Menu, MenuItem, menu, menu_item, menu_separator};
@@ -165,11 +167,12 @@ pub use view::{
     Align, Element, Length, SemanticRole, TextSize, button, checkbox, column, grid, label, row,
 };
 
-use crate::Size;
+use crate::{Size, WindowState};
 use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::time::Duration;
+use header::WindowButton;
 use layout::{Placed, Widget};
 use toren_i18n::{Localizer, ParseError};
 use toren_keymap::Keyboard;
@@ -241,6 +244,31 @@ pub trait App {
 
     /// The widgets for the current state.
     fn view(&self) -> Element<'_, Self::Message>;
+
+    /// The title bar, for an app that puts something in it (ADR-0070). Asked
+    /// when the window opens, and then together with [`App::view`], which
+    /// gets the rest of the window. The default is none: the window has the
+    /// desktop's title bar.
+    ///
+    /// ```
+    /// # use toren_gui::app::{App, Element, Header, Length, Task, Text, button, label};
+    /// # struct Notes;
+    /// #[derive(Clone)]
+    /// enum Msg { New }
+    /// # impl App for Notes {
+    /// # type Message = Msg;
+    /// # fn title(&self) -> Text { Text::data("Notes") } // i18n: data (example)
+    /// # fn update(&mut self, _: Msg) -> Task { Task::None }
+    /// # fn view(&self) -> Element<'_, Msg> { label(Text::data("")) } // i18n: data (example)
+    /// fn header(&self) -> Option<Header<'_, Msg>> {
+    ///     let new = button(Text::data("+")).on_press(Msg::New); // i18n: data (example)
+    ///     Some(Header::new().start(vec![new.length(Length::Fixed(34))]))
+    /// }
+    /// # }
+    /// ```
+    fn header(&self) -> Option<Header<'_, Self::Message>> {
+        None
+    }
 
     /// A key no widget used (shortcuts, typing into a calculator).
     ///
@@ -486,7 +514,8 @@ impl Activity {
     };
 }
 
-/// The window size an app proposes, in logical pixels. The compositor
+/// The size an app proposes for its view, in logical pixels, without the
+/// title bar, whoever draws that. The compositor
 /// clamps it to `min`/`max` and the work area, and the user can always
 /// resize within those limits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -684,6 +713,16 @@ pub struct Ui<A: App> {
     /// What the window last heard about itself ([`App::activity`]).
     activity: Activity,
     pick: Pick,
+    /// The toolkit's own texts, when the window has the app's title bar. An
+    /// app that had one when the window opened keeps it: the desktop draws
+    /// none, and without it the window could not be moved or closed.
+    header: Option<Localizer>,
+    state: WindowState,
+    /// The window button under the pointer.
+    hot: Option<WindowButton>,
+    /// When the title bar was pressed: the first half of a double click.
+    bar_pressed: Option<Duration>,
+    command: Option<WindowCommand>,
     closed: bool,
     dirty: bool,
     /// What the last painted frame shows, and its size.
@@ -739,6 +778,10 @@ impl<A: App> Ui<A> {
             .iter()
             .map(|(tag, source)| (String::from(*tag), String::from(*source)))
             .collect();
+        let header = match app.header() {
+            Some(_) => Some(Localizer::select(environment.language, header::TEXTS)?),
+            None => None,
+        };
         let mut ui = Self {
             app,
             translations,
@@ -769,6 +812,11 @@ impl<A: App> Ui<A> {
             activity: Activity::INITIAL,
             timers: timer::Timers::new(),
             pick: Pick::None,
+            header,
+            state: WindowState::Normal,
+            hot: None,
+            bar_pressed: None,
+            command: None,
             closed: false,
             dirty: true,
             shown: None,
@@ -864,6 +912,9 @@ impl<A: App> Ui<A> {
             .map(|(tag, source)| (tag.as_str(), source.as_str()))
             .collect();
         self.localizer = Localizer::select(language, &files)?;
+        if let Some(texts) = &mut self.header {
+            *texts = Localizer::select(language, header::TEXTS)?;
+        }
         self.rebuild();
         self.refocus();
         Ok(())
@@ -873,6 +924,61 @@ impl<A: App> Ui<A> {
         if palette != self.palette {
             self.palette = palette;
             self.dirty = true;
+            if self.header.is_some() {
+                self.rebuild();
+            }
+        }
+    }
+
+    /// Whether the window has the app's own title bar ([`App::header`]): the
+    /// backend asks the compositor for a window without one.
+    pub fn has_header(&self) -> bool {
+        self.header.is_some()
+    }
+
+    /// The window's state from the compositor's `Configure`.
+    pub fn set_window_state(&mut self, state: WindowState) {
+        if state != self.state {
+            self.state = state;
+            if self.header.is_some() {
+                self.rebuild();
+            }
+        }
+    }
+
+    /// What the user asked for in the title bar, once.
+    pub fn take_window_command(&mut self) -> Option<WindowCommand> {
+        self.command.take()
+    }
+
+    fn press_window_button(&mut self, button: WindowButton) {
+        match button {
+            WindowButton::Minimize => self.command = Some(WindowCommand::Minimize),
+            WindowButton::Maximize => self.toggle_maximized(),
+            WindowButton::Close => self.closed = true,
+        }
+    }
+
+    fn toggle_maximized(&mut self) {
+        self.command = Some(match self.state {
+            WindowState::Normal => WindowCommand::Maximize,
+            _ => WindowCommand::Restore,
+        });
+    }
+
+    /// A press on the title bar where no widget takes it: it moves the
+    /// window, and the second of two maximizes it or puts it back.
+    fn press_bar(&mut self) {
+        let now = self.timers.now();
+        let before = self.bar_pressed.take();
+        let double = before
+            .zip(now)
+            .is_some_and(|(before, now)| now.saturating_sub(before) <= DOUBLE_CLICK);
+        if double {
+            self.toggle_maximized();
+        } else {
+            self.bar_pressed = now;
+            self.command = Some(WindowCommand::Move);
         }
     }
 
@@ -887,14 +993,35 @@ impl<A: App> Ui<A> {
             .region
             .and_then(|id| self.focused_canvas()?.find(id))
             .map(|r| r.area.center());
-        let area = self.logical();
+        self.title = self.app.title().resolve(&self.localizer);
+        let mut area = self.logical();
+        let mut bar = None;
+        if let Some(texts) = &self.header {
+            let look = header::Look {
+                palette: &self.palette,
+                texts,
+                title: &self.title,
+                title_width: self.text.width(&self.title, TextSize::Body.metrics()),
+                focused: self.activity.focused,
+                state: self.state,
+                hot: self.hot,
+            };
+            let own = self.app.header().unwrap_or_default();
+            bar = Some(header::place(own, area.width, &look));
+            area.y = HEADER_HEIGHT.min(area.height);
+            area.height -= area.y;
+        }
         self.placed = layout::place(self.app.view(), area, &mut self.positions);
+        if let Some((mut before, after)) = bar {
+            before.append(&mut self.placed);
+            before.extend(after);
+            self.placed = before;
+        }
         self.texts = self
             .placed
             .iter()
             .map(|p| p.text.resolve(&self.localizer))
             .collect();
-        self.title = self.app.title().resolve(&self.localizer);
         // Focus and an armed press survive only if their widget still
         // exists and can still take them.
         let alive = |key: &Option<WidgetKey>| {
@@ -1302,6 +1429,12 @@ impl<A: App> Ui<A> {
         let Some(key) = self.focus.clone() else {
             return false;
         };
+        if button == Button::Primary
+            && let Some(window) = WindowButton::of(&key)
+        {
+            self.press_window_button(window);
+            return true;
+        }
         let message = self.focused_message(button);
         let used = message.is_some() || self.has_menu(&key, button);
         if let Some(message) = message {
@@ -1638,6 +1771,9 @@ impl<A: App> Ui<A> {
             self.release_held();
         }
         self.activity = activity;
+        if self.header.is_some() {
+            self.rebuild();
+        }
         if let Some(message) = self.app.activity(activity) {
             self.send(message);
         }
@@ -1704,6 +1840,21 @@ impl<A: App> Ui<A> {
             .iter()
             .find(|p| p.focusable() && p.rect.contains(lx, ly))
             .map(|p| p.key.clone());
+        let over = hit.as_ref().and_then(WindowButton::of);
+        let hot = over.filter(|_| event != Pointer::Leave);
+        if hot != self.hot {
+            self.hot = hot;
+            self.rebuild();
+        }
+        if event == Pointer::Press(Button::Primary)
+            && hit.is_none()
+            && self.header.is_some()
+            && self.armed.is_none()
+            && (0..HEADER_HEIGHT as i32).contains(&ly)
+        {
+            self.press_bar();
+            return;
+        }
         if self.scrolling.is_some() {
             match event {
                 Pointer::Motion => self.drag_scroll_bar(ly),
@@ -1853,7 +2004,10 @@ impl<A: App> Ui<A> {
             | Pointer::Wheel(_) => {}
             Pointer::Press(button) => {
                 if self.armed.is_none() {
-                    self.set_focus(Some(key.clone()));
+                    // A click on a window button leaves the focus in the app.
+                    if WindowButton::of(key).is_none() {
+                        self.set_focus(Some(key.clone()));
+                    }
                     self.armed = Some((key.clone(), button));
                     self.armed_region = region;
                     self.press_at = (x, y);
@@ -1897,7 +2051,11 @@ impl<A: App> Ui<A> {
         {
             self.focus_region(id);
         }
-        if let Some((id, button)) = click
+        if let Some((_, Button::Primary)) = click
+            && let Some(window) = WindowButton::of(key)
+        {
+            self.press_window_button(window);
+        } else if let Some((id, button)) = click
             && let Some(message) = self.region_message(id, button)
         {
             self.send(message);
@@ -2058,7 +2216,7 @@ impl<A: App> Ui<A> {
         });
         for (index, (p, text)) in self.placed.iter().zip(&self.texts).enumerate() {
             // Told as part of its row, below.
-            if p.row.is_some() {
+            if p.row.is_some() || header::is_face(&p.key) {
                 continue;
             }
             let focused = self.menu.is_none() && self.focus.as_ref() == Some(&p.key);
