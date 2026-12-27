@@ -161,6 +161,7 @@ patch and rerun the Intel and AMD guest tests when updating this dependency.
 | `src/pending_event.rs` | An exception goes before the interrupts that wait, so a blocked one cannot make the queue grow (DOS-253). |
 | `src/lib.rs`, `src/vmx/vcpu.rs`, `src/svm/vcpu.rs`, `src/svm/vmcb.rs` | #DB and #AC in the guest always leave it, since their delivery can keep the CPU busy for ever (DOS-256). |
 | `src/runtime.rs`, `src/vmx/vcpu.rs`, `src/svm/vcpu.rs` | `fault_context`: where the guest was when it reached outside its memory (DOS-259). |
+| `src/vmx/vcpu.rs` | Load the host's GDT register again after every VM exit, and clear the host's data segment selectors (DOS-297). |
 | `src/host.rs`, `src/vmx/vcpu.rs`, `src/svm/vcpu.rs` | Require a host protection check after VM exit and before restoring interrupts or dispatching the exit (DOS-054). |
 
 ## GUI component research spike

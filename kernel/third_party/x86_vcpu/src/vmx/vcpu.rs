@@ -361,7 +361,9 @@ impl<H: X86HostOps> VmxVcpu<H> {
             }
         }
 
+        let mut host_gdt = DescriptorTablePointer::<u64>::default();
         unsafe {
+            dtables::sgdt(&mut host_gdt);
             cr2_write(self.guest_cr2 as u64);
             if self.launched {
                 self.vmx_resume();
@@ -373,6 +375,10 @@ impl<H: X86HostOps> VmxVcpu<H> {
 
                 self.vmx_launch();
             }
+            // DOS-297: a VM exit loads the base of the host's GDT, but sets its limit to 0xffff.
+            // Interrupts are off since before the entry. (It does the same to the IDT, which has all
+            // 256 vectors, so its limit makes no difference.)
+            dtables::lgdt(&host_gdt);
             self.guest_cr2 = cr2();
         }
         // SAFETY: this is the matching exit half of the entry above, still inside the same pinned,
@@ -565,12 +571,15 @@ impl<H: X86HostOps> VmxVcpu<H> {
 
         VmcsHostNW::CR3.write(Cr3::read_raw().0.start_address().as_u64() as _)?;
 
-        VmcsHost16::ES_SELECTOR.write(x86::segmentation::es().bits())?;
+        // DOS-297: what these four hold may be the choice of the program that ran last, and a VM
+        // entry fails unless they are the kernel's. 64-bit code needs none of them: the bases of FS
+        // and GS come from their own fields.
+        VmcsHost16::ES_SELECTOR.write(0)?;
         VmcsHost16::CS_SELECTOR.write(x86::segmentation::cs().bits())?;
         VmcsHost16::SS_SELECTOR.write(x86::segmentation::ss().bits())?;
-        VmcsHost16::DS_SELECTOR.write(x86::segmentation::ds().bits())?;
-        VmcsHost16::FS_SELECTOR.write(x86::segmentation::fs().bits())?;
-        VmcsHost16::GS_SELECTOR.write(x86::segmentation::gs().bits())?;
+        VmcsHost16::DS_SELECTOR.write(0)?;
+        VmcsHost16::FS_SELECTOR.write(0)?;
+        VmcsHost16::GS_SELECTOR.write(0)?;
         VmcsHostNW::FS_BASE.write(Msr::IA32_FS_BASE.read() as _)?;
         VmcsHostNW::GS_BASE.write(Msr::IA32_GS_BASE.read() as _)?;
 

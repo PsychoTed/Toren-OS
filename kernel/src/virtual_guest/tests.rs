@@ -280,7 +280,39 @@ fn test_host_control_scope() -> X86VcpuResult {
     Ok(())
 }
 
+/// The address and the limit of this CPU's GDT.
+fn host_gdt() -> (u64, u16) {
+    #[repr(C, packed)]
+    struct Pointer {
+        limit: u16,
+        base: u64,
+    }
+    let mut pointer = Pointer { limit: 0, base: 0 };
+    // SAFETY: writes the ten bytes of `pointer`.
+    unsafe { core::arch::asm!("sgdt [{}]", in(reg) &raw mut pointer, options(nostack, preserves_flags)) };
+    (pointer.base, pointer.limit)
+}
+
+/// Load DS and ES, as a program can before the kernel takes over: with a selector for ring 3.
+fn set_data_segments(selector: u16) {
+    // SAFETY: 0 or the user's data segment, and the kernel uses neither register.
+    unsafe { core::arch::asm!("mov ds, {0:x}", "mov es, {0:x}", in(reg) selector, options(nostack, preserves_flags)) };
+}
+
+/// DOS-297: the guest runs whatever is in the host's data segments, and leaves the host's GDT as it was.
 fn run_guest(root: u64, extended: bool, probe: Option<Probe>) -> X86VcpuResult {
+    let gdt = host_gdt();
+    set_data_segments(crate::arch::gdt::USER_DS);
+    let result = start_guest(root, extended, probe);
+    set_data_segments(0);
+    result?;
+    if host_gdt() != gdt {
+        return check_stage("host_gdt", Err(X86VcpuError::BadState));
+    }
+    Ok(())
+}
+
+fn start_guest(root: u64, extended: bool, probe: Option<Probe>) -> X86VcpuResult {
     let host_controls = (Control::Cr0.read(), Control::Cr4.read());
     let mut guest = with_guest_controls(extended || probe.is_some(), || {
         let mut guest = check_stage("vcpu_new", X86Vcpu::<Host>::new_with_config(0, 0, Default::default()))?;
