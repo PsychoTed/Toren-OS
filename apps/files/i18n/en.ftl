@@ -25,6 +25,7 @@ stop = Stop
 
 # The keys of a command, at the end of its line in a menu.
 keys-rename = F2
+keys-refresh = F5
 keys-cut = Ctrl+X
 keys-copy = Ctrl+C
 keys-paste = Ctrl+V

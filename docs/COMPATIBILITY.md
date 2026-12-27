@@ -720,6 +720,8 @@ Wine's parts for .NET and for web pages inside programs (Mono and Gecko) are pac
 Each program has a `C:` of its own, in `/user/apps/windows/<id>/`, and sees nothing of the user's or of other programs'. Wine makes the first one, which takes about a minute,
 once for each version of Wine; the others begin as a copy of it (`user/linux-runtime/src/wine.rs`, `user/shell/src/target/wine.rs`). When Wine gets a new version, a `C:` is updated the next
 time its program starts. A program gets a copy of its one file, so one that needs other files from its folder does not work from there. Ordinary installers are one file.
+Wine only waits some seconds for its own desktop, and on a slow or busy computer a program would then go on without a window. So Toren starts that desktop first and waits for it, and
+keeps it until a minute after the last program.
 The shortcuts that an installer puts in the Start menu are in the Apps menu, with the icon that they name (`user/shell/src/windows_icon.rs` finds it, and `user/image-decoder` draws it,
 in a process without any rights). Not there yet: removing a program other than with its own uninstaller, whose `C:` stays, and starting a newer installer in the `C:` of the older one.
 

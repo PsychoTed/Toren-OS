@@ -295,6 +295,7 @@ fn size_spec(wanted: Wanted) -> SizeSpec {
         min: size((wanted.least.0.max(1), wanted.least.1.max(1))),
         max: size(wanted.most),
         uses_escape: true,
+        own_title: false,
     };
     if whole.valid() {
         return whole;

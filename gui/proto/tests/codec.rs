@@ -106,6 +106,7 @@ proptest! {
                 min: LogicalSize { width: 1, height },
                 max: LogicalSize { width: 0, height: height + 1 },
                 uses_escape: true,
+                own_title: true,
             }),
             ClientEvent::RequestState(WindowState::Normal),
             ClientEvent::RequestState(WindowState::Maximized),
@@ -404,6 +405,7 @@ fn size_requests_must_be_ordered_bounded_and_have_one_encoding() {
         min,
         max,
         uses_escape: false,
+        own_title: false,
     };
     let mut bytes = [0; MAX_ENCODED];
     for bad in [
@@ -432,7 +434,7 @@ fn size_requests_must_be_ordered_bounded_and_have_one_encoding() {
     let length = message.encode(&mut bytes).unwrap();
     // Payload words: generation, default, min, max, flags.
     assert_eq!(&bytes[24..32], &(600u64 | 400 << 32).to_le_bytes());
-    for (offset, invalid_byte) in [(48, 2), (55, 1), (32, 0), (40, 1)] {
+    for (offset, invalid_byte) in [(48, 4), (48, 7), (55, 1), (32, 0), (40, 1)] {
         let mut invalid = bytes;
         invalid[offset] = invalid_byte;
         assert_eq!(
@@ -481,6 +483,7 @@ fn clamp_keeps_a_size_within_the_spec() {
             height: 0,
         },
         uses_escape: false,
+        own_title: false,
     };
     assert!(spec.valid());
     assert_eq!(

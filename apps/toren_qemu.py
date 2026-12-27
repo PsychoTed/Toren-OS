@@ -285,7 +285,11 @@ class Toren:
         self.cursor = None
         # A tall window opens higher up: it keeps 8 pixels free above the dock's row of 40 (`clamp` in placement.rs).
         screen = (self.screen or (1280, 800))[1] * 100 // self.scale
-        self.content = LAUNCHED[0], min(LAUNCHED[1], screen - 40 - 8 - nodes[0].height)
+        # An app's own title bar (gui/src/app/header.rs) is part of its content: its last button is in the corner.
+        corner = (0, 40, nodes[0].width)
+        own = any(n.role == "Button" and (n.y, n.height, n.x + n.width) == corner for n in nodes)
+        top = LAUNCHED[1] - (40 if own else 0)
+        self.content = LAUNCHED[0], min(top, screen - 40 - 8 - nodes[0].height)
         return nodes
 
     def menu_line(self, after=0):

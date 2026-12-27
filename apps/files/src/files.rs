@@ -11,8 +11,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::time::Duration;
 use toren_gui::app::{
-    Activity, App, Element, EntryKind, FileError, Home, HomeEntry, Key, KeyEvent, Modifiers, MsgId,
-    Named, PickError, SystemLock, SystemSaved, Task, Text, Timer, WindowSpec, every,
+    Activity, App, Element, EntryKind, FileError, Header, Home, HomeEntry, Key, KeyEvent,
+    Modifiers, MsgId, Named, PickError, SystemLock, SystemSaved, Task, Text, Timer, WindowSpec,
+    every,
 };
 use toren_gui_proto::installed::is_windows_program;
 
@@ -1341,7 +1342,11 @@ impl App for Files {
         timers
     }
 
+    fn header(&self) -> Option<Header<'_, Msg>> {
+        Some(crate::view::header(self))
+    }
+
     fn window(&self) -> WindowSpec {
-        WindowSpec::new(860, 540).min(640, 360).uses_escape()
+        WindowSpec::new(860, 500).min(640, 320).uses_escape()
     }
 }

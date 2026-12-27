@@ -579,7 +579,7 @@ fn a_double_click_opens_a_folder_and_never_runs_a_file() {
 fn places_back_forward_and_up_move_between_folders() {
     let disk = everything();
     let mut window = open(&disk);
-    window.click("Refresh");
+    window.command("Refresh");
     let sidebar = |window: &mut Window, index: i32| {
         let nodes = window.ui.semantics();
         let first = nodes
@@ -614,7 +614,7 @@ fn places_back_forward_and_up_move_between_folders() {
         ("".into(), Some("Documents".into()))
     );
     // An arrow key goes back to the entries from a button.
-    window.click("Refresh");
+    window.command("Refresh");
     window.tap(DOWN);
     window.tap(DOWN);
     assert_eq!(window.selected().as_deref(), Some("Pictures"));
@@ -1406,7 +1406,8 @@ fn a_secondary_click_opens_the_commands() {
             "Copy",
             "Delete",
             "New folder",
-            "Paste"
+            "Paste",
+            "Refresh"
         ]
     );
     window.tap(ESC);
@@ -1466,7 +1467,12 @@ fn the_other_places_have_their_own_menus() {
     window.click("Menu");
     assert_eq!(
         window.items(),
-        ["(Restore)", "(Delete for good)", "(Empty the Trash)"]
+        [
+            "(Restore)",
+            "(Delete for good)",
+            "(Empty the Trash)",
+            "Refresh"
+        ]
     );
     window.tap(ESC);
     // Nothing to do where nothing is.
