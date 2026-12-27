@@ -5,7 +5,7 @@
 
 use crate::access::{self, Access};
 use crate::protocol::{
-    ENTRY_HEADER, ERR_EXISTS, ERR_INTERNAL, ERR_INVALID_NAME, ERR_INVALID_RENAME,
+    CLEAR, ENTRY_HEADER, ERR_EXISTS, ERR_INTERNAL, ERR_INVALID_NAME, ERR_INVALID_RENAME,
     ERR_IS_A_DIRECTORY, ERR_IS_A_LINK, ERR_MALFORMED, ERR_NO_SPACE, ERR_NOT_A_DIRECTORY,
     ERR_NOT_EMPTY, ERR_NOT_ENCRYPTED, ERR_NOT_FOUND, FAILURE, KIND_DIR, KIND_FILE, KIND_LINK, LIST,
     MAPPED_BYTES, MKDIR, READ, REMOVE, RENAME, SYSTEM_OWN, SYSTEM_RAN, WRITE,
@@ -332,6 +332,7 @@ enum Request<'a> {
     },
     Mkdir(&'a [u8]),
     Remove(&'a [u8]),
+    Clear(&'a [u8]),
     Rename {
         from: &'a [u8],
         to: &'a [u8],
@@ -366,6 +367,7 @@ impl<'a> Request<'a> {
             }
             MKDIR => Request::Mkdir(path(payload)?),
             REMOVE => Request::Remove(path(payload)?),
+            CLEAR => Request::Clear(path(payload)?),
             RENAME => {
                 let (from, to) = counted(payload)?;
                 Request::Rename {
@@ -383,7 +385,8 @@ impl<'a> Request<'a> {
             | Request::Read { path, .. }
             | Request::Write { path, .. }
             | Request::Mkdir(path)
-            | Request::Remove(path) => (path, None),
+            | Request::Remove(path)
+            | Request::Clear(path) => (path, None),
             Request::Rename { from, to } => (from, Some(to)),
         }
     }
@@ -636,6 +639,7 @@ impl<D: BlockDevice> Service<D> {
                     fs.mkdir(vol, dir, name).map(drop)
                 }),
                 Request::Remove(path) => self.remove(path),
+                Request::Clear(path) => self.clear(path, out),
                 Request::Rename { from, to } => self.rename(from, to),
             });
         match result {

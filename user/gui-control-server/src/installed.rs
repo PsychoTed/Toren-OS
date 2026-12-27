@@ -238,6 +238,8 @@ pub fn message(outcome: Outcome) -> Option<&'static str> {
         Outcome::Full => Some("linux-app-full"),
         Outcome::NotInstalled => Some("linux-app-gone"),
         Outcome::Files | Outcome::Failed => Some("linux-app-failed"),
+        Outcome::NoProgram => Some("linux-file-no-program"),
+        Outcome::NoLibraries => Some("linux-file-no-libraries"),
     }
 }
 
@@ -355,6 +357,8 @@ mod tests {
                 Outcome::Full,
                 Outcome::NotInstalled,
                 Outcome::Files,
+                Outcome::NoProgram,
+                Outcome::NoLibraries,
             ] {
                 let id = message(outcome).unwrap();
                 assert!(

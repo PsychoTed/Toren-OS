@@ -84,6 +84,8 @@ linux-app-running = { $app } läuft bereits
 linux-app-full = { $app } kann nicht starten: Es laufen schon vier Linux-Apps
 linux-app-gone = { $app } ist nicht mehr installiert
 linux-app-failed = { $app } konnte nicht gestartet werden
+linux-file-no-program = { $app } ist kein Linux-Programm für diese Art Computer
+linux-file-no-libraries = { $app } braucht Bibliotheken, die hier fehlen. Sie kommen mit einer App aus der App-Bibliothek
 
 # Die eigenen Systemdateien werden weggelassen: Der Desktop hielt damit zweimal keine Minute (ADR-0064).
 system-files-skipped = Ihre eigenen Systemdateien sind außer Gebrauch: Der Desktop endete zweimal. Siehe System in Dateien.

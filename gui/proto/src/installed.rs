@@ -6,6 +6,7 @@
 //! |---|---|---|
 //! | 1 `APP` | `u32` where to look: 0 for the first app | `u32` where to look for the next one, `u8` the id's length, the id and the name; empty if there are no more |
 //! | 2 `START` | `u8` the length of the keyboard layout's name, the name (`se`) and the app's id, with an endpoint for its windows ([`crate::windows`], send) | `u8` an [`Outcome`] |
+//! | 4 `START_FILE` | the name of the keyboard layout, with the endpoint for its windows and then the file that the user chose, to read (`READ_AT` of the file service) | as `START` |
 //! | 3 `ICON` | the app's id | nothing, with a memory object to read if it has an icon that can be shown: `u32` width, `u32` height, eight bytes of nothing, and four bytes (red, green, blue, opacity) for each pixel |
 //!
 //! The icon has [`EDGE`] pixels on each side. It is a stranger's picture, decoded by a process that gets nothing but the file.
@@ -36,12 +37,22 @@ const NEXT: usize = 4;
 const APP: u32 = 1;
 const START: u32 = 2;
 const ICON: u32 = 3;
+const START_FILE: u32 = 4;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Request<'a> {
     App(u32),
-    Start { layout: &'a str, id: &'a str },
-    Icon { id: &'a str },
+    Start {
+        layout: &'a str,
+        id: &'a str,
+    },
+    Icon {
+        id: &'a str,
+    },
+    /// A program that is not installed (ADR-0045 section 8).
+    StartFile {
+        layout: &'a str,
+    },
 }
 
 /// An app's name for people.
@@ -101,7 +112,7 @@ impl Name {
     }
 }
 
-/// What came of `START`.
+/// What came of `START` and `START_FILE`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum Outcome {
@@ -116,16 +127,22 @@ pub enum Outcome {
     Files = 4,
     /// Anything else, such as too little memory.
     Failed = 5,
+    /// The file is no program that can be started.
+    NoProgram = 6,
+    /// It needs libraries, which come with an app's runtime, and there is none.
+    NoLibraries = 7,
 }
 
 impl Outcome {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 8] = [
         Self::Started,
         Self::Running,
         Self::Full,
         Self::NotInstalled,
         Self::Files,
         Self::Failed,
+        Self::NoProgram,
+        Self::NoLibraries,
     ];
 }
 
@@ -184,7 +201,25 @@ fn check_id(id: &str) -> Result<(), DecodeError> {
     }
 }
 
+fn check_layout(layout: &str) -> Result<(), DecodeError> {
+    let is_good = layout.len() <= LAYOUT && layout.bytes().all(|b| b.is_ascii_alphanumeric());
+    if is_good {
+        Ok(())
+    } else {
+        Err(DecodeError::Value)
+    }
+}
+
 impl<'a> Request<'a> {
+    /// How many capabilities come with it.
+    pub fn capabilities(self) -> usize {
+        match self {
+            Request::App(_) | Request::Icon { .. } => 0,
+            Request::Start { .. } => 1,
+            Request::StartFile { .. } => 2,
+        }
+    }
+
     pub fn encode(self, out: &mut [u8]) -> Result<usize, DecodeError> {
         match self {
             Request::App(index) => {
@@ -193,9 +228,13 @@ impl<'a> Request<'a> {
                 Ok(len)
             }
             Request::Start { layout, id } => encode_two(START, &[], (layout, id), out),
-            Request::Icon { id } => {
-                let len = header(out, PROTOCOL, VERSION, ICON, 0, id.len())?;
-                out[HEADER_SIZE..len].copy_from_slice(id.as_bytes());
+            Request::Icon { id: text } | Request::StartFile { layout: text } => {
+                let op = match self {
+                    Request::Icon { .. } => ICON,
+                    _ => START_FILE,
+                };
+                let len = header(out, PROTOCOL, VERSION, op, 0, text.len())?;
+                out[HEADER_SIZE..len].copy_from_slice(text.as_bytes());
                 Ok(len)
             }
         }
@@ -210,15 +249,18 @@ impl<'a> Request<'a> {
             (START, rest) => {
                 let (layout, id) = decode_two(rest)?;
                 check_id(id)?;
-                if layout.len() > LAYOUT || !layout.bytes().all(|b| b.is_ascii_alphanumeric()) {
-                    return Err(DecodeError::Value);
-                }
+                check_layout(layout)?;
                 Ok(Request::Start { layout, id })
             }
             (ICON, id) => {
                 let id = core::str::from_utf8(id).map_err(|_| DecodeError::Value)?;
                 check_id(id)?;
                 Ok(Request::Icon { id })
+            }
+            (START_FILE, layout) => {
+                let layout = core::str::from_utf8(layout).map_err(|_| DecodeError::Value)?;
+                check_layout(layout)?;
+                Ok(Request::StartFile { layout })
             }
             _ => Err(DecodeError::Operation),
         }
@@ -310,6 +352,14 @@ mod tests {
             assert_eq!(Request::decode(&bytes[..len]), Ok(request));
             assert!(Request::decode(&bytes[..len - 1]).is_err());
         }
+        for layout in ["se", ""] {
+            let request = Request::StartFile { layout };
+            let len = request.encode(&mut bytes).unwrap();
+            assert_eq!(Request::decode(&bytes[..len]), Ok(request));
+        }
+        let wrong = Request::StartFile { layout: "s e" };
+        let len = wrong.encode(&mut bytes).unwrap();
+        assert_eq!(Request::decode(&bytes[..len]), Err(DecodeError::Value));
         let len = Request::Icon { id: "" }.encode(&mut bytes).unwrap();
         assert_eq!(Request::decode(&bytes[..len]), Err(DecodeError::Value));
         for wrong in [
@@ -348,7 +398,7 @@ mod tests {
             assert_eq!(decode_outcome(&bytes[..len]), Ok(outcome));
         }
         let len = encode_outcome(Outcome::Started, &mut bytes).unwrap();
-        bytes[HEADER_SIZE] = 6;
+        bytes[HEADER_SIZE] = 8;
         assert_eq!(decode_outcome(&bytes[..len]), Err(DecodeError::Value));
     }
 
