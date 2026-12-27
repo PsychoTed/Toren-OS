@@ -165,9 +165,9 @@ core::arch::global_asm!(
     ".global toren_ut_mf",
     "toren_ut_mf: push 0x037B",
     "fldcw word ptr [rsp]", "fld1", "fldz", "fdivp st(1), st", "fwait",
-    // The slot for 32-bit user code (0x18) is reserved but empty
+    // The slot for 32-bit user code (0x20) is reserved but empty
     // (ADR-0017 requirement 6): the selector raises #GP.
-    ".global toren_ut_cs32", "toren_ut_cs32: mov ax, 0x1b",
+    ".global toren_ut_cs32", "toren_ut_cs32: mov ax, 0x23",
     "mov ds, ax",
     ".global toren_ut_end",
     "toren_ut_end:",

@@ -207,7 +207,7 @@ pub fn init_cpu() {
     // 64-bit mode CS = base + 16 and SS = base + 8. DOS-203: the base must
     // carry RPL 3 itself. Intel forces RPL 3 into both selectors, but AMD
     // CPUs load SS = base + 8 as written: with RPL 0 the program ran with
-    // SS = 0x20, and the first interrupt from ring 3 that returned with
+    // SS = 0x20 (its value then), and the first interrupt from ring 3 that returned with
     // `iretq` took #GP(0x20) in ring 0 (seen under KVM on an AMD E2-9000e).
     // Linux writes __USER32_CS (RPL 3) here for the same reason.
     let sysret_base = USER_CS32 as u64;
