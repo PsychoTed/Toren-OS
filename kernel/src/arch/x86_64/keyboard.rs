@@ -355,6 +355,8 @@ fn start_keyboard() {
 pub fn enable_irq() -> Result<(), &'static str> {
     #[cfg(feature = "selftest")]
     leave_wrong();
+    // Tells a machine without the controller from one that does not obey.
+    drain_pending()?;
     // Both quiet, so that a key or a motion is not taken for the settings.
     if !controller(0xAD) || !controller(0xA7) { return Err("ports did not turn off"); }
     drain_pending()?;
