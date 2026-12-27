@@ -186,7 +186,8 @@ graphics card runs programs' own code, so a fault there reaches all memory. That
 
 ## Order
 
-Each step ends in something that can be tried. K = needs the kernel.
+Each step ends in something that can be tried. K = needs the kernel. **Decided** (John, 2026-12-27): sound first, then the RTX 2060. The rest of this
+document is still a proposal.
 
 1. **Look first.** `hwinfo` shows for graphics and sound: numbers, group, kinds of reset, size of the memory windows, and which unit has the screen. Read only.
 2. **K: sound through a guest, on the GL753VD.** Its IOMMU and lending already work, with two network cards. A tone for ten minutes while the CPUs are busy.
