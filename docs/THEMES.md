@@ -221,7 +221,7 @@ license = "CC0-1.0"           # if you share it
 [colors]                      # colour roles, not widget colours
 background     = "#14110D"    # desktop and window background
 surface        = "#1E1A14"    # top bar, dock, menus
-surface_raised = "#2A241B"    # window title bars, focused items
+surface_raised = "#2A241B"    # round buttons, focused items
 text           = "#E8DCC8"
 text_bright    = "#FFFFFF"
 text_dim       = "#9A8C78"    # hints only

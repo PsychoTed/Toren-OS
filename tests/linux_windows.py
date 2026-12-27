@@ -38,7 +38,7 @@ FIELD = WIDTH * HEIGHT // 4
 WHITE = b"\xff\xff\xff"
 SIDE, BORDER = 250, 20
 # The middle of a title bar's buttons, from the right edge and the top of what is below it.
-CLOSE, MAXIMIZE, BAR = 8, 24, 12
+CLOSE, MAXIMIZE, BAR = 23, 57, 20
 # The colours of linux/tests/programs/gtk.rs, and how wide its window is: the window as it starts, after typing and after
 # the button was pressed, the text field, the drop-down list, its menu, and the button.
 BEFORE, TYPED, PRESSED_BUTTON, FIELD_TEXT, LIST, LIST_MENU, BUTTON = [
@@ -263,7 +263,7 @@ def test_windows(toren):
     toren.key("f")
     toren.wait_until("It maximized itself", lambda s: (place(s) or (left, top))[0] < left // 2)
     # The window covers the terminal, so its own button closes it.
-    toren.click(toren.look().width - 2 * CLOSE, place(toren.look())[1] - BAR)
+    toren.click(toren.look().width - CLOSE, place(toren.look())[1] - BAR)
     toren.wait_until("And was closed with Toren's button", lambda s: s.count(RED) == 0)
     # The terminal has the keyboard again, without a click.
     # There is room for four. The program closes the fifth when it is asked to.
@@ -324,7 +324,7 @@ def test_windows(toren):
     wide = toren.look().width * 3 // 4
     toren.wait_until("It draws in the size of the screen", lambda s: next(s.rows(WHITE, wide), None))
     place = next(toren.look().rows(WHITE, wide))
-    toren.click(toren.look().width - 2 * CLOSE, place[1] - BAR)
+    toren.click(toren.look().width - CLOSE, place[1] - BAR)
     toren.wait_until("And was closed", lambda s: next(s.rows(WHITE, SIDE), None) is None)
 
     # Another display scale, chosen while a window is open.
