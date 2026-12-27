@@ -62,11 +62,10 @@ pub fn read() -> Option<u8> {
 }
 
 fn read_hw() -> Option<u8> {
+    // SAFETY: the port's own registers.
     unsafe {
-        if inb(COM1 + 5) & 1 != 0 {
-            Some(inb(COM1))
-        } else {
-            None
-        }
+        let status = inb(COM1 + 5);
+        // Without a port every bit is set, for ever: `irq` would never get to the end (DOS-295).
+        (status != u8::MAX && status & 1 != 0).then(|| inb(COM1))
     }
 }

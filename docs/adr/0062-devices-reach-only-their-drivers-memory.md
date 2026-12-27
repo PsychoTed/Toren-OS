@@ -204,6 +204,7 @@ What the processor supports, according to Intel's own pages on 2026-12-25. The f
   the serial port and the keyboard. Units that only take x2APIC numbers do not check them either. `hwinfo` says why.
 - **The pins in use are off while the units change,** and the serial port and keyboard are read once afterwards. A line that
   rose meanwhile would otherwise never rise again.
+  Most computers have no COM1, and a port that is not there reads as all ones: that counts as empty (DOS-295, seen on an Asus GL753VD).
 - **QEMU does not refuse the old format** (seen in 8.2, and in its source up to 10.2). The code asks for it, and the model in
   `intel.rs` checks that it does. Only a real machine can show that it works.
 - **AMD's entries.** All are written as blocked before the unit is turned on, and a detached device goes back to that. Each device has a
