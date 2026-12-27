@@ -1334,6 +1334,6 @@ impl App for Files {
     }
 
     fn window(&self) -> WindowSpec {
-        WindowSpec::new(860, 500).min(640, 320).uses_escape()
+        WindowSpec::new(860, 500).min(720, 320).uses_escape()
     }
 }

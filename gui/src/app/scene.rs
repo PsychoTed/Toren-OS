@@ -139,6 +139,7 @@ pub(crate) fn widget<M>(
                 p.text_bright,
                 p.text_dim,
                 p.accent,
+                p.color(placed.color),
             ] {
                 key = key.rgba([r, g, b, 255]);
             }
@@ -148,6 +149,7 @@ pub(crate) fn widget<M>(
                 | u32::from(placed.focusable()) << 4
                 | u32::from(focused) << 5
                 | u32::from(pressed) << 6
+                | u32::from(placed.flat) << 8
         }
         Widget::Canvas(_) | Widget::List(_) => 1 << 7,
     };
@@ -168,7 +170,8 @@ pub(crate) fn list<M>(look: &Look<'_>, placed: &Placed<M>, focused: bool) -> [Pi
         .unwrap_or_default();
     let face = rgb(rgb(Key::new(14), p.surface), p.text_dim)
         .rect(rect)
-        .rect(handle);
+        .rect(handle)
+        .word(u32::from(placed.flat));
     let row = list_mark(placed).map(|row| scaled_rect(row, look.scale));
     let place = row.or(focused.then_some(rect)).unwrap_or_default();
     let mark = rgb(rgb(Key::new(15), p.surface_raised), p.accent)

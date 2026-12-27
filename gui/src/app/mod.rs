@@ -1007,7 +1007,7 @@ impl<A: App> Ui<A> {
                 hot: self.hot,
             };
             let own = self.app.header().unwrap_or_default();
-            bar = Some(header::place(own, area.width, &look));
+            bar = Some(header::place(own, area, &look));
             area.y = HEADER_HEIGHT.min(area.height);
             area.height -= area.y;
         }
