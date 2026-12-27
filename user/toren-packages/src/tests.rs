@@ -576,6 +576,34 @@ fn nothing_that_was_changed_is_installed() {
     }
 }
 
+/// The server can have packed a file again after it made the delta, which has the old size.
+#[test]
+fn a_file_that_is_packed_longer_than_the_delta_says_is_installed() {
+    let mut disk = Memory::new();
+    let (result, asked) = with(&mut disk, Files::default(), |p| {
+        p.install(HELLO, &mut |_| ())
+    });
+    assert_eq!(result, Ok(true));
+    let loose: Vec<_> = asked.iter().filter(|p| p.ends_with(".filez")).collect();
+    assert!(!loose.is_empty());
+    let longer = |path: &String| {
+        let mut data = fs::read(fixture().join("repository").join(path)).unwrap();
+        let header = u32::from_be_bytes(*data.first_chunk().unwrap()) as usize + 8;
+        // Blocks with nothing in them, which is allowed, and not the last.
+        let empty = [0, 0, 0, 0xff, 0xff].repeat(40);
+        data.splice(header..header, empty);
+        (path.clone(), data)
+    };
+    let server = Files {
+        instead: loose.into_iter().map(longer).collect(),
+        ..Files::default()
+    };
+    let mut other = Memory::new();
+    let (result, _) = with(&mut other, server, |p| p.install(HELLO, &mut |_| ()));
+    assert_eq!(result, Ok(true));
+    assert_eq!(other.show(), disk.show());
+}
+
 #[test]
 fn an_older_index_is_refused() {
     let mut disk = Memory::new();

@@ -17,6 +17,10 @@ pub(crate) const FILES: &str = "files";
 pub(crate) const TREE: &str = "tree";
 /// The first file of a delta, which can have small parts in it.
 pub(crate) const FIRST_MAX: usize = 64 << 20;
+/// The size that a delta says of a file by itself is not always right: the server can have packed the file again since, and
+/// then it can be longer (one of Wine's is, by 168 bytes). So the limit is what it has unpacked, and this: the header, and 5
+/// bytes for every 16 KiB that do not get smaller, up to 3 GB.
+const PACKING_MAX: u64 = 1 << 20;
 const MISSING: Error = Error::Repository(toren_flatpak::Error::Malformed("a file is missing"));
 
 /// What came, besides the files.
@@ -60,7 +64,10 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
             self.fetch_part(&delta, &app.commit, number, part, &mut came, show)?;
         }
         for file in &delta.loose {
-            self.fetch_loose(&file.checksum, file.size, &mut came, show)?;
+            let most = file.size.max(file.unpacked).saturating_add(PACKING_MAX);
+            let done = came.bytes.saturating_add(file.size);
+            self.fetch_loose(&file.checksum, most, &mut came, show)?;
+            came.bytes = done;
         }
         self.put_in_folders(&commit.root, &came)?;
         self.disk.save()?;
@@ -153,11 +160,11 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
     }
 
     /// A large file by itself. It goes to the disk as it comes, and is worth nothing until its end is right.
-    /// It has at most `size` bytes.
+    /// It has at most `most` bytes.
     pub(crate) fn fetch_loose(
         &mut self,
         checksum: &Checksum,
-        size: u64,
+        most: u64,
         came: &mut Came,
         show: &mut dyn FnMut(Progress<'_>),
     ) -> Result<()> {
@@ -165,10 +172,10 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
         let name = format!("{checksum}");
         let node = self.disk.create(files, &name, Kind::File(false))?;
         let mut file = LooseFile::new(*checksum);
-        let (mut at, before) = (0u64, came.bytes);
+        let mut at = 0u64;
         let disk = &mut self.disk;
         self.server
-            .get(&path::loose(checksum), size, &mut |piece| {
+            .get(&path::loose(checksum), most, &mut |piece| {
                 let mut failed = None;
                 let pushed = file.push(piece, |data| {
                     let written = disk.write(node, at, data);
@@ -185,7 +192,6 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
                     None => Ok(pushed?),
                 }
             })?;
-        came.bytes = before.saturating_add(size);
         let info = file.finish()?;
         if let Some(link) = info.link {
             came.links.insert(*checksum, link.into());
