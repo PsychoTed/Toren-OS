@@ -200,12 +200,17 @@ or with the stack and its guard page (adjacent is fine), at most 16 segments and
 `MAX\_PAGES\_PER\_PROCESS` pages including the stack. The entry point must lie in an executable segment and
 is thus canonical and in the user half: `iretq` to a non-canonical address would otherwise raise #GP
 in ring 0. Nothing is allocated and no thread is created until everything passes.
-* **GDT:** kernel code (0x08), kernel data (0x10), nothing (0x18), **reserved slot for 32-bit user code
-(0x20, empty)**, user data (0x28), user code 64-bit (0x30), TSS (0x38). The order is fixed by
-`syscall`/`sysret`: the `sysret` base in STAR is 0x20, so 64-bit code sits at base + 16 and data at
-base + 8, and a future 32-bit path (base + 0) needs no move (ADR-0017 requirement 6). The user's selectors
-have the numbers that Linux gives them, because programs can store them and jump by them. The slot is an
-empty entry: a selector there raises #GP (self-test `user\_faults`, case `user-cs32`).
+* **GDT:** kernel code (0x08), kernel data (0x10), nothing (0x18), 32-bit user code (0x20), user data
+(0x28), user code 64-bit (0x30), TSS (0x38), nothing (0x48-0x58), a data segment for 32-bit user code (0x60).
+The order is fixed by `syscall`/`sysret`: the `sysret` base in STAR is 0x20, so 64-bit code sits at base + 16
+and data at base + 8. The user's selectors have the numbers that Linux gives them, because programs can store
+them and jump by them.
+* **32-bit code** (ADR-0017 requirement 6, `arch/x86_64/compat.rs`): 0x20 and 0x60 are empty entries, and a
+selector there raises #GP (self-test `user\_faults`, case `user-cs32`). Only a thread of a Linux program that
+has asked for it (`thread_set_base` with 3) has them, while it runs: the scheduler fills them in for the CPU when it
+switches to such a thread and empties them when it leaves it, together with DS, ES and FS. The kernel builds both
+descriptors, and the program chooses only the base of one, below 4 GiB. The code comes into the kernel by
+exceptions and interrupts alone (self-test `user\_compat`).
 * **Personality per process** (ADR-0017 requirement 1): `process::Personality`, Native = 0 and Linux = 1,
 set in `process::spawn` and never changed. The kernel has no Linux calls. A process with the Linux
 personality registers an entry and the range of its own runtime code once (`syscall_redirect`, ABI 0.46),
