@@ -100,6 +100,8 @@ pub const TESTS: &[Test] = &[
     Test { id: "process_spawn", run: crate::programs::spawn::test_spawn },
     Test { id: "mem_objects", run: crate::mm::memobj::test_mem_objects },
     Test { id: "endpoint_bind", run: crate::ipc::test_endpoint_bind },
+    #[cfg(target_arch = "x86_64")]
+    Test { id: "ps2_start", run: crate::arch::test_ps2_start },
     Test { id: "input", run: crate::input::test_input },
     Test { id: "system_log", run: crate::syslog::test },
     Test { id: "console_scrollback", run: crate::console::test_scrollback },

@@ -21,6 +21,28 @@ pub struct Device {
     pub descriptor: Descriptor,
 }
 
+/// How long a device may need to wake after it has seen its address (Linux waits 400-500 us).
+const WAKE_NS: u64 = 500_000;
+
+/// A transfer to a device that may sleep: the firmware or another system can have left it so, and
+/// some then miss the first transfer and wake from it. So it gets a second one.
+fn waking<B: Bus>(
+    c: &mut Controller<B>,
+    address: u16,
+    ten_bit: bool,
+    write: &[u8],
+    read: &mut [u8],
+) -> Result<(), Error> {
+    if c.transfer(address, ten_bit, write, read).is_ok() {
+        return Ok(());
+    }
+    let start = c.bus.now();
+    while c.bus.now().saturating_sub(start) < WAKE_NS {
+        c.bus.pause();
+    }
+    c.transfer(address, ten_bit, write, read)
+}
+
 impl Device {
     /// Read the HID descriptor at `register` (from `_DSM`).
     pub fn open<B: Bus>(
@@ -30,7 +52,7 @@ impl Device {
         register: u16,
     ) -> Result<Self, OpenError> {
         let mut bytes = [0u8; DESCRIPTOR_BYTES];
-        c.transfer(address, ten_bit, &register.to_le_bytes(), &mut bytes)
+        waking(c, address, ten_bit, &register.to_le_bytes(), &mut bytes)
             .map_err(|e| OpenError::Bus("HID descriptor", e))?;
         let descriptor = Descriptor::parse(&bytes).map_err(OpenError::Descriptor)?;
         Ok(Device {
@@ -49,7 +71,8 @@ impl Device {
         reset_ns: u64,
         wait: &mut dyn FnMut(&mut Controller<B>),
     ) -> Result<bool, OpenError> {
-        c.transfer(
+        waking(
+            c,
             self.address,
             self.ten_bit,
             &self.descriptor.set_power(true),
@@ -408,6 +431,25 @@ mod tests {
         let writes: Vec<_> = c.bus.transfers.iter().map(|t| t.1.clone()).collect();
         assert_eq!(writes[1], vec![5, 0, 0, 8]);
         assert_eq!(writes[2], vec![5, 0, 0, 1]);
+    }
+
+    #[test]
+    fn a_sleeping_device_gets_a_second_try() {
+        let config = Config {
+            clock_hz: 216_000_000,
+            speed_hz: 400_000,
+            firmware: None,
+            standard: None,
+        };
+        let inputs = Rc::new(RefCell::new(Vec::new()));
+        let (mut c, _) = Controller::init(device(inputs), &config).unwrap();
+        c.bus.asleep = true;
+        let d = Device::open(&mut c, 0x15, false, 1).unwrap();
+        c.bus.asleep = true;
+        assert_eq!(
+            d.power_on_and_reset(&mut c, 1_000_000_000, &mut |_| {}),
+            Ok(true)
+        );
     }
 
     #[test]
