@@ -36,13 +36,32 @@ pub fn attribute(name: &str, attribute: &str) -> Option<String> {
 /// cable, a Wi-Fi card. Linux knows of a cable only when the card is switched on.
 pub fn worth(name: &str) -> u8 {
     let connected = attribute(name, "carrier").as_deref() == Some("1");
-    let wired = !fs::exists(format!("/sys/class/net/{name}/phy80211")).unwrap_or(false);
-    u8::from(connected) << 1 | u8::from(wired)
+    u8::from(connected) << 1 | u8::from(!is_wifi(name))
 }
 
-/// The best of the real cards, all of which are switched on. Of equal ones `current` stays.
+fn is_wifi(name: &str) -> bool {
+    fs::exists(format!("/sys/class/net/{name}/phy80211")).unwrap_or(false)
+}
+
+/// The Wi-Fi card that joins networks: the one that Linux has had the longest, so that another one that is plugged in
+/// does not take its place.
+pub fn wifi_card() -> Option<String> {
+    names()
+        .into_iter()
+        .filter(|name| is_wifi(name))
+        .min_by_key(|name| {
+            attribute(name, "ifindex")
+                .and_then(|index| index.parse::<u32>().ok())
+                .unwrap_or(u32::MAX)
+        })
+}
+
+/// The best of the real cards, all of which are switched on. Of equal ones `current` stays. A second Wi-Fi card is left
+/// alone: nothing joins a network with it.
 pub fn best(current: Option<&str>) -> Option<Card> {
-    let cards = cards(false);
+    let wifi = wifi_card();
+    let mut cards = cards(false);
+    cards.retain(|card| !is_wifi(&card.name) || wifi.as_ref() == Some(&card.name));
     for card in &cards {
         // One that is just disappearing cannot be.
         let _ = switch_on(card);
@@ -59,14 +78,18 @@ pub fn to_toren() -> Option<Card> {
     cards(true).into_iter().next()
 }
 
-/// The cards with (`true`) or without the driver that leads to Toren, by name.
-fn cards(to_toren: bool) -> Vec<Card> {
+fn names() -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir("/sys/class/net")
         .into_iter()
         .flatten()
         .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
         .collect();
     names.sort();
+    names
+}
+
+/// The cards with (`true`) or without the driver that leads to Toren, by name.
+fn cards(to_toren: bool) -> Vec<Card> {
     let card = |name: String| {
         // The loopback device has no driver.
         let driver = fs::read_link(format!("/sys/class/net/{name}/device/driver")).ok()?;
@@ -79,7 +102,7 @@ fn cards(to_toren: bool) -> Vec<Card> {
             name,
         })
     };
-    names.into_iter().filter_map(card).collect()
+    names().into_iter().filter_map(card).collect()
 }
 
 fn switch_on(card: &Card) -> io::Result<()> {

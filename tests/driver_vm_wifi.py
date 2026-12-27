@@ -17,7 +17,7 @@ from pathlib import Path
 
 # These programs print when they have something to say, also after the prompt and in the middle of what is typed. If
 # the cursor was not at the start of a line, a line break of their own comes first.
-NEWS = rb"(?:^(?:net-service|vm-host): [^\n]*\n)+"
+NEWS = rb"(?:^(?:net-service|vm-host|acpi-server): [^\n]*\n)+"
 
 
 def seen(what, screen):

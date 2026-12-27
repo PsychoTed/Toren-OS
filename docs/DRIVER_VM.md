@@ -218,7 +218,8 @@ firmware for Intel's 7265, for Realtek's cards, and for MediaTek's MT7612 and MT
 packed and 30 MB unpacked: more than fits into the guest beside the rest, so it has to get only what the card in the computer needs.
 
 **With several cards** Linux passes on the frames of one: a wired one with a cable, then a Wi-Fi card that has joined a network, then the others. Of equal
-ones it keeps the one it has. Each has its own address, so Toren asks for a new one when the card changes.
+ones it keeps the one it has. Of several Wi-Fi cards only the one it has had the longest joins networks; the others are left
+alone. Each card has its own address, so Toren asks for a new one when the card changes.
 
 ## Wi-Fi
 

@@ -2,5 +2,5 @@
 # Changed only together, with a new name. An image gets it when image.txt says so, in the next pull request.
 release driver-vm-6.18.70-4
 d398755d2faa3ef683b0f225d7799ddfaf82b9dc1cce3dfdee9d487e9e80a260  driver-vm-linux
-8f67edfd8b7556294d9b4fd6d5b8e5e57c66105666a69417363136295e235297  driver-vm-ramdisk
+5e4ed8294674cf796c12c6c7fe753424e13e901c31ec326bfc6f31bd5b80f4a9  driver-vm-ramdisk
 868e7cf415e6da81fd73c718e94cdb3b245809e0287ed9ddecd5c3c9030ddcb1  driver-vm-licenses.txt
