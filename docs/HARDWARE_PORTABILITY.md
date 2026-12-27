@@ -72,6 +72,42 @@ In a review, look for `continue`, `break`, `.take(N)`, `.ok()`, `let ... else { 
 that branch runs. Existing places that do not follow the rule yet are GitHub issues with the label
 `finding`.
 
+## Never trust what was left in a device
+
+The firmware, another system or an earlier start of Toren has used the device before the driver gets it. A
+warm restart keeps the power on, so a device can keep its settings through it. On an HP 17-ak0xx the
+touchpad was still in another mode than a mouse's when Toren started, and the pointer jumped over the screen
+([DOS-300](https://github.com/PsychoTed/Toren-OS/issues/1056)). QEMU's devices always start clean, so no
+test showed it.
+
+1. **Awake first.** A device may be asleep: its registers then do not answer, or it misses the first message.
+2. **Reset it the way its specification says,** wait until it reports that it is done, and have a limit for the
+   wait. A failed reset is an error or a line in the log, never silence.
+3. **No reset, or one that keeps something:** write every setting that the driver depends on, also those that
+   normally have the right value. "It is 0 after power-on" is not an argument.
+4. **Both layers.** A reset of the controller does not always reach the device behind it (a disk, a USB device, a
+   touchpad, a memory card, the chip on a network cable).
+5. **Where it is harmful, say so.** Some devices do not stand a full reset. Then the next best is done, and a
+   comment says why.
+6. **Test it.** A test leaves something behind in the device, or puts it to sleep, and checks that it is gone when
+   the driver has it.
+
+For a device on PCI the kernel does the controller's part before the driver gets it (`assign_root` in
+`kernel/src/arch/pci.rs`), and again when the driver ends. A new driver class needs both. The driver does the rest.
+
+| Device | The controller | What is behind it |
+|---|---|---|
+| Every PCI device with a driver | Turned on if it was asleep (D0), bus mastering off | |
+| USB (xHCI) | Taken from the firmware, halted, controller reset (`HCRST`), with or without PCIe | Every port and hub port is reset before its device is used. A USB 3 device whose link is up already was reset with the controller |
+| SATA (AHCI) | Taken from the firmware, `GHC.HR` | The disk is reset with the link |
+| NVMe | Disabled (`CC.EN` = 0), which is its reset | The same |
+| virtio-blk | Reset (`device_status` = 0) | The same |
+| Memory cards (SD) | Reset for all | The card's power is off for 10 ms, then `CMD0`. On the Raspberry Pi 5 another chip has the card's power, so there it is only `CMD0`, and a card that uses 1.8 V signals keeps them |
+| I2C (Intel LPSS) | Through its reset, then disabled | Touchpad: a second try if it sleeps, power on, `RESET` |
+| Network port of the Raspberry Pi 5 | It has no reset: stopped, then its settings are written | The chip on the cable: its reset pin, then its own reset |
+| Network card lent to the driver VM | Reset as a whole, or not lent ([ADR-0067](adr/0067-lending-a-network-card-to-the-driver-vm.md)) | The Linux driver |
+| PS/2 | **Not yet:** the controller's settings and the keyboard are used as the firmware left them ([DOS-301](https://github.com/PsychoTed/Toren-OS/issues/1061)) | |
+
 ## 1–3. Memory and NUMA
 
 A single buddy allocator suffices until a real machine needs more. But the caller allocating shall state
