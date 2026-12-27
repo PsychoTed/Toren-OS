@@ -75,6 +75,7 @@ if [ "$(cat "$HOME/.wine/toren-version")" != "$1" ]; then
     share_all
     echo "$1" > "$HOME/.wine/toren-version"
 fi
+dialogs
 starts=$(mktemp -d)
 start() {
     mark=$(mktemp -p "$starts")
@@ -109,12 +110,30 @@ wineserver -w
 const NEW: &[u8] = b"new";
 
 /// Wine's parts for .NET (Mono) and for web pages (Gecko) are packages of their own. Where one is missing, Wine would ask at the
-/// first start whether to fetch it, so it is told to do without.
+/// first start whether to fetch it, so it is told to do without. [`DIALOGS`] has the reason for `comdlg32`.
 const PARTS: &str = r#"
 off=
 [ "$(ls -A /app/share/wine/mono 2>/dev/null)" ] || off=mscoree
 [ "$(ls -A /app/share/wine/gecko 2>/dev/null)" ] || off=$off,mshtml
-[ -z "$off" ] || export WINEDLLOVERRIDES="${off#,}="
+export WINEDLLOVERRIDES="comdlg32=native,builtin${off:+;${off#,}=}"
+"#;
+
+/// Where [`put_dialogs`] puts what gives Windows programs the desktop's own dialog for files (`user/wine-dialogs`).
+const DIALOGS_FOLDER: [&[u8]; 2] = [b"etc", b"toren"];
+/// Its library stands where a `C:` has Wine's, which gets the name beside it that ours knows it by. At each start, since an older
+/// `C:` has Wine's own, and so does one that was just brought up to date. What the user picks comes in `/picked`, which programs
+/// find as `T:`.
+const DIALOGS: &str = r#"
+dialogs() {
+    for each in system32:x86_64 syswow64:i386; do
+        own=$HOME/.wine/drive_c/windows/${each%:*}
+        ours=/etc/toren/comdlg32-${each#*:}.dll
+        [ -d "$own" ] && [ -e "$ours" ] || continue
+        ln -sf "/app/lib/wine/${each#*:}-windows/comdlg32.dll" "$own/wcomdlg32.dll"
+        ln -sf "$ours" "$own/comdlg32.dll"
+        ln -sfn /picked "$HOME/.wine/dosdevices/t:"
+    done
+}
 "#;
 
 /// No notes about what Wine itself lacks, of which there are many.
@@ -142,8 +161,8 @@ pub fn makes_windows(args: &[&[u8]]) -> bool {
 pub fn arguments(args: &[&[u8]], is_desktop: bool) -> Vec<Vec<u8>> {
     let (script, given) = match is_desktop {
         true if makes_windows(args) => ([PARTS, SHARE, MAKE].concat(), 2),
-        true => ([PARTS, SHARE, START].concat(), 2),
-        false => ([PARTS, TERMINAL].concat(), 1),
+        true => ([PARTS, SHARE, DIALOGS, START].concat(), 2),
+        false => ([PARTS, DIALOGS, TERMINAL].concat(), 1),
     };
     let given = args.iter().skip(given).map(|arg| arg.to_vec());
     [
@@ -267,6 +286,24 @@ pub fn prepare(files: &mut impl Files, palette: &Palette, font: &[u8]) -> Result
     files.rename(prefix, NEW_REGISTRY, prefix, REGISTRY)
 }
 
+/// Put the program and the libraries of `user/wine-dialogs` in the app's folder, by their names, unless they are there.
+pub fn put_dialogs(files: &mut impl Files, parts: &[(&[u8], &[u8])]) -> Result<(), HostError> {
+    let mut to = files.root();
+    for name in DIALOGS_FOLDER {
+        to = folder(files, to, name)?;
+    }
+    for (name, bytes) in parts.iter().filter(|(_, bytes)| !bytes.is_empty()) {
+        let old = match files.lookup(to, name) {
+            Ok((file, about)) if about.size == bytes.len() as u64 => read(files, file, about.size)?,
+            _ => Vec::new(),
+        };
+        if old != *bytes {
+            replace_as(files, to, name, bytes, 0o755)?;
+        }
+    }
+    Ok(())
+}
+
 fn folder(files: &mut impl Files, above: Node, name: &[u8]) -> Result<Node, HostError> {
     match files.lookup(above, name) {
         Ok((node, about)) if about.kind == Kind::Folder => Ok(node),
@@ -304,8 +341,18 @@ fn replace(
     name: &[u8],
     bytes: &[u8],
 ) -> Result<(), HostError> {
+    replace_as(files, folder, name, bytes, 0o644)
+}
+
+fn replace_as(
+    files: &mut impl Files,
+    folder: Node,
+    name: &[u8],
+    bytes: &[u8],
+    permissions: u16,
+) -> Result<(), HostError> {
     make_room(files, folder, name)?;
-    let file = files.create(folder, name, Kind::File, 0o644)?;
+    let file = files.create(folder, name, Kind::File, permissions)?;
     let mut at = 0;
     while let Some(rest) = bytes.get(at..).filter(|rest| !rest.is_empty()) {
         at += files.write_file(file, at as u64, rest)?;
@@ -406,6 +453,21 @@ mod tests {
         assert!(text.contains("\"Menu\"=\"1 2 3\"") && text.contains("\"Is\"=\"kept\""));
         assert_eq!(find(&mut files, font).unwrap(), b"a newer font");
         assert_eq!(find(&mut files, "home/.wine/user.reg.toren"), None);
+    }
+
+    #[test]
+    fn the_dialogs_are_those_of_this_toren() {
+        let mut files = Tree::new(|| 0);
+        put_dialogs(&mut files, &[(b"ask", b"a program"), (b"b", b"")]).unwrap();
+        assert_eq!(find(&mut files, "etc/toren/ask").unwrap(), b"a program");
+        assert_eq!(find(&mut files, "etc/toren/b"), None);
+        put_dialogs(&mut files, &[(b"ask", b"a newer 1")]).unwrap();
+        assert_eq!(find(&mut files, "etc/toren/ask").unwrap(), b"a newer 1");
+        let mut node = files.root();
+        for name in [&b"etc"[..], b"toren", b"ask"] {
+            node = files.lookup(node, name).unwrap().0;
+        }
+        assert_eq!(files.metadata(node).unwrap().permissions, 0o755);
     }
 
     #[test]

@@ -148,10 +148,21 @@ all: iso
 kernel:
 	cd kernel && $(KERNEL_CARGO_ENV) cargo build --locked --release --target $(TARGET) --target-dir $(KERNEL_TARGET_DIR) $(if $(KERNEL_FEATURES),--features '$(KERNEL_FEATURES)')
 
-user: user-sse
+user: user-sse wine-dialogs
 	for p in $(USER_PROGRAMS); do (cd user/$$p && cargo build --locked --release) || exit 1; done
-	RUSTFLAGS='$(USER_RUSTFLAGS)' cargo build --locked --manifest-path user/Cargo.toml --release --target $(USER_TARGET) --workspace $(addprefix --exclude ,$(INSTALLER) $(SSE_PROGRAMS)) $(USER_CARGO_FLAGS) $(if $(USER_FEATURES),--features $(USER_FEATURES))
+	TOREN_WINE_DIALOGS=$(abspath $(WINE_DIALOGS)) RUSTFLAGS='$(USER_RUSTFLAGS)' cargo build --locked --manifest-path user/Cargo.toml --release --target $(USER_TARGET) --workspace $(addprefix --exclude ,$(INSTALLER) $(SSE_PROGRAMS)) $(USER_CARGO_FLAGS) $(if $(USER_FEATURES),--features $(USER_FEATURES))
 	RUSTFLAGS='$(USER_RUSTFLAGS)' cargo build --locked --manifest-path apps/Cargo.toml --release --target $(USER_TARGET) --workspace $(if $(APP_FEATURES),--features $(APP_FEATURES))
+
+# What gives Windows programs the desktop's dialog for files (user/wine-dialogs). linux-runtime carries it.
+WINE_DIALOGS := build/wine-dialogs
+.PHONY: wine-dialogs
+wine-dialogs:
+	mkdir -p $(WINE_DIALOGS)
+	cd user/wine-dialogs/ask && cargo build --locked --release
+	cd user/wine-dialogs/dll && cargo build --locked --release --target x86_64-pc-windows-msvc --target i686-pc-windows-msvc
+	cp user/wine-dialogs/ask/target/x86_64-unknown-none/release/ask $(WINE_DIALOGS)/ask
+	cp user/wine-dialogs/dll/target/x86_64-pc-windows-msvc/release/comdlg32.dll $(WINE_DIALOGS)/comdlg32-x86_64.dll
+	cp user/wine-dialogs/dll/target/i686-pc-windows-msvc/release/comdlg32.dll $(WINE_DIALOGS)/comdlg32-i386.dll
 
 user-sse:
 	RUSTFLAGS='$(SSE_RUSTFLAGS)' cargo $(or $(SSE_CARGO),build) --locked --manifest-path user/Cargo.toml --release --target $(SSE_TARGET) $(addprefix -p ,$(SSE_PROGRAMS)) $(SSE_ARGS)

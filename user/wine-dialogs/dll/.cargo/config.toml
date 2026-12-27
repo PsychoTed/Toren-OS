@@ -1,0 +1,4 @@
+# Without Microsoft's linker and its C library, so that it is built on any computer with Rust.
+[target.'cfg(all(windows, target_env = "msvc"))']
+linker = "rust-lld"
+rustflags = ["-C", "link-arg=/NODEFAULTLIB", "-C", "link-arg=/ENTRY:DllMain", "-C", "link-arg=/DEBUG:NONE"]
