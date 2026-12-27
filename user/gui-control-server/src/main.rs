@@ -27,6 +27,8 @@ mod theme;
 mod trusted_colors;
 #[cfg(target_os = "none")]
 mod trusted_paint;
+#[cfg(any(target_os = "none", test))]
+mod veil;
 #[cfg(any(test, all(target_os = "none", feature = "bundled-wallpaper")))]
 mod wallpaper;
 #[cfg(all(target_os = "none", feature = "bundled-wallpaper"))]
@@ -455,6 +457,7 @@ mod target {
             refit: 0,
             autohide_deadline: None,
             trusted: 0,
+            veiled: false,
             linux: 0,
             wifi: WifiPanel::new(start.capability("wifi").is_some()),
             wifi_drawn: None,
@@ -1154,7 +1157,10 @@ mod target {
                                         );
                                     }
                                     // A full-screen window covers the components.
-                                    let covered = managed.layout.fullscreen_top().is_some();
+                                    // So does a system dialog, but a move that began
+                                    // before it opened still ends.
+                                    let covered = managed.layout.fullscreen_top().is_some()
+                                        || (pressed && managed.on_dialog());
                                     if !pressed && !covered {
                                         let (consumed, click) =
                                             managed.desktop.release(managed.layout.cursor());
@@ -3389,6 +3395,8 @@ mod target {
         /// Trusted windows (the powerbox's dialogs, ADR-0037), a bit per
         /// slot: their title bar has the trusted marker no app can draw.
         trusted: u8,
+        /// The screen was last composed dark behind a system dialog.
+        veiled: bool,
         /// Windows of Linux programs (ADR-0055), a bit per slot: their title says so.
         linux: u8,
         /// The networks under the tray's network icon.
@@ -3516,7 +3524,7 @@ mod target {
             let hover = self.layout.title_hover()?;
             if self.menu.as_ref().is_some_and(|menu| menu.visible)
                 || self.wifi.is_open()
-                || self.desktop.covers(self.layout.cursor())
+                || (self.desktop.covers(self.layout.cursor()) && !self.on_dialog())
             {
                 return None;
             }
@@ -3539,13 +3547,34 @@ mod target {
                 .unwrap_or(usize::MAX)
         }
 
+        /// The system dialog that has the focus. Everything else on the
+        /// screen is dark then (ADR-0070), and lies below it.
+        fn front_dialog(&self) -> Option<usize> {
+            self.layout
+                .focus()
+                .filter(|slot| self.trusted & (1 << slot) != 0)
+        }
+
+        /// The Wi-Fi panel asks for a password: it is a system dialog then.
+        fn wifi_asks(&self) -> bool {
+            self.wifi.is_open() && self.wifi.page() == super::wifi_view::Page::Password
+        }
+
+        /// The pointer is on the system dialog in front, so no desktop
+        /// component takes the press: they are drawn below it.
+        fn on_dialog(&self) -> bool {
+            let Point(x, y) = self.layout.cursor();
+            self.front_dialog()
+                .and_then(|slot| self.layout.outer(slot))
+                .is_some_and(|(left, top, width, height)| {
+                    (left..left + width).contains(&x) && (top..top + height).contains(&y)
+                })
+        }
+
         /// Note which trusted window is in front, if one is. Called in every
         /// pass, so the wait starts when the dialog comes to the front.
         fn watch_front(&mut self, secure_attention: bool) -> Result<(), Error> {
-            let front = self
-                .layout
-                .focus()
-                .filter(|slot| !secure_attention && self.trusted & (1 << slot) != 0);
+            let front = self.front_dialog().filter(|_| !secure_attention);
             self.guard.focused(front, clock_get()?);
             Ok(())
         }
@@ -4027,13 +4056,26 @@ mod target {
 
         /// Compose `damage` and nothing around it: enough when only pixels
         /// inside a window changed.
-        fn compose_exactly(&mut self, damage: Rect) -> Result<(), Error> {
+        fn compose_exactly(&mut self, mut damage: Rect) -> Result<(), Error> {
+            // A system dialog came to the front or left it: the light changes everywhere.
+            if let (Some(display), Some(managed)) = (self.displays.first(), self.managed.as_mut()) {
+                let veiled = managed.front_dialog().is_some() || managed.wifi_asks();
+                if core::mem::replace(&mut managed.veiled, veiled) != veiled {
+                    let Output { width, height, .. } = display.output();
+                    damage = Rect(0, 0, width, height);
+                }
+            }
             let covering = self.covering_window(damage);
-            let (Some(display), Some(managed)) = (self.displays.first(), self.managed.as_mut())
-            else {
+            let displays = self.displays;
+            // The legacy test compositors have no managed desktop, and no
+            // staging buffer to compose in.
+            let Some(display) = displays.first().filter(|_| self.managed.is_some()) else {
                 return Ok(());
             };
             display.compose_clipped(damage, || {
+                let Some(managed) = self.managed.as_mut() else {
+                    return Ok(());
+                };
                 super::theme::begin_frame();
                 managed.desktop.refresh_glass();
                 if covering.is_none() {
@@ -4043,239 +4085,15 @@ mod target {
                 let lowest = covering
                     .and_then(|slot| order.iter().position(|&s| s == slot))
                     .unwrap_or(0);
+                let dialog = managed.front_dialog();
                 for &slot in &order[lowest..] {
-                    let Point(width, height) = managed.layout.extent(slot);
-                    let title = managed.titles[slot]
-                        .as_ref()
-                        .map_or("Window", Title::as_str);
-                    let bar = managed.layout.title_height(slot);
-                    if let Some(Point(x, y)) = managed.layout.origin(slot) {
-                        // The compositor's border around the whole window
-                        // (ADR-0024 sections 2 and 4), outside the client's
-                        // pixels; full screen has none.
-                        let trusted = managed.trusted & (1 << slot) != 0;
-                        if bar != 0 {
-                            let style = super::theme::style();
-                            let shape = super::window_style::Frame::new(
-                                style.corner_radius,
-                                style.window_shadow,
-                                trusted,
-                                managed.layout.state(slot) == WindowState::Normal,
-                                super::scale::percent(),
-                            );
-                            let selected = palette();
-                            let colours = decoration(trusted, &selected);
-                            #[cfg(feature = "test-glass")]
-                            let frame_start = clock_get()?;
-                            display.window_frame(
-                                Rect(x, y, width, bar + height),
-                                shape,
-                                if trusted {
-                                    TRUSTED.accent
-                                } else {
-                                    colours.surface_raised
-                                },
-                                colours.surface,
-                            )?;
-                            #[cfg(feature = "test-glass")]
-                            super::theme::FRAME_NS.store(
-                                clock_get()?.saturating_sub(frame_start),
-                                core::sync::atomic::Ordering::Relaxed,
-                            );
-                        }
-                        if bar != 0 && damage.intersect(Rect(x, y, width, TITLE)).is_some() {
-                            let focused = managed.layout.focus() == Some(slot);
-                            // A trusted window (the file dialog, ADR-0037)
-                            // keeps the trusted colours whatever the theme.
-                            let selected = palette();
-                            let colours = decoration(trusted, &selected);
-                            let title_bg = if focused {
-                                colours.surface_raised
-                            } else {
-                                colours.surface
-                            };
-                            // Reuse the same background for icon holes. Trusted
-                            // titles never consult a wallpaper or theme wash.
-                            let background = |rect: Rect| -> Result<bool, Error> {
-                                if trusted {
-                                    let Rect(x, y, w, h) = rect;
-                                    display.fill_rect(x, y, w, h, title_bg)?;
-                                    Ok(false)
-                                } else {
-                                    managed.desktop.panel(
-                                        display,
-                                        rect,
-                                        super::desktop::TITLE,
-                                        title_bg,
-                                    )
-                                }
-                            };
-                            background(Rect(x, y, width, TITLE))?;
-                            if focused && !trusted {
-                                display.fill_rect(x, y + TITLE - 2, width, 2, selected.accent)?;
-                            }
-                            let buttons = managed.layout.buttons(slot);
-                            let hover = managed.title_hover().filter(|h| h.0 == slot);
-                            let hot = hover.map(|h| h.1);
-                            if let Some((_, index, Rect(left, top, w, _))) = hover {
-                                let fill = if index == 0 {
-                                    colours.error
-                                } else {
-                                    colours.accent
-                                };
-                                display.fill_rect(left + 1, top + 3, w - 2, 17, fill)?;
-                            }
-                            // The palette guarantees both hover fills contrast with background.
-                            let ink = |index| {
-                                if hot == Some(index) {
-                                    colours.background
-                                } else {
-                                    colours.text
-                                }
-                            };
-                            if managed.layout.maximizable(slot) {
-                                // Maximize: a box, or two stacked boxes to restore.
-                                let left = x + width - 28;
-                                let outline = |x: u32, y: u32, w: u32, h: u32| {
-                                    let colour = ink(1);
-                                    display.fill_rect(x, y, w, 1, colour)?;
-                                    display.fill_rect(x, y + h - 1, w, 1, colour)?;
-                                    display.fill_rect(x, y, 1, h, colour)?;
-                                    display.fill_rect(x + w - 1, y, 1, h, colour)
-                                };
-                                if managed.layout.state(slot) == WindowState::Normal {
-                                    outline(left, y + 7, 9, 9)?;
-                                } else {
-                                    outline(left + 2, y + 5, 7, 7)?;
-                                    if hot == Some(1) {
-                                        display.fill_rect(left, y + 9, 7, 7, colours.accent)?;
-                                    } else {
-                                        background(Rect(left, y + 9, 7, 7))?;
-                                    }
-                                    outline(left, y + 9, 7, 7)?;
-                                }
-                            }
-                            if trusted {
-                                // The trusted marker: an accent bar and the
-                                // word "System" in the accent (never colour
-                                // alone, ADR-0024 section 4), which no app
-                                // can put in a title bar.
-                                display.fill_rect(x, y, TRUSTED_MARK, TITLE, TRUSTED.accent)?;
-                                let mark = super::i18n::text("window-trusted-mark");
-                                let room = managed.layout.title_room(slot, TRUSTED_MARK + 4);
-                                let mark_width = (mark.chars().count() as u32 * 8 + 8).min(room);
-                                display.text_in(
-                                    x + TRUSTED_MARK + 4,
-                                    y + 4,
-                                    mark_width,
-                                    mark,
-                                    TRUSTED.accent,
-                                )?;
-                                display.text_in(
-                                    x + TRUSTED_MARK + 4 + mark_width,
-                                    y + 4,
-                                    room - mark_width,
-                                    title,
-                                    TRUSTED.text,
-                                )?;
-                            } else {
-                                display.text_in(
-                                    x + 4,
-                                    y + 4,
-                                    managed.layout.title_room(slot, 4),
-                                    title,
-                                    colours.text,
-                                )?;
-                            }
-                            if buttons >= 2 {
-                                let minimize = managed.layout.minimize_index(slot);
-                                display.fill_rect(
-                                    x + width - (minimize + 1) * 16 + 4,
-                                    y + 14,
-                                    8,
-                                    2,
-                                    ink(minimize),
-                                )?;
-                            }
-                            if managed.layout.has_permissions(slot) {
-                                // A padlock: the app's Permissions page
-                                // (ADR-0037 section 5), drawn here so no app
-                                // can hide or fake it.
-                                let left = x + width - buttons * 16 + 4;
-                                let ink = colours.text;
-                                display.fill_rect(left, y + 10, 9, 7, ink)?;
-                                display.fill_rect(left + 1, y + 5, 1, 5, ink)?;
-                                display.fill_rect(left + 7, y + 5, 1, 5, ink)?;
-                                display.fill_rect(left + 2, y + 4, 5, 1, ink)?;
-                                background(Rect(left + 4, y + 12, 1, 3))?;
-                            }
-                            for row in 0..8 {
-                                for dx in [row, 7 - row] {
-                                    display.fill_rect(
-                                        x + width - 12 + dx,
-                                        y + 8 + row,
-                                        2,
-                                        1,
-                                        ink(0),
-                                    )?;
-                                }
-                            }
-                        }
-                        let y = y + bar;
-                        if damage.intersect(Rect(x, y, width, height)).is_some() {
-                            if self.visible[slot] == WindowView::Prompt {
-                                super::display::draw_close_prompt(self.snapshot);
-                                display.fill_rect(x, y, width, height, TRUSTED.background)?;
-                                display.present_at(x, y, WIDTH, self.snapshot)?;
-                            } else {
-                                let (buffer_width, buffer_height) =
-                                    (super::scale::buffer(width), super::scale::buffer(height));
-                                let drawn = self.drawn[slot];
-                                let stretched = drawn.stretched(Point(width, height));
-                                let length = if stretched {
-                                    drawn.length()
-                                } else {
-                                    (buffer_width * buffer_height * 4) as usize
-                                };
-                                let frame = match self.store.as_ref() {
-                                    Some(store) => store.frame(slot),
-                                    None => Some(self.windows[slot].as_slice()),
-                                };
-                                let frame = frame.filter(|frame| frame.len() >= length);
-                                // `APPS[0]` is the system terminal.
-                                let selected = if managed.desktop.dock_apps[slot] == Some(0) {
-                                    super::theme::terminal()
-                                } else {
-                                    palette()
-                                };
-                                if let Some(fill) = slot_fill(
-                                    trusted,
-                                    &selected,
-                                    frame.is_some(),
-                                    super::scale::percent() != 100,
-                                ) {
-                                    let content = Rect(x, y, width, height);
-                                    let (wide, high) = match frame {
-                                        Some(_) => (buffer_width, buffer_height),
-                                        None => (0, 0),
-                                    };
-                                    display.fill_beyond(content, wide, high, fill);
-                                }
-                                if let Some(frame) = frame {
-                                    if stretched {
-                                        display.present_stretched(
-                                            Rect(x, y, width, height),
-                                            (drawn.width, drawn.height),
-                                            &frame[..length],
-                                        )?;
-                                    } else {
-                                        display.present_at(x, y, buffer_width, &frame[..length])?;
-                                    }
-                                }
-                            }
-                        }
+                    if Some(slot) != dialog {
+                        self.draw_window(display, slot, damage)?;
                     }
                 }
+                let Some(managed) = self.managed.as_mut() else {
+                    return Ok(());
+                };
                 // Components float above the windows, unless a full-screen
                 // window covers them; then only its indicator shows.
                 let covered = managed.layout.fullscreen_top();
@@ -4292,12 +4110,6 @@ mod target {
                 {
                     draw_indicator(display, managed, slot)?;
                 }
-                if let Some(notice) = managed.notice.as_ref() {
-                    let Rect(x, y, w, h) = notice.rect;
-                    display.fill_rect(x, y, w, h, palette().surface_raised)?;
-                    // A glyph the font lacks must not stop the compositor.
-                    let _ = display.text_in(x + 12, y + 6, w - 24, notice.text(), palette().text);
-                }
                 if let Some(menu) = managed.menu.as_ref() {
                     let Rect(x, y, w, h) = managed.desktop.apps_rect();
                     if covered.is_none() && managed.desktop.shown(AppsId) {
@@ -4307,13 +4119,35 @@ mod target {
                             menu.button_state(managed.layout.cursor(), rect),
                         )?;
                     }
-                    if menu.visible {
-                        let rect =
-                            menu.menu_rect(managed.desktop.apps_rect(), managed.desktop.output());
-                        Managed::paint_menu(&managed.desktop, display, menu, rect)?;
+                }
+                // A system dialog lies above all of that, and the desktop is
+                // dark around it (ADR-0070): no app can do the same.
+                if let Some(slot) = dialog {
+                    if covering != dialog && !managed.wifi_asks() {
+                        display.veil()?;
                     }
+                    self.draw_window(display, slot, damage)?;
+                }
+                let Some(managed) = self.managed.as_mut() else {
+                    return Ok(());
+                };
+                if let Some(notice) = managed.notice.as_ref() {
+                    let Rect(x, y, w, h) = notice.rect;
+                    display.fill_rect(x, y, w, h, palette().surface_raised)?;
+                    // A glyph the font lacks must not stop the compositor.
+                    let _ = display.text_in(x + 12, y + 6, w - 24, notice.text(), palette().text);
+                }
+                if let Some(menu) = managed.menu.as_ref()
+                    && menu.visible
+                {
+                    let rect =
+                        menu.menu_rect(managed.desktop.apps_rect(), managed.desktop.output());
+                    Managed::paint_menu(&managed.desktop, display, menu, rect)?;
                 }
                 if let Some(place) = managed.wifi_place() {
+                    if managed.wifi_asks() {
+                        display.veil()?;
+                    }
                     super::wifi_paint::draw(display, &managed.wifi, place)?;
                 }
                 if let Some(panel) = managed.trial.as_ref() {
@@ -4326,6 +4160,241 @@ mod target {
                 display.pointer(x, y, shape, colours.background, colours.text_bright);
                 Ok(())
             })
+        }
+
+        /// Draw a window with its frame and title bar, as far as `damage` touches it.
+        fn draw_window(
+            &mut self,
+            display: &Display,
+            slot: usize,
+            damage: Rect,
+        ) -> Result<(), Error> {
+            let Some(managed) = self.managed.as_mut() else {
+                return Ok(());
+            };
+            let Point(width, height) = managed.layout.extent(slot);
+            let title = managed.titles[slot]
+                .as_ref()
+                .map_or("Window", Title::as_str);
+            let bar = managed.layout.title_height(slot);
+            if let Some(Point(x, y)) = managed.layout.origin(slot) {
+                // The compositor's border around the whole window
+                // (ADR-0024 sections 2 and 4), outside the client's
+                // pixels; full screen has none.
+                let trusted = managed.trusted & (1 << slot) != 0;
+                if bar != 0 {
+                    let style = super::theme::style();
+                    let shape = super::window_style::Frame::new(
+                        style.corner_radius,
+                        style.window_shadow,
+                        trusted,
+                        managed.layout.state(slot) == WindowState::Normal,
+                        super::scale::percent(),
+                    );
+                    let selected = palette();
+                    let colours = decoration(trusted, &selected);
+                    #[cfg(feature = "test-glass")]
+                    let frame_start = clock_get()?;
+                    display.window_frame(
+                        Rect(x, y, width, bar + height),
+                        shape,
+                        if trusted {
+                            TRUSTED.accent
+                        } else {
+                            colours.surface_raised
+                        },
+                        colours.surface,
+                    )?;
+                    #[cfg(feature = "test-glass")]
+                    super::theme::FRAME_NS.store(
+                        clock_get()?.saturating_sub(frame_start),
+                        core::sync::atomic::Ordering::Relaxed,
+                    );
+                }
+                if bar != 0 && damage.intersect(Rect(x, y, width, TITLE)).is_some() {
+                    let focused = managed.layout.focus() == Some(slot);
+                    // A trusted window (the file dialog, ADR-0037)
+                    // keeps the trusted colours whatever the theme.
+                    let selected = palette();
+                    let colours = decoration(trusted, &selected);
+                    let title_bg = if focused {
+                        colours.surface_raised
+                    } else {
+                        colours.surface
+                    };
+                    // Reuse the same background for icon holes. Trusted
+                    // titles never consult a wallpaper or theme wash.
+                    let background = |rect: Rect| -> Result<bool, Error> {
+                        if trusted {
+                            let Rect(x, y, w, h) = rect;
+                            display.fill_rect(x, y, w, h, title_bg)?;
+                            Ok(false)
+                        } else {
+                            managed
+                                .desktop
+                                .panel(display, rect, super::desktop::TITLE, title_bg)
+                        }
+                    };
+                    background(Rect(x, y, width, TITLE))?;
+                    if focused && !trusted {
+                        display.fill_rect(x, y + TITLE - 2, width, 2, selected.accent)?;
+                    }
+                    let buttons = managed.layout.buttons(slot);
+                    let hover = managed.title_hover().filter(|h| h.0 == slot);
+                    let hot = hover.map(|h| h.1);
+                    if let Some((_, index, Rect(left, top, w, _))) = hover {
+                        let fill = if index == 0 {
+                            colours.error
+                        } else {
+                            colours.accent
+                        };
+                        display.fill_rect(left + 1, top + 3, w - 2, 17, fill)?;
+                    }
+                    // The palette guarantees both hover fills contrast with background.
+                    let ink = |index| {
+                        if hot == Some(index) {
+                            colours.background
+                        } else {
+                            colours.text
+                        }
+                    };
+                    if managed.layout.maximizable(slot) {
+                        // Maximize: a box, or two stacked boxes to restore.
+                        let left = x + width - 28;
+                        let outline = |x: u32, y: u32, w: u32, h: u32| {
+                            let colour = ink(1);
+                            display.fill_rect(x, y, w, 1, colour)?;
+                            display.fill_rect(x, y + h - 1, w, 1, colour)?;
+                            display.fill_rect(x, y, 1, h, colour)?;
+                            display.fill_rect(x + w - 1, y, 1, h, colour)
+                        };
+                        if managed.layout.state(slot) == WindowState::Normal {
+                            outline(left, y + 7, 9, 9)?;
+                        } else {
+                            outline(left + 2, y + 5, 7, 7)?;
+                            if hot == Some(1) {
+                                display.fill_rect(left, y + 9, 7, 7, colours.accent)?;
+                            } else {
+                                background(Rect(left, y + 9, 7, 7))?;
+                            }
+                            outline(left, y + 9, 7, 7)?;
+                        }
+                    }
+                    if trusted {
+                        // The trusted marker: an accent bar and the
+                        // word "System" in the accent (never colour
+                        // alone, ADR-0024 section 4), which no app
+                        // can put in a title bar.
+                        display.fill_rect(x, y, TRUSTED_MARK, TITLE, TRUSTED.accent)?;
+                        let mark = super::i18n::text("window-trusted-mark");
+                        let room = managed.layout.title_room(slot, TRUSTED_MARK + 4);
+                        let mark_width = (mark.chars().count() as u32 * 8 + 8).min(room);
+                        display.text_in(
+                            x + TRUSTED_MARK + 4,
+                            y + 4,
+                            mark_width,
+                            mark,
+                            TRUSTED.accent,
+                        )?;
+                        display.text_in(
+                            x + TRUSTED_MARK + 4 + mark_width,
+                            y + 4,
+                            room - mark_width,
+                            title,
+                            TRUSTED.text,
+                        )?;
+                    } else {
+                        display.text_in(
+                            x + 4,
+                            y + 4,
+                            managed.layout.title_room(slot, 4),
+                            title,
+                            colours.text,
+                        )?;
+                    }
+                    if buttons >= 2 {
+                        let minimize = managed.layout.minimize_index(slot);
+                        display.fill_rect(
+                            x + width - (minimize + 1) * 16 + 4,
+                            y + 14,
+                            8,
+                            2,
+                            ink(minimize),
+                        )?;
+                    }
+                    if managed.layout.has_permissions(slot) {
+                        // A padlock: the app's Permissions page
+                        // (ADR-0037 section 5), drawn here so no app
+                        // can hide or fake it.
+                        let left = x + width - buttons * 16 + 4;
+                        let ink = colours.text;
+                        display.fill_rect(left, y + 10, 9, 7, ink)?;
+                        display.fill_rect(left + 1, y + 5, 1, 5, ink)?;
+                        display.fill_rect(left + 7, y + 5, 1, 5, ink)?;
+                        display.fill_rect(left + 2, y + 4, 5, 1, ink)?;
+                        background(Rect(left + 4, y + 12, 1, 3))?;
+                    }
+                    for row in 0..8 {
+                        for dx in [row, 7 - row] {
+                            display.fill_rect(x + width - 12 + dx, y + 8 + row, 2, 1, ink(0))?;
+                        }
+                    }
+                }
+                let y = y + bar;
+                if damage.intersect(Rect(x, y, width, height)).is_some() {
+                    if self.visible[slot] == WindowView::Prompt {
+                        super::display::draw_close_prompt(self.snapshot);
+                        display.fill_rect(x, y, width, height, TRUSTED.background)?;
+                        display.present_at(x, y, WIDTH, self.snapshot)?;
+                    } else {
+                        let (buffer_width, buffer_height) =
+                            (super::scale::buffer(width), super::scale::buffer(height));
+                        let drawn = self.drawn[slot];
+                        let stretched = drawn.stretched(Point(width, height));
+                        let length = if stretched {
+                            drawn.length()
+                        } else {
+                            (buffer_width * buffer_height * 4) as usize
+                        };
+                        let frame = match self.store.as_ref() {
+                            Some(store) => store.frame(slot),
+                            None => Some(self.windows[slot].as_slice()),
+                        };
+                        let frame = frame.filter(|frame| frame.len() >= length);
+                        // `APPS[0]` is the system terminal.
+                        let selected = if managed.desktop.dock_apps[slot] == Some(0) {
+                            super::theme::terminal()
+                        } else {
+                            palette()
+                        };
+                        if let Some(fill) = slot_fill(
+                            trusted,
+                            &selected,
+                            frame.is_some(),
+                            super::scale::percent() != 100,
+                        ) {
+                            let content = Rect(x, y, width, height);
+                            let (wide, high) = match frame {
+                                Some(_) => (buffer_width, buffer_height),
+                                None => (0, 0),
+                            };
+                            display.fill_beyond(content, wide, high, fill);
+                        }
+                        if let Some(frame) = frame {
+                            if stretched {
+                                display.present_stretched(
+                                    Rect(x, y, width, height),
+                                    (drawn.width, drawn.height),
+                                    &frame[..length],
+                                )?;
+                            } else {
+                                display.present_at(x, y, buffer_width, &frame[..length])?;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
         }
 
         /// The meter's table after each key, and one line on the serial port.

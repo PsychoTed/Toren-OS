@@ -46,7 +46,7 @@ pub fn run(start: &Startup<'_>) {
             Rejection::Contrast,
         ),
         (
-            "[theme]\nid=\"bad\"\nbase=\"night\"\n[colors]\naccent=\"#56C8E8\"",
+            "[theme]\nid=\"bad\"\nbase=\"night\"\n[colors]\naccent=\"#D99A45\"",
             Rejection::ReservedColour,
         ),
         (

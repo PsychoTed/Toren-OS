@@ -208,7 +208,7 @@ file, 128 bytes per string. Use UTF-8, one assignment per line, double quotes
 without escapes and optional `#` comments. Duplicate sections, duplicate
 keys and unknown fields are invalid. Only `id` and `base` are required.
 Omit colours or use `"inherit"` to retain the bundled role. This also keeps
-Night's protected accent and console hint unchanged.
+Night's console hint unchanged, which a custom colour could not have.
 
 ```toml
 [theme]
@@ -225,7 +225,7 @@ surface_raised = "#2A241B"    # window title bars, focused items
 text           = "#E8DCC8"
 text_bright    = "#FFFFFF"
 text_dim       = "#9A8C78"    # hints only
-accent         = "#E8A33C"    # focus, selection, logo
+accent         = "#F2D36B"    # focus, selection, logo
 ok             = "#7BC67B"
 warning        = "#F2C14E"
 error          = "#FF6B6B"
@@ -267,8 +267,9 @@ The implemented modes are `wallpaper` and `off`. The design reserves `live` and
 
 The settings service checks a complete candidate before writing. It rejects insufficient
 contrast (4.5:1, or 7:1 in High Contrast) and explicit colour overrides or tints within
-an OKLab distance of 0.10 from the system marker (ΔE_OK must be at least 0.10). Bundled Night retains its original accent
-and console hint exception. In Night, status colours are checked on the terminal background,
+an OKLab distance of 0.10 from the system's gold, `#D99A45` (ΔE_OK must be at least 0.10): only system dialogs
+have that frame (ADR-0070), so an amber accent has to be clearly lighter, yellower or redder. Bundled Night keeps its
+console hint exception. In Night, status colours are checked on the terminal background,
 ordinary text and accent on all three surfaces and menu hints on the raised surface.
 Day and High Contrast also check dim text and status colours on every surface.
 The terminal's colours are checked on the terminal's background only, and the report names them

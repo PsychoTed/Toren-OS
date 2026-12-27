@@ -24,6 +24,7 @@ prints its semantic tree after every frame that changed it.
    powerbox grants notes.txt again by its object number.
 6. The app's Permissions page opens and lists notes.txt; while it shows,
    the app exits and the powerbox's exit thread revokes its grants at once.
+7. The desktop is dark while a dialog is in front, and not after (ADR-0070).
 
 Usage: apps/powerbox/check-qemu.py ISO [--qemu qemu-system-x86_64] [--screenshot PNG]
 """
@@ -55,6 +56,11 @@ def flagged(transcript):
         return None
     return [(role, name, set(flags.split()))
             for role, name, flags in FLAGGED.findall(found[-1].decode())]
+
+
+# The system's own colour (ADR-0070), and what is left of white behind a system dialog.
+SYSTEM_GOLD = bytes.fromhex("d99a45")
+VEILED_WHITE = 60
 
 
 def tree(transcript):
@@ -94,8 +100,8 @@ def press_early(guest, press, done, chosen):
         raise ValueError(f"a held press picked: {chosen.decode()}")
 
 
-def check_trust_border(monitor):
-    """Locate the long horizontal strokes independently of the dialog position."""
+def screen(monitor):
+    """(width, height, RGB bytes) of the whole screen"""
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "dialog.ppm"
         calc.qmp(monitor, "screendump", {"filename": str(path), "format": "ppm"})
@@ -103,7 +109,28 @@ def check_trust_border(monitor):
     width, height = map(int, size.split())
     if magic != b"P6" or maximum != b"255" or len(data) != width * height * 3:
         raise ValueError("invalid dialog screenshot")
-    marker = bytes.fromhex("56c8e8")
+    return width, height, data
+
+
+def check_desktop(monitor, dark):
+    """The bottom 40 rows, which no dialog reaches: the wallpaper, and the dock with its white
+    and coloured icons. Behind a dialog nothing there may be brighter than white after the
+    compositor's veil (user/gui-control-server/src/veil.rs)."""
+    deadline = time.monotonic() + 20
+    while True:
+        width, height, data = screen(monitor)
+        brightest = max(data[(height - 40) * 3 * width:])
+        if (brightest <= VEILED_WHITE) == dark:
+            return
+        if time.monotonic() > deadline:
+            raise ValueError(f"desktop dark={dark} expected, brightest channel {brightest}")
+        time.sleep(0.5)
+
+
+def check_trust_border(monitor):
+    """Locate the long horizontal strokes independently of the dialog position."""
+    width, height, data = screen(monitor)
+    marker = SYSTEM_GOLD
     rows = [data[i:i + 3 * width] for i in range(0, len(data), 3 * width)]
     lines = [i for i, row in enumerate(rows) if marker * 128 in row]
     if not lines:
@@ -173,6 +200,8 @@ def check(args, monitor):
             print("Powerbox: the dialog lists /user (Documents/, notes.txt)")
             guest.wait(lambda t: b"powerbox: ready" in t)
             confirm = confirm_button(transcript, check_trust_border(monitor))
+            check_desktop(monitor, dark=True)
+            print("Powerbox: the desktop is dark around the dialog")
             if args.screenshot:
                 calc.qmp(monitor, "screendump", {"filename": os.path.abspath(args.screenshot),
                                                  "format": "png"})
@@ -237,6 +266,12 @@ def check(args, monitor):
             guest.wait(lambda t: b"powerbox: app exited, grants revoked" in t, timeout=30)
             print("Powerbox: the Permissions page lists notes.txt; "
                   "the app's exit revokes its grants while the page shows")
+            check_desktop(monitor, dark=True)
+            # The page is as new as any dialog: it hears no key for half a second.
+            time.sleep(1)
+            calc.key(monitor, "esc")
+            check_desktop(monitor, dark=False)
+            print("Powerbox: the desktop gets its light back when the page closes")
             return True
         except ValueError:
             sys.stderr.buffer.write(bytes(transcript[-4000:]))

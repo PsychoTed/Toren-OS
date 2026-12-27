@@ -1,6 +1,6 @@
 # ADR-0043: A theme may change how Toren looks, but never what the user can trust
 
-- **Status:** Decided (John, 2026-12-22)
+- **Status:** Decided (John, 2026-12-22). Supplemented by [ADR-0070](0070-apps-draw-their-own-header-the-system-is-gold.md) (the marker is gold now, no longer Night's accent)
 - **Type:** Security policy
 - **Supplements:** [ADR-0024](0024-window-decorations.md), [ADR-0025](0025-secure-attention-key-and-display-path.md), [ADR-0028](0028-settings-storage-and-themes.md), [ADR-0031](0031-desktop-shell-layout-glass-and-workspaces.md), [ADR-0037](0037-powerbox-file-open-and-save.md)
 - **Date:** 2026-12-22

@@ -213,7 +213,7 @@ fn oklab(rgb: [u8; 3]) -> [i64; 3] {
 }
 fn reserved(colour: [u8; 3]) -> bool {
     let lab = oklab(colour);
-    [NIGHT.accent].into_iter().any(|marker| {
+    [super::SYSTEM_GOLD].into_iter().any(|marker| {
         lab.into_iter()
             .zip(oklab(marker))
             .map(|(a, b)| (a - b).pow(2))
@@ -260,8 +260,8 @@ pub struct Style {
 }
 
 impl Appearance {
-    /// Resolve only complete typed settings. Night's original accent is also
-    /// the fixed trusted mark, so the distance rule applies to explicit RGBs.
+    /// Resolve only complete typed settings. The distance rule (ADR-0070)
+    /// applies to explicit RGBs; the bundled themes are checked by a test.
     pub fn resolve(v: &Values) -> Result<Self, Status> {
         Self::diagnose(v, &mut 0)
     }
@@ -653,7 +653,7 @@ mod tests {
         assert_eq!(ground(&[day, own("#FFFFFF")]), Err(Status::Contrast));
         assert_eq!(ground(&[own("#303848")]), Err(Status::Contrast));
         assert_eq!(
-            ground(&[(Key::TerminalAccent, "#55C8E8")]),
+            ground(&[(Key::TerminalAccent, "#D89A45")]),
             Err(Status::ReservedColour)
         );
         // High Contrast also holds in the terminal.
@@ -677,17 +677,20 @@ mod tests {
     #[test]
     fn perceptual_marker_margin() {
         // Adjacent sRGB codes straddle the threshold in reference OKLab.
-        assert!(!reserved([86, 164, 232])); // 0.100696
-        assert!(reserved([86, 165, 232])); // 0.097928
-        for colour in ["#36C8EC", "#4ABEF0", "#56C8E8"] {
+        assert!(!reserved([217, 193, 69])); // 0.100120
+        assert!(reserved([217, 192, 69])); // 0.097530
+        for colour in ["#E8A33C", "#FFB000", "#D99A45"] {
             for key in [Key::OverrideAccent, Key::GlassTint] {
                 let mut v = defaults();
                 v[key as usize] = key.parse(colour).unwrap();
                 assert_eq!(Appearance::resolve(&v), Err(Status::ReservedColour));
             }
         }
-        for accent in [crate::DAY.accent, crate::HIGH_CONTRAST.accent] {
-            assert!(!reserved(accent));
+        // No colour of a bundled theme looks like the system's, not even a warning.
+        for theme in Theme::ALL {
+            for colour in terminal_roles(theme.palette()) {
+                assert!(!reserved(colour), "{theme:?} {colour:?}");
+            }
         }
     }
     #[test]
@@ -705,8 +708,8 @@ mod tests {
         assert!(Key::GlassMode.parse("gpu").is_none());
         let mut v = defaults();
         for (s, status) in [
-            ("#56C8E8", Status::ReservedColour),
-            ("#55C8E8", Status::ReservedColour),
+            ("#D99A45", Status::ReservedColour),
+            ("#D89A45", Status::ReservedColour),
             ("#10141C", Status::Contrast),
         ] {
             v[Key::OverrideAccent as usize] = Key::OverrideAccent.parse(s).unwrap();
