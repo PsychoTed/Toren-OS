@@ -1,6 +1,6 @@
 # ADR-0058: An installed Toren is updated without erasing the disk
 
-- **Status:** Decided (John, 2026-12-23): the design and its order, starting with step 1. Decided before step 3 (John, 2026-12-24): a running Toren may write the slot it does not run from, after the user has approved each time (section 4), and John alone keeps the private signing key, offline on a USB stick (section 5)
+- **Status:** Decided (John, 2026-12-23): the design and its order, starting with step 1. Decided before step 3 (John, 2026-12-24): a running Toren may write the slot it does not run from, after the user has approved each time (section 4), and John alone keeps the private signing key, offline on a USB stick (section 5). Decided (John, 2026-12-27): updates over the network from GitHub Releases, with a second, weaker key that only says which version is the latest (section 8; the points marked *proposed* there are not decided yet)
 - **Type:** Architecture, security policy
 - **Supplements:** [ADR-0005](0005-limine.md), [ADR-0009](0009-post-quantum-cryptography.md), [ADR-0038](0038-filesystem-layout-and-volume-names.md) section 3, [BOOT.md](../BOOT.md) "A/B updates"
 - **Date:** 2026-12-23
@@ -153,8 +153,8 @@ updates close the way through the network and through a forged file. The way thr
 3. **The network.** The signatures make the file safe also over plain http. What http does not give is secrecy about which version is
    fetched, and an attacker can hide that a newer one exists. So the server also publishes a signed and dated
    "this is the latest", and Toren says when that is too old, as TUF does \[7]. The check sends no identity
-   and is off until the user has turned it on. GitHub's downloads need https, which Toren does not have yet, so this
-   step waits for TLS or for a server of our own.
+   and is off until the user has turned it on. Toren has had TLS since 2026-12-23 ([ADR-0059](0059-tls-for-programs.md)), so the files can lie on
+   GitHub. Section 8 has the design.
 
 ### 7. BIOS and Raspberry Pi
 
@@ -164,6 +164,87 @@ updates close the way through the network and through a forged file. The way thr
 - **Raspberry Pi 5:** the same slots. The first partition also holds the Pi's firmware files and U-Boot, which are not in a slot
   and which an update leaves alone. Toren has no installer for ARM, so a card has to be made with the new layout once.
   Until then it is updated as today: copy the new files to the boot partition on another computer.
+
+### 8. The network: a second key that can only say "this is the latest"
+
+*Decided (John, 2026-12-27):* the files lie on GitHub Releases. The check is off until the user turns it on, and sends no identity. John's offline
+key signs every update, as in section 5. A second, weaker key on GitHub signs only a dated "this is the latest". John's key comes first,
+since nothing can be installed without it. *Not built.*
+
+**Why a second key.** The signature on an update says that it is genuine, not that it is the newest. Somebody who controls what Toren gets can go on
+serving last year's version, whose holes are known. Only a statement that is renewed all the time shows that, and
+the main key cannot sign one every day without being online.
+
+| | Main key | Notice key |
+|---|---|---|
+| Lies | Offline, with John | In GitHub, as a secret that only one workflow on `main` can read |
+| Signs | Update files | The notice, every day |
+| Trusted by | `updater` | The program that checks, and never by `updater` |
+| Stolen | The thief can make Toren run anything | The thief can hide a new version (below) |
+
+**The notice** has a fixed size, and says only: product, architecture, the latest version with its commit time and the SHA-384 of its signed head, and the
+time it was signed. It has no text, no address and no command, so nobody can use it to show the user a message or to send Toren somewhere else.
+It has the same two signature algorithms as an update, but signs a different kind of record, under a context of its own: a notice can never
+be read as an update, even if the keys were mixed up.
+
+**What Toren does:**
+
+1. Once a day, at a random time, it fetches the notice. Everyone asks for the same address. The question holds no version, machine name, number or cookie.
+2. If the notice names a newer version, it fetches that file's head (36 KiB) and checks **the main key's** two signatures on it. Only
+   then is the user told. So a thief with the notice key cannot even make Toren announce a version that does not exist.
+3. When the user asks for it, the file is fetched into memory and goes the way of a file from a stick (section 4): `updater` checks it, the user
+   approves, and the idle slot is written. Nothing is downloaded or installed by itself.
+
+The program that fetches has the network and room for the file, but not the slot. `updater` has the slot, but not the network.
+Both keep the rights they have today, and an app gets neither.
+
+**How old the notice may be.** *Proposed: 7 days,* with one signed every day. Toren then says that it cannot know whether there is a newer version, when it last could, and
+that somebody may be hiding one. The rules:
+
+- The warning comes when the newest right notice is more than 7 days old and Toren has tried to get a newer one. A computer that was off for a month
+  checks first. That Toren gets no answer counts in the same way as an old notice, since blocking is easier than replaying.
+- Seven days, because a scheduled run on GitHub can be late or left out \[9], so one or two missed days must not alarm anybody. A warning that is often
+  false is soon ignored. For comparison, Sigstore's daily one is valid for about a week \[10], and PyPI's plan says one day \[11].
+- Toren remembers the time of the newest notice on the encrypted disk, and accepts no older one. A clock that is behind that time is
+  wrong. A notice from more than one day ahead is refused, or a thief could sign one for the year 2099 that shuts out the real ones.
+- An old notice never stops an update file that the user already has. It only changes what Toren says.
+
+**If the notice key is stolen,** or somebody takes over the GitHub account. To use the key the thief must also be able to answer in GitHub's place.
+
+| Can | Cannot |
+|---|---|
+| Hide a new version without the 7-day warning, for as long as they keep signing | Install or change anything, or make Toren announce a version that the main key has not signed |
+| Offer a genuine version between the running one and the latest | Offer one older than the running one: `updater` refuses it |
+| Take the notices or files away, which gives the warning after 7 days | See who asks, unless they also run the servers |
+
+It ends with a new notice key, whose public half comes with the next release, signed by the main key. A computer from which the thief hides that release
+has to get it from a stick. So a release that closes a serious hole is also announced in other places than Toren itself.
+
+**The workflow on GitHub.**
+
+- The secret is in an environment that only `main` may use \[12]. The signing tool is built in a job without it, so that no build script of
+  a library runs beside the key.
+- It looks for the highest release whose file has the main key's signatures, checked with the public key. Nobody types a version, and a
+  release without a right file is never called the latest.
+- The notice and the files are attachments of releases. The notice has a release with a fixed name, since GitHub's own "latest release" can
+  also be a driver VM or a hardware test.
+- GitHub turns scheduled runs off after 60 days without activity in the repository \[9]. Then the notices stop, and Toren warns. That is also right:
+  nobody is looking after it.
+- John makes the notice key too, with `sign-update`. Losing it is no disaster, so it needs no paper. Whoever writes the code never sees it.
+
+**What GitHub sees:** the computer's public address, when it asks, and which version it downloads. It is the same as for anyone who downloads the
+file in a browser. The switch in Settings says so.
+
+**Not solved:**
+
+- The time servers' answers are not signed (ADR-0056). Somebody who controls the network can hold the clock back, but not to before the newest notice that
+  Toren has seen, and TLS still keeps them from giving false answers. They can hide a new version for longer than 7 days that way. NTS would close it.
+- Somebody with John's GitHub account can also change the source code. The main key helps only if what John signs is built from a commit that he
+  trusts, on his own computer and not on GitHub.
+- On a disk with Secure Boot (BOOT.md) the update must also hold a Limine signed for it. How the release has both kinds has to be settled when this is built.
+- How the user approves in the desktop. Today the question is asked only in the text console. It must be a window that only the system can draw.
+
+**To be done first:** John's main key, and the lowest security version on the encrypted disk (step 3 below). With the network, holes in old versions matter more.
 
 ## Order
 
@@ -196,12 +277,15 @@ updates close the way through the network and through a forged file. The way thr
    - *Not built:* the lowest security version is only compared with the running version's, not yet kept on the encrypted disk. It
      matters when a user goes back to the previous version and installs from there, and has to be there before the number is first raised.
    - *Not done:* no public key is in the source yet, so a Toren built today trusts no update file and says so.
-4. **The network.**
+4. **The network** (section 8). *Decided 2026-12-27, not built.* It starts when John's key is there and the desktop's new look and Wi-Fi menu are done.
 5. **Verified boot, and return after failed starts without a key press** (0.8).
 
 The rules for TFS in section 3 apply from step 1.
 
 ## Tests
+
+For step 4, against a server of the test's own: an old, a future, a changed and a missing notice, one signed with the main key and an update signed with the
+notice key, a named version without a right file, a download cut short, and that nothing is asked for while the switch is off.
 
 In QEMU, for each step: files, settings and the unlock password survive an update, and the TFS partition is unchanged byte for byte by
 an update from the stick. QEMU is stopped at each write, and the next start is the old or the new version (in step 1 and the conversion:
@@ -227,6 +311,9 @@ tried: real firmware, U-Boot, BIOS, loss of power.
 - **LMS or ML-DSA alone,** as CNSA 2.0 has it. Considered in ADR-0009 and CRYPTO.md.
 - **TUF as a whole.** Made for many publishers and a repository of many packages. We have one publisher and one file.
   We take its dated "latest" and reconsider it if there are more publishers.
+- **The main key signs the notice too,** say for a month at a time. No key on GitHub at all. But then a new version can be hidden for a month, John has to
+  sign on time for ever, and a late signature warns every user for nothing.
+- **Only TLS, without a notice.** It stops the owner of a Wi-Fi network, but not somebody who has taken over the GitHub account.
 
 ## Consequences and accepted drawbacks
 
@@ -248,3 +335,7 @@ tried: real firmware, U-Boot, BIOS, loss of power.
 6. Project Eleven, "The State of Post-Quantum Cryptography in Rust" (2025-07-31), https://www.projecteleven.com/blog/the-state-of-post-quantum-cryptography-in-rust-the-belt-is-vacant
 7. The Update Framework, specification, https://theupdateframework.github.io/specification/latest/
 8. Limine 11.4.1, `CONFIG.md`, `common/lib/bli.c` and `common/lib/config.c`, https://github.com/limine-bootloader/limine
+9. GitHub, "Events that trigger workflows", `schedule`, https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows
+10. Sigstore's TUF repository (timestamp role, read on 2026-12-27), https://tuf-repo-cdn.sigstore.dev
+11. PEP 458, "Secure PyPI downloads with signed repository metadata", https://peps.python.org/pep-0458/
+12. GitHub, "Deployments and environments", https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments

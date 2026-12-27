@@ -122,7 +122,8 @@ how the post-quantum key types and signatures are encoded and verified.
 
 Repository checks occur before an update is activated. Every boot still
 checks the selected slot against its signed manifest and the local minimum
-security version. The choice of update metadata format remains open.
+security version. For updates over the network, [ADR-0058](adr/0058-updates-without-erasing-the-disk.md) section 8 takes TUF's dated
+"this is the latest" as one small signed record of our own, and not TUF as a whole.
 
 ## Versions: installed, confirmed and minimum allowed
 
@@ -218,8 +219,6 @@ whole design in [ADR-0062](adr/0062-devices-reach-only-their-drivers-memory.md).
 - Exact criterion for "successful boot" in A/B (determines when a slot becomes G).
 - Limine is kept until a concrete need to replace it arises (e.g. if signature verification in
   the first stage proves necessary, since Limine today only verifies hash).
-- Update format: own manifest or TUF (The Update Framework)? TUF handles key rotation and
-  freeze attacks and is worth evaluating.
 
 ## x86 timer calibration
 
