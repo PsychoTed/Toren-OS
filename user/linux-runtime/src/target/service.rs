@@ -10,8 +10,8 @@
 use super::bus::AppBus;
 use super::host::{FileService, PickKey};
 use super::link::{
-    ACCESS, CHANGED, DOOR, LAST, LOST, MAP, MAP_REQUEST, MORE, PIECE, REFUSED, REST, SIGNAL,
-    STARTED, WATCHED, map_request, message, number, read,
+    ACCESS, CHANGED, DIRECT, DOOR, LAST, LOST, MAP, MAP_REQUEST, MORE, PIECE, REFUSED, REST,
+    SIGNAL, STARTED, WATCHED, map_request, message, number, read,
 };
 use super::lock::{Lock, new_notification};
 use super::memory::Object;
@@ -386,6 +386,20 @@ impl Service {
                     self.update_doors(process);
                     for (cap, door) in answer.caps.iter_mut().zip(doors) {
                         *cap = Some(door);
+                    }
+                }
+            }
+            DIRECT => {
+                let pipe = u64::from_le_bytes(payload.try_into().ok()?);
+                // Without the capabilities the program goes on as before.
+                if let Ok((memory, other)) = self.group.join(process, pipe) {
+                    let memory = memory.share();
+                    let other = self.places.get(&other).map(|other| {
+                        let wake = other.wake.0;
+                        wake.derive(rights::SEND, flags::TRANSFERABLE)
+                    });
+                    if let (Ok(memory), Some(Ok(other))) = (memory, other) {
+                        answer.caps = [Some(memory), Some(other), None, None];
                     }
                 }
             }

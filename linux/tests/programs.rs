@@ -967,6 +967,8 @@ fn busybox_shell() {
         "sleep 100 & kill $!; sleep 0.2; wait $!; echo $?",
         "timeout 0.05 sleep 100; echo $?",
         "seq 100000 | head -n 1; echo $?",
+        // It writes often enough to get memory for the pipe, is quiet while the reader sleeps, and ends.
+        "(i=0; while [ $i -lt 90 ]; do echo $i; i=$((i + 1)); done; while [ $i -lt 30000 ]; do i=$((i + 1)); done) | cat | wc",
         "yes 2>/dev/null | head -n 2",
         "seq 5 | while read n; do echo \"<$n>\"; done",
         "find . -name 'p*' | sort | xargs grep -n are",

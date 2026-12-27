@@ -5,8 +5,8 @@
 //! What the files hold comes straight from Toren's file service, for which every program has the same
 //! capability. The service for the programs only knows what is open, held and locked.
 
-use super::NOT_STARTED;
 use super::host::{FileService, Folders};
+use super::{NOT_STARTED, direct};
 use crate::files::Disk;
 use crate::text::label;
 use alloc::boxed::Box;
@@ -19,8 +19,8 @@ use libtoren::{
 use toren_linux::shared::{Channel, FileAccess, Member, add_entries, enter, is_of_group};
 use toren_linux::{
     About, Children, Entry, Files, HostError, Info, Kind, Known, Lock, LockOwner, Metadata,
-    Namespaces, News, Node, OpenFile, OpenState, Opened, Processes, Session, Status, Target, Walk,
-    walk_one,
+    Namespaces, News, Node, OpenFile, OpenState, Opened, Pipe, Processes, Session, Status, Target,
+    Walk, walk_one,
 };
 
 const PROTOCOL: u16 = 0x4C58;
@@ -50,6 +50,9 @@ pub const MAP_REQUEST: usize = 25;
 /// folders, instead of those for the folders themselves. The service keeps them in step with what the process holds. Without
 /// capabilities if one is missing.
 pub const DOOR: u32 = 8;
+/// The memory of a pipe (u64) that an answer offered, and what wakes the process at its other end, as capabilities. Without them
+/// if there is none any more.
+pub const DIRECT: u32 = 9;
 
 /// In a process's notification: there may be something for a thread that waits.
 pub const CHANGED: u64 = 1;
@@ -59,6 +62,8 @@ pub const SIGNAL: u64 = 2;
 pub const WATCHED: u64 = 4;
 /// From another thread of the same process: this thread can go on.
 pub const GO_ON: u64 = 8;
+/// From another program: there is something new in the memory of a pipe. The service knows nothing of it.
+pub const DIRECT_NEWS: u64 = 16;
 
 /// Put a message together. The parts fit in one ([`PIECE`]).
 pub fn message<'a>(
@@ -218,6 +223,17 @@ impl Channel for Link {
             }
         }
     }
+
+    type Direct = direct::Shared;
+
+    fn join(&mut self, pipe: Pipe) -> Option<direct::Shared> {
+        let mut got = [None, None];
+        self.ask(DIRECT, &[&pipe.to_le_bytes()], None, |_, caps| {
+            got = [caps.next(), caps.next()].map(|cap| cap.map(OwnedHandle::from_received));
+        });
+        let [memory, other] = got;
+        direct::Shared::new(memory?, other?)
+    }
 }
 
 /// The program's [`Files`] and [`Processes`]. For its pipes, `member` is enough.
@@ -259,7 +275,9 @@ impl Shared {
             first: false,
             buffer: Box::new([0; MAX_MESSAGE]),
         };
+        // What the last one shared with others is not here. Its handles mean something else now, and are not closed.
         self.member = Member::new(link, pid);
+        direct::forget_all();
         self.wake = Notification(wake);
         match files {
             Some(files) => {

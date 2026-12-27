@@ -19,6 +19,7 @@ mod watches;
 pub use locks::LockTable;
 pub use opens::OpenFiles;
 pub use pairs::PairTable;
+pub(crate) use pipes::CAPACITY;
 pub use pipes::PipeTable;
 pub use programs::ProgramTable;
 pub use tree::Tree;

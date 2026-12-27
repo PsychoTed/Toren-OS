@@ -16,6 +16,8 @@ yes | head -n 2
 lines=$(cat poem | wc -l); echo "lines: $lines"
 seq 5 | while read n; do echo "<$n>"; done
 seq 9 | xargs -n 3 echo row
+# Writes often enough to get memory for the pipe (ADR-0069), is quiet while the reader sleeps, and ends.
+(i=0; while [ $i -lt 90 ]; do echo $i; i=$((i + 1)); done; while [ $i -lt 9000 ]; do i=$((i + 1)); done) | cat | wc
 
 echo '-- open files'
 echo one > shared; (echo two; sh -c 'echo three'; echo four) >> shared; cat < shared

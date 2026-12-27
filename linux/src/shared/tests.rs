@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::group::Group;
-use super::memory::tests::{Bytes, ROOM};
+use super::memory::tests::{Bytes, ROOM, RingWords};
+use super::ring::{WORDS, Words};
 use super::wire::{AnswerEnd, Call, FileAccess, Wire};
-use super::{BadRequest, Channel, FromProgram, HasOpenFiles, Member, SentFile, is_system};
+use super::{BadRequest, Channel, Direct, FromProgram, HasOpenFiles, Member, SentFile, is_system};
 use crate::files::{Hold, Object, Open};
 use crate::ram::{OpenFiles, Tree};
 use crate::*;
+use core::sync::atomic::AtomicU64;
 use linux_raw_sys::general as raw;
 use proptest::prelude::*;
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::rc::Rc;
 
 const PID: u32 = 7;
@@ -29,6 +31,36 @@ impl Channel for Near {
     fn call(&mut self, request: &[u8], answer: &mut Vec<u8>) {
         *answer = self.0.borrow_mut().call(self.1, request).unwrap();
     }
+
+    type Direct = NearRing;
+
+    fn join(&mut self, pipe: Pipe) -> Option<NearRing> {
+        let mut group = self.0.borrow_mut();
+        let (words, other) = group.join(self.1, pipe).ok()?;
+        Some(NearRing(words.clone(), other))
+    }
+}
+
+thread_local! {
+    /// The processes that others have woken without the group.
+    static WOKEN: RefCell<BTreeSet<u32>> = const { RefCell::new(BTreeSet::new()) };
+}
+
+/// The memory of a pipe, and the process at the other end.
+struct NearRing(RingWords, u32);
+
+impl Words for NearRing {
+    fn words(&self) -> &[AtomicU64; WORDS] {
+        self.0.words()
+    }
+}
+
+impl Direct for NearRing {
+    fn wake(&self) {
+        WOKEN.with_borrow_mut(|woken| woken.insert(self.1));
+    }
+
+    fn leave(self) {}
 }
 
 fn group() -> Near {
@@ -185,6 +217,12 @@ impl Channel for Counts {
     fn call(&mut self, request: &[u8], answer: &mut Vec<u8>) {
         self.1.set(self.1.get() + 1);
         self.0.call(request, answer);
+    }
+
+    type Direct = NearRing;
+
+    fn join(&mut self, pipe: Pipe) -> Option<NearRing> {
+        self.0.join(pipe)
     }
 }
 
@@ -353,6 +391,7 @@ fn states_without_a_question() {
         .fork(vec![Hold::End(pipe, End::Write)], Namespaces::default())
         .unwrap();
     let mut client = Member::new(Near(near.0.clone(), process), pid);
+    near.0.borrow_mut().never_busy(pipe);
     let ends = [(pipe, End::Read)];
     let look = |server: &mut Member<Counts>| {
         asked.set(0);
@@ -490,6 +529,244 @@ fn reads_without_a_question() {
     assert_eq!(read(&mut server, to, 9), Some(b"more".to_vec()));
     server.flush();
     assert_eq!(client.state(to).bytes, 0);
+}
+
+/// A process that reads what another one writes, both without anything else to do.
+fn reader_and_writer(near: &Near) -> (Member<Near>, Member<Near>, Pipe) {
+    let mut reader = Member::new(near.clone(), PID);
+    let pipe = Pipes::create(&mut reader, Flow::Bytes).unwrap();
+    let holds = vec![Hold::End(pipe, End::Write)];
+    let (pid, process) = reader.fork(holds, Namespaces::default()).unwrap();
+    let writer = Member::new(Near(near.0.clone(), process), pid);
+    (reader, writer, pipe)
+}
+
+/// After a while a program and its server ask the group nothing when they talk, and wake each other.
+#[test]
+fn talking_without_the_group() {
+    let near = group();
+    let asked = Rc::new(Cell::new(0));
+    let mut server = Member::new(Counts(near.clone(), asked.clone()), PID);
+    let to = Pipes::create(&mut server, Flow::Bytes).unwrap();
+    let back = Pipes::create(&mut server, Flow::Bytes).unwrap();
+    let door = server.bind(Address::Name(b"x".to_vec()), Flow::Bytes);
+    let door = door.unwrap();
+    let holds = vec![Hold::End(to, End::Write), Hold::End(back, End::Read)];
+    let (pid, process) = server.fork(holds, Namespaces::default()).unwrap();
+    let there = Near(near.0.clone(), process);
+    let mut client = Member::new(Counts(there, asked.clone()), pid);
+    let news = |member: &mut Member<Counts>, number| {
+        if near.0.borrow_mut().woken().contains(&number) {
+            member.woken();
+        }
+        WOKEN.with_borrow_mut(|woken| woken.remove(&number))
+    };
+    let mut buf = [0; 9];
+    for round in 0..50 {
+        asked.set(0);
+        let seen = Pipes::look(&mut server, &[(to, End::Read)], &[], &[door]);
+        let quiet = [
+            Source::PipeChanged(to, End::Read, seen.pipes[0].reader_changes),
+            Source::ListenerChanged(door, seen.listeners[0].changes),
+        ];
+        server.look(&quiet);
+        assert_eq!(server.are_ready(&quiet), [false; 2]);
+        assert_eq!(client.write(to, b"request", &mut Vec::new()), Ok(Some(7)));
+        assert!(matches!(client.read(back, &mut buf), Ok(None)));
+        client.look(&[Source::PipeReadable(back)]);
+        let is_ready = client.is_ready(Source::PipeReadable(back));
+        assert!(!is_ready);
+        let woken = news(&mut server, 0);
+        server.look(&quiet);
+        assert_eq!(server.are_ready(&quiet), [true, false]);
+        let read = server.read(to, &mut buf).unwrap().unwrap();
+        assert_eq!(&buf[..read.bytes], b"request");
+        assert_eq!(server.write(back, b"reply", &mut Vec::new()), Ok(Some(5)));
+        let heard = news(&mut client, process);
+        let read = client.read(back, &mut buf).unwrap().unwrap();
+        assert_eq!(&buf[..read.bytes], b"reply");
+        if round > 36 {
+            assert!(woken && heard);
+            assert_eq!(asked.get(), 0, "in round {round}");
+        }
+    }
+    // Then one of them dies.
+    client.write(to, b"last", &mut Vec::new()).unwrap();
+    near.0.borrow_mut().process_ended(process);
+    assert!(near.0.borrow_mut().woken().contains(&0));
+    assert!(near.0.borrow().direct_is_empty());
+    server.woken();
+    let read = server.read(to, &mut buf).unwrap().unwrap();
+    assert_eq!((&buf[..read.bytes], read.end), (&b"last"[..], false));
+    let read = server.read(to, &mut buf).unwrap().unwrap();
+    assert!(read.bytes == 0 && read.end);
+    assert_eq!(
+        server.write(back, b"x", &mut Vec::new()),
+        Err(HostError::Broken)
+    );
+}
+
+/// Whoever writes nonsense in the memory of a pipe has nonsense in the pipe, and nothing else happens.
+#[test]
+fn nonsense_in_the_memory() {
+    for (word, value) in [0, 1, 2, 8, 9, 16, 17]
+        .into_iter()
+        .flat_map(|word| [0, 1, 1 << 40, u64::MAX, 1 << 63, u64::MAX >> 1].map(|v| (word, v)))
+    {
+        let near = group();
+        let (mut reader, mut writer, pipe) = reader_and_writer(&near);
+        near.0.borrow_mut().make_busy(pipe);
+        writer.write(pipe, b"abc", &mut Vec::new()).unwrap();
+        reader.state(pipe);
+        assert!(near.0.borrow().is_direct(pipe));
+        let (words, other) = {
+            let mut group = near.0.borrow_mut();
+            let (words, other) = group.join(0, pipe).unwrap();
+            (words.clone(), other)
+        };
+        assert_eq!(other, 1);
+        words.0[word].store(value, core::sync::atomic::Ordering::SeqCst);
+        let mut buf = vec![0; 99_999];
+        for member in [&mut reader, &mut writer] {
+            member.look(&[Source::PipeReadable(pipe), Source::PipeWritable(pipe)]);
+            member.are_ready(&[Source::PipeReadable(pipe), Source::PipeWritable(pipe)]);
+            assert!(member.state(pipe).bytes <= 65536);
+        }
+        let _ = writer.write(pipe, b"abc", &mut Vec::new());
+        let _ = reader.read(pipe, &mut buf);
+        writer.end(Status::Exit(0));
+        near.0.borrow_mut().process_ended(1);
+        reader.woken();
+        while reader.read(pipe, &mut buf).unwrap().unwrap().bytes > 0 {}
+        assert!(near.0.borrow().direct_is_empty());
+    }
+}
+
+proptest! {
+    /// One process writes and one reads, in the memory that they share, out of it, and on the way between. Nothing is lost,
+    /// and nobody sleeps who could go on.
+    #[test]
+    fn a_pipe_in_shared_memory(steps in proptest::collection::vec((0..14u8, 1..200usize), 0..150)) {
+        let near = group();
+        WOKEN.with_borrow_mut(BTreeSet::clear);
+        let (mut reader, mut writer, pipe) = reader_and_writer(&near);
+        let mut there: VecDeque<u8> = VecDeque::new();
+        let mut next = 0u8;
+        // What each of them sleeps for, if it does.
+        let mut asleep: [Option<Source>; 2] = [None; 2];
+        for (what, len) in steps {
+            let mut wrote = false;
+            let len = if len > 190 { len * 97 } else { len };
+            match what {
+                0..4 => {
+                    asleep[1] = None;
+                    let data: Vec<u8> = (0..len).map(|i| next.wrapping_add(i as u8)).collect();
+                    match writer.write(pipe, &data, &mut Vec::new()).unwrap() {
+                        Some(n) => {
+                            next = next.wrapping_add(n as u8);
+                            there.extend(&data[..n]);
+                            wrote = true;
+                        }
+                        None => prop_assert!(there.len() + len > 65536),
+                    }
+                }
+                4..7 => {
+                    asleep[0] = None;
+                    let mut buf = vec![0; len];
+                    let n = reader.read(pipe, &mut buf).unwrap().map_or(0, |read| read.bytes);
+                    prop_assert_eq!(n == 0, there.is_empty());
+                    let expected: Vec<u8> = there.drain(..n).collect();
+                    prop_assert_eq!(&buf[..n], &expected[..]);
+                }
+                7..11 => {
+                    let (who, end) = if what < 9 { (0, End::Read) } else { (1, End::Write) };
+                    let member = if who == 0 { &mut reader } else { &mut writer };
+                    let state = Pipes::look(member, &[(pipe, end)], &[], &[]).pipes[0];
+                    let source = match what {
+                        7 => Source::PipeReadable(pipe),
+                        10 => Source::PipeWritable(pipe),
+                        _ => Source::PipeChanged(pipe, end, state.changes(end)),
+                    };
+                    member.look(&[source]);
+                    let ready = member.is_ready(source);
+                    match source {
+                        Source::PipeReadable(_) => prop_assert_eq!(ready, !there.is_empty()),
+                        Source::PipeWritable(_) => prop_assert_eq!(ready, there.len() + 4096 <= 65536),
+                        _ => prop_assert!(!ready),
+                    }
+                    member.flush();
+                    asleep[who] = (!ready).then_some(source);
+                    continue;
+                }
+                11 => near.0.borrow_mut().make_busy(pipe),
+                12 => {
+                    let member = if len % 2 == 0 { &mut reader } else { &mut writer };
+                    let end = if len % 2 == 0 { End::Read } else { End::Write };
+                    Pipes::hold(member, pipe, end);
+                    Pipes::release(member, pipe, end);
+                }
+                _ => {
+                    let mut buf = [0; 5];
+                    let n = reader.peek(pipe, &mut buf);
+                    prop_assert_eq!(n, there.len().min(5));
+                    prop_assert!(there.iter().zip(&buf[..n]).all(|(a, b)| a == b));
+                    prop_assert_eq!(reader.state(pipe).bytes, there.len());
+                }
+            }
+            // As the host does before the program goes on, and when it is woken.
+            let acted = match what {
+                12 => len % 2,
+                13 => 0,
+                _ => 2,
+            };
+            for (who, member) in [&mut reader, &mut writer].into_iter().enumerate() {
+                match asleep[who] {
+                    None => member.flush_visible(),
+                    // Another thread of it did this, and looks for the one that sleeps.
+                    Some(source) if acted == who => {
+                        member.look(&[source]);
+                        if member.is_ready(source) {
+                            asleep[who] = None;
+                        }
+                        member.flush();
+                    }
+                    Some(_) => {}
+                }
+            }
+            let by_group = near.0.borrow_mut().woken();
+            let directly = WOKEN.with_borrow_mut(core::mem::take);
+            for (who, member) in [&mut reader, &mut writer].into_iter().enumerate() {
+                let is_woken = by_group.contains(&(who as u32));
+                if is_woken {
+                    member.woken();
+                }
+                let Some(source) = asleep[who] else {
+                    continue;
+                };
+                if is_woken || directly.contains(&(who as u32)) {
+                    member.look(&[source]);
+                    if member.is_ready(source) {
+                        asleep[who] = None;
+                    }
+                } else {
+                    // It sleeps on, so nothing may have happened that it waits for.
+                    let ready = match source {
+                        Source::PipeReadable(_) => !there.is_empty(),
+                        Source::PipeWritable(_) => there.len() + 4096 <= 65536,
+                        _ => wrote && who == 0,
+                    };
+                    prop_assert!(!ready, "{who} sleeps for {source:?}");
+                }
+            }
+        }
+        near.0.borrow_mut().process_ended(1);
+        reader.woken();
+        let mut buf = vec![0; 70_000];
+        let n = reader.read(pipe, &mut buf).unwrap().unwrap().bytes;
+        prop_assert_eq!(&buf[..n], &there.into_iter().collect::<Vec<_>>()[..]);
+        near.0.borrow_mut().process_ended(0);
+        prop_assert!(near.0.borrow().pipes_are_empty() && near.0.borrow().direct_is_empty());
+    }
 }
 
 proptest! {

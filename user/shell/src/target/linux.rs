@@ -791,7 +791,8 @@ impl Shell {
             // It makes the ways to ask for the other programs.
             shared("requests", requests.handle(), rights::RECEIVE | ask),
             own("events", &keyboard.wake, hear),
-            own("wake", &wake, rights::SEND),
+            // It gives a copy to programs that share the memory of a pipe with the first one.
+            shared("wake", wake.handle(), rights::SEND),
         ]);
         grants.add(named().map(|(name, folder)| own(name, &folder.handle, rights::SEND)));
         // The way to the desktop (ADR-0055), for the service alone, and only if there is one.
