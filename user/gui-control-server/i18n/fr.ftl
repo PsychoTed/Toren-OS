@@ -84,8 +84,42 @@ linux-app-running = { $app } est déjà en cours d'exécution
 linux-app-full = { $app } ne peut pas démarrer : quatre applis Linux sont déjà ouvertes
 linux-app-gone = { $app } n'est plus installé
 linux-app-failed = { $app } n'a pas pu démarrer
+linux-file-title = Programme Linux inconnu
 linux-file-no-program = { $app } n'est pas un programme Linux pour ce type d'ordinateur
 linux-file-no-libraries = { $app } a besoin de bibliothèques absentes ici. Elles viennent avec une application de la bibliothèque d'applications
 
 # Les fichiers du système propres à l'utilisateur sont écartés : le bureau n'a pas tenu une minute, deux fois (ADR-0064).
 system-files-skipped = Vos fichiers du système ne servent pas : le bureau s'est arrêté deux fois. Voir Système dans Fichiers.
+
+# The Wi-Fi panel under the tray's network icon. The name of the network comes after wifi-joined and wifi-joining, and under wifi-password and wifi-remember-ask.
+wifi-no-service = Pas de Wi-Fi sur cet ordinateur
+wifi-broken = Le service Wi-Fi ne répond pas
+wifi-joined = Connecté à
+wifi-joining = Connexion à
+wifi-starting = Démarrage du Wi-Fi...
+wifi-no-card = Aucune carte Wi-Fi utilisable par Toren
+wifi-lost = La connexion a été perdue
+wifi-idle = Non connecté
+wifi-searching = Recherche de réseaux...
+wifi-none = Aucun réseau à portée
+wifi-search = Rechercher
+wifi-leave = Déconnecter
+wifi-connect = Connecter (Entrée)
+wifi-back = Retour (Échap)
+wifi-password = Mot de passe pour
+wifi-short = 8 à 63 caractères, sans accents
+wifi-wrong = Mot de passe incorrect
+wifi-not-found = Le réseau est hors de portée
+wifi-slow = Pas encore de réponse. Réessayez.
+wifi-other = Toren ne gère pas ce type de réseau
+wifi-remember-ask = Connecté. Mémoriser ce réseau ?
+wifi-remember = Mémoriser (Entrée)
+wifi-forgo = Non merci (Échap)
+wifi-remembered = Toren s'y connectera au démarrage
+wifi-not-encrypted = Non mémorisé : il faut un disque chiffré
+wifi-full = Non mémorisé : Toren en connaît déjà 16
+wifi-not-saved = Non mémorisé : le disque ne répond pas
+wifi-row-joined = Connecté
+wifi-row-known = Mémorisé
+wifi-row-open = Ouvert
+wifi-row-other = Impossible

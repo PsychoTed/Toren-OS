@@ -7,8 +7,8 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU32, Ordering, fence};
 use libtoren::{Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, window};
 use toren_gui_proto::installed::{
-    EDGE, ICON_BYTES, ICON_HEAD, ID, MAX_ENCODED, Name, Outcome, Request, decode_app, decode_icon,
-    decode_outcome,
+    EDGE, ICON_BYTES, ICON_HEAD, ID, Language, MAX_ENCODED, Name, Outcome, Request, decode_app,
+    decode_icon, decode_outcome,
 };
 
 use crate::connections::INSTALLED_READY;
@@ -37,8 +37,11 @@ pub fn picture(number: u8) -> &'static Picture {
 
 /// One start.
 struct Start {
+    /// Of an installed app.
     id: [u8; ID],
     id_len: usize,
+    /// Instead of one: the program in this file.
+    file: Option<OwnedHandle>,
     layout: &'static str,
     windows: OwnedHandle,
 }
@@ -153,10 +156,30 @@ impl Worker {
         self.next = Some(Start {
             id: own,
             id_len: id.len(),
+            file: None,
             layout,
             windows,
         });
         self.name = Name::clean(name).unwrap_or(Name::EMPTY);
+        self.go_on()
+    }
+
+    /// As [`Self::launch`], for the program in `file`, which is not installed.
+    pub fn launch_file(
+        &mut self,
+        file: OwnedHandle,
+        name: Name,
+        layout: &'static str,
+        windows: OwnedHandle,
+    ) -> Result<(), Error> {
+        self.next = Some(Start {
+            id: [0; ID],
+            id_len: 0,
+            file: Some(file),
+            layout,
+            windows,
+        });
+        self.name = name;
         self.go_on()
     }
 
@@ -253,9 +276,13 @@ extern "C" fn worker_main(arg: u64) -> ! {
 /// Without an answer there are no apps.
 fn make_list(apps: Endpoint, list: &mut List) {
     list.clear();
+    let Some(language) = Language::new(crate::i18n::code()) else {
+        return;
+    };
     let mut buf = [0; MAX_ENCODED];
     let mut at = 0;
-    while let Ok((len, _)) = ask(apps, Request::App(at), None, &mut buf)
+    let from = |index| Request::App { language, index };
+    while let Ok((len, _)) = ask(apps, from(at), [None; 2], &mut buf)
         && let Ok(Some(app)) = decode_app(&buf[..len])
         // Or it would never end.
         && app.next > at
@@ -275,7 +302,13 @@ fn add_icons(apps: Endpoint, list: &mut List) {
             break;
         };
         let mut buf = [0; MAX_ENCODED];
-        let sent = ask(apps, Request::Icon { id: list.id(app) }, None, &mut buf).ok();
+        let sent = ask(
+            apps,
+            Request::Icon { id: list.id(app) },
+            [None; 2],
+            &mut buf,
+        )
+        .ok();
         let sent = sent.filter(|(len, _)| decode_icon(&buf[..*len]).is_ok());
         let icon = sent.and_then(|(_, pixels)| keep(pixels?));
         list.set_icon(app, icon.map_or(Icon::Missing, Icon::At));
@@ -320,12 +353,21 @@ fn keep(pixels: OwnedHandle) -> Option<u8> {
 
 fn launch(apps: Endpoint, start: Start) -> Outcome {
     let mut buf = [0; MAX_ENCODED];
+    let layout = start.layout;
     let id = core::str::from_utf8(&start.id[..start.id_len]).unwrap_or_default();
-    let request = Request::Start {
-        layout: start.layout,
-        id,
+    let Some(language) = Language::new(crate::i18n::code()) else {
+        return Outcome::Failed;
     };
-    let answer = ask(apps, request, Some(start.windows), &mut buf).ok();
+    let request = match start.file {
+        Some(_) => Request::StartFile { language, layout },
+        None => Request::Start {
+            language,
+            layout,
+            id,
+        },
+    };
+    let caps = [Some(&start.windows), start.file.as_ref()];
+    let answer = ask(apps, request, caps, &mut buf).ok();
     let outcome = answer.and_then(|(len, _)| decode_outcome(&buf[..len]).ok());
     outcome.unwrap_or(Outcome::Failed)
 }
@@ -334,16 +376,15 @@ fn launch(apps: Endpoint, start: Start) -> Outcome {
 fn ask(
     apps: Endpoint,
     request: Request<'_>,
-    windows: Option<OwnedHandle>,
+    caps: [Option<&OwnedHandle>; 2],
     buf: &mut [u8; MAX_ENCODED],
 ) -> Result<(usize, Option<OwnedHandle>), Error> {
     let len = request.encode(buf).map_err(|_| Error::InvalidArgument)?;
     let mut message = Message::new(buf)?;
     message.set_len(len)?;
-    if let Some(windows) = &windows {
-        message.push_cap(windows.handle())?;
+    for cap in caps.into_iter().flatten() {
+        message.push_cap(cap.handle())?;
     }
-    // Kept until after the call, which takes it.
     apps.call(&mut message, Deadline::Never)?;
     let mut sent = None;
     for handle in message.caps() {

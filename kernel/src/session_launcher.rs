@@ -254,7 +254,7 @@ fn launch_compositor(
     // and `settings-desktop`, the only way to write the desktop layout. The
     // managed compositor alone gets the latter, again at every restart.
     let mut grants = alloc::vec::Vec::new();
-    if grants.try_reserve_exact(9).is_err() {
+    if grants.try_reserve_exact(10).is_err() {
         display::abandon();
         return Err(StartError::NoMemory);
     }
@@ -281,6 +281,9 @@ fn launch_compositor(
     if powerbox.is_some() {
         grants.extend(crate::fs::unlock_grant().ok());
     }
+    // Its panel of Wi-Fi networks, as the shell's `wifi` (docs/DRIVER_VM.md). None without a guest.
+    #[cfg(all(target_arch = "x86_64", feature = "hypervisor"))]
+    grants.extend(crate::virtual_guest::host::wifi_grant());
     // The keyboard layout, for that password: as `start_app` tells an app.
     let args = alloc::format!("--managed {}", arch::keymap().code());
     let compositor = launch_display(module, &args, claim, &grants)?;

@@ -47,9 +47,10 @@ Each step ends with something that runs in a test. K = needs the kernel, U = use
    test`): an ordinary boot of Toren gets an address through Linux and ping answers, also after the
    adapter was unplugged and plugged in again. The same path has carried a real Wi-Fi card with its firmware. Left: a
    real USB adapter.
-7. **U: choosing a Wi-Fi network** in Settings and at first start. **Begun:** the shell's `wifi` joins a network by name
+7. **U: choosing a Wi-Fi network** on the desktop and at first start. **Begun:** the shell's `wifi` joins a network by name
    ("Wi-Fi" below), tried in QEMU with an imitated access point (`make test-driver-vm-wifi`). It remembers
-   those the user wants remembered (ADR-0048). `wifi --scan` lists those in reach. Left: Settings.
+   those the user wants remembered (ADR-0048). `wifi --scan` lists those in reach. **The desktop** does the same from the
+   network icon in its tray (`make test-driver-vm-wifi-panel`). Left: first start.
 8. **K: IOMMU** (Intel VT-d, then AMD-Vi; design in [ADR-0062](adr/0062-devices-reach-only-their-drivers-memory.md)): DMA
    and interrupt remapping, device groups, function reset. Then
    PCIe Wi-Fi and wired cards go to the guest ([ADR-0067](adr/0067-lending-a-network-card-to-the-driver-vm.md)). The guest has drivers for wired cards from Intel and
@@ -171,14 +172,25 @@ and the guest starts at boot with its 64 MiB ([ADR-0067](adr/0067-lending-a-netw
 ## Wi-Fi
 
 ```text
-wpa_supplicant -- init program -- virtio port `wifi` | vm-host -- user/wifi-protocol.rs -- shell
+wpa_supplicant -- init program -- virtio port `wifi` | vm-host -- user/wifi-protocol.rs -- shell, desktop
                                                guest | Toren
 ```
 
 `wifi <network>` asks for the password, `wifi` says what became of it, and `wifi --leave` leaves. `wifi --list` names the
-remembered networks and `wifi --forget <network>` removes one. The kernel gives the endpoint `wifi` to the shell alone, and only when the boot medium has a guest.
+remembered networks and `wifi --forget <network>` removes one. The kernel gives the endpoint `wifi` to the shell and to the
+desktop's compositor (ABI `desktop-wifi`), to nobody else, and only when the boot medium has a guest.
 
-* **The password goes from the shell to `vm-host` to the guest,** and `net-service` never sees it. The shell shows a star
+**On the desktop** the network icon in the tray shows the state: a cross without a network, dots while joining, nothing beside
+it when joined, and a question mark when no card is known. A click opens a panel with the networks in reach. One that is
+remembered or open is joined at once, and any other asks for its password there. After that the panel asks if the network is
+to be remembered. It also searches again and disconnects. Hidden networks, and forgetting one, need the shell's `wifi`.
+
+* **The compositor draws the panel and takes its keys,** so no program can read the password. It lies above every window, has
+  the fixed colours and the mark `System` of a trusted surface, and closes when the secure attention key is pressed. A program
+  can still draw something like it inside its own window: what tells the real one is that it hangs under the tray's icon,
+  outside every window.
+
+* **The password goes from the shell or the panel to `vm-host` to the guest,** and `net-service` never sees it. The shell shows a star
   for each character and does not put it in its history. Our programs overwrite their copies once it is passed on; the
   copies the kernel makes on the way (console keys, messages) are not overwritten. The test looks for it in the log.
 * **Remembered networks** ([ADR-0048](adr/0048-remembered-wifi-networks.md)): after a login the shell asks if the network is

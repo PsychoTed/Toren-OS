@@ -85,8 +85,42 @@ linux-app-running = { $app } is already running
 linux-app-full = { $app } cannot start: four Linux apps run already
 linux-app-gone = { $app } is no longer installed
 linux-app-failed = { $app } could not be started
+linux-file-title = Unknown Linux program
 linux-file-no-program = { $app } is not a program for Linux on this kind of computer
 linux-file-no-libraries = { $app } needs libraries that are not here. They come with an app from the app library
 
 # The user's own system files are left out, because the desktop did not last a minute with them, twice (ADR-0064).
 system-files-skipped = Your own system files are not used: the desktop stopped twice. See System in Files.
+
+# The Wi-Fi panel under the tray's network icon. The name of the network comes after wifi-joined and wifi-joining, and under wifi-password and wifi-remember-ask.
+wifi-no-service = Wi-Fi is not available on this computer
+wifi-broken = The Wi-Fi service does not answer
+wifi-joined = Connected to
+wifi-joining = Connecting to
+wifi-starting = Starting Wi-Fi...
+wifi-no-card = No Wi-Fi card that Toren can use
+wifi-lost = The connection was lost
+wifi-idle = Not connected
+wifi-searching = Looking for networks...
+wifi-none = No networks in reach
+wifi-search = Search again
+wifi-leave = Disconnect
+wifi-connect = Connect (Enter)
+wifi-back = Back (Esc)
+wifi-password = Password for
+wifi-short = 8 to 63 characters, without å, ä and ö
+wifi-wrong = Wrong password
+wifi-not-found = The network is out of reach
+wifi-slow = No answer yet. Try again, or wait.
+wifi-other = Toren cannot log in to this kind of network
+wifi-remember-ask = Connected. Remember this network?
+wifi-remember = Remember (Enter)
+wifi-forgo = Not now (Esc)
+wifi-remembered = Toren joins it by itself after a start
+wifi-not-encrypted = Not saved: that needs an encrypted disk
+wifi-full = Not saved: Toren remembers 16 already
+wifi-not-saved = Not saved: the disk does not answer
+wifi-row-joined = Connected
+wifi-row-known = Saved
+wifi-row-open = Open
+wifi-row-other = Unsupported

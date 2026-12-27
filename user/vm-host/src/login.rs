@@ -6,7 +6,7 @@ use super::memory::Memory;
 use super::nearby::{LOOK, Nearby};
 use super::port::Port;
 use super::wifi_protocol::{
-    IDLE, JOIN_MAX, JOINED, LOST, NO_CARD, WAITING, WRONG_PASSWORD, is_join,
+    IDLE, JOIN_MAX, JOINED, LOST, NO_CARD, WAITING, WRONG_PASSWORD, is_join, name,
 };
 
 /// Writes zeros that the compiler may not leave out.
@@ -86,6 +86,11 @@ impl Login {
     pub fn joined(&self) -> Option<&[u8]> {
         (self.status == JOINED && self.named && self.sent && self.length != 0)
             .then(|| &self.request[..self.length])
+    }
+
+    /// The name of the network that the status is about, empty without one.
+    pub fn network(&self) -> &[u8] {
+        name(&self.request[..self.length])
     }
 
     fn drop_request(&mut self) {
@@ -174,6 +179,7 @@ mod tests {
             Some(JOINED)
         );
         assert_eq!(login.joined(), Some(&request[..length]));
+        assert_eq!(login.network(), b"home");
 
         let at = guest.room();
         // Said while the request was on its way.
@@ -185,6 +191,7 @@ mod tests {
         assert_eq!(login.status(), WRONG_PASSWORD);
         assert_eq!(login.joined(), None);
         assert_eq!(login.request, [0; JOIN_MAX]);
+        assert_eq!(login.network(), b"");
         assert_eq!(guest.heard(at, 4), [0; 4]);
     }
 

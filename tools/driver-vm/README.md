@@ -50,6 +50,7 @@ cargo build --locked --release --target x86_64-unknown-linux-musl --manifest-pat
 mkdir $W/first && cp tools/driver-vm/try-ap/target/x86_64-unknown-linux-musl/release/driver-vm-try-ap $W/first/init
 tools/driver-vm/build-initramfs.sh $W/initramfs-ap.gz $W/first/init $W/login/wpa_supplicant $W/login/hostapd
 make test-driver-vm-wifi DRIVER_VM_LINUX=$W/ap/arch/x86/boot/bzImage DRIVER_VM_RAMDISK=$W/initramfs-ap.gz
+make test-driver-vm-wifi-panel DRIVER_VM_LINUX=$W/ap/arch/x86/boot/bzImage DRIVER_VM_RAMDISK=$W/initramfs-ap.gz   # from the desktop
 ```
 
 What a real Wi-Fi card needs, the login program and the firmware, goes into the initial RAM disk:

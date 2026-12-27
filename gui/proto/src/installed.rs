@@ -4,9 +4,9 @@
 //!
 //! | Op | Request | Answer |
 //! |---|---|---|
-//! | 1 `APP` | `u32` where to look: 0 for the first app | `u32` where to look for the next one, `u8` the id's length, the id and the name; empty if there are no more |
-//! | 2 `START` | `u8` the length of the keyboard layout's name, the name (`se`) and the app's id, with an endpoint for its windows ([`crate::windows`], send) | `u8` an [`Outcome`] |
-//! | 4 `START_FILE` | the name of the keyboard layout, with the endpoint for its windows and then the file that the user chose, to read (`READ_AT` of the file service) | as `START` |
+//! | 1 `APP` | the user's language in two letters (`sv`) and `u32` where to look: 0 for the first app | `u32` where to look for the next one, `u8` the id's length, the id and the name, in that language if the app has one; empty if there are no more |
+//! | 2 `START` | the user's language in two letters (`sv`), `u8` the length of the keyboard layout's name, the name (`se`) and the app's id, with an endpoint for its windows ([`crate::windows`], send) | `u8` an [`Outcome`] |
+//! | 4 `START_FILE` | the user's language in two letters and the name of the keyboard layout, with the endpoint for its windows and then the file that the user chose, to read (`READ_AT` of the file service) | as `START` |
 //! | 3 `ICON` | the app's id | nothing, with a memory object to read if it has an icon that can be shown: `u32` width, `u32` height, eight bytes of nothing, and four bytes (red, green, blue, opacity) for each pixel |
 //!
 //! The icon has [`EDGE`] pixels on each side. It is a stranger's picture, decoded by a process that gets nothing but the file.
@@ -39,10 +39,32 @@ const START: u32 = 2;
 const ICON: u32 = 3;
 const START_FILE: u32 = 4;
 
+/// A language's two letters, such as `sv`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Language([u8; 2]);
+
+impl Language {
+    pub fn new(code: &str) -> Option<Self> {
+        let letters: [u8; 2] = code.as_bytes().try_into().ok()?;
+        letters
+            .iter()
+            .all(u8::is_ascii_lowercase)
+            .then_some(Self(letters))
+    }
+
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.0).unwrap_or_default()
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Request<'a> {
-    App(u32),
+    App {
+        language: Language,
+        index: u32,
+    },
     Start {
+        language: Language,
         layout: &'a str,
         id: &'a str,
     },
@@ -51,6 +73,7 @@ pub enum Request<'a> {
     },
     /// A program that is not installed (ADR-0045 section 8).
     StartFile {
+        language: Language,
         layout: &'a str,
     },
 }
@@ -194,6 +217,13 @@ fn decode_two(payload: &[u8]) -> Result<(&str, &str), DecodeError> {
     Ok((text(first)?, text(second)?))
 }
 
+/// The language, and what comes after it.
+fn decode_language(payload: &[u8]) -> Result<(Language, &[u8]), DecodeError> {
+    let (language, rest) = payload.split_at_checked(2).ok_or(DecodeError::Length)?;
+    let language = core::str::from_utf8(language).ok().and_then(Language::new);
+    Ok((language.ok_or(DecodeError::Value)?, rest))
+}
+
 fn check_id(id: &str) -> Result<(), DecodeError> {
     match id.len() {
         1..=ID => Ok(()),
@@ -214,7 +244,7 @@ impl<'a> Request<'a> {
     /// How many capabilities come with it.
     pub fn capabilities(self) -> usize {
         match self {
-            Request::App(_) | Request::Icon { .. } => 0,
+            Request::App { .. } | Request::Icon { .. } => 0,
             Request::Start { .. } => 1,
             Request::StartFile { .. } => 2,
         }
@@ -222,19 +252,28 @@ impl<'a> Request<'a> {
 
     pub fn encode(self, out: &mut [u8]) -> Result<usize, DecodeError> {
         match self {
-            Request::App(index) => {
-                let len = header(out, PROTOCOL, VERSION, APP, 0, 4)?;
-                out[HEADER_SIZE..len].copy_from_slice(&index.to_le_bytes());
+            Request::App { language, index } => {
+                let len = header(out, PROTOCOL, VERSION, APP, 0, 6)?;
+                let (letters, number) = out[HEADER_SIZE..len].split_at_mut(2);
+                letters.copy_from_slice(&language.0);
+                number.copy_from_slice(&index.to_le_bytes());
                 Ok(len)
             }
-            Request::Start { layout, id } => encode_two(START, &[], (layout, id), out),
-            Request::Icon { id: text } | Request::StartFile { layout: text } => {
-                let op = match self {
-                    Request::Icon { .. } => ICON,
-                    _ => START_FILE,
-                };
-                let len = header(out, PROTOCOL, VERSION, op, 0, text.len())?;
-                out[HEADER_SIZE..len].copy_from_slice(text.as_bytes());
+            Request::Start {
+                language,
+                layout,
+                id,
+            } => encode_two(START, &language.0, (layout, id), out),
+            Request::Icon { id } => {
+                let len = header(out, PROTOCOL, VERSION, ICON, 0, id.len())?;
+                out[HEADER_SIZE..len].copy_from_slice(id.as_bytes());
+                Ok(len)
+            }
+            Request::StartFile { language, layout } => {
+                let len = header(out, PROTOCOL, VERSION, START_FILE, 0, 2 + layout.len())?;
+                let (letters, name) = out[HEADER_SIZE..len].split_at_mut(2);
+                letters.copy_from_slice(&language.0);
+                name.copy_from_slice(layout.as_bytes());
                 Ok(len)
             }
         }
@@ -242,25 +281,33 @@ impl<'a> Request<'a> {
 
     pub fn decode(bytes: &'a [u8]) -> Result<Self, DecodeError> {
         match payload(bytes)? {
-            (APP, index) => {
+            (APP, rest) => {
+                let (language, index) = decode_language(rest)?;
                 let index = index.try_into().map_err(|_| DecodeError::Length)?;
-                Ok(Request::App(u32::from_le_bytes(index)))
+                let index = u32::from_le_bytes(index);
+                Ok(Request::App { language, index })
             }
             (START, rest) => {
+                let (language, rest) = decode_language(rest)?;
                 let (layout, id) = decode_two(rest)?;
                 check_id(id)?;
                 check_layout(layout)?;
-                Ok(Request::Start { layout, id })
+                Ok(Request::Start {
+                    language,
+                    layout,
+                    id,
+                })
             }
             (ICON, id) => {
                 let id = core::str::from_utf8(id).map_err(|_| DecodeError::Value)?;
                 check_id(id)?;
                 Ok(Request::Icon { id })
             }
-            (START_FILE, layout) => {
+            (START_FILE, rest) => {
+                let (language, layout) = decode_language(rest)?;
                 let layout = core::str::from_utf8(layout).map_err(|_| DecodeError::Value)?;
                 check_layout(layout)?;
-                Ok(Request::StartFile { layout })
+                Ok(Request::StartFile { language, layout })
             }
             _ => Err(DecodeError::Operation),
         }
@@ -345,19 +392,28 @@ mod tests {
     fn requests_there_and_back() {
         let mut bytes = [0; MAX_ENCODED];
         let long = "a".repeat(ID);
-        let start = |layout, id| Request::Start { layout, id };
+        let language = Language::new("sv").unwrap();
+        let start = |layout, id| Request::Start {
+            language,
+            layout,
+            id,
+        };
         let icon = Request::Icon { id: KMINES };
-        for request in [Request::App(7), start("se", KMINES), start("", &long), icon] {
+        let app = Request::App { language, index: 7 };
+        for request in [app, start("se", KMINES), start("", &long), icon] {
             let len = request.encode(&mut bytes).unwrap();
             assert_eq!(Request::decode(&bytes[..len]), Ok(request));
             assert!(Request::decode(&bytes[..len - 1]).is_err());
         }
         for layout in ["se", ""] {
-            let request = Request::StartFile { layout };
+            let request = Request::StartFile { language, layout };
             let len = request.encode(&mut bytes).unwrap();
             assert_eq!(Request::decode(&bytes[..len]), Ok(request));
         }
-        let wrong = Request::StartFile { layout: "s e" };
+        let wrong = Request::StartFile {
+            language,
+            layout: "s e",
+        };
         let len = wrong.encode(&mut bytes).unwrap();
         assert_eq!(Request::decode(&bytes[..len]), Err(DecodeError::Value));
         let len = Request::Icon { id: "" }.encode(&mut bytes).unwrap();
@@ -372,8 +428,13 @@ mod tests {
         }
         // The first text is said to be longer than all there is.
         let len = start("se", KMINES).encode(&mut bytes).unwrap();
-        bytes[HEADER_SIZE] = 200;
+        bytes[HEADER_SIZE + 2] = 200;
         assert_eq!(Request::decode(&bytes[..len]), Err(DecodeError::Length));
+        bytes[HEADER_SIZE] = b'/';
+        assert_eq!(Request::decode(&bytes[..len]), Err(DecodeError::Value));
+        for wrong in ["", "s", "SV", "å", "swe"] {
+            assert_eq!(Language::new(wrong), None);
+        }
     }
 
     #[test]

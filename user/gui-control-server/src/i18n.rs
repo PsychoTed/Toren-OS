@@ -31,6 +31,14 @@ pub fn select(language: Language) -> bool {
     SELECTED.swap(language as u8, Ordering::AcqRel) != language as u8
 }
 
+/// The selected language's code.
+#[cfg_attr(test, allow(dead_code))]
+pub fn code() -> &'static str {
+    const CODES: [&str; 4] = ["en", "sv", "de", "fr"];
+    let language = SELECTED.load(Ordering::Acquire);
+    CODES.get(usize::from(language)).unwrap_or(&CODES[0])
+}
+
 /// The text of message `id`, or the ID itself if it does not exist (a bug
 /// the unit tests catch), so a gap shows instead of hiding.
 #[cfg_attr(test, allow(dead_code))]

@@ -51,6 +51,8 @@ struct Board {
     done: u64,
     of: u64,
     id: String,
+    /// The user's, from the window when it opens.
+    language: String,
 }
 
 static BOARD: Lock<Board> = Lock::new(Board {
@@ -68,6 +70,7 @@ static BOARD: Lock<Board> = Lock::new(Board {
     done: 0,
     of: 0,
     id: String::new(),
+    language: String::new(),
 });
 static STOP: AtomicBool = AtomicBool::new(false);
 static WAKE: AtomicU32 = AtomicU32::new(0);
@@ -196,8 +199,8 @@ impl Board {
             return false;
         }
         let (work, id) = match request {
-            Request::Look { now } => {
-                self.now = now;
+            Request::Look { now, language } => {
+                (self.now, self.language) = (now, language.into());
                 (Work::Looks, "")
             }
             Request::Install(id) => (Work::Installs, id),
@@ -218,7 +221,7 @@ impl Board {
 pub fn work() -> ! {
     // What is installed, and the room that something took that was never finished.
     if let Ok(keys) = Keys::parse(KEY)
-        && let Ok(mut packages) = packages(&keys)
+        && let Ok(mut packages) = packages(&keys, "")
     {
         let _ = packages.clean();
         let _ = show_installed(&mut packages);
@@ -246,7 +249,7 @@ pub fn work() -> ! {
 type Service<'a> = Packages<'a, Flathub, Folder>;
 
 /// With the folder, which nobody else gets as long as this is there.
-fn packages(keys: &Keys) -> Result<Service<'_>> {
+fn packages<'a>(keys: &'a Keys, language: &'a str) -> Result<Service<'a>> {
     let handle = |raw: &AtomicU32| Handle::from_raw(raw.load(Ordering::Acquire)).map(Endpoint);
     Ok(Packages {
         server: Flathub::new(handle(&NET).ok())?,
@@ -254,12 +257,14 @@ fn packages(keys: &Keys) -> Result<Service<'_>> {
         keys,
         now: now()?,
         spare: SPARE,
+        language,
     })
 }
 
 fn do_it(work: Work, now: bool, id: &str) -> Result<()> {
     let keys = Keys::parse(KEY)?;
-    let mut packages = packages(&keys)?;
+    let language = BOARD.with(|board| board.language.clone());
+    let mut packages = packages(&keys, &language)?;
     match work {
         Work::FetchesIcons => show_icons(&mut packages),
         Work::Looks => {

@@ -22,13 +22,15 @@ as Night's ordinary accent (ADR-0043 notes that the colour alone proves nothing)
    compositor still decides about moving, resizing, maximizing and closing, and it follows a request to move or resize only if that refers to a real press in that window.
 2. **Programs without a header get one from the compositor,** in the same style. Which programs that is, the protocol says, not a list of names. Menus and
    other popups get neither a title bar nor a frame.
-3. **Only the system has the gold frame.** The powerbox, the Permissions page and what follows Ctrl+Alt+Del have a frame and a marker in `#D99A45` and the word "System", all
+3. **Only the system has the gold frame.** The powerbox, the Permissions page, the Wi-Fi panel and what follows Ctrl+Alt+Del have a frame and a marker in `#D99A45` and the word "System", all
    drawn by the compositor outside the dialog's own pixels. No theme can set that colour or one close to it (OKLab distance below 0.10, as before with cyan). Cyan is free for themes now.
 4. **While a system dialog has the focus, the rest of the screen is dark and nearly grey:** wallpaper, windows, dock, clock and start button. The dialog lies above all of it. The light
    comes back when it closes or loses the focus.
 5. **What the system says about an app is never in the app's window.** The padlock that opens the Permissions page moves from the title bar to a place beside the start button, with the name of the
    app that has the focus. The compositor draws it.
 6. **System dialogs have fixed colours inside too:** Night with gold as the accent, or High Contrast for who uses that.
+
+The Wi-Fi panel under the tray has the gold frame too. The screen is dark while it asks for a password, and not while it shows the list of networks.
 
 The timed question "Keep this look?" does not darken the screen, since the user has to see the look. The compositor draws it over everything, as before.
 

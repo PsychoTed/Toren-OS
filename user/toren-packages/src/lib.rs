@@ -7,7 +7,8 @@
 //! | Path | |
 //! |---|---|
 //! | `linux/<id>/<version>/` | An app: `metadata`, what it says about itself, and `files`, which it sees as `/app` |
-//! | `runtimes/<id>/<branch>/<version>/` | What several apps share: `files`, which they see as `/usr` |
+//! | `runtimes/<id>/<branch>/<version>/` | What several apps share: `metadata`, and `files`, which they see as `/usr` |
+//! | `files/share/runtime/locale/<language>/` in both | What they say in the user's language |
 //! | `.new/` | What is being installed. Emptied first by every command that changes something |
 //! | `.old/` | What was removed or replaced. The files go when no program that runs has them any more |
 //! | `.list-*`, `.verified-*` | The last lists of apps, by their checksums |
@@ -17,7 +18,7 @@
 //! | `.index` | When the newest index was signed. An older one is refused from then on |
 //!
 //! A version is the first 16 digits of the commit. An app is moved to its place when all of it is there and on the disk, and
-//! a folder for it that is there is therefore whole.
+//! a folder for it that is there is therefore whole. The same goes for the folder of a language, which comes after it.
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 #![deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
@@ -27,6 +28,7 @@ extern crate alloc;
 
 mod fetch;
 mod icons;
+mod language;
 mod place;
 mod shelf;
 #[cfg(test)]
@@ -35,6 +37,8 @@ mod tests;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use language::ENDS;
+pub use language::Untranslated;
 use toren_flatpak::{Checksum, Index, Keys, Manifest, PROCESSOR, Summary, is_name, path, unpack};
 
 /// What the name of the list with the verified apps begins with.
@@ -147,6 +151,8 @@ pub struct Installed {
     pub runtime: String,
     /// Which one of that is there.
     pub runtime_version: String,
+    /// What of the two is there without the user's language, which the server may have.
+    pub untranslated: Vec<Untranslated>,
 }
 
 pub struct Packages<'a, S, D> {
@@ -157,10 +163,13 @@ pub struct Packages<'a, S, D> {
     pub now: u64,
     /// Bytes that must stay free besides the content of the files. What the disk itself needs for them comes out of it.
     pub spare: u64,
+    /// The user's language, as `sv`. Empty if it is not known.
+    pub language: &'a str,
 }
 
 impl<S: Server, D: Disk> Packages<'_, S, D> {
-    /// Installs the newest version of an app and of its runtime, and removes the older ones. `false`: they were there.
+    /// Installs the newest version of an app and of its runtime, and removes the older ones. What there is in the user's
+    /// language comes too, also for an app that is there. `false`: all of it was there.
     pub fn install(&mut self, id: &str, show: &mut dyn FnMut(Progress<'_>)) -> Result<bool> {
         if !is_name(id) {
             return Err(Error::Unknown);
@@ -206,11 +215,19 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
             self.keep_only(place, &version(&app.commit))?;
         }
         self.remove_unused_runtimes()?;
+        let mut is_new = !missing.is_empty();
+        let mut apps = self.installed()?;
+        apps.retain(|app| app.id == id);
+        for what in apps.iter().flat_map(|app| &app.untranslated) {
+            if let Some(all) = list.find(&what.name)? {
+                is_new |= self.translate(what, &all)?;
+            }
+        }
         self.clean()?;
-        Ok(!missing.is_empty())
+        Ok(is_new)
     }
 
-    /// The installed apps for which the server has something newer. [`Self::install`] fetches it.
+    /// The installed apps for which the server has something newer, or the user's language. [`Self::install`] fetches it.
     pub fn outdated(&mut self) -> Result<Vec<String>> {
         let index = self.index()?;
         let list = self.list(&index, "")?;
@@ -251,11 +268,22 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
                     version,
                     runtime,
                     runtime_version: String::new(),
+                    untranslated: Vec::new(),
                 });
             }
         }
         for app in &mut found {
             app.runtime_version = self.version_of(&app.runtime)?;
+            let name = format!("runtime/{}{ENDS}/{PROCESSOR}/stable", app.id);
+            let own = self.untranslated(&[APPS, &app.id, &app.version], name)?;
+            app.untranslated.extend(own);
+            if let Some((id, branch)) = runtime(&app.runtime)
+                && !app.runtime_version.is_empty()
+            {
+                let name = format!("runtime/{id}{ENDS}/{PROCESSOR}/{branch}");
+                let place = [RUNTIMES, id, branch, &app.runtime_version];
+                app.untranslated.extend(self.untranslated(&place, name)?);
+            }
         }
         Ok(found)
     }
@@ -369,8 +397,8 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
     }
 }
 
-/// How much there is to fetch if the list has a newer version of the app or of its runtime. One that is no longer in the list
-/// stays as it is.
+/// How much there is to fetch if the list has a newer version of the app or of its runtime, or what one of them lacks in the
+/// user's language. One that is no longer in the list stays as it is.
 pub(crate) fn newer(list: &(Checksum, Vec<u8>), app: &Installed) -> Result<Option<u64>> {
     let list = Summary::parse(&list.0, &list.1)?;
     let mut bytes = None;
@@ -382,6 +410,11 @@ pub(crate) fn newer(list: &(Checksum, Vec<u8>), app: &Installed) -> Result<Optio
             && version(&found.commit) != *own
         {
             bytes = Some(found.download.saturating_add(bytes.unwrap_or(0)));
+        }
+    }
+    for what in &app.untranslated {
+        if let Some(all) = list.find(&what.name)? {
+            bytes = Some(what.bytes(&all).saturating_add(bytes.unwrap_or(0)));
         }
     }
     Ok(bytes)
