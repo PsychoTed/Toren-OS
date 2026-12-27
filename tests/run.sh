@@ -948,6 +948,9 @@ run_case_once() {
                 devices+=(-device "xio3130-downstream,id=down$port,bus=switch,addr=$port.0,chassis=4$port"
                     -device "pci-testdev,bus=down$port")
             done
+            # For `hwinfo`: a sound controller in the chipset's chip, as in real computers, and a second display alone behind a port.
+            devices+=(-device ich9-intel-hda,addr=0x1f.6
+                -device pcie-root-port,id=second,addr=0x13.0,chassis=50 -device secondary-vga,bus=second)
         fi
     fi
     [ "$VIRTUAL_GUEST" = 1 ] && accelerator=(-accel "$VIRTUAL_GUEST_ACCEL")
@@ -1400,6 +1403,7 @@ sys.exit(0 if ok else 1)
             ! grep -aqE '^  00:02\.0 8086:10d3 Ethernet no driver' "$OUT/$name.log" ||
             ! grep -aqE '^ {20}Intel 82574L' "$OUT/$name.log" ||
             ! grep -aqE '^  00:01\.0 1234:1111 display  no driver \(firmware framebuffer\)' "$OUT/$name.log" ||
+            ! grep -aqE '^ {20}has the screen, no MSI, reset: none, memory 16M 4K, group unknown' "$OUT/$name.log" ||
             ! grep -aqE '^disk 0: ahci, model QEMU HARDDISK' "$OUT/$name.log" ||
             ! grep -aqE '^  1 partition\(s\), one served' "$OUT/$name.log"; then
             verdict="FAIL (hwinfo report lines missing)"
@@ -1434,9 +1438,17 @@ sys.exit(0 if ok else 1)
         fi
         # The chipset's disk controller and SMBus are one chip in all these machines.
         local groups='0000:00:1f.2, 0000:00:1f.3'
-        [ "$name" = tfs-disk-iommu-intel ] && groups+=$'\n'"0000:04:00.0, 0000:05:00.0"$'\n'"0000:08:00.0, 0000:09:00.0"
+        [ "$name" = tfs-disk-iommu-intel ] && groups+=", 0000:00:1f.6"$'\n'"0000:04:00.0, 0000:05:00.0"$'\n'"0000:08:00.0, 0000:09:00.0"
         if [ "$(sed -n 's/\r$//; s/^IOMMU: not protected from each other: //p' "$OUT/$name.log" | sort)" != "$groups" ]; then
             verdict="FAIL (not the groups of devices that reach each other)"
+        fi
+        if [ "$name" = tfs-disk-iommu-intel ] && ! sed 's/\r$//' "$OUT/$name.log" | awk '
+            /^  00:01\.0 1234:1111 display / { want = "has the screen, no MSI, reset: none, memory 16M 4K, alone" }
+            /^  0a:00\.0 1234:1111 display  no driver$/ { want = "no MSI, reset: port, memory 16M 4K, alone" }
+            /^  00:1f\.6 8086:293e sound / { want = "MSI, reset: none, memory 16K, with 00:1f.2 00:1f.3" }
+            want != "" && $0 == sprintf("%20s", "") want { found++; want = "" }
+            END { exit found != 3 }'; then
+            verdict="FAIL (hwinfo does not say what lending a display or sound controller takes)"
         fi
     fi
     if [[ "$name" = foreign-fs* && "$verdict" = OK ]]; then

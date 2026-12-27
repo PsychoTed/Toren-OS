@@ -717,6 +717,21 @@ fn pci(out: &mut Out) {
                 .u32(0),
         );
     });
+    match crate::arch::pci::outlook() {
+        Some(found) => for o in found {
+            let (segment, bus, device, function) = o.address;
+            let mut rec = Rec::new(3);
+            rec.u16(segment).u8(bus).u8(device).u8(function).u8(o.bits).u8(o.others).u8(0);
+            for (bus, device, function) in o.first {
+                rec.u8(bus).u8(device).u8(function).u8(0);
+            }
+            for size in o.sizes {
+                rec.u64(size);
+            }
+            out.push(&mut rec);
+        },
+        None => out.no_memory = true,
+    }
     out.push(Rec::new(1).u32(count as u32).u32(u32::from(complete)));
 }
 

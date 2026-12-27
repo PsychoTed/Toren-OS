@@ -3640,6 +3640,12 @@ fn restart_chip(registers: u64) -> Result<(), Step> {
 /// The configuration of the PCI Express port that leads to the function and to nothing else.
 #[cfg(target_arch = "x86_64")]
 fn port_alone(function: &Function) -> Option<u64> {
+    port_to(function, false)
+}
+
+/// The same, or with `card` the port that leads to nothing but the function and the others of the same card.
+#[cfg(target_arch = "x86_64")]
+fn port_to(function: &Function, card: bool) -> Option<u64> {
     let functions = FUNCTIONS.lock();
     let port = functions.iter().find(|port| {
         let read = |at| read_ecam(port.config, at);
@@ -3653,6 +3659,7 @@ fn port_alone(function: &Function) -> Option<u64> {
     let last = (read(0x18) >> 16) as u8;
     let others = functions.iter().any(|other| {
         other.segment == function.segment && (function.bus..=last).contains(&other.bus) && other.address() != function.address()
+            && !(card && (other.bus, other.device) == (function.bus, function.device))
     });
     (leads_down && last >= function.bus && !others).then_some(port.config)
 }
@@ -4686,7 +4693,7 @@ pub fn snapshot(visit: &mut dyn FnMut(&FunctionInfo)) -> (usize, bool) {
             #[cfg(target_arch = "x86_64")]
             (None, None) if is_lent(f) => s::DRIVER_NONE,
             (None, None) if driver_class(f).is_some() => s::DRIVER_NOT_STARTED,
-            (None, None) if f.class >> 16 == 0x03 => s::DRIVER_FIRMWARE_FRAMEBUFFER,
+            (None, None) if f.class >> 16 == 0x03 && has_picture(f) => s::DRIVER_FIRMWARE_FRAMEBUFFER,
             (None, None) => s::DRIVER_NONE,
         };
         visit(&FunctionInfo {
@@ -4706,6 +4713,83 @@ pub fn snapshot(visit: &mut dyn FnMut(&FunctionInfo)) -> (usize, bool) {
     let complete = SCAN_COMPLETE.load(core::sync::atomic::Ordering::Acquire)
         && !BRIDGE_SKIPPED.load(core::sync::atomic::Ordering::Relaxed);
     (functions.len(), complete)
+}
+
+/// What a display or sound controller would take to be lent to a virtual machine (ADR-0071), for `hwinfo`.
+pub struct Outlook {
+    pub address: (u16, u8, u8, u8),
+    /// `OUTLOOK_*`.
+    pub bits: u8,
+    /// How many other devices reach it without passing the IOMMU, and the first of them.
+    pub others: u8,
+    pub first: [(u8, u8, u8); 4],
+    /// Bytes of each memory BAR, 0 for none.
+    pub sizes: [u64; 6],
+}
+pub const OUTLOOK_MESSAGES: u8 = 1;
+pub const OUTLOOK_RESETS_ITSELF: u8 = 1 << 1;
+/// The port above resets it and its card's other functions, and nothing else.
+pub const OUTLOOK_RESET_BY_PORT: u8 = 1 << 2;
+/// The firmware's picture, which Toren draws in, is in its memory.
+pub const OUTLOOK_SCREEN: u8 = 1 << 3;
+/// An IOMMU is on and `others` is known.
+pub const OUTLOOK_GROUP_KNOWN: u8 = 1 << 4;
+/// `sizes` is known.
+pub const OUTLOOK_SIZES_KNOWN: u8 = 1 << 5;
+/// It answered.
+pub const OUTLOOK_ANSWERS: u8 = 1 << 6;
+
+/// The picture that the firmware set up is in this function's memory, as far as that is known.
+fn has_picture(function: &Function) -> bool {
+    crate::display::firmware_picture().is_some_and(|at| {
+        function.bars.iter().flatten().any(|bar| at.checked_sub(bar.base).is_some_and(|offset| offset < bar.size))
+    })
+}
+
+/// Look at every display and sound controller. Only reads. `None` without memory.
+pub fn outlook() -> Option<Vec<Outlook>> {
+    let interesting = |f: &&Function| matches!(f.class >> 16, 0x03 | 0x04);
+    let mut found: Vec<Function> = Vec::new();
+    let mut out = Vec::new();
+    {
+        let functions = FUNCTIONS.lock();
+        let count = functions.iter().filter(interesting).count();
+        found.try_reserve_exact(count).ok()?;
+        found.extend(functions.iter().filter(interesting));
+    }
+    out.try_reserve_exact(found.len()).ok()?;
+    for function in &found {
+        let mut read = |at: usize| read_ecam(function.config, at as u64);
+        let mut bits = 0;
+        let mut set = |bit: u8, on: bool| if on { bits |= bit };
+        let header = (read(0x0c) >> 16) as u8;
+        set(OUTLOOK_ANSWERS, read(0) != u32::MAX);
+        set(OUTLOOK_MESSAGES, matches!(conventional_capability(&mut read, header, 0x05), Ok(Some(_))));
+        set(OUTLOOK_RESETS_ITSELF, resets_itself(function.config).is_some());
+        set(OUTLOOK_SIZES_KNOWN, function.inventory_complete);
+        set(OUTLOOK_SCREEN, has_picture(function));
+        #[cfg_attr(target_arch = "aarch64", allow(unused_mut))]
+        let (mut others, mut first) = (0u8, [(0, 0, 0); 4]);
+        #[cfg(target_arch = "x86_64")]
+        {
+            set(OUTLOOK_RESET_BY_PORT, port_to(function, true).is_some());
+            if super::iommu::knows_group(function.address()) {
+                set(OUTLOOK_GROUP_KNOWN, true);
+                // Bridges have no group of their own to name, as in the log's list.
+                for other in FUNCTIONS.lock().iter().filter(|other| other.class >> 16 != 6 && other.address() != function.address()) {
+                    if super::iommu::together(function.address(), other.address()) {
+                        if let Some(place) = first.get_mut(usize::from(others)) {
+                            *place = (other.bus, other.device, other.function);
+                        }
+                        others = others.saturating_add(1);
+                    }
+                }
+            }
+        }
+        let sizes = function.bars.map(|bar| bar.map_or(0, |bar| bar.size));
+        out.push(Outlook { address: function.address(), bits, others, first, sizes });
+    }
+    Some(out)
 }
 
 /// Where every function is, for the IOMMU. `None` without memory.

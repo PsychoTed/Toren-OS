@@ -84,10 +84,22 @@ pub const GRANT_RIGHTS: u32 = rights::READ | rights::WRITE | rights::MAP;
 /// The rights it gets on the input queue.
 pub const INPUT_RIGHTS: u32 = rights::RECEIVE;
 
+/// Where the firmware's picture is in memory, 0 for none. Kept, since the bootloader's answer is gone after the start.
+static FIRMWARE_PICTURE: AtomicU64 = AtomicU64::new(0);
+
+/// The physical address of the picture that the firmware set up, also when Toren cannot use it.
+pub fn firmware_picture() -> Option<u64> {
+    Some(FIRMWARE_PICTURE.load(Ordering::Relaxed)).filter(|at| *at != 0)
+}
+
 /// Turn the console's screen into a memory object (after `mm::init`).
 /// Without a screen, or one not starting on a page, there is no display, and the log says why.
 pub fn init() {
-    let screens = crate::limine::FRAMEBUFFER.response().map_or(0, |r| r.count());
+    let answer = crate::limine::FRAMEBUFFER.response();
+    let screens = answer.map_or(0, |r| r.count());
+    if let Some(picture) = answer.and_then(|r| r.first()) {
+        FIRMWARE_PICTURE.store((picture.address as u64).saturating_sub(crate::mm::hhdm_offset()), Ordering::Relaxed);
+    }
     if screens == 0 {
         crate::println!("Display: the bootloader reports no screen");
         return;

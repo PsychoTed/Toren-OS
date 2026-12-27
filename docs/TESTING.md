@@ -396,6 +396,7 @@ virtual disk goes past the IOMMU, which the kernel must notice. `TEST_IOMMU=inte
 `pci-device-legacy-iommu-intel` checks that the memory of a device whose reset fails is free again once the IOMMU has cut the device off,
 and that the device stays in quarantine.
 `nvme-driver` and `virtio-blk-driver` also leave the device running when its driver is gone: the kernel must reset it, and the next driver work.
+There `hwinfo` must also say of two displays and a sound controller which has the screen, how each can be reset and what is in its group.
 `tfs-disk-iommu-intel` has devices behind ports that can send everything up, behind ports that cannot and behind a switch. The
 log must name just the groups that this gives.
 `attack-iommu-intel` and `attack-iommu-amd` let a device copy to and from a page of the kernel. The page must be unchanged, the attempt reported (not required with AMD's: QEMU 8.2's
