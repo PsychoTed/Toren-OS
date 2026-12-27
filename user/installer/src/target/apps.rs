@@ -1,0 +1,158 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Puts the apps that come with Toren into `/apps` on the new disk (ADR-0065): Wine, for Windows programs, and what it
+//! needs. The boot module `linux-apps` has them as Flathub sent them (`user/app-bundle`), and the package service's code
+//! checks and unpacks them. So they are apps like any other, and the app library updates them.
+//!
+//! The installation does not fail with them: they can be installed from the app library too.
+
+use super::*;
+use crate::access::{Access, INSTALLED_ROOT};
+use crate::disk::{BROKEN, Files, Folder};
+use crate::protocol::{ERR_EXISTS, FAILURE, MKDIR};
+use app_bundle::Bundle;
+use libtoren::unix_time_ns;
+use libtoren::wire::HEADER_SIZE;
+use toren_flatpak::Keys;
+use toren_packages::{Error, Packages, Progress, Result};
+
+/// The package service's.
+const KEY: &[u8] = include_bytes!("../../../packages/flathub.gpg");
+/// Where the bundle is: above the heap's large ranges.
+const AT: u64 = 0x40_0000_0000;
+/// What stays free, as when the app library installs.
+const SPARE: u64 = 64 << 20;
+const MB: u64 = 1_000_000;
+/// The only client.
+const TREE: usize = 0;
+
+/// The file service's code, asked for the folder `/apps`.
+struct Own<'a> {
+    files: &'a mut Service<BlockClient>,
+    out: [u8; MAX_MESSAGE],
+}
+
+impl Files for Own<'_> {
+    fn ask<'a>(
+        &'a mut self,
+        op: u32,
+        buffer: &'a mut [u8; MAX_MESSAGE],
+        end: usize,
+    ) -> Result<&'a [u8]> {
+        let request = buffer.get(HEADER_SIZE..end).ok_or(BROKEN)?;
+        // As much as fits in an answer of the real service.
+        let room = &mut self.out[..MAX_MESSAGE - HEADER_SIZE];
+        let (answer, len) = self
+            .files
+            .handle_tree(TREE, op, request, room, file_time_ns());
+        payload(op, answer, &self.out[..len])
+    }
+}
+
+fn payload(op: u32, answer: u32, payload: &[u8]) -> Result<&[u8]> {
+    match (answer, payload.first_chunk()) {
+        (FAILURE, Some(code)) => Err(Error::Disk(u32::from_le_bytes(*code))),
+        _ if answer == op => Ok(payload),
+        _ => Err(BROKEN),
+    }
+}
+
+/// Installs them, or says why not.
+pub fn install(files: &mut Service<BlockClient>) {
+    let raw = APPS.load(core::sync::atomic::Ordering::Acquire);
+    let Some(module) = Handle::from_raw(raw).ok().filter(|_| raw != 0) else {
+        return;
+    };
+    let at = libtoren::window(AT);
+    // SAFETY: nothing else in this program is at `AT` or above it.
+    let Ok(pages) = (unsafe { libtoren::mem_map_object(module, at, false) }) else {
+        say!("installer: WARNING no memory for the apps that come with Toren\n");
+        return;
+    };
+    let len = pages * 4096;
+    // SAFETY: just mapped, and nobody can write to it.
+    let bytes = unsafe { core::slice::from_raw_parts(at as *const u8, len as usize) };
+    let result = install_all(files, bytes);
+    // SAFETY: `bytes` is not used any more.
+    let _ = unsafe { libtoren::mem_unmap(at, len) };
+    match result {
+        Ok(()) => {}
+        Err(Error::NoSpace(missing)) => say!(
+            "installer: WARNING the disk is {} MB too small for the apps that come with Toren\n",
+            missing.div_ceil(MB)
+        ),
+        Err(error) => say!(
+            "installer: WARNING not all apps that come with Toren are installed ({error:?}). \
+             The app library has them too.\n"
+        ),
+    }
+}
+
+fn install_all(files: &mut Service<BlockClient>, bytes: &[u8]) -> Result<()> {
+    let bundle = Bundle::parse(bytes).ok_or(BROKEN)?;
+    let mut out = [0; MAX_MESSAGE];
+    let (answer, len) = files.handle(
+        Access::Packages,
+        MKDIR,
+        INSTALLED_ROOT,
+        &mut out,
+        file_time_ns(),
+    );
+    match payload(MKDIR, answer, &out[..len]) {
+        Ok(_) | Err(Error::Disk(ERR_EXISTS)) => {}
+        Err(error) => return Err(error),
+    }
+    let root = files.open_tree(TREE, INSTALLED_ROOT, file_time_ns(), false);
+    let root = root.map_err(Error::Disk)?;
+    let keys = Keys::parse(KEY)?;
+    let mut packages = Packages {
+        server: &bundle,
+        disk: Folder::new(Own { files, out }, root),
+        keys: &keys,
+        // A computer whose clock has stopped still knows that it is later than when the apps were packed.
+        now: unix_time_ns()
+            .map_or(0, |now| now / 1_000_000_000)
+            .max(bundle.made),
+        spare: SPARE,
+        // What there is in the user's language comes from the app library.
+        language: "",
+    };
+    let mut result = Ok(());
+    for id in bundle.apps() {
+        say!("installer: installing {id}, which comes with Toren\n");
+        let mut shown = Shown::default();
+        let installed = packages.install(id, &mut |progress| shown.show(progress));
+        result = result.and(installed.map(drop));
+    }
+    if result.is_err() {
+        // Hundreds of megabytes, perhaps. If this fails, the app library does it.
+        let _ = packages.clean();
+    }
+    files.close_tree(TREE);
+    result
+}
+
+/// A line for each quarter.
+#[derive(Default)]
+struct Shown {
+    bytes: u64,
+    quarters: u64,
+}
+
+impl Shown {
+    fn show(&mut self, progress: Progress<'_>) {
+        match progress {
+            Progress::Begins { name, bytes } => {
+                (self.bytes, self.quarters) = (bytes, 0);
+                say!("installer:   {name}, {} MB\n", bytes.div_ceil(MB));
+            }
+            Progress::Fetched(bytes) => {
+                let quarters = bytes.saturating_mul(4) / self.bytes.max(1);
+                if quarters > self.quarters {
+                    self.quarters = quarters;
+                    say!("installer:   {} %\n", quarters.saturating_mul(25));
+                }
+            }
+            Progress::Publisher { .. } | Progress::EndOfLife { .. } => {}
+        }
+    }
+}

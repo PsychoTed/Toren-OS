@@ -107,6 +107,9 @@ const AHCI_READY_MS: u64 = 15_000;
 const CLIENT_WAIT_MS: u64 = 10_000;
 /// The boot module that installs Toren OS on the disk (docs/INSTALLER.md).
 const INSTALLER: &str = "installer";
+/// The apps that the installer puts on the disk (tools/app-bundle), if the image has them.
+const LINUX_APPS: &str = "linux-apps.bundle";
+const LINUX_APPS_MAX: usize = 1 << 30;
 /// How long an install may take (format and checks of a large disk).
 const INSTALL_WAIT_MS: u64 = 60 * 60 * 1000;
 
@@ -881,7 +884,8 @@ pub fn install_code() -> [u8; 4] {
 /// (`argon2-kib=<budget> lang=<code> keymap=<code> <code> <typed>`). It gets
 /// the partition server's endpoint only in the installer's boot; otherwise it
 /// says how to get there and writes nothing. In the "Update Toren OS" boot the
-/// arguments start with `mode=update`, and it updates the disk instead. `console` is lent to it for its
+/// arguments start with `mode=update`, and it updates the disk instead. To install it also gets
+/// the apps that come with Toren, to read, if there is memory for its copy of them. `console` is lent to it for its
 /// questions (the recovery key, the password) and its binding put back when
 /// it ends; without one it erases nothing.
 pub fn install(typed: &str, console: Option<TryArc<Terminal>>) -> Result<ExitStatus, Error> {
@@ -895,7 +899,11 @@ pub fn install_driven(typed: &str, console: Option<TryArc<Terminal>>, drive: Opt
     start()?;
     let code = install_code();
     let code = core::str::from_utf8(&code).unwrap_or("");
-    let budget = argon2_budget_kib(crate::mm::stats().phys_free);
+    let apps = BootModuleGrant::find(LINUX_APPS, "apps", LINUX_APPS_MAX).filter(|_| install_boot() && !update_boot());
+    // The copy may not take more than a quarter of what is free.
+    let free = crate::mm::stats().phys_free;
+    let apps = apps.filter(|apps| apps.len() as u64 <= free / 4);
+    let budget = argon2_budget_kib(free - apps.as_ref().map_or(0, BootModuleGrant::len) as u64);
     let lang = crate::user_shell::lang();
     let lang = if lang.is_empty() { "en" } else { lang.as_str() };
     let keymap = crate::arch::keymap().code();
@@ -910,7 +918,7 @@ pub fn install_driven(typed: &str, console: Option<TryArc<Terminal>>, drive: Opt
     if let Some(t) = &console {
         grants.push(Grant { name: "console", object: Object::Console(t.clone()), rights: rights::READ | rights::WRITE, under: None, flags: 0 });
     }
-    on_console(installer, &args, &grants, console, drive)
+    on_console(installer, &args, &grants, apps.as_slice(), console, drive)
 }
 
 /// `update` in an ordinary boot (ADR-0058 step 3): run `updater` with the update file on a USB
@@ -934,17 +942,17 @@ pub fn update(console: TryArc<Terminal>) -> Result<Result<ExitStatus, crate::usb
         grants.push(Grant { flags: 0, ..slot });
         grants.push(Grant { name: "file", object: Object::Memory(file), rights: rights::READ | rights::MAP, under: None, flags: 0 });
     }
-    on_console(updater, "", &grants, Some(console), None).map(Ok)
+    on_console(updater, "", &grants, &[], Some(console), None).map(Ok)
 }
 
 /// Run `program` to its end with `console` lent to it (one of `grants`): it binds the console to
 /// its own notification, and the caller's binding comes back afterwards.
 fn on_console(
-    program: &'static crate::limine::Module, args: &str, grants: &[Grant], console: Option<TryArc<Terminal>>,
-    mut drive: Option<&mut dyn FnMut()>,
+    program: &'static crate::limine::Module, args: &str, grants: &[Grant], files: &[BootModuleGrant],
+    console: Option<TryArc<Terminal>>, mut drive: Option<&mut dyn FnMut()>,
 ) -> Result<ExitStatus, Error> {
     let binding = console.as_ref().and_then(|t| t.binding());
-    let process = crate::programs::start_module(program, args, grants).map_err(Error::Start)?;
+    let process = crate::programs::start_module_with_boot_modules(program, args, grants, files).map_err(Error::Start)?;
     let status = match drive.as_mut() {
         None => process.wait(INSTALL_WAIT_MS),
         Some(drive) => {

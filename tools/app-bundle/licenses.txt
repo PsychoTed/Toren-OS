@@ -1,0 +1,9 @@
+The file boot/user/linux-apps.bundle has programs that are not part of Toren OS. The installer puts them on the disk
+as apps of their own. They are Flathub's packages, unchanged and with Flathub's signature:
+
+  org.winehq.Wine            Wine, which runs Windows programs. LGPL-2.1-or-later.
+  org.freedesktop.Platform   The programs and libraries that Wine and other Linux apps need, each with its own
+                             license, among them the GPL and the LGPL.
+
+On an installed disk the licenses are in /apps, in each package's folder files/share/licenses.
+Where the source is: THIRD_PARTY_NOTICES.md in the source of Toren OS.

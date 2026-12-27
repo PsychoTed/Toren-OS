@@ -10,6 +10,7 @@
 extern crate alloc;
 
 use crate::disk::Folder;
+use crate::files;
 use crate::lock::Lock;
 use crate::target::{Flathub, KEY, SPARE, code, now, start_worker};
 use alloc::string::String;
@@ -246,14 +247,14 @@ pub fn work() -> ! {
     }
 }
 
-type Service<'a> = Packages<'a, Flathub, Folder>;
+type Service<'a> = Packages<'a, Flathub, Folder<files::Service>>;
 
 /// With the folder, which nobody else gets as long as this is there.
 fn packages<'a>(keys: &'a Keys, language: &'a str) -> Result<Service<'a>> {
     let handle = |raw: &AtomicU32| Handle::from_raw(raw.load(Ordering::Acquire)).map(Endpoint);
     Ok(Packages {
         server: Flathub::new(handle(&NET).ok())?,
-        disk: Folder::open(handle(&FILES).map_err(|_| Error::Disk(0))?)?,
+        disk: files::open(handle(&FILES).map_err(|_| Error::Disk(0))?)?,
         keys,
         now: now()?,
         spare: SPARE,

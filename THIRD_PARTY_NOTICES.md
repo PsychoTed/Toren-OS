@@ -37,6 +37,14 @@ An image also carries the driver VM's guest: Linux, `wpa_supplicant` with its li
 own that are not part of Toren. Their licenses are in `licenses/driver-vm.txt` on the image, and their source is published with
 them ([tools/driver-vm/licenses.txt](tools/driver-vm/licenses.txt)).
 
+An image can also carry Linux apps for the installer to put on the disk ([docs/INSTALLER.md](docs/INSTALLER.md), "Apps that come
+with Toren"): Flathub's packages of Wine (`org.winehq.Wine`, LGPL-2.1-or-later) and of what it needs
+(`org.freedesktop.Platform`, about 340 programs and libraries under their own licenses, among them the GPL and the LGPL). They
+are unchanged programs of their own, and no part of Toren is linked with them. Whoever builds an image gets them from Flathub;
+this repository and its builds on GitHub do not pass them on. **Whoever gives such an image to others has to give the source of
+exactly those versions with it.** Flathub has Wine's (`runtime/org.winehq.Wine.Sources`). For the runtime there is no such
+package: the parts and where each comes from are in its `/usr/manifest.json`, and have to be collected.
+
 The standalone Linux GUI demo links to system SDL2 (Zlib). It uses
 [rust-sdl2](https://crates.io/crates/sdl2) 0.38.0 (MIT), `sdl2-sys` 0.38.1
 (MIT AND Zlib), and their Cargo-locked transitive dependencies: `bitflags`,

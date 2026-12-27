@@ -112,6 +112,10 @@ So one signature covers everything, and it does not matter which server or cache
     all others: 5 MB for GNOME's runtime in Swedish, instead of 390 MB for every language. Flathub sees which language that is, and the library says so. The files go where the app's own links to them lead (`share/runtime/locale/<language>`). An installed app without the chosen
     language counts as having a newer version, so nothing is fetched unless the user asks. The app is started with `LANG` for the language only if its runtime has it, and in English otherwise.
 
+12. **Wine comes with Toren** (decided, the owner 2026-12-27), so that Windows programs run on a new installation without anything to fetch first. It is Flathub's package, unchanged: building Wine is not
+    Toren's work, and the app library can update it. The installer puts it into `/apps` from a file on the ISO that holds what Flathub sent, with the package service's own code and checks
+    ([INSTALLER.md](../INSTALLER.md), "Apps that come with Toren"). It is an app like any other and no part of the system in its slots, which stay small, and so do their updates.
+
 ### What real apps showed
 
 2026-12-25, with Flathub's own server. The signature, both lists and everything fetched were right at the first try, with the code of step 1: 4,397 apps for x86-64, 2,626 of them verified. Three runtimes and six apps were
@@ -152,7 +156,8 @@ With step 6 both start from the Apps menu, and run at the same time.
 - Toren trusts Flathub's builds and reviews for what is in an app. What a bad app can reach is limited by point 5, not by a signature. The weak points are listed in APPS.md.
 - The signature is RSA, which a large quantum computer could forge. That is Flathub's choice, and TLS with Toren's hybrid key exchange (ADR-0059) does not replace it.
 - **Before a release,** Flathub has to be asked: their [terms](https://flathub.org/terms-and-conditions) forbid copying the service without written permission, and do not mention clients other than their own.
-  Their name and logo are not used as if they were behind Toren's library.
+  Their name and logo are not used as if they were behind Toren's library. That goes for an ISO with Wine on it too, which also has to bring the source of what it carries
+  ([THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md)).
 
 - Flathub's key in Toren ends on 2027-06-14. From then on nothing can be installed until Toren gets the next one with an update. What is installed stays.
 
