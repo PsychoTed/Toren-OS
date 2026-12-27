@@ -29,6 +29,8 @@ USER_FEATURES=gui-control-server/test-menu-trace` (tools/app-ci.py runs it).
     that ended sooner, but not by `shutdown`, the user's picture is left out, until the user asks for
     it again.
 14. "Undo changes" brings every original back, and then the user's file again.
+15. A Linux program starts from its file after a yes to the powerbox: without a network and the user's files, and with nothing
+    left from the last time. A file that is no program does not.
 
 Usage: check-files.py ISO [--screenshot PNG]
 """
@@ -44,6 +46,7 @@ import zlib
 from fat16 import beside_toren
 from toren_qemu import Toren
 
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TEXT = "the same bytes"
 # Rows in the sidebar, which come before the open folder's in the tree.
 PLACES = 10
@@ -206,6 +209,8 @@ def share(toren, colour):
 
 
 RED = b"\xff\0\0"
+# Of linux/tests/programs/window.rs.
+GREEN = b"\x10\xc0\x40"
 BLUE = b"\0\0\xff"
 # Toren Night's accent, and the gold that only system dialogs have (ADR-0070).
 ACCENT = b"\x56\xc8\xe8"
@@ -282,12 +287,7 @@ def change_wallpaper(iso, picture):
         with Toren(iso, disk=disk) as toren:
             command(toren, "mkdir /user")
             for name in ("red.png", "blue.png"):
-                mark = len(toren.transcript)
-                toren.shell(f"foreign copy 1 /{name.upper()} /user/{name}")
-                deadline = time.monotonic() + 60
-                while f"read back) to /user/{name}".encode() not in toren.transcript[mark:]:
-                    assert time.monotonic() < deadline, bytes(toren.transcript[mark:])
-                    toren.pump()
+                foreign_copy(toren, name.upper(), f"/user/{name}")
             command(toren, f"write /user/text.png {TEXT}")
             toren.launch("files", timeout=120)
             toren.home()
@@ -330,6 +330,110 @@ def change_wallpaper(iso, picture):
             assert share(toren, RED) + share(toren, BLUE) < 0.001
             undo_all(toren, picture)
     print("Desktop: a wallpaper and a logo of the user's are used from the next start, a file that is none is not")
+
+
+# What a program linked here loads, and where a runtime has it.
+LIBRARIES = {"LOADER.BIN": ("/lib64/ld-linux-x86-64.so.2", "lib64/ld-linux-x86-64.so.2"),
+             "LIBC.BIN": ("/lib/x86_64-linux-gnu/libc.so.6", "lib/libc.so.6"),
+             "LIBGCC.BIN": ("/lib/x86_64-linux-gnu/libgcc_s.so.1", "lib/libgcc_s.so.1")}
+RUNTIME = "/apps/runtimes/org.freedesktop.Platform/25.08/1/files"
+
+
+def linux_program(folder, source, kind="musl"):
+    """A Linux program from linux/tests/programs: static with `musl`, with this computer's libraries with `gnu`."""
+    out = os.path.join(folder, f"{source}-{kind}")
+    subprocess.run(["rustc", "--edition=2024", "-O", "--target", f"x86_64-unknown-linux-{kind}", "-C", "strip=symbols",
+                    "-o", out, os.path.join(ROOT, "linux/tests/programs", f"{source}.rs")], check=True)
+    with open(out, "rb") as program:
+        return program.read()
+
+
+def wait_line(toren, text, mark, timeout=60):
+    deadline = time.monotonic() + timeout
+    while text.encode() not in toren.transcript[mark:]:
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"no {text!r}: {bytes(toren.transcript[mark:])[-2000:]!r}")
+        toren.pump()
+
+
+def foreign_copy(toren, source, target):
+    """Copy a file from the FAT partition."""
+    said = command(toren, f"foreign copy 1 /{source} {target}")
+    assert f"read back) to {target}" in said, said
+
+
+def ask_start(toren, name, answer=("tab", "tab", "ret"), picture=None):
+    """Choose the command that starts the file `name`, and answer the powerbox. Where the transcript was then."""
+    toren.click(row(toren, name), button="right")
+    toren.wait_for("MenuItem", "Start locked in…")
+    toren.click(toren.find("MenuItem", "Start locked in…"))
+    time.sleep(3)
+    if picture:
+        screenshot(toren, picture.replace(".png", "-start.png"))
+    mark = len(toren.transcript)
+    for key in answer:
+        toren.key(key)
+    return mark
+
+
+def start_program(iso, picture):
+    """A program from a file starts after a yes, locked in, and says so in its title."""
+    with tempfile.TemporaryDirectory() as directory:
+        disk = os.path.join(directory, "toren.raw")
+        with open(disk, "wb") as image:
+            files = {"ALONE.BIN": linux_program(directory, "alone"), "WINDOW.BIN": linux_program(directory, "window"),
+                     "LINKED.BIN": linux_program(directory, "alone", "gnu")}
+            for name, (path, _) in LIBRARIES.items():
+                with open(path, "rb") as library:
+                    files[name] = library.read()
+            image.write(beside_toren(files))
+        with Toren(iso, disk=disk) as toren:
+            command(toren, "mkdir /user")
+            for name in ("alone", "linked", "window"):
+                foreign_copy(toren, f"{name.upper()}.BIN", f"/user/{name}")
+            command(toren, f"write /user/text {TEXT}")
+            # A runtime, as it comes with an app. Before Files runs, whose traces could cut the lines waited for.
+            parts = RUNTIME.split("/")
+            folders = ["/".join(parts[:end]) for end in range(2, len(parts) + 1)]
+            for folder in (*folders, f"{RUNTIME}/lib", f"{RUNTIME}/lib64"):
+                command(toren, f"mkdir {folder}")
+            for name, (_, path) in LIBRARIES.items():
+                foreign_copy(toren, name, f"{RUNTIME}/{path}")
+            toren.launch("files", timeout=120)
+            toren.home()
+            wait_rows(toren, "alone", "linked", "text", "window")
+            # Enter alone starts nothing, nor does Cancel.
+            for answer in (("ret", "esc"), ("tab", "ret")):
+                mark = ask_start(toren, "alone", answer, picture)
+                time.sleep(5)
+                toren.pump()
+                assert b"alone: " not in toren.transcript[mark:], "it started without a yes"
+            # Twice: the second one finds nothing that the first one saved.
+            for _ in range(2):
+                mark = ask_start(toren, "alone")
+                wait_line(toren, "alone: done mine", mark)
+                said = bytes(toren.transcript[mark:]).decode(errors="replace")
+                assert "alone: from before: nothing" in said, said
+                assert "FILES" not in said and "CONNECTED" not in said, said
+            # This one takes its libraries from the runtime.
+            mark = ask_start(toren, "linked")
+            wait_line(toren, "alone: done mine", mark)
+            said = bytes(toren.transcript[mark:]).decode(errors="replace")
+            assert "FILES" not in said and "CONNECTED" not in said, said
+            # The newest runtime has nothing in it now.
+            command(toren, f"mkdir {os.path.dirname(os.path.dirname(os.path.dirname(RUNTIME)))}/26.08")
+            for name in ("text", "linked"):
+                mark = ask_start(toren, name)
+                wait_line(toren, "gui-apps: an installed app did not start", mark)
+            assert share(toren, GREEN) < 0.001
+            ask_start(toren, "window")
+            until = time.monotonic() + 60
+            while share(toren, GREEN) < 0.005:
+                assert time.monotonic() < until, "no window of the program"
+                time.sleep(1)
+            if picture:
+                screenshot(toren, picture.replace(".png", "-started.png"))
+    print("Files: a program from a file starts after a yes, with no network and none of the user's files")
 
 
 def main():
@@ -491,6 +595,7 @@ def main():
         command(toren, "cd", "/user")
         command(toren, "cd ..")
         print("Shell: cd goes to a folder, and commands start there")
+    start_program(args.iso, args.screenshot)
     change_wallpaper(args.iso, args.screenshot)
 
 

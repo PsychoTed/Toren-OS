@@ -752,7 +752,7 @@ fn run_window<A: App>(
         {
             busy = true;
             let request = picks::request(&wanted);
-            if wanted.in_app {
+            if wanted.in_app || wanted.start {
                 ui.set_opened_in_app(match request {
                     Some((request, _)) => {
                         let texts = picks::texts(&wanted, "");

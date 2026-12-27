@@ -8,7 +8,7 @@ Rule: a milestone in [ROADMAP.md](ROADMAP.md) is complete when its tests exist a
 
 ## Status (`main`, 2026-12-17)
 
-- **`make test`** runs 105 QEMU cases (`CASES` in `tests/run.sh`), without graphics: BIOS and UEFI,
+- **`make test`** runs 107 QEMU cases (`CASES` in `tests/run.sh`), without graphics: BIOS and UEFI,
   1–20 cores, the self-test kernel with 75 self-tests and the release kernel, crash and fault-injection
   cases, user-mode drivers (xHCI, virtio-blk, AHCI), TFS on disk, the installer (its encrypted disk is then read back from the host with `tfs-recovery`), signed update files (`update-file`, which boots four times on its own, [INSTALLER.md](INSTALLER.md) "Update files"), power off and restart.
   See the next section. The graphical session is checked against QEMU framebuffer dumps by
@@ -1078,6 +1078,10 @@ The QEMU case `linux-gtk` does the same with `linux/tests/programs/gtk.rs`, a sm
 library of the computer that runs the tests (packages `libgtk-4-1`, `foot` and `fonts-dejavu-core`). It has colours that are easy to find. Checked are a text field, a
 drop-down list, a button, and the button of its own that closes the window. After that the Linux terminal `foot` starts `colours.rs` from the same folder in its
 window, which reads a line that was corrected with Backspace, hears of Ctrl+C, and ends.
+
+`apps/check-files.py` starts program files from Files, which lie on a FAT disk made for the test: `linux/tests/programs/alone.rs`, both static and
+with libraries from a small runtime, prints what it can reach and must find no network and none of the user's files. `window.rs` must show its
+window. A text file must be refused, and so must a program without its libraries. The title of the window is not checked. Cancel and Enter in the question must start nothing.
 
 The QEMU case `memory-full` runs `elftest hoard`, which takes all the memory that a program can have, in the terminal window
 (`tests/memory_full.py`). Meanwhile the menu and the secure attention view must open and close, and the terminal must take a

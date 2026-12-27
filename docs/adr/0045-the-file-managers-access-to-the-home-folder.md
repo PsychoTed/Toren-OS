@@ -46,11 +46,18 @@ Three ways were considered. John chose the first.
    neither name an app nor pass it anything. The powerbox grants the file to that app, read only, and
    refuses the apps' data and the trash. A name can lie, so the app checks the content itself and says when
    it is something else. Without an app for the type, Files says so (GUI-172, issue #759).
-8. **Starting a program from Files.** An installed app starts directly, as from the Apps menu. A program
+8. **Starting a program from Files.** An installed app starts from the Apps menu, not from here. A Linux program
    that is not installed starts locked in: no network and none of the user's files, except those the user
-   picks for it in the dialog. The sandbox is the protection. A question the first time such a program
-   starts is a trial, and goes if it annoys people (John, 2026-12-22). Not built yet either (GUI-173, issue #760); a
-   [design](../research/start-a-program-from-files.md) waits for the app library's window.
+   picks for it in the dialog (which Linux programs cannot do yet). The sandbox is the protection. A question before such
+   a program starts is a trial, and goes if it annoys people (John, 2026-12-22). Built for GUI-173 (issue #760, John,
+   2026-12-26), after this [design](../research/start-a-program-from-files.md):
+   - "Start locked in…" is a command in the menu of a file. A double click never starts anything.
+   - Files sends the path (GUI operation StartFile, 55, protocol 21) and hears nothing of the answer. The powerbox asks in
+     its own window, every time, and Enter alone does not start it. After a yes it grants that file, read only, not to Files
+     but to the desktop's worker for installed apps (ADR-0065). Nobody else can have it, and the next start takes it back.
+   - The worker copies the file into memory and starts it. The program gets an empty folder, which is emptied before the next
+     start, no network, and an installed app's runtime to read if it needs libraries. The desktop writes "Unknown Linux
+     program" in the title of each of its windows.
 9. **The trash can.** Delete in Files moves to the trash without a question; Shift+Delete asks and then
    deletes for good (John, 2026-12-22). The trash is `/user/.trash`: one folder per removed thing, with the
    thing itself and the path it had. `tfs-server` makes both in one transaction, and puts things back the
