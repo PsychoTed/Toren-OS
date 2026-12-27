@@ -112,7 +112,7 @@ def check_bar(iso):
         alone_and_in_front("Memory")
         # The third button from the right minimizes. Nothing takes a click there then.
         window = next(n for n in toren.tree() if n.role == "Window")
-        toren.point(window.width - 40, -12)
+        toren.point(window.width - 91, -20)
         toren.button(True)
         toren.button(False)
         toren.click(toren.find("Button", "Threads"))

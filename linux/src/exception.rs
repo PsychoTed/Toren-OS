@@ -10,6 +10,13 @@ use linux_raw_sys::general as raw;
 const USER_END: u64 = 1 << 47;
 /// The error code of `int3` when programs may not use the interrupt: the number, and that it is one.
 const BREAKPOINT: u32 = 3 << 3 | 2;
+/// The error code of `int 0x80`, and its size.
+const SYSTEM_CALL_32: u32 = 0x80 << 3 | 2;
+const SYSTEM_CALL_32_SIZE: u64 = 2;
+/// `set_thread_area` in 32-bit Linux; `linux-raw-sys` has the numbers of 64-bit Linux.
+const SET_THREAD_AREA_32: u32 = 243;
+/// Added to the number of such a system call in the list of those that are missing.
+const NUMBERS_32: u32 = 1_000_000;
 /// The one-byte form of `int3`.
 const BREAKPOINT_SIZE: u64 = 1;
 
@@ -32,11 +39,37 @@ impl Process {
         registers: &mut Registers,
         exception: Exception,
     ) -> Outcome {
+        if (exception.number, exception.error) == (13, SYSTEM_CALL_32) {
+            return self.system_call_32(host, thread, registers);
+        }
         let fault = match self.to_fault(host, registers, exception) {
             Ok(fault) => fault,
             Err(_) => return Outcome::Killed(raw::SIGSEGV),
         };
         self.fault(host, thread, registers, fault)
+    }
+
+    /// `int 0x80`, with which a program calls 32-bit Linux, also from 64-bit code. Toren runs no 32-bit Linux
+    /// programs, but one of its calls is the only way to a segment for 32-bit code.
+    fn system_call_32(
+        &mut self,
+        host: &mut impl Host,
+        thread: u32,
+        registers: &mut Registers,
+    ) -> Outcome {
+        if !self.make_current(thread) || self.is_stopped(host) {
+            return Outcome::Wait;
+        }
+        registers.rip = registers.rip.saturating_add(SYSTEM_CALL_32_SIZE);
+        let number = registers.rax as u32;
+        let result = if number == SET_THREAD_AREA_32 {
+            self.set_thread_area(host, u64::from(registers.rbx as u32))
+        } else {
+            self.unsupported.insert(number.saturating_add(NUMBERS_32));
+            Err(Errno::ENOSYS)
+        };
+        let outcome = self.finish(host, registers, number, result);
+        self.settle(host, registers, outcome)
     }
 
     fn to_fault(

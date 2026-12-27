@@ -148,6 +148,31 @@ since the kernel only does 64-bit `sysret`). A 32-bit code segment is therefore 
 after the TSS when needed, and 32-bit programs enter and exit via `iretq`, not `sysret`. Nothing in
 today's order needs to be changed. Nor may the order be changed so that this possibility disappears.
 
+*Amended 2026-12-27: 32-bit code exists, for one purpose.* The installers of many Windows programs are 32-bit even when
+the program is not (Notepad++, and everything that is made with NSIS). On Linux, Wine runs such a program inside a 64-bit process:
+the program's own code is 32-bit, and everything below it, also every call to the system, is 64-bit. The two jump into each other
+with a far jump. So Toren needs no table of 32-bit Linux calls and no 32-bit ELF programs, only this:
+
+* The user's selectors got the numbers that they have on Linux, since Wine has them written in its code. The slot for 32-bit code is
+  therefore directly before user data, where `sysret` with a 32-bit operand would look for it, and not after the TSS.
+* A thread asks for it with `thread_set_base` (3), with the base of one data segment, in which such code finds what belongs to its
+  thread. On Linux that is `set_thread_area`, and the library answers it.
+* An exception tells the runtime which code it was in, and the runtime goes back with a far jump.
+
+What it adds for an attacker, all of it only for a Linux program that has asked:
+
+| New | What holds |
+|---|---|
+| Two descriptors that user mode can load | The kernel builds them, always for ring 3 and always one code segment and one data segment. The program chooses 32 bits of a base. No LDT, no call gates, no 16-bit segments, no other types. |
+| Exceptions and interrupts from 32-bit code | The same gates, stubs and stack as before. The processor saves CS and SS, and `iretq` takes them back. The kernel never uses a program's segment itself. |
+| `syscall` from 32-bit code, on AMD only | An entry of its own of two instructions, which answers "no such call" and touches no memory. |
+| `sysenter`, `int 0x80` | #GP, as before. The registers of `sysenter` are now set to 0 at start instead of left as the firmware had them. |
+| DS, ES and FS follow the thread | Only selectors that the kernel knows are loaded again, all others become 0. The next thread gets none of them. |
+| Addresses in 32-bit code | They reach the lowest 4 GiB of the process's own memory, through the same page tables. |
+
+It is off for all other threads, whose slots are empty while they run. A program that locks itself in (`give_up_syscalls`), as the browser's
+sandboxed processes do, cannot ask for it and loses it if it had it. Native programs cannot ask at all.
+
 **Proton** is a goal for 1.x or later. The foundation is the mechanisms above, not Proton-specific code.
 
 **Not decided now:** which Linux version the personality reports, `/proc` and `/sys`, namespaces,

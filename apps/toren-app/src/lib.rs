@@ -139,7 +139,7 @@
 //!
 //! # The heap
 //!
-//! This crate is the app's global allocator: private pages, 16 MiB
+//! This crate is the app's global allocator: private pages, 1 MiB
 //! mapped on the first allocation and never freed before the process
 //! ends. So the app value given to [`run`] may allocate (`Vec`, `String`)
 //! when it is built, before `run` is called. When something does not fit

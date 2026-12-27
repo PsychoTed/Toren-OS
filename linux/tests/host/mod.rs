@@ -25,9 +25,9 @@ use std::time::Duration;
 pub use toren_linux::ram::Tree;
 use toren_linux::shared::{FileAccess, Member};
 use toren_linux::{
-    AddressSpace, Bases, Clock, Config, ExtendedState, Fault, Host, HostError, LoadError, Mapping,
-    Outcome, Process, Program, Protection, Range, Registers, SharedFile, Source, Spawn, Status,
-    Stream, Terminal, Watching,
+    AddressSpace, Bases, Clock, Config, Exception, ExtendedState, Fault, Host, HostError,
+    LoadError, Mapping, Outcome, Process, Program, Protection, Range, Registers, SharedFile,
+    Source, Spawn, Status, Stream, Terminal, Watching,
 };
 use world::{PID, Shared};
 
@@ -39,6 +39,7 @@ const HELPER: u64 = 0x7100_0000_0000;
 const BASE: u64 = 0x5555_5555_4000;
 const USER_END: u64 = 0x7FFF_FFFF_F000;
 const SYSCALL: [u8; 2] = [0x0F, 0x05];
+const INT_80: [u8; 2] = [0xCD, 0x80];
 /// `lock cmpxchg [rdi], esi`, which is behind it in the helper page.
 const EXCHANGE: [u8; 4] = [0xF0, 0x0F, 0xB1, 0x37];
 /// The tile registers in the processor's feature mask.
@@ -62,6 +63,8 @@ enum Event {
     Syscall,
     Interrupt,
     Fault(Fault),
+    /// `int 0x80`: a system call of 32-bit Linux.
+    Call32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -212,7 +215,7 @@ impl Tracee {
     }
 
     fn trace_at(&self, request: libc::c_uint, addr: u64, data: u64) -> io::Result<()> {
-        // SAFETY: the requests used here take plain numbers, not pointers into this process.
+        // SAFETY: the requests used here take plain numbers, or only read what `data` points to.
         check(unsafe { libc::ptrace(request, self.current, addr, data) }).map(drop)
     }
 
@@ -280,6 +283,8 @@ impl Tracee {
         [regs.rdi, regs.rsi, regs.rdx, regs.r10, regs.r8, regs.r9] = args;
         regs.rax = number as u64;
         regs.rip = at;
+        // Also when the program was in 32-bit code.
+        (regs.cs, regs.ss) = (0x33, 0x2b);
         // Not inside a system call: nothing to restart.
         regs.orig_rax = u64::MAX;
         self.set_registers(&regs)?;
@@ -364,6 +369,15 @@ impl Tracee {
         // general protection when there is no address.
         let fetch = address.wrapping_sub(self.registers()?.rip) < MAX_INSTRUCTION;
         let trap = if code == libc::SI_KERNEL { 13 } else { 14 };
+        if signal == libc::SIGILL {
+            return Ok(Fault {
+                signal: signal as u32,
+                code,
+                address,
+                trap: 6,
+                error: 0,
+            });
+        }
         Ok(Fault {
             signal: signal as u32,
             code,
@@ -573,6 +587,15 @@ impl Host for Tracee {
         self.set_registers(&regs).map_err(|_| HostError::Io)
     }
 
+    fn set_data32(&mut self, base: u32) -> Result<(), HostError> {
+        const SET_THREAD_AREA: libc::c_uint = 26;
+        const ENTRY: u32 = 12;
+        // `struct user_desc`: 32-bit data, up to 4 GiB.
+        let wanted = [ENTRY, base, 0xF_FFFF, 1 | 1 << 4];
+        self.trace_at(SET_THREAD_AREA, ENTRY.into(), wanted.as_ptr() as u64)
+            .map_err(|_| HostError::Io)
+    }
+
     fn confine(&mut self, files: Vec<FileAccess>) -> Result<(), HostError> {
         self.member.confine(files);
         Ok(())
@@ -701,12 +724,18 @@ impl Host for Tracee {
 macro_rules! same_registers {
     ($($name:ident)*) => {
         fn from_linux(linux: &libc::user_regs_struct) -> Registers {
-            Registers { $($name: linux.$name,)* rflags: linux.eflags }
+            // The rest of the library only knows the segments of 32-bit code.
+            let segments = if linux.cs == 0x33 { 0 } else { linux.cs | linux.ss << 16 };
+            Registers { $($name: linux.$name,)* rflags: linux.eflags, segments }
         }
 
         fn to_linux(regs: &Registers, linux: &mut libc::user_regs_struct) {
             $(linux.$name = regs.$name;)*
             linux.eflags = regs.rflags;
+            (linux.cs, linux.ss) = match regs.segments {
+                0 => (0x33, 0x2b),
+                segments => (segments & 0xffff, segments >> 16),
+            };
             // Not inside a system call: nothing for Linux to restart.
             linux.orig_rax = u64::MAX;
         }
@@ -863,6 +892,14 @@ impl Tracee {
                 Event::Syscall => process.syscall(self, key, &mut regs),
                 Event::Interrupt => process.interrupt(self, key, &mut regs),
                 Event::Fault(fault) => process.fault(self, key, &mut regs, fault),
+                Event::Call32 => {
+                    let exception = Exception {
+                        number: 13,
+                        error: 0x80 << 3 | 2,
+                        address: 0,
+                    };
+                    process.exception(self, key, &mut regs, exception)
+                }
             };
             let state = loop {
                 outcome = match outcome {
@@ -943,7 +980,16 @@ impl Tracee {
         let mut regs = from_linux(&linux);
         let state = if signal == libc::SIGTRAP | 0x80 {
             regs.rax = linux.orig_rax;
-            State::Asks(Event::Syscall)
+            // Linux tells of `int 0x80` in the same way. On Toren it is an exception.
+            let mut instruction = [0; 2];
+            let at = regs.rip - 2;
+            let found = self.read_memory(at, &mut instruction);
+            if found.is_ok() && instruction == INT_80 {
+                regs.rip = at;
+                State::Asks(Event::Call32)
+            } else {
+                State::Asks(Event::Syscall)
+            }
         } else if signal == libc::SIGSTOP {
             State::Asks(Event::Interrupt)
         } else {

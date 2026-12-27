@@ -131,7 +131,9 @@ disks. Those had grown to 68 KiB of it (732 KiB with them, 664 without).
   at 0, the bases survive switches and interrupts, an exception with a user GS base set; ADR-0017
   requirement 6), personality per process (a process with the Linux personality redirects its
   system calls with `syscall_redirect` and finds every register unchanged at the entry; hostile ranges
-  and entries, a second registration, a second thread and a native caller are refused, while native programs on the same CPUs work; ADR-0017 requirement 1), the demo programs for
+  and entries, a second registration, a second thread and a native caller are refused, while native programs on the same CPUs work; ADR-0017 requirement 1), 32-bit code (`user_compat`: only for a thread
+  that asked, its segments survive switches and are gone for the next thread, its exceptions reach the handler with their selectors, its
+  system calls are refused, and a process that has given up calls or is native cannot ask), the demo programs for
   `run` (`hello` and `ticker`, boot modules from user/demos; each is listed as a process while it runs, writes exactly its output and exits with 0), page tables on all cores simultaneously, the CPU info, the event log, the JSON writer's
   escaping, core index and JIT limits, the slab caches, reclamation of bootloader memory, locks released out of order,
   owned physical blocks, the sleep timing contract, the kernel stacks and kernel threads).

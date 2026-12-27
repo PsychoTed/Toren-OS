@@ -39,8 +39,10 @@ pub struct Area {
     pub itself: u64,
     /// The place among the threads.
     pub place: usize,
-    /// The last two instructions on the way to a program with a GS base of its own (`last_jumps`).
+    /// The last two instructions on the way to a program with a GS base of its own (`linux_last_jumps`).
     pub last_jump: u64,
+    /// The one that is taken this time.
+    way_out: u64,
     /// The address of what those two need (`Place::jump`).
     pub jump: u64,
     /// The program's.
@@ -73,6 +75,7 @@ impl Area {
             r15: 0,
             rip: 0,
             rflags: 0,
+            segments: 0,
         },
         cause: 0,
         error: 0,
@@ -81,6 +84,7 @@ impl Area {
         itself: 0,
         place: 0,
         last_jump: 0,
+        way_out: 0,
         jump: 0,
         bases: Bases { fs: 0, gs: 0 },
         vectors: Vectors([0; 512]),
@@ -93,7 +97,7 @@ impl Area {
     }
 }
 
-const _: () = assert!(offset_of!(Area, registers) == 0 && offset_of!(Area, address) == 20 * 8);
+const _: () = assert!(offset_of!(Area, registers) == 0 && offset_of!(Area, address) == 21 * 8);
 
 global_asm!(
     ".global linux_event",
@@ -133,6 +137,8 @@ global_asm!(
     "linux_resume:",
     "cmp qword ptr gs:[{gs}], 0",
     "jne 2f",
+    "cmp qword ptr gs:[{segments}], 0",
+    "jne 2f",
     "mov rsp, gs:[{stack}]",
     "push qword ptr gs:[{rflags}]",
     "popfq",
@@ -153,7 +159,7 @@ global_asm!(
     "mov r15, gs:[{r15}]",
     "mov rsp, gs:[{rsp}]",
     "jmp qword ptr gs:[{rip}]",
-    // The program has a GS base of its own. After this call the runtime's is gone, so all registers come
+    // The program has a GS base of its own, or goes on in 32-bit code. After this call the runtime's is gone, so all registers come
     // from the area by its address. The kernel gives the runtime's back at the next entry.
     "2:",
     "mov rbx, gs:[{itself}]",
@@ -167,6 +173,23 @@ global_asm!(
     "mov rax, [rbx + {rsp}]",
     "mov [rdx], rax",
     "mov rax, [rbx + {rip}]",
+    "mov rsi, [rbx + {last_jump}]",
+    // In 32-bit code: the address becomes a far one, with the segment above it, and the jump is the other one
+    // of this place. Such code can have its stack in another segment than 0x2b. The kernel only writes this
+    // word when an event comes from the program, so it is 0 again for the next system call.
+    "mov ecx, [rbx + {segments}]",
+    "test ecx, ecx",
+    "jz 4f",
+    "mov qword ptr [rbx + {segments}], 0",
+    "add rsi, {far}",
+    "mov edi, ecx",
+    "shr edi, 16",
+    "mov ss, edi",
+    "movzx ecx, cx",
+    "shl rcx, 32",
+    "or rax, rcx",
+    "4:",
+    "mov [rbx + {way_out}], rsi",
     "mov [rdx + 8], rax",
     // Nothing is pushed from here on: what is below `rsp` is the area.
     "lea rsp, [rbx + {rflags}]",
@@ -188,10 +211,13 @@ global_asm!(
     "pop r13",
     "pop r14",
     "pop r15",
-    "jmp qword ptr [rsp + {last_jump} - {rip}]",
+    "jmp qword ptr [rsp + {way_out} - {rip}]",
     "3: ud2",
     gs = const offset_of!(Area, bases) + offset_of!(Bases, gs),
     last_jump = const offset_of!(Area, last_jump),
+    way_out = const offset_of!(Area, way_out),
+    far = const LAST_JUMP / 2,
+    segments = const offset_of!(Area, registers.segments),
     jump = const offset_of!(Area, jump),
     stack = const offset_of!(Area, stack),
     itself = const offset_of!(Area, itself),
@@ -217,11 +243,12 @@ global_asm!(
     event = sym event,
 );
 
-/// How many bytes each of `linux_last_jumps` has.
-const LAST_JUMP: usize = 16;
+/// How many bytes each of `linux_last_jumps` has: one half for 64-bit code, the other for 32-bit code.
+const LAST_JUMP: usize = 32;
 
 // The last register is `rsp`, and then nothing is left to find the area with. So each place has two
-// instructions of its own, which know where the program's `rsp` and `rip` were put for them.
+// instructions of its own, which know where the program's `rsp` and `rip` were put for them, and two
+// more that load CS too.
 global_asm!(
     ".balign {size}",
     ".global linux_last_jumps",
@@ -231,6 +258,9 @@ global_asm!(
     ".rept {places}",
     "mov rsp, [rip + {first} + linux_place + {rsp}]",
     "jmp qword ptr [rip + {first} + linux_place + {rip}]",
+    ".balign {size} / 2",
+    "mov rsp, [rip + {first} + linux_place + {rsp}]",
+    "jmp fword ptr [rip + {first} + linux_place + {rip}]",
     ".balign {size}",
     ".set linux_place, linux_place + {stride}",
     ".endr",
