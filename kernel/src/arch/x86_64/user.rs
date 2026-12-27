@@ -33,6 +33,9 @@ use super::smp::{PERCPU_KERNEL_RSP, PERCPU_USER_RSP};
 use core::arch::global_asm;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+const SYSENTER_CS: u32 = 0x174;
+const SYSENTER_ESP: u32 = 0x175;
+const SYSENTER_EIP: u32 = 0x176;
 const STAR: u32 = 0xC000_0081;
 const LSTAR: u32 = 0xC000_0082;
 const CSTAR: u32 = 0xC000_0083;
@@ -216,10 +219,13 @@ pub fn init_cpu() {
     wrmsr(STAR, (sysret_base << 48) | ((KERNEL_CS as u64) << 32));
     let entry = if super::isolation::on() { toren_syscall_entry_isolated } else { toren_syscall_entry };
     wrmsr(LSTAR, entry as *const () as u64);
-    // No 32-bit programs (the 32-bit user code slot is empty); a
-    // `syscall` därifrån kan inte förekomma. Ingång 0 vore SMEP-fel i ring 0,
-    // så samma ingång, där en icke-kanonisk retur ändå stoppas.
-    wrmsr(CSTAR, entry as *const () as u64);
+    // From 32-bit code (`compat`), and only on AMD: refused.
+    wrmsr(CSTAR, super::compat::toren_syscall_compat as *const () as u64);
+    // `sysenter`, which 32-bit code could try, is a #GP while its CS is 0.
+    // Nobody has set these, but the firmware may have.
+    for sysenter in [SYSENTER_CS, SYSENTER_ESP, SYSENTER_EIP] {
+        wrmsr(sysenter, 0);
+    }
     wrmsr(SFMASK, SYSCALL_MASK);
     wrmsr(KERNEL_GS_BASE, 0);
     wrmsr(FS_BASE, 0);
@@ -326,7 +332,17 @@ pub fn bad_user_iret(f: &Frame) -> Option<u64> {
 /// exception stub, which decides `swapgs` by the sign of the GS base, can
 /// never take a user base for the kernel's (DOS-029).
 pub fn set_user_tls(fs: u64, gs: u64) {
+    set_user_fs(fs);
+    set_user_gs(gs);
+}
+
+/// Only the FS base, see `set_user_tls`.
+pub fn set_user_fs(fs: u64) {
     wrmsr(FS_BASE, fs);
+}
+
+/// Only the GS base, see `set_user_tls`.
+pub fn set_user_gs(gs: u64) {
     wrmsr(KERNEL_GS_BASE, gs);
 }
 

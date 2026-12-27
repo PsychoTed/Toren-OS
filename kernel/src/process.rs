@@ -212,6 +212,9 @@ pub fn give_up_syscalls(mask: u64) -> Result<(), ()> {
         return Err(());
     }
     let now = p.given_up.fetch_or(mask, Ordering::Relaxed) | mask;
+    // A program that locks itself in has no 32-bit code from then on either.
+    #[cfg(target_arch = "x86_64")]
+    crate::sched::set_compat(None);
     // This thread goes on running on this CPU, so hold it to the mask at once; no other CPU runs the
     // process (it is alone), so no other per-CPU copy can be stale.
     crate::sync::without_interrupts(|| {
