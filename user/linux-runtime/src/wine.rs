@@ -59,25 +59,49 @@ echo "$1" > "$HOME/.wine/toren-version"
 /// Start a Windows program in its own `C:`. The desktop's worker (`user/shell/src/target/wine.rs`) says in a line for each start
 /// where the file is: the first one is there from the start, and more come while programs run. `$1`: Wine's version. A newer one
 /// brings the `C:` up to date first.
+///
+/// Wine has a desktop, a program of its own that all windows need. The first program with a window makes Wine start it, but only
+/// waits some seconds. On a slow or busy computer the program then goes on without, and never gets a window. So the desktop is
+/// started here, and has written down through what it draws before the first program starts. It ends a second after its last user,
+/// which can be while the next program still loads. So a `cmd` that waits for a key uses it as well. Its input ends when `starts`
+/// is empty: a minute after the last program that was started here. An installer that opens what it installed ends at once, and
+/// that one may need its time.
 const START: &str = r#"
 exec 3<&0 </dev/null
 cd "$HOME/.wine/drive_c"
-start() {
-    case $1 in
-    *.lnk) wine start /unix "$1" ;;
-    *.msi) wine msiexec /i "$1" ;;
-    *) cd "${1%/*}" && wine "$1" ;;
-    esac
-}
 if [ "$(cat "$HOME/.wine/toren-version")" != "$1" ]; then
     wine wineboot --update
     wineserver -w
     share_all
     echo "$1" > "$HOME/.wine/toren-version"
 fi
+starts=$(mktemp -d)
+start() {
+    mark=$(mktemp -p "$starts")
+    cd "${1%/*}" && wine start /wait /unix "$1"
+    sleep 60
+    rm "$mark"
+}
+started() {
+    set -- "$starts"/*
+    [ -e "$1" ]
+}
+up=$(mktemp)
+: > "$starts/desktop"
+# By its name alone, Wine's `start` starts it, which uses the desktop itself.
+while started; do sleep 5; done 3<&- | wine cmd /c 'echo up & pause' 3<&- >"$up" &
+holder=$!
+until [ -s "$up" ] || ! kill -0 $holder; do sleep 0.1; done
+wine 'C:\windows\system32\explorer.exe' /desktop 3<&- &
+desktop=$!
+until wine reg query 'HKLM\System\CurrentControlSet\Control\Video' /s /v GraphicsDriver >/dev/null 2>&1; do
+    kill -0 $desktop || break
+    sleep 0.1
+done
 IFS= read -r program <&3
 while IFS= read -r next <&3; do (start "$next") 3<&- & done &
 (start "$program") 3<&-
+rm "$starts/desktop"
 wineserver -w
 "#;
 
@@ -409,11 +433,15 @@ mod tests {
         }
         std::fs::write(home.join(".wine/toren-version"), "v1\n").unwrap();
         for (name, script) in [
-            ("wine", "echo \"${PWD##*/}: $*\" >> $HOME/log; cat"),
+            (
+                "wine",
+                "case $1 in\ncmd) echo up; cat; echo held >> $HOME/log ;;\nstart) echo \"${PWD##*/}: $*\" >> $HOME/log; cat ;;\nesac",
+            ),
             (
                 "wineserver",
-                "until [ $(wc -l < $HOME/log) = 3 ]; do sleep 0.02; done",
+                "until [ $(wc -l < $HOME/log) = 4 ]; do sleep 0.02; done",
             ),
+            ("sleep", "exec /bin/sleep 0.02"),
         ] {
             let path = home.join(name);
             std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
@@ -425,6 +453,7 @@ mod tests {
             .args(args.skip(1))
             .env("HOME", &home)
             .env("PATH", format!("{}:/usr/bin:/bin", home.display()))
+            .env("TMPDIR", &home)
             .current_dir(&home)
             .stdin(std::process::Stdio::piped())
             .spawn()
@@ -436,13 +465,18 @@ mod tests {
         assert!(shell.wait().unwrap().success());
         let said = std::fs::read_to_string(home.join("log")).unwrap();
         let mut said: Vec<_> = said.lines().collect();
+        assert_eq!(
+            said.pop(),
+            Some("held"),
+            "the desktop was in use to the end"
+        );
         said.sort_unstable();
         assert_eq!(
             said,
             [
-                format!("1: {at}/1/räkna ut.exe"),
-                format!("drive_c: msiexec /i {at}/2/a.msi"),
-                format!("drive_c: start /unix {at}/b.lnk"),
+                format!("1: start /wait /unix {at}/1/räkna ut.exe"),
+                format!("2: start /wait /unix {at}/2/a.msi"),
+                format!("downloads: start /wait /unix {at}/b.lnk"),
             ]
         );
         std::fs::remove_dir_all(home).unwrap();
