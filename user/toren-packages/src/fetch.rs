@@ -4,7 +4,7 @@
 //! The server sends the files under their checksums, and which folder each belongs to is known only when all are there. So
 //! they lie beside each other at first, in [`FILES`], and are then moved to their places. That costs no copying.
 
-use crate::{Disk, Error, Kind, NEW, Node, Packages, Progress, Result, Server, version};
+use crate::{Disk, Error, Kind, NEW, Node, Packages, Progress, Result, Server, append, version};
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
@@ -121,7 +121,7 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
         }
         let mut data = Vec::new();
         self.server.get(&path, size, &mut |piece| {
-            data.extend_from_slice(piece);
+            append(&mut data, piece)?;
             show(data.len() as u64);
             Ok(())
         })?;

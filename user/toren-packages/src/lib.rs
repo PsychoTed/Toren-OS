@@ -73,13 +73,18 @@ pub enum Error {
     Stopped,
     /// Bytes that are missing on the disk.
     NoSpace(u64),
+    /// There is not enough memory.
+    NoMemory,
 }
 
 pub type Result<T> = core::result::Result<T, Error>;
 
 impl From<toren_flatpak::Error> for Error {
     fn from(error: toren_flatpak::Error) -> Self {
-        Error::Repository(error)
+        match error {
+            toren_flatpak::Error::Memory => Error::NoMemory,
+            error => Error::Repository(error),
+        }
     }
 }
 
@@ -389,12 +394,17 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
     /// A whole file from the server.
     fn whole(&mut self, path: &str, most: usize) -> Result<Vec<u8>> {
         let mut all = Vec::new();
-        self.server.get(path, most as u64, &mut |piece| {
-            all.extend_from_slice(piece);
-            Ok(())
-        })?;
+        self.server
+            .get(path, most as u64, &mut |piece| append(&mut all, piece))?;
         Ok(all)
     }
+}
+
+/// Memory that is not there is the app's trouble, not the end of the service.
+fn append(all: &mut Vec<u8>, piece: &[u8]) -> Result<()> {
+    all.try_reserve(piece.len()).map_err(|_| Error::NoMemory)?;
+    all.extend_from_slice(piece);
+    Ok(())
 }
 
 /// How much there is to fetch if the list has a newer version of the app or of its runtime, or what one of them lacks in the

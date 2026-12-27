@@ -168,9 +168,9 @@ mod tests {
             assert!(validate(&bad).is_none());
         }
         for (k, text) in [
-            (Key::OverrideAccent, "#56C8E8"),
+            (Key::OverrideAccent, "#D99A45"),
             (Key::OverrideText, "#10141C"),
-            (Key::GlassTint, "#56C8E8"),
+            (Key::GlassTint, "#D99A45"),
         ] {
             let mut values = defaults();
             values[k as usize] = k.parse(text).unwrap();

@@ -89,6 +89,19 @@ class Desktop(Toren):
             self.key("spc" if letter == " " else letter)
 
 
+def lit(toren, wanted):
+    """Wait until the wallpaper and the dock have their light, or only what is left of it behind a password question
+    (ADR-0070, veil.rs): the bottom rows, which the panel does not reach."""
+    deadline = time.monotonic() + 20
+    while True:
+        width, pixels = toren.picture()
+        brightest = max(pixels[-40 * 3 * width:])
+        if (brightest > 60) == wanted:
+            return
+        assert time.monotonic() < deadline, f"light {wanted} expected, brightest {brightest}"
+        time.sleep(0.5)
+
+
 def check(toren, picture):
     toren.shell("session --desktop gui-control-server")
     toren.wait_serial(b"gui-launcher: ready", timeout=60)
@@ -103,6 +116,7 @@ def check(toren, picture):
     rows, _ = toren.panel(lambda sign, page, state, note: page == "list" and state == "wifi-idle" and note == "-", 120)
     assert list(rows) == ["toren-test"] and rows["toren-test"][2] == "-", rows
     picture("list")
+    lit(toren, True)
     print("wifi panel: a click on the icon finds the network, and not the one that hides its name")
 
     toren.click(*rows["toren-test"][:2])
@@ -114,9 +128,12 @@ def check(toren, picture):
 
     toren.write("correct horse")
     picture("password")
+    lit(toren, False)
+    print("wifi panel: the screen is dark while it asks for the password")
     toren.key("ret")
     _, buttons = toren.panel(lambda sign, page, state, note: page == "remember" and sign == "Joined", 90)
     picture("remember")
+    lit(toren, True)
     # What comes at once was meant for something else.
     time.sleep(1)
     toren.click(*buttons["wifi-remember"])

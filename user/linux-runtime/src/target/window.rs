@@ -119,10 +119,17 @@ impl Surface {
     ) {
         let picture = &layer.picture;
         let first = picture.memory.start() + u64::from(picture.offset);
-        let is_same = scale.is_same() && picture.scale == units;
+        let is_same = scale.is_same() && picture.scale == units && picture.stretch.is_none();
+        let source = |x: u32, y: u32| layer.source(scale.source(x), scale.source(y), units);
+        // They are the same for all rows, and each can take some divisions.
+        let columns: Vec<usize> = if is_all && is_same {
+            Vec::new()
+        } else {
+            let all = to.x..to.x + to.width;
+            all.map(|x| source(x, to.y).0 as usize).collect()
+        };
         for y in to.y..to.y + to.height {
-            let column = |x: u32| layer.source(scale.source(x), scale.source(y), units);
-            let (left, row) = column(to.x);
+            let (left, row) = source(to.x, y);
             let line = (first + u64::from(row) * u64::from(picture.stride)) as *const u32;
             let into = self.row(to.x, y);
             // SAFETY: `into` has `to.width` pixels. The sources of the shown pixels are in the picture, whose rows
@@ -134,14 +141,9 @@ impl Surface {
                     core::ptr::copy(line, into.cast(), to.width as usize * 4);
                     continue;
                 }
-                for x in 0..to.width {
-                    let from = if is_same {
-                        left + x
-                    } else {
-                        column(to.x + x).0
-                    };
-                    let pixel = line.add(from as usize).read_unaligned();
-                    let into = into.add(x as usize);
+                for (x, from) in columns.iter().enumerate() {
+                    let pixel = line.add(*from).read_unaligned();
+                    let into = into.add(x);
                     into.write(if is_all {
                         pixel
                     } else {

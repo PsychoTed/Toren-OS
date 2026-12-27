@@ -93,6 +93,8 @@ SSE_RUSTFLAGS := --cfg toren --check-cfg=cfg(toren) -C relocation-model=pie -C p
 	-C linker=rust-lld -C linker-flavor=ld.lld -C default-linker-libraries=no \
 	$(foreach a,-nostdlib -static -pie --no-dynamic-linker -zrelro -znow,-C link-args=$(a))
 user_program = user/target/$(if $(filter $(1),$(SSE_PROGRAMS)),$(SSE_TARGET),$(USER_TARGET))/release/$(1)
+# The font of the apps: they all read the same one (ADR-0033 section 5).
+FONT_REGULAR := assets/fonts/NotoSans-Regular.ttf
 WALLPAPER_THEME := assets/wallpaper/toren-night.toml
 ifeq ($(filter --no-default-features,$(USER_CARGO_FLAGS)),)
 USER_WORKSPACE_PROGRAMS += image-decoder
@@ -200,6 +202,7 @@ esp-image: kernel user driver-vm-guest $(ISO_LIMINE) $(if $(SECURE_BOOT_KEY),sel
 		$(foreach p,$(APP_PROGRAMS) $(APP_SERVICES),apps/target/$(USER_TARGET)/release/$p)
 	mcopy -i $(SYSTEM_IMAGE) $(PACKED)/kernel ::/boot/kernel
 	mcopy -i $(SYSTEM_IMAGE) $(PACKED)/user/* ::/boot/user/
+	mcopy -i $(SYSTEM_IMAGE) $(FONT_REGULAR) ::/boot/user/font-regular.ttf
 	$(if $(WALLPAPER_PNG),mcopy -i $(SYSTEM_IMAGE) "assets/wallpaper/$(WALLPAPER_PNG)" ::/boot/user/wallpaper.png)
 	$(if $(WALLPAPER_OVERLAY),mcopy -i $(SYSTEM_IMAGE) "assets/logo/$(WALLPAPER_OVERLAY)" ::/boot/user/overlay.png)
 	$(if $(DRIVER_VM),mmd -i $(SYSTEM_IMAGE) ::/licenses)
@@ -289,6 +292,7 @@ define make_iso
 	mkdir -p $(2)/boot/user
 	cp $(PACKED)/user/* $(2)/boot/user/
 	tools/strip-programs.sh $(2)/boot/user $(SYMBOLS) $(call user_program,$(INSTALLER))
+	cp $(FONT_REGULAR) $(2)/boot/user/font-regular.ttf
 	$(if $(WALLPAPER_PNG),cp "assets/wallpaper/$(WALLPAPER_PNG)" $(2)/boot/user/wallpaper.png)
 	$(if $(WALLPAPER_OVERLAY),cp "assets/logo/$(WALLPAPER_OVERLAY)" $(2)/boot/user/overlay.png)
 	$(if $(DRIVER_VM),mkdir -p $(2)/licenses)
@@ -427,6 +431,7 @@ user-arm:
 	    $(addprefix user/target/$(USER_TARGET_ARM)/release/,$(USER_PROGRAMS_ARM)) \
 	    $(addprefix apps/target/$(USER_TARGET_ARM)/release/,$(APP_PROGRAMS) $(APP_SERVICES)) $(USER_DIR_ARM)/
 	python3 -I user/check-elf.py $(USER_DIR_ARM)/*
+	cp $(FONT_REGULAR) $(USER_DIR_ARM)/font-regular.ttf
 	$(if $(WALLPAPER_PNG),cp "assets/wallpaper/$(WALLPAPER_PNG)" $(USER_DIR_ARM)/wallpaper.png)
 	$(if $(WALLPAPER_OVERLAY),cp "assets/logo/$(WALLPAPER_OVERLAY)" $(USER_DIR_ARM)/overlay.png)
 

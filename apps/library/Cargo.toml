@@ -11,12 +11,16 @@ description = "The app library: finds, installs and removes Linux apps (ADR-0065
 test-trace = ["toren-app/test-trace"]
 
 [dependencies]
-toren-gui = { path = "../../gui", default-features = false, features = ["app", "bundled-font"] }
+toren-gui = { path = "../../gui", default-features = false, features = ["app"] }
 toren-gui-proto = { path = "../../gui/proto" }
 toren-i18n = { path = "../../gui/i18n" }
 toren-shelf = { path = "../../user/toren-shelf" }
 zune-core = { version = "=0.5.6", default-features = false }
 zune-png = { version = "=0.5.3", default-features = false }
+
+[dev-dependencies]
+# On Toren the system hands over its font.
+toren-gui = { path = "../../gui", default-features = false, features = ["app", "bundled-font"] }
 
 [target.'cfg(target_os = "none")'.dependencies]
 toren-app = { path = "../toren-app" }
