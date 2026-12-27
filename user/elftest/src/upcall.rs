@@ -43,9 +43,11 @@ const RBX: usize = 1;
 const RSP: usize = 7;
 const RIP: usize = 16;
 const FLAGS: usize = 17;
+/// 0 in 64-bit code (32-bit code: the kernel's self-test `user_compat`).
+const SEGMENTS: usize = 18;
 /// Then the error code and the address.
-const CAUSE: usize = 18;
-const WORDS: usize = 21;
+const CAUSE: usize = 19;
+const WORDS: usize = 22;
 
 const TRAP: u64 = 1 << 8;
 const INTERRUPTS: u64 = 1 << 9;
@@ -239,7 +241,7 @@ fn fault(step: usize) {
         9 | 10 => INTERRUPTS | DIRECTION,
         _ => INTERRUPTS,
     };
-    if now[FLAGS] & flags != expected || now[..=RIP] != want[..=RIP] {
+    if now[FLAGS] & flags != expected || now[..=RIP] != want[..=RIP] || now[SEGMENTS] != 0 {
         fail(172 + step as u64, b"registers of a fault");
     }
     now[FLAGS] &= !TRAP;
@@ -418,7 +420,7 @@ pub fn probe(right: u64, what: &[u8]) -> ! {
     }
     if syscall5(SYS_MEM_PROTECT, PROGRAM, PAGE, 5, right, 0) != (0, 1) || syscall(SYS_THREAD_SET_BASE, 2, AREA, 0).0 != 0
         || syscall(SYS_THREAD_SET_BASE, 2, KERNEL_MEMORY, 0).0 != INVALID_ARGUMENT
-        || syscall(SYS_THREAD_SET_BASE, 3, AREA, 0).0 != INVALID_ARGUMENT
+        || syscall(SYS_THREAD_SET_BASE, 4, AREA, 0).0 != INVALID_ARGUMENT
     {
         fail(146, b"code");
     }

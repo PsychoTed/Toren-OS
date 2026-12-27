@@ -655,6 +655,10 @@ None of these is only for Linux; [API.md](API.md) lists most of them for native 
 11. **A GS base for the program**, which only Windows programs need: *done (ABI 0.60, `thread_set_base` with 2,
     [ADR-0049](adr/0049-faults-and-interruptions-to-the-linux-runtime.md) point 9)*. The runtime finds its own data with GS too, so the
     kernel gives it its own base when it hands over a system call or an event. For a program with a GS base each system call costs one more to go back.
+12. **32-bit code inside a 64-bit program**, which only 32-bit Windows programs need: *done (ABI `code-32-bit`, `thread_set_base` with 3,
+    [ADR-0017](adr/0017-personalities-and-abi-preparations.md))*. There are no 32-bit Linux programs: the one 32-bit system call that the
+    library answers is `set_thread_area` (`int 0x80` with 243), because Wine makes it from its 64-bit code. A new thread starts without the
+    segment, where Linux gives it a copy.
 
 ## Windows (Wine)
 
@@ -670,7 +674,11 @@ The same program runs on Toren in QEMU, with the same `C:` drive, directly in th
 With all its background programs Wine also runs `cmd.exe` there, unchanged from Ubuntu: a batch file with loops, pipes and an exit status, the registry, which is still
 there when Wine starts again, and `ipconfig`. Tried by hand in the same way (2026-12-26, 4 GiB of memory): `hostname`, `whoami`, `findstr`, `fc`, `where`, `xcopy`, `attrib`, `net start`,
 `sc`, `tasklist`, `taskkill`, `wmic`, `systeminfo`, `reg export`, `cscript` with JScript and VBScript, and `msiexec`. They print what they print on Linux, but for the names and sizes of the machine, and
-for background programs that had already ended for lack of work. Nothing of this has run on a real computer yet.
+for background programs that had already ended for lack of work. On a mini PC with an i5-7200U
+five of these programs gave the right answers, the first after 2.5 s and the others after 0.4 to 0.9 s each.
+
+Wine 10 also opens windows. Tried by hand in QEMU (2026-12-27): Notepad, and the ordinary installers of 7-Zip (32-bit and 64-bit) and of Notepad++
+(32-bit, made from its own script), and then the programs that they installed. A 32-bit program needs Wine's `i386-windows` DLLs, but no 32-bit Linux libraries.
 
 What stopped Wine, in the order in which it showed:
 

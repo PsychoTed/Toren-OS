@@ -472,6 +472,39 @@ impl Process {
         Ok(0)
     }
 
+    /// A segment for FS in 32-bit code. Wine asks for it for each thread of a 32-bit Windows program, with a
+    /// system call of 32-bit Linux, since 64-bit Linux does not have it (`Process::exception`). The program
+    /// then jumps between 32-bit and 64-bit code by itself. Linux has room for three of them; here there is
+    /// one, the first, and only of the kind that such a program has: data that can be written, up to 4 GiB.
+    pub(crate) fn set_thread_area(&mut self, host: &mut impl Host, addr: u64) -> Reply {
+        const FIRST: u32 = 12;
+        /// Bits of the flags (`struct user_desc`): 32-bit, the kind, read-only and not present. The rest does
+        /// not matter to such a segment.
+        const KIND: u32 = 0b10_1111;
+        const DATA: u32 = 0b00_0001;
+        /// The limit counts bytes or pages, and this is its largest value.
+        const LIMIT: u32 = 0xF_FFFF;
+        let [entry_and_base, limit_and_flags] =
+            words(&self.get::<16>(host, addr)?).ok_or(Errno::EFAULT)?;
+        let halves = |word: u64| [word as u32, (word >> 32) as u32];
+        let ([entry, base], [limit, flags]) = (halves(entry_and_base), halves(limit_and_flags));
+        match entry {
+            FIRST => {}
+            u32::MAX if self.thread.data32.is_none() => {}
+            u32::MAX => return Err(Errno::ESRCH),
+            _ => return Err(Errno::EINVAL),
+        }
+        if flags & KIND != DATA || limit < LIMIT {
+            return Err(Errno::EINVAL);
+        }
+        host.set_data32(base)?;
+        self.thread.data32 = Some(base);
+        if entry != FIRST {
+            self.memory.write(host, addr, &FIRST.to_le_bytes())?;
+        }
+        Ok(0)
+    }
+
     pub(crate) fn prlimit(
         &mut self,
         host: &mut impl Host,

@@ -435,6 +435,14 @@ fn answers_to_bad_arguments_are_the_same() {
 }
 
 #[test]
+fn code_for_32_bits() {
+    for linked in [Linked::Static, Linked::Dynamic] {
+        let ours = compare(compile("code32", linked), &[], b"");
+        assert_eq!(ours.status, Some(0));
+    }
+}
+
+#[test]
 fn files_and_folders() {
     for linked in [Linked::Static, Linked::Dynamic] {
         let f = Folder::new("files");

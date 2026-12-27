@@ -20,8 +20,12 @@ pub const RED_ZONE: u64 = 128;
 
 /// `uc_flags`: the extended state is in XSAVE format, `ss` is saved, and is to be restored.
 const CONTEXT_FLAGS: u64 = 1 | 2 | 4;
-/// Code segment 0x33 and stack segment 0x2B, as 64-bit Linux programs see them.
-const SEGMENTS: u64 = 0x33 | 0x2B << 48;
+/// The segments of 64-bit code and of its stack, and that of 32-bit code, as Linux numbers them.
+const CODE_64: u64 = 0x33;
+const CODE_32: u64 = 0x23;
+const DATA: u64 = 0x2B;
+/// The one with a base (`set_thread_area`), which 32-bit code may have its stack in too.
+const DATA_32: u64 = 0x63;
 
 /// In the extended state, the bytes that XSAVE leaves to software (`struct _fpx_sw_bytes`).
 const SOFTWARE: usize = 464;
@@ -81,6 +85,10 @@ pub fn build(place: Place, restorer: u64, c: &Context, info: &Info) -> Vec<u8> {
     let r = &c.registers;
     let [address, flags, size] = c.alt_stack;
     let [trap, error, fault_address] = c.trap;
+    let (code, data) = match r.segments {
+        0 => (CODE_64, DATA),
+        segments => (segments & 0xFFFF, segments >> 16 & 0xFFFF),
+    };
     let mut out = Vec::new();
     out.extend_from_slice(&bytes::<39, 312>([
         restorer,
@@ -107,7 +115,7 @@ pub fn build(place: Place, restorer: u64, c: &Context, info: &Info) -> Vec<u8> {
         r.rsp,
         r.rip,
         r.rflags,
-        SEGMENTS,
+        code | data << 48,
         error,
         trap,
         c.mask,
@@ -155,6 +163,7 @@ pub fn handler_registers(place: Place, handler: u64, signal: u32, old: &Register
         rsp: place.stack,
         rip: handler,
         rflags: old.rflags & !HANDLER_FLAGS_OFF,
+        segments: 0,
         ..*old
     }
 }
@@ -162,7 +171,7 @@ pub fn handler_registers(place: Place, handler: u64, signal: u32, old: &Register
 pub const CONTEXT_SIZE: usize = CONTEXT;
 
 /// Read `struct ucontext` back. The program may have changed all of it: only flags that a program
-/// may choose are taken, and the segments never. Also the address of the extended state.
+/// may choose are taken, and only segments that one can have. Also the address of the extended state.
 pub fn parse(raw: &[u8], now: &Registers) -> Option<(Context, u64)> {
     let [_, _, address, flags, size, rest @ ..] = words::<38>(raw)?;
     let [r8, r9, r10, r11, r12, r13, r14, r15, rest @ ..] = rest;
@@ -179,7 +188,13 @@ pub fn parse(raw: &[u8], now: &Registers) -> Option<(Context, u64)> {
         rflags,
         rest @ ..,
     ] = rest;
-    let [_, error, trap, _, fault_address, extended, .., mask] = rest;
+    let [segments, error, trap, _, fault_address, extended, .., mask] = rest;
+    // What is between the two, FS and GS, has no meaning any more on Linux either.
+    let segments = match (segments & 0xFFFF, segments >> 48) {
+        (CODE_64, _) => 0,
+        (CODE_32, data @ (DATA | DATA_32)) => CODE_32 | data << 16,
+        _ => return None,
+    };
     let registers = Registers {
         rax,
         rbx,
@@ -199,6 +214,7 @@ pub fn parse(raw: &[u8], now: &Registers) -> Option<(Context, u64)> {
         r15,
         rip,
         rflags: now.rflags & !FREE_FLAGS | rflags & FREE_FLAGS,
+        segments,
     };
     let trap = [trap, error, fault_address];
     Some((
@@ -258,6 +274,9 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
+    /// Where the segments are in `struct ucontext`.
+    const SEGMENTS_AT: usize = 184;
+
     fn context() -> Context {
         let registers = Registers {
             rax: 1,
@@ -278,6 +297,7 @@ mod tests {
             r15: 16,
             rip: 17,
             rflags: 0x246,
+            segments: 0,
         };
         Context {
             registers,
@@ -336,12 +356,64 @@ mod tests {
         assert_eq!(back.registers.rflags, 0x246 | FREE_FLAGS);
     }
 
+    #[test]
+    fn only_segments_that_a_program_can_have_are_read() {
+        let at = |raw: &mut [u8], segments: u64| {
+            raw[SEGMENTS_AT..][..8].copy_from_slice(&segments.to_le_bytes());
+            parse(raw, &Registers::default()).map(|(context, _)| context.registers.segments)
+        };
+        let mut raw = [0; CONTEXT];
+        for (segments, want) in [
+            (0x33 | 0x2B << 48, Some(0)),
+            (0x33, Some(0)),
+            (0x23 | 0x2B << 48, Some(0x2B_0023)),
+            (0x23 | 0x63 << 48, Some(0x63_0023)),
+            // What is in the place of FS and GS does not matter.
+            (0x23 | 0xFFFF_FFFF << 16 | 0x2B << 48, Some(0x2B_0023)),
+            (0x23, None),
+            (0x23 | 0x10 << 48, None),
+            (0x08 | 0x2B << 48, None),
+            (0x10 | 0x2B << 48, None),
+            (0, None),
+            (u64::MAX, None),
+        ] {
+            assert_eq!(at(&mut raw, segments), want, "{segments:#x}");
+        }
+    }
+
+    #[test]
+    fn a_frame_of_32_bit_code_leads_back_too() {
+        let mut c = context();
+        c.registers.segments = 0x63_0023;
+        let (place, info) = (
+            Place {
+                stack: 0,
+                context: 0,
+                info: 0,
+                extended: 0,
+            },
+            Info {
+                signal: 1,
+                code: 0,
+                detail: Detail::None,
+            },
+        );
+        let frame = build(place, 0, &c, &info);
+        let (back, _) = parse(&frame[8..], &Registers::default()).unwrap();
+        assert_eq!(back.registers.segments, 0x63_0023);
+        assert_eq!(handler_registers(place, 1, 1, &c.registers).segments, 0);
+    }
+
     proptest! {
         #[test]
         fn whatever_a_program_leaves_on_its_stack_is_read(
             mut raw in prop::collection::vec(any::<u8>(), 0..900),
             magic: bool,
+            code in prop::sample::select(vec![0x23u8, 0x33, 0]),
         ) {
+            if raw.len() > SEGMENTS_AT + 8 {
+                raw[SEGMENTS_AT..][..8].copy_from_slice(&[code, 0, 0, 0, 0, 0, 0x2B, 0]);
+            }
             if magic && raw.len() > LEGACY {
                 raw[SOFTWARE..SOFTWARE + 4].copy_from_slice(&MAGIC_START.to_le_bytes());
             }

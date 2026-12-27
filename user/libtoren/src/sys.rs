@@ -647,8 +647,8 @@ pub fn give_up_syscalls(mask: u64) -> Result<(), Error> {
 }
 
 /// Let the program's faults and interruptions in this thread go to `handler`, and return the thread's
-/// number (ABI 0.57). At `handler`, `rdi` is `area`. There are 21 words: rax, rbx, rcx, rdx, rsi, rdi,
-/// rbp, rsp, r8 to r15, rip and rflags of the program; then the exception's number ([`INTERRUPTED`] if
+/// number (ABI 0.57). At `handler`, `rdi` is `area`. There are 22 words: rax, rbx, rcx, rdx, rsi, rdi,
+/// rbp, rsp, r8 to r15, rip and rflags of the program; CS and, from bit 16, SS of 32-bit code, or 0; then the exception's number ([`INTERRUPTED`] if
 /// there is none), its error code, and for a page fault the address. All other registers are as the
 /// program left them, also `rsp`. There is no call to go back.
 ///

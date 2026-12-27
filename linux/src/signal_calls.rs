@@ -456,6 +456,11 @@ impl Process {
         if context.registers.rip >= USER_END {
             return Err(Errno::EFAULT);
         }
+        if context.registers.segments != 0
+            && (self.thread.data32.is_none() || context.registers.rip > u32::MAX.into())
+        {
+            return Err(Errno::EFAULT);
+        }
         if extended == 0 {
             host.set_extended_state(&[])?;
         } else {

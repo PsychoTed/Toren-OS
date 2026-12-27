@@ -884,6 +884,11 @@ impl Host for Toren {
         Ok(())
     }
 
+    fn set_data32(&mut self, base: u32) -> Result<(), HostError> {
+        // SAFETY: the runtime uses neither FS nor 32-bit code.
+        unsafe { libtoren::thread_set_base(3, base.into()) }.map_err(host_error)
+    }
+
     fn extended_state(&mut self) -> Result<ExtendedState, HostError> {
         let mut area = Area([0; AREA]);
         // SAFETY: `area` has the size and the alignment that the instruction wants.
