@@ -649,6 +649,50 @@ impl Display {
         Ok(())
     }
 
+    /// Darken what is composed so far (ADR-0070), inside the clip only and
+    /// never on the screen itself.
+    #[cfg(target_os = "none")]
+    pub fn veil(&self) -> Result<(), Error> {
+        let Rect(x, y, width, height) = self
+            .clip
+            .get()
+            .filter(|_| self.staging.get())
+            .ok_or(Error::InvalidArgument)?;
+        // Whole-byte channels with green in the middle: every usual screen.
+        let bytes = self.bytes_per_pixel == 4
+            && self.channels[1] == (8, 8)
+            && self
+                .channels
+                .iter()
+                .all(|&(shift, bits)| bits == 8 && shift <= 16);
+        for row in y..y + height {
+            if !bytes {
+                for column in x..x + width {
+                    let rgb = crate::veil::dim(self.decode_rgb(self.staged(column, row)));
+                    self.write_pixel(column, row, &self.encode_rgb(rgb));
+                }
+                continue;
+            }
+            let start = libtoren::window(COMPOSITE) as usize
+                + row as usize * self.staging_pitch.get()
+                + x as usize * 4;
+            // SAFETY: As in `fill_physical`: the clipped row lies in the
+            // private staging buffer, and nothing else refers to it.
+            let span = unsafe {
+                core::slice::from_raw_parts_mut(
+                    core::ptr::without_provenance_mut::<[u8; 4]>(start),
+                    width as usize,
+                )
+            };
+            for pixel in span {
+                let [a, b, c, rest] = *pixel;
+                let [a, b, c] = crate::veil::dim([a, b, c]);
+                *pixel = [a, b, c, rest];
+            }
+        }
+        Ok(())
+    }
+
     /// `target` over `old`, both encoded, with coverage `alpha`.
     #[cfg(target_os = "none")]
     fn mix(&self, old: u32, target: [u8; 4], alpha: u8) -> [u8; 4] {

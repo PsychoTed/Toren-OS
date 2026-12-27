@@ -272,7 +272,7 @@ fn composition_publishes_only_finished_pixels_at_the_padded_left_edge() {
     assert_eq!(read(0), 0x1c);
     assert_eq!(read(24 * PITCH + 16 * 4), 0x58);
     display.finish_secure_attention().unwrap();
-    assert_eq!(read(0), 0xe8);
+    assert_eq!(read(0), 0x45);
     assert_eq!(read(24 * PITCH + 16 * 4), 0x58);
     // SAFETY: Both mappings are owned by the fixture and no reads follow.
     unsafe {

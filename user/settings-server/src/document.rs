@@ -330,7 +330,7 @@ mod theme_tests {
     }
     #[test]
     fn load_recovers_only_style_and_next_save_cleans_it() {
-        for bad in ["#36C8EC", "#10141C", "not-rgb"] {
+        for bad in ["#D89A45", "#10141C", "not-rgb"] {
             let mut input = [0; 512];
             let mut file = Output {
                 bytes: &mut input,

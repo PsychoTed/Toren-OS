@@ -85,6 +85,7 @@ fn fail(program: &str, why: &str) -> u32 {
 /// window endpoints it is handed (the `powerbox`, ADR-0037): sets up the
 /// heap, the UI thread and the settings watcher like [`run`], then runs
 /// `main` on the UI thread with a [`Host`]; its result is the exit code.
+/// Its windows have the system's own colours, never the theme's.
 pub fn serve(
     start: Startup<'_>,
     program: &'static str,
@@ -94,6 +95,7 @@ pub fn serve(
     if crate::heap::init().is_err() {
         return fail(program, "no memory for the heap");
     }
+    crate::settings::system_colours();
     let settings = start.capability("settings-read");
     // The kernel passes its keyboard layout as the argument, as to the
     // terminal.
