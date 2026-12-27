@@ -28,6 +28,13 @@ keep-file = Laisser { $app } rouvrir ce fichier plus tard
 keep-folder = Toujours autoriser { $app } dans { $folder }
 read-only = Lecture seule : l’app ne pourra pas le modifier
 
+start-title = Lancer un programme inconnu ?
+start-question = Lancer « { $name } » ?
+start-from = Il ne vient pas de la bibliothèque d'applications.
+start-locked = Il est enfermé : sans réseau et sans vos fichiers.
+start-folder = Ce qu'il enregistre est supprimé avant le suivant.
+start = Lancer
+
 page-title = Autorisations : { $app }
 page-intro = Ce que { $app } peut faire. Les changements s'appliquent tout de suite.
 page-files = Peut demander à ouvrir et enregistrer des fichiers

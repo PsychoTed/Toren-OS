@@ -92,6 +92,11 @@ pub enum PickKind {
     /// `/`, read only; no dialog. Only for an app with the grant `home`
     /// (ADR-0045 section 10). The answer is one `FileChosen` folder.
     System = 52,
+    /// Op 55 (protocol 21): start the program in a file, locked in (ADR-0045
+    /// section 8). The path, who may ask and the answer are as for
+    /// [`Self::OpenInApp`]. The powerbox asks the user first. What came of it
+    /// is the desktop's to tell the user, and never comes back here.
+    StartFile = 55,
 }
 
 impl PickKind {
@@ -105,6 +110,7 @@ impl PickKind {
             47 => Self::Home,
             51 => Self::OpenInApp,
             52 => Self::System,
+            55 => Self::StartFile,
             _ => return None,
         })
     }
@@ -190,6 +196,14 @@ impl PickRequest {
         }
     }
 
+    pub const fn start_file() -> Self {
+        Self {
+            kind: PickKind::StartFile,
+            write: false,
+            multiple: false,
+        }
+    }
+
     pub const fn open_in_app() -> Self {
         Self {
             kind: PickKind::OpenInApp,
@@ -222,7 +236,7 @@ impl PickRequest {
             }
             // The label is the compositor's word to the powerbox: the ID of
             // the app that asked.
-            PickKind::OpenInApp => {
+            PickKind::OpenInApp | PickKind::StartFile => {
                 !self.write
                     && !self.multiple
                     && valid_path(texts.name.strip_prefix('/').unwrap_or(texts.name))

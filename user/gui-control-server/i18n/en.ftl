@@ -85,6 +85,7 @@ linux-app-running = { $app } is already running
 linux-app-full = { $app } cannot start: four Linux apps run already
 linux-app-gone = { $app } is no longer installed
 linux-app-failed = { $app } could not be started
+linux-file-title = Unknown Linux program
 linux-file-no-program = { $app } is not a program for Linux on this kind of computer
 linux-file-no-libraries = { $app } needs libraries that are not here. They come with an app from the app library
 

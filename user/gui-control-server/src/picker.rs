@@ -188,6 +188,9 @@ pub struct Picker {
     closing: [Option<Closing>; JOBS],
     pages: [Option<Page>; PAGES],
     opening: Option<Opening>,
+    /// The worker that starts Linux programs is there, and does not start one
+    /// from a file now.
+    can_start: bool,
 }
 
 impl Picker {
@@ -203,6 +206,7 @@ impl Picker {
             closing: [None; JOBS],
             pages: [None; PAGES],
             opening: None,
+            can_start: false,
         }
     }
 
@@ -363,7 +367,9 @@ impl Picker {
         let allowed = match request.kind {
             // An installed app has its own folder already.
             PickKind::AppData => app.is_some_and(|app| !app.is_installed()),
-            PickKind::Home | PickKind::System | PickKind::OpenInApp => grants & GRANT_HOME != 0,
+            PickKind::Home | PickKind::System | PickKind::OpenInApp | PickKind::StartFile => {
+                grants & GRANT_HOME != 0
+            }
             _ => grants & GRANT_FILES != 0 && (!needs_rw || grants & GRANT_FILES_RW != 0),
         };
         if !allowed || (request.kind.needs_input() && !input_recent) {
@@ -378,6 +384,16 @@ impl Picker {
         if self.jobs.iter().all(Option::is_some) {
             return Err(Rejection::PickerBusy);
         }
+        // One at a time: the powerbox takes the file back before the next.
+        if request.kind == PickKind::StartFile {
+            let starts = |job: &Job| job.request.kind == PickKind::StartFile;
+            if self.jobs.iter().flatten().any(starts) {
+                return Err(Rejection::PickerBusy);
+            }
+            if !self.can_start {
+                return Err(Rejection::Unavailable);
+            }
+        }
         if request.kind == PickKind::OpenInApp {
             if self.opening.is_some() {
                 return Err(Rejection::PickerBusy);
@@ -387,6 +403,11 @@ impl Picker {
             }
         }
         Ok(self.next_serial)
+    }
+
+    /// Whether a program from a file can start now.
+    pub fn set_can_start(&mut self, can: bool) {
+        self.can_start = can;
     }
 
     /// The app to start for a file from Files, in `APPS`.

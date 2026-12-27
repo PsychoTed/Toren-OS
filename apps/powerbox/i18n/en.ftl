@@ -34,6 +34,14 @@ keep-folder = Always allow { $app } in { $folder }
 read-only = Read only: the app cannot change it
 
 # An app's Permissions page (ADR-0037 section 5).
+# The question before a program from a file starts.
+start-title = Start an unknown program?
+start-question = Start “{ $name }”?
+start-from = It is not from the app library.
+start-locked = It runs locked in: no network, and none of your files.
+start-folder = What it saves is deleted before the next one starts.
+start = Start
+
 page-title = Permissions: { $app }
 page-intro = What { $app } may do. Changes take effect at once.
 page-files = May ask to open and save files

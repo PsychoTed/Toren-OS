@@ -608,6 +608,7 @@ mod target {
         // lifetime of the process. Keep it off the four-page user stack.
         let compositor = &raw mut COMPOSITOR;
         let mut service = (unsafe { &mut *compositor }, pixels);
+        service.0.picker().set_can_start(installed.is_some());
         if service.1.store.is_some() && service.1.managed.is_some() {
             // Placement keeps every window within its own limits and the
             // buffer limit; a full-screen window is the largest of them.
@@ -1386,12 +1387,8 @@ mod target {
                                 && let Some(commands) = commands.as_ref()
                             {
                                 let apps = menu.apps;
-                                let layout = super::theme::chosen_layout().unwrap_or(layout);
-                                let layout = match layout {
-                                    Layout::Swedish => "se",
-                                    _ => "us",
-                                };
-                                let (ticket, windows) = new_command(commands, managed)?;
+                                let layout = linux_layout(layout);
+                                let (ticket, windows) = new_command(commands, managed, 0)?;
                                 let id = apps.id(app);
                                 managed.launch_focus.installed(ticket);
                                 managed.started.start(ticket, id);
@@ -1457,6 +1454,21 @@ mod target {
                             compositor.picker().cancel_opening();
                             let _ = debug_write("gui-launcher: no room to open a file\n");
                         }
+                    }
+                }
+                // A program from a file: the user said yes, or it could not be asked.
+                if let Some((name, file)) = compositor.take_program() {
+                    if let Some(file) = file
+                        && let Some(installed) = installed.as_mut()
+                        && let Some(managed) = pixels.managed.as_deref_mut()
+                        && let Some(commands) = commands.as_ref()
+                    {
+                        let loose = super::installed::Started::LOOSE;
+                        let (ticket, windows) = new_command(commands, managed, loose)?;
+                        managed.launch_focus.installed(ticket);
+                        installed.launch_file(file, name, linux_layout(layout), windows)?;
+                    } else {
+                        pixels.notify("linux-app-failed", name.as_str(), !trusted.get())?;
                     }
                 }
                 if bits & LAUNCH_READY != 0
@@ -1557,6 +1569,7 @@ mod target {
                             pixels.show_installed(apps, !trusted.get())?;
                         }
                         Some(InstalledDone::Start(outcome, name)) => {
+                            compositor.picker().set_can_start(true);
                             let message = super::installed::message(outcome);
                             if let Some(message) = message
                                 && !(outcome == InstalledOutcome::Running
@@ -2136,18 +2149,28 @@ mod target {
         Ok(bit)
     }
 
-    /// The way for one command or installed app to ask for windows, with its ticket as the badge.
+    /// The keyboard layout's name for Linux programs.
+    fn linux_layout(default: Layout) -> &'static str {
+        match super::theme::chosen_layout().unwrap_or(default) {
+            Layout::Swedish => "se",
+            _ => "us",
+        }
+    }
+
+    /// The way for one command or app to ask for windows, with its ticket as the badge. `kind`: a bit that the ticket gets.
     fn new_command(
         commands: &OwnedHandle,
         managed: &mut Managed,
+        kind: u64,
     ) -> Result<(u64, OwnedHandle), Error> {
-        let ticket = managed.commands.checked_add(1).ok_or(Error::NoMemory)?;
+        let number = managed.commands.checked_add(1).ok_or(Error::NoMemory)?;
+        let ticket = number | kind;
         let own = Endpoint(commands.handle()).mint(
             rights::SEND,
             libtoren::flags::TRANSFERABLE,
             ticket,
         )?;
-        managed.commands = ticket;
+        managed.commands = number;
         Ok((ticket, own))
     }
 
@@ -2157,7 +2180,7 @@ mod target {
         managed: &mut Managed,
         read: u64,
     ) -> Result<OwnedHandle, Error> {
-        let (ticket, own) = new_command(commands, managed)?;
+        let (ticket, own) = new_command(commands, managed, 0)?;
         // `APPS[0]` is the system terminal.
         let terminal = managed.layout.focus();
         let terminal = terminal.filter(|&slot| managed.desktop.dock_apps[slot] == Some(0));
@@ -4556,7 +4579,11 @@ mod target {
             if let Some(managed) = self.managed.as_mut() {
                 let slot = client as usize;
                 let title = if managed.linux & (1 << slot) != 0 {
-                    super::linux::title(&title)
+                    let mark = match managed.started.is_loose(slot) {
+                        true => super::i18n::text("linux-file-title"),
+                        false => super::linux::MARK,
+                    };
+                    super::linux::title(&title, mark)
                 } else {
                     title
                 };
