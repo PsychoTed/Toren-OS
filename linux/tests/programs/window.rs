@@ -7,7 +7,8 @@
 //! M opens a menu of one colour beside the mouse, which closes with the next key.
 //! With `part` after the number the first window has a part with a picture of its own, half transparent, which follows
 //! the clicks. With `bar` instead a press of the left button moves the window, as in a title bar. N
-//! minimizes it, and F makes it as large as the screen.
+//! minimizes it, and F makes it as large as the screen. With `turns` the windows come one at a time, as the questions of
+//! an installer do: Enter closes one and opens the next.
 
 // The system reads and writes what the compiler does not see.
 #![allow(unused_assignments)]
@@ -186,6 +187,7 @@ fn main() {
     let more = std::env::args().nth(2);
     let with_part = more.as_deref() == Some("part");
     let has_bar = more.as_deref() == Some("bar");
+    let in_turns = more.as_deref() == Some("turns");
     let Ok(path) = std::env::var("WAYLAND_DISPLAY") else {
         println!("there is no desktop");
         return;
@@ -248,7 +250,7 @@ fn main() {
     let shape = [MENU_BUFFER, menu_at as u32, width, height, width * 4, 1];
     server.send(POOL, 0, &shape, None);
 
-    for window in 0..count {
+    let open_window = |server: &Connection, window: u32| {
         let my = |object: u32| object + window * NUMBERS;
         server.send(COMPOSITOR, 0, &[my(SURFACE)], None);
         server.send(SHELL, 2, &[my(SHELL_SURFACE), my(SURFACE)], None);
@@ -264,6 +266,14 @@ fn main() {
         ];
         let args = [&[my(BUFFER)], &shape[..]].concat();
         server.send(POOL, 0, &args, None);
+    };
+    let close_window = |server: &Connection, window: u32| {
+        for object in [TOPLEVEL, SHELL_SURFACE, SURFACE] {
+            server.send(object + window * NUMBERS, 0, &[], None);
+        }
+    };
+    for window in 0..if in_turns { 1 } else { count } {
+        open_window(&server, window);
     }
     // The numbers after the windows' own.
     let [parts, part, sub, picture, region] =
@@ -371,6 +381,17 @@ fn main() {
                 (3, &[_, _, key @ (49 | 33), 1]) if has_bar => {
                     let opcode = if key == 49 { 13 } else { 9 };
                     server.send(focus - SURFACE + TOPLEVEL, opcode, &[], None);
+                }
+                (3, &[_, _, 28, 1]) if in_turns => {
+                    let window = (focus - SURFACE) / NUMBERS;
+                    close_window(&server, window);
+                    open[window as usize] = false;
+                    println!("window {window} is done");
+                    // Long enough for the desktop to give the keys to somebody else.
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    if window + 1 < count {
+                        open_window(&server, window + 1);
+                    }
                 }
                 (3, &[_, _, 30, 1]) => square = Some(4 + usize::from(shift)),
                 (3, &[_, _, u32::MAX, 1]) => square = Some(6),
@@ -489,9 +510,7 @@ fn main() {
             }
             (TOPLEVEL, 1) => {
                 println!("window {window} was closed");
-                server.send(my(TOPLEVEL), 0, &[], None);
-                server.send(my(SHELL_SURFACE), 0, &[], None);
-                server.send(my(SURFACE), 0, &[], None);
+                close_window(&server, window);
                 open[window as usize] = false;
             }
             _ => {}

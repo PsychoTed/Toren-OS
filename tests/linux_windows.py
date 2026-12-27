@@ -222,6 +222,18 @@ def test_windows(toren):
     toren.key("ret")
     toren.wait_until("The window went with its program", lambda s: s.count(RED) + s.count(MIDDLE) == 0)
 
+    # One question after the other, as an installer has them. Nobody clicks.
+    toren.type_line("linux /linux/bin/linux-window 3 turns")
+    for number in range(3):
+        # Without the square that the one before it had.
+        toren.wait_until(f"Question {number + 1}", lambda s: s.count(MIDDLE) == FIELD and s.count(SMALL) == 0)
+        left, top = next(toren.look().rows(RED, WIDTH // 2))
+        toren.move(left + 40, top + 170)
+        toren.key("a")
+        toren.wait_until("It has the keyboard", lambda s: next(s.rows(SMALL, SQUARE), None))
+        toren.key("ret")
+    toren.wait_until("The last one went", lambda s: s.count(RED) + s.count(MIDDLE) == 0)
+
     # With a part that lies over it, and the mouse goes through that.
     toren.type_line("linux /linux/bin/linux-window 1 part")
     toren.wait_until("A part with a picture of its own", lambda s: s.count(OVER_YELLOW) == PART and s.count(MIDDLE) == FIELD)
