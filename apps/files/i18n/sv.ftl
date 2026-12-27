@@ -20,6 +20,7 @@ cancel = Avbryt
 stop = Stoppa
 
 keys-rename = F2
+keys-refresh = F5
 keys-cut = Ctrl+X
 keys-copy = Ctrl+C
 keys-paste = Ctrl+V

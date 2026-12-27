@@ -21,6 +21,7 @@ cancel = Abbrechen
 stop = Anhalten
 
 keys-rename = F2
+keys-refresh = F5
 keys-cut = Strg+X
 keys-copy = Strg+C
 keys-paste = Strg+V
