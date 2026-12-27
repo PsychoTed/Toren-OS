@@ -9,6 +9,7 @@ use toren_shelf::{Wish, icons};
 
 const HELLO: &str = "org.example.Hello";
 const OTHER: &str = "org.example.Other";
+const WORDS: &str = "org.example.Hello.Words";
 const PLATFORM: &str = "org.example.Platform";
 const NOW: u64 = 1_900_000_000;
 const SPARE: u64 = 64 << 20;
@@ -69,7 +70,7 @@ enum Thing {
 
 const NO_ROOM: Error = Error::Disk(7);
 /// How many numbers the disk remembers.
-const KNOWN: usize = 5;
+const KNOWN: usize = 10;
 
 /// Stricter than the file service: numbers that were not used for a short while are forgotten.
 struct Memory {
@@ -328,6 +329,28 @@ fn expected(name: &str) -> (String, Vec<String>) {
     (commit[..16].into(), files)
 }
 
+/// The version of [`HELLO`], and its files with those of the part that comes apart.
+fn expected_app() -> (String, Vec<String>) {
+    let (version, mut files) = expected("app/org.example.Hello");
+    let (of_part, part) = expected("runtime/org.example.Hello.Words");
+    let kept = format!("/extensions/{WORDS}");
+    files.extend([
+        "d /extensions".into(),
+        format!("d {kept}"),
+        format!("d {kept}/{of_part}"),
+    ]);
+    for line in part {
+        let (kind, path) = line.split_once(' ').unwrap();
+        match path.strip_prefix("/files") {
+            Some("") | None if kind == "d" => {}
+            Some(path) => files.push(format!("{kind} /files/share/more/words{path}")),
+            None => files.push(format!("{kind} {kept}/{of_part}{path}")),
+        }
+    }
+    files.sort();
+    (version, files)
+}
+
 fn below(disk: &Memory, place: &str) -> Vec<String> {
     let shown = disk.show().into_iter().filter_map(|line| {
         let (kind, path) = line.split_once(' ')?;
@@ -343,11 +366,13 @@ fn below(disk: &Memory, place: &str) -> Vec<String> {
 fn an_app_and_its_runtime_come_whole() {
     let mut disk = Memory::new();
     assert_eq!(install(&mut disk, HELLO), Ok(true));
-    for (name, place) in [
-        ("app/org.example.Hello", format!("/linux/{HELLO}")),
-        ("runtime/", format!("/runtimes/{PLATFORM}/1")),
+    for ((version, files), place) in [
+        (expected_app(), format!("/linux/{HELLO}")),
+        (
+            expected("runtime/org.example.Platform"),
+            format!("/runtimes/{PLATFORM}/1"),
+        ),
     ] {
-        let (version, files) = expected(name);
         assert_eq!(below(&disk, &format!("{place}/{version}")), files);
     }
     assert_eq!(installed(&mut disk), [HELLO]);
@@ -461,10 +486,92 @@ fn a_newer_version_is_fetched_and_never_an_older_one() {
     assert_eq!(updated, Ok(true));
     // Its runtime is the same, and is not fetched again.
     let deltas = asked.iter().filter(|path| path.ends_with("superblock"));
-    assert_eq!(deltas.count(), 1);
+    // The app and its part, which is in the new version too.
+    assert_eq!(deltas.count(), 2);
+    assert_eq!(words(disk.show()), ["7"]);
     assert_eq!(text(&mut disk), b"Hello again, world\n");
     assert_eq!(with(&mut disk, newer(), |p| p.outdated()).0, Ok(vec![]));
     assert_eq!(install(&mut disk, HELLO), Err(Error::Old));
+}
+
+/// The sizes of the files of the part that comes apart, where the app looks for them.
+fn words(shown: Vec<String>) -> Vec<String> {
+    let words = shown.iter().filter_map(|line| {
+        let (_, rest) = line.split_once("/files/share/more/words/short/list ")?;
+        Some(rest.into())
+    });
+    words.collect()
+}
+
+/// Whether the app's folder says that the part is there.
+fn has_part(files: &[String]) -> bool {
+    let kept = format!("/extensions/{WORDS}/");
+    files.iter().any(|line| line.contains(&kept))
+}
+
+#[test]
+fn a_part_of_an_app_can_be_new_alone() {
+    let mut disk = Memory::new();
+    assert_eq!(install(&mut disk, HELLO), Ok(true));
+    let (app, _) = expected_app();
+    let place = [APPS, HELLO, &app, "extensions"];
+    let folder = with(&mut disk, Files::default(), |p| {
+        p.find_folder(&place, WORDS)
+    });
+    let folder = folder.0.unwrap().unwrap();
+    let (version, _) = expected("runtime/org.example.Hello.Words");
+    (&mut disk)
+        .rename(folder, &version, folder, "0123456789abcdef")
+        .unwrap();
+    let shelf = with(&mut disk, Files::default(), |p| p.installed_shelf()).0;
+    let shelf = shelf.unwrap();
+    assert!(
+        toren_shelf::apps(&shelf)
+            .next()
+            .unwrap()
+            .outdated()
+            .is_some()
+    );
+    let (updated, asked) = with(&mut disk, Files::default(), |p| {
+        p.install(HELLO, &mut |_| ())
+    });
+    assert_eq!(updated, Ok(true));
+    let deltas = asked.iter().filter(|path| path.ends_with("superblock"));
+    assert_eq!(deltas.count(), 1);
+    let mut new = Memory::new();
+    assert_eq!(install(&mut new, HELLO), Ok(true));
+    assert_eq!(disk.show(), new.show());
+    assert_eq!(
+        with(&mut disk, Files::default(), |p| p.outdated()).0,
+        Ok(vec![])
+    );
+}
+
+#[test]
+fn parts_that_an_app_always_has() {
+    let names = |rest: &str| -> Vec<String> {
+        let text = format!("[Application]\nname=x\n[Extension org.a.Part]\n{rest}\n[Build]\n");
+        let found = extension::extensions(Manifest::new(&text));
+        found.map(|part| part.name).collect()
+    };
+    assert_eq!(names("directory=a/b"), ["runtime/org.a.Part/x86_64/stable"]);
+    assert_eq!(
+        names("directory=a\nversion=26.08\nno-autodownload=false"),
+        ["runtime/org.a.Part/x86_64/26.08"]
+    );
+    for other in [
+        "",
+        "directory=",
+        "directory=/a",
+        "directory=a/../../b",
+        "directory=a\nversion=../b",
+        "directory=a\nno-autodownload=true",
+        "directory=a\nsubdirectories=true",
+        "directory=a\nadd-ld-path=lib",
+        "directory=a\ndownload-if=have-intel-gpu",
+    ] {
+        assert_eq!(names(other), [""; 0], "{other}");
+    }
 }
 
 /// Who has started an app keeps its files until it ends, whatever happens to the app meanwhile.
@@ -472,7 +579,7 @@ fn a_newer_version_is_fetched_and_never_an_older_one() {
 fn an_app_that_runs_keeps_its_files() {
     let mut disk = Memory::new();
     assert_eq!(install(&mut disk, HELLO), Ok(true));
-    let (version, files) = expected("app/org.example.Hello");
+    let (version, files) = expected_app();
     let place = [APPS, HELLO];
     let (app, _) = with(&mut disk, Files::default(), |p| {
         p.find_folder(&place, &version)
@@ -499,7 +606,7 @@ fn an_app_that_runs_keeps_its_files() {
 fn the_disk_can_fail_at_any_moment() {
     let mut whole = Memory::new();
     assert_eq!(install(&mut whole, HELLO), Ok(true));
-    let (version, files) = expected("app/org.example.Hello");
+    let (version, files) = expected_app();
     let place = format!("/linux/{HELLO}/{version}");
     let mut failures = 0;
     for changes in 0.. {
@@ -507,7 +614,10 @@ fn the_disk_can_fail_at_any_moment() {
         disk.changes = Some(changes);
         let result = install(&mut disk, HELLO);
         let there = below(&disk, &place);
-        assert!(there.is_empty() || there == files, "after {changes}");
+        // The app is whole. Its part is too, or is not said to be there.
+        let has_app = there.iter().any(|line| line.contains("/files/bin/hello"));
+        assert!(there.is_empty() || has_app, "after {changes}: {there:?}");
+        assert_eq!(there == files, has_part(&there), "after {changes}");
         disk.changes = None;
         disk.known.clear();
         let _ = install(&mut disk, HELLO).unwrap();
@@ -548,7 +658,11 @@ fn the_server_can_hang_up_at_any_file() {
             break;
         }
         assert_eq!(result, Err(Error::Server(1)));
-        assert!(installed(&mut disk).is_empty());
+        let outdated = with(&mut disk, Files::default(), |p| p.outdated()).0;
+        let there = installed(&mut disk);
+        // Whole, but for its part.
+        assert_eq!(outdated, Ok(there.clone()));
+        assert!(there.is_empty() || words(disk.show()).is_empty());
         assert_eq!(install(&mut disk, HELLO), Ok(true));
     }
 }
@@ -572,7 +686,9 @@ fn nothing_that_was_changed_is_installed() {
             matches!(result, Err(Error::Repository(_))),
             "{path}: {result:?}"
         );
-        assert!(installed(&mut disk).is_empty(), "{path}");
+        // The app is whole without the part that comes last.
+        let has_part = !words(disk.show()).is_empty();
+        assert!(installed(&mut disk).is_empty() || !has_part, "{path}");
     }
 }
 

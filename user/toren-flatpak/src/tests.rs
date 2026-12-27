@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use toren_shelf::Block;
 
 const HELLO: &str = "app/org.example.Hello/x86_64/stable";
+const WORDS: &str = "runtime/org.example.Hello.Words/x86_64/stable";
 const OTHER: &str = "app/org.example.Other/x86_64/stable";
 const PLATFORM: &str = "runtime/org.example.Platform/x86_64/1";
 /// After the signatures were made.
@@ -112,7 +113,7 @@ fn open_loose(checksum: Checksum, data: &[u8], piece: usize) -> Result<(bool, Ve
 #[test]
 fn everything_is_as_the_tools_see_it() {
     let mut ours = Vec::new();
-    for name in [PLATFORM, HELLO, OTHER] {
+    for name in [PLATFORM, HELLO, OTHER, WORDS] {
         let (checksum, store) = Store::fetch(name);
         ours.push(format!("{name} {checksum}"));
         let commit = Commit::parse(&checksum, &store.metadata[&checksum]).unwrap();
