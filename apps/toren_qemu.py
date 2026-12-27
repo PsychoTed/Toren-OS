@@ -283,7 +283,9 @@ class Toren:
         self.key("ret")
         nodes = self.wait(lambda nodes: True, timeout=timeout, after=mark)
         self.cursor = None
-        self.content = LAUNCHED
+        # A tall window opens higher up: it keeps 8 pixels free above the dock's row of 40 (`clamp` in placement.rs).
+        screen = (self.screen or (1280, 800))[1] * 100 // self.scale
+        self.content = LAUNCHED[0], min(LAUNCHED[1], screen - 40 - 8 - nodes[0].height)
         return nodes
 
     def menu_line(self, after=0):
