@@ -249,15 +249,20 @@ impl Shell {
         installed(tfs, text(format_args!("{FOLDER}/{KIND}/{id}"))?)
     }
 
-    /// The app's name for people, which is a stranger's text, or the last part of its id. `app`: where it is.
+    /// The app's name for people, which is a stranger's text, or the last part of its id. In `language` (`sv`) if it
+    /// has one there. `app`: where it is.
     #[inline(never)]
-    pub(super) fn name_of(&self, id: &str, app: &str) -> Name {
+    pub(super) fn name_of(&self, id: &str, app: &str, language: &str) -> Name {
         /// How far to look. The names in other languages can come first. One of GNOME's files has 23 KB.
         const FAR: u64 = 64 * 1024;
         let mut buf = [0; MAX_MESSAGE];
         let path = text(format_args!("{app}/files/share/applications/{id}.desktop"));
-        let own = self.tfs.zip(path.ok()).and_then(|(tfs, path)| {
+        let key = text(format_args!("Name[{language}]"));
+        let mut own = None;
+        let translated = self.tfs.zip(path.ok()).and_then(|(tfs, path)| {
+            let key = key.as_ref().ok()?;
             let mut name = Search::new("Desktop Entry", "Name");
+            let mut translated = Search::new("Desktop Entry", key.as_str());
             let mut at = 0;
             while at < FAR {
                 let request = [&at.to_le_bytes(), path.as_str().as_bytes()];
@@ -269,8 +274,16 @@ impl Shell {
                     true => part.len(),
                     false => part.rfind('\n')? + 1,
                 };
-                if let Some(name) = name.look(part.get(..end)?) {
+                let part = part.get(..end)?;
+                if let Some(name) = translated.look(part) {
                     return Name::clean(name);
+                }
+                if own.is_none() {
+                    own = name.look(part).and_then(Name::clean);
+                }
+                // What has no language is in English.
+                if own.is_some() && language == "en" {
+                    return own;
                 }
                 if end == 0 {
                     break;
@@ -280,7 +293,9 @@ impl Shell {
             None
         });
         let last = || Name::clean(id.rsplit('.').next()?);
-        own.or_else(last)
+        translated
+            .or(own)
+            .or_else(last)
             .or_else(|| Name::clean(id))
             .unwrap_or(Name::EMPTY)
     }

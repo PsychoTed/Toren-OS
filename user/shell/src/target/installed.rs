@@ -211,7 +211,9 @@ impl Shell {
             let mut out = [0; MAX_ENCODED];
             let mut icon = None;
             let len = match Request::decode(message.bytes()) {
-                Ok(Request::App(index)) => self.describe(index, &mut out),
+                Ok(Request::App { language, index }) => {
+                    self.describe(language.as_str(), index, &mut out)
+                }
                 Ok(Request::Start {
                     language,
                     layout,
@@ -246,7 +248,12 @@ impl Shell {
         }
     }
 
-    fn describe(&self, index: u32, out: &mut [u8]) -> Result<usize, libtoren::wire::DecodeError> {
+    fn describe(
+        &self,
+        language: &str,
+        index: u32,
+        out: &mut [u8],
+    ) -> Result<usize, libtoren::wire::DecodeError> {
         for index in index..u32::MAX {
             let Some(id) = self.tfs.and_then(|tfs| id_of(tfs, index)) else {
                 break;
@@ -254,7 +261,7 @@ impl Shell {
             let id = id.as_str();
             // One that is being installed or removed is not there.
             if let Ok(place) = self.find_app(id) {
-                let name = self.name_of(id, place.as_str());
+                let name = self.name_of(id, place.as_str(), language);
                 let next = index + 1;
                 return encode_app(Some(App { next, id, name }), out);
             }

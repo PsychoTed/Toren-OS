@@ -253,9 +253,13 @@ extern "C" fn worker_main(arg: u64) -> ! {
 /// Without an answer there are no apps.
 fn make_list(apps: Endpoint, list: &mut List) {
     list.clear();
+    let Some(language) = Language::new(crate::i18n::code()) else {
+        return;
+    };
     let mut buf = [0; MAX_ENCODED];
     let mut at = 0;
-    while let Ok((len, _)) = ask(apps, Request::App(at), None, &mut buf)
+    let from = |index| Request::App { language, index };
+    while let Ok((len, _)) = ask(apps, from(at), None, &mut buf)
         && let Ok(Some(app)) = decode_app(&buf[..len])
         // Or it would never end.
         && app.next > at

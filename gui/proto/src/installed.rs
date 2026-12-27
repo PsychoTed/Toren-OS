@@ -4,7 +4,7 @@
 //!
 //! | Op | Request | Answer |
 //! |---|---|---|
-//! | 1 `APP` | `u32` where to look: 0 for the first app | `u32` where to look for the next one, `u8` the id's length, the id and the name; empty if there are no more |
+//! | 1 `APP` | the user's language in two letters (`sv`) and `u32` where to look: 0 for the first app | `u32` where to look for the next one, `u8` the id's length, the id and the name, in that language if the app has one; empty if there are no more |
 //! | 2 `START` | the user's language in two letters (`sv`), `u8` the length of the keyboard layout's name, the name (`se`) and the app's id, with an endpoint for its windows ([`crate::windows`], send) | `u8` an [`Outcome`] |
 //! | 3 `ICON` | the app's id | nothing, with a memory object to read if it has an icon that can be shown: `u32` width, `u32` height, eight bytes of nothing, and four bytes (red, green, blue, opacity) for each pixel |
 //!
@@ -57,7 +57,10 @@ impl Language {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Request<'a> {
-    App(u32),
+    App {
+        language: Language,
+        index: u32,
+    },
     Start {
         language: Language,
         layout: &'a str,
@@ -201,6 +204,13 @@ fn decode_two(payload: &[u8]) -> Result<(&str, &str), DecodeError> {
     Ok((text(first)?, text(second)?))
 }
 
+/// The language, and what comes after it.
+fn decode_language(payload: &[u8]) -> Result<(Language, &[u8]), DecodeError> {
+    let (language, rest) = payload.split_at_checked(2).ok_or(DecodeError::Length)?;
+    let language = core::str::from_utf8(language).ok().and_then(Language::new);
+    Ok((language.ok_or(DecodeError::Value)?, rest))
+}
+
 fn check_id(id: &str) -> Result<(), DecodeError> {
     match id.len() {
         1..=ID => Ok(()),
@@ -211,9 +221,11 @@ fn check_id(id: &str) -> Result<(), DecodeError> {
 impl<'a> Request<'a> {
     pub fn encode(self, out: &mut [u8]) -> Result<usize, DecodeError> {
         match self {
-            Request::App(index) => {
-                let len = header(out, PROTOCOL, VERSION, APP, 0, 4)?;
-                out[HEADER_SIZE..len].copy_from_slice(&index.to_le_bytes());
+            Request::App { language, index } => {
+                let len = header(out, PROTOCOL, VERSION, APP, 0, 6)?;
+                let (letters, number) = out[HEADER_SIZE..len].split_at_mut(2);
+                letters.copy_from_slice(&language.0);
+                number.copy_from_slice(&index.to_le_bytes());
                 Ok(len)
             }
             Request::Start {
@@ -231,14 +243,14 @@ impl<'a> Request<'a> {
 
     pub fn decode(bytes: &'a [u8]) -> Result<Self, DecodeError> {
         match payload(bytes)? {
-            (APP, index) => {
+            (APP, rest) => {
+                let (language, index) = decode_language(rest)?;
                 let index = index.try_into().map_err(|_| DecodeError::Length)?;
-                Ok(Request::App(u32::from_le_bytes(index)))
+                let index = u32::from_le_bytes(index);
+                Ok(Request::App { language, index })
             }
             (START, rest) => {
-                let (language, rest) = rest.split_at_checked(2).ok_or(DecodeError::Length)?;
-                let language = core::str::from_utf8(language).ok().and_then(Language::new);
-                let language = language.ok_or(DecodeError::Value)?;
+                let (language, rest) = decode_language(rest)?;
                 let (layout, id) = decode_two(rest)?;
                 check_id(id)?;
                 if layout.len() > LAYOUT || !layout.bytes().all(|b| b.is_ascii_alphanumeric()) {
@@ -345,7 +357,8 @@ mod tests {
             id,
         };
         let icon = Request::Icon { id: KMINES };
-        for request in [Request::App(7), start("se", KMINES), start("", &long), icon] {
+        let app = Request::App { language, index: 7 };
+        for request in [app, start("se", KMINES), start("", &long), icon] {
             let len = request.encode(&mut bytes).unwrap();
             assert_eq!(Request::decode(&bytes[..len]), Ok(request));
             assert!(Request::decode(&bytes[..len - 1]).is_err());
