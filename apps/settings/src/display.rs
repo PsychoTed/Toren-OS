@@ -8,7 +8,7 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use toren_gui::app::{Align, Element, Length, Role, Text, TextSize, button, label, row};
+use toren_gui::app::{Align, Element, Length, Role, Text, button, label, row};
 use toren_settings::{Resolution, Scale, Value};
 
 #[derive(Clone, Debug)]
@@ -132,7 +132,6 @@ impl<W: Worker<Job, Answer>> Display<W> {
             Some(choice(Text::data(text), Value::Resolution(part), chosen))
         });
         vec![
-            left(ids::DISPLAY).size(TextSize::Title),
             left(ids::SCALE_HINT),
             row(steps.collect()).spacing(8),
             scale(Text::id(ids::SCALE_AUTOMATIC), Scale::AUTO).id("scale-automatic"),

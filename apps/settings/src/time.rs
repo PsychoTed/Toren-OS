@@ -18,7 +18,7 @@ use toren_settings::logs::{Answer, Request};
 use toren_time::{DateTime, Zone};
 
 /// The list's name for the focus.
-const CITIES: &str = "cities";
+pub const CITIES: &str = "cities";
 /// More than any name has.
 const TYPED_LETTERS: usize = 40;
 
@@ -243,7 +243,6 @@ impl<W: Worker<Request, Option<Answer>>> Time<W> {
             .into()
         };
         let mut page = vec![
-            left(Text::id(ids::TIME)).size(TextSize::Title),
             // i18n: data (the time, the same in every language)
             left(Text::data(now.unwrap_or_default())).size(TextSize::Title),
             // i18n: data (names from CLDR in the user's language)

@@ -409,6 +409,13 @@ pub trait App {
         None
     }
 
+    /// The colours of the user's theme: once when the window opens, and again when they change. Only
+    /// for an app that says which theme is in use; all others name a [`Role`]. The default does
+    /// nothing.
+    fn palette(&self, _palette: &Palette) -> Option<Self::Message> {
+        None
+    }
+
     /// How many pixels the screen has, whatever `display.resolution` draws in. Called once, soon after
     /// the window opens. The default does nothing.
     fn screen(&self, _width: u32, _height: u32) -> Option<Self::Message> {
@@ -822,6 +829,7 @@ impl<A: App> Ui<A> {
             shown: None,
         };
         ui.rebuild();
+        ui.tell_palette();
         Ok(ui)
     }
 
@@ -927,6 +935,13 @@ impl<A: App> Ui<A> {
             if self.header.is_some() {
                 self.rebuild();
             }
+            self.tell_palette();
+        }
+    }
+
+    fn tell_palette(&mut self) {
+        if let Some(message) = self.app.palette(&self.palette) {
+            self.send(message);
         }
     }
 

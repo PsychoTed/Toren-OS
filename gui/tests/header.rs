@@ -39,7 +39,7 @@ impl App for Notes {
         let bar = Header::new().start(vec![add.length(Length::Fixed(34))]);
         let bar = match self.sidebar {
             0 => bar,
-            wide => bar.sidebar(wide),
+            wide => bar.sidebar(wide).page(Text::data("Page")), // i18n: data (test)
         };
         self.own.then_some(bar)
     }
@@ -204,6 +204,8 @@ fn a_sidebar_goes_up_to_the_top_with_the_title_above_it() {
     let mut ui = with_sidebar("en", true, 120);
     let title = bounds(&ui, "Notes");
     assert_eq!(title.center(), (60, 20));
+    // The page's name is in the middle over the view beside it.
+    assert_eq!(bounds(&ui, "Page").center(), (260, 20));
     // The app's elements and the rest of the bar are beside it.
     assert!(bounds(&ui, "+").x >= 120);
     assert_eq!(pixel(&mut ui, 4, 4), night.surface);

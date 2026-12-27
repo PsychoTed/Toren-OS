@@ -60,4 +60,4 @@ The timed question "Keep this look?" does not darken the screen, since the user 
 1. The gold frame and marker, the dark desktop, fixed colours inside system dialogs. **Built.**
 2. The compositor's title bar in the new style, no frames on popups, the place for permissions beside the start button. **Built.** Popups have no frame since they are drawn inside their window (docs/COMPATIBILITY.md).
 3. Headers in the toolkit (`App::header`, `gui/src/app/header.rs`) and the protocol for them (22). **Built**, with Files as the first app: its path and its menu are in the header.
-4. Files, then Settings and the other apps, and the password question after Ctrl+Alt+Del in the same style as the dialogs.
+4. Files, then Settings and the other apps, and the password question after Ctrl+Alt+Del in the same style as the dialogs. Settings has its pages in a sidebar too. **Built** for these two.
