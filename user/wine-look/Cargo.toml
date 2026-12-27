@@ -1,0 +1,12 @@
+[package]
+name = "wine-look"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+toren-settings = { path = "../toren-settings" }
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }

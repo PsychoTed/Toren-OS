@@ -5,8 +5,8 @@
 //! | Op | Request | Answer |
 //! |---|---|---|
 //! | 1 `APP` | the user's language in two letters (`sv`) and `u32` where to look: 0 for the first app | `u32` where to look for the next one, `u8` the id's length, the id and the name, in that language if the app has one; empty if there are no more |
-//! | 2 `START` | the user's language in two letters (`sv`), `u8` the length of the keyboard layout's name, the name (`se`) and the app's id, with an endpoint for its windows ([`crate::windows`], send) | `u8` an [`Outcome`] |
-//! | 4 `START_FILE` | the user's language in two letters and the name of the keyboard layout, with the endpoint for its windows and then the file that the user chose, to read (`READ_AT` of the file service) | as `START` |
+//! | 2 `START` | the user's language in two letters (`sv`), `u8` the length of the keyboard layout's name, the name (`se`), the app's id, and before the language the theme's colours, with an endpoint for its windows ([`crate::windows`], send) | `u8` an [`Outcome`] |
+//! | 4 `START_FILE` | the theme's colours, the user's language in two letters and the name of the keyboard layout, with the endpoint for its windows and then the file that the user chose, to read (`READ_AT` of the file service) | as `START` |
 //! | 3 `ICON` | the app's id | nothing, with a memory object to read if it has an icon that can be shown: `u32` width, `u32` height, eight bytes of nothing, and four bytes (red, green, blue, opacity) for each pixel |
 //!
 //! The icon has [`EDGE`] pixels on each side. It is a stranger's picture, decoded by a process that gets nothing but the file.
@@ -16,7 +16,7 @@
 use libtoren::wire::{DecodeError, HEADER_SIZE, Packet, header};
 
 pub const PROTOCOL: u16 = 14;
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 /// As long as a file's name can be.
 pub const ID: usize = 255;
 /// More than fits in a row of the menu.
@@ -38,6 +38,10 @@ const APP: u32 = 1;
 const START: u32 = 2;
 const ICON: u32 = 3;
 const START_FILE: u32 = 4;
+
+/// The colours of the desktop's theme, as `toren_settings::Palette::to_bytes` has them. Neither the desktop nor the worker
+/// looks at them here.
+pub type Colours = [u8; 30];
 
 /// A language's two letters, such as `sv`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -64,6 +68,7 @@ pub enum Request<'a> {
         index: u32,
     },
     Start {
+        colours: Colours,
         language: Language,
         layout: &'a str,
         id: &'a str,
@@ -73,6 +78,7 @@ pub enum Request<'a> {
     },
     /// A program that is not installed (ADR-0045 section 8).
     StartFile {
+        colours: Colours,
         language: Language,
         layout: &'a str,
     },
@@ -224,6 +230,20 @@ fn decode_language(payload: &[u8]) -> Result<(Language, &[u8]), DecodeError> {
     Ok((language.ok_or(DecodeError::Value)?, rest))
 }
 
+fn decode_colours(payload: &[u8]) -> Result<(Colours, &[u8]), DecodeError> {
+    let (colours, rest) = payload.split_first_chunk().ok_or(DecodeError::Length)?;
+    Ok((*colours, rest))
+}
+
+/// What a start has before its texts.
+fn before(colours: Colours, language: Language) -> [u8; 32] {
+    let mut before = [0; 32];
+    let (first, last) = before.split_at_mut(colours.len());
+    first.copy_from_slice(&colours);
+    last.copy_from_slice(&language.0);
+    before
+}
+
 fn check_id(id: &str) -> Result<(), DecodeError> {
     match id.len() {
         1..=ID => Ok(()),
@@ -260,19 +280,26 @@ impl<'a> Request<'a> {
                 Ok(len)
             }
             Request::Start {
+                colours,
                 language,
                 layout,
                 id,
-            } => encode_two(START, &language.0, (layout, id), out),
+            } => encode_two(START, &before(colours, language), (layout, id), out),
             Request::Icon { id } => {
                 let len = header(out, PROTOCOL, VERSION, ICON, 0, id.len())?;
                 out[HEADER_SIZE..len].copy_from_slice(id.as_bytes());
                 Ok(len)
             }
-            Request::StartFile { language, layout } => {
-                let len = header(out, PROTOCOL, VERSION, START_FILE, 0, 2 + layout.len())?;
-                let (letters, name) = out[HEADER_SIZE..len].split_at_mut(2);
-                letters.copy_from_slice(&language.0);
+            Request::StartFile {
+                colours,
+                language,
+                layout,
+            } => {
+                let before = before(colours, language);
+                let len = before.len() + layout.len();
+                let len = header(out, PROTOCOL, VERSION, START_FILE, 0, len)?;
+                let (start, name) = out[HEADER_SIZE..len].split_at_mut(before.len());
+                start.copy_from_slice(&before);
                 name.copy_from_slice(layout.as_bytes());
                 Ok(len)
             }
@@ -288,11 +315,13 @@ impl<'a> Request<'a> {
                 Ok(Request::App { language, index })
             }
             (START, rest) => {
+                let (colours, rest) = decode_colours(rest)?;
                 let (language, rest) = decode_language(rest)?;
                 let (layout, id) = decode_two(rest)?;
                 check_id(id)?;
                 check_layout(layout)?;
                 Ok(Request::Start {
+                    colours,
                     language,
                     layout,
                     id,
@@ -304,10 +333,15 @@ impl<'a> Request<'a> {
                 Ok(Request::Icon { id })
             }
             (START_FILE, rest) => {
+                let (colours, rest) = decode_colours(rest)?;
                 let (language, layout) = decode_language(rest)?;
                 let layout = core::str::from_utf8(layout).map_err(|_| DecodeError::Value)?;
                 check_layout(layout)?;
-                Ok(Request::StartFile { language, layout })
+                Ok(Request::StartFile {
+                    colours,
+                    language,
+                    layout,
+                })
             }
             _ => Err(DecodeError::Operation),
         }
@@ -393,7 +427,9 @@ mod tests {
         let mut bytes = [0; MAX_ENCODED];
         let long = "a".repeat(ID);
         let language = Language::new("sv").unwrap();
+        let colours = core::array::from_fn(|at| at as u8);
         let start = |layout, id| Request::Start {
+            colours,
             language,
             layout,
             id,
@@ -406,11 +442,16 @@ mod tests {
             assert!(Request::decode(&bytes[..len - 1]).is_err());
         }
         for layout in ["se", ""] {
-            let request = Request::StartFile { language, layout };
+            let request = Request::StartFile {
+                colours,
+                language,
+                layout,
+            };
             let len = request.encode(&mut bytes).unwrap();
             assert_eq!(Request::decode(&bytes[..len]), Ok(request));
         }
         let wrong = Request::StartFile {
+            colours,
             language,
             layout: "s e",
         };
@@ -428,9 +469,9 @@ mod tests {
         }
         // The first text is said to be longer than all there is.
         let len = start("se", KMINES).encode(&mut bytes).unwrap();
-        bytes[HEADER_SIZE + 2] = 200;
+        bytes[HEADER_SIZE + 32] = 200;
         assert_eq!(Request::decode(&bytes[..len]), Err(DecodeError::Length));
-        bytes[HEADER_SIZE] = b'/';
+        bytes[HEADER_SIZE + 30] = b'/';
         assert_eq!(Request::decode(&bytes[..len]), Err(DecodeError::Value));
         for wrong in ["", "s", "SV", "å", "swe"] {
             assert_eq!(Language::new(wrong), None);

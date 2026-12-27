@@ -184,7 +184,7 @@ pub enum DriverNote {
     BadReturn,
     /// A network card that no virtual machine can have (ADR-0067), and who stands in the way.
     #[cfg(target_arch = "x86_64")]
-    NotLent(NotLent, Option<(u16, u8, u8, u8)>),
+    NotLent(NotLent, Option<(u16, u8, u8, u8)>, Option<Step>),
 }
 
 /// Why a network card is not lent to a virtual machine. The numbers are in docs/ABI.md.
@@ -198,8 +198,60 @@ pub enum NotLent {
     Neighbour = 4,
     NoMessages = 5,
     NoReset = 6,
-    /// The log says what.
+    /// One of [`Step`].
     Failed = 7,
+}
+
+/// What did not work when a function was reset or made ready for a virtual machine. The numbers are in docs/ABI.md, and
+/// `hwinfo` has the same words.
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+pub enum Step {
+    Stop = 1,
+    OldRequests = 2,
+    Silent = 3,
+    Unwritable = 4,
+    NoTrace = 5,
+    PortDamaged = 6,
+    PortUnwritable = 7,
+    LinkDown = 8,
+    Gone = 9,
+    StillAsking = 10,
+    StillMaster = 11,
+    CommandKept = 12,
+    AddressesKept = 13,
+    Damaged = 14,
+    AddressesLost = 15,
+    MessagesOn = 16,
+    NoSnoop = 17,
+    MemoryOff = 18,
+    ChipKept = 19,
+}
+
+impl Step {
+    fn text(self) -> &'static str {
+        match self {
+            Step::Stop => "it cannot be stopped",
+            Step::OldRequests => "it still waits for answers",
+            Step::Silent => "it does not answer",
+            Step::Unwritable => "its registers cannot be written",
+            Step::NoTrace => "nothing would show that it was reset",
+            Step::PortDamaged => "its port is damaged",
+            Step::PortUnwritable => "the registers of its port cannot be written",
+            Step::LinkDown => "its link did not come back after the reset",
+            Step::Gone => "it did not come back after the reset",
+            Step::StillAsking => "it waits for answers after the reset",
+            Step::StillMaster => "it may still reach memory after the reset",
+            Step::CommandKept => "its command register was not cleared by the reset",
+            Step::AddressesKept => "its addresses were not cleared by the reset",
+            Step::Damaged => "it came back damaged from the reset",
+            Step::AddressesLost => "it did not take its addresses back after the reset",
+            Step::MessagesOn => "its MSI-X does not turn off",
+            Step::NoSnoop => "No Snoop cannot be turned off",
+            Step::MemoryOff => "its registers do not turn on",
+            Step::ChipKept => "neither its port nor its own command resets it",
+        }
+    }
 }
 
 static FUNCTIONS: Mutex<Vec<Function>> = Mutex::new(Vec::new());
@@ -3081,7 +3133,7 @@ pub fn claim(address: (u16, u8, u8, u8)) -> Result<TryArc<Device>, ClaimError> {
                 let (s2, b2, d2, f2) = other;
                 crate::println!("PCI: {s:04x}:{b:02x}:{d:02x}.{f} is not given out: it can reach {s2:04x}:{b2:02x}:{d2:02x}.{f2}, which is in use");
                 if is_lent(&function) {
-                    note_driver(address, DriverNote::NotLent(NotLent::Neighbour, Some(other)));
+                    note_driver(address, DriverNote::NotLent(NotLent::Neighbour, Some(other), None));
                 }
                 return Err(ClaimError::Unusable);
             }
@@ -3254,9 +3306,10 @@ fn assign_root(
     }
     #[cfg(target_arch = "x86_64")]
     if is_lent(&function)
-        && let Err((reason, why)) = prepare_lent(&function)
+        && let Err((reason, step, why)) = prepare_lent(&function)
     {
-        note_driver(address, DriverNote::NotLent(reason, None));
+        note_driver(address, DriverNote::NotLent(reason, None, step));
+        hardware_step(address, format_args!("not lent to a virtual machine: {why}"));
         crate::println!(
             "PCI: {:04x}:{:02x}:{:02x}.{} network card not lent to a virtual machine: {why}",
             function.segment, function.bus, function.device, function.function
@@ -3282,27 +3335,52 @@ fn assign_root(
     Ok((device, table, root))
 }
 
+/// The registers that a reset changes: the function's command and status, cache line, base addresses and ROM, both
+/// PCI Express controls, its MSI-X, and then the port's bridge control and link.
+#[cfg(target_arch = "x86_64")]
+fn lent_registers(function: &Function, reset: Reset) -> [u32; 14] {
+    let read = |config: u64, at: usize| read_ecam(config, at as u64);
+    let capability = |config, header: u8, id, at| {
+        conventional_capability(&mut |at| read(config, at), header, id).ok().flatten().map_or(0, |cap| read(config, cap + at))
+    };
+    let own = [4, 0x0c, 0x10, 0x14, 0x18, 0x1c, 0x20, 0x24, 0x30, reset.control, reset.control + 8].map(|at| read(function.config, at));
+    let mut all = [0; 14];
+    all[..11].copy_from_slice(&own);
+    all[11] = capability(function.config, (own[1] >> 16) as u8, 0x11, 0);
+    if let Some(port) = reset.port {
+        all[12] = read(port, 0x3c);
+        all[13] = capability(port, 1, 0x10, 0x10);
+    }
+    all
+}
+
 /// A network card for a virtual machine: checked by an IOMMU in every way, and reset.
 #[cfg(target_arch = "x86_64")]
 #[inline(never)]
-fn prepare_lent(function: &Function) -> Result<(), (NotLent, &'static str)> {
-    let failed = |why| (NotLent::Failed, why);
-    super::iommu::lendable(function.address())?;
+fn prepare_lent(function: &Function) -> Result<(), (NotLent, Option<Step>, &'static str)> {
+    let failed = |step: Step| (NotLent::Failed, Some(step), step.text());
+    super::iommu::lendable(function.address()).map_err(|(reason, why)| (reason, None, why))?;
     let mut read = |reg| read_ecam(function.config, reg as u64);
     let header = (read(0x0c) >> 16) as u8;
     let mut has = |id| conventional_capability(&mut read, header, id).is_ok_and(|at| at.is_some());
     // What Linux sees is MSI. A driver sets a card up in another way for MSI-X.
     if !has(0x05) {
-        return Err((NotLent::NoMessages, "it has no MSI"));
+        return Err((NotLent::NoMessages, None, "it has no MSI"));
     }
-    let reset = way_to_reset(function).ok_or((NotLent::NoReset, "it cannot reset itself, and its port does not lead to it alone"))?;
-    disable_bus_master(function.config, AliasAccess::START).map_err(|_| failed("it cannot be stopped"))?;
-    reset_function(function.config, reset).map_err(failed)?;
-    prepare_coherent_dma(function.config).map_err(|_| failed("No Snoop cannot be turned off"))?;
+    let reset = way_to_reset(function).ok_or((NotLent::NoReset, None, "it cannot reset itself, and its port does not lead to it alone"))?;
+    disable_bus_master(function.config, AliasAccess::START).map_err(|_| failed(Step::Stop))?;
+    let before = lent_registers(function, reset);
+    let result = reset_function(function.config, reset);
+    let after = lent_registers(function, reset);
+    // What a report from a real computer has to tell: the same registers, before and after.
+    hardware_step(function.address(), format_args!("before the reset: {before:08x?}"));
+    hardware_step(function.address(), format_args!("after the reset: {after:08x?}"));
+    result.map_err(failed)?;
+    prepare_coherent_dma(function.config).map_err(|_| failed(Step::NoSnoop))?;
     let on = with_pci_alias(function.config, AliasAccess::START, || {
         probe_command(Some(probe_command(None) | COMMAND_MEMORY)) & COMMAND_MEMORY != 0
     });
-    if matches!(on, Ok(true)) { Ok(()) } else { Err(failed("its registers do not turn on")) }
+    if matches!(on, Ok(true)) { Ok(()) } else { Err(failed(Step::MemoryOff)) }
 }
 
 /// The network cards that could be lent to a virtual machine.
@@ -3315,7 +3393,7 @@ pub(crate) fn network_cards() -> Vec<(u16, u8, u8, u8)> {
 #[cfg(all(feature = "hypervisor", feature = "test-cases", target_arch = "x86_64"))]
 pub(crate) fn refusal() -> Option<(NotLent, Option<(u16, u8, u8, u8)>)> {
     FUNCTIONS.lock().iter().filter(|function| is_lent(function)).find_map(|function| match function.note {
-        Some(DriverNote::NotLent(why, other)) if !function.assigned => Some((why, other)),
+        Some(DriverNote::NotLent(why, other, _)) if !function.assigned => Some((why, other)),
         _ => None,
     })
 }
@@ -3440,25 +3518,87 @@ fn resets_itself(config: u64) -> Option<usize> {
     (can != u32::MAX && can & CAPABLE != 0).then_some(control)
 }
 
-/// How a function can be reset: its Device Control register, and the port above if that has to do it.
+/// How a function can be reset: its Device Control register, and the port above if that has to do it. `chip` is the
+/// page with the registers of a Realtek card, which does not always listen to its port.
 #[derive(Clone, Copy)]
 struct Reset {
     control: usize,
     port: Option<u64>,
+    chip: Option<u64>,
 }
 
 /// A card for a virtual machine that cannot reset itself is reset through its port, if nothing else is behind that.
 /// The caller does not hold the lock on [`FUNCTIONS`].
 fn way_to_reset(function: &Function) -> Option<Reset> {
     if let Some(control) = resets_itself(function.config) {
-        return Some(Reset { control, port: None });
+        return Some(Reset { control, port: None, chip: None });
     }
     #[cfg(target_arch = "x86_64")]
     if is_lent(function) {
         let control = pcie_device_control(|reg| read_ecam(function.config, reg as u64)).ok()??;
-        return Some(Reset { control, port: Some(port_alone(function)?) });
+        return Some(Reset { control, port: Some(port_alone(function)?), chip: realtek_registers(function) });
     }
     None
+}
+
+/// The page of registers of the Realtek cards that [`restart_chip`] knows.
+#[cfg(target_arch = "x86_64")]
+fn realtek_registers(function: &Function) -> Option<u64> {
+    let bar = function.bars[2].filter(|_| (function.vendor, function.product) == (0x10ec, 0x8168))?;
+    let span = register_span(bar)?;
+    (span.start.is_multiple_of(PAGE_SIZE) && span.end - span.start == PAGE_SIZE).then_some(span.start)
+}
+
+/// Stop a Realtek card with its own command. It clears less than a reset: only the engines that send and receive are
+/// known to stop, and what a guest has loaded into the chip stays until the computer restarts (accepted in ADR-0067). So
+/// the IOMMU has to say that the card reaches no memory any more, and bus mastering has to be off.
+///
+/// RTL8111B/RTL8168B Registers, sections 2.4 (Command, 0x37), 2.6 and 2.7 (Interrupt Mask and Status, 0x3c and 0x3e).
+#[cfg(target_arch = "x86_64")]
+fn restart_chip(config: u64, registers: u64) -> Result<(), Step> {
+    const COMMAND: usize = 0x37;
+    const RESET: u8 = 1 << 4;
+    const RECEIVE: u8 = 1 << 3;
+    const SEND: u8 = 1 << 2;
+    let access = AliasAccess::Wait(RETIRE_ALIAS_TIMEOUT_NS);
+    // Its messages go off here, which the reset of a function does otherwise.
+    let header = (read_ecam(config, 0x0c) >> 16) as u8;
+    let msi = conventional_capability(&mut |at| read_ecam(config, at as u64), header, 0x05).map_err(|()| Step::Damaged)?;
+    let ready = with_pci_alias(config, access, || {
+        let quiet = msi.is_none_or(|at| {
+            let control = probe_config_halfword(at + 2, None);
+            probe_config_halfword(at + 2, Some(control & !MSI_ENABLE)) & MSI_ENABLE == 0
+        });
+        let command = probe_command(Some(probe_command(None) & !COMMAND_MASTER | COMMAND_INTX_DISABLE | COMMAND_MEMORY));
+        quiet && command != u16::MAX && command & (COMMAND_MASTER | COMMAND_MEMORY) == COMMAND_MEMORY
+    });
+    if !matches!(ready, Ok(true)) {
+        return Err(Step::Unwritable);
+    }
+    let chip = |write: Option<u8>| {
+        with_pci_alias(registers, access, || {
+            let register = core::ptr::without_provenance_mut::<u8>(PROBE_VA as usize + COMMAND);
+            // SAFETY: the card's page of registers is behind the alias, and nobody else uses the card.
+            unsafe {
+                if let Some(value) = write {
+                    register.write_volatile(value);
+                }
+                register.read_volatile()
+            }
+        })
+        .map_err(|_| Step::Unwritable)
+    };
+    with_pci_alias(registers, access, || probe_config_halfword(0x3c, Some(0))).map_err(|_| Step::Unwritable)?;
+    chip(Some(RESET))?;
+    for _ in 0..10 {
+        crate::sched::sleep_ms(10);
+        // The card clears the bit when it is done. A card that is gone reads as all ones.
+        if chip(None)? & (RESET | RECEIVE | SEND) == 0 {
+            with_pci_alias(registers, access, || probe_config_halfword(0x3e, Some(u16::MAX))).map_err(|_| Step::Unwritable)?;
+            return Ok(());
+        }
+    }
+    Err(Step::ChipKept)
 }
 
 /// The configuration of the PCI Express port that leads to the function and to nothing else.
@@ -3483,13 +3623,12 @@ fn port_alone(function: &Function) -> Option<u64> {
 
 /// Reset what is behind a port and wait until it may be asked something: 100 ms after the link is up.
 #[cfg(target_arch = "x86_64")]
-fn reset_link(port: u64) -> Result<(), &'static str> {
+fn reset_link(port: u64) -> Result<(), Step> {
     const BRIDGE_CONTROL: usize = 0x3e;
     const BUS_RESET: u16 = 1 << 6;
-    const UNWRITABLE: &str = "the registers of its port cannot be written";
     let access = AliasAccess::Wait(RETIRE_ALIAS_TIMEOUT_NS);
     let mut read = |at: usize| read_ecam(port, at as u64);
-    let at = conventional_capability(&mut read, 1, 0x10).ok().flatten().ok_or("its port is damaged")?;
+    let at = conventional_capability(&mut read, 1, 0x10).ok().flatten().ok_or(Step::PortDamaged)?;
     // Link Capabilities and Link Status: whether the port says that the link is up, and that it is. A port that did
     // not say so before is not asked after (as in QEMU).
     let up = || read_ecam(port, at as u64 + 0x10) & 1 << 29 != 0;
@@ -3507,12 +3646,12 @@ fn reset_link(port: u64) -> Result<(), &'static str> {
     // The port must not stay in reset because someone else had the mapping for a while.
     let ended = (0..3).any(|_| matches!(set(false), Ok(true)));
     if !ended || !matches!(began, Ok(true)) {
-        return Err(UNWRITABLE);
+        return Err(Step::PortUnwritable);
     }
     let mut waited = 0;
     while tells && !up() {
         if waited == 1_000 {
-            return Err("its link did not come back");
+            return Err(Step::LinkDown);
         }
         crate::sched::sleep_ms(10);
         waited += 10;
@@ -3525,7 +3664,7 @@ fn reset_link(port: u64) -> Result<(), &'static str> {
 /// sends no requests and no interrupts. For a function that nobody else uses, in a thread that may sleep.
 /// `reset` comes from [`way_to_reset`].
 #[inline(never)]
-fn reset_function(config: u64, reset: Reset) -> Result<(), &'static str> {
+fn reset_function(config: u64, reset: Reset) -> Result<(), Step> {
     let control = reset.control;
     const RESET: u16 = 1 << 15;
     const RETRY: u32 = 0xffff_0001;
@@ -3538,7 +3677,7 @@ fn reset_function(config: u64, reset: Reset) -> Result<(), &'static str> {
     // can take is in Device Control 2: up to 210 ms, or seconds. The caller has waited 700 ms.
     let slow = second.is_some_and(|at| read(at) & 0x10 != 0 || read(at) & 0xf > 6);
     if slow && transactions_pending(read(control)) != Ok(false) {
-        return Err("it still waits for answers");
+        return Err(Step::OldRequests);
     }
     let acs = extended_capability(config, ACS).ok().flatten().map(|at| at + 6);
     // Cache line, interrupt line, both Device Controls, and Access Control Services.
@@ -3551,7 +3690,7 @@ fn reset_function(config: u64, reset: Reset) -> Result<(), &'static str> {
     let bases = BASES.map(read);
     let command = read(4) as u16;
     if command == u16::MAX {
-        return Err("it does not answer");
+        return Err(Step::Silent);
     }
     let quiet = with_pci_alias(config, access, || {
         let quiet = probe_command(Some(command & !COMMAND_MASTER | COMMAND_INTX_DISABLE));
@@ -3560,13 +3699,13 @@ fn reset_function(config: u64, reset: Reset) -> Result<(), &'static str> {
         }
         quiet
     })
-    .map_err(|_| "its registers cannot be written")?;
+    .map_err(|_| Step::Unwritable)?;
     // It has 100 ms, in which nobody may ask it anything, and can then ask for more.
     #[cfg(target_arch = "x86_64")]
     if let Some(port) = reset.port {
         // What a reset clears must be there before, or it would prove nothing.
         if quiet & COMMAND_INTX_DISABLE == 0 || bases[..6].iter().all(|base| base & !0xf == 0) {
-            return Err("nothing would show that it was reset");
+            return Err(Step::NoTrace);
         }
         reset_link(port)?;
     }
@@ -3577,20 +3716,49 @@ fn reset_function(config: u64, reset: Reset) -> Result<(), &'static str> {
     let mut waited = 0;
     while matches!(read(0), u32::MAX | RETRY) {
         if waited == 5_000 {
-            return Err("it did not come back");
+            return Err(Step::Gone);
         }
         crate::sched::sleep_ms(50);
         waited += 50;
     }
-    if transactions_pending(read(control)) != Ok(false) || read(4) as u16 & COMMAND_MASTER != 0 {
-        return Err("it did not take effect");
-    }
+    // The RTL8168H of an Asus GL753VD keeps every register, even when its link goes down (DOS-296). The bit was set above.
+    #[cfg(target_arch = "x86_64")]
+    let by_itself = match reset.chip {
+        Some(registers) if read(4) as u16 & COMMAND_INTX_DISABLE != 0 => {
+            restart_chip(config, registers)?;
+            crate::hwlog!("PCI card {:08x}: the reset through its port did not reach it, stopped by its own command", read(0));
+            true
+        }
+        _ => false,
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let by_itself = false;
+    let cleared = reset.port.is_some() && !by_itself;
     // Command and the addresses are 0 after a reset, apart from the bits that say what kind they are.
-    if reset.port.is_some() && (read(4) as u16 != 0 || BASES[..6].iter().any(|&at| read(at) & !0xf != 0)) {
-        return Err("the reset did not reach it");
+    let unclean = || {
+        if transactions_pending(read(control)) != Ok(false) {
+            Some(Step::StillAsking)
+        } else if read(4) as u16 & COMMAND_MASTER != 0 {
+            Some(Step::StillMaster)
+        } else if cleared && read(4) as u16 != 0 {
+            Some(Step::CommandKept)
+        } else if cleared && BASES[..6].iter().any(|&at| read(at) & !0xf != 0) {
+            Some(Step::AddressesKept)
+        } else {
+            None
+        }
+    };
+    // A card can answer before it has set itself up.
+    let mut waited = 0;
+    while let Some(step) = unclean() {
+        if waited == 1_000 {
+            return Err(step);
+        }
+        crate::sched::sleep_ms(50);
+        waited += 50;
     }
-    let msix = conventional_capability(&mut |at| read(at), (read(0x0c) >> 16) as u8, 0x11).map_err(|()| "it came back damaged")?;
-    let same = with_pci_alias(config, access, || {
+    let msix = conventional_capability(&mut |at| read(at), (read(0x0c) >> 16) as u8, 0x11).map_err(|()| Step::Damaged)?;
+    let restore = || with_pci_alias(config, access, || {
         for (at, value) in kept.into_iter().flatten().chain(link) {
             probe_config_halfword(at, Some(value));
         }
@@ -3598,9 +3766,22 @@ fn reset_function(config: u64, reset: Reset) -> Result<(), &'static str> {
             probe_config_dword(at, value);
         }
         probe_command(Some(command & !COMMAND_MASTER | COMMAND_INTX_DISABLE));
-        BASES.map(read) == bases && msix.is_none_or(|at| msix_off(at + 2))
+        if BASES.map(read) != bases {
+            Err(Step::AddressesLost)
+        } else if msix.is_none_or(|at| msix_off(at + 2)) {
+            Ok(())
+        } else {
+            Err(Step::MessagesOn)
+        }
     });
-    if matches!(same, Ok(true)) { Ok(()) } else { Err("it did not take its addresses back") }
+    // Linux writes the addresses again too when they do not stay.
+    for _ in 0..9 {
+        if let Ok(Ok(())) = restore() {
+            return Ok(());
+        }
+        crate::sched::sleep_ms(10);
+    }
+    restore().unwrap_or(Err(Step::Unwritable))
 }
 
 fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
@@ -3699,7 +3880,7 @@ fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
                             let done = if reset.is_ok() { "ok" } else { "failed, its DMA memory is kept" };
                             hardware_step(function.address(), format_args!("reset {done}"));
                             match reset {
-                                Ok(reset) if super::dma_detach(function.address()) != Detach::Failed => {
+                                Ok(reset) if detached(&function) => {
                                     super::pci_dma::reclaim(reset);
                                     None
                                 }
@@ -3731,6 +3912,16 @@ fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
     true
 }
 
+/// Is the memory of a device that has been reset free? A lent card may only have been stopped ([`restart_chip`]), so
+/// for its memory the IOMMU has to say so too.
+fn detached(function: &Function) -> bool {
+    match super::dma_detach(function.address()) {
+        Detach::Confirmed => true,
+        Detach::Unprotected => !super::pci_dma::lent(function.address()),
+        Detach::Failed => false,
+    }
+}
+
 /// The last way to stop a device: a reset of the whole function, after which its buffers are free and
 /// it can have a driver again.
 #[inline(never)]
@@ -3739,9 +3930,9 @@ fn reset_stuck(function: &Function, reset: Reset) -> Result<(), ()> {
     let result = reset_function(function.config, reset);
     match result {
         Ok(()) => crate::println!("PCI: {segment:04x}:{bus:02x}:{device:02x}.{number} was reset and can be used again"),
-        Err(why) => crate::println!("PCI: {segment:04x}:{bus:02x}:{device:02x}.{number} quarantined: reset, but {why}"),
+        Err(why) => crate::println!("PCI: {segment:04x}:{bus:02x}:{device:02x}.{number} quarantined: {}", why.text()),
     }
-    if result.is_err() || super::dma_detach(function.address()) == Detach::Failed {
+    if result.is_err() || !detached(function) {
         return Err(());
     }
     super::pci_dma::reclaim(VerifiedDirectDmaReset(function.address()));
@@ -4416,9 +4607,9 @@ pub fn snapshot(visit: &mut dyn FnMut(&FunctionInfo)) -> (usize, bool) {
             }
             (None, Some(DriverNote::BadReturn)) => s::DRIVER_BAD_RETURN,
             #[cfg(target_arch = "x86_64")]
-            (None, Some(DriverNote::NotLent(why, other))) => {
+            (None, Some(DriverNote::NotLent(why, other, step))) => {
                 let (segment, bus, device, function) = other.unwrap_or_default();
-                detail = why as u64 | u64::from(segment) << 48 | u64::from(bus) << 40 | u64::from(device) << 35 | u64::from(function) << 32;
+                detail = why as u64 | step.map_or(0, |step| step as u64) << 32 | u64::from(segment) << 48 | u64::from(bus) << 40 | u64::from(device) << 35 | u64::from(function) << 32;
                 s::DRIVER_NOT_LENT
             }
             (None, Some(DriverNote::Started | DriverNote::Serving)) => s::DRIVER_ENDED,

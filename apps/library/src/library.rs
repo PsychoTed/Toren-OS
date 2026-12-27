@@ -23,6 +23,8 @@ const POLL: Duration = Duration::from_millis(500);
 const LISTS: [&str; 2] = ["list", "other-list"];
 /// The name of the list with what is said about one app.
 const PAGE: &str = "page";
+/// Flathub's terms, for the user to read. The site chooses the language.
+const TERMS: &str = "flathub.org/terms-and-conditions";
 /// More than any name has.
 const TYPED_LETTERS: usize = 40;
 const ROW_HEIGHT: u32 = 46;
@@ -528,6 +530,10 @@ impl<S: System> Library<S> {
             .spacing(12)
             .fill(),
             self.status(),
+            hint(
+                Text::id(ids::SOURCE).with("address", String::from(TERMS)),
+                Role::TextDim,
+            ),
             hint(Text::id(ids::PRIVACY), Role::TextDim),
         ])
     }

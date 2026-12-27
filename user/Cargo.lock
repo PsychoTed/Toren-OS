@@ -1468,7 +1468,9 @@ dependencies = [
  "toren-bus",
  "toren-gui-proto",
  "toren-linux",
+ "toren-settings",
  "toren-wayland",
+ "wine-look",
 ]
 
 [[package]]
@@ -2969,6 +2971,14 @@ name = "windows_x86_64_msvc"
 version = "0.52.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
+
+[[package]]
+name = "wine-look"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "toren-settings",
+]
 
 [[package]]
 name = "wnaf"
