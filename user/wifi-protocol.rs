@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The Wi-Fi protocol (protocol 11, version 1): the shell names a network, and `vm-host` hands name and password to
+//! The Wi-Fi protocol (protocol 11, version 1): the shell or the desktop's panel names a network, and `vm-host` hands name and password to
 //! Linux in the driver VM, which logs in (docs/DRIVER_VM.md, "Wi-Fi"). They go straight to `vm-host`: `net-service`
 //! never sees them. Neither side prints a password. `vm-host` keeps one on an encrypted disk if the user wants that
 //! (ADR-0048), and no operation gives one back.
@@ -26,6 +26,10 @@ pub const LOOK: u32 = 7;
 /// name, the kind of login below (a byte) and the strength, 0 to 100 (a byte). The strongest is first. Whoever has an access
 /// point nearby chose the names, and the list comes through Linux: nothing in it is certain.
 pub const NEARBY: u32 = 8;
+
+/// Empty. Reply: a status as for [`STATUS`], then the name of the network that it is about: the one that was asked for
+/// last, unless it was left or its password was wrong.
+pub const STATE: u32 = 9;
 
 pub const NO_LOGIN: u8 = 0;
 pub const PASSWORD_LOGIN: u8 = 1;

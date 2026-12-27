@@ -86,3 +86,36 @@ linux-app-failed = { $app } gick inte att starta
 
 # Användarens egna systemfiler används inte: skrivbordet varade två gånger inte en minut med dem (ADR-0064).
 system-files-skipped = Dina egna systemfiler används inte: skrivbordet stannade två gånger. Se System i Filer.
+
+# The Wi-Fi panel under the tray's network icon. The name of the network comes after wifi-joined and wifi-joining, and under wifi-password and wifi-remember-ask.
+wifi-no-service = Wi-Fi finns inte på den här datorn
+wifi-broken = Wi-Fi-tjänsten svarar inte
+wifi-joined = Ansluten till
+wifi-joining = Ansluter till
+wifi-starting = Startar Wi-Fi...
+wifi-no-card = Inget Wi-Fi-kort som Toren kan använda
+wifi-lost = Anslutningen bröts
+wifi-idle = Inte ansluten
+wifi-searching = Söker efter nätverk...
+wifi-none = Inga nätverk hittas här
+wifi-search = Sök igen
+wifi-leave = Koppla från
+wifi-connect = Anslut (Enter)
+wifi-back = Tillbaka (Esc)
+wifi-password = Lösenord för
+wifi-short = 8 till 63 tecken, utan å, ä och ö
+wifi-wrong = Fel lösenord
+wifi-not-found = Nätverket är utom räckhåll
+wifi-slow = Inget svar än. Försök igen, eller vänta.
+wifi-other = Toren kan inte logga in på den sortens nätverk
+wifi-remember-ask = Ansluten. Ska Toren minnas nätverket?
+wifi-remember = Kom ihåg (Enter)
+wifi-forgo = Inte nu (Esc)
+wifi-remembered = Toren ansluter själv efter en start
+wifi-not-encrypted = Inte sparat: det kräver en krypterad disk
+wifi-full = Inte sparat: Toren minns redan 16
+wifi-not-saved = Inte sparat: disken svarar inte
+wifi-row-joined = Ansluten
+wifi-row-known = Sparat
+wifi-row-open = Öppet
+wifi-row-other = Stöds inte

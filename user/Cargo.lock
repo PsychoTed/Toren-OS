@@ -1025,6 +1025,7 @@ dependencies = [
  "toren-gui-proto",
  "toren-i18n",
  "toren-keymap",
+ "toren-net",
  "toren-settings",
 ]
 
