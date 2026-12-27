@@ -106,7 +106,7 @@ For a device on PCI the kernel does the controller's part before the driver gets
 | I2C (Intel LPSS) | Through its reset, then disabled | Touchpad: a second try if it sleeps, power on, `RESET` |
 | Network port of the Raspberry Pi 5 | It has no reset: stopped, then its settings are written | The chip on the cable: its reset pin, then its own reset |
 | Network card lent to the driver VM | Reset as a whole, or not lent ([ADR-0067](adr/0067-lending-a-network-card-to-the-driver-vm.md)) | The Linux driver |
-| PS/2 | **Not yet:** the controller's settings and the keyboard are used as the firmware left them ([DOS-301](https://github.com/PsychoTed/Toren-OS/issues/1061)) | |
+| PS/2 | Both ports quiet, then every setting Toren depends on is written | Keyboard: its defaults and "on" (`0xF6`, `0xF4`), not the full reset, which some laptops take badly. Mouse or touchpad: full reset, and an ELAN touchpad is told to act as a mouse |
 
 ## 1–3. Memory and NUMA
 
