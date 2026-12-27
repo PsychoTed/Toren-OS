@@ -65,7 +65,7 @@ pub fn run<A: App + 'static>(
         return fail(program, "missing capabilities");
     };
     let recovery = start.capability("gui-reconnect").map(Endpoint);
-    serve(start, program, translations, move |host| {
+    on_ui_thread(start, program, translations, move |host| {
         match host.window(OwnedHandle::from_received(gui), recovery, app) {
             Ok(_) => 0,
             Err(why) => fail(program, why),
@@ -92,10 +92,20 @@ pub fn serve(
     translations: &'static [(&'static str, &'static str)],
     main: impl FnOnce(Host) -> u32 + 'static,
 ) -> u32 {
+    crate::settings::system_colours();
+    on_ui_thread(start, program, translations, main)
+}
+
+/// What [`run`] and [`serve`] have in common.
+fn on_ui_thread(
+    start: Startup<'_>,
+    program: &'static str,
+    translations: &'static [(&'static str, &'static str)],
+    main: impl FnOnce(Host) -> u32 + 'static,
+) -> u32 {
     if crate::heap::init().is_err() {
         return fail(program, "no memory for the heap");
     }
-    crate::settings::system_colours();
     let settings = start.capability("settings-read");
     // The kernel passes its keyboard layout as the argument, as to the
     // terminal.

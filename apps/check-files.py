@@ -207,6 +207,9 @@ def share(toren, colour):
 
 RED = b"\xff\0\0"
 BLUE = b"\0\0\xff"
+# Toren Night's accent, and the gold that only system dialogs have (ADR-0070).
+ACCENT = b"\x56\xc8\xe8"
+GOLD = b"\xd9\x9a\x45"
 
 
 def desktop(toren):
@@ -341,6 +344,12 @@ def main():
         toren.launch("files", timeout=120)
         wait_rows(toren, "Documents", "notes.txt")
         print("Files: the home shows the user's files, and no settings or app data")
+        width, pixels = toren.picture()
+        rows = range(240, 620)
+        window = b"".join(pixels[(row * width + 40) * 3:(row * width + 220) * 3] for row in rows)
+        sidebar = {window[i:i + 3] for i in range(0, len(window), 3)}
+        assert ACCENT in sidebar and GOLD not in sidebar, "Files has the system's colours"
+        print("Files: the icons have the theme's accent, not the system's gold")
 
         toren.home()
         toren.click(row(toren, "Documents"))
