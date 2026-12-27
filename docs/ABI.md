@@ -613,7 +613,12 @@ code), 11 faulted (detail: vector), 12 bad return address, 13 listed its disks a
 hardware test), 14 (ABI `vm-lend`) a network card that the driver VM cannot have (detail, bits 0–31: 1 no
 IOMMU is on, 2 the card goes past it, 3 it does not check interrupts, 4 the card can reach a device that
 is in use, 5 it has no MSI, 6 it cannot be reset, 7 something failed that the log names; for 4, bits 32–63 are that
-device: function in the lowest 3 bits, then device 5, bus 8, segment 16). Event ids, severities and field
+device: function in the lowest 3 bits, then device 5, bus 8, segment 16; for 7 (ABI `vm-lend-steps`) they are what
+failed: 1 stopping the card, 2 it waits for answers before the reset, 3 it does not answer, 4 its registers cannot be
+written, 5 nothing would show the reset, 6 the port is damaged, 7 the port's registers cannot be written, and after the
+reset: 8 no link, 9 no answer, 10 it waits for answers, 11 it may reach memory, 12 its command register or 13 its
+addresses were not cleared, 14 it is damaged, 15 it does not take its addresses back, 16 MSI-X stays on, 17 No Snoop
+stays on, 18 its registers do not turn on, 19 a Realtek card obeys neither its port nor its own command). Event ids, severities and field
 keys are those of "Structured events from the kernel".
 
 ### Launcher (ABI 0.29; op 8 since 0.30, its console since 0.31, its language since 0.32; op 9 since 0.35; op 10 since 0.59)

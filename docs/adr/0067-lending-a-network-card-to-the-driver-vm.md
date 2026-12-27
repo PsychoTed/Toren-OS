@@ -86,7 +86,12 @@ stopped by itself: an ordinary driver of ours is trusted to have set it up sensi
 - **Function Level Reset** where the card has it. The kernel has the code.
 - **Otherwise a reset of the link** from the port above (Secondary Bus Reset), if everything behind that port goes with the loan. This is new, and
   the Realtek cards need it.
-- **Neither:** the card is not lent. A card whose reset fails after a loan stays out of use until Toren restarts.
+- **A Realtek card that ignores that** (10ec:8168) is stopped by its own command, which turns off sending and receiving. The RTL8168H of an Asus
+  GL753VD kept every register with its link down for 100 ms, whether by a reset or by turning off the link (DOS-296). **Decided** (John, 2026-12-27):
+  such a card may be lent all the same. What it means: a guest that has been taken over can leave traces in the chip, for example code that Linux loads into
+  it, and the next guest gets the card with them, until the computer is restarted. The card never reaches Toren's memory: the guest's memory is
+  free only when the IOMMU has confirmed that the card is detached, and bus mastering is off until the next guest has its memory.
+- **None of these:** the card is not lent. A card whose reset fails after a loan stays out of use until Toren restarts.
 
 A reset does not undo everything. Many network cards have a flash memory with an address and settings, some with firmware, and a hostile guest
 may be able to write there. It would last over a restart and reach whatever system uses the card next. The IOMMU still confines the card in Toren.
@@ -143,7 +148,7 @@ Each is a PR of its own.
 3. **`vm-host` and the guest:** the imitated bus, PCI in the guest's kernel, and a case where Toren gets online in QEMU through a lent card. Built together with
    step 2, because only the two together can be tested. Wi-Fi cards are left out until step 5, when the guest has firmware for one.
 4. **Reset of the link,** for Realtek. A reset clears the card's command register and addresses. If they are not clear afterwards, it did not
-   reach the card, and the card is not lent.
+   reach the card, and the card is not lent, unless its own command stops it (section 4).
 5. **A real machine,** the GL753VD's Wi-Fi first, with firmware for it in the guest (1.0 MB, `iwlwifi-7265D-29.ucode`, if the card is the later of the two
    variants that share the number). Then more cards.
 
