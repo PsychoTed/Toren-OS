@@ -28,6 +28,13 @@ keep-file = { $app } diese Datei später wieder öffnen lassen
 keep-folder = { $app } in { $folder } immer erlauben
 read-only = Schreibgeschützt: Die App kann sie nicht ändern
 
+start-title = Unbekanntes Programm starten?
+start-question = „{ $name }“ starten?
+start-from = Es kommt nicht aus der App-Bibliothek.
+start-locked = Es läuft eingesperrt: ohne Netz und ohne Ihre Dateien.
+start-folder = Was es speichert, wird vor dem nächsten Start gelöscht.
+start = Starten
+
 page-title = Berechtigungen: { $app }
 page-intro = Was { $app } darf. Änderungen gelten sofort.
 page-files = Darf das Öffnen und Speichern von Dateien anfragen

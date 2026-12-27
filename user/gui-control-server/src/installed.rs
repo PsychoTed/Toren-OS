@@ -184,6 +184,14 @@ impl Started {
         windows: [0; 8],
     };
 
+    /// Set in the ticket of a program that is not installed, so that each of its windows says so.
+    pub const LOOSE: u64 = 1 << 63;
+
+    /// The window is of a program that is not installed.
+    pub fn is_loose(&self, window: usize) -> bool {
+        self.windows[window] & Self::LOOSE != 0
+    }
+
     pub fn start(&mut self, ticket: u64, id: &str) {
         // Never the place of an app that has a window.
         let places = (0..self.apps.len()).map(|i| (self.next + i) % self.apps.len());
@@ -280,6 +288,10 @@ mod tests {
     #[test]
     fn a_window_is_of_the_app_that_was_started() {
         let mut started = Started::EMPTY;
+        started.opened(Started::LOOSE | 9, 7);
+        assert!(started.is_loose(7) && started.app(7).is_none());
+        started.closed(7);
+        assert!(!started.is_loose(7));
         assert_eq!((started.app(3), started.windows("")), (None, 0));
         started.start(1, "org.kde.kmines");
         // One from a command in a terminal.

@@ -10,6 +10,7 @@
 //! never waits behind an open dialog or page.
 
 use crate::appdata::{APP_DATA, HOME, app_data_path, never_granted, opened_file};
+use crate::ask::Ask;
 use crate::dialog::{self, Dialog, Entry, Folders, Offer, Outcome};
 use crate::page::{self, GRANT_FILES_RW, GRANT_HOME, Grants, Page};
 use crate::state::{Session, Shared};
@@ -76,6 +77,8 @@ impl Folders for Volume<'_> {
 struct Ctx<'a> {
     files: &'a Grantor,
     store: Store,
+    /// The grant on the last program from a file ([`start_file`]).
+    program: Option<u64>,
 }
 
 impl Ctx<'_> {
@@ -199,6 +202,7 @@ pub fn run(host: &Host, link: Endpoint, files: Grantor) -> u32 {
     let mut ctx = Ctx {
         files: &files,
         store: Ctx::load(&files),
+        program: None,
     };
     if start_exit_thread(link, &files).is_err() {
         let _ = libtoren::debug_write("powerbox: FAIL no exit thread\n");
@@ -263,6 +267,7 @@ pub fn run(host: &Host, link: Endpoint, files: Grantor) -> u32 {
             Event::AppGone(_) => {}
         }
     };
+    ctx.revoke(ctx.program.into_iter().collect());
     for instance in SESSIONS.instances() {
         let _ = files.revoke_app(instance);
     }
@@ -318,6 +323,9 @@ fn pick(
     let Some(window) = window else {
         return PickEnd::Unavailable;
     };
+    if request.kind == PickKind::StartFile {
+        return start_file(host, link, ctx, job, window, pause);
+    }
     let dialog = Dialog::new(
         Volume(ctx.files),
         request,
@@ -394,6 +402,16 @@ fn app_data(link: &Endpoint, ctx: &mut Ctx<'_>, job: &Job<'_>, pause: Notificati
     }
 }
 
+/// The file at `path`, read only. Nothing else than a file.
+fn grant_file(files: &Grantor, path: &[u8], app: u64) -> Result<Granted, FileError> {
+    let granted = files.grant(path, Access::Read, app)?;
+    if granted.kind != Kind::File {
+        let _ = files.revoke(granted.id);
+        return Err(FileError::Denied);
+    }
+    Ok(granted)
+}
+
 /// A file that the user opened in Files (ADR-0045 section 7): the app for its
 /// type gets that one file, read only. The path came from Files, which may do
 /// no more this way than it can with its own grants (`Home`, `System`).
@@ -410,14 +428,7 @@ fn open_in_app(link: &Endpoint, ctx: &mut Ctx<'_>, job: &Job<'_>, pause: Notific
         ObjectKind::File,
         None,
         pause,
-        || {
-            let granted = files.grant(&path, Access::Read, job.app)?;
-            if granted.kind != Kind::File {
-                let _ = files.revoke(granted.id);
-                return Err(FileError::Denied);
-            }
-            Ok(granted)
-        },
+        || grant_file(files, &path, job.app),
     );
     match offered {
         Ok(given) => {
@@ -426,6 +437,46 @@ fn open_in_app(link: &Endpoint, ctx: &mut Ctx<'_>, job: &Job<'_>, pause: Notific
         }
         Err(why) => {
             let _ = libtoren::debug_write("powerbox: open from Files failed: ");
+            let _ = libtoren::debug_write(why.map_or("compositor", FileError::text));
+            let _ = libtoren::debug_write("\n");
+            PickEnd::Unavailable
+        }
+    }
+}
+
+/// A program that the user wants to start from Files (ADR-0045 section 8):
+/// after a yes the desktop's worker gets that one file, read only, to make a
+/// copy of. It has done so when the next one starts, which takes the grant back.
+fn start_file(
+    host: &Host,
+    link: &Endpoint,
+    ctx: &mut Ctx<'_>,
+    job: &Job<'_>,
+    window: OwnedHandle,
+    pause: Notification,
+) -> PickEnd {
+    let Some(path) = opened_file(job.texts.name) else {
+        return PickEnd::NotAllowed;
+    };
+    let name = path.rsplit(|&b| b == b'/').next().unwrap_or_default();
+    match host.window(window, None, Ask::new(dialog::display(name))) {
+        Ok(ask) if ask.yes() => {}
+        _ => return PickEnd::Cancelled,
+    }
+    let last = ctx.program.take();
+    ctx.revoke(last.into_iter().collect());
+    let files = ctx.files;
+    let kind = ObjectKind::File;
+    let offered = offer(link, files, job.serial, kind, None, pause, || {
+        grant_file(files, &path, SELF)
+    });
+    match offered {
+        Ok(given) => {
+            ctx.program = Some(given.id);
+            PickEnd::Done
+        }
+        Err(why) => {
+            let _ = libtoren::debug_write("powerbox: start from Files failed: ");
             let _ = libtoren::debug_write(why.map_or("compositor", FileError::text));
             let _ = libtoren::debug_write("\n");
             PickEnd::Unavailable

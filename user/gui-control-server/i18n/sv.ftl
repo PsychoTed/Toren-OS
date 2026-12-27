@@ -83,6 +83,7 @@ linux-app-running = { $app } är redan igång
 linux-app-full = { $app } kan inte starta: fyra Linux-appar är redan igång
 linux-app-gone = { $app } är inte installerad längre
 linux-app-failed = { $app } gick inte att starta
+linux-file-title = Okänt Linux-program
 linux-file-no-program = { $app } är inget Linux-program för den här sortens dator
 linux-file-no-libraries = { $app } behöver bibliotek som inte finns här. De följer med en app från appbiblioteket
 

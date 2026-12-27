@@ -832,3 +832,50 @@ fn a_file_from_files_is_never_app_data_or_trash() {
         assert!(opened_file(path).is_none(), "{path}");
     }
 }
+
+#[test]
+fn a_program_starts_only_from_its_button() {
+    let ask = |language| {
+        let environment = Environment {
+            language,
+            translations: &crate::TRANSLATIONS,
+            keyboard: Layout::Us,
+            palette: Palette::NIGHT,
+            fonts: Vec::new(),
+        };
+        let name = String::from("tool\u{202e}gnp.exe");
+        Ui::new(crate::ask::Ask::new(name), environment, ASK).unwrap()
+    };
+    const ASK: Size = Size {
+        width: 520,
+        height: 184,
+    };
+    for (key, closes) in [(ENTER, false), (ESC, true)] {
+        let mut ui = ask("en");
+        ui.key(key, true);
+        ui.key(key, false);
+        assert_eq!((ui.closed(), ui.app().yes()), (closes, false));
+    }
+    for (language, _) in crate::TRANSLATIONS {
+        let mut ui = ask(language);
+        let nodes = ui.semantics();
+        // The name cannot pass for another one, and everything fits.
+        assert!(nodes.iter().any(|n| n.name.contains("tool[U+202E]gnp.exe")));
+        // As wide as the window at most, at 7.3 pixels for a character.
+        assert!(
+            nodes.iter().all(|n| n.name.chars().count() < 64),
+            "{language}"
+        );
+        let bottom = |n: &toren_gui::app::SemanticNode| n.bounds.y + n.bounds.height;
+        assert!(
+            nodes.iter().all(|n| bottom(n) as usize <= ASK.height),
+            "{language}"
+        );
+        let start = nodes.iter().rfind(|n| n.role == SemanticRole::Button);
+        let b = start.unwrap().bounds;
+        let (x, y) = ((b.x + b.width / 2) as i32, (b.y + b.height / 2) as i32);
+        ui.pointer(x, y, Pointer::Press(Button::Primary));
+        ui.pointer(x, y, Pointer::Release(Button::Primary));
+        assert!(ui.closed() && ui.app().yes());
+    }
+}

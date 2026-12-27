@@ -12,6 +12,7 @@ use toren_gui_proto::{
     Page, PickEnd, PickKind, PickRequest, PointerEvent, Rejection, SizeSpec, Title, WindowAction,
     WindowState,
     control::{Request, Session},
+    installed::Name,
     pick::MAX_PICK_NAME_BYTES,
     powerbox::Failure,
 };
@@ -463,7 +464,12 @@ pub struct Compositor<T> {
     /// The capability of the `FileChosen` just delivered: it moved with
     /// the reply ([`Self::take_delivered_handle`]).
     delivered_handle: Option<T>,
+    program: Option<Program<T>>,
 }
+
+/// What came of a `StartFile`: the program's name, and the file if it is to
+/// start. The app that asked does not get to know.
+pub type Program<T> = (Name, Option<T>);
 
 impl<T> Compositor<T> {
     pub const fn new(damage: Damage) -> Self {
@@ -476,6 +482,7 @@ impl<T> Compositor<T> {
             result_seq: [0; RESULTS],
             next_seq: 1,
             delivered_handle: None,
+            program: None,
         }
     }
 
@@ -571,6 +578,15 @@ impl<T> Compositor<T> {
         if !self.picker.mark_chosen(serial) {
             return Err(Failure::Busy);
         }
+        if job.request.kind == PickKind::StartFile {
+            if kind != ObjectKind::File {
+                return Err(Failure::Malformed);
+            }
+            self.picker.set_can_start(false);
+            let name = Name::clean(name).unwrap_or(Name::EMPTY);
+            self.program = Some((name, Some(handle)));
+            return Ok(());
+        }
         let mut stored = [0; MAX_PICK_NAME_BYTES];
         stored[..name.len()].copy_from_slice(name.as_bytes());
         self.queue(PickResult {
@@ -586,7 +602,15 @@ impl<T> Compositor<T> {
 
     /// A pick is over: queue its `PickEnded`.
     pub fn pick_ended(&mut self, serial: u64, reason: PickEnd) -> Result<(), Failure> {
+        let name = self.picker.texts(serial).unwrap_or_default().name;
+        let name = Name::clean(name.rsplit('/').next().unwrap_or(name));
         let job = self.picker.end(serial).ok_or(Failure::Unknown)?;
+        if job.request.kind == PickKind::StartFile {
+            if matches!(reason, PickEnd::NotAllowed | PickEnd::Unavailable) {
+                self.program = Some((name.unwrap_or(Name::EMPTY), None));
+            }
+            return Ok(());
+        }
         self.queue(PickResult {
             client: job.client,
             serial,
@@ -598,13 +622,20 @@ impl<T> Compositor<T> {
         })
     }
 
+    /// A program from a file to start, or to say that it cannot.
+    pub fn take_program(&mut self) -> Option<Program<T>> {
+        self.program.take()
+    }
+
     /// The powerbox connected (its first call) or went away; going away
     /// ends every open pick with `Unavailable`.
     pub fn set_powerbox(&mut self, connected: bool) {
         let mut ended = [None; 8];
         let mut count = 0;
         self.picker.set_powerbox(connected, |job| {
-            if let Some(slot) = ended.get_mut(count) {
+            if job.request.kind != PickKind::StartFile
+                && let Some(slot) = ended.get_mut(count)
+            {
                 let given = job.request.kind == PickKind::OpenInApp;
                 *slot = Some((job.client, job.serial, given));
                 count += 1;
@@ -827,7 +858,7 @@ impl<T> Compositor<T> {
                 let event = match admitted {
                     Ok(serial) => {
                         reply.pick = Some(request);
-                        if request.kind == PickKind::OpenInApp {
+                        if matches!(request.kind, PickKind::OpenInApp | PickKind::StartFile) {
                             CompositorEvent::StateRequested
                         } else {
                             CompositorEvent::PickStarted { serial }
@@ -2305,6 +2336,74 @@ mod tests {
         client.request_close(2, 2);
         host.compositor.confirm_close(&mut client);
         assert!(host.compositor.picker.active(3).is_none());
+    }
+
+    #[test]
+    fn a_program_from_a_file_goes_to_the_desktop_and_not_to_the_app_that_asked() {
+        use crate::picker::GRANT_HOME;
+        let mut host = Harness::new();
+        let mut client = ready(&mut host, 3);
+        client.set_app(AppIdentity {
+            instance: 1,
+            grants: GRANT_HOME,
+            id: "files",
+            label: "menu-app-files",
+            place: "",
+        });
+        host.compositor.set_powerbox(true);
+        let path = toren_gui_proto::PickTexts {
+            name: "Downloads/tool",
+            ..Default::default()
+        };
+        let start = PickRequest::start_file();
+        let ask = |host: &mut Harness, client: &mut Client| {
+            host.compositor.picker.stage_texts(&path);
+            host.call(client, ClientEvent::ReadKey, None);
+            client.key(0x1c, true);
+            host.call(client, ClientEvent::ReadKey, None);
+            host.call(client, ClientEvent::Pick(start), None)
+        };
+        let no = CompositorEvent::Rejected(Rejection::Unavailable);
+        assert_eq!(ask(&mut host, &mut client), no);
+        host.compositor.picker.set_can_start(true);
+        let asked = CompositorEvent::StateRequested;
+        for (serial, folder, reason) in [
+            (1, false, PickEnd::Done),
+            (2, false, PickEnd::Cancelled),
+            (3, false, PickEnd::Unavailable),
+            (4, true, PickEnd::Unavailable),
+        ] {
+            assert_eq!(ask(&mut host, &mut client), asked);
+            // One question at a time.
+            let busy = CompositorEvent::Rejected(Rejection::PickerBusy);
+            assert_eq!(ask(&mut host, &mut client), busy);
+            assert!(host.compositor.picker.next_undispatched(false).is_none());
+            host.compositor.picker.next_undispatched(true).unwrap();
+            let kind = match folder {
+                true => ObjectKind::Folder,
+                false => ObjectKind::File,
+            };
+            if reason == PickEnd::Done || folder {
+                let chosen = host
+                    .compositor
+                    .pick_chosen(serial, kind, "tool", Buffer::Valid(7));
+                assert_eq!(chosen.is_ok(), !folder);
+            }
+            assert_eq!(host.compositor.pick_ended(serial, reason), Ok(()));
+            let program = host.compositor.take_program();
+            assert_eq!(program.is_some(), reason != PickEnd::Cancelled);
+            if let Some((name, file)) = program {
+                assert_eq!(name.as_str(), "tool");
+                assert_eq!(file.is_some(), reason == PickEnd::Done);
+            }
+            // The app hears nothing of it.
+            assert!(!host.compositor.has_pick_result(3));
+            if reason == PickEnd::Done {
+                // Not while the last one is being read.
+                assert_eq!(ask(&mut host, &mut client), no);
+                host.compositor.picker.set_can_start(true);
+            }
+        }
     }
 
     #[test]
