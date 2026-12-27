@@ -28,8 +28,9 @@
 //! **The user's selectors are the ones of Linux** (0x23, 0x2b and 0x33 with
 //! RPL 3): programs can see and store them, and programs that have both 32-bit
 //! and 64-bit code jump between the two by number. The slot for 32-bit user
-//! code (0x20) is reserved but empty (ADR-0017 requirement 6): a selector
-//! there raises #GP, so no 32-bit code can run. Slot 0x18 is not used.
+//! code (0x20) and the one for its data segment (0x60) are empty, so that a
+//! selector there raises #GP, except while a thread that has asked for 32-bit
+//! code runs on the CPU (`compat`). Slots 0x18 and 0x48-0x58 are not used.
 
 use core::arch::asm;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -53,13 +54,16 @@ static mut TSS: Tss = TSS_EMPTY;
 
 pub const KERNEL_CS: u16 = 0x08;
 pub const KERNEL_DS: u16 = 0x10;
-/// Reserved for 32-bit user code (ADR-0017 requirement 6). Empty in 0.4.
+/// 32-bit user code (`compat`). Empty for every thread that has not asked for it.
 pub const USER_CS32: u16 = 0x20 | 3;
 /// Användarlägets data/stack (RPL 3).
 pub const USER_DS: u16 = 0x28 | 3;
 /// Användarlägets kod, 64-bitar (RPL 3).
 pub const USER_CS: u16 = 0x30 | 3;
 const TSS_SEL: u16 = 0x38;
+/// A 32-bit data segment with a base that the thread has chosen (`compat`), empty like `USER_CS32`.
+/// Entry 12 is the first of the three that Linux gives out for this.
+pub const USER_TLS32: u16 = 0x60 | 3;
 
 /// IST-platser (1-baserade, som i IDT:n).
 pub const IST_DOUBLE_FAULT: u8 = 1;
@@ -68,8 +72,11 @@ pub const IST_MACHINE_CHECK: u8 = 3;
 /// Antal IST-stackar varje kärna har.
 pub const IST_COUNT: usize = 3;
 
-const GDT_LEN: usize = 9;
-const _: () = assert!(TSS_SEL as usize / 8 + 2 == GDT_LEN);
+const GDT_LEN: usize = 13;
+const _: () = assert!(USER_TLS32 as usize / 8 + 1 == GDT_LEN);
+/// `USER_CS32` while it is there: 32-bit code, DPL 3.
+const CODE32: u64 = 0x00CF_FB00_0000_FFFF;
+const USER_DATA: u64 = 0x00CF_F300_0000_FFFF;
 /// The accessed bits are set already, so the CPU never writes to the table to
 /// set them.
 const GDT_TEMPLATE: [u64; GDT_LEN] = [
@@ -77,11 +84,15 @@ const GDT_TEMPLATE: [u64; GDT_LEN] = [
     0x00AF_9B00_0000_FFFF, // kärnkod, 64-bitar, DPL 0
     0x00CF_9300_0000_FFFF, // kärndata, DPL 0
     0,                     // not used
-    0,                     // 32-bit user code: reserved, empty (USER_CS32)
-    0x00CF_F300_0000_FFFF, // användardata, DPL 3
+    0,                     // 32-bit user code (USER_CS32), see `set_compat`
+    USER_DATA,             // användardata, DPL 3
     0x00AF_FB00_0000_FFFF, // användarkod, 64-bitar, DPL 3
     0,                     // TSS (låg del), fylls i av load
     0,                     // TSS (hög del)
+    0,                     // not used
+    0,                     // not used
+    0,                     // not used
+    0,                     // data for 32-bit code (USER_TLS32), see `set_compat`
 ];
 static mut GDT: [u64; GDT_LEN] = GDT_TEMPLATE;
 
@@ -145,6 +156,24 @@ pub fn set_kernel_stack(cpu: usize, top: u64) {
         // SAFETY: den här kärnans TSS, som bara den här kärnan skriver
         // (avbrott avstängda). Fältet är packat: skriv utan referens.
         unsafe { core::ptr::write_unaligned(core::ptr::addr_of_mut!((*tss).rsp[0]), top) };
+    }
+}
+
+/// The two descriptors for 32-bit code on this CPU: with a data segment that starts at `base` and wraps
+/// around at 4 GiB, or neither. Interrupts are off.
+pub fn set_compat(base: Option<u32>) {
+    // The table is at the start of the page that has the TSS (`EntryPage`), once `init_cpu` has run.
+    let tss = TSS_OF[super::cpu_index()].load(Ordering::Acquire);
+    let gdt = (tss & !(crate::mm::PAGE_SIZE - 1)) as *mut u64;
+    let (code, data) = base.map_or((0, 0), |base| {
+        let base = u64::from(base);
+        (CODE32, USER_DATA | (base & 0xFF_FFFF) << 16 | (base >> 24) << 56)
+    });
+    // SAFETY: this CPU's own table, which it reads only when it loads a selector: not here. Threads run
+    // only after `init_cpu`.
+    unsafe {
+        gdt.add(usize::from(USER_CS32 / 8)).write_volatile(code);
+        gdt.add(usize::from(USER_TLS32 / 8)).write_volatile(data);
     }
 }
 

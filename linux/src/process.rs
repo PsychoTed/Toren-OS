@@ -142,6 +142,8 @@ pub struct Registers {
     pub r15: u64,
     pub rip: u64,
     pub rflags: u64,
+    /// 0 in 64-bit code. In 32-bit code its segments: CS in bits 0 to 15, SS in bits 16 to 31.
+    pub segments: u64,
 }
 
 /// What the host does after a system call or an exception.

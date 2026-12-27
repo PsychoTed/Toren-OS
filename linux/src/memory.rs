@@ -5,6 +5,7 @@
 //! Every mapping is made here, so the map is what decides whether a pointer from the program is
 //! good (`EFAULT` if not) and where the next mapping fits.
 
+use crate::shared::is_in_memory;
 use crate::{Errno, Files, Host, HostError, Node, Protection};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
@@ -86,6 +87,9 @@ struct Area {
     file: Option<SharedFile>,
     /// The host has no pages here yet, and what they will hold.
     unloaded: Option<Contents>,
+    /// The pages are the file's, which other programs change in their memory, and the program sees that. It gets a page of
+    /// its own when it writes there.
+    follows: Option<Unloaded>,
 }
 
 /// What pages hold when the program first touches them.
@@ -129,12 +133,13 @@ impl Area {
             usage,
             file: None,
             unloaded: None,
+            follows: None,
         }
     }
 
     /// The file that this holds.
     fn node(&self) -> Option<Node> {
-        let later = self.unloaded.and_then(Contents::file);
+        let later = self.unloaded.and_then(Contents::file).or(self.follows);
         let shared = self.file.map(|file| file.node);
         shared.or(later.map(|file| file.node))
     }
@@ -179,6 +184,14 @@ impl Unloaded {
             Some(_) => buf.len(),
             None => done,
         })
+    }
+}
+
+/// What a call answers when it cannot write to the program's memory because of that.
+fn not_loaded(missing: Missing) -> Errno {
+    match missing {
+        Missing::Memory => Errno::ENOMEM,
+        _ => Errno::EFAULT,
     }
 }
 
@@ -409,16 +422,75 @@ impl AddressSpace {
         if !self.loads_later {
             return Ok(());
         }
+        self.load_missing(host, range)?;
+        let follows = |(_, area): (u64, Area)| area.follows.is_some();
+        if self.touching(range).any(follows) {
+            let pages = align_down(range.start)..align_up(range.end).ok_or(Errno::EFAULT)?;
+            self.make_own(host, &pages).map_err(not_loaded)?;
+        }
+        Ok(())
+    }
+
+    fn load_missing(&mut self, host: &mut impl Host, range: &Range) -> Result<(), Errno> {
         let missing = |space: &Self| {
             let mut areas = space.touching(range);
             areas.find(|(_, area)| area.unloaded.is_some())
         };
         while let Some((start, _)) = missing(self) {
             self.load_part(host, start.max(range.start))
-                .map_err(|missing| match missing {
-                    Missing::Memory => Errno::ENOMEM,
-                    _ => Errno::EFAULT,
-                })?;
+                .map_err(not_loaded)?;
+        }
+        Ok(())
+    }
+
+    /// The program writes to `at`: give it a page of its own if it had one there that follows the file. Returns whether it had.
+    pub fn write_to_own(&mut self, host: &mut impl Host, at: u64) -> Result<bool, Missing> {
+        let page = align_down(at)..align_down(at).saturating_add(PAGE);
+        let Some((start, area)) = self.touching(&page).next() else {
+            return Ok(false);
+        };
+        let writable = matches!(area.usage, Use::Program(access) if access.now.writable());
+        if area.follows.is_none() || !writable {
+            return Ok(false);
+        }
+        // The program gets more than the page if there would be too many mappings.
+        let may_cut = self.areas.len().saturating_add(2) <= MAX_AREAS;
+        let range = if may_cut { page } else { start..area.end };
+        self.make_own(host, &range).map(|()| true)
+    }
+
+    /// Copy those of the pages in `range` that follow a file, so that they are the program's.
+    fn make_own(&mut self, host: &mut impl Host, range: &Range) -> Result<(), Missing> {
+        self.stop_following(host, range)
+            .map_err(|_| Missing::Memory)?;
+        let mut at = range.start;
+        while at < range.end {
+            let area = self.touching(&(at..range.end)).next();
+            let Some((start, area)) = area else { break };
+            at = at.max(start);
+            if let Some(Contents::File(_)) = area.unloaded {
+                self.load_as(host, at, false)?;
+            }
+            // What was loaded can end before the area did.
+            let there = self.touching(&(at..at.saturating_add(1))).next();
+            at = there.map_or(area.end, |(_, area)| area.end);
+        }
+        self.join(range);
+        Ok(())
+    }
+
+    /// The pages in `range` that follow a file are gone, to be loaded again.
+    fn stop_following(&mut self, host: &mut impl Host, range: &Range) -> Result<(), HostError> {
+        for (start, area) in self.cut(range) {
+            if let Some(file) = area.follows {
+                host.unmap(start, area.end.saturating_sub(start))?;
+                let area = Area {
+                    unloaded: Some(Contents::File(file)),
+                    follows: None,
+                    ..area
+                };
+                self.areas.insert(start, area);
+            }
         }
         Ok(())
     }
@@ -438,6 +510,11 @@ impl AddressSpace {
 
     /// The program touched `at`: load the part around it, if that was all that was missing.
     pub fn load_part(&mut self, host: &mut impl Host, at: u64) -> Result<(), Missing> {
+        self.load_as(host, at, true)
+    }
+
+    /// As [`Self::load_part`]. `may_follow`: the pages can be the file's, if other programs change them there.
+    fn load_as(&mut self, host: &mut impl Host, at: u64, may_follow: bool) -> Result<(), Missing> {
         let area = self.touching(&(at..at.saturating_add(1))).next();
         let Some((start, area)) = area else {
             return Err(Missing::Nothing);
@@ -455,6 +532,23 @@ impl AddressSpace {
                 .fill_in(host, &range, access)
                 .map_err(|_| Missing::Memory);
         };
+        let may_follow = may_follow && access.now != Protection::ReadExecute && !access.both;
+        // A file in memory is there anyway, so all of it at once: the host can have only so many mappings of the same memory.
+        if may_follow && file.zeros_from.is_none() && is_in_memory(file.node) {
+            let size = host.files().metadata(file.node).map_or(0, |m| m.size);
+            let there = align_up(size.saturating_sub(file.offset)).unwrap_or(u64::MAX);
+            let range = start..start.saturating_add(there).min(area.end);
+            let len = range.end.saturating_sub(start);
+            if range.contains(&at)
+                && host
+                    .map_changing(start, len, file.node, file.offset)
+                    .is_ok()
+            {
+                self.is_there(&range);
+                self.follow(&range, file);
+                return Ok(());
+            }
+        }
         // The same parts of the file for every program, wherever they are mapped.
         let wanted = file.offset.saturating_add(at.saturating_sub(start));
         let first = wanted.saturating_sub(wanted % PART).max(file.offset);
@@ -470,9 +564,22 @@ impl AddressSpace {
         } else {
             Err(HostError::NotSupported)
         };
+        let follows = same.is_err()
+            && all_of_file
+            && may_follow
+            && host.map_changing(from, len, file.node, first).is_ok();
         let range = match same {
             Ok(there) => from..until(there),
             Err(HostError::NoMemory) => return Err(Missing::Memory),
+            Err(_) if follows => {
+                let size = host.files().metadata(file.node).map_or(0, |m| m.size);
+                let there = until(size.saturating_sub(first));
+                if there < from.saturating_add(len) {
+                    host.unmap(there, from.saturating_add(len).saturating_sub(there))
+                        .map_err(|_| Missing::Memory)?;
+                }
+                from..there
+            }
             Err(_) => {
                 let mut data = alloc::vec![0; len as usize];
                 let there = file
@@ -494,6 +601,9 @@ impl AddressSpace {
         if !range.is_empty() {
             self.is_there(&range);
         }
+        if follows {
+            self.follow(&range, file.skip(from.saturating_sub(start)));
+        }
         if !self.maps(file.node) {
             host.files().release(file.node);
         }
@@ -502,6 +612,15 @@ impl AddressSpace {
         } else {
             Err(Missing::Contents)
         }
+    }
+
+    /// The pages of `range`, which the host has now, are those of `file`.
+    fn follow(&mut self, range: &Range, file: Unloaded) {
+        for (start, area) in self.cut(range) {
+            let follows = Some(file.skip(start.saturating_sub(range.start)));
+            self.areas.insert(start, Area { follows, ..area });
+        }
+        self.join(range);
     }
 
     /// Make the pages of `range`, which are to be zeros.
@@ -667,6 +786,7 @@ impl AddressSpace {
             let by = at.saturating_sub(*start);
             tail.file = area.file.map(|file| file.skip(by));
             tail.unloaded = area.unloaded.map(|file| file.skip(by));
+            tail.follows = area.follows.map(|file| file.skip(by));
             area.end = at;
             self.areas.insert(at, tail);
         }
@@ -707,6 +827,10 @@ impl AddressSpace {
                     .unloaded
                     .map(|file| file.skip(start.saturating_sub(from)))
                     == area.unloaded
+                && before
+                    .follows
+                    .map(|file| file.skip(start.saturating_sub(from)))
+                    == area.follows
             {
                 before.end = area.end;
                 self.areas.remove(&start);
@@ -962,11 +1086,18 @@ impl AddressSpace {
         {
             return Err(Errno::EACCES);
         }
+        if access.now == Protection::ReadExecute || access.both {
+            self.stop_following(host, &range)?;
+        }
         for (start, area) in self.cut(&range) {
             let same = matches!(area.usage, Use::Program(old) if old.now == access.now);
             let len = area.end.saturating_sub(start);
             let mut area = area;
             match area.unloaded {
+                // The program gets its own page when it writes.
+                None if area.follows.is_some() && access.now.writable() => {
+                    host.protect(start, len, Protection::Read)?;
+                }
                 None if !same => host.protect(start, len, access.now)?,
                 // A small part of a large mapping, which the program is going to use.
                 Some(Contents::Zeros)
@@ -997,7 +1128,9 @@ impl AddressSpace {
         for (start, area) in self.cut(&range) {
             let len = area.end.saturating_sub(start);
             // What is in a file stays, and what is not there yet is zeros.
-            if let (Use::Program(access), None, None) = (area.usage, area.file, area.unloaded) {
+            if let (Use::Program(access), None, None) = (area.usage, area.file, area.unloaded)
+                && area.follows.is_none()
+            {
                 host.unmap(start, len)?;
                 self.areas.remove(&start);
                 self.add(host, start..area.end, access)?;
@@ -1056,10 +1189,9 @@ impl AddressSpace {
             return Err(Errno::ENOMEM);
         }
         // What comes from a file cannot go on as zeros in the same mapping.
-        if self
-            .touching(&old)
-            .any(|(_, area)| area.unloaded.and_then(Contents::file).is_some())
-        {
+        if self.touching(&old).any(|(_, area)| {
+            area.follows.is_some() || area.unloaded.and_then(Contents::file).is_some()
+        }) {
             self.load(host, &old)?;
         }
         let growth = old.end..new_end;

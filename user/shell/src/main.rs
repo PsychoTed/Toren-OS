@@ -559,6 +559,8 @@ mod target {
         system_info: Option<Handle>,
         launcher: Option<Handle>,
         settings: Option<Handle>,
+        /// The system's font, which only the worker for installed apps has.
+        font: Option<Handle>,
         /// The saved language and keyboard layout that this shell last followed.
         followed: (toren_settings::Language, toren_settings::Keymap),
         /// The network capability (`net`, `ping`).
@@ -739,6 +741,7 @@ mod target {
                 system_info: startup.capability("system-info"),
                 launcher: startup.capability("launcher"),
                 settings: startup.capability("settings"),
+                font: startup.capability("font-regular"),
                 followed: (toren_settings::Language::Auto, toren_settings::Keymap::Auto),
                 net: startup.capability("net"),
                 wifi: startup.capability("wifi"),

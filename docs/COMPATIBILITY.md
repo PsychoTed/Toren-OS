@@ -183,6 +183,7 @@ sees only that tree; `/dev/null`, `/dev/zero`, `/dev/random`, `/dev/urandom`, `/
 ([ADR-0054](adr/0054-files-in-memory-belong-to-the-programs-service.md)). So `shm_open` and `sem_open` work. Two commands do not
 see each other's, and all of it is gone when the command ends. A folder `/linux/run` or `/linux/dev` on the disk does not show.
 A rename or a hard link between them and the disk gets `EXDEV`.
+`/tmp` is on the disk, except for the folder `/tmp/.wine-<user>`, where the processes of Wine share their memory.
 
 TFS stores what a host over it needs: inodes, several names per file, atomic rename, changed times that
 can be set (`cp -p`, `tar` and `make` do that), symbolic links and permission bits. Owners are not
@@ -246,13 +247,16 @@ Toren `tfs-server` owns that memory, in parts of 64 KiB ([ADR-0052](adr/0052-the
 * All programs together can have 96 parts (6 MiB) mapped. After that a file that a program opened only for reading
   is copied, and a mapping of any other gets `ENOMEM`. Files that are only read can take 64 of the parts, and more than 1 MiB
   of one is always copied. A copy does not show what others change in the file later.
+* A private mapping shows what other programs change in the file through a shared one, as on Linux, until the program writes to the page.
+  That holds for files in memory, and on the disk for parts that some program can write to when this one first touches them.
 * What a program stores there is on the disk after `fsync`, `msync` or `sync`, when no program has the file any more, or when
   other changes are saved. Reading the file shows it at once.
 * After the end of the file there are zeros. On Linux whole pages there give `SIGBUS`, and here only in private mappings of more
   than 256 KiB.
+* The same memory can be mapped 64 times in all programs together, counting every program that has it. More gets `ENOMEM`.
 
 Known differences from Linux, accepted for now: access times are not kept (like `noatime`), a private mapping of
-at most 256 KiB is a copy made at `mmap`, the file of a program that runs can be written to (`ETXTBSY`), a shared mapping cannot grow (`mremap`) or hold code that others see change, and `fallocate` only makes a file longer: it
+at most 256 KiB is loaded at `mmap`, the file of a program that runs can be written to (`ETXTBSY`), a shared mapping cannot grow (`mremap`) or hold code that others see change, and `fallocate` only makes a file longer: it
 checks that there is room on the disk, but sets none aside.
 
 **Files in memory** (`memfd_create`) are what graphical programs share their pictures in. They belong to the service that the
@@ -655,6 +659,10 @@ None of these is only for Linux; [API.md](API.md) lists most of them for native 
 11. **A GS base for the program**, which only Windows programs need: *done (ABI 0.60, `thread_set_base` with 2,
     [ADR-0049](adr/0049-faults-and-interruptions-to-the-linux-runtime.md) point 9)*. The runtime finds its own data with GS too, so the
     kernel gives it its own base when it hands over a system call or an event. For a program with a GS base each system call costs one more to go back.
+12. **32-bit code inside a 64-bit program**, which only 32-bit Windows programs need: *done (ABI `code-32-bit`, `thread_set_base` with 3,
+    [ADR-0017](adr/0017-personalities-and-abi-preparations.md))*. There are no 32-bit Linux programs: the one 32-bit system call that the
+    library answers is `set_thread_area` (`int 0x80` with 243), because Wine makes it from its 64-bit code. A new thread starts without the
+    segment, where Linux gives it a copy.
 
 ## Windows (Wine)
 
@@ -670,7 +678,11 @@ The same program runs on Toren in QEMU, with the same `C:` drive, directly in th
 With all its background programs Wine also runs `cmd.exe` there, unchanged from Ubuntu: a batch file with loops, pipes and an exit status, the registry, which is still
 there when Wine starts again, and `ipconfig`. Tried by hand in the same way (2026-12-26, 4 GiB of memory): `hostname`, `whoami`, `findstr`, `fc`, `where`, `xcopy`, `attrib`, `net start`,
 `sc`, `tasklist`, `taskkill`, `wmic`, `systeminfo`, `reg export`, `cscript` with JScript and VBScript, and `msiexec`. They print what they print on Linux, but for the names and sizes of the machine, and
-for background programs that had already ended for lack of work. Nothing of this has run on a real computer yet.
+for background programs that had already ended for lack of work. On a mini PC with an i5-7200U
+five of these programs gave the right answers, the first after 2.5 s and the others after 0.4 to 0.9 s each.
+
+Wine 10 also opens windows. Tried by hand in QEMU (2026-12-27): Notepad, and the ordinary installers of 7-Zip (32-bit and 64-bit) and of Notepad++
+(32-bit, made from its own script), and then the programs that they installed. A 32-bit program needs Wine's `i386-windows` DLLs, but no 32-bit Linux libraries.
 
 What stopped Wine, in the order in which it showed:
 
@@ -696,6 +708,13 @@ What is left:
   same 844 files (2026-12-26, one processor, 4 GiB of memory), and `cmd.exe` runs from that drive afterwards. It takes 440 seconds there, so the program that started it gives up after about 5 minutes
   with status 53 (Wine's "DLL not found"), while the rest is written. The next program works. Not measured on a real computer yet.
 * 32-bit Windows programs, windows, sound and graphics cards have not been tried.
+
+**Toren's look.** Windows programs that let Windows draw their controls get the colours of the user's theme, and Toren's font. That is written into Wine's own settings
+(`user.reg`, a text file) before the first Windows program starts, by the runtime, as the app itself (`user/wine-look`, `user/linux-runtime/src/wine.rs`). Wine is not changed, and nothing of
+Microsoft's is used. It is written once for each theme, so what the user changes in Wine's settings stays until the theme changes. Programs that draw everything themselves look as they always do.
+It goes for any installed app whose program is `/app/bin/wine` and that the desktop starts. Such an app also runs until the last Windows program has ended, not only the first, because an installer
+often starts what it installed as its last step. A strip of Wine's own title bar, about 6 pixels, is still there below Toren's.
+Wine's parts for .NET and for web pages inside programs (Mono and Gecko) are packages of their own, which are not fetched, so Windows programs that need them do not run.
 
 For the terminal Wine needs its `conhost.exe`, on Linux too, and that needs seven more
 DLLs.

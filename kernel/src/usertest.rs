@@ -7,6 +7,8 @@
 use crate::process::{self, ExitStatus, Segment};
 use crate::mm::{MapFlags, PAGE_SIZE};
 
+#[cfg(target_arch = "x86_64")]
+pub mod compat;
 pub mod fpu;
 
 /// Antal fel i användarläge som självtesten framkallat med flit (testläget

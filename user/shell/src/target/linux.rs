@@ -33,6 +33,7 @@ use linux_image::input::{Input, KEYS, Mode, Writer};
 use linux_image::places::{self, GRANTS};
 use linux_image::starter::{STARTER, can_start};
 use linux_image::{Bundle, BundleError, PAGE, bundle, needs_loader};
+use toren_gui_proto::installed::Colours;
 use toren_gui_proto::windows::{MAX_ENCODED, Request};
 use toren_net::{limit, protocol as np};
 
@@ -65,8 +66,8 @@ const DESKTOP_TIME: u64 = 1_000_000_000;
 const FULL_TIME: u64 = 50_000_000;
 /// How often programs get to know how much memory is left.
 pub(super) const MEMORY_TIME: u64 = 1_000_000_000;
-/// The longest arguments for the runtime, as long as a line can be and five numbers.
-const ARGUMENTS: usize = LINE_MAX + 80;
+/// The longest arguments for the runtime, as long as a line can be, five numbers and the colours.
+const ARGUMENTS: usize = LINE_MAX + 144;
 
 pub(super) enum Failed {
     Toren(Error),
@@ -155,6 +156,10 @@ pub(super) struct Desktop<'a> {
     pub layout: &'a str,
     /// The user's language.
     pub language: &'a str,
+    /// Of the user's theme, for programs that take them.
+    pub colours: Colours,
+    /// The system's font, to read.
+    pub font: Option<Handle>,
 }
 
 /// Both end when this is dropped.
@@ -762,8 +767,17 @@ impl Shell {
         let language = desktop.map_or(self.lang.code(), |desktop| desktop.language);
         write!(
             line,
-            "{base:x} {at:x} {len:x} {places} {has_desktop} {language} {name} {args}"
+            "{base:x} {at:x} {len:x} {places} {has_desktop} {language} "
         )
+        .map_err(|_| Error::InvalidArgument)?;
+        match desktop {
+            Some(desktop) => desktop
+                .colours
+                .iter()
+                .try_for_each(|byte| write!(line, "{byte:02x}")),
+            None => line.write_char('-'),
+        }
+        .and_then(|_| write!(line, " {name} {args}"))
         .map_err(|_| Error::InvalidArgument)?;
         let line = line.as_str();
         // The program's copies of itself get them too.
@@ -844,6 +858,14 @@ impl Shell {
         grants.add(console.map(|console| shared("console", console, rights::WRITE)));
         grants
             .add(named().map(|(name, folder)| shared(name, folder.handle.handle(), rights::SEND)));
+        // For the runtime itself, while it prepares the start.
+        let font = desktop.and_then(|desktop| desktop.font);
+        grants.add(font.map(|handle| SpawnGrant {
+            name: "font-regular",
+            handle,
+            rights: rights::READ | rights::MAP,
+            flags: 0,
+        }));
         let net = net.as_ref().map(OwnedHandle::handle);
         grants.add(net.map(|net| shared("net", net, rights::SEND)));
         let first = process_spawn_as(

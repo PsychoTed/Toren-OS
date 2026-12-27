@@ -12,8 +12,8 @@
 use super::trees::SAVE_AFTER_BYTES;
 use super::{Code, Service, code};
 use crate::protocol::{
-    ERR_GRANTS_FULL, ERR_INTERNAL, ERR_IS_A_DIRECTORY, ERR_LOST, ERR_MALFORMED, MAP_OR_COPY,
-    MAPPED_BYTES,
+    ERR_GRANTS_FULL, ERR_INTERNAL, ERR_IS_A_DIRECTORY, ERR_LOST, ERR_MALFORMED, MAP_IF_WRITTEN,
+    MAP_OR_COPY, MAPPED_BYTES,
 };
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -89,6 +89,7 @@ impl<D: BlockDevice> Service<D> {
             [0] => (false, false),
             [1] => (true, false),
             [MAP_OR_COPY] => (false, true),
+            [MAP_IF_WRITTEN] => (false, false),
             _ => return Err(ERR_MALFORMED),
         };
         let key @ (node, start) = (u64::from_le_bytes(*node), u64::from_le_bytes(*start));
@@ -98,6 +99,9 @@ impl<D: BlockDevice> Service<D> {
         self.trees.holds(id, node)?;
         if writable {
             self.may_change(id)?;
+        }
+        if *rest == [MAP_IF_WRITTEN] && !self.trees.mapped.is_written(node, start) {
+            return Err(ERR_GRANTS_FULL);
         }
         if !self.trees.mapped.parts.contains_key(&key) {
             if or_copy && self.trees.mapped.parts.len() >= PARTS_FOR_COPIES {

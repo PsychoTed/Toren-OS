@@ -27,7 +27,8 @@ as Night's ordinary accent (ADR-0043 notes that the colour alone proves nothing)
 4. **While a system dialog has the focus, the rest of the screen is dark and nearly grey:** wallpaper, windows, dock, clock and start button. The dialog lies above all of it. The light
    comes back when it closes or loses the focus.
 5. **What the system says about an app is never in the app's window.** The padlock that opens the Permissions page moves from the title bar to a place beside the start button, with the name of the
-   app that has the focus. The compositor draws it.
+   app that has the focus. The compositor draws it. It follows the start button when the user moves that, and hides with it. The terminal is part of the system and has none, nor do programs that
+   have no Permissions page. While the app has a dialog open it does nothing, as before.
 6. **System dialogs have fixed colours inside too:** Night with gold as the accent, or High Contrast for who uses that.
 
 The Wi-Fi panel under the tray has the gold frame too. The screen is dark while it asks for a password, and not while it shows the list of networks.
@@ -57,6 +58,6 @@ The timed question "Keep this look?" does not darken the screen, since the user 
 ## Order
 
 1. The gold frame and marker, the dark desktop, fixed colours inside system dialogs. **Built.**
-2. The compositor's title bar in the new style, no frames on popups, the place for permissions beside the start button.
+2. The compositor's title bar in the new style, no frames on popups, the place for permissions beside the start button. **Built.** Popups have no frame since they are drawn inside their window (docs/COMPATIBILITY.md).
 3. Headers in the toolkit and the protocol for them.
 4. Files, then Settings and the other apps, and the password question after Ctrl+Alt+Del in the same style as the dialogs.

@@ -34,6 +34,10 @@ point 5 below was added the same day.
    compositor answers with an endpoint for this command alone, which has the command's number as its badge (ADR-0037), and the shell hands that to
    the service instead of its own. This is the one-time token of [ADR-0019](0019-gui-in-user-mode.md): the kernel keeps the number, so nobody can
    guess it, change it or use another command's. When such a window closes while it has the focus, the terminal gets it back.
+6. **After that a command's windows pass the focus on among themselves.** A new window gets it if another window of the same command has it, or had
+   it when it closed and the user has done nothing since. An installer that asks one question after the other needs that: Enter closes the first
+   question, and by point 5 alone the next Enter would go to the terminal. The compositor knows which windows belong together by the command's number
+   from point 5. A command gets no keys this way that the user had not already turned to it.
 
 What somebody with `windows` can do at most, which is also the most that a Linux program can do through its service:
 
@@ -43,7 +47,7 @@ What somebody with `windows` can do at most, which is also the most that a Linux
 | Memory | For each window what an app has. The service pays for its own copies, within the limit that each process has. |
 | Name | The compositor puts "Linux: " before every title. The mark of the system's own dialogs (ADR-0037) cannot be had this way. |
 | Place | A new window opens beside the one that has the focus, or over it if that is a Linux program's too, below system dialogs and what fills the screen. It does not choose its place. |
-| Focus | Only by point 5, and never from a system dialog. A service cannot start a command itself: only a shell's own endpoint can. Otherwise the user gives it, with a click or a key. |
+| Focus | Only by points 5 and 6, and never from a system dialog. A service cannot start a command itself: only a shell's own endpoint can. Otherwise the user gives it, with a click or a key. |
 | Input | Only what is meant for its own window, as for apps. The service does not pass any on to the programs yet. |
 | Closing | The program is asked. If it does not close the window, the user can end it with the second try, as with an app. |
 | Ctrl+Alt+Del | Unaffected (ADR-0025). While that view is up, requests for windows wait. |

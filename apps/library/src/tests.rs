@@ -240,6 +240,21 @@ fn works(work: Work, id: &str) -> Now {
 }
 
 #[test]
+fn it_says_that_the_apps_come_from_flathub_and_where_the_terms_are() {
+    let mut test = Test::with_list("en");
+    let source = "The apps come from Flathub. Toren is not a part of Flathub, nor approved by it. \
+                  Flathub's terms: flathub.org/terms-and-conditions";
+    for tab in [
+        "Confirmed publisher (2)",
+        "Not confirmed (4)",
+        "Installed (0)",
+    ] {
+        test.click(tab);
+        assert!(test.shows(source), "{tab}");
+    }
+}
+
+#[test]
 fn the_apps_are_told_apart_by_whether_the_publisher_is_confirmed_and_none_is_hidden() {
     let mut test = Test::with_list("en");
     assert_eq!(

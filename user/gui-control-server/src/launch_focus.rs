@@ -13,6 +13,10 @@
 //! for the command's ticket: the badge of the endpoint through which the
 //! command asks for its windows. They get the focus as they come until the
 //! user does something, so a program may show a splash screen first.
+//!
+//! After that the command's windows pass the focus on among themselves: a new
+//! one gets it from another one that has it, or that had it when it closed.
+//! So the next question of an installer hears the keys, not the terminal.
 
 /// How soon after the Enter the shell has read it. A shell that was busy
 /// and reads later gets no right: the line may be an old one.
@@ -98,6 +102,23 @@ impl LaunchFocus {
         }
     }
 
+    /// The window in `slot` closed while it had the focus: the next one of
+    /// its command gets it, until the user does something. `terminal` is
+    /// what `opened` answered for the window. An app that the user has
+    /// started since keeps its right.
+    pub fn passed_on(&mut self, slot: usize, windows: &CommandWindows, terminal: Option<usize>) {
+        if matches!(self, Self::Starting | Self::Connected(_)) {
+            return;
+        }
+        if let Some(ticket) = windows.ticket(slot) {
+            *self = Self::Command {
+                ticket,
+                terminal,
+                waiting: windows.waiting(ticket) & !(1 << slot),
+            };
+        }
+    }
+
     /// The app behind the newest start got its slot.
     pub fn connected(&mut self, slot: usize) {
         if *self == Self::Starting {
@@ -139,6 +160,46 @@ impl LaunchFocus {
         };
         self.closed(slot);
         started && !trusted_front
+    }
+}
+
+/// Which command each window is of, by its ticket, and which have drawn.
+#[derive(Debug, Default)]
+pub struct CommandWindows([Option<(u64, bool)>; 8]);
+
+impl CommandWindows {
+    /// The command with this ticket got `slot` for a window. Ticket 0 is a
+    /// shell's own endpoint, which is no command.
+    pub fn opened(&mut self, ticket: u64, slot: usize) {
+        self.0[slot] = (ticket != 0).then_some((ticket, false));
+    }
+
+    /// The window in `slot` shows a frame.
+    pub fn drawn(&mut self, slot: usize) {
+        if let Some((_, drawn)) = &mut self.0[slot] {
+            *drawn = true;
+        }
+    }
+
+    pub fn closed(&mut self, slot: usize) {
+        self.0[slot] = None;
+    }
+
+    /// Whether both windows are of the same command.
+    pub fn together(&self, one: usize, other: usize) -> bool {
+        self.ticket(one).is_some() && self.ticket(one) == self.ticket(other)
+    }
+
+    fn ticket(&self, slot: usize) -> Option<u64> {
+        self.0[slot].map(|(ticket, _)| ticket)
+    }
+
+    /// A bit for each window of the command that has not drawn yet.
+    fn waiting(&self, ticket: u64) -> u8 {
+        let slots = self.0.iter().enumerate();
+        slots
+            .filter(|(_, window)| **window == Some((ticket, false)))
+            .fold(0, |bits, (slot, _)| bits | 1 << slot)
     }
 }
 
@@ -226,6 +287,51 @@ mod tests {
         launch.pressed(Some(7), false, ENTER + 9);
         assert_eq!(launch.opened(1, 6), None);
         assert!(!launch.first_frame(6, false));
+    }
+
+    #[test]
+    fn a_commands_next_window_gets_the_focus_of_the_one_that_closed() {
+        let mut windows = CommandWindows::default();
+        for (slot, ticket) in [(7, 1), (6, 1), (5, 2), (4, 0)] {
+            windows.opened(ticket, slot);
+        }
+        windows.drawn(7);
+        // The user pressed Enter in it, and that closed it. Another window
+        // had not drawn yet, and a third one comes later.
+        let mut launch = entered(7);
+        launch.passed_on(7, &windows, Some(0));
+        windows.closed(7);
+        assert!(!launch.first_frame(5, false));
+        assert_eq!(launch.opened(2, 3), None);
+        assert!(launch.first_frame(6, false));
+        assert_eq!(launch.opened(1, 7), Some(0));
+        // The user types on in the terminal first.
+        launch.pressed(Some(0), false, ENTER + 9);
+        assert!(!launch.first_frame(7, false));
+        // Not from a window that is no command's.
+        for slot in [4, 2] {
+            launch.passed_on(slot, &windows, Some(0));
+            assert_eq!(launch, LaunchFocus::None);
+        }
+        // An app that the user has started since comes first.
+        for mut started in [LaunchFocus::Starting, connected(2)] {
+            started.passed_on(6, &windows, Some(0));
+            assert!(!holds(&started, 1));
+        }
+    }
+
+    #[test]
+    fn windows_of_one_command_belong_together() {
+        let mut windows = CommandWindows::default();
+        for (slot, ticket) in [(7, 1), (6, 1), (5, 2), (4, 0), (3, 0)] {
+            windows.opened(ticket, slot);
+        }
+        assert!(windows.together(7, 6));
+        for (one, other) in [(7, 5), (4, 3), (1, 2), (7, 0)] {
+            assert!(!windows.together(one, other));
+        }
+        windows.closed(6);
+        assert!(!windows.together(7, 6));
     }
 
     #[test]
