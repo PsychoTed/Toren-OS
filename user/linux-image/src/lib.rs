@@ -26,6 +26,7 @@ const PHDR: usize = 56;
 /// What the kernel takes (`process::MAX_SEGMENTS`).
 const MAX_SEGMENTS: usize = 16;
 const PT_LOAD: u32 = 1;
+const PT_INTERP: u32 = 3;
 const PF_X: u32 = 1;
 const ET_EXEC: u16 = 2;
 const ET_DYN: u16 = 3;
@@ -143,6 +144,13 @@ impl<'a> Elf<'a> {
         let offset = random.checked_rem(places)?.checked_mul(PAGE)?;
         region.start.checked_add(offset)
     }
+}
+
+/// Whether the program needs another one from the disk to start: the loader, which then looks for libraries. `None`: it is no
+/// program for Linux on x86-64.
+pub fn needs_loader(file: &[u8]) -> Option<bool> {
+    let headers = Elf::parse(file)?.table.as_chunks::<PHDR>().0;
+    Some(headers.iter().any(|h| u32_at(h, 0) == Some(PT_INTERP)))
 }
 
 /// The page after `len` bytes.
@@ -306,6 +314,16 @@ mod tests {
         elf.segments()
             .map(|s| (s.flags, s.offset, s.address, s.file_size, s.size))
             .collect()
+    }
+
+    #[test]
+    fn a_program_that_names_a_loader_needs_it() {
+        let mut file = runtime();
+        assert_eq!(needs_loader(&file), Some(false));
+        file[64 + 2 * PHDR] = PT_INTERP as u8;
+        assert_eq!(needs_loader(&file), Some(true));
+        assert_eq!(needs_loader(&file[..100]), None);
+        assert_eq!(needs_loader(b"#!/bin/sh\n"), None);
     }
 
     #[test]

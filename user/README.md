@@ -133,6 +133,7 @@ not encrypted, or in RAM, every change through it fails with error 25.
 
 **Installed apps (ADR-0065).** `tfs-apps` (RECEIVE, optional; its own thread) serves the worker that starts installed apps for
 the desktop. It reads `/apps`, opens folders there to read, and makes and opens the apps' own folders in `/user/apps/linux`.
+`CLEAR` (79) removes a part of a folder in `/user/apps/linux/.files` at a time, where programs that are not installed write.
 Every other path and request fails with error 12.
 
 **Encrypted pools.** A pool with key slots (docs/TFS.md, "Key slots") is not mounted at start:
