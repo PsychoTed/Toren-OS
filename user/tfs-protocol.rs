@@ -208,6 +208,10 @@ pub const SYSTEM_UNDO: u32 = 77;
 /// Object op as `SYSTEM_CHANGE`. Empty. Use changes again that were left out. Reply: empty.
 pub const SYSTEM_USE: u32 = 78;
 
+/// Only through `tfs-apps`, and only for a folder in `/user/apps/linux/.files`: its path. Removes a part of what is in it,
+/// and at last itself. Reply: `u8` 1 when it is gone, or was not there; ask again after 0.
+pub const CLEAR: u32 = 79;
+
 /// Tree ops, through a capability from `TREE`: files as Linux programs use them. They name objects
 /// by number (`node`), which only works for those that the client found from the folder down, and
 /// has not forgotten: the server keeps the last few thousand and those that are held. A symbolic

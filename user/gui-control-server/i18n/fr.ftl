@@ -84,6 +84,8 @@ linux-app-running = { $app } est déjà en cours d'exécution
 linux-app-full = { $app } ne peut pas démarrer : quatre applis Linux sont déjà ouvertes
 linux-app-gone = { $app } n'est plus installé
 linux-app-failed = { $app } n'a pas pu démarrer
+linux-file-no-program = { $app } n'est pas un programme Linux pour ce type d'ordinateur
+linux-file-no-libraries = { $app } a besoin de bibliothèques absentes ici. Elles viennent avec une application de la bibliothèque d'applications
 
 # Les fichiers du système propres à l'utilisateur sont écartés : le bureau n'a pas tenu une minute, deux fois (ADR-0064).
 system-files-skipped = Vos fichiers du système ne servent pas : le bureau s'est arrêté deux fois. Voir Système dans Fichiers.

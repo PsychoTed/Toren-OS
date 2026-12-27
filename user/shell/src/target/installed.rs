@@ -48,7 +48,16 @@ impl Id {
     }
 }
 
+/// What the desktop wants started.
+enum What<'a> {
+    /// The app with this id.
+    App(&'a str),
+    /// The program in this file.
+    File(OwnedHandle),
+}
+
 struct Running {
+    /// Empty for a program that is not installed.
     id: Id,
     programs: Programs,
     /// Where they read how much memory there is.
@@ -204,10 +213,14 @@ impl Shell {
                 Ok(token) => token,
                 Err(error) => return error,
             };
-            let mut windows = None;
-            for handle in message.caps() {
-                windows = Some(OwnedHandle::from_received(handle));
+            let mut given = [None, None];
+            for (at, handle) in message.caps().enumerate() {
+                let handle = OwnedHandle::from_received(handle);
+                if let Some(place) = given.get_mut(at) {
+                    *place = Some(handle);
+                }
             }
+            let [windows, file] = given;
             let mut out = [0; MAX_ENCODED];
             let mut icon = None;
             let len = match Request::decode(message.bytes()) {
@@ -220,7 +233,13 @@ impl Shell {
                     id,
                 }) => {
                     let words = (language.as_str(), layout);
-                    let outcome = self.start_for_desktop(apps, id, words, windows);
+                    let outcome = self.start_for_desktop(apps, What::App(id), words, windows);
+                    encode_outcome(outcome, &mut out)
+                }
+                Ok(Request::StartFile { language, layout }) => {
+                    let words = (language.as_str(), layout);
+                    let what = file.map_or(What::App(""), What::File);
+                    let outcome = self.start_for_desktop(apps, what, words, windows);
                     encode_outcome(outcome, &mut out)
                 }
                 Ok(Request::Icon { id }) => {
@@ -337,17 +356,22 @@ impl Shell {
     fn start_for_desktop(
         &mut self,
         apps: &mut Apps,
-        id: &str,
+        what: What<'_>,
         (language, layout): (&str, &str),
         windows: Option<OwnedHandle>,
     ) -> Outcome {
         // One may have ended since.
         end(apps);
-        let is_running = |app: &Running| app.id.as_str() == id;
+        let id = match what {
+            What::App(id) => id,
+            What::File(_) => "",
+        };
+        let is_running = |app: &Running| !id.is_empty() && app.id.as_str() == id;
         if apps.iter().flatten().any(is_running) {
             return Outcome::Running;
         }
-        let Some(place) = apps.iter_mut().find(|app| app.is_none()) else {
+        let Some((number, place)) = apps.iter_mut().enumerate().find(|(_, app)| app.is_none())
+        else {
             return Outcome::Full;
         };
         let (Some(windows), Some(own_id)) = (windows, Id::new(id)) else {
@@ -358,9 +382,12 @@ impl Shell {
             layout,
             language,
         };
-        let (programs, page) = match self.start_without_console(id, desktop) {
+        let is_file = matches!(what, What::File(_));
+        let (programs, page) = match self.start_without_console(what, number, desktop) {
             Ok(started) => started,
-            Err(Failed::File(protocol::ERR_NOT_FOUND)) => return Outcome::NotInstalled,
+            Err(Failed::Libraries) => return Outcome::NoLibraries,
+            Err(Failed::Program(_)) => return Outcome::NoProgram,
+            Err(Failed::File(protocol::ERR_NOT_FOUND)) if !is_file => return Outcome::NotInstalled,
             Err(Failed::File(_)) => return Outcome::Files,
             Err(_) => return Outcome::Failed,
         };
@@ -379,13 +406,19 @@ impl Shell {
 
     fn start_without_console(
         &mut self,
-        id: &str,
+        what: What<'_>,
+        number: usize,
         desktop: Desktop<'_>,
     ) -> Result<(Programs, OwnedHandle), Failed> {
-        let app: Arguments = self.find_app(id)?;
         let mut keyboard = Keyboard::new(self.memory_for_programs())?;
         keyboard.end();
-        let programs = self.start_app((id, app.as_str()), "", &keyboard, Some(desktop))?;
+        let programs = match what {
+            What::App(id) => {
+                let app: Arguments = self.find_app(id)?;
+                self.start_app((id, app.as_str()), "", &keyboard, Some(desktop))?
+            }
+            What::File(file) => self.start_loose(file.handle(), number, &keyboard, desktop)?,
+        };
         Ok((programs, keyboard.into_page()))
     }
 }

@@ -7,8 +7,8 @@
 
 use super::launch::program_and_args;
 use super::linux::{
-    Arguments, Desktop, Failed, Folder, Keyboard, Program, Programs, ask, make_folder, open_folder,
-    open_tree, protocol, starter,
+    Arguments, Desktop, Failed, Folder, Keyboard, Program, Programs, ask, make_folder,
+    needs_libraries, open_folder, open_tree, protocol, read_given, starter,
 };
 use super::{NORMAL, RED, Shell};
 use crate::text::Msg;
@@ -34,6 +34,11 @@ macro_rules! out {
 
 const PROGRAM: &str = "packages";
 pub(super) const FOLDER: &str = "/apps";
+const RUNTIMES: &str = "/apps/runtimes";
+/// What programs that are not installed write (`CLEAR` of the file service).
+const LOOSE: &str = "/user/apps/linux/.files";
+/// The longest program that is read into memory. An installed one is not.
+const LONGEST: u64 = 256 * 1024 * 1024;
 /// The user's side of the apps: what they keep (ADR-0038).
 const DATA: &str = "/user/apps";
 pub(super) const KIND: &str = "linux";
@@ -68,19 +73,41 @@ pub(super) fn text(what: core::fmt::Arguments<'_>) -> Result<Arguments, Failed> 
 }
 
 /// The version in `folder`. There are two only while a newer one is being installed, and both are whole.
-#[inline(never)]
 fn installed(tfs: Handle, folder: Arguments) -> Result<Arguments, Failed> {
+    choose(tfs, folder.as_str(), |names| names.next())
+}
+
+/// The path of what `which` takes from the names in `folder`, of which it gets those that fit in one message, in their order.
+#[inline(never)]
+fn choose(
+    tfs: Handle,
+    folder: &str,
+    which: impl for<'a> FnOnce(&mut dyn Iterator<Item = &'a str>) -> Option<&'a str>,
+) -> Result<Arguments, Failed> {
     /// Before each name: its kind, how long it is, and the size of the file.
     const HEAD: usize = 10;
     let mut buf = [0; MAX_MESSAGE];
-    let path = folder.as_str();
-    let (reply, _) = ask(tfs, &mut buf, protocol::LIST, [&[0; 4], path.as_bytes()])?;
-    let name = || {
-        let len = usize::from(*reply.get(5)?);
-        core::str::from_utf8(reply.get(4 + HEAD..)?.get(..len)?).ok()
-    };
-    let name = name().ok_or(Failed::File(protocol::ERR_NOT_FOUND))?;
-    text(format_args!("{path}/{name}"))
+    let (reply, _) = ask(tfs, &mut buf, protocol::LIST, [&[0; 4], folder.as_bytes()])?;
+    let mut rest = reply.get(4..).unwrap_or_default();
+    let mut names = core::iter::from_fn(|| {
+        let len = usize::from(*rest.get(1)?);
+        let (name, more) = rest.get(HEAD..)?.split_at_checked(len)?;
+        rest = more;
+        core::str::from_utf8(name).ok()
+    });
+    let name = which(&mut names).ok_or(Failed::File(protocol::ERR_NOT_FOUND))?;
+    text(format_args!("{folder}/{name}"))
+}
+
+/// The newest runtime there is, for a program that says nothing about what it needs: freedesktop.org's if it is there,
+/// which most others contain.
+fn any_runtime(tfs: Handle) -> Result<Arguments, Failed> {
+    let base = choose(tfs, RUNTIMES, |names| {
+        let runtimes = names.filter(|name| name.ends_with(".Platform"));
+        runtimes.max_by_key(|name| *name == "org.freedesktop.Platform")
+    })?;
+    let branch = choose(tfs, base.as_str(), |names| names.last())?;
+    installed(tfs, branch)
 }
 
 /// What the app in the folder `app` says about itself, from the start of the file, where the most important things are.
@@ -106,14 +133,14 @@ fn about(tfs: Handle, app: &str) -> Result<About, Failed> {
     }
     Ok(About {
         command: text(format_args!("{command}"))?,
-        runtime: text(format_args!("{FOLDER}/runtimes/{base}/{branch}"))?,
+        runtime: text(format_args!("{RUNTIMES}/{base}/{branch}"))?,
         wants_network: about
             .list("Context", "shared")
             .any(|what| what == "network"),
     })
 }
 
-/// The program of the app at `app`, and how long it is. This and [`folders`] are functions of their own because the shell's
+/// The program of the app at `app`, and how long it is. This and those below are functions of their own because the shell's
 /// stack has only 16 KiB: what one of them needs is not there any more when the next one asks the file service, or when the
 /// program starts.
 #[inline(never)]
@@ -125,20 +152,8 @@ fn program_file(tfs: Handle, app: &str, command: &str) -> Result<(OwnedHandle, u
 /// What the app `id` sees: its own folders, which are made if they are missing, the app and its runtime.
 #[inline(never)]
 fn folders(tfs: Handle, id: &str, app: &str, runtime: &str) -> Result<[Folder; 4], Failed> {
-    make_folders(tfs, id)?;
-    let folder = |name, path: core::fmt::Arguments<'_>, to_read| {
-        let path = text(path)?;
-        let (handle, root) = match to_read {
-            true => open_tree(tfs, path.as_str(), true)?,
-            false => open_folder(tfs, path.as_str())?,
-        };
-        Ok::<_, Failed>(Folder {
-            name,
-            handle,
-            root,
-            to_read,
-        })
-    };
+    make_folders(tfs, format_args!("{DATA}/{KIND}/{id}"))?;
+    let folder = |name, path: core::fmt::Arguments<'_>, to_read| folder(tfs, name, path, to_read);
     Ok([
         // What the app can make again, and what is made for it at every start.
         folder("", format_args!("{DATA}/{KIND}/{id}/cache"), false)?,
@@ -148,15 +163,44 @@ fn folders(tfs: Handle, id: &str, app: &str, runtime: &str) -> Result<[Folder; 4
     ])
 }
 
-/// The app's own folder and those that it is in.
+/// Make the folder at `path`, below `/user`, and those above it.
 #[inline(never)]
-fn make_folders(tfs: Handle, id: &str) -> Result<(), Failed> {
-    let own = text(format_args!("{DATA}/{KIND}/{id}"))?;
-    let own = own.as_str();
-    for (end, _) in own.match_indices('/').skip(1) {
-        make_folder(tfs, &own[..end])?;
+fn make_folders(tfs: Handle, path: core::fmt::Arguments<'_>) -> Result<(), Failed> {
+    let path = text(path)?;
+    let path = path.as_str();
+    for (end, _) in path.match_indices('/').skip(1) {
+        make_folder(tfs, &path[..end])?;
     }
-    make_folder(tfs, own)
+    make_folder(tfs, path)
+}
+
+/// A folder of a program's files, which is made if the program may change it.
+#[inline(never)]
+fn folder(
+    tfs: Handle,
+    name: &'static str,
+    path: core::fmt::Arguments<'_>,
+    to_read: bool,
+) -> Result<Folder, Failed> {
+    let path = text(path)?;
+    let (handle, root) = match to_read {
+        true => open_tree(tfs, path.as_str(), true)?,
+        false => open_folder(tfs, path.as_str())?,
+    };
+    Ok(Folder {
+        name,
+        handle,
+        root,
+        to_read,
+    })
+}
+
+/// Remove a part of what is in a folder of [`LOOSE`]. `true`: there is no more.
+#[inline(never)]
+fn clear(tfs: Handle, path: &str) -> Result<bool, Failed> {
+    let mut buf = [0; MAX_MESSAGE];
+    let (reply, _) = ask(tfs, &mut buf, protocol::CLEAR, [path.as_bytes(), &[]])?;
+    Ok(reply == [1])
 }
 
 impl Shell {
@@ -322,6 +366,51 @@ impl Shell {
             folders: &folders,
             reach: about.wants_network.then_some(np::rights::CONNECT),
             desktop,
+        };
+        self.start_program(launcher, program, keyboard)
+    }
+
+    /// Start the program in `file`, which is not installed, for the desktop. It gets no network and none of the user's files.
+    /// `number`: of the folder that it can write in, which no program uses now. What the last one left there goes first.
+    pub(super) fn start_loose(
+        &mut self,
+        file: Handle,
+        number: usize,
+        keyboard: &Keyboard,
+        desktop: Desktop<'_>,
+    ) -> Result<Programs, Failed> {
+        let launcher = self.launcher.ok_or(Error::CapDenied)?;
+        let tfs = self.tfs.ok_or(Error::CapDenied)?;
+        let file = read_given(file, LONGEST)?;
+        let runtime = match needs_libraries((file.0.handle(), file.1))? {
+            true => Some(any_runtime(tfs).map_err(|_| Failed::Libraries)?),
+            false => None,
+        };
+        let own = text(format_args!("{LOOSE}/{number}"))?;
+        let own = own.as_str();
+        while !clear(tfs, own)? {}
+        make_folders(tfs, format_args!("{own}"))?;
+        let root = folder(tfs, "", format_args!("{own}/files"), false)?;
+        let (alone, with_libraries);
+        let folders: &[Folder] = match runtime {
+            None => {
+                alone = [root];
+                &alone
+            }
+            Some(runtime) => {
+                let home = folder(tfs, HOME, format_args!("{own}/home"), false)?;
+                let files = format_args!("{}/files", runtime.as_str());
+                with_libraries = [root, home, folder(tfs, RUNTIME, files, true)?];
+                &with_libraries
+            }
+        };
+        let program = Program {
+            name: "/program",
+            args: "",
+            file,
+            folders,
+            reach: None,
+            desktop: Some(desktop),
         };
         self.start_program(launcher, program, keyboard)
     }

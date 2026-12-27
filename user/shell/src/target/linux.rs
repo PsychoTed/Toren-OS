@@ -32,7 +32,7 @@ use libtoren::{
 use linux_image::input::{Input, KEYS, Mode, Writer};
 use linux_image::places::{self, GRANTS};
 use linux_image::starter::{STARTER, can_start};
-use linux_image::{Bundle, BundleError, PAGE, bundle};
+use linux_image::{Bundle, BundleError, PAGE, bundle, needs_loader};
 use toren_gui_proto::windows::{MAX_ENCODED, Request};
 use toren_net::{limit, protocol as np};
 
@@ -73,6 +73,8 @@ pub(super) enum Failed {
     Program(BundleError),
     /// The file service's error number.
     File(u32),
+    /// It needs libraries, and no runtime with them is installed.
+    Libraries,
 }
 
 impl From<Error> for Failed {
@@ -335,17 +337,26 @@ pub(super) fn open_tree(
     Ok((folder, u64::from_le_bytes(*node)))
 }
 
-/// Read a whole file from the file service into a new memory object. Its own function, so that the
-/// message is not on the stack while the program starts. `most`: how long it may be.
-#[inline(never)]
+/// Read a whole file from the file service into a new memory object. `most`: how long it may be.
 pub(super) fn read_file(tfs: Handle, path: &str, most: u64) -> Result<(OwnedHandle, u64), Failed> {
+    read_whole(tfs, protocol::READ, path, most)
+}
+
+/// As [`read_file`], for a file that somebody else gave this process.
+pub(super) fn read_given(file: Handle, most: u64) -> Result<(OwnedHandle, u64), Failed> {
+    read_whole(file, protocol::READ_AT, "", most)
+}
+
+/// Its own function, so that the message is not on the stack while the program starts.
+#[inline(never)]
+fn read_whole(from: Handle, op: u32, path: &str, most: u64) -> Result<(OwnedHandle, u64), Failed> {
     let mut file: Option<(OwnedHandle, Mapping, u64)> = None;
     let mut at = 0;
     loop {
         let mut buf = [0; MAX_MESSAGE];
         let offset = u64::to_le_bytes(at);
         let request = [&offset[..], path.as_bytes()];
-        let (reply, _) = ask(tfs, &mut buf, protocol::READ, request)?;
+        let (reply, _) = ask(from, &mut buf, op, request)?;
         let (size, data) = reply.split_first_chunk().ok_or(Error::InvalidArgument)?;
         let size = u64::from_le_bytes(*size);
         if file.is_none() {
@@ -373,6 +384,12 @@ pub(super) fn read_file(tfs: Handle, path: &str, most: u64) -> Result<(OwnedHand
     }
     let (object, _, size) = file.ok_or(Error::InvalidArgument)?;
     Ok((object, size))
+}
+
+/// Whether the program needs a loader and libraries from the disk.
+pub(super) fn needs_libraries((file, len): (Handle, u64)) -> Result<bool, Failed> {
+    let map = Mapping::object(file, PROGRAM_AT, false)?;
+    needs_loader(map.bytes(len)?).ok_or(Failed::Program(BundleError::Invalid))
 }
 
 /// The first program for a file that Linux programs can see: it starts that file. What is not there or is no program is
@@ -561,6 +578,7 @@ impl Shell {
             Failed::Program(BundleError::Address) => "it needs addresses that are not free",
             Failed::Program(BundleError::Segments) => "it has too many parts",
             Failed::File(code) => protocol::error_text(code),
+            Failed::Libraries => "it needs libraries that are not installed",
         };
         out!(self, "{RED}{text}: {why}{NORMAL}\n");
     }
