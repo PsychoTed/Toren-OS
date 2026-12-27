@@ -452,6 +452,7 @@ impl Shell {
             exit::UNKNOWN => Msg::AppsUnknown,
             exit::NOT_INSTALLED => Msg::AppsNotInstalled,
             exit::INCOMPLETE => Msg::AppsIncomplete,
+            exit::NO_MEMORY => Msg::AppsNoMemory,
             exit::NO_SPACE => {
                 let text = self.t(Msg::AppsNoSpace);
                 out!(self, "{RED}{name}: {text} {detail}{NORMAL}\n");

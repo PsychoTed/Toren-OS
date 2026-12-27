@@ -16,4 +16,6 @@ pub const NO_SPACE: u32 = 8 << 24;
 pub const NOTHING_TO_DO: u32 = 9 << 24;
 /// The user stopped it.
 pub const STOPPED: u32 = 10 << 24;
+/// There is not enough memory.
+pub const NO_MEMORY: u32 = 11 << 24;
 pub const DETAIL: u32 = (1 << 24) - 1;

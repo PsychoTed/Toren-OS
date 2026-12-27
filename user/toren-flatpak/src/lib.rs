@@ -55,6 +55,8 @@ pub enum Error {
     Unsupported(&'static str),
     /// Larger than any honest one.
     TooLarge,
+    /// Not a fault: there is not enough memory to unpack it.
+    Memory,
 }
 
 pub type Result<T> = core::result::Result<T, Error>;

@@ -438,16 +438,15 @@ fn show_installed(packages: &mut Service<'_>) -> Result<()> {
 
 /// Puts a text or the pictures where the window can read it.
 fn publish(text: &[u8]) -> Result<Text> {
-    const NO_MEMORY: Error = Error::Disk(0);
     let len = text.len() as u64;
-    let object = mem_create(len.div_ceil(PAGE).max(1)).map_err(|_| NO_MEMORY)?;
+    let object = mem_create(len.div_ceil(PAGE).max(1)).map_err(|_| Error::NoMemory)?;
     let at = window(TEXT_AT);
     // SAFETY: only the second thread comes here, nothing else uses this place, and the heap ends far below it. Nobody else has
     // the object yet, and it is as long as the text.
     unsafe {
-        let pages = mem_map_object(object.handle(), at, true).map_err(|_| NO_MEMORY)?;
+        let pages = mem_map_object(object.handle(), at, true).map_err(|_| Error::NoMemory)?;
         core::ptr::copy_nonoverlapping(text.as_ptr(), at as *mut u8, text.len());
-        mem_unmap(at, pages * PAGE).map_err(|_| NO_MEMORY)?;
+        mem_unmap(at, pages * PAGE).map_err(|_| Error::NoMemory)?;
     }
     Ok((object, len))
 }

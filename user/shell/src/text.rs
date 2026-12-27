@@ -159,6 +159,7 @@ pub enum Msg {
     AppsNotInstalled,
     AppsIncomplete,
     AppsNoSpace,
+    AppsNoMemory,
     HelpUdp,
     ArgUdp,
     NetTooLong,
@@ -683,6 +684,10 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         Msg::AppsNoSpace => (
             "too little space on the disk, missing MB:",
             "för lite plats på disken, det saknas MB:",
+        ),
+        Msg::AppsNoMemory => (
+            "not enough memory; close a few programs and try again",
+            "minnet räcker inte; stäng några program och försök igen",
         ),
         Msg::HelpUdp => (
             "Send a text in one UDP packet and show the answers",

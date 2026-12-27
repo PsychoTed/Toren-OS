@@ -35,6 +35,8 @@ pub struct Part<'a> {
     checksum: Checksum,
     /// How many bytes to fetch.
     pub size: u64,
+    /// How long the file is unpacked, says the delta.
+    unpacked: u64,
     /// The kind and the checksum of each object in it, 33 bytes.
     objects: &'a [u8],
 }
@@ -76,10 +78,11 @@ impl<'a> Delta<'a> {
             return Err(Error::Unsupported("byte order"));
         }
         let part = |item: Result<Value<'a>>| {
-            let [_, checksum, size, _, objects] = item?.fields()?;
+            let [_, checksum, size, unpacked, objects] = item?.fields()?;
             Ok(Part {
                 checksum: Checksum::from_value(&checksum)?,
                 size: size.u64_le()?,
+                unpacked: unpacked.u64_le()?,
                 objects: objects.bytes()?,
             })
         };
@@ -120,6 +123,7 @@ impl<'a> Part<'a> {
         Part {
             checksum: Checksum::of(data),
             size: data.len() as u64,
+            unpacked: 0,
             objects,
         }
     }
@@ -138,7 +142,7 @@ impl Part<'_> {
         self.checksum.check(data)?;
         let unpacked = match data.split_first() {
             Some((0, plain)) => Cow::Borrowed(plain),
-            Some((b'x', packed)) => Cow::Owned(unpack(packed)?),
+            Some((b'x', packed)) => Cow::Owned(unpack(packed, self.unpacked)?),
             _ => return Err(BAD),
         };
         let part = Value::new("(a(uuu)aa(ayay)ayay)", &unpacked);
@@ -157,21 +161,29 @@ impl Part<'_> {
     }
 }
 
-fn unpack(packed: &[u8]) -> Result<Vec<u8>> {
+/// `expected`: how long it will be, if that is right.
+fn unpack(packed: &[u8], expected: u64) -> Result<Vec<u8>> {
     let mut reader = XzReader::new_mem_limit(packed, false, UNPACK_KIB);
     let mut all = Vec::new();
+    // One more byte, to see the end without asking for more memory.
+    let first = expected.min(PART_MAX).saturating_add(1) as usize;
+    let first = first.max(FIRST_PIECE);
     let mut len = 0;
     loop {
         if len == all.len() {
             if len as u64 >= PART_MAX {
                 return Err(Error::TooLarge);
             }
-            all.resize(len.saturating_mul(2).max(FIRST_PIECE), 0);
+            let longer = len.saturating_mul(2).max(first);
+            all.try_reserve_exact(longer.saturating_sub(len))
+                .map_err(|_| Error::Memory)?;
+            all.resize(longer, 0);
         }
         let room = all.get_mut(len..).ok_or(BAD)?;
         match reader.read(room) {
             Ok(0) => break,
             Ok(count) => len = len.saturating_add(count),
+            Err(lzma_rust2::Error::OutOfMemory(_)) => return Err(Error::Memory),
             Err(_) => return Err(BAD),
         }
     }
@@ -285,6 +297,10 @@ impl<'a> Steps<'a> {
                     if open.size as u64 > PART_MAX {
                         return Err(Error::TooLarge);
                     }
+                    let rest = open.size.saturating_sub(open.data.len());
+                    open.data
+                        .try_reserve_exact(rest)
+                        .map_err(|_| Error::Memory)?;
                     open.data.extend_from_slice(piece);
                 }
                 (b'c', Some(done)) => {

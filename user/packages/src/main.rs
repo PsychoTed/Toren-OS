@@ -218,6 +218,7 @@ pub mod target {
             Error::NotInstalled => (exit::NOT_INSTALLED, 0),
             Error::Incomplete => (exit::INCOMPLETE, 0),
             Error::Stopped => (exit::STOPPED, 0),
+            Error::NoMemory => (exit::NO_MEMORY, 0),
             Error::NoSpace(bytes) => (
                 exit::NO_SPACE,
                 u32::try_from(megabytes(bytes)).unwrap_or(exit::DETAIL),

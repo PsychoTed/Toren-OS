@@ -415,6 +415,13 @@ fn what_happened_is_said_until_the_user_goes_on() {
     assert_eq!(test.status(), "The disk is full: 700 MB are missing.");
     test.world.0.borrow_mut().now = Some(works(Work::FetchesApp, "org.example.Abacus"));
     test.click("Install");
+    let mut failed = works(Work::Nothing, "org.example.Abacus");
+    failed.trouble = exit::NO_MEMORY;
+    test.goes_on(failed);
+    let text = "There is not enough memory. Close a few programs and try again.";
+    assert_eq!(test.status(), text);
+    test.world.0.borrow_mut().now = Some(works(Work::FetchesApp, "org.example.Abacus"));
+    test.click("Install");
     test.orders();
     test.click("Stop");
     assert_eq!(test.orders(), ["Stop"]);
