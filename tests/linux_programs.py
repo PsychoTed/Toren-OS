@@ -47,6 +47,7 @@ RUNS = [
     ("linux-signals", ["null"], 30, FAULT),
     ("linux-signals", ["overflow"], 30, SIGNAL),
     ("linux-signals", ["no-stack"], 30, SIGNAL),
+    ("linux-code32", [], 120, "linux: system call 205 is not supported\n"),
     ("linux-memory", [], 60, ""),
     ("linux-shared", ["toren"], 60, ""),
     ("linux-memfd", [], 60, ""),

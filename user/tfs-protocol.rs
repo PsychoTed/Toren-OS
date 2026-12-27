@@ -268,7 +268,7 @@ pub const TREE_SPACE: u32 = 57;
 /// before the client looked at them, and what the client read before that is then worth nothing.
 pub const TREE_READ_SHARED: u32 = 58;
 /// `u64 file` (held), `u64 offset` (a multiple of [`MAPPED_BYTES`]), `u8`: 0 to read, 1 to write, [`MAP_OR_COPY`]
-/// to read if there is plenty of room. Reply: empty, and a
+/// to read if there is plenty of room, [`MAP_IF_WRITTEN`] to read if a client may write there. Reply: empty, and a
 /// capability to map the [`MAPPED_BYTES`] bytes of the file from there. The memory is the same for all
 /// clients, and goes when none of them holds the file. After the end of the file it is zeros, which stay
 /// out of the file. What programs change there is saved with `TREE_SYNC`, when nobody holds the file any
@@ -303,6 +303,8 @@ pub const PICKED: &[u8] = b"picked";
 pub const TREE_WALK: u32 = 66;
 /// The program is as well served with a copy of the file, so the last places are kept for others.
 pub const MAP_OR_COPY: u8 = 2;
+/// Without such a client: `ERR_GRANTS_FULL`, and a copy is as good.
+pub const MAP_IF_WRITTEN: u8 = 3;
 
 pub const MAPPED_BYTES: usize = 64 << 10;
 

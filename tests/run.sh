@@ -1992,6 +1992,7 @@ linux-lines lines pie
 linux-disk disk static
 linux-threads threads static
 linux-signals signals static
+linux-code32 code32 static
 linux-memory memory static
 linux-shared shared static
 linux-memfd memfd static

@@ -128,6 +128,9 @@ struct Thread {
     /// The GS base of a Linux program's runtime (`enter_runtime`), or 0.
     #[cfg(target_arch = "x86_64")]
     runtime_gs: u64,
+    /// For a thread of a Linux program that has asked for 32-bit code (`arch::compat`).
+    #[cfg(target_arch = "x86_64")]
+    compat: Option<arch::compat::Segments>,
     /// Where a Linux program's faults and interruptions go (`crate::upcall`).
     #[cfg(target_arch = "x86_64")]
     upcall: crate::upcall::Upcall,
@@ -159,6 +162,8 @@ impl Thread {
             tls: (0, 0),
             #[cfg(target_arch = "x86_64")]
             runtime_gs: 0,
+            #[cfg(target_arch = "x86_64")]
+            compat: None,
             #[cfg(target_arch = "x86_64")]
             upcall: crate::upcall::Upcall::NONE,
             fpu: None,
@@ -462,12 +467,34 @@ pub fn current_user_start() -> Option<(u64, u64, u64)> {
 pub fn set_current_tls(gs: bool, value: u64) {
     with(|s, c| {
         let t = s.at(c[arch::cpu_index()].current);
+        #[cfg(target_arch = "x86_64")]
         if gs {
             t.tls.1 = value;
-        } else {
-            t.tls.0 = value;
+            return load_gs(t);
+        } else if t.compat.is_some() {
+            arch::compat::forget_fs();
         }
+        let _ = gs;
+        t.tls.0 = value;
         load_tls(t);
+    })
+}
+
+/// The current thread may run 32-bit code from now on, with a data segment for it at `base`; or no
+/// longer, with `None` (`arch::compat`).
+#[cfg(target_arch = "x86_64")]
+pub fn set_compat(base: Option<u32>) {
+    with(|s, c| {
+        let t = s.at(c[arch::cpu_index()].current);
+        let mut before = t.compat.take();
+        if let Some(segments) = &mut before {
+            arch::compat::leave(segments);
+            arch::user::set_user_fs(t.tls.0);
+        }
+        t.compat = base.map(|base| arch::compat::Segments::new(base, before));
+        if let Some(segments) = &t.compat {
+            arch::compat::enter(segments, t.tls.0);
+        }
     })
 }
 
@@ -478,6 +505,13 @@ fn load_tls(t: &Thread) {
     arch::set_user_tls(t.tls.0, t.tls.1);
 }
 
+/// Only the GS base of `t`: 32-bit code (`arch::compat`) can have FS from a selector, which stays.
+#[cfg(target_arch = "x86_64")]
+fn load_gs(t: &Thread) {
+    crate::process::set_other_gs(t.runtime_gs != 0 && t.runtime_gs != t.tls.1);
+    arch::user::set_user_gs(t.tls.1);
+}
+
 /// The GS base that the current thread gets whenever it goes from the program to the runtime
 /// (`enter_runtime`); 0 for none. Checked as in `set_current_tls`.
 #[cfg(target_arch = "x86_64")]
@@ -485,7 +519,7 @@ pub fn set_runtime_gs(value: u64) {
     with(|s, c| {
         let t = s.at(c[arch::cpu_index()].current);
         t.runtime_gs = value;
-        load_tls(t);
+        load_gs(t);
     })
 }
 
@@ -498,7 +532,7 @@ pub fn enter_runtime() {
         with(|s, c| {
             let t = s.at(c[arch::cpu_index()].current);
             t.tls.1 = t.runtime_gs;
-            load_tls(t);
+            load_gs(t);
         })
     }
 }
@@ -989,11 +1023,23 @@ fn schedule_locked() {
     {
         fpu.save();
     }
+    // 32-bit code's segments go before the next thread's bases, of which they are one.
+    #[cfg(target_arch = "x86_64")]
+    if let Some(segments) = &mut s.at(cur).compat {
+        arch::compat::leave(segments);
+    }
     // The user process's syscall redirection and the thread's FS/GS base. A kernel thread uses
     // neither, so they are left as they are.
     if let Some(p) = &s.at(next).process {
         crate::process::set_current_redirect(me, p);
         load_tls(s.at(next));
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let next = s.at(next);
+        if let Some(segments) = &next.compat {
+            arch::compat::enter(segments, next.tls.0);
+        }
     }
     if let Some(fpu) = &s.at(next).fpu {
         fpu.load();

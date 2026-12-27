@@ -2,6 +2,7 @@
 
 //! From a path to a node: `path_resolution(7)`.
 
+use crate::shared::over;
 use crate::system_files::NOWHERE;
 use crate::{Errno, Files, Host, Kind, Metadata, Node, Place};
 use alloc::vec::Vec;
@@ -216,6 +217,16 @@ pub fn resolve(
         allowed(&of_folder, user, raw::X_OK)?;
         known = Some(of_folder);
         let last = names.is_empty();
+        let folder_path = || folder.steps.iter().map(|(_, name)| name.as_slice());
+        if matches!(&next, Some((_, there)) if there.kind == Kind::Folder)
+            && name.starts_with(b".")
+            && let Some(over) = over(&folder_path().collect::<Vec<_>>(), &name, user)
+            && let Ok(metadata) = host.files().metadata(over)
+        {
+            next = Some((over, metadata));
+            // The host looked in its own folder.
+            (ahead, missing) = (Vec::new().into_iter(), false);
+        }
         let Some((node, metadata)) = next else {
             if !missing {
                 return Err(Errno::EIO);

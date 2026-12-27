@@ -37,6 +37,9 @@ has 33 MB for each picture, and most programs have two or three.
    what programs put in `/run` never reaches the disk. The programs of one `linux` command or one installed app share them, and
    nobody else sees them, unlike on Linux, where all of the computer's programs do. They are gone when the command ends. There can be 4096
    names in all of them together (`ENOSPC`). `/tmp` stays on the disk, since programs keep large files there.
+8. *Added 2026-12-27:* **`/tmp/.wine-<user>` is one of these folders too.** Wine makes a file there for all memory that its processes share,
+   also for the pictures of their windows, and has no setting for another place. On the disk it would wear it, and only 6 MiB of it
+   could be mapped (ADR-0052). A program makes the folder as usual, on the disk. Only the way into it leads to memory.
 
 ## Alternatives considered
 

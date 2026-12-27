@@ -16,6 +16,8 @@ mod display;
 mod enlarge;
 
 #[cfg(any(target_os = "none", test))]
+mod app_chip;
+#[cfg(any(target_os = "none", test))]
 mod desktop;
 #[cfg(target_os = "none")]
 mod desktop_settings;
@@ -27,6 +29,9 @@ mod theme;
 mod trusted_colors;
 #[cfg(target_os = "none")]
 mod trusted_paint;
+#[cfg(any(target_os = "none", test))]
+#[cfg_attr(test, allow(dead_code))]
+mod vector;
 #[cfg(any(target_os = "none", test))]
 mod veil;
 #[cfg(any(test, all(target_os = "none", feature = "bundled-wallpaper")))]
@@ -157,7 +162,7 @@ mod target {
     use super::dock::Entry;
     use super::input::{Keyboard, Update, drain_batch};
     use super::installed_worker::{Done as InstalledDone, Worker as InstalledWorker};
-    use super::launch_focus::LaunchFocus;
+    use super::launch_focus::{CommandWindows, LaunchFocus};
     use super::launch_worker::Worker;
     use super::launcher::{Menu, MenuAction};
     use super::pixels::{BYTES, DAMAGE, Pixels, ROW};
@@ -171,6 +176,7 @@ mod target {
     use super::trusted_colors::{TRUSTED, decoration, slot_fill};
     use super::unlock_view::{Needs, Phase, Prompt};
     use super::unlock_worker::{Answer as UnlockAnswer, Worker as UnlockWorker};
+    use super::vector;
     use super::wifi_view::Panel as WifiPanel;
     use super::wifi_worker::Worker as WifiWorker;
     use super::window_store::WindowStore;
@@ -439,6 +445,7 @@ mod target {
             launch_focus: LaunchFocus::default(),
             started: super::installed::Started::EMPTY,
             started_from: [None; 8],
+            command_windows: CommandWindows::default(),
             commands: 0,
             launch: None,
             launch_app: 0,
@@ -593,6 +600,7 @@ mod target {
         super::theme::start(settings, notification);
         if let Some(m) = pixels.managed.as_mut() {
             m.desktop.sync_dock(&m.layout);
+            m.desktop.sync_chip(&m.layout);
         }
         let mut worker =
             launcher.and_then(|endpoint| match Worker::start(endpoint, notification) {
@@ -1169,6 +1177,23 @@ mod target {
                                                 menu.dismiss();
                                             }
                                             wifi_clicked |= click == Some(Click::Network);
+                                            // Not over a dialog the app has open: the
+                                            // page would stack on it.
+                                            if let Some(Click::Permissions(slot)) = click
+                                                && managed.layout.dialog_of(slot).is_none()
+                                                && let Some(app) = slots[slot]
+                                                    .as_ref()
+                                                    .and_then(|c| c.client.app())
+                                            {
+                                                compositor.picker().request_page(
+                                                    super::picker::Page {
+                                                        id: app.id,
+                                                        label: app.label,
+                                                        grants: app.grants,
+                                                        parent: Some(slot as u64),
+                                                    },
+                                                );
+                                            }
                                             // The numbers open Performance, or show
                                             // the window it has.
                                             let performance = (click == Some(Click::Usage))
@@ -1313,17 +1338,6 @@ mod target {
                                                 WindowState::Normal,
                                             );
                                         }
-                                    }
-                                    if let Action::Permissions(slot) = action
-                                        && let Some(app) =
-                                            slots[slot].as_ref().and_then(|c| c.client.app())
-                                    {
-                                        compositor.picker().request_page(super::picker::Page {
-                                            id: app.id,
-                                            label: app.label,
-                                            grants: app.grants,
-                                            parent: Some(slot as u64),
-                                        });
                                     }
                                     if let Action::State(slot, state) = action {
                                         request_state(
@@ -1601,13 +1615,6 @@ mod target {
                                 if opens {
                                     compositor.picker().opened(slot as u64, identity);
                                 }
-                                // Every launched app's window gets the
-                                // Permissions button (ADR-0037 section 5),
-                                // except the system terminal (APPS[0]),
-                                // which is part of the system, not sandboxed.
-                                managed
-                                    .layout
-                                    .set_permissions(slot, managed.launch_app != 0);
                             }
                             pixels.visible[slot] = WindowView::Normal;
                             slots[slot] = Some(connection);
@@ -1785,7 +1792,7 @@ mod target {
                 // setting changed, then hide or reveal the components.
                 if !trusted.get() {
                     // Moved windows (one per slot), then the components.
-                    let mut damage: [Option<Rect>; 13] = [None; 13];
+                    let mut damage: [Option<Rect>; 14] = [None; 14];
                     if let Some(managed) = pixels.managed.as_deref_mut() {
                         let count = slots.len().min(8);
                         for (slot, moved) in damage[..count].iter_mut().enumerate() {
@@ -2361,6 +2368,7 @@ mod target {
             connection.endpoint.bind(Some((notification, bit)))?;
             managed.linux |= 1 << slot;
             managed.started_from[slot] = managed.launch_focus.opened(ticket, slot);
+            managed.command_windows.opened(ticket, slot);
             managed.started.opened(ticket, slot);
             if managed.started.app(slot).is_some() {
                 let app = super::picker::AppIdentity::installed(ticket);
@@ -3354,9 +3362,12 @@ mod target {
         launch_focus: LaunchFocus,
         /// Which windows are of installed apps.
         started: super::installed::Started,
-        /// The terminal window that gets the focus back when the window of
-        /// a Linux program closes that got it from there.
+        /// The terminal window, or the window of the same command, that gets
+        /// the focus back when the window of a Linux program closes that got
+        /// it from there.
         started_from: [Option<usize>; 8],
+        /// Which command the windows of Linux programs are of.
+        command_windows: CommandWindows,
         /// Commands of terminal windows so far, each with its own ticket.
         commands: u64,
         /// The slot reserved for the launch in progress.
@@ -3633,7 +3644,7 @@ mod target {
 
         /// Desktop component rects whose move needs a repaint, including
         /// the Apps menu, which follows its button.
-        fn component_rects(&self) -> [Rect; 6] {
+        fn component_rects(&self) -> [Rect; 7] {
             let apps = self.desktop.apps_rect();
             let menu = self
                 .menu
@@ -3642,8 +3653,8 @@ mod target {
                 .map_or(Rect(0, 0, 0, 0), |menu| {
                     menu.menu_rect(apps, self.desktop.output())
                 });
-            let [a, b, c, d, e] = self.desktop.rects();
-            [a, b, c, d, e, menu]
+            let [a, b, c, d, e, f] = self.desktop.rects();
+            [a, b, c, d, e, f, menu]
         }
 
         /// The start menu tree (ADR-0031 section 2): groups on the left,
@@ -3878,9 +3889,6 @@ mod target {
         #[cfg(feature = "test-latency")]
         meter: super::latency::Meter,
     }
-
-    /// Width of the trusted marker at the left of a trusted title bar.
-    const TRUSTED_MARK: u32 = 6;
 
     impl NativePixels<'_> {
         fn repaint_pointer_damage(
@@ -4218,126 +4226,68 @@ mod target {
                     let selected = palette();
                     let colours = decoration(trusted, &selected);
                     let title_bg = if focused {
-                        colours.surface_raised
-                    } else {
                         colours.surface
-                    };
-                    // Reuse the same background for icon holes. Trusted
-                    // titles never consult a wallpaper or theme wash.
-                    let background = |rect: Rect| -> Result<bool, Error> {
-                        if trusted {
-                            let Rect(x, y, w, h) = rect;
-                            display.fill_rect(x, y, w, h, title_bg)?;
-                            Ok(false)
-                        } else {
-                            managed
-                                .desktop
-                                .panel(display, rect, super::desktop::TITLE, title_bg)
-                        }
-                    };
-                    background(Rect(x, y, width, TITLE))?;
-                    if focused && !trusted {
-                        display.fill_rect(x, y + TITLE - 2, width, 2, selected.accent)?;
-                    }
-                    let buttons = managed.layout.buttons(slot);
-                    let hover = managed.title_hover().filter(|h| h.0 == slot);
-                    let hot = hover.map(|h| h.1);
-                    if let Some((_, index, Rect(left, top, w, _))) = hover {
-                        let fill = if index == 0 {
-                            colours.error
-                        } else {
-                            colours.accent
-                        };
-                        display.fill_rect(left + 1, top + 3, w - 2, 17, fill)?;
-                    }
-                    // The palette guarantees both hover fills contrast with background.
-                    let ink = |index| {
-                        if hot == Some(index) {
-                            colours.background
-                        } else {
-                            colours.text
-                        }
-                    };
-                    if managed.layout.maximizable(slot) {
-                        // Maximize: a box, or two stacked boxes to restore.
-                        let left = x + width - 28;
-                        let outline = |x: u32, y: u32, w: u32, h: u32| {
-                            let colour = ink(1);
-                            display.fill_rect(x, y, w, 1, colour)?;
-                            display.fill_rect(x, y + h - 1, w, 1, colour)?;
-                            display.fill_rect(x, y, 1, h, colour)?;
-                            display.fill_rect(x + w - 1, y, 1, h, colour)
-                        };
-                        if managed.layout.state(slot) == WindowState::Normal {
-                            outline(left, y + 7, 9, 9)?;
-                        } else {
-                            outline(left + 2, y + 5, 7, 7)?;
-                            if hot == Some(1) {
-                                display.fill_rect(left, y + 9, 7, 7, colours.accent)?;
-                            } else {
-                                background(Rect(left, y + 9, 7, 7))?;
-                            }
-                            outline(left, y + 9, 7, 7)?;
-                        }
-                    }
-                    if trusted {
-                        // The trusted marker: an accent bar and the
-                        // word "System" in the accent (never colour
-                        // alone, ADR-0024 section 4), which no app
-                        // can put in a title bar.
-                        display.fill_rect(x, y, TRUSTED_MARK, TITLE, TRUSTED.accent)?;
-                        let mark = super::i18n::text("window-trusted-mark");
-                        let room = managed.layout.title_room(slot, TRUSTED_MARK + 4);
-                        let mark_width = (mark.chars().count() as u32 * 8 + 8).min(room);
-                        display.text_in(
-                            x + TRUSTED_MARK + 4,
-                            y + 4,
-                            mark_width,
-                            mark,
-                            TRUSTED.accent,
-                        )?;
-                        display.text_in(
-                            x + TRUSTED_MARK + 4 + mark_width,
-                            y + 4,
-                            room - mark_width,
-                            title,
-                            TRUSTED.text,
-                        )?;
                     } else {
-                        display.text_in(
-                            x + 4,
-                            y + 4,
-                            managed.layout.title_room(slot, 4),
-                            title,
-                            colours.text,
-                        )?;
+                        colours.background
+                    };
+                    let bar = Rect(x, y, width, TITLE);
+                    // Trusted titles never consult a wallpaper or theme wash.
+                    if trusted {
+                        display.fill_rect(x, y, width, TITLE, title_bg)?;
+                    } else {
+                        managed
+                            .desktop
+                            .panel(display, bar, super::desktop::TITLE, title_bg)?;
                     }
-                    if buttons >= 2 {
-                        let minimize = managed.layout.minimize_index(slot);
-                        display.fill_rect(
-                            x + width - (minimize + 1) * 16 + 4,
-                            y + 14,
-                            8,
-                            2,
-                            ink(minimize),
-                        )?;
+                    // High Contrast has one colour for both: a line shows the focus there.
+                    if focused && !trusted && colours.surface == colours.background {
+                        display.fill_rect(x, y + TITLE - 2, width, 2, colours.accent)?;
                     }
-                    if managed.layout.has_permissions(slot) {
-                        // A padlock: the app's Permissions page
-                        // (ADR-0037 section 5), drawn here so no app
-                        // can hide or fake it.
-                        let left = x + width - buttons * 16 + 4;
-                        let ink = colours.text;
-                        display.fill_rect(left, y + 10, 9, 7, ink)?;
-                        display.fill_rect(left + 1, y + 5, 1, 5, ink)?;
-                        display.fill_rect(left + 7, y + 5, 1, 5, ink)?;
-                        display.fill_rect(left + 2, y + 4, 5, 1, ink)?;
-                        background(Rect(left + 4, y + 12, 1, 3))?;
-                    }
-                    for row in 0..8 {
-                        for dx in [row, 7 - row] {
-                            display.fill_rect(x + width - 12 + dx, y + 8 + row, 2, 1, ink(0))?;
+                    let (bright, quiet) = (colours.text_bright, colours.menu_hint());
+                    let text = if focused { bright } else { quiet };
+                    let hot = managed
+                        .title_hover()
+                        .and_then(|(at, index, _)| (at == slot).then_some(index));
+                    let layout = &managed.layout;
+                    for index in 0..layout.buttons(slot) {
+                        let Some(round) = layout.button_rect(slot, index) else {
+                            continue;
+                        };
+                        let sign = match index {
+                            0 => vector::CLOSE,
+                            i if i == layout.minimize_index(slot) => vector::MINIMIZE,
+                            _ if layout.state(slot) == WindowState::Normal => vector::MAXIMIZE,
+                            _ => vector::RESTORE,
+                        };
+                        // The palette guarantees that both hover fills contrast with
+                        // background, and text with the raised surface.
+                        let (fill, ink) = match (hot == Some(index), index) {
+                            (true, 0) => (Some(colours.error), colours.background),
+                            (true, _) => (Some(colours.accent), colours.background),
+                            _ if focused => (Some(colours.surface_raised), text),
+                            _ => (None, text),
+                        };
+                        if let Some(fill) = fill {
+                            display.shape(round, vector::DISC, fill);
                         }
+                        display.shape(round, sign, ink);
+                    }
+                    let (start, room) = layout.title_room(slot);
+                    if trusted {
+                        // The trusted marker: the word "System" in the
+                        // system's gold (never colour alone, ADR-0024
+                        // section 4), which no app can put in a title bar.
+                        let mark = super::i18n::text("window-trusted-mark");
+                        let mark_width = Display::title_width(mark).min(room);
+                        display.title(Rect(x + start, y, mark_width, TITLE), mark, TRUSTED.accent);
+                        let next = (mark_width + 12).min(room);
+                        display.title(Rect(x + start + next, y, room - next, TITLE), title, text);
+                    } else {
+                        // In the middle of the window, or as near as the buttons allow.
+                        let length = Display::title_width(title).min(room);
+                        let left =
+                            (width.saturating_sub(length) / 2).clamp(start, start + room - length);
+                        display.title(Rect(x + left, y, length, TITLE), title, text);
                     }
                 }
                 let y = y + bar;
@@ -4439,10 +4389,12 @@ mod target {
             let Some(managed) = self.managed.as_mut() else {
                 return Ok(());
             };
-            match managed.desktop.sync_dock(&managed.layout) {
-                Some(rect) => self.repaint_managed(rect),
-                None => Ok(()),
+            let dock = managed.desktop.sync_dock(&managed.layout);
+            let [old, new] = managed.desktop.sync_chip(&managed.layout);
+            for rect in [dock, old, new].into_iter().flatten() {
+                self.repaint_managed(rect)?;
             }
+            Ok(())
         }
 
         /// Lay the desktop out for the scale in the settings, if that is another than the one in
@@ -4763,14 +4715,22 @@ mod target {
                 let before = (managed.layout.focus(), managed.layout.order());
                 if view == WindowView::Closed {
                     managed.layout.remove(slot);
-                    if let Some(terminal) = managed.started_from[slot].take()
-                        && before.0 == Some(slot)
-                        && !managed.layout.minimized(terminal)
-                    {
-                        managed.layout.focus_window(terminal);
+                    let from = managed.started_from[slot].take();
+                    if before.0 == Some(slot) {
+                        let windows = &managed.command_windows;
+                        managed.launch_focus.passed_on(slot, windows, from);
+                        if let Some(from) = from
+                            && !managed.layout.minimized(from)
+                        {
+                            managed.layout.focus_window(from);
+                        }
                     }
-                    for from in &mut managed.started_from {
-                        *from = from.filter(|&terminal| terminal != slot);
+                    managed.command_windows.closed(slot);
+                    // Those that got it from this one give it back further.
+                    for other in &mut managed.started_from {
+                        if *other == Some(slot) {
+                            *other = from;
+                        }
                     }
                     managed.launch_focus.closed(slot);
                     managed.desktop.dock_apps[slot] = None;
@@ -5003,7 +4963,15 @@ mod target {
                 let trusted_front = focused
                     .0
                     .is_some_and(|front| managed.trusted & (1 << front) != 0);
+                let own = focused
+                    .0
+                    .filter(|&front| new && managed.command_windows.together(front, slot));
+                managed.command_windows.drawn(slot);
+                if own.is_some() {
+                    managed.started_from[slot] = own;
+                }
                 let focus = managed.launch_focus.first_frame(slot, trusted_front)
+                    || own.is_some()
                     || (new && managed.trusted & (1 << slot) != 0);
                 if focus {
                     managed.layout.focus_window(slot);

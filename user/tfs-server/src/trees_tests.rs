@@ -6,11 +6,11 @@ use super::*;
 use crate::files::{Disk, Service as Channel};
 use crate::protocol::{
     ERR_BUSY, ERR_DENIED, ERR_GRANTS_FULL, ERR_LOST, ERR_MALFORMED, ERR_REVOKED, GRANT, KIND_FILE,
-    MAP_OR_COPY, PICKED, PICKED_FILE, RIGHT_READ, RIGHT_WRITE, SHARED_BYTES, TREE_ADD_NAME,
-    TREE_CLOSE_DOOR, TREE_CREATE, TREE_CREATE_LINK, TREE_DOOR, TREE_DOOR_FILE, TREE_HOLD,
-    TREE_IN_USE, TREE_LIST, TREE_LOOKUP, TREE_MAP, TREE_MODIFIED, TREE_PAGES, TREE_PERMISSIONS,
-    TREE_PICKS, TREE_READ, TREE_READ_SHARED, TREE_RELEASE, TREE_REMOVE, TREE_RENAME, TREE_SIZE,
-    TREE_SPACE, TREE_STAT, TREE_SYNC, TREE_WALK, TREE_WRITE,
+    MAP_IF_WRITTEN, MAP_OR_COPY, PICKED, PICKED_FILE, RIGHT_READ, RIGHT_WRITE, SHARED_BYTES,
+    TREE_ADD_NAME, TREE_CLOSE_DOOR, TREE_CREATE, TREE_CREATE_LINK, TREE_DOOR, TREE_DOOR_FILE,
+    TREE_HOLD, TREE_IN_USE, TREE_LIST, TREE_LOOKUP, TREE_MAP, TREE_MODIFIED, TREE_PAGES,
+    TREE_PERMISSIONS, TREE_PICKS, TREE_READ, TREE_READ_SHARED, TREE_RELEASE, TREE_REMOVE,
+    TREE_RENAME, TREE_SIZE, TREE_SPACE, TREE_STAT, TREE_SYNC, TREE_WALK, TREE_WRITE,
 };
 use crate::service::doors::{MAX_DOOR_FILES, MAX_DOORS};
 use crate::service::kept::Lent;
@@ -1243,7 +1243,14 @@ fn programs_that_only_read_leave_room_for_others() {
     assert!(matches!(map(&shared, 0, file, 0, MAP_OR_COPY), Ok(None)));
     assert!(map(&shared, 0, file, last * PART, false).is_ok());
     assert!(map(&shared, 0, file, (last + 1) * PART, true).is_ok());
-    assert_eq!(map(&shared, 0, file, 0, 3).err(), Some(ERR_MALFORMED));
+    assert_eq!(map(&shared, 0, file, 0, 4).err(), Some(ERR_MALFORMED));
+    // A program that wants a copy only gets the memory of a part that others may change.
+    let changing = |part: u64| map(&shared, 0, file, part * PART, MAP_IF_WRITTEN).err();
+    let none = Some(ERR_GRANTS_FULL);
+    assert_eq!(
+        [0, last, last + 1, last + 2].map(changing),
+        [none, none, None, none]
+    );
 }
 
 #[test]

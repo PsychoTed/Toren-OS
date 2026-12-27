@@ -43,8 +43,12 @@ pub struct Thread {
     /// While it is not the current thread; else it is in `Process::signals`.
     pub own: Own,
     pub bases: Bases,
+    /// Where its segment for 32-bit code begins, if it asked for one (`set_thread_area`).
+    pub data32: Option<u32>,
     /// The instruction that reaches into a next page that was not executable, if that was the last one.
     pub crosses: Option<u64>,
+    /// Where it was sent back to a page that another thread had just made its program's own, if that was its last fault.
+    pub retried: Option<u64>,
     /// Number, error code and address of the last exception.
     pub trap: [u64; 3],
     /// Short name (`prctl`), padded with zeroes.
@@ -166,7 +170,9 @@ impl Thread {
             number,
             own: Own::new(),
             bases: Bases::default(),
+            data32: None,
             crosses: None,
+            retried: None,
             trap: [0; 3],
             name,
             clear: 0,

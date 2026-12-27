@@ -332,7 +332,12 @@ impl Process {
         host.interrupt_at(self.alarm.deadline);
         let restored = host
             .set_extended_state(&extended.bytes)
-            .and_then(|()| host.set_bases(self.thread.bases));
+            .and_then(|()| host.set_bases(self.thread.bases))
+            .and_then(|()| {
+                self.thread
+                    .data32
+                    .map_or(Ok(()), |base| host.set_data32(base))
+            });
         let outcome = match restored {
             Ok(()) => self.finish(host, registers, raw::__NR_vfork, Ok(child.into())),
             Err(_) => Outcome::Killed(raw::SIGSEGV),
@@ -430,6 +435,11 @@ impl Process {
             child.signals.first = true;
         }
         child.thread.clear = clear;
+        if let Some(base) = child.thread.data32
+            && host.set_data32(base).is_err()
+        {
+            child.thread.data32 = None;
+        }
         if stack != 0 {
             registers.rsp = stack;
         }
@@ -628,6 +638,7 @@ impl Process {
         self.signals.forget_handlers();
         self.rights.after_exec();
         self.thread.bases = Bases::default();
+        self.thread.data32 = None;
         host.set_bases(self.thread.bases)?;
         // They were addresses in the old memory.
         self.thread.clear = 0;

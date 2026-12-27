@@ -10,9 +10,9 @@
 //! - There is no way back through the kernel. The runtime loads the program's registers itself, in
 //!   user mode, so the kernel never takes a register, a selector or flags from memory that a
 //!   program can write.
-//! - The kernel changes three registers of the interrupted thread, and nothing else: `rip` becomes
-//!   the handler, which was checked to be in the user half, `rdi` the area, and the flags lose what
-//!   no program may have. Then the thread leaves by the same way as after any interrupt.
+//! - The kernel changes few registers of the interrupted thread: `rip` becomes the handler, which was
+//!   checked to be in the user half, `rdi` the area, CS and SS those of 64-bit code, and the flags lose
+//!   what no program may have. Then the thread leaves by the same way as after any interrupt.
 //! - Nothing is delivered while the runtime's own code runs. So a fault in the handler ends the
 //!   process, handlers never nest, and the area is never written while the handler reads it.
 //! - The area is written with the program's own rights (`copy_to_user`). If that fails, the process
@@ -20,6 +20,7 @@
 
 #![deny(clippy::arithmetic_side_effects)] // DOS-229
 
+use crate::arch::gdt::{USER_CS, USER_DS};
 use crate::arch::idt::Frame;
 use crate::process::{Personality, Process, UserFault};
 use crate::syscall::{INVALID_ARGUMENT, NOT_SUPPORTED, OK};
@@ -31,8 +32,9 @@ const END: u64 = 2;
 
 /// What the area says when no exception but another thread is the cause.
 const INTERRUPTED: u64 = 0x100;
-/// Words in the area: 16 registers, `rip`, `rflags`, the cause, the error code and the address.
-const WORDS: usize = 21;
+/// Words in the area: 16 registers, `rip`, `rflags`, CS and SS of 32-bit code, the cause, the error code
+/// and the address.
+const WORDS: usize = 22;
 const BYTES: usize = WORDS * 8;
 const PAGE_FAULT: u64 = 14;
 
@@ -111,9 +113,11 @@ pub fn on_interrupt(f: &mut Frame) {
 
 /// Write the registers to the area and let the thread go on in the handler.
 fn deliver(f: &mut Frame, p: &Process, (entry, area): (u64, u64), [cause, error, address]: [u64; 3]) -> bool {
+    // 0 for 64-bit code. SS says nothing there, but in 32-bit code it is one of the program's registers.
+    let code32 = if f.cs == u64::from(USER_CS) { 0 } else { f.cs | f.ss << 16 };
     let words: [u64; WORDS] = [
         f.rax, f.rbx, f.rcx, f.rdx, f.rsi, f.rdi, f.rbp, f.rsp, f.r8, f.r9, f.r10, f.r11, f.r12, f.r13, f.r14,
-        f.r15, f.rip, f.rflags, cause, error, address,
+        f.r15, f.rip, f.rflags, code32, cause, error, address,
     ];
     let mut bytes = [0; BYTES];
     for (to, word) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(words) {
@@ -124,6 +128,8 @@ fn deliver(f: &mut Frame, p: &Process, (entry, area): (u64, u64), [cause, error,
     }
     f.rip = entry;
     f.rdi = area;
+    // The runtime is 64-bit code.
+    (f.cs, f.ss) = (u64::from(USER_CS), u64::from(USER_DS));
     f.rflags = crate::arch::user::entry_flags(f.rflags);
     crate::sched::enter_runtime();
     true

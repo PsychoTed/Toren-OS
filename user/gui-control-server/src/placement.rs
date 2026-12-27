@@ -2,7 +2,9 @@
 
 use toren_gui_proto::{SizeSpec, WindowState};
 
-pub const TITLE: u32 = 24;
+/// Height of the title bar that the compositor draws (ADR-0070).
+/// A multiple of 4, so it is whole pixels at every step of the display scale.
+pub const TITLE: u32 = 40;
 /// Rows above and below the work area kept free for the default row of
 /// desktop components (ADR-0031 section 1): an 8-pixel margin, a 24-pixel
 /// component and another 8-pixel margin. Windows stay between them; a
@@ -24,8 +26,11 @@ const GRIP: u32 = 8;
 pub const FRAME: u32 = 6;
 /// Two presses on a title bar within this time are a double click.
 const DOUBLE_CLICK_NS: u64 = 500_000_000;
-/// Width of one title-bar button.
-const BUTTON: u32 = 16;
+/// Room for one title-bar button. The round button in its middle is [`DISC`] wide.
+const BUTTON: u32 = 34;
+pub const DISC: u32 = 26;
+/// Between the last button's room and the window's right edge.
+const EDGE: u32 = 6;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Point(pub u32, pub u32);
@@ -96,8 +101,6 @@ enum Control {
     Close,
     Maximize,
     Minimize,
-    /// The app's Permissions page (ADR-0037 section 5).
-    Permissions,
 }
 
 #[derive(Clone, Copy)]
@@ -132,8 +135,6 @@ pub enum Action {
     Resize(usize, Frame),
     /// The user asked for this state (title-bar button or double click).
     State(usize, WindowState),
-    /// The user asked for the window's app's Permissions page.
-    Permissions(usize),
 }
 
 /// A window's normal frame at another scale, for when that one comes back.
@@ -175,9 +176,6 @@ pub struct Placement {
     /// Trusted system dialogs (ADR-0037): normal windows with only a close
     /// button and no dock entry, with or without a parent window.
     dialogs: [bool; SLOTS],
-    /// Windows of launched apps: a title-bar button opens the app's
-    /// Permissions page (drawn by the compositor, so no app can hide it).
-    permissions: [bool; SLOTS],
 }
 
 /// Between a window and one that opens beside it.
@@ -221,7 +219,6 @@ impl Placement {
             autohide: false,
             modal: [None; SLOTS],
             dialogs: [false; SLOTS],
-            permissions: [false; SLOTS],
         })
     }
 
@@ -605,39 +602,50 @@ impl Placement {
     }
 
     /// The title-bar buttons from the right: close, then maximize (if
-    /// [`maximizable`](Self::maximizable)), then minimize, then the
-    /// Permissions button for a launched app's window. A modal dialog only
-    /// closes: it goes away with its parent, not to the dock.
+    /// [`maximizable`](Self::maximizable)), then minimize. A modal
+    /// dialog only closes: it goes away with its parent, not to the dock. A
+    /// narrow window has only as many as fit, from the right.
     pub fn buttons(&self, slot: usize) -> u32 {
-        if self.dialogs[slot] {
+        let wanted = if self.dialogs[slot] {
             1
         } else {
-            2 + u32::from(self.maximizable(slot)) + u32::from(self.permissions[slot])
-        }
+            2 + u32::from(self.maximizable(slot))
+        };
+        wanted.min(self.extent(slot).0.saturating_sub(EDGE) / BUTTON)
     }
 
-    /// Four controls can consume the whole minimum width (GUI-158).
-    pub fn title_room(&self, slot: usize, margin: u32) -> u32 {
-        self.extent(slot)
-            .0
-            .saturating_sub(margin + self.buttons(slot) * BUTTON)
+    /// Where the title may be, from the window's left edge: a start and a
+    /// width. The buttons can take the whole minimum width (GUI-158).
+    pub fn title_room(&self, slot: usize) -> (u32, u32) {
+        let buttons = EDGE + self.buttons(slot) * BUTTON;
+        let margin = 14;
+        (
+            margin,
+            self.extent(slot).0.saturating_sub(buttons + margin + 8),
+        )
+    }
+
+    /// The round button number `index` from the right, on the screen.
+    pub fn button_rect(&self, slot: usize, index: u32) -> Option<crate::rect::Rect> {
+        let Point(x, y) = self.origin(slot).filter(|_| index < self.buttons(slot))?;
+        let right = (x + self.extent(slot).0).checked_sub(EDGE + index * BUTTON)?;
+        Some(crate::rect::Rect(
+            right - (BUTTON + DISC) / 2,
+            y + (TITLE - DISC) / 2,
+            DISC,
+            DISC,
+        ))
+    }
+
+    /// Which button's room is `from_right` pixels from the window's right edge.
+    fn button_at(from_right: u32) -> u32 {
+        // The corner belongs to the close button, so a quick throw of the pointer hits it.
+        from_right.saturating_sub(EDGE) / BUTTON
     }
 
     /// The position of the minimize button from the right (0 is close).
     pub fn minimize_index(&self, slot: usize) -> u32 {
         1 + u32::from(self.maximizable(slot))
-    }
-
-    /// Whether the window has a Permissions button (the leftmost).
-    pub fn has_permissions(&self, slot: usize) -> bool {
-        self.permissions[slot] && !self.dialogs[slot]
-    }
-
-    /// Give a launched app's window its Permissions button.
-    pub fn set_permissions(&mut self, slot: usize, on: bool) {
-        if let Some(flag) = self.permissions.get_mut(slot) {
-            *flag = on;
-        }
     }
 
     /// Whether the window is a modal dialog for another window.
@@ -750,7 +758,6 @@ impl Placement {
     pub fn remove(&mut self, slot: usize) {
         self.windows[slot] = None;
         self.dialogs[slot] = false;
-        self.permissions[slot] = false;
         // A closed dialog gives the focus back to its parent.
         if let Some(parent) = self.modal[slot].take()
             && self.focus == Some(slot)
@@ -1023,8 +1030,6 @@ impl Placement {
                     self.minimize(slot);
                     Action::None
                 }
-                Control::Permissions if self.dialog_of(slot).is_some() => Action::None,
-                Control::Permissions => Action::Permissions(slot),
             };
         }
         let Point(x, y) = self.cursor;
@@ -1228,19 +1233,12 @@ impl Placement {
         }
         let slot = self.hit()?;
         let control = self.control(slot)?;
-        if control == Control::Permissions
-            || (self.left_down && self.armed != Some((slot, control)))
-        {
+        if self.left_down && self.armed != Some((slot, control)) {
             return None;
         }
-        let Point(x, y) = self.origin(slot)?;
-        let right = x + self.extent(slot).0;
-        let index = (right - self.cursor.0 - 1) / BUTTON;
-        Some((
-            slot,
-            index,
-            crate::rect::Rect(right - (index + 1) * BUTTON, y, BUTTON, TITLE),
-        ))
+        let right = self.origin(slot)?.0 + self.extent(slot).0;
+        let index = Self::button_at(right - self.cursor.0 - 1);
+        Some((slot, index, self.button_rect(slot, index)?))
     }
 
     fn control(&self, slot: usize) -> Option<Control> {
@@ -1248,15 +1246,17 @@ impl Placement {
         let Point(left, top) = self.origin(slot)?;
         let width = self.limits[slot].extent.0;
         let buttons = self.buttons(slot);
-        if y >= top + self.title_height(slot) || x < left + width - buttons * BUTTON {
+        if y >= top + self.title_height(slot) || x < left {
             return None;
         }
-        let index = (left + width - x - 1) / BUTTON;
+        let index = Self::button_at((left + width).checked_sub(x + 1)?);
+        if index >= buttons {
+            return None;
+        }
         Some(match index {
             0 => Control::Close,
             i if i == self.minimize_index(slot) => Control::Minimize,
-            i if i < self.minimize_index(slot) => Control::Maximize,
-            _ => Control::Permissions,
+            _ => Control::Maximize,
         })
     }
 
@@ -1285,6 +1285,7 @@ impl Placement {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rect::Rect;
 
     #[test]
     fn a_linux_window_opens_beside_and_above_without_the_focus() {
@@ -1374,7 +1375,7 @@ mod tests {
     }
 
     #[test]
-    fn four_controls_leave_no_label_at_minimum_width() {
+    fn three_controls_leave_no_label_at_minimum_width() {
         let mut layout = Placement::new(800, 600, 1).unwrap();
         layout.set_limits(
             0,
@@ -1384,10 +1385,14 @@ mod tests {
             },
         );
         layout.open(0);
-        layout.set_permissions(0, true);
-        assert_eq!(layout.buttons(0), 4);
-        assert_eq!(layout.title_room(0, 4), 0);
-        assert_eq!(layout.title_room(0, 10), 0);
+        // Three are wanted: only the close button has room, and the title none.
+        assert_eq!(layout.buttons(0), 1);
+        assert!(layout.button_rect(0, 0).is_some());
+        assert_eq!(layout.button_rect(0, 1), None);
+        assert!(layout.title_room(0).1 < 8);
+        let Point(x, y) = layout.origin(0).unwrap();
+        layout.cursor = Point(x + 4, y + 8);
+        assert!(layout.control(0).is_none());
     }
 
     #[test]
@@ -1397,46 +1402,29 @@ mod tests {
         let Point(x, y) = layout.origin(0).unwrap();
         layout.cursor = Point(x + WIDTH - 1, y + 8);
         assert_eq!(layout.title_hover().unwrap().1, 0);
-        layout.motion(0, -16);
+        // The close button reaches the corner; the disc in it does not.
+        let Rect(left, _, size, _) = layout.title_hover().unwrap().2;
+        assert_eq!((left + size, size), (x + WIDTH - 10, DISC));
+        layout.motion(0, -(EDGE as i32 + BUTTON as i32));
         assert_eq!(layout.title_hover().unwrap().1, 1);
-        layout.motion(0, -16);
+        layout.motion(0, -(BUTTON as i32));
         assert!(layout.title_hover().is_none());
-        layout.motion(0, 32);
-        layout.motion(1, 16);
+        layout.motion(0, 2 * BUTTON as i32);
+        layout.motion(1, TITLE as i32);
         assert!(layout.title_hover().is_none());
     }
 
     #[test]
-    fn a_launched_apps_window_has_a_permissions_button_left_of_minimize() {
+    fn a_dialog_has_only_a_close_button() {
         let mut desktop = Placement::new(800, 600, 3).unwrap();
         desktop.open(0);
         assert_eq!(desktop.buttons(0), 2);
-        desktop.set_permissions(0, true);
-        assert!(desktop.has_permissions(0));
-        assert_eq!(desktop.buttons(0), 3);
         assert_eq!(desktop.minimize_index(0), 1);
-        let Point(left, top) = desktop.origin(0).unwrap();
-        let width = desktop.limits[0].extent.0;
-        let click = |desktop: &mut Placement, index: u32| {
-            let Point(x, y) = desktop.cursor;
-            desktop.motion(0, (left + width - index * BUTTON - 8) as i32 - x as i32);
-            desktop.motion(1, (top + 4) as i32 - y as i32);
-            desktop.button(true);
-            desktop.button(false)
-        };
-        assert_eq!(click(&mut desktop, 2), Action::Permissions(0));
-        // With a dialog open over it, the button does nothing (the page
-        // would stack on the dialog).
         desktop.open(1);
         desktop.set_modal(1, Some(0));
-        assert_eq!(click(&mut desktop, 2), Action::None);
-        // A dialog never has one; the flag goes with the window.
-        desktop.set_permissions(1, true);
-        assert!(!desktop.has_permissions(1));
         assert_eq!(desktop.buttons(1), 1);
         desktop.remove(1);
-        desktop.remove(0);
-        assert!(!desktop.has_permissions(0));
+        assert_eq!(desktop.buttons(0), 2);
     }
 
     #[test]
@@ -1446,13 +1434,13 @@ mod tests {
         // Over the title bar of window 0 at (16, 56): not content.
         desktop.motion(0, 40);
         desktop.motion(1, 60);
-        assert_eq!(desktop.relative(0), Some((24, -20)));
+        assert_eq!(desktop.relative(0), Some((24, 4 - TITLE as i32)));
         desktop.button(true);
         assert_eq!(desktop.focus(), Some(0));
         // Dragging the title bar: nothing is under the pointer.
         assert_eq!(desktop.content_under(), None);
         desktop.button(false);
-        desktop.motion(1, 30);
+        desktop.motion(1, TITLE as i32 + 6);
         assert_eq!(desktop.content_under(), Some(0));
         assert_eq!(desktop.relative(0), Some((24, 10)));
         desktop.open(1);
@@ -1512,17 +1500,19 @@ mod tests {
         desktop.resizable_default(Point(640, 400), Point(WIDTH, HEIGHT), Point(960, 640));
         desktop.open(0);
         desktop.motion(0, 657);
-        desktop.motion(1, 481);
+        desktop.motion(1, 56 + TITLE as i32 + 401);
         desktop.button(true);
         desktop.motion(0, 1000);
         desktop.motion(1, 1000);
+        // Whole rows of text.
+        let room = 600 - BOTTOM_ROW - GRIP - TITLE - 56 - HEIGHT;
         assert_eq!(
             desktop.button(false),
             Action::Resize(
                 0,
                 Frame {
                     origin: Point(16, 56),
-                    extent: Point(776, 464),
+                    extent: Point(776, HEIGHT + room / 16 * 16),
                 }
             )
         );
@@ -1601,9 +1591,9 @@ mod tests {
         desktop.motion(0, 300);
         desktop.motion(1, 66);
         desktop.button(true);
-        desktop.motion(1, 64);
+        desktop.motion(1, 48);
         desktop.button(false);
-        assert_eq!(desktop.origin(0), Some(Point(16, 120)));
+        assert_eq!(desktop.origin(0), Some(Point(16, 104)));
         desktop.motion(1, -18);
         assert_eq!(desktop.resize_cursor(), Some((0, -1)));
         desktop.button(true);
@@ -1613,7 +1603,7 @@ mod tests {
         };
         assert!(frame.origin.1 >= TOP_ROW + GRIP, "{frame:?}");
         assert_eq!(frame.origin, Point(16, 56));
-        assert_eq!(frame.origin.1 + frame.extent.1 + TITLE, 120 + 400 + TITLE);
+        assert_eq!(frame.origin.1 + frame.extent.1 + TITLE, 104 + 400 + TITLE);
     }
 
     #[test]
@@ -1628,7 +1618,10 @@ mod tests {
         desktop.motion(0, 799);
         desktop.motion(1, 599);
         desktop.button(false);
-        assert_eq!(desktop.origin(0), Some(Point(160, 136)));
+        assert_eq!(
+            desktop.origin(0),
+            Some(Point(160, 600 - BOTTOM_ROW - 400 - TITLE))
+        );
         assert!(Placement::with_extent(639, 600, 2, extent).is_none());
     }
 
@@ -1680,7 +1673,7 @@ mod tests {
         assert_eq!(desktop.order().last(), Some(&0));
 
         // Minimize with the title-bar button.
-        desktop.motion(0, 160);
+        desktop.motion(0, 192 - 4 - (EDGE + BUTTON) as i32 - 8);
         desktop.button(true);
         assert!(desktop.origin(0).is_some());
         desktop.button(false);
@@ -1704,7 +1697,7 @@ mod tests {
         assert!(!desktop.minimized(0));
 
         // Close needs press and release on the same button. The cursor is
-        // at (198, 72), on the minimize button of the window at (34, 68).
+        // at (178, 72), on the minimize button of the window at (34, 68).
         desktop.motion(0, 22);
         assert_eq!(desktop.button(true), Action::None);
         desktop.motion(0, -20);
@@ -1934,13 +1927,13 @@ mod tests {
         // An app with a maximum: maximize stops at it and full screen is
         // refused.
         let mut bounded = Placement::with_extent(1024, 768, 2, Point(640, 400)).unwrap();
-        bounded.set_limits(0, bounded.fit(spec((640, 400), (192, 80), (960, 640))));
+        bounded.set_limits(0, bounded.fit(spec((640, 400), (192, 80), (960, 620))));
         bounded.open(0);
         assert_eq!(
             bounded
                 .state_frame(0, WindowState::Maximized)
                 .map(|f| f.extent),
-            Some(Point(960, 640))
+            Some(Point(960, 620))
         );
         assert_eq!(bounded.state_frame(0, WindowState::Fullscreen), None);
         // A window without a size wish (the terminal) has no maximum of
@@ -2021,7 +2014,7 @@ mod tests {
             }
         }
         // As large as there is room for, and the terminal in its own size.
-        assert_eq!(desktop.extent(0), Point(600, 420));
+        assert_eq!(desktop.extent(0), Point(600, 444 - TITLE));
         assert_eq!(desktop.extent(1), before[1].extent);
         // The user moves one of them.
         put(&mut desktop, 1, Point(300, 48));
@@ -2145,8 +2138,8 @@ mod tests {
     #[test]
     fn the_maximize_button_and_a_double_click_toggle_maximize() {
         let mut desktop = one_window();
-        // Buttons from the right: close, maximize, minimize (16 px each).
-        desktop.motion(0, 16 + 640 - 24);
+        // Buttons from the right: close, maximize, minimize ([`BUTTON`] each).
+        desktop.motion(0, 16 + 640 - (EDGE + BUTTON) as i32 - 8);
         desktop.motion(1, 60);
         desktop.button(true);
         assert_eq!(

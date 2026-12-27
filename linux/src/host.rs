@@ -866,6 +866,18 @@ pub trait Host {
         let _ = (addr, len, prot, file);
         Err(HostError::NotSupported)
     }
+    /// Map at exactly `addr`, where nothing is mapped, whole pages of `file` from `offset`, inside one 64 KiB part of it, to
+    /// read: as with [`Host::map_file`]. With `NotSupported` the program gets a copy instead. That is as good if no program can
+    /// change the file in its memory, so the host does this only if one may.
+    fn map_changing(
+        &mut self,
+        _addr: u64,
+        _len: u64,
+        _file: Node,
+        _offset: u64,
+    ) -> Result<(), HostError> {
+        Err(HostError::NotSupported)
+    }
     /// Remove mapped pages. The whole range is mapped.
     fn unmap(&mut self, addr: u64, len: u64) -> Result<(), HostError>;
     /// Change the access of mapped pages. The whole range is mapped.
@@ -874,6 +886,12 @@ pub trait Host {
     /// Set the current thread's bases. A host that needs GS for itself may refuse any but 0 there
     /// (`NotSupported`).
     fn set_bases(&mut self, bases: Bases) -> Result<(), HostError>;
+    /// Let the current thread run 32-bit code: with segment 0x23, and segment 0x63 for data, which begins at
+    /// `base`. What FS holds stays. A host without it runs only 64-bit programs.
+    fn set_data32(&mut self, base: u32) -> Result<(), HostError> {
+        let _ = base;
+        Err(HostError::NotSupported)
+    }
 
     fn extended_state(&mut self) -> Result<ExtendedState, HostError>;
     /// Load a state of the same size, or the initial one if `bytes` is empty. The program may have

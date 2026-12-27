@@ -365,6 +365,9 @@ fn debug_write(ptr: u64, len: u64) -> (u64, u64) {
 ///
 /// 2, for a process with the Linux personality: the GS base that the thread gets each time it goes from
 /// the program to the runtime (`sched::enter_runtime`).
+///
+/// 3, for the same processes unless they have given up calls (`give_up_syscalls`): the thread may run 32-bit
+/// code from now on, and `value`, below 4 GiB, is the base of its data segment (`arch::compat`).
 fn thread_set_base(which: u64, value: u64) -> (u64, u64) {
     #[cfg(target_arch = "x86_64")]
     if which == 2
@@ -372,6 +375,15 @@ fn thread_set_base(which: u64, value: u64) -> (u64, u64) {
         && crate::sched::current_process().is_some_and(|p| p.personality() == crate::process::Personality::Linux)
     {
         crate::sched::set_runtime_gs(value);
+        return (OK, 0);
+    }
+    #[cfg(target_arch = "x86_64")]
+    if which == 3
+        && let Ok(base) = u32::try_from(value)
+        && crate::process::given_up_here() == 0
+        && crate::sched::current_process().is_some_and(|p| p.personality() == crate::process::Personality::Linux)
+    {
+        crate::sched::set_compat(Some(base));
         return (OK, 0);
     }
     // aarch64 has only one such register, TPIDR_EL0.

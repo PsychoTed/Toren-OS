@@ -321,6 +321,8 @@ impl Process {
         host.confine(self.usable_files())
             .map_err(|_| Errno::EPERM)?;
         self.root = NOWHERE;
+        // Not for programs that have locked themselves in.
+        self.thread.data32 = None;
         Ok(0)
     }
 
