@@ -231,7 +231,8 @@ fn in_copy(f: impl FnOnce() -> u32) -> i32 {
     }
     let mut status = 0i32;
     assert_eq!(call(WAIT4, [pid as usize, &raw mut status as usize, 0, 0, 0, 0]), pid);
-    status
+    // Whether a crash leaves a core file (0x80) is a setting of the system.
+    status & !0x80
 }
 
 fn every(microseconds: u64) {
