@@ -210,6 +210,7 @@ impl Disk for Folder {
                 &len.to_le_bytes(),
             ];
             let count = self.ask(TREE_READ, &parts, |bytes| {
+                all.try_reserve(bytes.len()).map_err(|_| Error::NoMemory)?;
                 all.extend_from_slice(bytes);
                 Ok(bytes.len())
             })?;

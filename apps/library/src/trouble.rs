@@ -25,6 +25,7 @@ pub fn explain(code: u32) -> Text {
         exit::UNKNOWN => ids::NOT_THERE,
         exit::NOT_INSTALLED => ids::IS_NOT_INSTALLED,
         exit::INCOMPLETE => ids::CANNOT_INSTALL,
+        exit::NO_MEMORY => ids::NO_MEMORY,
         exit::NO_SPACE => return Text::id(ids::NO_SPACE).with("mb", i64::from(detail)),
         _ => return Text::id(ids::DISK_TROUBLE).with("code", i64::from(detail)),
     })
