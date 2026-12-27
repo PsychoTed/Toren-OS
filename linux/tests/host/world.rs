@@ -188,6 +188,11 @@ impl Shared {
         }
     }
 
+    /// Whether programs may change the file in their memory.
+    pub fn may_change(&self, file: Node) -> bool {
+        is_in_memory(file) || self.state().group.files().pages.contains_key(&file)
+    }
+
     /// What a program maps when it maps `len` bytes of a file from `offset`: files of this system, where in
     /// them, and how many bytes.
     pub fn pages(

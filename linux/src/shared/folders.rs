@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Folders that are only memory, as `tmpfs` has them on Linux: `/run` and `/dev/shm`. Their files are those of
+//! Folders that are only memory, as `tmpfs` has them on Linux: `/run`, `/dev/shm` and Wine's in `/tmp`. Their files are those of
 //! [`Memories`], with names.
 
 use super::memory::{MARK, Memories, Memory, is_in_memory};
@@ -14,8 +14,9 @@ const NOT_A_FILE: Node = 1 << 61;
 const DEVICES: Node = MARK | NOT_A_FILE;
 const RUN: Node = DEVICES + 1;
 const SHARED: Node = DEVICES + 2;
+const WINE: Node = DEVICES + 3;
 /// The first number of what programs make.
-const FIRST: Node = DEVICES + 3;
+const FIRST: Node = DEVICES + 4;
 /// What there is in the root folder instead of the host's files with these names.
 const IN_ROOT: [(&[u8], Node); 2] = [(b"dev", DEVICES), (b"run", RUN)];
 /// The most names in all folders together, so that programs cannot fill the group's memory with them.
@@ -25,6 +26,18 @@ const MOST_NAMES: usize = 4096;
 pub fn enter(root: Node, folder: Node, name: &[u8]) -> Option<Node> {
     let found = IN_ROOT.iter().find(|(known, _)| *known == name);
     found.filter(|_| folder == root).map(|(_, node)| *node)
+}
+
+/// The folder that is there instead of the host's folder `name`, whose path is `folder`. A program makes the host's first, so only
+/// the way in is another.
+///
+/// Wine's processes share all memory that has no file of its own through files in `/tmp/.wine-<user>`, also the pictures of their
+/// windows, and it has no setting for another place. `/tmp` is otherwise on the disk (ADR-0054, point 7).
+pub fn over(folder: &[&[u8]], name: &[u8], user: u32) -> Option<Node> {
+    let owner = name
+        .strip_prefix(b".wine-")
+        .filter(|_| folder == [b"tmp"])?;
+    (owner == format!("{user}").as_bytes()).then_some(WINE)
 }
 
 /// Add them to what is in `folder`, instead of files with those names.
@@ -77,7 +90,12 @@ impl Folders {
             names: 0,
             clock: || 0,
         };
-        for (node, permissions) in [(DEVICES, 0o755), (RUN, 0o700), (SHARED, 0o1777)] {
+        for (node, permissions) in [
+            (DEVICES, 0o755),
+            (RUN, 0o700),
+            (SHARED, 0o1777),
+            (WINE, 0o700),
+        ] {
             folders.items.insert(node, Item::folder(node, permissions));
         }
         folders.fix(DEVICES, b"shm", SHARED);
@@ -211,7 +229,7 @@ impl Folders {
 
     #[cfg(test)]
     fn is_new(&self) -> bool {
-        self.items.len() == 5
+        self.items.len() == 6
     }
 }
 

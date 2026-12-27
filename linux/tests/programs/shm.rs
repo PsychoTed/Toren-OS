@@ -16,6 +16,7 @@ const MMAP: usize = 9;
 const FORK: usize = 57;
 const EXIT: usize = 60;
 const WAIT4: usize = 61;
+const GETUID: usize = 102;
 const PAGE: usize = 4096;
 const READ_WRITE: usize = 3;
 const SHARED: usize = 1;
@@ -75,7 +76,31 @@ fn map(file: &File) -> *mut u8 {
     at as *mut u8
 }
 
+/// The folder in `/tmp` where Wine's programs find each other works as any other, although it is in memory on Toren.
+fn wine() {
+    let user = call(GETUID, [0; 6]);
+    let folder = format!("/tmp/.wine-{user}");
+    let made = DirBuilder::new().recursive(true).mode(0o700).create(&folder);
+    made.unwrap();
+    let own = format!("{folder}/toren-test-{}", std::process::id());
+    let own = Path::new(&own);
+    fs::create_dir(own).unwrap();
+    let before = std::env::current_dir().unwrap();
+    std::env::set_current_dir(own).unwrap();
+    share(Path::new("shared"));
+    show("from outside", &own.join("shared"));
+    println!("up: {:?}", fs::canonicalize("..").unwrap() == Path::new(&folder));
+    let above = fs::read_dir(own.join("../..")).unwrap();
+    let names: Vec<_> = above.map(|entry| entry.unwrap().file_name()).collect();
+    println!("listed: {}", names.iter().any(|name| name == &folder[5..]));
+    fs::remove_file(own.join("shared")).unwrap();
+    std::env::set_current_dir(before).unwrap();
+    fs::remove_dir(own).unwrap();
+    println!("gone: {:?}", fs::metadata(own).err().map(|e| e.kind()));
+}
+
 fn main() {
+    wine();
     let own = format!("/dev/shm/toren-test-{}", std::process::id());
     let own = Path::new(&own);
     println!("all: {:o}", fs::metadata("/dev/shm").unwrap().mode());

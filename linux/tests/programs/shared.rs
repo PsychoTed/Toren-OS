@@ -14,6 +14,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
 const MMAP: usize = 9;
 const MPROTECT: usize = 10;
 const MUNMAP: usize = 11;
+const PREAD64: usize = 17;
+const MREMAP: usize = 25;
 const MSYNC: usize = 26;
 const MADVISE: usize = 28;
 const FORK: usize = 57;
@@ -26,6 +28,7 @@ const READ: usize = 1;
 const READ_WRITE: usize = 3;
 const READ_EXECUTE: usize = 5;
 const SHARED: usize = 1;
+const PRIVATE: usize = 2;
 const FIXED: usize = 0x10;
 const DONT_NEED: usize = 4;
 
@@ -125,6 +128,86 @@ fn large() {
     println!("while it changes: {same}");
 }
 
+/// A private mapping of a file that another program changes in its memory: pages show the changes until the program writes
+/// to them. (Linux does not promise it, but does it, and Wine needs it.)
+fn private(name: &str) {
+    const PAGES: usize = 100;
+    fs::write(name, vec![1; PAGES * PAGE]).unwrap();
+    let file = File::options().read(true).write(true).open(name).unwrap();
+    let fd = file.as_raw_fd() as usize;
+    let all = mapped(PAGES, READ_WRITE, &file, 0);
+    set(all, 2);
+    let private = |access| {
+        let at = call(MMAP, [0, PAGES * PAGE, access, PRIVATE, fd, 0]);
+        assert!(at > 0, "mmap: {at}");
+        at as usize
+    };
+    let [mine, read, none] = [READ_WRITE, READ, 0].map(private);
+    println!("private: {}, {}", get(mine), get(read + PAGE));
+    show!("only to read", MPROTECT, mine + 50 * PAGE, PAGE, READ);
+    let change = |value| {
+        let changed = child(|| {
+            for page in 0..PAGES {
+                set(all + page * PAGE, value);
+            }
+            0
+        });
+        assert_eq!(changed, 0);
+    };
+    let see = |what: &str, at: usize| {
+        println!("{what}: {:?}", [0, 1, 2, 50, 99].map(|page| get(at + page * PAGE)));
+    };
+    change(3);
+    see("changed", mine);
+    see("to read", read);
+
+    // One page is the program's now, and nobody else sees it.
+    set(mine + PAGE + 1, 9);
+    change(4);
+    see("one of my own", mine);
+    println!("that page: {}, {}", get(mine + PAGE + 1), get(all + PAGE + 1));
+    let theirs = child(|| {
+        set(mine + 2 * PAGE, 8);
+        get(mine) + get(mine + PAGE) + get(mine + 2 * PAGE)
+    });
+    println!("a child has its own: {theirs:#x}, {}", get(mine + 2 * PAGE));
+    // The library writes there.
+    let read_to = mine + 99 * PAGE;
+    println!("read: {}", call(PREAD64, [fd, read_to, 1, 0, 0, 0]));
+    show!("to read again", MPROTECT, mine, PAGES * PAGE, READ);
+    change(5);
+    see("still one", mine);
+    show!("later", MPROTECT, none, PAGES * PAGE, READ_WRITE);
+    see("only now", none);
+    show!("no access", MPROTECT, none, PAGES * PAGE, 0);
+    show!("and back", MPROTECT, none, PAGES * PAGE, READ_WRITE);
+    change(6);
+    see("after that", none);
+
+    // Several threads write to the same pages for the first time.
+    let started = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        for thread in 0..4 {
+            let started = &started;
+            scope.spawn(move || {
+                started.wait();
+                for page in 0..PAGES {
+                    set(none + page * PAGE + 8 + thread, thread as u8 + 10);
+                }
+            });
+        }
+    });
+    let right = |page: &usize| (0..4).all(|i| get(none + page * PAGE + 8 + i) == i as u8 + 10);
+    println!("threads: {}", (0..PAGES).filter(right).count());
+    let moved = call(MREMAP, [mine, PAGES * PAGE, (PAGES + 1) * PAGE, 1, 0, 0]);
+    println!("larger: {}", moved > 0);
+    fs::remove_file(name).unwrap();
+    change(7);
+    see("without a name", read);
+    show!("munmap", MUNMAP, read, PAGES * PAGE);
+    println!("the file stays as it is: {}, {}", get(all + 1), in_file(&file, 1));
+}
+
 fn main() {
     // Toren gives zeros after the end of the file, and this program is not among its files there.
     let on_toren = std::env::args().nth(1).as_deref() == Some("toren");
@@ -215,6 +298,11 @@ fn main() {
     println!("without a name: {status:#x}, {}", get(all));
 
     large();
+    private("private");
+    // Files that are only memory.
+    if fs::exists("/dev/shm").unwrap() {
+        private("/dev/shm/toren-private");
+    }
     if on_toren {
         return;
     }

@@ -31,6 +31,10 @@ problem: an empty page has to be mapped writable, filled, and turned into code, 
    Shared mappings stay as in ADR-0052.
 5. **A page that cannot be loaded gives `SIGBUS`,** as on Linux: the file is shorter now, or the disk cannot be read. If there is no memory left, the
    program is ended with `SIGKILL`.
+6. *Added 2026-12-27:* **What other programs change in their memory is not copied.** If a program can write to that part of the file through a shared
+   mapping (ADR-0052, ADR-0054), a private mapping gets the same pages, to read. The program sees the changes until it writes to a page. Then the library
+   gives it a copy of that page. POSIX leaves this open, Linux does it, and Wine relies on it: its server writes what its clients read so.
+   A file in memory is mapped whole, since the kernel allows 64 mappings of one memory object.
 
 ## What this protects against, and what not
 

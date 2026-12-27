@@ -9,8 +9,8 @@ use super::{PAGE, SHARED, fail};
 use crate::files::Service;
 use crate::pages::{FilePages, Pages, State};
 use crate::protocol::{
-    self, ERR_GRANTS_FULL, FAILURE, MAP_OR_COPY, MAPPED_BYTES, PICKED_FILE, SHARED_PAGES,
-    TREE_DOOR, TREE_MAP, TREE_PAGES, TREE_PICKS, TREE_READ_SHARED,
+    self, ERR_GRANTS_FULL, FAILURE, MAP_IF_WRITTEN, MAP_OR_COPY, MAPPED_BYTES, PICKED_FILE,
+    SHARED_PAGES, TREE_DOOR, TREE_MAP, TREE_PAGES, TREE_PICKS, TREE_READ_SHARED,
 };
 use crate::text::{Output, for_console};
 use alloc::boxed::Box;
@@ -474,12 +474,12 @@ impl Toren {
     }
 
     /// Map `range` of the program to pages of a file, which can have other pages of it now.
-    /// `or_copy`: the program is as well served with a copy, if there is not much room.
+    /// `access` is for the file service, as in [`TREE_MAP`]. Files in memory have room for all.
     fn map_pages(
         &mut self,
         range: Range<u64>,
         file: FilePages,
-        or_copy: bool,
+        access: u8,
     ) -> Result<(), HostError> {
         const PART: u64 = MAPPED_BYTES as u64;
         if file.access == Protection::None {
@@ -487,11 +487,6 @@ impl Toren {
             return Ok(());
         }
         let writable = file.access == Protection::ReadWrite;
-        let access = if or_copy {
-            MAP_OR_COPY
-        } else {
-            writable.into()
-        };
         let mut at = range.start;
         while at < range.end {
             let offset = file.offset(at);
@@ -523,7 +518,9 @@ impl Toren {
     /// In a copy of this process: the pages of files are not in it.
     pub fn map_files(&mut self) -> Result<(), HostError> {
         let mut files = self.pages.files().into_iter();
-        files.try_for_each(|(range, file)| self.map_pages(range, file, false))
+        files.try_for_each(|(range, file)| {
+            self.map_pages(range, file, file.access.writable().into())
+        })
     }
 
     /// After a fault of the program: whether it was at a page of a file that was not there only because
@@ -544,7 +541,8 @@ impl Toren {
             _ => file.access.writable(),
         };
         let page = exception.address - exception.address % PAGE;
-        allowed && self.map_pages(page..page + PAGE, file, false).is_ok()
+        let access = file.access.writable().into();
+        allowed && self.map_pages(page..page + PAGE, file, access).is_ok()
     }
 
     /// Nothing of the program stays, for another one.
@@ -810,7 +808,12 @@ impl Host for Toren {
         if !file.writable && !is_in_memory(file.node) && len > MAX_READ_ONLY {
             return Err(HostError::NotSupported);
         }
-        if let Err(e) = self.map_pages(range.clone(), pages, !file.writable) {
+        let access = if file.writable {
+            prot.writable().into()
+        } else {
+            MAP_OR_COPY
+        };
+        if let Err(e) = self.map_pages(range.clone(), pages, access) {
             drop_pages(range);
             // The library then gives a program that only reads a copy.
             return Err(match e {
@@ -818,6 +821,21 @@ impl Host for Toren {
                 e => e,
             });
         }
+        self.pages.insert(range, State::File(pages));
+        Ok(())
+    }
+
+    fn map_changing(
+        &mut self,
+        addr: u64,
+        len: u64,
+        file: Node,
+        offset: u64,
+    ) -> Result<(), HostError> {
+        let range = addr..addr + len;
+        let pages = FilePages::new(file, offset, addr, Protection::Read);
+        self.map_pages(range.clone(), pages, MAP_IF_WRITTEN)
+            .inspect_err(|_| drop_pages(range.clone()))?;
         self.pages.insert(range, State::File(pages));
         Ok(())
     }
@@ -851,7 +869,7 @@ impl Host for Toren {
                 State::File(file) => {
                     let file =
                         FilePages::new(file.node, file.offset(range.start), range.start, prot);
-                    self.map_pages(range.clone(), file, false)?;
+                    self.map_pages(range.clone(), file, file.access.writable().into())?;
                     self.pages.insert(range, State::File(file));
                     continue;
                 }
