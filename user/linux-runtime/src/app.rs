@@ -48,9 +48,39 @@ pub const ENVIRONMENT: &[&[u8]] = &[
     b"QT_QPA_PLATFORMTHEME=xdgdesktopportal",
     b"GSK_RENDERER=cairo",
     b"GSETTINGS_BACKEND=memory",
-    b"LANG=C.UTF-8",
     b"TERM=ansi",
 ];
+
+/// The texts in the programs themselves, with letters of all languages.
+pub const NO_LANGUAGE: &[u8] = b"LANG=C.UTF-8";
+/// What programs call a language, by its code: the country says how dates and numbers are written.
+const LANGUAGES: [(&str, &[u8]); 3] = [
+    ("de", b"LANG=de_DE.UTF-8"),
+    ("fr", b"LANG=fr_FR.UTF-8"),
+    ("sv", b"LANG=sv_SE.UTF-8"),
+];
+
+/// The line for the environment that says the user's language, if the runtime has it. The app library fetches it into this
+/// folder. Without it the C library would not take the line, and then know no letters but the English ones.
+pub fn locale(files: &mut impl Files, language: &str) -> Option<&'static [u8]> {
+    let (code, line) = LANGUAGES.into_iter().find(|(code, _)| *code == language)?;
+    let name = line.strip_prefix(b"LANG=")?.strip_suffix(b".UTF-8")?;
+    let own = [name, b".utf8"].concat();
+    let mut folder = files.root();
+    for part in [
+        RUNTIME.as_bytes(),
+        b"share",
+        b"runtime",
+        b"locale",
+        code.as_bytes(),
+        b"lib",
+        &own,
+        b"LC_CTYPE",
+    ] {
+        folder = files.lookup(folder, part).ok()?.0;
+    }
+    Some(line)
+}
 
 /// Make what is missing in `/`. `random` is for the number of this machine, which is another one for each app, so that they
 /// cannot tell that they are on the same.
@@ -162,6 +192,32 @@ mod tests {
         assert_eq!(text(&mut files, etc, b"group"), GROUP);
         assert!(files.lookup(etc, b"new").is_ok());
         assert_eq!(files.list(etc).unwrap().len(), 6);
+    }
+
+    #[test]
+    fn a_language_counts_when_the_runtime_has_it() {
+        let mut files = Tree::new(|| 0);
+        assert_eq!(locale(&mut files, "sv"), None);
+        let mut folder = files.root();
+        for name in [
+            &b"usr"[..],
+            b"share",
+            b"runtime",
+            b"locale",
+            b"sv",
+            b"lib",
+            b"sv_SE.utf8",
+        ] {
+            folder = files.create(folder, name, Kind::Folder, 0o755).unwrap();
+        }
+        assert_eq!(locale(&mut files, "sv"), None);
+        files
+            .create(folder, b"LC_CTYPE", Kind::File, 0o644)
+            .unwrap();
+        assert_eq!(locale(&mut files, "sv"), Some(&b"LANG=sv_SE.UTF-8"[..]));
+        for other in ["en", "de", "xx", ""] {
+            assert_eq!(locale(&mut files, other), None);
+        }
     }
 
     #[test]

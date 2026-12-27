@@ -241,6 +241,12 @@ impl<S: System> Library<S> {
         self.poll();
     }
 
+    /// Has the service look for apps that are new, in the list from the server too if that is old or `now`.
+    fn look(&mut self, now: bool) {
+        let language = self.system.language();
+        self.order(Request::Look { now, language });
+    }
+
     fn sort(&mut self) {
         let language = self.system.language();
         let listed = apps(&self.shelf).filter_map(|app| Some((app, true, app.place(&self.shelf)?)));
@@ -654,7 +660,7 @@ impl<S: System> App for Library<S> {
         match message {
             Msg::Start => {
                 self.is_asked = true;
-                self.order(Request::Look { now: false });
+                self.look(false);
             }
             Msg::Poll => {
                 let (was_free, had_apps) = (self.is_free(), !self.shown().is_empty());
@@ -663,7 +669,7 @@ impl<S: System> App for Library<S> {
                 // It went on with an app since the window was last open, and can look now.
                 let is_free = !was_free && self.is_free();
                 if is_free && self.shelf.is_empty() && was != Work::Looks {
-                    self.order(Request::Look { now: false });
+                    self.look(false);
                 }
                 // Else the focus stays where it is.
                 if had_apps || self.page.is_some() {
@@ -672,7 +678,7 @@ impl<S: System> App for Library<S> {
             }
             Msg::Look => {
                 self.ordered = None;
-                self.order(Request::Look { now: true });
+                self.look(true);
             }
             Msg::Show(tab) => {
                 self.tab = tab;

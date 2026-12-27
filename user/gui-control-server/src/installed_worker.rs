@@ -7,8 +7,8 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU32, Ordering, fence};
 use libtoren::{Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, window};
 use toren_gui_proto::installed::{
-    EDGE, ICON_BYTES, ICON_HEAD, ID, MAX_ENCODED, Name, Outcome, Request, decode_app, decode_icon,
-    decode_outcome,
+    EDGE, ICON_BYTES, ICON_HEAD, ID, Language, MAX_ENCODED, Name, Outcome, Request, decode_app,
+    decode_icon, decode_outcome,
 };
 
 use crate::connections::INSTALLED_READY;
@@ -276,9 +276,13 @@ extern "C" fn worker_main(arg: u64) -> ! {
 /// Without an answer there are no apps.
 fn make_list(apps: Endpoint, list: &mut List) {
     list.clear();
+    let Some(language) = Language::new(crate::i18n::code()) else {
+        return;
+    };
     let mut buf = [0; MAX_ENCODED];
     let mut at = 0;
-    while let Ok((len, _)) = ask(apps, Request::App(at), [None; 2], &mut buf)
+    let from = |index| Request::App { language, index };
+    while let Ok((len, _)) = ask(apps, from(at), [None; 2], &mut buf)
         && let Ok(Some(app)) = decode_app(&buf[..len])
         // Or it would never end.
         && app.next > at
@@ -351,9 +355,16 @@ fn launch(apps: Endpoint, start: Start) -> Outcome {
     let mut buf = [0; MAX_ENCODED];
     let layout = start.layout;
     let id = core::str::from_utf8(&start.id[..start.id_len]).unwrap_or_default();
+    let Some(language) = Language::new(crate::i18n::code()) else {
+        return Outcome::Failed;
+    };
     let request = match start.file {
-        Some(_) => Request::StartFile { layout },
-        None => Request::Start { layout, id },
+        Some(_) => Request::StartFile { language, layout },
+        None => Request::Start {
+            language,
+            layout,
+            id,
+        },
     };
     let caps = [Some(&start.windows), start.file.as_ref()];
     let answer = ask(apps, request, caps, &mut buf).ok();

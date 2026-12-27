@@ -155,6 +155,7 @@ pub mod target {
             keys: &keys,
             now: now()?,
             spare: SPARE,
+            language,
         };
         match command {
             "list" => {

@@ -224,14 +224,22 @@ impl Shell {
             let mut out = [0; MAX_ENCODED];
             let mut icon = None;
             let len = match Request::decode(message.bytes()) {
-                Ok(Request::App(index)) => self.describe(index, &mut out),
-                Ok(Request::Start { layout, id }) => {
-                    let outcome = self.start_for_desktop(apps, What::App(id), layout, windows);
+                Ok(Request::App { language, index }) => {
+                    self.describe(language.as_str(), index, &mut out)
+                }
+                Ok(Request::Start {
+                    language,
+                    layout,
+                    id,
+                }) => {
+                    let words = (language.as_str(), layout);
+                    let outcome = self.start_for_desktop(apps, What::App(id), words, windows);
                     encode_outcome(outcome, &mut out)
                 }
-                Ok(Request::StartFile { layout }) => {
+                Ok(Request::StartFile { language, layout }) => {
+                    let words = (language.as_str(), layout);
                     let what = file.map_or(What::App(""), What::File);
-                    let outcome = self.start_for_desktop(apps, what, layout, windows);
+                    let outcome = self.start_for_desktop(apps, what, words, windows);
                     encode_outcome(outcome, &mut out)
                 }
                 Ok(Request::Icon { id }) => {
@@ -259,7 +267,12 @@ impl Shell {
         }
     }
 
-    fn describe(&self, index: u32, out: &mut [u8]) -> Result<usize, libtoren::wire::DecodeError> {
+    fn describe(
+        &self,
+        language: &str,
+        index: u32,
+        out: &mut [u8],
+    ) -> Result<usize, libtoren::wire::DecodeError> {
         for index in index..u32::MAX {
             let Some(id) = self.tfs.and_then(|tfs| id_of(tfs, index)) else {
                 break;
@@ -267,7 +280,7 @@ impl Shell {
             let id = id.as_str();
             // One that is being installed or removed is not there.
             if let Ok(place) = self.find_app(id) {
-                let name = self.name_of(id, place.as_str());
+                let name = self.name_of(id, place.as_str(), language);
                 let next = index + 1;
                 return encode_app(Some(App { next, id, name }), out);
             }
@@ -344,7 +357,7 @@ impl Shell {
         &mut self,
         apps: &mut Apps,
         what: What<'_>,
-        layout: &str,
+        (language, layout): (&str, &str),
         windows: Option<OwnedHandle>,
     ) -> Outcome {
         // One may have ended since.
@@ -367,6 +380,7 @@ impl Shell {
         let desktop = Desktop {
             windows: windows.handle(),
             layout,
+            language,
         };
         let is_file = matches!(what, What::File(_));
         let (programs, page) = match self.start_without_console(what, number, desktop) {

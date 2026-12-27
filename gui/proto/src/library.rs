@@ -7,7 +7,7 @@
 //! | 1 `STATE` | | [`State`] |
 //! | 2 `SHELF` | | `u64` a length, with a memory object to read: all apps there are, as text that `toren-shelf` reads. Empty if the service has none yet |
 //! | 3 `INSTALLED` | | the same for the apps that are installed |
-//! | 4 `LOOK` | `u8`: 1 to ask the server although it is not long since the last time | `u8` 1, or 0 if the service is busy |
+//! | 4 `LOOK` | `u8`: 1 to ask the server although it is not long since the last time, and the user's language (`sv`), which what is installed from then on is to be in | `u8` 1, or 0 if the service is busy |
 //! | 5 `INSTALL` | an app's id | the same |
 //! | 6 `REMOVE` | an app's id | the same |
 //! | 7 `STOP` | | the same; 0 if there is nothing to stop |
@@ -45,7 +45,7 @@ pub enum Request<'a> {
     Shelf,
     Installed,
     Icons,
-    Look { now: bool },
+    Look { now: bool, language: &'a str },
     Install(&'a str),
     Remove(&'a str),
     Update,
@@ -142,6 +142,13 @@ fn id(bytes: &[u8]) -> Result<&str, DecodeError> {
     Ok(id)
 }
 
+/// It becomes the name of a folder.
+fn language(bytes: &[u8]) -> Result<&str, DecodeError> {
+    let code = text(bytes)?;
+    let is_code = matches!(code.len(), 2 | 3) && code.bytes().all(|b| b.is_ascii_lowercase());
+    is_code.then_some(code).ok_or(DecodeError::Value)
+}
+
 fn flag(bytes: &[u8]) -> Result<bool, DecodeError> {
     match bytes {
         [0] => Ok(false),
@@ -168,8 +175,10 @@ impl<'a> Request<'a> {
 
     pub fn encode(self, out: &mut [u8]) -> Result<usize, DecodeError> {
         let payload = match self {
-            Request::Look { now: false } => &[0],
-            Request::Look { now: true } => &[1],
+            Request::Look { now, language } => {
+                let now = [u8::from(now)];
+                return encode(LOOK, [&now, language.as_bytes()], out);
+            }
             Request::Install(id) | Request::Remove(id) => id.as_bytes(),
             _ => &[],
         };
@@ -179,7 +188,11 @@ impl<'a> Request<'a> {
     pub fn decode(bytes: &'a [u8]) -> Result<Self, DecodeError> {
         let (op, rest) = payload(bytes)?;
         let request = match op {
-            LOOK => return Ok(Request::Look { now: flag(rest)? }),
+            LOOK => {
+                let (now, rest) = rest.split_at_checked(1).ok_or(DecodeError::Length)?;
+                let (now, language) = (flag(now)?, language(rest)?);
+                return Ok(Request::Look { now, language });
+            }
             INSTALL => return Ok(Request::Install(id(rest)?)),
             REMOVE => return Ok(Request::Remove(id(rest)?)),
             STATE => Request::State,
@@ -287,8 +300,14 @@ mod tests {
             Request::Shelf,
             Request::Installed,
             Request::Icons,
-            Request::Look { now: false },
-            Request::Look { now: true },
+            Request::Look {
+                now: false,
+                language: "en",
+            },
+            Request::Look {
+                now: true,
+                language: "sv",
+            },
             Request::Install(APP),
             Request::Remove(&long),
             Request::Update,
@@ -304,7 +323,17 @@ mod tests {
                 assert_eq!(request.decode_text(&bytes[..len]), Ok(text));
             }
         }
-        for wrong in [Request::Install(""), Request::Remove("")] {
+        let look = |language| Request::Look {
+            now: true,
+            language,
+        };
+        for wrong in [
+            Request::Install(""),
+            Request::Remove(""),
+            look(""),
+            look(".."),
+            look("a/b"),
+        ] {
             let len = wrong.encode(&mut bytes).unwrap();
             assert_eq!(Request::decode(&bytes[..len]), Err(DecodeError::Value));
         }

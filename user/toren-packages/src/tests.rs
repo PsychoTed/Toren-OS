@@ -81,6 +81,8 @@ struct Memory {
     free: u64,
     /// Files that a program has.
     used: Option<Node>,
+    /// The user's.
+    language: &'static str,
 }
 
 impl Memory {
@@ -92,6 +94,7 @@ impl Memory {
             changes: None,
             free: 1 << 40,
             used: None,
+            language: "en",
         }
     }
 
@@ -278,12 +281,14 @@ fn with<R>(
     work: impl FnOnce(&mut Packages<'_, Files, &mut Memory>) -> R,
 ) -> (R, Vec<String>) {
     let keys = keys();
+    let disk_language = disk.language;
     let mut packages = Packages {
         server,
         disk,
         keys: &keys,
         now: NOW,
         spare: SPARE,
+        language: disk_language,
     };
     let result = work(&mut packages);
     (result, packages.server.asked)
@@ -815,4 +820,141 @@ fn a_picture_that_does_not_come_is_asked_for_again() {
     }
     let (icons, _) = with(&mut disk, Files::default(), |p| p.icons(&mut |_, _| ()));
     assert!(picture(&icons.unwrap().unwrap(), HELLO).is_some());
+}
+
+/// What is in the user's language, with where it is.
+fn translations(disk: &Memory) -> Vec<String> {
+    let shown = disk.show().into_iter().filter(|line| line.starts_with('-'));
+    let found = shown.filter_map(|line| {
+        let (place, file) = line.split_once("/files/share/runtime/locale/")?;
+        let what = place.strip_prefix("- /")?.split('/').nth(1)?;
+        Some(format!("{what} {file}"))
+    });
+    found.collect()
+}
+
+const SWEDISH: [&str; 4] = [
+    "org.example.Hello sv/share/sv/LC_MESSAGES/hello.mo 31",
+    "org.example.Platform sv/lib/sv_SE.utf8/LC_PAPER 5",
+    "org.example.Platform sv/lib/sv_SE.utf8/LC_TIME 5",
+    "org.example.Platform sv/share/sv/LC_MESSAGES/hello.mo 34",
+];
+
+#[test]
+fn an_app_comes_in_the_language_of_the_user() {
+    let mut disk = Memory::new();
+    disk.language = "sv";
+    assert_eq!(install(&mut disk, HELLO), Ok(true));
+    assert_eq!(translations(&disk), SWEDISH);
+    assert!(below(&disk, "/.new").is_empty());
+    let (again, asked) = with(&mut disk, Files::default(), |p| {
+        p.install(HELLO, &mut |_| ())
+    });
+    assert_eq!((again, asked.len()), (Ok(false), 2));
+
+    // One that says that it has translations, which the server does not have, is not for ever something to update.
+    assert_eq!(install(&mut disk, OTHER), Ok(true));
+    assert_eq!(translations(&disk), SWEDISH);
+    assert_eq!(
+        with(&mut disk, Files::default(), |p| p.outdated()).0,
+        Ok(vec![])
+    );
+}
+
+#[test]
+fn another_language_is_something_to_update() {
+    let mut disk = Memory::new();
+    assert_eq!(install(&mut disk, HELLO), Ok(true));
+    assert_eq!(translations(&disk), [""; 0]);
+    // Of those, there is none.
+    for language in ["en", "fr"] {
+        disk.language = language;
+        assert_eq!(
+            with(&mut disk, Files::default(), |p| p.outdated()).0,
+            Ok(vec![])
+        );
+        assert_eq!(install(&mut disk, HELLO), Ok(false));
+    }
+    disk.language = "sv";
+    let shelf = with(&mut disk, Files::default(), |p| p.installed_shelf()).0;
+    let bytes = toren_shelf::apps(&shelf.unwrap())
+        .next()
+        .unwrap()
+        .outdated();
+    assert!(
+        bytes.is_some_and(|bytes| (1..100_000).contains(&bytes)),
+        "{bytes:?}"
+    );
+    assert_eq!(
+        with(&mut disk, Files::default(), |p| p.outdated()).0,
+        Ok(vec![HELLO.into()])
+    );
+    assert_eq!(install(&mut disk, HELLO), Ok(true));
+    assert_eq!(translations(&disk), SWEDISH);
+    assert_eq!(
+        with(&mut disk, Files::default(), |p| p.outdated()).0,
+        Ok(vec![])
+    );
+}
+
+#[test]
+fn the_disk_can_fail_when_a_language_comes() {
+    let new = || {
+        let mut disk = Memory::new();
+        assert_eq!(install(&mut disk, HELLO), Ok(true));
+        disk.language = "sv";
+        disk
+    };
+    let mut whole = new();
+    assert_eq!(install(&mut whole, HELLO), Ok(true));
+    for changes in 0.. {
+        let mut disk = new();
+        disk.changes = Some(changes);
+        let result = install(&mut disk, HELLO);
+        // Each of the two has all of it or nothing.
+        let there = translations(&disk);
+        let good = there.is_empty() || there == SWEDISH[..1] || there == SWEDISH;
+        assert!(good, "after {changes}: {there:?}");
+        disk.changes = None;
+        disk.known.clear();
+        let _ = install(&mut disk, HELLO).unwrap();
+        assert_eq!(disk.show(), whole.show(), "after {changes}");
+        if result.is_ok() {
+            assert!(changes > 20, "{changes}");
+            break;
+        }
+    }
+}
+
+/// The app is whole without it, so it stays, and the rest comes the next time.
+#[test]
+fn a_language_that_does_not_come_is_asked_for_again() {
+    let mut disk = Memory::new();
+    disk.language = "sv";
+    let (_, asked) = with(
+        &mut Memory {
+            language: "sv",
+            ..Memory::new()
+        },
+        Files::default(),
+        |p| p.install(HELLO, &mut |_| ()),
+    );
+    let (last, first) = asked.split_last().unwrap();
+    let wrong = Files {
+        instead: [(
+            last.clone(),
+            fs::read(fixture().join("repository").join(&first[0])).unwrap(),
+        )]
+        .into(),
+        ..Files::default()
+    };
+    assert!(
+        with(&mut disk, wrong, |p| p.install(HELLO, &mut |_| ()))
+            .0
+            .is_err()
+    );
+    assert_eq!(installed(&mut disk), [HELLO]);
+    assert_eq!(translations(&disk), SWEDISH[..1]);
+    assert_eq!(install(&mut disk, HELLO), Ok(true));
+    assert_eq!(translations(&disk), SWEDISH);
 }

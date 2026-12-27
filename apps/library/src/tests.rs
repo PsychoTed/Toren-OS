@@ -157,7 +157,10 @@ impl Test {
 
     fn with_list(language: &'static str) -> Self {
         let test = Self::new(language, SHELF, Some(ready()));
-        assert_eq!(test.orders(), ["Look { now: false }"]);
+        assert_eq!(
+            test.orders(),
+            [format!("Look {{ now: false, language: {language:?} }}")]
+        );
         test
     }
 
@@ -482,7 +485,7 @@ fn the_first_time_and_a_service_that_does_not_answer() {
     test.orders();
     test.world.0.borrow_mut().now = Some(ready());
     test.click("Update the list");
-    assert_eq!(test.orders(), ["Look { now: true }"]);
+    assert_eq!(test.orders(), ["Look { now: true, language: \"en\" }"]);
     assert_eq!(test.rows("Apps").len(), 2);
 
     let test = Test::new("en", "", None);
