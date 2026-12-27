@@ -850,7 +850,7 @@ timelines in [ADR-0017](adr/0017-personalities-and-abi-preparations.md):
    (`mem_create`, `mem_map_object`); copy-on-write clones not yet.
 6. **Thread state:** per-thread FS/GS base via syscalls (FSGSBASE disabled until DOS-029 is resolved),
    XSAVE area of the right size, reserved GDT slot for 32-bit user code. *Exists since 0.4:*
-   `thread_set_base` (no. 9) and the GDT slot (0x18, empty); x87 and SSE registers since ABI 0.45 (FXSAVE); XSAVE comes with AVX.
+   `thread_set_base` (no. 9) and the GDT slot (0x20, empty); x87 and SSE registers since ABI 0.45 (FXSAVE); XSAVE comes with AVX.
 7. **One wait call** for notifications, queues and wait words.
 
 Fast paths in the kernel for Linux calls are added only after measurements with the performance suite (ADR-0017,

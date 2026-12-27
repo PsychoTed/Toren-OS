@@ -20,13 +20,16 @@
 //! stack by itself. The BSP starts on a static GDT and TSS, until there is
 //! memory management.
 //!
-//! **Selektorernas ordning är bunden av `syscall`/`sysret`** (STAR-registret):
-//! kernel data directly after kernel code, and for `sysret` a base where base
-//! + 0 is 32-bit user code, base + 8 user data and base + 16 64-bit user
-//! code. The slot for 32-bit user code (0x18) is reserved but empty
-//! (ADR-0017 requirement 6): a selector there raises #GP, so no 32-bit
-//! program can run, but a syscall path from 32-bit mode can be added later
-//! without moving the selectors.
+//! **The order of the selectors** is bound by `syscall`/`sysret` (the STAR
+//! register): kernel data directly after kernel code, and for `sysret` a base
+//! where base + 0 is 32-bit user code, base + 8 user data and base + 16
+//! 64-bit user code.
+//!
+//! **The user's selectors are the ones of Linux** (0x23, 0x2b and 0x33 with
+//! RPL 3): programs can see and store them, and programs that have both 32-bit
+//! and 64-bit code jump between the two by number. The slot for 32-bit user
+//! code (0x20) is reserved but empty (ADR-0017 requirement 6): a selector
+//! there raises #GP, so no 32-bit code can run. Slot 0x18 is not used.
 
 use core::arch::asm;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -51,12 +54,12 @@ static mut TSS: Tss = TSS_EMPTY;
 pub const KERNEL_CS: u16 = 0x08;
 pub const KERNEL_DS: u16 = 0x10;
 /// Reserved for 32-bit user code (ADR-0017 requirement 6). Empty in 0.4.
-pub const USER_CS32: u16 = 0x18 | 3;
+pub const USER_CS32: u16 = 0x20 | 3;
 /// Användarlägets data/stack (RPL 3).
-pub const USER_DS: u16 = 0x20 | 3;
+pub const USER_DS: u16 = 0x28 | 3;
 /// Användarlägets kod, 64-bitar (RPL 3).
-pub const USER_CS: u16 = 0x28 | 3;
-const TSS_SEL: u16 = 0x30;
+pub const USER_CS: u16 = 0x30 | 3;
+const TSS_SEL: u16 = 0x38;
 
 /// IST-platser (1-baserade, som i IDT:n).
 pub const IST_DOUBLE_FAULT: u8 = 1;
@@ -65,7 +68,7 @@ pub const IST_MACHINE_CHECK: u8 = 3;
 /// Antal IST-stackar varje kärna har.
 pub const IST_COUNT: usize = 3;
 
-const GDT_LEN: usize = 8;
+const GDT_LEN: usize = 9;
 const _: () = assert!(TSS_SEL as usize / 8 + 2 == GDT_LEN);
 /// The accessed bits are set already, so the CPU never writes to the table to
 /// set them.
@@ -73,6 +76,7 @@ const GDT_TEMPLATE: [u64; GDT_LEN] = [
     0,
     0x00AF_9B00_0000_FFFF, // kärnkod, 64-bitar, DPL 0
     0x00CF_9300_0000_FFFF, // kärndata, DPL 0
+    0,                     // not used
     0,                     // 32-bit user code: reserved, empty (USER_CS32)
     0x00CF_F300_0000_FFFF, // användardata, DPL 3
     0x00AF_FB00_0000_FFFF, // användarkod, 64-bitar, DPL 3
