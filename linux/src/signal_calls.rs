@@ -219,7 +219,19 @@ impl Process {
         }
         let mut fault = fault;
         if fault.trap == PAGE_FAULT && fault.signal == raw::SIGSEGV {
-            match self.memory.load_part(host, fault.address) {
+            let retried = self.thread.retried.take();
+            // What the program may read and has a page for can only have been a write; not every host says so.
+            let error = fault.error;
+            let writes = error & (PRESENT | WRITE) != 0 && error & FETCH == 0;
+            let loaded = match writes {
+                true => self.memory.write_to_own(host, fault.address),
+                false => Ok(false),
+            };
+            let loaded = loaded.and_then(|own| match own {
+                true => Ok(()),
+                false => self.memory.load_part(host, fault.address),
+            });
+            match loaded {
                 Ok(()) => return Outcome::Continue,
                 // Another thread touched the same part, and was first. Not if the page does not allow this: the program
                 // would come back for ever. The host can have a page that the processor does not see before it is
@@ -228,6 +240,16 @@ impl Process {
                     if fault.error & PRESENT == 0
                         && self.memory.is_loaded(fault.address, wanted(fault.error)) =>
                 {
+                    return Outcome::Continue;
+                }
+                // Another thread may just have got the page of its own that this one wanted to write to. The same address
+                // twice is something else, such as no memory for the kernel's copy of a page.
+                Err(Missing::Nothing)
+                    if writes
+                        && retried != Some(fault.address)
+                        && self.memory.is_loaded(fault.address, Protection::writable) =>
+                {
+                    self.thread.retried = Some(fault.address);
                     return Outcome::Continue;
                 }
                 Err(Missing::Nothing) => {}

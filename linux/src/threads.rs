@@ -45,6 +45,8 @@ pub struct Thread {
     pub bases: Bases,
     /// The instruction that reaches into a next page that was not executable, if that was the last one.
     pub crosses: Option<u64>,
+    /// Where it was sent back to a page that another thread had just made its program's own, if that was its last fault.
+    pub retried: Option<u64>,
     /// Number, error code and address of the last exception.
     pub trap: [u64; 3],
     /// Short name (`prctl`), padded with zeroes.
@@ -167,6 +169,7 @@ impl Thread {
             own: Own::new(),
             bases: Bases::default(),
             crosses: None,
+            retried: None,
             trap: [0; 3],
             name,
             clear: 0,

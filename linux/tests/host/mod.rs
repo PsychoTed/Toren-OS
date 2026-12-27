@@ -541,6 +541,24 @@ impl Host for Tracee {
         Ok(())
     }
 
+    fn map_changing(
+        &mut self,
+        addr: u64,
+        len: u64,
+        file: toren_linux::Node,
+        offset: u64,
+    ) -> Result<(), HostError> {
+        if !self.shared().may_change(file) {
+            return Err(HostError::NotSupported);
+        }
+        let file = SharedFile {
+            node: file,
+            offset,
+            writable: false,
+        };
+        self.map_file(addr, len, Protection::Read, file)
+    }
+
     fn can_map_filled(&self) -> bool {
         true
     }

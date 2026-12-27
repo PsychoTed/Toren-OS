@@ -183,6 +183,7 @@ sees only that tree; `/dev/null`, `/dev/zero`, `/dev/random`, `/dev/urandom`, `/
 ([ADR-0054](adr/0054-files-in-memory-belong-to-the-programs-service.md)). So `shm_open` and `sem_open` work. Two commands do not
 see each other's, and all of it is gone when the command ends. A folder `/linux/run` or `/linux/dev` on the disk does not show.
 A rename or a hard link between them and the disk gets `EXDEV`.
+`/tmp` is on the disk, except for the folder `/tmp/.wine-<user>`, where the processes of Wine share their memory.
 
 TFS stores what a host over it needs: inodes, several names per file, atomic rename, changed times that
 can be set (`cp -p`, `tar` and `make` do that), symbolic links and permission bits. Owners are not
@@ -246,13 +247,16 @@ Toren `tfs-server` owns that memory, in parts of 64 KiB ([ADR-0052](adr/0052-the
 * All programs together can have 96 parts (6 MiB) mapped. After that a file that a program opened only for reading
   is copied, and a mapping of any other gets `ENOMEM`. Files that are only read can take 64 of the parts, and more than 1 MiB
   of one is always copied. A copy does not show what others change in the file later.
+* A private mapping shows what other programs change in the file through a shared one, as on Linux, until the program writes to the page.
+  That holds for files in memory, and on the disk for parts that some program can write to when this one first touches them.
 * What a program stores there is on the disk after `fsync`, `msync` or `sync`, when no program has the file any more, or when
   other changes are saved. Reading the file shows it at once.
 * After the end of the file there are zeros. On Linux whole pages there give `SIGBUS`, and here only in private mappings of more
   than 256 KiB.
+* The same memory can be mapped 64 times in all programs together, counting every program that has it. More gets `ENOMEM`.
 
 Known differences from Linux, accepted for now: access times are not kept (like `noatime`), a private mapping of
-at most 256 KiB is a copy made at `mmap`, the file of a program that runs can be written to (`ETXTBSY`), a shared mapping cannot grow (`mremap`) or hold code that others see change, and `fallocate` only makes a file longer: it
+at most 256 KiB is loaded at `mmap`, the file of a program that runs can be written to (`ETXTBSY`), a shared mapping cannot grow (`mremap`) or hold code that others see change, and `fallocate` only makes a file longer: it
 checks that there is room on the disk, but sets none aside.
 
 **Files in memory** (`memfd_create`) are what graphical programs share their pictures in. They belong to the service that the
