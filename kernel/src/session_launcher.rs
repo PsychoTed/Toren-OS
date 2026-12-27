@@ -4,7 +4,7 @@
 //! endpoint carries a boot module's name and the narrow grants its app
 //! manifest asks for (ADR-0036); the kernel never reads the manifest.
 
-use super::{Grant, Module, SESSION_GUI_CAP, StartError, launch_display, start_module};
+use super::{BootModuleGrant, Grant, Module, SESSION_GUI_CAP, StartError, launch_display, start_module};
 use crate::cap::{Endpoint, Object, Table, flags, rights};
 use crate::ipc::{self, Deadline, Pending, Received};
 use crate::process::{Process, SpawnError};
@@ -12,6 +12,7 @@ use crate::programs::session_worker::Worker;
 use crate::programs::spawn::ChildRecordRef;
 use crate::programs::{app_library, installed_apps, log_worker, theme_import};
 use crate::mm::tryarc::TryArc;
+use crate::sync::Mutex;
 use crate::sysinfo::SystemInfoCap;
 use crate::{arch, display, sched, syscall};
 use alloc::sync::{Arc, Weak};
@@ -306,9 +307,29 @@ fn powerbox_link() -> Option<(Object, &'static Module)> {
     Some((Object::Endpoint(endpoint), module))
 }
 
+/// The system's font as a boot module, and the name under which a program that draws text with the
+/// toolkit gets it (ADR-0033 section 5).
+const FONT_FILE: &str = "font-regular.ttf";
+const FONT: &str = "font-regular";
+const FONT_MAX: usize = 4 << 20;
+static FONT_OBJECT: Mutex<Option<Object>> = Mutex::new(None);
+
+/// Read access to the font. All programs map the same pages, made when the first one starts and then kept.
+fn font_grant() -> Option<Grant<'static>> {
+    let made = FONT_OBJECT.lock().clone();
+    let object = match made {
+        Some(object) => object,
+        None => {
+            let object = BootModuleGrant::find(FONT_FILE, FONT, FONT_MAX)?.shared()?;
+            FONT_OBJECT.lock().get_or_insert(object).clone()
+        }
+    };
+    Some(Grant { name: FONT, object, rights: rights::READ | rights::MAP, under: None, flags: 0 })
+}
+
 /// Start the powerbox for a compositor that got the link: its end of the
 /// link, the unbadged `tfs-powerbox` sender (the whole user volume except
-/// the settings, and `GRANT`) and settings read access. A new one starts
+/// the settings, and `GRANT`), settings read access and the font. A new one starts
 /// with every compositor; the old one sees its link die and exits.
 fn start_powerbox(module: &'static Module, link: Object) {
     let files = match crate::fs::powerbox_grant("tfs-powerbox") {
@@ -320,11 +341,15 @@ fn start_powerbox(module: &'static Module, link: Object) {
     };
     // GRANT: `CHOSEN` carries the chosen object's capability.
     let link = Grant { name: POWERBOX_COMPOSITOR, object: link, rights: rights::SEND | rights::GRANT, under: None, flags: 0 };
-    let result = match crate::settings::read_grant() {
-        Some(settings) => start_module(module, "", &[link, files, settings]),
-        None => start_module(module, "", &[link, files]),
-    };
-    if let Err(error) = result {
+    let mut grants = alloc::vec::Vec::new();
+    if grants.try_reserve_exact(4).is_err() {
+        crate::println!("Powerbox not started: {:?}", StartError::NoMemory);
+        return;
+    }
+    grants.extend([link, files]);
+    grants.extend(crate::settings::read_grant());
+    grants.extend(font_grant());
+    if let Err(error) = start_module(module, "", &grants) {
         crate::println!("Powerbox not started: {:?}", error);
     }
 }
@@ -466,7 +491,7 @@ fn start_recorded(module: &'static Module, args: &str, grants: &[Grant], record:
     }
 }
 
-/// Start an app with its window capabilities and the grants its manifest
+/// Start an app with its window capabilities, the system's font and the grants its manifest
 /// asks for (`GRANT_*`, ADR-0036): settings read access, the keyboard
 /// layout as its argument, the theme import worker, when `importer` runs, a log worker of its
 /// own, the package service, when `library` runs, the internet, when the network service runs, what the programs use,
@@ -477,8 +502,9 @@ pub(super) fn start_app(
     record: Option<&ChildRecordRef>,
 ) -> Result<Arc<Process>, StartError> {
     let mut grants = alloc::vec::Vec::new();
-    grants.try_reserve_exact(gui.len() + 7).map_err(|_| StartError::NoMemory)?;
+    grants.try_reserve_exact(gui.len() + 8).map_err(|_| StartError::NoMemory)?;
     grants.extend(gui.iter().map(|g| Grant { name: g.name, object: g.object.clone(), rights: g.rights, under: g.under, flags: g.flags }));
+    grants.extend(font_grant());
     if requested & GRANT_SETTINGS_READ != 0 {
         // Get and watch only (GUI-082): an app cannot change the theme or language.
         grants.extend(crate::settings::read_grant());

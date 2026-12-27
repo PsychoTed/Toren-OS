@@ -157,6 +157,23 @@ impl<'a> BootModuleGrant<'a> {
         let limit = process.page_limit() - 4;
         let object = process.space().create_object(pages, limit)
             .map_err(|_| SpawnError::NoMemory)?;
+        self.fill(&object);
+        process.caps().insert_root(Object::Memory(object), rights::READ | rights::MAP, 0)
+            .map_err(|_| SpawnError::NoMemory)
+    }
+
+    /// One copy of the file that every program may read, charged to the system. The caller keeps it and
+    /// gives it out with `READ` and `MAP` only.
+    fn shared(&self) -> Option<Object> {
+        let pages = self.bytes.len().div_ceil(PAGE_SIZE as usize) as u64;
+        let charge = Arc::new(core::sync::atomic::AtomicU64::new(0));
+        let object = crate::mm::memobj::MemObject::create(Account::Kernel, pages, &charge, 0, pages).ok()?;
+        self.fill(&object);
+        Some(Object::Memory(object))
+    }
+
+    /// Copy the file into `object`, which was just created with room for it and which nobody else has.
+    fn fill(&self, object: &crate::mm::memobj::MemObject) {
         for (index, source) in self.bytes.chunks(PAGE_SIZE as usize).enumerate() {
             let physical = object.frame(index as u64);
             // SAFETY: create allocated and zeroed a distinct page for this
@@ -167,8 +184,6 @@ impl<'a> BootModuleGrant<'a> {
                     crate::mm::phys_to_virt(physical), source.len());
             }
         }
-        process.caps().insert_root(Object::Memory(object), rights::READ | rights::MAP, 0)
-            .map_err(|_| SpawnError::NoMemory)
     }
 }
 

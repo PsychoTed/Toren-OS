@@ -11,6 +11,8 @@ use super::stretch;
 use super::theme::{Palette, Role};
 use super::view::{Align, TextSize};
 use crate::Size;
+use alloc::borrow::Cow;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use cosmic_text::{
     Attrs, Buffer, Color, Ellipsize, EllipsizeHeightLimit, FontSystem, Metrics, Shaping,
@@ -135,14 +137,15 @@ pub(crate) struct TextEngine {
 }
 
 impl TextEngine {
-    pub fn new(fonts: Vec<Vec<u8>>) -> Self {
+    pub fn new(fonts: Vec<Cow<'static, [u8]>>) -> Self {
         let mut db = fontdb::Database::new();
         #[cfg(feature = "bundled-font")]
         if fonts.is_empty() {
-            db.load_font_data(Vec::from(BUNDLED));
+            db.load_font_source(fontdb::Source::Binary(Arc::new(BUNDLED)));
         }
         for font in fonts {
-            db.load_font_data(font);
+            // Read where it lies: a system font is one that every app shares.
+            db.load_font_source(fontdb::Source::Binary(Arc::new(font)));
         }
         let family = db
             .faces()

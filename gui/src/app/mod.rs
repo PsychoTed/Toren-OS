@@ -166,6 +166,7 @@ pub use view::{
 };
 
 use crate::Size;
+use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::time::Duration;
@@ -609,8 +610,9 @@ pub struct Environment<'a> {
     pub translations: &'a [(&'a str, &'a str)],
     pub keyboard: Layout,
     pub palette: Palette,
-    /// Font files (TrueType/OpenType). Empty means the bundled font.
-    pub fonts: Vec<Vec<u8>>,
+    /// Font files (TrueType/OpenType), read in place. Empty means the bundled font, in a build with the feature
+    /// `bundled-font`; without either no text is drawn.
+    pub fonts: Vec<Cow<'static, [u8]>>,
 }
 
 /// The app's file dialog: one at a time.
