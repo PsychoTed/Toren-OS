@@ -689,6 +689,8 @@ data values, never wrong content) cover the same.
   TFS_FORMAT.md.
 - `power_cut_at_every_point_with_files`: power cut at every call during writes,
   truncation and removal with TRIM.
+- `blocks_written_per_small_change`: blocks written per small overwrite, append and new file in a volume of 3,000
+  files, with 1, 8 and 64 changes per transaction, with a budget for each (TFS-013).
 - `write_amplification_for_files`: 16 MiB file in a volume, sequential 1.04x; random 4 KiB writes
   31x with 128 KiB chunks and 4.9x with 4 KiB chunks (December 2026), with budget and the requirement that
   small chunks give at least four times lower amplification on random writes.

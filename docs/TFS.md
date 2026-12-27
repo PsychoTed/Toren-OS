@@ -475,6 +475,18 @@ raised to land volumes, but the extra flash wear should be removed if possible. 
 volume root pointers directly in the superblock's reserved area (it is written every commit
 anyway; room for about 29 pointers), and fewer, larger transactions. Decide before the format is
 frozen.
+  Measured 2026-12-26 (4 KiB blocks per change in a volume of 3,000 files, `blocks_written_per_small_change`):
+
+  |Change|1 per transaction|8|64|
+  |-|-|-|-|
+  |Overwrite a file of 2 KB|11.1|5.6|3.8|
+  |Append 100 bytes|12.3|1.6|0.2|
+  |New file of 2 KB|20.4|5.0|1.9|
+
+  Pointers in the superblock can save at most 2 of these per transaction (10 to 18 %), and cost a format change and a limit on
+  volumes and snapshots. Sharing a transaction saves 50 to 87 % already at 8 changes, without a new format, and tfs-server does
+  that for Linux programs (at most a second or 1 MiB). Not measured: a real SSD. John 2026-12-26: a change of
+  the format waits; decide before it is frozen.
 * **TFS-017 (fixed): bounded reads.** `Fs::read_into` fills a buffer the caller provides and
 returns the count; `Fs::read` is a wrapper that allocates only up to the end of the file. Stored
 chunks are found by a range query, one lookup per stored chunk, so holes cost no lookups. Memory
