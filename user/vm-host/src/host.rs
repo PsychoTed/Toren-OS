@@ -4,6 +4,7 @@
 //! The kernel starts it with:
 //! * `vm-creator`: the right to create virtual machines;
 //! * `linux` and `ramdisk`: the guest's kernel and its initial RAM disk, READ only;
+//! * `firmware`, if the image has it: the files that Linux asks for when a card needs one, READ only;
 //! * `net-link`, if Toren has a network service: the right to offer it a network card;
 //! * `usb-link`, if the USB driver can have a device for the guest: the right to receive it;
 //! * `wifi`, if somebody may name a Wi-Fi network: the right to receive it;
@@ -20,6 +21,7 @@
 use crate::boot;
 use crate::console::{Held, Lines};
 use crate::devices::{CARDS, Devices};
+use crate::firmware::Firmware;
 use crate::memory::Memory;
 use crate::net;
 use crate::net_device::{Card, Link};
@@ -45,6 +47,7 @@ const MEMORY_VA: u64 = 0x1000_0000;
 /// The images. One that is too large meets what lies behind it, and then it is not mapped.
 const LINUX_VA: u64 = 0x2000_0000;
 const RAMDISK_VA: u64 = 0x2400_0000;
+const FIRMWARE_VA: u64 = 0x3000_0000;
 /// Our object of the network link and the service's.
 const LINK_VA: [u64; 2] = [0x2800_0000, 0x2900_0000];
 const BELL_STACK_VA: u64 = 0x2d00_0000;
@@ -282,8 +285,8 @@ pub fn run(start: Startup<'_>) -> u32 {
         return 1;
     };
     let cards = CARD_NAMES.map(|name| start.capability(name));
-    let outside =
-        ["net-link", "usb-link", "wifi", "tfs-secrets"].map(|name| start.capability(name));
+    let outside = ["net-link", "usb-link", "wifi", "tfs-secrets", "firmware"]
+        .map(|name| start.capability(name));
     let held = window(HELD_VA);
     // SAFETY: nothing else in this program uses these addresses.
     if let Err(error) = unsafe { mem_map(held, HELD, MAP_WRITE) } {
@@ -356,7 +359,7 @@ fn host(
     linux: Handle,
     ramdisk: Handle,
     cards: [Option<Handle>; pci::CARDS],
-    [service, usb, wifi, secrets]: [Option<Handle>; 4],
+    [service, usb, wifi, secrets, firmware]: [Option<Handle>; 5],
     held: &mut Held<'_>,
     args: &str,
 ) -> Result<(), Failure> {
@@ -370,7 +373,12 @@ fn host(
         wifi: wifi
             .map(|clients| Wifi::new(clients, wake, secrets, args == "again"))
             .transpose()?,
+        firmware: Firmware::new(match firmware {
+            Some(archive) => image(archive, FIRMWARE_VA)?,
+            None => &[],
+        }),
     };
+    devices.firmware.connect(true);
     if !check && cards.iter().all(Option::is_none) {
         while !outside.needs_guest(&mut devices)? {
             let end = match &outside.wifi {
@@ -385,6 +393,10 @@ fn host(
                 Err(error) => return Err(error.into()),
             }
         }
+    }
+    // Also when nobody asked, because there is a card to lend. From now on the guest says whether there is a Wi-Fi card.
+    if let Some(wifi) = &mut outside.wifi {
+        wifi.guest_starts();
     }
 
     let mut parts: [Option<OwnedHandle>; PARTS.len()] = [const { None }; PARTS.len()];
@@ -408,7 +420,7 @@ fn host(
     };
     let (vm, khz) = Vm::create(creator, &regions, start).map_err(Failure::Create)?;
     // `earlycon` shows what goes wrong before Linux has its console. Without the clock's speed Linux measures it against a timer chip that is not there.
-    let command_line = Text::<256>::new(format_args!(
+    let command_line = Text::<512>::new(format_args!(
         "earlycon=uart8250,io,0x3f8 console=ttyS0 panic=-1 tsc=reliable tsc_early_khz={khz} {CARDS}"
     ));
     boot::load(
@@ -518,6 +530,7 @@ struct Outside {
     network: Option<Network>,
     usb: Option<Usb>,
     wifi: Option<Wifi>,
+    firmware: Firmware<'static>,
 }
 
 impl Outside {
@@ -531,12 +544,6 @@ impl Outside {
             Some(wifi) => wifi.wanted()?,
             None => false,
         };
-        if device || network {
-            // From now on the guest says whether there is a card.
-            if let Some(wifi) = &mut self.wifi {
-                wifi.guest_starts();
-            }
-        }
         Ok(device || network)
     }
 
@@ -555,6 +562,7 @@ impl Outside {
             Some(wifi) => wifi.exchange(&mut devices.wifi, ram)?,
             None => devices.wifi.control(ram),
         }
+        self.firmware.exchange(&mut devices.firmware, ram);
         interrupt(vm, devices);
         Ok(())
     }

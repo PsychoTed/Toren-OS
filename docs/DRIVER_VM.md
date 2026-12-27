@@ -214,9 +214,14 @@ revision in `atl1c` wants to change a setting that it cannot reach). Nobody has 
 * **Cards that only have the old kind of interrupt** (Intel's `e1000`, Realtek's RTL8139, Atheros' `atl1e`): Toren needs MSI.
 * **Server cards above 10 Gbit.**
 
-**Built-in Wi-Fi** is lent when it is from Intel, Realtek or MediaTek. No such card has been tried yet. The guest has the drivers `iwlwifi`, `rtw88` (8723DE,
-8821CE, 8822BE, 8822CE), `mt76x2e` and `mt7921e`, and firmware for Realtek's four, for MediaTek's MT7612 and MT7921, and of Intel's cards for the 7265 alone. All of Intel's firmware up to Wi-Fi 6 is 12.5 MB
-packed and 30 MB unpacked: more than fits into the guest beside the rest, so it has to get only what the card in the computer needs.
+**Built-in Wi-Fi** is lent when it is from Intel, Realtek or MediaTek. The guest has the drivers `iwlwifi`, `rtw88` (8723DE,
+8821CE, 8822BE, 8822CE), `mt76x2e` and `mt7921e`. Tried: Intel's 7265 in an Asus GL753VD, 2026-12-27.
+
+**Firmware.** What wired cards and USB adapters need is in the guest's RAM disk. For built-in Wi-Fi it is 15 MB packed, for 40
+kinds of cards, and does not fit into the guest's memory. So it stays outside, in the archive `driver-vm-firmware`: Intel's cards from
+the 1000 to the BE200, and MediaTek's MT7922. When a driver asks for a file that Linux does not find, the init program
+(`init/src/firmware.rs`) asks for it by name through the virtio port `firmware`, `vm-host` (`src/firmware.rs`) sends it, and the init program
+unpacks it for the driver. Neither side has a list of cards. `vm-host` reads the archive where the boot loader put it, without a copy.
 
 **With several cards** Linux passes on the frames of one: a wired one with a cable, then a Wi-Fi card that has joined a network, then the others. Of equal
 ones it keeps the one it has. Of several Wi-Fi cards only the one it has had the longest joins networks; the others are left
@@ -303,7 +308,8 @@ Measured on 2026-12-22:
 | RAM disk with the init program | 0.2 MB |
 | Wi-Fi login program, compressed | 2.4 MB, most of it unused parts of OpenSSL; can probably shrink |
 | Firmware those drivers can ask for, compressed | 1.9 MiB, without the Atheros file (not found in the maker's package) and the radio rules table |
-| **Guest for Wi-Fi on USB** | **about 7 MB**; 8.3 MB with the firmware of the Marvell, Realtek, Ralink and MediaTek cards that its drivers know, and Intel's 7265 (5.0 MB unpacked, 2026-12-27) |
+| **Guest for Wi-Fi on USB** | **about 7 MB**; 7.4 MB with the firmware of the Marvell, Realtek, Ralink and MediaTek cards that its drivers know (2026-12-27) |
+| Firmware for built-in Wi-Fi, outside the guest's memory | 15 MB on the image and in Toren's memory; the largest file is 2.4 MB unpacked |
 | Firmware for *all* Wi-Fi cards, whole Ubuntu packages | 195 MiB (Intel 97, Qualcomm 47, MediaTek 27, Broadcom 11, Marvell 7, Realtek 7) |
 
 So the first step costs the ISO almost nothing. The large number belongs to PCIe cards (step 8), and even

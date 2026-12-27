@@ -10,11 +10,14 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-/// Boot modules. Neither is part of Toren (tools/driver-vm builds them).
+/// Boot modules. None is part of Toren (tools/driver-vm builds them).
 const LINUX: &str = "driver-vm-linux";
 const RAMDISK: &str = "driver-vm-ramdisk";
+/// What Linux gives to the network cards that need it. A guest without it is an older one.
+const FIRMWARE: &str = "driver-vm-firmware";
 const MAX_LINUX: usize = 32 << 20;
 const MAX_RAMDISK: usize = 16 << 20;
+const MAX_FIRMWARE: usize = 48 << 20;
 
 /// Where the USB drivers offer `vm-host` a device for the guest (user/usb-link.rs).
 static USB_LINK: Mutex<Option<TryArc<Endpoint>>> = Mutex::new(None);
@@ -164,7 +167,8 @@ fn give_up() {
 /// `None` without the program or a guest.
 fn start(args: &str) -> Option<Result<Arc<crate::process::Process>, StartError>> {
     let Some(Target::Module(program)) = crate::programs::find_any("vm-host") else { return None };
-    let files = guest()?;
+    let mut files = Vec::from(guest()?);
+    files.extend(BootModuleGrant::find(FIRMWARE, "firmware", MAX_FIRMWARE).and_then(BootModuleGrant::in_place));
     let creator = Grant { name: "vm-creator", object: Object::VmCreator, rights: rights::SEND, under: None, flags: 0 };
     let mut grants = alloc::vec::Vec::from([creator]);
     // The guest's network card becomes Toren's.

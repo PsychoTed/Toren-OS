@@ -49,14 +49,15 @@ The same access point in Toren, joined with the shell's `wifi` (emulated virtual
 cargo build --locked --release --target x86_64-unknown-linux-musl --manifest-path tools/driver-vm/try-ap/Cargo.toml
 mkdir $W/first && cp tools/driver-vm/try-ap/target/x86_64-unknown-linux-musl/release/driver-vm-try-ap $W/first/init
 tools/driver-vm/build-initramfs.sh $W/initramfs-ap.gz $W/first/init $W/login/wpa_supplicant $W/login/hostapd
-make test-driver-vm-wifi DRIVER_VM_LINUX=$W/ap/arch/x86/boot/bzImage DRIVER_VM_RAMDISK=$W/initramfs-ap.gz
+make test-driver-vm-wifi DRIVER_VM_LINUX=$W/ap/arch/x86/boot/bzImage DRIVER_VM_RAMDISK=$W/initramfs-ap.gz \
+    DRIVER_VM_FIRMWARE=$W/firmware-ap   # from build-test-guest.sh
 make test-driver-vm-wifi-panel DRIVER_VM_LINUX=$W/ap/arch/x86/boot/bzImage DRIVER_VM_RAMDISK=$W/initramfs-ap.gz   # from the desktop
 ```
 
 What a real Wi-Fi card needs, the login program and the firmware, goes into the initial RAM disk:
 
 ```sh
-tools/driver-vm/fetch-firmware.sh $W/firmware
+tools/driver-vm/fetch-firmware.sh $W/firmware $W/driver-vm-firmware   # the second for Toren, for cards that need more
 tools/driver-vm/build-initramfs.sh $W/initramfs-wifi.gz $W/login/wpa_supplicant $W/firmware
 ```
 
@@ -70,6 +71,7 @@ Needs `gcc`, `make`, `flex`, `bison`, `bc`, `cpio`, the headers of libelf and Op
 | `image.txt`, `fetch-guest.sh` | The published guest that `make iso` puts into an image |
 | `build-release.sh`, `licenses.txt` | The whole guest, its source and its licenses |
 | `build-test-guest.sh` | After it: the same guest with the imitated access point, and the one that attacks |
+| `fetch-firmware.sh`, `pack-firmware.sh` | The firmware: some in the RAM disk, the rest in an archive from which Toren gives Linux what it asks for |
 | `base.config` | What every guest has. No IP, no loadable modules |
 | `reference.config` | PCI and the card QEMU imitates, only for `try.sh` |
 | `pci.config` | PCI and wired network cards on it, for a card that Toren lends to the guest |

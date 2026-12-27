@@ -263,6 +263,7 @@ driver-vm-attack-iommu-amd bios max,+svm,+npt 2 driver_vm_attack        release
         CASES="
 driver-vm-wifi             bios max,+svm,+npt 1 driver_vm_wifi             release
 driver-vm-wifi-known       bios max,+svm,+npt 1 driver_vm_wifi_known       release
+driver-vm-wifi-lent-iommu-intel bios max,+svm,+npt 2 driver_vm_wifi_lent    release
 "
     elif [ "$VIRTUAL_GUEST_ACCEL" = tcg ]; then
         # Emulated AMD virtualization, so any machine can run it. Intel's is not emulated by QEMU.
@@ -305,6 +306,9 @@ make_iso() {
     elif [ -n "${DRIVER_VM_LINUX:-}" ]; then
         cp "$DRIVER_VM_LINUX" "$dir/boot/user/driver-vm-linux"
         cp "$DRIVER_VM_RAMDISK" "$dir/boot/user/driver-vm-ramdisk"
+        # The archive belongs to its guest.
+        rm -f "$dir/boot/user/driver-vm-firmware"
+        [ -z "${DRIVER_VM_FIRMWARE:-}" ] || cp "$DRIVER_VM_FIRMWARE" "$dir/boot/user/driver-vm-firmware" || exit 2
     fi
     if [ "$value" = linux_programs ]; then
         # The ordinary boot, with test programs of linux/ beside Toren's own.
@@ -603,7 +607,7 @@ run_case_once() {
         devices=(-device qemu-xhci,id=xhci
             -netdev "user,id=net0,restrict=on,$web:80-$answer,$web:443-$answer p256,$web:444-$answer rsa"
             -device usb-net,id=adapter,netdev=net0,bus=xhci.0)
-    elif [[ "$name" = driver-vm-@(pci|lend|attack|refused|restart-pci)-* ]]; then
+    elif [[ "$name" = driver-vm-@(pci|lend|attack|refused|restart-pci|wifi-lent)-* ]]; then
         # The same network behind a card on PCI, which can reset itself, or with `-link` is reset through its port.
         # (QEMU's e1000e has no reset of its own either, but its MSI fails Linux's test on plain QEMU too.)
         local card=igb
@@ -1076,6 +1080,7 @@ run_case_once() {
     if [[ "$name" = driver-vm-wifi* ]]; then
         local known=()
         [[ "$name" = driver-vm-wifi-known ]] && known=("$OUT/$name-disk.raw")
+        [[ "$name" = driver-vm-wifi-lent-* ]] && known=(lent)
         timeout "$TIMEOUT" python3 -I tests/driver_vm_wifi.py "$OUT/$name.mon" "$OUT/$name.log" "${known[@]}" >"$OUT/$name.input" 2>&1 &
         input_pid=$!
     fi

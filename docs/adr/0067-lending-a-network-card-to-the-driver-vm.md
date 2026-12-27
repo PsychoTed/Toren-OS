@@ -153,7 +153,8 @@ Each is a PR of its own.
 4. **Reset of the link,** for Realtek. A reset clears the card's command register and addresses. If they are not clear afterwards, it did not
    reach the card, and the card is not lent, unless its own command stops it (section 4).
 5. **A real machine,** the GL753VD's Wi-Fi first, with firmware for it in the guest (1.0 MB, `iwlwifi-7265D-29.ucode`, if the card is the later of the two
-   variants that share the number). Then more cards.
+   variants that share the number). Then more cards. Works since 2026-12-27. Firmware for
+   the others is handed to the guest when its driver asks (docs/DRIVER_VM.md).
 
 ### Tests
 
