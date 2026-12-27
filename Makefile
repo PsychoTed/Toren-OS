@@ -134,7 +134,7 @@ QEMU_FLAGS := -M q35 -cpu max -m 512M -cdrom $(ISO) -no-reboot
 
 .PHONY: all driver-vm-guest user user-sse test-fetch test-packages test-updater update-file installer esp-image kernel kernel-selftest kernel-cases iso iso-selftest iso-hwtest img-hwtest pack-iso test-secure-boot run run-selftest run-uefi run-serial check-arm user-arm test-arm run-arm kernel-lint app-docs test test-build-checks metrics metrics-add \
         changelog-check changelog-preview changelog-release test-virtual-guest test-virtual-guest-extended test-virtual-guest-restrictions test-virtual-machine \
-        test-virtual-guest-emulated test-driver-vm test-driver-vm-emulated test-driver-vm-wifi test-driver-vm-attack clean
+        test-virtual-guest-emulated test-driver-vm test-driver-vm-emulated test-driver-vm-wifi test-driver-vm-wifi-panel test-driver-vm-attack clean
 
 all: iso
 
@@ -376,6 +376,15 @@ test-driver-vm test-driver-vm-emulated test-driver-vm-wifi test-driver-vm-attack
 	$(MAKE) iso ARCH=x86_64 DRIVER_VM=
 	DRIVER_VM_LINUX="$(DRIVER_VM_LINUX)" DRIVER_VM_RAMDISK="$(DRIVER_VM_RAMDISK)" \
 	    TEST_VIRTUAL_GUEST=1 TEST_GUEST_CASE=$(GUEST_CASE) TEST_GUEST_ACCEL=$(GUEST_ACCEL) bash tests/run.sh
+
+# The desktop's Wi-Fi panel, with the same guest as `-wifi`. SCREENSHOTS=<directory> keeps pictures.
+test-driver-vm-wifi-panel:
+	@test -f "$(DRIVER_VM_LINUX)" && test -f "$(DRIVER_VM_RAMDISK)" || { echo "Set DRIVER_VM_LINUX and DRIVER_VM_RAMDISK (tools/driver-vm/README.md)." >&2; exit 2; }
+	$(MAKE) iso ARCH=x86_64 DRIVER_VM= USER_FEATURES=gui-control-server/test-menu-trace
+	TFS_UNLOCK_TEST_POOL="$(CURDIR)/build/wifi-panel-pool.raw" cargo test --locked --quiet --manifest-path user/Cargo.toml \
+	    -p tfs-server write_unlock_test_pool -- --ignored
+	python3 -I tests/driver_vm_wifi_panel.py build/iso_root "$(DRIVER_VM_LINUX)" "$(DRIVER_VM_RAMDISK)" \
+	    build/wifi-panel-pool.raw build/test-virtual-guest/wifi-panel $(if $(SCREENSHOTS),--screenshots "$(SCREENSHOTS)")
 
 # The same tests with AMD virtualization emulated by QEMU: any machine and CI can run them.
 test-virtual-guest-emulated:

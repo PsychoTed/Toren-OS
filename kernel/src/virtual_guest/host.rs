@@ -80,7 +80,7 @@ pub(crate) fn usb_driver_grant(controller: (u16, u8, u8, u8)) -> Option<Grant<'s
     Some(Grant { under: Some((*holder, sender)), ..grant })
 }
 
-/// For the shell: it may name a Wi-Fi network and ask what became of it.
+/// For the shell and the desktop's compositor: they may name a Wi-Fi network and ask what became of it.
 pub(crate) fn wifi_grant() -> Option<Grant<'static>> {
     client_grant("wifi", &WIFI, rights::SEND)
 }

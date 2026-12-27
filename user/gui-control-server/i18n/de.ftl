@@ -90,3 +90,36 @@ linux-file-no-libraries = { $app } braucht Bibliotheken, die hier fehlen. Sie ko
 
 # Die eigenen Systemdateien werden weggelassen: Der Desktop hielt damit zweimal keine Minute (ADR-0064).
 system-files-skipped = Ihre eigenen Systemdateien sind außer Gebrauch: Der Desktop endete zweimal. Siehe System in Dateien.
+
+# The Wi-Fi panel under the tray's network icon. The name of the network comes after wifi-joined and wifi-joining, and under wifi-password and wifi-remember-ask.
+wifi-no-service = WLAN gibt es auf diesem Computer nicht
+wifi-broken = Der WLAN-Dienst antwortet nicht
+wifi-joined = Verbunden mit
+wifi-joining = Verbinden mit
+wifi-starting = WLAN startet...
+wifi-no-card = Keine WLAN-Karte, die Toren nutzen kann
+wifi-lost = Die Verbindung ging verloren
+wifi-idle = Nicht verbunden
+wifi-searching = Netzwerke werden gesucht...
+wifi-none = Keine Netzwerke in Reichweite
+wifi-search = Erneut suchen
+wifi-leave = Trennen
+wifi-connect = Verbinden (Enter)
+wifi-back = Zurück (Esc)
+wifi-password = Passwort für
+wifi-short = 8 bis 63 Zeichen, ohne Umlaute
+wifi-wrong = Falsches Passwort
+wifi-not-found = Das Netzwerk ist außer Reichweite
+wifi-slow = Noch keine Antwort. Erneut versuchen.
+wifi-other = Toren kann sich bei dieser Art nicht anmelden
+wifi-remember-ask = Verbunden. Dieses Netzwerk merken?
+wifi-remember = Merken (Enter)
+wifi-forgo = Nicht jetzt (Esc)
+wifi-remembered = Toren verbindet sich nach dem Start selbst
+wifi-not-encrypted = Nicht gemerkt: nur mit verschlüsselter Platte
+wifi-full = Nicht gemerkt: Toren kennt schon 16
+wifi-not-saved = Nicht gemerkt: die Platte antwortet nicht
+wifi-row-joined = Verbunden
+wifi-row-known = Gemerkt
+wifi-row-open = Offen
+wifi-row-other = Geht nicht
