@@ -36,6 +36,10 @@ read, a bad checksum, an unsupported form) it prints a line that says what was s
 was and which limit or error stopped it. A plain `continue`, `break`, `.take(N)`, `.ok()` or
 `unwrap_or_default()` on such data is a review finding. How to write the line and what to test:
 [docs/HARDWARE_PORTABILITY.md](docs/HARDWARE_PORTABILITY.md#never-skip-silently).
+10. **A driver starts its device from the beginning.** Never trust what the firmware, another system or
+an earlier start of Toren left in a device: a warm restart does not clear it. Reset the device the way its
+specification says, or, if it has no reset, write every setting that the driver depends on. What to do
+and what each driver does: [docs/HARDWARE_PORTABILITY.md](docs/HARDWARE_PORTABILITY.md#never-trust-what-was-left-in-a-device).
 
 ## Audit Findings
 

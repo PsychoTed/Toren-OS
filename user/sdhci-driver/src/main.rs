@@ -642,6 +642,11 @@ mod target {
         let base =
             l::base_clock(capabilities, version).ok_or("the controller does not name its clock")?;
         let power = l::power(capabilities).ok_or("no 3.3 V for the card")?;
+        // A card that another system switched to 1.8 V signals or a faster mode forgets that only
+        // without power: 1 ms (Physical Layer 6.4.1), and the voltage needs time to fall.
+        r.write(l::CLOCK, 0u16);
+        r.write(l::POWER, 0u8);
+        pause(10_000_000)?;
         r.write(l::POWER, power);
         r.write(l::TIMEOUT, 0xeu8);
         r.write(l::HOST_CONTROL, l::ADMA2);
