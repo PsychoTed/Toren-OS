@@ -17,6 +17,7 @@ fn main() {
     ] {
         raster(&format!("../../assets/dock/{name}.alpha"), name);
     }
+    outlines::build();
     let apps = apps::read();
     texts::build(&apps);
     apps::generate(&apps);
@@ -120,6 +121,227 @@ mod bundle {
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
         );
+    }
+}
+
+/// `vector.rs` fills polygons only. The curves of Noto Sans Bold and the round
+/// parts of the window buttons become straight lines here, short enough that
+/// nobody sees them at 400 %.
+mod outlines {
+    use skrifa::{
+        FontRef, MetadataProvider,
+        instance::{LocationRef, Size},
+        outline::{DrawSettings, OutlinePen},
+    };
+    use std::{env, f64::consts::PI, fmt::Write, fs, path::Path};
+
+    const FONT: &str = "../../assets/fonts/NotoSans-Bold.ttf";
+    /// Latin, Greek and Cyrillic letters, and the signs that titles have.
+    const RANGES: [(u32, u32); 12] = [
+        (0x20, 0x7e),
+        (0xa0, 0x17f),
+        (0x218, 0x21b),
+        (0x386, 0x3ce),
+        (0x400, 0x45f),
+        (0x490, 0x491),
+        (0x1e9e, 0x1e9e),
+        (0x2010, 0x2026),
+        (0x2039, 0x203a),
+        (0x20ac, 0x20ac),
+        (0x2116, 0x2116),
+        (0x2122, 0x2122),
+    ];
+    /// How far a line may lie beside its curve, in font units (1000 in the text's size).
+    const TOLERANCE: f64 = 5.0;
+
+    type Point = (f64, f64);
+
+    #[derive(Default)]
+    struct Lines {
+        contours: Vec<Vec<Point>>,
+        at: Point,
+    }
+
+    impl Lines {
+        fn curve(&mut self, bend: f64, point: impl Fn(f64) -> Point) {
+            // A curve split in n pieces is n * n times closer to its lines.
+            let pieces = (bend / TOLERANCE).sqrt().ceil().max(1.0) as u32;
+            for i in 1..=pieces {
+                let to = point(f64::from(i) / f64::from(pieces));
+                self.contours.last_mut().unwrap().push(to);
+                self.at = to;
+            }
+        }
+    }
+
+    impl OutlinePen for Lines {
+        fn move_to(&mut self, x: f32, y: f32) {
+            self.at = (x.into(), y.into());
+            self.contours.push(vec![self.at]);
+        }
+        fn line_to(&mut self, x: f32, y: f32) {
+            self.at = (x.into(), y.into());
+            self.contours.last_mut().unwrap().push(self.at);
+        }
+        fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+            let (a, b, c): (Point, Point, Point) =
+                (self.at, (x1.into(), y1.into()), (x.into(), y.into()));
+            let bend = (a.0 - 2.0 * b.0 + c.0).hypot(a.1 - 2.0 * b.1 + c.1) / 4.0;
+            self.curve(bend, |t| {
+                let mix = |a: f64, b: f64, c: f64| {
+                    (1.0 - t) * (1.0 - t) * a + 2.0 * t * (1.0 - t) * b + t * t * c
+                };
+                (mix(a.0, b.0, c.0), mix(a.1, b.1, c.1))
+            });
+        }
+        fn curve_to(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32) {
+            panic!("{FONT} has TrueType curves only");
+        }
+        fn close(&mut self) {}
+    }
+
+    fn list(contours: &[Vec<Point>]) -> String {
+        let mut out = String::from("&[");
+        for (i, contour) in contours.iter().enumerate() {
+            let mut points: Vec<(i16, i16)> = contour
+                .iter()
+                .map(|&(x, y)| (x.round() as i16, y.round() as i16))
+                .collect();
+            points.dedup();
+            if points.first() == points.last() {
+                points.pop();
+            }
+            if i != 0 {
+                out.push_str("[BREAK, 0], ");
+            }
+            for (x, y) in points {
+                write!(out, "[{x}, {y}], ").unwrap();
+            }
+        }
+        out.push(']');
+        out
+    }
+
+    /// A round corner's or a circle's points, from one angle to another in quarter turns.
+    fn arc((x, y): Point, r: f64, from: f64, to: f64, steps: u32) -> Vec<Point> {
+        (0..=steps)
+            .map(|i| {
+                let turn = from + (to - from) * f64::from(i) / f64::from(steps);
+                let (sin, cos) = (turn * PI / 2.0).sin_cos();
+                (x + r * cos, y + r * sin)
+            })
+            .collect()
+    }
+
+    /// A box with round corners.
+    fn round((x, y): Point, half: Point, r: f64) -> Vec<Point> {
+        let (w, h) = (half.0 - r, half.1 - r);
+        [(w, h), (-w, h), (-w, -h), (w, -h)]
+            .into_iter()
+            .enumerate()
+            .flat_map(|(i, (dx, dy))| arc((x + dx, y + dy), r, i as f64, i as f64 + 1.0, 4))
+            .collect()
+    }
+
+    /// Its outline only, `line` wide: the hole runs the other way round.
+    fn ring(middle: Point, half: Point, r: f64, line: f64) -> [Vec<Point>; 2] {
+        let mut hole = round(middle, (half.0 - line, half.1 - line), (r - line).max(1.0));
+        hole.reverse();
+        [round(middle, half, r), hole]
+    }
+
+    /// A line with round ends.
+    fn stroke(from: Point, to: Point, line: f64) -> Vec<Point> {
+        let turn = (to.1 - from.1).atan2(to.0 - from.0) / (PI / 2.0);
+        let mut points = arc(to, line / 2.0, turn - 1.0, turn + 1.0, 6);
+        points.extend(arc(from, line / 2.0, turn + 1.0, turn + 3.0, 6));
+        points
+    }
+
+    pub fn build() {
+        println!("cargo:rerun-if-changed={FONT}");
+        let font = fs::read(FONT).unwrap();
+        let font = FontRef::new(&font).unwrap();
+        let (size, place) = (Size::unscaled(), LocationRef::default());
+        assert_eq!(font.metrics(size, place).units_per_em, 1000);
+        let (letters, outlines) = (font.charmap(), font.outline_glyphs());
+        let widths = font.glyph_metrics(size, place);
+        let mut out = String::from("static GLYPHS: &[Glyph] = &[\n");
+        for ch in RANGES
+            .into_iter()
+            .flat_map(|(first, last)| first..=last)
+            .filter_map(char::from_u32)
+        {
+            let Some(id) = letters.map(ch) else {
+                assert!(!ch.is_ascii(), "{FONT} has no {ch:?}");
+                continue;
+            };
+            let mut lines = Lines::default();
+            let settings = DrawSettings::unhinted(size, place);
+            let glyph = outlines.get(id).unwrap();
+            glyph.draw(settings, &mut lines).unwrap();
+            let advance = widths.advance_width(id).unwrap() as u16;
+            let outline = list(&lines.contours);
+            writeln!(
+                out,
+                "Glyph {{ ch: {ch:?}, advance: {advance}, outline: {outline} }},"
+            )
+            .unwrap();
+        }
+        out.push_str("];\n");
+
+        // The shapes of the window buttons, in a box of 260 units: 26 logical pixels.
+        const LINE: f64 = 13.0;
+        let shapes = [
+            ("DISC", vec![arc((0.0, 0.0), 130.0, 0.0, 4.0, 48)]),
+            (
+                "CLOSE",
+                vec![
+                    stroke((-38.0, -38.0), (38.0, 38.0), LINE),
+                    stroke((-38.0, 38.0), (38.0, -38.0), LINE),
+                ],
+            ),
+            ("MINIMIZE", vec![stroke((-42.0, 0.0), (42.0, 0.0), LINE)]),
+            (
+                "MAXIMIZE",
+                ring((0.0, 0.0), (45.0, 45.0), 14.0, LINE).into(),
+            ),
+            (
+                "RESTORE",
+                [
+                    ring((-10.0, -10.0), (36.0, 36.0), 12.0, LINE).to_vec(),
+                    // The window behind: only what the one in front leaves to see.
+                    vec![
+                        stroke((-18.0, 42.0), (28.0, 42.0), LINE),
+                        stroke((28.0, 42.0), (40.0, 30.0), LINE),
+                        stroke((40.0, 30.0), (40.0, -18.0), LINE),
+                    ],
+                ]
+                .concat(),
+            ),
+            (
+                "PADLOCK",
+                [
+                    vec![round((0.0, -22.0), (42.0, 32.0), 10.0)],
+                    vec![
+                        stroke((-25.0, 5.0), (-25.0, 25.0), LINE),
+                        stroke((25.0, 5.0), (25.0, 25.0), LINE),
+                    ],
+                    (0..8)
+                        .map(|i| {
+                            let ends = arc((0.0, 25.0), 25.0, 0.0, 2.0, 8);
+                            stroke(ends[i], ends[i + 1], LINE)
+                        })
+                        .collect(),
+                ]
+                .concat(),
+            ),
+        ];
+        for (name, contours) in shapes {
+            writeln!(out, "pub static {name}: &Outline = {};", list(&contours)).unwrap();
+        }
+        let dir = env::var_os("OUT_DIR").unwrap();
+        fs::write(Path::new(&dir).join("outlines.rs"), out).unwrap();
     }
 }
 

@@ -31,11 +31,11 @@ How it works, so a check can do the same by hand:
    its only window, with the grants of its manifest. `Toren.launch` opens it
    through the Apps menu instead (needs the compositor's `test-menu-trace`, see
    its docstring).
-3. The first window's content starts at logical (16, 80): 16 from the
-   left, the 40-pixel top row, 16 more, and the 24-pixel title bar
+3. The first window's content starts at logical (16, 96): 16 from the
+   left, the 40-pixel top row, 16 more, and the 40-pixel title bar
    (`user/gui-control-server/src/placement.rs`). The pointer is a PS/2
    mouse that moves in logical pixels at every `display.scale`, so screen
-   point = (16 + x, 80 + y) for a node's (x, y). `Toren.home()` reads where
+   point = (16 + x, 96 + y) for a node's (x, y). `Toren.home()` reads where
    the pointer is and moves it to the top left corner. Every move waits for
    the compositor to report the pointer there, so a click never overtakes
    the motion before it (GUI-153): QEMU sends a button at once but a long
@@ -99,10 +99,10 @@ from collections import namedtuple
 DISK_SIZE = 64 * 1024 * 1024
 
 # Where the first window's content starts, in logical pixels
-# (placement.rs: TOP_ROW 40, first window at offset 16, TITLE 24).
-CONTENT = (16, 40 + 16 + 24)
+# (placement.rs: TOP_ROW 40, first window at offset 16, TITLE 40).
+CONTENT = (16, 40 + 16 + 40)
 # A window from the Apps menu opens one step (24, 24) further in.
-LAUNCHED = (16 + 24, 40 + 16 + 24 + 24)
+LAUNCHED = (16 + 24, 40 + 16 + 24 + 40)
 NODE = re.compile(r'\[([A-Za-z]+) "((?:[^"\\]|\\.)*)" (-?[0-9]+),(-?[0-9]+),([0-9]+),([0-9]+)([a-z ]*)\]')
 PAUSE = 0.15
 
@@ -283,7 +283,9 @@ class Toren:
         self.key("ret")
         nodes = self.wait(lambda nodes: True, timeout=timeout, after=mark)
         self.cursor = None
-        self.content = LAUNCHED
+        # A tall window opens higher up: it keeps 8 pixels free above the dock's row of 40 (`clamp` in placement.rs).
+        screen = (self.screen or (1280, 800))[1] * 100 // self.scale
+        self.content = LAUNCHED[0], min(LAUNCHED[1], screen - 40 - 8 - nodes[0].height)
         return nodes
 
     def menu_line(self, after=0):

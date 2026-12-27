@@ -1004,6 +1004,48 @@ impl Display {
         }
     }
 
+    /// Blend smooth pixels over what is composed already.
+    #[cfg(target_os = "none")]
+    fn blend(&self, x: u32, y: u32, pixel: [u8; 4], alpha: u8) {
+        if alpha == 255 {
+            self.write_pixel(x, y, &pixel);
+        } else {
+            let mixed = self.mix(self.staged(x, y), pixel, alpha);
+            self.write_pixel(x, y, &mixed);
+        }
+    }
+
+    /// One of the shapes of `vector`, in a square of logical pixels. Only while composing.
+    #[cfg(target_os = "none")]
+    pub fn shape(&self, square: Rect, shape: &crate::vector::Outline, colour: [u8; 3]) {
+        let area = self.physical(square);
+        let Some(clip) = self.clipped(area).filter(|_| self.stages()) else {
+            return;
+        };
+        let pixel = self.encode_rgb(colour);
+        crate::vector::shape(shape, area, clip, |x, y, a| self.blend(x, y, pixel, a));
+    }
+
+    /// One line of a title bar's text in the middle of `room`'s height. Only while composing.
+    #[cfg(target_os = "none")]
+    pub fn title(&self, room: Rect, text: &str, colour: [u8; 3]) {
+        let area = self.physical(room);
+        let Some(clip) = self.clipped(area).filter(|_| self.stages()) else {
+            return;
+        };
+        let pixel = self.encode_rgb(colour);
+        let size = title_size();
+        crate::vector::text(text, size, area, clip, |x, y, a| {
+            self.blend(x, y, pixel, a);
+        });
+    }
+
+    /// How many logical pixels [`title`](Self::title) needs for `text`.
+    #[cfg(target_os = "none")]
+    pub fn title_width(text: &str) -> u32 {
+        scale::from_buffer(crate::vector::width(text, title_size()))
+    }
+
     fn decode_rgb(&self, pixel: u32) -> [u8; 3] {
         self.channels.map(|(shift, bits)| {
             let mask = (1u32 << bits) - 1;
@@ -1170,6 +1212,12 @@ fn glyph(
     use noto_sans_mono_bitmap::{FontWeight, get_raster};
     get_raster(ch, FontWeight::Regular, raster)
         .or_else(|| get_raster('?', FontWeight::Regular, raster))
+}
+
+/// Height of a title's letters, 15 logical pixels, in 1/256 physical ones.
+#[cfg(target_os = "none")]
+fn title_size() -> u32 {
+    15 * 256 * u32::from(scale::percent()) / 100
 }
 
 /// The prompt pixels come from trusted compositor code, never from a client.

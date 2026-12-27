@@ -28,6 +28,9 @@ mod trusted_colors;
 #[cfg(target_os = "none")]
 mod trusted_paint;
 #[cfg(any(target_os = "none", test))]
+#[cfg_attr(test, allow(dead_code))]
+mod vector;
+#[cfg(any(target_os = "none", test))]
 mod veil;
 #[cfg(any(test, all(target_os = "none", feature = "bundled-wallpaper")))]
 mod wallpaper;
@@ -171,6 +174,7 @@ mod target {
     use super::trusted_colors::{TRUSTED, decoration, slot_fill};
     use super::unlock_view::{Needs, Phase, Prompt};
     use super::unlock_worker::{Answer as UnlockAnswer, Worker as UnlockWorker};
+    use super::vector;
     use super::wifi_view::Panel as WifiPanel;
     use super::wifi_worker::Worker as WifiWorker;
     use super::window_store::WindowStore;
@@ -3884,9 +3888,6 @@ mod target {
         meter: super::latency::Meter,
     }
 
-    /// Width of the trusted marker at the left of a trusted title bar.
-    const TRUSTED_MARK: u32 = 6;
-
     impl NativePixels<'_> {
         fn repaint_pointer_damage(
             &mut self,
@@ -4223,126 +4224,69 @@ mod target {
                     let selected = palette();
                     let colours = decoration(trusted, &selected);
                     let title_bg = if focused {
-                        colours.surface_raised
-                    } else {
                         colours.surface
-                    };
-                    // Reuse the same background for icon holes. Trusted
-                    // titles never consult a wallpaper or theme wash.
-                    let background = |rect: Rect| -> Result<bool, Error> {
-                        if trusted {
-                            let Rect(x, y, w, h) = rect;
-                            display.fill_rect(x, y, w, h, title_bg)?;
-                            Ok(false)
-                        } else {
-                            managed
-                                .desktop
-                                .panel(display, rect, super::desktop::TITLE, title_bg)
-                        }
-                    };
-                    background(Rect(x, y, width, TITLE))?;
-                    if focused && !trusted {
-                        display.fill_rect(x, y + TITLE - 2, width, 2, selected.accent)?;
-                    }
-                    let buttons = managed.layout.buttons(slot);
-                    let hover = managed.title_hover().filter(|h| h.0 == slot);
-                    let hot = hover.map(|h| h.1);
-                    if let Some((_, index, Rect(left, top, w, _))) = hover {
-                        let fill = if index == 0 {
-                            colours.error
-                        } else {
-                            colours.accent
-                        };
-                        display.fill_rect(left + 1, top + 3, w - 2, 17, fill)?;
-                    }
-                    // The palette guarantees both hover fills contrast with background.
-                    let ink = |index| {
-                        if hot == Some(index) {
-                            colours.background
-                        } else {
-                            colours.text
-                        }
-                    };
-                    if managed.layout.maximizable(slot) {
-                        // Maximize: a box, or two stacked boxes to restore.
-                        let left = x + width - 28;
-                        let outline = |x: u32, y: u32, w: u32, h: u32| {
-                            let colour = ink(1);
-                            display.fill_rect(x, y, w, 1, colour)?;
-                            display.fill_rect(x, y + h - 1, w, 1, colour)?;
-                            display.fill_rect(x, y, 1, h, colour)?;
-                            display.fill_rect(x + w - 1, y, 1, h, colour)
-                        };
-                        if managed.layout.state(slot) == WindowState::Normal {
-                            outline(left, y + 7, 9, 9)?;
-                        } else {
-                            outline(left + 2, y + 5, 7, 7)?;
-                            if hot == Some(1) {
-                                display.fill_rect(left, y + 9, 7, 7, colours.accent)?;
-                            } else {
-                                background(Rect(left, y + 9, 7, 7))?;
-                            }
-                            outline(left, y + 9, 7, 7)?;
-                        }
-                    }
-                    if trusted {
-                        // The trusted marker: an accent bar and the
-                        // word "System" in the accent (never colour
-                        // alone, ADR-0024 section 4), which no app
-                        // can put in a title bar.
-                        display.fill_rect(x, y, TRUSTED_MARK, TITLE, TRUSTED.accent)?;
-                        let mark = super::i18n::text("window-trusted-mark");
-                        let room = managed.layout.title_room(slot, TRUSTED_MARK + 4);
-                        let mark_width = (mark.chars().count() as u32 * 8 + 8).min(room);
-                        display.text_in(
-                            x + TRUSTED_MARK + 4,
-                            y + 4,
-                            mark_width,
-                            mark,
-                            TRUSTED.accent,
-                        )?;
-                        display.text_in(
-                            x + TRUSTED_MARK + 4 + mark_width,
-                            y + 4,
-                            room - mark_width,
-                            title,
-                            TRUSTED.text,
-                        )?;
                     } else {
-                        display.text_in(
-                            x + 4,
-                            y + 4,
-                            managed.layout.title_room(slot, 4),
-                            title,
-                            colours.text,
-                        )?;
+                        colours.background
+                    };
+                    let bar = Rect(x, y, width, TITLE);
+                    // Trusted titles never consult a wallpaper or theme wash.
+                    if trusted {
+                        display.fill_rect(x, y, width, TITLE, title_bg)?;
+                    } else {
+                        managed
+                            .desktop
+                            .panel(display, bar, super::desktop::TITLE, title_bg)?;
                     }
-                    if buttons >= 2 {
-                        let minimize = managed.layout.minimize_index(slot);
-                        display.fill_rect(
-                            x + width - (minimize + 1) * 16 + 4,
-                            y + 14,
-                            8,
-                            2,
-                            ink(minimize),
-                        )?;
+                    // High Contrast has one colour for both: a line shows the focus there.
+                    if focused && !trusted && colours.surface == colours.background {
+                        display.fill_rect(x, y + TITLE - 2, width, 2, colours.accent)?;
                     }
-                    if managed.layout.has_permissions(slot) {
-                        // A padlock: the app's Permissions page
-                        // (ADR-0037 section 5), drawn here so no app
-                        // can hide or fake it.
-                        let left = x + width - buttons * 16 + 4;
-                        let ink = colours.text;
-                        display.fill_rect(left, y + 10, 9, 7, ink)?;
-                        display.fill_rect(left + 1, y + 5, 1, 5, ink)?;
-                        display.fill_rect(left + 7, y + 5, 1, 5, ink)?;
-                        display.fill_rect(left + 2, y + 4, 5, 1, ink)?;
-                        background(Rect(left + 4, y + 12, 1, 3))?;
-                    }
-                    for row in 0..8 {
-                        for dx in [row, 7 - row] {
-                            display.fill_rect(x + width - 12 + dx, y + 8 + row, 2, 1, ink(0))?;
+                    let (bright, quiet) = (colours.text_bright, colours.menu_hint());
+                    let text = if focused { bright } else { quiet };
+                    let hot = managed
+                        .title_hover()
+                        .and_then(|(at, index, _)| (at == slot).then_some(index));
+                    let layout = &managed.layout;
+                    for index in 0..layout.buttons(slot) {
+                        let Some(round) = layout.button_rect(slot, index) else {
+                            continue;
+                        };
+                        let sign = match index {
+                            0 => vector::CLOSE,
+                            i if i == layout.minimize_index(slot) => vector::MINIMIZE,
+                            i if i > layout.minimize_index(slot) => vector::PADLOCK,
+                            _ if layout.state(slot) == WindowState::Normal => vector::MAXIMIZE,
+                            _ => vector::RESTORE,
+                        };
+                        // The palette guarantees that both hover fills contrast with
+                        // background, and text with the raised surface.
+                        let (fill, ink) = match (hot == Some(index), index) {
+                            (true, 0) => (Some(colours.error), colours.background),
+                            (true, _) => (Some(colours.accent), colours.background),
+                            _ if focused => (Some(colours.surface_raised), text),
+                            _ => (None, text),
+                        };
+                        if let Some(fill) = fill {
+                            display.shape(round, vector::DISC, fill);
                         }
+                        display.shape(round, sign, ink);
+                    }
+                    let (start, room) = layout.title_room(slot);
+                    if trusted {
+                        // The trusted marker: the word "System" in the
+                        // system's gold (never colour alone, ADR-0024
+                        // section 4), which no app can put in a title bar.
+                        let mark = super::i18n::text("window-trusted-mark");
+                        let mark_width = Display::title_width(mark).min(room);
+                        display.title(Rect(x + start, y, mark_width, TITLE), mark, TRUSTED.accent);
+                        let next = (mark_width + 12).min(room);
+                        display.title(Rect(x + start + next, y, room - next, TITLE), title, text);
+                    } else {
+                        // In the middle of the window, or as near as the buttons allow.
+                        let length = Display::title_width(title).min(room);
+                        let left =
+                            (width.saturating_sub(length) / 2).clamp(start, start + room - length);
+                        display.title(Rect(x + left, y, length, TITLE), title, text);
                     }
                 }
                 let y = y + bar;

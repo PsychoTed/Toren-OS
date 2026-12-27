@@ -229,7 +229,7 @@ def check(args, monitor):
             # The pointer still rests on the title bar from the first click.
             click(monitor)
             click(monitor)
-            guest.wait(size_is((width, height - 40 - 40 - 24)), timeout=20)
+            guest.wait(size_is((width, height - 40 - 40 - 40)), timeout=20)
             click(monitor)
             click(monitor)
             guest.wait(size_is((320, 440)), timeout=20)
