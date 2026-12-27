@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The app's heap: private pages from a fixed range, handed to
 //! `linked_list_allocator` (the toolkit, Cosmic Text and the app's state
-//! live here). The first 16 MiB are mapped on the first allocation, so an
+//! live here). The first MiB is mapped on the first allocation, so an
 //! app may build its state (`Vec`, `String`, `Box`) before it calls
 //! [`run`](crate::run). When an allocation does not fit, the heap maps more
 //! pages right after its top and grows, up to [`RESERVE`] (GUI-122). Window
@@ -23,15 +23,17 @@ pub const MAP_WRITE: u64 = 1;
 /// thread's and the settings watcher's stacks (0x2200_0000..) and the
 /// powerbox's exit stack (0x2401_0000).
 const BASE: u64 = 0x4000_0000;
-/// Mapped on first use: the shaping and glyph caches and the app's state.
-const INITIAL: u64 = 16 * 1024 * 1024;
+/// Mapped on first use. Most apps have a window with 2 or 3 MiB, so more than this would be memory that nobody
+/// uses, in every app.
+const INITIAL: u64 = 1024 * 1024;
 /// The most the heap grows to: up to the pixel arenas. The kernel says no
 /// before that only when the machine has no more memory for apps.
 pub const RESERVE: u64 = 256 * 1024 * 1024;
-/// Growth steps are whole MiB, at least [`MIN_GROWTH`], so a frame that
-/// grows by a row does not map pages one call at a time.
+/// Growth steps are whole MiB, so that a cache which grows does not map
+/// pages one call at a time.
 const STEP: u64 = 1024 * 1024;
-const MIN_GROWTH: u64 = 4 * STEP;
+/// The most that one call maps.
+const PIECE: u64 = 16 * STEP;
 
 struct Locked {
     busy: AtomicBool,
@@ -110,7 +112,7 @@ fn map(heap: &mut Heap) -> Result<(), libtoren::Error> {
 }
 
 /// Map pages right after the heap's top, enough for `layout` (in whole
-/// [`STEP`]s, at least [`MIN_GROWTH`]), and add them to the heap (the
+/// [`STEP`]s), and add them to the heap (the
 /// caller holds the lock). Pages mapped before a failure are kept.
 fn grow(heap: &mut Heap, layout: Layout) -> Result<(), libtoren::Error> {
     let top = heap.top() as u64;
@@ -122,7 +124,6 @@ fn grow(heap: &mut Heap, layout: Layout) -> Result<(), libtoren::Error> {
         .saturating_add(64)
         .div_ceil(STEP)
         .saturating_mul(STEP)
-        .max(MIN_GROWTH)
         .min(room);
     if want == 0 || !top.is_multiple_of(4096) {
         return Err(libtoren::Error::NoMemory);
@@ -130,7 +131,7 @@ fn grow(heap: &mut Heap, layout: Layout) -> Result<(), libtoren::Error> {
     let mut mapped = 0;
     let mut result = Ok(());
     while mapped < want {
-        let piece = (want - mapped).min(INITIAL);
+        let piece = (want - mapped).min(PIECE);
         // SAFETY: `top..end` belongs to the heap's reserved range and is
         // not mapped yet: the heap only ever grows from its top.
         if let Err(error) = unsafe { libtoren::mem_map(top + mapped, piece, MAP_WRITE) } {
