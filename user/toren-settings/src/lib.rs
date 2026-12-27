@@ -241,6 +241,7 @@ pub enum Theme {
 }
 
 mod night;
+mod palette_bytes;
 use night::rgb;
 pub use night::{NIGHT, Palette};
 

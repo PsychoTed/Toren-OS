@@ -20,7 +20,8 @@ use libtoren::{
     process_spawn, process_status, rights, startup::Startup, thread_create, window,
 };
 use toren_gui_proto::installed::{
-    App, ICON_BYTES, ID, MAX_ENCODED, Outcome, Request, encode_app, encode_icon, encode_outcome,
+    App, Colours, ICON_BYTES, ID, MAX_ENCODED, Outcome, Request, encode_app, encode_icon,
+    encode_outcome,
 };
 
 /// The most apps that it runs at a time: as many as there can be windows of Linux programs.
@@ -228,16 +229,21 @@ impl Shell {
                     self.describe(language.as_str(), index, &mut out)
                 }
                 Ok(Request::Start {
+                    colours,
                     language,
                     layout,
                     id,
                 }) => {
-                    let words = (language.as_str(), layout);
+                    let words = (language.as_str(), layout, colours);
                     let outcome = self.start_for_desktop(apps, What::App(id), words, windows);
                     encode_outcome(outcome, &mut out)
                 }
-                Ok(Request::StartFile { language, layout }) => {
-                    let words = (language.as_str(), layout);
+                Ok(Request::StartFile {
+                    colours,
+                    language,
+                    layout,
+                }) => {
+                    let words = (language.as_str(), layout, colours);
                     let what = file.map_or(What::App(""), What::File);
                     let outcome = self.start_for_desktop(apps, what, words, windows);
                     encode_outcome(outcome, &mut out)
@@ -357,7 +363,7 @@ impl Shell {
         &mut self,
         apps: &mut Apps,
         what: What<'_>,
-        (language, layout): (&str, &str),
+        (language, layout, colours): (&str, &str, Colours),
         windows: Option<OwnedHandle>,
     ) -> Outcome {
         // One may have ended since.
@@ -381,6 +387,8 @@ impl Shell {
             windows: windows.handle(),
             layout,
             language,
+            colours,
+            font: self.font,
         };
         let is_file = matches!(what, What::File(_));
         let (programs, page) = match self.start_without_console(what, number, desktop) {

@@ -324,7 +324,7 @@ pub(super) fn release_font() {
 
 /// Read access to the font. All programs map the same pages, made when the first one starts and kept while the
 /// desktop runs (`release_font`).
-fn font_grant() -> Option<Grant<'static>> {
+pub(super) fn font_grant() -> Option<Grant<'static>> {
     let made = FONT_OBJECT.lock().clone();
     let object = match made {
         Some(object) => object,

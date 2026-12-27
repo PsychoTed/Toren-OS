@@ -697,6 +697,13 @@ What is left:
   with status 53 (Wine's "DLL not found"), while the rest is written. The next program works. Not measured on a real computer yet.
 * 32-bit Windows programs, windows, sound and graphics cards have not been tried.
 
+**Toren's look.** Windows programs that let Windows draw their controls get the colours of the user's theme, and Toren's font. That is written into Wine's own settings
+(`user.reg`, a text file) before the first Windows program starts, by the runtime, as the app itself (`user/wine-look`, `user/linux-runtime/src/wine.rs`). Wine is not changed, and nothing of
+Microsoft's is used. It is written once for each theme, so what the user changes in Wine's settings stays until the theme changes. Programs that draw everything themselves look as they always do.
+It goes for any installed app whose program is `/app/bin/wine` and that the desktop starts. Such an app also runs until the last Windows program has ended, not only the first, because an installer
+often starts what it installed as its last step. A strip of Wine's own title bar, about 6 pixels, is still there below Toren's.
+Wine's parts for .NET and for web pages inside programs (Mono and Gecko) are packages of their own, which are not fetched, so Windows programs that need them do not run.
+
 For the terminal Wine needs its `conhost.exe`, on Linux too, and that needs seven more
 DLLs.
 

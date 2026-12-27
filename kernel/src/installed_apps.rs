@@ -51,7 +51,7 @@ fn launch(receive: Grant<'static>, files: &Grant<'static>, net: Option<&Grant<'s
     // As a shell's, which explains the two that are transferable (`crate::user_shell`).
     let own = |name, object, rights, flags| Grant { name, object, rights, under: None, flags };
     let mut grants = alloc::vec::Vec::new();
-    grants.try_reserve_exact(8).map_err(|_| StartError::NoMemory)?;
+    grants.try_reserve_exact(9).map_err(|_| StartError::NoMemory)?;
     grants.push(receive);
     grants.push(own("spawner", Object::Spawner(spawner), rights::SEND, 0));
     grants.push(own("new-code", Object::NewCode, rights::EXECUTE, flags::TRANSFERABLE));
@@ -60,6 +60,9 @@ fn launch(receive: Grant<'static>, files: &Grant<'static>, net: Option<&Grant<'s
     grants.push(own(crate::sysinfo::CAP, Object::SystemInfo(memory), rights::READ, 0));
     grants.push(files.clone());
     grants.extend(net.cloned());
+    // For Windows programs, which cannot use a font that is not among their own files. The worker hands it on.
+    let font = super::session_launcher::font_grant();
+    grants.extend(font.map(|font| Grant { flags: flags::TRANSFERABLE, ..font }));
     start_named(CAP, module, &common_args(false), &grants).map(Some)
 }
 
@@ -103,14 +106,15 @@ pub(super) fn test() -> bool {
             caps.iter().filter(|(_, c)| fits(c)).count() == 1
         };
         // Beyond these only a notification that it made itself.
-        let given = caps.iter().filter(|(_, c)| c.kind != Kind::Notification).count() == 7
+        let given = caps.iter().filter(|(_, c)| c.kind != Kind::Notification).count() == 8
             && has(Kind::Endpoint, Some(own), rights::RECEIVE, 0)
             && has(Kind::Endpoint, Some(files), rights::SEND, 0)
             && has(Kind::Spawner, None, rights::SEND, 0)
             && has(Kind::Spawner, None, rights::EXECUTE, flags::TRANSFERABLE)
             && has(Kind::NewCode, None, rights::EXECUTE, flags::TRANSFERABLE)
             && has(Kind::Launcher, None, rights::SEND, 0)
-            && has(Kind::SystemInfo, None, rights::READ, 0);
+            && has(Kind::SystemInfo, None, rights::READ, 0)
+            && has(Kind::Memory, None, rights::READ | rights::MAP, flags::TRANSFERABLE);
         let named = process.name() == CAP;
         let launcher = caps.iter().find(|(_, c)| c.kind == Kind::Launcher)?.0;
         let info = caps.iter().find(|(_, c)| c.kind == Kind::SystemInfo)?.0;
@@ -118,7 +122,7 @@ pub(super) fn test() -> bool {
         let only = (1..=16).all(|op| crate::launcher::authorized(process.caps(), launcher, op).is_ok() == (op == OP_IMAGE));
         desktop.close(send).ok()?;
         let ended = process.wait(5_000) == Some(ExitStatus::Exited(0));
-        Some(check("desktop grant", narrow) & check("a name of its own", named) & check("answer", answered) & check("seven capabilities", given)
+        Some(check("desktop grant", narrow) & check("a name of its own", named) & check("answer", answered) & check("eight capabilities", given)
             & check("launcher only hands out programs", only)
             & check("only the memory", memory) & check("ends with the desktop", ended))
     };
