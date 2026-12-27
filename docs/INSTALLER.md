@@ -430,8 +430,8 @@ ISO for everything, no separate installer stick.
 
 ### Apps that come with Toren
 
-Windows programs shall run on a new installation without anything to fetch first (decided, John 2026-12-27). So the ISO brings Wine and the
-runtime that it needs, and the installer puts them on the disk.
+Windows programs shall run on a new installation without anything to fetch first (decided, John 2026-12-27). So the ISO brings Wine, its
+parts for .NET programs (Mono) and for web pages in programs (Gecko), and the runtime that it needs, and the installer puts them on the disk.
 
 * **They are ordinary installed apps** in `/apps` ([ADR-0065](adr/0065-an-app-library-with-flathub.md)), not part of the system in
   its slots. An update of Toren does not carry them, the app library updates them like any other app, and the user can remove them.
@@ -440,8 +440,8 @@ runtime that it needs, and the installer puts them on the disk.
   installer runs the package service's code with the bundle in the place of the server, so it checks Flathub's signature and
   every checksum itself, and trusts nothing on the way.
 * **`make iso` fetches them** when the ones in `vendor/` are more than a day old, so a new ISO has new versions.
-  `make iso LINUX_APPS=` leaves them out, and so do the builds on GitHub. With Wine the ISO is about 460 MB instead of 130 MB,
-  and the apps take about 900 MB on the disk.
+  `make iso LINUX_APPS=` leaves them out, and so do the builds on GitHub. With Wine the ISO is about 610 MB instead of 130 MB,
+  and the apps take about 1.4 GB on the disk.
 * **Only the entry "Install Toren OS" loads the bundle.** The kernel gives the installer a copy of it to read, if it needs no more than a
   quarter of the free memory.
 * **It is done last, before the partition table is written.** If it fails, or if there is no room, Toren is installed without the

@@ -2,6 +2,8 @@ The file boot/user/linux-apps.bundle has programs that are not part of Toren OS.
 as apps of their own. They are Flathub's packages, unchanged and with Flathub's signature:
 
   org.winehq.Wine            Wine, which runs Windows programs. LGPL-2.1-or-later.
+  org.winehq.Wine.mono-user  Wine Mono, which runs .NET programs. Its parts have the MIT license, the LGPL, the GPL and others.
+  org.winehq.Wine.gecko-user Wine Gecko, which shows web pages in Windows programs. MPL.
   org.freedesktop.Platform   The programs and libraries that Wine and other Linux apps need, each with its own
                              license, among them the GPL and the LGPL.
 

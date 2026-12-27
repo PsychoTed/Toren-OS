@@ -67,7 +67,7 @@ USER_WORKSPACE_PROGRAMS := ipc-demo-server ipc-demo-client gui-control-server gu
 DRIVER_VM ?= vendor/driver-vm
 DRIVER_VM_GUEST := driver-vm-linux driver-vm-ramdisk
 USER_WORKSPACE_PROGRAMS += vm-host
-# The apps that the installer puts on the disk, by their ids on Flathub (tools/app-bundle). They are about 330 MB, so CI leaves
+# The apps that the installer puts on the disk, by their ids on Flathub (tools/app-bundle). They are about 480 MB, so CI leaves
 # them out, and so does `make LINUX_APPS=`.
 LINUX_APPS ?= $(if $(CI),,org.winehq.Wine)
 LINUX_APPS_BUNDLE ?= vendor/linux-apps.bundle
