@@ -246,12 +246,15 @@ pub(crate) fn test_refused() -> bool {
 }
 
 /// The case `driver_vm_lend`: `vm-host` is killed while Linux uses the network card, and the next guest gets the card.
-/// All memory comes back.
+/// All memory comes back. A card that its port resets does it twice more with a port that has no effect.
 #[cfg(feature = "test-cases")]
 pub(crate) fn test_lend() -> bool {
     use crate::process::ExitStatus;
     let mut before: Option<(usize, u64)> = None;
-    for round in 0..4 {
+    for round in 0..6 {
+        if round == 4 && !crate::arch::pci::make_cards_deaf() {
+            break;
+        }
         let Some(Ok(process)) = start("") else { return false };
         // Linux turns the card's accesses on when its driver has it, and a second later it has sent something.
         let used = wait_until(60_000, || crate::arch::pci::lent_card_runs());
@@ -276,7 +279,8 @@ pub(crate) fn test_lend() -> bool {
             // The first round warms up the heap and the page tables.
             && (round < 2 || before == Some((threads, free)));
         crate::test::line(format_args!(
-            "driver_vm_lend round={round} used={used} status={status:?} gone={gone} threads={threads}/{threads_gone} free={free} orphans={orphans}"
+            "driver_vm_lend round={round} used={used} status={status:?} gone={gone} threads={threads}/{threads_gone} free={free} orphans={orphans} only_stopped={}",
+            crate::arch::pci::cards_only_stopped()
         ));
         if !ok {
             return false;

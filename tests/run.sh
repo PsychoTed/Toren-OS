@@ -215,7 +215,7 @@ driver-vm-refused-iommu-intel bios max,+svm,+npt 2 driver_vm_refused cases
 driver-vm-refused-iommu-intel-dma bios max,+svm,+npt 2 driver_vm_refused cases
 driver-vm-pci-link-iommu-intel bios max,+svm,+npt 2 driver_vm_pci release
 driver-vm-lend-link-iommu-intel bios max,+svm,+npt 2 driver_vm_lend cases
-driver-vm-refused-reset-iommu-intel bios max,+svm,+npt 2 driver_vm_refused cases
+driver-vm-lend-reset-iommu-intel bios max,+svm,+npt 2 driver_vm_lend cases
 driver-vm-refused-no-iommu bios max,+svm,+npt 2 driver_vm_refused cases
 install-ahci             uefi max     2 install_ahci    cases
 install-nvme             uefi max     2 install_ahci    cases
@@ -1193,10 +1193,18 @@ sys.exit(0 if ok else 1)
             verdict="FAIL (AHCI writes, interrupts, or the foreign disk)"
         fi
     fi
+    if [[ "$name" = driver-vm-lend-* && "$verdict" = OK ]]; then
+        # Before and after each of the last two guests, or of all four, no reset reached the card. In the others one did.
+        local last='round=3 .* only_stopped=0'
+        [ "$name" = driver-vm-lend-link-iommu-intel ] && last='round=5 .* only_stopped=4'
+        [ "$name" = driver-vm-lend-reset-iommu-intel ] && last='round=3 .* only_stopped=8'
+        if ! grep -aqE "^TEST: driver_vm_lend $last([^0-9]|\$)" "$OUT/$name.log"; then
+            verdict="FAIL (the network card was reset in another way than expected)"
+        fi
+    fi
     if [[ "$name" = driver-vm-refused-* && "$verdict" = OK ]]; then
         local why='Some((NoIommu, None))'
         [ "$name" = driver-vm-refused-iommu-intel-dma ] && why='Some((InterruptsUnchecked, None))'
-        [ "$name" = driver-vm-refused-reset-iommu-intel ] && why='Some((NoReset, None))'
         [ "$name" = driver-vm-refused-iommu-intel ] && why='Some((Neighbour, Some((0, 1, 0, 1))))'
         if ! grep -aqF "TEST: driver_vm_refused none=true why=$why" "$OUT/$name.log" ||
             { [ "$name" = driver-vm-refused-iommu-intel ] &&

@@ -3389,7 +3389,7 @@ fn prepare_lent(function: &Function) -> Result<(), (NotLent, Option<Step>, &'sta
     if !has(0x05) {
         return Err((NotLent::NoMessages, None, "it has no MSI"));
     }
-    let reset = way_to_reset(function).ok_or((NotLent::NoReset, None, "it cannot reset itself, and its port does not lead to it alone"))?;
+    let reset = way_to_reset(function).ok_or((NotLent::NoReset, None, "it is not a PCI Express card"))?;
     disable_bus_master(function.config, AliasAccess::START).map_err(|_| failed(Step::Stop))?;
     let before = lent_registers(function, reset);
     let result = reset_function(function.config, reset);
@@ -3540,11 +3540,13 @@ fn resets_itself(config: u64) -> Option<usize> {
     (can != u32::MAX && can & CAPABLE != 0).then_some(control)
 }
 
-/// How a function can be reset: its Device Control register, and the port above if that has to do it. `chip` is the
-/// page with the registers of a Realtek card, which does not always listen to its port.
+/// How a function can be reset: by itself with its Device Control register, or by the port above. A card for a virtual
+/// machine may ignore its port, or have none of its own. It is then only stopped ([`stop_card`]). `chip` is the page
+/// with the registers of a Realtek card.
 #[derive(Clone, Copy)]
 struct Reset {
     control: usize,
+    itself: bool,
     port: Option<u64>,
     chip: Option<u64>,
 }
@@ -3553,12 +3555,12 @@ struct Reset {
 /// The caller does not hold the lock on [`FUNCTIONS`].
 fn way_to_reset(function: &Function) -> Option<Reset> {
     if let Some(control) = resets_itself(function.config) {
-        return Some(Reset { control, port: None, chip: None });
+        return Some(Reset { control, itself: true, port: None, chip: None });
     }
     #[cfg(target_arch = "x86_64")]
     if is_lent(function) {
         let control = pcie_device_control(|reg| read_ecam(function.config, reg as u64)).ok()??;
-        return Some(Reset { control, port: Some(port_alone(function)?), chip: realtek_registers(function) });
+        return Some(Reset { control, itself: false, port: port_alone(function), chip: realtek_registers(function) });
     }
     None
 }
@@ -3571,22 +3573,15 @@ fn realtek_registers(function: &Function) -> Option<u64> {
     (span.start.is_multiple_of(PAGE_SIZE) && span.end - span.start == PAGE_SIZE).then_some(span.start)
 }
 
-/// Stop a Realtek card with its own command. It clears less than a reset: only the engines that send and receive are
-/// known to stop, and what a guest has loaded into the chip stays until the computer restarts (accepted in ADR-0067). So
-/// the IOMMU has to say that the card reaches no memory any more, and bus mastering has to be off.
-///
-/// RTL8111B/RTL8168B Registers, sections 2.4 (Command, 0x37), 2.6 and 2.7 (Interrupt Mask and Status, 0x3c and 0x3e).
+/// Stop a card that no reset reaches: no accesses to memory and no interrupts. Everything else in it stays, also what a
+/// guest has loaded into it, until the computer is switched off (accepted in ADR-0067). So the IOMMU has to say that the
+/// card reaches no memory any more ([`detached`]).
 #[cfg(target_arch = "x86_64")]
-fn restart_chip(config: u64, registers: u64) -> Result<(), Step> {
-    const COMMAND: usize = 0x37;
-    const RESET: u8 = 1 << 4;
-    const RECEIVE: u8 = 1 << 3;
-    const SEND: u8 = 1 << 2;
-    let access = AliasAccess::Wait(RETIRE_ALIAS_TIMEOUT_NS);
-    // Its messages go off here, which the reset of a function does otherwise.
+fn stop_card(config: u64, chip: Option<u64>) -> Result<(), Step> {
+    // Its messages go off here, which a reset does otherwise. MSI-X does later, for every card.
     let header = (read_ecam(config, 0x0c) >> 16) as u8;
     let msi = conventional_capability(&mut |at| read_ecam(config, at as u64), header, 0x05).map_err(|()| Step::Damaged)?;
-    let ready = with_pci_alias(config, access, || {
+    let stopped = with_pci_alias(config, AliasAccess::Wait(RETIRE_ALIAS_TIMEOUT_NS), || {
         let quiet = msi.is_none_or(|at| {
             let control = probe_config_halfword(at + 2, None);
             probe_config_halfword(at + 2, Some(control & !MSI_ENABLE)) & MSI_ENABLE == 0
@@ -3594,9 +3589,28 @@ fn restart_chip(config: u64, registers: u64) -> Result<(), Step> {
         let command = probe_command(Some(probe_command(None) & !COMMAND_MASTER | COMMAND_INTX_DISABLE | COMMAND_MEMORY));
         quiet && command != u16::MAX && command & (COMMAND_MASTER | COMMAND_MEMORY) == COMMAND_MEMORY
     });
-    if !matches!(ready, Ok(true)) {
+    if !matches!(stopped, Ok(true)) {
         return Err(Step::Unwritable);
     }
+    if let Some(registers) = chip {
+        restart_chip(registers)?;
+    }
+    #[cfg(feature = "test-cases")]
+    ONLY_STOPPED.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+    crate::hwlog!("PCI card {:08x}: no reset reaches it, so it was only stopped", read_ecam(config, 0));
+    Ok(())
+}
+
+/// A Realtek card's own command, which stops the engines that send and receive. It clears less than a reset.
+///
+/// RTL8111B/RTL8168B Registers, sections 2.4 (Command, 0x37), 2.6 and 2.7 (Interrupt Mask and Status, 0x3c and 0x3e).
+#[cfg(target_arch = "x86_64")]
+fn restart_chip(registers: u64) -> Result<(), Step> {
+    const COMMAND: usize = 0x37;
+    const RESET: u8 = 1 << 4;
+    const RECEIVE: u8 = 1 << 3;
+    const SEND: u8 = 1 << 2;
+    let access = AliasAccess::Wait(RETIRE_ALIAS_TIMEOUT_NS);
     let chip = |write: Option<u8>| {
         with_pci_alias(registers, access, || {
             let register = core::ptr::without_provenance_mut::<u8>(PROBE_VA as usize + COMMAND);
@@ -3643,11 +3657,36 @@ fn port_alone(function: &Function) -> Option<u64> {
     (leads_down && last >= function.bus && !others).then_some(port.config)
 }
 
+/// The case `driver_vm_lend`: the lent cards' ports reset nothing, as on real computers whose card keeps every register.
+#[cfg(all(feature = "test-cases", target_arch = "x86_64"))]
+static DEAF_CARDS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// How often a card was only stopped, for the same case.
+#[cfg(all(feature = "test-cases", target_arch = "x86_64"))]
+static ONLY_STOPPED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// From now on no port resets a lent card. False if none would have.
+#[cfg(all(feature = "hypervisor", feature = "test-cases", target_arch = "x86_64"))]
+pub(crate) fn make_cards_deaf() -> bool {
+    let cards: Vec<Function> = FUNCTIONS.lock().iter().filter(|function| is_lent(function)).copied().collect();
+    let by_port = cards.iter().any(|card| way_to_reset(card).is_some_and(|reset| reset.port.is_some()));
+    DEAF_CARDS.store(by_port, core::sync::atomic::Ordering::Release);
+    by_port
+}
+
+#[cfg(all(feature = "hypervisor", feature = "test-cases", target_arch = "x86_64"))]
+pub(crate) fn cards_only_stopped() -> usize {
+    ONLY_STOPPED.load(core::sync::atomic::Ordering::Acquire)
+}
+
 /// Reset what is behind a port and wait until it may be asked something: 100 ms after the link is up.
 #[cfg(target_arch = "x86_64")]
 fn reset_link(port: u64) -> Result<(), Step> {
     const BRIDGE_CONTROL: usize = 0x3e;
     const BUS_RESET: u16 = 1 << 6;
+    #[cfg(feature = "test-cases")]
+    if DEAF_CARDS.load(core::sync::atomic::Ordering::Acquire) {
+        return Ok(());
+    }
     let access = AliasAccess::Wait(RETIRE_ALIAS_TIMEOUT_NS);
     let mut read = |at: usize| read_ecam(port, at as u64);
     let at = conventional_capability(&mut read, 1, 0x10).ok().flatten().ok_or(Step::PortDamaged)?;
@@ -3716,7 +3755,7 @@ fn reset_function(config: u64, reset: Reset) -> Result<(), Step> {
     }
     let quiet = with_pci_alias(config, access, || {
         let quiet = probe_command(Some(command & !COMMAND_MASTER | COMMAND_INTX_DISABLE));
-        if reset.port.is_none() {
+        if reset.itself {
             probe_config_halfword(control, Some(half(control) | RESET));
         }
         quiet
@@ -3732,7 +3771,7 @@ fn reset_function(config: u64, reset: Reset) -> Result<(), Step> {
         reset_link(port)?;
     }
     let _ = quiet;
-    if reset.port.is_none() {
+    if reset.itself {
         crate::sched::sleep_ms(100);
     }
     let mut waited = 0;
@@ -3743,21 +3782,21 @@ fn reset_function(config: u64, reset: Reset) -> Result<(), Step> {
         crate::sched::sleep_ms(50);
         waited += 50;
     }
-    // The RTL8168H of an Asus GL753VD keeps every register, even when its link goes down (DOS-296). The bit was set above.
+    // Some cards keep every register, even when their link goes down: the RTL8168H of an Asus GL753VD (DOS-296), the
+    // RTL8723DE of an HP laptop. The bit was set above.
     #[cfg(target_arch = "x86_64")]
-    let by_itself = match reset.chip {
-        Some(registers) if read(4) as u16 & COMMAND_INTX_DISABLE != 0 => {
-            restart_chip(config, registers)?;
-            crate::hwlog!("PCI card {:08x}: the reset through its port did not reach it, stopped by its own command", read(0));
-            true
+    let mut cleared = if reset.port.is_some() && read(4) as u16 & COMMAND_INTX_DISABLE == 0 {
+        true
+    } else {
+        if !reset.itself {
+            stop_card(config, reset.chip)?;
         }
-        _ => false,
+        false
     };
     #[cfg(not(target_arch = "x86_64"))]
-    let by_itself = false;
-    let cleared = reset.port.is_some() && !by_itself;
+    let cleared = false;
     // Command and the addresses are 0 after a reset, apart from the bits that say what kind they are.
-    let unclean = || {
+    let unclean = |cleared: bool| {
         if transactions_pending(read(control)) != Ok(false) {
             Some(Step::StillAsking)
         } else if read(4) as u16 & COMMAND_MASTER != 0 {
@@ -3772,8 +3811,16 @@ fn reset_function(config: u64, reset: Reset) -> Result<(), Step> {
     };
     // A card can answer before it has set itself up.
     let mut waited = 0;
-    while let Some(step) = unclean() {
+    while let Some(step) = unclean(cleared) {
         if waited == 1_000 {
+            // Only part of it was reset.
+            #[cfg(target_arch = "x86_64")]
+            if matches!(step, Step::CommandKept | Step::AddressesKept) {
+                stop_card(config, reset.chip)?;
+                cleared = false;
+                waited = 0;
+                continue;
+            }
             return Err(step);
         }
         crate::sched::sleep_ms(50);
@@ -3934,7 +3981,7 @@ fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
     true
 }
 
-/// Is the memory of a device that has been reset free? A lent card may only have been stopped ([`restart_chip`]), so
+/// Is the memory of a device that has been reset free? A lent card may only have been stopped ([`stop_card`]), so
 /// for its memory the IOMMU has to say so too.
 fn detached(function: &Function) -> bool {
     match super::dma_detach(function.address()) {
