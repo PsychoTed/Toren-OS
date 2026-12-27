@@ -155,7 +155,7 @@ mod target {
     use super::dock::Entry;
     use super::input::{Keyboard, Update, drain_batch};
     use super::installed_worker::{Done as InstalledDone, Worker as InstalledWorker};
-    use super::launch_focus::LaunchFocus;
+    use super::launch_focus::{CommandWindows, LaunchFocus};
     use super::launch_worker::Worker;
     use super::launcher::{Menu, MenuAction};
     use super::pixels::{BYTES, DAMAGE, Pixels, ROW};
@@ -437,6 +437,7 @@ mod target {
             launch_focus: LaunchFocus::default(),
             started: super::installed::Started::EMPTY,
             started_from: [None; 8],
+            command_windows: CommandWindows::default(),
             commands: 0,
             launch: None,
             launch_app: 0,
@@ -2355,6 +2356,7 @@ mod target {
             connection.endpoint.bind(Some((notification, bit)))?;
             managed.linux |= 1 << slot;
             managed.started_from[slot] = managed.launch_focus.opened(ticket, slot);
+            managed.command_windows.opened(ticket, slot);
             managed.started.opened(ticket, slot);
             if managed.started.app(slot).is_some() {
                 let app = super::picker::AppIdentity::installed(ticket);
@@ -3348,9 +3350,12 @@ mod target {
         launch_focus: LaunchFocus,
         /// Which windows are of installed apps.
         started: super::installed::Started,
-        /// The terminal window that gets the focus back when the window of
-        /// a Linux program closes that got it from there.
+        /// The terminal window, or the window of the same command, that gets
+        /// the focus back when the window of a Linux program closes that got
+        /// it from there.
         started_from: [Option<usize>; 8],
+        /// Which command the windows of Linux programs are of.
+        command_windows: CommandWindows,
         /// Commands of terminal windows so far, each with its own ticket.
         commands: u64,
         /// The slot reserved for the launch in progress.
@@ -4694,14 +4699,22 @@ mod target {
                 let before = (managed.layout.focus(), managed.layout.order());
                 if view == WindowView::Closed {
                     managed.layout.remove(slot);
-                    if let Some(terminal) = managed.started_from[slot].take()
-                        && before.0 == Some(slot)
-                        && !managed.layout.minimized(terminal)
-                    {
-                        managed.layout.focus_window(terminal);
+                    let from = managed.started_from[slot].take();
+                    if before.0 == Some(slot) {
+                        let windows = &managed.command_windows;
+                        managed.launch_focus.passed_on(slot, windows, from);
+                        if let Some(from) = from
+                            && !managed.layout.minimized(from)
+                        {
+                            managed.layout.focus_window(from);
+                        }
                     }
-                    for from in &mut managed.started_from {
-                        *from = from.filter(|&terminal| terminal != slot);
+                    managed.command_windows.closed(slot);
+                    // Those that got it from this one give it back further.
+                    for other in &mut managed.started_from {
+                        if *other == Some(slot) {
+                            *other = from;
+                        }
                     }
                     managed.launch_focus.closed(slot);
                     managed.desktop.dock_apps[slot] = None;
@@ -4934,7 +4947,15 @@ mod target {
                 let trusted_front = focused
                     .0
                     .is_some_and(|front| managed.trusted & (1 << front) != 0);
+                let own = focused
+                    .0
+                    .filter(|&front| new && managed.command_windows.together(front, slot));
+                managed.command_windows.drawn(slot);
+                if own.is_some() {
+                    managed.started_from[slot] = own;
+                }
                 let focus = managed.launch_focus.first_frame(slot, trusted_front)
+                    || own.is_some()
                     || (new && managed.trusted & (1 << slot) != 0);
                 if focus {
                     managed.layout.focus_window(slot);
