@@ -14,6 +14,8 @@ USER_FEATURES=gui-control-server/test-menu-trace` (tools/app-ci.py runs it).
 4. Started from the shell it has no such grant, and the window says so instead of showing anything.
 5. The desktop's bar shows the same two numbers. A click on them opens the app with its grant, and a second click
    brings up the window that is there, also when it is minimized. Under a full-screen window they are not drawn.
+6. Beside the start button is the name of the app that has the focus, with a padlock that opens its Permissions page:
+   a system dialog, so the screen is dark behind it. The terminal is part of the system and has none (ADR-0070).
 
 Usage: check-usage.py ISO [--screenshot PNG]
 """
@@ -77,7 +79,7 @@ def last_names_first(toren):
     return toren.wait(lambda nodes: any(n.name == "Largest first" for n in nodes))
 
 
-def check_bar(iso):
+def check_bar(iso, picture):
     with Toren(iso) as toren:
         toren.app = "usage"
         toren.shell("session --desktop gui-control-server")
@@ -131,6 +133,51 @@ def check_bar(iso):
         toren.key("f11")
         bar.wait(lambda cpu, ram: cpu.endswith("%"), after=mark)
         print("usage: the bar is not drawn under a full-screen window, and goes on after it")
+        check_permissions(toren, picture)
+
+
+def check_permissions(toren, picture):
+    """The padlock beside the start button, with Performance's window in front."""
+    shown = re.compile(rb"gui-permissions: (?:(\d+) (\d+) ([^\r\n]+)|none)\r?\n")
+
+    def wait_for(name):
+        deadline = time.monotonic() + 30
+        while not (seen := shown.findall(bytes(toren.transcript))) or seen[-1][2] != name:
+            assert time.monotonic() < deadline, f"beside the start button: {seen[-3:]}"
+            toren.pump()
+        return seen[-1]
+
+    def light(wanted):
+        """Whether the bottom rows, with the wallpaper and the dock, have their light."""
+        deadline = time.monotonic() + 30
+        while True:
+            width, pixels = toren.picture()
+            if (max(pixels[-40 * 3 * width:]) > 60) == wanted:
+                return
+            assert time.monotonic() < deadline, f"light {wanted} expected"
+            time.sleep(0.5)
+
+    x, y, _ = wait_for(b"Performance")
+    light(True)
+    if picture:
+        screenshot(toren, picture)
+    toren.home()
+    toren.move(int(x), int(y))
+    toren.button(True)
+    toren.button(False)
+    light(False)
+    # As new as any dialog: it hears no key for half a second.
+    time.sleep(1)
+    toren.key("esc")
+    light(True)
+    print("usage: the padlock beside the start button opens the app's permissions")
+
+    mark = len(toren.transcript)
+    toren.key("meta_l")
+    toren.wait_menu(after=mark)
+    toren.key("ret")
+    wait_for(b"")
+    print("usage: the terminal has no padlock")
 
 
 def screenshot(toren, path):
@@ -194,7 +241,7 @@ def main():
     parser.add_argument("--screenshot")
     args = parser.parse_args()
     check(args.iso, args.screenshot)
-    check_bar(args.iso)
+    check_bar(args.iso, args.screenshot)
 
 
 if __name__ == "__main__":

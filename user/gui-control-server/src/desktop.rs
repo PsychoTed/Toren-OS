@@ -56,6 +56,7 @@ const USAGE_WIDTH: u32 = 2 * (8 + 8 * 8 + 2);
 mod native {
     use super::{CLOCK_WIDTH, GAP, ROW, SECOND, USAGE_WIDTH};
     use super::{Zone, clock_label, next_tick, read_clock};
+    use crate::app_chip;
     use crate::autohide::{self, AutoHide, Edge};
     use crate::components::{Component, Output, Release, TRUST_MARGIN};
     use crate::desktop_settings::{Layout, Writer};
@@ -83,6 +84,8 @@ mod native {
         Usage,
         /// The network icon.
         Network,
+        /// The padlock with the name of the app that has the focus, in this window.
+        Permissions(usize),
     }
 
     pub struct Desktop {
@@ -108,6 +111,13 @@ mod native {
         dock_state: (Option<usize>, u8, u8),
         dock_drawn: Rect,
         dock_press: Option<Option<Entry>>,
+        /// The window with the focus and its app, in `APPS`, beside the start
+        /// button (`app_chip`).
+        chip: Option<(usize, usize)>,
+        chip_drawn: Option<Rect>,
+        chip_app: Option<usize>,
+        /// The window whose padlock a press is on.
+        chip_press: Option<usize>,
         usage_press: bool,
         /// A press on the network icon.
         network_press: bool,
@@ -162,6 +172,10 @@ mod native {
                 dock_state: (None, 0, 0),
                 dock_drawn: Rect(0, 0, 0, 0),
                 dock_press: None,
+                chip: None,
+                chip_drawn: None,
+                chip_app: None,
+                chip_press: None,
                 usage_press: false,
                 network_press: false,
                 unlocked: false,
@@ -421,7 +435,7 @@ mod native {
             menu_open: bool,
             wifi_open: bool,
             now: u64,
-        ) -> (Option<[Rect; 5]>, Option<u64>) {
+        ) -> (Option<[Rect; 6]>, Option<u64>) {
             self.autohide.tick(now);
             let mut kept = 0;
             if menu_open {
@@ -453,8 +467,66 @@ mod native {
         }
 
         /// Every component's rect, for repainting after a move.
-        pub fn rects(&self) -> [Rect; 5] {
-            ORDER.map(|id| self.rect(id))
+        pub fn rects(&self) -> [Rect; 6] {
+            let [a, b, c, d, e] = ORDER.map(|id| self.rect(id));
+            [a, b, c, d, e, self.chip_rect().unwrap_or(Rect(0, 0, 0, 0))]
+        }
+
+        /// The place beside the start button, when an app has the focus.
+        fn chip_rect(&self) -> Option<Rect> {
+            let name = self.chip_name()?;
+            app_chip::place(self.apps_rect(), self.width, name)
+        }
+
+        fn chip_name(&self) -> Option<&'static str> {
+            let (_, app) = self.chip?;
+            Some(crate::i18n::text(crate::apps::APPS.get(app)?.label))
+        }
+
+        /// The window whose padlock is at `cursor`.
+        fn on_chip(&self, cursor: Point) -> Option<usize> {
+            let rect = self.chip_rect().filter(|_| self.shown(Id::AppsButton))?;
+            rect.intersect(Rect(cursor.0, cursor.1, 1, 1))?;
+            self.chip.map(|(slot, _)| slot)
+        }
+
+        /// Show the app that has the focus. Every launched app is there but
+        /// the terminal (`APPS[0]`), which is part of the system and not
+        /// locked in (ADR-0037 section 5). Returns what to repaint when it changed.
+        pub fn sync_chip(&mut self, windows: &Windows) -> [Option<Rect>; 2] {
+            self.chip = windows
+                .dock_focus()
+                .and_then(|slot| Some((slot, self.dock_apps[slot].filter(|&app| app != 0)?)));
+            let new = self.chip_rect();
+            let old = core::mem::replace(&mut self.chip_drawn, new);
+            // Two windows of one app look the same.
+            let app = self.chip.map(|(_, app)| app);
+            if (old, core::mem::replace(&mut self.chip_app, app)) == (new, app) {
+                return [None; 2];
+            }
+            #[cfg(feature = "test-menu-trace")]
+            match (new, self.chip_name()) {
+                (Some(Rect(x, y, w, h)), Some(name)) => crate::input::trace_line(format_args!(
+                    "gui-permissions: {} {} {name}\n",
+                    x + w / 2,
+                    y + h / 2
+                )),
+                _ => crate::input::trace_line(format_args!("gui-permissions: none\n")),
+            }
+            [old.filter(|_| old != new), new]
+        }
+
+        fn paint_chip(&self, display: &Display) -> Result<(), Error> {
+            let (Some(rect), Some(name)) = (self.chip_rect(), self.chip_name()) else {
+                return Ok(());
+            };
+            if !self.shown(Id::AppsButton) {
+                return Ok(());
+            }
+            self.status_panel(display, rect)?;
+            display.shape(app_chip::icon(rect), crate::vector::PADLOCK, palette().text);
+            let Rect(x, y, width, _) = app_chip::name(rect);
+            display.desktop_text(x, y, width, name)
         }
 
         /// Recompute the dock's entries from the windows. Returns the area
@@ -507,7 +579,7 @@ mod native {
                         .rect(id)
                         .intersect(Rect(cursor.0, cursor.1, 1, 1))
                         .is_some()
-            })
+            }) || self.on_chip(cursor).is_some()
         }
 
         fn on_network(&self, cursor: Point) -> bool {
@@ -527,7 +599,8 @@ mod native {
                 .rev()
                 .find(|&id| self.shown(id) && hit(self.rect(id)))
             else {
-                return false;
+                self.chip_press = self.on_chip(cursor);
+                return self.chip_press.is_some();
             };
             if id == Id::Dock {
                 self.dock_press = Some(self.entries.hit(self.rect(Id::Dock), cursor.0));
@@ -559,6 +632,11 @@ mod native {
             let mut consumed = false;
             let mut dock_click = false;
             let press = self.dock_press.take();
+            if let Some(slot) = self.chip_press.take() {
+                // The focus can have moved to another app since the press.
+                let same = self.on_chip(cursor) == Some(slot);
+                return (true, same.then_some(Click::Permissions(slot)));
+            }
             // A locked layout never grabs a component: every press is a click.
             let mut usage_click = core::mem::take(&mut self.usage_press) && self.writer.is_none();
             let network_press = core::mem::take(&mut self.network_press);
@@ -626,6 +704,7 @@ mod native {
 
         /// Tray, usage and clock: drawn by the compositor in every mode.
         pub fn paint_widgets(&self, display: &Display) -> Result<(), Error> {
+            self.paint_chip(display)?;
             if self.shown(Id::Tray) {
                 let Rect(x, y, w, h) = self.rect(Id::Tray);
                 self.status_panel(display, Rect(x, y, w, h))?;
