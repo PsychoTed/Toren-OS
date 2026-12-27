@@ -748,6 +748,14 @@ impl Display {
         self.text_in(x, y, width, text, crate::theme::palette().text)
     }
 
+    /// How wide [`Self::text_in`] draws `text`, in logical pixels. Every glyph is as wide.
+    #[cfg(target_os = "none")]
+    pub fn text_width(&self, text: &str) -> u32 {
+        let Rect(.., line) = self.physical(Rect(0, 0, 1, 16));
+        let glyph = glyph('0', raster_for(line).0).map_or(0, |glyph| glyph.width() as u32);
+        (text.chars().count() as u32 * glyph * 16).div_ceil(line.max(1))
+    }
+
     /// Draw text in a given colour; trusted surfaces pass fixed colours.
     /// `x`, `y` and `width` are logical; one line is 16 logical pixels high
     /// and the glyphs come from the largest bitmap size that fits it.

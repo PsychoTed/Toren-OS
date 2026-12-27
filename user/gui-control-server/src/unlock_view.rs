@@ -88,6 +88,12 @@ impl Prompt {
         self.keyboard.caps_lock()
     }
 
+    /// Which keys are down, and the locks: this sees every key.
+    #[cfg(target_os = "none")]
+    pub fn keyboard(&self) -> Keyboard {
+        self.keyboard
+    }
+
     pub fn password(&self) -> &[u8] {
         &self.text[..self.len]
     }

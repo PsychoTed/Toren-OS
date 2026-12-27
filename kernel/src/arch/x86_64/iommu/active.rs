@@ -302,7 +302,8 @@ pub fn together(one: Address, other: Address) -> bool {
 /// Is a device checked in every way that lending it to a virtual machine takes (ADR-0067)? If not, why.
 pub fn lendable(device: Address) -> Result<(), (NotLent, &'static str)> {
     let active = ACTIVE.lock();
-    let active = active.as_ref().ok_or((NotLent::NoIommu, "no IOMMU is on"))?;
+    let on = active.as_ref().filter(|active| active.units.iter().any(Option::is_some));
+    let active = on.ok_or((NotLent::NoIommu, "no IOMMU is on"))?;
     let seat = active.devices.iter().find(|seat| seat.device == device).ok_or((NotLent::PastIommu, "no IOMMU that is on stands before it"))?;
     if seat.passes {
         return Err((NotLent::PastIommu, "it goes past the IOMMU"));

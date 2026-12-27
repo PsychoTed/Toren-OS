@@ -8,7 +8,7 @@ Rule: a milestone in [ROADMAP.md](ROADMAP.md) is complete when its tests exist a
 
 ## Status (`main`, 2026-12-17)
 
-- **`make test`** runs 105 QEMU cases (`CASES` in `tests/run.sh`), without graphics: BIOS and UEFI,
+- **`make test`** runs 107 QEMU cases (`CASES` in `tests/run.sh`), without graphics: BIOS and UEFI,
   1–20 cores, the self-test kernel with 75 self-tests and the release kernel, crash and fault-injection
   cases, user-mode drivers (xHCI, virtio-blk, AHCI), TFS on disk, the installer (its encrypted disk is then read back from the host with `tfs-recovery`), signed update files (`update-file`, which boots four times on its own, [INSTALLER.md](INSTALLER.md) "Update files"), power off and restart.
   See the next section. The graphical session is checked against QEMU framebuffer dumps by
@@ -1079,6 +1079,10 @@ library of the computer that runs the tests (packages `libgtk-4-1`, `foot` and `
 drop-down list, a button, and the button of its own that closes the window. After that the Linux terminal `foot` starts `colours.rs` from the same folder in its
 window, which reads a line that was corrected with Backspace, hears of Ctrl+C, and ends.
 
+`apps/check-files.py` starts program files from Files, which lie on a FAT disk made for the test: `linux/tests/programs/alone.rs`, both static and
+with libraries from a small runtime, prints what it can reach and must find no network and none of the user's files. `window.rs` must show its
+window. A text file must be refused, and so must a program without its libraries. The title of the window is not checked. Cancel and Enter in the question must start nothing.
+
 The QEMU case `memory-full` runs `elftest hoard`, which takes all the memory that a program can have, in the terminal window
 (`tests/memory_full.py`). Meanwhile the menu and the secure attention view must open and close, and the terminal must take a
 command. When the program has ended, another terminal window must open.
@@ -1123,6 +1127,9 @@ the first two with a guest of your own. `make test-driver-vm-wifi` types `wifi` 
 too short, a network that is not there, the list of those in reach, one that hides its name, a wrong password and the right one, against an access point imitated in the guest.
 Its second case, `driver-vm-wifi-known`, has an encrypted disk: the network is remembered, joined again after a restart without a
 question, and forgotten. The password may not be readable on the disk, nor the file through `cat`.
+`make test-driver-vm-wifi-panel` does it on the desktop, with the pointer and the panel under the tray's network icon
+(`tests/driver_vm_wifi_panel.py`): the list, a wrong password and the right one, remembering, leaving, and joining again with
+one click. `SCREENSHOTS=<directory>` keeps pictures of it.
 None of the passwords may be in the log. It needs a guest that is built first ([tools/driver-vm](../tools/driver-vm/README.md)), so
 CI runs it only when that directory changes.
 

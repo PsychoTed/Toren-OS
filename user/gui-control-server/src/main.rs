@@ -25,6 +25,8 @@ mod glass;
 mod theme;
 #[cfg(any(target_os = "none", test))]
 mod trusted_colors;
+#[cfg(target_os = "none")]
+mod trusted_paint;
 #[cfg(any(test, all(target_os = "none", feature = "bundled-wallpaper")))]
 mod wallpaper;
 #[cfg(all(target_os = "none", feature = "bundled-wallpaper"))]
@@ -84,6 +86,12 @@ mod power_view;
 mod unlock_view;
 #[cfg(target_os = "none")]
 mod unlock_worker;
+#[cfg(target_os = "none")]
+mod wifi_paint;
+#[cfg(any(target_os = "none", test))]
+mod wifi_view;
+#[cfg(target_os = "none")]
+mod wifi_worker;
 
 #[cfg(any(target_os = "none", test))]
 mod pointer;
@@ -138,7 +146,7 @@ mod target {
     use super::compositor::{Client, Compositor, CopyResult, PixelTransport, Wish};
     use super::connections::{
         APP_ENDED, ConnectionStatus, INPUT_READY, INSTALLED_READY, LAUNCH_READY, POWERBOX_READY,
-        RESERVED, SessionError, THEME_READY, UNLOCK_READY, WINDOWS_READY, endpoint_bit,
+        RESERVED, SessionError, THEME_READY, UNLOCK_READY, WIFI_READY, WINDOWS_READY, endpoint_bit,
         finish_disconnect, finish_reply, receive_error, serve_connections,
     };
     use super::cursor::Shape;
@@ -161,6 +169,8 @@ mod target {
     use super::trusted_colors::{TRUSTED, decoration, slot_fill};
     use super::unlock_view::{Needs, Phase, Prompt};
     use super::unlock_worker::{Answer as UnlockAnswer, Worker as UnlockWorker};
+    use super::wifi_view::Panel as WifiPanel;
+    use super::wifi_worker::Worker as WifiWorker;
     use super::window_store::WindowStore;
     use core::cell::Cell;
     use libtoren::{
@@ -174,7 +184,9 @@ mod target {
     };
     use toren_keymap::Layout;
     use toren_settings::AutoHide as AutoHideMode;
-    use toren_settings::Component::{AppsButton as AppsId, Clock as ClockId, Dock as DockId};
+    use toren_settings::Component::{
+        AppsButton as AppsId, Clock as ClockId, Dock as DockId, Tray as TrayId,
+    };
 
     /// The first stack has 16 KiB, of which the loop in `serve` takes most before it calls anything. A crash here takes
     /// the whole desktop with it, so there is room to spare, and an unmapped page below.
@@ -314,12 +326,18 @@ mod target {
             .is_some()
             .then(|| start.capability("installed-apps"))
             .flatten();
+        // Where the user's choice of a Wi-Fi network goes (docs/DRIVER_VM.md).
+        let wifi = pixels
+            .managed
+            .is_some()
+            .then(|| start.capability("wifi"))
+            .flatten();
         serve(
             connections,
             input,
             (launcher, installed),
             (power, files, layout),
-            settings,
+            [settings, wifi],
             [powerbox, windows],
             &mut pixels,
         )
@@ -438,6 +456,8 @@ mod target {
             autohide_deadline: None,
             trusted: 0,
             linux: 0,
+            wifi: WifiPanel::new(start.capability("wifi").is_some()),
+            wifi_drawn: None,
         }))
     }
 
@@ -538,7 +558,7 @@ mod target {
         input: Option<Handle>,
         (launcher, installed): (Option<Endpoint>, Option<Handle>),
         (power, files, layout): (Option<Handle>, Option<Handle>, Layout),
-        settings: Option<Handle>,
+        [settings, wifi]: [Option<Handle>; 2],
         [powerbox, windows]: [Option<OwnedHandle>; 2],
         pixels: &mut NativePixels<'_>,
     ) -> Result<(), SessionError> {
@@ -592,6 +612,18 @@ mod target {
             }
             worker.ok()
         });
+        let mut wifi = wifi.and_then(|service| {
+            let worker = WifiWorker::start(service, notification);
+            if worker.is_err() {
+                let _ = debug_write("gui-control-server: no Wi-Fi panel (worker)\n");
+            }
+            worker.ok()
+        });
+        if wifi.is_none()
+            && let Some(managed) = pixels.managed.as_deref_mut()
+        {
+            managed.wifi = WifiPanel::new(false);
+        }
         if let Some(display) = pixels.displays.first() {
             // Draw every component at its saved place, once the layout and
             // the windows are known.
@@ -694,6 +726,7 @@ mod target {
                 } else {
                     pixels.sync_trial()?
                 };
+                let wifi_deadline = pixels.sync_wifi(wifi.as_mut(), trusted.get())?;
                 let clock_deadline = if !trusted.get()
                     && let (Some(_), Some(managed)) =
                         (pixels.displays.first(), pixels.managed.as_mut())
@@ -748,6 +781,7 @@ mod target {
                             .chain(indicator_deadline)
                             .chain(notice_deadline)
                             .chain(trial_deadline)
+                            .chain(wifi_deadline)
                             .chain(
                                 pixels
                                     .managed
@@ -818,6 +852,7 @@ mod target {
                     // Relative motion arrives one axis at a time. Evaluate
                     // intent once per input batch, after both axes have moved.
                     let mut menu_motion = false;
+                    let mut wifi_clicked = false;
                     let mut pointer_changed = false;
                     #[cfg(feature = "test-menu-trace")]
                     let mut pointer_moved = false;
@@ -857,7 +892,18 @@ mod target {
                                             }
                                         }
                                     }
+                                    if cycle {
+                                        managed.wifi.close();
+                                    }
                                     if consumed {
+                                        return Ok(());
+                                    }
+                                    // Super opens the Apps menu instead.
+                                    let menu = managed.menu.as_ref();
+                                    if !matches!(key.scancode, SUPER | OTHER_SUPER)
+                                        && !menu.is_some_and(Menu::super_held)
+                                        && managed.wifi.key(key, time)
+                                    {
                                         return Ok(());
                                     }
                                     // F11 toggles full screen; Esc leaves it unless the
@@ -905,6 +951,9 @@ mod target {
                                     let (handled, app) = menu.key(key);
                                     // Keep the selected row in view.
                                     menu.fit(managed.desktop.apps_rect(), managed.desktop.output());
+                                    if menu.visible {
+                                        managed.wifi.close();
+                                    }
                                     #[cfg(feature = "test-menu-trace")]
                                     if handled && !key.pressed {
                                         let mut line = [0; 160];
@@ -1025,6 +1074,11 @@ mod target {
                             }
                             Update::PointerWheel { steps } => {
                                 if let Some(managed) = pixels.managed.as_mut() {
+                                    let cursor = managed.layout.cursor();
+                                    let place = managed.wifi_place();
+                                    if managed.wifi.wheel(steps, place, cursor) {
+                                        return Ok(());
+                                    }
                                     // An open menu scrolls; nothing under it does.
                                     if let Some(menu) = managed.menu.as_mut()
                                         && menu.wheel(
@@ -1081,6 +1135,11 @@ mod target {
                                             return Ok(());
                                         }
                                     }
+                                    let cursor = managed.layout.cursor();
+                                    let place = managed.wifi_place();
+                                    if managed.wifi.button(pressed, place, cursor, time) {
+                                        return Ok(());
+                                    }
                                     if pressed {
                                         managed.launch_focus.cancel();
                                     } else {
@@ -1103,6 +1162,7 @@ mod target {
                                             if let Some(menu) = managed.menu.as_mut() {
                                                 menu.dismiss();
                                             }
+                                            wifi_clicked |= click == Some(Click::Network);
                                             // The numbers open Performance, or show
                                             // the window it has.
                                             let performance = (click == Some(Click::Usage))
@@ -1286,6 +1346,18 @@ mod target {
                     )
                     .map_err(|_| input_failure(handle))?;
                     left_trusted = core::mem::take(&mut trusted_power.left) && !trusted.get();
+                    if wifi_clicked
+                        && !trusted.get()
+                        && let Some(managed) = pixels.managed.as_deref_mut()
+                    {
+                        let layout = super::theme::chosen_layout().unwrap_or(layout);
+                        let keyboard = trusted_power.prompt.keyboard();
+                        managed.wifi.open(keyboard, layout, clock_get()?);
+                        // The keys are the panel's now.
+                        for connection in slots.iter_mut().flatten() {
+                            connection.client.clear_keys();
+                        }
+                    }
                     #[cfg(feature = "test-menu-trace")]
                     if pointer_moved && let Some(managed) = pixels.managed.as_ref() {
                         let Point(x, y) = managed.layout.cursor();
@@ -1561,6 +1633,13 @@ mod target {
                         compositor.picker().cancel_opening();
                     }
                 }
+                if bits & WIFI_READY != 0
+                    && let Some(wifi) = wifi.as_mut()
+                    && let Some(managed) = pixels.managed.as_deref_mut()
+                {
+                    let now = clock_get()?;
+                    wifi.complete(|op, answer| managed.wifi.answered(op, answer, now));
+                }
                 if bits & INSTALLED_READY != 0
                     && let Some(installed) = installed.as_mut()
                 {
@@ -1735,10 +1814,12 @@ mod target {
                         }
                         let menu_open = managed.menu.as_ref().is_some_and(|menu| menu.visible);
                         let maximized = managed.layout.maximized_top();
-                        let (rects, deadline) =
-                            managed
-                                .desktop
-                                .sync_autohide(maximized, menu_open, clock_get()?);
+                        let (rects, deadline) = managed.desktop.sync_autohide(
+                            maximized,
+                            menu_open,
+                            managed.wifi.is_open(),
+                            clock_get()?,
+                        );
                         managed.autohide_deadline = deadline;
                         if let Some(rects) = rects {
                             for (target, rect) in damage[8..].iter_mut().zip(rects) {
@@ -2879,6 +2960,8 @@ mod target {
     /// With Super: keep what is on trial (K).
     const KEEP_LOOK: u16 = 0x25;
     const ENTER: u16 = 0x1c;
+    const SUPER: u16 = 0x15b;
+    const OTHER_SUPER: u16 = 0x15c;
     const KEYPAD_ENTER: u16 = 0x11c;
     const SUPER_UP: u16 = 0x148;
     const SUPER_DOWN: u16 = 0x150;
@@ -2957,9 +3040,8 @@ mod target {
     /// A trusted surface: system colours and texts, never the theme on trial.
     fn draw_trial(display: &Display, panel: &super::trial_view::Panel) -> Result<(), Error> {
         use core::fmt::Write;
-        let Rect(x, y, w, h) = panel.rect;
-        display.fill_rect(x, y, w, h, TRUSTED.accent)?;
-        display.fill_rect(x + 2, y + 2, w - 4, h - 4, TRUSTED.background)?;
+        let Rect(x, y, w, _) = panel.rect;
+        super::trusted_paint::frame(display, panel.rect)?;
         let mut line = TextLine {
             bytes: [0; 64],
             len: 0,
@@ -2968,10 +3050,8 @@ mod target {
         let _ = write!(line, "{question} {} s", panel.seconds);
         // A glyph the font lacks must not stop the compositor.
         let _ = display.text_in(x + 12, y + 12, w - 24, line.as_str(), TRUSTED.text);
-        for (Rect(x, y, w, h), _, label) in panel.buttons() {
-            display.fill_rect(x, y, w, h, TRUSTED.surface_raised)?;
-            let label = super::i18n::text(label);
-            let _ = display.text_in(x + 4, y + 4, w - 8, label, TRUSTED.text);
+        for (rect, _, label) in panel.buttons() {
+            super::trusted_paint::button(display, rect, super::i18n::text(label), false)?;
         }
         Ok(())
     }
@@ -3311,6 +3391,10 @@ mod target {
         trusted: u8,
         /// Windows of Linux programs (ADR-0055), a bit per slot: their title says so.
         linux: u8,
+        /// The networks under the tray's network icon.
+        wifi: WifiPanel,
+        /// Where it is on screen.
+        wifi_drawn: Option<Rect>,
     }
 
     impl Managed {
@@ -3384,9 +3468,54 @@ mod target {
             });
         }
 
+        /// `gui-wifi: <the icon's x> <y> <sign> <page> <state> <note>`, then a line for each row and button that shows, with
+        /// where to click it (`tests/driver_vm_wifi_panel.py`). Never a password.
+        #[cfg(feature = "test-menu-trace")]
+        fn trace_wifi(&self, place: Option<Rect>) {
+            use super::input::trace_line;
+            use super::wifi_view::Page;
+            let Rect(x, y, ..) = self.desktop.rect(TrayId);
+            let Rect(x, y, ..) = super::tray::rect(1, x, y).unwrap_or(Rect(0, 0, 0, 0));
+            let page = match (place, self.wifi.page()) {
+                (None, _) => "closed",
+                (_, Page::Nothing) => "nothing",
+                (_, Page::List) => "list",
+                (_, Page::Password) => "password",
+                (_, Page::Remember) => "remember",
+            };
+            let (sign, note) = (self.wifi.sign(), self.wifi.note().unwrap_or("-"));
+            let state = self.wifi.state().0;
+            trace_line(format_args!(
+                "gui-wifi: {} {} {sign:?} {page} {state} {note}",
+                x + 8,
+                y + 8
+            ));
+            let rows = place.into_iter().flat_map(|place| self.wifi.rows(place));
+            for (_, Rect(x, y, w, h), network) in rows {
+                let mut name = [0; 32];
+                let (x, y) = (x + w / 2, y + h / 2);
+                let label = network.label().unwrap_or("-");
+                let name = network.name.show(&mut name);
+                trace_line(format_args!("gui-wifi-row: {x} {y} {label} {name}"));
+            }
+            let buttons = place.into_iter().flat_map(|place| self.wifi.buttons(place));
+            for (Rect(x, y, w, h), _, label) in buttons {
+                let (x, y) = (x + w / 2, y + h / 2);
+                trace_line(format_args!("gui-wifi-button: {x} {y} {label}"));
+            }
+            trace_line(format_args!("gui-wifi-end"));
+        }
+
+        /// Where the Wi-Fi panel is, if it is open.
+        fn wifi_place(&mut self) -> Option<Rect> {
+            self.wifi
+                .place(self.desktop.rect(TrayId), self.desktop.output())
+        }
+
         fn title_hover(&self) -> Option<(usize, u32, Rect)> {
             let hover = self.layout.title_hover()?;
             if self.menu.as_ref().is_some_and(|menu| menu.visible)
+                || self.wifi.is_open()
                 || self.desktop.covers(self.layout.cursor())
             {
                 return None;
@@ -3453,7 +3582,8 @@ mod target {
                 self.pointer.reset();
             }
             let at = |slot: usize| self.layout.relative(slot).map(|(x, y)| At { slot, x, y });
-            let menu_open = self.menu.as_ref().is_some_and(|menu| menu.visible);
+            let menu_open =
+                self.wifi.is_open() || self.menu.as_ref().is_some_and(|menu| menu.visible);
             let under = self
                 .layout
                 .content_under()
@@ -4183,6 +4313,9 @@ mod target {
                         Managed::paint_menu(&managed.desktop, display, menu, rect)?;
                     }
                 }
+                if let Some(place) = managed.wifi_place() {
+                    super::wifi_paint::draw(display, &managed.wifi, place)?;
+                }
                 if let Some(panel) = managed.trial.as_ref() {
                     draw_trial(display, panel)?;
                 }
@@ -4430,6 +4563,54 @@ mod target {
                 self.repaint_managed(rect)?;
             }
             Ok(next)
+        }
+
+        /// Ask the next thing about Wi-Fi, and show what changed. Returns when to look again.
+        fn sync_wifi(
+            &mut self,
+            worker: Option<&mut WifiWorker>,
+            secure_attention: bool,
+        ) -> Result<Option<u64>, Error> {
+            let Some(managed) = self.managed.as_deref_mut() else {
+                return Ok(None);
+            };
+            if secure_attention {
+                // Leaving that view paints everything.
+                managed.wifi.interrupt();
+                return Ok(None);
+            }
+            if managed.layout.fullscreen_top().is_some() {
+                managed.wifi.close();
+            }
+            let mut deadline = None;
+            if let Some(worker) = worker
+                && !worker.busy()
+            {
+                let mut request = [0; super::wifi_view::protocol::JOIN_MAX];
+                let now = clock_get()?;
+                if let Some((op, length)) = managed.wifi.next(now, &mut request) {
+                    let sent = worker.submit(op, &request[..length]);
+                    super::wifi_view::wipe(&mut request);
+                    if sent.is_err() {
+                        managed.wifi.answered(op, None, now);
+                    }
+                }
+                if !worker.busy() {
+                    deadline = managed.wifi.deadline();
+                }
+            }
+            if managed.wifi.take_changed() {
+                let place = managed.wifi_place();
+                let old = core::mem::replace(&mut managed.wifi_drawn, place);
+                let tray = managed.desktop.set_wifi(managed.wifi.sign());
+                #[cfg(feature = "test-menu-trace")]
+                managed.trace_wifi(place);
+                let old = old.filter(|_| old != place);
+                for rect in [old, place, tray].into_iter().flatten() {
+                    self.repaint_managed(rect)?;
+                }
+            }
+            Ok(deadline)
         }
 
         /// Hide the notice once its time is up; until then, return when.

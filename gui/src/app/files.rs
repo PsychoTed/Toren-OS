@@ -440,6 +440,8 @@ pub struct WantedPick {
     /// Open the file at the path `name` in the app for its type
     /// ([`Task::OpenInApp`](super::Task::OpenInApp)); nothing else is set then.
     pub in_app: bool,
+    /// As `in_app`, but start the file as a program ([`Task::StartFile`](super::Task::StartFile)).
+    pub start: bool,
     /// Read-write instead of read only. Always set for a save.
     pub write: bool,
     /// The suggested name of a save, as the app gave it.

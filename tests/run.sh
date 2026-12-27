@@ -157,6 +157,8 @@ timer-no-source          bios max     1 timer_failure  selftest
 release-boot-bios-smp1   bios max     1 boot            release
 release-boot-bios        bios max     4 boot            release
 release-boot-uefi        uefi max     4 boot            release
+no-serial-iommu-intel    uefi max     2 boot            release
+no-serial-iommu-amd      bios max     2 boot            release
 boot-diag-pci            uefi max     2 boot_diag_pci   release
 boot-diag-pci-off        uefi max     2 boot_diag_pci_off release
 boot-diag-nosmp          uefi max     2 boot_diag_nosmp release
@@ -986,11 +988,14 @@ run_case_once() {
     [[ "$name" = reboot* ]] && qmp=(-qmp "unix:$OUT/$name.qmp,server=on,wait=off")
     # The last one counts.
     [[ "$name" = driver-vm-wifi-known ]] && qmp=(-action reboot=reset)
+    # Most computers have no COM1 (DOS-295). The exit code is then all that such a case can tell.
+    local serial="file:$OUT/$name.log"
+    [[ "$name" = no-serial-* ]] && serial=none && : > "$OUT/$name.log"
     local dflags=cpu_reset,guest_errors
     [ "$name" = ap-alloc-fail ] && dflags=$dflags,int
     timeout "$TIMEOUT" qemu-system-x86_64 -M "$machine" "${accelerator[@]}" -cpu "$cpu" -m "$memory" -smp "$smp" \
         -cdrom "$iso" "${devices[@]}" -no-reboot -display none -monitor "unix:$OUT/$name.mon,server,nowait" \
-        -serial "file:$OUT/$name.log" "${qmp[@]}" \
+        -serial "$serial" "${qmp[@]}" \
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 "${fwflag[@]}" \
         -d "$dflags" -D "$OUT/$name.qemu.log" >/dev/null 2>"$OUT/$name.stderr" &
     local qpid=$!
@@ -1707,8 +1712,8 @@ sys.exit(0 if ok else 1)
     fi
     # The right kernel, and (self-test kernel) every self-test in it: a
     # self-test lost to a wrong `cfg` or a mixed-up ISO fails the case.
-    # `linux-programs`, `linux-libraries`, `linux-typing`, `linux-shell`, `linux-confine`, `linux-wine`, `linux-windows`, `linux-gtk`, `memory-full`, `usb-net`, `network-time`, `usb-log-save`, `driver-vm-usb` and `driver-vm-wifi` are ordinary boots, where the kernel prints no test lines.
-    if [[ "$verdict" = OK && "$name" != @(linux-programs|linux-libraries|linux-typing|linux-shell|linux-confine|linux-wine|linux-windows|linux-gtk|memory-full|usb-net|network-time|usb-log-save|driver-vm-usb|driver-vm-pci-*|driver-vm-attack-*|driver-vm-wifi*) ]]; then
+    # `linux-programs`, `linux-libraries`, `linux-typing`, `linux-shell`, `linux-confine`, `linux-wine`, `linux-windows`, `linux-gtk`, `memory-full`, `usb-net`, `network-time`, `usb-log-save`, `driver-vm-usb` and `driver-vm-wifi` are ordinary boots, where the kernel prints no test lines. `no-serial-*` has nowhere to print them.
+    if [[ "$verdict" = OK && "$name" != @(no-serial-*|linux-programs|linux-libraries|linux-typing|linux-shell|linux-confine|linux-wine|linux-windows|linux-gtk|memory-full|usb-net|network-time|usb-log-save|driver-vm-usb|driver-vm-pci-*|driver-vm-attack-*|driver-vm-wifi*) ]]; then
         local build want_built=0 want_tests=0 want_cases=0
         [ "$kernel" = cases ] && want_cases=1
         [ "$kernel" = selftest ] && { want_built=1; want_tests=$SELFTESTS; }
