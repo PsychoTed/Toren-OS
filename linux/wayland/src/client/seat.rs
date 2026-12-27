@@ -187,8 +187,9 @@ impl<H: Host> Client<H> {
                 return part.surface == over;
             }
             let [x, y] = from(part.at).map(|n| n >> 8);
-            let size = surface.held.as_ref().map(|(_, buffer)| {
-                [buffer.width, buffer.height].map(|n| n.div_ceil(surface.scale.max(1)) as i32)
+            let shown = surface.held.as_ref().and(surface.view);
+            let size = shown.map(|(_, fit)| {
+                [fit.width, fit.height].map(|n| n.div_ceil(fit.scale.max(1)) as i32)
             });
             let takes = surface
                 .input

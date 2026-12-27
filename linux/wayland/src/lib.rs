@@ -11,7 +11,8 @@
 //! Everything that a program sends is untrusted. One that breaks the protocol gets the error that the protocol has
 //! for it, and its connection ends.
 //!
-//! Written from the protocol's descriptions, `wayland.xml`, `xdg-shell.xml` and `xdg-decoration-unstable-v1.xml`.
+//! Written from the protocol's descriptions, `wayland.xml`, `xdg-shell.xml`, `viewporter.xml` and
+//! `xdg-decoration-unstable-v1.xml`.
 //! The older `org_kde_kwin_server_decoration` has only three requests and two events, and is written from its interface.
 
 #![cfg_attr(not(test), no_std)]
@@ -78,6 +79,45 @@ pub struct Picture<'a, M> {
     pub opaque: bool,
     /// Pixels for each unit of the program's sizes.
     pub scale: u32,
+    /// If its pixels are not the ones in the memory, one for one. [`Layer::source`] finds those.
+    pub stretch: Option<Stretch>,
+}
+
+/// How a picture that is shown in another size than its own lies in the memory. In both directions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Stretch {
+    /// The part of the memory's picture that is shown, in 256ths of its pixels.
+    pub(crate) start: [u32; 2],
+    pub(crate) len: [u32; 2],
+    /// In so many pixels.
+    pub(crate) shown: [u32; 2],
+    /// The one of them that is the [`Picture`]'s first.
+    pub(crate) first: [u32; 2],
+}
+
+impl Stretch {
+    /// The memory's pixel that is in the middle of pixel `at`. For all `at` it is one that is there.
+    fn source(&self, axis: usize, at: u32) -> u32 {
+        let [start, len, shown, first] =
+            [self.start, self.len, self.shown, self.first].map(|pair| u64::from(pair[axis]));
+        let halves = u64::from(at)
+            .saturating_add(first)
+            .saturating_mul(2)
+            .saturating_add(1);
+        let place = halves.saturating_mul(len);
+        let place = place.checked_div(shown.saturating_mul(2)).unwrap_or(0);
+        let place = start.saturating_add(place.min(len.saturating_sub(1)));
+        (place >> 8) as u32
+    }
+
+    /// The shown pixel where the memory's pixel `at` starts. It can be outside.
+    pub(crate) fn shows(&self, axis: usize, at: i64) -> i64 {
+        let [start, len, shown] =
+            [self.start, self.len, self.shown].map(|pair| i64::from(pair[axis]));
+        let place = at.saturating_mul(256).saturating_sub(start);
+        let place = place.saturating_mul(shown);
+        place.checked_div_euclid(len).unwrap_or(0)
+    }
 }
 
 /// A picture in a window.
@@ -137,7 +177,11 @@ impl<M> Layer<'_, M> {
             let pixel = inside.saturating_mul(self.picture.scale.into());
             pixel.checked_div(scale.into()).unwrap_or(0) as u32
         };
-        (find(x, self.x), find(y, self.y))
+        let (x, y) = (find(x, self.x), find(y, self.y));
+        match &self.picture.stretch {
+            Some(stretch) => (stretch.source(0, x), stretch.source(1, y)),
+            None => (x, y),
+        }
     }
 }
 

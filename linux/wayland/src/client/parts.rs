@@ -7,7 +7,7 @@
 //! they are copied: what is under a part has to be shown again when the part changes.
 
 use super::{Client, DISPLAY, Done, Host, Kind, NO_MEMORY, NO_METHOD, NO_OBJECT, Window, fault};
-use crate::surface::{Area, Buffer, Next, Place, State, Sub, Surface, both_ends};
+use crate::surface::{Area, Buffer, Fit, Next, Place, State, Sub, Surface, both_ends};
 use crate::wire::Arguments;
 use crate::{Content, Layer, Rect};
 use alloc::rc::Rc;
@@ -264,16 +264,14 @@ impl<H: Host> Client<H> {
             match old {
                 Some((_, old)) if old == area => {
                     let surface = self.surfaces.get(&place.surface);
-                    let Some((surface, (_, buffer))) =
-                        surface.and_then(|s| Some((s, s.held.as_ref()?)))
-                    else {
+                    let Some((surface, (_, fit))) = surface.and_then(|s| Some((s, s.view?))) else {
                         continue;
                     };
                     if place.surface == window {
                         changed.extend(&surface.damage);
                         continue;
                     }
-                    let layer = layer_of(area, buffer, surface.scale);
+                    let layer = layer_of(area, &fit);
                     let parts = surface.damage.iter();
                     changed.extend(parts.filter_map(|part| layer.shown(*part, scale, everything)));
                 }
@@ -300,17 +298,17 @@ impl<H: Host> Client<H> {
                     area,
                     buffer,
                     buffer.pool.borrow(),
-                    surface.scale,
+                    surface.view?.1,
                 ))
             });
             let pictures: Vec<_> = pictures.collect();
             let layers = pictures
                 .iter()
-                .filter_map(|(is_window, area, buffer, pool, scale)| {
+                .filter_map(|(is_window, area, buffer, pool, fit)| {
                     let [x, y, ..] = **area;
                     // Of the window itself only the part without the program's own shadows.
-                    let part = if *is_window { view } else { buffer.whole() };
-                    let picture = buffer.picture(&pool.memory, part, *scale)?;
+                    let part = if *is_window { view } else { fit.whole() };
+                    let picture = fit.picture(buffer, &pool.memory, part)?;
                     Some(Layer { picture, x, y })
                 });
             let layers: Vec<_> = layers.collect();
@@ -380,7 +378,8 @@ impl<H: Host> Client<H> {
     /// Where it is in the window, in the window's pixels: `x`, `y`, `width` and `height`.
     fn area(&self, place: &Place, view: Rect, scale: u32) -> Option<[i32; 4]> {
         let surface = self.surfaces.get(&place.surface)?;
-        let (_, buffer) = surface.held.as_ref()?;
+        surface.held.as_ref()?;
+        let (_, fit) = surface.view?;
         if surface.shell.is_some() {
             return Some([0, 0, view.width as i32, view.height as i32]);
         }
@@ -388,12 +387,12 @@ impl<H: Host> Client<H> {
             let pixels = i64::from(at).saturating_mul(scale.into());
             clamp(pixels.saturating_sub(corner.into()))
         };
-        let size = |pixels: u32| both_ends(0, pixels, surface.scale, scale).1;
+        let size = |pixels: u32| both_ends(0, pixels, fit.scale, scale).1;
         Some([
             start(place.at[0], view.x),
             start(place.at[1], view.y),
-            clamp(size(buffer.width)),
-            clamp(size(buffer.height)),
+            clamp(size(fit.width)),
+            clamp(size(fit.height)),
         ])
     }
 
@@ -422,17 +421,19 @@ fn cut(area: [i32; 4], inside: Rect) -> Option<Rect> {
     crate::surface::clip(area, 1, inside)
 }
 
-fn layer_of<M>(area: &[i32; 4], buffer: &Buffer<M>, scale: u32) -> Layer<'static, ()> {
+/// Only to compute with.
+fn layer_of(area: &[i32; 4], fit: &Fit) -> Layer<'static, ()> {
     let [x, y, ..] = *area;
     Layer {
         picture: crate::Picture {
             memory: &(),
-            offset: buffer.offset,
-            stride: buffer.stride,
-            width: buffer.width,
-            height: buffer.height,
-            opaque: buffer.opaque,
-            scale,
+            offset: 0,
+            stride: 0,
+            width: fit.width,
+            height: fit.height,
+            opaque: false,
+            scale: fit.scale,
+            stretch: None,
         },
         x,
         y,
