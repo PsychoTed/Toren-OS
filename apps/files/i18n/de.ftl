@@ -10,6 +10,7 @@ refresh = Aktualisieren
 menu = Menü
 
 new-folder = Neuer Ordner
+start-file = Eingesperrt starten…
 rename = Umbenennen
 cut = Ausschneiden
 copy = Kopieren

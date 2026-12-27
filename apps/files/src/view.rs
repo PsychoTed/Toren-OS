@@ -229,6 +229,7 @@ fn commands(files: &Files) -> Commands {
     }
     Commands {
         entry: vec![
+            command(ids::START_FILE, files.may_start(), Msg::Start),
             command(ids::RENAME, ready && chosen, Msg::Rename).keys(ids::KEYS_RENAME),
             command(ids::CUT, ready && chosen, Msg::Cut).keys(ids::KEYS_CUT),
             command(ids::COPY, files.may_copy() && chosen, Msg::Copy).keys(ids::KEYS_COPY),

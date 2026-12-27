@@ -102,6 +102,8 @@ pub enum Msg {
     SystemOpened(Result<Home, PickError>),
     /// The app for a file starts, or why not.
     OpenedInApp(Result<(), PickError>),
+    /// Start the selected file as a program, after a question by the system.
+    Start,
     /// Ask for the home again.
     Retry,
     /// Show the place with this number.
@@ -933,6 +935,27 @@ impl Files {
         self.notice = Some((text, error));
     }
 
+    /// Send the path of an entry to the system.
+    fn open_with(&mut self, index: usize, task: fn(String) -> Task) -> Task {
+        let Some(entry) = self.entries.get(index) else {
+            return Task::None;
+        };
+        self.opening = entry.name.clone();
+        match String::from_utf8(join(&self.folder, &entry.name)) {
+            Ok(path) => task(path),
+            Err(_) => {
+                self.not_opened(PickError::Failed);
+                Task::None
+            }
+        }
+    }
+
+    /// The selected entry is a file that could be a program. Only starting it tells whether it is one.
+    pub fn may_start(&self) -> bool {
+        let entry = self.selected.and_then(|index| self.entries.get(index));
+        self.ready() && !self.private() && entry.is_some_and(|entry| entry.kind == EntryKind::File)
+    }
+
     fn open(&mut self, index: usize) -> Task {
         if self.shown == Shown::Trash {
             self.notice = Some((Text::id(ids::RESTORE_FIRST), false));
@@ -956,16 +979,7 @@ impl Files {
                 self.notice = Some((text.with("name", format::name(&entry.name)), false));
                 Task::None
             }
-            EntryKind::File => {
-                self.opening = entry.name.clone();
-                match String::from_utf8(join(&self.folder, &entry.name)) {
-                    Ok(path) => Task::OpenInApp(path),
-                    Err(_) => {
-                        self.not_opened(PickError::Failed);
-                        Task::None
-                    }
-                }
-            }
+            EntryKind::File => self.open_with(index, Task::OpenInApp),
             EntryKind::Link => {
                 self.notice = Some((Text::id(ids::LINK_CLOSED), false));
                 Task::None
@@ -1023,6 +1037,10 @@ impl App for Files {
                 };
                 self.notice = Some((Text::id(ids::SYSTEM_CLOSED), true));
                 return task;
+            }
+            Msg::Start if self.may_start() => {
+                let index = self.selected.unwrap_or_default();
+                return self.open_with(index, Task::StartFile);
             }
             Msg::OpenedInApp(Ok(())) => self.notice = None,
             Msg::OpenedInApp(Err(why)) => self.not_opened(why),
@@ -1223,6 +1241,7 @@ impl App for Files {
             }
             // A command that cannot be used now.
             Msg::NewFolder
+            | Msg::Start
             | Msg::Rename
             | Msg::Remove
             | Msg::RemoveForGood

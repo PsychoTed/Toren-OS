@@ -9,6 +9,7 @@ refresh = Uppdatera
 menu = Meny
 
 new-folder = Ny mapp
+start-file = Starta inlåst…
 rename = Byt namn
 cut = Klipp ut
 copy = Kopiera

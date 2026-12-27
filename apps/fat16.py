@@ -44,7 +44,10 @@ def beside_toren(files):
 
 
 def fat16_volume(files):
-    clusters, per_fat, roots = 5000, 20, 32
+    # Not fewer than makes it FAT16, and room for more files than there are.
+    clusters, roots = max(5000, sum(len(data) // SECTOR + 2 for data in files.values())), 32
+    per_fat = (clusters + 2) * 2 // SECTOR + 1
+    assert clusters < 14000, "no room before Toren's partition"
     boot = bytearray(SECTOR)
     boot[:62] = struct.pack(
         "<3s8sHBHBHHBHHHIIBBBI11s8s", b"\xeb\x3c\x90", b"TOREN   ", SECTOR, 1, 1, 2, roots, 0, 0xF8,

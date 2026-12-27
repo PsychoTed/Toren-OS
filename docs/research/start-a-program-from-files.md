@@ -1,6 +1,7 @@
 # Design: starting a program from Files (GUI-173, issue #760)
 
-Draft, 2026-12-25. Nothing is built. It fills in ADR-0045 section 8, which John decided on 2026-12-22. It
+Written 2026-12-25 and built since: ADR-0045 section 8 says how it became. The powerbox asks at every start, which is
+simpler than to remember files. It fills in ADR-0045 section 8, which John decided on 2026-12-22. It
 is based on the worker that PR 977 uses for the Apps menu, read at `42a3a80`.
 
 ## Short answer
