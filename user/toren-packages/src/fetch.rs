@@ -13,16 +13,16 @@ use toren_flatpak::delta::{Delta, Object};
 use toren_flatpak::tree::{Entry, walk};
 use toren_flatpak::{App, Checksum, Commit, LooseFile, path};
 
-const FILES: &str = "files";
-const TREE: &str = "tree";
+pub(crate) const FILES: &str = "files";
+pub(crate) const TREE: &str = "tree";
 /// The first file of a delta, which can have small parts in it.
 pub(crate) const FIRST_MAX: usize = 64 << 20;
 const MISSING: Error = Error::Repository(toren_flatpak::Error::Malformed("a file is missing"));
 
 /// What came, besides the files.
 #[derive(Default)]
-struct Came {
-    folders: BTreeMap<Checksum, Vec<u8>>,
+pub(crate) struct Came {
+    pub folders: BTreeMap<Checksum, Vec<u8>>,
     links: BTreeMap<Checksum, String>,
     bytes: u64,
 }
@@ -62,7 +62,7 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
         for file in &delta.loose {
             self.fetch_loose(&file.checksum, file.size, &mut came, show)?;
         }
-        self.put_in_folders(&commit, &came)?;
+        self.put_in_folders(&commit.root, &came)?;
         self.disk.save()?;
 
         let new = self.folder(&[NEW])?;
@@ -153,7 +153,8 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
     }
 
     /// A large file by itself. It goes to the disk as it comes, and is worth nothing until its end is right.
-    fn fetch_loose(
+    /// It has at most `size` bytes.
+    pub(crate) fn fetch_loose(
         &mut self,
         checksum: &Checksum,
         size: u64,
@@ -197,11 +198,11 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
     }
 
     /// Makes the folders and moves everything into them.
-    fn put_in_folders(&mut self, commit: &Commit<'_>, came: &Came) -> Result<()> {
+    pub(crate) fn put_in_folders(&mut self, root: &Checksum, came: &Came) -> Result<()> {
         let folder = |checksum: &Checksum| came.folders.get(checksum).map(Vec::as_slice);
         // Several files with the same content are one file with several names.
         let mut left: BTreeMap<Checksum, usize> = BTreeMap::new();
-        walk(&commit.root, folder, |_, entry| {
+        walk(root, folder, |_, entry| {
             if let Entry::File(checksum) = entry {
                 let count = left.entry(checksum).or_default();
                 *count = count.saturating_add(1);
@@ -212,7 +213,7 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
         // The folder that the last entry was in.
         let mut last = None;
         let mut failed = None;
-        let walked = walk(&commit.root, folder, |path, entry| {
+        let walked = walk(root, folder, |path, entry| {
             self.put(path, entry, came, &mut left, &mut last)
                 .map_err(|error| {
                     failed = Some(error);

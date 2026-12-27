@@ -108,6 +108,10 @@ So one signature covers everything, and it does not matter which server or cache
     Only what glycin asks for is understood. Whoever asks for more, such as a network or files to write to, finds no `bwrap` of Toren's. **What is lost:** the helper cannot open fonts, so letters inside SVG pictures are drawn as boxes.
     Flatpak's own way, to ask its portal to start the helper, was left out: programs take it only when they see that they run in Flatpak, and then they expect all its portals.
 
+11. **The system's language: done.** Flathub keeps translations in extensions of their own (`<id>.Locale`), with a folder for each language. The library fetches the files of the chosen language only, one by one, and checks them like
+    all others: 5 MB for GNOME's runtime in Swedish, instead of 390 MB for every language. Flathub sees which language that is, and the library says so. The files go where the app's own links to them lead (`share/runtime/locale/<language>`). An installed app without the chosen
+    language counts as having a newer version, so nothing is fetched unless the user asks. The app is started with `LANG` for the language only if its runtime has it, and in English otherwise.
+
 ### What real apps showed
 
 2026-12-25, with Flathub's own server. The signature, both lists and everything fetched were right at the first try, with the code of step 1: 4,397 apps for x86-64, 2,626 of them verified. Three runtimes and six apps were

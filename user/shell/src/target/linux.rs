@@ -151,6 +151,8 @@ pub(super) struct Desktop<'a> {
     pub windows: Handle,
     /// The keyboard layout's name.
     pub layout: &'a str,
+    /// The user's language.
+    pub language: &'a str,
 }
 
 /// Both end when this is dropped.
@@ -739,9 +741,10 @@ impl Shell {
         let (base, at) = (plan.program_base, plan.program_at);
         let windows = desktop.map(|d| d.windows).or(self.windows);
         let has_desktop = u8::from(windows.is_some());
+        let language = desktop.map_or(self.lang.code(), |desktop| desktop.language);
         write!(
             line,
-            "{base:x} {at:x} {len:x} {places} {has_desktop} {name} {args}"
+            "{base:x} {at:x} {len:x} {places} {has_desktop} {language} {name} {args}"
         )
         .map_err(|_| Error::InvalidArgument)?;
         let line = line.as_str();

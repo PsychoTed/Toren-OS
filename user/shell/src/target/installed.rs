@@ -212,8 +212,13 @@ impl Shell {
             let mut icon = None;
             let len = match Request::decode(message.bytes()) {
                 Ok(Request::App(index)) => self.describe(index, &mut out),
-                Ok(Request::Start { layout, id }) => {
-                    let outcome = self.start_for_desktop(apps, id, layout, windows);
+                Ok(Request::Start {
+                    language,
+                    layout,
+                    id,
+                }) => {
+                    let words = (language.as_str(), layout);
+                    let outcome = self.start_for_desktop(apps, id, words, windows);
                     encode_outcome(outcome, &mut out)
                 }
                 Ok(Request::Icon { id }) => {
@@ -326,7 +331,7 @@ impl Shell {
         &mut self,
         apps: &mut Apps,
         id: &str,
-        layout: &str,
+        (language, layout): (&str, &str),
         windows: Option<OwnedHandle>,
     ) -> Outcome {
         // One may have ended since.
@@ -344,6 +349,7 @@ impl Shell {
         let desktop = Desktop {
             windows: windows.handle(),
             layout,
+            language,
         };
         let (programs, page) = match self.start_without_console(id, desktop) {
             Ok(started) => started,

@@ -7,8 +7,8 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU32, Ordering, fence};
 use libtoren::{Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, window};
 use toren_gui_proto::installed::{
-    EDGE, ICON_BYTES, ICON_HEAD, ID, MAX_ENCODED, Name, Outcome, Request, decode_app, decode_icon,
-    decode_outcome,
+    EDGE, ICON_BYTES, ICON_HEAD, ID, Language, MAX_ENCODED, Name, Outcome, Request, decode_app,
+    decode_icon, decode_outcome,
 };
 
 use crate::connections::INSTALLED_READY;
@@ -321,7 +321,11 @@ fn keep(pixels: OwnedHandle) -> Option<u8> {
 fn launch(apps: Endpoint, start: Start) -> Outcome {
     let mut buf = [0; MAX_ENCODED];
     let id = core::str::from_utf8(&start.id[..start.id_len]).unwrap_or_default();
+    let Some(language) = Language::new(crate::i18n::code()) else {
+        return Outcome::Failed;
+    };
     let request = Request::Start {
+        language,
         layout: start.layout,
         id,
     };

@@ -119,6 +119,7 @@ extern "C" fn begin(startup: u64) -> ! {
     let numbers = [words.next(), words.next(), words.next()].map(number);
     let folders = words.next().unwrap_or_default();
     let windows = number(words.next());
+    let language = words.next().unwrap_or_default();
     let ([Some(base), Some(from), Some(len)], Some(windows)) = (numbers, windows) else {
         fail("this program is started with the command `linux`");
     };
@@ -185,7 +186,9 @@ extern "C" fn begin(startup: u64) -> ! {
         .collect();
     let mut files = open_folders(folders, folder_handles);
     let is_app = !files.has_one_place();
+    let mut locale = None;
     if is_app {
+        locale = app::locale(&mut files, language);
         let mut machine = [0; 16];
         let made = libtoren::random_fill(&mut machine).map_err(|_| HostError::Io);
         if let Err(e) = made.and_then(|_| app::prepare(&mut files, machine)) {
@@ -245,7 +248,11 @@ extern "C" fn begin(startup: u64) -> ! {
     const RUNTIME_FOLDER: &[u8] = b"XDG_RUNTIME_DIR=/run";
     let window_server = [b"WAYLAND_DISPLAY=", WINDOW_SERVER].concat();
     let mut env: Vec<&[u8]> = match is_app {
-        true => app::ENVIRONMENT.into(),
+        true => {
+            let mut env = Vec::from(app::ENVIRONMENT);
+            env.push(locale.unwrap_or(app::NO_LANGUAGE));
+            env
+        }
         false => Vec::from([&b"PATH=/bin"[..], b"HOME=/", b"TERM=ansi"]),
     };
     if windows != 0 {

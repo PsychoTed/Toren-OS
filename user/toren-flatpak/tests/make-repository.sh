@@ -21,7 +21,7 @@ sign=(--gpg-sign="$key" --gpg-homedir="$work/keys")
 
 runtime=$work/runtime
 mkdir -p "$runtime/files/bin" "$runtime/files/etc" "$runtime/files/lib/empty"
-printf '[Runtime]\nname=org.example.Platform\nruntime=org.example.Platform/x86_64/1\nsdk=org.example.Platform/x86_64/1\n' > "$runtime/metadata"
+printf '[Runtime]\nname=org.example.Platform\nruntime=org.example.Platform/x86_64/1\nsdk=org.example.Platform/x86_64/1\n\n[Extension org.example.Platform.Locale]\ndirectory=share/runtime/locale\n' > "$runtime/metadata"
 # Too large for a delta, and small when it is packed.
 { yes 'a line of a large library' || true; } | head -c 3000000 > "$runtime/files/lib/large.so"
 printf '#!/bin/busybox sh\n' > "$runtime/files/bin/sh"
@@ -33,7 +33,7 @@ ln -s "$(printf 'long/%.0s' {1..60})end" "$runtime/files/lib/far"
 
 app=$work/app
 mkdir -p "$app/files/bin" "$app/files/share" "$app/export"
-printf '[Application]\nname=org.example.Hello\nruntime=org.example.Platform/x86_64/1\nsdk=org.example.Platform/x86_64/1\ncommand=hello\n\n[Context]\nshared=network;ipc;\nsockets=wayland;pulseaudio;\nfilesystems=home;\n' > "$app/metadata"
+printf '[Application]\nname=org.example.Hello\nruntime=org.example.Platform/x86_64/1\nsdk=org.example.Platform/x86_64/1\ncommand=hello\n\n[Context]\nshared=network;ipc;\nsockets=wayland;pulseaudio;\nfilesystems=home;\n\n[Extension org.example.Hello.Locale]\ndirectory=share/runtime/locale\nlocale-subset=true\n' > "$app/metadata"
 rustc --edition 2024 --target x86_64-unknown-none -C opt-level=s -C strip=symbols -C panic=abort -o "$app/files/bin/hello" app/hello.rs
 printf 'Hello, world\n' > "$app/files/share/text"
 cp "$app/files/share/text" "$app/files/share/same text"
@@ -43,6 +43,25 @@ mkdir -p "$about/xmls" "$about/icons/flatpak/64x64"
 gzip -n < app/about.xml > "$about/xmls/org.example.Hello.xml.gz"
 convert -size 64x64 xc:'#3465a4' -define png:exclude-chunks=all "$about/icons/flatpak/64x64/org.example.Hello.png"
 
+# The translations are apart from what they belong to, which has links to where they come. An app has empty folders there
+# too, and Flathub's runtimes have none.
+translate() {
+    local of=$1 name=$2 ref=$3 language
+    mkdir -p "$of/files/share/locale" "$work/$name/files"
+    printf '[Runtime]\nname=%s\n\n[ExtensionOf]\nref=%s\n' "$name" "$ref" > "$work/$name/metadata"
+    for language in de sv; do
+        ln -s "../runtime/locale/$language/share/$language" "$of/files/share/locale/$language"
+        mkdir -p "$work/$name/files/$language/share/$language/LC_MESSAGES"
+        printf '%s in %s\n' "$name" "$language" > "$work/$name/files/$language/share/$language/LC_MESSAGES/hello.mo"
+    done
+}
+translate "$runtime" org.example.Platform.Locale runtime/org.example.Platform/x86_64/1
+translate "$app" org.example.Hello.Locale app/org.example.Hello/x86_64/stable
+mkdir -p "$app/files/share/runtime/locale/"{de,sv}
+# The C library's own files, of which two are the same.
+mkdir -p "$work/org.example.Platform.Locale/files/sv/lib/sv_SE.utf8"
+printf 'sv_SE' | tee "$work/org.example.Platform.Locale/files/sv/lib/sv_SE.utf8/"LC_{TIME,PAPER} > /dev/null
+
 repository=$work/repository
 export_it() {
     local time
@@ -51,13 +70,16 @@ export_it() {
 }
 export_it --runtime --files=files "$repository" "$runtime" 1
 export_it --subset=verified "$repository" "$app" stable
-sed -i s/org.example.Hello/org.example.Other/ "$app/metadata"
+export_it --runtime --files=files "$repository" "$work/org.example.Platform.Locale" 1
+export_it --runtime --files=files "$repository" "$work/org.example.Hello.Locale" stable
+# This one says that it has translations, and the server has none.
+sed -i s/org.example.Hello/org.example.Other/g "$app/metadata"
 # Nothing is known of this one but its name.
 mv "$about" "$work/about"
 export_it --end-of-life='Nobody has time' "$repository" "$app" stable
 # What Toren fetches, copied to the folder $1.
 publish() {
-    local to=$1 delta file object objects commit appstream
+    local to=$1 delta file object objects commit name
     flatpak build-update-repo --generate-static-deltas "${sign[@]}" "$repository" > /dev/null
 
     rm -rf "$to"
@@ -74,15 +96,16 @@ publish() {
             cp "$repository/objects/${file:0:2}/${file:2}.filez" "$to/objects/${file:0:2}/"
         done
     done
-    # The list of what people read, which nobody fetches as a delta.
-    appstream=appstream2/x86_64
-    commit=$(ostree --repo="$repository" rev-parse "$appstream")
-    objects=$(ostree --repo="$repository" ls -R -C -X "$commit" | grep -oE '[0-9a-f]{64}')
-    for object in $commit $objects; do
-        for file in "$repository/objects/${object:0:2}/${object:2}".{commit,dirtree,filez}; do
-            [ -e "$file" ] || continue
-            mkdir -p "$to/objects/${object:0:2}"
-            cp "$file" "$to/objects/${object:0:2}/"
+    # What nobody fetches as a delta: the list of what people read, and the translations, of which they want one language.
+    for name in appstream2/x86_64 runtime/org.example.{Platform.Locale/x86_64/1,Hello.Locale/x86_64/stable}; do
+        commit=$(ostree --repo="$repository" rev-parse "$name")
+        objects=$(ostree --repo="$repository" ls -R -C -X "$commit" | grep -oE '[0-9a-f]{64}')
+        for object in $commit $objects; do
+            for file in "$repository/objects/${object:0:2}/${object:2}".{commit,dirtree,filez}; do
+                [ -e "$file" ] || continue
+                mkdir -p "$to/objects/${object:0:2}"
+                cp "$file" "$to/objects/${object:0:2}/"
+            done
         done
     done
 }
@@ -95,10 +118,12 @@ for name in runtime/org.example.Platform/x86_64/1 app/org.example.{Hello,Other}/
 done > expected.txt
 
 export SOURCE_DATE_EPOCH=$((SOURCE_DATE_EPOCH + 86400))
-sed -i s/org.example.Other/org.example.Hello/ "$app/metadata"
+sed -i s/org.example.Other/org.example.Hello/g "$app/metadata"
 mv "$work/about" "$about"
 printf 'Hello again, world\n' > "$app/files/share/text"
 export_it --subset=verified "$repository" "$app" stable
+# Newer is what is signed in a later second.
+sleep 1
 publish newer
 (cd repository && find . -type f) | while read -r file; do
     if cmp -s "repository/$file" "newer/$file"; then rm "newer/$file"; fi
