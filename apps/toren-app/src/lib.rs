@@ -34,8 +34,12 @@
 //! test-trace = ["toren-app/test-trace"]
 //!
 //! [dependencies]
-//! toren-gui = { path = "../../gui", default-features = false, features = ["app", "bundled-font"] }
+//! toren-gui = { path = "../../gui", default-features = false, features = ["app"] }
 //! toren-i18n = { path = "../../gui/i18n" }
+//!
+//! [dev-dependencies]
+//! # On Toren the system hands over its font.
+//! toren-gui = { path = "../../gui", default-features = false, features = ["app", "bundled-font"] }
 //!
 //! [target.'cfg(target_os = "none")'.dependencies]
 //! toren-app = { path = "../toren-app" }

@@ -11,9 +11,10 @@ extern crate alloc;
 
 use crate::picks::{self, Picks};
 use crate::pixels::{MAX_LENGTH, Pixels};
+use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::vec::Vec;
+use alloc::vec;
 use core::cell::UnsafeCell;
 use core::time::Duration;
 use libtoren::{
@@ -45,6 +46,10 @@ const INPUT_PER_PASS: usize = 64;
 const UI_STACK: u64 = 0x2200_1000;
 const UI_STACK_BYTES: u64 = 1024 * 1024;
 
+/// Where the system's font is mapped (at most 4 MiB, the kernel's limit for it): between the powerbox's exit stack
+/// (0x2401_0000) and the app library's pictures (0x2800_0000).
+const FONT_AT: u64 = 0x2500_0000;
+
 /// What the UI thread runs; set once before it starts.
 struct Main(UnsafeCell<Option<Box<dyn FnOnce() -> u32>>>);
 // SAFETY: written by the first thread before the UI thread exists, taken
@@ -71,6 +76,17 @@ pub fn run<A: App + 'static>(
             Err(why) => fail(program, why),
         }
     })
+}
+
+/// The system's font, from `font-regular`: the pages that every program with the toolkit maps (ADR-0033 section 5).
+fn font(object: Handle) -> Option<&'static [u8]> {
+    let at = libtoren::window(FONT_AT);
+    // SAFETY: called once, and nothing else is mapped there.
+    let pages = unsafe { libtoren::mem_map_object(object, at, false) }.ok()?;
+    let len = usize::try_from(pages.checked_mul(4096)?).ok()?;
+    // SAFETY: just mapped and never unmapped. Unlike other shared memory it does not change: the kernel filled the
+    // object before the first program got it, and gives nobody the right to write.
+    Some(unsafe { core::slice::from_raw_parts(at as *const u8, len) })
 }
 
 fn fail(program: &str, why: &str) -> u32 {
@@ -106,6 +122,9 @@ fn on_ui_thread(
     if crate::heap::init().is_err() {
         return fail(program, "no memory for the heap");
     }
+    let Some(font) = start.capability("font-regular").and_then(font) else {
+        return fail(program, "no font");
+    };
     let settings = start.capability("settings-read");
     // The kernel passes its keyboard layout as the argument, as to the
     // terminal.
@@ -120,6 +139,7 @@ fn on_ui_thread(
         let code = main(Host {
             program,
             translations,
+            font,
             notify,
         });
         drop(wake);
@@ -155,6 +175,7 @@ fn on_ui_thread(
 pub struct Host {
     program: &'static str,
     translations: &'static [(&'static str, &'static str)],
+    font: &'static [u8],
     notify: Notification,
 }
 
@@ -203,7 +224,7 @@ fn window<A: App>(
         translations: host.translations,
         keyboard: crate::settings::keyboard(),
         palette: crate::settings::palette(),
-        fonts: Vec::new(),
+        fonts: vec![Cow::Borrowed(host.font)],
     };
     let mut ui = Ui::new(
         app,

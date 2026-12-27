@@ -172,8 +172,9 @@ The answer to ROADMAP's open question "how much must be frozen before outside ap
   libraries are revisited when there are enough apps to measure what they would save. Cosmic Text and
   Swash therefore cost about 2.7 MB in every app binary (measured on Linux; to be measured on Toren).
 - **Font files are shared, not copied:** the font service (or, until it exists, the session) hands
-  each app a read-only memory object with the system fonts; Cosmic Text reads them in place. Until that
-  grant exists, the toolkit embeds one OFL-licensed sans font.
+  each app a read-only memory object with the system fonts; Cosmic Text reads them in place. Since
+  ABI `shared-font` that is `font-regular`, one object that all apps and the powerbox map (#920). The
+  toolkit embeds the font only with its feature `bundled-font`, for tests on a host.
 - Apps live in their own workspace `apps/`, separate from system services in `user/`.
 
 ### 6. Language: translation files every app and the desktop use
