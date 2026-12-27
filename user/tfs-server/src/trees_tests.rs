@@ -1313,7 +1313,10 @@ fn import(files: &mut Disk<Client>, to: Node, from: &std::path::Path) {
             .create(to, name.as_bytes(), made, permissions)
             .unwrap();
         if made == Kind::Folder {
+            // Else it is forgotten while there is much in the folders before it.
+            files.hold(node);
             import(files, node, &path);
+            files.release(node);
         }
         assert_eq!(files.write_file(node, 0, &data), Ok(data.len()));
     }

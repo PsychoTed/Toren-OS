@@ -358,9 +358,15 @@ fn launch(apps: Endpoint, start: Start) -> Outcome {
     let Some(language) = Language::new(crate::i18n::code()) else {
         return Outcome::Failed;
     };
+    let colours = crate::theme::palette().to_bytes();
     let request = match start.file {
-        Some(_) => Request::StartFile { language, layout },
+        Some(_) => Request::StartFile {
+            colours,
+            language,
+            layout,
+        },
         None => Request::Start {
+            colours,
             language,
             layout,
             id,

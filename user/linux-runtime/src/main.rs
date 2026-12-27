@@ -8,9 +8,9 @@
 //! `files` (the folder that is the program's `/`, `files.rs`, and up to three more for folders in it,
 //! `linux_image::places`), `new-code` (to make code, ADR-0047), `copier` (to copy this
 //! process for `fork`, ADR-0050), `service` (what the programs share) and `wake` (raised when something of that or the
-//! input changes; the runtime raises it too, to wake its own thread that waits for it). The arguments are five words: where in
+//! input changes; the runtime raises it too, to wake its own thread that waits for it). For an installed app that the desktop starts there is also `font-regular`, the system's font (`wine.rs`). The arguments are seven words: where in
 //! memory the program's code is, where its own file starts in the bundle, how long that is, the
-//! folders' object numbers, and whether there is a desktop for windows. Then come the program's name and its arguments.
+//! folders' object numbers, whether there is a desktop for windows, the user's language, and the colours of the desktop or `-`. Then come the program's name and its arguments.
 //!
 //! The program can overwrite everything here. That gains it nothing: the process has only the
 //! capabilities that the launcher gave it (ADR-0017 requirement 10).
@@ -54,3 +54,6 @@ mod target;
 #[cfg(any(test, target_os = "none"))]
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
 mod text;
+#[cfg(any(test, target_os = "none"))]
+#[cfg_attr(not(target_os = "none"), allow(dead_code))]
+mod wine;

@@ -17,6 +17,7 @@ mod windows;
 
 use crate::app;
 use crate::files::Disk;
+use crate::wine;
 use alloc::format;
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -43,6 +44,8 @@ const PROGRAM: u64 = 0x3000_0000;
 const INPUT: u64 = 0x3800_0000;
 /// What the file service shares for a large read (`host.rs`).
 const SHARED: u64 = 0x3900_0000;
+/// The system's font, while an app is prepared.
+const FONT: u64 = 0x3a00_0000;
 /// In the service: the memory of windows (`ranges.rs`).
 const RANGES: u64 = 0x10_0000_0000;
 /// The part of the window that the program cannot use.
@@ -120,10 +123,11 @@ extern "C" fn begin(startup: u64) -> ! {
     let folders = words.next().unwrap_or_default();
     let windows = number(words.next());
     let language = words.next().unwrap_or_default();
+    let colours = words.next().unwrap_or_default();
     let ([Some(base), Some(from), Some(len)], Some(windows)) = (numbers, windows) else {
         fail("this program is started with the command `linux`");
     };
-    let args: Vec<&[u8]> = words.map(str::as_bytes).collect();
+    let mut args: Vec<&[u8]> = words.map(str::as_bytes).collect();
     let Some(name) = args.first() else {
         fail("no program");
     };
@@ -186,6 +190,7 @@ extern "C" fn begin(startup: u64) -> ! {
         .collect();
     let mut files = open_folders(folders, folder_handles);
     let is_app = !files.has_one_place();
+    let is_wine = is_app && wine::is_wine(&name);
     let mut locale = None;
     if is_app {
         locale = app::locale(&mut files, language);
@@ -193,6 +198,10 @@ extern "C" fn begin(startup: u64) -> ! {
         let made = libtoren::random_fill(&mut machine).map_err(|_| HostError::Io);
         if let Err(e) = made.and_then(|_| app::prepare(&mut files, machine)) {
             fail(&format!("cannot prepare the app's folder ({e:?})"));
+        }
+        if is_wine {
+            prepare_wine(&mut files, colours, startup.capability("font-regular"));
+            args = wine::arguments(&args);
         }
     } else {
         // Programs count on it. Whether it can be made matters only to those that use it.
@@ -251,6 +260,9 @@ extern "C" fn begin(startup: u64) -> ! {
         true => {
             let mut env = Vec::from(app::ENVIRONMENT);
             env.push(locale.unwrap_or(app::NO_LANGUAGE));
+            if is_wine {
+                env.extend(wine::ENVIRONMENT);
+            }
             env
         }
         false => Vec::from([&b"PATH=/bin"[..], b"HOME=/", b"TERM=ansi"]),
@@ -291,6 +303,28 @@ extern "C" fn begin(startup: u64) -> ! {
         registers,
     );
     fail(&format!("this kernel cannot run Linux programs ({e:?})"))
+}
+
+/// Toren's look for Windows programs, if the desktop started them. Without it they look as Wine has them.
+fn prepare_wine(files: &mut Disk<FileService>, colours: &str, font: Option<Handle>) {
+    let (Some(palette), Some(font)) = (wine::colours(colours), font) else {
+        return;
+    };
+    let at = window(FONT);
+    // SAFETY: nothing else uses this part of the window.
+    let Ok(pages) = (unsafe { libtoren::mem_map_object(font, at, false) }) else {
+        return;
+    };
+    let len = pages * PAGE;
+    // It has zeros after its end, up to that of the page, which no reader of fonts minds.
+    // SAFETY: just mapped, and nobody writes to the system's font.
+    let bytes = unsafe { core::slice::from_raw_parts(at as *const u8, len as usize) };
+    let result = wine::prepare(files, &palette, bytes);
+    if let Err(e) = result {
+        let _ = debug_write(&format!("linux: no look for Windows programs ({e:?})\n"));
+    }
+    // SAFETY: `bytes` is not used any more.
+    let _ = unsafe { libtoren::mem_unmap(at, len) };
 }
 
 /// The folders that all programs of the command see as one, from the word that the shell wrote about them.
