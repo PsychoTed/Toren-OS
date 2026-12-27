@@ -30,7 +30,7 @@ test-latency = []
 
 [build-dependencies]
 toren-i18n = { path = "../../gui/i18n" }
-ttf-parser = { version = "=0.25.1", default-features = false, features = ["std"] }
+skrifa = { version = "=0.50.0", default-features = false, features = ["std"] }
 
 [dependencies]
 libtoren = { path = "../libtoren" }

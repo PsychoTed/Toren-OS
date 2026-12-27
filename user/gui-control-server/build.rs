@@ -128,8 +128,12 @@ mod bundle {
 /// parts of the window buttons become straight lines here, short enough that
 /// nobody sees them at 400 %.
 mod outlines {
+    use skrifa::{
+        FontRef, MetadataProvider,
+        instance::{LocationRef, Size},
+        outline::{DrawSettings, OutlinePen},
+    };
     use std::{env, f64::consts::PI, fmt::Write, fs, path::Path};
-    use ttf_parser::{Face, OutlineBuilder};
 
     const FONT: &str = "../../assets/fonts/NotoSans-Bold.ttf";
     /// Latin, Greek and Cyrillic letters, and the signs that titles have.
@@ -170,7 +174,7 @@ mod outlines {
         }
     }
 
-    impl OutlineBuilder for Lines {
+    impl OutlinePen for Lines {
         fn move_to(&mut self, x: f32, y: f32) {
             self.at = (x.into(), y.into());
             self.contours.push(vec![self.at]);
@@ -257,21 +261,26 @@ mod outlines {
     pub fn build() {
         println!("cargo:rerun-if-changed={FONT}");
         let font = fs::read(FONT).unwrap();
-        let face = Face::parse(&font, 0).unwrap();
-        assert_eq!(face.units_per_em(), 1000);
+        let font = FontRef::new(&font).unwrap();
+        let (size, place) = (Size::unscaled(), LocationRef::default());
+        assert_eq!(font.metrics(size, place).units_per_em, 1000);
+        let (letters, outlines) = (font.charmap(), font.outline_glyphs());
+        let widths = font.glyph_metrics(size, place);
         let mut out = String::from("static GLYPHS: &[Glyph] = &[\n");
         for ch in RANGES
             .into_iter()
             .flat_map(|(first, last)| first..=last)
             .filter_map(char::from_u32)
         {
-            let Some(id) = face.glyph_index(ch) else {
+            let Some(id) = letters.map(ch) else {
                 assert!(!ch.is_ascii(), "{FONT} has no {ch:?}");
                 continue;
             };
             let mut lines = Lines::default();
-            face.outline_glyph(id, &mut lines);
-            let advance = face.glyph_hor_advance(id).unwrap();
+            let settings = DrawSettings::unhinted(size, place);
+            let glyph = outlines.get(id).unwrap();
+            glyph.draw(settings, &mut lines).unwrap();
+            let advance = widths.advance_width(id).unwrap() as u16;
             let outline = list(&lines.contours);
             writeln!(
                 out,
