@@ -7,6 +7,7 @@ use super::{
     resize::{Geometry, Resize},
 };
 use libtoren::Error;
+use toren_gui_proto::installed::is_windows_program;
 use toren_gui_proto::{
     ClientMessage, CloseDecision, CompositorEvent, CompositorMessage, Damage, ObjectKind, Output,
     Page, PickEnd, PickKind, PickRequest, PointerEvent, Rejection, SizeSpec, Title, WindowAction,
@@ -467,9 +468,14 @@ pub struct Compositor<T> {
     program: Option<Program<T>>,
 }
 
-/// What came of a `StartFile`: the program's name, and the file if it is to
-/// start. The app that asked does not get to know.
-pub type Program<T> = (Name, Option<T>);
+/// What came of a `StartFile`. The app that asked does not get to know.
+pub struct Program<T> {
+    pub name: Name,
+    /// If it is to start.
+    pub file: Option<T>,
+    /// By its whole name, as the user was asked.
+    pub for_windows: bool,
+}
 
 impl<T> Compositor<T> {
     pub const fn new(damage: Damage) -> Self {
@@ -583,8 +589,11 @@ impl<T> Compositor<T> {
                 return Err(Failure::Malformed);
             }
             self.picker.set_can_start(false);
-            let name = Name::clean(name).unwrap_or(Name::EMPTY);
-            self.program = Some((name, Some(handle)));
+            self.program = Some(Program {
+                name: Name::clean(name).unwrap_or(Name::EMPTY),
+                file: Some(handle),
+                for_windows: is_windows_program(name),
+            });
             return Ok(());
         }
         let mut stored = [0; MAX_PICK_NAME_BYTES];
@@ -607,7 +616,11 @@ impl<T> Compositor<T> {
         let job = self.picker.end(serial).ok_or(Failure::Unknown)?;
         if job.request.kind == PickKind::StartFile {
             if matches!(reason, PickEnd::NotAllowed | PickEnd::Unavailable) {
-                self.program = Some((name.unwrap_or(Name::EMPTY), None));
+                self.program = Some(Program {
+                    name: name.unwrap_or(Name::EMPTY),
+                    file: None,
+                    for_windows: false,
+                });
             }
             return Ok(());
         }
@@ -2392,9 +2405,10 @@ mod tests {
             assert_eq!(host.compositor.pick_ended(serial, reason), Ok(()));
             let program = host.compositor.take_program();
             assert_eq!(program.is_some(), reason != PickEnd::Cancelled);
-            if let Some((name, file)) = program {
-                assert_eq!(name.as_str(), "tool");
-                assert_eq!(file.is_some(), reason == PickEnd::Done);
+            if let Some(program) = program {
+                assert_eq!(program.name.as_str(), "tool");
+                assert_eq!(program.file.is_some(), reason == PickEnd::Done);
+                assert!(!program.for_windows);
             }
             // The app hears nothing of it.
             assert!(!host.compositor.has_pick_result(3));

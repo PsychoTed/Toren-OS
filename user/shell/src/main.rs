@@ -55,6 +55,12 @@ mod text;
 #[path = "../../wifi-protocol.rs"]
 #[allow(dead_code)] // the service's side
 mod wifi_protocol;
+#[cfg(any(test, target_os = "none"))]
+#[cfg_attr(not(target_os = "none"), allow(dead_code))]
+mod windows_file;
+#[cfg(any(test, target_os = "none"))]
+#[cfg_attr(not(target_os = "none"), allow(dead_code))]
+mod windows_icon;
 
 #[cfg(target_os = "none")]
 mod target {
@@ -82,6 +88,7 @@ mod target {
     mod settings;
     mod udp;
     mod wifi;
+    mod wine;
 
     libtoren::entry!(run);
 

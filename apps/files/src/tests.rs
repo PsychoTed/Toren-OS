@@ -1429,6 +1429,26 @@ fn a_program_is_started_by_its_command_alone() {
     assert_eq!(window.items()[0], "(Start locked in…)");
 }
 
+/// The question that comes is the system's. Enter and a double click are the same here.
+#[test]
+fn a_windows_program_is_asked_about_when_it_is_opened() {
+    let mut window = open(&Disk::with(&["npp Setup.EXE", "a.txt"]));
+    for by_menu in [false, true] {
+        window.select("npp Setup.EXE");
+        match by_menu {
+            true => window.command("Start…"),
+            false => window.tap(ENTER),
+        }
+        let wanted = window.ui.take_pick().unwrap();
+        assert!(wanted.start && !wanted.in_app && !wanted.write);
+        assert_eq!(wanted.name, "npp Setup.EXE");
+        window.ui.set_opened_in_app(Ok(()));
+    }
+    window.select("a.txt");
+    window.click("Menu");
+    assert_eq!(window.items()[0], "Start locked in…");
+}
+
 #[test]
 fn the_other_places_have_their_own_menus() {
     let mut window = open(&everything());

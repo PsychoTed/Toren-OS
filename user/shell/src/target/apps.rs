@@ -149,15 +149,31 @@ fn program_file(tfs: Handle, app: &str, command: &str) -> Result<(OwnedHandle, u
     starter(tfs, file.as_str())
 }
 
-/// What the app `id` sees: its own folders, which are made if they are missing, the app and its runtime.
+/// An installed app to start.
+pub(super) struct App<'a> {
+    /// Where it is.
+    pub place: &'a str,
+    /// The folder for its data and its cache.
+    pub own: &'a str,
+    pub args: &'a str,
+    /// As [`Program::begin`].
+    pub begin: Option<&'a OwnedHandle>,
+}
+
+/// Where the app `id` has its own folder.
+pub(super) fn own_folder(id: &str) -> Result<Arguments, Failed> {
+    text(format_args!("{DATA}/{KIND}/{id}"))
+}
+
+/// What an app sees: its own folders, which are made if they are missing, the app and its runtime.
 #[inline(never)]
-fn folders(tfs: Handle, id: &str, app: &str, runtime: &str) -> Result<[Folder; 4], Failed> {
-    make_folders(tfs, format_args!("{DATA}/{KIND}/{id}"))?;
+fn folders(tfs: Handle, own: &str, app: &str, runtime: &str) -> Result<[Folder; 4], Failed> {
+    make_folders(tfs, format_args!("{own}"))?;
     let folder = |name, path: core::fmt::Arguments<'_>, to_read| folder(tfs, name, path, to_read);
     Ok([
         // What the app can make again, and what is made for it at every start.
-        folder("", format_args!("{DATA}/{KIND}/{id}/cache"), false)?,
-        folder(HOME, format_args!("{DATA}/{KIND}/{id}/data"), false)?,
+        folder("", format_args!("{own}/cache"), false)?,
+        folder(HOME, format_args!("{own}/data"), false)?,
         folder(APP, format_args!("{app}/files"), true)?,
         folder(RUNTIME, format_args!("{runtime}/files"), true)?,
     ])
@@ -165,7 +181,7 @@ fn folders(tfs: Handle, id: &str, app: &str, runtime: &str) -> Result<[Folder; 4
 
 /// Make the folder at `path`, below `/user`, and those above it.
 #[inline(never)]
-fn make_folders(tfs: Handle, path: core::fmt::Arguments<'_>) -> Result<(), Failed> {
+pub(super) fn make_folders(tfs: Handle, path: core::fmt::Arguments<'_>) -> Result<(), Failed> {
     let path = text(path)?;
     let path = path.as_str();
     for (end, _) in path.match_indices('/').skip(1) {
@@ -275,9 +291,16 @@ impl Shell {
             }
             Err(why) => return self.linux_failed(why),
         };
-        let started = Keyboard::new(self.memory_for_programs())
-            .map_err(Failed::Toren)
-            .and_then(|k| Ok((self.start_app((id, app.as_str()), args, &k, None)?, k)));
+        let started = own_folder(id).and_then(|own| {
+            let keyboard = Keyboard::new(self.memory_for_programs())?;
+            let app = App {
+                place: app.as_str(),
+                own: own.as_str(),
+                args,
+                begin: None,
+            };
+            Ok((self.start_app(app, &keyboard, None)?, keyboard))
+        });
         match started {
             Ok((programs, keyboard)) => self.wait_linux(programs, keyboard),
             Err(why) => self.linux_failed(why),
@@ -344,19 +367,23 @@ impl Shell {
             .unwrap_or(Name::EMPTY)
     }
 
-    /// `app`: its id and where it is.
     pub(super) fn start_app(
         &mut self,
-        (id, app): (&str, &str),
-        args: &str,
+        app: App<'_>,
         keyboard: &Keyboard,
         desktop: Option<Desktop<'_>>,
     ) -> Result<Programs, Failed> {
         let launcher = self.launcher.ok_or(Error::CapDenied)?;
         let tfs = self.tfs.ok_or(Error::CapDenied)?;
+        let App {
+            place: app,
+            own,
+            args,
+            begin,
+        } = app;
         let mut about = about(tfs, app)?;
         about.runtime = installed(tfs, about.runtime)?;
-        let folders = folders(tfs, id, app, about.runtime.as_str())?;
+        let folders = folders(tfs, own, app, about.runtime.as_str())?;
         let file = program_file(tfs, app, about.command.as_str())?;
         let name = text(format_args!("/app/bin/{}", about.command.as_str()))?;
         let program = Program {
@@ -365,6 +392,7 @@ impl Shell {
             file,
             folders: &folders,
             reach: about.wants_network.then_some(np::rights::CONNECT),
+            begin,
             desktop,
         };
         self.start_program(launcher, program, keyboard)
@@ -410,6 +438,7 @@ impl Shell {
             file,
             folders,
             reach: None,
+            begin: None,
             desktop: Some(desktop),
         };
         self.start_program(launcher, program, keyboard)

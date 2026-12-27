@@ -185,7 +185,7 @@ mod target {
         Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, ReplyToken,
         clock_get, debug_write, input_bind, input_read, rights, startup::Startup,
     };
-    use toren_gui_proto::installed::Outcome as InstalledOutcome;
+    use toren_gui_proto::installed::{self, Outcome as InstalledOutcome, WINE};
     use toren_gui_proto::{
         ClientEvent, ClientMessage, CompositorEvent, Damage, Output, PointerButton, Rejection,
         SizeSpec, Title, WindowAction, WindowState,
@@ -1549,16 +1549,25 @@ mod target {
                     }
                 }
                 // A program from a file: the user said yes, or it could not be asked.
-                if let Some((name, file)) = compositor.take_program() {
-                    if let Some(file) = file
+                if let Some(program) = compositor.take_program() {
+                    let (name, for_windows) = (program.name, program.for_windows);
+                    if let Some(file) = program.file
                         && let Some(installed) = installed.as_mut()
                         && let Some(managed) = pixels.managed.as_deref_mut()
                         && let Some(commands) = commands.as_ref()
                     {
-                        let loose = super::installed::Started::LOOSE;
-                        let (ticket, windows) = new_command(commands, managed, loose)?;
+                        // Wine's windows are those of an installed app, also with a stranger's program in them.
+                        let kind = match for_windows {
+                            true => 0,
+                            false => super::installed::Started::LOOSE,
+                        };
+                        let (ticket, windows) = new_command(commands, managed, kind)?;
                         managed.launch_focus.installed(ticket);
-                        installed.launch_file(file, name, linux_layout(layout), windows)?;
+                        if for_windows {
+                            managed.started.start(ticket, WINE);
+                        }
+                        let program = (file, name, for_windows);
+                        installed.launch_file(program, linux_layout(layout), windows)?;
                     } else {
                         pixels.notify("linux-app-failed", name.as_str(), !trusted.get())?;
                     }
@@ -1662,15 +1671,30 @@ mod target {
                         }
                         Some(InstalledDone::Start(outcome, name)) => {
                             compositor.picker().set_can_start(true);
+                            if let Some(managed) = pixels.managed.as_deref_mut() {
+                                managed.started.is_called(installed.called.as_str());
+                            }
+                            if outcome == InstalledOutcome::Passed
+                                && let Some(managed) = pixels.managed.as_deref_mut()
+                            {
+                                match managed.started.ran_before() {
+                                    Some(ticket) => managed.launch_focus.installed(ticket),
+                                    None => managed.launch_focus.cancel(),
+                                }
+                            }
                             let message = super::installed::message(outcome);
                             if let Some(message) = message
                                 && !(outcome == InstalledOutcome::Running
                                     && pixels.bring_forward()?)
                             {
-                                if let Some(managed) = pixels.managed.as_deref_mut() {
-                                    managed.launch_focus.cancel();
+                                // The windows of one that starts later are still what the user asked for.
+                                if outcome != InstalledOutcome::Preparing {
+                                    if let Some(managed) = pixels.managed.as_deref_mut() {
+                                        managed.launch_focus.cancel();
+                                    }
+                                    let _ =
+                                        debug_write("gui-apps: an installed app did not start\n");
                                 }
-                                let _ = debug_write("gui-apps: an installed app did not start\n");
                                 pixels.notify(message, name.as_str(), !trusted.get())?;
                             }
                         }
@@ -4789,9 +4813,13 @@ mod target {
             if let Some(managed) = self.managed.as_mut() {
                 let slot = client as usize;
                 let title = if managed.linux & (1 << slot) != 0 {
-                    let mark = match managed.started.is_loose(slot) {
-                        true => super::i18n::text("linux-file-title"),
-                        false => super::linux::MARK,
+                    let started = &managed.started;
+                    let mark = match started.app(slot) {
+                        _ if started.is_loose(slot) => super::i18n::text("linux-file-title"),
+                        Some(app) if app.starts_with(installed::WINDOWS) => {
+                            super::linux::WINDOWS_MARK
+                        }
+                        _ => super::linux::MARK,
                     };
                     super::linux::title(&title, mark)
                 } else {

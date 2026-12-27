@@ -14,6 +14,7 @@ use toren_gui::app::{
     Activity, App, Element, EntryKind, FileError, Home, HomeEntry, Key, KeyEvent, Modifiers, MsgId,
     Named, PickError, SystemLock, SystemSaved, Task, Text, Timer, WindowSpec, every,
 };
+use toren_gui_proto::installed::is_windows_program;
 
 /// What a place in the sidebar shows, and what the window shows now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -956,6 +957,12 @@ impl Files {
         self.ready() && !self.private() && entry.is_some_and(|entry| entry.kind == EntryKind::File)
     }
 
+    /// Its start is not locked in as that of others is, and a double click asks for it too.
+    pub fn may_start_in_wine(&self) -> bool {
+        let entry = self.selected.and_then(|index| self.entries.get(index));
+        self.may_start() && entry.is_some_and(starts_in_wine)
+    }
+
     fn open(&mut self, index: usize) -> Task {
         if self.shown == Shown::Trash {
             self.notice = Some((Text::id(ids::RESTORE_FIRST), false));
@@ -979,6 +986,8 @@ impl Files {
                 self.notice = Some((text.with("name", format::name(&entry.name)), false));
                 Task::None
             }
+            // The system asks first.
+            EntryKind::File if starts_in_wine(entry) => self.open_with(index, Task::StartFile),
             EntryKind::File => self.open_with(index, Task::OpenInApp),
             EntryKind::Link => {
                 self.notice = Some((Text::id(ids::LINK_CLOSED), false));
@@ -986,6 +995,10 @@ impl Files {
             }
         }
     }
+}
+
+fn starts_in_wine(entry: &HomeEntry) -> bool {
+    core::str::from_utf8(&entry.name).is_ok_and(is_windows_program)
 }
 
 impl App for Files {

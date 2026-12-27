@@ -9,6 +9,8 @@ use toren_gui_proto::{MAX_TITLE_BYTES, Title};
 const MOST: u32 = 4;
 /// Before every title of theirs, so that none of them can look like one of Toren's own.
 pub const MARK: &str = "Linux";
+/// The same for a Windows program, which Wine runs.
+pub const WINDOWS_MARK: &str = "Windows";
 const AFTER_MARK: &str = ": ";
 
 /// The slot for one more window, when the slots in `linux` (a bit each) have theirs. Never the terminal's.

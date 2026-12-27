@@ -7,37 +7,44 @@
 //!
 //! What an app writes goes to the system's log. Nobody types to it: its input is at its end.
 
-use super::apps::{FOLDER, KIND};
+use super::apps::{App as Installed, FOLDER, KIND, own_folder};
 use super::linux::{
-    Arguments, Desktop, Failed, Keyboard, MEMORY_TIME, Programs, ask, protocol, read_file,
-    tell_memory,
+    Arguments, Desktop, Failed, Keyboard, MEMORY_TIME, ProgramInput, Programs, ask, open_tree,
+    protocol, read_file,
 };
-use super::{CHILD, KEYS, Shell};
+use super::{CHILD, KEYS, Shell, wine};
 use libtoren::wire::MAX_MESSAGE;
 use libtoren::{
     Deadline, Endpoint, Error, ExitStatus, Handle, KILL_ON_CLOSE, Message, Notification,
-    OwnedHandle, SpawnGrant, clock_get, flags, launch, mem_create, mem_map, process_bind,
-    process_spawn, process_status, rights, startup::Startup, thread_create, window,
+    OwnedHandle, SpawnGrant, clock_get, debug_write, flags, launch, mem_create, mem_map,
+    process_bind, process_spawn, process_status, rights, startup::Startup, thread_create, window,
 };
 use toren_gui_proto::installed::{
-    App, Colours, ICON_BYTES, ID, MAX_ENCODED, Outcome, Request, encode_app, encode_icon,
-    encode_outcome,
+    App, Colours, ICON_BYTES, ID, LAYOUT, Language, MAX_ENCODED, Name, Outcome, Request, WINDOWS,
+    WINE, encode_app, encode_icon, encode_outcome,
 };
 
 /// The most apps that it runs at a time: as many as there can be windows of Linux programs.
 const MOST: usize = 4;
 const DECODER: &str = "image-decoder";
 /// The longest file for an icon. The largest that Flathub's apps have are about 20 KiB.
-const ICON_FILE: u64 = 256 * 1024;
+const ICON_FILE: u64 = 512 * 1024;
 /// The longest that the decoder may take for one.
 const ICON_TIME: u64 = 5_000_000_000;
 /// The bit for requests, which nothing else in this process uses: there are no keys.
 const REQUESTS: u64 = KEYS;
 
 /// An app's id.
+#[derive(Clone, Copy)]
 struct Id([u8; ID], usize);
 
 impl Id {
+    const EMPTY: Self = Self([0; ID], 0);
+
+    fn is_empty(&self) -> bool {
+        self.1 == 0
+    }
+
     fn new(text: &str) -> Option<Self> {
         let mut own = [0; ID];
         own.get_mut(..text.len())?.copy_from_slice(text.as_bytes());
@@ -53,21 +60,87 @@ impl Id {
 enum What<'a> {
     /// The app with this id.
     App(&'a str),
+    /// The Windows program in this file, with the file's name.
+    Open(OwnedHandle, Name),
     /// The program in this file.
     File(OwnedHandle),
+}
+
+/// How the desktop wants it to look and to speak.
+#[derive(Clone, Copy)]
+struct Words {
+    language: Language,
+    layout: [u8; LAYOUT],
+    layout_len: usize,
+    colours: Colours,
+}
+
+impl Words {
+    /// The name of the layout is no longer than that: the request was read.
+    fn new(language: Language, layout: &str, colours: Colours) -> Self {
+        let mut own = [0; LAYOUT];
+        let len = layout.len().min(LAYOUT);
+        own[..len].copy_from_slice(&layout.as_bytes()[..len]);
+        Self {
+            language,
+            layout: own,
+            layout_len: len,
+            colours,
+        }
+    }
+
+    fn desktop(&self, windows: Handle, font: Option<Handle>) -> Desktop<'_> {
+        Desktop {
+            windows,
+            layout: core::str::from_utf8(&self.layout[..self.layout_len]).unwrap_or_default(),
+            language: self.language.as_str(),
+            colours: self.colours,
+            font,
+        }
+    }
+}
+
+#[expect(
+    clippy::large_enum_variant,
+    reason = "there is no heap, and room for all four"
+)]
+enum State {
+    /// With where the programs read how much memory there is, and Wine which program to start next.
+    Runs(Programs, ProgramInput),
+    /// A Windows program, until there is a `C:` for new ones: the line that starts it.
+    Waits(Arguments, Words),
 }
 
 struct Running {
     /// Empty for a program that is not installed.
     id: Id,
-    programs: Programs,
-    /// Where they read how much memory there is.
-    page: OwnedHandle,
+    state: State,
     /// Its way to ask the desktop for windows.
     windows: OwnedHandle,
 }
 
-type Apps = [Option<Running>; MOST];
+#[derive(Default)]
+struct Apps {
+    places: [Option<Running>; MOST],
+    /// Wine, while it makes the `C:` for new programs.
+    making: Option<(Programs, ProgramInput)>,
+}
+
+impl Apps {
+    fn running(&self) -> impl Iterator<Item = (&Programs, &ProgramInput)> {
+        let own = self.places.iter().flatten().filter_map(|app| {
+            let State::Runs(programs, input) = &app.state else {
+                return None;
+            };
+            Some((programs, input))
+        });
+        own.chain(
+            self.making
+                .iter()
+                .map(|(programs, input)| (programs, input)),
+        )
+    }
+}
 
 /// Offset of the worker's stack in the mapping window.
 const STACK_AT: u64 = 0x16_0000_0000;
@@ -131,7 +204,7 @@ fn serve(startup: &Startup<'_>, requests: Handle) -> u32 {
     let mut bits = REQUESTS;
     loop {
         if bits & CHILD != 0 {
-            end(&mut apps);
+            shell.end(&mut apps);
         }
         if bits & REQUESTS != 0 {
             match shell.serve_desktop(requests, &mut apps) {
@@ -142,7 +215,7 @@ fn serve(startup: &Startup<'_>, requests: Handle) -> u32 {
             }
         }
         // With no app there is nothing to do until somebody asks.
-        let deadline = match apps.iter().flatten().next() {
+        let deadline = match apps.running().next() {
             Some(_) => clock_get().map_or(Deadline::Never, |now| {
                 Deadline::At(now.saturating_add(MEMORY_TIME))
             }),
@@ -152,8 +225,8 @@ fn serve(startup: &Startup<'_>, requests: Handle) -> u32 {
             Ok(bits) => bits,
             Err(Error::TimedOut) => {
                 let memory = shell.memory_for_programs();
-                for app in apps.iter().flatten() {
-                    let _ = tell_memory(&app.page, memory);
+                for (_, input) in apps.running() {
+                    let _ = input.tell_memory(memory);
                 }
                 0
             }
@@ -162,18 +235,8 @@ fn serve(startup: &Startup<'_>, requests: Handle) -> u32 {
     }
 }
 
-/// Let go of the apps whose first program has ended, and with it end what else they started.
-fn end(apps: &mut Apps) {
-    for app in apps {
-        let ended = |app: &Running| !matches!(process_status(app.programs.first()), Ok(None));
-        if app.as_ref().is_some_and(ended)
-            && let Some(app) = app.take()
-        {
-            drop(app.programs);
-            // Without a desktop nobody has to know.
-            let _ = say_ended(app.windows);
-        }
-    }
+fn has_ended(programs: &Programs) -> bool {
+    !matches!(process_status(programs.first()), Ok(None))
 }
 
 /// Tell the desktop, which takes back the files that the user picked for the app.
@@ -201,7 +264,46 @@ fn id_of(tfs: Handle, index: u32) -> Option<Id> {
     Id::new(id)
 }
 
+/// The version of the app at `place`: Wine's, for its `C:`.
+fn version(place: &str) -> &str {
+    place.rsplit('/').next().unwrap_or_default()
+}
+
 impl Shell {
+    /// Let go of the apps whose first program has ended, and with it end what else they started. Windows programs that waited for
+    /// a `C:` start when Wine has made it.
+    fn end(&mut self, apps: &mut Apps) {
+        for place in &mut apps.places {
+            let ended = |app: &Running| matches!(&app.state, State::Runs(p, _) if has_ended(p));
+            if place.as_ref().is_some_and(ended)
+                && let Some(app) = place.take()
+            {
+                drop(app.state);
+                // Without a desktop nobody has to know.
+                let _ = say_ended(app.windows);
+            }
+        }
+        if !apps.making.as_ref().is_some_and(|(p, _)| has_ended(p)) {
+            return;
+        }
+        apps.making = None;
+        for place in &mut apps.places {
+            let Some(app) = place else { continue };
+            let State::Waits(line, words) = &app.state else {
+                continue;
+            };
+            match self.start_windows(app.id.as_str(), line, words, app.windows.handle()) {
+                Ok((programs, input)) => app.state = State::Runs(programs, input),
+                Err(_) => {
+                    let _ = debug_write("apps: a Windows program got no C: and did not start\n");
+                    if let Some(app) = place.take() {
+                        let _ = say_ended(app.windows);
+                    }
+                }
+            }
+        }
+    }
+
     /// Answer the requests that wait, and return why there is no more.
     fn serve_desktop(&mut self, requests: Endpoint, apps: &mut Apps) -> Error {
         loop {
@@ -234,19 +336,30 @@ impl Shell {
                     layout,
                     id,
                 }) => {
-                    let words = (language.as_str(), layout, colours);
-                    let outcome = self.start_for_desktop(apps, What::App(id), words, windows);
-                    encode_outcome(outcome, &mut out)
+                    let words = Words::new(language, layout, colours);
+                    let (outcome, id) = self.start_for_desktop(apps, What::App(id), words, windows);
+                    encode_outcome(outcome, id.as_str(), &mut out)
+                }
+                Ok(Request::Open {
+                    colours,
+                    language,
+                    layout,
+                    name,
+                }) => {
+                    let words = Words::new(language, layout, colours);
+                    let what = file.map_or(What::App(""), |file| What::Open(file, name));
+                    let (outcome, id) = self.start_for_desktop(apps, what, words, windows);
+                    encode_outcome(outcome, id.as_str(), &mut out)
                 }
                 Ok(Request::StartFile {
                     colours,
                     language,
                     layout,
                 }) => {
-                    let words = (language.as_str(), layout, colours);
+                    let words = Words::new(language, layout, colours);
                     let what = file.map_or(What::App(""), What::File);
-                    let outcome = self.start_for_desktop(apps, what, words, windows);
-                    encode_outcome(outcome, &mut out)
+                    let (outcome, id) = self.start_for_desktop(apps, what, words, windows);
+                    encode_outcome(outcome, id.as_str(), &mut out)
                 }
                 Ok(Request::Icon { id }) => {
                     icon = self.icon(id).ok();
@@ -279,25 +392,43 @@ impl Shell {
         index: u32,
         out: &mut [u8],
     ) -> Result<usize, libtoren::wire::DecodeError> {
-        for index in index..u32::MAX {
+        /// Where the Windows programs begin.
+        const FIRST: u32 = 1 << 31;
+        for index in index..FIRST {
             let Some(id) = self.tfs.and_then(|tfs| id_of(tfs, index)) else {
                 break;
             };
             let id = id.as_str();
             // One that is being installed or removed is not there.
-            if let Ok(place) = self.find_app(id) {
+            if id != WINE
+                && let Ok(place) = self.find_app(id)
+            {
                 let name = self.name_of(id, place.as_str(), language);
                 let next = index + 1;
                 return encode_app(Some(App { next, id, name }), out);
             }
         }
-        encode_app(None, out)
+        // Without Wine they cannot start, and their files are still there.
+        let programs = self.tfs.filter(|_| self.find_app(WINE).is_ok());
+        let programs = programs.and_then(|tfs| wine::Programs::open(tfs).ok());
+        let found = programs.and_then(|own| own.next(index.saturating_sub(FIRST)).ok().flatten());
+        match found {
+            Some((next, id, name)) => {
+                let (next, id) = (FIRST + next, id.as_str());
+                encode_app(Some(App { next, id, name }), out)
+            }
+            None => encode_app(None, out),
+        }
     }
 
     /// The app's icon, for the desktop to read.
     #[inline(never)]
     fn icon(&self, id: &str) -> Result<OwnedHandle, Failed> {
         let tfs = self.tfs.ok_or(Error::CapDenied)?;
+        if id.starts_with(WINDOWS) {
+            let (file, len) = wine::Programs::open(tfs)?.icon(id, ICON_FILE)?;
+            return self.decode((file.handle(), len), "icon");
+        }
         let app = self.find_app(id)?;
         let app = app.as_str();
         // Flathub's own copy for software centres comes first: it always has this size.
@@ -309,7 +440,7 @@ impl Shell {
         ] {
             let path = super::apps::text(format_args!("{app}/{folder}/{id}{end}"))?;
             if let Ok(file) = read_file(tfs, path.as_str(), ICON_FILE)
-                && let Ok(pixels) = self.decode((file.0.handle(), file.1))
+                && let Ok(pixels) = self.decode((file.0.handle(), file.1), "0")
             {
                 return Ok(pixels);
             }
@@ -317,8 +448,9 @@ impl Shell {
         Err(Failed::File(protocol::ERR_NOT_FOUND))
     }
 
-    /// The pixels of a PNG file. The decoder gets the file and the place for them, and nothing else.
-    fn decode(&self, (file, len): (Handle, u64)) -> Result<OwnedHandle, Failed> {
+    /// The pixels of a PNG file, or of a Windows icon. The decoder gets the file and the place for them, and nothing else.
+    /// `what`: its second argument, "0" for no picture above it or "icon".
+    fn decode(&self, (file, len): (Handle, u64), what: &str) -> Result<OwnedHandle, Failed> {
         let launcher = self.launcher.ok_or(Error::CapDenied)?;
         let spawner = self.spawner.ok_or(Error::CapDenied)?;
         let (image, image_len) = launch::image(launcher, DECODER)?;
@@ -330,7 +462,7 @@ impl Shell {
             rights,
             flags: 0,
         };
-        let sizes = super::apps::text(format_args!("{len} 0"))?;
+        let sizes = super::apps::text(format_args!("{len} {what}"))?;
         let ended = Notification::create()?;
         let decoder = process_spawn(
             spawner,
@@ -359,74 +491,224 @@ impl Shell {
         }
     }
 
+    /// What came of it, and for a file that is a Windows program its id.
     fn start_for_desktop(
         &mut self,
         apps: &mut Apps,
         what: What<'_>,
-        (language, layout, colours): (&str, &str, Colours),
+        words: Words,
         windows: Option<OwnedHandle>,
-    ) -> Outcome {
+    ) -> (Outcome, Id) {
         // One may have ended since.
-        end(apps);
+        self.end(apps);
+        let is_file = matches!(what, What::Open(..));
+        let failed = |why, what: &What<'_>| (outcome(why, what), Id::EMPTY);
+        let (id, line) = match self.windows_program(&what) {
+            Ok(Some((id, line))) => (id, Some(line)),
+            Ok(None) => (Id::EMPTY, None),
+            Err(why) => return failed(why, &what),
+        };
         let id = match what {
-            What::App(id) => id,
-            What::File(_) => "",
+            What::App(own) if line.is_none() => Id::new(own),
+            _ => Some(id),
         };
-        let is_running = |app: &Running| !id.is_empty() && app.id.as_str() == id;
-        if apps.iter().flatten().any(is_running) {
-            return Outcome::Running;
+        let Some(id) = id else {
+            return (Outcome::Failed, Id::EMPTY);
+        };
+        let said = if is_file { id } else { Id::EMPTY };
+        let mut running = apps.places.iter_mut().flatten();
+        let is_same = |app: &&mut Running| !id.is_empty() && app.id.as_str() == id.as_str();
+        if let Some(app) = running.find(is_same) {
+            let outcome = match (&mut app.state, line) {
+                (State::Runs(_, input), Some(line)) => match input.say(line.as_str()) {
+                    Ok(true) => Outcome::Passed,
+                    _ => Outcome::Failed,
+                },
+                _ => Outcome::Running,
+            };
+            return (outcome, said);
         }
-        let Some((number, place)) = apps.iter_mut().enumerate().find(|(_, app)| app.is_none())
-        else {
-            return Outcome::Full;
+        let mut places = apps.places.iter_mut().enumerate();
+        let Some((number, place)) = places.find(|(_, app)| app.is_none()) else {
+            return (Outcome::Full, Id::EMPTY);
         };
-        let (Some(windows), Some(own_id)) = (windows, Id::new(id)) else {
-            return Outcome::Failed;
+        let Some(windows) = windows else {
+            return (Outcome::Failed, Id::EMPTY);
         };
-        let desktop = Desktop {
-            windows: windows.handle(),
-            layout,
-            language,
-            colours,
-            font: self.font,
+        let own = windows.handle();
+        let state = match (&what, line) {
+            (_, Some(line)) => self.windows_state(&mut apps.making, id, line, words, own),
+            (What::File(file), None) => {
+                self.start_file(file.handle(), number, words.desktop(own, self.font))
+            }
+            _ => self.start_installed(id.as_str(), words.desktop(own, self.font)),
         };
-        let is_file = matches!(what, What::File(_));
-        let (programs, page) = match self.start_without_console(what, number, desktop) {
-            Ok(started) => started,
-            Err(Failed::Libraries) => return Outcome::NoLibraries,
-            Err(Failed::Program(_)) => return Outcome::NoProgram,
-            Err(Failed::File(protocol::ERR_NOT_FOUND)) if !is_file => return Outcome::NotInstalled,
-            Err(Failed::File(_)) => return Outcome::Files,
-            Err(_) => return Outcome::Failed,
-        };
-        // Without this it would never be let go of.
-        if process_bind(programs.first(), Some((self.wake, CHILD))).is_err() {
-            return Outcome::Failed;
+        match state {
+            Ok(state) => {
+                let outcome = match &state {
+                    State::Runs(..) => Outcome::Started,
+                    State::Waits(..) => Outcome::Preparing,
+                };
+                *place = Some(Running { id, state, windows });
+                (outcome, said)
+            }
+            Err(why) => failed(why, &what),
         }
-        *place = Some(Running {
-            id: own_id,
-            programs,
-            page,
-            windows,
-        });
-        Outcome::Started
     }
 
-    fn start_without_console(
+    /// The id and the line for Wine, if it is a Windows program.
+    #[inline(never)]
+    fn windows_program(&self, what: &What<'_>) -> Result<Option<(Id, Arguments)>, Failed> {
+        let (file, id) = match what {
+            What::Open(file, name) => (Some((file, name)), ""),
+            What::App(id) if id.starts_with(WINDOWS) => (None, *id),
+            _ => return Ok(None),
+        };
+        // Before the user waits for a copy that nobody can open.
+        self.find_app(WINE)?;
+        let programs = wine::Programs::open(self.tfs.ok_or(Error::CapDenied)?)?;
+        let (program, line) = match file {
+            Some((file, name)) => programs.bring(file.handle(), *name)?,
+            None => programs.installed(id)?,
+        };
+        let id = super::apps::text(format_args!("{WINDOWS}{}", program.as_str()))?;
+        Ok(Some((
+            Id::new(id.as_str()).ok_or(Error::InvalidArgument)?,
+            line,
+        )))
+    }
+
+    /// Start a Windows program, or have Wine make the `C:` that a new one begins as first. That takes a minute or so, once.
+    fn windows_state(
         &mut self,
-        what: What<'_>,
+        making: &mut Option<(Programs, ProgramInput)>,
+        id: Id,
+        line: Arguments,
+        words: Words,
+        windows: Handle,
+    ) -> Result<State, Failed> {
+        let place = self.find_app(WINE)?;
+        let version = version(place.as_str());
+        let tfs = self.tfs.ok_or(Error::CapDenied)?;
+        let programs = wine::Programs::open(tfs)?;
+        let own = id.as_str().strip_prefix(WINDOWS).unwrap_or_default();
+        if programs.is_ready(own)? || programs.has_new(version)? {
+            let (programs, input) = self.start_windows(id.as_str(), &line, &words, windows)?;
+            return Ok(State::Runs(programs, input));
+        }
+        drop(programs);
+        if making.is_none() {
+            let args = super::apps::text(format_args!("new {version}"))?;
+            let folder = super::apps::text(format_args!("{}/{}", wine::FOLDER, wine::NEW))?;
+            let app = Installed {
+                place: place.as_str(),
+                own: folder.as_str(),
+                args: args.as_str(),
+                begin: None,
+            };
+            *making = Some(self.start_with(app, None, words.desktop(windows, self.font))?);
+        }
+        Ok(State::Waits(line, words))
+    }
+
+    /// Start a Windows program, for which there is a `C:`.
+    #[inline(never)]
+    fn start_windows(
+        &mut self,
+        id: &str,
+        line: &Arguments,
+        words: &Words,
+        windows: Handle,
+    ) -> Result<(Programs, ProgramInput), Failed> {
+        let tfs = self.tfs.ok_or(Error::CapDenied)?;
+        let place = self.find_app(WINE)?;
+        let version = version(place.as_str());
+        let programs = wine::Programs::open(tfs)?;
+        let program = id.strip_prefix(WINDOWS).unwrap_or_default();
+        let begin = match programs.is_ready(program)? {
+            true => None,
+            // Only what Wine has made for this version is whole.
+            false if programs.has_new(version)? => {
+                let from =
+                    super::apps::text(format_args!("{}/{}/data/.wine", wine::FOLDER, wine::NEW))?;
+                Some(open_tree(tfs, from.as_str(), true)?)
+            }
+            false => return Err(Failed::File(protocol::ERR_NOT_FOUND)),
+        };
+        drop(programs);
+        let root = begin.as_ref().map_or(0, |(_, root)| *root);
+        let args = super::apps::text(format_args!("own {version} {root:x}"))?;
+        let folder = super::apps::text(format_args!("{}/{program}", wine::FOLDER))?;
+        let app = Installed {
+            place: place.as_str(),
+            own: folder.as_str(),
+            args: args.as_str(),
+            begin: begin.as_ref().map(|(folder, _)| folder),
+        };
+        self.start_with(app, Some(line), words.desktop(windows, self.font))
+    }
+
+    /// `line`: what it reads first. More can come.
+    fn start_with(
+        &mut self,
+        app: Installed<'_>,
+        line: Option<&Arguments>,
+        desktop: Desktop<'_>,
+    ) -> Result<(Programs, ProgramInput), Failed> {
+        let mut keyboard = Keyboard::new(self.memory_for_programs())?;
+        match line {
+            Some(line) => keyboard.say(line.as_str()),
+            None => keyboard.end(),
+        }
+        let programs = self.start_app(app, &keyboard, Some(desktop))?;
+        self.hear_end(programs, keyboard)
+    }
+
+    fn start_installed(&mut self, id: &str, desktop: Desktop<'_>) -> Result<State, Failed> {
+        let place = self.find_app(id)?;
+        let own = own_folder(id)?;
+        let app = Installed {
+            place: place.as_str(),
+            own: own.as_str(),
+            args: "",
+            begin: None,
+        };
+        let (programs, input) = self.start_with(app, None, desktop)?;
+        Ok(State::Runs(programs, input))
+    }
+
+    fn start_file(
+        &mut self,
+        file: Handle,
         number: usize,
         desktop: Desktop<'_>,
-    ) -> Result<(Programs, OwnedHandle), Failed> {
+    ) -> Result<State, Failed> {
         let mut keyboard = Keyboard::new(self.memory_for_programs())?;
         keyboard.end();
-        let programs = match what {
-            What::App(id) => {
-                let app: Arguments = self.find_app(id)?;
-                self.start_app((id, app.as_str()), "", &keyboard, Some(desktop))?
-            }
-            What::File(file) => self.start_loose(file.handle(), number, &keyboard, desktop)?,
-        };
-        Ok((programs, keyboard.into_page()))
+        let programs = self.start_loose(file, number, &keyboard, desktop)?;
+        let (programs, input) = self.hear_end(programs, keyboard)?;
+        Ok(State::Runs(programs, input))
+    }
+
+    /// Hear when the programs have ended: without that they would never be let go of.
+    fn hear_end(
+        &self,
+        programs: Programs,
+        keyboard: Keyboard,
+    ) -> Result<(Programs, ProgramInput), Failed> {
+        process_bind(programs.first(), Some((self.wake, CHILD)))?;
+        Ok((programs, keyboard.into_input()))
+    }
+}
+
+/// Why it did not start, for the user.
+fn outcome(why: Failed, what: &What<'_>) -> Outcome {
+    match (why, what) {
+        (Failed::Libraries, _) => Outcome::NoLibraries,
+        (Failed::Program(_), _) => Outcome::NoProgram,
+        (Failed::File(protocol::ERR_NOT_FOUND), What::App(_)) => Outcome::NotInstalled,
+        (Failed::File(protocol::ERR_NOT_FOUND), What::Open(..)) => Outcome::NoOpener,
+        (Failed::File(_), _) => Outcome::Files,
+        (Failed::Toren(_), _) => Outcome::Failed,
     }
 }

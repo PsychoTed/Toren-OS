@@ -7,6 +7,7 @@
 //! | 1 `APP` | the user's language in two letters (`sv`) and `u32` where to look: 0 for the first app | `u32` where to look for the next one, `u8` the id's length, the id and the name, in that language if the app has one; empty if there are no more |
 //! | 2 `START` | the user's language in two letters (`sv`), `u8` the length of the keyboard layout's name, the name (`se`), the app's id, and before the language the theme's colours, with an endpoint for its windows ([`crate::windows`], send) | `u8` an [`Outcome`] |
 //! | 4 `START_FILE` | the theme's colours, the user's language in two letters and the name of the keyboard layout, with the endpoint for its windows and then the file that the user chose, to read (`READ_AT` of the file service) | as `START` |
+//! | 5 `OPEN` | as `START_FILE`, for a Windows program, and after the layout, with its length before it, the name of the file | as `START`, and then the id of the Windows program ([`own_id`]) |
 //! | 3 `ICON` | the app's id | nothing, with a memory object to read if it has an icon that can be shown: `u32` width, `u32` height, eight bytes of nothing, and four bytes (red, green, blue, opacity) for each pixel |
 //!
 //! The icon has [`EDGE`] pixels on each side. It is a stranger's picture, decoded by a process that gets nothing but the file.
@@ -16,7 +17,7 @@
 use libtoren::wire::{DecodeError, HEADER_SIZE, Packet, header};
 
 pub const PROTOCOL: u16 = 14;
-pub const VERSION: u16 = 2;
+pub const VERSION: u16 = 3;
 /// As long as a file's name can be.
 pub const ID: usize = 255;
 /// More than fits in a row of the menu.
@@ -29,15 +30,39 @@ pub const EDGE: usize = 64;
 pub const ICON_HEAD: usize = 16;
 /// An icon with that.
 pub const ICON_BYTES: usize = ICON_HEAD + EDGE * EDGE * 4;
-/// The longest message in either direction.
-pub const MAX_ENCODED: usize = HEADER_SIZE + NEXT + 1 + ID + NAME;
-/// The length of the number before an app.
-const NEXT: usize = 4;
+/// The longest message in either direction: `START`, or the answer to `APP`.
+pub const MAX_ENCODED: usize = HEADER_SIZE + BEFORE + 1 + ID + NAME;
+/// The colours and the language.
+const BEFORE: usize = 32;
+/// The app that runs Windows programs, if it is installed. It is not in the list: they are.
+pub const WINE: &str = "org.winehq.Wine";
+/// How the id of a Windows program begins, which no app from Flathub has: those have at least two points. Then comes the
+/// name of its folder, and in the list also `/` and one of its shortcuts in the Start menu, of which it can have several.
+pub const WINDOWS: &str = "windows.";
 
 const APP: u32 = 1;
 const START: u32 = 2;
 const ICON: u32 = 3;
 const START_FILE: u32 = 4;
+const OPEN: u32 = 5;
+
+/// The id of the app itself, without which of its programs it is.
+pub fn own_id(id: &str) -> &str {
+    let end = id
+        .strip_prefix(WINDOWS)
+        .and_then(|rest| rest.find('/'))
+        .map_or(id.len(), |at| WINDOWS.len() + at);
+    &id[..end]
+}
+
+/// Whether the file is for [`WINE`] to start, by the end of its name, which is what its icon and the question about it go by
+/// too. The worker looks into the file.
+pub fn is_windows_program(name: &str) -> bool {
+    let kind = name.rsplit_once('.').map_or("", |(_, kind)| kind);
+    ["exe", "msi"]
+        .iter()
+        .any(|own| kind.eq_ignore_ascii_case(own))
+}
 
 /// The colours of the desktop's theme, as `toren_settings::Palette::to_bytes` has them. Neither the desktop nor the worker
 /// looks at them here.
@@ -72,6 +97,13 @@ pub enum Request<'a> {
         language: Language,
         layout: &'a str,
         id: &'a str,
+    },
+    /// Start a Windows program from a file, in the `C:` that it has or gets.
+    Open {
+        colours: Colours,
+        language: Language,
+        layout: &'a str,
+        name: Name,
     },
     Icon {
         id: &'a str,
@@ -141,7 +173,7 @@ impl Name {
     }
 }
 
-/// What came of `START` and `START_FILE`.
+/// What came of `START`, `START_FILE` and `OPEN`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum Outcome {
@@ -160,10 +192,16 @@ pub enum Outcome {
     NoProgram = 6,
     /// It needs libraries, which come with an app's runtime, and there is none.
     NoLibraries = 7,
+    /// The app that opens the file is not installed.
+    NoOpener = 8,
+    /// The app runs since before, and opens it.
+    Passed = 9,
+    /// It starts when there is a `C:` for the first Windows program, which takes a minute or so.
+    Preparing = 10,
 }
 
 impl Outcome {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 11] = [
         Self::Started,
         Self::Running,
         Self::Full,
@@ -172,6 +210,9 @@ impl Outcome {
         Self::Failed,
         Self::NoProgram,
         Self::NoLibraries,
+        Self::NoOpener,
+        Self::Passed,
+        Self::Preparing,
     ];
 }
 
@@ -196,6 +237,7 @@ fn encode_two(
     (first, second): (&str, &str),
     out: &mut [u8],
 ) -> Result<usize, DecodeError> {
+    let (first, second) = (first.as_bytes(), second.as_bytes());
     let long = u8::try_from(first.len()).map_err(|_| DecodeError::Length)?;
     let len = header(
         out,
@@ -210,15 +252,16 @@ fn encode_two(
     let (one, rest) = rest.split_at_mut(1);
     one[0] = long;
     let (one, two) = rest.split_at_mut(first.len());
-    one.copy_from_slice(first.as_bytes());
-    two.copy_from_slice(second.as_bytes());
+    one.copy_from_slice(first);
+    two.copy_from_slice(second);
     Ok(len)
 }
 
 fn decode_two(payload: &[u8]) -> Result<(&str, &str), DecodeError> {
     let (&long, rest) = payload.split_first().ok_or(DecodeError::Length)?;
-    let two = rest.split_at_checked(long.into());
-    let (first, second) = two.ok_or(DecodeError::Length)?;
+    let (first, second) = rest
+        .split_at_checked(long.into())
+        .ok_or(DecodeError::Length)?;
     let text = |bytes| core::str::from_utf8(bytes).map_err(|_| DecodeError::Value);
     Ok((text(first)?, text(second)?))
 }
@@ -236,8 +279,8 @@ fn decode_colours(payload: &[u8]) -> Result<(Colours, &[u8]), DecodeError> {
 }
 
 /// What a start has before its texts.
-fn before(colours: Colours, language: Language) -> [u8; 32] {
-    let mut before = [0; 32];
+fn before(colours: Colours, language: Language) -> [u8; BEFORE] {
+    let mut before = [0; BEFORE];
     let (first, last) = before.split_at_mut(colours.len());
     first.copy_from_slice(&colours);
     last.copy_from_slice(&language.0);
@@ -266,7 +309,7 @@ impl<'a> Request<'a> {
         match self {
             Request::App { .. } | Request::Icon { .. } => 0,
             Request::Start { .. } => 1,
-            Request::StartFile { .. } => 2,
+            Request::StartFile { .. } | Request::Open { .. } => 2,
         }
     }
 
@@ -285,6 +328,15 @@ impl<'a> Request<'a> {
                 layout,
                 id,
             } => encode_two(START, &before(colours, language), (layout, id), out),
+            Request::Open {
+                colours,
+                language,
+                layout,
+                name,
+            } => {
+                let texts = (layout, name.as_str());
+                encode_two(OPEN, &before(colours, language), texts, out)
+            }
             Request::Icon { id } => {
                 let len = header(out, PROTOCOL, VERSION, ICON, 0, id.len())?;
                 out[HEADER_SIZE..len].copy_from_slice(id.as_bytes());
@@ -331,6 +383,18 @@ impl<'a> Request<'a> {
                 let id = core::str::from_utf8(id).map_err(|_| DecodeError::Value)?;
                 check_id(id)?;
                 Ok(Request::Icon { id })
+            }
+            (OPEN, rest) => {
+                let (colours, rest) = decode_colours(rest)?;
+                let (language, rest) = decode_language(rest)?;
+                let (layout, name) = decode_two(rest)?;
+                check_layout(layout)?;
+                Ok(Request::Open {
+                    colours,
+                    language,
+                    layout,
+                    name: Name::clean(name).ok_or(DecodeError::Value)?,
+                })
             }
             (START_FILE, rest) => {
                 let (colours, rest) = decode_colours(rest)?;
@@ -381,18 +445,22 @@ pub fn decode_app(bytes: &[u8]) -> Result<Option<App<'_>>, DecodeError> {
     }
 }
 
-pub fn encode_outcome(outcome: Outcome, out: &mut [u8]) -> Result<usize, DecodeError> {
-    let len = header(out, PROTOCOL, VERSION, START, 0, 1)?;
-    out[HEADER_SIZE] = outcome as u8;
+/// `id`: of the Windows program that a file became, or empty.
+pub fn encode_outcome(outcome: Outcome, id: &str, out: &mut [u8]) -> Result<usize, DecodeError> {
+    let len = header(out, PROTOCOL, VERSION, START, 0, 1 + id.len())?;
+    let (number, rest) = out[HEADER_SIZE..len].split_at_mut(1);
+    number[0] = outcome as u8;
+    rest.copy_from_slice(id.as_bytes());
     Ok(len)
 }
 
-pub fn decode_outcome(bytes: &[u8]) -> Result<Outcome, DecodeError> {
+pub fn decode_outcome(bytes: &[u8]) -> Result<(Outcome, &str), DecodeError> {
     match payload(bytes)? {
-        (START, [number]) => {
+        (START, [number, id @ ..]) if id.len() <= ID => {
             let mut all = Outcome::ALL.into_iter();
             let outcome = all.find(|outcome| *outcome as u8 == *number);
-            outcome.ok_or(DecodeError::Value)
+            let id = core::str::from_utf8(id).map_err(|_| DecodeError::Value)?;
+            Ok((outcome.ok_or(DecodeError::Value)?, id))
         }
         (START, _) => Err(DecodeError::Length),
         _ => Err(DecodeError::Operation),
@@ -423,6 +491,29 @@ mod tests {
     const KMINES: &str = "org.kde.kmines";
 
     #[test]
+    fn windows_programs_by_name() {
+        for name in ["a.exe", "A b.Setup.EXE", "å.msi", ".exe"] {
+            assert!(is_windows_program(name), "{name}");
+        }
+        for name in ["exe", "a.exe.txt", "a.ex", "a.exe ", "", "msi"] {
+            assert!(!is_windows_program(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn ids_of_windows_programs() {
+        for (id, own) in [
+            ("windows.npp/a/b.lnk", "windows.npp"),
+            ("windows.npp", "windows.npp"),
+            (KMINES, KMINES),
+            ("windows.", "windows."),
+            ("", ""),
+        ] {
+            assert_eq!(own_id(id), own);
+        }
+    }
+
+    #[test]
     fn requests_there_and_back() {
         let mut bytes = [0; MAX_ENCODED];
         let long = "a".repeat(ID);
@@ -434,6 +525,12 @@ mod tests {
             layout,
             id,
         };
+        let open = |name| Request::Open {
+            colours,
+            language,
+            layout: "se",
+            name: Name::clean(name).unwrap(),
+        };
         let icon = Request::Icon { id: KMINES };
         let app = Request::App { language, index: 7 };
         for request in [app, start("se", KMINES), start("", &long), icon] {
@@ -441,6 +538,14 @@ mod tests {
             assert_eq!(Request::decode(&bytes[..len]), Ok(request));
             assert!(Request::decode(&bytes[..len - 1]).is_err());
         }
+        for request in [open("Räkna ut.exe"), open(&long[..NAME])] {
+            let len = request.encode(&mut bytes).unwrap();
+            assert_eq!(Request::decode(&bytes[..len]), Ok(request));
+        }
+        // A file without a name.
+        let len = open("a").encode(&mut bytes).unwrap();
+        bytes[len - 1] = b' ';
+        assert_eq!(Request::decode(&bytes[..len]), Err(DecodeError::Value));
         for layout in ["se", ""] {
             let request = Request::StartFile {
                 colours,
@@ -496,11 +601,13 @@ mod tests {
         let len = encode_app(None, &mut bytes).unwrap();
         assert_eq!(decode_app(&bytes[..len]), Ok(None));
         for outcome in Outcome::ALL {
-            let len = encode_outcome(outcome, &mut bytes).unwrap();
-            assert_eq!(decode_outcome(&bytes[..len]), Ok(outcome));
+            for id in ["", "windows.npp", &"a".repeat(ID)] {
+                let len = encode_outcome(outcome, id, &mut bytes).unwrap();
+                assert_eq!(decode_outcome(&bytes[..len]), Ok((outcome, id)));
+            }
         }
-        let len = encode_outcome(Outcome::Started, &mut bytes).unwrap();
-        bytes[HEADER_SIZE] = 8;
+        let len = encode_outcome(Outcome::Started, "", &mut bytes).unwrap();
+        bytes[HEADER_SIZE] = Outcome::ALL.len() as u8;
         assert_eq!(decode_outcome(&bytes[..len]), Err(DecodeError::Value));
     }
 

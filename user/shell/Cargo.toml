@@ -8,6 +8,7 @@ publish = false
 [target.'cfg(target_os = "none")'.dependencies]
 libtoren = { path = "../libtoren" }
 linux-image = { path = "../linux-image" }
+sha2 = { version = "0.11", default-features = false }
 toren-gui-proto = { path = "../../gui/proto" }
 toren-net = { path = "../toren-net" }
 toren-settings = { path = "../toren-settings" }

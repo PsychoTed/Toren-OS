@@ -2263,6 +2263,7 @@ dependencies = [
  "libtoren",
  "linux-image",
  "proptest",
+ "sha2 0.11.3",
  "theme-importer",
  "theme-reader",
  "toren-fs",

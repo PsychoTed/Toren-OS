@@ -11,6 +11,7 @@ menu = Menü
 
 new-folder = Neuer Ordner
 start-file = Eingesperrt starten…
+start-windows = Starten…
 rename = Umbenennen
 cut = Ausschneiden
 copy = Kopieren
