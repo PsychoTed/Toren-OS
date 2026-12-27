@@ -6,10 +6,12 @@ mod moves;
 mod parts;
 mod popups;
 mod seat;
+mod viewports;
 
 use crate::positioner::Positioner;
 use crate::surface::{
-    Area, Buffer, Limits, MAX_SIDE, Next, Numbered, Pool, Region, Shell, State, Surface, add, clip,
+    Area, Buffer, Fit, Limits, MAX_SIDE, Next, Numbered, Pool, Region, Shell, State, Surface, add,
+    clip,
 };
 use crate::wire::{Arguments, Malformed, event, request};
 use crate::{Host, Layout, Rect, Screen, States, Window, Wish};
@@ -40,7 +42,7 @@ const DISPLAY: u32 = 1;
 
 /// What the program can bind: the interface, and the newest version of it that is known here. The names of the
 /// globals are the places in this table, from 1.
-const GLOBALS: [(&str, u32, Kind); 11] = [
+const GLOBALS: [(&str, u32, Kind); 12] = [
     ("wl_compositor", 4, Kind::Compositor),
     ("wl_shm", 1, Kind::Shm),
     ("wl_output", 3, Kind::Output(0)),
@@ -56,6 +58,7 @@ const GLOBALS: [(&str, u32, Kind); 11] = [
     ),
     ("zwp_relative_pointer_manager_v1", 1, Kind::MovesManager),
     ("zwp_pointer_constraints_v1", 1, Kind::Holds),
+    ("wp_viewporter", 1, Kind::Viewporter),
 ];
 
 /// `wl_shm.format`: blue in the lowest byte.
@@ -85,6 +88,9 @@ enum Kind {
     Subcompositor,
     /// With the number of its surface.
     Subsurface(u32),
+    Viewporter,
+    /// With the number of its surface.
+    Viewport(u32),
     Decorations,
     Decoration(u32),
     /// The same in the protocol from before that one, which GTK still asks with.
@@ -463,6 +469,10 @@ impl<H: Host> Client<H> {
             (Kind::Pointer(_), _) => self.answer_pointer(object, opcode, args)?,
             (Kind::MovesManager, _) => self.answer_moves(object, opcode, args)?,
             (Kind::Holds, _) => self.answer_holds(object, opcode, args)?,
+            (Kind::Viewporter, _) => self.answer_viewports(object, opcode, args)?,
+            (Kind::Viewport(surface), _) => {
+                self.answer_viewport(object, surface, opcode, args)?;
+            }
             (Kind::Hold { in_place }, _) => self.answer_hold(object, in_place, opcode, args)?,
             // The only request that there is.
             (Kind::Keyboard | Kind::Moves(_), 0) => self.remove(object),
@@ -778,6 +788,8 @@ impl<H: Host> Client<H> {
         let Next {
             attached,
             scale,
+            crop,
+            size,
             geometry,
             input,
             damage,
@@ -785,7 +797,10 @@ impl<H: Host> Client<H> {
             mut frames,
         } = next;
         surface.frames.append(&mut frames);
-        surface.scale = scale.unwrap_or(surface.scale);
+        let refit = scale.is_some() || crop.is_some() || size.is_some();
+        surface.buffer_scale = scale.unwrap_or(surface.buffer_scale);
+        surface.crop = crop.unwrap_or(surface.crop);
+        surface.size = size.unwrap_or(surface.size);
         surface.geometry = geometry.or(surface.geometry);
         surface.input = input.unwrap_or(surface.input.take());
         let mut is_shown = surface.shell.is_some() || surface.sub.is_some();
@@ -838,36 +853,47 @@ impl<H: Host> Client<H> {
                 _ => {}
             }
         }
-        self.attach(object, attached, damage, pixel_damage);
+        self.attach(object, attached, refit, damage, pixel_damage)?;
         self.apply_parts(host, object)
     }
 
-    /// The surface has a new picture, or none, or parts of the one that it has are new.
+    /// The surface has a new picture, or none, or parts of the one that it has are new. With `refit` it can be shown
+    /// in another way than before.
     fn attach(
         &mut self,
         object: u32,
         attached: Option<Option<Numbered<H::Memory>>>,
+        refit: bool,
         damage: Vec<Area>,
         pixel_damage: Vec<Area>,
-    ) {
+    ) -> Done {
         let Some(surface) = self.surfaces.get_mut(&object) else {
-            return;
+            return Ok(());
         };
-        let Some(attached) = attached else {
-            return;
+        let before = match attached {
+            Some(attached) => core::mem::replace(&mut surface.held, attached),
+            None if refit => None,
+            None => return Ok(()),
         };
-        let before = core::mem::replace(&mut surface.held, attached);
         if let Some((_, buffer)) = &surface.held {
-            let scale = surface.scale;
-            let view = if surface.shell.is_some() {
-                buffer.view(surface.geometry, scale)
-            } else {
-                buffer.whole()
+            let fit = match Fit::new(buffer, surface.buffer_scale, surface.crop, surface.size) {
+                Ok(fit) => fit,
+                Err((code, reason)) => {
+                    return fault(surface.viewport.unwrap_or(DISPLAY), code, reason);
+                }
             };
-            let now = Some((view, (buffer.width, buffer.height)));
+            let scale = fit.scale;
+            surface.scale = scale;
+            let view = if surface.shell.is_some() {
+                fit.view(surface.geometry)
+            } else {
+                fit.whole()
+            };
+            let now = Some((view, fit));
             if now == surface.view {
                 let damage = damage.into_iter().map(|area| (area, scale));
-                let pixels = pixel_damage.into_iter().map(|area| (area, 1));
+                let pixels = pixel_damage.into_iter();
+                let pixels = pixels.map(|area| (fit.shows(area), 1));
                 for (area, scale) in damage.chain(pixels) {
                     if let Some(part) = clip(area, scale, view) {
                         surface.damage(part);
@@ -882,6 +908,7 @@ impl<H: Host> Client<H> {
         if let Some((number, buffer)) = before {
             self.give_back_unless_in_use(number, &buffer);
         }
+        Ok(())
     }
 
     /// The window shows nothing any more.
