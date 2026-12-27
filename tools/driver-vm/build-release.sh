@@ -10,7 +10,7 @@ mkdir -p "$1" "$2"
 work=$(realpath "$1") out=$(realpath "$2")
 
 "$here/fetch-source.sh" "$work/linux"
-"$here/build-kernel.sh" "$work/linux" "$work/guest" wifi-usb pci wifi-pci
+"$here/build-kernel.sh" "$work/linux" "$work/guest" net wifi-usb pci wifi-pci
 "$here/build-login.sh" "$work/login"
 "$here/fetch-firmware.sh" "$work/firmware"
 "$here/build-initramfs.sh" "$work/initramfs.gz" "$work/login/wpa_supplicant" "$work/firmware"

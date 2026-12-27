@@ -14,7 +14,7 @@ merging that publishes it. Then copy the file to `image.txt` in the next pull re
 ```sh
 W=/tmp/driver-vm                                   # outside the repository
 tools/driver-vm/fetch-source.sh $W/linux
-tools/driver-vm/build-kernel.sh $W/linux $W/reference reference
+tools/driver-vm/build-kernel.sh $W/linux $W/reference net reference
 tools/driver-vm/build-initramfs.sh $W/initramfs.gz
 tools/driver-vm/try.sh $W/reference/arch/x86/boot/bzImage $W/initramfs.gz
 ```
@@ -24,7 +24,7 @@ init program runs, then with a USB network adapter of QEMU's that Toren hands ov
 drivers:
 
 ```sh
-tools/driver-vm/build-kernel.sh $W/linux $W/wifi wifi-usb pci wifi-pci
+tools/driver-vm/build-kernel.sh $W/linux $W/wifi net wifi-usb pci wifi-pci
 make test-driver-vm DRIVER_VM_LINUX=$W/wifi/arch/x86/boot/bzImage DRIVER_VM_RAMDISK=$W/initramfs.gz
 ```
 
@@ -39,7 +39,7 @@ list of networks in reach:
 
 ```sh
 tools/driver-vm/build-login.sh $W/login
-tools/driver-vm/build-kernel.sh $W/linux $W/ap reference wifi-usb pci try-ap
+tools/driver-vm/build-kernel.sh $W/linux $W/ap net reference wifi-usb pci try-ap
 tools/driver-vm/try-wifi.sh $W/ap/arch/x86/boot/bzImage $W/login   # as root
 ```
 
@@ -60,6 +60,16 @@ tools/driver-vm/fetch-firmware.sh $W/firmware
 tools/driver-vm/build-initramfs.sh $W/initramfs-wifi.gz $W/login/wpa_supplicant $W/firmware
 ```
 
+**The sound guest** is another one, with a kernel and a program of its own ("Sound" in [docs/DRIVER_VM.md](../../docs/DRIVER_VM.md)).
+No image has it yet. In plain QEMU it plays a tone, which is recorded and looked at:
+
+```sh
+tools/driver-vm/build-kernel.sh $W/linux $W/sound sound try-sound   # without try-sound for Toren
+GUEST=sound tools/driver-vm/build-initramfs.sh $W/sound.gz
+tools/driver-vm/try-sound.sh $W/sound/arch/x86/boot/bzImage $W/sound.gz 1024 256   # frames in a period: 21 and 5 ms
+CARD=ac97 tools/driver-vm/try-sound.sh $W/sound/arch/x86/boot/bzImage $W/sound.gz 1024
+```
+
 Needs `gcc`, `make`, `flex`, `bison`, `bc`, `cpio`, the headers of libelf and OpenSSL, QEMU and the Rust target
 `x86_64-unknown-linux-musl`. The login program also needs `pkg-config` and the headers and static libraries of
 `libnl-3`, `libnl-genl-3` and OpenSSL, and the firmware `curl`, `dpkg-deb` and `zstd`. The kernel takes one to two minutes on four cores.
@@ -70,7 +80,10 @@ Needs `gcc`, `make`, `flex`, `bison`, `bc`, `cpio`, the headers of libelf and Op
 | `image.txt`, `fetch-guest.sh` | The published guest that `make iso` puts into an image |
 | `build-release.sh`, `licenses.txt` | The whole guest, its source and its licenses |
 | `build-test-guest.sh` | After it: the same guest with the imitated access point, and the one that attacks |
-| `base.config` | What every guest has. No IP, no loadable modules |
+| `base.config` | What every guest has. No loadable modules |
+| `net.config` | The network guest: whole frames, no IP |
+| `sound.config`, `sound/` | The sound guest: its drivers and its one program. No network at all |
+| `try-sound.sh`, `try-sound.config`, `sound-tone.py` | The sound guest in plain QEMU, and Toren's side of it |
 | `reference.config` | PCI and the card QEMU imitates, only for `try.sh` |
 | `pci.config` | PCI and wired network cards on it, for a card that Toren lends to the guest |
 | `wifi-usb.config` | Wi-Fi drivers for USB devices and the port that Toren forwards them to |
