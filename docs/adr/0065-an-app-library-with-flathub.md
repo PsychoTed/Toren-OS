@@ -152,7 +152,7 @@ With step 6 both start from the Apps menu, and run at the same time.
 - Toren trusts Flathub's builds and reviews for what is in an app. What a bad app can reach is limited by point 5, not by a signature. The weak points are listed in APPS.md.
 - The signature is RSA, which a large quantum computer could forge. That is Flathub's choice, and TLS with Toren's hybrid key exchange (ADR-0059) does not replace it.
 - **Before a release,** Flathub has to be asked: their [terms](https://flathub.org/terms-and-conditions) forbid copying the service without written permission, and do not mention clients other than their own.
-  Their name and logo are not used as if they were behind Toren's library.
+  Their name and logo are not used as if they were behind Toren's library. The library says that the apps come from Flathub, that Toren is not a part of Flathub or approved by it, and where the terms are.
 
 - Flathub's key in Toren ends on 2027-06-14. From then on nothing can be installed until Toren gets the next one with an update. What is installed stays.
 
