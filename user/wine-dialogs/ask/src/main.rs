@@ -5,7 +5,7 @@
 //!
 //! HOW is `open` or `save`. NAME is the proposed name, and the endings are those of the files that the dialog shows,
 //! which the program calls LABEL. FILE gets `0` and then the path of the file. `1` is that the user
-//! picked nothing, and `2` that there was nobody to ask. It has its name only when all of it is there.
+//! picked nothing, and anything else that there was no answer. It has its name only when all of it is there.
 //!
 //! It has no C library, so that it is small: it is a part of `linux-runtime`.
 #![no_std]
@@ -20,7 +20,7 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::arch::{asm, global_asm};
 use core::cell::UnsafeCell;
 use core::ffi::{CStr, c_char};
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use toren_bus::ask::{Asking, Reply};
 use toren_bus::portal::{Question, Wanted};
 
@@ -174,16 +174,38 @@ extern "C" fn main(stack: *const usize) -> ! {
         let count = *stack;
         core::slice::from_raw_parts(stack.add(1).cast::<*const c_char>(), count)
     };
+    if let Some(place) = args.get(1) {
+        PLACE.store(place.cast_mut(), Ordering::Relaxed);
+    }
     // SAFETY: each is a text that ends with a zero byte, for as long as the program runs.
     let texts = args.iter().map(|arg| unsafe { CStr::from_ptr(*arg) });
     let args: Option<Vec<&str>> = texts.skip(1).map(|text| text.to_str().ok()).collect();
     let done = args.and_then(|args| run(&args));
-    call(EXIT, [done.is_none().into(), 0, 0]);
-    loop {}
+    if done.is_none() {
+        give_up();
+    }
+    exit(0)
+}
+
+/// The path of FILE, from the program's arguments.
+static PLACE: AtomicPtr<c_char> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Make FILE with nothing in it. Without it the program would wait for ever.
+fn give_up() -> ! {
+    let place = PLACE.load(Ordering::Relaxed);
+    if !place.is_null() {
+        call(OPEN, [place as usize, NEW, 0o600]);
+    }
+    exit(1)
+}
+
+fn exit(code: usize) -> ! {
+    loop {
+        call(EXIT, [code, 0, 0]);
+    }
 }
 
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
-    call(EXIT, [2, 0, 0]);
-    loop {}
+    give_up()
 }

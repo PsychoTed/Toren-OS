@@ -4,6 +4,7 @@
 use super::api::*;
 use super::ask::{Picked, ask};
 use super::text::{Filter, Question, file_name, offsets, with_ending};
+use alloc::vec;
 use alloc::vec::Vec;
 use core::ffi::{CStr, c_void};
 use core::ptr::{null, null_mut};
@@ -126,8 +127,7 @@ impl Unit for u16 {
 
 impl Unit for u8 {
     fn to_wide(text: Vec<u8>) -> Vec<u16> {
-        let mut wide = Vec::new();
-        wide.resize(text.len(), 0);
+        let mut wide = vec![0; text.len()];
         let len = i32::try_from(text.len()).unwrap_or(0);
         // SAFETY: both have `len` units, and no text gets longer in UTF-16. 0 is the program's code page.
         let len = unsafe { MultiByteToWideChar(0, 0, text.as_ptr(), len, wide.as_mut_ptr(), len) };
@@ -136,9 +136,8 @@ impl Unit for u8 {
     }
 
     fn from_wide(text: &[u16]) -> Vec<u8> {
-        let mut narrow = Vec::new();
         // No code page has more bytes than UTF-8 for the same text.
-        narrow.resize(text.len().saturating_mul(3), 0);
+        let mut narrow = vec![0; text.len().saturating_mul(3)];
         let len = i32::try_from(text.len()).unwrap_or(0);
         let max = i32::try_from(narrow.len()).unwrap_or(0);
         // SAFETY: the lengths are theirs.

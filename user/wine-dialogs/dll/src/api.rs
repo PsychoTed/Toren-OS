@@ -4,7 +4,7 @@
 use alloc::vec::Vec;
 use core::alloc::{GlobalAlloc, Layout};
 use core::ffi::c_void;
-use core::ptr::{null, null_mut};
+use core::ptr::null_mut;
 
 pub type Handle = *mut c_void;
 pub type Result = i32;
@@ -322,5 +322,5 @@ pub fn wine(name: &core::ffi::CStr) -> Option<*const c_void> {
         }
         GetProcAddress(library, name.as_ptr().cast())
     };
-    (function != null()).then_some(function)
+    (!function.is_null()).then_some(function)
 }
