@@ -106,13 +106,42 @@ fn mouse_command(cmd: u8) -> bool {
     mouse_answer(|byte| byte == 0xFA) == Some(0xFA)
 }
 
+/// The number the mouse calls itself: 3 with a wheel, 0 without.
+fn mouse_number() -> Option<u8> {
+    if !mouse_command(0xF2) { return None; }
+    mouse_answer(|byte| matches!(byte, 0 | 3))
+}
+
+/// What the mouse answers to `0xE9` (its state, three bytes) after `cmds`.
+fn mouse_state_after(cmds: &[u8]) -> Option<[u8; 3]> {
+    if !cmds.iter().all(|&cmd| mouse_command(cmd)) || !mouse_command(0xE9) { return None; }
+    let mut state = [0; 3];
+    for byte in &mut state {
+        *byte = mouse_answer(|_| false)?;
+    }
+    Some(state)
+}
+
+/// Write in the log which touchpad this is. Touchpads act as an ordinary mouse until they are asked in their
+/// maker's way: Synaptics by the resolution 0 four times, ELAN by the scaling 1:1 three times. A mouse takes both
+/// as settings and answers with its state. Nothing depends on the answer yet. The caller sets the defaults again.
+fn log_touchpad() {
+    let synaptics = mouse_state_after(&[0xE8, 0, 0xE8, 0, 0xE8, 0, 0xE8, 0]);
+    let elan = mouse_state_after(&[0xE6, 0xE6, 0xE6]);
+    let maker = match (synaptics, elan) {
+        (Some([_, 0x47, _]), _) => "Synaptics touchpad",
+        (_, Some([0x3C, 0x03, 0xC8 | 0x00])) => "ELAN touchpad",
+        _ => "maker not known",
+    };
+    crate::println!("PS/2 mouse: {maker}, answers {synaptics:02x?} {elan:02x?}");
+}
+
 /// Ask for packets with a wheel: a mouse that has one takes these sample rates as the question, and then calls
 /// itself number 3 instead of 0 (Microsoft's IntelliMouse; every mouse knows the commands). The packets are then
 /// four bytes long.
 fn ask_for_wheel() -> bool {
     [200, 100, 80].into_iter().all(|rate| mouse_command(0xF3) && mouse_command(rate))
-        && mouse_command(0xF2)
-        && mouse_answer(|byte| matches!(byte, 0 | 3)) == Some(3)
+        && mouse_number() == Some(3)
         // The rate it had after 0xF6.
         && mouse_command(0xF3)
         && mouse_command(100)
@@ -126,10 +155,18 @@ fn enable_mouse(cfg: u8) {
         if !wait_write() { return; }
         outb(0x64, 0xA8);
         if !mouse_command(0xF6) { return; }
-        let wheel = ask_for_wheel();
-        // Without one the mouse may have stopped in the middle of the question: from the start again.
-        if !wheel && (drain_pending().is_err() || !mouse_command(0xF6)) { return; }
+        log_touchpad();
+        // An answer that came late is not the next one's.
+        if drain_pending().is_err() || !mouse_command(0xF6) { return; }
+        let mut wheel = ask_for_wheel();
+        if !wheel {
+            // The mouse may have stopped in the middle of the question: from the start again. The defaults do
+            // not take the wheel back from one that got as far as that, so ask what it is now.
+            if drain_pending().is_err() || !mouse_command(0xF6) { return; }
+            wheel = mouse_number() == Some(3);
+        }
         crate::input::mouse_has_wheel(wheel);
+        crate::println!("PS/2 mouse: packets of {} bytes", if wheel { 4 } else { 3 });
         if !(mouse_command(0xF4) && wait_write()) { return; }
         outb(0x64, 0x60);
         if !wait_write() { return; }
