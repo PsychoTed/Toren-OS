@@ -230,8 +230,10 @@ pub(super) fn start(module: &'static Module) -> Result<Arc<Process>, StartError>
                 }
             }
         }
+        release_font();
     }) {
         display::cancel_restart(compositor.id);
+        release_font();
         return Err(StartError::Spawn(SpawnError::Thread(error)));
     }
     Ok(compositor)
@@ -314,7 +316,14 @@ const FONT: &str = "font-regular";
 const FONT_MAX: usize = 4 << 20;
 static FONT_OBJECT: Mutex<Option<Object>> = Mutex::new(None);
 
-/// Read access to the font. All programs map the same pages, made when the first one starts and then kept.
+/// The desktop is gone. The font's pages go when the last program that has them ends.
+pub(super) fn release_font() {
+    let font = FONT_OBJECT.lock().take();
+    drop(font);
+}
+
+/// Read access to the font. All programs map the same pages, made when the first one starts and kept while the
+/// desktop runs (`release_font`).
 fn font_grant() -> Option<Grant<'static>> {
     let made = FONT_OBJECT.lock().clone();
     let object = match made {
