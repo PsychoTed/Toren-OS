@@ -164,7 +164,8 @@ and the guest starts at boot with its 64 MiB ([ADR-0067](adr/0067-lending-a-netw
 * **Linux never sees the card's real configuration.** `vm-host` imitates a small PCI bus with a host bridge and the card
   (`user/vm-host/src/pci.rs`); what Linux writes there changes the imitation only. The kernel catches the card's interrupt, and `vm-host` passes
   it on with the number that Linux chose.
-* **The card is reset** before Linux gets it and when Linux is gone, by itself or, when it cannot (Realtek), through the port that it alone is behind. The guest's memory is held until then, whatever becomes of `vm-host`.
+* **The card is reset** before Linux gets it and when Linux is gone, by itself or, when it cannot (Realtek), through the port that it alone is behind. If a Realtek card ignores that,
+  its own command stops it, and what a guest loaded into the chip stays until the computer restarts ([ADR-0067](adr/0067-lending-a-network-card-to-the-driver-vm.md), section 4). The guest's memory is held until then, whatever becomes of `vm-host`.
 * **Nothing that the card can reach without passing the IOMMU is in use meanwhile,** and the other way round.
 * `hwinfo` says why a card is not lent, and the log which device is in the way. If the reset failed, `log hw all` has the card's registers
   from before and after it.

@@ -169,7 +169,7 @@ const NOT_LENT: [&str; 7] = [
 ];
 
 /// For the last of those: what failed, from 1. The same words as in the kernel's log.
-const NOT_LENT_STEPS: [&str; 18] = [
+const NOT_LENT_STEPS: [&str; 19] = [
     "it cannot be stopped",
     "it still waits for answers",
     "it does not answer",
@@ -188,6 +188,7 @@ const NOT_LENT_STEPS: [&str; 18] = [
     "its MSI-X does not turn off",
     "No Snoop cannot be turned off",
     "its registers do not turn on",
+    "neither its port nor its own command resets it",
 ];
 
 fn name<'a>(names: &[&'a str], i: u64) -> &'a str {
@@ -1956,7 +1957,7 @@ impl Shell {
             13 => out!(self, "driver listed its disks\n"),
             14 => {
                 let why = match (detail as u32, detail >> 32) {
-                    (7, step @ 1..=18) => name(&NOT_LENT_STEPS, step - 1),
+                    (7, step @ 1..=19) => name(&NOT_LENT_STEPS, step - 1),
                     (why, _) => name(&NOT_LENT, u64::from(why).wrapping_sub(1)),
                 };
                 out!(self, "not lent to the driver VM: {why}");

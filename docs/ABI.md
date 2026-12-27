@@ -618,7 +618,7 @@ failed: 1 stopping the card, 2 it waits for answers before the reset, 3 it does 
 written, 5 nothing would show the reset, 6 the port is damaged, 7 the port's registers cannot be written, and after the
 reset: 8 no link, 9 no answer, 10 it waits for answers, 11 it may reach memory, 12 its command register or 13 its
 addresses were not cleared, 14 it is damaged, 15 it does not take its addresses back, 16 MSI-X stays on, 17 No Snoop
-stays on, 18 its registers do not turn on). Event ids, severities and field
+stays on, 18 its registers do not turn on, 19 a Realtek card obeys neither its port nor its own command). Event ids, severities and field
 keys are those of "Structured events from the kernel".
 
 ### Launcher (ABI 0.29; op 8 since 0.30, its console since 0.31, its language since 0.32; op 9 since 0.35; op 10 since 0.59)

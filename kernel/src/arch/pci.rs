@@ -225,6 +225,7 @@ pub enum Step {
     MessagesOn = 16,
     NoSnoop = 17,
     MemoryOff = 18,
+    ChipKept = 19,
 }
 
 impl Step {
@@ -248,6 +249,7 @@ impl Step {
             Step::MessagesOn => "its MSI-X does not turn off",
             Step::NoSnoop => "No Snoop cannot be turned off",
             Step::MemoryOff => "its registers do not turn on",
+            Step::ChipKept => "neither its port nor its own command resets it",
         }
     }
 }
@@ -3516,25 +3518,87 @@ fn resets_itself(config: u64) -> Option<usize> {
     (can != u32::MAX && can & CAPABLE != 0).then_some(control)
 }
 
-/// How a function can be reset: its Device Control register, and the port above if that has to do it.
+/// How a function can be reset: its Device Control register, and the port above if that has to do it. `chip` is the
+/// page with the registers of a Realtek card, which does not always listen to its port.
 #[derive(Clone, Copy)]
 struct Reset {
     control: usize,
     port: Option<u64>,
+    chip: Option<u64>,
 }
 
 /// A card for a virtual machine that cannot reset itself is reset through its port, if nothing else is behind that.
 /// The caller does not hold the lock on [`FUNCTIONS`].
 fn way_to_reset(function: &Function) -> Option<Reset> {
     if let Some(control) = resets_itself(function.config) {
-        return Some(Reset { control, port: None });
+        return Some(Reset { control, port: None, chip: None });
     }
     #[cfg(target_arch = "x86_64")]
     if is_lent(function) {
         let control = pcie_device_control(|reg| read_ecam(function.config, reg as u64)).ok()??;
-        return Some(Reset { control, port: Some(port_alone(function)?) });
+        return Some(Reset { control, port: Some(port_alone(function)?), chip: realtek_registers(function) });
     }
     None
+}
+
+/// The page of registers of the Realtek cards that [`restart_chip`] knows.
+#[cfg(target_arch = "x86_64")]
+fn realtek_registers(function: &Function) -> Option<u64> {
+    let bar = function.bars[2].filter(|_| (function.vendor, function.product) == (0x10ec, 0x8168))?;
+    let span = register_span(bar)?;
+    (span.start.is_multiple_of(PAGE_SIZE) && span.end - span.start == PAGE_SIZE).then_some(span.start)
+}
+
+/// Stop a Realtek card with its own command. It clears less than a reset: only the engines that send and receive are
+/// known to stop, and what a guest has loaded into the chip stays until the computer restarts (accepted in ADR-0067). So
+/// the IOMMU has to say that the card reaches no memory any more, and bus mastering has to be off.
+///
+/// RTL8111B/RTL8168B Registers, sections 2.4 (Command, 0x37), 2.6 and 2.7 (Interrupt Mask and Status, 0x3c and 0x3e).
+#[cfg(target_arch = "x86_64")]
+fn restart_chip(config: u64, registers: u64) -> Result<(), Step> {
+    const COMMAND: usize = 0x37;
+    const RESET: u8 = 1 << 4;
+    const RECEIVE: u8 = 1 << 3;
+    const SEND: u8 = 1 << 2;
+    let access = AliasAccess::Wait(RETIRE_ALIAS_TIMEOUT_NS);
+    // Its messages go off here, which the reset of a function does otherwise.
+    let header = (read_ecam(config, 0x0c) >> 16) as u8;
+    let msi = conventional_capability(&mut |at| read_ecam(config, at as u64), header, 0x05).map_err(|()| Step::Damaged)?;
+    let ready = with_pci_alias(config, access, || {
+        let quiet = msi.is_none_or(|at| {
+            let control = probe_config_halfword(at + 2, None);
+            probe_config_halfword(at + 2, Some(control & !MSI_ENABLE)) & MSI_ENABLE == 0
+        });
+        let command = probe_command(Some(probe_command(None) & !COMMAND_MASTER | COMMAND_INTX_DISABLE | COMMAND_MEMORY));
+        quiet && command != u16::MAX && command & (COMMAND_MASTER | COMMAND_MEMORY) == COMMAND_MEMORY
+    });
+    if !matches!(ready, Ok(true)) {
+        return Err(Step::Unwritable);
+    }
+    let chip = |write: Option<u8>| {
+        with_pci_alias(registers, access, || {
+            let register = core::ptr::without_provenance_mut::<u8>(PROBE_VA as usize + COMMAND);
+            // SAFETY: the card's page of registers is behind the alias, and nobody else uses the card.
+            unsafe {
+                if let Some(value) = write {
+                    register.write_volatile(value);
+                }
+                register.read_volatile()
+            }
+        })
+        .map_err(|_| Step::Unwritable)
+    };
+    with_pci_alias(registers, access, || probe_config_halfword(0x3c, Some(0))).map_err(|_| Step::Unwritable)?;
+    chip(Some(RESET))?;
+    for _ in 0..10 {
+        crate::sched::sleep_ms(10);
+        // The card clears the bit when it is done. A card that is gone reads as all ones.
+        if chip(None)? & (RESET | RECEIVE | SEND) == 0 {
+            with_pci_alias(registers, access, || probe_config_halfword(0x3e, Some(u16::MAX))).map_err(|_| Step::Unwritable)?;
+            return Ok(());
+        }
+    }
+    Err(Step::ChipKept)
 }
 
 /// The configuration of the PCI Express port that leads to the function and to nothing else.
@@ -3657,15 +3721,28 @@ fn reset_function(config: u64, reset: Reset) -> Result<(), Step> {
         crate::sched::sleep_ms(50);
         waited += 50;
     }
+    // The RTL8168H of an Asus GL753VD keeps every register, even when its link goes down (DOS-296). The bit was set above.
+    #[cfg(target_arch = "x86_64")]
+    let by_itself = match reset.chip {
+        Some(registers) if read(4) as u16 & COMMAND_INTX_DISABLE != 0 => {
+            restart_chip(config, registers)?;
+            crate::hwlog!("PCI card {:08x}: the reset through its port did not reach it, stopped by its own command", read(0));
+            true
+        }
+        _ => false,
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let by_itself = false;
+    let cleared = reset.port.is_some() && !by_itself;
     // Command and the addresses are 0 after a reset, apart from the bits that say what kind they are.
     let unclean = || {
         if transactions_pending(read(control)) != Ok(false) {
             Some(Step::StillAsking)
         } else if read(4) as u16 & COMMAND_MASTER != 0 {
             Some(Step::StillMaster)
-        } else if reset.port.is_some() && read(4) as u16 != 0 {
+        } else if cleared && read(4) as u16 != 0 {
             Some(Step::CommandKept)
-        } else if reset.port.is_some() && BASES[..6].iter().any(|&at| read(at) & !0xf != 0) {
+        } else if cleared && BASES[..6].iter().any(|&at| read(at) & !0xf != 0) {
             Some(Step::AddressesKept)
         } else {
             None
@@ -3803,7 +3880,7 @@ fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
                             let done = if reset.is_ok() { "ok" } else { "failed, its DMA memory is kept" };
                             hardware_step(function.address(), format_args!("reset {done}"));
                             match reset {
-                                Ok(reset) if super::dma_detach(function.address()) != Detach::Failed => {
+                                Ok(reset) if detached(&function) => {
                                     super::pci_dma::reclaim(reset);
                                     None
                                 }
@@ -3835,6 +3912,16 @@ fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
     true
 }
 
+/// Is the memory of a device that has been reset free? A lent card may only have been stopped ([`restart_chip`]), so
+/// for its memory the IOMMU has to say so too.
+fn detached(function: &Function) -> bool {
+    match super::dma_detach(function.address()) {
+        Detach::Confirmed => true,
+        Detach::Unprotected => !super::pci_dma::lent(function.address()),
+        Detach::Failed => false,
+    }
+}
+
 /// The last way to stop a device: a reset of the whole function, after which its buffers are free and
 /// it can have a driver again.
 #[inline(never)]
@@ -3845,7 +3932,7 @@ fn reset_stuck(function: &Function, reset: Reset) -> Result<(), ()> {
         Ok(()) => crate::println!("PCI: {segment:04x}:{bus:02x}:{device:02x}.{number} was reset and can be used again"),
         Err(why) => crate::println!("PCI: {segment:04x}:{bus:02x}:{device:02x}.{number} quarantined: {}", why.text()),
     }
-    if result.is_err() || super::dma_detach(function.address()) == Detach::Failed {
+    if result.is_err() || !detached(function) {
         return Err(());
     }
     super::pci_dma::reclaim(VerifiedDirectDmaReset(function.address()));

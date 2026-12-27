@@ -173,7 +173,7 @@ pub(super) fn lend(address: Address, memory: &[GuestMemory]) -> Result<(), crate
     Ok(())
 }
 
-fn lent(address: Address) -> bool {
+pub(super) fn lent(address: Address) -> bool {
     #[cfg(target_arch = "x86_64")]
     return LOANS.lock().iter().any(|loan| loan.address == address);
     #[cfg(not(target_arch = "x86_64"))]
