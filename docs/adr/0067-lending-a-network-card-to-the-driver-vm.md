@@ -103,6 +103,9 @@ Devices that can reach each other without passing the IOMMU are one group (ADR-0
 in it has a driver, and none gets one while the loan lasts. Bridges do not count: they have no driver. The log and `hwinfo` name the device that
 stands in the way.
 
+**Lent cards do not count as each other's neighbours** (added 2026-12-27). They all go to the one driver VM, whose Linux may let them reach each other
+anyway. Without this a computer whose wired and wireless card are one group, as an HP laptop with an AMD E2-9000e, could use only one of them.
+
 ADR-0062 said that the whole group must *go with* the guest. Holding the others back gives the same protection, and Linux is not handed devices
 that it has no use for.
 
@@ -128,8 +131,8 @@ imitated MSI register. The real message is the kernel's, and interrupt remapping
 
 ### 7. When it happens
 
-The kernel looks for a network card that has no driver of Toren's own, and gives `vm-host` the first one that can be lent. That starts the
-guest at boot with its 64 MiB, as a USB network adapter does today: **decided** (John, 2026-12-26). The same guest serves both: one card and one USB device at
+The kernel looks for network cards that have no driver of Toren's own, and gives `vm-host` those that can be lent, up to four. That starts the
+guest at boot with its 64 MiB, as a USB network adapter does today: **decided** (John, 2026-12-26). The same guest serves the cards and one USB device at
 a time. A guest for each device would isolate them from each other and cost 64 MiB more; it can come later without any change to the call.
 
 `wifi`, the frames to `net-service` and remembered networks work as with USB. The guest already waits for any network card.
@@ -193,7 +196,8 @@ QEMU cannot show the misplaced register, real resets, or timing. Those need the 
 
 1. Do any of our machines report errors on the PCI bus in a way that stops the machine (NMI)? To be looked at before step 5.
 2. Interrupt latency through `vm-host`, and throughput, on a real card.
-3. More than one card at a time, such as wired and Wi-Fi in the same laptop. Which one is used if both can be lent?
+3. ~~More than one card at a time, such as wired and Wi-Fi in the same laptop. Which one is used if both can be lent?~~ Answered 2026-12-27: the guest gets
+   up to four, and passes on the frames of one: a wired one with a cable, then a Wi-Fi card that has joined a network.
 
 ## Sources (fetched 2026-12-25)
 

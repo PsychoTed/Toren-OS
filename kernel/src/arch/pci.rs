@@ -2272,11 +2272,18 @@ fn driver_class(function: &Function) -> Option<DriverClass> {
         Some(DriverClass::LpssI2c)
     } else {
         #[cfg(target_arch = "x86_64")]
-        if function.class >> 8 == 0x0200 {
+        if function.class >> 8 == 0x0200 || is_known_wifi(function) {
             return Some(DriverClass::Lent);
         }
         None
     }
+}
+
+/// A Wi-Fi card of a maker whose drivers the driver VM has (tools/driver-vm/wifi-pci.config): Intel, Realtek, MediaTek. For
+/// another a guest would start in vain.
+#[cfg(target_arch = "x86_64")]
+fn is_known_wifi(function: &Function) -> bool {
+    function.class >> 8 == 0x0280 && matches!(function.vendor, 0x8086 | 0x10ec | 0x14c3)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -3110,13 +3117,14 @@ pub enum ClaimError {
 }
 
 /// A lent card and a device that it can reach are not in use at the same time: a function in use that
-/// stands in the way of `function`.
+/// stands in the way of `function`. Lent cards do not stand in each other's way: they all go to the one driver VM, which may
+/// let them reach each other.
 #[cfg(target_arch = "x86_64")]
 fn group_taken(functions: &[Function], function: &Function) -> Option<super::pci_dma::Address> {
     // Without an IOMMU it is refused later, and with the right words.
     let mine = is_lent(function) && super::iommu::lendable(function.address()).is_ok();
     functions.iter()
-        .filter(|other| other.assigned && (mine || is_lent(other)))
+        .filter(|other| other.assigned && is_lent(function) != is_lent(other) && (mine || is_lent(other)))
         .map(Function::address)
         .find(|&other| super::iommu::together(function.address(), other))
 }

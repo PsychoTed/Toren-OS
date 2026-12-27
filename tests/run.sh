@@ -208,7 +208,9 @@ driver-vm-restart        bios max,+svm,+npt 2 driver_vm_restart cases
 driver-vm-restart-pci-iommu-intel bios max,+svm,+npt 2 driver_vm_restart cases
 driver-vm-pci-iommu-intel bios max,+svm,+npt 2 driver_vm_pci release
 driver-vm-pci-iommu-amd  uefi max,+svm,+npt 2 driver_vm_pci release
+driver-vm-pci-two-iommu-intel bios max,+svm,+npt 2 driver_vm_pci release
 driver-vm-lend-iommu-intel bios max,+svm,+npt 2 driver_vm_lend cases
+driver-vm-lend-two-iommu-intel bios max,+svm,+npt 2 driver_vm_lend cases
 driver-vm-refused-iommu-intel bios max,+svm,+npt 2 driver_vm_refused cases
 driver-vm-refused-iommu-intel-dma bios max,+svm,+npt 2 driver_vm_refused cases
 driver-vm-pci-link-iommu-intel bios max,+svm,+npt 2 driver_vm_pci release
@@ -614,6 +616,8 @@ run_case_once() {
         devices=(-device pcie-root-port,id=wired,chassis=1
             -netdev "user,id=net0,restrict=on,$web:80-$answer,$web:443-$answer p256,$web:444-$answer rsa"
             -device "$card,netdev=net0,bus=$bus,multifunction=on")
+        # A second card, which the first can reach, on a network of its own.
+        [[ "$name" = *-two-* ]] && devices+=(-netdev user,id=net1,restrict=on -device "igb,netdev=net1,bus=wired,addr=0.1")
         # A device with a driver of Toren's own that the card can reach.
         [ "$name" = driver-vm-refused-iommu-intel ] && devices+=(-device qemu-xhci,bus=wired,addr=0.1)
     elif [[ "$name" = network-time ]]; then

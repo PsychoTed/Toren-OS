@@ -181,16 +181,17 @@ work or is left out:
 
 ## Network cards on PCI
 
-Where an IOMMU checks both memory and interrupts, the kernel lends the first wired network card that qualifies to the guest,
+Where an IOMMU checks both memory and interrupts, the kernel lends the network cards that qualify to the guest, up to four,
 and the guest starts at boot with its 64 MiB ([ADR-0067](adr/0067-lending-a-network-card-to-the-driver-vm.md)).
 
 * **Linux uses the card's registers directly.** The card reaches the guest's memory at the guest's addresses, and nothing else.
 * **Linux never sees the card's real configuration.** `vm-host` imitates a small PCI bus with a host bridge and the card
-  (`user/vm-host/src/pci.rs`); what Linux writes there changes the imitation only. The kernel catches the card's interrupt, and `vm-host` passes
+  (`user/vm-host/src/pci.rs`), or the cards; what Linux writes there changes the imitation only. The kernel catches the card's interrupt, and `vm-host` passes
   it on with the number that Linux chose.
 * **The card is reset** before Linux gets it and when Linux is gone, by itself or, when it cannot (Realtek), through the port that it alone is behind. If a Realtek card ignores that,
   its own command stops it, and what a guest loaded into the chip stays until the computer restarts ([ADR-0067](adr/0067-lending-a-network-card-to-the-driver-vm.md), section 4). The guest's memory is held until then, whatever becomes of `vm-host`.
-* **Nothing that the card can reach without passing the IOMMU is in use meanwhile,** and the other way round.
+* **Nothing that the card can reach without passing the IOMMU is in use meanwhile,** and the other way round. Other lent cards are
+  the exception: the same Linux has them.
 * `hwinfo` says why a card is not lent, and the log which device is in the way. If the reset failed, `log hw all` has the card's registers
   from before and after it.
 * A network card that nobody else has is used like the one on USB: the same frames, the same link to `net-service`.
@@ -213,8 +214,8 @@ revision in `atl1c` wants to change a setting that it cannot reach). Nobody has 
 * **Cards that only have the old kind of interrupt** (Intel's `e1000`, Realtek's RTL8139, Atheros' `atl1e`): Toren needs MSI.
 * **Server cards above 10 Gbit.**
 
-**Built-in Wi-Fi is not lent yet.** The guest has the drivers for Intel (`iwlwifi`), Realtek (`rtw88`) and MediaTek (`mt76x2e`, `mt7921e`), and
-firmware for Intel's 7265, for Realtek's cards, and for MediaTek's MT7612 and MT7921. All of Intel's firmware up to Wi-Fi 6 is 12.5 MB
+**Built-in Wi-Fi** is lent when it is from Intel, Realtek or MediaTek. No such card has been tried yet. The guest has the drivers `iwlwifi`, `rtw88` (8723DE,
+8821CE, 8822BE, 8822CE), `mt76x2e` and `mt7921e`, and firmware for Realtek's four, for MediaTek's MT7612 and MT7921, and of Intel's cards for the 7265 alone. All of Intel's firmware up to Wi-Fi 6 is 12.5 MB
 packed and 30 MB unpacked: more than fits into the guest beside the rest, so it has to get only what the card in the computer needs.
 
 **With several cards** Linux passes on the frames of one: a wired one with a cable, then a Wi-Fi card that has joined a network, then the others. Of equal
