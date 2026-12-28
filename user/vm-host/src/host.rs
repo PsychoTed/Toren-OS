@@ -491,8 +491,16 @@ fn host(
     // Atheros' older Wi-Fi cards use the old kind of interrupt if they are not told otherwise.
     let command_line = Text::<512>::new(format_args!(
         "earlycon=uart8250,io,0x3f8 console=ttyS0 panic=-1 tsc=reliable tsc_early_khz={khz} {}{}",
-        if outside.sound.is_some() { "" } else { "ath9k.use_msi=1 " },
-        if outside.sound.is_some() { SOUND_CARDS } else { CARDS },
+        if outside.sound.is_some() {
+            ""
+        } else {
+            "ath9k.use_msi=1 "
+        },
+        if outside.sound.is_some() {
+            SOUND_CARDS
+        } else {
+            CARDS
+        },
     ));
     boot::load(
         &mut ram,
