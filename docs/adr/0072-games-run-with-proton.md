@@ -1,0 +1,57 @@
+# ADR-0072: Windows games run with Proton, all other Windows programs with Wine
+
+- **Status:** Decided in its goal (John, 2026-12-28). How it is built is a proposal until the first game starts from Files.
+- **Type:** Architecture, privacy
+- **Date:** 2026-12-28
+- **Builds on:** ADR-0038 (each Windows program has a `C:` of its own), ADR-0045 section 8 (start from Files), ADR-0065 (Flathub),
+  ADR-0071 (graphics cards)
+
+## Decision
+
+1. A program that uses Direct3D is run by **Proton** (GE-Proton, as Flathub has it). Every other one is run by Wine, as today.
+2. Toren chooses by itself. The user can change it for each program, and that choice stays.
+3. Proton is fetched from Flathub the first time it is needed, after Toren has said how large it is. It is built so that it can come with
+   the installer later, as Wine does. That waits for the licences (below).
+
+## How Toren knows
+
+By the libraries that the program's file names (`user/shell/src/windows_graphics.rs`): `d3d8` to `d3d12`, or `dxgi`. Many games do not name them
+themselves but through a library beside them, such as `UnityPlayer.dll`, so those that the program names and that are in its own folder are looked
+into as well. Nothing in the files is run or trusted for this.
+
+It can be wrong in both directions: a program can load Direct3D by name while it runs, and an ordinary program can use it for its window. Therefore
+point 2 lets the user change it.
+
+An installer has no Direct3D. The choice is made for each start, by the file that the shortcut leads to, and not once when the installer ran.
+
+## One `C:` for both
+
+A program keeps its one `C:`. When the other one takes over, `wineboot --update` brings Windows' own files there up to date first. Tried on Linux on
+2026-12-28 with the Wine that comes with Toren and GE-Proton11-20: Wine made the `C:`, Proton ran Direct3D 11 and 12 in it, and then Wine ran
+Notepad there again. A file and values in both parts of the registry were unchanged. Two of them must never have it open at the same time.
+
+`toren-version` in the `C:` says which one it was last brought up to date by.
+
+## Without Proton's own script
+
+Proton is started by Steam through a script in Python. It is not used:
+
+- It asks a server that belongs to neither Flathub nor Valve for a list at every start, also when all its extras are off. Toren does not tell others
+  when somebody plays.
+- It needs Python, and looks through about 2000 files at each start.
+
+What it does that a game needs is little: the variables `WINEARCH=wow64` and `WINEDLLPATH`, and DXVK's and vkd3d-proton's libraries in the `C:`. With
+only that, our tests for Direct3D 11 and 12 draw the same pictures, for 32 and 64 bits. What Steam offers to games is not there.
+
+## Licences
+
+Wine and vkd3d-proton are LGPL, DXVK is zlib, and Valve's own parts are BSD. The fonts that are named `arial` or `msyh` are free fonts under the names
+that Windows programs ask for. Not clear are a part that Flathub calls proprietary, and the origin of some sounds in the bank for MIDI. As long as
+that is so, Proton is not in an image that others can download. Each computer gets it from Flathub.
+
+## Not solved
+
+- **Speed.** Without a graphics card the processor draws, which is for tests and not for games. That is ADR-0071.
+- Threads of several processes that wait for each other go through Proton's server, since Toren has no `futex_waitv` and no futexes between processes.
+  That is right, but slow.
+- Games that need Steam, and those with protection against cheating, are not promised.
