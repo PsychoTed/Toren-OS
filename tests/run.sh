@@ -2134,6 +2134,10 @@ linux-locked-in locked_in static"
     cp "$LINUX_SHELL/bin/linux-locked-in" "$app/files/bin/locked-in"
     echo "of the app" > "$app/files/share/text"
     echo "the runtime" > "$runtime/files/etc/platform"
+    app=$LINUX_APPS/linux/org.example.fetcher/1
+    mkdir -p "$app/files/bin"
+    printf '[Application]\nname=org.example.fetcher\nruntime=org.example.Platform/x86_64/1\ncommand=busybox\n\n[Context]\nfilesystems=xdg-download;\n' > "$app/metadata"
+    cp /usr/bin/busybox "$app/files/bin/"
 fi
 # And for `linux-wine`: a Windows program, built with Rust's own linker, and the Wine of this computer. It is LGPL
 # software, only run here.

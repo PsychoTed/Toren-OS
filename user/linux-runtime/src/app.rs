@@ -6,11 +6,13 @@
 //! newer runtime shows too.
 
 use alloc::vec::Vec;
-use linux_image::places::RUNTIME;
+use linux_image::places::{DOWNLOADS, HOME, RUNTIME};
 use toren_linux::{Files, HostError, Kind, Node};
 
 /// Settings of the whole system: here, and in the runtime.
 const SETTINGS: &[u8] = b"etc";
+/// Where programs save what they fetch: a folder in the home, and the place that it is a link to.
+const FETCHED: (&[u8], &[u8]) = (b"Downloads", b"/downloads");
 /// The same user as in every process here (`USER`). D-Bus refuses a user that it finds no name for.
 const PASSWD: &[u8] =
     b"user:x:1000:1000:user:/home:/bin/sh\nnobody:x:65534:65534:nobody:/:/bin/false\n";
@@ -133,7 +135,32 @@ pub fn prepare(files: &mut impl Files, random: [u8; 16]) -> Result<(), HostError
         let target = [b"/usr/etc/", &entry.name[..]].concat();
         files.create_link(etc, &entry.name, &target)?;
     }
-    Ok(())
+    downloads(files)
+}
+
+/// What the app fetches goes to the user's Downloads, if it has a folder there.
+fn downloads(files: &mut impl Files) -> Result<(), HostError> {
+    let root = files.root();
+    let has_place = files.lookup(root, DOWNLOADS.as_bytes()).is_ok();
+    let Ok((home, _)) = files.lookup(root, HOME.as_bytes()) else {
+        return Ok(());
+    };
+    match files.lookup(home, FETCHED.0) {
+        // The app no longer asks for it.
+        Ok((_, about)) if about.kind == Kind::Link => {
+            if has_place {
+                return Ok(());
+            }
+            return files.remove(home, FETCHED.0);
+        }
+        // From before the app had a place. One with files in it stays, because the app may look for them there.
+        Ok((_, about)) if !has_place || about.kind != Kind::Folder => return Ok(()),
+        Ok(_) if files.remove(home, FETCHED.0).is_err() => return Ok(()),
+        Ok(_) => {}
+        Err(_) if !has_place => return Ok(()),
+        Err(_) => {}
+    }
+    files.create_link(home, FETCHED.0, FETCHED.1).map(drop)
 }
 
 fn folder(
@@ -151,7 +178,7 @@ fn folder(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use linux_image::places::{APP, HOME};
+    use linux_image::places::APP;
     use toren_linux::ram::Tree;
 
     fn text(files: &mut Tree, folder: Node, name: &[u8]) -> Vec<u8> {
@@ -192,6 +219,36 @@ mod tests {
         assert_eq!(text(&mut files, etc, b"group"), GROUP);
         assert!(files.lookup(etc, b"new").is_ok());
         assert_eq!(files.list(etc).unwrap().len(), 6);
+    }
+
+    #[test]
+    fn downloads_lead_to_the_users() {
+        let mut files = Tree::new(|| 0);
+        let root = files.root();
+        let home = files.create(root, b"home", Kind::Folder, 0o755).unwrap();
+        let name = FETCHED.0;
+        // Without a place it is a folder like others.
+        downloads(&mut files).unwrap();
+        assert!(files.lookup(home, name).is_err());
+        let old = files.create(home, name, Kind::Folder, 0o755).unwrap();
+        files.create(old, b"file", Kind::File, 0o644).unwrap();
+        let place = [b"/", DOWNLOADS.as_bytes()].concat();
+        assert_eq!(FETCHED.1, place);
+        files
+            .create(root, &place[1..], Kind::Folder, 0o755)
+            .unwrap();
+        downloads(&mut files).unwrap();
+        assert_eq!(files.lookup(home, name).unwrap().1.kind, Kind::Folder);
+
+        files.remove(old, b"file").unwrap();
+        for _ in 0..2 {
+            downloads(&mut files).unwrap();
+            let link = files.lookup(home, name).unwrap().0;
+            assert_eq!(files.read_link(link).unwrap(), FETCHED.1);
+        }
+        files.remove(root, &place[1..]).unwrap();
+        downloads(&mut files).unwrap();
+        assert!(files.lookup(home, name).is_err());
     }
 
     #[test]

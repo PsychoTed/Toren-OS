@@ -39,6 +39,7 @@ drivers that do DMA are trusted. **Still plan:** disk encryption in the running 
 |[HARDWARE.md](HARDWARE.md), [BARE\_METAL.md](BARE_METAL.md), [HYPERVISOR\_TEST\_RESULTS.md](HYPERVISOR_TEST_RESULTS.md)|Machines tried, real-hardware bring-up, hypervisor test runs|
 |[HARDWARE\_PORTABILITY.md](HARDWARE_PORTABILITY.md)|Assumptions about hardware that the code must not bake in (NUMA, DMA, IOMMU, interrupts, time, firmware, power)|
 |[TESTING.md](TESTING.md)|Automated verification, fuzzing, unsafe audit|
+|[RELEASE.md](RELEASE.md)|Making a release: the version, the button on GitHub, what is in it|
 |[PROPOSAL-GUI-API.md](PROPOSAL-GUI-API.md)|Proposal for the GUI client API (no implementation)|
 |[adr/](adr/)|Decisions with alternatives and accepted drawbacks|
 

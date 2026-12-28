@@ -167,7 +167,7 @@ class Machine:
     def unlock(self):
         self.wait(rb"Password: $", 150)
         self.type(PASSWORD)
-        self.wait(rb"Unlocked\.")
+        self.wait(rb"Unlocked\.", 150)
         self.wait(PROMPT)
 
     def shut_down(self):

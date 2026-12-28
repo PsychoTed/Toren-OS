@@ -58,8 +58,8 @@ Used only during development and not shipped: QEMU (GPL-2.0), OVMF/EDK II (BSD-2
 xorriso (GPL-3.0), the Rust toolchain (MIT OR Apache-2.0), proptest (MIT OR Apache-2.0, tests in `tfs/`, `gui/`, `user/` and `linux/`), `libc` (MIT OR Apache-2.0, tests in `linux/`),
 musl (MIT, linked into the test programs of `linux/`), BusyBox (GPL-2.0, run by the tests of `linux/`), Weston's example programs (MIT, run by the tests of `linux/wayland/`), `dbus-daemon` and `dbus-send` (AFL-2.1 or GPL-2.0-or-later) and `gdbus` (LGPL-2.1-or-later, all three run by the tests of `linux/bus/`).
 
-The list is updated when dependencies change (`cargo tree` and `Cargo.lock` are the source of truth). Full
-license texts for Limine and Noto Sans Mono must accompany the ISO file (open item for v0.3).
+The list is updated when dependencies change (`cargo tree` and `Cargo.lock` are the source of truth). The full
+license texts are on every ISO, in `licenses/toren.txt` (`tools/licenses.py`).
 
 
 ## polyval (disk encryption in `tfs-server`)
