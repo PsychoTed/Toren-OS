@@ -139,3 +139,11 @@ wifi-row-joined = Connected
 wifi-row-known = Saved
 wifi-row-open = Open
 wifi-row-other = Unsupported
+
+# The panel under the loudspeaker.
+volume-title = Sound
+volume-now = Volume
+volume-off = Sound is turned off
+volume-none = No usable sound controller
+volume-turn-off = Turn sound off (Enter)
+volume-turn-on = Turn sound on (Enter)

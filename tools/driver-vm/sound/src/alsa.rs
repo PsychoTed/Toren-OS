@@ -291,23 +291,13 @@ const OUTPUTS: [&str; 10] = [
     "Line Out",
 ];
 
-/// What to do with the control of this name, if anything: `(output, is it a volume)`.
-pub fn output(name: &str) -> Option<(&str, bool)> {
+/// What to do with the control of this name, if anything: is it a volume?
+pub fn output(name: &str) -> Option<bool> {
     let (output, volume) = match name.strip_suffix(" Playback Volume") {
         Some(output) => (output, true),
         None => (name.strip_suffix(" Playback Switch")?, false),
     };
-    OUTPUTS.contains(&output).then_some((output, volume))
-}
-
-/// Of the range: `Master` stays below full, since the loudness of an unknown loudspeaker is unknown.
-pub fn level(output: &str, least: i64, greatest: i64) -> i64 {
-    let range = greatest.saturating_sub(least).max(0);
-    if output == "Master" {
-        least.saturating_add(range / 4 * 3)
-    } else {
-        greatest
-    }
+    OUTPUTS.contains(&output).then_some(volume)
 }
 
 /// Turns the outputs on: drivers start them silent. Answers how many controls were set.
@@ -334,8 +324,7 @@ pub fn unmute(card: &Path) -> io::Result<usize> {
     let mut set = 0;
     for id in ids.iter().take(list.used as usize) {
         let length = id.name.iter().position(|b| *b == 0).unwrap_or(44);
-        let Some((output, volume)) = str::from_utf8(&id.name[..length]).ok().and_then(output)
-        else {
+        let Some(volume) = str::from_utf8(&id.name[..length]).ok().and_then(output) else {
             continue;
         };
         let mut info = ElementInfo {
@@ -352,11 +341,8 @@ pub fn unmute(card: &Path) -> io::Result<usize> {
         if info.kind != wanted || info.access & ACCESS_CAN_WRITE == 0 {
             continue;
         }
-        let value = if volume {
-            level(output, info.value[0], info.value[1])
-        } else {
-            1
-        };
+        // Toren sets the volume in what it sends, so that it is the same with every controller (docs/SOUND.md).
+        let value = if volume { info.value[1] } else { 1 };
         let mut element = ElementValue {
             id: *id,
             indirect: 0,
@@ -380,8 +366,8 @@ mod tests {
 
     #[test]
     fn only_outputs_are_turned_on() {
-        assert_eq!(output("Master Playback Switch"), Some(("Master", false)));
-        assert_eq!(output("Speaker Playback Volume"), Some(("Speaker", true)));
+        assert_eq!(output("Master Playback Switch"), Some(false));
+        assert_eq!(output("Speaker Playback Volume"), Some(true));
         for other in [
             "Mic Playback Switch",
             "Loopback Mixing",
@@ -393,17 +379,5 @@ mod tests {
         ] {
             assert_eq!(output(other), None, "{other}");
         }
-    }
-
-    #[test]
-    fn the_master_stays_below_full() {
-        assert_eq!(level("Master", 0, 87), 63);
-        assert_eq!(level("Speaker", 0, 87), 87);
-        assert_eq!(level("Master", 5, 5), 5);
-        assert_eq!(
-            level("Master", i64::MIN, i64::MAX),
-            i64::MAX / 4 * 3 + i64::MIN
-        );
-        assert_eq!(level("Master", 9, 3), 9);
     }
 }

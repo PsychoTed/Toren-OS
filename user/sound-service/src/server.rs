@@ -3,7 +3,8 @@
 //!
 //! The kernel starts it with:
 //! * `sound`: RECEIVE, the programs that play or set the volume (`../../sound-protocol.rs`);
-//! * `sound-link`: RECEIVE, what has a sound controller.
+//! * `sound-link`: RECEIVE, what has a sound controller;
+//! * `settings-read`, if there are settings: the volume of the last time. Who changes the volume saves it, not this service.
 //!
 //! One thread sleeps on one notification. The controller is the clock: its driver signals when it has taken a period.
 
@@ -17,6 +18,7 @@ use libtoren::{
     Deadline, Endpoint, Error, Message, Notification, OwnedHandle, ReplyToken, clock_get,
     debug_write, flags, mem_create, mem_map_object, mem_map_object_part, rights,
 };
+use toren_settings::{Client, Key, Value};
 
 const CALLS: u64 = 1;
 /// Where the objects of the controller (place 0) and of the streams are: ours, and the other side's half a place behind.
@@ -29,6 +31,7 @@ const PROGRAM_STREAMS: usize = 4;
 const CALL_BURST: usize = 4;
 /// How often to look whether the programs and the driver still run. They can end without a word.
 const LOOK_NS: u64 = 1_000_000_000;
+const SETTINGS_NS: u64 = 2_000_000_000;
 
 pub fn run(start: Startup<'_>) -> u32 {
     let (Some(clients), Some(drivers)) =
@@ -39,12 +42,25 @@ pub fn run(start: Startup<'_>) -> u32 {
         ));
         return 1;
     };
-    match serve(Endpoint(clients), Endpoint(drivers)) {
+    let volume = start
+        .capability("settings-read")
+        .and_then(|settings| saved(Client(Endpoint(settings))))
+        .unwrap_or(Volume::FIRST);
+    match serve(Endpoint(clients), Endpoint(drivers), volume) {
         Ok(()) => 0,
         Err(error) => {
             report(format_args!("sound-service: FAIL {error:?}\n"));
             1
         }
+    }
+}
+
+fn saved(settings: Client) -> Option<Volume> {
+    let deadline = Deadline::At(clock_get().ok()?.saturating_add(SETTINGS_NS));
+    let get = |key| settings.get(key, deadline).ok().map(|(value, _)| value);
+    match (get(Key::SoundVolume)?, get(Key::SoundMuted)?) {
+        (Value::SoundVolume(percent), Value::SoundMuted(muted)) => Some(Volume { percent, muted }),
+        _ => None,
     }
 }
 
@@ -80,15 +96,15 @@ struct Service {
     controller: Option<Controller>,
 }
 
-fn serve(clients: Endpoint, drivers: Endpoint) -> Result<(), Error> {
+fn serve(clients: Endpoint, drivers: Endpoint, volume: Volume) -> Result<(), Error> {
     let bell = Notification::create()?;
     let wake = Notification(bell.handle());
     clients.bind(Some((wake, CALLS)))?;
     drivers.bind(Some((wake, CALLS)))?;
     let mut service = Service {
         wake,
-        volume: Volume::FIRST,
-        mixer: Mixer::new(Volume::FIRST),
+        volume,
+        mixer: Mixer::new(volume),
         streams: [const { None }; STREAMS],
         programs: [const { None }; STREAMS],
         controller: None,

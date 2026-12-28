@@ -17,7 +17,7 @@ macro_rules! out {
 }
 
 /// A save writes a file and renames it; leave room for a slow disk.
-const SAVE_NS: u64 = 9_000_000_000;
+pub(super) const SAVE_NS: u64 = 9_000_000_000;
 const GET_NS: u64 = 1_000_000_000;
 
 impl Shell {
@@ -48,7 +48,7 @@ impl Shell {
         Some(value)
     }
 
-    fn deadline(ns: u64) -> Deadline {
+    pub(super) fn deadline(ns: u64) -> Deadline {
         clock_get().map_or(Deadline::Now, |now| Deadline::At(now.saturating_add(ns)))
     }
 

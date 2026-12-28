@@ -3,7 +3,7 @@
 How a program's sound gets to the loudspeakers (ADR-0071). Read [DRIVER_VM.md](DRIVER_VM.md), "Sound", for the Linux guest that
 has the sound controller, and for what was measured.
 
-**Today:** the service, the volume and a tone from the shell (`sound test`) work in QEMU, with a guest that is built by hand. No image has the guest
+**Today:** the service, the volume (in the panel too) and a tone from the shell (`sound test`) work in QEMU, with a guest that is built by hand. No image has the guest
 yet, so an ordinary Toren is silent, and `sound` says so.
 
 ```text
@@ -12,7 +12,7 @@ program --+-- sound-service (mixer, volume) ---+
       `sound`                      `sound-link`  +-- USB sound, later
 ```
 
-* **`sound-service`** adds up what the programs play and sets the volume. It has no device, no files, no network and no heap.
+* **`sound-service`** adds up what the programs play and sets the volume. It has no device, no files, no network and no heap. It can read the settings, not change them.
 * **The kernel** starts it, and the guest with it, when there is a sound controller that can be lent. Each is started again when it ends, three
   times a boot. A program that plays meanwhile waits: its capability stays valid, but it has to open its stream again if the service ended.
 * **Both are urgent threads** for the scheduler ([ARCHITECTURE.md](ARCHITECTURE.md)), with a limit.
@@ -33,9 +33,16 @@ so about 60 ms. That is good for music and video, and too much for playing an in
 ## The volume
 
 0 to 100, and off. It is set in the mixer, so that it works the same with every controller. The loudness goes with the third power, as the ear hears it: 50 is 18 dB
-below 100. A change goes over 5 ms, so that it does not click. A new boot starts at 60.
+below 100. A change goes over 5 ms, so that it does not click.
+
+It is remembered over a restart, as `sound.volume` and `sound.muted` in the settings: the shell and the panel, which change it, save it, and the service only reads it when
+it starts. The first time it is 60. `settings set sound.volume` alone changes what the next start has.
 
 `sound` in the shell shows it, `sound 40`, `sound off` and `sound on` set it, and `sound test` plays 440 Hz at the left and 660 Hz at the right.
+
+On the desktop, the loudspeaker in the tray opens a panel with a slider and a switch (`volume_view.rs` in `user/gui-control-server`). The wheel and the
+arrow keys change the volume by 5, Enter turns sound off and on, Esc closes. A cross at the loudspeaker means off, a question mark that there is no sound. The
+panel asks the service every five seconds, so it also shows what the shell has set. Only the desktop draws it, as with Wi-Fi.
 
 ## Who may do what
 
@@ -55,4 +62,4 @@ shows how it is used.
 cargo test --locked --manifest-path user/Cargo.toml -p sound-service -p vm-host
 ```
 
-`make test-driver-vm-sound` plays through all of it in QEMU (`driver-vm-sound-play-iommu-intel`) and listens to the recording.
+`make test-sound-panel` uses the panel with the pointer and the keys, with `SCREENSHOTS=<directory>` for pictures. `make test-driver-vm-sound` plays through all of it in QEMU (`driver-vm-sound-play-iommu-intel`) and listens to the recording.

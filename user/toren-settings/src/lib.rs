@@ -76,6 +76,8 @@ pub enum Key {
     TerminalError = 43,
     DisplayResolution = 44,
     NetworkCards = 45,
+    SoundVolume = 46,
+    SoundMuted = 47,
 }
 
 /// A movable desktop component (ADR-0028 section 6).
@@ -341,6 +343,10 @@ pub enum Value {
     TimeZone(Zone),
     HardwareClock(HardwareClock),
     NetworkCards(NetworkCards),
+    /// `sound.volume`, in percent: how loud sound is after a start (docs/SOUND.md).
+    SoundVolume(u8),
+    /// `sound.muted`: whether it is off after a start.
+    SoundMuted(bool),
     Keymap(Keymap),
     RepeatDelay(u16),
     MenuHoverDelay(u16),
@@ -468,7 +474,7 @@ pub fn auto_scale(width: u32, height: u32, (width_cm, height_cm): (u8, u8)) -> u
 }
 
 impl Key {
-    pub const ALL: [Self; 46] = [
+    pub const ALL: [Self; 48] = [
         Self::Language,
         Self::Theme,
         Self::LayoutLocked,
@@ -515,6 +521,8 @@ impl Key {
         Self::TerminalError,
         Self::DisplayResolution,
         Self::NetworkCards,
+        Self::SoundVolume,
+        Self::SoundMuted,
     ];
 
     /// The component whose placement this key stores.
@@ -538,6 +546,8 @@ impl Key {
             Self::TimeZone => "locale.timezone",
             Self::HardwareClock => "system.hardware_clock",
             Self::NetworkCards => "network.cards",
+            Self::SoundVolume => "sound.volume",
+            Self::SoundMuted => "sound.muted",
             Self::Keymap => "input.keymap",
             Self::DockPins => "desktop.dock.pins",
             Self::MenuHoverDelay => "menu.hover_delay_ms",
@@ -588,6 +598,8 @@ impl Key {
             self,
             Self::LayoutLocked
                 | Self::HardwareLog
+                | Self::SoundVolume
+                | Self::SoundMuted
                 | Self::RepeatDelay
                 | Self::MenuHoverDelay
                 | Self::CornerRadius
@@ -632,6 +644,8 @@ impl Key {
             Self::TimeZone => Value::TimeZone(Zone::UTC),
             Self::HardwareClock => Value::HardwareClock(HardwareClock::Utc),
             Self::NetworkCards => Value::NetworkCards(NetworkCards::Unknown),
+            Self::SoundVolume => Value::SoundVolume(60),
+            Self::SoundMuted => Value::SoundMuted(false),
             Self::DockPins => Value::DockPins(Pins::DEFAULT),
             Self::MenuHoverDelay => Value::MenuHoverDelay(200),
             Self::RepeatDelay => Value::RepeatDelay(400),
@@ -669,6 +683,8 @@ impl Key {
             (Self::NetworkCards, 0) => Value::NetworkCards(NetworkCards::Unknown),
             (Self::NetworkCards, 1) => Value::NetworkCards(NetworkCards::All),
             (Self::NetworkCards, 2) => Value::NetworkCards(NetworkCards::Shielded),
+            (Self::SoundVolume, 0..=100) => Value::SoundVolume(raw as u8),
+            (Self::SoundMuted, 0 | 1) => Value::SoundMuted(raw == 1),
             (key, _) if key.component().is_some() => {
                 Value::Position(key.component()?, Placement::from_raw(raw)?)
             }
@@ -695,8 +711,8 @@ impl Key {
         let raw = match (self, text) {
             (Self::Language, "en") | (Self::Theme, "night") => 0,
             (Self::Language, "sv") | (Self::Theme, "day") => 1,
-            (Self::LayoutLocked | Self::HardwareLog, "false") => 0,
-            (Self::LayoutLocked | Self::HardwareLog, "true") => 1,
+            (Self::LayoutLocked | Self::HardwareLog | Self::SoundMuted, "false") => 0,
+            (Self::LayoutLocked | Self::HardwareLog | Self::SoundMuted, "true") => 1,
             (Self::Theme, "high-contrast") | (Self::Language, "auto") => 2,
             (Self::Keymap, name) => Keymap::ALL
                 .iter()
@@ -711,7 +727,9 @@ impl Key {
             (Self::ClockLook, "panel") => 0,
             (Self::ClockLook, "transparent") => 1,
             (Self::DockPins, list) => return Pins::parse(list, false).map(Value::DockPins),
-            (Self::RepeatDelay | Self::MenuHoverDelay, number) => number.parse().ok()?,
+            (Self::RepeatDelay | Self::MenuHoverDelay | Self::SoundVolume, number) => {
+                number.parse().ok()?
+            }
             (Self::DisplayScale, "auto") => 0,
             (Self::AutoHide, "off") => 0,
             (Self::AutoHide, "maximized") => 1,
@@ -734,6 +752,8 @@ impl Value {
             Self::TimeZone(_) => Key::TimeZone,
             Self::HardwareClock(_) => Key::HardwareClock,
             Self::NetworkCards(_) => Key::NetworkCards,
+            Self::SoundVolume(_) => Key::SoundVolume,
+            Self::SoundMuted(_) => Key::SoundMuted,
             Self::Keymap(_) => Key::Keymap,
             Self::DockPins(_) => Key::DockPins,
             Self::MenuHoverDelay(_) => Key::MenuHoverDelay,
@@ -751,10 +771,11 @@ impl Value {
         match self {
             Self::Language(language) => language as u32,
             Self::Theme(theme) => theme as u32,
-            Self::LayoutLocked(on) | Self::HardwareLog(on) => u32::from(on),
+            Self::LayoutLocked(on) | Self::HardwareLog(on) | Self::SoundMuted(on) => u32::from(on),
             Self::TimeZone(zone) => zone.raw().into(),
             Self::HardwareClock(clock) => clock as u32,
             Self::NetworkCards(cards) => cards as u32,
+            Self::SoundVolume(percent) => percent.into(),
             Self::Keymap(map) => map as u32,
             Self::DockPins(_) => unreachable!("text setting"),
             Self::RepeatDelay(ms) | Self::MenuHoverDelay(ms) => u32::from(ms),
@@ -780,13 +801,16 @@ impl fmt::Display for Value {
             Self::Theme(Theme::Night) => text.write_str("night"),
             Self::Theme(Theme::Day) => text.write_str("day"),
             Self::Theme(Theme::HighContrast) => text.write_str("high-contrast"),
-            Self::LayoutLocked(value) | Self::HardwareLog(value) => value.fmt(text),
+            Self::LayoutLocked(value) | Self::HardwareLog(value) | Self::SoundMuted(value) => {
+                value.fmt(text)
+            }
             Self::TimeZone(zone) => text.write_str(zone.name()),
             Self::HardwareClock(HardwareClock::Utc) => text.write_str("utc"),
             Self::HardwareClock(HardwareClock::Local) => text.write_str("local"),
             Self::NetworkCards(NetworkCards::Unknown) => text.write_str("unknown"),
             Self::NetworkCards(NetworkCards::All) => text.write_str("all"),
             Self::NetworkCards(NetworkCards::Shielded) => text.write_str("shielded"),
+            Self::SoundVolume(percent) => percent.fmt(text),
             Self::DockPins(pins) => pins.fmt(text),
             Self::RepeatDelay(value) | Self::MenuHoverDelay(value) => value.fmt(text),
             Self::Position(_, Placement::Docked) => text.write_str("docked"),
@@ -1290,6 +1314,19 @@ mod tests {
     fn contrast(a: [u8; 3], b: [u8; 3]) -> f64 {
         let (a, b) = (luminance(a), luminance(b));
         (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn a_volume_is_a_whole_percent() {
+        for (text, volume) in [("0", 0), ("60", 60), ("100", 100)] {
+            assert_eq!(
+                Key::SoundVolume.parse(text),
+                Some(Value::SoundVolume(volume))
+            );
+        }
+        for wrong in ["101", "-1", "", "loud", "4294967356"] {
+            assert_eq!(Key::SoundVolume.parse(wrong), None);
+        }
     }
 
     #[test]

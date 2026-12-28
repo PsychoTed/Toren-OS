@@ -238,7 +238,10 @@ pub(crate) fn start_sound_at_boot() {
     let start = move || {
         let ends = [("sound", &SOUND), ("sound-link", &SOUND_LINK)].map(|(name, at)| grant(name, at, rights::RECEIVE));
         let [Some(programs), Some(drivers)] = ends else { return Err(StartError::NoMemory) };
-        let process = crate::programs::start_module(service, "", &[programs, drivers])?;
+        let mut grants = Vec::from([programs, drivers]);
+        // The volume of the last time.
+        grants.extend(crate::settings::read_grant());
+        let process = crate::programs::start_module(service, "", &grants)?;
         crate::sched::make_urgent(&process);
         Ok(process)
     };

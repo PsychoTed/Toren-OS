@@ -94,11 +94,11 @@ jobs:
       - name: The sound guest plays a tone, in plain QEMU and in Toren
         run: |
           tools/driver-vm/build-kernel.sh build/driver-vm/linux build/driver-vm/sound sound try-sound
-          GUEST=sound tools/driver-vm/build-initramfs.sh build/driver-vm/sound.gz
-          linux=build/driver-vm/sound/arch/x86/boot/bzImage
-          tools/driver-vm/try-sound.sh "$linux" build/driver-vm/sound.gz 1024 512
-          CARD=ac97 tools/driver-vm/try-sound.sh "$linux" build/driver-vm/sound.gz 1024
-          make test-driver-vm-sound DRIVER_VM_LINUX="$PWD/$linux" DRIVER_VM_RAMDISK="$PWD/build/driver-vm/sound.gz"
+          linux=build/driver-vm/sound/arch/x86/boot/bzImage ramdisk=dist/driver-vm-sound-ramdisk
+          tools/driver-vm/try-sound.sh "$linux" "$ramdisk" 1024 512
+          CARD=ac97 tools/driver-vm/try-sound.sh "$linux" "$ramdisk" 1024
+          make test-driver-vm-sound DRIVER_VM_LINUX="$PWD/dist/driver-vm-sound-linux" DRIVER_VM_RAMDISK="$PWD/$ramdisk"
+          make test-sound-panel DRIVER_VM_LINUX="$PWD/dist/driver-vm-sound-linux" DRIVER_VM_RAMDISK="$PWD/$ramdisk"
       - name: Save logs
         if: always()
         uses: actions/upload-artifact@v6
@@ -107,6 +107,7 @@ jobs:
           path: |
             build/test-virtual-guest/*.log
             build/test-virtual-guest/wifi-panel/serial.log
+            build/test-virtual-guest/sound-panel/*.log
           retention-days: 7
       - name: Hand the guest to the next job
         if: github.ref == 'refs/heads/main'
@@ -143,6 +144,7 @@ jobs:
 
           - \`driver-vm-linux\` and \`driver-vm-ramdisk\`: the guest.
           - \`driver-vm-firmware\`: what Toren gives it when a network card needs it.
+          - \`driver-vm-sound-linux\` and \`driver-vm-sound-ramdisk\`: the guest for sound.
           - \`driver-vm-sources.tar\`: the source of its parts and the scripts that build them.
           - \`driver-vm-licenses.txt\`: their licenses.
           - \`SHA256SUMS.txt\`: check with \`sha256sum -c SHA256SUMS.txt\`.

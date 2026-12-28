@@ -306,7 +306,7 @@ sound controller -- snd_hda_intel -- program -- virtio port `sound` | Toren -- u
 * **The guest is driven by the controller's interrupt,** never by its own clock, which can be late (ADR-0044).
 * **Every report says how late the program was:** how many frames the controller had gone on since the period ended. That is the whole way
   from interrupt to program, measured with the controller's own clock. Reports also count the times that the sound broke off.
-* **Volume:** drivers start silent. The program turns on the outputs that it knows by name, the master volume at three quarters of its range, and leaves
+* **Volume:** drivers start silent. The program turns on the outputs that it knows by name, all of them at full, since Toren sets the volume ([SOUND.md](SOUND.md)), and leaves
   everything else alone, such as the switches that play the microphone in the loudspeakers.
 
 | Kind | Linux driver | Tried |
