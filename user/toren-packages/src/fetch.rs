@@ -39,6 +39,19 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
         place: &[&str],
         show: &mut dyn FnMut(Progress<'_>),
     ) -> Result<()> {
+        self.fetch_new(app, show)?;
+        let new = self.folder(&[NEW])?;
+        let to = self.folder(place)?;
+        self.disk.rename(new, TREE, to, &version(&app.commit))?;
+        self.disk.save()
+    }
+
+    /// Fetches the version that `app` names and checks it. All of it is then in [`TREE`], and on the disk.
+    pub(crate) fn fetch_new(
+        &mut self,
+        app: &App<'_>,
+        show: &mut dyn FnMut(Progress<'_>),
+    ) -> Result<()> {
         let first = self.whole(&path::delta(&app.commit), FIRST_MAX)?;
         let delta = Delta::parse(&app.commit, &first)?;
         let commit = Commit::parse(&app.commit, delta.commit)?;
@@ -71,16 +84,12 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
             show(Progress::Fetched(done));
         }
         self.put_in_folders(&commit.root, &came)?;
-        self.disk.save()?;
-
-        let new = self.folder(&[NEW])?;
-        let to = self.folder(place)?;
-        self.disk.rename(new, TREE, to, &version(&app.commit))?;
         let files = self.folder(&[NEW, FILES])?;
         // Files that no folder names, which an honest repository does not send.
         for (name, _) in self.disk.list(files)? {
             self.disk.remove(files, &name)?;
         }
+        let new = self.folder(&[NEW])?;
         self.disk.remove(new, FILES)?;
         self.disk.save()
     }

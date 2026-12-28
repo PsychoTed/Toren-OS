@@ -2,6 +2,7 @@
 //! Everything that the server has, to look at and to search. All of it is fetched at once and searched on this machine, so the
 //! server does not learn what somebody looks for or looks at.
 
+use crate::extension::extensions;
 use crate::{Disk, Error, Kind, PROCESSOR, Packages, Result, Server, VERIFIED, newer};
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -59,12 +60,20 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
             if ids.binary_search(id).is_ok() {
                 out.push_str(&format!("{}\n", toren_shelf::VERIFIED));
             }
-            write(&mut out, toren_shelf::SIZE, app.installed);
-            write(&mut out, toren_shelf::DOWNLOAD, app.download);
+            let manifest = Manifest::new(app.manifest);
+            let (mut size, mut download) = (app.installed, app.download);
+            for part in extensions(manifest) {
+                let name = part.name.strip_prefix("runtime/").unwrap_or_default();
+                if let Some((more, packed)) = runtimes.get(name) {
+                    size = size.saturating_add(*more);
+                    download = download.saturating_add(*packed);
+                }
+            }
+            write(&mut out, toren_shelf::SIZE, size);
+            write(&mut out, toren_shelf::DOWNLOAD, download);
             if let Some(why) = app.end_of_life {
                 write(&mut out, toren_shelf::OVER, why);
             }
-            let manifest = Manifest::new(app.manifest);
             if manifest.get("Extra Data", "uri").is_some() {
                 out.push_str(&format!("{}\n", toren_shelf::INCOMPLETE));
             }

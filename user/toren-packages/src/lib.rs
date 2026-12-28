@@ -7,6 +7,7 @@
 //! | Path | |
 //! |---|---|
 //! | `linux/<id>/<version>/` | An app: `metadata`, what it says about itself, and `files`, which it sees as `/app` |
+//! | `linux/<id>/<version>/extensions/<part>/<version>/` | Which version of a part, that Flathub has apart, is among its files |
 //! | `runtimes/<id>/<branch>/<version>/` | What several apps share: `metadata`, and `files`, which they see as `/usr` |
 //! | `files/share/runtime/locale/<language>/` in both | What they say in the user's language |
 //! | `.new/` | What is being installed. Emptied first by every command that changes something |
@@ -26,6 +27,7 @@
 
 extern crate alloc;
 
+mod extension;
 mod fetch;
 mod icons;
 mod language;
@@ -37,6 +39,7 @@ mod tests;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use extension::Extension;
 use language::ENDS;
 pub use language::Untranslated;
 use toren_flatpak::{Checksum, Index, Keys, Manifest, PROCESSOR, Summary, is_name, path, unpack};
@@ -158,6 +161,8 @@ pub struct Installed {
     pub runtime_version: String,
     /// What of the two is there without the user's language, which the server may have.
     pub untranslated: Vec<Untranslated>,
+    /// The app's parts that Flathub has apart from it.
+    pub extensions: Vec<Extension>,
 }
 
 pub struct Packages<'a, S, D> {
@@ -202,10 +207,20 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
                 missing.push((app, place));
             }
         }
+        let own = version(&app.commit);
+        let mut extensions = Vec::new();
+        for extension in self.extensions_of(id, &own, manifest)? {
+            if let Some(new) = list.find(&extension.name)?
+                && version(&new.commit) != extension.version
+            {
+                extensions.push((extension, new));
+            }
+        }
         let needed = missing.iter().map(|(app, _)| app.installed);
+        let needed = needed.chain(extensions.iter().map(|(_, new)| new.installed));
         let needed = needed.fold(self.spare, u64::saturating_add);
         let free = self.disk.free()?;
-        if !missing.is_empty() && needed > free {
+        if !(missing.is_empty() && extensions.is_empty()) && needed > free {
             return Err(Error::NoSpace(needed.saturating_sub(free)));
         }
         if missing.iter().any(|(_, place)| *place == app_place) {
@@ -220,7 +235,10 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
             self.keep_only(place, &version(&app.commit))?;
         }
         self.remove_unused_runtimes()?;
-        let mut is_new = !missing.is_empty();
+        for (extension, new) in &extensions {
+            self.extend(id, &own, extension, new, show)?;
+        }
+        let mut is_new = !(missing.is_empty() && extensions.is_empty());
         let mut apps = self.installed()?;
         apps.retain(|app| app.id == id);
         for what in apps.iter().flat_map(|app| &app.untranslated) {
@@ -262,11 +280,15 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
             return Ok(found);
         };
         for (id, _) in self.disk.list(apps)? {
-            let Some(app) = self.disk.lookup(apps, &id)? else {
-                continue;
+            let versions = match self.find_folder(&[APPS], &id)? {
+                Some(app) => self.disk.list(app)?,
+                None => continue,
             };
-            for (version, _) in self.disk.list(app)? {
-                let runtime = self.runtime_of(app, &version)?;
+            for (version, _) in versions {
+                let manifest = self.manifest_of(&id, &version)?;
+                let manifest = Manifest::new(&manifest);
+                let extensions = self.extensions_of(&id, &version, manifest)?;
+                let runtime = manifest.runtime().unwrap_or_default().into();
                 let id = id.clone();
                 found.push(Installed {
                     id,
@@ -274,6 +296,7 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
                     runtime,
                     runtime_version: String::new(),
                     untranslated: Vec::new(),
+                    extensions,
                 });
             }
         }
@@ -293,12 +316,11 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
         Ok(found)
     }
 
-    fn runtime_of(&mut self, app: Node, version: &str) -> Result<String> {
-        let folder = self.disk.lookup(app, version)?.ok_or(GONE)?;
-        let file = self.disk.lookup(folder, "metadata")?.ok_or(GONE)?;
+    fn manifest_of(&mut self, id: &str, version: &str) -> Result<String> {
+        let file = self.find_folder(&[APPS, id, version], "metadata")?;
+        let file = file.ok_or(GONE)?;
         let text = self.disk.read(file, INDEX_MAX)?;
-        let text = String::from_utf8(text).map_err(|_| GONE)?;
-        Ok(Manifest::new(&text).runtime().unwrap_or_default().into())
+        String::from_utf8(text).map_err(|_| GONE)
     }
 
     /// The version of a runtime that is there, or nothing.
@@ -407,13 +429,17 @@ fn append(all: &mut Vec<u8>, piece: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// How much there is to fetch if the list has a newer version of the app or of its runtime, or what one of them lacks in the
+/// How much there is to fetch if the list has a newer version of the app, of its parts or of its runtime, or what one of them lacks in the
 /// user's language. One that is no longer in the list stays as it is.
 pub(crate) fn newer(list: &(Checksum, Vec<u8>), app: &Installed) -> Result<Option<u64>> {
     let list = Summary::parse(&list.0, &list.1)?;
-    let mut bytes = None;
+    let app_name = format!("app/{}/{PROCESSOR}/stable", app.id);
+    let is_new = list
+        .find(&app_name)?
+        .is_some_and(|new| version(&new.commit) != app.version);
+    let mut bytes = extension::newer(&list, &app.extensions, is_new)?;
     for (name, own) in [
-        (format!("app/{}/{PROCESSOR}/stable", app.id), &app.version),
+        (app_name, &app.version),
         (format!("runtime/{}", app.runtime), &app.runtime_version),
     ] {
         if let Some(found) = list.find(&name)?
