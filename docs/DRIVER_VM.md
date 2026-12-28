@@ -197,7 +197,7 @@ and the guest starts at boot with its 64 MiB ([ADR-0067](adr/0067-lending-a-netw
 
 ### Less protected
 
-A card is lent also where nothing shields it fully (ADR-0067, the amendment). The installer says so and asks; `security` and `hwinfo` show it.
+A card is lent also where nothing shields it fully (ADR-0067, the amendment). The installer says so and asks; the network panel on the desktop, `security` and `hwinfo` show it.
 
 * **No IOMMU for the card:** it uses real addresses. The guest's memory is then 64 MiB that the kernel has set aside below 3.25 GiB, at the same address
   inside the guest (`guest-memory`; `user/vm-host/src/boot.rs` puts Linux there), except for the first MiB. It is kept for the next guest and never given back.

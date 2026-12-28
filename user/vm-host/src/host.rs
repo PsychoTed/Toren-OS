@@ -301,6 +301,10 @@ pub fn run(start: Startup<'_>) -> u32 {
         .args()
         .split_once(" memory=")
         .unwrap_or((start.args(), ""));
+    let (purpose, exposed) = match purpose.strip_suffix(" exposed") {
+        Some(purpose) => (purpose, true),
+        None => (purpose, false),
+    };
     let own_memory = u64::from_str_radix(at, 16)
         .ok()
         .zip(start.capability("guest-memory"));
@@ -317,6 +321,7 @@ pub fn run(start: Startup<'_>) -> u32 {
         own_memory,
         &mut held,
         purpose,
+        exposed,
     ) {
         Ok(()) => 0,
         // No virtualization, or turned off in the firmware. Not a fault.
@@ -368,6 +373,7 @@ fn host(
     own_memory: Option<(u64, Handle)>,
     held: &mut Held<'_>,
     args: &str,
+    exposed: bool,
 ) -> Result<(), Failure> {
     let check = args == "check";
     let bell = Notification::create()?;
@@ -377,7 +383,7 @@ fn host(
         network: service.map(|service| Network::new(service, wake)),
         usb: usb.map(|drivers| Usb::new(drivers, wake)).transpose()?,
         wifi: wifi
-            .map(|clients| Wifi::new(clients, wake, secrets, args == "again"))
+            .map(|clients| Wifi::new(clients, wake, secrets, args == "again", exposed))
             .transpose()?,
         firmware: Firmware::new(match firmware {
             Some(archive) => image(archive, FIRMWARE_VA)?,

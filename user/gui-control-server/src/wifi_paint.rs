@@ -6,7 +6,7 @@ use crate::i18n::text;
 use crate::rect::Rect;
 use crate::trusted_colors::TRUSTED;
 use crate::trusted_paint;
-use crate::wifi_view::{HEAD, Hit, Name, Page, Panel, ROW, protocol::NAME_MAX};
+use crate::wifi_view::{HEAD, Hit, Name, Page, Panel, ROW, WARNING, protocol::NAME_MAX};
 use libtoren::Error;
 
 /// One letter of the font, at most: the space between two texts.
@@ -88,7 +88,7 @@ pub fn draw(display: &Display, panel: &Panel, place: Rect) -> Result<(), Error> 
                 }
             }
             if panel.overflows() {
-                let track = height - HEAD - 56;
+                let track = height - HEAD - panel.foot();
                 let (start, length) = panel.view();
                 let bar = x + width - 7;
                 display.fill_rect(bar, top, 3, track, TRUSTED.surface_raised)?;
@@ -120,6 +120,10 @@ pub fn draw(display: &Display, panel: &Panel, place: Rect) -> Result<(), Error> 
         }
     }
 
+    if let Some(warning) = panel.warning() {
+        let at = y + height - 53 - WARNING;
+        line(left, at, room, text(warning), TRUSTED.text_bright);
+    }
     if let Some(note) = panel.note() {
         line(left, y + height - 53, room, text(note), TRUSTED.text_bright);
     }

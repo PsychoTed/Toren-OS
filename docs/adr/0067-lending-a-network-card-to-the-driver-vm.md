@@ -252,7 +252,9 @@ disturb that part, and for example see what you type. `hwinfo` says which."
 Toren cannot tell for certain whether an IOMMU is missing or only off, so the text claims neither. `security`, `hwinfo` and the log say what is missing on the running
 system.
 
-**Not built yet:** the same notice on the desktop, for Toren started from USB without installing, and the choice in Settings. **Not tried yet** on a real
+On the desktop the panel under the network icon says it too, for as long as it is so. That is also what someone sees who starts Toren from USB without installing it.
+
+**Not built yet:** the choice in Settings, after the installation. **Not tried yet** on a real
 computer, only in QEMU.
 
 ### Tests

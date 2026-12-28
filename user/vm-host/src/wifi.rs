@@ -24,6 +24,8 @@ pub struct Wifi {
     on_its_own: bool,
     /// The frames take a cable.
     pub cable: bool,
+    /// Nothing shields a card of the guest fully.
+    exposed: bool,
 }
 
 impl Wifi {
@@ -32,6 +34,7 @@ impl Wifi {
         wake: Notification,
         secrets: Option<Handle>,
         again: bool,
+        exposed: bool,
     ) -> Result<Self, Error> {
         let clients = Endpoint(clients);
         clients.bind(Some((wake, 1)))?;
@@ -43,6 +46,7 @@ impl Wifi {
             place: None,
             on_its_own: false,
             cable: false,
+            exposed,
         })
     }
 
@@ -232,7 +236,9 @@ impl Wifi {
             Some((wp::STATUS, [])) => byte(self.login.status()),
             Some((wp::STATE, [])) => {
                 let name = self.login.network();
-                reply[0] = self.login.status() | if self.cable { wp::CABLE } else { 0 };
+                let cable = if self.cable { wp::CABLE } else { 0 };
+                let exposed = if self.exposed { wp::EXPOSED } else { 0 };
+                reply[0] = self.login.status() | cable | exposed;
                 reply[1..=name.len()].copy_from_slice(name);
                 Some(1 + name.len())
             }

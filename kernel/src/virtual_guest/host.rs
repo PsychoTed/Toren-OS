@@ -200,6 +200,10 @@ fn start(args: &str) -> Option<Result<Arc<crate::process::Process>, StartError>>
         }
     }
     let mut arguments = alloc::string::String::from(args);
+    // For the desktop, which tells the user.
+    if cards.iter().any(|(address, ..)| pci::exposure(*address).is_some()) {
+        arguments.push_str(" exposed");
+    }
     if let Some((phys, memory)) = place {
         use core::fmt::Write;
         let _ = write!(arguments, " memory={phys:x}");

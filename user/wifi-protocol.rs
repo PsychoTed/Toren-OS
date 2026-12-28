@@ -27,13 +27,15 @@ pub const LOOK: u32 = 7;
 /// point nearby chose the names, and the list comes through Linux: nothing in it is certain.
 pub const NEARBY: u32 = 8;
 
-/// Empty. Reply: a status as for [`STATUS`], with [`CABLE`] added if that is so, then the name of the network that it is about: the one that was asked for
+/// Empty. Reply: a status as for [`STATUS`], with [`CABLE`] and [`EXPOSED`] added if they are so, then the name of the network that it is about: the one that was asked for
 /// last, unless it was left or its password was wrong.
 pub const STATE: u32 = 9;
 
 /// Added to the status in a reply to [`STATE`]: Linux passes on the frames of a wired card with a cable, whether or not a
 /// Wi-Fi network is joined.
 pub const CABLE: u8 = 0x80;
+/// Added there too: nothing shields a network card of the driver VM fully (ADR-0067, the amendment).
+pub const EXPOSED: u8 = 0x40;
 
 pub const NO_LOGIN: u8 = 0;
 pub const PASSWORD_LOGIN: u8 = 1;

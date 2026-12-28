@@ -103,6 +103,7 @@ wifi-no-card = Aucune carte Wi-Fi utilisable par Toren
 wifi-lost = La connexion a été perdue
 wifi-idle = Non connecté
 wifi-cable = Le câble réseau est utilisé.
+wifi-less-protected = La carte réseau est moins protégée ici.
 wifi-searching = Recherche de réseaux...
 wifi-none = Aucun réseau à portée
 wifi-search = Rechercher
