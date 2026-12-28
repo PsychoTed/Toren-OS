@@ -244,6 +244,9 @@ pub trait Host {
     fn set_program(&mut self, window: Window, name: &str);
     /// The limits for the size, in the program's units. 0 for none.
     fn set_limits(&mut self, window: Window, least: (u32, u32), most: (u32, u32));
+    /// The program draws the title bar with the buttons itself, or does not after all. Before the window has something
+    /// to show. Without this it wants one from the host.
+    fn draws_own_bar(&mut self, window: Window, own: bool);
     fn wish(&mut self, window: Window, wish: Wish);
     /// The program put something in the clipboard, or took it away. All programs, also this one, are to hear it with
     /// [`Client::set_clipboard`], and the one that had something there before with [`Client::lose_clipboard`].

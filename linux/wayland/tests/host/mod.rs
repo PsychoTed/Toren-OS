@@ -75,6 +75,7 @@ impl Drop for Mapped {
 pub struct Shown {
     pub title: String,
     pub program: String,
+    pub own_bar: bool,
     pub width: u32,
     pub height: u32,
     pub pixels: Vec<u32>,
@@ -167,6 +168,10 @@ impl Host for Windows {
 
     fn set_program(&mut self, window: Window, name: &str) {
         self.get(window).program = name.into();
+    }
+
+    fn draws_own_bar(&mut self, window: Window, own: bool) {
+        self.get(window).own_bar = own;
     }
 
     fn set_limits(&mut self, window: Window, _: (u32, u32), _: (u32, u32)) {

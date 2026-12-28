@@ -7,7 +7,7 @@ The programs are on the Toren partition: `linux-window` of linux/tests/programs,
 `weston-simple-shm`, a real one with the usual library for windows. Checked are the pictures, that a part of one can
 change, that the program hears of the mouse and the keyboard, a menu, more windows than there is room for, the buttons to close
 and to maximize, that the windows go with their program, and that an open one follows another display scale. With `gtk` it is
-`linux-gtk`, a program with GTK 4: typing, a drop-down list, a button, and the window's own button to close it. Then the Linux terminal `foot`, with a program in it that
+`linux-gtk`, a program with GTK 4: typing, a drop-down list, a button, and the window's button to close it. Then the same with a title bar of its own, where Toren draws none. Then the Linux terminal `foot`, with a program in it that
 reads a line and hears of Ctrl+C. Exit status 0 if all of it was seen; QEMU is stopped at the end in either case.
 """
 import re
@@ -44,6 +44,9 @@ CLOSE, MAXIMIZE, BAR = 23, 57, 20
 BEFORE, TYPED, PRESSED_BUTTON, FIELD_TEXT, LIST, LIST_MENU, BUTTON = [
     bytes.fromhex(c) for c in ("205070", "207030", "702050", "e0d010", "e08010", "8040c0", "c02020")]
 GTK_WIDTH = 400
+# Its own title bar, and the middle of the buttons in it, from the right edge and the top.
+OWN_BAR = bytes.fromhex("3060c0")
+OWN_CLOSE, OWN_MAXIMIZE, OWN_BAR_MIDDLE = 22, 60, 24
 # The colours of linux/tests/programs/colours.rs in a Linux terminal: at first, after a line and after Ctrl+C.
 WAITS, READ, INTERRUPTED = [bytes.fromhex(c) for c in ("402090", "904010", "109060")]
 # The compositor shows what was sent to it well within this many seconds.
@@ -191,6 +194,30 @@ def test_gtk(toren):
     # The only bar is Toren's, right above the text field.
     toren.click(left + GTK_WIDTH - CLOSE, top - BAR)
     toren.wait_until("The window closed", lambda s: s.count(PRESSED_BUTTON) == 0)
+
+    toren.type_line("linux /linux/bin/linux-gtk bar")
+
+    def own_bar(width):
+        """Where the bar begins. Its corners are square: the round ones are the desktop's."""
+        return lambda s: next(s.rows(OWN_BAR, width), None)
+
+    x, y = toren.wait_until("A window with a title bar of its own", own_bar(GTK_WIDTH))
+    # It is where Toren's bar was over the other window, so Toren draws none.
+    if y > top - BAR:
+        raise AssertionError(f"the bar is at {x}, {y}, and the other window was at {left}, {top}")
+    toren.move(x + 100, y + OWN_BAR_MIDDLE)
+    toren.send("mouse_button 1")
+    # The program sees a drag when the mouse has moved a little, and then asks for the window to follow.
+    toren.move(x + 130, y + OWN_BAR_MIDDLE)
+    time.sleep(1)
+    toren.move(x + 130, y + OWN_BAR_MIDDLE + 50)
+    toren.send("mouse_button 0")
+    x, y = toren.wait_until("The bar moves it", lambda s: (at := own_bar(GTK_WIDTH)(s)) and at[1] > y + 20 and at)
+    toren.click(x + GTK_WIDTH - OWN_MAXIMIZE, y + OWN_BAR_MIDDLE)
+    x, y = toren.wait_until("Its button makes it large", own_bar(2 * GTK_WIDTH))
+    width = toren.look().width
+    toren.click(width - x - OWN_CLOSE, y + OWN_BAR_MIDDLE)
+    toren.wait_until("Its button closes it", lambda s: s.count(OWN_BAR) == 0)
 
     # The terminal has the keyboard again.
     toren.type_line("linux /linux/bin/foot -c /dev/null /bin/linux-colours")

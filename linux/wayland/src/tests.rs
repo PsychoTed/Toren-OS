@@ -71,6 +71,11 @@ impl Host for Log {
         self.lines.push(format!("program {name}"));
     }
 
+    fn draws_own_bar(&mut self, window: Window, own: bool) {
+        self.known(window);
+        self.lines.push(format!("own bar {own}"));
+    }
+
     fn set_limits(&mut self, window: Window, least: (u32, u32), most: (u32, u32)) {
         self.known(window);
         self.lines.push(format!("limits {least:?} {most:?}"));
@@ -869,9 +874,48 @@ fn wishes_and_limits() {
     assert_eq!(s.lines(), wanted);
     s.events();
     s.send(DECORATIONS, 1, &[FREE, TOPLEVEL]);
+    // The window has no picture yet, so the program can choose. Without a wish the bar is Toren's.
     s.send(FREE, 1, &[1]);
-    // The frame is always Toren's.
-    assert_eq!(s.events(), [(FREE, 0, vec![2]), (FREE, 0, vec![2])]);
+    s.send(FREE, 2, &[]);
+    s.send(FREE, 1, &[1]);
+    let modes = [2, 1, 2, 1].map(|mode| (FREE, 0, vec![mode]));
+    assert_eq!(s.events(), modes);
+    let lines = ["own bar true", "own bar false", "own bar true"];
+    assert_eq!(s.lines(), lines);
+    // One on the screen keeps what it has.
+    s.send(SURFACE, 1, &[BUFFER, 0, 0]);
+    s.send(SURFACE, 6, &[]);
+    s.lines();
+    s.events();
+    s.send(FREE, 1, &[2]);
+    assert_eq!(s.events(), [(FREE, 0, vec![1])]);
+    assert_eq!(s.lines(), [""; 0]);
+}
+
+/// As GTK does it: before the window is one.
+#[test]
+fn a_program_with_a_title_bar_of_its_own() {
+    let mut s = Session::bound();
+    let bind = |e: &mut Event<'_>| {
+        e.uint(9);
+        e.string("org_kde_kwin_server_decoration_manager");
+        e.uint(1);
+        e.uint(FREE);
+    };
+    s.try_send(REGISTRY, 0, bind).unwrap();
+    s.send(FREE, 0, &[FREE + 1, SURFACE]);
+    s.events();
+    s.send(FREE + 1, 1, &[1]);
+    assert_eq!(s.events(), [(FREE + 1, 0, vec![1])]);
+    s.send(SHELL, 2, &[XDG, SURFACE]);
+    s.send(XDG, 1, &[TOPLEVEL]);
+    s.send(SURFACE, 6, &[]);
+    assert_eq!(s.lines(), ["open", "own bar true"]);
+    s.events();
+    // The corners are the desktop's, so it hears that all edges are taken.
+    s.client.configure(SURFACE, 400, 300, States::ACTIVE);
+    let size = vec![400, 300, 5 * 4, 4, 5, 6, 7, 8];
+    assert_eq!(s.events()[0], (TOPLEVEL, 0, size));
 }
 
 #[test]
@@ -888,10 +932,12 @@ fn who_draws_the_frame_in_the_older_protocol() {
     // Before there is any window.
     assert_eq!(s.events(), [(FREE, 0, vec![2])]);
     s.send(FREE, 0, &[FREE + 1, SURFACE]);
-    // Neither none nor the program's own.
+    // Not none, but the program's own.
     s.send(FREE + 1, 1, &[0]);
     s.send(FREE + 1, 1, &[1]);
-    assert_eq!(s.events(), vec![(FREE + 1, 0, vec![2]); 3]);
+    s.send(FREE + 1, 1, &[2]);
+    let modes = [2, 2, 1, 2].map(|mode| (FREE + 1, 0, vec![mode]));
+    assert_eq!(s.events(), modes);
     s.send(FREE + 1, 0, &[]);
     assert_eq!(s.refused(FREE, 0, &[FREE + 1, SHM]), (1, 0));
 }
