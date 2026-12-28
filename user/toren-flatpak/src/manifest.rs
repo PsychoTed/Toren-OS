@@ -37,6 +37,34 @@ impl<'k> Search<'k> {
     }
 }
 
+/// What to start an app's program `command` with so that it opens a file, from the `Exec` line of its desktop file. The word
+/// `file` stands for the file. `None`: the app opens no files.
+///
+/// Written from the [desktop entry specification](https://specifications.freedesktop.org/desktop-entry-spec/latest/exec-variables.html).
+pub fn file_arguments<'a>(
+    exec: &'a str,
+    command: &str,
+    file: &'a str,
+) -> Option<impl Iterator<Item = &'a str> + use<'a>> {
+    let is_file = |word: &str| matches!(word, "%f" | "%F" | "%u" | "%U");
+    let mut words = exec.split_whitespace();
+    let first = words.next()?;
+    if !words.clone().any(is_file) {
+        return None;
+    }
+    // Quoted words, and a line that starts something else first, which the app's own command does too.
+    let is_plain =
+        !exec.contains(['"', '\'', '\\', '`', '$']) && first.rsplit('/').next() == Some(command);
+    let others =
+        words.filter(move |word| is_plain && (is_file(word) || !word.starts_with(['%', '@'])));
+    let alone = (!is_plain).then_some(file);
+    Some(
+        others
+            .map(move |word| if is_file(word) { file } else { word })
+            .chain(alone),
+    )
+}
+
 impl<'a> Manifest<'a> {
     pub fn new(text: &'a str) -> Self {
         Manifest(text)
@@ -80,6 +108,30 @@ impl<'a> Manifest<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_gets_its_file_where_its_desktop_file_says() {
+        let words = |exec, command| {
+            file_arguments(exec, command, "%f").map(|words| words.collect::<Vec<_>>().join(" "))
+        };
+        for (exec, expected) in [
+            ("edit %U", Some("%f")),
+            ("/app/bin/edit --new %F %i %c", Some("--new %f")),
+            (
+                "/usr/bin/flatpak run --command=edit a.b.C @@u %U @@",
+                Some("%f"),
+            ),
+            ("edit", None),
+            ("edit --new-window", None),
+            ("", None),
+            // The words cannot be told apart with certainty, or belong to something else.
+            ("edit \"a b\" %f", Some("%f")),
+            ("env A=B edit %f", Some("%f")),
+            ("edit --file=%f", None),
+        ] {
+            assert_eq!(words(exec, "edit").as_deref(), expected, "{exec}");
+        }
+    }
 
     /// As in the editor of GNOME, whose name comes after 4 KB of names in other languages.
     #[test]

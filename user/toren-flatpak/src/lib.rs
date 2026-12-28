@@ -38,7 +38,7 @@ mod xml;
 
 pub use catalogue::{Condenser, seal, whole};
 pub use loose::LooseFile;
-pub use manifest::Manifest;
+pub use manifest::{Manifest, file_arguments};
 pub use object::{Checksum, Commit, FileInfo, Kind};
 pub use signature::Keys;
 pub use summary::{App, Apps, Index, PROCESSOR, Summary, app_id, is_name, unpack};

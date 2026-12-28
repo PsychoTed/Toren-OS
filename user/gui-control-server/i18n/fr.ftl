@@ -86,6 +86,7 @@ app-stopped-unexpectedly = { $app } s'est arrêté de manière inattendue
 
 linux-app-starting = { $app } démarre
 linux-app-running = { $app } est déjà en cours d'exécution
+linux-app-one-file = { $app } est ouvert et n'accepte pas d'autre fichier. Fermez-le, puis ouvrez le fichier
 linux-app-full = { $app } ne peut pas démarrer : quatre applis installées sont déjà ouvertes
 linux-app-gone = { $app } n'est plus installé
 linux-app-failed = { $app } n'a pas pu démarrer

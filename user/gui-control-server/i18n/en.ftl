@@ -87,6 +87,7 @@ app-stopped-unexpectedly = { $app } stopped unexpectedly
 # An installed Linux program that did not start from the Apps menu (ADR-0065).
 linux-app-starting = { $app } is starting
 linux-app-running = { $app } is already running
+linux-app-one-file = { $app } is open and takes no more files. Close it first, then open the file
 linux-app-full = { $app } cannot start: four installed apps run already
 linux-app-gone = { $app } is no longer installed
 linux-app-failed = { $app } could not be started

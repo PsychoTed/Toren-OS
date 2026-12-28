@@ -219,7 +219,7 @@ pub struct Picker {
     /// from a file now.
     can_start: bool,
     /// That worker is there: it knows the Windows programs.
-    has_programs: bool,
+    has_openers: bool,
 }
 
 impl Picker {
@@ -236,7 +236,7 @@ impl Picker {
             pages: [None; PAGES],
             opening: None,
             can_start: false,
-            has_programs: false,
+            has_openers: false,
         }
     }
 
@@ -431,7 +431,7 @@ impl Picker {
                 return Err(Rejection::PickerBusy);
             }
             let own = crate::apps::opener(self.staged.get().name);
-            if own.is_none() && !self.has_programs {
+            if own.is_none() && !self.has_openers {
                 return Err(Rejection::NoApp);
             }
         }
@@ -443,10 +443,10 @@ impl Picker {
         self.can_start = can;
     }
 
-    /// Whether there may be Windows programs. Without them Toren's own app opens a file, or none does, and
+    /// Whether there may be installed apps that open files. Without them Toren's own app opens a file, or none does, and
     /// nobody is asked.
-    pub fn set_has_programs(&mut self, has: bool) {
-        self.has_programs = has;
+    pub fn set_has_openers(&mut self, has: bool) {
+        self.has_openers = has;
     }
 
     /// What is next for a file from Files, with its path.
@@ -516,7 +516,7 @@ impl Picker {
         if matches!(request.kind, PickKind::OpenInApp | PickKind::OpenWith) {
             let texts = core::mem::replace(&mut self.staged, Texts::NONE);
             let step = match crate::apps::opener(texts.get().name) {
-                Some(index) if !self.has_programs => Step::Start(index),
+                Some(index) if !self.has_openers => Step::Start(index),
                 _ if request.kind == PickKind::OpenWith => Step::List,
                 _ => Step::Look,
             };
@@ -1014,7 +1014,7 @@ mod tests {
             ..EDITOR
         };
         let (open, with) = (PickRequest::open_in_app(), PickRequest::open_with());
-        for (request, name, has_programs, step) in [
+        for (request, name, has_openers, step) in [
             // Without programs there is nothing to choose from.
             (open, "a.xyz", false, None),
             (with, "a.xyz", false, None),
@@ -1022,7 +1022,7 @@ mod tests {
             (open, "a.png", true, Some(Step::Look)),
             (with, "a.png", true, Some(Step::List)),
         ] {
-            picker.set_has_programs(has_programs);
+            picker.set_has_openers(has_openers);
             let texts = PickTexts {
                 name,
                 ..PickTexts::NONE

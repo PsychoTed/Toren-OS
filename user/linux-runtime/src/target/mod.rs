@@ -193,6 +193,7 @@ extern "C" fn begin(startup: u64) -> ! {
     let is_wine = is_app && wine::is_wine(&name);
     let mut locale = None;
     let wine_args;
+    let document;
     if is_app {
         locale = app::locale(&mut files, language);
         let mut machine = [0; 16];
@@ -223,6 +224,15 @@ extern "C" fn begin(startup: u64) -> ! {
             }
             wine_args = wine::arguments(&args, wine::colours(colours).is_some());
             args = wine_args.iter().map(Vec::as_slice).collect();
+        } else {
+            // The file that the app is to open. One for an app that runs is not for the programs that it starts.
+            let own = linux_image::input::FILE.as_bytes();
+            if let Some(arg) = args.iter_mut().find(|arg| **arg == own) {
+                document = input.take_document();
+                if let Some(document) = &document {
+                    *arg = document.path();
+                }
+            }
         }
     } else {
         // Programs count on it. Whether it can be made matters only to those that use it.

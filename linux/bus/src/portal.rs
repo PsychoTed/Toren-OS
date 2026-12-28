@@ -17,6 +17,8 @@ use super::*;
 pub(crate) const NAME: &str = "org.freedesktop.portal.Desktop";
 pub(crate) const PLACE: &str = "/org/freedesktop/portal/desktop";
 pub(crate) const CHOOSER: &str = "org.freedesktop.portal.FileChooser";
+/// Where a running app hears of files to open, from the [desktop entry specification](https://specifications.freedesktop.org/desktop-entry-spec/latest/dbus.html).
+pub(crate) const APPLICATION: &str = "org.freedesktop.Application";
 pub(crate) const REQUEST: &str = "org.freedesktop.portal.Request";
 /// Of the file chooser, as it is documented.
 const VERSION: u32 = 4;
@@ -82,6 +84,8 @@ pub struct Portal {
     open: Vec<Open>,
     /// Those that the caller has not seen yet.
     new: VecDeque<Question>,
+    /// The number of the last call that gave the app a file, until there is an answer, and then whether it took it.
+    given: Option<(u32, Option<bool>)>,
 }
 
 impl Portal {
@@ -94,6 +98,7 @@ impl Portal {
             count: 0,
             open: Vec::new(),
             new: VecDeque::new(),
+            given: None,
         };
         let digits = format!("{}", bus.user);
         let digits: String = digits.bytes().map(|b| format!("{b:02x}")).collect();
@@ -152,6 +157,35 @@ impl Portal {
                 }
             }
         }
+    }
+
+    /// Have the running app `id` open the file at `path`. `false`: none of its programs has that name now.
+    pub fn open_file(&mut self, bus: &mut Bus, id: &str, path: &[u8]) -> bool {
+        if !is_name(id) || bus.owner(id).is_none() {
+            return false;
+        }
+        let mut values = Values {
+            types: "asa{sv}".into(),
+            ..Values::default()
+        };
+        values.values.array(4, |list| list.string(&uri(path)));
+        values.values.array(8, |_| {});
+        let header = Header {
+            kind: CALL,
+            path: Some(format!("/{}", id.replace('.', "/").replace('-', "_"))),
+            interface: Some(APPLICATION.into()),
+            member: Some("Open".into()),
+            destination: Some(id.into()),
+            ..Header::default()
+        };
+        self.send(bus, header, values);
+        self.given = Some((self.serial, None));
+        true
+    }
+
+    /// Whether the app took the last file, once it has said so.
+    pub fn has_taken(&self) -> Option<bool> {
+        self.given?.1
     }
 
     /// Whether there is one that the caller has not seen.
@@ -216,6 +250,11 @@ impl Portal {
             return;
         }
         if header.kind != CALL {
+            if let Some((serial, taken)) = &mut self.given
+                && header.reply_to == Some(*serial)
+            {
+                *taken = Some(header.kind == RETURN);
+            }
             return;
         }
         let answer = self.call(from, header, body);

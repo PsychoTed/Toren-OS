@@ -16,8 +16,9 @@ use core::fmt::Write;
 use libtoren::wire::MAX_MESSAGE;
 use libtoren::{Error, ExitStatus, KILL_ON_CLOSE, OwnedHandle, SpawnGrant, launch, rights};
 use libtoren::{Handle, process_label, process_spawn};
+use linux_image::input::FILE;
 use linux_image::places::{APP, HOME, RUNTIME};
-use manifest::{Manifest, Search};
+use manifest::{Manifest, Search, file_arguments};
 use toren_gui_proto::installed::{Ending, Name};
 use toren_net::{protocol as np, why};
 
@@ -160,6 +161,8 @@ pub(super) struct App<'a> {
     pub begin: Option<&'a OwnedHandle>,
     /// The worker can bring files to it with this key while it runs ([`bring`]).
     pub picks: Option<&'a PickKey>,
+    /// A file of the user's for it to open, with `picks`, and the app's id.
+    pub document: Option<(Handle, &'a str)>,
 }
 
 /// As in the file service's `TREE_PICKS`.
@@ -171,15 +174,28 @@ fn take_picks(tree: Handle, key: &PickKey) -> Result<(), Failed> {
     ask(tree, &mut buf, protocol::TREE_PICKS, [key, &[]]).map(drop)
 }
 
-/// Bring a file that the user chose to the app that has this key: the number of the folder in `/picked` where it finds it, and
-/// which ending its name has.
+/// Where an app finds a file that was brought to it.
+pub(super) struct Brought {
+    /// Of the folder in `/picked`.
+    pub number: u32,
+    pub path: Arguments,
+    /// Which ending its name has.
+    pub ending: Option<Ending>,
+}
+
+/// Bring a file that the user chose to the app that has this key.
 #[inline(never)]
-pub(super) fn bring(file: Handle, key: &PickKey) -> Result<(u32, Option<Ending>), Failed> {
+pub(super) fn bring(file: Handle, key: &PickKey) -> Result<Brought, Failed> {
     let mut buf = [0; MAX_MESSAGE];
     let (reply, _) = ask(file, &mut buf, protocol::PICKED_FILE, [key, &[]])?;
     let (number, name) = reply.split_first_chunk().ok_or(Error::InvalidArgument)?;
-    let name = core::str::from_utf8(name).unwrap_or_default();
-    Ok((u32::from_le_bytes(*number), Ending::of(name)))
+    let name = core::str::from_utf8(name).map_err(|_| Failed::File(protocol::ERR_INVALID_NAME))?;
+    let number = u32::from_le_bytes(*number);
+    Ok(Brought {
+        number,
+        path: text(format_args!("/picked/{number}/{name}"))?,
+        ending: Ending::of(name),
+    })
 }
 
 /// Where the app `id` has its own folder.
@@ -321,6 +337,7 @@ impl Shell {
                 args,
                 begin: None,
                 picks: None,
+                document: None,
             };
             Ok((self.start_app(app, &keyboard, None)?, keyboard))
         });
@@ -343,51 +360,77 @@ impl Shell {
     /// has one there. `app`: where it is.
     #[inline(never)]
     pub(super) fn name_of(&self, id: &str, app: &str, language: &str) -> Name {
-        /// How far to look. The names in other languages can come first. One of GNOME's files has 23 KB.
-        const FAR: u64 = 64 * 1024;
-        let mut buf = [0; MAX_MESSAGE];
-        let path = text(format_args!("{app}/files/share/applications/{id}.desktop"));
         let key = text(format_args!("Name[{language}]"));
+        let key = key.as_ref().map_or("", Arguments::as_str);
         let mut own = None;
-        let translated = self.tfs.zip(path.ok()).and_then(|(tfs, path)| {
-            let key = key.as_ref().ok()?;
-            let mut name = Search::new("Desktop Entry", "Name");
-            let mut translated = Search::new("Desktop Entry", key.as_str());
-            let mut at = 0;
-            while at < FAR {
-                let request = [&at.to_le_bytes(), path.as_str().as_bytes()];
-                let (reply, _) = ask(tfs, &mut buf, protocol::READ, request).ok()?;
-                let (size, part) = reply.split_first_chunk()?;
-                let part = part.utf8_chunks().next()?.valid();
-                // The next part starts with a whole line.
-                let end = match at + part.len() as u64 >= u64::from_le_bytes(*size) {
-                    true => part.len(),
-                    false => part.rfind('\n')? + 1,
-                };
-                let part = part.get(..end)?;
-                if let Some(name) = translated.look(part) {
-                    return Name::clean(name);
-                }
-                if own.is_none() {
-                    own = name.look(part).and_then(Name::clean);
-                }
-                // What has no language is in English.
-                if own.is_some() && language == "en" {
-                    return own;
-                }
-                if end == 0 {
-                    break;
-                }
-                at += end as u64;
+        let mut name = Search::new("Desktop Entry", "Name");
+        let mut translated = Search::new("Desktop Entry", key);
+        let found = self.look_in_entry(id, app, |part| {
+            if let Some(name) = translated.look(part) {
+                return Name::clean(name);
             }
-            None
+            if own.is_none() {
+                own = name.look(part).and_then(Name::clean);
+            }
+            // What has no language is in English.
+            own.filter(|_| language == "en")
         });
         let last = || Name::clean(id.rsplit('.').next()?);
-        translated
+        found
             .or(own)
             .or_else(last)
             .or_else(|| Name::clean(id))
             .unwrap_or(Name::EMPTY)
+    }
+
+    /// The arguments with which the app opens a file, [`FILE`] in its place. `None`: it opens none.
+    #[inline(never)]
+    pub(super) fn file_arguments(&self, id: &str, app: &str) -> Option<Arguments> {
+        let command = about(self.tfs?, app).ok()?.command;
+        let mut exec = Search::new("Desktop Entry", "Exec");
+        self.look_in_entry(id, app, |part| {
+            let words = file_arguments(exec.look(part)?, command.as_str(), FILE);
+            let mut args = Arguments::EMPTY;
+            let written = words.map(|mut words| words.try_for_each(|word| write!(args, "{word} ")));
+            Some(
+                written
+                    .is_some_and(|written| written.is_ok())
+                    .then_some(args),
+            )
+        })
+        .flatten()
+    }
+
+    /// Go through the app's desktop file, whole lines at a time, until `look` has found something.
+    fn look_in_entry<T>(
+        &self,
+        id: &str,
+        app: &str,
+        mut look: impl FnMut(&str) -> Option<T>,
+    ) -> Option<T> {
+        /// How far to look. The names in other languages can come first. One of GNOME's files has 23 KB.
+        const FAR: u64 = 64 * 1024;
+        let mut buf = [0; MAX_MESSAGE];
+        let path = text(format_args!("{app}/files/share/applications/{id}.desktop")).ok()?;
+        let tfs = self.tfs?;
+        let mut at = 0;
+        while at < FAR {
+            let request = [&at.to_le_bytes(), path.as_str().as_bytes()];
+            let (reply, _) = ask(tfs, &mut buf, protocol::READ, request).ok()?;
+            let (size, part) = reply.split_first_chunk()?;
+            let part = part.utf8_chunks().next()?.valid();
+            // The next part starts with a whole line.
+            let end = match at + part.len() as u64 >= u64::from_le_bytes(*size) {
+                true => part.len(),
+                false => part.rfind('\n')? + 1,
+            };
+            let found = look(part.get(..end)?);
+            if found.is_some() || end == 0 {
+                return found;
+            }
+            at += end as u64;
+        }
+        None
     }
 
     pub(super) fn start_app(
@@ -404,12 +447,18 @@ impl Shell {
             args,
             begin,
             picks,
+            document,
         } = app;
         let mut about = about(tfs, app)?;
         about.runtime = installed(tfs, about.runtime)?;
         let folders = folders(tfs, own, app, about.runtime.as_str())?;
         if let Some(key) = picks {
             take_picks(folders[0].handle.handle(), key)?;
+            if let Some((file, id)) = document {
+                let brought = bring(file, key)?;
+                keyboard.give_document(id, brought.path.as_str());
+                self.remember(brought.ending, id);
+            }
         }
         let file = program_file(tfs, app, about.command.as_str())?;
         let name = text(format_args!("/app/bin/{}", about.command.as_str()))?;

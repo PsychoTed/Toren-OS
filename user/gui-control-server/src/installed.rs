@@ -2,7 +2,7 @@
 //! The installed Linux programs that the Apps menu shows (ADR-0065).
 #![forbid(unsafe_code)]
 
-use toren_gui_proto::installed::{ID, NAME, Name, Outcome, WINDOWS, own_id};
+use toren_gui_proto::installed::{ID, NAME, Name, Outcome, own_id};
 
 /// The most apps in the menu.
 pub const MOST: usize = 256;
@@ -14,6 +14,7 @@ struct App {
     at: u16,
     id: u8,
     name: u8,
+    opens: bool,
     icon: Icon,
 }
 
@@ -47,6 +48,7 @@ impl List {
             at: 0,
             id: 0,
             name: 0,
+            opens: false,
             icon: Icon::Unknown,
         }; MOST],
         len: 0,
@@ -56,8 +58,8 @@ impl List {
         (self.used, self.len) = (0, 0);
     }
 
-    /// `false`: there is no room for more.
-    pub fn add(&mut self, id: &str, name: &Name) -> bool {
+    /// `opens`: it opens files. `false`: there is no room for more.
+    pub fn add(&mut self, id: &str, name: &Name, opens: bool) -> bool {
         let at = self.used;
         let Some(app) = self.apps.get_mut(self.len) else {
             return false;
@@ -83,6 +85,7 @@ impl List {
             at: at as u16,
             id: id.len() as u8,
             name: (end - at - id.len()) as u8,
+            opens,
             icon: Icon::Unknown,
         };
         self.used = end;
@@ -147,9 +150,10 @@ impl List {
         self.len
     }
 
-    /// Whether there is a Windows program among them.
-    pub fn has_programs(&self) -> bool {
-        (0..self.len()).any(|app| self.id(app).starts_with(WINDOWS))
+    /// The places of the apps that open files.
+    pub fn openers(&self) -> impl Iterator<Item = usize> + '_ {
+        let all = self.apps[..self.len].iter().enumerate();
+        all.filter(|(_, app)| app.opens).map(|(index, _)| index)
     }
 
     pub fn id(&self, index: usize) -> &str {
@@ -277,6 +281,12 @@ impl Started {
         own.map(|(_, app)| app.0).max()
     }
 
+    /// The id of the app whose windows come with this ticket.
+    pub fn id(&self, ticket: u64) -> Option<&str> {
+        let mut apps = self.apps.iter().filter(|app| app.0 != 0);
+        Some(apps.find(|app| app.0 == ticket)?.1.as_str())
+    }
+
     /// The id of the app that was started last.
     pub fn latest(&self) -> &str {
         let latest = self.apps.iter().max_by_key(|app| app.0);
@@ -293,9 +303,7 @@ impl Started {
 
     /// The id of the app that the window is of.
     pub fn app(&self, window: usize) -> Option<&str> {
-        let ticket = Some(self.windows[window]).filter(|&ticket| ticket != 0)?;
-        let (_, id) = self.apps.iter().find(|app| app.0 == ticket)?;
-        Some(id.as_str())
+        self.id(self.windows[window])
     }
 
     /// The app's windows, a bit each.
@@ -370,20 +378,22 @@ mod tests {
     }
 
     #[test]
-    fn a_list_knows_whether_it_has_windows_programs() {
+    fn a_list_knows_which_apps_open_files() {
         let mut list = Box::new(List::EMPTY);
-        assert!(!list.has_programs());
-        list.add("org.kde.windows.Zoo", &name("Zoo"));
-        assert!(!list.has_programs());
-        list.add("windows.a/A", &name("A"));
-        assert!(list.has_programs());
+        assert_eq!(list.openers().count(), 0);
+        for (id, opens) in [("a.b.D", true), ("a.b.C", false), ("windows.a/A", true)] {
+            list.add(id, &name(id), opens);
+        }
+        list.sort();
+        let openers: Vec<_> = list.openers().map(|app| list.id(app)).collect();
+        assert_eq!(openers, ["a.b.D", "windows.a/A"]);
     }
 
     #[test]
     fn icons_follow_the_apps_and_not_their_places() {
         let mut old = Box::new(List::EMPTY);
-        old.add("b", &name("B"));
-        old.add("c", &name("C"));
+        old.add("b", &name("B"), false);
+        old.add("c", &name("C"), false);
         old.sort();
         assert_eq!(old.without_icon(), Some(0));
         old.set_icon(0, Icon::At(7));
@@ -393,7 +403,7 @@ mod tests {
 
         let mut new = Box::new(List::EMPTY);
         for (id, text) in [("a", "A"), ("b", "B"), ("c", "C")] {
-            new.add(id, &name(text));
+            new.add(id, &name(text), false);
         }
         new.sort();
         new.take_icons(&old);
@@ -404,8 +414,8 @@ mod tests {
         assert_eq!((old.len(), old.id(2), old.name(0)), (3, "c", "A"));
         assert_eq!(icons(&old), icons(&new));
 
-        new.add("windows.npp/a.lnk", &name("D"));
-        new.add("windows.npp/b.lnk", &name("E"));
+        new.add("windows.npp/a.lnk", &name("D"), false);
+        new.add("windows.npp/b.lnk", &name("E"), false);
         let found = ["windows.npp", "windows.npp/b.lnk", "windows.np"].map(|id| new.find(id));
         assert_eq!(found, [Some(3), Some(4), None]);
     }
@@ -474,7 +484,7 @@ mod tests {
             ("b.Notes", "Notes"),
             ("a.Notes", "Notes"),
         ] {
-            assert!(list.add(id, &name(text)));
+            assert!(list.add(id, &name(text), false));
         }
         list.sort();
         let ids: Vec<_> = (0..list.len()).map(|i| list.id(i)).collect();
@@ -488,18 +498,18 @@ mod tests {
     #[test]
     fn only_characters_that_the_font_has() {
         let mut list = Box::new(List::EMPTY);
-        assert!(list.add("a.b", &name("Räknare 计算")));
+        assert!(list.add("a.b", &name("Räknare 计算"), false));
         assert_eq!(list.name(0), "Räknare ??");
     }
 
     #[test]
     fn a_full_list_takes_no_more() {
         let mut list = Box::new(List::EMPTY);
-        let added = (0..MOST + 1).take_while(|i| list.add(&format!("a.b{i}"), &name("B")));
+        let added = (0..MOST + 1).take_while(|i| list.add(&format!("a.b{i}"), &name("B"), false));
         assert_eq!(added.count(), MOST);
         let mut list = Box::new(List::EMPTY);
         let long = "a".repeat(ID);
-        while list.add(&long, &name("B")) {}
+        while list.add(&long, &name("B"), false) {}
         assert_eq!(list.len(), TEXT / (ID + 1));
         assert_eq!((list.id(list.len() - 1), list.name(0)), (&long[..], "B"));
     }

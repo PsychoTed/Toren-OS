@@ -71,6 +71,20 @@ fn ask_screen(server: Endpoint) -> Result<Screen, Error> {
     Screen::decode(message.bytes()).map_err(|_| Error::InvalidArgument)
 }
 
+/// Tell the desktop that the app did not take the file that the user wanted to open.
+pub fn refuse(server: Endpoint) {
+    let mut storage = [0; MAX_ENCODED];
+    let Ok(mut message) = Message::new(&mut storage) else {
+        return;
+    };
+    if let Ok(len) = Request::Refused.encode(message.buffer_mut())
+        && message.set_len(len).is_ok()
+    {
+        // Without a desktop nobody has to know.
+        let _ = server.call(&mut message, Deadline::Never);
+    }
+}
+
 extern "C" fn serve(arg: u64) -> ! {
     let handles = [arg as u32, (arg >> 32) as u32].map(Handle::from_raw);
     let [Ok(server), Ok(events)] = handles else {

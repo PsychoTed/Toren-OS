@@ -27,9 +27,9 @@ use libtoren::wire::MAX_MESSAGE;
 use libtoren::{
     CAPABILITY_SLOTS, Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle,
     clock_get, debug_write, file_time_ns, flags, process_bind, process_kill, process_status,
-    random_fill, rights,
+    random_fill, rights, window,
 };
-use linux_image::input::KEYS;
+use linux_image::input::{self, Input, KEYS};
 use linux_image::places::{GRANTS, MOST};
 use toren_bus::portal::{self, Question};
 use toren_linux::shared::Group;
@@ -38,6 +38,12 @@ use toren_wayland::Layout;
 
 /// In the notification of [`watch`], beside [`KEYS`] from the shell.
 const ENDED: u64 = 4;
+/// How long a running app may take until it can be told of a file: it may just have started. In nanoseconds.
+const STARTS: u64 = 10_000_000_000;
+/// And then to say whether it took it.
+const TAKES: u64 = 60_000_000_000;
+/// How often to look meanwhile.
+const LOOK: u64 = 200_000_000;
 /// The longest request: what may wait, and one call with the most that is written at once.
 const LONGEST: usize = 128 << 10;
 
@@ -97,8 +103,18 @@ pub struct Service {
     pub picks: Option<PickKey>,
     /// The processes know that a program watches files.
     watched: bool,
+    /// A file that the user wants to open with the app, which runs.
+    document: Option<Document>,
     /// Of the keyboard, for windows.
     pub layout: Layout,
+}
+
+struct Document {
+    file: input::Document,
+    /// When it is too late.
+    until: u64,
+    /// The app was told.
+    is_sent: bool,
 }
 
 /// The thread that shows programs' windows.
@@ -148,8 +164,8 @@ pub fn run(startup: &Startup<'_>, requests: Handle) -> ! {
         let (name, target) = app::FROM_COMPUTER;
         group.link_from_run(name, target);
     }
-    let windows = startup.capability("windows").map(Endpoint);
-    let windows = match windows.filter(|_| group.serve(Server::Windows).is_ok()) {
+    let desktop = startup.capability("windows").map(Endpoint);
+    let windows = match desktop.filter(|_| group.serve(Server::Windows).is_ok()) {
         Some(server) => WindowServer::NotStarted(server),
         None => WindowServer::None,
     };
@@ -174,7 +190,23 @@ pub fn run(startup: &Startup<'_>, requests: Handle) -> ! {
         bus,
         picks,
         watched: false,
+        document: None,
         layout,
+    };
+    let input = startup.capability("input").filter(|_| is_app);
+    let input = input.and_then(|input| {
+        let at = window(super::INPUT);
+        // SAFETY: nothing else uses this part of the window, and it is never unmapped. The object is as long as a page, which
+        // has room for an `Input`, whose fields can all be changed by others.
+        unsafe {
+            libtoren::mem_map_object(input, at, true).ok()?;
+            Some(&*(at as *const Input))
+        }
+    });
+    let watched = Watched {
+        events,
+        input,
+        desktop,
     };
     // SAFETY: there is no other thread yet.
     if unsafe { SERVICE.fill(service) }.is_err() {
@@ -183,7 +215,7 @@ pub fn run(startup: &Startup<'_>, requests: Handle) -> ! {
     // SAFETY: there is no other thread yet, and this one never ends.
     let watching = unsafe {
         let entry = linux_watch_entry as *const () as u64;
-        start_thread(2, entry, events.0.raw().into())
+        start_thread(2, entry, &raw const watched as u64)
     };
     let (Ok(()), Ok(pause)) = (watching, new_notification()) else {
         fail("the service cannot start");
@@ -225,25 +257,56 @@ unsafe extern "C" {
 
 /// Wait for everything that is not a request, so that the first thread can wait for those alone: several programs send
 /// thousands in a second.
-extern "C" fn watch(events: u64) -> ! {
-    let Ok(events) = Handle::from_raw(events as u32) else {
-        fail("the service has no notification");
-    };
-    let events = Notification(events);
+extern "C" fn watch(watched: u64) -> ! {
+    // SAFETY: from `run`, which never returns and does not change it.
+    let watched = unsafe { &*(watched as *const Watched) };
+    let mut waits = false;
     loop {
-        let Ok(bits) = events.wait(Deadline::Never) else {
-            fail("the service cannot wait");
+        let deadline = match waits {
+            true => Deadline::At(clock_get().unwrap_or(0).saturating_add(LOOK)),
+            false => Deadline::Never,
         };
+        let bits = match watched.events.wait(deadline) {
+            Ok(bits) => bits,
+            Err(Error::TimedOut) => 0,
+            Err(_) => fail("the service cannot wait"),
+        };
+        // It can have waited for hours.
+        let now = clock_get().unwrap_or(0);
         let mut service = SERVICE.take();
         if bits & KEYS != 0 {
             for place in service.places.values() {
                 let _ = place.wake.signal(CHANGED);
             }
+            if let Some(file) = watched.input.and_then(Input::take_document) {
+                service.document = Some(Document {
+                    file,
+                    until: now.saturating_add(STARTS),
+                    is_sent: false,
+                });
+            }
         }
         if bits & ENDED != 0 {
             service.look_for_ended();
         }
+        let is_taken = service.give_document(now);
+        waits = service.document.is_some();
+        drop(service);
+        // The compositor may be asking for something itself.
+        if is_taken == Some(false)
+            && let Some(desktop) = watched.desktop
+        {
+            windows::refuse(desktop);
+        }
     }
+}
+
+/// What the thread [`watch`] gets.
+struct Watched {
+    events: Notification,
+    /// Where the launcher puts the files that a running app is to open. `None`: this is no app.
+    input: Option<&'static Input>,
+    desktop: Option<Endpoint>,
 }
 
 /// Answer requests for ever. Returns why there is not one more.
@@ -541,6 +604,29 @@ impl Service {
 }
 
 impl Service {
+    /// Have the app open the file that waits. Returns whether it did, once that is known.
+    fn give_document(&mut self, now: u64) -> Option<bool> {
+        let document = self.document.as_mut()?;
+        let taken = match &mut self.bus {
+            Some(bus) if document.is_sent => bus.has_taken(),
+            Some(bus) => {
+                let id = core::str::from_utf8(document.file.id()).unwrap_or_default();
+                if bus.open_file(&mut self.group, id, document.file.path()) {
+                    document.is_sent = true;
+                    document.until = now.saturating_add(TAKES);
+                }
+                None
+            }
+            None => Some(false),
+        };
+        let taken = taken.or((now >= document.until).then_some(false));
+        if taken.is_some() {
+            self.document = None;
+        }
+        self.wake_others();
+        taken
+    }
+
     fn wake_windows(&mut self) {
         if let WindowServer::NotStarted(server) = self.windows {
             match windows::start(server) {

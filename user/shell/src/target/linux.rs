@@ -209,6 +209,12 @@ impl Keyboard {
         (unsafe { &*(self.map.at as *const Input) }, &mut self.writer)
     }
 
+    /// As [`Input::give_document`].
+    pub(super) fn give_document(&self, id: &str, path: &str) -> bool {
+        // SAFETY: as in `parts`.
+        unsafe { &*(self.map.at as *const Input) }.give_document(id, path)
+    }
+
     /// Nobody types to the program.
     pub(super) fn end(&mut self) {
         let (input, writer) = self.parts();
@@ -285,6 +291,15 @@ impl ProgramInput {
         // SAFETY: as in `Keyboard::parts`; `map` lives to the end of this function.
         unsafe { &*(map.at as *const Input) }.set_memory(memory);
         Ok(())
+    }
+
+    /// As [`Input::give_document`], while the app runs.
+    pub(super) fn give_document(&self, id: &str, path: &str) -> Result<bool, Error> {
+        let map = Mapping::object(self.page.handle(), INPUT_AT, true)?;
+        // SAFETY: as above.
+        let is_given = unsafe { &*(map.at as *const Input) }.give_document(id, path);
+        Notification(self.wake.handle()).signal(KEYS)?;
+        Ok(is_given)
     }
 
     /// As [`Keyboard::say`], while the program runs. `false`: it has not read the last ones, and there is no room.
@@ -865,6 +880,9 @@ impl Shell {
         grants.add(named().map(|(name, folder)| own(name, &folder.handle, rights::SEND)));
         // The way to the desktop (ADR-0055), for the service alone, and only if there is one.
         grants.add(windows);
+        // Files for a running app come there.
+        let page = rights::READ | rights::WRITE | rights::MAP;
+        grants.add([own("input", &keyboard.object, page)]);
         let service_process = process_spawn(
             spawner,
             runtime.handle(),
@@ -874,7 +892,6 @@ impl Shell {
             service_line,
         )?;
         let _ = process_label(service_process.handle(), RUNTIME);
-        let page = rights::READ | rights::WRITE | rights::MAP;
         // Without a network service the program runs too, and has no network.
         let net = self.net.zip(reach);
         let net = net.and_then(|(net, reach)| limit(Endpoint(net), reach).ok());

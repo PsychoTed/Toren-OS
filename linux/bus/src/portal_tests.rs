@@ -92,6 +92,48 @@ fn text(list: &mut Writer, name: &str, value: &str) {
 }
 
 #[test]
+fn a_running_app_opens_a_file() {
+    let (mut bus, mut portal, mut app) = start();
+    let id = "org.a-b.Edit";
+    assert!(!portal.open_file(&mut bus, id, b"/picked/1/a"));
+    assert!(!portal.open_file(&mut bus, "no name", b"/picked/1/a"));
+    let mut name = Values::text(id);
+    name.types.push('u');
+    name.values.u32(0);
+    app.call(&mut bus, BUS, (PATH, BUS, "RequestName"), &name);
+    app.messages(&mut bus);
+    for kind in [RETURN, ERROR] {
+        assert!(portal.open_file(&mut bus, id, b"/picked/1/a b"));
+        portal.serve(&mut bus);
+        assert_eq!(portal.has_taken(), None);
+        let messages = app.messages(&mut bus);
+        let (header, body) = &messages[0];
+        assert_eq!(header.path.as_deref(), Some("/org/a_b/Edit"));
+        assert_eq!(header.interface.as_deref(), Some(APPLICATION));
+        assert_eq!(
+            (header.member.as_deref(), &header.signature[..]),
+            (Some("Open"), "asa{sv}")
+        );
+        let mut files = Reader::new(body, header.big);
+        let mut list = files.array(4).unwrap();
+        assert_eq!(list.string(), Some("file:///picked/1/a%20b"));
+        assert!(list.is_empty() && files.array(8).unwrap().is_empty());
+        app.serial += 1;
+        let answer = Header {
+            kind,
+            serial: app.serial,
+            destination: header.sender.clone(),
+            reply_to: Some(header.serial),
+            error: (kind == ERROR).then(|| "a.b.No".into()),
+            ..Header::default()
+        };
+        bus.receive(app.program, &answer.write(&[]));
+        portal.serve(&mut bus);
+        assert_eq!(portal.has_taken(), Some(kind == RETURN));
+    }
+}
+
+#[test]
 fn a_program_gets_what_the_user_picks() {
     let (mut bus, mut portal, mut app) = start();
     app.choose(&mut bus, "OpenFile", |list| {

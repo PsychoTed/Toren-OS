@@ -670,8 +670,8 @@ mod target {
         service.0.picker().set_can_start(installed.is_some());
         let has_menu = service.1.managed.as_ref().is_some_and(|m| m.menu.is_some());
         // Until there is a list of them.
-        let has_programs = installed.is_some() && has_menu;
-        service.0.picker().set_has_programs(has_programs);
+        let has_openers = installed.is_some() && has_menu;
+        service.0.picker().set_has_openers(has_openers);
         if service.1.store.is_some() && service.1.managed.is_some() {
             // Placement keeps every window within its own limits and the
             // buffer limit; a full-screen window is the largest of them.
@@ -848,9 +848,26 @@ mod target {
                 {
                     let commands = commands.as_ref();
                     let picker = compositor.picker();
-                    open_linux_windows(windows, commands, slots, pixels, picker, notification)?;
+                    let paint = !trusted.get();
+                    open_linux_windows(
+                        windows,
+                        commands,
+                        slots,
+                        pixels,
+                        picker,
+                        notification,
+                        paint,
+                    )?;
                     if let Some(commands) = commands {
-                        open_linux_windows(commands, None, slots, pixels, picker, notification)?;
+                        open_linux_windows(
+                            commands,
+                            None,
+                            slots,
+                            pixels,
+                            picker,
+                            notification,
+                            paint,
+                        )?;
                     }
                 }
                 let mut left_trusted = false;
@@ -1776,7 +1793,8 @@ mod target {
                 {
                     match installed.complete() {
                         Some(InstalledDone::List(apps)) => {
-                            compositor.picker().set_has_programs(apps.has_programs());
+                            let has_openers = apps.openers().next().is_some();
+                            compositor.picker().set_has_openers(has_openers);
                             pixels.show_installed(apps, !trusted.get())?;
                             if let Some((Step::Lists, path)) = compositor.picker().opening() {
                                 let own = super::apps::opener(path);
@@ -1818,7 +1836,7 @@ mod target {
                             compositor.picker().set_can_start(true);
                             if installed.called.as_str().starts_with(WINDOWS_ID) {
                                 // It may install more, which the next list has.
-                                compositor.picker().set_has_programs(true);
+                                compositor.picker().set_has_openers(true);
                             }
                             if let Some(managed) = pixels.managed.as_deref_mut() {
                                 managed.started.is_called(installed.called.as_str());
@@ -2534,17 +2552,22 @@ mod target {
         pixels: &mut NativePixels<'_>,
         picker: &mut super::picker::Picker,
         notification: Notification,
+        paint: bool,
     ) -> Result<(), Error> {
         use toren_gui_proto::windows::{MAX_ENCODED, Request, Screen};
-        let Some(managed) = pixels.managed.as_deref_mut() else {
-            return Ok(());
-        };
+        let mut refused = None;
         loop {
+            let Some(managed) = pixels.managed.as_deref_mut() else {
+                return Ok(());
+            };
             let mut storage = [0; MAX_ENCODED];
             let mut request = Message::new(&mut storage)?;
             let received = Endpoint(windows.handle()).recv(&mut request, Deadline::Now);
             let Ok(mut token) = received else {
-                return Ok(());
+                return match refused {
+                    Some(ticket) => pixels.say_refused(ticket, paint),
+                    None => Ok(()),
+                };
             };
             // 0 for a shell's own way to ask.
             let ticket = token.badge().unwrap_or(0);
@@ -2587,6 +2610,11 @@ mod target {
                 picker.app_exited(app.instance);
                 managed.started.ended(ticket);
                 managed.start_note.over(ticket);
+            }
+            if request == Ok(Request::Refused) && ticket != 0 {
+                let _ = token.reply(reply);
+                refused = Some(ticket);
+                continue;
             }
             let reserved = managed.launch;
             let slot = super::linux::free_slot(managed.linux, |slot| {
@@ -4876,6 +4904,19 @@ mod target {
 
         fn notify(&mut self, message: &'static str, app: &str, paint: bool) -> Result<(), Error> {
             self.show_notice(message, app, super::app_end::NOTICE_NS, paint)
+        }
+
+        /// The app whose windows come with this ticket runs, and did not take the file that it was to open.
+        fn say_refused(&mut self, ticket: u64, paint: bool) -> Result<(), Error> {
+            let Some(managed) = self.managed.as_deref() else {
+                return Ok(());
+            };
+            let apps = managed.menu.as_ref().map(|menu| menu.apps);
+            let id = managed.started.id(ticket);
+            let Some((apps, app)) = apps.and_then(|apps| Some((apps, apps.find(id?)?))) else {
+                return Ok(());
+            };
+            self.notify("linux-app-one-file", apps.name(app), paint)
         }
 
         /// Show a message for `ns`, with the name of an app if it has a place for one. It replaces
