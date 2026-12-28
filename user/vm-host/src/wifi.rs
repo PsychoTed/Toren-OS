@@ -22,6 +22,8 @@ pub struct Wifi {
     place: Option<usize>,
     /// Toren may go on to the next remembered network. Not while the user waits for the one they named.
     on_its_own: bool,
+    /// The frames take a cable.
+    pub cable: bool,
 }
 
 impl Wifi {
@@ -40,6 +42,7 @@ impl Wifi {
             unread: secrets.is_some(),
             place: None,
             on_its_own: false,
+            cable: false,
         })
     }
 
@@ -229,7 +232,7 @@ impl Wifi {
             Some((wp::STATUS, [])) => byte(self.login.status()),
             Some((wp::STATE, [])) => {
                 let name = self.login.network();
-                reply[0] = self.login.status();
+                reply[0] = self.login.status() | if self.cable { wp::CABLE } else { 0 };
                 reply[1..=name.len()].copy_from_slice(name);
                 Some(1 + name.len())
             }

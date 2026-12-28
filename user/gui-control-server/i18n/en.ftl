@@ -103,6 +103,7 @@ wifi-starting = Starting Wi-Fi...
 wifi-no-card = No Wi-Fi card that Toren can use
 wifi-lost = The connection was lost
 wifi-idle = Not connected
+wifi-cable = The network cable is used.
 wifi-searching = Looking for networks...
 wifi-none = No networks in reach
 wifi-search = Search again

@@ -581,7 +581,10 @@ impl Outside {
             None => devices.usb.control(ram),
         }
         match &mut self.wifi {
-            Some(wifi) => wifi.exchange(&mut devices.wifi, ram)?,
+            Some(wifi) => {
+                wifi.cable = self.network.as_ref().is_some_and(|n| n.uplink.cable());
+                wifi.exchange(&mut devices.wifi, ram)?;
+            }
             None => devices.wifi.control(ram),
         }
         self.firmware.exchange(&mut devices.firmware, ram);

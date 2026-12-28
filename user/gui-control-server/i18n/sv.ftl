@@ -101,6 +101,7 @@ wifi-starting = Startar Wi-Fi...
 wifi-no-card = Inget Wi-Fi-kort som Toren kan använda
 wifi-lost = Anslutningen bröts
 wifi-idle = Inte ansluten
+wifi-cable = Nätverkskabeln används.
 wifi-searching = Söker efter nätverk...
 wifi-none = Inga nätverk hittas här
 wifi-search = Sök igen

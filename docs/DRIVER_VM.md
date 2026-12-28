@@ -250,7 +250,7 @@ desktop's compositor (ABI `desktop-wifi`), to nobody else, and only when the boo
 **On the desktop** the network icon in the tray shows the state: a cross without a network, dots while joining, nothing beside
 it when joined, and a question mark when no card is known. A click opens a panel with the networks in reach. One that is
 remembered or open is joined at once, and any other asks for its password there. After that the panel asks if the network is
-to be remembered. It also searches again and disconnects. Hidden networks, and forgetting one, need the shell's `wifi`.
+to be remembered. While a wired card with a cable carries the traffic, the panel and `wifi` say so. It also searches again and disconnects. Hidden networks, and forgetting one, need the shell's `wifi`.
 
 * **The compositor draws the panel and takes its keys,** so no program can read the password. It lies above every window, has
   the fixed colours and the mark `System` of a trusted surface, and closes when the secure attention key is pressed. A program

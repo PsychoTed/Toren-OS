@@ -102,6 +102,7 @@ wifi-starting = WLAN startet...
 wifi-no-card = Keine WLAN-Karte, die Toren nutzen kann
 wifi-lost = Die Verbindung ging verloren
 wifi-idle = Nicht verbunden
+wifi-cable = Das Netzwerkkabel wird benutzt.
 wifi-searching = Netzwerke werden gesucht...
 wifi-none = Keine Netzwerke in Reichweite
 wifi-search = Erneut suchen

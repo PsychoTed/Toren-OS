@@ -173,6 +173,8 @@ pub struct Panel {
     changed: bool,
     /// The last answer about the state; `None` before it, or if nobody answers.
     status: Option<u8>,
+    /// The traffic takes a cable.
+    cable: bool,
     broken: bool,
     current: Name,
     known: [u8; wp::LIST_MAX],
@@ -215,6 +217,7 @@ impl Panel {
             open: false,
             changed: false,
             status: None,
+            cable: false,
             broken: false,
             current: Name::NONE,
             known: [0; wp::LIST_MAX],
@@ -316,6 +319,7 @@ impl Panel {
         match self.page {
             Page::Password if self.keyboard.caps_lock() => Some("trusted-unlock-caps"),
             Page::List if self.looking.is_some() || self.want_look => Some("wifi-searching"),
+            Page::List if self.cable => self.note.or(Some("wifi-cable")),
             _ => self.note,
         }
     }
@@ -838,15 +842,21 @@ impl Panel {
     }
 
     fn state_answered(&mut self, answer: Option<&[u8]>, now: u64) {
-        let old = (self.status, self.current, self.broken, self.sign());
+        let seen = |panel: &Self| {
+            let state = (panel.status, panel.cable, panel.broken);
+            (state, panel.current, panel.sign())
+        };
+        let old = seen(self);
         match answer.and_then(<[u8]>::split_first) {
             Some((&status, name)) if name.len() <= wp::NAME_MAX => {
-                self.status = Some(status);
+                self.status = Some(status & !wp::CABLE);
+                self.cable = status & wp::CABLE != 0;
                 self.current = Name::new(name);
                 self.broken = false;
             }
             _ => {
                 self.status = None;
+                self.cable = false;
                 self.current = Name::NONE;
                 self.broken = true;
                 self.joining = None;
@@ -862,7 +872,7 @@ impl Panel {
             (false, false) => CLOSED_NS,
         };
         self.next_state = now.saturating_add(wait);
-        self.changed |= old != (self.status, self.current, self.broken, self.sign());
+        self.changed |= old != seen(self);
     }
 
     fn follow_login(&mut self, joining: Joining, status: u8, now: u64) {

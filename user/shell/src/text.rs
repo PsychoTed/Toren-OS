@@ -186,6 +186,7 @@ pub enum Msg {
     WifiStillJoining,
     WifiStarting,
     WifiJoined,
+    WifiCable,
     WifiWrongPassword,
     WifiNotFound,
     WifiBadRequest,
@@ -772,6 +773,10 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
             "Drivrutins-VM:en har inte startat än",
         ),
         Msg::WifiJoined => ("Connected", "Ansluten"),
+        Msg::WifiCable => (
+            "The traffic takes the network cable",
+            "Trafiken går genom nätverkskabeln",
+        ),
         Msg::WifiWrongPassword => ("Wrong password", "Fel lösenord"),
         Msg::WifiNotFound => ("No such network in reach", "Nätverket hittas inte här"),
         Msg::WifiBadRequest => (

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! What the guest's program says about its real network card (tools/driver-vm/init): `driver-vm: link MAC`,
-//! `driver-vm: carrier 0` or `1`, `driver-vm: card gone`.
+//! What the guest's program says about its real network card (tools/driver-vm/init): `driver-vm: link MAC wired` or
+//! `wifi`, `driver-vm: carrier 0` or `1`, `driver-vm: card gone`.
 
 /// The real card, while there is one.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -8,9 +8,15 @@ pub struct Uplink {
     /// Its address, which Toren uses as its own.
     pub address: Option<[u8; 6]>,
     pub carrier: bool,
+    wired: bool,
 }
 
 impl Uplink {
+    /// A wired card with a cable.
+    pub fn cable(&self) -> bool {
+        self.wired && self.carrier
+    }
+
     /// Takes a line that Linux printed. Answers `true` if it changed something.
     pub fn line(&mut self, line: &str) -> bool {
         let before = *self;
@@ -18,9 +24,12 @@ impl Uplink {
             return false;
         };
         if let Some(address) = news.strip_prefix("link ") {
+            // An older guest does not say what kind it is.
+            let (address, kind) = address.split_once(' ').unwrap_or((address, ""));
             *self = Self {
                 address: mac(address),
                 carrier: false,
+                wired: kind == "wired",
             };
         } else if let Some(carrier) = news.strip_prefix("carrier ") {
             self.carrier = carrier == "1";
@@ -60,6 +69,17 @@ mod tests {
         assert!(uplink.line("driver-vm: carrier 0") && !uplink.carrier);
         assert!(uplink.line("driver-vm: card gone"));
         assert_eq!(uplink, Uplink::default());
+    }
+
+    #[test]
+    fn knows_a_cable() {
+        let mut uplink = Uplink::default();
+        for (kind, cable) in [(" wired", true), (" wifi", false), ("", false)] {
+            assert!(uplink.line(&format!("driver-vm: link 52:54:00:ab:cd:ef{kind}")));
+            assert!(uplink.address.is_some() && !uplink.cable());
+            uplink.line("driver-vm: carrier 1");
+            assert_eq!(uplink.cable(), cable, "{kind}");
+        }
     }
 
     #[test]

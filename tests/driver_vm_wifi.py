@@ -138,7 +138,11 @@ def main():
             send("wifi --scan")
             wait_for(rb"\nLooking for networks[^\n]*\n +\d+ %  toren-test\ntoren:/> $", start, 40)
             join("toren-test", "correct horse", b"Connected")
-            print("searched and joined with the guest that was there from the start")
+            # The wired card has a cable, and goes before the joined network.
+            start = len(text())
+            send("wifi")
+            wait_for(rb"\nConnected\nThe traffic takes the network cable\n", start, 10)
+            print("searched and joined with the guest that was there from the start; the cable is used")
 
         try:
             if lent:

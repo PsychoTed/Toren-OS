@@ -3,7 +3,7 @@
 //! Ethernet frames between it and the virtual card that leads to Toren. The guest has no address and no
 //! IP stack; Toren uses the network card's hardware address as its own.
 //!
-//! Console lines for the host: `driver-vm: link MAC` once the card is there, then
+//! Console lines for the host: `driver-vm: link MAC wired` or `wifi` once the card is there, then
 //! `driver-vm: carrier 0` or `1` whenever that changes.
 
 mod firmware;
@@ -11,7 +11,7 @@ mod frames;
 mod nearby;
 mod wifi;
 
-use frames::{Card, attribute, best, check, forward, open, to_toren};
+use frames::{Card, attribute, best, check, forward, is_wifi, open, to_toren};
 use std::ffi::CStr;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -28,7 +28,8 @@ fn mount(kind: &CStr, at: &CStr) -> io::Result<()> {
 
 fn serve(card: &Card, toren: &OwnedFd) -> io::Result<()> {
     let uplink = open(card, false)?;
-    println!("driver-vm: link {}", card.mac);
+    let kind = if is_wifi(&card.name) { "wifi" } else { "wired" };
+    println!("driver-vm: link {} {kind}", card.mac);
     let mut carrier = None;
     let mut looked = Instant::now();
     loop {
