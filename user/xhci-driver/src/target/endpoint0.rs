@@ -111,8 +111,6 @@ const CHAIN: u32 = 1 << 4;
 const DEVICE_DESCRIPTOR: u8 = 1;
 const CONFIG_DESCRIPTOR: u8 = 2;
 const EP0: u32 = 1;
-/// The xHCI speed ID. SuperSpeed endpoints need more than the driver VM's side sets up.
-const HIGH_SPEED: u32 = 3;
 const EP0_TRANSACTION_ERROR: &str = "EP0 transaction error";
 const DESCRIPTOR_ATTEMPTS: u32 = 3;
 const UNMATCHED_REPORT_LOG: u8 = 6;
@@ -608,18 +606,11 @@ impl Endpoint0 {
             report(format_args!(
                 "xhci-driver: {place} device descriptor vid={vid:04x} pid={pid:04x}\n"
             ));
-            if self.usb_dma != 0 && speed <= HIGH_SPEED && crate::forward::wanted(vid, pid) {
-                if rings.guest_slot == 0 {
-                    rings.guest_slot = slot;
-                    guest = Some(Function::Guest {
-                        major,
-                        configurations: descriptor[17],
-                    });
+            if self.usb_dma != 0 && crate::forward::wanted(vid, pid) {
+                guest = self.for_guest(rings, major, descriptor[17]);
+                if guest.is_some() {
                     return Ok(());
                 }
-                report(format_args!(
-                    "xhci-driver: {place} not for the driver VM: it has another device\n"
-                ));
             }
             let mut header = [0; CONFIG_HEADER_SIZE];
             if self.read_descriptor(
@@ -731,26 +722,34 @@ impl Endpoint0 {
                     ));
                 }
             }
-            if self.net_dma != 0
-                && config.keyboard.is_none()
+            if config.keyboard.is_none()
                 && config.mouse.is_none()
                 && config.reports.iter().all(Option::is_none)
             {
-                let found = self.configure_network(
-                    io,
-                    rings,
-                    ports,
-                    &mut transfer,
-                    major,
-                    descriptor[17],
-                    &mut configuration_bytes,
-                    actual,
-                )?;
-                if let Some((adapter, notify)) = found {
+                // Toren's own driver first: it is faster than the way through Linux.
+                if self.net_dma != 0
+                    && let Some((adapter, notify)) = self.configure_network(
+                        io,
+                        rings,
+                        ports,
+                        &mut transfer,
+                        major,
+                        descriptor[17],
+                        &mut configuration_bytes,
+                        actual,
+                    )?
+                {
                     network = Some(adapter);
                     receivers[0] = notify.map(ReceiveEndpoint::new);
+                    return Ok(());
                 }
-                return Ok(());
+                if self.usb_dma != 0 && crate::adapters::known(vid, pid) {
+                    guest = self.for_guest(rings, major, descriptor[17]);
+                    return Ok(());
+                }
+                if self.net_dma != 0 {
+                    return Ok(());
+                }
             }
             let mut keyboard = config.keyboard;
             let mut mouse = config.mouse;
@@ -1366,7 +1365,23 @@ impl Endpoint0 {
             .write(self.doorbell + u64::from(self.slot) * 4, receiver.dci);
     }
 
-    /// Publish a control read or a no-data request. The Setup TRB's cycle is committed last,
+    /// Keeps the device for the driver VM, which has room for one.
+    fn for_guest(&self, rings: &mut Rings, major: u8, configurations: u8) -> Option<Function> {
+        if rings.guest_slot != 0 {
+            report(format_args!(
+                "xhci-driver: {} not for the driver VM: it has another device\n",
+                self.location
+            ));
+            return None;
+        }
+        rings.guest_slot = self.slot;
+        Some(Function::Guest {
+            major,
+            configurations,
+        })
+    }
+
+    /// Publish a control request; data to the device is in its place. The Setup TRB's cycle is committed last,
     /// so the controller cannot fetch a partially written TD across the link.
     fn enqueue_control(&self, cursor: &mut Cursor, setup: u64, length: usize) -> (u64, u64) {
         let mut addresses = [0; 3];
@@ -1476,8 +1491,19 @@ impl Endpoint0 {
             return Err("EP0 deadline expired");
         }
         let length = descriptor.len();
-        if length > MAX_CONFIG_SIZE || (length != 0) != (setup & 0x80 != 0) {
+        let to_host = setup & 0x80 != 0;
+        if length > MAX_CONFIG_SIZE || (length == 0 && to_host) {
             return Err("invalid EP0 request length");
+        }
+        if !to_host {
+            for (index, chunk) in descriptor.chunks(4).enumerate() {
+                let mut word = [0; 4];
+                word[..chunk.len()].copy_from_slice(chunk);
+                dma_write(
+                    self.offset + DATA + index as u64 * 4,
+                    u32::from_le_bytes(word),
+                );
+            }
         }
         let first = self.dma + TRANSFER_RING + cursor.index * TRB_SIZE;
         let (data, status) = self.enqueue_control(cursor, setup, length);
@@ -1572,7 +1598,8 @@ impl Endpoint0 {
                 }
                 if event.pointer == status && event.code == SUCCESS && event.residual == 0 {
                     let actual = short.unwrap_or(length);
-                    for (index, chunk) in descriptor[..actual].chunks_mut(4).enumerate() {
+                    let received = if to_host { actual } else { 0 };
+                    for (index, chunk) in descriptor[..received].chunks_mut(4).enumerate() {
                         let word = dma_read(self.offset + DATA + index as u64 * 4).to_le_bytes();
                         chunk.copy_from_slice(&word[..chunk.len()]);
                     }

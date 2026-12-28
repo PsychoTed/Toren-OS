@@ -7,9 +7,7 @@ use crate::ids;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use toren_gui::app::{
-    Align, Element, Length, MsgId, Role, Text, TextSize, button, checkbox, label,
-};
+use toren_gui::app::{Align, Element, Length, MsgId, Role, Text, button, checkbox, label};
 use toren_settings::logs::{Answer, Request, Trouble};
 
 pub struct Logs<W> {
@@ -112,9 +110,6 @@ impl<W: Worker<Request, Option<Answer>>> Logs<W> {
             switch = switch.on_press(Msg::Logs(Request::Turn(!on)));
         }
         vec![
-            label(Text::id(ids::LOGS))
-                .size(TextSize::Title)
-                .align(Align::Start),
             text(ids::LOGS_HINT),
             switch.id("hardware-log"),
             text(ids::HARDWARE_LOG_HINT).color(Role::TextDim),

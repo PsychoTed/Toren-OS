@@ -66,6 +66,8 @@ USER_WORKSPACE_PROGRAMS := ipc-demo-server ipc-demo-client gui-control-server gu
 # fetched into this directory. `make DRIVER_VM=` leaves both out. Test images have it only where a case needs it.
 DRIVER_VM ?= vendor/driver-vm
 DRIVER_VM_GUEST := driver-vm-linux driver-vm-ramdisk
+# What Linux asks for when a card needs it. Guests before driver-vm-6.18.70-5 have none.
+DRIVER_VM_GUEST += $(shell sed -n 's/.* \(driver-vm-firmware\)$$/\1/p' tools/driver-vm/image.txt)
 USER_WORKSPACE_PROGRAMS += vm-host
 # The apps that the installer puts on the disk, by their ids on Flathub (tools/app-bundle). They are about 480 MB, so CI leaves
 # them out, and so does `make LINUX_APPS=`.
@@ -98,8 +100,9 @@ SSE_RUSTFLAGS := --cfg toren --check-cfg=cfg(toren) -C relocation-model=pie -C p
 	-C linker=rust-lld -C linker-flavor=ld.lld -C default-linker-libraries=no \
 	$(foreach a,-nostdlib -static -pie --no-dynamic-linker -zrelro -znow,-C link-args=$(a))
 user_program = user/target/$(if $(filter $(1),$(SSE_PROGRAMS)),$(SSE_TARGET),$(USER_TARGET))/release/$(1)
-# The font of the apps: they all read the same one (ADR-0033 section 5).
+# The fonts of the apps: they all read the same ones (ADR-0033 section 5).
 FONT_REGULAR := assets/fonts/NotoSans-Regular.ttf
+FONT_BOLD := assets/fonts/NotoSans-Bold.ttf
 WALLPAPER_THEME := assets/wallpaper/toren-night.toml
 ifeq ($(filter --no-default-features,$(USER_CARGO_FLAGS)),)
 USER_WORKSPACE_PROGRAMS += image-decoder
@@ -121,7 +124,7 @@ boot_conf_config = sed -e 's/^\(    cmdline:.*\)lang=en keymap=us */\1/' -e '/^ 
 # Expand the `# apps` line of every boot entry into one module per app manifest.
 apps_config = awk -v apps="$(APP_PROGRAMS) $(APP_SERVICES)" '/^    \# apps: /{ n = split(apps, a, " "); \
 	for (i = 1; i <= n; i++) print "    module_path: boot():/boot/user/" a[i]; next } 1'
-wallpaper_config = sed $(if $(WALLPAPER_PNG),,-e '/module_path:.*\/wallpaper\.png$$/d' -e '/module_path:.*\/image-decoder$$/d') $(if $(WALLPAPER_OVERLAY),,-e '/module_path:.*\/overlay\.png$$/d') $(if $(DRIVER_VM),,-e '/module_path:.*\/vm-host$$/d' -e '/module_path:.*\/driver-vm-[a-z]*$$/d') $(if $(LINUX_APPS),,-e '/module_path:.*\/linux-apps\.bundle$$/d') -e ''
+wallpaper_config = sed $(if $(WALLPAPER_PNG),,-e '/module_path:.*\/wallpaper\.png$$/d' -e '/module_path:.*\/image-decoder$$/d') $(if $(WALLPAPER_OVERLAY),,-e '/module_path:.*\/overlay\.png$$/d') $(if $(DRIVER_VM),,-e '/module_path:.*\/vm-host$$/d' -e '/module_path:.*\/driver-vm-[a-z]*$$/d') $(if $(LINUX_APPS),,-e '/module_path:.*\/linux-apps\.bundle$$/d') $(if $(filter driver-vm-firmware,$(DRIVER_VM_GUEST)),,-e '/module_path:.*\/driver-vm-firmware$$/d') -e ''
 # The target has no vector registers for the compiler: AVX2 code in curve25519-dalek crashes it, and
 # libcrux would build its own (user/toren-tls).
 USER_RUSTFLAGS := -C relocation-model=pic --cfg curve25519_dalek_backend="serial"
@@ -219,6 +222,7 @@ esp-image: kernel user driver-vm-guest $(ISO_LIMINE) $(if $(SECURE_BOOT_KEY),sel
 	mcopy -i $(SYSTEM_IMAGE) $(PACKED)/kernel ::/boot/kernel
 	mcopy -i $(SYSTEM_IMAGE) $(PACKED)/user/* ::/boot/user/
 	mcopy -i $(SYSTEM_IMAGE) $(FONT_REGULAR) ::/boot/user/font-regular.ttf
+	mcopy -i $(SYSTEM_IMAGE) $(FONT_BOLD) ::/boot/user/font-bold.ttf
 	$(if $(WALLPAPER_PNG),mcopy -i $(SYSTEM_IMAGE) "assets/wallpaper/$(WALLPAPER_PNG)" ::/boot/user/wallpaper.png)
 	$(if $(WALLPAPER_OVERLAY),mcopy -i $(SYSTEM_IMAGE) "assets/logo/$(WALLPAPER_OVERLAY)" ::/boot/user/overlay.png)
 	$(if $(DRIVER_VM),mmd -i $(SYSTEM_IMAGE) ::/licenses)
@@ -314,6 +318,7 @@ define make_iso
 	cp $(PACKED)/user/* $(2)/boot/user/
 	tools/strip-programs.sh $(2)/boot/user $(SYMBOLS) $(call user_program,$(INSTALLER))
 	cp $(FONT_REGULAR) $(2)/boot/user/font-regular.ttf
+	cp $(FONT_BOLD) $(2)/boot/user/font-bold.ttf
 	$(if $(WALLPAPER_PNG),cp "assets/wallpaper/$(WALLPAPER_PNG)" $(2)/boot/user/wallpaper.png)
 	$(if $(WALLPAPER_OVERLAY),cp "assets/logo/$(WALLPAPER_OVERLAY)" $(2)/boot/user/overlay.png)
 	$(if $(DRIVER_VM),mkdir -p $(2)/licenses)
@@ -393,7 +398,8 @@ test-virtual-guest test-virtual-guest-extended test-virtual-guest-restrictions t
 
 # Linux in the driver VM (user/vm-host), with a guest built by tools/driver-vm (`make test` does it with the published one):
 #   make test-driver-vm DRIVER_VM_LINUX=.../bzImage DRIVER_VM_RAMDISK=.../initramfs.gz
-# `-wifi` needs a guest with an imitated access point (tools/driver-vm/README.md).
+# With DRIVER_VM_FIRMWARE=... also the archive of firmware. `-wifi` needs it, and a guest with an imitated access point
+# (tools/driver-vm/README.md).
 test-driver-vm test-driver-vm-emulated: GUEST_CASE := driver_vm
 # `-attack`: a guest that does its worst with the network card it is lent (ADR-0067).
 test-driver-vm-wifi: GUEST_CASE := driver_vm_wifi
@@ -402,7 +408,7 @@ test-driver-vm-emulated test-driver-vm-wifi test-driver-vm-attack: GUEST_ACCEL :
 test-driver-vm test-driver-vm-emulated test-driver-vm-wifi test-driver-vm-attack:
 	@test -f "$(DRIVER_VM_LINUX)" && test -f "$(DRIVER_VM_RAMDISK)" || { echo "Set DRIVER_VM_LINUX and DRIVER_VM_RAMDISK (tools/driver-vm/README.md)." >&2; exit 2; }
 	$(MAKE) iso ARCH=x86_64 DRIVER_VM=
-	DRIVER_VM_LINUX="$(DRIVER_VM_LINUX)" DRIVER_VM_RAMDISK="$(DRIVER_VM_RAMDISK)" \
+	DRIVER_VM_LINUX="$(DRIVER_VM_LINUX)" DRIVER_VM_RAMDISK="$(DRIVER_VM_RAMDISK)" DRIVER_VM_FIRMWARE="$(DRIVER_VM_FIRMWARE)" \
 	    TEST_VIRTUAL_GUEST=1 TEST_GUEST_CASE=$(GUEST_CASE) TEST_GUEST_ACCEL=$(GUEST_ACCEL) bash tests/run.sh
 
 # The desktop's Wi-Fi panel, with the same guest as `-wifi`. SCREENSHOTS=<directory> keeps pictures.
@@ -456,6 +462,7 @@ user-arm:
 	    $(addprefix apps/target/$(USER_TARGET_ARM)/release/,$(APP_PROGRAMS) $(APP_SERVICES)) $(USER_DIR_ARM)/
 	python3 -I user/check-elf.py $(USER_DIR_ARM)/*
 	cp $(FONT_REGULAR) $(USER_DIR_ARM)/font-regular.ttf
+	cp $(FONT_BOLD) $(USER_DIR_ARM)/font-bold.ttf
 	$(if $(WALLPAPER_PNG),cp "assets/wallpaper/$(WALLPAPER_PNG)" $(USER_DIR_ARM)/wallpaper.png)
 	$(if $(WALLPAPER_OVERLAY),cp "assets/logo/$(WALLPAPER_OVERLAY)" $(USER_DIR_ARM)/overlay.png)
 

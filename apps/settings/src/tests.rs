@@ -120,14 +120,16 @@ impl<J, A> Worker<J, A> for Calls<J, A> {
     }
 }
 
+/// The title bar that the toolkit adds.
+const HEADER: usize = 40;
 /// The smallest windows the page asks for.
 const THEMES: Size = Size {
-    width: 560,
-    height: 610,
+    width: 784,
+    height: 590 + HEADER,
 };
 const EXPORT_ONLY: Size = Size {
     width: 420,
-    height: 300,
+    height: 300 + HEADER,
 };
 
 fn open<L: Fn() -> Option<Values>>(
@@ -185,9 +187,9 @@ fn ui<L: Fn() -> Option<Values>>(look: L, language: &str) -> Ui<Page<L, Calls, L
 
 fn press<A: App>(ui: &mut Ui<A>, name: &str) {
     let nodes = ui.semantics();
-    let button = nodes
-        .iter()
-        .find(|n| n.role == SemanticRole::Button && n.name == name);
+    let button = nodes.iter().find(|n| {
+        matches!(n.role, SemanticRole::Button | SemanticRole::ListItem) && n.name == name
+    });
     let at = button.unwrap_or_else(|| panic!("no {name:?}")).bounds;
     let (x, y) = ((at.x + at.width / 2) as i32, (at.y + at.height / 2) as i32);
     ui.pointer(x, y, Pointer::Press(Button::Primary));
@@ -195,9 +197,29 @@ fn press<A: App>(ui: &mut Ui<A>, name: &str) {
 }
 
 fn press_export<L: Fn() -> Option<Values>>(ui: &mut Ui<Page<L, Calls, LogCalls>>) {
-    let export = ui.semantics().into_iter().rev();
-    let name = { export }.find(|n| n.role == SemanticRole::Button).unwrap();
-    press(ui, &name.name);
+    let export = buttons(ui).pop().unwrap();
+    press(ui, &export.name);
+}
+
+/// The page's own buttons, without the three of the window.
+fn buttons<A: App>(ui: &Ui<A>) -> Vec<SemanticNode> {
+    let nodes = ui.semantics().into_iter();
+    let mut buttons: Vec<_> = nodes.filter(|n| n.role == SemanticRole::Button).collect();
+    buttons.truncate(buttons.len() - 3);
+    buttons
+}
+
+/// The rows of the sidebar, or of the list beside it.
+fn list_rows<A: App>(ui: &Ui<A>, sidebar: bool) -> Vec<SemanticNode> {
+    let nodes = ui.semantics().into_iter();
+    let nodes = nodes.filter(|n| n.role == SemanticRole::ListItem);
+    nodes.filter(|n| (n.bounds.x == 0) == sidebar).collect()
+}
+
+/// Press this row of the sidebar.
+fn go<A: App>(ui: &mut Ui<A>, page: usize) {
+    let name = list_rows(ui, true)[page].name.clone();
+    press(ui, &name);
 }
 
 fn status<L: Fn() -> Option<Values>>(ui: &Ui<Page<L, Calls, LogCalls>>) -> String {
@@ -315,12 +337,63 @@ fn id(name: &str) -> ThemeId {
 #[test]
 fn without_the_worker_the_page_only_exports() {
     let mut ui = ui(|| Some(look()), "en");
-    let nodes = ui.semantics();
-    let buttons = nodes.iter().filter(|n| n.role == SemanticRole::Button);
-    assert_eq!(buttons.count(), 1);
+    assert_eq!(buttons(&ui).len(), 1);
     assert_eq!(ui.next_timer(), None);
     press(&mut ui, "Export to a file...");
     assert!(ui.take_pick().unwrap().save);
+}
+
+#[test]
+fn the_card_of_the_theme_in_use_follows_the_desktop() {
+    let mut page = Themes::new(&["mine"]);
+    let chosen = |page: &Themes| {
+        let cards = buttons(&page.ui).into_iter().filter(|n| n.selected);
+        cards.map(|n| n.name).collect::<Vec<_>>()
+    };
+    assert_eq!(chosen(&page), ["Night"]);
+    let day = toren_settings::DAY;
+    let mut shown = Palette::NIGHT;
+    shown.background = day.background;
+    page.ui.set_palette(shown);
+    assert!(chosen(&page).is_empty(), "a theme of the user's own");
+    page.ui.set_palette(palette(&day));
+    assert_eq!(chosen(&page), ["Day"]);
+}
+
+/// The toolkit has a type of its own for the same colours.
+fn palette(p: &toren_settings::Palette) -> Palette {
+    let mut shown = Palette::NIGHT;
+    shown.background = p.background;
+    shown.surface = p.surface;
+    shown.surface_raised = p.surface_raised;
+    shown.text = p.text;
+    shown.text_bright = p.text_bright;
+    shown.text_dim = p.text_dim;
+    shown.accent = p.accent;
+    shown.ok = p.ok;
+    shown.warning = p.warning;
+    shown.error = p.error;
+    shown
+}
+
+#[test]
+fn the_arrows_go_through_the_pages_and_enter_goes_into_the_list_of_cities() {
+    let mut ui = open_with(|| Some(look()), None, Some(LogCalls::default()), "en");
+    let open = |ui: &Ui<_>| list_rows(ui, true).into_iter().position(|n| n.selected);
+    let key = |ui: &mut Ui<_>, code| {
+        ui.key(code, true);
+        ui.key(code, false);
+    };
+    go(&mut ui, 0);
+    for page in 1..=3 {
+        key(&mut ui, DOWN);
+        assert_eq!(open(&ui), Some(page));
+    }
+    key(&mut ui, scancode::ARROW_UP);
+    key(&mut ui, scancode::ARROW_UP);
+    key(&mut ui, ENTER);
+    key(&mut ui, DOWN);
+    assert_eq!(open(&ui), Some(1), "the arrow moved in the cities");
 }
 
 #[test]
@@ -430,8 +503,10 @@ fn a_full_page_fits_its_smallest_window_in_every_language() {
                 "{language}: {node:?}"
             );
         }
-        let button = |n: &&SemanticNode| n.role == SemanticRole::Button;
-        assert_eq!(nodes.iter().filter(button).count(), 17);
+        let status = nodes.iter().find(|n| n.role == SemanticRole::Status);
+        assert!(status.unwrap().bounds.height >= 44, "two lines: {status:?}");
+        // Three bundled themes, eight saved ones, Import and Export.
+        assert_eq!(buttons(&ui).len(), 13);
     }
 }
 
@@ -449,9 +524,7 @@ impl LogPage {
         let mut ui = open_with(look, None, Some(calls.clone()), language);
         // Nothing is asked before the page is open.
         assert_eq!(ui.next_timer(), None);
-        let name = ui.semantics().into_iter().rev();
-        let name = { name }.filter(|n| n.role == SemanticRole::Button).nth(1);
-        press(&mut ui, &name.unwrap().name);
+        go(&mut ui, 3);
         Self {
             ui,
             calls,
@@ -587,9 +660,9 @@ fn the_logs_page_fits_and_warns_before_a_save_in_every_language() {
                 "{language}: {node:?}"
             );
         }
-        // About 66 letters fit on a line of the smallest window, and a line is 22 high.
+        // About 59 letters fit on a line of the smallest window, and a line is 22 high.
         for label in nodes.iter().filter(|n| n.role == SemanticRole::Label) {
-            let lines = label.name.chars().count().div_ceil(62);
+            let lines = label.name.chars().count().div_ceil(59);
             let height = label.bounds.height as usize;
             assert!(lines * 22 <= height, "{language}: {}", label.name);
         }
@@ -628,9 +701,7 @@ impl TimePage {
         let logs = Some(LogCalls::default());
         let mut ui = open_page(look, None, Some(time), logs, language);
         assert_eq!(ui.next_timer(), None);
-        let buttons = ui.semantics().into_iter();
-        let mut buttons = buttons.filter(|n| n.role == SemanticRole::Button);
-        press(&mut ui, &buttons.nth(1).unwrap().name);
+        go(&mut ui, 1);
         let now = std::time::Duration::ZERO;
         Self {
             ui,
@@ -662,8 +733,7 @@ impl TimePage {
     }
 
     fn rows(&self) -> Vec<SemanticNode> {
-        let nodes = self.ui.semantics().into_iter();
-        nodes.filter(|n| n.role == SemanticRole::ListItem).collect()
+        list_rows(&self.ui, false)
     }
 
     fn chosen(&self) -> String {
@@ -802,7 +872,7 @@ fn without_the_settings_service_the_time_page_says_so() {
     let mut page = TimePage::new("en");
     *page.settings.lock().unwrap() = None;
     press(&mut page.ui, "Logs");
-    press(&mut page.ui, "Time");
+    press(&mut page.ui, "Date and time");
     let status = status(&page.ui);
     assert!(status.starts_with("The settings service"), "{status}");
     press(&mut page.ui, "More options");
@@ -815,8 +885,7 @@ fn without_the_settings_service_the_time_page_says_so() {
 fn the_time_page_fits_in_every_language() {
     for language in ["en", "sv", "de", "fr"] {
         let mut page = TimePage::new(language);
-        let mut buttons = page.ui.semantics().into_iter();
-        let more = buttons.rfind(|n| n.role == SemanticRole::Button).unwrap();
+        let more = buttons(&page.ui).pop().unwrap();
         press(&mut page.ui, &more.name);
         assert!(page.rows().len() >= 3, "{language}: {}", page.rows().len());
         let nodes = page.ui.semantics();
@@ -828,7 +897,7 @@ fn the_time_page_fits_in_every_language() {
             );
         }
         for label in nodes.iter().filter(|n| n.role == SemanticRole::Label) {
-            let lines = label.name.chars().count().div_ceil(62);
+            let lines = label.name.chars().count().div_ceil(59);
             let height = label.bounds.height as usize;
             assert!(lines * 22 <= height, "{language}: {}", label.name);
         }
@@ -916,7 +985,7 @@ fn a_press_saves_the_layout_and_the_window_follows() {
     use logs::{Answer, Request};
     use toren_settings::{Keymap, Language};
     let mut page = LocalePage::new("en");
-    assert_eq!(page.selected(), ["Language", "English", "US English"]);
+    assert_eq!(page.selected(), ["English", "US English"]);
     // The key right of P.
     page.key(0x1a);
     assert!(page.shows("Type here to try the keyboard: [|"));
@@ -932,7 +1001,7 @@ fn a_press_saves_the_layout_and_the_window_follows() {
     assert_eq!(page.answer(Some(Answer::Setting(true))), "");
 
     page.follow("sv", Layout::Swedish);
-    assert_eq!(page.selected(), ["Språk", "Svenska", "Svensk"]);
+    assert_eq!(page.selected(), ["Svenska", "Svensk"]);
     page.key(0x1a);
     assert!(page.shows("Skriv här för att pröva tangentbordet: å|"));
     for answer in [Some(Answer::Setting(false)), None] {
@@ -952,7 +1021,7 @@ fn only_the_menu_entry_for_the_language_opens_its_page() {
     };
     assert_eq!(selected(""), "Appearance");
     assert_eq!(selected("appearance"), "Appearance");
-    assert_eq!(selected("localisation"), "Language");
+    assert_eq!(selected("localisation"), "Language and keyboard");
 }
 
 #[test]
@@ -971,7 +1040,7 @@ fn the_language_page_fits_in_every_language() {
             );
         }
         for label in nodes.iter().filter(|n| n.role == SemanticRole::Label) {
-            let lines = label.name.chars().count().div_ceil(62);
+            let lines = label.name.chars().count().div_ceil(59);
             let height = label.bounds.height as usize;
             assert!(lines * 22 <= height, "{language}: {}", label.name);
         }
@@ -1011,10 +1080,7 @@ impl DisplayPage {
             Some(logs),
         );
         let mut ui = Ui::new(page, environment, THEMES).unwrap();
-        let nodes = ui.semantics().into_iter();
-        let mut buttons = nodes.filter(|n| n.role == SemanticRole::Button);
-        let name = buttons.nth(1).unwrap().name;
-        press(&mut ui, &name);
+        go(&mut ui, 1);
         ui.set_screen(3840, 2160);
         Self {
             ui,
@@ -1047,11 +1113,11 @@ impl DisplayPage {
         status(&self.ui)
     }
 
-    /// The chosen size and resolution, without the page's own button at the top.
+    /// The chosen size and resolution.
     fn chosen(&self) -> Vec<String> {
         let nodes = self.ui.semantics().into_iter();
         let nodes = nodes.filter(|n| n.role == SemanticRole::Button && n.selected);
-        nodes.skip(1).map(|n| n.name).collect()
+        nodes.map(|n| n.name).collect()
     }
 }
 
@@ -1116,8 +1182,9 @@ fn the_display_page_fits_in_every_language() {
                 "{language}: {node:?}"
             );
             let lines = node.name.chars().count().div_ceil(match node.role {
-                SemanticRole::Label => 62,
-                SemanticRole::Button => (b.width as usize - 8) / 8,
+                SemanticRole::Label => 59,
+                // The window's own buttons are signs.
+                SemanticRole::Button if b.y > 0 => (b.width as usize - 8) / 8,
                 _ => continue,
             });
             assert!(lines * 22 <= b.height as usize, "{language}: {node:?}");

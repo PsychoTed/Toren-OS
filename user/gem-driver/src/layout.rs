@@ -51,6 +51,8 @@ pub const WANTED: u32 = 1 << 1 | 1 << 2 | 1 << 4 | 1 << 5 | 1 << 6 | 1 << 7 | 1 
 /// The memory did not take or give data: the device's addresses are wrong.
 pub const MEMORY_FAILED: u32 = 1 << 11;
 pub const MANAGEMENT: u64 = 0x034;
+/// Begin to send or to store a frame before all of it is there: off.
+pub const EARLY: [u64; 2] = [0x040, 0x044];
 /// Up to 8 reads and 8 writes to memory under way at once, the writes until they are answered.
 pub const PIPELINE: u64 = 0x054;
 pub const PIPELINE_VALUE: u32 = 8 | 8 << 8 | 1 << 16;

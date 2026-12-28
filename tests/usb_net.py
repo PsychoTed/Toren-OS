@@ -8,6 +8,7 @@ reach this network with `--home`. With `--listen` the same program is a server, 
     usb_net.py <QEMU monitor socket> <serial log> [driver-vm-usb | driver-vm-pci-...]
 
 With `driver-vm-pci-...` there is a network card on PCI instead, lent to Linux (ADR-0067), and nothing is unplugged.
+With `-two-` in it there are two, and the cable is taken out of the first.
 With `driver-vm-usb` the adapter must reach Toren through Linux in the driver VM (docs/DRIVER_VM.md), and not through
 Toren's own driver.
 
@@ -71,7 +72,8 @@ def check_page(output, count):
 
 def main():
     monitor, log = sys.argv[1], Path(sys.argv[2])
-    lent = sys.argv[3:4] != [] and sys.argv[3].startswith("driver-vm-pci")
+    case = "".join(sys.argv[3:4])
+    lent = case.startswith("driver-vm-pci")
     guest = lent or sys.argv[3:] == ["driver-vm-usb"]
 
     def text():
@@ -222,6 +224,18 @@ def main():
                 step("the same for a Linux program")
                 serve()
                 step("three connections to a Linux program that listens")
+            if "two" in case:
+                # Both cards are Linux's. Without a cable in the first the second takes over, and stays until its own is out.
+                if text().count(b"Driver VM: gets the network card") != 2:
+                    raise ValueError("Linux did not get both cards")
+                for back, out in ("net1", "net0"), ("net0", "net1"):
+                    start = len(text())
+                    send(f"set_link {back} on")
+                    send(f"set_link {out} off")
+                    wait_for(rb"linux: driver-vm: card gone", start, 30)
+                    online(start)
+                    ping()
+                step("online through the other card, and back")
             if lent:
                 return 0
             start = len(text())

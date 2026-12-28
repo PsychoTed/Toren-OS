@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The PCI bus the guest sees when it has a network card (ADR-0067): a host bridge and the card. Linux talks to the
+//! The PCI bus the guest sees when it has network cards (ADR-0067): a host bridge and the cards. Linux talks to a
 //! card's registers directly, and only its configuration is imitated here. What it writes there changes the
 //! imitation and never the card.
 
@@ -10,7 +10,9 @@ const DATA: RangeInclusive<u16> = 0xcfc..=0xcff;
 const ENABLED: u32 = 1 << 31;
 /// The device numbers on bus 0.
 const BRIDGE: u32 = 0;
-const CARD: u32 = 1;
+const FIRST: u32 = 1;
+/// No more than the kernel lends to one guest.
+pub const CARDS: usize = 4;
 /// A host bridge without registers: Linux wants to see one before it believes that there is a bus. The numbers are
 /// Red Hat's for QEMU's plain one.
 const BRIDGE_ID: u32 = 0x0008_1b36;
@@ -21,10 +23,12 @@ const COMMAND: usize = 1;
 const MEMORY: u32 = 1 << 1;
 const BUS_MASTER: u32 = 1 << 2;
 const BARS: usize = 4;
-/// The two capabilities that Linux sees: MSI, here, and the card's own PCI Express one.
+/// The capabilities that Linux sees: MSI and power management, both imitated, and the card's own PCI Express one.
 const MSI: usize = 16;
 const EXPRESS: usize = 20;
 const EXPRESS_LENGTH: usize = 15;
+/// Some drivers (`alx`) refuse a card without power management. Nothing here reaches the card, which stays on.
+const POWER: usize = EXPRESS + EXPRESS_LENGTH;
 const MSI_ENABLED: u32 = 1 << 16;
 
 /// Where the guest sees a BAR of the card's, and its size. 0 is none.
@@ -65,7 +69,7 @@ impl Card {
         let next = if express.is_some() {
             4 * EXPRESS as u32
         } else {
-            0
+            4 * POWER as u32
         };
         // One message, to a 64-bit address.
         registers[MSI] = 1 << 23 | next << 8 | 0x05;
@@ -77,9 +81,12 @@ impl Card {
             for at in 0..EXPRESS_LENGTH {
                 registers[EXPRESS + at] = read(from + 4 * at as u16);
             }
-            // The end of the list.
-            registers[EXPRESS] &= !0xff00;
+            registers[EXPRESS] = registers[EXPRESS] & !0xff00 | (4 * POWER as u32) << 8;
         }
+        // The end of the list. Version 3, without waking the computer, and nothing is lost by sleeping.
+        registers[POWER] = 3 << 16 | 0x01;
+        registers[POWER + 1] = 1 << 3;
+        writable[POWER + 1] = 3;
         Self {
             registers,
             writable,
@@ -119,20 +126,20 @@ impl Card {
 
 pub struct Pci {
     selected: u32,
-    pub card: Option<Card>,
+    pub cards: [Option<Card>; CARDS],
 }
 
 impl Pci {
     pub const fn new() -> Self {
         Self {
             selected: 0,
-            card: None,
+            cards: [const { None }; CARDS],
         }
     }
 
     /// Without a card there is no bus either.
     pub fn owns(&self, port: u16) -> bool {
-        self.card.is_some() && (SELECT.contains(&port) || DATA.contains(&port))
+        self.cards.iter().any(Option::is_some) && (SELECT.contains(&port) || DATA.contains(&port))
     }
 
     pub fn read(&self, port: u16, width: usize) -> u32 {
@@ -150,15 +157,17 @@ impl Pci {
             self.selected >> 8 & 0xff_ffff,
             (self.selected >> 2 & 63) as usize,
         );
-        let Some(card) = self.card.as_ref().filter(|_| self.selected & ENABLED != 0) else {
+        if self.selected & ENABLED == 0 {
             return u32::MAX;
-        };
+        }
         match (device & 0x7f_ffff, at) {
             (d, 0) if d == BRIDGE << 3 => BRIDGE_ID,
             (d, 2) if d == BRIDGE << 3 => BRIDGE_CLASS,
             (d, _) if d == BRIDGE << 3 => 0,
-            (d, at) if d == CARD << 3 => card.registers[at],
-            _ => u32::MAX,
+            (d, at) => match slot(d).and_then(|slot| self.cards[slot].as_ref()) {
+                Some(card) => card.registers[at],
+                None => u32::MAX,
+            },
         }
     }
 
@@ -174,13 +183,20 @@ impl Pci {
             return;
         }
         let at = (self.selected >> 2 & 63) as usize;
-        if self.selected & !0xff == ENABLED | CARD << 11
-            && let Some(card) = &mut self.card
+        if self.selected & ENABLED != 0
+            && let Some(slot) = slot(self.selected >> 8 & 0x7f_ffff)
+            && let Some(card) = &mut self.cards[slot]
         {
             let bits = bits & card.writable[at];
             card.registers[at] = card.registers[at] & !bits | value & bits;
         }
     }
+}
+
+/// The card with this bus, device and function number.
+fn slot(number: u32) -> Option<usize> {
+    let slot = (number >> 3).checked_sub(FIRST)? as usize;
+    (number & 7 == 0 && slot < CARDS).then_some(slot)
 }
 
 fn mask(width: usize) -> u32 {
@@ -194,6 +210,8 @@ fn mask(width: usize) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const CARD: u32 = FIRST;
 
     /// A card with a BAR of 64 bits, and MSI-X and PCI Express in its list.
     fn real(at: u16) -> u32 {
@@ -222,7 +240,7 @@ mod tests {
             [0; 2],
             [0; 2],
         ];
-        pci.card = Some(Card::new(real, &bars));
+        pci.cards[0] = Some(Card::new(real, &bars));
         pci
     }
 
@@ -247,8 +265,9 @@ mod tests {
         assert_eq!(get(&mut pci, CARD, 8), 0x0200_0001);
         assert_eq!(get(&mut pci, CARD, 0x34), 0x40);
         assert_eq!(get(&mut pci, CARD, 0x40), 0x0080_5005);
-        // PCI Express, and nothing after it: MSI-X is not shown.
-        assert_eq!(get(&mut pci, CARD, 0x50), 0x0002_0010);
+        // PCI Express, power management, and nothing after it: MSI-X is not shown.
+        assert_eq!(get(&mut pci, CARD, 0x50), 0x0002_8c10);
+        assert_eq!(get(&mut pci, CARD, 0x8c), 0x0003_0001);
         assert_eq!(get(&mut pci, CARD, 0x54), 0x1000_8cc2);
         for other in 2..32 {
             assert_eq!(get(&mut pci, other, 0), u32::MAX);
@@ -258,6 +277,34 @@ mod tests {
             assert_eq!(pci.read(0xcfc, 4), u32::MAX, "{selected:x}");
         }
         assert!(!Pci::new().owns(0xcf8));
+    }
+
+    #[test]
+    fn two_cards_do_not_mix() {
+        let mut pci = bus();
+        let other = |at| if at == 0 { 0xd723_10ec } else { real(at) };
+        pci.cards[2] = Some(Card::new(other, &[[0; 2]; 6]));
+        assert_eq!(get(&mut pci, CARD, 0), 0x10c9_8086);
+        assert_eq!(get(&mut pci, CARD + 1, 0), u32::MAX);
+        assert_eq!(get(&mut pci, CARD + 2, 0), 0xd723_10ec);
+        // Bus master, for the second alone.
+        pci.write(0xcf8, 4, ENABLED | (CARD + 2) << 11 | 4);
+        pci.write(0xcfc, 2, 4);
+        let masters = pci
+            .cards
+            .each_ref()
+            .map(|card| card.as_ref().map(Card::bus_master));
+        assert_eq!(masters, [Some(false), None, Some(true), None]);
+    }
+
+    #[test]
+    fn a_card_without_pci_express_has_power_management() {
+        let bars = [[0; 2]; 6];
+        let mut pci = Pci::new();
+        pci.cards[0] = Some(Card::new(|at| if at == 0x34 { 0 } else { real(at) }, &bars));
+        assert_eq!(get(&mut pci, CARD, 0x40), 0x0080_8c05);
+        assert_eq!(get(&mut pci, CARD, 0x8c), 0x0003_0001);
+        assert_eq!(get(&mut pci, CARD, 0x50), 0);
     }
 
     #[test]
@@ -277,7 +324,7 @@ mod tests {
     #[test]
     fn an_interrupt_needs_all_of_its_parts() {
         let mut pci = bus();
-        let vector = |pci: &Pci| pci.card.as_ref().unwrap().vector();
+        let vector = |pci: &Pci| pci.cards[0].as_ref().unwrap().vector();
         set(&mut pci, 0x44, 4, 0xfee0_0000);
         set(&mut pci, 0x4c, 2, 0x31);
         assert_eq!(vector(&pci), None);
@@ -306,11 +353,11 @@ mod tests {
             }
             for at in 0..64 {
                 let changed = get(&mut pci, CARD, 4 * at) ^ before[at as usize];
-                let card = pci.card.as_ref().unwrap();
+                let card = pci.cards[0].as_ref().unwrap();
                 assert_eq!(changed & !card.writable[at as usize], 0, "{at}");
             }
         }
-        assert!(!pci.card.as_ref().unwrap().bus_master());
+        assert!(!pci.cards[0].as_ref().unwrap().bus_master());
         // Every selection, port and width: no panic.
         for selected in (0..32).map(|bit| 1 << bit).chain([u32::MAX, 0]) {
             pci.write(0xcf8, 4, selected);
