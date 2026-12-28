@@ -316,7 +316,7 @@ first successful USB boot on real hardware.
 | `ram_used_kib` | Physical memory taken by the kernel from the allocator at rest after boot (heap, page tables, stacks), 512 MiB RAM, one core. 0.2.1: 1,244 KiB | measured (hard 1,370 until #592) |
 | `ram_kernel_kib` | `ram_used_kib` without page tables. The same on every run; the page tables are not (random heap and stack placement, boot module layout in the direct map) | hard 1,242 |
 | `ram_iommu_kib` | What the tables of an Intel IOMMU take with one disk driver, from `hwinfo` in the case `tfs-disk-iommu-intel` | hard 48 |
-| `page_tables_kib` | The page tables in `ram_used_kib`, 4 KiB each | hard 192 (catches a leak) |
+| `page_tables_kib` | The page tables in `ram_used_kib`, 4 KiB each | hard 224 (catches a leak) |
 | `heap_kib` | The heap's size at rest (included in `ram_used_kib`) | measured |
 | `ram_per_cpu_kib` | Extra RAM per core: (4 cores − 1 core) / 3 | measured |
 | `ram_per_thread_b` | RAM per kernel thread, with 16 sleeping threads | measured |
