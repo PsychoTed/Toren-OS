@@ -6,7 +6,7 @@ appearance = Appearance
 theme = Theme
 # Above a row of samples in the colours the desktop uses now.
 # A line of sample text in the theme's colours.
-# Under the samples: what the button below does.
+# Below the text of the button that exports.
 export-hint = Save your colours, corners and glass as a theme file.
 export = Export to a file...
 # The kind of file, in the file dialog's list.
@@ -26,6 +26,7 @@ theme-night = Night
 theme-day = Day
 theme-high-contrast = High contrast
 import = Import a theme...
+import-hint = Add a theme from a file.
 importing = Checking the theme file...
 # $name is the theme's ID in every message below.
 imported = { $name } is added. Press it to try it.

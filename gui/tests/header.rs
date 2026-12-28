@@ -365,3 +365,62 @@ fn a_panel_stands_out_from_the_title_bar_with_and_without_a_sidebar() {
         }
     }
 }
+
+/// A panel with two lines that lead on.
+struct Lines(Option<u8>);
+
+impl App for Lines {
+    type Message = u8;
+    fn title(&self) -> Text {
+        Text::data("Lines") // i18n: data (test)
+    }
+    fn update(&mut self, line: u8) -> Task {
+        self.0 = Some(line);
+        Task::None
+    }
+    fn view(&self) -> Element<'_, u8> {
+        // i18n: data (test)
+        let line = |name, at| {
+            button(Text::data(name))
+                .detail(Text::data("More")) // i18n: data (test)
+                .flat()
+                .on_press(at)
+        };
+        column(vec![
+            column(vec![line("One", 1), divider(), line("Two", 2)]).panel(),
+        ])
+    }
+}
+
+#[test]
+fn a_line_with_a_detail_is_one_button() {
+    let environment = Environment {
+        language: "en",
+        translations: &[("en", "")],
+        keyboard: Layout::Us,
+        palette: Palette::NIGHT,
+        fonts: Vec::new(),
+    };
+    let mut ui = Ui::new(Lines(None), environment, SIZE).unwrap();
+    let nodes = ui.semantics();
+    let find = |name: &str| nodes.iter().find(|n| n.name == name).unwrap().bounds;
+    let (one, more, two) = (find("One"), find("More"), find("Two"));
+    assert_eq!(two.y, one.y + one.height + 1, "the divider");
+    let mut pixels = vec![[0u8; 4]; SIZE.width * SIZE.height];
+    ui.paint(&mut pixels);
+    let [r, g, b] = Palette::NIGHT.surface_raised;
+    let middle = (two.y as usize - 1) * SIZE.width + SIZE.width / 2;
+    assert_eq!(pixels[middle], [r, g, b, 255]);
+    assert!(more.y > one.y && more.y + more.height <= two.y, "{more:?}");
+    // The text, the line below it and the arrow at the end all press it.
+    let end = two.x + two.width - 15;
+    for (x, y, line) in [
+        (more.x + 5, more.y + 5, 1),
+        (end, two.y + two.height / 2, 2),
+        (one.x + 20, one.y + 12, 1),
+    ] {
+        ui.pointer(x as i32, y as i32, Pointer::Press(Button::Primary));
+        ui.pointer(x as i32, y as i32, Pointer::Release(Button::Primary));
+        assert_eq!(ui.app().0, Some(line), "{x},{y}");
+    }
+}
