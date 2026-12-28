@@ -13,6 +13,10 @@ on:
       commit:
         description: "Commit on main to build (empty: the newest)"
         required: false
+      wine:
+        description: "With Wine, and its source"
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -22,9 +26,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # The apps that come with Toren. Whoever publishes Wine has to publish the source of exactly that version with it
-  # (THIRD_PARTY_NOTICES.md), and nothing collects it yet, so a release is without: the app library has Wine.
-  LINUX_APPS: ""
+  # The apps that come with Toren. The source of exactly those versions is published with them (THIRD_PARTY_NOTICES.md).
+  LINUX_APPS: ${{ inputs.wine && 'org.winehq.Wine' || '' }}
 
 jobs:
   build:
@@ -81,6 +84,14 @@ jobs:
         env:
           VERSION: ${{ inputs.version }}
         run: tools/release-files.sh "$VERSION" dist
+      - name: Hand over what Wine was built from
+        if: inputs.wine
+        uses: actions/upload-artifact@v6
+        with:
+          name: linux-apps-manifests
+          path: build/linux-apps-manifests
+          if-no-files-found: error
+          retention-days: 1
       - name: Hand it to the next job
         uses: actions/upload-artifact@v6
         with:
@@ -89,8 +100,34 @@ jobs:
           retention-days: 1
           compression-level: 0
 
-  draft:
+  # Only what the ISO of this run has: its manifests come from there.
+  sources:
     needs: build
+    if: inputs.wine
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.build.outputs.commit }}
+      - uses: actions/download-artifact@v7
+        with:
+          name: linux-apps-manifests
+          path: manifests
+      - name: Collect the source of Wine and what it needs
+        run: python3 -I tools/app-bundle/sources.py manifests sources
+      - name: Hand it to the next job
+        uses: actions/upload-artifact@v6
+        with:
+          name: linux-apps-sources
+          path: sources
+          retention-days: 1
+          compression-level: 0
+
+  draft:
+    needs: [build, sources]
+    # Without Wine there is no source to wait for. With it, never without the source.
+    if: ${{ !cancelled() && needs.build.result == 'success' && (needs.sources.result == 'success' || !inputs.wine) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -100,6 +137,11 @@ jobs:
         with:
           name: release
           path: dist
+      - uses: actions/download-artifact@v7
+        if: inputs.wine
+        with:
+          name: linux-apps-sources
+          path: sources
       - name: Make the draft
         env:
           GH_TOKEN: ${{ github.token }}
@@ -110,6 +152,11 @@ jobs:
           set -euo pipefail
           (cd dist && sha256sum --check SHA256SUMS.txt)
           mv dist/notes.md .
+          if [ -e dist/linux-apps-licenses.txt ]; then
+            [ -s sources/linux-apps-sources.txt ] || { echo "::error::the ISO has Wine, and its source is not here"; exit 1; }
+            (cd sources && sha256sum -- *) >> dist/SHA256SUMS.txt
+            mv sources/* dist/
+          fi
           # Drafts have no tag yet, so a new one never replaces an old one by itself.
           if gh api "repos/$GH_REPO/releases?per_page=100" --paginate --jq '.[].tag_name' | grep -xF "v$VERSION"; then
             echo "::error::there is a draft or a release v$VERSION already. Delete the draft first, if it is not to be published"; exit 1
