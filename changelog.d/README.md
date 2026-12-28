@@ -29,5 +29,6 @@ tools/changelog.sh release 0.4         # or: make changelog-release VERSION=0.4
 
 `release` puts the fragments (newest first, by when they were committed) under a new heading
 `## [0.4] – <today's date>`, followed by what was already under "Unreleased", empties "Unreleased" and
-removes the fragments with `git rm`. Then write the summary under the version heading, review and
+removes the fragments with `git rm`. For a real release use `make release-prepare VERSION=0.5`, which also sets the system's
+version ([docs/RELEASE.md](../docs/RELEASE.md)). Then write the summary under the version heading, review and
 commit.
