@@ -811,6 +811,9 @@ nobody can ask, to apply the saved choice.
 `vm-host`, not transferable, the same as the shell's (docs/DRIVER_VM.md "Wi-Fi"). No app gets it. Without it the panel under the
 tray's network icon says that there is no Wi-Fi.
 
+**Sound (ABI `sound-grant`).** With a sound service, the shell and the compositor get `sound`: SEND and GRANT to `sound-service`, not transferable
+([SOUND.md](SOUND.md), protocol 16). GRANT, because a stream begins with a shared object of the program's own. No app gets it.
+
 **Installed apps (ADR-0065).** Unless the image installs Toren, every start of an empty managed session's compositor
 also starts a worker that starts installed Linux programs: a process of the boot module `shell` without a console, which
 does what `apps run` does and is called `installed-apps` among the programs that run. It gets `installed-apps` (RECEIVE), a `spawner`, `new-code`, `copier` and `net` as a shell does, a

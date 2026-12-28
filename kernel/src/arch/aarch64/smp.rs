@@ -221,9 +221,10 @@ fn others() -> impl Iterator<Item = &'static PerCpu> {
     PERCPU.iter().enumerate().filter(move |(i, p)| *i != me && p.online.load(Ordering::Acquire)).map(|(_, p)| p)
 }
 
-/// Make core `cpu` reschedule now instead of at its next timer tick. Takes no lock.
+/// Make core `cpu` reschedule now instead of at its next timer tick (this core: when it takes interrupts
+/// again). Takes no lock.
 pub fn kick(cpu: usize) {
-    if let Some(p) = others().find(|p| p.index as usize == cpu) {
+    if let Some(p) = PERCPU.get(cpu).filter(|p| p.online.load(Ordering::Acquire)) {
         gic::send(SGI_RESCHED, p.gic_mask.load(Ordering::Acquire));
     }
 }

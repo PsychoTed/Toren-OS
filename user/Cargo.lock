@@ -2280,6 +2280,7 @@ dependencies = [
  "toren-gui-proto",
  "toren-net",
  "toren-settings",
+ "toren-sound",
  "toren-time",
 ]
 
@@ -2373,6 +2374,13 @@ dependencies = [
  "defmt",
  "heapless",
  "managed",
+]
+
+[[package]]
+name = "sound-service"
+version = "0.1.0"
+dependencies = [
+ "libtoren",
 ]
 
 [[package]]
@@ -2665,6 +2673,14 @@ dependencies = [
 [[package]]
 name = "toren-shelf"
 version = "0.1.0"
+
+[[package]]
+name = "toren-sound"
+version = "0.1.0"
+dependencies = [
+ "libtoren",
+ "toren-net",
+]
 
 [[package]]
 name = "toren-time"

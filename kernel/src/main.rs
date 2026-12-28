@@ -229,8 +229,9 @@ extern "C" fn kmain2() -> ! {
         #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
         {
             virtual_guest::host::start_at_boot();
-            if let Some(plan) = sound_tone {
-                virtual_guest::host::play_tone(&plan);
+            match sound_tone {
+                Some(plan) => virtual_guest::host::play_tone(&plan),
+                None => virtual_guest::host::start_sound_at_boot(),
             }
         }
     }

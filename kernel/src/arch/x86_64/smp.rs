@@ -216,10 +216,10 @@ pub fn online_count() -> usize {
 }
 
 /// Make core `cpu` reschedule now instead of at its next timer tick (a
-/// thread it may run became ready while it was idle). Not for this core,
-/// and only for a core that is online. Takes no lock.
+/// thread it may run became ready). This core does so when it takes interrupts
+/// again. Only for a core that is online. Takes no lock.
 pub fn kick(cpu: usize) {
-    if cpu == cpu_index() || !PERCPU.get(cpu).is_some_and(|p| p.online.load(Ordering::Acquire)) {
+    if !PERCPU.get(cpu).is_some_and(|p| p.online.load(Ordering::Acquire)) {
         return;
     }
     if let Some(info) = crate::cpu::info(cpu) {

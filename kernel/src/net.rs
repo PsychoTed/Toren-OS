@@ -147,20 +147,8 @@ fn launch(module: &'static Module, endpoints: &Endpoints) -> Result<Arc<Process>
     crate::programs::start_module(module, "", &grants[..count])
 }
 
-fn watch(module: &'static Module, endpoints: &Endpoints, mut server: Arc<Process>) {
-    for _ in 0..MAX_RESTARTS {
-        let status = server.wait_for_exit();
-        crate::println!("Network: the service ended ({status:?}); starting it again");
-        server = match launch(module, endpoints) {
-            Ok(server) => server,
-            Err(error) => {
-                crate::println!("Network: could not start the service again: {error:?}");
-                break;
-            }
-        };
-    }
-    let status = server.wait_for_exit();
-    crate::println!("Network: the service ended ({status:?}); no network until restart");
+fn watch(module: &'static Module, endpoints: &Endpoints, server: Arc<Process>) {
+    crate::programs::keep_running("Network: the service", "no network until restart", MAX_RESTARTS, server, &|| launch(module, endpoints));
     // Calls fail at once instead of waiting for nobody.
     crate::ipc::close(&endpoints.clients);
     crate::ipc::close(&endpoints.drivers);

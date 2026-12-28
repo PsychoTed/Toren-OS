@@ -145,7 +145,11 @@ The lock is held *across* the thread switch and released by the thread taking ov
 `on\_cpu` until then, so no other core can select it or free its stack before registers are
 saved. `reap` double-checks against all cores' current and previous thread. Per-CPU queues come
 when a single lock becomes a bottleneck.
-* **Real-time (goal,** [**ADR-0018**](adr/0018-realtime-and-audio.md)**):** the scheduler lacks priorities today,
+* **Urgent threads** ([ADR-0071](adr/0071-graphics-sound-and-other-devices.md)): the threads of the sound guest are chosen before all others, and when one
+wakes it takes a core from an ordinary thread at once instead of at the next tick. Each may do so for 10 ms of every 40
+(counted when it is switched and at each tick), and is an ordinary thread for the rest of them, so a guest that never rests cannot
+take a core from everybody else. Only the kernel makes a thread urgent. The self-test `urgent_threads` measures both, with every core busy.
+* **Real-time (goal,** [**ADR-0018**](adr/0018-realtime-and-audio.md)**):** apart from that the scheduler lacks priorities today,
 but shall gain classes (time-sharing, real-time with fixed priority as a capability and ceiling limit,
 later reservation per period), priority inheritance, high-resolution one-shot timers, affinity
 and locked memory. These were planned for 0.5 and 0.6 and are now scheduled before audio

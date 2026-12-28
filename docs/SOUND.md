@@ -1,0 +1,58 @@
+# Sound
+
+How a program's sound gets to the loudspeakers (ADR-0071). Read [DRIVER_VM.md](DRIVER_VM.md), "Sound", for the Linux guest that
+has the sound controller, and for what was measured.
+
+**Today:** the service, the volume and a tone from the shell (`sound test`) work in QEMU, with a guest that is built by hand. No image has the guest
+yet, so an ordinary Toren is silent, and `sound` says so.
+
+```text
+program --+                                      +-- vm-host -- sound guest (Linux) -- controller
+program --+-- sound-service (mixer, volume) ---+
+      `sound`                      `sound-link`  +-- USB sound, later
+```
+
+* **`sound-service`** adds up what the programs play and sets the volume. It has no device, no files, no network and no heap.
+* **The kernel** starts it, and the guest with it, when there is a sound controller that can be lent. Each is started again when it ends, three
+  times a boot. A program that plays meanwhile waits: its capability stays valid, but it has to open its stream again if the service ended.
+* **Both are urgent threads** for the scheduler ([ARCHITECTURE.md](ARCHITECTURE.md)), with a limit.
+
+## The sound
+
+48000 frames a second, a signed 16-bit sample for the left and one for the right. A program with another rate converts it itself.
+
+Each side of a stream owns one shared object that only it can write (`user/sound-ring.rs`): the program its sound and a count, the service how much it
+has taken. Neither can crash the other, and everything that comes from the other side is checked. A program may be at most 8192 frames ahead, 171 ms.
+
+**The controller is the clock.** Every 10 ms the guest reports a period played, `vm-host` takes the next one, and the service mixes another. Nothing
+is timed by the processor's clock. From the mixer to the loudspeaker there are at most two periods with the service, one in `vm-host` and three with the guest,
+so about 60 ms. That is good for music and video, and too much for playing an instrument.
+
+**When nothing plays** for five seconds, the controller is stopped, and nobody wakes up any more.
+
+## The volume
+
+0 to 100, and off. It is set in the mixer, so that it works the same with every controller. The loudness goes with the third power, as the ear hears it: 50 is 18 dB
+below 100. A change goes over 5 ms, so that it does not click. A new boot starts at 60.
+
+`sound` in the shell shows it, `sound 40`, `sound off` and `sound on` set it, and `sound test` plays 440 Hz at the left and 660 Hz at the right.
+
+## Who may do what
+
+The capability `sound` has a badge that says what its holder may do (`user/sound-protocol.rs`): play, set the volume, or everything (badge 0). The shell and the
+desktop have everything. No app gets one yet. A program with a badge has at most four streams of the sixteen.
+
+Nothing in Toren records sound, and the service has no way to ask for it.
+
+## For programs
+
+The crate `user/toren-sound`: `Stream::open`, `write`, `wait` and `end`, and `volume` and `set_volume`. It needs no heap. `user/shell/src/target/sound.rs`
+shows how it is used.
+
+## Tests
+
+```text
+cargo test --locked --manifest-path user/Cargo.toml -p sound-service -p vm-host
+```
+
+`make test-driver-vm-sound` plays through all of it in QEMU (`driver-vm-sound-play-iommu-intel`) and listens to the recording.

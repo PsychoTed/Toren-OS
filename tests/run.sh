@@ -277,6 +277,7 @@ driver-vm-wifi-lent-iommu-intel bios max,+svm,+npt 2 driver_vm_wifi_lent    rele
         CASES="
 driver-vm-sound-iommu-intel bios max,+svm,+npt 2 driver_vm_sound        release
 driver-vm-sound-iommu-amd  uefi max,+svm,+npt 2 driver_vm_sound        release
+driver-vm-sound-play-iommu-intel bios max,+svm,+npt 2 driver_vm_play_sound release
 driver-vm-lend-sound-iommu-intel bios max,+svm,+npt 2 driver_vm_lend_sound cases
 driver-vm-refused-sound-no-iommu bios max,+svm,+npt 2 driver_vm_refused_sound cases
 "
@@ -340,7 +341,7 @@ make_iso() {
     [ "$value" = usb_net ] && { cp "$TEST_FETCH" "$dir/boot/user/fetch" && cp "$TEST_PACKAGES" "$dir/boot/user/packages" && cp "$TEST_SHELL" "$dir/boot/user/shell" || exit 2; }
     [[ "$value" = @(linux_shell|linux_wine|linux_windows|memory_full) ]] && cmdline="lang=en keymap=us"
     # The ordinary boot: the network service starts with the desktop's services.
-    [[ "$value" = @(usb_net|network_time|usb_log_save|driver_vm_usb|driver_vm_pci|driver_vm_attack*|driver_vm_sound|driver_vm_wifi*) ]] && cmdline="lang=en keymap=us"
+    [[ "$value" = @(usb_net|network_time|usb_log_save|driver_vm_usb|driver_vm_pci|driver_vm_attack*|driver_vm_sound|driver_vm_play_sound|driver_vm_wifi*) ]] && cmdline="lang=en keymap=us"
     # tests/driver_vm_sound.py listens to the first step.
     [[ "$value" = @(driver_vm_sound|driver_vm_attack_sound) ]] && cmdline+=" sound-tone=5:1024,512"
     # What Linux says is in the hardware log, which this shows on the screen.
@@ -1105,7 +1106,7 @@ run_case_once() {
         input_pid=$!
     fi
     if [[ "$name" = driver-vm-sound-* ]]; then
-        timeout "$TIMEOUT" python3 -I tests/driver_vm_sound.py "$OUT/$name.mon" "$OUT/$name.log" >"$OUT/$name.input" 2>&1 &
+        timeout "$TIMEOUT" python3 -I tests/driver_vm_sound.py "$OUT/$name.mon" "$OUT/$name.log" $([[ "$name" != *-play-* ]] || echo play) >"$OUT/$name.input" 2>&1 &
         input_pid=$!
     fi
     if [[ "$name" = network-time ]]; then

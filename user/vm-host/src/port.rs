@@ -273,14 +273,19 @@ pub mod tests {
             self.say(1, PORT_OPEN, 0);
         }
 
-        /// Offers a buffer for what comes from Toren, and answers where it is.
+        /// Offers a page for what comes from Toren, and answers where it is.
         pub fn room(&mut self) -> u64 {
-            self.give(TO_GUEST, 0x400, true)
+            self.give(TO_GUEST, 0x1000, true)
         }
 
         pub fn write(&mut self, data: &[u8]) {
             let at = self.give(FROM_GUEST, data.len() as u32, false);
             assert!(self.ram.write(at, data));
+        }
+
+        /// How much Toren put into the last buffer of [`Guest::room`], or 0 if it is still free.
+        pub fn used(&self) -> usize {
+            crate::virtio::tests::used(&self.ram, base(TO_GUEST), self.given[TO_GUEST])
         }
 
         pub fn heard(&self, at: u64, length: usize) -> &[u8] {

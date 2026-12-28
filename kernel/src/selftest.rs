@@ -141,6 +141,7 @@ pub const TESTS: &[Test] = &[
     Test { id: "shootdown_stall", run: arch::smp::stall_check },
     Test { id: "pinned_fairness", run: test_pinned_fairness },
     Test { id: "wake_ipi", run: test_wake_ipi },
+    Test { id: "urgent_threads", run: test_urgent_threads },
     Test { id: "time_without_bsp", run: test_time_without_bsp },
     Test { id: "paging_smp", run: test_paging_smp },
     Test { id: "slab", run: test_slab },
@@ -1257,6 +1258,92 @@ fn test_wake_ipi() -> bool {
     let good = ok && max != u64::MAX && median < 2_000_000 && sent >= ROUNDS as u64 / 2;
     if !good {
         crate::test::line(format_args!("wake_ipi median_us={} max_us={} resched_ipis={}", median / 1000, max / 1000, sent));
+    }
+    good
+}
+
+/// With two threads that never rest on every core, an urgent thread runs at once when it is woken, and an ordinary one waits for its
+/// turn. An urgent thread that never rests leaves at least a quarter of its core to the ordinary one beside it.
+#[cfg(feature = "selftest")]
+fn test_urgent_threads() -> bool {
+    use crate::sched;
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    const ROUNDS: usize = 15;
+    static STOP: AtomicBool = AtomicBool::new(false);
+    static WOKEN_AT: AtomicU64 = AtomicU64::new(0);
+    static TARGET: AtomicU64 = AtomicU64::new(0);
+    static LATE: [AtomicU64; ROUNDS] = [const { AtomicU64::new(u64::MAX) }; ROUNDS];
+    static RAN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    let threads = sched::list().len();
+    let cores = arch::smp::online_count();
+    let mut ok = true;
+    // How long after each wake the thread ran, in the middle.
+    let mut median = |urgent: bool| {
+        STOP.store(false, Ordering::SeqCst);
+        TARGET.store(0, Ordering::SeqCst);
+        LATE.iter().for_each(|late| late.store(u64::MAX, Ordering::SeqCst));
+        for _ in 0..2 * cores {
+            ok &= sched::spawn("test-spin", || while !STOP.load(Ordering::Relaxed) { core::hint::spin_loop() }).is_ok();
+        }
+        ok &= sched::spawn("test-woken", move || {
+            if urgent {
+                sched::make_current_urgent();
+            }
+            TARGET.store(sched::current_id(), Ordering::SeqCst);
+            for late in &LATE {
+                let woken = loop {
+                    sched::block(sched::deadline_after_ms(1000));
+                    let at = WOKEN_AT.swap(0, Ordering::SeqCst);
+                    if at != 0 || STOP.load(Ordering::SeqCst) { break at }
+                };
+                late.store(arch::monotonic_ns().saturating_sub(woken), Ordering::SeqCst);
+            }
+        }).is_ok();
+        let deadline = sched::deadline_after_ms(8000);
+        for late in &LATE {
+            crate::time::sleep_ms(30);
+            while TARGET.load(Ordering::SeqCst) == 0 && crate::time::ticks() < deadline {
+                crate::time::sleep_ms(10);
+            }
+            WOKEN_AT.store(arch::monotonic_ns(), Ordering::SeqCst);
+            sched::wake(TARGET.load(Ordering::SeqCst));
+            while late.load(Ordering::SeqCst) == u64::MAX && crate::time::ticks() < deadline {
+                crate::time::sleep_ms(10);
+            }
+        }
+        STOP.store(true, Ordering::SeqCst);
+        ok &= sched::wait_threads(threads, 8000);
+        let mut late: [u64; ROUNDS] = core::array::from_fn(|i| LATE[i].load(Ordering::SeqCst));
+        late.sort_unstable();
+        late[ROUNDS / 2] / 1000
+    };
+    let (ordinary, urgent) = (median(false), median(true));
+    // Two on one core. Each counts the time in which it was not interrupted.
+    STOP.store(false, Ordering::SeqCst);
+    RAN.iter().for_each(|ran| ran.store(0, Ordering::SeqCst));
+    for (which, ran) in RAN.iter().enumerate() {
+        ok &= sched::spawn_on(0, "test-share", move || {
+            if which == 1 {
+                sched::make_current_urgent();
+            }
+            let mut last = arch::monotonic_ns();
+            while !STOP.load(Ordering::Relaxed) {
+                let now = arch::monotonic_ns();
+                if now - last < 1_000_000 {
+                    ran.fetch_add(now - last, Ordering::Relaxed);
+                }
+                last = now;
+            }
+        }).is_ok();
+    }
+    crate::time::sleep_ms(1500);
+    STOP.store(true, Ordering::SeqCst);
+    ok &= sched::wait_threads(threads, 8000);
+    let [beside, first] = [0, 1].map(|i| RAN[i].load(Ordering::SeqCst) / 1000);
+    let good = ok && urgent < 2000 && ordinary > urgent && beside * 4 >= beside + first;
+    // Only then: `selftest --json` has the console for itself.
+    if !good {
+        crate::println!("TEST: urgent_threads ordinary_us={ordinary} urgent_us={urgent} beside_us={beside} first_us={first}");
     }
     good
 }

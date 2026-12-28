@@ -16,9 +16,11 @@
 //! What Linux prints goes to the hardware log (`log hw`, ADR-0046). Until that is on, the latest lines wait here, and
 //! they come on the screen if the guest ends.
 //!
-//! With the argument `sound SECONDS[:PERIOD,PERIOD...][+THREADS]` it runs the sound guest instead (ADR-0071). `linux` and `ramdisk` are that one's,
-//! `pci-device` is the sound controller, and nothing else is given. It plays a tone for so long with each period, says how
-//! late the guest was, and ends.
+//! With the argument `sound` it runs the sound guest instead (ADR-0071). `linux` and `ramdisk` are that one's, `pci-device` is the
+//! sound controller, `sound-link` is the right to offer it to the sound service, and nothing else is given.
+//!
+//! With the argument `sound SECONDS[:PERIOD,PERIOD...][+THREADS]` the sound guest plays a tone for so long with each period instead. Then
+//! `vm-host` says how late the guest was, and ends.
 //!
 //! With the argument `check` it does not wait, and ends with 0 as soon as the guest's own program reports that it runs.
 
@@ -31,6 +33,7 @@ use crate::net;
 use crate::net_device::{Card, Link};
 use crate::pci;
 use crate::sound::{News, Plan, Player};
+use crate::speaker::Speaker;
 use crate::uplink::Uplink;
 use crate::usb::Usb;
 use crate::wifi::Wifi;
@@ -317,8 +320,15 @@ pub fn run(start: Startup<'_>) -> u32 {
         return 1;
     };
     let cards = CARD_NAMES.map(|name| start.capability(name));
-    let outside = ["net-link", "usb-link", "wifi", "tfs-secrets", "firmware"]
-        .map(|name| start.capability(name));
+    let outside = [
+        "net-link",
+        "usb-link",
+        "wifi",
+        "tfs-secrets",
+        "firmware",
+        "sound-link",
+    ]
+    .map(|name| start.capability(name));
     let held = window(HELD_VA);
     // SAFETY: nothing else in this program uses these addresses.
     if let Err(error) = unsafe { mem_map(held, HELD, MAP_WRITE) } {
@@ -401,7 +411,7 @@ fn image(handle: Handle, at: u64) -> Result<&'static [u8], Error> {
 fn host(
     [creator, linux, ramdisk]: [Handle; 3],
     cards: [Option<Handle>; pci::CARDS],
-    [service, usb, wifi, secrets, firmware]: [Option<Handle>; 5],
+    [service, usb, wifi, secrets, firmware, speaker]: [Option<Handle>; 6],
     own_memory: Option<(u64, Handle)>,
     held: &mut Held<'_>,
     args: &str,
@@ -421,6 +431,7 @@ fn host(
             Some(archive) => image(archive, FIRMWARE_VA)?,
             None => &[],
         }),
+        speaker: speaker.map(|service| Speaker::new(service, wake, LINK_VA)),
         sound: match args.strip_prefix("sound ") {
             Some(plan) => {
                 let plan = Plan::parse(plan).ok_or(Error::InvalidArgument)?;
@@ -489,18 +500,11 @@ fn host(
     let (vm, khz) = Vm::create(creator, &regions, start).map_err(Failure::Create)?;
     // `earlycon` shows what goes wrong before Linux has its console. Without the clock's speed Linux measures it against a timer chip that is not there.
     // Atheros' older Wi-Fi cards use the old kind of interrupt if they are not told otherwise.
+    let sound_guest = outside.sound.is_some() || outside.speaker.is_some();
     let command_line = Text::<512>::new(format_args!(
         "earlycon=uart8250,io,0x3f8 console=ttyS0 panic=-1 tsc=reliable tsc_early_khz={khz} {}{}",
-        if outside.sound.is_some() {
-            ""
-        } else {
-            "ath9k.use_msi=1 "
-        },
-        if outside.sound.is_some() {
-            SOUND_CARDS
-        } else {
-            CARDS
-        },
+        if sound_guest { "" } else { "ath9k.use_msi=1 " },
+        if sound_guest { SOUND_CARDS } else { CARDS },
     ));
     boot::load(
         &mut ram,
@@ -624,6 +628,8 @@ struct Outside {
     usb: Option<Usb>,
     wifi: Option<Wifi>,
     firmware: Firmware<'static>,
+    speaker: Option<Speaker>,
+    /// The test with a tone.
     sound: Option<Player>,
     /// The sound guest has nothing more to do.
     done: bool,
@@ -645,6 +651,11 @@ impl Outside {
 
     /// Moves what waits, and tells the guest if a card has news.
     fn exchange(&mut self, vm: &Vm, devices: &mut Devices, ram: &mut Ram) -> Result<(), Error> {
+        if let Some(speaker) = &mut self.speaker {
+            speaker.exchange(&mut devices.sound, ram, clock_get()?)?;
+            interrupt(vm, devices);
+            return Ok(());
+        }
         if let Some(sound) = &mut self.sound {
             match sound.exchange(&mut devices.sound, ram, clock_get()?) {
                 None => {}
@@ -652,9 +663,9 @@ impl Outside {
                     "vm-host: plays in periods of {} frames\n",
                     format.period
                 )),
-                Some(News::Ended(r)) => say(format_args!(
+                Some(News::Ended(format, r)) => say(format_args!(
                     "vm-host: sound in periods of {} frames: {} played, {} missed, {} starved; from interrupt to program: mean {} us, 99.9 % {}, worst {}\n",
-                    r.format.period, r.played, r.missed, r.starved, r.mean, r.p999, r.worst
+                    format.period, r.played, r.missed, r.starved, r.mean, r.p999, r.worst
                 )),
                 Some(News::Failed(format, error)) => say(format_args!(
                     "vm-host: FAIL sound in periods of {} frames: error {error}\n",

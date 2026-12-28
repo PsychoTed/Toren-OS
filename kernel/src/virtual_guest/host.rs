@@ -37,6 +37,11 @@ struct UsbSenders {
 static USB_SENDERS: Mutex<Option<UsbSenders>> = Mutex::new(None);
 /// Where the shell names the Wi-Fi network for the guest to join (user/wifi-protocol.rs).
 static WIFI: Mutex<Option<TryArc<Endpoint>>> = Mutex::new(None);
+/// The sound service's two ends (docs/SOUND.md): for programs, and for what has a sound controller. None without a
+/// controller, and then there is no service either.
+const SOUND_SERVICE: &str = "sound-service";
+static SOUND: Mutex<Option<TryArc<Endpoint>>> = Mutex::new(None);
+static SOUND_LINK: Mutex<Option<TryArc<Endpoint>>> = Mutex::new(None);
 
 fn grant(name: &'static str, at: &Mutex<Option<TryArc<Endpoint>>>, rights: u32) -> Option<Grant<'static>> {
     let mut endpoint = at.lock();
@@ -142,34 +147,28 @@ pub(crate) fn kill() -> bool {
 
 /// Starts `vm-host` again when it ends, whatever the reason: Linux is not trusted to stay up. The drivers see that the
 /// old one is gone and offer their devices to the new one.
-fn watch(mut process: Arc<crate::process::Process>) {
-    for _ in 0..MAX_RESTARTS {
-        #[cfg(feature = "test-cases")]
-        RUNNING.lock().replace(process.clone());
-        let status = process.wait_for_exit();
-        // Its memory comes back before the next guest needs as much.
-        drop(process);
-        crate::println!("Driver VM: ended ({status:?}); starting it again");
-        // A card that it had is reset first, and then the next guest can have it. That takes at most some seconds.
-        for _ in 0..200 {
-            if !crate::arch::pci::retirement_pending() {
-                break;
-            }
-            crate::sched::sleep_ms(50);
-        }
-        process = match start("again") {
-            Some(Ok(process)) => process,
-            other => {
-                crate::println!("Driver VM: not started again: {:?}", other.and_then(Result::err));
-                return give_up();
-            }
-        };
-    }
-    #[cfg(feature = "test-cases")]
-    RUNNING.lock().replace(process.clone());
-    let status = process.wait_for_exit();
-    crate::println!("Driver VM: ended ({status:?}); no Wi-Fi or other network through it until Toren restarts");
+fn watch(process: Arc<crate::process::Process>) {
+    running(&process);
+    crate::programs::keep_running("Driver VM:", "no Wi-Fi or other network through it until Toren restarts", MAX_RESTARTS, process, &|| {
+        wait_for_cards();
+        start("again").unwrap_or(Err(StartError::NoMemory)).inspect(running)
+    });
     give_up();
+}
+
+fn running(_process: &Arc<crate::process::Process>) {
+    #[cfg(feature = "test-cases")]
+    RUNNING.lock().replace(_process.clone());
+}
+
+/// A card that a guest had is reset first, and then the next guest can have it. That takes at most some seconds.
+fn wait_for_cards() {
+    for _ in 0..200 {
+        if !crate::arch::pci::retirement_pending() {
+            break;
+        }
+        crate::sched::sleep_ms(50);
+    }
 }
 
 /// Calls fail at once instead of waiting for nobody.
@@ -228,15 +227,72 @@ pub(crate) fn play_tone(plan: &str) {
     }
 }
 
-/// The sound guest: it gets the first sound controller that can be lent, and nothing else, and plays by `plan`
-/// (user/vm-host/src/sound.rs). `None` without the program, the guest or a controller. It is not started again when it ends.
+/// The sound service, and the guest that plays what it mixes. Both start again when they end.
+pub(crate) fn start_sound_at_boot() {
+    let Some(Target::Module(service)) = crate::programs::find_any(SOUND_SERVICE) else { return };
+    let guest = match start_sound("") {
+        Some(Ok(guest)) => guest,
+        Some(Err(error)) => return crate::println!("Sound: not started: {error:?}"),
+        None => return,
+    };
+    let start = move || {
+        let ends = [("sound", &SOUND), ("sound-link", &SOUND_LINK)].map(|(name, at)| grant(name, at, rights::RECEIVE));
+        let [Some(programs), Some(drivers)] = ends else { return Err(StartError::NoMemory) };
+        let process = crate::programs::start_module(service, "", &[programs, drivers])?;
+        crate::sched::make_urgent(&process);
+        Ok(process)
+    };
+    const LOSS: &str = "no sound until restart";
+    let service = match start() {
+        Ok(service) => service,
+        Err(error) => return crate::println!("Sound: service not started: {error:?}"),
+    };
+    let watched = crate::sched::spawn("sound-restart", move || {
+        crate::programs::keep_running("Sound: the service", LOSS, MAX_RESTARTS, service, &start);
+        // Calls fail at once instead of waiting for nobody.
+        for endpoint in [&SOUND, &SOUND_LINK] {
+            endpoint.lock().as_ref().inspect(|endpoint| crate::ipc::close(endpoint));
+        }
+    })
+    .and_then(|_| {
+        crate::sched::spawn("sound-guest", move || {
+            crate::programs::keep_running("Sound: the guest", LOSS, MAX_RESTARTS, guest, &|| {
+                wait_for_cards();
+                start_sound("").unwrap_or(Err(StartError::NoMemory))
+            });
+        })
+    });
+    if let Err(error) = watched {
+        crate::println!("Sound: it will not be started again if it ends: {error:?}");
+    }
+}
+
+/// For the shell and the desktop: they may play, and set the volume. `None` without a sound service.
+pub(crate) fn sound_grant() -> Option<Grant<'static>> {
+    SOUND.lock().as_ref()?;
+    grant("sound", &SOUND, rights::SEND | rights::GRANT)
+}
+
+/// The sound guest: it gets the first sound controller that can be lent, and nothing else but the way to the sound service.
+/// With a `plan` it plays a tone by it instead (user/vm-host/src/sound.rs). `None` without the program, the guest or a
+/// controller.
 fn start_sound(plan: &str) -> Option<Result<Arc<crate::process::Process>, StartError>> {
     let Some(Target::Module(program)) = crate::programs::find_any("vm-host") else { return None };
     let files = files(SOUND_LINUX, SOUND_RAMDISK)?;
     let card = cards(true).into_iter().next()?;
-    let mut arguments = alloc::string::String::from("sound ");
-    arguments.push_str(plan);
-    Some(start_with(program, &arguments, Vec::from([creator()]), &files, Vec::from([card])))
+    let mut grants = Vec::from([creator()]);
+    let mut arguments = alloc::string::String::from("sound");
+    if plan.is_empty() {
+        grants.extend(grant("sound-link", &SOUND_LINK, rights::SEND | rights::GRANT));
+    } else {
+        arguments.push(' ');
+        arguments.push_str(plan);
+    }
+    let started = start_with(program, &arguments, grants, &files, Vec::from([card]));
+    if let Ok(process) = &started {
+        crate::sched::make_urgent(process);
+    }
+    Some(started)
 }
 
 fn creator() -> Grant<'static> {
