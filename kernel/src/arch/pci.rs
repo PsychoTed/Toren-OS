@@ -395,23 +395,27 @@ impl MsixRange {
 
 /// Find one capability in the conventional PCI list. Validate the
 /// whole chain, including links after the requested entry.
+/// One copy of this walk for all callers (`dyn`, not a copy each): it is called from some twenty
+/// places, none of them often, and the copies were a good part of this module's size.
+#[inline(never)]
 fn conventional_capability(
-    read: &mut impl FnMut(usize) -> u32,
+    read: &mut dyn FnMut(usize) -> u32,
     header: u8,
     id: u8,
 ) -> Result<Option<usize>, ()> {
     let mut found = None;
-    walk_capabilities(read, header, |offset, capability| {
+    walk_capabilities(read, header, &mut |offset, capability| {
         if capability == id && found.replace(offset).is_some() { return Err(()); }
         Ok(())
     })?;
     Ok(found)
 }
 
+#[inline(never)]
 fn walk_capabilities(
-    read: &mut impl FnMut(usize) -> u32,
+    read: &mut dyn FnMut(usize) -> u32,
     header: u8,
-    mut visit: impl FnMut(usize, u8) -> Result<(), ()>,
+    visit: &mut dyn FnMut(usize, u8) -> Result<(), ()>,
 ) -> Result<(), ()> {
     let command_status = read(4);
     if command_status == u32::MAX {
@@ -838,8 +842,15 @@ fn probe_slot(access: AliasAccess) -> Result<crate::sync::Guard<'static, ()>, Cl
 fn with_pci_alias<T>(
     phys: u64, access: AliasAccess, operation: impl FnOnce() -> T,
 ) -> Result<T, ClaimError> {
-    // Keep ownership through TLB invalidation, including the interval
-    // after the leaf is gone but before every CPU has dropped it.
+    let probe = open_pci_alias(phys, access)?;
+    let result = operation();
+    close_pci_alias(phys, probe);
+    Ok(result)
+}
+
+/// The part of [`with_pci_alias`] before the operation, once in the kernel and not once per caller.
+#[inline(never)]
+fn open_pci_alias(phys: u64, access: AliasAccess) -> Result<crate::sync::Guard<'static, ()>, ClaimError> {
     let probe = probe_slot(access)?;
     // A configuration page in memory is also read through the kernel's mapping of all memory.
     let flags = if is_fixed(phys) { MapFlags::RW } else { MapFlags::MMIO };
@@ -848,10 +859,15 @@ fn with_pci_alias<T>(
             crate::println!("PCI: temporary PCI mapping failed: {:?}", error);
             ClaimError::ProbeMapping
         })?;
-    let result = operation();
+    Ok(probe)
+}
+
+/// The part after it. Keeps ownership through TLB invalidation, including the interval after the
+/// leaf is gone but before every CPU has dropped it.
+#[inline(never)]
+fn close_pci_alias(phys: u64, probe: crate::sync::Guard<'static, ()>) {
     assert_eq!(crate::arch::paging::unmap(PROBE_VA), Some(phys));
     drop(probe);
-    Ok(result)
 }
 
 fn probe_command(write: Option<u16>) -> u16 {
@@ -1945,7 +1961,7 @@ fn reset_virtio(device: Option<&Device>, function: &Function, access: AliasAcces
     let header = (read(0x0c) >> 16) as u8;
     let mut offsets = [0usize; 8];
     let mut found = 0;
-    walk_capabilities(&mut read, header, |offset, id| {
+    walk_capabilities(&mut read, header, &mut |offset, id| {
         if id == super::pci_virtio::VENDOR_CAPABILITY && found < offsets.len() {
             offsets[found] = offset;
             found += 1;
@@ -5945,7 +5961,7 @@ pub fn boot_keyboard_probe() -> bool {
         let mut read = |reg| read_ecam(function.config, reg as u64);
         let header = (read(0x0c) >> 16) as u8;
         let mut any = false;
-        if walk_capabilities(&mut read, header, |offset, id| {
+        if walk_capabilities(&mut read, header, &mut |offset, id| {
             any = true;
             crate::println!("USB probe: PCI cap offset={offset:#04x} id={id:#04x}");
             Ok(())
