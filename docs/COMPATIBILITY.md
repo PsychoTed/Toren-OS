@@ -717,7 +717,7 @@ often starts what it installed as its last step. A strip of Wine's own title bar
 Wine's parts for .NET Framework and for web pages inside programs (Mono and Gecko) are packages of their own, which come with Wine. Without one of them Wine is told not to ask for it, and
 programs that need it do not run.
 
-**From Files.** A double click on a `.exe` or `.msi` asks whether it may start, and then Wine starts it, also when Wine runs already ([ADR-0045](adr/0045-file-manager.md), section 8).
+**From Files.** A double click on a `.exe` or `.msi` asks whether it may start, and then Wine starts it, also when Wine runs already ([ADR-0045](adr/0045-the-file-managers-access-to-the-home-folder.md), section 8).
 Each program has a `C:` of its own, in `/user/apps/windows/<id>/`, and sees nothing of the user's or of other programs'. Wine makes the first one, which takes about a minute,
 once for each version of Wine; the others begin as a copy of it (`user/linux-runtime/src/wine.rs`, `user/shell/src/target/wine.rs`). When Wine gets a new version, a `C:` is updated the next
 time its program starts. A program gets a copy of its one file, so one that needs other files from its folder does not work from there. Ordinary installers are one file.
