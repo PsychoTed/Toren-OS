@@ -128,6 +128,8 @@ pub struct Element<'a, M> {
     pub(crate) size: TextSize,
     pub(crate) color: Role,
     pub(crate) truncate: bool,
+    pub(crate) bold: bool,
+    pub(crate) flat: bool,
     pub(crate) menus: Menus<M>,
 }
 
@@ -142,6 +144,8 @@ impl<'a, M> Element<'a, M> {
             size: TextSize::default(),
             color: Role::Text,
             truncate: false,
+            bold: false,
+            flat: false,
             menus: Menus::default(),
         }
     }
@@ -190,6 +194,20 @@ impl<'a, M> Element<'a, M> {
     /// not know. The semantic tree has the whole text.
     pub fn truncate(mut self) -> Self {
         self.truncate = true;
+        self
+    }
+
+    /// The text in bold: a heading, or what a window or a row is called.
+    pub fn bold(mut self) -> Self {
+        self.bold = true;
+        self
+    }
+
+    /// A button or a list without a face of its own: it stands on what is
+    /// behind it (a title bar, a sidebar). A button's text has the colour
+    /// from [`Element::color`], and only a pressed or selected one is filled.
+    pub fn flat(mut self) -> Self {
+        self.flat = true;
         self
     }
 

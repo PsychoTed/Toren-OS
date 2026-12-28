@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The devices the guest finds: a serial port, a network card, a pipe for a USB device, one for the Wi-Fi network's name and password,
-//! and an I/O APIC. Everything else answers as an empty bus does.
+//! one for firmware, and an I/O APIC. Everything else answers as an empty bus does.
 
 use super::ioapic::{self, IoApic};
 use super::net::Net;
@@ -25,6 +25,7 @@ pub struct Devices {
     pub pci: Pci,
     pub usb: Port,
     pub wifi: Port,
+    pub firmware: Port,
 }
 
 /// Where Linux finds the network card and the pipes, and their interrupt lines. It is told on its command line
@@ -35,8 +36,11 @@ const USB: u64 = 0xd000_1000;
 const USB_LINE: usize = 6;
 const WIFI: u64 = 0xd000_2000;
 const WIFI_LINE: usize = 7;
+const FIRMWARE: u64 = 0xd000_3000;
+const FIRMWARE_LINE: usize = 8;
 pub const CARDS: &str = "virtio_mmio.device=0x200@0xd0000000:5 \
-    virtio_mmio.device=0x200@0xd0001000:6 virtio_mmio.device=0x200@0xd0002000:7";
+    virtio_mmio.device=0x200@0xd0001000:6 virtio_mmio.device=0x200@0xd0002000:7 \
+    virtio_mmio.device=0x200@0xd0003000:8";
 /// The guest's end of the cable between it and Toren. Nobody else sees it.
 const NET_ADDRESS: [u8; 6] = [2, 0, 0, 0, 0, 1];
 const _: () = assert!(virtio::SIZE == 0x200 && NET == 0xd000_0000 && NET_LINE == 5);
@@ -57,6 +61,7 @@ impl Devices {
             pci: Pci::new(),
             usb: Port::new("usb"),
             wifi: Port::new("wifi"),
+            firmware: Port::new("firmware"),
         }
     }
 
@@ -101,6 +106,8 @@ impl Devices {
                     self.usb.read(offset, width).into()
                 } else if let Some(offset) = Self::card(WIFI, address) {
                     self.wifi.read(offset, width).into()
+                } else if let Some(offset) = Self::card(FIRMWARE, address) {
+                    self.firmware.read(offset, width).into()
                 } else {
                     u64::MAX
                 }
@@ -118,6 +125,8 @@ impl Devices {
             return self.usb.write(offset, width, value as u32);
         } else if let Some(offset) = Self::card(WIFI, address) {
             return self.wifi.write(offset, width, value as u32);
+        } else if let Some(offset) = Self::card(FIRMWARE, address) {
+            return self.firmware.write(offset, width, value as u32);
         }
         false
     }
@@ -129,6 +138,7 @@ impl Devices {
             (self.net.interrupt(), NET_LINE),
             (self.usb.interrupt(), USB_LINE),
             (self.wifi.interrupt(), WIFI_LINE),
+            (self.firmware.interrupt(), FIRMWARE_LINE),
         ]
         .into_iter()
         .filter_map(|(news, line)| news.then(|| self.ioapic.raise(line)).flatten())

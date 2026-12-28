@@ -12,6 +12,8 @@ static MOUSE_QUEUE: Ring = Ring::new();
 static ARRIVED: AtomicU32 = AtomicU32::new(0);
 static DISABLED: AtomicBool = AtomicBool::new(false);
 static IRQ_MODE: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "selftest")]
+static STARTED_RIGHT: AtomicBool = AtomicBool::new(false);
 
 /// From the keyboard and mouse interrupts (IRQ 1 and 12): put the byte in
 /// the keyboard's or the mouse's queue, nothing more.
@@ -229,31 +231,23 @@ fn ask_for_wheel() -> bool {
         && mouse_command(100)
 }
 
-/// Turn on the PS/2 mouse: aux port, its interrupt (IRQ 12), defaults and
-/// streaming. Without a mouse (no ACK) nothing changes for the keyboard.
-fn enable_mouse(cfg: u8) {
-    // SAFETY: the i8042 ports.
-    unsafe {
-        if !wait_write() { return; }
-        outb(0x64, 0xA8);
-        if !mouse_command(0xF6) { return; }
-        start_as_mouse();
-        // An answer that came late is not the next one's.
-        if drain_pending().is_err() || !mouse_command(0xF6) { return; }
-        let mut wheel = ask_for_wheel();
-        if !wheel {
-            // The mouse may have stopped in the middle of the question: from the start again. The defaults do
-            // not take the wheel back from one that got as far as that, so ask what it is now.
-            if drain_pending().is_err() || !mouse_command(0xF6) { return; }
-            wheel = mouse_number() == Some(3);
-        }
-        crate::input::mouse_has_wheel(wheel);
-        crate::println!("PS/2 mouse: packets of {} bytes", if wheel { 4 } else { 3 });
-        if !(mouse_command(0xF4) && wait_write()) { return; }
-        outb(0x64, 0x60);
-        if !wait_write() { return; }
-        outb(0x60, (cfg | 0x02) & !0x20);
+/// Turn on the PS/2 mouse: aux port, defaults and streaming. The caller turns on its interrupt (IRQ 12).
+/// False without a mouse (no ACK).
+fn enable_mouse() -> bool {
+    if !controller(0xA8) || !mouse_command(0xF6) { return false; }
+    start_as_mouse();
+    // An answer that came late is not the next one's.
+    if drain_pending().is_err() || !mouse_command(0xF6) { return false; }
+    let mut wheel = ask_for_wheel();
+    if !wheel {
+        // The mouse may have stopped in the middle of the question: from the start again. The defaults do
+        // not take the wheel back from one that got as far as that, so ask what it is now.
+        if drain_pending().is_err() || !mouse_command(0xF6) { return false; }
+        wheel = mouse_number() == Some(3);
     }
+    crate::input::mouse_has_wheel(wheel);
+    crate::println!("PS/2 mouse: packets of {} bytes", if wheel { 4 } else { 3 });
+    mouse_command(0xF4)
 }
 
 fn wait_write() -> bool {
@@ -288,22 +282,136 @@ fn drain_pending() -> Result<(), &'static str> {
     Err("output buffer did not drain")
 }
 
-/// Enable keyboard interrupts on firmware that leaves IRQ1 disabled.
-pub fn enable_irq() -> Result<(), &'static str> {
-    drain_pending()?;
-    unsafe {
-        if !wait_write() { return Err("config read command timed out"); }
-        outb(0x64, 0x20);
-        if !wait_read() { return Err("config read response timed out"); }
-        let cfg = inb(0x60) | 0x01;
-        if !wait_write() { return Err("config write command timed out"); }
-        outb(0x64, 0x60);
-        if !wait_write() { return Err("config write data timed out"); }
-        outb(0x60, cfg);
-        enable_mouse(cfg);
+/// The controller's settings (its command byte).
+mod config {
+    pub const KEY_IRQ: u8 = 0x01;
+    pub const MOUSE_IRQ: u8 = 0x02;
+    pub const KEY_OFF: u8 = 0x10;
+    pub const MOUSE_OFF: u8 = 0x20;
+    /// Translate the keyboard's codes (set 2) to the ones `arch::keymap` reads (set 1).
+    pub const TRANSLATE: u8 = 0x40;
+
+    /// What Toren wants while it sets up, whatever was there: the keyboard on, the mouse off, no interrupts.
+    /// The other bits belong to the machine.
+    pub const fn known(left: u8) -> u8 {
+        left & !(KEY_IRQ | MOUSE_IRQ | KEY_OFF) | MOUSE_OFF | TRANSLATE
     }
+}
+
+/// A command to the controller itself.
+fn controller(cmd: u8) -> bool {
+    if !wait_write() { return false; }
+    // SAFETY: the i8042 ports.
+    unsafe { outb(0x64, cmd) };
+    true
+}
+
+fn read_config() -> Result<u8, &'static str> {
+    if !controller(0x20) { return Err("config read command timed out"); }
+    if !wait_read() { return Err("config read response timed out"); }
+    // SAFETY: the i8042 ports.
+    Ok(unsafe { inb(0x60) })
+}
+
+fn write_config(cfg: u8) -> Result<(), &'static str> {
+    if !controller(0x60) { return Err("config write command timed out"); }
+    if !wait_write() { return Err("config write data timed out"); }
+    // SAFETY: the i8042 ports.
+    unsafe { outb(0x60, cfg) };
+    Ok(())
+}
+
+/// Send `cmd` to the keyboard and wait for its answer: 0xFA (done) or 0xFE (not understood). `None` when it is
+/// silent. A key pressed just now goes to the queue.
+fn keyboard_command(cmd: u8) -> Option<u8> {
+    if !wait_write() { return None; }
+    // SAFETY: the i8042 ports.
+    unsafe { outb(0x60, cmd) };
+    for _ in 0..8 {
+        if !wait_read() { return None; }
+        // SAFETY: the i8042 ports; the status said that there is a byte.
+        let (status, byte) = unsafe { (inb(0x64), inb(0x60)) };
+        match byte {
+            _ if status & 0x20 != 0 => {}
+            0xFA | 0xFE => return Some(byte),
+            _ => queue(byte, false),
+        }
+    }
+    None
+}
+
+/// Start the keyboard from its defaults: another system may have chosen other codes or told it to be quiet.
+/// Not the full reset (0xFF): Linux does not send it by default either, some laptops take it badly.
+/// One that does not answer (none there, or the firmware's imitation of one) is used as it is.
+fn start_keyboard() {
+    let defaults = keyboard_command(0xF6);
+    let on = defaults.and_then(|_| keyboard_command(0xF4));
+    if (defaults, on) != (Some(0xFA), Some(0xFA)) {
+        crate::println!("PS/2 keyboard: defaults {defaults:02x?}, on {on:02x?}");
+    }
+}
+
+/// Take over the controller, the keyboard and the mouse. Nothing they were left with counts.
+pub fn enable_irq() -> Result<(), &'static str> {
+    #[cfg(feature = "selftest")]
+    leave_wrong();
+    // Tells a machine without the controller from one that does not obey.
+    drain_pending()?;
+    // Both quiet, so that a key or a motion is not taken for the settings.
+    if !controller(0xAD) || !controller(0xA7) { return Err("ports did not turn off"); }
+    drain_pending()?;
+    let left = read_config()?;
+    let cfg = config::known(left);
+    write_config(cfg)?;
+    let now = read_config()?;
+    if now & (config::KEY_OFF | config::TRANSLATE) != config::TRANSLATE {
+        crate::println!("PS/2 controller: settings {now:02x}, asked for {cfg:02x}, were {left:02x}");
+    }
+    start_keyboard();
+    let cfg = cfg | config::KEY_IRQ;
+    write_config(cfg)?;
+    if enable_mouse() {
+        write_config((cfg | config::MOUSE_IRQ) & !config::MOUSE_OFF)?;
+    } else {
+        // It may have been turned on to be asked.
+        write_config(cfg)?;
+    }
+    #[cfg(feature = "selftest")]
+    STARTED_RIGHT.store(started_right(), Ordering::Relaxed);
     IRQ_MODE.store(true, Ordering::Relaxed);
     Ok(())
+}
+
+/// Self-test: what another system could leave. The keyboard sends other codes (set 3) and is told to be quiet, its
+/// clock is off, nothing is translated.
+#[cfg(feature = "selftest")]
+fn leave_wrong() {
+    if drain_pending().is_err() { return; }
+    for cmd in [0xF0, 3, 0xF5] {
+        keyboard_command(cmd);
+    }
+    let _ = write_config(config::KEY_OFF | config::MOUSE_IRQ);
+}
+
+/// Is nothing of `leave_wrong` left? Asked before the interrupts are on, for `test_start`: later the handler would
+/// take the answers.
+#[cfg(feature = "selftest")]
+fn started_right() -> bool {
+    let cfg = read_config();
+    // Which codes the keyboard sends now: the answer 2 comes translated, as 0x41.
+    let set = [0xF0, 0].into_iter().all(|cmd| keyboard_command(cmd) == Some(0xFA)) && wait_read();
+    // SAFETY: the i8042 ports; the status said that there is a byte.
+    let set = set.then(|| unsafe { inb(0x60) });
+    crate::println!("ps2_start: settings {cfg:02x?}, codes {set:02x?}");
+    cfg.is_ok_and(|cfg| {
+        cfg & (config::KEY_IRQ | config::KEY_OFF | config::TRANSLATE) == config::KEY_IRQ | config::TRANSLATE
+    }) && set == Some(0x41)
+}
+
+/// Self-test `ps2_start`: the keyboard starts from a known state, whatever it was left in. True without an i8042.
+#[cfg(feature = "selftest")]
+pub fn test_start() -> bool {
+    DISABLED.load(Ordering::Relaxed) || STARTED_RIGHT.load(Ordering::Relaxed)
 }
 
 /// Läser en scancode om en finns (och den kommer från tangentbordet, inte musen).

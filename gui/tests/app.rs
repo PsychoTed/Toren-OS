@@ -231,9 +231,11 @@ fn paint_draws_buttons_focus_and_text() {
     let add = ui.semantics()[3].bounds;
     // Inside the button face, away from the label.
     assert_eq!(
-        at(&pixels, add.x + 3, add.y + 3),
+        at(&pixels, add.x + 9, add.y + 3),
         rgba(night.surface_raised)
     );
+    // Its corners are round: the outermost pixel shows what is behind.
+    assert_eq!(at(&pixels, add.x + 1, add.y + 1), rgba(night.background));
     // Text left non-background pixels somewhere in the status line.
     let status = ui.semantics()[1].bounds;
     let inked = (status.y..status.y + status.height)
@@ -243,7 +245,7 @@ fn paint_draws_buttons_focus_and_text() {
     assert!(inked > 20, "status text drawn ({inked} pixels)");
     tap(&mut ui, TAB);
     ui.paint(&mut pixels);
-    assert_eq!(at(&pixels, add.x + 1, add.y + 3), rgba(night.accent));
+    assert_eq!(at(&pixels, add.x + 1, add.y + 9), rgba(night.accent));
     // A buffer smaller than the window is clipped, not overrun.
     let mut small = vec![[0u8; 4]; 10];
     ui.paint(&mut small);
@@ -302,7 +304,7 @@ fn scale_keeps_the_logical_layout_and_paints_larger() {
     let mut pixels = vec![[0u8; 4]; width * SIZE.height * 3 / 2];
     scaled.paint(&mut pixels);
     let night = Palette::NIGHT.surface_raised;
-    let face = pixels[((add.y + 3) * 3 / 2) as usize * width + ((add.x + 3) * 3 / 2) as usize];
+    let face = pixels[((add.y + 3) * 3 / 2) as usize * width + ((add.x + 9) * 3 / 2) as usize];
     assert_eq!(face, [night[0], night[1], night[2], 255]);
     // Out-of-range scales are ignored.
     scaled.set_scale(99);

@@ -88,13 +88,26 @@ def focused_name(nodes):
 def focus(toren, name):
     """Tab to the button `name`. The next Tab waits until the app has shown where the last one
     led: a Tab too many would move on from the button after it was found (GUI-175)."""
-    for _ in range(12):
+    for _ in range(20):
         node = toren.focused()
         if node and node.name == name:
             return
         toren.key("tab")
         toren.wait(lambda nodes: focused_name(nodes) not in (None, node and node.name))
     raise AssertionError(f"Tab never reached {name!r}: {toren.tree()}")
+
+
+def go(toren, page):
+    """Open a page with the keys: Tab to the sidebar, then the arrows."""
+    toren.wait_for("ListItem", page)
+    names = [n.name for n in toren.tree() if n.role == "ListItem" and n.x == 0]
+    focus(toren, "Pages")
+    at = next(names.index(n.name) for n in toren.tree() if n.role == "ListItem" and "selected" in n.flags)
+    wanted = names.index(page)
+    while at != wanted:
+        toren.key("down" if wanted > at else "up")
+        at += 1 if wanted > at else -1
+        toren.wait_for("ListItem", names[at], "selected")
 
 
 def selected(toren, theme):
@@ -132,15 +145,12 @@ def hardware_log(toren):
 
 def open_logs(toren):
     toren.launch("settings")
-    toren.wait_for("Button", "Logs")
-    focus(toren, "Logs")
-    toren.key("ret")
+    go(toren, "Logs")
     toren.wait_for("Button", "Save the logs")
 
 
 def check_time(toren):
-    focus(toren, "Time")
-    toren.key("ret")
+    go(toren, "Date and time")
     toren.wait_for("Label", "UTC (+00:00)")
     for letter in "stock":
         toren.key(letter)
@@ -190,7 +200,7 @@ def check_language(iso, folder):
         command(toren, "locale --json")
         wait_text(toren, 0, b'"lang":"sv","keymap":"se"')
         toren.launch("settings")
-        toren.wait_for("Button", "Spr\u00e5k")
+        toren.wait_for("ListItem", "Spr\u00e5k och tangentbord")
         print("Settings: both are there after a restart")
 
 
@@ -278,8 +288,7 @@ def check_scale(iso):
 
         toren.shell("mkdir /user")
         toren.launch("settings")
-        focus(toren, "Display")
-        toren.key("ret")
+        go(toren, "Display")
         toren.wait_for("Button", "Automatic")
         began = time.monotonic()
         focus(toren, "150 %")
@@ -360,6 +369,7 @@ def check_themes(iso):
         command(toren, "theme set day")
         command(toren, "write /user/zzz.toml not a theme")
         selected(toren, "day")
+        toren.wait_for("Button", "Day", "selected")
         import_file(toren, "my-theme is added. Press it to try it.")
         toren.wait_for("Button", "my-theme")
         selected(toren, "day")

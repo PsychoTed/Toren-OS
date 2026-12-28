@@ -1,14 +1,9 @@
 # Inställningar (apps/settings).
 
 settings-title = Inställningar
+pages = Sidor
 appearance = Utseende
-current-look = Så här ser det ut nu
-sample-text = Text
-sample-dim = Tips
-sample-accent = Accent
-sample-ok = OK
-sample-warning = Varning
-sample-error = Fel
+theme = Tema
 export-hint = Spara färger, hörn och glas som en temafil.
 export = Exportera till en fil...
 theme-files = Temafiler
@@ -70,7 +65,6 @@ logs-not-saved = Loggarna kunde inte sparas. Försök igen.
 logs-no-answer = Loggtjänsten svarar inte. Försök igen.
 
 time = Datum och tid
-time-page = Tid
 city-search = Skriv för att söka stad eller land: { $text }|
 cities = Städer
 no-city = Ingen stad passar. Pröva en annan stad i samma tidszon.
@@ -81,7 +75,6 @@ more-options = Fler alternativ
 hardware-clock = Datorns egen klocka visar lokal tid
 hardware-clock-hint = Välj detta om du även kör Windows på datorn. Det spelar bara roll tills Toren har hämtat tiden från nätet.
 
-language = Språk
 language-and-keyboard = Språk och tangentbord
 language-hint = Språket i Torens texter:
 keyboard-hint = Tangentbordets layout:

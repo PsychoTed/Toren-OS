@@ -397,5 +397,7 @@ pub fn route_ps2(info: &acpi::Info) {
         let me = lapic_read(LAPIC_ID) >> 24;
         route(info, 1, VEC_KEYBOARD, me);
         route(info, 12, VEC_MOUSE, me);
+        // A byte that came before the route holds its line up: read it, or the line never rises again.
+        super::keyboard::irq();
     }
 }

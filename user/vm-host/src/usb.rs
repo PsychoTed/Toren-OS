@@ -184,7 +184,7 @@ impl Usb {
         let (Some(speed), Some(device)) = (u32_at(payload, 0), u32_at(payload, 4)) else {
             return Err(ul::ERR_MALFORMED);
         };
-        if payload.len() != ul::ATTACH_BYTES || !(1..=3).contains(&speed) || device == 0 {
+        if payload.len() != ul::ATTACH_BYTES || !matches!(speed, 1..=3 | 5) || device == 0 {
             return Err(ul::ERR_MALFORMED);
         }
         let no_memory = |_| ul::ERR_NO_MEMORY;

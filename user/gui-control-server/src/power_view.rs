@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use crate::secure_places::{Places, Slot};
 use crate::{input::Update, placement::Point, rect::Rect};
 use libtoren::PowerAction;
 
@@ -16,53 +17,36 @@ pub enum TrustedAction {
 }
 
 pub struct Button {
-    pub rect: Rect,
+    pub slot: Slot,
     /// Message ID (`i18n/`): system text, never from a theme.
     pub label: &'static str,
     pub action: TrustedAction,
     scancode: u16,
 }
 
-const WIDTH: u32 = 192;
-const fn button(
-    column: u32,
-    row: u32,
-    label: &'static str,
-    action: TrustedAction,
-    scancode: u16,
-) -> Button {
+const fn button(slot: Slot, label: &'static str, action: TrustedAction, scancode: u16) -> Button {
     Button {
-        rect: Rect(16 + column * (WIDTH + 8), 24 + row * 32, WIDTH, 24),
+        slot,
         label,
         action,
         scancode,
     }
 }
 
+const OFF: TrustedAction = TrustedAction::Power(PowerAction::PowerOff);
+const RESTART: TrustedAction = TrustedAction::Power(PowerAction::Restart);
+const RESET: TrustedAction = TrustedAction::ResetAppearance;
 const BUTTONS: [Button; 5] = [
+    button(Slot(0, false), "trusted-back", TrustedAction::Back, 0x01), // Esc
     button(
-        0,
-        0,
-        "menu-power-off",
-        TrustedAction::Power(PowerAction::PowerOff),
-        0x19,
-    ), // P
-    button(
-        1,
-        0,
-        "menu-power-restart",
-        TrustedAction::Power(PowerAction::Restart),
-        0x13,
-    ), // R
-    button(
-        0,
-        1,
-        "trusted-reset-appearance",
-        TrustedAction::ResetAppearance,
-        0x14,
-    ), // T
-    button(1, 1, "trusted-back", TrustedAction::Back, 0x01), // Esc
-    button(0, 5, "trusted-unlock-yes", TrustedAction::Unlock, 0x1c), // Enter
+        Slot(0, true),
+        "trusted-unlock-yes",
+        TrustedAction::Unlock,
+        0x1c,
+    ), // Enter
+    button(Slot(1, false), "menu-power-off", OFF, 0x19),               // P
+    button(Slot(1, true), "menu-power-restart", RESTART, 0x13),        // R
+    button(Slot(2, false), "trusted-reset-appearance", RESET, 0x14),   // T
 ];
 
 /// The buttons to show, with their numbers. Without a desktop behind the view there is only power.
@@ -129,8 +113,14 @@ impl Controls {
                     return None;
                 }
                 let Point(x, y) = self.cursor;
+                let places = Places::new(width, height, self.desktop);
                 let current = buttons(self.desktop, self.unlock)
-                    .find(|button| button.rect.intersect(Rect(x, y, 1, 1)).is_some())
+                    .find(|button| {
+                        places
+                            .button(button.slot)
+                            .intersect(Rect(x, y, 1, 1))
+                            .is_some()
+                    })
                     .map(|button| button.action);
                 if pressed {
                     self.pressed = current;
@@ -174,15 +164,22 @@ mod tests {
                 pressed,
             })
         };
-        input(Update::PointerMove { axis: 0, delta: 18 });
-        input(Update::PointerMove { axis: 1, delta: 20 });
+        let places = Places::new(640, 480, true);
+        let Rect(x, y, ..) = places.button(Slot(1, false));
+        let across = places.button(Slot(1, true)).0 - x;
+        let right = |delta: u32| Update::PointerMove {
+            axis: 0,
+            delta: delta as i32,
+        };
+        input(right(x));
+        input(Update::PointerMove {
+            axis: 1,
+            delta: y as i32 - 8,
+        });
         assert_eq!(input(button(false)), None);
         assert_eq!(input(key(false)), None);
         assert_eq!(input(button(true)), None);
-        input(Update::PointerMove {
-            axis: 0,
-            delta: 205,
-        });
+        input(right(across));
         assert_eq!(input(button(false)), None);
         assert_eq!(input(button(true)), None);
         assert_eq!(
@@ -194,7 +191,7 @@ mod tests {
             input(key(false)),
             Some(TrustedAction::Power(PowerAction::PowerOff))
         );
-        assert_eq!(view.cursor(), Some(Point(223, 28)));
+        assert_eq!(view.cursor(), Some(Point(x + across, y)));
     }
 
     #[test]
@@ -243,15 +240,19 @@ mod tests {
     }
 
     #[test]
-    fn every_label_fits_its_button_and_no_buttons_overlap() {
+    fn every_label_fits_its_button_and_each_has_its_own_place() {
+        let Rect(_, _, width, _) = Places::new(480, 320, true).button(Slot(0, false));
         for (index, button) in BUTTONS.iter().enumerate() {
             for text in crate::i18n::all(button.label) {
                 assert_ne!(text, button.label);
-                assert!(text.chars().count() as u32 * 8 <= WIDTH - 8, "{text}");
+                let needs = crate::vector::width(text, crate::vector::TITLE);
+                assert!(needs <= width - 16, "{text}");
             }
-            for other in &BUTTONS[..index] {
-                assert!(button.rect.intersect(other.rect).is_none());
-            }
+            assert!(
+                BUTTONS[..index]
+                    .iter()
+                    .all(|other| other.slot != button.slot)
+            );
         }
     }
 }

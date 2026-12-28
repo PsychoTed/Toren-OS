@@ -69,6 +69,24 @@ fn rename(from: &str, to: &str) -> io::Result<()> {
     }
 }
 
+/// Linux's own test driver asks for firmware that only Toren has, and for some that nobody has.
+fn try_firmware() -> io::Result<()> {
+    const ASK: &str = "/sys/devices/virtual/misc/test_firmware/trigger_request";
+    // The real init program mounts it.
+    wait_for(|| fs::exists(ASK).unwrap_or(false).then_some(()));
+    if fs::write(ASK, "toren/none.bin").is_ok() {
+        return Err(io::Error::other("got a file that is not there"));
+    }
+    fs::write(ASK, "toren/try.bin")?;
+    // As build-test-guest.sh makes it.
+    let wanted: String = (1..=200_000).map(|n| format!("{n}\n")).collect();
+    if fs::read("/dev/test_firmware")? != wanted.as_bytes() {
+        return Err(io::Error::other("not the right firmware"));
+    }
+    println!("try-ap: the firmware is right");
+    Ok(())
+}
+
 fn mount(kind: &CStr, at: &CStr) -> io::Result<()> {
     fs::create_dir_all(at.to_string_lossy().as_ref())?;
     // SAFETY: zero-terminated strings, no data.
@@ -84,6 +102,7 @@ fn first() -> io::Result<()> {
         // `hostapd` wants random numbers from it.
         mount(c"devtmpfs", c"/dev")?;
         Command::new("/init").arg("serve").spawn()?;
+        Command::new("/init").arg("firmware").spawn()?;
         // The init program looks for networks at once, and this one is to be there.
         wait_for(|| (attribute(AP, "operstate")? == "up").then_some(()));
         for at in [c"/dev", c"/sys"] {
@@ -143,10 +162,10 @@ fn access_point() -> io::Result<()> {
 }
 
 fn main() {
-    let result = if env::args().nth(1).as_deref() == Some("serve") {
-        access_point()
-    } else {
-        first()
+    let result = match env::args().nth(1).as_deref() {
+        Some("serve") => access_point(),
+        Some("firmware") => try_firmware(),
+        _ => first(),
     };
     if let Err(error) = result {
         println!("try-ap: FAIL {error}");

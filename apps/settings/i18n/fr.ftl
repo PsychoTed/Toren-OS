@@ -2,14 +2,9 @@
 # Paramètres (apps/settings).
 
 settings-title = Paramètres
+pages = Pages
 appearance = Apparence
-current-look = Votre apparence actuelle
-sample-text = Texte
-sample-dim = Indication
-sample-accent = Accent
-sample-ok = OK
-sample-warning = Avertissement
-sample-error = Erreur
+theme = Thème
 export-hint = Enregistrer couleurs, coins et verre dans un thème.
 export = Exporter vers un fichier...
 theme-files = Fichiers de thème
@@ -71,7 +66,6 @@ logs-not-saved = Les journaux n'ont pas pu être enregistrés. Réessayez.
 logs-no-answer = Le service des journaux ne répond pas. Réessayez.
 
 time = Date et heure
-time-page = Heure
 city-search = Tapez pour chercher une ville ou un pays : { $text }|
 cities = Villes
 no-city = Aucune ville ne correspond. Essayez une autre ville du même fuseau.
@@ -82,7 +76,6 @@ more-options = Plus d'options
 hardware-clock = L'horloge de cet ordinateur est à l'heure locale
 hardware-clock-hint = À choisir si vous utilisez aussi Windows ici. Cela ne compte que tant que Toren n'a pas l'heure du réseau.
 
-language = Langue
 language-and-keyboard = Langue et clavier
 language-hint = La langue des textes de Toren :
 keyboard-hint = La disposition du clavier :
