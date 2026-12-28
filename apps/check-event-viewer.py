@@ -99,9 +99,11 @@ def check(iso, picture):
         if picture:
             screenshot(toren, picture.replace(".png", "-crash.png"))
 
+        content = toren.content
         toren.open("calculator", timeout=120)
         crash(toren, 2)
-        toren.app = APP
+        # Back to this window, which draws its title bar itself.
+        toren.app, toren.content = APP, content
         new = lambda nodes: next((n for n in nodes if n.role == "Button" and n.name.startswith("Show ")), None)
         nodes = toren.wait(new, timeout=60)
         assert len(rows(nodes)) == 1, rows(nodes)

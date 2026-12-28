@@ -152,7 +152,7 @@ pub(crate) fn widget<M>(
                 | u32::from(placed.flat) << 8
         }
         Widget::Panel => {
-            for [r, g, b] in [p.background, p.surface, p.text_dim] {
+            for [r, g, b] in [p.background, p.color(placed.color), p.text_dim] {
                 key = key.rgba([r, g, b, 255]);
             }
             1 << 9

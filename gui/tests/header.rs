@@ -321,3 +321,47 @@ fn a_panel_is_a_round_face_that_only_shows() {
         assert_eq!(at(&with, x, y), at(&without, x, y), "{x},{y}");
     }
 }
+
+/// A panel in the title bar, with a sidebar this wide.
+struct Search(u32);
+
+impl App for Search {
+    type Message = Msg;
+    fn title(&self) -> Text {
+        Text::data("Search") // i18n: data (test)
+    }
+    fn update(&mut self, _: Msg) -> Task {
+        Task::None
+    }
+    fn view(&self) -> Element<'_, Msg> {
+        label(Text::data("")) // i18n: data (test)
+    }
+    fn header(&self) -> Option<Header<'_, Msg>> {
+        let field = row(vec![label(Text::data(""))]).panel(); // i18n: data (test)
+        let bar = Header::new().start(vec![field.length(Length::Fixed(100))]);
+        Some(bar.sidebar(self.0))
+    }
+}
+
+#[test]
+fn a_panel_stands_out_from_the_title_bar_with_and_without_a_sidebar() {
+    for sidebar in [0, 100] {
+        let environment = Environment {
+            language: "en",
+            translations: &[("en", "")],
+            keyboard: Layout::Us,
+            palette: Palette::NIGHT,
+            fonts: Vec::new(),
+        };
+        let mut ui = Ui::new(Search(sidebar), environment, SIZE).unwrap();
+        for focused in [true, false] {
+            ui.set_activity(focused, false);
+            let mut pixels = vec![[0u8; 4]; SIZE.width * SIZE.height];
+            ui.paint(&mut pixels);
+            let at = |x: u32, y: usize| pixels[y * SIZE.width + x as usize];
+            // In the field, and above it.
+            let (field, bar) = (at(sidebar + 50, 20), at(sidebar + 50, 1));
+            assert_ne!(field, bar, "{sidebar} {focused}");
+        }
+    }
+}

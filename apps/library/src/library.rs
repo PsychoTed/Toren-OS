@@ -10,8 +10,9 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::time::Duration;
 use toren_gui::app::{
-    Align, App, Element, Image, Key, KeyEvent, Length, Modifiers, MsgId, Named, Role, SCROLL_BAR,
-    Task, Text, TextSize, Timer, WindowSpec, button, column, every, label, list, row,
+    Align, App, Element, Header, Image, Key, KeyEvent, Length, Modifiers, MsgId, Named, Role,
+    SCROLL_BAR, Task, Text, TextSize, Timer, WindowSpec, button, canvas, column, every, label,
+    list, row,
 };
 use toren_gui_proto::library::{Request, State, Work};
 use toren_shelf::{About, apps, at, find};
@@ -442,6 +443,33 @@ impl<S: System> Library<S> {
         row(items).spacing(8).length(Length::Fixed(44))
     }
 
+    /// The title bar over all apps: what is searched for is in the place of the title.
+    fn tools(&self) -> Header<'_, Msg> {
+        let typed = Text::id(ids::SEARCH).with("text", self.typed.clone());
+        let glass = canvas(24.0, 24.0)
+            .stroke_circle(10.5, 10.5, 6.0, 1.8, Role::Accent)
+            .line(15.0, 15.0, 20.0, 20.0, 1.8, Role::Accent);
+        let search = row(vec![
+            Element::from(glass).padding(9).length(Length::Fixed(34)),
+            label(typed).align(Align::Start).truncate().fill(),
+        ]);
+        let mut look = button(Text::id(ids::REFRESH));
+        if self.is_free() {
+            look = look.on_press(Msg::Look);
+        }
+        let mut show = button(Text::id(ids::SHOW));
+        if let Some(at) = self.selected {
+            show = show.on_press(Msg::Open(at));
+        }
+        Header::new()
+            .start(vec![search.panel().fill()])
+            .end(vec![
+                look.length(Length::Fixed(170)),
+                show.length(Length::Fixed(100)),
+            ])
+            .without_title()
+    }
+
     fn all_apps(&self) -> Element<'_, Msg> {
         let tab = |tab: Tab, id| {
             let count = i64::try_from(self.found[tab as usize].len()).unwrap_or(i64::MAX);
@@ -450,12 +478,6 @@ impl<S: System> Library<S> {
                 .on_press(Msg::Show(tab))
                 .fill()
         };
-        let mut look = button(Text::id(ids::REFRESH));
-        if self.is_free() {
-            look = look.on_press(Msg::Look);
-        }
-        let typed = Text::id(ids::SEARCH).with("text", self.typed.clone());
-        let search = label(typed).align(Align::Start).truncate().fill();
         let categories = list(CATEGORIES.len().saturating_add(1), |at| {
             let one = at.checked_sub(1).and_then(|at| CATEGORIES.get(at));
             let name = one.map_or(ids::ALL_APPS, |(_, name)| *name);
@@ -506,17 +528,7 @@ impl<S: System> Library<S> {
                 .on_activate(Msg::Open);
             Element::from(rows).id(self.list_name())
         });
-        let mut show = button(Text::id(ids::SHOW));
-        if let Some(at) = self.selected {
-            show = show.on_press(Msg::Open(at));
-        }
         column(vec![
-            row(vec![
-                search,
-                look.length(Length::Fixed(200)),
-                show.length(Length::Fixed(110)),
-            ])
-            .spacing(8),
             row(vec![
                 tab(Tab::Confirmed, ids::CONFIRMED),
                 tab(Tab::NotConfirmed, ids::NOT_CONFIRMED),
@@ -624,8 +636,6 @@ impl<S: System> Library<S> {
             top.push(update.length(Length::Fixed(130)));
         }
         top.push(act.length(Length::Fixed(130)));
-        let back = button(Text::id(ids::BACK)).on_press(Msg::Back);
-        top.push(back.length(Length::Fixed(130)));
         let mut items = vec![row(top).spacing(8).length(Length::Fixed(40))];
         if listed.is_some() {
             let (text, role) = page::publisher(&app);
@@ -751,6 +761,14 @@ impl<S: System> App for Library<S> {
             Some(_) => PAGE,
             None => self.list_name(),
         })
+    }
+
+    fn header(&self) -> Option<Header<'_, Msg>> {
+        if self.page.is_none() {
+            return Some(self.tools());
+        }
+        let back = button(Text::id(ids::BACK)).on_press(Msg::Back);
+        Some(Header::new().start(vec![back.length(Length::Fixed(100))]))
     }
 
     fn view(&self) -> Element<'_, Msg> {
