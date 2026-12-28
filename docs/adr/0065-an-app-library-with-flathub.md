@@ -75,7 +75,7 @@ So one signature covers everything, and it does not matter which server or cache
    ([COMPATIBILITY.md](../COMPATIBILITY.md) says what an app sees). The variables are the same for all runtimes; those that an app asks for itself are not read yet.
 5. A session bus for each app. KMines ends at once without one, and other KDE apps may too. Done: `linux/bus`, a bus of Toren's own
    (see "Alternatives").
-6. Installed apps in the Apps menu, with their own icon, started without a terminal. **Built:** a group of their own, "Linux apps", which is
+6. Installed apps in the Apps menu, with their own icon, started without a terminal. **Built:** a group of their own, "Installed", which is
    there when an app is. A worker beside the desktop starts them ([ABI.md](../ABI.md), "Installed apps"). Name and icon are a stranger's: the name is cleaned and
    stands only in that group, and the icon is decoded in a process that gets nothing but the file. An app that already runs gets its window brought forward.
 7. The window: the list, search, what an app asks for, install with progress, remove. **Built so far:** names, summaries and descriptions, and the search in them (`apps find`). Flathub has them in one signed file for

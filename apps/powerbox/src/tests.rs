@@ -835,7 +835,7 @@ fn a_file_from_files_is_never_app_data_or_trash() {
 
 #[test]
 fn a_program_starts_only_from_its_button() {
-    let ask = |language| {
+    let ask = |language, for_windows| {
         let environment = Environment {
             language,
             translations: &crate::TRANSLATIONS,
@@ -844,20 +844,24 @@ fn a_program_starts_only_from_its_button() {
             fonts: Vec::new(),
         };
         let name = String::from("tool\u{202e}gnp.exe");
-        Ui::new(crate::ask::Ask::new(name), environment, ASK).unwrap()
+        Ui::new(crate::ask::Ask::new(name, for_windows), environment, ASK).unwrap()
     };
     const ASK: Size = Size {
         width: 520,
         height: 184,
     };
     for (key, closes) in [(ENTER, false), (ESC, true)] {
-        let mut ui = ask("en");
+        let mut ui = ask("en", false);
         ui.key(key, true);
         ui.key(key, false);
         assert_eq!((ui.closed(), ui.app().yes()), (closes, false));
     }
-    for (language, _) in crate::TRANSLATIONS {
-        let mut ui = ask(language);
+    let all = |for_windows| {
+        let languages = crate::TRANSLATIONS.iter();
+        languages.map(move |(language, _)| (*language, for_windows))
+    };
+    for (language, for_windows) in all(false).chain(all(true)) {
+        let mut ui = ask(language, for_windows);
         let nodes = ui.semantics();
         // The name cannot pass for another one, and everything fits.
         assert!(nodes.iter().any(|n| n.name.contains("tool[U+202E]gnp.exe")));

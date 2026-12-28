@@ -32,6 +32,8 @@ start-question = Starta ”{ $name }”?
 start-from = Det kommer inte från appbiblioteket.
 start-locked = Det körs inlåst: utan nät och utan dina filer.
 start-folder = Det som programmet sparar tas bort innan nästa startas.
+start-windows = Det körs i Wine: det når internet, men inte dina filer.
+start-windows-folder = Det får en egen C:-disk, som andra program inte ser.
 start = Starta
 
 page-title = Behörigheter: { $app }

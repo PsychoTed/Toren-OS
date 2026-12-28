@@ -45,7 +45,7 @@ What somebody with `windows` can do at most, which is also the most that a Linux
 |---|---|
 | Number | Four windows of Linux programs at a time, all commands together. The slots that are left are for the terminal, Toren's apps and the system's dialogs. |
 | Memory | For each window what an app has. The service pays for its own copies, within the limit that each process has. |
-| Name | The compositor puts "Linux: " before every title. The mark of the system's own dialogs (ADR-0037) cannot be had this way. |
+| Name | The compositor puts "Linux: " before every title, or "Windows: " for a Windows program that Wine runs. The mark of the system's own dialogs (ADR-0037) cannot be had this way. |
 | Place | A new window opens beside the one that has the focus, or over it if that is a Linux program's too, below system dialogs and what fills the screen. It does not choose its place. |
 | Focus | Only by points 5 and 6, and never from a system dialog. A service cannot start a command itself: only a shell's own endpoint can. Otherwise the user gives it, with a click or a key. |
 | Input | Only what is meant for its own window, as for apps. The service does not pass any on to the programs yet. |

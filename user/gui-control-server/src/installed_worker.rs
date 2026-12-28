@@ -7,12 +7,12 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU32, Ordering, fence};
 use libtoren::{Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, window};
 use toren_gui_proto::installed::{
-    EDGE, ICON_BYTES, ICON_HEAD, ID, Language, MAX_ENCODED, Name, Outcome, Request, decode_app,
+    EDGE, ICON_BYTES, ICON_HEAD, Language, MAX_ENCODED, Name, Outcome, Request, WINE, decode_app,
     decode_icon, decode_outcome,
 };
 
 use crate::connections::INSTALLED_READY;
-use crate::installed::{Icon, List, MOST};
+use crate::installed::{AppId, Icon, List, MOST};
 use crate::picture::Picture;
 
 const STACK: u64 = 0x2304_1000;
@@ -37,11 +37,11 @@ pub fn picture(number: u8) -> &'static Picture {
 
 /// One start.
 struct Start {
-    /// Of an installed app.
-    id: [u8; ID],
-    id_len: usize,
-    /// Instead of one: the program in this file.
+    /// Of an installed app. Empty: the program in `file`, and [`WINE`]: the Windows program in it.
+    id: AppId,
     file: Option<OwnedHandle>,
+    /// What the user knows it by: the file's name, or the app's.
+    name: Name,
     layout: &'static str,
     windows: OwnedHandle,
 }
@@ -56,6 +56,8 @@ struct Slot {
     /// Which of [`LISTS`] to make: the one that the menu does not have.
     list: usize,
     answer: Option<Answer>,
+    /// With the answer to a start: which Windows program a file was, or empty.
+    called: AppId,
 }
 
 #[derive(Clone, Copy)]
@@ -75,6 +77,7 @@ static SLOT: Shared<Slot> = Shared(UnsafeCell::new(Slot {
     icons: false,
     list: 0,
     answer: None,
+    called: AppId::EMPTY,
 }));
 
 /// The menu has one, which nobody changes then and both threads read, and the worker makes the next in the other.
@@ -103,6 +106,8 @@ pub struct Worker {
     next: Option<Start>,
     /// The name of the app that was asked for last.
     name: Name,
+    /// After [`Done::Start`]: which Windows program the file was, or empty.
+    pub called: AppId,
 }
 
 impl Worker {
@@ -132,6 +137,7 @@ impl Worker {
             icons: false,
             next: None,
             name: Name::EMPTY,
+            called: AppId::EMPTY,
         })
     }
 
@@ -149,33 +155,33 @@ impl Worker {
         layout: &'static str,
         windows: OwnedHandle,
     ) -> Result<(), Error> {
-        let mut own = [0; ID];
-        own.get_mut(..id.len())
-            .ok_or(Error::InvalidArgument)?
-            .copy_from_slice(id.as_bytes());
-        self.next = Some(Start {
-            id: own,
-            id_len: id.len(),
-            file: None,
-            layout,
-            windows,
-        });
-        self.name = Name::clean(name).unwrap_or(Name::EMPTY);
-        self.go_on()
+        let name = Name::clean(name).unwrap_or(Name::EMPTY);
+        self.launch_with(id, None, name, layout, windows)
     }
 
-    /// As [`Self::launch`], for the program in `file`, which is not installed.
+    /// As [`Self::launch`], for the program in `file`, which is not installed. `for_windows`: Wine starts it.
     pub fn launch_file(
         &mut self,
-        file: OwnedHandle,
+        (file, name, for_windows): (OwnedHandle, Name, bool),
+        layout: &'static str,
+        windows: OwnedHandle,
+    ) -> Result<(), Error> {
+        let id = if for_windows { WINE } else { "" };
+        self.launch_with(id, Some(file), name, layout, windows)
+    }
+
+    fn launch_with(
+        &mut self,
+        id: &str,
+        file: Option<OwnedHandle>,
         name: Name,
         layout: &'static str,
         windows: OwnedHandle,
     ) -> Result<(), Error> {
         self.next = Some(Start {
-            id: [0; ID],
-            id_len: 0,
-            file: Some(file),
+            id: AppId::new(id),
+            file,
+            name,
             layout,
             windows,
         });
@@ -221,7 +227,10 @@ impl Worker {
                 self.icons = list.without_icon().is_some();
                 Done::List(list)
             }
-            Answer::Start(outcome) => Done::Start(outcome, self.name),
+            Answer::Start(outcome) => {
+                self.called = slot.called;
+                Done::Start(outcome, self.name)
+            }
         };
         Some(done)
     }
@@ -244,7 +253,11 @@ extern "C" fn worker_main(arg: u64) -> ! {
             // SAFETY: the desktop has handed the slot over with its signal.
             let slot = unsafe { &mut *SLOT.0.get() };
             slot.answer = Some(match slot.start.take() {
-                Some(start) => Answer::Start(launch(Endpoint(apps), start)),
+                Some(start) => {
+                    let (outcome, id) = launch(Endpoint(apps), start);
+                    slot.called = id;
+                    Answer::Start(outcome)
+                }
                 None => {
                     // SAFETY: the menu has the other one, which nobody writes to.
                     let (list, shown) = unsafe {
@@ -351,19 +364,25 @@ fn keep(pixels: OwnedHandle) -> Option<u8> {
     copied
 }
 
-fn launch(apps: Endpoint, start: Start) -> Outcome {
+fn launch(apps: Endpoint, start: Start) -> (Outcome, AppId) {
     let mut buf = [0; MAX_ENCODED];
     let layout = start.layout;
-    let id = core::str::from_utf8(&start.id[..start.id_len]).unwrap_or_default();
+    let id = start.id.as_str();
     let Some(language) = Language::new(crate::i18n::code()) else {
-        return Outcome::Failed;
+        return (Outcome::Failed, AppId::EMPTY);
     };
     let colours = crate::theme::palette().to_bytes();
     let request = match start.file {
-        Some(_) => Request::StartFile {
+        Some(_) if id.is_empty() => Request::StartFile {
             colours,
             language,
             layout,
+        },
+        Some(_) => Request::Open {
+            colours,
+            language,
+            layout,
+            name: start.name,
         },
         None => Request::Start {
             colours,
@@ -375,7 +394,8 @@ fn launch(apps: Endpoint, start: Start) -> Outcome {
     let caps = [Some(&start.windows), start.file.as_ref()];
     let answer = ask(apps, request, caps, &mut buf).ok();
     let outcome = answer.and_then(|(len, _)| decode_outcome(&buf[..len]).ok());
-    outcome.unwrap_or(Outcome::Failed)
+    let (outcome, id) = outcome.unwrap_or((Outcome::Failed, ""));
+    (outcome, AppId::new(id))
 }
 
 /// Waits as long as it takes: the worker's own questions all have an end, and one that crashes answers at once.

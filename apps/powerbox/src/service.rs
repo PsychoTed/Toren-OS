@@ -20,6 +20,7 @@ use alloc::vec::Vec;
 use libtoren::{Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, clock_get};
 use toren_app::Host;
 use toren_fs::{Access, FileError, Granted, Grantor, Kind};
+use toren_gui_proto::installed::is_windows_program;
 use toren_gui_proto::powerbox::{
     AppInfo, Event, Failure, Job, MAX_ENCODED, Request, decode_answer,
 };
@@ -459,7 +460,10 @@ fn start_file(
         return PickEnd::NotAllowed;
     };
     let name = path.rsplit(|&b| b == b'/').next().unwrap_or_default();
-    match host.window(window, None, Ask::new(dialog::display(name))) {
+    // The desktop's worker goes by the same name.
+    let for_windows = core::str::from_utf8(name).is_ok_and(is_windows_program);
+    let ask = Ask::new(dialog::display(name), for_windows);
+    match host.window(window, None, ask) {
         Ok(ask) if ask.yes() => {}
         _ => return PickEnd::Cancelled,
     }

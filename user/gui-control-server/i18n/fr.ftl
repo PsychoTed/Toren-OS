@@ -2,7 +2,7 @@
 # Bureau (gui-control-server) : arborescence du menu Démarrer, ADR-0031 section 2.
 
 menu-group-programs = Programmes
-menu-group-linux = Applis Linux
+menu-group-linux = Installées
 menu-group-places = Emplacements
 menu-group-settings = Paramètres
 menu-group-power = Alimentation
@@ -81,11 +81,13 @@ window-trusted-mark = Système
 app-stopped-unexpectedly = { $app } s'est arrêté de manière inattendue
 
 linux-app-running = { $app } est déjà en cours d'exécution
-linux-app-full = { $app } ne peut pas démarrer : quatre applis Linux sont déjà ouvertes
+linux-app-full = { $app } ne peut pas démarrer : quatre applis installées sont déjà ouvertes
 linux-app-gone = { $app } n'est plus installé
 linux-app-failed = { $app } n'a pas pu démarrer
 linux-file-title = Programme Linux inconnu
-linux-file-no-program = { $app } n'est pas un programme Linux pour ce type d'ordinateur
+linux-file-no-program = { $app } n'est pas un programme que ce type d'ordinateur peut exécuter
+linux-file-no-wine = { $app } est un programme Windows. Il faut Wine, qui est dans la bibliothèque d'applications
+linux-file-first = { $app } démarre bientôt. Le premier programme Windows prend environ une minute
 linux-file-no-libraries = { $app } a besoin de bibliothèques absentes ici. Elles viennent avec une application de la bibliothèque d'applications
 
 # Les fichiers du système propres à l'utilisateur sont écartés : le bureau n'a pas tenu une minute, deux fois (ADR-0064).

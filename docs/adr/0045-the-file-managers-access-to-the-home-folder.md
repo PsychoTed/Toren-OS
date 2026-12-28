@@ -58,6 +58,17 @@ Three ways were considered. John chose the first.
    - The worker copies the file into memory and starts it. The program gets an empty folder, which is emptied before the next
      start, no network, and an installed app's runtime to read if it needs libraries. The desktop writes "Unknown Linux
      program" in the title of each of its windows.
+   - **An exception: Windows programs** (files whose names end in `.exe` or `.msi`). A double click asks the powerbox's
+     question too, because that is how everyone starts them, and the command is called "Start…". It still starts nothing without a
+     yes. The name decides only which question is asked and that Wine gets the file. Without Wine the desktop says that it is
+     in the app library.
+   - **Each Windows program has a `C:` of its own** (John, 2026-12-27; [ADR-0038](0038-filesystem-layout-and-volume-names.md)
+     section 4a), in `/user/apps/windows/<id>/`. It reaches that and the internet, and none of the user's files or of what other
+     programs keep. The question says so. The file is copied into its `C:`, and the same file opens the same `C:` the next
+     time, known by its SHA-256 and not by its name.
+   - Wine makes the first `C:` once for each of its versions, and every program begins with a copy of it. A copy has links to the
+     files that are the same as Wine's own, which are read-only, so it takes about 100 MB instead of 340.
+   - What an installer puts in the Start menu comes in the Apps menu, with its icon.
 9. **The trash can.** Delete in Files moves to the trash without a question; Shift+Delete asks and then
    deletes for good (John, 2026-12-22). The trash is `/user/.trash`: one folder per removed thing, with the
    thing itself and the path it had. `tfs-server` makes both in one transaction, and puts things back the

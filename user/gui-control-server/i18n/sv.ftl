@@ -1,7 +1,7 @@
 # Skrivbordet (gui-control-server): startmenyns träd, ADR-0031 avsnitt 2.
 
 menu-group-programs = Program
-menu-group-linux = Linux-appar
+menu-group-linux = Installerade
 menu-group-places = Platser
 menu-group-settings = Inställningar
 menu-group-power = Ström
@@ -80,11 +80,13 @@ window-trusted-mark = System
 app-stopped-unexpectedly = { $app } avslutades oväntat
 
 linux-app-running = { $app } är redan igång
-linux-app-full = { $app } kan inte starta: fyra Linux-appar är redan igång
+linux-app-full = { $app } kan inte starta: fyra installerade appar är redan igång
 linux-app-gone = { $app } är inte installerad längre
 linux-app-failed = { $app } gick inte att starta
 linux-file-title = Okänt Linux-program
-linux-file-no-program = { $app } är inget Linux-program för den här sortens dator
+linux-file-no-program = { $app } är inget program som den här sortens dator kan köra
+linux-file-no-wine = { $app } är ett Windows-program. De behöver Wine, som finns i appbiblioteket
+linux-file-first = { $app } startar strax. Det första Windows-programmet tar ungefär en minut
 linux-file-no-libraries = { $app } behöver bibliotek som inte finns här. De följer med en app från appbiblioteket
 
 # Användarens egna systemfiler används inte: skrivbordet varade två gånger inte en minut med dem (ADR-0064).
