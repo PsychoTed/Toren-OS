@@ -24,7 +24,7 @@ from pathlib import Path
 PROMPT = b"toren:/>"
 ONLINE = b"net-service: online as 10.0.2.15/24"
 ROUTER = "10.0.2.2"
-KEYS = {" ": "spc", ".": "dot", "/": "slash", ":": "shift-semicolon", "-": "minus"}
+KEYS = {" ": "spc", ".": "dot", ",": "comma", "/": "slash", ":": "shift-semicolon", "-": "minus"}
 # tests/http_answer.py, and an address in the same network where nobody is.
 SERVER = "10.0.2.100"
 
@@ -120,6 +120,9 @@ def main():
             # Four answers, each with its time.
             for number in range(1, 5):
                 wait_for(rf"\n{re.escape(ROUTER)} +{number} +[0-9.]+ ms".encode(), start, 30)
+            wait_for(rb"\ntoren:/>", start, 30)
+            start = command("ping 1,1,1,1")
+            wait_for(rb"\n1,1,1,1: not an address or a name .*\ntoren:/>", start, 30)
 
         def fetch():
             start = command(f"fetch http://{SERVER}/a")

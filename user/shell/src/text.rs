@@ -129,6 +129,7 @@ pub enum Msg {
     NetBusy,
     NetTimeout,
     NetNoNameServer,
+    NetBadName,
     NetNotFound,
     NetAddress,
     NetRight,
@@ -595,6 +596,10 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         Msg::NetNoNameServer => (
             "no answer from the name servers",
             "inget svar från namnservrarna",
+        ),
+        Msg::NetBadName => (
+            "not an address or a name (an address looks like 1.1.1.1)",
+            "varken en adress eller ett namn (en adress ser ut som 1.1.1.1)",
         ),
         Msg::NetNotFound => ("no such name", "namnet finns inte"),
         Msg::NetAddress => (
