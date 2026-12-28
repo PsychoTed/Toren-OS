@@ -2306,11 +2306,11 @@ fn driver_class(function: &Function) -> Option<DriverClass> {
     }
 }
 
-/// A Wi-Fi card of a maker whose drivers the driver VM has (tools/driver-vm/wifi-pci.config): Intel, Realtek, MediaTek. For
+/// A Wi-Fi card of a maker whose drivers the driver VM has (tools/driver-vm/wifi-pci.config): Intel, Realtek, MediaTek, Atheros. For
 /// another a guest would start in vain.
 #[cfg(target_arch = "x86_64")]
 fn is_known_wifi(function: &Function) -> bool {
-    function.class >> 8 == 0x0280 && matches!(function.vendor, 0x8086 | 0x10ec | 0x14c3)
+    function.class >> 8 == 0x0280 && matches!(function.vendor, 0x8086 | 0x10ec | 0x14c3 | 0x168c)
 }
 
 #[cfg(target_arch = "x86_64")]
