@@ -5,7 +5,7 @@
 //! windows without one of their own get.
 
 use super::canvas::{Canvas, canvas, path, region};
-use super::layout::{Placed, Rect, WidgetKey, place_bar};
+use super::layout::{Placed, Rect, Widget, WidgetKey, place_bar};
 use super::text::Text;
 use super::theme::{Palette, Role};
 use super::view::{Align, Element, Length, SemanticRole, label, row};
@@ -27,6 +27,7 @@ const MARGIN: u32 = 3;
 const FACE: &str = "toren-title-bar";
 const SIDE: &str = "toren-sidebar";
 const TITLE: &str = "toren-title";
+const PAGE: &str = "toren-page";
 
 pub(super) const TEXTS: &[(&str, &str)] = &[
     ("en", include_str!("../i18n/en.ftl")),
@@ -46,6 +47,7 @@ pub struct Header<'a, M> {
     end: Vec<Element<'a, M>>,
     title: bool,
     sidebar: u32,
+    page: Option<Text>,
 }
 
 impl<M> Default for Header<'_, M> {
@@ -62,6 +64,7 @@ impl<'a, M> Header<'a, M> {
             end: Vec::new(),
             title: true,
             sidebar: 0,
+            page: None,
         }
     }
 
@@ -82,6 +85,12 @@ impl<'a, M> Header<'a, M> {
     /// and the app's elements stand beside it.
     pub fn sidebar(mut self, width: u32) -> Self {
         self.sidebar = width;
+        self
+    }
+
+    /// The name of the page beside the sidebar, in the middle above it.
+    pub fn page(mut self, name: Text) -> Self {
+        self.page = Some(name);
         self
     }
 
@@ -220,6 +229,17 @@ pub(super) fn place<M>(
         place_bar(title.id(TITLE), above, &mut placed);
     }
 
+    if let Some(name) = header.page {
+        // As much room on both sides, so that the text is in the middle.
+        let page = Rect {
+            x: sidebar + buttons,
+            width: left.saturating_sub(sidebar + buttons),
+            ..bar
+        };
+        let name = label(name).color(Role::TextBright).truncate();
+        place_bar(name.id(PAGE), page, &mut placed);
+    }
+
     let mut after = Vec::new();
     for (index, button) in (0..).zip(WindowButton::ALL) {
         // The corner belongs to the last one, so that a quick throw of the
@@ -239,6 +259,10 @@ pub(super) fn place<M>(
     }
     for placed in placed.iter_mut().chain(&mut after) {
         placed.bar = true;
+        // The app's own labels are as quiet as the title without the focus.
+        if !look.focused && matches!(placed.widget, Widget::Label { .. }) {
+            placed.color = Role::TextDim;
+        }
     }
     (placed, after)
 }

@@ -17,9 +17,13 @@ extern crate alloc;
 #[cfg(any(target_os = "none", test))]
 mod appearance;
 #[cfg(any(target_os = "none", test))]
+mod card;
+#[cfg(any(target_os = "none", test))]
 mod display;
 #[cfg(any(target_os = "none", test))]
 mod export;
+#[cfg(any(target_os = "none", test))]
+mod icons;
 #[cfg(any(target_os = "none", test))]
 mod locale;
 #[cfg(any(target_os = "none", test))]

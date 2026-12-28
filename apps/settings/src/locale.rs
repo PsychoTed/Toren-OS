@@ -9,8 +9,7 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 use toren_gui::app::{
-    Align, Element, Key, KeyEvent, Layout, Length, Modifiers, Named, Role, Text, TextSize, button,
-    label, row,
+    Align, Element, Key, KeyEvent, Layout, Length, Modifiers, Named, Role, Text, button, label, row,
 };
 use toren_settings::logs::{Answer, Request};
 use toren_settings::{Keymap, Language};
@@ -131,13 +130,13 @@ impl<W: Worker<Request, Option<Answer>>> Locale<W> {
                 .selected(layout == shown)
         });
         vec![
-            left(ids::LANGUAGE_AND_KEYBOARD).size(TextSize::Title),
             left(ids::LANGUAGE_HINT),
             row(languages.into()).spacing(8),
             left(ids::KEYBOARD_HINT),
             row(layouts.into()).spacing(8),
             label(Text::id(ids::KEYBOARD_TRY).with("text", self.typed.to_string()))
-                .align(Align::Start),
+                .align(Align::Start)
+                .length(Length::Fixed(44)),
             hint(ids::LANGUAGE_KEPT),
             hint(ids::KEYBOARD_PASSWORD),
         ]
