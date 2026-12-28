@@ -236,7 +236,11 @@ fn start_sound(plan: &str) -> Option<Result<Arc<crate::process::Process>, StartE
     let card = cards(true).into_iter().next()?;
     let mut arguments = alloc::string::String::from("sound ");
     arguments.push_str(plan);
-    Some(start_with(program, &arguments, Vec::from([creator()]), &files, Vec::from([card])))
+    let started = start_with(program, &arguments, Vec::from([creator()]), &files, Vec::from([card]));
+    if let Ok(process) = &started {
+        crate::sched::make_urgent(process);
+    }
+    Some(started)
 }
 
 fn creator() -> Grant<'static> {

@@ -37,7 +37,10 @@
 //!   hållet stoppar kärnan (`sync::assert_may_schedule`, DOS-009).
 //! - Avbrottsnästlingen (`sync`) sparas per tråd över ett trådbyte.
 //!
-//! Inga prioriteter än. Det kommer när det finns processer att prioritera.
+//! **Urgent threads** ([`make_urgent`], ADR-0071). Sound is spoilt by one late turn, so its threads are chosen before all others
+//! and take a busy core at once when they wake. For at most [`URGENT_NS`] of every [`WINDOW_NS`] each: beyond that they
+//! are ordinary threads until the next window, so none of them can take a core from everybody else. Only the kernel makes a thread
+//! urgent. The other classes of ADR-0018 (fixed priorities as a capability, inheritance) do not exist yet.
 
 use crate::arch::{self, context};
 use crate::mm;
@@ -56,6 +59,10 @@ pub const MAX_THREADS: usize = 512;
 pub const RESERVED: usize = 64;
 /// In `Sched::ids`: nobody is there.
 const FREE: u64 = u64::MAX;
+/// An urgent thread goes first for so long in each window. It is counted when it is switched and at each tick, so it can be a tick
+/// more.
+const URGENT_NS: u64 = 10_000_000;
+const WINDOW_NS: u64 = 40_000_000;
 const NONE: usize = usize::MAX;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -140,6 +147,33 @@ struct Thread {
     /// A `wake` came while the thread was not blocked: its next `block`
     /// returns at once (no lost wake-up).
     wake_pending: bool,
+    urgent: Option<Urgent>,
+}
+
+/// What an urgent thread has used of its right to go first.
+#[derive(Clone, Copy, Default)]
+struct Urgent {
+    window: u64,
+    used: u64,
+    /// When it was last counted, while it runs.
+    since: u64,
+}
+
+impl Urgent {
+    fn may(&self, now: u64) -> bool {
+        self.used < URGENT_NS || now.saturating_sub(self.window) >= WINDOW_NS
+    }
+
+    /// It has run since it was last counted, or (`ran` false) begins to.
+    fn count(&mut self, now: u64, ran: bool) {
+        if now.saturating_sub(self.window) >= WINDOW_NS {
+            (self.window, self.used) = (now, 0);
+        }
+        if ran {
+            self.used += now.saturating_sub(self.since.max(self.window));
+        }
+        self.since = now;
+    }
 }
 
 impl Thread {
@@ -168,6 +202,7 @@ impl Thread {
             upcall: crate::upcall::Upcall::NONE,
             fpu: None,
             wake_pending: false,
+            urgent: None,
         }
     }
 }
@@ -187,6 +222,8 @@ struct Sched {
     next_until: u64,
     /// The threads that are ready, without the idle threads. One can still be `on_cpu`.
     ready: [u64; MAX_THREADS / 64],
+    /// How many threads are urgent: without any, nothing looks for them.
+    urgent: usize,
     /// How many threads there are, and how many of them are dead.
     count: usize,
     dead: usize,
@@ -228,6 +265,7 @@ static G: Global = Global {
         until: Vec::new(),
         next_until: u64::MAX,
         ready: [0; MAX_THREADS / 64],
+        urgent: 0,
         count: 0,
         dead: 0,
         next_id: 0,
@@ -327,6 +365,7 @@ impl Sched {
     fn take(&mut self, i: usize) -> Option<Box<Thread>> {
         let t = self.slots[i].take()?;
         self.dead -= usize::from(t.state == State::Dead);
+        self.urgent -= usize::from(t.urgent.is_some());
         self.count -= 1;
         self.ids[i] = FREE;
         self.until[i] = u64::MAX;
@@ -797,7 +836,7 @@ fn wake_found(find: impl FnOnce(&Sched) -> Option<usize>) {
     let kick = with(|s, c| {
         let i = find(s)?;
         let pinned = s.at(i).pinned;
-        wake_thread(s, i).then(|| idle_cpu_for(s, c, pinned)).flatten()
+        wake_thread(s, i).then(|| idle_cpu_for(s, c, pinned).or_else(|| cpu_to_take(s, c, i))).flatten()
     });
     if let Some(cpu) = kick {
         arch::smp::kick(cpu);
@@ -916,6 +955,43 @@ fn idle_cpu_for(s: &Sched, c: &[Cpu; MAX_CPUS], pinned: Option<usize>) -> Option
     }
 }
 
+/// The core that an urgent thread takes from an ordinary one, when none is idle: the one where it ran last, if it can. This core too: its
+/// interrupt comes when it may be switched.
+fn cpu_to_take(s: &Sched, c: &[Cpu; MAX_CPUS], i: usize) -> Option<usize> {
+    let thread = s.live()[i].as_ref()?;
+    if !thread.urgent.is_some_and(|urgent| urgent.may(arch::monotonic_ns())) {
+        return None;
+    }
+    let ordinary = |cpu: &usize| {
+        let current = c[*cpu].current;
+        thread.pinned.is_none_or(|p| p == *cpu) && current != NONE && s.live()[current].as_ref().is_some_and(|t| t.urgent.is_none())
+    };
+    Some(thread.cpu).filter(ordinary).or_else(|| (0..MAX_CPUS).find(ordinary))
+}
+
+/// The threads of `process` are urgent from now on, but not those that it starts later.
+pub fn make_urgent(process: &crate::process::Process) {
+    make_urgent_if(|t| t.process.as_ref().is_some_and(|p| core::ptr::eq(&**p, process)));
+}
+
+fn make_urgent_if(which: impl Fn(&Thread) -> bool) {
+    with(|s, _| {
+        for t in s.slots[..s.used].iter_mut().flatten() {
+            if t.urgent.is_none() && which(t) {
+                t.urgent = Some(Urgent { since: arch::monotonic_ns(), ..Urgent::default() });
+                s.urgent += 1;
+            }
+        }
+    });
+}
+
+/// The current thread is urgent from now on.
+#[cfg(feature = "selftest")]
+pub fn make_current_urgent() {
+    let id = current_id();
+    make_urgent_if(|t| t.id == id);
+}
+
 /// Called from the reschedule IPI (after EOI), with interrupts off.
 pub fn on_resched() {
     if !started() {
@@ -990,8 +1066,19 @@ fn schedule_locked() {
     // senast (egen markör per kärna), den egna
     // tomgångstråden sist.
     let after = c[me].cursor + 1;
+    let now = if s.urgent > 0 { arch::monotonic_ns() } else { 0 };
+    if let Some(urgent) = &mut s.at(cur).urgent {
+        urgent.count(now, true);
+    }
+    let first = if s.urgent > 0 {
+        s.first_ready(0, s.used, |t| t.urgent.is_some_and(|urgent| urgent.may(now)) && runnable(t))
+    } else {
+        None
+    };
     let next = s.first_ready(after, s.used, runnable).or_else(|| s.first_ready(0, after.min(s.used), runnable));
     let next = match next {
+        // The others go on in their order afterwards.
+        _ if let Some(i) = first => i,
         Some(i) => {
             c[me].cursor = i;
             i
@@ -1003,6 +1090,9 @@ fn schedule_locked() {
     let next_t = s.at(next);
     next_t.on_cpu = true;
     next_t.cpu = me;
+    if let Some(urgent) = &mut next_t.urgent {
+        urgent.count(now, false);
+    }
     if next == cur {
         unlock();
         return;
