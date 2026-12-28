@@ -254,8 +254,10 @@ system.
 
 On the desktop the panel under the network icon says it too, for as long as it is so. That is also what someone sees who starts Toren from USB without installing it.
 
-**Not built yet:** the choice in Settings, after the installation. **Not tried yet** on a real
-computer, only in QEMU.
+After the installation the choice is on the page Network in Settings (2026-12-28), or `settings set network.cards shielded` (or `all`) in a shell. It is
+kept only in `toren/boot.conf` (ADR-0028) and applies from the next start.
+
+**Tried** on two real computers with the IOMMU turned off (`iommu=off`), an Asus GL753VD and an HP with an AMD E2-9000e: Wi-Fi works (2026-12-28).
 
 ### Tests
 

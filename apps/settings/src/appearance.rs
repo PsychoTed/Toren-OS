@@ -4,7 +4,7 @@
 use crate::card;
 use crate::icons::icon;
 use crate::{display, display::Display, export, ids};
-use crate::{locale, locale::Locale, logs::Logs, time, time::Time};
+use crate::{locale, locale::Locale, logs::Logs, network, network::Network, time, time::Time};
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec;
@@ -44,6 +44,7 @@ pub enum Msg {
     Logs(logs::Request),
     Time(time::Msg),
     Locale(locale::Msg),
+    Network(network::Msg),
     Picked(Result<PickedFile, PickError>),
 }
 
@@ -53,6 +54,7 @@ pub enum Section {
     Display,
     Time,
     Locale,
+    Network,
     Logs,
 }
 
@@ -109,6 +111,8 @@ pub struct Page<L, W, G> {
     time: Option<Time<G>>,
     /// Also from the log worker.
     locale: Option<Locale<G>>,
+    /// Also from the log worker.
+    network: Option<Network<G>>,
     /// `None` without the import worker: then the page only exports.
     worker: Option<W>,
     /// A job is running. The buttons stay on, so that they keep the focus.
@@ -136,6 +140,7 @@ where
         display: Option<Display<W>>,
         time: Option<Time<G>>,
         locale: Option<Locale<G>>,
+        network: Option<Network<G>>,
         logs: Option<G>,
     ) -> Self {
         let mut page = Self {
@@ -145,6 +150,7 @@ where
             logs: logs.map(Logs::new),
             time,
             locale,
+            network,
             worker,
             busy: false,
             listing: false,
@@ -248,6 +254,9 @@ where
         }
         if self.locale.is_some() {
             pages.push((Section::Locale, ids::LANGUAGE_AND_KEYBOARD));
+        }
+        if self.network.is_some() {
+            pages.push((Section::Network, ids::NETWORK));
         }
         if self.logs.is_some() {
             pages.push((Section::Logs, ids::LOGS));
@@ -368,7 +377,8 @@ where
             || self.display.as_ref().is_some_and(Display::busy)
             || self.logs.as_ref().is_some_and(Logs::busy)
             || self.time.as_ref().is_some_and(Time::busy)
-            || self.locale.as_ref().is_some_and(Locale::busy);
+            || self.locale.as_ref().is_some_and(Locale::busy)
+            || self.network.as_ref().is_some_and(Network::busy);
         let mut timers = Vec::new();
         if asked {
             timers.push(every("worker", POLL, Msg::Poll));
@@ -410,6 +420,11 @@ where
                 {
                     locale.update(locale::Msg::Open);
                 }
+                if section == Section::Network
+                    && let Some(network) = &mut self.network
+                {
+                    network.update(network::Msg::Open);
+                }
             }
             Msg::Enter => {
                 if self.section == Section::Time {
@@ -437,12 +452,20 @@ where
                     locale.update(message);
                 }
             }
+            Msg::Network(message) => {
+                if let Some(network) = &mut self.network {
+                    network.update(message);
+                }
+            }
             Msg::Poll => {
                 if let Some(display) = &mut self.display {
                     display.poll();
                 }
                 if let Some(locale) = &mut self.locale {
                     locale.poll();
+                }
+                if let Some(network) = &mut self.network {
+                    network.poll();
                 }
                 if let Some(time) = &mut self.time {
                     time.poll();
@@ -561,6 +584,10 @@ where
             (Section::Display, ..) if let Some(display) = &self.display => {
                 page.extend(display.view());
                 &display.status
+            }
+            (Section::Network, ..) if let Some(network) = &self.network => {
+                page.extend(network.view());
+                &network.status
             }
             (Section::Logs, _, _, Some(logs)) => {
                 page.extend(logs.view());

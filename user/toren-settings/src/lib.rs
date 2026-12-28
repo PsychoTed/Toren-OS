@@ -75,6 +75,7 @@ pub enum Key {
     TerminalWarning = 42,
     TerminalError = 43,
     DisplayResolution = 44,
+    NetworkCards = 45,
 }
 
 /// A movable desktop component (ADR-0028 section 6).
@@ -225,6 +226,17 @@ impl Keymap {
     const ALL: [Self; 3] = [Self::Auto, Self::Us, Self::Swedish];
 }
 
+/// Whether a network card that the computer cannot fully shield is used (ADR-0067, the amendment). Kept only in
+/// `toren/boot.conf`, which the kernel reads before the disk is unlocked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetworkCards {
+    /// Toren was not started from a disk it is installed on, so there is nowhere to keep it. Nobody can choose this.
+    Unknown,
+    All,
+    /// Only a card that reaches nothing but its driver's memory.
+    Shielded,
+}
+
 /// What the computer's own clock (the RTC) shows (ADR-0057). Toren never sets it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HardwareClock {
@@ -328,6 +340,7 @@ pub enum Value {
     /// `locale.timezone`: the zone whose time is shown.
     TimeZone(Zone),
     HardwareClock(HardwareClock),
+    NetworkCards(NetworkCards),
     Keymap(Keymap),
     RepeatDelay(u16),
     MenuHoverDelay(u16),
@@ -455,7 +468,7 @@ pub fn auto_scale(width: u32, height: u32, (width_cm, height_cm): (u8, u8)) -> u
 }
 
 impl Key {
-    pub const ALL: [Self; 45] = [
+    pub const ALL: [Self; 46] = [
         Self::Language,
         Self::Theme,
         Self::LayoutLocked,
@@ -501,6 +514,7 @@ impl Key {
         Self::TerminalWarning,
         Self::TerminalError,
         Self::DisplayResolution,
+        Self::NetworkCards,
     ];
 
     /// The component whose placement this key stores.
@@ -523,6 +537,7 @@ impl Key {
             Self::HardwareLog => "system.hardware_log",
             Self::TimeZone => "locale.timezone",
             Self::HardwareClock => "system.hardware_clock",
+            Self::NetworkCards => "network.cards",
             Self::Keymap => "input.keymap",
             Self::DockPins => "desktop.dock.pins",
             Self::MenuHoverDelay => "menu.hover_delay_ms",
@@ -592,6 +607,7 @@ impl Key {
             | Self::HardwareLog
             | Self::TimeZone
             | Self::HardwareClock
+            | Self::NetworkCards
             | Self::Keymap => Scope::System,
             Self::LayoutLocked
             | Self::ClockPosition
@@ -615,6 +631,7 @@ impl Key {
             Self::HardwareLog => Value::HardwareLog(true),
             Self::TimeZone => Value::TimeZone(Zone::UTC),
             Self::HardwareClock => Value::HardwareClock(HardwareClock::Utc),
+            Self::NetworkCards => Value::NetworkCards(NetworkCards::Unknown),
             Self::DockPins => Value::DockPins(Pins::DEFAULT),
             Self::MenuHoverDelay => Value::MenuHoverDelay(200),
             Self::RepeatDelay => Value::RepeatDelay(400),
@@ -649,6 +666,9 @@ impl Key {
             (Self::TimeZone, raw) => Value::TimeZone(Zone::from_raw(raw.try_into().ok()?)?),
             (Self::HardwareClock, 0) => Value::HardwareClock(HardwareClock::Utc),
             (Self::HardwareClock, 1) => Value::HardwareClock(HardwareClock::Local),
+            (Self::NetworkCards, 0) => Value::NetworkCards(NetworkCards::Unknown),
+            (Self::NetworkCards, 1) => Value::NetworkCards(NetworkCards::All),
+            (Self::NetworkCards, 2) => Value::NetworkCards(NetworkCards::Shielded),
             (key, _) if key.component().is_some() => {
                 Value::Position(key.component()?, Placement::from_raw(raw)?)
             }
@@ -685,6 +705,8 @@ impl Key {
             (Self::TimeZone, name) => Zone::from_name(name)?.raw().into(),
             (Self::HardwareClock, "utc") => 0,
             (Self::HardwareClock, "local") => 1,
+            (Self::NetworkCards, "all") => 1,
+            (Self::NetworkCards, "shielded") => 2,
             (key, position) if key.component().is_some() => Placement::parse(position)?.raw(),
             (Self::ClockLook, "panel") => 0,
             (Self::ClockLook, "transparent") => 1,
@@ -711,6 +733,7 @@ impl Value {
             Self::HardwareLog(_) => Key::HardwareLog,
             Self::TimeZone(_) => Key::TimeZone,
             Self::HardwareClock(_) => Key::HardwareClock,
+            Self::NetworkCards(_) => Key::NetworkCards,
             Self::Keymap(_) => Key::Keymap,
             Self::DockPins(_) => Key::DockPins,
             Self::MenuHoverDelay(_) => Key::MenuHoverDelay,
@@ -731,6 +754,7 @@ impl Value {
             Self::LayoutLocked(on) | Self::HardwareLog(on) => u32::from(on),
             Self::TimeZone(zone) => zone.raw().into(),
             Self::HardwareClock(clock) => clock as u32,
+            Self::NetworkCards(cards) => cards as u32,
             Self::Keymap(map) => map as u32,
             Self::DockPins(_) => unreachable!("text setting"),
             Self::RepeatDelay(ms) | Self::MenuHoverDelay(ms) => u32::from(ms),
@@ -760,6 +784,9 @@ impl fmt::Display for Value {
             Self::TimeZone(zone) => text.write_str(zone.name()),
             Self::HardwareClock(HardwareClock::Utc) => text.write_str("utc"),
             Self::HardwareClock(HardwareClock::Local) => text.write_str("local"),
+            Self::NetworkCards(NetworkCards::Unknown) => text.write_str("unknown"),
+            Self::NetworkCards(NetworkCards::All) => text.write_str("all"),
+            Self::NetworkCards(NetworkCards::Shielded) => text.write_str("shielded"),
             Self::DockPins(pins) => pins.fmt(text),
             Self::RepeatDelay(value) | Self::MenuHoverDelay(value) => value.fmt(text),
             Self::Position(_, Placement::Docked) => text.write_str("docked"),

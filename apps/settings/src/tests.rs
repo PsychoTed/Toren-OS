@@ -6,6 +6,7 @@ use crate::appearance::{Answer, Job, Page, Worker};
 use crate::display::Display;
 use crate::export::{snapshot, theme_file};
 use crate::locale::Locale;
+use crate::network::Network;
 use crate::theme;
 use crate::time::{Reading, Time};
 use std::sync::{Arc, Mutex};
@@ -15,7 +16,8 @@ use toren_settings::import::{Look, Outcome, Trial};
 use toren_settings::logs::{self, Trouble};
 use toren_settings::reader::Rejection;
 use toren_settings::{
-    HardwareClock, Key, Resolution, Scale, Theme, ThemeId, ThemeResult, Value, Values, defaults,
+    HardwareClock, Key, NetworkCards, Resolution, Scale, Theme, ThemeId, ThemeResult, Value,
+    Values, defaults,
 };
 use toren_time::Zone;
 
@@ -174,7 +176,7 @@ fn open_page<L: Fn() -> Option<Values>>(
     let now = Arc::new(Mutex::new(("en", Layout::Us)));
     let locale = logs.clone().map(|calls| locale(calls, now));
     Ui::new(
-        Page::new(look, worker, None, time, locale, logs),
+        Page::new(look, worker, None, time, locale, None, logs),
         environment,
         size,
     )
@@ -933,7 +935,15 @@ impl LocalePage {
         let other = LogCalls::default();
         let time = Time::new(other.clone(), || Reading::UNKNOWN);
         let locale = locale(calls.clone(), now.clone());
-        let page = Page::new(look, None, None, Some(time), Some(locale), Some(other));
+        let page = Page::new(
+            look,
+            None,
+            None,
+            Some(time),
+            Some(locale),
+            None,
+            Some(other),
+        );
         let mut ui = Ui::new(page, environment, THEMES).unwrap();
         ui.set_page("localisation");
         Self {
@@ -1070,6 +1080,7 @@ impl DisplayPage {
         let logs = LogCalls::default();
         let time = Time::new(logs.clone(), || Reading::UNKNOWN);
         let locale = locale(logs.clone(), Arc::new(Mutex::new(("en", Layout::Us))));
+        let network = Network::new(logs.clone(), || None);
         let look: ReadLook = || Some(look());
         let page = Page::new(
             look,
@@ -1077,6 +1088,7 @@ impl DisplayPage {
             Some(display),
             Some(time),
             Some(locale),
+            Some(network),
             Some(logs),
         );
         let mut ui = Ui::new(page, environment, THEMES).unwrap();
@@ -1188,6 +1200,126 @@ fn the_display_page_fits_in_every_language() {
                 _ => continue,
             });
             assert!(lines * 22 <= b.height as usize, "{language}: {node:?}");
+        }
+    }
+}
+
+/// The page Network, with nothing else but Appearance and Logs.
+struct NetworkPage {
+    ui: Ui<Page<ReadLook, Calls, LogCalls>>,
+    calls: LogCalls,
+    /// What the settings service says.
+    cards: Arc<Mutex<Option<NetworkCards>>>,
+    time: std::time::Duration,
+}
+
+impl NetworkPage {
+    fn new(language: &'static str, cards: Option<NetworkCards>) -> Self {
+        let environment = Environment {
+            language,
+            translations: &crate::TRANSLATIONS,
+            keyboard: Layout::Us,
+            palette: Palette::NIGHT,
+            fonts: Vec::new(),
+        };
+        let (calls, cards) = (LogCalls::default(), Arc::new(Mutex::new(cards)));
+        let shown = cards.clone();
+        let network = Network::new(calls.clone(), move || *shown.lock().unwrap());
+        let logs = Some(LogCalls::default());
+        let look: ReadLook = || Some(look());
+        let page = Page::new(look, None, None, None, None, Some(network), logs);
+        let mut ui = Ui::new(page, environment, THEMES).unwrap();
+        go(&mut ui, 1);
+        let time = std::time::Duration::ZERO;
+        Self {
+            ui,
+            calls,
+            cards,
+            time,
+        }
+    }
+
+    fn switch(&self) -> SemanticNode {
+        let mut nodes = self.ui.semantics().into_iter();
+        nodes.find(|n| n.checked.is_some()).unwrap()
+    }
+
+    fn press(&mut self) {
+        let at = self.switch().bounds;
+        let (x, y) = ((at.x + at.width / 2) as i32, (at.y + at.height / 2) as i32);
+        self.ui.pointer(x, y, Pointer::Press(Button::Primary));
+        self.ui.pointer(x, y, Pointer::Release(Button::Primary));
+    }
+
+    fn jobs(&self) -> Vec<logs::Request> {
+        std::mem::take(&mut self.calls.0.lock().unwrap().0)
+    }
+
+    fn answer(&mut self, answer: Option<logs::Answer>) -> String {
+        self.calls.0.lock().unwrap().1.push(answer);
+        self.ui.tick(self.time);
+        self.time += std::time::Duration::from_secs(1);
+        self.ui.tick(self.time);
+        assert!(self.calls.0.lock().unwrap().1.is_empty(), "not polled");
+        status(&self.ui)
+    }
+}
+
+#[test]
+fn the_network_switch_shows_what_is_saved() {
+    use logs::{Answer, Request};
+    let mut page = NetworkPage::new("en", Some(NetworkCards::All));
+    assert_eq!(page.switch().checked, Some(true));
+    page.press();
+    // A second press meanwhile does not ask again.
+    page.press();
+    assert_eq!(page.jobs(), [Request::NetworkCards(NetworkCards::Shielded)]);
+    *page.cards.lock().unwrap() = Some(NetworkCards::Shielded);
+    let status = page.answer(Some(Answer::Setting(true)));
+    assert_eq!(status, "Saved. It applies from the next start.");
+    assert_eq!(page.switch().checked, Some(false));
+
+    page.press();
+    assert_eq!(page.jobs(), [Request::NetworkCards(NetworkCards::All)]);
+    for answer in [Some(Answer::Setting(false)), None] {
+        let status = page.answer(answer);
+        assert_eq!(status, "The choice could not be saved. Try again.");
+        assert_eq!(page.switch().checked, Some(false));
+        page.press();
+    }
+}
+
+#[test]
+fn without_a_place_to_save_it_the_network_switch_is_off_limits() {
+    for (cards, says) in [(Some(NetworkCards::Unknown), true), (None, false)] {
+        let mut page = NetworkPage::new("en", cards);
+        assert!(page.switch().disabled);
+        page.press();
+        assert!(page.jobs().is_empty());
+        let nodes = page.ui.semantics();
+        let told = nodes
+            .iter()
+            .any(|n| n.name.contains("cannot be saved here"));
+        assert_eq!(told, says);
+    }
+}
+
+#[test]
+fn the_network_page_fits_in_every_language() {
+    for language in ["en", "sv", "de", "fr"] {
+        let page = NetworkPage::new(language, Some(NetworkCards::Unknown));
+        let nodes = page.ui.semantics();
+        for node in &nodes {
+            let b = node.bounds;
+            assert!(
+                b.x + b.width <= THEMES.width as _ && b.y + b.height <= THEMES.height as _,
+                "{language}: {node:?}"
+            );
+        }
+        for label in nodes.iter().filter(|n| n.role == SemanticRole::Label) {
+            let lines = label.name.chars().count().div_ceil(59);
+            let height = label.bounds.height as usize;
+            assert!(lines * 22 <= height, "{language}: {}", label.name);
         }
     }
 }

@@ -2,6 +2,7 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use crate::boot::Boot;
 use crate::document::{self, MAX_FILE};
 use crate::trial::Trial;
 use libtoren::{
@@ -9,7 +10,9 @@ use libtoren::{
     startup::Startup,
     wire::{HEADER_SIZE, MAX_MESSAGE},
 };
-use toren_settings::{Authority, BUFFER, Key, MAX_WATCH_NS, Reply, Request, Scope, Status, Value};
+use toren_settings::{
+    Authority, BUFFER, Key, MAX_WATCH_NS, NetworkCards, Reply, Request, Scope, Status, Value,
+};
 use toren_settings::{MAX_THEMES, ThemeId, ThemeOp, ThemePage, ThemeReport, ThemeResult, Values};
 
 #[allow(dead_code)] // Shared file protocol includes operations this client does not use.
@@ -18,7 +21,7 @@ mod files;
 
 const DIR: &[u8] = b"/user/settings/themes";
 const WATCHERS: usize = 8;
-const FILE_DEADLINE_NS: u64 = 4_000_000_000;
+pub const FILE_DEADLINE_NS: u64 = 4_000_000_000;
 
 struct Path<'a> {
     parent: &'a [u8],
@@ -89,6 +92,7 @@ struct Storage {
     staging: [u8; MAX_FILE],
     message: [u8; MAX_MESSAGE],
     endpoint: Option<Endpoint>,
+    boot: Boot,
     /// The saved settings.
     values: [Value; Key::ALL.len()],
     /// A look or a scale shown over them (ADR-0043). Never saved unless kept.
@@ -102,6 +106,7 @@ static mut STORAGE: Storage = Storage {
     staging: [0; MAX_FILE],
     message: [0; MAX_MESSAGE],
     endpoint: None,
+    boot: Boot(None),
     values: toren_settings::defaults(),
     trial: None,
     revision: 0,
@@ -148,7 +153,10 @@ pub fn run(start: Startup<'_>) -> u32 {
         LOCK.store(lock.handle().raw(), Ordering::Release);
         let store = &raw mut STORAGE;
         // SAFETY: No other thread exists until initialization completes.
-        initialize(Endpoint(files), Endpoint(settings), unsafe { &mut *store })?;
+        let store = unsafe { &mut *store };
+        // Only on a disk that Toren is installed on.
+        store.boot = Boot(start.capability("block-conf").map(Endpoint));
+        initialize(Endpoint(files), Endpoint(settings), store)?;
         Notification(lock.handle()).signal(1)?;
         // A kernel from before #670 gives no import endpoint.
         let import = start.capability("settings-import");
@@ -240,6 +248,7 @@ fn initialize(
         store.inspect(reader, scope, &mut values);
     }
 
+    store.boot.start(&mut values);
     store.endpoint = Some(endpoint);
     store.values = values;
     if cfg!(feature = "test-corrupt") {
@@ -674,7 +683,24 @@ impl Storage {
         }
     }
 
+    /// Which network cards are used is only in `toren/boot.conf`, and one that cannot be saved there is not changed.
+    fn set_cards(&mut self, changes: &[Value]) -> Status {
+        match changes {
+            [Value::NetworkCards(NetworkCards::Unknown)] => Status::Malformed,
+            [value] if self.boot.save(*value) => {
+                self.values[Key::NetworkCards as usize] = *value;
+                Status::Ok
+            }
+            [_] => Status::Storage,
+            _ => Status::Malformed,
+        }
+    }
+
     fn set(&mut self, endpoint: Endpoint, changes: &[Value]) -> Status {
+        let cards = self.values[Key::NetworkCards as usize];
+        if changes.iter().any(|v| v.key() == Key::NetworkCards) {
+            return self.set_cards(changes);
+        }
         let key = changes.first().copied().map_or(Key::Theme, Value::key);
         if self
             .trial
@@ -688,6 +714,7 @@ impl Storage {
         let mut values = self.values;
         if self.files[index].inspection == Inspection::Unavailable {
             self.inspect(endpoint, scope, &mut values);
+            values[Key::NetworkCards as usize] = cards;
         }
         let mut candidate = values;
         if changes.is_empty() {
@@ -704,6 +731,16 @@ impl Storage {
             _ => match self.save(endpoint, changes) {
                 Ok(()) => {
                     values = candidate;
+                    for &value in changes {
+                        if matches!(value, Value::Language(_) | Value::Keymap(_))
+                            && self.boot.0.is_some()
+                            && !self.boot.save(value)
+                        {
+                            let _ = debug_write(
+                                "settings-server: the start of the computer keeps its old language or keyboard\n",
+                            );
+                        }
+                    }
                     Status::Ok
                 }
                 Err(_) => Status::Storage,

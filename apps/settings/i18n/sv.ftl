@@ -82,5 +82,14 @@ keyboard-us = Amerikansk
 keyboard-swedish = Svensk
 keyboard-try = Skriv här för att pröva tangentbordet: { $text }|
 language-kept = Dina val finns kvar efter en omstart när Toren är installerat på en disk.
-keyboard-password = En krypterad disk kan ha en annan layout där du skriver lösenordet vid start.
+keyboard-password = På en installerad disk gäller valen även där du skriver dess lösenord vid start.
 language-not-saved = Valet kunde inte sparas. Försök igen.
+
+network = Nätverk
+network-hint = Toren håller nätverkskortets drivrutin skild från allt annat. För att även hålla själva kortet borta från Torens minne behöver datorn en IOMMU.
+network-cards = Använd nätverkskort som datorn inte kan skärma av
+network-risk = Det ger Wi-Fi och kabel på datorer utan en fungerande IOMMU. Men den som tar över drivrutinen eller kortet, till exempel via Wi-Fi, kan då läsa och ändra allt på datorn.
+network-off = Utan det används inte ett sådant kort, men ett nätverkskort på USB fungerar ändå. Ett kort som är helt avskärmat används alltid.
+network-not-installed = Toren startades inte från en disk där det är installerat, så valet kan inte sparas här. På startraden gör cards=shielded samma sak.
+network-saved = Sparat. Det gäller från nästa start.
+network-not-saved = Valet kunde inte sparas. Försök igen.

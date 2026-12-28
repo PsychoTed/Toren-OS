@@ -4,7 +4,8 @@
 //! kernel only wires it up: it gets RECEIVE on the endpoint `settings` and
 //! SEND on the file service's settings endpoint as `files`, which reaches
 //! only `/system/settings` and `/user/settings` (user/tfs-server/src/access.rs);
-//! no other process can reach those directories. The desktop, the GUI terminal and the console shell
+//! no other process can reach those directories. On an installed disk it also gets SEND on the partition server's
+//! `block-conf`, for the settings that are needed before the disk is unlocked (`toren/boot.conf`). The desktop, the GUI terminal and the console shell
 //! get SEND on `settings` ([`client_grant`]); calls carry no capabilities
 //! and the protocol is the service's own.
 //!
@@ -172,7 +173,9 @@ fn launch(module: &'static crate::limine::Module, endpoints: &Endpoints) -> Resu
     let desktop = Grant { name: DESKTOP_CAP, object: Object::Endpoint(endpoints.desktop.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
     let read = Grant { name: READ_CAP, object: Object::Endpoint(endpoints.read.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
     let import = Grant { name: IMPORT_CAP, object: Object::Endpoint(endpoints.import.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
-    crate::programs::start_module(module, "", &[serve, desktop, read, import, files]).map_err(Error::Start)
+    let mut grants = alloc::vec::Vec::from([serve, desktop, read, import, files]);
+    grants.extend(crate::fs::boot_conf_grant());
+    crate::programs::start_module(module, "", &grants).map_err(Error::Start)
 }
 
 fn watch(module: &'static crate::limine::Module, endpoint: Endpoints, mut server: Arc<Process>) {

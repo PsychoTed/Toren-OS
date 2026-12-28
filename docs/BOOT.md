@@ -302,7 +302,8 @@ record the last line, then try the relevant bypass independently.
   through the PCI driver interface in this mode.
 - `iommu=off` leaves the IOMMUs off, for a computer whose firmware describes them wrongly. `security` and `hwinfo` show it.
 - `cards=shielded` lends the driver VM only network cards that an IOMMU shields fully
-  ([ADR-0067](adr/0067-lending-a-network-card-to-the-driver-vm.md)). `cards = "shielded"` in `toren/boot.conf` does the same.
+  ([ADR-0067](adr/0067-lending-a-network-card-to-the-driver-vm.md)). `cards = "shielded"` in `toren/boot.conf` does the same; the page Network
+  in Settings writes it.
 - `nosmp` leaves secondary CPUs parked and keeps Limine memory they may
   still use. The BSP still uses its local APIC and timer.
 

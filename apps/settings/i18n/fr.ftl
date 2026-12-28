@@ -83,5 +83,14 @@ keyboard-us = Anglais (US)
 keyboard-swedish = Suédois
 keyboard-try = Tapez pour essayer le clavier : { $text }|
 language-kept = Vos choix sont conservés après un redémarrage si Toren est installé sur un disque.
-keyboard-password = Un disque chiffré peut utiliser une autre disposition pour son mot de passe au démarrage.
+keyboard-password = Sur un disque installé, vos choix valent aussi là où vous tapez son mot de passe au démarrage.
 language-not-saved = Le choix n'a pas pu être enregistré. Réessayez.
+
+network = Réseau
+network-hint = Toren sépare le pilote d'une carte réseau de tout le reste. Pour tenir aussi la carte elle-même à l'écart de la mémoire de Toren, l'ordinateur a besoin d'une IOMMU.
+network-cards = Utiliser une carte que cet ordinateur ne peut pas isoler
+network-risk = Cela donne le Wi-Fi et le câble sans IOMMU en service. Mais qui prend le contrôle du pilote ou de la carte, par exemple par Wi-Fi, peut alors lire et modifier tout ce qui est sur l'ordinateur.
+network-off = Sinon, une telle carte n'est pas utilisée, mais un adaptateur réseau USB fonctionne. Une carte bien isolée est toujours utilisée.
+network-not-installed = Toren n'a pas démarré depuis un disque où il est installé : le choix ne peut pas être enregistré ici. Sur la ligne de démarrage, cards=shielded fait la même chose.
+network-saved = Enregistré. Cela s'applique au prochain démarrage.
+network-not-saved = Le choix n'a pas pu être enregistré. Réessayez.

@@ -18,6 +18,8 @@
 //!   system partition, Toren's, NTFS or ext; only in `serve` mode);
 //! * `block-slot`: RECEIVE, the system slot that is not running, for `updater` (only in `serve`
 //!   mode, with `boot=`);
+//! * `block-conf`: RECEIVE, some of the settings in `toren/boot.conf`, for `settings-server` (only in `serve` mode, with
+//!   `boot=`);
 //! * `boot`: RECEIVE and SEND, the notification with which the kernel says that the shell or
 //!   desktop has run for a while (`serve::BOOT_WORKS`; only in `serve` mode, with `boot=`).
 //!
@@ -108,6 +110,7 @@ mod target {
             foreign: start.capability("block-ro").map(Endpoint),
             fat: start.capability("block-fat").map(Endpoint),
             slot: start.capability("block-slot").map(Endpoint),
+            conf: start.capability("block-conf").map(Endpoint),
         };
         let boot = partition
             .zip(start.capability("boot"))

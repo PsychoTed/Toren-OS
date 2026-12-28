@@ -109,5 +109,17 @@ keyboard-swedish = Swedish
 # $text is what the user has typed, and | marks where the next letter comes.
 keyboard-try = Type here to try the keyboard: { $text }|
 language-kept = Your choices are remembered after a restart when Toren is installed on a disk.
-keyboard-password = An encrypted disk may use another layout where you type its password at start.
+keyboard-password = On an installed disk, your choices also apply where you type its password at start.
 language-not-saved = The choice could not be saved. Try again.
+
+# The page about the network cards. It is also the button that opens it.
+network = Network
+# "it" is the network card.
+network-hint = Toren keeps the driver of a network card apart from everything else. To also keep the card itself out of Toren's memory, the computer needs an IOMMU.
+# A check box.
+network-cards = Use a network card that this computer cannot shield
+network-risk = It gives you Wi-Fi and cable on computers without a working IOMMU. But whoever takes over the driver or the card, for example over Wi-Fi, may then read and change everything on the computer.
+network-off = Without it such a card is not used, and a USB network adapter still works. A card that is fully shielded is always used.
+network-not-installed = Toren was not started from a disk that it is installed on, so the choice cannot be saved here. On the boot line, cards=shielded does the same.
+network-saved = Saved. It applies from the next start.
+network-not-saved = The choice could not be saved. Try again.

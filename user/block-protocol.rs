@@ -84,6 +84,13 @@ pub const BEGIN: u32 = 10;
 /// Slot endpoint, after `BEGIN`: a whole new version is in the slot, and the start menu offers it
 /// for a try. Empty payload and reply.
 pub const OFFER: u32 = 11;
+/// Boot settings endpoint, without `OPEN`: one setting in `toren/boot.conf` of the disk that Toren was started from.
+/// Payload: `lang`, `keymap` or `cards`. Reply: its value, empty when the file does not have it. `ERR_NO_VOLUME`
+/// without such a disk.
+pub const CONF_GET: u32 = 12;
+/// Boot settings endpoint: set one. Payload: `key=value`, the value 1 to 8 lower case letters and digits. Empty
+/// reply, when it is on the disk. `ERR_DENIED` when the file is not as the installer writes it.
+pub const CONF_SET: u32 = 13;
 /// `OPEN` payload in install mode: which new partition to serve. Another `OPEN` replaces it.
 /// Also in update mode (`part-server`'s `update` argument, ADR-0058), on a disk with exactly one
 /// of the installer's layouts: the EFI system partition, the Toren partition read-only, and the

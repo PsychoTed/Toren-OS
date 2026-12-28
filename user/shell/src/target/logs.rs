@@ -90,6 +90,7 @@ impl Shell {
             }
             Request::Language(language) => Answer::Setting(self.keep(Value::Language(language))),
             Request::Keymap(keymap) => Answer::Setting(self.keep(Value::Keymap(keymap))),
+            Request::NetworkCards(cards) => Answer::Setting(self.keep(Value::NetworkCards(cards))),
             Request::Save => Answer::Save(match self.launcher.map(|l| self.write_log(l)) {
                 Some(Ok((Ok(()), name))) => Name::new(name.bytes()).ok_or(Trouble::Other),
                 Some(Ok((Err(reason), _))) => Err(Trouble::from_number(reason)),

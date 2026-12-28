@@ -3,10 +3,12 @@
 //! in use, exports it as a theme file, imports theme files and tries themes
 //! (docs/THEMES.md, ADR-0043). The page Display tries another scale. The page Logs turns the hardware log on or off
 //! and saves the logs on a USB stick (ADR-0046). The page Date and time chooses the time zone
-//! (ADR-0057), and Language and keyboard the language and the layout. The app only reads settings
+//! (ADR-0057), Language and keyboard the language and the layout, and Network
+//! whether a card that the computer cannot shield is used (ADR-0067). The app only reads settings
 //! (`settings-read`); the rest goes through the import worker
 //! (`theme-import`), which cannot keep a look or a scale either, and the log worker
-//! (`logs`), which never tells what is in a log and also saves the time zone, the language and the layout.
+//! (`logs`), which never tells what is in a log and also saves the time zone, the language, the layout
+//! and the network choice.
 #![cfg_attr(target_os = "none", no_std)]
 #![cfg_attr(target_os = "none", no_main)]
 
@@ -28,6 +30,8 @@ mod icons;
 mod locale;
 #[cfg(any(target_os = "none", test))]
 mod logs;
+#[cfg(any(target_os = "none", test))]
+mod network;
 #[cfg(any(target_os = "none", test))]
 mod places;
 #[cfg(test)]
@@ -70,6 +74,7 @@ mod target {
     use crate::appearance::Page;
     use crate::display::Display;
     use crate::locale::Locale;
+    use crate::network::Network;
     use crate::time::{Reading, Time};
     use crate::{export, worker};
     use libtoren::{Deadline, Endpoint, clock_get, startup::Startup};
@@ -135,7 +140,17 @@ mod target {
         let locale = log_worker
             .and_then(worker::locale)
             .map(|worker| Locale::new(worker, || (toren_app::language(), toren_app::keyboard())));
-        let page = Page::new(look, themes, display, time, locale, logs);
+        let cards = move || {
+            let deadline = Deadline::At(clock_get().ok()?.saturating_add(READ_NS));
+            match client?.get(Key::NetworkCards, deadline).ok()?.0 {
+                Value::NetworkCards(cards) => Some(cards),
+                _ => None,
+            }
+        };
+        let network = log_worker
+            .and_then(worker::network)
+            .map(|worker| Network::new(worker, cards));
+        let page = Page::new(look, themes, display, time, locale, network, logs);
         toren_app::run(start, "settings", page, &crate::TRANSLATIONS)
     }
 }
