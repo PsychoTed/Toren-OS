@@ -39,11 +39,13 @@ own that are not part of Toren. Their licenses are in `licenses/driver-vm.txt` o
 them ([tools/driver-vm/licenses.txt](tools/driver-vm/licenses.txt)).
 
 An image can also carry Linux apps for the installer to put on the disk ([docs/INSTALLER.md](docs/INSTALLER.md), "Apps that come
-with Toren"): Flathub's packages of Wine (`org.winehq.Wine`, LGPL-2.1-or-later) and of what it needs
+with Toren"): Flathub's packages of Wine (`org.winehq.Wine`, LGPL-2.1-or-later), of its parts Wine Mono
+(`org.winehq.Wine.mono-user`: MIT, LGPL, GPL, MPL and others) and Wine Gecko (`org.winehq.Wine.gecko-user`: MPL), and of what it needs
 (`org.freedesktop.Platform`, about 340 programs and libraries under their own licenses, among them the GPL and the LGPL). They
 are unchanged programs of their own, and no part of Toren is linked with them. Whoever builds an image gets them from Flathub;
 this repository and its builds on GitHub do not pass them on. **Whoever gives such an image to others has to give the source of
-exactly those versions with it.** Flathub has Wine's (`runtime/org.winehq.Wine.Sources`). For the runtime there is no such
+exactly those versions with it.** Flathub has Wine's (`runtime/org.winehq.Wine.Sources`), but for Mono and Gecko
+that has only the finished files, and their source is at WineHQ. For the runtime there is no such
 package: the parts and where each comes from are in its `/usr/manifest.json`, and have to be collected.
 
 The standalone Linux GUI demo links to system SDL2 (Zlib). It uses

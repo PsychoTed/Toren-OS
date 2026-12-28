@@ -1,0 +1,592 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Windows programs (ADR-0038, and ADR-0045 section 8 for those from Files). Wine runs them, which is an installed app like others.
+//! Each has a `C:` of its own: they get what Wine gets as an app, and nothing of the user's or of each other.
+//!
+//! | In [`FOLDER`] | |
+//! |---|---|
+//! | `<id>/about` | the file that it came as: SHA-256, and the name in a line of its own. The program cannot reach it |
+//! | `<id>/data/` | what it sees as its home, with Wine's folder and in that its `C:` |
+//! | `<id>/cache/` | as other apps have it |
+//! | `.new/` | the same for the `C:` that they all begin as, which Wine makes once for each of its versions |
+//!
+//! The app's first program (`linux-runtime/src/wine.rs`) copies that one to a new program, and reads from its input what to
+//! start, a line for each, so one can start while others run.
+
+use super::apps::{make_folders, text};
+use super::linux::{Arguments, Failed, Mapping, ask, open_tree, protocol};
+use crate::windows_file::{file_name, is_shortcut, kind, make_id};
+use crate::windows_icon;
+use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE};
+use libtoren::{Error, Handle, OwnedHandle, mem_create};
+use linux_image::BundleError;
+use linux_image::places::{HOME, PREFIX, WINDOWS_VERSION};
+use sha2::{Digest, Sha256};
+use toren_gui_proto::installed::{Name, WINDOWS};
+
+pub(super) const FOLDER: &str = "/user/apps/windows";
+/// No id begins with a point.
+pub(super) const NEW: &str = ".new";
+const DATA: &str = "data";
+const ABOUT: &str = "about";
+const DRIVE: &str = "drive_c";
+/// Where the file that a program came as is, in its `C:`. A program that is not installed finds there what it saves beside
+/// itself, also the next time.
+const DOWNLOADS: &str = "downloads";
+/// Where installers put their shortcuts: for everybody, and in the folder of each user.
+const SHARED: &str = "ProgramData/Microsoft/Windows/Start Menu/Programs";
+const USERS: &str = "users";
+const OWN: &str = "AppData/Roaming/Microsoft/Windows/Start Menu/Programs";
+/// The most of a file in one message to write it: before it come the message's own head, the file and the place in it.
+const PIECE: usize = MAX_MESSAGE - HEADER_SIZE - 16;
+/// Read by everybody, written by the owner, as on Linux.
+const PERMISSIONS: u16 = 0o644;
+const HASH: usize = 64;
+/// Where an icon is in memory while it is read. Nothing else of the shell is there.
+const ICON_AT: u64 = 0x17_0000_0000;
+
+/// The user's Windows programs.
+pub(super) struct Programs {
+    tree: OwnedHandle,
+    root: u64,
+}
+
+/// Something in a folder.
+struct Entry {
+    node: u64,
+    kind: u8,
+}
+
+impl Programs {
+    /// The folder is made if it is missing.
+    pub(super) fn open(tfs: Handle) -> Result<Self, Failed> {
+        make_folders(tfs, format_args!("{FOLDER}"))?;
+        let (tree, root) = open_tree(tfs, FOLDER, false)?;
+        Ok(Self { tree, root })
+    }
+
+    #[inline(never)]
+    fn ask(&self, op: u32, parts: [&[u8]; 2], out: &mut [u8]) -> Result<usize, Failed> {
+        let mut buf = [0; MAX_MESSAGE];
+        let (reply, _) = ask(self.tree.handle(), &mut buf, op, parts)?;
+        let len = reply.len().min(out.len());
+        out[..len].copy_from_slice(&reply[..len]);
+        Ok(len)
+    }
+
+    /// `None`: nothing has that name, or it is no folder where one has to be.
+    fn look(&self, folder: u64, name: &str) -> Result<Option<Entry>, Failed> {
+        let mut meta = [0; protocol::META_SIZE];
+        let parts = [&folder.to_le_bytes()[..], name.as_bytes()];
+        match self.ask(protocol::TREE_LOOKUP, parts, &mut meta) {
+            Ok(_) => Ok(Some(entry(&meta))),
+            Err(Failed::File(protocol::ERR_NOT_FOUND | protocol::ERR_NOT_A_DIRECTORY)) => Ok(None),
+            Err(why) => Err(why),
+        }
+    }
+
+    /// What is at `path`, below `folder`. A link leads nowhere.
+    fn walk(&self, folder: u64, path: &str) -> Result<Option<Entry>, Failed> {
+        let mut at = Entry {
+            node: folder,
+            kind: protocol::KIND_DIR,
+        };
+        for name in path.split('/') {
+            match self.look(at.node, name)? {
+                Some(next) => at = next,
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(at))
+    }
+
+    /// As [`Self::walk`], where names that differ only in capital letters are the same, as in Windows. (Of the letters in
+    /// ASCII: a program is almost always asked for as it is written.)
+    fn walk_as_windows(&self, folder: u64, path: &str) -> Result<Option<Entry>, Failed> {
+        let mut at = Entry {
+            node: folder,
+            kind: protocol::KIND_DIR,
+        };
+        'names: for name in path.split('/') {
+            if let Some(next) = self.look(at.node, name)? {
+                at = next;
+                continue;
+            }
+            for index in 0.. {
+                let Some((_, other)) = self.at(at.node, index)? else {
+                    break;
+                };
+                if other.as_str().eq_ignore_ascii_case(name)
+                    && let Some(next) = self.look(at.node, other.as_str())?
+                {
+                    at = next;
+                    continue 'names;
+                }
+            }
+            return Ok(None);
+        }
+        Ok(Some(at))
+    }
+
+    fn create(&self, folder: u64, name: &str, kind: u8) -> Result<u64, Failed> {
+        let permissions = match kind {
+            protocol::KIND_DIR => 0o755,
+            _ => PERMISSIONS,
+        };
+        let mut head = [0; 11];
+        head[..8].copy_from_slice(&folder.to_le_bytes());
+        head[8] = kind;
+        head[9..].copy_from_slice(&permissions.to_le_bytes());
+        let mut meta = [0; protocol::META_SIZE];
+        self.ask(protocol::TREE_CREATE, [&head, name.as_bytes()], &mut meta)?;
+        Ok(entry(&meta).node)
+    }
+
+    fn remove(&self, folder: u64, name: &str) -> Result<(), Failed> {
+        let parts = [&folder.to_le_bytes()[..], name.as_bytes()];
+        self.ask(protocol::TREE_REMOVE, parts, &mut []).map(drop)
+    }
+
+    /// The folder at `path`, below `folder`, and those on the way, made where they are missing.
+    fn folder(&self, folder: u64, path: &str) -> Result<u64, Failed> {
+        let mut at = folder;
+        for name in path.split('/') {
+            at = match self.look(at, name)? {
+                Some(there) if there.kind == protocol::KIND_DIR => there.node,
+                Some(_) => return Err(Failed::File(protocol::ERR_NOT_A_DIRECTORY)),
+                None => self.create(at, name, protocol::KIND_DIR)?,
+            };
+        }
+        Ok(at)
+    }
+
+    /// What is at `index` in the folder: its kind and its name. `None`: there are no more.
+    fn at(&self, folder: u64, index: u32) -> Result<Option<(u8, Arguments)>, Failed> {
+        /// Before each name: the node, the kind, and how long the name is.
+        const HEAD: usize = 10;
+        let mut reply = [0; 4 + HEAD + 255];
+        let parts = [&folder.to_le_bytes()[..], &index.to_le_bytes()[..]];
+        let len = self.ask(protocol::TREE_LIST, parts, &mut reply)?;
+        let Some((head, rest)) = reply[..len].get(4..).and_then(|r| r.split_at_checked(HEAD))
+        else {
+            return Ok(None);
+        };
+        let name = rest.get(..usize::from(head[9])).unwrap_or_default();
+        // One that is no text is none of ours.
+        let name = core::str::from_utf8(name).unwrap_or_default();
+        Ok(Some((head[8], text(format_args!("{name}"))?)))
+    }
+
+    /// The first bytes of a file.
+    fn head(&self, file: u64, out: &mut [u8]) -> Result<usize, Failed> {
+        self.read(file, 0, out)
+    }
+
+    fn read(&self, file: u64, at: u64, out: &mut [u8]) -> Result<usize, Failed> {
+        let mut place = [0; 20];
+        place[..8].copy_from_slice(&file.to_le_bytes());
+        place[8..16].copy_from_slice(&at.to_le_bytes());
+        place[16..].copy_from_slice(&(out.len() as u32).to_le_bytes());
+        self.ask(protocol::TREE_READ, [&place, &[]], out)
+    }
+
+    #[inline(never)]
+    fn write(&self, file: u64, at: u64, data: &[u8]) -> Result<(), Failed> {
+        let mut place = [0; 16];
+        place[..8].copy_from_slice(&file.to_le_bytes());
+        place[8..].copy_from_slice(&at.to_le_bytes());
+        self.ask(protocol::TREE_WRITE, [&place, data], &mut [])
+            .map(drop)
+    }
+
+    /// Which program is the one at `index`. It may be something else that has no name here: an empty one.
+    fn program(&self, index: u32) -> Result<Option<Arguments>, Failed> {
+        let found = self.at(self.root, index)?;
+        Ok(found.map(|(kind, name)| {
+            let is_one = kind == protocol::KIND_DIR && !name.as_str().starts_with('.');
+            if is_one { name } else { Arguments::EMPTY }
+        }))
+    }
+
+    /// The program that came as the file with this hash.
+    fn find(&self, hash: &str) -> Result<Option<Arguments>, Failed> {
+        for index in 0.. {
+            let Some(program) = self.program(index)? else {
+                break;
+            };
+            let mut own = [0; HASH];
+            if !program.as_str().is_empty()
+                && let Some(about) = self.about(program.as_str())?
+                && self.head(about, &mut own)? == HASH
+                && own == *hash.as_bytes()
+            {
+                return Ok(Some(program));
+            }
+        }
+        Ok(None)
+    }
+
+    fn about(&self, program: &str) -> Result<Option<u64>, Failed> {
+        let path = text(format_args!("{program}/{ABOUT}"))?;
+        let about = self.walk(self.root, path.as_str())?;
+        Ok(about.map(|about| about.node))
+    }
+
+    /// The program that the file is: the one that came as the same file, or a new one, with the file in its `C:`. Its id, and the
+    /// line that starts it.
+    #[inline(never)]
+    pub(super) fn bring(&self, file: Handle, name: Name) -> Result<(Arguments, Arguments), Failed> {
+        let mut head = [0; 8];
+        let (_, len) = read(file, 0, &mut head)?;
+        let kind = kind(&head[..len]);
+        let kind = kind.ok_or(Failed::Program(BundleError::Invalid))?;
+        let mut own = Arguments::EMPTY;
+        file_name(&mut own, name.as_str(), kind).map_err(|_| Error::InvalidArgument)?;
+        let hash = hash(file)?;
+        let hash = core::str::from_utf8(&hash).unwrap_or_default();
+        let (program, about) = match self.find(hash)? {
+            Some(program) => (program, None),
+            None => {
+                let program = self.new_id(own.as_str())?;
+                let folder = self.folder(self.root, program.as_str())?;
+                let about = self.create(folder, ABOUT, protocol::KIND_FILE)?;
+                (program, Some(about))
+            }
+        };
+        let path = text(format_args!(
+            "{}/{DATA}/{PREFIX}/{DRIVE}/{DOWNLOADS}",
+            program.as_str()
+        ))?;
+        let folder = self.folder(self.root, path.as_str())?;
+        // What is there may have changed since: some programs renew themselves.
+        if self.look(folder, own.as_str())?.is_none() {
+            let to = self.create(folder, own.as_str(), protocol::KIND_FILE)?;
+            if let Err(why) = self.copy(file, to) {
+                // It would take room on the disk for nothing, perhaps the last there was.
+                let _ = self.remove(folder, own.as_str());
+                return Err(why);
+            }
+        }
+        // Last, so that one that is not whole is not found again.
+        if let Some(about) = about {
+            let what = text(format_args!("{hash}\n{}\n", own.as_str()))?;
+            self.write(about, 0, what.as_str().as_bytes())?;
+        }
+        let line = line(format_args!("{DOWNLOADS}/{}", own.as_str()))?;
+        Ok((program, line))
+    }
+
+    /// An id that no program has.
+    fn new_id(&self, name: &str) -> Result<Arguments, Failed> {
+        for number in 1..u32::MAX {
+            let mut id = Arguments::EMPTY;
+            make_id(&mut id, name, number).map_err(|_| Error::InvalidArgument)?;
+            if self.look(self.root, id.as_str())?.is_none() {
+                return Ok(id);
+            }
+        }
+        Err(Failed::File(protocol::ERR_EXISTS))
+    }
+
+    #[inline(never)]
+    fn copy(&self, from: Handle, to: u64) -> Result<(), Failed> {
+        let mut at = 0;
+        loop {
+            let mut data = [0; PIECE];
+            let (size, len) = read(from, at, &mut data)?;
+            if len == 0 {
+                return Ok(());
+            }
+            self.write(to, at, &data[..len])?;
+            at += len as u64;
+            if at >= size {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Whether the program has its `C:`, for any version of Wine.
+    pub(super) fn is_ready(&self, program: &str) -> Result<bool, Failed> {
+        let path = text(format_args!("{program}/{DATA}/{PREFIX}/{WINDOWS_VERSION}"))?;
+        Ok(self.walk(self.root, path.as_str())?.is_some())
+    }
+
+    /// Whether the `C:` for new programs is there, for this version of Wine.
+    pub(super) fn has_new(&self, version: &str) -> Result<bool, Failed> {
+        let path = text(format_args!("{NEW}/{DATA}/{PREFIX}/{WINDOWS_VERSION}"))?;
+        let Some(file) = self.walk(self.root, path.as_str())? else {
+            return Ok(false);
+        };
+        let mut own = [0; 80];
+        let len = self.head(file.node, &mut own)?;
+        Ok(own[..len].trim_ascii_end() == version.as_bytes())
+    }
+
+    /// The shortcut in the Start menu, or in a folder there, at `number`, of all that the program has: the path in its `C:`.
+    #[inline(never)]
+    fn shortcut(&self, program: &str, mut number: u32) -> Result<Option<Arguments>, Failed> {
+        let drive = text(format_args!("{program}/{DATA}/{PREFIX}/{DRIVE}"))?;
+        let Some(drive) = self.walk(self.root, drive.as_str())? else {
+            return Ok(None);
+        };
+        let shared = text(format_args!("{SHARED}"))?;
+        if let found @ Some(_) = self.shortcut_in(drive.node, shared, &mut number)? {
+            return Ok(found);
+        }
+        let Some(users) = self.look(drive.node, USERS)? else {
+            return Ok(None);
+        };
+        for index in 0.. {
+            let Some((_, user)) = self.at(users.node, index)? else {
+                break;
+            };
+            if user.as_str().is_empty() {
+                continue;
+            }
+            let own = text(format_args!("{USERS}/{}/{OWN}", user.as_str()))?;
+            if let found @ Some(_) = self.shortcut_in(drive.node, own, &mut number)? {
+                return Ok(found);
+            }
+        }
+        Ok(None)
+    }
+
+    /// `number` counts down for each that is passed.
+    fn shortcut_in(
+        &self,
+        drive: u64,
+        menu: Arguments,
+        number: &mut u32,
+    ) -> Result<Option<Arguments>, Failed> {
+        let Some(folder) = self.walk(drive, menu.as_str())? else {
+            return Ok(None);
+        };
+        for index in 0.. {
+            let Some((kind, name)) = self.at(folder.node, index)? else {
+                break;
+            };
+            // A path that is too long for a line is none that could start.
+            let path = text(format_args!("{}/{}", menu.as_str(), name.as_str()));
+            let Some(path) = path.ok().filter(|_| !name.as_str().is_empty()) else {
+                continue;
+            };
+            if kind == protocol::KIND_DIR {
+                if let found @ Some(_) = self.shortcut_here(drive, &path, number)? {
+                    return Ok(found);
+                }
+            } else if is_shortcut(name.as_str()) {
+                if *number == 0 {
+                    return Ok(Some(path));
+                }
+                *number -= 1;
+            }
+        }
+        Ok(None)
+    }
+
+    fn shortcut_here(
+        &self,
+        drive: u64,
+        menu: &Arguments,
+        number: &mut u32,
+    ) -> Result<Option<Arguments>, Failed> {
+        let Some(folder) = self.walk(drive, menu.as_str())? else {
+            return Ok(None);
+        };
+        for index in 0.. {
+            let Some((_, name)) = self.at(folder.node, index)? else {
+                break;
+            };
+            if is_shortcut(name.as_str()) {
+                if *number == 0 {
+                    return Ok(text(format_args!("{}/{}", menu.as_str(), name.as_str())).ok());
+                }
+                *number -= 1;
+            }
+        }
+        Ok(None)
+    }
+
+    /// The next entry for the Apps menu, from `index` on: where to look for the one after it, the id and the shortcut's name.
+    pub(super) fn next(&self, index: u32) -> Result<Option<(u32, Arguments, Name)>, Failed> {
+        /// The bits for which of a program's shortcuts.
+        const SHORTCUTS: u32 = 8;
+        let first = index >> SHORTCUTS;
+        for program in first.. {
+            let Some(own) = self.program(program)? else {
+                break;
+            };
+            if own.as_str().is_empty() {
+                continue;
+            }
+            let from = if program == first { index & 0xff } else { 0 };
+            for number in from..0xff {
+                let Some(path) = self.shortcut(own.as_str(), number)? else {
+                    break;
+                };
+                let id = text(format_args!("{WINDOWS}{}/{}", own.as_str(), path.as_str()))?;
+                let name = path.as_str().rsplit('/').next().unwrap_or_default();
+                let name = name.rsplit_once('.').map_or(name, |(name, _)| name);
+                if id.as_str().len() <= toren_gui_proto::installed::ID
+                    && let Some(name) = Name::clean(name)
+                {
+                    return Ok(Some((program << SHORTCUTS | (number + 1), id, name)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// The icon of an id from [`Self::next`], as it is in the program's file, in memory, and how long it is.
+    #[inline(never)]
+    pub(super) fn icon(&self, id: &str, most: u64) -> Result<(OwnedHandle, u64), Failed> {
+        let gone = || Failed::File(protocol::ERR_NOT_FOUND);
+        let (program, path) = shortcut_of(id)?;
+        let drive = text(format_args!("{program}/{DATA}/{PREFIX}/{DRIVE}"))?;
+        let drive = self.walk(self.root, drive.as_str())?.ok_or_else(gone)?;
+        let link = self.walk(drive.node, path)?.ok_or_else(gone)?;
+        let place = self.place(link.node)?.ok_or_else(gone)?;
+        let file = self.walk_as_windows(drive.node, place.path())?;
+        let mut file = File {
+            programs: self,
+            node: file.ok_or_else(gone)?.node,
+            begins: 0,
+            len: 0,
+            bytes: [0; _],
+        };
+        let icon = windows_icon::icon(&mut file, place.index).ok_or_else(gone)?;
+        let len = icon.end - icon.start;
+        if len == 0 || len > most {
+            return Err(Failed::File(protocol::ERR_TOO_LARGE));
+        }
+        let object = mem_create(len.div_ceil(linux_image::PAGE))?;
+        let mut map = Mapping::object(object.handle(), ICON_AT, true)?;
+        let out = map.bytes_mut().get_mut(..len as usize);
+        let mut at = icon.start;
+        for part in out.ok_or(Error::InvalidArgument)?.chunks_mut(PIECE) {
+            if self.read(file.node, at, part)? != part.len() {
+                return Err(gone());
+            }
+            at += part.len() as u64;
+        }
+        drop(map);
+        Ok((object, len))
+    }
+
+    /// Where the shortcut has its icon. Its own function, so that the shortcut is not on the stack for longer.
+    #[inline(never)]
+    fn place(&self, link: u64) -> Result<Option<windows_icon::Place>, Failed> {
+        // They have some hundred bytes. What comes last is not looked at.
+        let mut bytes = [0; PIECE];
+        let len = self.head(link, &mut bytes)?;
+        Ok(windows_icon::place(&bytes[..len]))
+    }
+
+    /// The program, and the line that starts it, of an id from [`Self::next`].
+    pub(super) fn installed(&self, id: &str) -> Result<(Arguments, Arguments), Failed> {
+        let gone = || Failed::File(protocol::ERR_NOT_FOUND);
+        let (program, path) = shortcut_of(id)?;
+        let place = text(format_args!("{program}/{DATA}/{PREFIX}/{DRIVE}/{path}"))?;
+        self.walk(self.root, place.as_str())?.ok_or_else(gone)?;
+        Ok((
+            text(format_args!("{program}"))?,
+            line(format_args!("{path}"))?,
+        ))
+    }
+}
+
+/// The program in an id from [`Programs::next`], and the shortcut's path in its `C:`.
+fn shortcut_of(id: &str) -> Result<(&str, &str), Failed> {
+    let parts = id.strip_prefix(WINDOWS).and_then(|id| id.split_once('/'));
+    let parts = parts.filter(|(program, path)| !program.starts_with('.') && is_shortcut(path));
+    parts.ok_or(Failed::File(protocol::ERR_NOT_FOUND))
+}
+
+/// A file of a program that is read in many places, a few bytes in each. It keeps the last part that it read.
+struct File<'a> {
+    programs: &'a Programs,
+    node: u64,
+    begins: u64,
+    len: usize,
+    bytes: [u8; 1024],
+}
+
+impl windows_icon::Read for File<'_> {
+    fn read(&mut self, at: u64, out: &mut [u8]) -> Option<()> {
+        let kept = at.checked_sub(self.begins).map(|at| at as usize);
+        let has = kept.is_some_and(|at| at <= self.len && out.len() <= self.len - at);
+        if !has {
+            self.len = 0;
+            self.len = self.programs.read(self.node, at, &mut self.bytes).ok()?;
+            self.begins = at;
+        }
+        let from = (at - self.begins) as usize;
+        out.copy_from_slice(self.bytes[..self.len].get(from..)?.get(..out.len())?);
+        Some(())
+    }
+}
+
+/// What the runtime reads to start the file at `path` in the `C:`.
+fn line(path: core::fmt::Arguments<'_>) -> Result<Arguments, Failed> {
+    text(format_args!("/{HOME}/{PREFIX}/{DRIVE}/{path}\n"))
+}
+
+fn entry(meta: &[u8; protocol::META_SIZE]) -> Entry {
+    let node = meta.first_chunk().copied().unwrap_or_default();
+    Entry {
+        node: u64::from_le_bytes(node),
+        kind: meta[30],
+    }
+}
+
+/// A part of the file that the user chose: how long the file is, and how much of it was read.
+#[inline(never)]
+fn read(file: Handle, at: u64, out: &mut [u8]) -> Result<(u64, usize), Failed> {
+    let mut buf = [0; MAX_MESSAGE];
+    let (reply, _) = ask(file, &mut buf, protocol::READ_AT, [&at.to_le_bytes(), &[]])?;
+    let (size, data) = reply.split_first_chunk().ok_or(Error::InvalidArgument)?;
+    let size = u64::from_le_bytes(*size);
+    let len = data.len().min(out.len());
+    out[..len].copy_from_slice(&data[..len]);
+    // Somebody writes to the file meanwhile.
+    if len == 0 && at < size {
+        return Err(Failed::File(protocol::ERR_BUSY));
+    }
+    Ok((size, len))
+}
+
+/// SHA-256 of the file, in hexadecimal digits.
+#[inline(never)]
+fn hash(file: Handle) -> Result<[u8; HASH], Failed> {
+    let mut sum = Sha256::new();
+    let mut at = 0;
+    loop {
+        let mut data = [0; PIECE];
+        let (size, len) = read(file, at, &mut data)?;
+        sum.update(&data[..len]);
+        at += len as u64;
+        if at >= size {
+            break;
+        }
+    }
+    let mut out = [0; HASH];
+    for (pair, byte) in out.as_chunks_mut::<2>().0.iter_mut().zip(sum.finalize()) {
+        let digit = |half: u8| b"0123456789abcdef"[usize::from(half)];
+        *pair = [digit(byte >> 4), digit(byte & 15)];
+    }
+    Ok(out)
+}
+
+/// Nothing here allocates, but `sha2` is built with the features that other programs want of it, one of which is `alloc`. This
+/// refuses everything, so an allocation would stop the program.
+struct NoHeap;
+
+// SAFETY: `alloc` never returns memory, so no block can be misused; `dealloc` is never called with a pointer from here.
+unsafe impl core::alloc::GlobalAlloc for NoHeap {
+    unsafe fn alloc(&self, _: core::alloc::Layout) -> *mut u8 {
+        core::ptr::null_mut()
+    }
+    unsafe fn dealloc(&self, _: *mut u8, _: core::alloc::Layout) {}
+}
+
+#[global_allocator]
+static HEAP: NoHeap = NoHeap;

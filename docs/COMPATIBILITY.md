@@ -714,7 +714,17 @@ What is left:
 Microsoft's is used. It is written once for each theme, so what the user changes in Wine's settings stays until the theme changes. Programs that draw everything themselves look as they always do.
 It goes for any installed app whose program is `/app/bin/wine` and that the desktop starts. Such an app also runs until the last Windows program has ended, not only the first, because an installer
 often starts what it installed as its last step. A strip of Wine's own title bar, about 6 pixels, is still there below Toren's.
-Wine's parts for .NET and for web pages inside programs (Mono and Gecko) are packages of their own, which are not fetched, so Windows programs that need them do not run.
+Wine's parts for .NET Framework and for web pages inside programs (Mono and Gecko) are packages of their own, which come with Wine. Without one of them Wine is told not to ask for it, and
+programs that need it do not run.
+
+**From Files.** A double click on a `.exe` or `.msi` asks whether it may start, and then Wine starts it, also when Wine runs already ([ADR-0045](adr/0045-the-file-managers-access-to-the-home-folder.md), section 8).
+Each program has a `C:` of its own, in `/user/apps/windows/<id>/`, and sees nothing of the user's or of other programs'. Wine makes the first one, which takes about a minute,
+once for each version of Wine; the others begin as a copy of it (`user/linux-runtime/src/wine.rs`, `user/shell/src/target/wine.rs`). When Wine gets a new version, a `C:` is updated the next
+time its program starts. A program gets a copy of its one file, so one that needs other files from its folder does not work from there. Ordinary installers are one file.
+Wine only waits some seconds for its own desktop, and on a slow or busy computer a program would then go on without a window. So Toren starts that desktop first and waits for it, and
+keeps it for a minute more, so that the program has time to begin using it.
+The shortcuts that an installer puts in the Start menu are in the Apps menu, with the icon that they name (`user/shell/src/windows_icon.rs` finds it, and `user/image-decoder` draws it,
+in a process without any rights). Not there yet: removing a program other than with its own uninstaller, whose `C:` stays, and starting a newer installer in the `C:` of the older one.
 
 For the terminal Wine needs its `conhost.exe`, on Linux too, and that needs seven more
 DLLs.

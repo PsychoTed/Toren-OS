@@ -40,6 +40,8 @@ start-question = Start “{ $name }”?
 start-from = It is not from the app library.
 start-locked = It runs locked in: no network, and none of your files.
 start-folder = What it saves is deleted before the next one starts.
+start-windows = It runs in Wine: it can reach the internet, but not your files.
+start-windows-folder = It gets a C: drive of its own, which other programs cannot see.
 start = Start
 
 page-title = Permissions: { $app }

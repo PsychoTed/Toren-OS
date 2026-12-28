@@ -6,6 +6,11 @@
 fn main() {}
 
 #[cfg(any(test, target_os = "none"))]
+extern crate alloc;
+
+#[cfg(any(test, target_os = "none"))]
+mod icon;
+#[cfg(any(test, target_os = "none"))]
 mod png;
 
 #[cfg(target_os = "none")]
@@ -31,6 +36,9 @@ mod native {
     /// The largest output: the sizes, that picture and an overlay. The launcher makes it as large as
     /// the picture needs.
     const MAX_OUTPUT: usize = (16 + (MAX_PIXELS + MAX_OVERLAY) * 4).next_multiple_of(PAGE);
+
+    /// A Windows icon becomes a picture with this side, as the desktop shows icons.
+    const ICON_EDGE: usize = 64;
 
     const STACK_BASE: u64 = 0x2500_1000;
     const STACK_BYTES: u64 = 256 << 10;
@@ -73,9 +81,14 @@ mod native {
 
     fn decode(start: Startup<'_>) -> Result<(), Error> {
         super::heap::init()?;
-        let (base_len, overlay_len) = start.args().split_once(' ').ok_or(Error::InvalidArgument)?;
+        let (base_len, what) = start.args().split_once(' ').ok_or(Error::InvalidArgument)?;
         let base_len = base_len.parse().map_err(|_| Error::InvalidArgument)?;
-        let overlay_len: usize = overlay_len.parse().map_err(|_| Error::InvalidArgument)?;
+        // Or the length of the overlay.
+        let is_icon = what == "icon";
+        let overlay_len: usize = match is_icon {
+            true => 0,
+            false => what.parse().map_err(|_| Error::InvalidArgument)?,
+        };
         let base = map_input(
             &start,
             "base-png",
@@ -96,6 +109,13 @@ mod native {
             core::slice::from_raw_parts_mut(libtoren::window(OUTPUT) as *mut u8, output_bytes)
         };
         let (header, pixels) = output.split_at_mut(16);
+        if is_icon {
+            super::icon::decode(base, ICON_EDGE, pixels).ok_or(Error::InvalidArgument)?;
+            for side in &mut header.as_chunks_mut::<4>().0[..2] {
+                *side = (ICON_EDGE as u32).to_le_bytes();
+            }
+            return Ok(());
+        }
         let (width, height, length) = super::png::decode(base, pixels, MAX_FILE, 4096, MAX_PIXELS)
             .ok_or(Error::InvalidArgument)?;
         let (overlay_w, overlay_h) = if overlay_len == 0 {

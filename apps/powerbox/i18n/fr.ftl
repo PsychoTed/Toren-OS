@@ -33,6 +33,8 @@ start-question = Lancer « { $name } » ?
 start-from = Il ne vient pas de la bibliothèque d'applications.
 start-locked = Il est enfermé : sans réseau et sans vos fichiers.
 start-folder = Ce qu'il enregistre est supprimé avant le suivant.
+start-windows = Il s’exécute dans Wine : avec internet, mais sans vos fichiers.
+start-windows-folder = Il a son propre disque C:, que les autres ne voient pas.
 start = Lancer
 
 page-title = Autorisations : { $app }

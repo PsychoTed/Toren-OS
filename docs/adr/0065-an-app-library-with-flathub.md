@@ -75,7 +75,7 @@ So one signature covers everything, and it does not matter which server or cache
    ([COMPATIBILITY.md](../COMPATIBILITY.md) says what an app sees). The variables are the same for all runtimes; those that an app asks for itself are not read yet.
 5. A session bus for each app. KMines ends at once without one, and other KDE apps may too. Done: `linux/bus`, a bus of Toren's own
    (see "Alternatives").
-6. Installed apps in the Apps menu, with their own icon, started without a terminal. **Built:** a group of their own, "Linux apps", which is
+6. Installed apps in the Apps menu, with their own icon, started without a terminal. **Built:** a group of their own, "Installed", which is
    there when an app is. A worker beside the desktop starts them ([ABI.md](../ABI.md), "Installed apps"). Name and icon are a stranger's: the name is cleaned and
    stands only in that group, and the icon is decoded in a process that gets nothing but the file. An app that already runs gets its window brought forward.
 7. The window: the list, search, what an app asks for, install with progress, remove. **Built so far:** names, summaries and descriptions, and the search in them (`apps find`). Flathub has them in one signed file for
@@ -112,7 +112,10 @@ So one signature covers everything, and it does not matter which server or cache
     all others: 5 MB for GNOME's runtime in Swedish, instead of 390 MB for every language. Flathub sees which language that is, and the library says so. The files go where the app's own links to them lead (`share/runtime/locale/<language>`). An installed app without the chosen
     language counts as having a newer version, so nothing is fetched unless the user asks. The app is started with `LANG` for the language only if its runtime has it, and in English otherwise.
 
-12. **Wine comes with Toren** (decided, the owner 2026-12-27), so that Windows programs run on a new installation without anything to fetch first. It is Flathub's package, unchanged: building Wine is not
+12. **What else an app has apart from itself: done.** Some apps name further packages that always belong to them, each with the folder that it looks in, such as Wine's for .NET programs
+    (`[Extension …]` with a `directory`). They are fetched with the app into that folder, and `extensions/<id>/<version>/` beside the app's files says which version is there. A missing or older one counts as a newer version of the app.
+    Not fetched: what the app says that only some users want, what only some computers need, and libraries that the app has to be told to look for (`add-ld-path`).
+13. **Wine comes with Toren** (decided, the owner 2026-12-27), so that Windows programs run on a new installation without anything to fetch first. It is Flathub's package, unchanged, with the parts for .NET (Mono) and for web pages in programs (Gecko): building Wine is not
     Toren's work, and the app library can update it. The installer puts it into `/apps` from a file on the ISO that holds what Flathub sent, with the package service's own code and checks
     ([INSTALLER.md](../INSTALLER.md), "Apps that come with Toren"). It is an app like any other and no part of the system in its slots, which stay small, and so do their updates.
 

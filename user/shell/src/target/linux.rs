@@ -85,15 +85,15 @@ impl From<Error> for Failed {
 }
 
 /// Mapped pages of this process, until this is dropped.
-struct Mapping {
+pub(super) struct Mapping {
     at: u64,
     len: u64,
 }
 
 impl Mapping {
-    fn object(object: Handle, offset: u64, writable: bool) -> Result<Mapping, Error> {
+    pub(super) fn object(object: Handle, offset: u64, writable: bool) -> Result<Mapping, Error> {
         let at = window(offset);
-        // SAFETY: only this file uses these places in the window, one command at a time, and they
+        // SAFETY: each place in the window has one use in this program, one command at a time, and they
         // are further apart than an object is long.
         let pages = unsafe { mem_map_object(object, at, writable)? };
         let len = pages.checked_mul(PAGE).ok_or(Error::InvalidArgument)?;
@@ -117,7 +117,7 @@ impl Mapping {
     }
 
     /// Of a writable mapping.
-    fn bytes_mut(&mut self) -> &mut [u8] {
+    pub(super) fn bytes_mut(&mut self) -> &mut [u8] {
         // SAFETY: as above, and `self` is borrowed for writing.
         unsafe { core::slice::from_raw_parts_mut(self.at as *mut u8, self.len as usize) }
     }
@@ -143,6 +143,8 @@ pub(super) struct Program<'a> {
     pub folders: &'a [Folder],
     /// What the program may do in the network (`np::rights`). `None`: nothing.
     pub reach: Option<u64>,
+    /// For the runtime alone: the folder that a new Windows program begins with.
+    pub begin: Option<&'a OwnedHandle>,
     /// `None`: this shell asks the desktop, if it is in a terminal window.
     pub desktop: Option<Desktop<'a>>,
 }
@@ -213,9 +215,19 @@ impl Keyboard {
         writer.end(input);
     }
 
-    /// The page alone, for programs that nobody types to: [`tell_memory`] still reaches them.
-    pub(super) fn into_page(self) -> OwnedHandle {
-        self.object
+    /// For programs that a user does not type to.
+    pub(super) fn into_input(self) -> ProgramInput {
+        ProgramInput {
+            page: self.object,
+            wake: self.wake,
+            writer: self.writer,
+        }
+    }
+
+    /// One line for the program, with its line feed.
+    pub(super) fn say(&mut self, line: &str) {
+        let (input, writer) = self.parts();
+        writer.write(input, line.as_bytes());
     }
 
     fn mode(&mut self) -> Mode {
@@ -259,12 +271,31 @@ impl Keyboard {
     }
 }
 
-/// As [`Keyboard::set_memory`], for the programs that read from `page`.
-pub(super) fn tell_memory(page: &OwnedHandle, memory: [u64; 2]) -> Result<(), Error> {
-    let map = Mapping::object(page.handle(), INPUT_AT, true)?;
-    // SAFETY: as in `Keyboard::parts`; `map` lives to the end of this function.
-    unsafe { &*(map.at as *const Input) }.set_memory(memory);
-    Ok(())
+/// A [`Keyboard`] without a user, mapped only while something is written.
+pub(super) struct ProgramInput {
+    page: OwnedHandle,
+    wake: OwnedHandle,
+    writer: Writer,
+}
+
+impl ProgramInput {
+    /// As [`Keyboard::set_memory`].
+    pub(super) fn tell_memory(&self, memory: [u64; 2]) -> Result<(), Error> {
+        let map = Mapping::object(self.page.handle(), INPUT_AT, true)?;
+        // SAFETY: as in `Keyboard::parts`; `map` lives to the end of this function.
+        unsafe { &*(map.at as *const Input) }.set_memory(memory);
+        Ok(())
+    }
+
+    /// As [`Keyboard::say`], while the program runs. `false`: it has not read the last ones, and there is no room.
+    pub(super) fn say(&mut self, line: &str) -> Result<bool, Error> {
+        let map = Mapping::object(self.page.handle(), INPUT_AT, true)?;
+        // SAFETY: as above.
+        let input = unsafe { &*(map.at as *const Input) };
+        let fits = self.writer.write(input, line.as_bytes());
+        Notification(self.wake.handle()).signal(KEYS)?;
+        Ok(fits)
+    }
 }
 
 /// Ask the file service. Returns what it answers with, if that is not an error.
@@ -723,6 +754,7 @@ impl Shell {
             file,
             folders: &[folder],
             reach: Some(reach),
+            begin: None,
             desktop: None,
         };
         self.start_program(launcher, program, keyboard)
@@ -744,6 +776,7 @@ impl Shell {
             file: (program, len),
             folders,
             reach,
+            begin,
             desktop,
         } = program;
         let (image, plan) = make_bundle((runtime.handle(), runtime_len), (program.handle(), len))?;
@@ -866,6 +899,7 @@ impl Shell {
             rights: rights::READ | rights::MAP,
             flags: 0,
         }));
+        grants.add(begin.map(|handle| own(places::WINDOWS, handle, rights::SEND)));
         let net = net.as_ref().map(OwnedHandle::handle);
         grants.add(net.map(|net| shared("net", net, rights::SEND)));
         let first = process_spawn_as(

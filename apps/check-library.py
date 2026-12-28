@@ -102,7 +102,7 @@ def check(iso, pictures=None):
             shows(toren, "Greeter", "What it asks for")
             picture(toren, "page")
             click(toren, "Install")
-            shows(toren, "Greeter is installed. You find it in the menu, under Linux apps.")
+            shows(toren, "Greeter is installed. You find it in the menu, under Installed.")
             picture(toren, "installed")
             assert len(Flathub.asked) > len(before)
             toren.key("esc")

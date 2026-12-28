@@ -347,7 +347,11 @@ impl Board {
     fn show(&mut self, progress: Progress<'_>) {
         match progress {
             Progress::Begins { name, bytes } => {
-                self.work = match name.starts_with("app/") {
+                // What the app has apart from it is named after it.
+                let of_app = name.strip_prefix("runtime/");
+                let of_app = of_app.and_then(|name| name.strip_prefix(&*self.id));
+                let is_part = of_app.is_some_and(|rest| rest.starts_with('.'));
+                self.work = match is_part || name.starts_with("app/") {
                     true => Work::FetchesApp,
                     false => Work::FetchesRuntime,
                 };

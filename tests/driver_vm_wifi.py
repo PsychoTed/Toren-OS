@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """The shell's `wifi` joins an imitated Wi-Fi network through Linux in the driver VM (docs/DRIVER_VM.md).
 
-    driver_vm_wifi.py <QEMU monitor socket> <serial log> [disk image]
+    driver_vm_wifi.py <QEMU monitor socket> <serial log> [disk image | lent]
 
 With the disk (encrypted, password `test`) Toren must remember the network across a restart, and tell nobody the
 password (ADR-0048).
+
+With `lent` Linux has a network card of the machine from the start (ADR-0067), before anybody asks for Wi-Fi.
 
 The guest has the access point `toren-test` itself (tools/driver-vm/try-ap), with nothing behind it. The monitor gets
 the keys. Exit status 0 if all is well; QEMU is stopped at the end in either case.
@@ -31,7 +33,8 @@ KEYS = {" ": "spc", "-": "minus", "/": "slash"}
 
 def main():
     monitor, log = sys.argv[1], Path(sys.argv[2])
-    disk = Path(sys.argv[3]) if sys.argv[3:] else None
+    lent = sys.argv[3:] == ["lent"]
+    disk = Path(sys.argv[3]) if sys.argv[3:] and not lent else None
 
     def text():
         data = log.read_bytes() if log.exists() else b""
@@ -121,7 +124,26 @@ def main():
                 raise AssertionError("a password is in the log or can be read on the disk")
             print("remembered across a restart, and forgotten; no password in the log or in the clear on the disk")
 
+        def has_a_guest_already():
+            wait_for(rb"vm-host: Linux has started", 0, 60)
+            deadline = time.monotonic() + 60
+            start = 0
+            while not seen(rb"\nThe Wi-Fi card is ready", text()[start:]):
+                if time.monotonic() > deadline:
+                    raise TimeoutError("Linux says nothing of its Wi-Fi card")
+                start = len(text())
+                send("wifi")
+                wait_for(rb"\ntoren:/> $", start, 10)
+            start = len(text())
+            send("wifi --scan")
+            wait_for(rb"\nLooking for networks[^\n]*\n +\d+ %  toren-test\ntoren:/> $", start, 40)
+            join("toren-test", "correct horse", b"Connected")
+            print("searched and joined with the guest that was there from the start")
+
         try:
+            if lent:
+                has_a_guest_already()
+                return 0
             if disk:
                 remembers()
                 return 0
@@ -146,6 +168,8 @@ def main():
             send("log hw on")
             in_log(rb"linux: driver-vm: started")
             in_log(rb"linux: [^\n]*AP-ENABLED")
+            # Linux asked Toren for a file, and got it whole.
+            in_log(rb"linux: try-ap: the firmware is right")
             # The names of the networks around are not for the log, which can be saved and shown to others.
             start = len(text())
             send("log hw all")

@@ -47,12 +47,12 @@ impl<'a> Manifest<'a> {
     }
 
     pub fn has_heading(&self, heading: &str) -> bool {
-        let inside = |line: &str| {
-            line.strip_prefix('[')?
-                .strip_suffix(']')
-                .map(|h| h == heading)
-        };
-        self.0.lines().filter_map(inside).any(|same| same)
+        self.headings().any(|h| h == heading)
+    }
+
+    pub fn headings(&self) -> impl Iterator<Item = &'a str> + use<'a> {
+        let inside = |line: &'a str| line.strip_prefix('[')?.strip_suffix(']');
+        self.0.lines().filter_map(inside)
     }
 
     /// The parts of a value with several, each followed by a semicolon.

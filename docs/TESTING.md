@@ -1113,9 +1113,9 @@ show its two answers but not what comes from another port. A Linux program looks
 and talks UDP with it.
 
 The cases `driver-vm-pci-iommu-intel` and `-amd` run it with a network card on PCI that Toren lends to Linux (ADR-0067). With `-link` in the name the card
-cannot reset itself, and its port does it. `driver-vm-lend-iommu-intel` kills
-`vm-host` four times while Linux uses the card: all memory must come back, and the next guest gets the card. `driver-vm-refused-*` checks
-that no guest gets it without an IOMMU, with one that does not check interrupts, beside a USB controller that it can reach, or when neither it nor a port can reset it, and
+cannot reset itself, and its port does it. With `-reset` no port can either, and it is only stopped. `driver-vm-lend-iommu-intel` kills
+`vm-host` four times while Linux uses the card: all memory must come back, and the next guest gets the card. With `-link` it does so twice more with a port that resets nothing, as on some real computers. `driver-vm-refused-*` checks
+that no guest gets it without an IOMMU, with one that does not check interrupts, or beside a USB controller that it can reach, and
 that `hwinfo` would give the right reason. In `driver-vm-restart-pci-iommu-intel` each new Linux
 gets the card of the one before. `make test-driver-vm-attack` has a guest that tells the card to write and read outside its memory and
 writes all over its configuration (`tools/driver-vm/try-lend`); the same orders must work inside its memory. It needs a guest that is built first, so
@@ -1129,6 +1129,8 @@ the first two with a guest of your own. `make test-driver-vm-wifi` types `wifi` 
 too short, a network that is not there, the list of those in reach, one that hides its name, a wrong password and the right one, against an access point imitated in the guest.
 Its second case, `driver-vm-wifi-known`, has an encrypted disk: the network is remembered, joined again after a restart without a
 question, and forgotten. The password may not be readable on the disk, nor the file through `cat`.
+The third, `driver-vm-wifi-lent-iommu-intel`, has a network card that Linux gets from the start, and must search and join all the same.
+In the first, Linux's own test driver also asks Toren for firmware (`DRIVER_VM_FIRMWARE`, made by `build-test-guest.sh`), which must arrive whole.
 `make test-driver-vm-wifi-panel` does it on the desktop, with the pointer and the panel under the tray's network icon
 (`tests/driver_vm_wifi_panel.py`): the list, a wrong password and the right one, remembering, leaving, and joining again with
 one click. `SCREENSHOTS=<directory>` keeps pictures of it.

@@ -6,6 +6,7 @@
 //! Console lines for the host: `driver-vm: link MAC` once the card is there, then
 //! `driver-vm: carrier 0` or `1` whenever that changes.
 
+mod firmware;
 mod frames;
 mod nearby;
 mod wifi;
@@ -200,6 +201,7 @@ fn main() {
         }
     }
     println!("driver-vm: started");
+    thread::spawn(|| println!("driver-vm: FAIL firmware: {}", firmware::serve()));
     // Linux learns the ports' names a little after this program has started.
     thread::spawn(|| {
         loop {

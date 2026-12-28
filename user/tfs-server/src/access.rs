@@ -60,6 +60,9 @@ pub const APPS_ROOT: &[u8] = b"/user/apps";
 /// The part of [`APPS_ROOT`] for installed Linux programs, with a folder for each.
 pub const LINUX_APPS_ROOT: &[u8] = b"/user/apps/linux";
 
+/// The part of [`APPS_ROOT`] for Windows programs, with a folder for each.
+pub const WINDOWS_APPS_ROOT: &[u8] = b"/user/apps/windows";
+
 /// The name in [`LINUX_APPS_ROOT`] of what Linux programs that are not installed write (ADR-0045 section 8), with a folder for
 /// each that runs. No app has an id that starts with a dot.
 pub const LOOSE: &[u8] = b".files";
@@ -222,7 +225,8 @@ pub fn hidden(access: Access, path: &[u8]) -> Option<&'static [u8]> {
 
 /// May a request `op` on `path` come through `tfs-apps`? It reads the installed programs, of which it
 /// can hand on a folder that nobody changes, and hands on the folder of one app in
-/// [`LINUX_APPS_ROOT`], which it can make. It can clear one of those in [`LOOSE`].
+/// [`LINUX_APPS_ROOT`], which it can make. It keeps the Windows programs in [`WINDOWS_APPS_ROOT`] itself, since
+/// nothing installs them for it, and so has that as a whole. It can clear one of those in [`LOOSE`].
 fn check_apps(op: u32, path: &[u8]) -> Option<bool> {
     let (path, len) = parts(path)?;
     let path = &path[..len];
@@ -234,10 +238,13 @@ fn check_apps(op: u32, path: &[u8]) -> Option<bool> {
     let own = &own[..own_len];
     let one_app = path.starts_with(own) && len > own_len;
     let above = own.starts_with(path) && len > 0;
+    let (windows, windows_len) = parts(WINDOWS_APPS_ROOT)?;
+    let windows = path.starts_with(&windows[..windows_len]);
     Some(match op {
         CLEAR => one_app && matches!(path[own_len..], [LOOSE, _]),
-        MKDIR => one_app || above,
-        TREE => one_app,
+        MKDIR => one_app || above || windows,
+        TREE => one_app || windows,
+        TREE_TO_READ => windows,
         _ => false,
     })
 }
@@ -518,6 +525,19 @@ mod tests {
             assert_eq!(tree(TREE, path), path == DATA, "{path:?}");
             assert!(!tree(TREE_TO_READ, path), "{path:?}");
         }
+        // The Windows programs, all of them.
+        for path in [
+            &b"/user/apps/windows"[..],
+            b"/user/apps/windows/npp",
+            b"/user/apps/windows/npp/data",
+        ] {
+            assert!(ok(Access::Apps, MKDIR, &[path]), "{path:?}");
+            for op in [LIST, READ, WRITE, REMOVE, CLEAR] {
+                assert!(!ok(Access::Apps, op, &[path]), "op {op} {path:?}");
+            }
+            assert!(tree(TREE, path) && tree(TREE_TO_READ, path), "{path:?}");
+        }
+        assert!(!tree(TREE, b"/user/apps/windows/../toren"));
         // Cleared are only the folders of programs that are not installed, and by nobody else.
         let loose = &b"/user/apps/linux/.files/0"[..];
         assert!(ok(Access::Apps, CLEAR, &[loose]) && tree(TREE, loose));

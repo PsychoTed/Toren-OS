@@ -66,8 +66,10 @@ USER_WORKSPACE_PROGRAMS := ipc-demo-server ipc-demo-client gui-control-server gu
 # fetched into this directory. `make DRIVER_VM=` leaves both out. Test images have it only where a case needs it.
 DRIVER_VM ?= vendor/driver-vm
 DRIVER_VM_GUEST := driver-vm-linux driver-vm-ramdisk
+# What Linux asks for when a card needs it. Guests before driver-vm-6.18.70-5 have none.
+DRIVER_VM_GUEST += $(shell sed -n 's/.* \(driver-vm-firmware\)$$/\1/p' tools/driver-vm/image.txt)
 USER_WORKSPACE_PROGRAMS += vm-host
-# The apps that the installer puts on the disk, by their ids on Flathub (tools/app-bundle). They are about 330 MB, so CI leaves
+# The apps that the installer puts on the disk, by their ids on Flathub (tools/app-bundle). They are about 480 MB, so CI leaves
 # them out, and so does `make LINUX_APPS=`.
 LINUX_APPS ?= $(if $(CI),,org.winehq.Wine)
 LINUX_APPS_BUNDLE ?= vendor/linux-apps.bundle
@@ -121,7 +123,7 @@ boot_conf_config = sed -e 's/^\(    cmdline:.*\)lang=en keymap=us */\1/' -e '/^ 
 # Expand the `# apps` line of every boot entry into one module per app manifest.
 apps_config = awk -v apps="$(APP_PROGRAMS) $(APP_SERVICES)" '/^    \# apps: /{ n = split(apps, a, " "); \
 	for (i = 1; i <= n; i++) print "    module_path: boot():/boot/user/" a[i]; next } 1'
-wallpaper_config = sed $(if $(WALLPAPER_PNG),,-e '/module_path:.*\/wallpaper\.png$$/d' -e '/module_path:.*\/image-decoder$$/d') $(if $(WALLPAPER_OVERLAY),,-e '/module_path:.*\/overlay\.png$$/d') $(if $(DRIVER_VM),,-e '/module_path:.*\/vm-host$$/d' -e '/module_path:.*\/driver-vm-[a-z]*$$/d') $(if $(LINUX_APPS),,-e '/module_path:.*\/linux-apps\.bundle$$/d') -e ''
+wallpaper_config = sed $(if $(WALLPAPER_PNG),,-e '/module_path:.*\/wallpaper\.png$$/d' -e '/module_path:.*\/image-decoder$$/d') $(if $(WALLPAPER_OVERLAY),,-e '/module_path:.*\/overlay\.png$$/d') $(if $(DRIVER_VM),,-e '/module_path:.*\/vm-host$$/d' -e '/module_path:.*\/driver-vm-[a-z]*$$/d') $(if $(LINUX_APPS),,-e '/module_path:.*\/linux-apps\.bundle$$/d') $(if $(filter driver-vm-firmware,$(DRIVER_VM_GUEST)),,-e '/module_path:.*\/driver-vm-firmware$$/d') -e ''
 # The target has no vector registers for the compiler: AVX2 code in curve25519-dalek crashes it, and
 # libcrux would build its own (user/toren-tls).
 USER_RUSTFLAGS := -C relocation-model=pic --cfg curve25519_dalek_backend="serial"
@@ -382,7 +384,8 @@ test-virtual-guest test-virtual-guest-extended test-virtual-guest-restrictions t
 
 # Linux in the driver VM (user/vm-host), with a guest built by tools/driver-vm (`make test` does it with the published one):
 #   make test-driver-vm DRIVER_VM_LINUX=.../bzImage DRIVER_VM_RAMDISK=.../initramfs.gz
-# `-wifi` needs a guest with an imitated access point (tools/driver-vm/README.md).
+# With DRIVER_VM_FIRMWARE=... also the archive of firmware. `-wifi` needs it, and a guest with an imitated access point
+# (tools/driver-vm/README.md).
 test-driver-vm test-driver-vm-emulated: GUEST_CASE := driver_vm
 # `-attack`: a guest that does its worst with the network card it is lent (ADR-0067).
 test-driver-vm-wifi: GUEST_CASE := driver_vm_wifi
@@ -391,7 +394,7 @@ test-driver-vm-emulated test-driver-vm-wifi test-driver-vm-attack: GUEST_ACCEL :
 test-driver-vm test-driver-vm-emulated test-driver-vm-wifi test-driver-vm-attack:
 	@test -f "$(DRIVER_VM_LINUX)" && test -f "$(DRIVER_VM_RAMDISK)" || { echo "Set DRIVER_VM_LINUX and DRIVER_VM_RAMDISK (tools/driver-vm/README.md)." >&2; exit 2; }
 	$(MAKE) iso ARCH=x86_64 DRIVER_VM=
-	DRIVER_VM_LINUX="$(DRIVER_VM_LINUX)" DRIVER_VM_RAMDISK="$(DRIVER_VM_RAMDISK)" \
+	DRIVER_VM_LINUX="$(DRIVER_VM_LINUX)" DRIVER_VM_RAMDISK="$(DRIVER_VM_RAMDISK)" DRIVER_VM_FIRMWARE="$(DRIVER_VM_FIRMWARE)" \
 	    TEST_VIRTUAL_GUEST=1 TEST_GUEST_CASE=$(GUEST_CASE) TEST_GUEST_ACCEL=$(GUEST_ACCEL) bash tests/run.sh
 
 # The desktop's Wi-Fi panel, with the same guest as `-wifi`. SCREENSHOTS=<directory> keeps pictures.

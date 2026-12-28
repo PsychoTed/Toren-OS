@@ -180,6 +180,10 @@ program files are the app volume, shared by all users and read-only. The rest of
 and lies with the user's data. The app sees both as one `C:`. Where the program files are read-only, an
 app that writes beside its own `.exe` needs its changes sent to the user's part; see the open questions.
 
+*State (2026-12-27):* the split is not built. A program from Files is installed by its own installer, for one user, and lies whole in
+`/user/apps/windows/<id>/`: what it came as in `about`, its home with the `C:` in `data/`, and `cache/`. The rules for `<id>` are
+those above. What programs share is only Wine's own files, read-only.
+
 #### Open questions (proposals, not decided)
 
 1. **Where shared runtimes and Wine live.** They are neither apps nor part of the signed system image.

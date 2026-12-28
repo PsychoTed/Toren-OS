@@ -33,7 +33,7 @@ ln -s "$(printf 'long/%.0s' {1..60})end" "$runtime/files/lib/far"
 
 app=$work/app
 mkdir -p "$app/files/bin" "$app/files/share" "$app/export"
-printf '[Application]\nname=org.example.Hello\nruntime=org.example.Platform/x86_64/1\nsdk=org.example.Platform/x86_64/1\ncommand=hello\n\n[Context]\nshared=network;ipc;\nsockets=wayland;pulseaudio;\nfilesystems=home;\n\n[Extension org.example.Hello.Locale]\ndirectory=share/runtime/locale\nlocale-subset=true\n' > "$app/metadata"
+printf '[Application]\nname=org.example.Hello\nruntime=org.example.Platform/x86_64/1\nsdk=org.example.Platform/x86_64/1\ncommand=hello\n\n[Context]\nshared=network;ipc;\nsockets=wayland;pulseaudio;\nfilesystems=home;\n\n[Extension org.example.Hello.Locale]\ndirectory=share/runtime/locale\nlocale-subset=true\n\n[Extension org.example.Hello.Words]\ndirectory=share/more/words\n\n[Extension org.example.Hello.Debug]\ndirectory=lib/debug\nno-autodownload=true\n' > "$app/metadata"
 rustc --edition 2024 --target x86_64-unknown-none -C opt-level=s -C strip=symbols -C panic=abort -o "$app/files/bin/hello" app/hello.rs
 printf 'Hello, world\n' > "$app/files/share/text"
 cp "$app/files/share/text" "$app/files/share/same text"
@@ -62,6 +62,11 @@ mkdir -p "$app/files/share/runtime/locale/"{de,sv}
 mkdir -p "$work/org.example.Platform.Locale/files/sv/lib/sv_SE.utf8"
 printf 'sv_SE' | tee "$work/org.example.Platform.Locale/files/sv/lib/sv_SE.utf8/"LC_{TIME,PAPER} > /dev/null
 
+# A part of the app that comes apart from it. The app has an empty folder where it belongs.
+mkdir -p "$app/files/share/more/words" "$app/files/lib/debug" "$work/words/files/short"
+printf '[Runtime]\nname=org.example.Hello.Words\n\n[ExtensionOf]\nref=app/org.example.Hello/x86_64/stable\n' > "$work/words/metadata"
+printf 'yes\nno\n' > "$work/words/files/short/list"
+
 repository=$work/repository
 export_it() {
     local time
@@ -72,7 +77,8 @@ export_it --runtime --files=files "$repository" "$runtime" 1
 export_it --subset=verified "$repository" "$app" stable
 export_it --runtime --files=files "$repository" "$work/org.example.Platform.Locale" 1
 export_it --runtime --files=files "$repository" "$work/org.example.Hello.Locale" stable
-# This one says that it has translations, and the server has none.
+export_it --runtime --files=files "$repository" "$work/words" stable
+# This one says that it has translations and another part, and the server has none.
 sed -i s/org.example.Hello/org.example.Other/g "$app/metadata"
 # Nothing is known of this one but its name.
 mv "$about" "$work/about"
@@ -111,7 +117,7 @@ publish() {
 }
 publish repository
 gpg --homedir "$work/keys" --export "$key" > key.gpg
-for name in runtime/org.example.Platform/x86_64/1 app/org.example.{Hello,Other}/x86_64/stable; do
+for name in runtime/org.example.Platform/x86_64/1 app/org.example.{Hello,Other}/x86_64/stable runtime/org.example.Hello.Words/x86_64/stable; do
     commit=$(cat "$repository/refs/heads/$name")
     echo "$name $commit"
     ostree --repo="$repository" ls -R -C "$commit"

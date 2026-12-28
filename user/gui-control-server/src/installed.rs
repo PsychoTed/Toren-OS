@@ -2,7 +2,7 @@
 //! The installed Linux programs that the Apps menu shows (ADR-0065).
 #![forbid(unsafe_code)]
 
-use toren_gui_proto::installed::{ID, NAME, Name, Outcome};
+use toren_gui_proto::installed::{ID, NAME, Name, Outcome, own_id};
 
 /// The most apps in the menu.
 pub const MOST: usize = 256;
@@ -120,8 +120,11 @@ impl List {
         }
     }
 
+    /// The app with this id, or the first program of the Windows program that is called so.
     pub fn find(&self, id: &str) -> Option<usize> {
-        (0..self.len).find(|&index| self.id(index) == id)
+        let all = || 0..self.len;
+        let same = all().find(|&index| self.id(index) == id);
+        same.or_else(|| all().find(|&index| own_id(self.id(index)) == id))
     }
 
     pub fn icon(&self, index: usize) -> Icon {
@@ -168,10 +171,38 @@ fn name_in<'a>(text: &'a [u8; TEXT], app: &App) -> &'a str {
     slice(text, usize::from(app.at) + usize::from(app.id), app.name)
 }
 
+/// An app's id.
+#[derive(Clone, Copy)]
+pub struct AppId {
+    bytes: [u8; ID],
+    len: u8,
+}
+
+impl AppId {
+    pub const EMPTY: Self = Self {
+        bytes: [0; ID],
+        len: 0,
+    };
+
+    /// Empty for one that is too long, which there is not.
+    pub fn new(id: &str) -> Self {
+        let mut own = Self::EMPTY;
+        if let Some(to) = own.bytes.get_mut(..id.len()) {
+            to.copy_from_slice(id.as_bytes());
+            own.len = id.len() as u8;
+        }
+        own
+    }
+
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..usize::from(self.len)]).unwrap_or_default()
+    }
+}
+
 /// The windows of the apps that were started from the menu: which app each one is of.
 pub struct Started {
     /// The latest starts: the ticket that an app's windows come with, and its id. Ticket 0 is nobody's.
-    apps: [(u64, [u8; ID], u8); 8],
+    apps: [(u64, AppId); 8],
     next: usize,
     /// The ticket of each window.
     windows: [u64; 8],
@@ -179,7 +210,7 @@ pub struct Started {
 
 impl Started {
     pub const EMPTY: Self = Self {
-        apps: [(0, [0; ID], 0); 8],
+        apps: [(0, AppId::EMPTY); 8],
         next: 0,
         windows: [0; 8],
     };
@@ -197,23 +228,34 @@ impl Started {
         let places = (0..self.apps.len()).map(|i| (self.next + i) % self.apps.len());
         let free =
             |&place: &usize| !self.windows.contains(&self.apps[place].0) || self.apps[place].0 == 0;
-        let Some(place) = places.into_iter().find(free) else {
-            return;
-        };
-        let (own, bytes, len) = &mut self.apps[place];
-        if let Some(to) = bytes.get_mut(..id.len()) {
-            to.copy_from_slice(id.as_bytes());
-            (*own, *len) = (ticket, id.len() as u8);
+        if let Some(place) = places.into_iter().find(free) {
+            self.apps[place] = (ticket, AppId::new(own_id(id)));
             self.next = (place + 1) % self.apps.len();
         }
+    }
+
+    /// The app that was started last is this one, which only the worker knew. Empty: it has nothing to say about that.
+    pub fn is_called(&mut self, id: &str) {
+        let latest = self.apps.iter_mut().max_by_key(|app| app.0);
+        if let Some(latest) = latest.filter(|_| !id.is_empty()) {
+            latest.1 = AppId::new(id);
+        }
+    }
+
+    /// The app that was started last ran since before, so its windows come with an older ticket: that one, and the new one
+    /// is nobody's. `None` if it is not known any more.
+    pub fn ran_before(&mut self) -> Option<u64> {
+        let latest = self.apps.iter_mut().max_by_key(|app| app.0)?;
+        latest.0 = 0;
+        let id = latest.1;
+        let same = self.apps.iter().filter(|app| app.1.as_str() == id.as_str());
+        same.map(|app| app.0).max().filter(|&ticket| ticket != 0)
     }
 
     /// The id of the app that was started last.
     pub fn latest(&self) -> &str {
         let latest = self.apps.iter().max_by_key(|app| app.0);
-        let id = latest.and_then(|(_, id, len)| id.get(..usize::from(*len)));
-        id.and_then(|id| core::str::from_utf8(id).ok())
-            .unwrap_or_default()
+        latest.map_or("", |(_, id)| id.as_str())
     }
 
     pub fn opened(&mut self, ticket: u64, window: usize) {
@@ -227,8 +269,8 @@ impl Started {
     /// The id of the app that the window is of.
     pub fn app(&self, window: usize) -> Option<&str> {
         let ticket = Some(self.windows[window]).filter(|&ticket| ticket != 0)?;
-        let (_, id, len) = self.apps.iter().find(|app| app.0 == ticket)?;
-        core::str::from_utf8(&id[..usize::from(*len)]).ok()
+        let (_, id) = self.apps.iter().find(|app| app.0 == ticket)?;
+        Some(id.as_str())
     }
 
     /// The app's windows, a bit each.
@@ -238,22 +280,25 @@ impl Started {
     }
 }
 
-/// What to tell the user when an app did not start, as a message ID.
+/// What to tell the user when an app did not start, or does so only later, as a message ID.
 pub fn message(outcome: Outcome) -> Option<&'static str> {
     match outcome {
-        Outcome::Started => None,
+        Outcome::Started | Outcome::Passed => None,
         Outcome::Running => Some("linux-app-running"),
         Outcome::Full => Some("linux-app-full"),
         Outcome::NotInstalled => Some("linux-app-gone"),
         Outcome::Files | Outcome::Failed => Some("linux-app-failed"),
         Outcome::NoProgram => Some("linux-file-no-program"),
         Outcome::NoLibraries => Some("linux-file-no-libraries"),
+        Outcome::NoOpener => Some("linux-file-no-wine"),
+        Outcome::Preparing => Some("linux-file-first"),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use toren_gui_proto::installed::WINE;
 
     fn name(text: &str) -> Name {
         Name::clean(text).unwrap()
@@ -283,6 +328,34 @@ mod tests {
         old.copy(&new);
         assert_eq!((old.len(), old.id(2), old.name(0)), (3, "c", "A"));
         assert_eq!(icons(&old), icons(&new));
+
+        new.add("windows.npp/a.lnk", &name("D"));
+        new.add("windows.npp/b.lnk", &name("E"));
+        let found = ["windows.npp", "windows.npp/b.lnk", "windows.np"].map(|id| new.find(id));
+        assert_eq!(found, [Some(3), Some(4), None]);
+    }
+
+    #[test]
+    fn an_app_that_runs_keeps_its_ticket() {
+        let mut started = Started::EMPTY;
+        assert_eq!(started.ran_before(), None);
+        started.start(4, "org.winehq.Wine");
+        started.start(5, "org.kde.kmines");
+        started.start(6, "org.winehq.Wine");
+        assert_eq!(started.ran_before(), Some(4));
+        // Nobody opens a window with 6, and the next one is not taken for it.
+        started.opened(4, 2);
+        assert_eq!(started.app(2), Some("org.winehq.Wine"));
+        started.start(7, "org.gnome.Clocks");
+        assert_eq!(started.ran_before(), None);
+
+        // From a file, and then from the menu.
+        started.start(8, WINE);
+        started.is_called("windows.npp");
+        started.start(9, "windows.npp/a/b.lnk");
+        started.is_called("");
+        assert_eq!(started.latest(), "windows.npp");
+        assert_eq!(started.ran_before(), Some(8));
     }
 
     #[test]
@@ -371,6 +444,8 @@ mod tests {
                 Outcome::Files,
                 Outcome::NoProgram,
                 Outcome::NoLibraries,
+                Outcome::NoOpener,
+                Outcome::Preparing,
             ] {
                 let id = message(outcome).unwrap();
                 assert!(

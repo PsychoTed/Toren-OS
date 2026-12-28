@@ -17,6 +17,13 @@ pub const APP: &str = "app";
 pub const RUNTIME: &str = "usr";
 pub const HOME: &str = "home";
 
+/// The capability for the folder with the `C:` that a new Windows program begins with. Only the runtime itself reads it.
+pub const WINDOWS: &str = "windows";
+/// The last file of a `C:` that is whole, beside it in Wine's folder [`PREFIX`]: for which version of Wine it was made.
+pub const WINDOWS_VERSION: &str = "toren-version";
+/// Wine's folder in [`HOME`].
+pub const PREFIX: &str = ".wine";
+
 /// A folder in the first one.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Place<'a> {

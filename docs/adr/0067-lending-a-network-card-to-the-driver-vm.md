@@ -86,12 +86,14 @@ stopped by itself: an ordinary driver of ours is trusted to have set it up sensi
 - **Function Level Reset** where the card has it. The kernel has the code.
 - **Otherwise a reset of the link** from the port above (Secondary Bus Reset), if everything behind that port goes with the loan. This is new, and
   the Realtek cards need it.
-- **A Realtek card that ignores that** (10ec:8168) is stopped by its own command, which turns off sending and receiving. The RTL8168H of an Asus
-  GL753VD kept every register with its link down for 100 ms, whether by a reset or by turning off the link (DOS-296). **Decided** (John, 2026-12-27):
-  such a card may be lent all the same. What it means: a guest that has been taken over can leave traces in the chip, for example code that Linux loads into
-  it, and the next guest gets the card with them, until the computer is restarted. The card never reaches Toren's memory: the guest's memory is
-  free only when the IOMMU has confirmed that the card is detached, and bus mastering is off until the next guest has its memory.
-- **None of these:** the card is not lent. A card whose reset fails after a loan stays out of use until Toren restarts.
+- **A card that no reset reaches** is only stopped: its access to memory and its interrupts are turned off, and a Realtek 8111/8168 also gets its
+  own command, which ends sending and receiving. That goes for cards that ignore their port, as the RTL8168H of an Asus GL753VD (DOS-296) and the
+  RTL8723DE Wi-Fi card of an HP laptop, which kept every register, and for those whose port leads to other devices too.
+  **Decided** (John, 2026-12-27, first for `10ec:8168` and the same day for all network cards): such a card may be lent all the same, since people
+  must not be left without a network. **What remains:** a guest that has been taken over can leave traces in the card, for example in the
+  firmware that Linux loads into it, and the next guest gets the card with them, until the computer is switched off. The card never reaches Toren's memory:
+  the guest's memory is free only when the IOMMU has confirmed that the card is detached, and bus mastering is off until the next guest has its memory.
+- **Refused** is a card that cannot be stopped either, or that comes back damaged. If that happens after a loan it stays out of use until Toren restarts.
 
 A reset does not undo everything. Many network cards have a flash memory with an address and settings, some with firmware, and a hostile guest
 may be able to write there. It would last over a restart and reach whatever system uses the card next. The IOMMU still confines the card in Toren.
@@ -102,6 +104,9 @@ This is the same for every system that lends out a card, and it is not solved he
 Devices that can reach each other without passing the IOMMU are one group (ADR-0062 section 6). The card is lent only if no other device
 in it has a driver, and none gets one while the loan lasts. Bridges do not count: they have no driver. The log and `hwinfo` name the device that
 stands in the way.
+
+**Lent cards do not count as each other's neighbours** (added 2026-12-27). They all go to the one driver VM, whose Linux may let them reach each other
+anyway. Without this a computer whose wired and wireless card are one group, as an HP laptop with an AMD E2-9000e, could use only one of them.
 
 ADR-0062 said that the whole group must *go with* the guest. Holding the others back gives the same protection, and Linux is not handed devices
 that it has no use for.
@@ -128,8 +133,8 @@ imitated MSI register. The real message is the kernel's, and interrupt remapping
 
 ### 7. When it happens
 
-The kernel looks for a network card that has no driver of Toren's own, and gives `vm-host` the first one that can be lent. That starts the
-guest at boot with its 64 MiB, as a USB network adapter does today: **decided** (John, 2026-12-26). The same guest serves both: one card and one USB device at
+The kernel looks for network cards that have no driver of Toren's own, and gives `vm-host` those that can be lent, up to four. That starts the
+guest at boot with its 64 MiB, as a USB network adapter does today: **decided** (John, 2026-12-26). The same guest serves the cards and one USB device at
 a time. A guest for each device would isolate them from each other and cost 64 MiB more; it can come later without any change to the call.
 
 `wifi`, the frames to `net-service` and remembered networks work as with USB. The guest already waits for any network card.
@@ -148,9 +153,10 @@ Each is a PR of its own.
 3. **`vm-host` and the guest:** the imitated bus, PCI in the guest's kernel, and a case where Toren gets online in QEMU through a lent card. Built together with
    step 2, because only the two together can be tested. Wi-Fi cards are left out until step 5, when the guest has firmware for one.
 4. **Reset of the link,** for Realtek. A reset clears the card's command register and addresses. If they are not clear afterwards, it did not
-   reach the card, and the card is not lent, unless its own command stops it (section 4).
+   reach the card, which is then only stopped (section 4).
 5. **A real machine,** the GL753VD's Wi-Fi first, with firmware for it in the guest (1.0 MB, `iwlwifi-7265D-29.ucode`, if the card is the later of the two
-   variants that share the number). Then more cards.
+   variants that share the number). Then more cards. Works since 2026-12-27. Firmware for
+   the others is handed to the guest when its driver asks (docs/DRIVER_VM.md).
 
 ### Tests
 
@@ -193,7 +199,8 @@ QEMU cannot show the misplaced register, real resets, or timing. Those need the 
 
 1. Do any of our machines report errors on the PCI bus in a way that stops the machine (NMI)? To be looked at before step 5.
 2. Interrupt latency through `vm-host`, and throughput, on a real card.
-3. More than one card at a time, such as wired and Wi-Fi in the same laptop. Which one is used if both can be lent?
+3. ~~More than one card at a time, such as wired and Wi-Fi in the same laptop. Which one is used if both can be lent?~~ Answered 2026-12-27: the guest gets
+   up to four, and passes on the frames of one: a wired one with a cable, then a Wi-Fi card that has joined a network.
 
 ## Sources (fetched 2026-12-25)
 

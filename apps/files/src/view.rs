@@ -237,9 +237,13 @@ fn commands(files: &Files) -> Commands {
     if files.private() {
         place.push(command(ids::LOCK_NOW, true, Msg::Lock));
     }
+    let start = match files.may_start_in_wine() {
+        true => ids::START_WINDOWS,
+        false => ids::START_FILE,
+    };
     Commands {
         entry: vec![
-            command(ids::START_FILE, files.may_start(), Msg::Start),
+            command(start, files.may_start(), Msg::Start),
             command(ids::RENAME, ready && chosen, Msg::Rename).keys(ids::KEYS_RENAME),
             command(ids::CUT, ready && chosen, Msg::Cut).keys(ids::KEYS_CUT),
             command(ids::COPY, files.may_copy() && chosen, Msg::Copy).keys(ids::KEYS_COPY),

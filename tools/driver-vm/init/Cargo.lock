@@ -7,6 +7,7 @@ name = "driver-vm-init"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "ruzstd",
 ]
 
 [[package]]
@@ -14,3 +15,9 @@ name = "libc"
 version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
+
+[[package]]
+name = "ruzstd"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"

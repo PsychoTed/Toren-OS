@@ -1,16 +1,11 @@
 # Settings (apps/settings). English is the source (ADR-0033 section 6).
 
 settings-title = Settings
+pages = Pages
 appearance = Appearance
+theme = Theme
 # Above a row of samples in the colours the desktop uses now.
-current-look = Your current look
 # A line of sample text in the theme's colours.
-sample-text = Text
-sample-dim = Hint
-sample-accent = Accent
-sample-ok = OK
-sample-warning = Warning
-sample-error = Error
 # Under the samples: what the button below does.
 export-hint = Save your colours, corners and glass as a theme file.
 export = Export to a file...
@@ -88,7 +83,6 @@ logs-no-answer = The log service does not answer. Try again.
 
 # The page about the time, and the button that opens it, with room for 11 letters.
 time = Date and time
-time-page = Time
 # $text is what the user has typed, and | marks where the next letter comes.
 city-search = Type to search for a city or country: { $text }|
 # The list's name, for screen readers.
@@ -105,7 +99,6 @@ hardware-clock = This computer's own clock shows local time
 hardware-clock-hint = Choose this if you also run Windows here. It only matters until Toren has got the time from the network.
 
 # The page about the language and the keyboard layout. `language` is the button that opens it.
-language = Language
 language-and-keyboard = Language and keyboard
 # Above a button for each language, with its own name.
 language-hint = The language of Toren's texts:
