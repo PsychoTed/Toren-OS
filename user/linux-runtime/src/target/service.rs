@@ -404,7 +404,7 @@ impl Service {
                 let keep = Notification(wake.handle());
                 self.places
                     .insert(new, Place::new(keep, Some(wake), process));
-                answer.caps = [Some(ask), Some(theirs), None, None];
+                answer.caps = [Some(ask), Some(theirs), None, None, None];
             }
             STARTED => {
                 let (new, _) = number(payload)?;
@@ -462,7 +462,7 @@ impl Service {
                         wake.derive(rights::SEND, flags::TRANSFERABLE)
                     });
                     if let (Ok(memory), Some(Ok(other))) = (memory, other) {
-                        answer.caps = [Some(memory), Some(other), None, None];
+                        answer.caps = [Some(memory), Some(other), None, None, None];
                     }
                 }
             }

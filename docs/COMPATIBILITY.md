@@ -196,7 +196,7 @@ for that folder only, and no path: it names objects by number, and the file serv
 links to elsewhere lead to nothing outside, whatever the runtime does. A link to `/a` means `/linux/a`,
 as the runtime follows it and the file service never does.
 
-**An installed app has a root of its own**, made of four folders (`apps run`,
+**An installed app has a root of its own**, made of four or five folders (`apps run`,
 [ADR-0065](adr/0065-an-app-library-with-flathub.md)):
 
 | The app sees | It is | |
@@ -204,12 +204,19 @@ as the runtime follows it and the file service never does.
 | `/app` | `/apps/linux/<id>/<version>/files` | only to read |
 | `/usr` | `/apps/runtimes/<id>/<branch>/<version>/files` | only to read |
 | `/home` | `/user/apps/linux/<id>/data` | what the app keeps for the user; `apps remove` leaves it |
+| `/downloads`, and `/home/Downloads` is a link to it | `/user/Downloads/<name>` | only for an app that asks for Downloads (below) |
 | `/` with the rest | `/user/apps/linux/<id>/cache` | what the app or Toren can make again: `/tmp`, `/var/cache`, `/etc` |
+
+**What an app downloads is in Files**, under Downloads, in a folder with the app's name. It is there for an app whose `metadata` asks for the
+folder (`filesystems` with `xdg-download`, `home` or `host`), as browsers do, and it is all that the app sees of Downloads: not what the user or another app has there. The name is a
+stranger's text, and two apps can have the same one. So `/user/apps/linux/.downloads/<name>/<id>` says whose folder it is, also after the user has
+thrown it away. Another app gets `<name> 2`, and so does one whose name is that of a folder that the user made.
+A folder `/home/Downloads` with files in it, from before, stays as it is.
 
 A file that the user picks for the app in Toren's file dialog appears as `/picked/<number>/<name>`, a folder that is not on the
 disk ([user/README.md](../user/README.md)). The app can only read it, unless the user picked it as the place to save to.
 
-There is one capability for each. The file service refuses every change through the first two (`TREE_TO_READ`), so an app
+There is one capability for each. The file service refuses every change to the app and the runtime through theirs (`TREE_TO_READ`), so an app
 cannot change itself, its runtime or another app, whatever happens in its process. The runtime puts the folders together
 (`user/linux-runtime/src/files.rs`): a node's number says which of them it is in. As between disks on Linux, a rename or a hard
 link from one to another gets `EXDEV`. At every start the runtime makes what is missing in `/` (`app.rs` there): the links

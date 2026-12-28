@@ -768,6 +768,7 @@ impl Shell {
             let app = Installed {
                 place: place.as_str(),
                 own: folder.as_str(),
+                downloads: None,
                 args: args.as_str(),
                 begin: None,
                 picks: None,
@@ -811,6 +812,7 @@ impl Shell {
         let app = Installed {
             place: place.as_str(),
             own: folder.as_str(),
+            downloads: None,
             args: args.as_str(),
             begin: begin.as_ref().map(|(folder, _)| folder),
             picks: Some(&key),
@@ -856,6 +858,7 @@ impl Shell {
         let app = Installed {
             place: place.as_str(),
             own: own.as_str(),
+            downloads: self.downloads(id, place.as_str())?,
             args: args.as_str(),
             begin: None,
             picks: Some(&key),
