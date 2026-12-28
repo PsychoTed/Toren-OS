@@ -2,7 +2,7 @@
 //! Protocol 12: ask the log worker (`user/shell`, without a console) about the hardware log and to
 //! save the logs on a USB stick (ADR-0046), and to save the settings of the clock (ADR-0057), the
 //! language and the keyboard layout. No answer ever has a line of a log in it.
-use crate::{HardwareClock, Key, Keymap, Language, Value, Zone};
+use crate::{HardwareClock, Key, Keymap, Language, NetworkCards, Value, Zone};
 use libtoren::{
     Deadline, Endpoint, Error, Message,
     wire::{HEADER_SIZE, Packet, header},
@@ -17,6 +17,7 @@ const ZONE: u32 = 4;
 const HARDWARE_CLOCK: u32 = 5;
 const LANGUAGE: u32 = 6;
 const KEYMAP: u32 = 7;
+const NETWORK_CARDS: u32 = 8;
 /// The longest file name.
 const NAME: usize = 160;
 /// Room for every request and reply.
@@ -39,6 +40,8 @@ pub enum Request {
     Language(Language),
     /// Save the keyboard layout.
     Keymap(Keymap),
+    /// Save which network cards are used from the next start.
+    NetworkCards(NetworkCards),
 }
 
 impl Request {
@@ -60,6 +63,8 @@ impl Request {
                 Value::Keymap(keymap) => Some(Self::Keymap(keymap)),
                 _ => None,
             },
+            (NETWORK_CARDS, [1]) => Some(Self::NetworkCards(NetworkCards::All)),
+            (NETWORK_CARDS, [2]) => Some(Self::NetworkCards(NetworkCards::Shielded)),
             _ => None,
         }
     }
@@ -73,6 +78,7 @@ impl Request {
             Self::HardwareClock(clock) => finish(buf, HARDWARE_CLOCK, &[clock as u8]),
             Self::Language(language) => finish(buf, LANGUAGE, &[language as u8]),
             Self::Keymap(keymap) => finish(buf, KEYMAP, &[keymap as u8]),
+            Self::NetworkCards(cards) => finish(buf, NETWORK_CARDS, &[cards as u8]),
         }
     }
 }
@@ -264,6 +270,8 @@ mod tests {
             Request::HardwareClock(HardwareClock::Local),
             Request::Language(Language::Swedish),
             Request::Keymap(Keymap::Us),
+            Request::NetworkCards(NetworkCards::All),
+            Request::NetworkCards(NetworkCards::Shielded),
         ] {
             let len = request.write(&mut buf).unwrap();
             assert_eq!(Request::decode(&buf[..len]), Some(request));

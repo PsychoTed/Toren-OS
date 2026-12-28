@@ -5,6 +5,8 @@
 #[cfg(not(target_os = "none"))]
 fn main() {}
 
+#[cfg(target_os = "none")]
+mod boot;
 #[cfg(any(test, target_os = "none"))]
 mod document;
 #[cfg(target_os = "none")]

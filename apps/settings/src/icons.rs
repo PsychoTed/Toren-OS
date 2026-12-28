@@ -38,6 +38,12 @@ pub fn icon<M>(section: Section) -> Canvas<M> {
             .line(10.0, 10.0, 11.5, 10.0, LINE, INK)
             .line(14.0, 10.0, 15.5, 10.0, LINE, INK)
             .line(8.0, 14.0, 16.0, 14.0, LINE, INK),
+        // Two computers with a cable between them.
+        Section::Network => c
+            .stroke_rect(2.5, 4.0, 8.0, 6.5, LINE, INK)
+            .stroke_rect(13.5, 13.5, 8.0, 6.5, LINE, INK)
+            .line(6.5, 10.5, 6.5, 16.75, LINE, INK)
+            .line(6.5, 16.75, 13.5, 16.75, LINE, INK),
         Section::Logs => c
             .stroke_rect(4.0, 4.0, 16.0, 16.0, LINE, INK)
             .line(8.0, 9.0, 16.0, 9.0, LINE, INK)

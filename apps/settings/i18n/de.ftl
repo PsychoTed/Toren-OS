@@ -83,5 +83,14 @@ keyboard-us = US-Englisch
 keyboard-swedish = Schwedisch
 keyboard-try = Tippen, um die Tastatur zu testen: { $text }|
 language-kept = Ihre Auswahl bleibt nach einem Neustart erhalten, wenn Toren auf einer Festplatte installiert ist.
-keyboard-password = Eine verschlüsselte Festplatte nutzt beim Start für das Passwort vielleicht eine andere Belegung.
+keyboard-password = Auf einer installierten Festplatte gilt die Auswahl auch beim Start, wenn Sie das Passwort eingeben.
 language-not-saved = Die Auswahl konnte nicht gespeichert werden. Versuchen Sie es erneut.
+
+network = Netzwerk
+network-hint = Toren hält den Treiber einer Netzwerkkarte von allem anderen getrennt. Um auch die Karte selbst von Torens Speicher fernzuhalten, braucht der Computer eine IOMMU.
+network-cards = Karten nutzen, die dieser Computer nicht abschirmen kann
+network-risk = Das ermöglicht WLAN und Kabel auf Computern ohne funktionierende IOMMU. Wer aber den Treiber oder die Karte übernimmt, etwa über WLAN, kann dann alles auf dem Computer lesen und ändern.
+network-off = Sonst wird eine solche Karte nicht genutzt, ein USB-Netzwerkadapter geht trotzdem. Eine voll abgeschirmte Karte wird immer genutzt.
+network-not-installed = Toren wurde nicht von einer Festplatte gestartet, auf der es installiert ist. Die Auswahl lässt sich hier nicht speichern. In der Startzeile bewirkt cards=shielded dasselbe.
+network-saved = Gespeichert. Es gilt ab dem nächsten Start.
+network-not-saved = Die Auswahl konnte nicht gespeichert werden. Versuchen Sie es erneut.

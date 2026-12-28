@@ -41,14 +41,17 @@
 //! neither the running slot nor the start partition, and nothing at all when it is not certain which
 //! slot is running.
 
-use crate::boot_slots::{CUT_OFF, LOCATOR_AT, Locator, Menu, Other, SECTOR, Slot};
+use crate::boot_slots::{
+    CUT_OFF, LOCATOR_AT, Locator, Menu, Other, SECTOR, Slot, conf_get, conf_set,
+};
 use crate::disk_protocol::{SLOT_FAT, SLOT_FOREIGN, SLOT_MAIN, SLOT_SYSTEM};
 use crate::gpt::{self, Kind, Layout, Table};
 use crate::protocol::{
-    self, BEGIN, BLOCK, DISCARD, ERASE, ERR_BUSY, ERR_DENIED, ERR_IO, ERR_MALFORMED, ERR_NO_VOLUME,
-    ERR_RANGE, ERR_READ_ONLY, FAILURE, FLAG_AUTO_FORMAT, FLAG_FLUSH, FLAG_READ_ONLY, FLUSH,
-    MOUNTED, OFFER, OK, OPEN, PART_ESP, PART_OLD_ESP, PART_SLOT_A, PART_SLOT_B, PART_TOREN, READ,
-    TABLE, UPDATE_CONVERT, UPDATE_NONE, UPDATE_REPAIR, UPDATE_SLOTS, WINDOW_BYTES, WRITE,
+    self, BEGIN, BLOCK, CONF_GET, CONF_SET, DISCARD, ERASE, ERR_BUSY, ERR_DENIED, ERR_IO,
+    ERR_MALFORMED, ERR_NO_VOLUME, ERR_RANGE, ERR_READ_ONLY, FAILURE, FLAG_AUTO_FORMAT, FLAG_FLUSH,
+    FLAG_READ_ONLY, FLUSH, MOUNTED, OFFER, OK, OPEN, PART_ESP, PART_OLD_ESP, PART_SLOT_A,
+    PART_SLOT_B, PART_TOREN, READ, TABLE, UPDATE_CONVERT, UPDATE_NONE, UPDATE_REPAIR, UPDATE_SLOTS,
+    WINDOW_BYTES, WRITE,
 };
 use crate::target::report;
 use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE, u32_at, u64_at};
@@ -188,6 +191,8 @@ pub struct Others {
     pub fat: Option<Endpoint>,
     /// `block-slot`: the system slot that is not running.
     pub slot: Option<Endpoint>,
+    /// `block-conf`: some of the settings in `toren/boot.conf`.
+    pub conf: Option<Endpoint>,
 }
 
 /// Serve until the client is gone (`Ok`) or the endpoint fails. `name` prefixes console lines.
@@ -243,6 +248,7 @@ pub fn serve(
         (Source::Foreign, others.foreign),
         (Source::Fat, others.fat),
         (Source::Slot, others.slot),
+        (Source::Conf, others.conf),
     ]
     .map(|(source, endpoint)| Some((source, endpoint.filter(|_| mode == Mode::Serve)?)));
     let works = boot.map(|b| b.works);
@@ -482,6 +488,17 @@ fn read_menu(
     esp: gpt::Range,
     scratch: &mut [u8; MAX_MESSAGE],
 ) -> Result<Option<(u64, Menu)>, &'static str> {
+    let found = read_selector(disk, esp, scratch, |locator| locator.menu)?;
+    Ok(found.and_then(|(at, file)| Some((at, Menu::parse(&file)?))))
+}
+
+/// One of the selector's two files, and where it is. `None` when the selector is not one.
+fn read_selector(
+    disk: &mut impl Device,
+    esp: gpt::Range,
+    scratch: &mut [u8; MAX_MESSAGE],
+    which: impl FnOnce(&Locator) -> u64,
+) -> Result<Option<(u64, [u8; SECTOR])>, &'static str> {
     let size = disk.sector_size();
     let bytes = (esp.1 + 1 - esp.0) * size;
     let buf = &mut scratch[..size as usize];
@@ -497,7 +514,8 @@ fn read_menu(
     let Some(locator) = Locator::parse(&read(LOCATOR_AT)?, bytes) else {
         return Ok(None);
     };
-    Ok(Menu::parse(&read(locator.menu)?).map(|menu| (locator.menu, menu)))
+    let at = which(&locator);
+    Ok(Some((at, read(at)?)))
 }
 
 /// Serve mode: was the running system (read from `partition`) started from a slot on this disk?
@@ -601,17 +619,32 @@ fn change_menu(
     let Some((at, new)) = now.and_then(|(at, menu)| Some((at, change(menu)?))) else {
         return Ok(false);
     };
+    change_sector(disk, esp, at, &new.file(), scratch)?;
+    Ok(true)
+}
+
+/// Write one of the selector's 512-byte files, `at` bytes from the partition's start. The disk sector around it is
+/// written once, so a power cut leaves the old file or the new one.
+fn change_sector(
+    disk: &mut impl Device,
+    esp: gpt::Range,
+    at: u64,
+    new: &[u8; SECTOR],
+    scratch: &mut [u8; MAX_MESSAGE],
+) -> Result<(), &'static str> {
     let size = disk.sector_size();
     let sector = esp.0 + at / size;
+    let place = (at % size) as usize..(at % size) as usize + SECTOR;
     let buf = &mut scratch[..size as usize];
     disk.read_buf(sector, buf)?;
-    buf[(at % size) as usize..][..SECTOR].copy_from_slice(&new.file());
+    buf[place.clone()].copy_from_slice(new);
     disk.write_buf(sector, buf)?;
     flush(disk)?;
-    if read_menu(disk, esp, scratch)? != Some((at, new)) {
-        return Err("the start menu does not read back as written");
+    disk.read_buf(sector, buf)?;
+    if buf[place] != *new {
+        return Err("a boot file does not read back as written");
     }
-    Ok(true)
+    Ok(())
 }
 
 /// The table status bits, as text.
@@ -721,7 +754,7 @@ fn serve_loop(
     state: &mut State,
     buffers: &mut [[u8; MAX_MESSAGE]; 2],
     endpoint: Endpoint,
-    others: [Option<(Source, Endpoint)>; 3],
+    others: [Option<(Source, Endpoint)>; 4],
     works: Option<Notification>,
     name: &str,
 ) -> Result<(), &'static str> {
@@ -823,6 +856,10 @@ fn serve_loop(
                 name,
             ),
             (Source::Slot, _) => Err(ERR_MALFORMED),
+            (Source::Conf, Some((op, payload, len))) if window.is_none() => {
+                boot_conf(disk, state, op, &payload[..len], request, out, name)
+            }
+            (Source::Conf, _) => Err(ERR_MALFORMED),
             (Source::Main, decoded) => match decoded {
                 Some((OPEN, payload, len)) if !extra => {
                     open(disk, state, window.take(), &payload[..len], out)
@@ -1067,6 +1104,50 @@ fn slot_request(
     }
 }
 
+/// The boot settings endpoint (`block-protocol.rs`): reads or changes one line of `toren/boot.conf`. `scratch` is the
+/// request's buffer, free by now.
+#[inline(never)]
+fn boot_conf(
+    disk: &mut impl Device,
+    state: &mut State,
+    op: u32,
+    payload: &[u8],
+    scratch: &mut [u8; MAX_MESSAGE],
+    out: &mut [u8],
+    name: &str,
+) -> Result<usize, u32> {
+    if state.failed {
+        return Err(ERR_IO);
+    }
+    let esp = state.idle.ok_or(ERR_NO_VOLUME)?.esp;
+    let text = core::str::from_utf8(payload).map_err(|_| ERR_MALFORMED)?;
+    let found = read_selector(disk, esp, scratch, |locator| locator.boot_conf);
+    let (at, file) = match found {
+        Ok(found) => found.ok_or(ERR_DENIED)?,
+        Err(error) => return device(state, Err(error), name),
+    };
+    match op {
+        CONF_GET => {
+            let value = conf_get(&file, text).unwrap_or("");
+            let out = out.get_mut(..value.len()).ok_or(ERR_MALFORMED)?;
+            out.copy_from_slice(value.as_bytes());
+            Ok(value.len())
+        }
+        CONF_SET => {
+            let (key, value) = text.split_once('=').ok_or(ERR_MALFORMED)?;
+            if conf_get(&file, key) == Some(value) {
+                return Ok(0);
+            }
+            let new = conf_set(&file, key, value).ok_or(ERR_DENIED)?;
+            let done = change_sector(disk, esp, at, &new, scratch);
+            device(state, done, name)?;
+            report(format_args!("{name}: boot setting {key} is now {value}\n"));
+            Ok(0)
+        }
+        _ => Err(ERR_MALFORMED),
+    }
+}
+
 /// Which endpoint a request came through.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Source {
@@ -1077,6 +1158,8 @@ enum Source {
     Fat,
     /// `block-slot`: the system slot that is not running.
     Slot,
+    /// `block-conf`: some of the settings in `toren/boot.conf`.
+    Conf,
 }
 
 /// The endpoints the loop receives from. With only the main one it blocks in `recv` there, as
@@ -1085,7 +1168,7 @@ enum Source {
 /// when all are empty.
 struct Sources<'a> {
     /// `(source, endpoint)`; the main endpoint first. `None` once an endpoint has no sender.
-    all: [Option<(Source, Endpoint)>; 4],
+    all: [Option<(Source, Endpoint)>; 5],
     notify: Option<Notification>,
     /// Where the next round starts (fairness: no client starves another).
     next: usize,
@@ -1108,13 +1191,13 @@ enum Event {
 impl<'a> Sources<'a> {
     fn new(
         main: Endpoint,
-        others: [Option<(Source, Endpoint)>; 3],
+        others: [Option<(Source, Endpoint)>; 4],
         works: Option<Notification>,
         name: &'a str,
     ) -> Self {
-        let [a, b, c] = others;
+        let [a, b, c, d] = others;
         let mut sources = Sources {
-            all: [Some((Source::Main, main)), a, b, c],
+            all: [Some((Source::Main, main)), a, b, c, d],
             notify: None,
             next: 0,
             _notify: None,

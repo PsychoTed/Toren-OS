@@ -187,10 +187,118 @@ impl Locator {
     }
 }
 
+/// The settings in `toren/boot.conf` that the settings service may change, with a value that the kernel could take
+/// (`apply_boot_conf`): lower case letters and digits.
+fn conf_ok(key: &str, value: &str) -> bool {
+    matches!(key, "lang" | "keymap" | "cards")
+        && (1..=8).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+}
+
+/// The key and value of a line `key = "value"`.
+fn conf_line(line: &str) -> Option<(&str, &str)> {
+    let (key, value) = line.split_once('=')?;
+    let value = value.trim().strip_prefix('"')?.strip_suffix('"')?;
+    Some((key.trim(), value))
+}
+
+/// The value of `key` in a `toren/boot.conf`. The last line with it counts, as for the kernel.
+pub fn conf_get<'a>(file: &'a [u8; SECTOR], key: &str) -> Option<&'a str> {
+    let text = core::str::from_utf8(file).ok()?;
+    let mut found = text.lines().filter_map(conf_line).filter(|l| l.0 == key);
+    found
+        .next_back()
+        .map(|(_, value)| value)
+        .filter(|value| conf_ok(key, value))
+}
+
+/// The same `toren/boot.conf` with `key` set to `value` and every other line as it was. `None` for what may not be
+/// set, when the file is not one of ours, or when it has no room.
+pub fn conf_set(file: &[u8; SECTOR], key: &str, value: &str) -> Option<[u8; SECTOR]> {
+    let text = core::str::from_utf8(file).ok()?;
+    if !conf_ok(key, value) || !text.lines().any(|line| line == "schema = 1") {
+        return None;
+    }
+    let mut new = [b'\n'; SECTOR];
+    let mut at = 0;
+    let mut put = |part: &str| {
+        new.get_mut(at..at + part.len())?
+            .copy_from_slice(part.as_bytes());
+        at += part.len();
+        Some(())
+    };
+    let others = text
+        .trim_end()
+        .lines()
+        .filter(|line| conf_line(line).is_none_or(|(k, _)| k != key));
+    for part in others.flat_map(|line| [line, "\n"]) {
+        put(part)?;
+    }
+    for part in [key, " = \"", value, "\"\n"] {
+        put(part)?;
+    }
+    Some(new)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     extern crate std;
+
+    fn conf(text: &str) -> [u8; SECTOR] {
+        let mut file = [b'\n'; SECTOR];
+        file[..text.len()].copy_from_slice(text.as_bytes());
+        file
+    }
+
+    #[test]
+    fn a_boot_setting_changes_alone() {
+        let start = "# Toren\nschema = 1\n";
+        let file = conf("# Toren\nschema = 1\nlang = \"sv\"\nkeymap = \"us\"\ntime = \"off\"\n");
+        assert_eq!(conf_get(&file, "lang"), Some("sv"));
+        assert_eq!(conf_get(&file, "cards"), None);
+        // Not one that this may touch.
+        assert_eq!(conf_get(&file, "time"), None);
+        let new = conf_set(&file, "cards", "shielded").unwrap();
+        let rest = "lang = \"sv\"\nkeymap = \"us\"\ntime = \"off\"\ncards = \"shielded\"\n";
+        assert_eq!(new, conf(&[start, rest].concat()));
+        assert_eq!(conf_get(&new, "cards"), Some("shielded"));
+        let again = conf_set(&new, "keymap", "se").unwrap();
+        let rest = "lang = \"sv\"\ntime = \"off\"\ncards = \"shielded\"\nkeymap = \"se\"\n";
+        assert_eq!(again, conf(&[start, rest].concat()));
+        // Setting the same thing for ever does not fill the file.
+        let mut file = again;
+        for _ in 0..100 {
+            file = conf_set(&file, "cards", "all").unwrap();
+        }
+        assert_eq!(conf_get(&file, "cards"), Some("all"));
+        assert_eq!(conf_get(&file, "keymap"), Some("se"));
+    }
+
+    #[test]
+    fn nothing_else_gets_into_the_boot_settings() {
+        let file = conf("schema = 1\n");
+        for (key, value) in [
+            ("time", "off"),
+            ("schema", "2"),
+            ("cards", ""),
+            ("cards", "shielded1"),
+            ("cards", "a\"\nb"),
+            ("lang", "SV"),
+            ("", "a"),
+        ] {
+            assert_eq!(conf_set(&file, key, value), None, "{key}={value}");
+        }
+        // Not ours, not text, and full.
+        assert_eq!(conf_set(&conf("lang = \"sv\"\n"), "cards", "all"), None);
+        assert_eq!(conf_set(&[0xff; SECTOR], "cards", "all"), None);
+        assert_eq!(conf_get(&[0xff; SECTOR], "cards"), None);
+        let mut full = [b'#'; SECTOR];
+        full[..11].copy_from_slice(b"schema = 1\n");
+        assert_eq!(conf_set(&full, "cards", "all"), None);
+    }
     use std::string::String;
 
     fn text(menu: Menu) -> String {

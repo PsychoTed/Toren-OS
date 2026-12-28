@@ -31,7 +31,8 @@ And the page Date and time, on the same computer after its restart:
 And the page Language and keyboard, on a disk:
 
 11. The Apps menu opens the page itself. A press on Swedish changes the layout in this window and in the
-    shell, and one on Svenska the language. Both are there after a restart, also in the text console.
+    shell, and one on Svenska the language. Both are there after a restart, also in the text console. The page
+    Network then says that its choice needs an installed disk.
 
 And the page Display:
 
@@ -97,11 +98,11 @@ def focus(toren, name):
     raise AssertionError(f"Tab never reached {name!r}: {toren.tree()}")
 
 
-def go(toren, page):
+def go(toren, page, sidebar="Pages"):
     """Open a page with the keys: Tab to the sidebar, then the arrows."""
     toren.wait_for("ListItem", page)
     names = [n.name for n in toren.tree() if n.role == "ListItem" and n.x == 0]
-    focus(toren, "Pages")
+    focus(toren, sidebar)
     at = next(names.index(n.name) for n in toren.tree() if n.role == "ListItem" and "selected" in n.flags)
     wanted = names.index(page)
     while at != wanted:
@@ -202,6 +203,11 @@ def check_language(iso, folder):
         toren.launch("settings")
         toren.wait_for("ListItem", "Spr\u00e5k och tangentbord")
         print("Settings: both are there after a restart")
+        # This disk has files only: Toren is not installed on it.
+        go(toren, "N\u00e4tverk", "Sidor")
+        toren.wait(lambda nodes: any(n.name.startswith("Toren startades inte fr\u00e5n en disk") for n in nodes))
+        toren.wait(lambda nodes: any("disabled" in n.flags and n.name.startswith("Anv\u00e4nd n\u00e4tverkskort") for n in nodes))
+        print("Settings: without an installed disk the network choice cannot be made, and the page says why")
 
 
 def wait_usb_input(toren, mark=0):

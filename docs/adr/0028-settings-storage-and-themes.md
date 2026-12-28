@@ -260,14 +260,18 @@ corrupt-file cases check the theme on screen. Item 3 differs from the text above
 service (PR 368), not a hidden `/.settings/` subtree.
 
 Open in this step: golden-image cases per theme (the cases check theme colours by sample, not whole
-frames); the fuzzed parser; the settings service writing `boot.conf` after a `lang`/`keymap` change
-(needs a grant to the ESP's block range); applying `input.repeat_delay_ms`.
+frames); the fuzzed parser; applying `input.repeat_delay_ms`.
 
 *2026-12-24:* `input.keymap` and `locale.language` are chosen on the page Language and keyboard of the
 Settings app, or with `keymap` and `lang` in a shell. Open windows follow both at once, and a shell
 follows from its next line, when it also gives the layout to the kernel for the text console. Both are
-`auto` until the user has chosen: then the boot line or `boot.conf` decides. The choice does not reach
-`boot.conf` yet, so the unlock prompt keeps the layout that the installation gave it.
+`auto` until the user has chosen: then the boot line or `boot.conf` decides. The choice did not reach
+`boot.conf`, so the unlock prompt kept the layout that the installation gave it.
+
+*2026-12-28:* It does now, on a disk with the start menu of ADR-0058. The partition server changes one line of the file, and only `lang`, `keymap` and
+`cards` (the endpoint `block-conf`, docs/STORAGE_DRIVERS.md); the settings service has no access to the partition. `network.cards`
+(ADR-0067) is kept only there, since nothing but the kernel reads it, before the disk is unlocked. Without such a disk it is `unknown` and
+cannot be set.
 
 #### Next steps (agreed with John, 2026-12-18)
 

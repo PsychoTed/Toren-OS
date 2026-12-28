@@ -139,6 +139,7 @@ those questions still writes nothing.
 
 Before that it says if the computer cannot fully shield its network card, and asks if the card may be used
 ([ADR-0067](adr/0067-lending-a-network-card-to-the-driver-vm.md), the amendment). A no becomes `cards = "shielded"` in `toren/boot.conf`.
+It can be changed later in Settings, on the page Network.
 
 ## Write order and crash safety
 

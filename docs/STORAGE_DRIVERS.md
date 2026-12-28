@@ -459,6 +459,9 @@ part-server: user/gpt.rs + user/block-serve.rs, no DMA grant
   and writes it between `BEGIN` and `OFFER`, for `updater` only. The kernel creates it when Limine said which
   partition the kernel came from, and the partition server refuses everything on it when that is not a slot of this disk. See
   [INSTALLER.md](INSTALLER.md), "Update files".
+* **The boot settings.** `block-conf` (2026-12-28, ADR-0028) reads and changes `lang`, `keymap` and `cards` in `toren/boot.conf`, for `settings-server`
+  only. It takes a key and a value of at most eight letters and digits, no sector numbers. The file's 512 bytes are written once, in place, so a
+  power cut leaves the old or the new one. It exists as `block-slot` does, and is refused when the file is not as the installer writes it.
 * **The table is locked in normal use.** The driver refuses every write
   that touches the GPT metadata zones (sectors `0..2 + 16 KiB/sector`: the
   protective MBR, primary header and a standard entry array; the last

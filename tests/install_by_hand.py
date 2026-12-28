@@ -7,7 +7,7 @@
 The other install cases (tests/run.sh) run a kernel that types for itself. This one starts the ISO of
 `make iso`, chooses "Install Toren OS" in its menu, installs an encrypted system (the recovery words
 are read off the screen and typed back), and then starts the disk alone twice: it is unlocked with the
-password, a file is written, and after a power-off the file is still there. If the ISO has the apps that
+password, a file is written, two boot settings are changed, and after a power-off both apply and the file is still there. If the ISO has the apps that
 come with Toren (`make iso LINUX_APPS=...`), they have to be there too. Every boot ends with the
 shell's `shutdown`, so QEMU must end by itself. Exit status 0 if all is well.
 """
@@ -195,9 +195,22 @@ def main():
             pc.wait(rb"org\.winehq\.Wine")
             pc.wait(PROMPT)
             say("ok: Wine is there")
+        # What the kernel needs before the disk is unlocked goes into `toren/boot.conf`, for the next start.
+        pc.type("settings get network.cards")
+        pc.wait(rb"\nall\n")
+        pc.type("settings set network.cards shielded")
+        pc.wait(rb"boot setting cards is now shielded")
+        pc.wait(PROMPT)
+        pc.type("keymap se")
+        pc.wait(rb"boot setting keymap is now se")
         pc.shut_down()
     with Machine(out, "second", qemu, disk) as pc:
+        pc.wait(rb"Boot settings \(toren/boot\.conf\): lang=\w+ keymap=se time=- cards=shielded", 150)
+        say("ok: the boot settings that were chosen in the running system apply")
+        KEYS.update({"/": "shift-7", "-": "slash"})
         pc.unlock()
+        pc.type("settings get network.cards")
+        pc.wait(rb"\nshielded\n")
         pc.type("cat /a.txt")
         pc.wait(rb"\nwritten by hand\n")
         pc.wait(PROMPT)

@@ -78,6 +78,9 @@ const FAT_CAP: &str = "block-fat";
 /// The partition server's fourth endpoint: the system slot that the running system was not
 /// started from (ADR-0058 step 3). Only `updater` gets a sender ([`update`]).
 const SLOT_CAP: &str = "block-slot";
+/// The partition server's fifth endpoint: some of the settings in `toren/boot.conf` (ADR-0028). Only
+/// `settings-server` gets a sender ([`boot_conf_grant`]).
+const CONF_CAP: &str = "block-conf";
 /// The boot module that installs an update file (docs/INSTALLER.md, "Update files").
 const UPDATER: &str = "updater";
 /// The program that reads foreign file systems through it (user/fsread).
@@ -158,6 +161,8 @@ static FOREIGN: Mutex<Option<ForeignDisk>> = Mutex::new(None);
 static FAT: Mutex<Option<ForeignDisk>> = Mutex::new(None);
 /// Its endpoint for the system slot that is not running ([`update`]).
 static SLOT: Mutex<Option<ForeignDisk>> = Mutex::new(None);
+/// Its endpoint for `toren/boot.conf` ([`boot_conf_grant`]).
+static CONF: Mutex<Option<ForeignDisk>> = Mutex::new(None);
 
 /// A new read-only endpoint for the partition server, with the kernel's sender (SEND to call, GRANT
 /// to pass the window; transferable, so the user shell can hand it to `fsread`). `None` in the
@@ -238,9 +243,9 @@ fn start_partition_server(disk: &TryArc<Endpoint>, disk_holder: Table) -> Option
             let ro = Grant { name: FOREIGN_CAP, object: Object::Endpoint(ro.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
             let fat = Grant { name: FAT_CAP, object: Object::Endpoint(fat.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
             // Started from a GPT partition: perhaps a new version on trial.
-            let slot = crate::limine::boot_partition().and_then(|guid| Some((guid, foreign_endpoint()?)));
+            let slot = crate::limine::boot_partition().and_then(|guid| Some((guid, foreign_endpoint()?, foreign_endpoint()?)));
             match (slot, Notification::create()) {
-                (Some((guid, slot)), Some(works)) => {
+                (Some((guid, slot, conf)), Some(works)) => {
                     let boot = Grant {
                         name: BOOT_CAP,
                         object: Object::Notification(works.clone()),
@@ -251,9 +256,11 @@ fn start_partition_server(disk: &TryArc<Endpoint>, disk_holder: Table) -> Option
                     let args = alloc::format!("{} boot={:032x}", partition_mode(), u128::from_be_bytes(guid));
                     *WORKS.lock() = Some(works);
                     let serve_slot = Grant { name: SLOT_CAP, object: Object::Endpoint(slot.0.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
-                    let started = crate::programs::start_module(server, &args, &[to_disk, serve, ro, fat, serve_slot, boot]);
+                    let serve_conf = Grant { name: CONF_CAP, object: Object::Endpoint(conf.0.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
+                    let started = crate::programs::start_module(server, &args, &[to_disk, serve, ro, fat, serve_slot, serve_conf, boot]);
                     if started.is_ok() {
                         publish_foreign(&SLOT, Some(slot));
+                        publish_foreign(&CONF, Some(conf));
                     }
                     started
                 }
@@ -730,6 +737,12 @@ pub fn foreign_grant() -> Option<Grant<'static>> {
 /// EFI system partition.
 pub fn fat_grant() -> Option<Grant<'static>> {
     endpoint_grant(&FAT, FAT_CAP)
+}
+
+/// A send-only grant on the partition server's endpoint for the boot settings, for `settings-server` alone. `None` when
+/// Toren was not started from a partition.
+pub fn boot_conf_grant() -> Option<Grant<'static>> {
+    Some(Grant { rights: rights::SEND, flags: 0, ..endpoint_grant(&CONF, CONF_CAP)? })
 }
 
 fn endpoint_grant(from: &Mutex<Option<ForeignDisk>>, name: &'static str) -> Option<Grant<'static>> {
