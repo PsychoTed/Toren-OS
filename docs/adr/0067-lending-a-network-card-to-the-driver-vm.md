@@ -4,7 +4,8 @@
 - **Type:** Security boundary, kernel interface
 - **Supplements:** [ADR-0022](0022-driver-strategy.md) section 6, [ADR-0044](0044-virtual-machine-capability.md), [ADR-0062](0062-devices-reach-only-their-drivers-memory.md)
 - **Date:** 2026-12-25
-- **Amended:** 2026-12-28, [computers that cannot shield the card](#amendment-computers-that-cannot-shield-the-card). It replaces what sections 3, 5 and 8 say about refusing
+- **Amended:** 2026-12-28, [computers that cannot shield the card](#amendment-computers-that-cannot-shield-the-card). It replaces what sections 3, 5 and 8 say about refusing.
+  And [two registers of Broadcom's cards](#amendment-two-registers-of-broadcoms-wi-fi-cards)
 
 Steps 1 to 4 are built and tried in QEMU, for wired cards. On real computers since 2026-12-28, see "Tried" at the end.
 
@@ -263,6 +264,34 @@ kept only in `toren/boot.conf` (ADR-0028) and applies from the next start.
 
 In QEMU without an IOMMU: online through the card; `vm-host` killed in traffic, and the next guest online with the same memory; and the guest
 that attacks **must succeed** in changing Toren's memory, so that the notice stays true.
+
+## Amendment: two registers of Broadcom's Wi-Fi cards
+
+**Decided** (John, 2026-12-28): build it without a card to try it on, so that people who have one can report. Nobody has seen it work.
+
+Until now nothing that the guest writes to the configuration reaches the card. Linux's `brcmfmac` cannot work like that: it chooses which 4 KiB of the card's inside
+it sees in the first page of the registers by writing to `0x80` of the real configuration, and wakes the card's processor for a message by writing 1 to `0x98`.
+Both are registers of Broadcom's own, not of the PCI standard's.
+
+`pci_config_write(device, offset, value)` lets `vm-host` pass these two on, and nothing else. The kernel checks all of it itself: the card is
+one of those that `brcmfmac` drives and that there is firmware for (`is_broadcom_wifi`), it is the caller's, `0x80` gets a multiple of 4 KiB and `0x98` gets 1.
+
+**What it adds for a guest that has been taken over:** all of the card's inside, where before it saw a part. There it can reach:
+
+- **The computer's memory, through the card.** That is the card's ordinary way to memory, which the IOMMU limits to the guest's, as before.
+- **The card's own configuration,** through registers inside the card: the kernel's rule for configuration writes does not hold against this card. It can turn off its
+  interrupts or move its addresses. The port above passes on only what belongs to the card, the kernel maps registers only at the addresses that the card had when
+  Toren started, so one that has moved is useless to the next guest until the computer is switched off, and interrupt remapping refuses others' interrupts. On a computer without this shield the card reaches everything anyway (the amendment above).
+- **The card's settings memory.** Accepted in section 4 for all cards.
+
+The driver also turns off the link's power saving while it restarts the card's inside. The kernel turns it off before the loan instead, and it stays off. That costs some
+battery.
+
+**Left out:** cards whose drivers (`brcmsmac`, `b43`) only use the old kind of interrupt, the BCM4360, which no free driver supports, and those in Apple's computers whose
+firmware only Apple distributes. A guest for them would start in vain.
+
+**Tests:** which cards and writes are allowed, in the kernel's self-test and in `vm-host`. QEMU imitates no such card. Tried once by hand (2026-12-28): with QEMU's Intel card
+marked as Broadcom's, the guest that writes everywhere in the configuration reached `0x80` with an allowed value and nothing else.
 
 ## Sources (fetched 2026-12-25)
 

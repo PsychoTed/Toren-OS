@@ -114,5 +114,14 @@ later ath10k/QCA9984/hw1.0 board-2.bin firmware-5.bin
     done
 } >"$work/later/LICENSE.QualcommAtheros_ath10k"
 
+# Built-in Wi-Fi (brcmfmac): every card on PCI that Ubuntu has firmware for. What the kernel lends is the same list (`is_broadcom_wifi`).
+fetch broadcom-wireless 1 6f5eb35901d57a2996d8b3407ff79048f44d627c9456a832a2d0954156a72694
+later brcm brcmfmac4350-pcie.bin brcmfmac4350c2-pcie.bin brcmfmac4356-pcie.bin brcmfmac4356-pcie.clm_blob brcmfmac43570-pcie.bin \
+    brcmfmac43570-pcie.clm_blob brcmfmac4358-pcie.bin brcmfmac43602-pcie.bin brcmfmac4366b-pcie.bin brcmfmac4366c-pcie.bin \
+    brcmfmac4371-pcie.bin brcmfmac54591-pcie.bin brcmfmac54591-pcie.clm_blob
+for name in LICENCE.broadcom_bcm43xx LICENCE.cypress; do
+    gzip -dc "$work/files/usr/share/doc/$package/licenses/$name.gz" >"$work/later/$name"
+done
+
 "$(dirname "$0")/pack-firmware.sh" "$work/later" "$archive"
 du -sh "$out/lib/firmware" "$archive"

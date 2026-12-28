@@ -15,6 +15,7 @@ Firmware of Realtek's cards, unmodified         Realtek's terms
 Firmware of MediaTek's cards, unmodified        MediaTek's terms
 Firmware of Intel's Wi-Fi cards, unmodified     Intel's terms
 Firmware of Qualcomm Atheros' cards, unmodified Qualcomm Atheros' terms
+Firmware of Broadcom's Wi-Fi cards, unmodified  Broadcom's and Cypress' terms
 
 The source of all of these except the firmware, and the scripts that build them, is published with them as
 `driver-vm-sources.tar`, on https://github.com/PsychoTed/Toren-OS/releases. With it you can also change a library

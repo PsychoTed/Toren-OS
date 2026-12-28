@@ -350,6 +350,16 @@ fn pci_call(number: u64, args: [u64; 6]) -> Result<u64, Error> {
     }
 }
 
+/// Write to the real configuration of a card that is lent to a guest (ABI `pci-config-write`). The kernel allows two registers of
+/// Broadcom's Wi-Fi cards and nothing else.
+pub fn pci_config_write(device: Handle, offset: u16, value: u32) -> Result<(), Error> {
+    pci_call(
+        62,
+        [device.raw().into(), offset.into(), value.into(), 0, 0, 0],
+    )
+    .map(|_| ())
+}
+
 /// Map a writable, non-executable PCI BAR slice (ABI 0.14).
 ///
 /// # Safety

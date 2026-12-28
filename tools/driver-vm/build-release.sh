@@ -73,6 +73,11 @@ part() {
     part "Intel's firmware for Wi-Fi" "$work/intel-license"
     cpio --quiet --extract --to-stdout LICENSE.QualcommAtheros_ath10k <"$out/driver-vm-firmware" >"$work/qualcomm-license"
     part "Qualcomm Atheros' firmware for Wi-Fi" "$work/qualcomm-license"
+    for license in broadcom_bcm43xx cypress; do
+        cpio --quiet --extract --to-stdout "LICENCE.$license" <"$out/driver-vm-firmware" >"$work/$license-license"
+    done
+    part "Broadcom's firmware for Wi-Fi" "$work/broadcom_bcm43xx-license"
+    part "Cypress' firmware for Broadcom's Wi-Fi" "$work/cypress-license"
     part "MediaTek's firmware for MT7610 and MT7921" "$firmware/mediatek/LICENCE.mediatek"
 } >"$out/driver-vm-licenses.txt"
 (cd "$out" && sha256sum driver-vm-linux driver-vm-ramdisk driver-vm-firmware driver-vm-licenses.txt driver-vm-sources.tar >SHA256SUMS.txt)

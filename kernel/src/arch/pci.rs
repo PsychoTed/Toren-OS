@@ -2306,11 +2306,34 @@ fn driver_class(function: &Function) -> Option<DriverClass> {
     }
 }
 
-/// A Wi-Fi card of a maker whose drivers the driver VM has (tools/driver-vm/wifi-pci.config): Intel, Realtek, MediaTek, Atheros. For
-/// another a guest would start in vain.
+/// A Wi-Fi card of a maker whose drivers the driver VM has (tools/driver-vm/wifi-pci.config): Intel, Realtek, MediaTek, Atheros, and
+/// some of Broadcom's. For another a guest would start in vain.
 #[cfg(target_arch = "x86_64")]
 fn is_known_wifi(function: &Function) -> bool {
-    function.class >> 8 == 0x0280 && matches!(function.vendor, 0x8086 | 0x10ec | 0x14c3 | 0x168c)
+    function.class >> 8 == 0x0280 && (matches!(function.vendor, 0x8086 | 0x10ec | 0x14c3 | 0x168c) || is_broadcom_wifi(function))
+}
+
+/// Broadcom's Wi-Fi cards that Linux's `brcmfmac` drives and that there is firmware for: BCM4350, 43602, 4366, 43567, 43570, 4358, 4356,
+/// 4371 and 54591.
+#[cfg(target_arch = "x86_64")]
+fn is_broadcom_wifi(function: &Function) -> bool {
+    function.class >> 8 == 0x0280
+        && function.vendor == 0x14e4
+        && matches!(
+            function.product,
+            0x43a3 | 0x43ba..=0x43bc | 0xaa52 | 0x43c3..=0x43c5 | 0x43d3 | 0x43d9 | 0xaa31 | 0x43e9 | 0x43ec | 0x440d | 0x4417
+        )
+}
+
+/// What the driver of such a card writes to its real configuration (ADR-0067): which 4 KiB of the card's inside the first page of its
+/// registers shows, and the bell that tells its processor of a message. Neither is a register of the PCI standard's.
+#[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+fn broadcom_may_write(offset: u64, value: u32) -> bool {
+    match offset {
+        0x80 => value.is_multiple_of(0x1000),
+        0x98 => value == 1,
+        _ => false,
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -2424,6 +2447,27 @@ impl Device {
             return Err(crate::cap::CapError::Denied);
         }
         super::pci_dma::lend(function.address(), memory)
+    }
+
+    /// Write to the real configuration of a card that a guest has: Broadcom's Wi-Fi alone, and two registers there.
+    #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+    pub(crate) fn write_config(&self, pid: u64, offset: u64, value: u32) -> Result<(), crate::cap::CapError> {
+        use crate::cap::CapError;
+        with_pci_alias(self.config, AliasAccess::Immediate, || {
+            // As in `enable_bus_master`: retirement cannot take the card between the check and the write.
+            let function = &FUNCTIONS.lock()[self.index];
+            if function.owner != pid || function.root.is_none() {
+                return Err(CapError::Revoked);
+            }
+            if function.quarantine.is_some() || !is_broadcom_wifi(function) || !broadcom_may_write(offset, value) {
+                return Err(CapError::Denied);
+            }
+            probe_config_dword(offset as usize, value);
+            // The write has arrived when the answer has: the guest's next access goes to the new place.
+            let _ = read_ecam(self.config, offset);
+            Ok(())
+        })
+        .map_err(|error| if matches!(error, ClaimError::Busy) { CapError::Busy } else { CapError::NoMemory })?
     }
 
     /// The size of a BAR in memory, or 0.
@@ -3452,6 +3496,12 @@ fn prepare_lent(function: &Function) -> Result<(), (NotLent, Option<Step>, &'sta
     result.map_err(failed)?;
     prepare_coherent_dma(function.config).map_err(|_| failed(Step::NoSnoop))?;
     let on = with_pci_alias(function.config, AliasAccess::START, || {
+        // The link's power saving (ASPM) goes off: the driver restarts the card's inside, which must not happen while the link
+        // sleeps, and cannot reach this register itself.
+        if is_broadcom_wifi(function) {
+            let link = reset.control + 8;
+            probe_config_halfword(link, Some(probe_config_halfword(link, None) & !3));
+        }
         probe_command(Some(probe_command(None) | COMMAND_MEMORY)) & COMMAND_MEMORY != 0
     });
     if matches!(on, Ok(true)) { Ok(()) } else { Err(failed(Step::MemoryOff)) }
@@ -5480,6 +5530,37 @@ fn test_activation_failures() -> bool {
         && unavailable == Err(BusMasterError::Readback)
 }
 
+/// Which cards' real configuration a guest's driver reaches, and what it can write there: two registers, and no other device's.
+#[cfg(feature = "selftest")]
+fn test_broadcom_writes() -> bool {
+    #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+    {
+        let Some(real) = FUNCTIONS.lock().first().copied() else { return false };
+        let card = |vendor, product, class| is_broadcom_wifi(&Function { vendor, product, class, ..real });
+        let cards = card(0x14e4, 0x43ba, 0x028000)
+            && !card(0x14e4, 0x43ba, 0x020000)
+            && !card(0x8086, 0x43ba, 0x028000)
+            // The BCM4360 and BCM43142, which `brcmfmac` does not drive, and a wired card.
+            && !card(0x14e4, 0x43a0, 0x028000)
+            && !card(0x14e4, 0x4365, 0x028000)
+            && !card(0x14e4, 0x1682, 0x020000);
+        let mut allowed = 0;
+        for offset in 0..0x1004 {
+            for value in [0, 1, 2, 0x800, 0x1801_1000, 0x1801_1004, u32::MAX] {
+                if broadcom_may_write(offset, value) {
+                    allowed += 1;
+                    if !matches!((offset, value), (0x80, 0 | 0x1801_1000) | (0x98, 1)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        cards && allowed == 3
+    }
+    #[cfg(not(all(feature = "hypervisor", target_arch = "x86_64")))]
+    true
+}
+
 #[cfg(feature = "selftest")]
 fn test_reset_without_pcie_status() -> bool {
     use core::cell::Cell;
@@ -5651,6 +5732,7 @@ pub fn test_scan() -> bool {
         && test_no_snoop()
         && test_activation_failures()
         && test_reset_without_pcie_status()
+        && test_broadcom_writes()
         && test_msi_preconditions()
         && super::pci_irq::test_interrupt_budget()
         && test_alias_deadlines()

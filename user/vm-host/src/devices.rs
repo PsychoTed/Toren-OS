@@ -4,7 +4,7 @@
 
 use super::ioapic::{self, IoApic};
 use super::net::Net;
-use super::pci::Pci;
+use super::pci::{Passed, Pci};
 use super::port::Port;
 use super::uart::{self, Uart};
 use super::virtio;
@@ -16,6 +16,8 @@ pub struct Effect {
     pub printed: Option<u8>,
     /// Give the guest this interrupt.
     pub vector: Option<u8>,
+    /// A real card has to get this write too.
+    pub passed: Option<Passed>,
 }
 
 pub struct Devices {
@@ -81,10 +83,15 @@ impl Devices {
 
     pub fn port_write(&mut self, port: u16, width: usize, value: u32) -> Effect {
         let Some(register) = Self::uart_register(port, width) else {
-            if self.pci.owns(port) {
-                self.pci.write(port, width, value);
-            }
-            return Effect::default();
+            let passed = if self.pci.owns(port) {
+                self.pci.write(port, width, value)
+            } else {
+                None
+            };
+            return Effect {
+                passed,
+                ..Effect::default()
+            };
         };
         let effect = self.uart.write(register, value as u8);
         Effect {
@@ -93,6 +100,7 @@ impl Devices {
                 .raise
                 .then(|| self.ioapic.raise(uart::LINE))
                 .flatten(),
+            passed: None,
         }
     }
 
@@ -172,7 +180,8 @@ mod tests {
             devices.port_write(uart::PORT, 1, 0x141),
             Effect {
                 printed: Some(b'A'),
-                vector: None
+                vector: None,
+                passed: None,
             }
         );
         // "Ready to send" enabled.
@@ -181,7 +190,8 @@ mod tests {
             devices.port_write(uart::PORT, 1, b'B'.into()),
             Effect {
                 printed: Some(b'B'),
-                vector: Some(0x30)
+                vector: Some(0x30),
+                passed: None,
             }
         );
     }
