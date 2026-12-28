@@ -289,7 +289,7 @@ to be remembered. While a wired card with a cable carries the traffic, the panel
 
 **Begun:** a second guest that plays on the computer's built-in sound controller. Toren can lend it the controller, and with the boot
 option `sound-tone` it plays a tone and measures itself. Nothing else in Toren uses it yet, and no image has the guest. The plan is
-ADR-0071, still a proposal ([#1065](https://github.com/PsychoTed/Toren-OS/pull/1065)).
+ADR-0071 ([#1065](https://github.com/PsychoTed/Toren-OS/pull/1065)).
 
 It is a guest of its own because it can hear the microphone: its Linux is built without any network (`sound.config`), and the
 network guest's has no sound. The program (`tools/driver-vm/sound`) opens the playback device only.
@@ -348,16 +348,18 @@ clean music down to 5 ms.
 | Period | Computer | Played | Missed | Mean | 99.9 % | Worst |
 |---|---|---|---|---|---|---|
 | 21.33 ms | idle | 2813 | 0 | 0.916 ms | 1.5 ms | 3.666 ms |
-| 10 ms | idle | 6000 | 0 | 0.916 ms | 1.166 ms | 1.166 ms |
+| 10 ms | idle | 6700 | 0 | 0.916 ms | 1.166 to 1.333 ms | 1.333 ms |
 | 5 ms | idle | 12000 | 0 | 0.916 ms | 1.166 ms | 1.333 ms |
 | 21.33 ms | busy, twice | 5626 | 1 | 0.92 to 0.95 ms | | |
-| 10 ms | busy, twice | 12000 | 0 | 0.916 ms | | |
-| 5 ms | busy, twice | 24000 | 0 | 0.91 ms | | |
+| 10 ms | busy, three times | 24500 | 4 | 0.916 to 0.924 ms | | |
+| 5 ms | busy, three times | 49000 | 0 | 0.916 ms | | |
 | 1.33 ms | busy, twice | 2326 | 2320 | 2.66 ms (one run) | | |
 
 * **5 ms works, 1.33 ms does not:** nearly every period is missed, and the controller is started again each time, which is heard as a buzz and ticks.
   In QEMU without hardware virtualization 1.33 ms fails too.
-* **The one miss** came in the first step of one of the two busy runs. Why is not known.
+* **All five misses** came in the first step of a busy run, while the USB driver and the rest of Toren were still starting. The scheduler knows no priorities yet, which is
+  the likely cause (ADR-0071).
+* **A guest that is ended in the middle of a song** leaves the controller at rest: no more reads that the IOMMU has to stop.
 * Empty places were outside the photographs. Ten minutes at 5 ms have not been tried yet.
 
 ## The guest image
