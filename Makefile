@@ -406,6 +406,8 @@ test-driver-vm-wifi: GUEST_CASE := driver_vm_wifi
 test-driver-vm-attack: GUEST_CASE := driver_vm_attack
 # `-sound`: the sound guest (ADR-0071), which has a Linux and a RAM disk of its own.
 test-driver-vm-sound: GUEST_CASE := driver_vm_sound
+# Two of its cases use the kernel with test cases.
+test-driver-vm-sound: kernel-cases
 test-driver-vm-emulated test-driver-vm-wifi test-driver-vm-attack test-driver-vm-sound: GUEST_ACCEL := tcg
 test-driver-vm test-driver-vm-emulated test-driver-vm-wifi test-driver-vm-attack test-driver-vm-sound:
 	@test -f "$(DRIVER_VM_LINUX)" && test -f "$(DRIVER_VM_RAMDISK)" || { echo "Set DRIVER_VM_LINUX and DRIVER_VM_RAMDISK (tools/driver-vm/README.md)." >&2; exit 2; }
