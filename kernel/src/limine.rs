@@ -443,6 +443,7 @@ struct Kept {
     firmware: Option<Firmware>,
     smbios: Option<(u64, u64)>,
     partition: Option<[u8; 16]>,
+    disk: [u8; 16],
     boot_conf: Option<[u8; crate::boot_table::SIZE]>,
 }
 
@@ -511,6 +512,9 @@ fn kept() -> Option<&'static Kept> {
 /// Kopiera svaren och markera dem som oanvändbara. Anropas av
 /// `mm::reclaim_bootloader` precis innan minnet lämnas till allokatorn.
 pub fn keep_and_release() -> &'static [MemmapEntry] {
+    // SAFETY: Limine's pointer to a complete `limine_file` in its own memory, which is not
+    // reclaimed yet.
+    let kernel = EXECUTABLE_FILE.response().and_then(|r| unsafe { r.file.as_ref() });
     let k = alloc::boxed::Box::new(Kept {
         bootloader: BOOTLOADER_INFO.response().map(|b| (b.name().into(), b.version().into())),
         memmap: MEMMAP.response().map(|m| crate::mm::allocator_boot_map(m).collect()).unwrap_or_default(),
@@ -523,13 +527,8 @@ pub fn keep_and_release() -> &'static [MemmapEntry] {
             _ => Firmware::Other,
         }),
         smbios: SMBIOS.response().map(|r| (r.entry_32, r.entry_64)),
-        partition: EXECUTABLE_FILE
-            .response()
-            // SAFETY: Limine's pointer to a complete `limine_file` in its own memory, which is
-            // not reclaimed yet.
-            .and_then(|r| unsafe { r.file.as_ref() })
-            .map(|f| f.gpt_part_uuid)
-            .filter(|guid| *guid != [0; 16]),
+        partition: kernel.map(|f| f.gpt_part_uuid).filter(|guid| *guid != [0; 16]),
+        disk: kernel.map_or([0; 16], |f| f.gpt_disk_uuid),
         boot_conf: boot_conf_table(),
     });
     KEPT.store(alloc::boxed::Box::leak(k), Ordering::Release);
@@ -573,6 +572,12 @@ pub fn smbios() -> Option<(u64, u64)> {
 /// The GUID of the GPT partition the kernel was read from, in the table's byte order.
 pub fn boot_partition() -> Option<[u8; 16]> {
     kept()?.partition
+}
+
+/// The GUID in the partition table of the disk or stick that the kernel was read from, in the
+/// table's byte order. Zero: unknown, as from a CD.
+pub fn boot_disk() -> [u8; 16] {
+    kept().map_or([0; 16], |kept| kept.disk)
 }
 
 /// `toren/boot.conf`: the boot module, or what the UEFI configuration table held.

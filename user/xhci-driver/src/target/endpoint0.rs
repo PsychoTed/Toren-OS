@@ -15,6 +15,7 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 use libtoren::dma::fence;
 
+pub(super) mod disk;
 pub(super) mod forward;
 pub(super) mod hub;
 pub(super) mod net;
@@ -230,7 +231,7 @@ pub(super) struct ActiveSlot {
     function: Function,
     /// Undecoded report-protocol reports logged so far.
     unmatched_reports: u8,
-    /// `storage` mode: the device's configured bulk endpoints.
+    /// A storage device: its configured bulk endpoints.
     storage: Option<storage::Bulk>,
 }
 
@@ -282,10 +283,12 @@ pub(super) struct Endpoint0 {
     pub doorbell: u64,
     pub context_size: u64,
     pub wrap_probe: bool,
-    /// `storage` mode: the device addresses of the storage DMA page and data range
-    /// (`storage.rs`); 0 in the other modes, where mass-storage devices are not used.
+    /// The device addresses of the storage devices' DMA pages and their data range (`storage.rs`);
+    /// 0 without them.
     pub storage_dma: u64,
     pub storage_data: u64,
+    /// `storage` mode: no other devices are used.
+    pub storage_only: bool,
     /// The device address of the network adapter's DMA range (`net.rs`), 0 without one.
     pub net_dma: u64,
     /// The same for the driver VM's device (`forward.rs`).
@@ -670,8 +673,8 @@ impl Endpoint0 {
                 receivers[0] = Some(ReceiveEndpoint::new(endpoint));
                 return Ok(());
             }
-            if self.storage_dma != 0 {
-                // Storage mode: only a Bulk-Only mass-storage device is used.
+            if self.storage_only {
+                // Only a Bulk-Only mass-storage device is used.
                 let Some(info) = crate::descriptor::mass_storage(&configuration_bytes[..actual])
                 else {
                     report(format_args!(
@@ -679,14 +682,8 @@ impl Endpoint0 {
                     ));
                     return Ok(());
                 };
-                bulk = Some(self.configure_bulk(
-                    io,
-                    rings,
-                    ports,
-                    &mut transfer,
-                    configuration_bytes[5],
-                    info,
-                )?);
+                let value = configuration_bytes[5];
+                bulk = self.configure_bulk(io, rings, ports, &mut transfer, value, info)?;
                 return Ok(());
             }
             let config = configuration(
@@ -704,6 +701,21 @@ impl Endpoint0 {
                 "xhci-driver: {place} boot HID keyboards={} mice={}\n",
                 config.keyboards, config.mice,
             ));
+            if self.storage_dma != 0
+                && config.keyboards == 0
+                && config.mice == 0
+                && let Some(info) = crate::descriptor::mass_storage(&configuration_bytes[..actual])
+            {
+                if disk::is_wanted() {
+                    let value = configuration_bytes[5];
+                    bulk = self.configure_bulk(io, rings, ports, &mut transfer, value, info)?;
+                } else {
+                    report(format_args!(
+                        "xhci-driver: {place} USB mass storage came after the disk was chosen: not used\n"
+                    ));
+                }
+                return Ok(());
+            }
             if config.reports_skipped > 0 {
                 report(format_args!(
                     "xhci-driver: {place} {} HID interfaces skipped: limit {}\n",

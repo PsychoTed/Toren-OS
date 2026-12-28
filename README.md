@@ -83,7 +83,7 @@ make run
 
 `make` fetches the boot loader (Limine) the first time. The result, `build/toren-x86_64.iso`, can also be written
 to a USB stick. A normal start on a real computer never writes to disks that do not belong to Toren. The menu entry "Install Toren OS" erases a
-whole disk, after you type a code. "Update Toren OS" replaces the system on a disk that already has Toren and keeps the files.
+whole disk, after you type a code. "Install Toren OS on a USB disk" does it on an external disk and leaves the disks inside the computer alone. "Update Toren OS" replaces the system on a disk that already has Toren and keeps the files.
 
 Other ways to start it: `make run-uefi` (UEFI), `make run-serial` (in your terminal, Ctrl+A X exits) and `make test`
 (the automated tests, [docs/TESTING.md](docs/TESTING.md)).

@@ -83,7 +83,8 @@ fi
 # memory is then not reclaimed (DOS-015).
 # Kernel: `selftest` (self-tests built in), `release` (the shipped one) or `cases` (the shipped
 # one plus the cases of kernel/src/test/cases.rs, which type into the shell and use disks).
-# `install-by-hand` starts the ISO of `make iso` itself, unchanged, and types everything.
+# `install-by-hand` starts the ISO of `make iso` itself, unchanged, and types everything;
+# `install-by-hand-usb` does it on a USB disk.
 # The release cases boot the shipped kernel with the same checks minus the
 # self-tests; its idle RAM and per-thread cost are what the budget measures.
 CASES="
@@ -226,6 +227,7 @@ driver-vm-lend-link-no-iommu bios max,+svm,+npt 2 driver_vm_lend cases
 install-ahci             uefi max     2 install_ahci    cases
 install-nvme             uefi max     2 install_ahci    cases
 install-by-hand          uefi max     2 install_by_hand release
+install-by-hand-usb      uefi max     2 install_by_hand release
 install-cancel           uefi max     2 install_cancel  cases
 install-plain            uefi max     2 install_plain   cases
 install-refused          uefi max     2 install_refused cases
@@ -423,9 +425,10 @@ extra_boot() {
 
 # `install-by-hand`: the ISO of `make iso`, a disk, and a keyboard (tests/install_by_hand.py).
 install_by_hand_case() {
-    local name=$1 cpu=$2 smp=$3 dir="$OUT/$1" start=$SECONDS verdict=OK
+    local name=$1 cpu=$2 smp=$3 dir="$OUT/$1" start=$SECONDS verdict=OK usb=()
+    [ "$name" = install-by-hand-usb ] && usb=(--usb)
     rm -rf "$dir" && mkdir -p "$dir"
-    timeout $((5 * TIMEOUT)) python3 -I tests/install_by_hand.py "$dir" "$ISO" "$ISO_ROOT/boot/kernel" \
+    timeout $((5 * TIMEOUT)) python3 -I tests/install_by_hand.py "${usb[@]}" "$dir" "$ISO" "$ISO_ROOT/boot/kernel" \
         qemu-system-x86_64 -M q35 -cpu "$cpu" -m 512M -smp "$smp" -bios "$OVMF" \
         > "$OUT/$name.log" 2>&1 || verdict="FAIL (the end of $OUT/$name.log says where)"
     rm -f "$dir"/*.raw "$dir"/*.img
@@ -575,7 +578,7 @@ update_file_case() {
 
 run_case_once() {
     [[ "$1" = update-file ]] && { update_file_case "$1" "$3" "$4"; return; }
-    [[ "$1" = install-by-hand ]] && { install_by_hand_case "$1" "$3" "$4"; return; }
+    [[ "$1" = install-by-hand* ]] && { install_by_hand_case "$1" "$3" "$4"; return; }
     local name=$1 fw=$2 cpu=$3 smp=$4 value=$5 kernel=$6 iso="$OUT/iso-$6-${5//:/-}.iso" elf=$KERNEL
     [ "$kernel" = selftest ] && elf=$KERNEL_SELFTEST
     [ "$kernel" = cases ] && elf=$KERNEL_CASES
@@ -2165,7 +2168,7 @@ fi
 
 # The install cases go on with an update (`update_check`), which boots ISOs of its own.
 {
-    awk '$1 != "update-file" && $1 != "install-by-hand" {print $5, $6}' <<< "$selected"
+    awk '$1 != "update-file" && $1 !~ /^install-by-hand/ {print $5, $6}' <<< "$selected"
     grep -qE '^install-(nvme|plain|virtio) ' <<< "$selected" && echo "update cases"
     grep -q '^install-ahci ' <<< "$selected" && printf '%s cases\n' update_cancel update_refused
 } | sort -u | while read -r v k; do make_iso "$v" "$k"; done

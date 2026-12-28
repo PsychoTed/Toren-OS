@@ -189,8 +189,7 @@ moves with the parser into the partition process of DOS-180.
   Toren partition. For the installer the driver gets a second endpoint with raw, whole-disk
   access, and the kernel's boot path hands it only to `installer`, only when booted from the
   install entry. In a normal boot no process can obtain whole-disk write access.
-* The ESP image comes from the install entry's boot modules (RAM), not from the USB stick: Toren
-  has no USB mass-storage driver yet.
+* The ESP image comes from the install entry's boot modules (RAM), not from the USB stick.
 * Since DOS-180 the partition server owns both the read and the write side of the table; the
   installer talks to it, not to the driver.
 
@@ -400,7 +399,7 @@ ISO for everything, no separate installer stick.
   its files in RAM in that boot. In any other boot `installer` gets no disk capability and only
   explains how to reach the install entry (test `install-refused`).
 * **Which disk:** the one the kernel's driver serves (the first virtio-blk disk, else the first
-  AHCI controller with an ATA disk). Choosing among several disks comes with the partition
+  AHCI controller with an ATA disk), or the USB disk ("On a USB disk" below). Choosing among several disks comes with the partition
   process (DOS-180).
 * **Confirmation:** `install` lists the disk (model, size, table, partitions), what will be
   destroyed, the new layout and a note that the next question is encrypted or not, and ends with the exact command to
@@ -431,6 +430,30 @@ ISO for everything, no separate installer stick.
   `install-cancel`, `install-refused`, `install-plain`. `install-by-hand` installs from the unchanged ISO with a
   keyboard, and starts the unchanged disk (docs/TESTING.md, "Three kernels"). Not yet: `install-crash`,
   `install-4kn`, mode B cases.
+
+### On a USB disk
+
+"Install Toren OS on a USB disk" is for trying Toren on a computer whose own disks have something else on them. It is the same
+installation, with one more setting: `disk=usb` on the boot line. With it the kernel starts no driver for SATA, NVMe, memory cards or
+virtio, so **no program in that start can read or write a disk inside the computer**, and none of them can be chosen by mistake. The
+installer writes `disk = "usb"` in the new disk's `toren/boot.conf`, so the installed system leaves the computer's own disks alone too,
+at every start.
+
+* **Which disk:** the only USB disk, apart from the stick that the computer was started from. That one is recognized by the GUID in its
+  partition table, which Limine gives the kernel. If there are two others, none is used: unplug all but one and restart. `install` shows
+  the disk's model and size and asks for the code, as always. A stick that cannot be recognized counts as a disk too,
+  so then none is used.
+* **At a start from the USB disk** Toren looks for the disk with the partition that the kernel was read from, and takes no other. It waits up to
+  25 seconds for it. The firmware's boot menu chooses the USB disk: the installer writes nothing in the computer.
+* **"Update Toren OS on a USB disk"** updates it from a newer stick and keeps the files.
+* **If the disk is pulled out,** nothing more is read or written, also when it comes back, and what was not saved is lost. The keyboard and
+  the desktop go on, but restart.
+* **Not possible from a USB disk:** `log save`, and `update` with an update file on a stick. Both have to stop the USB driver.
+* **One driver has both the keyboard and the disk** (docs/STORAGE_DRIVERS.md, "USB disks"). A flaw in it could give away the disk's password,
+  which a driver for a disk inside the computer never sees. The files themselves are encrypted before they reach it.
+* **Test:** `install-by-hand-usb`: the stick, the disk and the keyboard on one USB controller, and three disks inside, of which not one byte
+  may change. Two USB disks are refused. The disk inside then has the same system with the same GUIDs, and the files must still come from the
+  USB disk. A stick put in later is left alone, and the keyboard works when the disk is pulled out. Not tried on real hardware.
 
 ### Apps that come with Toren
 
@@ -478,7 +501,7 @@ later without touching either.
    password come from the processor's generator (`random_fill` must answer `Hardware`); without it
    the installer stops before writing.
 2. **Recovery key:** 24 words (BIP-39 list, `tfs::words`), shown in four numbered columns. The
-   person writes them on paper (Toren has no USB storage driver to save them to) and presses
+   person writes them on paper (the installer does not save them to a stick) and presses
    Enter; the screen is cleared and four words at random positions must be typed back (the first
    four letters are enough). A wrong word shows the key again. Toren keeps no other copy.
 3. **Password:** a five-word suggestion (letters a-z only, so it types the same on every keyboard

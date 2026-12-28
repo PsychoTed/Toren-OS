@@ -9,7 +9,8 @@
 //! table or an EFI system partition, and `fsread` opens only the partition with that name.
 //!
 //! The controller belongs to the driver of the USB keyboard and mouse, so [`save`] ends that
-//! driver first and starts it again afterwards, whatever happened in between.
+//! driver first and starts it again afterwards, whatever happened in between. Not when Toren itself
+//! is on a USB disk (`disk=usb`): that driver then has the user's files.
 
 #![deny(clippy::arithmetic_side_effects)] // DOS-229
 
@@ -168,6 +169,9 @@ fn copy(len: u64, fill: impl Fn(u64, *mut u8)) -> Result<TryArc<MemObject>, Trou
 
 /// Run `f` while no driver has the USB controllers.
 fn without_usb_input<T>(f: impl FnOnce() -> Result<T, Trouble>) -> Result<T, Trouble> {
+    if crate::fs::usb_disk() {
+        return Err(Other("Toren runs from a USB disk, so the USB driver cannot stop to read another one"));
+    }
     let drivers = crate::arch::pci::stop_usb_input().ok_or(Trouble::UsbOff)?;
     for driver in &drivers {
         wait_retired(driver);

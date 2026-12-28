@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 """Install Toren from the ISO that people get, as they do: with a keyboard, and nothing changed.
 
-    install_by_hand.py <directory for its files> <ISO> <its kernel> <QEMU and its options...>
+    install_by_hand.py [--usb] <directory for its files> <ISO> <its kernel> <QEMU and its options...>
 
 The other install cases (tests/run.sh) run a kernel that types for itself. This one starts the ISO of
 `make iso`, chooses "Install Toren OS" in its menu, installs an encrypted system (the recovery words
@@ -10,6 +10,11 @@ are read off the screen and typed back), and then starts the disk alone twice: i
 password, a file is written, two boot settings are changed, and after a power-off both apply and the file is still there. If the ISO has the apps that
 come with Toren (`make iso LINUX_APPS=...`), they have to be there too. Every boot ends with the
 shell's `shutdown`, so QEMU must end by itself. Exit status 0 if all is well.
+
+With `--usb` it is "Install Toren OS on a USB disk" (docs/INSTALLER.md): the ISO is on a USB stick, the
+disk and the keyboard are on the same USB controller, and there are three disks inside the computer, of
+which not one byte may change. Two USB disks must be refused. The installed Toren must find its files on
+the USB disk also when a disk inside has the same system and files, with the same identity.
 """
 import re
 import socket
@@ -25,6 +30,7 @@ KEYS = {" ": "spc", "/": "slash", ".": "dot", "-": "minus"}
 PASSWORD = "test"
 SLOT_A = 3
 ENTRY = "Install Toren OS"
+USB_ENTRY = "Install Toren OS on a USB disk"
 APPS = "/linux-apps.bundle"
 PROMPT = rb"toren:/> "  # What the drivers log may come right after it.
 START = time.monotonic()
@@ -34,22 +40,76 @@ def say(text):
     print(f"[{time.monotonic() - START:4.0f} s] {text}", flush=True)
 
 
+def virtio(disk):
+    return ["-drive", f"if=none,id=disk,format=raw,file={disk}", "-device", "pcie-root-port,id=disk-port",
+            "-device", "virtio-blk-pci,bus=disk-port,drive=disk,disable-legacy=on,disable-modern=off"]
+
+
+def cd(iso):
+    return ["-drive", f"if=none,id=cd,media=cdrom,readonly=on,file={iso}", "-device", "ide-cd,drive=cd,bootindex=0"]
+
+
+def usb(*disks):
+    """A USB controller with a keyboard, a mouse, and the files `disks`. The computer starts from the first."""
+    options = ["-device", "qemu-xhci,id=usb", "-device", "usb-kbd,bus=usb.0", "-device", "usb-mouse,bus=usb.0"]
+    for number, disk in enumerate(disks):
+        options += ["-drive", f"if=none,id=usb{number},format=raw,file={disk}",
+                    "-device", f"usb-storage,bus=usb.0,id=stick{number},drive=usb{number}" + (",bootindex=0" if number == 0 else "")]
+    return options
+
+
+class Inside:
+    """The disks inside the computer: virtio, SATA and NVMe. `check` ends the test if a byte of them changed."""
+
+    def __init__(self, out):
+        self.disks = [out / f"inside-{kind}.raw" for kind in ("virtio", "sata", "nvme")]
+        for number, disk in enumerate(self.disks):
+            with open(disk, "wb") as file:
+                file.truncate(64 << 20)
+                file.write(f"inside {number}".encode() * 512)
+        self.sums = [self.sum(disk) for disk in self.disks]
+
+    @staticmethod
+    def sum(disk):
+        return subprocess.run(["sha256sum", disk], check=True, capture_output=True).stdout.split()[0]
+
+    def replace_first(self, disk):
+        """Now the first is a copy of `disk`, but the firmware cannot read its FAT partitions: it would keep its
+        settings on one."""
+        subprocess.run(["cp", "--sparse=always", disk, self.disks[0]], check=True)
+        with open(self.disks[0], "r+b") as file:
+            for number in (1, SLOT_A):
+                file.seek(gpt_disk.partition(disk, number)[0] * 512)
+                file.write(bytes(512))
+        self.sums[0] = self.sum(self.disks[0])
+
+    def options(self):
+        first, sata, nvme = self.disks
+        return [*virtio(first), "-drive", f"if=none,id=sata,format=raw,file={sata}", "-device", "ide-hd,drive=sata",
+                "-drive", f"if=none,id=nvme,format=raw,file={nvme}", "-device", "nvme,serial=inside,drive=nvme"]
+
+    def check(self, pc):
+        if re.search(rb"(virtio-blk|ahci|nvme|sdhci)(-driver)?[: ].*(driver started|serves|sectors)", pc.text()):
+            raise SystemExit(f"FAIL {pc.name}: a driver for a disk inside the computer was started")
+        for disk, was in zip(self.disks, self.sums):
+            if self.sum(disk) != was:
+                raise SystemExit(f"FAIL {pc.name}: {disk.name} changed")
+        say(f"ok: {pc.name}: not one byte changed on the disks inside")
+
+
 class Machine:
     """One start of the machine. Without a display, so that the boot menu is on the serial port too."""
 
-    def __init__(self, out, name, qemu, disk, iso=None):
+    def __init__(self, out, name, qemu, devices, clean=None):
         self.log, monitor = out / f"{name}.log", out / f"{name}.mon"
         self.name, self.read = name, 0
         say(f"boot: {name}")
         # OVMF keeps its boot order in this file; without it the disk is always found.
-        subprocess.run(["mdel", "-i", f"{disk}@@1M", "::/NvVars"], capture_output=True)
-        cd = [] if iso is None else [
-            "-drive", f"if=none,id=cd,media=cdrom,readonly=on,file={iso}", "-device", "ide-cd,drive=cd,bootindex=0"]
+        if clean:
+            subprocess.run(["mdel", "-i", f"{clean}@@1M", "::/NvVars"], capture_output=True)
         self.qemu = subprocess.Popen([
             *qemu, "-no-reboot", "-vga", "none", "-display", "none", "-net", "none",
-            "-serial", f"file:{self.log}", "-monitor", f"unix:{monitor},server,nowait", *cd,
-            "-drive", f"if=none,id=disk,format=raw,file={disk}", "-device", "pcie-root-port,id=disk-port",
-            "-device", "virtio-blk-pci,bus=disk-port,drive=disk,disable-legacy=on,disable-modern=off",
+            "-serial", f"file:{self.log}", "-monitor", f"unix:{monitor},server,nowait", *devices,
         ])
         self.monitor = socket.socket(socket.AF_UNIX)
         self.monitor.settimeout(3)
@@ -85,6 +145,9 @@ class Machine:
         raise SystemExit(f"FAIL {self.name}: no {what}; the output so far:\n"
                          f"{self.text()[self.read:].decode(errors='replace')[-6000:]}")
 
+    def command(self, line):
+        self.monitor.sendall(f"{line}\n".encode())
+
     def key(self, key):
         self.monitor.sendall(f"sendkey {key} 40\n".encode())
         time.sleep(0.12)
@@ -94,10 +157,10 @@ class Machine:
             self.key(KEYS.get(key, f"shift-{key.lower()}" if key.isupper() else key))
         self.key("ret")
 
-    def choose(self, iso_entries):
-        """Press down to the install entry in the boot menu, and Enter."""
-        self.wait(re.escape(ENTRY).encode(), 60)
-        for _ in range(iso_entries.index(ENTRY)):
+    def choose(self, iso_entries, entry):
+        """Press down to `entry` in the boot menu, and Enter."""
+        self.wait(re.escape(entry).encode(), 60)
+        for _ in range(iso_entries.index(entry)):
             self.key("down")
         self.key("ret")
 
@@ -166,9 +229,34 @@ def install(pc, has_apps):
     pc.wait(PROMPT)
 
 
+def pull_out(pc, out):
+    """A stick that is put in while Toren runs is left alone, and the keyboard outlives the disk."""
+    late = out / "late.raw"
+    with open(late, "wb") as file:
+        file.truncate(64 << 20)
+    pc.command(f"drive_add 0 if=none,id=late,format=raw,file={late}")
+    pc.command("device_add usb-storage,bus=usb.0,drive=late")
+    pc.wait(rb"USB mass storage came after the disk was chosen: not used")
+    pc.type("log save")
+    pc.wait(rb"Not saved: Toren runs from a USB disk")
+    pc.wait(PROMPT)
+    pc.command("device_del stick0")
+    pc.type("write /b.txt too late")
+    pc.wait(rb"usb-disk: FAIL .*refusing further requests")
+    pc.wait(PROMPT)
+    pc.type("ver")
+    pc.wait(rb"Toren OS")
+    pc.wait(PROMPT)
+    if late.stat().st_blocks:
+        raise SystemExit(f"FAIL {late.name} was written to")
+    say("ok: a new stick is not touched, and the keyboard works without the disk")
+
+
 def main():
-    out, iso, kernel = (Path(a) for a in sys.argv[1:4])
-    qemu = sys.argv[4:]
+    on_usb = sys.argv[1] == "--usb"
+    arguments = sys.argv[1 + on_usb:]
+    out, iso, kernel = (Path(a) for a in arguments[:3])
+    qemu = arguments[3:]
     disk = out / "disk.raw"
     config = menu(iso, out)
     has_apps = APPS in config
@@ -176,17 +264,48 @@ def main():
         file.truncate((6 if has_apps else 2) << 30)
 
     names = [line[1:].strip() for line in config.splitlines() if line.startswith("/")]
-    with Machine(out, "installer", qemu, disk, iso) as pc:
-        pc.choose(names)
+    if on_usb:
+        # A stick can be written to, and the firmware does: not the ISO itself.
+        stick = out / "stick.raw"
+        subprocess.run(["cp", iso, stick], check=True)
+        inside = Inside(out)
+        other = out / "other.raw"
+        with open(other, "wb") as file:
+            file.truncate(2 << 30)
+        with Machine(out, "two-disks", qemu, usb(stick, disk, other) + inside.options()) as pc:
+            pc.choose(names, USB_ENTRY)
+            pc.wait(rb"2 USB disks could be the one that is meant, so none is used", 150)
+            pc.wait(PROMPT)
+            pc.type("install")
+            pc.wait(rb"installer: no USB disk, or more than one: nothing was written")
+            pc.wait(PROMPT)
+            pc.shut_down()
+            inside.check(pc)
+        for untouched in (disk, other):
+            if untouched.stat().st_blocks:
+                raise SystemExit(f"FAIL {untouched.name} was written to")
+        say("ok: two USB disks are one too many, and neither was written to")
+        installer = usb(stick, disk) + inside.options()
+    else:
+        installer = virtio(disk) + cd(iso)
+    with Machine(out, "installer", qemu, installer) as pc:
+        pc.choose(names, USB_ENTRY if on_usb else ENTRY)
         install(pc, has_apps)
         pc.shut_down()
+        if on_usb:
+            inside.check(pc)
     slot = gpt_disk.partition(disk, SLOT_A)[0] * 512
     installed = subprocess.run(["mtype", "-i", f"{disk}@@{slot}", "::/boot/kernel"], check=True, capture_output=True).stdout
     if installed != kernel.read_bytes():
         raise SystemExit("FAIL the installed kernel is not the one of `make iso`")
     say("ok: the installed kernel is the one that ships")
 
-    with Machine(out, "first", qemu, disk) as pc:
+    def alone():
+        return usb(disk, other) + inside.options() if on_usb else virtio(disk)
+
+    if on_usb:
+        inside.replace_first(disk)
+    with Machine(out, "first", qemu, alone(), disk) as pc:
         pc.unlock()
         pc.type("write /a.txt written by hand")
         pc.wait(PROMPT)
@@ -204,8 +323,11 @@ def main():
         pc.type("keymap se")
         pc.wait(rb"boot setting keymap is now se")
         pc.shut_down()
-    with Machine(out, "second", qemu, disk) as pc:
-        pc.wait(rb"Boot settings \(toren/boot\.conf\): lang=\w+ keymap=se time=- cards=shielded", 150)
+        if on_usb:
+            inside.check(pc)
+    with Machine(out, "second", qemu, alone(), disk) as pc:
+        where = b"usb" if on_usb else b"-"
+        pc.wait(rb"Boot settings \(toren/boot\.conf\): lang=\w+ keymap=se time=- cards=shielded disk=" + where, 150)
         say("ok: the boot settings that were chosen in the running system apply")
         KEYS.update({"/": "shift-7", "-": "slash"})
         pc.unlock()
@@ -214,7 +336,11 @@ def main():
         pc.type("cat /a.txt")
         pc.wait(rb"\nwritten by hand\n")
         pc.wait(PROMPT)
+        if on_usb:
+            pull_out(pc, out)
         pc.shut_down()
+        if on_usb:
+            inside.check(pc)
     say("ok: the file is there after a power-off")
     return 0
 

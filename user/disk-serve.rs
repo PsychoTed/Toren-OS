@@ -59,7 +59,7 @@ pub trait Disk {
 
 /// The windows' addresses: slot `n` at `WINDOW_VA + n * WINDOW_STRIDE`. Nothing else is mapped
 /// there in this process, so a wrongly sized object maps there harmlessly and is unmapped again.
-const WINDOW_VA: u64 = 0x3600_0000;
+const WINDOW_VA: u64 = 0x5000_0000;
 const WINDOW_STRIDE: u64 = 0x10_0000;
 
 /// The request and reply buffers. Not on the stack: the driver's stack is 16 KiB.

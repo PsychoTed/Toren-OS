@@ -181,6 +181,9 @@ mod target {
     static KEYMAP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
     /// `card`: a network card is not fully shielded (1), or reaches all memory (2). Set like `TYPED`.
     static CARD: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    /// The disk is a USB disk, and the installed system is to look for it there and nowhere else
+    /// (`disk` in `toren/boot.conf`).
+    static USB_DISK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
     /// The person does not want such a card used (`cards` in `toren/boot.conf`, ADR-0067).
     static ONLY_SHIELDED: core::sync::atomic::AtomicBool =
         core::sync::atomic::AtomicBool::new(false);
@@ -219,6 +222,9 @@ mod target {
             &mut keymap,
         );
         let mut settings = Settings::new(lang, keymap).unwrap_or_default();
+        if USB_DISK.load(core::sync::atomic::Ordering::Acquire) {
+            settings.set("disk", "usb");
+        }
         if ONLY_SHIELDED.load(core::sync::atomic::Ordering::Acquire) {
             settings.set("cards", "shielded");
         }
@@ -240,13 +246,21 @@ mod target {
 
     fn run(start: Startup<'_>) -> u32 {
         let Some(block) = start.capability("block") else {
+            if start.args().split(' ').any(|word| word == "disk=usb") {
+                let _ = debug_write(
+                    "installer: no USB disk, or more than one: nothing was written. Connect only \
+                     the disk that Toren is to be on, beside the stick that you start from, and \
+                     restart.\n",
+                );
+                return 2;
+            }
             let _ = debug_write(
                 "installer: no disk access. Toren is installed only from the boot menu entry \
                  \"Install Toren OS\": restart, choose it, then run `install` again.\n",
             );
             return 2;
         };
-        // `[mode=update] argon2-kib=<budget> lang=<code> keymap=<code> <code> <typed>`, from the
+        // `[mode=update] [disk=usb] argon2-kib=<budget> lang=<code> keymap=<code> <code> <typed>`, from the
         // kernel's `install` command; the `key=value` words come first, in any order.
         let mut args = start.args().trim();
         loop {
@@ -267,6 +281,7 @@ mod target {
                     if value == "all" { 2 } else { 1 },
                     core::sync::atomic::Ordering::Release,
                 ),
+                "disk" => USB_DISK.store(value == "usb", core::sync::atomic::Ordering::Release),
                 "keymap" => KEYMAP.store(pack(value), core::sync::atomic::Ordering::Release),
                 _ => break,
             }
@@ -607,10 +622,18 @@ mod target {
         };
         match write_all(block, &disk, &images, secrets, params) {
             Ok(()) => {
-                say!(
-                    "installer: done. Toren OS is installed. Remove the USB stick and restart: \
-                     the disk boots on its own (UEFI, Secure Boot off).\n"
-                );
+                if USB_DISK.load(core::sync::atomic::Ordering::Acquire) {
+                    say!(
+                        "installer: done. Toren OS is installed on the USB disk. Restart without \
+                         the stick that you started from, and choose the USB disk in the \
+                         computer's own boot menu (UEFI, Secure Boot off).\n"
+                    );
+                } else {
+                    say!(
+                        "installer: done. Toren OS is installed. Remove the USB stick and restart: \
+                         the disk boots on its own (UEFI, Secure Boot off).\n"
+                    );
+                }
                 0
             }
             Err(why) => {

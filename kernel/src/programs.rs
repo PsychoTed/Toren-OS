@@ -415,7 +415,12 @@ pub(crate) fn start_pci_keyboard(
     grants.extend(crate::net::driver_grant(crate::net::Driver::Usb(address)));
     #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
     grants.extend(crate::virtual_guest::host::usb_driver_grant(address));
-    let result = start_module(module, "keyboard", &grants);
+    let mut args = alloc::borrow::Cow::Borrowed("keyboard");
+    if let Some((wanted, disk)) = crate::fs::usb_disk_grant(address) {
+        args = alloc::format!("keyboard {wanted}").into();
+        grants.push(disk);
+    }
+    let result = start_module(module, &args, &grants);
     if result.is_err() {
         crate::arch::pci::cancel_assignment(&device, root);
         crate::arch::pci::note_driver(address, crate::arch::pci::DriverNote::StartFailed);
