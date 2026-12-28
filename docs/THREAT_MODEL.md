@@ -69,7 +69,7 @@ reports CPU support for Intel TME or AMD SME. Platform support alone does
 not report that encryption is active. The intended deployment enables and
 verifies the effective mode before claiming cold-boot protection.
 
-For future Linux driver and Proton guests, use one VM per trust domain.
+For Linux guests, use one VM per trust domain. Network cards and sound already have one each.
 Treat virtio-gpu as the highest-risk guest interface under evaluation
 because it exposes a large graphics command surface. Device assignment
 requires DMA isolation as described in [MEMORY.md](MEMORY.md).

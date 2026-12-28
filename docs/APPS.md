@@ -64,6 +64,11 @@ Why games are this high: a card game needs nothing but a surface, input and the 
 makes the three games good first test programs for the 0.7 toolkit API, before any app needs
 a capability we do not have yet.
 
+**What exists (2026-12-29):** Settings (1), Files (2, without snapshots), Performance (4), Calculator (6), Pictures (11), three games (14), the app library
+(15), and two that were not in the list from the start: Event Viewer and Weather. Music plays WAV and MP3. Not begun: the text editor (3), the lock
+screen (5), the device and disk managers (7, 8), snapshots and backup (9), a view for updates (10), screenshots (12), archives (13), and 16 to 20 as Toren's own.
+The column "Earliest" is the plan of 2026-12-18.
+
 **Where the first apps stand (John, 2026-12-20).** Echo Grid (mine finder), Halo Deal (solitaire) and
 Ion Weave (brick breaker) exist. They are test apps for the toolkit, built only from the public docs;
 their look is polished later. The next two docs-only test apps, a space shooter (own name and art) and
@@ -80,9 +85,7 @@ Sections: **Time and date** (time zone, 24 h clock, set the clock), **Language a
 **App permissions** (every grant per app, revocable, ADR-0027 item 5), **Storage** (links to
 the Disk manager).
 
-Gaps: the kernel has a read-only wall clock (syscall 34) and the RTC date in `sys_info` kind
-12, but nothing that sets the clock or keeps a time zone. Time zones need the IANA tz database
-(public domain); NTP needs network (0.9). The `system-info` capability is created only for the
+The clock is set from the network ([ADR-0056](adr/0056-the-clock-from-the-network.md)). Gaps: the clock cannot be set by hand. The `system-info` capability is created only for the
 shell and is not transferable (ABI.md syscall 42), so Settings needs a grant path (Usage has one: the grant `usage`).
 
 Settings stays **one app with pages** (John, 2026-12-22): themes, system, localisation and the rest
@@ -276,9 +279,9 @@ Later alternatives, not replacing that track:
 
 * **A Chromium-based browser through the Linux personality**, installed from the app library.
   It needs the GPU (or software rendering) and Chromium's own sandbox. How Toren
-  enforces that is decided in [ADR-0063](adr/0063-confining-chromiums-processes.md); until it is
-  built, the browser runs without its inner sandbox and is not for logins. For sites that only
-  work in Chromium.
+  enforces that is decided in [ADR-0063](adr/0063-confining-chromiums-processes.md), and built: Chromium has run with
+  its sandbox in QEMU. Toren has no protection between two threads of a core yet
+  ([#858](https://github.com/PsychoTed/Toren-OS/issues/858)). For sites that only work in Chromium.
 * **The same browser in a Linux driver VM** (ADR-0022) when the personality is not far enough.
   Heavier, but works earlier.
 * **Ladybird** to watch: an independent engine, BSD-2-Clause, C++ with parts moving to Rust

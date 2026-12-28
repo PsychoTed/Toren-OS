@@ -6,10 +6,10 @@ them is another, especially when security is the main purpose of the project.
 
 Rule: a milestone in [ROADMAP.md](ROADMAP.md) is complete when its tests exist and pass.
 
-## Status (`main`, 2026-12-17)
+## Status (`main`, 2026-12-29)
 
-- **`make test`** runs 107 QEMU cases (`CASES` in `tests/run.sh`), without graphics: BIOS and UEFI,
-  1–20 cores, the self-test kernel with 75 self-tests and the release kernel, crash and fault-injection
+- **`make test`** runs 151 QEMU cases (`CASES` in `tests/run.sh`), without graphics: BIOS and UEFI,
+  1–20 cores, the self-test kernel with 115 self-tests and the release kernel, crash and fault-injection
   cases, user-mode drivers (xHCI, virtio-blk, AHCI), TFS on disk, the installer (its encrypted disk is then read back from the host with `tfs-recovery`), signed update files (`update-file`, which boots four times on its own, [INSTALLER.md](INSTALLER.md) "Update files"), power off and restart.
   See the next section. The graphical session is checked against QEMU framebuffer dumps by
   `user/check-gui-control.py` (user workflow).
@@ -109,7 +109,7 @@ disks. Those had grown to 68 KiB of it (732 KiB with them, 664 without).
 - `test=parked` (the case `parked-bios-smp20`, 20 cores): the self-tests plus check that exactly 16
   cores started, that the rest were parked, that **none** of the bootloader's memory was reclaimed and that
   the warnings `SMP_STARTED` and `MEMORY_RECLAIMED` were logged (DOS-015). Takes approx. 10 s and runs every time.
-- `test=selftest` runs all self-tests (71 on `main`, the exact number is in `tests/selftests.txt`; including capabilities, `cap list` and IPC from the kernel, on several cores and from ring 3, and user mode: a program that makes
+- `test=selftest` runs all self-tests (their number is in `tests/selftests.txt`; including capabilities, `cap list` and IPC from the kernel, on several cores and from ring 3, and user mode: a program that makes
   syscalls and checks that registers are preserved, one that just spins and must be preempted by
   the timer in ring 3, eleven programs that fault (privileged instructions, I/O port, `int 0x20`,
   kernel memory, writing to own code, executing on the stack, invalid instruction, SSE, x87 and the
