@@ -260,6 +260,10 @@ pub(super) fn place<M>(
     }
     for placed in placed.iter_mut().chain(&mut after) {
         placed.clear = true;
+        // The face of the bar is as light as a panel's, but not beside a sidebar.
+        if look.focused && sidebar == 0 && matches!(placed.widget, Widget::Panel) {
+            placed.color = Role::Background;
+        }
         // The app's own labels are as quiet as the title without the focus.
         if !look.focused && matches!(placed.widget, Widget::Label { .. }) {
             placed.color = Role::TextDim;

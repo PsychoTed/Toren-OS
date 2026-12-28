@@ -139,7 +139,8 @@ fn a_picture_fills_the_window_and_gives_it_its_name() {
     ui.key(ENTER, true);
     open(&mut ui, "holiday.jpg", BASELINE);
     assert_eq!(ui.title(), "holiday.jpg");
-    assert_eq!(names(&ui, SemanticRole::Label), ["48 × 32"]);
+    // Both in the title bar.
+    assert_eq!(names(&ui, SemanticRole::Label), ["holiday.jpg", "48 × 32"]);
     let left = pixel(&mut ui, 120, 170);
     let right = pixel(&mut ui, 280, 170);
     assert_ne!(left, right);

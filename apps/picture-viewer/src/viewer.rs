@@ -5,9 +5,10 @@ use crate::decode::{MAX_FILE, Refused, decode};
 use crate::ids;
 use alloc::string::{String, ToString};
 use alloc::vec;
+use alloc::vec::Vec;
 use toren_gui::app::{
-    App, Element, FileError, Image, Key, KeyEvent, Length, Modifiers, MsgId, OpenFile, PickError,
-    PickedFile, Role, Task, Text, WindowSpec, button, canvas, column, label, row,
+    App, Element, FileError, Header, Image, Key, KeyEvent, Length, Modifiers, MsgId, OpenFile,
+    PickError, PickedFile, Role, Task, Text, WindowSpec, button, canvas, column, label,
 };
 
 #[derive(Clone)]
@@ -105,35 +106,37 @@ impl App for Viewer {
         Some(Msg::Picked(result))
     }
 
-    fn view(&self) -> Element<'_, Msg> {
+    /// The window's title is the picture's name.
+    fn header(&self) -> Option<Header<'_, Msg>> {
         let open = button(Text::id(ids::OPEN))
             .id("open")
-            .length(Length::Fixed(130))
+            .length(Length::Fixed(100))
             .on_press(Msg::Open);
-        let (about, body) = match &self.shown {
-            Shown::Nothing => (
-                None,
-                label(Text::id(ids::NOTHING_OPEN)).color(Role::TextDim),
-            ),
-            Shown::Failed { name, why } => (
-                None,
-                label(Text::id(*why).with("name", name.clone())).status(),
-            ),
+        let mut end = Vec::new();
+        if let Shown::Picture { image, .. } = &self.shown {
+            let size = Text::id(ids::SIZE)
+                .with("width", i64::from(image.width()))
+                .with("height", i64::from(image.height()));
+            let size = label(size).color(Role::TextDim).truncate();
+            end.push(size.length(Length::Fixed(100)));
+        }
+        Some(Header::new().start(vec![open]).end(end))
+    }
+
+    fn view(&self) -> Element<'_, Msg> {
+        let body = match &self.shown {
+            Shown::Nothing => label(Text::id(ids::NOTHING_OPEN)).color(Role::TextDim),
+            Shown::Failed { name, why } => {
+                label(Text::id(*why).with("name", name.clone())).status()
+            }
             Shown::Picture { name, image } => {
                 let (width, height) = (image.width(), image.height());
-                let about = Text::id(ids::SIZE)
-                    .with("width", i64::from(width))
-                    .with("height", i64::from(height));
                 let sheet = canvas(width as f32, height as f32)
                     .name(Text::data(name.clone())) // i18n: data (file name)
                     .image(0.0, 0.0, width as f32, height as f32, image);
-                (Some(label(about).color(Role::TextDim)), sheet.into())
+                sheet.into()
             }
         };
-        let mut top = vec![open];
-        top.extend(about);
-        column(vec![row(top).spacing(12), body.fill()])
-            .padding(12)
-            .spacing(12)
+        column(vec![body.fill()]).padding(12)
     }
 }

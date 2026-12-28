@@ -416,7 +416,7 @@ pub(crate) fn widget<M>(
             placed.bold,
         ),
         Widget::Panel => {
-            canvas.round(rect, round, palette.surface);
+            canvas.round(rect, round, palette.color(placed.color));
             // High Contrast has one colour for both: a line shows it there.
             if palette.surface == palette.background {
                 canvas.ring(rect, round, gap, palette.text_dim);

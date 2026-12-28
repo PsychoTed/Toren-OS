@@ -6,7 +6,7 @@ use crate::{ids, view};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::time::Duration;
-use toren_gui::app::{App, Element, Task, Text, Timer, WindowSpec, every};
+use toren_gui::app::{App, Element, Header, Task, Text, Timer, WindowSpec, every};
 
 /// How often the app asks whether there is anything new.
 pub const PERIOD: Duration = Duration::from_secs(2);
@@ -166,6 +166,10 @@ impl<S: Source> App for Viewer<S> {
         }
         self.choose();
         Task::ScrollTo(LIST, 0)
+    }
+
+    fn header(&self) -> Option<Header<'_, Msg>> {
+        Some(view::header(self))
     }
 
     fn view(&self) -> Element<'_, Msg> {

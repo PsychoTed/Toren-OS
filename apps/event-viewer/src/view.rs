@@ -10,8 +10,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::Write;
 use toren_gui::app::{
-    Align, Element, Length, MsgId, Role, SCROLL_BAR, Text, TextSize, button, checkbox, column,
-    label, list, row, visible,
+    Align, Element, Header, Length, MsgId, Role, SCROLL_BAR, Text, TextSize, button, checkbox,
+    column, label, list, row, visible,
 };
 
 const TIME: u32 = 92;
@@ -47,42 +47,50 @@ pub fn view<S: Source>(viewer: &Viewer<S>) -> Element<'_, Msg> {
         _ => (Text::id(ids::SINCE_START), Role::TextDim),
     };
     column(vec![
-        kinds(viewer),
         sources(viewer),
         body,
         details(viewer).length(Length::Fixed(96)),
-        label(note)
-            .align(Align::Start)
-            .size(TextSize::Small)
-            .color(role)
-            .truncate()
-            .length(Length::Fixed(18)),
+        row(vec![
+            label(note)
+                .align(Align::Start)
+                .size(TextSize::Small)
+                .color(role)
+                .truncate()
+                .fill(),
+            checkbox(Text::id(ids::NEWEST_FIRST), viewer.newest_first)
+                .truncate()
+                .on_press(Msg::Turn)
+                .length(Length::Fixed(200)),
+        ])
+        .spacing(8)
+        .length(Length::Fixed(28)),
     ])
     .padding(12)
     .spacing(8)
 }
 
-fn kinds<'a, S: Source>(viewer: &Viewer<S>) -> Element<'a, Msg> {
-    let kind = |id: MsgId, problems: bool| {
+/// The title bar: which entries, and those that came since. Without the right to read there is nothing to choose.
+pub fn header<'a, S: Source>(viewer: &Viewer<S>) -> Header<'a, Msg> {
+    if viewer.logs.is_none() {
+        return Header::new();
+    }
+    let kind = |id: MsgId, problems: bool, width| {
         button(Text::id(id))
             .truncate()
             .selected(viewer.problems == problems)
             .on_press(Msg::Problems(problems))
+            .length(Length::Fixed(width))
     };
     let new = match viewer.news() {
         0 => button(Text::id(ids::UP_TO_DATE)),
         n => button(Text::id(ids::SHOW_NEW).with("n", n as i64)).on_press(Msg::Read),
     };
-    row(vec![
-        kind(ids::EVERYTHING, false),
-        kind(ids::CRASHES, true),
-        checkbox(Text::id(ids::NEWEST_FIRST), viewer.newest_first)
-            .truncate()
-            .on_press(Msg::Turn),
-        new.truncate().id("new"),
-    ])
-    .spacing(8)
-    .length(Length::Fixed(36))
+    Header::new()
+        .start(vec![
+            kind(ids::EVERYTHING, false, 110),
+            kind(ids::CRASHES, true, 190),
+        ])
+        .end(vec![new.truncate().id("new").length(Length::Fixed(160))])
 }
 
 fn origin(from: From) -> MsgId {
