@@ -319,7 +319,7 @@ fn pick(
         return PickEnd::Done;
     }
     if request.kind == PickKind::OpenInApp {
-        return open_in_app(link, ctx, job, pause);
+        return open_in_app(link, ctx, job, write_off, pause);
     }
     let Some(window) = window else {
         return PickEnd::Unavailable;
@@ -411,9 +411,14 @@ fn app_data(link: &Endpoint, ctx: &mut Ctx<'_>, job: &Job<'_>, pause: Notificati
     }
 }
 
-/// The file at `path`, read only. Nothing else than a file.
-fn grant_file(files: &Grantor, path: &[u8], app: u64) -> Result<Granted, FileError> {
-    let granted = files.grant(path, Access::Read, app)?;
+/// The file at `path`. Nothing else than a file.
+fn grant_file(
+    files: &Grantor,
+    path: &[u8],
+    access: Access,
+    app: u64,
+) -> Result<Granted, FileError> {
+    let granted = files.grant(path, access, app)?;
     if granted.kind != Kind::File {
         let _ = files.revoke(granted.id);
         return Err(FileError::Denied);
@@ -422,10 +427,22 @@ fn grant_file(files: &Grantor, path: &[u8], app: u64) -> Result<Granted, FileErr
 }
 
 /// A file that the user opened in Files (ADR-0045 section 7): the app for its
-/// type gets that one file, read only. The path came from Files, which may do
+/// type gets that one file, one of Toren's read only. The path came from Files, which may do
 /// no more this way than it can with its own grants (`Home`, `System`).
-fn open_in_app(link: &Endpoint, ctx: &mut Ctx<'_>, job: &Job<'_>, pause: Notification) -> PickEnd {
-    let (asker_off, _) = ctx.switches(job.texts.label);
+fn open_in_app(
+    link: &Endpoint,
+    ctx: &mut Ctx<'_>,
+    job: &Job<'_>,
+    write_off: bool,
+    pause: Notification,
+) -> PickEnd {
+    let (asker_off, asker_write_off) = ctx.switches(job.texts.label);
+    // A Windows program saves to it, as to one that the user opens in its own dialog. What the user has chosen it for says so.
+    let write = job.info.is_installed() && !write_off && !asker_write_off;
+    let access = match write {
+        true => Access::ReadWrite,
+        false => Access::Read,
+    };
     let Some(path) = opened_file(job.texts.name).filter(|_| !asker_off) else {
         return PickEnd::NotAllowed;
     };
@@ -437,11 +454,11 @@ fn open_in_app(link: &Endpoint, ctx: &mut Ctx<'_>, job: &Job<'_>, pause: Notific
         ObjectKind::File,
         None,
         pause,
-        || grant_file(files, &path, job.app),
+        || grant_file(files, &path, access, job.app),
     );
     match offered {
         Ok(given) => {
-            ctx.record(job, &given, false, false);
+            ctx.record(job, &given, false, write);
             PickEnd::Done
         }
         Err(why) => {
@@ -480,7 +497,7 @@ fn start_file(
     let files = ctx.files;
     let kind = ObjectKind::File;
     let offered = offer(link, files, job.serial, kind, None, pause, || {
-        grant_file(files, &path, SELF)
+        grant_file(files, &path, Access::Read, SELF)
     });
     match offered {
         Ok(given) => {

@@ -294,7 +294,8 @@ pub const TREE_PAGES: u32 = 63;
 /// Reply: `u8`, 1 or 0.
 pub const TREE_IN_USE: u32 = 64;
 /// 16 bytes, chosen at random by the client: from now on files can be brought to this tree with `PICKED_FILE` by those who know
-/// them, and its folder has a folder [`PICKED`] that is not on the disk. Once for each tree (`ERR_EXISTS`). Reply: empty.
+/// them, and its folder has a folder [`PICKED`] that is not on the disk. Two for each tree: the
+/// next is `ERR_EXISTS`. Reply: empty.
 pub const TREE_PICKS: u32 = 65;
 pub const PICKED: &[u8] = b"picked";
 /// `u64 folder`, names with `/` between them. As `TREE_LOOKUP` for each name in the folder before it, up to the first that

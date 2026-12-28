@@ -47,6 +47,7 @@ menu-power-confirm = Bestätigen
 menu-remove-question = Programm entfernen?
 menu-remove-files = Auch alles auf seinem C:
 menu-remove-confirm = Entfernen
+menu-open-question = Dateityp öffnen mit
 
 # Secure attention view (Ctrl+Alt+Del): the letter in brackets is the key.
 trusted-reset-appearance = Design zurücksetzen (T)
@@ -87,6 +88,8 @@ linux-app-running = { $app } läuft bereits
 linux-app-full = { $app } kann nicht starten: Es laufen schon vier installierte Apps
 linux-app-gone = { $app } ist nicht mehr installiert
 linux-app-failed = { $app } konnte nicht gestartet werden
+linux-file-not-opened = { $app } konnte nicht geöffnet werden
+linux-file-no-app = Keine App hier öffnet { $app }
 linux-app-removed = { $app } ist entfernt
 linux-app-open = { $app } ist offen. Vor dem Entfernen schließen
 linux-app-not-removed = { $app } konnte nicht entfernt werden

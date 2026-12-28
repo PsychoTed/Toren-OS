@@ -3,7 +3,7 @@
 use super::{
     buffers::Buffers,
     close::Close,
-    picker::{AppIdentity, Picker},
+    picker::{AppIdentity, Job, Picker},
     resize::{Geometry, Resize},
 };
 use libtoren::Error;
@@ -468,13 +468,31 @@ pub struct Compositor<T> {
     program: Option<Program<T>>,
 }
 
-/// What came of a `StartFile`. The app that asked does not get to know.
+/// What came of a `StartFile`, or of a file for a Windows program to open. The app that asked does not get to know.
 pub struct Program<T> {
     pub name: Name,
     /// If it is to start.
     pub file: Option<T>,
+    pub kind: ProgramKind,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProgramKind {
+    Linux,
     /// By its whole name, as the user was asked.
-    pub for_windows: bool,
+    Windows,
+    /// No program: one is to open it, whose windows come with this ticket.
+    Document(u64),
+}
+
+/// A program or a file for one, by the job that brings it. `None`: a window gets the file.
+fn program_kind(job: &Job, name: &str) -> Option<ProgramKind> {
+    match job.request.kind {
+        PickKind::StartFile if is_windows_program(name) => Some(ProgramKind::Windows),
+        PickKind::StartFile => Some(ProgramKind::Linux),
+        PickKind::OpenInApp => job.ticket().map(ProgramKind::Document),
+        _ => None,
+    }
 }
 
 impl<T> Compositor<T> {
@@ -581,10 +599,12 @@ impl<T> Compositor<T> {
         if name.is_empty() || name.len() > MAX_PICK_NAME_BYTES {
             return Err(Failure::Malformed);
         }
-        if !self.picker.mark_chosen(serial) {
+        let program = program_kind(&job, name);
+        // The desktop takes one at a time.
+        if (program.is_some() && self.program.is_some()) || !self.picker.mark_chosen(serial) {
             return Err(Failure::Busy);
         }
-        if job.request.kind == PickKind::StartFile {
+        if let Some(program) = program {
             if kind != ObjectKind::File {
                 return Err(Failure::Malformed);
             }
@@ -592,7 +612,7 @@ impl<T> Compositor<T> {
             self.program = Some(Program {
                 name: Name::clean(name).unwrap_or(Name::EMPTY),
                 file: Some(handle),
-                for_windows: is_windows_program(name),
+                kind: program,
             });
             return Ok(());
         }
@@ -614,12 +634,13 @@ impl<T> Compositor<T> {
         let name = self.picker.texts(serial).unwrap_or_default().name;
         let name = Name::clean(name.rsplit('/').next().unwrap_or(name));
         let job = self.picker.end(serial).ok_or(Failure::Unknown)?;
-        if job.request.kind == PickKind::StartFile {
-            if matches!(reason, PickEnd::NotAllowed | PickEnd::Unavailable) {
+        if let Some(kind) = program_kind(&job, "") {
+            let failed = matches!(reason, PickEnd::NotAllowed | PickEnd::Unavailable);
+            if failed && self.program.is_none() {
                 self.program = Some(Program {
                     name: name.unwrap_or(Name::EMPTY),
                     file: None,
-                    for_windows: false,
+                    kind,
                 });
             }
             return Ok(());
@@ -646,7 +667,7 @@ impl<T> Compositor<T> {
         let mut ended = [None; 8];
         let mut count = 0;
         self.picker.set_powerbox(connected, |job| {
-            if job.request.kind != PickKind::StartFile
+            if program_kind(&job, "").is_none()
                 && let Some(slot) = ended.get_mut(count)
             {
                 let given = job.request.kind == PickKind::OpenInApp;
@@ -871,7 +892,10 @@ impl<T> Compositor<T> {
                 let event = match admitted {
                     Ok(serial) => {
                         reply.pick = Some(request);
-                        if matches!(request.kind, PickKind::OpenInApp | PickKind::StartFile) {
+                        if matches!(
+                            request.kind,
+                            PickKind::OpenInApp | PickKind::OpenWith | PickKind::StartFile
+                        ) {
                             CompositorEvent::StateRequested
                         } else {
                             CompositorEvent::PickStarted { serial }
@@ -2408,7 +2432,7 @@ mod tests {
             if let Some(program) = program {
                 assert_eq!(program.name.as_str(), "tool");
                 assert_eq!(program.file.is_some(), reason == PickEnd::Done);
-                assert!(!program.for_windows);
+                assert_eq!(program.kind, ProgramKind::Linux);
             }
             // The app hears nothing of it.
             assert!(!host.compositor.has_pick_result(3));

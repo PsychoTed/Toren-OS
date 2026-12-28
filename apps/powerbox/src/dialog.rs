@@ -300,6 +300,7 @@ impl<F: Folders> Dialog<F> {
             | PickKind::Home
             | PickKind::System
             | PickKind::OpenInApp
+            | PickKind::OpenWith
             | PickKind::StartFile => self.finish(Outcome::Cancelled),
         }
     }

@@ -7,8 +7,8 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU32, Ordering, fence};
 use libtoren::{Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, window};
 use toren_gui_proto::installed::{
-    EDGE, ICON_BYTES, ICON_HEAD, Language, MAX_ENCODED, Name, Outcome, Request, WINE, decode_app,
-    decode_icon, decode_outcome, own_id,
+    EDGE, Ending, ICON_BYTES, ICON_HEAD, Language, MAX_ENCODED, Name, Outcome, Request, WINE,
+    decode_app, decode_icon, decode_outcome, own_id,
 };
 
 use crate::connections::INSTALLED_READY;
@@ -37,7 +37,8 @@ pub fn picture(number: u8) -> &'static Picture {
 
 /// One start.
 struct Start {
-    /// Of an installed app. Empty: the program in `file`, and [`WINE`]: the Windows program in it.
+    /// Of an installed app, which opens `file` if there is one. Empty: the program in `file`, and [`WINE`]: the Windows program in
+    /// it.
     id: AppId,
     file: Option<OwnedHandle>,
     /// What the user knows it by: the file's name, or the app's.
@@ -53,12 +54,14 @@ struct Slot {
     start: Option<Start>,
     /// The app to remove, and its name. `None`: make a list.
     remove: Option<(AppId, Name)>,
+    /// Look which Windows program opens files with this ending, or with `true` forget it. `None`: as for `remove`.
+    opener: Option<(Ending, bool)>,
     /// The list is the one that the menu has, with more icons.
     icons: bool,
     /// Which of [`LISTS`] to make: the one that the menu does not have.
     list: usize,
     answer: Option<Answer>,
-    /// With the answer to a start: which Windows program a file was, or empty.
+    /// With the answer to a start: which Windows program a file was, or empty. With [`Answer::Opener`]: which one it is.
     called: AppId,
 }
 
@@ -68,6 +71,9 @@ enum Answer {
     Listed,
     Start(Outcome),
     Removed(Outcome, Name),
+    /// Nothing: there is none.
+    Opener(Option<Name>),
+    Forgotten,
 }
 
 struct Shared<T>(UnsafeCell<T>);
@@ -78,6 +84,7 @@ unsafe impl<T> Sync for Shared<T> {}
 static SLOT: Shared<Slot> = Shared(UnsafeCell::new(Slot {
     start: None,
     remove: None,
+    opener: None,
     icons: false,
     list: 0,
     answer: None,
@@ -97,6 +104,10 @@ pub enum Done {
     Start(Outcome, Name),
     /// An app is removed, or not.
     Removed(Outcome, Name),
+    /// The Windows program that opens a file, which [`Worker::called`] says the id of, if there is one.
+    Opener(Option<Name>),
+    /// Nothing to tell.
+    Forgotten,
 }
 
 pub struct Worker {
@@ -112,9 +123,11 @@ pub struct Worker {
     next: Option<Start>,
     /// This app is to be removed.
     remove: Option<(AppId, Name)>,
+    /// This is to be looked up, or forgotten.
+    opener: Option<(Ending, bool)>,
     /// The name of the app that was asked for last.
     name: Name,
-    /// After [`Done::Start`]: which Windows program the file was, or empty.
+    /// After [`Done::Start`]: which Windows program the file was, or empty. After [`Done::Opener`]: which one it is.
     pub called: AppId,
 }
 
@@ -145,6 +158,7 @@ impl Worker {
             icons: false,
             next: None,
             remove: None,
+            opener: None,
             name: Name::EMPTY,
             called: AppId::EMPTY,
         })
@@ -162,6 +176,18 @@ impl Worker {
         self.go_on()
     }
 
+    /// Which Windows program opens files with this ending?
+    pub fn find_opener(&mut self, ending: Ending) -> Result<(), Error> {
+        self.opener = Some((ending, false));
+        self.go_on()
+    }
+
+    /// No Windows program opens them from now on.
+    pub fn forget_opener(&mut self, ending: Ending) -> Result<(), Error> {
+        self.opener = Some((ending, true));
+        self.go_on()
+    }
+
     /// Start the app `id`. `windows`: its way to ask for windows. One that still waits for its turn is not started.
     pub fn launch(
         &mut self,
@@ -172,6 +198,18 @@ impl Worker {
     ) -> Result<(), Error> {
         let name = Name::clean(name).unwrap_or(Name::EMPTY);
         self.launch_with(id, None, name, layout, windows)
+    }
+
+    /// Have the Windows program `id` open `file`, also if it runs since before.
+    pub fn open_with(
+        &mut self,
+        id: &str,
+        name: Name,
+        file: OwnedHandle,
+        layout: &'static str,
+        windows: OwnedHandle,
+    ) -> Result<(), Error> {
+        self.launch_with(id, Some(file), name, layout, windows)
     }
 
     /// As [`Self::launch`], for the program in `file`, which is not installed. `for_windows`: Wine starts it.
@@ -206,7 +244,8 @@ impl Worker {
 
     /// Hand the worker what waits, a start first. After each [`Self::complete`], when the menu has the new list.
     pub fn go_on(&mut self) -> Result<(), Error> {
-        let has_work = self.next.is_some() || self.remove.is_some() || self.look || self.icons;
+        let is_asked = self.next.is_some() || self.remove.is_some() || self.opener.is_some();
+        let has_work = is_asked || self.look || self.icons;
         if self.busy || !has_work {
             return Ok(());
         }
@@ -217,7 +256,11 @@ impl Worker {
             Some(_) => None,
             None => self.remove.take(),
         };
-        if slot.start.is_none() && slot.remove.is_none() {
+        slot.opener = match (&slot.start, &slot.remove) {
+            (None, None) => self.opener.take(),
+            _ => None,
+        };
+        if slot.start.is_none() && slot.remove.is_none() && slot.opener.is_none() {
             slot.icons = !core::mem::take(&mut self.look);
             // A new list says itself whether icons are missing.
             self.icons = false;
@@ -252,6 +295,11 @@ impl Worker {
                 Done::Start(outcome, self.name)
             }
             Answer::Removed(outcome, name) => Done::Removed(outcome, name),
+            Answer::Opener(name) => {
+                self.called = slot.called;
+                Done::Opener(name)
+            }
+            Answer::Forgotten => Done::Forgotten,
         };
         Some(done)
     }
@@ -273,16 +321,27 @@ extern "C" fn worker_main(arg: u64) -> ! {
             fence(Ordering::Acquire);
             // SAFETY: the desktop has handed the slot over with its signal.
             let slot = unsafe { &mut *SLOT.0.get() };
-            slot.answer = Some(match (slot.start.take(), slot.remove.take()) {
-                (Some(start), _) => {
+            let asked = (slot.start.take(), slot.remove.take(), slot.opener.take());
+            slot.answer = Some(match asked {
+                (Some(start), ..) => {
                     let (outcome, id) = launch(Endpoint(apps), start);
                     slot.called = id;
                     Answer::Start(outcome)
                 }
-                (None, Some((id, name))) => {
+                (None, Some((id, name)), _) => {
                     Answer::Removed(remove(Endpoint(apps), id.as_str()), name)
                 }
-                (None, None) => {
+                (None, None, Some((ending, true))) => {
+                    opener(Endpoint(apps), Request::Forget { ending });
+                    Answer::Forgotten
+                }
+                (None, None, Some((ending, false))) => {
+                    let found = opener(Endpoint(apps), Request::Opener { ending });
+                    let (id, name) = found.unzip();
+                    slot.called = id.unwrap_or(AppId::EMPTY);
+                    Answer::Opener(name)
+                }
+                (None, None, None) => {
                     // SAFETY: the menu has the other one, which nobody writes to.
                     let (list, shown) = unsafe {
                         let [list, shown] = [slot.list, 1 - slot.list].map(|i| LISTS[i].0.get());
@@ -402,6 +461,12 @@ fn launch(apps: Endpoint, start: Start) -> (Outcome, AppId) {
             language,
             layout,
         },
+        Some(_) if id != WINE => Request::OpenWith {
+            colours,
+            language,
+            layout,
+            id,
+        },
         Some(_) => Request::Open {
             colours,
             language,
@@ -420,6 +485,14 @@ fn launch(apps: Endpoint, start: Start) -> (Outcome, AppId) {
     let outcome = answer.and_then(|(len, _)| decode_outcome(&buf[..len]).ok());
     let (outcome, id) = outcome.unwrap_or((Outcome::Failed, ""));
     (outcome, AppId::new(id))
+}
+
+/// Ask with a request that is answered with an app, or with nothing.
+fn opener(apps: Endpoint, request: Request<'_>) -> Option<(AppId, Name)> {
+    let mut buf = [0; MAX_ENCODED];
+    let (len, _) = ask(apps, request, [None; 2], &mut buf).ok()?;
+    let app = decode_app(&buf[..len]).ok()??;
+    Some((AppId::new(app.id), app.name))
 }
 
 fn remove(apps: Endpoint, id: &str) -> Outcome {

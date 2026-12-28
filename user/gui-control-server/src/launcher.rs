@@ -18,6 +18,8 @@ const RIGHT_SUPER: u16 = 0x15c;
 const ENTER: u16 = 0x01c;
 const ESCAPE: u16 = 0x001;
 const DELETE: u16 = 0x153;
+const UP: u16 = 0x148;
+const DOWN: u16 = 0x150;
 const PAGE_UP: u16 = 0x149;
 const PAGE_DOWN: u16 = 0x151;
 /// Rows one wheel step scrolls the entries.
@@ -87,6 +89,10 @@ pub enum MenuAction {
     Installed(usize),
     /// Remove the Windows program at this place in [`Menu::apps`], with its `C:`.
     Remove(usize),
+    /// Open the file that it was asked about with the Windows program at this place in [`Menu::apps`].
+    OpenWith(usize),
+    /// Open it with this one of Toren's own apps, in [`APPS`].
+    OpenWithOwn(usize),
 }
 
 /// What the menu asks before it does it.
@@ -95,6 +101,8 @@ pub enum Question {
     Power(PowerAction),
     /// Whether to remove the Windows program at this place in [`Menu::apps`].
     Remove(usize),
+    /// Which app opens a file, and from now on others of its type: a Windows program, or this one of Toren's in [`APPS`].
+    Open(Option<usize>),
 }
 
 impl Question {
@@ -103,6 +111,7 @@ impl Question {
         match self {
             Question::Power(_) => 1,
             Question::Remove(_) => 3,
+            Question::Open(_) => 1,
         }
     }
 }
@@ -131,6 +140,8 @@ pub enum Line {
 pub struct Menu {
     pub visible: bool,
     pub confirm: Option<Question>,
+    /// The answer that Enter gives to [`Question::Open`]: a row below what explains it.
+    answer: usize,
     power: bool,
     held_super: u8,
     super_alone: bool,
@@ -170,6 +181,7 @@ impl Menu {
         Self {
             visible: false,
             confirm: None,
+            answer: 0,
             power,
             held_super: 0,
             super_alone: false,
@@ -211,9 +223,11 @@ impl Menu {
         if !is_same {
             self.tree.set_installed(apps.len());
             self.pressed = None;
-            // It was about a program in the old list.
-            if matches!(self.confirm, Some(Question::Remove(_))) {
-                self.confirm = None;
+            match self.confirm {
+                // It was about a program in the old list.
+                Some(Question::Remove(_)) => self.confirm = None,
+                Some(Question::Open(_)) => (self.answer, self.scroll) = (0, 0),
+                _ => {}
             }
             self.cancel_hover();
         }
@@ -252,15 +266,47 @@ impl Menu {
     /// Lines of the right pane: a question or the group's rows.
     fn line_count(&self) -> usize {
         match self.confirm {
-            Some(question) => question.headings() + 2,
+            Some(question) => question.headings() + self.answers(question),
             None => self.tree.row_count(),
         }
     }
 
-    /// The first line shown when `capacity` lines fit. A question is
-    /// never scrolled.
+    /// The rows for the answers to a question.
+    fn answers(&self, question: Question) -> usize {
+        match question {
+            Question::Power(_) | Question::Remove(_) => 2,
+            Question::Open(own) => self.programs().count() + usize::from(own.is_some()) + 1,
+        }
+    }
+
+    /// The Windows programs, as places in [`Self::apps`].
+    fn programs(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.apps.len()).filter(|&app| self.apps.id(app).starts_with(WINDOWS))
+    }
+
+    /// Ask which app opens a file. `own`: the one of Toren's for its type, in [`APPS`]. False: there is nothing to choose from.
+    pub fn ask_opener(&mut self, own: Option<usize>) -> bool {
+        if self.programs().next().is_none() {
+            return false;
+        }
+        self.close();
+        self.open();
+        // The list is new already.
+        self.opened = false;
+        self.confirm = Some(Question::Open(own));
+        self.answer = 0;
+        true
+    }
+
+    /// Whether [`Self::ask_opener`] still waits for an answer.
+    pub fn asks_opener(&self) -> bool {
+        matches!(self.confirm, Some(Question::Open(_)))
+    }
+
+    /// The first line shown when `capacity` lines fit. Of the questions, only
+    /// the one with a list of programs is ever longer than the menu.
     pub fn first_line(&self, capacity: usize) -> usize {
-        if self.confirm.is_some() {
+        if self.confirm.is_some() && !self.asks_opener() {
             return 0;
         }
         self.scroll.min(self.line_count().saturating_sub(capacity))
@@ -271,6 +317,16 @@ impl Menu {
     pub fn fit(&mut self, button: Rect, output: Output) {
         let capacity = self.capacity(button, output);
         self.page = capacity.max(1);
+        if let Some(question) = self.confirm {
+            let row = question.headings() + self.answer;
+            if self.asks_opener() && self.follow && capacity > 0 {
+                // From the first answer the question is in view too.
+                let top = if self.answer == 0 { 0 } else { row };
+                self.scroll = self.scroll.clamp((row + 1).saturating_sub(capacity), top);
+            }
+            self.scroll = self.first_line(capacity);
+            return;
+        }
         if self.tree.group() != self.scroll_group {
             self.scroll_group = self.tree.group();
             self.scroll = 0;
@@ -307,7 +363,8 @@ impl Menu {
             return false;
         }
         let menu = self.menu_rect(button, output);
-        if self.confirm.is_some() || menu.intersect(Rect(cursor.0, cursor.1, 1, 1)).is_none() {
+        let is_fixed = self.confirm.is_some() && !self.asks_opener();
+        if is_fixed || menu.intersect(Rect(cursor.0, cursor.1, 1, 1)).is_none() {
             return true;
         }
         let capacity = self.capacity(button, output);
@@ -363,7 +420,10 @@ impl Menu {
             self.visible,
             self.confirm,
             self.tree.group(),
-            self.tree.row(),
+            match self.asks_opener() {
+                true => Some(self.answer),
+                false => self.tree.row(),
+            },
             self.notice,
             self.scroll,
             self.pressed,
@@ -389,7 +449,11 @@ impl Menu {
 
     /// The rows of the right pane.
     pub fn lines(&self) -> impl Iterator<Item = Line> + '_ {
-        let confirm = self.confirm.map(|question| {
+        let opener = match self.confirm {
+            Some(Question::Open(own)) => Some(self.opener_lines(own)),
+            _ => None,
+        };
+        let confirm = self.confirm.and_then(|question| {
             let (first, more, yes) = match question {
                 Question::Power(PowerAction::PowerOff) => (
                     Line::Heading("menu-power-off-question"),
@@ -413,6 +477,7 @@ impl Menu {
                     )),
                     "menu-remove-confirm",
                 ),
+                Question::Open(_) => return None,
             };
             let answer = |label, selected| Line::Entry {
                 label,
@@ -423,9 +488,9 @@ impl Menu {
                 .into_iter()
                 .flat_map(|(program, files)| [program, files]);
             let headings = core::iter::once(first).chain(more);
-            headings.chain([answer("menu-power-cancel", false), answer(yes, true)])
+            Some(headings.chain([answer("menu-power-cancel", false), answer(yes, true)]))
         });
-        let tree = confirm.is_none().then(|| {
+        let tree = self.confirm.is_none().then(|| {
             let selected = self.tree.row();
             (0..self.tree.row_count())
                 .filter_map(|i| Some((i, self.tree.row_at(i)?)))
@@ -459,7 +524,32 @@ impl Menu {
         confirm
             .into_iter()
             .flatten()
+            .chain(opener.into_iter().flatten())
             .chain(tree.into_iter().flatten())
+    }
+
+    /// The rows of [`Question::Open`].
+    fn opener_lines(&self, own: Option<usize>) -> impl Iterator<Item = Line> + '_ {
+        let programs = self.programs().map(|app| Line::Installed {
+            name: self.apps.name(app),
+            icon: self.apps.icon(app),
+            selected: false,
+        });
+        let own = own.and_then(|index| APPS.get(index)).map(|app| app.label);
+        let others = own.into_iter().chain(["menu-power-cancel"]);
+        let others = others.map(|label| Line::Entry {
+            label,
+            selected: false,
+            missing: false,
+        });
+        let answers = programs.chain(others).enumerate();
+        let answers = answers.map(|(at, mut line)| {
+            if let Line::Installed { selected, .. } | Line::Entry { selected, .. } = &mut line {
+                *selected = at == self.answer;
+            }
+            line
+        });
+        core::iter::once(Line::Heading("menu-open-question")).chain(answers)
     }
 
     /// One trace line for a test that walks the menu by keyboard
@@ -546,6 +636,15 @@ impl Menu {
     /// A choice on the question: after what explains it, the first row cancels and the second confirms.
     fn confirm_row(&mut self, row: usize) -> Option<MenuAction> {
         let question = self.confirm?;
+        if let Question::Open(own) = question {
+            let answer = row.checked_sub(question.headings())?;
+            let program = self.programs().nth(answer).map(MenuAction::OpenWith);
+            let own = own.filter(|_| answer + 2 == self.answers(question));
+            let action = program.or(own.map(MenuAction::OpenWithOwn));
+            // The last one is no. There is nothing behind this question to go back to.
+            self.close();
+            return action;
+        }
         match row.checked_sub(question.headings()) {
             Some(0) => self.confirm = None,
             Some(1) => {
@@ -553,6 +652,7 @@ impl Menu {
                 return Some(match question {
                     Question::Power(action) => MenuAction::Power(action),
                     Question::Remove(app) => MenuAction::Remove(app),
+                    Question::Open(_) => return None,
                 });
             }
             _ => {}
@@ -656,6 +756,17 @@ impl Menu {
                 self.close();
                 None
             }
+            ENTER if self.asks_opener() => self.confirm_row(1 + self.answer),
+            UP | DOWN if let Some(question @ Question::Open(_)) = self.confirm => {
+                self.follow = true;
+                let last = self.answers(question) - 1;
+                self.answer = match event.scancode {
+                    UP => self.answer.checked_sub(1).unwrap_or(last),
+                    _ if self.answer == last => 0,
+                    _ => self.answer + 1,
+                };
+                None
+            }
             ENTER if let Some(question) = self.confirm => self.confirm_row(question.headings() + 1),
             _ if self.confirm.is_some() => None,
             DELETE => {
@@ -731,6 +842,20 @@ impl Menu {
 
     pub fn motion(&mut self, point: Point, button: Rect, output: Output, now: u64, delay: u64) {
         let rect = self.menu_rect(button, output);
+        let is_in = rect.intersect(Rect(point.0, point.1, 1, 1)).is_some();
+        if let Some(question @ Question::Open(_)) = self.confirm
+            && is_in
+            && point.0 >= rect.0 + GROUPS_WIDTH
+            && self.pressed.is_none()
+        {
+            let row = ((point.1 - rect.1) / ROW_HEIGHT) as usize;
+            let row = row + self.first_line(self.capacity(button, output));
+            if let Some(answer) = row.checked_sub(question.headings())
+                && answer < self.answers(question)
+            {
+                self.answer = answer;
+            }
+        }
         if !self.visible
             || self.confirm.is_some()
             || self.pressed.is_some()
@@ -1010,6 +1135,92 @@ mod tests {
         let removed = Some(MenuAction::Remove(0));
         assert_eq!(menu.pointer(row(4), b, o, false), (true, removed));
         assert!(!menu.visible && !menu.right_button(row(0), b, o, true));
+    }
+
+    #[test]
+    fn the_menu_asks_which_app_opens_a_file() {
+        let (b, o) = (Menu::BUTTON, output(tall()));
+        let press = |scancode| KeyEvent {
+            scancode,
+            pressed: true,
+        };
+        let release = |scancode| KeyEvent {
+            scancode,
+            pressed: false,
+        };
+        let ids = ["org.kde.Zoo", "windows.a/A", "windows.b/B"];
+        let mut menu = menu_with(&ids);
+        let names = |menu: &Menu| {
+            let name = |line| match line {
+                Line::Heading(text) | Line::Entry { label: text, .. } => String::from(text),
+                Line::Installed { name, .. } => String::from(name),
+            };
+            menu.lines().map(name).collect::<Vec<_>>()
+        };
+        assert!(menu.ask_opener(Some(1)));
+        assert!(menu.visible && menu.asks_opener() && !menu.opened);
+        let own = APPS[1].label;
+        let all = ["menu-open-question", "A", "B", own, "menu-power-cancel"];
+        assert_eq!(names(&menu), all);
+        assert_eq!(menu.line_count(), all.len());
+        // Down past the last one is the first again.
+        for (downs, action) in [
+            (0, Some(MenuAction::OpenWith(1))),
+            (1, Some(MenuAction::OpenWith(2))),
+            (2, Some(MenuAction::OpenWithOwn(1))),
+            (3, None),
+            (4, Some(MenuAction::OpenWith(1))),
+        ] {
+            assert!(menu.ask_opener(Some(1)));
+            for _ in 0..downs {
+                menu.key(press(DOWN));
+                menu.key(release(DOWN));
+            }
+            assert_eq!(menu.key(press(ENTER)), (true, action));
+            menu.key(release(ENTER));
+            assert!(!menu.visible && !menu.asks_opener());
+        }
+        // Without an app of Toren's, by the mouse. The question itself is no answer.
+        let Rect(x, y, ..) = menu.menu_rect(b, o);
+        let row = |row: u32| Point(x + GROUPS_WIDTH + 4, y + row * ROW_HEIGHT + 8);
+        assert!(menu.ask_opener(None));
+        for (at, action) in [(0, None), (2, Some(MenuAction::OpenWith(2)))] {
+            menu.motion(row(at), b, o, 0, 0);
+            menu.pointer(row(at), b, o, true);
+            assert_eq!(menu.pointer(row(at), b, o, false), (true, action));
+        }
+        assert!(menu.ask_opener(None));
+        menu.key(press(ESCAPE));
+        assert!(!menu.asks_opener());
+        // Nothing to choose from: only Toren's apps, or apps that cannot open a file yet.
+        assert!(!menu_with(&["org.kde.Zoo"]).ask_opener(Some(1)));
+    }
+
+    #[test]
+    fn a_long_list_of_programs_scrolls_in_the_question() {
+        let ids: Vec<_> = (0..60).map(|i| format!("windows.p{i}/P{i:02}")).collect();
+        let ids: Vec<_> = ids.iter().map(String::as_str).collect();
+        // On any screen that is lower than the list, however many apps Toren has of its own.
+        let (b, o) = (Menu::BUTTON, output(600));
+        let mut menu = menu_with(&ids);
+        assert!(menu.ask_opener(None));
+        menu.fit(b, o);
+        assert_eq!(menu.first_line(menu.capacity(b, o)), 0);
+        for up in [UP, UP] {
+            menu.key(KeyEvent {
+                scancode: up,
+                pressed: true,
+            });
+            menu.key(KeyEvent {
+                scancode: up,
+                pressed: false,
+            });
+            menu.fit(b, o);
+        }
+        let first = menu.first_line(menu.capacity(b, o));
+        let seen: Vec<_> = menu.lines().skip(first).take(menu.capacity(b, o)).collect();
+        let is_chosen = |line: &Line| matches!(line, Line::Installed { name, selected: true, .. } if *name == "P59");
+        assert!(first > 0 && seen.iter().any(is_chosen));
     }
 
     #[test]

@@ -46,6 +46,7 @@ menu-power-confirm = Confirm
 menu-remove-question = Remove this program?
 menu-remove-files = All on its C: goes too
 menu-remove-confirm = Remove
+menu-open-question = Open this type with
 
 # Shown when an entry's app is not installed yet.
 # Secure attention view (Ctrl+Alt+Del): the letter in brackets is the key.
@@ -88,6 +89,8 @@ linux-app-running = { $app } is already running
 linux-app-full = { $app } cannot start: four installed apps run already
 linux-app-gone = { $app } is no longer installed
 linux-app-failed = { $app } could not be started
+linux-file-not-opened = { $app } could not be opened
+linux-file-no-app = No app here opens { $app }
 linux-app-removed = { $app } is removed
 linux-app-open = { $app } is open. Close it before you remove it
 linux-app-not-removed = { $app } could not be removed

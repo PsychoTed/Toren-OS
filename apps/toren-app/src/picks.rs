@@ -12,10 +12,11 @@ use toren_gui_proto::{CompositorEvent, ObjectKind, PickEnd, PickRequest, PickTex
 
 /// The request and its extension list, or `None` for an app's bad filter.
 pub(crate) fn request(wanted: &WantedPick) -> Option<(PickRequest, String)> {
-    if wanted.in_app || wanted.start {
-        let request = match wanted.start {
-            true => PickRequest::start_file(),
-            false => PickRequest::open_in_app(),
+    if is_open(wanted) {
+        let request = match (wanted.start, wanted.choose) {
+            (true, _) => PickRequest::start_file(),
+            (_, true) => PickRequest::open_with(),
+            _ => PickRequest::open_in_app(),
         };
         let path = wanted.name.strip_prefix('/').unwrap_or(&wanted.name);
         return valid_path(path).then_some((request, String::new()));
@@ -39,6 +40,11 @@ pub(crate) fn request(wanted: &WantedPick) -> Option<(PickRequest, String)> {
     Some((request, extensions))
 }
 
+/// It is about a file that the app shows, at a path.
+fn is_open(wanted: &WantedPick) -> bool {
+    wanted.in_app || wanted.start || wanted.choose
+}
+
 /// The texts to send. A name no file can have is left out, and a
 /// translated label that is too long is cut, rather than failing the pick.
 pub(crate) fn texts<'a>(wanted: &'a WantedPick, extensions: &'a str) -> PickTexts<'a> {
@@ -47,7 +53,7 @@ pub(crate) fn texts<'a>(wanted: &'a WantedPick, extensions: &'a str) -> PickText
         end -= 1;
     }
     PickTexts {
-        name: if wanted.in_app || wanted.start || (wanted.save && valid_name(&wanted.name)) {
+        name: if is_open(wanted) || (wanted.save && valid_name(&wanted.name)) {
             &wanted.name
         } else {
             ""
@@ -178,6 +184,7 @@ mod tests {
             system: false,
             in_app: false,
             start: false,
+            choose: false,
             save,
             write: save,
             name: String::from("mine.conf"),
@@ -311,6 +318,10 @@ mod tests {
         (open.in_app, open.start, open.name) = (false, true, String::from("Downloads/tool"));
         let (asked, extensions) = request(&open).unwrap();
         assert_eq!(asked, PickRequest::start_file());
+        assert!(asked.valid(&texts(&open, &extensions)));
+        (open.start, open.choose) = (false, true);
+        let (asked, extensions) = request(&open).unwrap();
+        assert_eq!(asked, PickRequest::open_with());
         assert!(asked.valid(&texts(&open, &extensions)));
         assert_eq!(started(CompositorEvent::StateRequested), Ok(()));
         let no_app = CompositorEvent::Rejected(Rejection::NoApp);

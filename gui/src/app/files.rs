@@ -442,6 +442,8 @@ pub struct WantedPick {
     pub in_app: bool,
     /// As `in_app`, but start the file as a program ([`Task::StartFile`](super::Task::StartFile)).
     pub start: bool,
+    /// As `in_app`, but the user chooses the app ([`Task::OpenWith`](super::Task::OpenWith)).
+    pub choose: bool,
     /// Read-write instead of read only. Always set for a save.
     pub write: bool,
     /// The suggested name of a save, as the app gave it.
@@ -449,6 +451,22 @@ pub struct WantedPick {
     /// The filter's label, empty without a filter.
     pub label: String,
     pub extensions: &'static [&'static str],
+}
+
+impl WantedPick {
+    /// One that asks for nothing yet.
+    pub(super) const NONE: Self = Self {
+        save: false,
+        home: false,
+        system: false,
+        in_app: false,
+        start: false,
+        choose: false,
+        write: false,
+        name: String::new(),
+        label: String::new(),
+        extensions: &[],
+    };
 }
 
 /// A name that somebody else chose, as an app shows it: characters that draw nothing or reorder

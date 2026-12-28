@@ -154,7 +154,7 @@ mod title;
 
 #[cfg(target_os = "none")]
 mod target {
-    use super::compositor::{Client, Compositor, CopyResult, PixelTransport, Wish};
+    use super::compositor::{Client, Compositor, CopyResult, PixelTransport, ProgramKind, Wish};
     use super::connections::{
         APP_ENDED, ConnectionStatus, INPUT_READY, INSTALLED_READY, LAUNCH_READY, POWERBOX_READY,
         RESERVED, SessionError, THEME_READY, UNLOCK_READY, WIFI_READY, WINDOWS_READY, endpoint_bit,
@@ -165,10 +165,12 @@ mod target {
     use super::display::Display;
     use super::dock::Entry;
     use super::input::{Keyboard, Update, drain_batch};
+    use super::installed::AppId;
     use super::installed_worker::{Done as InstalledDone, Worker as InstalledWorker};
     use super::launch_focus::{CommandWindows, LaunchFocus};
     use super::launch_worker::Worker;
     use super::launcher::{Menu, MenuAction};
+    use super::picker::Step;
     use super::pixels::{BYTES, DAMAGE, Pixels, ROW};
     use super::placement::{Action, Frame, HEIGHT, Placement, Point, Refit, Side, TITLE, WIDTH};
     use super::pointer::{At, Deliveries};
@@ -190,10 +192,12 @@ mod target {
         Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, ReplyToken,
         clock_get, debug_write, input_bind, input_read, rights, startup::Startup,
     };
-    use toren_gui_proto::installed::{self, Outcome as InstalledOutcome, WINE};
+    use toren_gui_proto::installed::{
+        self, Ending, Name, Outcome as InstalledOutcome, WINDOWS as WINDOWS_ID, WINE, own_id,
+    };
     use toren_gui_proto::{
-        ClientEvent, ClientMessage, CompositorEvent, Damage, Output, PointerButton, Rejection,
-        SizeSpec, Title, WindowAction, WindowState,
+        ClientEvent, ClientMessage, CompositorEvent, Damage, Output, PickKind, PointerButton,
+        Rejection, SizeSpec, Title, WindowAction, WindowState,
     };
     use toren_keymap::Layout;
     use toren_settings::AutoHide as AutoHideMode;
@@ -449,6 +453,9 @@ mod target {
             }),
             launch_focus: LaunchFocus::default(),
             started: super::installed::Started::EMPTY,
+            start_ticket: 0,
+            start_opens: false,
+            document: None,
             started_from: [None; 8],
             command_windows: CommandWindows::default(),
             commands: 0,
@@ -657,6 +664,10 @@ mod target {
         let compositor = &raw mut COMPOSITOR;
         let mut service = (unsafe { &mut *compositor }, pixels);
         service.0.picker().set_can_start(installed.is_some());
+        let has_menu = service.1.managed.as_ref().is_some_and(|m| m.menu.is_some());
+        // Until there is a list of them.
+        let has_programs = installed.is_some() && has_menu;
+        service.0.picker().set_has_programs(has_programs);
         if service.1.store.is_some() && service.1.managed.is_some() {
             // Placement keeps every window within its own limits and the
             // buffer limit; a full-screen window is the largest of them.
@@ -1485,6 +1496,24 @@ mod target {
                                 pixels.repaint_managed(rect)?;
                             }
                         }
+                        if let Some(MenuAction::OpenWithOwn(app)) = menu_action {
+                            let path = compositor.picker().opening().map(|(_, path)| path);
+                            if let Some(ending) = path.and_then(Ending::of)
+                                && let Some(installed) = installed.as_mut()
+                            {
+                                installed.forget_opener(ending)?;
+                            }
+                            compositor.picker().set_step(Step::Start(app));
+                        }
+                        if let Some(MenuAction::OpenWith(app)) = menu_action
+                            && let Some(managed) = pixels.managed.as_deref_mut()
+                            && let Some(apps) = managed.menu.as_ref().map(|menu| menu.apps)
+                            && let Some(commands) = commands.as_ref()
+                            && let Some(name) = Name::clean(apps.name(app))
+                        {
+                            let id = AppId::new(apps.id(app));
+                            open_with(commands, managed, compositor.picker(), id, name)?;
+                        }
                         if let Some(installed) = installed.as_mut()
                             && let Some(managed) = pixels.managed.as_deref_mut()
                             && let Some(menu) = managed.menu.as_mut()
@@ -1505,6 +1534,7 @@ mod target {
                                 let id = apps.id(app);
                                 managed.launch_focus.installed(ticket);
                                 managed.started.start(ticket, id);
+                                (managed.start_ticket, managed.start_opens) = (ticket, false);
                                 installed.launch(id, apps.name(app), layout, windows)?;
                             }
                         }
@@ -1542,9 +1572,37 @@ mod target {
                         notification.signal(INPUT_READY)?;
                     }
                 }
-                // A file from Files: start the app for its type. While another
+                // A file from Files: which app is it for?
+                if let Some((step, path)) = compositor.picker().opening() {
+                    let next = match (step, installed.as_mut()) {
+                        (Step::Look, Some(installed)) => match Ending::of(path) {
+                            Some(ending) => {
+                                installed.find_opener(ending)?;
+                                Some(Step::Looks)
+                            }
+                            None => Some(Step::List),
+                        },
+                        (Step::List, Some(installed)) => {
+                            installed.look()?;
+                            Some(Step::Lists)
+                        }
+                        (Step::Asks, _) => {
+                            let managed = pixels.managed.as_deref();
+                            let menu = managed.and_then(|managed| managed.menu.as_ref());
+                            if !menu.is_some_and(|menu| menu.asks_opener()) {
+                                compositor.picker().cancel_opening();
+                            }
+                            None
+                        }
+                        _ => None,
+                    };
+                    if let Some(next) = next {
+                        compositor.picker().set_step(next);
+                    }
+                }
+                // Start Toren's app for its type. While another
                 // app starts, it waits.
-                if let Some(index) = compositor.picker().opening()
+                if let Some((Step::Start(index), _)) = compositor.picker().opening()
                     && let Some(managed) = pixels.managed.as_deref_mut()
                     && managed.launch.is_none()
                 {
@@ -1571,8 +1629,26 @@ mod target {
                 }
                 // A program from a file: the user said yes, or it could not be asked.
                 if let Some(program) = compositor.take_program() {
-                    let (name, for_windows) = (program.name, program.for_windows);
-                    if let Some(file) = program.file
+                    let (name, for_windows) = (program.name, program.kind == ProgramKind::Windows);
+                    if let ProgramKind::Document(_) = program.kind {
+                        let managed = pixels.managed.as_deref_mut();
+                        if let Some(file) = program.file
+                            && let Some(installed) = installed.as_mut()
+                            && let Some(managed) = managed
+                            && let Some(document) = managed.document.take()
+                        {
+                            let id = document.id.as_str();
+                            managed.launch_focus.installed(document.ticket);
+                            managed.started.start(document.ticket, id);
+                            (managed.start_ticket, managed.start_opens) = (document.ticket, true);
+                            let layout = linux_layout(layout);
+                            let windows = document.windows;
+                            installed.open_with(id, document.name, file, layout, windows)?;
+                        } else {
+                            let paint = !trusted.get();
+                            pixels.notify("linux-file-not-opened", name.as_str(), paint)?;
+                        }
+                    } else if let Some(file) = program.file
                         && let Some(installed) = installed.as_mut()
                         && let Some(managed) = pixels.managed.as_deref_mut()
                         && let Some(commands) = commands.as_ref()
@@ -1584,6 +1660,7 @@ mod target {
                         };
                         let (ticket, windows) = new_command(commands, managed, kind)?;
                         managed.launch_focus.installed(ticket);
+                        (managed.start_ticket, managed.start_opens) = (ticket, false);
                         if for_windows {
                             managed.started.start(ticket, WINE);
                         }
@@ -1688,25 +1765,87 @@ mod target {
                 {
                     match installed.complete() {
                         Some(InstalledDone::List(apps)) => {
+                            compositor.picker().set_has_programs(apps.has_programs());
                             pixels.show_installed(apps, !trusted.get())?;
+                            if let Some((Step::Lists, path)) = compositor.picker().opening() {
+                                let own = super::apps::opener(path);
+                                let next = match own {
+                                    // Nothing is asked behind the secure attention view.
+                                    _ if trusted.get() => None,
+                                    _ if pixels.ask_opener(own)? => Some(Step::Asks),
+                                    own => own.map(Step::Start),
+                                };
+                                if let Some(next) = next {
+                                    compositor.picker().set_step(next);
+                                } else {
+                                    let name = path.rsplit('/').next().unwrap_or_default();
+                                    let paint = !trusted.get();
+                                    pixels.notify("linux-file-no-app", name, paint)?;
+                                    compositor.picker().cancel_opening();
+                                }
+                            }
                         }
+                        Some(InstalledDone::Opener(found)) => {
+                            if let Some((Step::Looks, path)) = compositor.picker().opening() {
+                                let own = super::apps::opener(path);
+                                if let Some(name) = found
+                                    && let Some(managed) = pixels.managed.as_deref_mut()
+                                    && let Some(commands) = commands.as_ref()
+                                {
+                                    let picker = compositor.picker();
+                                    open_with(commands, managed, picker, installed.called, name)?;
+                                } else {
+                                    let next = own.map_or(Step::List, Step::Start);
+                                    compositor.picker().set_step(next);
+                                }
+                                // The next pass goes on with it.
+                                notification.signal(INPUT_READY)?;
+                            }
+                        }
+                        Some(InstalledDone::Forgotten) => {}
                         Some(InstalledDone::Start(outcome, name)) => {
                             compositor.picker().set_can_start(true);
+                            if installed.called.as_str().starts_with(WINDOWS_ID) {
+                                // It may install more, which the next list has.
+                                compositor.picker().set_has_programs(true);
+                            }
                             if let Some(managed) = pixels.managed.as_deref_mut() {
                                 managed.started.is_called(installed.called.as_str());
+                                let started =
+                                    [InstalledOutcome::Started, InstalledOutcome::Preparing];
+                                if !started.contains(&outcome) {
+                                    let ticket = managed.start_ticket;
+                                    managed.started.ended(ticket);
+                                    // Nobody has the file that it was to open.
+                                    let app = super::picker::AppIdentity::installed(ticket);
+                                    compositor.picker().app_exited(app.instance);
+                                }
                             }
+                            let latest = pixels.managed.as_deref();
+                            let latest = latest.map_or("", |managed| managed.started.latest());
+                            let latest = AppId::new(latest);
                             if outcome == InstalledOutcome::Passed
                                 && let Some(managed) = pixels.managed.as_deref_mut()
                             {
+                                let opens = managed.start_opens;
                                 match managed.started.ran_before() {
                                     Some(ticket) => managed.launch_focus.installed(ticket),
                                     None => managed.launch_focus.cancel(),
                                 }
+                                // Many programs show another file in the window that they have. If a new one comes, it
+                                // gets the focus then.
+                                if opens {
+                                    pixels.bring_forward(latest)?;
+                                }
+                            }
+                            let is_shown = outcome == InstalledOutcome::Running
+                                && pixels.bring_forward(latest)?;
+                            if is_shown && let Some(managed) = pixels.managed.as_deref_mut() {
+                                managed.launch_focus.cancel();
                             }
                             let message = super::installed::message(outcome);
                             if let Some(message) = message
-                                && !(outcome == InstalledOutcome::Running
-                                    && pixels.bring_forward()?)
+                                && !is_shown
                             {
                                 // The windows of one that starts later are still what the user asked for.
                                 if outcome != InstalledOutcome::Preparing {
@@ -2214,6 +2353,11 @@ mod target {
                     .unwrap_or(toren_gui_proto::PickTexts::NONE);
                 let installed = pixels.managed.as_ref().filter(|_| job.id.is_empty());
                 let (id, label) = match installed {
+                    Some(managed) if job.request.kind == PickKind::OpenInApp => {
+                        let document = managed.document.as_ref();
+                        let id = document.map_or("", |document| document.id.as_str());
+                        managed.named_app(own_id(id))
+                    }
                     Some(managed) => managed.installed_app(job.client as usize),
                     None => (job.id, super::i18n::text(job.label)),
                 };
@@ -2319,6 +2463,37 @@ mod target {
         Ok((ticket, own))
     }
 
+    /// A Windows program that is to open a file.
+    struct Document {
+        id: AppId,
+        name: Name,
+        /// Of its windows, if it does not run since before.
+        ticket: u64,
+        windows: OwnedHandle,
+    }
+
+    /// Have the Windows program `id` open the file from Files. The powerbox gives it that file, and then it starts, or opens
+    /// it if it runs since before.
+    fn open_with(
+        commands: &OwnedHandle,
+        managed: &mut Managed,
+        picker: &mut super::picker::Picker,
+        id: AppId,
+        name: Name,
+    ) -> Result<(), Error> {
+        let (ticket, windows) = new_command(commands, managed, 0)?;
+        // It keeps the file until it has ended.
+        let owner = managed.started.running(id.as_str()).unwrap_or(ticket);
+        let document = Document {
+            id,
+            name,
+            ticket,
+            windows,
+        };
+        managed.document = picker.open_in_program(owner).then_some(document);
+        Ok(())
+    }
+
     /// Its first window gets the focus if the user has just typed the command.
     fn start_command(
         commands: &OwnedHandle,
@@ -2393,6 +2568,7 @@ mod target {
             if request == Ok(Request::Ended) && ticket != 0 {
                 let app = super::picker::AppIdentity::installed(ticket);
                 picker.app_exited(app.instance);
+                managed.started.ended(ticket);
             }
             let reserved = managed.launch;
             let slot = super::linux::free_slot(managed.linux, |slot| {
@@ -3482,6 +3658,12 @@ mod target {
         launch_focus: LaunchFocus,
         /// Which windows are of installed apps.
         started: super::installed::Started,
+        /// The ticket of the latest start.
+        start_ticket: u64,
+        /// It was to open a file.
+        start_opens: bool,
+        /// The Windows program that is to open a file, until the powerbox has given that.
+        document: Option<Document>,
         /// The terminal window, or the window of the same command, that gets
         /// the focus back when the window of a Linux program closes that got
         /// it from there.
@@ -3548,7 +3730,10 @@ mod target {
         fn installed_app(&self, slot: usize) -> (&str, &str) {
             // The dot is what tells them from Toren's own apps, for the powerbox.
             let id = self.started.app(slot).filter(|id| id.contains('.'));
-            let id = id.unwrap_or_default();
+            self.named_app(id.unwrap_or_default())
+        }
+
+        fn named_app<'a>(&'a self, id: &'a str) -> (&'a str, &'a str) {
             let apps = self.menu.as_ref().map(|menu| menu.apps);
             // One that was removed runs on, but is not in the menu any more. A Windows program without an installer never was: it
             // is called as its file was.
@@ -4580,12 +4765,12 @@ mod target {
             self.notify(super::app_end::MESSAGE, label, paint)
         }
 
-        /// Show the window of the installed app that the user asked for last. False: it has none.
-        fn bring_forward(&mut self) -> Result<bool, Error> {
+        /// Show the window of the installed app with this id. False: it has none.
+        fn bring_forward(&mut self, id: AppId) -> Result<bool, Error> {
             let Some(managed) = self.managed.as_deref_mut() else {
                 return Ok(false);
             };
-            let windows = managed.started.windows(managed.started.latest());
+            let windows = managed.started.windows(id.as_str());
             let has = |slot: usize| windows & (1 << slot) != 0 && managed.layout.has_window(slot);
             let Some(slot) = managed
                 .layout
@@ -4596,7 +4781,6 @@ mod target {
             else {
                 return Ok(false);
             };
-            managed.launch_focus.cancel();
             let front = managed.layout.focus();
             if front.is_some_and(|front| managed.trusted & (1 << front) != 0) {
                 // A system dialog stays in front.
@@ -4644,6 +4828,25 @@ mod target {
         }
 
         /// Show a notice about an app for a while.
+        /// Have the Apps menu ask which app opens a file ([`Menu::ask_opener`]).
+        fn ask_opener(&mut self, own: Option<usize>) -> Result<bool, Error> {
+            let Some(managed) = self.managed.as_deref_mut() else {
+                return Ok(false);
+            };
+            let Some(menu) = managed.menu.as_mut().filter(|menu| menu.apps.len() != 0) else {
+                return Ok(false);
+            };
+            if !menu.ask_opener(own) {
+                return Ok(false);
+            }
+            let (button, output) = (managed.desktop.apps_rect(), managed.desktop.output());
+            menu.fit(button, output);
+            let rect = menu.menu_rect(button, output);
+            self.repaint_managed(button)?;
+            self.repaint_managed(rect)?;
+            Ok(true)
+        }
+
         fn notify(&mut self, message: &'static str, app: &str, paint: bool) -> Result<(), Error> {
             self.show_notice(message, app, super::app_end::NOTICE_NS, paint)
         }

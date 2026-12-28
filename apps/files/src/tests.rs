@@ -1379,7 +1379,14 @@ fn a_secondary_click_opens_the_commands() {
     assert_eq!(window.selected().as_deref(), Some("b.txt"));
     assert_eq!(
         window.items(),
-        ["Start locked in…", "Rename", "Cut", "Copy", "Delete"]
+        [
+            "Open with…",
+            "Start locked in…",
+            "Rename",
+            "Cut",
+            "Copy",
+            "Delete"
+        ]
     );
     window.choose("Cut");
     window.secondary(None);
@@ -1390,9 +1397,9 @@ fn a_secondary_click_opens_the_commands() {
     // The keyboard opens the same menu.
     window.select("b.txt");
     window.tap(MENU);
-    window.tap(DOWN);
-    window.tap(DOWN);
-    window.tap(DOWN);
+    for _ in 0..4 {
+        window.tap(DOWN);
+    }
     window.tap(ENTER);
     assert_eq!(window.status(), "“b.txt” is copied when you paste it.");
     // One button reaches all of them.
@@ -1400,6 +1407,7 @@ fn a_secondary_click_opens_the_commands() {
     assert_eq!(
         window.items(),
         [
+            "Open with…",
             "Start locked in…",
             "Rename",
             "Cut",
@@ -1427,7 +1435,7 @@ fn a_program_is_started_by_its_command_alone() {
     // A folder is no program.
     window.select("Documents");
     window.click("Menu");
-    assert_eq!(window.items()[0], "(Start locked in…)");
+    assert_eq!(window.items()[..2], ["(Open with…)", "(Start locked in…)"]);
 }
 
 /// The question that comes is the system's. Enter and a double click are the same here.
@@ -1447,7 +1455,16 @@ fn a_windows_program_is_asked_about_when_it_is_opened() {
     }
     window.select("a.txt");
     window.click("Menu");
-    assert_eq!(window.items()[0], "Start locked in…");
+    assert_eq!(window.items()[..2], ["Open with…", "Start locked in…"]);
+    window.choose("Open with…");
+    let wanted = window.ui.take_pick().unwrap();
+    assert!(wanted.choose && !wanted.start && !wanted.in_app && !wanted.write);
+    assert_eq!(wanted.name, "a.txt");
+    window.ui.set_opened_in_app(Ok(()));
+    // One that Wine starts is not for another app.
+    window.select("npp Setup.EXE");
+    window.click("Menu");
+    assert_eq!(window.items()[0], "(Open with…)");
 }
 
 #[test]

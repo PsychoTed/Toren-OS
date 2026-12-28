@@ -7,7 +7,7 @@
 //!
 //! What an app writes goes to the system's log. Nobody types to it: its input is at its end.
 
-use super::apps::{App as Installed, FOLDER, KIND, own_folder};
+use super::apps::{App as Installed, FOLDER, KIND, PickKey, bring, own_folder};
 use super::linux::{
     Arguments, Desktop, Failed, Keyboard, MEMORY_TIME, ProgramInput, Programs, ask, open_tree,
     protocol, read_file,
@@ -17,11 +17,12 @@ use libtoren::wire::MAX_MESSAGE;
 use libtoren::{
     Deadline, Endpoint, Error, ExitStatus, Handle, KILL_ON_CLOSE, Message, Notification,
     OwnedHandle, SpawnGrant, clock_get, debug_write, flags, launch, mem_create, mem_map,
-    process_bind, process_spawn, process_status, rights, startup::Startup, thread_create, window,
+    process_bind, process_spawn, process_status, random_fill, rights, startup::Startup,
+    thread_create, window,
 };
 use toren_gui_proto::installed::{
-    App, Colours, ICON_BYTES, ID, LAYOUT, Language, MAX_ENCODED, Name, Outcome, Request, WINDOWS,
-    WINE, encode_app, encode_icon, encode_outcome,
+    App, Colours, Ending, ICON_BYTES, ID, LAYOUT, Language, MAX_ENCODED, Name, Outcome, Request,
+    WINDOWS, WINE, encode_app, encode_icon, encode_outcome,
 };
 
 /// The most apps that it runs at a time: as many as there can be windows of Linux programs.
@@ -31,6 +32,8 @@ const DECODER: &str = "image-decoder";
 const ICON_FILE: u64 = 512 * 1024;
 /// The longest that the decoder may take for one.
 const ICON_TIME: u64 = 5_000_000_000;
+/// For an app that is no Windows program: nobody has this one.
+const NO_KEY: PickKey = [0; 16];
 /// The bit for requests, which nothing else in this process uses: there are no keys.
 const REQUESTS: u64 = KEYS;
 
@@ -64,6 +67,8 @@ enum What<'a> {
     Open(OwnedHandle, Name),
     /// The program in this file.
     File(OwnedHandle),
+    /// The Windows program with this id, and a file of the user's for it to open.
+    With(&'a str, OwnedHandle),
 }
 
 /// How the desktop wants it to look and to speak.
@@ -105,8 +110,9 @@ impl Words {
     reason = "there is no heap, and room for all four"
 )]
 enum State {
-    /// With where the programs read how much memory there is, and Wine which program to start next.
-    Runs(Programs, ProgramInput),
+    /// With where the programs read how much memory there is, and Wine which program to start next. And for a Windows program,
+    /// the key that brings files to it.
+    Runs(Programs, ProgramInput, PickKey),
     /// A Windows program, until there is a `C:` for new ones: the line that starts it.
     Waits(Arguments, Words),
 }
@@ -131,7 +137,7 @@ struct Apps {
 impl Apps {
     fn running(&self) -> impl Iterator<Item = (&Programs, &ProgramInput)> {
         let own = self.places.iter().flatten().filter_map(|app| {
-            let State::Runs(programs, input) = &app.state else {
+            let State::Runs(programs, input, _) = &app.state else {
                 return None;
             };
             Some((programs, input))
@@ -283,7 +289,7 @@ impl Shell {
     /// a `C:` start when Wine has made it.
     fn end(&mut self, apps: &mut Apps) {
         for place in &mut apps.places {
-            let ended = |app: &Running| matches!(&app.state, State::Runs(p, _) if has_ended(p));
+            let ended = |app: &Running| matches!(&app.state, State::Runs(p, ..) if has_ended(p));
             if place.as_ref().is_some_and(ended)
                 && let Some(app) = place.take()
             {
@@ -301,8 +307,8 @@ impl Shell {
             let State::Waits(line, words) = &app.state else {
                 continue;
             };
-            match self.start_windows(app.id.as_str(), line, words, app.windows.handle()) {
-                Ok((programs, input)) => app.state = State::Runs(programs, input),
+            match self.start_windows(app.id.as_str(), Some(line), words, app.windows.handle()) {
+                Ok(state) => app.state = state,
                 Err(_) => {
                     let _ = debug_write("apps: a Windows program got no C: and did not start\n");
                     if let Some(app) = place.take() {
@@ -361,6 +367,33 @@ impl Shell {
                     let what = file.map_or(What::App(""), |file| What::Open(file, name));
                     let (outcome, id) = self.start_for_desktop(apps, what, words, windows);
                     encode_outcome(outcome, id.as_str(), &mut out)
+                }
+                Ok(Request::OpenWith {
+                    colours,
+                    language,
+                    layout,
+                    id,
+                }) => {
+                    let words = Words::new(language, layout, colours);
+                    let what = file.map_or(What::App(""), |file| What::With(id, file));
+                    let (outcome, id) = self.start_for_desktop(apps, what, words, windows);
+                    encode_outcome(outcome, id.as_str(), &mut out)
+                }
+                Ok(Request::Opener { ending }) => {
+                    let found = self.opener(ending).ok().flatten();
+                    let app = found.as_ref().map(|(id, name)| App {
+                        next: 0,
+                        id: id.as_str(),
+                        name: *name,
+                    });
+                    encode_app(app, &mut out)
+                }
+                Ok(Request::Forget { ending }) => {
+                    // At worst it is still remembered, which the user sees the next time.
+                    let _ = self
+                        .tfs
+                        .map(|tfs| wine::Programs::open(tfs)?.set_opener(ending, None));
+                    encode_app(None, &mut out)
                 }
                 Ok(Request::StartFile {
                     colours,
@@ -433,6 +466,14 @@ impl Shell {
             }
             None => encode_app(None, out),
         }
+    }
+
+    /// The Windows program that opens files with this ending.
+    #[inline(never)]
+    fn opener(&self, ending: Ending) -> Result<Option<(Arguments, Name)>, Failed> {
+        // Without Wine it cannot.
+        self.find_app(WINE)?;
+        wine::Programs::open(self.tfs.ok_or(Error::CapDenied)?)?.opener(ending)
     }
 
     /// The app's icon, for the desktop to read.
@@ -555,10 +596,12 @@ impl Shell {
         let is_same = |app: &&mut Running| !id.is_empty() && app.id.as_str() == id.as_str();
         if let Some(app) = running.find(is_same) {
             let outcome = match (&mut app.state, line) {
-                (State::Runs(_, input), Some(line)) => match input.say(line.as_str()) {
-                    Ok(true) => Outcome::Passed,
-                    _ => Outcome::Failed,
-                },
+                (state @ State::Runs(..), Some(line)) => {
+                    match self.say(state, &line, document(&what)) {
+                        Ok(()) => Outcome::Passed,
+                        Err(why) => outcome(why, &what),
+                    }
+                }
                 _ => Outcome::Running,
             };
             return (outcome, said);
@@ -572,6 +615,13 @@ impl Shell {
         };
         let own = windows.handle();
         let state = match (&what, line) {
+            (What::With(..), Some(line)) => {
+                let state = self.start_windows(id.as_str(), None, &words, own);
+                state.and_then(|mut state| {
+                    self.say(&mut state, &line, document(&what))?;
+                    Ok(state)
+                })
+            }
             (_, Some(line)) => self.windows_state(&mut apps.making, id, line, words, own),
             (What::File(file), None) => {
                 self.start_file(file.handle(), number, words.desktop(own, self.font))
@@ -591,12 +641,42 @@ impl Shell {
         }
     }
 
+    /// Have the Windows programs that run in `state` start one more: the line for it, and what it is to open. That program is
+    /// from now on the one for files with the same ending.
+    #[inline(never)]
+    fn say(
+        &self,
+        state: &mut State,
+        line: &Arguments,
+        document: Option<(&str, Handle)>,
+    ) -> Result<(), Failed> {
+        let State::Runs(_, input, key) = state else {
+            return Err(Error::InvalidArgument.into());
+        };
+        let line = match document {
+            None => input.say(line.as_str())?,
+            Some((id, file)) => {
+                let (number, ending) = bring(file, key)?;
+                let program = line.as_str().trim_end();
+                let line = super::apps::text(format_args!("{program}\t{number}\n"))?;
+                let said = input.say(line.as_str())?;
+                if let (Some(tfs), Some(ending)) = (self.tfs, ending) {
+                    // The user is asked again then.
+                    let _ = wine::Programs::open(tfs)?.set_opener(ending, Some(id));
+                }
+                said
+            }
+        };
+        line.then_some(()).ok_or(Error::WouldBlock.into())
+    }
+
     /// The id and the line for Wine, if it is a Windows program.
     #[inline(never)]
     fn windows_program(&self, what: &What<'_>) -> Result<Option<(Id, Arguments)>, Failed> {
         let (file, id) = match what {
             What::Open(file, name) => (Some((file, name)), ""),
             What::App(id) if id.starts_with(WINDOWS) => (None, *id),
+            What::With(id, _) => (None, *id),
             _ => return Ok(None),
         };
         // Before the user waits for a copy that nobody can open.
@@ -628,8 +708,7 @@ impl Shell {
         let programs = wine::Programs::open(tfs)?;
         let own = id.as_str().strip_prefix(WINDOWS).unwrap_or_default();
         if programs.is_ready(own)? || programs.has_new(version)? {
-            let (programs, input) = self.start_windows(id.as_str(), &line, &words, windows)?;
-            return Ok(State::Runs(programs, input));
+            return self.start_windows(id.as_str(), Some(&line), &words, windows);
         }
         drop(programs);
         if making.is_none() {
@@ -640,21 +719,22 @@ impl Shell {
                 own: folder.as_str(),
                 args: args.as_str(),
                 begin: None,
+                picks: None,
             };
-            *making = Some(self.start_with(app, None, words.desktop(windows, self.font))?);
+            *making = Some(self.start_with(app, words.desktop(windows, self.font))?);
         }
         Ok(State::Waits(line, words))
     }
 
-    /// Start a Windows program, for which there is a `C:`.
+    /// Start a Windows program, for which there is a `C:`. Without a line it waits for one.
     #[inline(never)]
     fn start_windows(
         &mut self,
         id: &str,
-        line: &Arguments,
+        line: Option<&Arguments>,
         words: &Words,
         windows: Handle,
-    ) -> Result<(Programs, ProgramInput), Failed> {
+    ) -> Result<State, Failed> {
         let tfs = self.tfs.ok_or(Error::CapDenied)?;
         let place = self.find_app(WINE)?;
         let version = version(place.as_str());
@@ -674,27 +754,33 @@ impl Shell {
         let root = begin.as_ref().map_or(0, |(_, root)| *root);
         let args = super::apps::text(format_args!("own {version} {root:x}"))?;
         let folder = super::apps::text(format_args!("{}/{program}", wine::FOLDER))?;
+        let mut key = PickKey::default();
+        random_fill(&mut key)?;
         let app = Installed {
             place: place.as_str(),
             own: folder.as_str(),
             args: args.as_str(),
             begin: begin.as_ref().map(|(folder, _)| folder),
+            picks: Some(&key),
         };
-        self.start_with(app, Some(line), words.desktop(windows, self.font))
+        let mut keyboard = Keyboard::new(self.memory_for_programs())?;
+        if let Some(line) = line {
+            keyboard.say(line.as_str());
+        }
+        let desktop = words.desktop(windows, self.font);
+        let programs = self.start_app(app, &keyboard, Some(desktop))?;
+        let (programs, input) = self.hear_end(programs, keyboard)?;
+        Ok(State::Runs(programs, input, key))
     }
 
-    /// `line`: what it reads first. More can come.
+    /// It has nothing to read.
     fn start_with(
         &mut self,
         app: Installed<'_>,
-        line: Option<&Arguments>,
         desktop: Desktop<'_>,
     ) -> Result<(Programs, ProgramInput), Failed> {
         let mut keyboard = Keyboard::new(self.memory_for_programs())?;
-        match line {
-            Some(line) => keyboard.say(line.as_str()),
-            None => keyboard.end(),
-        }
+        keyboard.end();
         let programs = self.start_app(app, &keyboard, Some(desktop))?;
         self.hear_end(programs, keyboard)
     }
@@ -707,9 +793,10 @@ impl Shell {
             own: own.as_str(),
             args: "",
             begin: None,
+            picks: None,
         };
-        let (programs, input) = self.start_with(app, None, desktop)?;
-        Ok(State::Runs(programs, input))
+        let (programs, input) = self.start_with(app, desktop)?;
+        Ok(State::Runs(programs, input, NO_KEY))
     }
 
     fn start_file(
@@ -722,7 +809,7 @@ impl Shell {
         keyboard.end();
         let programs = self.start_loose(file, number, &keyboard, desktop)?;
         let (programs, input) = self.hear_end(programs, keyboard)?;
-        Ok(State::Runs(programs, input))
+        Ok(State::Runs(programs, input, NO_KEY))
     }
 
     /// Hear when the programs have ended: without that they would never be let go of.
@@ -736,12 +823,22 @@ impl Shell {
     }
 }
 
+/// Which program opens which file.
+fn document<'a>(what: &'a What<'_>) -> Option<(&'a str, Handle)> {
+    match what {
+        What::With(id, file) => Some((id, file.handle())),
+        _ => None,
+    }
+}
+
 /// Why it did not start, for the user.
 fn outcome(why: Failed, what: &What<'_>) -> Outcome {
     match (why, what) {
         (Failed::Libraries, _) => Outcome::NoLibraries,
         (Failed::Program(_), _) => Outcome::NoProgram,
-        (Failed::File(protocol::ERR_NOT_FOUND), What::App(_)) => Outcome::NotInstalled,
+        (Failed::File(protocol::ERR_NOT_FOUND), What::App(_) | What::With(..)) => {
+            Outcome::NotInstalled
+        }
         (Failed::File(protocol::ERR_NOT_FOUND), What::Open(..)) => Outcome::NoOpener,
         (Failed::File(_), _) => Outcome::Files,
         (Failed::Toren(_), _) => Outcome::Failed,

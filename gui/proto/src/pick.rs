@@ -97,6 +97,9 @@ pub enum PickKind {
     /// [`Self::OpenInApp`]. The powerbox asks the user first. What came of it
     /// is the desktop's to tell the user, and never comes back here.
     StartFile = 55,
+    /// Op 56 (protocol 23): as [`Self::OpenInApp`], but the user chooses the
+    /// app, which the desktop asks for and remembers for that type.
+    OpenWith = 56,
 }
 
 impl PickKind {
@@ -111,6 +114,7 @@ impl PickKind {
             51 => Self::OpenInApp,
             52 => Self::System,
             55 => Self::StartFile,
+            56 => Self::OpenWith,
             _ => return None,
         })
     }
@@ -119,13 +123,18 @@ impl PickKind {
     pub fn shows_dialog(self) -> bool {
         !matches!(
             self,
-            Self::RecentFiles | Self::AppData | Self::Home | Self::OpenInApp | Self::System
+            Self::RecentFiles
+                | Self::AppData
+                | Self::Home
+                | Self::OpenInApp
+                | Self::OpenWith
+                | Self::System
         )
     }
 
     /// Only in answer to a user action: a dialog, or another app's window.
     pub fn needs_input(self) -> bool {
-        self.shows_dialog() || self == Self::OpenInApp
+        self.shows_dialog() || matches!(self, Self::OpenInApp | Self::OpenWith)
     }
 }
 
@@ -204,6 +213,14 @@ impl PickRequest {
         }
     }
 
+    pub const fn open_with() -> Self {
+        Self {
+            kind: PickKind::OpenWith,
+            write: false,
+            multiple: false,
+        }
+    }
+
     pub const fn open_in_app() -> Self {
         Self {
             kind: PickKind::OpenInApp,
@@ -236,7 +253,7 @@ impl PickRequest {
             }
             // The label is the compositor's word to the powerbox: the ID of
             // the app that asked.
-            PickKind::OpenInApp | PickKind::StartFile => {
+            PickKind::OpenInApp | PickKind::OpenWith | PickKind::StartFile => {
                 !self.write
                     && !self.multiple
                     && valid_path(texts.name.strip_prefix('/').unwrap_or(texts.name))

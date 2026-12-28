@@ -610,8 +610,9 @@ impl<D: BlockDevice> Service<D> {
         let (fs, vol) = (self.fs.as_mut().ok_or(ERR_INTERNAL)?, self.vol);
         fs.set_time(now_ns);
         let mut fields = Fields(payload);
+        let has_picks = tree.picks.is_some();
         let mut known = |node: u64| {
-            if tree.uses(node) {
+            if tree.uses(node) || (has_picks && op == TREE_WALK && Picks::is_folder(node)) {
                 Ok(node)
             } else {
                 Err(ERR_NOT_FOUND)

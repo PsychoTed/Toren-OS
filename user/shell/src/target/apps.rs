@@ -18,7 +18,7 @@ use libtoren::{Error, ExitStatus, KILL_ON_CLOSE, OwnedHandle, SpawnGrant, launch
 use libtoren::{Handle, process_label, process_spawn};
 use linux_image::places::{APP, HOME, RUNTIME};
 use manifest::{Manifest, Search};
-use toren_gui_proto::installed::Name;
+use toren_gui_proto::installed::{Ending, Name};
 use toren_net::{protocol as np, why};
 
 #[path = "../../../packages-exit.rs"]
@@ -158,6 +158,28 @@ pub(super) struct App<'a> {
     pub args: &'a str,
     /// As [`Program::begin`].
     pub begin: Option<&'a OwnedHandle>,
+    /// The worker can bring files to it with this key while it runs ([`bring`]).
+    pub picks: Option<&'a PickKey>,
+}
+
+/// As in the file service's `TREE_PICKS`.
+pub(super) type PickKey = [u8; 16];
+
+#[inline(never)]
+fn take_picks(tree: Handle, key: &PickKey) -> Result<(), Failed> {
+    let mut buf = [0; MAX_MESSAGE];
+    ask(tree, &mut buf, protocol::TREE_PICKS, [key, &[]]).map(drop)
+}
+
+/// Bring a file that the user chose to the app that has this key: the number of the folder in `/picked` where it finds it, and
+/// which ending its name has.
+#[inline(never)]
+pub(super) fn bring(file: Handle, key: &PickKey) -> Result<(u32, Option<Ending>), Failed> {
+    let mut buf = [0; MAX_MESSAGE];
+    let (reply, _) = ask(file, &mut buf, protocol::PICKED_FILE, [key, &[]])?;
+    let (number, name) = reply.split_first_chunk().ok_or(Error::InvalidArgument)?;
+    let name = core::str::from_utf8(name).unwrap_or_default();
+    Ok((u32::from_le_bytes(*number), Ending::of(name)))
 }
 
 /// Where the app `id` has its own folder.
@@ -298,6 +320,7 @@ impl Shell {
                 own: own.as_str(),
                 args,
                 begin: None,
+                picks: None,
             };
             Ok((self.start_app(app, &keyboard, None)?, keyboard))
         });
@@ -380,10 +403,14 @@ impl Shell {
             own,
             args,
             begin,
+            picks,
         } = app;
         let mut about = about(tfs, app)?;
         about.runtime = installed(tfs, about.runtime)?;
         let folders = folders(tfs, own, app, about.runtime.as_str())?;
+        if let Some(key) = picks {
+            take_picks(folders[0].handle.handle(), key)?;
+        }
         let file = program_file(tfs, app, about.command.as_str())?;
         let name = text(format_args!("/app/bin/{}", about.command.as_str()))?;
         let program = Program {
