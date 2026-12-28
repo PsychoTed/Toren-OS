@@ -665,7 +665,7 @@ mod target {
             worker.ok()
         });
         let sound = sound.and_then(|service| {
-            let worker = VolumeWorker::start(service, notification);
+            let worker = VolumeWorker::start(service, settings, notification);
             if worker.is_err() {
                 let _ = debug_write("gui-control-server: no volume (worker)\n");
             }

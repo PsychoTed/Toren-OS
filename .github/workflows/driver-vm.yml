@@ -108,7 +108,7 @@ jobs:
           path: |
             build/test-virtual-guest/*.log
             build/test-virtual-guest/wifi-panel/serial.log
-            build/test-virtual-guest/sound-panel/serial.log
+            build/test-virtual-guest/sound-panel/*.log
           retention-days: 7
       - name: Hand the guest to the next job
         if: github.ref == 'refs/heads/main'

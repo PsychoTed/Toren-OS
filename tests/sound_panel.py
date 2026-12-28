@@ -6,7 +6,7 @@
 
 ISO_ROOT, WORK and the traces are as in driver_vm_wifi_panel.py; LINUX and RAMDISK are the guest for sound. `make test-sound-panel` does all of it.
 
-The volume is set with the slider, the wheel and the button, a terminal hears the same from `sound`, and the panel follows
+A second start with the same disk has the volume of the first. The volume is set with the slider, the wheel and the button, a terminal hears the same from `sound`, and the panel follows
 what the terminal sets.
 """
 import argparse
@@ -24,8 +24,8 @@ PANEL = re.compile(rb"gui-volume: (\d+) (\d+) (\w+) (\d+) (\d+) (\d+) (\d+) (\d+
 
 
 class Desktop(Toren):
-    def __init__(self, iso):
-        super().__init__(str(iso), devices=[
+    def __init__(self, iso, disk):
+        super().__init__(str(iso), disk=str(disk), devices=[
             "-cpu", "max,+svm,+npt", "-device", "intel-iommu,intremap=on",
             "-device", "ich9-intel-hda,addr=0x1f.6", "-device", "hda-output,audiodev=ears", "-audiodev", "none,id=ears"])
 
@@ -52,10 +52,14 @@ class Desktop(Toren):
                 raise TimeoutError(f"the volume: {found[-5:]}")
 
 
-def check(toren, picture):
+def desktop(toren, expected):
     toren.shell("session --desktop gui-control-server")
     toren.wait_serial(b"gui-launcher: ready", timeout=60)
-    icon, _, _ = toren.volume(lambda sign, percent, there: (sign, percent, there) == ("On", 60, False), 60)
+    return toren.volume(lambda *shown: shown == expected, 60)[0]
+
+
+def check(toren, picture):
+    icon = desktop(toren, ("On", 60, False))
     toren.click(*icon)
     _, (left, right, middle), button = toren.volume(lambda sign, percent, there: there)
     picture("volume")
@@ -90,6 +94,18 @@ def check(toren, picture):
     toren.volume(lambda sign, percent, there: percent == 85)
     print("sound panel: it follows what a terminal sets")
 
+    toren.click(*icon)
+    _, _, button = toren.volume(lambda sign, percent, there: there)
+    toren.click(*button)
+    toren.volume(lambda sign, percent, there: sign == "Off")
+    time.sleep(5)  # it is saved when the user has been still for a second
+    toren.pump()
+
+
+def check_again(toren, _picture):
+    desktop(toren, ("Off", 85, False))
+    print("sound panel: a new start has the volume of the last one, and sound is off")
+
 
 def main():
     parser = argparse.ArgumentParser()
@@ -98,16 +114,20 @@ def main():
     parser.add_argument("--screenshots", type=Path)
     args = parser.parse_args()
     args.work.mkdir(parents=True, exist_ok=True)
-    with Desktop(image(args.root, args.linux, args.ramdisk, args.work, "driver-vm-sound-")) as toren:
-        def picture(name):
-            if args.screenshots:
-                path = (args.screenshots / f"{name}.png").resolve()
-                toren.qmp("screendump", {"filename": str(path), "format": "png"})
+    iso = image(args.root, args.linux, args.ramdisk, args.work, "driver-vm-sound-")
+    disk = args.work / "disk.raw"
+    disk.unlink(missing_ok=True)  # Toren makes a new one
+    for number, checks in enumerate([check, check_again], 1):
+        with Desktop(iso, disk) as toren:
+            def picture(name):
+                if args.screenshots:
+                    path = (args.screenshots / f"{name}.png").resolve()
+                    toren.qmp("screendump", {"filename": str(path), "format": "png"})
 
-        try:
-            check(toren, picture)
-        finally:
-            (args.work / "serial.log").write_bytes(toren.transcript)
+            try:
+                checks(toren, picture)
+            finally:
+                (args.work / f"serial-{number}.log").write_bytes(toren.transcript)
 
 
 if __name__ == "__main__":

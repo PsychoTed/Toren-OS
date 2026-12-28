@@ -12,7 +12,7 @@ program --+-- sound-service (mixer, volume) ---+
       `sound`                      `sound-link`  +-- USB sound, later
 ```
 
-* **`sound-service`** adds up what the programs play and sets the volume. It has no device, no files, no network and no heap.
+* **`sound-service`** adds up what the programs play and sets the volume. It has no device, no files, no network and no heap. It can read the settings, not change them.
 * **The kernel** starts it, and the guest with it, when there is a sound controller that can be lent. Each is started again when it ends, three
   times a boot. A program that plays meanwhile waits: its capability stays valid, but it has to open its stream again if the service ended.
 * **Both are urgent threads** for the scheduler ([ARCHITECTURE.md](ARCHITECTURE.md)), with a limit.
@@ -33,7 +33,10 @@ so about 60 ms. That is good for music and video, and too much for playing an in
 ## The volume
 
 0 to 100, and off. It is set in the mixer, so that it works the same with every controller. The loudness goes with the third power, as the ear hears it: 50 is 18 dB
-below 100. A change goes over 5 ms, so that it does not click. A new boot starts at 60.
+below 100. A change goes over 5 ms, so that it does not click.
+
+It is remembered over a restart, as `sound.volume` and `sound.muted` in the settings: the shell and the panel, which change it, save it, and the service only reads it when
+it starts. The first time it is 60. `settings set sound.volume` alone changes what the next start has.
 
 `sound` in the shell shows it, `sound 40`, `sound off` and `sound on` set it, and `sound test` plays 440 Hz at the left and 660 Hz at the right.
 

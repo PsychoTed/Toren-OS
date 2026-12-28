@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! `sound`: the volume, and a tone for hearing whether there is sound (docs/SOUND.md).
 
+use super::settings::SAVE_NS;
 use super::{NORMAL, RED, Shell};
 use crate::text::Msg;
 use core::fmt::Write;
 use libtoren::{Deadline, Endpoint, Error, clock_get};
+use toren_settings::{Batch, Client, Value};
 use toren_sound::{FRAMES, RATE, Stream, Volume, set_volume, volume};
 
 macro_rules! out {
@@ -52,6 +54,7 @@ impl Shell {
             out!(self, "{RED}{}{NORMAL}\n", self.t(Msg::SoundBroken));
             return;
         }
+        let kept = wanted == now || self.keep_volume(wanted);
         out!(self, "{} {} %", self.t(Msg::SoundVolume), wanted.percent);
         if wanted.muted {
             out!(self, ", {}", self.t(Msg::SoundOff));
@@ -60,6 +63,24 @@ impl Shell {
         if !there {
             out!(self, "{RED}{}{NORMAL}\n", self.t(Msg::NoSound));
         }
+        if !kept {
+            out!(self, "{RED}{}{NORMAL}\n", self.t(Msg::SettingsFailed));
+        }
+    }
+
+    /// For the next start. True without settings, too: then nothing is kept, and nobody expects it.
+    fn keep_volume(&self, volume: Volume) -> bool {
+        let values = [
+            Value::SoundVolume(volume.percent),
+            Value::SoundMuted(volume.muted),
+        ];
+        let Some(settings) = self.settings else {
+            return true;
+        };
+        Batch::new(&values).is_ok_and(|batch| {
+            let settings = Client(Endpoint(settings));
+            settings.set_batch(batch, Self::deadline(SAVE_NS)).is_ok()
+        })
     }
 
     fn sound_test(&mut self, service: Endpoint) {
