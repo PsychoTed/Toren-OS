@@ -2249,6 +2249,7 @@ impl<A: App> Ui<A> {
                 }
                 Widget::Canvas(_) => (SemanticRole::Canvas, false, false, None),
                 Widget::List(_) => (SemanticRole::List, false, false, None),
+                Widget::Panel => continue,
             };
             nodes.push(SemanticNode {
                 role,

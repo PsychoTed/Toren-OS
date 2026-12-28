@@ -415,6 +415,14 @@ pub(crate) fn widget<M>(
             placed.truncate,
             placed.bold,
         ),
+        Widget::Panel => {
+            canvas.round(rect, round, palette.surface);
+            // High Contrast has one colour for both: a line shows it there.
+            if palette.surface == palette.background {
+                canvas.ring(rect, round, gap, palette.text_dim);
+            }
+            rect
+        }
         // Ui::draw uses `canvas` and `list` for these.
         Widget::Canvas(_) | Widget::List(_) => Rect::default(),
         Widget::Button {
@@ -545,8 +553,8 @@ pub(crate) fn canvas<M>(
     // so tiny-skia draws into them; one that the clip cuts goes aside first.
     let clip = window.clip();
     let [r, g, b] = palette.background;
-    // A picture in a list row or the title bar stands on that.
-    if placed.row.is_none() && !placed.bar {
+    // A picture in a list row, the title bar or a panel stands on that.
+    if placed.row.is_none() && !placed.clear {
         window.fill(rect, [r, g, b]);
     }
     let local = Rect {

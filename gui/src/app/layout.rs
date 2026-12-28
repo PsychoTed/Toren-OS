@@ -75,6 +75,8 @@ pub(crate) enum Widget<M> {
     },
     Canvas(Box<Canvas<M>>),
     List(PlacedList<M>),
+    /// Only the face of an [`Element::panel`], before what is on it.
+    Panel,
 }
 
 /// One placed label, button, canvas or list.
@@ -94,8 +96,8 @@ pub(crate) struct Placed<M> {
     pub flat: bool,
     /// Part of this row of the list before it: shown, but no input.
     pub row: Option<usize>,
-    /// In the title bar: a canvas stands on the bar's own face.
-    pub bar: bool,
+    /// In the title bar or on a panel: a canvas stands on what is behind it.
+    pub clear: bool,
     pub menus: Menus<M>,
 }
 
@@ -112,7 +114,7 @@ impl<M> Placed<M> {
             } => on_press.is_some() || on_secondary.is_some() || self.menus.any(),
             Widget::Canvas(canvas) => canvas.interactive() || self.menus.any(),
             Widget::List(_) => true,
-            Widget::Label { .. } => false,
+            Widget::Label { .. } | Widget::Panel => false,
         }
     }
 
@@ -255,6 +257,7 @@ pub(crate) fn place<M>(
         path: Vec::new(),
         out: Vec::new(),
         row: None,
+        panel: false,
         positions,
     };
     placing.positions.begin();
@@ -271,6 +274,7 @@ pub(crate) fn place_bar<M>(root: Element<'_, M>, area: Rect, out: &mut Vec<Place
         path: Vec::from([u16::MAX]),
         out: core::mem::take(out),
         row: None,
+        panel: false,
         positions: &mut Positions::default(),
     };
     place_into(root, area, &mut placing);
@@ -282,6 +286,8 @@ struct Placing<'p, M> {
     out: Vec<Placed<M>>,
     /// The list row being placed.
     row: Option<usize>,
+    /// Inside an [`Element::panel`].
+    panel: bool,
     positions: &'p mut Positions,
 }
 
@@ -292,6 +298,26 @@ fn place_into<M>(element: Element<'_, M>, rect: Rect, placing: &mut Placing<'_, 
     };
     let inner = rect.inset(element.padding);
     let row = placing.row;
+    let outside = placing.panel;
+    if element.panel {
+        placing.panel = true;
+        placing.out.push(Placed {
+            key: key.clone(),
+            rect,
+            widget: Widget::Panel,
+            text: Text::data(String::new()),
+            align: element.align,
+            size: element.size,
+            color: element.color,
+            padding: 0,
+            truncate: false,
+            bold: false,
+            flat: false,
+            row,
+            clear: true,
+            menus: Menus::default(),
+        });
+    }
     let truncate = element.truncate || row.is_some();
     match element.kind {
         Kind::Column(c) => {
@@ -368,7 +394,7 @@ fn place_into<M>(element: Element<'_, M>, rect: Rect, placing: &mut Placing<'_, 
             bold: element.bold,
             flat: element.flat,
             row,
-            bar: false,
+            clear: placing.panel,
             menus: element.menus,
         }),
         Kind::Canvas(canvas) => placing.out.push(Placed {
@@ -387,7 +413,7 @@ fn place_into<M>(element: Element<'_, M>, rect: Rect, placing: &mut Placing<'_, 
             bold: element.bold,
             flat: element.flat,
             row,
-            bar: false,
+            clear: placing.panel,
             menus: element.menus,
         }),
         // A list in a list row is left out.
@@ -413,7 +439,7 @@ fn place_into<M>(element: Element<'_, M>, rect: Rect, placing: &mut Placing<'_, 
                 bold: element.bold,
                 flat: element.flat,
                 row,
-                bar: false,
+                clear: placing.panel,
                 menus: element.menus,
             });
             for (index, at) in view.rows().enumerate() {
@@ -451,10 +477,11 @@ fn place_into<M>(element: Element<'_, M>, rect: Rect, placing: &mut Placing<'_, 
             bold: element.bold,
             flat: element.flat,
             row,
-            bar: false,
+            clear: placing.panel,
             menus: element.menus,
         }),
     }
+    placing.panel = outside;
 }
 
 fn place_children<M>(

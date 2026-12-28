@@ -130,6 +130,7 @@ pub struct Element<'a, M> {
     pub(crate) truncate: bool,
     pub(crate) bold: bool,
     pub(crate) flat: bool,
+    pub(crate) panel: bool,
     pub(crate) menus: Menus<M>,
 }
 
@@ -146,6 +147,7 @@ impl<'a, M> Element<'a, M> {
             truncate: false,
             bold: false,
             flat: false,
+            panel: false,
             menus: Menus::default(),
         }
     }
@@ -208,6 +210,13 @@ impl<'a, M> Element<'a, M> {
     /// from [`Element::color`], and only a pressed or selected one is filled.
     pub fn flat(mut self) -> Self {
         self.flat = true;
+        self
+    }
+
+    /// Put a column, row or grid on a face of its own with round corners: things
+    /// that belong together. Buttons in it are best [`flat`](Self::flat).
+    pub fn panel(mut self) -> Self {
+        self.panel = true;
         self
     }
 
