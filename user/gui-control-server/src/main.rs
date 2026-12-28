@@ -4403,8 +4403,8 @@ mod target {
             self.compose_exactly(damage)
         }
 
-        /// The topmost window whose own pixels fill all of `damage`: nothing
-        /// below it can show there. A part outside the screen counts as not
+        /// The topmost window whose own rectangle fills all of `damage`: nothing
+        /// below it can show there, but for its round corners. A part outside the screen counts as not
         /// filled, which only costs time.
         fn covering_window(&self, damage: Rect) -> Option<usize> {
             let managed = self.managed.as_ref()?;
@@ -4435,7 +4435,40 @@ mod target {
                     damage = Rect(0, 0, width, height);
                 }
             }
-            let covering = self.covering_window(damage);
+            // Below a window's round corners the desktop shows. Those are drawn by themselves, so that
+            // an app that draws all of its window does not have everything below it drawn too.
+            if let Some(slot) = self.covering_window(damage)
+                && let Some((window, radius)) = self.round_window(slot)
+                && super::window_style::at_corner(window, radius, damage)
+            {
+                for piece in super::window_style::around_corners(window, radius, damage) {
+                    self.compose_piece(piece)?;
+                }
+                return Ok(());
+            }
+            self.compose_piece(damage)
+        }
+
+        /// The whole window and its radius, if its corners are round.
+        fn round_window(&self, slot: usize) -> Option<(Rect, u32)> {
+            let managed = self.managed.as_ref()?;
+            let layout = &managed.layout;
+            let trusted = managed.trusted & (1 << slot) != 0;
+            if trusted || layout.state(slot) != WindowState::Normal {
+                return None;
+            }
+            let Point(x, y) = layout.origin(slot)?;
+            let Point(width, height) = layout.extent(slot);
+            let window = Rect(x, y, width, layout.title_height(slot) + height);
+            Some((window, u32::from(super::theme::style().corner_radius)))
+        }
+
+        fn compose_piece(&mut self, damage: Rect) -> Result<(), Error> {
+            let covering = self.covering_window(damage).filter(|&slot| {
+                self.round_window(slot).is_none_or(|(window, radius)| {
+                    !super::window_style::at_corner(window, radius, damage)
+                })
+            });
             let displays = self.displays;
             // The legacy test compositors have no managed desktop, and no
             // staging buffer to compose in.
@@ -4539,13 +4572,10 @@ mod target {
             slot: usize,
             damage: Rect,
         ) -> Result<(), Error> {
-            let Some(managed) = self.managed.as_mut() else {
+            let Some(managed) = self.managed.as_ref() else {
                 return Ok(());
             };
             let Point(width, height) = managed.layout.extent(slot);
-            let title = managed.titles[slot]
-                .as_ref()
-                .map_or("Window", Title::as_str);
             let bar = managed.layout.title_height(slot);
             if let Some(Point(x, y)) = managed.layout.origin(slot) {
                 // The compositor's border around the whole window
@@ -4565,8 +4595,9 @@ mod target {
                     let colours = decoration(trusted, &selected);
                     #[cfg(feature = "test-glass")]
                     let frame_start = clock_get()?;
+                    let window = Rect(x, y, width, bar + height);
                     display.window_frame(
-                        Rect(x, y, width, bar + height),
+                        window,
                         shape,
                         if trusted {
                             TRUSTED.accent
@@ -4580,7 +4611,30 @@ mod target {
                         clock_get()?.saturating_sub(frame_start),
                         core::sync::atomic::Ordering::Relaxed,
                     );
+                    return display
+                        .cut_corners(window, shape, || self.draw_inside(display, slot, damage));
                 }
+            }
+            self.draw_inside(display, slot, damage)
+        }
+
+        /// A window's own rectangle: its title bar and what its program has drawn.
+        fn draw_inside(
+            &mut self,
+            display: &Display,
+            slot: usize,
+            damage: Rect,
+        ) -> Result<(), Error> {
+            let Some(managed) = self.managed.as_mut() else {
+                return Ok(());
+            };
+            let Point(width, height) = managed.layout.extent(slot);
+            let title = managed.titles[slot]
+                .as_ref()
+                .map_or("Window", Title::as_str);
+            let bar = managed.layout.title_height(slot);
+            let trusted = managed.trusted & (1 << slot) != 0;
+            if let Some(Point(x, y)) = managed.layout.origin(slot) {
                 if bar != 0 && damage.intersect(Rect(x, y, width, TITLE)).is_some() {
                     let focused = managed.layout.focus() == Some(slot);
                     // A trusted window (the file dialog, ADR-0037)

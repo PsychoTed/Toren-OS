@@ -77,6 +77,8 @@ dropped.
 * The compositor may apply the theme's corner radius and border to the client surface, but only as a
 **soft rule**: it must not clip client content. A client can declare that its corners are safe to clip.
 Without that declaration, the compositor draws the border outside the buffer and does not round it.
+*Replaced 2026-12-28 by [ADR-0070](0070-apps-draw-their-own-header-the-system-is-gold.md) point 7: the corners of every
+floating window are cut.*
 * A client-drawn title bar gets no special powers. To start a move or resize from its own title bar,
 the client sends a request that refers to a real user input event (a press on that surface). The
 compositor checks the event and ignores requests without one. This works like `xdg_toplevel.move` and
@@ -102,7 +104,7 @@ vision deficiency.
 * **No indicator in fullscreen:** a fullscreen program could draw a fake desktop, including fake
 dialogs and borders, and the user would have no way to tell.
 * **Hard clipping of client corners:** a consistent look, but it cuts away content that the client drew in
-its corners.
+its corners. Chosen after all on 2026-12-28 (ADR-0070 point 7).
 
 ## Consequences and accepted drawbacks
 

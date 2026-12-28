@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use core::cell::Cell;
+#[cfg(target_os = "none")]
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use super::enlarge::{self, Axis};
 use super::pixels::{BYTES, DAMAGE, MAPPING_START, ROW};
@@ -10,6 +12,8 @@ use libtoren::{Error, Handle, display_info, mem_map, mem_map_object, mem_unmap};
 use toren_gui_proto::Output;
 
 use crate::trusted_colors::TRUSTED;
+#[cfg(target_os = "none")]
+use crate::window_style::CORNER_PIXELS;
 
 fn bgrx([r, g, b]: [u8; 3]) -> [u8; 4] {
     [b, g, r, 0]
@@ -648,6 +652,40 @@ impl Display {
                 }
             };
             self.write_pixel(x, y, &pixel);
+        });
+        Ok(())
+    }
+
+    /// Draw `window` so that its corners are round: outside `frame`'s arc, what is composed below it
+    /// stays (ADR-0070). Only one window at a time is drawn.
+    #[cfg(target_os = "none")]
+    pub fn cut_corners(
+        &self,
+        window: Rect,
+        frame: crate::window_style::Frame,
+        draw: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        static BELOW: [AtomicU32; CORNER_PIXELS] = [const { AtomicU32::new(0) }; CORNER_PIXELS];
+        let clip = self
+            .clip
+            .get()
+            .filter(|_| self.staging.get())
+            .ok_or(Error::InvalidArgument)?;
+        let window = self.physical_beyond(window);
+        let mut below = BELOW.iter();
+        frame.corners(window, clip, |x, y, _| {
+            if let Some(kept) = below.next() {
+                kept.store(self.staged(x, y), Ordering::Relaxed);
+            }
+        });
+        draw()?;
+        let mut below = BELOW.iter();
+        frame.corners(window, clip, |x, y, alpha| {
+            if let Some(kept) = below.next() {
+                let own = self.staged(x, y).to_le_bytes();
+                let pixel = self.mix(kept.load(Ordering::Relaxed), own, alpha);
+                self.write_pixel(x, y, &pixel);
+            }
         });
         Ok(())
     }

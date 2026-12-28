@@ -63,7 +63,7 @@ High Contrast always reaches the terminal, whatever `colors` says.
 
 ### Window shape
 
-Floating windows start with an 8 px corner radius and a soft shadow. Both settings
+Floating windows start with a 12 px corner radius and a soft shadow. Both settings
 apply immediately. Try square corners and no shadow, then restore the defaults.
 
 ```text
@@ -72,15 +72,15 @@ settings reset theme.corner_radius
 settings reset theme.window_shadow
 ```
 
-The radius is in logical pixels (0–16). The rounded frame surrounds the rectangular
-app content, so nothing is cropped. Maximized and tiled windows have straight edges
-and no shadow. Full screen has no frame. The trusted file picker has a fixed outline
-and no shadow. Secure attention stays square and opaque.
+The radius is in logical pixels (0–16). An app's own pixels end at the round
+corner too, and the desktop shows outside it. Maximized and tiled windows have straight
+edges and no shadow. Full screen has no frame. The trusted file picker has a fixed outline
+around all of its content, and no shadow. Secure attention stays square and opaque.
 
 ### Start button
 
 The logo uses the contrast-checked `text` role. It stays inside the existing 40 × 24 logical pixel drag and click target.
-The button uses the configured corner radius and the `top_bar` glass selection.
+The button uses the configured corner radius, up to 8 px, and the `top_bar` glass selection.
 The accent outline is one logical pixel on hover, three while pressing and
 two while the menu is open. Keyboard and pointer activation share the same
 open state. High Contrast keeps the outline on a solid background.
@@ -231,7 +231,7 @@ warning        = "#F2C14E"
 error          = "#FF6B6B"
 
 [shape]
-corner_radius = 8             # px, 0 to 16
+corner_radius = 12            # px, 0 to 16
 panel_height  = 32            # 24–64 logical px, clamped and reported as unused
 window_shadow = true
 

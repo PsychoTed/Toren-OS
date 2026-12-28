@@ -411,6 +411,8 @@ CLOSE, MAXIMIZE, MINIMIZE, BUTTON_ROW = 23, 57, 91, 20
 # rows, then the prompt `toren:/> ` (nine cells) on the fourth.
 PROMPT_ROW = 3
 PROMPT_COL = 9
+# The terminal's margin around its text.
+MARGIN = 8
 # ADR-0031 desktop components, each a separate floating piece. Default spots:
 # the Apps (start) button top left, usage, tray and clock top right, the dock
 # centred at the bottom. Windows stay between the top and bottom rows (40 px
@@ -441,7 +443,7 @@ def dock_x(width):
 def check_terminal(monitor, swedish=False, missing_fs=False):
     def cells(column, row, count):
         width, pixels = read_framebuffer(monitor)
-        x, y = 16 + column * 8, WINDOW_TOP + MANAGED_TITLE_HEIGHT + row * 16
+        x, y = 16 + MARGIN + column * 8, WINDOW_TOP + MANAGED_TITLE_HEIGHT + MARGIN + row * 16
         return b"".join(pixels[(line * width + x) * 3:(line * width + x + count * 8) * 3]
                         for line in range(y, y + 16))
 
@@ -582,7 +584,7 @@ def check_window_management(monitor, launch=False, check_files=False, swedish=Fa
     dock = dock_x(screen_width) + 10
     apps = APPS_RECT[0] + 1
     if launch:
-        pixels_are([(17, top, background), (225, top, background), (apps + 3, 20, raised),
+        pixels_are([(30, top, background), (225, top, background), (apps + 3, 20, raised),
                     (dock, -31, panel)])
         inject_key(monitor, "meta_l")
         # The menu opens below the docked start button, after a 4 px gap.
@@ -592,18 +594,18 @@ def check_window_management(monitor, launch=False, check_files=False, swedish=Fa
 
     initial_title = focused_title if launch else inactive_title
     # The dock entry is highlighted only for the focused window.
-    height = pixels_are([(17, top, initial_title), (dock, -31, raised if launch else panel)])
+    height = pixels_are([(30, top, initial_title), (dock, -31, raised if launch else panel)])
     window_width, window_height = launch_extent(screen_width, height) if launch else (192, 80)
     # A bar without the focus has the desktop's colour: its frame shows that it is there.
-    pixels_are([(16 + window_width + 3, top + 8, WINDOW_BORDER)])
+    pixels_are([(16 + window_width, top + 12, WINDOW_BORDER)])
     if launch:
         right = 16 + window_width
         # The cursor after the shell's prompt proves the shell runs in the
         # window; the background on the last row that the terminal painted
         # the full negotiated height, independently of the title width.
         body = WINDOW_TOP + MANAGED_TITLE_HEIGHT
-        pixels_are([(right - 1, top, initial_title), (right, top, panel), (right + 3, top + 8, WINDOW_BORDER), (right + 12, top, background),
-                    (16 + PROMPT_COL * 8, body + PROMPT_ROW * 16 + 15, bytes.fromhex("ffffff")),
+        pixels_are([(right - 13, top, initial_title), (right, top + 12, WINDOW_BORDER), (right + 12, top, background),
+                    (16 + MARGIN + PROMPT_COL * 8, body + MARGIN + PROMPT_ROW * 16 + 15, bytes.fromhex("ffffff")),
                     (32, body + window_height - 1, background)])
     if resize:
         check_terminal_resize(monitor, pixels_are, move, button, window_width, window_height)
@@ -616,7 +618,7 @@ def check_window_management(monitor, launch=False, check_files=False, swedish=Fa
     move(48, 30)
     button(False)
     moved = WINDOW_TOP + 31
-    pixels_are([(17, top, background), (65, moved, focused_title), (dock, -31, raised)])
+    pixels_are([(30, top, background), (78, moved, focused_title), (dock, -31, raised)])
     dragged = WINDOW_TOP + 6 + 30
     dock_point = (dock + 4, height - 20)
 
@@ -625,32 +627,32 @@ def check_window_management(monitor, launch=False, check_files=False, swedish=Fa
     close_x = 64 + window_width - 6
     move(minimize_x - 72, 0)
     button(True)
-    pixels_are([(65, moved, focused_title)])
+    pixels_are([(78, moved, focused_title)])
     move(-40, 0)
     button(False)
-    pixels_are([(65, moved, focused_title)])
+    pixels_are([(78, moved, focused_title)])
     move(40, 0)
     click()
-    pixels_are([(65, moved, background), (dock, -31, panel)])
+    pixels_are([(78, moved, background), (dock, -31, panel)])
     # A dock click restores the minimized window.
     move(dock_point[0] - minimize_x, dock_point[1] - dragged)
     click()
-    pixels_are([(65, moved, focused_title)])
+    pixels_are([(78, moved, focused_title)])
 
     if launch:
         # A second dock click on the focused window minimizes it; Alt+Tab
         # restores it.
         click()
-        pixels_are([(65, moved, background)])
+        pixels_are([(78, moved, background)])
         qmp(monitor, "send-key", {"keys": [
             {"type": "qcode", "data": key} for key in ("alt", "tab")
         ]})
-        pixels_are([(65, moved, focused_title)])
+        pixels_are([(78, moved, focused_title)])
     move(close_x - dock_point[0], dragged - dock_point[1])
     button(True)
-    pixels_are([(65, moved, focused_title)])
+    pixels_are([(78, moved, focused_title)])
     button(False)
-    pixels_are([(65, moved, background), (dock, -31, panel)])
+    pixels_are([(78, moved, background), (dock, -31, panel)])
     if launch:
         # A second launch from the start menu reuses the closed client's
         # slot: Terminal is the last row of the Programs group, in the
@@ -663,13 +665,13 @@ def check_window_management(monitor, launch=False, check_files=False, swedish=Fa
         move(terminal_entry[0] - (apps + 8), terminal_entry[1] - 16)
         click()
         # The app the user started has the focus, also from the pointer.
-        pixels_are([(17, top, focused_title), (dock, -31, raised)])
+        pixels_are([(30, top, focused_title), (dock, -31, raised)])
         # A dock click minimizes the focused terminal, a second one brings it back.
         move(dock_point[0] - terminal_entry[0], dock_point[1] - terminal_entry[1])
         click()
-        pixels_are([(17, top, background), (dock, -31, panel)])
+        pixels_are([(30, top, background), (dock, -31, panel)])
         click()
-        pixels_are([(17, top, focused_title), (dock, -31, raised)])
+        pixels_are([(30, top, focused_title), (dock, -31, raised)])
         # Calculator starts over the terminal in the next free slot, 24 px
         # down and right of slot 0 (ADR-0033 section 8: several apps at
         # once), and takes the focus from it. Neither the kernel nor the
@@ -681,8 +683,8 @@ def check_window_management(monitor, launch=False, check_files=False, swedish=Fa
         pixels_are([(apps + 23, 37, raised)])
         move(calculator_entry[0] - (apps + 8), calculator_entry[1] - 16)
         click()
-        pixels_are([(41, top + 24, focused_title), (17, top, inactive_title), (dock, -31, panel),
-                    (16 + window_width + 3, top + 8, WINDOW_BORDER)])
+        pixels_are([(54, top + 24, focused_title), (30, top, inactive_title), (dock, -31, panel),
+                    (16 + window_width, top + 12, WINDOW_BORDER)])
         print("Managed desktop: started the calculator, known only from its manifest, from the Apps menu beside the terminal")
     qmp(monitor, "send-key", {"keys": [
         {"type": "qcode", "data": key} for key in ("meta_l", "esc")
@@ -703,10 +705,10 @@ def check_launch_focus(monitor, delayed):
     top = WINDOW_TOP + 1
     # Spots of the title bars that no other window covers; the second
     # window opens behind the first.
-    first, third = (17, top), (65, top + 48)
-    behind = (16 + width + 23, top + 24)
+    first, third = (30, top), (78, top + 48)
+    behind = (16 + width + 10, top + 24)
     # Without the focus its bar has the desktop's colour, so the frame shows that it is there.
-    frame = ((40 + width + 3, top + 32), WINDOW_BORDER)
+    frame = ((40 + width, top + 36), WINDOW_BORDER)
 
     def titles(expected, what):
         deadline = time.monotonic() + 15
@@ -750,9 +752,9 @@ def check_terminal_resize(monitor, pixels_are, move, button, width, height):
     def expect(frame, prompt=True):
         x, y, w, h = frame
         # Before any command the cursor waits after the first prompt.
-        cursor = [(x + PROMPT_COL * 8, y + MANAGED_TITLE_HEIGHT + PROMPT_ROW * 16 + 15, white)]
-        pixels_are([(x + 1, y + 6, focused), (x + w - 1, y + 6, focused),
-                    (x + w + 3, y + 6, WINDOW_BORDER), (x + w + 12, y + 6, background)] + (cursor if prompt else []))
+        cursor = [(x + MARGIN + PROMPT_COL * 8, y + MANAGED_TITLE_HEIGHT + MARGIN + PROMPT_ROW * 16 + 15, white)]
+        pixels_are([(x + 1, y + 6, focused), (x + w - 2, y + 6, focused),
+                    (x + w, y + 12, WINDOW_BORDER), (x + w + 12, y + 6, background)] + (cursor if prompt else []))
 
     def drag(horizontal, vertical, dx, dy, expected, prompt=True):
         nonlocal frame
@@ -789,9 +791,9 @@ def check_terminal_resize(monitor, pixels_are, move, button, width, height):
 
     def cell_pixels(row, count, column=0):
         x, y, _, _ = frame
-        x += column * 8
+        x += MARGIN + column * 8
         pitch, pixels = read_framebuffer(monitor)
-        top = y + MANAGED_TITLE_HEIGHT + row * 16
+        top = y + MANAGED_TITLE_HEIGHT + MARGIN + row * 16
         return [pixels[(line * pitch + x) * 3:(line * pitch + x + count * 8) * 3]
                 for line in range(top, top + 16)]
 
@@ -824,9 +826,9 @@ def check_terminal_resize(monitor, pixels_are, move, button, width, height):
     drag(1, 1, -width + 96, -height + 48, (16, WINDOW_TOP, 192, 80), prompt=False)
     # Keep the pointer off the sampled text.
     move_to(0, 0)
-    # At 24 x 5 cells the prompt stays on the last row; the rows above it
+    # At 22 x 4 cells the prompt stays on the last row; the rows above it
     # moved into the scrollback, and the output is cut at the right edge.
-    await_sample(lambda: cell_pixels(3, 24) == [row[:24 * 8 * 3] for row in text_pixels])
+    await_sample(lambda: cell_pixels(2, 22) == [row[:22 * 8 * 3] for row in text_pixels])
     print("Terminal resize: all eight grips, minimum size and the shell's lines passed")
     check_terminal_states(monitor, pixels_are, type_keys, move_to, frame)
     check_autohide(monitor, pixels_are, type_keys, move_to, frame)
@@ -861,8 +863,8 @@ def check_terminal_states(monitor, pixels_are, type_keys, move_to, frame):
         deadline = time.monotonic() + 5
         while True:
             pitch, pixels = read_framebuffer(monitor)
-            for row in range(15, len(pixels) // (3 * pitch), 16):
-                offset = (row * pitch + column * 8) * 3
+            for row in range(MARGIN + 15, len(pixels) // (3 * pitch), 16):
+                offset = (row * pitch + MARGIN + column * 8) * 3
                 if pixels[offset:offset + 24] == white * 8:
                     return
             if time.monotonic() >= deadline:
@@ -874,7 +876,7 @@ def check_terminal_states(monitor, pixels_are, type_keys, move_to, frame):
         type_keys([key])
         await_cursor(PROMPT_COL + index)
     type_keys(["ret"])
-    pixels_are([(PROMPT_COL * 8, 15, white), (apps + 3, 20, background)])
+    pixels_are([(MARGIN + PROMPT_COL * 8, MARGIN + 15, white), (apps + 3, 28, background)])
     # ADR-0024: the indicator goes after a while, and comes back while the
     # pointer rests at the top edge. Its box is wider than its text.
     raised = THEMES["night"]["raised"]
@@ -888,7 +890,7 @@ def check_terminal_states(monitor, pixels_are, type_keys, move_to, frame):
     pixels_are([(width // 2, 30, background)])
     print("Terminal: the top edge brings the full-screen indicator back")
     chord("f11")
-    pixels_are([(x + 1, y + 6, focused), (x + w - 1, y + 6, focused), (x + w + 3, y + 6, WINDOW_BORDER), (x + w + 12, y + 6, background),
+    pixels_are([(x + 1, y + 6, focused), (x + w - 2, y + 6, focused), (x + w, y + 12, WINDOW_BORDER), (x + w + 12, y + 6, background),
                 (apps + 3, 20, raised)])
     print("Terminal: F11 filled the output and restored the window")
 
@@ -901,7 +903,7 @@ def check_terminal_states(monitor, pixels_are, type_keys, move_to, frame):
                 (half + 1, title, background)])
     # The other side restores the normal window; again tiles it there.
     chord("meta_l", "right")
-    pixels_are([(x + 1, y + 6, focused), (x + w + 3, y + 6, WINDOW_BORDER), (x + w + 12, y + 6, background), (1, title, background)])
+    pixels_are([(x + 1, y + 6, focused), (x + w, y + 12, WINDOW_BORDER), (x + w + 12, y + 6, background), (1, title, background)])
     chord("meta_l", "right")
     right = width - half
     pixels_are([(right - 2, title, background), (right - 1, title, WINDOW_BORDER), (right + 1, title, focused),
@@ -1278,10 +1280,10 @@ def check_settings(monitor, scenario, screenshots=None):
 
     def terminal_cell(width, pixels):
         height = len(pixels) // (3 * width)
-        rows = launch_extent(width, height)[1] // 16
-        y = WINDOW_TOP + MANAGED_TITLE_HEIGHT + (rows - 1) * 16
+        rows = (launch_extent(width, height)[1] - 2 * MARGIN) // 16
+        y = WINDOW_TOP + MANAGED_TITLE_HEIGHT + MARGIN + (rows - 1) * 16
         # The last row stays empty: the shell writes from the top.
-        x = 16 + 4 * 8
+        x = 16 + MARGIN + 4 * 8
         return {pixels[(line * width + x + dx) * 3:(line * width + x + dx) * 3 + 3]
                 for line in range(y, y + 16) for dx in range(0, 64, 4)}
 
@@ -1337,17 +1339,17 @@ def check_settings(monitor, scenario, screenshots=None):
         right, bottom = 16 + w, WINDOW_TOP + MANAGED_TITLE_HEIGHT + h
         def shade(alpha):
             return bytes((c * (255 - alpha) + 127) // 255 for c in bg) if shadow else bg
-        # The 8 px arc encloses a 3 px lining and a 1 px outer stroke.
-        for x, dx in ((12, 1), (right + 3, -1)):
-            for y, dy in ((WINDOW_TOP - 4, 1), (bottom + 3, -1)):
-                for u, v, expected in ((0, 0, shade(46)), (1, 1, shade(59)), (8, 0, rim),
-                                       (4, 1, rim), (1, 4, rim), (0, 8, rim)):
+        # A 1 px stroke around the window, whose own corners the 12 px arc cuts.
+        for x, dx in ((15, 1), (right, -1)):
+            for y, dy in ((WINDOW_TOP - 1, 1), (bottom, -1)):
+                for u, v, expected in ((0, 0, shade(23)), (1, 1, shade(46)), (12, 0, rim),
+                                       (5, 2, rim), (2, 5, rim), (0, 12, rim)):
                     at = x + dx * u, y + dy * v
                     if pixel(*at) != expected:
                         raise ValueError(f"{name} frame {at}: {pixel(*at).hex()} != {expected.hex()}")
-                if pixel(x + 2 * dx, y + 2 * dy) in (bg, rim):
+                if pixel(x + 3 * dx, y + 3 * dy) in (bg, rim):
                     raise ValueError(f"{name} missing antialiasing at {x},{y}")
-        for offset, alpha in ((4, 72), (8, 23), (12, 0)):
+        for offset, alpha in ((1, 72), (5, 23), (9, 0)):
             expected = shade(alpha)
             if pixel(right + offset, WINDOW_TOP + 10) != expected:
                 raise ValueError(f"{name} shadow at offset {offset}")
@@ -1410,7 +1412,7 @@ def check_settings(monitor, scenario, screenshots=None):
                 offset = (y * width + x) * 3
                 return pixels[offset:offset + 3]
 
-            title = pixel(20, WINDOW_TOP + 1)
+            title = pixel(30, WINDOW_TOP + 1)
             cell = terminal_cell(width, pixels)
             if (title == colours["surface"] and title_ink(width, pixels, colours["bright"])
                     and cell == {colours[terminal]}):
@@ -1446,8 +1448,8 @@ def check_settings(monitor, scenario, screenshots=None):
         # The terminal's own first frame: its input cell mixes background
         # and cursor, unlike the desktop or the window placeholder.
         width, pixels = read_framebuffer(monitor)
-        y = WINDOW_TOP + MANAGED_TITLE_HEIGHT + PROMPT_ROW * 16
-        x = 16 + PROMPT_COL * 8
+        y = WINDOW_TOP + MANAGED_TITLE_HEIGHT + MARGIN + PROMPT_ROW * 16
+        x = 16 + MARGIN + PROMPT_COL * 8
         cell = {pixels[(line * width + x + dx) * 3:(line * width + x + dx) * 3 + 3]
                 for line in range(y, y + 16) for dx in range(8)}
         return background in cell and len(cell) > 1
@@ -1680,7 +1682,7 @@ def check_glass_pixels(width, name, on, off, opened, plain):
                 raise ValueError(f"{name} tray icon {slot} missing")
             for ink in visible:
                 graphical(ink, pixel(frame, x, top + 1), "tray icon")
-        if pixel(frame, 20, WINDOW_TOP + 1) != theme["surface"]:
+        if pixel(frame, 30, WINDOW_TOP + 1) != theme["surface"]:
             raise ValueError(f"{name} unexpected glass on default title")
     if width == 1280 and height == 800:
         golden = {"night": "1b242f1f283519202a192029", "day": "babdbfbec2c7cfcfcfcfcfcf",
@@ -1845,7 +1847,7 @@ def check_glass(monitor, folder):
     print("Dock: pin order, focus, minimize, restore and reset passed")
     command('settings set theme.glass.surfaces ["titlebars"]')
     width, title = capture("titlebars-only")
-    i = ((WINDOW_TOP + 1) * width + 20) * 3
+    i = ((WINDOW_TOP + 1) * width + 30) * 3
     j = (20 * width + 12) * 3
     if title[i:i + 3] == THEMES["night"]["surface"] or title[j:j + 3] != THEMES["night"]["raised"]:
         raise ValueError("titlebar opt-in or surface mask failed")
@@ -1878,7 +1880,7 @@ def check_scale(monitor, percent, screenshot=None):
     bottom_limit = logical_height - 40 - window_height - MANAGED_TITLE_HEIGHT - 8
     origin = max(TOP_ROW + 8, min(WINDOW_TOP, bottom_limit))
     # Scale both edges independently, as the compositor rounds each down.
-    x = scaled(left + 4)
+    x = scaled(left + 14)  # Between the round corner and the title.
     top = scaled(origin) + 1
     end = scaled(origin + MANAGED_TITLE_HEIGHT)
     # The terminal's own background begins right below the bar.
@@ -1904,11 +1906,9 @@ def check_scale(monitor, percent, screenshot=None):
 def check_live_scale(monitor, percent, opened):
     """The terminal that opened at `opened` percent keeps its left edge on the
     screen, and its title bar has the height of the scale in use."""
-    x = 16 * opened // 100 + 2  # Left of the title.
+    x = 16 * opened // 100 + 13 * percent // 100  # Between the round corner and the title.
     bar, rim = THEMES["night"]["surface"], THEMES["night"]["raised"]
     title = MANAGED_TITLE_HEIGHT * percent // 100
-    # The frame's lining above the bar has the bar's colour.
-    lining = 4 * percent // 100 + 1
     deadline = time.monotonic() + 30
     while True:
         width, pixels = read_framebuffer(monitor)
@@ -1917,7 +1917,7 @@ def check_live_scale(monitor, percent, opened):
         start = next((y for y in range(1, len(column))
                       if column[y] == bar and column[y - 1] == rim), 0)
         end = next((y for y in range(start, len(column)) if column[y] != bar), start)
-        if (title <= end - start <= title + lining
+        if (title <= end - start <= title + 1
                 and column[end] == THEMES["night"]["background"]):
             break
         if time.monotonic() > deadline:
@@ -1969,7 +1969,7 @@ def check_guest(args, idle, monitor, input_failure):
                 (b"theme check review", b"Theme valid"),
                 (b"theme set review", b"Theme applied"),
                 (b"settings get theme.selected", b"day"),
-                (b"settings get theme.corner_radius", b"8"),
+                (b"settings get theme.corner_radius", b"12"),
                 (b"theme set custom", b"Theme applied"),
                 (b"settings get theme.corner_radius", b"11"),
                 (b"theme list", b"  review"),

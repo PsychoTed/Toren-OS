@@ -222,6 +222,8 @@ struct Surface {
     /// One character cell in buffer pixels: 8 x 16 logical pixels at the
     /// output's scale (protocol 11).
     cell: Cell,
+    /// Around the text, in buffer pixels: the window's corners are round (ADR-0070).
+    margin: u32,
 }
 
 /// A character cell's width and height in buffer pixels.
@@ -237,6 +239,10 @@ impl Cell {
     }
 }
 
+/// Logical pixels on each side of the text. Two of them are a cell's width, and its height, so the
+/// text fills a window whose size is whole cells.
+const MARGIN: u32 = 8;
+
 impl Surface {
     fn allocate(
         width: u32,
@@ -251,8 +257,9 @@ impl Surface {
         // a size that is not whole cells or wider than the grid, show the
         // background.
         let cell = Cell::at(scale);
-        if width < cell.0
-            || height < 2 * cell.1
+        let margin = MARGIN * u32::from(scale) / 100;
+        if width < cell.0 + 2 * margin
+            || height < 2 * cell.1 + 2 * margin
             || width as usize * height as usize * 4 > MAX_LENGTH
         {
             return Err(Error::InvalidArgument);
@@ -276,14 +283,15 @@ impl Surface {
             configure,
             alternate,
             cell,
+            margin,
         })
     }
 
     /// Columns and rows of text in this buffer, at most the screen's.
     fn grid(&self) -> (usize, usize) {
         (
-            ((self.damage.width / self.cell.0) as usize).min(MAX_COLS),
-            ((self.damage.height / self.cell.1) as usize).min(MAX_ROWS),
+            (((self.damage.width - 2 * self.margin) / self.cell.0) as usize).min(MAX_COLS),
+            (((self.damage.height - 2 * self.margin) / self.cell.1) as usize).min(MAX_ROWS),
         )
     }
 
@@ -321,7 +329,7 @@ impl Surface {
         // SAFETY: `allocate` created the object, and `register` passes on
         // nothing but a handle to read it.
         let pixels = unsafe { pixels.pixels_mut() }?;
-        let changed = render(screen, shown, pixels, self.damage, self.cell);
+        let changed = render(screen, shown, pixels, self.damage, self.cell, self.margin);
         Ok(if whole { Some(self.damage) } else { changed })
     }
 }
@@ -608,8 +616,9 @@ fn render(
     pixels: &mut [Pixel],
     Damage { width, height, .. }: Damage,
     size: Cell,
+    margin: u32,
 ) -> Option<Damage> {
-    let width = width as usize;
+    let (width, start) = (width as usize, margin as usize);
     let theme = crate::theme::palette();
     let colors = Colors {
         background: bgra(theme.background),
@@ -617,24 +626,29 @@ fn render(
         theme,
     };
     if shown.is_empty() {
-        // The margin right of the grid and below it.
-        let text_w = screen.cols * size.0 as usize;
-        let text_h = screen.rows * size.1 as usize;
+        // The margin around the grid.
+        let columns = start..start + screen.cols * size.0 as usize;
+        let rows = start..start + screen.rows * size.1 as usize;
         for (y, line) in pixels
             .chunks_exact_mut(width)
             .take(height as usize)
             .enumerate()
         {
-            line[if y < text_h { text_w } else { 0 }..].fill(colors.background);
+            if rows.contains(&y) {
+                line[..columns.start].fill(colors.background);
+                line[columns.end..].fill(colors.background);
+            } else {
+                line.fill(colors.background);
+            }
         }
     }
     let changed = shown.update(screen, |row, column, character, cursor| {
-        let at = (row * size.1 as usize * width) + column * size.0 as usize;
+        let at = (start + row * size.1 as usize) * width + start + column * size.0 as usize;
         draw_character(&mut pixels[at..], width, size, character, cursor, &colors);
     })?;
     Some(Damage {
-        x: changed.left as u32 * size.0,
-        y: changed.top as u32 * size.1,
+        x: margin + changed.left as u32 * size.0,
+        y: margin + changed.top as u32 * size.1,
         width: (changed.right - changed.left) as u32 * size.0,
         height: (changed.bottom - changed.top) as u32 * size.1,
     })
