@@ -120,7 +120,7 @@ affinity, locked memory), which must land before audio.
 
 |Investigation|Before|Questions|
 |-|-|-|
-|**GPU strategy** ([ADR-0017](adr/0017-personalities-and-abi-preparations.md))|0.10 (Pi 5) and Linux compatibility. 0.5 uses the firmware framebuffer with CPU rendering|Own drivers, ported drivers (LinuxKPI-like), Magma, Linux-based driver domain, virtio-gpu as first platform. Fixed already: the system owns the primary display ([ADR-0022](adr/0022-driver-strategy.md))|
+|**GPU strategy** ([ADR-0017](adr/0017-personalities-and-abi-preparations.md))|0.10 (Pi 5) and Linux compatibility. 0.5 uses the firmware framebuffer with CPU rendering|Own drivers, ported drivers (LinuxKPI-like), Magma, Linux-based driver domain, virtio-gpu as first platform. Fixed already: the system owns the primary display ([ADR-0022](adr/0022-driver-strategy.md)). Proposed in [ADR-0071](adr/0071-graphics-sound-and-other-devices.md), not decided|
 |**Driver VM** ([ADR-0022](adr/0022-driver-strategy.md), plan in [DRIVER_VM.md](DRIVER_VM.md))|Moved forward 2026-12-22: the main route to network cards. Steps 1–4 (Linux boots in the guest) before IOMMU|ABI for VMs and virtual CPUs (own ADR), VMM for a Linux guest, kernel size budget. IOMMU and the first PCIe card come after USB devices. Not a release requirement until proven on real hardware|
 |**Audio** ([ADR-0018](adr/0018-realtime-and-audio.md))|0.11|Ableton Live and plugins in current Wine, the ASIO interface and its license, reusable UAC2 and MIDI drivers, clock domains with multiple sound cards|
 
