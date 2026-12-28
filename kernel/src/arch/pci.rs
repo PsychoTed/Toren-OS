@@ -6026,13 +6026,20 @@ pub fn test_device_grant() -> bool {
     let assigned = assign(address);
     let after = FUNCTIONS.lock().iter().find(|f| f.address() == address).copied();
     let Some(after) = after else { return false };
-    // A network card that no guest can have: refused, but only once its BARs are known, and without a change to it.
+    // A network card is made ready for a guest if an IOMMU shields it, also when no reset reaches it. Otherwise it is
+    // refused, but only once its BARs are known, and without a change to it.
     #[cfg(target_arch = "x86_64")]
-    let as_expected = matches!(assigned, Err(ClaimError::Handoff)) && matches!(after.note, Some(DriverNote::NotLent(..))) && !after.assigned;
+    let as_expected = if super::iommu::lendable(address).is_ok() {
+        assigned.is_ok()
+    } else {
+        matches!(assigned, Err(ClaimError::Handoff)) && matches!(after.note, Some(DriverNote::NotLent(..))) && !after.assigned
+    };
     #[cfg(not(target_arch = "x86_64"))]
     let as_expected = assigned.is_ok();
     let verified = after.msix_pages.is_some();
-    let master_unchanged = read_ecam(endpoint.config, 4) as u16 & COMMAND_MASTER == command & COMMAND_MASTER;
+    // The firmware may have left bus mastering on. It is off in a card that is ready for a guest.
+    let master = read_ecam(endpoint.config, 4) as u16 & COMMAND_MASTER;
+    let master_as_expected = master == if cfg!(target_arch = "x86_64") && assigned.is_ok() { 0 } else { command & COMMAND_MASTER };
     if let Ok((lease, _, root)) = assigned {
         cancel_assignment(&lease, root);
     }
@@ -6046,7 +6053,7 @@ pub fn test_device_grant() -> bool {
         "TEST: pci_bar_fixture command={:#06x} msix={} verified={} alias_removed={}",
         command, has_msix, verified, alias_removed
     );
-    if !has_msix || verified != endpoint.msix_pages.is_some() || !master_unchanged || !alias_removed {
+    if !has_msix || verified != endpoint.msix_pages.is_some() || !master_as_expected || !alias_removed {
         return false;
     }
     let Some(f) = FUNCTIONS
