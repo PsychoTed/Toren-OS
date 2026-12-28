@@ -137,6 +137,9 @@ Since 0.6 the installer asks after the code, before anything is written, whether
 encrypted and, if so, the recovery key and the password ("Encryption" below); Ctrl+C at any of
 those questions still writes nothing.
 
+Before that it says if the computer cannot fully shield its network card, and asks if the card may be used
+([ADR-0067](adr/0067-lending-a-network-card-to-the-driver-vm.md), the amendment). A no becomes `cards = "shielded"` in `toren/boot.conf`.
+
 ## Write order and crash safety
 
 Principle: **the new partitions are fully written before any partition table points at them**, and

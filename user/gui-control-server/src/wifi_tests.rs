@@ -15,6 +15,7 @@ const DOWN: u16 = 0x150;
 /// Answers as `vm-host` would.
 struct Service {
     status: u8,
+    flags: u8,
     joined: Vec<u8>,
     known: Vec<u8>,
     nearby: Vec<u8>,
@@ -33,6 +34,7 @@ impl Service {
         }
         Self {
             status: wp::IDLE,
+            flags: 0,
             joined: Vec::new(),
             known: Vec::new(),
             nearby,
@@ -53,7 +55,7 @@ impl Service {
                 self.heard.push((op, request.to_vec()));
             }
             let answer = match op {
-                wp::STATE => [&[self.status], &self.joined[..]].concat(),
+                wp::STATE => [&[self.status | self.flags], &self.joined[..]].concat(),
                 wp::LIST => self.known.clone(),
                 wp::NEARBY => self.nearby.clone(),
                 wp::JOIN => {
@@ -433,6 +435,8 @@ fn every_text_fits() {
         "wifi-no-card",
         "wifi-lost",
         "wifi-idle",
+        "wifi-cable",
+        "wifi-less-protected",
         "wifi-searching",
         "wifi-none",
         "wifi-short",
@@ -471,4 +475,33 @@ fn every_text_fits() {
             "{id}"
         );
     }
+}
+
+#[test]
+fn says_when_the_cable_is_used() {
+    let mut service = Service::new(&[]);
+    let mut panel = Panel::new(true);
+    service.status = wp::JOINED;
+    service.joined = b"Home".to_vec();
+    service.serve(&mut panel, NOW);
+    assert_eq!(panel.note(), None);
+    service.flags = wp::CABLE;
+    service.serve(&mut panel, NOW + 60 * SECOND);
+    assert_eq!(panel.note(), Some("wifi-cable"));
+    assert_eq!(panel.state().0, "wifi-joined");
+    assert_eq!(panel.sign(), Wifi::Joined);
+}
+
+#[test]
+fn says_when_the_card_is_less_protected_and_makes_room_for_it() {
+    let mut service = Service::new(&[]);
+    let mut panel = opened(&mut service);
+    let before = panel.place(TRAY, OUTPUT).unwrap();
+    assert_eq!(panel.warning(), None);
+    service.flags = wp::EXPOSED;
+    service.serve(&mut panel, NOW + 60 * SECOND);
+    assert_eq!(panel.warning(), Some("wifi-less-protected"));
+    let after = panel.place(TRAY, OUTPUT).unwrap();
+    assert_eq!(after.3, before.3 + WARNING);
+    assert_eq!(panel.state().0, "wifi-idle");
 }

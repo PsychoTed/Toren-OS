@@ -70,8 +70,8 @@ build time can cover it. So on a disk from an ISO with a key, the first program 
 **Language, keyboard layout and clock.** `toren/boot.conf` in the first partition is written on the machine too, and Limine 12 refuses a module without a
 hash. So the program hands the kernel the file's 512 bytes in a UEFI configuration table (`64520cbc-0a5c-4945-b2f4-5e965e715489`), without looking at them:
 
-- Anyone who holds the computer can write the file. The kernel takes three settings from it, each from a fixed list: `lang` (`en`, `sv`, `de`, `fr`), `keymap` (`us`, `se`) and
-  `time` (`off`). It ignores the rest, so the file can never be a kernel argument. The same holds for the file as a boot module, on a disk without Secure Boot.
+- Anyone who holds the computer can write the file. The kernel takes four settings from it, each from a fixed list: `lang` (`en`, `sv`, `de`, `fr`), `keymap` (`us`, `se`),
+  `time` (`off`) and `cards` (`shielded`). It ignores the rest, so the file can never be a kernel argument. The same holds for the file as a boot module, on a disk without Secure Boot.
 - The table's address comes from outside the kernel. The kernel (`kernel/src/boot_table.rs`) reads the firmware's tables only where the memory map says that a whole
   table lies in memory kept for the firmware. If not, or if there is no file, Toren starts with the defaults: English, US.
 - The language and the keyboard layout on the boot line still win.
@@ -301,6 +301,8 @@ record the last line, then try the relevant bypass independently.
 - `pci=off` skips enumeration and BAR inventory. Devices are unavailable
   through the PCI driver interface in this mode.
 - `iommu=off` leaves the IOMMUs off, for a computer whose firmware describes them wrongly. `security` and `hwinfo` show it.
+- `cards=shielded` lends the driver VM only network cards that an IOMMU shields fully
+  ([ADR-0067](adr/0067-lending-a-network-card-to-the-driver-vm.md)). `cards = "shielded"` in `toren/boot.conf` does the same.
 - `nosmp` leaves secondary CPUs parked and keeps Limine memory they may
   still use. The BSP still uses its local APIC and timer.
 
