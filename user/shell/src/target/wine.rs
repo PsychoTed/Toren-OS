@@ -7,12 +7,13 @@
 //! | `<id>/about` | the file that it came as: SHA-256, and the name in a line of its own. The program cannot reach it |
 //! | `<id>/data/` | what it sees as its home, with Wine's folder and in that its `C:` |
 //! | `<id>/cache/` | as other apps have it |
+//! | `.old/` | those that the user removed, until their files are gone. |
 //! | `.new/` | the same for the `C:` that they all begin as, which Wine makes once for each of its versions |
 //!
 //! The app's first program (`linux-runtime/src/wine.rs`) copies that one to a new program, and reads from its input what to
 //! start, a line for each, so one can start while others run.
 
-use super::apps::{make_folders, text};
+use super::apps::{clear, make_folders, text};
 use super::linux::{Arguments, Failed, Mapping, ask, open_tree, protocol};
 use crate::windows_file::{file_name, is_shortcut, kind, make_id};
 use crate::windows_icon;
@@ -26,6 +27,7 @@ use toren_gui_proto::installed::{Name, WINDOWS};
 pub(super) const FOLDER: &str = "/user/apps/windows";
 /// No id begins with a point.
 pub(super) const NEW: &str = ".new";
+const OLD: &str = ".old";
 const DATA: &str = "data";
 const ABOUT: &str = "about";
 const DRIVE: &str = "drive_c";
@@ -196,6 +198,33 @@ impl Programs {
         place[8..].copy_from_slice(&at.to_le_bytes());
         self.ask(protocol::TREE_WRITE, [&place, data], &mut [])
             .map(drop)
+    }
+
+    /// Take a program away with its `C:`. That is done at once, and [`clear_removed`] frees the room.
+    pub(super) fn remove_program(&self, program: &str) -> Result<(), Failed> {
+        // Not one of the other folders here, nor what is in a program's.
+        if program.starts_with('.') || program.contains('/') {
+            return Err(Error::InvalidArgument.into());
+        }
+        let old = self.folder(self.root, OLD)?;
+        // What is left of one that had the same id can still be there.
+        for number in 0..u32::MAX {
+            let name = text(format_args!("{number}"))?;
+            if self.look(old, name.as_str())?.is_none() {
+                return self.rename(self.root, program, old, name.as_str());
+            }
+        }
+        Err(Failed::File(protocol::ERR_EXISTS))
+    }
+
+    fn rename(&self, from: u64, name: &str, to: u64, new: &str) -> Result<(), Failed> {
+        let mut head = [0; 17];
+        head[..8].copy_from_slice(&from.to_le_bytes());
+        head[8..16].copy_from_slice(&to.to_le_bytes());
+        head[16] = u8::try_from(name.len()).map_err(|_| Error::InvalidArgument)?;
+        let names = text(format_args!("{name}{new}"))?;
+        let parts = [&head[..], names.as_str().as_bytes()];
+        self.ask(protocol::TREE_RENAME, parts, &mut []).map(drop)
     }
 
     /// Which program is the one at `index`. It may be something else that has no name here: an empty one.
@@ -492,6 +521,24 @@ impl Programs {
             line(format_args!("{path}"))?,
         ))
     }
+}
+
+/// Remove a part of the files of the programs that were removed. `true`: there are no more.
+#[inline(never)]
+pub(super) fn clear_removed(tfs: Handle) -> Result<bool, Failed> {
+    let programs = Programs::open(tfs)?;
+    let Some(old) = programs.look(programs.root, OLD)? else {
+        return Ok(true);
+    };
+    let Some((_, name)) = programs.at(old.node, 0)? else {
+        programs.remove(programs.root, OLD)?;
+        return Ok(true);
+    };
+    clear(
+        tfs,
+        text(format_args!("{FOLDER}/{OLD}/{}", name.as_str()))?.as_str(),
+    )?;
+    Ok(false)
 }
 
 /// The program in an id from [`Programs::next`], and the shortcut's path in its `C:`.

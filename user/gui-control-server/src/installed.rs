@@ -283,7 +283,7 @@ impl Started {
 /// What to tell the user when an app did not start, or does so only later, as a message ID.
 pub fn message(outcome: Outcome) -> Option<&'static str> {
     match outcome {
-        Outcome::Started | Outcome::Passed => None,
+        Outcome::Started | Outcome::Passed | Outcome::Removed => None,
         Outcome::Running => Some("linux-app-running"),
         Outcome::Full => Some("linux-app-full"),
         Outcome::NotInstalled => Some("linux-app-gone"),
@@ -295,6 +295,16 @@ pub fn message(outcome: Outcome) -> Option<&'static str> {
     }
 }
 
+/// The same for an app that was to be removed.
+pub fn removal_message(outcome: Outcome) -> &'static str {
+    match outcome {
+        // Whoever removed it, it is gone.
+        Outcome::Removed | Outcome::NotInstalled => "linux-app-removed",
+        Outcome::Running => "linux-app-open",
+        _ => "linux-app-not-removed",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,6 +312,16 @@ mod tests {
 
     fn name(text: &str) -> Name {
         Name::clean(text).unwrap()
+    }
+
+    #[test]
+    fn an_app_that_was_gone_already_is_said_to_be_removed() {
+        let said = [Outcome::Removed, Outcome::NotInstalled].map(removal_message);
+        assert_eq!(said, ["linux-app-removed"; 2]);
+        assert_eq!(removal_message(Outcome::Running), "linux-app-open");
+        assert_eq!(removal_message(Outcome::Files), "linux-app-not-removed");
+        // Nothing to say about a start.
+        assert_eq!(message(Outcome::Removed), None);
     }
 
     #[test]

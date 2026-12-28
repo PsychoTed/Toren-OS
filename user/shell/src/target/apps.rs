@@ -211,9 +211,9 @@ fn folder(
     })
 }
 
-/// Remove a part of what is in a folder of [`LOOSE`]. `true`: there is no more.
+/// Remove a part of what is in a folder of [`LOOSE`], or of the Windows programs that were removed. `true`: there is no more.
 #[inline(never)]
-fn clear(tfs: Handle, path: &str) -> Result<bool, Failed> {
+pub(super) fn clear(tfs: Handle, path: &str) -> Result<bool, Failed> {
     let mut buf = [0; MAX_MESSAGE];
     let (reply, _) = ask(tfs, &mut buf, protocol::CLEAR, [path.as_bytes(), &[]])?;
     Ok(reply == [1])

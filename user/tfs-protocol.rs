@@ -208,7 +208,7 @@ pub const SYSTEM_UNDO: u32 = 77;
 /// Object op as `SYSTEM_CHANGE`. Empty. Use changes again that were left out. Reply: empty.
 pub const SYSTEM_USE: u32 = 78;
 
-/// Only through `tfs-apps`, and only for a folder in `/user/apps/linux/.files`: its path. Removes a part of what is in it,
+/// Only through `tfs-apps`, and only for a folder in `/user/apps/linux/.files` or `/user/apps/windows/.old`: its path. Removes a part of what is in it,
 /// and at last itself. Reply: `u8` 1 when it is gone, or was not there; ask again after 0.
 pub const CLEAR: u32 = 79;
 
