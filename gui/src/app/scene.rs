@@ -105,7 +105,7 @@ pub(crate) fn background(look: &Look<'_>) -> Piece {
     Piece::new(key, Some(look.window))
 }
 
-/// A label or button: one piece.
+/// A label, a button or a panel's face: one piece.
 pub(crate) fn widget<M>(
     look: &Look<'_>,
     placed: &Placed<M>,
@@ -150,6 +150,12 @@ pub(crate) fn widget<M>(
                 | u32::from(focused) << 5
                 | u32::from(pressed) << 6
                 | u32::from(placed.flat) << 8
+        }
+        Widget::Panel => {
+            for [r, g, b] in [p.background, p.surface, p.text_dim] {
+                key = key.rgba([r, g, b, 255]);
+            }
+            1 << 9
         }
         Widget::Canvas(_) | Widget::List(_) => 1 << 7,
     };

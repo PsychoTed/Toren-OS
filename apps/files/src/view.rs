@@ -111,7 +111,24 @@ pub fn header(files: &Files) -> Header<'_, Msg> {
             crumbs.push((Text::data(name), width, path.to_vec()));
         }
     }
-    let mut path_row = Vec::new();
+    // A place that is no folder, such as the trash.
+    let other = PLACES
+        .iter()
+        .find(|place| files.shown != FOLDER && place.shows == files.shown);
+    let place = match other {
+        Some(place) => place.icon,
+        None if files.looking() => Icon::System,
+        None => Icon::Home,
+    };
+    // What the path starts with, on the field that it is in.
+    let mut path_row = vec![
+        Element::from(icon(place, Role::Accent))
+            .padding(9)
+            .length(Length::Fixed(34)),
+    ];
+    if let Some(place) = other {
+        path_row.push(label(Text::id(place.label)).align(Align::Start).truncate());
+    }
     for (text, chars, path) in crumbs {
         let here = path == files.folder;
         path_row.push(
@@ -124,7 +141,7 @@ pub fn header(files: &Files) -> Header<'_, Msg> {
         );
     }
     path_row.push(label(Text::data("")).fill()); // i18n: data (the empty rest)
-    items.push(row(path_row).spacing(4).fill());
+    items.push(row(path_row).spacing(4).panel().fill());
     Header::new()
         .start(items)
         .end(vec![menu_button(files)])
