@@ -14,7 +14,6 @@ use crate::pixels::{MAX_LENGTH, Pixels};
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::vec;
 use core::cell::UnsafeCell;
 use core::time::Duration;
 use libtoren::{
