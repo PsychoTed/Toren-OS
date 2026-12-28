@@ -44,6 +44,9 @@ menu-power-off-question = Éteindre ?
 menu-power-restart-question = Redémarrer ?
 menu-power-cancel = Annuler
 menu-power-confirm = Confirmer
+menu-remove-question = Supprimer ce programme ?
+menu-remove-files = Et tout ce que contient son C:
+menu-remove-confirm = Supprimer
 
 # Secure attention view (Ctrl+Alt+Del): the letter in brackets is the key.
 trusted-reset-appearance = Rétablir le style (T)
@@ -84,6 +87,9 @@ linux-app-running = { $app } est déjà en cours d'exécution
 linux-app-full = { $app } ne peut pas démarrer : quatre applis installées sont déjà ouvertes
 linux-app-gone = { $app } n'est plus installé
 linux-app-failed = { $app } n'a pas pu démarrer
+linux-app-removed = { $app } est supprimé
+linux-app-open = { $app } est ouvert. Fermez-le avant de le supprimer
+linux-app-not-removed = { $app } n'a pas pu être supprimé
 linux-file-title = Programme Linux inconnu
 linux-file-no-program = { $app } n'est pas un programme que ce type d'ordinateur peut exécuter
 linux-file-no-wine = { $app } est un programme Windows. Il faut Wine, qui est dans la bibliothèque d'applications

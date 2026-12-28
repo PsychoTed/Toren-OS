@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicU32, Ordering, fence};
 use libtoren::{Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, window};
 use toren_gui_proto::installed::{
     EDGE, ICON_BYTES, ICON_HEAD, Language, MAX_ENCODED, Name, Outcome, Request, WINE, decode_app,
-    decode_icon, decode_outcome,
+    decode_icon, decode_outcome, own_id,
 };
 
 use crate::connections::INSTALLED_READY;
@@ -49,8 +49,10 @@ struct Start {
 /// The one request or its answer. It belongs to the desktop's thread while [`Worker::busy`] is `false`, and to the worker
 /// from the signal on `wake` to the one on `INSTALLED_READY`.
 struct Slot {
-    /// `None`: make a list.
+    /// `None`: `remove`.
     start: Option<Start>,
+    /// The app to remove, and its name. `None`: make a list.
+    remove: Option<(AppId, Name)>,
     /// The list is the one that the menu has, with more icons.
     icons: bool,
     /// Which of [`LISTS`] to make: the one that the menu does not have.
@@ -65,6 +67,7 @@ enum Answer {
     /// The list is made.
     Listed,
     Start(Outcome),
+    Removed(Outcome, Name),
 }
 
 struct Shared<T>(UnsafeCell<T>);
@@ -74,6 +77,7 @@ unsafe impl<T> Sync for Shared<T> {}
 
 static SLOT: Shared<Slot> = Shared(UnsafeCell::new(Slot {
     start: None,
+    remove: None,
     icons: false,
     list: 0,
     answer: None,
@@ -91,6 +95,8 @@ pub enum Done {
     List(&'static List),
     /// An app started, or not.
     Start(Outcome, Name),
+    /// An app is removed, or not.
+    Removed(Outcome, Name),
 }
 
 pub struct Worker {
@@ -104,6 +110,8 @@ pub struct Worker {
     icons: bool,
     /// So is this start.
     next: Option<Start>,
+    /// This app is to be removed.
+    remove: Option<(AppId, Name)>,
     /// The name of the app that was asked for last.
     name: Name,
     /// After [`Done::Start`]: which Windows program the file was, or empty.
@@ -136,6 +144,7 @@ impl Worker {
             look: false,
             icons: false,
             next: None,
+            remove: None,
             name: Name::EMPTY,
             called: AppId::EMPTY,
         })
@@ -144,6 +153,12 @@ impl Worker {
     /// Look which apps there are now.
     pub fn look(&mut self) -> Result<(), Error> {
         self.look = true;
+        self.go_on()
+    }
+
+    /// Remove the app `id` with what it has saved.
+    pub fn remove(&mut self, id: &str, name: &str) -> Result<(), Error> {
+        self.remove = Some((AppId::new(id), Name::clean(name).unwrap_or(Name::EMPTY)));
         self.go_on()
     }
 
@@ -191,13 +206,18 @@ impl Worker {
 
     /// Hand the worker what waits, a start first. After each [`Self::complete`], when the menu has the new list.
     pub fn go_on(&mut self) -> Result<(), Error> {
-        if self.busy || (self.next.is_none() && !self.look && !self.icons) {
+        let has_work = self.next.is_some() || self.remove.is_some() || self.look || self.icons;
+        if self.busy || !has_work {
             return Ok(());
         }
         // SAFETY: the worker is idle, so the slot is this thread's.
         let slot = unsafe { &mut *SLOT.0.get() };
         slot.start = self.next.take();
-        if slot.start.is_none() {
+        slot.remove = match slot.start {
+            Some(_) => None,
+            None => self.remove.take(),
+        };
+        if slot.start.is_none() && slot.remove.is_none() {
             slot.icons = !core::mem::take(&mut self.look);
             // A new list says itself whether icons are missing.
             self.icons = false;
@@ -231,6 +251,7 @@ impl Worker {
                 self.called = slot.called;
                 Done::Start(outcome, self.name)
             }
+            Answer::Removed(outcome, name) => Done::Removed(outcome, name),
         };
         Some(done)
     }
@@ -252,13 +273,16 @@ extern "C" fn worker_main(arg: u64) -> ! {
             fence(Ordering::Acquire);
             // SAFETY: the desktop has handed the slot over with its signal.
             let slot = unsafe { &mut *SLOT.0.get() };
-            slot.answer = Some(match slot.start.take() {
-                Some(start) => {
+            slot.answer = Some(match (slot.start.take(), slot.remove.take()) {
+                (Some(start), _) => {
                     let (outcome, id) = launch(Endpoint(apps), start);
                     slot.called = id;
                     Answer::Start(outcome)
                 }
-                None => {
+                (None, Some((id, name))) => {
+                    Answer::Removed(remove(Endpoint(apps), id.as_str()), name)
+                }
+                (None, None) => {
                     // SAFETY: the menu has the other one, which nobody writes to.
                     let (list, shown) = unsafe {
                         let [list, shown] = [slot.list, 1 - slot.list].map(|i| LISTS[i].0.get());
@@ -396,6 +420,14 @@ fn launch(apps: Endpoint, start: Start) -> (Outcome, AppId) {
     let outcome = answer.and_then(|(len, _)| decode_outcome(&buf[..len]).ok());
     let (outcome, id) = outcome.unwrap_or((Outcome::Failed, ""));
     (outcome, AppId::new(id))
+}
+
+fn remove(apps: Endpoint, id: &str) -> Outcome {
+    let mut buf = [0; MAX_ENCODED];
+    let request = Request::Remove { id: own_id(id) };
+    let answer = ask(apps, request, [None; 2], &mut buf).ok();
+    let outcome = answer.and_then(|(len, _)| decode_outcome(&buf[..len]).ok());
+    outcome.map_or(Outcome::Failed, |(outcome, _)| outcome)
 }
 
 /// Waits as long as it takes: the worker's own questions all have an end, and one that crashes answers at once.

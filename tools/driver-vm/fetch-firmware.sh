@@ -94,5 +94,25 @@ later . iwlwifi-100-5.ucode iwlwifi-105-6.ucode iwlwifi-135-6.ucode iwlwifi-1000
     iwlwifi-ma-b0-hr-b0-89.ucode iwlwifi-gl-c0-fm-c0-98.ucode iwlwifi-gl-c0-fm-c0.pnvm iwlwifi-sc-a0-gf-a0-100.ucode
 gzip -dc "$work/files/usr/share/doc/$package/licenses/LICENCE.iwlwifi_firmware.gz" >"$work/later/LICENCE.iwlwifi_firmware"
 
+# Built-in Wi-Fi (ath10k): of every card the newest file that the driver takes, and what it knows of each maker's board. ath9k needs none.
+fetch qualcomm-wireless 1 b5a8994734a9cda82008cb7b449aa2aab4eafa62e6813e24655b07eee6f41b7f
+later ath10k/QCA6174/hw2.1 board.bin board-2.bin firmware-5.bin
+later ath10k/QCA6174/hw3.0 board.bin board-2.bin firmware-6.bin
+later ath10k/QCA9377/hw1.0 board.bin board-2.bin firmware-6.bin
+later ath10k/QCA9887/hw1.0 board.bin firmware-5.bin
+later ath10k/QCA9888/hw2.0 board-2.bin firmware-5.bin
+later ath10k/QCA988X/hw2.0 board.bin firmware-5.bin
+later ath10k/QCA99X0/hw2.0 board-2.bin firmware-5.bin
+later ath10k/QCA9984/hw1.0 board-2.bin firmware-5.bin
+{
+    gzip -dc "$work/files/usr/share/doc/$package/licenses/LICENSE.QualcommAtheros_ath10k.gz"
+    # What Qualcomm wants said about others' code in these files. Some cards share one notice.
+    for notice in QCA6174/hw2.1/notice_ath10k_firmware-5 QCA6174/hw3.0/notice_ath10k_firmware-6 QCA9887/hw1.0/notice_ath10k_firmware-5 \
+        QCA99X0/hw2.0/notice_ath10k_firmware-5 QCA4019/hw1.0/notice_ath10k_firmware-5; do
+        printf '\n==== %s ====\n\n' "$notice"
+        zstd --quiet --decompress <"$work/files/usr/lib/firmware/ath10k/$notice.txt.zst"
+    done
+} >"$work/later/LICENSE.QualcommAtheros_ath10k"
+
 "$(dirname "$0")/pack-firmware.sh" "$work/later" "$archive"
 du -sh "$out/lib/firmware" "$archive"

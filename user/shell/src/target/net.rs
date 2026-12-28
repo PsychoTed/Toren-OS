@@ -50,6 +50,7 @@ impl Shell {
             np::ERR_BUSY => Msg::NetBusy,
             np::ERR_TIMEOUT => Msg::NetTimeout,
             NO_NAME_SERVER => Msg::NetNoNameServer,
+            np::ERR_MALFORMED => Msg::NetBadName,
             np::ERR_NOT_FOUND => Msg::NetNotFound,
             np::ERR_ADDRESS => Msg::NetAddress,
             np::ERR_RIGHT => Msg::NetRight,

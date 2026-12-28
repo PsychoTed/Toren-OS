@@ -268,3 +268,56 @@ fn a_bold_text_has_more_ink_and_without_a_bold_font_it_is_as_the_others() {
     one.set_page("bold");
     assert_eq!(ink(&mut one), normal);
 }
+
+/// A window with a field on a panel, whose button is only text.
+struct Field(bool);
+
+impl App for Field {
+    type Message = Msg;
+    fn title(&self) -> Text {
+        Text::data("Field") // i18n: data (test)
+    }
+    fn update(&mut self, _: Msg) -> Task {
+        Task::None
+    }
+    fn view(&self) -> Element<'_, Msg> {
+        let dot: Element<'_, Msg> = canvas(20.0, 20.0).into();
+        let button = button(Text::data("Go")).flat().on_press(Msg::Add); // i18n: data (test)
+        let field = row(vec![
+            dot.length(Length::Fixed(20)),
+            button.length(Length::Fixed(60)),
+        ]);
+        let field = if self.0 { field.panel() } else { field };
+        column(vec![field.length(Length::Fixed(40))]).padding(10)
+    }
+}
+
+#[test]
+fn a_panel_is_a_round_face_that_only_shows() {
+    let draw = |panel| {
+        let environment = Environment {
+            language: "en",
+            translations: &[("en", "")],
+            keyboard: Layout::Us,
+            palette: Palette::NIGHT,
+            fonts: Vec::new(),
+        };
+        let mut ui = Ui::new(Field(panel), environment, SIZE).unwrap();
+        let mut pixels = vec![[0u8; 4]; SIZE.width * SIZE.height];
+        ui.paint(&mut pixels);
+        (ui.semantics().len(), pixels)
+    };
+    let ((plain, without), (nodes, with)) = (draw(false), draw(true));
+    // Nothing more to tell about, and no other widget has moved.
+    assert_eq!(plain, nodes);
+    let at = |pixels: &[[u8; 4]], x: usize, y: usize| pixels[y * SIZE.width + x];
+    // The middle, and below the canvas, which stands on the panel.
+    for (x, y) in [(200, 30), (20, 30), (20, 12)] {
+        assert_ne!(at(&with, x, y), at(&without, x, y), "{x},{y}");
+        assert_eq!(at(&with, x, y), at(&with, 200, 30));
+    }
+    // The corner is round, and beside the panel is the window.
+    for (x, y) in [(10, 10), (5, 30), (200, 60)] {
+        assert_eq!(at(&with, x, y), at(&without, x, y), "{x},{y}");
+    }
+}

@@ -259,7 +259,7 @@ pub(super) fn place<M>(
         place_bar(drawing, place, &mut after);
     }
     for placed in placed.iter_mut().chain(&mut after) {
-        placed.bar = true;
+        placed.clear = true;
         // The app's own labels are as quiet as the title without the focus.
         if !look.focused && matches!(placed.widget, Widget::Label { .. }) {
             placed.color = Role::TextDim;
