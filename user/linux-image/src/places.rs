@@ -8,14 +8,16 @@
 use core::fmt::{self, Display, Formatter};
 
 /// The capabilities for the folders, in this order.
-pub const GRANTS: [&str; MOST] = ["files", "files-1", "files-2", "files-3"];
+pub const GRANTS: [&str; MOST] = ["files", "files-1", "files-2", "files-3", "files-4"];
 /// The first one too. Every process of the command has a capability for each.
-pub const MOST: usize = 4;
+pub const MOST: usize = 5;
 
 /// Where an installed app sees its own files, its runtime and its data, which is the user's.
 pub const APP: &str = "app";
 pub const RUNTIME: &str = "usr";
 pub const HOME: &str = "home";
+/// The app's own folder in the user's Downloads, if it asked for that folder.
+pub const DOWNLOADS: &str = "downloads";
 
 /// The capability for the folder with the `C:` that a new Windows program begins with. Only the runtime itself reads it.
 pub const WINDOWS: &str = "windows";

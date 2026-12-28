@@ -43,6 +43,9 @@ mod cwd;
 #[cfg(any(test, target_os = "none"))]
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
 mod devices;
+#[cfg(any(test, target_os = "none"))]
+#[cfg_attr(not(target_os = "none"), allow(dead_code))] // host: only the unit tests use it
+mod downloads;
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
 mod json;
 #[cfg(any(test, target_os = "none"))]

@@ -11,13 +11,14 @@ use super::linux::{
     needs_libraries, open_folder, open_tree, protocol, read_given, starter,
 };
 use super::{NORMAL, RED, Shell};
+use crate::downloads;
 use crate::text::Msg;
 use core::fmt::Write;
 use libtoren::wire::MAX_MESSAGE;
 use libtoren::{Error, ExitStatus, KILL_ON_CLOSE, OwnedHandle, SpawnGrant, launch, rights};
 use libtoren::{Handle, process_label, process_spawn};
 use linux_image::input::FILE;
-use linux_image::places::{APP, HOME, RUNTIME};
+use linux_image::places::{APP, DOWNLOADS, HOME, RUNTIME};
 use manifest::{Manifest, Search, file_arguments};
 use toren_gui_proto::installed::{Ending, Name};
 use toren_net::{protocol as np, why};
@@ -42,6 +43,9 @@ const LOOSE: &str = "/user/apps/linux/.files";
 const LONGEST: u64 = 256 * 1024 * 1024;
 /// The user's side of the apps: what they keep (ADR-0038).
 const DATA: &str = "/user/apps";
+/// The user's Downloads, and which app has which folder there: a folder with the same name, and in it one named by the app's id.
+const USERS_DOWNLOADS: &str = "/user/Downloads";
+const OWNERS: &str = "/user/apps/linux/.downloads";
 pub(super) const KIND: &str = "linux";
 /// The internet, not the home network, where the server of the test is.
 const NET: u64 = if cfg!(feature = "test-repository") {
@@ -57,6 +61,7 @@ struct About {
     /// The folder with the versions of its runtime.
     runtime: Arguments,
     wants_network: bool,
+    wants_downloads: bool,
 }
 
 /// Whether it can be one name in a path.
@@ -138,6 +143,7 @@ fn about(tfs: Handle, app: &str) -> Result<About, Failed> {
         wants_network: about
             .list("Context", "shared")
             .any(|what| what == "network"),
+        wants_downloads: downloads::wants(about.list("Context", "filesystems")),
     })
 }
 
@@ -156,6 +162,8 @@ pub(super) struct App<'a> {
     pub place: &'a str,
     /// The folder for its data and its cache.
     pub own: &'a str,
+    /// What [`Shell::downloads`] found.
+    pub downloads: Option<Folder>,
     pub args: &'a str,
     /// As [`Program::begin`].
     pub begin: Option<&'a OwnedHandle>,
@@ -215,6 +223,54 @@ fn folders(tfs: Handle, own: &str, app: &str, runtime: &str) -> Result<[Folder; 
         folder(APP, format_args!("{app}/files"), true)?,
         folder(RUNTIME, format_args!("{runtime}/files"), true)?,
     ])
+}
+
+/// The app's own folder in the user's Downloads, by its name and with the same one at every start. Two apps with one name never share
+/// it: [`OWNERS`] says whose it is, also when the user has thrown the folder away.
+#[inline(never)]
+fn downloads(tfs: Handle, id: &str, name: &str) -> Result<Folder, Failed> {
+    /// Then something is wrong.
+    const ATTEMPTS: u32 = 100;
+    make_folders(tfs, format_args!("{OWNERS}"))?;
+    make_folder(tfs, USERS_DOWNLOADS)?;
+    for attempt in 1..=ATTEMPTS {
+        let mut label = Arguments::EMPTY;
+        downloads::write_label(&mut label, name, id, attempt)
+            .map_err(|_| Failed::File(protocol::ERR_INVALID_NAME))?;
+        let label = label.as_str();
+        let place = text(format_args!("{USERS_DOWNLOADS}/{label}"))?;
+        let owner = text(format_args!("{OWNERS}/{label}"))?;
+        let own = text(format_args!("{OWNERS}/{label}/{id}"))?;
+        let is_own = is_there(tfs, own.as_str())?;
+        // One that was there before belongs to the user.
+        if is_own || !is_there(tfs, place.as_str())? && make_new(tfs, owner.as_str())? {
+            make_folder(tfs, own.as_str())?;
+            return folder(tfs, DOWNLOADS, format_args!("{}", place.as_str()), false);
+        }
+    }
+    Err(Failed::File(protocol::ERR_EXISTS))
+}
+
+#[inline(never)]
+fn is_there(tfs: Handle, path: &str) -> Result<bool, Failed> {
+    match open_tree(tfs, path, true) {
+        Ok(_) => Ok(true),
+        Err(Failed::File(protocol::ERR_NOT_FOUND)) => Ok(false),
+        // A file.
+        Err(Failed::File(protocol::ERR_NOT_A_DIRECTORY)) => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
+/// `false`: something is there already.
+#[inline(never)]
+fn make_new(tfs: Handle, path: &str) -> Result<bool, Failed> {
+    let mut buf = [0; MAX_MESSAGE];
+    match ask(tfs, &mut buf, protocol::MKDIR, [path.as_bytes(), &[]]) {
+        Ok(_) => Ok(true),
+        Err(Failed::File(protocol::ERR_EXISTS)) => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// Make the folder at `path`, below `/user`, and those above it.
@@ -331,9 +387,11 @@ impl Shell {
         };
         let started = own_folder(id).and_then(|own| {
             let keyboard = Keyboard::new(self.memory_for_programs())?;
+            let downloads = self.downloads(id, app.as_str())?;
             let app = App {
                 place: app.as_str(),
                 own: own.as_str(),
+                downloads,
                 args,
                 begin: None,
                 picks: None,
@@ -354,6 +412,19 @@ impl Shell {
         }
         let tfs = self.tfs.ok_or(Error::CapDenied)?;
         installed(tfs, text(format_args!("{FOLDER}/{KIND}/{id}"))?)
+    }
+
+    /// The folder in the user's Downloads of the app that is at `app`, if it asks for that folder. Not a part of
+    /// [`Self::start_app`]: together they need more than the shell's stack.
+    #[inline(never)]
+    pub(super) fn downloads(&self, id: &str, app: &str) -> Result<Option<Folder>, Failed> {
+        let tfs = self.tfs.ok_or(Error::CapDenied)?;
+        if !about(tfs, app)?.wants_downloads {
+            return Ok(None);
+        }
+        // In English: it is the same folder when the user changes the language.
+        let name = self.name_of(id, app, "en");
+        downloads(tfs, id, name.as_str()).map(Some)
     }
 
     /// The app's name for people, which is a stranger's text, or the last part of its id. In `language` (`sv`) if it
@@ -444,6 +515,7 @@ impl Shell {
         let App {
             place: app,
             own,
+            downloads,
             args,
             begin,
             picks,
@@ -462,11 +534,20 @@ impl Shell {
         }
         let file = program_file(tfs, app, about.command.as_str())?;
         let name = text(format_args!("/app/bin/{}", about.command.as_str()))?;
+        let with_downloads;
+        let folders: &[Folder] = match downloads {
+            None => &folders,
+            Some(downloads) => {
+                let [root, home, app, runtime] = folders;
+                with_downloads = [root, home, app, runtime, downloads];
+                &with_downloads
+            }
+        };
         let program = Program {
             name: name.as_str(),
             args,
             file,
-            folders: &folders,
+            folders,
             reach: about.wants_network.then_some(np::rights::CONNECT),
             begin,
             desktop,

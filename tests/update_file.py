@@ -245,7 +245,7 @@ def main():
 
     with Machine(out, "refused", qemu, disk, files) as pc:
         start = pc.type("write /a.txt kept")
-        pc.wait(rb"\ntoren:/> $", start, 30)
+        pc.wait(rb"\ntoren:/> ", start, 30)
         # So that a lost key here and a file lost later look different (DOS-271).
         start = pc.type("cat /a.txt")
         pc.wait(rb"\nkept\n", start, 30)

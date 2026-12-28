@@ -68,7 +68,7 @@ ENDED = ["one", "two"]
 WORDS = ["toren", "secret"]
 SINGLE = [("a", b"a"), ("ret", b"\r"), ("backspace", b"\x7f"), ("up", b"\x1b[A"), ("left", b"\x1b[D"),
           ("delete", b"\x1b[3~"), ("esc", b"\x1b"), ("ctrl-a", b"\x01"), ("ctrl-c", b"\x03"), ("q", b"q")]
-KEYS = {" ": "spc", "-": "minus", "/": "slash", "<": "backspace", ".": "dot", "_": "shift-minus"}
+KEYS = {" ": "spc", "-": "minus", "/": "slash", "<": "backspace", ".": "dot", "_": "shift-minus", "D": "shift-d"}
 # Of the package `busybox-static`. It is GPL software: the test only runs it.
 BUSYBOX = "/usr/bin/busybox"
 
@@ -172,6 +172,13 @@ LOCKED_IN = [
     ("apps run org.example.locked refused", (PRINTED / "locked_in_refused.txt").read_bytes()),
     ("apps run org.example.locked app", IN_APP),
 ]
+# What an app saves in Downloads is in the user's, in a folder of the app's own, which is the same at the next start.
+DOWNLOADED = [
+    ("apps run org.example.fetcher cp /usr/etc/platform /home/Downloads/page", b""),
+    ("apps run org.example.fetcher cat /home/Downloads/page", b"the runtime\n"),
+    ("cat /user/Downloads/fetcher/page", b"the runtime\n"),
+    ("ls /user/Downloads", b"   <DIR>  fetcher/\n0 file(s), 1 dir(s), 0 bytes\n"),
+]
 
 
 def told_of_memory(log, type_line):
@@ -254,6 +261,7 @@ def confined(log, type_line):
     return (
         ran_lines(log, type_line, LOCKED_IN)
         and stayed_confined(log, type_line)
+        and ran_lines(log, type_line, DOWNLOADED)
         and raced_safely(log, type_line)
     )
 
