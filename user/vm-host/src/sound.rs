@@ -76,6 +76,8 @@ pub struct Result {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum News {
+    /// The controller plays the first of it.
+    Begins(Format),
     Ended(Result),
     /// Linux's error number, or 0 if the guest was silent or made no sense.
     Failed(Format, u32),
@@ -95,8 +97,9 @@ pub struct Player {
     plan: Plan,
     step: usize,
     state: State,
-    /// When the guest last said something.
+    /// When the guest last said something, and when it said that it plays.
     heard: u64,
+    began: u64,
     /// Bytes of the stream that the guest has, and those that it may have.
     sent: usize,
     allowed: usize,
@@ -118,6 +121,7 @@ impl Player {
             step: 0,
             state: State::Between,
             heard: now,
+            began: now,
             sent: 0,
             allowed: 0,
             report: [0; Report::SIZE],
@@ -147,6 +151,7 @@ impl Player {
         }
         if matches!(self.state, State::Offered) && port.opened() {
             self.state = State::Plays;
+            self.began = now;
             (self.sent, self.filled) = (0, 0);
             (self.played, self.missed, self.starved) = (0, 0, 0);
             (self.total, self.worst) = (0, 0);
@@ -169,7 +174,10 @@ impl Player {
             self.filled = 0;
             self.heard = now;
             match Report::decode(&self.report) {
-                Some(Report::Started) => {}
+                Some(Report::Started) => {
+                    self.began = now;
+                    return Some(News::Begins(format));
+                }
                 Some(Report::Played {
                     late,
                     missed,
@@ -182,9 +190,7 @@ impl Player {
                 Some(Report::Failed(error)) => return Some(self.failed(port, format, error, now)),
                 None => return Some(self.failed(port, format, 0, now)),
             }
-            if u64::from(self.played) * u64::from(format.period)
-                >= u64::from(self.plan.seconds) * u64::from(RATE)
-            {
+            if self.over(format, now) {
                 let result = self.result(format);
                 self.next(port, now);
                 return Some(News::Ended(result));
@@ -192,6 +198,14 @@ impl Player {
         }
         self.send(port, ram, format);
         None
+    }
+
+    /// All of it has been played, or the time is up: a guest that is always too late starts the controller again and
+    /// again, and would need many times as long for as many periods.
+    fn over(&self, format: Format, now: u64) -> bool {
+        let seconds = u64::from(self.plan.seconds);
+        u64::from(self.played) * u64::from(format.period) >= seconds * u64::from(RATE)
+            || now.saturating_sub(self.began) > (seconds + 1) * 1_000_000_000
     }
 
     fn send(&mut self, port: &mut Port, ram: &mut impl Memory, format: Format) {
@@ -345,6 +359,19 @@ mod tests {
             matches!(exchange(2 * SILENCE_NS + 2), Some(News::Failed(f, 0)) if f.period == 128)
         );
         assert_eq!(exchange(2 * SILENCE_NS + 3), Some(News::Done));
+    }
+
+    #[test]
+    fn a_step_ends_after_its_sound_or_its_time() {
+        let (mut player, _) = player("2:480");
+        let format = player.plan.steps[0].unwrap();
+        player.began = 5_000_000_000;
+        assert!(!player.over(format, 8_000_000_000));
+        assert!(player.over(format, 8_000_000_001));
+        player.played = 199;
+        assert!(!player.over(format, 7_000_000_000));
+        player.played = 200;
+        assert!(player.over(format, 7_000_000_000));
     }
 
     #[test]

@@ -339,10 +339,19 @@ In QEMU without hardware virtualization the program ran 0.5 to 0.7 ms after the 
 
 `sound-tone=SECONDS[:PERIOD,PERIOD...][+THREADS]` on the boot line starts the guest, if the image has `driver-vm-sound-linux` and
 `driver-vm-sound-ramdisk` as modules. It plays 440 Hz at the left and 660 Hz at the right, for so long with each period (1024, 480, 240 and 64 frames unless others are named, two periods
-in the buffer), and with `+THREADS` that many threads count for ever meanwhile. After each period length `vm-host` prints how many periods were
+in the buffer; a guest that is always too late gets a second more, and then the next one comes), and with `+THREADS` that many threads count for ever meanwhile. After each period length `vm-host` prints how many periods were
 played and missed, and the time from the controller's interrupt to the guest's program: mean, 99.9 % and worst.
 
-**Not measured on a real computer yet.** In QEMU without hardware virtualization it was 0.5 to 0.6 ms on average.
+**First measured on 2026-12-28** on an Asus GL753VD with nothing else to do, a minute for each length. The tone was clean in all three:
+
+| Period | Played | Missed | Starved | Mean | 99.9 % | Worst |
+|---|---|---|---|---|---|---|
+| 21.33 ms | 2813 | 0 | 0 | 0.916 ms | 1.5 ms | 3.666 ms |
+| 10 ms | 6000 | 0 | 0 | 0.916 ms | 1.166 ms | 1.166 ms |
+| 5 ms | 12000 | 0 | 0 | 0.916 ms | 1.166 ms | 1.333 ms |
+
+At 1.33 ms there was a buzz and then ticks, and no result: the step had no time limit then. Not measured yet: with the other processors
+busy. In QEMU without hardware virtualization the mean was 0.5 to 0.6 ms, and 1.33 ms fails there too.
 
 ## The guest image
 

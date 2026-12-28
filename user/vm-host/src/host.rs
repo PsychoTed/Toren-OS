@@ -636,6 +636,10 @@ impl Outside {
         if let Some(sound) = &mut self.sound {
             match sound.exchange(&mut devices.sound, ram, clock_get()?) {
                 None => {}
+                Some(News::Begins(format)) => say(format_args!(
+                    "vm-host: plays in periods of {} frames\n",
+                    format.period
+                )),
                 Some(News::Ended(r)) => say(format_args!(
                     "vm-host: sound in periods of {} frames: {} played, {} missed, {} starved; from interrupt to program: mean {} us, 99.9 % {}, worst {}\n",
                     r.format.period, r.played, r.missed, r.starved, r.mean, r.p999, r.worst
