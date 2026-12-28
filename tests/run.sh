@@ -334,6 +334,8 @@ make_iso() {
         rm -f "$dir/boot/user/driver-vm-firmware"
         [ -z "${DRIVER_VM_FIRMWARE:-}" ] || cp "$DRIVER_VM_FIRMWARE" "$dir/boot/user/driver-vm-firmware" || exit 2
     fi
+    # An image has the guest for sound too, and a test kernel lends sound when it is there: that has cases of its own.
+    [[ "$kernel" = cases && "$value" = driver_vm* && "$value" != driver_vm*_sound ]] && rm -f "$dir/boot/user"/driver-vm-sound-*
     if [ "$value" = linux_programs ]; then
         # The ordinary boot, with test programs of linux/ beside Toren's own.
         cmdline="lang=en keymap=us"

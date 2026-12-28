@@ -98,10 +98,15 @@ USER_CARGO_FLAGS ?=
 # without an operating system cannot do that, so they are built for musl, with nothing of it linked in.
 SSE_TARGET := x86_64-unknown-linux-musl
 SSE_PROGRAMS := tfs-server
+SSE_APPS := music-player
 SSE_RUSTFLAGS := --cfg toren --check-cfg=cfg(toren) -C relocation-model=pie -C panic=abort -C link-self-contained=no \
 	-C linker=rust-lld -C linker-flavor=ld.lld -C default-linker-libraries=no \
 	$(foreach a,-nostdlib -static -pie --no-dynamic-linker -zrelro -znow,-C link-args=$(a))
 user_program = user/target/$(if $(filter $(1),$(SSE_PROGRAMS)),$(SSE_TARGET),$(USER_TARGET))/release/$(1)
+app_program = apps/target/$(if $(filter $(1),$(SSE_APPS)),$(SSE_TARGET),$(USER_TARGET))/release/$(1)
+# APP_FEATURES (`app/feature,app/feature`) of the apps with SSE, and of the others.
+comma := ,
+app_features = $(subst $(eval) ,$(comma),$(strip $(call $(1),$(SSE_APPS:%=%/%),$(subst $(comma), ,$(APP_FEATURES)))))
 # The fonts of the apps: they all read the same ones (ADR-0033 section 5).
 FONT_REGULAR := assets/fonts/NotoSans-Regular.ttf
 FONT_BOLD := assets/fonts/NotoSans-Bold.ttf
@@ -156,7 +161,7 @@ kernel:
 user: user-sse wine-dialogs
 	for p in $(USER_PROGRAMS); do (cd user/$$p && cargo build --locked --release) || exit 1; done
 	TOREN_WINE_DIALOGS=$(abspath $(WINE_DIALOGS)) RUSTFLAGS='$(USER_RUSTFLAGS)' cargo build --locked --manifest-path user/Cargo.toml --release --target $(USER_TARGET) --workspace $(addprefix --exclude ,$(INSTALLER) $(SSE_PROGRAMS)) $(USER_CARGO_FLAGS) $(if $(USER_FEATURES),--features $(USER_FEATURES))
-	RUSTFLAGS='$(USER_RUSTFLAGS)' cargo build --locked --manifest-path apps/Cargo.toml --release --target $(USER_TARGET) --workspace $(if $(APP_FEATURES),--features $(APP_FEATURES))
+	RUSTFLAGS='$(USER_RUSTFLAGS)' cargo build --locked --manifest-path apps/Cargo.toml --release --target $(USER_TARGET) --workspace $(addprefix --exclude ,$(SSE_APPS)) $(addprefix --features ,$(call app_features,filter-out))
 
 # What gives Windows programs the desktop's dialog for files (user/wine-dialogs). linux-runtime carries it.
 WINE_DIALOGS := build/wine-dialogs
@@ -171,6 +176,7 @@ wine-dialogs:
 
 user-sse:
 	RUSTFLAGS='$(SSE_RUSTFLAGS)' cargo $(or $(SSE_CARGO),build) --locked --manifest-path user/Cargo.toml --release --target $(SSE_TARGET) $(addprefix -p ,$(SSE_PROGRAMS)) $(SSE_ARGS)
+	RUSTFLAGS='$(SSE_RUSTFLAGS)' cargo $(or $(SSE_CARGO),build) --locked --manifest-path apps/Cargo.toml --release --target $(SSE_TARGET) $(addprefix -p ,$(SSE_APPS)) $(addprefix --features ,$(call app_features,filter)) $(SSE_ARGS)
 
 # Secure Boot (docs/BOOT.md): with a key and its certificate (PEM files) the images start on a computer
 # that trusts that certificate. Without them they are as before.
@@ -220,7 +226,7 @@ esp-image: kernel user driver-vm-guest $(ISO_LIMINE) $(if $(SECURE_BOOT_KEY),sel
 	tools/strip-programs.sh $(PACKED)/user $(SYMBOLS) \
 		$(foreach p,$(USER_PROGRAMS),user/$p/target/$(USER_TARGET)/release/$p) \
 		$(foreach p,$(USER_WORKSPACE_PROGRAMS),$(call user_program,$p)) \
-		$(foreach p,$(APP_PROGRAMS) $(APP_SERVICES),apps/target/$(USER_TARGET)/release/$p)
+		$(foreach p,$(APP_PROGRAMS) $(APP_SERVICES),$(call app_program,$p))
 	mcopy -i $(SYSTEM_IMAGE) $(PACKED)/kernel ::/boot/kernel
 	mcopy -i $(SYSTEM_IMAGE) $(PACKED)/user/* ::/boot/user/
 	mcopy -i $(SYSTEM_IMAGE) $(FONT_REGULAR) ::/boot/user/font-regular.ttf

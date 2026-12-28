@@ -154,27 +154,27 @@
 //! app" in `apps/README.md`.
 #![cfg_attr(not(test), no_std)]
 
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", toren))]
 pub mod data;
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", toren))]
 mod files;
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", toren))]
 mod heap;
-#[cfg(any(target_os = "none", test))]
+#[cfg(any(target_os = "none", toren, test))]
 mod picks;
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", toren))]
 #[path = "../../../user/gui-control-pixels.rs"]
 mod pixels;
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", toren))]
 mod settings;
-#[cfg(any(target_os = "none", test))]
+#[cfg(any(target_os = "none", toren, test))]
 mod spec;
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", toren))]
 mod window;
 
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", toren))]
 pub use settings::{keyboard, language};
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", toren))]
 pub use window::{Host, run, serve};
 
 /// The pixel layout the compositor reads (B, G, R, unused) from the

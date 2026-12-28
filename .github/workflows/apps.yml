@@ -19,6 +19,12 @@ on:
       - "user/toren-net/**"
       - "user/toren-tls/**"
       - "user/toren-weather/**"
+      - "user/toren-audio/**"
+      - "user/toren-sound/**"
+      - "user/sound-*.rs"
+      - "user/sound-service/**"
+      - "kernel/src/virtual_guest/host.rs"
+      - "tools/driver-vm/image.txt"
       - "user/packages/**"
       - "user/packages-exit.rs"
       - "user/toren-flatpak/**"
@@ -69,6 +75,12 @@ on:
       - "user/toren-net/**"
       - "user/toren-tls/**"
       - "user/toren-weather/**"
+      - "user/toren-audio/**"
+      - "user/toren-sound/**"
+      - "user/sound-*.rs"
+      - "user/sound-service/**"
+      - "kernel/src/virtual_guest/host.rs"
+      - "tools/driver-vm/image.txt"
       - "user/packages/**"
       - "user/packages-exit.rs"
       - "user/toren-flatpak/**"
@@ -130,6 +142,13 @@ jobs:
           cargo fetch --locked
           mkdir -p corpus/picture
           cargo +"$NIGHTLY" fuzz run picture corpus/picture seeds -- -max_total_time=60 -max_len=8192 -rss_limit_mb=2048
+      - name: Check and fuzz the sound files
+        working-directory: user/toren-audio/fuzz
+        run: |
+          cargo fmt --check
+          cargo fetch --locked
+          mkdir -p corpus/track
+          cargo +"$NIGHTLY" fuzz run -s none track corpus/track seeds -- -max_total_time=60 -max_len=20000 -rss_limit_mb=2048
       - name: Check and fuzz the names in Files
         working-directory: apps/files/fuzz
         run: |
@@ -141,7 +160,9 @@ jobs:
         if: failure()
         with:
           name: app-fuzz-failures
-          path: apps/*/fuzz/artifacts/
+          path: |
+            apps/*/fuzz/artifacts/
+            user/toren-audio/fuzz/artifacts/
 
   apps:
     runs-on: ubuntu-24.04
@@ -190,6 +211,7 @@ jobs:
           # The compositor's menu trace: Toren.launch walks the Apps menu by it (GUI-120).
           make iso USER_FEATURES=gui-control-server/test-menu-trace,packages/test-service APP_FEATURES="$(python3 -I tools/app-ci.py features .)"
           python3 -I tools/check-apps.py --iso-root build/iso_root .
+          python3 user/check-elf.py apps/target/x86_64-unknown-linux-musl/release/music-player
           python3 -I tools/app-ci.py qemu build/toren-x86_64.iso .
           # The desktop's crash notice (DOS-202), with the calculator's test build.
           python3 apps/crash-notice.py build/toren-x86_64.iso

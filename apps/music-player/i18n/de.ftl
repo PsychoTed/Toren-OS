@@ -1,0 +1,14 @@
+music-title = Musik
+open = Öffnen...
+play = Abspielen
+pause = Pause
+nothing-open = Öffnen Sie eine Tondatei, um sie abzuspielen (WAV oder MP3).
+position = Position { $now } von { $all }
+not-sound = „{ $name }“ ist keine WAV- oder MP3-Datei.
+unsupported = „{ $name }“ ist eine Art von Tondatei, die noch nicht abgespielt werden kann.
+damaged = „{ $name }“ ist beschädigt und kann nicht abgespielt werden.
+not-read = „{ $name }“ konnte nicht gelesen werden.
+no-sound = Es gibt kein Gerät für die Tonausgabe. Vielleicht hat Toren noch keinen Treiber für den Ton dieses Computers.
+busy = Zu viele Programme spielen bereits Ton ab.
+no-dialog = Der Dateidialog ist gerade nicht verfügbar.
+not-opened = Die Datei konnte nicht geöffnet werden.

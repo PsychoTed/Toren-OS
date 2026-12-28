@@ -1,0 +1,14 @@
+music-title = Musique
+open = Ouvrir...
+play = Lecture
+pause = Pause
+nothing-open = Ouvrez un fichier audio pour le lire (WAV ou MP3).
+position = Position { $now } sur { $all }
+not-sound = « { $name } » n'est pas un fichier WAV ou MP3.
+unsupported = « { $name } » est un type de fichier audio qui ne peut pas encore être lu.
+damaged = « { $name } » est endommagé et ne peut pas être lu.
+not-read = « { $name } » n'a pas pu être lu.
+no-sound = Aucun appareil ne peut jouer le son. Toren n'a peut-être pas encore de pilote pour le son de cet ordinateur.
+busy = Trop de programmes jouent déjà du son.
+no-dialog = Le sélecteur de fichiers n'est pas disponible pour le moment.
+not-opened = Le fichier n'a pas pu être ouvert.

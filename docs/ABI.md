@@ -760,6 +760,7 @@ startup"), shows that the app stopped unexpectedly (DOS-202).
 | 7 | `usage` (ABI 0.73) | `system-info` with `READ`, not transferable, that answers only the kinds 1 (memory), 2 (cpu), 4 (processes) and 12 (clock). Any other kind, also one added later, and `hw_log` give `CAP_DENIED`. The list of programs is sensitive (ADR-0027 item 6), so the desktop's build allows it for the Performance app only |
 | 8 | `log-read` (ABI 0.78) | `system-info` with `READ`, not transferable, that answers only the kinds 6 (events), 14 (system log) and 15 (hardware log). Any other kind, also one added later, and `hw_log` give `CAP_DENIED`: it cannot turn the hardware log on or off. The desktop's build allows it for the Event Viewer only (ADR-0046 section 6) |
 | 9 | `packages` (ABI `app-packages`) | `packages`: SEND to the package service, not transferable, when it runs ("Package service"). It installs and removes programs, so the desktop's build allows it for the app library only (ADR-0065) |
+| 10 | `sound` (ABI `app-sound`) | `sound`: SEND and GRANT to the sound service, not transferable, when it runs. Its badge has a number of the app's own and the one right `PLAY` (docs/SOUND.md): it can play, and not set the volume |
 
 Any other bit, or bit 3 without bit 2, gives `INVALID_ARGUMENT`: the set is closed, and a new grant kind
 is a kernel change. The name `terminal` takes no bits and gets its own grants: the
