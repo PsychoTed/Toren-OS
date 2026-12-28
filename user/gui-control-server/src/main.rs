@@ -67,6 +67,9 @@ mod launcher;
 mod launch_focus;
 
 #[cfg(any(target_os = "none", test))]
+mod start_note;
+
+#[cfg(any(target_os = "none", test))]
 mod fullscreen_note;
 
 #[cfg(any(target_os = "none", test))]
@@ -452,6 +455,7 @@ mod target {
                 menu
             }),
             launch_focus: LaunchFocus::default(),
+            start_note: Default::default(),
             started: super::installed::Started::EMPTY,
             start_ticket: 0,
             start_opens: false,
@@ -1535,6 +1539,8 @@ mod target {
                                 managed.launch_focus.installed(ticket);
                                 managed.started.start(ticket, id);
                                 (managed.start_ticket, managed.start_opens) = (ticket, false);
+                                let name = Name::clean(apps.name(app)).unwrap_or(Name::EMPTY);
+                                managed.start_note.start(ticket, name, clock_get()?);
                                 installed.launch(id, apps.name(app), layout, windows)?;
                             }
                         }
@@ -1641,6 +1647,10 @@ mod target {
                             managed.launch_focus.installed(document.ticket);
                             managed.started.start(document.ticket, id);
                             (managed.start_ticket, managed.start_opens) = (document.ticket, true);
+                            let now = clock_get()?;
+                            managed
+                                .start_note
+                                .start(document.ticket, document.name, now);
                             let layout = linux_layout(layout);
                             let windows = document.windows;
                             installed.open_with(id, document.name, file, layout, windows)?;
@@ -1661,6 +1671,7 @@ mod target {
                         let (ticket, windows) = new_command(commands, managed, kind)?;
                         managed.launch_focus.installed(ticket);
                         (managed.start_ticket, managed.start_opens) = (ticket, false);
+                        managed.start_note.start(ticket, name, clock_get()?);
                         if for_windows {
                             managed.started.start(ticket, WINE);
                         }
@@ -1811,14 +1822,21 @@ mod target {
                             }
                             if let Some(managed) = pixels.managed.as_deref_mut() {
                                 managed.started.is_called(installed.called.as_str());
-                                let started =
-                                    [InstalledOutcome::Started, InstalledOutcome::Preparing];
-                                if !started.contains(&outcome) {
-                                    let ticket = managed.start_ticket;
-                                    managed.started.ended(ticket);
-                                    // Nobody has the file that it was to open.
-                                    let app = super::picker::AppIdentity::installed(ticket);
-                                    compositor.picker().app_exited(app.instance);
+                                let ticket = managed.start_ticket;
+                                match outcome {
+                                    InstalledOutcome::Started => {}
+                                    InstalledOutcome::Preparing => {
+                                        managed.start_note.is_first(ticket);
+                                    }
+                                    _ => {
+                                        if outcome != InstalledOutcome::Passed {
+                                            managed.start_note.over(ticket);
+                                        }
+                                        managed.started.ended(ticket);
+                                        // Nobody has the file that it was to open.
+                                        let app = super::picker::AppIdentity::installed(ticket);
+                                        compositor.picker().app_exited(app.instance);
+                                    }
                                 }
                             }
                             let latest = pixels.managed.as_deref();
@@ -1828,7 +1846,10 @@ mod target {
                                 && let Some(managed) = pixels.managed.as_deref_mut()
                             {
                                 let opens = managed.start_opens;
-                                match managed.started.ran_before() {
+                                let has_window = managed.started.windows(latest.as_str()) != 0;
+                                let before = managed.started.ran_before();
+                                managed.start_note.passed(before.filter(|_| !has_window));
+                                match before {
                                     Some(ticket) => managed.launch_focus.installed(ticket),
                                     None => managed.launch_focus.cancel(),
                                 }
@@ -1847,14 +1868,10 @@ mod target {
                             if let Some(message) = message
                                 && !is_shown
                             {
-                                // The windows of one that starts later are still what the user asked for.
-                                if outcome != InstalledOutcome::Preparing {
-                                    if let Some(managed) = pixels.managed.as_deref_mut() {
-                                        managed.launch_focus.cancel();
-                                    }
-                                    let _ =
-                                        debug_write("gui-apps: an installed app did not start\n");
+                                if let Some(managed) = pixels.managed.as_deref_mut() {
+                                    managed.launch_focus.cancel();
                                 }
+                                let _ = debug_write("gui-apps: an installed app did not start\n");
                                 pixels.notify(message, name.as_str(), !trusted.get())?;
                             }
                         }
@@ -2569,6 +2586,7 @@ mod target {
                 let app = super::picker::AppIdentity::installed(ticket);
                 picker.app_exited(app.instance);
                 managed.started.ended(ticket);
+                managed.start_note.over(ticket);
             }
             let reserved = managed.launch;
             let slot = super::linux::free_slot(managed.linux, |slot| {
@@ -3316,6 +3334,8 @@ mod target {
     struct Notice {
         rect: Rect,
         until: u64,
+        /// It says that an app starts, and stays for as long as `StartNote` says that.
+        starting: Option<super::start_note::Message>,
         text: [u8; super::app_end::TEXT_MAX],
         len: usize,
     }
@@ -3337,6 +3357,7 @@ mod target {
             Self {
                 rect: Rect((screen_width - width) / 2, top + 8, width, 28),
                 until,
+                starting: None,
                 text,
                 len,
             }
@@ -3656,6 +3677,8 @@ mod target {
         menu: Option<Menu>,
         /// The focus the app the user started last gets with its first frame.
         launch_focus: LaunchFocus,
+        /// What the desktop says while an installed app starts.
+        start_note: super::start_note::StartNote,
         /// Which windows are of installed apps.
         started: super::installed::Started,
         /// The ticket of the latest start.
@@ -4959,21 +4982,35 @@ mod target {
             Ok(deadline)
         }
 
-        /// Hide the notice once its time is up; until then, return when.
+        /// Hide the notice once its time is up, and say that an app starts when no other notice is in the way. Returns when
+        /// to look again.
         fn expire_notice(&mut self) -> Result<Option<u64>, Error> {
             let Some(managed) = self.managed.as_deref_mut() else {
                 return Ok(None);
             };
-            let Some(until) = managed.notice.as_ref().map(|n| n.until) else {
-                return Ok(None);
-            };
-            if clock_get()? < until {
-                return Ok(Some(until));
+            let now = clock_get()?;
+            let starting = managed.start_note.message(now);
+            let later = managed.start_note.deadline(now);
+            match &managed.notice {
+                Some(notice) if notice.starting.is_none() && now < notice.until => {
+                    return Ok(Some(notice.until));
+                }
+                Some(notice) if notice.starting.is_some() && notice.starting == starting => {
+                    return Ok(later);
+                }
+                _ => {}
             }
-            if let Some(notice) = managed.notice.take() {
+            if let Some((_, message)) = starting {
+                let name = managed.start_note.name();
+                self.show_notice(message, name.as_str(), 0, true)?;
+                let notice = self.managed.as_deref_mut().and_then(|m| m.notice.as_mut());
+                if let Some(notice) = notice {
+                    notice.starting = starting;
+                }
+            } else if let Some(notice) = managed.notice.take() {
                 self.repaint_managed(notice.rect)?;
             }
-            Ok(None)
+            Ok(later)
         }
 
         /// Show or hide the full-screen indicator when it is time. Returns when to look again.
@@ -5295,7 +5332,9 @@ mod target {
                 let own = focused
                     .0
                     .filter(|&front| new && managed.command_windows.together(front, slot));
-                managed.command_windows.drawn(slot);
+                if let Some(ticket) = managed.command_windows.drawn(slot) {
+                    managed.start_note.over(ticket);
+                }
                 if own.is_some() {
                     managed.started_from[slot] = own;
                 }

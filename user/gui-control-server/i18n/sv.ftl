@@ -83,6 +83,7 @@ window-trusted-mark = System
 # En app kraschade (DOS-202): ett fel i programmet eller en panik. { $app } är dess namn i menyn.
 app-stopped-unexpectedly = { $app } avslutades oväntat
 
+linux-app-starting = { $app } startar
 linux-app-running = { $app } är redan igång
 linux-app-full = { $app } kan inte starta: fyra installerade appar är redan igång
 linux-app-gone = { $app } är inte installerad längre

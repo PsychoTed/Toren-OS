@@ -305,10 +305,12 @@ impl Started {
     }
 }
 
-/// What to tell the user when an app did not start, or does so only later, as a message ID.
+/// What to tell the user when an app did not start, as a message ID.
 pub fn message(outcome: Outcome) -> Option<&'static str> {
     match outcome {
         Outcome::Started | Outcome::Passed | Outcome::Removed => None,
+        // `StartNote` says it, for as long as it takes.
+        Outcome::Preparing => None,
         Outcome::Running => Some("linux-app-running"),
         Outcome::Full => Some("linux-app-full"),
         Outcome::NotInstalled => Some("linux-app-gone"),
@@ -316,7 +318,6 @@ pub fn message(outcome: Outcome) -> Option<&'static str> {
         Outcome::NoProgram => Some("linux-file-no-program"),
         Outcome::NoLibraries => Some("linux-file-no-libraries"),
         Outcome::NoOpener => Some("linux-file-no-wine"),
-        Outcome::Preparing => Some("linux-file-first"),
     }
 }
 
@@ -519,7 +520,6 @@ mod tests {
                 Outcome::NoProgram,
                 Outcome::NoLibraries,
                 Outcome::NoOpener,
-                Outcome::Preparing,
             ] {
                 let id = message(outcome).unwrap();
                 assert!(
