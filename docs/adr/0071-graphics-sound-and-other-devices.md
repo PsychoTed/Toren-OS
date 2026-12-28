@@ -1,11 +1,11 @@
 # ADR-0071: Graphics, sound and other devices: one way to lend a device, one service for each kind
 
-- **Status:** Proposal
+- **Status:** Decided (John, 2026-12-28), with [priority for sound](#measured-sound-on-the-gl753vd) added
 - **Type:** Architecture, security boundary
 - **Supplements:** [ADR-0018](0018-realtime-and-audio.md), [ADR-0022](0022-driver-strategy.md), [ADR-0067](0067-lending-a-network-card-to-the-driver-vm.md)
 - **Date:** 2026-12-28
 
-This is a design. Nothing in it is built, and no figure in it is measured on Toren unless it says so.
+This is a design. Steps 1 and 2 of its [order](#order) are built and measured. No other figure in it is measured on Toren unless it says so.
 
 ## Context
 
@@ -162,8 +162,9 @@ The deadlines decide. A film or a game is content with 10–20 ms of buffer, mus
 idle (ADR-0044), so ordinary sound must be driven by the controller's interrupt. The real-time work in ADR-0018 is required for music, not for ordinary sound.
 
 **The sound controller has no reset of the PCI kind** as far as we know, only one in its own registers. It shares its slot with the chipset's
-ISA bridge, power control and SMBus, which then form one group [9]. None has a driver in Toren, so it can be lent by ADR-0067's rules. The owner's
-decision that network cards without a reset may be lent when the IOMMU confirms the detach covers network cards only; **sound needs the same yes.**
+ISA bridge, power control and SMBus, which then form one group [9]. None has a driver in Toren, so it can be lent by ADR-0067's rules. **Decided** (John,
+2026-12-28): a sound controller without a reset may be lent as network cards are, when the IOMMU confirms the detach. That says nothing about computers without an
+IOMMU, where sound is not lent.
 
 HDMI sound belongs to the graphics card and follows it.
 
@@ -186,8 +187,8 @@ graphics card runs programs' own code, so a fault there reaches all memory. That
 
 ## Order
 
-Each step ends in something that can be tried. K = needs the kernel. **Decided** (John, 2026-12-27): sound first, then the RTX 2060. The rest of this
-document is still a proposal.
+Each step ends in something that can be tried. K = needs the kernel. **Decided** (John, 2026-12-27): sound first, then the RTX 2060. The whole
+document was decided on 2026-12-28. What it leaves to the owner, such as computers with one graphics unit (section 8), is asked when it comes.
 
 1. **Look first.** `hwinfo` shows for graphics and sound: numbers, group, kinds of reset, size of the memory windows, and which unit has the screen. Read only.
 2. **K: sound through a guest, on the GL753VD.** Its IOMMU and lending already work, with two network cards. A tone for ten minutes while the CPUs are busy.
@@ -212,6 +213,16 @@ NVIDIA's closed driver for it ends with series 580 [13]. The card in the GL753VD
 - **Venus on NVIDIA's open driver** is not among the combinations that Mesa lists as tested [3]. If it fails, NVIDIA needs another way, and AMD should go first.
 - **Wake-ups through `vm-host` are too slow.** The kernel can then pass on the interrupt itself, as ADR-0067 section 6 foresees.
 - **AMD's built-in graphics** of the HP's kind flickers in 4K with the IOMMU on, so Linux turns the IOMMU off there [15].
+
+### Measured: sound on the GL753VD
+
+2026-12-28; all figures are in [DRIVER_VM.md](../DRIVER_VM.md#listening-and-measuring). Periods of 10 and 5 ms, two in the buffer, are clean, also with seven of eight processor threads
+busy. 1.33 ms is not, as expected: it stays with the real-time work of ADR-0018. **The design stands, with one addition.**
+
+The misses that there were came in the first step of a busy run, while the rest of Toren was still starting. The scheduler lets every thread run for 10 ms in turn
+and knows no priorities, so with more threads than processors the sound can wait for a whole period. That this is the cause is likely, not proven.
+**So the kernel gives the sound guest and the audio service priority over ordinary threads.** It comes with step 3, with a limit, so that a guest that
+never rests cannot take a processor from everything else, and with the same measurement during startup.
 
 ## Alternatives considered
 
