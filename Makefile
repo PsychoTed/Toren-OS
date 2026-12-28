@@ -144,7 +144,7 @@ QEMU_FLAGS := -M q35 -cpu max -m 512M -cdrom $(ISO) -no-reboot
 
 .PHONY: all driver-vm-guest linux-apps user user-sse test-fetch test-packages test-updater update-file installer esp-image kernel kernel-selftest kernel-cases iso iso-selftest iso-hwtest img-hwtest pack-iso test-secure-boot run run-selftest run-uefi run-serial check-arm user-arm test-arm run-arm kernel-lint app-docs test test-build-checks metrics metrics-add \
         changelog-check changelog-preview changelog-release test-virtual-guest test-virtual-guest-extended test-virtual-guest-restrictions test-virtual-machine \
-        test-virtual-guest-emulated test-driver-vm test-driver-vm-emulated test-driver-vm-wifi test-driver-vm-wifi-panel test-driver-vm-attack clean
+        test-virtual-guest-emulated test-driver-vm test-driver-vm-emulated test-driver-vm-wifi test-driver-vm-wifi-panel test-driver-vm-attack test-driver-vm-sound clean
 
 all: iso
 
@@ -404,8 +404,12 @@ test-driver-vm test-driver-vm-emulated: GUEST_CASE := driver_vm
 # `-attack`: a guest that does its worst with the network card it is lent (ADR-0067).
 test-driver-vm-wifi: GUEST_CASE := driver_vm_wifi
 test-driver-vm-attack: GUEST_CASE := driver_vm_attack
-test-driver-vm-emulated test-driver-vm-wifi test-driver-vm-attack: GUEST_ACCEL := tcg
-test-driver-vm test-driver-vm-emulated test-driver-vm-wifi test-driver-vm-attack:
+# `-sound`: the sound guest (ADR-0071), which has a Linux and a RAM disk of its own.
+test-driver-vm-sound: GUEST_CASE := driver_vm_sound
+# Two of its cases use the kernel with test cases.
+test-driver-vm-sound: kernel-cases
+test-driver-vm-emulated test-driver-vm-wifi test-driver-vm-attack test-driver-vm-sound: GUEST_ACCEL := tcg
+test-driver-vm test-driver-vm-emulated test-driver-vm-wifi test-driver-vm-attack test-driver-vm-sound:
 	@test -f "$(DRIVER_VM_LINUX)" && test -f "$(DRIVER_VM_RAMDISK)" || { echo "Set DRIVER_VM_LINUX and DRIVER_VM_RAMDISK (tools/driver-vm/README.md)." >&2; exit 2; }
 	$(MAKE) iso ARCH=x86_64 DRIVER_VM=
 	DRIVER_VM_LINUX="$(DRIVER_VM_LINUX)" DRIVER_VM_RAMDISK="$(DRIVER_VM_RAMDISK)" DRIVER_VM_FIRMWARE="$(DRIVER_VM_FIRMWARE)" \

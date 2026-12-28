@@ -21,6 +21,7 @@ theme-night = Nacht
 theme-day = Tag
 theme-high-contrast = Hoher Kontrast
 import = Design importieren...
+import-hint = Ein Design aus einer Datei hinzufügen.
 importing = Die Designdatei wird geprüft...
 imported = { $name } wurde hinzugefügt. Drücken Sie darauf, um es zu testen.
 import-exists = { $name } ist bereits gespeichert. Nichts wurde geändert.

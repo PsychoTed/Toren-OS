@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The devices the guest finds: a serial port, a network card, a pipe for a USB device, one for the Wi-Fi network's name and password,
-//! one for firmware, and an I/O APIC. Everything else answers as an empty bus does.
+//! one for firmware, one for sound, and an I/O APIC. Everything else answers as an empty bus does.
 
 use super::ioapic::{self, IoApic};
 use super::net::Net;
-use super::pci::Pci;
+use super::pci::{Passed, Pci};
 use super::port::Port;
 use super::uart::{self, Uart};
 use super::virtio;
@@ -16,6 +16,8 @@ pub struct Effect {
     pub printed: Option<u8>,
     /// Give the guest this interrupt.
     pub vector: Option<u8>,
+    /// A real card has to get this write too.
+    pub passed: Option<Passed>,
 }
 
 pub struct Devices {
@@ -26,6 +28,7 @@ pub struct Devices {
     pub usb: Port,
     pub wifi: Port,
     pub firmware: Port,
+    pub sound: Port,
 }
 
 /// Where Linux finds the network card and the pipes, and their interrupt lines. It is told on its command line
@@ -38,9 +41,13 @@ const WIFI: u64 = 0xd000_2000;
 const WIFI_LINE: usize = 7;
 const FIRMWARE: u64 = 0xd000_3000;
 const FIRMWARE_LINE: usize = 8;
+const SOUND: u64 = 0xd000_4000;
+const SOUND_LINE: usize = 9;
+/// What the network guest is told of, and what the sound guest is.
 pub const CARDS: &str = "virtio_mmio.device=0x200@0xd0000000:5 \
     virtio_mmio.device=0x200@0xd0001000:6 virtio_mmio.device=0x200@0xd0002000:7 \
     virtio_mmio.device=0x200@0xd0003000:8";
+pub const SOUND_CARDS: &str = "virtio_mmio.device=0x200@0xd0004000:9";
 /// The guest's end of the cable between it and Toren. Nobody else sees it.
 const NET_ADDRESS: [u8; 6] = [2, 0, 0, 0, 0, 1];
 const _: () = assert!(virtio::SIZE == 0x200 && NET == 0xd000_0000 && NET_LINE == 5);
@@ -62,6 +69,7 @@ impl Devices {
             usb: Port::new("usb"),
             wifi: Port::new("wifi"),
             firmware: Port::new("firmware"),
+            sound: Port::new("sound"),
         }
     }
 
@@ -81,10 +89,15 @@ impl Devices {
 
     pub fn port_write(&mut self, port: u16, width: usize, value: u32) -> Effect {
         let Some(register) = Self::uart_register(port, width) else {
-            if self.pci.owns(port) {
-                self.pci.write(port, width, value);
-            }
-            return Effect::default();
+            let passed = if self.pci.owns(port) {
+                self.pci.write(port, width, value)
+            } else {
+                None
+            };
+            return Effect {
+                passed,
+                ..Effect::default()
+            };
         };
         let effect = self.uart.write(register, value as u8);
         Effect {
@@ -93,6 +106,7 @@ impl Devices {
                 .raise
                 .then(|| self.ioapic.raise(uart::LINE))
                 .flatten(),
+            passed: None,
         }
     }
 
@@ -108,6 +122,8 @@ impl Devices {
                     self.wifi.read(offset, width).into()
                 } else if let Some(offset) = Self::card(FIRMWARE, address) {
                     self.firmware.read(offset, width).into()
+                } else if let Some(offset) = Self::card(SOUND, address) {
+                    self.sound.read(offset, width).into()
                 } else {
                     u64::MAX
                 }
@@ -127,6 +143,8 @@ impl Devices {
             return self.wifi.write(offset, width, value as u32);
         } else if let Some(offset) = Self::card(FIRMWARE, address) {
             return self.firmware.write(offset, width, value as u32);
+        } else if let Some(offset) = Self::card(SOUND, address) {
+            return self.sound.write(offset, width, value as u32);
         }
         false
     }
@@ -139,6 +157,7 @@ impl Devices {
             (self.usb.interrupt(), USB_LINE),
             (self.wifi.interrupt(), WIFI_LINE),
             (self.firmware.interrupt(), FIRMWARE_LINE),
+            (self.sound.interrupt(), SOUND_LINE),
         ]
         .into_iter()
         .filter_map(|(news, line)| news.then(|| self.ioapic.raise(line)).flatten())
@@ -172,7 +191,8 @@ mod tests {
             devices.port_write(uart::PORT, 1, 0x141),
             Effect {
                 printed: Some(b'A'),
-                vector: None
+                vector: None,
+                passed: None,
             }
         );
         // "Ready to send" enabled.
@@ -181,14 +201,16 @@ mod tests {
             devices.port_write(uart::PORT, 1, b'B'.into()),
             Effect {
                 printed: Some(b'B'),
-                vector: Some(0x30)
+                vector: Some(0x30),
+                passed: None,
             }
         );
     }
 
     #[test]
     fn the_cards_are_where_linux_is_told() {
-        for (card, queues) in CARDS.split(' ').zip([2, 6, 6]) {
+        let cards = CARDS.split(' ').chain([SOUND_CARDS]);
+        for (card, queues) in cards.zip([2, 6, 6, 6, 6]) {
             let (address, line) = card
                 .strip_prefix("virtio_mmio.device=0x200@0x")
                 .and_then(|place| place.split_once(':'))
@@ -217,6 +239,8 @@ mod tests {
                 crate::virtio::tests::start::<6>(&mut write, 2);
                 devices.usb.control(&mut nowhere);
                 devices.wifi.control(&mut nowhere);
+                devices.firmware.control(&mut nowhere);
+                devices.sound.control(&mut nowhere);
             }
             assert_eq!(devices.interrupts().collect::<Vec<_>>(), [0x41]);
         }

@@ -1079,7 +1079,8 @@ that the windows go with their program.
 
 The QEMU case `linux-gtk` does the same with `linux/tests/programs/gtk.rs`, a small program with GTK 4 (LGPL, only run), which is linked with the
 library of the computer that runs the tests (packages `libgtk-4-1`, `foot` and `fonts-dejavu-core`). It has colours that are easy to find. Checked are a text field, a
-drop-down list, a button, and the button of its own that closes the window. After that the Linux terminal `foot` starts `colours.rs` from the same folder in its
+drop-down list, a button, and the button that closes the window. Then it starts with a title bar of its own:
+Toren must draw none, and the bar moves, maximizes and closes the window. After that the Linux terminal `foot` starts `colours.rs` from the same folder in its
 window, which reads a line that was corrected with Backspace, hears of Ctrl+C, and ends.
 
 `apps/check-files.py` starts program files from Files, which lie on a FAT disk made for the test: `linux/tests/programs/alone.rs`, both static and
@@ -1122,6 +1123,10 @@ that `hwinfo` would give the right reason. Without that setting each of them is 
 gets the card of the one before. `make test-driver-vm-attack` has a guest that tells the card to write and read outside its memory and
 writes all over its configuration (`tools/driver-vm/try-lend`); the same orders must work inside its memory. Without an IOMMU (`driver-vm-attack-no-iommu`) the attack must succeed, so that what the user is told stays true. It needs a guest that is built first, so
 only the workflow `driver-vm` runs it on GitHub. QEMU does not show real resets or how long anything takes.
+
+`make test-driver-vm-sound` does the same for a sound controller and its guest (ADR-0071): `driver-vm-sound-*` listens to QEMU's recording of a tone and waits
+until Toren has the controller back, `driver-vm-lend-sound-*` kills `vm-host` four times while it plays, and `driver-vm-refused-sound-no-iommu` checks that nobody gets
+the controller without an IOMMU. In `driver-vm-attack-sound-iommu-intel` the attacking guest has it instead.
 
 The case `driver-vm-usb` runs the same script: there the adapter must reach Toren through Linux in the driver VM, on AMD
 virtualization that QEMU emulates. In `driver-vm-restart` the kernel kills `vm-host` four times (`tests/driver_vm_restart.py`): three times Toren

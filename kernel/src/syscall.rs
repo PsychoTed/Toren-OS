@@ -114,6 +114,9 @@ pub const SYS_VM_INTERRUPT: u64 = 53;
 /// `vm_lend` (ABI `vm-lend`, ADR-0067).
 #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
 pub const SYS_VM_LEND: u64 = 60;
+/// `pci_config_write` (ABI `pci-config-write`, ADR-0067).
+#[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+pub const SYS_PCI_CONFIG_WRITE: u64 = 62;
 /// The hardware log (ABI 0.55, ADR-0046): a driver's step, or on and off.
 pub const SYS_HW_LOG: u64 = 55;
 
@@ -277,6 +280,8 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
         SYS_VM_INTERRUPT => crate::virtual_guest::vm::sys_interrupt(args),
         #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
         SYS_VM_LEND => crate::virtual_guest::vm::sys_lend(args),
+        #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+        SYS_PCI_CONFIG_WRITE => pci_config_write(args),
         _ => (NOT_SUPPORTED, 0),
     }
 }
@@ -1165,6 +1170,25 @@ fn device_step(status: u64, what: core::fmt::Arguments) {
     if let Some(p) = crate::sched::current_process() {
         crate::syslog::hardware(p.id, p.name(), format_args!("{what}: {}", if status == OK { "ok" } else { "refused" }));
     }
+}
+
+/// `pci_config_write(device, offset, value)`: only what a guest's Broadcom Wi-Fi driver needs.
+#[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+#[inline(never)] // its own stack frame: see `dispatch`
+fn pci_config_write([handle, offset, value, rest @ ..]: [u64; 6]) -> (u64, u64) {
+    use crate::cap::{Object, rights};
+    let Some(process) = crate::sched::current_process() else { return (NOT_SUPPORTED, 0) };
+    let Ok(handle) = handle_arg(handle) else { return (INVALID_HANDLE, 0) };
+    let Ok(value) = u32::try_from(value) else { return (INVALID_ARGUMENT, 0) };
+    if rest != [0; 3] {
+        return (INVALID_ARGUMENT, 0);
+    }
+    let result = match process.caps().object(handle, rights::WRITE) {
+        Ok(Object::PciDevice(device)) => device.write_config(process.id, offset, value),
+        Ok(_) => return (CAP_DENIED, 0),
+        Err(error) => Err(error),
+    };
+    (result.map_or_else(crate::ipc::cap_code, |()| OK), 0)
 }
 
 fn pci_config_read(handle: u64, offset: u64) -> (u64, u64) {

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! A small program with GTK 4, the usual library: a text field, a drop-down list and a button, in colours that a test
-//! finds on the screen. The window turns green when `hello` is typed, and pink when the button is pressed.
+//! finds on the screen. The window turns green when `hello` is typed, and pink when the button is pressed. With `bar` it
+//! has a title bar of its own, as most programs with GTK.
 
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::ptr::{null, null_mut};
@@ -12,6 +13,7 @@ type Object = *mut c_void;
 // Of the libraries `gtk-4`, `gobject-2.0` and `glib-2.0`.
 unsafe extern "C" {
     fn gdk_display_get_default() -> Object;
+    fn gtk_header_bar_new() -> Object;
     fn gtk_init();
     fn gtk_box_append(parent: Object, child: Object);
     fn gtk_box_new(orientation: c_int, spacing: c_int) -> Object;
@@ -28,6 +30,7 @@ unsafe extern "C" {
     fn gtk_window_set_child(window: Object, child: Object);
     fn gtk_window_set_default_size(window: Object, width: c_int, height: c_int);
     fn gtk_window_set_title(window: Object, title: *const c_char);
+    fn gtk_window_set_titlebar(window: Object, bar: Object);
     fn g_main_context_iteration(context: Object, may_block: c_int) -> c_int;
     fn g_signal_connect_data(
         object: Object,
@@ -43,6 +46,7 @@ const COLOURS: &CStr = c"
     #before { background: #205070; }
     #typed { background: #207030; }
     #pressed { background: #702050; }
+    headerbar { background: #3060c0; }
     entry { background: #e0d010; }
     button { background: #e08010; border: none; box-shadow: none; }
     #press { background: #c02020; }
@@ -86,6 +90,9 @@ fn main() {
         gtk_window_set_default_size(window, 400, 300);
         gtk_widget_set_name(window, c"before".as_ptr());
         connect(window, c"destroy", closed);
+        if std::env::args().nth(1).as_deref() == Some("bar") {
+            gtk_window_set_titlebar(window, gtk_header_bar_new());
+        }
         let rows = gtk_box_new(1, 12);
         gtk_window_set_child(window, rows);
 

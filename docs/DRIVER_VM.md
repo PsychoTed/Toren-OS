@@ -223,20 +223,23 @@ revision in `atl1c` wants to change a setting that it cannot reach). Nobody has 
 * **Cards that only have the old kind of interrupt** (Intel's `e1000`, Realtek's RTL8139, Atheros' `atl1e`): Toren needs MSI.
 * **Server cards above 10 Gbit.**
 
-**Built-in Wi-Fi** is lent when it is from Intel, Realtek, MediaTek or Qualcomm Atheros. The guest has the drivers `iwlwifi`, `rtw88` (8723DE,
-8821CE, 8822BE, 8822CE), `mt76x2e`, `mt7921e`, `ath9k` (Atheros' Wi-Fi 4 cards) and `ath10k` (QCA6174, QCA9377 and others with Wi-Fi 5).
-Tried, each with the IOMMU on and off: Intel's 7265 in an Asus GL753VD and Realtek's 8723DE in an HP with AMD's E2-9000e, 2026-12-28. Of the Atheros cards nobody has tried any. Left out:
+**Built-in Wi-Fi** is lent when it is from Intel, Realtek, MediaTek, Qualcomm Atheros or, for some cards, Broadcom. The guest has the drivers `iwlwifi`, `rtw88` (8723DE,
+8821CE, 8822BE, 8822CE), `mt76x2e`, `mt7921e`, `ath9k` (Atheros' Wi-Fi 4 cards) and `ath10k` (QCA6174, QCA9377 and others with Wi-Fi 5),
+and `brcmfmac` (Broadcom's BCM4350, 4356, 4358, 43567, 43570, 43602, 4366, 4371 and 54591).
+Tried, each with the IOMMU on and off: Intel's 7265 in an Asus GL753VD and Realtek's 8723DE in an HP with AMD's E2-9000e, 2026-12-28. Of the Atheros and Broadcom cards nobody has tried any. If you have one: `wifi`
+and `hwinfo` say what became of it, and a hardware log (`log save`) of the start tells the rest. Left out:
 
 * **Qualcomm's Wi-Fi 6 and 7 (`ath11k`, `ath12k`):** the driver reads from the configuration where the card is to send its interrupts and tells
   the card itself. The imitated configuration has another address than the real one.
-* **Broadcom (`brcmfmac`, `brcmsmac`):** the driver chooses which of the card's registers it sees by writing to the card's real configuration, which
-  the guest cannot reach.
+* **Broadcom's other cards:** those of Wi-Fi 4 and older (`brcmsmac`, `b43`) have drivers that only use the old kind of interrupt, the BCM4360 has no free driver,
+  and for those in Apple's newer computers only Apple has the firmware. Some tablets with a BCM4356 also need a file of settings for their own board, which the
+  guest does not find. For the cards that are lent, two registers of the real configuration are passed on (ADR-0067).
 * **Atheros' oldest cards (`ath5k`):** the driver only uses the old kind of interrupt. `ath9k` does too unless told otherwise, so `vm-host` starts Linux with
   `ath9k.use_msi=1`.
 
-**Firmware.** What wired cards and USB adapters need is in the guest's RAM disk. For built-in Wi-Fi it is 18 MB packed, for about 50
+**Firmware.** What wired cards and USB adapters need is in the guest's RAM disk. For built-in Wi-Fi it is 22 MB packed, for about 60
 kinds of cards, and does not fit into the guest's memory. So it stays outside, in the archive `driver-vm-firmware`: Intel's cards from
-the 1000 to the BE200, MediaTek's MT7922, and what `ath10k` drives. When a driver asks for a file that Linux does not find, the init program
+the 1000 to the BE200, MediaTek's MT7922, and what `ath10k` and `brcmfmac` drive. When a driver asks for a file that Linux does not find, the init program
 (`init/src/firmware.rs`) asks for it by name through the virtio port `firmware`, `vm-host` (`src/firmware.rs`) sends it, and the init program
 unpacks it for the driver. Neither side has a list of cards. `vm-host` reads the archive where the boot loader put it, without a copy.
 
@@ -287,9 +290,9 @@ to be remembered. While a wired card with a cable carries the traffic, the panel
 
 ## Sound
 
-**Begun:** a second guest that plays on the computer's built-in sound controller. It works in plain QEMU, with the kind of
-controller that QEMU imitates. Toren does not start it yet, cannot lend a sound controller, and no image has it. The plan is
-ADR-0071, still a proposal ([#1065](https://github.com/PsychoTed/Toren-OS/pull/1065)).
+**Begun:** a second guest that plays on the computer's built-in sound controller. Toren can lend it the controller, and with the boot
+option `sound-tone` it plays a tone and measures itself. Nothing else in Toren uses it yet, and no image has the guest. The plan is
+ADR-0071 ([#1065](https://github.com/PsychoTed/Toren-OS/pull/1065)).
 
 It is a guest of its own because it can hear the microphone: its Linux is built without any network (`sound.config`), and the
 network guest's has no sound. The program (`tools/driver-vm/sound`) opens the playback device only.
@@ -319,19 +322,48 @@ Not in it: sound over HDMI (it needs the graphics driver), laptops whose loudspe
 In QEMU without hardware virtualization the program ran 0.5 to 0.7 ms after the interrupt on average, and up to 5 ms. Periods of 5 ms and more held;
 1.33 ms did not, there or in the imitated controller. **None of this says anything about a real computer.**
 
-### What lending a sound controller needs
+### Lending the controller
 
-Read from Linux's driver (6.18.70), for the step in `vm-host` and the kernel. The guest never reaches the real configuration, and this driver
-expects to:
+`vm_lend` takes HD Audio controllers of the chipset, from Intel and from AMD. Sound over HDMI is left out. What differs from a network card:
 
-* **Snooping.** The driver turns off the bit that lets Intel's controllers pass by the CPU's caches (`0x78`, bit 11), and turns snooping on for AMD's
-  (`0x42`). In the guest these writes go nowhere, so the kernel has to do them on the real controller, or old memory may be played.
-* **The imitated capabilities are in the way.** `vm-host` puts MSI at `0x40` to `0x4f`, where the driver changes registers of the maker's own (`0x42`, `0x44`,
-  `0x48`). On AMD the write to `0x42` clears the bit that turns MSI on. Today it comes before Linux sets that bit, which is luck. For sound the
-  capabilities belong elsewhere.
-* **The class is not always `0x0403`.** Controllers with a signal processor can say `0x0401`, and so does AC'97.
+* **Only behind an IOMMU** that checks its accesses and its interrupts, and never beside a device in use that it can reach, whatever `cards` says in
+  `toren/boot.conf`. `hwinfo` says why a controller is not lent.
+* **It is stopped, not reset.** Few of these controllers have a reset that PCI knows. The kernel turns off its messages and its accesses, and then uses the
+  controller's own reset (`GCTL.CRST`), before a guest gets it and after. The IOMMU has to confirm that it reaches no memory any more. What else a
+  hostile Linux left in it may stay until the computer is switched off. That was accepted on 2026-12-28, as for network cards.
+* **The kernel turns snooping on,** because the guest never reaches the real configuration. Linux's driver would clear the bit that lets Intel's controllers
+  pass by the CPU's caches (`0x78`, bit 11) and the traffic class (`0x44`), and turn snooping on for AMD's (`0x42`). Without that, old memory may be played.
+* **The imitated capabilities are elsewhere.** The same driver writes to `0x42`, `0x44` and `0x48`, where network cards have their MSI in `vm-host`. For sound it
+  is at `0x80`.
 * **AC'97 has only the old interrupt line,** and Toren lends nothing without MSI. The driver is in the guest, but no real AC'97 controller can be lent
   until that changes. Computers that have one are mostly older than virtualization, too.
+
+### Listening and measuring
+
+`sound-tone=SECONDS[:PERIOD,PERIOD...][+THREADS]` on the boot line starts the guest, if the image has `driver-vm-sound-linux` and
+`driver-vm-sound-ramdisk` as modules. It plays 440 Hz at the left and 660 Hz at the right, for so long with each period (1024, 480, 240 and 64 frames unless others are named, two periods
+in the buffer; a guest that is always too late gets a second more, and then the next one comes), and with `+THREADS` that many threads count for ever meanwhile. After each period length `vm-host` prints how many periods were
+played and missed, and the time from the controller's interrupt to the guest's program: mean, 99.9 % and worst.
+
+**First measured on 2026-12-28** on an Asus GL753VD, a minute for each length. Busy means seven of its eight threads. John heard a clean tone and
+clean music down to 5 ms.
+
+| Period | Computer | Played | Missed | Mean | 99.9 % | Worst |
+|---|---|---|---|---|---|---|
+| 21.33 ms | idle | 2813 | 0 | 0.916 ms | 1.5 ms | 3.666 ms |
+| 10 ms | idle | 6700 | 0 | 0.916 ms | 1.166 to 1.333 ms | 1.333 ms |
+| 5 ms | idle | 12000 | 0 | 0.916 ms | 1.166 ms | 1.333 ms |
+| 21.33 ms | busy, twice | 5626 | 1 | 0.92 to 0.95 ms | | |
+| 10 ms | busy, three times | 24500 | 4 | 0.916 to 0.924 ms | | |
+| 5 ms | busy, three times | 49000 | 0 | 0.916 ms | | |
+| 1.33 ms | busy, twice | 2326 | 2320 | 2.66 ms (one run) | | |
+
+* **5 ms works, 1.33 ms does not:** nearly every period is missed, and the controller is started again each time, which is heard as a buzz and ticks.
+  In QEMU without hardware virtualization 1.33 ms fails too.
+* **All five misses** came in the first step of a busy run, while the USB driver and the rest of Toren were still starting. The scheduler knows no priorities yet, which is
+  the likely cause (ADR-0071).
+* **A guest that is ended in the middle of a song** leaves the controller at rest: no more reads that the IOMMU has to stop.
+* Empty places were outside the photographs. Ten minutes at 5 ms have not been tried yet.
 
 ## The guest image
 

@@ -21,6 +21,7 @@ theme-night = Nuit
 theme-day = Jour
 theme-high-contrast = Contraste élevé
 import = Importer un thème...
+import-hint = Ajouter un thème depuis un fichier.
 importing = Vérification du fichier de thème...
 imported = { $name } est ajouté. Appuyez dessus pour l'essayer.
 import-exists = { $name } est déjà enregistré. Rien n'a été modifié.

@@ -572,6 +572,12 @@ impl Host for Desk {
         }
     }
 
+    fn draws_own_bar(&mut self, window: Window, own: bool) {
+        if let Some(open) = self.get(window) {
+            open.wanted.own_bar = own;
+        }
+    }
+
     fn wish(&mut self, window: Window, wish: Wish) {
         let window = self.get(window).and_then(|open| open.window.as_mut());
         // If the window is lost, the next look says so.
