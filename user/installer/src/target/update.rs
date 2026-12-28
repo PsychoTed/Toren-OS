@@ -221,7 +221,7 @@ pub fn update(block: Handle, expected: &str, typed: &str) -> u32 {
         }
     };
     let running = running_settings();
-    for key in ["lang", "keymap"] {
+    for key in ["lang", "keymap", "disk"] {
         if let (None, Some(value)) = (found.settings.get(key), running.get(key)) {
             found.settings.set(key, value);
         }

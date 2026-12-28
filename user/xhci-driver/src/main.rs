@@ -9,6 +9,9 @@ fn main() {}
 #[cfg_attr(not(target_os = "none"), allow(dead_code))] // host: only the unit tests use it
 mod adapters;
 #[cfg(any(test, target_os = "none"))]
+#[cfg_attr(not(target_os = "none"), allow(dead_code))] // host: only the unit tests use it
+mod choose;
+#[cfg(any(test, target_os = "none"))]
 mod descriptor;
 #[cfg(any(test, target_os = "none"))]
 #[cfg_attr(not(target_os = "none"), allow(dead_code))] // host: only the unit tests use it
@@ -25,6 +28,9 @@ mod hub;
 mod keys;
 #[cfg(any(test, target_os = "none"))]
 mod layout;
+#[cfg(any(test, target_os = "none"))]
+#[cfg_attr(not(target_os = "none"), allow(dead_code))] // host: only the unit tests use it
+mod mailbox;
 #[cfg(any(test, target_os = "none"))]
 mod pointer;
 #[cfg(any(test, target_os = "none"))]
@@ -79,7 +85,7 @@ mod target {
     use core::fmt::{self, Write};
     use core::sync::atomic::Ordering;
     use endpoint0::Endpoint0;
-    use endpoint0::{forward, hub, net};
+    use endpoint0::{disk, forward, hub, net, storage};
     use libtoren::dma::fence;
     use libtoren::startup::Startup;
     use libtoren::{Deadline, Handle, Notification, clock_get, debug_write, hwlog, yield_now};
@@ -98,13 +104,17 @@ mod target {
     const EVENT_RING: u64 = 2048;
     const SCRATCHPAD_ARRAY: u64 = PAGE;
     const SCRATCHPAD_PAGES: u64 = 2 * PAGE;
-    /// `storage` mode (`endpoint0/storage.rs`): one page of bulk rings, CBW and CSW, and the
+    /// USB disks (`endpoint0/storage.rs`): a page of bulk rings, CBW and CSW for each, and the
     /// 64 KiB data range, above the slots' DMA.
     const STORAGE_DMA_OFFSET: u64 = 0x80_0000;
     const STORAGE_DATA_OFFSET: u64 = 0x81_0000;
     /// The network adapter's rings and frames (`endpoint0/net.rs`), above the storage range.
     const NET_DMA_OFFSET: u64 = 0x83_0000;
-    const _: () = assert!(STORAGE_DATA_OFFSET + endpoint0::storage::DATA_BYTES <= NET_DMA_OFFSET);
+    const STORAGE_PAGES: u32 = storage::MAX_DISKS + (storage::DATA_BYTES / PAGE) as u32;
+    const _: () = assert!(
+        STORAGE_DMA_OFFSET + storage::MAX_DISKS as u64 * PAGE <= STORAGE_DATA_OFFSET
+            && STORAGE_DATA_OFFSET + storage::DATA_BYTES <= NET_DMA_OFFSET
+    );
     /// The driver VM's device (`endpoint0/forward.rs`).
     const USB_DMA_OFFSET: u64 = 0x84_0000;
     const _: () = assert!(NET_DMA_OFFSET + net::DMA_PAGES as u64 * PAGE <= USB_DMA_OFFSET);
@@ -260,7 +270,8 @@ mod target {
             ..endpoint0::DMA_OFFSET
                 + u64::from(endpoint0::DMA_PAGES) * PAGE * endpoint0::MAX_SLOTS as u64)
             .contains(&offset)
-            || (STORAGE_DMA_OFFSET..STORAGE_DMA_OFFSET + PAGE).contains(&offset)
+            || (STORAGE_DMA_OFFSET..STORAGE_DMA_OFFSET + u64::from(storage::MAX_DISKS) * PAGE)
+                .contains(&offset)
             || (NET_DMA_OFFSET..NET_DMA_OFFSET + PAGE).contains(&offset)
             || (USB_DMA_OFFSET..USB_DMA_OFFSET + PAGE).contains(&offset)
     }
@@ -402,7 +413,7 @@ mod target {
         device: Handle,
         args: &str,
         keyboard: Option<Handle>,
-        disk: Option<Handle>,
+        system_disk: Option<Handle>,
         network: Option<Handle>,
         guest: Option<Handle>,
     ) -> Result<(), &'static str> {
@@ -411,16 +422,25 @@ mod target {
         let storage = match args.strip_prefix("storage ") {
             Some(number) => {
                 let number = number.parse().map_err(|_| "storage mode needs a number")?;
-                let disk = disk.ok_or("storage mode needs the disk capability")?;
+                let disk = system_disk.ok_or("storage mode needs the disk capability")?;
                 Some((disk, number))
             }
             None => None,
         };
         // `keyboard`: stay running after enumeration and feed boot keyboard
         // reports into the kernel's keyboard input (default boot).
-        let persistent = match (args, keyboard) {
+        // `keyboard disk=...` (`crate::choose`): and serve one of the USB disks over `disk`.
+        let (mode, wanted) = args.split_once(' ').unwrap_or((args, ""));
+        let persistent = match (mode, keyboard) {
             ("keyboard", Some(keys)) => Some(keys),
             ("keyboard", None) => return Err("keyboard mode needs the input-source capability"),
+            _ => None,
+        };
+        let system_disk = match (persistent, system_disk) {
+            (Some(_), Some(disk)) => {
+                let wanted = crate::choose::wanted(wanted).ok_or("which USB disk is not said")?;
+                Some((disk, wanted))
+            }
             _ => None,
         };
         if libtoren::pci_config_read(device, 8).map_err(|_| "PCI class")? >> 8 != 0x0c0330 {
@@ -507,7 +527,8 @@ mod target {
             scratchpads,
             (structural & 0xff).min(endpoint0::MAX_SLOTS as u32),
             net::DMA_PAGES * u32::from(network.is_some())
-                + forward::DMA_PAGES * u32::from(guest.is_some()),
+                + forward::DMA_PAGES * u32::from(guest.is_some())
+                + STORAGE_PAGES * u32::from(system_disk.is_some()),
         );
         if slots_enabled == 0 {
             return Err("scratchpads leave no DMA quota for an xHCI slot");
@@ -515,28 +536,39 @@ mod target {
         let dma = map_dma(device, 0, 1)?;
         prepare_scratchpads(device, scratchpads)?;
         // Before bus mastering, which DMA allocation requires to be off.
-        let (storage_dma, storage_data) = if storage.is_some() {
+        // The keyboard works without the disk, so a lack of room for it is no reason to end.
+        let room = system_disk.is_some() && dma_room(scratchpads, slots_enabled, STORAGE_PAGES);
+        let (storage_dma, storage_data) = if storage.is_some() || room {
             (
-                map_dma(device, STORAGE_DMA_OFFSET, 1)?,
+                map_dma(device, STORAGE_DMA_OFFSET, storage::MAX_DISKS)?,
                 map_dma(
                     device,
                     STORAGE_DATA_OFFSET,
-                    (endpoint0::storage::DATA_BYTES / PAGE) as u32,
+                    (storage::DATA_BYTES / PAGE) as u32,
                 )?,
             )
         } else {
             (0, 0)
         };
+        if let Some((disk, _)) = system_disk
+            && !room
+        {
+            report(format_args!(
+                "xhci-driver: the controller leaves no DMA memory for a USB disk\n"
+            ));
+            let _ = disk.close();
+        }
+        let used = STORAGE_PAGES * u32::from(room);
         // Only with a way to hand frames on.
         let network = network.filter(|_| {
-            persistent.is_some() && dma_room(scratchpads, slots_enabled, net::DMA_PAGES)
+            persistent.is_some() && dma_room(scratchpads, slots_enabled, used + net::DMA_PAGES)
         });
         // The keyboard works without it.
         let net_dma = network
             .and_then(|_| map_dma(device, NET_DMA_OFFSET, net::DMA_PAGES).ok())
             .unwrap_or(0);
         // The driver VM, if there is one.
-        let extra = net::DMA_PAGES * u32::from(net_dma != 0) + forward::DMA_PAGES;
+        let extra = used + net::DMA_PAGES * u32::from(net_dma != 0) + forward::DMA_PAGES;
         let usb_dma = guest
             .filter(|_| persistent.is_some() && dma_room(scratchpads, slots_enabled, extra))
             .and_then(|_| map_dma(device, USB_DMA_OFFSET, forward::DMA_PAGES).ok())
@@ -546,6 +578,7 @@ mod target {
             usb_dma,
             storage_dma,
             storage_data,
+            storage_only: storage.is_some(),
             slot: 0,
             offset: endpoint0::DMA_OFFSET,
             dma: map_dma(
@@ -596,6 +629,7 @@ mod target {
             deferred: [const { None }; DEFERRED],
             network_slot: 0,
             guest_slot: 0,
+            disks: 0,
             return_on_wake: false,
         };
         let interrupts = EventRegisters {
@@ -676,6 +710,12 @@ mod target {
                     "xhci-driver: abort watchdog restart verified\n"
                 ));
             }
+            // Before the first device: only a disk that is waited for is set up.
+            if let Some((disk, wanted)) = system_disk
+                && room
+            {
+                disk::start(disk, wanted, irq)?;
+            }
             ports.power_up(&regs, hccparams1)?;
             let slots = endpoint0::slot_table()?;
             ports.discover(&interrupts, &mut rings, &endpoint, slots_enabled, slots)?;
@@ -684,8 +724,7 @@ mod target {
                 let Some(slot) = found.nth(number) else {
                     return Err(NO_STORAGE);
                 };
-                let mut usb =
-                    endpoint0::storage::UsbDisk::open(&interrupts, &mut rings, &mut ports, slot)?;
+                let mut usb = storage::Alone::open(&interrupts, &mut rings, &mut ports, slot)?;
                 return crate::serve::serve(
                     &mut usb,
                     libtoren::Endpoint(disk),
@@ -1270,6 +1309,9 @@ mod target {
                     "USB probe: press and release a key now (10 seconds)\n"
                 ));
             }
+            let disks = persistent
+                .as_ref()
+                .is_some_and(|p| p.endpoint.storage_dma != 0);
             let mut key_seen = false;
             let mut isolation_verified = false;
             let mut keyboards: [Keyboard; endpoint0::MAX_SLOTS] = Default::default();
@@ -1402,6 +1444,9 @@ mod target {
                 if let Some(guest) = &mut guest {
                     guest.service(io, rings, self, slots, now, &mut wake);
                 }
+                if disks {
+                    disk::service(io, rings, self, slots);
+                }
 
                 if probe && slots.iter().all(Option::is_none) {
                     if keyboard_probe && !key_seen {
@@ -1420,6 +1465,9 @@ mod target {
                 }
                 let event = if let Some(event) = rings.take_deferred() {
                     event
+                } else if disks && disk::is_waiting() {
+                    // Its wake-up may have come while something else was waited for.
+                    continue;
                 } else {
                     // `net-service` wakes this loop too, but never one that waits for an answer.
                     rings.return_on_wake = true;
@@ -1438,6 +1486,10 @@ mod target {
                             continue;
                         };
                         let Some(slot) = entry.as_mut() else { continue };
+                        if slot.is_storage() {
+                            disk::complete(slot, &event);
+                            continue;
+                        }
                         if slot.is_guest() {
                             if let Some(guest) = &mut guest {
                                 guest.complete(&event);
@@ -1651,12 +1703,15 @@ mod target {
         network_slot: u32,
         /// The same for the driver VM's device.
         guest_slot: u32,
+        /// How many storage devices have got a DMA page.
+        disks: u32,
         /// Whether a wake-up by `net-service` ends `next_event`.
         return_on_wake: bool,
     }
 
     /// Every transfer that can end while something else is waited for.
-    const DEFERRED: usize = endpoint0::MAX_SLOTS * 2 + net::TRANSFERS + forward::TRANSFERS;
+    const DEFERRED: usize =
+        endpoint0::MAX_SLOTS * 2 + net::TRANSFERS + forward::TRANSFERS + storage::TRANSFERS;
     const _: () = assert!(DEFERRED < EVENT_ENTRIES as usize);
 
     impl Rings {
@@ -1690,13 +1745,16 @@ mod target {
 
         #[inline(never)]
         fn keep_deferred(&mut self, keep: impl Fn(&Event) -> bool) {
-            let pending = core::mem::replace(&mut self.deferred, [const { None }; DEFERRED]);
-            for (entry, event) in self
-                .deferred
-                .iter_mut()
-                .zip(pending.into_iter().flatten().filter(keep))
-            {
-                *entry = Some(event);
+            // In place: a copy of the queue is too much for the stack here, below the enumeration of
+            // a device.
+            let mut kept = 0;
+            for index in 0..DEFERRED {
+                if let Some(event) = self.deferred[index].take()
+                    && keep(&event)
+                {
+                    self.deferred[kept] = Some(event);
+                    kept += 1;
+                }
             }
         }
 

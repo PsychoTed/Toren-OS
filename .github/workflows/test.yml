@@ -127,7 +127,7 @@ jobs:
         run: make iso iso-selftest
       - name: Check the ISO boot menu has the install and update entries
         # The ISO must offer "Install Toren OS" and "Update Toren OS" (with the installer module
-        # and every disk driver, DOS-263); an installed disk's ESP config must have neither.
+        # and every disk driver, DOS-263), and both for a USB disk, without a driver for any other; an installed disk's ESP config must have neither.
         # Guards against an entry silently disappearing in a merge.
         run: |
           set -e
@@ -142,6 +142,15 @@ jobs:
                 grep -q "module_path: boot():/boot/user/$module\$" <<< "$entry" \
                   || { echo "::error::$conf $title lacks $module"; exit 1; }
               done
+              title+=" on a USB disk"
+              entry=$(awk -v title="$title" '/^\//{ e = ($0 == title) } e' "$conf")
+              grep -q "cmdline:.* $flag disk=usb\$" <<< "$entry" \
+                || { echo "::error::$conf has no '$title' entry with its cmdline flags"; exit 1; }
+              grep -q "module_path: boot():/boot/user/installer\$" <<< "$entry" \
+                || { echo "::error::$conf $title lacks installer"; exit 1; }
+              if grep -qE 'user/(virtio-blk|ahci|nvme|sdhci)-driver$' <<< "$entry"; then
+                echo "::error::$conf $title has a driver for the disks inside the computer"; exit 1
+              fi
             done
           done
           test -f build/iso_root/boot/user/installer || { echo "::error::installer binary missing from ISO"; exit 1; }

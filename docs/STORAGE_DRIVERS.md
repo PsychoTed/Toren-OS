@@ -324,7 +324,31 @@ controller on PCI (class `08:05`; many laptops have readers of another kind, on 
 * **Tests:** `sdhci-driver` (a small card on x86-64, a large one on aarch64) and, on aarch64, `tfs-disk-sd`: two boots
   with a card laid out as `tools/pi5-image.sh` does it; the second must find the first one's file.
 
+## USB disks
+
+`xhci-driver` serves a USB disk (Bulk-Only Transport, SCSI) in two ways:
+
+* **`storage <n>`**, for `log save` and update files: the driver of the keyboard and mouse is stopped first, and this one has the
+  controller for itself.
+* **`keyboard disk=...`**, when Toren itself is on a USB disk (docs/INSTALLER.md, "On a USB disk"). A computer usually has one
+  xHCI controller, and one driver has it, so keyboard, mouse, network adapter and disk are served at the same time.
+
+The disk then has a thread of its own (`target/endpoint0/disk.rs`). It runs the ordinary disk service (`disk-serve.rs`), rings
+the doorbell of its own endpoints and waits for its own transfers. The event ring and the command ring belong to the main loop, which
+leaves the end of a transfer in a mailbox (`mailbox.rs`) and does what only it can do, such as the recovery after a STALL. So a slow
+disk never holds up a key.
+
+The kernel says in the driver's argument which disk it wants (`choose.rs`): the one with a certain partition, or any but the one with
+a certain identity. The driver compares 16 bytes at fixed places of the first 64 KiB with it and interprets nothing. Everything else
+about the table is the partition server's work, as for every disk. It never guesses: with two disks to choose from it uses none.
+
+Disks over 2 TiB use the 16-byte commands. Each disk has a page for its rings, at most 8 disks on a controller. One command at a time, 64 KiB each.
+
+Not done: UASP, bursts on USB 3 (a transfer waits for each packet's answer), and a second USB disk while Toren runs from one.
+
 ## Which disk the file service uses
+
+With `disk=usb` only a USB disk, and no other driver is started. Otherwise:
 
 At boot the kernel starts `virtio-blk-driver` in `serve` mode on the first
 modern virtio-blk function, if there is one, and then `tfs-server` with the

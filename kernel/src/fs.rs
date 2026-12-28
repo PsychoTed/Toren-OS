@@ -26,6 +26,7 @@ use crate::sync::Mutex;
 use crate::terminal::Terminal;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 /// The boot module that serves the volume.
@@ -512,6 +513,9 @@ fn server_args(budget_kib: u64, wallpaper: u64, original: bool, buf: &mut [u8; A
 /// a send capability to it, or `None` (with the reason on the console) when
 /// there is no disk or the driver did not start.
 fn start_disk() -> Option<(TryArc<Endpoint>, Table)> {
+    if usb_disk() {
+        return start_usb_disk();
+    }
     crate::arch::pci::sata_mode_hints();
     if READ_ONLY_BOOT.load(Ordering::Relaxed) {
         list_disks();
@@ -540,6 +544,78 @@ fn start_disk() -> Option<(TryArc<Endpoint>, Table)> {
             None
         }
     }
+}
+
+/// Toren is on a USB disk, or is to be installed on one (docs/INSTALLER.md "On a USB disk"):
+/// `disk=usb` on the boot line or in `toren/boot.conf`. Then no driver is started for any other
+/// disk, so nothing in this boot can read or write the disks inside the computer.
+static USB_DISK: AtomicBool = AtomicBool::new(false);
+
+/// Set before the USB drivers start.
+pub fn set_usb_disk() {
+    USB_DISK.store(true, Ordering::Relaxed);
+}
+
+pub fn usb_disk() -> bool {
+    USB_DISK.load(Ordering::Relaxed)
+}
+
+type UsbDisk = (TryArc<Endpoint>, Table);
+/// The endpoint each USB driver may serve a disk on, until [`start_usb_disk`] has chosen.
+static USB_DISKS: Mutex<Vec<UsbDisk>> = Mutex::new(Vec::new());
+
+/// What the USB driver of a controller gets with `disk=usb`: which disk to look for
+/// (user/xhci-driver/src/choose.rs), and the endpoint to serve it on.
+pub fn usb_disk_grant(address: (u16, u8, u8, u8)) -> Option<(alloc::string::String, Grant<'static>)> {
+    if !usb_disk() || READ_ONLY_BOOT.load(Ordering::Relaxed) {
+        return None;
+    }
+    let guid = |guid: [u8; 16]| u128::from_be_bytes(guid);
+    let wanted = if install_boot() {
+        alloc::format!("disk=install not={:032x}", guid(crate::limine::boot_disk()))
+    } else {
+        alloc::format!("disk=serve has={:032x}", guid(crate::limine::boot_partition()?))
+    };
+    let endpoint = Endpoint::create()?;
+    let holder = Table::with_owner(0).ok()?;
+    holder.insert_root(Object::Endpoint(endpoint.clone()), rights::SEND, 0).ok()?;
+    let mut disks = USB_DISKS.lock();
+    if disks.try_reserve(1).is_err() {
+        crate::println!("Disk: no memory for the USB disks at {:04x}:{:02x}:{:02x}.{}", address.0, address.1, address.2, address.3);
+        return None;
+    }
+    disks.push((endpoint.clone(), holder));
+    Some((wanted, Grant { name: DISK_CAP, object: Object::Endpoint(endpoint), rights: rights::RECEIVE, under: None, flags: 0 }))
+}
+
+/// The USB drivers look for the disk by themselves, for at most 25 s and the time that a disk needs to
+/// spin up. One that has none lets go of its endpoint.
+const USB_DISK_WAIT_MS: u64 = 45_000;
+
+/// Wait for the USB disk with Toren on it, or for the one to install on. To install, every driver must
+/// have made up its mind, and two disks are one too many: it would be a guess which one is meant.
+fn start_usb_disk() -> Option<UsbDisk> {
+    let mut disks = core::mem::take(&mut *USB_DISKS.lock());
+    let deadline = crate::sched::deadline_after_ms(USB_DISK_WAIT_MS);
+    loop {
+        disks.retain(|(endpoint, _)| endpoint.receivers() != 0);
+        let serving = disks.iter().filter(|(endpoint, _)| endpoint.queue.lock().has_receiver()).count();
+        let late = crate::time::ticks() >= deadline;
+        if serving > 0 && (!install_boot() || serving == disks.len()) || disks.is_empty() || late {
+            break;
+        }
+        crate::sched::sleep_ms(1);
+    }
+    let undecided = install_boot() && disks.len() > 1;
+    let chosen = disks.iter().position(|(endpoint, _)| endpoint.queue.lock().has_receiver()).filter(|_| !undecided);
+    let Some(chosen) = chosen else {
+        crate::println!("Disk: {}. The disks inside the computer are not used in this start.",
+            if undecided { "more than one USB disk, so none is used: unplug all but one" } else { "no USB disk to use" });
+        return None;
+    };
+    let (endpoint, holder) = disks.swap_remove(chosen);
+    crate::println!("Disk: a USB disk is used. The disks inside the computer are not.");
+    start_partition_server(&endpoint, holder)
 }
 
 /// The hardware test boot: a normal boot serves only the first disk found, so
@@ -895,7 +971,7 @@ pub fn install_code() -> [u8; 4] {
 /// code, the language and keyboard layout for the installed disk's
 /// `toren/boot.conf` (ADR-0028) and the typed text
 /// (`argon2-kib=<budget> lang=<code> keymap=<code> <code> <typed>`, and before the code `card=all` or `card=part` for a
-/// network card that is not fully shielded, ADR-0067). It gets
+/// network card that is not fully shielded, ADR-0067, and `disk=usb` when the disk is a USB disk). It gets
 /// the partition server's endpoint only in the installer's boot; otherwise it
 /// says how to get there and writes nothing. In the "Update Toren OS" boot the
 /// arguments start with `mode=update`, and it updates the disk instead. To install it also gets
@@ -927,7 +1003,8 @@ pub fn install_driven(typed: &str, console: Option<TryArc<Terminal>>, drive: Opt
     #[cfg(not(all(feature = "hypervisor", target_arch = "x86_64")))]
     let card: Option<bool> = None;
     let card = card.map_or("", |all| if all { "card=all " } else { "card=part " });
-    let args = alloc::format!("{mode}argon2-kib={budget} lang={lang} keymap={keymap} {card}{code} {typed}");
+    let disk = if usb_disk() { "disk=usb " } else { "" };
+    let args = alloc::format!("{mode}{disk}argon2-kib={budget} lang={lang} keymap={keymap} {card}{code} {typed}");
     let block = INSTALL_DISK.lock().clone();
     let mut grants = alloc::vec::Vec::new();
     grants.try_reserve_exact(2).map_err(|_| Error::NoMemory)?;

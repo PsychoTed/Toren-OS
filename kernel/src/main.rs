@@ -136,6 +136,9 @@ extern "C" fn kmain2() -> ! {
     if update || has("install") {
         fs::set_install_boot(update);
     }
+    if has("disk=usb") {
+        fs::set_usb_disk();
+    }
     if has("original") {
         fs::set_original_boot();
     }
@@ -340,6 +343,8 @@ fn apply_boot_conf() {
                 net::keep_own_time();
                 time = "off";
             }
+            // An installation on a USB disk. The computer's other disks are left alone.
+            "disk" if value == "usb" => fs::set_usb_disk(),
             #[cfg(target_arch = "x86_64")]
             "cards" if value == "shielded" => arch::pci::ONLY_SHIELDED.store(true, Relaxed),
             _ => {}
@@ -349,7 +354,8 @@ fn apply_boot_conf() {
     let cards = if arch::pci::ONLY_SHIELDED.load(Relaxed) { "shielded" } else { "-" };
     #[cfg(not(target_arch = "x86_64"))]
     let cards = "-";
-    println!("Boot settings (toren/boot.conf): lang={lang} keymap={keymap} time={time} cards={cards}");
+    let disk = if fs::usb_disk() { "usb" } else { "-" };
+    println!("Boot settings (toren/boot.conf): lang={lang} keymap={keymap} time={time} cards={cards} disk={disk}");
 }
 
 /// `key = "value"` lines of `boot.conf` (the strict TOML subset of
