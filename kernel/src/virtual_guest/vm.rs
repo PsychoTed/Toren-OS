@@ -219,8 +219,13 @@ fn register_flags(format: X86NestedPagingFormat) -> u64 {
     }
 }
 
+/// How many cards a guest can have.
+const MAX_LOANS: usize = 4;
+
 /// A card that the guest has, for as long as the VM lives (ADR-0067).
 struct Loan {
+    /// Where the guest sees its registers.
+    window: core::ops::Range<u64>,
     /// Tables that its registers needed. Freed with the VM.
     tables: Vec<frame::PhysicalBlock>,
     /// Hangs on the capability to the card. When that is revoked the guest stops for good, before the registers can
@@ -295,7 +300,7 @@ struct Cpu {
 pub struct Vm {
     // Dropped in this order: the CPU before the memory it refers to.
     cpu: UnsafeCell<Box<Cpu>>,
-    loan: crate::sync::Mutex<Option<Loan>>,
+    loans: crate::sync::Mutex<Vec<Loan>>,
     memory: Memory,
     /// The guest has been in the CPU, which may remember its page tables: they do not change any more.
     has_run: AtomicBool,
@@ -360,10 +365,11 @@ impl Vm {
     }
 
     fn lend_first(&self, process: &crate::process::Process, handle: u32, base: u64) -> Result<[[u64; 2]; BARS], u64> {
-        let mut loan = self.loan.lock();
-        if loan.is_some() {
+        let mut loans = self.loans.lock();
+        if loans.len() >= MAX_LOANS {
             return Err(CAP_DENIED);
         }
+        loans.try_reserve_exact(1).map_err(|_| NO_MEMORY)?;
         let mut device = None;
         let (node, _) = process.caps().derive_mapping_with(handle, rights::READ | rights::WRITE | rights::MAP, |object| {
             let Object::PciDevice(object) = object else { return Err(CapError::Denied) };
@@ -374,7 +380,7 @@ impl Vm {
             Ok(Object::GuestMemory(self.stop.clone()))
         }).map_err(crate::ipc::cap_code)?;
         // From here on `Drop` gives everything back.
-        let mut new = Loan { tables: Vec::new(), node };
+        let mut new = Loan { window: base..base, tables: Vec::new(), node };
         let device = device.ok_or(CAP_DENIED)?;
         let format = if self.intel { X86NestedPagingFormat::Ept } else { X86NestedPagingFormat::Npt };
         let mut bars = [[0; 2]; BARS];
@@ -400,8 +406,10 @@ impl Vm {
                 }
             }
         }
-        // An overlap with memory is found before anything is written.
-        if self.memory.regions.iter().any(|region| region.start < next && base < region.start + region.object.pages() * PAGE_SIZE) {
+        // An overlap with memory or another card is found before anything is written.
+        new.window.end = next;
+        let taken = loans.iter().any(|loan| loan.window.start < next && base < loan.window.end);
+        if taken || self.memory.regions.iter().any(|region| region.start < next && base < region.start + region.object.pages() * PAGE_SIZE) {
             return Err(INVALID_ARGUMENT);
         }
         let mut memory = Vec::new();
@@ -409,16 +417,16 @@ impl Vm {
         memory.extend(self.memory.regions.iter().map(|region| (region.start, region.object.clone())));
         device.lend(process.id, &memory).map_err(crate::ipc::cap_code)?;
         for (at, phys) in pages {
-            // SAFETY: the guest has never run and does not now (`busy`), and `loan` is locked.
+            // SAFETY: the guest has never run and does not now (`busy`), and `loans` is locked.
             let mapped = unsafe { Memory::map(self.memory.root() as u64, &mut new.tables, at, phys | register_flags(format), format) };
             if mapped.is_err() {
                 // The tables may be half made: this guest does not start.
                 self.stop.now();
-                *loan = Some(new);
+                loans.push(new);
                 return Err(NO_MEMORY);
             }
         }
-        *loan = Some(new);
+        loans.push(new);
         Ok(bars)
     }
 
@@ -782,7 +790,7 @@ fn create(process: &crate::process::Process, description: &Description) -> Resul
     }).map_err(|_| NO_MEMORY)?;
     TryArc::new(Vm {
         cpu: UnsafeCell::new(cpu),
-        loan: crate::sync::Mutex::new(None),
+        loans: crate::sync::Mutex::new(Vec::new()),
         memory,
         has_run: AtomicBool::new(false),
         intel: matches!(format, X86NestedPagingFormat::Ept),

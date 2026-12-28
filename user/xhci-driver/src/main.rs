@@ -6,6 +6,9 @@
 fn main() {}
 
 #[cfg(any(test, target_os = "none"))]
+#[cfg_attr(not(target_os = "none"), allow(dead_code))] // host: only the unit tests use it
+mod adapters;
+#[cfg(any(test, target_os = "none"))]
 mod descriptor;
 #[cfg(any(test, target_os = "none"))]
 #[cfg_attr(not(target_os = "none"), allow(dead_code))] // host: only the unit tests use it

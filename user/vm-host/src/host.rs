@@ -4,10 +4,11 @@
 //! The kernel starts it with:
 //! * `vm-creator`: the right to create virtual machines;
 //! * `linux` and `ramdisk`: the guest's kernel and its initial RAM disk, READ only;
+//! * `firmware`, if the image has it: the files that Linux asks for when a card needs one, READ only;
 //! * `net-link`, if Toren has a network service: the right to offer it a network card;
 //! * `usb-link`, if the USB driver can have a device for the guest: the right to receive it;
 //! * `wifi`, if somebody may name a Wi-Fi network: the right to receive it;
-//! * `pci-device`, if the machine has a network card that can be lent to the guest (ADR-0067);
+//! * `pci-device`, and `pci-device-2` to `-4`, for the network cards of the machine that can be lent to the guest (ADR-0067);
 //! * `tfs-secrets`, if there is a file service: where it keeps the networks to remember (ADR-0048).
 //!
 //! Until a device or the name of a network comes, it only waits: a guest without work would take 64 MiB.
@@ -17,9 +18,10 @@
 //!
 //! With the argument `check` it does not wait, and ends with 0 as soon as the guest's own program reports that it runs.
 
-use crate::boot;
+use crate::boot::{self, Layout};
 use crate::console::{Held, Lines};
 use crate::devices::{CARDS, Devices};
+use crate::firmware::Firmware;
 use crate::memory::Memory;
 use crate::net;
 use crate::net_device::{Card, Link};
@@ -38,13 +40,16 @@ use libtoren::{
 };
 
 const PAGE: u64 = 4096;
-/// The guest's memory, in two objects.
-const PARTS: [u64; 2] = [48 << 20, 16 << 20];
-const SIZE: u64 = PARTS[0] + PARTS[1];
+/// The guest's memory, in two objects: the first MiB, and the rest behind it or where the kernel says ([`boot::Layout`]).
+const PARTS: [u64; 2] = [boot::HIGH_MEMORY, SIZE - boot::HIGH_MEMORY];
+const SIZE: u64 = 64 << 20;
+/// What the kernel gives for a network card without an IOMMU, which has to be at the same address for the guest.
+const OWN_SIZE: u64 = 64 << 20;
 const MEMORY_VA: u64 = 0x1000_0000;
 /// The images. One that is too large meets what lies behind it, and then it is not mapped.
 const LINUX_VA: u64 = 0x2000_0000;
 const RAMDISK_VA: u64 = 0x2400_0000;
+const FIRMWARE_VA: u64 = 0x3000_0000;
 /// Our object of the network link and the service's.
 const LINK_VA: [u64; 2] = [0x2800_0000, 0x2900_0000];
 const BELL_STACK_VA: u64 = 0x2d00_0000;
@@ -60,12 +65,16 @@ pub const MAP_WRITE: u64 = 1;
 /// The link is looked after at least this often: a service that was started again is found, and a new
 /// attempt made after a failed one.
 const LOOK_NS: u64 = 1_000_000_000;
-/// Where the guest sees the registers of a network card that it has.
+/// Where the guest sees the registers of the first network card that it has, and how far on those of the next are.
 const CARD: u64 = 0xe000_0000;
-/// What the kernel signals when the card has news.
+const CARD_SPACE: u64 = 0x0400_0000;
+const CARD_NAMES: [&str; pci::CARDS] =
+    ["pci-device", "pci-device-2", "pci-device-3", "pci-device-4"];
+/// What the kernel signals when the first card has news. The next bits are the other cards'.
 const CARD_NEWS: u64 = 1 << 40;
-/// The interrupt that Linux wants for it, or 0. The bell gives it to the guest without stopping it.
-static CARD_VECTOR: AtomicU8 = AtomicU8::new(0);
+const ALL_NEWS: u64 = CARD_NEWS * ((1 << pci::CARDS) - 1);
+/// The interrupts that Linux wants for them, or 0. The bell gives them to the guest without stopping it.
+static CARD_VECTORS: [AtomicU8; pci::CARDS] = [const { AtomicU8::new(0) }; pci::CARDS];
 /// What the guest's program prints when it runs (tools/driver-vm/init).
 const STARTED: &str = "driver-vm: started";
 
@@ -110,21 +119,19 @@ pub fn say(text: core::fmt::Arguments<'_>) {
 /// nothing changes it during a copy.
 struct Ram {
     base: *mut u8,
+    layout: Layout,
 }
 
 impl Ram {
     /// Where `length` bytes at `address` are, if they are all inside.
     fn at(&self, address: u64, length: usize) -> Option<*mut u8> {
-        let end = address.checked_add(length as u64)?;
-        (end <= SIZE).then(|| self.base.wrapping_add(address as usize))
+        self.layout
+            .offset(address, length as u64)
+            .map(|offset| self.base.wrapping_add(offset as usize))
     }
 }
 
 impl Memory for Ram {
-    fn size(&self) -> u64 {
-        SIZE
-    }
-
     fn read(&self, address: u64, data: &mut [u8]) -> bool {
         let Some(from) = self.at(address, data.len()) else {
             return false;
@@ -233,12 +240,14 @@ extern "C" fn bell(handles: u64) -> ! {
             let end = clock_get().unwrap_or(0).saturating_add(LOOK_NS);
             match Notification(wake).wait(Deadline::At(end)) {
                 Ok(news) => {
-                    let vector = CARD_VECTOR.load(Ordering::Relaxed);
-                    if news & CARD_NEWS != 0 && vector != 0 {
-                        // The guest chose the vector. One that does not exist is its own loss.
-                        let _ = Caller(guest).interrupt(vector);
+                    for (slot, vector) in CARD_VECTORS.iter().enumerate() {
+                        let vector = vector.load(Ordering::Relaxed);
+                        if news & CARD_NEWS << slot != 0 && vector != 0 {
+                            // The guest chose the vector. One that does not exist is its own loss.
+                            let _ = Caller(guest).interrupt(vector);
+                        }
                     }
-                    if news & !CARD_NEWS == 0 {
+                    if news & !ALL_NEWS == 0 {
                         continue;
                     }
                 }
@@ -275,9 +284,9 @@ pub fn run(start: Startup<'_>) -> u32 {
         ));
         return 1;
     };
-    let card = start.capability("pci-device");
-    let outside =
-        ["net-link", "usb-link", "wifi", "tfs-secrets"].map(|name| start.capability(name));
+    let cards = CARD_NAMES.map(|name| start.capability(name));
+    let outside = ["net-link", "usb-link", "wifi", "tfs-secrets", "firmware"]
+        .map(|name| start.capability(name));
     let held = window(HELD_VA);
     // SAFETY: nothing else in this program uses these addresses.
     if let Err(error) = unsafe { mem_map(held, HELD, MAP_WRITE) } {
@@ -287,20 +296,32 @@ pub fn run(start: Startup<'_>) -> u32 {
     // SAFETY: just mapped, zeroed and writable, for as long as the program lives, and used only through this.
     let mut held =
         Held::new(unsafe { core::slice::from_raw_parts_mut(held as *mut u8, HELD as usize) });
+    // What the guest is for, and where a network card without an IOMMU needs its memory.
+    let (purpose, at) = start
+        .args()
+        .split_once(" memory=")
+        .unwrap_or((start.args(), ""));
+    let (purpose, exposed) = match purpose.strip_suffix(" exposed") {
+        Some(purpose) => (purpose, true),
+        None => (purpose, false),
+    };
+    let own_memory = u64::from_str_radix(at, 16)
+        .ok()
+        .zip(start.capability("guest-memory"));
     // The kernel says so when the guest before this one has ended.
-    if start.args() == "again" {
+    if purpose == "again" {
         say(format_args!(
             "vm-host: started again. A Wi-Fi network that is not remembered has to be joined again\n"
         ));
     }
     match host(
-        creator,
-        linux,
-        ramdisk,
-        card,
+        [creator, linux, ramdisk],
+        cards,
         outside,
+        own_memory,
         &mut held,
-        start.args(),
+        purpose,
+        exposed,
     ) {
         Ok(()) => 0,
         // No virtualization, or turned off in the firmware. Not a fault.
@@ -346,13 +367,13 @@ fn image(handle: Handle, at: u64) -> Result<&'static [u8], Error> {
 }
 
 fn host(
-    creator: Handle,
-    linux: Handle,
-    ramdisk: Handle,
-    card: Option<Handle>,
-    [service, usb, wifi, secrets]: [Option<Handle>; 4],
+    [creator, linux, ramdisk]: [Handle; 3],
+    cards: [Option<Handle>; pci::CARDS],
+    [service, usb, wifi, secrets, firmware]: [Option<Handle>; 5],
+    own_memory: Option<(u64, Handle)>,
     held: &mut Held<'_>,
     args: &str,
+    exposed: bool,
 ) -> Result<(), Failure> {
     let check = args == "check";
     let bell = Notification::create()?;
@@ -362,10 +383,15 @@ fn host(
         network: service.map(|service| Network::new(service, wake)),
         usb: usb.map(|drivers| Usb::new(drivers, wake)).transpose()?,
         wifi: wifi
-            .map(|clients| Wifi::new(clients, wake, secrets, args == "again"))
+            .map(|clients| Wifi::new(clients, wake, secrets, args == "again", exposed))
             .transpose()?,
+        firmware: Firmware::new(match firmware {
+            Some(archive) => image(archive, FIRMWARE_VA)?,
+            None => &[],
+        }),
     };
-    if !check && card.is_none() {
+    devices.firmware.connect(true);
+    if !check && cards.iter().all(Option::is_none) {
         while !outside.needs_guest(&mut devices)? {
             let end = match &outside.wifi {
                 // Nobody says when the disk is unlocked.
@@ -380,48 +406,70 @@ fn host(
             }
         }
     }
+    // Also when nobody asked, because there is a card to lend. From now on the guest says whether there is a Wi-Fi card.
+    if let Some(wifi) = &mut outside.wifi {
+        wifi.guest_starts();
+    }
 
     let mut parts: [Option<OwnedHandle>; PARTS.len()] = [const { None }; PARTS.len()];
     let mut regions = [(creator, 0); PARTS.len()];
     let mut at = 0;
-    for ((part, region), size) in parts.iter_mut().zip(&mut regions).zip(PARTS) {
-        let object = part.insert(mem_create(size / PAGE)?);
-        *region = (object.handle(), at);
-        // SAFETY: nothing else in this program uses the `SIZE` bytes from `MEMORY_VA`.
-        unsafe { mem_map_object(object.handle(), window(MEMORY_VA + at), true)? };
+    let layout = match own_memory {
+        Some((high, _)) => Layout {
+            high,
+            end: high + OWN_SIZE,
+        },
+        None => Layout::low(SIZE),
+    };
+    for (i, size) in PARTS.into_iter().enumerate() {
+        let object = match own_memory {
+            Some((_, memory)) if i == 1 => memory,
+            _ => parts[i].insert(mem_create(size / PAGE)?).handle(),
+        };
+        regions[i] = (object, if i == 0 { 0 } else { layout.high });
+        // SAFETY: nothing else in this program uses the memory from `MEMORY_VA` to the images.
+        unsafe { mem_map_object(object, window(MEMORY_VA + at), true)? };
         at += size;
     }
     let mut ram = Ram {
         base: window(MEMORY_VA) as *mut u8,
+        layout,
     };
-    let layout = boot::START;
+    let boot::Start {
+        entry,
+        page_tables,
+        parameters,
+    } = layout.start();
     let start = Start {
-        entry: layout.entry,
-        page_tables: layout.page_tables,
-        argument: layout.parameters,
+        entry,
+        page_tables,
+        argument: parameters,
     };
     let (vm, khz) = Vm::create(creator, &regions, start).map_err(Failure::Create)?;
     // `earlycon` shows what goes wrong before Linux has its console. Without the clock's speed Linux measures it against a timer chip that is not there.
-    let command_line = Text::<256>::new(format_args!(
+    let command_line = Text::<512>::new(format_args!(
         "earlycon=uart8250,io,0x3f8 console=ttyS0 panic=-1 tsc=reliable tsc_early_khz={khz} {CARDS}"
     ));
     boot::load(
         &mut ram,
+        layout,
         image(linux, LINUX_VA)?,
         image(ramdisk, RAMDISK_VA)?,
         command_line.as_str().as_bytes(),
     )
     .map_err(Failure::Load)?;
 
-    if let Some(card) = card {
-        match lend(&vm, card, wake) {
-            Ok(card) => devices.pci.card = Some(card),
+    for (slot, card) in cards.iter().enumerate() {
+        let Some(card) = *card else { continue };
+        match lend(&vm, slot, card, wake) {
+            Ok(card) => devices.pci.cards[slot] = Some(card),
             Err(error) => say(format_args!(
-                "vm-host: Linux does not get the network card: {error:?}\n"
+                "vm-host: Linux does not get the network card {}: {error:?}\n",
+                slot + 1
             )),
         }
     }
-    let mut master = false;
+    let mut masters = [false; pci::CARDS];
 
     let mut lines = Lines::new();
     let mut started = false;
@@ -432,10 +480,13 @@ fn host(
             Exit::PortRead { port, width } => answer = devices.port_read(port, width).into(),
             Exit::PortWrite { port, width, value } => {
                 let effect = devices.port_write(port, width, value);
-                if let (Some(state), Some(handle)) = (&devices.pci.card, card) {
-                    CARD_VECTOR.store(state.vector().unwrap_or(0), Ordering::Relaxed);
+                for (slot, state) in devices.pci.cards.iter().enumerate() {
+                    let (Some(state), Some(handle)) = (state, cards[slot]) else {
+                        continue;
+                    };
+                    CARD_VECTORS[slot].store(state.vector().unwrap_or(0), Ordering::Relaxed);
                     // Once on it stays on: the card reaches only the guest.
-                    if state.bus_master() && !core::mem::replace(&mut master, true) {
+                    if state.bus_master() && !core::mem::replace(&mut masters[slot], true) {
                         pci_enable_bus_master(handle)?;
                     }
                 }
@@ -492,10 +543,10 @@ fn host(
     }
 }
 
-/// Gives the guest the network card.
-fn lend(vm: &Vm, card: Handle, wake: Notification) -> Result<pci::Card, Error> {
-    let bars = vm.lend(card, CARD)?;
-    pci_irq_bind(card, wake, CARD_NEWS)?;
+/// Gives the guest a network card.
+fn lend(vm: &Vm, slot: usize, card: Handle, wake: Notification) -> Result<pci::Card, Error> {
+    let bars = vm.lend(card, CARD + slot as u64 * CARD_SPACE)?;
+    pci_irq_bind(card, wake, CARD_NEWS << slot)?;
     Ok(pci::Card::new(
         |at| pci_config_read(card, at).unwrap_or(u32::MAX),
         &bars,
@@ -507,6 +558,7 @@ struct Outside {
     network: Option<Network>,
     usb: Option<Usb>,
     wifi: Option<Wifi>,
+    firmware: Firmware<'static>,
 }
 
 impl Outside {
@@ -520,12 +572,6 @@ impl Outside {
             Some(wifi) => wifi.wanted()?,
             None => false,
         };
-        if device || network {
-            // From now on the guest says whether there is a card.
-            if let Some(wifi) = &mut self.wifi {
-                wifi.guest_starts();
-            }
-        }
         Ok(device || network)
     }
 
@@ -541,9 +587,13 @@ impl Outside {
             None => devices.usb.control(ram),
         }
         match &mut self.wifi {
-            Some(wifi) => wifi.exchange(&mut devices.wifi, ram)?,
+            Some(wifi) => {
+                wifi.cable = self.network.as_ref().is_some_and(|n| n.uplink.cable());
+                wifi.exchange(&mut devices.wifi, ram)?;
+            }
             None => devices.wifi.control(ram),
         }
+        self.firmware.exchange(&mut devices.firmware, ram);
         interrupt(vm, devices);
         Ok(())
     }

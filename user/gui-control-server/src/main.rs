@@ -90,6 +90,10 @@ mod window_switch;
 #[cfg(any(target_os = "none", test))]
 mod power_view;
 #[cfg(any(target_os = "none", test))]
+mod rounded;
+#[cfg(any(target_os = "none", test))]
+mod secure_places;
+#[cfg(any(target_os = "none", test))]
 mod unlock_view;
 #[cfg(target_os = "none")]
 mod unlock_worker;
@@ -170,13 +174,14 @@ mod target {
     use super::pixels::{BYTES, DAMAGE, Pixels, ROW};
     use super::placement::{Action, Frame, HEIGHT, Placement, Point, Refit, Side, TITLE, WIDTH};
     use super::pointer::{At, Deliveries};
-    use super::power_view::{Button, Controls, TrustedAction, buttons};
+    use super::power_view::{Controls, TrustedAction, buttons};
     use super::rect::Rect;
     use super::sak::KeyEvent;
+    use super::secure_places::{self as places, Places, Question};
     use super::theme::palette;
     use super::trial_view::Answer;
     use super::trusted_colors::{TRUSTED, decoration, slot_fill};
-    use super::unlock_view::{Needs, Phase, Prompt};
+    use super::unlock_view::{Needs, Phase, Prompt, Shown};
     use super::unlock_worker::{Answer as UnlockAnswer, Worker as UnlockWorker};
     use super::vector;
     use super::wifi_view::Panel as WifiPanel;
@@ -2779,6 +2784,8 @@ mod target {
         files: Option<UnlockWorker>,
         /// The view opened again before the last request was answered: ask anew after it.
         ask_again: bool,
+        /// What the panel has room for now.
+        shows: Question,
         /// The keyboard layout until the user chooses one in Settings.
         layout: Layout,
         /// The system is unlocked, as far as is known.
@@ -2798,13 +2805,6 @@ mod target {
     /// Files' own "Lock now" shows in the panel after this long at most.
     const UNLOCKED_LOOK_NS: u64 = 2_000_000_000;
 
-    /// Where the question of Files shows, below the buttons.
-    const QUESTION_TOP: u32 = 104;
-    const QUESTION_LINE: u32 = 20;
-    /// In line with the rows of `power_view`.
-    const PASSWORD_FIELD: Rect = Rect(16, 152, 392, 24);
-    const QUESTION_NOTES: u32 = 220;
-
     impl TrustedPower {
         fn new(handle: Option<Handle>, desktop: bool) -> Self {
             static mut PROMPT: Prompt = Prompt::new();
@@ -2821,6 +2821,7 @@ mod target {
                 prompt,
                 files: None,
                 ask_again: false,
+                shows: Question::None,
                 layout: Layout::default(),
                 unlocked: false,
                 next_look: 0,
@@ -2852,6 +2853,7 @@ mod target {
         /// The view opens: find out whether Files asks for an unlock.
         fn open(&mut self) {
             self.view = Controls::new(self.desktop);
+            self.shows = Question::None;
             let Some(files) = &mut self.files else { return };
             let layout = super::theme::chosen_layout().unwrap_or(self.layout);
             self.prompt.open(files.checking(), layout);
@@ -2938,58 +2940,123 @@ mod target {
             }
         }
 
-        /// Everything in the view but its background, marker and pointer.
-        fn draw(&self, display: &Display) -> Result<(), Error> {
-            for button in buttons(self.desktop, self.view.unlock) {
-                let &Button {
-                    rect: Rect(x, y, w, h),
-                    label,
-                    ..
-                } = button;
-                let label = super::i18n::text(label);
-                // Trusted surface: fixed system colours, never the theme
-                // (ADR-0028 section 5).
-                display.fill_rect(x, y, w, h, TRUSTED.surface_raised)?;
-                display.text_in(x + 4, y + 4, w - 8, label, TRUSTED.text)?;
-            }
-            self.draw_question(display)
+        fn places(&self, display: &Display) -> Places {
+            let output = display.output();
+            Places::new(output.width, output.height, self.desktop)
         }
 
-        fn draw_question(&self, display: &Display) -> Result<(), Error> {
-            let width = display.output().width - 32;
-            let line = |y, id, colour| {
-                let text = super::i18n::text(id);
-                display.text_in(16, y, width, text, colour)
-            };
-            let phase = self.prompt.phase();
-            if let Phase::Asks(needs) = phase {
-                line(QUESTION_TOP, "trusted-unlock-ask", TRUSTED.text_bright)?;
-                let what = match needs {
-                    Needs::Yes => "trusted-unlock-confirm",
-                    Needs::Password => "trusted-unlock-password",
-                    Needs::Words => "trusted-unlock-words",
-                };
-                line(QUESTION_TOP + QUESTION_LINE, what, TRUSTED.text)?;
-                if needs != Needs::Yes {
-                    let Rect(x, y, w, h) = PASSWORD_FIELD;
-                    display.fill_rect(x, y, w, h, TRUSTED.surface_raised)?;
-                    // As many as fit; the count tells nobody much, as at startup.
-                    const STARS: &str = "************************************************";
-                    let shown = match needs {
-                        Needs::Words => self.prompt.tail(STARS.len()),
-                        _ => &STARS[..self.prompt.characters().min(STARS.len())],
+        /// Everything in the view but its background, marker and pointer. Trusted surface: fixed
+        /// system colours, never the theme (ADR-0028 section 5).
+        fn draw(&self, display: &Display) -> Result<(), Error> {
+            use super::i18n::text;
+            let places = self.places(display);
+            let panel = places.panel(self.prompt.question());
+            let Rect(x, y, w, _) = panel;
+            let line = places::LINE;
+            display.on(TRUSTED.background, || {
+                display.rounded(panel, places::RADIUS, Some(line), TRUSTED.accent);
+                for button in buttons(self.desktop, self.view.unlock) {
+                    let colour = match button.action {
+                        TrustedAction::Unlock => TRUSTED.accent,
+                        _ => TRUSTED.surface_raised,
                     };
-                    display.text_in(x + 4, y + 4, w - 8, shown, TRUSTED.text)?;
+                    display.rounded(places.button(button.slot), 8, None, colour);
+                }
+            });
+            // The header fills the panel's round corners, inside the gold.
+            let header = Rect(x + line, y + line, w - 2 * line, places::HEADER - line);
+            let Rect(left, top, width, height) = header;
+            let round = Rect(left, top, width, height + places::RADIUS);
+            display.on(TRUSTED.accent, || {
+                display.rounded(round, places::RADIUS - line, None, TRUSTED.surface_raised);
+            });
+            display.fill_rect(
+                left,
+                top + height,
+                width,
+                places::RADIUS,
+                TRUSTED.background,
+            )?;
+            display.on(TRUSTED.surface_raised, || {
+                display.start_icon(x + places::PADDING, top + (height - 20) / 2, TRUSTED.accent);
+                let after = places::PADDING + 28;
+                let room = Rect(x + after, top, w - after - places::PADDING, height);
+                display.title(room, text("window-trusted-mark"), TRUSTED.text_bright);
+            });
+            if let Some(Rect(x, y, w, h)) = places.separator() {
+                display.fill_rect(x, y, w, h, TRUSTED.surface_raised)?;
+            }
+            for button in buttons(self.desktop, self.view.unlock) {
+                let Rect(x, y, w, h) = places.button(button.slot);
+                let label = text(button.label);
+                let (ground, ink) = match button.action {
+                    TrustedAction::Unlock => (TRUSTED.accent, TRUSTED.background),
+                    _ => (TRUSTED.surface_raised, TRUSTED.text_bright),
+                };
+                let needs = Display::title_width(label).min(w - 16);
+                let room = Rect(x + (w - needs) / 2, y, needs, h);
+                display.on(ground, || display.title(room, label, ink));
+            }
+            self.draw_question(display, &places)
+        }
+
+        fn draw_question(&self, display: &Display, places: &Places) -> Result<(), Error> {
+            use super::i18n::text;
+            let question = self.prompt.question();
+            let title = |id| {
+                display.on(TRUSTED.background, || {
+                    display.title(places.title(question), text(id), TRUSTED.text_bright);
+                });
+            };
+            let line =
+                |Rect(x, y, w, _): Rect, id, colour| display.text_in(x, y, w, text(id), colour);
+            if question == Question::Field {
+                self.draw_field(display, places.field())?;
+            }
+            match self.prompt.phase() {
+                Phase::Asks(needs) => {
+                    title("trusted-unlock-ask");
+                    let what = match needs {
+                        Needs::Yes => "trusted-unlock-confirm",
+                        Needs::Password => "trusted-unlock-password",
+                        Needs::Words => "trusted-unlock-words",
+                    };
+                    line(places.detail(question), what, TRUSTED.text)?;
+                    if let Some(note) = self.prompt.note() {
+                        line(places.note(question), note, TRUSTED.text_bright)?;
+                    }
                     if needs == Needs::Password && self.prompt.caps_lock() {
-                        let y = QUESTION_NOTES + QUESTION_LINE;
-                        line(y, "trusted-unlock-caps", TRUSTED.text)?;
+                        line(places.caps(), "trusted-unlock-caps", TRUSTED.text)?;
                     }
                 }
+                Phase::Checking => title("trusted-unlock-checking"),
+                Phase::Quiet => {
+                    if let Some(note) = self.prompt.note() {
+                        title(note);
+                    }
+                }
+                Phase::Looking => {}
             }
-            if phase == Phase::Checking {
-                line(QUESTION_TOP, "trusted-unlock-checking", TRUSTED.text)?;
-            } else if let Some(note) = self.prompt.note() {
-                line(QUESTION_NOTES, note, TRUSTED.text_bright)?;
+            Ok(())
+        }
+
+        /// Where the password is typed, and what is typed so far.
+        fn draw_field(&self, display: &Display, field: Rect) -> Result<(), Error> {
+            const DOT: u32 = 8;
+            let Rect(x, y, w, h) = field;
+            let shown = self.prompt.shown(((w - 24) / 8) as usize);
+            display.on(TRUSTED.background, || {
+                display.rounded(field, 8, Some(places::LINE), TRUSTED.accent);
+                if let Shown::Dots(count) = shown {
+                    // As many as fit; the count tells nobody much, as at startup.
+                    for dot in 0..(count as u32).min((w - 24) / (DOT + 4)) {
+                        let place = Rect(x + 12 + dot * (DOT + 4), y + (h - DOT) / 2, DOT, DOT);
+                        display.shape(place, super::vector::DISC, TRUSTED.text_bright);
+                    }
+                }
+            });
+            if let Shown::Text(text) = shown {
+                display.text_in(x + 12, y + (h - 16) / 2, w - 24, text, TRUSTED.text_bright)?;
             }
             Ok(())
         }
@@ -3014,10 +3081,15 @@ mod target {
         fn repaint_question(&mut self, display: &Display) -> Result<(), Error> {
             self.view.unlock = matches!(self.prompt.phase(), Phase::Asks(_));
             self.view.typing = self.prompt.typing();
-            let bottom = QUESTION_NOTES + 2 * QUESTION_LINE;
-            let top = QUESTION_TOP - 4;
-            let width = display.output().width;
-            self.repaint(display, Rect(0, top, width, bottom - top))
+            let places = self.places(display);
+            let question = self.prompt.question();
+            let area = if core::mem::replace(&mut self.shows, question) == question {
+                places.answers(question)
+            } else {
+                // The panel changes its size: the largest one covers all.
+                places.panel(Question::Field)
+            };
+            self.repaint(display, area)
         }
 
         /// Do what the user chose. Returns true when the view closes.
@@ -3055,10 +3127,10 @@ mod target {
         fn input(&mut self, update: Update, display: &Display) -> Result<bool, Error> {
             let output = display.output();
             let old = self.view.cursor();
-            let mut question = false;
+            let (mut typed, mut answered) = (false, false);
             let update = match update {
                 Update::KeyChanged(mut key) => {
-                    question = self.prompt.key(key, true);
+                    typed = self.prompt.key(key, true);
                     if key.scancode == KEYPAD_ENTER {
                         key.scancode = ENTER;
                     }
@@ -3072,10 +3144,12 @@ mod target {
                 if self.act(action) {
                     return Ok(true);
                 }
-                question |= action == TrustedAction::Unlock;
+                answered = action == TrustedAction::Unlock;
             }
-            if question {
+            if answered || typed && self.shows != Question::Field {
                 self.repaint_question(display)?;
+            } else if typed {
+                self.repaint(display, self.places(display).typed())?;
             }
             let current = self.view.cursor();
             if old != current {

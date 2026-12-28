@@ -29,9 +29,9 @@ only from a real run.
    screen. It shows the Toren version and commit, CPU (brand, family,
    model), RAM, firmware type, security tier, ACPI, the IOMMUs and what their
    registers say they can do, the storage,
-   network, USB and display controllers with their PCI address, vendor:device and
+   network, USB, display and sound controllers with their PCI address, vendor:device and
    driver state (running, ended and why, crashed with vector and
-   address, denied, not started), the disk
+   address, denied, not started), what lending a display or sound controller would take, the disk
    (driver, model, size, partition table) and the screen. Secure Boot is
    not read by Toren yet: write down what the firmware setup says.
 3. If the boot stops before the shell, take a photo of the boot log,

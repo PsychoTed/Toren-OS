@@ -316,6 +316,8 @@ pub mod model {
         pub stop: bool,
         pub abort: u32,
         pub clock: u64,
+        /// The target misses the next transfer, and wakes from it.
+        pub asleep: bool,
         pub flags: Vec<u32>,
     }
 
@@ -337,6 +339,7 @@ pub mod model {
                 stop: false,
                 abort: 0,
                 clock: 0,
+                asleep: false,
                 flags: Vec::new(),
             }
         }
@@ -388,7 +391,7 @@ pub mod model {
                     if self.abort != 0 {
                         return;
                     }
-                    if self.tar & 0x3ff != self.target {
+                    if self.tar & 0x3ff != self.target || core::mem::take(&mut self.asleep) {
                         self.abort = 1;
                         return;
                     }

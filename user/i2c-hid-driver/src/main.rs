@@ -69,9 +69,6 @@ mod target {
     const RESET_NS: u64 = 1_000_000_000;
     /// Give up after this many failed samples in a row (the device or bus is gone).
     const MAX_ERRORS: u32 = 100;
-    /// Reports shown on the console after start, for hardware bring-up (repeats are dropped
-    /// first, see `touchpad::Repeats`).
-    const SHOWN_REPORTS: u32 = 8;
     /// The bit `irq_line` raises in the line's notification.
     const LINE_BIT: u64 = 1;
 
@@ -350,7 +347,6 @@ mod target {
             mouse,
             input,
             buttons: 0,
-            shown: 0,
             hold: touchpad::ClickHold::new(),
         };
         match line(pci, target) {
@@ -400,17 +396,11 @@ mod target {
         mouse: crate::report::MouseLayout,
         input: Handle,
         buttons: u8,
-        shown: u32,
         hold: touchpad::ClickHold,
     }
 
     impl Pointer {
         fn apply(&mut self, report: &[u8]) {
-            if self.shown < SHOWN_REPORTS {
-                self.shown += 1;
-                let n = report.len().min(12);
-                say(format_args!("i2c-hid: report {:02x?}\n", &report[..n]));
-            }
             if let Some((m, wheel)) = self.mouse.extract(report) {
                 let changed = (m.buttons ^ self.buttons) & 7;
                 self.buttons = m.buttons & 7;

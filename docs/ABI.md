@@ -362,7 +362,7 @@ grants neither an ECAM mapping nor a configuration write operation.
 | 57 | `process_clone` (ABI 0.58, x86-64, ADR-0050) | `spawner`, `request`, `request_len` (must be 48), 0, 0, 0 → handle to a `process` capability, as from `process_spawn`. Requires `EXECUTE` on a `spawner` capability, and a caller with personality 1 (`NOT_SUPPORTED` otherwise). Starts a copy of the calling process. Request, little-endian: `entry` u64, `stack` u64 (16-byte aligned), `arg` u64 (for `rdi`), `flags` u32 (as `process_spawn`), `grants` u32 (at most 24; 16 before ABI 0.64), `grants_ptr` u64 (entries as for `process_spawn`; the names are not used), `handles_ptr` u64. The copy has the caller's own pages at the same addresses, with the same access and contents, one thread that starts at `entry` with no other registers set, and personality 1. It has no mappings of memory objects, no capabilities but those listed, and no redirection of system calls or handler for faults. Its handles for the listed capabilities, u32 each, are written to `handles_ptr` in the copy's memory. The pages are shared until one of the two writes to them, which neither notices; both count them in full. `NO_MEMORY` if the memory for copying all of them later cannot be promised, and `WOULD_BLOCK` if the spawner's budget is used up. Then nothing was made |
 | 58 | `wall_clock_set` (ABI 0.63, ADR-0056) | `clock` (a `clock` capability, kind 17, with `SEND`), `unix_ns`, `at`, 0, 0, 0 → 0. At the monotonic time `at` (`clock_get`) it was `unix_ns` nanoseconds since 1970-01-01 00:00 UTC. `INVALID_ARGUMENT`, and nothing changed, for a time before this version of Toren or after 2099, an `at` that has not been yet, or nonzero other arguments. The RTC is not written. A step of a second or more is logged. Only the kernel creates the capability, for `net-service`; `time=off` leaves it out |
 | 59 | `give_up_syscalls` (ABI 0.82, ADR-0063) | `mask`, 0, 0, 0, 0, 0 → 0. The calling process gives up every system call whose number has its bit set in `mask` (bit N for call N): from now on that call returns `NOT_SUPPORTED` without doing anything, for this process and for every copy it makes with `process_clone` (57). The mask only grows; nothing takes a call back. Bits 64 and above are ignored (there are no such calls). Only for a process created with personality 1 (`NOT_SUPPORTED` otherwise), and only while it has a single thread (`NOT_SUPPORTED` otherwise), as `syscall_redirect` (49) also requires: each CPU keeps its own copy of the mask that the scheduler refreshes only at a switch, so a thread on another CPU could keep a stale copy and still make a given-up call after this returned; with one thread only the calling CPU runs the process. Later threads and copies inherit the mask and so get it when the scheduler first runs them. `INVALID_ARGUMENT` for nonzero arguments 2–6. A Linux program calls this after it has locked itself in (chroot to an empty folder, no network), while it is alone, to drop the kernel calls it no longer needs, so that even its own runtime cannot make them: a seccomp equivalent that the confined code cannot undo |
-| 60 | `vm_lend` (ABI `vm-lend`, ADR-0067) | `vm` (`EXECUTE`), `device` (`pci-device` of a network card, all of READ, WRITE and MAP), `base` (guest address, whole pages), `bars` (96 bytes), 0, 0 → 0. Before the guest first runs, and once. The card reaches all of the guest's memory at the guest's addresses, and nothing else. Its BARs in memory are put one after another from `base`, each aligned to its size, and `bars` gets six pairs of u64: address and size, 0 for those that are not there. A page that is not only the card's, or has its MSI-X table, is left out, and the guest leaves `vm_run` when it touches it |
+| 60 | `vm_lend` (ABI `vm-lend`, ADR-0067) | `vm` (`EXECUTE`), `device` (`pci-device` of a network card, all of READ, WRITE and MAP), `base` (guest address, whole pages), `bars` (96 bytes), 0, 0 → 0. Before the guest first runs, and for at most four cards, each with a `base` past the BARs of those before. The card reaches all of the guest's memory at the guest's addresses, and nothing else, unless nothing shields it (below). Its BARs in memory are put one after another from `base`, each aligned to its size, and `bars` gets six pairs of u64: address and size, 0 for those that are not there. A page that is not only the card's, or has its MSI-X table, is left out, and the guest leaves `vm_run` when it touches it |
 
 The binding lasts until assignment retirement. The kernel masks INTx before enabling MSI
 and leaves it masked at retirement. Physical APIC destinations 0–254 are supported.
@@ -592,6 +592,7 @@ code below is stable (`user/libtoren/src/sysinfo.rs` reads them). Offsets are in
 | 8 acpi | 1 | 0 CPUs u32, 4 tables u32, 8 I/O APIC address u64 (0 = none) |
 | | 2 | table signature [8] |
 | 9 pci | 2 | function: 0 segment u16, 2 bus, 3 device, 4 function, 5 MSI-X (0 none, 1 BAR ranges verified, 2 unavailable, 3 invalid capability list), 6 quarantine (0 none, 1 BAR restore failed, 2 xHCI retirement failed, 3 MSI storm, 4 PCIe drain failed, 5 DMA reset not verified), 7 driver (below) (u8), 8 vendor u16, 10 device u16, 12 class u32, 16 driver pid, 24 detail, 32 fault RIP, 40 fault address (u64), 48 1 if the address is known u32 |
+| | 3 | after the functions, for each display and sound controller (class 3 and 4; ABI `pci-outlook`): 0 segment u16, 2 bus, 3 device, 4 function, 5 bits (0 has MSI, 1 can reset itself, 2 the port above resets its card and nothing else, 3 the firmware's picture is in its memory, 4 its group is known, 5 the sizes are known, 6 it answers), 6 how many other devices reach it without passing the IOMMU, bridges aside (u8), 8 the first four of them: bus, device, function, 0 (u8), 24 bytes of each of the six memory BARs, 0 for none (u64) |
 | | 1 | last: 0 functions u32, 4 1 if the scan completed and no bridge was left out u32 |
 | 10 platform | 1 | 0 firmware u32 (0 unknown, 1 BIOS, 2 UEFI 32-bit, 3 UEFI 64-bit), 4 screen width, 8 height (u32, 0 = none), 16 bootloader [32], 48 its version [32], 80 console columns, 84 rows (u32, ABI 0.30) |
 | 11 pools | 1 | 0 kind u32 (0 system, 1 framebuffer), 4 flags u32 (0 CPU-visible, 1 device-local, 2 contiguous, 3 coherent, 4 cacheable, 5 write-combining), 8 base, 16 size (u64) |
@@ -606,14 +607,16 @@ code below is stable (`user/libtoren/src/sysinfo.rs` reads them). Offsets are in
 | | 2 | a unit: 0 segment u16, 2 which devices it stands in front of (0 all that no other unit lists, 1 the one that follows, 2 a list in the table), 3 bus, 4 device, 5 function, 6 1 if its registers were read, 7 1 if it is on (ABI 0.80; u8), 8 address of the registers, 16 their size, 24 Intel `CAP_REG` or AMD's extended feature register, 32 Intel `ECAP_REG` (u64), 40 Intel `VER_REG` (u32), 44 1 if it checks interrupts too (u32, ABI 0.81), 48 why it is off, or why it is on but does not check interrupts (48 bytes, ABI 0.80 and 0.81) |
 | | 3 | memory that the firmware wants devices to keep reaching: 0 first address, 8 the one after the last (u64) |
 
-PCI driver states: 0 no driver, 1 driver not started, 2 firmware framebuffer, 3 running, 4
+PCI driver states: 0 no driver, 1 driver not started, 2 firmware framebuffer, 3 running (detail, ABI `lend-exposed`:
+0, or for a network card that the driver VM has, in bits 0–31, what is missing in its protection: 1 no IOMMU is on and 2 it goes past the IOMMU, so it
+reaches all memory; 3 the IOMMU does not check its interrupts; 4 it can reach a device in use, which is in bits 32–63:
+function in the lowest 3 bits, then device 5, bus 8, segment 16), 4
 serves its disk, 5 denied (detail: 0 not found, 1 busy, 2 unusable, 3 probe mapping, 4
 handoff, 5 no memory), 6 failed to start, 7 ended, 8 no disk, 9 not ready, 10 exited (detail:
 code), 11 faulted (detail: vector), 12 bad return address, 13 listed its disks and ended (the
-hardware test), 14 (ABI `vm-lend`) a network card that the driver VM cannot have (detail, bits 0–31: 1 no
-IOMMU is on, 2 the card goes past it, 3 it does not check interrupts, 4 the card can reach a device that
-is in use, 5 it has no MSI, 6 it cannot be reset, 7 something failed that the log names; for 4, bits 32–63 are that
-device: function in the lowest 3 bits, then device 5, bus 8, segment 16; for 7 (ABI `vm-lend-steps`) they are what
+hardware test), 14 (ABI `vm-lend`) a network card that the driver VM cannot have (detail, bits 0–31: 1–4 as for state 3, if the user wants
+only shielded cards, 5 it has no MSI, 6 it is not a PCI Express card, 7 something failed that the log names, 8 no memory in one piece for
+an unshielded card (ABI `lend-exposed`); bits 32–63 are for 4 as for state 3, and for 7 (ABI `vm-lend-steps`) what
 failed: 1 stopping the card, 2 it waits for answers before the reset, 3 it does not answer, 4 its registers cannot be
 written, 5 nothing would show the reset, 6 the port is damaged, 7 the port's registers cannot be written, and after the
 reset: 8 no link, 9 no answer, 10 it waits for answers, 11 it may reach memory, 12 its command register or 13 its
@@ -745,6 +748,7 @@ startup"), shows that the app stopped unexpectedly (DOS-202).
 |---|---|---|
 | — | `window` | the SEND and GRANT side of the GUI endpoint as `gui` (always) |
 | — | — | `font-regular` (ABI `shared-font`): the system's font, a TrueType file with zeros after it up to a whole page, as a memory object with READ and MAP, not transferable. Always, when the image has the boot module `font-regular.ttf` (at most 4 MiB). All programs get the same object (ADR-0033 section 5) |
+| — | — | `font-bold` (ABI `bold-font`): the same family in bold, from the boot module `font-bold.ttf`, in the same way. An app works without it |
 | 0 | `settings-read` | `settings-read`: get and watch only (GUI-082), when the settings service runs |
 | 1 | `keymap` | the session keyboard layout (`us`, `se`) as its argument; otherwise no argument |
 | 2 | `files` (ABI 0.40) | nothing from the kernel: the compositor lets the app ask for a file pick (open read-only, save; ADR-0037) |
@@ -782,7 +786,7 @@ an empty managed session's compositor (and every restart) also starts a `powerbo
 the two by a new private endpoint: the compositor gets its RECEIVE side as `powerbox`, the
 powerbox its SEND and GRANT side as `compositor` (GUI repository `gui/proto`, protocol 7). The
 powerbox also gets the unbadged, non-transferable `tfs-powerbox` sender (when the file service
-starts), `settings-read` and, as every app, `font-regular`. No app gets the link or `tfs-powerbox`.
+starts), `settings-read` and, as every app, `font-regular` and `font-bold`. No app gets the link or `tfs-powerbox`.
 A powerbox from an earlier compositor sees its link die and exits; without the file service it is
 not started and picks answer `Unavailable`.
 

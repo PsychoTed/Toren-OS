@@ -158,14 +158,23 @@ const CLAIM_ERRORS: [&str; 6] = [
 ];
 
 /// Why the driver VM cannot have a network card (state 14), from 1.
-const NOT_LENT: [&str; 7] = [
+const NOT_LENT: [&str; 8] = [
     "no IOMMU is on",
     "it goes past the IOMMU",
     "the IOMMU does not check interrupts",
     "it can reach a device in use",
     "it has no MSI",
-    "it cannot be reset",
+    "it is not a PCI Express card",
     "see the log",
+    "there is no memory in one piece for it",
+];
+
+/// Why a network card that the driver VM has is less protected than it should be (state 3), from 1.
+const EXPOSED: [&str; 4] = [
+    "it reaches all memory: no IOMMU is on",
+    "it reaches all memory: it goes past the IOMMU",
+    "the IOMMU does not check its interrupts",
+    "it can reach a device in use",
 ];
 
 /// For the last of those: what failed, from 1. The same words as in the kernel's log.
@@ -290,6 +299,8 @@ struct Iommus {
     interrupts: Iommu,
     /// How many accesses and interrupts were stopped.
     stopped: u64,
+    /// A network card in the driver VM is less protected than it should be. `true`: it reaches all memory.
+    card: Option<bool>,
 }
 
 impl Iommus {
@@ -1394,6 +1405,14 @@ impl Shell {
                 self.status_line(label, false, format_args!("{state}; {word}: {stopped}"));
             }
         }
+        if let Some(all) = iommus.card {
+            let state = self.t(if all {
+                Msg::SecCardAll
+            } else {
+                Msg::SecCardPart
+            });
+            self.status_line(Msg::SecCard, false, format_args!("{state}"));
+        }
         let tier = self.t(security_tier(iommus));
         self.status_line(Msg::SecTier, false, format_args!("{tier}"));
         match r.str(56, 16) {
@@ -1467,7 +1486,16 @@ impl Shell {
                 .field_bool("iommu_present", bits & (SEC_DMAR | SEC_IVRS) != 0)
                 .field_str("iommu", iommus.memory.found(bits).word())
                 .field_str("iommu_interrupts", iommus.interrupts.found(bits).word())
-                .field_u64("iommu_stopped", iommus.stopped);
+                .field_u64("iommu_stopped", iommus.stopped)
+                .field_str(
+                    "network_card",
+                    match iommus.card {
+                        // Also without a card.
+                        None => "no_exposure",
+                        Some(false) => "partly",
+                        Some(true) => "reaches_all_memory",
+                    },
+                );
             j.key("mem_encryption_supported");
             match r.str(56, 16) {
                 "" => j.null(),
@@ -1774,6 +1802,7 @@ impl Shell {
             memory: Iommu::Missing,
             interrupts: Iommu::Missing,
             stopped: 0,
+            card: None,
         };
         self.info(kind::IOMMU, 0, |_, mut records, _| {
             let (mut units, mut on, mut interrupts) = (0, 0, 0);
@@ -1792,7 +1821,15 @@ impl Shell {
                 memory: state(on),
                 interrupts: state(interrupts),
                 stopped: records.find(|r| r.tag == 1).map_or(0, |r| r.u64(8)),
+                card: None,
             };
+        });
+        // `EXPOSED`: the first two reach all memory.
+        self.info(kind::PCI, 0, |_, records, _| {
+            answer.card = records
+                .filter(|r| r.tag == 2 && r.u8(6) == 0 && r.u8(7) == 3 && r.u64(24) != 0)
+                .map(|r| matches!(r.u64(24) as u32, 1 | 2))
+                .max();
         });
         answer
     }
@@ -1867,7 +1904,7 @@ impl Shell {
         }
     }
 
-    /// The storage, network, USB and display functions, one line each, with the
+    /// The storage, network, USB, display and sound functions, one line each, with the
     /// driver's state. Other functions are only counted.
     fn hwinfo_pci(&mut self, records: Records<'_>, cut: bool) {
         let summary = records.clone().find(|r| r.tag == 1);
@@ -1884,7 +1921,7 @@ impl Shell {
                 "{YELLOW}Warning   PCI scan incomplete: devices may be missing from this list{NORMAL}\n"
             );
         }
-        for f in records.filter(|r| r.tag == 2) {
+        for f in records.clone().filter(|r| r.tag == 2) {
             let class = f.u32(12);
             let kind = match class >> 8 {
                 0x0101 => "IDE",
@@ -1904,6 +1941,7 @@ impl Shell {
                 c if c >> 8 == 0x01 => "storage",
                 c if c >> 8 == 0x02 => "network",
                 c if c >> 8 == 0x03 => "display",
+                0x0401 | 0x0403 => "sound",
                 _ => continue,
             };
             out!(
@@ -1925,7 +1963,84 @@ impl Shell {
                     if device.is_empty() { "" } else { " " }
                 );
             }
+            // The same address: segment, bus, device and function.
+            let mut outlooks = records.clone().filter(|r| r.tag == 3);
+            if matches!(class >> 16, 0x03 | 0x04)
+                && let Some(o) = outlooks.find(|r| r.payload.get(..5) == f.payload.get(..5))
+            {
+                self.hwinfo_outlook(&o);
+            }
         }
+    }
+
+    /// What lending a display or sound controller would take (ADR-0071): one line, for a photo.
+    fn hwinfo_outlook(&mut self, o: &Record<'_>) {
+        let has = |bit: u8| o.u8(5) & 1 << bit != 0;
+        out!(self, "{:20}", "");
+        if !has(6) {
+            out!(self, "{YELLOW}does not answer{NORMAL}\n");
+            return;
+        }
+        if has(3) {
+            out!(self, "has the screen, ");
+        }
+        out!(self, "{}", if has(0) { "MSI" } else { "no MSI" });
+        out!(
+            self,
+            ", reset: {}",
+            match (has(1), has(2)) {
+                (true, true) => "itself, port",
+                (true, false) => "itself",
+                (false, true) => "port",
+                (false, false) => "none",
+            }
+        );
+        if has(5) {
+            out!(self, ", memory");
+            let mut any = false;
+            for size in (0..6).map(|i| o.u64(24 + 8 * i)).filter(|size| *size > 0) {
+                any = true;
+                match size {
+                    0x10_0000.. => out!(self, " {}M", size >> 20),
+                    0x400.. => out!(self, " {}K", size >> 10),
+                    _ => out!(self, " {size}"),
+                }
+            }
+            if !any {
+                out!(self, " none");
+            }
+        } else {
+            out!(self, ", memory not read");
+        }
+        let others = usize::from(o.u8(6));
+        if !has(4) {
+            out!(self, ", group unknown\n");
+            return;
+        }
+        if others == 0 {
+            out!(self, ", alone\n");
+            return;
+        }
+        out!(self, ", with");
+        for at in (0..others.min(4)).map(|i| 8 + 4 * i) {
+            let (bus, device, function) = (o.u8(at), o.u8(at + 1), o.u8(at + 2));
+            out!(self, " {bus:02x}:{device:02x}.{function}");
+        }
+        if others > 4 {
+            out!(self, " and {} more", others - 4);
+        }
+        out!(self, "\n");
+    }
+
+    fn hwinfo_neighbour(&mut self, other: u64) {
+        out!(
+            self,
+            " ({:04x}:{:02x}:{:02x}.{})",
+            other >> 16,
+            other >> 8 & 0xff,
+            other >> 3 & 31,
+            other & 7
+        );
     }
 
     /// What the driver of a PCI function does, up to the end of the line.
@@ -1938,7 +2053,17 @@ impl Shell {
         match f.u8(7) {
             1 => out!(self, "driver not started\n"),
             2 => out!(self, "no driver (firmware framebuffer)\n"),
-            3 => out!(self, "driver running (pid {owner})\n"),
+            3 => {
+                out!(self, "driver running (pid {owner})");
+                if detail != 0 {
+                    let why = name(&EXPOSED, u64::from(detail as u32).wrapping_sub(1));
+                    out!(self, ", less protected: {why}");
+                }
+                if detail as u32 == 4 {
+                    self.hwinfo_neighbour(detail >> 32);
+                }
+                out!(self, "\n");
+            }
             4 => out!(self, "driver serves disk (pid {owner})\n"),
             5 => out!(self, "driver denied: {}\n", name(&CLAIM_ERRORS, detail)),
             6 => out!(self, "driver failed to start\n"),
@@ -1962,15 +2087,7 @@ impl Shell {
                 };
                 out!(self, "not lent to the driver VM: {why}");
                 if detail as u32 == 4 {
-                    let other = detail >> 32;
-                    out!(
-                        self,
-                        " ({:04x}:{:02x}:{:02x}.{})",
-                        other >> 16,
-                        other >> 8 & 0xff,
-                        other >> 3 & 31,
-                        other & 7
-                    );
+                    self.hwinfo_neighbour(detail >> 32);
                 }
                 out!(self, "\n");
             }

@@ -32,6 +32,8 @@ pub const ROW: u32 = 24;
 pub const HEAD: u32 = 56;
 /// A note and the buttons, below them.
 const FOOT: u32 = 56;
+/// The line above the note that says how the card is protected, when it shows.
+pub const WARNING: u32 = 20;
 const ROWS: usize = 8;
 const GAP: u32 = 4;
 const BUTTON: u32 = 180;
@@ -173,6 +175,10 @@ pub struct Panel {
     changed: bool,
     /// The last answer about the state; `None` before it, or if nobody answers.
     status: Option<u8>,
+    /// The traffic takes a cable.
+    cable: bool,
+    /// Nothing shields the network card fully.
+    exposed: bool,
     broken: bool,
     current: Name,
     known: [u8; wp::LIST_MAX],
@@ -215,6 +221,8 @@ impl Panel {
             open: false,
             changed: false,
             status: None,
+            cable: false,
+            exposed: false,
             broken: false,
             current: Name::NONE,
             known: [0; wp::LIST_MAX],
@@ -311,11 +319,22 @@ impl Panel {
         }
     }
 
+    /// Below the rows: the note, the buttons and perhaps a warning.
+    pub fn foot(&self) -> u32 {
+        FOOT + if self.exposed { WARNING } else { 0 }
+    }
+
+    /// The line above the note.
+    pub fn warning(&self) -> Option<&'static str> {
+        self.exposed.then_some("wifi-less-protected")
+    }
+
     /// The line under the rows.
     pub fn note(&self) -> Option<&'static str> {
         match self.page {
             Page::Password if self.keyboard.caps_lock() => Some("trusted-unlock-caps"),
             Page::List if self.looking.is_some() || self.want_look => Some("wifi-searching"),
+            Page::List if self.cable => self.note.or(Some("wifi-cable")),
             _ => self.note,
         }
     }
@@ -408,8 +427,8 @@ impl Panel {
         let below = output.height.saturating_sub(y + height + 2 * GAP);
         let above = y.saturating_sub(TRUST_MARGIN + GAP);
         let room = below.max(above);
-        self.rows = ((room.saturating_sub(HEAD + FOOT) / ROW) as usize).clamp(3, ROWS);
-        let panel_height = (HEAD + FOOT + self.rows as u32 * ROW).min(output.height);
+        self.rows = ((room.saturating_sub(HEAD + self.foot()) / ROW) as usize).clamp(3, ROWS);
+        let panel_height = (HEAD + self.foot() + self.rows as u32 * ROW).min(output.height);
         let panel_width = WIDTH.min(output.width);
         let left = (x + width)
             .saturating_sub(panel_width)
@@ -838,15 +857,22 @@ impl Panel {
     }
 
     fn state_answered(&mut self, answer: Option<&[u8]>, now: u64) {
-        let old = (self.status, self.current, self.broken, self.sign());
+        let seen = |panel: &Self| {
+            let state = (panel.status, panel.cable, panel.exposed, panel.broken);
+            (state, panel.current, panel.sign())
+        };
+        let old = seen(self);
         match answer.and_then(<[u8]>::split_first) {
             Some((&status, name)) if name.len() <= wp::NAME_MAX => {
-                self.status = Some(status);
+                self.status = Some(status & !(wp::CABLE | wp::EXPOSED));
+                self.exposed = status & wp::EXPOSED != 0;
+                self.cable = status & wp::CABLE != 0;
                 self.current = Name::new(name);
                 self.broken = false;
             }
             _ => {
                 self.status = None;
+                self.cable = false;
                 self.current = Name::NONE;
                 self.broken = true;
                 self.joining = None;
@@ -862,7 +888,7 @@ impl Panel {
             (false, false) => CLOSED_NS,
         };
         self.next_state = now.saturating_add(wait);
-        self.changed |= old != (self.status, self.current, self.broken, self.sign());
+        self.changed |= old != seen(self);
     }
 
     fn follow_login(&mut self, joining: Joining, status: u8, now: u64) {

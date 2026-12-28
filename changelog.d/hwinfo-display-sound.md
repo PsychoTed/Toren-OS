@@ -1,0 +1,2 @@
+### `hwinfo` shows what display and sound controllers can do
+- Sound controllers are in the list, and "firmware framebuffer" is only said of the display that has it. Under them and the display controllers a line says which one has the screen, whether it has MSI, how it can be reset, how much memory it shows and which devices reach it without passing the IOMMU. It is what has to be known before one can be lent to a virtual machine (ADR-0071). Nothing is written to the devices.

@@ -105,7 +105,7 @@ pub(crate) fn background(look: &Look<'_>) -> Piece {
     Piece::new(key, Some(look.window))
 }
 
-/// A label or button: one piece.
+/// A label, a button or a panel's face: one piece.
 pub(crate) fn widget<M>(
     look: &Look<'_>,
     placed: &Placed<M>,
@@ -119,7 +119,7 @@ pub(crate) fn widget<M>(
         .word(look.scale)
         .word(placed.padding)
         .align(placed.align)
-        .word(u32::from(placed.truncate))
+        .word(u32::from(placed.truncate) | u32::from(placed.bold) << 1)
         .text(text);
     let (size, line) = placed.size.metrics();
     key = key.floats(&[size, line]);
@@ -139,6 +139,7 @@ pub(crate) fn widget<M>(
                 p.text_bright,
                 p.text_dim,
                 p.accent,
+                p.color(placed.color),
             ] {
                 key = key.rgba([r, g, b, 255]);
             }
@@ -148,6 +149,13 @@ pub(crate) fn widget<M>(
                 | u32::from(placed.focusable()) << 4
                 | u32::from(focused) << 5
                 | u32::from(pressed) << 6
+                | u32::from(placed.flat) << 8
+        }
+        Widget::Panel => {
+            for [r, g, b] in [p.background, p.surface, p.text_dim] {
+                key = key.rgba([r, g, b, 255]);
+            }
+            1 << 9
         }
         Widget::Canvas(_) | Widget::List(_) => 1 << 7,
     };
@@ -168,7 +176,8 @@ pub(crate) fn list<M>(look: &Look<'_>, placed: &Placed<M>, focused: bool) -> [Pi
         .unwrap_or_default();
     let face = rgb(rgb(Key::new(14), p.surface), p.text_dim)
         .rect(rect)
-        .rect(handle);
+        .rect(handle)
+        .word(u32::from(placed.flat));
     let row = list_mark(placed).map(|row| scaled_rect(row, look.scale));
     let place = row.or(focused.then_some(rect)).unwrap_or_default();
     let mark = rgb(rgb(Key::new(15), p.surface_raised), p.accent)

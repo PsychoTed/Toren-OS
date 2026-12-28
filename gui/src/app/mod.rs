@@ -412,6 +412,13 @@ pub trait App {
         None
     }
 
+    /// The colours of the user's theme: once when the window opens, and again when they change. Only
+    /// for an app that says which theme is in use; all others name a [`Role`]. The default does
+    /// nothing.
+    fn palette(&self, _palette: &Palette) -> Option<Self::Message> {
+        None
+    }
+
     /// How many pixels the screen has, whatever `display.resolution` draws in. Called once, soon after
     /// the window opens. The default does nothing.
     fn screen(&self, _width: u32, _height: u32) -> Option<Self::Message> {
@@ -825,6 +832,7 @@ impl<A: App> Ui<A> {
             shown: None,
         };
         ui.rebuild();
+        ui.tell_palette();
         Ok(ui)
     }
 
@@ -930,6 +938,13 @@ impl<A: App> Ui<A> {
             if self.header.is_some() {
                 self.rebuild();
             }
+            self.tell_palette();
+        }
+    }
+
+    fn tell_palette(&mut self) {
+        if let Some(message) = self.app.palette(&self.palette) {
+            self.send(message);
         }
     }
 
@@ -1004,13 +1019,13 @@ impl<A: App> Ui<A> {
                 palette: &self.palette,
                 texts,
                 title: &self.title,
-                title_width: self.text.width(&self.title, TextSize::Body.metrics()),
+                title_width: self.text.width(&self.title, TextSize::Body.metrics(), true),
                 focused: self.activity.focused,
                 state: self.state,
                 hot: self.hot,
             };
             let own = self.app.header().unwrap_or_default();
-            bar = Some(header::place(own, area.width, &look));
+            bar = Some(header::place(own, area, &look));
             area.y = HEADER_HEIGHT.min(area.height);
             area.height -= area.y;
         }
@@ -2227,6 +2242,7 @@ impl<A: App> Ui<A> {
                 }
                 Widget::Canvas(_) => (SemanticRole::Canvas, false, false, None),
                 Widget::List(_) => (SemanticRole::List, false, false, None),
+                Widget::Panel => continue,
             };
             nodes.push(SemanticNode {
                 role,

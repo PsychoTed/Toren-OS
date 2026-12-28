@@ -332,32 +332,74 @@ def check_desktop_panel(monitor, wallpaper=False):
     raise ValueError("secure attention did not take over the desktop")
 
 
+def secure_panel(width, height):
+    """The panel behind Ctrl+Alt+Del when nobody asks anything, at 100 %: its rectangle and its
+    buttons, as in user/gui-control-server/src/secure_places.rs."""
+    header, field, below = 32, 130, 118
+    left = (width - 472) // 2
+    row = 8 + (height - 8 - header - field - below) // 2 + header + field
+    panel = (left, row - 12 - header, 472, header + 12 + below)
+    buttons = {name: (left + 12 + column * 228, row + down, 220, 28) for name, column, down in (
+        ("back", 0, 0), ("power off", 0, 44), ("restart", 1, 44), ("reset", 0, 79))}
+    return panel, buttons
+
+
+def between(one, other):
+    """Every colour that a smooth edge between two colours can have."""
+    return {bytes((a * (255 - alpha) + b * alpha + 127) // 255 for a, b in zip(one, other))
+            for alpha in range(256)}
+
+
 def check_secure_attention(monitor, power=False):
     filename = Path(monitor).with_name("secure-attention.ppm")
     qmp(monitor, "screendump", {"filename": str(filename), "format": "ppm"})
     magic, size, maximum, pixels = filename.read_bytes().split(b"\n", 3)
     width, height = (int(value) for value in size.split())
-    if magic != b"P6" or maximum != b"255" or width < 416 or height < 96:
+    if magic != b"P6" or maximum != b"255" or width < 480 or height < 320:
         raise ValueError("unexpected secure attention framebuffer geometry")
+    ground, raised, ink = (THEMES["night"][name] for name in ("background", "raised", "bright"))
     marker = SYSTEM_GOLD * width * 8
-    background = bytes.fromhex("10141c") * width * (height - 8)
+    background = ground * width * (height - 8)
     expected = bytearray(marker + background)
     if power:
-        button = bytes.fromhex("304258")
-        text = bytes.fromhex("c8ccd4")
-        for x, y in ((16, 24), (216, 24), (16, 56), (216, 56)):
-            labels = False
-            for row in range(y, y + 24):
-                for column in range(x, x + 192):
-                    offset = (row * width + column) * 3
+        (px, py, pw, ph), buttons = secure_panel(width, height)
+
+        def put(x, y, w, h, colour):
+            for row in range(y, y + h):
+                expected[(row * width + x) * 3:(row * width + x + w) * 3] = colour * w
+
+        # First everything with square corners and without text.
+        put(px, py, pw, ph, SYSTEM_GOLD)
+        put(px + 2, py + 2, pw - 4, ph - 4, ground)
+        put(px + 2, py + 2, pw - 4, 30, raised)
+        put(px + 12, buttons["back"][1] + 35, 448, 1, raised)
+        for button in buttons.values():
+            put(*button, raised)
+
+        def smooth(x, y, w, h, colours, what=None):
+            """Here the picture may have these colours; `what` must have ink there."""
+            found = False
+            for row in range(y, y + h):
+                for offset in range((row * width + x) * 3, (row * width + x + w) * 3, 3):
                     pixel = pixels[offset:offset + 3]
-                    if pixel == text and row in range(y + 4, y + 20) and column in range(x + 4, x + 188):
-                        labels = True
-                        expected[offset:offset + 3] = text
-                    else:
-                        expected[offset:offset + 3] = button
-            if not labels:
-                raise ValueError("a trusted button has no label")
+                    found |= pixel == ink
+                    if pixel in colours:
+                        expected[offset:offset + 3] = pixel
+            if what and not found:
+                raise ValueError(f"the trusted view has no text for {what}")
+
+        def corners(x, y, w, h, radius, colours):
+            for left in (x, x + w - radius):
+                for top in (y, y + h - radius):
+                    smooth(left, top, radius, radius, colours)
+
+        frame = between(ground, SYSTEM_GOLD) | between(SYSTEM_GOLD, raised)
+        corners(px, py, pw, ph, 12, frame)
+        smooth(px + 12, py + 7, 20, 20, between(raised, SYSTEM_GOLD))
+        smooth(px + 40, py + 2, pw - 52, 30, between(raised, ink), "System")
+        for name, (x, y, w, h) in buttons.items():
+            corners(x, y, w, h, 8, between(ground, raised))
+            smooth(x + 8, y, w - 16, h, between(raised, ink), name)
     if pixels != expected:
         raise ValueError("secure attention did not replace the entire framebuffer")
     print("Secure attention: entire framebuffer contains only trusted pixels")
@@ -967,9 +1009,19 @@ def check_power_controls(monitor, scenario, theme="night"):
         qmp(monitor, "send-key", keys("meta_l", "esc"))
         wait_for_sample(lambda _, pixels: pixels[:3] == SYSTEM_GOLD)
         check_secure_attention(monitor, power=True)
+        # The pointer starts at (0, 8). PS/2 reports signed byte deltas.
+        width, pixels = read_framebuffer(monitor)
+        x, y, w, h = secure_panel(width, len(pixels) // (3 * width))[1]["power off"]
+        dx, dy = x + w // 2, y + h // 2 - 8
+        while dx or dy:
+            sx, sy = min(dx, 80), min(dy, 80)
+            qmp(monitor, "input-send-event", {"events": [
+                {"type": "rel", "data": {"axis": "x", "value": sx}},
+                {"type": "rel", "data": {"axis": "y", "value": sy}},
+            ]})
+            dx, dy = dx - sx, dy - sy
+            time.sleep(0.05)
         qmp(monitor, "input-send-event", {"events": [
-            {"type": "rel", "data": {"axis": "x", "value": 20}},
-            {"type": "rel", "data": {"axis": "y", "value": 20}},
             {"type": "btn", "data": {"button": "left", "down": True}},
         ]})
         qmp(monitor, "input-send-event", {"events": [

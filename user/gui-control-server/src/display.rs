@@ -48,6 +48,8 @@ pub struct Display {
     clip: Cell<Option<Rect>>,
     staging_pitch: Cell<usize>,
     staging: Cell<bool>,
+    /// The one colour below what is drawn now, encoded ([`Self::on`]).
+    ground: Cell<Option<u32>>,
 }
 
 impl Display {
@@ -131,6 +133,7 @@ impl Display {
             clip: Cell::new(None),
             staging_pitch: Cell::new(0),
             staging: Cell::new(false),
+            ground: Cell::new(None),
         })
     }
 
@@ -742,6 +745,9 @@ impl Display {
     }
 
     fn staged(&self, x: u32, y: u32) -> u32 {
+        if let Some(ground) = self.ground.get() {
+            return ground;
+        }
         assert!(self.stages() && x < self.drawn().width && y < self.drawn().height);
         let address = libtoren::window(COMPOSITE) as usize
             + y as usize * self.staging_pitch.get()
@@ -757,6 +763,38 @@ impl Display {
             );
         }
         u32::from_le_bytes(old)
+    }
+
+    /// Everything that `draw` draws lies on this one colour, and blends with it. The secure
+    /// attention view needs this: it draws straight to scanout, which is never read back.
+    #[cfg(target_os = "none")]
+    pub fn on(&self, colour: [u8; 3], draw: impl FnOnce()) {
+        let before = self
+            .ground
+            .replace(Some(u32::from_le_bytes(self.encode_rgb(colour))));
+        draw();
+        self.ground.set(before);
+    }
+
+    /// Whether what is below a pixel is known, so that smooth edges can blend with it.
+    #[cfg(target_os = "none")]
+    fn blends(&self) -> bool {
+        self.stages() || self.ground.get().is_some()
+    }
+
+    /// A box with round corners; with a `line` only its edge, that wide. While composing or
+    /// inside [`Self::on`].
+    #[cfg(target_os = "none")]
+    pub fn rounded(&self, rect: Rect, radius: u32, line: Option<u32>, colour: [u8; 3]) {
+        let screen = Rect(0, 0, self.drawn().width, self.drawn().height);
+        let Some(clip) = self.clipped(screen).filter(|_| self.blends()) else {
+            return;
+        };
+        let pixel = self.encode_rgb(colour);
+        let (radius, line) = (scale::physical(radius), line.map(scale::physical));
+        crate::rounded::paint(self.physical(rect), radius, line, clip, |x, y, a| {
+            self.blend(x, y, pixel, a);
+        });
     }
 
     fn write_pixel(&self, x: u32, y: u32, pixel: &[u8; 4]) {
@@ -1015,22 +1053,24 @@ impl Display {
         }
     }
 
-    /// One of the shapes of `vector`, in a square of logical pixels. Only while composing.
+    /// One of the shapes of `vector`, in a square of logical pixels. Only while composing or
+    /// inside [`Self::on`].
     #[cfg(target_os = "none")]
     pub fn shape(&self, square: Rect, shape: &crate::vector::Outline, colour: [u8; 3]) {
         let area = self.physical(square);
-        let Some(clip) = self.clipped(area).filter(|_| self.stages()) else {
+        let Some(clip) = self.clipped(area).filter(|_| self.blends()) else {
             return;
         };
         let pixel = self.encode_rgb(colour);
         crate::vector::shape(shape, area, clip, |x, y, a| self.blend(x, y, pixel, a));
     }
 
-    /// One line of a title bar's text in the middle of `room`'s height. Only while composing.
+    /// One line of a title bar's text in the middle of `room`'s height. Only while
+    /// composing or inside [`Self::on`].
     #[cfg(target_os = "none")]
     pub fn title(&self, room: Rect, text: &str, colour: [u8; 3]) {
         let area = self.physical(room);
-        let Some(clip) = self.clipped(area).filter(|_| self.stages()) else {
+        let Some(clip) = self.clipped(area).filter(|_| self.blends()) else {
             return;
         };
         let pixel = self.encode_rgb(colour);
@@ -1217,7 +1257,7 @@ fn glyph(
 /// Height of a title's letters, 15 logical pixels, in 1/256 physical ones.
 #[cfg(target_os = "none")]
 fn title_size() -> u32 {
-    15 * 256 * u32::from(scale::percent()) / 100
+    crate::vector::TITLE * u32::from(scale::percent()) / 100
 }
 
 /// The prompt pixels come from trusted compositor code, never from a client.

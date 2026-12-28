@@ -18,18 +18,59 @@ pub enum Error {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Start {
     pub entry: u64,
-    /// CR3: the first GiB, mapped to itself.
+    /// CR3: the first 4 GiB, mapped to themselves.
     pub page_tables: u64,
     /// RSI.
     pub parameters: u64,
 }
 
-/// The same for every kernel that [`load`] accepts.
-pub const START: Start = Start {
-    entry: KERNEL + 0x200,
-    page_tables: PAGE_TABLES,
-    parameters: PARAMETERS,
-};
+/// Where the guest has its memory: the first MiB, and from `high` to `end`. Linux keeps its devices out of the first MiB,
+/// so a card only ever hears addresses of the high part.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Layout {
+    pub high: u64,
+    pub end: u64,
+}
+
+impl Layout {
+    /// Memory in one piece from 0.
+    pub const fn low(size: u64) -> Self {
+        Self {
+            high: HIGH_MEMORY,
+            end: size,
+        }
+    }
+
+    /// Where in the memory, with its two parts behind each other, `length` bytes at `address` are. `None` unless one part
+    /// has them all.
+    pub fn offset(&self, address: u64, length: u64) -> Option<u64> {
+        let end = address.checked_add(length)?;
+        let one_piece = self.high == HIGH_MEMORY && end <= self.end;
+        if end <= HIGH_MEMORY || one_piece {
+            Some(address)
+        } else {
+            (address >= self.high && end <= self.end).then(|| address - self.high + HIGH_MEMORY)
+        }
+    }
+
+    /// The first address in the high part where Linux can work, and never below where it prefers to be.
+    fn kernel(&self) -> u64 {
+        if self.high <= KERNEL {
+            KERNEL
+        } else {
+            self.high
+        }
+    }
+
+    /// The same for every kernel that [`load`] accepts.
+    pub fn start(&self) -> Start {
+        Start {
+            entry: self.kernel() + 0x200,
+            page_tables: PAGE_TABLES,
+            parameters: PARAMETERS,
+        }
+    }
+}
 
 const PAGE_TABLES: u64 = 0x9000;
 const PARAMETERS: u64 = 0x1_0000;
@@ -37,13 +78,14 @@ const COMMAND_LINE: u64 = 0x2_0000;
 const COMMAND_LINE_MAX: usize = 2048;
 /// The last KiB below 640 KiB, one of the places where Linux looks for it.
 const MP_TABLE: u64 = 0x9_fc00;
-const HIGH_MEMORY: u64 = 0x10_0000;
+pub const HIGH_MEMORY: u64 = 0x10_0000;
 const KERNEL: u64 = 0x100_0000;
 const TWO_MIB: u64 = 0x20_0000;
 const GIB: u64 = 1 << 30;
 
 pub fn load(
     memory: &mut impl Memory,
+    layout: Layout,
     kernel: &[u8],
     ramdisk: &[u8],
     command_line: &[u8],
@@ -63,14 +105,13 @@ pub fn load(
     if version < 0x20c || byte(0x211)? & 1 == 0 || byte(0x234)? == 0 || byte(0x236)? & 1 == 0 {
         return Err(Error::Unsupported);
     }
-    if alignment == 0 || !KERNEL.is_multiple_of(alignment) {
+    if alignment == 0 || !layout.kernel().is_multiple_of(alignment) {
         return Err(Error::Unsupported);
     }
     if command_line.len() >= COMMAND_LINE_MAX.min(word(0x238)? as usize) {
         return Err(Error::CommandLineTooLong);
     }
-    let size = memory.size();
-    if size > GIB {
+    if layout.high < HIGH_MEMORY || layout.end > 4 * GIB || layout.end < layout.high {
         return Err(Error::Unsupported);
     }
     let setup_sectors = match byte(0x1f1)? {
@@ -81,8 +122,9 @@ pub fn load(
         .get((setup_sectors + 1) * 512..)
         .ok_or(Error::NotLinux)?;
     // Room for the unpacked kernel, which works in place.
-    let kernel_end = KERNEL + u64::from(word(0x260)?).max(image.len() as u64);
-    let ramdisk_at = size
+    let kernel_end = layout.kernel() + u64::from(word(0x260)?).max(image.len() as u64);
+    let ramdisk_at = layout
+        .end
         .checked_sub(ramdisk.len() as u64)
         .ok_or(Error::TooLarge)?
         & !0xfff;
@@ -100,7 +142,7 @@ pub fn load(
     put(0x218, &(ramdisk_at as u32).to_le_bytes());
     put(0x21c, &(ramdisk.len() as u32).to_le_bytes());
     put(0x228, &(COMMAND_LINE as u32).to_le_bytes());
-    let ranges = [(0, MP_TABLE), (HIGH_MEMORY, size - HIGH_MEMORY)];
+    let ranges = [(0, MP_TABLE), (layout.high, layout.end - layout.high)];
     put(0x1e8, &[ranges.len() as u8]);
     for (i, (start, length)) in ranges.into_iter().enumerate() {
         let at = 0x2d0 + 20 * i;
@@ -112,13 +154,19 @@ pub fn load(
     let mut ok = memory.write(PARAMETERS, &parameters);
     ok &= memory.write(COMMAND_LINE, command_line);
     ok &= memory.write(COMMAND_LINE + command_line.len() as u64, &[0]);
-    ok &= memory.write(KERNEL, image) && memory.write(ramdisk_at, ramdisk);
+    ok &= memory.write(layout.kernel(), image) && memory.write(ramdisk_at, ramdisk);
     ok &= memory.write(PAGE_TABLES, &((PAGE_TABLES + 0x1000) | 3).to_le_bytes());
     ok &= memory.write(
         PAGE_TABLES + 0x1000,
         &((PAGE_TABLES + 0x2000) | 3).to_le_bytes(),
     );
-    for i in 0..512 {
+    for gib in 1..4 {
+        ok &= memory.write(
+            PAGE_TABLES + 0x1000 + 8 * gib,
+            &((PAGE_TABLES + 0x2000 + 0x1000 * gib) | 3).to_le_bytes(),
+        );
+    }
+    for i in 0..4 * 512 {
         // Present, writable, a 2 MiB page.
         ok &= memory.write(
             PAGE_TABLES + 0x2000 + 8 * i,
@@ -183,6 +231,8 @@ mod tests {
 
     use crate::memory::tests::Ram;
 
+    const LOW: Layout = Layout::low(64 << 20);
+
     fn linux() -> Vec<u8> {
         let mut kernel = vec![0u8; 0x1000];
         kernel[0x1f1] = 1;
@@ -202,8 +252,8 @@ mod tests {
     #[test]
     fn everything_is_where_linux_looks() {
         let mut ram = Ram(vec![0; 64 << 20]);
-        load(&mut ram, &linux(), b"disk", b"quiet").unwrap();
-        assert_eq!(START.entry, 0x100_0200);
+        load(&mut ram, LOW, &linux(), b"disk", b"quiet").unwrap();
+        assert_eq!(LOW.start().entry, 0x100_0200);
         assert_eq!(ram.0[0x100_0000], 0xaa);
         assert_eq!(&ram.0[0x2_0000..0x2_0006], b"quiet\0");
         assert_eq!(&ram.0[0x3ff_f000..0x3ff_f004], b"disk");
@@ -217,23 +267,91 @@ mod tests {
         assert_eq!(checksum(&ram.0[0x9_fc10..0x9_fc10 + length]), 0);
     }
 
+    /// The first MiB is at 0, the rest far away.
+    struct Split(Vec<u8>, Vec<u8>, u64);
+
+    impl Memory for Split {
+        fn read(&self, _: u64, _: &mut [u8]) -> bool {
+            false
+        }
+        fn write(&mut self, address: u64, data: &[u8]) -> bool {
+            let (part, at) = match address.checked_sub(self.2) {
+                Some(at) => (&mut self.1, at as usize),
+                None => (&mut self.0, address as usize),
+            };
+            part.get_mut(at..at + data.len())
+                .map(|part| part.copy_from_slice(data))
+                .is_some()
+        }
+    }
+
+    #[test]
+    fn linux_can_be_far_up() {
+        let high = 0x7400_0000;
+        let layout = Layout {
+            high,
+            end: high + (64 << 20),
+        };
+        let mut ram = Split(vec![0; 1 << 20], vec![0; 64 << 20], high);
+        load(&mut ram, layout, &linux(), b"disk", b"quiet").unwrap();
+        assert_eq!(layout.start().entry, high + 0x200);
+        assert_eq!(ram.1[0], 0xaa);
+        assert_eq!(&ram.1[0x3ff_f000..0x3ff_f004], b"disk");
+        // The map says where the memory is.
+        assert_eq!(ram.0[0x1_02d0 + 20..0x1_02d0 + 28], high.to_le_bytes());
+        // The page tables lead to the kernel: the second GiB, and its 2 MiB page.
+        assert_eq!(ram.0[0xa008..0xa010], 0xc003u64.to_le_bytes());
+        let page = 0xc000 + 8 * ((high as usize >> 21) & 511);
+        assert_eq!(ram.0[page..page + 8], (high | 0x83).to_le_bytes());
+        // The devices find the same bytes, and nothing between or outside the two parts.
+        assert_eq!(layout.offset(0xf_ffff, 1), Some(0xf_ffff));
+        assert_eq!(layout.offset(high, 1), Some(0x10_0000));
+        assert_eq!(layout.offset(layout.end - 1, 1), Some((65 << 20) - 1));
+        for (address, length) in [
+            (0xf_ffff, 2),
+            (0x10_0000, 1),
+            (high - 1, 2),
+            (layout.end, 1),
+            (u64::MAX, 2),
+        ] {
+            assert_eq!(layout.offset(address, length), None);
+        }
+        assert_eq!(LOW.offset(0xf_ffff, 2), Some(0xf_ffff));
+        assert_eq!(LOW.offset((64 << 20) - 1, 2), None);
+        // Not where Linux cannot be.
+        let odd = Layout {
+            high: high + 4096,
+            ..layout
+        };
+        assert_eq!(
+            load(&mut ram, odd, &linux(), b"", b""),
+            Err(Error::Unsupported)
+        );
+    }
+
     #[test]
     fn refuses_what_it_cannot_start() {
         let mut ram = Ram(vec![0; 64 << 20]);
         let mut old = linux();
         old[0x236] = 0;
-        assert_eq!(load(&mut ram, &old, b"", b""), Err(Error::Unsupported));
-        assert_eq!(load(&mut ram, b"MZ", b"", b""), Err(Error::NotLinux));
+        assert_eq!(load(&mut ram, LOW, &old, b"", b""), Err(Error::Unsupported));
+        assert_eq!(load(&mut ram, LOW, b"MZ", b"", b""), Err(Error::NotLinux));
         assert_eq!(
-            load(&mut ram, &linux(), b"", &[b'a'; 2047]),
+            load(&mut ram, LOW, &linux(), b"", &[b'a'; 2047]),
             Err(Error::CommandLineTooLong)
         );
         assert_eq!(
-            load(&mut ram, &linux(), &vec![0; 48 << 20], b""),
+            load(&mut ram, LOW, &linux(), &vec![0; 48 << 20], b""),
             Err(Error::TooLarge)
         );
         assert_eq!(
-            load(&mut Ram(vec![0; 1 << 20]), &linux(), b"", b""),
+            load(
+                &mut Ram(vec![0; 1 << 20]),
+                Layout::low(1 << 20),
+                &linux(),
+                b"",
+                b""
+            ),
             Err(Error::TooLarge)
         );
     }
@@ -243,13 +361,19 @@ mod tests {
         let kernel = linux();
         let mut ram = Ram(vec![0; 40 << 20]);
         for length in (0..0x420).chain([0x1000]) {
-            let _ = load(&mut ram, &kernel[..length], b"disk", b"quiet");
+            let _ = load(
+                &mut ram,
+                Layout::low(40 << 20),
+                &kernel[..length],
+                b"disk",
+                b"quiet",
+            );
         }
         for at in 0x1f1..0x280 {
             for value in [0, 1, 0x7f, 0xff] {
                 let mut damaged = kernel.clone();
                 damaged[at] = value;
-                let _ = load(&mut ram, &damaged, b"disk", b"quiet");
+                let _ = load(&mut ram, Layout::low(40 << 20), &damaged, b"disk", b"quiet");
             }
         }
     }

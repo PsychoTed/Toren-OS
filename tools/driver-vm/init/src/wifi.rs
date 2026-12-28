@@ -10,7 +10,7 @@
 //! To Toren: one byte, a [`Status`], whenever it changes, and once for every [`LOOK`] the byte
 //! [`NETWORKS`] with what `nearby::encode` writes. The password is in memory only.
 
-use crate::frames::{attribute, check};
+use crate::frames::{attribute, check, wifi_card};
 use crate::nearby::{self, Nearby};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
@@ -251,16 +251,6 @@ fn meaning(event: &str) -> Option<Event> {
         _ => None,
     };
     status.map(Event::About)
-}
-
-fn wifi_card() -> Option<String> {
-    let mut names: Vec<String> = fs::read_dir("/sys/class/net")
-        .ok()?
-        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-        .filter(|name| fs::exists(format!("/sys/class/net/{name}/phy80211")).unwrap_or(false))
-        .collect();
-    names.sort();
-    names.into_iter().next()
 }
 
 fn without_login() -> Status {

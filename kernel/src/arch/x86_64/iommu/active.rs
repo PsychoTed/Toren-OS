@@ -289,6 +289,11 @@ fn name_groups(units: &[Unit], places: &[Place]) -> Vec<(Address, usize)> {
     known
 }
 
+/// Is it known which devices this one reaches without passing an IOMMU?
+pub fn knows_group(device: Address) -> bool {
+    ACTIVE.lock().as_ref().is_some_and(|active| active.groups.iter().any(|known| known.0 == device))
+}
+
 /// Can two devices reach each other without passing an IOMMU, or are they the same to it? Yes if nobody knows.
 pub fn together(one: Address, other: Address) -> bool {
     let active = ACTIVE.lock();
@@ -299,17 +304,17 @@ pub fn together(one: Address, other: Address) -> bool {
     }
 }
 
-/// Is a device checked in every way that lending it to a virtual machine takes (ADR-0067)? If not, why.
-pub fn lendable(device: Address) -> Result<(), (NotLent, &'static str)> {
+/// Is a device checked in every way, as it should be when a virtual machine has it (ADR-0067)? If not, what is missing.
+pub fn shielded(device: Address) -> Result<(), NotLent> {
     let active = ACTIVE.lock();
     let on = active.as_ref().filter(|active| active.units.iter().any(Option::is_some));
-    let active = on.ok_or((NotLent::NoIommu, "no IOMMU is on"))?;
-    let seat = active.devices.iter().find(|seat| seat.device == device).ok_or((NotLent::PastIommu, "no IOMMU that is on stands before it"))?;
+    let active = on.ok_or(NotLent::NoIommu)?;
+    let seat = active.devices.iter().find(|seat| seat.device == device).ok_or(NotLent::PastIommu)?;
     if seat.passes {
-        return Err((NotLent::PastIommu, "it goes past the IOMMU"));
+        return Err(NotLent::PastIommu);
     }
     if !active.units[seat.unit].as_ref().is_some_and(Running::checks_interrupts) {
-        return Err((NotLent::InterruptsUnchecked, "the IOMMU does not check interrupts"));
+        return Err(NotLent::InterruptsUnchecked);
     }
     Ok(())
 }
@@ -318,7 +323,9 @@ pub fn lendable(device: Address) -> Result<(), (NotLent, &'static str)> {
 /// It reaches the memory after [`attach`].
 #[cfg(feature = "hypervisor")]
 pub fn lend(device: Address, memory: &[crate::arch::pci_dma::GuestMemory]) -> Result<(), ()> {
-    lendable(device).map_err(|_| ())?;
+    if shielded(device).is_err_and(NotLent::reaches_all) {
+        return Err(());
+    }
     let mut active = ACTIVE.lock();
     let active = active.as_mut().ok_or(())?;
     if active.live.iter().any(|live| live.device == device && live.firmware) && active.detach(device) != Detach::Confirmed {
@@ -576,7 +583,12 @@ impl Active {
         let mut outside = 0;
         for place in places {
             let Some(unit) = routes::unit(&plain, places, place.address) else {
-                outside += 1;
+                // Bridges reach no memory for themselves, and AMD's table leaves out the unit's own function.
+                if place.class >> 16 != 6 && place.class >> 8 != 0x0806 {
+                    let (s, b, d, f) = place.address;
+                    crate::println!("IOMMU: {s:04x}:{b:02x}:{d:02x}.{f} is behind no unit");
+                    outside += 1;
+                }
                 continue;
             };
             if self.units[unit].is_none() {

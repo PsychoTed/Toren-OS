@@ -15,7 +15,8 @@ const IC_ENABLE_STATUS: u64 = 0x9c;
 const IC_COMP_TYPE: u64 = 0xfc;
 /// "DW" and 0x0140 (Linux `DW_IC_COMP_TYPE_VALUE`).
 const DW_COMP_TYPE: u32 = 0x4457_0140;
-/// LPSS private RESETS: function and IDMA out of reset (Linux `intel-lpss.c`).
+/// LPSS private RESETS: 0 holds the function and its DMA engine in reset, these bits let them go
+/// (Linux `intel-lpss.c`).
 const LPSS_RESETS: u64 = 0x204;
 const LPSS_OUT_OF_RESET: u32 = 0x7;
 const MIN_SIZE: u64 = 0x300;
@@ -78,8 +79,8 @@ pub(super) enum Error {
     Timeout,
 }
 
-/// With `take`, take the controller out of LPSS reset if firmware left it there and check
-/// that a DesignWare core answers (memory decoding on, before the grant). Then stop it:
+/// With `take`, take the controller through the LPSS reset, so that nothing the firmware or
+/// another system set in it is left (DOS-301), and check that a DesignWare core answers (memory decoding on, before the grant). Then stop it:
 /// no transfer, no interrupt (also at retirement, without `take`).
 pub(super) fn stop(
     take: bool,
@@ -110,10 +111,10 @@ pub(super) fn stop(
 }
 
 fn take_from_firmware(access: &mut dyn FnMut(u64, Option<u32>) -> Option<u32>) -> Result<(), Error> {
-    let resets = access(LPSS_RESETS, None).ok_or(Error::Access)?;
-    if resets & LPSS_OUT_OF_RESET != LPSS_OUT_OF_RESET {
-        access(LPSS_RESETS, Some(LPSS_OUT_OF_RESET)).ok_or(Error::Access)?;
-    }
+    access(LPSS_RESETS, Some(0)).ok_or(Error::Access)?;
+    // The read makes sure that the write has arrived before the next one.
+    access(LPSS_RESETS, None).ok_or(Error::Access)?;
+    access(LPSS_RESETS, Some(LPSS_OUT_OF_RESET)).ok_or(Error::Access)?;
     if access(IC_COMP_TYPE, None) != Some(DW_COMP_TYPE) {
         return Err(Error::Access);
     }
@@ -141,15 +142,16 @@ pub(super) fn first_fit(
 pub(super) fn test() -> bool {
     use core::cell::Cell;
     // A controller whose enable status clears `stuck` polls after IC_ENABLE = 0; RESETS starts
-    // at `resets`.
+    // at `resets`. Also whether everything that was set before is gone.
     let run = |resets: u32, comp: u32, stuck: u32| {
         let regs = Cell::new((resets, 1u32, 0u32));
         let clock = Cell::new(0u64);
         let polls = Cell::new(0u32);
+        let clean = Cell::new(false);
         let mut access = |offset: u64, write: Option<u32>| -> Option<u32> {
             let (mut resets, mut enabled, mut mask) = regs.get();
             let value = match (offset, write) {
-                (LPSS_RESETS, Some(v)) => { resets = v; v }
+                (LPSS_RESETS, Some(v)) => { clean.set(clean.get() || v == 0); resets = v; v }
                 (LPSS_RESETS, None) => resets,
                 (IC_COMP_TYPE, None) => comp,
                 (IC_INTR_MASK, Some(v)) => { mask = v; v }
@@ -165,7 +167,7 @@ pub(super) fn test() -> bool {
             Some(value)
         };
         let result = stop(true, 0x1000, &mut access, &mut || clock.get(), &mut || clock.set(clock.get() + 1_000_000));
-        (result, regs.get())
+        (result, regs.get(), clean.get())
     };
     let fit = |used: &[(u64, u64)], from, end| {
         let mut busy = |start: u64, stop: u64| {
@@ -179,8 +181,8 @@ pub(super) fn test() -> bool {
         && i2c_clock(0x8086, 0x9d60) == Some(120_000_000)
         && i2c_clock(0x1022, 0xa369).is_none()
         && i2c_clock(0x8086, 0xa36f).is_none()
-        && run(0, DW_COMP_TYPE, 2) == (Ok(()), (LPSS_OUT_OF_RESET, 0, 0))
-        && run(LPSS_OUT_OF_RESET, DW_COMP_TYPE, 0).0 == Ok(())
+        && run(0, DW_COMP_TYPE, 2) == (Ok(()), (LPSS_OUT_OF_RESET, 0, 0), true)
+        && run(LPSS_OUT_OF_RESET, DW_COMP_TYPE, 0) == (Ok(()), (LPSS_OUT_OF_RESET, 0, 0), true)
         && run(LPSS_OUT_OF_RESET, 0xffff_ffff, 0).0 == Err(Error::Access)
         && run(LPSS_OUT_OF_RESET, DW_COMP_TYPE, 1000).0 == Err(Error::Timeout)
         && stop(true, 0x100, &mut |_, _| Some(0), &mut || 0, &mut || {}) == Err(Error::Aperture)

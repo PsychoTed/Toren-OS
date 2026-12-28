@@ -446,6 +446,10 @@ mod target {
         r.write(l::USER, l::USER_RGMII);
         r.write(l::DMA_CONFIG, l::DMA_CONFIG_VALUE);
         r.write(l::PIPELINE, l::PIPELINE_VALUE);
+        // The controller has no reset of its own: what another system may have turned on goes off here.
+        for at in l::EARLY {
+            r.write(at, 0u32);
+        }
         r.write(l::CONTROL, l::MANAGEMENT_ON);
         report(format_args!(
             "gem: controller {revision:#010x}, queues {:#x}\n",

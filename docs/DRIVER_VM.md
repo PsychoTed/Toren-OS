@@ -15,8 +15,8 @@ A Linux guest needs these things that Toren does not have:
 | Missing | Where | Today |
 |---|---|---|
 | A guest image | `tools/driver-vm` | Kernel, init program and Wi-Fi login build and run in QEMU. `fetch-firmware.sh` gets the firmware for the Surface Pro 2's Wi-Fi |
-| Handing over a real USB device | `xhci-driver` | Works with QEMU's network adapter and the Surface Pro 2's Wi-Fi ("USB devices" below) |
-| IOMMU: DMA and interrupt remapping, function reset | kernel | DMA and interrupts are checked for Toren's own drivers, with Intel's and AMD's. Groups are known and a stuck device is reset. No card can be lent yet |
+| Handing over a real USB device | `xhci-driver` | Works with QEMU's network adapter and the Surface Pro 2's Wi-Fi; 721 other adapters are known but not tried ("USB devices" below) |
+| IOMMU: DMA and interrupt remapping, function reset | kernel | DMA and interrupts are checked for Toren's own drivers, with Intel's and AMD's. Groups are known and a stuck device is reset. Network cards are lent ([ADR-0067](adr/0067-lending-a-network-card-to-the-driver-vm.md)) |
 
 The guest keeps x87/SSE only (AVX stays hidden), which 64-bit Linux accepts.
 
@@ -66,7 +66,7 @@ the speed of USB forwarding.
 |---|---|
 | Virtualization, Wi-Fi or Ethernet on USB | Works after step 6. No IOMMU needed |
 | Virtualization and IOMMU, PCIe card | Works after step 8 |
-| Virtualization, **no IOMMU**, PCIe card (the i5-3230M ThinkPad) | **Nothing.** Handing over the card would let the guest read and write all memory, so it is refused |
+| Virtualization, **no IOMMU**, PCIe card (the i5-3230M ThinkPad) | Works, with less protection: a guest that has been taken over could reach all memory through the card. The user is told and can turn the card off ([below](#less-protected)) |
 | No virtualization, or turned off in the firmware setup | **Nothing.** Toren can only say so and name the setting |
 
 The last two rows are left with the fallbacks in [NETWORK.md](NETWORK.md): a phone by USB cable, or a native
@@ -117,8 +117,8 @@ until Toren restarts.
 
 ## USB devices
 
-`xhci-driver` hands over one device, and only a kind that is on a short list in `user/xhci-driver/src/forward.rs`. It does
-so only when the boot medium has a guest; otherwise it uses what it can itself.
+`xhci-driver` hands over one device, and only one whose vendor and product are on a list ("Which USB adapters" below). An
+adapter that Toren has a driver for it keeps itself, and without a guest on the boot medium it hands over nothing.
 
 ```text
 Linux: driver, vhci-hcd -- init program -- virtio port `usb` | vm-host -- user/usb-link.rs -- xhci-driver -- device
@@ -129,7 +129,7 @@ Linux: driver, vhci-hcd -- init program -- virtio port `usb` | vm-host -- user/u
   controller and has tests with arbitrary input (`forward.rs`); the controller's side is
   `target/endpoint0/forward.rs`.
 * **The guest names an endpoint and a length, never an address.** Every byte is copied through a buffer of the USB
-  driver, one page for each endpoint. An endpoint that the device does not have is answered with an error, and a message
+  driver: 64 KiB for each of the first three endpoints that receive bulk data, and one page for each other. An endpoint that the device does not have is answered with an error, and a message
   that makes no sense ends the connection.
 * **Three requests are more than data:** choosing a configuration, choosing an interface's setting and clearing a halted
   endpoint. For them the driver also tells the controller to start those endpoints over, as the device does. Setting the
@@ -138,9 +138,10 @@ Linux: driver, vhci-hcd -- init program -- virtio port `usb` | vm-host -- user/u
 * **A USB driver that is started again** (`log save`) offers its device anew. `vm-host` knows the driver by the badge of
   its capability, and unplugs the old device first.
 
-Limits today: one device at a time, up to USB 2 speed; bulk, interrupt-in and control transfers, the last ones only
-with data from the device; one transfer of at most 4 KiB on each endpoint at a time. A control request that the
-device does not answer holds up the keyboard on the same controller for up to two seconds.
+Limits today: one device at a time; bulk, interrupt-in and control transfers; one transfer on each endpoint at a time, of
+at most 64 KiB in and 4 KiB out for bulk data, and 1 KiB of control data to the device. A control request that the
+device does not answer holds up the keyboard on the same controller for up to two seconds. USB 3 speed is written but not
+tried: QEMU's network adapter has USB 2 speed at most.
 
 In QEMU with emulated virtualization and one CPU, ping took 7 to 26 ms this way, against 0.6 ms with Toren's own driver
 for the same adapter. Nothing waits for a clock there: the answer passes the guest in four steps of 1 to 4 ms, which is
@@ -155,21 +156,85 @@ host with them. Toren therefore runs guests on another CPU than the first when i
 of 4 guests ended within two minutes on a QEMU with tracing built in; none of 4 did in four minutes with only the error
 in QEMU corrected, and none of 4 with an uncorrected QEMU and Toren's change. Real CPUs and KVM do not have the error.
 
+### Which USB adapters
+
+The list is `user/xhci-driver/src/adapters.rs`: the numbers that these drivers know in Linux 6.18. It is a list and no guess
+from the device's class, because a fingerprint reader or a security key also calls its class its maker's own, and must
+never reach Linux.
+
+| Kind | Linux drivers | Tried |
+|---|---|---|
+| Wired, Realtek RTL8152 to RTL8156 | `r8152` | no |
+| Wired, ASIX | `asix`, `ax88179_178a` | no |
+| Wired, Microchip LAN75xx, LAN95xx, LAN78xx | `smsc75xx`, `smsc95xx`, `lan78xx` | no |
+| Wired, Aquantia AQC111 and Davicom DM9601 | `aqc111`, `dm9601` | no |
+| Wi-Fi, Marvell 88W8797 | `mwifiex_usb` | Surface Pro 2, 2026-12-22 |
+| Wi-Fi, Realtek | `rtl8xxxu`, `rtw88` | no |
+| Wi-Fi, Ralink and MediaTek | `rt2800usb`, `mt7601u`, `mt76x0u`, `mt76x2u`, `mt7921u` | no |
+
+"No" means that Linux's own driver and its firmware are in the guest, and that nobody has seen it work in Toren. What does not
+work or is left out:
+
+* **Adapters that first show up as a CD with Windows drivers,** until something tells them to change over. Nothing in Toren does.
+* **Adapters whose description is longer than 1024 bytes.**
+* **Realtek's Wi-Fi 6 and 7 (`rtw89`), MediaTek's Wi-Fi 7 (`mt7925u`) and Atheros (`ath9k_htc`):** their firmware is not in the guest.
+
 ## Network cards on PCI
 
-Where an IOMMU checks both memory and interrupts, the kernel lends the first wired network card that qualifies to the guest,
+The kernel lends the network cards that qualify to the guest, up to four,
 and the guest starts at boot with its 64 MiB ([ADR-0067](adr/0067-lending-a-network-card-to-the-driver-vm.md)).
 
-* **Linux uses the card's registers directly.** The card reaches the guest's memory at the guest's addresses, and nothing else.
+* **Linux uses the card's registers directly.** The card reaches the guest's memory at the guest's addresses, and nothing else, if an IOMMU shields it.
 * **Linux never sees the card's real configuration.** `vm-host` imitates a small PCI bus with a host bridge and the card
-  (`user/vm-host/src/pci.rs`); what Linux writes there changes the imitation only. The kernel catches the card's interrupt, and `vm-host` passes
+  (`user/vm-host/src/pci.rs`), or the cards; what Linux writes there changes the imitation only. The kernel catches the card's interrupt, and `vm-host` passes
   it on with the number that Linux chose.
-* **The card is reset** before Linux gets it and when Linux is gone, by itself or, when it cannot (Realtek), through the port that it alone is behind. If a Realtek card ignores that,
-  its own command stops it, and what a guest loaded into the chip stays until the computer restarts ([ADR-0067](adr/0067-lending-a-network-card-to-the-driver-vm.md), section 4). The guest's memory is held until then, whatever becomes of `vm-host`.
-* **Nothing that the card can reach without passing the IOMMU is in use meanwhile,** and the other way round.
+* **The card is reset** before Linux gets it and when Linux is gone, by itself or, when it cannot, through the port that it alone is behind. A card that ignores that or has no such port
+  is only stopped, and what a guest loaded into it stays until the computer is switched off ([ADR-0067](adr/0067-lending-a-network-card-to-the-driver-vm.md), section 4). The guest's memory is held until then, whatever becomes of `vm-host`.
+* **What the card can reach without passing the IOMMU** is named in the log and in `hwinfo`. Other lent cards do not count: the same Linux has them.
 * `hwinfo` says why a card is not lent, and the log which device is in the way. If the reset failed, `log hw all` has the card's registers
   from before and after it.
 * A network card that nobody else has is used like the one on USB: the same frames, the same link to `net-service`.
+
+### Less protected
+
+A card is lent also where nothing shields it fully (ADR-0067, the amendment). The installer says so and asks; the network panel on the desktop, `security` and `hwinfo` show it.
+
+* **No IOMMU for the card:** it uses real addresses. The guest's memory is then 64 MiB that the kernel has set aside below 3.25 GiB, at the same address
+  inside the guest (`guest-memory`; `user/vm-host/src/boot.rs` puts Linux there), except for the first MiB. It is kept for the next guest and never given back.
+* **An IOMMU, but another device in use beside the card, or interrupts that nobody checks:** the memory is as shielded as otherwise.
+* **`cards = "shielded"`** in `toren/boot.conf`, or `cards=shielded` on the boot line: such a card is not lent, and `hwinfo` says why. A device that the card
+  can reach and the card are then not in use at the same time.
+
+### Which cards
+
+| Maker | Linux driver | Tried |
+|---|---|---|
+| Realtek 1 to 10 Gbit | `r8169` | RTL8168H in an Asus GL753VD, 2026-12-27 |
+| Intel 1 and 2.5 Gbit | `e1000e`, `igb`, `igc` | `igb` in QEMU |
+| Intel 10 Gbit | `ixgbe` | no |
+| Aquantia and Marvell 1 to 10 Gbit | `atlantic` | no |
+| Atheros and Killer | `alx`, `atl1c` | no |
+| Marvell Yukon 2 | `sky2` | no |
+
+"No" means that Linux's own driver is in the guest, and that its source needs nothing that the imitated bus lacks (one old
+revision in `atl1c` wants to change a setting that it cannot reach). Nobody has seen it work in Toren. Left out:
+
+* **Broadcom (`tg3`, `bnx2`) and Nvidia (`forcedeth`)** write settings to the card's real configuration, which the guest cannot reach.
+* **Cards that only have the old kind of interrupt** (Intel's `e1000`, Realtek's RTL8139, Atheros' `atl1e`): Toren needs MSI.
+* **Server cards above 10 Gbit.**
+
+**Built-in Wi-Fi** is lent when it is from Intel, Realtek or MediaTek. The guest has the drivers `iwlwifi`, `rtw88` (8723DE,
+8821CE, 8822BE, 8822CE), `mt76x2e` and `mt7921e`. Tried: Intel's 7265 in an Asus GL753VD, 2026-12-27.
+
+**Firmware.** What wired cards and USB adapters need is in the guest's RAM disk. For built-in Wi-Fi it is 15 MB packed, for 40
+kinds of cards, and does not fit into the guest's memory. So it stays outside, in the archive `driver-vm-firmware`: Intel's cards from
+the 1000 to the BE200, and MediaTek's MT7922. When a driver asks for a file that Linux does not find, the init program
+(`init/src/firmware.rs`) asks for it by name through the virtio port `firmware`, `vm-host` (`src/firmware.rs`) sends it, and the init program
+unpacks it for the driver. Neither side has a list of cards. `vm-host` reads the archive where the boot loader put it, without a copy.
+
+**With several cards** Linux passes on the frames of one: a wired one with a cable, then a Wi-Fi card that has joined a network, then the others. Of equal
+ones it keeps the one it has. Of several Wi-Fi cards only the one it has had the longest joins networks; the others are left
+alone. Each card has its own address, so Toren asks for a new one when the card changes.
 
 ## Wi-Fi
 
@@ -185,7 +250,7 @@ desktop's compositor (ABI `desktop-wifi`), to nobody else, and only when the boo
 **On the desktop** the network icon in the tray shows the state: a cross without a network, dots while joining, nothing beside
 it when joined, and a question mark when no card is known. A click opens a panel with the networks in reach. One that is
 remembered or open is joined at once, and any other asks for its password there. After that the panel asks if the network is
-to be remembered. It also searches again and disconnects. Hidden networks, and forgetting one, need the shell's `wifi`.
+to be remembered. While a wired card with a cable carries the traffic, the panel and `wifi` say so. It also searches again and disconnects. Hidden networks, and forgetting one, need the shell's `wifi`.
 
 * **The compositor draws the panel and takes its keys,** so no program can read the password. It lies above every window, has
   the fixed colours and the mark `System` of a trusted surface, and closes when the secure attention key is pressed. A program
@@ -211,6 +276,54 @@ to be remembered. It also searches again and disconnects. Hidden networks, and f
   Linux loaded the firmware, joined a WPA2 network and Toren got an address. Most answers from the internet took 9 ms.
   The first pings after joining took 150 to 800 ms. The guest now turns the card's power saving off, and 23 of 24 pings
   took 9 ms, one 210 ms. That costs battery, and there is no setting for it yet (DOS-249, #774).
+
+## Sound
+
+**Begun:** a second guest that plays on the computer's built-in sound controller. It works in plain QEMU, with the kind of
+controller that QEMU imitates. Toren does not start it yet, cannot lend a sound controller, and no image has it. The plan is
+ADR-0071, still a proposal ([#1065](https://github.com/PsychoTed/Toren-OS/pull/1065)).
+
+It is a guest of its own because it can hear the microphone: its Linux is built without any network (`sound.config`), and the
+network guest's has no sound. The program (`tools/driver-vm/sound`) opens the playback device only.
+
+```text
+sound controller -- snd_hda_intel -- program -- virtio port `sound` | Toren -- user/sound-link.rs
+                                                              guest | Toren
+```
+
+* **Toren sends whole periods,** 48000 frames a second, two channels of 16 bits. The guest reports each period that the controller has
+  played, and Toren sends one more for each report, so that sound never piles up. A period that has not come in time is silent.
+* **The guest is driven by the controller's interrupt,** never by its own clock, which can be late (ADR-0044).
+* **Every report says how late the program was:** how many frames the controller had gone on since the period ended. That is the whole way
+  from interrupt to program, measured with the controller's own clock. Reports also count the times that the sound broke off.
+* **Volume:** drivers start silent. The program turns on the outputs that it knows by name, the master volume at three quarters of its range, and leaves
+  everything else alone, such as the switches that play the microphone in the loudspeakers.
+
+| Kind | Linux driver | Tried |
+|---|---|---|
+| HD Audio, built into most PCs since about 2005 | `snd_hda_intel`, with the codecs of Realtek, Conexant, IDT, Analog Devices, VIA, C-Media, Cirrus, Senary and Creative's CA0110 | in QEMU |
+| AC'97, the kind before it | `snd_intel8x0` | in QEMU |
+
+Not in it: sound over HDMI (it needs the graphics driver), laptops whose loudspeakers hang on Intel's signal processor or on SoundWire, and USB.
+
+**Size** (2026-12-27): kernel 1.5 MB and RAM disk 0.2 MB, so 1.7 MB on an ISO of about 130 MB. AC'97 is 0.03 MB of it.
+
+In QEMU without hardware virtualization the program ran 0.5 to 0.7 ms after the interrupt on average, and up to 5 ms. Periods of 5 ms and more held;
+1.33 ms did not, there or in the imitated controller. **None of this says anything about a real computer.**
+
+### What lending a sound controller needs
+
+Read from Linux's driver (6.18.70), for the step in `vm-host` and the kernel. The guest never reaches the real configuration, and this driver
+expects to:
+
+* **Snooping.** The driver turns off the bit that lets Intel's controllers pass by the CPU's caches (`0x78`, bit 11), and turns snooping on for AMD's
+  (`0x42`). In the guest these writes go nowhere, so the kernel has to do them on the real controller, or old memory may be played.
+* **The imitated capabilities are in the way.** `vm-host` puts MSI at `0x40` to `0x4f`, where the driver changes registers of the maker's own (`0x42`, `0x44`,
+  `0x48`). On AMD the write to `0x42` clears the bit that turns MSI on. Today it comes before Linux sets that bit, which is luck. For sound the
+  capabilities belong elsewhere.
+* **The class is not always `0x0403`.** Controllers with a signal processor can say `0x0401`, and so does AC'97.
+* **AC'97 has only the old interrupt line,** and Toren lends nothing without MSI. The driver is in the guest, but no real AC'97 controller can be lent
+  until that changes. Computers that have one are mostly older than virtualization, too.
 
 ## The guest image
 
@@ -248,11 +361,12 @@ Measured on 2026-12-22:
 
 | Part | Size |
 |---|---|
-| Kernel with eight USB network drivers | 2.2 MB; 2.5 MB with those for wired cards on PCI (2026-12-26) |
+| Kernel with eight USB network drivers | 2.2 MB; 2.5 MB with four drivers for wired cards on PCI (2026-12-26); 2.7 MB with nine, nine more for wired adapters on USB; 2.9 MB with Wi-Fi on USB from Realtek and Ralink, and 3.2 MB with Wi-Fi on PCI from Intel, Realtek and MediaTek (2026-12-27) |
 | RAM disk with the init program | 0.2 MB |
 | Wi-Fi login program, compressed | 2.4 MB, most of it unused parts of OpenSSL; can probably shrink |
 | Firmware those drivers can ask for, compressed | 1.9 MiB, without the Atheros file (not found in the maker's package) and the radio rules table |
-| **Guest for Wi-Fi on USB** | **about 7 MB**; 5.2 MB with the one firmware file it has today |
+| **Guest for Wi-Fi on USB** | **about 7 MB**; 7.4 MB with the firmware of the Marvell, Realtek, Ralink and MediaTek cards that its drivers know (2026-12-27) |
+| Firmware for built-in Wi-Fi, outside the guest's memory | 15 MB on the image and in Toren's memory; the largest file is 2.4 MB unpacked |
 | Firmware for *all* Wi-Fi cards, whole Ubuntu packages | 195 MiB (Intel 97, Qualcomm 47, MediaTek 27, Broadcom 11, Marvell 7, Realtek 7) |
 
 So the first step costs the ISO almost nothing. The large number belongs to PCIe cards (step 8), and even

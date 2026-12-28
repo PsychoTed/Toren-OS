@@ -14,17 +14,17 @@ to get online (owner decision, 2026-12-22).
 
 | | Route | Covers | Status |
 |---|---|---|---|
-| Main | **Linux driver VM**, on the ISO with drivers and firmware ([DRIVER_VM.md](DRIVER_VM.md)) | Wi-Fi and wired cards that Linux knows. USB devices without an IOMMU, PCIe cards only with one | In the ordinary ISO since 2026-12-23. USB devices only, and firmware for one card |
+| Main | **Linux driver VM**, on the ISO with drivers and firmware ([DRIVER_VM.md](DRIVER_VM.md)) | Wi-Fi and wired cards that Linux knows. USB devices and PCIe cards. Without an IOMMU a PCIe card is less protected, and the user is told | In the ordinary ISO since 2026-12-23. USB devices only, and firmware for one card |
 | Fallback | **Phone by USB cable**, and USB Ethernet adapters that follow the standard (CDC-ECM/NCM in `xhci-driver`) | Any machine with a USB port Toren drives; some phones | ECM adapters written, tried in QEMU; NCM next, kept small |
 | Virtual machines | `virtio-net` (`1af4:1041`) | QEMU and others | Planned |
-| Wired gap | **Native drivers for one or two wired card families** | Machines without an IOMMU or without virtualization, which the VM leaves out | Decided 2026-12-22, after the VM steps |
+| Wired gap | **Native drivers for one or two wired card families** | Machines without virtualization, which the VM leaves out, and better protection without an IOMMU | Decided 2026-12-22, after the VM steps |
 
 `net-service` (addresses, names, connections) is the same for all routes and is built first.
 
 ### Native drivers for one or two wired families
 
-The VM cannot take a PCIe card on a machine without an IOMMU, and Toren has no IOMMU support yet on any
-machine. A wired card there needs a native driver. The owner decided on 2026-12-22 to write **one or two**, as an
+On a machine without an IOMMU the VM can take a PCIe card only with less protection, and without VT-x or AMD-V there is no VM. A wired
+card there needs a native driver. The owner decided on 2026-12-22 to write **one or two**, as an
 exception in [ADR-0022](adr/0022-driver-strategy.md), after the VM steps. The candidates: four families cover most wired ports on ordinary PCs (an estimate, not a
 measurement):
 

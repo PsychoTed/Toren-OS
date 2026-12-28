@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The window, and its page Appearance.
 
+use crate::card;
+use crate::icons::icon;
 use crate::{display, display::Display, export, ids};
 use crate::{locale, locale::Locale, logs::Logs, time, time::Time};
 use alloc::boxed::Box;
@@ -9,8 +11,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::time::Duration;
 use toren_gui::app::{
-    Align, App, Element, FileError, KeyEvent, Length, MsgId, OpenFile, PickError, PickedFile, Role,
-    SaveFile, Task, Text, TextSize, Timer, WindowSpec, button, column, every, grid, label, row,
+    Align, App, Element, FileError, Header, KeyEvent, Length, MsgId, OpenFile, Palette, PickError,
+    PickedFile, Role, SaveFile, Task, Text, Timer, WindowSpec, button, column, every, grid, label,
+    list, row,
 };
 use toren_settings::import::{Look, Outcome, Trial};
 use toren_settings::logs;
@@ -20,6 +23,10 @@ use toren_settings::{Theme, ThemeId, Value, Values};
 
 /// How often the page looks for the answer to a request it sent.
 const POLL: Duration = Duration::from_millis(100);
+/// The width of the sidebar.
+const SIDEBAR: u32 = 244;
+/// The height of a row in it.
+const ROW: u32 = 32;
 
 #[derive(Clone, Debug)]
 pub enum Msg {
@@ -29,6 +36,10 @@ pub enum Msg {
     Poll,
     /// Go to this page.
     Open(Section),
+    /// Enter in the sidebar.
+    Enter,
+    /// The desktop shows this theme's colours; `None`: a theme of the user's own.
+    Shown(Option<Theme>),
     Display(display::Msg),
     Logs(logs::Request),
     Time(time::Msg),
@@ -107,6 +118,8 @@ pub struct Page<L, W, G> {
     /// A press during that: done when the list is there, not lost.
     waiting: Option<Msg>,
     saved: Vec<ThemeId>,
+    /// The bundled theme in use, also on trial.
+    shown: Option<Theme>,
     picking: Picking,
     status: Status,
 }
@@ -137,6 +150,7 @@ where
             listing: false,
             waiting: None,
             saved: Vec::new(),
+            shown: None,
             picking: Picking::No,
             status: Status::None,
         };
@@ -195,23 +209,7 @@ where
     }
 
     fn appearance(&self) -> Vec<Element<'_, Msg>> {
-        // Role colours follow the theme live, so the samples always show it.
-        let samples = [
-            (ids::SAMPLE_TEXT, Role::Text),
-            (ids::SAMPLE_DIM, Role::TextDim),
-            (ids::SAMPLE_ACCENT, Role::Accent),
-            (ids::SAMPLE_OK, Role::Ok),
-            (ids::SAMPLE_WARNING, Role::Warning),
-            (ids::SAMPLE_ERROR, Role::Error),
-        ]
-        .map(|(id, role)| label(Text::id(id)).color(role));
-        let mut page = vec![
-            label(Text::id(ids::APPEARANCE))
-                .size(TextSize::Title)
-                .align(Align::Start),
-            label(Text::id(ids::CURRENT_LOOK)).align(Align::Start),
-            row(samples.into()).spacing(8),
-        ];
+        let mut page = Vec::new();
         let mut files = Vec::new();
         if self.worker.is_some() {
             page.extend(self.themes());
@@ -227,28 +225,82 @@ where
                 .id("export"),
         );
         page.extend([
-            label(Text::id(ids::EXPORT_HINT)).align(Align::Start),
+            heading(ids::THEME_FILES),
+            hint(ids::EXPORT_HINT),
             row(files).spacing(8),
         ]);
         page
     }
 
+    /// Without its workers the app only shows and exports the look.
+    fn has_pages(&self) -> bool {
+        self.logs.is_some() || self.display.is_some()
+    }
+
+    /// The pages there are, with their names.
+    fn pages(&self) -> Vec<(Section, MsgId)> {
+        let mut pages = vec![(Section::Appearance, ids::APPEARANCE)];
+        if self.display.is_some() {
+            pages.push((Section::Display, ids::DISPLAY));
+        }
+        if self.time.is_some() {
+            pages.push((Section::Time, ids::TIME));
+        }
+        if self.locale.is_some() {
+            pages.push((Section::Locale, ids::LANGUAGE_AND_KEYBOARD));
+        }
+        if self.logs.is_some() {
+            pages.push((Section::Logs, ids::LOGS));
+        }
+        pages
+    }
+
+    fn sidebar(&self) -> Element<'_, Msg> {
+        let pages = self.pages();
+        let sections: Vec<Section> = pages.iter().map(|(section, _)| *section).collect();
+        let open = sections.iter().position(|section| *section == self.section);
+        let pages = list(pages.len(), move |at| {
+            let (section, name) = pages[at];
+            row(vec![
+                Element::from(icon(section))
+                    .padding(4)
+                    .length(Length::Fixed(28)),
+                label(Text::id(name)).align(Align::Start).truncate(),
+            ])
+            .spacing(4)
+        })
+        .row_height(ROW)
+        .name(Text::id(ids::PAGES))
+        .selected(open)
+        .on_select(move |at| Msg::Open(sections[at]))
+        .on_activate(|_| Msg::Enter);
+        Element::from(pages)
+            .flat()
+            .id("pages")
+            .length(Length::Fixed(SIDEBAR))
+    }
+
     fn themes(&self) -> Vec<Element<'_, Msg>> {
-        let theme = |text, look| button(text).on_press(Msg::Try(look));
         let bundled = [
             (ids::THEME_NIGHT, Theme::Night),
             (ids::THEME_DAY, Theme::Day),
             (ids::THEME_HIGH_CONTRAST, Theme::HighContrast),
         ]
-        .map(|(id, bundled)| theme(Text::id(id), Look::Bundled(bundled)));
+        .map(|(name, theme)| {
+            let shown = self.shown == Some(theme);
+            Element::from(card::card(Text::id(name), theme, shown))
+        });
         let mut out = vec![
-            label(Text::id(ids::TRY_HINT)).align(Align::Start),
-            row(bundled.into()).spacing(8),
+            heading(ids::THEME),
+            hint(ids::TRY_HINT),
+            row(bundled.into())
+                .spacing(8)
+                .length(Length::Fixed(card::HEIGHT)),
         ];
         if !self.saved.is_empty() {
             let saved = self.saved.iter().map(|id| {
                 // i18n: data (the theme's own ID)
-                theme(Text::data(id.name()), Look::Saved(*id))
+                button(Text::data(id.name())).on_press(Msg::Try(Look::Saved(*id)))
             });
             // Room for two lines: an ID may have 32 letters.
             let rows = self.saved.len().div_ceil(2) as u32;
@@ -257,6 +309,17 @@ where
         }
         out
     }
+}
+
+fn heading<'a>(id: MsgId) -> Element<'a, Msg> {
+    label(Text::id(id))
+        .align(Align::Start)
+        .color(Role::TextBright)
+        .bold()
+}
+
+fn hint<'a>(id: MsgId) -> Element<'a, Msg> {
+    label(Text::id(id)).align(Align::Start).color(Role::TextDim)
 }
 
 fn imported(outcome: Outcome) -> Status {
@@ -294,7 +357,7 @@ where
 
     fn window(&self) -> WindowSpec {
         if self.worker.is_some() || self.logs.is_some() {
-            WindowSpec::new(600, 620).min(560, 610)
+            WindowSpec::new(824, 590).min(784, 590)
         } else {
             WindowSpec::new(520, 330).min(420, 300)
         }
@@ -340,7 +403,7 @@ where
                 if section == Section::Time
                     && let Some(time) = &mut self.time
                 {
-                    return time.update(time::Msg::Open);
+                    time.update(time::Msg::Open);
                 }
                 if section == Section::Locale
                     && let Some(locale) = &mut self.locale
@@ -348,6 +411,12 @@ where
                     locale.update(locale::Msg::Open);
                 }
             }
+            Msg::Enter => {
+                if self.section == Section::Time {
+                    return Task::Focus(time::CITIES);
+                }
+            }
+            Msg::Shown(theme) => self.shown = theme,
             Msg::Display(message) => {
                 if let Some(display) = &mut self.display {
                     display.update(message);
@@ -466,29 +535,26 @@ where
         page.map(|_| Msg::Display(crate::display::Msg::Screen(width, height)))
     }
 
+    fn header(&self) -> Option<Header<'_, Msg>> {
+        let header = Header::new();
+        if !self.has_pages() {
+            return Some(header);
+        }
+        let mut pages = self.pages().into_iter();
+        let open = pages.find(|(section, _)| *section == self.section);
+        let header = header.sidebar(SIDEBAR);
+        Some(match open {
+            Some((_, name)) => header.page(Text::id(name)),
+            None => header,
+        })
+    }
+
+    fn palette(&self, palette: &Palette) -> Option<Msg> {
+        Some(Msg::Shown(card::theme_of(palette)))
+    }
+
     fn view(&self) -> Element<'_, Msg> {
         let mut page = Vec::new();
-        if self.logs.is_some() || self.display.is_some() {
-            let go = |id, section| {
-                button(Text::id(id))
-                    .on_press(Msg::Open(section))
-                    .selected(self.section == section)
-            };
-            let mut pages = vec![go(ids::APPEARANCE, Section::Appearance).id("go-appearance")];
-            if self.display.is_some() {
-                pages.push(go(ids::DISPLAY, Section::Display).id("go-display"));
-            }
-            if self.time.is_some() {
-                pages.push(go(ids::TIME_PAGE, Section::Time).id("go-time"));
-            }
-            if self.locale.is_some() {
-                pages.push(go(ids::LANGUAGE, Section::Locale).id("go-language"));
-            }
-            if self.logs.is_some() {
-                pages.push(go(ids::LOGS, Section::Logs).id("go-logs"));
-            }
-            page.push(row(pages).spacing(8));
-        }
         // The rest of the window, so a long message can take two lines.
         let mut room = Length::Fill;
         let status = match (self.section, &self.time, &self.locale, &self.logs) {
@@ -529,6 +595,11 @@ where
             Status::Failed(id, name) => text(*id, name).color(Role::Error),
         };
         page.push(status.align(Align::Start).length(room).status());
-        column(page).spacing(10).padding(16)
+        let page = column(page).spacing(10).padding(16);
+        if self.has_pages() {
+            row(vec![self.sidebar(), page])
+        } else {
+            page
+        }
     }
 }

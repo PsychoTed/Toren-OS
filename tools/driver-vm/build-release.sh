@@ -1,6 +1,6 @@
 #!/bin/sh
 # build-release.sh WORK OUT: the guest that a Toren image carries, and what must go with it when it is handed out.
-# Into OUT: `driver-vm-linux`, `driver-vm-ramdisk`, `driver-vm-licenses.txt` and `driver-vm-sources.tar`, which has
+# Into OUT: `driver-vm-linux`, `driver-vm-ramdisk`, `driver-vm-firmware`, `driver-vm-licenses.txt` and `driver-vm-sources.tar`, which has
 # the source of every part with a license that asks for it, and our build scripts. WORK keeps the parts, for the tests.
 # Downloads about 300 MB. Run on Ubuntu: the login program is linked with its libnl, OpenSSL and C library, whose
 # source comes from Ubuntu in exactly the version installed here.
@@ -10,9 +10,9 @@ mkdir -p "$1" "$2"
 work=$(realpath "$1") out=$(realpath "$2")
 
 "$here/fetch-source.sh" "$work/linux"
-"$here/build-kernel.sh" "$work/linux" "$work/guest" wifi-usb pci
+"$here/build-kernel.sh" "$work/linux" "$work/guest" net wifi-usb pci wifi-pci
 "$here/build-login.sh" "$work/login"
-"$here/fetch-firmware.sh" "$work/firmware"
+"$here/fetch-firmware.sh" "$work/firmware" "$out/driver-vm-firmware"
 "$here/build-initramfs.sh" "$work/initramfs.gz" "$work/login/wpa_supplicant" "$work/firmware"
 cp "$work/guest/arch/x86/boot/bzImage" "$out/driver-vm-linux"
 cp "$work/initramfs.gz" "$out/driver-vm-ramdisk"
@@ -62,7 +62,16 @@ part() {
     part "LGPL 2.1 (libnl and the C library)" /usr/share/common-licenses/LGPL-2.1
     part "Apache 2.0 (OpenSSL)" /usr/share/common-licenses/Apache-2.0
     part "MIT (the Rust standard library, the crate libc and our init program)" "$rust/licenses/MIT.txt"
-    part "Marvell's firmware" "$work/firmware/lib/firmware/mrvl/LICENCE.Marvell"
+    part "MIT (the crate ruzstd)" "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/ruzstd-0.9.1/LICENSE
+    firmware=$work/firmware/lib/firmware
+    part "Marvell's firmware" "$firmware/mrvl/LICENCE.Marvell"
+    part "Realtek's firmware for wired cards" "$firmware/rtl_nic/LICENSE.r8169"
+    part "Realtek's firmware for Wi-Fi" "$firmware/rtlwifi/LICENCE.rtlwifi_firmware.txt"
+    part "MediaTek's firmware for MT7601U and MT7662" "$firmware/LICENCE.ralink_a_mediatek_company_firmware"
+    part "Ralink's firmware" "$firmware/LICENCE.ralink-firmware.txt"
+    cpio --quiet --extract --to-stdout LICENCE.iwlwifi_firmware <"$out/driver-vm-firmware" >"$work/intel-license"
+    part "Intel's firmware for Wi-Fi" "$work/intel-license"
+    part "MediaTek's firmware for MT7610 and MT7921" "$firmware/mediatek/LICENCE.mediatek"
 } >"$out/driver-vm-licenses.txt"
-(cd "$out" && sha256sum driver-vm-linux driver-vm-ramdisk driver-vm-licenses.txt driver-vm-sources.tar >SHA256SUMS.txt)
+(cd "$out" && sha256sum driver-vm-linux driver-vm-ramdisk driver-vm-firmware driver-vm-licenses.txt driver-vm-sources.tar >SHA256SUMS.txt)
 ls -l "$out"

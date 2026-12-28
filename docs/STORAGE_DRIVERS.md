@@ -311,7 +311,8 @@ controller on PCI (class `08:05`; many laptops have readers of another kind, on 
 
 * **Kernel (driver class `Sdhci`, BAR0).** Bus mastering off and a software reset before the grant, the same reset
   when the driver ends. `pci_sdhci.rs` is pure and model-tested.
-* **Driver.** Identifies the card (SD version 1 and 2, up to 2 TB), four data lines and high speed (50 MHz) where
+* **Driver.** Turns the card's power off for 10 ms and on again, because a card keeps 1.8 V signals and its mode
+  through anything else. Identifies the card (SD version 1 and 2, up to 2 TB), four data lines and high speed (50 MHz) where
   both sides have them, 64 KiB per command through a bounce buffer with ADMA2. A read or write whose data
   arrived damaged is tried three times. Every write waits until the card says it is stored, so `FLUSH` has nothing left
   to do. Completion is the controller's interrupt, or polling without one (QEMU's controller has only the old line

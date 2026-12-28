@@ -22,6 +22,8 @@ struct Glyph {
 
 include!(concat!(env!("OUT_DIR"), "/outlines.rs"));
 
+/// A title's size at 100 %, 15 pixels in 1/256.
+pub const TITLE: u32 = 15 * 256;
 /// Font units in the size of the text.
 const EM: i64 = 1000;
 /// Units of the shapes in their box, whose middle is (0, 0).
@@ -209,7 +211,7 @@ fn edge(line: &mut [i32], from: (i32, i32), to: (i32, i32), top: i32, left: i32)
 mod tests {
     use super::*;
 
-    const SIZE: u32 = 15 * 256;
+    const SIZE: u32 = TITLE;
 
     fn drawn(area: Rect, clip: Rect, line: &str) -> Vec<(u32, u32, u8)> {
         let mut pixels = Vec::new();

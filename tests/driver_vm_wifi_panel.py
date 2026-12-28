@@ -55,7 +55,8 @@ class Desktop(Toren):
             "-cpu", "max,+svm,+npt", "-device", "pcie-root-port,id=virtio-port",
             "-drive", f"if=none,id=tfs-disk,format=raw,file={disk}",
             "-device", "virtio-blk-pci,bus=virtio-port,drive=tfs-disk,disable-legacy=on,disable-modern=off",
-            "-boot", "order=d"])
+            # A network card of QEMU's own would start the guest at once, and its cable go before Wi-Fi.
+            "-nic", "none", "-boot", "order=d"])
 
     def wait_serial(self, text, timeout=60):
         if text == b"toren:/>" and b"Password: " not in self.transcript:
