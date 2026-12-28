@@ -1341,7 +1341,10 @@ fn test_urgent_threads() -> bool {
     ok &= sched::wait_threads(threads, 8000);
     let [beside, first] = [0, 1].map(|i| RAN[i].load(Ordering::SeqCst) / 1000);
     let good = ok && urgent < 2000 && ordinary > urgent && beside * 4 >= beside + first;
-    crate::test::line(format_args!("urgent_threads ordinary_us={ordinary} urgent_us={urgent} beside_us={beside} first_us={first}"));
+    // Only then: `selftest --json` has the console for itself.
+    if !good {
+        crate::println!("TEST: urgent_threads ordinary_us={ordinary} urgent_us={urgent} beside_us={beside} first_us={first}");
+    }
     good
 }
 
