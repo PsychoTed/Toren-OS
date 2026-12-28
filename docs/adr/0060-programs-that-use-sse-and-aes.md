@@ -35,6 +35,7 @@ transparent circle and the wallpaper's PNG.
    comes along: no C library is linked, so a program that would need one does not link at all. The start code, the system calls and
    the loader are the same as before. `--cfg toren` tells our code that it is built for Toren.
 2. **First `tfs-server` only.** The Makefile has the list (`SSE_PROGRAMS`).
+   *2026-12-28:* the app Music too (`SSE_APPS`): 125 seconds of MP3 take 0.25 s of one core with SSE and 10.2 s without.
 3. **`linux-runtime` never.** It works between a Linux program and the kernel, and Linux keeps the SSE registers in a system call. CI
    checks that it uses none.
 4. **The kernel stays as it is,** without SSE.
@@ -57,6 +58,7 @@ transparent circle and the wallpaper's PNG.
 
 - `target_os` is `linux` in these programs. A crate that then makes Linux system calls without the C library would get wrong answers from Toren.
   So what a program on the list depends on has to be looked at. For `tfs-server` it is only cryptography and a memory allocator.
+  For Music it is the toolkit with its text libraries and the MP3 decoder, all without a standard library.
 - Two builds of the crates that programs on both sides use.
 - The software AES that is used today takes the same time for all data, so this is about speed, not about a hole that is closed.
 - `ring` needs a target with SSE2 and might build for this one, which matters for [#857](https://github.com/PsychoTed/Toren-OS/issues/857). Not tried.

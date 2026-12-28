@@ -1,0 +1,14 @@
+music-title = Music
+open = Open...
+play = Play
+pause = Pause
+nothing-open = Open a sound file to play it (WAV or MP3).
+position = Position { $now } of { $all }
+not-sound = “{ $name }” is not a WAV or MP3 file.
+unsupported = “{ $name }” is a kind of sound file that cannot be played yet.
+damaged = “{ $name }” is damaged and cannot be played.
+not-read = “{ $name }” could not be read.
+no-sound = There is nothing to play sound on. Toren may not have a driver for this computer's sound yet.
+busy = Too many programs are playing sound already.
+no-dialog = The file dialog is not available right now.
+not-opened = The file could not be opened.

@@ -48,6 +48,8 @@ pub(super) const GRANT_LOG_READ: u32 = 1 << 8;
 /// `packages` (ADR-0065): the app may ask the package service, which installs and removes programs. The desktop's
 /// build gives it to the app library only.
 pub(super) const GRANT_PACKAGES: u32 = 1 << 9;
+/// `sound` (ABI `app-sound`, docs/SOUND.md): the app may play sound, and not set the volume.
+pub(super) const GRANT_SOUND: u32 = 1 << 10;
 pub(super) const GRANTS: u32 = GRANT_SETTINGS_READ
     | GRANT_KEYMAP
     | GRANT_FILES
@@ -57,7 +59,8 @@ pub(super) const GRANTS: u32 = GRANT_SETTINGS_READ
     | GRANT_NETWORK
     | GRANT_USAGE
     | GRANT_LOG_READ
-    | GRANT_PACKAGES;
+    | GRANT_PACKAGES
+    | GRANT_SOUND;
 /// The longest module name a request may carry (a startup block name).
 const NAME_MAX: usize = 24;
 /// Apps from the launcher that may run at once (ADR-0033 section 8). Each
@@ -515,15 +518,15 @@ fn start_recorded(module: &'static Module, args: &str, grants: &[Grant], record:
 /// Start an app with its window capabilities, the system's fonts and the grants its manifest
 /// asks for (`GRANT_*`, ADR-0036): settings read access, the keyboard
 /// layout as its argument, the theme import worker, when `importer` runs, a log worker of its
-/// own, the package service, when `library` runs, the internet, when the network service runs, what the programs use,
-/// and the logs.
+/// own, the package service, when `library` runs, the internet, when the network service runs, sound, when that service
+/// runs, what the programs use, and the logs.
 /// Nothing else, whatever the manifest says.
 pub(super) fn start_app(
     module: &'static Module, requested: u32, gui: &[Grant], importer: Option<&Worker>, library: Option<&Worker>,
     record: Option<&ChildRecordRef>,
 ) -> Result<Arc<Process>, StartError> {
     let mut grants = alloc::vec::Vec::new();
-    grants.try_reserve_exact(gui.len() + 9).map_err(|_| StartError::NoMemory)?;
+    grants.try_reserve_exact(gui.len() + 10).map_err(|_| StartError::NoMemory)?;
     grants.extend(gui.iter().map(|g| Grant { name: g.name, object: g.object.clone(), rights: g.rights, under: g.under, flags: g.flags }));
     grants.extend(font_grants());
     if requested & GRANT_SETTINGS_READ != 0 {
@@ -539,6 +542,10 @@ pub(super) fn start_app(
     grants.extend(logs.as_ref().map(Worker::app_grant));
     let network = if requested & GRANT_NETWORK != 0 { crate::net::app_grant() } else { None };
     grants.extend(network.as_ref().map(crate::net::AppSender::grant));
+    #[cfg(all(target_arch = "x86_64", feature = "hypervisor"))]
+    let sound = if requested & GRANT_SOUND != 0 { crate::virtual_guest::host::app_sound() } else { None };
+    #[cfg(all(target_arch = "x86_64", feature = "hypervisor"))]
+    grants.extend(sound.as_ref().map(crate::net::AppSender::grant));
     if requested & GRANT_USAGE != 0 {
         grants.push(usage_grant().ok_or(StartError::NoMemory)?);
     }
@@ -763,7 +770,7 @@ pub(crate) fn test() -> bool {
         let parsed = parse(&request_bytes("some-app", all)) == Ok(("some-app", all))
             && parse(&request_bytes("app-2", 0)) == Ok(("app-2", 0))
             && [
-                request_bytes("some-app", 1 << 10),
+                request_bytes("some-app", 1 << 11),
                 request_bytes("some-app", GRANT_FILES_RW),
                 request_bytes(TERMINAL, GRANT_SETTINGS_READ),
                 request_bytes("Some-App", 0),

@@ -25,6 +25,7 @@ members = [
     "toren-settings",
     "toren-time",
     "toren-net",
+    "toren-audio",
     "toren-sound",
     "toren-tls",
     "toren-update", "updater",
@@ -87,6 +88,11 @@ opt-level = 3
 [profile.test.package.ntfs]
 opt-level = 3
 [profile.test.package.binrw]
+opt-level = 3
+# Whole songs' worth of sound, one sample at a time.
+[profile.test.package.toren-audio]
+opt-level = 3
+[profile.test.package.nanomp3-core]
 opt-level = 3
 # The script engine is the largest user program: one codegen unit and no symbol table keep the
 # runner well under the shell's 4 MiB image limit (kernel/src/user_shell.rs IMAGE_MAX).

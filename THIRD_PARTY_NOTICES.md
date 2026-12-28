@@ -230,11 +230,21 @@ SHA-256 checksums are locked in `apps/Cargo.lock`.
 | zune-inflate | 0.2.56 | MIT OR Apache-2.0 OR Zlib |
 | simd-adler32 | 0.3.10 | MIT |
 
+## The sound files' decoder
+
+`user/toren-audio`, which the app `music-player` uses, decodes MP3 with this crate, a port of
+[minimp3](https://github.com/lieff/minimp3) (CC0-1.0) to safe Rust. Its version and SHA-256 checksum are locked in
+`user/Cargo.lock` and `apps/Cargo.lock`.
+
+| Crate | Version | License |
+| --- | --- | --- |
+| nanomp3-core | 0.2.0 | MIT OR Apache-2.0 |
+
 ## Lucide dock icons
 
-The eleven SVGs under `assets/dock` and their raster derivatives come from
+The twelve SVGs under `assets/dock` and their raster derivatives come from
 [lucide-static 0.468.0](https://www.npmjs.com/package/lucide-static/v/0.468.0).
-They are terminal, calculator, grid-3x3, club, orbit, folder, app-window, cloud-sun, activity, scroll-text and package.
+They are terminal, calculator, grid-3x3, club, orbit, folder, app-window, cloud-sun, activity, scroll-text, package and music.
 
 ISC License
 

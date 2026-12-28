@@ -1,0 +1,25 @@
+[package]
+name = "audio-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+toren-audio = { path = ".." }
+
+[workspace]
+
+[[bin]]
+name = "track"
+path = "fuzz_targets/track.rs"
+test = false
+doc = false
+bench = false
+
+[profile.release]
+overflow-checks = true

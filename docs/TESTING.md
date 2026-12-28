@@ -476,12 +476,16 @@ the memory before. The job `image-fuzz` of the user workflow first runs the save
 It gives the app's own decoder PNG and JPEG files as they are, with lower limits so that more are tried in a
 second. A file must give the same answer twice, and a picture must be within the limits.
 
+**Sound files.** In `user/toren-audio/fuzz`, run
+`mkdir -p corpus/track && cargo +nightly fuzz run -s none track corpus/track seeds -- -max_total_time=60 -max_len=20000`.
+Any file must be refused or play to its end, be as long as it says, and play on from any place that is chosen.
+
 **File names.** In `apps/files/fuzz`, run
 `mkdir -p corpus/names && cargo +nightly fuzz run -s none names corpus/names seeds -- -max_total_time=60 -max_len=1500 -len_control=0`.
 It runs the whole Files app, without a window, on files with names, sizes and times that somebody else chose,
 and presses keys and clicks at random while the file service fails now and then. Nothing may stop the app, and
 no name in the list may have a character that is not shown. The app has no unsafe code, so the address
-sanitizer is off, which makes it many times faster. The job `fuzz` of the apps workflow runs both.
+sanitizer is off, which makes it many times faster. The job `fuzz` of the apps workflow runs all three.
 
 **Theme snapshots.** In `user/settings-server/fuzz`, run
 `cargo +nightly fuzz run theme seeds -- -max_total_time=60 -max_len=65537`.

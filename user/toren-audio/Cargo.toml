@@ -1,0 +1,11 @@
+[package]
+name = "toren-audio"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Reads WAV and MP3 files as Toren's sound"
+
+[dependencies]
+libm = { version = "0.2", default-features = false }
+nanomp3-core = { version = "=0.2.0", default-features = false }

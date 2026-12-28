@@ -1,0 +1,14 @@
+music-title = Musik
+open = Öppna...
+play = Spela
+pause = Pausa
+nothing-open = Öppna en ljudfil för att spela den (WAV eller MP3).
+position = Läge { $now } av { $all }
+not-sound = ”{ $name }” är inte en WAV- eller MP3-fil.
+unsupported = ”{ $name }” är en sorts ljudfil som inte går att spela än.
+damaged = ”{ $name }” är skadad och kan inte spelas.
+not-read = ”{ $name }” gick inte att läsa.
+no-sound = Det finns inget att spela ljud på. Toren har kanske ingen drivrutin för datorns ljud än.
+busy = För många program spelar redan ljud.
+no-dialog = Fildialogen är inte tillgänglig just nu.
+not-opened = Filen kunde inte öppnas.

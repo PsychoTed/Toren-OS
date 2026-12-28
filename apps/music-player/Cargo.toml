@@ -1,0 +1,33 @@
+[package]
+name = "music-player"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Plays one sound file that the user opens"
+
+[features]
+# Print the semantic tree after each frame (QEMU tests).
+test-trace = ["toren-app/test-trace"]
+
+[dependencies]
+toren-gui = { path = "../../gui", default-features = false, features = ["app"] }
+toren-i18n = { path = "../../gui/i18n" }
+
+[dev-dependencies]
+# On Toren the system hands over its font.
+toren-gui = { path = "../../gui", default-features = false, features = ["app", "bundled-font"] }
+
+# Built with SSE (ADR-0060): decoding MP3 takes 40 times as long without it.
+[target.'cfg(any(target_os = "none", toren))'.dependencies]
+toren-app = { path = "../toren-app" }
+toren-audio = { path = "../../user/toren-audio" }
+toren-fs = { path = "../../user/toren-fs" }
+toren-sound = { path = "../../user/toren-sound" }
+libtoren = { path = "../../user/libtoren" }
+
+[build-dependencies]
+toren-i18n = { path = "../../gui/i18n" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(toren)"] }

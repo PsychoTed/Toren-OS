@@ -3,8 +3,8 @@
 How a program's sound gets to the loudspeakers (ADR-0071). Read [DRIVER_VM.md](DRIVER_VM.md), "Sound", for the Linux guest that
 has the sound controller, and for what was measured.
 
-**Today:** the service, the volume (in the panel too) and a tone from the shell (`sound test`) work in QEMU, with a guest that is built by hand. No image has the guest
-yet, so an ordinary Toren is silent, and `sound` says so.
+**Today:** the images have the guest, the volume is set in the panel or with `sound`, and the app Music plays WAV and MP3 files. A computer whose sound controller
+cannot be lent is silent, and says so. Linux and Windows programs have no sound yet.
 
 ```text
 program --+                                      +-- vm-host -- sound guest (Linux) -- controller
@@ -47,19 +47,23 @@ panel asks the service every five seconds, so it also shows what the shell has s
 ## Who may do what
 
 The capability `sound` has a badge that says what its holder may do (`user/sound-protocol.rs`): play, set the volume, or everything (badge 0). The shell and the
-desktop have everything. No app gets one yet. A program with a badge has at most four streams of the sixteen.
+desktop have everything. An app whose manifest asks for `sound` may play, and not set the volume. A program with a badge has at most four streams of the sixteen.
 
 Nothing in Toren records sound, and the service has no way to ask for it.
 
 ## For programs
 
 The crate `user/toren-sound`: `Stream::open`, `write`, `wait` and `end`, and `volume` and `set_volume`. It needs no heap. `user/shell/src/target/sound.rs`
-shows how it is used.
+shows how it is used, and `apps/music-player/src/deck.rs` how a thread of its own keeps the service supplied while the window does something else.
+
+The crate `user/toren-audio` reads WAV files (8, 16, 24 and 32 bits, floating point, mono and stereo) and MP3 files, from 8 to 384 kHz, and gives sound as the service wants it.
+It has no unsafe code and keeps only a small part of the file in memory. MP3 is decoded by `nanomp3-core`. What it does with a 125 second song, at 48 and at 44.1 kHz, agrees with
+ffmpeg to the rounding of a 16-bit sample. A file at 48 kHz with 16 bits goes through unchanged.
 
 ## Tests
 
 ```text
-cargo test --locked --manifest-path user/Cargo.toml -p sound-service -p vm-host
+cargo test --locked --manifest-path user/Cargo.toml -p sound-service -p vm-host -p toren-audio
 ```
 
-`make test-sound-panel` uses the panel with the pointer and the keys, with `SCREENSHOTS=<directory>` for pictures. `make test-driver-vm-sound` plays through all of it in QEMU (`driver-vm-sound-play-iommu-intel`) and listens to the recording.
+`make test-sound-panel` uses the panel with the pointer and the keys, with `SCREENSHOTS=<directory>` for pictures. `make test-driver-vm-sound` plays through all of it in QEMU (`driver-vm-sound-play-iommu-intel`) and listens to the recording. `apps/check-music-player.py` plays files in Music on an ordinary image and listens in the same way.

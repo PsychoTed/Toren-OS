@@ -291,7 +291,7 @@ to be remembered. While a wired card with a cable carries the traffic, the panel
 ## Sound
 
 **Begun:** a second guest that plays on the computer's built-in sound controller what the sound service mixes ([SOUND.md](SOUND.md), ADR-0071). With the boot
-option `sound-tone` it plays a tone and measures itself instead. No image has the guest yet.
+option `sound-tone` it plays a tone and measures itself instead. The images have the guest since `driver-vm-6.18.70-9`.
 
 It is a guest of its own because it can hear the microphone: its Linux is built without any network (`sound.config`), and the
 network guest's has no sound. The program (`tools/driver-vm/sound`) opens the playback device only.

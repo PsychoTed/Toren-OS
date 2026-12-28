@@ -14,6 +14,7 @@ fn main() {
         "activity",
         "scroll-text",
         "package",
+        "music",
     ] {
         raster(&format!("../../assets/dock/{name}.alpha"), name);
     }
@@ -438,7 +439,7 @@ mod apps {
     /// (docs/ABI.md, "Session launcher"). `window` is the reason an app is
     /// launched from the desktop at all, so it must be asked for.
     /// `home` is `picker::GRANT_HOME`, which the kernel never gets.
-    const GRANTS: [(&str, u32); 12] = [
+    const GRANTS: [(&str, u32); 13] = [
         ("window", 0),
         ("settings-read", 1 << 0),
         ("keymap", 1 << 1),
@@ -450,6 +451,7 @@ mod apps {
         ("usage", 1 << 7),
         ("log-read", 1 << 8),
         ("packages", 1 << 9),
+        ("sound", 1 << 10),
         ("home", 1 << 31),
     ];
     /// The one app that may ask the import worker (ADR-0043).
@@ -550,6 +552,7 @@ mod apps {
                     | "activity"
                     | "scroll-text"
                     | "package"
+                    | "music"
             ),
             "{name}: unknown icon {icon}"
         );
