@@ -177,6 +177,8 @@ fn start_module(name: &str, terminal: &crate::mm::tryarc::TryArc<Terminal>, wind
         #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
         grants.extend(crate::virtual_guest::host::wifi_grant());
     }
+    #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+    grants.extend(crate::virtual_guest::host::sound_grant());
     // Without a served disk there is nothing foreign to read: no `foreign` command.
     let foreign = crate::fs::foreign_grant();
     let fsread = foreign.as_ref().and_then(|_| BootModuleGrant::find(crate::fs::FSREAD, "image-fsread", IMAGE_MAX));

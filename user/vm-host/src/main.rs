@@ -17,6 +17,8 @@ mod console;
 #[cfg(any(test, target_os = "none"))]
 mod devices;
 #[cfg(any(test, target_os = "none"))]
+mod feed;
+#[cfg(any(test, target_os = "none"))]
 mod firmware;
 #[cfg(target_os = "none")]
 mod host;
@@ -52,6 +54,18 @@ mod sound;
 #[path = "../../sound-link.rs"]
 #[allow(dead_code)] // shared with the sound guest's program
 mod sound_link;
+#[cfg(any(test, target_os = "none"))]
+mod sound_pipe;
+#[cfg(target_os = "none")]
+#[path = "../../sound-protocol.rs"]
+#[allow(dead_code)] // shared with sound-service and the programs
+mod sound_protocol;
+#[cfg(any(test, target_os = "none"))]
+#[path = "../../sound-ring.rs"]
+#[allow(dead_code)] // shared with sound-service and the programs
+mod sound_ring;
+#[cfg(target_os = "none")]
+mod speaker;
 #[cfg(target_os = "none")]
 mod store;
 #[cfg(target_os = "none")]

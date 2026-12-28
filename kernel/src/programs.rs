@@ -220,6 +220,25 @@ pub(crate) fn start_named(
 }
 
 /// Start any native module with the boot files selected by its launcher.
+/// Waits until `process` ends, and starts it `again`, up to `times` times. Returns when nothing runs any more. `what` it is,
+/// and what is lost then, for the log.
+pub(crate) fn keep_running(
+    what: &str, loss: &str, times: u32, mut process: Arc<Process>, again: &dyn Fn() -> Result<Arc<Process>, StartError>,
+) {
+    for _ in 0..times {
+        let status = process.wait_for_exit();
+        // Its memory comes back before the next one needs as much.
+        drop(process);
+        crate::println!("{what} ended ({status:?}); starting it again");
+        process = match again() {
+            Ok(process) => process,
+            Err(error) => return crate::println!("{what} was not started again: {error:?}; {loss}"),
+        };
+    }
+    let status = process.wait_for_exit();
+    crate::println!("{what} ended ({status:?}); {loss}");
+}
+
 pub fn start_module_with_boot_modules(
     module: &'static Module, args: &str, grants: &[Grant], files: &[BootModuleGrant],
 ) -> Result<Arc<Process>, StartError> {

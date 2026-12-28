@@ -287,6 +287,8 @@ fn launch_compositor(
     // Its panel of Wi-Fi networks, as the shell's `wifi` (docs/DRIVER_VM.md). None without a guest.
     #[cfg(all(target_arch = "x86_64", feature = "hypervisor"))]
     grants.extend(crate::virtual_guest::host::wifi_grant());
+    #[cfg(all(target_arch = "x86_64", feature = "hypervisor"))]
+    grants.extend(crate::virtual_guest::host::sound_grant());
     // The keyboard layout, for that password: as `start_app` tells an app.
     let args = alloc::format!("--managed {}", arch::keymap().code());
     let compositor = launch_display(module, &args, claim, &grants)?;

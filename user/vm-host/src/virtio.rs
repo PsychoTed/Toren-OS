@@ -490,6 +490,21 @@ pub(crate) mod tests {
         assert!(ram.write(base + AVAILABLE + 2, &count.to_le_bytes()));
     }
 
+    /// The length that came back with buffer number `count` of a queue, or 0 if it has not come back.
+    pub(crate) fn used(ram: &Ram, base: u64, count: u16) -> usize {
+        let word = |at: u64| {
+            let mut bytes = [0; 4];
+            assert!(ram.read(base + USED + at, &mut bytes));
+            u32::from_le_bytes(bytes)
+        };
+        let entry = 4 + 8 * u64::from(count.wrapping_sub(1) % 4);
+        if word(0) >> 16 == u32::from(count) {
+            word(entry + 4) as usize
+        } else {
+            0
+        }
+    }
+
     fn device() -> (Transport<1>, Ram) {
         let mut device = Transport::<1>::new(1, 0);
         start::<1>(

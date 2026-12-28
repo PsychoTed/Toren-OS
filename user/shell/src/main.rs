@@ -86,6 +86,7 @@ mod target {
     #[cfg(feature = "test-theme-reader")]
     mod reader_test;
     mod settings;
+    mod sound;
     mod udp;
     mod wifi;
     mod wine;
@@ -358,6 +359,12 @@ mod target {
             run: Shell::wifi,
         },
         Command {
+            names: &["sound", "volume"],
+            usage: Usage::Arg(Msg::ArgSound),
+            help: Msg::HelpSound,
+            run: Shell::sound,
+        },
+        Command {
             names: &["run", "start"],
             usage: Usage::Arg(Msg::ArgProgram),
             help: Msg::HelpRun,
@@ -574,6 +581,8 @@ mod target {
         net: Option<Handle>,
         /// Names the Wi-Fi network to the driver VM, if there is one.
         wifi: Option<Handle>,
+        /// Plays, and sets the volume, if there is a sound controller.
+        sound: Option<Handle>,
         info_buf: Option<info::Buffer>,
         tfs_client: Option<(Handle, u64)>,
         /// The disk's read-only endpoint and the `fsread` image (`foreign`).
@@ -752,6 +761,7 @@ mod target {
                 followed: (toren_settings::Language::Auto, toren_settings::Keymap::Auto),
                 net: startup.capability("net"),
                 wifi: startup.capability("wifi"),
+                sound: startup.capability("sound"),
                 info_buf: info::buffer(),
                 tfs_client,
                 foreign: startup.capability("block-ro"),

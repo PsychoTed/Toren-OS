@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """The sound guest plays on a sound controller that Toren lent it (ADR-0071), and Toren takes the controller back.
 
-    driver_vm_sound.py <QEMU monitor socket> <serial log>
+    driver_vm_sound.py <QEMU monitor socket> <serial log> [play]
+
+With `play` the shell plays through the sound service instead (docs/SOUND.md), and sets the volume.
 
 Exit status 0 if all is well; QEMU is stopped at the end in either case, in the orderly way that ends its recording. How late
 the guest was says nothing here: no hardware virtualization, and other tests beside it.
@@ -22,22 +24,50 @@ WANTED = {
     "the controller is reset": r"PCI 0000:00:1f\.6: reset ok",
     "Toren goes on": r"toren:/>",
 }
+PLAYED = {
+    "the controller is lent": WANTED["the controller is lent"],
+    "the service has the controller": r"sound-service: there is a controller, 480 frames at a time",
+    "the first volume": r"Volume 60 %\n",
+    "the volume is set": r"Volume 100 %\n",
+    "a wrong volume is refused": r"Say how loud from 0 to 100",
+    "sound is turned off": r"Volume 100 %, off\n",
+    "the guest rests after the tone": r"vm-host: sound rests: \d+ played, .*",
+}
+TYPED = ["sound", "sound 100", "sound 101", "sound test", "sound off"]
+KEYS = {" ": "spc", "\n": "ret"}
+
+
+def type_all(monitor):
+    """The service keeps what is played before Linux is ready."""
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.connect(monitor)
+        for line in TYPED:
+            for key in line + "\n":
+                connection.sendall(f"sendkey {KEYS.get(key, key)} 40\n".encode())
+                time.sleep(0.12)
+            time.sleep(1)
 
 
 def main():
     monitor, log = sys.argv[1], Path(sys.argv[2])
-    missing = WANTED
+    play = sys.argv[3:] == ["play"]
+    wanted = PLAYED if play else WANTED
+    typed = not play
+    missing = wanted
     text = ""
     deadline = time.monotonic() + 100
     while missing and time.monotonic() < deadline and "vm-host: FAIL" not in text:
         time.sleep(0.2)
         text = re.sub(rb"\x1b\[[0-9;]*m|\r", b"", log.read_bytes() if log.exists() else b"").decode(errors="replace")
-        missing = {what: line for what, line in WANTED.items() if not re.search(line, text)}
+        if not typed and re.search(PLAYED["the service has the controller"], text) and "toren:/>" in text:
+            typed = True
+            type_all(monitor)
+        missing = {what: line for what, line in wanted.items() if not re.search(line, text)}
     with socket.socket(socket.AF_UNIX) as connection:
         connection.connect(monitor)
         connection.sendall(b"quit\n")
         time.sleep(1)
-    for line in re.findall(r"vm-host: (?:FAIL|sound in).*", text):
+    for line in re.findall(r"vm-host: (?:FAIL|sound in|sound rests).*", text):
         print(line)
     for what in missing:
         print(f"not seen: {what}")
