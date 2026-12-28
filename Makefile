@@ -28,6 +28,7 @@
 #   make changelog-check    checks the changelog fragments (changelog.d/)
 #   make changelog-preview  shows "Unreleased" with the fragments collected
 #   make changelog-release VERSION=0.4  collects the fragments into CHANGELOG.md
+#   make release-prepare VERSION=0.5    the same, and gives the system that version (docs/RELEASE.md)
 
 ARCH       ?= x86_64
 KERNEL_FEATURES ?=
@@ -150,7 +151,7 @@ SYMBOLS := build/symbols/$(or $(TOREN_COMMIT),unknown)
 QEMU_FLAGS := -M q35 -cpu max -m 512M -cdrom $(ISO) -no-reboot
 
 .PHONY: all driver-vm-guest linux-apps user user-sse test-fetch test-packages test-updater update-file installer esp-image kernel kernel-selftest kernel-cases iso iso-selftest iso-hwtest img-hwtest pack-iso test-secure-boot run run-selftest run-uefi run-serial check-arm user-arm test-arm run-arm kernel-lint app-docs test test-build-checks metrics metrics-add \
-        changelog-check changelog-preview changelog-release test-virtual-guest test-virtual-guest-extended test-virtual-guest-restrictions test-virtual-machine \
+        changelog-check changelog-preview changelog-release release-prepare test-virtual-guest test-virtual-guest-extended test-virtual-guest-restrictions test-virtual-machine \
         test-virtual-guest-emulated test-driver-vm test-driver-vm-emulated test-driver-vm-wifi test-driver-vm-wifi-panel test-driver-vm-attack test-driver-vm-sound test-sound-panel clean
 
 all: iso
@@ -316,6 +317,10 @@ define pack_iso
 	   --protective-msdos-label $(1) -o $(2) 2>/dev/null
 endef
 
+# What the programs on an ISO are built from: their licenses are on it as licenses/toren.txt.
+LICENSED := kernel/Cargo.toml $(USER_PROGRAMS:%=user/%/Cargo.toml) user/Cargo.toml apps/Cargo.toml \
+	user/wine-dialogs/ask/Cargo.toml user/wine-dialogs/dll/Cargo.toml $(if $(SECURE_BOOT_KEY),boot/selector/Cargo.toml)
+
 # make_iso <kernel> <iso root directory> <ISO file> <folder for the kernel's symbols>
 define make_iso
 	rm -rf $(2)
@@ -329,10 +334,10 @@ define make_iso
 	cp $(FONT_BOLD) $(2)/boot/user/font-bold.ttf
 	$(if $(WALLPAPER_PNG),cp "assets/wallpaper/$(WALLPAPER_PNG)" $(2)/boot/user/wallpaper.png)
 	$(if $(WALLPAPER_OVERLAY),cp "assets/logo/$(WALLPAPER_OVERLAY)" $(2)/boot/user/overlay.png)
-	$(if $(DRIVER_VM),mkdir -p $(2)/licenses)
+	mkdir -p $(2)/licenses
+	python3 -I tools/licenses.py $(2)/licenses/toren.txt $(ISO_LIMINE) $(LICENSED)
 	$(if $(DRIVER_VM),cp $(addprefix $(DRIVER_VM)/,$(DRIVER_VM_GUEST)) $(2)/boot/user/)
 	$(if $(DRIVER_VM),cp $(DRIVER_VM)/driver-vm-licenses.txt $(2)/licenses/driver-vm.txt)
-	$(if $(LINUX_APPS),mkdir -p $(2)/licenses)
 	$(if $(LINUX_APPS),cp $(LINUX_APPS_BUNDLE) $(2)/boot/user/linux-apps.bundle)
 	$(if $(LINUX_APPS),cp tools/app-bundle/licenses.txt $(2)/licenses/linux-apps.txt)
 	$(call pack_iso,$(2),$(3))
@@ -543,6 +548,13 @@ changelog-preview:
 changelog-release:
 	@test -n "$(VERSION)" || { echo 'Set VERSION, e.g. make changelog-release VERSION=0.4'; exit 2; }
 	tools/changelog.sh release "$(VERSION)" $(DATE)
+
+# The commit that a release is built from: the version that `ver` shows, and its section in CHANGELOG.md.
+release-prepare: changelog-release
+	sed -i '0,/^version = ".*"/s//version = "$(VERSION).0"/' kernel/Cargo.toml
+	cargo update --quiet --offline --manifest-path kernel/Cargo.toml --package kernel
+	git add kernel/Cargo.toml kernel/Cargo.lock
+	@echo "Now write the summary in CHANGELOG.md, under ## [$(VERSION)]: it becomes the text of the release."
 
 clean:
 	cd kernel && cargo clean

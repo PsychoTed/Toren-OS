@@ -1,0 +1,118 @@
+# Builds the ISO of a release and puts it on GitHub as a draft, which only the owner sees (docs/RELEASE.md).
+# Run by hand: Actions > release > Run workflow, with the version. After a try on real computers the owner presses
+# "Publish release" on the draft: what was tried is then exactly what others get, and GitHub makes the tag.
+# Nothing here signs anything, and no key for that is ever in GitHub (ADR-0058).
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version, such as 0.5. The commit has to be prepared for it (docs/RELEASE.md)"
+        required: true
+      commit:
+        description: "Commit on main to build (empty: the newest)"
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  # The apps that come with Toren. Whoever publishes Wine has to publish the source of exactly that version with it
+  # (THIRD_PARTY_NOTICES.md), and nothing collects it yet, so a release is without: the app library has Wine.
+  LINUX_APPS: ""
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      checks: read
+    outputs:
+      commit: ${{ steps.commit.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - name: The commit
+        id: commit
+        env:
+          COMMIT: ${{ inputs.commit }}
+          VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ -n "$COMMIT" ]; then
+            [[ "$COMMIT" =~ ^[0-9a-f]{7,40}$ ]] || { echo "::error::'$COMMIT' is not a commit"; exit 1; }
+            git merge-base --is-ancestor "$COMMIT" "$GITHUB_SHA" || { echo "::error::$COMMIT is not on main"; exit 1; }
+            git checkout --quiet --detach "$COMMIT"
+          fi
+          tools/release-check.sh "$VERSION"
+          commit=$(git rev-parse HEAD)
+          # `qemu` is the check that main requires (test.yml).
+          tested=$(gh api "repos/$GITHUB_REPOSITORY/commits/$commit/check-runs?check_name=qemu&filter=latest" --jq '[.check_runs[].conclusion] | join(" ")')
+          [ "$tested" = success ] || { echo "::error::the tests of $commit have not passed: '${tested:-not run}'"; exit 1; }
+          if git ls-remote --exit-code --tags origin "refs/tags/v$VERSION"; then
+            echo "::error::v$VERSION is released already"; exit 1
+          fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/qemu-build-setup
+      - name: Build the ISO
+        run: make iso LINUX_APPS="$LINUX_APPS"
+      - name: Install it by hand in QEMU, and start what was installed
+        run: |
+          mkdir -p build/test
+          python3 -I tests/install_by_hand.py build/test build/toren-x86_64.iso build/iso_root/boot/kernel \
+            qemu-system-x86_64 -M q35 -cpu max -m 4G -smp 2 -bios /usr/share/ovmf/OVMF.fd
+      - name: Save logs
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: release-logs
+          path: build/test/*.log
+          retention-days: 7
+      - name: What goes into the release
+        env:
+          VERSION: ${{ inputs.version }}
+        run: tools/release-files.sh "$VERSION" dist
+      - name: Hand it to the next job
+        uses: actions/upload-artifact@v6
+        with:
+          name: release
+          path: dist
+          retention-days: 1
+          compression-level: 0
+
+  draft:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: release
+          path: dist
+      - name: Make the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ inputs.version }}
+          COMMIT: ${{ needs.build.outputs.commit }}
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum --check SHA256SUMS.txt)
+          mv dist/notes.md .
+          # Drafts have no tag yet, so a new one never replaces an old one by itself.
+          if gh api "repos/$GH_REPO/releases?per_page=100" --paginate --jq '.[].tag_name' | grep -xF "v$VERSION"; then
+            echo "::error::there is a draft or a release v$VERSION already. Delete the draft first, if it is not to be published"; exit 1
+          fi
+          url=$(gh release create "v$VERSION" --draft --target "$COMMIT" --title "Toren OS $VERSION" --notes-file notes.md dist/*)
+          echo "The draft of Toren OS $VERSION: $url. Try its ISO, then press Edit and Publish release." >> "$GITHUB_STEP_SUMMARY"
