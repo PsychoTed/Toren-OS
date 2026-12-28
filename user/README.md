@@ -296,6 +296,11 @@ cargo test --locked --manifest-path user/Cargo.toml -p net-service
 The kernel starts it at boot; no driver offers a link yet. Its deepest call path fits the 16 KiB
 stack; the largest single frame is 1.2 KiB (release build, 2026-12-22).
 
+## Sound service
+
+`sound-service` ([docs/SOUND.md](../docs/SOUND.md)) mixes what programs play and sets the volume. `sound-protocol.rs` has the calls, `sound-ring.rs` the shared memory, and
+`toren-sound` is the library for programs. `src/mixer.rs` has no unsafe code and no system calls, and its tests run on the host.
+
 ## Pages from the web
 
 `fetch` shows a page over HTTP or HTTPS for the shell command of that name. It has a network capability and nothing else. Two

@@ -287,9 +287,8 @@ to be remembered. While a wired card with a cable carries the traffic, the panel
 
 ## Sound
 
-**Begun:** a second guest that plays on the computer's built-in sound controller. Toren can lend it the controller, and with the boot
-option `sound-tone` it plays a tone and measures itself. Nothing else in Toren uses it yet, and no image has the guest. The plan is
-ADR-0071 ([#1065](https://github.com/PsychoTed/Toren-OS/pull/1065)).
+**Begun:** a second guest that plays on the computer's built-in sound controller what the sound service mixes ([SOUND.md](SOUND.md), ADR-0071). With the boot
+option `sound-tone` it plays a tone and measures itself instead. No image has the guest yet.
 
 It is a guest of its own because it can hear the microphone: its Linux is built without any network (`sound.config`), and the
 network guest's has no sound. The program (`tools/driver-vm/sound`) opens the playback device only.
@@ -357,10 +356,10 @@ clean music down to 5 ms.
 
 * **5 ms works, 1.33 ms does not:** nearly every period is missed, and the controller is started again each time, which is heard as a buzz and ticks.
   In QEMU without hardware virtualization 1.33 ms fails too.
-* **All five misses** came in the first step of a busy run, while the USB driver and the rest of Toren were still starting. The scheduler knows no priorities yet, which is
-  the likely cause (ADR-0071).
+* **All five misses** came in the first step of a busy run, while the USB driver and the rest of Toren were still starting. The scheduler knew no priorities then, which is
+  the likely cause (ADR-0071). It has urgent threads now, and that has not been measured on a real computer yet.
 * **A guest that is ended in the middle of a song** leaves the controller at rest: no more reads that the IOMMU has to stop.
-* Empty places were outside the photographs. Ten minutes at 5 ms have not been tried yet.
+* Empty places were outside the photographs. Ten minutes at 5 ms on the busy computer ended as they should, and John heard no fault. The counters were not read.
 
 ## The guest image
 
