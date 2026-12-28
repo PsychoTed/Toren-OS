@@ -84,6 +84,7 @@ window-trusted-mark = System
 # Eine App ist abgestürzt (DOS-202). { $app } ist ihr Name im Menü.
 app-stopped-unexpectedly = { $app } wurde unerwartet beendet
 
+linux-app-starting = { $app } wird gestartet
 linux-app-running = { $app } läuft bereits
 linux-app-full = { $app } kann nicht starten: Es laufen schon vier installierte Apps
 linux-app-gone = { $app } ist nicht mehr installiert

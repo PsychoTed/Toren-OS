@@ -725,6 +725,7 @@ once for each version of Wine; the others begin as a copy of it (`user/linux-run
 time its program starts. A program gets a copy of its one file, so one that needs other files from its folder does not work from there. Ordinary installers are one file.
 Wine only waits some seconds for its own desktop, and on a slow or busy computer a program would then go on without a window. So Toren starts that desktop first and waits for it, and
 keeps it for a minute more, so that the program has time to begin using it.
+While an installed program starts, the desktop says so until its first window is there (`user/gui-control-server/src/start_note.rs`).
 A program that asks which file to open, or where to save, gets Toren's own file dialog, which starts in the user's Documents, and then that one file (`T:\<number>\<name>`) for as long as it
 runs. It goes for both of Windows' ways to ask, `GetOpenFileName` with `GetSaveFileName` and `IFileOpenDialog` with `IFileSaveDialog`, in 32-bit and 64-bit programs. A small `comdlg32.dll` of our
 own stands before Wine's (`user/wine-dialogs`), and asks through the portal that Linux apps use. Wine's own dialog, which only sees the program's `C:`, still opens where a program asks for

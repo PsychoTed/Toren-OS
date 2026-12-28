@@ -84,6 +84,7 @@ window-trusted-mark = Système
 # Une application a planté (DOS-202). { $app } est son nom dans le menu.
 app-stopped-unexpectedly = { $app } s'est arrêté de manière inattendue
 
+linux-app-starting = { $app } démarre
 linux-app-running = { $app } est déjà en cours d'exécution
 linux-app-full = { $app } ne peut pas démarrer : quatre applis installées sont déjà ouvertes
 linux-app-gone = { $app } n'est plus installé

@@ -174,11 +174,11 @@ impl CommandWindows {
         self.0[slot] = (ticket != 0).then_some((ticket, false));
     }
 
-    /// The window in `slot` shows a frame.
-    pub fn drawn(&mut self, slot: usize) {
-        if let Some((_, drawn)) = &mut self.0[slot] {
-            *drawn = true;
-        }
+    /// The window in `slot` shows a frame. The ticket of its command.
+    pub fn drawn(&mut self, slot: usize) -> Option<u64> {
+        let (ticket, drawn) = self.0[slot].as_mut()?;
+        *drawn = true;
+        Some(*ticket)
     }
 
     pub fn closed(&mut self, slot: usize) {
