@@ -1,12 +1,12 @@
-The driver VM of Toren OS: a small Linux system that runs the drivers of network cards, in a virtual machine.
-It is a separate program and not part of Toren. Its parts, each under its own license, with the texts below:
+The driver VMs of Toren OS: two small Linux systems that run the drivers of network cards and of the sound controller, in
+virtual machines. Each is a separate program and not part of Toren. Its parts, each under its own license, with the texts below:
 
 Linux (one line of a Makefile changed)          GPL-2.0-only with the syscall note
 wpa_supplicant (one line changed)               BSD-3-Clause
 libnl, linked into wpa_supplicant               LGPL-2.1-only
 The GNU C library, linked into wpa_supplicant   LGPL-2.1-or-later and others
 OpenSSL, linked into wpa_supplicant             Apache-2.0
-Our init program (tools/driver-vm/init)         MIT OR Apache-2.0
+Our init programs (tools/driver-vm/init, sound) MIT OR Apache-2.0
   with Rust's standard library and libc crate   MIT OR Apache-2.0
   and the crate ruzstd                          MIT, Copyright (c) 2019 Moritz Borcherding
   and musl                                      MIT, Copyright (C) 2005-2020 Rich Felker, et al.

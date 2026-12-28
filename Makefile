@@ -68,6 +68,8 @@ DRIVER_VM ?= vendor/driver-vm
 DRIVER_VM_GUEST := driver-vm-linux driver-vm-ramdisk
 # What Linux asks for when a card needs it. Guests before driver-vm-6.18.70-5 have none.
 DRIVER_VM_GUEST += $(shell sed -n 's/.* \(driver-vm-firmware\)$$/\1/p' tools/driver-vm/image.txt)
+# The guest for sound (docs/SOUND.md). Those before driver-vm-6.18.70-9 have none.
+DRIVER_VM_GUEST += $(shell sed -n 's/.* \(driver-vm-sound-[a-z]*\)$$/\1/p' tools/driver-vm/image.txt)
 USER_WORKSPACE_PROGRAMS += vm-host
 # The apps that the installer puts on the disk, by their ids on Flathub (tools/app-bundle). They are about 480 MB, so CI leaves
 # them out, and so does `make LINUX_APPS=`.
@@ -124,7 +126,7 @@ boot_conf_config = sed -e 's/^\(    cmdline:.*\)lang=en keymap=us */\1/' -e '/^ 
 # Expand the `# apps` line of every boot entry into one module per app manifest.
 apps_config = awk -v apps="$(APP_PROGRAMS) $(APP_SERVICES)" '/^    \# apps: /{ n = split(apps, a, " "); \
 	for (i = 1; i <= n; i++) print "    module_path: boot():/boot/user/" a[i]; next } 1'
-wallpaper_config = sed $(if $(WALLPAPER_PNG),,-e '/module_path:.*\/wallpaper\.png$$/d' -e '/module_path:.*\/image-decoder$$/d') $(if $(WALLPAPER_OVERLAY),,-e '/module_path:.*\/overlay\.png$$/d') $(if $(DRIVER_VM),,-e '/module_path:.*\/vm-host$$/d' -e '/module_path:.*\/driver-vm-[a-z]*$$/d') $(if $(LINUX_APPS),,-e '/module_path:.*\/linux-apps\.bundle$$/d') $(if $(filter driver-vm-firmware,$(DRIVER_VM_GUEST)),,-e '/module_path:.*\/driver-vm-firmware$$/d') -e ''
+wallpaper_config = sed $(if $(WALLPAPER_PNG),,-e '/module_path:.*\/wallpaper\.png$$/d' -e '/module_path:.*\/image-decoder$$/d') $(if $(WALLPAPER_OVERLAY),,-e '/module_path:.*\/overlay\.png$$/d') $(if $(DRIVER_VM),,-e '/module_path:.*\/vm-host$$/d' -e '/module_path:.*\/driver-vm-[a-z-]*$$/d') $(if $(LINUX_APPS),,-e '/module_path:.*\/linux-apps\.bundle$$/d') $(if $(filter driver-vm-firmware,$(DRIVER_VM_GUEST)),,-e '/module_path:.*\/driver-vm-firmware$$/d') $(if $(filter driver-vm-sound-linux,$(DRIVER_VM_GUEST)),,-e '/module_path:.*\/driver-vm-sound-[a-z]*$$/d') -e ''
 # The target has no vector registers for the compiler: AVX2 code in curve25519-dalek crashes it, and
 # libcrux would build its own (user/toren-tls).
 USER_RUSTFLAGS := -C relocation-model=pic --cfg curve25519_dalek_backend="serial"
