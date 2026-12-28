@@ -6,7 +6,7 @@
 - **Date:** 2026-12-25
 - **Amended:** 2026-12-28, [computers that cannot shield the card](#amendment-computers-that-cannot-shield-the-card). It replaces what sections 3, 5 and 8 say about refusing
 
-Steps 1 to 4 are built and tried in QEMU, for wired cards. Not on real machines.
+Steps 1 to 4 are built and tried in QEMU, for wired cards. On real computers since 2026-12-28, see "Tried" at the end.
 
 ## Context
 
