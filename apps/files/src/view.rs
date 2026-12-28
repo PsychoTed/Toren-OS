@@ -240,6 +240,7 @@ fn commands(files: &Files) -> Commands {
     };
     Commands {
         entry: vec![
+            command(ids::OPEN_WITH, files.may_open_with(), Msg::OpenWith),
             command(start, files.may_start(), Msg::Start),
             command(ids::RENAME, ready && chosen, Msg::Rename).keys(ids::KEYS_RENAME),
             command(ids::CUT, ready && chosen, Msg::Cut).keys(ids::KEYS_CUT),

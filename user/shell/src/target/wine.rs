@@ -8,6 +8,7 @@
 //! | `<id>/data/` | what it sees as its home, with Wine's folder and in that its `C:` |
 //! | `<id>/cache/` | as other apps have it |
 //! | `.old/` | those that the user removed, until their files are gone. |
+//! | `.opens/<ending>` | the shortcut that opens files with that ending, which the user has chosen: its id in the list |
 //! | `.new/` | the same for the `C:` that they all begin as, which Wine makes once for each of its versions |
 //!
 //! The app's first program (`linux-runtime/src/wine.rs`) copies that one to a new program, and reads from its input what to
@@ -22,12 +23,13 @@ use libtoren::{Error, Handle, OwnedHandle, mem_create};
 use linux_image::BundleError;
 use linux_image::places::{HOME, PREFIX, WINDOWS_VERSION};
 use sha2::{Digest, Sha256};
-use toren_gui_proto::installed::{Name, WINDOWS};
+use toren_gui_proto::installed::{Ending, ID, Name, WINDOWS};
 
 pub(super) const FOLDER: &str = "/user/apps/windows";
 /// No id begins with a point.
 pub(super) const NEW: &str = ".new";
 const OLD: &str = ".old";
+const OPENS: &str = ".opens";
 const DATA: &str = "data";
 const ABOUT: &str = "about";
 const DRIVE: &str = "drive_c";
@@ -453,16 +455,42 @@ impl Programs {
                     break;
                 };
                 let id = text(format_args!("{WINDOWS}{}/{}", own.as_str(), path.as_str()))?;
-                let name = path.as_str().rsplit('/').next().unwrap_or_default();
-                let name = name.rsplit_once('.').map_or(name, |(name, _)| name);
-                if id.as_str().len() <= toren_gui_proto::installed::ID
-                    && let Some(name) = Name::clean(name)
+                if id.as_str().len() <= ID
+                    && let Some(name) = name_of(path.as_str())
                 {
                     return Ok(Some((program << SHORTCUTS | (number + 1), id, name)));
                 }
             }
         }
         Ok(None)
+    }
+
+    /// The id of the program that the user has chosen for files with this ending, and its name. `None` also if it is gone.
+    #[inline(never)]
+    pub(super) fn opener(&self, ending: Ending) -> Result<Option<(Arguments, Name)>, Failed> {
+        let path = text(format_args!("{OPENS}/{}", ending.as_str()))?;
+        let Some(file) = self.walk(self.root, path.as_str())? else {
+            return Ok(None);
+        };
+        let mut id = [0; ID];
+        let len = self.head(file.node, &mut id)?;
+        let id = core::str::from_utf8(&id[..len]).unwrap_or_default();
+        let name = name_of(id).filter(|_| self.installed(id).is_ok());
+        name.map(|name| Ok((text(format_args!("{id}"))?, name)))
+            .transpose()
+    }
+
+    /// From now on this program opens files with this ending, or none does.
+    #[inline(never)]
+    pub(super) fn set_opener(&self, ending: Ending, id: Option<&str>) -> Result<(), Failed> {
+        let folder = self.folder(self.root, OPENS)?;
+        let ending = ending.as_str();
+        if self.look(folder, ending)?.is_some() {
+            self.remove(folder, ending)?;
+        }
+        let Some(id) = id else { return Ok(()) };
+        let file = self.create(folder, ending, protocol::KIND_FILE)?;
+        self.write(file, 0, id.as_bytes())
     }
 
     /// The icon of an id from [`Self::next`], as it is in the program's file, in memory, and how long it is.
@@ -546,6 +574,12 @@ fn shortcut_of(id: &str) -> Result<(&str, &str), Failed> {
     let parts = id.strip_prefix(WINDOWS).and_then(|id| id.split_once('/'));
     let parts = parts.filter(|(program, path)| !program.starts_with('.') && is_shortcut(path));
     parts.ok_or(Failed::File(protocol::ERR_NOT_FOUND))
+}
+
+/// What the user knows a shortcut by.
+fn name_of(path: &str) -> Option<Name> {
+    let name = path.rsplit('/').next().unwrap_or_default();
+    Name::clean(name.rsplit_once('.').map_or(name, |(name, _)| name))
 }
 
 /// A file of a program that is read in many places, a few bytes in each. It keeps the last part that it read.

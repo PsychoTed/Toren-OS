@@ -1851,11 +1851,10 @@ fn find(files: &mut impl Files, path: &[&[u8]]) -> Result<Node, HostError> {
         let (folder, before) = found?;
         found = files.lookup(folder, name);
         // The rest of the way in one request leads to the same place, from each folder.
-        if let Ok(walk) = files.walk(folder, None, &path[i..=i]) {
-            assert_eq!(walk.folder, before);
-            assert_eq!(walk.missing, found == Err(HostError::NotFound));
-            assert_eq!(walk.found.first(), found.as_ref().ok());
-        }
+        let walk = files.walk(folder, None, &path[i..=i]).unwrap();
+        assert_eq!(walk.folder, before);
+        assert_eq!(walk.missing, found == Err(HostError::NotFound));
+        assert_eq!(walk.found.first(), found.as_ref().ok());
     }
     if let (Ok(last), true) = (&found, path.len() > 1) {
         let walk = files.walk(root, None, path).unwrap();
@@ -2063,15 +2062,20 @@ fn picks_go_to_the_app_that_has_the_key() {
     let (shared, mut app) = an_app();
     let mut other = open(&shared, 1);
     let start = |id: usize, key: &[u8]| request(&shared, id, TREE_PICKS, &[key]);
+    // One for the desktop's worker and one for the app's service, and no more.
+    assert_eq!(start(0, &KEY), refused(ERR_EXISTS));
+    assert_eq!(start(0, &[7; 16]), (TREE_PICKS, vec![]));
     assert_eq!(start(0, &[8; 16]), refused(ERR_EXISTS));
-    assert_eq!(start(1, &KEY), refused(ERR_EXISTS));
+    for taken in [&KEY[..], &[7; 16]] {
+        assert_eq!(start(1, taken), refused(ERR_EXISTS));
+    }
     assert_eq!(start(1, &KEY[1..]), refused(ERR_MALFORMED));
     assert_eq!(find(&mut other, &[PICKED]), Err(HostError::NotFound));
     let badge = grant(&shared, b"/film", RIGHT_READ);
     for key in [&[8; 16][..], &KEY[1..], &[]] {
         assert_eq!(bring(&shared, badge, key), Err(ERR_NOT_FOUND));
     }
-    bring(&shared, badge, &KEY).unwrap();
+    assert_eq!(bring(&shared, badge, &KEY), bring(&shared, badge, &[7; 16]));
     let file = find(&mut app, &[PICKED, b"1", b"film"]).unwrap();
     assert_eq!(other.metadata(file), Err(HostError::NotFound));
     let folder = grant(&shared, b"/linux", RIGHT_READ);

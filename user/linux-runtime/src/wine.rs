@@ -58,7 +58,8 @@ echo "$1" > "$HOME/.wine/toren-version"
 
 /// Start a Windows program in its own `C:`. `W:` is Wine's own folder with its parts ([`PARTS`]): it only finds Mono there through a
 /// drive, which `Z:` is elsewhere. The desktop's worker (`user/shell/src/target/wine.rs`) says in a line for each start
-/// where the file is: the first one is there from the start, and more come while programs run. `$1`: Wine's version. A newer one
+/// where the file is: the first one is there from the start, and more come while programs run. After a tab
+/// it can have the number of a folder in `/picked`, with a file for the program to open. `$1`: Wine's version. A newer one
 /// brings the `C:` up to date first.
 ///
 /// Wine has a desktop, a program of its own that all windows need. The first program with a window makes Wine start it, but only
@@ -79,9 +80,15 @@ if [ "$(cat "$HOME/.wine/toren-version")" != "$1" ]; then
 fi
 dialogs
 starts=$(mktemp -d)
+tab=$(printf '\t')
 start() {
     mark=$(mktemp -p "$starts")
-    cd "${1%/*}" && wine start /wait /unix "$1"
+    program=${1%%$tab*}
+    number=${1#"$program"}
+    number=${number#?}
+    set -- "$program"
+    [ -z "$number" ] || set -- "$program" "T:\\$number\\$(ls -A "/picked/$number")"
+    cd "${program%/*}" && wine start /wait /unix "$@"
     sleep 60
     rm "$mark"
 }

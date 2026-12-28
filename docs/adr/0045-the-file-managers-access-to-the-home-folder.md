@@ -46,6 +46,13 @@ Three ways were considered. John chose the first.
    neither name an app nor pass it anything. The powerbox grants the file to that app, read only, and
    refuses the apps' data and the trash. A name can lie, so the app checks the content itself and says when
    it is something else. Without an app for the type, Files says so (GUI-172, issue #759).
+   - **Windows programs** (John, 2026-12-27) open documents too. They have no manifest, so the user is the one who
+     says which: "Open with…" in the menu of a file, or a double click on a type that no app is known for, has the
+     desktop ask in the Apps menu, and the answer is remembered for the type. Toren's own app for the type is among
+     the answers. The compositor asks, so Files still only sends the path, and hears nothing of the choice.
+   - Such a program gets that one file as if the user had picked it in its own dialog, until it has ended, and it may
+     change it: a document that cannot be saved is no use in an editor. If the user turned changing files off for the
+     program or for Files, it can only read. What the choice is remembered in (`/user/apps/windows/.opens`) no program can reach.
 8. **Starting a program from Files.** An installed app starts from the Apps menu, not from here. A Linux program
    that is not installed starts locked in: no network and none of the user's files, except those the user
    picks for it in the dialog (which Linux programs cannot do yet). The sandbox is the protection. A question before such

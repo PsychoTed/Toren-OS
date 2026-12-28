@@ -19,7 +19,7 @@ pub mod toolkit;
 use libtoren::wire::{DecodeError, HEADER_SIZE, Packet, header};
 
 pub const PROTOCOL: u16 = 2;
-pub const VERSION: u16 = 22;
+pub const VERSION: u16 = 23;
 /// The largest message in either direction: a pick request (three words,
 /// a name, a filter label and an extension list).
 pub const MAX_ENCODED: usize = HEADER_SIZE
@@ -535,7 +535,7 @@ impl ClientMessage {
                     event: ClientEvent::GetOutput { index },
                 })
             }
-            35..=38 | 44 | 47 | 51 | 52 | 55 => {
+            35..=38 | 44 | 47 | 51 | 52 | 55 | 56 => {
                 let kind = PickKind::from_op(packet.op).ok_or(DecodeError::Operation)?;
                 let (generation, request) = pick::decode_request(kind, packet.payload)?;
                 Ok(Self {

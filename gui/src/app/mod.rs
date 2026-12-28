@@ -230,6 +230,9 @@ pub enum Task {
     /// and none of the user's files. The system asks the user first, and says
     /// itself how it went. Otherwise as [`Task::OpenInApp`], also the answer.
     StartFile(String),
+    /// Open the file at this path in an app that the user chooses, which the system asks for and remembers for files of that
+    /// type. Otherwise as [`Task::OpenInApp`], also the answer.
+    OpenWith(String),
 }
 
 /// An application.
@@ -1082,36 +1085,29 @@ impl<A: App> Ui<A> {
             Task::ScrollTo(id, row) => self.scroll(&WidgetKey::Id(id), row),
             Task::OpenFile(open) => self.ask_file(false, open.write, String::new(), open.filter),
             Task::SaveFile(save) => self.ask_file(true, true, save.name, save.filter),
-            Task::OpenInApp(path) => self.ask_open(path, false),
-            Task::StartFile(path) => self.ask_open(path, true),
+            Task::OpenInApp(name) => self.ask(WantedPick {
+                in_app: true,
+                name,
+                ..WantedPick::NONE
+            }),
+            Task::StartFile(name) => self.ask(WantedPick {
+                start: true,
+                name,
+                ..WantedPick::NONE
+            }),
+            Task::OpenWith(name) => self.ask(WantedPick {
+                choose: true,
+                name,
+                ..WantedPick::NONE
+            }),
             task @ (Task::OpenHome | Task::OpenSystem) => self.ask(WantedPick {
                 home: matches!(task, Task::OpenHome),
                 system: matches!(task, Task::OpenSystem),
-                in_app: false,
-                start: false,
-                save: false,
-                write: false,
-                name: String::new(),
-                label: String::new(),
-                extensions: &[],
+                ..WantedPick::NONE
             }),
             Task::None => {}
         }
         self.refocus();
-    }
-
-    fn ask_open(&mut self, name: String, start: bool) {
-        self.ask(WantedPick {
-            home: false,
-            system: false,
-            in_app: !start,
-            start,
-            save: false,
-            write: false,
-            name,
-            label: String::new(),
-            extensions: &[],
-        });
     }
 
     fn ask_file(&mut self, save: bool, write: bool, name: String, filter: Option<FileFilter>) {
@@ -1119,15 +1115,12 @@ impl<A: App> Ui<A> {
             (filter.label.resolve(&self.localizer), filter.extensions)
         });
         self.ask(WantedPick {
-            home: false,
-            system: false,
-            in_app: false,
-            start: false,
             save,
             write,
             name,
             label,
             extensions,
+            ..WantedPick::NONE
         });
     }
 
@@ -1146,7 +1139,7 @@ impl<A: App> Ui<A> {
                 self.pick = Pick::Open {
                     home: wanted.home,
                     system: wanted.system,
-                    in_app: wanted.in_app || wanted.start,
+                    in_app: wanted.in_app || wanted.start || wanted.choose,
                 };
                 Some(wanted)
             }

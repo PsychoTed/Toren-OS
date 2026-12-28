@@ -104,6 +104,8 @@ pub enum Msg {
     SystemOpened(Result<Home, PickError>),
     /// The app for a file starts, or why not.
     OpenedInApp(Result<(), PickError>),
+    /// Open the selected file in an app that the user chooses, which the system asks for.
+    OpenWith,
     /// Start the selected file as a program, after a question by the system.
     Start,
     /// Ask for the home again.
@@ -952,6 +954,11 @@ impl Files {
         }
     }
 
+    /// The selected entry is a file that an app could open, which a program for Windows is not: it starts.
+    pub fn may_open_with(&self) -> bool {
+        self.may_start() && !self.may_start_in_wine()
+    }
+
     /// The selected entry is a file that could be a program. Only starting it tells whether it is one.
     pub fn may_start(&self) -> bool {
         let entry = self.selected.and_then(|index| self.entries.get(index));
@@ -1055,6 +1062,10 @@ impl App for Files {
             Msg::Start if self.may_start() => {
                 let index = self.selected.unwrap_or_default();
                 return self.open_with(index, Task::StartFile);
+            }
+            Msg::OpenWith if self.may_open_with() => {
+                let index = self.selected.unwrap_or_default();
+                return self.open_with(index, Task::OpenWith);
             }
             Msg::OpenedInApp(Ok(())) => self.notice = None,
             Msg::OpenedInApp(Err(why)) => self.not_opened(why),
@@ -1255,6 +1266,7 @@ impl App for Files {
             }
             // A command that cannot be used now.
             Msg::NewFolder
+            | Msg::OpenWith
             | Msg::Start
             | Msg::Rename
             | Msg::Remove

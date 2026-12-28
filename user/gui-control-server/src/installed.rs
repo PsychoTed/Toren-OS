@@ -2,7 +2,7 @@
 //! The installed Linux programs that the Apps menu shows (ADR-0065).
 #![forbid(unsafe_code)]
 
-use toren_gui_proto::installed::{ID, NAME, Name, Outcome, own_id};
+use toren_gui_proto::installed::{ID, NAME, Name, Outcome, WINDOWS, own_id};
 
 /// The most apps in the menu.
 pub const MOST: usize = 256;
@@ -147,6 +147,11 @@ impl List {
         self.len
     }
 
+    /// Whether there is a Windows program among them.
+    pub fn has_programs(&self) -> bool {
+        (0..self.len()).any(|app| self.id(app).starts_with(WINDOWS))
+    }
+
     pub fn id(&self, index: usize) -> &str {
         let app = self.apps[..self.len].get(index);
         app.map_or("", |app| id_in(&self.text, app))
@@ -203,6 +208,8 @@ impl AppId {
 pub struct Started {
     /// The latest starts: the ticket that an app's windows come with, and its id. Ticket 0 is nobody's.
     apps: [(u64, AppId); 8],
+    /// Which of them have ended, or never ran: a bit each.
+    ended: u8,
     next: usize,
     /// The ticket of each window.
     windows: [u64; 8],
@@ -211,6 +218,7 @@ pub struct Started {
 impl Started {
     pub const EMPTY: Self = Self {
         apps: [(0, AppId::EMPTY); 8],
+        ended: 0,
         next: 0,
         windows: [0; 8],
     };
@@ -230,6 +238,7 @@ impl Started {
             |&place: &usize| !self.windows.contains(&self.apps[place].0) || self.apps[place].0 == 0;
         if let Some(place) = places.into_iter().find(free) {
             self.apps[place] = (ticket, AppId::new(own_id(id)));
+            self.ended &= !(1 << place);
             self.next = (place + 1) % self.apps.len();
         }
     }
@@ -250,6 +259,22 @@ impl Started {
         let id = latest.1;
         let same = self.apps.iter().filter(|app| app.1.as_str() == id.as_str());
         same.map(|app| app.0).max().filter(|&ticket| ticket != 0)
+    }
+
+    /// The app whose windows come with this ticket has ended, or did not start.
+    pub fn ended(&mut self, ticket: u64) {
+        if let Some(place) = self.apps.iter().position(|app| app.0 == ticket) {
+            self.ended |= 1 << place;
+        }
+    }
+
+    /// The ticket of an app that runs, which it gets the files that the user gives it with.
+    pub fn running(&self, id: &str) -> Option<u64> {
+        let apps = self.apps.iter().enumerate();
+        let own = apps.filter(|(place, app)| {
+            app.0 != 0 && self.ended & (1 << place) == 0 && app.1.as_str() == own_id(id)
+        });
+        own.map(|(_, app)| app.0).max()
     }
 
     /// The id of the app that was started last.
@@ -322,6 +347,35 @@ mod tests {
         assert_eq!(removal_message(Outcome::Files), "linux-app-not-removed");
         // Nothing to say about a start.
         assert_eq!(message(Outcome::Removed), None);
+    }
+
+    #[test]
+    fn an_app_that_runs_is_known_by_its_ticket() {
+        let mut started = Started::EMPTY;
+        assert_eq!(started.running("windows.a"), None);
+        started.start(3, "windows.a/x");
+        started.start(4, "windows.b/x");
+        assert_eq!(started.running("windows.a/y"), Some(3));
+        started.ended(3);
+        started.ended(77);
+        assert_eq!(started.running("windows.a"), None);
+        assert_eq!(started.running("windows.b"), Some(4));
+        // It starts again, in the same place or in another.
+        for ticket in 5..20 {
+            started.start(ticket, "windows.a/x");
+            assert_eq!(started.running("windows.a"), Some(ticket));
+            started.ended(ticket);
+        }
+    }
+
+    #[test]
+    fn a_list_knows_whether_it_has_windows_programs() {
+        let mut list = Box::new(List::EMPTY);
+        assert!(!list.has_programs());
+        list.add("org.kde.windows.Zoo", &name("Zoo"));
+        assert!(!list.has_programs());
+        list.add("windows.a/A", &name("A"));
+        assert!(list.has_programs());
     }
 
     #[test]

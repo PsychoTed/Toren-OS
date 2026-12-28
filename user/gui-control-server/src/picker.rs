@@ -71,13 +71,32 @@ impl Texts {
 const GONE: usize = 16;
 
 /// A file that Files asked to open in the app for its type (`OpenInApp`),
-/// until that app's window is there or the start failed.
+/// or in one that the user chooses (`OpenWith`), until that app's window is
+/// there, or the powerbox has the job for a Windows program, or the start
+/// failed.
 struct Opening {
     texts: Texts,
-    /// The app to start, in `APPS`.
-    index: usize,
-    /// The app that asked.
-    from: &'static str,
+    step: Step,
+    /// The window that asked, and its app.
+    client: u64,
+    from: AppIdentity,
+}
+
+/// What is next for a file to open.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Step {
+    /// Look whether the user has chosen a Windows program for files like this.
+    Look,
+    /// The worker looks for it.
+    Looks,
+    /// Get the list of programs, to ask the user.
+    List,
+    /// The worker makes the list.
+    Lists,
+    /// The Apps menu asks the user.
+    Asks,
+    /// Start this one of Toren's apps, in `APPS`.
+    Start(usize),
 }
 
 /// Launch grant bits (docs/ABI.md, "Session launcher"), from `app.conf`.
@@ -168,6 +187,14 @@ pub struct Job {
     pub chosen: u8,
 }
 
+impl Job {
+    /// The ticket of the Windows program that the file is for, which has no
+    /// window that it goes to. `None` for one of Toren's apps.
+    pub fn ticket(&self) -> Option<u64> {
+        self.id.is_empty().then_some(self.app & !(1 << 63))
+    }
+}
+
 /// A dialog window to take away: its pick ended before the powerbox
 /// closed it. The serial tells it apart from a later window in the slot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -191,6 +218,8 @@ pub struct Picker {
     /// The worker that starts Linux programs is there, and does not start one
     /// from a file now.
     can_start: bool,
+    /// That worker is there: it knows the Windows programs.
+    has_programs: bool,
 }
 
 impl Picker {
@@ -207,6 +236,7 @@ impl Picker {
             pages: [None; PAGES],
             opening: None,
             can_start: false,
+            has_programs: false,
         }
     }
 
@@ -367,9 +397,11 @@ impl Picker {
         let allowed = match request.kind {
             // An installed app has its own folder already.
             PickKind::AppData => app.is_some_and(|app| !app.is_installed()),
-            PickKind::Home | PickKind::System | PickKind::OpenInApp | PickKind::StartFile => {
-                grants & GRANT_HOME != 0
-            }
+            PickKind::Home
+            | PickKind::System
+            | PickKind::OpenInApp
+            | PickKind::OpenWith
+            | PickKind::StartFile => grants & GRANT_HOME != 0,
             _ => grants & GRANT_FILES != 0 && (!needs_rw || grants & GRANT_FILES_RW != 0),
         };
         if !allowed || (request.kind.needs_input() && !input_recent) {
@@ -394,11 +426,12 @@ impl Picker {
                 return Err(Rejection::Unavailable);
             }
         }
-        if request.kind == PickKind::OpenInApp {
+        if matches!(request.kind, PickKind::OpenInApp | PickKind::OpenWith) {
             if self.opening.is_some() {
                 return Err(Rejection::PickerBusy);
             }
-            if crate::apps::opener(self.staged.get().name).is_none() {
+            let own = crate::apps::opener(self.staged.get().name);
+            if own.is_none() && !self.has_programs {
                 return Err(Rejection::NoApp);
             }
         }
@@ -410,9 +443,55 @@ impl Picker {
         self.can_start = can;
     }
 
-    /// The app to start for a file from Files, in `APPS`.
-    pub fn opening(&self) -> Option<usize> {
-        self.opening.as_ref().map(|opening| opening.index)
+    /// Whether there may be Windows programs. Without them Toren's own app opens a file, or none does, and
+    /// nobody is asked.
+    pub fn set_has_programs(&mut self, has: bool) {
+        self.has_programs = has;
+    }
+
+    /// What is next for a file from Files, with its path.
+    pub fn opening(&self) -> Option<(Step, &str)> {
+        let opening = self.opening.as_ref()?;
+        Some((opening.step, opening.texts.get().name))
+    }
+
+    pub fn set_step(&mut self, step: Step) {
+        if let Some(opening) = &mut self.opening {
+            opening.step = step;
+        }
+    }
+
+    /// A Windows program opens it, whose windows come with `ticket`: the
+    /// powerbox has the file for it. The desktop's worker brings it there
+    /// (`Compositor::take_program`). False: there is no room.
+    pub fn open_in_program(&mut self, ticket: u64) -> bool {
+        let Some(opening) = self.opening.take() else {
+            return false;
+        };
+        let program = AppIdentity::installed(ticket);
+        let request = PickRequest::open_in_app();
+        self.give(opening.client, program, &opening, request)
+    }
+
+    /// Give the file of `opening` to `app`, as a pick of its own.
+    fn give(
+        &mut self,
+        client: u64,
+        app: AppIdentity,
+        opening: &Opening,
+        request: PickRequest,
+    ) -> bool {
+        // The compositor's word for who asked, whatever that app sent.
+        let mut texts = Texts::NONE;
+        texts.store(&PickTexts {
+            label: opening.from.id,
+            ..opening.texts.get()
+        });
+        let index = self.add(client, app, request);
+        if let Some(index) = index {
+            self.texts[index] = texts;
+        }
+        index.is_some()
     }
 
     /// That app could not start: the file goes nowhere.
@@ -426,30 +505,26 @@ impl Picker {
         let Some(opening) = self.opening.take() else {
             return;
         };
-        self.staged = opening.texts;
-        let request = PickRequest::open_in_app();
-        if let Some(index) = self.add(client, app, request) {
-            // The compositor's word for who asked, whatever that app sent.
-            let mut texts = Texts::NONE;
-            texts.store(&PickTexts {
-                label: opening.from,
-                ..self.texts[index].get()
-            });
-            self.texts[index] = texts;
-        }
+        self.give(client, app, &opening, PickRequest::open_in_app());
     }
 
     /// Record an admitted pick after its `PickStarted` was delivered,
     /// with the texts staged by [`Self::stage_texts`].
-    /// For `OpenInApp` the app for the file must start first ([`Self::opened`]).
+    /// For `OpenInApp` and `OpenWith` the app for the file must be found and
+    /// started first ([`Self::opening`]).
     pub fn start(&mut self, client: u64, app: AppIdentity, request: PickRequest) -> Option<u64> {
-        if request.kind == PickKind::OpenInApp {
+        if matches!(request.kind, PickKind::OpenInApp | PickKind::OpenWith) {
             let texts = core::mem::replace(&mut self.staged, Texts::NONE);
-            let index = crate::apps::opener(texts.get().name)?;
+            let step = match crate::apps::opener(texts.get().name) {
+                Some(index) if !self.has_programs => Step::Start(index),
+                _ if request.kind == PickKind::OpenWith => Step::List,
+                _ => Step::Look,
+            };
             self.opening = Some(Opening {
                 texts,
-                index,
-                from: app.id,
+                step,
+                client,
+                from: app,
             });
             return None;
         }
@@ -901,7 +976,11 @@ mod tests {
         assert_eq!(picker.start(1, files, open), None);
         // Nothing for the powerbox before the other app runs.
         assert!(picker.next_undispatched(true).is_none());
-        assert_eq!(picker.opening(), crate::apps::opener("a.png"));
+        let viewer = crate::apps::opener("a.png").unwrap();
+        assert_eq!(
+            picker.opening(),
+            Some((Step::Start(viewer), "Photos/a.png"))
+        );
         picker.stage_texts(&path("b.png"));
         assert_eq!(
             picker.admit(1, Some(files), true, &open),
@@ -924,6 +1003,54 @@ mod tests {
         assert!(picker.mark_chosen(job.serial) && !picker.mark_chosen(job.serial));
         picker.close_window(2);
         assert!(picker.job(own).is_none() && picker.job(job.serial).is_none());
+    }
+
+    #[test]
+    fn a_file_for_a_windows_program_goes_to_the_desktop() {
+        let mut picker = connected();
+        let files = AppIdentity {
+            grants: GRANT_HOME,
+            id: "files",
+            ..EDITOR
+        };
+        let (open, with) = (PickRequest::open_in_app(), PickRequest::open_with());
+        for (request, name, has_programs, step) in [
+            // Without programs there is nothing to choose from.
+            (open, "a.xyz", false, None),
+            (with, "a.xyz", false, None),
+            (open, "a", true, Some(Step::Look)),
+            (open, "a.png", true, Some(Step::Look)),
+            (with, "a.png", true, Some(Step::List)),
+        ] {
+            picker.set_has_programs(has_programs);
+            let texts = PickTexts {
+                name,
+                ..PickTexts::NONE
+            };
+            picker.stage_texts(&texts);
+            let admitted = picker.admit(1, Some(files), true, &request);
+            assert_eq!(admitted.is_ok(), step.is_some(), "{name}");
+            let Some(step) = step else { continue };
+            assert_eq!(picker.start(1, files, request), None);
+            assert_eq!(picker.opening(), Some((step, name)));
+            for next in [Step::Looks, Step::Lists, Step::Asks] {
+                picker.set_step(next);
+                assert_eq!(picker.opening(), Some((next, name)));
+            }
+            assert!(picker.next_undispatched(true).is_none());
+            assert!(picker.open_in_program(5));
+            assert_eq!(picker.opening(), None);
+            let job = picker.next_undispatched(false).unwrap();
+            assert_eq!((job.ticket(), job.request), (Some(5), open));
+            assert_eq!(job.app, AppIdentity::installed(5).instance);
+            let texts = picker.texts(job.serial).unwrap();
+            assert_eq!((texts.name, texts.label), (name, "files"));
+            picker.end(job.serial);
+        }
+        assert!(!picker.open_in_program(5));
+        // One of Toren's apps has a window that the file goes to.
+        picker.start(1, files, OPEN);
+        assert_eq!(picker.next_undispatched(true).unwrap().ticket(), None);
     }
 
     #[test]

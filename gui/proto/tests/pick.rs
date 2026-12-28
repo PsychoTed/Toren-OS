@@ -66,6 +66,7 @@ fn every_pick_kind_roundtrips_with_its_own_op() {
             texts("/system/assets/a.png", "", ""),
         ),
         (PickRequest::start_file(), texts(&path, "", "")),
+        (PickRequest::open_with(), texts(&path, "", "")),
         (PickRequest::system(), PickTexts::NONE),
         (PickRequest::home(), PickTexts::NONE),
         (PickRequest::home(), texts("documents", "", "")),
@@ -400,6 +401,8 @@ fn a_file_for_another_app_is_a_plain_path() {
     );
     // No dialog, but still only in answer to the user.
     assert!(!open.kind.shows_dialog() && open.kind.needs_input());
+    let with = PickRequest::open_with();
+    assert!(!with.kind.shows_dialog() && with.kind.needs_input());
     // A program from a file asks first.
     let start = PickRequest::start_file();
     assert!(!start.valid(&PickTexts::NONE) && start.kind.shows_dialog());

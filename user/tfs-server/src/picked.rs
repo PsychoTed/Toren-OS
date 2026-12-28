@@ -23,13 +23,15 @@ use tfs::fs::ObjKind;
 
 /// The number of the folder with the picks, and after it those of the folders in it. The disk's objects count up from 1.
 const FOLDER: u64 = 1 << 55;
+/// One for the desktop's worker, which brings files that an app is started with, and one for the app's own service.
+const MAX_KEYS: usize = 2;
 /// Picks of one app while it runs.
 pub const MAX_PICKS: usize = 4096;
 
 /// One app's picks.
 pub(super) struct Picks {
-    /// Only who knows it can bring files here.
-    key: [u8; 16],
+    /// Only who knows one can bring files here.
+    keys: Vec<[u8; 16]>,
     /// What is in each folder: the file, and its name when it was picked.
     folders: Vec<(u64, Vec<u8>)>,
     /// The grants of each file, the latest last: the user can pick one twice, once to be read and once to be written. One
@@ -38,7 +40,8 @@ pub(super) struct Picks {
 }
 
 impl Picks {
-    fn is_folder(node: u64) -> bool {
+    /// Whether it is one of those that are not on the disk.
+    pub(super) fn is_folder(node: u64) -> bool {
         node >= FOLDER
     }
 }
@@ -48,15 +51,16 @@ impl<D: BlockDevice> Service<D> {
     pub(super) fn start_picks(&mut self, id: usize, key: &[u8]) -> Result<(), Code> {
         let key = *key.as_array().ok_or(ERR_MALFORMED)?;
         let mut picks = self.trees.list.values().filter_map(|t| t.picks.as_ref());
-        if picks.any(|picks| picks.key == key) {
+        if picks.any(|picks| picks.keys.contains(&key)) {
             return Err(ERR_EXISTS);
         }
         let picks = &mut self.tree(id)?.picks;
         match picks {
-            Some(_) => return Err(ERR_EXISTS),
+            Some(picks) if picks.keys.len() >= MAX_KEYS => return Err(ERR_EXISTS),
+            Some(picks) => picks.keys.push(key),
             None => {
                 *picks = Some(Picks {
-                    key,
+                    keys: [key].into(),
                     folders: Vec::new(),
                     files: BTreeMap::new(),
                 });
@@ -81,7 +85,7 @@ impl<D: BlockDevice> Service<D> {
             .values_mut()
             .filter_map(|t| t.picks.as_mut());
         let picks = picks
-            .find(|picks| picks.key[..] == *key)
+            .find(|picks| picks.keys.iter().any(|own| own[..] == *key))
             .ok_or(ERR_NOT_FOUND)?;
         let folder = match picks
             .folders
