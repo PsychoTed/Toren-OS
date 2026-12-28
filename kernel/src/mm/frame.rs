@@ -372,6 +372,27 @@ impl Buddy {
         Some(self.take_block(self.heads[LOW][k], k, order, account))
     }
 
+    /// `count` free blocks of the largest size in a row, wholly below page `end`. The first one's page.
+    fn alloc_run(&mut self, count: u64, end: u64, account: Account) -> Option<u64> {
+        const BLOCK: u64 = 1 << MAX_ORDER;
+        if !self.can_spare(count * BLOCK, account) {
+            return None;
+        }
+        let end = self.frames.min(end) / BLOCK;
+        let mut run = 0;
+        for block in 0..end {
+            run = if self.meta(block * BLOCK) == MAX_ORDER as u8 { run + 1 } else { 0 };
+            if run == count {
+                let first = block + 1 - count;
+                for block in first..=block {
+                    self.take_block(block * BLOCK, MAX_ORDER, MAX_ORDER, account);
+                }
+                return Some(first * BLOCK);
+            }
+        }
+        None
+    }
+
     fn take_block(&mut self, pfn: u64, mut k: usize, order: usize, account: Account) -> u64 {
         self.remove(k, pfn);
         while k > order {
@@ -789,6 +810,13 @@ pub fn alloc_dma32(account: Account, order: usize) -> Option<PhysicalBlock> {
     // SAFETY: the allocator owns the entire block and has not published it.
     unsafe { core::ptr::write_bytes(phys_to_virt(phys), 0, (PAGE_SIZE << order) as usize) };
     Some(PhysicalBlock { phys, order: order as u8 })
+}
+
+/// `pages` of memory in one piece, all of it below the address `below`. It is never given back, and not zeroed. For the
+/// start, before the memory is in small pieces.
+#[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+pub fn set_aside(pages: u64, below: u64) -> Option<u64> {
+    Some(BUDDY.lock().alloc_run(pages.div_ceil(1 << MAX_ORDER), below / PAGE_SIZE, Account::Kernel)? * PAGE_SIZE)
 }
 
 /// En nollställd sida.

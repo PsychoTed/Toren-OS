@@ -182,17 +182,21 @@ pub enum DriverNote {
     Faulted { vector: u8, rip: u64, address: Option<u64> },
     /// The driver was stopped for a bad syscall return address.
     BadReturn,
-    /// A network card that no virtual machine can have (ADR-0067), and who stands in the way.
+    /// A network card that no virtual machine can have (ADR-0067).
     #[cfg(target_arch = "x86_64")]
     NotLent(NotLent, Option<(u16, u8, u8, u8)>, Option<Step>),
 }
 
-/// Why a network card is not lent to a virtual machine. The numbers are in docs/ABI.md.
+/// Why a network card is not lent to a virtual machine. The numbers are in docs/ABI.md. The first four are what can be missing
+/// in its protection: they stop it only if the user wants that ([`ONLY_SHIELDED`]).
 #[cfg(target_arch = "x86_64")]
 #[derive(Clone, Copy, Debug)]
 pub enum NotLent {
+    /// No IOMMU is on.
     NoIommu = 1,
+    /// None that is on stands before the card, or it goes past it.
     PastIommu = 2,
+    /// It can send false interrupts.
     InterruptsUnchecked = 3,
     /// It can reach a device that is in use.
     Neighbour = 4,
@@ -200,6 +204,29 @@ pub enum NotLent {
     NoReset = 6,
     /// One of [`Step`].
     Failed = 7,
+    /// It is not shielded, and the memory that a guest then needs is not there.
+    NoMemory = 8,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl NotLent {
+    /// The card uses real addresses, and nothing checks them.
+    pub fn reaches_all(self) -> bool {
+        matches!(self, Self::NoIommu | Self::PastIommu)
+    }
+
+    pub(crate) fn text(self) -> &'static str {
+        match self {
+            Self::NoIommu => "no IOMMU is on",
+            Self::PastIommu => "it goes past the IOMMU",
+            Self::InterruptsUnchecked => "the IOMMU does not check interrupts",
+            Self::Neighbour => "it can reach a device in use",
+            Self::NoMessages => "it has no MSI",
+            Self::NoReset => "it is not a PCI Express card",
+            Self::Failed => "see the log",
+            Self::NoMemory => "there is no memory in one piece for it",
+        }
+    }
 }
 
 /// What did not work when a function was reset or made ready for a virtual machine. The numbers are in docs/ABI.md, and
@@ -3116,15 +3143,37 @@ pub enum ClaimError {
     NoMemory = 5,
 }
 
-/// A lent card and a device that it can reach are not in use at the same time: a function in use that
-/// stands in the way of `function`. Lent cards do not stand in each other's way: they all go to the one driver VM, which may
-/// let them reach each other.
+/// What is missing in the protection of a card that a guest has, and the device in use that it can reach. Other lent cards do
+/// not count: they all go to the one driver VM, which may let them reach each other.
+#[cfg(target_arch = "x86_64")]
+fn exposed(functions: &[Function], function: &Function) -> Option<(NotLent, Option<super::pci_dma::Address>)> {
+    let neighbour = || functions.iter()
+        .filter(|other| other.assigned && !is_lent(other))
+        .map(Function::address)
+        .find(|&other| super::iommu::together(function.address(), other));
+    match super::iommu::shielded(function.address()) {
+        Err(why) if why.reaches_all() => Some((why, None)),
+        checked => neighbour().map(|other| (NotLent::Neighbour, Some(other))).or(checked.err().map(|why| (why, None))),
+    }
+}
+
+/// The user wants no network card that is not fully shielded (`cards = "shielded"` in `toren/boot.conf`, `cards=shielded` on the boot line).
+#[cfg(target_arch = "x86_64")]
+pub static ONLY_SHIELDED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// With [`ONLY_SHIELDED`] a lent card and a device that it can reach are not in use at the same time: a function in use that
+/// stands in the way of `function`.
 #[cfg(target_arch = "x86_64")]
 fn group_taken(functions: &[Function], function: &Function) -> Option<super::pci_dma::Address> {
-    // Without an IOMMU it is refused later, and with the right words.
-    let mine = is_lent(function) && super::iommu::lendable(function.address()).is_ok();
+    if !ONLY_SHIELDED.load(core::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    if is_lent(function) {
+        // What else is missing is refused later.
+        return exposed(functions, function)?.1;
+    }
     functions.iter()
-        .filter(|other| other.assigned && is_lent(function) != is_lent(other) && (mine || is_lent(other)))
+        .filter(|other| other.assigned && is_lent(other))
         .map(Function::address)
         .find(|&other| super::iommu::together(function.address(), other))
 }
@@ -3376,12 +3425,14 @@ fn lent_registers(function: &Function, reset: Reset) -> [u32; 14] {
     all
 }
 
-/// A network card for a virtual machine: checked by an IOMMU in every way, and reset.
+/// A network card for a virtual machine, which gets it reset and quiet.
 #[cfg(target_arch = "x86_64")]
 #[inline(never)]
 fn prepare_lent(function: &Function) -> Result<(), (NotLent, Option<Step>, &'static str)> {
     let failed = |step: Step| (NotLent::Failed, Some(step), step.text());
-    super::iommu::lendable(function.address()).map_err(|(reason, why)| (reason, None, why))?;
+    if ONLY_SHIELDED.load(core::sync::atomic::Ordering::Relaxed) {
+        super::iommu::shielded(function.address()).map_err(|why| (why, None, why.text()))?;
+    }
     let mut read = |reg| read_ecam(function.config, reg as u64);
     let header = (read(0x0c) >> 16) as u8;
     let mut has = |id| conventional_capability(&mut read, header, id).is_ok_and(|at| at.is_some());
@@ -3403,6 +3454,24 @@ fn prepare_lent(function: &Function) -> Result<(), (NotLent, Option<Step>, &'sta
         probe_command(Some(probe_command(None) | COMMAND_MEMORY)) & COMMAND_MEMORY != 0
     });
     if matches!(on, Ok(true)) { Ok(()) } else { Err(failed(Step::MemoryOff)) }
+}
+
+/// What is missing in the protection of a card that a guest has, and a device in use that it can reach.
+#[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+pub(crate) fn exposure(address: (u16, u8, u8, u8)) -> Option<(NotLent, Option<(u16, u8, u8, u8)>)> {
+    let functions = FUNCTIONS.lock();
+    exposed(&functions, functions.iter().find(|function| function.address() == address)?)
+}
+
+/// What the installer has to tell the user: is there a network card that a guest can have, without everything that should
+/// shield it? `true`: it then reaches all memory.
+#[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+pub(crate) fn exposed_card() -> Option<bool> {
+    let functions = FUNCTIONS.lock();
+    functions.iter().filter(|function| is_lent(function))
+        .filter_map(|function| exposed(&functions, function))
+        .map(|(why, _)| why.reaches_all())
+        .max()
 }
 
 /// The network cards that could be lent to a virtual machine.
@@ -3986,7 +4055,8 @@ fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
 fn detached(function: &Function) -> bool {
     match super::dma_detach(function.address()) {
         Detach::Confirmed => true,
-        Detach::Unprotected => !super::pci_dma::lent(function.address()),
+        // The memory of a guest whose card is not shielded is never given back, only used again.
+        Detach::Unprotected => !super::pci_dma::lent(function.address()) || super::pci_dma::lent_directly(function.address()),
         Detach::Failed => false,
     }
 }
@@ -4657,6 +4727,14 @@ pub fn snapshot(visit: &mut dyn FnMut(&FunctionInfo)) -> (usize, bool) {
         let (mut detail, mut rip, mut fault_address) = (0, 0, None);
         let driver = match (f.root, f.note) {
             (Some(_), Some(DriverNote::Serving)) => s::DRIVER_SERVING,
+            #[cfg(target_arch = "x86_64")]
+            (Some(_), _) if is_lent(f) => {
+                if let Some((why, other)) = exposed(&functions, f) {
+                    let (segment, bus, device, function) = other.unwrap_or_default();
+                    detail = why as u64 | u64::from(segment) << 48 | u64::from(bus) << 40 | u64::from(device) << 35 | u64::from(function) << 32;
+                }
+                s::DRIVER_RUNNING
+            }
             (Some(_), _) => s::DRIVER_RUNNING,
             (None, Some(DriverNote::Denied(e))) => {
                 detail = e as u64;
@@ -6023,13 +6101,18 @@ pub fn test_device_grant() -> bool {
         crate::println!("TEST: pci_probe_contention fail");
         return false;
     }
+    // Nothing here shields the card in every way, and the user wants that.
+    #[cfg(target_arch = "x86_64")]
+    let before = ONLY_SHIELDED.swap(true, Ordering::Relaxed);
     let assigned = assign(address);
+    #[cfg(target_arch = "x86_64")]
+    ONLY_SHIELDED.store(before, Ordering::Relaxed);
     let after = FUNCTIONS.lock().iter().find(|f| f.address() == address).copied();
     let Some(after) = after else { return false };
     // A network card is made ready for a guest if an IOMMU shields it, also when no reset reaches it. Otherwise it is
     // refused, but only once its BARs are known, and without a change to it.
     #[cfg(target_arch = "x86_64")]
-    let as_expected = if super::iommu::lendable(address).is_ok() {
+    let as_expected = if super::iommu::shielded(address).is_ok() {
         assigned.is_ok()
     } else {
         matches!(assigned, Err(ClaimError::Handoff)) && matches!(after.note, Some(DriverNote::NotLent(..))) && !after.assigned

@@ -18,7 +18,7 @@
 //!
 //! With the argument `check` it does not wait, and ends with 0 as soon as the guest's own program reports that it runs.
 
-use crate::boot;
+use crate::boot::{self, Layout};
 use crate::console::{Held, Lines};
 use crate::devices::{CARDS, Devices};
 use crate::firmware::Firmware;
@@ -40,9 +40,11 @@ use libtoren::{
 };
 
 const PAGE: u64 = 4096;
-/// The guest's memory, in two objects.
-const PARTS: [u64; 2] = [48 << 20, 16 << 20];
-const SIZE: u64 = PARTS[0] + PARTS[1];
+/// The guest's memory, in two objects: the first MiB, and the rest behind it or where the kernel says ([`boot::Layout`]).
+const PARTS: [u64; 2] = [boot::HIGH_MEMORY, SIZE - boot::HIGH_MEMORY];
+const SIZE: u64 = 64 << 20;
+/// What the kernel gives for a network card without an IOMMU, which has to be at the same address for the guest.
+const OWN_SIZE: u64 = 64 << 20;
 const MEMORY_VA: u64 = 0x1000_0000;
 /// The images. One that is too large meets what lies behind it, and then it is not mapped.
 const LINUX_VA: u64 = 0x2000_0000;
@@ -117,21 +119,19 @@ pub fn say(text: core::fmt::Arguments<'_>) {
 /// nothing changes it during a copy.
 struct Ram {
     base: *mut u8,
+    layout: Layout,
 }
 
 impl Ram {
     /// Where `length` bytes at `address` are, if they are all inside.
     fn at(&self, address: u64, length: usize) -> Option<*mut u8> {
-        let end = address.checked_add(length as u64)?;
-        (end <= SIZE).then(|| self.base.wrapping_add(address as usize))
+        self.layout
+            .offset(address, length as u64)
+            .map(|offset| self.base.wrapping_add(offset as usize))
     }
 }
 
 impl Memory for Ram {
-    fn size(&self) -> u64 {
-        SIZE
-    }
-
     fn read(&self, address: u64, data: &mut [u8]) -> bool {
         let Some(from) = self.at(address, data.len()) else {
             return false;
@@ -296,20 +296,27 @@ pub fn run(start: Startup<'_>) -> u32 {
     // SAFETY: just mapped, zeroed and writable, for as long as the program lives, and used only through this.
     let mut held =
         Held::new(unsafe { core::slice::from_raw_parts_mut(held as *mut u8, HELD as usize) });
+    // What the guest is for, and where a network card without an IOMMU needs its memory.
+    let (purpose, at) = start
+        .args()
+        .split_once(" memory=")
+        .unwrap_or((start.args(), ""));
+    let own_memory = u64::from_str_radix(at, 16)
+        .ok()
+        .zip(start.capability("guest-memory"));
     // The kernel says so when the guest before this one has ended.
-    if start.args() == "again" {
+    if purpose == "again" {
         say(format_args!(
             "vm-host: started again. A Wi-Fi network that is not remembered has to be joined again\n"
         ));
     }
     match host(
-        creator,
-        linux,
-        ramdisk,
+        [creator, linux, ramdisk],
         cards,
         outside,
+        own_memory,
         &mut held,
-        start.args(),
+        purpose,
     ) {
         Ok(()) => 0,
         // No virtualization, or turned off in the firmware. Not a fault.
@@ -355,11 +362,10 @@ fn image(handle: Handle, at: u64) -> Result<&'static [u8], Error> {
 }
 
 fn host(
-    creator: Handle,
-    linux: Handle,
-    ramdisk: Handle,
+    [creator, linux, ramdisk]: [Handle; 3],
     cards: [Option<Handle>; pci::CARDS],
     [service, usb, wifi, secrets, firmware]: [Option<Handle>; 5],
+    own_memory: Option<(u64, Handle)>,
     held: &mut Held<'_>,
     args: &str,
 ) -> Result<(), Failure> {
@@ -402,21 +408,36 @@ fn host(
     let mut parts: [Option<OwnedHandle>; PARTS.len()] = [const { None }; PARTS.len()];
     let mut regions = [(creator, 0); PARTS.len()];
     let mut at = 0;
-    for ((part, region), size) in parts.iter_mut().zip(&mut regions).zip(PARTS) {
-        let object = part.insert(mem_create(size / PAGE)?);
-        *region = (object.handle(), at);
-        // SAFETY: nothing else in this program uses the `SIZE` bytes from `MEMORY_VA`.
-        unsafe { mem_map_object(object.handle(), window(MEMORY_VA + at), true)? };
+    let layout = match own_memory {
+        Some((high, _)) => Layout {
+            high,
+            end: high + OWN_SIZE,
+        },
+        None => Layout::low(SIZE),
+    };
+    for (i, size) in PARTS.into_iter().enumerate() {
+        let object = match own_memory {
+            Some((_, memory)) if i == 1 => memory,
+            _ => parts[i].insert(mem_create(size / PAGE)?).handle(),
+        };
+        regions[i] = (object, if i == 0 { 0 } else { layout.high });
+        // SAFETY: nothing else in this program uses the memory from `MEMORY_VA` to the images.
+        unsafe { mem_map_object(object, window(MEMORY_VA + at), true)? };
         at += size;
     }
     let mut ram = Ram {
         base: window(MEMORY_VA) as *mut u8,
+        layout,
     };
-    let layout = boot::START;
+    let boot::Start {
+        entry,
+        page_tables,
+        parameters,
+    } = layout.start();
     let start = Start {
-        entry: layout.entry,
-        page_tables: layout.page_tables,
-        argument: layout.parameters,
+        entry,
+        page_tables,
+        argument: parameters,
     };
     let (vm, khz) = Vm::create(creator, &regions, start).map_err(Failure::Create)?;
     // `earlycon` shows what goes wrong before Linux has its console. Without the clock's speed Linux measures it against a timer chip that is not there.
@@ -425,6 +446,7 @@ fn host(
     ));
     boot::load(
         &mut ram,
+        layout,
         image(linux, LINUX_VA)?,
         image(ramdisk, RAMDISK_VA)?,
         command_line.as_str().as_bytes(),

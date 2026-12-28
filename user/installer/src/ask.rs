@@ -119,6 +119,42 @@ pub fn ask_install(console: &Console, entropy: &mut dyn Entropy) -> Result<Prote
     }
 }
 
+/// The network card is less protected on this computer (ADR-0067): `all` if it reaches all memory. Use it (1, or just
+/// Enter) or not (2).
+pub fn use_network_card(console: &Console, all: bool) -> Result<bool, Stop> {
+    console.say(
+        "\n\x1b[97mThe network card is less protected on this computer\x1b[0m\n\
+         Toren keeps the network card's driver apart from the rest of the system.\n",
+    );
+    console.say(if all {
+        "To also keep the card out of the memory, the computer needs an IOMMU, and Toren finds \
+         none that is on. If someone takes over the driver or the card, they could read and \
+         change everything on this computer.\n\
+         The computer may have one that is turned off. Look for VT-d, AMD-Vi or IOMMU in its \
+         BIOS/UEFI settings.\n"
+    } else {
+        "But the card can reach another part of the computer, or send signals that nothing \
+         checks. If someone takes over the driver or the card, they could disturb that part, and \
+         for example see what you type. `hwinfo` says which.\n"
+    });
+    console.say(
+        "\x20 1  Use the network card\n\
+         \x20 2  Do not use it: no Wi-Fi or cable through it. A USB network adapter still works.\n",
+    );
+    let mut line = Line::new();
+    loop {
+        console.say("Type 1 or 2 (Enter: 1): ");
+        console.read_line(&mut line, None)?;
+        // The same answers as for the encryption.
+        let choice = secrets::encryption_choice(line.text());
+        line.clear();
+        match choice {
+            Some(used) => return Ok(used),
+            None => console.say("\x1b[91mType 1 or 2.\x1b[0m\n"),
+        }
+    }
+}
+
 /// Encrypted (1, or just Enter) or not (2).
 fn choose_encryption(console: &Console) -> Result<bool, Stop> {
     console.say(

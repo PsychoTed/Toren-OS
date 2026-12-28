@@ -881,7 +881,8 @@ pub fn install_code() -> [u8; 4] {
 /// `install [code]`: run `installer` with the Argon2id budget, this boot's
 /// code, the language and keyboard layout for the installed disk's
 /// `toren/boot.conf` (ADR-0028) and the typed text
-/// (`argon2-kib=<budget> lang=<code> keymap=<code> <code> <typed>`). It gets
+/// (`argon2-kib=<budget> lang=<code> keymap=<code> <code> <typed>`, and before the code `card=all` or `card=part` for a
+/// network card that is not fully shielded, ADR-0067). It gets
 /// the partition server's endpoint only in the installer's boot; otherwise it
 /// says how to get there and writes nothing. In the "Update Toren OS" boot the
 /// arguments start with `mode=update`, and it updates the disk instead. To install it also gets
@@ -908,7 +909,12 @@ pub fn install_driven(typed: &str, console: Option<TryArc<Terminal>>, drive: Opt
     let lang = if lang.is_empty() { "en" } else { lang.as_str() };
     let keymap = crate::arch::keymap().code();
     let mode = if update_boot() { "mode=update " } else { "" };
-    let args = alloc::format!("{mode}argon2-kib={budget} lang={lang} keymap={keymap} {code} {typed}");
+    #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+    let card = crate::virtual_guest::host::exposed_card();
+    #[cfg(not(all(feature = "hypervisor", target_arch = "x86_64")))]
+    let card: Option<bool> = None;
+    let card = card.map_or("", |all| if all { "card=all " } else { "card=part " });
+    let args = alloc::format!("{mode}argon2-kib={budget} lang={lang} keymap={keymap} {card}{code} {typed}");
     let block = INSTALL_DISK.lock().clone();
     let mut grants = alloc::vec::Vec::new();
     grants.try_reserve_exact(2).map_err(|_| Error::NoMemory)?;

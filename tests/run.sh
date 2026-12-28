@@ -217,6 +217,12 @@ driver-vm-pci-link-iommu-intel bios max,+svm,+npt 2 driver_vm_pci release
 driver-vm-lend-link-iommu-intel bios max,+svm,+npt 2 driver_vm_lend cases
 driver-vm-lend-reset-iommu-intel bios max,+svm,+npt 2 driver_vm_lend cases
 driver-vm-refused-no-iommu bios max,+svm,+npt 2 driver_vm_refused cases
+driver-vm-lend-beside-iommu-intel bios max,+svm,+npt 2 driver_vm_lend cases
+driver-vm-lend-iommu-intel-dma bios max,+svm,+npt 2 driver_vm_lend cases
+driver-vm-pci-no-iommu bios max,+svm,+npt 2 driver_vm_pci release
+driver-vm-pci-link-no-iommu bios max,+svm,+npt 2 driver_vm_pci release
+driver-vm-lend-no-iommu bios max,+svm,+npt 2 driver_vm_lend cases
+driver-vm-lend-link-no-iommu bios max,+svm,+npt 2 driver_vm_lend cases
 install-ahci             uefi max     2 install_ahci    cases
 install-nvme             uefi max     2 install_ahci    cases
 install-by-hand          uefi max     2 install_by_hand release
@@ -258,6 +264,7 @@ driver-vm-pci-iommu-intel  bios $guest_cpu 2 driver_vm_pci              release
         CASES="
 driver-vm-attack-iommu-intel bios max,+svm,+npt 2 driver_vm_attack      release
 driver-vm-attack-iommu-amd bios max,+svm,+npt 2 driver_vm_attack        release
+driver-vm-attack-no-iommu bios max,+svm,+npt 2 driver_vm_attack        release
 "
     elif [ "${TEST_GUEST_CASE:-}" = driver_vm_wifi ]; then
         CASES="
@@ -285,6 +292,7 @@ make_iso() {
     local value=$1 kernel=$2 dir="$OUT/iso-$2-${1//:/-}" root=$ISO_ROOT
     local cmdline="test=$value"
     case "$value" in
+        driver_vm_refused) cmdline="test=$value cards=shielded" ;;
         boot_diag_pci) cmdline="test=boot boottrace" ;;
         boot_diag_pci_off) cmdline="test=boot boottrace pci=off" ;;
         iommu_attack_off) cmdline="test=iommu_attack iommu=off" ;;
@@ -623,7 +631,7 @@ run_case_once() {
         # A second card, which the first can reach, on a network of its own.
         [[ "$name" = *-two-* ]] && devices+=(-netdev user,id=net1,restrict=on -device "igb,netdev=net1,bus=wired,addr=0.1")
         # A device with a driver of Toren's own that the card can reach.
-        [ "$name" = driver-vm-refused-iommu-intel ] && devices+=(-device qemu-xhci,bus=wired,addr=0.1)
+        [[ "$name" = driver-vm-@(refused|lend-beside)-iommu-intel ]] && devices+=(-device qemu-xhci,bus=wired,addr=0.1)
     elif [[ "$name" = network-time ]]; then
         # tests/net_time.py is the network behind the adapter.
         rm -f "$OUT/$name.net" "$OUT/$name.qemu"
@@ -996,6 +1004,8 @@ run_case_once() {
     [[ "$name" = reboot* ]] && qmp=(-qmp "unix:$OUT/$name.qmp,server=on,wait=off")
     # The last one counts.
     [[ "$name" = driver-vm-wifi-known ]] && qmp=(-action reboot=reset)
+    # QEMU's own network card would start the guest at once. These need one that starts when somebody asks for Wi-Fi.
+    [[ "$name" = driver-vm-wifi || "$name" = driver-vm-wifi-known ]] && qmp+=(-nic none)
     # Most computers have no COM1 (DOS-295). The exit code is then all that such a case can tell.
     local serial="file:$OUT/$name.log"
     [[ "$name" = no-serial-* ]] && serial=none && : > "$OUT/$name.log"
@@ -1065,6 +1075,7 @@ run_case_once() {
     if [[ "$name" = driver-vm-attack-* ]]; then
         # QEMU 8.2's AMD unit stops accesses but never reports one.
         local unit="${name##*-}"
+        [[ "$name" = *-no-iommu ]] && unit=none
         [ "$unit" = amd ] && ! qemu-system-x86_64 -device amd-iommu,help 2>&1 | grep -q '^ *dma-remap=' && unit=amd-silent
         timeout "$TIMEOUT" python3 -I tests/driver_vm_attack.py "$OUT/$name.mon" "$OUT/$name.log" "$unit" >"$OUT/$name.input" 2>&1 &
         input_pid=$!
@@ -1198,6 +1209,15 @@ sys.exit(0 if ok else 1)
         local last='round=3 .* only_stopped=0'
         [ "$name" = driver-vm-lend-link-iommu-intel ] && last='round=5 .* only_stopped=4'
         [ "$name" = driver-vm-lend-reset-iommu-intel ] && last='round=3 .* only_stopped=8'
+        [ "$name" = driver-vm-lend-link-no-iommu ] && last='round=5 .* only_stopped=4'
+        # What the user is told about it.
+        local missing=''
+        [[ "$name" = *-no-iommu ]] && missing='no IOMMU is on'
+        [[ "$name" = *-iommu-intel-dma ]] && missing='the IOMMU does not check interrupts'
+        [[ "$name" = *-beside-* ]] && missing='it can reach a device in use'
+        if ! grep -aqE "^Driver VM: gets the network card 0000:[0-9a-f:.]+${missing:+, less protected: $missing}([^0-9a-f,]|\$)" "$OUT/$name.log"; then
+            verdict="FAIL (the log does not say how the network card is protected)"
+        fi
         if ! grep -aqE "^TEST: driver_vm_lend $last([^0-9]|\$)" "$OUT/$name.log"; then
             verdict="FAIL (the network card was reset in another way than expected)"
         fi
@@ -1548,6 +1568,8 @@ sys.exit(0 if ok else 1)
             enc_ok=0
         fi
         if [[ "$enc_ok" != 1 ]] ||
+            ! grep -aqF 'The network card is less protected on this computer' "$OUT/$name.log" ||
+            ! grep -aqF 'change everything on this computer.' "$OUT/$name.log" ||
             ! grep -aqF 'install mode: the disk is listed' "$OUT/$name.log" ||
             ! grep -aqF 'installer: done.' "$OUT/$name.log" ||
             ! grep -aqF 'installer: boot settings: language sv, keyboard se' "$OUT/$name.log" ||
@@ -1585,6 +1607,10 @@ sys.exit(0 if ok else 1)
             boot_rc=$?
             [[ $boot_rc = 33 ]] || boots_ok=0
         done
+        # Nothing shields QEMU's own network card here: the installer says so and asks if it may be used. Yes, except
+        # in `install-plain`.
+        local cards="-"
+        [[ "$name" = install-plain ]] && cards=shielded
         local opened="tfs-server: encrypted pool unlocked" locked="tfs-server: the TFS pool on the disk is encrypted: locked until unlocked"
         if [[ "$name" = install-plain ]]; then
             opened="tfs-server: mounted TFS volume 'home' from disk"
@@ -1595,6 +1621,7 @@ sys.exit(0 if ok else 1)
             ! grep -aqF "$opened" "$OUT/$name-disk1.log" ||
             ! grep -aqE '^TEST: tfs_disk phase=write pass' "$OUT/$name-disk1.log" ||
             ! grep -aqF 'Boot settings (toren/boot.conf): lang=sv keymap=se' "$OUT/$name-disk1.log" ||
+            ! grep -aqE "^Boot settings .* cards=$cards([^a-z]|\$)" "$OUT/$name-disk1.log" ||
             ! grep -aqF "$opened" "$OUT/$name-disk2.log" ||
             ! grep -aqE '^TEST: tfs_disk phase=read pass' "$OUT/$name-disk2.log" ||
             { [[ "$name" != install-plain ]] && tail -c +$((577 * 1024 * 1024 + 1)) "$disk" | grep -aqF 'persisted across reboot'; } ||

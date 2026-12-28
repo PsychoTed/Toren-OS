@@ -4,6 +4,7 @@
 - **Type:** Security boundary, kernel interface
 - **Supplements:** [ADR-0022](0022-driver-strategy.md) section 6, [ADR-0044](0044-virtual-machine-capability.md), [ADR-0062](0062-devices-reach-only-their-drivers-memory.md)
 - **Date:** 2026-12-25
+- **Amended:** 2026-12-28, [computers that cannot shield the card](#amendment-computers-that-cannot-shield-the-card). It replaces what sections 3, 5 and 8 say about refusing
 
 Steps 1 to 4 are built and tried in QEMU, for wired cards. Not on real machines.
 
@@ -69,7 +70,8 @@ knowledge of the IOMMU. The card cannot reach `vm-host`, the registers of other 
 `vm_lend(vm, device, windows)` does everything or nothing:
 
 1. The device is of the class network, wired or wireless. No disk, graphics or USB controller, whatever `vm-host` asks for.
-2. Both DMA and interrupts are checked for it (ADR-0062), and nobody else in its group has a driver (section 5).
+2. Both DMA and interrupts are checked for it (ADR-0062), and nobody else in its group has a driver (section 5). *Since the amendment this
+   is refused only if the user has asked for it.*
 3. The card is reset (section 4).
 4. The registers get their places in the guest's page tables, and the RAM in the card's domain. Then the domain is attached.
 
@@ -192,7 +194,7 @@ QEMU cannot show the misplaced register, real resets, or timing. Those need the 
 - Mapped registers let a hostile guest do anything that the card can be told to do: disturb the network, wear out its flash, answer slowly. An access
   that a card never answers can hold up a CPU for as long as the chipset waits. Whether some card can bring down the machine this way is not known.
 - The guest sees all traffic and learns the Wi-Fi password, as today.
-- Toren depends on the IOMMU doing what it says. On a machine without one, nothing changes.
+- Toren depends on the IOMMU doing what it says. For a machine without one, see the amendment.
 - The card draws power as the firmware left it, since Linux cannot reach its power states through the imitation.
 
 ## Open questions
@@ -202,6 +204,62 @@ QEMU cannot show the misplaced register, real resets, or timing. Those need the 
 3. ~~More than one card at a time, such as wired and Wi-Fi in the same laptop. Which one is used if both can be lent?~~ Answered 2026-12-27: the guest gets
    up to four, and passes on the frames of one: a wired one with a cable, then a Wi-Fi card that has joined a network.
 
+## Amendment: computers that cannot shield the card
+
+**Decided** (John, 2026-12-27): such computers get their network from the first start too. The user is told what it costs, and can turn the card off.
+
+| The computer | The card is lent | A guest that has been taken over reaches |
+|---|---|---|
+| IOMMU on, card alone in its group, interrupts checked | As above | Its own memory |
+| IOMMU on, but the card can reach a device in use past it, or interrupts are not checked | Yes, with the notice | Also that device (a USB controller has the keyboard and the mouse), or it can send false interrupts. Not Toren's memory directly |
+| No IOMMU, one that is off, or a card that goes past it | Yes, with the notice | **Everything in the computer's memory,** also the kernel and the key to an unlocked disk |
+
+**The last level is a real loss.** The VM still contains Linux's mistakes there, but not an attacker. An attack over Wi-Fi on the driver, or on
+the card's own firmware, could take the whole computer; that such attacks exist has been shown [7]. Systems with the driver in their
+kernel are no better off, since whoever takes the driver has the kernel. Toren loses its advantage there, and says so.
+
+A computer without VT-x or AMD-V cannot run the guest at all. Only a driver of Toren's own helps it.
+
+### Without an IOMMU
+
+The card uses real addresses, and Linux tells it the guest's. If those differ, the card writes over somebody else's memory. So:
+
+1. **The guest's memory has the same address inside and outside.** The kernel sets aside 64 MiB in one piece below 3.25 GiB, and the guest sees it at its
+   real address. Only the guest's first MiB is somewhere else: Linux never lets a device use that (`reserve_real_mode`). Linux needs no change,
+   and with a driver that does right the card reaches only the guest's memory.
+2. **The piece is never given back** until Toren restarts, because nobody can confirm that the card has stopped. The next guest gets the same piece.
+   It costs nothing extra while a guest runs.
+3. **Bus mastering is off** except while a guest has the card, and the card is reset or stopped as in section 4.
+4. **Only when needed.** Where the IOMMU works for the card, none of this is used, and no setting chooses it.
+
+### What the user sees
+
+The installer says it before the disk is touched, and asks. It never stops an installation. The answer is `cards = "shielded"` in `toren/boot.conf` if the
+card is not to be used; `cards=shielded` on the boot line does the same. Then sections 3, 5 and 8 hold as they were written.
+
+> **The network card is less protected on this computer**
+>
+> Toren keeps the network card's driver apart from the rest of the system. To also keep the card out of the memory, the computer needs an IOMMU, and
+> Toren finds none that is on. If someone takes over the driver or the card, they could read and change everything on this computer.
+>
+> The computer may have one that is turned off. Look for VT-d, AMD-Vi or IOMMU in its BIOS/UEFI settings.
+>
+> 1 Use the network card. 2 Do not use it: no Wi-Fi or cable through it. A USB network adapter still works.
+
+For the middle level: "But the card can reach another part of the computer, or send signals that nothing checks. If someone takes over the driver or the card, they could
+disturb that part, and for example see what you type. `hwinfo` says which."
+
+Toren cannot tell for certain whether an IOMMU is missing or only off, so the text claims neither. `security`, `hwinfo` and the log say what is missing on the running
+system.
+
+**Not built yet:** the same notice on the desktop, for Toren started from USB without installing, and the choice in Settings. **Not tried yet** on a real
+computer, only in QEMU.
+
+### Tests
+
+In QEMU without an IOMMU: online through the card; `vm-host` killed in traffic, and the next guest online with the same memory; and the guest
+that attacks **must succeed** in changing Toren's memory, so that the notice stays true.
+
 ## Sources (fetched 2026-12-25)
 
 1. `lspci` of an Intel Wireless 7265: <https://gist.github.com/istepaniuk/afd7808b03915875e211>
@@ -210,3 +268,4 @@ QEMU cannot show the misplaced register, real resets, or timing. Those need the 
 4. Intel 200 series, datasheet volume 2, sections 13.1.48 and 13.1.49: <https://cdrdv2-public.intel.com/335193/200-series-chipset-pch-datasheet-vol-2.pdf>
 5. 7th generation I/O for U and Y platforms, specification update, erratum 22: <https://www.mouser.com/pdfdocs/useries-i-o-spec-update.pdf>
 6. How Linux treats groups: <https://docs.kernel.org/7.3/driver-api/vfio.html>
+7. Google Project Zero, "Over The Air", from the Wi-Fi card into the memory of a phone (fetched 2026-12-27): <https://projectzero.google/2017/10/over-air-vol-2-pt-3-exploiting-wi-fi.html>

@@ -1,0 +1,1 @@
+`vm_lend` also lends a network card that no IOMMU shields: the guest then needs the memory `guest-memory` at its real address. The device records of `sys_info` say what is missing (driver state 3, detail), and state 14 has reason 8 (ADR-0067).

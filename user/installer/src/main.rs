@@ -179,6 +179,11 @@ mod target {
     /// bytes each, set like `TYPED`; zero = the default (`en`, `us`).
     static LANG: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
     static KEYMAP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    /// `card`: a network card is not fully shielded (1), or reaches all memory (2). Set like `TYPED`.
+    static CARD: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    /// The person does not want such a card used (`cards` in `toren/boot.conf`, ADR-0067).
+    static ONLY_SHIELDED: core::sync::atomic::AtomicBool =
+        core::sync::atomic::AtomicBool::new(false);
     /// `mode=update`, set like `TYPED`.
     static UPDATE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
     /// The apps that come with Toren (0 = none), set like `TYPED`.
@@ -213,7 +218,11 @@ mod target {
             "us",
             &mut keymap,
         );
-        Settings::new(lang, keymap).unwrap_or_default()
+        let mut settings = Settings::new(lang, keymap).unwrap_or_default();
+        if ONLY_SHIELDED.load(core::sync::atomic::Ordering::Acquire) {
+            settings.set("cards", "shielded");
+        }
+        settings
     }
 
     macro_rules! say {
@@ -254,6 +263,10 @@ mod target {
                     core::sync::atomic::Ordering::Release,
                 ),
                 "lang" => LANG.store(pack(value), core::sync::atomic::Ordering::Release),
+                "card" => CARD.store(
+                    if value == "all" { 2 } else { 1 },
+                    core::sync::atomic::Ordering::Release,
+                ),
                 "keymap" => KEYMAP.store(pack(value), core::sync::atomic::Ordering::Release),
                 _ => break,
             }
@@ -567,8 +580,17 @@ mod target {
                 return 1;
             }
         };
-        let protection = match ask::ask_install(&console, &mut HardwareEntropy) {
-            Ok(s) => s,
+        let card = CARD.load(core::sync::atomic::Ordering::Acquire);
+        let answers = match card {
+            0 => Ok(true),
+            _ => ask::use_network_card(&console, card == 2),
+        }
+        .and_then(|used| Ok((used, ask::ask_install(&console, &mut HardwareEntropy)?)));
+        let protection = match answers {
+            Ok((used, protection)) => {
+                ONLY_SHIELDED.store(!used, core::sync::atomic::Ordering::Release);
+                protection
+            }
             Err(Stop::Cancelled) => {
                 say!("installer: cancelled: nothing was written\n");
                 return 2;
