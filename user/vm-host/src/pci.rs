@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The PCI bus the guest sees when it has network cards (ADR-0067): a host bridge and the cards. Linux talks to a
 //! card's registers directly, and only its configuration is imitated here. What it writes there changes the
-//! imitation and never the card.
+//! imitation and never the card, apart from two registers of Broadcom's Wi-Fi cards ([`Passed`]).
 
 use core::ops::RangeInclusive;
 
@@ -25,10 +25,17 @@ const BUS_MASTER: u32 = 1 << 2;
 const BARS: usize = 4;
 /// The capabilities that Linux sees: MSI and power management, both imitated, and the card's own PCI Express one.
 const MSI: usize = 16;
-const EXPRESS: usize = 20;
-const EXPRESS_LENGTH: usize = 15;
 /// Some drivers (`alx`) refuse a card without power management. Nothing here reaches the card, which stays on.
-const POWER: usize = EXPRESS + EXPRESS_LENGTH;
+const POWER: usize = 20;
+/// Where Broadcom's Wi-Fi cards have it, because their driver goes there without looking. Ends before 0xe8.
+const EXPRESS: usize = 0xac / 4;
+const EXPRESS_LENGTH: usize = 15;
+/// Registers of Broadcom's own, between the capabilities: which part of the card shows in its first page of registers, and the bell
+/// that tells its processor of a message.
+const WINDOW: usize = 0x80 / 4;
+const BELL: usize = 0x98 / 4;
+const BROADCOM: u32 = 0x14e4;
+const WIFI: u32 = 0x0280;
 const MSI_ENABLED: u32 = 1 << 16;
 /// The driver of a sound controller changes registers of the maker's own at 0x42 to 0x4b and 0x78, which read as 0 here, so its
 /// capabilities are above them. The kernel has set the real ones.
@@ -38,12 +45,22 @@ const SOUND_POWER: usize = SOUND_MSI + 4;
 /// Where the guest sees a BAR of the card's, and its size. 0 is none.
 pub type Bar = [u64; 2];
 
+/// A write that has to reach the real card: which card, where and what. The kernel decides whether it does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Passed {
+    pub slot: usize,
+    pub at: u16,
+    pub value: u32,
+}
+
 pub struct Card {
     registers: [u32; REGISTERS],
     /// The bits that Linux can change.
     writable: [u32; REGISTERS],
     /// Where its MSI is.
     msi: usize,
+    /// Its driver needs [`WINDOW`] and [`BELL`] of the real card.
+    broadcom: bool,
 }
 
 impl Card {
@@ -82,31 +99,33 @@ impl Card {
             (MSI, POWER)
         };
         registers[13] = 4 * msi as u32;
-        let next = if express.is_some() {
-            4 * EXPRESS as u32
-        } else {
-            4 * power as u32
-        };
         // One message, to a 64-bit address.
-        registers[msi] = 1 << 23 | next << 8 | 0x05;
+        registers[msi] = 1 << 23 | (4 * power as u32) << 8 | 0x05;
         writable[msi] = MSI_ENABLED;
         writable[msi + 1] = !3;
         writable[msi + 2] = !0;
         writable[msi + 3] = 0xffff;
+        // Version 3, without waking the computer, and nothing is lost by sleeping.
+        registers[power] = 3 << 16 | 0x01;
+        registers[power + 1] = 1 << 3;
+        writable[power + 1] = 3;
+        // The end of the list.
         if let Some(from) = express {
             for at in 0..EXPRESS_LENGTH {
                 registers[EXPRESS + at] = read(from + 4 * at as u16);
             }
-            registers[EXPRESS] = registers[EXPRESS] & !0xff00 | (4 * POWER as u32) << 8;
+            registers[EXPRESS] &= !0xff00;
+            registers[power] |= (4 * EXPRESS as u32) << 8;
         }
-        // The end of the list. Version 3, without waking the computer, and nothing is lost by sleeping.
-        registers[power] = 3 << 16 | 0x01;
-        registers[power + 1] = 1 << 3;
-        writable[power + 1] = 3;
+        let broadcom = registers[0] & 0xffff == BROADCOM && registers[2] >> 16 == WIFI;
+        if broadcom {
+            writable[WINDOW] = !0;
+        }
         Self {
             registers,
             writable,
             msi,
+            broadcom,
         }
     }
 
@@ -124,6 +143,11 @@ impl Card {
             at = (head >> 8) as u16 & 0xfc;
         }
         None
+    }
+
+    /// Whether a write goes on to the real card.
+    fn passes(&self, at: usize) -> bool {
+        self.broadcom && (at == WINDOW || at == BELL)
     }
 
     pub fn bus_master(&self) -> bool {
@@ -188,7 +212,8 @@ impl Pci {
         }
     }
 
-    pub fn write(&mut self, port: u16, width: usize, value: u32) {
+    /// `Some`: the real card has to get it too.
+    pub fn write(&mut self, port: u16, width: usize, value: u32) -> Option<Passed> {
         let shift = 8 * (port & 3);
         let bits = mask(width) << shift;
         let value = value << shift;
@@ -197,7 +222,7 @@ impl Pci {
             if width == 4 && port == *SELECT.start() {
                 self.selected = value & !0x7f00_0003;
             }
-            return;
+            return None;
         }
         let at = (self.selected >> 2 & 63) as usize;
         if self.selected & ENABLED != 0
@@ -206,7 +231,13 @@ impl Pci {
         {
             let bits = bits & card.writable[at];
             card.registers[at] = card.registers[at] & !bits | value & bits;
+            return (width == 4 && shift == 0 && card.passes(at)).then_some(Passed {
+                slot,
+                at: 4 * at as u16,
+                value,
+            });
         }
+        None
     }
 }
 
@@ -282,10 +313,10 @@ mod tests {
         assert_eq!(get(&mut pci, CARD, 8), 0x0200_0001);
         assert_eq!(get(&mut pci, CARD, 0x34), 0x40);
         assert_eq!(get(&mut pci, CARD, 0x40), 0x0080_5005);
-        // PCI Express, power management, and nothing after it: MSI-X is not shown.
-        assert_eq!(get(&mut pci, CARD, 0x50), 0x0002_8c10);
-        assert_eq!(get(&mut pci, CARD, 0x8c), 0x0003_0001);
-        assert_eq!(get(&mut pci, CARD, 0x54), 0x1000_8cc2);
+        // Power management, PCI Express, and nothing after it: MSI-X is not shown.
+        assert_eq!(get(&mut pci, CARD, 0x50), 0x0003_ac01);
+        assert_eq!(get(&mut pci, CARD, 0xac), 0x0002_0010);
+        assert_eq!(get(&mut pci, CARD, 0xb0), 0x1000_8cc2);
         for other in 2..32 {
             assert_eq!(get(&mut pci, other, 0), u32::MAX);
         }
@@ -319,9 +350,49 @@ mod tests {
         let bars = [[0; 2]; 6];
         let mut pci = Pci::new();
         pci.cards[0] = Some(Card::new(|at| if at == 0x34 { 0 } else { real(at) }, &bars));
-        assert_eq!(get(&mut pci, CARD, 0x40), 0x0080_8c05);
-        assert_eq!(get(&mut pci, CARD, 0x8c), 0x0003_0001);
-        assert_eq!(get(&mut pci, CARD, 0x50), 0);
+        assert_eq!(get(&mut pci, CARD, 0x40), 0x0080_5005);
+        assert_eq!(get(&mut pci, CARD, 0x50), 0x0003_0001);
+        assert_eq!(get(&mut pci, CARD, 0xac), 0);
+    }
+
+    #[test]
+    fn broadcoms_wifi_gets_two_registers() {
+        // What reaches a card, of whole writes everywhere.
+        let passed = |vendor: u32, class: u32| {
+            let mut pci = Pci::new();
+            let card = |at| match at {
+                0 => vendor,
+                8 => class << 16,
+                at => real(at),
+            };
+            pci.cards[1] = Some(Card::new(card, &[[0; 2]; 6]));
+            let mut passed = Vec::new();
+            for at in (0..256).step_by(4) {
+                pci.write(0xcf8, 4, ENABLED | (CARD + 1) << 11 | at);
+                passed.extend(pci.write(0xcfc, 4, 0x1800_1000));
+                // Parts of a register do not reach it.
+                for (port, width) in [(0xcfc, 1), (0xcfc, 2), (0xcfe, 2), (0xcfe, 4)] {
+                    assert_eq!(pci.write(port, width, 1), None);
+                }
+            }
+            pci.write(0xcf8, 4, ENABLED | (CARD + 1) << 11 | 0x80);
+            pci.write(0xcfc, 4, 0x1810_3000);
+            (passed, pci.read(0xcfc, 4))
+        };
+        let to = |at| Passed {
+            slot: 1,
+            at,
+            value: 0x1800_1000,
+        };
+        assert_eq!(
+            passed(0x43ba_14e4, 0x0280),
+            (vec![to(0x80), to(0x98)], 0x1810_3000)
+        );
+        // Broadcom's wired cards, and others' Wi-Fi.
+        assert_eq!(passed(0x1682_14e4, 0x0200), (vec![], 0));
+        assert_eq!(passed(0x095a_8086, 0x0280), (vec![], 0));
+        // A sound controller has its MSI there.
+        assert_eq!(passed(0xa171_8086, 0x0403).0, vec![]);
     }
 
     #[test]

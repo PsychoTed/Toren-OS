@@ -223,20 +223,23 @@ revision in `atl1c` wants to change a setting that it cannot reach). Nobody has 
 * **Cards that only have the old kind of interrupt** (Intel's `e1000`, Realtek's RTL8139, Atheros' `atl1e`): Toren needs MSI.
 * **Server cards above 10 Gbit.**
 
-**Built-in Wi-Fi** is lent when it is from Intel, Realtek, MediaTek or Qualcomm Atheros. The guest has the drivers `iwlwifi`, `rtw88` (8723DE,
-8821CE, 8822BE, 8822CE), `mt76x2e`, `mt7921e`, `ath9k` (Atheros' Wi-Fi 4 cards) and `ath10k` (QCA6174, QCA9377 and others with Wi-Fi 5).
-Tried, each with the IOMMU on and off: Intel's 7265 in an Asus GL753VD and Realtek's 8723DE in an HP with AMD's E2-9000e, 2026-12-28. Of the Atheros cards nobody has tried any. Left out:
+**Built-in Wi-Fi** is lent when it is from Intel, Realtek, MediaTek, Qualcomm Atheros or, for some cards, Broadcom. The guest has the drivers `iwlwifi`, `rtw88` (8723DE,
+8821CE, 8822BE, 8822CE), `mt76x2e`, `mt7921e`, `ath9k` (Atheros' Wi-Fi 4 cards) and `ath10k` (QCA6174, QCA9377 and others with Wi-Fi 5),
+and `brcmfmac` (Broadcom's BCM4350, 4356, 4358, 43567, 43570, 43602, 4366, 4371 and 54591).
+Tried, each with the IOMMU on and off: Intel's 7265 in an Asus GL753VD and Realtek's 8723DE in an HP with AMD's E2-9000e, 2026-12-28. Of the Atheros and Broadcom cards nobody has tried any. If you have one: `wifi`
+and `hwinfo` say what became of it, and a hardware log (`log save`) of the start tells the rest. Left out:
 
 * **Qualcomm's Wi-Fi 6 and 7 (`ath11k`, `ath12k`):** the driver reads from the configuration where the card is to send its interrupts and tells
   the card itself. The imitated configuration has another address than the real one.
-* **Broadcom (`brcmfmac`, `brcmsmac`):** the driver chooses which of the card's registers it sees by writing to the card's real configuration, which
-  the guest cannot reach.
+* **Broadcom's other cards:** those of Wi-Fi 4 and older (`brcmsmac`, `b43`) have drivers that only use the old kind of interrupt, the BCM4360 has no free driver,
+  and for those in Apple's newer computers only Apple has the firmware. Some tablets with a BCM4356 also need a file of settings for their own board, which the
+  guest does not find. For the cards that are lent, two registers of the real configuration are passed on (ADR-0067).
 * **Atheros' oldest cards (`ath5k`):** the driver only uses the old kind of interrupt. `ath9k` does too unless told otherwise, so `vm-host` starts Linux with
   `ath9k.use_msi=1`.
 
-**Firmware.** What wired cards and USB adapters need is in the guest's RAM disk. For built-in Wi-Fi it is 18 MB packed, for about 50
+**Firmware.** What wired cards and USB adapters need is in the guest's RAM disk. For built-in Wi-Fi it is 22 MB packed, for about 60
 kinds of cards, and does not fit into the guest's memory. So it stays outside, in the archive `driver-vm-firmware`: Intel's cards from
-the 1000 to the BE200, MediaTek's MT7922, and what `ath10k` drives. When a driver asks for a file that Linux does not find, the init program
+the 1000 to the BE200, MediaTek's MT7922, and what `ath10k` and `brcmfmac` drive. When a driver asks for a file that Linux does not find, the init program
 (`init/src/firmware.rs`) asks for it by name through the virtio port `firmware`, `vm-host` (`src/firmware.rs`) sends it, and the init program
 unpacks it for the driver. Neither side has a list of cards. `vm-host` reads the archive where the boot loader put it, without a copy.
 

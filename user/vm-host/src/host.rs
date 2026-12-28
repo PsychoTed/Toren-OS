@@ -40,8 +40,8 @@ use libtoren::startup::Startup;
 use libtoren::vm::{Caller, Exit, Start, Vm};
 use libtoren::{
     Deadline, Error, Handle, Notification, OwnedHandle, clock_get, debug_write, hwlog, mem_create,
-    mem_map, mem_map_object, pci_config_read, pci_enable_bus_master, pci_irq_bind, thread_create,
-    thread_exit, window,
+    mem_map, mem_map_object, pci_config_read, pci_config_write, pci_enable_bus_master,
+    pci_irq_bind, thread_create, thread_exit, window,
 };
 
 const PAGE: u64 = 4096;
@@ -522,6 +522,8 @@ fn host(
         }
     }
     let mut masters = [false; pci::CARDS];
+    // It is said once: a guest can ask as often as it likes.
+    let mut refused = false;
 
     let mut lines = Lines::new();
     let mut started = false;
@@ -532,6 +534,16 @@ fn host(
             Exit::PortRead { port, width } => answer = devices.port_read(port, width).into(),
             Exit::PortWrite { port, width, value } => {
                 let effect = devices.port_write(port, width, value);
+                if let Some(pci::Passed { slot, at, value }) = effect.passed
+                    && let Some(card) = cards[slot]
+                    && let Err(error) = pci_config_write(card, at, value)
+                    && !core::mem::replace(&mut refused, true)
+                {
+                    say(format_args!(
+                        "vm-host: network card {}: {value:#x} was not written to {at:#x}: {error:?}\n",
+                        slot + 1
+                    ));
+                }
                 for (slot, state) in devices.pci.cards.iter().enumerate() {
                     let (Some(state), Some(handle)) = (state, cards[slot]) else {
                         continue;

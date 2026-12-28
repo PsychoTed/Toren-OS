@@ -34,7 +34,7 @@ third-party components are used:
 |[linux-raw-sys](https://crates.io/crates/linux-raw-sys) (Bytecode Alliance)|0.12.1|MIT OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception|Linux constants and structure layouts in `linux/`|
 |[BIP-39 English word list](https://github.com/bitcoin/bips/blob/master/bip-0039/english.txt) (Palatinus, Rusnak, Voisine, Bowe)|SHA-256 `2f5eed53…24dbda`|MIT|Recovery key words and passphrase suggestions, `tfs/src/bip39-english.txt`|
 
-An image also carries the driver VM's guest: Linux, `wpa_supplicant` with its libraries and firmware from Marvell, Realtek, MediaTek, Qualcomm Atheros and Intel, programs of their
+An image also carries the driver VM's guest: Linux, `wpa_supplicant` with its libraries and firmware from Marvell, Realtek, MediaTek, Qualcomm Atheros, Broadcom, Cypress and Intel, programs of their
 own that are not part of Toren. Their licenses are in `licenses/driver-vm.txt` on the image, and their source is published with
 them ([tools/driver-vm/licenses.txt](tools/driver-vm/licenses.txt)).
 
