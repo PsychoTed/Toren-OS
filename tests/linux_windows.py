@@ -34,6 +34,8 @@ MENU_WIDTH, MENU_HEIGHT = 64, 32
 OVER_YELLOW, OVER_RED = [bytes.fromhex(c) for c in ("706090", "681888")]
 PART = 40 * 40
 FIELD = WIDTH * HEIGHT // 4
+# How far a window's round corner reaches into it, and how many pixels it takes or mixes with what is below it.
+RADIUS, CORNER = 11, 35
 # The window of `weston-simple-shm` has a white border.
 WHITE = b"\xff\xff\xff"
 SIDE, BORDER = 250, 20
@@ -198,8 +200,11 @@ def test_gtk(toren):
     toren.type_line("linux /linux/bin/linux-gtk bar")
 
     def own_bar(width):
-        """Where the bar begins. Its corners are square: the round ones are the desktop's."""
-        return lambda s: next(s.rows(OWN_BAR, width), None)
+        """Where the bar begins. The window's round corners take the ends of its first rows, unless it is large."""
+        def place(screen):
+            row = next(screen.rows(OWN_BAR, width - 2 * RADIUS), None)
+            return row and (max(row[0] - RADIUS, 0), row[1])
+        return place
 
     x, y = toren.wait_until("A window with a title bar of its own", own_bar(GTK_WIDTH))
     # It is where Toren's bar was over the other window, so Toren draws none.
@@ -235,7 +240,8 @@ def test_gtk(toren):
 
 def test_windows(toren):
     toren.type_line("linux /linux/bin/linux-window")
-    whole = [FIELD * 3 // 4] * 4 + [FIELD]
+    # The lower two are in the window's corners. Toren's title bar has the upper ones.
+    whole = [FIELD * 3 // 4] * 2 + [FIELD * 3 // 4 - CORNER] * 2 + [FIELD]
     toren.wait_until(
         "One window: four fields, and then another colour in the middle",
         lambda s: [s.count(c) for c in (RED, GREEN, BLUE, YELLOW, MIDDLE)] == whole)

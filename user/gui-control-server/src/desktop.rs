@@ -8,6 +8,10 @@ pub const TITLE: u8 = 16;
 #[cfg(target_os = "none")]
 use toren_settings::Zone;
 
+/// The start button and the dock are low: larger corners would make pills of them.
+#[cfg(target_os = "none")]
+const MOST_ROUND: u32 = 8;
+
 const SECOND: u64 = 1_000_000_000;
 
 /// Only the time in the user's own zone (`zoned`): then nobody has to be told whose it is.
@@ -234,6 +238,7 @@ mod native {
             let Rect(x, y, w, h) = self.apps_rect();
             let p = palette();
             let radius = u32::from(crate::theme::style().corner_radius)
+                .min(super::MOST_ROUND)
                 .min(h / 2)
                 .min(w / 2);
             let edge = if pressed {
@@ -778,6 +783,7 @@ mod native {
             let Rect(x, y, w, h) = self.rect(Id::Dock);
             let p = palette();
             let radius = u32::from(crate::theme::style().corner_radius)
+                .min(super::MOST_ROUND)
                 .min(h / 2)
                 .min(w / 2);
             let light = core::array::from_fn(|i| {

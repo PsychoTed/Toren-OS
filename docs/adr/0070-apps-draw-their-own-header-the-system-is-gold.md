@@ -30,6 +30,9 @@ as Night's ordinary accent (ADR-0043 notes that the colour alone proves nothing)
    app that has the focus. The compositor draws it. It follows the start button when the user moves that, and hides with it. The terminal is part of the system and has none, nor do programs that
    have no Permissions page. While the app has a dialog open it does nothing, as before.
 6. **System dialogs have fixed colours inside too:** Night with gold as the accent, or High Contrast for who uses that.
+7. **The compositor cuts the corners of every floating window to `theme.corner_radius`** (12 logical pixels unless the user has another), whoever drew what is in them (John, 2026-12-28).
+   This replaces the soft rule of ADR-0024 section 5. Square content in a round frame looked like a mistake, and it was most visible on programs with a header of their own, which reach every corner.
+   Maximized, tiled and full-screen windows show every pixel. A system dialog's content is not cut: the gold frame lies outside it.
 
 The Wi-Fi panel under the tray has the gold frame too. The screen is dark while it asks for a password, and not while it shows the list of networks.
 
@@ -53,6 +56,8 @@ The timed question "Keep this look?" does not darken the screen, since the user 
 
 - A theme with an amber accent close to `#D99A45` is refused, and a saved look with such a colour loses its style and shows its bundled theme until the colour is changed.
 - When a system dialog opens or closes, the whole screen is drawn once.
+- A floating window does not show about 25 pixels in each corner (12 px at 100 %). The terminal has a margin around its text for that. Other programs rarely have anything there, and maximizing shows it.
+- When an app draws in a corner, what lies below that corner is drawn again too, but not what lies below the rest of the window.
 - Apps with their own header are responsible for keeping it usable with the keyboard and in narrow windows. The toolkit does it for those that use it.
 
 ## Order

@@ -389,7 +389,7 @@ entries are preserved when the service updates a known entry.
 | `network.cards` | System | `unknown` | `all` or `shielded`: whether a network card that the computer cannot fully shield is used, from the next start ([ADR-0067](../docs/adr/0067-lending-a-network-card-to-the-driver-vm.md)). Kept in `toren/boot.conf` alone; `unknown` when Toren was not started from an installed disk, and then it cannot be set |
 | `theme.selected` | User | `night` | `night`, `day`, `high-contrast` |
 | `theme.override.<role>` | User | `inherit` | `#RRGGBB` or `inherit` for any [colour role](../docs/adr/0028-settings-storage-and-themes.md) |
-| `theme.corner_radius` | User | 8 | 0–16 logical pixels |
+| `theme.corner_radius` | User | 12 | 0–16 logical pixels |
 | `theme.window_shadow` | User | true | true or false |
 | `theme.terminal.colors` | User | auto | auto, theme or console: [where the terminal's colours come from](../docs/THEMES.md#terminal-colours) |
 | `theme.terminal.<role>` | User | `inherit` | `#RRGGBB` or `inherit` for background, text, text_bright, text_dim, accent, ok, warning or error |

@@ -144,7 +144,7 @@ def check_trust_border(monitor):
     for x, dx in ((left, 1), (right, -1)):
         for y, dy in ((top, 1), (bottom, -1)):
             # An opaque three-pixel arc, with the extreme corner left uncovered.
-            for u, v in ((0, 0), (0, 8), (1, 5), (2, 3), (3, 2), (5, 1), (8, 0)):
+            for u, v in ((0, 0), (0, 12), (1, 6), (2, 5), (5, 2), (6, 1), (12, 0)):
                 col = (x + dx * u) * 3
                 actual = rows[y + dy * v][col:col + 3]
                 if (actual == marker) != bool(u or v):

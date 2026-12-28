@@ -33,7 +33,7 @@ impl Setting {
         Self(
             k,
             match k {
-                CornerRadius => 8,
+                CornerRadius => 12,
                 WindowShadow | GlassMode | GlassStrength => 1,
                 GlassOpacity => 70,
                 GlassSurfaces => 15,
@@ -542,7 +542,7 @@ impl ThemeCache {
                     pack(NIGHT.ok),
                     pack(NIGHT.warning),
                     pack(NIGHT.error),
-                    8,
+                    12,
                     1,
                     1,
                     pack(NIGHT.surface),
@@ -595,13 +595,13 @@ mod tests {
         values[Key::GlassTint as usize] = Key::GlassTint.parse("#123456").unwrap();
         values[Key::GlassOpacity as usize] = Key::GlassOpacity.parse("95").unwrap();
         values[Key::WindowShadow as usize] = Value::Appearance(Setting(Key::WindowShadow, 0));
-        values[Key::CornerRadius as usize] = Key::CornerRadius.parse("12").unwrap();
+        values[Key::CornerRadius as usize] = Key::CornerRadius.parse("9").unwrap();
         let a = Appearance::resolve(&values).unwrap();
         cache.publish(a);
         let style = cache.read().style();
         assert_eq!(style.opacity, 90);
         assert_eq!(style.tint, super::super::rgb(0x123456));
-        assert_eq!(style.corner_radius, 12);
+        assert_eq!(style.corner_radius, 9);
         assert!(!style.window_shadow);
         let seq = cache.generation();
         cache.publish(a);
