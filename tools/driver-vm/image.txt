@@ -1,6 +1,6 @@
 # The published guest that `make iso` puts into an image: a copy of guest.txt, made when that release exists.
-release driver-vm-6.18.70-5
+release driver-vm-6.18.70-6
 b54891eb2cd3c392fa932dbad8faab2e0f08e5343812aa9dd73273d982885f36  driver-vm-linux
-c5ede4e8671fcba0fe2ae181db69f3b0a286e706bbb4254707f974bead9c73bd  driver-vm-ramdisk
+412f5c2336f7cb8bab0ba5a02120264ed5673e825edaa37ea3f0620593782c3a  driver-vm-ramdisk
 a72b8437de07fdae5275ab2371f1b8deb8a93daedcdf02c8feef0f1e0ab788c0  driver-vm-firmware
 9b47017d711fbfc10710152b3eba8460682224d76448bdd808d270e8297219e8  driver-vm-licenses.txt
