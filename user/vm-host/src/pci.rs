@@ -21,10 +21,12 @@ const COMMAND: usize = 1;
 const MEMORY: u32 = 1 << 1;
 const BUS_MASTER: u32 = 1 << 2;
 const BARS: usize = 4;
-/// The two capabilities that Linux sees: MSI, here, and the card's own PCI Express one.
+/// The capabilities that Linux sees: MSI and power management, both imitated, and the card's own PCI Express one.
 const MSI: usize = 16;
 const EXPRESS: usize = 20;
 const EXPRESS_LENGTH: usize = 15;
+/// Some drivers (`alx`) refuse a card without power management. Nothing here reaches the card, which stays on.
+const POWER: usize = EXPRESS + EXPRESS_LENGTH;
 const MSI_ENABLED: u32 = 1 << 16;
 
 /// Where the guest sees a BAR of the card's, and its size. 0 is none.
@@ -65,7 +67,7 @@ impl Card {
         let next = if express.is_some() {
             4 * EXPRESS as u32
         } else {
-            0
+            4 * POWER as u32
         };
         // One message, to a 64-bit address.
         registers[MSI] = 1 << 23 | next << 8 | 0x05;
@@ -77,9 +79,12 @@ impl Card {
             for at in 0..EXPRESS_LENGTH {
                 registers[EXPRESS + at] = read(from + 4 * at as u16);
             }
-            // The end of the list.
-            registers[EXPRESS] &= !0xff00;
+            registers[EXPRESS] = registers[EXPRESS] & !0xff00 | (4 * POWER as u32) << 8;
         }
+        // The end of the list. Version 3, without waking the computer, and nothing is lost by sleeping.
+        registers[POWER] = 3 << 16 | 0x01;
+        registers[POWER + 1] = 1 << 3;
+        writable[POWER + 1] = 3;
         Self {
             registers,
             writable,
@@ -247,8 +252,9 @@ mod tests {
         assert_eq!(get(&mut pci, CARD, 8), 0x0200_0001);
         assert_eq!(get(&mut pci, CARD, 0x34), 0x40);
         assert_eq!(get(&mut pci, CARD, 0x40), 0x0080_5005);
-        // PCI Express, and nothing after it: MSI-X is not shown.
-        assert_eq!(get(&mut pci, CARD, 0x50), 0x0002_0010);
+        // PCI Express, power management, and nothing after it: MSI-X is not shown.
+        assert_eq!(get(&mut pci, CARD, 0x50), 0x0002_8c10);
+        assert_eq!(get(&mut pci, CARD, 0x8c), 0x0003_0001);
         assert_eq!(get(&mut pci, CARD, 0x54), 0x1000_8cc2);
         for other in 2..32 {
             assert_eq!(get(&mut pci, other, 0), u32::MAX);
@@ -258,6 +264,16 @@ mod tests {
             assert_eq!(pci.read(0xcfc, 4), u32::MAX, "{selected:x}");
         }
         assert!(!Pci::new().owns(0xcf8));
+    }
+
+    #[test]
+    fn a_card_without_pci_express_has_power_management() {
+        let bars = [[0; 2]; 6];
+        let mut pci = Pci::new();
+        pci.card = Some(Card::new(|at| if at == 0x34 { 0 } else { real(at) }, &bars));
+        assert_eq!(get(&mut pci, CARD, 0x40), 0x0080_8c05);
+        assert_eq!(get(&mut pci, CARD, 0x8c), 0x0003_0001);
+        assert_eq!(get(&mut pci, CARD, 0x50), 0);
     }
 
     #[test]

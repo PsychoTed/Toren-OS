@@ -8,6 +8,7 @@ use toren_gui::{Size, WindowState};
 
 struct Notes {
     own: bool,
+    sidebar: u32,
     added: u32,
 }
 
@@ -35,8 +36,12 @@ impl App for Notes {
     }
     fn header(&self) -> Option<Header<'_, Msg>> {
         let add = button(Text::data("+")).on_press(Msg::Add); // i18n: data (test)
-        self.own
-            .then(|| Header::new().start(vec![add.length(Length::Fixed(34))]))
+        let bar = Header::new().start(vec![add.length(Length::Fixed(34))]);
+        let bar = match self.sidebar {
+            0 => bar,
+            wide => bar.sidebar(wide).page(Text::data("Page")), // i18n: data (test)
+        };
+        self.own.then_some(bar)
     }
 }
 
@@ -46,6 +51,10 @@ const SIZE: Size = Size {
 };
 
 fn window(language: &str, own: bool) -> Ui<Notes> {
+    with_sidebar(language, own, 0)
+}
+
+fn with_sidebar(language: &str, own: bool, sidebar: u32) -> Ui<Notes> {
     let environment = Environment {
         language,
         translations: &[("en", ""), ("sv", "")],
@@ -53,7 +62,12 @@ fn window(language: &str, own: bool) -> Ui<Notes> {
         palette: Palette::NIGHT,
         fonts: Vec::new(),
     };
-    let mut ui = Ui::new(Notes { own, added: 0 }, environment, SIZE).unwrap();
+    let app = Notes {
+        own,
+        sidebar,
+        added: 0,
+    };
+    let mut ui = Ui::new(app, environment, SIZE).unwrap();
     ui.tick(Duration::from_secs(1));
     ui.set_activity(true, false);
     ui
@@ -182,4 +196,21 @@ fn a_window_never_loses_its_bar_and_says_it_in_the_users_language() {
     ui.set_language("de").unwrap();
     click(&mut ui, "Schließen");
     assert!(ui.closed());
+}
+
+#[test]
+fn a_sidebar_goes_up_to_the_top_with_the_title_above_it() {
+    let night = Palette::NIGHT;
+    let mut ui = with_sidebar("en", true, 120);
+    let title = bounds(&ui, "Notes");
+    assert_eq!(title.center(), (60, 20));
+    // The page's name is in the middle over the view beside it.
+    assert_eq!(bounds(&ui, "Page").center(), (260, 20));
+    // The app's elements and the rest of the bar are beside it.
+    assert!(bounds(&ui, "+").x >= 120);
+    assert_eq!(pixel(&mut ui, 4, 4), night.surface);
+    assert_eq!(pixel(&mut ui, 200, 20), night.background);
+    // It moves the window too.
+    ui.pointer(20, 20, Pointer::Press(Button::Primary));
+    assert_eq!(ui.take_window_command(), Some(WindowCommand::Move));
 }

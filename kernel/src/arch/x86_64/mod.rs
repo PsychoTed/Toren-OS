@@ -431,6 +431,12 @@ pub fn rtc() -> Option<DateTime> {
     cmos::read()
 }
 
+/// Self-test `ps2_start`.
+#[cfg(feature = "selftest")]
+pub fn test_ps2_start() -> bool {
+    keyboard::test_start()
+}
+
 /// Self-test: CMOS read retries on lock contention and RTC updates (DOS-225).
 #[cfg(feature = "selftest")]
 pub fn test_rtc_retry() -> bool {

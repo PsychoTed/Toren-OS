@@ -17,7 +17,10 @@ use super::{
 };
 use crate::descriptor::{CONFIG_HEADER_SIZE, MAX_CONFIG_SIZE, configuration_length};
 use crate::ecm::get_configuration;
-use crate::forward::{BUFFER, Buffer, Fault, Forward, Hardware, MAX_PIPES, Pipe, Pipes, pipes};
+use crate::forward::{
+    BUFFER, Buffer, Fault, Forward, Hardware, LARGE_BUFFER, LARGE_BUFFERS, MAX_PIPES, Pipe, Pipes,
+    Place, pipes, place,
+};
 use crate::layout::Cursor;
 use core::sync::atomic::Ordering;
 use libtoren::dma::fence;
@@ -27,11 +30,15 @@ use libtoren::{Endpoint, Handle, Notification, clock_get};
 const RING_ENTRIES: u64 = 16;
 const RING_SLOTS: u64 = RING_ENTRIES - 1;
 const RING_BYTES: u64 = RING_ENTRIES * TRB_SIZE;
-/// The buffers after the ring page. Each is a page, so none crosses a 64 KiB boundary.
+/// The buffers after the ring page. None crosses a 64 KiB boundary: a small one is a page, and a large one begins at such
+/// a boundary, because the allocation is aligned to its size.
 const BUFFERS: u64 = PAGE;
+const LARGE: u64 = LARGE_BUFFER as u64;
+const _: () = assert!(LARGE == 1 << 16 && BUFFERS + MAX_PIPES as u64 * PAGE <= LARGE);
 const _: () = assert!(BUFFER as u64 == PAGE && MAX_PIPES as u64 * RING_BYTES <= PAGE);
 /// One DMA allocation is a power of two (docs/ABI.md, 29).
-pub(in crate::target) const DMA_PAGES: u32 = (1 + MAX_PIPES as u32).next_power_of_two();
+pub(in crate::target) const DMA_PAGES: u32 =
+    ((1 + LARGE_BUFFERS as u32) * (LARGE / PAGE) as u32).next_power_of_two();
 /// Transfers that can end while a command or a control transfer is waited for, each with the event of its stop.
 pub(in crate::target) const TRANSFERS: usize = 2 * MAX_PIPES;
 /// Configurations looked through for the one the guest wants.
@@ -92,8 +99,14 @@ fn ring_offset(pipe: usize) -> u64 {
     pipe as u64 * RING_BYTES
 }
 
-fn buffer_offset(pipe: usize) -> u64 {
-    USB_DMA_OFFSET + BUFFERS + pipe as u64 * PAGE
+/// Where a pipe's buffer is in the DMA range, and its size.
+fn buffer(pipes: &Pipes, pipe: usize) -> (u64, usize) {
+    let place = place(pipes, pipe);
+    let offset = match place {
+        Place::Small => BUFFERS + pipe as u64 * PAGE,
+        Place::Large(index) => (1 + index as u64) * LARGE,
+    };
+    (offset, place.size())
 }
 
 /// The device while the guest uses it, with what it takes to reach it.
@@ -186,7 +199,10 @@ impl Reach<'_, '_> {
                     };
                     [
                         0,
-                        (u32::from(pipe.packet) << 16) | (kind << 3) | (3 << 1),
+                        (u32::from(pipe.packet) << 16)
+                            | (u32::from(pipe.burst) << 8)
+                            | (kind << 3)
+                            | (3 << 1),
                         ring as u32 | 1,
                         (ring >> 32) as u32,
                         3072, // Average TRB length (xHCI 4.14.1.1: 3 KiB for bulk).
@@ -216,6 +232,8 @@ impl Reach<'_, '_> {
     #[inline(never)]
     fn ask(&mut self, setup: u64, length: usize) -> Result<usize, Fault> {
         let mut data = [0; MAX_CONFIG_SIZE];
+        // Data to the device goes through `ask_into`.
+        debug_assert!(length == 0 || setup & 0x80 != 0);
         self.ask_into(setup, &mut data[..length])
     }
 
@@ -283,14 +301,15 @@ impl Hardware for Reach<'_, '_> {
         {
             self.fail(error);
         }
-        if self.failed.is_some() || length > BUFFER {
+        let (buffer, size) = buffer(&self.controller.pipes, pipe);
+        if self.failed.is_some() || length > size {
             return;
         }
         let cursor = &mut self.controller.rings[pipe];
         let ring = ring_offset(pipe);
         let offset = ring + cursor.index * TRB_SIZE;
         let trb = USB_DMA_OFFSET + offset;
-        dma_write_pair(trb, self.endpoint.usb_dma + BUFFERS + pipe as u64 * PAGE);
+        dma_write_pair(trb, self.endpoint.usb_dma + buffer);
         dma_write(trb + 8, length as u32);
         if cursor.index + 1 == RING_SLOTS {
             let link = USB_DMA_OFFSET + ring + RING_SLOTS * TRB_SIZE;
@@ -305,14 +324,17 @@ impl Hardware for Reach<'_, '_> {
         self.endpoint.ring_doorbell(self.io, dci);
     }
 
-    fn control(&mut self, setup: [u8; 8]) -> Result<usize, Fault> {
+    fn control(&mut self, setup: [u8; 8], data: &mut [u8]) -> Result<usize, Fault> {
         let [kind, request, v0, v1, i0, i1, l0, l1] = setup;
         let length = usize::from(u16::from_le_bytes([l0, l1])).min(MAX_CONFIG_SIZE);
-        // Only what `Endpoint0::control` can do: data to the host, or none.
+        let setup = u64::from_le_bytes([kind, request, v0, v1, i0, i1, 0, 0]);
+        if !data.is_empty() && kind & 0x80 == 0 {
+            return self.ask_into(setup, data);
+        }
+        // What `Endpoint0::control` cannot do.
         if (kind & 0x80 != 0) != (length != 0) {
             return Err(Fault::Stall);
         }
-        let setup = u64::from_le_bytes([kind, request, v0, v1, i0, i1, 0, 0]);
         self.ask(setup, length)
     }
 
@@ -342,9 +364,10 @@ impl Hardware for Reach<'_, '_> {
 
     fn write(&mut self, pipe: usize, offset: usize, data: &[u8]) {
         assert!(pipe < MAX_PIPES && offset + data.len() <= BUFFER);
+        let (start, _) = buffer(&self.controller.pipes, pipe);
         // SAFETY: inside the pipe's buffer in the mapped DMA range. `Forward` writes only while no transfer uses it.
         unsafe {
-            dma_pointer(buffer_offset(pipe) + offset as u64)
+            dma_pointer(USB_DMA_OFFSET + start + offset as u64)
                 .copy_from_nonoverlapping(data.as_ptr(), data.len());
         }
     }
@@ -354,7 +377,8 @@ impl Hardware for Reach<'_, '_> {
             Buffer::Control => (self.endpoint.offset + DATA, MAX_CONFIG_SIZE),
             Buffer::Pipe(pipe) => {
                 assert!(pipe < MAX_PIPES);
-                (buffer_offset(pipe), BUFFER)
+                let (start, size) = self::buffer(&self.controller.pipes, pipe);
+                (USB_DMA_OFFSET + start, size)
             }
         };
         assert!(offset + data.len() <= size);
@@ -539,12 +563,13 @@ impl Guest {
         let Some(device) = device else {
             return Ok(());
         };
-        // `enum usb_device_speed` of Linux: 1 low, 2 full, 3 high. The controller has low and full the other way
-        // round.
+        // `enum usb_device_speed` of Linux: 1 low, 2 full, 3 high, 5 USB 3, which is enough for its faster kinds. The
+        // controller has low and full the other way round, and USB 3 from 4.
         let speed: u32 = match device.endpoint.speed {
             1 => 2,
             2 => 1,
-            speed => speed,
+            3 => 3,
+            _ => 5,
         };
         let mut request = [0; ul::ATTACH_BYTES];
         request[..4].copy_from_slice(&speed.to_le_bytes());

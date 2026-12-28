@@ -2,14 +2,9 @@
 # Einstellungen (apps/settings).
 
 settings-title = Einstellungen
+pages = Seiten
 appearance = Darstellung
-current-look = Ihre aktuelle Darstellung
-sample-text = Text
-sample-dim = Hinweis
-sample-accent = Akzent
-sample-ok = OK
-sample-warning = Warnung
-sample-error = Fehler
+theme = Design
 export-hint = Farben, Ecken und Glas als Designdatei speichern.
 export = In eine Datei exportieren...
 theme-files = Designdateien
@@ -71,7 +66,6 @@ logs-not-saved = Die Protokolle konnten nicht gespeichert werden. Versuchen Sie 
 logs-no-answer = Der Protokolldienst antwortet nicht. Versuchen Sie es erneut.
 
 time = Datum und Uhrzeit
-time-page = Zeit
 city-search = Tippen, um Stadt oder Land zu suchen: { $text }|
 cities = Städte
 no-city = Keine Stadt passt. Versuchen Sie eine andere Stadt in derselben Zeitzone.
@@ -82,7 +76,6 @@ more-options = Weitere Optionen
 hardware-clock = Die eigene Uhr dieses Computers zeigt Ortszeit
 hardware-clock-hint = Wählen Sie dies, wenn hier auch Windows läuft. Es zählt nur, bis Toren die Zeit aus dem Netz hat.
 
-language = Sprache
 language-and-keyboard = Sprache und Tastatur
 language-hint = Die Sprache der Texte in Toren:
 keyboard-hint = Die Tastaturbelegung:

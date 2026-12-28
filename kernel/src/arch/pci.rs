@@ -1489,18 +1489,17 @@ fn prepare_xhci(function: &Function) -> Result<(), ClaimError> {
     })?;
     disable_bus_master(function.config, AliasAccess::START)?;
     // Give the driver a clean controller before it programs any rings.
-    // Bus master activation requires PCIe drain status.
-    let pcie = pcie_device_control(|reg| read_ecam(function.config, reg as u64)).map_err(|_| ClaimError::Handoff)?;
-    if let Some(offset) = pcie
+    if let Some(offset) = pcie_device_control(|reg| read_ecam(function.config, reg as u64))
+        .map_err(|_| ClaimError::Handoff)?
         && transactions_pending(read_ecam(function.config, offset as u64)) != Ok(false)
     {
         return Err(ClaimError::Handoff);
     }
-    if pcie.is_some() || is_fixed(function.config) {
-        xhci_registers(function, AliasAccess::START, XhciWrite::NoReadBack, |size, access| {
-            super::pci_xhci::reset(size, access, super::monotonic_ns, || crate::sched::sleep_ms(1))
-        })?;
-    }
+    // Also without PCIe, where there is no drain status to wait for: Intel's chipsets have their
+    // controller there (DOS-301). It is halted, and the reset ends what may be left.
+    xhci_registers(function, AliasAccess::START, XhciWrite::NoReadBack, |size, access| {
+        super::pci_xhci::reset(size, access, super::monotonic_ns, || crate::sched::sleep_ms(1))
+    })?;
     prepare_coherent_dma(function.config)
 }
 
@@ -1593,9 +1592,44 @@ fn reset_ahci(function: &Function, access: AliasAccess, wait: &mut dyn FnMut()) 
     })
 }
 
-/// Take an Intel LPSS I2C controller from the firmware: power state D0, bus mastering off,
-/// memory decoding on (firmware often leaves both of these LPSS functions off), out of
-/// LPSS reset, a DesignWare core answering, and the controller disabled.
+/// Turn on a function that the firmware or another system left asleep (D1 to D3hot), before
+/// anything else is asked of it: asleep, its registers do not answer. A function may forget its
+/// addresses when it wakes, and is then refused.
+#[inline(never)]
+fn wake(device: &Device, function: &Function) -> Result<(), ClaimError> {
+    let step = |name, error| prepare_step_failed(function, "power", name, error);
+    let mut read = |reg| read_ecam(function.config, reg as u64);
+    let header = (read(0x0c) >> 16) as u8;
+    let Some(pm) = conventional_capability(&mut read, header, 0x01)
+        .map_err(|_| step("capability list", ClaimError::Handoff))?
+    else {
+        return Ok(());
+    };
+    let pmcsr = read(pm + 4) as u16;
+    if pmcsr & 3 == 0 {
+        return Ok(());
+    }
+    let state = with_pci_alias(function.config, AliasAccess::START, || {
+        probe_config_halfword(pm + 4, Some(pmcsr & !3))
+    })?;
+    // PCI PM 1.2, 5.6.1: 10 ms from D3hot to D0 before the next access.
+    crate::sched::sleep_ms(10);
+    crate::println!(
+        "PCI: {:04x}:{:02x}:{:02x}.{} was left in power state D{}, turned on",
+        function.segment, function.bus, function.device, function.function, pmcsr & 3
+    );
+    if state & 3 != 0 {
+        return Err(step("power state D0", ClaimError::Handoff));
+    }
+    if function.bars.iter().enumerate().any(|(slot, bar)| bar.is_some_and(|bar| !device.bar_matches(slot, bar))) {
+        return Err(step("addresses lost while asleep", ClaimError::Handoff));
+    }
+    Ok(())
+}
+
+/// Take an Intel LPSS I2C controller from the firmware: bus mastering off, memory decoding on
+/// (firmware often leaves it off), through the LPSS reset, a DesignWare core answering, and the
+/// controller disabled.
 fn prepare_lpss(device: &Device, function: &Function) -> Result<(), ClaimError> {
     // Name the step that refused the controller, so a real-hardware log says more than
     // "Handoff" (as DOS-181 did for AHCI).
@@ -1612,27 +1646,6 @@ fn prepare_lpss(device: &Device, function: &Function) -> Result<(), ClaimError> 
     let bar = function.bars[slot].ok_or_else(|| step("BAR0 inventory", ClaimError::Handoff))?;
     if !device.bar_matches(slot, bar) {
         return Err(step("BAR0 changed since boot", ClaimError::Handoff));
-    }
-    let mut read = |reg| read_ecam(function.config, reg as u64);
-    let header = (read(0x0c) >> 16) as u8;
-    let pm = conventional_capability(&mut read, header, 0x01)
-        .map_err(|_| step("capability list", ClaimError::Handoff))?;
-    if let Some(pm) = pm {
-        let pmcsr = read(pm + 4) as u16;
-        if pmcsr & 3 != 0 {
-            let state = with_pci_alias(function.config, AliasAccess::START, || {
-                probe_config_halfword(pm + 4, Some(pmcsr & !3))
-            })?;
-            // PCI PM 1.2, 5.6.1: 10 ms from D3hot to D0 before the next access.
-            crate::sched::sleep_ms(10);
-            if state & 3 != 0 || !device.bar_matches(slot, bar) {
-                crate::println!(
-                    "PCI: {:04x}:{:02x}:{:02x}.{} did not come back from D{} with its BAR",
-                    function.segment, function.bus, function.device, function.function, pmcsr & 3
-                );
-                return Err(step("power state D0", ClaimError::Handoff));
-            }
-        }
     }
     disable_bus_master(function.config, AliasAccess::START)?;
     if read_ecam(function.config, 4) as u16 & COMMAND_MEMORY == 0
@@ -3231,8 +3244,9 @@ fn assign_root(
         let _probe = probe_slot(AliasAccess::START)?;
         FUNCTIONS.lock()[device.index]
     };
-    #[cfg(target_arch = "aarch64")]
     if driver_class(&function).is_some() {
+        wake(&device, &function)?;
+        #[cfg(target_arch = "aarch64")]
         memory_decode_on(&function)?;
     }
     if function.class == XHCI_CLASS {
@@ -5732,7 +5746,8 @@ fn test_block_driver(class: DriverClass, name: &str, label: &str) -> bool {
     // function helps, if it has one. Then the full test on the same, reassigned function.
     let mut ok = true;
     let resets = resets_itself(function.config).is_some();
-    crate::println!("TEST: {label} resets_itself={resets}");
+    let asleep = test_sleep(&function);
+    crate::println!("TEST: {label} resets_itself={resets} asleep={}", asleep.is_some());
     for (args, code, stuck) in [("selftest-abort", 3, false), ("selftest-abort", 3, true), ("selftest", 0, false)] {
         if stuck {
             if !resets {
@@ -5745,6 +5760,11 @@ fn test_block_driver(class: DriverClass, name: &str, label: &str) -> bool {
         let completed = status == Some(ExitStatus::Exited(code));
         if !completed {
             crate::println!("TEST: {label} {args} exit={status:?}");
+        }
+        // The driver got it awake (DOS-301).
+        if asleep.is_some_and(|state| read_ecam(function.config, state as u64) & 3 != 0) {
+            crate::println!("TEST: {label} still asleep");
+            ok = false;
         }
         let deadline = crate::sched::deadline_after_ms(3_000);
         let claimed = loop {
@@ -5859,6 +5879,43 @@ fn test_legacy_reset_failure(function: Function) -> bool {
     reset_attempted && quarantined && if cut_off { freed } else { pinned }
 }
 
+/// A USB controller that another system has used: what it set must be gone when a driver gets the controller
+/// (DOS-301). Without PCIe, as in Intel's chipsets.
+#[cfg(feature = "selftest")]
+fn test_leftovers(function: Function) -> bool {
+    /// How many devices the controller serves (`CONFIG`), after the capability registers.
+    const CONFIG: u64 = 0x38;
+    let slots = |write: Option<u32>| {
+        let mut value = None;
+        let done = xhci_registers(&function, AliasAccess::START, XhciWrite::ReadBack, |_, access| {
+            value = access(0, None).and_then(|first| access(u64::from(first & 0xff) + CONFIG, write));
+            Ok(())
+        });
+        done.ok().and(value)
+    };
+    // The firmware for aarch64 may leave its registers off.
+    #[cfg(target_arch = "aarch64")]
+    if memory_decode_on(&function).is_err() {
+        return false;
+    }
+    let before = slots(Some(5));
+    let Ok((device, _, root)) = assign(function.address()) else { return false };
+    let after = slots(None);
+    cancel_assignment(&device, root);
+    crate::println!("TEST: pci_xhci_leftovers before={before:?} after={after:?}");
+    before == Some(5) && after == Some(0)
+}
+
+/// Put a function to sleep (D3hot), as another system may leave it. `None`: it has no such state.
+#[cfg(feature = "selftest")]
+fn test_sleep(function: &Function) -> Option<usize> {
+    let mut read = |reg| read_ecam(function.config, reg as u64);
+    let header = (read(0x0c) >> 16) as u8;
+    let state = conventional_capability(&mut read, header, 0x01).ok()?? + 4;
+    let now = with_pci_alias(function.config, AliasAccess::START, || probe_config_halfword(state, Some(3))).ok()?;
+    (now & 3 == 3).then_some(state)
+}
+
 #[cfg(feature = "selftest")]
 pub fn test_legacy_dma() -> bool {
     use crate::programs::{self, Target};
@@ -5867,6 +5924,7 @@ pub fn test_legacy_dma() -> bool {
     let Some(function) = function else { return false };
     let Some(Target::Module(module)) = programs::find_any("elftest") else { return false };
     matches!(drain_status(function.config), Ok(None))
+        && test_leftovers(function)
         && test_driver_dma_mapping(function, module)
         && test_legacy_reset_failure(function)
 }

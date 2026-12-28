@@ -29,11 +29,16 @@ type Stage = (u64, u32, u32);
 
 pub fn stages(setup: u64, length: usize, data: u64) -> [Option<Stage>; 3] {
     let request = ((length as u64) << 48) | setup;
-    let (trt, direction) = if length == 0 { (0, IN) } else { (3 << 16, 0) };
+    // The status stage goes the other way than the data.
+    let (trt, data_flags, direction) = match (length, setup & 0x80 != 0) {
+        (0, _) => (0, 0, IN),
+        (_, true) => (3 << 16, IN | ISP, 0),
+        (_, false) => (2 << 16, 0, IN),
+    };
 
     [
         Some((request, 8, (SETUP_STAGE << 10) | IDT | trt)),
-        (length != 0).then_some((data, length as u32, (DATA_STAGE << 10) | IN | ISP)),
+        (length != 0).then_some((data, length as u32, (DATA_STAGE << 10) | data_flags)),
         Some((0, 0, (STATUS_STAGE << 10) | IOC | direction)),
     ]
 }
@@ -186,6 +191,18 @@ mod tests {
                 Some((0, 0, 0x11020))
             ]
         );
+    }
+
+    #[test]
+    fn data_to_the_device_has_its_own_directions() {
+        let [setup, data, status] = stages(0x0000_0000_05c0, 4, 0x1000);
+        assert_eq!(setup.unwrap().2, 0x30840);
+        assert_eq!(data, Some((0x1000, 4, 0x10c04)));
+        assert_eq!(status.unwrap().2, 0x1020);
+        let [setup, data, status] = stages(0x0000_0000_0540, 4, 0x1000);
+        assert_eq!(setup, Some((0x0004_0000_0000_0540, 8, 0x20840)));
+        assert_eq!(data, Some((0x1000, 4, 0xc00)));
+        assert_eq!(status.unwrap().2, 0x11020);
     }
 
     #[test]

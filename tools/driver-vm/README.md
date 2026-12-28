@@ -24,7 +24,7 @@ init program runs, then with a USB network adapter of QEMU's that Toren hands ov
 drivers:
 
 ```sh
-tools/driver-vm/build-kernel.sh $W/linux $W/wifi wifi-usb pci
+tools/driver-vm/build-kernel.sh $W/linux $W/wifi wifi-usb pci wifi-pci
 make test-driver-vm DRIVER_VM_LINUX=$W/wifi/arch/x86/boot/bzImage DRIVER_VM_RAMDISK=$W/initramfs.gz
 ```
 

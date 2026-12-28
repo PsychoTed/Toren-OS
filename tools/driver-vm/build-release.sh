@@ -10,7 +10,7 @@ mkdir -p "$1" "$2"
 work=$(realpath "$1") out=$(realpath "$2")
 
 "$here/fetch-source.sh" "$work/linux"
-"$here/build-kernel.sh" "$work/linux" "$work/guest" wifi-usb pci
+"$here/build-kernel.sh" "$work/linux" "$work/guest" wifi-usb pci wifi-pci
 "$here/build-login.sh" "$work/login"
 "$here/fetch-firmware.sh" "$work/firmware"
 "$here/build-initramfs.sh" "$work/initramfs.gz" "$work/login/wpa_supplicant" "$work/firmware"
@@ -62,7 +62,14 @@ part() {
     part "LGPL 2.1 (libnl and the C library)" /usr/share/common-licenses/LGPL-2.1
     part "Apache 2.0 (OpenSSL)" /usr/share/common-licenses/Apache-2.0
     part "MIT (the Rust standard library, the crate libc and our init program)" "$rust/licenses/MIT.txt"
-    part "Marvell's firmware" "$work/firmware/lib/firmware/mrvl/LICENCE.Marvell"
+    firmware=$work/firmware/lib/firmware
+    part "Marvell's firmware" "$firmware/mrvl/LICENCE.Marvell"
+    part "Realtek's firmware for wired cards" "$firmware/rtl_nic/LICENSE.r8169"
+    part "Realtek's firmware for Wi-Fi" "$firmware/rtlwifi/LICENCE.rtlwifi_firmware.txt"
+    part "MediaTek's firmware for MT7601U and MT7662" "$firmware/LICENCE.ralink_a_mediatek_company_firmware"
+    part "Ralink's firmware" "$firmware/LICENCE.ralink-firmware.txt"
+    part "Intel's firmware for Wi-Fi" "$firmware/LICENCE.iwlwifi_firmware"
+    part "MediaTek's firmware for MT7610 and MT7921" "$firmware/mediatek/LICENCE.mediatek"
 } >"$out/driver-vm-licenses.txt"
 (cd "$out" && sha256sum driver-vm-linux driver-vm-ramdisk driver-vm-licenses.txt driver-vm-sources.tar >SHA256SUMS.txt)
 ls -l "$out"

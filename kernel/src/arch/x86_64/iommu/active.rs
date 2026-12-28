@@ -576,7 +576,12 @@ impl Active {
         let mut outside = 0;
         for place in places {
             let Some(unit) = routes::unit(&plain, places, place.address) else {
-                outside += 1;
+                // Bridges reach no memory for themselves, and AMD's table leaves out the unit's own function.
+                if place.class >> 16 != 6 && place.class >> 8 != 0x0806 {
+                    let (s, b, d, f) = place.address;
+                    crate::println!("IOMMU: {s:04x}:{b:02x}:{d:02x}.{f} is behind no unit");
+                    outside += 1;
+                }
                 continue;
             };
             if self.units[unit].is_none() {

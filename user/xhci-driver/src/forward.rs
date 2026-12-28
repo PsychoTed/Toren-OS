@@ -9,7 +9,8 @@
 
 use crate::descriptor::{CONFIG_HEADER_SIZE, configuration_length, interrupt_parameters};
 
-/// The devices the guest gets, by vendor and product.
+/// The devices the guest gets even if Toren could use them itself, by vendor and product. The others are in
+/// `crate::adapters`.
 pub fn wanted(vendor: u16, product: u16) -> bool {
     matches!(
         (vendor, product),
@@ -38,8 +39,14 @@ const UNLINKED_IN_TIME: i32 = -104;
 
 /// Endpoints besides endpoint 0. A Wi-Fi card with Bluetooth beside it has at least 7.
 pub const MAX_PIPES: usize = 15;
-/// One transfer of the controller, and the buffer of each pipe: a multiple of every packet size.
+/// The buffer of each pipe, and the longest transfer to the device: a multiple of every packet size.
 pub const BUFFER: usize = 4096;
+/// The buffer of the first bulk pipes to the host. Fast adapters send many frames in one transfer, up to 48 KiB.
+/// No more than one TRB can take.
+pub const LARGE_BUFFER: usize = 64 * 1024;
+pub const LARGE_BUFFERS: usize = 3;
+/// Data of a control request to the device.
+const CONTROL: usize = 1024;
 /// What the guest may ask for in one go.
 const TRANSFER_MAX: usize = 1 << 20;
 /// Transfers to the host that wait. Linux's network drivers keep up to 60.
@@ -64,10 +71,10 @@ pub enum Buffer {
 }
 
 pub trait Hardware {
-    /// Starts a transfer of `length` bytes, at most [`BUFFER`], on an idle pipe.
+    /// Starts a transfer of `length` bytes, at most the pipe's [`Place::size`], on an idle pipe.
     fn start(&mut self, pipe: usize, length: usize);
-    /// A whole control request without data to the device. Answers the bytes received.
-    fn control(&mut self, setup: [u8; 8]) -> Result<usize, Fault>;
+    /// A whole control request, with `data` to the device. Answers the bytes received.
+    fn control(&mut self, setup: [u8; 8], data: &mut [u8]) -> Result<usize, Fault>;
     /// SET_CONFIGURATION: ends all transfers and makes this configuration's pipes ready.
     fn configure(&mut self, value: u8) -> Result<Pipes, Fault>;
     /// Ends the pipe's transfer, and starts over as the device does: the next packet is an even one.
@@ -85,9 +92,41 @@ pub struct Pipe {
     pub interface: u8,
     /// An interrupt endpoint's, as the controller wants it. `None`: bulk.
     pub interval: Option<u8>,
+    /// USB 3: packets after the first that a bulk endpoint takes in one go.
+    pub burst: u8,
 }
 
 pub type Pipes = [Option<Pipe>; MAX_PIPES];
+
+/// A pipe's buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// The pipe's own.
+    Small,
+    /// One of the [`LARGE_BUFFERS`].
+    Large(usize),
+}
+
+impl Place {
+    pub const fn size(self) -> usize {
+        match self {
+            Self::Small => BUFFER,
+            Self::Large(_) => LARGE_BUFFER,
+        }
+    }
+}
+
+pub fn place(pipes: &Pipes, pipe: usize) -> Place {
+    let large = |pipe: &Option<Pipe>| {
+        pipe.is_some_and(|info| info.interval.is_none() && info.address & 0x80 != 0)
+    };
+    let before = pipes[..pipe].iter().filter(|pipe| large(pipe)).count();
+    if large(&pipes[pipe]) && before < LARGE_BUFFERS {
+        Place::Large(before)
+    } else {
+        Place::Small
+    }
+}
 
 /// The bulk and interrupt endpoints of a configuration, whichever setting of an interface has them. Others, and
 /// interrupt endpoints to the device, are left out: the guest finds that they do not answer.
@@ -97,11 +136,21 @@ pub fn pipes(bytes: &[u8], major: u8, speed: u32) -> Option<Pipes> {
     }
     let mut pipes: Pipes = [None; MAX_PIPES];
     let mut interface = 0;
+    // The endpoint that was just read, for what USB 3 says about it next.
+    let mut last = None;
     let mut rest = &bytes[CONFIG_HEADER_SIZE..];
     while let [length, kind, ..] = *rest {
         let (d, next) = rest.split_at_checked(length.into())?;
         rest = next;
+        let described = last.take();
         match (kind, d) {
+            (48, [_, _, burst, ..]) => {
+                if let Some(Some(pipe)) = described.map(|at: usize| &mut pipes[at])
+                    && pipe.interval.is_none()
+                {
+                    pipe.burst = (*burst).min(15);
+                }
+            }
             (4, [_, _, number, ..]) => interface = *number,
             (5, &[_, _, address, attributes, p0, p1, interval, ..]) if address & 15 != 0 => {
                 let raw = u16::from_le_bytes([p0, p1]);
@@ -120,13 +169,15 @@ pub fn pipes(bytes: &[u8], major: u8, speed: u32) -> Option<Pipes> {
                 let known = pipes.iter().flatten().any(|pipe| pipe.address == address);
                 if !known
                     && (1..=1024).contains(&packet)
-                    && let Some(free) = pipes.iter_mut().find(|pipe| pipe.is_none())
+                    && let Some(free) = pipes.iter().position(|pipe| pipe.is_none())
                 {
-                    *free = Some(Pipe {
+                    last = Some(free);
+                    pipes[free] = Some(Pipe {
                         address,
                         packet,
                         interface,
                         interval,
+                        burst: 0,
                     });
                 }
             }
@@ -185,6 +236,10 @@ pub struct Forward {
     filling: Option<usize>,
     /// Data for a refused transfer that still comes.
     skip: usize,
+    /// A control request whose data is arriving: its sequence number and setup packet, and how much there is and
+    /// will be.
+    sending: Option<(u32, [u8; 8], usize, usize)>,
+    control: [u8; CONTROL],
     answer: Option<Answer>,
 }
 
@@ -219,6 +274,8 @@ impl Forward {
             head_length: 0,
             filling: None,
             skip: 0,
+            sending: None,
+            control: [0; CONTROL],
             answer: None,
         }
     }
@@ -242,6 +299,21 @@ impl Forward {
                 if self.skip > 0 {
                     return Ok(taken);
                 }
+            } else if let Some((sequence, setup, have, length)) = self.sending {
+                let part = (length - have).min(rest.len());
+                self.control[have..have + part].copy_from_slice(&rest[..part]);
+                taken += part;
+                if have + part < length {
+                    self.sending = Some((sequence, setup, have + part, length));
+                    return Ok(taken);
+                }
+                self.sending = None;
+                let result = hardware.control(setup, &mut self.control[..length]);
+                let (status, actual) = match result {
+                    Ok(_) => (0, length),
+                    Err(fault) => (status(fault), 0),
+                };
+                self.reply(sequence, status, actual, None);
             } else if let Some(pipe) = self.filling {
                 let part = self.fill(pipe, rest, hardware);
                 taken += part;
@@ -303,9 +375,14 @@ impl Forward {
             ];
             let asked = usize::from(u16::from_le_bytes([setup[6], setup[7]]));
             let result = if (setup[0] & 0x80 != 0) != to_host && asked != 0 {
+                self.skip = if to_host { 0 } else { length };
                 Err(Fault::Other)
             } else if !to_host && length > 0 {
-                // No driver tried so far sends data this way.
+                // `answer` is empty, and stays so until the data is here.
+                if length == asked && length <= CONTROL {
+                    self.sending = Some((sequence, setup, 0, length));
+                    return Ok(true);
+                }
                 self.skip = length;
                 Err(Fault::Stall)
             } else {
@@ -377,7 +454,7 @@ impl Forward {
             }
             // SET_INTERFACE, and CLEAR_FEATURE for a halted endpoint.
             (1, 11) | (2, 1) => {
-                hardware.control(setup)?;
+                hardware.control(setup, &mut [])?;
                 for pipe in 0..MAX_PIPES {
                     if self.pipes[pipe].is_some_and(|info| {
                         index
@@ -393,7 +470,7 @@ impl Forward {
                 }
                 Ok(0)
             }
-            _ => hardware.control(setup),
+            _ => hardware.control(setup, &mut []),
         }
     }
 
@@ -445,7 +522,7 @@ impl Forward {
         // Whole packets, or a full one would not fit.
         let length = (self.waiting[waiting].length as usize)
             .next_multiple_of(usize::from(info.packet).max(1))
-            .min(BUFFER);
+            .min(place(&self.pipes, pipe).size());
         self.states[pipe] = State::Running;
         hardware.start(pipe, length);
     }
@@ -556,11 +633,12 @@ impl Forward {
                 continue;
             };
             let waiting = self.remove_waiting(at);
+            let buffer = place(&self.pipes, pipe).size();
             let (status, length) = match result {
                 // Longer than the buffer, or than what the guest has room for.
                 Ok(length)
                     if length > waiting.length as usize
-                        || (length == BUFFER && waiting.length as usize > BUFFER) =>
+                        || (length == buffer && waiting.length as usize > buffer) =>
                 {
                     (OVERFLOW, 0)
                 }
@@ -634,12 +712,14 @@ mod tests {
             packet: 512,
             interface: 1,
             interval: None,
+            burst: 0,
         });
         pipes[1] = Some(Pipe {
             address: 0x81,
             packet: 512,
             interface: 1,
             interval: None,
+            burst: 0,
         });
         pipes
     };
@@ -647,18 +727,23 @@ mod tests {
     struct Fake {
         buffers: [Vec<u8>; MAX_PIPES],
         control: Vec<u8>,
+        sent: Vec<([u8; 8], Vec<u8>)>,
         started: Vec<(usize, usize)>,
         restarted: Vec<usize>,
     }
 
     impl Hardware for Fake {
         fn start(&mut self, pipe: usize, length: usize) {
-            assert!(length <= BUFFER);
+            assert!(length <= place(&PIPES, pipe).size());
             self.started.push((pipe, length));
         }
-        fn control(&mut self, setup: [u8; 8]) -> Result<usize, Fault> {
+        fn control(&mut self, setup: [u8; 8], data: &mut [u8]) -> Result<usize, Fault> {
             if setup[1] == 0xff {
                 return Err(Fault::Stall);
+            }
+            if !data.is_empty() {
+                self.sent.push((setup, data.to_vec()));
+                return Ok(data.len());
             }
             Ok(self.control.len())
         }
@@ -686,8 +771,9 @@ mod tests {
 
     fn device() -> (Forward, Fake) {
         let mut fake = Fake {
-            buffers: core::array::from_fn(|_| vec![0; BUFFER]),
+            buffers: core::array::from_fn(|pipe| vec![0; place(&PIPES, pipe).size()]),
             control: b"descriptor".to_vec(),
+            sent: Vec::new(),
             started: Vec::new(),
             restarted: Vec::new(),
         };
@@ -772,6 +858,83 @@ mod tests {
         );
         assert_eq!(forward.feed(&[], &mut fake), Ok(0));
         assert_eq!(answers(&mut forward, &mut fake).len(), 1);
+    }
+
+    #[test]
+    fn a_control_request_can_carry_data() {
+        let (mut forward, mut fake) = device();
+        let write = |sequence, request, data: &[u8]| {
+            let mut message = submit(sequence, false, 0, 0, data.len());
+            let [low, high] = (data.len() as u16).to_le_bytes();
+            message[40..].copy_from_slice(&[0x40, request, 0, 0x55, 0, 0, low, high]);
+            [message, data.to_vec()].concat()
+        };
+        // In two pieces, and with another message after it, which waits for the answer.
+        let message = [write(101, 5, b"value"), write(102, 0xff, b"no")].concat();
+        assert_eq!(forward.feed(&message[..HEAD + 2], &mut fake), Ok(HEAD + 2));
+        assert!(answers(&mut forward, &mut fake).is_empty());
+        let fed = HEAD + 2 + forward.feed(&message[HEAD + 2..], &mut fake).unwrap();
+        assert_eq!(
+            fake.sent,
+            [([0x40, 5, 0, 0x55, 0, 0, 5, 0], b"value".to_vec())]
+        );
+        assert_eq!(answers(&mut forward, &mut fake), [(ANSWER, 101, 0, vec![])]);
+        forward.feed(&message[fed..], &mut fake).unwrap();
+        assert_eq!(
+            answers(&mut forward, &mut fake),
+            [(ANSWER, 102, STALLED, vec![])]
+        );
+        // More than the buffer holds: refused, and the stream goes on after it.
+        let message = [write(103, 5, &[1; CONTROL + 1]), write(104, 5, b"x")].concat();
+        let fed = forward.feed(&message, &mut fake).unwrap();
+        assert_eq!(
+            answers(&mut forward, &mut fake),
+            [(ANSWER, 103, STALLED, vec![])]
+        );
+        forward.feed(&message[fed..], &mut fake).unwrap();
+        assert_eq!(answers(&mut forward, &mut fake), [(ANSWER, 104, 0, vec![])]);
+    }
+
+    #[test]
+    fn a_long_transfer_to_the_host_comes_in_one() {
+        let (mut forward, mut fake) = device();
+        assert_eq!(
+            forward.feed(&submit(1, true, 1, 0, 48 * 1024), &mut fake),
+            Ok(HEAD)
+        );
+        assert_eq!(fake.started, [(IN, 48 * 1024)]);
+        let frames: Vec<u8> = (0..20_000).map(|i| (i % 249) as u8).collect();
+        fake.buffers[IN][..frames.len()].copy_from_slice(&frames);
+        assert!(forward.ended(IN, Ok(frames.len()), &mut fake));
+        assert_eq!(answers(&mut forward, &mut fake), [(ANSWER, 1, 0, frames)]);
+    }
+
+    #[test]
+    fn the_first_bulk_pipes_to_the_host_have_large_buffers() {
+        let pipe = |address, interval| {
+            Some(Pipe {
+                address,
+                packet: 512,
+                interface: 0,
+                interval,
+                burst: 0,
+            })
+        };
+        let mut pipes: Pipes = [None; MAX_PIPES];
+        pipes[..6].copy_from_slice(&[
+            pipe(0x81, Some(4)),
+            pipe(0x82, None),
+            pipe(3, None),
+            pipe(0x84, None),
+            pipe(0x85, None),
+            pipe(0x86, None),
+        ]);
+        let places: Vec<_> = (0..7).map(|at| place(&pipes, at)).collect();
+        use Place::{Large, Small};
+        assert_eq!(
+            places,
+            [Small, Large(0), Small, Large(1), Large(2), Small, Small]
+        );
     }
 
     #[test]
@@ -935,6 +1098,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn usb_3_says_how_much_a_bulk_endpoint_takes() {
+        const ADAPTER: &[u8] = &[
+            9, 2, 57, 0, 1, 1, 0, 0x80, 50, //
+            9, 4, 0, 0, 3, 255, 255, 0, 0, //
+            7, 5, 0x81, 2, 0, 4, 0, //
+            6, 48, 3, 0, 0, 0, //
+            7, 5, 2, 2, 0, 4, 0, //
+            6, 48, 200, 0, 0, 0, //
+            7, 5, 0x83, 3, 2, 0, 8, //
+            6, 48, 1, 0, 2, 0,
+        ];
+        let found = pipes(ADAPTER, 3, 4).unwrap();
+        let bursts: Vec<_> = found
+            .iter()
+            .flatten()
+            .map(|pipe| (pipe.address, pipe.packet, pipe.burst))
+            .collect();
+        assert_eq!(bursts, [(0x81, 1024, 3), (2, 1024, 15), (0x83, 2, 0)]);
     }
 
     #[test]

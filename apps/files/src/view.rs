@@ -15,8 +15,9 @@ use toren_gui::app::{
     region, row,
 };
 
-const SIDEBAR: u32 = 176;
-const ROW: u32 = 28;
+/// The sidebar with the room around its rows.
+const SIDEBAR: u32 = 184;
+const ROW: u32 = 32;
 const MODIFIED: u32 = 150;
 const KIND: u32 = 130;
 const SIZE: u32 = 90;
@@ -31,13 +32,14 @@ pub fn view(files: &Files) -> Element<'_, Msg> {
         Access::Unavailable => message(ids::ACCESS_NONE, None),
     };
     let mut items = Vec::from_iter(command_row(files));
-    items.push(
-        row(vec![sidebar(files).length(Length::Fixed(SIDEBAR)), body])
-            .spacing(8)
-            .fill(),
-    );
+    items.push(body.fill());
     items.push(answer(files));
-    column(items).padding(8).spacing(6)
+    row(vec![
+        column(vec![sidebar(files).fill()])
+            .padding(8)
+            .length(Length::Fixed(SIDEBAR)),
+        column(items).padding(8).spacing(6),
+    ])
 }
 
 fn enabled<'a>(element: Element<'a, Msg>, on: bool, message: Msg) -> Element<'a, Msg> {
@@ -68,7 +70,7 @@ fn drawn<'a>(name: MsgId, drawing: Icon, on: bool, message: Option<Msg>) -> Elem
         .length(Length::Fixed(34))
 }
 
-/// The title bar. The path says what the window shows, so the title is left out.
+/// The title bar. The title is above the sidebar, and the path says what the window shows.
 pub fn header(files: &Files) -> Header<'_, Msg> {
     let open = files.access == Access::Open;
     let mut items = vec![
@@ -114,6 +116,7 @@ pub fn header(files: &Files) -> Header<'_, Msg> {
         let here = path == files.folder;
         path_row.push(
             button(text)
+                .flat()
                 .truncate()
                 .selected(here)
                 .on_press(Msg::Go(path))
@@ -125,7 +128,7 @@ pub fn header(files: &Files) -> Header<'_, Msg> {
     Header::new()
         .start(items)
         .end(vec![menu_button(files)])
-        .without_title()
+        .sidebar(SIDEBAR)
 }
 
 /// A command, and the keys that do the same.
@@ -308,12 +311,13 @@ fn with_menus<'a>(files: &Files, mut entries: List<'a, Msg>) -> Element<'a, Msg>
         entries = entries.row_menu(menu(items(entry)));
     }
     Element::from(entries)
+        .flat()
         .context_menu(menu(items(place)))
         .id("files")
 }
 
 fn sidebar(files: &Files) -> Element<'_, Msg> {
-    list(PLACES.len(), |index| {
+    let places = list(PLACES.len(), |index| {
         let place = &PLACES[index];
         let (role, text) = match place.shows {
             Shown::Network => (Role::TextDim, Role::TextDim),
@@ -330,11 +334,11 @@ fn sidebar(files: &Files) -> Element<'_, Msg> {
         ])
         .spacing(4)
     })
-    .row_height(ROW + 4)
+    .row_height(ROW)
     .name(Text::id(ids::PLACES))
     .selected(files.place())
-    .on_select(Msg::Place)
-    .into()
+    .on_select(Msg::Place);
+    Element::from(places).flat()
 }
 
 fn message<'a>(text: MsgId, help: Option<MsgId>) -> Element<'a, Msg> {
@@ -370,6 +374,8 @@ fn folder(files: &Files) -> Element<'_, Msg> {
             button(Text::id(name))
                 .padding(3)
                 .align(Align::Start)
+                .flat()
+                .color(Role::TextDim)
                 .truncate()
                 .on_press(Msg::Sort(sorts)),
         ];
@@ -485,7 +491,7 @@ fn states(files: &Files) -> Element<'_, Msg> {
             (0, _) => Text::id(ids::STATE_ORIGINAL),
             (_, at) => Text::id(ids::STATE_AT).with("time", format::time(at)),
         };
-        label(text).align(Align::Start).truncate()
+        label(text).align(Align::Start).padding(8).truncate()
     })
     .row_height(ROW)
     .name(Text::id(ids::STATES))
