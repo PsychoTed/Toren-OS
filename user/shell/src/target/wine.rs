@@ -465,9 +465,9 @@ impl Programs {
         Ok(None)
     }
 
-    /// The id of the program that the user has chosen for files with this ending, and its name. `None` also if it is gone.
+    /// The id of the app or the program that the user has chosen for files with this ending.
     #[inline(never)]
-    pub(super) fn opener(&self, ending: Ending) -> Result<Option<(Arguments, Name)>, Failed> {
+    pub(super) fn opener(&self, ending: Ending) -> Result<Option<Arguments>, Failed> {
         let path = text(format_args!("{OPENS}/{}", ending.as_str()))?;
         let Some(file) = self.walk(self.root, path.as_str())? else {
             return Ok(None);
@@ -475,9 +475,13 @@ impl Programs {
         let mut id = [0; ID];
         let len = self.head(file.node, &mut id)?;
         let id = core::str::from_utf8(&id[..len]).unwrap_or_default();
-        let name = name_of(id).filter(|_| self.installed(id).is_ok());
-        name.map(|name| Ok((text(format_args!("{id}"))?, name)))
-            .transpose()
+        text(format_args!("{id}")).map(Some)
+    }
+
+    /// The name of the program with this id. `None` if it is gone.
+    #[inline(never)]
+    pub(super) fn name(&self, id: &str) -> Option<Name> {
+        name_of(id).filter(|_| self.installed(id).is_ok())
     }
 
     /// From now on this program opens files with this ending, or none does.

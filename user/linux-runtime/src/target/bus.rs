@@ -46,6 +46,23 @@ impl AppBus {
         }
     }
 
+    /// As [`Portal::open_file`].
+    pub fn open_file<F: HasOpenFiles, M: Memory>(
+        &mut self,
+        group: &mut Group<F, M>,
+        id: &str,
+        path: &[u8],
+    ) -> bool {
+        let is_sent = self.portal.open_file(&mut self.bus, id, path);
+        self.send(group);
+        is_sent
+    }
+
+    /// As [`Portal::has_taken`].
+    pub fn has_taken(&self) -> Option<bool> {
+        self.portal.has_taken()
+    }
+
     /// There is something to ask the user.
     pub fn has_question(&self) -> bool {
         self.portal.has_question()

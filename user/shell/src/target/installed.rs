@@ -7,7 +7,7 @@
 //!
 //! What an app writes goes to the system's log. Nobody types to it: its input is at its end.
 
-use super::apps::{App as Installed, FOLDER, KIND, PickKey, bring, own_folder};
+use super::apps::{App as Installed, Brought, FOLDER, KIND, PickKey, bring, own_folder};
 use super::linux::{
     Arguments, Desktop, Failed, Keyboard, MEMORY_TIME, ProgramInput, Programs, ask, open_tree,
     protocol, read_file,
@@ -67,7 +67,7 @@ enum What<'a> {
     Open(OwnedHandle, Name),
     /// The program in this file.
     File(OwnedHandle),
-    /// The Windows program with this id, and a file of the user's for it to open.
+    /// The app or the Windows program with this id, and a file of the user's for it to open.
     With(&'a str, OwnedHandle),
 }
 
@@ -110,8 +110,8 @@ impl Words {
     reason = "there is no heap, and room for all four"
 )]
 enum State {
-    /// With where the programs read how much memory there is, and Wine which program to start next. And for a Windows program,
-    /// the key that brings files to it.
+    /// With where the programs read how much memory there is, an app which file to open, and Wine which program to start next.
+    /// And the key that brings files to them.
     Runs(Programs, ProgramInput, PickKey),
     /// A Windows program, until there is a `C:` for new ones: the line that starts it.
     Waits(Arguments, Words),
@@ -379,12 +379,13 @@ impl Shell {
                     let (outcome, id) = self.start_for_desktop(apps, what, words, windows);
                     encode_outcome(outcome, id.as_str(), &mut out)
                 }
-                Ok(Request::Opener { ending }) => {
-                    let found = self.opener(ending).ok().flatten();
+                Ok(Request::Opener { language, ending }) => {
+                    let found = self.opener(ending, language.as_str()).ok().flatten();
                     let app = found.as_ref().map(|(id, name)| App {
                         next: 0,
                         id: id.as_str(),
                         name: *name,
+                        opens: true,
                     });
                     encode_app(app, &mut out)
                 }
@@ -451,8 +452,13 @@ impl Shell {
                 && let Ok(place) = self.find_app(id)
             {
                 let name = self.name_of(id, place.as_str(), language);
-                let next = index + 1;
-                return encode_app(Some(App { next, id, name }), out);
+                let app = App {
+                    next: index + 1,
+                    id,
+                    name,
+                    opens: self.file_arguments(id, place.as_str()).is_some(),
+                };
+                return encode_app(Some(app), out);
             }
         }
         // Without Wine they cannot start, and their files are still there.
@@ -461,19 +467,33 @@ impl Shell {
         let found = programs.and_then(|own| own.next(index.saturating_sub(FIRST)).ok().flatten());
         match found {
             Some((next, id, name)) => {
-                let (next, id) = (FIRST + next, id.as_str());
-                encode_app(Some(App { next, id, name }), out)
+                let app = App {
+                    next: FIRST + next,
+                    id: id.as_str(),
+                    name,
+                    opens: true,
+                };
+                encode_app(Some(app), out)
             }
             None => encode_app(None, out),
         }
     }
 
-    /// The Windows program that opens files with this ending.
+    /// The app or the Windows program that opens files with this ending, if it is still there.
     #[inline(never)]
-    fn opener(&self, ending: Ending) -> Result<Option<(Arguments, Name)>, Failed> {
-        // Without Wine it cannot.
-        self.find_app(WINE)?;
-        wine::Programs::open(self.tfs.ok_or(Error::CapDenied)?)?.opener(ending)
+    fn opener(&self, ending: Ending, language: &str) -> Result<Option<(Arguments, Name)>, Failed> {
+        let programs = wine::Programs::open(self.tfs.ok_or(Error::CapDenied)?)?;
+        let Some(id) = programs.opener(ending)? else {
+            return Ok(None);
+        };
+        if id.as_str().starts_with(WINDOWS) {
+            // Without Wine it cannot.
+            self.find_app(WINE)?;
+            return Ok(programs.name(id.as_str()).map(|name| (id, name)));
+        }
+        let place = self.find_app(id.as_str())?;
+        let name = self.name_of(id.as_str(), place.as_str(), language);
+        Ok(Some((id, name)))
     }
 
     /// The app's icon, for the desktop to read.
@@ -585,7 +605,7 @@ impl Shell {
             Err(why) => return failed(why, &what),
         };
         let id = match what {
-            What::App(own) if line.is_none() => Id::new(own),
+            What::App(own) | What::With(own, _) if line.is_none() => Id::new(own),
             _ => Some(id),
         };
         let Some(id) = id else {
@@ -602,6 +622,15 @@ impl Shell {
                         Err(why) => outcome(why, &what),
                     }
                 }
+                (State::Runs(_, input, key), None) => match document(&what) {
+                    Some((id, file)) => match self.hand(input, key, id, file) {
+                        Ok(true) => Outcome::Passed,
+                        // It has not taken the last one yet.
+                        Ok(false) => Outcome::Running,
+                        Err(why) => outcome(why, &what),
+                    },
+                    None => Outcome::Running,
+                },
                 _ => Outcome::Running,
             };
             return (outcome, said);
@@ -626,7 +655,10 @@ impl Shell {
             (What::File(file), None) => {
                 self.start_file(file.handle(), number, words.desktop(own, self.font))
             }
-            _ => self.start_installed(id.as_str(), words.desktop(own, self.font)),
+            _ => {
+                let desktop = words.desktop(own, self.font);
+                self.start_installed(id.as_str(), document(&what), desktop)
+            }
         };
         match state {
             Ok(state) => {
@@ -656,18 +688,37 @@ impl Shell {
         let line = match document {
             None => input.say(line.as_str())?,
             Some((id, file)) => {
-                let (number, ending) = bring(file, key)?;
+                let Brought { number, ending, .. } = bring(file, key)?;
                 let program = line.as_str().trim_end();
                 let line = super::apps::text(format_args!("{program}\t{number}\n"))?;
                 let said = input.say(line.as_str())?;
-                if let (Some(tfs), Some(ending)) = (self.tfs, ending) {
-                    // The user is asked again then.
-                    let _ = wine::Programs::open(tfs)?.set_opener(ending, Some(id));
-                }
+                self.remember(ending, id);
                 said
             }
         };
         line.then_some(()).ok_or(Error::WouldBlock.into())
+    }
+
+    /// Have a running app open one more file.
+    #[inline(never)]
+    fn hand(
+        &self,
+        input: &ProgramInput,
+        key: &PickKey,
+        id: &str,
+        file: Handle,
+    ) -> Result<bool, Failed> {
+        let brought = bring(file, key)?;
+        self.remember(brought.ending, id);
+        Ok(input.give_document(id, brought.path.as_str())?)
+    }
+
+    /// From now on `id` opens files with this ending.
+    pub(super) fn remember(&self, ending: Option<Ending>, id: &str) {
+        if let (Some(tfs), Some(ending)) = (self.tfs, ending) {
+            // The user is asked again if it fails.
+            let _ = wine::Programs::open(tfs).and_then(|own| own.set_opener(ending, Some(id)));
+        }
     }
 
     /// The id and the line for Wine, if it is a Windows program.
@@ -676,7 +727,7 @@ impl Shell {
         let (file, id) = match what {
             What::Open(file, name) => (Some((file, name)), ""),
             What::App(id) if id.starts_with(WINDOWS) => (None, *id),
-            What::With(id, _) => (None, *id),
+            What::With(id, _) if id.starts_with(WINDOWS) => (None, *id),
             _ => return Ok(None),
         };
         // Before the user waits for a copy that nobody can open.
@@ -720,6 +771,7 @@ impl Shell {
                 args: args.as_str(),
                 begin: None,
                 picks: None,
+                document: None,
             };
             *making = Some(self.start_with(app, words.desktop(windows, self.font))?);
         }
@@ -762,6 +814,7 @@ impl Shell {
             args: args.as_str(),
             begin: begin.as_ref().map(|(folder, _)| folder),
             picks: Some(&key),
+            document: None,
         };
         let mut keyboard = Keyboard::new(self.memory_for_programs())?;
         if let Some(line) = line {
@@ -785,18 +838,31 @@ impl Shell {
         self.hear_end(programs, keyboard)
     }
 
-    fn start_installed(&mut self, id: &str, desktop: Desktop<'_>) -> Result<State, Failed> {
+    fn start_installed(
+        &mut self,
+        id: &str,
+        document: Option<(&str, Handle)>,
+        desktop: Desktop<'_>,
+    ) -> Result<State, Failed> {
         let place = self.find_app(id)?;
         let own = own_folder(id)?;
+        let args = document.and_then(|_| self.file_arguments(id, place.as_str()));
+        if document.is_some() && args.is_none() {
+            return Err(Error::InvalidArgument.into());
+        }
+        let args = args.unwrap_or(Arguments::EMPTY);
+        let mut key = PickKey::default();
+        random_fill(&mut key)?;
         let app = Installed {
             place: place.as_str(),
             own: own.as_str(),
-            args: "",
+            args: args.as_str(),
             begin: None,
-            picks: None,
+            picks: Some(&key),
+            document: document.map(|(_, file)| (file, id)),
         };
         let (programs, input) = self.start_with(app, desktop)?;
-        Ok(State::Runs(programs, input, NO_KEY))
+        Ok(State::Runs(programs, input, key))
     }
 
     fn start_file(

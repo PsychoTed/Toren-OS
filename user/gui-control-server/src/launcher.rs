@@ -275,18 +275,13 @@ impl Menu {
     fn answers(&self, question: Question) -> usize {
         match question {
             Question::Power(_) | Question::Remove(_) => 2,
-            Question::Open(own) => self.programs().count() + usize::from(own.is_some()) + 1,
+            Question::Open(own) => self.apps.openers().count() + usize::from(own.is_some()) + 1,
         }
-    }
-
-    /// The Windows programs, as places in [`Self::apps`].
-    fn programs(&self) -> impl Iterator<Item = usize> + '_ {
-        (0..self.apps.len()).filter(|&app| self.apps.id(app).starts_with(WINDOWS))
     }
 
     /// Ask which app opens a file. `own`: the one of Toren's for its type, in [`APPS`]. False: there is nothing to choose from.
     pub fn ask_opener(&mut self, own: Option<usize>) -> bool {
-        if self.programs().next().is_none() {
+        if self.apps.openers().next().is_none() {
             return false;
         }
         self.close();
@@ -530,7 +525,7 @@ impl Menu {
 
     /// The rows of [`Question::Open`].
     fn opener_lines(&self, own: Option<usize>) -> impl Iterator<Item = Line> + '_ {
-        let programs = self.programs().map(|app| Line::Installed {
+        let programs = self.apps.openers().map(|app| Line::Installed {
             name: self.apps.name(app),
             icon: self.apps.icon(app),
             selected: false,
@@ -638,7 +633,7 @@ impl Menu {
         let question = self.confirm?;
         if let Question::Open(own) = question {
             let answer = row.checked_sub(question.headings())?;
-            let program = self.programs().nth(answer).map(MenuAction::OpenWith);
+            let program = self.apps.openers().nth(answer).map(MenuAction::OpenWith);
             let own = own.filter(|_| answer + 2 == self.answers(question));
             let action = program.or(own.map(MenuAction::OpenWithOwn));
             // The last one is no. There is nothing behind this question to go back to.
@@ -1088,7 +1083,9 @@ mod tests {
         let mut list = Box::new(List::EMPTY);
         for id in ids {
             let name = toren_gui_proto::installed::Name::clean(id.rsplit('/').next().unwrap());
-            list.add(id, &name.unwrap());
+            // As those that say so, and all of Windows.
+            let opens = id.starts_with(WINDOWS) || id.ends_with("Editor");
+            list.add(id, &name.unwrap(), opens);
         }
         let mut menu = Menu::new(true);
         menu.set_apps(Box::leak(list));
@@ -1192,7 +1189,12 @@ mod tests {
         assert!(menu.ask_opener(None));
         menu.key(press(ESCAPE));
         assert!(!menu.asks_opener());
-        // Nothing to choose from: only Toren's apps, or apps that cannot open a file yet.
+        // A Linux app that opens files is among them.
+        let mut menu = menu_with(&["windows.a/A", "a.b.Editor"]);
+        assert!(menu.ask_opener(None));
+        let all = ["menu-open-question", "A", "a.b.Editor", "menu-power-cancel"];
+        assert_eq!(names(&menu), all);
+        // Nothing to choose from: only Toren's apps, or apps that open no files.
         assert!(!menu_with(&["org.kde.Zoo"]).ask_opener(Some(1)));
     }
 
@@ -1273,7 +1275,7 @@ mod tests {
         for name in names {
             let id = format!("org.example.{name}");
             let name = toren_gui_proto::installed::Name::clean(name).unwrap();
-            assert!(list.add(&id, &name));
+            assert!(list.add(&id, &name, false));
         }
         list.sort();
         Box::leak(list)

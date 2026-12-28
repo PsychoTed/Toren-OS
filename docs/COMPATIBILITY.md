@@ -729,8 +729,10 @@ runs. It goes for both of Windows' ways to ask, `GetOpenFileName` with `GetSaveF
 own stands before Wine's (`user/wine-dialogs`), and asks through the portal that Linux apps use. Wine's own dialog, which only sees the program's `C:`, still opens where a program asks for
 a folder. Toren's dialog gives one file at a time, and not the title, the first folder or the extra controls that a program wants.
 A document opens in a Windows program too: "Open with…" in Files, or a double click on a type that no app is known for, asks which of the installed ones it is for, and that is remembered for the
-type ([ADR-0045](adr/0045-the-file-managers-access-to-the-home-folder.md), section 7). The program gets the file as one from the dialog (`T:`), and opens it in the window that it has if it runs already. Not there yet: Linux apps
-among the answers, several files at a time, and programs without a shortcut.
+type ([ADR-0045](adr/0045-the-file-managers-access-to-the-home-folder.md), section 7). The program gets the file as one from the dialog (`T:`), and opens it in the window that it has if it runs already. Not there yet: several files at a time, and programs without a shortcut.
+Installed Linux apps are among the answers too, those whose desktop file says that they open files (`%f`, `%F`, `%u` or `%U` in `Exec`). Such an app gets the file in `/picked`, as one from the
+dialog: as an argument when it starts, and through `org.freedesktop.Application.Open` on its bus when it runs already. One that does not answer to that gets no second file until it is closed,
+and the desktop says so. `MimeType` is not looked at: the user can choose any of them for any file.
 `W:` is Wine's folder with Mono and Gecko, since Wine finds Mono only on a drive.
 The shortcuts that an installer puts in the Start menu are in the Apps menu, with the icon that they name (`user/shell/src/windows_icon.rs` finds it, and `user/image-decoder` draws it,
 in a process without any rights). A Windows program is removed from the Apps menu: a click on it with the right button, or Delete, asks, and then it goes with its whole `C:` and what it saved there, unless it is open. What it saved through Toren's dialog is the user's and stays. Not there yet: removing one that put no shortcut in the menu, and starting a newer installer in the `C:` of the older one.

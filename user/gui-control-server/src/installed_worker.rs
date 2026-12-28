@@ -54,7 +54,7 @@ struct Slot {
     start: Option<Start>,
     /// The app to remove, and its name. `None`: make a list.
     remove: Option<(AppId, Name)>,
-    /// Look which Windows program opens files with this ending, or with `true` forget it. `None`: as for `remove`.
+    /// Look which app opens files with this ending, or with `true` forget it. `None`: as for `remove`.
     opener: Option<(Ending, bool)>,
     /// The list is the one that the menu has, with more icons.
     icons: bool,
@@ -71,7 +71,7 @@ enum Answer {
     Listed,
     Start(Outcome),
     Removed(Outcome, Name),
-    /// Nothing: there is none.
+    /// `None`: there is none.
     Opener(Option<Name>),
     Forgotten,
 }
@@ -104,7 +104,7 @@ pub enum Done {
     Start(Outcome, Name),
     /// An app is removed, or not.
     Removed(Outcome, Name),
-    /// The Windows program that opens a file, which [`Worker::called`] says the id of, if there is one.
+    /// The app that opens a file, which [`Worker::called`] says the id of, if there is one.
     Opener(Option<Name>),
     /// Nothing to tell.
     Forgotten,
@@ -176,13 +176,13 @@ impl Worker {
         self.go_on()
     }
 
-    /// Which Windows program opens files with this ending?
+    /// Which installed app opens files with this ending?
     pub fn find_opener(&mut self, ending: Ending) -> Result<(), Error> {
         self.opener = Some((ending, false));
         self.go_on()
     }
 
-    /// No Windows program opens them from now on.
+    /// None opens them from now on.
     pub fn forget_opener(&mut self, ending: Ending) -> Result<(), Error> {
         self.opener = Some((ending, true));
         self.go_on()
@@ -336,7 +336,9 @@ extern "C" fn worker_main(arg: u64) -> ! {
                     Answer::Forgotten
                 }
                 (None, None, Some((ending, false))) => {
-                    let found = opener(Endpoint(apps), Request::Opener { ending });
+                    let language = Language::new(crate::i18n::code());
+                    let request = language.map(|language| Request::Opener { language, ending });
+                    let found = request.and_then(|request| opener(Endpoint(apps), request));
                     let (id, name) = found.unzip();
                     slot.called = id.unwrap_or(AppId::EMPTY);
                     Answer::Opener(name)
@@ -383,7 +385,7 @@ fn make_list(apps: Endpoint, list: &mut List) {
         // Or it would never end.
         && app.next > at
     {
-        if !list.add(app.id, &app.name) {
+        if !list.add(app.id, &app.name, app.opens) {
             let _ = libtoren::debug_write("gui-apps: no room in the menu for all installed apps\n");
             break;
         }

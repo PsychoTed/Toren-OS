@@ -53,6 +53,8 @@ Three ways were considered. John chose the first.
    - Such a program gets that one file as if the user had picked it in its own dialog, until it has ended, and it may
      change it: a document that cannot be saved is no use in an editor. If the user turned changing files off for the
      program or for Files, it can only read. What the choice is remembered in (`/user/apps/windows/.opens`) no program can reach.
+   - **Installed Linux apps** do the same, if their desktop file says that they open files. An app that runs already hears of
+     the file on its own bus, and if it does not take it, the desktop says so.
 8. **Starting a program from Files.** An installed app starts from the Apps menu, not from here. A Linux program
    that is not installed starts locked in: no network and none of the user's files, except those the user
    picks for it in the dialog (which Linux programs cannot do yet). The sandbox is the protection. A question before such

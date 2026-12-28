@@ -8,6 +8,11 @@ use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 /// How many bytes can wait. A power of two, so that the counts can wrap.
 const SIZE: usize = 2048;
 
+/// The longest that [`Input::give_document`] takes: an app's id and a path with a file's name, which have at most 255 bytes.
+const DOCUMENT: usize = 544;
+/// The argument of an app's program that stands for the path in [`Input::give_document`], if there is one when it starts.
+pub const FILE: &str = "%f";
+
 /// The bit that the launcher raises in the notification of the programs' service when it has written.
 pub const KEYS: u64 = 1;
 
@@ -25,6 +30,31 @@ pub struct Input {
     /// Of the machine and what programs can still get, in bytes, by the launcher.
     memory: [AtomicU64; 2],
     bytes: [AtomicU8; SIZE],
+    /// How long [`Self::document`] is. 0: the launcher can write there. Else the runtime can read it.
+    document_len: AtomicU32,
+    document: [AtomicU8; DOCUMENT],
+}
+
+// The page that both sides map.
+const _: () = assert!(size_of::<Input>() <= 4096);
+
+/// A file of the user's that an app is to open.
+pub struct Document {
+    bytes: [u8; DOCUMENT],
+    id: usize,
+    len: usize,
+}
+
+impl Document {
+    /// The app's id.
+    pub fn id(&self) -> &[u8] {
+        &self.bytes[..self.id]
+    }
+
+    /// Where the app finds the file.
+    pub fn path(&self) -> &[u8] {
+        self.bytes[self.id..self.len].get(1..).unwrap_or_default()
+    }
 }
 
 /// What differs from a terminal that collects lines, shows them and is interrupted with Ctrl+C.
@@ -51,6 +81,8 @@ impl Input {
             mode: AtomicU32::new(0),
             memory: [const { AtomicU64::new(0) }; 2],
             bytes: [const { AtomicU8::new(0) }; SIZE],
+            document_len: AtomicU32::new(0),
+            document: [const { AtomicU8::new(0) }; DOCUMENT],
         }
     }
 
@@ -70,6 +102,37 @@ impl Input {
     pub fn memory(&self) -> [u64; 2] {
         let [total, left] = self.memory.each_ref().map(|m| m.load(Ordering::Relaxed));
         [total, left.min(total)]
+    }
+
+    /// The launcher's side: a file of the user's that the app is to open, as the app's id, a line feed and the path where the
+    /// app finds it. `false`: it does not fit, or the last one was not taken yet.
+    pub fn give_document(&self, id: &str, path: &str) -> bool {
+        let len = id.len().saturating_add(1).saturating_add(path.len());
+        if len > DOCUMENT || self.document_len.load(Ordering::Acquire) != 0 {
+            return false;
+        }
+        let bytes = id
+            .bytes()
+            .chain(core::iter::once(b'\n'))
+            .chain(path.bytes());
+        for (to, byte) in self.document.iter().zip(bytes) {
+            to.store(byte, Ordering::Relaxed);
+        }
+        self.document_len.store(len as u32, Ordering::Release);
+        true
+    }
+
+    /// The runtime's side: take it. The programs can write here too, so it is only for them to go by.
+    pub fn take_document(&self) -> Option<Document> {
+        let len = self.document_len.load(Ordering::Acquire) as usize;
+        let from = self.document.get(..len).filter(|from| !from.is_empty())?;
+        let mut bytes = [0; DOCUMENT];
+        for (to, byte) in bytes.iter_mut().zip(from) {
+            *to = byte.load(Ordering::Relaxed);
+        }
+        self.document_len.store(0, Ordering::Release);
+        let id = bytes[..len].iter().position(|byte| *byte == b'\n')?;
+        Some(Document { bytes, id, len })
     }
 
     /// Whether a read would not wait: there is something, or there never will be.
@@ -190,6 +253,27 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_document_at_a_time() {
+        let input = Input::new();
+        assert!(input.take_document().is_none());
+        assert!(input.give_document("a.b.C", "/picked/1/a b.txt"));
+        assert!(!input.give_document("a.b.C", "/picked/2/c"));
+        let taken = input.take_document().unwrap();
+        assert_eq!(
+            (taken.id(), taken.path()),
+            (&b"a.b.C"[..], &b"/picked/1/a b.txt"[..])
+        );
+        assert!(input.take_document().is_none());
+        let long = "x".repeat(255);
+        assert!(input.give_document(&long, &["/picked/4294967295/", &long].concat()));
+        assert!(input.take_document().is_some());
+        assert!(!input.give_document(&long, &long.repeat(2)));
+        // What the programs write there does no harm.
+        input.document_len.store(u32::MAX, Ordering::Relaxed);
+        assert!(input.take_document().is_none());
+    }
 
     #[test]
     fn lines() {

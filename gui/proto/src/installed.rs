@@ -4,14 +4,14 @@
 //!
 //! | Op | Request | Answer |
 //! |---|---|---|
-//! | 1 `APP` | the user's language in two letters (`sv`) and `u32` where to look: 0 for the first app | `u32` where to look for the next one, `u8` the id's length, the id and the name, in that language if the app has one; empty if there are no more |
+//! | 1 `APP` | the user's language in two letters (`sv`) and `u32` where to look: 0 for the first app | `u32` where to look for the next one, `u8` 1 if it opens files that the user chooses, else 0, `u8` the id's length, the id and the name, in that language if the app has one; empty if there are no more |
 //! | 2 `START` | the user's language in two letters (`sv`), `u8` the length of the keyboard layout's name, the name (`se`), the app's id, and before the language the theme's colours, with an endpoint for its windows ([`crate::windows`], send) | `u8` an [`Outcome`] |
 //! | 4 `START_FILE` | the theme's colours, the user's language in two letters and the name of the keyboard layout, with the endpoint for its windows and then the file that the user chose, to read (`READ_AT` of the file service) | as `START` |
 //! | 5 `OPEN` | as `START_FILE`, for a Windows program, and after the layout, with its length before it, the name of the file | as `START`, and then the id of the Windows program ([`own_id`]) |
 //! | 6 `REMOVE` | the id of a Windows program ([`own_id`]) | as `START`: [`Outcome::Removed`], or why not |
-//! | 7 `OPEN_WITH` | as `START`, for a Windows program, and after the endpoint the file for it to open, to read and to write (`PICKED_FILE` of the file service). From now on it opens the files with that ending | as `START` |
-//! | 8 `OPENER` | the ending of a file's name ([`Ending`]) | as `APP`: the Windows program that the user has chosen for such files, or empty |
-//! | 9 `FORGET` | as `OPENER`: the user has chosen another app than a Windows program | as `OPENER`, empty |
+//! | 7 `OPEN_WITH` | as `START`, and after the endpoint the file for it to open, to read and to write (`PICKED_FILE` of the file service). From now on it opens the files with that ending | as `START` |
+//! | 8 `OPENER` | the user's language in two letters and the ending of a file's name ([`Ending`]) | as `APP`: the app that the user has chosen for such files, or empty |
+//! | 9 `FORGET` | the ending: the user has chosen one of Toren's own apps | as `OPENER`, empty |
 //! | 3 `ICON` | the app's id | nothing, with a memory object to read if it has an icon that can be shown: `u32` width, `u32` height, eight bytes of nothing, and four bytes (red, green, blue, opacity) for each pixel |
 //!
 //! The icon has [`EDGE`] pixels on each side. It is a stranger's picture, decoded by a process that gets nothing but the file.
@@ -21,7 +21,7 @@
 use libtoren::wire::{DecodeError, HEADER_SIZE, Packet, header};
 
 pub const PROTOCOL: u16 = 14;
-pub const VERSION: u16 = 5;
+pub const VERSION: u16 = 6;
 /// As long as a file's name can be.
 pub const ID: usize = 255;
 /// More than fits in a row of the menu.
@@ -152,18 +152,19 @@ pub enum Request<'a> {
     Icon {
         id: &'a str,
     },
-    /// Have a Windows program open a file of the user's, now and from now on files with that ending.
+    /// Have an app open a file of the user's, now and from now on files with that ending.
     OpenWith {
         colours: Colours,
         language: Language,
         layout: &'a str,
         id: &'a str,
     },
-    /// Which Windows program opens files with this ending.
+    /// Which app opens files with this ending.
     Opener {
+        language: Language,
         ending: Ending,
     },
-    /// None does any more.
+    /// No installed app does any more.
     Forget {
         ending: Ending,
     },
@@ -345,6 +346,11 @@ fn decode_language(payload: &[u8]) -> Result<(Language, &[u8]), DecodeError> {
     Ok((language.ok_or(DecodeError::Value)?, rest))
 }
 
+fn decode_ending(ending: &[u8]) -> Result<Ending, DecodeError> {
+    let ending = core::str::from_utf8(ending).ok().and_then(Ending::new);
+    ending.ok_or(DecodeError::Value)
+}
+
 fn decode_colours(payload: &[u8]) -> Result<(Colours, &[u8]), DecodeError> {
     let (colours, rest) = payload.split_first_chunk().ok_or(DecodeError::Length)?;
     Ok((*colours, rest))
@@ -410,7 +416,14 @@ impl<'a> Request<'a> {
                 layout,
                 id,
             } => encode_two(OPEN_WITH, &before(colours, language), (layout, id), out),
-            Request::Opener { ending } => encode_text(OPENER, ending.as_str(), out),
+            Request::Opener { language, ending } => {
+                let ending = ending.as_str().as_bytes();
+                let len = header(out, PROTOCOL, VERSION, OPENER, 0, 2 + ending.len())?;
+                let (letters, rest) = out[HEADER_SIZE..len].split_at_mut(2);
+                letters.copy_from_slice(&language.0);
+                rest.copy_from_slice(ending);
+                Ok(len)
+            }
             Request::Forget { ending } => encode_text(FORGET, ending.as_str(), out),
             Request::Open {
                 colours,
@@ -468,14 +481,12 @@ impl<'a> Request<'a> {
                     },
                 })
             }
-            (op @ (OPENER | FORGET), ending) => {
-                let ending = core::str::from_utf8(ending).ok().and_then(Ending::new);
-                let ending = ending.ok_or(DecodeError::Value)?;
-                Ok(match op {
-                    OPENER => Request::Opener { ending },
-                    _ => Request::Forget { ending },
-                })
+            (OPENER, rest) => {
+                let (language, ending) = decode_language(rest)?;
+                let ending = decode_ending(ending)?;
+                Ok(Request::Opener { language, ending })
             }
+            (FORGET, ending) => decode_ending(ending).map(|ending| Request::Forget { ending }),
             (op @ (ICON | REMOVE), id) => {
                 let id = core::str::from_utf8(id).map_err(|_| DecodeError::Value)?;
                 check_id(id)?;
@@ -518,13 +529,17 @@ pub struct App<'a> {
     pub next: u32,
     pub id: &'a str,
     pub name: Name,
+    /// It opens files that the user chooses.
+    pub opens: bool,
 }
 
 /// `None`: there are no more.
 pub fn encode_app(app: Option<App<'_>>, out: &mut [u8]) -> Result<usize, DecodeError> {
     match app {
-        Some(App { next, id, name }) => {
-            encode_two(APP, &next.to_le_bytes(), (id, name.as_str()), out)
+        Some(app) => {
+            let [a, b, c, d] = app.next.to_le_bytes();
+            let before = [a, b, c, d, app.opens.into()];
+            encode_two(APP, &before, (app.id, app.name.as_str()), out)
         }
         None => header(out, PROTOCOL, VERSION, APP, 0, 0),
     }
@@ -536,10 +551,20 @@ pub fn decode_app(bytes: &[u8]) -> Result<Option<App<'_>>, DecodeError> {
         (APP, rest) => {
             let (next, rest) = rest.split_first_chunk().ok_or(DecodeError::Length)?;
             let next = u32::from_le_bytes(*next);
+            let (opens, rest) = match rest {
+                [opens @ (0 | 1), rest @ ..] => (*opens == 1, rest),
+                [] => return Err(DecodeError::Length),
+                _ => return Err(DecodeError::Value),
+            };
             let (id, name) = decode_two(rest)?;
             check_id(id)?;
             let name = Name::clean(name).ok_or(DecodeError::Value)?;
-            Ok(Some(App { next, id, name }))
+            Ok(Some(App {
+                next,
+                id,
+                name,
+                opens,
+            }))
         }
         _ => Err(DecodeError::Operation),
     }
@@ -654,7 +679,7 @@ mod tests {
         let app = Request::App { language, index: 7 };
         let remove = Request::Remove { id: "windows.npp" };
         let ending = Ending::of("a.md").unwrap();
-        let opener = Request::Opener { ending };
+        let opener = Request::Opener { language, ending };
         let forget = Request::Forget { ending };
         let with = Request::OpenWith {
             colours,
@@ -727,10 +752,22 @@ mod tests {
             next: 3,
             id: KMINES,
             name,
+            opens: true,
         };
-        let len = encode_app(Some(app), &mut bytes).unwrap();
-        assert_eq!(decode_app(&bytes[..len]), Ok(Some(app)));
-        assert!(decode_outcome(&bytes[..len]).is_err());
+        for app in [
+            App {
+                opens: false,
+                ..app
+            },
+            app,
+        ] {
+            let len = encode_app(Some(app), &mut bytes).unwrap();
+            assert_eq!(decode_app(&bytes[..len]), Ok(Some(app)));
+            assert!(decode_outcome(&bytes[..len]).is_err());
+        }
+        bytes[HEADER_SIZE + 4] = 2;
+        let len = encode_app(Some(app), &mut [0; MAX_ENCODED]).unwrap();
+        assert_eq!(decode_app(&bytes[..len]), Err(DecodeError::Value));
         let len = encode_icon(&mut bytes).unwrap();
         assert_eq!(decode_icon(&bytes[..len]), Ok(()));
         assert!(decode_app(&bytes[..len]).is_err());

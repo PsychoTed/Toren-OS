@@ -85,6 +85,7 @@ app-stopped-unexpectedly = { $app } avslutades oväntat
 
 linux-app-starting = { $app } startar
 linux-app-running = { $app } är redan igång
+linux-app-one-file = { $app } är öppet och tar inte emot fler filer. Stäng det först och öppna sedan filen
 linux-app-full = { $app } kan inte starta: fyra installerade appar är redan igång
 linux-app-gone = { $app } är inte installerad längre
 linux-app-failed = { $app } gick inte att starta
