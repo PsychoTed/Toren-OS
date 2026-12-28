@@ -356,11 +356,13 @@ clean music down to 5 ms.
 | 10 ms | busy, three times | 24500 | 4 | 0.916 to 0.924 ms | | |
 | 5 ms | busy, three times | 49000 | 0 | 0.916 ms | | |
 | 1.33 ms | busy, twice | 2326 | 2320 | 2.66 ms (one run) | | |
+| 10 ms | busy, urgent threads | 12500 | 0 | 0.918 ms | 1.666 ms | |
+| 5 ms | busy, urgent threads | 25000 | 0 | 0.917 ms | 1.166 ms | |
 
 * **5 ms works, 1.33 ms does not:** nearly every period is missed, and the controller is started again each time, which is heard as a buzz and ticks.
   In QEMU without hardware virtualization 1.33 ms fails too.
 * **All five misses** came in the first step of a busy run, while the USB driver and the rest of Toren were still starting. The scheduler knew no priorities then, which is
-  the likely cause (ADR-0071). It has urgent threads now, and that has not been measured on a real computer yet.
+  the likely cause (ADR-0071). With its urgent threads one run of the same kind, also busy from the start, missed none.
 * **A guest that is ended in the middle of a song** leaves the controller at rest: no more reads that the IOMMU has to stop.
 * Empty places were outside the photographs. Ten minutes at 5 ms on the busy computer ended as they should, and John heard no fault. The counters were not read.
 
