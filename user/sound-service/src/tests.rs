@@ -159,6 +159,20 @@ fn the_controller_rests_without_sound() {
 }
 
 #[test]
+fn a_new_controller_rests_until_there_is_sound() {
+    let mut stage = Stage::new(FULL);
+    let _a = stage.play(0, &[[1, 1]; 100]);
+    stage.mix();
+    stage.mixer.stop();
+    assert!(!stage.mixer.running());
+    stage.heard(FRAMES);
+    assert!(!stage.mix());
+    let _b = stage.play(1, &[[2, 2]; 100]);
+    assert!(stage.mix());
+    assert!(stage.mixer.running());
+}
+
+#[test]
 fn a_stream_ends_after_its_last_sound() {
     let mut stage = Stage::new(FULL);
     let (writer, _) = stage.play(0, &[[1, 1]; 1000]);
