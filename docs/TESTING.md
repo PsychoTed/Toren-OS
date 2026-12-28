@@ -1123,6 +1123,10 @@ gets the card of the one before. `make test-driver-vm-attack` has a guest that t
 writes all over its configuration (`tools/driver-vm/try-lend`); the same orders must work inside its memory. Without an IOMMU (`driver-vm-attack-no-iommu`) the attack must succeed, so that what the user is told stays true. It needs a guest that is built first, so
 only the workflow `driver-vm` runs it on GitHub. QEMU does not show real resets or how long anything takes.
 
+`make test-driver-vm-sound` does the same for a sound controller and its guest (ADR-0071): `driver-vm-sound-*` listens to QEMU's recording of a tone and waits
+until Toren has the controller back, `driver-vm-lend-sound-*` kills `vm-host` four times while it plays, and `driver-vm-refused-sound-no-iommu` checks that nobody gets
+the controller without an IOMMU. In `driver-vm-attack-sound-iommu-intel` the attacking guest has it instead.
+
 The case `driver-vm-usb` runs the same script: there the adapter must reach Toren through Linux in the driver VM, on AMD
 virtualization that QEMU emulates. In `driver-vm-restart` the kernel kills `vm-host` four times (`tests/driver_vm_restart.py`): three times Toren
 must say that there is no network, start Linux again and be online through it, and the fourth time say that it gives up. `driver-vm` waits for Linux to start, and `install-virtio` ends by starting it from the installed

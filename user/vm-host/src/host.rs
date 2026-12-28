@@ -16,16 +16,21 @@
 //! What Linux prints goes to the hardware log (`log hw`, ADR-0046). Until that is on, the latest lines wait here, and
 //! they come on the screen if the guest ends.
 //!
+//! With the argument `sound SECONDS[:PERIOD,PERIOD...][+THREADS]` it runs the sound guest instead (ADR-0071). `linux` and `ramdisk` are that one's,
+//! `pci-device` is the sound controller, and nothing else is given. It plays a tone for so long with each period, says how
+//! late the guest was, and ends.
+//!
 //! With the argument `check` it does not wait, and ends with 0 as soon as the guest's own program reports that it runs.
 
 use crate::boot::{self, Layout};
 use crate::console::{Held, Lines};
-use crate::devices::{CARDS, Devices};
+use crate::devices::{CARDS, Devices, SOUND_CARDS};
 use crate::firmware::Firmware;
 use crate::memory::Memory;
 use crate::net;
 use crate::net_device::{Card, Link};
 use crate::pci;
+use crate::sound::{News, Plan, Player};
 use crate::uplink::Uplink;
 use crate::usb::Usb;
 use crate::wifi::Wifi;
@@ -57,6 +62,7 @@ const BELL_STACK: u64 = 4 * PAGE;
 /// The kernel's 16 KiB are too few for the frames, the guest's lines and the remembered networks together.
 const STACK_VA: u64 = 0x2d40_0000;
 const STACK: u64 = 16 * PAGE;
+const BUSY_STACK_VA: u64 = 0x2d60_0000;
 /// What Linux printed: all of its start, and some more.
 const HELD_VA: u64 = 0x2d10_0000;
 const HELD: u64 = 8 * PAGE;
@@ -229,6 +235,32 @@ unsafe extern "C" {
     fn bell_start();
 }
 
+// Counts for ever, and uses no stack.
+core::arch::global_asm!(
+    ".global vm_host_busy",
+    "vm_host_busy:",
+    "inc rax",
+    "jmp vm_host_busy",
+);
+unsafe extern "C" {
+    #[link_name = "vm_host_busy"]
+    fn busy();
+}
+
+/// Keeps `threads` threads busy until the program ends: how late is the sound then?
+fn load(threads: u32) -> Result<(), Error> {
+    let stack = window(BUSY_STACK_VA);
+    if threads > 0 {
+        // SAFETY: nothing else in this program uses this page.
+        unsafe { mem_map(stack, PAGE, MAP_WRITE)? };
+    }
+    for _ in 0..threads {
+        // SAFETY: `busy` touches no memory, so the threads can have the same stack.
+        unsafe { thread_create(busy as *const () as u64, stack + PAGE, 0)? };
+    }
+    Ok(())
+}
+
 /// The second thread: the guest runs until something happens, and the network service, the USB driver
 /// and the shell only signal a notification.
 extern "C" fn bell(handles: u64) -> ! {
@@ -389,6 +421,15 @@ fn host(
             Some(archive) => image(archive, FIRMWARE_VA)?,
             None => &[],
         }),
+        sound: match args.strip_prefix("sound ") {
+            Some(plan) => {
+                let plan = Plan::parse(plan).ok_or(Error::InvalidArgument)?;
+                load(plan.load)?;
+                Some(Player::new(plan, clock_get()?))
+            }
+            None => None,
+        },
+        done: false,
     };
     devices.firmware.connect(true);
     if !check && cards.iter().all(Option::is_none) {
@@ -448,7 +489,12 @@ fn host(
     let (vm, khz) = Vm::create(creator, &regions, start).map_err(Failure::Create)?;
     // `earlycon` shows what goes wrong before Linux has its console. Without the clock's speed Linux measures it against a timer chip that is not there.
     let command_line = Text::<512>::new(format_args!(
-        "earlycon=uart8250,io,0x3f8 console=ttyS0 panic=-1 tsc=reliable tsc_early_khz={khz} {CARDS}"
+        "earlycon=uart8250,io,0x3f8 console=ttyS0 panic=-1 tsc=reliable tsc_early_khz={khz} {}",
+        if outside.sound.is_some() {
+            SOUND_CARDS
+        } else {
+            CARDS
+        }
     ));
     boot::load(
         &mut ram,
@@ -464,7 +510,7 @@ fn host(
         match lend(&vm, slot, card, wake) {
             Ok(card) => devices.pci.cards[slot] = Some(card),
             Err(error) => say(format_args!(
-                "vm-host: Linux does not get the network card {}: {error:?}\n",
+                "vm-host: Linux does not get card {}: {error:?}\n",
                 slot + 1
             )),
         }
@@ -475,7 +521,7 @@ fn host(
     let mut started = false;
     hang_bell(&vm, wake)?;
     let mut answer = 0;
-    loop {
+    while !outside.done {
         match vm.run(answer)? {
             Exit::PortRead { port, width } => answer = devices.port_read(port, width).into(),
             Exit::PortWrite { port, width, value } => {
@@ -541,9 +587,10 @@ fn host(
             exit => return Err(Failure::Guest(exit)),
         }
     }
+    Ok(())
 }
 
-/// Gives the guest a network card.
+/// Gives the guest a network card or the sound controller.
 fn lend(vm: &Vm, slot: usize, card: Handle, wake: Notification) -> Result<pci::Card, Error> {
     let bars = vm.lend(card, CARD + slot as u64 * CARD_SPACE)?;
     pci_irq_bind(card, wake, CARD_NEWS << slot)?;
@@ -559,6 +606,9 @@ struct Outside {
     usb: Option<Usb>,
     wifi: Option<Wifi>,
     firmware: Firmware<'static>,
+    sound: Option<Player>,
+    /// The sound guest has nothing more to do.
+    done: bool,
 }
 
 impl Outside {
@@ -577,6 +627,25 @@ impl Outside {
 
     /// Moves what waits, and tells the guest if a card has news.
     fn exchange(&mut self, vm: &Vm, devices: &mut Devices, ram: &mut Ram) -> Result<(), Error> {
+        if let Some(sound) = &mut self.sound {
+            match sound.exchange(&mut devices.sound, ram, clock_get()?) {
+                None => {}
+                Some(News::Ended(r)) => say(format_args!(
+                    "vm-host: sound in periods of {} frames: {} played, {} missed, {} starved; from interrupt to program: mean {} us, 99.9 % {}, worst {}\n",
+                    r.format.period, r.played, r.missed, r.starved, r.mean, r.p999, r.worst
+                )),
+                Some(News::Failed(format, error)) => say(format_args!(
+                    "vm-host: FAIL sound in periods of {} frames: error {error}\n",
+                    format.period
+                )),
+                Some(News::Done) => {
+                    say(format_args!("vm-host: the sound test has ended\n"));
+                    self.done = true;
+                }
+            }
+            interrupt(vm, devices);
+            return Ok(());
+        }
         match &mut self.network {
             Some(network) => network.exchange(&mut devices.net, ram)?,
             // Nobody is connected.
