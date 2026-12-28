@@ -289,6 +289,11 @@ fn name_groups(units: &[Unit], places: &[Place]) -> Vec<(Address, usize)> {
     known
 }
 
+/// Is it known which devices this one reaches without passing an IOMMU?
+pub fn knows_group(device: Address) -> bool {
+    ACTIVE.lock().as_ref().is_some_and(|active| active.groups.iter().any(|known| known.0 == device))
+}
+
 /// Can two devices reach each other without passing an IOMMU, or are they the same to it? Yes if nobody knows.
 pub fn together(one: Address, other: Address) -> bool {
     let active = ACTIVE.lock();

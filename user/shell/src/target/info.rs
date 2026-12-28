@@ -1904,7 +1904,7 @@ impl Shell {
         }
     }
 
-    /// The storage, network, USB and display functions, one line each, with the
+    /// The storage, network, USB, display and sound functions, one line each, with the
     /// driver's state. Other functions are only counted.
     fn hwinfo_pci(&mut self, records: Records<'_>, cut: bool) {
         let summary = records.clone().find(|r| r.tag == 1);
@@ -1921,7 +1921,7 @@ impl Shell {
                 "{YELLOW}Warning   PCI scan incomplete: devices may be missing from this list{NORMAL}\n"
             );
         }
-        for f in records.filter(|r| r.tag == 2) {
+        for f in records.clone().filter(|r| r.tag == 2) {
             let class = f.u32(12);
             let kind = match class >> 8 {
                 0x0101 => "IDE",
@@ -1941,6 +1941,7 @@ impl Shell {
                 c if c >> 8 == 0x01 => "storage",
                 c if c >> 8 == 0x02 => "network",
                 c if c >> 8 == 0x03 => "display",
+                0x0401 | 0x0403 => "sound",
                 _ => continue,
             };
             out!(
@@ -1962,7 +1963,73 @@ impl Shell {
                     if device.is_empty() { "" } else { " " }
                 );
             }
+            // The same address: segment, bus, device and function.
+            let mut outlooks = records.clone().filter(|r| r.tag == 3);
+            if matches!(class >> 16, 0x03 | 0x04)
+                && let Some(o) = outlooks.find(|r| r.payload.get(..5) == f.payload.get(..5))
+            {
+                self.hwinfo_outlook(&o);
+            }
         }
+    }
+
+    /// What lending a display or sound controller would take (ADR-0071): one line, for a photo.
+    fn hwinfo_outlook(&mut self, o: &Record<'_>) {
+        let has = |bit: u8| o.u8(5) & 1 << bit != 0;
+        out!(self, "{:20}", "");
+        if !has(6) {
+            out!(self, "{YELLOW}does not answer{NORMAL}\n");
+            return;
+        }
+        if has(3) {
+            out!(self, "has the screen, ");
+        }
+        out!(self, "{}", if has(0) { "MSI" } else { "no MSI" });
+        out!(
+            self,
+            ", reset: {}",
+            match (has(1), has(2)) {
+                (true, true) => "itself, port",
+                (true, false) => "itself",
+                (false, true) => "port",
+                (false, false) => "none",
+            }
+        );
+        if has(5) {
+            out!(self, ", memory");
+            let mut any = false;
+            for size in (0..6).map(|i| o.u64(24 + 8 * i)).filter(|size| *size > 0) {
+                any = true;
+                match size {
+                    0x10_0000.. => out!(self, " {}M", size >> 20),
+                    0x400.. => out!(self, " {}K", size >> 10),
+                    _ => out!(self, " {size}"),
+                }
+            }
+            if !any {
+                out!(self, " none");
+            }
+        } else {
+            out!(self, ", memory not read");
+        }
+        let others = usize::from(o.u8(6));
+        if !has(4) {
+            out!(self, ", group unknown\n");
+            return;
+        }
+        if others == 0 {
+            out!(self, ", alone\n");
+            return;
+        }
+        out!(self, ", with");
+        for at in (0..others.min(4)).map(|i| 8 + 4 * i) {
+            let (bus, device, function) = (o.u8(at), o.u8(at + 1), o.u8(at + 2));
+            out!(self, " {bus:02x}:{device:02x}.{function}");
+        }
+        if others > 4 {
+            out!(self, " and {} more", others - 4);
+        }
+        out!(self, "\n");
     }
 
     fn hwinfo_neighbour(&mut self, other: u64) {
