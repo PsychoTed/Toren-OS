@@ -400,8 +400,8 @@ impl<A: App> Ui<A> {
                 separator: item.text.is_none(),
             };
             let metrics = TextSize::Body.metrics();
-            texts = self.text.width(&line.text, metrics).max(texts);
-            keys = self.text.width(&line.keys, metrics).max(keys);
+            texts = self.text.width(&line.text, metrics, false).max(texts);
+            keys = self.text.width(&line.keys, metrics, false).max(keys);
             height += line.rect.height;
             open.lines.push(line);
         }

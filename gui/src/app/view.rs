@@ -128,6 +128,7 @@ pub struct Element<'a, M> {
     pub(crate) size: TextSize,
     pub(crate) color: Role,
     pub(crate) truncate: bool,
+    pub(crate) bold: bool,
     pub(crate) flat: bool,
     pub(crate) menus: Menus<M>,
 }
@@ -143,6 +144,7 @@ impl<'a, M> Element<'a, M> {
             size: TextSize::default(),
             color: Role::Text,
             truncate: false,
+            bold: false,
             flat: false,
             menus: Menus::default(),
         }
@@ -192,6 +194,12 @@ impl<'a, M> Element<'a, M> {
     /// not know. The semantic tree has the whole text.
     pub fn truncate(mut self) -> Self {
         self.truncate = true;
+        self
+    }
+
+    /// The text in bold: a heading, or what a window or a row is called.
+    pub fn bold(mut self) -> Self {
+        self.bold = true;
         self
     }
 

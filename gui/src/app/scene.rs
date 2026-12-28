@@ -119,7 +119,7 @@ pub(crate) fn widget<M>(
         .word(look.scale)
         .word(placed.padding)
         .align(placed.align)
-        .word(u32::from(placed.truncate))
+        .word(u32::from(placed.truncate) | u32::from(placed.bold) << 1)
         .text(text);
     let (size, line) = placed.size.metrics();
     key = key.floats(&[size, line]);

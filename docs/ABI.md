@@ -745,6 +745,7 @@ startup"), shows that the app stopped unexpectedly (DOS-202).
 |---|---|---|
 | — | `window` | the SEND and GRANT side of the GUI endpoint as `gui` (always) |
 | — | — | `font-regular` (ABI `shared-font`): the system's font, a TrueType file with zeros after it up to a whole page, as a memory object with READ and MAP, not transferable. Always, when the image has the boot module `font-regular.ttf` (at most 4 MiB). All programs get the same object (ADR-0033 section 5) |
+| — | — | `font-bold` (ABI `bold-font`): the same family in bold, from the boot module `font-bold.ttf`, in the same way. An app works without it |
 | 0 | `settings-read` | `settings-read`: get and watch only (GUI-082), when the settings service runs |
 | 1 | `keymap` | the session keyboard layout (`us`, `se`) as its argument; otherwise no argument |
 | 2 | `files` (ABI 0.40) | nothing from the kernel: the compositor lets the app ask for a file pick (open read-only, save; ADR-0037) |
@@ -782,7 +783,7 @@ an empty managed session's compositor (and every restart) also starts a `powerbo
 the two by a new private endpoint: the compositor gets its RECEIVE side as `powerbox`, the
 powerbox its SEND and GRANT side as `compositor` (GUI repository `gui/proto`, protocol 7). The
 powerbox also gets the unbadged, non-transferable `tfs-powerbox` sender (when the file service
-starts), `settings-read` and, as every app, `font-regular`. No app gets the link or `tfs-powerbox`.
+starts), `settings-read` and, as every app, `font-regular` and `font-bold`. No app gets the link or `tfs-powerbox`.
 A powerbox from an earlier compositor sees its link die and exits; without the file service it is
 not started and picks answer `Unavailable`.
 

@@ -16,11 +16,13 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use cosmic_text::{
     Attrs, Buffer, Color, Ellipsize, EllipsizeHeightLimit, FontSystem, Metrics, Shaping,
-    SwashCache, Wrap, fontdb,
+    SwashCache, Weight, Wrap, fontdb,
 };
 
 #[cfg(feature = "bundled-font")]
 const BUNDLED: &[u8] = include_bytes!("../../../assets/fonts/NotoSans-Regular.ttf");
+#[cfg(feature = "bundled-font")]
+const BUNDLED_BOLD: &[u8] = include_bytes!("../../../assets/fonts/NotoSans-Bold.ttf");
 
 pub(crate) struct Canvas<'a> {
     pixels: &'a mut [[u8; 4]],
@@ -250,6 +252,7 @@ impl TextEngine {
         #[cfg(feature = "bundled-font")]
         if fonts.is_empty() {
             db.load_font_source(fontdb::Source::Binary(Arc::new(BUNDLED)));
+            db.load_font_source(fontdb::Source::Binary(Arc::new(BUNDLED_BOLD)));
         }
         for font in fonts {
             // Read where it lies: a system font is one that every app shares.
@@ -271,13 +274,13 @@ impl TextEngine {
 
     /// How wide one line of `text` is, in whole pixels, with room for what
     /// rounding adds at another scale.
-    pub fn width(&mut self, text: &str, metrics: (f32, f32)) -> u32 {
+    pub fn width(&mut self, text: &str, metrics: (f32, f32), bold: bool) -> u32 {
         if text.is_empty() {
             return 0;
         }
         let mut buffer = Buffer::new(&mut self.fonts, Metrics::new(metrics.0, metrics.1));
         buffer.set_wrap(Wrap::None);
-        buffer.set_text(text, &Attrs::new(), Shaping::Advanced, None);
+        buffer.set_text(text, &attrs(bold), Shaping::Advanced, None);
         buffer.shape_until_scroll(&mut self.fonts, false);
         let widest = buffer.layout_runs().map(|run| run.line_w);
         widest.fold(0.0, f32::max) as u32 + 3
@@ -297,6 +300,7 @@ impl TextEngine {
         rgb: [u8; 3],
         opacity: u8,
         truncate: bool,
+        bold: bool,
     ) -> Rect {
         // Edges, as left, top, right and bottom; negative ones never show.
         let mut ink = (i32::MAX, i32::MAX, 0, 0);
@@ -306,7 +310,7 @@ impl TextEngine {
             buffer.set_wrap(Wrap::None);
             buffer.set_ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)));
         }
-        buffer.set_text(text, &Attrs::new(), Shaping::Advanced, None);
+        buffer.set_text(text, &attrs(bold), Shaping::Advanced, None);
         buffer.shape_until_scroll(&mut self.fonts, false);
         let (mut width, mut lines) = (0.0f32, 0u32);
         for run in buffer.layout_runs() {
@@ -346,6 +350,11 @@ impl TextEngine {
             height: ink.3.saturating_sub(ink.1).max(0) as u32,
         }
     }
+}
+
+/// Of the system's one family. Without a bold font this gives the ordinary one.
+fn attrs(bold: bool) -> Attrs<'static> {
+    Attrs::new().weight(if bold { Weight::BOLD } else { Weight::NORMAL })
 }
 
 /// A logical length or edge in physical pixels at `scale` percent.
@@ -404,6 +413,7 @@ pub(crate) fn widget<M>(
             palette.color(placed.color),
             255,
             placed.truncate,
+            placed.bold,
         ),
         // Ui::draw uses `canvas` and `list` for these.
         Widget::Canvas(_) | Widget::List(_) => Rect::default(),
@@ -466,6 +476,7 @@ pub(crate) fn widget<M>(
                 palette.color(ink),
                 255,
                 placed.truncate,
+                placed.bold,
             );
             union(face_rect, ink)
         }
@@ -501,6 +512,7 @@ pub(crate) fn widget<M>(
                 palette.color(ink),
                 255,
                 placed.truncate,
+                placed.bold,
             );
             union(face_rect, ink)
         }
@@ -667,6 +679,7 @@ pub(crate) fn canvas<M>(
                 [r, g, b],
                 a,
                 false,
+                false,
             );
             piece.bounds = Some(intersect(ink, rect).unwrap_or_default());
         } else if let Some(bounds) = piece.bounds {
@@ -780,7 +793,17 @@ pub(crate) fn menu(
             (&line.text, Align::Start, ink),
             (&line.keys, Align::End, keys),
         ] {
-            text.draw(&mut window, inner, words, metrics, align, ink, 255, true);
+            text.draw(
+                &mut window,
+                inner,
+                words,
+                metrics,
+                align,
+                ink,
+                255,
+                true,
+                false,
+            );
         }
     }
 }

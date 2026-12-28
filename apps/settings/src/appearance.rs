@@ -315,6 +315,7 @@ fn heading<'a>(id: MsgId) -> Element<'a, Msg> {
     label(Text::id(id))
         .align(Align::Start)
         .color(Role::TextBright)
+        .bold()
 }
 
 fn hint<'a>(id: MsgId) -> Element<'a, Msg> {
