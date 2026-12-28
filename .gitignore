@@ -10,6 +10,7 @@
 /gui/linux/target
 /user/target
 /user/*/target
+/user/wine-dialogs/*/target
 /tools/rhai-api/target
 /tools/kernel-host-tests/target
 /tools/driver-vm/*/target

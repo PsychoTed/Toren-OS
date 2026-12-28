@@ -2,7 +2,10 @@
 //! Starts `vm-host`, the program that runs the driver VM (docs/DRIVER_VM.md), when the boot medium has a
 //! guest for it. The ordinary images have none yet.
 
+use crate::arch::pci;
 use crate::cap::{Endpoint, Object, Table, rights};
+use crate::mm::PAGE_SIZE;
+use crate::mm::memobj::MemObject;
 use crate::mm::tryarc::TryArc;
 use crate::programs::{BootModuleGrant, Grant, StartError, Target};
 use crate::sync::Mutex;
@@ -86,6 +89,13 @@ pub(crate) fn usb_driver_grant(controller: (u16, u8, u8, u8)) -> Option<Grant<'s
 /// For the shell and the desktop's compositor: they may name a Wi-Fi network and ask what became of it.
 pub(crate) fn wifi_grant() -> Option<Grant<'static>> {
     client_grant("wifi", &WIFI, rights::SEND)
+}
+
+/// For the installer: a network card that the guest will have is less protected than it should be. `true`: it reaches all memory.
+pub(crate) fn exposed_card() -> Option<bool> {
+    // The installer's own boot has no guest: it is in the image that it writes.
+    super::vm::supported()?;
+    pci::exposed_card()
 }
 
 /// How often the guest is started again after it has ended.
@@ -177,7 +187,28 @@ fn start(args: &str) -> Option<Result<Arc<crate::process::Process>, StartError>>
     grants.extend(grant("wifi", &WIFI, rights::RECEIVE));
     // Where it keeps the networks that the user wants remembered (ADR-0048).
     grants.extend(crate::fs::secrets_grant().ok());
-    let cards = network_cards();
+    let mut cards = network_cards();
+    let mut place = None;
+    if cards.iter().any(|(address, ..)| unshielded(*address)) {
+        place = own_memory();
+        if place.is_none() {
+            for (address, device, _, root) in cards.extract_if(.., |(address, ..)| unshielded(*address)) {
+                crate::println!("Driver VM: no memory in one piece for a network card without an IOMMU");
+                pci::cancel_assignment(&device, root);
+                pci::note_driver(address, pci::DriverNote::NotLent(pci::NotLent::NoMemory, None, None));
+            }
+        }
+    }
+    let mut arguments = alloc::string::String::from(args);
+    // For the desktop, which tells the user.
+    if cards.iter().any(|(address, ..)| pci::exposure(*address).is_some()) {
+        arguments.push_str(" exposed");
+    }
+    if let Some((phys, memory)) = place {
+        use core::fmt::Write;
+        let _ = write!(arguments, " memory={phys:x}");
+        grants.push(Grant { name: "guest-memory", object: Object::Memory(memory), rights: rights::READ | rights::WRITE | rights::MAP, under: None, flags: 0 });
+    }
     grants.extend(cards.iter().zip(CARD_NAMES).map(|((_, device, table, root), name)| Grant {
         name,
         object: Object::PciDevice(device.clone()),
@@ -185,7 +216,7 @@ fn start(args: &str) -> Option<Result<Arc<crate::process::Process>, StartError>>
         under: Some((*table, *root)),
         flags: 0,
     }));
-    let result = crate::programs::start_module_with_boot_modules(program, args, &grants, &files);
+    let result = crate::programs::start_module_with_boot_modules(program, &arguments, &grants, &files);
     if result.is_err() {
         for (address, device, _, root) in cards {
             crate::arch::pci::cancel_assignment(&device, root);
@@ -193,6 +224,35 @@ fn start(args: &str) -> Option<Result<Arc<crate::process::Process>, StartError>>
         }
     }
     Some(result)
+}
+
+/// The guest's memory, and as far up as it may be: what `vm-host` imitates is above it.
+const OWN_MEMORY: u64 = 64 << 20;
+const OWN_MEMORY_END: u64 = 0xd000_0000;
+
+/// Does the card use real addresses?
+fn unshielded(card: (u16, u8, u8, u8)) -> bool {
+    pci::exposure(card).is_some_and(|(why, _)| why.reaches_all())
+}
+
+/// Memory in one piece that the guest sees at its real address, so that a card without an IOMMU uses the right one. It is
+/// never given back, because nothing can confirm that such a card has let go of it. The next guest gets it, wiped, unless
+/// a card may still have it. `None` then, or when there is none.
+fn own_memory() -> Option<(u64, TryArc<MemObject>)> {
+    static MEMORY: Mutex<Option<(u64, TryArc<MemObject>)>> = Mutex::new(None);
+    if crate::arch::pci_dma::any_lent_directly() {
+        return None;
+    }
+    let mut memory = MEMORY.lock();
+    if memory.is_none() {
+        let phys = crate::mm::frame::set_aside(OWN_MEMORY / PAGE_SIZE, OWN_MEMORY_END)?;
+        crate::println!("Driver VM: 64 MiB at {phys:#x} set aside for a network card without an IOMMU");
+        *memory = Some((phys, MemObject::set_aside(phys, OWN_MEMORY / PAGE_SIZE)?));
+    }
+    let (phys, object) = memory.as_ref()?;
+    // SAFETY: the memory is this function's own. No guest or card has it any more, and the last program that did has ended.
+    unsafe { core::ptr::write_bytes(crate::mm::phys_to_virt(*phys), 0, OWN_MEMORY as usize) };
+    Some((*phys, object.clone()))
 }
 
 type Assigned = ((u16, u8, u8, u8), TryArc<crate::arch::pci::Device>, &'static Table, u32);
@@ -208,7 +268,10 @@ fn network_cards() -> alloc::vec::Vec<Assigned> {
     crate::arch::pci::network_cards().into_iter().filter_map(|address| {
         let (device, table, root) = crate::arch::pci::assign(address).ok()?;
         let (s, b, d, f) = address;
-        crate::println!("Driver VM: gets the network card {s:04x}:{b:02x}:{d:02x}.{f}");
+        match pci::exposure(address) {
+            None => crate::println!("Driver VM: gets the network card {s:04x}:{b:02x}:{d:02x}.{f}"),
+            Some((why, _)) => crate::println!("Driver VM: gets the network card {s:04x}:{b:02x}:{d:02x}.{f}, less protected: {}", why.text()),
+        }
         Some((address, device, table, root))
     }).take(CARD_NAMES.len()).collect()
 }
@@ -225,7 +288,6 @@ fn wait_until(ms: u64, done: impl Fn() -> bool) -> bool {
 /// that the card can reach, whichever of the two is in use keeps the other from being given out.
 #[cfg(feature = "test-cases")]
 pub(crate) fn test_refused() -> bool {
-    use crate::arch::pci;
     let mut ok = true;
     let mut held = None;
     if let Some(usb) = pci::usb_controller() {
@@ -251,6 +313,11 @@ pub(crate) fn test_refused() -> bool {
 pub(crate) fn test_lend() -> bool {
     use crate::process::ExitStatus;
     let mut before: Option<(usize, u64)> = None;
+    // The device beside the card, if there is one, is in use all the while.
+    let beside = pci::usb_controller().map(pci::claim);
+    if matches!(beside, Some(Err(_))) {
+        return false;
+    }
     for round in 0..6 {
         if round == 4 && !crate::arch::pci::make_cards_deaf() {
             break;

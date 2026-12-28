@@ -30,13 +30,13 @@ runs:
       id: key
       shell: bash
       env:
-        HASH: ${{ hashFiles('rust-toolchain.toml', 'kernel/Cargo.lock', 'user/Cargo.lock', 'user/elftest/Cargo.lock', 'apps/Cargo.lock') }}
+        HASH: ${{ hashFiles('rust-toolchain.toml', 'kernel/Cargo.lock', 'user/Cargo.lock', 'user/elftest/Cargo.lock', 'user/wine-dialogs/*/Cargo.lock', 'apps/Cargo.lock') }}
       run: |
         {
           echo "key=iso-build-v1-$HASH"
           echo "path<<END"
           printf '%s\n' ~/.cargo/registry/index ~/.cargo/registry/cache ~/.cargo/git/db \
-            kernel/target user/target user/elftest/target apps/target
+            kernel/target user/target user/elftest/target user/wine-dialogs/ask/target user/wine-dialogs/dll/target apps/target
           echo END
         } >> "$GITHUB_OUTPUT"
     - name: Look up the build cache

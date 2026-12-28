@@ -77,7 +77,14 @@ impl Shell {
         let mut name = args.trim();
         if name.is_empty() {
             match status(service) {
-                Ok(status) => self.wifi_status(status),
+                Ok(status) => {
+                    self.wifi_status(status);
+                    let mut state = [0; 1 + wp::NAME_MAX];
+                    let known = ask(service, wp::STATE, &[], &mut state).is_ok();
+                    if known && state[0] & wp::CABLE != 0 {
+                        out!(self, "{}\n", self.t(Msg::WifiCable));
+                    }
+                }
                 Err(_) => out!(self, "{RED}{}{NORMAL}\n", self.t(Msg::WifiBroken)),
             }
             return;

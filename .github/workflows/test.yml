@@ -40,7 +40,7 @@ jobs:
           echo "docs-only: $answer"
           echo "docs-only=$answer" >> "$GITHUB_OUTPUT"
       - name: The QEMU shards hold every case once
-        run: tests/check_shards.sh 3
+        run: tests/check_shards.sh 4
 
   kernel-lint:
     needs: changes
@@ -66,7 +66,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v6
       - uses: ./.github/actions/qemu-build-setup

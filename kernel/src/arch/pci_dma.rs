@@ -152,11 +152,18 @@ static LOANS: Mutex<Vec<Loan>> = Mutex::new(Vec::new());
 struct Loan {
     address: Address,
     memory: Vec<GuestMemory>,
+    /// No IOMMU keeps the card to it: only the guest's driver does.
+    direct: bool,
     /// Why nobody can end it, when the driver is gone and the card has not stopped.
     retained: Option<RetentionReason>,
 }
 
-/// Let a card reach a guest's memory and nothing else. Once: a second guest needs a new assignment.
+/// Linux never lets a device use what is below it (`reserve_real_mode`).
+#[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+const NO_DMA_BELOW: u64 = 1 << 20;
+
+/// Let a card reach a guest's memory, and nothing else if an IOMMU stands before it. Without one the card uses real addresses,
+/// so the guest's must be the same. Once: a second guest needs a new assignment.
 #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
 pub(super) fn lend(address: Address, memory: &[GuestMemory]) -> Result<(), crate::cap::CapError> {
     use crate::cap::CapError;
@@ -168,8 +175,16 @@ pub(super) fn lend(address: Address, memory: &[GuestMemory]) -> Result<(), crate
         return Err(CapError::Denied);
     }
     loans.try_reserve(1).map_err(|_| CapError::NoMemory)?;
-    super::iommu::lend(address, memory).map_err(|_| CapError::NoMemory)?;
-    loans.push(Loan { address, memory: held, retained: None });
+    let direct = super::iommu::shielded(address).is_err_and(super::pci::NotLent::reaches_all);
+    if direct {
+        held.retain(|(start, _)| *start >= NO_DMA_BELOW);
+        if held.is_empty() || !held.iter().all(|(start, object)| object.is_set_aside() && object.frame(0) == *start) {
+            return Err(CapError::Denied);
+        }
+    } else {
+        super::iommu::lend(address, memory).map_err(|_| CapError::NoMemory)?;
+    }
+    loans.push(Loan { address, memory: held, direct, retained: None });
     Ok(())
 }
 
@@ -181,6 +196,23 @@ pub(super) fn lent(address: Address) -> bool {
         let _ = address;
         false
     }
+}
+
+/// Has a card a guest's memory without an IOMMU before it?
+pub(super) fn lent_directly(address: Address) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return LOANS.lock().iter().any(|loan| loan.address == address && loan.direct);
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = address;
+        false
+    }
+}
+
+/// May a card that nothing holds back still write to the memory set aside for the guest? Then nobody can have it again.
+#[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+pub(crate) fn any_lent_directly() -> bool {
+    LOANS.lock().iter().any(|loan| loan.direct)
 }
 
 /// The card cannot reach the guest's memory any more. `true` if it could.

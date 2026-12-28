@@ -327,13 +327,21 @@ fn pick(
     if request.kind == PickKind::StartFile {
         return start_file(host, link, ctx, job, window, pause);
     }
+    let start = match job.info.is_installed() {
+        true => {
+            // It is among the places in Files before it is there. If it cannot be made, the folder above is shown.
+            let _ = ctx.files.make_folder(crate::START_INSTALLED);
+            crate::START_INSTALLED
+        }
+        false => crate::START,
+    };
     let dialog = Dialog::new(
         Volume(ctx.files),
         request,
         job.texts.name,
         job.texts.label,
         job.texts.filter,
-        crate::START,
+        start,
         job.info.label,
         match job.info.is_installed() {
             false => Offer::Keep,

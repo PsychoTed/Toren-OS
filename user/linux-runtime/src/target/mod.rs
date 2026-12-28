@@ -201,6 +201,11 @@ extern "C" fn begin(startup: u64) -> ! {
             fail(&format!("cannot prepare the app's folder ({e:?})"));
         }
         if is_wine {
+            if let Err(e) = wine::put_dialogs(&mut files, &WINE_DIALOGS) {
+                let _ = debug_write(&format!(
+                    "linux: no file dialog for Windows programs ({e:?})\n"
+                ));
+            }
             if !wine::makes_windows(&args) {
                 // Only a new one gets it, with the number of the folder after Wine's version.
                 let given = startup.capability(places::WINDOWS);
@@ -320,6 +325,19 @@ extern "C" fn begin(startup: u64) -> ! {
     );
     fail(&format!("this kernel cannot run Linux programs ({e:?})"))
 }
+
+/// What `make wine-dialogs` built. Empty if this program was built without.
+const WINE_DIALOGS: [(&[u8], &[u8]); 3] = [
+    (b"ask", include_bytes!(concat!(env!("OUT_DIR"), "/ask"))),
+    (
+        b"comdlg32-x86_64.dll",
+        include_bytes!(concat!(env!("OUT_DIR"), "/comdlg32-x86_64.dll")),
+    ),
+    (
+        b"comdlg32-i386.dll",
+        include_bytes!(concat!(env!("OUT_DIR"), "/comdlg32-i386.dll")),
+    ),
+];
 
 /// Toren's look for Windows programs, if the desktop started them. Without it they look as Wine has them.
 fn prepare_wine(files: &mut Disk<FileService>, colours: &str, font: Option<Handle>) {

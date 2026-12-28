@@ -39,7 +39,7 @@ pub fn worth(name: &str) -> u8 {
     u8::from(connected) << 1 | u8::from(!is_wifi(name))
 }
 
-fn is_wifi(name: &str) -> bool {
+pub fn is_wifi(name: &str) -> bool {
     fs::exists(format!("/sys/class/net/{name}/phy80211")).unwrap_or(false)
 }
 

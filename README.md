@@ -72,7 +72,7 @@ Windows; macOS should work with the Homebrew equivalents.
 ```sh
 # 1. Rust (stable, no nightly needed)
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-rustup target add x86_64-unknown-none x86_64-unknown-linux-musl aarch64-unknown-none-softfloat
+rustup target add x86_64-unknown-none x86_64-unknown-linux-musl aarch64-unknown-none-softfloat x86_64-pc-windows-msvc i686-pc-windows-msvc
 
 # 2. Tools (Debian/Ubuntu)
 sudo apt install qemu-system-x86 xorriso git make ovmf mtools dosfstools gdisk

@@ -14,10 +14,10 @@
 use super::wire::{self, Reader};
 use super::*;
 
-const NAME: &str = "org.freedesktop.portal.Desktop";
-const PLACE: &str = "/org/freedesktop/portal/desktop";
-const CHOOSER: &str = "org.freedesktop.portal.FileChooser";
-const REQUEST: &str = "org.freedesktop.portal.Request";
+pub(crate) const NAME: &str = "org.freedesktop.portal.Desktop";
+pub(crate) const PLACE: &str = "/org/freedesktop/portal/desktop";
+pub(crate) const CHOOSER: &str = "org.freedesktop.portal.FileChooser";
+pub(crate) const REQUEST: &str = "org.freedesktop.portal.Request";
 /// Of the file chooser, as it is documented.
 const VERSION: u32 = 4;
 
@@ -59,6 +59,12 @@ pub enum Answer<'a> {
     Cancelled,
     /// It could not be asked.
     Failed,
+}
+
+impl Answer<'_> {
+    pub(crate) const DONE: u32 = 0;
+    pub(crate) const CANCELLED: u32 = 1;
+    const OTHER: u32 = 2;
 }
 
 struct Open {
@@ -164,21 +170,18 @@ impl Portal {
     }
 
     pub fn answer(&mut self, bus: &mut Bus, number: u32, answer: Answer) {
-        const DONE: u32 = 0;
-        const CANCELLED: u32 = 1;
-        const OTHER: u32 = 2;
         let Some(open) = self.close(|open| open.number == number) else {
             return;
         };
         let (how, files) = match answer {
-            Answer::Files(files) => (DONE, files),
-            Answer::Cancelled => (CANCELLED, &[][..]),
-            Answer::Failed => (OTHER, &[][..]),
+            Answer::Files(files) => (Answer::DONE, files),
+            Answer::Cancelled => (Answer::CANCELLED, &[][..]),
+            Answer::Failed => (Answer::OTHER, &[][..]),
         };
         let mut values = Values::number(how);
         values.types.push_str("a{sv}");
         values.values.array(8, |list| {
-            if how == DONE {
+            if how == Answer::DONE {
                 property(list, "uris", "as");
                 list.array(4, |list| files.iter().for_each(|f| list.string(&uri(f))));
             }

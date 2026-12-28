@@ -112,6 +112,10 @@ extern "C" fn kmain2() -> ! {
     let skip_pci = has("pci=off");
     #[cfg(target_arch = "x86_64")]
     let iommu_off = has("iommu=off");
+    #[cfg(target_arch = "x86_64")]
+    if has("cards=shielded") {
+        arch::pci::ONLY_SHIELDED.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
     let usb_probe = has("usb-keyboard-probe");
     let usb_input = !usb_probe && !skip_pci && !has("nousb");
     // Every flag is read here: the command line lies in bootloader memory,
@@ -321,10 +325,16 @@ fn apply_boot_conf() {
                 net::keep_own_time();
                 time = "off";
             }
+            #[cfg(target_arch = "x86_64")]
+            "cards" if value == "shielded" => arch::pci::ONLY_SHIELDED.store(true, Relaxed),
             _ => {}
         }
     }
-    println!("Boot settings (toren/boot.conf): lang={lang} keymap={keymap} time={time}");
+    #[cfg(target_arch = "x86_64")]
+    let cards = if arch::pci::ONLY_SHIELDED.load(Relaxed) { "shielded" } else { "-" };
+    #[cfg(not(target_arch = "x86_64"))]
+    let cards = "-";
+    println!("Boot settings (toren/boot.conf): lang={lang} keymap={keymap} time={time} cards={cards}");
 }
 
 /// `key = "value"` lines of `boot.conf` (the strict TOML subset of

@@ -336,6 +336,29 @@ impl MemObject {
         TryArc::new(obj).ok()
     }
 
+    /// Made by [`Self::set_aside`]: its pages follow each other, and stay its own.
+    #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+    pub fn is_set_aside(&self) -> bool {
+        !self.device && self.charge.is_none()
+    }
+
+    /// An object of RAM that nobody else has, from [`frame::set_aside`]. Charged to nobody. The caller keeps it for
+    /// ever: its pages cannot be given back one by one.
+    #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+    pub fn set_aside(phys: u64, pages: u64) -> Option<TryArc<MemObject>> {
+        let mut frames = Vec::new();
+        frames.try_reserve_exact(pages as usize).ok()?;
+        frames.extend((0..pages).map(|i| phys + i * super::PAGE_SIZE));
+        let mut sorted = Vec::new();
+        sorted.try_reserve_exact(pages as usize).ok()?;
+        sorted.extend_from_slice(&frames);
+        LIVE.fetch_add(1, Ordering::Relaxed);
+        TryArc::new(MemObject { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), frames, sorted, charge: None, device: false, lent: false,
+            pci_lease: None,
+            _dma: None,
+            cache: super::CacheMode::WriteBack, records: Mutex::new(Vec::new()) }).ok()
+    }
+
     pub fn pages(&self) -> u64 {
         self.frames.len() as u64
     }

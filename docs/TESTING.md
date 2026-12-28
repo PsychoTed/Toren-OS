@@ -27,10 +27,10 @@ Rule: a milestone in [ROADMAP.md](ROADMAP.md) is complete when its tests exist a
 - **When.** Every workflow runs once per pull request (whatever its base branch, so stacked pull
   requests are tested too) and once on `main` after the merge. A branch without a pull request is
   not tested. A new push to a pull request cancels the checks of the commit it replaces.
-- **QEMU cases** run in three `qemu-cases` jobs, `TEST_SHARD=1/3` to `3/3`; `tests/check_shards.sh`
+- **QEMU cases** run in four `qemu-cases` jobs, `TEST_SHARD=1/4` to `4/4`; `tests/check_shards.sh`
   checks that every case is in exactly one of them or in the timer job. The cases the resource budget
   is measured on stay together in shard 1. To repeat a shard:
-  `TEST_GROUP=general TEST_SHARD=2/3 tests/run.sh`. The timer cases stay in their own job, one at a time.
+  `TEST_GROUP=general TEST_SHARD=2/4 tests/run.sh`. The timer cases stay in their own job, one at a time.
 - **`qemu`** is the check that `main` requires. It runs no test itself: it passes only when
   `kernel-lint` (clippy, aarch64 and compile checks) and every `qemu-cases` job passed.
 - **Documentation only:** when a pull request changes nothing but `docs/**.md`, `changelog.d/*.md` and
@@ -1116,10 +1116,11 @@ and talks UDP with it.
 The cases `driver-vm-pci-iommu-intel` and `-amd` run it with a network card on PCI that Toren lends to Linux (ADR-0067). With `-link` in the name the card
 cannot reset itself, and its port does it. With `-reset` no port can either, and it is only stopped. `driver-vm-lend-iommu-intel` kills
 `vm-host` four times while Linux uses the card: all memory must come back, and the next guest gets the card. With `-link` it does so twice more with a port that resets nothing, as on some real computers. `driver-vm-refused-*` checks
-that no guest gets it without an IOMMU, with one that does not check interrupts, or beside a USB controller that it can reach, and
-that `hwinfo` would give the right reason. In `driver-vm-restart-pci-iommu-intel` each new Linux
+that with `cards=shielded` no guest gets it without an IOMMU, with one that does not check interrupts, or beside a USB controller that it can reach, and
+that `hwinfo` would give the right reason. Without that setting each of them is lent, and the log must say what is missing: the cases with `-no-iommu`, `-dma` and `-beside`.
+`install-plain` answers no when the installer asks about such a card, and the installed system must then start with `cards=shielded`; the other installs answer yes. In `driver-vm-restart-pci-iommu-intel` each new Linux
 gets the card of the one before. `make test-driver-vm-attack` has a guest that tells the card to write and read outside its memory and
-writes all over its configuration (`tools/driver-vm/try-lend`); the same orders must work inside its memory. It needs a guest that is built first, so
+writes all over its configuration (`tools/driver-vm/try-lend`); the same orders must work inside its memory. Without an IOMMU (`driver-vm-attack-no-iommu`) the attack must succeed, so that what the user is told stays true. It needs a guest that is built first, so
 only the workflow `driver-vm` runs it on GitHub. QEMU does not show real resets or how long anything takes.
 
 The case `driver-vm-usb` runs the same script: there the adapter must reach Toren through Linux in the driver VM, on AMD

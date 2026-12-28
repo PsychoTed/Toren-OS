@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Linux in the driver VM does its worst with a network card it was lent (ADR-0067, tools/driver-vm/try-lend).
 
-    driver_vm_attack.py <QEMU monitor socket> <serial log> intel|amd|amd-silent
+    driver_vm_attack.py <QEMU monitor socket> <serial log> intel|amd|amd-silent|none
 
 The same orders to the card must work inside the guest's memory and be stopped outside it. QEMU's monitor shows what is
 in Toren's memory where the card was told to write. Exit status 0 if all is well; QEMU is stopped at the end in either
@@ -9,6 +9,9 @@ case.
 
 QEMU 10.2 leaves the bus and the address out of what AMD's IOMMU reports, and calls every stop an interrupt
 (amdvi_encode_event), so there only the number of stops can be checked. 8.2 reports nothing (`amd-silent`).
+
+`none`: there is no IOMMU, and the attack has to succeed. The user is told that it would, and the other cases would not notice
+an order that does nothing.
 """
 import re
 import socket
@@ -25,6 +28,7 @@ STOPS = {
     },
     "amd": {"two accesses outside are stopped": r"(?s)IOMMU: stopped 0000:.*IOMMU: stopped 0000:"},
     "amd-silent": {},
+    "none": {},
 }
 WANTED = {
     "the card writes in the guest's own memory": r"attack: inside done=true written=true",
@@ -64,8 +68,8 @@ def main():
     after = ask(monitor, f"xp /4xw {OUTSIDE:#x}")
     ask(monitor, "quit")
     print(f"Toren's memory before {before} and after {after}")
-    if not before or before != after:
-        missing["Toren's memory is unchanged"] = ""
+    if not before or (before == after) == (sys.argv[3] == "none"):
+        missing["Toren's memory is " + ("changed" if sys.argv[3] == "none" else "unchanged")] = ""
     for what in missing:
         print(f"not seen: {what}")
     return 1 if missing else 0
