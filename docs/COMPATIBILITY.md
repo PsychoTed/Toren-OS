@@ -726,7 +726,7 @@ keeps it for a minute more, so that the program has time to begin using it.
 A program that asks which file to open, or where to save, gets Toren's own file dialog, which starts in the user's Documents, and then that one file (`T:\<number>\<name>`) for as long as it
 runs. It goes for both of Windows' ways to ask, `GetOpenFileName` with `GetSaveFileName` and `IFileOpenDialog` with `IFileSaveDialog`, in 32-bit and 64-bit programs. A small `comdlg32.dll` of our
 own stands before Wine's (`user/wine-dialogs`), and asks through the portal that Linux apps use. Wine's own dialog, which only sees the program's `C:`, still opens where a program asks for
-a folder or puts controls of its own in the older kind of dialog. Toren's dialog gives one file at a time, and not the title, the first folder or the extra controls that a program wants.
+a folder. Toren's dialog gives one file at a time, and not the title, the first folder or the extra controls that a program wants.
 `W:` is Wine's folder with Mono and Gecko, since Wine finds Mono only on a drive.
 The shortcuts that an installer puts in the Start menu are in the Apps menu, with the icon that they name (`user/shell/src/windows_icon.rs` finds it, and `user/image-decoder` draws it,
 in a process without any rights). Not there yet: removing a program other than with its own uninstaller, whose `C:` stays, and starting a newer installer in the `C:` of the older one.

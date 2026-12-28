@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! `GetOpenFileName` and `GetSaveFileName`, in both kinds of text: `W` is UTF-16, and `A` is in the program's code page.
+//!
+//! A program can put controls of its own in Windows' dialog, such as Notepad's for the encoding, and be told what happens there.
+//! That is left out, and it goes on as if the user had not touched them. In Windows' dialog the user would find none of their files.
 
 use super::api::*;
 use super::ask::{Picked, ask};
@@ -37,8 +40,6 @@ pub struct Asked {
 
 const READONLY: u32 = 0x1;
 const NOCHANGEDIR: u32 = 0x8;
-/// The program has buttons of its own in the dialog.
-const TEMPLATES: u32 = 0x40 | 0x80;
 const EXTENSIONDIFFERENT: u32 = 0x400;
 
 const BUFFERTOOSMALL: u32 = 0x3003;
@@ -201,10 +202,7 @@ unsafe fn write<U: Unit>(to: *mut c_void, max: u32, text: &[U], zeros: usize) ->
 /// The caller's, as for the functions above.
 unsafe fn answer<U: Unit>(asked: *mut Asked, saves: bool, name: &CStr) -> i32 {
     // SAFETY: `asked` is null or points to a structure that begins with its size.
-    let is_ours = !asked.is_null()
-        && unsafe {
-            (*asked).size as usize >= size_of::<Asked>() && (*asked).flags & TEMPLATES == 0
-        };
+    let is_ours = !asked.is_null() && unsafe { (*asked).size as usize >= size_of::<Asked>() };
     if !is_ours {
         // SAFETY: the caller's.
         return unsafe { theirs(asked, name) };
