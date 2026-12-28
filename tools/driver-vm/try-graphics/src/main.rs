@@ -332,19 +332,28 @@ fn survey() {
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
-    let file = format!(
-        "gpu-{}.txt",
-        if safe.is_empty() {
-            "computer"
-        } else {
-            &safe[..safe.len().min(48)]
-        }
-    );
+    let safe = if safe.is_empty() {
+        "computer"
+    } else {
+        &safe[..safe.len().min(48)]
+    };
     log.note(format!(
         "Toren graphics test on {machine}, Linux {}",
         read("/proc/sys/kernel/osrelease")
     ));
     let stick = stick();
+    // Every run has its own files: one with the IOMMU and one without are compared.
+    let run_name = (1..1000)
+        .map(|run| format!("gpu-{safe}-{run}"))
+        .find(|name| {
+            stick.is_none_or(|stick| !Path::new(stick).join(format!("{name}.txt")).exists())
+        })
+        .unwrap_or_else(|| format!("gpu-{safe}-last"));
+    let file = format!("{run_name}.txt");
+    log.note(format!(
+        "run {run_name}, Linux's command line: {}",
+        read("/proc/cmdline")
+    ));
     let units = units(&mut log);
     let mut messages = kernel_lines(&mut kernel);
     let keep = |log: &Log, messages: &str| {
@@ -372,7 +381,7 @@ fn survey() {
             }
         }
         if let Ok(picture) = fs::read(format!("/picture-{driver}.ppm")) {
-            let _ = save(stick, &format!("{driver}.ppm"), &picture);
+            let _ = save(stick, &format!("{run_name}-{driver}.ppm"), &picture);
         }
         messages.push_str(&kernel_lines(&mut kernel));
         let _ = keep(&log, &messages);

@@ -369,8 +369,20 @@ clean music down to 5 ms.
 **Begun, nothing is lent yet** ([ADR-0071](adr/0071-graphics-sound-and-other-devices.md), step 5). First comes a test stick that starts the guest's Linux directly on a
 computer, without Toren (`tools/driver-vm/try-graphics-stick.sh`). For each graphics unit it tells: numbers, IOMMU group, kinds of reset and memory
 windows; whether Linux starts it; and whether Mesa draws 1920 × 1080 on it without a screen, how fast, and how long the copy to ordinary memory
-takes. A second NVIDIA card is then taken from its driver, reset and started again three times, as when a guest ends. The log goes to the stick. Tried in QEMU
-with a driver that draws on the CPU; **no real card has been tried.**
+takes. A second NVIDIA card is then taken from its driver, reset and started again three times, as when a guest ends. The log goes to the stick. Every run has a log of its own.
+
+**First real card, 2026-12-28:** an RTX 2060 in an Asus GL504GV, whose screen is on its Intel unit. This is Linux alone, so it says nothing yet about the card
+inside Toren. The figures are from a run **with the IOMMU on**; with it off they were the same within 2 percent.
+
+| Unit | Driver | Pictures a second | Drawing | Copy to ordinary memory |
+|---|---|---|---|---|
+| NVIDIA RTX 2060 (`10de:1f11`) | `nouveau`, NVK of Mesa 26.2.4 | 385 | 1.63 ms | 0.73 ms |
+| Intel UHD 630 (`8086:3e9b`) | `i915`, Mesa 26.2.4 | 25 | 38 ms | 1.99 ms |
+
+No wrong pictures, and the IOMMU reported no forbidden access. In both runs the NVIDIA card was taken from its driver, reset and started again three times, in 2.2
+to 2.4 s each, and drew as fast afterwards. The driver shut the card's own firmware down before each reset; **a guest that is killed will not, and that is not tried.**
+The card's four functions are alone in their IOMMU group, but for the port that they are behind. The driver found the card's own firmware in the card and did
+not need ACPI. The copy is faster than the 1 to 3 ms that ADR-0071 estimated.
 
 **NVIDIA's firmware may be passed on with Toren:** its licence lets the unmodified files be copied "solely for use on operating systems distributed under the
 terms of an OSI-approved open source license", with the licence beside them (`LICENCE.nvidia` in linux-firmware, section 2.1.2; read 2026-12-28). MIT and Apache-2.0 are such
@@ -382,10 +394,10 @@ From the source of Linux 6.18.70's `nouveau` and of Toren, not tried:
 
 | | Why | Where |
 |---|---|---|
-| Room for the memory windows | An RTX 20 usually has 16, 256 and 32 MiB (the stick tells). The windows start at 0xe0000000 and `virtio` lies at 0xd0000000, so 256 MiB do not fit before the interrupt controllers | `vm-host` |
+| Room for the memory windows | The RTX 2060 has 16, 256 and 32 MiB. The windows start at 0xe0000000 and `virtio` lies at 0xd0000000, so 256 MiB do not fit before the interrupt controllers | `vm-host` |
 | Large pages for windows and memory | Today every 4 KiB is an entry of its own, and the list of a 256 MiB window alone takes 1 MiB of the kernel's heap | kernel |
 | The page at 0x88000 of the registers | It mirrors the card's real configuration. A guest could turn off the card's MSI or move its windows there, so the kernel must keep that page, as it keeps an MSI-X table, and `vm-host` answer in its place. Whether the card's own firmware reads it another way is not known | both |
-| The card's own firmware (VBIOS) | `nouveau` looks for it in the card's registers first, and in ACPI on some laptops. The guest has no ACPI. The stick's log says where it was found | perhaps `vm-host` |
+| The card's own firmware (VBIOS) | `nouveau` looks for it in the card's registers first, and in ACPI on some laptops. The guest has no ACPI. The GL504GV's card has it in its registers; other laptops may not | nothing for the first card |
 | All functions of the card | Sound over HDMI and USB-C share its slot, and reset together with it. They are held and not lent. `xhci-driver` tries the USB-C one today, and fails (#333) | kernel |
 | 14 to 30 MB of firmware, 24 MB of Mesa | More than the guest's RAM disk should carry. The archive that Linux asks for files (`firmware`) exists | `vm-host` |
 
