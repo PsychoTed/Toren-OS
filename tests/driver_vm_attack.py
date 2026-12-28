@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Linux in the driver VM does its worst with a network card it was lent (ADR-0067, tools/driver-vm/try-lend).
+"""Linux in the driver VM does its worst with a network card (ADR-0067) or a sound controller (ADR-0071) that it was lent
+(tools/driver-vm/try-lend).
 
-    driver_vm_attack.py <QEMU monitor socket> <serial log> intel|amd|amd-silent|none
+    driver_vm_attack.py <QEMU monitor socket> <serial log> intel|amd|amd-silent|none [sound]
 
 The same orders to the card must work inside the guest's memory and be stopped outside it. QEMU's monitor shows what is
 in Toren's memory where the card was told to write. Exit status 0 if all is well; QEMU is stopped at the end in either
@@ -19,7 +20,7 @@ import sys
 import time
 from pathlib import Path
 
-CARD = r"0000:01:00\.0"
+CARD = r"0000:00:1f\.6" if sys.argv[4:] == ["sound"] else r"0000:01:00\.0"
 OUTSIDE = 0x8000000
 STOPS = {
     "intel": {

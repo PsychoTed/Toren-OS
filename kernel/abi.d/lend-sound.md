@@ -1,0 +1,1 @@
+`vm_lend` also lends a built-in HD Audio controller that an IOMMU shields fully, to a guest of its own (ADR-0071). The device records of `sys_info` have the same driver states for it as for a network card.

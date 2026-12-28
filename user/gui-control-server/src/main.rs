@@ -3083,6 +3083,10 @@ mod target {
             self.view.typing = self.prompt.typing();
             let places = self.places(display);
             let question = self.prompt.question();
+            if question == Question::None && self.shows == question {
+                // Nobody asks, as the view shows already: drawing it again would only flicker.
+                return Ok(());
+            }
             let area = if core::mem::replace(&mut self.shows, question) == question {
                 places.answers(question)
             } else {

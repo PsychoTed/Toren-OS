@@ -37,6 +37,10 @@ const BELL: usize = 0x98 / 4;
 const BROADCOM: u32 = 0x14e4;
 const WIFI: u32 = 0x0280;
 const MSI_ENABLED: u32 = 1 << 16;
+/// The driver of a sound controller changes registers of the maker's own at 0x42 to 0x4b and 0x78, which read as 0 here, so its
+/// capabilities are above them. The kernel has set the real ones.
+const SOUND_MSI: usize = 32;
+const SOUND_POWER: usize = SOUND_MSI + 4;
 
 /// Where the guest sees a BAR of the card's, and its size. 0 is none.
 pub type Bar = [u64; 2];
@@ -53,11 +57,16 @@ pub struct Card {
     registers: [u32; REGISTERS],
     /// The bits that Linux can change.
     writable: [u32; REGISTERS],
+    /// Where its MSI is.
+    msi: usize,
+    /// Its driver needs [`WINDOW`] and [`BELL`] of the real card.
+    broadcom: bool,
 }
 
 impl Card {
     /// `read`: a register of the real card.
     pub fn new(mut read: impl FnMut(u16) -> u32, bars: &[Bar; 6]) -> Self {
+        let sound = read(8) >> 24 == 4;
         let mut registers = [0; REGISTERS];
         let mut writable = [0; REGISTERS];
         for at in [0, 2, 11] {
@@ -79,32 +88,44 @@ impl Card {
                 writable[BARS + slot + 1] = (!(size - 1) >> 32) as u32;
             }
         }
-        let express = Self::express(&mut read);
-        registers[13] = 4 * MSI as u32;
+        let express = if sound {
+            None
+        } else {
+            Self::express(&mut read)
+        };
+        let (msi, power) = if sound {
+            (SOUND_MSI, SOUND_POWER)
+        } else {
+            (MSI, POWER)
+        };
+        registers[13] = 4 * msi as u32;
         // One message, to a 64-bit address.
-        registers[MSI] = 1 << 23 | (4 * POWER as u32) << 8 | 0x05;
-        writable[MSI] = MSI_ENABLED;
-        writable[MSI + 1] = !3;
-        writable[MSI + 2] = !0;
-        writable[MSI + 3] = 0xffff;
+        registers[msi] = 1 << 23 | (4 * power as u32) << 8 | 0x05;
+        writable[msi] = MSI_ENABLED;
+        writable[msi + 1] = !3;
+        writable[msi + 2] = !0;
+        writable[msi + 3] = 0xffff;
         // Version 3, without waking the computer, and nothing is lost by sleeping.
-        registers[POWER] = 3 << 16 | 0x01;
-        registers[POWER + 1] = 1 << 3;
-        writable[POWER + 1] = 3;
+        registers[power] = 3 << 16 | 0x01;
+        registers[power + 1] = 1 << 3;
+        writable[power + 1] = 3;
         // The end of the list.
         if let Some(from) = express {
             for at in 0..EXPRESS_LENGTH {
                 registers[EXPRESS + at] = read(from + 4 * at as u16);
             }
             registers[EXPRESS] &= !0xff00;
-            registers[POWER] |= (4 * EXPRESS as u32) << 8;
+            registers[power] |= (4 * EXPRESS as u32) << 8;
         }
-        if registers[0] & 0xffff == BROADCOM && registers[2] >> 16 == WIFI {
+        let broadcom = registers[0] & 0xffff == BROADCOM && registers[2] >> 16 == WIFI;
+        if broadcom {
             writable[WINDOW] = !0;
         }
         Self {
             registers,
             writable,
+            msi,
+            broadcom,
         }
     }
 
@@ -126,7 +147,7 @@ impl Card {
 
     /// Whether a write goes on to the real card.
     fn passes(&self, at: usize) -> bool {
-        (at == WINDOW || at == BELL) && self.writable[WINDOW] != 0
+        self.broadcom && (at == WINDOW || at == BELL)
     }
 
     pub fn bus_master(&self) -> bool {
@@ -135,7 +156,7 @@ impl Card {
 
     /// The interrupt that Linux wants when the card has news.
     pub fn vector(&self) -> Option<u8> {
-        let [head, address, _, data] = self.registers[MSI..MSI + 4] else {
+        let [head, address, _, data] = self.registers[self.msi..self.msi + 4] else {
             return None;
         };
         // To a CPU, and an ordinary one: not NMI, INIT and so on.
@@ -370,6 +391,32 @@ mod tests {
         // Broadcom's wired cards, and others' Wi-Fi.
         assert_eq!(passed(0x1682_14e4, 0x0200), (vec![], 0));
         assert_eq!(passed(0x095a_8086, 0x0280), (vec![], 0));
+        // A sound controller has its MSI there.
+        assert_eq!(passed(0xa171_8086, 0x0403).0, vec![]);
+    }
+
+    #[test]
+    fn a_sound_controller_keeps_the_makers_registers_free() {
+        let read = |at| match at {
+            0 => 0xa171_8086,
+            8 => 0x0403_0031,
+            _ => real(at),
+        };
+        let mut pci = Pci::new();
+        pci.cards[0] = Some(Card::new(read, &[[0; 2]; 6]));
+        assert_eq!(get(&mut pci, CARD, 0x34), 0x80);
+        assert_eq!(get(&mut pci, CARD, 0x80), 0x0080_9005);
+        assert_eq!(get(&mut pci, CARD, 0x90), 0x0003_0001);
+        for at in [0x40, 0x44, 0x48, 0x78] {
+            set(&mut pci, at, 4, u32::MAX);
+            assert_eq!(get(&mut pci, CARD, at), 0);
+        }
+        set(&mut pci, 0x84, 4, 0xfee0_0000);
+        set(&mut pci, 0x8c, 2, 0x31);
+        set(&mut pci, 0x82, 2, 1);
+        // What AMD's driver does next to it changes nothing.
+        set(&mut pci, 0x42, 1, 2);
+        assert_eq!(pci.cards[0].as_ref().unwrap().vector(), Some(0x31));
     }
 
     #[test]

@@ -109,6 +109,8 @@ pub(crate) enum Kind<'a, M> {
         selected: bool,
         /// `Some` for a [`checkbox`]: whether it is ticked.
         checked: Option<bool>,
+        /// [`Element::detail`]
+        detail: Option<Text>,
     },
     Canvas(Box<Canvas<M>>),
     List(Box<List<'a, M>>),
@@ -217,6 +219,7 @@ impl<'a, M> Element<'a, M> {
     /// that belong together. Buttons in it are best [`flat`](Self::flat).
     pub fn panel(mut self) -> Self {
         self.panel = true;
+        self.color = Role::Surface;
         self
     }
 
@@ -253,6 +256,18 @@ impl<'a, M> Element<'a, M> {
         self
     }
 
+    /// Make a button a line of a [`panel`](Self::panel) that leads on: its text
+    /// starts at the left with this smaller, dim line below, and an arrow at the
+    /// end. Both lines end in "…" where they do not fit.
+    pub fn detail(mut self, text: Text) -> Self {
+        if let Kind::Button { detail, .. } = &mut self.kind {
+            *detail = Some(text);
+            self.align = Align::Start;
+            self.truncate = true;
+        }
+        self
+    }
+
     /// Show a button as the current choice among its siblings (the
     /// selected row of a list): drawn in the accent colour and announced
     /// as selected. Other elements ignore it.
@@ -282,6 +297,15 @@ pub fn column<'a, M>(children: Vec<Element<'a, M>>) -> Element<'a, M> {
         }),
         Length::Fill,
     )
+}
+
+/// A thin line between two things in a column, such as the lines of a
+/// [`panel`](Element::panel).
+pub fn divider<'a, M>() -> Element<'a, M> {
+    column(Vec::new())
+        .length(Length::Fixed(1))
+        .panel()
+        .color(Role::SurfaceRaised)
 }
 
 /// Children side by side. A child with [`Length::Fixed`] is that wide; the
@@ -344,6 +368,7 @@ pub fn button<'a, M>(text: Text) -> Element<'a, M> {
             on_secondary: None,
             selected: false,
             checked: None,
+            detail: None,
         },
         Length::Shrink,
     );

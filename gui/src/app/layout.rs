@@ -3,12 +3,12 @@
 //! children across the cross axis; along the main axis a child takes its
 //! natural size, a fixed size, or a share of what is left (`Fill`).
 
-use super::canvas::Canvas;
+use super::canvas::{Canvas, canvas, path};
 use super::list::{PlacedList, Positions};
 use super::menu::Menus;
 use super::text::Text;
 use super::theme::Role;
-use super::view::{Align, Element, Kind, Length, SemanticRole, TextSize};
+use super::view::{Align, Element, Kind, Length, SemanticRole, TextSize, label};
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -72,6 +72,9 @@ pub(crate) enum Widget<M> {
         on_secondary: Option<M>,
         selected: bool,
         checked: Option<bool>,
+        /// Its text is the first of two lines ([`first_line`]); a label and a
+        /// canvas after it are the second line and the arrow.
+        detail: bool,
     },
     Canvas(Box<Canvas<M>>),
     List(PlacedList<M>),
@@ -137,11 +140,40 @@ fn line_height(size: TextSize) -> u32 {
     size.metrics().1 as u32
 }
 
+/// The place of the arrow after a button with a second line.
+const ARROW: u32 = 20;
+
+/// Where the text of a button with a second line is; the second line is below it.
+pub(crate) fn first_line(rect: Rect, padding: u32, size: TextSize) -> Rect {
+    let line = line_height(size);
+    let free = rect
+        .height
+        .saturating_sub(line + line_height(TextSize::Small));
+    Rect {
+        x: rect.x.saturating_add(padding),
+        y: rect.y.saturating_add(free / 2),
+        width: rect.width.saturating_sub(padding.saturating_mul(2) + ARROW),
+        height: line.min(rect.height),
+    }
+}
+
+/// An arrow that points on.
+fn arrow<M>() -> Canvas<M> {
+    let tip = path()
+        .move_to(8.0, 5.0)
+        .line_to(13.0, 10.0)
+        .line_to(8.0, 15.0);
+    canvas(20.0, 20.0).stroke_path(tip, 1.8, Role::TextDim)
+}
+
 /// The natural extent of an element along one axis (`vertical` true for
 /// height). Widths of text are not measured: rows share their width.
 fn natural<M>(element: &Element<'_, M>, vertical: bool) -> u32 {
     let pad = element.padding.saturating_mul(2);
     let inner = match &element.kind {
+        Kind::Button {
+            detail: Some(_), ..
+        } if vertical => line_height(element.size) + line_height(TextSize::Small),
         Kind::Label { .. } | Kind::Button { .. } => {
             if vertical {
                 line_height(element.size)
@@ -308,7 +340,7 @@ fn place_into<M>(element: Element<'_, M>, rect: Rect, placing: &mut Placing<'_, 
             text: Text::data(String::new()),
             align: element.align,
             size: element.size,
-            color: Role::Surface,
+            color: element.color,
             padding: 0,
             truncate: false,
             bold: false,
@@ -459,27 +491,54 @@ fn place_into<M>(element: Element<'_, M>, rect: Rect, placing: &mut Placing<'_, 
             on_secondary,
             selected,
             checked,
-        } => placing.out.push(Placed {
-            key,
-            rect,
-            widget: Widget::Button {
-                on_press,
-                on_secondary,
-                selected,
-                checked,
-            },
-            text,
-            align: element.align,
-            size: element.size,
-            color: element.color,
-            padding: element.padding,
-            truncate,
-            bold: element.bold,
-            flat: element.flat,
-            row,
-            clear: placing.panel,
-            menus: element.menus,
-        }),
+            detail,
+        } => {
+            placing.out.push(Placed {
+                key,
+                rect,
+                widget: Widget::Button {
+                    on_press,
+                    on_secondary,
+                    selected,
+                    checked,
+                    detail: detail.is_some(),
+                },
+                text,
+                align: element.align,
+                size: element.size,
+                color: element.color,
+                padding: element.padding,
+                truncate,
+                bold: element.bold,
+                flat: element.flat,
+                row,
+                clear: placing.panel,
+                menus: element.menus,
+            });
+            if let Some(detail) = detail {
+                let first = first_line(rect, element.padding, element.size);
+                let below = Rect {
+                    y: first.y.saturating_add(first.height),
+                    height: line_height(TextSize::Small),
+                    ..first
+                };
+                let end = Rect {
+                    x: first.x.saturating_add(first.width),
+                    y: rect.y.saturating_add(rect.height.saturating_sub(ARROW) / 2),
+                    width: ARROW,
+                    height: ARROW,
+                };
+                let detail = label(detail)
+                    .size(TextSize::Small)
+                    .color(Role::TextDim)
+                    .align(Align::Start)
+                    .truncate();
+                // The arrow stands on the button.
+                placing.panel = true;
+                let parts = Vec::from([detail, Element::from(arrow())]);
+                place_children(parts, Vec::from([below, end]), placing);
+            }
+        }
     }
     placing.panel = outside;
 }

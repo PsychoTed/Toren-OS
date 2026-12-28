@@ -18,6 +18,9 @@ const LINUX: &str = "driver-vm-linux";
 const RAMDISK: &str = "driver-vm-ramdisk";
 /// What Linux gives to the network cards that need it. A guest without it is an older one.
 const FIRMWARE: &str = "driver-vm-firmware";
+/// The guest for the built-in sound controller (ADR-0071): another Linux, without any network.
+const SOUND_LINUX: &str = "driver-vm-sound-linux";
+const SOUND_RAMDISK: &str = "driver-vm-sound-ramdisk";
 const MAX_LINUX: usize = 32 << 20;
 const MAX_RAMDISK: usize = 16 << 20;
 const MAX_FIRMWARE: usize = 48 << 20;
@@ -53,9 +56,13 @@ fn client_grant(name: &'static str, at: &Mutex<Option<TryArc<Endpoint>>>, rights
 }
 
 fn guest() -> Option<[BootModuleGrant<'static>; 2]> {
+    files(LINUX, RAMDISK)
+}
+
+fn files(linux: &'static str, ramdisk: &'static str) -> Option<[BootModuleGrant<'static>; 2]> {
     Some([
-        BootModuleGrant::find(LINUX, "linux", MAX_LINUX)?,
-        BootModuleGrant::find(RAMDISK, "ramdisk", MAX_RAMDISK)?,
+        BootModuleGrant::find(linux, "linux", MAX_LINUX)?,
+        BootModuleGrant::find(ramdisk, "ramdisk", MAX_RAMDISK)?,
     ])
 }
 
@@ -179,15 +186,14 @@ fn start(args: &str) -> Option<Result<Arc<crate::process::Process>, StartError>>
     let Some(Target::Module(program)) = crate::programs::find_any("vm-host") else { return None };
     let mut files = Vec::from(guest()?);
     files.extend(BootModuleGrant::find(FIRMWARE, "firmware", MAX_FIRMWARE).and_then(BootModuleGrant::in_place));
-    let creator = Grant { name: "vm-creator", object: Object::VmCreator, rights: rights::SEND, under: None, flags: 0 };
-    let mut grants = alloc::vec::Vec::from([creator]);
+    let mut grants = alloc::vec::Vec::from([creator()]);
     // The guest's network card becomes Toren's.
     grants.extend(crate::net::driver_grant(crate::net::Driver::VmHost));
     grants.extend(grant("usb-link", &USB_LINK, rights::RECEIVE));
     grants.extend(grant("wifi", &WIFI, rights::RECEIVE));
     // Where it keeps the networks that the user wants remembered (ADR-0048).
     grants.extend(crate::fs::secrets_grant().ok());
-    let mut cards = network_cards();
+    let mut cards = cards(false);
     let mut place = None;
     if cards.iter().any(|(address, ..)| unshielded(*address)) {
         place = own_memory();
@@ -209,6 +215,39 @@ fn start(args: &str) -> Option<Result<Arc<crate::process::Process>, StartError>>
         let _ = write!(arguments, " memory={phys:x}");
         grants.push(Grant { name: "guest-memory", object: Object::Memory(memory), rights: rights::READ | rights::WRITE | rights::MAP, under: None, flags: 0 });
     }
+    Some(start_with(program, &arguments, grants, &files, cards))
+}
+
+/// The boot option `sound-tone`.
+#[inline(never)]
+pub(crate) fn play_tone(plan: &str) {
+    match start_sound(plan) {
+        Some(Ok(process)) => crate::println!("Sound: a tone, by the guest of process {}", process.id),
+        Some(Err(error)) => crate::println!("Sound: not started: {error:?}"),
+        None => crate::println!("Sound: no guest for it in this image, or no sound controller that can be lent"),
+    }
+}
+
+/// The sound guest: it gets the first sound controller that can be lent, and nothing else, and plays by `plan`
+/// (user/vm-host/src/sound.rs). `None` without the program, the guest or a controller. It is not started again when it ends.
+fn start_sound(plan: &str) -> Option<Result<Arc<crate::process::Process>, StartError>> {
+    let Some(Target::Module(program)) = crate::programs::find_any("vm-host") else { return None };
+    let files = files(SOUND_LINUX, SOUND_RAMDISK)?;
+    let card = cards(true).into_iter().next()?;
+    let mut arguments = alloc::string::String::from("sound ");
+    arguments.push_str(plan);
+    Some(start_with(program, &arguments, Vec::from([creator()]), &files, Vec::from([card])))
+}
+
+fn creator() -> Grant<'static> {
+    Grant { name: "vm-creator", object: Object::VmCreator, rights: rights::SEND, under: None, flags: 0 }
+}
+
+/// Starts `vm-host` with the cards, or gives them back.
+fn start_with(
+    program: &'static crate::limine::Module, arguments: &str, mut grants: Vec<Grant<'static>>,
+    files: &[BootModuleGrant<'static>], cards: Vec<Assigned>,
+) -> Result<Arc<crate::process::Process>, StartError> {
     grants.extend(cards.iter().zip(CARD_NAMES).map(|((_, device, table, root), name)| Grant {
         name,
         object: Object::PciDevice(device.clone()),
@@ -216,14 +255,14 @@ fn start(args: &str) -> Option<Result<Arc<crate::process::Process>, StartError>>
         under: Some((*table, *root)),
         flags: 0,
     }));
-    let result = crate::programs::start_module_with_boot_modules(program, &arguments, &grants, &files);
+    let result = crate::programs::start_module_with_boot_modules(program, arguments, &grants, files);
     if result.is_err() {
         for (address, device, _, root) in cards {
             crate::arch::pci::cancel_assignment(&device, root);
             crate::arch::pci::note_driver(address, crate::arch::pci::DriverNote::StartFailed);
         }
     }
-    Some(result)
+    result
 }
 
 /// The guest's memory, and as far up as it may be: what `vm-host` imitates is above it.
@@ -260,20 +299,21 @@ type Assigned = ((u16, u8, u8, u8), TryArc<crate::arch::pci::Device>, &'static T
 /// What `vm-host` calls the cards that it gets. No more than a guest can have.
 const CARD_NAMES: [&str; 4] = ["pci-device", "pci-device-2", "pci-device-3", "pci-device-4"];
 
-/// The network cards that can be lent to the guest (ADR-0067). The log says why another cannot.
-fn network_cards() -> alloc::vec::Vec<Assigned> {
+/// The network cards that can be lent to the guest (ADR-0067), or the one sound controller. The log says why another cannot.
+fn cards(sound: bool) -> alloc::vec::Vec<Assigned> {
     if super::vm::supported().is_none() {
         return alloc::vec::Vec::new();
     }
-    crate::arch::pci::network_cards().into_iter().filter_map(|address| {
+    let what = if sound { "sound controller" } else { "network card" };
+    crate::arch::pci::cards_for_guests(sound).into_iter().filter_map(|address| {
         let (device, table, root) = crate::arch::pci::assign(address).ok()?;
         let (s, b, d, f) = address;
         match pci::exposure(address) {
-            None => crate::println!("Driver VM: gets the network card {s:04x}:{b:02x}:{d:02x}.{f}"),
-            Some((why, _)) => crate::println!("Driver VM: gets the network card {s:04x}:{b:02x}:{d:02x}.{f}, less protected: {}", why.text()),
+            None => crate::println!("Driver VM: gets the {what} {s:04x}:{b:02x}:{d:02x}.{f}"),
+            Some((why, _)) => crate::println!("Driver VM: gets the {what} {s:04x}:{b:02x}:{d:02x}.{f}, less protected: {}", why.text()),
         }
         Some((address, device, table, root))
-    }).take(CARD_NAMES.len()).collect()
+    }).take(if sound { 1 } else { CARD_NAMES.len() }).collect()
 }
 
 #[cfg(feature = "test-cases")]
@@ -285,13 +325,15 @@ fn wait_until(ms: u64, done: impl Fn() -> bool) -> bool {
 }
 
 /// The case `driver_vm_refused`: no guest gets the network card, and the reason is noted for `hwinfo`. With a USB controller
-/// that the card can reach, whichever of the two is in use keeps the other from being given out.
+/// that the card can reach, whichever of the two is in use keeps the other from being given out. On a machine with the guest for
+/// sound, it is the sound controller that nobody gets.
 #[cfg(feature = "test-cases")]
 pub(crate) fn test_refused() -> bool {
+    let sound = files(SOUND_LINUX, SOUND_RAMDISK).is_some();
     let mut ok = true;
     let mut held = None;
     if let Some(usb) = pci::usb_controller() {
-        let Some((_, card, _, root)) = network_cards().pop() else { return false };
+        let Some((_, card, _, root)) = cards(false).pop() else { return false };
         let refused = matches!(pci::claim(usb), Err(pci::ClaimError::Unusable));
         pci::cancel_assignment(&card, root);
         drop(card);
@@ -300,7 +342,7 @@ pub(crate) fn test_refused() -> bool {
         ok = refused && back && held.is_some();
         crate::test::line(format_args!("driver_vm_refused other_way={refused} back={back} usb={}", held.is_some()));
     }
-    let none = network_cards().is_empty();
+    let none = cards(sound).is_empty();
     let why = pci::refusal();
     drop(held);
     crate::test::line(format_args!("driver_vm_refused none={none} why={why:?}"));
@@ -308,24 +350,27 @@ pub(crate) fn test_refused() -> bool {
 }
 
 /// The case `driver_vm_lend`: `vm-host` is killed while Linux uses the network card, and the next guest gets the card.
-/// All memory comes back. A card that its port resets does it twice more with a port that has no effect.
+/// All memory comes back. A card that its port resets does it twice more with a port that has no effect. On a machine with a
+/// sound controller and the guest for it, that is lent instead.
 #[cfg(feature = "test-cases")]
 pub(crate) fn test_lend() -> bool {
     use crate::process::ExitStatus;
     let mut before: Option<(usize, u64)> = None;
+    let sound = files(SOUND_LINUX, SOUND_RAMDISK).is_some();
     // The device beside the card, if there is one, is in use all the while.
     let beside = pci::usb_controller().map(pci::claim);
     if matches!(beside, Some(Err(_))) {
         return false;
     }
     for round in 0..6 {
-        if round == 4 && !crate::arch::pci::make_cards_deaf() {
+        if round == 4 && (sound || !crate::arch::pci::make_cards_deaf()) {
             break;
         }
-        let Some(Ok(process)) = start("") else { return false };
-        // Linux turns the card's accesses on when its driver has it, and a second later it has sent something.
+        let Some(Ok(process)) = (if sound { start_sound("600") } else { start("") }) else { return false };
+        // Linux turns the card's accesses on when its driver has it, and a second later it has sent something. Sound takes
+        // a little longer.
         let used = wait_until(60_000, || crate::arch::pci::lent_card_runs());
-        crate::sched::sleep_ms(1_000);
+        crate::sched::sleep_ms(if sound { 3_000 } else { 1_000 });
         process.kill();
         let status = process.wait(5_000);
         drop(process);

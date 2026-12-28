@@ -12,8 +12,8 @@ use alloc::vec::Vec;
 use core::time::Duration;
 use toren_gui::app::{
     Align, App, Element, FileError, Header, KeyEvent, Length, MsgId, OpenFile, Palette, PickError,
-    PickedFile, Role, SaveFile, Task, Text, Timer, WindowSpec, button, column, every, grid, label,
-    list, row,
+    PickedFile, Role, SaveFile, Task, Text, Timer, WindowSpec, button, column, divider, every,
+    grid, label, list, row,
 };
 use toren_settings::import::{Look, Outcome, Trial};
 use toren_settings::logs;
@@ -219,21 +219,13 @@ where
         let mut files = Vec::new();
         if self.worker.is_some() {
             page.extend(self.themes());
-            files.push(
-                button(Text::id(ids::IMPORT))
-                    .on_press(Msg::Import)
-                    .id("import"),
-            );
+            files.push(line(ids::IMPORT, ids::IMPORT_HINT, Msg::Import).id("import"));
+            files.push(divider());
         }
-        files.push(
-            button(Text::id(ids::EXPORT))
-                .on_press(Msg::Export)
-                .id("export"),
-        );
+        files.push(line(ids::EXPORT, ids::EXPORT_HINT, Msg::Export).id("export"));
         page.extend([
             heading(ids::THEME_FILES),
-            hint(ids::EXPORT_HINT),
-            row(files).spacing(8),
+            column(files).length(Length::Shrink).panel(),
         ]);
         page
     }
@@ -312,9 +304,9 @@ where
                 button(Text::data(id.name())).on_press(Msg::Try(Look::Saved(*id)))
             });
             // Room for two lines: an ID may have 32 letters.
-            let rows = self.saved.len().div_ceil(2) as u32;
+            let rows = self.saved.len().div_ceil(3) as u32;
             let height = Length::Fixed(rows * 52 - 8);
-            out.push(grid(2, saved.collect()).spacing(8).length(height));
+            out.push(grid(3, saved.collect()).spacing(8).length(height));
         }
         out
     }
@@ -325,6 +317,15 @@ fn heading<'a>(id: MsgId) -> Element<'a, Msg> {
         .align(Align::Start)
         .color(Role::TextBright)
         .bold()
+}
+
+/// One line of a panel: what it does, and more about it below.
+fn line<'a>(name: MsgId, more: MsgId, press: Msg) -> Element<'a, Msg> {
+    button(Text::id(name))
+        .detail(Text::id(more))
+        .flat()
+        .padding(10)
+        .on_press(press)
 }
 
 fn hint<'a>(id: MsgId) -> Element<'a, Msg> {

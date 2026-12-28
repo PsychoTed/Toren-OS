@@ -265,12 +265,20 @@ driver-vm-pci-iommu-intel  bios $guest_cpu 2 driver_vm_pci              release
 driver-vm-attack-iommu-intel bios max,+svm,+npt 2 driver_vm_attack      release
 driver-vm-attack-iommu-amd bios max,+svm,+npt 2 driver_vm_attack        release
 driver-vm-attack-no-iommu bios max,+svm,+npt 2 driver_vm_attack        release
+driver-vm-attack-sound-iommu-intel bios max,+svm,+npt 2 driver_vm_attack_sound release
 "
     elif [ "${TEST_GUEST_CASE:-}" = driver_vm_wifi ]; then
         CASES="
 driver-vm-wifi             bios max,+svm,+npt 1 driver_vm_wifi             release
 driver-vm-wifi-known       bios max,+svm,+npt 1 driver_vm_wifi_known       release
 driver-vm-wifi-lent-iommu-intel bios max,+svm,+npt 2 driver_vm_wifi_lent    release
+"
+    elif [ "${TEST_GUEST_CASE:-}" = driver_vm_sound ]; then
+        CASES="
+driver-vm-sound-iommu-intel bios max,+svm,+npt 2 driver_vm_sound        release
+driver-vm-sound-iommu-amd  uefi max,+svm,+npt 2 driver_vm_sound        release
+driver-vm-lend-sound-iommu-intel bios max,+svm,+npt 2 driver_vm_lend_sound cases
+driver-vm-refused-sound-no-iommu bios max,+svm,+npt 2 driver_vm_refused_sound cases
 "
     elif [ "$VIRTUAL_GUEST_ACCEL" = tcg ]; then
         # Emulated AMD virtualization, so any machine can run it. Intel's is not emulated by QEMU.
@@ -311,6 +319,11 @@ make_iso() {
     if [[ "$value" != driver_vm* ]]; then
         # Without it Toren's own driver has the USB network adapter.
         rm -f "$dir/boot/user"/driver-vm-*
+    elif [[ "$value" = driver_vm*_sound ]]; then
+        # The sound guest alone, or the one that attacks in its place.
+        rm -f "$dir/boot/user"/driver-vm-*
+        cp "$DRIVER_VM_LINUX" "$dir/boot/user/driver-vm-sound-linux" || exit 2
+        cp "$DRIVER_VM_RAMDISK" "$dir/boot/user/driver-vm-sound-ramdisk" || exit 2
     elif [ -n "${DRIVER_VM_LINUX:-}" ]; then
         cp "$DRIVER_VM_LINUX" "$dir/boot/user/driver-vm-linux"
         cp "$DRIVER_VM_RAMDISK" "$dir/boot/user/driver-vm-ramdisk"
@@ -327,9 +340,11 @@ make_iso() {
     [ "$value" = usb_net ] && { cp "$TEST_FETCH" "$dir/boot/user/fetch" && cp "$TEST_PACKAGES" "$dir/boot/user/packages" && cp "$TEST_SHELL" "$dir/boot/user/shell" || exit 2; }
     [[ "$value" = @(linux_shell|linux_wine|linux_windows|memory_full) ]] && cmdline="lang=en keymap=us"
     # The ordinary boot: the network service starts with the desktop's services.
-    [[ "$value" = @(usb_net|network_time|usb_log_save|driver_vm_usb|driver_vm_pci|driver_vm_attack|driver_vm_wifi*) ]] && cmdline="lang=en keymap=us"
+    [[ "$value" = @(usb_net|network_time|usb_log_save|driver_vm_usb|driver_vm_pci|driver_vm_attack*|driver_vm_sound|driver_vm_wifi*) ]] && cmdline="lang=en keymap=us"
+    # tests/driver_vm_sound.py listens to the first step.
+    [[ "$value" = @(driver_vm_sound|driver_vm_attack_sound) ]] && cmdline+=" sound-tone=5:1024,512"
     # What Linux says is in the hardware log, which this shows on the screen.
-    [[ "$value" = @(driver_vm_usb|driver_vm_pci|driver_vm_attack) ]] && cmdline+=" hwlog"
+    [[ "$value" = @(driver_vm_usb|driver_vm_pci|driver_vm_attack*|driver_vm_sound) ]] && cmdline+=" hwlog"
     printf 'timeout: 0\n\n/Toren OS (test)\n    protocol: limine\n    path: boot():/boot/kernel\n    kaslr: yes\n    cmdline: %s\n' \
         "$cmdline" > "$dir/boot/limine/limine.conf"
     # The install and update boots get exactly the programs of the real boot entry, so a disk
@@ -615,6 +630,10 @@ run_case_once() {
         devices=(-device qemu-xhci,id=xhci
             -netdev "user,id=net0,restrict=on,$web:80-$answer,$web:443-$answer p256,$web:444-$answer rsa"
             -device usb-net,id=adapter,netdev=net0,bus=xhci.0)
+    elif [[ "$name" = driver-vm-@(*-sound|sound)-* ]]; then
+        # A sound controller in the chipset's chip, as in real computers. QEMU looks at its clock often enough for 512 frames.
+        devices=(-nic none -device ich9-intel-hda,addr=0x1f.6 -device hda-output,audiodev=ears
+            -audiodev "wav,id=ears,path=$OUT/$name.wav,out.frequency=48000,timer-period=1000")
     elif [[ "$name" = driver-vm-@(pci|lend|attack|refused|restart-pci|wifi-lent)-* ]]; then
         # The same network behind a card on PCI, which can reset itself, or with `-link` is reset through its port.
         # (QEMU's e1000e has no reset of its own either, but its MSI fails Linux's test on plain QEMU too.)
@@ -1080,7 +1099,13 @@ run_case_once() {
         local unit="${name##*-}"
         [[ "$name" = *-no-iommu ]] && unit=none
         [ "$unit" = amd ] && ! qemu-system-x86_64 -device amd-iommu,help 2>&1 | grep -q '^ *dma-remap=' && unit=amd-silent
-        timeout "$TIMEOUT" python3 -I tests/driver_vm_attack.py "$OUT/$name.mon" "$OUT/$name.log" "$unit" >"$OUT/$name.input" 2>&1 &
+        local card=()
+        [[ "$name" = *-sound-* ]] && card=(sound)
+        timeout "$TIMEOUT" python3 -I tests/driver_vm_attack.py "$OUT/$name.mon" "$OUT/$name.log" "$unit" "${card[@]}" >"$OUT/$name.input" 2>&1 &
+        input_pid=$!
+    fi
+    if [[ "$name" = driver-vm-sound-* ]]; then
+        timeout "$TIMEOUT" python3 -I tests/driver_vm_sound.py "$OUT/$name.mon" "$OUT/$name.log" >"$OUT/$name.input" 2>&1 &
         input_pid=$!
     fi
     if [[ "$name" = network-time ]]; then
@@ -1118,7 +1143,7 @@ run_case_once() {
         wait "$input_pid" || input_rc=$?
     fi
     # These end when their input script has judged the run and stopped QEMU.
-    [[ "$name" = @(linux-programs|linux-libraries|linux-typing|linux-shell|linux-confine|linux-wine|linux-windows|linux-gtk|memory-full|usb-net|network-time|usb-log-save|driver-vm-usb|driver-vm-restart*|driver-vm-pci-*|driver-vm-attack-*|driver-vm-wifi*) && "$rc" = 0 && "$input_rc" = 0 ]] && rc=33
+    [[ "$name" = @(linux-programs|linux-libraries|linux-typing|linux-shell|linux-confine|linux-wine|linux-windows|linux-gtk|memory-full|usb-net|network-time|usb-log-save|driver-vm-usb|driver-vm-restart*|driver-vm-pci-*|driver-vm-attack-*|driver-vm-sound-*|driver-vm-wifi*) && "$rc" = 0 && "$input_rc" = 0 ]] && rc=33
     [[ -n "$events_pid" ]] && wait "$events_pid"
     kill "$wpid" 2>/dev/null
     wait "$wpid" 2>/dev/null
@@ -1207,7 +1232,12 @@ sys.exit(0 if ok else 1)
             verdict="FAIL (AHCI writes, interrupts, or the foreign disk)"
         fi
     fi
-    if [[ "$name" = driver-vm-lend-* && "$verdict" = OK ]]; then
+    # QEMU has ended the recording.
+    if [[ "$name" = driver-vm-sound-* && "$verdict" = OK ]] &&
+        ! python3 -I tools/driver-vm/sound-tone.py listen "$OUT/$name.wav" 5 >>"$OUT/$name.input" 2>&1; then
+        verdict="FAIL (the recording does not have the tone)"
+    fi
+    if [[ "$name" = driver-vm-lend-* && "$name" != *-sound-* && "$verdict" = OK ]]; then
         # Before and after each of the last two guests, or of all four, no reset reached the card. In the others one did.
         local last='round=3 .* only_stopped=0'
         [ "$name" = driver-vm-lend-link-iommu-intel ] && last='round=5 .* only_stopped=4'
@@ -1769,7 +1799,7 @@ sys.exit(0 if ok else 1)
     # The right kernel, and (self-test kernel) every self-test in it: a
     # self-test lost to a wrong `cfg` or a mixed-up ISO fails the case.
     # `linux-programs`, `linux-libraries`, `linux-typing`, `linux-shell`, `linux-confine`, `linux-wine`, `linux-windows`, `linux-gtk`, `memory-full`, `usb-net`, `network-time`, `usb-log-save`, `driver-vm-usb` and `driver-vm-wifi` are ordinary boots, where the kernel prints no test lines. `no-serial-*` has nowhere to print them.
-    if [[ "$verdict" = OK && "$name" != @(no-serial-*|linux-programs|linux-libraries|linux-typing|linux-shell|linux-confine|linux-wine|linux-windows|linux-gtk|memory-full|usb-net|network-time|usb-log-save|driver-vm-usb|driver-vm-pci-*|driver-vm-attack-*|driver-vm-wifi*) ]]; then
+    if [[ "$verdict" = OK && "$name" != @(no-serial-*|linux-programs|linux-libraries|linux-typing|linux-shell|linux-confine|linux-wine|linux-windows|linux-gtk|memory-full|usb-net|network-time|usb-log-save|driver-vm-usb|driver-vm-pci-*|driver-vm-attack-*|driver-vm-sound-*|driver-vm-wifi*) ]]; then
         local build want_built=0 want_tests=0 want_cases=0
         [ "$kernel" = cases ] && want_cases=1
         [ "$kernel" = selftest ] && { want_built=1; want_tests=$SELFTESTS; }

@@ -4,7 +4,7 @@
 //! tiny-skia (no tiny-skia type leaves this module), pictures by `stretch`.
 
 use super::canvas::{Area, Mapping, Paint, Segment, Shape};
-use super::layout::{Placed, Rect, Widget};
+use super::layout::{Placed, Rect, Widget, first_line};
 use super::menu::Open;
 use super::scene::{Piece, intersect, union};
 use super::stretch;
@@ -387,15 +387,16 @@ pub(crate) fn widget<M>(
     focused: bool,
     pressed: bool,
 ) -> Rect {
-    let inner = scaled_rect(
-        Rect {
+    let inner = match &placed.widget {
+        Widget::Button { detail: true, .. } => first_line(placed.rect, placed.padding, placed.size),
+        _ => Rect {
             x: placed.rect.x + placed.padding,
             y: placed.rect.y,
             width: placed.rect.width.saturating_sub(placed.padding * 2),
             height: placed.rect.height,
         },
-        scale,
-    );
+    };
+    let inner = scaled_rect(inner, scale);
     let (size, line) = placed.size.metrics();
     let factor = scale as f32 / 100.0;
     let metrics = (size * factor, line * factor);

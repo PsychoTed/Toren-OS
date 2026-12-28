@@ -130,7 +130,10 @@ pub(crate) fn widget<M>(
             0
         }
         Widget::Button {
-            selected, checked, ..
+            selected,
+            checked,
+            detail,
+            ..
         } => {
             for [r, g, b] in [
                 p.background,
@@ -150,6 +153,7 @@ pub(crate) fn widget<M>(
                 | u32::from(focused) << 5
                 | u32::from(pressed) << 6
                 | u32::from(placed.flat) << 8
+                | u32::from(*detail) << 10
         }
         Widget::Panel => {
             for [r, g, b] in [p.background, p.color(placed.color), p.text_dim] {
