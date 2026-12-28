@@ -102,9 +102,15 @@ extern "C" fn kmain() -> ! {
     arch::switch_stack(top, kmain2)
 }
 
+/// What follows `name` on the boot line: nothing for a word, and a value for a name that ends in `=`.
+#[inline(never)]
+fn boot_option<'a>(cmdline: &'a str, name: &str) -> Option<&'a str> {
+    cmdline.split_whitespace().find_map(|option| option.strip_prefix(name).filter(|rest| rest.is_empty() || name.ends_with('=')))
+}
+
 extern "C" fn kmain2() -> ! {
     let cmdline = limine::CMDLINE.response().map_or("", |response| response.cmdline());
-    let has = |flag| cmdline.split_whitespace().any(|option| option == flag);
+    let has = |flag| boot_option(cmdline, flag).is_some();
     let trace = has("boottrace");
     syslog::start_hardware(has("hwlog"));
     let single_cpu = has("nosmp");
@@ -116,6 +122,9 @@ extern "C" fn kmain2() -> ! {
     if has("cards=shielded") {
         arch::pci::ONLY_SHIELDED.store(true, core::sync::atomic::Ordering::Relaxed);
     }
+    // `sound-tone=SECONDS[:PERIOD,...][+THREADS]`: the sound guest plays, and says how late it was (docs/DRIVER_VM.md).
+    #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+    let sound_tone = boot_option(cmdline, "sound-tone=").map(alloc::string::String::from);
     let usb_probe = has("usb-keyboard-probe");
     let usb_input = !usb_probe && !skip_pci && !has("nousb");
     // Every flag is read here: the command line lies in bootloader memory,
@@ -218,7 +227,12 @@ extern "C" fn kmain2() -> ! {
         net::start();
         arch::pci::start_network();
         #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
-        virtual_guest::host::start_at_boot();
+        {
+            virtual_guest::host::start_at_boot();
+            if let Some(plan) = sound_tone {
+                virtual_guest::host::play_tone(&plan);
+            }
+        }
     }
     // Firmware AML runs only in its own process; it reports, answers the I2C touchpad
     // drivers started with it, and exits (ADR-0035, issue #334).

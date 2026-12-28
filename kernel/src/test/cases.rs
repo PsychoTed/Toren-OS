@@ -54,8 +54,8 @@ pub(super) fn set(value: &str) -> u8 {
     match value {
         "usb_keyboard_shell" => USB_KEYBOARD_SHELL,
         "tfs" => TFS,
-        "driver_vm_lend" => DRIVER_VM_LEND,
-        "driver_vm_refused" => DRIVER_VM_REFUSED,
+        "driver_vm_lend" | "driver_vm_lend_sound" => DRIVER_VM_LEND,
+        "driver_vm_refused" | "driver_vm_refused_sound" => DRIVER_VM_REFUSED,
         "tfs_disk" => TFS_DISK,
         "tfs_unlock" => TFS_UNLOCK,
         "tfs_unlock_recovery" => TFS_UNLOCK_RECOVERY,

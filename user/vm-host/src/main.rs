@@ -46,6 +46,12 @@ mod net_link;
 mod pci;
 #[cfg(any(test, target_os = "none"))]
 mod port;
+#[cfg(any(test, target_os = "none"))]
+mod sound;
+#[cfg(any(test, target_os = "none"))]
+#[path = "../../sound-link.rs"]
+#[allow(dead_code)] // shared with the sound guest's program
+mod sound_link;
 #[cfg(target_os = "none")]
 mod store;
 #[cfg(target_os = "none")]

@@ -287,8 +287,8 @@ to be remembered. While a wired card with a cable carries the traffic, the panel
 
 ## Sound
 
-**Begun:** a second guest that plays on the computer's built-in sound controller. It works in plain QEMU, with the kind of
-controller that QEMU imitates. Toren does not start it yet, cannot lend a sound controller, and no image has it. The plan is
+**Begun:** a second guest that plays on the computer's built-in sound controller. Toren can lend it the controller, and with the boot
+option `sound-tone` it plays a tone and measures itself. Nothing else in Toren uses it yet, and no image has the guest. The plan is
 ADR-0071, still a proposal ([#1065](https://github.com/PsychoTed/Toren-OS/pull/1065)).
 
 It is a guest of its own because it can hear the microphone: its Linux is built without any network (`sound.config`), and the
@@ -319,19 +319,46 @@ Not in it: sound over HDMI (it needs the graphics driver), laptops whose loudspe
 In QEMU without hardware virtualization the program ran 0.5 to 0.7 ms after the interrupt on average, and up to 5 ms. Periods of 5 ms and more held;
 1.33 ms did not, there or in the imitated controller. **None of this says anything about a real computer.**
 
-### What lending a sound controller needs
+### Lending the controller
 
-Read from Linux's driver (6.18.70), for the step in `vm-host` and the kernel. The guest never reaches the real configuration, and this driver
-expects to:
+`vm_lend` takes HD Audio controllers of the chipset, from Intel and from AMD. Sound over HDMI is left out. What differs from a network card:
 
-* **Snooping.** The driver turns off the bit that lets Intel's controllers pass by the CPU's caches (`0x78`, bit 11), and turns snooping on for AMD's
-  (`0x42`). In the guest these writes go nowhere, so the kernel has to do them on the real controller, or old memory may be played.
-* **The imitated capabilities are in the way.** `vm-host` puts MSI at `0x40` to `0x4f`, where the driver changes registers of the maker's own (`0x42`, `0x44`,
-  `0x48`). On AMD the write to `0x42` clears the bit that turns MSI on. Today it comes before Linux sets that bit, which is luck. For sound the
-  capabilities belong elsewhere.
-* **The class is not always `0x0403`.** Controllers with a signal processor can say `0x0401`, and so does AC'97.
+* **Only behind an IOMMU** that checks its accesses and its interrupts, and never beside a device in use that it can reach, whatever `cards` says in
+  `toren/boot.conf`. `hwinfo` says why a controller is not lent.
+* **It is stopped, not reset.** Few of these controllers have a reset that PCI knows. The kernel turns off its messages and its accesses, and then uses the
+  controller's own reset (`GCTL.CRST`), before a guest gets it and after. The IOMMU has to confirm that it reaches no memory any more. What else a
+  hostile Linux left in it may stay until the computer is switched off. That was accepted on 2026-12-28, as for network cards.
+* **The kernel turns snooping on,** because the guest never reaches the real configuration. Linux's driver would clear the bit that lets Intel's controllers
+  pass by the CPU's caches (`0x78`, bit 11) and the traffic class (`0x44`), and turn snooping on for AMD's (`0x42`). Without that, old memory may be played.
+* **The imitated capabilities are elsewhere.** The same driver writes to `0x42`, `0x44` and `0x48`, where network cards have their MSI in `vm-host`. For sound it
+  is at `0x80`.
 * **AC'97 has only the old interrupt line,** and Toren lends nothing without MSI. The driver is in the guest, but no real AC'97 controller can be lent
   until that changes. Computers that have one are mostly older than virtualization, too.
+
+### Listening and measuring
+
+`sound-tone=SECONDS[:PERIOD,PERIOD...][+THREADS]` on the boot line starts the guest, if the image has `driver-vm-sound-linux` and
+`driver-vm-sound-ramdisk` as modules. It plays 440 Hz at the left and 660 Hz at the right, for so long with each period (1024, 480, 240 and 64 frames unless others are named, two periods
+in the buffer; a guest that is always too late gets a second more, and then the next one comes), and with `+THREADS` that many threads count for ever meanwhile. After each period length `vm-host` prints how many periods were
+played and missed, and the time from the controller's interrupt to the guest's program: mean, 99.9 % and worst.
+
+**First measured on 2026-12-28** on an Asus GL753VD, a minute for each length. Busy means seven of its eight threads. John heard a clean tone and
+clean music down to 5 ms.
+
+| Period | Computer | Played | Missed | Mean | 99.9 % | Worst |
+|---|---|---|---|---|---|---|
+| 21.33 ms | idle | 2813 | 0 | 0.916 ms | 1.5 ms | 3.666 ms |
+| 10 ms | idle | 6000 | 0 | 0.916 ms | 1.166 ms | 1.166 ms |
+| 5 ms | idle | 12000 | 0 | 0.916 ms | 1.166 ms | 1.333 ms |
+| 21.33 ms | busy, twice | 5626 | 1 | 0.92 to 0.95 ms | | |
+| 10 ms | busy, twice | 12000 | 0 | 0.916 ms | | |
+| 5 ms | busy, twice | 24000 | 0 | 0.91 ms | | |
+| 1.33 ms | busy, twice | 2326 | 2320 | 2.66 ms (one run) | | |
+
+* **5 ms works, 1.33 ms does not:** nearly every period is missed, and the controller is started again each time, which is heard as a buzz and ticks.
+  In QEMU without hardware virtualization 1.33 ms fails too.
+* **The one miss** came in the first step of one of the two busy runs. Why is not known.
+* Empty places were outside the photographs. Ten minutes at 5 ms have not been tried yet.
 
 ## The guest image
 

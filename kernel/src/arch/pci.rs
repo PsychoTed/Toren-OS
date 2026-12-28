@@ -395,23 +395,27 @@ impl MsixRange {
 
 /// Find one capability in the conventional PCI list. Validate the
 /// whole chain, including links after the requested entry.
+/// One copy of this walk for all callers (`dyn`, not a copy each): it is called from some twenty
+/// places, none of them often, and the copies were a good part of this module's size.
+#[inline(never)]
 fn conventional_capability(
-    read: &mut impl FnMut(usize) -> u32,
+    read: &mut dyn FnMut(usize) -> u32,
     header: u8,
     id: u8,
 ) -> Result<Option<usize>, ()> {
     let mut found = None;
-    walk_capabilities(read, header, |offset, capability| {
+    walk_capabilities(read, header, &mut |offset, capability| {
         if capability == id && found.replace(offset).is_some() { return Err(()); }
         Ok(())
     })?;
     Ok(found)
 }
 
+#[inline(never)]
 fn walk_capabilities(
-    read: &mut impl FnMut(usize) -> u32,
+    read: &mut dyn FnMut(usize) -> u32,
     header: u8,
-    mut visit: impl FnMut(usize, u8) -> Result<(), ()>,
+    visit: &mut dyn FnMut(usize, u8) -> Result<(), ()>,
 ) -> Result<(), ()> {
     let command_status = read(4);
     if command_status == u32::MAX {
@@ -838,8 +842,15 @@ fn probe_slot(access: AliasAccess) -> Result<crate::sync::Guard<'static, ()>, Cl
 fn with_pci_alias<T>(
     phys: u64, access: AliasAccess, operation: impl FnOnce() -> T,
 ) -> Result<T, ClaimError> {
-    // Keep ownership through TLB invalidation, including the interval
-    // after the leaf is gone but before every CPU has dropped it.
+    let probe = open_pci_alias(phys, access)?;
+    let result = operation();
+    close_pci_alias(phys, probe);
+    Ok(result)
+}
+
+/// The part of [`with_pci_alias`] before the operation, once in the kernel and not once per caller.
+#[inline(never)]
+fn open_pci_alias(phys: u64, access: AliasAccess) -> Result<crate::sync::Guard<'static, ()>, ClaimError> {
     let probe = probe_slot(access)?;
     // A configuration page in memory is also read through the kernel's mapping of all memory.
     let flags = if is_fixed(phys) { MapFlags::RW } else { MapFlags::MMIO };
@@ -848,10 +859,15 @@ fn with_pci_alias<T>(
             crate::println!("PCI: temporary PCI mapping failed: {:?}", error);
             ClaimError::ProbeMapping
         })?;
-    let result = operation();
+    Ok(probe)
+}
+
+/// The part after it. Keeps ownership through TLB invalidation, including the interval after the
+/// leaf is gone but before every CPU has dropped it.
+#[inline(never)]
+fn close_pci_alias(phys: u64, probe: crate::sync::Guard<'static, ()>) {
     assert_eq!(crate::arch::paging::unmap(PROBE_VA), Some(phys));
     drop(probe);
-    Ok(result)
 }
 
 fn probe_command(write: Option<u16>) -> u16 {
@@ -1945,7 +1961,7 @@ fn reset_virtio(device: Option<&Device>, function: &Function, access: AliasAcces
     let header = (read(0x0c) >> 16) as u8;
     let mut offsets = [0usize; 8];
     let mut found = 0;
-    walk_capabilities(&mut read, header, |offset, id| {
+    walk_capabilities(&mut read, header, &mut |offset, id| {
         if id == super::pci_virtio::VENDOR_CAPABILITY && found < offsets.len() {
             offsets[found] = offset;
             found += 1;
@@ -2280,6 +2296,9 @@ enum DriverClass {
     /// cards on PCI yet.
     #[cfg(target_arch = "x86_64")]
     Lent,
+    /// A built-in sound controller, for a virtual machine of its own (ADR-0071).
+    #[cfg(target_arch = "x86_64")]
+    Sound,
 }
 
 fn driver_class(function: &Function) -> Option<DriverClass> {
@@ -2302,6 +2321,10 @@ fn driver_class(function: &Function) -> Option<DriverClass> {
         if function.class >> 8 == 0x0200 || is_known_wifi(function) {
             return Some(DriverClass::Lent);
         }
+        #[cfg(target_arch = "x86_64")]
+        if is_built_in_sound(function) {
+            return Some(DriverClass::Sound);
+        }
         None
     }
 }
@@ -2313,9 +2336,34 @@ fn is_known_wifi(function: &Function) -> bool {
     function.class >> 8 == 0x0280 && matches!(function.vendor, 0x8086 | 0x10ec | 0x14c3 | 0x168c)
 }
 
+/// The HD Audio controller of the chipset. It can also say 0x0401, when it has a signal processor. Sound over HDMI is left out,
+/// because Linux needs the graphics driver for it: that is device 3 on Intel. AMD's are those whose switch for the caches
+/// Linux's driver knows ([`stop_sound`]).
+#[cfg(target_arch = "x86_64")]
+fn is_built_in_sound(function: &Function) -> bool {
+    matches!(function.class >> 8, 0x0403 | 0x0401)
+        && match function.vendor {
+            0x8086 => function.device != 3,
+            0x1022 => matches!(function.product, 0x780d | 0x157a | 0x1457 | 0x1487 | 0x15e3),
+            _ => false,
+        }
+}
+
+/// Can only a virtual machine have it?
 #[cfg(target_arch = "x86_64")]
 fn is_lent(function: &Function) -> bool {
-    driver_class(function) == Some(DriverClass::Lent)
+    matches!(driver_class(function), Some(DriverClass::Lent | DriverClass::Sound))
+}
+
+#[cfg(target_arch = "x86_64")]
+fn is_sound(function: &Function) -> bool {
+    driver_class(function) == Some(DriverClass::Sound)
+}
+
+/// Is the function lent only if everything shields it? That is what lending sound controllers was accepted for (ADR-0071).
+#[cfg(target_arch = "x86_64")]
+fn only_shielded(function: &Function) -> bool {
+    is_sound(function) || ONLY_SHIELDED.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// Maximum pinned backing per assignment, selected by device class.
@@ -2325,7 +2373,7 @@ fn dma_page_limit(function: &Function) -> u64 {
         Some(DriverClass::VirtioBlock | DriverClass::Ahci | DriverClass::Nvme | DriverClass::Sdhci | DriverClass::Gem) => (1024 * 1024) / PAGE_SIZE,
         // A card that is lent out has the guest's memory instead.
         #[cfg(target_arch = "x86_64")]
-        Some(DriverClass::Lent) => 0,
+        Some(DriverClass::Lent | DriverClass::Sound) => 0,
         // No DMA backing means `pci_enable_bus_master` always refuses.
         Some(DriverClass::LpssI2c) | None => 0,
     }
@@ -3148,7 +3196,7 @@ pub enum ClaimError {
 #[cfg(target_arch = "x86_64")]
 fn exposed(functions: &[Function], function: &Function) -> Option<(NotLent, Option<super::pci_dma::Address>)> {
     let neighbour = || functions.iter()
-        .filter(|other| other.assigned && !is_lent(other))
+        .filter(|other| other.assigned && !(is_lent(other) && is_sound(other) == is_sound(function)))
         .map(Function::address)
         .find(|&other| super::iommu::together(function.address(), other));
     match super::iommu::shielded(function.address()) {
@@ -3165,7 +3213,7 @@ pub static ONLY_SHIELDED: core::sync::atomic::AtomicBool = core::sync::atomic::A
 /// stands in the way of `function`.
 #[cfg(target_arch = "x86_64")]
 fn group_taken(functions: &[Function], function: &Function) -> Option<super::pci_dma::Address> {
-    if !ONLY_SHIELDED.load(core::sync::atomic::Ordering::Relaxed) {
+    if !only_shielded(function) {
         return None;
     }
     if is_lent(function) {
@@ -3382,7 +3430,7 @@ fn assign_root(
         note_driver(address, DriverNote::NotLent(reason, None, step));
         hardware_step(address, format_args!("not lent to a virtual machine: {why}"));
         crate::println!(
-            "PCI: {:04x}:{:02x}:{:02x}.{} network card not lent to a virtual machine: {why}",
+            "PCI: {:04x}:{:02x}:{:02x}.{} not lent to a virtual machine: {why}",
             function.segment, function.bus, function.device, function.function
         );
         return Err(ClaimError::Handoff);
@@ -3430,7 +3478,7 @@ fn lent_registers(function: &Function, reset: Reset) -> [u32; 14] {
 #[inline(never)]
 fn prepare_lent(function: &Function) -> Result<(), (NotLent, Option<Step>, &'static str)> {
     let failed = |step: Step| (NotLent::Failed, Some(step), step.text());
-    if ONLY_SHIELDED.load(core::sync::atomic::Ordering::Relaxed) {
+    if only_shielded(function) {
         super::iommu::shielded(function.address()).map_err(|why| (why, None, why.text()))?;
     }
     let mut read = |reg| read_ecam(function.config, reg as u64);
@@ -3439,6 +3487,10 @@ fn prepare_lent(function: &Function) -> Result<(), (NotLent, Option<Step>, &'sta
     // What Linux sees is MSI. A driver sets a card up in another way for MSI-X.
     if !has(0x05) {
         return Err((NotLent::NoMessages, None, "it has no MSI"));
+    }
+    if is_sound(function) {
+        stop_sound(function).map_err(failed)?;
+        return prepare_coherent_dma(function.config).map_err(|_| failed(Step::NoSnoop));
     }
     let reset = way_to_reset(function).ok_or((NotLent::NoReset, None, "it is not a PCI Express card"))?;
     disable_bus_master(function.config, AliasAccess::START).map_err(|_| failed(Step::Stop))?;
@@ -3469,16 +3521,16 @@ pub(crate) fn exposure(address: (u16, u8, u8, u8)) -> Option<(NotLent, Option<(u
 #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
 pub(crate) fn exposed_card() -> Option<bool> {
     let functions = FUNCTIONS.lock();
-    functions.iter().filter(|function| is_lent(function))
+    functions.iter().filter(|function| is_lent(function) && !is_sound(function))
         .filter_map(|function| exposed(&functions, function))
         .map(|(why, _)| why.reaches_all())
         .max()
 }
 
-/// The network cards that could be lent to a virtual machine.
+/// The network cards, or the sound controllers, that could be lent to a virtual machine.
 #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
-pub(crate) fn network_cards() -> Vec<(u16, u8, u8, u8)> {
-    FUNCTIONS.lock().iter().filter(|function| is_lent(function)).map(Function::address).collect()
+pub(crate) fn cards_for_guests(sound: bool) -> Vec<(u16, u8, u8, u8)> {
+    FUNCTIONS.lock().iter().filter(|function| is_lent(function) && is_sound(function) == sound).map(Function::address).collect()
 }
 
 /// The case `driver_vm_refused`: is a wired card there, and why did no guest get it?
@@ -3599,6 +3651,14 @@ fn halt_assigned(class: DriverClass, device: &Device, function: &Function, acces
         // The kernel does not know how. It is always reset, once its accesses have been turned off.
         #[cfg(target_arch = "x86_64")]
         DriverClass::Lent => true,
+        // Its reset comes afterwards, and is what decides.
+        #[cfg(target_arch = "x86_64")]
+        DriverClass::Sound => {
+            if let Some(span) = function.bars[0].and_then(register_span) {
+                quiet_streams(span.start);
+            }
+            true
+        }
     }
 }
 
@@ -3611,14 +3671,22 @@ fn resets_itself(config: u64) -> Option<usize> {
 }
 
 /// How a function can be reset: by itself with its Device Control register, or by the port above. A card for a virtual
-/// machine may ignore its port, or have none of its own. It is then only stopped ([`stop_card`]). `chip` is the page
-/// with the registers of a Realtek card.
+/// machine may ignore its port, or have none of its own. It is then only stopped ([`stop_card`]). `chip` is what
+/// it can do itself.
 #[derive(Clone, Copy)]
 struct Reset {
     control: usize,
     itself: bool,
     port: Option<u64>,
-    chip: Option<u64>,
+    chip: Option<Chip>,
+}
+
+/// A page of registers with which a card can be restarted by its own rules.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+#[derive(Clone, Copy)]
+enum Chip {
+    Realtek(u64),
+    Sound(u64),
 }
 
 /// A card for a virtual machine that cannot reset itself is reset through its port, if nothing else is behind that.
@@ -3628,7 +3696,7 @@ fn way_to_reset(function: &Function) -> Option<Reset> {
         return Some(Reset { control, itself: true, port: None, chip: None });
     }
     #[cfg(target_arch = "x86_64")]
-    if is_lent(function) {
+    if driver_class(function) == Some(DriverClass::Lent) {
         let control = pcie_device_control(|reg| read_ecam(function.config, reg as u64)).ok()??;
         return Some(Reset { control, itself: false, port: port_alone(function), chip: realtek_registers(function) });
     }
@@ -3637,17 +3705,41 @@ fn way_to_reset(function: &Function) -> Option<Reset> {
 
 /// The page of registers of the Realtek cards that [`restart_chip`] knows.
 #[cfg(target_arch = "x86_64")]
-fn realtek_registers(function: &Function) -> Option<u64> {
+fn realtek_registers(function: &Function) -> Option<Chip> {
     let bar = function.bars[2].filter(|_| (function.vendor, function.product) == (0x10ec, 0x8168))?;
     let span = register_span(bar)?;
-    (span.start.is_multiple_of(PAGE_SIZE) && span.end - span.start == PAGE_SIZE).then_some(span.start)
+    (span.start.is_multiple_of(PAGE_SIZE) && span.end - span.start == PAGE_SIZE).then_some(Chip::Realtek(span.start))
+}
+
+/// Leave a sound controller stopped, whatever its driver did, and set it to see what is in the CPU's caches. Few of them have
+/// a reset that PCI knows. Its own stops every stream, and stays on until the next driver ends it.
+///
+/// The guest does not reach the configuration, so the maker's switches for the caches are set here. Where they are is from
+/// the behaviour of Linux's driver: Intel's bit 11 at 0x78 lets accesses pass by the caches, AMD's three bits at 0x42 are 2
+/// when they do not. The three at Intel's 0x44 choose a
+/// traffic class, and only 0 plays cleanly everywhere.
+#[cfg(target_arch = "x86_64")]
+fn stop_sound(function: &Function) -> Result<(), Step> {
+    let config = function.config;
+    let registers = function.bars[0].and_then(register_span).map(|span| span.start)
+        .filter(|start| start.is_multiple_of(PAGE_SIZE)).ok_or(Step::Damaged)?;
+    quiet_streams(registers);
+    stop_card(config, Some(Chip::Sound(registers)))?;
+    let switches: &[(usize, u16, u16)] = if function.vendor == 0x8086 { &[(0x44, 7, 0), (0x78, 1 << 11, 0)] } else { &[(0x42, 7, 2)] };
+    let seen = with_pci_alias(config, AliasAccess::Wait(RETIRE_ALIAS_TIMEOUT_NS), || {
+        switches.iter().all(|&(at, bits, value)| {
+            let now = probe_config_halfword(at, None);
+            probe_config_halfword(at, Some(now & !bits | value)) & bits == value
+        })
+    });
+    if matches!(seen, Ok(true)) { Ok(()) } else { Err(Step::NoSnoop) }
 }
 
 /// Stop a card that no reset reaches: no accesses to memory and no interrupts. Everything else in it stays, also what a
 /// guest has loaded into it, until the computer is switched off (accepted in ADR-0067). So the IOMMU has to say that the
 /// card reaches no memory any more ([`detached`]).
 #[cfg(target_arch = "x86_64")]
-fn stop_card(config: u64, chip: Option<u64>) -> Result<(), Step> {
+fn stop_card(config: u64, chip: Option<Chip>) -> Result<(), Step> {
     // Its messages go off here, which a reset does otherwise. MSI-X does later, for every card.
     let header = (read_ecam(config, 0x0c) >> 16) as u8;
     let msi = conventional_capability(&mut |at| read_ecam(config, at as u64), header, 0x05).map_err(|()| Step::Damaged)?;
@@ -3662,8 +3754,10 @@ fn stop_card(config: u64, chip: Option<u64>) -> Result<(), Step> {
     if !matches!(stopped, Ok(true)) {
         return Err(Step::Unwritable);
     }
-    if let Some(registers) = chip {
-        restart_chip(registers)?;
+    match chip {
+        Some(Chip::Realtek(registers)) => restart_chip(registers)?,
+        Some(Chip::Sound(registers)) => stop_streams(registers)?,
+        None => {}
     }
     #[cfg(feature = "test-cases")]
     ONLY_STOPPED.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
@@ -3703,6 +3797,90 @@ fn restart_chip(registers: u64) -> Result<(), Step> {
             with_pci_alias(registers, access, || probe_config_halfword(0x3e, Some(u16::MAX))).map_err(|_| Step::Unwritable)?;
             return Ok(());
         }
+    }
+    Err(Step::ChipKept)
+}
+
+/// Stop a sound controller's streams, command rings and position reports, while it may still read memory. They have to stand
+/// still before its reset. An Asus GL753VD whose stream ran into both that and the end of its accesses went on asking for
+/// address 0 afterwards, and the IOMMU stopped those reads.
+///
+/// Intel High Definition Audio Specification 1.0a, chapter 3.3 (registers), and 3.3.7 for the order.
+#[cfg(target_arch = "x86_64")]
+fn quiet_streams(registers: u64) {
+    const CAPABILITIES: usize = 0x00;
+    const CONTROL: usize = 0x08;
+    const INTERRUPTS: usize = 0x20;
+    const COMMANDS: usize = 0x4c;
+    const ANSWERS: usize = 0x5c;
+    const POSITIONS: usize = 0x70;
+    const STREAMS: usize = 0x80;
+    const RUNS: u8 = 1 << 1;
+    /// The specification gives a stream 40 microseconds.
+    const PATIENCE_NS: u64 = 2_000_000;
+    let quiet = with_pci_alias(registers, AliasAccess::Wait(RETIRE_ALIAS_TIMEOUT_NS), || {
+        let word = |at: usize| core::ptr::without_provenance_mut::<u32>(PROBE_VA as usize + at);
+        let byte = |at: usize| core::ptr::without_provenance_mut::<u8>(PROBE_VA as usize + at);
+        // SAFETY: the controller's first page of registers is behind the alias, which is held, and nobody else uses the
+        // controller. The last of at most 61 streams ends at 0x820.
+        unsafe {
+            let control = word(CONTROL).read_volatile();
+            // In reset already, or gone.
+            if control & 1 == 0 || control == u32::MAX {
+                return true;
+            }
+            let has = word(CAPABILITIES).read_volatile() as usize;
+            let streams = (has >> 12 & 0xf) + (has >> 8 & 0xf) + (has >> 3 & 0x1f);
+            let engines = || [COMMANDS, ANSWERS].into_iter().chain((0..streams).map(|at| STREAMS + at * 0x20));
+            word(INTERRUPTS).write_volatile(0);
+            for at in engines() {
+                byte(at).write_volatile(byte(at).read_volatile() & !RUNS);
+            }
+            word(POSITIONS).write_volatile(0);
+            let deadline = super::monotonic_ns().saturating_add(PATIENCE_NS);
+            while engines().any(|at| byte(at).read_volatile() & RUNS != 0) {
+                if super::monotonic_ns() >= deadline {
+                    return false;
+                }
+                super::smp_poll();
+                core::hint::spin_loop();
+            }
+            true
+        }
+    });
+    if !matches!(quiet, Ok(true)) {
+        crate::hwlog!("PCI: a sound controller's streams did not stop by themselves");
+    }
+}
+
+/// A sound controller's own reset: Global Control (0x08), bit 0, as 0. Every stream has then stopped.
+///
+/// Intel High Definition Audio Specification 1.0a, sections 3.3.7 and 4.2.2.
+#[cfg(target_arch = "x86_64")]
+fn stop_streams(registers: u64) -> Result<(), Step> {
+    const CONTROL: usize = 0x08;
+    const RUNS: u32 = 1;
+    let access = AliasAccess::Wait(RETIRE_ALIAS_TIMEOUT_NS);
+    let control = |stop: bool| {
+        with_pci_alias(registers, access, || {
+            let register = core::ptr::without_provenance_mut::<u32>(PROBE_VA as usize + CONTROL);
+            // SAFETY: the controller's first page of registers is behind the alias, and nobody else uses the controller.
+            unsafe {
+                if stop {
+                    register.write_volatile(register.read_volatile() & !RUNS);
+                }
+                register.read_volatile()
+            }
+        })
+        .map_err(|_| Step::Unwritable)
+    };
+    control(true)?;
+    for _ in 0..10 {
+        // A controller that is gone reads as all ones.
+        if control(false)? & RUNS == 0 {
+            return Ok(());
+        }
+        crate::sched::sleep_ms(10);
     }
     Err(Step::ChipKept)
 }
@@ -4148,6 +4326,8 @@ fn reset_device_dma(
                 #[cfg(target_arch = "x86_64")]
                 DriverClass::Lent => way_to_reset(function).ok_or(())
                     .and_then(|reset| reset_function(function.config, reset).map_err(|_| ())),
+                #[cfg(target_arch = "x86_64")]
+                DriverClass::Sound => stop_sound(function).map_err(|_| ()),
             }
         },
     )?;
@@ -5842,7 +6022,7 @@ pub fn boot_keyboard_probe() -> bool {
         let mut read = |reg| read_ecam(function.config, reg as u64);
         let header = (read(0x0c) >> 16) as u8;
         let mut any = false;
-        if walk_capabilities(&mut read, header, |offset, id| {
+        if walk_capabilities(&mut read, header, &mut |offset, id| {
             any = true;
             crate::println!("USB probe: PCI cap offset={offset:#04x} id={id:#04x}");
             Ok(())
