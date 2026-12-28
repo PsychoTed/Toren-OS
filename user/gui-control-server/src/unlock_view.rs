@@ -5,7 +5,7 @@
 //! The view opens before it is known whether anybody asks. Until then, what is typed counts both
 //! as a password and as the shortcut keys of the view, and the answer decides which it was.
 
-use crate::{power_view::TrustedAction, sak::KeyEvent};
+use crate::{power_view::TrustedAction, sak::KeyEvent, secure_places::Question};
 use core::sync::atomic::{Ordering, compiler_fence};
 use toren_keymap::{Key, Keyboard, Layout, Named};
 
@@ -41,6 +41,14 @@ pub enum Phase {
     Checking,
 }
 
+/// What the field shows of what is typed.
+#[derive(Debug, Eq, PartialEq)]
+pub enum Shown<'a> {
+    /// A dot for each character.
+    Dots(usize),
+    Text(&'a str),
+}
+
 pub struct Prompt {
     phase: Phase,
     /// A `WRONG`… message ID.
@@ -73,6 +81,16 @@ impl Prompt {
 
     pub fn phase(&self) -> Phase {
         self.phase
+    }
+
+    /// How much there is above the buttons. The field stays while the password is tried.
+    pub fn question(&self) -> Question {
+        match self.phase {
+            Phase::Asks(_) | Phase::Checking if self.needs != Needs::Yes => Question::Field,
+            Phase::Asks(_) | Phase::Checking => Question::Lines,
+            Phase::Quiet if self.note.is_some() => Question::Lines,
+            Phase::Quiet | Phase::Looking => Question::None,
+        }
     }
 
     pub fn note(&self) -> Option<&'static str> {
@@ -115,6 +133,14 @@ impl Prompt {
             .nth(skip)
             .map_or(text.len(), |(at, _)| at);
         &text[from..]
+    }
+
+    /// What the field shows, where text has room for `most` characters.
+    pub fn shown(&self, most: usize) -> Shown<'_> {
+        match self.needs {
+            Needs::Words => Shown::Text(self.tail(most)),
+            Needs::Yes | Needs::Password => Shown::Dots(self.characters()),
+        }
     }
 
     /// The view opened. `checking`: a password from the last time is still being tried.
@@ -299,16 +325,20 @@ mod tests {
     #[test]
     fn a_password_is_typed_in_the_users_layout_and_erased_by_the_character() {
         let mut prompt = opened(Layout::Swedish);
+        assert_eq!(prompt.question(), Question::None);
         assert_eq!(prompt.looked(Some(Needs::Password)), None);
+        assert_eq!(prompt.question(), Question::Field);
         assert!(!prompt.may_submit());
         tap(&mut prompt, &[0x1e, 0x27, 0x1a]); // a ö å
         assert_eq!(prompt.password(), "aöå".as_bytes());
         assert_eq!(prompt.characters(), 3);
+        assert_eq!(prompt.shown(1), Shown::Dots(3));
         tap(&mut prompt, &[0x0e]);
         assert_eq!(prompt.password(), "aö".as_bytes());
         assert!(prompt.may_submit());
         prompt.submitted();
         assert_eq!(prompt.phase(), Phase::Checking);
+        assert_eq!(prompt.question(), Question::Field);
         assert!(prompt.text.iter().all(|&byte| byte == 0));
         // Nothing is typed while the last one is tried.
         tap(&mut prompt, &[0x1e]);
@@ -368,6 +398,7 @@ mod tests {
         prompt.submitted();
         prompt.refused(GONE);
         assert_eq!((prompt.phase(), prompt.typing()), (Phase::Quiet, true));
+        assert_eq!(prompt.question(), Question::Lines);
         prompt.open(false, Layout::Us);
         assert!(!prompt.typing());
         // Unless the last password is still being tried.
@@ -384,6 +415,7 @@ mod tests {
         prompt.looked(Some(Needs::Yes));
         assert_eq!((prompt.password(), prompt.typing()), (&b""[..], false));
         assert!(prompt.may_submit());
+        assert_eq!(prompt.question(), Question::Lines);
         prompt.submitted();
         prompt.refused(FAILED);
         assert_eq!(prompt.phase(), Phase::Asks(Needs::Yes));
@@ -397,6 +429,7 @@ mod tests {
         tap(&mut prompt, &[0x1e, 0x02, 0x39, 0x30]); // a 1 space b
         assert_eq!(prompt.password(), b"a b");
         assert_eq!((prompt.tail(48), prompt.tail(2)), ("a b", " b"));
+        assert_eq!(prompt.shown(2), Shown::Text(" b"));
         prompt.submitted();
         tap(&mut prompt, &[0x1e]);
         prompt.refused(WRONG);
@@ -419,24 +452,28 @@ mod tests {
     }
 
     #[test]
-    fn every_line_fits_the_smallest_screen() {
+    fn every_line_fits_the_panel() {
+        const INSIDE: u32 = crate::secure_places::INSIDE;
+        for id in ["trusted-unlock-ask", "trusted-unlock-checking", GONE] {
+            for text in crate::i18n::all(id) {
+                assert_ne!(text, id);
+                let needs = crate::vector::width(text, crate::vector::TITLE);
+                assert!(needs <= INSIDE, "{text}");
+            }
+        }
         for id in [
-            "trusted-unlock-ask",
             "trusted-unlock-password",
             "trusted-unlock-words",
             "trusted-unlock-confirm",
-            "trusted-unlock-checking",
             "trusted-unlock-caps",
             WRONG,
             WRONG_WORDS,
             WAIT,
-            GONE,
             FAILED,
         ] {
             for text in crate::i18n::all(id) {
                 assert_ne!(text, id);
-                // 512 logical pixels: 1024x768 at 200 %.
-                assert!(text.chars().count() * 8 <= 512 - 32, "{text}");
+                assert!(text.chars().count() as u32 * 8 <= INSIDE, "{text}");
             }
         }
     }
