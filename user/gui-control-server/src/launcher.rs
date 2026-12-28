@@ -8,6 +8,7 @@ use crate::{
 };
 
 use libtoren::PowerAction;
+use toren_gui_proto::installed::WINDOWS;
 
 use crate::installed::{Icon, List};
 use crate::menu_tree::{AUTOHIDE_ON, DEFAULT, Row, Target, Tree, TreeAction};
@@ -16,6 +17,7 @@ const LEFT_SUPER: u16 = 0x15b;
 const RIGHT_SUPER: u16 = 0x15c;
 const ENTER: u16 = 0x01c;
 const ESCAPE: u16 = 0x001;
+const DELETE: u16 = 0x153;
 const PAGE_UP: u16 = 0x149;
 const PAGE_DOWN: u16 = 0x151;
 /// Rows one wheel step scrolls the entries.
@@ -83,12 +85,32 @@ pub enum MenuAction {
     },
     /// Start the installed Linux program at this place in [`Menu::apps`].
     Installed(usize),
+    /// Remove the Windows program at this place in [`Menu::apps`], with its `C:`.
+    Remove(usize),
+}
+
+/// What the menu asks before it does it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Question {
+    Power(PowerAction),
+    /// Whether to remove the Windows program at this place in [`Menu::apps`].
+    Remove(usize),
+}
+
+impl Question {
+    /// The rows that explain it. Then come those for no and for yes.
+    fn headings(self) -> usize {
+        match self {
+            Question::Power(_) => 1,
+            Question::Remove(_) => 3,
+        }
+    }
 }
 
 /// What one row of the open menu shows, for drawing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Line {
-    /// A sub-group label or the power question.
+    /// A sub-group label or a question.
     Heading(&'static str),
     Entry {
         label: &'static str,
@@ -105,10 +127,10 @@ pub enum Line {
 }
 
 /// The start menu (ADR-0031 section 2): the Super/click handling and the
-/// power confirmation around the pure [`Tree`].
+/// questions around the pure [`Tree`].
 pub struct Menu {
     pub visible: bool,
-    pub confirm: Option<PowerAction>,
+    pub confirm: Option<Question>,
     power: bool,
     held_super: u8,
     super_alone: bool,
@@ -189,6 +211,10 @@ impl Menu {
         if !is_same {
             self.tree.set_installed(apps.len());
             self.pressed = None;
+            // It was about a program in the old list.
+            if matches!(self.confirm, Some(Question::Remove(_))) {
+                self.confirm = None;
+            }
             self.cancel_hover();
         }
     }
@@ -197,7 +223,7 @@ impl Menu {
     /// never changes its size. The installed programs scroll in it.
     fn rows(&self) -> u32 {
         let entries = self.tree.groups().map(|g| g.rows.len()).max();
-        entries.unwrap_or(0).max(self.tree.group_count()).max(3) as u32
+        entries.unwrap_or(0).max(self.tree.group_count()).max(5) as u32
     }
 
     /// The menu opens above the button, or below a button that has no room
@@ -223,17 +249,16 @@ impl Menu {
         (self.menu_rect(button, output).3 / ROW_HEIGHT) as usize
     }
 
-    /// Lines of the right pane: the power question or the group's rows.
+    /// Lines of the right pane: a question or the group's rows.
     fn line_count(&self) -> usize {
-        if self.confirm.is_some() {
-            3
-        } else {
-            self.tree.row_count()
+        match self.confirm {
+            Some(question) => question.headings() + 2,
+            None => self.tree.row_count(),
         }
     }
 
-    /// The first line shown when `capacity` lines fit. The power question
-    /// is never scrolled.
+    /// The first line shown when `capacity` lines fit. A question is
+    /// never scrolled.
     pub fn first_line(&self, capacity: usize) -> usize {
         if self.confirm.is_some() {
             return 0;
@@ -327,7 +352,7 @@ impl Menu {
         &self,
     ) -> (
         bool,
-        Option<PowerAction>,
+        Option<Question>,
         usize,
         Option<usize>,
         bool,
@@ -364,24 +389,41 @@ impl Menu {
 
     /// The rows of the right pane.
     pub fn lines(&self) -> impl Iterator<Item = Line> + '_ {
-        let confirm = self.confirm.map(|action| {
-            let question = match action {
-                PowerAction::PowerOff => "menu-power-off-question",
-                PowerAction::Restart => "menu-power-restart-question",
+        let confirm = self.confirm.map(|question| {
+            let (first, more, yes) = match question {
+                Question::Power(PowerAction::PowerOff) => (
+                    Line::Heading("menu-power-off-question"),
+                    None,
+                    "menu-power-confirm",
+                ),
+                Question::Power(PowerAction::Restart) => (
+                    Line::Heading("menu-power-restart-question"),
+                    None,
+                    "menu-power-confirm",
+                ),
+                Question::Remove(app) => (
+                    Line::Heading("menu-remove-question"),
+                    Some((
+                        Line::Installed {
+                            name: self.apps.name(app),
+                            icon: self.apps.icon(app),
+                            selected: false,
+                        },
+                        Line::Heading("menu-remove-files"),
+                    )),
+                    "menu-remove-confirm",
+                ),
             };
-            [
-                Line::Heading(question),
-                Line::Entry {
-                    label: "menu-power-cancel",
-                    selected: false,
-                    missing: false,
-                },
-                Line::Entry {
-                    label: "menu-power-confirm",
-                    selected: true,
-                    missing: false,
-                },
-            ]
+            let answer = |label, selected| Line::Entry {
+                label,
+                selected,
+                missing: false,
+            };
+            let more = more
+                .into_iter()
+                .flat_map(|(program, files)| [program, files]);
+            let headings = core::iter::once(first).chain(more);
+            headings.chain([answer("menu-power-cancel", false), answer(yes, true)])
         });
         let tree = confirm.is_none().then(|| {
             let selected = self.tree.row();
@@ -468,7 +510,9 @@ impl Menu {
         match action? {
             TreeAction::Close => self.close(),
             TreeAction::NotInstalled(_) => self.notice = true,
-            TreeAction::Open(Target::Power(action)) => self.confirm = Some(action),
+            TreeAction::Open(Target::Power(action)) => {
+                self.confirm = Some(Question::Power(action));
+            }
             TreeAction::Open(Target::AutoHide) => return Some(MenuAction::ToggleAutoHide),
             TreeAction::Open(
                 target @ (Target::App(_) | Target::Settings(_) | Target::Place(_)),
@@ -499,18 +543,59 @@ impl Menu {
         None
     }
 
-    /// A choice on the power confirmation: row 1 cancels, row 2 confirms.
+    /// A choice on the question: after what explains it, the first row cancels and the second confirms.
     fn confirm_row(&mut self, row: usize) -> Option<MenuAction> {
-        let action = self.confirm?;
-        match row {
-            1 => self.confirm = None,
-            2 => {
+        let question = self.confirm?;
+        match row.checked_sub(question.headings()) {
+            Some(0) => self.confirm = None,
+            Some(1) => {
                 self.close();
-                return Some(MenuAction::Power(action));
+                return Some(match question {
+                    Question::Power(action) => MenuAction::Power(action),
+                    Question::Remove(app) => MenuAction::Remove(app),
+                });
             }
             _ => {}
         }
         None
+    }
+
+    /// Ask whether to remove the program in this row, if it is one that is removed here: a Windows program. Others are in the
+    /// app library.
+    fn ask_to_remove(&mut self, row: usize) {
+        if let Some(Row::Installed(app)) = self.tree.row_at(row)
+            && self.apps.id(app).starts_with(WINDOWS)
+        {
+            self.notice = false;
+            self.confirm = Some(Question::Remove(app));
+        }
+    }
+
+    /// The right button. Whether the menu took it: it takes every press while it is open, so that nothing under it does.
+    pub fn right_button(
+        &mut self,
+        cursor: Point,
+        button: Rect,
+        output: Output,
+        down: bool,
+    ) -> bool {
+        self.cancel_hover();
+        let menu = self.menu_rect(button, output);
+        let is_in = menu.intersect(Rect(cursor.0, cursor.1, 1, 1)).is_some();
+        if !self.visible {
+            return false;
+        }
+        // The release opens the question, so that no other press answers it.
+        if !down
+            && is_in
+            && cursor.0 >= menu.0 + GROUPS_WIDTH
+            && self.confirm.is_none()
+            && self.pressed.is_none()
+        {
+            let row = ((cursor.1 - menu.1) / ROW_HEIGHT) as usize;
+            self.ask_to_remove(row + self.first_line(self.capacity(button, output)));
+        }
+        true
     }
 
     pub fn key(&mut self, event: KeyEvent) -> (bool, Option<MenuAction>) {
@@ -571,15 +656,21 @@ impl Menu {
                 self.close();
                 None
             }
-            ENTER if self.confirm.is_some() => self.confirm_row(2),
+            ENTER if let Some(question) = self.confirm => self.confirm_row(question.headings() + 1),
             _ if self.confirm.is_some() => None,
+            DELETE => {
+                if let Some(row) = self.tree.row() {
+                    self.ask_to_remove(row);
+                }
+                None
+            }
             // P and R: the power shortcuts, still behind the confirmation.
             0x19 if self.power => {
-                self.confirm = Some(PowerAction::PowerOff);
+                self.confirm = Some(Question::Power(PowerAction::PowerOff));
                 None
             }
             0x13 if self.power => {
-                self.confirm = Some(PowerAction::Restart);
+                self.confirm = Some(Question::Power(PowerAction::Restart));
                 None
             }
             PAGE_UP | PAGE_DOWN => {
@@ -867,6 +958,78 @@ mod tests {
         assert!(!menu.hover_due(500, b, o));
     }
 
+    /// The list from the first group with installed programs, which is open.
+    fn menu_with(ids: &[&str]) -> Menu {
+        let mut list = Box::new(List::EMPTY);
+        for id in ids {
+            let name = toren_gui_proto::installed::Name::clean(id.rsplit('/').next().unwrap());
+            list.add(id, &name.unwrap());
+        }
+        let mut menu = Menu::new(true);
+        menu.set_apps(Box::leak(list));
+        menu.open();
+        let is_theirs = |menu: &Menu| matches!(menu.tree.row_at(0), Some(Row::Installed(_)));
+        for group in 0..menu.tree.group_count() {
+            menu.tree.point_group(group);
+            if is_theirs(&menu) {
+                return menu;
+            }
+        }
+        panic!("no group with installed programs");
+    }
+
+    #[test]
+    fn the_right_button_asks_and_then_a_windows_program_is_removed() {
+        let (b, o) = (Menu::BUTTON, output(tall()));
+        let mut menu = menu_with(&["windows.npp/a/Notepad++", "org.kde.Zoo"]);
+        let Rect(x, y, ..) = menu.menu_rect(b, o);
+        let row = |row: u32| Point(x + GROUPS_WIDTH + 4, y + row * ROW_HEIGHT + 8);
+        // An app from the library is removed there. The press goes to nobody else.
+        for down in [true, false] {
+            assert!(menu.right_button(row(1), b, o, down));
+        }
+        assert_eq!(menu.confirm, None);
+        assert!(menu.right_button(row(0), b, o, true) && menu.confirm.is_none());
+        assert!(menu.right_button(row(0), b, o, false));
+        assert_eq!(menu.confirm, Some(Question::Remove(0)));
+        let lines: Vec<_> = menu.lines().collect();
+        let name = |line| matches!(line, Line::Installed { name, .. } if name == "Notepad++");
+        assert!(name(lines[1]));
+        assert_eq!((lines.len(), menu.line_count()), (5, 5));
+        // Neither the explanation nor another right click answers.
+        for down in [true, false] {
+            assert_eq!(menu.pointer(row(1), b, o, down), (true, None));
+            assert!(menu.right_button(row(4), b, o, down));
+        }
+        for down in [true, false] {
+            menu.pointer(row(3), b, o, down);
+        }
+        assert!(menu.visible && menu.confirm.is_none());
+        menu.right_button(row(0), b, o, false);
+        menu.pointer(row(4), b, o, true);
+        let removed = Some(MenuAction::Remove(0));
+        assert_eq!(menu.pointer(row(4), b, o, false), (true, removed));
+        assert!(!menu.visible && !menu.right_button(row(0), b, o, true));
+    }
+
+    #[test]
+    fn delete_asks_too_and_a_new_list_takes_the_question_back() {
+        let mut menu = menu_with(&["windows.npp/a/Notepad++"]);
+        let press = |scancode| KeyEvent {
+            scancode,
+            pressed: true,
+        };
+        menu.tree.point_row(0);
+        menu.key(press(DELETE));
+        assert_eq!(menu.confirm, Some(Question::Remove(0)));
+        menu.set_apps(apps(&["Other"]));
+        assert_eq!(menu.confirm, None);
+        let mut menu = menu_with(&["windows.npp/a/Notepad++"]);
+        menu.tree.point_row(0);
+        menu.key(press(DELETE));
+        assert_eq!(menu.key(press(ENTER)).1, Some(MenuAction::Remove(0)));
+    }
+
     #[test]
     fn diagonal_crossing_preserves_the_list_and_hover_never_activates() {
         let mut menu = Menu::default();
@@ -1064,7 +1227,7 @@ mod tests {
             menu.pointer(restart, bottom_button(panel), output(panel), false),
             (true, None)
         );
-        assert_eq!(menu.confirm, Some(PowerAction::Restart));
+        assert_eq!(menu.confirm, Some(Question::Power(PowerAction::Restart)));
         menu.pointer(confirm, bottom_button(panel), output(panel), true);
         assert_eq!(
             menu.pointer(confirm, bottom_button(panel), output(panel), false),
@@ -1173,7 +1336,7 @@ mod tests {
         menu.visible = true;
         let key = |scancode, pressed| KeyEvent { scancode, pressed };
         assert_eq!(menu.key(key(0x19, true)), (true, None));
-        assert_eq!(menu.confirm, Some(PowerAction::PowerOff));
+        assert_eq!(menu.confirm, Some(Question::Power(PowerAction::PowerOff)));
         assert_eq!(menu.key(key(0x19, true)), (true, None));
         assert_eq!(menu.key(key(0x19, false)), (true, None));
         assert_eq!(menu.key(key(ESCAPE, true)), (true, None));

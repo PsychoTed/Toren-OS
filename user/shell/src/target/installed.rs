@@ -124,6 +124,8 @@ struct Apps {
     places: [Option<Running>; MOST],
     /// Wine, while it makes the `C:` for new programs.
     making: Option<(Programs, ProgramInput)>,
+    /// There may be files of Windows programs that were removed.
+    has_removed: bool,
 }
 
 impl Apps {
@@ -214,8 +216,14 @@ fn serve(startup: &Startup<'_>, requests: Handle) -> u32 {
                 _ => return 1,
             }
         }
+        if apps.has_removed {
+            // A part at a time, so that whoever asks does not wait for thousands of files.
+            let done = shell.tfs.map(wine::clear_removed);
+            apps.has_removed = matches!(done, Some(Ok(false)));
+        }
         // With no app there is nothing to do until somebody asks.
         let deadline = match apps.running().next() {
+            _ if apps.has_removed => Deadline::Now,
             Some(_) => clock_get().map_or(Deadline::Never, |now| {
                 Deadline::At(now.saturating_add(MEMORY_TIME))
             }),
@@ -223,6 +231,7 @@ fn serve(startup: &Startup<'_>, requests: Handle) -> u32 {
         };
         bits = match notify.wait(deadline) {
             Ok(bits) => bits,
+            Err(Error::TimedOut | Error::WouldBlock) if apps.has_removed => 0,
             Err(Error::TimedOut) => {
                 let memory = shell.memory_for_programs();
                 for (_, input) in apps.running() {
@@ -328,6 +337,8 @@ impl Shell {
             let mut icon = None;
             let len = match Request::decode(message.bytes()) {
                 Ok(Request::App { language, index }) => {
+                    // The computer can have been turned off before they were gone.
+                    apps.has_removed |= index == 0;
                     self.describe(language.as_str(), index, &mut out)
                 }
                 Ok(Request::Start {
@@ -360,6 +371,9 @@ impl Shell {
                     let what = file.map_or(What::App(""), What::File);
                     let (outcome, id) = self.start_for_desktop(apps, what, words, windows);
                     encode_outcome(outcome, id.as_str(), &mut out)
+                }
+                Ok(Request::Remove { id }) => {
+                    encode_outcome(self.remove_windows(apps, id), "", &mut out)
                 }
                 Ok(Request::Icon { id }) => {
                     icon = self.icon(id).ok();
@@ -488,6 +502,27 @@ impl Shell {
                 Ok(pixels.handle().derive(read, flags::TRANSFERABLE)?)
             }
             _ => Err(Error::InvalidArgument.into()),
+        }
+    }
+
+    /// Remove a Windows program with its `C:`, unless it is open.
+    fn remove_windows(&mut self, apps: &mut Apps, id: &str) -> Outcome {
+        // It may have ended since.
+        self.end(apps);
+        let mut running = apps.places.iter().flatten();
+        if running.any(|app| app.id.as_str() == id) {
+            return Outcome::Running;
+        }
+        let Some((tfs, program)) = self.tfs.zip(id.strip_prefix(WINDOWS)) else {
+            return Outcome::Failed;
+        };
+        let removed = wine::Programs::open(tfs).and_then(|own| own.remove_program(program));
+        match removed {
+            Ok(()) => {
+                apps.has_removed = true;
+                Outcome::Removed
+            }
+            Err(why) => outcome(why, &What::App(id)),
         }
     }
 

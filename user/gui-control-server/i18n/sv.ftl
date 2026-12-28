@@ -43,6 +43,9 @@ menu-power-off-question = Stänga av?
 menu-power-restart-question = Starta om?
 menu-power-cancel = Avbryt
 menu-power-confirm = Bekräfta
+menu-remove-question = Ta bort programmet?
+menu-remove-files = Allt på dess C: försvinner
+menu-remove-confirm = Ta bort
 
 # Secure attention view (Ctrl+Alt+Del): the letter in brackets is the key.
 trusted-reset-appearance = Återställ utseende (T)
@@ -83,6 +86,9 @@ linux-app-running = { $app } är redan igång
 linux-app-full = { $app } kan inte starta: fyra installerade appar är redan igång
 linux-app-gone = { $app } är inte installerad längre
 linux-app-failed = { $app } gick inte att starta
+linux-app-removed = { $app } är borttaget
+linux-app-open = { $app } är öppet. Stäng det innan du tar bort det
+linux-app-not-removed = { $app } gick inte att ta bort
 linux-file-title = Okänt Linux-program
 linux-file-no-program = { $app } är inget program som den här sortens dator kan köra
 linux-file-no-wine = { $app } är ett Windows-program. De behöver Wine, som finns i appbiblioteket

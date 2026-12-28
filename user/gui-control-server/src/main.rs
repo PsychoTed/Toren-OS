@@ -1117,6 +1117,18 @@ mod target {
                                 if pressed && let Some(managed) = pixels.managed.as_mut() {
                                     managed.launch_focus.cancel();
                                 }
+                                if button == PointerButton::Right
+                                    && let Some(managed) = pixels.managed.as_mut()
+                                    && let Some(menu) = managed.menu.as_mut()
+                                    && menu.right_button(
+                                        managed.layout.cursor(),
+                                        managed.desktop.apps_rect(),
+                                        managed.desktop.output(),
+                                        pressed,
+                                    )
+                                {
+                                    return Ok(());
+                                }
                                 if let Some(managed) = pixels.managed.as_mut()
                                     && !(pressed && managed.holds_press(time)?)
                                 {
@@ -1475,6 +1487,10 @@ mod target {
                             if core::mem::take(&mut menu.opened) {
                                 installed.look()?;
                             }
+                            if let Some(MenuAction::Remove(app)) = menu_action {
+                                let apps = menu.apps;
+                                installed.remove(apps.id(app), apps.name(app))?;
+                            }
                             if let Some(MenuAction::Installed(app)) = menu_action
                                 && let Some(commands) = commands.as_ref()
                             {
@@ -1697,6 +1713,12 @@ mod target {
                                 }
                                 pixels.notify(message, name.as_str(), !trusted.get())?;
                             }
+                        }
+                        Some(InstalledDone::Removed(outcome, name)) => {
+                            let message = super::installed::removal_message(outcome);
+                            pixels.notify(message, name.as_str(), !trusted.get())?;
+                            // The menu can be open again.
+                            installed.look()?;
                         }
                         None => {}
                     }

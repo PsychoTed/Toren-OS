@@ -8,6 +8,7 @@
 //! | 2 `START` | the user's language in two letters (`sv`), `u8` the length of the keyboard layout's name, the name (`se`), the app's id, and before the language the theme's colours, with an endpoint for its windows ([`crate::windows`], send) | `u8` an [`Outcome`] |
 //! | 4 `START_FILE` | the theme's colours, the user's language in two letters and the name of the keyboard layout, with the endpoint for its windows and then the file that the user chose, to read (`READ_AT` of the file service) | as `START` |
 //! | 5 `OPEN` | as `START_FILE`, for a Windows program, and after the layout, with its length before it, the name of the file | as `START`, and then the id of the Windows program ([`own_id`]) |
+//! | 6 `REMOVE` | the id of a Windows program ([`own_id`]) | as `START`: [`Outcome::Removed`], or why not |
 //! | 3 `ICON` | the app's id | nothing, with a memory object to read if it has an icon that can be shown: `u32` width, `u32` height, eight bytes of nothing, and four bytes (red, green, blue, opacity) for each pixel |
 //!
 //! The icon has [`EDGE`] pixels on each side. It is a stranger's picture, decoded by a process that gets nothing but the file.
@@ -17,7 +18,7 @@
 use libtoren::wire::{DecodeError, HEADER_SIZE, Packet, header};
 
 pub const PROTOCOL: u16 = 14;
-pub const VERSION: u16 = 3;
+pub const VERSION: u16 = 4;
 /// As long as a file's name can be.
 pub const ID: usize = 255;
 /// More than fits in a row of the menu.
@@ -45,6 +46,7 @@ const START: u32 = 2;
 const ICON: u32 = 3;
 const START_FILE: u32 = 4;
 const OPEN: u32 = 5;
+const REMOVE: u32 = 6;
 
 /// The id of the app itself, without which of its programs it is.
 pub fn own_id(id: &str) -> &str {
@@ -106,6 +108,10 @@ pub enum Request<'a> {
         name: Name,
     },
     Icon {
+        id: &'a str,
+    },
+    /// Remove a Windows program, with all that is on its `C:`.
+    Remove {
         id: &'a str,
     },
     /// A program that is not installed (ADR-0045 section 8).
@@ -173,7 +179,7 @@ impl Name {
     }
 }
 
-/// What came of `START`, `START_FILE` and `OPEN`.
+/// What came of `START`, `START_FILE`, `OPEN` and `REMOVE`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum Outcome {
@@ -198,10 +204,12 @@ pub enum Outcome {
     Passed = 9,
     /// It starts when there is a `C:` for the first Windows program, which takes a minute or so.
     Preparing = 10,
+    /// It is gone, with its `C:`.
+    Removed = 11,
 }
 
 impl Outcome {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::Started,
         Self::Running,
         Self::Full,
@@ -213,6 +221,7 @@ impl Outcome {
         Self::NoOpener,
         Self::Passed,
         Self::Preparing,
+        Self::Removed,
     ];
 }
 
@@ -307,7 +316,7 @@ impl<'a> Request<'a> {
     /// How many capabilities come with it.
     pub fn capabilities(self) -> usize {
         match self {
-            Request::App { .. } | Request::Icon { .. } => 0,
+            Request::App { .. } | Request::Icon { .. } | Request::Remove { .. } => 0,
             Request::Start { .. } => 1,
             Request::StartFile { .. } | Request::Open { .. } => 2,
         }
@@ -337,8 +346,12 @@ impl<'a> Request<'a> {
                 let texts = (layout, name.as_str());
                 encode_two(OPEN, &before(colours, language), texts, out)
             }
-            Request::Icon { id } => {
-                let len = header(out, PROTOCOL, VERSION, ICON, 0, id.len())?;
+            Request::Icon { id } | Request::Remove { id } => {
+                let op = match self {
+                    Request::Remove { .. } => REMOVE,
+                    _ => ICON,
+                };
+                let len = header(out, PROTOCOL, VERSION, op, 0, id.len())?;
                 out[HEADER_SIZE..len].copy_from_slice(id.as_bytes());
                 Ok(len)
             }
@@ -379,10 +392,13 @@ impl<'a> Request<'a> {
                     id,
                 })
             }
-            (ICON, id) => {
+            (op @ (ICON | REMOVE), id) => {
                 let id = core::str::from_utf8(id).map_err(|_| DecodeError::Value)?;
                 check_id(id)?;
-                Ok(Request::Icon { id })
+                Ok(match op {
+                    REMOVE => Request::Remove { id },
+                    _ => Request::Icon { id },
+                })
             }
             (OPEN, rest) => {
                 let (colours, rest) = decode_colours(rest)?;
@@ -533,7 +549,8 @@ mod tests {
         };
         let icon = Request::Icon { id: KMINES };
         let app = Request::App { language, index: 7 };
-        for request in [app, start("se", KMINES), start("", &long), icon] {
+        let remove = Request::Remove { id: "windows.npp" };
+        for request in [app, start("se", KMINES), start("", &long), icon, remove] {
             let len = request.encode(&mut bytes).unwrap();
             assert_eq!(Request::decode(&bytes[..len]), Ok(request));
             assert!(Request::decode(&bytes[..len - 1]).is_err());
