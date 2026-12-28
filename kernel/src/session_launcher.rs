@@ -257,7 +257,7 @@ fn launch_compositor(
     // and `settings-desktop`, the only way to write the desktop layout. The
     // managed compositor alone gets the latter, again at every restart.
     let mut grants = alloc::vec::Vec::new();
-    if grants.try_reserve_exact(10).is_err() {
+    if grants.try_reserve_exact(11).is_err() {
         display::abandon();
         return Err(StartError::NoMemory);
     }

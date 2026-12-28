@@ -82,8 +82,8 @@ mod native {
         Dock(Entry),
         /// The processor and memory numbers.
         Usage,
-        /// The network icon.
-        Network,
+        /// A tray icon with a panel.
+        Tray(tray::Item),
         /// The padlock with the name of the app that has the focus, in this window.
         Permissions(usize),
     }
@@ -120,10 +120,11 @@ mod native {
         chip_press: Option<usize>,
         usage_press: bool,
         /// A press on the network icon.
-        network_press: bool,
+        tray_press: Option<tray::Item>,
         /// The user has the system unlocked: the tray says so.
         unlocked: bool,
         wifi: tray::Wifi,
+        sound: tray::Sound,
         autohide: AutoHide,
         /// Edges whose components are hidden now (issue #491), a bit per
         /// [`Edge`].
@@ -177,9 +178,10 @@ mod native {
                 chip_app: None,
                 chip_press: None,
                 usage_press: false,
-                network_press: false,
+                tray_press: None,
                 unlocked: false,
                 wifi: tray::Wifi::default(),
+                sound: tray::Sound::default(),
                 autohide: AutoHide::new(Mode::Off),
                 hidden: 0,
             };
@@ -426,14 +428,14 @@ mod native {
 
         /// Recompute which edges hide: `maximized` says whether the top
         /// window is maximized, `menu_open` keeps the Apps button's edge and
-        /// `wifi_open` the tray's.
+        /// `tray_open`, a panel under one of its icons, the tray's.
         /// Returns the rects to repaint when that changed, and when to call
         /// again for a pending reveal.
         pub fn sync_autohide(
             &mut self,
             maximized: bool,
             menu_open: bool,
-            wifi_open: bool,
+            tray_open: bool,
             now: u64,
         ) -> (Option<[Rect; 6]>, Option<u64>) {
             self.autohide.tick(now);
@@ -441,7 +443,7 @@ mod native {
             if menu_open {
                 kept |= AutoHide::mask(self.edge(Id::AppsButton));
             }
-            if wifi_open {
+            if tray_open {
                 kept |= AutoHide::mask(self.edge(Id::Tray));
             }
             for id in ORDER {
@@ -582,10 +584,12 @@ mod native {
             }) || self.on_chip(cursor).is_some()
         }
 
-        fn on_network(&self, cursor: Point) -> bool {
-            let rect = self.rect(Id::Tray);
-            rect.intersect(Rect(cursor.0, cursor.1, 1, 1)).is_some()
-                && tray::hit(rect.0, cursor.0) == Some(tray::Item::Network)
+        /// The tray icon with a panel that is under the pointer.
+        pub fn tray_item(&self, cursor: Point) -> Option<tray::Item> {
+            let rect = self.shown(Id::Tray).then(|| self.rect(Id::Tray))?;
+            rect.intersect(Rect(cursor.0, cursor.1, 1, 1))?;
+            tray::hit(rect.0, cursor.0)
+                .filter(|item| matches!(item, tray::Item::Network | tray::Item::Sound))
         }
 
         /// Start a move. Returns true when the press belongs to a component
@@ -606,10 +610,10 @@ mod native {
                 self.dock_press = Some(self.entries.hit(self.rect(Id::Dock), cursor.0));
             }
             self.usage_press = id == Id::Usage;
-            self.network_press = id == Id::Tray && self.on_network(cursor);
+            self.tray_press = self.tray_item(cursor).filter(|_| id == Id::Tray);
             if self.writer.is_none() {
                 // A locked layout still takes clicks, but nothing moves.
-                return matches!(id, Id::Dock | Id::Usage) || self.network_press;
+                return matches!(id, Id::Dock | Id::Usage) || self.tray_press.is_some();
             }
             let rect = self.rect(id);
             self.components[id as usize].press(cursor, rect);
@@ -639,8 +643,8 @@ mod native {
             }
             // A locked layout never grabs a component: every press is a click.
             let mut usage_click = core::mem::take(&mut self.usage_press) && self.writer.is_none();
-            let network_press = core::mem::take(&mut self.network_press);
-            let mut network_click = network_press && self.writer.is_none();
+            let tray_press = self.tray_press.take();
+            let mut tray_click = tray_press.filter(|_| self.writer.is_none());
             let dock_rect = self.rect(Id::Dock);
             for id in ORDER {
                 match self.components[id as usize].release() {
@@ -654,7 +658,7 @@ mod native {
                     Release::Click if id == Id::Dock => dock_click = true,
                     Release::Click if id == Id::Usage => usage_click = true,
                     Release::Click if id == Id::Tray => {
-                        network_click = network_press;
+                        tray_click = tray_press;
                         consumed = true;
                     }
                     Release::Click | Release::Ignored => {}
@@ -668,9 +672,10 @@ mod native {
                 consumed = true;
                 clicked = inside(self.rect(Id::Usage)).then_some(Click::Usage);
             }
-            if network_click {
+            if let Some(item) = tray_click {
                 consumed = true;
-                clicked = self.on_network(cursor).then_some(Click::Network);
+                let same = self.tray_item(cursor) == Some(item);
+                clicked = same.then_some(Click::Tray(item));
             }
             if let Some(at_press) = press.filter(|_| dock_click) {
                 consumed = true;
@@ -729,6 +734,10 @@ mod native {
                                 (p.text, tray::Wifi::Joined.mark())
                             }
                             (tray::Item::Network, wifi) => (ink, wifi.mark()),
+                            (tray::Item::Sound, _) if self.sound == tray::Sound::On => {
+                                (p.text, self.sound.mark())
+                            }
+                            (tray::Item::Sound, _) => (ink, self.sound.mark()),
                             _ => (ink, tray::UNKNOWN),
                         };
                         display.shape_icon(ix, iy, item.shape(), ink);
@@ -914,6 +923,12 @@ mod native {
         /// What the network icon says. Returns what to repaint when that changed.
         pub fn set_wifi(&mut self, wifi: tray::Wifi) -> Option<Rect> {
             let changed = core::mem::replace(&mut self.wifi, wifi) != wifi;
+            (changed && self.shown(Id::Tray)).then(|| self.rect(Id::Tray))
+        }
+
+        /// The same for the loudspeaker.
+        pub fn set_sound(&mut self, sound: tray::Sound) -> Option<Rect> {
+            let changed = core::mem::replace(&mut self.sound, sound) != sound;
             (changed && self.shown(Id::Tray)).then(|| self.rect(Id::Tray))
         }
 

@@ -3,7 +3,7 @@
 How a program's sound gets to the loudspeakers (ADR-0071). Read [DRIVER_VM.md](DRIVER_VM.md), "Sound", for the Linux guest that
 has the sound controller, and for what was measured.
 
-**Today:** the service, the volume and a tone from the shell (`sound test`) work in QEMU, with a guest that is built by hand. No image has the guest
+**Today:** the service, the volume (in the panel too) and a tone from the shell (`sound test`) work in QEMU, with a guest that is built by hand. No image has the guest
 yet, so an ordinary Toren is silent, and `sound` says so.
 
 ```text
@@ -37,6 +37,10 @@ below 100. A change goes over 5 ms, so that it does not click. A new boot starts
 
 `sound` in the shell shows it, `sound 40`, `sound off` and `sound on` set it, and `sound test` plays 440 Hz at the left and 660 Hz at the right.
 
+On the desktop, the loudspeaker in the tray opens a panel with a slider and a switch (`volume_view.rs` in `user/gui-control-server`). The wheel and the
+arrow keys change the volume by 5, Enter turns sound off and on, Esc closes. A cross at the loudspeaker means off, a question mark that there is no sound. The
+panel asks the service every five seconds, so it also shows what the shell has set. Only the desktop draws it, as with Wi-Fi.
+
 ## Who may do what
 
 The capability `sound` has a badge that says what its holder may do (`user/sound-protocol.rs`): play, set the volume, or everything (badge 0). The shell and the
@@ -55,4 +59,4 @@ shows how it is used.
 cargo test --locked --manifest-path user/Cargo.toml -p sound-service -p vm-host
 ```
 
-`make test-driver-vm-sound` plays through all of it in QEMU (`driver-vm-sound-play-iommu-intel`) and listens to the recording.
+`make test-sound-panel` uses the panel with the pointer and the keys, with `SCREENSHOTS=<directory>` for pictures. `make test-driver-vm-sound` plays through all of it in QEMU (`driver-vm-sound-play-iommu-intel`) and listens to the recording.

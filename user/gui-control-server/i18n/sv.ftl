@@ -136,3 +136,11 @@ wifi-row-joined = Ansluten
 wifi-row-known = Sparat
 wifi-row-open = Öppet
 wifi-row-other = Stöds inte
+
+# The panel under the loudspeaker.
+volume-title = Ljud
+volume-now = Volym
+volume-off = Ljudet är avstängt
+volume-none = Ingen ljudkrets att använda
+volume-turn-off = Stäng av ljudet (Enter)
+volume-turn-on = Slå på ljudet (Enter)

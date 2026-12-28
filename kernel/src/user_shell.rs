@@ -140,7 +140,7 @@ fn start_module(name: &str, terminal: &crate::mm::tryarc::TryArc<Terminal>, wind
     let mut grants = alloc::vec::Vec::new();
     let info = crate::sysinfo::SystemInfoCap::create().ok_or(Error::NoMemory)?;
     let launcher = crate::launcher::LauncherCap::create().ok_or(Error::NoMemory)?;
-    grants.try_reserve_exact(14).map_err(|_| Error::NoMemory)?;
+    grants.try_reserve_exact(15).map_err(|_| Error::NoMemory)?;
     grants.push(Grant { name: "console", object: Object::Console(terminal.clone()), rights: rights::READ | rights::WRITE, under: None, flags: flags::TRANSFERABLE });
     grants.push(Grant { name: "spawner", object: Object::Spawner(spawner), rights: rights::SEND, under: None, flags: 0 });
     grants.push(Grant { name: crate::power::CAP, object: Object::Power(power), rights: rights::SEND, under: None, flags: 0 });

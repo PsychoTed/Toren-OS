@@ -4,7 +4,8 @@
 //!
 //! Pure layout and icon shapes. The compositor draws every tray icon itself;
 //! programs cannot add icons. The network icon shows the state of Wi-Fi, and a
-//! click on it opens the panel of `wifi_view`. Until the other status services
+//! click on it opens the panel of `wifi_view`; the loudspeaker does the same for
+//! the volume, with `volume_view`. Until the other status services
 //! exist (step 4 of the ADR plan), their slots show the icon in the dim "no
 //! status" colour, which is also the truthful state.
 
@@ -65,6 +66,17 @@ pub enum Wifi {
     Joined,
 }
 
+/// What the loudspeaker says.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Sound {
+    /// There is nothing to play on, or nobody can say.
+    #[default]
+    Unknown,
+    /// Turned off, or as quiet as it gets.
+    Off,
+    On,
+}
+
 /// A mark for the place that [`unavailable`] gives, as rectangles in it.
 type Mark = &'static [(u32, u32, u32, u32)];
 
@@ -78,22 +90,35 @@ pub const UNKNOWN: Mark = &[
     (2, 6, 1, 1),
 ];
 
+/// What the icon stands for is off.
+const CROSS: Mark = &[
+    (0, 1, 1, 1),
+    (4, 1, 1, 1),
+    (1, 2, 1, 1),
+    (3, 2, 1, 1),
+    (2, 3, 1, 1),
+    (1, 4, 1, 1),
+    (3, 4, 1, 1),
+    (0, 5, 1, 1),
+    (4, 5, 1, 1),
+];
+
+impl Sound {
+    pub fn mark(self) -> Mark {
+        match self {
+            Sound::Unknown => UNKNOWN,
+            Sound::Off => CROSS,
+            Sound::On => &[],
+        }
+    }
+}
+
 impl Wifi {
     /// A shape and not only a colour tells the states apart.
     pub fn mark(self) -> Mark {
         match self {
             Wifi::Unknown => UNKNOWN,
-            Wifi::Off => &[
-                (0, 1, 1, 1),
-                (4, 1, 1, 1),
-                (1, 2, 1, 1),
-                (3, 2, 1, 1),
-                (2, 3, 1, 1),
-                (1, 4, 1, 1),
-                (3, 4, 1, 1),
-                (0, 5, 1, 1),
-                (4, 5, 1, 1),
-            ],
+            Wifi::Off => CROSS,
             Wifi::Joining => &[(0, 5, 1, 2), (2, 5, 1, 2), (4, 5, 1, 2)],
             Wifi::Joined => &[],
         }
@@ -251,6 +276,12 @@ mod tests {
             );
             assert!(states[..index].iter().all(|s| s.mark() != state.mark()));
         }
+    }
+
+    #[test]
+    fn the_states_of_sound_have_marks_of_their_own() {
+        let marks = [Sound::Unknown, Sound::Off, Sound::On].map(Sound::mark);
+        assert!(marks[0] != marks[1] && marks[1] != marks[2] && marks[2].is_empty());
     }
 
     #[test]

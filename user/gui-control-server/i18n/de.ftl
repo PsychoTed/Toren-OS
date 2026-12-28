@@ -137,3 +137,11 @@ wifi-row-joined = Verbunden
 wifi-row-known = Gemerkt
 wifi-row-open = Offen
 wifi-row-other = Geht nicht
+
+# The panel under the loudspeaker.
+volume-title = Ton
+volume-now = Lautstärke
+volume-off = Der Ton ist aus
+volume-none = Kein nutzbares Tongerät
+volume-turn-off = Ton ausschalten (Enter)
+volume-turn-on = Ton einschalten (Enter)

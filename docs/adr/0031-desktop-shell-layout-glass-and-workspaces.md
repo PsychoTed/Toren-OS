@@ -250,7 +250,8 @@ and the `gui-control-server` binary size.
 3. **Dock.** Pins from `desktop.conf`, running indicators, click focus/minimize. QEMU: pin persisted
    across reboot, click launches, second click minimizes.
    *Network icon (2026-12-27):* before the framework, the icon shows the state of Wi-Fi and opens a trusted panel to
-   choose a network (`wifi_view.rs`, [DRIVER_VM.md](../DRIVER_VM.md) "Wi-Fi").
+   choose a network (`wifi_view.rs`, [DRIVER_VM.md](../DRIVER_VM.md) "Wi-Fi"). *Sound icon (2026-12-28):* likewise, with the volume
+   (`volume_view.rs`, [SOUND.md](../SOUND.md)).
 4. **Tray framework + security icon.** Slot model, status-service interface, security tier icon opening
    the trusted view. QEMU: icon present, view opens, has fixed colours.
 5. **Window style + glass.** Corner masks, 9-slice shadow, quarter-res blur at wallpaper load, tint,

@@ -101,6 +101,13 @@ mod unlock_view;
 #[cfg(target_os = "none")]
 mod unlock_worker;
 #[cfg(target_os = "none")]
+mod volume_paint;
+#[cfg(any(target_os = "none", test))]
+#[cfg_attr(test, allow(dead_code))]
+mod volume_view;
+#[cfg(target_os = "none")]
+mod volume_worker;
+#[cfg(target_os = "none")]
 mod wifi_paint;
 #[cfg(any(target_os = "none", test))]
 mod wifi_view;
@@ -160,8 +167,8 @@ mod target {
     use super::compositor::{Client, Compositor, CopyResult, PixelTransport, ProgramKind, Wish};
     use super::connections::{
         APP_ENDED, ConnectionStatus, INPUT_READY, INSTALLED_READY, LAUNCH_READY, POWERBOX_READY,
-        RESERVED, SessionError, THEME_READY, UNLOCK_READY, WIFI_READY, WINDOWS_READY, endpoint_bit,
-        finish_disconnect, finish_reply, receive_error, serve_connections,
+        RESERVED, SessionError, THEME_READY, UNLOCK_READY, VOLUME_READY, WIFI_READY, WINDOWS_READY,
+        endpoint_bit, finish_disconnect, finish_reply, receive_error, serve_connections,
     };
     use super::cursor::Shape;
     use super::desktop::Click;
@@ -182,11 +189,14 @@ mod target {
     use super::sak::KeyEvent;
     use super::secure_places::{self as places, Places, Question};
     use super::theme::palette;
+    use super::tray::Item as TrayItem;
     use super::trial_view::Answer;
     use super::trusted_colors::{TRUSTED, decoration, slot_fill};
     use super::unlock_view::{Needs, Phase, Prompt, Shown};
     use super::unlock_worker::{Answer as UnlockAnswer, Worker as UnlockWorker};
     use super::vector;
+    use super::volume_view::Panel as VolumePanel;
+    use super::volume_worker::Worker as VolumeWorker;
     use super::wifi_view::Panel as WifiPanel;
     use super::wifi_worker::Worker as WifiWorker;
     use super::window_store::WindowStore;
@@ -352,12 +362,18 @@ mod target {
             .is_some()
             .then(|| start.capability("wifi"))
             .flatten();
+        // The volume (docs/SOUND.md).
+        let sound = pixels
+            .managed
+            .is_some()
+            .then(|| start.capability("sound"))
+            .flatten();
         serve(
             connections,
             input,
             (launcher, installed),
             (power, files, layout),
-            [settings, wifi],
+            [settings, wifi, sound],
             [powerbox, windows],
             &mut pixels,
         )
@@ -484,6 +500,8 @@ mod target {
             linux: 0,
             wifi: WifiPanel::new(start.capability("wifi").is_some()),
             wifi_drawn: None,
+            volume: VolumePanel::new(),
+            volume_drawn: None,
         }))
     }
 
@@ -584,7 +602,7 @@ mod target {
         input: Option<Handle>,
         (launcher, installed): (Option<Endpoint>, Option<Handle>),
         (power, files, layout): (Option<Handle>, Option<Handle>, Layout),
-        [settings, wifi]: [Option<Handle>; 2],
+        [settings, wifi, sound]: [Option<Handle>; 3],
         [powerbox, windows]: [Option<OwnedHandle>; 2],
         pixels: &mut NativePixels<'_>,
     ) -> Result<(), SessionError> {
@@ -643,6 +661,13 @@ mod target {
             let worker = WifiWorker::start(service, notification);
             if worker.is_err() {
                 let _ = debug_write("gui-control-server: no Wi-Fi panel (worker)\n");
+            }
+            worker.ok()
+        });
+        let sound = sound.and_then(|service| {
+            let worker = VolumeWorker::start(service, notification);
+            if worker.is_err() {
+                let _ = debug_write("gui-control-server: no volume (worker)\n");
             }
             worker.ok()
         });
@@ -758,6 +783,7 @@ mod target {
                     pixels.sync_trial()?
                 };
                 let wifi_deadline = pixels.sync_wifi(wifi.as_mut(), trusted.get())?;
+                pixels.sync_volume(sound.as_ref(), trusted.get())?;
                 let clock_deadline = if !trusted.get()
                     && let (Some(_), Some(managed)) =
                         (pixels.displays.first(), pixels.managed.as_mut())
@@ -883,7 +909,7 @@ mod target {
                     // Relative motion arrives one axis at a time. Evaluate
                     // intent once per input batch, after both axes have moved.
                     let mut menu_motion = false;
-                    let mut wifi_clicked = false;
+                    let mut tray_clicked = None;
                     let mut pointer_changed = false;
                     #[cfg(feature = "test-menu-trace")]
                     let mut pointer_moved = false;
@@ -925,6 +951,7 @@ mod target {
                                     }
                                     if cycle {
                                         managed.wifi.close();
+                                        managed.volume.close();
                                     }
                                     if consumed {
                                         return Ok(());
@@ -933,7 +960,7 @@ mod target {
                                     let menu = managed.menu.as_ref();
                                     if !matches!(key.scancode, SUPER | OTHER_SUPER)
                                         && !menu.is_some_and(Menu::super_held)
-                                        && managed.wifi.key(key, time)
+                                        && (managed.wifi.key(key, time) || managed.volume.key(key))
                                     {
                                         return Ok(());
                                     }
@@ -984,6 +1011,7 @@ mod target {
                                     menu.fit(managed.desktop.apps_rect(), managed.desktop.output());
                                     if menu.visible {
                                         managed.wifi.close();
+                                        managed.volume.close();
                                     }
                                     #[cfg(feature = "test-menu-trace")]
                                     if handled && !key.pressed {
@@ -1110,6 +1138,13 @@ mod target {
                                     if managed.wifi.wheel(steps, place, cursor) {
                                         return Ok(());
                                     }
+                                    let place = managed.volume_place();
+                                    let icon = managed.layout.fullscreen_top().is_none()
+                                        && managed.desktop.tray_item(cursor)
+                                            == Some(TrayItem::Sound);
+                                    if managed.volume.wheel(steps, place, cursor, icon) {
+                                        return Ok(());
+                                    }
                                     // An open menu scrolls; nothing under it does.
                                     if let Some(menu) = managed.menu.as_mut()
                                         && menu.wheel(
@@ -1183,6 +1218,10 @@ mod target {
                                     if managed.wifi.button(pressed, place, cursor, time) {
                                         return Ok(());
                                     }
+                                    let place = managed.volume_place();
+                                    if managed.volume.button(pressed, place, cursor) {
+                                        return Ok(());
+                                    }
                                     if pressed {
                                         managed.launch_focus.cancel();
                                     } else {
@@ -1208,7 +1247,9 @@ mod target {
                                             if let Some(menu) = managed.menu.as_mut() {
                                                 menu.dismiss();
                                             }
-                                            wifi_clicked |= click == Some(Click::Network);
+                                            if let Some(Click::Tray(item)) = click {
+                                                tray_clicked = Some(item);
+                                            }
                                             // Not over a dialog the app has open: the
                                             // page would stack on it.
                                             if let Some(Click::Permissions(slot)) = click
@@ -1398,13 +1439,17 @@ mod target {
                     )
                     .map_err(|_| input_failure(handle))?;
                     left_trusted = core::mem::take(&mut trusted_power.left) && !trusted.get();
-                    if wifi_clicked
+                    if let Some(item) = tray_clicked
                         && !trusted.get()
                         && let Some(managed) = pixels.managed.as_deref_mut()
                     {
                         let layout = super::theme::chosen_layout().unwrap_or(layout);
                         let keyboard = trusted_power.prompt.keyboard();
-                        managed.wifi.open(keyboard, layout, clock_get()?);
+                        if item == TrayItem::Sound {
+                            managed.volume.open(keyboard);
+                        } else {
+                            managed.wifi.open(keyboard, layout, clock_get()?);
+                        }
                         // The keys are the panel's now.
                         for connection in slots.iter_mut().flatten() {
                             connection.client.clear_keys();
@@ -1771,6 +1816,12 @@ mod target {
                     let now = clock_get()?;
                     wifi.complete(|op, answer| managed.wifi.answered(op, answer, now));
                 }
+                if bits & VOLUME_READY != 0
+                    && let (Some(sound), Some(managed)) =
+                        (sound.as_ref(), pixels.managed.as_deref_mut())
+                {
+                    managed.volume.answered(sound.state());
+                }
                 if bits & INSTALLED_READY != 0
                     && let Some(installed) = installed.as_mut()
                 {
@@ -2037,7 +2088,7 @@ mod target {
                         let (rects, deadline) = managed.desktop.sync_autohide(
                             maximized,
                             menu_open,
-                            managed.wifi.is_open(),
+                            managed.wifi.is_open() || managed.volume.is_open(),
                             clock_get()?,
                         );
                         managed.autohide_deadline = deadline;
@@ -3743,6 +3794,9 @@ mod target {
         wifi: WifiPanel,
         /// Where it is on screen.
         wifi_drawn: Option<Rect>,
+        /// The volume under the loudspeaker, and where that is on screen.
+        volume: VolumePanel,
+        volume_drawn: Option<Rect>,
     }
 
     impl Managed {
@@ -3865,10 +3919,40 @@ mod target {
                 .place(self.desktop.rect(TrayId), self.desktop.output())
         }
 
+        fn volume_place(&self) -> Option<Rect> {
+            self.volume
+                .place(self.desktop.rect(TrayId), self.desktop.output())
+        }
+
+        /// `gui-volume: <the icon's x> <y> <sign> <percent> <the slider's left> <right> <y> <the button's x> <y>`: zeros for what
+        /// does not show (`tests/sound_panel.py`).
+        #[cfg(feature = "test-menu-trace")]
+        fn trace_volume(&self, place: Option<Rect>) {
+            let Rect(x, y, ..) = self.desktop.rect(TrayId);
+            let Rect(x, y, ..) = super::tray::rect(2, x, y).unwrap_or(Rect(0, 0, 0, 0));
+            let nowhere = Rect(0, 0, 0, 0);
+            let slider = place.and_then(|place| self.volume.slider(place));
+            let Rect(left, top, width, height) = slider.map_or(nowhere, |slider| slider.0);
+            let switch = place.and_then(|place| self.volume.switch(place));
+            let Rect(bx, by, bw, bh) = switch.map_or(nowhere, |switch| switch.0);
+            super::input::trace_line(format_args!(
+                "gui-volume: {} {} {:?} {} {left} {} {} {} {}",
+                x + 8,
+                y + 8,
+                self.volume.sign(),
+                self.volume.volume().map_or(0, |volume| volume.percent),
+                left + width,
+                top + height / 2,
+                bx + bw / 2,
+                by + bh / 2
+            ));
+        }
+
         fn title_hover(&self) -> Option<(usize, u32, Rect)> {
             let hover = self.layout.title_hover()?;
             if self.menu.as_ref().is_some_and(|menu| menu.visible)
                 || self.wifi.is_open()
+                || self.volume.is_open()
                 || (self.desktop.covers(self.layout.cursor()) && !self.on_dialog())
             {
                 return None;
@@ -3956,8 +4040,9 @@ mod target {
                 self.pointer.reset();
             }
             let at = |slot: usize| self.layout.relative(slot).map(|(x, y)| At { slot, x, y });
-            let menu_open =
-                self.wifi.is_open() || self.menu.as_ref().is_some_and(|menu| menu.visible);
+            let menu_open = self.wifi.is_open()
+                || self.volume.is_open()
+                || self.menu.as_ref().is_some_and(|menu| menu.visible);
             let under = self
                 .layout
                 .content_under()
@@ -4492,6 +4577,9 @@ mod target {
                     }
                     super::wifi_paint::draw(display, &managed.wifi, place)?;
                 }
+                if let Some(place) = managed.volume_place() {
+                    super::volume_paint::draw(display, &managed.volume, place)?;
+                }
                 if let Some(panel) = managed.trial.as_ref() {
                     draw_trial(display, panel)?;
                 }
@@ -4984,6 +5072,44 @@ mod target {
                 }
             }
             Ok(deadline)
+        }
+
+        /// Tell the sound service what the user chose, and show what changed.
+        fn sync_volume(
+            &mut self,
+            worker: Option<&VolumeWorker>,
+            secure_attention: bool,
+        ) -> Result<(), Error> {
+            let Some(managed) = self.managed.as_deref_mut() else {
+                return Ok(());
+            };
+            if secure_attention {
+                // Leaving that view paints everything.
+                managed.volume.interrupt();
+                return Ok(());
+            }
+            if managed.layout.fullscreen_top().is_some() {
+                managed.volume.close();
+            }
+            let place = managed.volume_place();
+            managed.volume.follow(place, managed.layout.cursor());
+            if let Some(volume) = managed.volume.next()
+                && let Some(worker) = worker
+            {
+                worker.set(volume);
+            }
+            if managed.volume.take_changed() {
+                let place = managed.volume_place();
+                let old = core::mem::replace(&mut managed.volume_drawn, place);
+                let tray = managed.desktop.set_sound(managed.volume.sign());
+                #[cfg(feature = "test-menu-trace")]
+                managed.trace_volume(place);
+                let old = old.filter(|_| old != place);
+                for rect in [old, place, tray].into_iter().flatten() {
+                    self.repaint_managed(rect)?;
+                }
+            }
+            Ok(())
         }
 
         /// Hide the notice once its time is up, and say that an app starts when no other notice is in the way. Returns when
