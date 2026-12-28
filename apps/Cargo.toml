@@ -12,6 +12,7 @@ members = [
     "halo-deal",
     "ion-weave",
     "library",
+    "music-player",
     "picture-viewer",
     "settings",
     "usage",

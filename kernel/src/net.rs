@@ -169,11 +169,14 @@ pub fn client_grant() -> Option<Grant<'static>> {
     })
 }
 
-/// The network capability of one app, while it is being started: the app's own is derived from it.
+/// The capability for a service (the network, or sound) of one app, while the app is being started: its own is derived
+/// from this one.
 pub struct AppSender {
-    clients: TryArc<Endpoint>,
-    holder: &'static Table,
-    send: u32,
+    pub name: &'static str,
+    pub service: TryArc<Endpoint>,
+    pub rights: u32,
+    pub holder: &'static Table,
+    pub send: u32,
 }
 
 /// For an app whose manifest asks for `network` (ADR-0053): connections to the internet, not to the home network, and
@@ -185,15 +188,15 @@ pub fn app_grant() -> Option<AppSender> {
     service.apps += 1;
     let badge = APP | service.apps << RIGHTS_BITS | RIGHT_CONNECT;
     let send = service.holder.mint_badge(service.clients_root, rights::SEND, 0, badge).ok()?;
-    Some(AppSender { clients: service.clients.clone(), holder: service.holder, send })
+    Some(AppSender { name: CAP, service: service.clients.clone(), rights: rights::SEND, holder: service.holder, send })
 }
 
 impl AppSender {
     pub fn grant(&self) -> Grant<'static> {
         Grant {
-            name: CAP,
-            object: Object::Endpoint(self.clients.clone()),
-            rights: rights::SEND,
+            name: self.name,
+            object: Object::Endpoint(self.service.clone()),
+            rights: self.rights,
             under: Some((self.holder, self.send)),
             flags: 0,
         }

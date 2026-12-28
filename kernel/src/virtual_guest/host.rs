@@ -273,7 +273,31 @@ pub(crate) fn start_sound_at_boot() {
 /// For the shell and the desktop: they may play, and set the volume. `None` without a sound service.
 pub(crate) fn sound_grant() -> Option<Grant<'static>> {
     SOUND.lock().as_ref()?;
-    grant("sound", &SOUND, rights::SEND | rights::GRANT)
+    grant("sound", &SOUND, SOUND_RIGHTS)
+}
+
+/// A program sends its shared memory and its notification along.
+const SOUND_RIGHTS: u32 = rights::SEND | rights::GRANT;
+/// What the apps' senders are made from, and how many there have been.
+static SOUND_APPS: Mutex<Option<(&'static Table, u32, u64)>> = Mutex::new(None);
+
+/// For an app whose manifest asks for `sound`: it may play, and not set the volume. Its badge has a number of its own from
+/// bit 8 on, so the service counts its streams apart.
+pub(crate) fn app_sound() -> Option<crate::net::AppSender> {
+    /// `rights::PLAY` in user/sound-protocol.rs.
+    const PLAY: u64 = 1;
+    let service = SOUND.lock().as_ref()?.clone();
+    let mut apps = SOUND_APPS.lock();
+    if apps.is_none() {
+        let holder = Table::with_owner(0).ok()?;
+        let root = holder.insert_root(Object::Endpoint(service.clone()), SOUND_RIGHTS | rights::RECEIVE, 0).ok()?;
+        // Lives as long as the kernel, like the endpoint.
+        *apps = Some((Box::leak(Box::new(holder)), root, 0));
+    }
+    let (holder, root, count) = apps.as_mut()?;
+    *count += 1;
+    let send = holder.mint_badge(*root, SOUND_RIGHTS, 0, *count << 8 | PLAY).ok()?;
+    Some(crate::net::AppSender { name: "sound", service, rights: SOUND_RIGHTS, holder, send })
 }
 
 /// The sound guest: it gets the first sound controller that can be lent, and nothing else but the way to the sound service.

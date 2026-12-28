@@ -113,6 +113,13 @@ and sees no other file, so the decoders run in the app itself. Limits: files up 
 and 16,384 pixels a side. A double click in Files opens a picture here. Not yet: zoom, the next picture in the
 folder, turning a photo as its camera says, and other formats.
 
+### Music
+
+The first version exists (2026-12-28): `apps/music-player`. It plays one WAV or MP3 file that the user picks in the system's
+dialog or opens in Files, with a bar to go anywhere in it. Space pauses, the arrow keys go five seconds. The decoders run in the
+app itself, which has no network and sees no other file. The volume is the system's, in the panel. Not yet: a list of songs or
+the next file in the folder, names and pictures from the file, more than two channels, and other formats.
+
 ### Text editor
 
 Tabs are the key requirement (John). Notepad++ is the model for features only: it is GPL-3.0
