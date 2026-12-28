@@ -268,6 +268,54 @@ to be remembered. It also searches again and disconnects. Hidden networks, and f
   The first pings after joining took 150 to 800 ms. The guest now turns the card's power saving off, and 23 of 24 pings
   took 9 ms, one 210 ms. That costs battery, and there is no setting for it yet (DOS-249, #774).
 
+## Sound
+
+**Begun:** a second guest that plays on the computer's built-in sound controller. It works in plain QEMU, with the kind of
+controller that QEMU imitates. Toren does not start it yet, cannot lend a sound controller, and no image has it. The plan is
+ADR-0071, still a proposal ([#1065](https://github.com/PsychoTed/Toren-OS/pull/1065)).
+
+It is a guest of its own because it can hear the microphone: its Linux is built without any network (`sound.config`), and the
+network guest's has no sound. The program (`tools/driver-vm/sound`) opens the playback device only.
+
+```text
+sound controller -- snd_hda_intel -- program -- virtio port `sound` | Toren -- user/sound-link.rs
+                                                              guest | Toren
+```
+
+* **Toren sends whole periods,** 48000 frames a second, two channels of 16 bits. The guest reports each period that the controller has
+  played, and Toren sends one more for each report, so that sound never piles up. A period that has not come in time is silent.
+* **The guest is driven by the controller's interrupt,** never by its own clock, which can be late (ADR-0044).
+* **Every report says how late the program was:** how many frames the controller had gone on since the period ended. That is the whole way
+  from interrupt to program, measured with the controller's own clock. Reports also count the times that the sound broke off.
+* **Volume:** drivers start silent. The program turns on the outputs that it knows by name, the master volume at three quarters of its range, and leaves
+  everything else alone, such as the switches that play the microphone in the loudspeakers.
+
+| Kind | Linux driver | Tried |
+|---|---|---|
+| HD Audio, built into most PCs since about 2005 | `snd_hda_intel`, with the codecs of Realtek, Conexant, IDT, Analog Devices, VIA, C-Media, Cirrus, Senary and Creative's CA0110 | in QEMU |
+| AC'97, the kind before it | `snd_intel8x0` | in QEMU |
+
+Not in it: sound over HDMI (it needs the graphics driver), laptops whose loudspeakers hang on Intel's signal processor or on SoundWire, and USB.
+
+**Size** (2026-12-27): kernel 1.5 MB and RAM disk 0.2 MB, so 1.7 MB on an ISO of about 130 MB. AC'97 is 0.03 MB of it.
+
+In QEMU without hardware virtualization the program ran 0.5 to 0.7 ms after the interrupt on average, and up to 5 ms. Periods of 5 ms and more held;
+1.33 ms did not, there or in the imitated controller. **None of this says anything about a real computer.**
+
+### What lending a sound controller needs
+
+Read from Linux's driver (6.18.70), for the step in `vm-host` and the kernel. The guest never reaches the real configuration, and this driver
+expects to:
+
+* **Snooping.** The driver turns off the bit that lets Intel's controllers pass by the CPU's caches (`0x78`, bit 11), and turns snooping on for AMD's
+  (`0x42`). In the guest these writes go nowhere, so the kernel has to do them on the real controller, or old memory may be played.
+* **The imitated capabilities are in the way.** `vm-host` puts MSI at `0x40` to `0x4f`, where the driver changes registers of the maker's own (`0x42`, `0x44`,
+  `0x48`). On AMD the write to `0x42` clears the bit that turns MSI on. Today it comes before Linux sets that bit, which is luck. For sound the
+  capabilities belong elsewhere.
+* **The class is not always `0x0403`.** Controllers with a signal processor can say `0x0401`, and so does AC'97.
+* **AC'97 has only the old interrupt line,** and Toren lends nothing without MSI. The driver is in the guest, but no real AC'97 controller can be lent
+  until that changes. Computers that have one are mostly older than virtualization, too.
+
 ## The guest image
 
 The recipe is in [`tools/driver-vm`](../tools/driver-vm/README.md): configuration, init program and build
