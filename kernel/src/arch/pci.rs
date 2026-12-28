@@ -3650,7 +3650,15 @@ fn halt_assigned(class: DriverClass, device: &Device, function: &Function, acces
             }).is_ok(),
         // The kernel does not know how. It is always reset, once its accesses have been turned off.
         #[cfg(target_arch = "x86_64")]
-        DriverClass::Lent | DriverClass::Sound => true,
+        DriverClass::Lent => true,
+        // Its reset comes afterwards, and is what decides.
+        #[cfg(target_arch = "x86_64")]
+        DriverClass::Sound => {
+            if let Some(span) = function.bars[0].and_then(register_span) {
+                quiet_streams(span.start);
+            }
+            true
+        }
     }
 }
 
@@ -3715,6 +3723,7 @@ fn stop_sound(function: &Function) -> Result<(), Step> {
     let config = function.config;
     let registers = function.bars[0].and_then(register_span).map(|span| span.start)
         .filter(|start| start.is_multiple_of(PAGE_SIZE)).ok_or(Step::Damaged)?;
+    quiet_streams(registers);
     stop_card(config, Some(Chip::Sound(registers)))?;
     let switches: &[(usize, u16, u16)] = if function.vendor == 0x8086 { &[(0x44, 7, 0), (0x78, 1 << 11, 0)] } else { &[(0x42, 7, 2)] };
     let seen = with_pci_alias(config, AliasAccess::Wait(RETIRE_ALIAS_TIMEOUT_NS), || {
@@ -3790,6 +3799,58 @@ fn restart_chip(registers: u64) -> Result<(), Step> {
         }
     }
     Err(Step::ChipKept)
+}
+
+/// Stop a sound controller's streams, command rings and position reports, while it may still read memory. They have to stand
+/// still before its reset. An Asus GL753VD whose stream ran into both that and the end of its accesses went on asking for
+/// address 0 afterwards, and the IOMMU stopped those reads.
+///
+/// Intel High Definition Audio Specification 1.0a, chapter 3.3 (registers), and 3.3.7 for the order.
+#[cfg(target_arch = "x86_64")]
+fn quiet_streams(registers: u64) {
+    const CAPABILITIES: usize = 0x00;
+    const CONTROL: usize = 0x08;
+    const INTERRUPTS: usize = 0x20;
+    const COMMANDS: usize = 0x4c;
+    const ANSWERS: usize = 0x5c;
+    const POSITIONS: usize = 0x70;
+    const STREAMS: usize = 0x80;
+    const RUNS: u8 = 1 << 1;
+    /// The specification gives a stream 40 microseconds.
+    const PATIENCE_NS: u64 = 2_000_000;
+    let quiet = with_pci_alias(registers, AliasAccess::Wait(RETIRE_ALIAS_TIMEOUT_NS), || {
+        let word = |at: usize| core::ptr::without_provenance_mut::<u32>(PROBE_VA as usize + at);
+        let byte = |at: usize| core::ptr::without_provenance_mut::<u8>(PROBE_VA as usize + at);
+        // SAFETY: the controller's first page of registers is behind the alias, which is held, and nobody else uses the
+        // controller. The last of at most 61 streams ends at 0x820.
+        unsafe {
+            let control = word(CONTROL).read_volatile();
+            // In reset already, or gone.
+            if control & 1 == 0 || control == u32::MAX {
+                return true;
+            }
+            let has = word(CAPABILITIES).read_volatile() as usize;
+            let streams = (has >> 12 & 0xf) + (has >> 8 & 0xf) + (has >> 3 & 0x1f);
+            let engines = || [COMMANDS, ANSWERS].into_iter().chain((0..streams).map(|at| STREAMS + at * 0x20));
+            word(INTERRUPTS).write_volatile(0);
+            for at in engines() {
+                byte(at).write_volatile(byte(at).read_volatile() & !RUNS);
+            }
+            word(POSITIONS).write_volatile(0);
+            let deadline = super::monotonic_ns().saturating_add(PATIENCE_NS);
+            while engines().any(|at| byte(at).read_volatile() & RUNS != 0) {
+                if super::monotonic_ns() >= deadline {
+                    return false;
+                }
+                super::smp_poll();
+                core::hint::spin_loop();
+            }
+            true
+        }
+    });
+    if !matches!(quiet, Ok(true)) {
+        crate::hwlog!("PCI: a sound controller's streams did not stop by themselves");
+    }
 }
 
 /// A sound controller's own reset: Global Control (0x08), bit 0, as 0. Every stream has then stopped.

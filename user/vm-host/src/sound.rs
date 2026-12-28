@@ -12,6 +12,8 @@ const STEPS: usize = 4;
 const BUFFER: u32 = 2;
 /// The guest says something at least this often, or the stream has failed. Its first start takes a while.
 const SILENCE_NS: u64 = 60_000_000_000;
+/// What the guest gets for stopping the last stream before it is ended.
+const STOP_NS: u64 = 1_000_000_000;
 /// Lateness is counted in frames, up to 21 ms. More is counted as that, except for the mean and the worst.
 const LATE_MAX: usize = 1024;
 
@@ -139,7 +141,10 @@ impl Player {
     pub fn exchange(&mut self, port: &mut Port, ram: &mut impl Memory, now: u64) -> Option<News> {
         port.control(ram);
         let Some(format) = self.plan.steps.get(self.step).copied().flatten() else {
-            return Some(News::Done);
+            // The program stops the controller before it lets go of the pipe. Without that the last sound in the buffer
+            // is heard again and again until the kernel has taken the controller back.
+            let stopping = port.opened() && now.saturating_sub(self.heard) <= STOP_NS;
+            return (!stopping).then_some(News::Done);
         };
         if now.saturating_sub(self.heard) > SILENCE_NS {
             return Some(self.failed(port, format, 0, now));
@@ -359,6 +364,32 @@ mod tests {
             matches!(exchange(2 * SILENCE_NS + 2), Some(News::Failed(f, 0)) if f.period == 128)
         );
         assert_eq!(exchange(2 * SILENCE_NS + 3), Some(News::Done));
+    }
+
+    #[test]
+    fn the_last_stream_is_stopped_before_the_guest_ends() {
+        for lets_go in [true, false] {
+            let (mut player, mut guest) = player("1:480");
+            assert_eq!(player.exchange(&mut guest.port, &mut guest.ram, 0), None);
+            guest.open();
+            assert_eq!(player.exchange(&mut guest.port, &mut guest.ram, 0), None);
+            player.next(&mut guest.port, 10);
+            assert_eq!(player.exchange(&mut guest.port, &mut guest.ram, 11), None);
+            let end = if lets_go {
+                guest.close();
+                12
+            } else {
+                assert_eq!(
+                    player.exchange(&mut guest.port, &mut guest.ram, 10 + STOP_NS),
+                    None
+                );
+                11 + STOP_NS
+            };
+            assert_eq!(
+                player.exchange(&mut guest.port, &mut guest.ram, end),
+                Some(News::Done)
+            );
+        }
     }
 
     #[test]

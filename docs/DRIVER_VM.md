@@ -342,16 +342,23 @@ In QEMU without hardware virtualization the program ran 0.5 to 0.7 ms after the 
 in the buffer; a guest that is always too late gets a second more, and then the next one comes), and with `+THREADS` that many threads count for ever meanwhile. After each period length `vm-host` prints how many periods were
 played and missed, and the time from the controller's interrupt to the guest's program: mean, 99.9 % and worst.
 
-**First measured on 2026-12-28** on an Asus GL753VD with nothing else to do, a minute for each length. The tone was clean in all three:
+**First measured on 2026-12-28** on an Asus GL753VD, a minute for each length. Busy means seven of its eight threads. John heard a clean tone and
+clean music down to 5 ms.
 
-| Period | Played | Missed | Starved | Mean | 99.9 % | Worst |
+| Period | Computer | Played | Missed | Mean | 99.9 % | Worst |
 |---|---|---|---|---|---|---|
-| 21.33 ms | 2813 | 0 | 0 | 0.916 ms | 1.5 ms | 3.666 ms |
-| 10 ms | 6000 | 0 | 0 | 0.916 ms | 1.166 ms | 1.166 ms |
-| 5 ms | 12000 | 0 | 0 | 0.916 ms | 1.166 ms | 1.333 ms |
+| 21.33 ms | idle | 2813 | 0 | 0.916 ms | 1.5 ms | 3.666 ms |
+| 10 ms | idle | 6000 | 0 | 0.916 ms | 1.166 ms | 1.166 ms |
+| 5 ms | idle | 12000 | 0 | 0.916 ms | 1.166 ms | 1.333 ms |
+| 21.33 ms | busy, twice | 5626 | 1 | 0.92 to 0.95 ms | | |
+| 10 ms | busy, twice | 12000 | 0 | 0.916 ms | | |
+| 5 ms | busy, twice | 24000 | 0 | 0.91 ms | | |
+| 1.33 ms | busy, twice | 2326 | 2320 | 2.66 ms (one run) | | |
 
-At 1.33 ms there was a buzz and then ticks, and no result: the step had no time limit then. Not measured yet: with the other processors
-busy. In QEMU without hardware virtualization the mean was 0.5 to 0.6 ms, and 1.33 ms fails there too.
+* **5 ms works, 1.33 ms does not:** nearly every period is missed, and the controller is started again each time, which is heard as a buzz and ticks.
+  In QEMU without hardware virtualization 1.33 ms fails too.
+* **The one miss** came in the first step of one of the two busy runs. Why is not known.
+* Empty places were outside the photographs. Ten minutes at 5 ms have not been tried yet.
 
 ## The guest image
 

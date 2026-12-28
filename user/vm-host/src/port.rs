@@ -269,6 +269,10 @@ pub mod tests {
             self.say(1, PORT_OPEN, 1);
         }
 
+        pub fn close(&mut self) {
+            self.say(1, PORT_OPEN, 0);
+        }
+
         /// Offers a buffer for what comes from Toren, and answers where it is.
         pub fn room(&mut self) -> u64 {
             self.give(TO_GUEST, 0x400, true)

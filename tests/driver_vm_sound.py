@@ -41,7 +41,10 @@ def main():
         print(line)
     for what in missing:
         print(f"not seen: {what}")
-    return 1 if missing else 0
+    strays = re.findall(r"IOMMU: (?:stopped|0000).*", text)
+    for line in strays:
+        print(line)
+    return 1 if missing or strays else 0
 
 
 if __name__ == "__main__":
