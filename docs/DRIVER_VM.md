@@ -223,12 +223,20 @@ revision in `atl1c` wants to change a setting that it cannot reach). Nobody has 
 * **Cards that only have the old kind of interrupt** (Intel's `e1000`, Realtek's RTL8139, Atheros' `atl1e`): Toren needs MSI.
 * **Server cards above 10 Gbit.**
 
-**Built-in Wi-Fi** is lent when it is from Intel, Realtek or MediaTek. The guest has the drivers `iwlwifi`, `rtw88` (8723DE,
-8821CE, 8822BE, 8822CE), `mt76x2e` and `mt7921e`. Tried: Intel's 7265 in an Asus GL753VD, 2026-12-27.
+**Built-in Wi-Fi** is lent when it is from Intel, Realtek, MediaTek or Qualcomm Atheros. The guest has the drivers `iwlwifi`, `rtw88` (8723DE,
+8821CE, 8822BE, 8822CE), `mt76x2e`, `mt7921e`, `ath9k` (Atheros' Wi-Fi 4 cards) and `ath10k` (QCA6174, QCA9377 and others with Wi-Fi 5).
+Tried, each with the IOMMU on and off: Intel's 7265 in an Asus GL753VD and Realtek's 8723DE in an HP with AMD's E2-9000e, 2026-12-28. Of the Atheros cards nobody has tried any. Left out:
 
-**Firmware.** What wired cards and USB adapters need is in the guest's RAM disk. For built-in Wi-Fi it is 15 MB packed, for 40
+* **Qualcomm's Wi-Fi 6 and 7 (`ath11k`, `ath12k`):** the driver reads from the configuration where the card is to send its interrupts and tells
+  the card itself. The imitated configuration has another address than the real one.
+* **Broadcom (`brcmfmac`, `brcmsmac`):** the driver chooses which of the card's registers it sees by writing to the card's real configuration, which
+  the guest cannot reach.
+* **Atheros' oldest cards (`ath5k`):** the driver only uses the old kind of interrupt. `ath9k` does too unless told otherwise, so `vm-host` starts Linux with
+  `ath9k.use_msi=1`.
+
+**Firmware.** What wired cards and USB adapters need is in the guest's RAM disk. For built-in Wi-Fi it is 18 MB packed, for about 50
 kinds of cards, and does not fit into the guest's memory. So it stays outside, in the archive `driver-vm-firmware`: Intel's cards from
-the 1000 to the BE200, and MediaTek's MT7922. When a driver asks for a file that Linux does not find, the init program
+the 1000 to the BE200, MediaTek's MT7922, and what `ath10k` drives. When a driver asks for a file that Linux does not find, the init program
 (`init/src/firmware.rs`) asks for it by name through the virtio port `firmware`, `vm-host` (`src/firmware.rs`) sends it, and the init program
 unpacks it for the driver. Neither side has a list of cards. `vm-host` reads the archive where the boot loader put it, without a copy.
 
@@ -361,12 +369,12 @@ Measured on 2026-12-22:
 
 | Part | Size |
 |---|---|
-| Kernel with eight USB network drivers | 2.2 MB; 2.5 MB with four drivers for wired cards on PCI (2026-12-26); 2.7 MB with nine, nine more for wired adapters on USB; 2.9 MB with Wi-Fi on USB from Realtek and Ralink, and 3.2 MB with Wi-Fi on PCI from Intel, Realtek and MediaTek (2026-12-27) |
+| Kernel with eight USB network drivers | 2.2 MB; 2.5 MB with four drivers for wired cards on PCI (2026-12-26); 2.7 MB with nine, nine more for wired adapters on USB; 2.9 MB with Wi-Fi on USB from Realtek and Ralink, and 3.2 MB with Wi-Fi on PCI from Intel, Realtek and MediaTek (2026-12-27); 3.3 MB with Qualcomm Atheros (2026-12-28) |
 | RAM disk with the init program | 0.2 MB |
 | Wi-Fi login program, compressed | 2.4 MB, most of it unused parts of OpenSSL; can probably shrink |
 | Firmware those drivers can ask for, compressed | 1.9 MiB, without the Atheros file (not found in the maker's package) and the radio rules table |
 | **Guest for Wi-Fi on USB** | **about 7 MB**; 7.4 MB with the firmware of the Marvell, Realtek, Ralink and MediaTek cards that its drivers know (2026-12-27) |
-| Firmware for built-in Wi-Fi, outside the guest's memory | 15 MB on the image and in Toren's memory; the largest file is 2.4 MB unpacked |
+| Firmware for built-in Wi-Fi, outside the guest's memory | 18 MB on the image and in Toren's memory; the largest file is 2.4 MB unpacked |
 | Firmware for *all* Wi-Fi cards, whole Ubuntu packages | 195 MiB (Intel 97, Qualcomm 47, MediaTek 27, Broadcom 11, Marvell 7, Realtek 7) |
 
 So the first step costs the ISO almost nothing. The large number belongs to PCIe cards (step 8), and even

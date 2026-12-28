@@ -71,6 +71,8 @@ part() {
     part "Ralink's firmware" "$firmware/LICENCE.ralink-firmware.txt"
     cpio --quiet --extract --to-stdout LICENCE.iwlwifi_firmware <"$out/driver-vm-firmware" >"$work/intel-license"
     part "Intel's firmware for Wi-Fi" "$work/intel-license"
+    cpio --quiet --extract --to-stdout LICENSE.QualcommAtheros_ath10k <"$out/driver-vm-firmware" >"$work/qualcomm-license"
+    part "Qualcomm Atheros' firmware for Wi-Fi" "$work/qualcomm-license"
     part "MediaTek's firmware for MT7610 and MT7921" "$firmware/mediatek/LICENCE.mediatek"
 } >"$out/driver-vm-licenses.txt"
 (cd "$out" && sha256sum driver-vm-linux driver-vm-ramdisk driver-vm-firmware driver-vm-licenses.txt driver-vm-sources.tar >SHA256SUMS.txt)

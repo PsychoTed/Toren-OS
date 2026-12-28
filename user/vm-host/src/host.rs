@@ -447,8 +447,9 @@ fn host(
     };
     let (vm, khz) = Vm::create(creator, &regions, start).map_err(Failure::Create)?;
     // `earlycon` shows what goes wrong before Linux has its console. Without the clock's speed Linux measures it against a timer chip that is not there.
+    // Atheros' older Wi-Fi cards use the old kind of interrupt if they are not told otherwise.
     let command_line = Text::<512>::new(format_args!(
-        "earlycon=uart8250,io,0x3f8 console=ttyS0 panic=-1 tsc=reliable tsc_early_khz={khz} {CARDS}"
+        "earlycon=uart8250,io,0x3f8 console=ttyS0 panic=-1 tsc=reliable tsc_early_khz={khz} ath9k.use_msi=1 {CARDS}"
     ));
     boot::load(
         &mut ram,
