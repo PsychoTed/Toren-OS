@@ -30,14 +30,14 @@ ROW = re.compile(rb"gui-wifi-row: (\d+) (\d+) (\S+) ([^\r\n]*)")
 BUTTON = re.compile(rb"gui-wifi-button: (\d+) (\d+) (\S+)")
 
 
-def image(root, linux, ramdisk, work):
+def image(root, linux, ramdisk, work, names="driver-vm-"):
     """The ordinary system with the guest of the test in it."""
     tree, iso = work / "iso", work / "toren.iso"
     shutil.rmtree(tree, ignore_errors=True)
     shutil.copytree(root, tree)
     programs = tree / "boot/user"
-    shutil.copy(linux, programs / "driver-vm-linux")
-    shutil.copy(ramdisk, programs / "driver-vm-ramdisk")
+    shutil.copy(linux, programs / f"{names}linux")
+    shutil.copy(ramdisk, programs / f"{names}ramdisk")
     entry = ["timeout: 0", "", "/Toren OS (test)", "    protocol: limine", "    path: boot():/boot/kernel",
              "    kaslr: yes", "    cmdline: lang=en keymap=us"]
     entry += [f"    module_path: boot():/boot/user/{file.name}" for file in sorted(programs.iterdir()) if file.is_file()]

@@ -1129,6 +1129,7 @@ only the workflow `driver-vm` runs it on GitHub. QEMU does not show real resets 
 `make test-driver-vm-sound` does the same for a sound controller and its guest (ADR-0071): `driver-vm-sound-*` listens to QEMU's recording of a tone and waits
 until Toren has the controller back, `driver-vm-sound-play-*` types `sound` into the shell, which plays through the sound service, `driver-vm-lend-sound-*` kills `vm-host` four times while it plays, and `driver-vm-refused-sound-no-iommu` checks that nobody gets
 the controller without an IOMMU. In `driver-vm-attack-sound-iommu-intel` the attacking guest has it instead.
+`make test-sound-panel` sets the volume on the desktop with the same guest (`tests/sound_panel.py`): slider, switch and keys, and what a terminal sets.
 
 The case `driver-vm-usb` runs the same script: there the adapter must reach Toren through Linux in the driver VM, on AMD
 virtualization that QEMU emulates. In `driver-vm-restart` the kernel kills `vm-host` four times (`tests/driver_vm_restart.py`): three times Toren

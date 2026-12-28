@@ -138,3 +138,11 @@ wifi-row-joined = Connecté
 wifi-row-known = Mémorisé
 wifi-row-open = Ouvert
 wifi-row-other = Impossible
+
+# The panel under the loudspeaker.
+volume-title = Son
+volume-now = Volume
+volume-off = Le son est coupé
+volume-none = Aucune carte son utilisable
+volume-turn-off = Couper le son (Entrée)
+volume-turn-on = Activer le son (Entrée)

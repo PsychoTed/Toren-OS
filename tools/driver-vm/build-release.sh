@@ -1,6 +1,7 @@
 #!/bin/sh
 # build-release.sh WORK OUT: the guest that a Toren image carries, and what must go with it when it is handed out.
-# Into OUT: `driver-vm-linux`, `driver-vm-ramdisk`, `driver-vm-firmware`, `driver-vm-licenses.txt` and `driver-vm-sources.tar`, which has
+# Into OUT: `driver-vm-linux`, `driver-vm-ramdisk`, `driver-vm-firmware`, the guest for sound (`driver-vm-sound-linux` and
+# `driver-vm-sound-ramdisk`), `driver-vm-licenses.txt` and `driver-vm-sources.tar`, which has
 # the source of every part with a license that asks for it, and our build scripts. WORK keeps the parts, for the tests.
 # Downloads about 300 MB. Run on Ubuntu: the login program is linked with its libnl, OpenSSL and C library, whose
 # source comes from Ubuntu in exactly the version installed here.
@@ -16,6 +17,9 @@ work=$(realpath "$1") out=$(realpath "$2")
 "$here/build-initramfs.sh" "$work/initramfs.gz" "$work/login/wpa_supplicant" "$work/firmware"
 cp "$work/guest/arch/x86/boot/bzImage" "$out/driver-vm-linux"
 cp "$work/initramfs.gz" "$out/driver-vm-ramdisk"
+"$here/build-kernel.sh" "$work/linux" "$work/sound-guest" sound
+GUEST=sound "$here/build-initramfs.sh" "$out/driver-vm-sound-ramdisk"
+cp "$work/sound-guest/arch/x86/boot/bzImage" "$out/driver-vm-sound-linux"
 
 sources=$work/sources
 rm -rf "$sources"
@@ -23,6 +27,7 @@ mkdir -p "$sources/libraries"
 ln "$work/linux.tar.gz" "$sources/linux.tar.gz"
 ln "$work/login/source.tar.xz" "$sources/wpa_supplicant.tar.xz"
 ln "$work/guest/.config" "$sources/linux.config"
+ln "$work/sound-guest/.config" "$sources/linux-sound.config"
 mkdir "$sources/driver-vm"
 (cd "$here" && tar -c --exclude=target .) | tar -x -C "$sources/driver-vm"
 # Lists of source packages, apart from this machine's own. apt checks Ubuntu's signature.
@@ -61,7 +66,7 @@ part() {
     for library in $libraries; do part "$library" "/usr/share/doc/$library/copyright"; done
     part "LGPL 2.1 (libnl and the C library)" /usr/share/common-licenses/LGPL-2.1
     part "Apache 2.0 (OpenSSL)" /usr/share/common-licenses/Apache-2.0
-    part "MIT (the Rust standard library, the crate libc and our init program)" "$rust/licenses/MIT.txt"
+    part "MIT (the Rust standard library, the crate libc and our init programs)" "$rust/licenses/MIT.txt"
     part "MIT (the crate ruzstd)" "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/ruzstd-0.9.1/LICENSE
     firmware=$work/firmware/lib/firmware
     part "Marvell's firmware" "$firmware/mrvl/LICENCE.Marvell"
@@ -80,5 +85,5 @@ part() {
     part "Cypress' firmware for Broadcom's Wi-Fi" "$work/cypress-license"
     part "MediaTek's firmware for MT7610 and MT7921" "$firmware/mediatek/LICENCE.mediatek"
 } >"$out/driver-vm-licenses.txt"
-(cd "$out" && sha256sum driver-vm-linux driver-vm-ramdisk driver-vm-firmware driver-vm-licenses.txt driver-vm-sources.tar >SHA256SUMS.txt)
+(cd "$out" && sha256sum driver-vm-linux driver-vm-ramdisk driver-vm-firmware driver-vm-sound-linux driver-vm-sound-ramdisk driver-vm-licenses.txt driver-vm-sources.tar >SHA256SUMS.txt)
 ls -l "$out"

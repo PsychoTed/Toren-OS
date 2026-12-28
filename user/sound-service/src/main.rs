@@ -2,7 +2,7 @@
 //! The sound service (ADR-0071, docs/SOUND.md): mixes what the programs play, sets the volume, and gives the result to
 //! whatever has the sound controller.
 //!
-//! It has no device, no files, no network and no heap.
+//! It has no device, no files, no network and no heap, and can only read the settings.
 
 #![cfg_attr(target_os = "none", no_std)]
 #![cfg_attr(target_os = "none", no_main)]
