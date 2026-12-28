@@ -1706,3 +1706,23 @@ fn another_scale_is_told_and_the_last_picture_drawn_again() {
     s.client.show_again(&mut s.log, 999);
     assert_eq!(s.lines(), [""; 0]);
 }
+
+#[test]
+fn the_screen_has_a_name_from_version_4_on() {
+    const FIRST: u32 = 60;
+    let mut s = Session::with_window();
+    let expected: [&[u32]; 4] = [&[0, 1], &[0, 1, 3, 2], &[0, 1, 3, 2], &[0, 1, 4, 5, 3, 2]];
+    for (object, (version, expected)) in (FIRST..).zip((1..).zip(expected)) {
+        let bind = |e: &mut Event<'_>| {
+            e.uint(3);
+            e.string("wl_output");
+            e.uint(version);
+            e.uint(object);
+        };
+        s.try_send(REGISTRY, 0, bind).unwrap();
+        let events = s.events();
+        assert!(events.iter().all(|(told, ..)| *told == object));
+        let events: Vec<_> = events.iter().map(|(_, event, _)| *event).collect();
+        assert_eq!(events, expected, "version {version}");
+    }
+}
