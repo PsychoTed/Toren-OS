@@ -20,6 +20,7 @@ theme-night = Natt
 theme-day = Dag
 theme-high-contrast = Hög kontrast
 import = Importera ett tema...
+import-hint = Lägg till ett tema från en fil.
 importing = Kontrollerar temafilen...
 imported = { $name } är tillagt. Tryck på det för att prova.
 import-exists = { $name } finns redan. Inget ändrades.

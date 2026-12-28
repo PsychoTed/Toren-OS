@@ -164,7 +164,8 @@ pub mod scancode;
 pub use timer::{MIN_PERIOD, Timer, after, every, stopwatch};
 pub use toren_keymap::{Key, KeyEvent, Layout, Modifiers, Named};
 pub use view::{
-    Align, Element, Length, SemanticRole, TextSize, button, checkbox, column, grid, label, row,
+    Align, Element, Length, SemanticRole, TextSize, button, checkbox, column, divider, grid, label,
+    row,
 };
 
 use crate::{Size, WindowState};
