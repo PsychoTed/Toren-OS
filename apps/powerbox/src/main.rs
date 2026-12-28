@@ -33,6 +33,9 @@ mod tests;
 /// Where a dialog opens: the user's folder, else the root.
 #[cfg(any(target_os = "none", test))]
 const START: &[u8] = appdata::HOME;
+/// The same for installed apps, most of which come from Windows or another Linux, where it is so.
+#[cfg(target_os = "none")]
+const START_INSTALLED: &[u8] = b"/user/Documents";
 
 /// Message IDs from `i18n/en.ftl`.
 #[cfg(any(target_os = "none", test))]

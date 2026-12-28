@@ -17,4 +17,7 @@ strip = true
 codegen-units = 1
 overflow-checks = true
 
+[profile.dev]
+panic = "abort"
+
 [workspace]

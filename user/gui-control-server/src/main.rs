@@ -3454,9 +3454,11 @@ mod target {
             let id = self.started.app(slot).filter(|id| id.contains('.'));
             let id = id.unwrap_or_default();
             let apps = self.menu.as_ref().map(|menu| menu.apps);
-            // One that was removed runs on, but is not in the menu any more.
+            // One that was removed runs on, but is not in the menu any more. A Windows program without an installer never was: it
+            // is called as its file was.
             let name = apps.and_then(|apps| Some(apps.name(apps.find(id)?)));
-            (id, name.unwrap_or(id))
+            let own = id.strip_prefix(toren_gui_proto::installed::WINDOWS);
+            (id, name.or(own).unwrap_or(id))
         }
 
         /// Give the windows of installed apps their icons in the dock. True: some got one.
