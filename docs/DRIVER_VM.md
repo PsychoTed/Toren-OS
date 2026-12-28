@@ -181,16 +181,17 @@ work or is left out:
 
 ## Network cards on PCI
 
-Where an IOMMU checks both memory and interrupts, the kernel lends the first wired network card that qualifies to the guest,
+Where an IOMMU checks both memory and interrupts, the kernel lends the network cards that qualify to the guest, up to four,
 and the guest starts at boot with its 64 MiB ([ADR-0067](adr/0067-lending-a-network-card-to-the-driver-vm.md)).
 
 * **Linux uses the card's registers directly.** The card reaches the guest's memory at the guest's addresses, and nothing else.
 * **Linux never sees the card's real configuration.** `vm-host` imitates a small PCI bus with a host bridge and the card
-  (`user/vm-host/src/pci.rs`); what Linux writes there changes the imitation only. The kernel catches the card's interrupt, and `vm-host` passes
+  (`user/vm-host/src/pci.rs`), or the cards; what Linux writes there changes the imitation only. The kernel catches the card's interrupt, and `vm-host` passes
   it on with the number that Linux chose.
-* **The card is reset** before Linux gets it and when Linux is gone, by itself or, when it cannot (Realtek), through the port that it alone is behind. If a Realtek card ignores that,
-  its own command stops it, and what a guest loaded into the chip stays until the computer restarts ([ADR-0067](adr/0067-lending-a-network-card-to-the-driver-vm.md), section 4). The guest's memory is held until then, whatever becomes of `vm-host`.
-* **Nothing that the card can reach without passing the IOMMU is in use meanwhile,** and the other way round.
+* **The card is reset** before Linux gets it and when Linux is gone, by itself or, when it cannot, through the port that it alone is behind. A card that ignores that or has no such port
+  is only stopped, and what a guest loaded into it stays until the computer is switched off ([ADR-0067](adr/0067-lending-a-network-card-to-the-driver-vm.md), section 4). The guest's memory is held until then, whatever becomes of `vm-host`.
+* **Nothing that the card can reach without passing the IOMMU is in use meanwhile,** and the other way round. Other lent cards are
+  the exception: the same Linux has them.
 * `hwinfo` says why a card is not lent, and the log which device is in the way. If the reset failed, `log hw all` has the card's registers
   from before and after it.
 * A network card that nobody else has is used like the one on USB: the same frames, the same link to `net-service`.
@@ -213,9 +214,14 @@ revision in `atl1c` wants to change a setting that it cannot reach). Nobody has 
 * **Cards that only have the old kind of interrupt** (Intel's `e1000`, Realtek's RTL8139, Atheros' `atl1e`): Toren needs MSI.
 * **Server cards above 10 Gbit.**
 
-**Built-in Wi-Fi is not lent yet.** The guest has the drivers for Intel (`iwlwifi`), Realtek (`rtw88`) and MediaTek (`mt76x2e`, `mt7921e`), and
-firmware for Intel's 7265, for Realtek's cards, and for MediaTek's MT7612 and MT7921. All of Intel's firmware up to Wi-Fi 6 is 12.5 MB
-packed and 30 MB unpacked: more than fits into the guest beside the rest, so it has to get only what the card in the computer needs.
+**Built-in Wi-Fi** is lent when it is from Intel, Realtek or MediaTek. The guest has the drivers `iwlwifi`, `rtw88` (8723DE,
+8821CE, 8822BE, 8822CE), `mt76x2e` and `mt7921e`. Tried: Intel's 7265 in an Asus GL753VD, 2026-12-27.
+
+**Firmware.** What wired cards and USB adapters need is in the guest's RAM disk. For built-in Wi-Fi it is 15 MB packed, for 40
+kinds of cards, and does not fit into the guest's memory. So it stays outside, in the archive `driver-vm-firmware`: Intel's cards from
+the 1000 to the BE200, and MediaTek's MT7922. When a driver asks for a file that Linux does not find, the init program
+(`init/src/firmware.rs`) asks for it by name through the virtio port `firmware`, `vm-host` (`src/firmware.rs`) sends it, and the init program
+unpacks it for the driver. Neither side has a list of cards. `vm-host` reads the archive where the boot loader put it, without a copy.
 
 **With several cards** Linux passes on the frames of one: a wired one with a cable, then a Wi-Fi card that has joined a network, then the others. Of equal
 ones it keeps the one it has. Of several Wi-Fi cards only the one it has had the longest joins networks; the others are left
@@ -302,7 +308,8 @@ Measured on 2026-12-22:
 | RAM disk with the init program | 0.2 MB |
 | Wi-Fi login program, compressed | 2.4 MB, most of it unused parts of OpenSSL; can probably shrink |
 | Firmware those drivers can ask for, compressed | 1.9 MiB, without the Atheros file (not found in the maker's package) and the radio rules table |
-| **Guest for Wi-Fi on USB** | **about 7 MB**; 8.3 MB with the firmware of the Marvell, Realtek, Ralink and MediaTek cards that its drivers know, and Intel's 7265 (5.0 MB unpacked, 2026-12-27) |
+| **Guest for Wi-Fi on USB** | **about 7 MB**; 7.4 MB with the firmware of the Marvell, Realtek, Ralink and MediaTek cards that its drivers know (2026-12-27) |
+| Firmware for built-in Wi-Fi, outside the guest's memory | 15 MB on the image and in Toren's memory; the largest file is 2.4 MB unpacked |
 | Firmware for *all* Wi-Fi cards, whole Ubuntu packages | 195 MiB (Intel 97, Qualcomm 47, MediaTek 27, Broadcom 11, Marvell 7, Realtek 7) |
 
 So the first step costs the ISO almost nothing. The large number belongs to PCIe cards (step 8), and even

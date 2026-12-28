@@ -16,6 +16,8 @@ mod boot;
 mod console;
 #[cfg(any(test, target_os = "none"))]
 mod devices;
+#[cfg(any(test, target_os = "none"))]
+mod firmware;
 #[cfg(target_os = "none")]
 mod host;
 #[cfg(any(test, target_os = "none"))]

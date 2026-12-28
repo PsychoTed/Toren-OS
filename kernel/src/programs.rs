@@ -128,6 +128,7 @@ pub struct Grant<'a> {
 pub struct BootModuleGrant<'a> {
     name: &'a str,
     bytes: &'static [u8],
+    in_place: bool,
 }
 
 impl<'a> BootModuleGrant<'a> {
@@ -140,7 +141,13 @@ impl<'a> BootModuleGrant<'a> {
         if matches.next().is_some() || bytes.is_empty() || bytes.len() > max_bytes {
             return None;
         }
-        Some(Self { name, bytes })
+        Some(Self { name, bytes, in_place: false })
+    }
+
+    /// The recipient maps a large file where the boot loader put it, instead of a copy. `None` unless the file fills its
+    /// last page: what lies behind it there is nobody's business.
+    pub fn in_place(self) -> Option<Self> {
+        (self.bytes.len() as u64).is_multiple_of(PAGE_SIZE).then_some(Self { in_place: true, ..self })
     }
 
     /// Exact file length, excluding the zero padding in the mapped object.
@@ -152,6 +159,14 @@ impl<'a> BootModuleGrant<'a> {
     pub(crate) fn install(&self, process: &Process) -> Result<u32, SpawnError> {
         use crate::cap::rights;
         let pages = self.bytes.len().div_ceil(PAGE_SIZE as usize) as u64;
+        if self.in_place {
+            // Like the screen's memory: charged to nobody and never freed. The kernel never writes to a boot module.
+            let phys = self.bytes.as_ptr() as u64 - crate::mm::hhdm_offset();
+            let object = crate::mm::memobj::MemObject::device(phys, pages, crate::mm::CacheMode::WriteBack)
+                .ok_or(SpawnError::NoMemory)?;
+            return process.caps().insert_root(Object::Memory(object), rights::READ | rights::MAP, 0)
+                .map_err(|_| SpawnError::NoMemory);
+        }
         // Leave space for the startup page and up to three intermediate
         // page tables. The startup block is installed after its handles.
         let limit = process.page_limit() - 4;

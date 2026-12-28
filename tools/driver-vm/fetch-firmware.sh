@@ -1,15 +1,17 @@
 #!/bin/sh
-# fetch-firmware.sh OUT: the firmware that the guest's cards load, unmodified, with its licenses, into OUT/lib/firmware.
+# fetch-firmware.sh OUT ARCHIVE: the firmware that the guest's cards load, unmodified, with its licenses. Into OUT/lib/firmware
+# what goes into the RAM disk, and into ARCHIVE what Toren hands over when Linux asks for it (user/vm-host/src/firmware.rs).
 # From Ubuntu's packages of linux-firmware. Everything that the drivers in wifi-usb.config and pci.config ask for and
-# that Ubuntu has: Atheros' files for ath9k_htc are in no package. Of what wifi-pci.config asks for, Intel's 7265 and what
-# the USB adapters have too: all of it would not fit into the guest's memory.
+# that Ubuntu has: Atheros' files for ath9k_htc are in no package. What only the drivers in wifi-pci.config ask for is in the
+# archive: all of it would not fit into the guest's memory.
 set -eu
 version=20260319.git217ca6e4
 mkdir -p "$1"
-out=$(realpath "$1")
+out=$(realpath "$1") archive=$(realpath "$2")
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 rm -rf "$out/lib"
+mkdir "$work/later"
 
 # fetch MAKER REVISION SHA256: the package of that maker's firmware, unpacked in $work/files.
 fetch() {
@@ -28,6 +30,16 @@ take() {
     for file in "$@"; do
         # Through a pipe, because some are links.
         zstd --quiet --decompress <"$work/files/usr/lib/firmware/$directory/$file.zst" >"$out/lib/firmware/$directory/$file"
+    done
+}
+# later DIRECTORY FILE...: the same for the archive, where they stay as Ubuntu packs them.
+later() {
+    mkdir -p "$work/later/$1"
+    directory=$1
+    shift
+    for file in "$@"; do
+        zstd --quiet --test <"$work/files/usr/lib/firmware/$directory/$file.zst"
+        cp -L "$work/files/usr/lib/firmware/$directory/$file.zst" "$work/later/$directory/$file.zst"
     done
 }
 # license NAME DIRECTORY: the terms want it next to the files, wherever they go.
@@ -63,10 +75,24 @@ take . rt2870.bin
 license LICENCE.ralink-firmware.txt .
 take mediatek mt7610u.bin WIFI_RAM_CODE_MT7961_1.bin WIFI_MT7961_patch_mcu_1_2_hdr.bin
 license LICENCE.mediatek mediatek
+# MT7922, built in.
+later mediatek WIFI_RAM_CODE_MT7922_1.bin WIFI_MT7922_patch_mcu_1_1_hdr.bin
+cp "$out/lib/firmware/mediatek/LICENCE.mediatek" "$work/later/"
 
-# Built-in Wi-Fi (iwlwifi): both kinds of the 7265.
+# Built-in Wi-Fi (iwlwifi): of every card the newest file that the driver takes. From the 1000 to the BE200.
 fetch intel-wireless 2 2e16bc6160fd97c065eeedc7bcfbfc38f16eff66655260e5c2ae3b86ff614e35
-take . iwlwifi-7265-17.ucode iwlwifi-7265D-29.ucode
-license LICENCE.iwlwifi_firmware .
+later . iwlwifi-100-5.ucode iwlwifi-105-6.ucode iwlwifi-135-6.ucode iwlwifi-1000-5.ucode iwlwifi-2000-6.ucode \
+    iwlwifi-2030-6.ucode iwlwifi-3160-17.ucode iwlwifi-3168-29.ucode iwlwifi-5000-5.ucode iwlwifi-5150-2.ucode \
+    iwlwifi-6000-4.ucode iwlwifi-6000g2a-6.ucode iwlwifi-6000g2b-6.ucode iwlwifi-6050-5.ucode iwlwifi-7260-17.ucode \
+    iwlwifi-7265-17.ucode iwlwifi-7265D-29.ucode iwlwifi-8000C-36.ucode iwlwifi-8265-36.ucode \
+    iwlwifi-9000-pu-b0-jf-b0-46.ucode iwlwifi-9260-th-b0-jf-b0-46.ucode \
+    iwlwifi-Qu-b0-hr-b0-77.ucode iwlwifi-Qu-b0-jf-b0-77.ucode iwlwifi-Qu-c0-hr-b0-77.ucode iwlwifi-Qu-c0-jf-b0-77.ucode \
+    iwlwifi-QuZ-a0-hr-b0-77.ucode iwlwifi-QuZ-a0-jf-b0-77.ucode iwlwifi-cc-a0-77.ucode \
+    iwlwifi-so-a0-gf-a0-89.ucode iwlwifi-so-a0-gf-a0.pnvm iwlwifi-so-a0-hr-b0-89.ucode iwlwifi-so-a0-jf-b0-77.ucode \
+    iwlwifi-ty-a0-gf-a0-89.ucode iwlwifi-ty-a0-gf-a0.pnvm \
+    iwlwifi-ma-b0-gf-a0-89.ucode iwlwifi-ma-b0-gf-a0.pnvm iwlwifi-ma-b0-gf4-a0-89.ucode iwlwifi-ma-b0-gf4-a0.pnvm \
+    iwlwifi-ma-b0-hr-b0-89.ucode iwlwifi-gl-c0-fm-c0-98.ucode iwlwifi-gl-c0-fm-c0.pnvm iwlwifi-sc-a0-gf-a0-100.ucode
+gzip -dc "$work/files/usr/share/doc/$package/licenses/LICENCE.iwlwifi_firmware.gz" >"$work/later/LICENCE.iwlwifi_firmware"
 
-du -sh "$out/lib/firmware"
+"$(dirname "$0")/pack-firmware.sh" "$work/later" "$archive"
+du -sh "$out/lib/firmware" "$archive"

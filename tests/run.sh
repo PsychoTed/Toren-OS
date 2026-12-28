@@ -208,12 +208,14 @@ driver-vm-restart        bios max,+svm,+npt 2 driver_vm_restart cases
 driver-vm-restart-pci-iommu-intel bios max,+svm,+npt 2 driver_vm_restart cases
 driver-vm-pci-iommu-intel bios max,+svm,+npt 2 driver_vm_pci release
 driver-vm-pci-iommu-amd  uefi max,+svm,+npt 2 driver_vm_pci release
+driver-vm-pci-two-iommu-intel bios max,+svm,+npt 2 driver_vm_pci release
 driver-vm-lend-iommu-intel bios max,+svm,+npt 2 driver_vm_lend cases
+driver-vm-lend-two-iommu-intel bios max,+svm,+npt 2 driver_vm_lend cases
 driver-vm-refused-iommu-intel bios max,+svm,+npt 2 driver_vm_refused cases
 driver-vm-refused-iommu-intel-dma bios max,+svm,+npt 2 driver_vm_refused cases
 driver-vm-pci-link-iommu-intel bios max,+svm,+npt 2 driver_vm_pci release
 driver-vm-lend-link-iommu-intel bios max,+svm,+npt 2 driver_vm_lend cases
-driver-vm-refused-reset-iommu-intel bios max,+svm,+npt 2 driver_vm_refused cases
+driver-vm-lend-reset-iommu-intel bios max,+svm,+npt 2 driver_vm_lend cases
 driver-vm-refused-no-iommu bios max,+svm,+npt 2 driver_vm_refused cases
 install-ahci             uefi max     2 install_ahci    cases
 install-nvme             uefi max     2 install_ahci    cases
@@ -261,6 +263,7 @@ driver-vm-attack-iommu-amd bios max,+svm,+npt 2 driver_vm_attack        release
         CASES="
 driver-vm-wifi             bios max,+svm,+npt 1 driver_vm_wifi             release
 driver-vm-wifi-known       bios max,+svm,+npt 1 driver_vm_wifi_known       release
+driver-vm-wifi-lent-iommu-intel bios max,+svm,+npt 2 driver_vm_wifi_lent    release
 "
     elif [ "$VIRTUAL_GUEST_ACCEL" = tcg ]; then
         # Emulated AMD virtualization, so any machine can run it. Intel's is not emulated by QEMU.
@@ -303,6 +306,9 @@ make_iso() {
     elif [ -n "${DRIVER_VM_LINUX:-}" ]; then
         cp "$DRIVER_VM_LINUX" "$dir/boot/user/driver-vm-linux"
         cp "$DRIVER_VM_RAMDISK" "$dir/boot/user/driver-vm-ramdisk"
+        # The archive belongs to its guest.
+        rm -f "$dir/boot/user/driver-vm-firmware"
+        [ -z "${DRIVER_VM_FIRMWARE:-}" ] || cp "$DRIVER_VM_FIRMWARE" "$dir/boot/user/driver-vm-firmware" || exit 2
     fi
     if [ "$value" = linux_programs ]; then
         # The ordinary boot, with test programs of linux/ beside Toren's own.
@@ -601,7 +607,7 @@ run_case_once() {
         devices=(-device qemu-xhci,id=xhci
             -netdev "user,id=net0,restrict=on,$web:80-$answer,$web:443-$answer p256,$web:444-$answer rsa"
             -device usb-net,id=adapter,netdev=net0,bus=xhci.0)
-    elif [[ "$name" = driver-vm-@(pci|lend|attack|refused|restart-pci)-* ]]; then
+    elif [[ "$name" = driver-vm-@(pci|lend|attack|refused|restart-pci|wifi-lent)-* ]]; then
         # The same network behind a card on PCI, which can reset itself, or with `-link` is reset through its port.
         # (QEMU's e1000e has no reset of its own either, but its MSI fails Linux's test on plain QEMU too.)
         local card=igb
@@ -614,6 +620,8 @@ run_case_once() {
         devices=(-device pcie-root-port,id=wired,chassis=1
             -netdev "user,id=net0,restrict=on,$web:80-$answer,$web:443-$answer p256,$web:444-$answer rsa"
             -device "$card,netdev=net0,bus=$bus,multifunction=on")
+        # A second card, which the first can reach, on a network of its own.
+        [[ "$name" = *-two-* ]] && devices+=(-netdev user,id=net1,restrict=on -device "igb,netdev=net1,bus=wired,addr=0.1")
         # A device with a driver of Toren's own that the card can reach.
         [ "$name" = driver-vm-refused-iommu-intel ] && devices+=(-device qemu-xhci,bus=wired,addr=0.1)
     elif [[ "$name" = network-time ]]; then
@@ -1072,6 +1080,7 @@ run_case_once() {
     if [[ "$name" = driver-vm-wifi* ]]; then
         local known=()
         [[ "$name" = driver-vm-wifi-known ]] && known=("$OUT/$name-disk.raw")
+        [[ "$name" = driver-vm-wifi-lent-* ]] && known=(lent)
         timeout "$TIMEOUT" python3 -I tests/driver_vm_wifi.py "$OUT/$name.mon" "$OUT/$name.log" "${known[@]}" >"$OUT/$name.input" 2>&1 &
         input_pid=$!
     fi
@@ -1184,10 +1193,18 @@ sys.exit(0 if ok else 1)
             verdict="FAIL (AHCI writes, interrupts, or the foreign disk)"
         fi
     fi
+    if [[ "$name" = driver-vm-lend-* && "$verdict" = OK ]]; then
+        # Before and after each of the last two guests, or of all four, no reset reached the card. In the others one did.
+        local last='round=3 .* only_stopped=0'
+        [ "$name" = driver-vm-lend-link-iommu-intel ] && last='round=5 .* only_stopped=4'
+        [ "$name" = driver-vm-lend-reset-iommu-intel ] && last='round=3 .* only_stopped=8'
+        if ! grep -aqE "^TEST: driver_vm_lend $last([^0-9]|\$)" "$OUT/$name.log"; then
+            verdict="FAIL (the network card was reset in another way than expected)"
+        fi
+    fi
     if [[ "$name" = driver-vm-refused-* && "$verdict" = OK ]]; then
         local why='Some((NoIommu, None))'
         [ "$name" = driver-vm-refused-iommu-intel-dma ] && why='Some((InterruptsUnchecked, None))'
-        [ "$name" = driver-vm-refused-reset-iommu-intel ] && why='Some((NoReset, None))'
         [ "$name" = driver-vm-refused-iommu-intel ] && why='Some((Neighbour, Some((0, 1, 0, 1))))'
         if ! grep -aqF "TEST: driver_vm_refused none=true why=$why" "$OUT/$name.log" ||
             { [ "$name" = driver-vm-refused-iommu-intel ] &&

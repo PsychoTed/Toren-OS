@@ -164,7 +164,7 @@ const NOT_LENT: [&str; 7] = [
     "the IOMMU does not check interrupts",
     "it can reach a device in use",
     "it has no MSI",
-    "it cannot be reset",
+    "it is not a PCI Express card",
     "see the log",
 ];
 
