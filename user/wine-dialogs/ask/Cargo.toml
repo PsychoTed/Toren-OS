@@ -1,0 +1,23 @@
+[package]
+name = "ask"
+version = "0.1.0"
+edition = "2024"
+description = "Opens the desktop's file dialog for a Windows program: a small Linux program without a C library"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+toren-bus = { path = "../../../linux/bus" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+strip = true
+codegen-units = 1
+overflow-checks = true
+
+[profile.dev]
+panic = "abort"
+
+[workspace]

@@ -282,29 +282,39 @@ fn a_folder_pick_shows_no_files_and_says_what_the_app_gets() {
 }
 
 #[test]
-fn an_unreadable_start_falls_back_to_the_root() {
-    let ui = Ui::new(
-        Dialog::new(
-            volume(),
-            PickRequest::open_file(false, false),
-            "",
-            "",
-            "",
-            b"/nowhere",
-            "Notes",
-            Offer::Keep,
-        ),
-        Environment {
-            language: "en",
-            translations: &crate::TRANSLATIONS,
-            keyboard: Layout::Us,
-            palette: Palette::NIGHT,
-            fonts: Vec::new(),
-        },
-        SIZE,
-    )
-    .unwrap();
-    assert_eq!(ui.app().folder_path(), b"/");
+fn an_unreadable_start_falls_back_to_the_folder_above() {
+    let ui = |start| {
+        Ui::new(
+            Dialog::new(
+                volume(),
+                PickRequest::open_file(false, false),
+                "",
+                "",
+                "",
+                start,
+                "Notes",
+                Offer::Keep,
+            ),
+            Environment {
+                language: "en",
+                translations: &crate::TRANSLATIONS,
+                keyboard: Layout::Us,
+                palette: Palette::NIGHT,
+                fonts: Vec::new(),
+            },
+            SIZE,
+        )
+        .unwrap()
+    };
+    for (start, shown) in [
+        (&b"/nowhere"[..], &b"/"[..]),
+        (b"/user/Documents", b"/user/Documents"),
+        (b"/user/Letters", b"/user"),
+        (b"/user/Letters/old", b"/user"),
+    ] {
+        assert_eq!(ui(start).app().folder_path(), shown);
+    }
+    let ui = ui(b"/nowhere");
     assert_eq!(buttons(&ui), ["Up", "system/", "user/", "Cancel", "Open"]);
 }
 

@@ -119,7 +119,7 @@ pub struct Dialog<F> {
 
 impl<F: Folders> Dialog<F> {
     /// A dialog for `request` from the app labelled `app`, starting in
-    /// `start` (absolute) or, if that cannot be listed, the root.
+    /// `start` (absolute) or, if that cannot be listed, the nearest folder above it that can.
     /// `offer` is the check box it shows.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -153,10 +153,7 @@ impl<F: Folders> Dialog<F> {
             offer,
             ticked: false,
         };
-        if !dialog.load() {
-            dialog.path.clear();
-            dialog.load();
-        }
+        while !dialog.load() && dialog.path.pop().is_some() {}
         dialog
     }
 
