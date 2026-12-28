@@ -31,8 +31,8 @@ pub fn draw(display: &Display, panel: &Panel, place: Rect) -> Result<(), Error> 
     );
     line(left, y + 32, room, text(panel.line()), TRUSTED.text);
     if let Some(volume) = panel.volume() {
-        let [a, b, c] = [100, 10, 1].map(|unit| b'0' + volume.percent / unit % 10);
-        let number = [a, b, c, b' ', b'%'];
+        let digit = |unit| b'0' + volume.percent / unit % 10;
+        let number = [digit(100), digit(10), digit(1), b' ', b'%'];
         let skip = (0..2).take_while(|at| number[*at] == b'0').count();
         let number = core::str::from_utf8(&number[skip..]).unwrap_or("");
         let wide = display.text_width(number);
