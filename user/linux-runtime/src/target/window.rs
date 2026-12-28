@@ -29,6 +29,8 @@ pub struct Wanted {
     pub least: (u32, u32),
     /// 0 for no limit.
     pub most: (u32, u32),
+    /// The program draws the title bar itself, so the desktop does not.
+    pub own_bar: bool,
 }
 
 /// Pixels that the compositor can read, and that programs cannot reach.
@@ -295,7 +297,7 @@ fn size_spec(wanted: Wanted) -> SizeSpec {
         min: size((wanted.least.0.max(1), wanted.least.1.max(1))),
         max: size(wanted.most),
         uses_escape: true,
-        own_title: false,
+        own_title: wanted.own_bar,
     };
     if whole.valid() {
         return whole;

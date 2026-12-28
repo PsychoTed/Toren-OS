@@ -136,6 +136,7 @@ pub fn add(damage: &mut Vec<Area>, area: Area) {
 /// What a surface is when it is a window (`xdg_toplevel`).
 pub struct Shell {
     pub toplevel: u32,
+    pub version: u32,
     pub decoration: Option<u32>,
     pub state: State,
     /// The numbers of what the program was told and has not said that it heard, in order.
@@ -247,6 +248,8 @@ pub struct Surface<M> {
     pub shell: Option<Shell>,
     pub sub: Option<Sub<M>>,
     pub popup: Option<Popup>,
+    /// The program draws the window's title bar itself.
+    pub own_bar: bool,
     /// The program wants the mouse to look like it.
     pub is_cursor: bool,
     /// The program wants the mouse to be held there.
@@ -313,6 +316,7 @@ impl<M> Default for Surface<M> {
             shell: None,
             sub: None,
             popup: None,
+            own_bar: false,
             is_cursor: false,
             hold: None,
             next: Next::default(),

@@ -95,7 +95,7 @@ enum Kind {
     Decoration(u32),
     /// The same in the protocol from before that one, which GTK still asks with.
     OldDecorations,
-    OldDecoration,
+    OldDecoration(u32),
     // Both with their version.
     Seat(u32),
     Pointer(u32),
@@ -312,11 +312,19 @@ impl<H: Host> Client<H> {
             shell.told.pop_front();
         }
         shell.told.push_back(serial);
+        // Its edges and corners are Toren's. A program that draws its own bar hears that something is at all four edges
+        // (`tiled`): then it draws no shadow, and no round corners that would be black.
+        let at_edges = if surface.own_bar && shell.version >= 2 {
+            5..9
+        } else {
+            0..0
+        };
         event(&mut self.output, shell.toplevel, 0, |e| {
             e.uint(width);
             e.uint(height);
             // The bits have the protocol's numbers.
-            e.words((1..=4).filter(|state| states.0 & 1 << state != 0));
+            let states = (1..=4).filter(|state| states.0 & 1 << state != 0);
+            e.words(states.chain(at_edges));
         });
         event(&mut self.output, xdg, 0, |e| e.uint(serial));
     }
@@ -487,25 +495,33 @@ impl<H: Host> Client<H> {
                 }
                 self.remove(object);
             }
-            (Kind::Decoration(_), 1 | 2) => {
-                if opcode == 1 && !matches!(args.uint()?, 1 | 2) {
+            (Kind::Decoration(surface), 1 | 2) => {
+                let mode = if opcode == 1 { args.uint()? } else { 2 };
+                if !matches!(mode, 1 | 2) {
                     return fault(object, 3, "no such mode");
                 }
-                // Whatever the program wants, the frame is Toren's (ADR-0024).
-                event(&mut self.output, object, 0, |e| e.uint(2));
+                let own = self.choose_bar(host, surface, mode == 1);
+                event(&mut self.output, object, 0, |e| {
+                    e.uint(if own { 1 } else { 2 })
+                });
             }
-            (Kind::Output(_) | Kind::Decorations | Kind::OldDecoration, 0) => self.remove(object),
+            (Kind::Output(_) | Kind::Decorations | Kind::OldDecoration(_), 0) => {
+                self.remove(object);
+            }
             (Kind::OldDecorations, 0) => {
                 let (frame, surface) = (args.uint()?, args.uint()?);
                 if !matches!(self.objects.get(&surface), Some(Kind::Surface)) {
                     return fault(DISPLAY, NO_OBJECT, "no such surface");
                 }
-                self.add(frame, Kind::OldDecoration)?;
+                self.add(frame, Kind::OldDecoration(surface))?;
                 event(&mut self.output, frame, 0, |e| e.uint(2));
             }
-            (Kind::OldDecoration, 1) => {
-                args.uint()?;
-                event(&mut self.output, object, 0, |e| e.uint(2));
+            (Kind::OldDecoration(surface), 1) => {
+                let mode = args.uint()?;
+                let own = self.choose_bar(host, surface, mode == 1);
+                event(&mut self.output, object, 0, |e| {
+                    e.uint(if own { 1 } else { 2 })
+                });
             }
             (Kind::Shell(_), 0) => {
                 if self.surfaces.values().any(|surface| surface.xdg.is_some()) {
@@ -839,13 +855,16 @@ impl<H: Host> Client<H> {
                     if !shell.program.is_empty() {
                         host.set_program(object, &shell.program);
                     }
+                    if surface.own_bar {
+                        host.draws_own_bar(object, true);
+                    }
                     if shell.limits.now != Limits::default() {
                         host.set_limits(object, shell.limits.now.least, shell.limits.now.most);
                     }
                 }
                 (State::Shown, Some(None)) => {
                     // As if it had just been made.
-                    *shell = Shell::new(shell.toplevel, shell.decoration);
+                    *shell = Shell::new(shell.toplevel, shell.version, shell.decoration);
                     host.close(object);
                     self.is_hidden(host, object);
                 }
@@ -982,7 +1001,7 @@ impl<H: Host> Client<H> {
                 if surface.shell.is_some() || surface.popup.is_some() {
                     return fault(object, 2, "it is a window already");
                 }
-                surface.shell = Some(Shell::new(toplevel, None));
+                surface.shell = Some(Shell::new(toplevel, version, None));
                 self.add(toplevel, Kind::Toplevel(number))?;
                 if version >= 5 {
                     // It can be maximized, fill the screen, and be minimized. There is no menu.
@@ -1112,6 +1131,22 @@ impl<H: Host> Client<H> {
         Ok(())
     }
 
+    /// Whether the program draws the window's title bar itself (ADR-0070). It is Toren's unless the program asks to,
+    /// and a window that is on the screen keeps what it has. Returns what counts now.
+    fn choose_bar(&mut self, host: &mut H, window: Window, own: bool) -> bool {
+        let Some(surface) = self.surfaces.get_mut(&window) else {
+            return own;
+        };
+        let state = surface.shell.as_ref().map(|shell| shell.state);
+        if state != Some(State::Shown) && surface.own_bar != own {
+            surface.own_bar = own;
+            if !matches!(state, None | Some(State::New)) {
+                host.draws_own_bar(window, own);
+            }
+        }
+        surface.own_bar
+    }
+
     fn decorate(&mut self, manager: u32, args: &mut Arguments<'_>) -> Done {
         let (object, toplevel) = (args.uint()?, args.uint()?);
         let Some(Kind::Toplevel(window)) = self.objects.get(&toplevel).copied() else {
@@ -1128,9 +1163,10 @@ impl<H: Host> Client<H> {
 }
 
 impl Shell {
-    fn new(toplevel: u32, decoration: Option<u32>) -> Shell {
+    fn new(toplevel: u32, version: u32, decoration: Option<u32>) -> Shell {
         Shell {
             toplevel,
+            version,
             decoration,
             state: State::New,
             told: VecDeque::new(),
