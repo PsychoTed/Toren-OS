@@ -3443,10 +3443,11 @@ fn prepare_lent(function: &Function) -> Result<(), (NotLent, Option<Step>, &'sta
     let reset = way_to_reset(function).ok_or((NotLent::NoReset, None, "it is not a PCI Express card"))?;
     disable_bus_master(function.config, AliasAccess::START).map_err(|_| failed(Step::Stop))?;
     let before = lent_registers(function, reset);
+    // What a report from a real computer has to tell: the same registers, before and after, and with the times of the two
+    // lines how long the reset took.
+    hardware_step(function.address(), format_args!("before the reset: {before:08x?}"));
     let result = reset_function(function.config, reset);
     let after = lent_registers(function, reset);
-    // What a report from a real computer has to tell: the same registers, before and after.
-    hardware_step(function.address(), format_args!("before the reset: {before:08x?}"));
     hardware_step(function.address(), format_args!("after the reset: {after:08x?}"));
     result.map_err(failed)?;
     prepare_coherent_dma(function.config).map_err(|_| failed(Step::NoSnoop))?;
