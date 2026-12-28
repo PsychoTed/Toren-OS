@@ -293,9 +293,11 @@ fn available() -> i64 {
     line.split_whitespace().nth(1).unwrap().parse().unwrap()
 }
 
-/// Whoever only reads a file again takes no memory for it. Others use memory meanwhile, so it may take a few attempts.
+/// Whoever only reads a file again takes no memory for it. Others use memory meanwhile, as a virtual machine that starts
+/// beside this does. So it is read many times, which would take far more than they do, and it may take a few attempts.
 fn same_pages() {
     const LONG: usize = 4096;
+    const TIMES: usize = 8;
     let file = make("same", LONG);
     let read = || {
         let at = map(&file, LONG, READ, 0);
@@ -305,12 +307,12 @@ fn same_pages() {
     let taken = (0..5).any(|_| {
         let once = read();
         let before = available();
-        let again = read();
+        let again = [(); TIMES].map(|()| read());
         let less = before - available();
-        for at in [once, again] {
+        for at in again.into_iter().chain([once]) {
             call(MUNMAP, [at, LONG * PAGE, 0, 0, 0, 0]);
         }
-        less < (LONG * PAGE / 1024 / 2) as i64
+        less < (TIMES * LONG * PAGE / 1024 / 2) as i64
     });
     println!("the same pages: {taken}");
     fs::remove_file("same").unwrap();
