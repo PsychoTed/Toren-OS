@@ -5,7 +5,8 @@
 //! It installs the apps into nowhere ([`Nowhere`]) with the code that Toren installs with, and keeps what that asked for. So
 //! all of it was checked, and nothing is missing.
 //!
-//! A file from the last day with the same apps is left alone. From an older one it takes what has not changed.
+//! A file from the last day with the same apps is left alone, unless this program is newer: it may install more by then. From an
+//! older one it takes what has not changed.
 
 mod nowhere;
 
@@ -115,9 +116,16 @@ fn fetch(name: &str, most: u64) -> Result<Vec<u8>, Error> {
     Ok(output.stdout)
 }
 
+/// Whether a bundle made at `made` is left alone by a program that was built at `built`.
+fn is_fresh(made: u64, now: u64, built: Option<u64>) -> bool {
+    now.abs_diff(made) < FRESH && built.is_some_and(|built| built <= made)
+}
+
 fn run(out: &Path, ids: &[&str]) -> Result<(), String> {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH);
-    let now = now.map_err(|_| "the clock is wrong")?.as_secs();
+    let seconds = |time: SystemTime| time.duration_since(UNIX_EPOCH).map(|time| time.as_secs());
+    let now = seconds(SystemTime::now()).map_err(|_| "the clock is wrong")?;
+    let built = std::env::current_exe().and_then(|own| own.metadata()?.modified());
+    let built = built.ok().and_then(|time| seconds(time).ok());
     let old = std::fs::read(out).unwrap_or_default();
     let old = Bundle::parse(&old);
     let is_usable = old
@@ -126,7 +134,7 @@ fn run(out: &Path, ids: &[&str]) -> Result<(), String> {
     if is_usable
         && old
             .as_ref()
-            .is_some_and(|old| now.abs_diff(old.made) < FRESH)
+            .is_some_and(|old| is_fresh(old.made, now, built))
     {
         return Ok(());
     }
@@ -186,6 +194,14 @@ mod tests {
 
     fn keys() -> Keys {
         Keys::parse(&std::fs::read(fixture().join("key.gpg")).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_bundle_from_an_older_program_is_made_again() {
+        assert!(is_fresh(NOW, NOW + 60, Some(NOW)));
+        assert!(!is_fresh(NOW, NOW + 60, Some(NOW + 30)));
+        assert!(!is_fresh(NOW, NOW + 60, None));
+        assert!(!is_fresh(NOW, NOW + FRESH, Some(NOW - 60)));
     }
 
     #[test]
