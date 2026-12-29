@@ -94,7 +94,9 @@ impl Answers {
                     Some(c) => ends.extend([(c.receive, End::Read), (c.send, End::Write)]),
                     None => listeners.extend(socket.listener()),
                 },
-                Object::Counter { counter, .. } | Object::Timer { counter, .. } => {
+                Object::Counter { counter, .. }
+                | Object::Timer { counter, .. }
+                | Object::Fence(counter) => {
                     counters.insert(*counter);
                 }
                 _ => {}
@@ -261,6 +263,14 @@ impl Process {
                     sources: alloc::vec![Source::CounterChanged(*counter, state.changes)],
                 }
             }
+            Object::Fence(counter) => {
+                let state = seen.counter(host, *counter);
+                State {
+                    ready: when(state.value > 0, raw::POLLIN),
+                    changes: [state.changes, 0],
+                    sources: alloc::vec![Source::CounterChanged(*counter, state.changes)],
+                }
+            }
             Object::Timer { counter, .. } => {
                 let state = seen.counter(host, *counter);
                 let ((rang, changes), sources) = Self::timer_state(host, *counter, state);
@@ -302,6 +312,8 @@ impl Process {
                         .collect(),
                 }
             }
+            // Events of the card, which it never has.
+            Object::Card(_) => State::always(0),
             Object::Device(_) | Object::File(_) | Object::Folder(_) => {
                 State::always(INPUT | OUTPUT)
             }

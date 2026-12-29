@@ -3,12 +3,13 @@
 //! System calls about files, folders and descriptors.
 
 use crate::calls::{Reply, int};
+use crate::cards;
 use crate::files::{CHANGEABLE, Device, Object, Open, drop_locks};
 use crate::layout::{self, Stat, bytes, words};
 use crate::memory::{CHUNK, check_user};
 use crate::netlink::asks_for_interface;
 use crate::paths::{Found, Location, allowed, resolve};
-use crate::shared::is_in_memory;
+use crate::shared::{is_card, is_in_memory};
 use crate::system_files::{NOWHERE, is_system};
 use crate::watching::{folder_bit, opened};
 use crate::{
@@ -187,7 +188,7 @@ impl Process {
         let found = self.find(host, at, &path, follow);
         let absolute = self.absolute(&path, &found);
         let terminal = self.open_terminal(host, &absolute, flags)?;
-        let is_new = terminal.is_some();
+        let mut is_new = terminal.is_some();
         let number = self.descriptor(&absolute);
         let place = found.as_ref().ok().and_then(Found::place);
         let place = place.filter(|_| number.is_none());
@@ -199,7 +200,14 @@ impl Process {
         } else if let Some(fd) = number {
             self.reopen(host, fd, flags)?
         } else {
-            self.open_found(host, found?, flags, mode)?
+            match self.open_found(host, found?, flags, mode)? {
+                Object::File(node) if is_card(node) && flags & raw::O_PATH == 0 => {
+                    is_new = true;
+                    let cards = host.cards().ok_or(Errno::ENODEV)?;
+                    Object::Card(cards.open_card()?)
+                }
+                file => file,
+            }
         };
         let close_on_exec = flags & raw::O_CLOEXEC != 0;
         if !is_new {
@@ -273,6 +281,8 @@ impl Process {
             | Object::Timer { .. }
             | Object::Epoll(_)
             | Object::Watcher(_)
+            | Object::Card(_)
+            | Object::Fence(_)
             | Object::Pair(_, Side::Screen) => {
                 return Err(Errno::ENXIO);
             }
@@ -830,7 +840,8 @@ impl Process {
             | Object::Counter { .. }
             | Object::Timer { .. }
             | Object::Epoll(_)
-            | Object::Watcher(_) => Err(Errno::ESPIPE),
+            | Object::Watcher(_)
+            | Object::Fence(_) => Err(Errno::ESPIPE),
             _ => Ok(offset),
         }
     }
@@ -1027,7 +1038,9 @@ impl Process {
             | Object::Counter { .. }
             | Object::Timer { .. }
             | Object::Epoll(_)
-            | Object::Watcher(_) => return Ok(0),
+            | Object::Watcher(_)
+            | Object::Card(_)
+            | Object::Fence(_) => return Ok(0),
             Object::File(node) => host.files().metadata(*node)?.size,
             Object::Folder(_) => i64::MAX as u64,
         };
@@ -1214,6 +1227,7 @@ impl Process {
         }
         match object {
             Object::Console { .. } => {}
+            Object::Card(card) => return self.card_ioctl(host, *card, int(request), arg),
             Object::Pair(pair, side) => return self.pair_ioctl(host, (*pair, *side), request, arg),
             Object::Watcher(watcher) if int(request) == ioctl::FIONREAD => {
                 let bytes = host.watching().watcher(*watcher).bytes as u32;
@@ -1271,6 +1285,9 @@ impl Process {
 
     fn stat_of(&self, node: Node, m: &Metadata) -> Stat {
         let user = self.config.user;
+        if is_card(node) {
+            return self.device(cards::DEVICE);
+        }
         Stat {
             // `/proc` is another file system, as its `mountinfo` says.
             dev: if is_system(node) { 6 } else { 1 },
@@ -1317,12 +1334,8 @@ impl Process {
         })
     }
 
-    fn device_stat(&self, device: Device) -> Stat {
-        let rdev = match device {
-            Device::Null => 0x103,
-            Device::Zero => 0x105,
-            Device::Random => 0x109,
-        };
+    /// A device that everybody can use.
+    fn device(&self, rdev: u64) -> Stat {
         Stat {
             dev: 2,
             ino: rdev,
@@ -1331,6 +1344,14 @@ impl Process {
             rdev,
             ..Stat::default()
         }
+    }
+
+    fn device_stat(&self, device: Device) -> Stat {
+        self.device(match device {
+            Device::Null => 0x103,
+            Device::Zero => 0x105,
+            Device::Random => 0x109,
+        })
     }
 
     pub(crate) fn fstat(&mut self, host: &mut impl Host, fd: u64, addr: u64) -> Reply {
@@ -1383,7 +1404,8 @@ impl Process {
             Object::Counter { .. }
             | Object::Timer { .. }
             | Object::Epoll(_)
-            | Object::Watcher(_) => Stat {
+            | Object::Watcher(_)
+            | Object::Fence(_) => Stat {
                 dev: 5,
                 ino: 1,
                 nlink: 1,
@@ -1391,6 +1413,7 @@ impl Process {
                 ..Stat::default()
             },
             Object::Device(device) => self.device_stat(device),
+            Object::Card(_) => self.device(cards::DEVICE),
             Object::File(node) => self.stat_of(node, &host.files().metadata(node)?),
             Object::Folder(ref location) => {
                 self.stat_of(location.node(), &host.files().metadata(location.node())?)

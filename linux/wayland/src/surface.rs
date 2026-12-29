@@ -30,6 +30,37 @@ pub struct Buffer<M> {
     pub opaque: bool,
 }
 
+impl<M> Buffer<M> {
+    /// Where the picture ends in its memory. `size`: its width, its height, and the bytes from one row to the next. `None` if it
+    /// cannot be one.
+    pub fn end(offset: u32, (width, height, stride): (i32, i32, u32)) -> Option<u32> {
+        let sides = 1..=MAX_SIDE;
+        let row = u32::try_from(width).ok()?.checked_mul(4)?;
+        if !sides.contains(&width) || !sides.contains(&height) || stride < row {
+            return None;
+        }
+        // The last row can be shorter than the others, but no program relies on it, and Weston refuses it.
+        stride.checked_mul(height as u32)?.checked_add(offset)
+    }
+
+    /// All of it has to be inside.
+    pub fn new(
+        pool: Rc<RefCell<Pool<M>>>,
+        offset: u32,
+        (width, height, stride): (i32, i32, u32),
+        opaque: bool,
+    ) -> Buffer<M> {
+        Buffer {
+            pool,
+            offset,
+            width: width as u32,
+            height: height as u32,
+            stride,
+            opaque,
+        }
+    }
+}
+
 /// `x`, `y`, `width` and `height` as the program wrote them.
 pub type Area = [i32; 4];
 /// A picture and its number.

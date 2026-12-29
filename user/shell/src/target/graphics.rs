@@ -69,6 +69,12 @@ impl Shell {
     }
 }
 
+/// A way of its own to the card, for a program. `None`: there is no card.
+pub(super) fn for_program(service: Handle) -> Option<OwnedHandle> {
+    let (_, [way, _]) = call(Endpoint(service), gp::PROGRAM, &[], &[], &mut []).ok()?;
+    way
+}
+
 /// The step that failed, over the protocol's code or 255.
 fn try_card(service: Endpoint) -> Result<Times, u32> {
     let step = |step: u32| move |code: u32| step * 1000 + code.min(255);

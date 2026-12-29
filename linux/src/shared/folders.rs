@@ -2,6 +2,8 @@
 
 //! Folders that are only memory, as `tmpfs` has them on Linux: `/run`, `/dev/shm` and Wine's in `/tmp`. Their files are those of
 //! [`Memories`], with names.
+//!
+//! With a graphics card there is also `/sys`, with what libdrm reads there to find it.
 
 use super::memory::{MARK, Memories, Memory, is_in_memory};
 use crate::{Entry, HostError, Kind, Metadata, Node};
@@ -15,14 +17,35 @@ const DEVICES: Node = MARK | NOT_A_FILE;
 const RUN: Node = DEVICES + 1;
 const SHARED: Node = DEVICES + 2;
 const WINE: Node = DEVICES + 3;
+/// The graphics card, `/dev/dri/renderD128`.
+const CARD: Node = DEVICES + 4;
+const SYSTEM: Node = DEVICES + 5;
 /// The first number of what programs make.
-const FIRST: Node = DEVICES + 4;
+const FIRST: Node = DEVICES + 6;
 /// What there is in the root folder instead of the host's files with these names.
-const IN_ROOT: [(&[u8], Node); 2] = [(b"dev", DEVICES), (b"run", RUN)];
+const IN_ROOT: [(&[u8], Node); 3] = [(b"dev", DEVICES), (b"run", RUN), (b"sys", SYSTEM)];
+/// What Linux says about the card in its folder in `/sys`: a virtual one, for which Mesa has a driver.
+const ABOUT_CARD: [(&[u8], &str); 6] = [
+    (b"vendor", "0x1af4\n"),
+    (b"device", "0x1050\n"),
+    (b"subsystem_vendor", "0x1af4\n"),
+    (b"subsystem_device", "0x1100\n"),
+    (b"revision", "0x01\n"),
+    (
+        b"uevent",
+        "DRIVER=virtio-pci\nPCI_ID=1AF4:1050\nPCI_SLOT_NAME=0000:00:01.0\n",
+    ),
+];
 /// The most names in all folders together, so that programs cannot fill the group's memory with them.
 const MOST_NAMES: usize = 4096;
 
-/// `/run` or `/dev`, if `name` in `folder` means that. `root` is the root folder.
+/// Whether this is the graphics card, which programs open as a device.
+pub fn is_card(node: Node) -> bool {
+    node == CARD
+}
+
+/// `/run`, `/dev` or `/sys`, if `name` in `folder` means that. `root` is the root folder. The last one is there only with a graphics
+/// card ([`Folders::has`]).
 pub fn enter(root: Node, folder: Node, name: &[u8]) -> Option<Node> {
     let found = IN_ROOT.iter().find(|(known, _)| *known == name);
     found.filter(|_| folder == root).map(|(_, node)| *node)
@@ -45,7 +68,8 @@ pub fn add_entries(root: Node, folder: Node, entries: &mut Vec<Entry>) {
     if folder != root {
         return;
     }
-    for (name, node) in IN_ROOT {
+    // Those that are always there.
+    for (name, node) in IN_ROOT.into_iter().filter(|(_, node)| *node != SYSTEM) {
         entries.retain(|entry| entry.name != name);
         entries.push(Entry {
             node,
@@ -63,6 +87,9 @@ enum What {
     },
     Link(Vec<u8>),
     Socket,
+    Card,
+    /// A file that says this.
+    Text(&'static str),
 }
 
 struct Item {
@@ -121,6 +148,48 @@ impl Folders {
         self.clock = clock;
         let now = clock();
         self.items.values_mut().for_each(|item| item.modified = now);
+    }
+
+    /// Whether this one from [`enter`] is there.
+    pub fn has(&self, node: Node) -> bool {
+        self.items.contains_key(&node)
+    }
+
+    /// The graphics card, and what there is about it.
+    pub fn add_card(&mut self) {
+        if self.has(CARD) {
+            return;
+        }
+        let now = (self.clock)();
+        self.items.insert(CARD, Item::new(What::Card, 0o666, now));
+        let devices = self.fixed_folder(DEVICES, b"dri");
+        self.fix(devices, b"renderD128", CARD);
+        self.items.insert(SYSTEM, Item::folder(SYSTEM, 0o555));
+        let numbers = self.fixed_folder(SYSTEM, b"dev");
+        let numbers = self.fixed_folder(numbers, b"char");
+        let card = self.fixed_folder(numbers, b"226:128");
+        let device = self.fixed_folder(card, b"device");
+        for (name, text) in ABOUT_CARD {
+            self.fixed_item(device, name, Item::new(What::Text(text), 0o444, now));
+        }
+        let bus = What::Link(b"../../../../bus/pci".into());
+        self.fixed_item(device, b"subsystem", Item::new(bus, 0o777, now));
+        let names = self.fixed_folder(device, b"drm");
+        self.fixed_folder(names, b"renderD128");
+    }
+
+    /// One that nobody can remove or write in.
+    fn fixed_folder(&mut self, outer: Node, name: &[u8]) -> Node {
+        let node = self.next;
+        self.fixed_item(outer, name, Item::folder(node, 0o555))
+    }
+
+    fn fixed_item(&mut self, folder: Node, name: &[u8], item: Item) -> Node {
+        let node = self.next;
+        self.next = node.wrapping_add(1);
+        self.items.insert(node, item);
+        self.fix(folder, name, node);
+        node
     }
 
     /// A link in `/run` that stays, to something in the host's files.
@@ -292,6 +361,8 @@ impl<M: Memory> Tree<'_, M> {
             What::Folder { .. } => (Kind::Folder, 0),
             What::Link(target) => (Kind::Link, target.len() as u64),
             What::Socket => (Kind::Socket, 0),
+            What::Card => (Kind::File, 0),
+            What::Text(text) => (Kind::File, text.len() as u64),
         };
         let (names, permissions, modified) = (item.names, item.permissions, item.modified);
         let inside: Vec<Node> = match &item.what {
@@ -326,7 +397,7 @@ impl<M: Memory> Tree<'_, M> {
                 Some(What::Folder { .. }) => Kind::Folder,
                 Some(What::Link(_)) => Kind::Link,
                 Some(What::Socket) => Kind::Socket,
-                None => Kind::File,
+                Some(What::Card | What::Text(_)) | None => Kind::File,
             };
             Entry { node, kind, name }
         };
@@ -497,6 +568,19 @@ impl<M: Memory> Tree<'_, M> {
             item.holds = item.holds.saturating_sub(1);
             self.folders.drop_unused(node);
         }
+    }
+
+    pub fn read(&mut self, file: Node, offset: u64, out: &mut [u8]) -> Result<usize, HostError> {
+        if is_file(file) {
+            return self.memories.read(file, offset, out);
+        }
+        let What::Text(text) = self.folders.item(file)?.what else {
+            return Err(HostError::NotSupported);
+        };
+        let from = usize::try_from(offset).unwrap_or(usize::MAX);
+        let rest = text.as_bytes().get(from..).unwrap_or_default();
+        let bytes = out.iter_mut().zip(rest);
+        Ok(bytes.map(|(to, from)| *to = *from).count())
     }
 
     pub fn write(&mut self, file: Node, offset: u64, data: &[u8]) -> Result<usize, HostError> {
