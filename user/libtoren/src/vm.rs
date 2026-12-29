@@ -102,10 +102,11 @@ impl Vm {
     }
 
     /// Let the guest, which may be running, and the cards it has been lent reach a memory object (READ | WRITE | MAP) from `start` on,
-    /// 4 GiB or higher (ABI `vm-map`). `pages` is its size, and another is refused. `memory` can be closed afterwards.
-    pub fn map(&self, memory: Handle, start: u64, pages: u64) -> Result<(), Error> {
+    /// 4 GiB or higher (ABI `vm-map`). `pages` is its size, and another is refused. `own`: it is the guest's own memory, which may
+    /// hold code. `memory` can be closed afterwards.
+    pub fn map(&self, memory: Handle, start: u64, pages: u64, own: bool) -> Result<(), Error> {
         let vm = self.0.handle().raw().into();
-        invoke(63, [vm, memory.raw().into(), start, pages, 0, 0]).map(|_| ())
+        invoke(63, [vm, memory.raw().into(), start, pages, own.into(), 0]).map(|_| ())
     }
 
     /// Take back what [`map`](Self::map) gave at `start`. `CapRevoked`: a card did not let go, and the guest has been stopped for

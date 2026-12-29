@@ -30,6 +30,8 @@ mod graphics_link;
 #[path = "../../graphics-protocol.rs"]
 #[allow(dead_code)] // shared with the programs
 mod graphics_protocol;
+#[cfg(any(test, target_os = "none"))]
+mod growth;
 #[cfg(target_os = "none")]
 mod host;
 #[cfg(any(test, target_os = "none"))]

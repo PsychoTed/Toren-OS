@@ -114,6 +114,8 @@ struct Area {
     charged: u64,
     /// It is being taken away.
     leaving: bool,
+    /// The guest's own memory, which may hold code.
+    code: bool,
 }
 
 impl Drop for Area {
@@ -219,7 +221,7 @@ impl Space {
             let row = 1 + (1..most).take_while(|&next| area.object.frame(page + next) == phys + next * PAGE_SIZE).count() as u64;
             let bytes = row * PAGE_SIZE;
             pci_dma::share(self.id, at, phys, bytes).map_err(|()| NO_MEMORY)?;
-            let (flags, large) = (area_flags(self.format), large_pages(self.format, false));
+            let (flags, large) = (area_flags(self.format, area.code), large_pages(self.format, area.code));
             reach.tables()?.map_as(&mut Pages::guest(), at, phys, bytes, flags, large).map_err(map_code)?;
             page += row;
         }
@@ -313,6 +315,9 @@ pub(super) struct Memory {
     /// The creator's account, and what this VM has put on it.
     charge: Arc<AtomicU64>,
     charged: u64,
+    /// The top one of the tables, which stay as long as this.
+    root: u64,
+    format: X86NestedPagingFormat,
 }
 
 impl Memory {
@@ -323,13 +328,10 @@ impl Memory {
         let charged = most + CONTROL_PAGES;
         charge_pages(charge, charged, used, limit)?;
         // From here on `Drop` gives the charge back.
-        let memory = Self { regions, charge: charge.clone(), charged };
-        let kind = match format {
-            X86NestedPagingFormat::Ept => iommu::Format::Ept,
-            X86NestedPagingFormat::Npt => iommu::Format::Npt,
-        };
+        let mut memory = Self { regions, charge: charge.clone(), charged, root: 0, format };
         let large = large_pages(format, true);
-        let mut tables = Domain::new(&mut Pages::guest(), kind, 4, large).ok_or(NO_MEMORY)?;
+        let mut tables = Domain::new(&mut Pages::guest(), domain_format(format), 4, large).ok_or(NO_MEMORY)?;
+        memory.root = tables.root();
         for region in &memory.regions {
             let mut page = 0;
             while page < region.object.pages() {
@@ -346,8 +348,11 @@ impl Memory {
         Ok((memory, tables))
     }
 
-    /// One byte, for decoding the guest's instructions.
+    /// One byte, for decoding the guest's instructions. Only on the CPU that runs the guest, in a burst.
     pub(super) fn read(&self, address: u64) -> Option<u8> {
+        if address >= ADDRESS_END {
+            return self.read_area(address);
+        }
         self.regions.iter().find_map(|region| {
             let offset = address.checked_sub(region.start)?;
             let page = offset / PAGE_SIZE;
@@ -357,6 +362,21 @@ impl Memory {
             })
         })
     }
+
+    /// The guest can have its own tables and code in areas too.
+    fn read_area(&self, address: u64) -> Option<u8> {
+        let phys = iommu::behind(&Pages::guest(), domain_format(self.format), self.root, 4, address)?;
+        // SAFETY: only areas are mapped from `ADDRESS_END` on, so this is memory. Whoever takes one away waits for the end of this burst
+        // (`Space::out_of_cpu`) before it gives the pages or the tables back. Others may write there: volatile.
+        Some(unsafe { phys_to_virt(phys).read_volatile() })
+    }
+}
+
+fn domain_format(format: X86NestedPagingFormat) -> iommu::Format {
+    match format {
+        X86NestedPagingFormat::Ept => iommu::Format::Ept,
+        X86NestedPagingFormat::Npt => iommu::Format::Npt,
+    }
 }
 
 impl Drop for Memory {
@@ -365,9 +385,10 @@ impl Drop for Memory {
     }
 }
 
-/// An area: memory, but no code. So it can be in pages of 2 MiB on every CPU.
-fn area_flags(format: X86NestedPagingFormat) -> u64 {
+/// An area. Memory of a program's has no code for the guest, and so it can be in pages of 2 MiB on every CPU.
+fn area_flags(format: X86NestedPagingFormat, code: bool) -> u64 {
     match format {
+        _ if code => super::table_flags(format, true),
         X86NestedPagingFormat::Ept => super::READ | super::WRITE | super::WRITE_BACK,
         X86NestedPagingFormat::Npt => super::NPT_PRESENT | super::NPT_WRITE | super::NPT_USER | super::NPT_NO_CODE,
     }
@@ -621,7 +642,7 @@ impl Vm {
     }
 
     /// Let the guest reach the memory behind `handle` from `start` on.
-    fn map(&self, process: &crate::process::Process, handle: u32, start: u64, pages: u64) -> Result<(), u64> {
+    fn map(&self, process: &crate::process::Process, handle: u32, start: u64, pages: u64, code: bool) -> Result<(), u64> {
         let name = Name { start, id: NEXT_ID.fetch_add(1, Ordering::Relaxed) };
         let stop = TryArc::new(Stop { id: self.id(), area: Some(name), space: self.space.clone() }).map_err(|_| NO_MEMORY)?;
         let (object, node) = derive(process, handle, &stop)?;
@@ -637,7 +658,7 @@ impl Vm {
             cap::close_mapping_node(node);
             return Err(error);
         }
-        let area = Area { name, object, node, charge: charge.clone(), charged, leaving: false };
+        let area = Area { name, object, node, charge: charge.clone(), charged, leaving: false, code };
         let result = self.space.add(area).and_then(|()| {
             // Revoked before anybody knew of the area: then nobody else takes it.
             if !cap::mapping_node_alive(node) {
@@ -1137,14 +1158,14 @@ pub fn sys_lend([value, device, base, at, rest @ ..]: [u64; 6]) -> (u64, u64) {
     })())
 }
 
-/// `vm_map(vm, memory, start, pages)`: the guest, which may be running, and its cards reach the memory object too.
-pub fn sys_map([value, memory, start, pages, rest @ ..]: [u64; 6]) -> (u64, u64) {
+/// `vm_map(vm, memory, start, pages, use)`: the guest, which may be running, and its cards reach the memory object too.
+pub fn sys_map([value, memory, start, pages, code, rest]: [u64; 6]) -> (u64, u64) {
     answer((|| {
         let process = crate::sched::current_process().ok_or(NOT_SUPPORTED)?;
-        if rest != [0; 2] || start % PAGE_SIZE != 0 || !(ADDRESS_END..AREAS_END).contains(&start) {
+        if rest != 0 || code > 1 || start % PAGE_SIZE != 0 || !(ADDRESS_END..AREAS_END).contains(&start) {
             return Err(INVALID_ARGUMENT);
         }
-        vm(&process, value, rights::EXECUTE)?.map(&process, handle(memory)?, start, pages).map(|()| 0)
+        vm(&process, value, rights::EXECUTE)?.map(&process, handle(memory)?, start, pages, code == 1).map(|()| 0)
     })())
 }
 

@@ -28,6 +28,8 @@ const AREA_PAGES: u64 = 515;
 const ENTRY: u64 = 0x100;
 const BROKEN: u64 = 0x700;
 const TRAP: u64 = 0x710;
+/// Code that the guest runs where the area shows its first object again.
+const AGAIN: u64 = 0x740;
 
 const PORT_READ: u32 = 1;
 const PORT_WRITE: u32 = 2;
@@ -66,6 +68,8 @@ core::arch::global_asm!(
     "je 15f",
     "cmp esi, 4",
     "je 19f",
+    "cmp esi, 5",
+    "je 21f",
     // A device in ports, whose answer goes to the second object.
     "mov eax, 0x11223344",
     "out 0x10, eax",
@@ -110,6 +114,9 @@ core::arch::global_asm!(
     "20: inc ecx", "mov [{area} + 8], ecx",
     "mov eax, [{area}]", "test eax, eax", "jz 20b",
     "out 0x14, eax", "jmp 20b",
+    // On with tables and code in the area.
+    "21: mov rax, {area_table}", "mov cr3, rax",
+    "mov eax, {area} + {again}", "jmp rax",
     // No memory and nothing to decode: the program is told where.
     "9: mov eax, {device}", "jmp rax",
     "10: mov ebx, 0x40", "jmp 12f",
@@ -136,6 +143,8 @@ core::arch::global_asm!(
     // A debug exception after each instruction.
     ".org guest_start + {trap}",
     "mov esp, 0x1000", "push 0x102", "popfq", "nop", "nop",
+    ".org guest_start + {again}",
+    "mov eax, [{device}]", "out 0x15, eax", "22: jmp 22b",
     "guest_end:",
     ".popsection",
     entry = const ENTRY,
@@ -144,6 +153,8 @@ core::arch::global_asm!(
     second = const SECOND,
     device = const DEVICE,
     area = const AREA_SEEN,
+    area_table = const AREA + PAGE,
+    again = const AGAIN,
 );
 
 fn check(ok: bool, code: u64, what: &[u8]) {
@@ -268,7 +279,7 @@ fn areas(vm: u64, second: u64, forever: bool) {
         check(map(handle, start) == expected, 183, b"wrong area accepted");
     }
     check(syscall5(SYS_VM_MAP, second, lent, AREA, AREA_PAGES, 0).0 == CAP_DENIED
-        && syscall5(SYS_VM_MAP, vm, lent, AREA, AREA_PAGES, 1).0 == INVALID_ARGUMENT
+        && syscall5(SYS_VM_MAP, vm, lent, AREA, AREA_PAGES, 2).0 == INVALID_ARGUMENT
         && [0, 1, AREA_PAGES - 1, AREA_PAGES + 1, u64::MAX].iter().all(|&pages| sized(lent, AREA, pages) == INVALID_ARGUMENT), 184, b"vm_map");
     check(unmap(AREA) == INVALID_ARGUMENT && syscall(SYS_VM_UNMAP, second, AREA, 0).0 == CAP_DENIED, 185, b"nothing to take back");
     // Two beside each other, in one table of the lowest level, and none over another.
@@ -397,6 +408,20 @@ pub fn probe(creator: u64, mode: &[u8]) -> ! {
     let (status, other, _) = create(creator, with(3, 4));
     check(status == 0, 198, b"vm for areas");
     areas(other, second, false);
+
+    // The guest's own memory: tables and code are there, and the kernel finds the instruction that reaches for a device. Without that, no code.
+    for code in [1, 0] {
+        let (status, own, _) = create(creator, with(3, 5));
+        check(status == 0 && syscall5(SYS_VM_MAP, own, lent, AREA, PAGES, code).0 == 0, 199, b"the guest's own memory");
+        if code == 0 {
+            expect(own, &mut answer, FAILED, 0, AREA + AGAIN, 0, 200);
+        } else {
+            expect(own, &mut answer, MEMORY_READ, 4, DEVICE, 0, 201);
+            answer.value = 0x99;
+            expect(own, &mut answer, PORT_WRITE, 4, 0x15, 0x99, 202);
+        }
+        check(syscall(SYS_CAP_CLOSE, own, 0, 0).0 == 0, 203, b"close");
+    }
 
     let exit_at = &mut answer;
     expect(vm, exit_at, PORT_WRITE, 4, 0x10, 0x1122_3344, 123);

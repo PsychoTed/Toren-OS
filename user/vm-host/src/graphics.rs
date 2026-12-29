@@ -13,11 +13,11 @@ use crate::port::Port;
 
 const PAGE: u64 = 4096;
 const LARGE: u64 = 2 << 20;
-/// Where the kernel's `vm_map` puts memory.
+/// Where the programs' memory is.
 const FIRST: u64 = 1 << 32;
-const END: u64 = 1 << 38;
-/// What it has room for.
-const PIECES: usize = 16384;
+const END: u64 = crate::growth::START;
+/// What the kernel's `vm_map` has room for, but for the guest's own.
+const PIECES: usize = 16384 - crate::growth::BLOCKS;
 /// Of all programs.
 pub const CONNECTIONS: usize = 128;
 /// Submissions of one connection that have not been carried out.
@@ -91,6 +91,8 @@ pub enum News {
     Lost(usize),
     /// There is nothing left of it.
     Ended(usize),
+    /// All of the guest's own memory, and how much of it is available.
+    Memory(u64, u64),
 }
 
 /// The guest broke the protocol, or hangs.
@@ -113,6 +115,11 @@ impl Tables {
             self.queue[(self.first + self.length) % QUEUE] = byte;
             self.length += 1;
         }
+    }
+
+    /// Has any program a connection?
+    pub fn in_use(&self) -> bool {
+        self.connections.iter().any(|c| c.number != 0)
     }
 
     /// The connection's place, if the program can still use it.
@@ -509,6 +516,7 @@ impl Tables {
                 self.connections[place].number = 0;
                 Some(News::Ended(place))
             }
+            FromGuest::Memory { total, available } => Some(News::Memory(total, available)),
         })
     }
 }
@@ -781,6 +789,11 @@ mod tests {
         let news = t.hear(&mut guest.port, &mut guest.ram, |_| ());
         assert_eq!(news, Ok(Some(News::Lost(place))));
         assert_eq!(t.submit(connection, 0, &[]), Err(gp::ERR_LOST));
+        assert!(t.in_use());
+        let (total, available) = (9, 4);
+        guest.write(&FromGuest::Memory { total, available }.encode());
+        let news = t.hear(&mut guest.port, &mut guest.ram, |_| ());
+        assert_eq!(news, Ok(Some(News::Memory(9, 4))));
         // It says twice that it is there.
         guest.write(&FromGuest::Ready { length: 0 }.encode());
         assert_eq!(

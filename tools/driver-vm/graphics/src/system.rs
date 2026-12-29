@@ -6,6 +6,7 @@ use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::AtomicU32;
+use std::time::Duration;
 use std::{mem, ptr};
 
 fn check(result: libc::c_int) -> io::Result<libc::c_int> {
@@ -177,10 +178,11 @@ pub fn area(device: &File, start: u64, size: u64, number: u64) -> io::Result<Own
     own(unsafe { libc::ioctl(device.as_raw_fd(), AREA_OPEN as _, &raw const area) })
 }
 
-/// Waits until one of them has something, and says what.
-pub fn wait(files: &mut [libc::pollfd]) -> io::Result<()> {
+/// Waits until one of them has something, and says what, but not longer than `time`.
+pub fn wait(files: &mut [libc::pollfd], time: Duration) -> io::Result<()> {
+    let time = i32::try_from(time.as_millis()).unwrap_or(i32::MAX);
     // SAFETY: as many valid entries as it says.
-    match check(unsafe { libc::poll(files.as_mut_ptr(), files.len() as libc::nfds_t, -1) }) {
+    match check(unsafe { libc::poll(files.as_mut_ptr(), files.len() as libc::nfds_t, time) }) {
         Err(error) if error.kind() != io::ErrorKind::Interrupted => Err(error),
         _ => Ok(()),
     }
@@ -191,4 +193,14 @@ pub fn mount(kind: &std::ffi::CStr, at: &std::ffi::CStr) {
     let _ = std::fs::create_dir_all(at.to_str().unwrap_or("/"));
     // SAFETY: all strings are zero-terminated, and these file systems take no data.
     unsafe { libc::mount(kind.as_ptr(), at.as_ptr(), kind.as_ptr(), 0, ptr::null()) };
+}
+
+/// Makes the files in `image` visible. Only what is in use is unpacked, and Linux can forget it again when memory is short.
+pub fn open_image(image: &std::ffi::CStr, at: &std::ffi::CStr) -> io::Result<()> {
+    std::fs::create_dir_all(at.to_str().unwrap_or("/"))?;
+    let flags = libc::MS_RDONLY | libc::MS_NODEV | libc::MS_NOSUID;
+    let kind = c"erofs".as_ptr();
+    // SAFETY: as above.
+    check(unsafe { libc::mount(image.as_ptr(), at.as_ptr(), kind, flags, ptr::null()) })?;
+    Ok(())
 }

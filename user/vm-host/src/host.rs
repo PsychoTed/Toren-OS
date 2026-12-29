@@ -22,8 +22,9 @@
 //! With the argument `sound SECONDS[:PERIOD,PERIOD...][+THREADS]` the sound guest plays a tone for so long with each period instead. Then
 //! `vm-host` says how late the guest was, and ends.
 //!
-//! With the argument `graphics` it runs the graphics guest: `pci-device` is a graphics card, `graphics` is the right to receive the calls of the
-//! programs that draw, and nothing else is given. What the guest says of itself comes on the screen.
+//! With the argument `graphics MIB` it runs the graphics guest: `pci-device` is a graphics card, `graphics` is the right to receive the calls of the
+//! programs that draw, and nothing else is given. What the guest says of itself comes on the screen. The guest may have so much
+//! memory of its own, beside what it starts with.
 //!
 //! With the argument `check` it does not wait, and ends with 0 as soon as the guest's own program reports that it runs.
 
@@ -31,6 +32,7 @@ use crate::boot::{self, Layout};
 use crate::console::{Held, Lines};
 use crate::devices::{self, CARDS, Devices, GRAPHICS_CARDS, SOUND_CARDS};
 use crate::firmware::Firmware;
+use crate::growth::{self, Blocks};
 use crate::memory::Memory;
 use crate::net;
 use crate::net_device::{Card, Link};
@@ -47,7 +49,7 @@ use libtoren::startup::Startup;
 use libtoren::vm::{Caller, Exit, Start, Vm};
 use libtoren::{
     Deadline, Error, Handle, Notification, OwnedHandle, clock_get, debug_write, hwlog, mem_create,
-    mem_map, mem_map_object, pci_config_read, pci_config_write, pci_enable_bus_master,
+    mem_map, mem_map_object, mem_unmap, pci_config_read, pci_config_write, pci_enable_bus_master,
     pci_irq_bind, thread_create, thread_exit, window,
 };
 
@@ -75,6 +77,11 @@ const STACK: u64 = 16 * PAGE;
 const BUSY_STACK_VA: u64 = 0x2d60_0000;
 /// Of the programs that draw: a page for each, and the books.
 const PAINTER_VA: [u64; 2] = [0x2d80_0000, 0x2e00_0000];
+/// The graphics guest's own memory that comes and goes.
+const GROWTH_VA: u64 = 0x10_0000_0000;
+/// Memory that comes is used at once, three quarters of it only for what Linux can move away again. And the files that came
+/// with it are in memory that another file system can be opened from.
+const GRAPHICS_MEMORY: &str = "rootfstype=ramfs memhp_default_state=online memory_hotplug.online_policy=auto-movable memory_hotplug.auto_movable_ratio=300 ";
 /// What Linux printed: all of its start, and some more.
 const HELD_VA: u64 = 0x2d10_0000;
 const HELD: u64 = 8 * PAGE;
@@ -143,14 +150,82 @@ pub fn say(text: core::fmt::Arguments<'_>) {
 struct Ram {
     base: *mut u8,
     layout: Layout,
+    /// The blocks that have come, a bit for each ([`growth`]).
+    blocks: [u64; growth::BLOCKS.div_ceil(64)],
 }
 
 impl Ram {
     /// Where `length` bytes at `address` are, if they are all inside.
     fn at(&self, address: u64, length: usize) -> Option<*mut u8> {
+        if let Some(offset) = address.checked_sub(growth::START) {
+            let last = offset.checked_add((length as u64).max(1) - 1)?;
+            let mut blocks = offset / growth::BLOCK..=last / growth::BLOCK;
+            return blocks
+                .all(|block| self.has(block as usize))
+                .then(|| (window(GROWTH_VA) + offset) as *mut u8);
+        }
         self.layout
             .offset(address, length as u64)
             .map(|offset| self.base.wrapping_add(offset as usize))
+    }
+
+    fn has(&self, block: usize) -> bool {
+        let word = self.blocks.get(block / 64);
+        word.is_some_and(|word| word & 1 << (block % 64) != 0)
+    }
+}
+
+/// The guest's memory, and the machine that can get more.
+struct Growing<'a> {
+    ram: &'a mut Ram,
+    vm: &'a Vm,
+}
+
+impl Memory for Growing<'_> {
+    fn read(&self, address: u64, data: &mut [u8]) -> bool {
+        self.ram.read(address, data)
+    }
+
+    fn write(&mut self, address: u64, data: &[u8]) -> bool {
+        self.ram.write(address, data)
+    }
+}
+
+impl Blocks for Growing<'_> {
+    fn has(&self, block: usize) -> bool {
+        self.ram.has(block)
+    }
+
+    fn give(&mut self, block: usize) -> bool {
+        let offset = block as u64 * growth::BLOCK;
+        let here = window(GROWTH_VA) + offset;
+        let new = || {
+            let memory = mem_create(growth::BLOCK / PAGE)?;
+            // SAFETY: the addresses are the block's, and it is not there.
+            unsafe { mem_map_object(memory.handle(), here, true)? };
+            self.vm.map(
+                memory.handle(),
+                growth::START + offset,
+                growth::BLOCK / PAGE,
+                true,
+            )
+        };
+        if new().is_err() {
+            // SAFETY: as above. What is not mapped is skipped.
+            let _ = unsafe { mem_unmap(here, growth::BLOCK) };
+            return false;
+        }
+        self.ram.blocks[block / 64] |= 1 << (block % 64);
+        true
+    }
+
+    fn take(&mut self, block: usize) {
+        self.ram.blocks[block / 64] &= !(1 << (block % 64));
+        let offset = block as u64 * growth::BLOCK;
+        // If a card does not let go of it, the guest has been stopped, which `Vm::run` says.
+        let _ = self.vm.unmap(growth::START + offset);
+        // SAFETY: only `Ram::at` leads there, and not any more.
+        let _ = unsafe { mem_unmap(window(GROWTH_VA) + offset, growth::BLOCK) };
     }
 }
 
@@ -433,6 +508,11 @@ fn host(
     exposed: bool,
 ) -> Result<(), Failure> {
     let check = args == "check";
+    // MiB that the graphics guest may have of its own, beside what it starts with.
+    let most = args.strip_prefix("graphics ");
+    let graphics = most.is_some();
+    let most = most.map_or(Ok(0), str::parse::<u64>);
+    let most = most.map_err(|_| Error::InvalidArgument)? << 20;
     let bell = Notification::create()?;
     let wake = Notification(bell.handle());
     let mut devices = Devices::new();
@@ -449,7 +529,13 @@ fn host(
         speaker: speaker.map(|service| Speaker::new(service, wake, LINK_VA)),
         painter: programs
             .map(|programs| {
-                Painter::new(programs, wake, window(PAINTER_VA[1]), window(PAINTER_VA[0]))
+                Painter::new(
+                    programs,
+                    wake,
+                    window(PAINTER_VA[1]),
+                    window(PAINTER_VA[0]),
+                    most,
+                )
             })
             .transpose()?,
         sound: match args.strip_prefix("sound ") {
@@ -460,6 +546,7 @@ fn host(
             }
             None => None,
         },
+        asked: None,
         done: false,
     };
     devices.firmware.connect(true);
@@ -483,7 +570,6 @@ fn host(
         wifi.guest_starts();
     }
 
-    let graphics = args == "graphics";
     let sizes = if graphics { GRAPHICS_PARTS } else { PARTS };
     let mut parts: [Option<OwnedHandle>; PARTS_MAX] = [const { None }; PARTS_MAX];
     let mut regions = [(creator, 0); PARTS_MAX];
@@ -513,6 +599,7 @@ fn host(
     let mut ram = Ram {
         base: window(MEMORY_VA) as *mut u8,
         layout,
+        blocks: [0; growth::BLOCKS.div_ceil(64)],
     };
     let boot::Start {
         entry,
@@ -531,7 +618,9 @@ fn host(
     let sound_guest = outside.sound.is_some() || outside.speaker.is_some();
     let command_line = Text::<512>::new(format_args!(
         "earlycon=uart8250,io,0x3f8 console=ttyS0 panic=-1 reboot=t tsc=reliable tsc_early_khz={khz} {}{}",
-        if sound_guest || graphics {
+        if graphics {
+            GRAPHICS_MEMORY
+        } else if sound_guest {
             ""
         } else {
             "ath9k.use_msi=1 "
@@ -702,7 +791,9 @@ struct Outside {
     painter: Option<Painter>,
     /// The test with a tone.
     sound: Option<Player>,
-    /// The sound guest has nothing more to do.
+    /// Since when the guest has more memory than it should.
+    asked: Option<u64>,
+    /// The guest has nothing more to do.
     done: bool,
 }
 
@@ -728,7 +819,19 @@ impl Outside {
             return Ok(());
         }
         if let Some(painter) = &mut self.painter {
-            painter.exchange(vm, &mut devices.graphics, ram, clock_get()?)?;
+            let now = clock_get()?;
+            painter.exchange(vm, &mut devices.graphics, ram, now)?;
+            if let Some(blocks) = painter.blocks(now) {
+                devices.growth.want(blocks);
+            }
+            devices.growth.answer(&mut Growing { ram, vm });
+            // While programs draw they would lose their pictures. The kernel starts the guest again after such an end.
+            if devices.growth.overdue(&mut self.asked, now) && !painter.in_use() {
+                say(format_args!(
+                    "vm-host: the graphics guest does not give its memory back\n"
+                ));
+                self.done = true;
+            }
             interrupt(vm, devices);
             return Ok(());
         }

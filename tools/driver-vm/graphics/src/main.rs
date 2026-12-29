@@ -21,7 +21,7 @@ use std::os::unix::fs::{OpenOptionsExt, chown};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{fs, thread};
 
 const SERVER: &str = "/usr/bin/virgl_render_server";
@@ -29,6 +29,11 @@ const SERVER: &str = "/usr/bin/virgl_render_server";
 const CAPSET: &str = "/etc/venus.capset";
 /// The render processes' user and group. They may use the card and none of this program's files.
 const RENDERER: u32 = 1000;
+/// The memory is looked at this often while a program draws.
+const LOOK: Duration = Duration::from_millis(50);
+const LOOK_IDLE: Duration = Duration::from_secs(2);
+/// A smaller change is not told.
+const WORTH: u64 = 4 << 20;
 /// How much is read from Toren before the rest gets its turn.
 const BURST: usize = 64 * 1024;
 
@@ -117,6 +122,9 @@ struct Painter {
     server: Server,
     memory: fs::File,
     connections: HashMap<u32, Connection>,
+    looked: Instant,
+    /// All its memory and what was available, as Toren was last told.
+    told: (u64, u64),
 }
 
 impl Painter {
@@ -217,6 +225,24 @@ impl Painter {
         }
     }
 
+    /// Toren gives and takes memory after what this says.
+    fn tell_memory(&mut self) -> io::Result<()> {
+        self.looked = Instant::now();
+        let all = fs::read_to_string("/proc/meminfo")?;
+        let bytes = |name: &str| {
+            let mut lines = all.lines();
+            let value = lines.find_map(|line| line.strip_prefix(name)?.strip_suffix("kB"));
+            value?.trim().parse::<u64>().ok().map(|value| value * 1024)
+        };
+        let values = bytes("MemTotal:").zip(bytes("MemAvailable:"));
+        let (total, available) = values.ok_or(io::ErrorKind::InvalidData)?;
+        if total != self.told.0 || available.abs_diff(self.told.1) >= WORTH {
+            self.told = (total, available);
+            self.pipe.say(FromGuest::Memory { total, available });
+        }
+        Ok(())
+    }
+
     fn run(&mut self) -> io::Result<()> {
         loop {
             let entry = |fd: RawFd, more: bool| libc::pollfd {
@@ -237,7 +263,15 @@ impl Painter {
                     files.push(entry(context.socket.as_raw_fd(), context.is_behind()));
                 }
             }
-            system::wait(&mut files)?;
+            let often = if self.connections.is_empty() {
+                LOOK_IDLE
+            } else {
+                LOOK
+            };
+            system::wait(&mut files, often)?;
+            if self.looked.elapsed() >= LOOK {
+                self.tell_memory()?;
+            }
             if files[2].revents != 0 {
                 // It says nothing unasked.
                 return Err(io::Error::other("the render server has ended"));
@@ -301,6 +335,9 @@ fn give_card() -> io::Result<()> {
 }
 
 fn start() -> io::Result<Painter> {
+    if Path::new("/system.erofs").exists() {
+        system::open_image(c"/system.erofs", c"/usr")?;
+    }
     let capset = fs::read(CAPSET)?;
     let memory = fs::OpenOptions::new()
         .read(true)
@@ -326,12 +363,17 @@ fn start() -> io::Result<Painter> {
     pipe.to.extend(capset);
     pipe.flush()?;
     println!("driver-vm: graphics ready");
-    Ok(Painter {
+    let mut painter = Painter {
         pipe,
         server,
         memory,
         connections: HashMap::new(),
-    })
+        looked: Instant::now(),
+        told: (0, 0),
+    };
+    painter.tell_memory()?;
+    painter.pipe.flush()?;
+    Ok(painter)
 }
 
 fn main() {

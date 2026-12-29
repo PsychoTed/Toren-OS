@@ -269,6 +269,29 @@ pub fn free_unlinked(memory: &mut impl Memory, mut table: u64) {
     }
 }
 
+/// The real address behind one of a virtual machine's, as its CPU finds it. While that CPU is held
+/// up in the guest's exit nothing on the way is given back, so this needs no lock.
+#[cfg(feature = "hypervisor")]
+pub fn behind(memory: &impl Memory, format: Format, root: u64, levels: u32, at: u64) -> Option<u64> {
+    if at >> (12 + 9 * levels) != 0 {
+        return None;
+    }
+    let mut table = root;
+    for level in (0..levels).rev() {
+        let entry = memory.read(slot(table, at, level));
+        // An emptied table begins with the address of another one, which does not have this bit.
+        if entry & 1 == 0 {
+            return None;
+        }
+        if !format.is_table(entry, level) {
+            let size = PAGE << (9 * level);
+            return Some((entry & ADDRESS & !(size - 1)) | at % size);
+        }
+        table = entry & ADDRESS;
+    }
+    None
+}
+
 fn slot(table: u64, at: u64, level: u32) -> u64 {
     table + (at >> (12 + 9 * level)) % ENTRIES * 8
 }

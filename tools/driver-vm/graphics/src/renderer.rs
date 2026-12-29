@@ -29,7 +29,7 @@ const SHM: u32 = 2;
 /// The commands in the first message of a submission.
 const INLINE: usize = 256;
 /// What may wait for a render process that does not read. `vm-host` lets a program have less on its way.
-const QUEUE_MAX: usize = 16384;
+const QUEUE_MAX: usize = 32768;
 
 fn words<const N: usize>(values: [u32; N]) -> Vec<u8> {
     values.into_iter().flat_map(u32::to_le_bytes).collect()

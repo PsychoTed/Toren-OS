@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The devices the guest finds: a serial port, a network card, a pipe for a USB device, one for the Wi-Fi network's name and password,
-//! one for firmware, one for sound, one for graphics, and an I/O APIC. Everything else answers as an empty bus does.
+//! one for firmware, one for sound, one for graphics, memory that comes and goes, and an I/O APIC. Everything else answers as an empty bus does.
 
+use super::growth::Growth;
 use super::ioapic::{self, IoApic};
 use super::net::Net;
 use super::pci::{Passed, Pci};
@@ -30,6 +31,7 @@ pub struct Devices {
     pub firmware: Port,
     pub sound: Port,
     pub graphics: Port,
+    pub growth: Growth,
 }
 
 /// Where Linux finds the network card and the pipes, and their interrupt lines. It is told on its command line
@@ -46,12 +48,15 @@ const SOUND: u64 = 0xd000_4000;
 const SOUND_LINE: usize = 9;
 const GRAPHICS: u64 = 0xd000_5000;
 const GRAPHICS_LINE: usize = 10;
+const GROWTH: u64 = 0xd000_6000;
+const GROWTH_LINE: usize = 11;
 /// What the network guest is told of, and what the sound guest and the graphics guest are.
 pub const CARDS: &str = "virtio_mmio.device=0x200@0xd0000000:5 \
     virtio_mmio.device=0x200@0xd0001000:6 virtio_mmio.device=0x200@0xd0002000:7 \
     virtio_mmio.device=0x200@0xd0003000:8";
 pub const SOUND_CARDS: &str = "virtio_mmio.device=0x200@0xd0004000:9";
-pub const GRAPHICS_CARDS: &str = "virtio_mmio.device=0x200@0xd0005000:10";
+pub const GRAPHICS_CARDS: &str =
+    "virtio_mmio.device=0x200@0xd0005000:10 virtio_mmio.device=0x200@0xd0006000:11";
 /// A card that is lent has its registers below this, or from [`FREE`] to the I/O APIC.
 #[cfg(target_os = "none")]
 pub const FIRST: u64 = NET;
@@ -60,7 +65,7 @@ pub const FREE: u64 = 0xe000_0000;
 /// The guest's end of the cable between it and Toren. Nobody else sees it.
 const NET_ADDRESS: [u8; 6] = [2, 0, 0, 0, 0, 1];
 const _: () = assert!(virtio::SIZE == 0x200 && NET == 0xd000_0000 && NET_LINE == 5);
-const _: () = assert!(GRAPHICS + virtio::SIZE <= FREE && FREE < ioapic::ADDRESS);
+const _: () = assert!(GROWTH + virtio::SIZE <= FREE && FREE < ioapic::ADDRESS);
 
 /// The old timer chip's speaker channel. Linux counts it down to measure the clock, and gives up at once only
 /// if it reads as finished.
@@ -81,6 +86,7 @@ impl Devices {
             firmware: Port::new("firmware"),
             sound: Port::new("sound"),
             graphics: Port::new("graphics"),
+            growth: Growth::new(),
         }
     }
 
@@ -137,6 +143,8 @@ impl Devices {
                     self.sound.read(offset, width).into()
                 } else if let Some(offset) = Self::card(GRAPHICS, address) {
                     self.graphics.read(offset, width).into()
+                } else if let Some(offset) = Self::card(GROWTH, address) {
+                    self.growth.read(offset, width).into()
                 } else {
                     self.pci.memory_read(address, width).unwrap_or(u64::MAX)
                 }
@@ -160,6 +168,8 @@ impl Devices {
             return self.sound.write(offset, width, value as u32);
         } else if let Some(offset) = Self::card(GRAPHICS, address) {
             return self.graphics.write(offset, width, value as u32);
+        } else if let Some(offset) = Self::card(GROWTH, address) {
+            return self.growth.write(offset, width, value as u32);
         }
         false
     }
@@ -174,6 +184,7 @@ impl Devices {
             (self.firmware.interrupt(), FIRMWARE_LINE),
             (self.sound.interrupt(), SOUND_LINE),
             (self.graphics.interrupt(), GRAPHICS_LINE),
+            (self.growth.interrupt(), GROWTH_LINE),
         ]
         .into_iter()
         .filter_map(|(news, line)| news.then(|| self.ioapic.raise(line)).flatten())
@@ -225,8 +236,11 @@ mod tests {
 
     #[test]
     fn the_cards_are_where_linux_is_told() {
-        let cards = CARDS.split(' ').chain([SOUND_CARDS, GRAPHICS_CARDS]);
-        for (card, queues) in cards.zip([2, 6, 6, 6, 6, 6]) {
+        let cards = CARDS
+            .split(' ')
+            .chain([SOUND_CARDS])
+            .chain(GRAPHICS_CARDS.split(' '));
+        for (card, queues) in cards.zip([2, 6, 6, 6, 6, 6, 1]) {
             let (address, line) = card
                 .strip_prefix("virtio_mmio.device=0x200@0x")
                 .and_then(|place| place.split_once(':'))
@@ -247,7 +261,10 @@ mod tests {
             };
             // A look at a queue in memory that is not there: the card stops, and says so.
             let mut nowhere = crate::memory::tests::Ram(Vec::new());
-            if queues == 2 {
+            if queues == 1 {
+                crate::virtio::tests::start::<1>(&mut write, 0);
+                devices.growth.answer(&mut nowhere);
+            } else if queues == 2 {
                 crate::virtio::tests::start::<2>(&mut write, 0);
                 let frame = &mut [0; super::super::net::FRAME_MAX];
                 assert_eq!(devices.net.sent(&mut nowhere, frame), None);

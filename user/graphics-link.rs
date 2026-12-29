@@ -196,6 +196,11 @@ pub enum FromGuest {
     Ended {
         connection: u32,
     },
+    /// All the memory that the guest has of its own and what it could still use, in bytes. Now and then.
+    Memory {
+        total: u64,
+        available: u64,
+    },
 }
 
 impl FromGuest {
@@ -234,6 +239,12 @@ impl FromGuest {
                 connection,
                 ..head
             },
+            Self::Memory { total, available } => Head {
+                kind: 6,
+                first: total,
+                second: available,
+                ..head
+            },
         }
         .encode()
     }
@@ -245,7 +256,7 @@ impl FromGuest {
             number,
             detail,
             first,
-            ..
+            second,
         } = Head::decode(bytes);
         Some(match kind {
             1 if detail as usize <= MORE_MAX => Self::Ready { length: detail },
@@ -257,6 +268,10 @@ impl FromGuest {
             },
             4 => Self::Lost { connection },
             5 => Self::Ended { connection },
+            6 => Self::Memory {
+                total: first,
+                available: second,
+            },
             _ => return None,
         })
     }
@@ -313,6 +328,10 @@ mod tests {
             },
             FromGuest::Lost { connection },
             FromGuest::Ended { connection },
+            FromGuest::Memory {
+                total: 5 << 30,
+                available: 7,
+            },
         ] {
             assert_eq!(FromGuest::decode(&message.encode()), Some(message));
         }
@@ -331,7 +350,7 @@ mod tests {
         for bytes in [bad(0, 0), bad(6, 0), bad(3, 2), bad(5, MORE_MAX as u32 + 1)] {
             assert_eq!(ToGuest::decode(&bytes), None);
         }
-        for bytes in [bad(0, 0), bad(6, 0), bad(1, MORE_MAX as u32 + 1)] {
+        for bytes in [bad(0, 0), bad(7, 0), bad(1, MORE_MAX as u32 + 1)] {
             assert_eq!(FromGuest::decode(&bytes), None);
         }
     }

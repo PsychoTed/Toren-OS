@@ -4,6 +4,7 @@
 
 use crate::graphics::{CONNECTIONS, News, Tables};
 use crate::graphics_protocol::{self as gp, Area, State};
+use crate::growth::Need;
 use crate::host::{MAP_WRITE, say};
 use crate::memory::Memory;
 use crate::port::Port;
@@ -58,6 +59,9 @@ pub struct Painter {
     begun: Option<u64>,
     /// Given a capability of their own, ever.
     count: u64,
+    /// What the guest last said of its own memory: all, and available.
+    memory: Option<(u64, u64)>,
+    need: Need,
 }
 
 struct Answer {
@@ -79,12 +83,13 @@ impl Answer {
 }
 
 impl Painter {
-    /// `tables` and `pages` are free addresses, the second for a page for each connection.
+    /// `tables` and `pages` are free addresses, the second for a page for each connection. `most`: bytes that the guest may have of its own.
     pub fn new(
         programs: Handle,
         wake: Notification,
         tables: u64,
         pages: u64,
+        most: u64,
     ) -> Result<Self, Error> {
         let programs = Endpoint(programs);
         let connections = Endpoint::create()?;
@@ -107,6 +112,8 @@ impl Painter {
             look: 0,
             begun: None,
             count: 0,
+            memory: None,
+            need: Need::new(most),
         })
     }
 
@@ -160,6 +167,18 @@ impl Painter {
         Ok(())
     }
 
+    /// Has any program a connection?
+    pub fn in_use(&self) -> bool {
+        self.tables.in_use()
+    }
+
+    /// How many blocks of its own the guest should have, once it has said what it uses.
+    pub fn blocks(&mut self, now: u64) -> Option<usize> {
+        let (total, available) = self.memory?;
+        let busy = self.tables.in_use();
+        Some(self.need.blocks(total, available, busy, now))
+    }
+
     fn hear(&mut self, vm: &Vm, port: &mut Port, ram: &mut impl Memory) -> Result<(), Error> {
         let mut hidden = Ok(());
         loop {
@@ -178,6 +197,10 @@ impl Painter {
                 Some(News::Passed(place, line, fence)) => (place, State::done(line), fence),
                 Some(News::Lost(place)) => (place, State::LOST, 1),
                 Some(News::Ended(_)) => continue,
+                Some(News::Memory(total, available)) => {
+                    self.memory = Some((total, available));
+                    continue;
+                }
             };
             if let Some(client) = &mut self.clients[place] {
                 client.tell(word, value);
@@ -321,13 +344,12 @@ impl Painter {
                             *at = u32::from_le_bytes(*size);
                         }
                         let show = |index: usize, start, size: u64| match &caps[index] {
-                            Some(memory) => {
-                                vm.map(memory.handle(), start, size / PAGE)
-                                    .map_err(|error| match error {
-                                        Error::NoMemory => gp::ERR_NO_MEMORY,
-                                        _ => gp::ERR_MALFORMED,
-                                    })
-                            }
+                            Some(memory) => vm
+                                .map(memory.handle(), start, size / PAGE, false)
+                                .map_err(|error| match error {
+                                    Error::NoMemory => gp::ERR_NO_MEMORY,
+                                    _ => gp::ERR_MALFORMED,
+                                }),
                             None => Err(gp::ERR_MALFORMED),
                         };
                         self.tables
