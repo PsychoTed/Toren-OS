@@ -2522,6 +2522,24 @@ fn with_folders() -> [Member<Near>; 2] {
     [first, second]
 }
 
+/// Flatpak has one for each app.
+#[test]
+fn a_folder_in_run_from_the_start() {
+    let near = Near(Rc::new(RefCell::new(Group::new(Tree::default(), 7, 0))), 0);
+    near.0.borrow_mut().folder_in_run(b"app", b"org.a.B");
+    let mut program = Member::new(near, 7);
+    let root = program.root();
+    let run = program.lookup(root, b"run").unwrap().0;
+    let (outer, metadata) = program.lookup(run, b"app").unwrap();
+    assert_eq!(metadata.permissions, 0o755);
+    let (own, metadata) = program.lookup(outer, b"org.a.B").unwrap();
+    assert_eq!((metadata.kind, metadata.permissions), (Kind::Folder, 0o700));
+    Files::create(&mut program, own, b"a", Kind::File, 0o600).unwrap();
+    assert!(program.lookup(own, b"a").is_ok());
+    // The others are where they were.
+    assert!(program.lookup(run, b"user").is_ok());
+}
+
 #[test]
 fn folders_in_memory() {
     let [mut first, mut second] = with_folders();

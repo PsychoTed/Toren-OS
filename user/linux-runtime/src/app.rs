@@ -53,6 +53,11 @@ pub const ENVIRONMENT: &[&[u8]] = &[
     b"TERM=ansi",
 ];
 
+/// Before the app's id. Scripts that start apps from Flathub ask for it, and some do not find the app's files without it.
+pub const ID: &[u8] = b"FLATPAK_ID=";
+/// The folder in `/run` where Flatpak has a folder for each app, with its id. Some keep passing files there.
+pub const OWN_RUN: &[u8] = b"app";
+
 /// The texts in the programs themselves, with letters of all languages.
 pub const NO_LANGUAGE: &[u8] = b"LANG=C.UTF-8";
 /// What programs call a language, by its code: the country says how dates and numbers are written.

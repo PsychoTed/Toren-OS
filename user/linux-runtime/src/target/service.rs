@@ -181,7 +181,7 @@ pub fn run(startup: &Startup<'_>, requests: Handle) -> ! {
     let picks = root
         .and_then(|root| root.take_picks(&key).ok())
         .map(|()| key);
-    let service = Service {
+    let mut service = Service {
         group,
         places: [(0, Place::new(Notification(wake), None, 0))].into(),
         requests,
@@ -203,11 +203,15 @@ pub fn run(startup: &Startup<'_>, requests: Handle) -> ! {
             Some(&*(at as *const Input))
         }
     });
+    let mut id = [0; input::NAME];
     let watched = Watched {
         events,
         input,
         desktop,
     };
+    if let Some(id) = input.and_then(|input| input.app(&mut id)) {
+        service.group.folder_in_run(app::OWN_RUN, id);
+    }
     // SAFETY: there is no other thread yet.
     if unsafe { SERVICE.fill(service) }.is_err() {
         fail("the service cannot start");
