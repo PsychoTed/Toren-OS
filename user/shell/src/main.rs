@@ -46,6 +46,10 @@ mod devices;
 #[cfg(any(test, target_os = "none"))]
 #[cfg_attr(not(target_os = "none"), allow(dead_code))] // host: only the unit tests use it
 mod downloads;
+#[cfg(target_os = "none")]
+#[path = "../../graphics-protocol.rs"]
+#[allow(dead_code)] // the service's side
+mod graphics_protocol;
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
 mod json;
 #[cfg(any(test, target_os = "none"))]
@@ -82,6 +86,7 @@ mod target {
     mod apps;
     mod clock;
     mod fetch;
+    mod graphics;
     mod info;
     mod installed;
     mod launch;
@@ -370,6 +375,12 @@ mod target {
             run: Shell::sound,
         },
         Command {
+            names: &["graphics"],
+            usage: Usage::None,
+            help: Msg::HelpGraphics,
+            run: Shell::graphics,
+        },
+        Command {
             names: &["run", "start"],
             usage: Usage::Arg(Msg::ArgProgram),
             help: Msg::HelpRun,
@@ -588,6 +599,8 @@ mod target {
         wifi: Option<Handle>,
         /// Plays, and sets the volume, if there is a sound controller.
         sound: Option<Handle>,
+        /// The way to a graphics card, if there is a guest for one.
+        graphics: Option<Handle>,
         info_buf: Option<info::Buffer>,
         tfs_client: Option<(Handle, u64)>,
         /// The disk's read-only endpoint and the `fsread` image (`foreign`).
@@ -767,6 +780,7 @@ mod target {
                 net: startup.capability("net"),
                 wifi: startup.capability("wifi"),
                 sound: startup.capability("sound"),
+                graphics: startup.capability("graphics"),
                 info_buf: info::buffer(),
                 tfs_client,
                 foreign: startup.capability("block-ro"),

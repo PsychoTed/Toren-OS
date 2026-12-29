@@ -51,7 +51,7 @@ fn launch(receive: Grant<'static>, files: &Grant<'static>, net: Option<&Grant<'s
     // As a shell's, which explains the two that are transferable (`crate::user_shell`).
     let own = |name, object, rights, flags| Grant { name, object, rights, under: None, flags };
     let mut grants = alloc::vec::Vec::new();
-    grants.try_reserve_exact(10).map_err(|_| StartError::NoMemory)?;
+    grants.try_reserve_exact(11).map_err(|_| StartError::NoMemory)?;
     grants.push(receive);
     grants.push(own("spawner", Object::Spawner(spawner), rights::SEND, 0));
     grants.push(own("new-code", Object::NewCode, rights::EXECUTE, flags::TRANSFERABLE));
@@ -62,7 +62,7 @@ fn launch(receive: Grant<'static>, files: &Grant<'static>, net: Option<&Grant<'s
     grants.extend(net.cloned());
     // For the apps that may play sound.
     #[cfg(all(target_arch = "x86_64", feature = "hypervisor"))]
-    grants.extend(crate::virtual_guest::host::sound_grant());
+    grants.extend(crate::virtual_guest::host::sound_grant().into_iter().chain(crate::virtual_guest::host::graphics_grant()));
     // For Windows programs, which cannot use a font that is not among their own files. The worker hands it on.
     let font = super::session_launcher::font_grant();
     grants.extend(font.map(|font| Grant { flags: flags::TRANSFERABLE, ..font }));
