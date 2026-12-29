@@ -9,6 +9,8 @@ use std::ffi::{CStr, c_int};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::process::CommandExt;
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::time::Duration;
 
@@ -692,6 +694,12 @@ fn refused(user: isize) {
         println!("still there: {}", open(c"/proc", 0) >= 0);
         show!("chdir", CHDIR, c"/proc".as_ptr() as usize);
     });
+    child("called as Chromium calls its second zygote", 0, || {
+        std::io::stdout().flush().unwrap();
+        let program = std::env::current_exe().unwrap();
+        let args = ["claims", "--type=zygote", "--no-zygote-sandbox"];
+        println!("{}", Command::new(program).args(args).exec());
+    });
     child("ways out", NEWUSER | NEWIPC | NEWNET, || {
         let outside = call(GETPPID, [0; 6]) as usize;
         let folder = File::open(".").unwrap();
@@ -717,7 +725,21 @@ fn refused(user: isize) {
     });
 }
 
+/// Whoever says that it is that process hears that there are no filters, and has nothing for it.
+fn claims() {
+    no_new_privileges();
+    show!("filters", PRCTL, 22, 2, 0);
+    println!("filter: {}", filter(0, &firefox()));
+    show!("mode", PRCTL, 21);
+    // The lock without a filter needs the same right as before.
+    show!("chroot", 161, c"/proc/self/fdinfo".as_ptr() as usize);
+    child("its child", 0, || println!("filter: {}", filter(0, &firefox())));
+}
+
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("claims") {
+        return claims();
+    }
     // Before a namespace makes everybody else nobody.
     let user = call(102, [0; 6]);
     fs::write("filtered-a", "from the broker").unwrap();

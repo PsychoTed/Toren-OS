@@ -17,6 +17,15 @@ the helper: 24 [-1, 0, -1] true 0
 still there: true
 chdir: 0
 ended true 0
+-- called as Chromium calls its second zygote
+filters: -22
+filter: -22
+mode: 0
+chroot: -1
+-- its child
+filter: -22
+ended true 0
+ended true 0
 -- ways out
 filter: 0
 access: -3
