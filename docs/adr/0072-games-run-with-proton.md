@@ -22,7 +22,21 @@ into as well. Nothing in the files is run or trusted for this.
 It can be wrong in both directions: a program can load Direct3D by name while it runs, and an ordinary program can use it for its window. Therefore
 point 2 lets the user change it.
 
-An installer has no Direct3D. The choice is made for each start, by the file that the shortcut leads to, and not once when the installer ran.
+An installer has no Direct3D. So the first start of a program looks at the file that its shortcut leads to, and not at the installer. Once
+Proton was chosen it stays chosen, by Toren or by the user: one byte in `/user/apps/windows/<id>/engine`.
+
+A click with the right button in the Apps menu has "Start with Wine" and "Start with Proton". When a program needs Proton and it is not there,
+the menu asks: get it, start with Wine, or cancel. "Get Proton" opens Proton's page in the app library, where the user sees the size and presses Install.
+Nothing is fetched before that.
+
+## Proton is an app of its own
+
+It is in `/apps/linux/`, as Wine is, and the package service installs, updates and removes it with the same code (`user/toren-packages/src/tool.rs`).
+On Flathub it is an extension of Steam, so Toren takes its runtime from there. Mesa's Vulkan driver for the same runtime is installed as a
+part of it, in `/app/graphics`. Together they are 674 MB to fetch, and the runtime is Wine's. The Apps menu does not show Proton, since it
+starts nothing by itself.
+
+Because it is an ordinary app, it can also be put into an image with `tools/app-bundle`, as Wine is.
 
 ## One `C:` for both
 
@@ -30,7 +44,12 @@ A program keeps its one `C:`. When the other one takes over, `wineboot --update`
 2026-12-28 with the Wine that comes with Toren and GE-Proton11-20: Wine made the `C:`, Proton ran Direct3D 11 and 12 in it, and then Wine ran
 Notepad there again. A file and values in both parts of the registry were unchanged. Two of them must never have it open at the same time.
 
-`toren-version` in the `C:` says which one it was last brought up to date by.
+`toren-version` in the `C:` says which one it was last brought up to date by. It is emptied before the update, so an update that was cut
+short is done again. The change takes about 12 seconds on Linux on a fast computer, and it was tried there and back twice: Direct3D 11 and 12 draw in
+Proton each time, Wine gets its own libraries back, and no link is left that leads nowhere.
+
+The libraries of the runtime come before the older ones that Proton brings. In the other order a library for game controllers does not load,
+and Proton then waits three times for ten seconds at every start.
 
 ## Without Proton's own script
 

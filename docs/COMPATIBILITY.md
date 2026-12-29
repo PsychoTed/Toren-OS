@@ -737,6 +737,11 @@ A program that asks which file to open, or where to save, gets Toren's own file 
 runs. It goes for both of Windows' ways to ask, `GetOpenFileName` with `GetSaveFileName` and `IFileOpenDialog` with `IFileSaveDialog`, in 32-bit and 64-bit programs. A small `comdlg32.dll` of our
 own stands before Wine's (`user/wine-dialogs`), and asks through the portal that Linux apps use. Wine's own dialog, which only sees the program's `C:`, still opens where a program asks for
 a folder. Toren's dialog gives one file at a time, and not the title, the first folder or the extra controls that a program wants.
+
+**Games.** A program that uses Direct3D starts with Proton instead, and Proton is fetched from Flathub when the user agrees
+([ADR-0072](adr/0072-games-run-with-proton.md)). Tried in QEMU with small programs of our own for Direct3D 11 and 12: they draw. No real game has been tried,
+nor a real computer, and there is no graphics card behind it yet: the processor draws, which is far too slow for most games.
+
 A document opens in a Windows program too: "Open with…" in Files, or a double click on a type that no app is known for, asks which of the installed ones it is for, and that is remembered for the
 type ([ADR-0045](adr/0045-the-file-managers-access-to-the-home-folder.md), section 7). The program gets the file as one from the dialog (`T:`), and opens it in the window that it has if it runs already. Not there yet: several files at a time, and programs without a shortcut.
 Installed Linux apps are among the answers too, those whose desktop file says that they open files (`%f`, `%F`, `%u` or `%U` in `Exec`). Such an app gets the file in `/picked`, as one from the
