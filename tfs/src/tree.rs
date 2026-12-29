@@ -42,7 +42,7 @@ use crate::format::{
 };
 use crate::keys::{self, Argon2Params, KeysError, Keystore, Secret, UnlockLimits};
 use crate::pool::{OpenReport, Pool, PoolError};
-use crate::space::{AllocError, Allocator, Reachable};
+use crate::space::{AllocError, Allocator, Reached};
 
 /// Största värde i byte som ligger direkt i lövet.
 pub const MAX_VALUE: usize = 1024;
@@ -1822,10 +1822,9 @@ impl<D: BlockDevice> Tree<D> {
             nodes: NodeCache::default(),
         };
         let ring: Vec<_> = pool.ring().to_vec();
-        // block → (längd, högsta txg som pekar på det)
-        let mut reach: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
-        let mut verified = BTreeMap::new();
-        let mut chosen = None;
+        let mut reach = Reached::new(g.data);
+        let mut verified = Visits::default();
+        let mut chosen: Option<crate::format::Uberblock> = None;
         let mut rewound = 0;
         for ub in &ring {
             stats.repair =
@@ -1844,12 +1843,13 @@ impl<D: BlockDevice> Tree<D> {
                 Some(r) => walk(
                     pool.device_unchecked(),
                     r,
-                    ub.txg,
+                    chosen.map(|_| ub.txg),
                     &mut reach,
                     &mut verified,
                     &mut stats,
                 )?,
             };
+            reach.end_tree();
             if chosen.is_none() {
                 if complete {
                     chosen = Some(*ub);
@@ -1866,14 +1866,8 @@ impl<D: BlockDevice> Tree<D> {
         if chosen.txg != pool.txg() {
             pool.rewind(chosen.txg)?;
         }
-        let items = reach
-            .into_iter()
-            .map(|(start, (len, last_ref_txg))| Reachable {
-                start,
-                len,
-                last_ref_txg,
-            });
-        let space = Allocator::from_reachable(pool.label().geometry.data, chosen.txg, trim, items)?;
+        drop(verified);
+        let space = reach.allocator(chosen.txg, trim);
         let root = chosen.root.map(Child::Clean);
         stats.repair = pool.check_writable().is_ok();
         let tree = Self {
@@ -2755,11 +2749,17 @@ impl<D: BlockDevice> Tree<D> {
         // Bekräftelsen flushar efter alla tidigare skrivningar, också lagningar (DFS-012).
         self.stats.stats.repaired += core::mem::take(&mut self.stats.unflushed);
         self.space.txg_committed(txg)?;
-        for (s, l) in self.space.take_trim() {
-            if self.pool.device_mut()?.discard(s, l).is_err() {
-                self.stats.stats.trim_errors += 1;
-            } else {
-                self.stats.stats.trimmed_blocks += l;
+        loop {
+            let trim = self.space.take_trim();
+            if trim.is_empty() {
+                break;
+            }
+            for (s, l) in trim {
+                if self.pool.device_mut()?.discard(s, l).is_err() {
+                    self.stats.stats.trim_errors += 1;
+                } else {
+                    self.stats.stats.trimmed_blocks += l;
+                }
             }
         }
         Ok(txg)
@@ -3111,9 +3111,9 @@ fn write_data<D: BlockDevice>(
 fn walk<D: BlockDevice>(
     dev: &mut D,
     p: &BlockPtr,
-    txg: u64,
-    reach: &mut BTreeMap<u64, (u64, u64)>,
-    verified: &mut BTreeMap<[u8; BLKPTR_SIZE], Visit>,
+    older: Option<u64>,
+    reach: &mut Reached,
+    verified: &mut Visits,
     stats: &mut Reads,
 ) -> Result<bool, TreeError> {
     // DFS-008: att ett block är nåbart och att delträdet under det är helt är två olika saker.
@@ -3121,15 +3121,16 @@ fn walk<D: BlockDevice>(
     // trasigt barn också räknas som trasigt. Tidigare räckte det att noden redan var besökt.
     // Nyckeln är hela pekaren: en annan pekare till samma block (t.ex. en ogiltig) får inte ärva
     // eller förstöra resultatet. Ett delat delträd nås alltid via samma pekare.
-    let key = BlockPtr::encode(Some(p));
+    // Its hash stands for it: whole pointers would take much memory in a large pool.
+    let key = Visits::key(p);
     // DFS-011: bara en nod som faktiskt lästs och godkänts får läggas in bland de nåbara blocken,
     // också när samma pekare dyker upp igen i ett annat överblock. En ogiltig eller oläsbar pekare
     // (t.ex. in i ringen) skulle annars hamna i allokatorn och stoppa monteringen, trots att ett
     // äldre helt träd hittats.
-    match verified.get(&key) {
+    match verified.get(p.level, &key) {
         Some(Visit::Rejected) => return Ok(false),
-        Some(&Visit::Loaded { complete }) => {
-            record(reach, p, txg);
+        Some(Visit::Loaded { complete }) => {
+            record(reach, p, older)?;
             return Ok(complete);
         }
         None => {}
@@ -3137,18 +3138,18 @@ fn walk<D: BlockDevice>(
     let node = match load(dev, p, stats) {
         Ok(n) => n,
         Err(TreeError::Corrupt { .. } | TreeError::InvalidNodePointer { .. }) => {
-            verified.insert(key, Visit::Rejected);
+            verified.insert(p.level, key, Visit::Rejected);
             return Ok(false);
         }
         Err(e) => return Err(e),
     };
-    record(reach, p, txg);
+    record(reach, p, older)?;
     let mut complete = true;
     match &node.entries {
         Entries::Interior(e) => {
             for (_, c) in e {
                 if let Child::Clean(cp) = c {
-                    complete &= walk(dev, cp, txg, reach, verified, stats)?;
+                    complete &= walk(dev, cp, older, reach, verified, stats)?;
                 }
             }
         }
@@ -3157,18 +3158,18 @@ fn walk<D: BlockDevice>(
         Entries::Leaf(e) => {
             for (_, v) in e {
                 match v {
-                    Val::Data(Data::Clean(dp)) => record(reach, dp, txg),
+                    Val::Data(Data::Clean(dp)) => record(reach, dp, older)?,
                     // Subtrees are walked like the pool's tree. They nest one level only
                     // (`Node::decode`), so the recursion depth stays bounded.
                     Val::Tree(Some(Child::Clean(sp))) => {
-                        complete &= walk(dev, sp, txg, reach, verified, stats)?;
+                        complete &= walk(dev, sp, older, reach, verified, stats)?;
                     }
                     _ => {}
                 }
             }
         }
     }
-    verified.insert(key, Visit::Loaded { complete });
+    verified.insert(p.level, key, Visit::Loaded { complete });
     Ok(complete)
 }
 
@@ -3181,13 +3182,46 @@ enum Visit {
     Loaded { complete: bool },
 }
 
-/// Noterar ett blocks kopior som nåbara, med högsta txg som pekar på dem.
-fn record(reach: &mut BTreeMap<u64, (u64, u64)>, p: &BlockPtr, txg: u64) {
+/// The results of [`walk`], so that a subtree that several trees share is read once. This saves
+/// time and decides nothing: a node that was forgotten is read again and gives the same result.
+/// Therefore the memory for it has a limit. When there are too many of a level they are
+/// forgotten together, and those that are met again are the ones that the older trees share with a
+/// changed neighbour. Nodes high in the tree are few and save the most, so each level has its own.
+#[derive(Debug, Default)]
+struct Visits([BTreeMap<[u8; 16], Visit>; 3]);
+
+impl Visits {
+    /// Leaves, the nodes above them, and all others.
+    const LIMITS: [usize; 3] = [64 * 1024, 128 * 1024, 128 * 1024];
+
+    fn key(p: &BlockPtr) -> [u8; 16] {
+        let hash = blake3::hash(&BlockPtr::encode(Some(p)));
+        let mut key = [0; 16];
+        key.copy_from_slice(&hash.as_bytes()[..16]);
+        key
+    }
+
+    fn get(&self, level: u8, key: &[u8; 16]) -> Option<Visit> {
+        self.0[usize::from(level).min(2)].get(key).copied()
+    }
+
+    fn insert(&mut self, level: u8, key: [u8; 16], visit: Visit) {
+        let level = usize::from(level).min(2);
+        if self.0[level].len() >= Self::LIMITS[level] {
+            self.0[level].clear();
+        }
+        self.0[level].insert(key, visit);
+    }
+}
+
+/// Noterar ett blocks kopior som nåbara.
+fn record(reach: &mut Reached, p: &BlockPtr, older: Option<u64>) -> Result<(), TreeError> {
     for a in [p.addr0, p.addr1] {
         if !a.is_none() {
-            reach.entry(a.block).or_insert((p.blocks(), txg));
+            reach.note(a.block, p.blocks(), older)?;
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]

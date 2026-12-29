@@ -7,6 +7,10 @@
 //! Kostnaden är en genomgång vid montering; beständiga utrymmeskartor kan läggas till senare som
 //! en funktionsflagga när pooler blir stora.
 //!
+//! **Memory.** All that the allocator remembers are sets of blocks (`blockset.rs`), whose size the disk's size
+//! limits, not how much is stored or how it is spread. So a pool that can be mounted when it is empty can also be
+//! mounted when it is full.
+//!
 //! **Fördröjd återanvändning.** Monteringen kan välja en äldre transaktion om den senaste är
 //! skadad (pool.rs). Ett block som frigörs i transaktion `T` (den första vars träd inte längre
 //! pekar på det) får därför inte skrivas över förrän transaktion `T + DEFER_TXGS` är bekräftad.
@@ -24,6 +28,7 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::fmt;
 
+use crate::blockset::BlockSet;
 use crate::format::{RING_SLOTS, Region};
 
 /// Antal transaktioner ett frigjort block väntar innan det kan återanvändas.
@@ -111,26 +116,133 @@ pub struct Reachable {
     pub last_ref_txg: u64,
 }
 
+/// What waits may always take this much memory, and more on a large disk
+/// (`limit`).
+const DEFERRED_BYTES: usize = 256 * 1024;
+/// The most ranges that one [`Allocator::take_trim`] hands out.
+const TRIM_BATCH: usize = 4096;
+
+/// What the trees of the ring reach, collected at mount, newest tree first.
+#[derive(Debug, Clone)]
+pub(crate) struct Reached {
+    region: Region,
+    all: BlockSet,
+    /// The first block of every extent: two different extents that share a block are damage, one
+    /// extent that several trees reach is not.
+    starts: BlockSet,
+    /// What only trees older than the chosen one reach, by the transaction that freed it.
+    freed: BTreeMap<u64, BlockSet>,
+}
+
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "check_region comes first, and a txg that was written is far from the largest number"
+)]
+impl Reached {
+    pub(crate) fn new(region: Region) -> Self {
+        Self {
+            region,
+            all: BlockSet::default(),
+            starts: BlockSet::default(),
+            freed: BTreeMap::new(),
+        }
+    }
+
+    /// Notes an extent that a tree points to. `older` is that tree's transaction if a newer tree
+    /// is the one that the pool goes on from: what only it reaches was freed in the one after.
+    pub(crate) fn note(
+        &mut self,
+        start: u64,
+        len: u64,
+        older: Option<u64>,
+    ) -> Result<(), AllocError> {
+        check_region(self.region, start, len)?;
+        if self.starts.has(start) {
+            return Ok(());
+        }
+        if self.all.overlaps(start, len) {
+            return Err(AllocError::Overlap { start });
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        self.starts.insert(start, 1);
+        self.all.insert(start, len);
+        if let Some(txg) = older {
+            self.freed.entry(txg + 1).or_default().insert(start, len);
+        }
+        Ok(())
+    }
+
+    /// Call it after each tree, so that what was freed takes little memory (`limit`).
+    pub(crate) fn end_tree(&mut self) {
+        limit(&mut self.freed, self.region);
+    }
+
+    /// The allocator for a pool whose newest transaction is `committed_txg`.
+    pub(crate) fn allocator(self, committed_txg: u64, trim: bool) -> Allocator {
+        drop(self.starts);
+        let mut a = Allocator::new(self.region, committed_txg, trim);
+        for (start, len) in self.all.runs() {
+            a.free.remove(start, len);
+        }
+        a.deferred = self.freed;
+        a.release_due();
+        a.limit_deferred();
+        a
+    }
+}
+
+/// Keeps the blocks that wait in few sets when they take much memory: then all become one,
+/// which waits as long as the latest of them. Later than needed is always safe. All of them must
+/// be from committed transactions, since the others can still be dropped.
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "far below the size of the memory"
+)]
+fn limit(freed: &mut BTreeMap<u64, BlockSet>, region: Region) {
+    let limit = DEFERRED_BYTES + (region.len / 32_768) as usize * 4096;
+    if freed.values().map(BlockSet::bytes).sum::<usize>() > limit {
+        join(freed);
+    }
+}
+
+fn join(freed: &mut BTreeMap<u64, BlockSet>) {
+    let Some((latest, mut joined)) = freed.pop_last() else {
+        return;
+    };
+    for set in core::mem::take(freed).into_values() {
+        joined.absorb(&set);
+    }
+    freed.insert(latest, joined);
+}
+
+fn check_region(region: Region, start: u64, len: u64) -> Result<(), AllocError> {
+    match start.checked_add(len) {
+        Some(end) if start >= region.start && end <= region.end() => Ok(()),
+        _ => Err(AllocError::OutOfRegion { start, len }),
+    }
+}
+
 /// Allokatorn för ett dataområde. Se modulens dokumentation.
 #[derive(Debug, Clone)]
 pub struct Allocator {
     region: Region,
-    /// Lediga, allokerbara områden: start → längd. Sammanslagna, aldrig angränsande.
-    free: BTreeMap<u64, u64>,
+    /// Lediga, allokerbara block.
+    free: BlockSet,
     /// Frigjorda områden per transaktion där de frigjordes.
-    deferred: BTreeMap<u64, Vec<(u64, u64)>>,
+    deferred: BTreeMap<u64, BlockSet>,
     /// Släppta områden som väntar på TRIM innan de blir lediga.
-    trim_queue: Vec<(u64, u64)>,
+    trim_queue: BlockSet,
     trim: bool,
     cursor: u64,
     /// Separat markör för andra kopior av metadata, som börjar mitt i området så att de två
     /// kopiorna hamnar långt från varandra (en skadad del av disken tar inte båda).
     ditto_cursor: u64,
-    free_blocks: u64,
     /// Senaste bekräftade transaktion som allokatorn känner till.
     committed_txg: u64,
     /// Extents allocated since the last commit, for [`discard_pending`](Self::discard_pending).
-    uncommitted: Vec<(u64, u64)>,
+    uncommitted: BlockSet,
 }
 
 #[expect(
@@ -141,7 +253,7 @@ impl Allocator {
     /// Allokator där hela `region` är ledig. `committed_txg` är poolens senaste bekräftade
     /// transaktion. `trim` avgör om släppta block ska gå via TRIM-kön.
     pub fn new(region: Region, committed_txg: u64, trim: bool) -> Self {
-        let mut free = BTreeMap::new();
+        let mut free = BlockSet::default();
         if region.len > 0 {
             free.insert(region.start, region.len);
         }
@@ -149,13 +261,12 @@ impl Allocator {
             region,
             free,
             deferred: BTreeMap::new(),
-            trim_queue: Vec::new(),
+            trim_queue: BlockSet::default(),
             trim,
             cursor: region.start,
             ditto_cursor: region.start + region.len / 2,
-            free_blocks: region.len,
             committed_txg,
-            uncommitted: Vec::new(),
+            uncommitted: BlockSet::default(),
         }
     }
 
@@ -169,26 +280,12 @@ impl Allocator {
         trim: bool,
         reachable: impl IntoIterator<Item = Reachable>,
     ) -> Result<Self, AllocError> {
-        let mut items: Vec<Reachable> = reachable.into_iter().collect();
-        items.sort_unstable_by_key(|r| r.start);
-        let mut a = Self::new(region, committed_txg, trim);
-        let mut prev_end = region.start;
-        for r in &items {
-            a.check_region(r.start, r.len)?;
-            if r.start < prev_end {
-                return Err(AllocError::Overlap { start: r.start });
-            }
-            prev_end = r.start + r.len;
-            a.take_free(r.start, r.len);
-            if r.last_ref_txg < committed_txg {
-                a.deferred
-                    .entry(r.last_ref_txg + 1)
-                    .or_default()
-                    .push((r.start, r.len));
-            }
+        let mut reached = Reached::new(region);
+        for r in reachable {
+            let older = (r.last_ref_txg < committed_txg).then_some(r.last_ref_txg);
+            reached.note(r.start, r.len, older)?;
         }
-        a.release_due();
-        Ok(a)
+        Ok(reached.allocator(committed_txg, trim))
     }
 
     /// Allokerar `len` sammanhängande block (next-fit).
@@ -209,21 +306,22 @@ impl Allocator {
         if len == 0 {
             return Err(AllocError::ZeroLength);
         }
+        // The ranges that begin before the cursor come last. All of them are looked through again
+        // then, which happens only when nothing after the cursor is large enough.
         let found = self
             .free
-            .range(cursor..)
-            .chain(self.free.range(..cursor))
-            .find(|&(_, &l)| l >= len)
-            .map(|(&s, _)| s);
+            .runs_until(cursor, len)
+            .chain(self.free.runs_until(0, len))
+            .find(|&(_, l)| l >= len)
+            .map(|(s, _)| s);
         let Some(start) = found else {
-            let largest = self.free.values().copied().max().unwrap_or(0);
             return Err(AllocError::NoSpace {
                 wanted: len,
-                largest,
+                largest: self.largest_free(),
             });
         };
-        self.take_free(start, len);
-        self.uncommitted.push((start, len));
+        self.free.remove(start, len);
+        self.uncommitted.insert(start, len);
         Ok(Extent { start, len })
     }
 
@@ -240,11 +338,11 @@ impl Allocator {
         len: u64,
         freed_in_txg: u64,
     ) -> Result<(), AllocError> {
-        self.check_region(start, len)?;
+        check_region(self.region, start, len)?;
         if len == 0 {
             return Err(AllocError::ZeroLength);
         }
-        if self.overlaps_free(start, len) || self.overlaps_pending(start, len) {
+        if self.free.overlaps(start, len) || self.overlaps_pending(start, len) {
             return Err(AllocError::NotAllocated { start, len });
         }
         self.defer(start, len, freed_in_txg)
@@ -256,8 +354,9 @@ impl Allocator {
             return Err(AllocError::TxgOrder);
         }
         self.committed_txg = txg;
-        self.uncommitted.clear();
+        self.uncommitted = BlockSet::default();
         self.release_due();
+        self.limit_deferred();
         Ok(())
     }
 
@@ -268,19 +367,19 @@ impl Allocator {
     pub fn discard_pending(&mut self) {
         let committed = self.committed_txg;
         self.deferred.retain(|&t, _| t <= committed);
-        for (s, l) in core::mem::take(&mut self.uncommitted) {
-            self.insert_free(s, l);
-        }
+        self.free.absorb(&core::mem::take(&mut self.uncommitted));
     }
 
     /// Hämtar områden som ska kastas (TRIM). De blir allokerbara i och med detta anrop, så
     /// anroparen ska kasta dem innan något nytt skrivs till dem (i praktiken direkt).
+    /// At most 4096 at a time: ask again until there are none.
     pub fn take_trim(&mut self) -> Vec<(u64, u64)> {
-        let q = core::mem::take(&mut self.trim_queue);
-        for &(s, l) in &q {
-            self.insert_free(s, l);
+        let taken: Vec<_> = self.trim_queue.runs().take(TRIM_BATCH).collect();
+        for &(s, l) in &taken {
+            self.trim_queue.remove(s, l);
+            self.free.insert(s, l);
         }
-        q
+        taken
     }
 
     /// The region the allocator hands out blocks from.
@@ -290,18 +389,17 @@ impl Allocator {
 
     /// Antal lediga, allokerbara block.
     pub fn free_blocks(&self) -> u64 {
-        self.free_blocks
+        self.free.blocks()
     }
 
     /// Antal block som väntar (fördröjning eller TRIM).
     pub fn pending_blocks(&self) -> u64 {
-        let d: u64 = self.deferred.values().flatten().map(|&(_, l)| l).sum();
-        d + self.trim_queue.iter().map(|&(_, l)| l).sum::<u64>()
+        self.deferred.values().map(BlockSet::blocks).sum::<u64>() + self.trim_queue.blocks()
     }
 
     /// Största lediga sammanhängande område.
     pub fn largest_free(&self) -> u64 {
-        self.free.values().copied().max().unwrap_or(0)
+        self.free.runs().map(|(_, l)| l).max().unwrap_or(0)
     }
 
     /// Whether the free extents have `n` separate places of `len` contiguous blocks
@@ -315,7 +413,7 @@ impl Allocator {
             return true;
         }
         let mut places = 0u64;
-        for &l in self.free.values() {
+        for (_, l) in self.free.runs_until(0, n.saturating_mul(len)) {
             places += l / len;
             if places >= n {
                 return true;
@@ -326,7 +424,7 @@ impl Allocator {
 
     /// Lediga områden i ordning (för tester och diagnostik).
     pub fn free_extents(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
-        self.free.iter().map(|(&s, &l)| (s, l))
+        self.free.runs()
     }
 
     fn defer(&mut self, start: u64, len: u64, txg: u64) -> Result<(), AllocError> {
@@ -334,7 +432,7 @@ impl Allocator {
         if txg <= self.committed_txg {
             return Err(AllocError::TxgOrder);
         }
-        self.deferred.entry(txg).or_default().push((start, len));
+        self.deferred.entry(txg).or_default().insert(start, len);
         Ok(())
     }
 
@@ -343,75 +441,91 @@ impl Allocator {
         let limit = self.committed_txg.saturating_sub(DEFER_TXGS);
         let due: Vec<u64> = self.deferred.range(..=limit).map(|(&t, _)| t).collect();
         for t in due {
-            for (s, l) in self.deferred.remove(&t).unwrap_or_default() {
-                if self.trim {
-                    self.trim_queue.push((s, l));
-                } else {
-                    self.insert_free(s, l);
-                }
+            let set = self.deferred.remove(&t).unwrap_or_default();
+            if self.trim {
+                self.trim_queue.absorb(&set);
+            } else {
+                self.free.absorb(&set);
             }
         }
     }
 
-    fn check_region(&self, start: u64, len: u64) -> Result<(), AllocError> {
-        match start.checked_add(len) {
-            Some(end) if start >= self.region.start && end <= self.region.end() => Ok(()),
-            _ => Err(AllocError::OutOfRegion { start, len }),
-        }
-    }
-
-    fn overlaps_free(&self, start: u64, len: u64) -> bool {
-        // Lediga områden är disjunkta och sorterade: bara det sista som börjar före slutet kan
-        // överlappa.
-        self.free
-            .range(..start + len)
-            .next_back()
-            .is_some_and(|(&s, &l)| s + l > start)
+    fn limit_deferred(&mut self) {
+        let later = self.deferred.split_off(&(self.committed_txg + 1));
+        limit(&mut self.deferred, self.region);
+        self.deferred.extend(later);
     }
 
     fn overlaps_pending(&self, start: u64, len: u64) -> bool {
-        let end = start + len;
         self.deferred
             .values()
-            .flatten()
-            .chain(self.trim_queue.iter())
-            .any(|&(s, l)| s < end && start < s + l)
+            .chain([&self.trim_queue])
+            .any(|set| set.overlaps(start, len))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REGION: Region = Region {
+        start: 49,
+        len: 1000,
+    };
+
+    /// What waits may wait longer when the sets are joined, but never shorter, and what is
+    /// freed in a transaction that is not committed can still be dropped.
+    #[test]
+    fn joined_sets_wait_for_the_latest() {
+        let mut a = Allocator::new(REGION, 1, false);
+        let mut extents: Vec<_> = (0..10).map(|_| a.alloc(3).unwrap()).collect();
+        let used = a.free_blocks();
+        for txg in 2..10 {
+            a.free(extents.remove(0), txg).unwrap();
+            a.txg_committed(txg).unwrap();
+        }
+        a.free(extents.remove(0), 10).unwrap();
+        let later = a.deferred.split_off(&10);
+        join(&mut a.deferred);
+        a.deferred.extend(later);
+        assert_eq!(a.deferred.len(), 2);
+        assert_eq!((a.pending_blocks(), a.free_blocks()), (27, used));
+        a.discard_pending();
+        assert_eq!(a.pending_blocks(), 24);
+        a.txg_committed(9 + DEFER_TXGS - 1).unwrap();
+        assert_eq!(a.free_blocks(), used);
+        a.txg_committed(9 + DEFER_TXGS).unwrap();
+        assert_eq!((a.pending_blocks(), a.free_blocks()), (0, used + 24));
     }
 
-    /// Tar `[start, start + len)` ur de lediga områdena. Området måste vara ledigt.
-    fn take_free(&mut self, start: u64, len: u64) {
-        let (&s, &l) = self
-            .free
-            .range(..=start)
-            .next_back()
-            .filter(|&(&s, &l)| s + l >= start + len)
-            .expect("take_free: området är inte ledigt");
-        self.free.remove(&s);
-        if start > s {
-            self.free.insert(s, start - s);
+    /// The worst that a mount can meet: every other block of a disk is a file of its own. The
+    /// memory then depends on the disk alone.
+    #[test]
+    fn a_mount_has_a_limit() {
+        // 4 GiB.
+        let region = Region {
+            start: 0,
+            len: 1 << 20,
+        };
+        let mut reached = Reached::new(region);
+        // Half of them in the newest tree and the others in the older ones.
+        for b in (0..region.len).step_by(4) {
+            reached.note(b, 1, None).unwrap();
         }
-        let end = start + len;
-        if s + l > end {
-            self.free.insert(end, s + l - end);
-        }
-        self.free_blocks -= len;
-    }
-
-    /// Lägger tillbaka ett område och slår ihop det med grannarna.
-    fn insert_free(&mut self, mut start: u64, mut len: u64) {
-        self.free_blocks += len;
-        if let Some((&ps, &pl)) = self.free.range(..start).next_back() {
-            debug_assert!(ps + pl <= start, "dubbel frigöring");
-            if ps + pl == start {
-                self.free.remove(&ps);
-                start = ps;
-                len += pl;
+        for txg in (0..DEFER_TXGS).rev() {
+            for b in (4 * txg + 2..region.len).step_by(4 * DEFER_TXGS as usize) {
+                reached.note(b, 1, Some(txg)).unwrap();
             }
+            reached.end_tree();
         }
-        if let Some(&nl) = self.free.get(&(start + len)) {
-            self.free.remove(&(start + len));
-            len += nl;
-        }
-        self.free.insert(start, len);
+        let bytes = reached.all.bytes()
+            + reached.starts.bytes()
+            + reached.freed.values().map(BlockSet::bytes).sum::<usize>();
+        // Four sets at 32 MiB for each TiB, and what does not depend on the disk.
+        let set = (region.len / 32_768) as usize * (4096 + 48);
+        assert!(bytes <= 4 * set + 2 * DEFERRED_BYTES, "{bytes} bytes");
+        let a = reached.allocator(DEFER_TXGS, false);
+        assert_eq!(a.free_blocks(), region.len / 2);
+        assert_eq!(a.pending_blocks(), region.len / 4);
     }
 }

@@ -14,7 +14,7 @@ use libtoren::{
 };
 use tfs::dev::{BlockDevice, IoError, check_blocks, check_range};
 
-/// The window in this process: above the heap (0x2000_0000, 16 MiB) and the serving stack
+/// The window in this process: above the serving stack
 /// (0x3000_1000, 256 KiB), with nothing else mapped near it.
 const WINDOW_VA: u64 = 0x3800_0000;
 /// Blocks per request: the whole window.

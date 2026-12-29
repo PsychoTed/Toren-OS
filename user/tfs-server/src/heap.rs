@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The server's heap: one fixed range of private pages, mapped at start and handed to
+//! The server's heap: one range of private pages, mapped at start and handed to
 //! `linked_list_allocator`. TFS needs `alloc`; libtoren stays heap-free.
+//!
+//! The range grows when it is full. What TFS remembers about the space on the disk needs up to
+//! about 100 MiB for each TiB while the disk is unlocked, if it is full of small files, and much
+//! less otherwise (docs/TFS.md, "Memory"). It does not shrink again.
 //!
 //! Allocations of [`LARGE`] bytes or more do not come from that range: each gets its own
 //! range, mapped when it is allocated and unmapped when it is freed. Only Argon2id's working
@@ -15,11 +19,13 @@ use linked_list_allocator::Heap;
 
 /// `mem_map` flag: writable (docs/ABI.md).
 pub const MAP_WRITE: u64 = 1;
-/// Reserved for the heap in this program's address space; the stack lies above it.
-const BASE: u64 = 0x2000_0000;
-/// 16 MiB: the 8 MiB RAM device plus TFS's caches, with room to spare (the host test
-/// `peak::peak_heap` measures the peak).
+/// Where the heap begins, above everything else but the large ranges.
+const BASE: u64 = 0x8_0000_0000;
+/// Its size from the start, 16 MiB: the 8 MiB RAM device plus TFS's caches, with room to spare
+/// (the host test `peak::peak_heap` measures the peak).
 pub const SIZE: u64 = 16 * 1024 * 1024;
+/// It grows by at least this much at a time.
+const STEP: u64 = 1024 * 1024;
 
 /// Allocations at least this large get their own mapped range.
 const LARGE: usize = 32 * 1024 * 1024;
@@ -76,6 +82,26 @@ fn dealloc_large(ptr: *mut u8, layout: Layout) {
     LARGE_USED.fetch_and(!(1u8 << slot), Ordering::AcqRel);
 }
 
+/// Maps more pages at the end of the heap, at least enough for `layout`.
+fn grow(heap: &mut Heap, layout: Layout) -> Result<(), ()> {
+    // Not before `init`.
+    if heap.size() == 0 {
+        return Err(());
+    }
+    let more = (layout.size() as u64 + layout.align() as u64 + PAGE)
+        .next_multiple_of(PAGE)
+        .max(STEP);
+    let end = heap.bottom() as u64 + heap.size() as u64;
+    if end + more > libtoren::window(LARGE_BASE) {
+        return Err(());
+    }
+    // SAFETY: nothing else in this program uses the addresses between the heap and `LARGE_BASE`.
+    unsafe { libtoren::mem_map(end, more, MAP_WRITE) }.map_err(drop)?;
+    // SAFETY: the pages were just mapped, directly after the heap's last one.
+    unsafe { heap.extend(more as usize) };
+    Ok(())
+}
+
 struct Locked {
     busy: AtomicBool,
     heap: UnsafeCell<Heap>,
@@ -112,6 +138,10 @@ unsafe impl GlobalAlloc for Locked {
         }
         self.with(|h| {
             h.allocate_first_fit(layout)
+                .or_else(|()| {
+                    grow(h, layout)?;
+                    h.allocate_first_fit(layout)
+                })
                 .map_or(core::ptr::null_mut(), NonNull::as_ptr)
         })
     }
@@ -127,9 +157,9 @@ unsafe impl GlobalAlloc for Locked {
     }
 }
 
-/// Map the heap's pages and give them to the allocator. Called once, before any allocation.
+/// Map the heap's first pages and give them to the allocator. Called once, before any allocation.
 pub fn init() -> Result<(), libtoren::Error> {
-    // SAFETY: nothing else in this program uses `BASE..BASE + SIZE`.
+    // SAFETY: nothing else in this program uses the addresses from `BASE` to `LARGE_BASE`.
     unsafe { libtoren::mem_map(libtoren::window(BASE), SIZE, MAP_WRITE)? };
     // SAFETY: the range was just mapped writable, zeroed and is used by nothing else.
     HEAP.with(|h| unsafe { h.init(libtoren::window(BASE) as *mut u8, SIZE as usize) });

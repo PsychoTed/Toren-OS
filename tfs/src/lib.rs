@@ -20,6 +20,8 @@ extern crate std;
 
 // Not gone through yet (#640).
 #[allow(clippy::arithmetic_side_effects)]
+mod blockset;
+#[allow(clippy::arithmetic_side_effects)]
 mod cache;
 pub mod crypto;
 pub mod dev;

@@ -383,6 +383,31 @@ setting always wins.
 hard drive), shorter ones lose less on a crash. It should be a tunable with a per-medium default,
 not a hard-coded value (OpenZFS: `zfs_txg_timeout`, default 5 s \[11]).
 
+## Memory at mount
+
+The disk has no map of its free space yet, so a mount reads every node of the tree and learns from that which blocks are used.
+What it remembers are sets of blocks (`tfs/src/blockset.rs`): lists of ranges, and bits where the ranges are many. One set takes
+at most 32 MiB for each TiB of disk, however many files there are and however they are spread, and a mount has at most four of
+them. So a disk can never be filled until it no longer opens. (Until TFS-028 it could: every extent was in a list, and a pool with
+about 2.5 GB of data needed more than the file service's whole heap.)
+
+| Pool | Peak before | Peak now |
+|---|---|---|
+| Wine, Proton and their runtime, 3 GB in 35,000 files | 21.7 MiB | 0.8 MiB |
+| 30 files of 1 GB | 22.0 MiB | 1.4 MiB |
+| 60,000 files of 5 kB, every other one removed | 8.3 MiB | 0.5 MiB |
+| 300,000 files of 5 kB with 30 snapshots, every seventh file removed afterwards | not measured | 2.1 MiB |
+
+The worst that there can be is 128 MiB for each TiB, when every other block is a file of its own. The heap of `tfs-server` grows
+when it is needed. The kernel lets it have 64 MiB and what a password may cost (half of the free memory, at most 1 GiB). That is
+enough for the worst on 8 TiB in a computer with 4 GB of memory or more, and on 4 TiB with 2 GB. A usual disk needs a hundredth of it.
+
+What still grows with the data:
+
+* **Time.** Every node is read: one for each 3.5 MB of a large file, and more for small files. A map of the free space on the disk removes that.
+  It is a change of the format.
+* **Removing a large file** is one transaction, which remembers all its extents: 54 MiB for a file of 20 GB.
+
 ## Speed
 
 * **Requirement before kernel integration (John, 2026-12-11): the block path scales across

@@ -419,9 +419,8 @@ unchanged; it boots with BIOS, because OVMF restores a damaged primary GPT
 from the backup itself, as the UEFI specification asks, before Toren
 sees it). `tests/gpt_disk.py` builds and checks these images.
 Host tests in `tfs-server` cover the classification, a pool surviving a
-remount, the protocol's range check and the heap a disk pool needs (68 KiB
-peak for 64 MiB and 4 GiB pools: TFS's memory does not grow with the
-disk).
+remount, the protocol's range check and the heap a disk pool needs, also
+when it is full (TFS.md, "Memory at mount").
 
 ## Partition layer and foreign file systems
 
