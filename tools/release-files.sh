@@ -3,6 +3,9 @@
 #
 # release-files.sh VERSION DIR: what a release of build/toren-x86_64.iso consists of, into the new directory DIR: the
 # ISO, the source of the Linux in it (GPL), the licenses, SHA256SUMS.txt, and notes.md, the text of the release.
+#
+# If the ISO has Wine, its source has to be in the release too. That takes gigabytes, so it is a step of its own:
+# this one writes build/linux-apps-manifests, and tools/app-bundle/sources.py makes the source from that.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 version=${1:?usage: release-files.sh VERSION DIR}
@@ -10,11 +13,20 @@ out=${2:?usage: release-files.sh VERSION DIR}
 root=build/iso_root
 iso=toren-os-$version-x86_64.iso
 
-if [ -e "$root/boot/user/linux-apps.bundle" ]; then
-    echo "release-files.sh: the ISO has Linux apps, and their source is not collected (THIRD_PARTY_NOTICES.md): make iso LINUX_APPS=" >&2
-    exit 1
-fi
+manifests=build/linux-apps-manifests
+rm -rf "$manifests"
 mkdir "$out"
+if [ -e "$root/boot/user/linux-apps.bundle" ]; then
+    mkdir "$manifests"
+    cargo run --quiet --locked --release --manifest-path tools/app-bundle/Cargo.toml -- --manifests "$root/boot/user/linux-apps.bundle" "$manifests"
+    cp "$root/licenses/linux-apps.txt" "$out/linux-apps-licenses.txt"
+    wine="Wine, for Windows programs, comes with it: \"Install Toren OS\" puts it on the disk."
+    wine_files="
+- \`linux-apps-sources-*.tar\`: the source of Wine and what it needs. \`linux-apps-sources.txt\` says what is in them."
+else
+    wine="Wine, for Windows programs, is not on the ISO: install it from the app library, which needs a network."
+    wine_files=
+fi
 cp build/toren-x86_64.iso "$out/$iso"
 cp "$root/licenses/toren.txt" "$out/licenses.txt"
 cp "$root/licenses/driver-vm.txt" "$out/driver-vm-licenses.txt"
@@ -45,11 +57,11 @@ docs=https://github.com/PsychoTed/Toren-OS/blob/$commit
 - \`$iso\`: Toren OS for a PC with UEFI. Write it to a USB stick (Rufus: DD image mode) and start the computer from it. It can be tried
   without changing the computer. "Install Toren OS" in its menu **erases the disk that you choose**.
 - \`SHA256SUMS.txt\`: check the download with \`sha256sum --check --ignore-missing SHA256SUMS.txt\`.
-- \`licenses.txt\` and \`driver-vm-licenses.txt\`: the licenses, which are on the ISO too.
-- \`driver-vm-sources.tar\`: the source of the Linux that Toren runs its Wi-Fi, network cards and sound with ($guest).
+- \`*licenses.txt\`: the licenses, which are on the ISO too.
+- \`driver-vm-sources.tar\`: the source of the Linux that Toren runs its Wi-Fi, network cards and sound with ($guest).$wine_files
 
 Toren is an early prototype: do not trust it with your only copy of anything. The computer's Secure Boot has to be off.
-Wine, for Windows programs, is not on the ISO: install it from the app library, which needs a network.
+$wine
 
 [How to install](${docs}/docs/INSTALLER.md) · [All changes](${docs}/CHANGELOG.md) · Built from commit ${commit:0:12}.
 END

@@ -52,7 +52,8 @@ when the guest wants something that the kernel does not have.
 
 * The guest's memory is up to four ordinary memory objects, which the program can also map. An object holds at most
   48 MiB, so a guest of 64 MiB takes two.
-* The nested page tables are built once, with 4 KiB pages, and never change. A fault outside them is an exit, never a new
+* The nested page tables are built once, with 4 KiB pages, and never change (since 2026-12-29 with 2 MiB pages where they fit, see
+  docs/DRIVER_VM.md). A fault outside them is an exit, never a new
   mapping. They count against the creator's page quota.
 * Each object hangs on a capability node, like a mapping. When it is revoked, the guest is stopped for good and out of the CPU
   before the revocation returns, so its pages can be reused at once.

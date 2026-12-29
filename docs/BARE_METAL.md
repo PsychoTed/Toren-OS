@@ -10,7 +10,8 @@ driver for this test.
 Bring up the userspace disk driver in the following order. Steps 1 and 2 are done (ADR-0026 device
 assignment, `virtio-blk-driver`), and AHCI came before NVMe: `ahci-driver` serves SATA disks on real
 hardware, writing only to a disk with a Toren TFS partition or after installer confirmation
-([STORAGE\_DRIVERS.md](STORAGE_DRIVERS.md), [INSTALLER.md](INSTALLER.md)). NVMe is 0.6.
+([STORAGE\_DRIVERS.md](STORAGE_DRIVERS.md), [INSTALLER.md](INSTALLER.md)). The NVMe driver came later; it finds
+real disks, but writing has only been tried in QEMU.
 
 1. Define the device assignment contract before handing a device to a
    process. It must scope PCI configuration and MMIO to that device, limit

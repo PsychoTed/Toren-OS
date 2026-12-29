@@ -139,6 +139,8 @@ struct Running {
     pages: Pages,
     /// Of the page tables.
     levels: u32,
+    /// They can have pages of 2 MiB.
+    large: bool,
     last_domain: u16,
     /// Whether it can check interrupts, or why not.
     interrupts: Result<(), &'static str>,
@@ -343,7 +345,15 @@ pub fn lend(device: Address, memory: &[crate::arch::pci_dma::GuestMemory]) -> Re
     let running = active.units[*unit].as_mut().ok_or(())?;
     // A range that the firmware keeps for the card may be where the guest has memory: then this fails.
     let done = memory.iter().all(|(start, object)| {
-        (0..object.pages()).all(|page| domain.map(&mut running.pages, start + page * PAGE, object.frame(page), PAGE).is_ok())
+        let mut page = 0;
+        while page < object.pages() {
+            let row = object.row(page);
+            if domain.map(&mut running.pages, start + page * PAGE, object.frame(page), row * PAGE).is_err() {
+                return false;
+            }
+            page += row;
+        }
+        true
     });
     if !done {
         // Never attached, so no unit has seen it.
@@ -399,6 +409,7 @@ fn turn_on_intel(unit: &Unit, [cap, ecap]: [u64; 2], answer: u64) -> Result<Runn
             unit: Hardware::Intel(unit),
             pages,
             levels: features.levels,
+            large: features.large,
             last_domain: features.last_domain,
             interrupts: features.interrupts,
         }),
@@ -433,7 +444,7 @@ fn turn_on_amd(unit: &Unit, features: u64, highest: u16, answer: u64) -> Result<
         Ok(unit) => {
             PAGES.fetch_add(1 << order, Ordering::Relaxed);
             // The least number of levels there is, and domains of 16 bits, in every unit.
-            Ok(Running { registers, unit: Hardware::Amd(unit), pages, levels: 3, last_domain: u16::MAX, interrupts: Ok(()) })
+            Ok(Running { registers, unit: Hardware::Amd(unit), pages, levels: 3, large: true, last_domain: u16::MAX, interrupts: Ok(()) })
         }
         Err(error) => {
             // As for Intel's.
@@ -631,7 +642,7 @@ impl Active {
         let number = (1..=running.last_domain).find(|&number| !taken(number))?;
         self.live.try_reserve(1).ok()?;
         let format = running.format();
-        let mut domain = Domain::new(&mut running.pages, format, running.levels)?;
+        let mut domain = Domain::new(&mut running.pages, format, running.levels, running.large)?;
         for span in &seat.reserved {
             // Two ranges of the firmware's can overlap: what is there already is the same.
             for page in (span.base..span.end).step_by(PAGE as usize) {

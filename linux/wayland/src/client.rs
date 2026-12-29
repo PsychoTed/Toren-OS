@@ -45,7 +45,7 @@ const DISPLAY: u32 = 1;
 const GLOBALS: [(&str, u32, Kind); 12] = [
     ("wl_compositor", 4, Kind::Compositor),
     ("wl_shm", 1, Kind::Shm),
-    ("wl_output", 3, Kind::Output(0)),
+    ("wl_output", 4, Kind::Output(0)),
     ("xdg_wm_base", 5, Kind::Shell(0)),
     ("zxdg_decoration_manager_v1", 1, Kind::Decorations),
     ("wl_seat", 5, Kind::Seat(0)),
@@ -313,8 +313,10 @@ impl<H: Host> Client<H> {
         }
         shell.told.push_back(serial);
         // Its edges and corners are Toren's. A program that draws its own bar hears that something is at all four edges
-        // (`tiled`): then it draws no shadow, and no round corners that would be black.
-        let at_edges = if surface.own_bar && shell.version >= 2 {
+        // (`tiled`): then it draws no shadow, and no round corners that would be black. But not while the
+        // size is its own choice: at an edge GTK 3 then takes the smallest one, and Firefox began with a tiny window.
+        let has_size = width > 0 && height > 0;
+        let at_edges = if surface.own_bar && has_size && shell.version >= 2 {
             5..9
         } else {
             0..0
@@ -585,6 +587,11 @@ impl<H: Host> Client<H> {
             e.int(screen.height);
             e.int(screen.refresh);
         });
+        if version >= 4 {
+            // Proton takes no screen without a name, and without a screen it starts over for ever.
+            event(out, output, 4, |e| e.string("Toren-1"));
+            event(out, output, 5, |e| e.string("Toren's screen"));
+        }
         self.tell_scale(output, version);
     }
 

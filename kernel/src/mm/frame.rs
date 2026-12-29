@@ -44,6 +44,8 @@ use crate::limine::{self, MEMMAP_ACPI_RECLAIMABLE, MEMMAP_BOOTLOADER_RECLAIMABLE
 use crate::sync::Mutex;
 
 pub const MAX_ORDER: usize = 10;
+/// Pages in a large one (2 MiB).
+pub const LARGE_PAGE: u64 = 512;
 const NONE: u64 = u64::MAX;
 const DMA32_END_PFN: u64 = (1 << 32) / PAGE_SIZE;
 // On x86, Limine's active direct map may lack pages above 4 GiB even
@@ -296,6 +298,18 @@ impl Buddy {
         self.give_back(1, account);
         // Not `alloc`: the reserve was asked when the page was promised.
         self.take(0, account)
+    }
+
+    /// As [`Self::alloc_promised`], 2^order pages in a row, each allocated on its own. `None`, and nothing changed, if there is
+    /// no such block.
+    fn alloc_promised_row(&mut self, order: usize, account: Account) -> Option<u64> {
+        self.find_general_block(order)?;
+        self.give_back(1 << order, account);
+        let pfn = self.take(order, account)?;
+        for page in pfn..pfn + (1 << order) {
+            self.set_meta(page, account.head(0));
+        }
+        Some(pfn)
     }
 
     /// One more owner for the allocated page `pfn`. If the owners may write (`writes`), or some owner of the page
@@ -875,6 +889,17 @@ impl Promise {
         // SAFETY: the allocator owned the page and nobody else has it yet.
         unsafe { core::ptr::write_bytes(phys_to_virt(phys), 0, PAGE_SIZE as usize) };
         Some(PhysicalBlock { phys, order: 0 })
+    }
+
+    /// [`LARGE_PAGE`] of them that make up one large page, zeroed. The address of the first: each is given back by itself, with
+    /// [`free_raw`]. `None`, and nothing taken, if too few are left or the free memory is in smaller pieces.
+    pub fn take_large(&mut self) -> Option<u64> {
+        let left = self.pages.checked_sub(LARGE_PAGE)?;
+        let phys = BUDDY.lock().alloc_promised_row(LARGE_PAGE.ilog2() as usize, self.account)? * PAGE_SIZE;
+        self.pages = left;
+        // SAFETY: as in `take`.
+        unsafe { core::ptr::write_bytes(phys_to_virt(phys), 0, (LARGE_PAGE * PAGE_SIZE) as usize) };
+        Some(phys)
     }
 
     /// Give back so many of the pages that were not taken.

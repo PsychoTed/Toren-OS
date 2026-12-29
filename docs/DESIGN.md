@@ -92,7 +92,7 @@ future graphical tools never need to parse text written for humans.
 
 * Linux compatibility is a **separate subsystem** alongside the native API, not something governing the kernel.
 Linux programs receive no special privileges. First goal: a small statically linked Linux program
-that runs without knowing it is running on Toren OS. Wine much later.
+that runs without knowing it is running on Toren OS. Since then also programs with windows, and Windows programs through Wine.
 See [COMPATIBILITY.md](COMPATIBILITY.md).
 * Open-source emulators run sandboxed and are associated with file types.
 
@@ -114,9 +114,8 @@ locale (`lang=sv`, the boot menu entry "Toren OS (svenska)"), one translation am
 * **Never translated:** command names, flags, filenames, error codes, event IDs and technical names
 (e.g. `#PF Page fault`). Scripts shall work the same regardless of language and never parse translated
 output (hence `--json`).
-* **Four separate settings:** language, keyboard layout, time zone and format (date, numbers). Today
-language and keyboard are set on the boot line (`lang=sv keymap=se`). Later the installer writes a
-configuration file.
+* **Four separate settings:** language, keyboard layout, time zone and format (date, numbers). Language,
+keyboard and time zone are chosen in Settings; the boot line (`lang=sv keymap=se`) also sets language and keyboard.
 * **Date** in ISO 8601 (`2026-12-08 18:49:00`) until format settings exist.
 * **Plurals and grammar** are handled by Fluent in user mode.
 * **UTF-8 everywhere.** The console today draws ASCII + Latin-1. Cyrillic and Greek are straightforward.

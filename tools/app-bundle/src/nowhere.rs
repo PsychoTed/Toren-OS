@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use toren_packages::{Disk, Error, Kind, Node, Result};
 
 /// The content of longer files is dropped. The lists, whose names begin with a dot, are kept.
-const KEPT: usize = 1 << 20;
+const KEPT: usize = 8 << 20;
 
 enum Thing {
     Folder(BTreeMap<String, Node>),
@@ -32,6 +32,28 @@ const WRONG_KIND: Error = Error::Disk(3);
 const NOT_KEPT: Error = Error::Disk(4);
 
 impl Nowhere {
+    /// Every file with this name: where it is, and what is in it if that is kept.
+    pub fn named(&self, name: &str) -> Vec<(String, Option<&[u8]>)> {
+        let mut found = Vec::new();
+        let mut folders = vec![(String::new(), 0)];
+        while let Some((path, node)) = folders.pop() {
+            let Some(Thing::Folder(names)) = self.0.get(node) else {
+                continue;
+            };
+            for (own, &node) in names {
+                let path = format!("{path}/{own}");
+                match self.0.get(node as usize) {
+                    Some(Thing::Folder(_)) => folders.push((path, node as usize)),
+                    Some(Thing::File { data, is_whole, .. }) if own == name => {
+                        found.push((path, is_whole.then_some(data.as_slice())));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        found
+    }
+
     fn thing(&mut self, node: Node) -> Result<&mut Thing> {
         usize::try_from(node)
             .ok()

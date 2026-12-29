@@ -37,31 +37,33 @@ The reasons are in [docs/DESIGN.md](docs/DESIGN.md).
 |✅|**Secure attention key**|Ctrl+Alt+Del always reaches the real system, never an app|
 |✅|**Random memory layout**|New addresses for the kernel at each boot and for programs at each start|
 |✅|**No memory both writable and executable**|In the kernel and in programs. Linux programs can switch a page from one to the other|
-|🟡|**Sandboxed apps**|The apps on the image run in their own boxes. Linux apps from Flathub are installed with the command `apps` and started from the Apps menu, so far tried only in an emulator|
+|🟡|**Sandboxed apps**|The apps on the image run in their own boxes. Linux apps from Flathub are installed from the app library, each with folders of its own|
 |🟡|**Window frame drawn by the system**|An app cannot draw or hide it, and system dialogs are marked there. It does not show an app's sandbox yet|
-|🟡|**Linux programs without a Linux kernel**|They run unprivileged (ring 3) and see one folder. Text-mode programs with one process so far|
+|🟡|**Linux programs without a Linux kernel**|They run unprivileged (ring 3) and see only the folders they are given, also those with windows and several processes. Windows programs run on top, with Wine|
 |🟡|**Drivers outside the kernel**|USB and disk drivers are ordinary programs, but those that use DMA must still be trusted|
-|🟡|**Linux drivers in a virtual machine**|For network devices on USB, kept away from the rest of the system. Built-in cards (PCIe) are not done|
+|🟡|**Linux drivers in a virtual machine**|For Wi-Fi, network cards and built-in sound. Kept away from the rest of the system where the computer has an IOMMU; without one a network card can still reach all memory, and the installer says so|
 |🟡|**Barriers against CPU leaks**|Between programs, and against Meltdown on older Intel CPUs. Not between two threads of the same core|
 |🟡|**Post-quantum cryptography**|Disk encryption uses only 256-bit symmetric keys, which no known quantum attack breaks. Signatures and network (SLH-DSA, ML-DSA, ML-KEM) are planned|
 |🟡|**Verified boot and signed updates**|A running Toren installs only update files with two right signatures. Verified boot is planned for 0.8|
 |⬜|**Snapshots to roll back to**|Built and tested in the file system library, not usable in Toren yet|
-|🟡|**Device isolation (IOMMU)**|Intel and AMD: a device reaches only its driver's memory and sends only its own interrupt. Tried in QEMU, not on real computers|
+|🟡|**Device isolation (IOMMU)**|Intel and AMD: a device reaches only its driver's memory and sends only its own interrupt. In use on two real computers; that it stops an attack has only been tested in QEMU|
 
 **[The full list, with the limits of each one](docs/SECURITY_MODEL.md#protections-what-exists-today)** ·
 [Threat model](docs/THREAT_MODEL.md) · [Report a vulnerability](SECURITY.md)
 
 ## What you can do with it
 
-**Works:** the desktop with movable windows, themes, a terminal, calculator and a few games; a shell where commands
+**Works on real computers:** the desktop with movable windows, themes, a terminal, files, a calculator and a few games; a shell where commands
 have both DOS and Linux names; USB keyboards and mice, SATA disks, some laptop touchpads; installing to a disk;
-reading FAT, exFAT, ext4 and NTFS disks; Wi-Fi on a Surface Pro 2, the only computer whose network has been tried.
+reading FAT, exFAT, ext4 and NTFS disks; built-in Wi-Fi on two laptops and a tablet, the ones where it has been tried; installing a Linux app from
+Flathub and using it; built-in sound on one laptop; and a [Raspberry Pi 5](docs/AARCH64.md) with the desktop, files and network.
 
-**Only tried in QEMU:** getting online through a USB network adapter (CDC-ECM), installing Linux apps from Flathub in a window, and writing to NVMe disks.
+**Only tried in QEMU:** Windows programs with windows, through Wine, and their installers; USB network adapters (CDC-ECM); writing to NVMe disks;
+updating an installed Toren. The drivers of Linux for many more network cards are there, but nobody has tried them.
 
-**Does not work yet:** most Wi-Fi cards and all wired network cards, sound, graphics acceleration, a web browser, and
-ARM computers (the shell and the desktop run in QEMU, no real machine has been tried: [docs/AARCH64.md](docs/AARCH64.md)). Without a Toren disk, files live in memory and are gone at
-restart. The machines that have been tried are in [docs/HARDWARE.md](docs/HARDWARE.md), and what comes next is in the
+**Does not work yet:** graphics acceleration, sound for Linux and Windows programs, a lock screen, sleep, Bluetooth, and copy and paste
+between Toren's own apps. There is no web browser of our own; Chromium has run, but [is not recommended yet](docs/ROADMAP.md#left-before-daily-use).
+Without a Toren disk, files live in memory and are gone at restart. The machines that have been tried are in [docs/HARDWARE.md](docs/HARDWARE.md), and what comes next is in the
 [roadmap](docs/ROADMAP.md).
 
 ## Try it

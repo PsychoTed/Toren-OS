@@ -38,11 +38,15 @@ Nobody has seen the version, so it keeps its number.
 |`SHA256SUMS.txt`|To check a download. It protects against a damaged file, not against somebody who can change the release|
 |`licenses.txt`, `driver-vm-licenses.txt`|The same licenses, to read without the ISO. `tools/licenses.py` collects Toren's from what it is built with|
 |`driver-vm-sources.tar`|The source of the Linux in the driver VM. The GPL asks for it beside the programs|
+|`linux-apps-sources-*.tar`, `linux-apps-sources.txt`, `linux-apps-licenses.txt`|The source of Wine and of everything that comes with it, what each part was built from, and the licenses. Not in a release without Wine|
 
-**Wine is not in a release yet.** The owner's own builds have it (`make iso`), and it shall come with Toren. But whoever
-passes on Flathub's packages has to pass on the source of exactly those versions, which nothing collects yet
-([THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)). When that is done, set `LINUX_APPS` in `release.yml`, and
-let `tools/release-files.sh`, which now refuses such an ISO, add the source. Every file has to be under GitHub's limit of 2 GiB. The ISO is
-196 MB without Wine, which adds about 480 MB.
+**Wine** comes with a release, unless the box "With Wine" is cleared: then the ISO is 480 MB smaller, and Windows programs need
+Wine from the app library first. Whoever passes on Flathub's packages has to pass on the source of exactly those versions
+([THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)), so the workflow collects it
+([sources.py](../tools/app-bundle/sources.py)): about 1,750 archives and git commits from some 50 servers, each checked against the
+checksum or commit in the manifest that the app or runtime carries. What a server does not give comes from the mirrors of
+the runtime's own project, checked in the same way. If something still does not come, there is no release: try again, or
+release without Wine. Only the source of Wine Mono and Wine Gecko has no checksum there, and is trusted because it comes from
+WineHQ's own server. Every file is kept under GitHub's limit of 2 GiB.
 
 **The ISO is not signed for Secure Boot** ([BOOT.md](BOOT.md)), so Secure Boot has to be off.

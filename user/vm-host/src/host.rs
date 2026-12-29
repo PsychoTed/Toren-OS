@@ -48,7 +48,7 @@ use libtoren::{
 };
 
 const PAGE: u64 = 4096;
-/// The guest's memory, in two objects: the first MiB, and the rest behind it or where the kernel says ([`boot::Layout`]).
+/// The guest's memory, in two objects: the first MiB, and the rest above it or where the kernel says ([`boot::Layout`]).
 const PARTS: [u64; 2] = [boot::HIGH_MEMORY, SIZE - boot::HIGH_MEMORY];
 const SIZE: u64 = 64 << 20;
 /// What the kernel gives for a network card without an IOMMU, which has to be at the same address for the guest.

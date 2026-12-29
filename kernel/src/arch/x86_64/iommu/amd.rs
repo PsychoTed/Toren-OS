@@ -727,12 +727,12 @@ mod tests {
         let (mut ram, mut model, mut unit) = started(20);
         // Both have tried before, and the unit remembers that there was nothing.
         assert_eq!((model.access(DISK, WINDOW.start), model.access(USB, WINDOW.start)), (None, None));
-        let mut first = Domain::new(&mut ram, Format::Amd, 3).unwrap();
+        let mut first = Domain::new(&mut ram, Format::Amd, 3, true).unwrap();
         let at = first.add(&mut ram, 0x1000_0000, PAGE, &[]).unwrap();
         unit.attach(&mut model, &mut ram, DISK, &first, 1).unwrap();
         assert_eq!(model.access(DISK, at + 5), Some(0x1000_0005));
         assert_eq!((model.access(DISK, at + PAGE), model.access(USB, at)), (None, None));
-        let mut second = Domain::new(&mut ram, Format::Amd, 3).unwrap();
+        let mut second = Domain::new(&mut ram, Format::Amd, 3, true).unwrap();
         second.add(&mut ram, 0x2000_0000, PAGE, &[]).unwrap();
         // What the firmware says of system management messages is kept.
         for source in [USB, CHIP] {
@@ -753,7 +753,7 @@ mod tests {
     fn the_commands_go_round() {
         let (mut ram, mut model, mut unit) = started(20);
         for round in 0..1000 {
-            let mut domain = Domain::new(&mut ram, Format::Amd, 3).unwrap();
+            let mut domain = Domain::new(&mut ram, Format::Amd, 3, true).unwrap();
             let at = domain.add(&mut ram, 0x1000_0000 + round * PAGE, PAGE, &[]).unwrap();
             unit.attach(&mut model, &mut ram, DISK, &domain, 1).unwrap();
             assert_eq!(model.access(DISK, at), Some(0x1000_0000 + round * PAGE));
@@ -765,7 +765,7 @@ mod tests {
     #[test]
     fn no_answer_is_never_taken_for_a_yes() {
         let (mut ram, mut model, mut unit) = started(20);
-        let mut domain = Domain::new(&mut ram, Format::Amd, 3).unwrap();
+        let mut domain = Domain::new(&mut ram, Format::Amd, 3, true).unwrap();
         let at = domain.add(&mut ram, 0x1000_0000, PAGE, &[]).unwrap();
         unit.attach(&mut model, &mut ram, DISK, &domain, 1).unwrap();
         assert!(model.access(DISK, at).is_some());

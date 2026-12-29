@@ -38,6 +38,7 @@ const ADDRESS_END: u64 = 1 << 32;
 /// Pages besides the nested tables: the CPU's control blocks and maps. The most either vendor needs.
 const CONTROL_PAGES: u64 = 8;
 const ENTRIES: u64 = 512;
+const LARGE_SIZE: u64 = ENTRIES * PAGE_SIZE;
 const NO_CPU: usize = usize::MAX;
 /// Base address registers of a PCI function.
 const BARS: usize = 6;
@@ -95,6 +96,26 @@ impl Drop for Region {
     }
 }
 
+/// Addresses of the guest's in a row, and the real ones behind them.
+#[derive(Clone, Copy)]
+struct Piece {
+    at: u64,
+    phys: u64,
+    bytes: u64,
+}
+
+impl Piece {
+    /// Does it begin with a page of 2 MiB?
+    fn has_large(&self) -> bool {
+        (self.at | self.phys).is_multiple_of(LARGE_SIZE) && self.bytes >= LARGE_SIZE
+    }
+
+    /// What is left without the first `bytes`.
+    fn after(self, bytes: u64) -> Self {
+        Self { at: self.at + bytes, phys: self.phys + bytes, bytes: self.bytes - bytes }
+    }
+}
+
 enum MemoryError {
     Overlap,
     NoMemory,
@@ -122,44 +143,54 @@ impl Memory {
         let mut memory = Self { regions, tables: Vec::new(), charge: charge.clone(), charged };
         memory.tables.try_reserve_exact(most as usize).map_err(|_| MemoryError::NoMemory)?;
         let root = Self::table(&mut memory.tables)?;
+        let large = large_pages(format, true);
         for region in &memory.regions {
-            for page in 0..region.object.pages() {
-                let entry = region.object.frame(page) | ram_flags(format);
+            let mut page = 0;
+            while page < region.object.pages() {
+                let row = region.object.row(page);
+                let piece = Piece { at: region.start + page * PAGE_SIZE, phys: region.object.frame(page), bytes: row * PAGE_SIZE };
                 // SAFETY: only this function has the tables.
-                unsafe { Self::map(root, &mut memory.tables, region.start + page * PAGE_SIZE, entry, format)? };
+                unsafe { Self::map(root, &mut memory.tables, piece, ram_flags(format), large, format)? };
+                page += row;
             }
         }
         Ok(memory)
     }
 
-    /// Put `entry` at the guest's `address`, with the tables above it.
+    /// Let the guest reach `piece`, in pages of 2 MiB where it can be and `large` allows it.
     ///
     /// # Safety
     /// `root` is a guest's top table, and neither a CPU nor another thread uses it.
     unsafe fn map(
-        root: u64, tables: &mut Vec<frame::PhysicalBlock>, address: u64, entry: u64, format: X86NestedPagingFormat,
+        root: u64, tables: &mut Vec<frame::PhysicalBlock>, mut piece: Piece, flags: u64, large: bool, format: X86NestedPagingFormat,
     ) -> Result<(), MemoryError> {
-        let mut table = root;
-        for shift in [39, 30, 21] {
-            let slot = Self::slot(table, address, shift);
-            // SAFETY: an entry of a table that only the caller has.
-            table = match unsafe { slot.read() } & super::ADDRESS_MASK {
-                0 => {
+        while piece.bytes > 0 {
+            let (shift, flags) = if large && piece.has_large() { (21, flags | super::LARGE) } else { (12, flags) };
+            let mut table = root;
+            for above in [39, 30, 21].into_iter().filter(|&above| above > shift) {
+                let slot = Self::slot(table, piece.at, above);
+                // SAFETY: an entry of a table that only the caller has.
+                let entry = unsafe { slot.read() };
+                table = if entry == 0 {
                     let next = Self::table(tables)?;
                     // SAFETY: as above.
                     unsafe { slot.write(next | table_flags(format, false)) };
                     next
-                }
-                next => next,
-            };
-        }
-        let slot = Self::slot(table, address, 12);
-        // SAFETY: as above.
-        unsafe {
-            if slot.read() != 0 {
-                return Err(MemoryError::Overlap);
+                } else if entry & super::LARGE != 0 {
+                    return Err(MemoryError::Overlap);
+                } else {
+                    entry & super::ADDRESS_MASK
+                };
             }
-            slot.write(entry);
+            let slot = Self::slot(table, piece.at, shift);
+            // SAFETY: as above.
+            unsafe {
+                if slot.read() != 0 {
+                    return Err(MemoryError::Overlap);
+                }
+                slot.write(piece.phys | flags);
+            }
+            piece = piece.after(1 << shift);
         }
         Ok(())
     }
@@ -216,6 +247,14 @@ fn register_flags(format: X86NestedPagingFormat) -> u64 {
     match format {
         X86NestedPagingFormat::Ept => super::READ | super::WRITE,
         X86NestedPagingFormat::Npt => super::NPT_PRESENT | super::NPT_WRITE | super::NPT_USER | super::NPT_UNCACHED,
+    }
+}
+
+/// Can the guest's memory, or without `code` a card's registers, be in pages of 2 MiB?
+fn large_pages(format: X86NestedPagingFormat, code: bool) -> bool {
+    match format {
+        X86NestedPagingFormat::Ept => cpu::ept_large_pages(code),
+        X86NestedPagingFormat::Npt => true,
     }
 }
 
@@ -385,7 +424,7 @@ impl Vm {
         let format = if self.intel { X86NestedPagingFormat::Ept } else { X86NestedPagingFormat::Npt };
         let mut bars = [[0; 2]; BARS];
         let mut next = base;
-        let mut pages = Vec::new();
+        let mut pieces: Vec<Piece> = Vec::new();
         for (slot, bar) in bars.iter_mut().enumerate() {
             let size = device.bar_size(slot);
             if size == 0 {
@@ -394,16 +433,24 @@ impl Vm {
             let start = next.checked_next_multiple_of(size.max(PAGE_SIZE)).ok_or(INVALID_ARGUMENT)?;
             next = start.checked_add(size.max(PAGE_SIZE)).filter(|&end| end <= ADDRESS_END).ok_or(INVALID_ARGUMENT)?;
             *bar = [start, size];
-            for offset in (0..size).step_by(PAGE_SIZE as usize) {
-                match device.mmio_range_checked(slot as u64, offset, PAGE_SIZE) {
-                    Ok((range, _)) => {
-                        pages.try_reserve(1).map_err(|_| NO_MEMORY)?;
-                        pages.push((start + offset, range.start));
-                    }
+            let mut offset = 0;
+            while offset < size {
+                // Two MiB at a time where the card has them. If the guest cannot have all of them, page by page.
+                let whole = offset.is_multiple_of(LARGE_SIZE) && size - offset >= LARGE_SIZE;
+                let bytes = if whole && device.mmio_range_checked(slot as u64, offset, LARGE_SIZE).is_ok() { LARGE_SIZE } else { PAGE_SIZE };
+                match device.mmio_range_checked(slot as u64, offset, bytes) {
+                    Ok((range, _)) => match pieces.last_mut() {
+                        Some(last) if (last.at + last.bytes, last.phys + last.bytes) == (start + offset, range.start) => last.bytes += bytes,
+                        _ => {
+                            pieces.try_reserve(1).map_err(|_| NO_MEMORY)?;
+                            pieces.push(Piece { at: start + offset, phys: range.start, bytes });
+                        }
+                    },
                     // The page of the MSI-X table, or one that is not only the card's: the program answers there.
                     Err((CapError::Denied, _)) => {}
                     Err((error, _)) => return Err(crate::ipc::cap_code(error)),
                 }
+                offset += bytes;
             }
         }
         // An overlap with memory or another card is found before anything is written.
@@ -416,9 +463,10 @@ impl Vm {
         memory.try_reserve_exact(self.memory.regions.len()).map_err(|_| NO_MEMORY)?;
         memory.extend(self.memory.regions.iter().map(|region| (region.start, region.object.clone())));
         device.lend(process.id, &memory).map_err(crate::ipc::cap_code)?;
-        for (at, phys) in pages {
+        let large = large_pages(format, false);
+        for piece in pieces {
             // SAFETY: the guest has never run and does not now (`busy`), and `loans` is locked.
-            let mapped = unsafe { Memory::map(self.memory.root() as u64, &mut new.tables, at, phys | register_flags(format), format) };
+            let mapped = unsafe { Memory::map(self.memory.root() as u64, &mut new.tables, piece, register_flags(format), large, format) };
             if mapped.is_err() {
                 // The tables may be half made: this guest does not start.
                 self.stop.now();

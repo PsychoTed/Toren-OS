@@ -42,6 +42,8 @@ const COMMANDS: u64 = PAGE / 16;
 pub struct Features {
     /// Of the page tables: 3 if it can, since that saves a page for each device.
     pub levels: u32,
+    /// They can have pages of 2 MiB.
+    pub large: bool,
     /// Domain numbers go from 1 up to this one. 0 is not used: some units reserve it.
     pub last_domain: u16,
     /// The unit sees the CPU's caches when it reads its tables.
@@ -73,6 +75,7 @@ impl Features {
         }
         Ok(Features {
             levels,
+            large: cap & 1 << 34 != 0,
             last_domain: ((1u32 << domain_bits) - 1) as u16,
             coherent: ecap & 1 != 0,
             interrupts: if ecap & 1 << 3 == 0 {
@@ -617,7 +620,7 @@ mod tests {
 
     #[test]
     fn registers_of_known_units() {
-        assert_eq!(features(), Features { levels: 3, last_domain: 0xffff, coherent: false, interrupts: Ok(()), faults: (0x220, 1) });
+        assert_eq!(features(), Features { levels: 3, large: true, last_domain: 0xffff, coherent: false, interrupts: Ok(()), faults: (0x220, 1) });
         let error = |cap, ecap, size| Features::new(cap, ecap, size).unwrap_err();
         assert!(matches!(error(CAP, ECAP & !2, 0x1000), Error::Unsupported(_)));
         assert!(matches!(error(CAP & !0x1f00, ECAP, 0x1000), Error::Unsupported(_)));
@@ -658,12 +661,12 @@ mod tests {
         let (mut ram, mut model, mut unit) = started(20);
         // Both have tried before, and the unit remembers that there was nothing.
         assert_eq!((model.access(DISK, WINDOW.start), model.access(USB, WINDOW.start)), (None, None));
-        let mut first = Domain::new(&mut ram, Format::Intel, 3).unwrap();
+        let mut first = Domain::new(&mut ram, Format::Intel, 3, true).unwrap();
         let at = first.add(&mut ram, 0x1000_0000, PAGE, &[]).unwrap();
         unit.attach(&mut model, &mut ram, DISK, &first, 1).unwrap();
         assert_eq!(model.access(DISK, at + 5), Some(0x1000_0005));
         assert_eq!(model.access(USB, at), None);
-        let mut second = Domain::new(&mut ram, Format::Intel, 3).unwrap();
+        let mut second = Domain::new(&mut ram, Format::Intel, 3, true).unwrap();
         second.add(&mut ram, 0x2000_0000, PAGE, &[]).unwrap();
         unit.attach(&mut model, &mut ram, USB, &second, 2).unwrap();
         assert_eq!(model.access(USB, at), Some(0x2000_0000));
@@ -678,7 +681,7 @@ mod tests {
     fn the_queue_goes_round() {
         let (mut ram, mut model, mut unit) = started(20);
         for round in 0..1000 {
-            let mut domain = Domain::new(&mut ram, Format::Intel, 3).unwrap();
+            let mut domain = Domain::new(&mut ram, Format::Intel, 3, true).unwrap();
             let at = domain.add(&mut ram, 0x1000_0000 + round * PAGE, PAGE, &[]).unwrap();
             unit.attach(&mut model, &mut ram, DISK, &domain, 1).unwrap();
             assert_eq!(model.access(DISK, at), Some(0x1000_0000 + round * PAGE));
@@ -690,7 +693,7 @@ mod tests {
     #[test]
     fn no_answer_is_never_taken_for_a_yes() {
         let (mut ram, mut model, mut unit) = started(20);
-        let mut domain = Domain::new(&mut ram, Format::Intel, 3).unwrap();
+        let mut domain = Domain::new(&mut ram, Format::Intel, 3, true).unwrap();
         let at = domain.add(&mut ram, 0x1000_0000, PAGE, &[]).unwrap();
         unit.attach(&mut model, &mut ram, DISK, &domain, 1).unwrap();
         assert!(model.access(DISK, at).is_some());
