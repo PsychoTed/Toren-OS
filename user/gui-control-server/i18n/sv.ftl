@@ -70,6 +70,20 @@ trusted-unlock-wrong-words = Det är inte de 24 orden. Kontrollera stavningen.
 trusted-unlock-wait = För många fel lösenord. Vänta innan du försöker igen.
 trusted-unlock-gone = Filer frågar inte längre. Börja om från Filer.
 trusted-unlock-failed = Det gick inte. Inget är upplåst.
+trusted-protect-ask = Tillåta svagare skydd?
+trusted-protect-threads-guard = Webbsidor och virtuella maskiner delar aldrig kärna
+trusted-protect-threads-one = Bara en tråd i varje kärna används
+trusted-protect-threads-apart = Två program delar aldrig en kärna samtidigt
+trusted-protect-threads-shared = Program får dela en kärna samtidigt
+trusted-protect-barrier-on = Spärren mellan program är på
+trusted-protect-barrier-off = Spärren mellan program stängs av
+trusted-protect-cards-all = Nätverkskort som når hela minnet används
+trusted-protect-cards-shielded = Nätverkskort som når hela minnet används inte
+trusted-protect-confirm = Det gäller från nästa start.
+trusted-protect-password = Lösenordet tillåter det från nästa start.
+trusted-protect-words = Dina 24 återställningsord tillåter det från nästa start.
+trusted-protect-gone = Ingen frågar längre. Börja om i Inställningar.
+trusted-protect-failed = Det gick inte. Inget är ändrat.
 
 # Theme preview (ADR-0043): the question, with the seconds left after it.
 trusted-trial-question = Behålla utseendet?
@@ -88,6 +102,7 @@ window-trusted-mark = System
 
 # En app kraschade (DOS-202): ett fel i programmet eller en panik. { $app } är dess namn i menyn.
 app-stopped-unexpectedly = { $app } avslutades oväntat
+window-no-memory = Det finns inte tillräckligt med minne för ett fönster till
 
 linux-app-starting = { $app } startar
 linux-app-running = { $app } är redan igång
@@ -138,7 +153,8 @@ wifi-remember-ask = Ansluten. Ska Toren minnas nätverket?
 wifi-remember = Kom ihåg (Enter)
 wifi-forgo = Inte nu (Esc)
 wifi-remembered = Toren ansluter själv efter en start
-wifi-not-encrypted = Inte sparat: det kräver en krypterad disk
+wifi-readable = Den som tar disken kan läsa lösenordet
+wifi-no-disk = Inte sparat: Toren körs utan disk
 wifi-full = Inte sparat: Toren minns redan 16
 wifi-not-saved = Inte sparat: disken svarar inte
 wifi-row-joined = Ansluten

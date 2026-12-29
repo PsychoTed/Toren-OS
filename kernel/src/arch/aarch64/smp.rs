@@ -131,7 +131,7 @@ pub fn init_interrupts() {
 /// memory. Returns how many run.
 ///
 /// No core of ours has several threads (a Raspberry Pi 5 has none), and nothing here reads whether one does.
-pub fn start_aps(single_cpu: bool, _threads: Option<crate::cpu::Threads>) -> usize {
+pub fn start_aps(single_cpu: bool) -> usize {
     let _ = crate::cpu::register(crate::cpu::CpuInfo::new(0, mpidr()));
     // No answer: there may be cores in the boot loader's memory, so it is kept.
     let Some(mp) = crate::limine::MP.request.response() else { return 1 };
@@ -293,10 +293,14 @@ pub fn present_count() -> usize {
     PRESENT.load(Ordering::Relaxed) as usize
 }
 
-pub fn resting_count() -> usize {
-    0
+/// There is none.
+pub fn want_barrier(_on: bool) {}
+
+pub fn barrier_unwanted() -> bool {
+    false
 }
 
+/// Nobody shares a core, as far as is known.
 pub fn siblings(_cpu: usize) -> u16 {
     0
 }

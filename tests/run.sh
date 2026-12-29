@@ -117,10 +117,12 @@ session-launcher         bios max     2 session_launcher selftest
 selftest-bios-epyc-rsb   bios EPYC,+ibpb 1 amd_rsb_fill  selftest
 selftest-bios-intel      bios Skylake-Client 4 selftest  selftest
 selftest-uefi-intel      uefi Skylake-Client 1 selftest  selftest
-core-threads-rest        bios Skylake-Client 4,cores=2,threads=2 selftest selftest
-core-threads-apart       uefi max     4,cores=2,threads=2 selftest selftest
+core-threads-leak        bios Skylake-Client 4,cores=2,threads=2 selftest selftest
+core-threads-apart       uefi max     4,cores=2,threads=2 core_threads_apart selftest
+core-threads-one-tests   bios max     4,cores=2,threads=2 core_threads_one_tests selftest
 core-threads-one         bios max     4,cores=2,threads=2 core_threads_one release
 core-threads-shared      uefi Skylake-Client 4,cores=2,threads=2 core_threads_shared release
+core-threads-speed       uefi max     4,cores=2,threads=2 core_threads_speed selftest
 core-threads-more        bios max     20,cores=10,threads=2 parked selftest
 stress-intel             bios Skylake-Client 4 stress    selftest
 crash-stack-intel        bios Skylake-Client 2 crash:stack selftest
@@ -187,6 +189,7 @@ linux-shell              uefi max     4 linux_shell     release
 linux-confine            uefi max     4 linux_shell     release
 linux-wine               uefi max,-smap 4 linux_wine    release
 linux-windows            uefi max     4 linux_windows   release
+linux-many-windows       uefi max     4 linux_windows   release
 linux-gtk                uefi max     4 linux_windows   release
 memory-full              uefi max     2 memory_full     release
 usb-net                  uefi max     2 usb_net         release
@@ -279,6 +282,7 @@ driver-vm-attack-sound-iommu-intel bios max,+svm,+npt 2 driver_vm_attack_sound r
         CASES="
 driver-vm-wifi             bios max,+svm,+npt 1 driver_vm_wifi             release
 driver-vm-wifi-known       bios max,+svm,+npt 1 driver_vm_wifi_known       release
+driver-vm-wifi-plain       bios max,+svm,+npt 1 driver_vm_wifi_plain       release
 driver-vm-wifi-lent-iommu-intel bios max,+svm,+npt 2 driver_vm_wifi_lent    release
 "
     elif [ "${TEST_GUEST_CASE:-}" = driver_vm_sound ]; then
@@ -317,7 +321,9 @@ make_iso() {
         boot_diag_nosmp) cmdline="test=boot boottrace nosmp" ;;
         # From the file, below.
         core_threads_one) cmdline="test=boot" ;;
-        core_threads_shared) cmdline="test=boot threads=shared" ;;
+        core_threads_shared) cmdline="test=boot threads=shared barrier=on" ;;
+        core_threads_apart) cmdline="test=selftest threads=apart" ;;
+        core_threads_one_tests) cmdline="test=selftest threads=one" ;;
         boot_diag_no_i8042) cmdline="test=boot boottrace" ;;
         boot_diag_nops2) cmdline="test=boot boottrace nops2" ;;
         usb_hardware_log) cmdline="test=usb_keyboard_shell hwlog" ;;
@@ -370,7 +376,7 @@ make_iso() {
     if [[ "$value" = @(core_threads_one|core_threads_shared) ]]; then
         # The boot line wins over the file, which says the same in both.
         mkdir -p "$dir/toren"
-        echo 'threads = "one"' > "$dir/toren/boot.conf"
+        printf '%s\n' 'threads = "one"' 'barrier = "off"' > "$dir/toren/boot.conf"
         echo '    module_path: boot():/toren/boot.conf' >> "$dir/boot/limine/limine.conf"
     fi
     [ -n "$entry" ] && entry_modules "$entry" "$root/boot/limine/limine.conf" >> "$dir/boot/limine/limine.conf"
@@ -816,11 +822,11 @@ run_case_once() {
             -drive "if=none,id=tfs-disk,format=raw,file=$tfs_disk"
             -device virtio-blk-pci,bus=virtio-port,drive=tfs-disk,disable-legacy=on,disable-modern=off)
     fi
-    if [[ "$name" = @(linux-shell|linux-confine|linux-wine|linux-windows|linux-gtk|driver-vm-sound-linux-*) ]]; then
+    if [[ "$name" = @(linux-shell|linux-confine|linux-wine|linux-windows|linux-many-windows|linux-gtk|driver-vm-sound-linux-*) ]]; then
         # The files are already on the Toren partition: copying them there one by one takes minutes.
         local tfs_disk="$OUT/$name-disk.raw" pool="$OUT/$name-pool.raw" files="$LINUX_WINE"
         [[ "$name" = @(linux-shell|linux-confine) ]] && files="$LINUX_SHELL"
-        [[ "$name" = linux-windows ]] && files="$LINUX_WINDOWS"
+        [[ "$name" = @(linux-windows|linux-many-windows) ]] && files="$LINUX_WINDOWS"
         [[ "$name" = linux-gtk ]] && files="$LINUX_GTK"
         [[ "$name" = driver-vm-sound-linux-* ]] && files="$LINUX_SOUND"
         rm -f "$tfs_disk" "$pool"
@@ -900,13 +906,16 @@ run_case_once() {
             -device virtio-blk-pci,bus=virtio-port,drive=tfs-disk,disable-legacy=on,disable-modern=off)
         # SeaBIOS would boot the disk (its protective MBR has a boot signature).
         [[ "$name" = tfs-disk-gpt-backup ]] && devices+=(-boot order=d)
-    elif [[ "$name" = tfs-unlock* || "$name" = driver-vm-wifi-known ]]; then
+    elif [[ "$name" = tfs-unlock* || "$name" = driver-vm-wifi-@(known|plain) ]]; then
         # An encrypted pool (password `test`, recovery key 0x42, made on the host by
         # tfs-server's ignored test `write_unlock_test_pool`) in the Toren partition of a GPT
         # disk; the kernel case types the password or the recovery words into `unlock`.
         local tfs_disk="$OUT/$name-disk.raw" pool="$OUT/$name-pool.raw"
         rm -f "$tfs_disk" "$pool"
-        TFS_UNLOCK_TEST_POOL="$PWD/$pool" cargo test --locked --quiet --manifest-path user/Cargo.toml \
+        # Not encrypted, for the one case.
+        local plain=()
+        [[ "$name" = driver-vm-wifi-plain ]] && plain=(TFS_UNLOCK_TEST_POOL_PLAIN=1)
+        env "${plain[@]}" TFS_UNLOCK_TEST_POOL="$PWD/$pool" cargo test --locked --quiet --manifest-path user/Cargo.toml \
             -p tfs-server write_unlock_test_pool -- --ignored > "$OUT/$name-pool.log" 2>&1 || return 1
         python3 -I tests/gpt_disk.py sealed "$tfs_disk" "$pool" || return 1
         rm -f "$pool"
@@ -1049,9 +1058,9 @@ run_case_once() {
     local qmp=()
     [[ "$name" = reboot* ]] && qmp=(-qmp "unix:$OUT/$name.qmp,server=on,wait=off")
     # The last one counts.
-    [[ "$name" = driver-vm-wifi-known ]] && qmp=(-action reboot=reset)
+    [[ "$name" = driver-vm-wifi-@(known|plain) ]] && qmp=(-action reboot=reset)
     # QEMU's own network card would start the guest at once. These need one that starts when somebody asks for Wi-Fi.
-    [[ "$name" = driver-vm-wifi || "$name" = driver-vm-wifi-known ]] && qmp+=(-nic none)
+    [[ "$name" = driver-vm-wifi?(-known|-plain) ]] && qmp+=(-nic none)
     # Most computers have no COM1 (DOS-295). The exit code is then all that such a case can tell.
     local serial="file:$OUT/$name.log"
     [[ "$name" = no-serial-* ]] && serial=none && : > "$OUT/$name.log"
@@ -1102,7 +1111,7 @@ run_case_once() {
         timeout "$TIMEOUT" python3 -I tests/linux_programs.py "$OUT/$name.mon" "$OUT/$name.log" "$LINUX_WINE" "$LINUX_WINE" wine >"$OUT/$name.input" 2>&1 &
         input_pid=$!
     fi
-    if [[ "$name" = @(linux-windows|linux-gtk) ]]; then
+    if [[ "$name" = @(linux-windows|linux-many-windows|linux-gtk) ]]; then
         timeout "$TIMEOUT" python3 -I tests/linux_windows.py "$OUT/$name.mon" "$OUT/$name.log" "${name#linux-}" >"$OUT/$name.input" 2>&1 &
         input_pid=$!
     fi
@@ -1143,6 +1152,7 @@ run_case_once() {
     if [[ "$name" = driver-vm-wifi* ]]; then
         local known=()
         [[ "$name" = driver-vm-wifi-known ]] && known=("$OUT/$name-disk.raw")
+        [[ "$name" = driver-vm-wifi-plain ]] && known=("$OUT/$name-disk.raw" plain)
         [[ "$name" = driver-vm-wifi-lent-* ]] && known=(lent)
         timeout "$TIMEOUT" python3 -I tests/driver_vm_wifi.py "$OUT/$name.mon" "$OUT/$name.log" "${known[@]}" >"$OUT/$name.input" 2>&1 &
         input_pid=$!
@@ -1167,7 +1177,7 @@ run_case_once() {
         wait "$input_pid" || input_rc=$?
     fi
     # These end when their input script has judged the run and stopped QEMU.
-    [[ "$name" = @(linux-programs|linux-libraries|linux-typing|linux-shell|linux-confine|linux-wine|linux-windows|linux-gtk|memory-full|usb-net|network-time|usb-log-save|driver-vm-usb|driver-vm-restart*|driver-vm-pci-*|driver-vm-attack-*|driver-vm-sound-*|driver-vm-wifi*) && "$rc" = 0 && "$input_rc" = 0 ]] && rc=33
+    [[ "$name" = @(linux-programs|linux-libraries|linux-typing|linux-shell|linux-confine|linux-wine|linux-windows|linux-many-windows|linux-gtk|memory-full|usb-net|network-time|usb-log-save|driver-vm-usb|driver-vm-restart*|driver-vm-pci-*|driver-vm-attack-*|driver-vm-sound-*|driver-vm-wifi*) && "$rc" = 0 && "$input_rc" = 0 ]] && rc=33
     [[ -n "$events_pid" ]] && wait "$events_pid"
     kill "$wpid" 2>/dev/null
     wait "$wpid" 2>/dev/null
@@ -1822,8 +1832,8 @@ sys.exit(0 if ok else 1)
     fi
     # The right kernel, and (self-test kernel) every self-test in it: a
     # self-test lost to a wrong `cfg` or a mixed-up ISO fails the case.
-    # `linux-programs`, `linux-libraries`, `linux-typing`, `linux-shell`, `linux-confine`, `linux-wine`, `linux-windows`, `linux-gtk`, `memory-full`, `usb-net`, `network-time`, `usb-log-save`, `driver-vm-usb` and `driver-vm-wifi` are ordinary boots, where the kernel prints no test lines. `no-serial-*` has nowhere to print them.
-    if [[ "$verdict" = OK && "$name" != @(no-serial-*|linux-programs|linux-libraries|linux-typing|linux-shell|linux-confine|linux-wine|linux-windows|linux-gtk|memory-full|usb-net|network-time|usb-log-save|driver-vm-usb|driver-vm-pci-*|driver-vm-attack-*|driver-vm-sound-*|driver-vm-wifi*) ]]; then
+    # `linux-programs`, `linux-libraries`, `linux-typing`, `linux-shell`, `linux-confine`, `linux-wine`, `linux-windows`, `linux-many-windows`, `linux-gtk`, `memory-full`, `usb-net`, `network-time`, `usb-log-save`, `driver-vm-usb` and `driver-vm-wifi` are ordinary boots, where the kernel prints no test lines. `no-serial-*` has nowhere to print them.
+    if [[ "$verdict" = OK && "$name" != @(no-serial-*|linux-programs|linux-libraries|linux-typing|linux-shell|linux-confine|linux-wine|linux-windows|linux-many-windows|linux-gtk|memory-full|usb-net|network-time|usb-log-save|driver-vm-usb|driver-vm-pci-*|driver-vm-attack-*|driver-vm-sound-*|driver-vm-wifi*) ]]; then
         local build want_built=0 want_tests=0 want_cases=0
         [ "$kernel" = cases ] && want_cases=1
         [ "$kernel" = selftest ] && { want_built=1; want_tests=$SELFTESTS; }
@@ -1874,18 +1884,30 @@ sys.exit(0 if ok else 1)
                     verdict="FAIL (PCI was not bypassed)"
                 fi
                 ;;
+            core-threads-speed)
+                # What it says of the speed is worth nothing here: QEMU's CPUs share no cores.
+                if [ "$(grep -acE '^TEST: core_threads_speed programs? [a-z]+: one [0-9]+%, apart [0-9]+%' "$OUT/$name.log")" != 6 ]; then
+                    verdict="FAIL (not everything was measured)"
+                fi
+                ;;
             core-threads-*)
                 # DOS-267. How many work and rest, whether two share a core, and whether the CPU leaks between them.
                 local want
                 case "$name" in
-                    core-threads-rest) want='working=2 resting=2 shared=false known=true leak=true' ;;
-                    core-threads-apart) want='working=4 resting=0 shared=true known=true leak=false' ;;
-                    core-threads-one) want='working=2 resting=2 shared=false known=true leak=false' ;;
-                    core-threads-shared) want='working=4 resting=0 shared=true known=true leak=true' ;;
-                    core-threads-more) want='working=16 resting=0 shared=true known=true leak=false' ;;
+                    core-threads-leak) want='working=4 resting=0 several=true how=Guard known=true leak=true' ;;
+                    core-threads-apart) want='working=4 resting=0 several=true how=Apart known=true leak=false' ;;
+                    core-threads-one*) want='working=2 resting=2 several=true how=One known=true leak=false' ;;
+                    core-threads-shared) want='working=4 resting=0 several=true how=Shared known=true leak=true' ;;
+                    core-threads-more) want='working=16 resting=0 several=true how=Guard known=true leak=false' ;;
                 esac
                 if ! grep -aqF "TEST: core_threads $want" "$OUT/$name.log"; then
                     verdict="FAIL (threads of a core: expected $want)"
+                fi
+                # QEMU hides the barrier (IBPB) without KVM, so this shows only that the choice arrives.
+                want=false
+                [ "$name" = core-threads-one ] && want=true
+                if ! grep -aqE "^TEST: user_barrier cpu=(true|false) on=(true|false) unwanted=$want" "$OUT/$name.log"; then
+                    verdict="FAIL (barrier between programs: expected unwanted=$want)"
                 fi
                 ;;
             boot-diag-nosmp)
@@ -2182,9 +2204,9 @@ if grep -q '^linux-wine ' <<< "$selected"; then
     python3 -I tests/wine_files.py "$LINUX_WINE" "$OUT/windows.exe" ||
         { echo "Wine is missing (apt install wine64)." >&2; exit 2; }
 fi
-# And for `linux-windows`: a program that opens windows, and one of Weston's.
+# And for `linux-windows` and `linux-many-windows`: a program that opens windows, and one of Weston's.
 LINUX_WINDOWS=$OUT/linux-windows-disk
-if grep -q '^linux-windows ' <<< "$selected"; then
+if grep -qE '^linux-(many-)?windows ' <<< "$selected"; then
     rm -rf "$LINUX_WINDOWS"
     linux_programs "$OUT" <<< "linux-window window static"
     python3 -I tests/window_files.py "$LINUX_WINDOWS" "$OUT/linux-window" weston-simple-shm ||
@@ -2284,8 +2306,8 @@ export ISO_ROOT TFS_RECOVERY SIGN_UPDATE UPDATE_KEYS TEST_UPDATER LINUX_PROGRAMS
 # Keep the timer and 20-vCPU parking cases away from the parallel batch.
 # DOS-192: the parking case has aborted in QEMU's host RAM code under load.
 # Keep the vCPU count and accelerator, and propagate any repeat abort.
-awk '$1 !~ /^timer-/ && $1 != "parked-bios-smp20" && $1 != "core-threads-more"' <<< "$selected" | xargs -r -P "$JOBS" -L 1 bash -c 'run_case "$@"' _
-awk '$1 ~ /^timer-/ || $1 == "parked-bios-smp20" || $1 == "core-threads-more"' <<< "$selected" | xargs -r -P 1 -L 1 bash -c 'run_case "$@"' _
+awk '$1 !~ /^(timer-|parked-bios-smp20$|core-threads-)/' <<< "$selected" | xargs -r -P "$JOBS" -L 1 bash -c 'run_case "$@"' _
+awk '$1 ~ /^(timer-|parked-bios-smp20$|core-threads-)/' <<< "$selected" | xargs -r -P 1 -L 1 bash -c 'run_case "$@"' _
 
 fail=0
 echo
@@ -2335,7 +2357,7 @@ while read -r name _; do
                 grep -aE '^(xhci-driver:|net-service:|Clock:|10\.)' "$OUT/$name.log" | tail -45 | sed 's/^/      /'
                 sed 's/^/      /' "$OUT/$name.input"
                 ;;
-            linux-programs|linux-libraries|linux-typing|linux-shell|linux-confine|linux-wine|linux-windows|linux-gtk|memory-full)
+            linux-programs|linux-libraries|linux-typing|linux-shell|linux-confine|linux-wine|linux-windows|linux-many-windows|linux-gtk|memory-full)
                 echo "      -- What each program printed --"
                 sed 's/^/      /' "$OUT/$name.input"
                 ;;

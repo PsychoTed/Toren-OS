@@ -79,6 +79,7 @@ pub const TESTS: &[Test] = &[
     Test { id: "mem_protect", run: test_mem_protect },
     Test { id: "user_protect", run: crate::programs::test_user_protect },
     Test { id: "user_code", run: crate::programs::test_user_code },
+    Test { id: "user_protection", run: crate::programs::test_user_protection },
     Test { id: "user_upcall", run: crate::programs::test_user_upcall },
     Test { id: "user_copy", run: crate::programs::test_user_copy },
     Test { id: "copy", run: crate::mm::copy_test::test_copy },
@@ -88,6 +89,7 @@ pub const TESTS: &[Test] = &[
     Test { id: "copy_read_only_smp", run: crate::mm::copy_test::test_copy_read_only_smp },
     Test { id: "lend", run: crate::mm::lend_test::test_lend },
     Test { id: "lend_limits", run: crate::mm::lend_test::test_lend_limits },
+    Test { id: "for_apps", run: crate::mm::lend_test::test_for_apps },
     Test { id: "lend_smp", run: crate::mm::lend_test::test_lend_smp },
     Test { id: "map_filled", run: crate::mm::copy_test::test_map_filled },
     Test { id: "on_demand", run: crate::mm::on_demand_test::test_on_demand },
@@ -141,6 +143,7 @@ pub const TESTS: &[Test] = &[
     Test { id: "shootdown_stall", run: arch::smp::stall_check },
     Test { id: "pinned_fairness", run: test_pinned_fairness },
     Test { id: "wake_ipi", run: test_wake_ipi },
+    Test { id: "core_groups", run: test_core_groups },
     Test { id: "urgent_threads", run: test_urgent_threads },
     Test { id: "time_without_bsp", run: test_time_without_bsp },
     Test { id: "paging_smp", run: test_paging_smp },
@@ -1391,6 +1394,74 @@ fn test_pinned_fairness() -> bool {
     ok & sched::wait_threads(threads, 5000)
 }
 
+/// The threads of a core do what is chosen (DOS-267), and the choice can be changed while everything runs: three groups that compute, one of them
+/// with as many threads as there are CPUs and one with a single thread, and kernel threads beside them. The scheduler counts what comes
+/// together, in this test and in all others. Each group gets its share, though the large one alone could keep every core.
+/// Without cores that have two threads there is nothing to share, and only the shares are looked at.
+#[cfg(feature = "selftest")]
+fn test_core_groups() -> bool {
+    use crate::cpu::Threads;
+    use crate::sched;
+    use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+    static STOP: AtomicBool = AtomicBool::new(false);
+    static RAN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    static WHERE: AtomicU16 = AtomicU16::new(0);
+    STOP.store(false, Ordering::SeqCst);
+    let threads = sched::list().len();
+    let cpus = arch::smp::online_count();
+    let seconds: u16 = arch::smp::cpus().map(|(cpu, _)| cpu).filter(|&cpu| arch::smp::siblings(cpu) & ((1 << cpu) - 1) != 0).map(|cpu| 1 << cpu).sum();
+    let chosen = sched::sharing();
+    let mut ok = true;
+    for (group, count) in [(0, cpus), (1, 2), (2, 1)] {
+        for _ in 0..count {
+            ok &= sched::spawn("test-core-group", move || {
+                // Only the first group is one that `Guard` has to keep apart.
+                sched::join_test_group(group as u32 + 1, group == 0);
+                let mut last = 0;
+                while !STOP.load(Ordering::Relaxed) {
+                    // Counts ticks in which it ran, not rounds: QEMU's CPUs differ in speed.
+                    let now = crate::time::ticks();
+                    if now != last {
+                        RAN[group].fetch_add(1, Ordering::Relaxed);
+                        WHERE.fetch_or(1 << arch::cpu_index(), Ordering::Relaxed);
+                        last = now;
+                    }
+                    core::hint::spin_loop();
+                }
+            })
+            .is_ok();
+        }
+    }
+    for how in [Threads::Apart, Threads::One, Threads::Guard, Threads::Shared, Threads::Apart] {
+        let changed = sched::set_sharing(how);
+        // One that is about to leave its CPU could still count a tick there.
+        crate::time::sleep_ms(30);
+        RAN.iter().for_each(|n| n.store(0, Ordering::SeqCst));
+        WHERE.store(0, Ordering::SeqCst);
+        let before = sched::core_counts();
+        crate::time::sleep_ms(500);
+        let after = sched::core_counts();
+        let ran = RAN.each_ref().map(|n| n.load(Ordering::SeqCst));
+        let ran_on = WHERE.load(Ordering::SeqCst);
+        let [together, wrong, changes] = [0, 1, 2].map(|i| after[i] - before[i]);
+        let apart = matches!(how, Threads::Apart | Threads::Guard);
+        let good = changed && wrong == 0 && ran.iter().all(|&n| n >= 3)
+            && (!apart || seconds == 0 || together > 0 && changes > 0)
+            && (seconds == 0 || (how == Threads::One) == (ran_on & seconds == 0));
+        // Only then: `selftest --json` has the console for itself.
+        if !good || crate::test::takes_lines() {
+            crate::test::line(format_args!(
+                "core_groups how={how:?} ticks={ran:?} cpus={ran_on:#x} together={together} changes={changes} wrong={wrong} {}",
+                if good { "ok" } else { "bad" }
+            ));
+        }
+        ok &= good;
+    }
+    STOP.store(true, Ordering::SeqCst);
+    ok &= sched::wait_threads(threads, 5000);
+    ok & sched::set_sharing(chosen) & (sched::core_counts()[1] == 0)
+}
+
 #[cfg(feature = "selftest")]
 fn test_threads() -> bool {
     use crate::sched;
@@ -1500,7 +1571,7 @@ pub static MANY_THREADS_NS: [core::sync::atomic::AtomicU64; 4] = [const { core::
 /// and Toren's services do.
 #[cfg(feature = "selftest")]
 fn test_many_threads() -> bool {
-    use crate::sched::{self, MAX_THREADS, RESERVED, Waiters};
+    use crate::sched::{self, RESERVED, Waiters};
     use crate::sync::Mutex;
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     static WAITERS: Mutex<Waiters> = Mutex::new(Waiters::new());
@@ -1557,7 +1628,7 @@ fn test_many_threads() -> bool {
     let few = cost(sched::current_id());
     let mut threads = 0;
     let mut last = 0;
-    while sched::list().len() < MAX_THREADS - RESERVED {
+    while sched::list().len() < sched::limit() - RESERVED {
         let short = threads % 3 == 1;
         match sched::spawn("test-many", move || wait(short)) {
             Ok(id) => last = id,
@@ -1573,7 +1644,7 @@ fn test_many_threads() -> bool {
         }
         count.load(Ordering::SeqCst) == n
     };
-    let filled = sched::list().len() == MAX_THREADS - RESERVED && wait_for(&WAITING, threads);
+    let filled = sched::list().len() == sched::limit() - RESERVED && wait_for(&WAITING, threads);
     let refused = !crate::usertest::can_start_program();
     let for_toren = sched::spawn("test-one-more", || {}).is_ok();
     GIVE_UP.store(crate::time::ticks() + crate::time::HZ / 10, Ordering::SeqCst);

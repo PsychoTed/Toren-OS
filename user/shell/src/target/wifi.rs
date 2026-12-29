@@ -227,6 +227,7 @@ impl Shell {
     fn offer_to_remember(&mut self, service: Endpoint) {
         match answer(service, wp::REMEMBER, &[0]) {
             Ok(wp::POSSIBLE) => {}
+            Ok(wp::POSSIBLE_PLAIN) => out!(self, "{DIM}{}{NORMAL}\n", self.t(Msg::WifiReadable)),
             Ok(wp::KEPT) => return,
             Ok(why) => return self.wifi_kept(why),
             Err(_) => return,
@@ -245,7 +246,7 @@ impl Shell {
     fn wifi_kept(&mut self, result: u8) {
         let (colour, text) = match result {
             wp::KEPT => (NORMAL, Msg::WifiRemembered),
-            wp::NOT_ENCRYPTED => (DIM, Msg::WifiNotEncrypted),
+            wp::NO_DISK => (DIM, Msg::WifiNoDisk),
             wp::OPEN => (DIM, Msg::WifiOpen),
             wp::FULL => (RED, Msg::WifiFull),
             wp::UNKNOWN => (RED, Msg::WifiUnknown),

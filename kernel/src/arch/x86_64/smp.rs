@@ -16,7 +16,6 @@
 //!   evigt med avbrott avstängda.
 
 use super::{apic, cpu, gdt, idt};
-use crate::cpu::Threads;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 
 /// Samma gräns som låsens per-CPU-tillstånd (`sync`): fler kärnor startas inte (DOS-012).
@@ -165,6 +164,19 @@ pub(crate) fn init_user_speculation() {
     local.clear_user_buffers.store(policy.clear_buffers, Ordering::Relaxed);
 }
 
+/// The user has chosen speed before the barrier between programs (`barrier = "off"`).
+static BARRIER_UNWANTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether CPUs that have the barrier issue it (IBPB, and the fill of the return buffer that goes with it). Before the other CPUs
+/// start, or by `sched::set_barrier`.
+pub fn want_barrier(on: bool) {
+    BARRIER_UNWANTED.store(!on, Ordering::Relaxed);
+}
+
+pub fn barrier_unwanted() -> bool {
+    BARRIER_UNWANTED.load(Ordering::Relaxed)
+}
+
 const fn user_domain_changed(previous: u64, next: u64) -> bool {
     previous != 0 && previous != next
 }
@@ -183,7 +195,7 @@ const _: () = {
 pub(crate) fn ibpb_cost() -> Option<(bool, u64)> {
     crate::sync::without_interrupts(|| {
         let local = this_cpu();
-        if !local.ibpb.load(Ordering::Relaxed) {
+        if !local.ibpb.load(Ordering::Relaxed) || barrier_unwanted() {
             return None;
         }
         let fill = local.fill_rsb.load(Ordering::Relaxed);
@@ -196,15 +208,23 @@ pub(crate) fn ibpb_cost() -> Option<(bool, u64)> {
 }
 
 /// Called by the scheduler with interrupts off. An intervening kernel or idle
-/// thread leaves the last user domain recorded on this CPU.
+/// thread leaves the last user domain recorded on this CPU. Under the scheduler's lock.
 pub(crate) fn switch_user_domain(pid: u64) {
     let local = this_cpu();
-    if local.ibpb.load(Ordering::Relaxed) {
+    if local.ibpb.load(Ordering::Relaxed) && !barrier_unwanted() {
         let previous = local.last_user.load(Ordering::Relaxed);
         if user_domain_changed(previous, pid) {
             cpu::ibpb(local.fill_rsb.load(Ordering::Relaxed));
         }
         local.last_user.store(pid, Ordering::Relaxed);
+    }
+}
+
+/// The next program on `cpu` gets the barrier whoever it is. Under the scheduler's lock, when no program runs there or
+/// interrupts are off on it.
+pub(crate) fn forget_user_domain(cpu: usize) {
+    if let Some(p) = PERCPU.get(cpu) {
+        p.last_user.store(u64::MAX, Ordering::Relaxed);
     }
 }
 
@@ -242,10 +262,8 @@ pub fn cpus() -> impl Iterator<Item = (usize, [u64; IRQ_KINDS.len()])> {
 /// bootladdarens minne. Returnerar antal kärnor som är igång.
 ///
 /// The first thread of every core gets the lowest indices, and the others come after them. So whoever looks for an idle
-/// CPU from 0 finds a core of its own first. With [`Threads::One`] the others rest instead (DOS-267): they leave the
-/// bootloader's memory for tables and a stack of ours, and stop there. Not simply `park`ed: that would keep the
-/// bootloader's memory from being used. Without `threads` the processor decides.
-pub fn start_aps(single_cpu: bool, threads: Option<Threads>) -> usize {
+/// CPU from 0 finds a core of its own first. What they may do at the same time is the scheduler's business (`crate::sched::Sharing`).
+pub fn start_aps(single_cpu: bool) -> usize {
     let topology = cpu::topology();
     let bits = topology.map_or(0, |t| t.thread_bits);
     let describe = |index: usize, apic: u32| {
@@ -267,8 +285,6 @@ pub fn start_aps(single_cpu: bool, threads: Option<Threads>) -> usize {
     if !clock_available && !single_cpu {
         crate::println!("Boot: AP startup skipped because the TSC is uncalibrated");
     }
-    let threads = threads.unwrap_or(if cpu::threads_leak() { Threads::One } else { Threads::Apart });
-    let one = threads == Threads::One;
     let core = |apic: u32| apic >> bits;
     let first_of_core = |info: &crate::limine::MpInfo| {
         let earlier = mp.cpus().map(|other| other.lapic_id).take_while(|&id| id != info.lapic_id);
@@ -277,10 +293,8 @@ pub fn start_aps(single_cpu: bool, threads: Option<Threads>) -> usize {
     let others = || mp.cpus().filter(|info| info.lapic_id != mp.bsp_lapic_id);
     let order = others().filter(|info| first_of_core(info)).chain(others().filter(|info| !first_of_core(info)));
     let mut started = 0u32;
-    let mut resting = 0u32;
     let mut next = 1usize;
     for info in order {
-        let rests = one && !first_of_core(info);
         if single_cpu || !clock_available || next >= MAX_CPUS {
             park(info);
             continue;
@@ -329,20 +343,13 @@ pub fn start_aps(single_cpu: bool, threads: Option<Threads>) -> usize {
         AP_ARGS[next].stack.store(stack.leak(), Ordering::Relaxed);
         for (slot, s) in AP_ARGS[next].ist.iter().zip(ist.into_iter().flatten()) {
             let top = s.leak();
-            if !rests {
-                super::paging::expose_stack(top);
-            }
+            super::paging::expose_stack(top);
             slot.store(top, Ordering::Relaxed);
         }
-        if rests {
-            AP_ARGS[next].rests.store(true, Ordering::Relaxed);
-            resting += 1;
-        } else {
-            for (other, slot) in SIBLINGS.iter().enumerate().take(next) {
-                if crate::cpu::info(other).is_some_and(|other| core(other.hw_id as u32) == core(info.lapic_id)) {
-                    slot.fetch_or(1 << next, Ordering::Relaxed);
-                    SIBLINGS[next].fetch_or(1 << other, Ordering::Relaxed);
-                }
+        for (other, slot) in SIBLINGS.iter().enumerate().take(next) {
+            if crate::cpu::info(other).is_some_and(|other| core(other.hw_id as u32) == core(info.lapic_id)) {
+                slot.fetch_or(1 << next, Ordering::Relaxed);
+                SIBLINGS[next].fetch_or(1 << other, Ordering::Relaxed);
             }
         }
         // extra_argument är vårt att använda enligt protokollet. Kärnan läser
@@ -371,15 +378,13 @@ pub fn start_aps(single_cpu: bool, threads: Option<Threads>) -> usize {
     // `BOOT_COMPLETE` loggas och testerna mäter minnet). Jämför med antalet vi
     // startade, inte med `ONLINE`: en AP kan ha lämnat bootladdaren men ännu
     // inte räknat upp `ONLINE`, och då skulle vi sluta vänta för tidigt.
-    let working = started - resting;
-    while IN_SCHED.load(Ordering::Acquire) < working && super::monotonic_ns() < deadline {
+    while IN_SCHED.load(Ordering::Acquire) < started && super::monotonic_ns() < deadline {
         apic::check_step();
     }
     let ready = IN_SCHED.load(Ordering::Acquire);
-    if ready < working {
-        crate::println!("Boot: AP scheduler entry timed out: {ready}/{working}");
+    if ready < started {
+        crate::println!("Boot: AP scheduler entry timed out: {ready}/{started}");
     }
-    RESTING.store(resting, Ordering::Release);
     online_count()
 }
 
@@ -403,14 +408,7 @@ fn park(info: &'static crate::limine::MpInfo) {
 }
 
 static PARKED: AtomicU32 = AtomicU32::new(0);
-static RESTING: AtomicU32 = AtomicU32::new(0);
-
-/// How many CPUs rest because the other thread of their core works.
-pub fn resting_count() -> usize {
-    RESTING.load(Ordering::Acquire) as usize
-}
-
-/// Per CPU, the others that are threads of the same core, as bits. None of those that rest. Written before the
+/// Per CPU, the others that are threads of the same core, as bits. Written before the
 /// later one of each pair starts.
 static SIBLINGS: [AtomicU16; MAX_CPUS] = [const { AtomicU16::new(0) }; MAX_CPUS];
 const _: () = assert!(MAX_CPUS <= u16::BITS as usize);
@@ -441,15 +439,13 @@ struct ApArgs {
     stack: AtomicU64,
     /// The IST stacks, and last the entry page.
     ist: [AtomicU64; gdt::IST_COUNT + 1],
-    /// It is to rest (`start_aps`).
-    rests: AtomicBool,
 }
 
 /// Sidor per IST-stack (dubbelfel, NMI, maskinkontroll).
 pub const IST_PAGES: u64 = 4;
 
 static AP_ARGS: [ApArgs; MAX_CPUS] =
-    [const { ApArgs { stack: AtomicU64::new(0), ist: [const { AtomicU64::new(0) }; gdt::IST_COUNT + 1], rests: AtomicBool::new(false) } }; MAX_CPUS];
+    [const { ApArgs { stack: AtomicU64::new(0), ist: [const { AtomicU64::new(0) }; gdt::IST_COUNT + 1] } }; MAX_CPUS];
 
 /// Här börjar en AP, på Limines stack och sidtabeller. Byt till våra så fort
 /// som möjligt och lämna aldrig något kvar i bootladdarens minne.
@@ -477,14 +473,6 @@ extern "C" fn ap_main() -> ! {
     super::isolation::init_cpu(entry);
     super::user::init_cpu();
     LEFT_BOOTLOADER.fetch_add(1, Ordering::Release);
-    if AP_ARGS[index].rests.load(Ordering::Relaxed) {
-        // It never runs a thread, holds a lock or has a translation that matters, so nobody waits for it. A machine
-        // check or NMI finds our own tables, as on the CPUs that work.
-        loop {
-            // SAFETY: stops only this CPU, with interrupts off.
-            unsafe { core::arch::asm!("cli; hlt", options(nomem, nostack)) };
-        }
-    }
     apic::init_ap();
     // The first core does the same meanwhile (`start_aps`).
     let until = cpu::rdtsc().saturating_add(apic::tsc_per_ms());

@@ -1,0 +1,1 @@
+`mem_map` has flag 64: the program that has the screen gets memory for ordinary programs, outside its page quota, for the pixels of their windows. An ordinary program may have 4095 capabilities instead of 1023, and one of Toren's own 65535. The session launcher starts any number of apps (ADR-0074).

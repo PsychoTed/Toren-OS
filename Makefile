@@ -371,8 +371,11 @@ iso-hwtest: kernel-selftest user installer $(ISO_LIMINE)
 	awk '/^\//{ n++ } n == 0 { print; next } n == 1 && !/^\// && !/\/(settings-server|net-service)$$/ { body = body $$0 "\n" } \
 	    END { sub(/cmdline: lang=en keymap=us/, "cmdline: lang=en keymap=us test=hwtest", body); \
 	          printf "/Toren OS hardware test\n%s", body; usb = body; sub(/test=hwtest/, "test=hwtest nousb", usb); \
-	          printf "/Toren OS hardware test (USB off)\n%s", usb }' limine.conf > $(LIMINE_CONFIG)
+	          printf "/Toren OS hardware test (USB off)\n%s", usb; \
+	          sub(/test=hwtest/, "test=core_threads_speed", body); \
+	          printf "/Toren OS speed of the threads of a core\n%s", body }' limine.conf > $(LIMINE_CONFIG)
 	grep -q 'test=hwtest nousb' $(LIMINE_CONFIG)
+	grep -q 'test=core_threads_speed' $(LIMINE_CONFIG)
 	$(call make_iso,$(KERNEL_SELFTEST),build/iso_root_hwtest,$(ISO_HWTEST),$(SYMBOLS)/selftest)
 
 # The hardware test as a USB stick image (docs/HWTEST.md): GPT with a FAT32 boot partition
@@ -436,6 +439,10 @@ test-driver-vm-wifi-panel:
 	    -p tfs-server write_unlock_test_pool -- --ignored
 	python3 -I tests/driver_vm_wifi_panel.py build/iso_root "$(DRIVER_VM_LINUX)" "$(DRIVER_VM_RAMDISK)" \
 	    build/wifi-panel-pool.raw build/test-virtual-guest/wifi-panel $(if $(SCREENSHOTS),--screenshots "$(SCREENSHOTS)")
+	TFS_UNLOCK_TEST_POOL_PLAIN=1 TFS_UNLOCK_TEST_POOL="$(CURDIR)/build/wifi-panel-pool.raw" cargo test --locked --quiet \
+	    --manifest-path user/Cargo.toml -p tfs-server write_unlock_test_pool -- --ignored
+	python3 -I tests/driver_vm_wifi_panel.py build/iso_root "$(DRIVER_VM_LINUX)" "$(DRIVER_VM_RAMDISK)" \
+	    build/wifi-panel-pool.raw build/test-virtual-guest/wifi-panel --plain
 
 # The desktop's volume panel (docs/SOUND.md), with the same guest as `-sound`. SCREENSHOTS=<directory> keeps pictures.
 test-sound-panel:

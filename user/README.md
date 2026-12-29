@@ -128,8 +128,9 @@ Paths are checked after removing `.`, `..` and repeated `/`; TFS has no symbolic
 protocol no hard links, so the checked path is the path used (`tfs-server/src/access.rs`).
 
 **Secrets (ADR-0048).** `tfs-secrets` (RECEIVE, optional; its own thread) reaches only `/system/secrets`, where `vm-host` keeps
-the remembered Wi-Fi networks. No other endpoint reaches it, and `LIST` of `/system` does not show it there. On a pool that is
-not encrypted, or in RAM, every change through it fails with error 25.
+the remembered Wi-Fi networks. No other endpoint reaches it, and `LIST` of `/system` does not show it there. In RAM
+every change through it fails with error 25. On a disk that is not encrypted the server encrypts each file (`tfs-server/src/under_key.rs`) with a
+key in `/config/keys`, which no client can reach, and a file is written with one request. `POOL_STATE` answers here too, with the state alone.
 
 **Installed apps (ADR-0065).** `tfs-apps` (RECEIVE, optional; its own thread) serves the worker that starts installed apps for
 the desktop. It reads `/apps`, opens folders there to read, and makes and opens the apps' own folders in `/user/apps/linux`.
@@ -252,7 +253,7 @@ keeps no per-client state. Integers are little-endian.
 | 6 `DISKS` | `u32` start index | The disk driver's `DESCRIBE` reply, unchanged (`block-protocol.rs`): the disk and its partitions from the start index, for `lsblk`. Not on `tfs-settings` |
 | 7 `RENAME` | `u16` from length, from path, to path | Empty. One transaction: an existing file at the target is replaced atomically (write a temporary file, then rename it over the real one); an existing directory only by a directory, and only if it is empty |
 | 8 `UNLOCK` | `u8` kind (1 recovery key, 2 password), then the 32-byte key or the password (at most 1024 bytes) | Empty: the pool is mounted. Only on `tfs-unlock` |
-| 9 `POOL_STATE` | Empty | `u8` state (0 RAM, 1 locked, 2 open, 3 open and encrypted), `u32` Argon2id budget in KiB. Only on `tfs-unlock` |
+| 9 `POOL_STATE` | Empty | `u8` state (0 RAM, 1 locked, 2 open, 3 open and encrypted), `u32` Argon2id budget in KiB. Only on `tfs-unlock`, and on `tfs-secrets` without the budget |
 | 0xffffffff | Reply only | `u32` error code: 1 malformed, 2 not found, 3 exists, 4 not a directory, 5 is a directory, 6 not empty, 7 no space, 8 invalid name, 9 internal, 10 no disk, 11 the disk driver did not answer, 12 permission denied (settings directories), 13 a directory cannot move into itself, 14 the pool is encrypted and locked, 15 wrong password or recovery key, 16 the password needs more memory than this computer may spend, 17 not locked |
 
 A request that carries capabilities is malformed. Each changing request is one TFS transaction:
@@ -391,7 +392,9 @@ entries are preserved when the service updates a known entry.
 | `locale.language` | System | `en` | `en`, `sv` |
 | `locale.timezone` | System | `UTC` | a name from the IANA time zone database, such as `Europe/Stockholm` ([ADR-0057](../docs/adr/0057-time-zones-in-the-programs.md)) |
 | `system.hardware_clock` | System | `utc` | what the computer's own clock shows until the network has set the time: `utc` or `local` (usual with Windows) |
-| `network.cards` | System | `unknown` | `all` or `shielded`: whether a network card that the computer cannot fully shield is used, from the next start ([ADR-0067](../docs/adr/0067-lending-a-network-card-to-the-driver-vm.md)). Kept in `toren/boot.conf` alone; `unknown` when Toren was not started from an installed disk, and then it cannot be set |
+| `network.cards` | System | `unknown` | `all` or `shielded`: whether a network card that the computer cannot fully shield is used, from the next start ([ADR-0067](../docs/adr/0067-lending-a-network-card-to-the-driver-vm.md)). Kept in `toren/boot.conf` alone; `unknown` when Toren was not started from an installed disk, and then it cannot be set. `all` after `shielded` waits until the user allows it behind Ctrl+Alt+Del ([ADR-0028](../docs/adr/0028-settings-storage-and-themes.md) section 8) |
+| `security.threads` | System | `unknown` | `one`, `apart`, `guard` or `shared`: what two threads of a core may run at the same time. Kept and allowed as `network.cards`. What they do: ADR-0075 |
+| `security.barrier` | System | `unknown` | `on` or `off`: the barrier (IBPB) when the processor goes from one program to another. Likewise |
 | `sound.volume` | User | 60 | 0–100: how loud sound is after a start. `sound` and the panel set it and save it here ([SOUND.md](../docs/SOUND.md)) |
 | `sound.muted` | User | false | true or false: whether sound is off after a start |
 | `theme.selected` | User | `night` | `night`, `day`, `high-contrast` |

@@ -71,6 +71,20 @@ trusted-unlock-wrong-words = Ce ne sont pas les 24 mots. Vérifiez l'orthographe
 trusted-unlock-wait = Trop d'erreurs. Attendez avant de réessayer.
 trusted-unlock-gone = Fichiers ne demande plus. Recommencez depuis Fichiers.
 trusted-unlock-failed = Échec. Rien n'est déverrouillé.
+trusted-protect-ask = Autoriser moins de protection ?
+trusted-protect-threads-guard = Pages web et machines virtuelles à part
+trusted-protect-threads-one = Un seul thread par cœur est utilisé
+trusted-protect-threads-apart = Deux programmes ne partagent jamais un cœur
+trusted-protect-threads-shared = Les programmes peuvent partager un cœur
+trusted-protect-barrier-on = La barrière entre programmes est active
+trusted-protect-barrier-off = La barrière entre programmes est désactivée
+trusted-protect-cards-all = Les cartes réseau qui voient toute la mémoire : oui
+trusted-protect-cards-shielded = Les cartes réseau qui voient toute la mémoire : non
+trusted-protect-confirm = Cela s'applique au prochain démarrage.
+trusted-protect-password = Le mot de passe l'autorise au prochain démarrage.
+trusted-protect-words = Vos 24 mots l'autorisent au prochain démarrage.
+trusted-protect-gone = Plus de demande. Recommencez depuis Paramètres.
+trusted-protect-failed = Échec. Rien n'est modifié.
 
 # Theme preview (ADR-0043): the question, with the seconds left after it.
 trusted-trial-question = Garder cette apparence ?
@@ -89,6 +103,7 @@ window-trusted-mark = Système
 
 # Une application a planté (DOS-202). { $app } est son nom dans le menu.
 app-stopped-unexpectedly = { $app } s'est arrêté de manière inattendue
+window-no-memory = Il n'y a pas assez de mémoire pour une autre fenêtre
 
 linux-app-starting = { $app } démarre
 linux-app-running = { $app } est déjà en cours d'exécution
@@ -139,7 +154,8 @@ wifi-remember-ask = Connecté. Mémoriser ce réseau ?
 wifi-remember = Mémoriser (Entrée)
 wifi-forgo = Non merci (Échap)
 wifi-remembered = Toren s'y connectera au démarrage
-wifi-not-encrypted = Non mémorisé : il faut un disque chiffré
+wifi-readable = Qui prend le disque peut lire le mot de passe
+wifi-no-disk = Non mémorisé : Toren tourne sans disque
 wifi-full = Non mémorisé : Toren en connaît déjà 16
 wifi-not-saved = Non mémorisé : le disque ne répond pas
 wifi-row-joined = Connecté

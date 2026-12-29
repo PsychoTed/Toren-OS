@@ -127,9 +127,11 @@ See Synchronization below. Stacks for dead threads are freed outside scheduling,
 threads that are not running. The thread owns its stack (`KernelStack`, see MEMORY.md) and ownership is passed
 to `mm::stack::free` when reaped. `spawn` returns an error instead of panicking when there is no
 room for more stacks.
-* **The thread table is preallocated** (512 places, once at boot), so the scheduler never allocates
-with interrupts disabled. `spawn` returns `TooManyThreads` when full. Ordinary programs cannot take the last 64 places,
-so Toren's own services and the kernel can always start a thread.
+* **The thread table is preallocated** once at boot, so the scheduler never allocates
+with interrupts disabled. It has one place for each MiB of memory, at least 512 and at most 8,192, so that all stacks together never take more
+than a sixtieth of the memory. `spawn` returns `TooManyThreads` when full. Ordinary programs cannot take the last 64 places,
+so Toren's own services and the kernel can always start a thread. One program and its copies (`process_clone`), which is a whole Linux app,
+get at most three quarters of what programs have, so that one that never stops starting threads leaves room for others.
 * **Many threads cost only memory.** Next to the threads themselves the table has a bitmap of those that are ready, and the
 time of the first one that wakes by itself. So a switch and a timer tick do not go through the threads that wait. Threads
 that wait for the same thing are linked through their places in the table (`sched::Waiters`, `ipc::Queue`), so an endpoint
@@ -386,10 +388,11 @@ thread leaves the last user domain recorded. Threads sharing an address space
 do not cause a barrier. On AMD and Hygon processors without IBPB_RET, Toren fills the
 return stack buffer immediately after IBPB.
 
-**Always on (John, 2026-12-19).** The barrier runs on every CPU that has it, also where it is
-expensive (48 us per process switch on an AMD E2-9000e, DOS-209,
-[#475](https://github.com/PsychoTed/Toren-OS/issues/475)). There is no conditional mode and no boot
-flag to turn it off.
+**On by default, and the user may turn it off (John, 2026-12-29).** Without a choice the barrier runs on every CPU that has it, also where it is
+expensive (48 us per process switch on an AMD E2-9000e, DOS-209, [#475](https://github.com/PsychoTed/Toren-OS/issues/475)). `barrier = "off"` in
+`toren/boot.conf`, or `barrier=off` on the boot line, turns off both it and the fill of the return stack buffer, also between a program and a virtual machine. `protection_set` ([ABI.md](ABI.md)) changes it while the computer runs. The boot line wins, so
+`barrier=on` there starts a computer with the barrier. Without it a program can steer what the next one on the CPU does speculatively, and learn
+from it (Spectre v2). `security` says when it is off. `VERW` and page table isolation below cannot be turned off. This replaces the decision of 2026-12-19, when there was no way to turn it off.
 
 Intel CPUs use memory-operand VERW before the first entry to user mode,
 before SYSRET, and before returning from an IRQ to user mode. The selection
@@ -405,8 +408,9 @@ This does not cover retpoline or CET.
 ### The two threads of a core (SMT, DOS-267)
 
 What a CPU clears when it changes program does not help against a program that runs on the core's other thread at the same time.
-So on processors that leak between them (L1TF, MDS, TAA, MMIO Stale Data) only one thread of each core works, and the others rest from the
-start. On other processors both work, on anything: keeping programs apart there is not built yet. `threads=` on the boot line or in `toren/boot.conf` chooses another way.
+So a program that has locked itself in, as browsers do for web pages, and a virtual machine never share a core with anything else at the same time. All other programs do: `sched.rs`, "Two threads of one core".
+The user can choose more or less with `threads=` on the boot line or in `toren/boot.conf`: one thread per core, all programs apart, or nothing apart. On processors that leak between the threads
+(L1TF, MDS, TAA, MMIO Stale Data) only one thread per core protects the kernel, and that is not the default.
 [ADR-0075](adr/0075-the-threads-of-a-core.md) has the rules, what is not covered, and what it costs. `security` shows the state.
 
 ### Page table isolation (Meltdown, DOS-247)

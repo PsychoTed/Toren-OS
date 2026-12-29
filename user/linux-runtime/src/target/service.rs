@@ -32,7 +32,7 @@ use libtoren::{
 };
 use linux_image::input::{self, Input, KEYS};
 use linux_image::places::GRANTS;
-use toren_bus::portal::{self, Question};
+use toren_bus::portal::{self, Question, Scheme};
 use toren_linux::shared::Group;
 use toren_linux::{Node, Server};
 use toren_wayland::Layout;
@@ -166,6 +166,12 @@ pub fn run(startup: &Startup<'_>, requests: Handle) -> ! {
     let folders = words.next().unwrap_or_default();
     // The keyboard's.
     let layout = words.next().and_then(Layout::from_name).unwrap_or_default();
+    // The desktop's.
+    let scheme = match words.next() {
+        Some("dark") => Scheme::Dark,
+        Some("light") => Scheme::Light,
+        _ => Scheme::Any,
+    };
     let names = ["events", "wake"];
     let [Some(events), Some(wake)] = names.map(|name| startup.capability(name)) else {
         fail("a capability is missing");
@@ -200,7 +206,7 @@ pub fn run(startup: &Startup<'_>, requests: Handle) -> ! {
     }
     let mut random = [0; 16];
     let bus = match is_app && random_fill(&mut random).is_ok() {
-        true => AppBus::start(&mut group, random).ok(),
+        true => AppBus::start(&mut group, random, scheme).ok(),
         false => None,
     };
     // For `/` itself, which is the first place.

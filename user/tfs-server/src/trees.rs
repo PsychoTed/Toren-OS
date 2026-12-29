@@ -22,11 +22,11 @@ use super::{Code, Service, code};
 use crate::access::{self, UNLINKED_ROOT};
 use crate::protocol::{
     APPEND, ERR_BUSY, ERR_DENIED, ERR_GRANTS_FULL, ERR_INTERNAL, ERR_LOST, ERR_MALFORMED,
-    ERR_NOT_A_DIRECTORY, ERR_NOT_FOUND, FAILURE, KIND_DIR, KIND_FILE, KIND_LINK, KIND_SOCKET,
-    META_SIZE, NO_PERMISSIONS, TREE_ADD_NAME, TREE_CLOSE_DOOR, TREE_CREATE, TREE_CREATE_LINK,
-    TREE_DOOR_FILE, TREE_HOLD, TREE_IN_USE, TREE_LIST, TREE_LOOKUP, TREE_MODIFIED,
-    TREE_PERMISSIONS, TREE_PICKS, TREE_READ, TREE_READ_LINK, TREE_RELEASE, TREE_REMOVE,
-    TREE_RENAME, TREE_SIZE, TREE_SPACE, TREE_STAT, TREE_SYNC, TREE_WALK, TREE_WRITE,
+    ERR_NO_SPACE, ERR_NOT_A_DIRECTORY, ERR_NOT_FOUND, FAILURE, KIND_DIR, KIND_FILE, KIND_LINK,
+    KIND_SOCKET, META_SIZE, NO_PERMISSIONS, TREE_ADD_NAME, TREE_CLOSE_DOOR, TREE_CREATE,
+    TREE_CREATE_LINK, TREE_DOOR_FILE, TREE_HOLD, TREE_IN_USE, TREE_LIST, TREE_LOOKUP,
+    TREE_MODIFIED, TREE_PERMISSIONS, TREE_PICKS, TREE_READ, TREE_READ_LINK, TREE_RELEASE,
+    TREE_REMOVE, TREE_RENAME, TREE_SIZE, TREE_SPACE, TREE_STAT, TREE_SYNC, TREE_WALK, TREE_WRITE,
 };
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
@@ -49,7 +49,15 @@ const SOCKETS: &[u8] = b"sockets";
 /// The longest that a change waits.
 pub const SAVE_AFTER_NS: u64 = 1_000_000_000;
 /// The most that waits, which is memory of this server.
-pub(super) const SAVE_AFTER_BYTES: u64 = 1 << 20;
+pub(super) const SAVE_AFTER_BYTES: u64 = 4 << 20;
+/// How much of the files' content one transaction takes away (TFS-029). It remembers every block that it frees,
+/// so without a limit the memory would grow with the files. A larger file is removed in steps
+/// ([`Service::remove_step`]).
+pub(super) const REMOVE_STEP: u64 = 64 << 20;
+/// The same on a full disk, where a transaction has little room for its own blocks.
+const SMALL_STEP: u64 = 1 << 20;
+/// Files that one step removes at most.
+const FILES_IN_STEP: usize = 64;
 /// What a request counts for besides its data: the parts of the tree that it changes.
 const REQUEST_BYTES: u64 = 4096;
 
@@ -74,6 +82,11 @@ pub struct Trees {
     pub(super) list: BTreeMap<usize, Tree>,
     /// Files without a name that some client holds.
     unlinked: BTreeSet<u64>,
+    /// Files in [`UNLINKED_ROOT`] that nobody holds, with their names there: what is left of them is removed in
+    /// steps. For the clients they are gone.
+    removing: Vec<(u64, Vec<u8>)>,
+    /// There is more in `removing` than when somebody last asked.
+    more_to_remove: bool,
     /// Files that are sockets, as [`SOCKETS`] says too after each save. For all others they are empty files.
     sockets: BTreeSet<u64>,
     /// Whether [`SOCKETS`] is out of date.
@@ -105,6 +118,19 @@ impl Trees {
     #[cfg(test)]
     pub(super) fn sockets(&self) -> Vec<u64> {
         self.sockets.iter().copied().collect()
+    }
+
+    /// Whether `obj` is gone for everybody, though not all of it has been removed.
+    pub(super) fn is_removing(&self, obj: u64) -> bool {
+        self.removing.iter().any(|(gone, _)| *gone == obj)
+    }
+
+    pub(super) fn remove_later(&mut self, obj: u64) {
+        self.removing.push((obj, unlinked_name(obj).to_vec()));
+        self.more_to_remove = true;
+        for tree in self.list.values_mut() {
+            tree.forget(obj);
+        }
     }
 
     pub(super) fn is_unlinked(&self, file: u64) -> bool {
@@ -262,6 +288,11 @@ pub(super) fn kind_of<D: BlockDevice>(
     Ok(fs.stat(vol, node).map_err(code)?.kind)
 }
 
+/// What a change counts for that takes away `taken` bytes of content: [`REMOVE_STEP`] fills a transaction.
+fn cost(taken: u64) -> u64 {
+    taken / (REMOVE_STEP / SAVE_AFTER_BYTES)
+}
+
 /// The name of an object in [`UNLINKED_ROOT`].
 fn unlinked_name(obj: u64) -> [u8; 16] {
     let digit = |i: usize| b"0123456789abcdef"[(obj >> (60 - 4 * i)) as usize & 15];
@@ -329,8 +360,10 @@ impl<D: BlockDevice> Service<D> {
                 // Nobody is left to tell.
                 let _ = self.let_go(node);
                 // If it cannot be removed now, the next mount does it.
-                if matches!(self.drop_unlinked(node), Ok(true)) {
-                    self.trees.waiting.get_or_insert((0, 0));
+                if let Ok(Some(taken)) = self.drop_unlinked(node)
+                    && self.trees.wait(0, cost(taken)) >= SAVE_AFTER_BYTES
+                {
+                    let _ = self.commit_waiting();
                 }
             }
         }
@@ -386,7 +419,10 @@ impl<D: BlockDevice> Service<D> {
 
     /// After a mount, or when changes were lost. What cannot be done only takes room.
     pub(super) fn clean_up(&mut self) {
-        let _ = self.empty_unlinked();
+        self.trees.unlinked.clear();
+        self.find_removed();
+        // What a few open files left behind is gone at once. A mount does not wait for more.
+        self.remove_step();
         self.trees.sockets_changed = false;
         self.trees.sockets = self.read_sockets().unwrap_or_default();
     }
@@ -449,45 +485,127 @@ impl<D: BlockDevice> Service<D> {
         Ok(Some(at))
     }
 
-    /// Remove every file that nobody can hold any more.
-    pub(super) fn empty_unlinked(&mut self) -> Result<(), FsError> {
-        self.trees.unlinked.clear();
-        let Some(folder) = self.unlinked_folder(false)? else {
-            return Ok(());
-        };
-        let (Some(fs), vol) = (&mut self.fs, self.vol) else {
-            return Ok(());
-        };
-        let mut entries = fs.read_dir(vol, folder)?;
-        entries.retain(|entry| entry.name != SOCKETS);
-        if entries.is_empty() {
-            return Ok(());
-        }
-        let removed = entries
-            .iter()
-            .try_for_each(|entry| fs.unlink(vol, folder, &entry.name));
-        let done = removed.and_then(|()| fs.commit().map(drop));
-        if done.is_err() {
-            self.drop_changes();
-        }
-        done
+    /// Learn from the disk which files in [`UNLINKED_ROOT`] nobody holds.
+    pub(super) fn find_removed(&mut self) {
+        self.trees.removing = self.removed_files().unwrap_or_default();
+        self.trees.more_to_remove = !self.trees.removing.is_empty();
     }
 
-    /// After a client let go of `obj`: remove it if it has no name and nobody else holds it. Whether
-    /// it did.
-    fn drop_unlinked(&mut self, obj: u64) -> Result<bool, FsError> {
+    fn removed_files(&mut self) -> Result<Vec<(u64, Vec<u8>)>, FsError> {
+        let Some(folder) = self.unlinked_folder(false)? else {
+            return Ok(Vec::new());
+        };
+        let (Some(fs), vol) = (&mut self.fs, self.vol) else {
+            return Err(FsError::Aborted);
+        };
+        let mut entries = fs.read_dir(vol, folder)?;
+        entries.retain(|entry| {
+            entry.kind != ObjKind::Dir
+                && entry.name != SOCKETS
+                && !self.trees.unlinked.contains(&entry.obj)
+        });
+        Ok(entries.into_iter().map(|e| (e.obj, e.name)).collect())
+    }
+
+    /// Whether there is more to remove than at the last call.
+    #[allow(dead_code)] // the installer removes nothing
+    pub fn more_to_remove(&mut self) -> bool {
+        core::mem::take(&mut self.trees.more_to_remove) && !self.trees.removing.is_empty()
+    }
+
+    /// Remove the next part of the files that are gone, in a transaction of its own. Whether there is more.
+    pub fn remove_step(&mut self) -> bool {
+        // What waits is saved first: it must not be lost if this fails.
+        if self.trees.removing.is_empty() || self.commit_waiting().is_err() {
+            self.trees.removing.clear();
+            return false;
+        }
+        let mut done = self.remove_some(REMOVE_STEP);
+        if done == Err(ERR_NO_SPACE) {
+            done = self.remove_some(SMALL_STEP);
+        }
+        if done.is_err() {
+            // Nothing is wrong but the room that they take. The next mount tries again.
+            self.trees.removing.clear();
+        }
+        !self.trees.removing.is_empty()
+    }
+
+    fn remove_some(&mut self, most: u64) -> Result<(), Code> {
+        let mut finished = 0;
+        let result = (|| {
+            let folder = self.unlinked_folder(false)?.ok_or(FsError::NoSuchName)?;
+            let (Some(fs), vol) = (&mut self.fs, self.vol) else {
+                return Err(FsError::Aborted);
+            };
+            let mut left = most;
+            for (obj, name) in self.trees.removing.iter().rev().take(FILES_IN_STEP) {
+                // Only what lies there and is nobody's may lose its content.
+                let entry = fs.lookup(vol, folder, name)?;
+                if let Some(entry) = entry.filter(|entry| entry.obj == *obj)
+                    && !self.trees.unlinked.contains(obj)
+                {
+                    if entry.kind == ObjKind::File {
+                        let taken = fs.remove_content(vol, *obj, left)?;
+                        if taken >= left {
+                            break;
+                        }
+                        left -= taken;
+                    }
+                    fs.unlink(vol, folder, name)?;
+                }
+                finished += 1;
+            }
+            Ok(())
+        })();
+        self.finish(result)?;
+        let kept = self.trees.removing.len() - finished;
+        self.trees.removing.truncate(kept);
+        Ok(())
+    }
+
+    /// Make the file `obj` as small as `size` in steps, but for the last one, which the caller takes with
+    /// its own change. Nothing may wait to be saved.
+    pub(super) fn shrink(&mut self, obj: u64, size: u64) -> Result<(), Code> {
+        loop {
+            let (fs, vol) = self.fs()?;
+            if fs.stat(vol, obj).map_err(code)?.size.saturating_sub(size) <= REMOVE_STEP {
+                return Ok(());
+            }
+            let mut done = false;
+            let step = fs.truncate_step(vol, obj, size, REMOVE_STEP);
+            let result = self.finish(step.map(|last| done = last));
+            self.reload(obj, size, u64::MAX);
+            result?;
+            if done {
+                return Ok(());
+            }
+        }
+    }
+
+    /// After a client let go of `obj`: remove it if it has no name and nobody else holds it. How much of its
+    /// content this transaction took away, if any was.
+    fn drop_unlinked(&mut self, obj: u64) -> Result<Option<u64>, FsError> {
         if !self.trees.unlinked.contains(&obj) || self.is_held(obj) {
-            return Ok(false);
+            return Ok(None);
         }
         let folder = self.unlinked_folder(false)?.ok_or(FsError::NoSuchName)?;
         let (Some(fs), vol) = (&mut self.fs, self.vol) else {
             return Err(FsError::Aborted);
         };
-        fs.unlink(vol, folder, &unlinked_name(obj))?;
+        let size = fs.stat(vol, obj)?.size;
+        let now = size <= REMOVE_STEP;
+        if now {
+            fs.unlink(vol, folder, &unlinked_name(obj))?;
+        }
         self.trees.unlinked.remove(&obj);
         self.trees.kept.forget(obj);
         self.trees.forget_socket(obj);
-        Ok(true)
+        if now {
+            return Ok(Some(size));
+        }
+        self.trees.remove_later(obj);
+        Ok(None)
     }
 
     pub(super) fn is_held(&self, obj: u64) -> bool {
@@ -495,32 +613,44 @@ impl<D: BlockDevice> Service<D> {
     }
 
     /// Remove the name `name` of `obj`, a file or a link. If that was the last and some client holds
-    /// it, it moves to [`UNLINKED_ROOT`].
-    pub(super) fn unlink(&mut self, dir: u64, name: &[u8], obj: u64) -> Result<(), FsError> {
-        let folder = if self.is_held(obj) {
-            self.unlinked_folder(false)?
-        } else {
-            None
+    /// it, it moves to [`UNLINKED_ROOT`]. So does a large file, to be removed in steps. Returns how much
+    /// content this transaction takes away.
+    pub(super) fn unlink(&mut self, dir: u64, name: &[u8], obj: u64) -> Result<u64, FsError> {
+        let held = self.is_held(obj);
+        let (Some(fs), vol) = (&mut self.fs, self.vol) else {
+            return Err(FsError::Aborted);
+        };
+        let inode = fs.stat(vol, obj)?;
+        let last = inode.nlink == 1;
+        let large = inode.kind == ObjKind::File && inode.size > REMOVE_STEP;
+        let folder = match (last, held, large) {
+            (true, true, _) => self.unlinked_folder(false)?,
+            // `open_tree` has made it, unless there was no tree yet. Without room for it, all at once.
+            (true, false, true) => match self.unlinked_folder(true) {
+                Err(FsError::PoolFull | FsError::QuotaExceeded { .. }) => None,
+                folder => folder?,
+            },
+            _ => None,
         };
         let (Some(fs), vol) = (&mut self.fs, self.vol) else {
             return Err(FsError::Aborted);
         };
-        match folder {
-            Some(folder) if fs.stat(vol, obj)?.nlink == 1 => {
-                fs.rename(vol, dir, name, folder, &unlinked_name(obj))?;
+        if let Some(folder) = folder {
+            fs.rename(vol, dir, name, folder, &unlinked_name(obj))?;
+            if held {
                 self.trees.unlinked.insert(obj);
-                Ok(())
+                return Ok(0);
             }
-            _ => {
-                let last = fs.stat(vol, obj)?.nlink == 1;
-                fs.unlink(vol, dir, name)?;
-                if last {
-                    self.trees.kept.forget(obj);
-                    self.trees.forget_socket(obj);
-                }
-                Ok(())
-            }
+            self.trees.remove_later(obj);
+        } else {
+            fs.unlink(vol, dir, name)?;
         }
+        if last {
+            self.trees.kept.forget(obj);
+            self.trees.forget_socket(obj);
+        }
+        let all = last && folder.is_none() && inode.kind == ObjKind::File;
+        Ok(if all { inode.size } else { 0 })
     }
 
     /// Remove an empty folder. Clients that hold it still see what it was.
@@ -542,12 +672,13 @@ impl<D: BlockDevice> Service<D> {
         }
     }
 
-    /// Rename, where a file that is replaced stays for those who hold it.
+    /// Rename, where a file that is replaced stays for those who hold it. Returns the same as [`Self::unlink`]
+    /// for that file.
     pub(super) fn rename_held(
         &mut self,
         from: (u64, &[u8]),
         to: (u64, &[u8]),
-    ) -> Result<(), FsError> {
+    ) -> Result<u64, FsError> {
         let (Some(fs), vol) = (&mut self.fs, self.vol) else {
             return Err(FsError::Aborted);
         };
@@ -556,23 +687,25 @@ impl<D: BlockDevice> Service<D> {
             .lookup(vol, to.0, to.1)?
             .filter(|old| old.obj != source.obj);
         let Some(old) = old else {
-            return fs.rename(vol, from.0, from.1, to.0, to.1);
+            fs.rename(vol, from.0, from.1, to.0, to.1)?;
+            return Ok(0);
         };
         if old.kind == ObjKind::Dir {
             let inode = fs.stat(vol, old.obj)?;
             fs.rename(vol, from.0, from.1, to.0, to.1)?;
             self.mark_gone(old.obj, inode);
-            return Ok(());
+            return Ok(0);
         }
         // TFS refuses this, and nothing may have changed by then.
         if source.kind == ObjKind::Dir {
             return Err(FsError::NotADirectory { obj: old.obj });
         }
-        self.unlink(to.0, to.1, old.obj)?;
+        let taken = self.unlink(to.0, to.1, old.obj)?;
         let (Some(fs), vol) = (&mut self.fs, self.vol) else {
             return Err(FsError::Aborted);
         };
-        fs.rename(vol, from.0, from.1, to.0, to.1)
+        fs.rename(vol, from.0, from.1, to.0, to.1)?;
+        Ok(taken)
     }
 
     /// Answer a request of the client of tree `id`.
@@ -729,8 +862,11 @@ impl<D: BlockDevice> Service<D> {
                 }
                 let let_go = self.let_go(node);
                 match self.drop_unlinked(node) {
-                    Ok(false) => {}
-                    result => self.changed(result.map(drop), 0, now_ns)?,
+                    Ok(None) => {}
+                    result => {
+                        let bytes = cost(result.unwrap_or_default().unwrap_or(0));
+                        self.changed(result.map(drop), bytes, now_ns)?;
+                    }
                 }
                 let_go.map(|()| 0)
             }
@@ -740,6 +876,10 @@ impl<D: BlockDevice> Service<D> {
 
     /// Reply with an object's `META`, and let the client use it from now on.
     pub(super) fn found(&mut self, id: usize, obj: u64, out: &mut [u8]) -> Result<usize, Code> {
+        // One that is not removed whole yet. A grant can still say its number.
+        if self.trees.is_removing(obj) {
+            return Err(ERR_NOT_FOUND);
+        }
         let tree = self.trees.list.get_mut(&id).ok_or(ERR_INTERNAL)?;
         let mut inode = match tree.gone.get(&obj) {
             Some(inode) => *inode,
@@ -813,6 +953,9 @@ impl<D: BlockDevice> Service<D> {
     ) -> Result<usize, Code> {
         self.may_change(id)?;
         self.forget_read();
+        if op == TREE_SIZE {
+            self.shrink_first(id, node, fields.0)?;
+        }
         let (fs, vol) = (self.fs.as_mut().ok_or(ERR_INTERNAL)?, self.vol);
         let tree = self.trees.list.get_mut(&id).ok_or(ERR_INTERNAL)?;
         let mut bytes = 0;
@@ -837,6 +980,7 @@ impl<D: BlockDevice> Service<D> {
                 fields.end()?;
                 let before = fs.stat(vol, node).map_err(code)?.size;
                 range = Some((size.min(before), u64::MAX));
+                bytes = cost(before.saturating_sub(size));
                 fs.truncate(vol, node, size)
             }
             TREE_CREATE => {
@@ -890,7 +1034,9 @@ impl<D: BlockDevice> Service<D> {
                 let entry = entry.ok_or(ERR_NOT_FOUND)?;
                 match entry.kind {
                     ObjKind::Dir => self.remove_folder(node, fields.0, entry.obj),
-                    _ => self.unlink(node, fields.0, entry.obj),
+                    _ => self
+                        .unlink(node, fields.0, entry.obj)
+                        .map(|taken| bytes = cost(taken)),
                 }
             }
             TREE_RENAME => {
@@ -900,6 +1046,7 @@ impl<D: BlockDevice> Service<D> {
                 }
                 let name = fields.counted()?;
                 self.rename_held((node, name), (to, fields.0))
+                    .map(|taken| bytes = cost(taken))
             }
             TREE_PERMISSIONS => {
                 let permissions = fields.u16()?;
@@ -922,6 +1069,20 @@ impl<D: BlockDevice> Service<D> {
             TREE_CREATE | TREE_CREATE_LINK => self.found(id, answer, out),
             _ => Ok(0),
         }
+    }
+
+    /// `TREE_SIZE` that makes a large file much smaller, up to the last step.
+    fn shrink_first(&mut self, id: usize, node: u64, size: &[u8]) -> Result<(), Code> {
+        let (fs, vol) = self.fs()?;
+        let before = fs.stat(vol, node).map_err(code)?;
+        let size = u64::from_le_bytes(size.try_into().map_err(|_| ERR_MALFORMED)?);
+        if before.kind != ObjKind::File || before.size.saturating_sub(size) <= REMOVE_STEP {
+            return Ok(());
+        }
+        // The steps are saved one by one, and what waits must not be lost with them.
+        self.save()?;
+        self.tree(id)?;
+        self.shrink(node, size)
     }
 
     /// After a change of a client here: it waits with the others, or is saved with them.

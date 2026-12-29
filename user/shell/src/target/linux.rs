@@ -21,7 +21,7 @@ use super::launch::program_and_args;
 use super::{CHILD, DIM, NORMAL, PENDING, RED, Shell};
 use crate::line::{LINE_MAX, Line, Typing, key_bytes, keys, type_to_program};
 use crate::text::Msg;
-use core::fmt::Write;
+use core::fmt::{self, Write};
 use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE};
 use libtoren::{
     Deadline, Endpoint, Error, Handle, KILL_ON_CLOSE, LINUX, Message, Notification, OwnedHandle,
@@ -36,6 +36,7 @@ use linux_image::{Bundle, BundleError, PAGE, bundle, needs_loader};
 use toren_gui_proto::installed::Colours;
 use toren_gui_proto::windows::{MAX_ENCODED, Request};
 use toren_net::{limit, protocol as np};
+use toren_settings::Palette;
 
 #[path = "../../../tfs-protocol.rs"]
 #[allow(dead_code)] // Only reading is needed.
@@ -76,6 +77,19 @@ pub(super) enum Failed {
     File(u32),
     /// It needs libraries, and no runtime with them is installed.
     Libraries,
+}
+
+impl fmt::Display for Failed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Failed::Toren(e) => return write!(f, "{e:?}"),
+            Failed::Program(BundleError::Invalid) => "not a program for Linux on x86-64",
+            Failed::Program(BundleError::Address) => "it needs addresses that are not free",
+            Failed::Program(BundleError::Segments) => "it has too many parts",
+            Failed::File(code) => protocol::error_text(*code),
+            Failed::Libraries => "it needs libraries that are not installed",
+        })
+    }
 }
 
 impl From<Error> for Failed {
@@ -630,17 +644,6 @@ impl Shell {
 
     pub(super) fn linux_failed(&mut self, why: Failed) {
         let text = self.t(Msg::LinuxFailed);
-        let why = match why {
-            Failed::Toren(e) => {
-                out!(self, "{RED}{text}: {e:?}{NORMAL}\n");
-                return;
-            }
-            Failed::Program(BundleError::Invalid) => "not a program for Linux on x86-64",
-            Failed::Program(BundleError::Address) => "it needs addresses that are not free",
-            Failed::Program(BundleError::Segments) => "it has too many parts",
-            Failed::File(code) => protocol::error_text(code),
-            Failed::Libraries => "it needs libraries that are not installed",
-        };
         out!(self, "{RED}{text}: {why}{NORMAL}\n");
     }
 
@@ -877,7 +880,15 @@ impl Shell {
                 core::str::from_utf8(&keymap[..len]).unwrap_or_default()
             }
         };
-        write!(service_text, "{places} {keymap}").map_err(|_| Error::InvalidArgument)?;
+        // What the programs hear when they ask how the desktop looks. In a terminal it is not known, and they decide.
+        let scheme = match desktop.map(|desktop| Palette::from_bytes(&desktop.colours).is_dark()) {
+            None => "-",
+            Some(true) => "dark",
+            Some(false) => "light",
+        };
+        // Never empty, so that the word after it is the next one.
+        let keymap = if keymap.is_empty() { "-" } else { keymap };
+        write!(service_text, "{places} {keymap} {scheme}").map_err(|_| Error::InvalidArgument)?;
         let service_line = service_text.as_str();
         let own_windows = match desktop {
             Some(_) => None,

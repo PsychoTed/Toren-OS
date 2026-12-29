@@ -80,7 +80,8 @@ disks. Those had grown to 68 KiB of it (732 KiB with them, 664 without).
 - **`install-by-hand`** (`tests/install_by_hand.py`) starts the ISO of `make iso` with nothing changed and has only a
   keyboard: it chooses "Install Toren OS" in the boot menu, installs an encrypted system with the 24 words read off the
   screen, and starts the disk alone twice. It unlocks it with the password, writes a file, turns the machine off with
-  `shutdown`, and finds the file again. The kernel on the disk must be the one of `make iso`, byte for byte.
+  `shutdown`, and finds the file again. In a third start it takes a protection back, which must wait for the password
+  behind Ctrl+Alt+Del. The kernel on the disk must be the one of `make iso`, byte for byte.
   `install-by-hand-usb` does the same on a USB disk, beside three disks inside the computer that must not change
   (docs/INSTALLER.md, "On a USB disk"), and `install-by-hand-stick` on the stick that has the ISO.
 - **Test code stays out.** `tests/check-shipped-kernel.py` looks at the kernel's symbols. It fails if there is a test
@@ -109,9 +110,10 @@ disks. Those had grown to 68 KiB of it (732 KiB with them, 664 without).
 - `test=parked` (the case `parked-bios-smp20`, 20 cores): the self-tests plus check that exactly 16
   cores started, that the rest were parked, that **none** of the bootloader's memory was reclaimed and that
   the warnings `SMP_STARTED` and `MEMORY_RECLAIMED` were logged (DOS-015). Takes approx. 10 s and runs every time.
-- `core-threads-*`: the two threads of a core (DOS-267, [ADR-0075](adr/0075-the-threads-of-a-core.md)) on QEMU CPUs that have two. How many work and rest without a
-  choice, on a processor that leaks and on one that does not, with a choice from the boot line and from `toren/boot.conf`, and with more CPUs than Toren uses.
-  Whether anything *leaks* is not tested.
+- `core-threads-*`: the two threads of a core (DOS-267, [ADR-0075](adr/0075-the-threads-of-a-core.md)) on QEMU CPUs that have two: what is used without a
+  choice, with one from the boot line and with one from `toren/boot.conf`, and with more CPUs than Toren uses. All self-tests also run with `threads=apart` and
+  with `threads=one`. The self-test `core_groups` changes between all four ways while programs run; the scheduler counts every time that two groups would share a core, there and in all other
+  tests: never. `core-threads-speed` only checks that the measurement works, since QEMU's CPUs share no cores. Whether anything *leaks* is not tested.
 - `test=selftest` runs all self-tests (their number is in `tests/selftests.txt`; including capabilities, `cap list` and IPC from the kernel, on several cores and from ring 3, and user mode: a program that makes
   syscalls and checks that registers are preserved, one that just spins and must be preempted by
   the timer in ring 3, eleven programs that fault (privileged instructions, I/O port, `int 0x20`,
@@ -243,7 +245,7 @@ disks. Those had grown to 68 KiB of it (732 KiB with them, 664 without).
 
 - **Multiple cores:** each case has a core count (`-smp`). Self-tests run with 4, 2 and 1 core,
   `stress-bios` runs `test=stress` (threads on all cores for 3 s, shared lock, allocations) with 4.
-  The self-test `many_threads` fills the thread table with 448 threads that wait for the same thing. Some give up by
+  The self-test `many_threads` fills the thread table, except for the last 64 places, with threads that wait for the same thing (448 with 512 MiB of memory). Some give up by
   themselves and the others are woken together; a program cannot start meanwhile, but the kernel can start a thread. The line
   `many_threads_cost` shows what a switch and a wake cost with few and with many threads, for information.
   The self-test `many_objects` gives a program as many mapped memory objects as it can have, and lets programs take all the
@@ -1085,8 +1087,11 @@ not. Without `-smap` Wine takes the same page fault over and over.
 
 The QEMU case `linux-windows` starts graphical Linux programs in the terminal window of the desktop and looks at the screen
 (`tests/linux_windows.py`): `linux/tests/programs/window.rs`, whose colours are known, and `weston-simple-shm` from the package
-`weston` (MIT), which is not in Toren. It checks the pictures, that a part of one can change, a half transparent part with a picture of its own (`wl_subsurface`), that a fifth window gets no room, the buttons to close and to maximize, that a click and the wheel of a USB mouse reach the program at the right place, that typed keys do, with Shift and without, that a text goes through the clipboard, that a menu opens, stays inside its window and closes, that a program can move, minimize and maximize its own window, and
+`weston` (MIT), which is not in Toren. It checks the pictures, that a part of one can change, a half transparent part with a picture of its own (`wl_subsurface`), five windows at once, the buttons to close and to maximize, that a click and the wheel of a USB mouse reach the program at the right place, that typed keys do, with Shift and without, that a text goes through the clipboard, that a menu opens, stays inside its window and closes, that a program can move, minimize and maximize its own window, and
 that the windows go with their program.
+
+The QEMU case `linux-many-windows` opens 24 of the same windows and looks for their buttons in the dock. A second terminal opens 40 more, after which each program must have
+one button for all its windows. The secure attention view must open and close over them. Ctrl+C must close the 40, and the others get their own buttons back (ADR-0074).
 
 The QEMU case `linux-gtk` does the same with `linux/tests/programs/gtk.rs`, a small program with GTK 4 (LGPL, only run), which is linked with the
 library of the computer that runs the tests (packages `libgtk-4-1`, `foot` and `fonts-dejavu-core`). It has colours that are easy to find. Checked are a text field, a
@@ -1100,7 +1105,7 @@ window. A text file must be refused, and so must a program without its libraries
 
 The QEMU case `memory-full` runs `elftest hoard`, which takes all the memory that a program can have, in the terminal window
 (`tests/memory_full.py`). Meanwhile the menu and the secure attention view must open and close, and the terminal must take a
-command. When the program has ended, another terminal window must open.
+command. Another terminal cannot start then, and a notice must say so. When the program has ended, another terminal window must open.
 
 The QEMU case `usb-log-save` types `log save` on a USB keyboard, the only keyboard there is (`tests/log_save.py`): with no
 stick, with the right one beside another, with two partitions named `TOREN-LOGS` on two sticks and on one, and with a slow
@@ -1148,11 +1153,12 @@ the first two with a guest of your own. `make test-driver-vm-wifi` types `wifi` 
 too short, a network that is not there, the list of those in reach, one that hides its name, a wrong password and the right one, against an access point imitated in the guest.
 Its second case, `driver-vm-wifi-known`, has an encrypted disk: the network is remembered, joined again after a restart without a
 question, and forgotten. The password may not be readable on the disk, nor the file through `cat`.
-The third, `driver-vm-wifi-lent-iommu-intel`, has a network card that Linux gets from the start, and must search and join all the same.
+`driver-vm-wifi-plain` does the same on a disk that is not encrypted, where Toren must say so before it asks (ADR-0048).
+The last, `driver-vm-wifi-lent-iommu-intel`, has a network card that Linux gets from the start, and must search and join all the same.
 In the first, Linux's own test driver also asks Toren for firmware (`DRIVER_VM_FIRMWARE`, made by `build-test-guest.sh`), which must arrive whole.
 `make test-driver-vm-wifi-panel` does it on the desktop, with the pointer and the panel under the tray's network icon
 (`tests/driver_vm_wifi_panel.py`): the list, a wrong password and the right one, remembering, leaving, and joining again with
-one click. `SCREENSHOTS=<directory>` keeps pictures of it.
+one click, on an encrypted disk and on one that is not. `SCREENSHOTS=<directory>` keeps pictures of it.
 None of the passwords may be in the log. It needs a guest that is built first ([tools/driver-vm](../tools/driver-vm/README.md)), so
 CI runs it only when that directory changes.
 

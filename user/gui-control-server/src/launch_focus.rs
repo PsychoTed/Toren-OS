@@ -18,12 +18,15 @@
 //! one gets it from another one that has it, or that had it when it closed.
 //! So the next question of an installer hears the keys, not the terminal.
 
+use crate::slots::{NoRoom, Slots};
+
 /// How soon after the Enter the shell has read it. A shell that was busy
 /// and reads later gets no right: the line may be an old one.
 const READ_NS: u64 = 1_000_000_000;
 
-#[derive(Debug, Default, PartialEq, Eq)]
-pub enum LaunchFocus {
+/// Who has the right to the focus.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Right {
     #[default]
     None,
     /// The user started an app; its window has no slot yet.
@@ -32,32 +35,41 @@ pub enum LaunchFocus {
     /// `slot`, at `at`.
     Entered { slot: usize, at: u64 },
     /// The command with this ticket was started, and the user has done
-    /// nothing since. `waiting` has a bit for each slot with a window of it
-    /// that has not drawn yet.
+    /// nothing since.
     Command {
         ticket: u64,
         /// `None`: it was started from the Apps menu.
         terminal: Option<usize>,
-        waiting: u8,
     },
     /// The app is connected in this slot and has not drawn yet.
     Connected(usize),
 }
 
+#[derive(Debug, Default)]
+pub struct LaunchFocus {
+    right: Right,
+    /// The windows of the command that has the right, by slot, that have not
+    /// drawn yet.
+    waiting: Slots<bool>,
+}
+
 impl LaunchFocus {
+    pub fn make_room(&mut self, windows: usize) -> Result<(), NoRoom> {
+        self.waiting.make_room(windows)
+    }
+
     /// The user started an app. Only the newest start counts.
     pub fn start(&mut self) {
-        *self = Self::Starting;
+        self.right = Right::Starting;
     }
 
     /// A key was pressed at `at`, for the window with the focus in `focus`:
     /// the user types on. With none, a started app hears the key.
     pub fn pressed(&mut self, focus: Option<usize>, enter: bool, at: u64) {
-        *self = match (focus, &self) {
-            (Some(slot), _) if enter => Self::Entered { slot, at },
-            (None, Self::Starting) => Self::Starting,
-            (None, Self::Connected(slot)) => Self::Connected(*slot),
-            _ => Self::None,
+        self.right = match (focus, self.right) {
+            (Some(slot), _) if enter => Right::Entered { slot, at },
+            (None, right @ (Right::Starting | Right::Connected(_))) => right,
+            _ => Right::None,
         };
     }
 
@@ -65,38 +77,31 @@ impl LaunchFocus {
     /// `terminal` is the focused window, if it is a terminal's. One Enter
     /// starts one command.
     pub fn command(&mut self, ticket: u64, terminal: Option<usize>, read: u64) {
-        if let Self::Entered { slot, at } = *self
+        if let Right::Entered { slot, at } = self.right
             && terminal == Some(slot)
             && read.checked_sub(at).is_some_and(|late| late <= READ_NS)
         {
-            *self = Self::Command {
-                ticket,
-                terminal: Some(slot),
-                waiting: 0,
-            };
+            self.give(ticket, Some(slot));
         }
     }
 
     /// The user started an installed app, whose windows come as those of a command with this ticket.
     pub fn installed(&mut self, ticket: u64) {
-        *self = Self::Command {
-            ticket,
-            terminal: None,
-            waiting: 0,
-        };
+        self.give(ticket, None);
+    }
+
+    fn give(&mut self, ticket: u64, terminal: Option<usize>) {
+        self.right = Right::Command { ticket, terminal };
+        self.waiting.fill(false);
     }
 
     /// The command with this ticket opens a window in `slot`. If it is to
     /// get the focus, the terminal that gets it back afterwards.
     pub fn opened(&mut self, by: u64, slot: usize) -> Option<usize> {
-        match self {
-            Self::Command {
-                ticket,
-                terminal,
-                waiting,
-            } if *ticket == by => {
-                *waiting |= 1 << slot;
-                *terminal
+        match self.right {
+            Right::Command { ticket, terminal } if ticket == by => {
+                self.waiting[slot] = true;
+                terminal
             }
             _ => None,
         }
@@ -107,45 +112,43 @@ impl LaunchFocus {
     /// what `opened` answered for the window. An app that the user has
     /// started since keeps its right.
     pub fn passed_on(&mut self, slot: usize, windows: &CommandWindows, terminal: Option<usize>) {
-        if matches!(self, Self::Starting | Self::Connected(_)) {
+        if matches!(self.right, Right::Starting | Right::Connected(_)) {
             return;
         }
         if let Some(ticket) = windows.ticket(slot) {
-            *self = Self::Command {
-                ticket,
-                terminal,
-                waiting: windows.waiting(ticket) & !(1 << slot),
-            };
+            self.right = Right::Command { ticket, terminal };
+            for (other, waits) in self.waiting.iter_mut().enumerate() {
+                *waits = other != slot && windows.waits(other, ticket);
+            }
         }
     }
 
     /// The app behind the newest start got its slot.
     pub fn connected(&mut self, slot: usize) {
-        if *self == Self::Starting {
-            *self = Self::Connected(slot);
+        if self.right == Right::Starting {
+            self.right = Right::Connected(slot);
         }
     }
 
     /// The user turned to something else, or the start failed.
     pub fn cancel(&mut self) {
-        *self = Self::None;
+        self.right = Right::None;
     }
 
     /// The window in `slot` is gone, or no longer waits for its first frame.
     pub fn closed(&mut self, slot: usize) {
-        match self {
-            Self::Connected(connected) if *connected == slot => self.cancel(),
-            Self::Command { waiting, .. } => *waiting &= !(1 << slot),
-            _ => {}
+        if self.right == Right::Connected(slot) {
+            self.cancel();
         }
+        self.waiting[slot] = false;
     }
 
     /// The window that hears the keys now: the focused one or, with none,
     /// the started app, so that keys typed before its first frame are not
     /// lost (GUI-081).
     pub fn key_target(&self, focus: Option<usize>) -> Option<usize> {
-        focus.or(match self {
-            Self::Connected(slot) => Some(*slot),
+        focus.or(match self.right {
+            Right::Connected(slot) => Some(slot),
             _ => None,
         })
     }
@@ -153,9 +156,9 @@ impl LaunchFocus {
     /// The window in `slot` shows a frame: whether it gets the focus now.
     /// A trusted dialog in front keeps it.
     pub fn first_frame(&mut self, slot: usize, trusted_front: bool) -> bool {
-        let started = match self {
-            Self::Connected(connected) => *connected == slot,
-            Self::Command { waiting, .. } => *waiting & (1 << slot) != 0,
+        let started = match self.right {
+            Right::Connected(connected) => connected == slot,
+            Right::Command { .. } => self.waiting[slot],
             _ => false,
         };
         self.closed(slot);
@@ -165,9 +168,13 @@ impl LaunchFocus {
 
 /// Which command each window is of, by its ticket, and which have drawn.
 #[derive(Debug, Default)]
-pub struct CommandWindows([Option<(u64, bool)>; 8]);
+pub struct CommandWindows(Slots<Option<(u64, bool)>>);
 
 impl CommandWindows {
+    pub fn make_room(&mut self, windows: usize) -> Result<(), NoRoom> {
+        self.0.make_room(windows)
+    }
+
     /// The command with this ticket got `slot` for a window. Ticket 0 is a
     /// shell's own endpoint, which is no command.
     pub fn opened(&mut self, ticket: u64, slot: usize) {
@@ -194,12 +201,9 @@ impl CommandWindows {
         self.0[slot].map(|(ticket, _)| ticket)
     }
 
-    /// A bit for each window of the command that has not drawn yet.
-    fn waiting(&self, ticket: u64) -> u8 {
-        let slots = self.0.iter().enumerate();
-        slots
-            .filter(|(_, window)| **window == Some((ticket, false)))
-            .fold(0, |bits, (slot, _)| bits | 1 << slot)
+    /// Whether the window in `slot` is one of the command that has not drawn yet.
+    fn waits(&self, slot: usize, ticket: u64) -> bool {
+        self.0[slot] == Some((ticket, false))
     }
 }
 
@@ -207,8 +211,21 @@ impl CommandWindows {
 mod tests {
     use super::*;
 
-    fn connected(slot: usize) -> LaunchFocus {
+    /// With room for windows past the 64 bits of a word.
+    fn none() -> LaunchFocus {
         let mut launch = LaunchFocus::default();
+        launch.make_room(100).unwrap();
+        launch
+    }
+
+    fn windows() -> CommandWindows {
+        let mut windows = CommandWindows::default();
+        windows.make_room(100).unwrap();
+        windows
+    }
+
+    fn connected(slot: usize) -> LaunchFocus {
+        let mut launch = none();
         launch.start();
         launch.connected(slot);
         launch
@@ -224,7 +241,7 @@ mod tests {
 
     #[test]
     fn no_window_gets_the_focus_without_a_start() {
-        let mut launch = LaunchFocus::default();
+        let mut launch = none();
         launch.connected(2);
         assert!(!launch.first_frame(2, false));
     }
@@ -262,14 +279,14 @@ mod tests {
     const ENTER: u64 = 5_000_000_000;
 
     fn entered(slot: usize) -> LaunchFocus {
-        let mut launch = LaunchFocus::default();
+        let mut launch = none();
         launch.pressed(Some(slot), true, ENTER);
         launch
     }
 
     /// Whether the command `ticket` has the right now.
     fn holds(launch: &LaunchFocus, ticket: u64) -> bool {
-        matches!(launch, LaunchFocus::Command { ticket: t, .. } if *t == ticket)
+        matches!(launch.right, Right::Command { ticket: t, .. } if t == ticket)
     }
 
     #[test]
@@ -291,7 +308,7 @@ mod tests {
 
     #[test]
     fn a_commands_next_window_gets_the_focus_of_the_one_that_closed() {
-        let mut windows = CommandWindows::default();
+        let mut windows = windows();
         for (slot, ticket) in [(7, 1), (6, 1), (5, 2), (4, 0)] {
             windows.opened(ticket, slot);
         }
@@ -311,18 +328,29 @@ mod tests {
         // Not from a window that is no command's.
         for slot in [4, 2] {
             launch.passed_on(slot, &windows, Some(0));
-            assert_eq!(launch, LaunchFocus::None);
+            assert_eq!(launch.right, Right::None);
         }
         // An app that the user has started since comes first.
-        for mut started in [LaunchFocus::Starting, connected(2)] {
+        let mut starting = none();
+        starting.start();
+        for mut started in [starting, connected(2)] {
             started.passed_on(6, &windows, Some(0));
             assert!(!holds(&started, 1));
         }
     }
 
     #[test]
+    fn a_window_far_up_among_many_is_not_taken_for_another() {
+        let mut launch = none();
+        launch.installed(3);
+        launch.opened(3, 70);
+        assert!(!launch.first_frame(6, false));
+        assert!(launch.first_frame(70, false));
+    }
+
+    #[test]
     fn windows_of_one_command_belong_together() {
-        let mut windows = CommandWindows::default();
+        let mut windows = windows();
         for (slot, ticket) in [(7, 1), (6, 1), (5, 2), (4, 0), (3, 0)] {
             windows.opened(ticket, slot);
         }
@@ -336,7 +364,7 @@ mod tests {
 
     #[test]
     fn an_installed_app_gets_the_focus_and_no_terminal_gets_it_back() {
-        let mut launch = LaunchFocus::default();
+        let mut launch = none();
         launch.installed(3);
         assert_eq!(launch.opened(3, 7), None);
         assert!(launch.first_frame(7, false));
@@ -384,7 +412,7 @@ mod tests {
         let mut other = entered(0);
         other.pressed(Some(0), false, ENTER);
         assert!(refused(other, Some(0), ENTER));
-        assert!(refused(LaunchFocus::default(), Some(0), ENTER));
+        assert!(refused(none(), Some(0), ENTER));
         // One Enter, one command.
         let mut launch = entered(0);
         launch.command(1, Some(0), ENTER);
@@ -407,7 +435,7 @@ mod tests {
     fn a_window_that_closed_before_its_first_frame_leaves_nothing() {
         let mut launch = connected(2);
         launch.closed(2);
-        assert_eq!(launch, LaunchFocus::None);
+        assert_eq!(launch.right, Right::None);
     }
 
     #[test]
@@ -416,7 +444,7 @@ mod tests {
         // A focused window always wins.
         assert_eq!(connected(2).key_target(Some(3)), Some(3));
         // No app connected yet, or none started: nothing to type into.
-        let mut launch = LaunchFocus::default();
+        let mut launch = none();
         assert_eq!(launch.key_target(None), None);
         launch.start();
         assert_eq!(launch.key_target(None), None);

@@ -27,7 +27,7 @@ const TREE: usize = 0;
 
 /// The file service's code, asked for the folder `/apps`.
 struct Own<'a> {
-    files: &'a mut Service<BlockClient>,
+    files: &'a mut Service<Pool>,
     out: [u8; MAX_MESSAGE],
 }
 
@@ -57,7 +57,7 @@ fn payload(op: u32, answer: u32, payload: &[u8]) -> Result<&[u8]> {
 }
 
 /// Installs them, or says why not.
-pub fn install(files: &mut Service<BlockClient>) {
+pub fn install(files: &mut Service<Pool>) {
     let raw = APPS.load(core::sync::atomic::Ordering::Acquire);
     let Some(module) = Handle::from_raw(raw).ok().filter(|_| raw != 0) else {
         return;
@@ -87,7 +87,7 @@ pub fn install(files: &mut Service<BlockClient>) {
     }
 }
 
-fn install_all(files: &mut Service<BlockClient>, bytes: &[u8]) -> Result<()> {
+fn install_all(files: &mut Service<Pool>, bytes: &[u8]) -> Result<()> {
     let bundle = Bundle::parse(bytes).ok_or(BROKEN)?;
     let mut out = [0; MAX_MESSAGE];
     let (answer, len) = files.handle(
