@@ -24,7 +24,7 @@ of the device.
 field that is not zero is rejected (`ReservedNotZero`), so that a later version can give the field a
 meaning without older code misunderstanding it.
 * **Canonical encoding:** every accepted structure re-encodes to the exact same bytes (tested with
-randomized inputs). There are thus never two different byte sequences for the same value.
+randomized inputs). The one exception is the end of a superblock, when a feature bit says that it is in use. There are thus never two different byte sequences for the same value.
 * **Version rule during development:** major version 0 promises no compatibility. Every change of
 the format increments the minor version, and the code reads only its exact own version. The exception is
 an addition that a feature bit announces: the version stays, so existing disks keep working. From v1
@@ -114,11 +114,17 @@ otherwise the slot is counted as damaged.
 |193|3|reserved|0|
 |196|4|`mac\_key\_gen`|0 when `mac\_alg` = 0|
 |200|48|`mac`|0 when `mac\_alg` = 0|
-|248|3800|reserved|0|
+|248|3800|end|0, or anything if a feature bit says so (below)|
 |4048|48|`checksum`|SHA-384 over bytes 0 to 4047|
 
 No timestamp: it would sit unencrypted and reveal when the pool was used. If time is needed (e.g. to
 select an older transaction on recovery) it is placed in the encrypted tree.
+
+**The end of the superblock (TFS-030).** Bytes 248 to 4047 are 0 unless the superblock has `COMPAT\_SPACE\_MAP` or a
+feature bit that the code does not know, of any class. Then the code ignores what is there. Without that rule, older
+code took the newest superblock of newer code for a damaged one, mounted the transaction before it, and wrote on from there.
+Code that does not know the bit keeps it in the transactions it commits (as every bit) and writes zeroes at the end. So
+newer code must read only zeroes there as "nothing is said about this transaction", never as an empty change.
 
 The encoder checks the same rules as the decoder before writing, so the code never writes a
 superblock that it itself would reject.
@@ -164,8 +170,9 @@ with features that this code can only read, a rewind must thus not make the pool
 writable: the next commit would otherwise replace that code's transactions. Repairing damaged
 copies on read is a write and is done only when the pool may be written (DFS-006).
 
-**Unknown `incompat` features (DFS-004).** A superblock that is valid in everything except that it
-uses `incompat` features that the code does not recognize was written by newer code. It is counted as
+**Unknown `incompat` features (DFS-004, TFS-030).** A superblock with `incompat` features that the code does not
+recognize was written by newer code. Its magic value, checksum, version, `txg` and slot are checked. The other fields are
+not, since the features may have changed what they mean. It is counted as
 seen (the number is never reused) but never used. If it is the newest unambiguous superblock,
 the pool is not mounted at all. If it is older, the pool is mounted read-only: its tree cannot be
 followed, so it cannot be known which blocks it uses, and a write could destroy them.
@@ -520,6 +527,7 @@ Defined bits:
 
 |Class|Bit|Name|Meaning|
 |-|-|-|-|
+|`compat`|0|`COMPAT\_SPACE\_MAP`|The end of the superblock may hold a part of the map of free space ([ADR-0073](adr/0073-a-map-of-the-free-space-on-the-disk.md)). No code writes it yet: this version only ignores what is there|
 |`incompat`|0|`INCOMPAT\_ENCRYPTION`|Every block of the transaction is encrypted (format v0.10, "Encryption" below)|
 |`incompat`|1|`INCOMPAT\_FILE\_ATTRS`|Some inode is a symbolic link or has permission bits. The first transaction that writes one sets the bit, so a pool that never had one still mounts in older code|
 
@@ -708,3 +716,4 @@ the microkernel's design run in user mode, where SIMD exists, so this applies on
 |0.14|Volume record `flags`: system volume and encryption off; a volume gets its own key generation in pools with key slots (crypto step 4)|
 |0.13|Key area in the key slot regions: 8 slots wrapping a random master key (recovery key, key file, Argon2id password), a key table of generations sealed under the master key; a pool with a key area is encrypted (crypto step 3)|
 |0.14 with `INCOMPAT\_FILE\_ATTRS`|Symbolic links (inode type 3) and permission bits (inode flag 0, bytes 40–41). The minor version stays: a disk without the feature is unchanged and works in both directions|
+|0.14, superblock's end|With `COMPAT\_SPACE\_MAP` or an unknown feature bit, bytes 248 to 4047 of the superblock are ignored, and after an unknown `incompat` bit so is every field but the pool, `txg` and features (TFS-030). The minor version stays: nothing writes such a superblock yet|
