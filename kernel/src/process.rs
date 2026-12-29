@@ -20,7 +20,7 @@ use crate::mm::addrspace::AddressSpace;
 use crate::mm::frame::{self, Account};
 use crate::mm::{self, MapError, MapFlags, PAGE_SIZE};
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 
 /// Pages of the first thread's stack. It grows down; the page below it is
 /// never mapped (an overflow page-faults and ends the process).
@@ -306,6 +306,9 @@ pub struct Process {
     /// Trådar som inte avslutats än. Processen är slut när status är satt
     /// och den här är 0.
     threads: AtomicU32,
+    /// How many places its threads, and those of every process that is a copy of it or that it is a copy of, have in the scheduler's
+    /// table. A Linux app starts its processes as copies, so this is the whole app. Counted by the scheduler.
+    pub family: Arc<AtomicI32>,
     exit_waiter: AtomicU64,
     /// The process's capabilities (0.5, ADR-0023). Closed when the last
     /// thread ends, not when the last `Arc` goes (the shell may hold one).
@@ -346,8 +349,8 @@ pub struct Fault {
     pub address: Option<(u64, &'static str)>,
 }
 
-/// The most threads in one process.
-pub const MAX_THREADS_PER_PROCESS: u32 = 128;
+/// The most threads in one process. All programs together, and one with its copies, have fewer on a small computer (`sched::limit`).
+pub const MAX_THREADS_PER_PROCESS: u32 = 1024;
 /// The largest program image, with the first stack: 128 MiB. The installer carries a whole system,
 /// which can fill a system slot of at most 110 MiB (docs/INSTALLER.md). `tools/system_size.py` has
 /// the same number (`IMAGE_MAX`).
@@ -375,7 +378,7 @@ pub fn ending() -> bool {
 
 impl Process {
     /// With one thread, which the caller starts, and no capabilities.
-    fn new(name: &'static str, personality: Personality, space: Arc<AddressSpace>, place: StackPlace, image: core::ops::Range<u64>) -> Result<Arc<Process>, SpawnError> {
+    fn new(name: &'static str, personality: Personality, space: Arc<AddressSpace>, place: StackPlace, image: core::ops::Range<u64>, family: Arc<AtomicI32>) -> Result<Arc<Process>, SpawnError> {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let caps = crate::cap::Table::for_process(id, space.account()).map_err(|_| SpawnError::NoMemory)?;
         Ok(Arc::new(Process {
@@ -390,6 +393,7 @@ impl Process {
             image,
             status: AtomicU64::new(0),
             threads: AtomicU32::new(1),
+            family,
             exit_waiter: AtomicU64::new(0),
             caps,
             ipc: crate::ipc::Pending::new(),
@@ -814,7 +818,7 @@ pub fn spawn_filled(
             SpawnError::Map(e)
         })?;
     }
-    let p = Process::new(name, personality, space, place, random_image(segments))?;
+    let p = Process::new(name, personality, space, place, random_image(segments), Arc::new(AtomicI32::new(0)))?;
     let arg = init(&p)?;
     crate::sched::spawn_user(p.clone(), cpu, name, (entry, place.top, arg), start).map_err(SpawnError::Thread)?;
     Ok(p)
@@ -849,7 +853,7 @@ pub fn copy(original: &Process, name: &'static str, start_at: Start, init: impl 
         MapNewError::Quota => SpawnError::TooLarge,
         MapNewError::BadRange | MapNewError::NoMemory => SpawnError::NoMemory,
     })?;
-    let p = Process::new(name, original.personality, space, original.place, original.image.clone())?;
+    let p = Process::new(name, original.personality, space, original.place, original.image.clone(), original.family.clone())?;
     // A copy of a confined process is confined the same way, before it runs its first instruction.
     p.given_up.store(original.given_up.load(Ordering::Relaxed), Ordering::Relaxed);
     init(&p)?;
