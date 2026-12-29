@@ -45,7 +45,7 @@ const DISPLAY: u32 = 1;
 const GLOBALS: [(&str, u32, Kind); 12] = [
     ("wl_compositor", 4, Kind::Compositor),
     ("wl_shm", 1, Kind::Shm),
-    ("wl_output", 3, Kind::Output(0)),
+    ("wl_output", 4, Kind::Output(0)),
     ("xdg_wm_base", 5, Kind::Shell(0)),
     ("zxdg_decoration_manager_v1", 1, Kind::Decorations),
     ("wl_seat", 5, Kind::Seat(0)),
@@ -585,6 +585,11 @@ impl<H: Host> Client<H> {
             e.int(screen.height);
             e.int(screen.refresh);
         });
+        if version >= 4 {
+            // Proton takes no screen without a name, and without a screen it starts over for ever.
+            event(out, output, 4, |e| e.string("Toren-1"));
+            event(out, output, 5, |e| e.string("Toren's screen"));
+        }
         self.tell_scale(output, version);
     }
 
