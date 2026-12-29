@@ -743,7 +743,7 @@ impl Menu {
                 return None;
             }
             (Question::Proton, 0) => MenuAction::Launch {
-                index: APPS.iter().position(|app| app.id == "library")? as u32,
+                index: crate::apps::installer()? as u32,
                 place: "proton",
             },
             (Question::Proton, 1) => MenuAction::WithoutProton,
@@ -1268,7 +1268,7 @@ mod tests {
         assert_eq!(answer(&program, 2), (None, Some(Question::Remove(0))));
         assert_eq!(answer(&program, 3), (None, None));
         let proton = Menu::ask_proton;
-        let library = APPS.iter().position(|app| app.id == "library").unwrap();
+        let library = crate::apps::installer().unwrap();
         let get = MenuAction::Launch {
             index: library as u32,
             place: "proton",
