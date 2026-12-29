@@ -1,6 +1,6 @@
 # ADR-0056: The network sets the clock, through one capability that only the network service has
 
-- **Status:** Proposal
+- **Status:** Decided (John, 2026-12-29, approved together with others, to be reviewed one by one)
 - **Type:** Kernel interface, privacy
 - **Supplements:** [ADR-0032](0032-network-stack-and-browser-track.md)
 - **Date:** 2026-12-23

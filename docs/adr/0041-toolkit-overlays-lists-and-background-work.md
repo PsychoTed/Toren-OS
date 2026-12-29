@@ -1,6 +1,7 @@
 # ADR-0041: Toolkit overlays, scrolling lists and background work before the 1.0 freeze
 
-- **Status:** Proposal
+- **Status:** Decided (John, 2026-12-29, approved together with others, to be reviewed one by one)
+- **Implementation:** Partly built (2026-12-29): popup menus, and `list` with rows of one height. **Not built:** dialogs in the window, tooltips, combo boxes, submenus, `scroll` for other content, `Task::perform` and `Task::batch`.
 - **Type:** Architecture
 - **Supplements:** [ADR-0033](0033-app-toolkit-api.md) (sections 2–4)
 - **Builds on:** [research/toolkit-gap-analysis.md](../research/toolkit-gap-analysis.md)

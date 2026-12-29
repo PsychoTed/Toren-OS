@@ -1,6 +1,6 @@
 # ADR-0046: Logs for crashes, the system and the hardware
 
-- **Status:** Proposal
+- **Status:** Decided (John, 2026-12-29, approved together with others, to be reviewed one by one)
 - **Type:** Architecture, security policy
 - **Supplements:** [ADR-0006](0006-i18n-and-events.md), [ADR-0038](0038-filesystem-layout-and-volume-names.md) (`/logs`)
 - **Date:** 2026-12-22

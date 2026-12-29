@@ -59,7 +59,9 @@
 # 2026-12-28 (DOS-302, decided by John): page_tables_kib hard 224. main measured 188-196 KiB between runs of the same
 # build, so 192 failed by chance. The growth since 2026-12-21 fits the driver VM's three boot modules (26 MiB, one table for
 # each 2 MiB); ram_kernel_kib has not moved.
-kernel_kib           316    512    768
+# 2026-12-29 (decided by John): hard 850 KiB "for now": main is at 756, and protection between two threads of a core (DOS-267) and
+# lending a graphics card (ADR-0071) need room. Soft stays 512, so the kernel's size is still named in every run.
+kernel_kib           316    512    850
 text_kib             181    -      -
 rodata_kib           72     -      -
 data_kib             15     -      -

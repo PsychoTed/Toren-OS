@@ -1,6 +1,6 @@
 # ADR-0036: App manifests register apps and fill the Apps menu
 
-- **Status:** Proposal
+- **Status:** Decided (John, 2026-12-29, approved together with others, to be reviewed one by one)
 - **Type:** Architecture
 - **Supplements:** [ADR-0027](0027-app-sandboxing-policy.md), [ADR-0030](0030-user-space-process-creation.md), [ADR-0033](0033-app-toolkit-api.md)
 - **Date:** 2026-12-20

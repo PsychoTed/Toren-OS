@@ -21,7 +21,7 @@ A Linux guest needs these things that Toren does not have:
 The guest keeps x87/SSE only (AVX stays hidden), which 64-bit Linux accepts.
 
 **Size:** the release kernel is 672 KiB, and 616 KiB without `hypervisor` (measured on 2026-12-23). The hard limit went
-from 640 to 768 KiB for it (decided by John 2026-12-22), so that other kernel work has room.
+from 640 to 768 KiB for it (decided by John 2026-12-22), so that other kernel work has room. It has been 850 KiB since 2026-12-29.
 Everything that can live in user mode does.
 
 ## Steps
@@ -461,8 +461,11 @@ Toren's Linux library                         answers as a virtio-gpu card
    | IPC, with the memory objects themselves
 vm-host                                       checks every number, shows the memory to the guest
    | short messages, virtio console port
-guest: one render process for each program    virglrenderer, then Mesa's NVK, then nouveau
+guest: one render process for each connection virglrenderer, then Mesa's NVK, then nouveau
 ```
+
+**A connection** is one opening of `/dev/dri/renderD128`. A Windows game is many Linux processes, and several of them open the card. Each connection has an endpoint of
+its own to `vm-host`, so that nobody can name another's areas, and there is a limit on how many a program may have.
 
 **Memory: the program's side makes it, the guest only borrows it.** Mesa has a mode for this, where the card says that it has *guest VRAM* (`VIRTGPU_PARAM_GUEST_VRAM`):
 the driver first asks for a piece of memory, and then tells the renderer to import it (`VkImportMemoryResourceInfoMESA`). Without that mode the renderer picks the memory
@@ -470,12 +473,12 @@ itself, which would put it in the guest's own memory and count it as nobody's. S
 
 | Memory | Who makes it | Whose it is |
 |---|---|---|
-| What the program can reach (commands, data, finished pictures) | The Linux library, as a memory object | The program's, counted as its own (ADR-0039) |
+| What the program can reach (commands, data, finished pictures) | The Linux library, as one or more memory objects | The program's, counted as its own (ADR-0039) |
 | What only the card reaches (textures, most of a game) | The guest's driver, on the card | The card's own memory; never shown to Toren |
 
 **Where the guest sees it.** One range of guest addresses, from 64 GiB up to 256 GiB, holds nothing but such areas. The guest's own memory stays below it, and all of it is below
 2³⁹, which is as far as some Intel processors and IOMMUs count. `vm-host` places the areas, each on whole pages, and those of 2 MiB or more on a 2 MiB boundary so that they
-take large pages. The areas are mapped without the right to run code, so the fault that keeps the guest's own memory on small pages (1 above) does not concern them.
+take large pages. Memory that consists of several objects is put in a row, and the guest sees one area. The areas are mapped without the right to run code, so the fault that keeps the guest's own memory on small pages (1 above) does not concern them.
 
 **Taking an area away,** when the program frees it or ends:
 
@@ -486,11 +489,11 @@ take large pages. The areas are mapped without the right to run code, so the fau
 
 The kernel relies on step 2 only, never on the guest's answer.
 
-**Messages** between `vm-host` and the guest. Each has a fixed head (kind, program number, length), and at most 64 KiB follow:
+**Messages** between `vm-host` and the guest. Each has a fixed head (kind, connection number, length), and at most 64 KiB follow:
 
 | To the guest | Contents |
 |---|---|
-| `begin`, `end` | A program number. `end` stops its render process |
+| `begin`, `end` | A connection's number. `end` stops its render process |
 | `area` | Number, address in the range, size |
 | `drop` | Number; answered with `dropped` |
 | `submit` | Commands for `virglrenderer`, which queue, and a number to answer with when they are done |
@@ -499,7 +502,7 @@ The kernel relies on step 2 only, never on the guest's answer.
 |---|---|
 | `ready` | What the renderer can do (Venus's `capset`, 160 bytes), passed on to the program |
 | `dropped`, `done` | The number |
-| `lost` | The program's render process has ended; the program is told that the device is lost |
+| `lost` | The connection's render process has ended; the program is told that the device is lost |
 
 Most commands never take this way. Venus puts them in a ring in one of the shared areas, which the render process reads by itself, and `submit` only wakes it when it has gone to sleep.
 
@@ -508,8 +511,8 @@ Most commands never take this way. Venus puts them in a ring in one of the share
 | Call | Answer |
 |---|---|
 | `GETPARAM`, `GET_CAPS`, `CONTEXT_INIT` | 3D, blobs, guest VRAM and the `capset`; the last one is `begin` |
-| `RESOURCE_CREATE_BLOB`, `MAP`, `RESOURCE_INFO`, `GEM_CLOSE` | A new memory object and `area`; the program's own mapping of it; its size; `drop` |
-| `EXECBUFFER` | `submit`, with sync objects that are signalled by `done` |
+| `RESOURCE_CREATE_BLOB`, `MAP`, `RESOURCE_INFO`, `GEM_CLOSE` | New memory objects and `area`; the program's own mapping of it; its size; `drop` |
+| `EXECBUFFER` | `submit`, with sync objects that are signalled by `done`. It reaches the library as a notification, which can be waited for together with other events |
 | `PRIME_HANDLE_TO_FD`, `PRIME_FD_TO_HANDLE` | A descriptor for the memory object, which is how a finished picture goes to the window without a copy |
 | Sync objects (`DRM_IOCTL_SYNCOBJ_*`) | Kept in the library; the guest does not see them |
 

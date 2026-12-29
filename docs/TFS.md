@@ -404,9 +404,9 @@ enough for the worst on 8 TiB in a computer with 4 GB of memory or more, and on 
 
 What still grows with the data:
 
-* **Time.** Every node is read: one for each 3.5 MB of a large file, and more for small files. A map of the free space on the disk removes that.
-  It is a change of the format.
-* **Removing a large file** is one transaction, which remembers all its extents: 54 MiB for a file of 20 GB.
+* **Time.** Every node is read: one for each 432 KB of a large file with the 16 KiB chunks of `tfs-server` (3.5 MB with 128 KiB chunks), and more for small
+  files. [ADR-0073](adr/0073-a-map-of-the-free-space-on-the-disk.md) proposes a map of the free space on the disk that removes that.
+* **Removing a large file** is one transaction, which remembers all its extents: 54 MiB for a file of 20 GB. ADR-0073 proposes to do it in steps.
 
 ## Speed
 
