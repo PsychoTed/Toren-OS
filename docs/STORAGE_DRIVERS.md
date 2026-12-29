@@ -338,8 +338,8 @@ the doorbell of its own endpoints and waits for its own transfers. The event rin
 leaves the end of a transfer in a mailbox (`mailbox.rs`) and does what only it can do, such as the recovery after a STALL. So a slow
 disk never holds up a key.
 
-The kernel says in the driver's argument which disk it wants (`choose.rs`): the one with a certain partition, or any but the one with
-a certain identity. The driver compares 16 bytes at fixed places of the first 64 KiB with it and interprets nothing. Everything else
+The kernel says in the driver's argument which disk it wants (`choose.rs`): the one with a certain partition, any but the one with
+a certain identity, or only that one ("Set up Toren OS on this stick"). The driver compares 16 bytes at fixed places of the first 64 KiB with it and interprets nothing. Everything else
 about the table is the partition server's work, as for every disk. It never guesses: with two disks to choose from it uses none.
 
 Disks over 2 TiB use the 16-byte commands. Each disk has a page for its rings, at most 8 disks on a controller. One command at a time, 64 KiB each.

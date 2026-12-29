@@ -680,7 +680,35 @@ summary Runs Windows games
     test.ui.set_page("proton");
     assert!(test.shows("Fetches 674 MB and takes 1500 MB on the disk."));
     test.orders();
-    test.click("Install");
     let id = toren_gui_proto::installed::PROTON;
+    test.world.0.borrow_mut().now = Some(works(Work::Installs, id));
+    test.click("Install");
     assert_eq!(test.orders(), [format!("Install({id:?})")]);
+    test.world.0.borrow_mut().installed = format!("app {id}\nversion 1\n");
+    test.goes_on(Now {
+        installed: 1,
+        ..works(Work::Nothing, id)
+    });
+    assert_eq!(test.status(), "Proton is installed. Start the game again.");
+}
+
+/// The menu does not have Wine, only the programs that run in it.
+#[test]
+fn it_says_how_to_start_a_program_in_wine() {
+    const WITH_WINE: &str = "app org.winehq.Wine\nsize 9\ndownload 9\nname Wine\n";
+    let mut test = Test::new("en", WITH_WINE, Some(ready()));
+    test.click("Not confirmed");
+    test.press(ENTER);
+    let id = toren_gui_proto::installed::WINE;
+    test.world.0.borrow_mut().now = Some(works(Work::Installs, id));
+    test.click("Install");
+    test.world.0.borrow_mut().installed = format!("app {id}\nversion 1\n");
+    test.goes_on(Now {
+        installed: 1,
+        ..works(Work::Nothing, id)
+    });
+    assert_eq!(
+        test.status(),
+        "Wine is installed. Open a Windows program in Files to start it."
+    );
 }

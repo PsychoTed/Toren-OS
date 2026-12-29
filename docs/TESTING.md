@@ -82,7 +82,7 @@ disks. Those had grown to 68 KiB of it (732 KiB with them, 664 without).
   screen, and starts the disk alone twice. It unlocks it with the password, writes a file, turns the machine off with
   `shutdown`, and finds the file again. The kernel on the disk must be the one of `make iso`, byte for byte.
   `install-by-hand-usb` does the same on a USB disk, beside three disks inside the computer that must not change
-  (docs/INSTALLER.md, "On a USB disk").
+  (docs/INSTALLER.md, "On a USB disk"), and `install-by-hand-stick` on the stick that has the ISO.
 - **Test code stays out.** `tests/check-shipped-kernel.py` looks at the kernel's symbols. It fails if there is a test
   function in the shipped kernel, or more than 12 KiB of test mode (`kernel::test`, `kernel::selftest`). `make iso` and
   `make update-file` run it, so no image can be made with `test-cases` on. `make iso-hwtest`
@@ -109,6 +109,10 @@ disks. Those had grown to 68 KiB of it (732 KiB with them, 664 without).
 - `test=parked` (the case `parked-bios-smp20`, 20 cores): the self-tests plus check that exactly 16
   cores started, that the rest were parked, that **none** of the bootloader's memory was reclaimed and that
   the warnings `SMP_STARTED` and `MEMORY_RECLAIMED` were logged (DOS-015). Takes approx. 10 s and runs every time.
+- `core-threads-*`: the two threads of a core (DOS-267, [ADR-0075](adr/0075-the-threads-of-a-core.md)) on QEMU CPUs that have two: what is used without a
+  choice, with one from the boot line and with one from `toren/boot.conf`, and with more CPUs than Toren uses. All self-tests also run with `threads=apart` and
+  with `threads=one`. The self-test `core_groups` changes between all four ways while programs run; the scheduler counts every time that two groups would share a core, there and in all other
+  tests: never. `core-threads-speed` only checks that the measurement works, since QEMU's CPUs share no cores. Whether anything *leaks* is not tested.
 - `test=selftest` runs all self-tests (their number is in `tests/selftests.txt`; including capabilities, `cap list` and IPC from the kernel, on several cores and from ring 3, and user mode: a program that makes
   syscalls and checks that registers are preserved, one that just spins and must be preempted by
   the timer in ring 3, eleven programs that fault (privileged instructions, I/O port, `int 0x20`,

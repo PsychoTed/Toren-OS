@@ -220,7 +220,7 @@ esp-image: kernel user driver-vm-guest $(ISO_LIMINE) $(if $(SECURE_BOOT_KEY),sel
 	mformat -C -i $(SYSTEM_IMAGE) -T 223232 -h 64 -s 32 -c 2 -F -v TOREN-SYS ::
 	mmd -i $(SYSTEM_IMAGE) ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine ::/boot/user
 	mcopy -i $(SYSTEM_IMAGE) $(ISO_LIMINE)/BOOTX64.EFI ::/EFI/BOOT/BOOTX64.EFI
-	awk '/^\//{ skip = ($$0 ~ /^\/(Install|Update) /) } !skip' "$(LIMINE_CONFIG)" | $(wallpaper_config) | $(apps_config) | $(boot_conf_config) > build/limine-disk.conf
+	awk '/^\//{ skip = ($$0 ~ /^\/(Install|Update|Set up) /) } !skip' "$(LIMINE_CONFIG)" | $(wallpaper_config) | $(apps_config) | $(boot_conf_config) > build/limine-disk.conf
 	mcopy -i $(SYSTEM_IMAGE) build/limine-disk.conf ::/boot/limine/limine.conf
 	rm -rf $(PACKED)
 	tools/strip-programs.sh $(PACKED) $(SYMBOLS) $(KERNEL)
@@ -371,8 +371,11 @@ iso-hwtest: kernel-selftest user installer $(ISO_LIMINE)
 	awk '/^\//{ n++ } n == 0 { print; next } n == 1 && !/^\// && !/\/(settings-server|net-service)$$/ { body = body $$0 "\n" } \
 	    END { sub(/cmdline: lang=en keymap=us/, "cmdline: lang=en keymap=us test=hwtest", body); \
 	          printf "/Toren OS hardware test\n%s", body; usb = body; sub(/test=hwtest/, "test=hwtest nousb", usb); \
-	          printf "/Toren OS hardware test (USB off)\n%s", usb }' limine.conf > $(LIMINE_CONFIG)
+	          printf "/Toren OS hardware test (USB off)\n%s", usb; \
+	          sub(/test=hwtest/, "test=core_threads_speed", body); \
+	          printf "/Toren OS speed of the threads of a core\n%s", body }' limine.conf > $(LIMINE_CONFIG)
 	grep -q 'test=hwtest nousb' $(LIMINE_CONFIG)
+	grep -q 'test=core_threads_speed' $(LIMINE_CONFIG)
 	$(call make_iso,$(KERNEL_SELFTEST),build/iso_root_hwtest,$(ISO_HWTEST),$(SYMBOLS)/selftest)
 
 # The hardware test as a USB stick image (docs/HWTEST.md): GPT with a FAT32 boot partition

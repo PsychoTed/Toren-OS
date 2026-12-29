@@ -14,6 +14,8 @@ pub enum Wanted {
     /// `disk=install not=<guid>`: the only disk apart from the one with this identity, which is the
     /// stick that the installer was started from. Zero: that is not known.
     Install(Guid),
+    /// `disk=install is=<guid>`: that stick itself, and no other disk.
+    Stick(Guid),
 }
 
 pub fn wanted(args: &str) -> Option<Wanted> {
@@ -26,6 +28,7 @@ pub fn wanted(args: &str) -> Option<Wanted> {
     match (mode, key) {
         ("disk=serve", "has") if guid != [0; 16] => Some(Wanted::Running(guid)),
         ("disk=install", "not") => Some(Wanted::Install(guid)),
+        ("disk=install", "is") if guid != [0; 16] => Some(Wanted::Stick(guid)),
         _ => None,
     }
 }
@@ -44,6 +47,7 @@ pub fn fits(wanted: Wanted, head: &[u8], block: usize) -> bool {
         Wanted::Running(guid) => (0..ENTRIES).any(|n| is(2 * block + n * ENTRY + UNIQUE, &guid)),
         // The stick has an image for blocks of 512 bytes, whatever its own are.
         Wanted::Install(guid) => guid == [0; 16] || !is(512 + IDENTITY, &guid),
+        Wanted::Stick(guid) => is(512 + IDENTITY, &guid),
     }
 }
 
@@ -83,6 +87,9 @@ mod tests {
         let of = |mode: &str| wanted(&format!("{mode}={HEX}"));
         assert_eq!(of("disk=serve has"), Some(Wanted::Running(GUID)));
         assert_eq!(of("disk=install not"), Some(Wanted::Install(GUID)));
+        assert_eq!(of("disk=install is"), Some(Wanted::Stick(GUID)));
+        assert_eq!(of("disk=serve is"), None);
+        assert_eq!(wanted(&format!("disk=install is={:032}", 0)), None);
         assert_eq!(of("disk=serve not"), None);
         assert_eq!(of("disk=install has"), None);
         assert_eq!(wanted(&format!("disk=serve has={:032}", 0)), None);
@@ -120,6 +127,11 @@ mod tests {
         head[568..584].copy_from_slice(&GUID);
         assert!(!fits(Wanted::Install(GUID), &head, 512));
         assert!(!fits(Wanted::Install(GUID), &head, 4096));
+        // Set up on the stick itself, it is the other way round.
+        assert!(fits(Wanted::Stick(GUID), &head, 512));
+        assert!(!fits(Wanted::Stick([1; 16]), &head, 512));
+        assert!(!fits(Wanted::Stick(GUID), &vec![0; HEAD], 512));
+        assert!(!fits(Wanted::Stick(GUID), &[], 512));
         assert!(fits(Wanted::Install([1; 16]), &head, 512));
         // An empty disk fits also when the stick is not known.
         assert!(fits(Wanted::Install([0; 16]), &vec![0; HEAD], 512));

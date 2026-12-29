@@ -7,8 +7,7 @@
 //! background cannot watch it. Dragging between programs is not supported: it ends as soon as it begins.
 
 use super::{
-    Client, DISPLAY, Done, Host, Kind, MAX_OBJECTS, MAX_OUTPUT, NO_METHOD, NO_OBJECT, SERVERS,
-    fault,
+    Client, DISPLAY, Done, Host, Kind, MAX_OBJECTS, MAX_OUTPUT, NO_METHOD, NO_OBJECT, fault,
 };
 use crate::wire::{Arguments, event};
 use alloc::collections::BTreeMap;
@@ -86,10 +85,7 @@ impl<H: Host> Client<H> {
         // One that is so far behind hears it the next time.
         let behind = self.objects.len() >= MAX_OBJECTS || self.output.len() > MAX_OUTPUT;
         if let Some(types) = self.clipboard.now.clone().filter(|_| !behind) {
-            let mut numbers = SERVERS..=u32::MAX;
-            offer = numbers
-                .find(|number| !self.objects.contains_key(number))
-                .unwrap_or(SERVERS);
+            offer = self.free_number();
             self.objects.insert(offer, Kind::DataOffer);
             self.clipboard.offers.push(offer);
             event(&mut self.output, device, 0, |e| e.uint(offer));

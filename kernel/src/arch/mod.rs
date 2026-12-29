@@ -129,6 +129,17 @@ pub enum Protection {
     Unsupported,
 }
 
+/// The threads of one core (SMT, DOS-267).
+#[derive(Clone, Copy, Debug)]
+pub struct Threads {
+    /// Some core has several.
+    pub several: bool,
+    /// The CPU says which threads share a core.
+    pub known: bool,
+    /// They can read what the other one works with (`cpu::threads_leak`).
+    pub leak: bool,
+}
+
 /// Vilka skydd processorn har och som är påslagna (för `security`).
 #[derive(Clone, Copy, Debug)]
 pub struct Security {
@@ -141,6 +152,10 @@ pub struct Security {
     /// (Meltdown), and whether they run without it for that reason.
     pub meltdown: bool,
     pub isolation: bool,
+    pub threads: Threads,
+    /// The CPU has the barrier between programs (IBPB), and it is used: always, unless the user has turned it off.
+    pub has_barrier: bool,
+    pub barrier: bool,
     pub hw_random: bool,
     /// Minneskryptering som CPU:n stöder (inte påslagen av oss än).
     pub mem_encryption: Option<&'static str>,

@@ -103,7 +103,7 @@ fn a_greedy_program() {
     assert_eq!(map(0, file), None);
     let too_much = child.create_memory(0, 0, 0).unwrap();
     assert_eq!(map(process, too_much), Some(HostError::NoMemory));
-    assert!(near.0.borrow_mut().create_window_text("keys").is_ok());
+    assert!(near.0.borrow_mut().create_window_file(b"keys\0").is_ok());
     // When both have what they can get, there is still room for new processes, but not without end.
     take_all(&mut parent);
     let started = core::iter::repeat_with(|| parent.fork(Vec::new(), Namespaces::default()))
@@ -1151,10 +1151,10 @@ fn windows() {
     program.woken();
     assert!(program.is_ready(Source::PipeReadable(connection.receive)));
     // A text that the program can only read.
-    let no_text = near.0.borrow_mut().create_window_text("keys");
+    let no_text = near.0.borrow_mut().create_window_file(b"keys\0");
     assert_eq!(no_text.err(), Some(HostError::NoMemory));
     ROOM.set(1 << 20);
-    let own_text = near.0.borrow_mut().create_window_text("keys").unwrap();
+    let own_text = near.0.borrow_mut().create_window_file(b"keys\0").unwrap();
     let SentFile::Memory(text) = own_text else {
         panic!("{own_text:?}");
     };
@@ -1242,7 +1242,7 @@ fn windows() {
         .send_to(&server, &[1; 70000], &[])
         .unwrap();
     assert_eq!(near.0.borrow_mut().send_to(&server, b"x", &[]), Ok(0));
-    let text = near.0.borrow_mut().create_window_text("x").unwrap();
+    let text = near.0.borrow_mut().create_window_file(b"x\0").unwrap();
     assert_eq!(near.0.borrow_mut().send_to(&server, b"x", &[&text]), Ok(0));
     near.0.borrow_mut().release_sent_file(text);
     assert!(near.0.borrow_mut().memories_are_empty());

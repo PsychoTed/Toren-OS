@@ -16,7 +16,7 @@
 //!   evigt med avbrott avstängda.
 
 use super::{apic, cpu, gdt, idt};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 
 /// Samma gräns som låsens per-CPU-tillstånd (`sync`): fler kärnor startas inte (DOS-012).
 pub const MAX_CPUS: usize = crate::sync::MAX_CPUS;
@@ -159,9 +159,22 @@ pub fn this_cpu() -> &'static PerCpu {
 pub(crate) fn init_user_speculation() {
     let policy = cpu::user_speculation_policy();
     let local = this_cpu();
-    local.ibpb.store(policy.ibpb, Ordering::Relaxed);
+    local.ibpb.store(policy.ibpb && !barrier_unwanted(), Ordering::Relaxed);
     local.fill_rsb.store(policy.fill_rsb, Ordering::Relaxed);
     local.clear_user_buffers.store(policy.clear_buffers, Ordering::Relaxed);
+}
+
+/// The user has chosen speed before the barrier between programs (`barrier = "off"`).
+static BARRIER_UNWANTED: AtomicBool = AtomicBool::new(false);
+
+/// From now on no CPU issues the barrier (IBPB, and the fill of the return buffer that goes with it). Before the other CPUs start.
+pub fn turn_off_barrier() {
+    BARRIER_UNWANTED.store(true, Ordering::Relaxed);
+    init_user_speculation();
+}
+
+pub fn barrier_unwanted() -> bool {
+    BARRIER_UNWANTED.load(Ordering::Relaxed)
 }
 
 const fn user_domain_changed(previous: u64, next: u64) -> bool {
@@ -207,6 +220,14 @@ pub(crate) fn switch_user_domain(pid: u64) {
     }
 }
 
+/// The next program on `cpu` gets the barrier whoever it is. Under the scheduler's lock, when no program runs there or
+/// interrupts are off on it.
+pub(crate) fn forget_user_domain(cpu: usize) {
+    if let Some(p) = PERCPU.get(cpu) {
+        p.last_user.store(u64::MAX, Ordering::Relaxed);
+    }
+}
+
 pub fn count_irq(kind: usize) {
     this_cpu().irqs[kind].fetch_add(1, Ordering::Relaxed);
 }
@@ -239,22 +260,41 @@ pub fn cpus() -> impl Iterator<Item = (usize, [u64; IRQ_KINDS.len()])> {
 
 /// Starta alla övriga kärnor och vänta (högst ~1 s) tills de lämnat
 /// bootladdarens minne. Returnerar antal kärnor som är igång.
+///
+/// The first thread of every core gets the lowest indices, and the others come after them. So whoever looks for an idle
+/// CPU from 0 finds a core of its own first. What they may do at the same time is the scheduler's business (`crate::sched::Sharing`).
 pub fn start_aps(single_cpu: bool) -> usize {
+    let topology = cpu::topology();
+    let bits = topology.map_or(0, |t| t.thread_bits);
+    let describe = |index: usize, apic: u32| {
+        let mut info = crate::cpu::CpuInfo::new(index as u32, apic.into());
+        if let Some(t) = topology {
+            let below = |bits: u32| 1u32.checked_shl(bits).map_or(u32::MAX, |bit| bit - 1);
+            info.thread_id = Some(apic & below(bits));
+            info.core_id = Some((apic & t.package_bits.map_or(u32::MAX, below)) >> bits);
+            info.package_id = t.package_bits.map(|bits| apic.checked_shr(bits).unwrap_or(0));
+        }
+        info
+    };
     // CpuInfo registreras av BSP innan kärnan startas (se crate::cpu).
     // Registrering kan bara misslyckas vid fel index eller dubbel
     // registrering, och index delas ut här i ordning.
-    let _ = crate::cpu::register(crate::cpu::CpuInfo::new(0, apic::lapic_id() as u64));
+    let _ = crate::cpu::register(describe(0, apic::lapic_id()));
     let Some(mp) = crate::limine::MP.request.response() else { return 1 };
     let clock_available = apic::tsc_per_ms() != 0;
     if !clock_available && !single_cpu {
         crate::println!("Boot: AP startup skipped because the TSC is uncalibrated");
     }
+    let core = |apic: u32| apic >> bits;
+    let first_of_core = |info: &crate::limine::MpInfo| {
+        let earlier = mp.cpus().map(|other| other.lapic_id).take_while(|&id| id != info.lapic_id);
+        core(info.lapic_id) != core(mp.bsp_lapic_id) && !earlier.into_iter().any(|id| core(id) == core(info.lapic_id))
+    };
+    let others = || mp.cpus().filter(|info| info.lapic_id != mp.bsp_lapic_id);
+    let order = others().filter(|info| first_of_core(info)).chain(others().filter(|info| !first_of_core(info)));
     let mut started = 0u32;
     let mut next = 1usize;
-    for info in mp.cpus() {
-        if info.lapic_id == mp.bsp_lapic_id {
-            continue;
-        }
+    for info in order {
         if single_cpu || !clock_available || next >= MAX_CPUS {
             park(info);
             continue;
@@ -289,7 +329,7 @@ pub fn start_aps(single_cpu: bool) -> usize {
                 }
             }
         }
-        if !complete || crate::cpu::register(crate::cpu::CpuInfo::new(next as u32, info.lapic_id as u64)).is_err() {
+        if !complete || crate::cpu::register(describe(next, info.lapic_id)).is_err() {
             // Registration can only fail on a wrong index or a double
             // registration, and indices are handed out here in order. Give
             // everything back and park the CPU.
@@ -305,6 +345,12 @@ pub fn start_aps(single_cpu: bool) -> usize {
             let top = s.leak();
             super::paging::expose_stack(top);
             slot.store(top, Ordering::Relaxed);
+        }
+        for (other, slot) in SIBLINGS.iter().enumerate().take(next) {
+            if crate::cpu::info(other).is_some_and(|other| core(other.hw_id as u32) == core(info.lapic_id)) {
+                slot.fetch_or(1 << next, Ordering::Relaxed);
+                SIBLINGS[next].fetch_or(1 << other, Ordering::Relaxed);
+            }
         }
         // extra_argument är vårt att använda enligt protokollet. Kärnan läser
         // det först efter goto_address (release nedan).
@@ -362,6 +408,15 @@ fn park(info: &'static crate::limine::MpInfo) {
 }
 
 static PARKED: AtomicU32 = AtomicU32::new(0);
+/// Per CPU, the others that are threads of the same core, as bits. Written before the
+/// later one of each pair starts.
+static SIBLINGS: [AtomicU16; MAX_CPUS] = [const { AtomicU16::new(0) }; MAX_CPUS];
+const _: () = assert!(MAX_CPUS <= u16::BITS as usize);
+
+/// The CPUs that share a core with `cpu`, as bits, without itself.
+pub fn siblings(cpu: usize) -> u16 {
+    SIBLINGS.get(cpu).map_or(0, |mask| mask.load(Ordering::Relaxed))
+}
 
 /// Antal parkerade kärnor (för självtest och `SMP_STARTED`).
 /// How many cores the machine has, also those that do not run.

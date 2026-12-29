@@ -49,7 +49,7 @@ const SOCKETS: &[u8] = b"sockets";
 /// The longest that a change waits.
 pub const SAVE_AFTER_NS: u64 = 1_000_000_000;
 /// The most that waits, which is memory of this server.
-pub(super) const SAVE_AFTER_BYTES: u64 = 1 << 20;
+pub(super) const SAVE_AFTER_BYTES: u64 = 4 << 20;
 /// How much of the files' content one transaction takes away (TFS-029). It remembers every block that it frees,
 /// so without a limit the memory would grow with the files. A larger file is removed in steps
 /// ([`Service::remove_step`]).

@@ -13,10 +13,9 @@
 //! skrivning, Acquire vid läsning) och fungerar även på svagt ordnade
 //! arkitekturer som AArch64, inte bara på x86.
 //!
-//! Topologin (kärna, SMT-tråd, cache, NUMA) är `None` tills den läses från
-//! ACPI (MADT/PPTT/SRAT), CPUID eller Device Tree. `None` betyder "okänt",
-//! vilket inte är samma sak som att alla kärnor delar samma cache. Kapaciteten
-//! är 1024 för alla tills vidare. Schemaläggaren använder inget av detta än.
+//! Package, core and SMT thread come from CPUID on x86-64 (`arch::cpu::topology`, DOS-267). Cache domains and NUMA
+//! nodes are not read yet, and nothing of it on AArch64: `None` means "unknown", which is not the same as all
+//! cores sharing one cache. The capacity is 1024 for all of them.
 
 use crate::sync::MAX_CPUS;
 use core::cell::UnsafeCell;
@@ -63,6 +62,37 @@ impl CpuInfo {
             numa_node: None,
             capacity: CAPACITY_DEFAULT,
         }
+    }
+}
+
+/// What the threads of a core (SMT) may do at the same time (DOS-267, ADR-0075): `threads=` on the boot line and in
+/// `toren/boot.conf`. The numbers are part of the ABI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Threads {
+    /// One works, the others rest. The only full protection on processors that leak between them.
+    One = 1,
+    /// All work, but only on what belongs together (`crate::sched`).
+    Apart = 2,
+    /// All work. What runs foreign code, that is programs that have locked themselves in and virtual machines, has a core for itself.
+    /// This is what nothing chosen means.
+    Guard = 3,
+    /// All work, on anything.
+    Shared = 4,
+}
+
+impl Threads {
+    pub fn from_code(code: &str) -> Option<Threads> {
+        match code {
+            "one" => Some(Threads::One),
+            "apart" => Some(Threads::Apart),
+            "guard" => Some(Threads::Guard),
+            "shared" => Some(Threads::Shared),
+            _ => None,
+        }
+    }
+
+    pub fn from_number(number: u64) -> Option<Threads> {
+        [Threads::One, Threads::Apart, Threads::Guard, Threads::Shared].into_iter().find(|&t| t as u64 == number)
     }
 }
 

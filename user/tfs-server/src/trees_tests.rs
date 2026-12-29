@@ -744,6 +744,77 @@ impl BlockDevice for Counted {
     }
 }
 
+/// Counts the requests that write, and the flushes.
+struct Written(MemDevice, Rc<core::cell::Cell<[usize; 2]>>);
+
+impl BlockDevice for Written {
+    fn block_count(&self) -> u64 {
+        self.0.block_count()
+    }
+    fn read(&mut self, block: u64, buf: &mut [u8]) -> Result<(), IoError> {
+        self.0.read(block, buf)
+    }
+    fn write(&mut self, block: u64, buf: &[u8]) -> Result<(), IoError> {
+        let [writes, flushes] = self.1.get();
+        self.1.set([writes + 1, flushes]);
+        self.0.write(block, buf)
+    }
+    fn flush(&mut self) -> Result<(), IoError> {
+        let [writes, flushes] = self.1.get();
+        self.1.set([writes, flushes + 1]);
+        self.0.flush()
+    }
+    fn discard(&mut self, block: u64, count: u64) -> Result<(), IoError> {
+        self.0.discard(block, count)
+    }
+}
+
+/// An app that is installed: many small files. A USB stick takes one request at a time, and
+/// a flush can cost much more. Before the writes were put together this took 277 requests and 5 flushes for each MiB.
+#[test]
+fn many_small_files_are_few_requests() {
+    const FILES: usize = 1000;
+    const SIZE: usize = 12_000;
+    let count = Rc::new(core::cell::Cell::new([0; 2]));
+    let device = Written(MemDevice::new(16384), count.clone());
+    let device = crate::together::WritesTogether::new(device, 64 << 10);
+    let mut service = Service::create(device, [7; 32], 1).unwrap();
+    service
+        .mutate(b"/linux", |fs, vol, dir, name| {
+            fs.mkdir(vol, dir, name).map(drop)
+        })
+        .unwrap();
+    let root = service.open_tree(0, b"/linux", 5, false).unwrap();
+    count.set([0; 2]);
+    let mut out = [0; MAX_REPLY];
+    for number in 0..FILES {
+        let name = format!("{number:064}");
+        let made = [
+            &root.to_le_bytes()[..],
+            &[KIND_FILE],
+            &0o644u16.to_le_bytes(),
+            name.as_bytes(),
+        ]
+        .concat();
+        assert_eq!(
+            service.handle_tree(0, TREE_CREATE, &made, &mut out, 5).0,
+            TREE_CREATE
+        );
+        let file = *out.first_chunk::<8>().unwrap();
+        for at in (0..SIZE).step_by(4000) {
+            let data = [number as u8; 4000];
+            let write = [&file[..], &(at as u64).to_le_bytes(), &data].concat();
+            let answer = service.handle_tree(0, TREE_WRITE, &write, &mut out, 5);
+            assert_eq!(answer.0, TREE_WRITE);
+        }
+    }
+    service.handle_tree(0, TREE_SYNC, &[], &mut out, 5);
+    let [writes, flushes] = count.get();
+    let size = (FILES * SIZE) >> 20;
+    assert!(writes < 40 * size, "{writes} requests for {size} MiB");
+    assert!(flushes < 2 * size, "{flushes} flushes for {size} MiB");
+}
+
 #[test]
 fn a_file_read_in_order_is_read_once() {
     const SIZE: usize = 512 << 10;

@@ -69,6 +69,8 @@ mod service;
 mod heap;
 #[cfg(any(target_os = "none", toren))]
 mod shared;
+#[cfg(any(test, target_os = "none", toren))]
+mod together;
 
 /// The client of the file trees, for the tests.
 #[cfg(all(test, not(any(target_os = "none", toren))))]
@@ -96,6 +98,7 @@ mod target {
         unlock_code, unlock_limits,
     };
     use crate::shared::Buffers;
+    use crate::together::WritesTogether;
     use alloc::boxed::Box;
     use alloc::vec::Vec;
     use core::cell::UnsafeCell;
@@ -1208,7 +1211,7 @@ mod target {
     /// The pool's device: one type for both, so TFS is compiled once.
     enum Device {
         Ram(MemDevice),
-        Disk(ReadsAhead<BlockClient>),
+        Disk(ReadsAhead<WritesTogether<BlockClient>>),
     }
 
     impl BlockDevice for Device {
@@ -1246,7 +1249,8 @@ mod target {
 
     fn on_disk(disk: BlockClient) -> Device {
         let most = crate::blockproto::WINDOW_BYTES as usize;
-        Device::Disk(ReadsAhead::new(disk, most))
+        let together = if disk.read_only() { 0 } else { most };
+        Device::Disk(ReadsAhead::new(WritesTogether::new(disk, together), most))
     }
 
     /// The pool on the disk behind `block`, or `None` (with a console line saying why) when

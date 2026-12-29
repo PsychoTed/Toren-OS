@@ -445,7 +445,8 @@ needed, one program may have nearly all RAM, and a guest that does not give back
    all RAM. They are shown to the guest in a separate range of addresses, and taken away by the same steps as in 3 when the program ends.
 5. **Several CPUs,** last: shaders are compiled in the guest, but one CPU shows whether it works.
 
-1 came with lending the card. 2 and the kernel's part of 3 and 4 come next, then the first Toren program that draws on it, and 5 after measurements. The kernel had
+1 came with lending the card. **The kernel's part of 2, 3 and 4 is built** (`vm_map` and `vm_unmap`, [ABI](ABI.md)) and took 12 KiB; nothing uses it yet. It has been tried in
+QEMU with AMD's kind of nested tables and with both makers' IOMMUs, but not on a real computer and not with Intel's nested tables, which QEMU does not imitate. Next come the first Toren program that draws on it, and 5 after measurements. The kernel had
 756 KiB of its 850 when this was decided, and each step says what it costs.
 
 ### How a program's drawing reaches the guest

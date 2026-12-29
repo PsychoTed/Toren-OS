@@ -80,10 +80,8 @@ pub(crate) fn user_speculation_policy() -> UserSpeculation {
     let [max, ebx, ecx, edx] = cpuid(0, 0);
     match (&ebx.to_le_bytes(), &edx.to_le_bytes(), &ecx.to_le_bytes()) {
         (b"Genu", b"ineI", b"ntel") if max >= 7 => {
-            let [_, ebx, _, edx] = cpuid(7, 0);
-            let arch = if edx & (1 << 29) != 0 { rdmsr(IA32_ARCH_CAPABILITIES) } else { 0 };
-            let tsx = ebx & ((1 << 4) | (1 << 11)) != 0
-                && (arch & TSX_CTRL == 0 || rdmsr(IA32_TSX_CTRL) & 1 == 0);
+            let edx = cpuid(7, 0)[3];
+            let (arch, tsx) = intel_leak_facts();
             UserSpeculation {
                 ibpb: edx & (1 << 26) != 0,
                 fill_rsb: false,
@@ -114,6 +112,93 @@ pub(crate) fn meltdown() -> bool {
     !(enumerated && rdmsr(IA32_ARCH_CAPABILITIES) & RDCL_NO != 0)
 }
 
+/// How the APIC IDs of this computer are put together. The same for every CPU, also where only some cores have two threads.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Topology {
+    /// So many low bits number the threads of one core.
+    pub thread_bits: u32,
+    /// So many low bits number everything in one package, if the CPU says so.
+    pub package_bits: Option<u32>,
+}
+
+/// `None`: the CPU does not say which of its threads share a core. That is not the same as one thread per core.
+pub(crate) fn topology() -> Option<Topology> {
+    let [max, ebx, ecx, edx] = cpuid(0, 0);
+    let one = |package_bits| Some(Topology { thread_bits: 0, package_bits });
+    let [signature, logical, _, features] = cpuid(1, 0);
+    if features & 1 << 28 == 0 {
+        // One logical CPU in the package.
+        return one(Some(0));
+    }
+    // V2 extended topology, then the older one with fewer levels.
+    for leaf in [0x1f, 0xb] {
+        if max < leaf {
+            continue;
+        }
+        const THREADS: u32 = 1;
+        let [bits, count, level, _] = cpuid(leaf, 0);
+        if count == 0 || level >> 8 & 0xff != THREADS {
+            continue;
+        }
+        // The last level that there is ends at the package.
+        let mut package = bits & 0x1f;
+        for sub in 1..8 {
+            let [bits, count, level, _] = cpuid(leaf, sub);
+            if count == 0 || level >> 8 & 0xff == 0 {
+                break;
+            }
+            package = bits & 0x1f;
+        }
+        return Some(Topology { thread_bits: bits & 0x1f, package_bits: Some(package) });
+    }
+    let bits = |count: u32| count.max(1).next_power_of_two().trailing_zeros();
+    if is_amd_family_vendor(ebx, edx, ecx) {
+        // Two threads came with family 17h. The pairs of cores in family 15h share more than others, but not L1D.
+        let family = (signature >> 8 & 0xf) + (signature >> 20 & 0xff);
+        if family < 0x17 {
+            return one(None);
+        }
+        return (max_ext_leaf() >= 0x8000_001e)
+            .then(|| Topology { thread_bits: bits((cpuid(0x8000_001e, 0)[1] >> 8 & 0xff) + 1), package_bits: None });
+    }
+    if max < 4 {
+        return None;
+    }
+    let (package, cores) = (bits(logical >> 16 & 0xff), bits((cpuid(4, 0)[0] >> 26) + 1));
+    Some(Topology { thread_bits: package.saturating_sub(cores), package_bits: Some(package) })
+}
+
+const fn intel_threads_leak(arch: u64, tsx_enabled: bool) -> bool {
+    arch & RDCL_NO == 0
+        || arch & MDS_NO == 0
+        || tsx_enabled && arch & TAA_NO == 0
+        || arch & FB_CLEAR != 0 && arch & MMIO_STALE_DATA_NO != MMIO_STALE_DATA_NO
+}
+
+/// Can one thread of a core read what the other one, or the kernel on it, works with (L1TF, MDS, TAA, MMIO Stale Data)?
+/// Then only one thread per core protects fully: clearing buffers helps on the CPU that does it, not against its
+/// neighbour at the same moment. AMD's CPUs are not affected. Any other than Intel's is taken to be, as in `meltdown`.
+pub(crate) fn threads_leak() -> bool {
+    let [max, ebx, ecx, edx] = cpuid(0, 0);
+    if is_amd_family_vendor(ebx, edx, ecx) {
+        return false;
+    }
+    let intel = (&ebx.to_le_bytes(), &edx.to_le_bytes(), &ecx.to_le_bytes()) == (b"Genu", b"ineI", b"ntel");
+    if !intel || max < 7 {
+        return true;
+    }
+    let (arch, tsx) = intel_leak_facts();
+    intel_threads_leak(arch, tsx)
+}
+
+/// `IA32_ARCH_CAPABILITIES` (0 without it), and whether programs can start transactions.
+fn intel_leak_facts() -> (u64, bool) {
+    let [_, ebx, _, edx] = cpuid(7, 0);
+    let arch = if edx & ARCH_CAPABILITIES != 0 { rdmsr(IA32_ARCH_CAPABILITIES) } else { 0 };
+    let tsx = ebx & ((1 << 4) | (1 << 11)) != 0 && (arch & TSX_CTRL == 0 || rdmsr(IA32_TSX_CTRL) & 1 == 0);
+    (arch, tsx)
+}
+
 #[cfg(feature = "hypervisor")]
 fn arch_capabilities() -> u64 {
     if cpuid(0, 0)[0] >= 7 && cpuid(7, 0)[3] & ARCH_CAPABILITIES != 0 { rdmsr(IA32_ARCH_CAPABILITIES) } else { 0 }
@@ -135,7 +220,8 @@ pub(crate) fn has_pcid() -> bool {
 
 /// Before a guest runs: empties the L1 data cache of whatever this CPU has worked with, where the processor
 /// lets a guest read it (L1TF, CVE-2018-3646). The same command clears the buffers that `VERW` does.
-/// The other hardware thread of the core can still fill it: SMT is not covered.
+/// The other hardware thread of the core could fill it again, so it rests or runs no program (`sched::stay_alone`), unless the
+/// user has chosen `threads=shared`.
 #[cfg(feature = "hypervisor")]
 pub(crate) fn flush_before_guest() {
     const IA32_FLUSH_CMD: u32 = 0x10b;
@@ -204,6 +290,15 @@ const _: () = {
     assert!(!intel_clear_buffers(0, MDS_NO | FB_CLEAR | MMIO_STALE_DATA_NO, false));
     assert!(intel_clear_buffers(0, MDS_NO | RFDS_CLEAR, false));
     assert!(!intel_clear_buffers(0, MDS_NO | RFDS_CLEAR | RFDS_NO, false));
+    const NEW: u64 = RDCL_NO | MDS_NO | TAA_NO;
+    assert!(intel_threads_leak(0, false));
+    assert!(intel_threads_leak(RDCL_NO, false));
+    assert!(intel_threads_leak(MDS_NO, false));
+    assert!(!intel_threads_leak(RDCL_NO | MDS_NO, false));
+    assert!(intel_threads_leak(RDCL_NO | MDS_NO, true));
+    assert!(!intel_threads_leak(NEW, true));
+    assert!(intel_threads_leak(NEW | FB_CLEAR, false));
+    assert!(!intel_threads_leak(NEW | FB_CLEAR | MMIO_STALE_DATA_NO, false));
     assert!(!amd_speculation_policy(0).fill_rsb);
     assert!(amd_speculation_policy(AMD_IBPB).fill_rsb);
     assert!(amd_speculation_policy(AMD_IBPB | AMD_IBPB_RET).ibpb);

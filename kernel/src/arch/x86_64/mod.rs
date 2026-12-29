@@ -219,6 +219,13 @@ pub fn security() -> Security {
         umip: on(cpu::PROT_UMIP),
         meltdown: cpu::meltdown(),
         isolation: isolation::on(),
+        threads: crate::arch::Threads {
+            several: smp::cpus().any(|(cpu, _)| smp::siblings(cpu) != 0),
+            known: cpu::topology().is_some(),
+            leak: cpu::threads_leak(),
+        },
+        has_barrier: cpu::user_speculation_policy().ibpb,
+        barrier: cpu::user_speculation_policy().ibpb && !smp::barrier_unwanted(),
         hw_random: cpu::has_rdrand(),
         mem_encryption: if cpu::has_sme() {
             Some("AMD SME")

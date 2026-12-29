@@ -242,7 +242,7 @@ Only the app's own processes are on it, so nothing outside the app can be reache
   lies in `/config/unlinked`, which nobody can open, and which is emptied (except for the list of sockets below) after the disk is mounted.
 * A file of more than 64 MiB is gone at once when it is removed or replaced, but its room comes back little by little in
   the background ([TFS.md](TFS.md), "Removing a large file").
-* Changes are visible to others at once, and are saved after at most a second or a megabyte, when
+* Changes are visible to others at once, and are saved after at most a second or four megabytes, when
   another program changes something, or when the program asks (`fsync`). A power cut in between loses
   those changes, but not half of one. If saving fails, the program gets errors from then on.
 * A socket with a name is an empty file on the disk, and `tfs-server` keeps a list of which files are sockets, at most
@@ -328,10 +328,12 @@ None was tried on a real computer yet. They warn that there is no session bus (D
 
 It has what a program needs for ordinary windows with pictures in shared memory: `wl_compositor`, `wl_shm`, `wl_output`, `wl_seat` (mouse and keyboard), `wl_subcompositor` (parts of a window with pictures of their own), `wl_data_device_manager` (the clipboard),
 `xdg_wm_base`, `zwp_relative_pointer_manager_v1`, `zwp_pointer_constraints_v1`, `wp_viewporter` (a part of a picture, or a picture in another size), `zxdg_decoration_manager_v1` and, for GTK, the older `org_kde_kwin_server_decoration_manager`. The frame around a window is always Toren's
-([ADR-0024](adr/0024-window-decorations.md)), and so is the title bar if the program does not ask to draw it. Missing, roughly in the order in which programs need it:
+([ADR-0024](adr/0024-window-decorations.md)), and so is the title bar if the program does not ask to draw it. Missing are
+dragging between programs, and what is only selected and pasted with the middle button (`zwp_primary_selection_device_manager_v1`).
 
-* dragging between programs, and what is only selected and pasted with the middle button (`zwp_primary_selection_device_manager_v1`),
-* pictures from the graphics card.
+When programs have a graphics card, they also find `zwp_linux_dmabuf_v1` (version 4), to pass on the pictures that the card drew without a copy of their own. Only
+rows of 32-bit pixels are offered, because the host reads the pictures with the CPU, as those in shared memory. Tried on Linux on 2026-12-29: `vkcube`, drawn through Mesa's
+driver Venus, was right. On Toren there is no such card yet, so programs do not see it.
 
 Programs for X11 would need Xwayland on top of that.
 
@@ -747,8 +749,8 @@ own stands before Wine's (`user/wine-dialogs`), and asks through the portal that
 a folder. Toren's dialog gives one file at a time, and not the title, the first folder or the extra controls that a program wants.
 
 **Games.** A program that uses Direct3D starts with Proton instead, and Proton is fetched from Flathub when the user agrees
-([ADR-0072](adr/0072-games-run-with-proton.md)). Tried in QEMU with small programs of our own for Direct3D 11 and 12: they draw. No real game has been tried,
-nor a real computer, and there is no graphics card behind it yet: the processor draws, which is far too slow for most games.
+([ADR-0072](adr/0072-games-run-with-proton.md)). Tried in QEMU with small programs of our own for Direct3D 11 and 12: they draw,
+also in the Proton that Toren itself had fetched from Flathub and installed there (2026-12-29). No real game has been tried, nor a real computer, and there is no graphics card behind it yet: the processor draws, which is far too slow for most games.
 
 A document opens in a Windows program too: "Open with…" in Files, or a double click on a type that no app is known for, asks which of the installed ones it is for, and that is remembered for the
 type ([ADR-0045](adr/0045-the-file-managers-access-to-the-home-folder.md), section 7). The program gets the file as one from the dialog (`T:`), and opens it in the window that it has if it runs already. Not there yet: several files at a time, and programs without a shortcut.

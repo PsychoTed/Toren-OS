@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 mod clipboard;
+mod drawn;
 mod keys;
 mod moves;
 mod parts;
@@ -10,8 +11,7 @@ mod viewports;
 
 use crate::positioner::Positioner;
 use crate::surface::{
-    Area, Buffer, Fit, Limits, MAX_SIDE, Next, Numbered, Pool, Region, Shell, State, Surface, add,
-    clip,
+    Area, Buffer, Fit, Limits, Next, Numbered, Pool, Region, Shell, State, Surface, add, clip,
 };
 use crate::wire::{Arguments, Malformed, event, request};
 use crate::{Host, Layout, Rect, Screen, States, Window, Wish};
@@ -22,6 +22,7 @@ use alloc::vec::Vec;
 use clipboard::Clipboard;
 pub use clipboard::Types;
 use core::cell::RefCell;
+use drawn::Parts;
 use keys::Keys;
 use seat::Pointer;
 pub use seat::{Button, PointerEvent};
@@ -42,7 +43,7 @@ const DISPLAY: u32 = 1;
 
 /// What the program can bind: the interface, and the newest version of it that is known here. The names of the
 /// globals are the places in this table, from 1.
-const GLOBALS: [(&str, u32, Kind); 12] = [
+const GLOBALS: [(&str, u32, Kind); 13] = [
     ("wl_compositor", 4, Kind::Compositor),
     ("wl_shm", 1, Kind::Shm),
     ("wl_output", 4, Kind::Output(0)),
@@ -59,6 +60,8 @@ const GLOBALS: [(&str, u32, Kind); 12] = [
     ("zwp_relative_pointer_manager_v1", 1, Kind::MovesManager),
     ("zwp_pointer_constraints_v1", 1, Kind::Holds),
     ("wp_viewporter", 1, Kind::Viewporter),
+    // Only with a graphics card.
+    ("zwp_linux_dmabuf_v1", 4, Kind::Drawn(0)),
 ];
 
 /// `wl_shm.format`: blue in the lowest byte.
@@ -91,6 +94,11 @@ enum Kind {
     Viewporter,
     /// With the number of its surface.
     Viewport(u32),
+    /// `zwp_linux_dmabuf_v1`, with its version.
+    Drawn(u32),
+    /// What a picture of the graphics card is made of.
+    Parts,
+    Feedback,
     Decorations,
     Decoration(u32),
     /// The same in the protocol from before that one, which GTK still asks with.
@@ -165,6 +173,8 @@ pub struct Client<H: Host> {
     pools: BTreeMap<u32, Rc<RefCell<Pool<H::Memory>>>>,
     buffers: BTreeMap<u32, Rc<Buffer<H::Memory>>>,
     surfaces: BTreeMap<u32, Surface<H::Memory>>,
+    /// For pictures that the graphics card draws.
+    parts: BTreeMap<u32, Parts<H::File>>,
     regions: BTreeMap<u32, Rc<Region>>,
     positioners: BTreeMap<u32, Positioner>,
     /// It can have parts of windows, or menus, so what is under them has to stay known.
@@ -188,6 +198,7 @@ impl<H: Host> Client<H> {
             pools: BTreeMap::new(),
             buffers: BTreeMap::new(),
             surfaces: BTreeMap::new(),
+            parts: BTreeMap::new(),
             regions: BTreeMap::new(),
             positioners: BTreeMap::new(),
             has_parts: false,
@@ -266,6 +277,7 @@ impl<H: Host> Client<H> {
             host.copy(None);
         }
         self.regions.clear();
+        self.parts.clear();
         self.buffers.clear();
         self.pools.clear();
         self.files.clear();
@@ -413,7 +425,10 @@ impl<H: Host> Client<H> {
             (Kind::Display, 1) => {
                 let registry = args.uint()?;
                 self.add(registry, Kind::Registry)?;
-                for (name, (interface, version, _)) in (1..).zip(GLOBALS) {
+                for (name, (interface, version, kind)) in (1..).zip(GLOBALS) {
+                    if !self.has(kind) {
+                        continue;
+                    }
                     event(&mut self.output, registry, 0, |e| {
                         e.uint(name);
                         e.string(interface);
@@ -507,7 +522,9 @@ impl<H: Host> Client<H> {
                     e.uint(if own { 1 } else { 2 })
                 });
             }
-            (Kind::Output(_) | Kind::Decorations | Kind::OldDecoration(_), 0) => {
+            (Kind::Drawn(version), _) => self.answer_drawn(host, object, version, opcode, args)?,
+            (Kind::Parts, _) => self.answer_picture_parts(host, object, opcode, args)?,
+            (Kind::Output(_) | Kind::Decorations | Kind::OldDecoration(_) | Kind::Feedback, 0) => {
                 self.remove(object);
             }
             (Kind::OldDecorations, 0) => {
@@ -537,12 +554,18 @@ impl<H: Host> Client<H> {
         Ok(())
     }
 
+    /// Whether programs hear of this global.
+    fn has(&self, kind: Kind) -> bool {
+        !matches!(kind, Kind::Drawn(_)) || self.screen.card.is_some()
+    }
+
     fn bind(&mut self, registry: u32, args: &mut Arguments<'_>) -> Done {
         let (name, interface, version, object) =
             (args.uint()?, args.string()?, args.uint()?, args.uint()?);
         let global = name.checked_sub(1).and_then(|i| GLOBALS.get(i as usize));
-        let global = global
-            .filter(|(known, newest, _)| *known == interface && (1..=*newest).contains(&version));
+        let global = global.filter(|(known, newest, kind)| {
+            *known == interface && (1..=*newest).contains(&version) && self.has(*kind)
+        });
         let Some((_, _, kind)) = global else {
             return fault(registry, NO_METHOD, "no such global");
         };
@@ -550,6 +573,7 @@ impl<H: Host> Client<H> {
             Kind::Shell(_) => Kind::Shell(version),
             Kind::Seat(_) => Kind::Seat(version),
             Kind::Output(_) => Kind::Output(version),
+            Kind::Drawn(_) => Kind::Drawn(version),
             kind => *kind,
         };
         self.add(object, kind)?;
@@ -564,6 +588,7 @@ impl<H: Host> Client<H> {
             // Programs that never ask for a frame of their own hear it here.
             Kind::OldDecorations => event(&mut self.output, object, 0, |e| e.uint(2)),
             Kind::Seat(_) => self.describe_seat(object, version),
+            Kind::Drawn(_) => self.describe_formats(object, version),
             _ => {}
         }
         Ok(())
@@ -676,25 +701,20 @@ impl<H: Host> Client<H> {
         let Some(pool) = self.pools.get(&object) else {
             return fault(object, NO_OBJECT, "no pool");
         };
-        let sides = 1..=MAX_SIDE;
-        let whole = sides.contains(&width) && sides.contains(&height) && offset >= 0;
-        // The last row can be shorter than the others, but no program relies on it, and Weston refuses it.
-        let row = i64::from(width).saturating_mul(4);
-        let end = i64::from(stride)
-            .saturating_mul(height.into())
-            .saturating_add(offset.into());
-        let len = i64::from(pool.borrow().len);
-        if !whole || i64::from(stride) < row || end > len {
+        let place = u32::try_from(offset).ok().zip(u32::try_from(stride).ok());
+        let end = place.and_then(|(offset, stride)| {
+            Buffer::<H::Memory>::end(offset, (width, height, stride))
+                .map(|end| (offset, stride, end))
+        });
+        let Some((offset, stride, _)) = end.filter(|(.., end)| *end <= pool.borrow().len) else {
             return fault(object, 1, "a picture that is not inside its pool");
-        }
-        let made = Buffer {
-            pool: pool.clone(),
-            offset: offset as u32,
-            width: width as u32,
-            height: height as u32,
-            stride: stride as u32,
-            opaque: format == XRGB,
         };
+        let made = Buffer::new(
+            pool.clone(),
+            offset,
+            (width, height, stride),
+            format == XRGB,
+        );
         self.add(buffer, Kind::Buffer)?;
         self.buffers.insert(buffer, Rc::new(made));
         Ok(())

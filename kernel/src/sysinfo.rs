@@ -26,6 +26,7 @@
 #![deny(clippy::arithmetic_side_effects)] // DOS-229
 
 use crate::cap::{Object, Table, rights};
+use crate::cpu::Threads;
 use crate::mm::tryarc::TryArc;
 use crate::syscall::{CAP_DENIED, INVALID_ARGUMENT, INVALID_HANDLE, NO_MEMORY, OK};
 use alloc::vec::Vec;
@@ -582,6 +583,17 @@ fn security(out: &mut Out) {
     bits |= u32::from(acpi.has_table(b"IVRS")) << 9;
     bits |= u32::from(sec.meltdown) << 10;
     bits |= u32::from(sec.isolation) << 11;
+    let sharing = crate::sched::sharing();
+    for (bit, how) in [(13, Threads::One), (16, Threads::Apart), (20, Threads::Guard)] {
+        bits |= u32::from(sec.threads.several && sharing == how) << bit;
+    }
+    bits |= u32::from(sec.threads.several && sharing != Threads::One) << 12;
+    bits |= u32::from(sec.threads.known) << 14;
+    bits |= u32::from(sec.threads.leak) << 15;
+    bits |= u32::from(sec.has_barrier) << 17;
+    // This kernel has all four ways: those with bit 14 alone do not.
+    bits |= u32::from(sec.threads.known) << 19;
+    bits |= u32::from(sec.barrier) << 18;
     let orphans = crate::arch::pci_dma::orphan_pages();
     out.push(
         Rec::new(1)

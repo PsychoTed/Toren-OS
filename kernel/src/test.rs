@@ -41,6 +41,8 @@
 /// The cases that drive the system as a person would, only in the kernel for them.
 #[cfg(feature = "test-cases")]
 mod cases;
+#[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+mod core_threads;
 
 use crate::selftest::{Crash, Expected};
 use crate::{arch, mm};
@@ -71,6 +73,8 @@ const CASE_PCI_DEVICE_LEGACY: u8 = 239;
 const CASE_TIMER_FAILURE: u8 = 247;
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
 const CASE_AMD_RSB_FILL: u8 = 246;
+#[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+const CASE_CORE_THREADS_SPEED: u8 = 210;
 #[cfg(feature = "selftest")]
 const CASE_PCI_DEVICE: u8 = 245;
 #[cfg(feature = "selftest")]
@@ -148,6 +152,8 @@ pub fn set(value: &str) {
         "session_launcher" => CASE_SESSION_LAUNCHER,
         #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
         "amd_rsb_fill" => CASE_AMD_RSB_FILL,
+        #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+        "core_threads_speed" => CASE_CORE_THREADS_SPEED,
         #[cfg(feature = "selftest")]
         "pci_device" => CASE_PCI_DEVICE,
         #[cfg(feature = "selftest")]
@@ -248,6 +254,12 @@ pub fn set_usb_allowed(on: bool) {
 
 pub fn active() -> bool {
     CASE.load(Ordering::Relaxed) != 0
+}
+
+/// Whether a self-test that passes may write a line: not into the answer of `selftest --json`.
+#[cfg(feature = "selftest")]
+pub fn takes_lines() -> bool {
+    !matches!(CASE.load(Ordering::Relaxed), 0 | CASE_JSON)
 }
 
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
@@ -370,6 +382,13 @@ pub fn run() -> ! {
         line(format_args!("amd_rsb_fill pass mode={mode}"));
         exit(true);
     }
+    #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+    if case == CASE_CORE_THREADS_SPEED {
+        SCREEN.store(true, Ordering::Relaxed);
+        let ok = core_threads::run();
+        line(format_args!("core_threads_speed {}", if ok { "pass" } else { "fail" }));
+        exit(ok);
+    }
     #[cfg(feature = "selftest")]
     if case == CASE_PCI_DEVICE_LEGACY {
         let ok = arch::pci::test_legacy_dma();
@@ -434,6 +453,11 @@ pub fn run() -> ! {
         "cpu nx={} smep={} smap={} umip={} rdrand={} meltdown={} isolation={}",
         on(sec.nx), on(sec.smep), on(sec.smap), on(sec.umip), sec.hw_random, sec.meltdown, sec.isolation
     ));
+    line(format_args!(
+        "core_threads working={} resting={} several={} how={:?} known={} leak={}",
+        arch::smp::online_count() - crate::sched::resting_count(), crate::sched::resting_count(), sec.threads.several, crate::sched::sharing(), sec.threads.known, sec.threads.leak
+    ));
+    line(format_args!("user_barrier cpu={} on={} unwanted={}", sec.has_barrier, sec.barrier, arch::smp::barrier_unwanted()));
     // Before anything else: the kernel stacks that exist after boot, on the
     // first core and on each of the others (`arch::BOOT_STACKS`). A stack
     // leaked by a failed core start shows here (DOS-023).

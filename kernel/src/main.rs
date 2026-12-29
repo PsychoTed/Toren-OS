@@ -136,8 +136,10 @@ extern "C" fn kmain2() -> ! {
     if update || has("install") {
         fs::set_install_boot(update);
     }
-    if has("disk=usb") {
-        fs::set_usb_disk();
+    match boot_option(cmdline, "disk=") {
+        Some("usb") => fs::set_usb_disk(),
+        Some("stick") => fs::set_start_stick(),
+        _ => {}
     }
     if has("original") {
         fs::set_original_boot();
@@ -165,6 +167,17 @@ extern "C" fn kmain2() -> ! {
     // Övriga kärnor väntar i bootladdarens minne: starta dem före återtagningen.
     mark("scheduler done");
     mark("AP startup begin");
+    let on_off = |v: &str| match v {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    };
+    if early_setting(boot_option(cmdline, "barrier="), "barrier", on_off) == Some(false) {
+        arch::smp::turn_off_barrier();
+    }
+    if let Some(how) = early_setting(boot_option(cmdline, "threads="), "threads", cpu::Threads::from_code) {
+        sched::start_sharing(how);
+    }
     let cpus = arch::smp::start_aps(single_cpu);
     if trace || single_cpu {
         crate::println!("Boot: AP startup done cpus={cpus} nosmp={single_cpu}");
@@ -357,6 +370,15 @@ fn apply_boot_conf() {
     let cards = "-";
     let disk = if fs::usb_disk() { "usb" } else { "-" };
     println!("Boot settings (toren/boot.conf): lang={lang} keymap={keymap} time={time} cards={cards} disk={disk}");
+}
+
+/// A protection that is chosen at the start (`threads`, `barrier`): what the boot line says, else `toren/boot.conf`, which is read here
+/// before [`apply_boot_conf`], since the CPUs start before the bootloader's memory is taken over. Whoever can write the file
+/// can choose less protection, as by choosing another boot entry.
+#[inline(never)]
+fn early_setting<T>(boot_line: Option<&str>, key: &str, parse: fn(&str) -> Option<T>) -> Option<T> {
+    let from_file = || limine::early_boot_conf(|conf| boot_conf(conf).filter(|(k, _)| *k == key).last().and_then(|(_, v)| parse(v)));
+    boot_line.and_then(parse).or_else(from_file)
 }
 
 /// `key = "value"` lines of `boot.conf` (the strict TOML subset of

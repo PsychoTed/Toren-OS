@@ -331,7 +331,7 @@ This is a separation of responsibilities, not three allocations:
 
 Topology is `None` until actually read in. `None` means "unknown", not "all share the same
 cache", which 0 could have been interpreted as. Capacity is 1024 for all cores (same scale as Linux:
-the fastest core has 1024). The scheduler uses none of this yet.
+the fastest core has 1024). The scheduler uses only which CPUs share a core (SMT) yet.
 
 **How cores are started is a matter for the architecture layer.** On x86\_64 Limine starts them (INIT/SIPI and
 the trampoline to 64-bit are handled by Limine). On AArch64 Limine can do the equivalent with PSCI. The rest
@@ -351,14 +351,15 @@ Plan in phases (no change to the roadmap, phases are inserted where they fit):
 |Phase|Contents|When|
 |-|-|-|
 |Symmetric SMP|all cores equal, unique indices, IPI, TLB shootdown, correct memory ordering|done in 0.3|
-|Topology|populate `CpuInfo` from MADT/PPTT/SRAT, CPUID or Device Tree: SMT, cache, clusters, NUMA|after stable SMP|
+|Topology|populate `CpuInfo` from MADT/PPTT/SRAT, CPUID or Device Tree: SMT, cache, clusters, NUMA|package, core and SMT thread on x86-64 (CPUID); the rest later|
 |Cache-aware scheduling|avoid unnecessary migration between cores and cache domains|later|
 |Capacity-aware scheduling|P/E cores, big.LITTLE, clusters with different cache (X3D)|later, tested separately|
 |Energy-aware scheduling|performance vs. energy|considerably later|
 
 Cache and capacity are separate concerns and shall be buildable and testable separately. A single
 capacity number is not enough in the long run: a core with more cache is not faster for everything, and SMT threads
-share execution resources. Therefore the fields for topology already exist, but no logic uses them.
+share execution resources. Therefore the fields for topology already exist. Only the SMT threads are used so far, for
+protection ([ADR-0075](adr/0075-the-threads-of-a-core.md)): the first thread of every core has the lowest indices, so idle cores are taken before second threads.
 
 ## Graphics, honestly
 
@@ -385,10 +386,11 @@ thread leaves the last user domain recorded. Threads sharing an address space
 do not cause a barrier. On AMD and Hygon processors without IBPB_RET, Toren fills the
 return stack buffer immediately after IBPB.
 
-**Always on (John, 2026-12-19).** The barrier runs on every CPU that has it, also where it is
-expensive (48 us per process switch on an AMD E2-9000e, DOS-209,
-[#475](https://github.com/PsychoTed/Toren-OS/issues/475)). There is no conditional mode and no boot
-flag to turn it off.
+**On by default, and the user may turn it off (John, 2026-12-29).** Without a choice the barrier runs on every CPU that has it, also where it is
+expensive (48 us per process switch on an AMD E2-9000e, DOS-209, [#475](https://github.com/PsychoTed/Toren-OS/issues/475)). `barrier = "off"` in
+`toren/boot.conf`, or `barrier=off` on the boot line, turns off both it and the fill of the return stack buffer from the next start, also between a program and a virtual machine. The boot line wins, so
+`barrier=on` there starts a computer with the barrier. Without it a program can steer what the next one on the CPU does speculatively, and learn
+from it (Spectre v2). `security` says when it is off. `VERW` and page table isolation below cannot be turned off. This replaces the decision of 2026-12-19, when there was no way to turn it off.
 
 Intel CPUs use memory-operand VERW before the first entry to user mode,
 before SYSRET, and before returning from an IRQ to user mode. The selection
@@ -398,9 +400,16 @@ FB_CLEAR and the three MMIO immunity bits govern the MMIO Stale Data case.
 RFDS_CLEAR and RFDS_NO govern the RFDS case. Both are evaluated independently
 of MDS_NO. Toren clears on every user return on affected CPUs, since user-space
 drivers can access MMIO. AMD and Hygon do not use these Intel buffer-clearing
-mechanisms. Selection depends on the CPU and microcode exposing the features. This does not cover
-simultaneous sibling-thread attacks (DOS-267, [#858](https://github.com/PsychoTed/Toren-OS/issues/858)),
-retpoline or CET.
+mechanisms, though the processors from Zen 3 on would need `VERW` too (TSA, DOS-304). Selection depends on the CPU and microcode exposing the features.
+This does not cover retpoline or CET.
+
+### The two threads of a core (SMT, DOS-267)
+
+What a CPU clears when it changes program does not help against a program that runs on the core's other thread at the same time.
+So a program that has locked itself in, as browsers do for web pages, and a virtual machine never share a core with anything else at the same time. All other programs do: `sched.rs`, "Two threads of one core".
+The user can choose more or less with `threads=` on the boot line or in `toren/boot.conf`: one thread per core, all programs apart, or nothing apart. On processors that leak between the threads
+(L1TF, MDS, TAA, MMIO Stale Data) only one thread per core protects the kernel, and that is not the default.
+[ADR-0075](adr/0075-the-threads-of-a-core.md) has the rules, what is not covered, and what it costs. `security` shows the state.
 
 ### Page table isolation (Meltdown, DOS-247)
 

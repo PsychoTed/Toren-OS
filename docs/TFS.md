@@ -471,6 +471,20 @@ starts where the last one ended, `tfs-server` asks for 64 KiB, the most that one
   that are loaded 64 KiB here and there gain, and small reads all over a database do not pay.
   * What is kept is as it was on the disk, and TFS checks it as always. Each block is given out once, so a second try after damage reads the disk.
   * A write or a discard that touches it makes the server forget it. If the longer read fails, the one that was wanted is tried alone.
+* **Writing together:** TFS writes chunks of 16 KiB and nodes of 4 KiB, nearly all side by side, and each was a request to the disk of its own.
+`tfs-server` and the installer put those that follow each other into one of up to 64 KiB (`user/tfs-server/src/together.rs`). On a USB stick
+each request is a command, its data and a status, one at a time, and many sticks are slow at small writes.
+  * What waits is written before a `flush`, before a read or a discard that touches it, and when a write goes on somewhere else. So the order of writes and
+  flushes is the same as before, and so is what a power cut can leave.
+  * A write that fails can be noticed later. From then on everything fails, `flush` too, so no superblock is written after it.
+  * Measured 2026-12-29 on a disk in memory, requests and flushes for each MiB of files. The longer transaction (4 MiB, before 1) is in it:
+
+  |Installed|Before|After|
+  |-|-|-|
+  |4,000 files of 12 KB|277 requests, 4.7 flushes|26 requests, 1.2 flushes|
+  |2 files of 24 MiB|102 requests, 4.0 flushes|19 requests, 1.0 flushes|
+
+  Not measured: a real USB stick.
 * **Cache for file contents** (ARC-like), shared with programs via memory capabilities.
 
 ## Indexing
@@ -525,7 +539,7 @@ frozen.
 
   Pointers in the superblock can save at most 2 of these per transaction (10 to 18 %), and cost a format change and a limit on
   volumes and snapshots. Sharing a transaction saves 50 to 87 % already at 8 changes, without a new format, and tfs-server does
-  that for Linux programs (at most a second or 1 MiB). Not measured: a real SSD. John 2026-12-26: a change of
+  that for Linux programs and for apps that are installed (at most a second or 4 MiB, with 4 KiB counted for each request). Not measured: a real SSD. John 2026-12-26: a change of
   the format waits; decide before it is frozen.
 * **TFS-017 (fixed): bounded reads.** `Fs::read_into` fills a buffer the caller provides and
 returns the count; `Fs::read` is a wrapper that allocates only up to the end of the file. Stored

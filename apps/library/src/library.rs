@@ -14,7 +14,7 @@ use toren_gui::app::{
     SCROLL_BAR, Task, Text, TextSize, Timer, WindowSpec, button, canvas, column, every, label,
     list, row,
 };
-use toren_gui_proto::installed::PROTON;
+use toren_gui_proto::installed::{PROTON, WINE};
 use toren_gui_proto::library::{Request, State, Work};
 use toren_shelf::{About, apps, at, find};
 
@@ -417,7 +417,13 @@ impl<S: System> Library<S> {
                     match &self.ordered {
                         _ if now.trouble != 0 => (explain(now.trouble), Role::Warning),
                         Some(Ordered::App(id)) if self.installed(id).is_some() => {
-                            (app(ids::DONE), Role::Ok)
+                            // The menu does not have these two, since they start nothing by themselves.
+                            let done = match id.as_str() {
+                                PROTON => ids::DONE_PROTON,
+                                WINE => ids::DONE_WINE,
+                                _ => ids::DONE,
+                            };
+                            (app(done), Role::Ok)
                         }
                         Some(Ordered::App(_)) => (app(ids::GONE), Role::Text),
                         Some(Ordered::Update(id)) if !self.is_outdated(id) => {
