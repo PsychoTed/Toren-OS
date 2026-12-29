@@ -429,8 +429,8 @@ the card back, resets it and starts the guest again, three times. The boot modul
 ### Memory for the graphics guest
 
 Games, video editing and language models need much, so the limits are lifted by design and not raised to the next number. Today a guest has at most four memory
-objects of 48 MiB each (the graphics guest four of up to 64 MiB), fixed before it runs, below 4 GiB, and one CPU. **Decided by John on 2026-12-29:** the guest's memory
-grows and shrinks as needed, one program may have nearly all of it, and a guest that does not give back is ended and started again. The steps:
+objects, 192 MiB together for graphics, fixed before it runs, below 4 GiB, and one CPU. **Decided by John on 2026-12-29:** the guest's memory grows and shrinks as
+needed, one program may have nearly all RAM, and a guest that does not give back is ended and started again. The steps:
 
 1. **2 MiB pages** in the nested tables and in the IOMMU's, both for memory and for windows. One GiB then takes 512 entries instead of 262144.
    **Built.** The 64 MiB of today's guest take 5 tables. **Not for the memory of guests on many Intel CPUs:** there a guest that changes the size of a page that it
