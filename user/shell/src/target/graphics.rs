@@ -82,6 +82,13 @@ fn try_card(service: Endpoint) -> Result<Times, u32> {
     let bell = Notification::create().map_err(|_| 1u32)?;
     let wake = Notification(bell.handle());
     let theirs = give(bell.handle(), rights::SEND).map_err(step(1))?;
+    // As for a program that the shell starts.
+    let (_, [program, _]) = call(service, gp::PROGRAM, &[], &[], &mut []).map_err(step(14))?;
+    let program = program.ok_or(14u32)?;
+    let service = Endpoint(program.handle());
+    if call(service, gp::PROGRAM, &[], &[], &mut []).err() != Some(gp::ERR_MALFORMED) {
+        return Err(15);
+    }
     let mut capset = [0; gp::CAPSET_MAX];
     let (length, [connection, page]) =
         call(service, gp::OPEN, &[], &[theirs], &mut capset).map_err(step(1))?;
@@ -118,12 +125,17 @@ fn try_card(service: Endpoint) -> Result<Times, u32> {
         reader,
     };
     let (renderer, picture) = (area(1, Reader::Renderer), area(2, Reader::Card));
-    if card.area(renderer, 512).map_err(step(5))? || !card.area(renderer, 512).map_err(step(5))? {
+    let first = mem_create(512).map_err(|_| 5u32)?;
+    if card.give(renderer, &first, 512).map_err(step(5))?
+        || !card.area(renderer, 512).map_err(step(5))?
+    {
         return Err(5);
     }
     if !card.area(picture, 1024).map_err(step(6))? {
         return Err(6);
     }
+    // A program may take its memory back too early. That is its own loss, and nobody else's.
+    first.handle().revoke().map_err(|_| 16u32)?;
     if card.area(picture, 1024) != Err(gp::ERR_NUMBER) {
         return Err(7);
     }
@@ -188,11 +200,17 @@ impl Card {
     /// Adds a piece of new memory. `true`: the area is complete.
     fn area(&self, area: Area, pages: u32) -> Result<bool, u32> {
         let memory = mem_create(pages.into()).map_err(|_| gp::ERR_NO_MEMORY)?;
+        self.give(area, &memory, pages)
+    }
+
+    fn give(&self, area: Area, memory: &OwnedHandle, pages: u32) -> Result<bool, u32> {
         let mut payload = [0; Area::SIZE + 4];
         payload[..Area::SIZE].copy_from_slice(&area.encode());
         payload[Area::SIZE..].copy_from_slice(&(pages * PAGE as u32).to_le_bytes());
         let mut there = [0; 4];
-        call(self.connection, gp::AREA, &payload, &[memory], &mut there)?;
+        let theirs = memory.handle();
+        let theirs = give(theirs, rights::READ | rights::WRITE | rights::MAP)?;
+        call(self.connection, gp::AREA, &payload, &[theirs], &mut there)?;
         Ok(there[0] == 1)
     }
 }

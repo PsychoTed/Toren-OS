@@ -82,6 +82,14 @@ impl Answer {
     }
 }
 
+/// Takes a piece from the guest. The program may have revoked its memory, and then the kernel has done it already.
+fn hide(vm: &Vm, start: u64) -> Result<(), Error> {
+    match vm.unmap(start) {
+        Err(Error::InvalidArgument) => Ok(()),
+        result => result,
+    }
+}
+
 impl Painter {
     /// `tables` and `pages` are free addresses, the second for a page for each connection. `most`: bytes that the guest may have of its own.
     pub fn new(
@@ -184,7 +192,7 @@ impl Painter {
         loop {
             let news = self
                 .tables
-                .hear(port, ram, |start| hidden = hidden.and(vm.unmap(start)));
+                .hear(port, ram, |start| hidden = hidden.and(hide(vm, start)));
             hidden?;
             let Ok(news) = news else {
                 say(format_args!(
@@ -318,7 +326,7 @@ impl Painter {
         let _ = unsafe { mem_unmap(self.page(place), PAGE) };
         let mut hidden = Ok(());
         self.tables
-            .close(place, now, |start| hidden = hidden.and(vm.unmap(start)));
+            .close(place, now, |start| hidden = hidden.and(hide(vm, start)));
         hidden
     }
 
@@ -334,7 +342,7 @@ impl Painter {
     ) -> Result<Result<Answer, u32>, Error> {
         let count = caps.iter().flatten().count();
         let mut hidden = Ok(());
-        let hide = |start| hidden = hidden.and(vm.unmap(start));
+        let away = |start| hidden = hidden.and(hide(vm, start));
         let result = match (op, count) {
             (gp::AREA, 1..) => match payload.split_first_chunk() {
                 Some((head, sizes)) if sizes.len() == count * 4 => match Area::decode(head) {
@@ -353,7 +361,7 @@ impl Painter {
                             None => Err(gp::ERR_MALFORMED),
                         };
                         self.tables
-                            .add(connection, area, &bytes[..count], show, hide)
+                            .add(connection, area, &bytes[..count], show, away)
                             .map(|there| Answer::of(&u32::from(there).to_le_bytes()))
                     }
                     None => Err(gp::ERR_MALFORMED),
@@ -363,7 +371,7 @@ impl Painter {
             (gp::DROP, 0) if payload.len() == 4 => {
                 let number = u32_at(payload, 0).unwrap_or(0);
                 self.tables
-                    .drop_area(connection, number, hide)
+                    .drop_area(connection, number, away)
                     .map(|()| Answer::of(&[]))
             }
             (gp::SUBMIT, 0) if payload.len() >= 4 => {

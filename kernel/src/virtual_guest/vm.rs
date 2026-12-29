@@ -40,7 +40,7 @@ use x86_vcpu::{
 /// Memory objects of one guest.
 const MAX_REGIONS: usize = 4;
 /// The memory that the guest starts with, and its cards, are below this (4 GiB).
-const ADDRESS_END: u64 = 1 << 32;
+pub(super) const ADDRESS_END: u64 = 1 << 32;
 /// Areas are above that and end here (256 GiB): some CPUs and IOMMUs count to 512 GiB.
 const AREAS_END: u64 = 1 << 38;
 /// Areas of one guest at once. A driver of Vulkan promises each program 4096 allocations, and several programs share the guest.

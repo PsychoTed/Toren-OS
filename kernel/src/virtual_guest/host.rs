@@ -288,7 +288,9 @@ pub(crate) fn start_graphics_at_boot() {
         let Some(Target::Module(program)) = crate::programs::find_any("vm-host") else { return None };
         let files = files(GRAPHICS_LINUX, GRAPHICS_RAMDISK)?;
         let card = cards(Purpose::Graphics).into_iter().next()?;
-        let grants = Vec::from([creator(), grant("graphics", &GRAPHICS, rights::RECEIVE)?]);
+        // It makes a capability for each program that a program asks for, and hands it out.
+        let own = grant("graphics", &GRAPHICS, rights::RECEIVE | rights::SEND | rights::GRANT)?;
+        let grants = Vec::from([creator(), Grant { flags: crate::cap::flags::TRANSFERABLE, ..own }]);
         // Its drivers get no more than half of the computer's memory for themselves. What programs draw with is theirs, and not in this.
         let most = (crate::mm::frame::stats().0 * PAGE_SIZE / 2) >> 20;
         Some(start_with(program, &alloc::format!("graphics {most}"), grants, &files, Vec::from([card])))

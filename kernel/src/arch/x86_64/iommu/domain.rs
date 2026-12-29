@@ -421,6 +421,26 @@ pub mod tests {
         }
     }
 
+    #[cfg(feature = "hypervisor")]
+    #[test]
+    fn a_guests_address_leads_where_its_tables_do() {
+        for (format, large) in [(Format::Ept, true), (Format::Npt, true), (Format::Ept, false), (Format::Npt, false)] {
+            let mut ram = Ram::new(100);
+            let mut domain = Domain::new(&mut ram, format, 4, large).unwrap();
+            // A page before, two large ones, and a page after.
+            let (at, phys, bytes) = (0x30_003f_f000, 0x7f_f000, 2 * LARGE + 2 * PAGE);
+            domain.map(&mut ram, at, phys, bytes).unwrap();
+            let look = |at| behind(&ram, format, domain.root(), 4, at);
+            for (at, phys) in reachable(&ram, &domain) {
+                assert_eq!((look(at), look(at + 0xabc)), (Some(phys), Some(phys + 0xabc)), "{at:x}");
+            }
+            // Beside it, in other tables, with address bits that the tables do not have, and what has been taken away.
+            for outside in [at - 1, at + bytes, 0, 1 << 47, at | 1 << 48, u64::MAX] {
+                assert_eq!(look(outside), None, "{outside:x}");
+            }
+        }
+    }
+
     #[test]
     fn without_memory_nothing_is_reached() {
         for left in 1..5 {
