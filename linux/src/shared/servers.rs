@@ -190,14 +190,12 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
         Ok(len)
     }
 
-    /// A file in memory with this text and a zero after it, which nobody can change. Held until
+    /// A file in memory with this in it, which nobody can change. Held until
     /// [`Group::release_sent_file`].
-    pub fn create_window_text(&mut self, text: &str) -> Result<SentFile, HostError> {
+    pub fn create_window_file(&mut self, data: &[u8]) -> Result<SentFile, HostError> {
         let file = self.memories().create(None, 0o400, 0, 0);
-        let mut data = Vec::from(text);
-        data.push(0);
         let seals = F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE;
-        let written = match self.memories.write(file, 0, &data) {
+        let written = match self.memories.write(file, 0, data) {
             Ok(n) if n == data.len() => self.memories.add_seals(file, seals),
             Ok(_) => Err(HostError::NoMemory),
             Err(e) => Err(e),

@@ -973,8 +973,16 @@ fn document<'a>(what: &'a What<'_>) -> Option<(&'a str, Handle)> {
     }
 }
 
-/// Why it did not start, for the user.
+/// Why it did not start, for the user. The system's log says it exactly.
 fn outcome(why: Failed, what: &What<'_>) -> Outcome {
+    let id = match what {
+        What::App(id, _) | What::With(id, _) => id,
+        What::Open(..) => "a Windows program",
+        What::File(_) => "a program from a file",
+    };
+    if let Ok(line) = super::apps::text(format_args!("apps: {id}: {why}\n")) {
+        let _ = debug_write(line.as_str());
+    }
     match (why, what) {
         (Failed::Libraries, _) => Outcome::NoLibraries,
         (Failed::Program(_), _) => Outcome::NoProgram,

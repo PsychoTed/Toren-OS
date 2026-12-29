@@ -18,6 +18,7 @@ extern crate alloc;
 
 mod bubblewrap;
 mod calls;
+mod cards;
 mod elf;
 mod errno;
 mod exception;
@@ -52,6 +53,7 @@ mod timer_files;
 mod vdso;
 mod watching;
 
+pub use cards::{Card, Cards, Reader};
 pub use elf::{ElfError, Image, Segment};
 pub use errno::Errno;
 pub use exception::Exception;

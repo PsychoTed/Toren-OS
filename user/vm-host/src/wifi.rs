@@ -7,7 +7,7 @@ use super::login::{Login, wipe};
 use super::memory::Memory;
 use super::port::Port;
 use super::store::Store;
-use super::tfs_protocol::{ERR_LOCKED, ERR_NOT_ENCRYPTED};
+use super::tfs_protocol::{ERR_LOCKED, ERR_NOT_KEPT, STATE_OPEN_ENCRYPTED};
 use super::wifi_protocol as wp;
 use libtoren::wire::{HEADER_SIZE, Packet, header};
 use libtoren::{Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle};
@@ -169,7 +169,7 @@ impl Wifi {
         };
         let mut known = match store.prepare().and_then(|()| store.load()) {
             Ok(known) => known,
-            Err(ERR_NOT_ENCRYPTED) => return wp::NOT_ENCRYPTED,
+            Err(ERR_NOT_KEPT) => return wp::NO_DISK,
             Err(_) => return wp::NOT_SAVED,
         };
         if known.networks().any(|old| old == network) {
@@ -179,7 +179,11 @@ impl Wifi {
             return wp::FULL;
         }
         if !save {
-            return wp::POSSIBLE;
+            return match store.state() {
+                Ok(STATE_OPEN_ENCRYPTED) => wp::POSSIBLE,
+                Ok(_) => wp::POSSIBLE_PLAIN,
+                Err(_) => wp::NOT_SAVED,
+            };
         }
         if store.save(&known).is_err() {
             return wp::NOT_SAVED;

@@ -4,7 +4,7 @@
 
 use super::USER;
 use alloc::vec::Vec;
-use toren_bus::portal::{Answer, Portal, Question};
+use toren_bus::portal::{Answer, Portal, Question, Scheme};
 use toren_bus::{Bus, Program};
 use toren_linux::shared::{FromProgram, Group, HasOpenFiles, Memory, Served};
 use toren_linux::{HostError, Server};
@@ -20,11 +20,12 @@ impl AppBus {
     pub fn start<F: HasOpenFiles, M: Memory>(
         group: &mut Group<F, M>,
         random: [u8; 16],
+        scheme: Scheme,
     ) -> Result<AppBus, HostError> {
         group.serve(Server::Bus)?;
         let mut bus = Bus::new(random, USER);
         Ok(AppBus {
-            portal: Portal::start(&mut bus),
+            portal: Portal::start(&mut bus, scheme),
             bus,
             programs: Vec::new(),
         })

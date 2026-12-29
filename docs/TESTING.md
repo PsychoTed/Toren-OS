@@ -1152,11 +1152,12 @@ the first two with a guest of your own. `make test-driver-vm-wifi` types `wifi` 
 too short, a network that is not there, the list of those in reach, one that hides its name, a wrong password and the right one, against an access point imitated in the guest.
 Its second case, `driver-vm-wifi-known`, has an encrypted disk: the network is remembered, joined again after a restart without a
 question, and forgotten. The password may not be readable on the disk, nor the file through `cat`.
-The third, `driver-vm-wifi-lent-iommu-intel`, has a network card that Linux gets from the start, and must search and join all the same.
+`driver-vm-wifi-plain` does the same on a disk that is not encrypted, where Toren must say so before it asks (ADR-0048).
+The last, `driver-vm-wifi-lent-iommu-intel`, has a network card that Linux gets from the start, and must search and join all the same.
 In the first, Linux's own test driver also asks Toren for firmware (`DRIVER_VM_FIRMWARE`, made by `build-test-guest.sh`), which must arrive whole.
 `make test-driver-vm-wifi-panel` does it on the desktop, with the pointer and the panel under the tray's network icon
 (`tests/driver_vm_wifi_panel.py`): the list, a wrong password and the right one, remembering, leaving, and joining again with
-one click. `SCREENSHOTS=<directory>` keeps pictures of it.
+one click, on an encrypted disk and on one that is not. `SCREENSHOTS=<directory>` keeps pictures of it.
 None of the passwords may be in the log. It needs a guest that is built first ([tools/driver-vm](../tools/driver-vm/README.md)), so
 CI runs it only when that directory changes.
 
