@@ -15,6 +15,7 @@ const SCREEN: Screen = Screen {
     millimetres: (0, 0),
     refresh: 60_000,
     scale: 1,
+    card: Some(0xe280),
 };
 
 /// Its memories are as long as the files say.
@@ -38,9 +39,8 @@ impl Host for Log {
         (len <= file).then_some(len)
     }
 
-    fn text_file(&mut self, text: &str) -> Option<u32> {
-        assert!(!text.contains('\0'));
-        Some(text.len() as u32 + 1)
+    fn new_file(&mut self, data: &[u8]) -> Option<u32> {
+        Some(data.len() as u32)
     }
 
     fn grow(&mut self, memory: &mut u32, len: u32) -> bool {
@@ -652,10 +652,14 @@ fn the_mouse() {
 
 impl Session {
     fn bind(&mut self, name: u32, interface: &str, object: u32) {
+        self.bind_version(name, interface, 1, object);
+    }
+
+    fn bind_version(&mut self, name: u32, interface: &str, version: u32, object: u32) {
         let bind = |e: &mut Event<'_>| {
             e.uint(name);
             e.string(interface);
-            e.uint(1);
+            e.uint(version);
             e.uint(object);
         };
         self.try_send(REGISTRY, 0, bind).unwrap();
@@ -1613,7 +1617,7 @@ proptest! {
     /// and in the end no window is left.
     #[test]
     fn any_requests(
-        requests in prop::collection::vec((1..40u32, 0..14u16, prop::collection::vec(prop_oneof![4 => 0..40u32, 1 => 0..500u32, 1 => any::<u32>()], 0..7)), 0..60),
+        requests in prop::collection::vec((1..42u32, 0..14u16, prop::collection::vec(prop_oneof![4 => 0..40u32, 1 => 0..500u32, 1 => any::<u32>()], 0..7)), 0..60),
         cut in 1..40usize,
         kind in 0..3,
     ) {
@@ -1644,6 +1648,10 @@ proptest! {
         s.send(36, 1, &[38, POINTER]);
         s.bind(12, "wp_viewporter", 39);
         s.send(39, 1, &[35, SURFACE]);
+        s.bind_version(13, "zwp_linux_dmabuf_v1", 4, 40);
+        s.send(40, 1, &[41]);
+        s.client.receive(&mut s.log, &[], [40_000]).unwrap();
+        s.send(41, 1, &[0, 0, 400, 0, 0]);
         for (object, opcode, words) in requests {
             let mut data = Vec::new();
             event(&mut data, object, opcode, |e| words.iter().for_each(|w| e.uint(*w)));
@@ -1728,4 +1736,158 @@ fn the_screen_has_a_name_from_version_4_on() {
         let events: Vec<_> = events.iter().map(|(_, event, _)| *event).collect();
         assert_eq!(events, expected, "version {version}");
     }
+}
+
+const DRAWN: u32 = 25;
+const PARTS: u32 = 26;
+const ARGB: u32 = 0x3432_5241;
+const XRGB: u32 = 0x3432_5258;
+
+/// A window, and memory of the graphics card with 40 000 bytes.
+fn with_memory() -> Session {
+    let mut s = Session::with_window();
+    s.bind_version(13, "zwp_linux_dmabuf_v1", 4, DRAWN);
+    s.send(DRAWN, 1, &[PARTS]);
+    s.client.receive(&mut s.log, &[], [40_000]).unwrap();
+    s.send(PARTS, 1, &[0, 0, 400, 0, 0]);
+    s.events();
+    s
+}
+
+#[test]
+fn a_picture_from_the_graphics_card() {
+    let mut s = with_memory();
+    s.send(PARTS, 3, &[FREE, 100, 100, XRGB, 0]);
+    s.send(PARTS, 0, &[]);
+    assert_eq!(s.events(), [(1, 1, vec![PARTS])]);
+    s.show(SURFACE, FREE);
+    assert_eq!(s.lines(), ["100x100 at 0: 0,0 100x100"]);
+    assert_eq!(s.events(), [(FREE, 0, vec![])]);
+
+    // The older way, where the server says the picture's number, or that there is none.
+    let ask = |s: &mut Session, offset, words: &[u32]| {
+        s.send(DRAWN, 1, &[PARTS]);
+        s.client.receive(&mut s.log, &[], [40_000]).unwrap();
+        s.send(PARTS, 1, &[0, offset, 400, 0, 0]);
+        s.send(PARTS, 2, words);
+        let events = s.events();
+        s.send(PARTS, 0, &[]);
+        s.events();
+        events
+    };
+    let made = ask(&mut s, 400, &[100, 99, ARGB, 0]);
+    let [(PARTS, 0, number)] = &made[..] else {
+        panic!("{made:?}");
+    };
+    s.show(SURFACE, number[0]);
+    assert_eq!(s.lines(), ["100x99 at 400: 0,0 100x99"]);
+    assert_eq!(s.events(), [(number[0], 0, vec![])]);
+    s.send(number[0], 0, &[]);
+    assert_eq!(s.events(), []);
+    // Upside down, and longer than its file.
+    for (offset, words) in [(0, [100, 100, XRGB, 1]), (4, [100, 100, XRGB, 0])] {
+        assert_eq!(ask(&mut s, offset, &words), [(PARTS, 1, vec![])]);
+    }
+}
+
+#[test]
+fn what_programs_hear_of_the_graphics_card() {
+    let mut s = Session::with_window();
+    s.events();
+    s.bind_version(13, "zwp_linux_dmabuf_v1", 4, DRAWN);
+    assert_eq!(s.events(), []);
+    for (opcode, words) in [(2, &[FREE][..]), (3, &[FREE + 1, SURFACE])] {
+        s.send(DRAWN, opcode, words);
+        assert_eq!(s.client.output_files(), [32]);
+        let device = vec![8, 0xe280, 0];
+        let told = [
+            (1, vec![32]),
+            (2, device.clone()),
+            (4, device),
+            (6, vec![0]),
+            (5, vec![4, 0x1_0000]),
+            (3, vec![]),
+            (0, vec![]),
+        ];
+        assert_eq!(s.events(), told.map(|(n, w)| (words[0], n, w)));
+        s.send(words[0], 0, &[]);
+        s.events();
+    }
+    // Before version 4.
+    for (version, events) in [
+        (1, [(0, vec![ARGB]), (0, vec![XRGB])]),
+        (3, [(1, vec![ARGB, 0, 0]), (1, vec![XRGB, 0, 0])]),
+    ] {
+        let object = DRAWN + version;
+        s.bind_version(13, "zwp_linux_dmabuf_v1", version, object);
+        assert_eq!(s.events(), events.map(|(n, w)| (object, n, w)));
+    }
+    assert_eq!(s.refused(DRAWN + 3, 2, &[FREE]), (DRAWN + 3, 1));
+}
+
+#[test]
+fn without_a_graphics_card() {
+    let screen = Screen {
+        card: None,
+        ..SCREEN
+    };
+    let mut s = Session {
+        client: Client::new(screen, Layout::Swedish),
+        log: Log::default(),
+    };
+    s.send(1, 1, &[REGISTRY]);
+    let names: Vec<u32> = s.events().iter().map(|(_, _, words)| words[0]).collect();
+    assert_eq!(names, Vec::from_iter(1..=12));
+    let bind = |e: &mut Event<'_>| {
+        e.uint(13);
+        e.string("zwp_linux_dmabuf_v1");
+        e.uint(1);
+        e.uint(DRAWN);
+    };
+    assert!(s.try_send(REGISTRY, 0, bind).is_err());
+}
+
+#[test]
+fn mistakes_with_pictures_from_the_graphics_card() {
+    let bad = u32::MAX;
+    for (opcode, words, error) in [
+        (1, &[0, 0, 400, 0, 0][..], (PARTS, 2)),
+        (1, &[1, 0, 400, 0, 0], (PARTS, 1)),
+        (1, &[0, 0, 400, 0, 1], (PARTS, 4)),
+        (2, &[100, 100, 0, 0], (PARTS, 4)),
+        (2, &[0, 100, XRGB, 0], (PARTS, 5)),
+        (2, &[100, bad, XRGB, 0], (PARTS, 5)),
+        (2, &[101, 1, XRGB, 0], (PARTS, 6)),
+        (2, &[100, 20_000, XRGB, 0], (PARTS, 6)),
+        (3, &[FREE, 100, 101, XRGB, 0], (PARTS, 7)),
+        (3, &[SURFACE, 100, 100, XRGB, 0], (1, 0)),
+        (4, &[], (PARTS, 1)),
+    ] {
+        let mut s = with_memory();
+        s.client.receive(&mut s.log, &[], [40_000]).unwrap();
+        assert_eq!(s.refused(PARTS, opcode, words), error, "{opcode} {words:?}");
+        assert!(s.log.open.is_empty());
+    }
+    // Each makes one picture.
+    let mut s = with_memory();
+    s.send(PARTS, 2, &[100, 100, XRGB, 0]);
+    assert_eq!(s.refused(PARTS, 2, &[100, 100, XRGB, 0]), (PARTS, 0));
+    // One without memory, and one whose file did not come.
+    for (opcode, words, error) in [
+        (2, &[1, 1, XRGB, 0][..], (FREE, 3)),
+        (1, &[0, 0, 4, 0, 0], (1, 1)),
+    ] {
+        let mut s = with_memory();
+        s.send(DRAWN, 1, &[FREE]);
+        assert_eq!(s.refused(FREE, opcode, words), error);
+    }
+    // They keep files open, so there is an end to them.
+    let mut s = with_memory();
+    let ended = (100..1000).find(|n| {
+        s.client.receive(&mut s.log, &[], [4]).unwrap();
+        s.send(DRAWN, 1, &[*n]);
+        let sent = s.try_send(*n, 1, |e| [0, 0, 4, 0, 0].iter().for_each(|w| e.uint(*w)));
+        sent.is_err()
+    });
+    assert_eq!(ended, Some(100 + 63));
 }
