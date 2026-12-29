@@ -36,6 +36,10 @@ mod app;
 mod blocks;
 #[cfg(target_os = "none")]
 mod files;
+#[cfg(target_os = "none")]
+#[path = "../../graphics-protocol.rs"]
+#[allow(dead_code)] // The program's side only.
+mod graphics_protocol;
 #[cfg(any(test, target_os = "none"))]
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
 mod pages;
