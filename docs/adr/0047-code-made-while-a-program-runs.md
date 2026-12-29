@@ -1,6 +1,6 @@
 # ADR-0047: A Linux program may get new code while it runs, never writable at the same time
 
-- **Status:** Proposal
+- **Status:** Decided (John, 2026-12-29, approved together with others, to be reviewed one by one)
 - **Type:** Kernel interface, security policy
 - **Supplements:** [ADR-0015](0015-physical-wx.md), [ADR-0017](0017-personalities-and-abi-preparations.md), [ADR-0042](0042-linux-personality-library-and-process.md)
 - **Date:** 2026-12-22

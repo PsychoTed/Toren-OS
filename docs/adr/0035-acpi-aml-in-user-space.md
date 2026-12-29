@@ -1,6 +1,6 @@
 # ADR-0035: ACPI AML runs in a user-space process (`acpi-server`)
 
-- **Status:** Proposal
+- **Status:** Decided (John, 2026-12-29, approved together with others, to be reviewed one by one)
 - **Type:** Architecture
 - **Supplements:** [ADR-0026](0026-user-space-driver-abi.md), [ADR-0034](0034-driver-manifests.md)
 - **Date:** 2026-12-18

@@ -1,6 +1,7 @@
 # ADR-0033: The app toolkit API for 0.7: declarative views, what is stable, and the first app
 
-- **Status:** Proposal
+- **Status:** Decided (John, 2026-12-29, approved together with others, to be reviewed one by one)
+- **Implementation:** Partly built (2026-12-29): the toolkit, and Toren's own apps with it. **Not built:** `tabs`, a stand-alone `image` widget and `stack`. **The API is not frozen as stable yet.**
 - **Type:** Architecture
 - **Supplements:** [ADR-0019](0019-gui-in-user-mode.md), [ADR-0020](0020-surface-contract-lifecycle-and-recovery.md), [ADR-0024](0024-window-decorations.md), [ADR-0028](0028-settings-storage-and-themes.md), [ADR-0029](0029-app-facing-rust-api.md), [ADR-0011](0011-rhai-user-mode.md)
 - **Builds on:** [PROPOSAL-GUI-API.md](../PROPOSAL-GUI-API.md) (window, close and resize flows), [research/gui-components.md](../research/gui-components.md) (measured component candidates)

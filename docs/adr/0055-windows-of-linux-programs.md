@@ -1,6 +1,6 @@
 # ADR-0055: Windows of Linux programs
 
-- **Status:** Proposal
+- **Status:** Decided (John, 2026-12-29, approved together with others, to be reviewed one by one)
 - **Type:** Architecture, security policy
 - **Supplements:** [ADR-0024](0024-window-decorations.md), [ADR-0051](0051-a-service-for-what-linux-programs-share.md), [ADR-0054](0054-files-in-memory-belong-to-the-programs-service.md)
 - **Date:** 2026-12-23

@@ -1162,8 +1162,7 @@ mod target {
                                         compositor,
                                         &mut selected,
                                         &mut window_serial,
-                                        key,
-                                        held,
+                                        (key, held),
                                         &pixels.visible,
                                         &mut answered,
                                     )?;
@@ -3849,8 +3848,7 @@ mod target {
         compositor: &mut Compositor<OwnedHandle>,
         selected: &mut usize,
         serial: &mut u64,
-        key: KeyEvent,
-        held: bool,
+        (key, held): (KeyEvent, bool),
         visible: &[WindowView],
         answered: &mut Option<usize>,
     ) -> Result<(), Error> {

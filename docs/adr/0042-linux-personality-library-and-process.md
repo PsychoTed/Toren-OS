@@ -1,6 +1,6 @@
 # ADR-0042: The Linux personality is a library with a host interface, tested on Linux
 
-* **Status:** Proposal
+* **Status:** Decided (John, 2026-12-29, approved together with others, to be reviewed one by one)
 * **Type:** Architecture
 * **Date:** 2026-12-22
 * **Supplements:** ADR-0017

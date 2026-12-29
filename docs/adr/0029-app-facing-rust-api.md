@@ -1,6 +1,7 @@
 # ADR-0029: The app-facing Rust API: layers, stability, capabilities, errors and waiting
 
-- **Status:** Proposal
+- **Status:** Decided (John, 2026-12-29, approved together with others, to be reviewed one by one)
+- **Implementation:** Partly built (2026-12-29): `libtoren`, the service clients, and the toolkit. **Not built:** `std` for Toren (`x86_64-unknown-toren`), mlibc, and the one wait set (`WaitSet`).
 - **Type:** Architecture
 - **Supplements:** [ADR-0017](0017-personalities-and-abi-preparations.md), [ADR-0019](0019-gui-in-user-mode.md), [ADR-0023](0023-capabilities-and-ipc-implementation.md), [ADR-0027](0027-app-sandboxing-policy.md), [ADR-0028](0028-settings-storage-and-themes.md)
 - **Details:** [docs/API.md](../API.md) (area table, kernel gap list)

@@ -1,6 +1,6 @@
 # ADR-0030: User-space process creation with explicit grants and a process handle
 
-- **Status:** Proposal
+- **Status:** Decided (John, 2026-12-29, approved together with others, to be reviewed one by one)
 - **Type:** Architecture
 - **Supplements:** [ADR-0023](0023-capabilities-and-ipc-implementation.md), [ADR-0027](0027-app-sandboxing-policy.md), [ADR-0029](0029-app-facing-rust-api.md)
 - **Date:** 2026-12-17

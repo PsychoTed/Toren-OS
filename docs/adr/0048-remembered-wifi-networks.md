@@ -1,6 +1,6 @@
 # ADR-0048: Toren remembers Wi-Fi networks on the encrypted disk, and never shows a password
 
-- **Status:** Proposal. Decided by John on 2026-12-22: the networks are kept on the encrypted disk where users and programs do not find them, and a password is never shown
+- **Status:** Decided (John, 2026-12-29, approved together with others, to be reviewed one by one). Decided by John on 2026-12-22: the networks are kept on the encrypted disk where users and programs do not find them, and a password is never shown
 - **Type:** Architecture, security
 - **Supplements:** [ADR-0022](0022-driver-strategy.md), [ADR-0028](0028-settings-storage-and-themes.md), [ADR-0038](0038-filesystem-layout-and-volume-names.md)
 - **Date:** 2026-12-23

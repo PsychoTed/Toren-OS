@@ -1,7 +1,6 @@
 # ADR-0023: Capabilities and IPC in 0.5: the implementation choices
 
-* **Status:** Proposal (written while John was away, 2026-12-10; each choice below is the safer of the
-  options and is meant to be reviewed before or after step 1 merges)
+* **Status:** Decided (John, 2026-12-29, approved together with others, to be reviewed one by one). Written as a proposal on 2026-12-10, while John was away
 * **Type:** Implementation
 * **Date:** 2026-12-10
 

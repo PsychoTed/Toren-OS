@@ -881,7 +881,7 @@ requirement 9).
 ## Open questions
 
 - Should programs call the kernel directly or always via a small library (`libtoren`)? Proposal:
-  the ABI is the contract, the library is convenience. *Proposed answer in
+  the ABI is the contract, the library is convenience. *Decided in
   [ADR-0029](adr/0029-app-facing-rust-api.md): apps always go through the library; see [API.md](API.md).*
 - The field keys registry currently resides in `event.rs`. When translation moves to user mode
   (0.5), a file is needed that both kernel and translation read.

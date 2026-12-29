@@ -1,6 +1,7 @@
 # ADR-0027: App sandboxing policy: every program in its own box
 
-* **Status:** Proposal
+* **Status:** Decided (John, 2026-12-29, approved together with others, to be reviewed one by one)
+* **Implementation:** Partly built (2026-12-29): app manifests, the file dialog, private folders, network as a capability, the Permissions page, and folders of their own for Linux apps; [SECURITY_MODEL.md](../SECURITY_MODEL.md) says how far each goes. **Not built:** network rights for single destinations, one-time capabilities for a clipboard, and the simple way to share a file between boxes.
 * **Type:** Security policy
 * **Supplements:** [ADR-0004](0004-capabilities.md), [ADR-0017](0017-personalities-and-abi-preparations.md), [ADR-0019](0019-gui-in-user-mode.md)
 * **Date:** 2026-12-13
