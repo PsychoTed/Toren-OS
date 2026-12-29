@@ -221,7 +221,8 @@ fn peak_when_full(files: u64, size: usize, gap: usize, snapshots: u64) -> usize 
         keeps_data: false,
     };
     let mut fs = Fs::create(&mut disk, [1; 16], [2; 16], false).unwrap();
-    let vol = fs.create_volume(b"home", [3; 16], [4; 32]).unwrap();
+    let salt = core::array::from_fn(|i| i as u8);
+    let vol = fs.create_volume(b"home", [3; 16], salt).unwrap();
     let data = vec![0x33; size];
     let mut made = Vec::new();
     for i in 1..=files {
