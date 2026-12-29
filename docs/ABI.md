@@ -821,7 +821,7 @@ installed apps gets it too (ABI `installed-apps-sound`), and gives those that as
 also starts a worker that starts installed Linux programs: a process of the boot module `shell` without a console, which
 does what `apps run` does and is called `installed-apps` among the programs that run. It gets `installed-apps` (RECEIVE), a `spawner`, `new-code`, `copier` and `net` as a shell does, a
 `launcher` that allows operation 2 (`image`) only, a `system-info` (READ) that answers only kind 1 (memory), which the apps are told about, and `tfs`, which is not the shells' endpoint but one of its own (`tfs-apps` in the file
-service). Through that it reads `/apps`, makes and opens the apps' folders in `/user/apps/linux` and `/user/apps/windows` and those that apps have in `/user/Downloads`, reads and writes the file `rights` of each app, and nothing else.
+service). Through that it reads `/apps`, makes and opens the apps' folders in `/user/apps/linux` and `/user/apps/windows`, reads and writes the file `rights` of each app, and nothing else.
 The compositor gets the other end, SEND and GRANT, not transferable, and nobody else does (GUI repository `gui/proto`,
 protocol 14). It asks which apps there are, has one started with an endpoint for its windows, says what the user lets an app do, and gets an app's icon as pixels. The worker has the icon decoded by the boot module
 `image-decoder`, which it starts itself with the file (READ) and a memory object for the pixels, and nothing else. The worker and the

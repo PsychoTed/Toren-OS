@@ -40,7 +40,6 @@ command=rights
 [Context]
 shared=network;
 sockets=wayland;pulseaudio;
-filesystems=xdg-download;
 """
 
 

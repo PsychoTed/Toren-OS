@@ -6,4 +6,3 @@
 - The internet and sound are on at first if the program asks for them. The home network is off until you switch it on.
 - `net-service` can change what a program may do in the network while it runs (`CHANGE`), and ends the connections that it may no longer have.
   `sound-service` can silence one (`SILENCE`).
-- Fixed: an installed app that asks for the folder Downloads, as browsers do, did not start from the menu, only with `apps run` (DOS-305).
