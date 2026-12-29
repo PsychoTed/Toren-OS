@@ -19,12 +19,14 @@ pub const HOME: &str = "home";
 /// The app's own folder in the user's Downloads, if it asked for that folder.
 pub const DOWNLOADS: &str = "downloads";
 
+/// Where in the first folder is what an app wrote since its last start from the desktop, which shows nobody that text: a folder,
+/// one in it, and the file.
+pub const LOG: [&str; 3] = ["var", "log", "app.txt"];
+
 /// What a program finds beside its files, in the number that the runtime gets: windows on the desktop, and sound.
 pub const HAS_WINDOWS: u64 = 1;
 pub const HAS_SOUND: u64 = 2;
 
-/// The capability for the folder with the `C:` that a new Windows program begins with. Only the runtime itself reads it.
-pub const WINDOWS: &str = "windows";
 /// The last file of a `C:` that is whole, beside it in Wine's folder [`PREFIX`]: for which version of Wine it was made.
 pub const WINDOWS_VERSION: &str = "toren-version";
 /// Proton's Wine as the app's program, by its path in the app: Flathub has Proton in a folder with files of its own beside it.

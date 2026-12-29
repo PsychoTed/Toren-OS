@@ -801,6 +801,8 @@ impl Process {
             // As from a Linux that was built without it. Chromium goes on then. There is something of Toren's own
             // for the same (ADR-0063, point 6), and nobody may think that a filter works.
             nr::__NR_seccomp => Err(Errno::EINVAL),
+            // Nobody has a limit on a disk here, which is what Firefox asks before it saves a file.
+            nr::__NR_quotactl => Err(Errno::ESRCH),
             nr::__NR_arch_prctl => self.arch_prctl(host, a, b),
             nr::__NR_prlimit64 => self.prlimit(host, a, b, c, d),
             nr::__NR_getrlimit => self.prlimit(host, 0, a, 0, b),

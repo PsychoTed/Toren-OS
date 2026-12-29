@@ -75,8 +75,9 @@ Three ways were considered. John chose the first.
      section 4a), in `/user/apps/windows/<id>/`. It reaches that and the internet, and none of the user's files or of what other
      programs keep. The question says so. The file is copied into its `C:`, and the same file opens the same `C:` the next
      time, known by its SHA-256 and not by its name.
-   - Wine makes the first `C:` once for each of its versions, and every program begins with a copy of it. A copy has links to the
-     files that are the same as Wine's own, which are read-only, so it takes about 100 MB instead of 340.
+   - Wine makes the first `C:`, and a new program takes it as its own. The next one is made ahead of time, when no Windows program
+     runs any more, so only the first program ever waits for it. (Every program began with a copy at first. On a USB stick that took nine
+     minutes.) A `C:` has links to the files that are the same as Wine's own, which are read-only, so it takes about 100 MB instead of 340.
    - What an installer puts in the Start menu comes in the Apps menu, with its icon.
 9. **The trash can.** Delete in Files moves to the trash without a question; Shift+Delete asks and then
    deletes for good (John, 2026-12-22). The trash is `/user/.trash`: one folder per removed thing, with the

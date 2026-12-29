@@ -8,8 +8,8 @@
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use linux_image::places::{HOME, PREFIX, PROTON, WINDOWS_VERSION};
-use toren_linux::{Files, HostError, Kind, Metadata, Node};
+use linux_image::places::{HOME, PREFIX, PROTON};
+use toren_linux::{Files, HostError, Kind, Node};
 use toren_settings::Palette;
 
 /// The program of such an app.
@@ -111,8 +111,9 @@ echo "$1" > "$HOME/.wine/toren-version"
 /// waits some seconds. On a slow or busy computer the program then goes on without, and never gets a window. So the desktop is
 /// started here, and has written down through what it draws before the first program starts. It ends a second after its last user,
 /// which can be while the next program still loads. So a `cmd` that waits for a key uses it as well. Its input ends when `starts`
-/// is empty: a minute after `wine start` for the last program that was started here has ended. That waits for a program, but not
-/// for one that a shortcut names. An installer that opens what it installed ends at once, and that one may need its time.
+/// is empty: when `wine start` for the last program that was started here has ended, and no program runs that is not Wine's own. It
+/// waits for a program, but not for one that a shortcut names, nor for what an installer opens as its last step. How long such a one
+/// takes until it uses the desktop nobody can say: from a USB stick it can be minutes.
 const START: &str = r#"
 exec 3<&0 </dev/null
 cd "$HOME/.wine/drive_c"
@@ -134,8 +135,19 @@ start() {
     set -- "$program"
     [ -z "$number" ] || set -- "$program" "T:\\$number\\$(ls -A "/picked/$number")"
     cd "${program%/*}" && wine start /wait /unix "$@"
-    sleep 60
+    while others; do sleep 5; done
     rm "$mark"
+}
+# Whether a Windows program runs besides those that Wine always has. Those are in the `C:`'s own Windows folder, and which they are
+# differs between Wines. An installer there counts, but not the service that waits for one. This script's own line has names too.
+# Linux shows what Wine wrote over a program's line, and Toren the line that it was started with, where Wine itself comes first.
+wines_own='^[^:]*[a-z]:\\windows\\|(^|[^a-z0-9_ .\\/-])(explorer|start)\.exe|echo up & pause'
+installer='^[^:]*[a-z]:\\windows\\[a-z0-9]+\\msiexec\.exe'
+others() {
+    [ "$({
+        grep -aiEL "$wines_own" /proc/[0-9]*/cmdline | xargs -r grep -aiEl '\.(exe|com|scr|bat|cmd|msi)'
+        grep -aiEl "$installer" /proc/[0-9]*/cmdline | xargs -r grep -zixL /v
+    } 2>/dev/null)" ]
 }
 started() {
     set -- "$starts"/*
@@ -250,67 +262,6 @@ pub fn colours(word: &str) -> Option<Palette> {
         *byte = (digit(0)? * 16 + digit(1)?) as u8;
     }
     Some(Palette::from_bytes(&bytes))
-}
-
-/// Copy the `C:` that all begin as, which is all there is in `given`, unless this one is whole. The file that says so comes last.
-pub fn begin(given: &mut impl Files, files: &mut impl Files) -> Result<(), HostError> {
-    let from = given.root();
-    let root = files.root();
-    let home = files.lookup(root, HOME.as_bytes())?.0;
-    let to = folder(files, home, PREFIX.as_bytes())?;
-    let version = WINDOWS_VERSION.as_bytes();
-    if files.lookup(to, version).is_ok() {
-        return Ok(());
-    }
-    let mut buf = vec![0; PIECE];
-    let mut left = vec![(from, to)];
-    while let Some((from, to)) = left.pop() {
-        for entry in given.list(from)? {
-            if entry.name == version {
-                continue;
-            }
-            let (node, about) = given.lookup(from, &entry.name)?;
-            match about.kind {
-                Kind::Folder => left.push((node, folder(files, to, &entry.name)?)),
-                Kind::Link => {
-                    let target = given.read_link(node)?;
-                    make_room(files, to, &entry.name)?;
-                    files.create_link(to, &entry.name, &target)?;
-                }
-                Kind::File => copy(given, (node, about), files, (to, &entry.name), &mut buf)?,
-                _ => {}
-            }
-        }
-    }
-    let file = given.lookup(from, version)?;
-    copy(given, file, files, (to, version), &mut buf)
-}
-
-/// How much of a file is copied at a time.
-const PIECE: usize = 128 << 10;
-
-fn copy(
-    given: &mut impl Files,
-    (from, about): (Node, Metadata),
-    files: &mut impl Files,
-    (folder, name): (Node, &[u8]),
-    buf: &mut [u8],
-) -> Result<(), HostError> {
-    make_room(files, folder, name)?;
-    let file = files.create(folder, name, Kind::File, about.permissions)?;
-    let mut at = 0;
-    while at < about.size {
-        let len = given.read_file(from, at, buf)?;
-        if len == 0 {
-            return Err(HostError::Io);
-        }
-        let mut done = 0;
-        while done < len {
-            done += files.write_file(file, at + done as u64, &buf[done..len])?;
-        }
-        at += len as u64;
-    }
-    Ok(())
 }
 
 /// Give Windows programs Toren's look, before the first of them starts. Without an error or a change if the user's Windows
@@ -437,55 +388,6 @@ mod tests {
     }
 
     #[test]
-    fn a_new_program_gets_a_windows_of_its_own() {
-        let mut files = Tree::new(|| 0);
-        let root = files.root();
-        let home = files.create(root, b"home", Kind::Folder, 0o755).unwrap();
-        let mut given = Tree::new(|| 0);
-        let from = given.root();
-        let drive = given.create(from, b"drive_c", Kind::Folder, 0o755).unwrap();
-        // Without what it says when it is whole.
-        assert!(begin(&mut given, &mut files).is_err());
-        let long = vec![7; PIECE + 5];
-        for (folder, name, text) in [
-            (from, &b"toren-version"[..], &b"one\n"[..]),
-            (from, b"user.reg", b"settings"),
-            (drive, b"long.dll", &long),
-        ] {
-            replace(&mut given, folder, name, text).unwrap();
-        }
-        let target = &b"/app/lib/wine/x86_64-windows/user32.dll"[..];
-        given.create_link(drive, b"user32.dll", target).unwrap();
-        begin(&mut given, &mut files).unwrap();
-        assert_eq!(
-            find(&mut files, "home/.wine/drive_c/long.dll").unwrap(),
-            long
-        );
-        assert_eq!(
-            find(&mut files, "home/.wine/toren-version").unwrap(),
-            b"one\n"
-        );
-        let prefix = files.lookup(home, b".wine").unwrap().0;
-        let own = files.lookup(prefix, b"drive_c").unwrap().0;
-        let link = files.lookup(own, b"user32.dll").unwrap().0;
-        assert_eq!(files.read_link(link).unwrap(), target);
-
-        // What the user has since stays, and one that was not finished is made again.
-        replace(&mut files, own, b"long.dll", b"mine").unwrap();
-        begin(&mut given, &mut files).unwrap();
-        assert_eq!(
-            find(&mut files, "home/.wine/drive_c/long.dll").unwrap(),
-            b"mine"
-        );
-        files.remove(prefix, b"toren-version").unwrap();
-        begin(&mut given, &mut files).unwrap();
-        assert_eq!(
-            find(&mut files, "home/.wine/drive_c/long.dll").unwrap(),
-            long
-        );
-    }
-
-    #[test]
     fn a_new_user_and_one_with_settings() {
         let mut files = Tree::new(|| 0);
         let root = files.root();
@@ -550,7 +452,8 @@ mod tests {
         }
     }
 
-    /// With a Wine that writes down where it is and what it is asked, and a server that ends after the third program.
+    /// With a Wine that writes down where it is and what it is asked, and a server that ends after the third program and the one that a
+    /// shortcut names, which goes on when all three are done.
     #[test]
     fn the_desktop_starts_several_programs() {
         use std::io::Write;
@@ -570,7 +473,7 @@ mod tests {
             ),
             (
                 "wineserver",
-                "until [ $(wc -l < $HOME/log) = 4 ]; do sleep 0.02; done",
+                "until [ $(wc -l < $HOME/log) = 5 ]; do sleep 0.02; done",
             ),
             ("sleep", "exec /bin/sleep 0.02"),
         ] {
@@ -578,8 +481,36 @@ mod tests {
             std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+        for (number, line) in [
+            (
+                "1",
+                "/usr/bin/sh\0-c\0a.exe | wine cmd /c 'echo up & pause'",
+            ),
+            ("2", "C:\\windows\\system32\\services.exe\0"),
+            (
+                "10",
+                "/app/bin/wine\0C:\\windows\\system32\\winedevice.exe\0",
+            ),
+            ("3", "/app/bin/wineserver\0"),
+            ("4", ""),
+            (
+                "5",
+                "/app/bin/wine\0C:\\Late\\start.exe\0C:\\windows\\win.ini\0",
+            ),
+            ("6", "C:\\windows\\syswow64\\msiexec.exe\0/i\0C:\\a.msi\0"),
+            ("7", "C:\\windows\\system32\\lsass.exe\0"),
+            ("9", "start.exe\0/exec\0cmd\0/c\0\0\0\0"),
+            ("8", "C:\\windows\\system32\\msiexec.exe\0/V\0"),
+        ] {
+            let folder = home.join("proc").join(number);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("cmdline"), line).unwrap();
+        }
         let args = arguments(&[WINE, b"own", b"v1"], true);
-        let args = args.iter().map(|arg| core::str::from_utf8(arg).unwrap());
+        let args = args.iter().map(|arg| {
+            let arg = core::str::from_utf8(arg).unwrap();
+            arg.replace("/proc/", "$HOME/proc/")
+        });
         let mut shell = std::process::Command::new("/bin/sh")
             .args(args.skip(1))
             .env("HOME", &home)
@@ -592,6 +523,21 @@ mod tests {
         let at = copies.display();
         let mut lines = shell.stdin.take().unwrap();
         writeln!(lines, "{at}/1/räkna ut.exe\n{at}/b.lnk\n{at}/2/a.msi").unwrap();
+        let log = home.join("log");
+        let lines_in = |log: &std::path::Path| {
+            let log = std::fs::read_to_string(log).unwrap_or_default();
+            log.lines().count()
+        };
+        while lines_in(&log) < 3 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        for late in ["proc/5", "proc/6"] {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert_eq!(lines_in(&log), 3, "{late} still uses the desktop");
+            std::fs::remove_dir_all(home.join(late)).unwrap();
+        }
+        let mut log = std::fs::OpenOptions::new().append(true).open(log).unwrap();
+        writeln!(log, "late").unwrap();
         // `lines` stays open, as more could come.
         assert!(shell.wait().unwrap().success());
         let said = std::fs::read_to_string(home.join("log")).unwrap();
@@ -601,6 +547,7 @@ mod tests {
             Some("held"),
             "the desktop was in use to the end"
         );
+        assert_eq!(said.pop(), Some("late"));
         said.sort_unstable();
         assert_eq!(
             said,

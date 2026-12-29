@@ -204,6 +204,9 @@ extern "C" fn begin(startup: u64) -> ! {
         if let Err(e) = made.and_then(|_| app::prepare(&mut files, machine)) {
             fail(&format!("cannot prepare the app's folder ({e:?})"));
         }
+        if capabilities.open.is_some_and(|open| open.console.is_none()) {
+            let _ = app::begin_log(&mut files);
+        }
         if is_wine {
             if let Err(e) = wine::put_dialogs(&mut files, &WINE_DIALOGS) {
                 let _ = debug_write(&format!(
@@ -211,18 +214,6 @@ extern "C" fn begin(startup: u64) -> ! {
                 ));
             }
             if !wine::makes_windows(&args) {
-                // Only a new one gets it, with the number of the folder after Wine's version.
-                let given = startup.capability(places::WINDOWS);
-                if let Some(given) = given {
-                    let root = args.get(3).and_then(|root| str::from_utf8(root).ok());
-                    let Some(root) = number(root) else {
-                        fail("no folder to begin with");
-                    };
-                    let mut given = Disk::new(FileService(Endpoint(given)), root);
-                    if let Err(e) = wine::begin(&mut given, &mut files) {
-                        fail(&format!("cannot make a new C: ({e:?})"));
-                    }
-                }
                 prepare_wine(&mut files, colours, startup.capability("font-regular"));
             }
             wine_args = wine::arguments(&args, wine::colours(colours).is_some());
@@ -411,7 +402,8 @@ impl Runtime {
         self.host.finish();
         for number in self.process.unsupported() {
             if number != CLONE3 && !self.reported.contains(&number) {
-                let _ = debug_write(&format!("linux: system call {number} is not supported\n"));
+                let text = format!("linux: system call {number} is not supported\n");
+                self.host.note(&text);
             }
         }
         self.host.shared.member.end(status);
@@ -426,9 +418,8 @@ impl Runtime {
         self.finish(Status::Killed(signal));
         // Who started another program is told, and says so itself.
         if self.is_first() {
-            let _ = debug_write(&format!(
-                "linux: the program was ended by signal {signal}\n"
-            ));
+            let text = format!("linux: the program was ended by signal {signal}\n");
+            self.host.note(&text);
         }
         exit(SIGNALLED + signal)
     }

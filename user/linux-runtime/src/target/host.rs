@@ -6,6 +6,7 @@ use super::link::{Link, Shared};
 use super::network::Net;
 use super::threads::Threads;
 use super::{PAGE, SHARED, fail};
+use crate::app;
 use crate::files::Service;
 use crate::pages::{FilePages, Pages, State};
 use crate::protocol::{
@@ -578,7 +579,19 @@ impl Toren {
             return;
         };
         for output in &mut self.output {
-            let _ = show(open.console, &output.finish());
+            let text = output.finish();
+            let _ = show(open.console, &text);
+            if open.console.is_none() {
+                let _ = app::log(&mut self.shared, &text);
+            }
+        }
+    }
+
+    /// Say something about the program where what it writes itself goes.
+    pub fn note(&mut self, text: &str) {
+        let _ = debug_write(text);
+        if let Some(OpenCapabilities { console: None, .. }) = self.capabilities.open {
+            let _ = app::log(&mut self.shared, text);
         }
     }
 }
@@ -965,7 +978,12 @@ impl Host for Toren {
         };
         // At most three times as long as text for the console, whose limit is 4096 bytes in one piece.
         let data = data.get(..1024).unwrap_or(data);
-        show(open.console, &output.write(data)).map_err(host_error)?;
+        let text = output.write(data);
+        show(open.console, &text).map_err(host_error)?;
+        if open.console.is_none() {
+            // It is only for people who look for a fault: the program goes on without.
+            let _ = app::log(&mut self.shared, &text);
+        }
         Ok(data.len())
     }
 
