@@ -284,8 +284,10 @@ impl Threads {
 
     /// Whether the last thread in this place is gone, also for the kernel.
     fn is_gone(&self, i: usize) -> bool {
+        // Most places never had a thread. The kernel gives none of ours the number 0.
+        let number = self.known[i].number;
         PLACES[i].state.load(Ordering::Acquire) == FREE
-            && libtoren::thread_interrupt(self.known[i].number, NEVER).is_err()
+            && (number == 0 || libtoren::thread_interrupt(number, NEVER).is_err())
     }
 
     /// Let every other thread wipe its stack the next time that it has the lock ([`Threads::wipe_own_stack`]), and see to it
