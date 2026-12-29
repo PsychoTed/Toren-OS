@@ -371,15 +371,22 @@ computer, without Toren (`tools/driver-vm/try-graphics-stick.sh`). For each grap
 windows; whether Linux starts it; and whether Mesa draws 1920 × 1080 on it without a screen, how fast, and how long the copy to ordinary memory
 takes. A second NVIDIA card is then taken from its driver, reset and started again three times, as when a guest ends. The log goes to the stick. Every run has a log of its own.
 
-**First real card, 2026-12-28:** an RTX 2060 in an Asus GL504GV, whose screen is on its Intel unit. This is Linux alone, so it says nothing yet about the card
+**Real cards, 2026-12-28.** The first was an RTX 2060 in an Asus GL504GV, whose screen is on its Intel unit. This is Linux alone, so it says nothing yet about the card
 inside Toren. The figures are from a run **with the IOMMU on**; with it off they were the same within 2 percent.
 
 | Unit | Driver | Pictures a second | Drawing | Copy to ordinary memory |
 |---|---|---|---|---|
 | NVIDIA RTX 2060 (`10de:1f11`) | `nouveau`, NVK of Mesa 26.2.4 | 385 | 1.63 ms | 0.73 ms |
 | Intel UHD 630 (`8086:3e9b`) | `i915`, Mesa 26.2.4 | 25 | 38 ms | 1.99 ms |
+| NVIDIA GTX 1050 (`10de:1c8d`), in an Asus GL753VD | `nouveau`, NVK of Mesa 26.2.4 | 28 | 33 ms | 2.89 ms |
+| Intel HD 630 (`8086:591b`), in the same | `i915`, Mesa 26.2.4 | 26 | 36 ms | 1.90 ms |
+| AMD Radeon R2 (`1002:98e4`), in an HP 17-ak0xx with E2-9000e | `amdgpu`, RADV of Mesa 26.2.4 | 7 | 141 ms | 1.24 ms |
 
-No wrong pictures, and the IOMMU reported no forbidden access. In both runs the NVIDIA card was taken from its driver, reset and started again three times, in 2.2
+The GTX 1050 is no faster than the Intel unit beside it, because the open driver cannot raise its clock. It has no reset of its own and was reset through its port, three
+times of three. Linux turns the HP's IOMMU off, because the built-in unit flickers when it shows 4K out of ordinary memory with the IOMMU's delay
+([ADR-0071](adr/0071-graphics-sound-and-other-devices.md), source 15). That is about pictures and not about safety, so Toren leaves it on.
+
+For the RTX 2060: no wrong pictures, and the IOMMU reported no forbidden access. In both runs the NVIDIA card was taken from its driver, reset and started again three times, in 2.2
 to 2.4 s each, and drew as fast afterwards. The driver shut the card's own firmware down before each reset; **a guest that is killed will not, and that is not tried.**
 The card's four functions are alone in their IOMMU group, but for the port that they are behind. The driver found the card's own firmware in the card and did
 not need ACPI. The copy is faster than the 1 to 3 ms that ADR-0071 estimated.
@@ -395,9 +402,9 @@ From the source of Linux 6.18.70's `nouveau` and of Toren, not tried:
 | | Why | Where |
 |---|---|---|
 | Room for the memory windows | The RTX 2060 has 16, 256 and 32 MiB. The windows start at 0xe0000000 and `virtio` lies at 0xd0000000, so 256 MiB do not fit before the interrupt controllers | `vm-host` |
-| Large pages for windows and memory | Today every 4 KiB is an entry of its own, and the list of a 256 MiB window alone takes 1 MiB of the kernel's heap | kernel |
+| Large pages for windows and memory | **Built**, see below. With an entry for every 4 KiB, the list of a 256 MiB window alone took 1 MiB of the kernel's heap | kernel |
 | The page at 0x88000 of the registers | It mirrors the card's real configuration. A guest could turn off the card's MSI or move its windows there, so the kernel must keep that page, as it keeps an MSI-X table, and `vm-host` answer in its place. Whether the card's own firmware reads it another way is not known | both |
-| The card's own firmware (VBIOS) | `nouveau` looks for it in the card's registers first, and in ACPI on some laptops. The guest has no ACPI. The GL504GV's card has it in its registers; other laptops may not | nothing for the first card |
+| The card's own firmware (VBIOS) | `nouveau` looks for it in the card's registers first, and then in ACPI. The guest has no ACPI. The RTX 2060 has it in its registers. The GTX 1050 in the GL753VD does not: only ACPI has it there | nothing for the first card, `vm-host` for the second |
 | All functions of the card | Sound over HDMI and USB-C share its slot, and reset together with it. They are held and not lent. `xhci-driver` tries the USB-C one today, and fails (#333) | kernel |
 | 14 to 30 MB of firmware, 24 MB of Mesa | More than the guest's RAM disk should carry. The archive that Linux asks for files (`firmware`) exists | `vm-host` |
 
@@ -407,6 +414,10 @@ Games, video editing and language models need much, so the limits are lifted by 
 objects of 48 MiB each, fixed before it runs, below 4 GiB, and one CPU. **Proposed, not decided:**
 
 1. **2 MiB pages** in the nested tables and in the IOMMU's, both for memory and for windows. One GiB then takes 512 entries instead of 262144.
+   **Built.** The 64 MiB of today's guest take 5 tables. **Not for the memory of guests on many Intel CPUs:** there a guest that changes the size of a page that it
+   runs code from can stop the whole computer (CVE-2018-12207), so its memory keeps pages of 4 KiB unless the CPU says that it is not affected. The RTX 2060 laptop's
+   does not. Windows have no code and are not concerned, and neither is the IOMMU. Linux's way out, large pages without code that are split when code is run, can
+   come if the speed needs it.
 2. **Guest addresses above 4 GiB.** The low part stays as it is; windows and memory that comes later lie above.
 3. **The guest's own memory grows and shrinks with `virtio-mem`,** which Linux has a driver for. It starts small and asks for blocks. Giving back is the hard direction:
    the kernel takes a block from the CPU's nested tables and from the IOMMU, waits until both have confirmed, and only then is it free. A guest that does not let go is ended

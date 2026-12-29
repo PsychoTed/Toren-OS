@@ -4,6 +4,8 @@ const READ: u64 = 1 << 0;
 const WRITE: u64 = 1 << 1;
 const EXECUTE: u64 = 1 << 2;
 const WRITE_BACK: u64 = 6 << 3;
+/// An entry of the third level that is a page of 2 MiB itself, for both makers.
+const LARGE: u64 = 1 << 7;
 const ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
 
 use x86_vcpu::X86NestedPagingFormat;

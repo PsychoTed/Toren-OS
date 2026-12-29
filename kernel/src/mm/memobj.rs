@@ -218,10 +218,19 @@ impl MemObject {
             charge.fetch_sub(pages, Ordering::AcqRel);
             return Err(CreateError::NoMemory);
         }
-        for _ in 0..pages {
+        let mut looked = 0;
+        while frames.len() < pages as usize {
             // Somebody may end the program meanwhile: it gets no answer.
-            let page = if frames.len() % 4096 == 4095 && crate::process::ending() { None } else { promise.take() };
-            match page {
+            let ending = frames.len() - looked >= 4096 && {
+                looked = frames.len();
+                crate::process::ending()
+            };
+            // Large pages while there are any, for the page tables of virtual machines.
+            if !ending && let Some(phys) = promise.take_large() {
+                frames.extend((0..frame::LARGE_PAGE).map(|page| phys + page * super::PAGE_SIZE));
+                continue;
+            }
+            match if ending { None } else { promise.take() } {
                 // Zeroed by the allocator.
                 Some(page) => frames.push(page.into_raw()),
                 None => {
@@ -387,6 +396,13 @@ impl MemObject {
     /// The physical page `i` of the object.
     pub fn frame(&self, i: u64) -> u64 {
         self.frames[i as usize]
+    }
+
+    /// How many pages from page `i` on follow each other in memory.
+    #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+    pub fn row(&self, i: u64) -> u64 {
+        let rest = &self.frames[i as usize..];
+        1 + rest.windows(2).take_while(|pair| pair[1] == pair[0] + super::PAGE_SIZE).count() as u64
     }
 
     /// Is `phys` one of this object's pages?
