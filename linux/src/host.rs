@@ -112,6 +112,8 @@ pub struct Metadata {
     pub links: u32,
     /// Nanoseconds since 1970.
     pub modified: u64,
+    /// It lies where nothing can be changed, whatever its permissions are.
+    pub to_read: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
