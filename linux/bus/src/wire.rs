@@ -27,6 +27,7 @@ const REPLY_SERIAL: u8 = 5;
 const DESTINATION: u8 = 6;
 const SENDER: u8 = 7;
 const SIGNATURE: u8 = 8;
+const UNIX_FDS: u8 = 9;
 
 /// Reads values one after the other. `None` for what is not written as it should be.
 #[derive(Clone)]
@@ -263,6 +264,8 @@ pub struct Header {
     pub destination: Option<String>,
     pub sender: Option<String>,
     pub signature: String,
+    /// How many files came with it. They are not in the message, so [`Header::write`] does not say it.
+    pub files: u32,
 }
 
 /// How long the message is that starts with these bytes.
@@ -320,7 +323,10 @@ pub fn read(message: &[u8]) -> Option<(Header, &[u8])> {
                 header.signature = reader.signature()?.into();
                 continue;
             }
-            // The number of files is one of them: none come with a message here.
+            UNIX_FDS if kind == "u" => {
+                header.files = reader.u32()?;
+                continue;
+            }
             _ => {
                 let mut types = kind.as_bytes();
                 reader.skip(&mut types)?;

@@ -136,7 +136,7 @@ a shell in it. Not there: packet mode (`TIOCPKT`), and listing `/dev/pts`. `VTIM
 What a program does not have on the shell's own terminal yet:
 
 * a signal when the size of the terminal changes, and Ctrl+Z (both work in a terminal that a Linux program makes),
-* more than 128 threads (kernel item 7), and more than 32 processes for one shell,
+* more than 512 threads in one process, and more than 32 processes for one shell,
 * one step at a time: a program that sets the trap flag gets one `SIGTRAP`, and then runs on.
 
 Programs start others with `fork`, `vfork` and `execve`. In QEMU, BusyBox's `sh` runs scripts with pipelines, background jobs and
@@ -237,7 +237,8 @@ its own: it never waits for anything. It is written from the D-Bus specification
 Only the app's own processes are on it, so nothing outside the app can be reached through it, and it has no rules about who may do what. It differs from
 `dbus-daemon` in this:
 
-* It passes no open files from one program to another, and says so when a program asks.
+* It passes no open files from one program to another. A message with one is refused with an error (`NotSupported`). The portal takes the message and leaves the file. (The bus has to agree to files at
+  the start: if it does not, GLib ends a program as soon as that wants to send one. That is how Firefox ended when its download folder was opened.)
 * An answer to a call that nobody made goes nowhere.
 * It starts no services, and nobody sees what the others say to each other (`dbus-monitor`).
 * Of the portals it has two (`linux/bus/src/portal.rs`): the one that asks the user for files, and `org.freedesktop.portal.Settings`, which says whether the desktop is
@@ -245,8 +246,10 @@ Only the app's own processes are on it, so nothing outside the app can be reache
 * A program that leaves more than 8 MiB unread loses its connection, and no message is longer than 4 MiB.
 
 * A file that is removed or replaced while a program has it open stays until it is closed. Until then it
-  lies in `/config/unlinked`, which nobody can open, and which is emptied (except for the list of sockets below) when the disk is mounted.
-* Changes are visible to others at once, and are saved after at most a second or a megabyte, when
+  lies in `/config/unlinked`, which nobody can open, and which is emptied (except for the list of sockets below) after the disk is mounted.
+* A file of more than 64 MiB is gone at once when it is removed or replaced, but its room comes back little by little in
+  the background ([TFS.md](TFS.md), "Removing a large file").
+* Changes are visible to others at once, and are saved after at most a second or four megabytes, when
   another program changes something, or when the program asks (`fsync`). A power cut in between loses
   those changes, but not half of one. If saving fails, the program gets errors from then on.
 * A socket with a name is an empty file on the disk, and `tfs-server` keeps a list of which files are sockets, at most
@@ -310,7 +313,7 @@ a new flower for each click), `weston-smoke` (smoke that follows the mouse) and 
 
 None was tried on a real computer yet. They warn that there is no session bus (D-Bus), which only installed apps have, and no graphics card, and go on without. Known differences:
 
-* At most four windows of Linux programs at a time, all programs together. The next one is closed at once, and the terminal says why.
+* There is no fixed number of windows ([ADR-0074](adr/0074-the-memory-decides-how-many-windows.md)). One that there is no memory for is closed at once, and the terminal says why.
 * What is transparent is black.
 * A program that asks to draw its title bar itself, as many with GTK do, has only that one ([ADR-0070](adr/0070-apps-draw-their-own-header-the-system-is-gold.md)). Its choice counts until the
   window is on the screen. The corners and edges stay Toren's: the program hears that something is at all four edges (`tiled`). Which buttons are in the bar is up to

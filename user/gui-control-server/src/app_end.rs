@@ -7,6 +7,7 @@
 //! app only; the addresses stay in the kernel's event log (`log`).
 #![forbid(unsafe_code)]
 
+use crate::slots::Slots;
 use libtoren::ExitStatus;
 
 /// The notice's message: `{ $app }` is the app's menu label.
@@ -18,8 +19,6 @@ pub const TEXT_MAX: usize = 160;
 /// How long the notice shows.
 #[cfg_attr(test, allow(dead_code))]
 pub const NOTICE_NS: u64 = 6_000_000_000;
-/// Apps watched at once: one per window slot.
-pub const WATCHED: usize = 8;
 
 /// Whether an app that ended this way crashed (a normal exit, an error exit
 /// and a kill do not count).
@@ -56,28 +55,28 @@ pub fn text<'a>(template: &str, app: &str, buf: &'a mut [u8; TEXT_MAX]) -> &'a s
 /// The apps the desktop watches: a handle and the app's index in
 /// `apps::APPS`. `H` is the handle type (a test uses plain numbers).
 pub struct Watch<H> {
-    entries: [Option<(H, usize)>; WATCHED],
+    entries: Slots<Option<(H, usize)>>,
 }
 
 impl<H> Default for Watch<H> {
     fn default() -> Self {
         Self {
-            entries: [const { None }; WATCHED],
+            entries: Slots::new(),
         }
     }
 }
 
 impl<H> Watch<H> {
-    /// Keep `handle` for app `app`. Returns it back when all entries are in
-    /// use (the kernel admits four apps, so that does not happen).
+    /// Keep `handle` for app `app`. Returns it back when there is no memory
+    /// for one more.
     pub fn add(&mut self, handle: H, app: usize) -> Result<(), H> {
-        match self.entries.iter_mut().find(|e| e.is_none()) {
-            Some(free) => {
-                *free = Some((handle, app));
-                Ok(())
-            }
-            None => Err(handle),
+        let free = self.entries.iter().position(Option::is_none);
+        let free = free.unwrap_or(self.entries.len());
+        if self.entries.make_room(free + 1).is_err() {
+            return Err(handle);
         }
+        self.entries[free] = Some((handle, app));
+        Ok(())
     }
 
     /// Drop every app that has ended, as `status` reads it, and return the
@@ -88,7 +87,7 @@ impl<H> Watch<H> {
         mut status: impl FnMut(&H) -> Result<Option<ExitStatus>, libtoren::Error>,
     ) -> Option<usize> {
         let mut crashed = None;
-        for entry in &mut self.entries {
+        for entry in self.entries.iter_mut() {
             let Some((handle, app)) = entry else {
                 continue;
             };
@@ -184,11 +183,15 @@ mod tests {
     }
 
     #[test]
-    fn a_full_watch_gives_the_handle_back() {
+    fn many_apps_are_watched_and_an_ended_one_leaves_its_place() {
         let mut watch = Watch::default();
-        for n in 0..WATCHED {
+        for n in 0..100 {
             watch.add(n, n).unwrap();
         }
-        assert_eq!(watch.add(99, 0), Err(99));
+        let status = |h: &usize| Ok((*h < 50).then_some(ExitStatus::Exited(0)));
+        assert_eq!(watch.collect(status), None);
+        assert_eq!((watch.len(), watch.entries.len()), (50, 100));
+        watch.add(200, 7).unwrap();
+        assert_eq!((watch.len(), watch.entries.len()), (51, 100));
     }
 }

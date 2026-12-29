@@ -190,7 +190,7 @@ impl Locator {
 /// The settings in `toren/boot.conf` that the settings service may change, with a value that the kernel could take
 /// (`apply_boot_conf`): lower case letters and digits.
 fn conf_ok(key: &str, value: &str) -> bool {
-    matches!(key, "lang" | "keymap" | "cards")
+    matches!(key, "lang" | "keymap" | "cards" | "threads" | "barrier")
         && (1..=8).contains(&value.len())
         && value
             .bytes()
@@ -275,6 +275,10 @@ mod tests {
         }
         assert_eq!(conf_get(&file, "cards"), Some("all"));
         assert_eq!(conf_get(&file, "keymap"), Some("se"));
+        for (key, value) in [("threads", "shared"), ("barrier", "off")] {
+            file = conf_set(&file, key, value).unwrap();
+            assert_eq!(conf_get(&file, key), Some(value));
+        }
     }
 
     #[test]

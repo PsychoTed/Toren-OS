@@ -17,7 +17,7 @@ pub use ipc::{Endpoint, MAX_CAPS, Message, Notification, ReplyToken};
 #[cfg(any(target_os = "none", toren))]
 pub use sys::relocate;
 pub use sys::{
-    Access, INTERRUPTED, PANIC_EXIT_CODE, PANIC_TEXT_MAX, WINDOW_SPAN, display_info,
+    Access, INTERRUPTED, MAP_FOR_APPS, PANIC_EXIT_CODE, PANIC_TEXT_MAX, WINDOW_SPAN, display_info,
     end_with_fault, enter, give_up_syscalls, mem_make_code, mem_map, mem_map_filled, mem_map_lent,
     mem_map_object, mem_map_object_part, mem_map_to_lend, mem_protect, mem_read_only, mem_unmap,
     panic_exit, panic_text, syscall_redirect, thread_create, thread_exit, thread_interrupt,
@@ -75,15 +75,18 @@ pub mod flags {
     pub const ONCE: u32 = 2;
 }
 
-/// Number of handle slots in a process capability table (ABI.md).
-pub const CAPABILITY_SLOTS: usize = 1023;
+/// The most capabilities that an ordinary program can have (ABI.md).
+pub const CAPABILITY_SLOTS: usize = 4095;
+/// The same for a system service, which is all that a handle can name.
+pub const CAPABILITY_SLOTS_TRUSTED: usize = 0xffff;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Handle(u32);
 
 impl Handle {
     pub fn from_raw(value: u32) -> Result<Self, Error> {
-        if (1..=CAPABILITY_SLOTS as u32).contains(&(value & 0xffff)) {
+        // Every number but 0 can be one: how many there are is the kernel's to say.
+        if value & 0xffff != 0 {
             Ok(Self(value))
         } else {
             Err(Error::InvalidHandle)
@@ -264,6 +267,35 @@ pub fn unix_time_ns() -> Result<u64, Error> {
 /// for a time before this version of Toren or after 2099, or an `at` that has not been yet.
 pub fn wall_clock_set(clock: Handle, unix_ns: u64, at: u64) -> Result<(), Error> {
     call(58, [clock.0.into(), unix_ns, at, 0, 0, 0]).map(|_| ())
+}
+
+/// The choices of [`protection_set`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Protection {
+    /// One thread of each core works.
+    OneThread,
+    /// Two programs never share a core.
+    ProgramsApart,
+    /// Programs that have locked themselves in, and virtual machines, share a core with nothing.
+    Guard,
+    /// Anything may share a core.
+    Shared,
+    /// The barrier between programs (IBPB).
+    Barrier(bool),
+}
+
+/// Changes what programs are protected from, now (ABI `protection-set`, ADR-0075). When it returns, that holds on every core.
+/// `protection` is the capability of that name, which only the settings service has. `NotSupported` if the processor does not have
+/// it or does not say which threads share a core. `sys_info` shows what holds.
+pub fn protection_set(protection: Handle, choice: Protection) -> Result<(), Error> {
+    let (which, value) = match choice {
+        Protection::OneThread => (1, 1),
+        Protection::ProgramsApart => (1, 2),
+        Protection::Guard => (1, 3),
+        Protection::Shared => (1, 4),
+        Protection::Barrier(on) => (2, if on { 1 } else { 2 }),
+    };
+    call(65, [protection.0.into(), which, value, 0, 0, 0]).map(|_| ())
 }
 
 /// The time to stamp on files: [`unix_time_ns`], tried a few times while the RTC is busy, or 0

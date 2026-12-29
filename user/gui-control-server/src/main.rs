@@ -24,6 +24,10 @@ mod desktop_settings;
 #[cfg(any(test, all(target_os = "none", feature = "bundled-wallpaper")))]
 mod glass;
 #[cfg(target_os = "none")]
+mod heap;
+#[cfg(any(target_os = "none", test))]
+mod slots;
+#[cfg(target_os = "none")]
 mod theme;
 #[cfg(any(target_os = "none", test))]
 mod trusted_colors;
@@ -92,6 +96,8 @@ mod window_switch;
 
 #[cfg(any(target_os = "none", test))]
 mod power_view;
+#[cfg(any(target_os = "none", test))]
+mod protect_view;
 #[cfg(any(target_os = "none", test))]
 mod rounded;
 #[cfg(any(target_os = "none", test))]
@@ -162,6 +168,12 @@ mod linux;
 #[cfg(any(target_os = "none", test))]
 mod title;
 
+/// More windows than this cannot be, however much memory there is: each takes up to eight of the 65,535 capabilities that
+/// one program's handles can name, and the rest of the desktop needs some (ADR-0074). The computer's memory and the number of
+/// programs end it long before.
+#[cfg(target_os = "none")]
+const MOST_WINDOWS: usize = (libtoren::CAPABILITY_SLOTS_TRUSTED - 512) / 8;
+
 #[cfg(target_os = "none")]
 mod target {
     use super::compositor::{Client, Compositor, CopyResult, PixelTransport, ProgramKind, Wish};
@@ -182,12 +194,16 @@ mod target {
     use super::launcher::{Menu, MenuAction};
     use super::picker::Step;
     use super::pixels::{BYTES, DAMAGE, Pixels, ROW};
-    use super::placement::{Action, Frame, HEIGHT, Placement, Point, Refit, Side, TITLE, WIDTH};
+    use super::placement::{
+        Action, FIRST_ROOM, Frame, HEIGHT, Mark, Placement, Point, Refit, Side, TITLE, WIDTH,
+    };
     use super::pointer::{At, Deliveries};
     use super::power_view::{Controls, TrustedAction, buttons};
+    use super::protect_view;
     use super::rect::Rect;
     use super::sak::KeyEvent;
     use super::secure_places::{self as places, Places, Question};
+    use super::slots::{NoRoom, Slots};
     use super::theme::palette;
     use super::tray::Item as TrayItem;
     use super::trial_view::Answer;
@@ -201,6 +217,7 @@ mod target {
     use super::wifi_worker::Worker as WifiWorker;
     use super::window_store::WindowStore;
     use core::cell::Cell;
+    use core::sync::atomic::{AtomicUsize, Ordering};
     use libtoren::{
         Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, ReplyToken,
         clock_get, debug_write, input_bind, input_read, rights, startup::Startup,
@@ -215,6 +232,7 @@ mod target {
     };
     use toren_keymap::Layout;
     use toren_settings::AutoHide as AutoHideMode;
+    use toren_settings::Changes;
     use toren_settings::Component::{
         AppsButton as AppsId, Clock as ClockId, Dock as DockId, Tray as TrayId,
     };
@@ -268,6 +286,7 @@ mod target {
         // SAFETY: sole compositor entry owns the IPC connection slots.
         let connections = &raw mut CONNECTIONS;
         let connections = unsafe { &mut *connections };
+        connections.make_room(FIRST_ROOM).map_err(Error::from)?;
         let input = connect_clients(&start, connections)?;
         let power = start.capability("power");
         // `--managed`, and the keyboard layout of the boot (as an app gets it).
@@ -318,10 +337,10 @@ mod target {
             displays: display.as_slice(),
             snapshot,
             windows,
-            visible: [WindowView::Normal; 8],
+            visible: Slots::new(),
             managed,
-            store: managed_desktop.then(WindowStore::default),
-            drawn: [Drawn::default(); 8],
+            store: managed_desktop.then(WindowStore::new),
+            drawn: Slots::new(),
             launcher: launcher.is_some(),
             #[cfg(feature = "test-latency")]
             meter: super::latency::Meter::new(),
@@ -351,7 +370,9 @@ mod target {
             .managed
             .is_some()
             .then(|| start.capability("tfs-unlock"))
-            .flatten();
+            .flatten()
+            // What the same password allows besides (ADR-0028).
+            .map(|files| (files, start.capability("settings-desktop")));
         let installed = pixels
             .managed
             .is_some()
@@ -463,9 +484,9 @@ mod target {
             layout,
             drawn_pointer: None,
             desktop,
-            titles: [None; 8],
-            pending_titles: [None; 8],
-            title_after: [0; 8],
+            titles: Slots::new(),
+            pending_titles: Slots::new(),
+            title_after: Slots::new(),
             menu: launcher.map(|_| {
                 let mut menu = Menu::new(power.is_some());
                 menu.autohide = autohide;
@@ -478,7 +499,7 @@ mod target {
             start_ticket: 0,
             start_opens: false,
             document: None,
-            started_from: [None; 8],
+            started_from: Slots::new(),
             command_windows: CommandWindows::default(),
             commands: 0,
             launch: None,
@@ -491,15 +512,16 @@ mod target {
             trial: None,
             pointer: super::pointer::Route::default(),
             guard: super::dialog_guard::DialogGuard::default(),
-            wishes: [None; 8],
+            wishes: Slots::new(),
             fullscreen_note: Default::default(),
             swallowed: 0,
-            uses_escape: [false; 8],
-            refit: 0,
+            uses_escape: Slots::new(),
+            refit: Slots::new(),
             autohide_deadline: None,
-            trusted: 0,
+            trusted: Slots::new(),
             veiled: false,
-            linux: 0,
+            linux: Slots::new(),
+            unshown: None,
             wifi: WifiPanel::new(start.capability("wifi").is_some()),
             wifi_drawn: None,
             volume: VolumePanel::new(),
@@ -558,11 +580,42 @@ mod target {
         }
     }
 
+    /// The windows' clients, by slot.
+    type Connections = Slots<Option<Connection>>;
+
+    /// A call that is answered when there is an event.
+    struct WaitingCall {
+        token: ReplyToken,
+        _place: WaitingPlace,
+    }
+
+    /// The kernel lets a process hold 16 calls unanswered, and takes no new one from anybody beyond that. So only a few
+    /// may wait. The toolkits' programs sleep on a notification of their own instead (`SelectWake`).
+    struct WaitingPlace;
+
+    static WAITING: AtomicUsize = AtomicUsize::new(0);
+
+    impl WaitingPlace {
+        const MOST: usize = 8;
+
+        fn take() -> Option<Self> {
+            let more = |count| (count < Self::MOST).then_some(count + 1);
+            let taken = WAITING.try_update(Ordering::Relaxed, Ordering::Relaxed, more);
+            taken.ok().map(|_| Self)
+        }
+    }
+
+    impl Drop for WaitingPlace {
+        fn drop(&mut self) {
+            WAITING.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
     struct Connection {
         _handle: OwnedHandle,
         endpoint: Endpoint,
         client: Client,
-        waiting: Option<ReplyToken>,
+        waiting: Option<WaitingCall>,
         /// A powerbox dialog window: the serial of the pick it shows.
         dialog: Option<u64>,
     }
@@ -600,10 +653,10 @@ mod target {
     }
 
     fn serve(
-        connections: &mut [Option<Connection>],
+        connections: &mut Connections,
         input: Option<Handle>,
         (launcher, installed): (Option<Endpoint>, Option<Handle>),
-        (power, files, layout): (Option<Handle>, Option<Handle>, Layout),
+        (power, files, layout): (Option<Handle>, Option<UnlockWays>, Layout),
         [settings, wifi, sound]: [Option<Handle>; 3],
         [powerbox, windows]: [Option<OwnedHandle>; 2],
         pixels: &mut NativePixels<'_>,
@@ -678,6 +731,12 @@ mod target {
         {
             managed.wifi = WifiPanel::new(false);
         }
+        // SAFETY: The one server invocation owns this registry for the
+        // lifetime of the process. Keep it off the four-page user stack.
+        let compositor = &raw mut COMPOSITOR;
+        let compositor = unsafe { &mut *compositor };
+        // Before the first picture, which goes through the places of the layout.
+        make_tables(FIRST_ROOM, compositor, pixels).map_err(Error::from)?;
         if let Some(display) = pixels.displays.first() {
             // Draw every component at its saved place, once the layout and
             // the windows are known.
@@ -690,10 +749,7 @@ mod target {
             pixels.repaint_managed(managed.desktop.apps_rect())?;
             let _ = debug_write("gui-launcher: ready\n");
         }
-        // SAFETY: The one server invocation owns this registry for the
-        // lifetime of the process. Keep it off the four-page user stack.
-        let compositor = &raw mut COMPOSITOR;
-        let mut service = (unsafe { &mut *compositor }, pixels);
+        let mut service = (compositor, pixels);
         service.0.picker().set_can_start(installed.is_some());
         let has_menu = service.1.managed.as_ref().is_some_and(|m| m.menu.is_some());
         // Until there is a list of them.
@@ -726,8 +782,8 @@ mod target {
         let trusted = Cell::new(false);
         let mut trusted_power = TrustedPower::new(power, service.1.managed.is_some());
         trusted_power.layout = layout;
-        trusted_power.files = files.and_then(|files| {
-            let worker = UnlockWorker::start(files, notification);
+        trusted_power.files = files.and_then(|(files, settings)| {
+            let worker = UnlockWorker::start(files, settings, notification);
             if worker.is_err() {
                 let _ = debug_write("gui-control-server: no unlock of system files (worker)\n");
             }
@@ -742,7 +798,7 @@ mod target {
             if let Some(connection) = connection {
                 connection
                     .endpoint
-                    .bind(Some((notification, endpoint_bit(index)?)))?;
+                    .bind(Some((notification, endpoint_bit(index))))?;
             }
         }
         if let Some(handle) = input {
@@ -875,14 +931,13 @@ mod target {
                     && let Some(windows) = &windows
                 {
                     let commands = commands.as_ref();
-                    let picker = compositor.picker();
                     let paint = !trusted.get();
                     open_linux_windows(
                         windows,
                         commands,
                         slots,
                         pixels,
-                        picker,
+                        compositor,
                         notification,
                         paint,
                     )?;
@@ -892,7 +947,7 @@ mod target {
                             None,
                             slots,
                             pixels,
-                            picker,
+                            compositor,
                             notification,
                             paint,
                         )?;
@@ -905,14 +960,9 @@ mod target {
                     // The shared wait services input before dispatching client
                     // requests, including frame submissions, in this pass.
                     let old_components = pixels.managed.as_deref().map(Managed::component_rects);
-                    let mut shown = pixels.visible;
-                    let previous = pixels.managed.as_ref().map(|managed| {
-                        (
-                            core::array::from_fn(|slot| managed.layout.origin(slot)),
-                            managed.layout.focus(),
-                            managed.layout.order(),
-                        )
-                    });
+                    // The window whose question a key has answered: it is not on the screen any more.
+                    let mut answered = None;
+                    let previous = pixels.managed.as_mut().map(|m| m.layout.mark());
                     let title_before = pixels.managed.as_ref().and_then(|m| m.title_hover());
                     let dock_before = pixels
                         .managed
@@ -1118,9 +1168,9 @@ mod target {
                                         compositor,
                                         &mut selected,
                                         &mut window_serial,
-                                        key,
-                                        held,
-                                        &mut shown,
+                                        (key, held),
+                                        &pixels.visible,
+                                        &mut answered,
                                     )?;
                                 }
                             }
@@ -1299,6 +1349,19 @@ mod target {
                                                         .map_or(Entry::App(app), Entry::Window)
                                                 }),
                                             };
+                                            // One click after another goes through a group.
+                                            let entry = match entry {
+                                                Some(Entry::Group(front))
+                                                    if managed.layout.focus() == Some(front) =>
+                                                {
+                                                    let (desktop, layout) =
+                                                        (&managed.desktop, &managed.layout);
+                                                    Some(Entry::Group(
+                                                        desktop.next_of_group(layout, front),
+                                                    ))
+                                                }
+                                                entry => entry,
+                                            };
                                             match entry {
                                                 Some(Entry::App(index)) => {
                                                     menu_action = Some(MenuAction::Launch {
@@ -1306,9 +1369,14 @@ mod target {
                                                         place: "",
                                                     });
                                                 }
-                                                Some(Entry::Window(slot)) => {
+                                                Some(
+                                                    shown @ (Entry::Window(slot)
+                                                    | Entry::Group(slot)),
+                                                ) => {
                                                     let old_focus = managed.layout.focus();
-                                                    if performance.is_none() {
+                                                    if shown == Entry::Group(slot) {
+                                                        managed.layout.focus_window(slot);
+                                                    } else if performance.is_none() {
                                                         managed.layout.toggle_window(slot);
                                                     } else if managed.layout.has_window(slot) {
                                                         managed.layout.focus_window(slot);
@@ -1481,9 +1549,9 @@ mod target {
                     }
                     if pointer_changed
                         && !trusted.get()
-                        && let Some((origins, focus, order)) = previous
+                        && let Some(before) = previous
                     {
-                        pixels.repaint_pointer_damage(origins, focus, order)?;
+                        pixels.repaint_pointer_damage(before)?;
                         if let Some((old, new)) = old_components
                             .zip(pixels.managed.as_deref().map(Managed::component_rects))
                             && old != new
@@ -1620,13 +1688,12 @@ mod target {
                         }
                         if let Some(MenuAction::Launch { index, place }) = menu_action
                             && let Some(worker) = worker.as_mut()
-                            && let Some(slot) = super::launcher::launch_slot(index, |slot| {
-                                slots.get(slot).is_some_and(Option::is_none)
-                            })
                         {
                             // A pending launch already represents the same action.
-                            match worker.submit(index) {
-                                Ok(()) => {
+                            let slot = free_slot(For::App(index), slots, compositor, pixels);
+                            match slot.map(|slot| (slot, worker.submit(index))) {
+                                None => pixels.say_no_memory(!trusted.get())?,
+                                Some((slot, Ok(()))) => {
                                     if let Some(managed) = pixels.managed.as_deref_mut() {
                                         managed.launch_focus.start();
                                         managed.launch = Some(slot);
@@ -1634,7 +1701,7 @@ mod target {
                                         managed.launch_place = place;
                                     }
                                 }
-                                Err(Error::WouldBlock) => {
+                                Some((_, Err(Error::WouldBlock))) => {
                                     // The second click of a double click.
                                     if let Some(managed) = pixels.managed.as_deref_mut()
                                         && managed.launch.is_some()
@@ -1643,7 +1710,7 @@ mod target {
                                         managed.launch_focus.start();
                                     }
                                 }
-                                Err(error) => return Err(error.into()),
+                                Some((_, Err(error))) => return Err(error.into()),
                             }
                         }
                     }
@@ -1683,27 +1750,26 @@ mod target {
                 // Start Toren's app for its type. While another
                 // app starts, it waits.
                 if let Some((Step::Start(index), _)) = compositor.picker().opening()
-                    && let Some(managed) = pixels.managed.as_deref_mut()
-                    && managed.launch.is_none()
+                    && pixels.managed.as_ref().is_some_and(|m| m.launch.is_none())
                 {
-                    let slot = super::launcher::launch_slot(index as u32, |slot| {
-                        slots.get(slot).is_some_and(Option::is_none)
-                    });
-                    match (worker.as_mut(), slot) {
-                        (Some(worker), Some(slot)) => match worker.submit(index as u32) {
-                            Ok(()) => {
-                                managed.launch_focus.start();
-                                managed.launch = Some(slot);
-                                managed.launch_app = index as u32;
-                                managed.launch_place = "";
-                                managed.launch_opens = true;
+                    let slot = free_slot(For::App(index as u32), slots, compositor, pixels);
+                    match (worker.as_mut(), slot, pixels.managed.as_deref_mut()) {
+                        (Some(worker), Some(slot), Some(managed)) => {
+                            match worker.submit(index as u32) {
+                                Ok(()) => {
+                                    managed.launch_focus.start();
+                                    managed.launch = Some(slot);
+                                    managed.launch_app = index as u32;
+                                    managed.launch_place = "";
+                                    managed.launch_opens = true;
+                                }
+                                Err(Error::WouldBlock) => {}
+                                Err(error) => return Err(error.into()),
                             }
-                            Err(Error::WouldBlock) => {}
-                            Err(error) => return Err(error.into()),
-                        },
+                        }
                         _ => {
                             compositor.picker().cancel_opening();
-                            let _ = debug_write("gui-launcher: no room to open a file\n");
+                            pixels.say_no_memory(!trusted.get())?;
                         }
                     }
                 }
@@ -1778,12 +1844,13 @@ mod target {
                         && let Some(slot) = slot
                     {
                         let mut process = None;
-                        let connection = result.and_then(|(handle, watch)| {
+                        let no_memory = matches!(result, Err(Error::NoMemory));
+                        let connection = result.ok().and_then(|(handle, watch)| {
                             process = watch;
                             let extent = pixels.managed.as_ref()?.layout.extent(slot);
                             let connection =
                                 Connection::with_extent(handle, slot as u64, extent).ok()?;
-                            let bit = endpoint_bit(slot).ok()?;
+                            let bit = endpoint_bit(slot);
                             connection.endpoint.bind(Some((notification, bit))).ok()?;
                             Some((connection, bit))
                         });
@@ -1831,6 +1898,9 @@ mod target {
                                 managed.launch_focus.cancel();
                             }
                             let _ = debug_write("gui-launcher: app start unavailable\n");
+                            if no_memory {
+                                pixels.say_no_memory(true)?;
+                            }
                         }
                     }
                     if opens {
@@ -1927,7 +1997,7 @@ mod target {
                                 && let Some(managed) = pixels.managed.as_deref_mut()
                             {
                                 let opens = managed.start_opens;
-                                let has_window = managed.started.windows(latest.as_str()) != 0;
+                                let has_window = managed.started.has_window(latest.as_str());
                                 let before = managed.started.ran_before();
                                 managed.start_note.passed(before.filter(|_| !has_window));
                                 match before {
@@ -2014,9 +2084,7 @@ mod target {
                 if left_trusted {
                     // Calls that arrived behind the view were left waiting,
                     // and their notifications are used up.
-                    for index in 0..slots.len() {
-                        bits |= endpoint_bit(index)?;
-                    }
+                    bits |= !RESERVED;
                     #[cfg(feature = "test-trace")]
                     let _ = debug_write("gui-control-server: secure attention left\n");
                 }
@@ -2024,7 +2092,7 @@ mod target {
                     if let Some(managed) = pixels.managed.as_deref() {
                         tell_scale(managed, slots, compositor, &mut window_serial)?;
                     }
-                    for slot in 0..slots.len().min(8) {
+                    for slot in 0..slots.len() {
                         let Some(managed) = pixels.managed.as_deref_mut() else {
                             break;
                         };
@@ -2050,10 +2118,9 @@ mod target {
                             }
                             Some(Wish::Action(WindowAction::Minimize)) => {
                                 let layout = &mut managed.layout;
-                                let origins = core::array::from_fn(|slot| layout.origin(slot));
-                                let (focus, order) = (layout.focus(), layout.order());
+                                let before = layout.mark();
                                 layout.minimize(slot);
-                                if !layout.minimized(slot) || focus != Some(slot) {
+                                if !layout.minimized(slot) || before.focus != Some(slot) {
                                     continue;
                                 }
                                 selected = usize::MAX;
@@ -2061,7 +2128,7 @@ mod target {
                                 if let Some(connection) = &mut slots[slot] {
                                     connection.client.clear_keys();
                                 }
-                                pixels.repaint_pointer_damage(origins, focus, order)?;
+                                pixels.repaint_pointer_damage(before)?;
                                 pixels.sync_dock()?;
                             }
                         }
@@ -2084,40 +2151,9 @@ mod target {
                 // Auto-hide (issue #491): refit maximized windows after the
                 // setting changed, then hide or reveal the components.
                 if !trusted.get() {
-                    // Moved windows (one per slot), then the components.
-                    let mut damage: [Option<Rect>; 14] = [None; 14];
+                    refit_windows(slots, compositor, pixels, &mut window_serial)?;
+                    let mut components = None;
                     if let Some(managed) = pixels.managed.as_deref_mut() {
-                        let count = slots.len().min(8);
-                        for (slot, moved) in damage[..count].iter_mut().enumerate() {
-                            if managed.refit & (1 << slot) == 0 {
-                                continue;
-                            }
-                            match managed.layout.refit_maximized(slot) {
-                                Refit::Later => continue,
-                                Refit::Done => {}
-                                Refit::Moved(old) => {
-                                    // The old frame and the new one.
-                                    let Rect(x, y, w, h) = Rect(
-                                        old.origin.0,
-                                        old.origin.1,
-                                        old.extent.0,
-                                        old.extent.1 + TITLE,
-                                    );
-                                    let top = managed.layout.origin(slot).map_or(y, |p| p.1.min(y));
-                                    *moved = Some(Rect(x, top, w, h + (y - top)));
-                                }
-                                Refit::Configure(frame) => request_frame(
-                                    managed,
-                                    slots,
-                                    compositor,
-                                    &mut window_serial,
-                                    slot,
-                                    frame,
-                                    WindowState::Maximized,
-                                )?,
-                            }
-                            managed.refit &= !(1 << slot);
-                        }
                         let menu_open = managed.menu.as_ref().is_some_and(|menu| menu.visible);
                         let maximized = managed.layout.maximized_top();
                         let (rects, deadline) = managed.desktop.sync_autohide(
@@ -2127,18 +2163,15 @@ mod target {
                             clock_get()?,
                         );
                         managed.autohide_deadline = deadline;
-                        if let Some(rects) = rects {
-                            for (target, rect) in damage[8..].iter_mut().zip(rects) {
-                                *target = Some(rect);
-                            }
-                        }
+                        components = rects;
                     }
-                    for rect in damage.into_iter().flatten() {
+                    for rect in components.into_iter().flatten() {
                         if rect.2 != 0 && rect.3 != 0 {
                             pixels.repaint_managed(rect)?;
                         }
                     }
                 }
+                close_unshown(slots, compositor, pixels, !trusted.get())?;
                 if !trusted.get() {
                     let now = clock_get()?;
                     // The focus also moves without input: to a started app's
@@ -2166,7 +2199,7 @@ mod target {
                             connection.client.expire(now);
                             pixels.sync(&connection.client)?;
                             if connection.wait_ready(compositor) {
-                                bits |= endpoint_bit(index)?;
+                                bits |= endpoint_bit(index);
                             }
                         }
                     }
@@ -2219,6 +2252,154 @@ mod target {
         }
     }
 
+    /// What a new window is for.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum For {
+        /// One of Toren's own apps, by launch index.
+        App(u32),
+        /// A Linux or Windows program.
+        Program,
+        /// The powerbox's dialog.
+        Dialog,
+    }
+
+    /// When there are too few slots, so many more are made.
+    const MORE_SLOTS: usize = 8;
+
+    /// A free slot for a new window, in tables that have room for it. There are as many as the computer has memory for
+    /// (ADR-0074). `None`: it has none for one more.
+    ///
+    /// The terminal pinned in the dock takes slot 0 while it is free. Other apps take the first one after it and all
+    /// other windows the last one. A program's window leaves one, so that a system dialog can always open.
+    fn free_slot(
+        purpose: For,
+        slots: &mut Connections,
+        compositor: &mut Compositor<OwnedHandle>,
+        pixels: &mut NativePixels<'_>,
+    ) -> Option<usize> {
+        // One that a launch in progress has.
+        let reserved = pixels.managed.as_ref()?.launch;
+        let is_free =
+            |slots: &Connections, slot: usize| slots[slot].is_none() && reserved != Some(slot);
+        if purpose == For::App(0) && is_free(slots, 0) {
+            return Some(0);
+        }
+        let kept = usize::from(purpose != For::Dialog);
+        let free = (1..slots.len()).filter(|&slot| is_free(slots, slot));
+        if free.count() <= kept {
+            let count = (slots.len() + MORE_SLOTS).min(super::MOST_WINDOWS);
+            let has_room = purpose == For::Dialog || pixels.has_room_for_dialog();
+            if count == slots.len()
+                || !has_room
+                || make_tables(count, compositor, pixels).is_err()
+                || slots.make_room(count).is_err()
+            {
+                return None;
+            }
+        }
+        let mut free = (1..slots.len()).filter(|&slot| is_free(slots, slot));
+        match purpose {
+            For::App(_) => free.next(),
+            For::Program | For::Dialog => free.next_back(),
+        }
+    }
+
+    /// Have room for this many windows in every table but that of the connections, which comes last: whatever goes
+    /// through the windows does so by those or by the layout, and finds them in all others. Without memory there may be
+    /// more room in some than in others, which the next try uses.
+    fn make_tables(
+        windows: usize,
+        compositor: &mut Compositor<OwnedHandle>,
+        pixels: &mut NativePixels<'_>,
+    ) -> Result<(), NoRoom> {
+        compositor.make_room(windows)?;
+        pixels.drawn.make_room(windows)?;
+        pixels
+            .visible
+            .make_room_with(windows, || WindowView::Normal)?;
+        if let Some(store) = pixels.store.as_mut() {
+            store.make_room(windows)?;
+        }
+        match pixels.managed.as_deref_mut() {
+            Some(managed) => managed.make_room(windows),
+            None => Ok(()),
+        }
+    }
+
+    /// The two ends of a new window: the compositor's, and the program's. The compositor keeps only the receive side, so
+    /// the window closes when the program drops its end.
+    fn window_ends() -> Result<(OwnedHandle, OwnedHandle), Error> {
+        let root = Endpoint::create()?;
+        let receiver = root.handle().derive(rights::RECEIVE, 0)?;
+        let sender = root
+            .handle()
+            .derive(rights::SEND | rights::GRANT, libtoren::flags::TRANSFERABLE)?;
+        Ok((receiver, sender))
+    }
+
+    /// Close the window that there was no memory to show, as if the user had, and say why: the program would run on with
+    /// nothing to be seen of it.
+    fn close_unshown(
+        slots: &mut Connections,
+        compositor: &mut Compositor<OwnedHandle>,
+        pixels: &mut NativePixels<'_>,
+        paint: bool,
+    ) -> Result<(), Error> {
+        let managed = pixels.managed.as_deref_mut();
+        let Some(slot) = managed.and_then(|managed| managed.unshown.take()) else {
+            return Ok(());
+        };
+        if let Some(connection) = slots[slot].take() {
+            let _ = connection.endpoint.bind(None);
+            compositor.disconnect(connection.client);
+            pixels.show(slot, WindowView::Closed)?;
+        }
+        pixels.say_no_memory(paint)
+    }
+
+    /// Bring maximized windows to the maximized frame after `desktop.autohide` changed.
+    fn refit_windows(
+        slots: &mut [Option<Connection>],
+        compositor: &mut Compositor<OwnedHandle>,
+        pixels: &mut NativePixels<'_>,
+        window_serial: &mut u64,
+    ) -> Result<(), Error> {
+        for slot in 0..slots.len() {
+            let Some(managed) = pixels.managed.as_deref_mut() else {
+                return Ok(());
+            };
+            if !managed.refit[slot] {
+                continue;
+            }
+            let refit = managed.layout.refit_maximized(slot);
+            managed.refit[slot] = refit == Refit::Later;
+            match refit {
+                Refit::Later | Refit::Done => {}
+                Refit::Moved(old) => {
+                    // The old frame and the new one.
+                    let Rect(x, y, w, h) = Rect(
+                        old.origin.0,
+                        old.origin.1,
+                        old.extent.0,
+                        old.extent.1 + TITLE,
+                    );
+                    let top = managed.layout.origin(slot).map_or(y, |p| p.1.min(y));
+                    pixels.repaint_managed(Rect(x, top, w, h + (y - top)))?;
+                }
+                Refit::Configure(frame) => request_frame(
+                    managed,
+                    slots,
+                    compositor,
+                    window_serial,
+                    slot,
+                    frame,
+                    WindowState::Maximized,
+                )?,
+            }
+        }
+        Ok(())
+    }
+
     /// The compositor's end of the powerbox link (ADR-0037).
     struct PowerboxLink {
         endpoint: OwnedHandle,
@@ -2251,7 +2432,7 @@ mod target {
     /// dialog windows it opened, so their first calls are served.
     fn serve_powerbox(
         link: &mut Option<PowerboxLink>,
-        slots: &mut [Option<Connection>],
+        slots: &mut Connections,
         compositor: &mut Compositor<OwnedHandle>,
         pixels: &mut NativePixels<'_>,
         notification: Notification,
@@ -2416,12 +2597,11 @@ mod target {
         if current.waiting.is_none() {
             return Ok(0);
         }
-        // A dialog or page window takes a free slot, never the terminal's
-        // pinned slot 0 nor the one a launch in progress reserved.
-        let reserved = pixels.managed.as_ref().and_then(|m| m.launch);
-        let free = (1..slots.len())
-            .rev()
-            .find(|&slot| slots[slot].is_none() && reserved != Some(slot));
+        // A pick may wait here for a window to close.
+        if !compositor.picker().waits() {
+            return Ok(0);
+        }
+        let free = free_slot(For::Dialog, slots, compositor, pixels);
         let picker = compositor.picker();
         let (event_job, page) = match picker.next_undispatched(free.is_some()) {
             Some(job) => (Some(job), None),
@@ -2438,15 +2618,15 @@ mod target {
         };
         // The compositor keeps only the receive side, so the window closes
         // when the powerbox drops its end.
-        let ends = if window {
-            let root = Endpoint::create()?;
-            let receiver = root.handle().derive(rights::RECEIVE, 0)?;
-            let sender = root
-                .handle()
-                .derive(rights::SEND | rights::GRANT, libtoren::flags::TRANSFERABLE)?;
-            Some((receiver, sender))
-        } else {
-            None
+        let ends = match window.then(window_ends).transpose() {
+            Ok(ends) => ends,
+            Err(_) => {
+                if let Some(job) = &event_job {
+                    let _ =
+                        compositor.pick_ended(job.serial, toren_gui_proto::PickEnd::Unavailable);
+                }
+                return Ok(0);
+            }
         };
         let len = match (&event_job, &page) {
             (Some(job), _) => {
@@ -2522,7 +2702,7 @@ mod target {
         let mut connection =
             Connection::with_extent(receiver, slot as u64, managed.layout.extent(slot))?;
         connection.dialog = event_job.map(|job| job.serial);
-        let bit = endpoint_bit(slot)?;
+        let bit = endpoint_bit(slot);
         connection.endpoint.bind(Some((notification, bit)))?;
         // A pick's dialog is modal for its window; a page for the window
         // whose title bar opened it, or on its own from the Settings menu.
@@ -2532,7 +2712,10 @@ mod target {
             (None, None) => None,
         };
         managed.layout.set_modal(slot, parent);
-        managed.trusted |= 1 << slot;
+        managed.trusted[slot] = true;
+        if let Some(store) = pixels.store.as_mut() {
+            store.set_system(slot);
+        }
         if let Some(job) = &event_job {
             compositor.picker().set_dialog(job.serial, slot as u64);
         }
@@ -2616,9 +2799,9 @@ mod target {
     fn open_linux_windows(
         windows: &OwnedHandle,
         commands: Option<&OwnedHandle>,
-        slots: &mut [Option<Connection>],
+        slots: &mut Connections,
         pixels: &mut NativePixels<'_>,
-        picker: &mut super::picker::Picker,
+        compositor: &mut Compositor<OwnedHandle>,
         notification: Notification,
         paint: bool,
     ) -> Result<(), Error> {
@@ -2675,7 +2858,7 @@ mod target {
             }
             if request == Ok(Request::Ended) && ticket != 0 {
                 let app = super::picker::AppIdentity::installed(ticket);
-                picker.app_exited(app.instance);
+                compositor.picker().app_exited(app.instance);
                 managed.started.ended(ticket);
                 managed.start_note.ended(ticket, clock_get()?);
             }
@@ -2684,30 +2867,31 @@ mod target {
                 refused = Some(ticket);
                 continue;
             }
-            let reserved = managed.launch;
-            let slot = super::linux::free_slot(managed.linux, |slot| {
-                slots.get(slot).is_some_and(Option::is_none) && reserved != Some(slot)
-            });
-            let Some(slot) = slot.filter(|_| request == Ok(Request::Open)) else {
+            if request != Ok(Request::Open) {
                 let _ = token.reply(reply);
                 continue;
+            }
+            // What cannot be had for one window is that window's trouble alone.
+            let slot = free_slot(For::Program, slots, compositor, pixels);
+            let Some((slot, (receiver, sender))) = slot.zip(window_ends().ok()) else {
+                let _ = token.reply(reply);
+                pixels.say_no_memory(paint)?;
+                continue;
             };
-            let root = Endpoint::create()?;
-            let receiver = root.handle().derive(rights::RECEIVE, 0)?;
-            let sender = root
-                .handle()
-                .derive(rights::SEND | rights::GRANT, libtoren::flags::TRANSFERABLE)?;
             reply.push_cap(sender.handle())?;
             if token.reply(reply).is_err() {
                 continue;
             }
             // It moved with the reply.
             core::mem::forget(sender);
+            let Some(managed) = pixels.managed.as_deref_mut() else {
+                return Ok(());
+            };
             let extent = managed.layout.extent(slot);
             let mut connection = Connection::with_extent(receiver, slot as u64, extent)?;
-            let bit = endpoint_bit(slot)?;
+            let bit = endpoint_bit(slot);
             connection.endpoint.bind(Some((notification, bit)))?;
-            managed.linux |= 1 << slot;
+            managed.linux[slot] = true;
             managed.started_from[slot] = managed.launch_focus.opened(ticket, slot);
             managed.command_windows.opened(ticket, slot);
             managed.started.opened(ticket, slot);
@@ -2715,7 +2899,7 @@ mod target {
                 let app = super::picker::AppIdentity::installed(ticket);
                 connection.client.set_app(app);
             }
-            managed.show_pictures();
+            managed.show_picture(slot);
             pixels.visible[slot] = WindowView::Normal;
             slots[slot] = Some(connection);
             // Its first call may have come before that.
@@ -2731,6 +2915,7 @@ mod target {
     ) -> Result<ConnectionStatus, Error> {
         if connection.wait_ready(compositor) {
             let token = connection.waiting.take().ok_or(Error::InvalidArgument)?;
+            let token = token.token;
             let request = ClientMessage {
                 generation: 0,
                 event: ClientEvent::WaitEvent,
@@ -2752,7 +2937,7 @@ mod target {
                 if status == ConnectionStatus::Disconnect
                     && let Some(mut pending) = connection.waiting.take()
                 {
-                    let _ = pending.reply(Message::new(storage)?);
+                    let _ = pending.token.reply(Message::new(storage)?);
                 }
                 return Ok(status);
             }
@@ -2805,8 +2990,15 @@ mod target {
             pixels,
         )?;
         drop(received);
-        if reply.wait && token.capacity() >= toren_gui_proto::MAX_ENCODED {
-            connection.waiting = Some(token);
+        // With no place to wait the answer is at once that there is nothing.
+        if reply.wait
+            && token.capacity() >= toren_gui_proto::MAX_ENCODED
+            && let Some(place) = WaitingPlace::take()
+        {
+            connection.waiting = Some(WaitingCall {
+                token,
+                _place: place,
+            });
             return Ok(ConnectionStatus::Ready);
         }
         send_reply(token, reply, connection, compositor, storage, pixels)
@@ -2884,6 +3076,9 @@ mod target {
         SessionError::Input
     }
 
+    /// `tfs-unlock`, and `settings-desktop` for what the same password allows besides.
+    type UnlockWays = (Handle, Option<Handle>);
+
     struct TrustedPower {
         handle: Option<Handle>,
         view: Controls,
@@ -2894,6 +3089,8 @@ mod target {
         left: bool,
         /// Files may ask here to change system files (ADR-0064 section 3).
         prompt: &'static mut Prompt,
+        /// Somebody asks for less protection instead (ADR-0028).
+        changes: Changes,
         /// The way to the file service, for the managed desktop.
         files: Option<UnlockWorker>,
         /// The view opened again before the last request was answered: ask anew after it.
@@ -2933,6 +3130,7 @@ mod target {
                 desktop,
                 left: false,
                 prompt,
+                changes: Changes::NONE,
                 files: None,
                 ask_again: false,
                 shows: Question::None,
@@ -2968,6 +3166,7 @@ mod target {
         fn open(&mut self) {
             self.view = Controls::new(self.desktop);
             self.shows = Question::None;
+            self.changes = Changes::NONE;
             let Some(files) = &mut self.files else { return };
             let layout = super::theme::chosen_layout().unwrap_or(self.layout);
             self.prompt.open(files.checking(), layout);
@@ -3014,7 +3213,8 @@ mod target {
                 return Ok(false);
             }
             match answer {
-                Some(UnlockAnswer::Look { asks, .. }) => {
+                Some(UnlockAnswer::Look { asks, changes, .. }) => {
+                    self.changes = changes;
                     let held = self.prompt.looked(asks);
                     if let Some(action) = held
                         && self.act(action)
@@ -3026,11 +3226,13 @@ mod target {
                         let _ = debug_write("gui-control-server: unlock asked\n");
                     }
                 }
-                Some(UnlockAnswer::Unlock(Ok(()))) => {
+                Some(UnlockAnswer::Unlock(Ok(())) | UnlockAnswer::Allow(Ok(()))) => {
                     self.leave();
                     return Ok(true);
                 }
-                Some(UnlockAnswer::Unlock(Err(why))) => self.prompt.refused(why),
+                Some(UnlockAnswer::Unlock(Err(why)) | UnlockAnswer::Allow(Err(why))) => {
+                    self.prompt.refused(why)
+                }
                 Some(UnlockAnswer::Ran(_)) | None => return Ok(false),
             }
             self.repaint_question(display)?;
@@ -3057,6 +3259,7 @@ mod target {
         fn places(&self, display: &Display) -> Places {
             let output = display.output();
             Places::new(output.width, output.height, self.desktop)
+                .with_lines(self.changes.iter().count())
         }
 
         /// Everything in the view but its background, marker and pointer. Trusted surface: fixed
@@ -3114,6 +3317,16 @@ mod target {
             self.draw_question(display, &places)
         }
 
+        /// What went wrong the last time.
+        fn note(&self) -> Option<&'static str> {
+            let note = self.prompt.note()?;
+            Some(if self.changes.is_empty() {
+                note
+            } else {
+                protect_view::note(note)
+            })
+        }
+
         fn draw_question(&self, display: &Display, places: &Places) -> Result<(), Error> {
             use super::i18n::text;
             let question = self.prompt.question();
@@ -3129,15 +3342,29 @@ mod target {
             }
             match self.prompt.phase() {
                 Phase::Asks(needs) => {
-                    title("trusted-unlock-ask");
-                    let what = match needs {
-                        Needs::Yes => "trusted-unlock-confirm",
-                        Needs::Password => "trusted-unlock-password",
-                        Needs::Words => "trusted-unlock-words",
-                    };
-                    line(places.detail(question), what, TRUSTED.text)?;
-                    if let Some(note) = self.prompt.note() {
+                    if self.changes.is_empty() {
+                        title("trusted-unlock-ask");
+                        let what = match needs {
+                            Needs::Yes => "trusted-unlock-confirm",
+                            Needs::Password => "trusted-unlock-password",
+                            Needs::Words => "trusted-unlock-words",
+                        };
+                        line(places.detail(question, 0), what, TRUSTED.text)?;
+                    } else {
+                        title(protect_view::TITLE);
+                        for (at, change) in self.changes.iter().enumerate() {
+                            let place = places.detail(question, at);
+                            line(place, protect_view::line(change), TRUSTED.text_bright)?;
+                        }
+                    }
+                    if let Some(note) = self.note() {
                         line(places.note(question), note, TRUSTED.text_bright)?;
+                    } else if !self.changes.is_empty() {
+                        line(
+                            places.note(question),
+                            protect_view::hint(needs),
+                            TRUSTED.text,
+                        )?;
                     }
                     if needs == Needs::Password && self.prompt.caps_lock() {
                         line(places.caps(), "trusted-unlock-caps", TRUSTED.text)?;
@@ -3145,7 +3372,7 @@ mod target {
                 }
                 Phase::Checking => title("trusted-unlock-checking"),
                 Phase::Quiet => {
-                    if let Some(note) = self.prompt.note() {
+                    if let Some(note) = self.note() {
                         title(note);
                     }
                 }
@@ -3230,7 +3457,7 @@ mod target {
                     if let Some(files) = &mut self.files
                         && self.prompt.may_submit()
                     {
-                        let sent = files.unlock(self.prompt.password());
+                        let sent = files.unlock(self.prompt.password(), self.changes);
                         self.prompt.submitted();
                         if sent.is_err() {
                             self.prompt.refused(super::unlock_view::FAILED);
@@ -3407,7 +3634,7 @@ mod target {
         } else {
             "window-fullscreen-leave"
         });
-        let name = if managed.linux & (1 << slot) != 0 {
+        let name = if managed.linux[slot] {
             "Linux"
         } else {
             managed.desktop.dock_apps[slot]
@@ -3636,7 +3863,7 @@ mod target {
         compositor: &mut Compositor<OwnedHandle>,
         serial: &mut u64,
     ) -> Result<(), Error> {
-        for (slot, connection) in slots.iter_mut().enumerate().take(8) {
+        for (slot, connection) in slots.iter_mut().enumerate() {
             let Some(client) = connection.as_mut().map(|connection| &mut connection.client) else {
                 continue;
             };
@@ -3662,9 +3889,9 @@ mod target {
         compositor: &mut Compositor<OwnedHandle>,
         selected: &mut usize,
         serial: &mut u64,
-        key: KeyEvent,
-        held: bool,
-        shown: &mut [WindowView; 8],
+        (key, held): (KeyEvent, bool),
+        visible: &[WindowView],
+        answered: &mut Option<usize>,
     ) -> Result<(), Error> {
         const NEXT_WINDOW: u16 = 0x43; // F9
         const REQUEST_CLOSE: u16 = 0x44; // F10
@@ -3696,8 +3923,8 @@ mod target {
             else {
                 return Ok(());
             };
-            if shown[*selected] == WindowView::Prompt {
-                shown[*selected] = WindowView::Normal;
+            if visible[*selected] == WindowView::Prompt && *answered != Some(*selected) {
+                *answered = Some(*selected);
                 if key.scancode == WAIT {
                     connection.client.wait_close();
                 } else {
@@ -3753,9 +3980,10 @@ mod target {
 
     // Keep connection state and the ABI-sized message off the four-page
     // user stack, alongside the framebuffer staging state.
-    static mut CONNECTIONS: [Option<Connection>; 8] = [const { None }; 8];
+    static mut CONNECTIONS: Connections = Slots::new();
     static mut RECEIVE_STORAGE: [u8; libtoren::wire::MAX_MESSAGE] =
         [0; libtoren::wire::MAX_MESSAGE];
+    /// For the windows of the test compositors only.
     static mut WINDOWS: [[u8; BYTES]; 8] = [[0; BYTES]; 8];
 
     static mut COMPOSITOR: Compositor<OwnedHandle> = Compositor::new(DAMAGE);
@@ -3771,9 +3999,9 @@ mod target {
         /// The pointer's place and shape on screen.
         drawn_pointer: Option<(Point, Shape)>,
         desktop: super::desktop::Desktop,
-        titles: [Option<Title>; 8],
-        pending_titles: [Option<Title>; 8],
-        title_after: [u64; 8],
+        titles: Slots<Option<Title>>,
+        pending_titles: Slots<Option<Title>>,
+        title_after: Slots<u64>,
         menu: Option<Menu>,
         /// The focus the app the user started last gets with its first frame.
         launch_focus: LaunchFocus,
@@ -3792,7 +4020,7 @@ mod target {
         /// The terminal window, or the window of the same command, that gets
         /// the focus back when the window of a Linux program closes that got
         /// it from there.
-        started_from: [Option<usize>; 8],
+        started_from: Slots<Option<usize>>,
         /// Which command the windows of Linux programs are of.
         command_windows: CommandWindows,
         /// Commands of terminal windows so far, each with its own ticket.
@@ -3818,25 +4046,27 @@ mod target {
         /// Keeps presses from a trusted dialog that just came to the front.
         guard: super::dialog_guard::DialogGuard,
         /// What apps asked for their windows, applied in the next pass.
-        wishes: [Option<Wish>; 8],
+        wishes: Slots<Option<Wish>>,
         /// When the full-screen indicator shows.
         fullscreen_note: super::fullscreen_note::Note,
         /// F11 and Esc presses the compositor used: their releases stay too.
         swallowed: u8,
         /// Per window: its app handles Esc, so only F11 leaves full screen.
-        uses_escape: [bool; 8],
+        uses_escape: Slots<bool>,
         /// Maximized windows to bring to the maximized frame after
-        /// `desktop.autohide` changed, a bit per slot.
-        refit: u8,
+        /// `desktop.autohide` changed.
+        refit: Slots<bool>,
         /// A pointer resting on an edge reveals its components then.
         autohide_deadline: Option<u64>,
-        /// Trusted windows (the powerbox's dialogs, ADR-0037), a bit per
-        /// slot: their title bar has the trusted marker no app can draw.
-        trusted: u8,
+        /// Trusted windows (the powerbox's dialogs, ADR-0037): their title
+        /// bar has the trusted marker no app can draw.
+        trusted: Slots<bool>,
         /// The screen was last composed dark behind a system dialog.
         veiled: bool,
-        /// Windows of Linux programs (ADR-0055), a bit per slot: their title says so.
-        linux: u8,
+        /// Windows of Linux programs (ADR-0055): their title says so.
+        linux: Slots<bool>,
+        /// A window that there was no memory to show the first frame of.
+        unshown: Option<usize>,
         /// The networks under the tray's network icon.
         wifi: WifiPanel,
         /// Where it is on screen.
@@ -3847,10 +4077,29 @@ mod target {
     }
 
     impl Managed {
+        /// The layout is last, as `make_tables` says, and the desktop's tables after those that they are filled from.
+        fn make_room(&mut self, windows: usize) -> Result<(), NoRoom> {
+            self.titles.make_room(windows)?;
+            self.pending_titles.make_room(windows)?;
+            self.title_after.make_room(windows)?;
+            self.started_from.make_room(windows)?;
+            self.wishes.make_room(windows)?;
+            self.uses_escape.make_room(windows)?;
+            self.refit.make_room(windows)?;
+            self.trusted.make_room(windows)?;
+            self.linux.make_room(windows)?;
+            self.guard.make_room(windows)?;
+            self.command_windows.make_room(windows)?;
+            self.launch_focus.make_room(windows)?;
+            self.started.make_room(windows)?;
+            self.desktop.make_room(windows)?;
+            self.layout.make_room(windows)
+        }
+
         /// The topmost window of the app with this launch index, or the slot
         /// where it is starting.
         fn running(&self, app: usize) -> Option<usize> {
-            let mut order = self.layout.order().into_iter().rev();
+            let mut order = self.layout.order().iter().rev().copied();
             order.find(|&slot| self.desktop.dock_apps[slot] == Some(app))
         }
 
@@ -3872,31 +4121,34 @@ mod target {
 
         /// Give the windows of installed apps their icons in the dock. True: some got one.
         fn show_pictures(&mut self) -> bool {
-            use super::installed::Icon;
-            let Some(menu) = self.menu.as_ref() else {
-                return false;
-            };
             let mut new = false;
-            for (slot, picture) in self.desktop.dock_pictures.iter_mut().enumerate() {
-                let app = self.started.app(slot).and_then(|id| menu.apps.find(id));
-                // One that is removed keeps its icon as long as it runs.
-                if let Some(Icon::At(number)) = app.map(|app| menu.apps.icon(app)) {
-                    new |= picture.replace(number) != Some(number);
-                }
+            for slot in 0..self.desktop.dock_pictures.len() {
+                new |= self.show_picture(slot);
             }
             new
         }
 
+        /// The same for one window.
+        fn show_picture(&mut self, slot: usize) -> bool {
+            use super::installed::Icon;
+            let Some(menu) = self.menu.as_ref() else {
+                return false;
+            };
+            let app = self.started.app(slot).and_then(|id| menu.apps.find(id));
+            // One that is removed keeps its icon as long as it runs.
+            let Some(Icon::At(number)) = app.map(|app| menu.apps.icon(app)) else {
+                return false;
+            };
+            self.desktop.dock_pictures[slot].replace(number) != Some(number)
+        }
+
         fn open_window(&mut self, slot: usize) {
-            if self.linux & (1 << slot) != 0 {
-                let others = self.linux & !(1 << slot);
+            if self.linux[slot] {
                 // Windows of one command open over each other, not beside.
-                let beside = self
-                    .layout
-                    .focus()
-                    .is_none_or(|focus| others & (1 << focus) == 0);
-                self.layout
-                    .open_unfocused(slot, others.count_ones(), beside);
+                let focus = self.layout.focus();
+                let beside = focus.is_none_or(|focus| focus == slot || !self.linux[focus]);
+                let others = self.linux.iter().filter(|linux| **linux).count() - 1;
+                self.layout.open_unfocused(slot, others, beside);
             } else {
                 self.layout.open(slot);
             }
@@ -3911,9 +4163,9 @@ mod target {
                 menu.autohide = on;
             }
             if self.layout.set_autohide(on) {
-                self.refit = (0..8)
-                    .filter(|&slot| self.layout.state(slot) == WindowState::Maximized)
-                    .fold(0, |bits, slot| bits | 1 << slot);
+                for &slot in self.layout.order() {
+                    self.refit[slot] = self.layout.state(slot) == WindowState::Maximized;
+                }
             }
             let _ = debug_write(if on {
                 "gui-desktop: autohide maximized\n"
@@ -4026,9 +4278,7 @@ mod target {
         /// The system dialog that has the focus. Everything else on the
         /// screen is dark then (ADR-0070), and lies below it.
         fn front_dialog(&self) -> Option<usize> {
-            self.layout
-                .focus()
-                .filter(|slot| self.trusted & (1 << slot) != 0)
+            self.layout.focus().filter(|&slot| self.trusted[slot])
         }
 
         /// The Wi-Fi panel asks for a password: it is a system dialog then.
@@ -4073,7 +4323,7 @@ mod target {
         fn route_pointer(
             &mut self,
             slots: &mut [Option<Connection>],
-            drawn: &[Drawn; 8],
+            drawn: &[Drawn],
             route: impl FnOnce(&mut super::pointer::Route, Option<At>, Option<At>) -> Deliveries,
         ) {
             let focus = self.layout.focus();
@@ -4342,13 +4592,13 @@ mod target {
         displays: &'a [Display],
         snapshot: &'static mut [u8; BYTES],
         windows: &'static mut [[u8; BYTES]; 8],
-        visible: [WindowView; 8],
+        visible: Slots<WindowView>,
         managed: Option<&'static mut Managed>,
         /// Per-window pixels on the managed desktop, where every window
         /// has its own size.
         store: Option<WindowStore>,
         /// What each window's pixels in there are.
-        drawn: [Drawn; 8],
+        drawn: Slots<Drawn>,
         /// The desktop launches apps from its menu.
         launcher: bool,
         /// Times each key press until its frame is on the screen.
@@ -4357,55 +4607,74 @@ mod target {
     }
 
     impl NativePixels<'_> {
-        fn repaint_pointer_damage(
-            &mut self,
-            origins: [Option<Point>; 8],
-            focus: Option<usize>,
-            order: [usize; 8],
-        ) -> Result<(), Error> {
-            let Some(managed) = self.managed.as_ref() else {
-                return Ok(());
-            };
-            let current: [Option<Point>; 8] =
-                core::array::from_fn(|slot| managed.layout.origin(slot));
-            let extents: [Point; 8] = core::array::from_fn(|slot| managed.layout.extent(slot));
-            let bars: [u32; 8] = core::array::from_fn(|slot| managed.layout.title_height(slot));
-            let new_focus = managed.layout.focus();
-            let raised = (order != managed.layout.order())
-                .then_some(new_focus)
-                .flatten();
-            for (slot, (old, new)) in origins.into_iter().zip(current).enumerate() {
-                let Point(width, height) = extents[slot];
-                let bar = bars[slot];
-                if old != new {
-                    for Point(x, y) in [old, new].into_iter().flatten() {
-                        self.repaint_managed(Rect(x, y, width, bar + height))?;
-                    }
-                } else if let Some(Point(x, y)) = new {
-                    if raised == Some(slot) {
-                        self.repaint_managed(Rect(x, y, width, bar + height))?;
-                    } else if bar != 0
-                        && focus != new_focus
-                        && [focus, new_focus].contains(&Some(slot))
-                    {
-                        self.repaint_managed(Rect(x, y, width, bar))?;
-                    }
-                }
+        /// Repaint what is different since the last `Placement::mark`.
+        fn repaint_pointer_damage(&mut self, before: Mark) -> Result<(), Error> {
+            for slot in 0..self.managed.as_ref().map_or(0, |m| m.layout.order().len()) {
+                let old = self.managed.as_ref().and_then(|m| m.layout.marked(slot));
+                self.repaint_since(before, slot, old)?;
             }
             self.sync_pointer()
         }
 
         /// The focus moved to a window without input; no window moved. Draw
         /// it in front and take the focus mark from the one that had it.
-        fn repaint_focus(
+        fn repaint_focus(&mut self, before: Mark) -> Result<(), Error> {
+            let new = self.managed.as_ref().and_then(|m| m.layout.focus());
+            let old = before.focus.filter(|_| before.focus != new);
+            for slot in [old, new].into_iter().flatten() {
+                let place = self.managed.as_ref().and_then(|m| m.layout.origin(slot));
+                self.repaint_since(before, slot, place)?;
+            }
+            self.sync_pointer()
+        }
+
+        /// Repaint what is different of one window, which was at `old`.
+        fn repaint_since(
             &mut self,
-            (focus, order): (Option<usize>, [usize; 8]),
+            before: Mark,
+            slot: usize,
+            old: Option<Point>,
         ) -> Result<(), Error> {
             let Some(managed) = self.managed.as_ref() else {
                 return Ok(());
             };
-            let origins = core::array::from_fn(|slot| managed.layout.origin(slot));
-            self.repaint_pointer_damage(origins, focus, order)
+            let layout = &managed.layout;
+            let (new, focus) = (layout.origin(slot), layout.focus());
+            let Point(width, height) = layout.extent(slot);
+            let bar = layout.title_height(slot);
+            let raised = layout.reordered(before) && focus == Some(slot);
+            if old != new {
+                for Point(x, y) in [old, new].into_iter().flatten() {
+                    self.repaint_managed(Rect(x, y, width, bar + height))?;
+                }
+            } else if let Some(Point(x, y)) = new {
+                if raised {
+                    self.repaint_managed(Rect(x, y, width, bar + height))?;
+                } else if bar != 0
+                    && before.focus != focus
+                    && [before.focus, focus].contains(&Some(slot))
+                {
+                    self.repaint_managed(Rect(x, y, width, bar))?;
+                }
+            }
+            Ok(())
+        }
+
+        /// Whether a system dialog could still open. Asked before the tables get longer for programs' windows, which are
+        /// in the same budget.
+        fn has_room_for_dialog(&self) -> bool {
+            let screen = self.displays.first().map(Display::physical_output);
+            screen
+                .zip(self.store.as_ref())
+                .is_some_and(|(screen, store)| {
+                    store.has_room_for_dialog(screen.width as usize * screen.height as usize * 4)
+                })
+        }
+
+        /// The computer has no memory for one more window.
+        fn say_no_memory(&mut self, paint: bool) -> Result<(), Error> {
+            let _ = debug_write("gui-control-server: no memory for a window\n");
+            self.notify("window-no-memory", "", paint)
         }
 
         // F7 in a dedicated timing image only. Keep serial output outside
@@ -4513,7 +4782,7 @@ mod target {
         fn covering_window(&self, damage: Rect) -> Option<usize> {
             let managed = self.managed.as_ref()?;
             let store = self.store.as_ref()?;
-            managed.layout.order().into_iter().rev().find(|&slot| {
+            managed.layout.order().iter().rev().copied().find(|&slot| {
                 let Point(width, height) = managed.layout.extent(slot);
                 let length = if self.drawn[slot].stretched(Point(width, height)) {
                     self.drawn[slot].length()
@@ -4557,7 +4826,7 @@ mod target {
         fn round_window(&self, slot: usize) -> Option<(Rect, u32)> {
             let managed = self.managed.as_ref()?;
             let layout = &managed.layout;
-            let trusted = managed.trusted & (1 << slot) != 0;
+            let trusted = managed.trusted[slot];
             if trusted || layout.state(slot) != WindowState::Normal {
                 return None;
             }
@@ -4592,9 +4861,11 @@ mod target {
                 let lowest = covering
                     .and_then(|slot| order.iter().position(|&s| s == slot))
                     .unwrap_or(0);
+                let count = order.len();
                 let dialog = managed.front_dialog();
-                for &slot in &order[lowest..] {
-                    if Some(slot) != dialog {
+                for place in lowest..count {
+                    let slot = self.managed.as_ref().map(|m| m.layout.order()[place]);
+                    if let Some(slot) = slot.filter(|&slot| Some(slot) != dialog) {
                         self.draw_window(display, slot, damage)?;
                     }
                 }
@@ -4688,7 +4959,7 @@ mod target {
                 // The compositor's border around the whole window
                 // (ADR-0024 sections 2 and 4), outside the client's
                 // pixels; full screen has none.
-                let trusted = managed.trusted & (1 << slot) != 0;
+                let trusted = managed.trusted[slot];
                 if managed.layout.state(slot) != WindowState::Fullscreen {
                     let style = super::theme::style();
                     let shape = super::window_style::Frame::new(
@@ -4740,7 +5011,7 @@ mod target {
                 .as_ref()
                 .map_or("Window", Title::as_str);
             let bar = managed.layout.title_height(slot);
-            let trusted = managed.trusted & (1 << slot) != 0;
+            let trusted = managed.trusted[slot];
             if let Some(Point(x, y)) = managed.layout.origin(slot) {
                 if bar != 0 && damage.intersect(Rect(x, y, width, TITLE)).is_some() {
                     let focused = managed.layout.focus() == Some(slot);
@@ -4948,7 +5219,7 @@ mod target {
             // The question comes back at its new place, and takes no answer meant for the old one.
             managed.trial = None;
             managed.drawn_pointer = None;
-            for (slot, connection) in slots.iter_mut().enumerate().take(8) {
+            for (slot, connection) in slots.iter_mut().enumerate() {
                 if let Some(connection) = connection {
                     // One that has not been told its size yet gets the right one at once.
                     let Point(width, height) = managed.layout.extent(slot);
@@ -4986,19 +5257,15 @@ mod target {
             let Some(managed) = self.managed.as_deref_mut() else {
                 return Ok(false);
             };
-            let windows = managed.started.windows(id.as_str());
-            let has = |slot: usize| windows & (1 << slot) != 0 && managed.layout.has_window(slot);
-            let Some(slot) = managed
-                .layout
-                .order()
-                .into_iter()
-                .rev()
-                .find(|&slot| has(slot))
-            else {
+            let (started, layout) = (&managed.started, &managed.layout);
+            let has =
+                |slot: usize| layout.has_window(slot) && started.app(slot) == Some(id.as_str());
+            let mut order = layout.order().iter().rev().copied();
+            let Some(slot) = order.find(|&slot| has(slot)) else {
                 return Ok(false);
             };
             let front = managed.layout.focus();
-            if front.is_some_and(|front| managed.trusted & (1 << front) != 0) {
+            if front.is_some_and(|front| managed.trusted[front]) {
                 // A system dialog stays in front.
                 return Ok(true);
             }
@@ -5301,7 +5568,7 @@ mod target {
             }
             let now = clock_get()?;
             let mut deadline = None;
-            for slot in 0..8 {
+            for slot in 0..self.visible.len() {
                 let Some(managed) = self.managed.as_mut() else {
                     break;
                 };
@@ -5342,11 +5609,11 @@ mod target {
                 let origin = managed.layout.origin(slot);
                 let Point(width, height) = managed.layout.extent(slot);
                 let bar = managed.layout.title_height(slot);
-                let before = (managed.layout.focus(), managed.layout.order());
+                let before = managed.layout.mark_front();
                 if view == WindowView::Closed {
                     managed.layout.remove(slot);
                     let from = managed.started_from[slot].take();
-                    if before.0 == Some(slot) {
+                    if before.focus == Some(slot) {
                         let windows = &managed.command_windows;
                         managed.launch_focus.passed_on(slot, windows, from);
                         if let Some(from) = from
@@ -5357,7 +5624,7 @@ mod target {
                     }
                     managed.command_windows.closed(slot);
                     // Those that got it from this one give it back further.
-                    for other in &mut managed.started_from {
+                    for other in managed.started_from.iter_mut() {
                         if *other == Some(slot) {
                             *other = from;
                         }
@@ -5369,10 +5636,10 @@ mod target {
                     managed.titles[slot] = None;
                     managed.pending_titles[slot] = None;
                     managed.title_after[slot] = 0;
-                    managed.trusted &= !(1 << slot);
-                    managed.linux &= !(1 << slot);
+                    managed.trusted[slot] = false;
+                    managed.linux[slot] = false;
+                    managed.refit[slot] = false;
                     managed.guard.closed(slot);
-                    self.windows[slot].fill(0);
                     if let Some(store) = self.store.as_mut() {
                         store.close(slot)?;
                     }
@@ -5418,7 +5685,7 @@ mod target {
         fn set_title(&mut self, client: u64, title: Title) -> Result<(), Error> {
             if let Some(managed) = self.managed.as_mut() {
                 let slot = client as usize;
-                let title = if managed.linux & (1 << slot) != 0 {
+                let title = if managed.linux[slot] {
                     let started = &managed.started;
                     let mark = match started.app(slot) {
                         _ if started.is_loose(slot) => super::i18n::text("linux-file-title"),
@@ -5447,8 +5714,8 @@ mod target {
                 let new = !managed.layout.has_window(slot);
                 managed.open_window(slot);
                 // A new trusted dialog takes the focus (ADR-0037).
-                let before = (managed.layout.focus(), managed.layout.order());
-                let focus = new && managed.trusted & (1 << slot) != 0;
+                let before = managed.layout.mark_front();
+                let focus = new && managed.trusted[slot];
                 if focus {
                     managed.layout.focus_window(slot);
                 }
@@ -5511,6 +5778,7 @@ mod target {
 
         fn copy_and_check(
             &mut self,
+            client: u64,
             memory: &OwnedHandle,
             frame: u64,
             area: Damage,
@@ -5525,13 +5793,23 @@ mod target {
             let valid = if self.displays.is_empty() {
                 pixels.copy_and_check(frame, &mut self.snapshot[..length])
             } else if let Some(store) = self.store.as_mut() {
-                match store.staging(byte_length(damage)) {
+                let slot = client as usize;
+                let damage = store.missing(slot, area, damage);
+                match store.staging(slot, length, byte_length(damage)) {
                     Ok(staging) if damage != area => {
                         pixels.copy_part(area.width as usize * 4, damage, staging)
                     }
                     Ok(staging) => pixels.copy(staging),
                     Err(_) => {
                         pixels.close()?;
+                        // One that shows something keeps that, until there is memory for a frame of the new size. Its
+                        // program goes on: `present` finds nothing.
+                        if store.frame(slot).is_some() {
+                            return Ok(CopyResult::Copied);
+                        }
+                        if let Some(managed) = self.managed.as_deref_mut() {
+                            managed.unshown = Some(slot);
+                        }
                         return Ok(CopyResult::Unavailable);
                     }
                 }
@@ -5573,6 +5851,7 @@ mod target {
                     .compared(same, clock_get()?.saturating_sub(start));
             }
             if let Some(store) = self.store.as_mut() {
+                let damage = store.missing(slot, area, damage);
                 let kept = if damage == area {
                     store.present(slot, byte_length(area))
                 } else {
@@ -5593,12 +5872,10 @@ mod target {
                 managed.open_window(slot);
                 // The first frame of the app the user started takes the
                 // focus, and so does a new trusted dialog (ADR-0037).
-                let focused = (managed.layout.focus(), managed.layout.order());
-                let trusted_front = focused
-                    .0
-                    .is_some_and(|front| managed.trusted & (1 << front) != 0);
+                let focused = managed.layout.mark_front();
+                let trusted_front = focused.focus.is_some_and(|front| managed.trusted[front]);
                 let own = focused
-                    .0
+                    .focus
                     .filter(|&front| new && managed.command_windows.together(front, slot));
                 if let Some(ticket) = managed.command_windows.drawn(slot) {
                     managed.start_note.over(ticket);
@@ -5608,7 +5885,7 @@ mod target {
                 }
                 let focus = managed.launch_focus.first_frame(slot, trusted_front)
                     || own.is_some()
-                    || (new && managed.trusted & (1 << slot) != 0);
+                    || (new && managed.trusted[slot]);
                 if focus {
                     managed.layout.focus_window(slot);
                 }
@@ -5675,7 +5952,7 @@ mod target {
                 }
                 let now = clock_get()?;
                 if let Some(managed) = self.managed.as_deref_mut()
-                    && managed.trusted & (1 << slot) != 0
+                    && managed.trusted[slot]
                 {
                     managed.guard.drawn(slot, now);
                 }

@@ -31,6 +31,12 @@ pub trait X86HostOps: Sized + 'static {
     /// Read one byte from guest physical memory.
     fn read_guest_u8(paddr: X86GuestPhysAddr) -> X86VcpuResult<u8>;
 
+    /// Whether an access to this guest physical address, which the nested tables refuse, gives the guest a
+    /// general protection fault instead of an exit to the caller.
+    fn refuses_access(_paddr: X86GuestPhysAddr) -> bool {
+        false
+    }
+
     /// Convert nanoseconds to host ticks.
     fn nanos_to_ticks(nanos: u64) -> u64;
 

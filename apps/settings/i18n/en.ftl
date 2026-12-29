@@ -122,5 +122,68 @@ network-cards = Use a network card that this computer cannot shield
 network-risk = It gives you Wi-Fi and cable on computers without a working IOMMU. But whoever takes over the driver or the card, for example over Wi-Fi, may then read and change everything on the computer.
 network-off = Without it such a card is not used, and a USB network adapter still works. A card that is fully shielded is always used.
 network-not-installed = Toren was not started from a disk that it is installed on, so the choice cannot be saved here. On the boot line, cards=shielded does the same.
-network-saved = Saved. It applies from the next start.
-network-not-saved = The choice could not be saved. Try again.
+
+# The page about protection and speed. It is also the button that opens it.
+security = Security
+security-hint = More protection can make the computer slower. You choose how much.
+# The three levels, buttons in a row.
+level-locked = Locked
+level-recommended = Recommended
+level-fast = Fast
+level-locked-hint = Every choice at its safest. Heavy work can be clearly slower, and a network card that this computer cannot shield is not used. A network adapter on USB still works.
+# The same where no choice costs speed.
+level-locked-cards = A network card that this computer cannot shield is not used, so built-in Wi-Fi and cable may stop working. A network adapter on USB still works. It costs no speed.
+level-recommended-hint = Toren's own choice, a middle way. All network cards work. What Toren does not stop yet is listed below.
+level-fast-hint = Full speed. A hostile program may read traces of what other programs do, such as passwords and keys. Choose it for a computer that only runs programs you trust.
+level-own-hint = Choices of your own. Press a level to go back to it.
+# Lines that lead to more, each with a hint below.
+security-own = Own choices
+security-own-hint = Each protection, and what it costs
+security-always = Always on
+security-always-hint = What no program and no choice can turn off
+security-missing = Not protected yet
+security-missing-hint = What Toren does not stop today
+security-back = Back
+security-undo = Undo
+security-save = Save
+security-weaker = This is less protection. It needs your approval behind Ctrl+Alt+Del, and applies from the next start.
+security-stronger = This is more protection. It applies from the next start.
+security-not-installed = Toren was not started from a disk that it is installed on, so choices cannot be saved here. Toren uses the recommended level.
+# Two threads in one processor core. Four buttons in a row.
+threads = Two threads in one core
+threads-one = One at a time
+threads-apart = Kept apart
+threads-guard = Balanced
+threads-shared = Shared
+threads-one-hint = Half of the threads rest, so nothing leaks between them. At worst, heavy work on every core gets half the speed. Other work hardly notices.
+threads-apart-hint = Two programs never use the same core at the same time. When many work at once it can cost up to half the speed, otherwise nothing.
+threads-apart-leaks = Two programs never use the same core at the same time. But this processor also leaks from the system itself, which only one thread at a time stops.
+threads-guard-hint = Virtual machines and programs that lock themselves in, as browsers do for web pages, never share a core. Others do, so one may find out what another does.
+threads-guard-leaks = Virtual machines and programs that lock themselves in, as browsers do for web pages, never share a core. The others do, and here they leak to each other and from the system.
+threads-shared-hint = Full speed. One program may find out what another does on the same core.
+# A check box.
+barrier = Barrier when the processor changes program
+barrier-hint = Without it a hostile program can trick the processor into leaking from other programs and virtual machines. It cost 0.05 ms for each change on a slow AMD E2-9000e from 2017.
+cards-hint = Without it such a card is not used, so built-in Wi-Fi and cable may stop working. With it, whoever takes over the card may read and change everything. It costs no speed.
+always-apart = Programs are kept apart
+always-apart-hint = Each program has its own memory and reaches only what it has been given.
+always-code = Code cannot be changed while it can run
+always-code-hint = This holds for the system and for programs, so an attacker cannot simply write new code into them.
+always-updates = Updates must be signed
+always-updates-hint = A running Toren installs only updates with two valid signatures.
+always-meltdown = The system's memory is hidden from programs
+always-meltdown-hint = This processor needs it (Meltdown). Each call to the system took 0.17 millionths of a second longer on an Intel i5-3230M.
+missing-lock = The screen cannot be locked
+missing-lock-hint = Whoever sits down at a computer that is on reaches everything. Turn it off when you leave it.
+missing-start = The start is not checked
+missing-start-hint = Someone with the computer in hand can replace Toren before it starts, and so get your password.
+missing-guesses = The processor's guesses (Spectre)
+missing-guesses-hint = Toren stops only some of these leaks. A hostile program may be able to read from the system's memory.
+missing-threads = Two threads in one core
+missing-threads-hint = On processors with two threads in each core, a program may find out what another does on the same core.
+
+# For the pages Security and Network.
+protection-saved = Saved. It applies from the next start.
+protection-asks = Press Ctrl+Alt+Del and allow it there within two minutes. Until then nothing changes.
+protection-not-allowed = It was not allowed in time, or something else was asked for. Nothing was changed.
+protection-not-saved = The choice could not be saved. Try again.

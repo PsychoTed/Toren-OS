@@ -32,7 +32,7 @@
 use crate::cap;
 use crate::cap::{CapError, Detached, Endpoint, MAX_TRANSFER, Object, Table, rights};
 use crate::mm::tryarc::TryArc;
-use crate::sched::{MAX_THREADS, Waiters};
+use crate::sched::{PerPlace, Waiters};
 use crate::sync::Mutex;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -45,12 +45,18 @@ pub const MAX_PENDING: usize = 16;
 /// places in the scheduler's table. A thread waits for one call at a time, so it is in one queue at most, and a
 /// queue has a fixed size however many calls wait. All of it is behind that queue's lock; those here only
 /// satisfy the compiler, and are never waited for.
-static QUEUED: [Mutex<Queued>; MAX_THREADS] = [const { Mutex::new(Queued { call: None, next: 0 }) }; MAX_THREADS];
+pub static QUEUED: PerPlace<Mutex<Queued>> = PerPlace::new();
 const END: u16 = u16::MAX;
 
-struct Queued {
+pub struct Queued {
     call: Option<TryArc<Call>>,
     next: u16,
+}
+
+impl Queued {
+    pub fn none() -> Mutex<Queued> {
+        Mutex::new(Queued { call: None, next: END })
+    }
 }
 
 /// Status codes (docs/ABI.md).
@@ -136,10 +142,10 @@ impl Queue {
     /// `c` must be the current thread's.
     fn push(&mut self, c: TryArc<Call>) {
         let slot = c.slot;
-        *QUEUED[slot as usize].lock() = Queued { call: Some(c), next: END };
+        *QUEUED.at(slot).lock() = Queued { call: Some(c), next: END };
         match self.last {
             END => self.first = slot,
-            last => QUEUED[last as usize].lock().next = slot,
+            last => QUEUED.at(last).lock().next = slot,
         }
         self.last = slot;
     }
@@ -153,10 +159,10 @@ impl Queue {
 
     /// Take `slot` out, which comes after `before` (`END`: it is the first).
     fn unlink(&mut self, before: u16, slot: u16) -> Option<TryArc<Call>> {
-        let Queued { call, next } = core::mem::replace(&mut *QUEUED[slot as usize].lock(), Queued { call: None, next: END });
+        let Queued { call, next } = core::mem::replace(&mut *QUEUED.at(slot).lock(), Queued { call: None, next: END });
         match before {
             END => self.first = next,
-            before => QUEUED[before as usize].lock().next = next,
+            before => QUEUED.at(before).lock().next = next,
         }
         if self.last == slot {
             self.last = before;
@@ -172,7 +178,7 @@ impl Queue {
                 return self.unlink(before, at);
             }
             before = at;
-            at = QUEUED[at as usize].lock().next;
+            at = QUEUED.at(at).lock().next;
         }
         None
     }

@@ -105,6 +105,9 @@ syscalls `cap_derive`, `cap_revoke`, `cap_close`, `cap_info`, with the resource-
   larger limit for some would need a right of its own to give away. It does not let programs take more from Toren's own
   services, which still have the last quarter of the nodes to themselves. But six programs that use everything they may (1023
   capabilities and 1024 mappings) now fill the part for ordinary programs, where ten did before.
+* Changed with ABI `memory-for-windows` ([ADR-0074](0074-the-memory-decides-how-many-windows.md)): 4095 capabilities for an ordinary program, and
+  65535, which is all that a handle can name, for one of Toren's own. The arena has at most 1024 chunks, so 65536 nodes, and still keeps the last
+  quarter for Toren's own services. Nine ordinary programs that use everything they may do not fill the rest.
 * Revocation of a large tree is slower than a recursive walk because of the batches; it stays
   bounded and never blocks other CPUs for long.
 * Until the shell and services move out (later in 0.5), the kernel's `run` acts as the parent that

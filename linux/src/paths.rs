@@ -132,6 +132,10 @@ impl Found {
 /// May the program do this (`R_OK`, `W_OK`, `X_OK`) to the node? The program owns all its files.
 /// User 0 is not held back by permissions, as on Linux.
 pub fn allowed(metadata: &Metadata, user: u32, wanted: u32) -> Result<(), Errno> {
+    // As on Linux, before the permissions, which programs copy together with the file.
+    if metadata.to_read && wanted & raw::W_OK != 0 {
+        return Err(Errno::EROFS);
+    }
     let owner = u32::from(metadata.permissions >> 6) & 7;
     let any_execute = metadata.permissions & 0o111 != 0 || metadata.kind == Kind::Folder;
     let granted = match user {
@@ -283,4 +287,31 @@ pub fn resolve(
         node: Some((node, metadata)),
         must_be_folder: true,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_place_to_read_says_so_before_the_permissions() {
+        let mut metadata = Metadata {
+            kind: Kind::File,
+            size: 0,
+            permissions: 0o644,
+            links: 1,
+            modified: 0,
+            to_read: true,
+        };
+        for permissions in [0o644, 0o444] {
+            metadata.permissions = permissions;
+            for user in [0, 1000] {
+                assert_eq!(allowed(&metadata, user, raw::R_OK), Ok(()));
+                assert_eq!(allowed(&metadata, user, raw::W_OK), Err(Errno::EROFS));
+                assert_eq!(allowed(&metadata, user, raw::X_OK), Err(Errno::EACCES));
+            }
+        }
+        metadata.to_read = false;
+        assert_eq!(allowed(&metadata, 1000, raw::W_OK), Err(Errno::EACCES));
+    }
 }
