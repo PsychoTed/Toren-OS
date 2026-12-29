@@ -22,11 +22,14 @@
 //! With the argument `sound SECONDS[:PERIOD,PERIOD...][+THREADS]` the sound guest plays a tone for so long with each period instead. Then
 //! `vm-host` says how late the guest was, and ends.
 //!
+//! With the argument `graphics` it runs the graphics guest: `pci-device` is a graphics card, and nothing else is given. No program can use
+//! it yet. What it says of itself comes on the screen.
+//!
 //! With the argument `check` it does not wait, and ends with 0 as soon as the guest's own program reports that it runs.
 
 use crate::boot::{self, Layout};
 use crate::console::{Held, Lines};
-use crate::devices::{CARDS, Devices, SOUND_CARDS};
+use crate::devices::{self, CARDS, Devices, SOUND_CARDS};
 use crate::firmware::Firmware;
 use crate::memory::Memory;
 use crate::net;
@@ -48,9 +51,12 @@ use libtoren::{
 };
 
 const PAGE: u64 = 4096;
-/// The guest's memory, in two objects: the first MiB, and the rest above it or where the kernel says ([`boot::Layout`]).
-const PARTS: [u64; 2] = [boot::HIGH_MEMORY, SIZE - boot::HIGH_MEMORY];
+/// The guest's memory, in objects: the first MiB, and the rest above it or where the kernel says ([`boot::Layout`]).
+const PARTS: &[u64] = &[boot::HIGH_MEMORY, SIZE - boot::HIGH_MEMORY];
 const SIZE: u64 = 64 << 20;
+/// The graphics guest has Mesa and the firmware of its card in its RAM disk. No object is above 64 MiB, and each begins with a page of 2 MiB.
+const GRAPHICS_PARTS: &[u64] = &[boot::HIGH_MEMORY, 64 << 20, 64 << 20, 63 << 20];
+const PARTS_MAX: usize = 4;
 /// What the kernel gives for a network card without an IOMMU, which has to be at the same address for the guest.
 const OWN_SIZE: u64 = 64 << 20;
 const MEMORY_VA: u64 = 0x1000_0000;
@@ -77,6 +83,9 @@ const LOOK_NS: u64 = 1_000_000_000;
 /// Where the guest sees the registers of the first network card that it has, and how far on those of the next are.
 const CARD: u64 = 0xe000_0000;
 const CARD_SPACE: u64 = 0x0400_0000;
+const _: () = assert!(CARD == devices::FREE);
+/// A graphics card needs more: windows of 16, 256 and 32 MiB are usual, each at a multiple of its size.
+const GRAPHICS_CARD: u64 = 0x8000_0000;
 const CARD_NAMES: [&str; pci::CARDS] =
     ["pci-device", "pci-device-2", "pci-device-3", "pci-device-4"];
 /// What the kernel signals when the first card has news. The next bits are the other cards'.
@@ -86,6 +95,8 @@ const ALL_NEWS: u64 = CARD_NEWS * ((1 << pci::CARDS) - 1);
 static CARD_VECTORS: [AtomicU8; pci::CARDS] = [const { AtomicU8::new(0) }; pci::CARDS];
 /// What the guest's program prints when it runs (tools/driver-vm/init).
 const STARTED: &str = "driver-vm: started";
+/// What a line of the graphics guest begins with that the user sees.
+const GRAPHICS_SAYS: &str = "graphics: ";
 
 /// Text of bounded length, without a heap. What does not fit is an error for the writer.
 struct Text<const N: usize> {
@@ -463,22 +474,29 @@ fn host(
         wifi.guest_starts();
     }
 
-    let mut parts: [Option<OwnedHandle>; PARTS.len()] = [const { None }; PARTS.len()];
-    let mut regions = [(creator, 0); PARTS.len()];
+    let graphics = args == "graphics";
+    let sizes = if graphics { GRAPHICS_PARTS } else { PARTS };
+    let mut parts: [Option<OwnedHandle>; PARTS_MAX] = [const { None }; PARTS_MAX];
+    let mut regions = [(creator, 0); PARTS_MAX];
     let mut at = 0;
     let layout = match own_memory {
         Some((high, _)) => Layout {
             high,
             end: high + OWN_SIZE,
         },
-        None => Layout::low(SIZE),
+        None => Layout::low(sizes.iter().sum()),
     };
-    for (i, size) in PARTS.into_iter().enumerate() {
+    for (i, &size) in sizes.iter().enumerate() {
         let object = match own_memory {
             Some((_, memory)) if i == 1 => memory,
             _ => parts[i].insert(mem_create(size / PAGE)?).handle(),
         };
-        regions[i] = (object, if i == 0 { 0 } else { layout.high });
+        let place = if i == 0 {
+            0
+        } else {
+            layout.high - boot::HIGH_MEMORY + at
+        };
+        regions[i] = (object, place);
         // SAFETY: nothing else in this program uses the memory from `MEMORY_VA` to the images.
         unsafe { mem_map_object(object, window(MEMORY_VA + at), true)? };
         at += size;
@@ -497,14 +515,23 @@ fn host(
         page_tables,
         argument: parameters,
     };
-    let (vm, khz) = Vm::create(creator, &regions, start).map_err(Failure::Create)?;
+    let (vm, khz) = Vm::create(creator, &regions[..sizes.len()], start).map_err(Failure::Create)?;
+    // `reboot=t`: a guest that crashes ends at once. Linux would else jump to a firmware that is not there, and go on for ever.
     // `earlycon` shows what goes wrong before Linux has its console. Without the clock's speed Linux measures it against a timer chip that is not there.
     // Atheros' older Wi-Fi cards use the old kind of interrupt if they are not told otherwise.
     let sound_guest = outside.sound.is_some() || outside.speaker.is_some();
     let command_line = Text::<512>::new(format_args!(
-        "earlycon=uart8250,io,0x3f8 console=ttyS0 panic=-1 tsc=reliable tsc_early_khz={khz} {}{}",
-        if sound_guest { "" } else { "ath9k.use_msi=1 " },
-        if sound_guest { SOUND_CARDS } else { CARDS },
+        "earlycon=uart8250,io,0x3f8 console=ttyS0 panic=-1 reboot=t tsc=reliable tsc_early_khz={khz} {}{}",
+        if sound_guest || graphics {
+            ""
+        } else {
+            "ath9k.use_msi=1 "
+        },
+        match (graphics, sound_guest) {
+            (true, _) => "",
+            (_, true) => SOUND_CARDS,
+            _ => CARDS,
+        },
     ));
     boot::load(
         &mut ram,
@@ -517,8 +544,15 @@ fn host(
 
     for (slot, card) in cards.iter().enumerate() {
         let Some(card) = *card else { continue };
-        match lend(&vm, slot, card, wake) {
+        let at = if graphics {
+            GRAPHICS_CARD
+        } else {
+            CARD + slot as u64 * CARD_SPACE
+        };
+        match lend(&vm, slot, card, at, wake) {
             Ok(card) => devices.pci.cards[slot] = Some(card),
+            // It has nothing else to do.
+            Err(error) if graphics => return Err(error.into()),
             Err(error) => say(format_args!(
                 "vm-host: Linux does not get card {}: {error:?}\n",
                 slot + 1
@@ -538,16 +572,7 @@ fn host(
             Exit::PortRead { port, width } => answer = devices.port_read(port, width).into(),
             Exit::PortWrite { port, width, value } => {
                 let effect = devices.port_write(port, width, value);
-                if let Some(pci::Passed { slot, at, value }) = effect.passed
-                    && let Some(card) = cards[slot]
-                    && let Err(error) = pci_config_write(card, at, value)
-                    && !core::mem::replace(&mut refused, true)
-                {
-                    say(format_args!(
-                        "vm-host: network card {}: {value:#x} was not written to {at:#x}: {error:?}\n",
-                        slot + 1
-                    ));
-                }
+                pass_on(effect.passed, &cards, &mut refused);
                 for (slot, state) in devices.pci.cards.iter().enumerate() {
                     let (Some(state), Some(handle)) = (state, cards[slot]) else {
                         continue;
@@ -562,6 +587,9 @@ fn host(
                 if let Some(byte) = effect.printed {
                     lines.push(byte, |line| {
                         held.push(line);
+                        if graphics && line.starts_with(GRAPHICS_SAYS) {
+                            say(format_args!("vm-host: {line}\n"));
+                        }
                         if line == STARTED {
                             started = true;
                             say(format_args!("vm-host: Linux has started\n"));
@@ -592,6 +620,11 @@ fn host(
                 width,
                 value,
             } => {
+                pass_on(
+                    devices.pci.memory_write(address, width, value),
+                    &cards,
+                    &mut refused,
+                );
                 if devices.memory_write(address, width, value) {
                     outside.exchange(&vm, &mut devices, &mut ram)?;
                 } else {
@@ -612,9 +645,37 @@ fn host(
     Ok(())
 }
 
-/// Gives the guest a network card or the sound controller.
-fn lend(vm: &Vm, slot: usize, card: Handle, wake: Notification) -> Result<pci::Card, Error> {
-    let bars = vm.lend(card, CARD + slot as u64 * CARD_SPACE)?;
+/// Writes to the real configuration of a card what has to reach it. `refused`: it has been said that one was not written.
+fn pass_on(passed: Option<pci::Passed>, cards: &[Option<Handle>; pci::CARDS], refused: &mut bool) {
+    if let Some(pci::Passed { slot, at, value }) = passed
+        && let Some(card) = cards[slot]
+        && let Err(error) = pci_config_write(card, at, value)
+        && !core::mem::replace(refused, true)
+    {
+        say(format_args!(
+            "vm-host: card {}: {value:#x} was not written to {at:#x}: {error:?}\n",
+            slot + 1
+        ));
+    }
+}
+
+/// Gives the guest a network card, the sound controller or a graphics card, with its registers from `at` on.
+fn lend(
+    vm: &Vm,
+    slot: usize,
+    card: Handle,
+    at: u64,
+    wake: Notification,
+) -> Result<pci::Card, Error> {
+    let bars = vm.lend(card, at)?;
+    // Windows that are too large for the place lie over the devices that are imitated.
+    if at < devices::FIRST
+        && bars
+            .iter()
+            .any(|[start, size]| start + size > devices::FIRST)
+    {
+        return Err(Error::NoMemory);
+    }
     pci_irq_bind(card, wake, CARD_NEWS << slot)?;
     Ok(pci::Card::new(
         |at| pci_config_read(card, at).unwrap_or(u32::MAX),

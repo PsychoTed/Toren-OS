@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The PCI bus the guest sees when it has network cards (ADR-0067): a host bridge and the cards. Linux talks to a
 //! card's registers directly, and only its configuration is imitated here. What it writes there changes the
-//! imitation and never the card, apart from two registers of Broadcom's Wi-Fi cards ([`Passed`]).
+//! imitation and never the card, apart from two registers of Broadcom's Wi-Fi cards and one of a graphics card ([`Passed`]).
 
 use core::ops::RangeInclusive;
 
@@ -36,6 +36,13 @@ const WINDOW: usize = 0x80 / 4;
 const BELL: usize = 0x98 / 4;
 const BROADCOM: u32 = 0x14e4;
 const WIFI: u32 = 0x0280;
+/// NVIDIA's cards show their configuration in their registers too, as far in as this, and that of their sound after it. The kernel keeps those
+/// pages from the guest, and here is the answer: the imitation again, and that there is no sound. A write of 0 to the maker's register at [`REARM`] lets the next interrupt come, and has to reach the card.
+const NVIDIA: u32 = 0x10de;
+const DISPLAY: u32 = 0x03;
+const MIRROR: u64 = 0x8_8000;
+const MIRROR_SIZE: u64 = 0x4000;
+const REARM: u64 = 0x704;
 const MSI_ENABLED: u32 = 1 << 16;
 /// The driver of a sound controller changes registers of the maker's own at 0x42 to 0x4b and 0x78, which read as 0 here, so its
 /// capabilities are above them. The kernel has set the real ones.
@@ -61,6 +68,8 @@ pub struct Card {
     msi: usize,
     /// Its driver needs [`WINDOW`] and [`BELL`] of the real card.
     broadcom: bool,
+    /// Where the guest looks for the configuration in the registers of a graphics card.
+    mirror: Option<u64>,
 }
 
 impl Card {
@@ -121,11 +130,14 @@ impl Card {
         if broadcom {
             writable[WINDOW] = !0;
         }
+        let nvidia = registers[0] & 0xffff == NVIDIA && registers[2] >> 24 == DISPLAY;
+        let mirror = (nvidia && bars[0][1] >= MIRROR + MIRROR_SIZE).then_some(bars[0][0] + MIRROR);
         Self {
             registers,
             writable,
             msi,
             broadcom,
+            mirror,
         }
     }
 
@@ -176,6 +188,35 @@ impl Pci {
             selected: 0,
             cards: [const { None }; CARDS],
         }
+    }
+
+    /// The card whose configuration is shown at `address` of the memory, and how far into it that is.
+    fn mirrored(&self, address: u64) -> Option<(usize, u64)> {
+        self.cards.iter().enumerate().find_map(|(slot, card)| {
+            let offset = address.checked_sub(card.as_ref()?.mirror?)?;
+            (offset < MIRROR_SIZE).then_some((slot, offset))
+        })
+    }
+
+    /// `None`: nothing of a card's is there.
+    pub fn memory_read(&self, address: u64, width: usize) -> Option<u64> {
+        let (slot, offset) = self.mirrored(address)?;
+        // What lies above the imitation has no meaning for the driver.
+        let register = self.cards[slot]
+            .as_ref()?
+            .registers
+            .get(offset as usize / 4);
+        Some((register.copied().unwrap_or(0) >> (8 * (offset & 3)) & mask(width)).into())
+    }
+
+    /// What the real card has to get of a write to the memory. Every other write to these pages is dropped.
+    pub fn memory_write(&self, address: u64, width: usize, value: u64) -> Option<Passed> {
+        let (slot, offset) = self.mirrored(address)?;
+        ((offset, width, value) == (REARM, 4, 0)).then_some(Passed {
+            slot,
+            at: REARM as u16,
+            value: 0,
+        })
     }
 
     /// Without a card there is no bus either.
@@ -393,6 +434,51 @@ mod tests {
         assert_eq!(passed(0x095a_8086, 0x0280), (vec![], 0));
         // A sound controller has its MSI there.
         assert_eq!(passed(0xa171_8086, 0x0403).0, vec![]);
+    }
+
+    #[test]
+    fn a_graphics_card_shows_its_configuration_in_its_registers() {
+        let card = |vendor: u32, class: u32| {
+            let read = move |at| match at {
+                0 => 0x1f11_0000 | vendor,
+                8 => class << 16,
+                at => real(at),
+            };
+            let mut bars = [[0; 2]; 6];
+            bars[0] = [0x8000_0000, 0x100_0000];
+            let mut pci = Pci::new();
+            pci.cards[1] = Some(Card::new(read, &bars));
+            pci
+        };
+        let pci = card(NVIDIA, 0x0300);
+        assert_eq!(pci.memory_read(0x8008_8000, 4), Some(0x1f11_10de));
+        assert_eq!(pci.memory_read(0x8008_8002, 2), Some(0x1f11));
+        assert_eq!(pci.memory_read(0x8008_8488, 4), Some(0));
+        assert_eq!(pci.memory_read(0x8008_8ffe, 4), Some(0));
+        // Its sound over HDMI, which `nouveau` asks for.
+        assert_eq!(pci.memory_read(0x8008_a15c, 4), Some(0));
+        for outside in [0, 0x8008_7ffc, 0x8008_c000, u64::MAX] {
+            assert_eq!(pci.memory_read(outside, 4), None);
+            assert_eq!(pci.memory_write(outside, 4, 0), None);
+        }
+        // Of all writes there, one reaches the card.
+        let passed: Vec<Passed> = (0x8008_8000..0x8008_c000)
+            .flat_map(|at| {
+                [(1, 0), (2, 0), (4, 0), (4, 1), (8, 0)].map(|(width, value)| (at, width, value))
+            })
+            .filter_map(|(at, width, value)| pci.memory_write(at, width, value))
+            .collect();
+        let rearm = Passed {
+            slot: 1,
+            at: 0x704,
+            value: 0,
+        };
+        assert_eq!(passed, [rearm]);
+        // Another maker's, and NVIDIA's sound.
+        for pci in [card(0x8086, 0x0300), card(NVIDIA, 0x0403)] {
+            assert_eq!(pci.memory_read(0x8008_8000, 4), None);
+            assert_eq!(pci.memory_write(0x8008_8704, 4, 0), None);
+        }
     }
 
     #[test]

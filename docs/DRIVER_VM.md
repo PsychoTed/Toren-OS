@@ -368,7 +368,7 @@ clean music down to 5 ms.
 
 ## Graphics
 
-**Begun, nothing is lent yet** ([ADR-0071](adr/0071-graphics-sound-and-other-devices.md), step 5). First comes a test stick that starts the guest's Linux directly on a
+**Begun: Toren can lend a second NVIDIA card, but no real one has been lent yet, and no image has the guest** ([ADR-0071](adr/0071-graphics-sound-and-other-devices.md), step 5). First comes a test stick that starts the guest's Linux directly on a
 computer, without Toren (`tools/driver-vm/try-graphics-stick.sh`). For each graphics unit it tells: numbers, IOMMU group, kinds of reset and memory
 windows; whether Linux starts it; and whether Mesa draws 1920 × 1080 on it without a screen, how fast, and how long the copy to ordinary memory
 takes. A second NVIDIA card is then taken from its driver, reset and started again three times, as when a guest ends. The log goes to the stick. Every run has a log of its own.
@@ -399,16 +399,22 @@ licences. For the RTX 20 series one version is 14 MB packed. AMD's terms have no
 
 ### What lending a graphics card needs that a network card did not
 
-From the source of Linux 6.18.70's `nouveau` and of Toren, not tried:
+From the source of Linux 6.18.70's `nouveau` and of Toren. **Built** means tried in QEMU with an imitated card, not with a real one:
 
 | | Why | Where |
 |---|---|---|
-| Room for the memory windows | The RTX 2060 has 16, 256 and 32 MiB. The windows start at 0xe0000000 and `virtio` lies at 0xd0000000, so 256 MiB do not fit before the interrupt controllers | `vm-host` |
+| Room for the memory windows | The RTX 2060 has 16, 256 and 32 MiB. **Built:** they start at 0x80000000 and can reach 0xd0000000, where `virtio` begins. A card whose window has been enlarged (Resizable BAR, 1 GiB and more) does not fit, and the guest does not start | `vm-host` |
 | Large pages for windows and memory | **Built**, see below. With an entry for every 4 KiB, the list of a 256 MiB window alone took 1 MiB of the kernel's heap | kernel |
-| The page at 0x88000 of the registers | It mirrors the card's real configuration. A guest could turn off the card's MSI or move its windows there, so the kernel must keep that page, as it keeps an MSI-X table, and `vm-host` answer in its place. Whether the card's own firmware reads it another way is not known | both |
+| The page at 0x88000 of the registers | It mirrors the card's real configuration, and 0x8a000 that of its sound. A guest could turn off the card's MSI or move its windows there. **Built:** the kernel keeps 0x88000 to 0x8bfff, as it keeps an MSI-X table, and `vm-host` answers there from its imitated configuration. One write goes on to the real card, checked by the kernel: 0 to 0x704, with which `nouveau` lets the next interrupt come. Cards after the RTX 40 series have the mirror in another place, and are not lent | both |
 | The card's own firmware (VBIOS) | `nouveau` looks for it in the card's registers first, and then in ACPI. The guest has no ACPI. The RTX 2060 has it in its registers. The GTX 1050 in the GL753VD does not: only ACPI has it there | nothing for the first card, `vm-host` for the second |
-| All functions of the card | Sound over HDMI and USB-C share its slot, and reset together with it. They are held and not lent. `xhci-driver` tries the USB-C one today, and fails (#333) | kernel |
-| 14 to 30 MB of firmware, 24 MB of Mesa | More than the guest's RAM disk should carry. The archive that Linux asks for files (`firmware`) exists | `vm-host` |
+| All functions of the card | Sound over HDMI and USB-C share its slot, and reset together with it. **Built:** when the image has a graphics guest and the card can be lent, nothing gets the other functions. The USB-C port of such a card then does not work in Toren. `xhci-driver` tried it before, and failed (#333) | kernel |
+| 14 to 30 MB of firmware, 24 MB of Mesa | More than the guest's RAM disk should carry. The archive that Linux asks for files (`firmware`) exists. The guest that tries the card has everything in its RAM disk, 22 MB packed | `vm-host` |
+
+**Which cards:** NVIDIA's from Turing (GTX 16, RTX 20) to the RTX 40 series, and only when all of this holds: the firmware's picture, which Toren draws in, is
+on another unit; the card can reset itself (Function Level Reset); and the IOMMU shields it. There is no way around it for a computer without an IOMMU.
+
+**To try one:** `tools/driver-vm/try-graphics-guest.sh` makes a RAM disk whose program draws with the card and then lets the guest crash in the middle of a drawing. Toren takes
+the card back, resets it and starts the guest again, three times. The boot modules are `driver-vm-graphics-linux` and `driver-vm-graphics-ramdisk`.
 
 ### Memory for the graphics guest
 

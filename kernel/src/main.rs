@@ -236,6 +236,7 @@ extern "C" fn kmain2() -> ! {
                 Some(plan) => virtual_guest::host::play_tone(&plan),
                 None => virtual_guest::host::start_sound_at_boot(),
             }
+            virtual_guest::host::start_graphics_at_boot();
         }
     }
     // Firmware AML runs only in its own process; it reports, answers the I2C touchpad

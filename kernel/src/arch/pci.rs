@@ -2299,6 +2299,9 @@ enum DriverClass {
     /// A built-in sound controller, for a virtual machine of its own (ADR-0071).
     #[cfg(target_arch = "x86_64")]
     Sound,
+    /// A graphics card beside the unit that shows Toren's picture, for a virtual machine of its own (ADR-0071).
+    #[cfg(target_arch = "x86_64")]
+    Graphics,
 }
 
 fn driver_class(function: &Function) -> Option<DriverClass> {
@@ -2324,6 +2327,10 @@ fn driver_class(function: &Function) -> Option<DriverClass> {
         #[cfg(target_arch = "x86_64")]
         if is_built_in_sound(function) {
             return Some(DriverClass::Sound);
+        }
+        #[cfg(target_arch = "x86_64")]
+        if is_second_graphics(function, has_picture(function)) {
+            return Some(DriverClass::Graphics);
         }
         None
     }
@@ -2372,10 +2379,37 @@ fn is_built_in_sound(function: &Function) -> bool {
         }
 }
 
+/// NVIDIA's cards from Turing (GTX 16, RTX 20) to Ada (RTX 40), which run the firmware that the guest's driver needs. Those after them
+/// show their configuration in another place ([`kept_registers`]). Never the card with the firmware's picture, which Toren draws in, and
+/// none when nobody knows where that is.
+#[cfg(target_arch = "x86_64")]
+fn is_second_graphics(function: &Function, has_picture: bool) -> bool {
+    matches!(function.class >> 8, 0x0300 | 0x0302)
+        && function.vendor == 0x10de
+        && matches!(function.product, 0x1e00..=0x2aff)
+        && !has_picture
+        && crate::display::firmware_picture().is_some()
+}
+
+/// Registers in a BAR that no guest maps: `vm-host` answers there, as for the table of MSI-X. NVIDIA's cards show their real configuration
+/// at 0x88000 and that of their sound function at 0x8a000. A guest could move the card's windows or change its interrupts there. The pages
+/// between and after them, up to the link's registers at 0x8c000, are kept as well: the driver uses nothing there.
+#[cfg(target_arch = "x86_64")]
+fn kept_registers(function: &Function, slot: usize) -> Option<core::ops::Range<u64>> {
+    (slot == 0 && driver_class(function) == Some(DriverClass::Graphics)).then_some(0x8_8000..0x8_c000)
+}
+
+/// What the driver of an NVIDIA card writes to its real configuration after every interrupt, so that the next one comes. It is a register of
+/// the maker's own.
+#[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+fn graphics_may_write(offset: u64, value: u32) -> bool {
+    (offset, value) == (0x704, 0)
+}
+
 /// Can only a virtual machine have it?
 #[cfg(target_arch = "x86_64")]
 fn is_lent(function: &Function) -> bool {
-    matches!(driver_class(function), Some(DriverClass::Lent | DriverClass::Sound))
+    matches!(driver_class(function), Some(DriverClass::Lent | DriverClass::Sound | DriverClass::Graphics))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -2383,10 +2417,10 @@ fn is_sound(function: &Function) -> bool {
     driver_class(function) == Some(DriverClass::Sound)
 }
 
-/// Is the function lent only if everything shields it? That is what lending sound controllers was accepted for (ADR-0071).
+/// Is the function lent only if everything shields it? That is what lending sound controllers and graphics cards was accepted for (ADR-0071).
 #[cfg(target_arch = "x86_64")]
 fn only_shielded(function: &Function) -> bool {
-    is_sound(function) || ONLY_SHIELDED.load(core::sync::atomic::Ordering::Relaxed)
+    matches!(driver_class(function), Some(DriverClass::Sound | DriverClass::Graphics)) || ONLY_SHIELDED.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// Maximum pinned backing per assignment, selected by device class.
@@ -2396,7 +2430,7 @@ fn dma_page_limit(function: &Function) -> u64 {
         Some(DriverClass::VirtioBlock | DriverClass::Ahci | DriverClass::Nvme | DriverClass::Sdhci | DriverClass::Gem) => (1024 * 1024) / PAGE_SIZE,
         // A card that is lent out has the guest's memory instead.
         #[cfg(target_arch = "x86_64")]
-        Some(DriverClass::Lent | DriverClass::Sound) => 0,
+        Some(DriverClass::Lent | DriverClass::Sound | DriverClass::Graphics) => 0,
         // No DMA backing means `pci_enable_bus_master` always refuses.
         Some(DriverClass::LpssI2c) | None => 0,
     }
@@ -2497,7 +2531,7 @@ impl Device {
         super::pci_dma::lend(function.address(), memory)
     }
 
-    /// Write to the real configuration of a card that a guest has: Broadcom's Wi-Fi alone, and two registers there.
+    /// Write to the real configuration of a card that a guest has: two registers of Broadcom's Wi-Fi, and one of a graphics card.
     #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
     pub(crate) fn write_config(&self, pid: u64, offset: u64, value: u32) -> Result<(), crate::cap::CapError> {
         use crate::cap::CapError;
@@ -2507,7 +2541,9 @@ impl Device {
             if function.owner != pid || function.root.is_none() {
                 return Err(CapError::Revoked);
             }
-            if function.quarantine.is_some() || !is_broadcom_wifi(function) || !broadcom_may_write(offset, value) {
+            let allowed = is_broadcom_wifi(function) && broadcom_may_write(offset, value)
+                || driver_class(function) == Some(DriverClass::Graphics) && graphics_may_write(offset, value);
+            if function.quarantine.is_some() || !allowed {
                 return Err(CapError::Denied);
             }
             probe_config_dword(offset as usize, value);
@@ -3175,6 +3211,10 @@ impl Device {
         if let Some(reason) = platform_mmio_denial(interval.start, interval.end) {
             return Err(deny(reason));
         }
+        #[cfg(target_arch = "x86_64")]
+        if kept_registers(function, slot).is_some_and(|kept| offset < kept.end && kept.start < offset + len) {
+            return Err(deny("page shows the card's configuration"));
+        }
         if let Some((start, end)) = msix.into_iter().flatten()
             .find(|&(start, end)| interval.start < end && start < interval.end)
         {
@@ -3235,12 +3275,12 @@ pub enum ClaimError {
     NoMemory = 5,
 }
 
-/// What is missing in the protection of a card that a guest has, and the device in use that it can reach. Other lent cards do
-/// not count: they all go to the one driver VM, which may let them reach each other.
+/// What is missing in the protection of a card that a guest has, and the device in use that it can reach. Other lent cards of
+/// its kind do not count: they all go to the one guest, which may let them reach each other.
 #[cfg(target_arch = "x86_64")]
 fn exposed(functions: &[Function], function: &Function) -> Option<(NotLent, Option<super::pci_dma::Address>)> {
     let neighbour = || functions.iter()
-        .filter(|other| other.assigned && !(is_lent(other) && is_sound(other) == is_sound(function)))
+        .filter(|other| other.assigned && !(is_lent(other) && driver_class(other) == driver_class(function)))
         .map(Function::address)
         .find(|&other| super::iommu::together(function.address(), other));
     match super::iommu::shielded(function.address()) {
@@ -3270,6 +3310,26 @@ fn group_taken(functions: &[Function], function: &Function) -> Option<super::pci
         .find(|&other| super::iommu::together(function.address(), other))
 }
 
+/// A graphics card that a guest may have, of which `function` is another part: its sound over HDMI or its USB-C. They stay unused, also
+/// before the card is lent, since they are reset with it and it reaches them. Only when there is a guest for it, and the card can be lent.
+#[cfg(target_arch = "x86_64")]
+fn part_of_graphics(functions: &[Function], function: &Function) -> Option<super::pci_dma::Address> {
+    #[cfg(feature = "hypervisor")]
+    if crate::virtual_guest::host::lends_graphics() {
+        return functions.iter()
+            .filter(|card| {
+                (card.segment, card.bus, card.device) == (function.segment, function.bus, function.device)
+                    && card.function != function.function
+                    && driver_class(card) == Some(DriverClass::Graphics)
+                    && resets_itself(card.config).is_some()
+            })
+            .map(Function::address)
+            .find(|&card| super::iommu::shielded(card).is_ok());
+    }
+    let _ = (functions, function);
+    None
+}
+
 pub fn claim(address: (u16, u8, u8, u8)) -> Result<TryArc<Device>, ClaimError> {
     let dma_pages = TryArc::new(core::sync::atomic::AtomicU64::new(0))
         .map_err(|_| ClaimError::NoMemory)?;
@@ -3289,6 +3349,12 @@ pub fn claim(address: (u16, u8, u8, u8)) -> Result<TryArc<Device>, ClaimError> {
         #[cfg(target_arch = "x86_64")]
         let function = {
             let function = *function;
+            if let Some(card) = part_of_graphics(&functions, &function) {
+                drop(functions);
+                let (s, b, d, f) = address;
+                crate::println!("PCI: {s:04x}:{b:02x}:{d:02x}.{f} is not used: it is part of the graphics card at function {}", card.3);
+                return Err(ClaimError::Unusable);
+            }
             if let Some(other) = group_taken(&functions, &function) {
                 drop(functions);
                 let (s, b, d, f) = address;
@@ -3571,16 +3637,30 @@ pub(crate) fn exposure(address: (u16, u8, u8, u8)) -> Option<(NotLent, Option<(u
 #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
 pub(crate) fn exposed_card() -> Option<bool> {
     let functions = FUNCTIONS.lock();
-    functions.iter().filter(|function| is_lent(function) && !is_sound(function))
+    functions.iter().filter(|function| driver_class(function) == Some(DriverClass::Lent))
         .filter_map(|function| exposed(&functions, function))
         .map(|(why, _)| why.reaches_all())
         .max()
 }
 
-/// The network cards, or the sound controllers, that could be lent to a virtual machine.
+/// What a guest is for.
 #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
-pub(crate) fn cards_for_guests(sound: bool) -> Vec<(u16, u8, u8, u8)> {
-    FUNCTIONS.lock().iter().filter(|function| is_lent(function) && is_sound(function) == sound).map(Function::address).collect()
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Purpose {
+    Network,
+    Sound,
+    Graphics,
+}
+
+/// The cards that could be lent to the virtual machine for `purpose`.
+#[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+pub(crate) fn cards_for_guests(purpose: Purpose) -> Vec<(u16, u8, u8, u8)> {
+    let class = match purpose {
+        Purpose::Network => DriverClass::Lent,
+        Purpose::Sound => DriverClass::Sound,
+        Purpose::Graphics => DriverClass::Graphics,
+    };
+    FUNCTIONS.lock().iter().filter(|function| driver_class(function) == Some(class)).map(Function::address).collect()
 }
 
 /// The case `driver_vm_refused`: is a wired card there, and why did no guest get it?
@@ -3700,7 +3780,7 @@ fn halt_assigned(class: DriverClass, device: &Device, function: &Function, acces
             }).is_ok(),
         // The kernel does not know how. It is always reset, once its accesses have been turned off.
         #[cfg(target_arch = "x86_64")]
-        DriverClass::Lent => true,
+        DriverClass::Lent | DriverClass::Graphics => true,
         // Its reset comes afterwards, and is what decides.
         #[cfg(target_arch = "x86_64")]
         DriverClass::Sound => {
@@ -4374,7 +4454,7 @@ fn reset_device_dma(
                 DriverClass::Gem => stop_gem(function, alias, &mut || crate::sched::sleep_ms(1)).map_err(|_| ()),
                 DriverClass::LpssI2c => stop_lpss(false, function, alias, &mut || crate::sched::sleep_ms(1)).map_err(|_| ()),
                 #[cfg(target_arch = "x86_64")]
-                DriverClass::Lent => way_to_reset(function).ok_or(())
+                DriverClass::Lent | DriverClass::Graphics => way_to_reset(function).ok_or(())
                     .and_then(|reset| reset_function(function.config, reset).map_err(|_| ())),
                 #[cfg(target_arch = "x86_64")]
                 DriverClass::Sound => stop_sound(function).map_err(|_| ()),
@@ -5741,6 +5821,37 @@ fn test_broadcom_writes() -> bool {
     true
 }
 
+/// Which graphics cards a guest can have, which of their registers it never maps, and what it writes to their real configuration.
+#[cfg(feature = "selftest")]
+fn test_second_graphics() -> bool {
+    #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+    {
+        let Some(real) = FUNCTIONS.lock().first().copied() else { return false };
+        let card = |vendor, product, class| Function { vendor, product, class, bars: [None; 6], ..real };
+        let known = crate::display::firmware_picture().is_some();
+        let lent = |vendor, product, class, picture| is_second_graphics(&card(vendor, product, class), picture);
+        // An RTX 2060, as a card with and without connectors.
+        let cards = lent(0x10de, 0x1f11, 0x030000, false) == known
+            && lent(0x10de, 0x1f11, 0x030200, false) == known
+            // Toren's picture is on it.
+            && !lent(0x10de, 0x1f11, 0x030000, true)
+            // Its sound, a GTX 1050, an RTX 50, and Intel's.
+            && !lent(0x10de, 0x10f9, 0x040300, false)
+            && !lent(0x10de, 0x1c8d, 0x030000, false)
+            && !lent(0x10de, 0x2c02, 0x030000, false)
+            && !lent(0x8086, 0x3e9b, 0x030000, false);
+        let rtx = card(0x10de, 0x1f11, 0x030000);
+        let kept = kept_registers(&rtx, 0) == known.then_some(0x8_8000..0x8_c000)
+            && kept_registers(&rtx, 1).is_none()
+            && kept_registers(&card(0x8086, 0x10c9, 0x020000), 0).is_none();
+        let allowed = (0..0x1004).flat_map(|offset| [0, 1, u32::MAX].map(|value| (offset, value)))
+            .filter(|&(offset, value)| graphics_may_write(offset, value));
+        cards && kept && allowed.eq([(0x704, 0)])
+    }
+    #[cfg(not(all(feature = "hypervisor", target_arch = "x86_64")))]
+    true
+}
+
 #[cfg(feature = "selftest")]
 fn test_reset_without_pcie_status() -> bool {
     use core::cell::Cell;
@@ -5913,6 +6024,7 @@ pub fn test_scan() -> bool {
         && test_activation_failures()
         && test_reset_without_pcie_status()
         && test_broadcom_writes()
+        && test_second_graphics()
         && test_msi_preconditions()
         && super::pci_irq::test_interrupt_budget()
         && test_alias_deadlines()

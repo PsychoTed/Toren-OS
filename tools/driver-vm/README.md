@@ -85,6 +85,10 @@ tools/driver-vm/try-graphics-stick.sh $W/try-graphics/arch/x86/boot/bzImage MESA
 Ubuntu's `linux-firmware-*-graphics` packages. To try the stick in QEMU, lay Ubuntu's `libvulkan_lvp.so`, which draws on the CPU, beside the others, and set
 `CMDLINE=STEPS=1` for less work in each picture. No script fetches these parts yet; that comes with the guest itself.
 
+To try a card that Toren lends, `build-kernel.sh $W/linux $W/graphics graphics` makes the guest's Linux, and `try-graphics-guest.sh MESA FIRMWARE $W/graphics.gz` a RAM disk
+whose program draws and then lets the guest crash. They are the boot modules `driver-vm-graphics-linux` and `driver-vm-graphics-ramdisk`. The RAM disk may have 64 MiB packed, and
+the guest has 192 MiB for all of it, so `FIRMWARE` should have one card's files.
+
 Needs `gcc`, `make`, `flex`, `bison`, `bc`, `cpio`, the headers of libelf and OpenSSL, QEMU and the Rust target
 `x86_64-unknown-linux-musl`. The login program also needs `pkg-config` and the headers and static libraries of
 `libnl-3`, `libnl-genl-3` and OpenSSL, and the firmware `curl`, `dpkg-deb` and `zstd`. The kernel takes one to two minutes on four cores.
