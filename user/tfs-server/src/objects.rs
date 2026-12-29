@@ -379,6 +379,9 @@ impl<D: BlockDevice> Service<D> {
         };
         let row = self.grants.rows.get(&badge).ok_or(ERR_REVOKED)?;
         let (obj, kind, write, app) = (row.obj, row.kind, row.write, row.app);
+        if self.trees.is_removing(obj) {
+            return Err(ERR_NOT_FOUND);
+        }
         // What is opened or created here goes with the grant it came through.
         let origin = if row.origin == 0 { badge } else { row.origin };
         let need_file = |k| {
@@ -677,7 +680,7 @@ impl<D: BlockDevice> Service<D> {
             return Err(ERR_EXISTS);
         }
         let result = self.rename_held(from, to);
-        self.finish(result)
+        self.finish(result.map(drop))
     }
 
     /// One part of a copy. The data never leaves the server, and each part is a transaction, so a

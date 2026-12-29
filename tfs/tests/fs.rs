@@ -267,6 +267,87 @@ fn truncate_shrink_then_grow_gives_zeros() {
     }
 }
 
+/// TFS-029: in steps a file gets as small as at once, and each step takes no more than it may.
+#[test]
+fn truncate_in_steps() {
+    let mut fs = mkfs(MemDevice::new(4096), false).unwrap();
+    for log2 in [12u8, 14, 17] {
+        let cs = 1u64 << log2;
+        for size in [0, 1, cs, 150_001, 399_999, 400_000, 500_000] {
+            for max in [0, cs, 100_000, 1 << 20] {
+                let f = fs.create_file(V, Some(log2)).unwrap();
+                let mut want = bytes(log2 as u64, 400_000);
+                fs.write(V, f, 0, &want).unwrap();
+                let mut steps = 0;
+                loop {
+                    let before = fs.stat(V, f).unwrap().size;
+                    let done = fs.truncate_step(V, f, size, max).unwrap();
+                    let now = fs.stat(V, f).unwrap().size;
+                    assert!(before.saturating_sub(now) <= max.max(cs));
+                    assert_eq!(done, now == size);
+                    steps += 1;
+                    if done {
+                        break;
+                    }
+                    assert!(now < before && now > size);
+                    want.truncate(now as usize);
+                    assert_file(&mut fs, f, &want);
+                }
+                let taken = 400_000u64.saturating_sub(size);
+                assert!(steps <= taken.div_ceil(max.max(cs)) + 1);
+                want.resize(size as usize, 0);
+                assert_file(&mut fs, f, &want);
+                for (pos, len) in chunks(&mut fs, f) {
+                    assert!(pos + len as u64 <= size);
+                }
+                fs.remove_object(V, f).unwrap();
+                for _ in 0..40 {
+                    fs.commit().unwrap();
+                }
+            }
+        }
+    }
+}
+
+/// Holes are not counted: a file that says it is huge takes a step for each piece it has.
+#[test]
+fn steps_skip_holes() {
+    let mut fs = mkfs(MemDevice::new(2048), false).unwrap();
+    let f = fs.create_file(V, Some(12)).unwrap();
+    for at in [0, 1 << 30, 1 << 50, (1 << 61) + 5] {
+        fs.write(V, f, at, b"x").unwrap();
+    }
+    fs.truncate(V, f, 1 << 62).unwrap();
+    let mut steps = 1;
+    while !fs.truncate_step(V, f, 0, 1 << 20).unwrap() {
+        steps += 1;
+    }
+    assert!(steps <= 5, "{steps} steps");
+    assert_eq!(chunks(&mut fs, f), vec![]);
+    // Nothing but a hole.
+    fs.truncate(V, f, 1 << 62).unwrap();
+    assert_eq!(fs.truncate_step(V, f, 7, 1), Ok(true));
+}
+
+#[test]
+fn content_is_removed_from_the_start() {
+    let mut fs = mkfs(MemDevice::new(2048), false).unwrap();
+    let f = fs.create_file(V, Some(12)).unwrap();
+    let data = bytes(1, 700 * 4096);
+    fs.write(V, f, 0, &data).unwrap();
+    fs.commit().unwrap();
+    // Rounded up to whole chunks, and at least one.
+    for (max, taken) in [(0, 1), (4097, 2), (300 * 4096, 300)] {
+        assert_eq!(fs.remove_content(V, f, max), Ok(taken * 4096));
+    }
+    assert_eq!(chunks(&mut fs, f)[0].0, 303 * 4096);
+    assert_eq!(chunks(&mut fs, f).len(), 397);
+    assert_eq!(fs.stat(V, f).unwrap().size, data.len() as u64);
+    assert_eq!(fs.remove_content(V, f, u64::MAX), Ok(397 * 4096));
+    assert_eq!(fs.remove_content(V, f, u64::MAX), Ok(0));
+    assert_eq!(chunks(&mut fs, f), vec![]);
+}
+
 /// Att ta bort ett objekt tar bort inod och innehåll och lämnar tillbaka allt utrymme efter
 /// fördröjningen, utan att datablocken läses.
 #[test]

@@ -41,8 +41,9 @@ pub const POWERBOX_ROOT: &[u8] = b"/config/powerbox";
 /// (`under_key.rs`), and in RAM nothing is kept.
 pub const SECRETS_ROOT: &[u8] = b"/system/secrets";
 
-/// Files that a tree client (`service/trees.rs`) has open but whose last name is gone. Only the
-/// server itself uses this directory, and empties it when it mounts the volume.
+/// Files whose last name is gone, but which a tree client (`service/trees.rs`) has open or whose
+/// content is still being removed. Only the server itself uses this directory, and goes on emptying it
+/// when it has mounted the volume.
 pub const UNLINKED_ROOT: &[u8] = b"/config/unlinked";
 
 /// The key of the files in [`SECRETS_ROOT`] when the pool is not encrypted (`under_key.rs`). Only the

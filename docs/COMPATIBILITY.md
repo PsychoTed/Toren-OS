@@ -242,8 +242,10 @@ Only the app's own processes are on it, so nothing outside the app can be reache
 * A program that leaves more than 8 MiB unread loses its connection, and no message is longer than 4 MiB.
 
 * A file that is removed or replaced while a program has it open stays until it is closed. Until then it
-  lies in `/config/unlinked`, which nobody can open, and which is emptied (except for the list of sockets below) when the disk is mounted.
-* Changes are visible to others at once, and are saved after at most a second or a megabyte, when
+  lies in `/config/unlinked`, which nobody can open, and which is emptied (except for the list of sockets below) after the disk is mounted.
+* A file of more than 64 MiB is gone at once when it is removed or replaced, but its room comes back little by little in
+  the background ([TFS.md](TFS.md), "Removing a large file").
+* Changes are visible to others at once, and are saved after at most a second or four megabytes, when
   another program changes something, or when the program asks (`fsync`). A power cut in between loses
   those changes, but not half of one. If saving fails, the program gets errors from then on.
 * A socket with a name is an empty file on the disk, and `tfs-server` keeps a list of which files are sockets, at most
