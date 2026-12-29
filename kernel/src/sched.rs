@@ -1159,11 +1159,16 @@ fn cpu_to_take(s: &Sched, c: &[Cpu; MAX_CPUS], i: usize) -> Option<usize> {
         used.add(cpu.since, now);
         urgent || !used.less_than(LIGHT_NS, now) && cpu.light.less_than(LIGHT_SHARE_NS, now)
     };
-    let ordinary = |cpu: &usize| {
-        let current = c[*cpu].current;
-        thread.pinned.map_or(!rests(*cpu), |p| p == *cpu) && current != NONE && s.live()[current].as_ref().is_some_and(|t| t.urgent.is_none() && gives_way(&c[*cpu], t))
+    let takes = |&cpu: &usize| {
+        let current = c[cpu].current;
+        current != NONE && s.live()[current].as_ref().is_some_and(|t| t.urgent.is_none() && gives_way(&c[cpu], t))
     };
-    Some(thread.cpu).filter(ordinary).or_else(|| (0..MAX_CPUS).find(ordinary))
+    // Every wake with no idle core comes here, so a thread that can run on one core only looks at that one.
+    if thread.pinned.is_some() {
+        return thread.pinned.filter(takes);
+    }
+    let takes = |cpu: &usize| !rests(*cpu) && takes(cpu);
+    Some(thread.cpu).filter(takes).or_else(|| (0..MAX_CPUS).find(takes))
 }
 
 /// The threads of `process` are urgent from now on, but not those that it starts later.
