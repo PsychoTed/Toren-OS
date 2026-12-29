@@ -69,7 +69,7 @@ impl App {
 
 fn start() -> (Bus, Portal, App) {
     let mut bus = Bus::new([1; 16], 0);
-    let portal = Portal::start(&mut bus);
+    let portal = Portal::start(&mut bus, Scheme::Dark);
     let app = App::new(&mut bus);
     (bus, portal, app)
 }
@@ -131,6 +131,70 @@ fn a_running_app_opens_a_file() {
         portal.serve(&mut bus);
         assert_eq!(portal.has_taken(), Some(kind == RETURN));
     }
+}
+
+#[test]
+fn programs_hear_that_the_desktop_is_dark() {
+    let (mut bus, mut portal, mut app) = start();
+    let mut ask = |member, values: Values| {
+        app.call(&mut bus, NAME, (PLACE, SETTINGS, member), &values);
+        portal.serve(&mut bus);
+        let messages = app.messages(&mut bus);
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        messages.into_iter().next().unwrap()
+    };
+    let groups = |names: &[&str]| {
+        let mut values = Values {
+            types: "as".into(),
+            ..Values::default()
+        };
+        values
+            .values
+            .array(4, |list| names.iter().for_each(|name| list.string(name)));
+        values
+    };
+    for (names, is_there) in [
+        (&[][..], true),
+        (&[""], true),
+        (&["org.gnome.desktop.interface", APPEARANCE], true),
+        (&["org.freedesktop.*"], true),
+        (&["org.gnome.*", "org.freedesktop"], false),
+    ] {
+        let (header, body) = ask("ReadAll", groups(names));
+        assert_eq!(
+            (header.kind, &header.signature[..]),
+            (RETURN, "a{sa{sv}}"),
+            "{names:?}"
+        );
+        let mut list = Reader::new(&body, header.big).array(8).unwrap();
+        assert_eq!(list.is_empty(), !is_there, "{names:?}");
+        if is_there {
+            assert_eq!(list.string(), Some(APPEARANCE));
+            let mut own = list.array(8).unwrap();
+            assert_eq!((own.string(), own.signature()), (Some(SCHEME), Some("u")));
+            assert_eq!((own.u32(), own.is_empty()), (Some(1), true));
+            assert!(list.is_empty());
+        }
+    }
+    let setting = |group: &str, name: &str| {
+        let mut values = Values::text(group);
+        values.add_text(name);
+        values
+    };
+    for (member, depth) in [("Read", 2), ("ReadOne", 1)] {
+        let (header, body) = ask(member, setting(APPEARANCE, SCHEME));
+        assert_eq!((header.kind, &header.signature[..]), (RETURN, "v"));
+        let mut value = Reader::new(&body, header.big);
+        for _ in 1..depth {
+            assert_eq!(value.signature(), Some("v"));
+        }
+        assert_eq!((value.signature(), value.u32()), (Some("u"), Some(1)));
+        for (group, name) in [(APPEARANCE, "contrast"), ("a.b", SCHEME)] {
+            assert_eq!(ask(member, setting(group, name)).0.kind, ERROR);
+        }
+        assert_eq!(ask(member, Values::text(APPEARANCE)).0.kind, ERROR);
+    }
+    assert_eq!(ask("ReadAll", Values::text(APPEARANCE)).0.kind, ERROR);
 }
 
 #[test]

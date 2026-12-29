@@ -73,6 +73,12 @@ pub const WINDOWS_APPS_ROOT: &[u8] = b"/user/apps/windows";
 /// each that runs. No app has an id that starts with a dot.
 pub const LOOSE: &[u8] = b".files";
 
+/// The name in [`LINUX_APPS_ROOT`] of what says which app a folder in [`DOWNLOADS`] is of (docs/COMPATIBILITY.md).
+pub const OWNERS: &[u8] = b".downloads";
+
+/// Where an app that asks for it has a folder with its name.
+pub const DOWNLOADS: &[u8] = b"/user/Downloads";
+
 /// The name in [`WINDOWS_APPS_ROOT`] of what is left of the programs that the user removed, with a folder for each.
 pub const REMOVED: &[u8] = b".old";
 
@@ -236,7 +242,9 @@ pub fn hidden(access: Access, path: &[u8]) -> Option<&'static [u8]> {
 /// May a request `op` on `path` come through `tfs-apps`? It reads the installed programs, of which it
 /// can hand on a folder that nobody changes, and hands on the folder of one app in
 /// [`LINUX_APPS_ROOT`], which it can make. It keeps the Windows programs in [`WINDOWS_APPS_ROOT`] itself, since
-/// nothing installs them for it, and so has that as a whole. It can clear one of those in [`LOOSE`] or [`REMOVED`].
+/// nothing installs them for it, and so has that as a whole. It can clear one of those in [`LOOSE`] or [`REMOVED`]. It makes the
+/// apps' folders in [`DOWNLOADS`] and hands them on. That can be any folder right in there, as only [`OWNERS`] says which are the
+/// apps', and it keeps that itself.
 fn check_apps(op: u32, path: &[u8]) -> Option<bool> {
     let (path, len) = parts(path)?;
     let path = &path[..len];
@@ -251,14 +259,18 @@ fn check_apps(op: u32, path: &[u8]) -> Option<bool> {
     let (windows, windows_len) = parts(WINDOWS_APPS_ROOT)?;
     let in_windows = path.strip_prefix(&windows[..windows_len]);
     let windows = in_windows.is_some();
+    let owners = one_app && path[own_len] == OWNERS;
+    let (downloads, downloads_len) = parts(DOWNLOADS)?;
+    let in_downloads = path.strip_prefix(&downloads[..downloads_len]);
+    let for_app = matches!(in_downloads, Some([_]));
     Some(match op {
         CLEAR => {
             one_app && matches!(path[own_len..], [LOOSE, _])
                 || matches!(in_windows, Some([REMOVED, _]))
         }
-        MKDIR => one_app || above || windows,
-        TREE => one_app || windows,
-        TREE_TO_READ => windows,
+        MKDIR => one_app || above || windows || for_app || in_downloads == Some(&[]),
+        TREE => one_app || windows || for_app,
+        TREE_TO_READ => windows || owners || for_app,
         _ => false,
     })
 }
@@ -552,6 +564,22 @@ mod tests {
             }
             assert_eq!(tree(TREE, path), path == DATA, "{path:?}");
             assert!(!tree(TREE_TO_READ, path), "{path:?}");
+        }
+        // The apps' folders in Downloads: made and handed on, but not Downloads itself, nor what is further in.
+        let downloads = &b"/user/Downloads"[..];
+        let (browser, inside) = (b"/user/Downloads/Browser", b"/user/Downloads/Browser/a");
+        assert!(ok(Access::Apps, MKDIR, &[downloads]) && ok(Access::Apps, MKDIR, &[browser]));
+        assert!(!ok(Access::Apps, MKDIR, &[inside]));
+        for op in [TREE, TREE_TO_READ] {
+            assert!(tree(op, browser) && !tree(op, downloads) && !tree(op, inside));
+        }
+        // And whose they are.
+        let owner = &b"/user/apps/linux/.downloads/Browser/org.example.Browser"[..];
+        assert!(ok(Access::Apps, MKDIR, &[owner]) && tree(TREE_TO_READ, owner));
+        for path in [downloads, browser, inside, owner] {
+            for op in [LIST, READ, WRITE, REMOVE, CLEAR] {
+                assert!(!ok(Access::Apps, op, &[path]), "op {op} {path:?}");
+            }
         }
         // The Windows programs, all of them.
         for path in [
