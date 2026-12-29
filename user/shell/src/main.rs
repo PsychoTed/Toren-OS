@@ -588,6 +588,8 @@ mod target {
         wifi: Option<Handle>,
         /// Plays, and sets the volume, if there is a sound controller.
         sound: Option<Handle>,
+        /// The way to the graphics guest, if there is one.
+        graphics: Option<Handle>,
         info_buf: Option<info::Buffer>,
         tfs_client: Option<(Handle, u64)>,
         /// The disk's read-only endpoint and the `fsread` image (`foreign`).
@@ -767,6 +769,7 @@ mod target {
                 net: startup.capability("net"),
                 wifi: startup.capability("wifi"),
                 sound: startup.capability("sound"),
+                graphics: startup.capability("graphics"),
                 info_buf: info::buffer(),
                 tfs_client,
                 foreign: startup.capability("block-ro"),

@@ -145,6 +145,8 @@ pub(super) struct Program<'a> {
     pub reach: Option<u64>,
     /// It may play sound, if there is something to play on.
     pub plays: bool,
+    /// It may draw with the graphics card, if there is one and it has windows.
+    pub draws: bool,
     /// For the runtime alone: the folder that a new Windows program begins with.
     pub begin: Option<&'a OwnedHandle>,
     /// `None`: this shell asks the desktop, if it is in a terminal window.
@@ -778,6 +780,7 @@ impl Shell {
             folders: &[folder],
             reach: Some(reach),
             plays: true,
+            draws: true,
             begin: None,
             desktop: None,
         };
@@ -801,6 +804,7 @@ impl Shell {
             folders,
             reach,
             plays,
+            draws,
             begin,
             desktop,
         } = program;
@@ -824,6 +828,7 @@ impl Shell {
         // Without the sound service the program runs too, and finds no sound server.
         let service = self.sound.filter(|_| plays);
         let sound = service.and_then(|service| toren_sound::player(Endpoint(service)).ok());
+        let card = self.graphics.filter(|_| draws && windows.is_some());
         let has = |there, what| if there { what } else { 0 };
         let servers =
             has(windows.is_some(), places::HAS_WINDOWS) | has(sound.is_some(), places::HAS_SOUND);
@@ -898,6 +903,13 @@ impl Shell {
         // Its programs' sound goes through it alone, too.
         let sound = sound.as_ref();
         grants.add(sound.map(|sound| own("sound", sound, rights::SEND | rights::GRANT)));
+        // And what they draw with the graphics card.
+        grants.add(card.map(|handle| SpawnGrant {
+            name: "graphics",
+            handle,
+            rights: rights::SEND | rights::GRANT,
+            flags: 0,
+        }));
         // Files for a running app come there.
         let page = rights::READ | rights::WRITE | rights::MAP;
         grants.add([own("input", &keyboard.object, page)]);

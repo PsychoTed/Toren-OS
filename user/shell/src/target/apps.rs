@@ -63,6 +63,7 @@ struct About {
     wants_network: bool,
     wants_downloads: bool,
     wants_sound: bool,
+    wants_card: bool,
 }
 
 /// Whether it can be one name in a path.
@@ -161,6 +162,11 @@ fn about(tfs: Handle, app: &str) -> Result<About, Failed> {
         wants_sound: about
             .list("Context", "sockets")
             .any(|what| what == "pulseaudio"),
+        // Proton is there to draw, but Flathub has it as a part of Steam, which is the one that says it.
+        wants_card: is_proton
+            || about
+                .list("Context", "devices")
+                .any(|what| what == "dri" || what == "all"),
     })
 }
 
@@ -570,6 +576,7 @@ impl Shell {
             folders,
             reach: about.wants_network.then_some(np::rights::CONNECT),
             plays: about.wants_sound,
+            draws: about.wants_card,
             begin,
             desktop,
         };
@@ -618,6 +625,8 @@ impl Shell {
             folders,
             reach: None,
             plays: true,
+            // It would share the graphics guest with programs that the user has chosen to install.
+            draws: false,
             begin: None,
             desktop: Some(desktop),
         };
