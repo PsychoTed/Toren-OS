@@ -70,7 +70,8 @@ Not a decided order, only what is missing for somebody who wants to use Toren ev
 * **The kernel's size.** 756 KiB on `main` (CI, 2026-12-28), over the soft limit of 512 and 12 KiB below the hard limit of 768
   (`tests/budget.txt`). The review of its size freed 84 KiB on 2026-12-25, and the IOMMU, lent devices and sound have used them since. The next larger
   kernel change needs either space or a decision.
-* **Decisions to review.** John approved 25 ADRs together on 2026-12-29 and has not gone through them one by one ([list](adr/README.md#status-to-review)).
+* **Decisions still marked as proposals.** Many ADRs whose code is on `main` still say "Proposal" ([list](adr/README.md)).
+  That was so until 2026-12-29, when John approved 25 of them together. What is left is to [review them one by one](adr/README.md#status-to-review).
 
 ## Kernel track
 
