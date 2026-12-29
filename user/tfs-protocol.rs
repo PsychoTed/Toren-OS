@@ -194,6 +194,10 @@ pub const NEEDS_WORDS: u8 = 2;
 /// for the one that asked, for [`SYSTEM_UNLOCK_SECONDS`], after a snapshot of the changes. Reply: empty.
 /// `ERR_NOT_FOUND` if nobody asks, `ERR_WRONG_SECRET`, `ERR_UNLOCK_COST`, `ERR_TRY_LATER`.
 pub const SYSTEM_UNLOCK: u32 = 73;
+/// Only on the `tfs-unlock` endpoint: the password or the words, as for `SYSTEM_UNLOCK`. Says whether they are right,
+/// with the same wait after wrong ones, and opens nothing: the view behind Ctrl+Alt+Del asks before it allows less
+/// protection (ADR-0028). Reply: empty. `ERR_WRONG_SECRET`, `ERR_UNLOCK_COST`, `ERR_TRY_LATER`.
+pub const SYSTEM_CHECK: u32 = 80;
 /// Path op on the `tfs` endpoint, for the desktop's start. Path of a file in `/system/assets`. Reply: `u64`, the
 /// size of the user's file that is shown there, or 0: the original is.
 pub const SYSTEM_OWN: u32 = 74;

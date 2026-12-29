@@ -120,6 +120,11 @@ impl X86HostOps for Host {
         X86HostVirtAddr::from_usize(phys_to_virt(paddr.as_usize() as u64) as usize)
     }
 
+    // There is only memory that comes and goes. In the guest the program that uses it when it is gone ends, and nothing else.
+    fn refuses_access(address: X86GuestPhysAddr) -> bool {
+        address.as_usize() as u64 >= super::vm::ADDRESS_END
+    }
+
     // Only for decoding the guest's own instructions.
     fn read_guest_u8(address: X86GuestPhysAddr) -> X86VcpuResult<u8> {
         let memory = local().memory.load(Ordering::Relaxed);

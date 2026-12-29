@@ -31,13 +31,14 @@ pub const RESERVED: u64 = INPUT_READY
     | WIFI_READY
     | VOLUME_READY;
 
-pub fn endpoint_bit(index: usize) -> Result<u64, Error> {
-    let bit = 1u64
-        .checked_shl(u32::try_from(index).map_err(|_| Error::InvalidArgument)?)
-        .ok_or(Error::InvalidArgument)?;
-    (bit & RESERVED == 0)
-        .then_some(bit)
-        .ok_or(Error::InvalidArgument)
+/// The bits that windows' endpoints raise.
+const SHARED: u32 = RESERVED.trailing_zeros();
+const _: () = assert!(RESERVED == !0 << SHARED);
+
+/// What the endpoint of the window in slot `index` raises. With more windows than bits several have the same one: when it
+/// comes, each of them is asked.
+pub fn endpoint_bit(index: usize) -> u64 {
+    1 << (index % SHARED as usize)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -111,42 +112,40 @@ pub fn finish_disconnect<S>(
     }
 }
 
-pub fn serve_connections<C, S, E: From<Error>>(
-    connections: &mut [Option<C>],
+/// `T` holds the connections, by slot. It can get longer in `wait`.
+pub fn serve_connections<C, S, E: From<Error>, T: AsMut<[Option<C>]> + ?Sized>(
+    connections: &mut T,
     keep_desktop: bool,
     service: &mut S,
-    mut wait: impl FnMut(bool, &mut [Option<C>], &mut S) -> Result<u64, E>,
+    mut wait: impl FnMut(bool, &mut T, &mut S) -> Result<u64, E>,
     mut receive: impl FnMut(&mut C, &mut S) -> Result<ConnectionStatus, E>,
     mut disconnect: impl FnMut(C, &mut S),
 ) -> Result<(), E> {
-    if connections.len() >= u64::BITS as usize {
-        return Err(Error::InvalidArgument.into());
-    }
-    let slot_bits = (1u64 << connections.len()) - 1;
     let mut ready = 0;
-    while keep_desktop || connections.iter().any(Option::is_some) {
+    while keep_desktop || connections.as_mut().iter().any(Option::is_some) {
         // Waiting may attach a new client. Match readiness against the
         // live slots after the wait, including that client's first call.
-        ready |= wait(ready == 0, connections, service)? & slot_bits;
-        for (index, slot) in connections.iter_mut().enumerate() {
-            let bit = 1 << index;
+        ready |= wait(ready == 0, connections, service)? & !RESERVED;
+        // The bits of the windows that may have more to say.
+        let mut again = 0;
+        for (index, slot) in connections.as_mut().iter_mut().enumerate() {
+            let bit = endpoint_bit(index);
             if ready & bit == 0 {
                 continue;
             }
             let Some(connection) = slot.as_mut() else {
-                ready &= !bit;
                 continue;
             };
             match receive(connection, service)? {
-                ConnectionStatus::Ready => {}
-                ConnectionStatus::Idle => ready &= !bit,
+                ConnectionStatus::Ready => again |= bit,
+                ConnectionStatus::Idle => {}
                 ConnectionStatus::Disconnect => {
                     let connection = slot.take().ok_or(Error::InvalidArgument)?;
                     disconnect(connection, service);
-                    ready &= !bit;
                 }
             }
         }
+        ready = again;
     }
     Ok(())
 }
@@ -210,12 +209,38 @@ mod tests {
 
     #[test]
     fn local_notification_bits_are_separate_from_endpoint_bits() {
-        for index in 0..54 {
-            assert_eq!(endpoint_bit(index), Ok(1 << index));
+        for index in 0..500 {
+            assert_eq!(endpoint_bit(index), 1 << (index % 54));
         }
-        for index in 54..=64 {
-            assert_eq!(endpoint_bit(index), Err(Error::InvalidArgument));
-        }
+    }
+
+    #[test]
+    fn windows_that_share_a_bit_are_all_served() {
+        // One of the two has more to say; a third with another bit has nothing to do with it.
+        let mut slots: std::vec::Vec<Option<usize>> = (0..200).map(Some).collect();
+        let mut served = std::vec::Vec::new();
+        let mut wakes = [(true, endpoint_bit(60)), (false, 0)].into_iter();
+        let result = serve_connections(
+            &mut slots,
+            true,
+            &mut served,
+            |blocking, _, _| {
+                let (expected, ready) = wakes.next().ok_or(Error::TimedOut)?;
+                assert_eq!(blocking, expected);
+                Ok(ready)
+            },
+            |slot, served| {
+                served.push(*slot);
+                Ok(if *slot == 60 && served.len() < 5 {
+                    ConnectionStatus::Ready
+                } else {
+                    ConnectionStatus::Idle
+                })
+            },
+            |_, _| panic!("no window went away"),
+        );
+        assert_eq!(result, Err(Error::TimedOut));
+        assert_eq!(served, [6, 60, 114, 168, 6, 60, 114, 168]);
     }
 
     #[test]

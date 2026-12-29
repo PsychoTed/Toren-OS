@@ -1,14 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use crate::slots::{NoRoom, Slots};
 use toren_gui_proto::Rejection;
 
-/// More than all windows together register, each at most `PER_CLIENT`. Each is a capability.
-#[cfg(not(all(target_os = "none", feature = "test-budget")))]
-const TOTAL: usize = 223;
-#[cfg(not(all(target_os = "none", feature = "test-budget")))]
-const _: () = assert!(TOTAL < libtoren::CAPABILITY_SLOTS / 2);
-#[cfg(all(target_os = "none", feature = "test-budget"))]
-const TOTAL: usize = 3;
+/// Besides [`PER_CLIENT`] for each window.
+const SPARE: usize = 1;
 const PER_CLIENT: usize = 2;
 pub const IDLE_NS: u64 = 2_000_000_000;
 
@@ -20,14 +16,23 @@ struct Entry<T> {
 }
 
 pub struct Buffers<T> {
-    entries: [Option<Entry<T>>; TOTAL],
+    entries: Slots<Option<Entry<T>>>,
 }
 
 impl<T> Buffers<T> {
     pub const fn new() -> Self {
         Self {
-            entries: [const { None }; TOTAL],
+            entries: Slots::new(),
         }
+    }
+
+    /// Have room for all that this many windows can register.
+    pub fn make_room(&mut self, windows: usize) -> Result<(), NoRoom> {
+        let count = windows * PER_CLIENT + SPARE;
+        // So few that the tests can fill it.
+        #[cfg(all(target_os = "none", feature = "test-budget"))]
+        let count = count.min(3);
+        self.entries.make_room(count)
     }
 
     pub fn insert(
@@ -37,8 +42,8 @@ impl<T> Buffers<T> {
         now: u64,
         value: T,
     ) -> Result<(), Rejection> {
-        let slot = &mut self.entries[self.available_slot(client, buffer, now)?];
-        *slot = Some(Entry {
+        let slot = self.available_slot(client, buffer, now)?;
+        self.entries[slot] = Some(Entry {
             client,
             buffer,
             last_used: now,
@@ -107,7 +112,7 @@ impl<T> Buffers<T> {
     }
 
     fn retain(&mut self, keep: impl Fn(&Entry<T>) -> bool) {
-        for entry in &mut self.entries {
+        for entry in self.entries.iter_mut() {
             if entry.as_ref().is_some_and(|entry| !keep(entry)) {
                 *entry = None;
             }
@@ -125,11 +130,18 @@ impl<T> Buffers<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Buffers, IDLE_NS, Rejection, TOTAL};
+    use super::{Buffers, IDLE_NS, Rejection};
+
+    /// Room for `count`.
+    fn room<T>(count: usize) -> Buffers<T> {
+        let mut buffers = Buffers::new();
+        buffers.make_room((count - 1) / 2).unwrap();
+        buffers
+    }
 
     #[test]
     fn idle_buffers_survive_without_pressure_and_keep_client_scope() {
-        let mut buffers = Buffers::new();
+        let mut buffers = room(9);
         assert_eq!(buffers.insert(1, 1, 0, "first"), Ok(()));
         assert_eq!(buffers.insert(2, 1, IDLE_NS, "other client"), Ok(()));
         assert_eq!(buffers.get(1, 1), Some(&"first"));
@@ -141,7 +153,7 @@ mod tests {
 
     #[test]
     fn client_pressure_only_reclaims_that_clients_oldest_idle_buffer() {
-        let mut buffers = Buffers::new();
+        let mut buffers = room(9);
         assert_eq!(buffers.insert(2, 1, 0, 20), Ok(()));
         assert_eq!(buffers.insert(1, 1, 0, 10), Ok(()));
         assert_eq!(buffers.insert(1, 2, 0, 11), Ok(()));
@@ -162,8 +174,8 @@ mod tests {
 
     #[test]
     fn global_pressure_reclaims_one_idle_buffer_even_below_client_limit() {
-        let mut buffers = Buffers::new();
-        for client in 1..=TOTAL as u64 {
+        let mut buffers = room(9);
+        for client in 1..=9 {
             assert_eq!(buffers.insert(client, 1, 0, client), Ok(()));
         }
         buffers.refresh(1, 1, 1);

@@ -31,12 +31,12 @@
 use super::{MapFlags, PAGE_SIZE, SLOT_STACKS, frame, slot_base};
 use crate::arch;
 use crate::sync::Mutex;
-use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 /// Högst så många stackar samtidigt.
-/// One for every thread, and those that a core has for exceptions and entries (4 per core on x86-64), so that the
+/// One for every thread that any computer has, and those that a core has for exceptions and entries (4 per core on x86-64), so that the
 /// threads kept for the kernel can always have theirs.
-pub const MAX_STACKS: usize = (crate::sched::MAX_THREADS + 8 * crate::sync::MAX_CPUS).next_multiple_of(64);
+pub const MAX_STACKS: usize = (crate::sched::MOST + 8 * crate::sync::MAX_CPUS).next_multiple_of(64);
 /// Största stacken (sidor à 4 KiB). Kärnans huvudstack är 32 sidor.
 pub const MAX_STACK_PAGES: u64 = 32;
 /// Varje plats är dubbelt så stor som största stacken, så skyddsområdet under
@@ -102,7 +102,7 @@ static STACKS: Mutex<Stacks> = Mutex::new(Stacks { base: 0, used: [0; WORDS], co
 /// Antal sidor i varje plats som används, 0 = ledig. Skrivs med `STACKS`
 /// taget men är atomiska, så felhanteraren kan läsa dem utan lås (låset kan
 /// hållas av koden som kraschade).
-static PAGES: [AtomicU16; MAX_STACKS] = [const { AtomicU16::new(0) }; MAX_STACKS];
+static PAGES: [AtomicU8; MAX_STACKS] = [const { AtomicU8::new(0) }; MAX_STACKS];
 
 /// Områdets början, läst utan lås (sätts en gång).
 static BASE: AtomicU64 = AtomicU64::new(0);
@@ -165,7 +165,7 @@ pub fn alloc(pages: u64) -> Result<KernelStack, StackError> {
         }
     }
     s.used[slot / 64] |= 1 << (slot % 64);
-    PAGES[slot].store(pages as u16, Ordering::Release);
+    PAGES[slot].store(pages as u8, Ordering::Release);
     s.count += 1;
     Ok(KernelStack { slot: slot as u16, pages: pages as u16 })
 }

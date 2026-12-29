@@ -15,7 +15,9 @@ use crate::mm::tryarc::TryArc;
 use crate::sync::Mutex;
 use crate::sysinfo::SystemInfoCap;
 use crate::{arch, display, sched, syscall};
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
+#[cfg(feature = "selftest")]
+use alloc::sync::Weak;
 
 const CAP: &str = "session-launcher";
 /// The terminal window module: it runs the same shell as the screen.
@@ -63,9 +65,8 @@ pub(super) const GRANTS: u32 = GRANT_SETTINGS_READ
     | GRANT_SOUND;
 /// The longest module name a request may carry (a startup block name).
 const NAME_MAX: usize = 24;
-/// Apps from the launcher that may run at once (ADR-0033 section 8). Each
-/// gets its own window slot in the compositor, which has eight.
-const MAX_ACTIVE: usize = 4;
+/// Between two starts, so that a held key or a fault in the desktop does not start one app after another. How
+/// many run at once is the user's choice: an app that there is no memory for does not start (ADR-0074).
 const INTERVAL_NS: u64 = 250_000_000;
 const STABLE_UPTIME_NS: u64 = 60_000_000_000;
 
@@ -88,8 +89,10 @@ impl RestartBudget {
 
 #[derive(Default)]
 struct Admission {
-    active: [Option<Weak<Process>>; MAX_ACTIVE],
     next: u64,
+    /// The first app that was started.
+    #[cfg(feature = "selftest")]
+    first: Option<Weak<Process>>,
 }
 
 /// A launch request (docs/ABI.md, "Session launcher"): a little-endian
@@ -112,27 +115,14 @@ fn parse(data: &[u8]) -> Result<(&str, u32), u64> {
 
 impl Admission {
     /// The app for a request (its name and grant bits), when the interval
-    /// since the last launch has passed and fewer than [`MAX_ACTIVE`]
-    /// launched apps still run. The module is looked up by the caller.
+    /// since the last launch has passed. The module is looked up by the caller.
     fn request<'a>(&mut self, data: &'a [u8], now: u64) -> Result<(&'a str, u32), u64> {
         let app = parse(data)?;
-        for entry in &mut self.active {
-            if !entry.as_ref().and_then(Weak::upgrade).is_some_and(|p| p.threads() != 0) {
-                *entry = None;
-            }
-        }
-        if now < self.next || self.active.iter().all(Option::is_some) {
+        if now < self.next {
             return Err(syscall::WOULD_BLOCK);
         }
         self.next = now.saturating_add(INTERVAL_NS);
         Ok(app)
-    }
-
-    /// Count a started app against [`MAX_ACTIVE`].
-    fn started(&mut self, app: &Arc<Process>) {
-        if let Some(free) = self.active.iter_mut().find(|entry| entry.is_none()) {
-            *free = Some(Arc::downgrade(app));
-        }
     }
 }
 
@@ -458,7 +448,8 @@ fn launch(
     });
     let result = match started {
         Ok((app, record)) => {
-            admission.started(&app);
+            #[cfg(feature = "selftest")]
+            admission.first.get_or_insert_with(|| Arc::downgrade(&app));
             // Without memory for the handle the app still runs; the
             // desktop then only misses its end status.
             let watch = crate::programs::spawn::kernel_handle(&app, record)
@@ -848,9 +839,10 @@ pub(crate) fn test() -> bool {
             let success = call(TERMINAL)
                 .ok()
                 .filter(|reply| reply.data.is_empty() && reply.count == 2);
-            // Up to MAX_ACTIVE apps run at once, one per cooldown interval.
+            // One start per cooldown interval, and no number of apps where it stops (ADR-0074).
+            const MORE: usize = 6;
             let mut others = vec![];
-            for _ in 1..MAX_ACTIVE {
+            for _ in 0..MORE {
                 sched::sleep_ms(300);
                 if let Ok(reply) = call(TERMINAL)
                     && reply.count == 2
@@ -859,17 +851,14 @@ pub(crate) fn test() -> bool {
                     let _ = client.close(reply.handles[1]);
                 }
             }
-            // Let the cooldown expire so the live-process cap is tested too.
-            sched::sleep_ms(300);
-            let bounded = others.len() == MAX_ACTIVE - 1
-                && (0..32).all(|_| matches!(call(TERMINAL), Err(syscall::WOULD_BLOCK)));
+            let unbounded = others.len() == MORE;
             // Closing a window's connection ends that terminal.
             for gui in others {
                 let _ = client.close(gui);
             }
             let gui = success.as_ref().map_or(0, |reply| reply.handles[0]);
             let process = success.as_ref().map_or(0, |reply| reply.handles[1]);
-            if unknown && malformed && bounded {
+            if unknown && malformed && unbounded {
                 result.store(gui, Ordering::Release);
                 watched.store(process, Ordering::Release);
             }
@@ -899,7 +888,7 @@ pub(crate) fn test() -> bool {
         let gui = passed.load(Ordering::Acquire);
         let gui_info = caller.info(gui).ok()?;
         let gui_object = caller.object(gui, rights::RECEIVE).ok()?.id();
-        let app = admission.active[0].as_ref()?.upgrade()?;
+        let app = admission.first.as_ref()?.upgrade()?;
         let listed = app.caps().list().ok()?;
         // The real terminal is blocked on its first GUI call. It may have
         // allocated pixel memory and its own wake-up for the shell's output.

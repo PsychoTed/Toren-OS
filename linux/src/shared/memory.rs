@@ -382,6 +382,7 @@ impl<M: Memory> Memories<M> {
             permissions: file.permissions,
             links: file.names,
             modified: file.modified,
+            to_read: false,
         })
     }
 

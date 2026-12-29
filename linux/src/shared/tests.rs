@@ -2593,6 +2593,7 @@ fn folders_in_memory() {
         permissions: 0o640,
         links: 1,
         modified: 5,
+        to_read: false,
     };
     assert_eq!((found, metadata), (file, expected));
     assert_eq!(

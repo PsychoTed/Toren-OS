@@ -100,6 +100,8 @@ pub const SYS_THREAD_UPCALL: u64 = 56;
 #[cfg(target_arch = "x86_64")]
 pub const SYS_PROCESS_CLONE: u64 = 57;
 pub const SYS_WALL_CLOCK_SET: u64 = 58;
+/// ABI `protection-set`, ADR-0075.
+pub const SYS_PROTECTION_SET: u64 = 65;
 /// Change the access to memory from `mem_map` (ABI 0.48).
 pub const SYS_MEM_PROTECT: u64 = 50;
 /// Give up system calls for good, for this process and every copy (ABI 0.82, ADR-0063 step 6).
@@ -135,6 +137,8 @@ pub const MAP_FILLED: u64 = 1 << 3;
 pub const MAP_TO_LEND: u64 = 1 << 4;
 /// `source` is a memory object with pages that somebody has lent (`mem_create`), and they become the caller's own.
 pub const MAP_LENT: u64 = 1 << 5;
+/// Only with `MAP_WRITE`, for the program that has the screen: memory for ordinary programs, and not in its page quota (ADR-0074).
+pub const MAP_FOR_APPS: u64 = 1 << 6;
 /// Access bits for `mem_protect`.
 pub const PROTECT_READ: u64 = 1 << 0;
 pub const PROTECT_WRITE: u64 = 1 << 1;
@@ -205,6 +209,7 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
             }
         }
         SYS_WALL_CLOCK_SET => wall_clock_set(args),
+        SYS_PROTECTION_SET => protection_set(args),
         SYS_MEM_MAP => mem_map(args),
         SYS_MEM_UNMAP => mem_unmap(args[0], args[1]),
         SYS_THREAD_CREATE => match crate::process::spawn_thread(args[0], args[1], args[2]) {
@@ -309,6 +314,30 @@ fn wall_clock_set([handle, unix_ns, at, rest @ ..]: [u64; 6]) -> (u64, u64) {
         Ok(Object::Clock) => (INVALID_ARGUMENT, 0),
         Ok(_) => (CAP_DENIED, 0),
         Err(e) => (crate::ipc::cap_code(e), 0),
+    }
+}
+
+/// `protection_set(protection, which, value)`: what programs are protected from, from now on. `which` 1 is how the threads of a
+/// core share it (`Threads`), 2 the barrier between programs (1 on, 2 off). OK means that it holds on every core.
+fn protection_set([handle, which, value, rest @ ..]: [u64; 6]) -> (u64, u64) {
+    use crate::cap::{Object, rights};
+    let Ok(handle) = u32::try_from(handle) else { return (INVALID_HANDLE, 0) };
+    let Some(p) = crate::sched::current_process() else { return (NOT_SUPPORTED, 0) };
+    match p.caps().object(handle, rights::SEND) {
+        Ok(Object::Protection) => {}
+        Ok(_) => return (CAP_DENIED, 0),
+        Err(e) => return (crate::ipc::cap_code(e), 0),
+    }
+    let security = crate::arch::security();
+    match (which, crate::cpu::Threads::from_number(value), rest) {
+        (1, Some(_), [0, 0, 0]) if !security.threads.known => (NOT_SUPPORTED, 0),
+        (1, Some(how), [0, 0, 0]) => (if crate::sched::set_sharing(how) { OK } else { TIMED_OUT }, 0),
+        (2, _, [0, 0, 0]) if value == 1 && !security.has_barrier => (NOT_SUPPORTED, 0),
+        (2, _, [0, 0, 0]) if matches!(value, 1 | 2) => {
+            crate::sched::set_barrier(value == 1);
+            (OK, 0)
+        }
+        _ => (INVALID_ARGUMENT, 0),
     }
 }
 
@@ -658,6 +687,9 @@ fn mem_map([addr, len, flags, source, code, rest]: [u64; 6]) -> (u64, u64) {
     if flags & MAP_LENT != 0 {
         return mem_map_lent([addr, len, flags, source, code, rest]);
     }
+    if flags & MAP_FOR_APPS != 0 {
+        return mem_map_for_apps([addr, len, flags, source, code, rest]);
+    }
     let filled = flags & MAP_FILLED != 0;
     if flags & MAP_TO_LEND != 0 && flags != MAP_FILLED | MAP_TO_LEND {
         return (INVALID_ARGUMENT, 0);
@@ -701,6 +733,19 @@ fn mem_map([addr, len, flags, source, code, rest]: [u64; 6]) -> (u64, u64) {
         p.space().map_new(addr, pages, fl, p.page_limit())
     };
     new_pages(mapped, pages)
+}
+
+/// `mem_map` with `MAP_FOR_APPS` (ADR-0074): only one of Toren's own programs may, and only the one that has the screen.
+fn mem_map_for_apps([addr, len, flags, source, code, rest]: [u64; 6]) -> (u64, u64) {
+    if flags != MAP_FOR_APPS | MAP_WRITE || source != 0 || code != 0 || rest != 0 {
+        return (INVALID_ARGUMENT, 0);
+    }
+    let Some((addr, pages)) = user_pages(addr, len) else { return (INVALID_ARGUMENT, 0) };
+    let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
+    if p.space().account() != crate::mm::frame::Account::Trusted || crate::display::holder() != p.id {
+        return (CAP_DENIED, 0);
+    }
+    new_pages(p.space().map_for_apps(addr, pages, p.page_limit()), pages)
 }
 
 /// The answer of `mem_map`.

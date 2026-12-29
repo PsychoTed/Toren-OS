@@ -169,6 +169,42 @@ pub fn test_lend_limits() -> bool {
     c.0
 }
 
+/// The memory for ordinary programs that the desktop keeps their windows in (ADR-0074): it is theirs, zeroed, and not in
+/// the desktop's budget; none is left to give long before they have none; and an ordinary program cannot ask.
+pub fn test_for_apps() -> bool {
+    let (kept, promised) = (kept_frames(), frame::promised());
+    let mut c = Checks(true);
+    let (Some(desktop), Ok(a)) = (lender(), AddressSpace::new()) else { return false };
+    let own = desktop.pages();
+    let mine = desktop.charged_pages();
+    // A budget with room for nothing but the page tables.
+    let tight = own + desktop.table_pages() + 2;
+    c.that("mapped", desktop.map_for_apps(at(100), N, tight).is_ok());
+    c.that("theirs", phys(&desktop, 100).is_some_and(frame::is_for_apps) && desktop.pages() == own);
+    c.that("counted", desktop.charged_pages() >= mine + N);
+    c.that("zeroed and writable", (0..N).all(|i| word(&desktop, 100 + i) == Some(0) && set(&desktop, 100 + i, i)));
+    c.that("its own budget is as it was", matches!(desktop.map_new(at(200), N, MapFlags::RW, tight), Err(MapNewError::Quota)));
+    c.that("in the way", desktop.map_for_apps(at(100 + N - 1), 2, tight).is_err() && word(&desktop, 100 + N).is_none());
+    c.that("an ordinary program", matches!(a.map_for_apps(at(0), 1, LIMIT), Err(MapNewError::BadRange)));
+    c.that("too much at once", matches!(desktop.map_for_apps(at(0), 4097, LIMIT), Err(MapNewError::BadRange)));
+    c.that("given back", desktop.unmap_range(at(100), N) == N && desktop.pages() == own);
+
+    let mut taken = 0;
+    while let Some(more) = frame::available(Account::Apps).checked_sub(left_beside_lent()).filter(|more| *more > 0) {
+        if a.map_on_demand(at(taken), more.min(512), true, u64::MAX).is_err() {
+            break;
+        }
+        taken += more.min(512);
+    }
+    c.that("little memory", matches!(desktop.map_for_apps(at(100), 1, LIMIT), Err(MapNewError::NoMemory)));
+    c.that("the desktop has its own", desktop.map_new(at(200), N, MapFlags::RW, LIMIT).is_ok());
+    drop(a);
+    c.that("enough again", desktop.map_for_apps(at(100), 1, LIMIT).is_ok());
+    drop(desktop);
+    c.that("the pages came back", kept_frames() == kept && frame::promised() == promised && frame::accounts_add_up());
+    c.0
+}
+
 /// One CPU lends pages, takes them away and lends new ones, while another maps what is lent, writes to a page of its own and unmaps. The
 /// one that maps always sees whole pages of one round.
 pub fn test_lend_smp() -> bool {

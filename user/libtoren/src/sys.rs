@@ -488,6 +488,10 @@ const fn window_base_from(random: u64) -> u64 {
 const _: () = assert!(window_base_from(0) == WINDOW_SPAN);
 const _: () = assert!(window_base_from(u64::MAX) + WINDOW_SPAN <= 0x4000_0000_0000);
 
+/// For [`mem_map`], with 1 (to write): the pages are in the memory that programs share and not in this program's own. Only
+/// for the desktop that has the screen (ADR-0074).
+pub const MAP_FOR_APPS: u64 = 1 << 6;
+
 /// Map zeroed user pages at a fixed virtual address (see [`window`]).
 ///
 /// # Safety

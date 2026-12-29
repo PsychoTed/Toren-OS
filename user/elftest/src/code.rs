@@ -75,6 +75,11 @@ fn filled(right: u64, weak: u64) {
         (MAP_EXEC, STEADY, right, NOT_SUPPORTED),
         (MAP_FILLED, STEADY, right, INVALID_ARGUMENT),
         (MAP_FILLED | MAP_ON_DEMAND, STEADY, 0, INVALID_ARGUMENT),
+        // Memory outside the program's own quota is for the desktop only (ADR-0074).
+        (MAP_FOR_APPS | MAP_WRITE, 0, 0, CAP_DENIED),
+        (MAP_FOR_APPS, 0, 0, INVALID_ARGUMENT),
+        (MAP_FOR_APPS | MAP_WRITE | MAP_EXEC, 0, 0, INVALID_ARGUMENT),
+        (MAP_FOR_APPS | MAP_WRITE, STEADY, 0, INVALID_ARGUMENT),
         // Nothing is mapped there, and an address that no program has.
         (MAP_FILLED, FILLED, 0, INVALID_ARGUMENT),
         (MAP_FILLED | MAP_EXEC, u64::MAX - PAGE, right, INVALID_ARGUMENT),
