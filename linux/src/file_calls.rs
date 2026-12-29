@@ -1228,6 +1228,10 @@ impl Process {
         match object {
             Object::Console { .. } => {}
             Object::Card(card) => return self.card_ioctl(host, *card, int(request), arg),
+            Object::Fence(counter) => return self.fence_ioctl(host, *counter, int(request), arg),
+            Object::File(file) if is_in_memory(*file) => {
+                return self.shared_memory_ioctl(host, int(request), arg);
+            }
             Object::Pair(pair, side) => return self.pair_ioctl(host, (*pair, *side), request, arg),
             Object::Watcher(watcher) if int(request) == ioctl::FIONREAD => {
                 let bytes = host.watching().watcher(*watcher).bytes as u32;

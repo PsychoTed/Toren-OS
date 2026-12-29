@@ -340,11 +340,79 @@ fn waiting(card: &File) {
     assert_eq!(submit(card, 0, &[], false).err(), Some(EIO));
 }
 
+/// What `sync_file` says of itself: whether it is over, and the same of its only part.
+fn state(fence: &File) -> (u32, u32) {
+    let ask = |words: &mut [u32; 14]| {
+        let at = words.as_mut_ptr() as usize;
+        let args = [fence.as_raw_fd() as usize, 0xc038_3e04, at, 0, 0, 0];
+        call(IOCTL, args)
+    };
+    let mut words = [0; 14];
+    assert_eq!(ask(&mut words), 0);
+    assert_eq!((words[0], words[10]), (u32::from_le_bytes(*b"virt"), 1));
+    let part = [0u32; 20];
+    let at = part.as_ptr() as usize;
+    (words[12], words[13]) = (low(at), high(at));
+    assert_eq!(ask(&mut words), 0);
+    let part = std::hint::black_box(part);
+    assert_eq!(part[8], u32::from_le_bytes(*b"virt"));
+    words[9] = 1;
+    assert_eq!(ask(&mut words), EINVAL);
+    (words[8], part[16])
+}
+
+/// A call to a `dma-buf` with two words, which are changed.
+fn ask_memory(memory: &File, direction: usize, number: usize, words: &mut [u32; 2]) -> isize {
+    let request = direction << 30 | 8 << 16 | 0x62 << 8 | number;
+    let at = words.as_mut_ptr() as usize;
+    loop {
+        match call(IOCTL, [memory.as_raw_fd() as usize, request, at, 0, 0, 0]) {
+            EINTR => {}
+            done => break done,
+        }
+    }
+}
+
+/// Memory that is given on once the card has written it, as Mesa does with a picture.
+fn finished_memory(card: &File) {
+    let (blob, area) = create(card, BLOCK).unwrap();
+    let here = map_blob(card, blob, BLOCK);
+    let memory = passed_on(card, blob);
+    let mut words = [3, u32::MAX];
+    assert_eq!(ask_memory(&memory, 3, 2, &mut words), 0);
+    // SAFETY: the descriptor is new.
+    let over = unsafe { File::from_raw_fd(words[1] as i32) };
+    assert!(is_done(&over, 0));
+    assert_eq!(state(&over), (1, 1));
+    let import = |fence: &File, flags| {
+        let mut words = [flags, fence.as_raw_fd() as u32];
+        ask_memory(&memory, 1, 3, &mut words)
+    };
+    assert_eq!(import(&over, 3), 0);
+    let later = submit(card, 1, &[2, area, 0, 7, 200], true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(state(&later), (0, 0));
+    assert_eq!(read(here, 0), 0);
+    assert_eq!(import(&later, 2), 0);
+    assert_eq!(state(&later), (1, 1));
+    assert_eq!(read(here, 0), 7);
+    assert_eq!(import(&later, 0), EINVAL);
+    assert_eq!(import(&later, 8), EINVAL);
+    assert_eq!(import(card, 3), EINVAL);
+    assert_eq!(ask_memory(&memory, 1, 0, &mut [1, 0]), 0);
+    assert_eq!(ask_memory(&memory, 1, 0, &mut [5, 0]), 0);
+    assert_eq!(ask_memory(&memory, 1, 0, &mut [4, 0]), EINVAL);
+    assert_eq!(ask_memory(&memory, 1, 9, &mut [1, 0]), ENOTTY);
+    assert_eq!(close(card, blob), 0);
+}
+
 fn main() {
     find();
     let card = open();
     questions(&card);
     memory(&card);
+    finished_memory(&card);
     waiting(&card);
     let closed = card.as_raw_fd() as usize;
     drop(card);
