@@ -1,6 +1,6 @@
 # ADR-0073: TFS keeps a map of the free space on the disk
 
-- **Status:** Proposal
+- **Status:** Decided (John, 2026-12-29): steps 1 and 2 before the first release, the map after it
 - **Type:** Architecture (disk format)
 - **Supplements:** [ADR-0010](0010-dfs-separate-library.md), [ADR-0058](0058-updates-without-erasing-the-disk.md)
 - **Date:** 2026-12-29
@@ -166,6 +166,7 @@ harm. That time, and not the code, is what this costs most.
 
 It was meant to be in before the first release, so that nobody would have to install again. That reason falls away with the feature bit. **What must be in the
 first release is step 1.** Then the map can come with an ordinary update. Waiting for all five steps would delay the release by the weeks above.
+John decided on 2026-12-29: steps 1 and 2 now, 3 to 5 after the release.
 
 ### Tests that decide whether it is right
 
