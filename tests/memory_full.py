@@ -4,15 +4,17 @@
     memory_full.py <QEMU monitor socket> <serial log>
 
 `elftest hoard` in the terminal window holds the memory for half a minute. Meanwhile the menu and the secure attention
-view open and close, and the terminal takes a command. Then there is memory for another terminal. Exit status 0 if all of
+view open and close, and the terminal takes a command. Another
+terminal does not open, and a notice says why. Then there is memory for it. Exit status 0 if all of
 it was seen; QEMU is stopped at the end in either case.
 """
 import sys
+import time
 from pathlib import Path
 
 # `-I` leaves this folder out.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from linux_windows import run  # noqa: E402
+from linux_windows import changed, run  # noqa: E402
 
 
 def test(toren):
@@ -28,6 +30,13 @@ def test(toren):
 
     view("The menu", "meta_l")
     view("The secure attention view", "ctrl-alt-delete")
+    # Another terminal cannot start, and the user is told.
+    toren.key("meta_l")
+    time.sleep(1)
+    toren.key("ret")
+    toren.wait_for(b"no memory for a window")
+    toren.wait_until("A notice says that there is no memory", lambda s: 0.001 < changed(before, s) < 0.05)
+    toren.wait_until("It went", lambda s: changed(before, s) < 0.001)
     toren.type_line("mem")
     toren.wait_until("The terminal took a command", lambda s: changed(before, s) > 0.005)
     if red(toren.look()) > red(before) * 1.3:
@@ -44,12 +53,6 @@ def red(screen):
         row = screen.pixels[y * screen.width * 3:][:screen.width // 2 * 3]
         found += sum(r > 180 and max(g, b) < 120 and abs(g - b) < 20 for r, g, b in zip(row[0::3], row[1::3], row[2::3]))
     return found
-
-
-def changed(before, after):
-    """How much of the picture is another one, from every 16th pixel."""
-    places = range(0, len(before.pixels), 3 * 16)
-    return sum(before.pixels[at:at + 3] != after.pixels[at:at + 3] for at in places) / len(places)
 
 
 if __name__ == "__main__":

@@ -89,6 +89,7 @@ window-trusted-mark = System
 
 # Eine App ist abgestürzt (DOS-202). { $app } ist ihr Name im Menü.
 app-stopped-unexpectedly = { $app } wurde unerwartet beendet
+window-no-memory = Es ist nicht genug Speicher für ein weiteres Fenster vorhanden
 
 linux-app-starting = { $app } wird gestartet
 linux-app-running = { $app } läuft bereits

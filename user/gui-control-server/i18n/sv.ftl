@@ -88,6 +88,7 @@ window-trusted-mark = System
 
 # En app kraschade (DOS-202): ett fel i programmet eller en panik. { $app } är dess namn i menyn.
 app-stopped-unexpectedly = { $app } avslutades oväntat
+window-no-memory = Det finns inte tillräckligt med minne för ett fönster till
 
 linux-app-starting = { $app } startar
 linux-app-running = { $app } är redan igång
