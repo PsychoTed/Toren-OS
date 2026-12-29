@@ -19,6 +19,7 @@ use tfs::dev::BlockDevice;
 use tfs::fs::{DirEntry, FsError, ObjKind};
 
 use super::objects::{kind_byte, put};
+use super::trees::REMOVE_STEP;
 
 const ITEM: &[u8] = b"item";
 const INFO: &[u8] = b"info";
@@ -235,7 +236,7 @@ impl<D: BlockDevice> Service<D> {
     }
 
     /// Remove at most `step` files and folders of an entry in one transaction, from the deepest
-    /// up. True when the entry itself is gone.
+    /// up, and about [`REMOVE_STEP`] bytes. True when the entry itself is gone.
     fn trash_purge(
         &mut self,
         (trash, name, folder): (u64, &[u8], u64),
@@ -253,8 +254,8 @@ impl<D: BlockDevice> Service<D> {
                 obj: folder,
                 left,
             });
-            let mut removed = 0;
-            while removed < step {
+            let (mut removed, mut taken) = (0, 0);
+            while removed < step && taken < REMOVE_STEP {
                 let Some(at) = open.last_mut() else {
                     done = true;
                     break;
@@ -272,7 +273,7 @@ impl<D: BlockDevice> Service<D> {
                     }
                     Some(e) => {
                         let dir = at.obj;
-                        self.unlink(dir, &e.name, e.obj)?;
+                        taken += self.unlink(dir, &e.name, e.obj)?;
                         removed += 1;
                     }
                     None => {
@@ -478,6 +479,25 @@ mod tests {
         // The other one is untouched.
         let file = id(&mut s, b"a.txt").unwrap();
         assert_eq!(purge(&mut s, b, file), 1);
+        assert!(list(&mut s, b).is_empty());
+    }
+
+    /// TFS-029: a step ends when it has taken much, however few files that was.
+    #[test]
+    fn large_files_are_purged_a_few_at_a_time() {
+        let (mut s, b) = home();
+        for i in 0..6 {
+            let path = format!("/user/Documents/work/{i}");
+            write(&mut s, &path, b"x");
+            let grow = |fs: &mut tfs::fs::Fs<_>, vol, dir, name: &[u8]| {
+                let file = fs.lookup(vol, dir, name)?.ok_or(FsError::NoSuchName)?;
+                fs.truncate(vol, file.obj, REMOVE_STEP / 2)
+            };
+            s.mutate(path.as_bytes(), grow).unwrap();
+        }
+        call(&mut s, b, TRASH_BELOW, b"Documents/work").unwrap();
+        let id = list(&mut s, b)[0].0;
+        assert!((3..=4).contains(&purge(&mut s, b, id)));
         assert!(list(&mut s, b).is_empty());
     }
 
