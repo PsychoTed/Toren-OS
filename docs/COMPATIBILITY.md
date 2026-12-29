@@ -207,6 +207,10 @@ as the runtime follows it and the file service never does.
 | `/downloads`, and `/home/Downloads` is a link to it | `/user/Downloads/<name>` | only for an app that asks for Downloads (below) |
 | `/` with the rest | `/user/apps/linux/<id>/cache` | what the app or Toren can make again: `/tmp`, `/var/cache`, `/etc` |
 
+**What an app writes** to its output when it was started from the desktop is in `/var/log/app.txt` there, up to 256 KiB, until it starts the next time, together
+with how it ended if that was by a signal. `apps log` in a terminal says which apps and Windows programs have something, and `apps log <app>` shows it. It is the first
+place to look when one does not start. In a terminal (`apps run`) an app writes to that.
+
 **What an app downloads is in Files**, under Downloads, in a folder with the app's name. It is there for an app whose `metadata` asks for the
 folder (`filesystems` with `xdg-download`, `home` or `host`), as browsers do, and it is all that the app sees of Downloads: not what the user or another app has there. The name is a
 stranger's text, and two apps can have the same one. So `/user/apps/linux/.downloads/<name>/<id>` says whose folder it is, also after the user has
@@ -749,10 +753,11 @@ programs that need it do not run.
 
 **From Files.** A double click on a `.exe` or `.msi` asks whether it may start, and then Wine starts it, also when Wine runs already ([ADR-0045](adr/0045-the-file-managers-access-to-the-home-folder.md), section 8).
 Each program has a `C:` of its own, in `/user/apps/windows/<id>/`, and sees nothing of the user's or of other programs'. Wine makes the first one, which takes about a minute,
-once for each version of Wine; the others begin as a copy of it (`user/linux-runtime/src/wine.rs`, `user/shell/src/target/wine.rs`). When Wine gets a new version, a `C:` is updated the next
+for the first program, and the next one ahead of time, when no Windows program runs any more. A new program takes the one that is ready and copies nothing
+(`user/linux-runtime/src/wine.rs`, `user/shell/src/target/wine.rs`). When Wine gets a new version, a `C:` is updated the next
 time its program starts. A program gets a copy of its one file, so one that needs other files from its folder does not work from there. Ordinary installers are one file.
 Wine only waits some seconds for its own desktop, and on a slow or busy computer a program would then go on without a window. So Toren starts that desktop first and waits for it, and
-keeps it for a minute more, so that the program has time to begin using it.
+keeps it until no program runs that is not Wine's own, since from a USB stick one can take minutes to load before it begins using it.
 While an installed program starts, the desktop says so until its first window is there (`user/gui-control-server/src/start_note.rs`).
 A program that asks which file to open, or where to save, gets Toren's own file dialog, which starts in the user's Documents, and then that one file (`T:\<number>\<name>`) for as long as it
 runs. It goes for both of Windows' ways to ask, `GetOpenFileName` with `GetSaveFileName` and `IFileOpenDialog` with `IFileSaveDialog`, in 32-bit and 64-bit programs. A small `comdlg32.dll` of our
