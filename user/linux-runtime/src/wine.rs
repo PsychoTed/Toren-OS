@@ -140,8 +140,9 @@ start() {
 }
 # Whether a Windows program runs besides those that Wine always has. Those are in the `C:`'s own Windows folder, and which they are
 # differs between Wines. An installer there counts, but not the service that waits for one. This script's own line has names too.
-wines_own='^[a-z]:\\windows\\|(^|\\)(explorer|start)\.exe|echo up & pause'
-installer='^[a-z]:\\windows\\[a-z0-9]+\\msiexec\.exe'
+# Linux shows what Wine wrote over a program's line, and Toren the line that it was started with, where Wine itself comes first.
+wines_own='^[^:]*[a-z]:\\windows\\|(^|[^a-z0-9_ .\\/-])(explorer|start)\.exe|echo up & pause'
+installer='^[^:]*[a-z]:\\windows\\[a-z0-9]+\\msiexec\.exe'
 others() {
     [ "$({
         grep -aiEL "$wines_own" /proc/[0-9]*/cmdline | xargs -r grep -aiEl '\.(exe|com|scr|bat|cmd|msi)'
@@ -486,9 +487,16 @@ mod tests {
                 "/usr/bin/sh\0-c\0a.exe | wine cmd /c 'echo up & pause'",
             ),
             ("2", "C:\\windows\\system32\\services.exe\0"),
+            (
+                "10",
+                "/app/bin/wine\0C:\\windows\\system32\\winedevice.exe\0",
+            ),
             ("3", "/app/bin/wineserver\0"),
             ("4", ""),
-            ("5", "C:\\Program Files\\Late\\late.exe\0"),
+            (
+                "5",
+                "/app/bin/wine\0C:\\Late\\start.exe\0C:\\windows\\win.ini\0",
+            ),
             ("6", "C:\\windows\\syswow64\\msiexec.exe\0/i\0C:\\a.msi\0"),
             ("7", "C:\\windows\\system32\\lsass.exe\0"),
             ("9", "start.exe\0/exec\0cmd\0/c\0\0\0\0"),
