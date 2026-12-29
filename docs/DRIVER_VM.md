@@ -368,7 +368,7 @@ clean music down to 5 ms.
 
 ## Graphics
 
-**Begun: Toren can lend a second NVIDIA card, but no real one has been lent yet, and no image has the guest** ([ADR-0071](adr/0071-graphics-sound-and-other-devices.md), step 5). First comes a test stick that starts the guest's Linux directly on a
+**Begun: Toren lends a second NVIDIA card and a guest draws with it, but no program of Toren can use it yet, and no image has the guest** ([ADR-0071](adr/0071-graphics-sound-and-other-devices.md), step 5). First comes a test stick that starts the guest's Linux directly on a
 computer, without Toren (`tools/driver-vm/try-graphics-stick.sh`). For each graphics unit it tells: numbers, IOMMU group, kinds of reset and memory
 windows; whether Linux starts it; and whether Mesa draws 1920 × 1080 on it without a screen, how fast, and how long the copy to ordinary memory
 takes. A second NVIDIA card is then taken from its driver, reset and started again three times, as when a guest ends. The log goes to the stick. Every run has a log of its own.
@@ -389,9 +389,19 @@ times of three. Linux turns the HP's IOMMU off, because the built-in unit flicke
 ([ADR-0071](adr/0071-graphics-sound-and-other-devices.md), source 15). That is about pictures and not about safety, so Toren leaves it on.
 
 For the RTX 2060: no wrong pictures, and the IOMMU reported no forbidden access. In both runs the NVIDIA card was taken from its driver, reset and started again three times, in 2.2
-to 2.4 s each, and drew as fast afterwards. The driver shut the card's own firmware down before each reset; **a guest that is killed will not, and that is not tried.**
+to 2.4 s each, and drew as fast afterwards. The driver shut the card's own firmware down before each reset; a guest that crashes does not, and that works too (below).
 The card's four functions are alone in their IOMMU group, but for the port that they are behind. The driver found the card's own firmware in the card and did
 not need ACPI. The copy is faster than the 1 to 3 ms that ADR-0071 estimated.
+
+**The same card lent by Toren (2026-12-29):** as fast as with Linux alone. Seen on two photos, of one run:
+
+| | Pictures a second | Drawing | Copy to ordinary memory | Wrong pictures |
+|---|---|---|---|---|
+| Linux alone, IOMMU on | 385 | 1.63 ms | 0.73 ms | 0 |
+| Lent by Toren, two of the guests | 390.5 and 387.0 | 1.65 and 1.68 ms | 0.74 and 0.73 ms | 0 |
+
+Each guest crashed on purpose in the middle of a drawing. Toren took the card back, reset it and started the next guest, which drew as before, up to the limit of three restarts.
+Of the guest's 192 MiB, 88 were free. The photos show only a part of the output, so they do not say whether the IOMMU reported anything.
 
 **NVIDIA's firmware may be passed on with Toren:** its licence lets the unmodified files be copied "solely for use on operating systems distributed under the
 terms of an OSI-approved open source license", with the licence beside them (`LICENCE.nvidia` in linux-firmware, section 2.1.2; read 2026-12-28). MIT and Apache-2.0 are such
@@ -399,7 +409,7 @@ licences. For the RTX 20 series one version is 14 MB packed. AMD's terms have no
 
 ### What lending a graphics card needs that a network card did not
 
-From the source of Linux 6.18.70's `nouveau` and of Toren. **Built** means tried in QEMU with an imitated card, not with a real one:
+From the source of Linux 6.18.70's `nouveau` and of Toren. **Built** means tried in QEMU with an imitated card, and on the RTX 2060:
 
 | | Why | Where |
 |---|---|---|
