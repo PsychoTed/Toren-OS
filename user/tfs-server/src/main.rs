@@ -1128,10 +1128,11 @@ mod target {
                 })?;
                 Ok((protocol::SYSTEM_RAN, 0))
             }
-            protocol::SYSTEM_UNLOCK => {
-                let result = unlock_system(payload, unlock_limits(budget))?;
+            protocol::SYSTEM_UNLOCK | protocol::SYSTEM_CHECK => {
+                let opens = op == protocol::SYSTEM_UNLOCK;
+                let result = unlock_system(payload, unlock_limits(budget), opens)?;
                 Ok(match result {
-                    Ok(()) => (protocol::SYSTEM_UNLOCK, 0),
+                    Ok(()) => (op, 0),
                     Err(code) => failure(out, code),
                 })
             }
@@ -1139,16 +1140,18 @@ mod target {
         }
     }
 
-    /// `SYSTEM_UNLOCK`. The pool is free for others while what was typed is checked.
+    /// `SYSTEM_UNLOCK`, or without `opens` `SYSTEM_CHECK`. The pool is free for others while what was typed is checked.
     fn unlock_system(
         typed: &[u8],
         limits: tfs::keys::UnlockLimits,
+        opens: bool,
     ) -> Result<Result<(), u32>, Error> {
         if typed.len() > protocol::MAX_PASSWORD {
             return Ok(Err(ERR_MALFORMED));
         }
         let begun = with_pool(|pool| match &mut pool.service {
-            Some(service) => service.unlock_begin(),
+            Some(service) if opens => service.unlock_begin(),
+            Some(service) => service.check_begin(),
             None => Err(protocol::ERR_LOCKED),
         })?;
         let attempt = match begun {
@@ -1161,6 +1164,7 @@ mod target {
             None => Err(protocol::ERR_INTERNAL),
         })?;
         let _ = debug_write(match done {
+            _ if !opens => return Ok(done),
             Ok(()) => "tfs-server: the user unlocked the system for changes\n",
             Err(_) => "tfs-server: the system stays locked for changes\n",
         });

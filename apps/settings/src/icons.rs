@@ -44,6 +44,19 @@ pub fn icon<M>(section: Section) -> Canvas<M> {
             .stroke_rect(13.5, 13.5, 8.0, 6.5, LINE, INK)
             .line(6.5, 10.5, 6.5, 16.75, LINE, INK)
             .line(6.5, 16.75, 13.5, 16.75, LINE, INK),
+        // A shield.
+        Section::Security => c.stroke_path(
+            path()
+                .move_to(12.0, 3.0)
+                .line_to(19.5, 6.0)
+                .line_to(19.5, 11.5)
+                .cubic_to(19.5, 16.0, 16.5, 19.5, 12.0, 21.0)
+                .cubic_to(7.5, 19.5, 4.5, 16.0, 4.5, 11.5)
+                .line_to(4.5, 6.0)
+                .close(),
+            LINE,
+            INK,
+        ),
         Section::Logs => c
             .stroke_rect(4.0, 4.0, 16.0, 16.0, LINE, INK)
             .line(8.0, 9.0, 16.0, 9.0, LINE, INK)

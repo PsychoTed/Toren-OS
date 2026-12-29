@@ -97,6 +97,8 @@ mod window_switch;
 #[cfg(any(target_os = "none", test))]
 mod power_view;
 #[cfg(any(target_os = "none", test))]
+mod protect_view;
+#[cfg(any(target_os = "none", test))]
 mod rounded;
 #[cfg(any(target_os = "none", test))]
 mod secure_places;
@@ -197,6 +199,7 @@ mod target {
     };
     use super::pointer::{At, Deliveries};
     use super::power_view::{Controls, TrustedAction, buttons};
+    use super::protect_view;
     use super::rect::Rect;
     use super::sak::KeyEvent;
     use super::secure_places::{self as places, Places, Question};
@@ -229,6 +232,7 @@ mod target {
     };
     use toren_keymap::Layout;
     use toren_settings::AutoHide as AutoHideMode;
+    use toren_settings::Changes;
     use toren_settings::Component::{
         AppsButton as AppsId, Clock as ClockId, Dock as DockId, Tray as TrayId,
     };
@@ -366,7 +370,9 @@ mod target {
             .managed
             .is_some()
             .then(|| start.capability("tfs-unlock"))
-            .flatten();
+            .flatten()
+            // What the same password allows besides (ADR-0028).
+            .map(|files| (files, start.capability("settings-desktop")));
         let installed = pixels
             .managed
             .is_some()
@@ -650,7 +656,7 @@ mod target {
         connections: &mut Connections,
         input: Option<Handle>,
         (launcher, installed): (Option<Endpoint>, Option<Handle>),
-        (power, files, layout): (Option<Handle>, Option<Handle>, Layout),
+        (power, files, layout): (Option<Handle>, Option<UnlockWays>, Layout),
         [settings, wifi, sound]: [Option<Handle>; 3],
         [powerbox, windows]: [Option<OwnedHandle>; 2],
         pixels: &mut NativePixels<'_>,
@@ -776,8 +782,8 @@ mod target {
         let trusted = Cell::new(false);
         let mut trusted_power = TrustedPower::new(power, service.1.managed.is_some());
         trusted_power.layout = layout;
-        trusted_power.files = files.and_then(|files| {
-            let worker = UnlockWorker::start(files, notification);
+        trusted_power.files = files.and_then(|(files, settings)| {
+            let worker = UnlockWorker::start(files, settings, notification);
             if worker.is_err() {
                 let _ = debug_write("gui-control-server: no unlock of system files (worker)\n");
             }
@@ -3070,6 +3076,9 @@ mod target {
         SessionError::Input
     }
 
+    /// `tfs-unlock`, and `settings-desktop` for what the same password allows besides.
+    type UnlockWays = (Handle, Option<Handle>);
+
     struct TrustedPower {
         handle: Option<Handle>,
         view: Controls,
@@ -3080,6 +3089,8 @@ mod target {
         left: bool,
         /// Files may ask here to change system files (ADR-0064 section 3).
         prompt: &'static mut Prompt,
+        /// Somebody asks for less protection instead (ADR-0028).
+        changes: Changes,
         /// The way to the file service, for the managed desktop.
         files: Option<UnlockWorker>,
         /// The view opened again before the last request was answered: ask anew after it.
@@ -3119,6 +3130,7 @@ mod target {
                 desktop,
                 left: false,
                 prompt,
+                changes: Changes::NONE,
                 files: None,
                 ask_again: false,
                 shows: Question::None,
@@ -3154,6 +3166,7 @@ mod target {
         fn open(&mut self) {
             self.view = Controls::new(self.desktop);
             self.shows = Question::None;
+            self.changes = Changes::NONE;
             let Some(files) = &mut self.files else { return };
             let layout = super::theme::chosen_layout().unwrap_or(self.layout);
             self.prompt.open(files.checking(), layout);
@@ -3200,7 +3213,8 @@ mod target {
                 return Ok(false);
             }
             match answer {
-                Some(UnlockAnswer::Look { asks, .. }) => {
+                Some(UnlockAnswer::Look { asks, changes, .. }) => {
+                    self.changes = changes;
                     let held = self.prompt.looked(asks);
                     if let Some(action) = held
                         && self.act(action)
@@ -3212,11 +3226,13 @@ mod target {
                         let _ = debug_write("gui-control-server: unlock asked\n");
                     }
                 }
-                Some(UnlockAnswer::Unlock(Ok(()))) => {
+                Some(UnlockAnswer::Unlock(Ok(())) | UnlockAnswer::Allow(Ok(()))) => {
                     self.leave();
                     return Ok(true);
                 }
-                Some(UnlockAnswer::Unlock(Err(why))) => self.prompt.refused(why),
+                Some(UnlockAnswer::Unlock(Err(why)) | UnlockAnswer::Allow(Err(why))) => {
+                    self.prompt.refused(why)
+                }
                 Some(UnlockAnswer::Ran(_)) | None => return Ok(false),
             }
             self.repaint_question(display)?;
@@ -3243,6 +3259,7 @@ mod target {
         fn places(&self, display: &Display) -> Places {
             let output = display.output();
             Places::new(output.width, output.height, self.desktop)
+                .with_lines(self.changes.iter().count())
         }
 
         /// Everything in the view but its background, marker and pointer. Trusted surface: fixed
@@ -3300,6 +3317,16 @@ mod target {
             self.draw_question(display, &places)
         }
 
+        /// What went wrong the last time.
+        fn note(&self) -> Option<&'static str> {
+            let note = self.prompt.note()?;
+            Some(if self.changes.is_empty() {
+                note
+            } else {
+                protect_view::note(note)
+            })
+        }
+
         fn draw_question(&self, display: &Display, places: &Places) -> Result<(), Error> {
             use super::i18n::text;
             let question = self.prompt.question();
@@ -3315,15 +3342,29 @@ mod target {
             }
             match self.prompt.phase() {
                 Phase::Asks(needs) => {
-                    title("trusted-unlock-ask");
-                    let what = match needs {
-                        Needs::Yes => "trusted-unlock-confirm",
-                        Needs::Password => "trusted-unlock-password",
-                        Needs::Words => "trusted-unlock-words",
-                    };
-                    line(places.detail(question), what, TRUSTED.text)?;
-                    if let Some(note) = self.prompt.note() {
+                    if self.changes.is_empty() {
+                        title("trusted-unlock-ask");
+                        let what = match needs {
+                            Needs::Yes => "trusted-unlock-confirm",
+                            Needs::Password => "trusted-unlock-password",
+                            Needs::Words => "trusted-unlock-words",
+                        };
+                        line(places.detail(question, 0), what, TRUSTED.text)?;
+                    } else {
+                        title(protect_view::TITLE);
+                        for (at, change) in self.changes.iter().enumerate() {
+                            let place = places.detail(question, at);
+                            line(place, protect_view::line(change), TRUSTED.text_bright)?;
+                        }
+                    }
+                    if let Some(note) = self.note() {
                         line(places.note(question), note, TRUSTED.text_bright)?;
+                    } else if !self.changes.is_empty() {
+                        line(
+                            places.note(question),
+                            protect_view::hint(needs),
+                            TRUSTED.text,
+                        )?;
                     }
                     if needs == Needs::Password && self.prompt.caps_lock() {
                         line(places.caps(), "trusted-unlock-caps", TRUSTED.text)?;
@@ -3331,7 +3372,7 @@ mod target {
                 }
                 Phase::Checking => title("trusted-unlock-checking"),
                 Phase::Quiet => {
-                    if let Some(note) = self.prompt.note() {
+                    if let Some(note) = self.note() {
                         title(note);
                     }
                 }
@@ -3416,7 +3457,7 @@ mod target {
                     if let Some(files) = &mut self.files
                         && self.prompt.may_submit()
                     {
-                        let sent = files.unlock(self.prompt.password());
+                        let sent = files.unlock(self.prompt.password(), self.changes);
                         self.prompt.submitted();
                         if sent.is_err() {
                             self.prompt.refused(super::unlock_view::FAILED);

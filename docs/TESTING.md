@@ -80,7 +80,8 @@ disks. Those had grown to 68 KiB of it (732 KiB with them, 664 without).
 - **`install-by-hand`** (`tests/install_by_hand.py`) starts the ISO of `make iso` with nothing changed and has only a
   keyboard: it chooses "Install Toren OS" in the boot menu, installs an encrypted system with the 24 words read off the
   screen, and starts the disk alone twice. It unlocks it with the password, writes a file, turns the machine off with
-  `shutdown`, and finds the file again. The kernel on the disk must be the one of `make iso`, byte for byte.
+  `shutdown`, and finds the file again. In a third start it takes a protection back, which must wait for the password
+  behind Ctrl+Alt+Del. The kernel on the disk must be the one of `make iso`, byte for byte.
   `install-by-hand-usb` does the same on a USB disk, beside three disks inside the computer that must not change
   (docs/INSTALLER.md, "On a USB disk"), and `install-by-hand-stick` on the stick that has the ISO.
 - **Test code stays out.** `tests/check-shipped-kernel.py` looks at the kernel's symbols. It fails if there is a test

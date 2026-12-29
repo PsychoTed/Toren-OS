@@ -11,7 +11,8 @@ use libtoren::{
     wire::{HEADER_SIZE, MAX_MESSAGE},
 };
 use toren_settings::{
-    Authority, BUFFER, Key, MAX_WATCH_NS, NetworkCards, Reply, Request, Scope, Status, Value,
+    ASK_NS, Authority, BUFFER, Changes, KEYS, Key, MAX_WATCH_NS, Reply, Request, Scope, Status,
+    Value,
 };
 use toren_settings::{MAX_THEMES, ThemeId, ThemeOp, ThemePage, ThemeReport, ThemeResult, Values};
 
@@ -97,6 +98,8 @@ struct Storage {
     values: [Value; Key::ALL.len()],
     /// A look or a scale shown over them (ADR-0043). Never saved unless kept.
     trial: Option<Trial>,
+    /// Less protection, which waits for the user behind Ctrl+Alt+Del, and until when.
+    asks: Option<(Changes, u64)>,
     revision: u64,
     watchers: [Option<Watch>; WATCHERS],
 }
@@ -109,6 +112,7 @@ static mut STORAGE: Storage = Storage {
     boot: Boot(None),
     values: toren_settings::defaults(),
     trial: None,
+    asks: None,
     revision: 0,
     watchers: [const { None }; WATCHERS],
 };
@@ -392,6 +396,21 @@ fn serve(settings: Endpoint, authority: Authority) -> Result<(), Error> {
                     reply.set_len(len)?;
                     let mut token = token;
                     let _ = token.reply(reply);
+                }
+                Ok(Request::Asked) => {
+                    let mut buf = [0; BUFFER];
+                    let changes = store.asked(clock_get()?).unwrap_or_default();
+                    let len = toren_settings::write_asked(&changes, &mut buf)?;
+                    let mut reply = Message::new(&mut buf)?;
+                    reply.set_len(len)?;
+                    let mut token = token;
+                    let _ = token.reply(reply);
+                }
+                Ok(Request::Allow(changes)) => {
+                    let previous = store.shown();
+                    let status = store.allow(&changes, clock_get()?);
+                    store.notify_changes(previous, false)?;
+                    respond(token, status, store.revision, None);
                 }
                 Ok(Request::Get(key)) => respond(
                     token,
@@ -683,23 +702,55 @@ impl Storage {
         }
     }
 
-    /// Which network cards are used is only in `toren/boot.conf`, and one that cannot be saved there is not changed.
-    fn set_cards(&mut self, changes: &[Value]) -> Status {
-        match changes {
-            [Value::NetworkCards(NetworkCards::Unknown)] => Status::Malformed,
-            [value] if self.boot.save(*value) => {
-                self.values[Key::NetworkCards as usize] = *value;
-                Status::Ok
-            }
-            [_] => Status::Storage,
-            _ => Status::Malformed,
+    /// The protections are only in `toren/boot.conf`, and one that cannot be saved there is not changed. A new wish
+    /// replaces the one that waits.
+    fn set_protections(&mut self, wanted: &[Value]) -> Status {
+        self.asks = None;
+        let changes = match Changes::between(&self.values, wanted) {
+            Ok(changes) => changes,
+            Err(status) => return status,
+        };
+        if !changes.lower() {
+            return self.save_protections(&changes);
         }
+        let Ok(now) = clock_get() else {
+            return Status::Storage;
+        };
+        self.asks = Some((changes, now.saturating_add(ASK_NS)));
+        let _ = debug_write("settings-server: less protection waits for the user\n");
+        Status::Asks
+    }
+
+    fn asked(&self, now: u64) -> Option<Changes> {
+        self.asks
+            .filter(|(_, until)| now < *until)
+            .map(|(changes, _)| changes)
+    }
+
+    /// The user saw `changes` and allowed them. Another wish may have come meanwhile, and that one was not allowed.
+    fn allow(&mut self, changes: &Changes, now: u64) -> Status {
+        if changes.is_empty() || self.asked(now) != Some(*changes) {
+            return Status::Expired;
+        }
+        self.asks = None;
+        let _ = debug_write("settings-server: the user allowed less protection\n");
+        self.save_protections(changes)
+    }
+
+    fn save_protections(&mut self, changes: &Changes) -> Status {
+        for change in changes.iter() {
+            if !self.boot.save(change.to) {
+                return Status::Storage;
+            }
+            self.values[change.to.key() as usize] = change.to;
+        }
+        Status::Ok
     }
 
     fn set(&mut self, endpoint: Endpoint, changes: &[Value]) -> Status {
-        let cards = self.values[Key::NetworkCards as usize];
-        if changes.iter().any(|v| v.key() == Key::NetworkCards) {
-            return self.set_cards(changes);
+        let saved = self.values;
+        if changes.iter().any(|v| KEYS.contains(&v.key())) {
+            return self.set_protections(changes);
         }
         let key = changes.first().copied().map_or(Key::Theme, Value::key);
         if self
@@ -714,7 +765,9 @@ impl Storage {
         let mut values = self.values;
         if self.files[index].inspection == Inspection::Unavailable {
             self.inspect(endpoint, scope, &mut values);
-            values[Key::NetworkCards as usize] = cards;
+            for key in KEYS {
+                values[key as usize] = saved[key as usize];
+            }
         }
         let mut candidate = values;
         if changes.is_empty() {
