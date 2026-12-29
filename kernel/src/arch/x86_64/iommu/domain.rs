@@ -269,6 +269,29 @@ pub fn free_unlinked(memory: &mut impl Memory, mut table: u64) {
     }
 }
 
+/// The real address behind one of a virtual machine's, as its CPU finds it. While that CPU is held
+/// up in the guest's exit nothing on the way is given back, so this needs no lock.
+#[cfg(feature = "hypervisor")]
+pub fn behind(memory: &impl Memory, format: Format, root: u64, levels: u32, at: u64) -> Option<u64> {
+    if at >> (12 + 9 * levels) != 0 {
+        return None;
+    }
+    let mut table = root;
+    for level in (0..levels).rev() {
+        let entry = memory.read(slot(table, at, level));
+        // An emptied table begins with the address of another one, which does not have this bit.
+        if entry & 1 == 0 {
+            return None;
+        }
+        if !format.is_table(entry, level) {
+            let size = PAGE << (9 * level);
+            return Some((entry & ADDRESS & !(size - 1)) | at % size);
+        }
+        table = entry & ADDRESS;
+    }
+    None
+}
+
 fn slot(table: u64, at: u64, level: u32) -> u64 {
     table + (at >> (12 + 9 * level)) % ENTRIES * 8
 }
@@ -395,6 +418,26 @@ pub mod tests {
             assert_eq!(ram.pages.len(), levels as usize);
             domain.free(&mut ram);
             assert!(ram.pages.is_empty());
+        }
+    }
+
+    #[cfg(feature = "hypervisor")]
+    #[test]
+    fn a_guests_address_leads_where_its_tables_do() {
+        for (format, large) in [(Format::Ept, true), (Format::Npt, true), (Format::Ept, false), (Format::Npt, false)] {
+            let mut ram = Ram::new(100);
+            let mut domain = Domain::new(&mut ram, format, 4, large).unwrap();
+            // A page before, two large ones, and a page after.
+            let (at, phys, bytes) = (0x30_003f_f000, 0x7f_f000, 2 * LARGE + 2 * PAGE);
+            domain.map(&mut ram, at, phys, bytes).unwrap();
+            let look = |at| behind(&ram, format, domain.root(), 4, at);
+            for (at, phys) in reachable(&ram, &domain) {
+                assert_eq!((look(at), look(at + 0xabc)), (Some(phys), Some(phys + 0xabc)), "{at:x}");
+            }
+            // Beside it, in other tables, with address bits that the tables do not have, and what has been taken away.
+            for outside in [at - 1, at + bytes, 0, 1 << 47, at | 1 << 48, u64::MAX] {
+                assert_eq!(look(outside), None, "{outside:x}");
+            }
         }
     }
 
