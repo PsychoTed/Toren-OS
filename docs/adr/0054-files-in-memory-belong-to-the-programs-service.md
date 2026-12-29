@@ -1,6 +1,6 @@
 # ADR-0054: Files that are only memory belong to the service of the programs
 
-- **Status:** Proposal
+- **Status:** Decided (John, 2026-12-29, approved together with others, to be reviewed one by one)
 - **Type:** Architecture
 - **Supplements:** [ADR-0051](0051-a-service-for-what-linux-programs-share.md), [ADR-0052](0052-the-file-service-owns-shared-file-pages.md)
 - **Date:** 2026-12-23

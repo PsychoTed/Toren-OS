@@ -1,6 +1,6 @@
 # ADR-0040: The Rhai script runner: one process per script, no capabilities, fixed limits
 
-- **Status:** Proposal
+- **Status:** Decided (John, 2026-12-29, approved together with others, to be reviewed one by one)
 - **Type:** Architecture
 - **Date:** 2026-12-21
 - **Supplements:** [ADR-0011](0011-rhai-user-mode.md), [ADR-0030](0030-process-spawn.md), [ADR-0033](0033-app-toolkit-api.md)

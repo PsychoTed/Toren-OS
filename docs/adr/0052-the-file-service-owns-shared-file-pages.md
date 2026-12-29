@@ -1,6 +1,6 @@
 # ADR-0052: The file service owns the pages of files that programs share
 
-- **Status:** Proposal
+- **Status:** Decided (John, 2026-12-29, approved together with others, to be reviewed one by one)
 - **Type:** Architecture, kernel interface
 - **Supplements:** [ADR-0017](0017-personalities-and-abi-preparations.md) (requirement 5), [ADR-0042](0042-linux-personality-library-and-process.md), [ADR-0051](0051-a-service-for-what-linux-programs-share.md)
 - **Date:** 2026-12-23

@@ -1,6 +1,6 @@
 # ADR-0051: One service per `linux` command keeps what the programs share
 
-- **Status:** Proposal
+- **Status:** Decided (John, 2026-12-29, approved together with others, to be reviewed one by one)
 - **Type:** Architecture
 - **Supplements:** [ADR-0017](0017-personalities-and-abi-preparations.md) (requirements 8 and 10), [ADR-0042](0042-linux-personality-library-and-process.md), [ADR-0050](0050-a-copy-of-a-process-shares-its-pages.md)
 - **Date:** 2026-12-23

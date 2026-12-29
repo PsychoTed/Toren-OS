@@ -1,6 +1,6 @@
 # ADR-0065: An app library that installs Linux programs from Flathub
 
-- **Status:** Proposal
+- **Status:** Decided (John, 2026-12-29, approved together with others, to be reviewed one by one)
 - **Type:** Architecture, security policy
 - **Supplements:** [ADR-0027](0027-app-sandboxing-policy.md), [ADR-0038](0038-filesystem-layout-and-volume-names.md) (sections 4 and 4a), [ADR-0053](0053-tcp-and-udp-for-programs.md), [ADR-0063](0063-confining-chromiums-processes.md) (step 4)
 - **Date:** 2026-12-25

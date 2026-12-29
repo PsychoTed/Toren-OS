@@ -1,6 +1,6 @@
 # ADR-0050: A Linux program can start a copy of its process, and the copy shares its pages until one of them writes
 
-- **Status:** Proposal
+- **Status:** Decided (John, 2026-12-29, approved together with others, to be reviewed one by one)
 - **Type:** Kernel interface, architecture
 - **Supplements:** [ADR-0017](0017-personalities-and-abi-preparations.md) (requirement 5), [ADR-0030](0030-user-space-process-creation.md), [ADR-0039](0039-shared-memory-model-and-swap.md), [ADR-0042](0042-linux-personality-library-and-process.md)
 - **Date:** 2026-12-23
