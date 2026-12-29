@@ -140,7 +140,7 @@ start() {
 }
 # Whether a Windows program runs besides those that Wine always has. Those are in the `C:`'s own Windows folder, and which they are
 # differs between Wines. An installer there counts, but not the service that waits for one. This script's own line has names too.
-wines_own='^[a-z]:\\windows\\|\\(explorer|start)\.exe|echo up & pause'
+wines_own='^[a-z]:\\windows\\|(^|\\)(explorer|start)\.exe|echo up & pause'
 installer='^[a-z]:\\windows\\[a-z0-9]+\\msiexec\.exe'
 others() {
     [ "$({
@@ -491,6 +491,7 @@ mod tests {
             ("5", "C:\\Program Files\\Late\\late.exe\0"),
             ("6", "C:\\windows\\syswow64\\msiexec.exe\0/i\0C:\\a.msi\0"),
             ("7", "C:\\windows\\system32\\lsass.exe\0"),
+            ("9", "start.exe\0/exec\0cmd\0/c\0\0\0\0"),
             ("8", "C:\\windows\\system32\\msiexec.exe\0/V\0"),
         ] {
             let folder = home.join("proc").join(number);
