@@ -699,6 +699,16 @@ fn helpers_through_bwrap() {
     }
 }
 
+/// On Linux they would need Flatpak.
+#[test]
+fn browsers_that_flatpak_would_start() {
+    for linked in [Linked::Static, Linked::Dynamic] {
+        let program = compile("starter", linked);
+        let expected = include_str!("programs/starter.txt");
+        assert_eq!(answers(&program, &[]), expected);
+    }
+}
+
 #[test]
 fn programs_that_stop() {
     for linked in [Linked::Static, Linked::Dynamic] {

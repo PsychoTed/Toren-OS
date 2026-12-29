@@ -25,12 +25,12 @@ use core::convert::Infallible;
 use libtoren::startup::Startup;
 use libtoren::wire::MAX_MESSAGE;
 use libtoren::{
-    CAPABILITY_SLOTS, Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle,
-    clock_get, debug_write, file_time_ns, flags, process_bind, process_kill, process_status,
-    random_fill, rights, window,
+    CAPABILITY_SLOTS, Deadline, Endpoint, Error, Handle, MAX_CAPS, Message, Notification,
+    OwnedHandle, clock_get, debug_write, file_time_ns, flags, process_bind, process_kill,
+    process_status, random_fill, rights, window,
 };
 use linux_image::input::{self, Input, KEYS};
-use linux_image::places::{GRANTS, MOST};
+use linux_image::places::GRANTS;
 use toren_bus::portal::{self, Question};
 use toren_linux::shared::Group;
 use toren_linux::{Node, Server};
@@ -68,6 +68,8 @@ struct Place {
 struct Doors {
     /// One for each of the programs' folders.
     numbers: Vec<u64>,
+    /// The capabilities for them that the process has not fetched yet.
+    left: Vec<OwnedHandle>,
     /// What they lead to: whether to read, and whether to write.
     files: BTreeMap<Node, (bool, bool)>,
 }
@@ -142,7 +144,7 @@ enum SoundServer {
 struct Answer {
     op: u32,
     len: usize,
-    caps: [Option<OwnedHandle>; MOST],
+    caps: [Option<OwnedHandle>; MAX_CAPS],
 }
 
 /// Of this process's capabilities, those that are not for programs' processes and files in memory: up to 4 for each of the
@@ -421,7 +423,7 @@ impl Service {
                 let keep = Notification(wake.handle());
                 self.places
                     .insert(new, Place::new(keep, Some(wake), process));
-                answer.caps = [Some(ask), Some(theirs), None, None, None];
+                answer.caps = [Some(ask), Some(theirs), None, None];
             }
             STARTED => {
                 let (new, _) = number(payload)?;
@@ -452,21 +454,30 @@ impl Service {
                 }
             }
             DOOR => {
-                if place.doors.is_some() || self.group.confined_files(process).is_none() {
-                    return None;
-                }
-                let disk = self.group.files();
-                let opened: Vec<_> = disk.services().map_while(FileService::door).collect();
-                let is_complete = opened.len() == disk.services().len();
-                let (numbers, doors): (_, Vec<_>) = opened.into_iter().unzip();
-                // Those that are there close with the process.
-                let files = BTreeMap::new();
-                place.doors = Some(Doors { numbers, files });
-                if is_complete {
-                    self.update_doors(process);
-                    for (cap, door) in answer.caps.iter_mut().zip(doors) {
-                        *cap = Some(door);
+                self.group.confined_files(process)?;
+                if place.doors.is_none() {
+                    let disk = self.group.files();
+                    let opened: Vec<_> = disk.services().map_while(FileService::door).collect();
+                    let is_complete = opened.len() == disk.services().len();
+                    let (numbers, mut left): (_, Vec<_>) = opened.into_iter().unzip();
+                    if !is_complete {
+                        // Those that are there close with the process.
+                        left.clear();
                     }
+                    place.doors = Some(Doors {
+                        numbers,
+                        left,
+                        files: BTreeMap::new(),
+                    });
+                    if is_complete {
+                        self.update_doors(process);
+                    }
+                }
+                let place = self.places.get_mut(&process)?;
+                let left = &mut place.doors.as_mut()?.left;
+                let some = left.len().min(MAX_CAPS);
+                for (cap, door) in answer.caps.iter_mut().zip(left.drain(..some)) {
+                    *cap = Some(door);
                 }
             }
             DIRECT => {
@@ -479,7 +490,7 @@ impl Service {
                         wake.derive(rights::SEND, flags::TRANSFERABLE)
                     });
                     if let (Ok(memory), Some(Ok(other))) = (memory, other) {
-                        answer.caps = [Some(memory), Some(other), None, None, None];
+                        answer.caps = [Some(memory), Some(other), None, None];
                     }
                 }
             }
