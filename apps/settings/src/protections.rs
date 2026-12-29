@@ -12,7 +12,7 @@ use toren_settings::{ASK_NS, Barrier, Change, NetworkCards, Threads, Value};
 /// How often the settings are read again while a wish waits for the user.
 pub const TICK: core::time::Duration = core::time::Duration::from_secs(1);
 
-/// What is saved for the next start, or wished for.
+/// What is saved, or wished for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Protections {
     pub threads: Threads,
@@ -76,6 +76,10 @@ pub struct Wishes<W> {
     next: Option<Protections>,
     /// What waits for the user, and for how many seconds more.
     asked: Option<(Protections, u64)>,
+    /// The wish changes the choice of network cards, which the kernel looks at only when it starts, and others.
+    changes: (bool, bool),
+    /// The wish is saved, and the kernel is asked what holds now.
+    settled: bool,
     pub status: Status,
 }
 
@@ -89,6 +93,8 @@ impl<W: Worker<Request, Option<Answer>>> Wishes<W> {
             busy: false,
             next: None,
             asked: None,
+            changes: (false, false),
+            settled: false,
             status: Status::None,
         }
     }
@@ -129,6 +135,10 @@ impl<W: Worker<Request, Option<Answer>>> Wishes<W> {
             return;
         }
         self.next = None;
+        self.changes = (
+            wanted.cards != saved.cards,
+            (wanted.threads, wanted.barrier) != (saved.threads, saved.barrier),
+        );
         self.asked = Some((wanted, ASK_NS / 1_000_000_000));
         self.worker.start(wanted.request(saved));
         self.busy = true;
@@ -145,14 +155,17 @@ impl<W: Worker<Request, Option<Answer>>> Wishes<W> {
         self.busy = false;
         self.saved = (self.read)();
         match answer {
-            Some(Answer::Security(facts)) => self.facts = facts,
-            Some(Answer::Protection(Protected::Saved)) => self.end(ids::PROTECTION_SAVED, true),
+            Some(Answer::Security(facts)) => {
+                self.facts = facts;
+                self.tell_saved();
+            }
+            Some(Answer::Protection(Protected::Saved)) => self.settle(),
             Some(Answer::Protection(Protected::Asks)) => {
                 self.status = Status::Good(ids::PROTECTION_ASKS, String::new());
             }
-            _ if self.asked.is_some() => self.end(ids::PROTECTION_NOT_SAVED, false),
+            _ if self.asked.is_some() => self.fail(ids::PROTECTION_NOT_SAVED),
             // Without the kernel's answer the page only shows less.
-            _ => {}
+            _ => self.tell_saved(),
         }
         if let Some(next) = self.next.take() {
             self.ask(next);
@@ -166,20 +179,40 @@ impl<W: Worker<Request, Option<Answer>>> Wishes<W> {
         };
         self.saved = (self.read)();
         if self.saved == Some(wanted) {
-            self.end(ids::PROTECTION_SAVED, true);
+            self.settle();
         } else if left == 0 {
-            self.end(ids::PROTECTION_NOT_ALLOWED, false);
+            self.fail(ids::PROTECTION_NOT_ALLOWED);
         } else {
             self.asked = Some((wanted, left - 1));
         }
     }
 
-    fn end(&mut self, says: toren_gui::app::MsgId, good: bool) {
+    /// The wish is saved. The kernel says if it holds already.
+    fn settle(&mut self) {
         self.asked = None;
-        self.status = if good {
-            Status::Good(says, String::new())
-        } else {
-            Status::Failed(says, String::new())
+        self.settled = true;
+        self.status = Status::None;
+        self.look();
+    }
+
+    fn tell_saved(&mut self) {
+        if !core::mem::take(&mut self.settled) {
+            return;
+        }
+        let holds = match (self.saved, self.facts) {
+            (Some(saved), Some(facts)) => crate::security::holds(saved, facts),
+            _ => false,
         };
+        let says = match (holds, self.changes) {
+            (true, (false, _)) => ids::PROTECTION_SAVED,
+            (true, (true, true)) => ids::PROTECTION_SAVED_CARDS,
+            _ => ids::PROTECTION_SAVED_LATER,
+        };
+        self.status = Status::Good(says, String::new());
+    }
+
+    fn fail(&mut self, says: toren_gui::app::MsgId) {
+        self.asked = None;
+        self.status = Status::Failed(says, String::new());
     }
 }

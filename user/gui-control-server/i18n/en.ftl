@@ -81,9 +81,9 @@ trusted-protect-barrier-on = The barrier between programs is on
 trusted-protect-barrier-off = The barrier between programs is turned off
 trusted-protect-cards-all = Network cards that can reach all memory are used
 trusted-protect-cards-shielded = Network cards that can reach all memory are left out
-trusted-protect-confirm = It applies from the next start.
-trusted-protect-password = Your password allows it from the next start.
-trusted-protect-words = Your 24 recovery words allow it from the next start.
+trusted-protect-confirm = Allow it only if you chose it yourself.
+trusted-protect-password = Your password allows it.
+trusted-protect-words = Your 24 recovery words allow it.
 trusted-protect-gone = Nobody asks any longer. Start again from Settings.
 trusted-protect-failed = That did not work. Nothing is changed.
 

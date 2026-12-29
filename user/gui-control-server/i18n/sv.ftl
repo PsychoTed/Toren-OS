@@ -79,9 +79,9 @@ trusted-protect-barrier-on = Spärren mellan program är på
 trusted-protect-barrier-off = Spärren mellan program stängs av
 trusted-protect-cards-all = Nätverkskort som når hela minnet används
 trusted-protect-cards-shielded = Nätverkskort som når hela minnet används inte
-trusted-protect-confirm = Det gäller från nästa start.
-trusted-protect-password = Lösenordet tillåter det från nästa start.
-trusted-protect-words = Dina 24 återställningsord tillåter det från nästa start.
+trusted-protect-confirm = Tillåt det bara om du själv har valt det.
+trusted-protect-password = Ditt lösenord tillåter det.
+trusted-protect-words = Dina 24 återställningsord tillåter det.
 trusted-protect-gone = Ingen frågar längre. Börja om i Inställningar.
 trusted-protect-failed = Det gick inte. Inget är ändrat.
 

@@ -80,9 +80,9 @@ trusted-protect-barrier-on = Die Sperre zwischen Programmen ist an
 trusted-protect-barrier-off = Die Sperre zwischen Programmen wird ausgeschaltet
 trusted-protect-cards-all = Netzwerkkarten mit Zugriff auf allen Speicher: ja
 trusted-protect-cards-shielded = Netzwerkkarten mit Zugriff auf allen Speicher: nein
-trusted-protect-confirm = Es gilt ab dem nächsten Start.
-trusted-protect-password = Das Passwort erlaubt es ab dem nächsten Start.
-trusted-protect-words = Die 24 Wörter erlauben es ab dem nächsten Start.
+trusted-protect-confirm = Nur erlauben, wenn selbst gewählt.
+trusted-protect-password = Das Passwort erlaubt es.
+trusted-protect-words = Die 24 Wörter erlauben es.
 trusted-protect-gone = Niemand fragt mehr. In Einstellungen neu beginnen.
 trusted-protect-failed = Das ging nicht. Nichts ist geändert.
 

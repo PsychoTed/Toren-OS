@@ -80,9 +80,9 @@ trusted-protect-barrier-on = La barrière entre programmes est active
 trusted-protect-barrier-off = La barrière entre programmes est désactivée
 trusted-protect-cards-all = Les cartes réseau qui voient toute la mémoire : oui
 trusted-protect-cards-shielded = Les cartes réseau qui voient toute la mémoire : non
-trusted-protect-confirm = Cela s'applique au prochain démarrage.
-trusted-protect-password = Le mot de passe l'autorise au prochain démarrage.
-trusted-protect-words = Vos 24 mots l'autorisent au prochain démarrage.
+trusted-protect-confirm = À n'autoriser que si vous l'avez choisi.
+trusted-protect-password = Le mot de passe l'autorise.
+trusted-protect-words = Vos 24 mots l'autorisent.
 trusted-protect-gone = Plus de demande. Recommencez depuis Paramètres.
 trusted-protect-failed = Échec. Rien n'est modifié.
 

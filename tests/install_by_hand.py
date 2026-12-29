@@ -7,8 +7,8 @@
 The other install cases (tests/run.sh) run a kernel that types for itself. This one starts the ISO of
 `make iso`, chooses "Install Toren OS" in its menu, installs an encrypted system (the recovery words
 are read off the screen and typed back), and then starts the disk alone twice: it is unlocked with the
-password, a file is written, two boot settings are changed, and after a power-off both apply and the file is still there. One of
-them gave more protection. To take it back needs the password behind Ctrl+Alt+Del (ADR-0028). If the ISO has the apps that
+password, a file is written, two boot settings are changed, and after a power-off both apply and the file is still there. On a
+third start more protection holds at once, and to take it back needs the password behind Ctrl+Alt+Del (ADR-0028). If the ISO has the apps that
 come with Toren (`make iso LINUX_APPS=...`), they have to be there too. Every boot ends with the
 shell's `shutdown`, so QEMU must end by itself. Exit status 0 if all is well.
 
@@ -119,11 +119,16 @@ class Machine:
         ])
         self.monitor = socket.socket(socket.AF_UNIX)
         self.monitor.settimeout(3)
-        for _ in range(100):
-            if monitor.exists():
+        # QEMU makes the file a moment before it listens there, and an earlier run may have left one.
+        for tries in range(100, 0, -1):
+            try:
+                self.monitor.connect(str(monitor))
                 break
-            time.sleep(0.1)
-        self.monitor.connect(str(monitor))
+            except OSError:
+                if tries == 1 or self.qemu.poll() is not None:
+                    self.qemu.kill()
+                    raise
+                time.sleep(0.1)
 
     def __enter__(self):
         return self
@@ -259,13 +264,23 @@ def pull_out(pc, out):
 
 
 def allow_less(pc):
-    """Less protection is saved only once the user has allowed it, with the password, behind Ctrl+Alt+Del."""
-    saved = rb"boot setting cards is now all"
-    pc.type("settings set network.cards all")
+    """More protection holds at once. Less is saved only once the user has allowed it, with the password, behind Ctrl+Alt+Del."""
+    pc.type("security")
+    pc.wait(rb"web pages and virtual machines, not other programs")
+    pc.wait(PROMPT)
+    pc.type("settings set security.threads one")
+    pc.wait(rb"boot setting threads is now one")
+    pc.wait(PROMPT)
+    pc.type("security")
+    pc.wait(rb"one works, the other rests")
+    pc.wait(PROMPT)
+    say("ok: more protection holds without a restart")
+    saved = rb"boot setting threads is now guard"
+    pc.type("settings set security.threads guard")
     pc.wait(rb"Not saved yet: this is less protection")
     pc.wait(PROMPT)
-    pc.type("settings get network.cards")
-    pc.wait(rb"\nshielded\n")
+    pc.type("security")
+    pc.wait(rb"one works, the other rests")
     pc.wait(PROMPT)
     pc.type("session --desktop gui-control-server")
     pc.wait(rb"gui-launcher: ready", 90)
@@ -276,6 +291,9 @@ def allow_less(pc):
     pc.type(PASSWORD)
     pc.wait(rb"settings-server: the user allowed less protection", 90)
     pc.wait(saved)
+    time.sleep(2)
+    if rb"does not hold now" in pc.text():
+        raise SystemExit("FAIL the kernel did not take the choice")
     say("ok: less protection is saved after the password behind Ctrl+Alt+Del, and not before")
 
 
@@ -381,7 +399,8 @@ def main():
         if on_usb:
             inside.check(pc)
     say("ok: the file is there after a power-off")
-    with Machine(out, "allow", qemu, [*alone(), "-vga", "std"], disk) as pc:
+    # Two threads in each core, so that there is something to choose. The last -smp counts.
+    with Machine(out, "allow", qemu, [*alone(), "-vga", "std", "-smp", "4,cores=2,threads=2"], disk) as pc:
         pc.unlock()
         allow_less(pc)
     return 0
