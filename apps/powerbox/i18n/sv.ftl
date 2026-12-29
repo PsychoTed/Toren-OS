@@ -36,6 +36,15 @@ start-windows = Det körs i Wine: det når internet, men inte dina filer.
 start-windows-folder = Det får en egen C:-disk, som andra program inte ser.
 start = Starta
 
+# The question when an installed app tries to reach the home network.
+home-title = Nå ditt hemnätverk?
+home-app = ”{ $name }”
+home-question = vill nå en apparat i ditt hemnätverk.
+home-what = Där finns din router, skrivare och andras apparater.
+home-later = Du kan ändra dig med hänglåset högst upp på skärmen.
+home-allow = Tillåt
+home-deny = Tillåt inte
+
 page-title = Behörigheter: { $app }
 page-intro = Det här får { $app } göra. Ändringar gäller direkt.
 page-internet = Får använda internet

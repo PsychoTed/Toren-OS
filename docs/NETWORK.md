@@ -129,7 +129,7 @@ USB adapter / phone          Linux driver VM         native driver, if any
 * **Linux programs** started with `linux <program>` reach the internet, and the home network with `linux --home <program>`.
   With `linux --listen <program>` others can connect to it over TCP, until it ends. Whoever reaches the machine can, so also the internet if the
   machine has a public address. A port that somebody listens on belongs to one program at a time.
-  An installed app that asks for the network reaches the internet, and the home network when the user allows it on its Permissions page
+  An installed app that asks for the network reaches the internet, and the home network when the user allows it: a window asks when the app first tries, and its Permissions page has a switch
   ([ADR-0065](adr/0065-an-app-library-with-flathub.md#what-an-app-may-do)). Their calls are translated in `linux/src/inet.rs` ([COMPATIBILITY.md](COMPATIBILITY.md#network)). In QEMU, Ubuntu's own `curl` fetched a page (2026-12-23).
 * Toren does not answer pings from others.
 * **The clock** (ADR-0056): `net-service` asks a time server when the machine comes online and every four to six hours,
@@ -161,7 +161,7 @@ USB adapter / phone          Linux driver VM         native driver, if any
    **TCP and UDP to others work**: the shell command `fetch` shows a page over HTTP or HTTPS ([ADR-0059](adr/0059-tls-for-programs.md)), and `udp`
    sends one datagram and shows the answers. An app gets the internet with the grant
    `network`. A Linux program can listen (TCP). Left: names in `CONNECT` itself, broadcast,
-   a UDP port of one's own choice, listening for apps, and the question for the home network.
+   a UDP port of one's own choice, listening for apps, and the question for the home network for Toren's own apps.
 4. The VM's network card plugs in here ([DRIVER_VM.md](DRIVER_VM.md) step 5).
 
 The VM steps do not wait for these.

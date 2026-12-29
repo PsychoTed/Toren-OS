@@ -187,6 +187,9 @@ pub enum PageApp {
 pub struct Page {
     pub app: PageApp,
     pub parent: Option<u64>,
+    /// Not the page, but the question whether the installed app may reach the
+    /// home network.
+    pub asks_home: bool,
 }
 
 /// An admitted pick.
@@ -335,7 +338,8 @@ impl Picker {
         if !self.powerbox {
             return false;
         }
-        if self.pages.iter().flatten().any(|p| p.app == page.app) {
+        let same = |p: &Page| p.app == page.app && p.asks_home == page.asks_home;
+        if self.pages.iter().flatten().any(same) {
             return true;
         }
         match self.pages.iter_mut().find(|p| p.is_none()) {
@@ -937,6 +941,7 @@ mod tests {
         let page = |id| Page {
             app: own(id),
             parent: None,
+            asks_home: false,
         };
         let mut picker = unconnected();
         assert!(!picker.request_page(page("a")));
@@ -960,9 +965,17 @@ mod tests {
         let installed = Page {
             app: PageApp::Installed(AppId::new("org.kde.kmines")),
             parent: Some(2),
+            asks_home: false,
         };
         assert!(picker.request_page(installed) && picker.request_page(installed));
         assert_eq!(picker.pages.iter().flatten().count(), 3);
+        // The question about the same app is another window.
+        let question = Page {
+            asks_home: true,
+            ..installed
+        };
+        assert!(picker.request_page(question) && picker.request_page(question));
+        assert_eq!(picker.pages.iter().flatten().count(), 4);
         picker.set_powerbox(false, |_| {});
         assert_eq!(picker.next_page(), None);
     }

@@ -4,7 +4,7 @@
 use crate::protocol::*;
 use crate::stack::{Socket, Stack};
 use crate::tcp::{PER_OWNER, SOCKETS};
-use crate::tests::{GIVEN, MS, Net, OUTSIDE, online, run};
+use crate::tests::{GIVEN, MS, Net, OUTSIDE, chance, online, run};
 use smoltcp::wire::Ipv4Address;
 
 const APP: u64 = rights::CONNECT | 0x100;
@@ -180,7 +180,7 @@ fn a_right_that_is_taken_away_counts_for_open_sockets() {
     w.news();
     w.net.datagrams.clear();
     w.stack.rights.set(APP, rights::LOCAL).unwrap();
-    w.stack.cut(APP);
+    w.stack.cut(APP, w.now, &mut chance(w.now));
     assert_eq!(w.news(), [id]);
     assert_eq!(w.receive(id), Err(ERR_WAIT));
     w.from(OUTSIDE, (PORT, own), b"late");
@@ -195,8 +195,24 @@ fn a_right_that_is_taken_away_counts_for_open_sockets() {
     assert_eq!((to, from, &data[..]), (router, own, &b"y"[..]));
     // The same port as before, with the internet back.
     w.stack.rights.set(APP, rights::CONNECT).unwrap();
-    w.stack.cut(APP);
+    w.stack.cut(APP, w.now, &mut chance(w.now));
     assert_eq!(w.send(id, OUTSIDE.octets(), PORT, b"z"), Ok(1));
+}
+
+#[test]
+fn a_datagram_to_the_home_network_has_the_user_asked() {
+    let mut w = World::new();
+    let (id, _) = w.known();
+    let router = [10, 0, 2, 2];
+    let asks = rights::CONNECT | rights::ASK;
+    w.stack.rights.set(APP, asks).unwrap();
+    // Nobody can be asked about these.
+    for address in [[255; 4], [224, 0, 0, 251], [10, 0, 2, 255]] {
+        assert_eq!(w.send(id, address, PORT, b"x"), Err(ERR_ADDRESS));
+    }
+    assert!(!w.stack.rights.has_tried(APP));
+    assert_eq!(w.send(id, router, PORT, b"x"), Err(ERR_RIGHT));
+    assert!(w.stack.rights.has_tried(APP));
 }
 
 #[test]

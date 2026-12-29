@@ -68,6 +68,10 @@ pub const ACCEPT: u32 = 17;
 /// from the start when the program has ended: there is only room for so many. Reply: empty. As `LIMIT` only for the holder of a
 /// capability without a badge.
 pub const CHANGE: u32 = 18;
+/// The `u64` badge of a program with [`rights::ASK`]. Reply: `u32` 1 if it has tried to reach the home network, so that the
+/// user is to be asked, else 0. 1 comes only once, until the program has lost that right and got it again. As `LIMIT` only
+/// for the holder of a capability without a badge.
+pub const TRIED: u32 = 19;
 
 /// Send small pieces at once, instead of keeping them until the other side has everything before them.
 pub const NO_DELAY: u32 = 1;
@@ -126,7 +130,11 @@ pub mod rights {
     /// Waiting for others to connect.
     pub const LISTEN: u64 = 4;
     pub const PING: u64 = 8;
-    pub const ALL: u64 = CONNECT | LOCAL | LISTEN | PING;
+    /// Without `LOCAL`: the user has not said yet whether the program may have it. For [`HELD_NS`] after its first try, a
+    /// connection to there waits for the answer, which is a [`CHANGE`](super::CHANGE), and is `CONNECTING` meanwhile. Only
+    /// from a `CHANGE`.
+    pub const ASK: u64 = 16;
+    pub const ALL: u64 = CONNECT | LOCAL | LISTEN | PING | ASK;
     /// The rest of the badge begins here.
     pub const BITS: u32 = 8;
 
@@ -134,6 +142,9 @@ pub mod rights {
         badge == 0 || badge & right == right
     }
 }
+
+/// How long the user has to answer ([`rights::ASK`]) before what waits for it ends with [`ERR_RIGHT`].
+pub const HELD_NS: u64 = 60_000_000_000;
 
 /// [`SocketState::state`]
 pub const UNCONNECTED: u32 = 0;

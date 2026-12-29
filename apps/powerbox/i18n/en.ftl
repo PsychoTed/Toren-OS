@@ -44,6 +44,15 @@ start-windows = It runs in Wine: it can reach the internet, but not your files.
 start-windows-folder = It gets a C: drive of its own, which other programs cannot see.
 start = Start
 
+# The question when an installed app tries to reach the home network.
+home-title = Reach your home network?
+home-app = “{ $name }”
+home-question = wants to reach a device on your home network.
+home-what = Your router, printers and other people’s devices are there.
+home-later = The padlock at the top of the screen lets you change it later.
+home-allow = Allow
+home-deny = Don’t allow
+
 page-title = Permissions: { $app }
 page-intro = What { $app } may do. Changes take effect at once.
 page-internet = May use the internet

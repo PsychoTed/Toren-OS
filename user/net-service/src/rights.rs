@@ -2,7 +2,7 @@
 //! What a program may do now (ADR-0053). Its badge says what it was started with. What the user has changed
 //! since is here, so that a choice counts at once, for the sockets that are open too (`Stack::cut`).
 
-use crate::protocol::{ERR_BUSY, ERR_MALFORMED, rights};
+use crate::protocol::{ERR_BUSY, ERR_MALFORMED, HELD_NS, rights};
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::cell::RefCell;
@@ -10,18 +10,27 @@ use core::cell::RefCell;
 /// Programs that run with other rights than they were started with. Whoever changed them forgets them when they end.
 const MOST: usize = 256;
 
-/// The same for all that have a clone of it. The first of a pair is the badge.
+struct Changed {
+    badge: u64,
+    now: u64,
+    /// When it first tried to reach the home network, about which the user is asked ([`rights::ASK`]).
+    tried: Option<u64>,
+    /// Whoever asks the user knows of it.
+    told: bool,
+}
+
+/// The same for all that have a clone of it.
 #[derive(Clone, Default)]
-pub struct Rights(Rc<RefCell<Vec<(u64, u64)>>>);
+pub struct Rights(Rc<RefCell<Vec<Changed>>>);
 
 impl Rights {
     /// All rights of the program with this badge; one without a badge has them all.
     pub fn of(&self, badge: u64) -> u64 {
         let changed = self.0.borrow();
-        let own = changed.iter().find(|(known, _)| *known == badge);
+        let own = changed.iter().find(|own| own.badge == badge);
         match (badge, own) {
             (0, _) => rights::ALL,
-            (_, Some((_, now))) => *now,
+            (_, Some(own)) => own.now,
             (_, None) => badge & rights::ALL,
         }
     }
@@ -36,19 +45,47 @@ impl Rights {
             return Err(ERR_MALFORMED);
         }
         let mut changed = self.0.borrow_mut();
-        let place = changed.iter().position(|(known, _)| *known == badge);
+        let place = changed.iter().position(|own| own.badge == badge);
         match place {
             Some(at) if now == badge & rights::ALL => {
                 changed.swap_remove(at);
             }
-            Some(at) => changed[at].1 = now,
+            Some(at) => {
+                let own = &mut changed[at];
+                own.now = now;
+                if now & rights::ASK == 0 {
+                    (own.tried, own.told) = (None, false);
+                }
+            }
             None if now == badge & rights::ALL => {}
             None if changed.len() >= MOST || changed.try_reserve(1).is_err() => {
                 return Err(ERR_BUSY);
             }
-            None => changed.push((badge, now)),
+            None => changed.push(Changed {
+                badge,
+                now,
+                tried: None,
+                told: false,
+            }),
         }
         Ok(())
+    }
+
+    /// It tries to reach the home network without the right to. Until when that waits for the user's answer, if it does.
+    pub fn try_home(&self, badge: u64, time: u64) -> Option<u64> {
+        let mut changed = self.0.borrow_mut();
+        let mut asks = changed.iter_mut().filter(|own| own.now & rights::ASK != 0);
+        let own = asks.find(|own| own.badge == badge)?;
+        let until = own.tried.get_or_insert(time).saturating_add(HELD_NS);
+        (time < until).then_some(until)
+    }
+
+    /// Whether it has tried that. `true` only once.
+    pub fn has_tried(&self, badge: u64) -> bool {
+        let mut changed = self.0.borrow_mut();
+        let mut tried = changed.iter_mut().filter(|own| own.tried.is_some());
+        let own = tried.find(|own| own.badge == badge);
+        own.is_some_and(|own| !core::mem::replace(&mut own.told, true))
     }
 }
 
@@ -75,6 +112,27 @@ mod tests {
         assert_eq!(own.set(0, 0), Err(ERR_MALFORMED));
         assert_eq!(own.set(WEB, rights::ALL + 1), Err(ERR_MALFORMED));
         assert_eq!(own.of(0), rights::ALL);
+    }
+
+    #[test]
+    fn the_user_is_asked_once() {
+        let own = Rights::default();
+        assert_eq!(own.try_home(WEB, 5), None);
+        own.set(WEB, rights::CONNECT | rights::ASK).unwrap();
+        assert!(!own.has_tried(WEB));
+        assert_eq!(own.try_home(WEB, 5), Some(5 + HELD_NS));
+        assert_eq!(own.try_home(WEB, 9), Some(5 + HELD_NS));
+        assert!(own.has_tried(WEB) && !own.has_tried(WEB));
+        // The same rights again change nothing, and nobody waits a second time.
+        own.set(WEB, rights::ASK).unwrap();
+        assert!(!own.has_tried(WEB));
+        assert_eq!(own.try_home(WEB, 5 + HELD_NS), None);
+        own.set(WEB, 0).unwrap();
+        assert_eq!(own.try_home(WEB, 9), None);
+        own.set(WEB, rights::ASK).unwrap();
+        assert!(!own.has_tried(WEB));
+        assert_eq!(own.try_home(WEB, 9), Some(9 + HELD_NS));
+        assert!(own.has_tried(WEB));
     }
 
     #[test]

@@ -184,7 +184,11 @@ impl<G: Grants, F: Folders + Clone> Page<G, F> {
             PageMsg::Write => self.grants.set_switches(&self.app, files_off, !write_off),
             PageMsg::Right(right) => {
                 if let Some([_, has]) = self.rights {
-                    let changed = self.grants.set_rights(&self.app, has ^ right);
+                    let said = match right {
+                        rights::HOME => rights::SAID_HOME,
+                        _ => 0,
+                    };
+                    let changed = self.grants.set_rights(&self.app, has ^ right | said);
                     if changed.is_err() {
                         self.error = Some(ids::PAGE_ERROR_RIGHTS);
                     }

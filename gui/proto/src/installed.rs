@@ -12,7 +12,7 @@
 //! | 7 `OPEN_WITH` | as `START` without the engine, and after the endpoint the file for it to open, to read and to write (`PICKED_FILE` of the file service). From now on it opens the files with that ending | as `START` |
 //! | 8 `OPENER` | the user's language in two letters and the ending of a file's name ([`Ending`]) | as `APP`: the app that the user has chosen for such files, or empty |
 //! | 9 `FORGET` | the ending: the user has chosen one of Toren's own apps | as `OPENER`, empty |
-//! | 10 `RIGHTS` | `u8` 0 to look, or 1 and `u8` the [`rights`] that the app has from now on, also if it is open, of those that it asks for, and its id. For a Windows program they are those of all that is on its `C:` | `u8` 1 if that was done, else 0, `u8` the rights that it asks for and `u8` those that it has |
+//! | 10 `RIGHTS` | `u8` 0 to look, or 1 and `u8` the [`rights`] that the app has from now on, also if it is open, of those that it asks for (and [`rights::SAID_HOME`]), and its id. For a Windows program they are those of all that is on its `C:` | `u8` 1 if that was done, else 0, `u8` the rights that it asks for and `u8` those that it has, with [`rights::SAID_HOME`] |
 //! | 3 `ICON` | the app's id | nothing, with a memory object to read if it has an icon that can be shown: `u32` width, `u32` height, eight bytes of nothing, and four bytes (red, green, blue, opacity) for each pixel |
 //!
 //! The icon has [`EDGE`] pixels on each side. It is a stranger's picture, decoded by a process that gets nothing but the file.
@@ -22,7 +22,7 @@
 use libtoren::wire::{DecodeError, HEADER_SIZE, Packet, header};
 
 pub const PROTOCOL: u16 = 14;
-pub const VERSION: u16 = 8;
+pub const VERSION: u16 = 9;
 /// As long as a file's name can be.
 pub const ID: usize = 255;
 /// More than fits in a row of the menu.
@@ -67,6 +67,9 @@ pub mod rights {
     /// Be heard.
     pub const SOUND: u8 = 4;
     pub const ALL: u8 = 7;
+    /// No right, but beside those that an app has: the user has said whether it may have `HOME`. Without it the user is asked when
+    /// the app tries to reach the home network. The app does not ask for it.
+    pub const SAID_HOME: u8 = 8;
 }
 
 /// What the name of a file ends with, after its last point, in small letters: which kind of file it says that it is.
@@ -429,7 +432,7 @@ fn check_id(id: &str) -> Result<(), DecodeError> {
 
 fn check_rights(rights: u8) -> Result<(), DecodeError> {
     match rights {
-        0..=rights::ALL => Ok(()),
+        has if has & !(rights::ALL | rights::SAID_HOME) == 0 => Ok(()),
         _ => Err(DecodeError::Value),
     }
 }
@@ -704,11 +707,15 @@ pub fn encode_rights(rights: Rights, out: &mut [u8]) -> Result<usize, DecodeErro
 
 pub fn decode_rights(bytes: &[u8]) -> Result<Rights, DecodeError> {
     match payload(bytes)? {
-        (RIGHTS, &[done @ 0..=1, asks @ 0..=rights::ALL, has]) if has & !asks == 0 => Ok(Rights {
-            asks,
-            has,
-            is_done: done == 1,
-        }),
+        (RIGHTS, &[done @ 0..=1, asks @ 0..=rights::ALL, has])
+            if has & !(asks | rights::SAID_HOME) == 0 =>
+        {
+            Ok(Rights {
+                asks,
+                has,
+                is_done: done == 1,
+            })
+        }
         (RIGHTS, [_, _, _]) => Err(DecodeError::Value),
         (RIGHTS, _) => Err(DecodeError::Length),
         _ => Err(DecodeError::Operation),
@@ -819,11 +826,15 @@ mod tests {
         bytes[len - 1] = b'/';
         assert_eq!(Request::decode(&bytes[..len]), Err(DecodeError::Value));
         let rights = |has| Request::Rights { id: KMINES, has };
-        for request in [rights(None), rights(Some(0)), rights(Some(rights::ALL))] {
+        for request in [
+            rights(None),
+            rights(Some(0)),
+            rights(Some(rights::ALL | rights::SAID_HOME)),
+        ] {
             let len = request.encode(&mut bytes).unwrap();
             assert_eq!(Request::decode(&bytes[..len]), Ok(request));
         }
-        let len = rights(Some(8)).encode(&mut bytes).unwrap();
+        let len = rights(Some(16)).encode(&mut bytes).unwrap();
         assert_eq!(Request::decode(&bytes[..len]), Err(DecodeError::Value));
         for request in [app, start("se", KMINES), start("", &long), icon, remove] {
             let len = request.encode(&mut bytes).unwrap();
@@ -914,7 +925,7 @@ mod tests {
         assert_eq!(decode_app(&bytes[..len]), Err(DecodeError::Value));
         let mut own = Rights {
             asks: rights::INTERNET | rights::SOUND,
-            has: rights::SOUND,
+            has: rights::SOUND | rights::SAID_HOME,
             is_done: true,
         };
         let len = encode_rights(own, &mut bytes).unwrap();

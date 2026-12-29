@@ -396,7 +396,7 @@ fn what_the_user_takes_away_breaks_off_at_once() {
     let other = w.connect(APP + 0x100);
     let home = w.open(APP).unwrap();
     w.stack.rights.set(APP, rights::ALL).unwrap();
-    w.stack.cut(APP);
+    w.stack.cut(APP, w.now, &mut chance(w.now));
     let near = w.stack.connect(home, [10, 0, 2, 99], PORT, [1; 10], w.now);
     near.unwrap();
     let server = w.serve(APP, 1);
@@ -407,7 +407,7 @@ fn what_the_user_takes_away_breaks_off_at_once() {
     // Not the internet any more, but still the home network and those that connect to it.
     let left = rights::LOCAL | rights::LISTEN;
     w.stack.rights.set(APP, left).unwrap();
-    w.stack.cut(APP);
+    w.stack.cut(APP, w.now, &mut chance(w.now));
     assert_eq!(w.news(), [id]);
     let state = w.state(id);
     assert_eq!((state.state, state.reason), (ENDED, ERR_RESET));
@@ -425,7 +425,7 @@ fn what_the_user_takes_away_breaks_off_at_once() {
     assert_eq!(w.state(other).state, CONNECTED);
 
     w.stack.rights.set(APP, 0).unwrap();
-    w.stack.cut(APP);
+    w.stack.cut(APP, w.now, &mut chance(w.now));
     for id in [home, accepted, server] {
         assert_eq!(w.state(id).reason, ERR_RESET);
     }
@@ -439,6 +439,63 @@ fn what_the_user_takes_away_breaks_off_at_once() {
         .stack
         .connect(fresh, OUTSIDE.octets(), PORT, [3; 10], w.now);
     assert_eq!(connect, Ok(()));
+}
+
+#[test]
+fn a_connection_to_the_home_network_waits_for_the_user() {
+    const HOME: [u8; 4] = [192, 168, 1, 1];
+    let mut w = World::new();
+    let try_home = |w: &mut World| {
+        let id = w.open(APP).unwrap();
+        let connect = w.stack.connect(id, HOME, PORT, [1; 10], w.now);
+        connect.map(|()| id)
+    };
+    let set = |w: &mut World, now| {
+        w.stack.rights.set(APP, now).unwrap();
+        w.stack.cut(APP, w.now, &mut chance(w.now));
+    };
+    let asks = rights::CONNECT | rights::ASK;
+    assert_eq!(try_home(&mut w), Err(ERR_RIGHT));
+    set(&mut w, asks);
+    // The internet is no reason to ask.
+    w.connect(APP);
+    assert!(!w.stack.rights.has_tried(APP));
+    let id = try_home(&mut w).unwrap();
+    assert!(w.stack.rights.has_tried(APP));
+    assert_eq!(w.send(id, b"x"), Err(ERR_WAIT));
+    assert_eq!(w.receive(id), Err(ERR_WAIT));
+    w.news();
+    // Nothing goes out before the answer, whatever else is set again.
+    set(&mut w, asks);
+    w.run(100 * MS);
+    assert_eq!(w.state(id).state, CONNECTING);
+    let nobody = encode_remote([0; 4], 0);
+    assert_eq!(w.stack.addresses(id)[1], nobody);
+    set(&mut w, rights::CONNECT | rights::LOCAL);
+    assert_eq!(w.stack.addresses(id)[1], encode_remote(HOME, PORT));
+    assert_eq!(w.state(id).state, CONNECTING);
+
+    // No.
+    set(&mut w, asks);
+    assert_eq!(w.state(id).reason, ERR_RESET);
+    let id = try_home(&mut w).unwrap();
+    w.news();
+    set(&mut w, rights::CONNECT);
+    assert_eq!(w.news(), [id]);
+    let state = w.state(id);
+    assert_eq!((state.state, state.reason), (ENDED, ERR_RIGHT));
+
+    // No answer. A second try does not wait again.
+    set(&mut w, asks);
+    let id = try_home(&mut w).unwrap();
+    w.stack.release(id, w.now);
+    let id = try_home(&mut w).unwrap();
+    let ends = w.now + HELD_NS;
+    assert!(w.stack.next_poll(w.now).is_some_and(|at| at <= ends));
+    w.now = ends;
+    w.step();
+    assert_eq!(w.state(id).reason, ERR_RIGHT);
+    assert_eq!(try_home(&mut w), Err(ERR_RIGHT));
 }
 
 #[test]

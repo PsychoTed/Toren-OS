@@ -969,6 +969,13 @@ mod target {
                             paint,
                         )?;
                     }
+                    if let Some(managed) = pixels.managed.as_deref_mut()
+                        && let Some(installed) = installed.as_mut()
+                    {
+                        while let Some(id) = managed.started.ask_about_home() {
+                            installed.look_home(id)?;
+                        }
+                    }
                 }
                 let mut left_trusted = false;
                 if bits & INPUT_READY != 0
@@ -1361,6 +1368,7 @@ mod target {
                                                             grants: app.grants,
                                                         },
                                                         parent: Some(slot as u64),
+                                                        asks_home: false,
                                                     });
                                                 }
                                             }
@@ -1644,6 +1652,7 @@ mod target {
                                     grants: app.grants,
                                 },
                                 parent: None,
+                                asks_home: false,
                             });
                         }
                         if menu_action == Some(MenuAction::ToggleAutoHide)
@@ -2003,6 +2012,17 @@ mod target {
                             compositor.picker().request_page(Page {
                                 app: PageApp::Installed(id),
                                 parent: still.then_some(slot as u64),
+                                asks_home: false,
+                            });
+                            // The next pass opens it.
+                            notification.signal(INPUT_READY)?;
+                        }
+                        Some(InstalledDone::Question(id)) => {
+                            let managed = pixels.managed.as_deref();
+                            compositor.picker().request_page(Page {
+                                app: PageApp::Installed(id),
+                                parent: managed.and_then(|managed| managed.window_of(id.as_str())),
+                                asks_home: true,
                             });
                             // The next pass opens it.
                             notification.signal(INPUT_READY)?;
@@ -2638,6 +2658,7 @@ mod target {
                                     grants: app.grants,
                                 },
                                 parent: None,
+                                asks_home: false,
                             });
                             picker.app_exited(app.instance);
                         }
@@ -2739,12 +2760,16 @@ mod target {
                     }
                     (PageApp::Installed(_), None) => return Ok(0),
                 };
-                Event::Page(AppInfo {
+                let info = AppInfo {
                     id,
                     label: app_label(label),
                     grants,
-                })
-                .encode(message.buffer_mut())
+                };
+                let event = match page.asks_home {
+                    true => Event::AskHome(info),
+                    false => Event::Page(info),
+                };
+                event.encode(message.buffer_mut())
             }
             (None, None) => return Ok(0),
         };
@@ -2944,6 +2969,9 @@ mod target {
                 compositor.picker().app_exited(app.instance);
                 managed.started.ended(ticket);
                 managed.start_note.ended(ticket, clock_get()?);
+            }
+            if request == Ok(Request::Home) {
+                managed.started.tried_home(ticket);
             }
             if request == Ok(Request::Refused) && ticket != 0 {
                 let _ = token.reply(reply);
@@ -4193,6 +4221,14 @@ mod target {
         fn running(&self, app: usize) -> Option<usize> {
             let mut order = self.layout.order().iter().rev().copied();
             order.find(|&slot| self.desktop.dock_apps[slot] == Some(app))
+        }
+
+        /// The topmost window of the installed app `id`.
+        fn window_of(&self, id: &str) -> Option<u64> {
+            let mut order = self.layout.order().iter().rev();
+            order
+                .find(|slot| self.started.app(**slot) == Some(id))
+                .map(|slot| *slot as u64)
         }
 
         /// The id and the name of the installed app that the window is of.

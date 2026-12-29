@@ -4,8 +4,8 @@
 
 use crate::protocol::{
     BACKLOG_MAX, CAN_READ, CAN_WRITE, CONNECTED, CONNECTING, ENDED, ERR_BUSY, ERR_IN_USE,
-    ERR_MALFORMED, ERR_NOT_CONNECTED, ERR_OFFLINE, ERR_REFUSED, ERR_RESET, ERR_TIMEOUT, ERR_WAIT,
-    LISTENING, NO_DELAY, SocketState, UNCONNECTED,
+    ERR_MALFORMED, ERR_NOT_CONNECTED, ERR_OFFLINE, ERR_REFUSED, ERR_RESET, ERR_RIGHT, ERR_TIMEOUT,
+    ERR_WAIT, LISTENING, NO_DELAY, SocketState, UNCONNECTED,
 };
 use alloc::vec::Vec;
 use smoltcp::iface::{Interface, SocketHandle, SocketSet};
@@ -36,6 +36,8 @@ const PORTS: u16 = 0xc000;
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Phase {
     Unconnected,
+    /// The user is asked whether it may connect to `remote` and `port`. Until then at most.
+    Held(u64),
     /// Until then at most.
     Connecting(u64),
     /// Somebody else connects. Until then at most.
@@ -59,7 +61,7 @@ struct Connection {
     changed: bool,
     /// `came` and `went` of the state.
     changes: [u32; 2],
-    /// `Listening`: the port, and how many may wait.
+    /// `Listening`: the port, and how many may wait. `Held`: the other side's port.
     port: u16,
     backlog: usize,
     /// Came in through that one, and is not accepted yet.
@@ -152,6 +154,38 @@ impl Connections {
         Ok(())
     }
 
+    /// Connects to `remote` when the user has said yes, which has until then.
+    pub fn hold(&mut self, id: usize, remote: (Ipv4Address, u16), until: u64) -> Result<(), u32> {
+        let connection = self.0[id].as_mut().ok_or(ERR_NOT_CONNECTED)?;
+        if connection.phase != Phase::Unconnected {
+            return Err(ERR_MALFORMED);
+        }
+        connection.phase = Phase::Held(until);
+        (connection.remote, connection.port) = remote;
+        Ok(())
+    }
+
+    /// One of `owner`'s that waits for the user, and where it wants to. It does not wait any more.
+    pub fn next_held(&mut self, owner: u64) -> Option<(usize, (Ipv4Address, u16))> {
+        let mut all = self.0.iter_mut().enumerate();
+        all.find_map(|(id, slot)| {
+            let own = slot.as_mut().filter(|c| c.owner == owner)?;
+            let Phase::Held(_) = own.phase else {
+                return None;
+            };
+            own.phase = Phase::Unconnected;
+            Some((id, (own.remote, core::mem::take(&mut own.port))))
+        })
+    }
+
+    /// It ends before it was one.
+    pub fn refuse(&mut self, id: usize, why: u32) {
+        if let Some(connection) = &mut self.0[id] {
+            connection.phase = Phase::Ended(why);
+            connection.note([true; 2]);
+        }
+    }
+
     pub fn set_options(
         &mut self,
         id: usize,
@@ -177,7 +211,7 @@ impl Connections {
         let connection = self.0[id].as_mut().ok_or(ERR_NOT_CONNECTED)?;
         let socket = sockets.get_mut::<Socket<'_>>(connection.socket);
         let result = match connection.phase {
-            Phase::Connecting(_) => Err(ERR_WAIT),
+            Phase::Held(_) | Phase::Connecting(_) => Err(ERR_WAIT),
             Phase::Ended(code) if code != 0 => Err(code),
             _ if socket.can_send() => socket.send_slice(data).map_err(|_| ERR_NOT_CONNECTED),
             _ if socket.may_send() => Err(ERR_WAIT),
@@ -205,7 +239,7 @@ impl Connections {
             }
             .map_err(|_| ERR_NOT_CONNECTED),
             Phase::Unconnected | Phase::Listening => Err(ERR_NOT_CONNECTED),
-            Phase::Connecting(_) | Phase::Arriving(_) => Err(ERR_WAIT),
+            Phase::Held(_) | Phase::Connecting(_) | Phase::Arriving(_) => Err(ERR_WAIT),
             Phase::Ended(0) => Ok(0),
             Phase::Ended(code) => Err(code),
             Phase::Connected if socket.may_recv() => Err(ERR_WAIT),
@@ -241,7 +275,7 @@ impl Connections {
                 });
             }
             Phase::Unconnected => (UNCONNECTED, 0),
-            Phase::Connecting(_) | Phase::Arriving(_) => (CONNECTING, 0),
+            Phase::Held(_) | Phase::Connecting(_) | Phase::Arriving(_) => (CONNECTING, 0),
             Phase::Connected => (CONNECTED, 0),
             Phase::Ended(code) => (ENDED, code),
         };
@@ -290,6 +324,7 @@ impl Connections {
             let before = core::mem::replace(&mut connection.state, socket.state());
             let closed = connection.state == State::Closed;
             let phase = match connection.phase {
+                Phase::Held(until) if now >= until => Phase::Ended(ERR_RIGHT),
                 Phase::Connecting(until) if connection.state == State::SynSent => {
                     if now >= until {
                         socket.abort();
@@ -376,7 +411,7 @@ impl Connections {
                 Phase::Connected if connection.incoming => listens,
                 Phase::Connected => may(connection.remote),
                 Phase::Arriving(_) | Phase::Listening => listens,
-                Phase::Unconnected | Phase::Ended(_) => true,
+                Phase::Unconnected | Phase::Held(_) | Phase::Ended(_) => true,
             };
             if keeps {
                 continue;
@@ -397,7 +432,10 @@ impl Connections {
             if connection.listener.is_some() {
                 connection.drop_arrival(sockets);
                 connection.phase = Phase::Ended(ERR_OFFLINE);
-            } else if matches!(connection.phase, Phase::Connecting(_) | Phase::Connected) {
+            } else if matches!(
+                connection.phase,
+                Phase::Held(_) | Phase::Connecting(_) | Phase::Connected
+            ) {
                 sockets.get_mut::<Socket<'_>>(connection.socket).abort();
                 connection.phase = Phase::Ended(ERR_OFFLINE);
                 connection.note([true; 2]);
@@ -431,7 +469,9 @@ impl Connections {
     pub fn next_check(&self) -> Option<u64> {
         let times = self.0.iter().flatten().flat_map(|c| {
             let connecting = match c.phase {
-                Phase::Connecting(until) | Phase::Arriving(until) => Some(until),
+                Phase::Held(until) | Phase::Connecting(until) | Phase::Arriving(until) => {
+                    Some(until)
+                }
                 _ => None,
             };
             [connecting, c.goodbye]

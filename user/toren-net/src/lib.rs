@@ -138,6 +138,14 @@ pub fn change(service: Endpoint, badge: u64, rights: u64) -> Result<(), u32> {
     call(service, request, &payload, &mut [], &mut buffer).map(|_| ())
 }
 
+/// Whether the program with this badge has tried to reach the home network, so that the user is to be asked
+/// ([`np::TRIED`]).
+pub fn has_tried_home(service: Endpoint, badge: u64) -> Result<bool, u32> {
+    let mut answer = [0; 4];
+    ask(service, np::TRIED, &badge.to_le_bytes(), &mut answer)?;
+    Ok(answer != [0; 4])
+}
+
 /// Bytes in one call for programs with a small stack.
 pub const PIECE: usize = 1024;
 

@@ -130,17 +130,22 @@ John, 2026-12-29: the user decides what each app may do. On the desktop the padl
 | Right | The app asks for it with | At first | Off means |
 |---|---|---|---|
 | The internet | `shared=network` | On | No connection, no datagram, no names |
-| Other devices on the home network | `shared=network` | Off | The same for private addresses |
+| Other devices on the home network | `shared=network` | The user is asked when the app first tries | The same for private addresses |
 | Sound | `sockets=pulseaudio` | On | The app plays, and nobody hears it |
 
 - **A change takes effect at once,** also in an app that runs. `net-service` ends the connections that the app may no longer have, and lets it make new ones when it may again. No app has to start again.
+- **The question about the home network.** An app that is refused there without a word looks broken: Firefox only said that it could not reach the server (John, 2026-12-29). So the first time that an app tries to connect to a private address, a window of
+  the powerbox asks, over the app's own window. The connection waits for the answer meanwhile, for a minute at most, so with a yes the page loads without another try. The answer is kept, and nobody is asked again: the switch on the page is there for a
+  change of mind. A window that is closed without an answer leaves it as it was, and the question comes back the next time that the app is started. Enter and the space bar do not answer, as the user may be typing in the app. Nobody is asked about an app whose
+  internet the user has switched off, about broadcast and multicast, which do not work for programs, or about an app that was started in a terminal, which is refused at once.
 - **What was not asked for cannot be switched on.** Such an app has no capability for it, and the page does not show it.
-- **The choices are in a file `rights` beside the app's data,** `/user/apps/linux/<id>/rights`, or `/user/apps/windows/<program>/rights` for a Windows program, which has a page of its own and what Wine asks for. It holds one digit, with the
-  switches that are not as at first, so an app that asks for more after an update gets that as if it were new. The app gets only the folders beside the file and cannot reach it. A file that makes no sense means that the app may do nothing.
+- **The choices are in a file `rights` beside the app's data,** `/user/apps/linux/<id>/rights`, or `/user/apps/windows/<program>/rights` for a Windows program, which has a page of its own and what Wine asks for. It holds one digit in base 16, with the
+  switches that are not as at first and whether the user has answered about the home network, so an app that asks for more after an update gets that as if it were new. The app gets only the folders beside the file and cannot reach it. A file that makes no sense means that the app may do nothing.
   `apps remove` leaves it, as it does the app's data.
 - **Who does what.** The page is the powerbox's, so no app can draw or press it. The powerbox tells the compositor, the compositor the worker that starts the apps, and that one saves the choice and tells `net-service` and
   `sound-service`, which know the app by the badge of its capability. An app that was started in a terminal follows within a second.
-- **Not built:** the same switches for Toren's own apps, a list of all apps in Settings, the question for the home network when an app first tries it, and access to all of the user's files. With only the home network an app reaches addresses, not names.
+  `net-service` knows that an app has tried to reach the home network, and holds its connections (`ASK`). The worker looks every second (`TRIED`) and tells the compositor, which has the powerbox ask, once for each start of the app.
+- **Not built:** the same switches for Toren's own apps, a list of all apps in Settings, and access to all of the user's files. With only the home network an app reaches addresses, not names.
   A program that is started from Files without being installed has no network and no page. Toren has no camera and no microphone, and the page says so.
 
 ### What real apps showed

@@ -10,7 +10,8 @@ use std::process::Command;
 use std::time::Duration;
 
 const SERVERS: [(&str, &str); 2] = [("internet", "192.0.2.7:80"), ("home", "10.0.2.2:80")];
-const PATIENCE: Duration = Duration::from_secs(5);
+/// Longer than the user has to answer a question about the home network.
+const PATIENCE: Duration = Duration::from_secs(90);
 const PAUSE: Duration = Duration::from_millis(200);
 
 /// Whether the other side is still there. It never says anything.

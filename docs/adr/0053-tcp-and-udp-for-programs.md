@@ -1,7 +1,7 @@
 # ADR-0053: TCP and UDP for programs
 
 - **Status:** Decided (John, 2026-12-29, approved together with others, to be reviewed one by one). Decided earlier: who gets which right (points 2 and 3) was decided by John on 2026-12-23
-- **Implementation:** Partly built (2026-12-29): connections, datagrams, names, and the grant `network` in app manifests. **Not built:** the question to the user about the home network (`local`), broadcast and multicast, and `listen` for apps.
+- **Implementation:** Partly built (2026-12-29): connections, datagrams, names, the grant `network` in app manifests, and the question about the home network (`local`) for installed Linux and Windows programs. **Not built:** that question for Toren's own apps, broadcast and multicast, and `listen` for apps.
 - **Type:** Architecture
 - **Supplements:** [ADR-0027](0027-app-sandboxing-policy.md) (network is a capability), [ADR-0032](0032-network-stack-and-browser-track.md) (all network code in user mode), [ADR-0036](0036-app-manifests-and-the-apps-menu.md) (manifests), [ADR-0037](0037-powerbox-file-open-and-save.md) (badges)
 - **Date:** 2026-12-23
@@ -61,7 +61,7 @@
 1. The two points above.
 2. `connect` for TCP, with a shell command that fetches a page over HTTP. In the test a server in QEMU's own network answers.
 3. UDP, and the questions of a program's own resolver.
-4. The rights in the app manifest, the question for `local`, then `listen`. **Built:** the grant `network` in a manifest, which gives `connect`. Apps come with Toren today, so there is no installation yet to show it at. `LISTEN` and `ACCEPT` for TCP, which Linux programs use. For installed Linux and Windows programs the user has a switch for the internet and one for the home network
+4. The rights in the app manifest, the question for `local`, then `listen`. **Built:** the grant `network` in a manifest, which gives `connect`. Apps come with Toren today, so there is no installation yet to show it at. `LISTEN` and `ACCEPT` for TCP, which Linux programs use. For installed Linux and Windows programs the user is asked about the home network when the program first tries to reach it, and has a switch for the internet and one for the home network
    ([ADR-0065](0065-an-app-library-with-flathub.md#what-an-app-may-do)). Left: the question to the user, `listen` for apps, a UDP port of one's own choice.
 5. The Linux library. **Built:** connections, datagrams and names. A process that `fork` makes gets its sockets as capabilities when it starts, one `SHARE` for each.
 6. IPv6.

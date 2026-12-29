@@ -648,7 +648,11 @@ impl Shell {
             args,
             file,
             folders,
-            reach: (about.asks & (rights::INTERNET | rights::HOME) != 0).then_some(reach(has)),
+            reach: (about.asks & (rights::INTERNET | rights::HOME) != 0).then(|| {
+                // Only the desktop can ask.
+                let asks = desktop.is_some() && app_rights::is_open(about.asks, has);
+                reach(has, asks)
+            }),
             plays: (about.asks & rights::SOUND != 0).then_some(has & rights::SOUND != 0),
             desktop,
         };

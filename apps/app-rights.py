@@ -7,10 +7,11 @@ Needs an ISO built with `make iso USER_FEATURES=gui-control-server/test-menu-tra
 The app (linux/tests/programs/rights.rs) has a window and all the time tries to reach two servers, which are this script
 (own_network.py): 192.0.2.7 counts as the internet, and 10.0.2.2 is an address of a home network.
 
-1. At its first start the app reaches the internet and not the home network.
-2. The padlock beside the dock opens its page, which has a switch for each. Without the internet the app loses the connection
-   it has and gets no new one, and with the home network it reaches that. None of it needs a new start.
-3. After a restart of Toren the app starts with what the user chose. The internet comes back with its switch.
+1. At its first start the app reaches the internet. Its first try to reach the home network waits while the user is asked, and
+   succeeds with the button "Allow".
+2. The padlock beside the dock opens its page, which has a switch for each. Without them the app loses the connections that it has
+   and gets no new ones. None of it needs a new start.
+3. After a restart of Toren the app starts with what the user chose, and nobody is asked again. Both come back with their switches.
 
 Usage: app-rights.py ISO [PICTURE]
 """
@@ -84,7 +85,7 @@ class Session:
             toren.key(key)
             toren.wait_menu(after=mark)
         assert toren.menu_line().endswith(f"app:{APP}"), toren.menu_line()
-        self.mark = len(toren.transcript)
+        self.start = self.mark = len(toren.transcript)
         toren.key("ret")
         toren.app = "powerbox"
 
@@ -101,7 +102,7 @@ class Session:
     def open_page(self):
         """By the padlock."""
         toren, until = self.toren, time.monotonic() + 60
-        while not (found := [line.split() for line in bytes(toren.transcript[self.mark:]).split(b"\n")[:-1]
+        while not (found := [line.split() for line in bytes(toren.transcript[self.start:]).split(b"\n")[:-1]
                              if line.startswith(b"gui-permissions: ") and b"none" not in line]):
             assert time.monotonic() < until, "no padlock for the app"
             toren.pump()
@@ -120,10 +121,9 @@ class Session:
         node = next(n for n in self.toren.tree() if n.name == name and n.role != "Label")
         return "checked" in node.flags
 
-    def turn(self, name, on):
-        """With the keyboard. Then the switch has the new state."""
+    def press(self, name):
+        """With the keyboard."""
         toren = self.toren
-        assert self.has(name) != on, f"{name} is {'on' if on else 'off'} already"
         for _ in range(20):
             before = toren.focused()
             if before and before.name == name:
@@ -132,7 +132,20 @@ class Session:
             toren.wait(lambda _, before=before: (now := toren.focused()) and now != before)
         self.mark = len(toren.transcript)
         toren.key("spc")
-        toren.wait(lambda _: self.has(name) == on)
+
+    def turn(self, name, on):
+        """Then the switch has the new state."""
+        assert self.has(name) != on, f"{name} is {'on' if on else 'off'} already"
+        self.press(name)
+        self.toren.wait(lambda _: self.has(name) == on)
+
+    def is_asked(self):
+        """The question about the home network is there. The app has no answer yet."""
+        toren = self.toren
+        toren.wait(lambda nodes: any(n.name == "Allow" for n in nodes), after=self.mark)
+        assert b"rights: home" not in toren.transcript[self.mark:]
+        # A new system dialog hears nothing at first (GUI-171).
+        time.sleep(1)
 
 
 def check(iso, disk, picture=None):
@@ -140,30 +153,37 @@ def check(iso, disk, picture=None):
     threading.Thread(target=server.serve_forever, daemon=True).start()
     with Toren(iso, disk=disk, devices=NETWORK) as toren:
         app = Session(toren)
-        app.says("internet yes", "home no")
-        print("app rights: at first the internet, and not the home network")
+        app.says("internet yes")
+        app.is_asked()
+        if picture:
+            toren.qmp("screendump", {"filename": os.path.abspath(picture), "format": "png"})
+        app.press("Allow")
+        app.says("home yes")
+        assert b"rights: home no" not in toren.transcript[app.mark:]
+        print("app rights: the first try to reach the home network waits for the user's yes")
         app.open_page()
-        assert app.has(INTERNET) and not app.has(HOME)
+        assert app.has(INTERNET) and app.has(HOME)
         app.turn(INTERNET, False)
         app.says("internet lost", "internet no")
         print("app rights: without the internet the app loses its connection at once")
-        app.turn(HOME, True)
-        app.says("home yes")
-        print("app rights: with the home network the app reaches it at once")
-        if picture:
-            toren.qmp("screendump", {"filename": os.path.abspath(picture), "format": "png"})
+        app.turn(HOME, False)
+        app.says("home lost", "home no")
+        print("app rights: and the same without the home network")
         # The disk has it before QEMU is stopped.
         toren.shell("sync")
         time.sleep(3)
     with Toren(iso, disk=disk, devices=NETWORK) as toren:
         app = Session(toren)
-        app.says("internet no", "home yes")
+        # A question would hold up the second one.
+        app.says("internet no", "home no")
         app.open_page()
-        assert app.has(HOME) and not app.has(INTERNET)
-        print("app rights: a new start of Toren keeps what the user chose")
+        assert not app.has(HOME) and not app.has(INTERNET)
+        print("app rights: a new start of Toren keeps what the user chose, and does not ask again")
+        app.turn(HOME, True)
+        app.says("home yes")
         app.turn(INTERNET, True)
         app.says("internet yes")
-        print("app rights: the internet comes back at once")
+        print("app rights: both come back at once")
 
 
 def main():
