@@ -11,15 +11,21 @@
 //!
 //! **Revocation.** The guest's memory hangs on capability nodes, like a mapping. When one is revoked, the
 //! guest is stopped for good, and out of the CPU, before the revocation returns ([`Stop::now`]).
+//!
+//! **Areas** (ADR-0071). More memory can come while the guest runs, above 4 GiB, and be taken back. An area is gone when
+//! the CPU has left the guest once, since it forgets the guest's translations on the way in, and when the IOMMU of every
+//! card that the guest has says so ([`Space::remove`]). Revoking an area's memory takes the area, and the guest goes on.
 
 use super::lapic::LocalApic;
 use super::runner::{Host, session, set_guest_memory};
-use super::table_flags;
-use crate::arch::{self, cpu, fpu, smp};
+use crate::arch::iommu::{self, Domain, MapError, Pages};
+use crate::arch::{self, cpu, fpu, pci_dma, smp};
 use crate::cap::{self, CapError, MappingNode, Object, rights};
 use crate::mm::memobj::MemObject;
 use crate::mm::tryarc::TryArc;
-use crate::mm::{PAGE_SIZE, frame, phys_to_virt};
+#[cfg(feature = "selftest")]
+use crate::mm::frame;
+use crate::mm::{PAGE_SIZE, phys_to_virt};
 use crate::syscall::{CAP_DENIED, CAP_REVOKED, INVALID_ARGUMENT, NO_MEMORY, NOT_SUPPORTED, OK, WOULD_BLOCK};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -33,8 +39,12 @@ use x86_vcpu::{
 
 /// Memory objects of one guest.
 const MAX_REGIONS: usize = 4;
-/// The guest's physical addresses end here (4 GiB): one table of the second level.
+/// The memory that the guest starts with, and its cards, are below this (4 GiB).
 const ADDRESS_END: u64 = 1 << 32;
+/// Areas are above that and end here (256 GiB): some CPUs and IOMMUs count to 512 GiB.
+const AREAS_END: u64 = 1 << 38;
+/// Areas of one guest at once. A driver of Vulkan promises each program 4096 allocations, and several programs share the guest.
+const MAX_AREAS: usize = 16384;
 /// Pages besides the nested tables: the CPU's control blocks and maps. The most either vendor needs.
 const CONTROL_PAGES: u64 = 8;
 const ENTRIES: u64 = 512;
@@ -47,17 +57,100 @@ const NO_HYPERCALL: usize = -1000_isize as usize;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Stops the guest. Shared with the capability nodes of its memory, so it does not keep the VM alive.
+/// What the capability nodes of a guest's memory hang on: when one is revoked, it stops the guest or takes the area.
 pub struct Stop {
     pub id: u64,
-    stopped: AtomicBool,
-    /// The CPU that is in a burst with this guest.
-    running_on: AtomicUsize,
-    /// The thread that waits for the idle guest, or 0.
-    sleeper: AtomicU64,
+    /// The area that the node is for. Otherwise the guest cannot do without it.
+    area: Option<Name>,
+    space: TryArc<Space>,
 }
 
 impl Stop {
+    /// Returns when the guest cannot reach the memory any more. Nothing happens when that is so already.
+    pub fn now(&self) {
+        match self.area {
+            Some(area) => self.space.remove(area),
+            None => self.space.stop(),
+        }
+    }
+}
+
+/// What the guest reaches, and where it runs. Shared with the nodes, so it does not keep the VM alive.
+struct Space {
+    id: u64,
+    stopped: AtomicBool,
+    /// The CPU that is in a burst with this guest.
+    running_on: AtomicUsize,
+    /// How many bursts have begun. In each the CPU forgets what it knew of the tables.
+    bursts: AtomicU64,
+    /// The thread that waits for the idle guest, or 0.
+    sleeper: AtomicU64,
+    format: X86NestedPagingFormat,
+    reach: crate::sync::Mutex<Reach>,
+}
+
+struct Reach {
+    /// `None` until the VM's memory is known.
+    tables: Option<Domain>,
+    /// By address.
+    areas: Vec<Area>,
+}
+
+/// One area among all that there have been: its address may have been used before.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Name {
+    start: u64,
+    id: u64,
+}
+
+/// Memory that came while the guest existed ([`sys_map`]).
+struct Area {
+    /// Its `start` is the guest's address, page-aligned.
+    name: Name,
+    object: TryArc<MemObject>,
+    node: MappingNode,
+    /// Whose account the pages for tables are on, and how many.
+    charge: Arc<AtomicU64>,
+    charged: u64,
+    /// It is being taken away.
+    leaving: bool,
+}
+
+impl Drop for Area {
+    fn drop(&mut self) {
+        // Never under the lock: this comes back to `Space::remove`, which finds nothing.
+        cap::close_mapping_node(self.node);
+        self.charge.fetch_sub(self.charged, Ordering::AcqRel);
+    }
+}
+
+impl Area {
+    /// What the cards' loans know its memory by. Not a guest address, as for the rest of the memory.
+    fn key(&self) -> u64 {
+        1 << 63 | self.name.id
+    }
+
+    fn end(&self) -> u64 {
+        self.name.start + self.object.pages() * PAGE_SIZE
+    }
+}
+
+impl Reach {
+    fn position(&self, name: Name) -> Option<usize> {
+        let at = self.areas.binary_search_by_key(&name.start, |area| area.name.start).ok()?;
+        (self.areas[at].name == name).then_some(at)
+    }
+
+    fn area(&mut self, name: Name) -> Option<&mut Area> {
+        self.position(name).map(|at| &mut self.areas[at])
+    }
+
+    fn tables(&mut self) -> Result<&mut Domain, u64> {
+        self.tables.as_mut().ok_or(CAP_REVOKED)
+    }
+}
+
+impl Space {
     fn wake_sleeper(&self) {
         let sleeper = self.sleeper.load(Ordering::SeqCst);
         if sleeper != 0 {
@@ -66,18 +159,114 @@ impl Stop {
     }
 
     /// Never runs the guest again, and returns when it is out of the CPU.
-    pub fn now(&self) {
+    fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
         self.wake_sleeper();
-        loop {
-            let cpu = self.running_on.load(Ordering::SeqCst);
-            // On this CPU the guest cannot be running: a burst does not end up here.
-            if cpu == NO_CPU || cpu == arch::cpu_index() {
-                return;
-            }
+        self.out_of_cpu();
+    }
+
+    /// Returns when the burst that runs now, if there is one, has ended. The next one sees what was written before this.
+    fn out_of_cpu(&self) {
+        core::sync::atomic::fence(Ordering::SeqCst);
+        let cpu = self.running_on.load(Ordering::SeqCst);
+        // On this CPU the guest cannot be running: a burst does not end up here.
+        if cpu == NO_CPU || cpu == arch::cpu_index() {
+            return;
+        }
+        let burst = self.bursts.load(Ordering::SeqCst);
+        while self.running_on.load(Ordering::SeqCst) == cpu && self.bursts.load(Ordering::SeqCst) == burst {
             smp::kick(cpu);
             arch::smp_poll();
             core::hint::spin_loop();
+        }
+    }
+
+    /// Note an area, for the cards that the guest has too.
+    fn add(&self, area: Area) -> Result<(), u64> {
+        let mut reach = self.reach.lock();
+        let at = reach.areas.partition_point(|other| other.end() <= area.name.start);
+        let result = if self.stopped.load(Ordering::SeqCst) {
+            Err(CAP_REVOKED)
+        } else if area.end() > AREAS_END || reach.areas.get(at).is_some_and(|next| next.name.start < area.end()) {
+            Err(INVALID_ARGUMENT)
+        } else if reach.areas.len() == MAX_AREAS || reach.areas.try_reserve(1).is_err() {
+            Err(NO_MEMORY)
+        } else {
+            pci_dma::hold(self.id, &(area.key(), area.object.clone())).map_err(crate::ipc::cap_code)
+        };
+        if result.is_err() {
+            pci_dma::let_go(self.id, area.key());
+            drop(reach);
+            drop(area);
+        } else {
+            reach.areas.insert(at, area);
+        }
+        result
+    }
+
+    /// Let the guest and its cards reach an area, 2 MiB at a time so that nobody waits long for the lock.
+    fn fill(&self, name: Name) -> Result<(), u64> {
+        let mut page = 0;
+        loop {
+            let mut reach = self.reach.lock();
+            let area = reach.area(name).filter(|area| !area.leaving).ok_or(CAP_REVOKED)?;
+            if page == area.object.pages() {
+                return Ok(());
+            }
+            let at = area.name.start + page * PAGE_SIZE;
+            let phys = area.object.frame(page);
+            let most = (area.object.pages() - page).min(ENTRIES - at / PAGE_SIZE % ENTRIES);
+            let row = 1 + (1..most).take_while(|&next| area.object.frame(page + next) == phys + next * PAGE_SIZE).count() as u64;
+            let bytes = row * PAGE_SIZE;
+            pci_dma::share(self.id, at, phys, bytes).map_err(|()| NO_MEMORY)?;
+            let (flags, large) = (area_flags(self.format), large_pages(self.format, false));
+            reach.tables()?.map_as(&mut Pages::guest(), at, phys, bytes, flags, large).map_err(map_code)?;
+            page += row;
+        }
+    }
+
+    /// Take an area from the guest. Returns when neither the CPU nor a card can reach it, or the guest is stopped for good.
+    /// Two threads can do it at once: then both do all of it.
+    fn remove(&self, name: Name) {
+        let mut offset = 0;
+        let emptied = loop {
+            let mut reach = self.reach.lock();
+            let Some(area) = reach.area(name) else { return };
+            area.leaving = true;
+            let (at, end) = (area.name.start + offset, area.end());
+            let Ok(tables) = reach.tables() else { return };
+            if at == end {
+                break tables.take_unlinked();
+            }
+            let next = (at / LARGE_SIZE + 1) * LARGE_SIZE;
+            let bytes = next.min(end) - at;
+            tables.unmap(&mut Pages::guest(), at, bytes);
+            pci_dma::unshare(self.id, at, bytes);
+            offset += bytes;
+        };
+        self.out_of_cpu();
+        let settled = pci_dma::settle(self.id);
+        iommu::free_unlinked(&mut Pages::guest(), emptied);
+        if !settled {
+            // The card may still write there: the memory stays with it, and the guest ends.
+            self.stop();
+        }
+        let mut reach = self.reach.lock();
+        let Some(at) = reach.position(name) else { return };
+        let area = reach.areas.remove(at);
+        if settled {
+            pci_dma::let_go(self.id, area.key());
+        }
+        drop(reach);
+        drop(area);
+    }
+}
+
+impl Drop for Space {
+    fn drop(&mut self) {
+        // The VM is gone, and its areas went with it.
+        if let Some(tables) = self.reach.lock().tables.take() {
+            tables.free(&mut Pages::guest());
         }
     }
 }
@@ -97,120 +286,64 @@ impl Drop for Region {
 }
 
 /// Addresses of the guest's in a row, and the real ones behind them.
-#[derive(Clone, Copy)]
 struct Piece {
     at: u64,
     phys: u64,
     bytes: u64,
 }
 
-impl Piece {
-    /// Does it begin with a page of 2 MiB?
-    fn has_large(&self) -> bool {
-        (self.at | self.phys).is_multiple_of(LARGE_SIZE) && self.bytes >= LARGE_SIZE
-    }
-
-    /// What is left without the first `bytes`.
-    fn after(self, bytes: u64) -> Self {
-        Self { at: self.at + bytes, phys: self.phys + bytes, bytes: self.bytes - bytes }
+fn map_code(error: MapError) -> u64 {
+    match error {
+        MapError::Memory => NO_MEMORY,
+        MapError::Range | MapError::Taken => INVALID_ARGUMENT,
     }
 }
 
-enum MemoryError {
-    Overlap,
-    NoMemory,
+/// Charge pages to a program that has `used` of its `limit` besides.
+fn charge_pages(charge: &AtomicU64, pages: u64, used: u64, limit: u64) -> Result<(), u64> {
+    charge.try_update(Ordering::AcqRel, Ordering::Acquire, |before| {
+        let after = before.checked_add(pages)?;
+        (used.checked_add(after)? <= limit).then_some(after)
+    }).map(|_| ()).map_err(|_| NO_MEMORY)
 }
 
-/// The guest's memory and the nested page tables that map it. They never change.
+/// The memory that the guest starts with. It never changes.
 pub(super) struct Memory {
     regions: Vec<Region>,
-    tables: Vec<frame::PhysicalBlock>,
     /// The creator's account, and what this VM has put on it.
     charge: Arc<AtomicU64>,
     charged: u64,
 }
 
 impl Memory {
-    fn new(regions: Vec<Region>, format: X86NestedPagingFormat, charge: &Arc<AtomicU64>, used: u64, limit: u64) -> Result<Self, MemoryError> {
+    /// With the page tables that map it.
+    fn new(regions: Vec<Region>, format: X86NestedPagingFormat, charge: &Arc<AtomicU64>, used: u64, limit: u64) -> Result<(Self, Domain), u64> {
         // The two top tables, one for each GiB, and those with the pages: one more if it is not aligned.
         let most = regions.iter().map(|region| region.object.pages() / ENTRIES + 2).sum::<u64>() + 2 + ADDRESS_END / (1 << 30);
         let charged = most + CONTROL_PAGES;
-        charge.try_update(Ordering::AcqRel, Ordering::Acquire, |before| {
-            let after = before.checked_add(charged)?;
-            (used.checked_add(after)? <= limit).then_some(after)
-        }).map_err(|_| MemoryError::NoMemory)?;
-        // From here on `Drop` gives everything back.
-        let mut memory = Self { regions, tables: Vec::new(), charge: charge.clone(), charged };
-        memory.tables.try_reserve_exact(most as usize).map_err(|_| MemoryError::NoMemory)?;
-        let root = Self::table(&mut memory.tables)?;
+        charge_pages(charge, charged, used, limit)?;
+        // From here on `Drop` gives the charge back.
+        let memory = Self { regions, charge: charge.clone(), charged };
+        let kind = match format {
+            X86NestedPagingFormat::Ept => iommu::Format::Ept,
+            X86NestedPagingFormat::Npt => iommu::Format::Npt,
+        };
         let large = large_pages(format, true);
+        let mut tables = Domain::new(&mut Pages::guest(), kind, 4, large).ok_or(NO_MEMORY)?;
         for region in &memory.regions {
             let mut page = 0;
             while page < region.object.pages() {
                 let row = region.object.row(page);
-                let piece = Piece { at: region.start + page * PAGE_SIZE, phys: region.object.frame(page), bytes: row * PAGE_SIZE };
-                // SAFETY: only this function has the tables.
-                unsafe { Self::map(root, &mut memory.tables, piece, ram_flags(format), large, format)? };
+                let (at, phys) = (region.start + page * PAGE_SIZE, region.object.frame(page));
+                let flags = super::table_flags(format, true);
+                if let Err(error) = tables.map_as(&mut Pages::guest(), at, phys, row * PAGE_SIZE, flags, large) {
+                    tables.free(&mut Pages::guest());
+                    return Err(map_code(error));
+                }
                 page += row;
             }
         }
-        Ok(memory)
-    }
-
-    /// Let the guest reach `piece`, in pages of 2 MiB where it can be and `large` allows it.
-    ///
-    /// # Safety
-    /// `root` is a guest's top table, and neither a CPU nor another thread uses it.
-    unsafe fn map(
-        root: u64, tables: &mut Vec<frame::PhysicalBlock>, mut piece: Piece, flags: u64, large: bool, format: X86NestedPagingFormat,
-    ) -> Result<(), MemoryError> {
-        while piece.bytes > 0 {
-            let (shift, flags) = if large && piece.has_large() { (21, flags | super::LARGE) } else { (12, flags) };
-            let mut table = root;
-            for above in [39, 30, 21].into_iter().filter(|&above| above > shift) {
-                let slot = Self::slot(table, piece.at, above);
-                // SAFETY: an entry of a table that only the caller has.
-                let entry = unsafe { slot.read() };
-                table = if entry == 0 {
-                    let next = Self::table(tables)?;
-                    // SAFETY: as above.
-                    unsafe { slot.write(next | table_flags(format, false)) };
-                    next
-                } else if entry & super::LARGE != 0 {
-                    return Err(MemoryError::Overlap);
-                } else {
-                    entry & super::ADDRESS_MASK
-                };
-            }
-            let slot = Self::slot(table, piece.at, shift);
-            // SAFETY: as above.
-            unsafe {
-                if slot.read() != 0 {
-                    return Err(MemoryError::Overlap);
-                }
-                slot.write(piece.phys | flags);
-            }
-            piece = piece.after(1 << shift);
-        }
-        Ok(())
-    }
-
-    /// A new empty table.
-    fn table(tables: &mut Vec<frame::PhysicalBlock>) -> Result<u64, MemoryError> {
-        tables.try_reserve(1).map_err(|_| MemoryError::NoMemory)?;
-        let page = frame::alloc_for(frame::Account::Apps).ok_or(MemoryError::NoMemory)?;
-        let phys = page.phys();
-        tables.push(page);
-        Ok(phys)
-    }
-
-    /// The entry for `address` in `table`, whose entries are `1 << shift` bytes apart.
-    fn slot(table: u64, address: u64, shift: u32) -> *mut u64 {
-        phys_to_virt(table).cast::<u64>().wrapping_add((address >> shift & (ENTRIES - 1)) as usize)
-    }
-
-    fn root(&self) -> usize {
-        self.tables.first().map_or(0, |table| table.phys() as usize)
+        Ok((memory, tables))
     }
 
     /// One byte, for decoding the guest's instructions.
@@ -228,17 +361,15 @@ impl Memory {
 
 impl Drop for Memory {
     fn drop(&mut self) {
-        for table in self.tables.drain(..) {
-            frame::free_block(table);
-        }
         self.charge.fetch_sub(self.charged, Ordering::AcqRel);
     }
 }
 
-fn ram_flags(format: X86NestedPagingFormat) -> u64 {
+/// An area: memory, but no code. So it can be in pages of 2 MiB on every CPU.
+fn area_flags(format: X86NestedPagingFormat) -> u64 {
     match format {
-        X86NestedPagingFormat::Ept => super::READ | super::WRITE | super::EXECUTE | super::WRITE_BACK,
-        X86NestedPagingFormat::Npt => super::NPT_PRESENT | super::NPT_WRITE | super::NPT_USER,
+        X86NestedPagingFormat::Ept => super::READ | super::WRITE | super::WRITE_BACK,
+        X86NestedPagingFormat::Npt => super::NPT_PRESENT | super::NPT_WRITE | super::NPT_USER | super::NPT_NO_CODE,
     }
 }
 
@@ -250,7 +381,7 @@ fn register_flags(format: X86NestedPagingFormat) -> u64 {
     }
 }
 
-/// Can the guest's memory, or without `code` a card's registers, be in pages of 2 MiB?
+/// Can the guest's memory, or without `code` a card's registers and the areas, be in pages of 2 MiB?
 fn large_pages(format: X86NestedPagingFormat, code: bool) -> bool {
     match format {
         X86NestedPagingFormat::Ept => cpu::ept_large_pages(code),
@@ -265,8 +396,6 @@ const MAX_LOANS: usize = 4;
 struct Loan {
     /// Where the guest sees its registers.
     window: core::ops::Range<u64>,
-    /// Tables that its registers needed. Freed with the VM.
-    tables: Vec<frame::PhysicalBlock>,
     /// Hangs on the capability to the card. When that is revoked the guest stops for good, before the registers can
     /// be anybody else's.
     node: MappingNode,
@@ -275,9 +404,6 @@ struct Loan {
 impl Drop for Loan {
     fn drop(&mut self) {
         cap::close_mapping_node(self.node);
-        for table in self.tables.drain(..) {
-            frame::free_block(table);
-        }
     }
 }
 
@@ -341,12 +467,14 @@ pub struct Vm {
     cpu: UnsafeCell<Box<Cpu>>,
     loans: crate::sync::Mutex<Vec<Loan>>,
     memory: Memory,
-    /// The guest has been in the CPU, which may remember its page tables: they do not change any more.
+    /// The guest has been in the CPU: it is too late for a card.
     has_run: AtomicBool,
     /// The CPU is Intel's, and the guest knows.
     intel: bool,
     /// See [`emulated_flags_race`].
     not_on_first: bool,
+    space: TryArc<Space>,
+    /// What the nodes of its memory and its cards hang on.
     stop: TryArc<Stop>,
     /// A thread is in `vm_run`, and `cpu` is its.
     busy: AtomicBool,
@@ -362,6 +490,16 @@ unsafe impl Send for Vm {}
 // SAFETY: as above.
 unsafe impl Sync for Vm {}
 
+impl Drop for Vm {
+    fn drop(&mut self) {
+        // No thread runs it. A card can still reach the areas.
+        loop {
+            let Some(area) = self.space.reach.lock().areas.last().map(|area| area.name) else { break };
+            self.space.remove(area);
+        }
+    }
+}
+
 enum Burst {
     /// A host interrupt ended it.
     Interrupted,
@@ -372,7 +510,7 @@ enum Burst {
 
 impl Vm {
     pub fn id(&self) -> u64 {
-        self.stop.id
+        self.space.id
     }
 
     /// Ask for an interrupt, or with vector 0 for `vm_run` to return.
@@ -384,11 +522,11 @@ impl Vm {
             }
         }
         // `run` says where it runs, or that it will sleep, before it looks at the requests.
-        let cpu = self.stop.running_on.load(Ordering::SeqCst);
+        let cpu = self.space.running_on.load(Ordering::SeqCst);
         if cpu != NO_CPU {
             smp::kick(cpu);
         }
-        self.stop.wake_sleeper();
+        self.space.wake_sleeper();
     }
 
     /// Give the guest the card behind `handle`. Its BARs in memory come one after another from `base` on, each aligned to
@@ -419,9 +557,9 @@ impl Vm {
             Ok(Object::GuestMemory(self.stop.clone()))
         }).map_err(crate::ipc::cap_code)?;
         // From here on `Drop` gives everything back.
-        let mut new = Loan { window: base..base, tables: Vec::new(), node };
+        let mut new = Loan { window: base..base, node };
         let device = device.ok_or(CAP_DENIED)?;
-        let format = if self.intel { X86NestedPagingFormat::Ept } else { X86NestedPagingFormat::Npt };
+        let format = self.space.format;
         let mut bars = [[0; 2]; BARS];
         let mut next = base;
         let mut pieces: Vec<Piece> = Vec::new();
@@ -459,23 +597,68 @@ impl Vm {
         if taken || self.memory.regions.iter().any(|region| region.start < next && base < region.start + region.object.pages() * PAGE_SIZE) {
             return Err(INVALID_ARGUMENT);
         }
+        // Areas are for the cards that the guest has when they come. No new one can come until this is done.
+        let mut reach = self.space.reach.lock();
+        if !reach.areas.is_empty() {
+            return Err(CAP_DENIED);
+        }
         let mut memory = Vec::new();
         memory.try_reserve_exact(self.memory.regions.len()).map_err(|_| NO_MEMORY)?;
         memory.extend(self.memory.regions.iter().map(|region| (region.start, region.object.clone())));
-        device.lend(process.id, &memory).map_err(crate::ipc::cap_code)?;
+        device.lend(process.id, self.id(), &memory).map_err(crate::ipc::cap_code)?;
         let large = large_pages(format, false);
         for piece in pieces {
-            // SAFETY: the guest has never run and does not now (`busy`), and `loans` is locked.
-            let mapped = unsafe { Memory::map(self.memory.root() as u64, &mut new.tables, piece, register_flags(format), large, format) };
-            if mapped.is_err() {
+            let Piece { at, phys, bytes } = piece;
+            if reach.tables()?.map_as(&mut Pages::guest(), at, phys, bytes, register_flags(format), large).is_err() {
                 // The tables may be half made: this guest does not start.
-                self.stop.now();
+                self.space.stop();
                 loans.push(new);
                 return Err(NO_MEMORY);
             }
         }
         loans.push(new);
         Ok(bars)
+    }
+
+    /// Let the guest reach the memory behind `handle` from `start` on.
+    fn map(&self, process: &crate::process::Process, handle: u32, start: u64, pages: u64) -> Result<(), u64> {
+        let name = Name { start, id: NEXT_ID.fetch_add(1, Ordering::Relaxed) };
+        let stop = TryArc::new(Stop { id: self.id(), area: Some(name), space: self.space.clone() }).map_err(|_| NO_MEMORY)?;
+        let (object, node) = derive(process, handle, &stop)?;
+        // Who gave the object may have told the caller another size than it has.
+        if object.pages() != pages {
+            cap::close_mapping_node(node);
+            return Err(INVALID_ARGUMENT);
+        }
+        // Tables for it: those with its pages, and those above, one more of each if it is not aligned.
+        let charged = object.pages() / ENTRIES + object.pages() / (ENTRIES * ENTRIES) + 4;
+        let (used, charge) = process.space().object_charge();
+        if let Err(error) = charge_pages(charge, charged, used, process.page_limit()) {
+            cap::close_mapping_node(node);
+            return Err(error);
+        }
+        let area = Area { name, object, node, charge: charge.clone(), charged, leaving: false };
+        let result = self.space.add(area).and_then(|()| {
+            // Revoked before anybody knew of the area: then nobody else takes it.
+            if !cap::mapping_node_alive(node) {
+                return Err(CAP_REVOKED);
+            }
+            self.space.fill(name)?;
+            // Some units remember that nothing was there.
+            if pci_dma::settle(self.id()) { Ok(()) } else { Err(CAP_DENIED) }
+        });
+        if result.is_err() {
+            self.space.remove(name);
+        }
+        result
+    }
+
+    /// Take the area that starts at `start` back.
+    fn unmap(&self, start: u64) -> Result<(), u64> {
+        let area = self.space.reach.lock().areas.iter().map(|area| area.name).find(|name| name.start == start);
+        self.space.remove(area.ok_or(INVALID_ARGUMENT)?);
+        // A card did not let go of it.
+        if self.space.stopped.load(Ordering::SeqCst) { Err(CAP_REVOKED) } else { Ok(()) }
     }
 
     fn has_requests(&self) -> bool {
@@ -503,7 +686,7 @@ impl Vm {
         crate::sched::stay_alone();
         let mut answer = Some(answer);
         loop {
-            if self.stop.stopped.load(Ordering::SeqCst) {
+            if self.space.stopped.load(Ordering::SeqCst) {
                 return Err(CAP_REVOKED);
             }
             // The process is ending: it never sees the answer.
@@ -546,29 +729,30 @@ impl Vm {
 
     /// Waits until the idle guest may have something to do. The timer is as exact as the host's tick.
     fn sleep(&self, cpu: &Cpu) {
-        self.stop.sleeper.store(crate::sched::current_id(), Ordering::SeqCst);
+        self.space.sleeper.store(crate::sched::current_id(), Ordering::SeqCst);
         // The APIC has already let go of an interrupt that the CPU is to take. A guest that slept with one, because
         // it came between a look at its work and `sti; hlt`, would never wake (DOS-252).
         let idle = cpu.apic.pending().is_none() && !cpu.vcpu.has_pending_event();
-        if idle && !self.has_requests() && !self.stop.stopped.load(Ordering::SeqCst) {
+        if idle && !self.has_requests() && !self.space.stopped.load(Ordering::SeqCst) {
             let until = cpu.apic.deadline().map_or(u64::MAX, |deadline| {
                 let left = deadline.saturating_sub(cpu::rdtsc()) / arch::virtual_guest_tsc_per_ms().max(1);
                 if left == 0 { 0 } else { crate::sched::deadline_after_ms(left) }
             });
             crate::sched::block(until);
         }
-        self.stop.sleeper.store(0, Ordering::SeqCst);
+        self.space.sleeper.store(0, Ordering::SeqCst);
     }
 
     fn burst(&self, cpu: &mut Cpu, pid: u64, answer: &mut Option<u64>) -> Result<Burst, X86VcpuError> {
         crate::sync::without_interrupts(|| {
-            self.stop.running_on.store(arch::cpu_index(), Ordering::SeqCst);
+            self.space.running_on.store(arch::cpu_index(), Ordering::SeqCst);
+            self.space.bursts.fetch_add(1, Ordering::SeqCst);
             #[cfg(feature = "selftest")]
             if self.not_on_first && arch::cpu_index() == 0 {
                 ON_FIRST.store(true, Ordering::Relaxed);
             }
-            let result = if self.stop.stopped.load(Ordering::SeqCst) { Ok(Burst::Revoked) } else { self.enter(cpu, pid, answer) };
-            self.stop.running_on.store(NO_CPU, Ordering::SeqCst);
+            let result = if self.space.stopped.load(Ordering::SeqCst) { Ok(Burst::Revoked) } else { self.enter(cpu, pid, answer) };
+            self.space.running_on.store(NO_CPU, Ordering::SeqCst);
             // An interrupt that the CPU has already taken. Any other waits until they are enabled.
             super::runner::finish_burst_irq();
             result
@@ -773,52 +957,61 @@ fn emulated_flags_race() -> bool {
     core::arch::x86_64::__cpuid(0x4000_0000).ebx.to_le_bytes() == *b"TCGT" && smp::online_count() > 1
 }
 
+/// The memory object behind `handle`, and a node for the guest's use of it, which `stop` hears of.
+fn derive(process: &crate::process::Process, handle: u32, stop: &TryArc<Stop>) -> Result<(TryArc<MemObject>, MappingNode), u64> {
+    let mut memory = None;
+    let (node, _) = process.caps().derive_mapping_with(handle, rights::READ | rights::WRITE | rights::MAP, |object| {
+        match object {
+            // Never device memory: the guest's pages are ordinary, cached RAM.
+            Object::Memory(object) if !object.is_device() => memory = Some(object),
+            _ => return Err(CapError::Denied),
+        }
+        Ok(Object::GuestMemory(stop.clone()))
+    }).map_err(crate::ipc::cap_code)?;
+    let Some(object) = memory else {
+        cap::close_mapping_node(node);
+        return Err(CAP_DENIED);
+    };
+    Ok((object, node))
+}
+
 fn create(process: &crate::process::Process, description: &Description) -> Result<TryArc<Vm>, u64> {
     let format = supported().ok_or(NOT_SUPPORTED)?;
-    let stop = TryArc::new(Stop {
+    let (used, charge) = process.space().object_charge();
+    let space = TryArc::new(Space {
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         stopped: AtomicBool::new(false),
         running_on: AtomicUsize::new(NO_CPU),
+        bursts: AtomicU64::new(0),
         sleeper: AtomicU64::new(0),
+        format,
+        reach: crate::sync::Mutex::new(Reach { tables: None, areas: Vec::new() }),
     }).map_err(|_| NO_MEMORY)?;
+    let stop = TryArc::new(Stop { id: space.id, area: None, space: space.clone() }).map_err(|_| NO_MEMORY)?;
     let mut regions = Vec::new();
     regions.try_reserve_exact(description.count).map_err(|_| NO_MEMORY)?;
     for &(handle, start) in &description.regions[..description.count] {
-        let mut memory = None;
-        let (node, _) = process.caps().derive_mapping_with(handle, rights::READ | rights::WRITE | rights::MAP, |object| {
-            match object {
-                // Never device memory: the guest's pages are ordinary, cached RAM.
-                Object::Memory(object) if !object.is_device() => memory = Some(object),
-                _ => return Err(CapError::Denied),
-            }
-            Ok(Object::GuestMemory(stop.clone()))
-        }).map_err(crate::ipc::cap_code)?;
-        let Some(object) = memory else {
-            cap::close_mapping_node(node);
-            return Err(CAP_DENIED);
-        };
+        let (object, node) = derive(process, handle, &stop)?;
         let end = start.checked_add(object.pages() * PAGE_SIZE);
         regions.push(Region { start, object, node });
         if end.is_none_or(|end| end > ADDRESS_END) {
             return Err(INVALID_ARGUMENT);
         }
     }
-    let (used, charge) = process.space().object_charge();
-    let memory = Memory::new(regions, format, charge, used, process.page_limit()).map_err(|error| match error {
-        MemoryError::Overlap => INVALID_ARGUMENT,
-        MemoryError::NoMemory => NO_MEMORY,
-    })?;
+    let (memory, tables) = Memory::new(regions, format, charge, used, process.page_limit())?;
+    let root = tables.root() as usize;
+    space.reach.lock().tables = Some(tables);
     let mut config = X86VcpuSetupConfig {
         long_mode_cr3: Some(X86GuestPhysAddr::from_usize(description.page_tables as usize)),
         ..Default::default()
     };
     // Whatever is not memory may be a device: decode the access for the program.
-    config.add_intercepted_mmio_range(X86GuestPhysAddr::from_usize(0), ADDRESS_END as usize).map_err(|_| NO_MEMORY)?;
+    config.add_intercepted_mmio_range(X86GuestPhysAddr::from_usize(0), AREAS_END as usize).map_err(|_| NO_MEMORY)?;
     let vcpu = crate::sync::without_interrupts(|| {
         let vcpu = session(|| {
             let mut vcpu = X86Vcpu::<Host>::new_with_config(0, 0, Default::default())?;
             vcpu.set_entry(X86GuestPhysAddr::from_usize(description.entry as usize))?;
-            vcpu.set_nested_page_table(X86NestedPagingConfig::new(X86HostPhysAddr::from_usize(memory.root()), 4, 48, 0))?;
+            vcpu.set_nested_page_table(X86NestedPagingConfig::new(X86HostPhysAddr::from_usize(root), 4, 48, 0))?;
             vcpu.setup(config)?;
             vcpu.unbind()?;
             // RSI, where Linux expects its parameters.
@@ -844,6 +1037,7 @@ fn create(process: &crate::process::Process, description: &Description) -> Resul
         memory,
         has_run: AtomicBool::new(false),
         intel: matches!(format, X86NestedPagingFormat::Ept),
+        space,
         stop,
         not_on_first: emulated_flags_race(),
         busy: AtomicBool::new(false),
@@ -945,13 +1139,35 @@ pub fn sys_lend([value, device, base, at, rest @ ..]: [u64; 6]) -> (u64, u64) {
     })())
 }
 
+/// `vm_map(vm, memory, start, pages)`: the guest, which may be running, and its cards reach the memory object too.
+pub fn sys_map([value, memory, start, pages, rest @ ..]: [u64; 6]) -> (u64, u64) {
+    answer((|| {
+        let process = crate::sched::current_process().ok_or(NOT_SUPPORTED)?;
+        if rest != [0; 2] || start % PAGE_SIZE != 0 || !(ADDRESS_END..AREAS_END).contains(&start) {
+            return Err(INVALID_ARGUMENT);
+        }
+        vm(&process, value, rights::EXECUTE)?.map(&process, handle(memory)?, start, pages).map(|()| 0)
+    })())
+}
+
+/// `vm_unmap(vm, start)`: when it returns, neither the guest nor its cards reach what `vm_map` gave at `start`.
+pub fn sys_unmap([value, start, rest @ ..]: [u64; 6]) -> (u64, u64) {
+    answer((|| {
+        let process = crate::sched::current_process().ok_or(NOT_SUPPORTED)?;
+        if rest != [0; 4] {
+            return Err(INVALID_ARGUMENT);
+        }
+        vm(&process, value, rights::EXECUTE)?.unmap(start).map(|()| 0)
+    })())
+}
+
 /// A guest ran on the first CPU although [`emulated_flags_race`] forbids it.
 #[cfg(feature = "selftest")]
 static ON_FIRST: AtomicBool = AtomicBool::new(false);
 
 #[cfg(feature = "selftest")]
-/// The case `virtual_machine`: the program `elftest` runs guests, and two are killed: one that never stops and
-/// one that sleeps for good. All memory comes back, and no guest ran on a CPU where the emulator can break it.
+/// The case `virtual_machine`: the program `elftest` runs guests, and three are killed: one that never stops,
+/// one that sleeps for good and one that writes in memory that came later. All memory comes back, and no guest ran on a CPU where the emulator can break it.
 pub(crate) fn test() -> bool {
     use crate::process::ExitStatus;
     let Some(crate::programs::Target::Module(module)) = crate::programs::find_any("elftest") else { return false };
@@ -967,7 +1183,7 @@ pub(crate) fn test() -> bool {
             crate::test::line(format_args!("virtual_machine round={round} status={status:?}"));
             return false;
         }
-        for args in ["vm spin", "vm idle"] {
+        for args in ["vm spin", "vm idle", "vm area"] {
             let Some(process) = start(args) else { return false };
             crate::sched::sleep_ms(100);
             process.kill();

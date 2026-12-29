@@ -184,6 +184,13 @@ impl Unit {
         self.forget_device(registers, memory, source, number)
     }
 
+    /// The tables of a domain have changed. When this succeeds the unit has confirmed that it reads the new ones, and
+    /// that what was on its way by the old ones has arrived. After an error the call can be made again.
+    #[cfg(feature = "hypervisor")]
+    pub fn refresh(&mut self, registers: &mut impl Registers, memory: &mut impl Memory, number: u16) -> Result<(), Error> {
+        self.forget(registers, memory, &[ADDRESSES | DOMAIN | DRAIN | u64::from(number) << 16])
+    }
+
     fn forget_device(
         &mut self, registers: &mut impl Registers, memory: &mut impl Memory, source: Source, number: u16,
     ) -> Result<(), Error> {
@@ -675,6 +682,31 @@ mod tests {
         assert_eq!(model.access(DISK, at), None);
         assert_eq!(model.access(USB, at), Some(0x2000_0000));
         first.free(&mut ram);
+    }
+
+    #[test]
+    fn memory_comes_and_goes_while_the_device_works() {
+        let (mut ram, mut model, mut unit) = started(20);
+        let mut domain = Domain::new(&mut ram, Format::Intel, 3, true).unwrap();
+        domain.map(&mut ram, 0, 0x1000_0000, PAGE).unwrap();
+        unit.attach(&mut model, &mut ram, DISK, &domain, 1).unwrap();
+        let at = 64 << 30;
+        // The unit remembers that nothing was there.
+        assert_eq!(model.access(DISK, at), None);
+        domain.map(&mut ram, at, 0x3000_0000, 2 * PAGE).unwrap();
+        unit.refresh(&mut model, &mut ram, 1).unwrap();
+        assert_eq!((model.access(DISK, at), model.access(DISK, at + PAGE)), (Some(0x3000_0000), Some(0x3000_1000)));
+        // It is not gone before the unit has answered.
+        domain.unmap(&mut ram, at, 2 * PAGE);
+        let tables = domain.take_unlinked();
+        assert_eq!(model.access(DISK, at), Some(0x3000_0000));
+        model.mood = Mood::Silent;
+        assert_eq!(unit.refresh(&mut model, &mut ram, 1), Err(Error::Timeout));
+        assert_eq!(model.access(DISK, at), Some(0x3000_0000));
+        model.mood = Mood::Works;
+        unit.refresh(&mut model, &mut ram, 1).unwrap();
+        super::super::domain::free_unlinked(&mut ram, tables);
+        assert_eq!((model.access(DISK, at), model.access(DISK, at + PAGE), model.access(DISK, 0)), (None, None, Some(0x1000_0000)));
     }
 
     #[test]

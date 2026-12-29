@@ -15,7 +15,8 @@ use super::unit::{Error, Fault, Interrupt, Registers, Source};
 use super::{FOUND, Vendor, amd, intel};
 use crate::acpi::MAX_IOAPICS;
 use crate::arch::pci::{Detach, NotLent};
-use crate::mm::{self, MapFlags, frame};
+use crate::mm::frame::{self, Account};
+use crate::mm::{self, MapFlags};
 use crate::sync::Mutex;
 use super::super::apic;
 use alloc::vec::Vec;
@@ -85,12 +86,20 @@ static PAGES: AtomicU64 = AtomicU64::new(0);
 
 /// Tables in ordinary memory.
 #[derive(Clone, Copy)]
-struct Pages {
+pub struct Pages {
     /// The unit does not see the CPU's caches.
     flush: bool,
+    /// Whom they are for: the kernel, unless a virtual machine's CPU reads them.
+    account: Account,
 }
 
 impl Pages {
+    /// For the tables of a virtual machine's memory.
+    #[cfg(feature = "hypervisor")]
+    pub fn guest() -> Self {
+        Self { flush: false, account: Account::Apps }
+    }
+
     fn flush(&self, at: usize) {
         if self.flush {
             // SAFETY: writes a cache line of a mapped page back. Every CPU with an IOMMU has it.
@@ -101,8 +110,10 @@ impl Pages {
 
 impl Memory for Pages {
     fn page(&mut self) -> Option<u64> {
-        let page = frame::alloc()?.into_raw();
-        PAGES.fetch_add(1, Ordering::Relaxed);
+        let page = frame::alloc_for(self.account)?.into_raw();
+        if self.account == Account::Kernel {
+            PAGES.fetch_add(1, Ordering::Relaxed);
+        }
         for line in (0..PAGE).step_by(64) {
             self.flush(mm::phys_to_virt(page + line) as usize);
         }
@@ -110,8 +121,10 @@ impl Memory for Pages {
     }
 
     fn free(&mut self, page: u64) {
-        PAGES.fetch_sub(1, Ordering::Relaxed);
-        // SAFETY: from `page`, and the unit has confirmed that it does not use it.
+        if self.account == Account::Kernel {
+            PAGES.fetch_sub(1, Ordering::Relaxed);
+        }
+        // SAFETY: from `page`, and the unit has confirmed that it does not use it, or the CPU has forgotten it.
         unsafe { frame::free_raw(page, 0) };
     }
 
@@ -363,6 +376,49 @@ pub fn lend(device: Address, memory: &[crate::arch::pci_dma::GuestMemory]) -> Re
     Ok(())
 }
 
+/// The domain that a lent card has, and its unit. `None`: it has been taken from the card, which reaches nothing.
+#[cfg(feature = "hypervisor")]
+fn with_loan<T>(device: Address, f: impl FnOnce(&mut Running, &mut Live) -> T) -> Option<T> {
+    let mut active = ACTIVE.lock();
+    let active = active.as_mut()?;
+    let live = active.live.iter_mut().find(|live| live.device == device && !live.firmware)?;
+    Some(f(active.units[live.unit].as_mut()?, live))
+}
+
+/// Let a card with a guest's memory reach more, at the guest's address, and [`settle`] afterwards. After an error it
+/// may reach none of it.
+#[cfg(feature = "hypervisor")]
+pub fn share(device: Address, at: u64, phys: u64, bytes: u64) -> Result<(), ()> {
+    with_loan(device, |running, live| live.domain.map(&mut running.pages, at, phys, bytes)).unwrap_or(Ok(())).map_err(|_| ())
+}
+
+/// Take a range from a card with a guest's memory. It is gone when [`settle`] says so.
+#[cfg(feature = "hypervisor")]
+pub fn unshare(device: Address, at: u64, bytes: u64) {
+    with_loan(device, |running, live| live.domain.unmap(&mut running.pages, at, bytes));
+}
+
+/// Wait until the card's unit has confirmed all that [`share`] and [`unshare`] have changed. `false`: it has not, and the
+/// card may still reach what was taken.
+#[cfg(feature = "hypervisor")]
+pub fn settle(device: Address) -> bool {
+    with_loan(device, |running, live| {
+        if live.attached {
+            let (registers, pages) = (&mut running.registers, &mut running.pages);
+            let done = match &mut running.unit {
+                Hardware::Intel(unit) => unit.refresh(registers, pages, live.number),
+                Hardware::Amd(unit) => unit.refresh(registers, pages, live.number),
+            };
+            if done.is_err() {
+                // Not said here: this can be deep in the kernel's stack. The detachment that follows is in the log.
+                return false;
+            }
+        }
+        super::domain::free_unlinked(&mut running.pages, live.domain.take_unlinked());
+        true
+    }).unwrap_or(true)
+}
+
 /// Addresses in one line, the first few of them.
 struct Names<F>(F);
 
@@ -397,7 +453,7 @@ fn map(unit: &Unit, answer: u64) -> Result<Mapped, &'static str> {
 fn turn_on_intel(unit: &Unit, [cap, ecap]: [u64; 2], answer: u64) -> Result<Running, &'static str> {
     let features = intel::Features::new(cap, ecap, unit.size).map_err(why)?;
     let mut registers = map(unit, answer)?;
-    let mut pages = Pages { flush: !features.coherent };
+    let mut pages = Pages { flush: !features.coherent, account: Account::Kernel };
     let root = pages.page().ok_or("no memory")?;
     let Some(queue) = pages.page() else {
         pages.free(root);
@@ -430,7 +486,7 @@ fn turn_on_amd(unit: &Unit, features: u64, highest: u16, answer: u64) -> Result<
     // Whole buses, and a size that memory comes in. At most 2 MiB.
     let order = ((u32::from(highest) | 0xff) / amd::DEVICES_A_PAGE + 1).next_power_of_two().ilog2();
     // The unit sees the CPU's caches when it reads its tables, unless it is told not to.
-    let mut pages = Pages { flush: false };
+    let mut pages = Pages { flush: false, account: Account::Kernel };
     let devices = frame::alloc_block(order as usize).ok_or("no memory")?.into_raw();
     let rings = [pages.page(), pages.page()];
     let result = match rings {
@@ -784,8 +840,8 @@ pub fn message(device: Address, old: (u64, u16)) -> Option<(u64, u16)> {
     let new = match running.format() {
         // Section 5.1.2.2. The data is not used.
         Format::Intel => (0xfee0_0010 | u64::from(vector) << 5, 0),
-        // The unit takes the entry's number from the vector's place (section 2.2.5).
-        Format::Amd => old,
+        // AMD's takes the entry's number from the vector's place (section 2.2.5).
+        _ => old,
     };
     running.allow(&seat.sources, vector, (old.0 >> 12) as u8, false).then_some(new)
 }
@@ -816,7 +872,7 @@ pub fn pin(chip: usize, vector: u8, level: bool, cpu: u32) -> Option<u32> {
     let high = match running.format() {
         // Section 5.1.5.1.
         Format::Intel => u32::from(vector) << 17 | 1 << 16,
-        Format::Amd => cpu << 24,
+        _ => cpu << 24,
     };
     running.allow(&[source], vector, u8::try_from(cpu).ok()?, level).then_some(high)
 }

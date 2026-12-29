@@ -160,6 +160,30 @@ fn interrupts(device: Address, edu: &Edu, page: u64, from: u64) -> Option<bool> 
     ok.then_some(true)
 }
 
+/// More memory for a device that works, as a virtual machine's card gets it, and then not any more. It reaches `target` at
+/// `known` all the time, and its buffer holds 0x5a.
+#[cfg(feature = "hypervisor")]
+fn comes_and_goes(device: Address, edu: &Edu, known: u64, target: u64) -> bool {
+    /// Where such memory begins (`virtual_guest::vm`).
+    const AT: u64 = 64 << 30;
+    let step = |what: &str, ok: bool| {
+        crate::println!("TEST: iommu_attack memory that comes and goes, {what}: {}", if ok { "yes" } else { "NO" });
+        ok
+    };
+    let writes = |at| {
+        fill(target, 0x11);
+        edu.store(at) && holds(target, 0x5a)
+    };
+    let mut ok = step("not there at first", !writes(AT));
+    // Twice: a unit that remembers the first time is found out in the second.
+    for _ in 0..2 {
+        ok &= step("there", active::share(device, AT, target, PAGE_SIZE).is_ok() && active::settle(device) && writes(AT));
+        active::unshare(device, AT, PAGE_SIZE);
+        ok &= step("gone", active::settle(device) && !writes(AT));
+    }
+    ok & step("the rest stays", writes(known))
+}
+
 /// `None`: the test could not be done. Otherwise whether the kernel's memory was protected.
 pub fn run() -> Option<bool> {
     let device = pci::test_find(EDU)?;
@@ -205,6 +229,10 @@ pub fn run() -> Option<bool> {
         ok &= step("cannot read the kernel's page", edu.read(victim) && edu.store(to) && !holds(target, 0xc3));
         // More buffers would come too late: the device is running.
         ok &= step("no buffers once it runs", active::address(device, victim, PAGE_SIZE).is_none());
+        #[cfg(feature = "hypervisor")]
+        {
+            ok &= edu.read(from) && comes_and_goes(device, &edu, to, target);
+        }
         ok &= step("detached", active::detach(device) == Detach::Confirmed);
         fill(target, 0x11);
         before = settled();
