@@ -11,7 +11,7 @@ use super::group::{Group, HasOpenFiles, Touched};
 use super::memory::{Memories, Memory};
 use crate::files::Hold;
 use crate::ram::PipeTable;
-use crate::{Card, Counter, HostError, Node, Pipes};
+use crate::{Card, Counter, HostError, Node, Pipes, Reader};
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -31,13 +31,21 @@ pub trait Graphics<M>: Send {
     fn open(&mut self) -> Result<Box<dyn Connection<M>>, HostError>;
 }
 
+/// Memory that a program shares with the card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShownArea {
+    pub number: u32,
+    /// All its bytes.
+    pub size: u64,
+    pub reader: Reader,
+}
+
 /// One open card. Dropping it ends it, with all its areas.
 pub trait Connection<M>: Send {
     /// What the renderer can do, in its own form.
     fn capset(&self) -> &[u8];
-    /// Show the next `len` bytes of area `number` to the card, which has `size` bytes in all. The area is there after the
-    /// piece that makes it complete. After an error nothing is left of it.
-    fn show(&mut self, number: u32, size: u64, memory: &mut M, len: u64) -> Result<(), HostError>;
+    /// Show the next `len` bytes of an area to the card. The area is there after the piece that makes it complete. After an error nothing is left of it.
+    fn show(&mut self, area: ShownArea, memory: &mut M, len: u64) -> Result<(), HostError>;
     fn drop_area(&mut self, number: u32);
     /// Returns the number that [`Connection::done`] reaches when the commands and all before them in the timeline have been carried
     /// out. `Busy`: again later.
@@ -147,6 +155,7 @@ impl<M: Memory> AllCards<M> {
         &mut self,
         card: Card,
         size: u64,
+        reader: Reader,
         process: u32,
         memories: &mut Memories<M>,
     ) -> Result<u32, HostError> {
@@ -155,7 +164,7 @@ impl<M: Memory> AllCards<M> {
             return Err(HostError::NoMemory);
         }
         let node = memories.create_fixed(process, size)?;
-        let added = open.add(node, memories);
+        let added = open.add(node, reader, memories);
         if added.is_err() {
             memories.release(node);
         }
@@ -180,7 +189,7 @@ impl<M: Memory> AllCards<M> {
             return Err(HostError::NoMemory);
         }
         memories.hold(node);
-        let added = open.add(node, memories);
+        let added = open.add(node, Reader::Vulkan, memories);
         if added.is_err() {
             memories.release(node);
         }
@@ -264,11 +273,21 @@ impl<M: Memory> OpenCard<M> {
     }
 
     /// Show the memory to the card. Returns the program's number: the lowest free one, as on Linux.
-    fn add(&mut self, node: Node, memories: &mut Memories<M>) -> Result<u32, HostError> {
+    fn add(
+        &mut self,
+        node: Node,
+        reader: Reader,
+        memories: &mut Memories<M>,
+    ) -> Result<u32, HostError> {
         let size = memories.metadata(node)?.size;
         let area = self.last.checked_add(1).ok_or(HostError::NoMemory)?;
         // Whatever comes of it, the number has been used.
         self.last = area;
+        let shown = ShownArea {
+            number: area,
+            size,
+            reader,
+        };
         let connection = self.connected()?;
         let mut at = 0u64;
         while at < size {
@@ -284,7 +303,7 @@ impl<M: Memory> OpenCard<M> {
                     return Err(other.err().unwrap_or(HostError::Io));
                 }
             };
-            connection.show(area, size, memory, len)?;
+            connection.show(shown, memory, len)?;
             at = at.saturating_add(len);
         }
         let taken = self.blobs.keys().zip(1u32..);

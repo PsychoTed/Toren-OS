@@ -53,7 +53,7 @@ mod timer_files;
 mod vdso;
 mod watching;
 
-pub use cards::{Card, Cards};
+pub use cards::{Card, Cards, Reader};
 pub use elf::{ElfError, Image, Segment};
 pub use errno::Errno;
 pub use exception::Exception;

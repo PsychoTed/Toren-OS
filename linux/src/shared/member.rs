@@ -11,8 +11,8 @@ use crate::{
     About, Address, Card, Cards, Children, Connect, Connection, Counter, CounterState, End, Entry,
     FileEvent, Files, Flow, HostError, Info, Kind, Known, Listener, ListenerState, Lock, LockOwner,
     Metadata, Namespaces, News, Node, OpenFile, OpenState, Opened, PairChange, PairNumber,
-    PairState, Passed, Peer, Pipe, PipeState, Pipes, Processes, Received, Seen, Session, Side,
-    Source, Status, Target, Terminal, Timer, Watcher, WatcherState, Watching,
+    PairState, Passed, Peer, Pipe, PipeState, Pipes, Processes, Reader, Received, Seen, Session,
+    Side, Source, Status, Target, Terminal, Timer, Watcher, WatcherState, Watching,
 };
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
@@ -983,8 +983,8 @@ impl<C: Channel> Cards for Member<C> {
             .map(Vec::from)
     }
 
-    fn create_blob(&mut self, card: Card, size: u64) -> Result<u32, HostError> {
-        self.ask(&Call::CreateBlob { card, size })
+    fn create_blob(&mut self, card: Card, size: u64, reader: Reader) -> Result<u32, HostError> {
+        self.ask(&Call::CreateBlob { card, size, reader })
     }
 
     fn import_blob(&mut self, card: Card, file: Node) -> Result<u32, HostError> {

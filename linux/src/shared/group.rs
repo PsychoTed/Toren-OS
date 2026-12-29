@@ -1236,10 +1236,12 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                 let capset = self.cards.capset(card);
                 capset.as_deref().map_err(|e| *e).put(out);
             }
-            Call::CreateBlob { card, size } => {
+            Call::CreateBlob { card, size, reader } => {
                 own.has(Hold::Card(card))?;
                 let memories = &mut self.memories;
-                let made = self.cards.create_blob(card, size, process, memories);
+                let made = self
+                    .cards
+                    .create_blob(card, size, reader, process, memories);
                 made.put(out);
             }
             Call::ImportBlob { card, file } => {

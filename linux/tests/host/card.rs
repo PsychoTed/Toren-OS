@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 use toren_linux::HostError;
-use toren_linux::shared::{CardConnection, Graphics};
+use toren_linux::shared::{CardConnection, Graphics, ShownArea};
 
 /// Write a value to an area: its number, where, and the value.
 const WRITE: u32 = 1;
@@ -73,11 +73,11 @@ impl CardConnection<MemoryFile> for TestConnection {
 
     fn show(
         &mut self,
-        number: u32,
-        size: u64,
+        shown: ShownArea,
         memory: &mut MemoryFile,
         len: u64,
     ) -> Result<(), HostError> {
+        let ShownArea { number, size, .. } = shown;
         let area = self.areas.entry(number).or_default();
         area.push((memory.file(), len));
         assert!(area.iter().map(|(_, len)| len).sum::<u64>() <= size);

@@ -17,6 +17,15 @@ use linux_raw_sys::general as raw;
 /// The host's name for an open card.
 pub type Card = u64;
 
+/// Who uses the card's memory at the other end. The renderer cannot do both with one piece.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reader {
+    /// The renderer itself: rings with commands, and its answers.
+    Renderer,
+    /// Vulkan, as the memory of a device.
+    Vulkan,
+}
+
 /// The part of the host that has the graphics card. Its memory comes in multiples of [`CARD_STEP`], and has numbers for the program,
 /// which are never 0.
 pub trait Cards {
@@ -28,7 +37,7 @@ pub trait Cards {
     /// What the renderer can do: Venus's `struct virgl_renderer_capset_venus`.
     fn capset(&mut self, card: Card) -> Result<Vec<u8>, HostError>;
     /// New memory, all zeros.
-    fn create_blob(&mut self, card: Card, size: u64) -> Result<u32, HostError>;
+    fn create_blob(&mut self, card: Card, size: u64, reader: Reader) -> Result<u32, HostError>;
     /// The file is memory of this card or of another open one, else `NotSupported`. It gets the number that it has, if it has one.
     fn import_blob(&mut self, card: Card, file: Node) -> Result<u32, HostError>;
     /// The file that this memory is, the renderer's number for it, and its size.
@@ -293,7 +302,13 @@ impl Process {
             let commands = self.commands(host, fields.u64(32), fields.u32(28))?;
             self.submit(host, card, 0, &commands, false)?;
         }
-        let blob = cards(host)?.create_blob(card, size)?;
+        // As in the renderer: what is not some memory of Vulkan's, with its name there, is for the renderer itself.
+        let reader = if fields.u64(40) == 0 {
+            Reader::Renderer
+        } else {
+            Reader::Vulkan
+        };
+        let blob = cards(host)?.create_blob(card, size, reader)?;
         let (_, area, _) = cards(host)?.blob(card, blob)?;
         fields.set(8, &blob.to_le_bytes());
         fields.set(12, &area.to_le_bytes());

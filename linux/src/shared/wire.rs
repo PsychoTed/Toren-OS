@@ -11,8 +11,8 @@ use crate::{
     About, Address, Card, Children, Connect, Connection, Counter, CounterState, Detail, End, Entry,
     FileEvent, Flow, HostError, Info, Kind, Known, Listener, ListenerState, Lock, LockOwner,
     Metadata, News, Node, OpenFile, OpenState, Opened, PairChange, PairNumber, PairState, Passed,
-    Peer, Pipe, PipeState, Seen, Server, Session, Side, Source, Status, Stream, Target, Terminal,
-    Timer, Watcher, WatcherState,
+    Peer, Pipe, PipeState, Reader, Seen, Server, Session, Side, Source, Status, Stream, Target,
+    Terminal, Timer, Watcher, WatcherState,
 };
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -269,6 +269,7 @@ variants! {
         0 Fault 1 NoMemory 2 Denied 3 NotSupported 4 Io 5 NotFound 6 Exists 7 NotFolder 8 IsFolder
         9 NotEmpty 10 NoSpace 11 ReadOnly 12 TooLarge 13 Broken 14 BadName 15 Sealed 16 OtherPlace 17 Busy
     }
+    Reader { 0 Renderer 1 Vulkan }
     Kind { 0 File 1 Folder 2 Link 3 Socket }
     LockOwner { 0 Program 1 Open(0: open) 2 Whole(0: open) }
     End { 0 Read 1 Write }
@@ -401,7 +402,7 @@ variants! {
         91 Took(pipe: pipe, len: len)
         92 OpenCard
         93 Capset(card: card)
-        94 CreateBlob(card: card, size: size)
+        94 CreateBlob(card: card, size: size, reader: reader)
         95 ImportBlob(card: card, file: file)
         96 Blob(card: card, blob: blob)
         97 CloseBlob(card: card, blob: blob)
@@ -911,6 +912,7 @@ pub enum Call<'a> {
     CreateBlob {
         card: Card,
         size: u64,
+        reader: Reader,
     }, // Result<u32>
     ImportBlob {
         card: Card,

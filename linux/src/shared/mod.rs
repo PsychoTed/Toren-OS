@@ -25,7 +25,7 @@ use crate::{Entry, Node};
 use alloc::vec::Vec;
 
 pub use crate::system_files::is_system;
-pub use cards::{CARD_STEP, Connection as CardConnection, Graphics};
+pub use cards::{CARD_STEP, Connection as CardConnection, Graphics, ShownArea};
 pub use direct::MAX_DIRECT;
 pub(crate) use folders::{is_card, over};
 pub use group::{BadRequest, Group, HasOpenFiles};
