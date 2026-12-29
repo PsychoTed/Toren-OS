@@ -184,6 +184,8 @@ mod target {
     /// The disk is a USB disk, and the installed system is to look for it there and nowhere else
     /// (`disk` in `toren/boot.conf`).
     static USB_DISK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    /// That disk is the stick which the computer was started from.
+    static STICK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
     /// The person does not want such a card used (`cards` in `toren/boot.conf`, ADR-0067).
     static ONLY_SHIELDED: core::sync::atomic::AtomicBool =
         core::sync::atomic::AtomicBool::new(false);
@@ -246,7 +248,16 @@ mod target {
 
     fn run(start: Startup<'_>) -> u32 {
         let Some(block) = start.capability("block") else {
-            if start.args().split(' ').any(|word| word == "disk=usb") {
+            let has = |wanted| start.args().split(' ').any(|word| word == wanted);
+            if has("disk=stick") {
+                let _ = debug_write(
+                    "installer: the stick that the computer was started from was not found again: \
+                     nothing was written. The ISO must be written to it as an image (in Rufus: \"DD \
+                     image\"), and no other stick with the same ISO may be connected.\n",
+                );
+                return 2;
+            }
+            if has("disk=usb") {
                 let _ = debug_write(
                     "installer: no USB disk, or more than one: nothing was written. Connect only \
                      the disk that Toren is to be on, beside the stick that you start from, and \
@@ -260,7 +271,7 @@ mod target {
             );
             return 2;
         };
-        // `[mode=update] [disk=usb] argon2-kib=<budget> lang=<code> keymap=<code> <code> <typed>`, from the
+        // `[mode=update] [disk=usb|stick] argon2-kib=<budget> lang=<code> keymap=<code> <code> <typed>`, from the
         // kernel's `install` command; the `key=value` words come first, in any order.
         let mut args = start.args().trim();
         loop {
@@ -281,7 +292,14 @@ mod target {
                     if value == "all" { 2 } else { 1 },
                     core::sync::atomic::Ordering::Release,
                 ),
-                "disk" => USB_DISK.store(value == "usb", core::sync::atomic::Ordering::Release),
+                "disk" => {
+                    let stick = value == "stick";
+                    STICK.store(stick, core::sync::atomic::Ordering::Release);
+                    USB_DISK.store(
+                        stick || value == "usb",
+                        core::sync::atomic::Ordering::Release,
+                    );
+                }
                 "keymap" => KEYMAP.store(pack(value), core::sync::atomic::Ordering::Release),
                 _ => break,
             }
@@ -524,7 +542,15 @@ mod target {
             );
             return 1;
         };
+        let stick = STICK.load(core::sync::atomic::Ordering::Acquire);
         if typed.is_empty() {
+            if stick {
+                say!(
+                    "\nThis is the stick that you started from. Toren will run from it and keep \
+                     apps, files and settings on it. The disks inside the computer are not used.\n\
+                     To install Toren from this stick again later, write the ISO to it again.\n"
+                );
+            }
             say!("\nInstalling erases the WHOLE disk: ");
             if disk.partitions > 0 {
                 say!(
@@ -622,7 +648,12 @@ mod target {
         };
         match write_all(block, &disk, &images, secrets, params) {
             Ok(()) => {
-                if USB_DISK.load(core::sync::atomic::Ordering::Acquire) {
+                if stick {
+                    say!(
+                        "installer: done. Toren OS now runs from this stick. Leave it in and \
+                         restart from it as before (UEFI, Secure Boot off).\n"
+                    );
+                } else if USB_DISK.load(core::sync::atomic::Ordering::Acquire) {
                     say!(
                         "installer: done. Toren OS is installed on the USB disk. Restart without \
                          the stick that you started from, and choose the USB disk in the \
@@ -639,7 +670,12 @@ mod target {
             Err(why) => {
                 say!(
                     "installer: FAIL {why}. The disk has no valid partition table now: run \
-                     `install` again.\n"
+                     `install` again{}.\n",
+                    if stick {
+                        " before you restart, or write the ISO to the stick again"
+                    } else {
+                        ""
+                    }
                 );
                 1
             }
