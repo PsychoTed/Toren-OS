@@ -105,6 +105,7 @@ linux-file-title = Programme Linux inconnu
 linux-file-no-program = { $app } n'est pas un programme que ce type d'ordinateur peut exécuter
 linux-file-no-wine = { $app } est un programme Windows. Il faut Wine, qui est dans la bibliothèque d'applications
 linux-app-no-proton = { $app } dessine avec Direct3D. Il faut Proton, qui est dans la bibliothèque d'applications
+linux-app-other-engine = { $app } est ouvert. Fermez-le d'abord, puis choisissez avec quoi le lancer
 linux-file-first = { $app } démarre bientôt. Le premier programme Windows prend environ une minute
 linux-file-no-libraries = { $app } a besoin de bibliothèques absentes ici. Elles viennent avec une application de la bibliothèque d'applications
 

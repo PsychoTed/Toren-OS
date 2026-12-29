@@ -617,6 +617,14 @@ impl Shell {
         let mut running = apps.places.iter_mut().flatten();
         let is_same = |app: &&mut Running| !id.is_empty() && app.id.as_str() == id.as_str();
         if let Some(app) = running.find(is_same) {
+            // Its `C:` cannot go to the other one now, and a second copy of the program would not run in what the user chose.
+            if let What::App(_, Some(engine)) = what {
+                match self.runs_in(id.as_str()) {
+                    Ok(own) if own == engine => {}
+                    Ok(_) => return (Outcome::OtherEngine, Id::EMPTY),
+                    Err(why) => return failed(why, &what),
+                }
+            }
             let outcome = match (&mut app.state, line) {
                 (state @ State::Runs(..), Some(line)) => {
                     match self.say(state, &line, document(&what)) {
@@ -768,6 +776,13 @@ impl Shell {
             Id::new(id.as_str()).ok_or(Error::InvalidArgument)?,
             line,
         )))
+    }
+
+    /// What the Windows program `id` runs in, if it runs.
+    fn runs_in(&self, id: &str) -> Result<Engine, Failed> {
+        let programs = wine::Programs::open(self.tfs.ok_or(Error::CapDenied)?)?;
+        let known = programs.engine(id.strip_prefix(WINDOWS).unwrap_or_default())?;
+        Ok(known.unwrap_or(Engine::Wine))
     }
 
     /// Decide what the Windows program `id` runs in: what the user chose, now or before, or else Proton if it draws with Direct3D. That

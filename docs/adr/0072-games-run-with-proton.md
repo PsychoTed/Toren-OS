@@ -25,9 +25,9 @@ point 2 lets the user change it.
 An installer has no Direct3D. So the first start of a program looks at the file that its shortcut leads to, and not at the installer. Once
 Proton was chosen it stays chosen, by Toren or by the user: one byte in `/user/apps/windows/<id>/engine`.
 
-A click with the right button in the Apps menu has "Start with Wine" and "Start with Proton". When a program needs Proton and it is not there,
-the menu asks: get it, start with Wine, or cancel. "Get Proton" opens Proton's page in the app library, where the user sees the size and presses Install.
-Nothing is fetched before that.
+A click with the right button in the Apps menu has "Start with Wine" and "Start with Proton". While the program is open the other one cannot
+be chosen: a note asks the user to close it first. When a program needs Proton and it is not there, the menu asks: get it, start with Wine, or
+cancel. "Get Proton" opens Proton's page in the app library, where the user sees the size and presses Install. Nothing is fetched before that.
 
 ## Proton is an app of its own
 

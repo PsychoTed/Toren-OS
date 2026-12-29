@@ -327,6 +327,7 @@ pub fn message(outcome: Outcome) -> Option<&'static str> {
         Outcome::NoLibraries => Some("linux-file-no-libraries"),
         Outcome::NoOpener => Some("linux-file-no-wine"),
         Outcome::NoProton => Some("linux-app-no-proton"),
+        Outcome::OtherEngine => Some("linux-app-other-engine"),
     }
 }
 

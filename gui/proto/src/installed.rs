@@ -297,10 +297,12 @@ pub enum Outcome {
     Removed = 11,
     /// A Windows program that draws with Direct3D, and [`PROTON`] is not installed.
     NoProton = 12,
+    /// It is open, and runs in the other [`Engine`] than the user chose now. Nothing was changed.
+    OtherEngine = 13,
 }
 
 impl Outcome {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 14] = [
         Self::Started,
         Self::Running,
         Self::Full,
@@ -314,6 +316,7 @@ impl Outcome {
         Self::Preparing,
         Self::Removed,
         Self::NoProton,
+        Self::OtherEngine,
     ];
 }
 
