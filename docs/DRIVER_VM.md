@@ -554,8 +554,8 @@ Linux's `udmabuf` does it only for memory that Linux owns itself. Its mappings a
 ## The guest image
 
 The recipe is in [`tools/driver-vm`](../tools/driver-vm/README.md): configuration, init program and build
-scripts, all our own files. Linux itself is downloaded and checked, and one file taken out of a Makefile; no Linux
-code is in this repository. `make iso` fetches the published guest that `tools/driver-vm/image.txt` names and checks it
+scripts, all our own files. Linux itself is downloaded and checked, one file taken out of a Makefile, and a driver of our own
+(`toren-area.c`) added for the graphics guest; no Linux code is in this repository. `make iso` fetches the published guest that `tools/driver-vm/image.txt` names and checks it
 (`make iso DRIVER_VM=` leaves it out). GitHub builds the guest from it, tests it in Toren and, on main, publishes the one
 that `tools/driver-vm/guest.txt` names with its source (`.github/workflows/driver-vm.yml`), so that building Toren does not mean building
 Linux.
