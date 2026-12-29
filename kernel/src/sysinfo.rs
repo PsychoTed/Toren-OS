@@ -582,6 +582,10 @@ fn security(out: &mut Out) {
     bits |= u32::from(acpi.has_table(b"IVRS")) << 9;
     bits |= u32::from(sec.meltdown) << 10;
     bits |= u32::from(sec.isolation) << 11;
+    bits |= u32::from(sec.threads.shared) << 12;
+    bits |= u32::from(sec.threads.resting > 0) << 13;
+    bits |= u32::from(sec.threads.known) << 14;
+    bits |= u32::from(sec.threads.leak) << 15;
     let orphans = crate::arch::pci_dma::orphan_pages();
     out.push(
         Rec::new(1)
