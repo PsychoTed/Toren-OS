@@ -313,8 +313,10 @@ impl<H: Host> Client<H> {
         }
         shell.told.push_back(serial);
         // Its edges and corners are Toren's. A program that draws its own bar hears that something is at all four edges
-        // (`tiled`): then it draws no shadow, and no round corners that would be black.
-        let at_edges = if surface.own_bar && shell.version >= 2 {
+        // (`tiled`): then it draws no shadow, and no round corners that would be black. But not while the
+        // size is its own choice: at an edge GTK 3 then takes the smallest one, and Firefox began with a tiny window.
+        let has_size = width > 0 && height > 0;
+        let at_edges = if surface.own_bar && has_size && shell.version >= 2 {
             5..9
         } else {
             0..0
