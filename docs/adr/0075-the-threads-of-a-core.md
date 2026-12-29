@@ -64,6 +64,12 @@ It is started like all others, and the scheduler gives it nothing but what is pi
 CPUs, so a little of the kernel does run there beside a program. Turning it off for good would take that away too, but then the choice could not be
 changed without a restart.
 
+### Who changes it while the computer runs
+
+`protection_set` (call 65) changes the choice, and the barrier between programs, at once. It needs a capability `protection` that the kernel gives to `settings-server` and
+nobody else, and that cannot be passed on. The kernel does not know the user's password: `settings-server` has to ask for it before it lowers the protection. Whoever takes over
+that service can lower the protection, as it could already do for the next start through `toren/boot.conf`.
+
 ### How programs are kept apart
 
 - **A group is a process.** Kernel threads and idle ones go with any group. With `guard` all processes that have not locked themselves in are one group.

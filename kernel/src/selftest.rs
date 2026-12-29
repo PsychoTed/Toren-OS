@@ -79,6 +79,7 @@ pub const TESTS: &[Test] = &[
     Test { id: "mem_protect", run: test_mem_protect },
     Test { id: "user_protect", run: crate::programs::test_user_protect },
     Test { id: "user_code", run: crate::programs::test_user_code },
+    Test { id: "user_protection", run: crate::programs::test_user_protection },
     Test { id: "user_upcall", run: crate::programs::test_user_upcall },
     Test { id: "user_copy", run: crate::programs::test_user_copy },
     Test { id: "copy", run: crate::mm::copy_test::test_copy },
@@ -1570,7 +1571,7 @@ pub static MANY_THREADS_NS: [core::sync::atomic::AtomicU64; 4] = [const { core::
 /// and Toren's services do.
 #[cfg(feature = "selftest")]
 fn test_many_threads() -> bool {
-    use crate::sched::{self, MAX_THREADS, RESERVED, Waiters};
+    use crate::sched::{self, RESERVED, Waiters};
     use crate::sync::Mutex;
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     static WAITERS: Mutex<Waiters> = Mutex::new(Waiters::new());
@@ -1627,7 +1628,7 @@ fn test_many_threads() -> bool {
     let few = cost(sched::current_id());
     let mut threads = 0;
     let mut last = 0;
-    while sched::list().len() < MAX_THREADS - RESERVED {
+    while sched::list().len() < sched::limit() - RESERVED {
         let short = threads % 3 == 1;
         match sched::spawn("test-many", move || wait(short)) {
             Ok(id) => last = id,
@@ -1643,7 +1644,7 @@ fn test_many_threads() -> bool {
         }
         count.load(Ordering::SeqCst) == n
     };
-    let filled = sched::list().len() == MAX_THREADS - RESERVED && wait_for(&WAITING, threads);
+    let filled = sched::list().len() == sched::limit() - RESERVED && wait_for(&WAITING, threads);
     let refused = !crate::usertest::can_start_program();
     let for_toren = sched::spawn("test-one-more", || {}).is_ok();
     GIVE_UP.store(crate::time::ticks() + crate::time::HZ / 10, Ordering::SeqCst);

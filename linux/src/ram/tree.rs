@@ -68,6 +68,7 @@ impl Tree {
             permissions,
             links,
             modified: (self.clock)(),
+            to_read: false,
         };
         self.items.insert(
             node,
