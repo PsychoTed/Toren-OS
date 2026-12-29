@@ -42,7 +42,7 @@ VOLUME = 1900 << 20
 AT_ONCE = 12
 # Not all of them at the same server.
 PER_HOST = 4
-TRIES = 4
+TRIES = 3
 
 hosts = collections.defaultdict(lambda: threading.Semaphore(PER_HOST))
 
@@ -144,6 +144,21 @@ def runtime_release(manifest, version, folder):
     raise RuntimeError(f"no release of freedesktop-sdk has all sources of the runtime: {closest}")
 
 
+def mirrors(repository):
+    """freedesktop-sdk's own mirrors, for when a server is away or an old file is gone: pairs of what an address begins
+    with, and what stands there instead, the closest first."""
+    # name: address, and in the other file under "aliases:" name:, with the addresses in a list.
+    text = (repository / "include/_private/aliases.yml").read_text()
+    aliases = dict(re.findall(r"^(\w+): (https://\S*)$", text, re.MULTILINE))
+    found, alias = [], None
+    for line in (repository / "include/_private/mirrors.yml").read_text().splitlines():
+        if name := re.fullmatch(r"    ([\w-]+):\s*", line):
+            alias = aliases.get(name[1])
+        elif (address := re.fullmatch(r"    - (https://\S+)", line)) and alias:
+            found.append((alias, address[1]))
+    return sorted(found, key=lambda pair: len(pair[0]), reverse=True)
+
+
 def file_name(url, commit=None):
     parts = urlparse(url).path.strip("/").removesuffix(".git").split("/")
     if commit:
@@ -160,7 +175,7 @@ class Collection:
         self.only = only
         self.wanted = {}  # (url, hash or commit): the file's name
         self.lines = []
-        self.notes = []
+        self.mirrors = []
 
     def add(self, url, check, commit=None):
         key = (url, commit or check)
@@ -198,20 +213,31 @@ class Collection:
         jobs = {key: name for key, name in self.wanted.items() if not self.only or self.only in key[0]}
 
         def one(key, name):
-            url, check = key
-            to = self.folder / name
-            with hosts[urlparse(url).netloc]:
-                if name.endswith(".tar.zst"):
-                    repeat(lambda: fetch_git(url, check, to))
-                else:
-                    repeat(lambda: fetch_archive(url, check, to))
+            own, check = key
+            # Only what is checked may come from somewhere else.
+            # Their mirrors of files are folders called "raw" in repositories, those of repositories are not.
+            is_git = name.endswith(".tar.zst")
+            others = [there + own.removeprefix(here) for here, there in self.mirrors
+                      if check and own.startswith(here) and is_git == ("/raw/" not in there and "gitlab.com" in there)]
+            errors = []
+            for url in [own, *others]:
+                try:
+                    with hosts[urlparse(url).netloc]:
+                        fetch = fetch_git if is_git else fetch_archive
+                        repeat(lambda: fetch(url, check, self.folder / name))
+                    if errors:
+                        print(f"sources.py: {name} came from {url}", flush=True)
+                    return
+                except (RuntimeError, subprocess.TimeoutExpired) as error:
+                    errors.append(f"{url}: {error}")
+            raise RuntimeError("; ".join(errors))
 
         failed = []
         with concurrent.futures.ThreadPoolExecutor(AT_ONCE) as pool:
             running = {pool.submit(one, key, name): key for key, name in jobs.items()}
             for number, done in enumerate(concurrent.futures.as_completed(running), 1):
                 if done.exception():
-                    failed.append(f"{running[done][0]}: {done.exception()}")
+                    failed.append(str(done.exception()))
                     print("sources.py: FAILED", failed[-1], flush=True)
                 if number % 100 == 0 or number == len(jobs):
                     print(f"sources.py: {number} of {len(jobs)}", flush=True)
@@ -274,6 +300,7 @@ def main():
             version = title.split("_")[2]
             name = RUNTIME_ID
             tag, repository = runtime_release(manifest, version, work)
+            collection.mirrors = mirrors(repository)
             git(repository, "archive", "--format=tar.gz", f"--prefix={tag}/", "--output", files / f"{tag}.tar.gz", "FETCH_HEAD")
             print(f"sources.py: the runtime is {tag}", flush=True)
             built = f"{tag}.tar.gz, which names every source below"

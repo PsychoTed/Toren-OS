@@ -44,7 +44,8 @@ Nobody has seen the version, so it keeps its number.
 Wine from the app library first. Whoever passes on Flathub's packages has to pass on the source of exactly those versions
 ([THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)), so the workflow collects it
 ([sources.py](../tools/app-bundle/sources.py)): about 1,750 archives and git commits from some 50 servers, each checked against the
-checksum or commit in the manifest that the app or runtime carries. If one of them does not come, there is no release: try again, or
+checksum or commit in the manifest that the app or runtime carries. What a server does not give comes from the mirrors of
+the runtime's own project, checked in the same way. If something still does not come, there is no release: try again, or
 release without Wine. Only the source of Wine Mono and Wine Gecko has no checksum there, and is trusted because it comes from
 WineHQ's own server. Every file is kept under GitHub's limit of 2 GiB.
 
