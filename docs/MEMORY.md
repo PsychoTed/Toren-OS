@@ -430,7 +430,7 @@ VRAM pools later, and programs will ask for properties, not for hardware.
 - **Memory encryption (AMD SME/SEV, Intel TME):** `security` displays whether the CPU supports it. SME requires that
   firmware has enabled it and a C-bit in each page table entry. TME is enabled in firmware and is then
   invisible to the OS.
-- **Shared memory model, compressed memory and swap:** proposed in
+- **Shared memory model, compressed memory and swap:** decided in
   [ADR-0039](adr/0039-shared-memory-model-and-swap.md). The reserve and the end of the fixed limit per program are
   done (above). Compressed RAM, and then disk swap encrypted with a per-boot key, off on SD/eMMC, are not.
 - **Per-CPU slab caches** (multiple cores exist since 0.3, see "Per core").
