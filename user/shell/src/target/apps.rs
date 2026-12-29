@@ -62,6 +62,7 @@ struct About {
     runtime: Arguments,
     wants_network: bool,
     wants_downloads: bool,
+    wants_sound: bool,
 }
 
 /// Whether it can be one name in a path.
@@ -144,6 +145,9 @@ fn about(tfs: Handle, app: &str) -> Result<About, Failed> {
             .list("Context", "shared")
             .any(|what| what == "network"),
         wants_downloads: downloads::wants(about.list("Context", "filesystems")),
+        wants_sound: about
+            .list("Context", "sockets")
+            .any(|what| what == "pulseaudio"),
     })
 }
 
@@ -549,13 +553,15 @@ impl Shell {
             file,
             folders,
             reach: about.wants_network.then_some(np::rights::CONNECT),
+            plays: about.wants_sound,
             begin,
             desktop,
         };
         self.start_program(launcher, program, keyboard)
     }
 
-    /// Start the program in `file`, which is not installed, for the desktop. It gets no network and none of the user's files.
+    /// Start the program in `file`, which is not installed, for the desktop. It gets no network and none of the user's files,
+    /// but it may play sound.
     /// `number`: of the folder that it can write in, which no program uses now. What the last one left there goes first.
     pub(super) fn start_loose(
         &mut self,
@@ -595,6 +601,7 @@ impl Shell {
             file,
             folders,
             reach: None,
+            plays: true,
             begin: None,
             desktop: Some(desktop),
         };

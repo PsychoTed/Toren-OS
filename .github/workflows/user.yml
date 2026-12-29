@@ -11,6 +11,7 @@ on:
       # Built into `linux-runtime`.
       - "linux/src/**"
       - "linux/bus/**"
+      - "linux/pulse/**"
       - "linux/Cargo.toml"
       # The GUI checks boot the shipped kernel, and nothing else in CI starts a desktop session on it.
       - "kernel/**"
@@ -37,6 +38,7 @@ on:
       # Built into `linux-runtime`.
       - "linux/src/**"
       - "linux/bus/**"
+      - "linux/pulse/**"
       - "linux/Cargo.toml"
       # The GUI checks boot the shipped kernel, and nothing else in CI starts a desktop session on it.
       - "kernel/**"

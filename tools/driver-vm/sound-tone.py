@@ -4,6 +4,7 @@
 
 sound-tone.py play SOCKET PERIOD SECONDS     sends a tone and prints how late the guest was
 sound-tone.py listen RECORDING SECONDS       checks that the recording has that tone
+sound-tone.py write FILE SECONDS RATE        makes a file with it
 """
 
 import array
@@ -32,14 +33,26 @@ def connect(path):
     sys.exit("FAIL no guest to talk to")
 
 
+def tone(rate):
+    """A second, which is a whole number of waves of both."""
+    return array.array("h", (
+        int(PEAK * math.sin(2 * math.pi * tone * i / rate)) for i in range(rate) for tone in TONES
+    )).tobytes()
+
+
+def write(path, seconds, rate):
+    sound = tone(rate) * seconds
+    with open(path, "wb") as file:
+        file.write(struct.pack("<4sI4s4sIHHIIHH4sI", b"RIFF", 36 + len(sound), b"WAVE", b"fmt ", 16, 1, 2, rate,
+                               rate * 4, 4, 16, b"data", len(sound)))
+        file.write(sound)
+
+
 def play(path, period, seconds):
     link = connect(path)
     link.settimeout(60)
     total = seconds * RATE // period
-    # A second of the tone, which is a whole number of waves of both.
-    wave = array.array("h", (
-        int(PEAK * math.sin(2 * math.pi * tone * i / RATE)) for i in range(RATE) for tone in TONES
-    )).tobytes()
+    wave = tone(RATE)
     wave += wave[:period * 4]
 
     def part(number):
@@ -124,5 +137,7 @@ def listen(path, seconds):
 
 if sys.argv[1] == "play":
     play(sys.argv[2], int(sys.argv[3]), int(sys.argv[4]))
+elif sys.argv[1] == "write":
+    write(sys.argv[2], int(sys.argv[3]), int(sys.argv[4]))
 else:
     listen(sys.argv[2], int(sys.argv[3]))

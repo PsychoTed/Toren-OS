@@ -11,6 +11,7 @@ mod memory;
 mod network;
 mod ranges;
 mod service;
+mod sound;
 mod threads;
 mod window;
 mod windows;
@@ -31,7 +32,7 @@ use network::Net;
 use threads::Threads;
 use toren_linux::{
     Config, CounterClock, FastClock, Files, Host, HostError, Image, Kind, Process,
-    ProcessorCounter, Program, Protection, Registers, Status, WINDOW_SERVER,
+    ProcessorCounter, Program, Protection, Registers, SOUND_SERVER, Status, WINDOW_SERVER,
 };
 
 libtoren::entry!(run);
@@ -42,6 +43,8 @@ const HEAP: u64 = 0x1000_0000;
 const STACK: u64 = 0x2000_0000;
 const PROGRAM: u64 = 0x3000_0000;
 const INPUT: u64 = 0x3800_0000;
+/// In the service: the two rings with the sound (`sound.rs`).
+const SOUND: [u64; 2] = [0x3880_0000, 0x3890_0000];
 /// What the file service shares for a large read (`host.rs`).
 const SHARED: u64 = 0x3900_0000;
 /// The system's font, while an app is prepared.
@@ -121,10 +124,10 @@ extern "C" fn begin(startup: u64) -> ! {
     let number = |word: Option<&str>| u64::from_str_radix(word?, 16).ok();
     let numbers = [words.next(), words.next(), words.next()].map(number);
     let folders = words.next().unwrap_or_default();
-    let windows = number(words.next());
+    let servers = number(words.next());
     let language = words.next().unwrap_or_default();
     let colours = words.next().unwrap_or_default();
-    let ([Some(base), Some(from), Some(len)], Some(windows)) = (numbers, windows) else {
+    let ([Some(base), Some(from), Some(len)], Some(servers)) = (numbers, servers) else {
         fail("this program is started with the command `linux`");
     };
     let mut args: Vec<&[u8]> = words.map(str::as_bytes).collect();
@@ -298,7 +301,12 @@ extern "C" fn begin(startup: u64) -> ! {
         }
         false => Vec::from([&b"PATH=/bin"[..], b"HOME=/", b"TERM=ansi"]),
     };
-    if windows != 0 {
+    // PulseAudio's library would look for the server in more places, and start one.
+    let sound_server = [b"PULSE_SERVER=unix:", SOUND_SERVER].concat();
+    if servers & places::HAS_SOUND != 0 {
+        env.push(&sound_server);
+    }
+    if servers & places::HAS_WINDOWS != 0 {
         // GTK 3 looks for no window server without the folder, although it does not need it, and Qt none
         // without the type.
         env.extend([

@@ -408,12 +408,16 @@ pub enum Server {
     Windows,
     /// Where programs find each other (D-Bus), at [`BUS`].
     Bus,
+    /// Sound (PulseAudio), at [`SOUND_SERVER`].
+    Sound,
 }
 
 /// Where programs connect to [`Server::Windows`].
 pub const WINDOW_SERVER: &[u8] = b"/run/wayland-0";
 /// Where programs connect to [`Server::Bus`], as in Flatpak. Not where a program would put a bus of its own.
 pub const BUS: &[u8] = b"/run/flatpak/bus";
+/// Where programs connect to [`Server::Sound`], as in Flatpak.
+pub const SOUND_SERVER: &[u8] = b"/run/flatpak/pulse/native";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ListenerState {

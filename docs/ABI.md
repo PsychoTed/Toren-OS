@@ -813,7 +813,8 @@ nobody can ask, to apply the saved choice.
 tray's network icon says that there is no Wi-Fi.
 
 **Sound (ABI `sound-grant`).** With a sound service, the shell and the compositor get `sound`: SEND and GRANT to `sound-service`, not transferable
-([SOUND.md](SOUND.md), protocol 16). GRANT, because a stream begins with a shared object of the program's own. No app gets it.
+([SOUND.md](SOUND.md), protocol 16). GRANT, because a stream begins with a shared object of the program's own. No app gets it. The worker for
+installed apps gets it too (ABI `installed-apps-sound`), and gives those that ask for sound one that can only play.
 
 **Installed apps (ADR-0065).** Unless the image installs Toren, every start of an empty managed session's compositor
 also starts a worker that starts installed Linux programs: a process of the boot module `shell` without a console, which

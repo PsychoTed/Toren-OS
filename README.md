@@ -58,10 +58,10 @@ have both DOS and Linux names; USB keyboards and mice, SATA disks, some laptop t
 reading FAT, exFAT, ext4 and NTFS disks; built-in Wi-Fi on two laptops and a tablet, the ones where it has been tried; installing a Linux app from
 Flathub and using it; built-in sound on one laptop; and a [Raspberry Pi 5](docs/AARCH64.md) with the desktop, files and network.
 
-**Only tried in QEMU:** Windows programs with windows, through Wine, and their installers; USB network adapters (CDC-ECM); writing to NVMe disks;
+**Only tried in QEMU:** Windows programs with windows, through Wine, and their installers; sound from Linux and Windows programs; USB network adapters (CDC-ECM); writing to NVMe disks;
 updating an installed Toren. The drivers of Linux for many more network cards are there, but nobody has tried them.
 
-**Does not work yet:** graphics acceleration, sound for Linux and Windows programs, a lock screen, sleep, Bluetooth, and copy and paste
+**Does not work yet:** graphics acceleration, a lock screen, sleep, Bluetooth, and copy and paste
 between Toren's own apps. There is no web browser of our own; Chromium has run, but [is not recommended yet](docs/ROADMAP.md#left-before-daily-use).
 Without a Toren disk, files live in memory and are gone at restart. The machines that have been tried are in [docs/HARDWARE.md](docs/HARDWARE.md), and what comes next is in the
 [roadmap](docs/ROADMAP.md).

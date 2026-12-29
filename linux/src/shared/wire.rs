@@ -279,7 +279,7 @@ variants! {
         4 Owner(session: session, foreground: foreground) 5 DropInput 6 DropOutput 7 NoOwner
     }
     Address { 0 File(0: node) 1 Name(0: name) 2 Server(0: server) }
-    Server { 0 Windows 1 Bus }
+    Server { 0 Windows 1 Bus 2 Sound }
     Connect { 0 Done(0: connection) 1 Full(0: listener, 1: changes) }
     Target { 0 Process(0: pid) 1 Group(0: group) 2 Others 3 Thread(program: program, thread: thread) }
     Children { 0 Any 1 Process(0: pid) 2 Group(0: group) }

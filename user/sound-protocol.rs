@@ -15,6 +15,9 @@ pub const PLAY: u32 = 1;
 pub const VOLUME: u32 = 2;
 /// A [`Volume`]. Reply: empty.
 pub const SET_VOLUME: u32 = 3;
+/// Empty. Reply: empty, with a capability (SEND | GRANT) that may only play, for a program that the caller starts. Its streams
+/// count apart from others'. Only for who may do everything.
+pub const PLAYER: u32 = 4;
 
 pub const LINK_PROTOCOL: u16 = 17;
 pub const LINK_VERSION: u16 = 1;
@@ -38,6 +41,8 @@ pub const ERR_RIGHT: u32 = 4;
 pub mod rights {
     pub const PLAY: u64 = 1;
     pub const SET_VOLUME: u64 = 2;
+    /// In the badge of a [`PLAYER`](super::PLAYER), over its number. The kernel's numbers for apps do not have it.
+    pub const PLAYER: u64 = 1 << 63;
 
     pub fn allows(badge: u64, right: u64) -> bool {
         badge == 0 || badge & right != 0

@@ -1227,6 +1227,14 @@ fn windows() {
     assert_eq!(program.read(pipe, &mut buf).unwrap().unwrap().bytes, 0);
     Pipes::release(&mut program, pipe, End::Read);
     program.flush();
+    // That it reads what there was room for is no news.
+    assert_eq!(near.0.borrow_mut().send_to(&server, b"y", &[]), Ok(1));
+    near.0.borrow_mut().has_news(Server::Windows);
+    program.woken();
+    let read = program.read(connection.receive, &mut buf).unwrap();
+    assert_eq!(read.unwrap().bytes, 1);
+    program.flush();
+    assert!(!near.0.borrow_mut().has_news(Server::Windows));
     // Without room.
     let full = near
         .0

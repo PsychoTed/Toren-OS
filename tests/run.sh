@@ -280,6 +280,7 @@ driver-vm-wifi-lent-iommu-intel bios max,+svm,+npt 2 driver_vm_wifi_lent    rele
 driver-vm-sound-iommu-intel bios max,+svm,+npt 2 driver_vm_sound        release
 driver-vm-sound-iommu-amd  uefi max,+svm,+npt 2 driver_vm_sound        release
 driver-vm-sound-play-iommu-intel bios max,+svm,+npt 2 driver_vm_play_sound release
+driver-vm-sound-linux-iommu-intel uefi max,+svm,+npt 2 driver_vm_linux_sound release
 driver-vm-lend-sound-iommu-intel bios max,+svm,+npt 2 driver_vm_lend_sound cases
 driver-vm-refused-sound-no-iommu bios max,+svm,+npt 2 driver_vm_refused_sound cases
 "
@@ -345,7 +346,7 @@ make_iso() {
     [ "$value" = usb_net ] && { cp "$TEST_FETCH" "$dir/boot/user/fetch" && cp "$TEST_PACKAGES" "$dir/boot/user/packages" && cp "$TEST_SHELL" "$dir/boot/user/shell" || exit 2; }
     [[ "$value" = @(linux_shell|linux_wine|linux_windows|memory_full) ]] && cmdline="lang=en keymap=us"
     # The ordinary boot: the network service starts with the desktop's services.
-    [[ "$value" = @(usb_net|network_time|usb_log_save|driver_vm_usb|driver_vm_pci|driver_vm_attack*|driver_vm_sound|driver_vm_play_sound|driver_vm_wifi*) ]] && cmdline="lang=en keymap=us"
+    [[ "$value" = @(usb_net|network_time|usb_log_save|driver_vm_usb|driver_vm_pci|driver_vm_attack*|driver_vm_sound|driver_vm_play_sound|driver_vm_linux_sound|driver_vm_wifi*) ]] && cmdline="lang=en keymap=us"
     # tests/driver_vm_sound.py listens to the first step.
     [[ "$value" = @(driver_vm_sound|driver_vm_attack_sound) ]] && cmdline+=" sound-tone=5:1024,512"
     # What Linux says is in the hardware log, which this shows on the screen.
@@ -800,22 +801,24 @@ run_case_once() {
             -drive "if=none,id=tfs-disk,format=raw,file=$tfs_disk"
             -device virtio-blk-pci,bus=virtio-port,drive=tfs-disk,disable-legacy=on,disable-modern=off)
     fi
-    if [[ "$name" = @(linux-shell|linux-confine|linux-wine|linux-windows|linux-gtk) ]]; then
+    if [[ "$name" = @(linux-shell|linux-confine|linux-wine|linux-windows|linux-gtk|driver-vm-sound-linux-*) ]]; then
         # The files are already on the Toren partition: copying them there one by one takes minutes.
         local tfs_disk="$OUT/$name-disk.raw" pool="$OUT/$name-pool.raw" files="$LINUX_WINE"
         [[ "$name" = @(linux-shell|linux-confine) ]] && files="$LINUX_SHELL"
         [[ "$name" = linux-windows ]] && files="$LINUX_WINDOWS"
         [[ "$name" = linux-gtk ]] && files="$LINUX_GTK"
+        [[ "$name" = driver-vm-sound-linux-* ]] && files="$LINUX_SOUND"
         rm -f "$tfs_disk" "$pool"
         local blocks=32768 apps=()
         [ "$name" = linux-wine ] && blocks=81920
         [[ "$name" = @(linux-shell|linux-confine) ]] && apps=("TFS_LINUX_APPS=$PWD/$LINUX_APPS")
+        [[ "$name" = driver-vm-sound-linux-* ]] && apps=("TFS_LINUX_APPS=$PWD/$LINUX_SOUND_APPS")
         env "${apps[@]}" TFS_LINUX_BLOCKS=$blocks TFS_LINUX_FOLDER="$PWD/$files" TFS_LINUX_POOL="$PWD/$pool" cargo test --locked --quiet \
             --release --manifest-path user/Cargo.toml -p tfs-server write_linux_test_pool -- --ignored \
             > "$OUT/$name-pool.log" 2>&1 || return 1
         python3 -I tests/gpt_disk.py sealed "$tfs_disk" "$pool" || return 1
         rm -f "$pool"
-        devices=(-device pcie-root-port,id=virtio-port
+        devices+=(-device pcie-root-port,id=virtio-port
             -drive "if=none,id=tfs-disk,format=raw,file=$tfs_disk"
             -device virtio-blk-pci,bus=virtio-port,drive=tfs-disk,disable-legacy=on,disable-modern=off)
     fi
@@ -1111,7 +1114,7 @@ run_case_once() {
         input_pid=$!
     fi
     if [[ "$name" = driver-vm-sound-* ]]; then
-        timeout "$TIMEOUT" python3 -I tests/driver_vm_sound.py "$OUT/$name.mon" "$OUT/$name.log" $([[ "$name" != *-play-* ]] || echo play) >"$OUT/$name.input" 2>&1 &
+        timeout "$TIMEOUT" python3 -I tests/driver_vm_sound.py "$OUT/$name.mon" "$OUT/$name.log" $(grep -oE 'play|linux' <<< "$name") >"$OUT/$name.input" 2>&1 &
         input_pid=$!
     fi
     if [[ "$name" = network-time ]]; then
@@ -2158,6 +2161,30 @@ if grep -q '^linux-windows ' <<< "$selected"; then
     python3 -I tests/window_files.py "$LINUX_WINDOWS" "$OUT/linux-window" weston-simple-shm ||
         { echo "weston-simple-shm is missing (apt install weston)." >&2; exit 2; }
 fi
+# And for `driver-vm-sound-linux-*`: a program of PulseAudio, which is LGPL software and only run here, and the tone at another
+# rate than Toren's.
+LINUX_SOUND=$OUT/linux-sound-disk
+LINUX_SOUND_APPS=$OUT/linux-sound-apps
+if grep -q '^driver-vm-sound-linux-' <<< "$selected"; then
+    rm -rf "$LINUX_SOUND"
+    python3 -I tests/window_files.py "$LINUX_SOUND" paplay &&
+        python3 -I tools/driver-vm/sound-tone.py write "$LINUX_SOUND/tone.wav" 6 44100 ||
+        { echo "paplay is missing (apt install pulseaudio-utils)." >&2; exit 2; }
+    # Two apps with it, as `apps install` leaves them. Only one asks for sound.
+    rm -rf "$LINUX_SOUND_APPS"
+    runtime=$LINUX_SOUND_APPS/runtimes/org.example.Platform/1/1/files
+    mkdir -p "$runtime/lib"
+    cp -r "$LINUX_SOUND/lib/." "$LINUX_SOUND/usr/lib/." "$runtime/lib"
+    cp -r "$LINUX_SOUND/lib64" "$runtime/lib64"
+    for app in loud silent; do
+        folder=$LINUX_SOUND_APPS/linux/org.example.$app/1
+        mkdir -p "$folder/files/bin"
+        cp "$LINUX_SOUND/bin/paplay" "$folder/files/bin"
+        cp "$LINUX_SOUND/tone.wav" "$folder/files"
+        printf '[Application]\nname=org.example.%s\nruntime=org.example.Platform/x86_64/1\ncommand=paplay\n[Context]\nsockets=wayland;%s\n' \
+            "$app" "$([ "$app" = silent ] || echo 'pulseaudio;')" > "$folder/metadata"
+    done
+fi
 # And for `linux-gtk`: a program with this system's GTK 4, which is LGPL software and only run here, and its terminal `foot`
 # with a program to run in it.
 LINUX_GTK=$OUT/linux-gtk-disk
@@ -2224,7 +2251,7 @@ run_case() {
 }
 
 export -f run_case_once run_case update_file_case install_by_hand_case tfs_recovery_check extra_boot installed_sum same_files update_check menu_of new_system new_selector
-export ISO_ROOT TFS_RECOVERY SIGN_UPDATE UPDATE_KEYS TEST_UPDATER LINUX_PROGRAMS LINUX_DISK LINUX_SHELL LINUX_APPS LINUX_WINE LINUX_WINDOWS LINUX_GTK OUT TIMEOUT OVMF ISO KERNEL KERNEL_SELFTEST KERNEL_CASES SELFTESTS VIRTUAL_GUEST VIRTUAL_GUEST_ACCEL
+export ISO_ROOT TFS_RECOVERY SIGN_UPDATE UPDATE_KEYS TEST_UPDATER LINUX_PROGRAMS LINUX_DISK LINUX_SHELL LINUX_APPS LINUX_WINE LINUX_WINDOWS LINUX_GTK LINUX_SOUND LINUX_SOUND_APPS OUT TIMEOUT OVMF ISO KERNEL KERNEL_SELFTEST KERNEL_CASES SELFTESTS VIRTUAL_GUEST VIRTUAL_GUEST_ACCEL
 # Keep the timer and 20-vCPU parking cases away from the parallel batch.
 # DOS-192: the parking case has aborted in QEMU's host RAM code under load.
 # Keep the vCPU count and accelerator, and propagate any repeat abort.

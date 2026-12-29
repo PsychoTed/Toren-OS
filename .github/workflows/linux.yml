@@ -1,5 +1,6 @@
 # The Linux personality library (linux/): real Linux programs run through it on the CI host.
-# And linux/wayland, which shows the windows of such programs, and linux/bus, where they find each other.
+# And linux/wayland, which shows the windows of such programs, linux/bus, where they find each other, and linux/pulse, which
+# plays their sound.
 name: linux
 
 on:
@@ -39,7 +40,9 @@ jobs:
           rustup target add x86_64-unknown-linux-musl x86_64-pc-windows-msvc
       - uses: ./.github/actions/apt-packages
         with:
-          packages: busybox-static dbus-bin dbus-daemon fonts-dejavu-core foot libglib2.0-bin weston wine64
+          packages: >-
+            busybox-static dbus-bin dbus-daemon fonts-dejavu-core foot libglib2.0-bin weston wine64
+            alsa-utils gstreamer1.0-plugins-good gstreamer1.0-pulseaudio gstreamer1.0-tools libasound2-plugins pulseaudio pulseaudio-utils
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo clippy --locked --target x86_64-unknown-none -- -D warnings
@@ -58,6 +61,15 @@ jobs:
           cargo test --locked
       - name: Bus library
         working-directory: linux/bus
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --locked --target x86_64-unknown-none -- -D warnings
+          cargo test --locked
+      - name: Sound library
+        working-directory: linux/pulse
+        env:
+          PROPTEST_CASES: "2048"
         run: |
           cargo fmt --check
           cargo clippy --locked --all-targets -- -D warnings

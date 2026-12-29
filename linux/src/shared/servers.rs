@@ -26,6 +26,8 @@ struct Known {
     connection: Connection,
     /// The pipes' counts of changes when [`Group::has_news`] looked.
     seen: (u64, u64),
+    /// There was no room for all that the server sent last: it waits for the program to read.
+    is_full: bool,
 }
 
 /// A connection of a program to a server. Give it back with [`Group::disconnect`].
@@ -79,7 +81,8 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                 pipes.state(known.connection.receive).reader_changes,
                 pipes.state(known.connection.send).writer_changes,
             );
-            news |= now != known.seen;
+            // That a program reads matters only then, and it does so after each answer.
+            news |= now.0 != known.seen.0 || known.is_full && now.1 != known.seen.1;
             known.seen = now;
         }
         news
@@ -104,6 +107,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             server,
             connection: connection.clone(),
             seen: (0, 0),
+            is_full: false,
         });
         Some(Served(connection))
     }
@@ -178,7 +182,12 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             holds.into_iter().for_each(|hold| self.release(hold));
         }
         self.touched.push(Touched::Pipe(program.0.send));
-        Ok(sent?.unwrap_or(0))
+        let len = sent?.unwrap_or(0);
+        let mut programs = self.servers.programs.iter_mut();
+        if let Some(known) = programs.find(|known| known.connection == program.0) {
+            known.is_full = len < data.len();
+        }
+        Ok(len)
     }
 
     /// A file in memory with this text and a zero after it, which nobody can change. Held until
