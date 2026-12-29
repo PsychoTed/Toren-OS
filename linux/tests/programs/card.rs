@@ -106,10 +106,10 @@ fn submit(
     let flags = 4 | if fence { 2 } else { 0 };
     let mut words = [0; 16];
     words[..4].copy_from_slice(&[flags, commands.len() as u32 * 4, low(at), high(at)]);
-    (words[8], words[9]) = (u32::MAX, timeline);
+    (words[7], words[8]) = (u32::MAX, timeline);
     match ask(card, 0x42, &mut words) {
         // SAFETY: the descriptor is new.
-        0 if fence => Ok(Some(unsafe { File::from_raw_fd(words[8] as i32) })),
+        0 if fence => Ok(Some(unsafe { File::from_raw_fd(words[7] as i32) })),
         0 => Ok(None),
         e => Err(e),
     }

@@ -317,12 +317,12 @@ impl Process {
         fields: &mut Fields,
     ) -> Result<(), Errno> {
         let flags = fields.u32(0);
-        let has_sync_objects = fields.u32(44) != 0 || fields.u32(48) != 0;
+        let has_sync_objects = fields.u32(40) != 0 || fields.u32(44) != 0;
         if flags & !(EXECBUF_FENCE_FD_OUT | EXECBUF_RING_IDX) != 0 || has_sync_objects {
             return Err(Errno::EINVAL);
         }
         let timeline = if flags & EXECBUF_RING_IDX != 0 {
-            fields.u32(36)
+            fields.u32(32)
         } else {
             0
         };
@@ -334,7 +334,7 @@ impl Process {
         }
         if let Some(counter) = self.submit(host, card, timeline, &commands, fence)? {
             let fd = self.open_new(host, Object::Fence(counter), raw::O_CLOEXEC, false)?;
-            fields.set(32, &int(fd).to_le_bytes());
+            fields.set(28, &int(fd).to_le_bytes());
         }
         Ok(())
     }
