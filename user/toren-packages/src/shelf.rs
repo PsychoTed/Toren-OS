@@ -62,7 +62,7 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
             }
             let manifest = Manifest::new(app.manifest);
             let (mut size, mut download) = (app.installed, app.download);
-            for part in extensions(manifest) {
+            for part in extensions(id, manifest) {
                 let name = part.name.strip_prefix("runtime/").unwrap_or_default();
                 if let Some((more, packed)) = runtimes.get(name) {
                     size = size.saturating_add(*more);
