@@ -702,7 +702,7 @@ impl<D: BlockDevice> Service<D> {
                 let len = u32::from_le_bytes(fields.take()?) as usize;
                 fields.end()?;
                 let len = len.min(out.len());
-                self.read_file(node, offset, &mut out[..len])
+                self.read_for(id, node, offset, &mut out[..len])
             }
             TREE_READ_LINK => {
                 fields.end()?;
