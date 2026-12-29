@@ -499,6 +499,8 @@ impl Vm {
             // Also when it is elsewhere now: it could be moved between two turns.
             crate::sched::stay_on(1);
         }
+        // What a guest does is no more to be trusted on the other thread of a core than on this one.
+        crate::sched::stay_alone();
         let mut answer = Some(answer);
         loop {
             if self.stop.stopped.load(Ordering::SeqCst) {

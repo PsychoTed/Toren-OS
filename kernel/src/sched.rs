@@ -42,12 +42,21 @@
 //! are ordinary threads until the next window, so none of them can take a core from everybody else. Only the kernel makes a thread
 //! urgent. The other classes of ADR-0018 (fixed priorities as a capability, inheritance) do not exist yet.
 
+//! **Two threads of one core** (SMT, DOS-267, ADR-0075) share its caches and predictors, so what runs on both at the same time must
+//! belong together, as far as the user has chosen ([`Threads`]). Every thread has a [`Group`]: its process, or itself while it runs a guest. With
+//! `Guard` all programs that have not locked themselves in are one group. Under the scheduler's lock,
+//! the threads that are `current` on CPUs of one core are always of one group, apart from kernel threads, which go with
+//! any. A CPU that finds nothing of the group idles. So that nobody waits for ever, a group that has had the core for
+//! [`TURN_NS`] gives way when a CPU's turn comes to a thread of another one: the CPU asks for the core (`Core::wanted`), and
+//! the others leave it first. A CPU whose core has one thread never gets here.
+
 use crate::arch::{self, context};
+use crate::cpu::Threads;
 use crate::mm;
 use crate::sync;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 
 /// Stackstorlek för kärntrådar (sidor à 4 KiB).
 pub const STACK_PAGES: u64 = 4;
@@ -64,6 +73,28 @@ const FREE: u64 = u64::MAX;
 const URGENT_NS: u64 = 10_000_000;
 const WINDOW_NS: u64 = 40_000_000;
 const NONE: usize = usize::MAX;
+/// How long a group has a core before another may ask for it: a little less than a tick, so that the first tick after a
+/// change is not too early by a hair.
+const TURN_NS: u64 = 8_000_000;
+
+/// Whom a thread may share a core with: the same group, and [`ANYONE`].
+type Group = u64;
+/// A kernel thread, also an idle one.
+const ANYONE: Group = 0;
+/// All programs that need no guard, with [`Threads::Guard`].
+const COMMON: Group = 1 << 61;
+/// With a thread's id: no other thread is in it.
+const ALONE: Group = 1 << 63;
+
+/// What the CPUs of a core agree on. Kept at the lowest of them.
+#[derive(Clone, Copy)]
+struct Core {
+    /// The last group other than [`ANYONE`] that ran, and since when.
+    group: Group,
+    since: u64,
+    /// The CPU that waits for the others to leave, and the group that it waits with.
+    wanted: Option<(usize, Group)>,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum State {
@@ -148,6 +179,9 @@ struct Thread {
     /// returns at once (no lost wake-up).
     wake_pending: bool,
     urgent: Option<Urgent>,
+    /// Its group when all are kept apart, and whether it keeps it with [`Threads::Guard`] ([`group_of`]).
+    group: Group,
+    guarded: bool,
 }
 
 /// What an urgent thread has used of its right to go first.
@@ -203,6 +237,8 @@ impl Thread {
             fpu: None,
             wake_pending: false,
             urgent: None,
+            group: ANYONE,
+            guarded: false,
         }
     }
 }
@@ -251,6 +287,7 @@ struct Global {
     lock: AtomicBool,
     sched: core::cell::UnsafeCell<Sched>,
     cpus: core::cell::UnsafeCell<[Cpu; MAX_CPUS]>,
+    cores: core::cell::UnsafeCell<[Core; MAX_CPUS]>,
 }
 
 // SAFETY: allt nås bara med `lock` tagen och avbrott avstängda.
@@ -272,6 +309,7 @@ static G: Global = Global {
         switches: 0,
     }),
     cpus: core::cell::UnsafeCell::new([Cpu { current: NONE, prev: NONE, cursor: 0, idle: NONE }; MAX_CPUS]),
+    cores: core::cell::UnsafeCell::new([Core { group: ANYONE, since: 0, wanted: None }; MAX_CPUS]),
 };
 static STARTED: AtomicBool = AtomicBool::new(false);
 /// Trådar som tagits ur tabellen men vars stack inte frigjorts än (`reap`
@@ -680,6 +718,8 @@ fn spawn_boxed(
     t.space = space;
     t.fpu = fpu;
     if let Some((p, start)) = process {
+        t.group = p.id;
+        t.guarded = p.locked_in();
         t.process = Some(p);
         t.user_start = Some(start);
     }
@@ -735,6 +775,21 @@ pub fn stay_on(cpu: usize) {
         s.at(current).pinned = Some(cpu);
     });
     while arch::cpu_index() != cpu {
+        yield_now();
+    }
+}
+
+/// From now on the current thread shares its core with no other: a guest runs in it. When this returns, none does.
+#[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+pub fn stay_alone() {
+    let changed = with(|s, c| {
+        let t = s.at(c[arch::cpu_index()].current);
+        let group = ALONE | t.id;
+        t.guarded = true;
+        core::mem::replace(&mut t.group, group) != group
+    });
+    if changed {
+        // The next one to run is chosen by the new rule, so this thread goes on only when it has the core.
         yield_now();
     }
 }
@@ -836,7 +891,8 @@ fn wake_found(find: impl FnOnce(&Sched) -> Option<usize>) {
     let kick = with(|s, c| {
         let i = find(s)?;
         let pinned = s.at(i).pinned;
-        wake_thread(s, i).then(|| idle_cpu_for(s, c, pinned).or_else(|| cpu_to_take(s, c, i))).flatten()
+        let group = group_of(s.at(i));
+        wake_thread(s, i).then(|| idle_cpu_for(s, c, pinned, group).or_else(|| cpu_to_take(s, c, i))).flatten()
     });
     if let Some(cpu) = kick {
         arch::smp::kick(cpu);
@@ -946,13 +1002,107 @@ fn wake_thread(s: &mut Sched, i: usize) -> bool {
 /// at its next timer tick, up to 10 ms later (found by the IPC round-trip
 /// measurement, 0.5 step 5). A busy core picks the thread at its next tick
 /// as before (round robin). Under the scheduler lock.
-fn idle_cpu_for(s: &Sched, c: &[Cpu; MAX_CPUS], pinned: Option<usize>) -> Option<usize> {
+///
+/// First one whose core has room for `group`. Otherwise one that can ask for its core, but not one that shares it with this CPU:
+/// whoever wakes a thread mostly waits for it next, and leaves the core by itself.
+fn idle_cpu_for(s: &Sched, c: &[Cpu; MAX_CPUS], pinned: Option<usize>, group: Group) -> Option<usize> {
     let me = arch::cpu_index();
     let idle = |i: usize| i != me && c[i].current != NONE && s.live()[c[i].current].as_ref().is_some_and(|t| t.idle_for == Some(i));
     match pinned {
         Some(p) => (p < MAX_CPUS && idle(p)).then_some(p),
-        None => (0..MAX_CPUS).find(|&i| idle(i)),
+        None => {
+            let idle = |i: usize| idle(i) && !rests(i);
+            let room = |&i: &usize| idle(i) && (group == ANYONE || matches!(held(s, c, i), ANYONE) || held(s, c, i) == group);
+            let other_core = |&i: &usize| idle(i) && siblings_apart(me) >> i & 1 == 0;
+            (0..MAX_CPUS).find(room).or_else(|| (0..MAX_CPUS).find(other_core))
+        }
     }
+}
+
+/// What the user has chosen. Changed under the scheduler's lock.
+static SHARING: AtomicU8 = AtomicU8::new(Threads::Guard as u8);
+
+pub fn sharing() -> Threads {
+    Threads::from_number(SHARING.load(Ordering::Relaxed).into()).unwrap_or(Threads::One)
+}
+
+/// Before the other CPUs start.
+pub fn start_sharing(how: Threads) {
+    SHARING.store(how as u8, Ordering::Relaxed);
+}
+
+/// From now on the threads of a core share it like this. When it returns true, that holds on every core.
+#[cfg(feature = "selftest")]
+pub fn set_sharing(how: Threads) -> bool {
+    with(|_, c| {
+        SHARING.store(how as u8, Ordering::Relaxed);
+        for cpu in 0..MAX_CPUS {
+            // SAFETY: under the lock with interrupts off, one at a time.
+            unsafe { (*G.cores.get())[cpu] = Core { group: ANYONE, since: 0, wanted: None } };
+            #[cfg(target_arch = "x86_64")]
+            arch::smp::forget_user_domain(cpu);
+            if cpu != arch::cpu_index() && c[cpu].current != NONE {
+                arch::smp::kick(cpu);
+            }
+        }
+    });
+    let deadline = arch::monotonic_ns() + 1_000_000_000;
+    loop {
+        yield_now();
+        let holds = with(|s, c| {
+            (0..MAX_CPUS).filter(|&i| c[i].current != NONE).all(|i| {
+                let Some(t) = s.live()[c[i].current].as_ref() else { return true };
+                let (group, held) = (group_of(t), held(s, c, i));
+                let fits = group == ANYONE || held == ANYONE || group == held;
+                fits && (!rests(i) || t.pinned == Some(i) || t.idle_for.is_some())
+            })
+        });
+        if holds || arch::monotonic_ns() > deadline {
+            return holds;
+        }
+        sleep_ms(1);
+    }
+}
+
+/// `cpu` is not the first thread of its core, and only one works. It still takes interrupts, and runs what is pinned to it: no program.
+fn rests(cpu: usize) -> bool {
+    sharing() == Threads::One && arch::smp::siblings(cpu) & ((1 << cpu) - 1) != 0
+}
+
+/// How many CPUs rest because of the choice.
+pub fn resting_count() -> usize {
+    (0..MAX_CPUS).filter(|&cpu| rests(cpu)).count()
+}
+
+/// The CPUs that share a core with `cpu`, where it matters what runs on them.
+fn siblings_apart(cpu: usize) -> u16 {
+    if matches!(sharing(), Threads::Apart | Threads::Guard) { arch::smp::siblings(cpu) } else { 0 }
+}
+
+fn group_of(t: &Thread) -> Group {
+    if t.group == ANYONE || t.guarded || sharing() != Threads::Guard { t.group } else { COMMON }
+}
+
+/// The current process has locked itself in, with this thread as its only one.
+pub fn guard_current() {
+    with(|s, c| s.at(c[arch::cpu_index()].current).guarded = true);
+    // Its core may have others on it.
+    yield_now();
+}
+
+/// The CPUs in `mask`.
+fn each(mask: u16) -> impl Iterator<Item = usize> {
+    (0..MAX_CPUS).filter(move |i| mask >> i & 1 != 0)
+}
+
+/// The group that runs on the other CPUs of `cpu`'s core. They never have two.
+fn held(s: &Sched, c: &[Cpu; MAX_CPUS], cpu: usize) -> Group {
+    each(siblings_apart(cpu))
+        .filter(|&i| c[i].current != NONE)
+        .filter_map(|i| s.live()[c[i].current].as_ref())
+        .map(|t| group_of(t))
+        .find(|&group| group != ANYONE)
+        .unwrap_or(ANYONE)
 }
 
 /// The core that an urgent thread takes from an ordinary one, when none is idle: the one where it ran last, if it can. This core too: its
@@ -964,7 +1114,7 @@ fn cpu_to_take(s: &Sched, c: &[Cpu; MAX_CPUS], i: usize) -> Option<usize> {
     }
     let ordinary = |cpu: &usize| {
         let current = c[*cpu].current;
-        thread.pinned.is_none_or(|p| p == *cpu) && current != NONE && s.live()[current].as_ref().is_some_and(|t| t.urgent.is_none())
+        thread.pinned.map_or(!rests(*cpu), |p| p == *cpu) && current != NONE && s.live()[current].as_ref().is_some_and(|t| t.urgent.is_none())
     };
     Some(thread.cpu).filter(ordinary).or_else(|| (0..MAX_CPUS).find(ordinary))
 }
@@ -1061,7 +1211,8 @@ fn schedule_locked() {
         s.set_state(cur, State::Ready);
     }
     let current_id = s.at(cur).id;
-    let runnable = |t: &Thread| (!t.on_cpu || t.id == current_id) && t.pinned.is_none_or(|p| p == me);
+    let rests = rests(me);
+    let runnable = |t: &Thread| (!t.on_cpu || t.id == current_id) && t.pinned.map_or(!rests, |p| p == me);
     // Round robin: nästa redo tråd efter den som den här kärnan valde
     // senast (egen markör per kärna), den egna
     // tomgångstråden sist.
@@ -1076,6 +1227,8 @@ fn schedule_locked() {
         None
     };
     let next = s.first_ready(after, s.used, runnable).or_else(|| s.first_ready(0, after.min(s.used), runnable));
+    let siblings = siblings_apart(me);
+    let (first, next) = if siblings == 0 { (first, next) } else { share_core(s, c, me, siblings, current_id, first, next) };
     let next = match next {
         // The others go on in their order afterwards.
         _ if let Some(i) = first => i,
@@ -1086,6 +1239,9 @@ fn schedule_locked() {
         None if c[me].idle != NONE => c[me].idle,
         None => cur,
     };
+    if siblings != 0 {
+        take_core(s, c, me, siblings, cur, next);
+    }
     s.set_state(next, State::Running);
     let next_t = s.at(next);
     next_t.on_cpu = true;
@@ -1147,6 +1303,128 @@ fn schedule_locked() {
     // SAFETY: direkt efter bytet tillbaka, med värdet tråden själv sparade.
     unsafe { sync::restore_after_switch(irq) };
     finish_switch();
+}
+
+/// The state of the core that `cpu` belongs to. Under the scheduler's lock.
+#[allow(clippy::mut_from_ref)]
+fn core_of(cpu: usize, siblings: u16) -> &'static mut Core {
+    let lowest = cpu.min(siblings.trailing_zeros() as usize);
+    // SAFETY: the caller holds the lock with interrupts off, and keeps one at a time.
+    unsafe { &mut (*G.cores.get())[lowest] }
+}
+
+/// `first` (an urgent thread) and `next` (the one whose turn it is) were chosen for CPU `me` without looking at its core.
+/// Returns what may run beside the others: the same, or something that goes with them. A thread that is passed over
+/// keeps its place in the order, since only the one whose turn it is moves the cursor. Either it is the next one here when
+/// the core may change hands, or another CPU has taken it.
+#[inline(never)]
+fn share_core(
+    s: &Sched, c: &mut [Cpu; MAX_CPUS], me: usize, siblings: u16, current: u64, first: Option<usize>, next: Option<usize>,
+) -> (Option<usize>, Option<usize>) {
+    let core = core_of(me, siblings);
+    if core.wanted.is_some_and(|(cpu, _)| cpu == me) {
+        core.wanted = None;
+    }
+    let held = held(s, c, me);
+    let group = |i: usize| s.live()[i].as_ref().map_or(ANYONE, |t| group_of(t));
+    let fits = |core: &Core, g: Group| {
+        g == ANYONE
+            || match core.wanted {
+                Some((_, wanted)) => held == ANYONE && g == wanted,
+                None => held == ANYONE || held == g,
+            }
+    };
+    let Some(choice) = first.or(next) else { return (None, None) };
+    if fits(core, group(choice)) {
+        return (first, next);
+    }
+    if core.wanted.is_none() {
+        let now = arch::monotonic_ns();
+        let urgent = each(siblings)
+            .filter(|&i| c[i].current != NONE)
+            .any(|i| s.live()[c[i].current].as_ref().is_some_and(|t| t.urgent.is_some_and(|u| u.may(now))));
+        if !urgent && (first.is_some() || now.saturating_sub(core.since) >= TURN_NS) {
+            core.wanted = Some((me, group(choice)));
+            each(siblings).filter(|&i| c[i].current != c[i].idle).for_each(arch::smp::kick);
+        }
+    }
+    let after = (c[me].cursor + 1).min(s.used);
+    let may = |t: &Thread| (!t.on_cpu || t.id == current) && t.pinned.is_none_or(|p| p == me) && fits(core, group_of(t));
+    // As `first`, so that the cursor stays.
+    (s.first_ready(after, s.used, may).or_else(|| s.first_ready(0, after, may)), None)
+}
+
+/// How often a thread came to a core beside another of its group, and beside one of another group: never.
+#[cfg(feature = "selftest")]
+static SHARED: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "selftest")]
+static SHARED_WRONGLY: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "selftest")]
+static HANDED_OVER: AtomicU64 = AtomicU64::new(0);
+
+/// Threads that came to a core beside one of their group, beside one of another, and changes of a core's group.
+#[cfg(feature = "selftest")]
+pub fn core_counts() -> [u64; 3] {
+    [&SHARED, &SHARED_WRONGLY, &HANDED_OVER].map(|n| n.load(Ordering::Relaxed))
+}
+
+/// The current thread belongs to `group` from now on, which is no process's.
+#[cfg(feature = "selftest")]
+pub fn join_test_group(group: u32, guarded: bool) {
+    let group = 1 << 60 | u64::from(group);
+    with(|s, c| {
+        let t = s.at(c[arch::cpu_index()].current);
+        (t.group, t.guarded) = (group, guarded);
+    });
+    yield_now();
+}
+
+/// CPU `me` is about to switch from `cur` to `next`, which `share_core` has let through.
+#[inline(never)]
+fn take_core(s: &Sched, c: &[Cpu; MAX_CPUS], me: usize, siblings: u16, cur: usize, next: usize) {
+    let group = |i: usize| s.live()[i].as_ref().map_or(ANYONE, |t| group_of(t));
+    let (old, new) = (group(cur), group(next));
+    #[cfg(feature = "selftest")]
+    {
+        let held = held(s, c, me);
+        if new != ANYONE && held != ANYONE {
+            (if new == held { &SHARED } else { &SHARED_WRONGLY }).fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let core = core_of(me, siblings);
+    if new != ANYONE {
+        if core.wanted.is_some_and(|(_, wanted)| wanted == new) {
+            core.wanted = None;
+        }
+        if core.group != new {
+            (core.group, core.since) = (new, arch::monotonic_ns());
+            #[cfg(feature = "selftest")]
+            HANDED_OVER.fetch_add(1, Ordering::Relaxed);
+            // The core's CPUs may share their branch predictors: what the last group left in them is there for each.
+            #[cfg(target_arch = "x86_64")]
+            each(siblings | 1 << me).for_each(arch::smp::forget_user_domain);
+        }
+    }
+    match core.wanted {
+        // It waits for this CPU, perhaps as the last one.
+        Some((cpu, _)) if cpu != me && new == ANYONE => arch::smp::kick(cpu),
+        Some(_) => {}
+        // The others may have idled only because of what ran here.
+        None if old != new => {
+            let core = if new != ANYONE { new } else { held(s, c, me) };
+            let (cur, next) = (s.ids[cur], s.ids[next]);
+            for i in each(siblings).filter(|&i| c[i].current != NONE && c[i].current == c[i].idle) {
+                let may = |t: &Thread| {
+                    t.id != next && (!t.on_cpu || t.id == cur) && t.pinned.is_none_or(|p| p == i)
+                        && (group_of(t) == ANYONE || core == ANYONE || group_of(t) == core)
+                };
+                if s.first_ready(0, s.used, may).is_some() {
+                    arch::smp::kick(i);
+                }
+            }
+        }
+        None => {}
+    }
 }
 
 /// Byt sidtabellsrot om den nya tråden kör i en annan adressrymd. Under

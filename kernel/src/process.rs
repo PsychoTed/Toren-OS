@@ -222,6 +222,8 @@ pub fn give_up_syscalls(mask: u64) -> Result<(), ()> {
             slot.store(now, Ordering::Relaxed);
         }
     });
+    // It is about to run what it trusts least, such as a web page.
+    crate::sched::guard_current();
     Ok(())
 }
 
@@ -417,6 +419,11 @@ impl Process {
     }
 
     /// The personality the process was created with (never changes).
+    /// It has given up system calls for good, or is a copy of one that had.
+    pub fn locked_in(&self) -> bool {
+        self.given_up.load(Ordering::Relaxed) != 0
+    }
+
     pub fn personality(&self) -> Personality {
         self.personality
     }

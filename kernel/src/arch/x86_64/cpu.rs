@@ -220,8 +220,8 @@ pub(crate) fn has_pcid() -> bool {
 
 /// Before a guest runs: empties the L1 data cache of whatever this CPU has worked with, where the processor
 /// lets a guest read it (L1TF, CVE-2018-3646). The same command clears the buffers that `VERW` does.
-/// The other hardware thread of the core could fill it again, so it rests on processors that leak (`threads_leak`),
-/// unless the user has chosen otherwise.
+/// The other hardware thread of the core could fill it again, so it rests or runs no program (`sched::stay_alone`), unless the
+/// user has chosen `threads=shared`.
 #[cfg(feature = "hypervisor")]
 pub(crate) fn flush_before_guest() {
     const IA32_FLUSH_CMD: u32 = 0x10b;
