@@ -423,8 +423,7 @@ impl Sched {
     /// Lägg in en tråd på en ledig plats. Ingen allokering.
     fn insert(&mut self, mut t: Box<Thread>) -> Result<(u64, usize), Box<Thread>> {
         let ordinary = t.process.as_ref().is_some_and(|p| p.account() == mm::frame::Account::Apps);
-        let places = self.slots.len() - RESERVED;
-        if ordinary && (self.count >= places || family(&t) >= places * 3 / 4) {
+        if ordinary && !has_room(self.slots.len(), self.count, family(&t)) {
             return Err(t);
         }
         let Some(i) = self.ids.iter().position(|&id| id == FREE) else { return Err(t) };
@@ -442,6 +441,18 @@ impl Sched {
 }
 
 /// How many threads there are in the process of `t` and its copies.
+/// Whether a program can have one more thread, with `places` in the table and `count` of them used, `family` by itself and its copies.
+/// One cannot take them all: with a quarter left the user can still start another, such as the one that ends it.
+const fn has_room(places: usize, count: usize, family: usize) -> bool {
+    let places = places - RESERVED;
+    count < places && family < places * 3 / 4
+}
+
+const _: () = {
+    assert!(has_room(FEWEST, 447, 335) && !has_room(FEWEST, 448, 0) && !has_room(FEWEST, 336, 336));
+    assert!(has_room(MOST, 8127, 6095) && !has_room(MOST, 8128, 0) && !has_room(MOST, 6096, 6096));
+};
+
 fn family(t: &Thread) -> usize {
     t.process.as_ref().map_or(0, |p| p.family.load(Ordering::Relaxed) as usize)
 }
