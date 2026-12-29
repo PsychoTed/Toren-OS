@@ -173,7 +173,9 @@ fn launch(module: &'static crate::limine::Module, endpoints: &Endpoints) -> Resu
     let desktop = Grant { name: DESKTOP_CAP, object: Object::Endpoint(endpoints.desktop.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
     let read = Grant { name: READ_CAP, object: Object::Endpoint(endpoints.read.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
     let import = Grant { name: IMPORT_CAP, object: Object::Endpoint(endpoints.import.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
-    let mut grants = alloc::vec::Vec::from([serve, desktop, read, import, files]);
+    // It alone changes the protection while the computer runs: it is the one that asks for the password.
+    let protection = Grant { name: "protection", object: Object::Protection, rights: rights::SEND, under: None, flags: 0 };
+    let mut grants = alloc::vec::Vec::from([serve, desktop, read, import, files, protection]);
     grants.extend(crate::fs::boot_conf_grant());
     crate::programs::start_module(module, "", &grants).map_err(Error::Start)
 }

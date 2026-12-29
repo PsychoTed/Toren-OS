@@ -5,6 +5,7 @@ use crate::card;
 use crate::icons::icon;
 use crate::{display, display::Display, export, ids};
 use crate::{locale, locale::Locale, logs::Logs, network, network::Network, time, time::Time};
+use crate::{protections, security, security::Security};
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec;
@@ -45,6 +46,7 @@ pub enum Msg {
     Time(time::Msg),
     Locale(locale::Msg),
     Network(network::Msg),
+    Security(security::Msg),
     Picked(Result<PickedFile, PickError>),
 }
 
@@ -55,6 +57,7 @@ pub enum Section {
     Time,
     Locale,
     Network,
+    Security,
     Logs,
 }
 
@@ -89,6 +92,7 @@ pub enum Status {
     /// About the theme or file with this name, unless empty.
     Good(MsgId, String),
     Failed(MsgId, String),
+    Warning(MsgId),
 }
 
 /// What the open file dialog is for.
@@ -113,6 +117,8 @@ pub struct Page<L, W, G> {
     locale: Option<Locale<G>>,
     /// Also from the log worker.
     network: Option<Network<G>>,
+    /// Also from the log worker.
+    security: Option<Security<G>>,
     /// `None` without the import worker: then the page only exports.
     worker: Option<W>,
     /// A job is running. The buttons stay on, so that they keep the focus.
@@ -140,7 +146,7 @@ where
         display: Option<Display<W>>,
         time: Option<Time<G>>,
         locale: Option<Locale<G>>,
-        network: Option<Network<G>>,
+        (network, security): (Option<Network<G>>, Option<Security<G>>),
         logs: Option<G>,
     ) -> Self {
         let mut page = Self {
@@ -151,6 +157,7 @@ where
             time,
             locale,
             network,
+            security,
             worker,
             busy: false,
             listing: false,
@@ -250,6 +257,9 @@ where
         if self.network.is_some() {
             pages.push((Section::Network, ids::NETWORK));
         }
+        if self.security.is_some() {
+            pages.push((Section::Security, ids::SECURITY));
+        }
         if self.logs.is_some() {
             pages.push((Section::Logs, ids::LOGS));
         }
@@ -312,7 +322,7 @@ where
     }
 }
 
-fn heading<'a>(id: MsgId) -> Element<'a, Msg> {
+pub fn heading<'a>(id: MsgId) -> Element<'a, Msg> {
     label(Text::id(id))
         .align(Align::Start)
         .color(Role::TextBright)
@@ -320,7 +330,7 @@ fn heading<'a>(id: MsgId) -> Element<'a, Msg> {
 }
 
 /// One line of a panel: what it does, and more about it below.
-fn line<'a>(name: MsgId, more: MsgId, press: Msg) -> Element<'a, Msg> {
+pub fn line<'a>(name: MsgId, more: MsgId, press: Msg) -> Element<'a, Msg> {
     button(Text::id(name))
         .detail(Text::id(more))
         .flat()
@@ -379,7 +389,8 @@ where
             || self.logs.as_ref().is_some_and(Logs::busy)
             || self.time.as_ref().is_some_and(Time::busy)
             || self.locale.as_ref().is_some_and(Locale::busy)
-            || self.network.as_ref().is_some_and(Network::busy);
+            || self.network.as_ref().is_some_and(|n| n.wishes.busy())
+            || self.security.as_ref().is_some_and(|s| s.wishes.busy());
         let mut timers = Vec::new();
         if asked {
             timers.push(every("worker", POLL, Msg::Poll));
@@ -387,6 +398,14 @@ where
         if self.section == Section::Display {
             let tick = Msg::Display(display::Msg::Tick);
             timers.push(every("scale", Duration::from_secs(1), tick));
+        }
+        if self.network.as_ref().is_some_and(|n| n.wishes.waits()) {
+            let tick = Msg::Network(network::Msg::Tick);
+            timers.push(every("network", protections::TICK, tick));
+        }
+        if self.security.as_ref().is_some_and(Security::waits) {
+            let tick = Msg::Security(security::Msg::Tick);
+            timers.push(every("security", protections::TICK, tick));
         }
         if self.section == Section::Time {
             let tick = Msg::Time(time::Msg::Tick);
@@ -426,6 +445,11 @@ where
                 {
                     network.update(network::Msg::Open);
                 }
+                if section == Section::Security
+                    && let Some(security) = &mut self.security
+                {
+                    security.update(security::Msg::Open);
+                }
             }
             Msg::Enter => {
                 if self.section == Section::Time {
@@ -458,6 +482,11 @@ where
                     network.update(message);
                 }
             }
+            Msg::Security(message) => {
+                if let Some(security) = &mut self.security {
+                    security.update(message);
+                }
+            }
             Msg::Poll => {
                 if let Some(display) = &mut self.display {
                     display.poll();
@@ -466,7 +495,10 @@ where
                     locale.poll();
                 }
                 if let Some(network) = &mut self.network {
-                    network.poll();
+                    network.wishes.poll();
+                }
+                if let Some(security) = &mut self.security {
+                    security.poll();
                 }
                 if let Some(time) = &mut self.time {
                     time.poll();
@@ -588,7 +620,11 @@ where
             }
             (Section::Network, ..) if let Some(network) = &self.network => {
                 page.extend(network.view());
-                &network.status
+                &network.wishes.status
+            }
+            (Section::Security, ..) if let Some(security) = &self.security => {
+                page.extend(security.view());
+                security.status()
             }
             (Section::Logs, _, _, Some(logs)) => {
                 page.extend(logs.view());
@@ -621,6 +657,7 @@ where
             Status::None => label(Text::data("")), // i18n: data (no message)
             Status::Good(id, name) => text(*id, name).color(Role::Ok),
             Status::Failed(id, name) => text(*id, name).color(Role::Error),
+            Status::Warning(id) => label(Text::id(*id)).color(Role::Warning),
         };
         page.push(status.align(Align::Start).length(room).status());
         let page = column(page).spacing(10).padding(16);

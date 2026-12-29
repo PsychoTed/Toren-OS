@@ -229,6 +229,9 @@ mod target {
         doors: [const { None }; MAX_TREES],
     }));
 
+    /// The bit in [`TREES`] that says that files are to be removed.
+    const TO_REMOVE: u64 = 1 << (2 * MAX_TREES);
+
     /// The lock bit in [`LOCK`]: set while the lock is free.
     const FREE: u64 = 1;
 
@@ -241,8 +244,15 @@ mod target {
         let lock = Notification(Handle::from_raw(LOCK.load(Ordering::Acquire))?);
         lock.wait(Deadline::Never)?;
         // SAFETY: this thread holds the lock (see `Shared`).
-        let result = f(unsafe { &mut *POOL.0.get() });
+        let pool = unsafe { &mut *POOL.0.get() };
+        let result = f(pool);
+        let service = pool.service.as_mut();
+        let more_to_remove = service.is_some_and(|service| service.more_to_remove());
         lock.signal(FREE)?;
+        // Without that thread the next mount removes it.
+        if more_to_remove && let Ok(wake) = Handle::from_raw(TREES.load(Ordering::Acquire)) {
+            let _ = Notification(wake).signal(TO_REMOVE);
+        }
         Ok(result)
     }
 
@@ -718,8 +728,10 @@ mod target {
         let mut reply = [0; MAX_MESSAGE];
         let mut buffers = Buffers::default();
         let (mut save_at, mut look_at) = (None, None);
+        // The mount may have left some, before this thread could be told.
+        let mut remove_at = Some(clock_get()?);
         loop {
-            let next: Option<u64> = [save_at, look_at].into_iter().flatten().min();
+            let next: Option<u64> = [save_at, look_at, remove_at].into_iter().flatten().min();
             let deadline = next.map_or(Deadline::Never, Deadline::At);
             let ready = match wake.wait(deadline) {
                 Ok(bits) => bits,
@@ -747,6 +759,18 @@ mod target {
                 (Some(()), Some(at)) if now < at => Some(at),
                 (Some(()), _) => Some(now.saturating_add(SAVE_AFTER_NS)),
             };
+            if ready & TO_REMOVE != 0 {
+                remove_at.get_or_insert(now);
+            }
+            if remove_at.is_some_and(|at| now >= at) {
+                let more = with_pool(|pool| {
+                    let service = pool.service.as_mut();
+                    service.is_some_and(|service| service.remove_step())
+                })?;
+                // Half of the time is for the clients, who wait for a step as long as it takes.
+                let end = clock_get()?;
+                remove_at = more.then(|| end.saturating_add(end.saturating_sub(now)));
+            }
             // The pages of files that are kept to lend are memory that programs may need.
             if look_at.is_none_or(|at| now >= at) {
                 let keeps = with_pool(|pool| {
@@ -1131,10 +1155,11 @@ mod target {
                 })?;
                 Ok((protocol::SYSTEM_RAN, 0))
             }
-            protocol::SYSTEM_UNLOCK => {
-                let result = unlock_system(payload, unlock_limits(budget))?;
+            protocol::SYSTEM_UNLOCK | protocol::SYSTEM_CHECK => {
+                let opens = op == protocol::SYSTEM_UNLOCK;
+                let result = unlock_system(payload, unlock_limits(budget), opens)?;
                 Ok(match result {
-                    Ok(()) => (protocol::SYSTEM_UNLOCK, 0),
+                    Ok(()) => (op, 0),
                     Err(code) => failure(out, code),
                 })
             }
@@ -1142,16 +1167,18 @@ mod target {
         }
     }
 
-    /// `SYSTEM_UNLOCK`. The pool is free for others while what was typed is checked.
+    /// `SYSTEM_UNLOCK`, or without `opens` `SYSTEM_CHECK`. The pool is free for others while what was typed is checked.
     fn unlock_system(
         typed: &[u8],
         limits: tfs::keys::UnlockLimits,
+        opens: bool,
     ) -> Result<Result<(), u32>, Error> {
         if typed.len() > protocol::MAX_PASSWORD {
             return Ok(Err(ERR_MALFORMED));
         }
         let begun = with_pool(|pool| match &mut pool.service {
-            Some(service) => service.unlock_begin(),
+            Some(service) if opens => service.unlock_begin(),
+            Some(service) => service.check_begin(),
             None => Err(protocol::ERR_LOCKED),
         })?;
         let attempt = match begun {
@@ -1164,6 +1191,7 @@ mod target {
             None => Err(protocol::ERR_INTERNAL),
         })?;
         let _ = debug_write(match done {
+            _ if !opens => return Ok(done),
             Ok(()) => "tfs-server: the user unlocked the system for changes\n",
             Err(_) => "tfs-server: the system stays locked for changes\n",
         });

@@ -32,7 +32,8 @@ And the page Language and keyboard, on a disk:
 
 11. The Apps menu opens the page itself. A press on Swedish changes the layout in this window and in the
     shell, and one on Svenska the language. Both are there after a restart, also in the text console. The page
-    Network then says that its choice needs an installed disk.
+    Network then says that its choice needs an installed disk, and so does the page Security.
+    (tests/install_by_hand.py has one, and allows less protection behind Ctrl+Alt+Del.)
 
 And the page Display:
 
@@ -208,6 +209,10 @@ def check_language(iso, folder):
         toren.wait(lambda nodes: any(n.name.startswith("Toren startades inte fr\u00e5n en disk") for n in nodes))
         toren.wait(lambda nodes: any("disabled" in n.flags and n.name.startswith("Anv\u00e4nd n\u00e4tverkskort") for n in nodes))
         print("Settings: without an installed disk the network choice cannot be made, and the page says why")
+        go(toren, "S\u00e4kerhet", "Sidor")
+        toren.wait(lambda nodes: any(n.name.startswith("Toren startades inte fr\u00e5n en disk") for n in nodes))
+        toren.wait(lambda nodes: any("disabled" in n.flags and n.name == "L\u00e5st" for n in nodes))
+        print("Settings: nor can a level of protection")
 
 
 def wait_usb_input(toren, mark=0):

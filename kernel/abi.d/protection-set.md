@@ -1,0 +1,1 @@
+`protection_set` (call 65) with a `protection` capability (kind 18): changes how the threads of a core share it, and the barrier between programs, while the computer runs. Only `settings-server` gets the capability. ADR-0075.

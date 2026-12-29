@@ -25,7 +25,7 @@ use toren_linux::{
 };
 
 /// What a process can have (docs/ABI.md, `thread_create`).
-pub const THREADS: usize = 128;
+pub const THREADS: usize = 512;
 /// Between two stacks is a page without memory.
 const STRIDE: u64 = STACK_SIZE + PAGE;
 /// `thread_exit` (docs/ABI.md).

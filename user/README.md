@@ -392,7 +392,9 @@ entries are preserved when the service updates a known entry.
 | `locale.language` | System | `en` | `en`, `sv` |
 | `locale.timezone` | System | `UTC` | a name from the IANA time zone database, such as `Europe/Stockholm` ([ADR-0057](../docs/adr/0057-time-zones-in-the-programs.md)) |
 | `system.hardware_clock` | System | `utc` | what the computer's own clock shows until the network has set the time: `utc` or `local` (usual with Windows) |
-| `network.cards` | System | `unknown` | `all` or `shielded`: whether a network card that the computer cannot fully shield is used, from the next start ([ADR-0067](../docs/adr/0067-lending-a-network-card-to-the-driver-vm.md)). Kept in `toren/boot.conf` alone; `unknown` when Toren was not started from an installed disk, and then it cannot be set |
+| `network.cards` | System | `unknown` | `all` or `shielded`: whether a network card that the computer cannot fully shield is used, from the next start ([ADR-0067](../docs/adr/0067-lending-a-network-card-to-the-driver-vm.md)). Kept in `toren/boot.conf` alone; `unknown` when Toren was not started from an installed disk, and then it cannot be set. `all` after `shielded` waits until the user allows it behind Ctrl+Alt+Del ([ADR-0028](../docs/adr/0028-settings-storage-and-themes.md) section 8) |
+| `security.threads` | System | `unknown` | `one`, `apart`, `guard` or `shared`: what two threads of a core may run at the same time. Kept and allowed as `network.cards`. What they do: ADR-0075 |
+| `security.barrier` | System | `unknown` | `on` or `off`: the barrier (IBPB) when the processor goes from one program to another. Likewise |
 | `sound.volume` | User | 60 | 0–100: how loud sound is after a start. `sound` and the panel set it and save it here ([SOUND.md](../docs/SOUND.md)) |
 | `sound.muted` | User | false | true or false: whether sound is off after a start |
 | `theme.selected` | User | `night` | `night`, `day`, `high-contrast` |

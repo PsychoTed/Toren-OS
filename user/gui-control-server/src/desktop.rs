@@ -65,10 +65,11 @@ mod native {
     use crate::components::{Component, Output, Release, TRUST_MARGIN};
     use crate::desktop_settings::{Layout, Writer};
     use crate::display::Display;
-    use crate::dock::{self, Entries, Entry};
+    use crate::dock::{self, Change, Entries, Entry};
     use crate::launcher::Menu;
     use crate::placement::{Placement as Windows, Point};
     use crate::rect::Rect;
+    use crate::slots::{NoRoom, Slots};
     use crate::tray;
     use crate::usage::Usage;
     use libtoren::Error;
@@ -106,13 +107,13 @@ mod native {
         clock_look: Look,
         writer: Option<Writer>,
         pinned: bool,
-        pub dock_apps: dock::Apps,
+        /// The app of each window, in `APPS`.
+        pub dock_apps: Slots<Option<usize>>,
         /// Installed apps' own icons, for their windows.
-        pub dock_pictures: [Option<u8>; dock::SLOTS],
+        pub dock_pictures: Slots<Option<u8>>,
         entries: Entries,
-        /// Focused slot, minimized slots and slots with a window, as last
-        /// drawn in the dock.
-        dock_state: (Option<usize>, u8, u8),
+        /// The window with the focus, as last drawn in the dock.
+        dock_focus: Option<usize>,
         dock_drawn: Rect,
         dock_press: Option<Option<Entry>>,
         /// The window with the focus and its app, in `APPS`, beside the start
@@ -151,7 +152,14 @@ mod native {
             } else {
                 toren_settings::Pins::EMPTY
             };
-            let entries = Entries::new(pins, [None; dock::SLOTS], |_| false, output.width);
+            let none = dock::Windows {
+                apps: &[],
+                pictures: &[],
+                order: &[],
+            };
+            let mut entries = Entries::default();
+            entries.make_room(0)?;
+            entries.update(pins, none, |_| false, |_| false, output.width);
             let mut desktop = Self {
                 height: output.height,
                 width: output.width,
@@ -171,10 +179,10 @@ mod native {
                 clock_look: Look::Panel,
                 writer: None,
                 pinned,
-                dock_apps: [None; dock::SLOTS],
-                dock_pictures: [None; dock::SLOTS],
+                dock_apps: Slots::new(),
+                dock_pictures: Slots::new(),
                 entries,
-                dock_state: (None, 0, 0),
+                dock_focus: None,
                 dock_drawn: Rect(0, 0, 0, 0),
                 dock_press: None,
                 chip: None,
@@ -536,6 +544,25 @@ mod native {
             display.desktop_text(x, y, width, name)
         }
 
+        /// Have room for this many windows.
+        pub fn make_room(&mut self, windows: usize) -> Result<(), NoRoom> {
+            self.entries.make_room(windows)?;
+            self.dock_pictures.make_room(windows)?;
+            self.dock_apps.make_room(windows)
+        }
+
+        /// The next window of the group in the dock whose window `front` has the focus.
+        pub fn next_of_group(&self, windows: &Windows, front: usize) -> usize {
+            let of = dock::Windows {
+                apps: &self.dock_apps,
+                pictures: &self.dock_pictures,
+                order: windows.order(),
+            };
+            of.next(front, |slot| {
+                windows.has_window(slot) && !windows.is_dialog(slot)
+            })
+        }
+
         /// Recompute the dock's entries from the windows. Returns the area
         /// to repaint when the dock changed.
         pub fn sync_dock(&mut self, windows: &Windows) -> Option<Rect> {
@@ -547,26 +574,26 @@ mod native {
             } else {
                 toren_settings::Pins::EMPTY
             };
-            let entries = Entries::new(pins, self.dock_apps, listed, self.width);
-            let bits = |test: &dyn Fn(usize) -> bool| {
-                (0..dock::SLOTS)
-                    .filter(|&slot| test(slot))
-                    .fold(0u8, |bits, slot| bits | 1 << slot)
+            let of = dock::Windows {
+                apps: &self.dock_apps,
+                pictures: &self.dock_pictures,
+                order: windows.order(),
             };
-            let minimized = bits(&|slot| windows.minimized(slot));
-            let open = bits(&listed);
-            let state = (windows.dock_focus(), minimized, open);
-            if entries == self.entries && state == self.dock_state {
-                return None;
-            }
-            if entries != self.entries {
+            let minimized = |slot| windows.minimized(slot);
+            let change = self.entries.update(pins, of, listed, minimized, self.width);
+            let focus = windows.dock_focus();
+            let same = core::mem::replace(&mut self.dock_focus, focus) == focus;
+            match change {
+                Change::None if same => return None,
                 // A background launch or a pin edit must not retarget a held press.
-                if let Some(entry) = self.dock_press.as_mut() {
-                    *entry = None;
+                Change::Entries => {
+                    if let Some(entry) = self.dock_press.as_mut() {
+                        *entry = None;
+                    }
                 }
+                _ => {}
             }
-            self.entries = entries;
-            self.dock_state = state;
+            let entries = &self.entries;
             self.components[Id::Dock as usize].set_size(Point(entries.width(), dock::HEIGHT));
             let old = self.dock_drawn;
             let new = self.rect(Id::Dock);
@@ -813,15 +840,16 @@ mod native {
                 }
             }
             let (hover, pressed) = self.dock_pointer(cursor);
-            let (focus, minimized, _) = self.dock_state;
+            let focus = self.dock_focus;
             for (i, entry) in self.entries.iter().enumerate() {
                 let centre = x + self.entries.centre(i);
                 let (app, active, small) = match entry {
                     Entry::App(index) => (Some(index), false, false),
-                    Entry::Window(slot) => (
+                    // Of several windows the one in front speaks for all.
+                    Entry::Window(slot) | Entry::Group(slot) => (
                         self.dock_apps[slot],
                         focus == Some(slot),
-                        minimized & (1 << slot) != 0,
+                        self.entries.minimized(slot),
                     ),
                 };
                 let over = hover == Some(entry);
@@ -859,7 +887,7 @@ mod native {
                 }
                 let top = y + 5 + u32::from(over && pressed);
                 let picture = match entry {
-                    Entry::Window(slot) => self.dock_pictures[slot],
+                    Entry::Window(slot) | Entry::Group(slot) => self.dock_pictures[slot],
                     Entry::App(_) => None,
                 };
                 match picture {
@@ -872,7 +900,12 @@ mod native {
                         display.mask(centre - 10, top, p.text, mask);
                     }
                 }
-                if let Entry::Window(_) = entry {
+                if matches!(entry, Entry::Group(_)) {
+                    // Three short lines instead of one: there are several.
+                    for start in [centre - 8, centre - 2, centre + 4] {
+                        display.fill_rect(start, y + 27, 4, 2, p.accent)?;
+                    }
+                } else if let Entry::Window(_) = entry {
                     if small {
                         for start in [centre - 6, centre + 2] {
                             display.fill_rect(start, y + 27, 4, 2, p.accent)?;

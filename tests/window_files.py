@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Collect graphical programs and what they need, for the cases `linux-windows` and `linux-gtk`.
+"""Collect graphical programs and what they need, for the cases `linux-windows`, `linux-many-windows` and `linux-gtk`.
 
     window_files.py <new folder> <program>...
 

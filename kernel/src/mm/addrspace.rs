@@ -119,7 +119,7 @@ pub struct AddressSpace {
     /// `shared` → an object's records). Dropped after `tables`, so the borrowed entries are gone
     /// first.
     shared: Mutex<alloc::vec::Vec<(TryArc<MemObject>, u64)>>,
-    /// In a trusted program's space: its pages of the memory for ordinary programs (`map_to_lend`). Not in `pages`.
+    /// In a trusted program's space: its pages of the memory for ordinary programs (`map_to_lend`, `map_for_apps`). Not in `pages`.
     to_lend: AtomicU64,
 }
 
@@ -166,12 +166,11 @@ pub enum ProtectError {
     NoMemory,
 }
 
-/// What the new pages of `map_step` hold, their access, and whether they are for `map_to_lend`.
+/// What the new pages of `map_step` hold, and their access.
 #[derive(Clone, Copy)]
 struct Filled {
     source: u64,
     access: Access,
-    to_lend: bool,
 }
 
 /// How many pages have to be promised before the program with the tables `t` may write to `pages` pages from `virt`.
@@ -261,7 +260,7 @@ impl AddressSpace {
         let mut promise = self.promise_new(virt, pages, limit)?;
         for (start, n) in steps(virt, pages) {
             // Somebody ended the program: it gets no answer.
-            let step = if crate::process::ending() { Err(MapNewError::NoMemory) } else { self.map_step(start, n, flags, limit, &mut promise, None) };
+            let step = if crate::process::ending() { Err(MapNewError::NoMemory) } else { self.map_step(start, n, flags, limit, &mut promise, None, false) };
             if step.is_err() {
                 self.undo_steps(virt, start);
                 return step;
@@ -281,7 +280,7 @@ impl AddressSpace {
         page_range(virt, pages).ok_or(MapNewError::BadRange)?;
         let mut promise = self.promise_new(virt, pages, limit)?;
         let flags = if access == Access::ReadWrite { MapFlags::RW } else { MapFlags::READ };
-        self.map_step(virt, pages, flags, limit, &mut promise, Some(Filled { source, access, to_lend: false }))
+        self.map_step(virt, pages, flags, limit, &mut promise, Some(Filled { source, access }), false)
     }
 
     /// Like `map_filled`, to read, in memory for ordinary programs, so that it can be lent. A trusted program has a room of its own for such
@@ -300,7 +299,7 @@ impl AddressSpace {
         }
         self.to_lend.try_update(Ordering::AcqRel, Ordering::Acquire, |before| Some(before + pages).filter(|all| *all <= most_to_lend()))
             .map_err(|_| MapNewError::Quota)?;
-        let mapped = self.map_step(virt, pages, MapFlags::READ, limit, &mut promise, Some(Filled { source, access: Access::Read, to_lend: true }));
+        let mapped = self.map_step(virt, pages, MapFlags::READ, limit, &mut promise, Some(Filled { source, access: Access::Read }), true);
         if mapped.is_err() {
             self.to_lend.fetch_sub(pages, Ordering::AcqRel);
         }
@@ -392,7 +391,30 @@ impl AddressSpace {
         }
     }
 
-    /// One step of `map_new`, with pages from `promise`. `filled`: for `map_filled` and `map_to_lend`.
+    /// New, zeroed pages to read and write, at most `STEP`, in memory for ordinary programs, for a trusted program that
+    /// keeps something for them: the desktop, the pixels of their windows (ADR-0074). They are not in its budget, so that
+    /// is left for what the program needs itself, and it gets none when little memory is left (`left_beside_lent`).
+    ///
+    /// The caller checks who asks. For an ordinary program there is no such thing: all its memory is of that kind.
+    pub fn map_for_apps(&self, virt: u64, pages: u64, limit: u64) -> Result<(), MapNewError> {
+        if pages > STEP || self.account != Account::Trusted {
+            return Err(MapNewError::BadRange);
+        }
+        page_range(virt, pages).ok_or(MapNewError::BadRange)?;
+        let mut promise = Promise::new(Account::Apps);
+        if frame::available(Account::Apps) < left_beside_lent().saturating_add(pages) || !promise.add(pages) {
+            return Err(MapNewError::NoMemory);
+        }
+        self.to_lend.fetch_add(pages, Ordering::AcqRel);
+        let mapped = self.map_step(virt, pages, MapFlags::RW, limit, &mut promise, None, true);
+        if mapped.is_err() {
+            self.to_lend.fetch_sub(pages, Ordering::AcqRel);
+        }
+        mapped
+    }
+
+    /// One step of `map_new`, with pages from `promise`. `filled`: for `map_filled` and `map_to_lend`. `for_apps`: the
+    /// pages are of a trusted program, in memory for ordinary ones, and not in its budget.
     fn map_step(
         &self,
         virt: u64,
@@ -401,6 +423,7 @@ impl AddressSpace {
         limit: u64,
         promise: &mut Promise,
         filled: Option<Filled>,
+        for_apps: bool,
     ) -> Result<(), MapNewError> {
         // Sidorna (som nollställs) och platsen för återställningen tas före
         // låset: inget nollställande av upp till 16 MiB med låset hållet.
@@ -432,12 +455,11 @@ impl AddressSpace {
             }
         }
         let mut frames = frames.into_iter();
-        let to_lend = filled.is_some_and(|filled| filled.to_lend);
         let err = {
             let mut t = self.tables.lock();
             // The page tables the call creates count too (DOS-038): exactly
             // the missing ones, worked out under the same lock.
-            let after = self.pages_after(&t, virt, pages) - if to_lend { pages } else { 0 };
+            let after = self.pages_after(&t, virt, pages) - if for_apps { pages } else { 0 };
             if after > limit {
                 drop(t);
                 frames.for_each(frame::free_block);
@@ -450,7 +472,7 @@ impl AddressSpace {
                 match t.map_changeable(v, page.phys(), flags) {
                     Ok(()) => {
                         let _ = page.into_raw();
-                        self.pages.fetch_add((!to_lend).into(), Ordering::Relaxed);
+                        self.pages.fetch_add((!for_apps).into(), Ordering::Relaxed);
                         mapped += 1;
                         if let Some(Filled { access: Access::ReadExecute, .. }) = filled {
                             // Nobody could ever write to it. A core that looked in between knows it as a page that
@@ -482,7 +504,7 @@ impl AddressSpace {
         let Some(err) = err else { return Ok(()) };
         if !undo.is_empty() {
             crate::arch::smp::tlb_shootdown(virt, undo.len() as u64);
-            if !to_lend {
+            if !for_apps {
                 self.pages.fetch_sub(undo.len() as u64, Ordering::Relaxed);
             }
             for phys in undo {

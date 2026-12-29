@@ -828,6 +828,13 @@ impl<D: BlockDevice> Service<D> {
         if entry.as_ref().is_some_and(|e| e.kind == ObjKind::Symlink) {
             return Err(ERR_IS_A_LINK);
         }
+        if let Some(e) = &entry
+            && offset == 0
+            && e.kind == ObjKind::File
+        {
+            self.shrink(e.obj, 0)?;
+        }
+        let (fs, vol) = self.fs()?;
         let mut changed = None;
         let result = (|| {
             let obj = match entry {
@@ -868,7 +875,7 @@ impl<D: BlockDevice> Service<D> {
             .ok_or(ERR_NOT_FOUND)?;
         let result = match entry.kind {
             ObjKind::Dir => fs.rmdir(vol, dir, name),
-            ObjKind::File | ObjKind::Symlink => self.unlink(dir, name, entry.obj),
+            ObjKind::File | ObjKind::Symlink => self.unlink(dir, name, entry.obj).map(drop),
         };
         self.finish(result)
     }
@@ -881,7 +888,7 @@ impl<D: BlockDevice> Service<D> {
         let from_dir = fs.resolve(vol, from_parent).map_err(code)?;
         let to_dir = fs.resolve(vol, to_parent).map_err(code)?;
         let result = self.rename_held((from_dir, from_name), (to_dir, to_name));
-        self.finish(result)
+        self.finish(result.map(drop))
     }
 
     /// Run `f` on the parent directory and last name of `path`, then commit.
@@ -920,6 +927,8 @@ impl<D: BlockDevice> Service<D> {
         if self.fs.as_mut().is_some_and(|fs| fs.discard().is_err()) {
             self.remount();
         }
+        // It may have been about files that were to be removed.
+        self.find_removed();
     }
 
     fn remount(&mut self) {

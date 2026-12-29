@@ -39,14 +39,14 @@ without a network: 0
 nobody there: Err(ConnectionRefused)
 listen: Err(PermissionDenied)
 toren:/>"""
-# user/toren-flatpak/tests/app/hello.rs. The numbers are errors of Linux: EACCES, EXDEV and ENOENT. The bus
+# user/toren-flatpak/tests/app/hello.rs. The numbers are errors of Linux: EROFS, EXDEV and ENOENT. The bus
 # answers `OK`, its 32 digits and the end of the line.
 APP = """Hello, world
 Platform 1
 user:x:1000:1000:user:/home:/bin/sh
 nobody:x:65534:65534:nobody:{} times started: {:02}
-a new file of the app: 13
-a file of the app to write: 13
+a new file of the app: 30
+a file of the app to write: 30
 moved out of the data: 18
 the files of the user: 02
 bytes from the bus: 37
