@@ -1,16 +1,32 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! What an app that is Wine gets besides what every app gets (`app.rs`): Toren's colours and font for the Windows programs
 //! in it, and a start that ends with the last of them. Nothing here depends on who built that Wine.
+//!
+//! Proton (ADR-0072) is a Wine too, with other libraries for Direct3D. A `C:` can go from one to the other: that is as if it got
+//! another version of Wine.
 
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use linux_image::places::{HOME, PREFIX, WINDOWS_VERSION};
+use linux_image::places::{HOME, PREFIX, PROTON, WINDOWS_VERSION};
 use toren_linux::{Files, HostError, Kind, Metadata, Node};
 use toren_settings::Palette;
 
 /// The program of such an app.
 const WINE: &[u8] = b"/app/bin/wine";
+/// Where Wine's own files are in an app that is Wine, and what else has to be said to find them. The scripts call it `wines`.
+const PLAIN: &str = "wines=/app\n";
+/// The same for Proton. Its own start script is in Python, wants Steam's folders and asks a server at each start, and none of what
+/// it does besides this is needed here. Its programs for drawing (Vulkan) say where they are with a path that is not theirs here.
+/// Without a graphics card for them it is the processor that draws. The runtime's libraries come before Proton's own copies: one of
+/// those is older than what the runtime's SDL needs, and then the service for game controllers never answers.
+const GAMES: &str = r#"wines=/app/files
+export PATH=$wines/lib/wine/x86_64-unix:$wines/bin:$PATH
+export LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu:$wines/lib/x86_64-linux-gnu:/app/graphics/lib:$LD_LIBRARY_PATH
+export WINEARCH=wow64 WINEDLLPATH=$wines/lib/vkd3d:$wines/lib/wine WINE_GRAPHICS_DRIVER=wayland
+export VK_DRIVER_FILES=/tmp/vulkan.json
+sed 's|"[^"]*/lib/\(libvulkan_\)|"/app/graphics/lib/\1|' /app/graphics/vulkan/icd.d/lvp_icd.x86_64.json > $VK_DRIVER_FILES
+"#;
 /// The first program ends the app, and an installer often starts what it installed as its last step. So a shell waits for all
 /// Windows programs. The first start of all makes the user's `C:`. Wine itself waits only five minutes for that, and then starts
 /// the program without the files that are still missing, so it is a step of its own here. From the Apps menu there is no
@@ -31,15 +47,44 @@ kept='^(api-ms-win-crt-|atl1|concrt1|d3dcompiler_|d3dcsx|d3dx|mfc1|msvc[pr]1|ucr
 sums() { (cd "$1" && md5sum -- * 2>/dev/null | sort); }
 share() {
     own=$HOME/.wine/drive_c/windows/$1
-    wines=/app/lib/wine/$2
+    theirs=$wines/lib/wine/$2
     sums "$own" > /tmp/own
-    sums "$wines" | comm -12 /tmp/own - | cut -c35- | grep -Eiv "$kept" |
-        sed "s|^|$wines/|" | xargs -r ln -sf -t "$own"
+    sums "$theirs" | comm -12 /tmp/own - | cut -c35- | grep -Eiv "$kept" |
+        sed "s|^|$theirs/|" | xargs -r ln -sf -t "$own"
 }
 share_all() {
     share system32 x86_64-windows
     share system32/drivers x86_64-windows
     share syswow64 i386-windows
+}
+# Have this Wine bring the `C:` up to date. The links in it can lead to the files of another one, which are not there now. They have
+# to lead to its own from the start: some of its programs run already while the others are put there.
+renew() {
+    for each in system32:x86_64 system32/drivers:x86_64 syswow64:i386; do
+        own=$HOME/.wine/drive_c/windows/${each%:*}
+        theirs=$wines/lib/wine/${each#*:}-windows
+        find "$own" -maxdepth 1 -type l -lname '/app/*' -printf '%f\n' -delete | sort > /tmp/own
+        ls "$theirs" | sort | comm -12 /tmp/own - | sed "s|^|$theirs/|" | xargs -r ln -s -t "$own"
+    done
+    draw
+    # Wine does the same by itself before its first program if this is not the time of its list of files. Then it would be done twice.
+    stat -c %Y "$wines/share/wine/wine.inf" > "$HOME/.wine/.update-timestamp"
+    wine wineboot --update
+    wineserver -w
+    share_all
+    draw
+}
+"#;
+/// What draws for Direct3D is not Wine's own in Proton, which has it beside that. It takes the place of Wine's: some programs look
+/// for the files. All of it is links, so [`SHARE`] takes them away again when the `C:` goes to another Wine.
+const DRAW: &str = r#"
+draw() {
+    for each in system32:x86_64 syswow64:i386; do
+        for from in dxvk vkd3d-proton; do
+            set -- "$wines/lib/wine/$from/${each#*:}-windows"/*.dll
+            [ ! -e "$1" ] || ln -sf "$@" "$HOME/.wine/drive_c/windows/${each%:*}/"
+        done
+    done
 }
 "#;
 
@@ -71,11 +116,11 @@ echo "$1" > "$HOME/.wine/toren-version"
 const START: &str = r#"
 exec 3<&0 </dev/null
 cd "$HOME/.wine/drive_c"
-ln -sfn /app/share/wine ../dosdevices/w:
+ln -sfn "$wines/share/wine" ../dosdevices/w:
 if [ "$(cat "$HOME/.wine/toren-version")" != "$1" ]; then
-    wine wineboot --update
-    wineserver -w
-    share_all
+    # Whichever Wine comes next does it again if this one is interrupted.
+    echo > "$HOME/.wine/toren-version"
+    renew
     echo "$1" > "$HOME/.wine/toren-version"
 fi
 dialogs
@@ -122,9 +167,10 @@ const NEW: &[u8] = b"new";
 /// first start whether to fetch it, so it is told to do without. [`DIALOGS`] has the reason for `comdlg32`.
 const PARTS: &str = r#"
 off=
-[ "$(ls -A /app/share/wine/mono 2>/dev/null)" ] || off=mscoree
-[ "$(ls -A /app/share/wine/gecko 2>/dev/null)" ] || off=$off,mshtml
+[ "$(ls -A "$wines/share/wine/mono" 2>/dev/null)" ] || off=mscoree
+[ "$(ls -A "$wines/share/wine/gecko" 2>/dev/null)" ] || off=$off,mshtml
 export WINEDLLOVERRIDES="comdlg32=native,builtin${off:+;${off#,}=}"
+[ $wines = /app ] || WINEDLLOVERRIDES="$WINEDLLOVERRIDES;d3d8,d3d9,d3d10core,d3d11,d3d12,d3d12core,dxgi=n;winewayland.drv=b"
 "#;
 
 /// Where [`put_dialogs`] puts what gives Windows programs the desktop's own dialog for files (`user/wine-dialogs`).
@@ -138,7 +184,7 @@ dialogs() {
         own=$HOME/.wine/drive_c/windows/${each%:*}
         ours=/etc/toren/comdlg32-${each#*:}.dll
         [ -d "$own" ] && [ -e "$ours" ] || continue
-        ln -sf "/app/lib/wine/${each#*:}-windows/comdlg32.dll" "$own/wcomdlg32.dll"
+        ln -sf "$wines/lib/wine/${each#*:}-windows/comdlg32.dll" "$own/wcomdlg32.dll"
         ln -sf "$ours" "$own/comdlg32.dll"
         ln -sfn /picked "$HOME/.wine/dosdevices/t:"
     done
@@ -157,7 +203,7 @@ const FONT_FILE: &[u8] = b"NotoSans-Regular.ttf";
 const FONT_NAME: &str = "Noto Sans";
 
 pub fn is_wine(name: &[u8]) -> bool {
-    name == WINE
+    [WINE, PROTON.as_bytes()].contains(&name)
 }
 
 /// Whether the desktop's worker wants the `C:` made that the others begin as.
@@ -169,10 +215,15 @@ pub fn makes_windows(args: &[&[u8]]) -> bool {
 /// command in a terminal.
 pub fn arguments(args: &[&[u8]], is_desktop: bool) -> Vec<Vec<u8>> {
     let (script, given) = match is_desktop {
-        true if makes_windows(args) => ([PARTS, SHARE, MAKE].concat(), 2),
-        true => ([PARTS, SHARE, DIALOGS, START].concat(), 2),
+        true if makes_windows(args) => ([PARTS, SHARE, DRAW, MAKE].concat(), 2),
+        true => ([PARTS, SHARE, DRAW, DIALOGS, START].concat(), 2),
         false => ([PARTS, DIALOGS, TERMINAL].concat(), 1),
     };
+    let place = match args.first() {
+        Some(name) if *name == PROTON.as_bytes() => GAMES,
+        _ => PLAIN,
+    };
+    let script = [place, &script].concat();
     let given = args.iter().skip(given).map(|arg| arg.to_vec());
     [
         b"/usr/bin/sh".to_vec(),

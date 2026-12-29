@@ -47,6 +47,12 @@ menu-power-confirm = Confirmer
 menu-remove-question = Supprimer ce programme ?
 menu-remove-files = Et tout ce que contient son C:
 menu-remove-confirm = Supprimer
+menu-start-wine = Lancer avec Wine
+menu-start-proton = Lancer avec Proton
+menu-remove-ask = Supprimer ce programme
+menu-proton-question = Obtenir Proton ?
+menu-proton-why = Il dessine avec Direct3D
+menu-proton-get = Obtenir Proton
 menu-open-question = Ouvrir ce type avec
 
 # Secure attention view (Ctrl+Alt+Del): the letter in brackets is the key.
@@ -98,6 +104,8 @@ linux-app-not-removed = { $app } n'a pas pu être supprimé
 linux-file-title = Programme Linux inconnu
 linux-file-no-program = { $app } n'est pas un programme que ce type d'ordinateur peut exécuter
 linux-file-no-wine = { $app } est un programme Windows. Il faut Wine, qui est dans la bibliothèque d'applications
+linux-app-no-proton = { $app } dessine avec Direct3D. Il faut Proton, qui est dans la bibliothèque d'applications
+linux-app-other-engine = { $app } est ouvert. Fermez-le d'abord, puis choisissez avec quoi le lancer
 linux-file-first = { $app } démarre bientôt. Le premier programme Windows prend environ une minute
 linux-file-no-libraries = { $app } a besoin de bibliothèques absentes ici. Elles viennent avec une application de la bibliothèque d'applications
 

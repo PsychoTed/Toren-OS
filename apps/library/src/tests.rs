@@ -658,3 +658,29 @@ fn with_a_real_list() {
         test.press(ESCAPE);
     }
 }
+
+/// The desktop opens Proton's page when a game needs it.
+#[test]
+fn the_desktop_opens_the_page_of_proton() {
+    const WITH_PROTON: &str = "\
+app com.valvesoftware.Steam.CompatibilityTool.Proton-GE
+size 1500000000
+download 674000000
+name Proton
+summary Runs Windows games
+";
+    // Nothing is said about it before the shelf is there.
+    let mut test = Test::new("en", "", None);
+    test.ui.set_page("proton");
+    assert!(test.shows("Proton"));
+    let texts = test.ui.semantics();
+    assert!(!texts.iter().any(|node| node.name.contains("Fetches")));
+
+    let mut test = Test::new("en", WITH_PROTON, Some(ready()));
+    test.ui.set_page("proton");
+    assert!(test.shows("Fetches 674 MB and takes 1500 MB on the disk."));
+    test.orders();
+    test.click("Install");
+    let id = toren_gui_proto::installed::PROTON;
+    assert_eq!(test.orders(), [format!("Install({id:?})")]);
+}

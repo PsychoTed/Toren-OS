@@ -21,8 +21,8 @@ use libtoren::{
     thread_create, window,
 };
 use toren_gui_proto::installed::{
-    App, Colours, Ending, ICON_BYTES, ID, LAYOUT, Language, MAX_ENCODED, Name, Outcome, Request,
-    WINDOWS, WINE, encode_app, encode_icon, encode_outcome,
+    App, Colours, Ending, Engine, ICON_BYTES, ID, LAYOUT, Language, MAX_ENCODED, Name, Outcome,
+    PROTON, Request, WINDOWS, WINE, encode_app, encode_icon, encode_outcome,
 };
 
 /// The most apps that it runs at a time: as many as there can be windows of Linux programs.
@@ -61,8 +61,8 @@ impl Id {
 
 /// What the desktop wants started.
 enum What<'a> {
-    /// The app with this id.
-    App(&'a str),
+    /// The app with this id. If the user says what a Windows program runs in, it stays so.
+    App(&'a str, Option<Engine>),
     /// The Windows program in this file, with the file's name.
     Open(OwnedHandle, Name),
     /// The program in this file.
@@ -350,11 +350,13 @@ impl Shell {
                 Ok(Request::Start {
                     colours,
                     language,
+                    engine,
                     layout,
                     id,
                 }) => {
                     let words = Words::new(language, layout, colours);
-                    let (outcome, id) = self.start_for_desktop(apps, What::App(id), words, windows);
+                    let what = What::App(id, engine);
+                    let (outcome, id) = self.start_for_desktop(apps, what, words, windows);
                     encode_outcome(outcome, id.as_str(), &mut out)
                 }
                 Ok(Request::Open {
@@ -364,7 +366,7 @@ impl Shell {
                     name,
                 }) => {
                     let words = Words::new(language, layout, colours);
-                    let what = file.map_or(What::App(""), |file| What::Open(file, name));
+                    let what = file.map_or(What::App("", None), |file| What::Open(file, name));
                     let (outcome, id) = self.start_for_desktop(apps, what, words, windows);
                     encode_outcome(outcome, id.as_str(), &mut out)
                 }
@@ -375,7 +377,7 @@ impl Shell {
                     id,
                 }) => {
                     let words = Words::new(language, layout, colours);
-                    let what = file.map_or(What::App(""), |file| What::With(id, file));
+                    let what = file.map_or(What::App("", None), |file| What::With(id, file));
                     let (outcome, id) = self.start_for_desktop(apps, what, words, windows);
                     encode_outcome(outcome, id.as_str(), &mut out)
                 }
@@ -402,7 +404,7 @@ impl Shell {
                     layout,
                 }) => {
                     let words = Words::new(language, layout, colours);
-                    let what = file.map_or(What::App(""), What::File);
+                    let what = file.map_or(What::App("", None), What::File);
                     let (outcome, id) = self.start_for_desktop(apps, what, words, windows);
                     encode_outcome(outcome, id.as_str(), &mut out)
                 }
@@ -448,7 +450,7 @@ impl Shell {
             };
             let id = id.as_str();
             // One that is being installed or removed is not there.
-            if id != WINE
+            if ![WINE, PROTON].contains(&id)
                 && let Ok(place) = self.find_app(id)
             {
                 let name = self.name_of(id, place.as_str(), language);
@@ -583,7 +585,7 @@ impl Shell {
                 apps.has_removed = true;
                 Outcome::Removed
             }
-            Err(why) => outcome(why, &What::App(id)),
+            Err(why) => outcome(why, &What::App(id, None)),
         }
     }
 
@@ -605,7 +607,7 @@ impl Shell {
             Err(why) => return failed(why, &what),
         };
         let id = match what {
-            What::App(own) | What::With(own, _) if line.is_none() => Id::new(own),
+            What::App(own, _) | What::With(own, _) if line.is_none() => Id::new(own),
             _ => Some(id),
         };
         let Some(id) = id else {
@@ -615,6 +617,14 @@ impl Shell {
         let mut running = apps.places.iter_mut().flatten();
         let is_same = |app: &&mut Running| !id.is_empty() && app.id.as_str() == id.as_str();
         if let Some(app) = running.find(is_same) {
+            // Its `C:` cannot go to the other one now, and a second copy of the program would not run in what the user chose.
+            if let What::App(_, Some(engine)) = what {
+                match self.runs_in(id.as_str()) {
+                    Ok(own) if own == engine => {}
+                    Ok(_) => return (Outcome::OtherEngine, Id::EMPTY),
+                    Err(why) => return failed(why, &what),
+                }
+            }
             let outcome = match (&mut app.state, line) {
                 (state @ State::Runs(..), Some(line)) => {
                     match self.say(state, &line, document(&what)) {
@@ -642,6 +652,30 @@ impl Shell {
         let Some(windows) = windows else {
             return (Outcome::Failed, Id::EMPTY);
         };
+        if let Some(line) = &line {
+            let chosen = match what {
+                What::App(_, engine) => engine,
+                _ => None,
+            };
+            match self.has_engine(id.as_str(), line, chosen) {
+                Ok(true) => {}
+                Ok(false) => {
+                    let again = match what {
+                        What::App(own, _) | What::With(own, _) => Id::new(own),
+                        _ => {
+                            let program = id.as_str().strip_prefix(WINDOWS).unwrap_or_default();
+                            let own = wine::own_file(program, line.as_str()).ok();
+                            own.and_then(|own| Id::new(own.as_str()))
+                        }
+                    };
+                    return match again {
+                        Some(again) => (Outcome::NoProton, again),
+                        None => (Outcome::Failed, Id::EMPTY),
+                    };
+                }
+                Err(why) => return failed(why, &what),
+            }
+        }
         let own = windows.handle();
         let state = match (&what, line) {
             (What::With(..), Some(line)) => {
@@ -726,7 +760,7 @@ impl Shell {
     fn windows_program(&self, what: &What<'_>) -> Result<Option<(Id, Arguments)>, Failed> {
         let (file, id) = match what {
             What::Open(file, name) => (Some((file, name)), ""),
-            What::App(id) if id.starts_with(WINDOWS) => (None, *id),
+            What::App(id, _) if id.starts_with(WINDOWS) => (None, *id),
             What::With(id, _) if id.starts_with(WINDOWS) => (None, *id),
             _ => return Ok(None),
         };
@@ -742,6 +776,40 @@ impl Shell {
             Id::new(id.as_str()).ok_or(Error::InvalidArgument)?,
             line,
         )))
+    }
+
+    /// What the Windows program `id` runs in, if it runs.
+    fn runs_in(&self, id: &str) -> Result<Engine, Failed> {
+        let programs = wine::Programs::open(self.tfs.ok_or(Error::CapDenied)?)?;
+        let known = programs.engine(id.strip_prefix(WINDOWS).unwrap_or_default())?;
+        Ok(known.unwrap_or(Engine::Wine))
+    }
+
+    /// Decide what the Windows program `id` runs in: what the user chose, now or before, or else Proton if it draws with Direct3D. That
+    /// stays, for all that is on its `C:`, since a `C:` takes some time to go from one to the other. `false`: Proton, which is not
+    /// installed.
+    #[inline(never)]
+    fn has_engine(
+        &self,
+        id: &str,
+        line: &Arguments,
+        chosen: Option<Engine>,
+    ) -> Result<bool, Failed> {
+        let programs = wine::Programs::open(self.tfs.ok_or(Error::CapDenied)?)?;
+        let program = id.strip_prefix(WINDOWS).unwrap_or_default();
+        let known = programs.engine(program)?;
+        let engine = match chosen.or(known) {
+            Some(engine) => engine,
+            None if programs.has_direct3d(program, wine::path_in(line.as_str()))? => Engine::Proton,
+            None => return Ok(true),
+        };
+        if engine == Engine::Proton && self.find_app(PROTON).is_err() {
+            return Ok(false);
+        }
+        if known != Some(engine) {
+            programs.set_engine(program, engine)?;
+        }
+        Ok(true)
     }
 
     /// Start a Windows program, or have Wine make the `C:` that a new one begins as first. That takes a minute or so, once.
@@ -789,14 +857,18 @@ impl Shell {
         windows: Handle,
     ) -> Result<State, Failed> {
         let tfs = self.tfs.ok_or(Error::CapDenied)?;
-        let place = self.find_app(WINE)?;
-        let version = version(place.as_str());
         let programs = wine::Programs::open(tfs)?;
         let program = id.strip_prefix(WINDOWS).unwrap_or_default();
+        let wine = self.find_app(WINE)?;
+        let place = match programs.engine(program)?.unwrap_or(Engine::Wine) {
+            Engine::Wine => None,
+            engine => Some(self.find_app(engine.app())?),
+        };
+        let place = place.as_ref().unwrap_or(&wine);
         let begin = match programs.is_ready(program)? {
             true => None,
-            // Only what Wine has made for this version is whole.
-            false if programs.has_new(version)? => {
+            // Only what Wine has made for this version is whole. Proton brings it up to date for itself.
+            false if programs.has_new(version(wine.as_str()))? => {
                 let from =
                     super::apps::text(format_args!("{}/{}/data/.wine", wine::FOLDER, wine::NEW))?;
                 Some(open_tree(tfs, from.as_str(), true)?)
@@ -804,6 +876,7 @@ impl Shell {
             false => return Err(Failed::File(protocol::ERR_NOT_FOUND)),
         };
         drop(programs);
+        let version = version(place.as_str());
         let root = begin.as_ref().map_or(0, |(_, root)| *root);
         let args = super::apps::text(format_args!("own {version} {root:x}"))?;
         let folder = super::apps::text(format_args!("{}/{program}", wine::FOLDER))?;
@@ -905,7 +978,7 @@ fn outcome(why: Failed, what: &What<'_>) -> Outcome {
     match (why, what) {
         (Failed::Libraries, _) => Outcome::NoLibraries,
         (Failed::Program(_), _) => Outcome::NoProgram,
-        (Failed::File(protocol::ERR_NOT_FOUND), What::App(_) | What::With(..)) => {
+        (Failed::File(protocol::ERR_NOT_FOUND), What::App(..) | What::With(..)) => {
             Outcome::NotInstalled
         }
         (Failed::File(protocol::ERR_NOT_FOUND), What::Open(..)) => Outcome::NoOpener,

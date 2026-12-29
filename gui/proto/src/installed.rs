@@ -5,11 +5,11 @@
 //! | Op | Request | Answer |
 //! |---|---|---|
 //! | 1 `APP` | the user's language in two letters (`sv`) and `u32` where to look: 0 for the first app | `u32` where to look for the next one, `u8` 1 if it opens files that the user chooses, else 0, `u8` the id's length, the id and the name, in that language if the app has one; empty if there are no more |
-//! | 2 `START` | the user's language in two letters (`sv`), `u8` the length of the keyboard layout's name, the name (`se`), the app's id, and before the language the theme's colours, with an endpoint for its windows ([`crate::windows`], send) | `u8` an [`Outcome`] |
+//! | 2 `START` | the user's language in two letters (`sv`), `u8` the length of the keyboard layout's name, the name (`se`), the app's id, and before the language the theme's colours and after it `u8` what a Windows program runs in ([`Engine`], or 0 for what it says of itself), with an endpoint for its windows ([`crate::windows`], send) | `u8` an [`Outcome`], and with [`Outcome::NoProton`] the id to start it with |
 //! | 4 `START_FILE` | the theme's colours, the user's language in two letters and the name of the keyboard layout, with the endpoint for its windows and then the file that the user chose, to read (`READ_AT` of the file service) | as `START` |
 //! | 5 `OPEN` | as `START_FILE`, for a Windows program, and after the layout, with its length before it, the name of the file | as `START`, and then the id of the Windows program ([`own_id`]) |
 //! | 6 `REMOVE` | the id of a Windows program ([`own_id`]) | as `START`: [`Outcome::Removed`], or why not |
-//! | 7 `OPEN_WITH` | as `START`, and after the endpoint the file for it to open, to read and to write (`PICKED_FILE` of the file service). From now on it opens the files with that ending | as `START` |
+//! | 7 `OPEN_WITH` | as `START` without the engine, and after the endpoint the file for it to open, to read and to write (`PICKED_FILE` of the file service). From now on it opens the files with that ending | as `START` |
 //! | 8 `OPENER` | the user's language in two letters and the ending of a file's name ([`Ending`]) | as `APP`: the app that the user has chosen for such files, or empty |
 //! | 9 `FORGET` | the ending: the user has chosen one of Toren's own apps | as `OPENER`, empty |
 //! | 3 `ICON` | the app's id | nothing, with a memory object to read if it has an icon that can be shown: `u32` width, `u32` height, eight bytes of nothing, and four bytes (red, green, blue, opacity) for each pixel |
@@ -21,7 +21,7 @@
 use libtoren::wire::{DecodeError, HEADER_SIZE, Packet, header};
 
 pub const PROTOCOL: u16 = 14;
-pub const VERSION: u16 = 6;
+pub const VERSION: u16 = 7;
 /// As long as a file's name can be.
 pub const ID: usize = 255;
 /// More than fits in a row of the menu.
@@ -35,11 +35,13 @@ pub const ICON_HEAD: usize = 16;
 /// An icon with that.
 pub const ICON_BYTES: usize = ICON_HEAD + EDGE * EDGE * 4;
 /// The longest message in either direction: `START`, or the answer to `APP`.
-pub const MAX_ENCODED: usize = HEADER_SIZE + BEFORE + 1 + ID + NAME;
+pub const MAX_ENCODED: usize = HEADER_SIZE + BEFORE + 1 + 1 + ID + NAME;
 /// The colours and the language.
 const BEFORE: usize = 32;
 /// The app that runs Windows programs, if it is installed. It is not in the list: they are.
 pub const WINE: &str = "org.winehq.Wine";
+/// Runs the Windows programs that draw with Direct3D (ADR-0072). It needs [`WINE`] beside it, and is not in the list either.
+pub const PROTON: &str = "com.valvesoftware.Steam.CompatibilityTool.Proton-GE";
 /// How the id of a Windows program begins, which no app from Flathub has: those have at least two points. Then comes the
 /// name of its folder, and in the list also `/` and one of its shortcuts in the Start menu, of which it can have several.
 pub const WINDOWS: &str = "windows.";
@@ -87,6 +89,33 @@ impl Ending {
 
     pub fn as_str(&self) -> &str {
         core::str::from_utf8(&self.bytes[..usize::from(self.len)]).unwrap_or_default()
+    }
+}
+
+/// What a Windows program runs in.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum Engine {
+    Wine = 1,
+    Proton = 2,
+}
+
+impl Engine {
+    /// The app that it is.
+    pub fn app(self) -> &'static str {
+        match self {
+            Self::Wine => WINE,
+            Self::Proton => PROTON,
+        }
+    }
+
+    fn decode(number: u8) -> Result<Option<Self>, DecodeError> {
+        match number {
+            0 => Ok(None),
+            1 => Ok(Some(Self::Wine)),
+            2 => Ok(Some(Self::Proton)),
+            _ => Err(DecodeError::Value),
+        }
     }
 }
 
@@ -139,6 +168,8 @@ pub enum Request<'a> {
     Start {
         colours: Colours,
         language: Language,
+        /// From now on this Windows program runs in it.
+        engine: Option<Engine>,
         layout: &'a str,
         id: &'a str,
     },
@@ -264,10 +295,14 @@ pub enum Outcome {
     Preparing = 10,
     /// It is gone, with its `C:`.
     Removed = 11,
+    /// A Windows program that draws with Direct3D, and [`PROTON`] is not installed.
+    NoProton = 12,
+    /// It is open, and runs in the other [`Engine`] than the user chose now. Nothing was changed.
+    OtherEngine = 13,
 }
 
 impl Outcome {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 14] = [
         Self::Started,
         Self::Running,
         Self::Full,
@@ -280,6 +315,8 @@ impl Outcome {
         Self::Passed,
         Self::Preparing,
         Self::Removed,
+        Self::NoProton,
+        Self::OtherEngine,
     ];
 }
 
@@ -407,9 +444,15 @@ impl<'a> Request<'a> {
             Request::Start {
                 colours,
                 language,
+                engine,
                 layout,
                 id,
-            } => encode_two(START, &before(colours, language), (layout, id), out),
+            } => {
+                let mut start = [0; BEFORE + 1];
+                start[..BEFORE].copy_from_slice(&before(colours, language));
+                start[BEFORE] = engine.map_or(0, |engine| engine as u8);
+                encode_two(START, &start, (layout, id), out)
+            }
             Request::OpenWith {
                 colours,
                 language,
@@ -462,7 +505,12 @@ impl<'a> Request<'a> {
             }
             (op @ (START | OPEN_WITH), rest) => {
                 let (colours, rest) = decode_colours(rest)?;
-                let (language, rest) = decode_language(rest)?;
+                let (language, mut rest) = decode_language(rest)?;
+                let mut engine = None;
+                if op == START {
+                    let (number, more) = rest.split_first().ok_or(DecodeError::Length)?;
+                    (engine, rest) = (Engine::decode(*number)?, more);
+                }
                 let (layout, id) = decode_two(rest)?;
                 check_id(id)?;
                 check_layout(layout)?;
@@ -470,6 +518,7 @@ impl<'a> Request<'a> {
                     START => Request::Start {
                         colours,
                         language,
+                        engine,
                         layout,
                         id,
                     },
@@ -666,6 +715,7 @@ mod tests {
         let start = |layout, id| Request::Start {
             colours,
             language,
+            engine: Some(Engine::Proton),
             layout,
             id,
         };
@@ -698,6 +748,17 @@ mod tests {
             let len = request.encode(&mut bytes).unwrap();
             assert_eq!(Request::decode(&bytes[..len]), Ok(request));
             assert!(Request::decode(&bytes[..len - 1]).is_err());
+        }
+        for engine in [None, Some(Engine::Wine)] {
+            let request = Request::Start {
+                colours,
+                language,
+                engine,
+                layout: "se",
+                id: KMINES,
+            };
+            let len = request.encode(&mut bytes).unwrap();
+            assert_eq!(Request::decode(&bytes[..len]), Ok(request));
         }
         for request in [open("Räkna ut.exe"), open(&long[..NAME])] {
             let len = request.encode(&mut bytes).unwrap();
@@ -735,8 +796,10 @@ mod tests {
         }
         // The first text is said to be longer than all there is.
         let len = start("se", KMINES).encode(&mut bytes).unwrap();
-        bytes[HEADER_SIZE + 32] = 200;
+        bytes[HEADER_SIZE + 33] = 200;
         assert_eq!(Request::decode(&bytes[..len]), Err(DecodeError::Length));
+        bytes[HEADER_SIZE + 32] = 3;
+        assert_eq!(Request::decode(&bytes[..len]), Err(DecodeError::Value));
         bytes[HEADER_SIZE + 30] = b'/';
         assert_eq!(Request::decode(&bytes[..len]), Err(DecodeError::Value));
         for wrong in ["", "s", "SV", "å", "swe"] {

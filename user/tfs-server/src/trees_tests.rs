@@ -1323,7 +1323,7 @@ fn import(files: &mut Disk<Client>, to: Node, from: &std::path::Path) {
 }
 
 #[test]
-#[ignore = "writes a QEMU test pool with the files of a folder, and installed apps if there are some"]
+#[ignore = "writes a QEMU test pool with the files of a folder, and installed apps and files of the user's if there are some"]
 fn write_linux_test_pool() {
     let var = |name| std::env::var(name).expect(name);
     let mut device = MemDevice::new(var("TFS_LINUX_BLOCKS").parse().unwrap());
@@ -1338,20 +1338,34 @@ fn write_linux_test_pool() {
     let mut files = open(&shared, 0);
     let root = files.root();
     import(&mut files, root, var("TFS_LINUX_FOLDER").as_ref());
-    if let Some(apps) = std::env::var_os("TFS_LINUX_APPS") {
+    let mut others = Vec::new();
+    if let Some(from) = std::env::var_os("TFS_LINUX_APPS") {
+        others.push(("/apps".to_string(), from.into()));
+    }
+    if let Some(from) = std::env::var_os("TFS_LINUX_USER") {
+        // Each folder by itself: `/user` holds protected ones, so it is never somebody's whole tree.
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().into_string().unwrap();
+            others.push((format!("/user/{name}"), entry.path()));
+        }
+    }
+    for (client, (place, from)) in (1..).zip(others) {
         let root = {
             let (service, _) = &mut *shared.borrow_mut();
-            let make = |fs: &mut tfs::fs::Fs<MemDevice>, vol, dir, name: &[u8]| {
-                fs.mkdir(vol, dir, name).map(drop)
-            };
-            service.mutate(b"/apps", make).unwrap();
-            service.open_tree(1, b"/apps", 5, false).unwrap()
+            for path in ["/user", place.as_str()] {
+                // `/user` can be there already.
+                let _ = service.mutate(path.as_bytes(), |fs, vol, dir, name| {
+                    fs.mkdir(vol, dir, name).map(drop)
+                });
+            }
+            service
+                .open_tree(client, place.as_bytes(), 5, false)
+                .unwrap()
         };
-        import(
-            &mut Disk::new(Client(shared.clone(), 1), root),
-            root,
-            apps.as_ref(),
-        );
+        let mut disk = Disk::new(Client(shared.clone(), client), root);
+        import(&mut disk, root, &from);
+        disk.sync().unwrap();
     }
     files.sync().unwrap();
     let (service, _) = &mut *shared.borrow_mut();

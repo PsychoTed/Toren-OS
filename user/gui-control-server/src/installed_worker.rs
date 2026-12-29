@@ -7,8 +7,8 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU32, Ordering, fence};
 use libtoren::{Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, window};
 use toren_gui_proto::installed::{
-    EDGE, Ending, ICON_BYTES, ICON_HEAD, Language, MAX_ENCODED, Name, Outcome, Request, WINE,
-    decode_app, decode_icon, decode_outcome, own_id,
+    EDGE, Ending, Engine, ICON_BYTES, ICON_HEAD, Language, MAX_ENCODED, Name, Outcome, Request,
+    WINE, decode_app, decode_icon, decode_outcome, own_id,
 };
 
 use crate::connections::INSTALLED_READY;
@@ -45,6 +45,8 @@ struct Start {
     name: Name,
     layout: &'static str,
     windows: OwnedHandle,
+    /// What the user chose for a Windows program to run in, just now.
+    engine: Option<Engine>,
 }
 
 /// The one request or its answer. It belongs to the desktop's thread while [`Worker::busy`] is `false`, and to the worker
@@ -61,7 +63,7 @@ struct Slot {
     /// Which of [`LISTS`] to make: the one that the menu does not have.
     list: usize,
     answer: Option<Answer>,
-    /// With the answer to a start: which Windows program a file was, or empty. With [`Answer::Opener`]: which one it is.
+    /// With the answer to a start: which Windows program a file was, or what to start again with Proton, or empty. With [`Answer::Opener`]: which one it is.
     called: AppId,
 }
 
@@ -127,7 +129,7 @@ pub struct Worker {
     opener: Option<(Ending, bool)>,
     /// The name of the app that was asked for last.
     name: Name,
-    /// After [`Done::Start`]: which Windows program the file was, or empty. After [`Done::Opener`]: which one it is.
+    /// After [`Done::Start`]: which Windows program the file was, or what to start again with Proton, or empty. After [`Done::Opener`]: which one it is.
     pub called: AppId,
 }
 
@@ -191,13 +193,13 @@ impl Worker {
     /// Start the app `id`. `windows`: its way to ask for windows. One that still waits for its turn is not started.
     pub fn launch(
         &mut self,
-        id: &str,
+        (id, engine): (&str, Option<Engine>),
         name: &str,
         layout: &'static str,
         windows: OwnedHandle,
     ) -> Result<(), Error> {
         let name = Name::clean(name).unwrap_or(Name::EMPTY);
-        self.launch_with(id, None, name, layout, windows)
+        self.launch_with((id, engine), None, name, layout, windows)
     }
 
     /// Have the Windows program `id` open `file`, also if it runs since before.
@@ -209,7 +211,7 @@ impl Worker {
         layout: &'static str,
         windows: OwnedHandle,
     ) -> Result<(), Error> {
-        self.launch_with(id, Some(file), name, layout, windows)
+        self.launch_with((id, None), Some(file), name, layout, windows)
     }
 
     /// As [`Self::launch`], for the program in `file`, which is not installed. `for_windows`: Wine starts it.
@@ -220,12 +222,12 @@ impl Worker {
         windows: OwnedHandle,
     ) -> Result<(), Error> {
         let id = if for_windows { WINE } else { "" };
-        self.launch_with(id, Some(file), name, layout, windows)
+        self.launch_with((id, None), Some(file), name, layout, windows)
     }
 
     fn launch_with(
         &mut self,
-        id: &str,
+        (id, engine): (&str, Option<Engine>),
         file: Option<OwnedHandle>,
         name: Name,
         layout: &'static str,
@@ -237,6 +239,7 @@ impl Worker {
             name,
             layout,
             windows,
+            engine,
         });
         self.name = name;
         self.go_on()
@@ -478,6 +481,7 @@ fn launch(apps: Endpoint, start: Start) -> (Outcome, AppId) {
         None => Request::Start {
             colours,
             language,
+            engine: start.engine,
             layout,
             id,
         },

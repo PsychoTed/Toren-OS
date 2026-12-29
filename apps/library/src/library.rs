@@ -14,6 +14,7 @@ use toren_gui::app::{
     SCROLL_BAR, Task, Text, TextSize, Timer, WindowSpec, button, canvas, column, every, label,
     list, row,
 };
+use toren_gui_proto::installed::PROTON;
 use toren_gui_proto::library::{Request, State, Work};
 use toren_shelf::{About, apps, at, find};
 
@@ -152,6 +153,7 @@ pub enum Msg {
     Erase,
     Select(usize),
     Open(usize),
+    OpenProton,
     Back,
     Install,
     UpdateAll,
@@ -379,7 +381,7 @@ impl<S: System> Library<S> {
         let name = self
             .listed(id)
             .and_then(|app| app.name(self.system.language()));
-        name.unwrap_or(id).into()
+        name.unwrap_or(plain_name(id)).into()
     }
 
     /// What the service does, why it failed, or what is there now, for the line at the bottom.
@@ -595,8 +597,9 @@ impl<S: System> Library<S> {
         let installed = self.installed(id);
         let listed = self.listed(id);
         let id: &str = self.page.as_deref().unwrap_or_default();
+        let is_known = listed.is_some() || installed.is_some();
         let app = listed.or(installed).unwrap_or(About::nothing(id));
-        let name = app.name(language).unwrap_or(app.id);
+        let name = app.name(language).unwrap_or(plain_name(app.id));
         let picture = self.picture(app.id, name, 40);
         let name = label(Text::data(name)); // i18n: data (the app's own words)
         let is_free = self.is_free();
@@ -620,7 +623,11 @@ impl<S: System> Library<S> {
             let mut others = apps(&self.installed).filter_map(|app| app.runtime());
             others.any(|(other, ..)| other == runtime)
         });
-        let lines = page::lines(&app, installed.as_ref(), is_there, language);
+        let mut lines = page::lines(&app, installed.as_ref(), is_there, language);
+        if !is_known {
+            // The desktop opened the page, and the shelf is not there yet.
+            lines.clear();
+        }
         let rows = list(lines.len(), move |at| match lines.get(at) {
             Some(line) => line.element(),
             None => label(Text::data("")), // i18n: data (cannot happen)
@@ -650,6 +657,14 @@ impl<S: System> Library<S> {
 /// Room without anything in it.
 pub fn room<'a>(width: u32) -> Element<'a, Msg> {
     label(Text::data("")).length(Length::Fixed(width)) // i18n: data (empty)
+}
+
+/// The page of the desktop's that asks for [`PROTON`].
+const PROTON_PAGE: &str = "proton";
+
+/// What an app is called when nothing is known about it.
+fn plain_name(id: &str) -> &str {
+    if id == PROTON { "Proton" } else { id }
 }
 
 /// Small text of up to two lines.
@@ -727,6 +742,10 @@ impl<S: System> App for Library<S> {
                     self.ordered = None;
                 }
             }
+            Msg::OpenProton => {
+                self.page = Some(PROTON.into());
+                self.ordered = None;
+            }
             Msg::Back => {
                 self.ordered = None;
                 if self.page.take().is_none() && !self.typed.is_empty() {
@@ -796,6 +815,11 @@ impl<S: System> App for Library<S> {
             _ if held(Modifiers::CONTROL) || held(Modifiers::ALT) => None,
             _ => event.text.filter(|ch| !ch.is_control()).map(Msg::Type),
         }
+    }
+
+    /// The desktop has a program that needs it.
+    fn page_opened(&self, page: &str) -> Option<Msg> {
+        (page == PROTON_PAGE).then_some(Msg::OpenProton)
     }
 
     fn data_ready(&self, _: bool) -> Option<Msg> {

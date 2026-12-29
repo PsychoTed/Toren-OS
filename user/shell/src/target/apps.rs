@@ -18,9 +18,9 @@ use libtoren::wire::MAX_MESSAGE;
 use libtoren::{Error, ExitStatus, KILL_ON_CLOSE, OwnedHandle, SpawnGrant, launch, rights};
 use libtoren::{Handle, process_label, process_spawn};
 use linux_image::input::FILE;
-use linux_image::places::{APP, DOWNLOADS, HOME, RUNTIME};
+use linux_image::places::{APP, DOWNLOADS, HOME, PROTON as PROTON_PROGRAM, RUNTIME};
 use manifest::{Manifest, Search, file_arguments};
-use toren_gui_proto::installed::{Ending, Name};
+use toren_gui_proto::installed::{Ending, Name, PROTON};
 use toren_net::{protocol as np, why};
 
 #[path = "../../../packages-exit.rs"]
@@ -56,7 +56,7 @@ const NET: u64 = if cfg!(feature = "test-repository") {
 
 /// What the shell needs of what an app says about itself.
 struct About {
-    /// Its program in `/app/bin`.
+    /// Its program, below `/app`.
     command: Arguments,
     /// The folder with the versions of its runtime.
     runtime: Arguments,
@@ -128,9 +128,14 @@ fn about(tfs: Handle, app: &str) -> Result<About, Failed> {
     let about = about.utf8_chunks().next().map_or("", |c| c.valid());
     let about = Manifest::new(about);
     let wrong = || Failed::File(protocol::ERR_MALFORMED);
-    let command = about.command().ok_or_else(wrong)?;
+    // It was made as a part of another app, so it says less.
+    let is_proton = app.rsplit('/').nth(1) == Some(PROTON);
+    let (command, runtime) = match is_proton {
+        true => ("wine", about.get("ExtensionOf", "runtime")),
+        false => (about.command().ok_or_else(wrong)?, about.runtime()),
+    };
     let command = command.strip_prefix("/app/bin/").unwrap_or(command);
-    let mut runtime = about.runtime().ok_or_else(wrong)?.split('/');
+    let mut runtime = runtime.ok_or_else(wrong)?.split('/');
     let (Some(base), Some(_), Some(branch)) = (runtime.next(), runtime.next(), runtime.next())
     else {
         return Err(wrong());
@@ -139,11 +144,19 @@ fn about(tfs: Handle, app: &str) -> Result<About, Failed> {
         return Err(wrong());
     }
     Ok(About {
-        command: text(format_args!("{command}"))?,
+        command: match is_proton {
+            true => text(format_args!(
+                "{}",
+                PROTON_PROGRAM.trim_start_matches("/app/")
+            ))?,
+            false => text(format_args!("bin/{command}"))?,
+        },
         runtime: text(format_args!("{RUNTIMES}/{base}/{branch}"))?,
-        wants_network: about
-            .list("Context", "shared")
-            .any(|what| what == "network"),
+        // Wine says so, and the programs are the same.
+        wants_network: is_proton
+            || about
+                .list("Context", "shared")
+                .any(|what| what == "network"),
         wants_downloads: downloads::wants(about.list("Context", "filesystems")),
         wants_sound: about
             .list("Context", "sockets")
@@ -156,7 +169,7 @@ fn about(tfs: Handle, app: &str) -> Result<About, Failed> {
 /// program starts.
 #[inline(never)]
 fn program_file(tfs: Handle, app: &str, command: &str) -> Result<(OwnedHandle, u64), Failed> {
-    let file = text(format_args!("{app}/files/bin/{command}"))?;
+    let file = text(format_args!("{app}/files/{command}"))?;
     starter(tfs, file.as_str())
 }
 
@@ -462,9 +475,10 @@ impl Shell {
     #[inline(never)]
     pub(super) fn file_arguments(&self, id: &str, app: &str) -> Option<Arguments> {
         let command = about(self.tfs?, app).ok()?.command;
+        let command = command.as_str().rsplit('/').next()?;
         let mut exec = Search::new("Desktop Entry", "Exec");
         self.look_in_entry(id, app, |part| {
-            let words = file_arguments(exec.look(part)?, command.as_str(), FILE);
+            let words = file_arguments(exec.look(part)?, command, FILE);
             let mut args = Arguments::EMPTY;
             let written = words.map(|mut words| words.try_for_each(|word| write!(args, "{word} ")));
             Some(
@@ -539,7 +553,7 @@ impl Shell {
             }
         }
         let file = program_file(tfs, app, about.command.as_str())?;
-        let name = text(format_args!("/app/bin/{}", about.command.as_str()))?;
+        let name = text(format_args!("/app/{}", about.command.as_str()))?;
         let with_downloads;
         let folders: &[Folder] = match downloads {
             None => &folders,

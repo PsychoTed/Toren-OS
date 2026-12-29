@@ -116,6 +116,17 @@ fn narrow(bytes: &[u8]) -> impl Iterator<Item = Option<char>> + '_ {
 
 /// The place that the shortcut names for its icon, or else the program that it starts.
 pub fn place(link: &[u8]) -> Option<Place> {
+    let (program, icon) = places(link)?;
+    icon.or(program)
+}
+
+/// The program that the shortcut starts.
+pub fn program(link: &[u8]) -> Option<Place> {
+    places(link)?.0
+}
+
+/// The program that the shortcut starts, and where it has its icon if it says so.
+fn places(link: &[u8]) -> Option<(Option<Place>, Option<Place>)> {
     const HEAD: usize = 76;
     const TARGET: usize = 1;
     const INFO: usize = 2;
@@ -152,7 +163,7 @@ pub fn place(link: &[u8]) -> Option<Place> {
             _ => Place::new(narrow(text), index),
         }
     });
-    icon.flatten().or(program)
+    Some((program, icon.flatten()))
 }
 
 /// The path of the program, in the part of a shortcut about where it is.
@@ -367,6 +378,9 @@ mod tests {
             // Cut short it can still be known, but never goes wrong.
             place(&link[..len]);
         }
+        let other = shortcut(r"C:\a.exe", Some((r"C:\b.ico", 0)));
+        assert_eq!(super::program(&other).unwrap().path(), "a.exe");
+        assert_eq!(place(&other).unwrap().path(), "b.ico");
         let icon = |path| place(&shortcut(r"C:\a.exe", Some((path, -5)))).unwrap();
         let found = icon(r"%ProgramFiles%\Räksmörgås\b.ico");
         assert_eq!(found.path(), "Program Files/Räksmörgås/b.ico");

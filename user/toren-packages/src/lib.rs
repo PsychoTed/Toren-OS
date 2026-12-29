@@ -15,7 +15,7 @@
 //! | `.list-*`, `.verified-*` | The last lists of apps, by their checksums |
 //! | `.catalogue-*` | What people read about the apps ([`toren_flatpak::Condenser`]) |
 //! | `.icons-*` | The apps' pictures ([`toren_shelf::icons`]) |
-//! | `.shelf` | All of it together, as the window of the app library reads it ([`toren_shelf`]) |
+//! | `.shelf-*` | All of it together, as the window of the app library reads it ([`toren_shelf`]) |
 //! | `.index` | When the newest index was signed. An older one is refused from then on |
 //!
 //! A version is the first 16 digits of the commit. An app is moved to its place when all of it is there and on the disk, and
@@ -35,6 +35,7 @@ mod place;
 mod shelf;
 #[cfg(test)]
 mod tests;
+mod tool;
 
 use alloc::format;
 use alloc::string::String;
@@ -42,6 +43,7 @@ use alloc::vec::Vec;
 use extension::Extension;
 use language::ENDS;
 pub use language::Untranslated;
+pub use tool::PROTON;
 use toren_flatpak::{Checksum, Index, Keys, Manifest, PROCESSOR, Summary, is_name, path, unpack};
 
 /// What the name of the list with the verified apps begins with.
@@ -187,13 +189,13 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
         let index = self.index()?;
         let (checksum, list) = self.list(&index, "")?;
         let list = Summary::parse(&checksum, &list)?;
-        let name = format!("app/{id}/{PROCESSOR}/stable");
+        let name = tool::full_name(id);
         let app = list.find(&name)?.ok_or(Error::Unknown)?;
         let manifest = Manifest::new(app.manifest);
         if manifest.get("Extra Data", "uri").is_some() {
             return Err(Error::Incomplete);
         }
-        let wanted = manifest.runtime().and_then(runtime);
+        let wanted = tool::runtime_of(id, manifest).and_then(runtime);
         let (base, branch) = wanted.ok_or(BAD)?;
         let runtime_name = format!("runtime/{base}/{PROCESSOR}/{branch}");
         let shared = list.find(&runtime_name)?.ok_or(BAD)?;
@@ -288,7 +290,7 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
                 let manifest = self.manifest_of(&id, &version)?;
                 let manifest = Manifest::new(&manifest);
                 let extensions = self.extensions_of(&id, &version, manifest)?;
-                let runtime = manifest.runtime().unwrap_or_default().into();
+                let runtime = tool::runtime_of(&id, manifest).unwrap_or_default().into();
                 let id = id.clone();
                 found.push(Installed {
                     id,
@@ -433,7 +435,7 @@ fn append(all: &mut Vec<u8>, piece: &[u8]) -> Result<()> {
 /// user's language. One that is no longer in the list stays as it is.
 pub(crate) fn newer(list: &(Checksum, Vec<u8>), app: &Installed) -> Result<Option<u64>> {
     let list = Summary::parse(&list.0, &list.1)?;
-    let app_name = format!("app/{}/{PROCESSOR}/stable", app.id);
+    let app_name = tool::full_name(&app.id);
     let is_new = list
         .find(&app_name)?
         .is_some_and(|new| version(&new.commit) != app.version);

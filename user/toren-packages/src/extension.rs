@@ -4,7 +4,7 @@
 
 use crate::fetch::{FILES, TREE};
 use crate::language::ENDS;
-use crate::{APPS, Disk, NEW, Packages, Progress, Result, Server, version};
+use crate::{APPS, Disk, NEW, Packages, Progress, Result, Server, tool, version};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -24,10 +24,25 @@ pub struct Extension {
     folder: Vec<String>,
 }
 
+impl Extension {
+    /// One that is not there yet.
+    pub(crate) fn new(id: &str, branch: &str, folder: &[&str]) -> Self {
+        Extension {
+            name: format!("runtime/{id}/{PROCESSOR}/{branch}"),
+            version: String::new(),
+            id: id.into(),
+            folder: folder.iter().copied().map(String::from).collect(),
+        }
+    }
+}
+
 /// What `manifest` says that belongs to its app always. Not what only some computers need, what the app must be told to look
 /// for, and what has only names for other parts: Toren does not do that. Translations come as [`crate::Untranslated`].
-pub(crate) fn extensions(manifest: Manifest<'_>) -> impl Iterator<Item = Extension> + use<'_> {
-    manifest.headings().filter_map(move |heading| {
+pub(crate) fn extensions<'a>(
+    app: &str,
+    manifest: Manifest<'a>,
+) -> impl Iterator<Item = Extension> + use<'a> {
+    let own = manifest.headings().filter_map(move |heading| {
         let id = heading.strip_prefix("Extension ")?;
         let other = [
             "no-autodownload",
@@ -46,13 +61,9 @@ pub(crate) fn extensions(manifest: Manifest<'_>) -> impl Iterator<Item = Extensi
         if !good || id.ends_with(ENDS) || other.iter().any(says) {
             return None;
         }
-        Some(Extension {
-            name: format!("runtime/{id}/{PROCESSOR}/{branch}"),
-            version: String::new(),
-            id: id.into(),
-            folder: folder.into_iter().map(String::from).collect(),
-        })
-    })
+        Some(Extension::new(id, branch, &folder))
+    });
+    own.chain(tool::drivers_of(app, manifest))
 }
 
 impl<S: Server, D: Disk> Packages<'_, S, D> {
@@ -63,7 +74,7 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
         own: &str,
         manifest: Manifest<'_>,
     ) -> Result<Vec<Extension>> {
-        let mut found: Vec<_> = extensions(manifest).collect();
+        let mut found: Vec<_> = extensions(id, manifest).collect();
         for extension in &mut found {
             let place = [APPS, id, own, EXTENSIONS];
             if let Some(kept) = self.find_folder(&place, &extension.id)? {

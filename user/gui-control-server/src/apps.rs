@@ -37,6 +37,14 @@ pub fn opener(path: &str) -> Option<usize> {
         .position(|app| app.opens.iter().any(|t| t.eq_ignore_ascii_case(extension)))
 }
 
+/// The grant `packages` (docs/ABI.md, "Session launcher").
+const GRANT_PACKAGES: u32 = 1 << 9;
+
+/// The app that installs others, in [`APPS`]. The build gives that grant to one app at most.
+pub fn installer() -> Option<usize> {
+    APPS.iter().position(|app| app.grants & GRANT_PACKAGES != 0)
+}
+
 /// The launch request for app `index`: grant bits, then the module name.
 /// Returns the used length of `out`.
 pub fn request(index: usize, out: &mut [u8; 28]) -> Option<usize> {

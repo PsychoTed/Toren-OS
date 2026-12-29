@@ -27,6 +27,8 @@ pub const HAS_SOUND: u64 = 2;
 pub const WINDOWS: &str = "windows";
 /// The last file of a `C:` that is whole, beside it in Wine's folder [`PREFIX`]: for which version of Wine it was made.
 pub const WINDOWS_VERSION: &str = "toren-version";
+/// Proton's Wine as the app's program, by its path in the app: Flathub has Proton in a folder with files of its own beside it.
+pub const PROTON: &str = "/app/files/lib/wine/x86_64-unix/wine";
 /// Wine's folder in [`HOME`].
 pub const PREFIX: &str = ".wine";
 

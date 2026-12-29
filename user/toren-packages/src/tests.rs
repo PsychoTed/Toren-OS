@@ -551,7 +551,7 @@ fn a_part_of_an_app_can_be_new_alone() {
 fn parts_that_an_app_always_has() {
     let names = |rest: &str| -> Vec<String> {
         let text = format!("[Application]\nname=x\n[Extension org.a.Part]\n{rest}\n[Build]\n");
-        let found = extension::extensions(Manifest::new(&text));
+        let found = extension::extensions(HELLO, Manifest::new(&text));
         found.map(|part| part.name).collect()
     };
     assert_eq!(names("directory=a/b"), ["runtime/org.a.Part/x86_64/stable"]);
@@ -821,7 +821,7 @@ fn the_shelf_is_kept() {
         let shelf = with(&mut disk, Files::default(), |p| p.shelf()).0;
         assert_eq!(quiet(&mut disk), Some((NOW, shelf.unwrap())));
     }
-    let file = (&mut disk).lookup(0, ".shelf").unwrap().unwrap();
+    let file = (&mut disk).lookup(0, ".shelf-2").unwrap().unwrap();
     (&mut disk).write(file, 40, b"x").unwrap();
     assert_eq!(quiet(&mut disk), None);
 }
