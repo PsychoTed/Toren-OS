@@ -33,7 +33,7 @@ cancel. "Get Proton" opens Proton's page in the app library, where the user sees
 
 It is in `/apps/linux/`, as Wine is, and the package service installs, updates and removes it with the same code (`user/toren-packages/src/tool.rs`).
 On Flathub it is an extension of Steam, so Toren takes its runtime from there. Mesa's Vulkan driver for the same runtime is installed as a
-part of it, in `/app/graphics`. Together they are 674 MB to fetch, and the runtime is Wine's. The Apps menu does not show Proton, since it
+part of it, in `/app/graphics`. Together they are 758 MB to fetch (December 2026, as Flathub states it), and the runtime is Wine's. The Apps menu does not show Proton, since it
 starts nothing by itself.
 
 Because it is an ordinary app, it can also be put into an image with `tools/app-bundle`, as Wine is.
@@ -67,6 +67,12 @@ only that, our tests for Direct3D 11 and 12 draw the same pictures, for 32 and 6
 Wine and vkd3d-proton are LGPL, DXVK is zlib, and Valve's own parts are BSD. The fonts that are named `arial` or `msyh` are free fonts under the names
 that Windows programs ask for. Not clear are a part that Flathub calls proprietary, and the origin of some sounds in the bank for MIDI. As long as
 that is so, Proton is not in an image that others can download. Each computer gets it from Flathub.
+
+## Left out: a ready `C:` for new games
+
+Wine makes one `C:` that every new program begins as. The same for Proton was tried on Linux on 2026-12-29 and works, but it is not worth its price.
+The first game would wait 38 seconds instead of 32, each later one would save 11, and it takes 212 MB. A game that comes with an installer gains nothing:
+its `C:` was made for the installer, which runs in Wine.
 
 ## Not solved
 

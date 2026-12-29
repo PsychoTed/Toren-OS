@@ -1,6 +1,6 @@
 # ADR-0044: A virtual machine is a capability, and its devices live in user mode
 
-- **Status:** Decided (2026-12-23, John: the driver VM belongs in the ordinary image)
+- **Status:** Decided (2026-12-23, John: the driver VM belongs in the ordinary image). Supplemented by [ADR-0075](0075-the-threads-of-a-core.md) (the other thread of the core, section 6)
 - **Type:** Kernel interface, security boundary
 - **Supplements:** [ADR-0021](0021-hypervisor-prototype.md), [ADR-0022](0022-driver-strategy.md), [ADR-0026](0026-user-space-driver-abi.md)
 - **Date:** 2026-12-22

@@ -349,6 +349,12 @@ const SEC_IVRS: u32 = 1 << 9;
 /// The processor is open to Meltdown, and programs run without the kernel mapped.
 const SEC_MELTDOWN: u32 = 1 << 10;
 const SEC_ISOLATION: u32 = 1 << 11;
+/// Two threads of a core work; or one of each does, and the others rest.
+const SEC_THREADS_SHARED: u32 = 1 << 12;
+const SEC_THREADS_REST: u32 = 1 << 13;
+/// The processor says which threads share a core, and lets them read each other's data.
+const SEC_THREADS_KNOWN: u32 = 1 << 14;
+const SEC_THREADS_LEAK: u32 = 1 << 15;
 
 /// How many lines `log system` shows when not told.
 const LOG_LINES: u64 = 40;
@@ -1369,6 +1375,15 @@ impl Shell {
             (false, true) => (false, self.t(Msg::SecIsolationMissing)),
         };
         self.status_line(Msg::SecIsolation, safe, format_args!("{isolation}"));
+        let (safe, threads) = match (bits & SEC_THREADS_SHARED != 0, bits & SEC_THREADS_LEAK != 0) {
+            _ if bits & SEC_THREADS_REST != 0 => (true, Msg::SecThreadsRest),
+            (true, true) => (false, Msg::SecThreadsLeak),
+            (true, false) => (false, Msg::SecThreadsShared),
+            _ if bits & SEC_THREADS_KNOWN == 0 => (false, Msg::SecThreadsUnknown),
+            _ => (true, Msg::SecThreadsNone),
+        };
+        let threads = self.t(threads);
+        self.status_line(Msg::SecThreads, safe, format_args!("{threads}"));
         if bits & SEC_KASLR_KNOWN != 0 {
             let kaslr = bits & SEC_KASLR != 0;
             // The kernel never reports where it is loaded (DOS-198).
@@ -1472,7 +1487,11 @@ impl Shell {
                 .field_bool("umip", bit(4))
                 .field_bool("hw_random", bit(5))
                 .field_bool("meltdown_affected", bits & SEC_MELTDOWN != 0)
-                .field_bool("page_table_isolation", bits & SEC_ISOLATION != 0);
+                .field_bool("page_table_isolation", bits & SEC_ISOLATION != 0)
+                .field_bool("core_threads_known", bits & SEC_THREADS_KNOWN != 0)
+                .field_bool("core_threads_shared", bits & SEC_THREADS_SHARED != 0)
+                .field_bool("core_threads_rest", bits & SEC_THREADS_REST != 0)
+                .field_bool("core_threads_leak", bits & SEC_THREADS_LEAK != 0);
             j.key("kaslr");
             if bits & SEC_KASLR_KNOWN != 0 {
                 j.begin_obj()

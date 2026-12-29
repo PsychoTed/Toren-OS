@@ -237,7 +237,7 @@ impl<'a> Wire<'a> for Open {
 }
 
 structures! {
-    Metadata { kind size permissions links modified }
+    Metadata { kind size permissions links modified to_read }
     Entry { node kind name }
     OpenState { position flags }
     Lock { owner write start end }
