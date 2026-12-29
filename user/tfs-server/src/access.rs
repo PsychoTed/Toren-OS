@@ -73,8 +73,8 @@ pub const LOOSE: &[u8] = b".files";
 /// The name in [`WINDOWS_APPS_ROOT`] of what is left of the programs that the user removed, with a folder for each.
 pub const REMOVED: &[u8] = b".old";
 
-/// The file in an app's folder in [`LINUX_APPS_ROOT`] or [`WINDOWS_APPS_ROOT`] with what the user lets it do (ADR-0065
-/// section 10). The app itself gets only folders beside it.
+/// The file in an app's folder in [`LINUX_APPS_ROOT`] or [`WINDOWS_APPS_ROOT`] with what the user lets it do (ADR-0065,
+/// "What an app may do"). The app itself gets only folders beside it.
 pub const RIGHTS: &[u8] = b"rights";
 
 /// The user's folder for what comes from the internet, with one in it for each app that asks for it.

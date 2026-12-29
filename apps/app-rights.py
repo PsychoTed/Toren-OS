@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT OR Apache-2.0
 """Boot the ISO with an installed Linux app, and change what it may do on its permissions page while it runs
-(ADR-0065, section 10).
+(ADR-0065, "What an app may do").
 
 Needs an ISO built with `make iso USER_FEATURES=gui-control-server/test-menu-trace APP_FEATURES=powerbox/test-trace`.
 The app (linux/tests/programs/rights.rs) has a window and all the time tries to reach two servers, which are this script

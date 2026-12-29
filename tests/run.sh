@@ -2199,17 +2199,18 @@ if grep -q '^driver-vm-sound-linux-' <<< "$selected"; then
     python3 -I tests/window_files.py "$LINUX_SOUND" paplay &&
         python3 -I tools/driver-vm/sound-tone.py write "$LINUX_SOUND/tone.wav" 6 44100 ||
         { echo "paplay is missing (apt install pulseaudio-utils)." >&2; exit 2; }
-    # Two apps with it, as `apps install` leaves them. Only one asks for sound.
+    # Three apps with it, as `apps install` leaves them. The first does not ask for sound, and the user refuses it to another.
     rm -rf "$LINUX_SOUND_APPS"
     runtime=$LINUX_SOUND_APPS/runtimes/org.example.Platform/1/1/files
     mkdir -p "$runtime/lib"
     cp -r "$LINUX_SOUND/lib/." "$LINUX_SOUND/usr/lib/." "$runtime/lib"
     cp -r "$LINUX_SOUND/lib64" "$runtime/lib64"
-    for app in loud silent; do
+    for app in loud silent refused; do
         folder=$LINUX_SOUND_APPS/linux/org.example.$app/1
         mkdir -p "$folder/files/bin"
         cp "$LINUX_SOUND/bin/paplay" "$folder/files/bin"
         cp "$LINUX_SOUND/tone.wav" "$folder/files"
+        [ "$app" != refused ] || python3 -I tools/driver-vm/sound-tone.py write "$folder/files/tone.wav" 2 44100
         printf '[Application]\nname=org.example.%s\nruntime=org.example.Platform/x86_64/1\ncommand=paplay\n[Context]\nsockets=wayland;%s\n' \
             "$app" "$([ "$app" = silent ] || echo 'pulseaudio;')" > "$folder/metadata"
     done

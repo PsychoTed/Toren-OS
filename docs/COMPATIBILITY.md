@@ -205,6 +205,7 @@ as the runtime follows it and the file service never does.
 | `/usr` | `/apps/runtimes/<id>/<branch>/<version>/files` | only to read |
 | `/home` | `/user/apps/linux/<id>/data` | what the app keeps for the user; `apps remove` leaves it |
 | `/downloads`, and `/home/Downloads` is a link to it | `/user/Downloads/<name>` | only for an app that asks for Downloads (below) |
+| nothing | `/user/apps/linux/<id>/rights` | what the user lets the app do ([ADR-0065](adr/0065-an-app-library-with-flathub.md#what-an-app-may-do)) |
 | `/` with the rest | `/user/apps/linux/<id>/cache` | what the app or Toren can make again: `/tmp`, `/var/cache`, `/etc` |
 
 **What an app downloads is in Files**, under Downloads, in a folder with the app's name. It is there for an app whose `metadata` asks for the

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! What the user lets an installed app do (ADR-0065 section 10). The app says in its metadata what it wants. It has that, except for
+//! What the user lets an installed app do (ADR-0065, "What an app may do"). The app says in its metadata what it wants. It has that, except for
 //! what the user has refused, and the home network only if the user has allowed it.
 //!
 //! What the user has changed is in the file [`FILE`] in the app's folder, beside those that the app itself gets: one digit,

@@ -58,7 +58,7 @@ const OPENER: u32 = 8;
 const FORGET: u32 = 9;
 const RIGHTS: u32 = 10;
 
-/// What the user can let an app do or not, as bits (ADR-0065 section 10).
+/// What the user can let an app do or not, as bits (ADR-0065, "What an app may do").
 pub mod rights {
     /// Everything on the internet, but not on the home network.
     pub const INTERNET: u8 = 1;
