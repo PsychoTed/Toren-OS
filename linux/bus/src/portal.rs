@@ -10,6 +10,9 @@
 //!
 //! Written from the documentation of the [file chooser](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.FileChooser.html)
 //! and of [requests](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Request.html).
+//!
+//! The programs can also ask how the desktop looks ([settings](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Settings.html)):
+//! whether it is dark. That stays as it was when the app started.
 
 use super::wire::{self, Reader};
 use super::*;
@@ -22,6 +25,11 @@ pub(crate) const APPLICATION: &str = "org.freedesktop.Application";
 pub(crate) const REQUEST: &str = "org.freedesktop.portal.Request";
 /// Of the file chooser, as it is documented.
 const VERSION: u32 = 4;
+pub(crate) const SETTINGS: &str = "org.freedesktop.portal.Settings";
+const SETTINGS_VERSION: u32 = 2;
+/// The one group of settings that there is, and the setting in it.
+pub(crate) const APPEARANCE: &str = "org.freedesktop.appearance";
+pub(crate) const SCHEME: &str = "color-scheme";
 
 /// Questions of one app without an answer. One dialog can be open at a time, so more make no sense.
 const MAX_QUESTIONS: usize = 8;
@@ -69,6 +77,16 @@ impl Answer<'_> {
     const OTHER: u32 = 2;
 }
 
+/// What programs should look like, with the numbers of the documentation.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Scheme {
+    /// The program decides.
+    #[default]
+    Any = 0,
+    Dark = 1,
+    Light = 2,
+}
+
 struct Open {
     number: u32,
     /// Who asked, by its own name.
@@ -79,6 +97,7 @@ struct Open {
 
 pub struct Portal {
     program: Program,
+    scheme: Scheme,
     serial: u32,
     count: u32,
     open: Vec<Open>,
@@ -90,10 +109,11 @@ pub struct Portal {
 
 impl Portal {
     /// Has to come before the programs, so that none can take its name.
-    pub fn start(bus: &mut Bus) -> Portal {
+    pub fn start(bus: &mut Bus, scheme: Scheme) -> Portal {
         let program = bus.connect(1);
         let mut portal = Portal {
             program,
+            scheme,
             serial: 0,
             count: 0,
             open: Vec::new(),
@@ -299,24 +319,40 @@ impl Portal {
                     )),
                 };
             }
-            (PROPERTIES, "GetAll") if place == PLACE && texts.next() == Some(CHOOSER) => {
-                return Ok(Values::properties(|list| {
-                    property(list, "version", "u");
-                    list.u32(VERSION);
-                }));
+            (PROPERTIES, "GetAll") if place == PLACE => {
+                if let Some(version) = texts.next().and_then(version) {
+                    return Ok(Values::properties(|list| {
+                        property(list, "version", "u");
+                        list.u32(version);
+                    }));
+                }
             }
-            (PROPERTIES, "Get")
-                if place == PLACE
-                    && texts.next() == Some(CHOOSER)
-                    && texts.next() == Some("version") =>
-            {
-                let mut values = Values {
-                    types: "v".into(),
-                    ..Values::default()
-                };
-                values.values.signature("u");
-                values.values.u32(VERSION);
-                return Ok(values);
+            (PROPERTIES, "Get") if place == PLACE => {
+                let version = texts.next().and_then(version);
+                if let Some(version) = version.filter(|_| texts.next() == Some("version")) {
+                    return Ok(variant(version, 1));
+                }
+            }
+            (SETTINGS, "ReadAll") if place == PLACE => {
+                if header.signature != "as" {
+                    return Err(not_so());
+                }
+                let is_wanted = wants(Reader::new(body, header.big)).ok_or_else(not_so)?;
+                return Ok(self.settings(is_wanted));
+            }
+            (SETTINGS, "Read" | "ReadOne") if place == PLACE => {
+                if header.signature != "ss" {
+                    return Err(not_so());
+                }
+                if (texts.next(), texts.next()) != (Some(APPEARANCE), Some(SCHEME)) {
+                    return Err(refusal(
+                        "org.freedesktop.portal.Error.NotFound",
+                        "there is no such setting",
+                    ));
+                }
+                // As it is documented: the older call has its value in one more variant.
+                let depth = if member == "Read" { 2 } else { 1 };
+                return Ok(variant(self.scheme as u32, depth));
             }
             (CHOOSER, "OpenFile" | "SaveFile") if place == PLACE => {
                 if header.signature != "ssa{sv}" {
@@ -335,6 +371,25 @@ impl Portal {
             "org.freedesktop.DBus.Error.UnknownMethod",
             format!("Toren's portal has no {interface}.{member}"),
         ))
+    }
+
+    /// All settings, or none.
+    fn settings(&self, is_wanted: bool) -> Values {
+        let mut values = Values {
+            types: "a{sa{sv}}".into(),
+            ..Values::default()
+        };
+        values.values.array(8, |list| {
+            if is_wanted {
+                list.align(8);
+                list.string(APPEARANCE);
+                list.array(8, |list| {
+                    property(list, SCHEME, "u");
+                    list.u32(self.scheme as u32);
+                });
+            }
+        });
+        values
     }
 
     /// Note a question, and say where its answer is told.
@@ -376,6 +431,42 @@ impl Portal {
         });
         Ok(handle)
     }
+}
+
+/// A number in so many variants.
+fn variant(number: u32, depth: usize) -> Values {
+    let mut values = Values {
+        types: "v".into(),
+        ..Values::default()
+    };
+    (1..depth).for_each(|_| values.values.signature("v"));
+    values.values.signature("u");
+    values.values.u32(number);
+    values
+}
+
+/// Of this interface.
+fn version(interface: &str) -> Option<u32> {
+    match interface {
+        CHOOSER => Some(VERSION),
+        SETTINGS => Some(SETTINGS_VERSION),
+        _ => None,
+    }
+}
+
+/// Whether [`APPEARANCE`] is one of the groups that a program lists. It means all with an empty list, or an empty name in
+/// it, and all that begin so with a star at the end. `None` if it is not written as it should be.
+fn wants(mut reader: Reader) -> Option<bool> {
+    let mut list = reader.array(4)?;
+    let mut is_wanted = list.is_empty();
+    while !list.is_empty() {
+        let name = list.string()?;
+        is_wanted |= match name.strip_suffix('*') {
+            Some(start) => APPEARANCE.starts_with(start),
+            None => name.is_empty() || name == APPEARANCE,
+        };
+    }
+    Some(is_wanted)
 }
 
 fn not_so() -> Refusal {
@@ -520,6 +611,12 @@ const INTROSPECTION: &str = r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS 
   <interface name="org.freedesktop.portal.FileChooser">
     <method name="OpenFile"><arg direction="in" type="s"/><arg direction="in" type="s"/><arg direction="in" type="a{sv}"/><arg direction="out" type="o"/></method>
     <method name="SaveFile"><arg direction="in" type="s"/><arg direction="in" type="s"/><arg direction="in" type="a{sv}"/><arg direction="out" type="o"/></method>
+    <property name="version" type="u" access="read"/>
+  </interface>
+  <interface name="org.freedesktop.portal.Settings">
+    <method name="ReadAll"><arg direction="in" type="as"/><arg direction="out" type="a{sa{sv}}"/></method>
+    <method name="Read"><arg direction="in" type="s"/><arg direction="in" type="s"/><arg direction="out" type="v"/></method>
+    <method name="ReadOne"><arg direction="in" type="s"/><arg direction="in" type="s"/><arg direction="out" type="v"/></method>
     <property name="version" type="u" access="read"/>
   </interface>
 </node>

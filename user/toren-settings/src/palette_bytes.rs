@@ -55,6 +55,14 @@ impl Palette {
             error: next(),
         }
     }
+
+    /// Its text is brighter than what is behind it, to the eye.
+    pub fn is_dark(&self) -> bool {
+        let brightness = |[red, green, blue]: [u8; 3]| {
+            2126 * u32::from(red) + 7152 * u32::from(green) + 722 * u32::from(blue)
+        };
+        brightness(self.background) < brightness(self.text)
+    }
 }
 
 #[cfg(test)]
@@ -70,5 +78,8 @@ mod tests {
             ([0, 1, 2], [27, 28, 29])
         );
         assert_eq!(palette.to_bytes(), bytes);
+        assert!(palette.is_dark());
+        let light = Palette::from_bytes(&core::array::from_fn(|at| 255 - at as u8));
+        assert!(!light.is_dark());
     }
 }
