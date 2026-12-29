@@ -266,6 +266,35 @@ pub fn wall_clock_set(clock: Handle, unix_ns: u64, at: u64) -> Result<(), Error>
     call(58, [clock.0.into(), unix_ns, at, 0, 0, 0]).map(|_| ())
 }
 
+/// The choices of [`protection_set`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Protection {
+    /// One thread of each core works.
+    OneThread,
+    /// Two programs never share a core.
+    ProgramsApart,
+    /// Programs that have locked themselves in, and virtual machines, share a core with nothing.
+    Guard,
+    /// Anything may share a core.
+    Shared,
+    /// The barrier between programs (IBPB).
+    Barrier(bool),
+}
+
+/// Changes what programs are protected from, now (ABI `protection-set`, ADR-0075). When it returns, that holds on every core.
+/// `protection` is the capability of that name, which only the settings service has. `NotSupported` if the processor does not have
+/// it or does not say which threads share a core. `sys_info` shows what holds.
+pub fn protection_set(protection: Handle, choice: Protection) -> Result<(), Error> {
+    let (which, value) = match choice {
+        Protection::OneThread => (1, 1),
+        Protection::ProgramsApart => (1, 2),
+        Protection::Guard => (1, 3),
+        Protection::Shared => (1, 4),
+        Protection::Barrier(on) => (2, if on { 1 } else { 2 }),
+    };
+    call(65, [protection.0.into(), which, value, 0, 0, 0]).map(|_| ())
+}
+
 /// The time to stamp on files: [`unix_time_ns`], tried a few times while the RTC is busy, or 0
 /// (1970-01-01, "unknown") without one. Never the time since boot (DOS-214).
 pub fn file_time_ns() -> u64 {

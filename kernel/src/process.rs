@@ -196,8 +196,8 @@ pub fn given_up_here() -> u64 {
 
 /// `give_up_syscalls(mask)`: the running process gives up every call whose bit is set, for good and for
 /// every copy it makes from now on (ADR-0063 step 6). Only a Linux-personality process; a native one gets
-/// `Err`. The mask only grows, and nothing takes a call back. Calls N >= 64 cannot be given up (there are
-/// none), and bits for them are ignored.
+/// `Err`. The mask only grows, and nothing takes a call back. Calls N >= 64 cannot be given up;
+/// `protection_set` (65) needs a capability that no such process has.
 ///
 /// Refused unless the process is alone (`threads() == 1`), the same rule `redirect_syscalls` keeps and for
 /// the same reason: each CPU reads a per-CPU copy of the mask that the scheduler refreshes only at a

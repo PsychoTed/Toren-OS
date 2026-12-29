@@ -125,6 +125,8 @@ pub enum Kind {
     NewCode = 16,
     /// The right to set the wall clock (`wall_clock_set`, ADR-0056, ABI 0.63).
     Clock = 17,
+    /// The right to change what programs are protected from (`protection_set`, ADR-0075).
+    Protection = 18,
 }
 
 /// An IPC endpoint (0.5 step 2, `crate::ipc`). It counts the capabilities
@@ -226,6 +228,7 @@ pub enum Object {
     ConsoleHost(TryArc<crate::terminal::ConsoleHost>),
     NewCode,
     Clock,
+    Protection,
     #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
     VmCreator,
     #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
@@ -253,6 +256,7 @@ impl Object {
             Object::ConsoleHost(_) => Kind::ConsoleHost,
             Object::NewCode => Kind::NewCode,
             Object::Clock => Kind::Clock,
+            Object::Protection => Kind::Protection,
             #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
             Object::VmCreator => Kind::VmCreator,
             #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
@@ -277,7 +281,7 @@ impl Object {
             Object::SystemInfo(s) => s.id,
             Object::Launcher(l) => l.id,
             Object::ConsoleHost(h) => h.id,
-            Object::NewCode | Object::Clock => 1,
+            Object::NewCode | Object::Clock | Object::Protection => 1,
             #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
             Object::VmCreator => 1,
             #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
@@ -436,7 +440,7 @@ impl Arena {
         match &node.object {
             Some(Object::Endpoint(e)) => e.holder_added(node.rights),
             Some(Object::Notification(n)) => n.holder_added(node.rights),
-            Some(Object::Memory(_) | Object::Input(_) | Object::InputSource(_) | Object::Power(_) | Object::Spawner(_) | Object::Process(_) | Object::Console(_) | Object::SystemInfo(_) | Object::Launcher(_) | Object::ConsoleHost(_) | Object::NewCode | Object::Clock) | None => {}
+            Some(Object::Memory(_) | Object::Input(_) | Object::InputSource(_) | Object::Power(_) | Object::Spawner(_) | Object::Process(_) | Object::Console(_) | Object::SystemInfo(_) | Object::Launcher(_) | Object::ConsoleHost(_) | Object::NewCode | Object::Clock | Object::Protection) | None => {}
             #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
             Some(Object::VmCreator | Object::Vm(_) | Object::GuestMemory(_)) => {}
             Some(Object::PciDevice(_)) => {}
@@ -540,7 +544,7 @@ impl Drop for Freed {
             Some(Object::Endpoint(e)) => e.holder_gone(self.rights),
             Some(Object::Notification(n)) => n.holder_gone(self.rights),
             Some(Object::Memory(m)) => m.node_gone(MappingNode { node: self.node, generation: self.generation }),
-            Some(Object::Input(_) | Object::InputSource(_) | Object::Power(_) | Object::Spawner(_) | Object::Process(_) | Object::Console(_) | Object::SystemInfo(_) | Object::Launcher(_) | Object::ConsoleHost(_) | Object::NewCode | Object::Clock) | None => {}
+            Some(Object::Input(_) | Object::InputSource(_) | Object::Power(_) | Object::Spawner(_) | Object::Process(_) | Object::Console(_) | Object::SystemInfo(_) | Object::Launcher(_) | Object::ConsoleHost(_) | Object::NewCode | Object::Clock | Object::Protection) | None => {}
             #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
             Some(Object::GuestMemory(stop)) => stop.now(),
             #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
@@ -1368,7 +1372,7 @@ fn endpoint_root(t: &Table, r: u32, f: u32) -> Result<u32, CapError> {
 fn endpoint_id(t: &Table, h: u32) -> Option<u64> {
     match t.object(h, 0).ok()? {
         Object::Endpoint(e) => Some(e.id),
-        Object::Notification(_) | Object::Memory(_) | Object::Input(_) | Object::InputSource(_) | Object::Power(_) | Object::Spawner(_) | Object::Process(_) | Object::Console(_) | Object::SystemInfo(_) | Object::Launcher(_) | Object::ConsoleHost(_) | Object::NewCode | Object::Clock => None,
+        Object::Notification(_) | Object::Memory(_) | Object::Input(_) | Object::InputSource(_) | Object::Power(_) | Object::Spawner(_) | Object::Process(_) | Object::Console(_) | Object::SystemInfo(_) | Object::Launcher(_) | Object::ConsoleHost(_) | Object::NewCode | Object::Clock | Object::Protection => None,
         #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
         Object::VmCreator | Object::Vm(_) | Object::GuestMemory(_) => None,
         Object::PciDevice(_) => None,
