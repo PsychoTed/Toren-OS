@@ -1,6 +1,7 @@
 # ADR-0032: Network stack in user mode and the browser track
 
-- **Status:** Proposal
+- **Status:** Decided (John, 2026-12-29, approved together with others, to be reviewed one by one)
+- **Implementation:** Partly built (2026-12-29): `net-service`, and TLS in the program ([ADR-0059](0059-tls-for-programs.md)). **Not built:** `virtio-net`, IPv6, content blocking, and all of the browser track: Toren has no browser of its own.
 - **Type:** Architecture
 - **Supplements:** [ADR-0017](0017-personalities-and-abi-preparations.md), [ADR-0022](0022-driver-strategy.md), [ADR-0026](0026-user-space-driver-abi.md), [ADR-0027](0027-app-sandboxing-policy.md), [ADR-0029](0029-app-facing-rust-api.md)
 - **Date:** 2026-12-18 (amended 2026-12-21: section 5; 2026-12-22: section 6)

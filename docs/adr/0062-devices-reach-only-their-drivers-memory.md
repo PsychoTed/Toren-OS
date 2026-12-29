@@ -1,6 +1,6 @@
 # ADR-0062: The IOMMU lets a device reach only the memory its driver was given
 
-- **Status:** Proposal
+- **Status:** Decided (John, 2026-12-29, approved together with others, to be reviewed one by one)
 - **Type:** Security policy, architecture
 - **Supplements:** [ADR-0026](0026-user-space-driver-abi.md), [ADR-0022](0022-driver-strategy.md) section 6, [ADR-0044](0044-virtual-machine-capability.md)
 - **Date:** 2026-12-25
