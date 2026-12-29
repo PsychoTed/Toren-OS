@@ -8,4 +8,5 @@ as apps of their own. They are Flathub's packages, unchanged and with Flathub's 
                              license, among them the GPL and the LGPL.
 
 On an installed disk the licenses are in /apps, in each package's folder files/share/licenses.
-Where the source is: THIRD_PARTY_NOTICES.md in the source of Toren OS.
+Where the source is: a release of Toren OS has it beside the ISO, as linux-apps-sources. For other ISOs see
+THIRD_PARTY_NOTICES.md in the source of Toren OS.

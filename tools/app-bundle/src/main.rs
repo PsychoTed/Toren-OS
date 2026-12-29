@@ -164,12 +164,44 @@ fn run(out: &Path, ids: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
+/// Writes the build manifests of everything in `bundle` into the folder `out`. Flatpak's build program puts one into every app
+/// and runtime: which source each part was built from.
+fn manifests(bundle: &Path, out: &Path) -> Result<(), String> {
+    let data = std::fs::read(bundle).map_err(|error| format!("{}: {error}", bundle.display()))?;
+    let bundle = Bundle::parse(&data).ok_or("the bundle is not whole")?;
+    let keys = Keys::parse(KEY).map_err(|error| format!("Flathub's key: {error:?}"))?;
+    let mut packages = Packages {
+        server: &bundle,
+        disk: Nowhere::default(),
+        keys: &keys,
+        now: bundle.made,
+        spare: 0,
+        language: "",
+    };
+    for id in bundle.apps() {
+        packages
+            .install(id, &mut |_| {})
+            .map_err(|error| format!("{id}: {error:?}"))?;
+    }
+    let mut found = packages.disk.named("manifest.json");
+    // It says which release a runtime is.
+    found.extend(packages.disk.named("os-release"));
+    for (path, data) in found {
+        let name = path.trim_start_matches('/').replace('/', "_");
+        let data = data.ok_or_else(|| format!("{path} is too long"))?;
+        std::fs::write(out.join(&name), data).map_err(|error| format!("{name}: {error}"))?;
+        println!("{name}");
+    }
+    Ok(())
+}
+
 fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
     let result = match arguments.as_slice() {
+        ["--manifests", bundle, out] => manifests(Path::new(bundle), Path::new(out)),
         [out, ids @ ..] if !ids.is_empty() => run(Path::new(out), ids),
-        _ => Err("app-bundle OUT ID...".into()),
+        _ => Err("app-bundle OUT ID..., or app-bundle --manifests BUNDLE FOLDER".into()),
     };
     if let Err(error) = result {
         eprintln!("app-bundle: {error}");

@@ -43,10 +43,11 @@ with Toren"): Flathub's packages of Wine (`org.winehq.Wine`, LGPL-2.1-or-later),
 (`org.winehq.Wine.mono-user`: MIT, LGPL, GPL, MPL and others) and Wine Gecko (`org.winehq.Wine.gecko-user`: MPL), and of what it needs
 (`org.freedesktop.Platform`, about 340 programs and libraries under their own licenses, among them the GPL and the LGPL). They
 are unchanged programs of their own, and no part of Toren is linked with them. Whoever builds an image gets them from Flathub;
-this repository and its builds on GitHub do not pass them on. **Whoever gives such an image to others has to give the source of
+of the builds on GitHub only a release passes them on. **Whoever gives such an image to others has to give the source of
 exactly those versions with it.** Flathub has Wine's (`runtime/org.winehq.Wine.Sources`), but for Mono and Gecko
 that has only the finished files, and their source is at WineHQ. For the runtime there is no such
-package: the parts and where each comes from are in its `/usr/manifest.json`, and have to be collected.
+package: the parts and where each comes from are in its `/usr/manifest.json`. `tools/app-bundle/sources.py` collects all of it, checked
+against the manifests, and a release with Wine has it beside the ISO ([docs/RELEASE.md](docs/RELEASE.md)).
 
 The standalone Linux GUI demo links to system SDL2 (Zlib). It uses
 [rust-sdl2](https://crates.io/crates/sdl2) 0.38.0 (MIT), `sdl2-sys` 0.38.1

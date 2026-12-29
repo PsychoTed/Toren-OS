@@ -1,6 +1,6 @@
 # The apps that come with Toren (docs/INSTALLER.md): fetches them from Flathub, installs Toren with them from an ISO
 # in QEMU, and looks whether they are on the disk. Only when something changes that this depends on: it takes long. The ISO
-# is not kept, because whoever passes it on has to pass on the source of the apps too (THIRD_PARTY_NOTICES.md).
+# is not kept, because whoever passes it on has to pass on the source of the apps too: release.yml does both.
 name: app-bundle
 
 on:
@@ -39,6 +39,28 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+
+  # As a release does it (release.yml). What came is thrown away, and only the list is kept.
+  sources:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v6
+      - name: Rust (per rust-toolchain.toml)
+        run: rustup show
+      - name: Fetch the apps, and all of their source
+        run: |
+          mkdir -p build/manifests
+          make linux-apps LINUX_APPS=org.winehq.Wine
+          cargo run --quiet --locked --release --manifest-path tools/app-bundle/Cargo.toml -- --manifests vendor/linux-apps.bundle build/manifests
+          python3 -I tools/app-bundle/sources.py build/manifests build/sources
+          df -h .
+      - name: Save the list
+        uses: actions/upload-artifact@v6
+        with:
+          name: linux-apps-sources-list
+          path: build/sources/linux-apps-sources.txt
+          retention-days: 7
 
   install:
     runs-on: ubuntu-24.04
