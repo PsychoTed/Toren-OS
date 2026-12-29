@@ -96,6 +96,9 @@ impl Process {
         if let Some(reply) = self.rights_control(int(option), args) {
             return reply;
         }
+        if let Some(reply) = self.filter_control(host, int(option), args) {
+            return reply;
+        }
         let [arg, ..] = args;
         match int(option) {
             prctl::PR_SET_NAME => {

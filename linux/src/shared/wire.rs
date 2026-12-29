@@ -289,6 +289,7 @@ variants! {
     Detail {
         0 None 1 Sender(pid: pid, user: user) 2 Address(0: address)
         3 Child(pid: pid, user: user, status: status)
+        4 Call(address: address, number: number, architecture: architecture, data: data)
     }
     Source {
         0 ConsoleInput 1 PipeReadable(0: pipe) 2 PipeWritable(0: pipe)
@@ -361,7 +362,7 @@ variants! {
         50 Reap(which: which, events: events)
         51 Borrow(first: first)
         52 End(status: status)
-        53 Fork(holds: holds, first: first, network: network)
+        53 Fork(holds: holds, first: first, network: network, folder: folder)
         54 UndoFork(child: child)
         55 MoveOut(holds: holds)
         56 NewNumbers
@@ -407,6 +408,7 @@ variants! {
         96 Blob(card: card, blob: blob)
         97 CloseBlob(card: card, blob: blob)
         98 Submit(card: card, timeline: timeline, commands: commands, fence: fence)
+        99 SharersAreConfined
     }
 }
 
@@ -872,6 +874,8 @@ pub enum Call<'a> {
         first: bool,
         /// It gets a new namespace for the network, in which the abstract names of sockets are.
         network: bool,
+        /// It has the same root and current folder as this one, also when one of the two changes them.
+        folder: bool,
     }, // Result<(u32, u32)>: the program, the process
     /// The child never came to be. No answer: the parent has what it was given again.
     UndoFork {
@@ -950,6 +954,8 @@ pub enum Call<'a> {
     Confine {
         files: Vec<FileAccess>,
     },
+    /// Whether all processes that share their root folder with this one are confined.
+    SharersAreConfined, // bool
     /// No answer.
     EndWithParent {
         signal: u32,

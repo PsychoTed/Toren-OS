@@ -27,6 +27,11 @@ impl Errno {
     /// [`Process::wait`]: crate::Process::wait
     pub(crate) const WAIT: Errno = Errno(4096);
 
+    /// What a filter for system calls answers with (`SECCOMP_RET_ERRNO`). `None` for 0, which is no error.
+    pub(crate) fn from_filter(data: u32) -> Option<Errno> {
+        (data != 0).then_some(Errno(data.min(4095) as u16))
+    }
+
     pub fn code(self) -> u16 {
         self.0
     }

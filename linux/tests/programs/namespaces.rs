@@ -24,7 +24,6 @@ const CAPGET: usize = 125;
 const CAPSET: usize = 126;
 const PRCTL: usize = 157;
 const UNSHARE: usize = 272;
-const SECCOMP: usize = 317;
 const NEWUSER: usize = 0x1000_0000;
 const KILL: usize = 62;
 const TGKILL: usize = 234;
@@ -43,7 +42,7 @@ const SIGSTOP: usize = 19;
 const SIGTSTP: usize = 20;
 const NEWNS: usize = 0x2_0000;
 const NEWPID: usize = 0x2000_0000;
-const NEWIPC: usize = 0x800_0000;
+const NEWUTS: usize = 0x400_0000;
 const NEWNET: usize = 0x4000_0000;
 const SIGCHLD: usize = 17;
 const VERSION: u32 = 0x2008_0522;
@@ -132,16 +131,14 @@ fn child(what: &str, number: usize, flags: usize, run: impl FnOnce()) {
 fn refused() {
     for (name, flag) in [
         ("NEWNS", NEWNS),
-        ("NEWIPC", NEWIPC),
-        ("both", NEWPID | NEWIPC),
+        ("NEWUTS", NEWUTS),
+        ("both", NEWPID | NEWUTS),
     ] {
         child(name, CLONE, NEWUSER | flag | SIGCHLD, || {
             println!("a lock that is none")
         });
         println!("unshare {}", call(UNSHARE, [flag, 0, 0, 0, 0, 0]));
     }
-    show!("seccomp", SECCOMP, 1, 1, 0);
-    show!("PR_SET_SECCOMP", PRCTL, 22, 2, 0);
 }
 
 /// Wait for any child. Its number is only for the first of the namespace always the same.
@@ -461,6 +458,19 @@ fn main() {
     let own_number = call(39, [0; 6]) as usize;
     child("own numbers", CLONE, NEWUSER | NEWPID | SIGCHLD, || {
         own_numbers(own_number, user);
+    });
+    show!("own numbers for its child without the right", UNSHARE, NEWPID);
+    child("own numbers for its child", CLONE, NEWUSER | SIGCHLD, || {
+        show!("unshare", UNSHARE, NEWPID);
+        show!("again", UNSHARE, NEWPID);
+        show!("deeper", CLONE, NEWPID | SIGCHLD);
+        println!("a thread {}", std::thread::Builder::new().spawn(|| ()).is_err());
+        child("the first", FORK, 0, || {
+            numbers();
+            child("its child", FORK, 0, || println!("{}", call(39, [0; 6]) > 1));
+        });
+        // Its namespace has ended.
+        show!("the next", FORK);
     });
     show!("own network without the right", CLONE, NEWNET | SIGCHLD);
     ends_together();

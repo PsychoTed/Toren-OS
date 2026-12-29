@@ -62,6 +62,7 @@ const PLACES: &[(&str, Kind)] = &[
     ("#/mounts", Kind::File),
     // Links on Linux, to what tells one namespace from another. Here they only say which kinds there are.
     ("#/ns", Kind::Folder),
+    ("#/ns/ipc", Kind::File),
     ("#/ns/net", Kind::File),
     ("#/ns/pid", Kind::File),
     ("#/ns/user", Kind::File),

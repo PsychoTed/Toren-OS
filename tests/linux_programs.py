@@ -125,6 +125,8 @@ NAMESPACES = (PRINTED / "namespaces.txt").read_text()
 # library (ADR-0063 step 5). Only on Toren. Before the lock it reaches files and the service; after it, every attempt
 # is refused and the ones the library never makes end the process.
 HOSTILE = (PRINTED / "hostile.txt").read_text()
+# The same with a filter in place of `chroot`, and other threads that run.
+FILTERED_HOSTILE = (PRINTED / "hostile_filtered.txt").read_text()
 # What a program looks for that has locked itself in: its secret in the memory of the runtime, in the three parts of it.
 LEFTOVERS = b"""handler: 0
 -- leftovers
@@ -136,6 +138,7 @@ after: [0, 0, 0]
 ended true 0
 ended true 0
 """
+FILTERED_LEFTOVERS = LEFTOVERS.replace(b"locked in: true 0 chroot 0 chdir 0 umask 22 storage true", b"filter: 0")
 # As an app it has a capability for each of its folders, and keeps only the files that it had open. The numbers are errors
 # of Linux: EBADF, EACCES and ESRCH.
 IN_APP = b"""-- an app
@@ -168,6 +171,10 @@ LOCKED_IN = [
     ("linux /linux/bin/linux-helper", (PRINTED / "helper.txt").read_bytes()),
     ("linux /linux/bin/linux-locked-in refused", (PRINTED / "locked_in_refused.txt").read_bytes()),
     ("linux /linux/bin/linux-locked-in leftovers", LEFTOVERS),
+    # With filters for system calls, of a program with several threads.
+    ("linux /linux/bin/linux-filtered", (PRINTED / "filtered.txt").read_bytes()),
+    ("linux /linux/bin/linux-filtered refused", (PRINTED / "filtered_refused.txt").read_bytes()),
+    ("linux /linux/bin/linux-locked-in leftovers filter", FILTERED_LEFTOVERS),
     ("apps run org.example.locked", (PRINTED / "locked_in.txt").read_bytes()),
     ("apps run org.example.locked refused", (PRINTED / "locked_in_refused.txt").read_bytes()),
     ("apps run org.example.locked app", IN_APP),
@@ -197,16 +204,17 @@ def told_of_memory(log, type_line):
     return right
 
 
-def stayed_confined(log, type_line):
+def stayed_confined(log, type_line, word="", expected=HOSTILE):
     """The hostile program (ADR-0063 step 5) goes past the library, straight to Toren's kernel and services, before and
-    after it locks itself in. Returns whether the lock held: nothing it tried after the lock worked."""
-    line = "linux /linux/bin/linux-locked-in hostile"
+    after it locks itself in, with `word` by a filter for its system calls. Returns whether the lock held: nothing it tried
+    after the lock worked."""
+    line = f"linux /linux/bin/linux-locked-in hostile {word}".rstrip()
     start = len(text(log))
     type_line(line)
     output = wait_for(log, start, 90).decode(errors="replace").splitlines()
     # The service writes a line to the console each time it ends such a process; those interleave with the piped output.
     shown = [l for l in output[1:] if l and not l.startswith("linux: the service refused")]
-    expected = HOSTILE.splitlines()
+    expected = expected.splitlines()
     if shown == expected:
         print(f"{line}: the lock held, {len(expected)} lines")
         return True
@@ -261,6 +269,7 @@ def confined(log, type_line):
     return (
         ran_lines(log, type_line, LOCKED_IN)
         and stayed_confined(log, type_line)
+        and stayed_confined(log, type_line, "filter", FILTERED_HOSTILE)
         and ran_lines(log, type_line, DOWNLOADED)
         and raced_safely(log, type_line)
     )

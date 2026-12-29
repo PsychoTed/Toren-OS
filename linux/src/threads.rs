@@ -8,6 +8,7 @@
 
 use crate::calls::{Reply, int};
 use crate::memory::check_user;
+use crate::seccomp::Filters;
 use crate::signal_calls::Alarm;
 use crate::signals::{Info, Own, cancelled};
 use crate::timer_files::are_ready;
@@ -57,6 +58,8 @@ pub struct Thread {
     pub clear: u64,
     /// The list of locks to release when the thread ends, 0 for none.
     pub robust: u64,
+    /// What decides about its system calls.
+    pub filters: Filters,
     /// The call that has not ended yet.
     pub call: Option<Call>,
 }
@@ -177,6 +180,7 @@ impl Thread {
             name,
             clear: 0,
             robust: 0,
+            filters: Filters::default(),
             call: None,
         }
     }
@@ -324,6 +328,7 @@ impl Process {
         let mut thread = Thread::new(number, self.thread.name);
         thread.own = self.signals.own.for_new_thread();
         thread.bases = bases;
+        thread.filters = self.thread.filters.clone();
         if has(raw::CLONE_CHILD_CLEARTID) {
             thread.clear = r.r10;
         }

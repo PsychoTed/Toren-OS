@@ -6,7 +6,7 @@ use crate::bubblewrap;
 use crate::calls::{Reply, int, short_name};
 use crate::files::Hold;
 use crate::memory::{AddressSpace, Mapping, PAGE};
-use crate::namespaces::{Namespaces, wanted};
+use crate::namespaces::{ChildNumbers, Namespaces, wanted};
 use crate::paths::{Found, Location, allowed, resolve};
 use crate::process::{ARGUMENT_SHARE, Contents, Loadable, Texts, joined};
 use crate::signals::{Detail, Info};
@@ -207,6 +207,11 @@ impl Process {
         let mut borrows = number == raw::__NR_vfork;
         if number == raw::__NR_clone {
             let flags = int(r.rdi);
+            if flags & (raw::CLONE_THREAD | raw::CLONE_NEWPID) != 0
+                && self.child_numbers != ChildNumbers::Same
+            {
+                return Err(Errno::EINVAL);
+            }
             if flags & raw::CLONE_THREAD != 0 {
                 let result = self.new_thread(host, r);
                 return Ok(self.finish(host, r, number, result));
@@ -230,14 +235,9 @@ impl Process {
             let tids =
                 raw::CLONE_PARENT_SETTID | raw::CLONE_CHILD_SETTID | raw::CLONE_CHILD_CLEARTID;
             // As the C library starts a function in a child. More than that only threads can share.
-            let with_borrowed = if borrows {
-                raw::CLONE_FS | raw::CLONE_SETTLS
-            } else {
-                0
-            };
-            if shares == raw::CLONE_VM
-                || flags & !(spawn | tids | with_borrowed | raw::CSIGNAL | Namespaces::FLAGS) != 0
-            {
+            let with_borrowed = if borrows { raw::CLONE_SETTLS } else { 0 };
+            let known = spawn | tids | with_borrowed | raw::CLONE_FS | raw::CSIGNAL;
+            if shares == raw::CLONE_VM || flags & !(known | Namespaces::FLAGS) != 0 {
                 return Err(Errno::ENOSYS);
             }
             // A child that tells its parent by another signal, or by none.
@@ -255,9 +255,16 @@ impl Process {
                 fs: (flags & raw::CLONE_SETTLS != 0).then_some(r.r8),
             };
         }
+        match self.child_numbers {
+            ChildNumbers::Same => {}
+            ChildNumbers::New => self.fork.new.numbers = true,
+            ChildNumbers::Gone => return Err(Errno::ENOMEM),
+        }
         if borrows {
             return self.borrow(host, r);
         }
+        // Also the child, which is a copy.
+        self.shares_folder |= self.fork.shares_folder;
         self.files.hold(host);
         host.files().hold(self.folder.node());
         self.memory.each_file(|node| host.files().hold(node));
@@ -387,6 +394,9 @@ impl Process {
     }
 
     fn tell_parent(&mut self, host: &mut impl Host, pid: u32) {
+        if self.child_numbers == ChildNumbers::New {
+            self.child_numbers = ChildNumbers::Gone;
+        }
         if self.fork.parent_tid != 0 {
             // As on Linux, a bad address is the program's problem.
             let _ = self
@@ -418,6 +428,7 @@ impl Process {
         child.signals = self.signals.clone().child();
         child.alone(pid);
         child.parent = None;
+        child.child_numbers = ChildNumbers::Same;
         child.started = host.now(Clock::Monotonic);
         child.introduce(host);
         // What the program's other threads wait with.
@@ -634,6 +645,7 @@ impl Process {
         exec.files().for_each(|file| host.files().hold(file));
         self.name = name;
         self.args = joined(&exec.args);
+        self.no_filters = starters::has_no_filters(&exec.args);
         self.thread.name = short_name(&exec.path);
         if self.parent.is_some() {
             // The memory belongs to another program that goes on with it.
@@ -950,6 +962,12 @@ impl Process {
     /// sockets for it that are open.
     pub fn new_namespaces(&self) -> Namespaces {
         self.fork.new
+    }
+
+    /// After [`Outcome::Fork`]: whether the child has the same root and current folder as this program, also when one of
+    /// the two changes them. They are then in different processes, so nobody can do that ([`Process::chroot`]).
+    pub fn shares_folder(&self) -> bool {
+        self.fork.shares_folder
     }
 
     /// The program's memory, for a host that has to copy it.

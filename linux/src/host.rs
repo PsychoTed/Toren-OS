@@ -684,6 +684,11 @@ pub trait Processes {
     fn new_session(&mut self) -> Result<(), HostError>;
     /// Send this program `signal` when its parent ends, 0 for none (`PR_SET_PDEATHSIG`). Its children start with none.
     fn end_with_parent(&mut self, signal: u32);
+    /// Whether all other processes that have the same root folder as this one, also when one of them changes it
+    /// ([`Process::shares_folder`]), are locked in ([`Host::confine`]).
+    ///
+    /// [`Process::shares_folder`]: crate::Process::shares_folder
+    fn sharers_are_confined(&mut self) -> bool;
     /// Signal 0 only checks that somebody is there (`NotFound`).
     fn send(&mut self, target: Target, info: Info) -> Result<(), HostError>;
     /// Take the next signal that somebody sent to this program, or to the thread with this number.
@@ -995,6 +1000,10 @@ pub mod testing {
         }
 
         fn end_with_parent(&mut self, _signal: u32) {}
+
+        fn sharers_are_confined(&mut self) -> bool {
+            true
+        }
 
         fn send(&mut self, _target: Target, _info: Info) -> Result<(), HostError> {
             Err(HostError::NotFound)

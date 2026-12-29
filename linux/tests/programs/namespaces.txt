@@ -151,6 +151,20 @@ ended true 4
 [("pid", 1), ("tid", 1), ("parent", 0), ("group", 0)]
 ended true 0
 ended true 0
+own numbers for its child without the right: -1
+-- own numbers for its child
+unshare: 0
+again: -22
+deeper: -22
+a thread true
+-- the first
+[("pid", 1), ("tid", 1), ("parent", 0), ("group", 0)]
+-- its child
+true
+ended true 0
+ended true 0
+the next: -12
+ended true 0
 own network without the right: -1
 -- the first ends
 ended true 0

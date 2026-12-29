@@ -1,0 +1,29 @@
+-- files are left
+one call: -22
+only to read: -22
+mode: 0
+still there: true
+ended true 0
+-- other threads would keep theirs
+filter: -22
+still there: true
+ended true 0
+-- a helper too early
+setgroups: true
+uid_map: true
+gid_map: true
+chdir: -1
+the helper: 24 [-1, 0, -1] true 0
+still there: true
+chdir: 0
+ended true 0
+-- ways out
+filter: 0
+access: -3
+the old folder: 0
+from there: -13
+signal: -3
+network: -97
+ended true 0
+Ok("from the broker")
+Ok("another")

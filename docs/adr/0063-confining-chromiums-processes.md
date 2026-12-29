@@ -62,7 +62,7 @@ check in the library stops nobody. Limits that hold are in other processes and i
    | `clone` or `unshare` with `CLONE_NEWUSER`, `capset`, writing `uid_map`, `gid_map`, `setgroups` | Bookkeeping, so that Chromium's own checks agree. There is no user with more rights on Toren, so nothing is given |
    | `chroot` to an empty folder | The process becomes confined: points 3 and 4, then `files`, `input` and `console` are closed. No call gives them back |
    | `chroot` to any other folder | `EPERM` |
-   | seccomp | Not there, and says so (`EINVAL`). See "Alternatives" |
+   | seccomp | Not there, and says so (`EINVAL`). See "Alternatives". Changed by the [amendment](#amendment-2026-12-29-programs-that-lock-themselves-in-with-a-filter) |
 
    A call succeeds only when the capabilities are gone. If a step fails, the call fails, and Chromium ends. It never goes on without the lock. Everything that these processes start is
    confined from its first instruction.
@@ -115,13 +115,40 @@ If a page takes over its renderer, it has what the browser process gives that pa
   ([#858](https://github.com/PsychoTed/Toren-OS/issues/858)). The roadmap has that before the browser.
 - **Memory that a copy starts with.** The runtime's memory is copied, and stays through `execve`. It must not hold contents of files or messages when the zygote starts. Step 1 has to check that.
 
+## Amendment 2026-12-29: programs that lock themselves in with a filter
+
+**What was wrong** (DOS-306). Point 2 said that other programs get the same protection "as far as they use the same calls". Firefox does not: it asks for seccomp first, and without it turns its whole sandbox
+off. So every web page in Firefox ran with the browser's files, network and passwords. Confirmed with Firefox 162 on Toren.
+
+**Decision.** John, 2026-12-29: a program must not be able to open and close the door as it likes, and the answer has to hold for all programs, not for one browser.
+
+1. **A seccomp filter is a request for the lock of point 1.** The library runs filters, since browsers need their answers (`SIGSYS`, for calls that another process makes for them). It never counts them as protection:
+   whoever takes the program over has the library too. The call succeeds only when the capabilities are gone, in the service, `tfs-server` and the kernel, as for `chroot`.
+2. **The library decides from the filter, not from who asks.** It works out which calls the filter could ever allow, for any arguments. If none of the calls that open, run, make or change something by its name is among them, the process loses what
+   `chroot` to an empty folder takes. If it can also never connect, it loses `net`. Every other first filter gets `EINVAL`, and nothing changes. Where it cannot tell, it assumes
+   that the filter allows the call: files are then refused the lock, and the network stays. A yes always comes after the capabilities are gone.
+3. **One direction only.** Nothing gives a capability or a call back, and later filters can only be stricter. There is no switch for a program, by name or otherwise.
+4. **`chroot` for another process.** Firefox has a helper that shares its folder state call `chroot`. The helper cannot lock another process in. It gets a yes only when the service knows that all that share the folder are locked in already. The order that Firefox uses is that one.
+5. **`chroot` no longer needs a process without network.** The network is a right of its own, as on Linux: `CLONE_NEWNET` or a filter takes it.
+6. **Several threads.** Firefox has them when it locks itself in, and `give_up_syscalls` takes calls only from a process with one, so that no processor keeps an old list. The kernel does not change. A program in a namespace for users of its
+   own is about to lock itself in, so the runtime gives the calls up before the second thread starts. It keeps 41 and 54, for the terminal, which are refused after the lock because their capability is gone. A process with several threads that did not
+   do this is refused the lock: both layers, or neither. What the runtime left on the stacks of all threads is wiped before the call returns.
+
+**Not covered.** What a filter stops beyond files, names, input, terminal, other programs and network is only the library's word, for example new processes (`copier`) or making memory executable. A process may go on using a graphics card that it had open before the lock, as
+Firefox's and Chromium's do on Linux. The rules decide for the process as a whole, so a program with many threads and a filter for one of them gets `EINVAL`.
+
+Chromium's process for graphics, and those for sound and printing, still have the rights of the browser, as "What this protects against" says. They have a filter on Linux, and a helper that opens files for them and has a filter that allows that. Rule 2 refuses it, and
+Chromium ends when a filter is refused. So the zygote that these come from, and only that one, hears that there are no filters. Locking them in for real needs a lock that leaves some files, and is a step of its own.
+
+**Tests.** `filtered` compares filters with real Linux and tries what must be refused. The hostile program of step 5 goes the same way in with a filter, while other threads run, and has the same list of attempts refused. Firefox 162 says yes to every line about its sandbox, with no refused calls, and shows a page.
+
 ## Alternatives considered
 
 - **Say yes to the Linux calls and do nothing.** Chromium would start and report a sandbox that is not there. Worse than `--no-sandbox`, which at least is honest.
 - **Check in the library.** The same in practice: the attacker is in the same process.
 - **Namespaces, `chroot` and seccomp in the kernel, as on Linux.** Much code in ring 0, for a system where programs start with everything and have to be locked in afterwards. On Toren a process has only what it was given.
 - **Run Chromium's seccomp filters in the library.** They would hold against nobody (see above) and cost time at each system call. To be looked at again if Chromium turns out to need them to start, but
-  never counted as protection.
+  never counted as protection. (Looked at again for Firefox, see the amendment. They run there, and are not counted.)
 - **Run them in the kernel.** An interpreter for programs from user mode in ring 0 is what we want to avoid. Point 6 gives most of the use.
 - **Change Chromium** to call Toren directly, as its versions for Fuchsia and OpenBSD do. Cleaner, and it could treat each kind of process by itself. But then we would have to build and publish Chromium with every
   security update. ADR-0032 rejected a port because the work is out of proportion for a small team. If upstream ever takes a Toren version, the same capabilities serve it.

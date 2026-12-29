@@ -89,6 +89,9 @@ pub(super) struct Process {
     pub(super) confined: Option<confined::Files>,
     /// The process that was the first in its namespace for the network, 0 if that is the one in which all are.
     network: u32,
+    /// The first of those that have the same root folder, also when one of them changes it. 0 if it shares its own with
+    /// nobody.
+    folder: u32,
     /// How often it holds each thing.
     pub(super) holds: BTreeMap<Hold, u32>,
     /// It wants to be woken when one of these is different, unless it hears that in an answer.
@@ -1422,6 +1425,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                 holds,
                 first,
                 network,
+                folder,
             } => {
                 if !self.has_room_for_process() {
                     Err::<(u32, u32), _>(HostError::NoMemory).put(out);
@@ -1439,7 +1443,22 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                 if network {
                     self.process(place).network = place;
                 }
+                if folder {
+                    let own = self.process(process);
+                    if own.folder == 0 {
+                        own.folder = process;
+                    }
+                    let shared = own.folder;
+                    self.process(place).folder = shared;
+                }
                 Ok((child, place)).put(out);
+            }
+            Call::SharersAreConfined => {
+                let folder = self.process(process).folder;
+                let mut others = self.processes.iter().filter(|(number, other)| {
+                    folder != 0 && other.folder == folder && **number != process
+                });
+                others.all(|(_, other)| other.confined.is_some()).put(out);
             }
             Call::UndoFork { child } => {
                 let place = *self.places.get(&child).ok_or(BadRequest)?;
