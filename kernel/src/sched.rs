@@ -1032,7 +1032,6 @@ pub fn start_sharing(how: Threads) {
 }
 
 /// From now on the threads of a core share it like this. When it returns true, that holds on every core.
-#[cfg(feature = "selftest")]
 pub fn set_sharing(how: Threads) -> bool {
     with(|_, c| {
         SHARING.store(how as u8, Ordering::Relaxed);
@@ -1062,6 +1061,16 @@ pub fn set_sharing(how: Threads) -> bool {
         }
         sleep_ms(1);
     }
+}
+
+/// The barrier between programs (IBPB) from now on: every switch to another program comes after this, or saw it.
+pub fn set_barrier(on: bool) {
+    with(|_, _| {
+        arch::smp::want_barrier(on);
+        // No CPU knows who ran there while it was off.
+        #[cfg(target_arch = "x86_64")]
+        (0..MAX_CPUS).for_each(arch::smp::forget_user_domain);
+    });
 }
 
 /// `cpu` is not the first thread of its core, and only one works. It still takes interrupts, and runs what is pinned to it: no program.

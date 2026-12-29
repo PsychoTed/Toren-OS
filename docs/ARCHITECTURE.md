@@ -388,7 +388,7 @@ return stack buffer immediately after IBPB.
 
 **On by default, and the user may turn it off (John, 2026-12-29).** Without a choice the barrier runs on every CPU that has it, also where it is
 expensive (48 us per process switch on an AMD E2-9000e, DOS-209, [#475](https://github.com/PsychoTed/Toren-OS/issues/475)). `barrier = "off"` in
-`toren/boot.conf`, or `barrier=off` on the boot line, turns off both it and the fill of the return stack buffer from the next start, also between a program and a virtual machine. The boot line wins, so
+`toren/boot.conf`, or `barrier=off` on the boot line, turns off both it and the fill of the return stack buffer, also between a program and a virtual machine. `protection_set` ([ABI.md](ABI.md)) changes it while the computer runs. The boot line wins, so
 `barrier=on` there starts a computer with the barrier. Without it a program can steer what the next one on the CPU does speculatively, and learn
 from it (Spectre v2). `security` says when it is off. `VERW` and page table isolation below cannot be turned off. This replaces the decision of 2026-12-19, when there was no way to turn it off.
 

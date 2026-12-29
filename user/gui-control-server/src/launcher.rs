@@ -51,16 +51,6 @@ pub fn performance() -> Option<usize> {
     APPS.iter().position(|a| a.grants & GRANT_USAGE != 0)
 }
 
-/// The window slot for a new app (several run at once, ADR-0033 section
-/// 8): the terminal pinned in the dock takes slot 0 while it is free;
-/// every other launch takes the first free slot after it.
-pub fn launch_slot(index: u32, free: impl Fn(usize) -> bool) -> Option<usize> {
-    if index == 0 && free(0) {
-        return Some(0);
-    }
-    (1..crate::dock::SLOTS).find(|&slot| free(slot))
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hit {
     Button,
@@ -1472,15 +1462,6 @@ mod tests {
             Rect(8, 8 + ROW_HEIGHT + PANEL_GAP, WIDTH, menu_height())
         );
         assert!(rect.intersect(Menu::BUTTON).is_none());
-    }
-
-    #[test]
-    fn a_new_app_gets_a_free_slot() {
-        // The pinned terminal gets slot 0; everything else the next free one.
-        assert_eq!(launch_slot(0, |_| true), Some(0));
-        assert_eq!(launch_slot(1, |_| true), Some(1));
-        assert_eq!(launch_slot(0, |slot| slot != 0 && slot != 1), Some(2));
-        assert_eq!(launch_slot(1, |_| false), None);
     }
 
     #[test]

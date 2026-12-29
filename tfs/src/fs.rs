@@ -1427,6 +1427,28 @@ impl<D: BlockDevice> Fs<D> {
     pub fn truncate(&mut self, vol: VolId, obj: u64, size: u64) -> Result<(), FsError> {
         self.guarded(vol, |v| v.truncate(obj, size))
     }
+    /// One step of making the file smaller: like [`truncate`](Self::truncate) to `size`, but takes
+    /// away at most `max` bytes of stored content (at least one chunk). True when the file has
+    /// `size`; else it ends somewhere between, and what is left is as it was.
+    ///
+    /// The open transaction remembers every block that it frees. With a commit after each step
+    /// that memory does not grow with the file (TFS-029).
+    pub fn truncate_step(
+        &mut self,
+        vol: VolId,
+        obj: u64,
+        size: u64,
+        max: u64,
+    ) -> Result<bool, FsError> {
+        self.guarded(vol, |v| v.truncate_step(obj, size, max))
+    }
+    /// One step of removing a file that nobody reads any more: takes away about `max` bytes of
+    /// its stored content (at least one chunk), from the start. Returns how much; less than `max`
+    /// means that nothing is left, and [`unlink`](Self::unlink) has only the inode to remove.
+    /// The size stays, with holes where the content was.
+    pub fn remove_content(&mut self, vol: VolId, obj: u64, max: u64) -> Result<u64, FsError> {
+        self.guarded(vol, |v| v.remove_content(obj, max))
+    }
     /// Tar bort ett objekt utan namn (`nlink` 0, t.ex. en fil från [`create_file`]) helt: inod
     /// och innehåll. Datablocken frigörs vid bekräftelsen. Objekt med namn tas bort via
     /// [`unlink`](Self::unlink) och [`rmdir`](Self::rmdir).
@@ -2120,6 +2142,68 @@ impl<D: BlockDevice> View<'_, D> {
         ino.mtime_ns = self.now_ns;
         ino.ctime_ns = self.now_ns;
         self.put_inode(obj, &ino)
+    }
+
+    /// See [`Fs::truncate_step`].
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "a key of a file's content is at most MAX_FILE_SIZE (2^62), and a chunk at most 2^MAX_CHUNK_LOG2"
+    )]
+    fn truncate_step(&mut self, obj: u64, size: u64, max: u64) -> Result<bool, FsError> {
+        let ino = self.file(obj)?;
+        // Counted from the last chunk and not from the size: a file may have holes of any length.
+        let end = self.last_chunk(obj, &ino)?.map_or(0, |at| at + ino.chunk());
+        let step = size.max(end.saturating_sub(max.max(ino.chunk())));
+        // A file without content past `size` has its size set at once.
+        let step = if end <= size { size } else { step };
+        self.truncate(obj, step)?;
+        Ok(step == size)
+    }
+
+    /// Where the last chunk starts that is stored.
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "hi is above lo in the loop, and the middle between them"
+    )]
+    fn last_chunk(&mut self, obj: u64, ino: &Inode) -> Result<Option<u64>, FsError> {
+        let mut first_from = |at| -> Result<Option<u64>, FsError> {
+            let (lo, hi) = (chunk_key(obj, at), chunk_key(obj, u64::MAX));
+            let found = self.t().range_keys(lo, hi, 1)?;
+            Ok(found.first().map(|key| key.off))
+        };
+        let Some(mut lo) = first_from(0)? else {
+            return Ok(None);
+        };
+        // There is a chunk at `lo`, and none from `hi`.
+        let mut hi = ino.size.max(lo);
+        while hi - lo > ino.chunk() {
+            let middle = lo + (hi - lo) / 2;
+            match first_from(middle)? {
+                Some(at) if at < hi => lo = at,
+                _ => hi = middle,
+            }
+        }
+        Ok(Some(lo))
+    }
+
+    /// See [`Fs::remove_content`].
+    fn remove_content(&mut self, obj: u64, max: u64) -> Result<u64, FsError> {
+        let chunk = self.file(obj)?.chunk();
+        let mut left = max.div_ceil(chunk).max(1);
+        let mut removed = 0u64;
+        while left > 0 {
+            let (lo, hi) = (chunk_key(obj, 0), chunk_key(obj, u64::MAX));
+            let keys = self.t().range_keys(lo, hi, left.min(256) as usize)?;
+            if keys.is_empty() {
+                break;
+            }
+            for k in keys {
+                self.t().remove(k)?;
+                left = left.saturating_sub(1);
+                removed = removed.saturating_add(chunk);
+            }
+        }
+        Ok(removed)
     }
 
     /// Tar bort ett objekt utan namn (`nlink` 0, t.ex. en fil från [`create_file`]) helt: inod

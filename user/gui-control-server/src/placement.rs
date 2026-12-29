@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use crate::slots::{NoRoom, Slots};
 use toren_gui_proto::{SizeSpec, WindowState};
 
 /// Height of the title bar that the compositor draws (ADR-0070).
@@ -20,7 +21,13 @@ pub const HEIGHT: u32 = 80;
 pub const MAX_WINDOW_BYTES: u32 = 48 << 20;
 /// The smallest window content: room for the title-bar controls.
 const FLOOR: Point = Point(64, 16);
-const SLOTS: usize = 8;
+/// How many places there are to begin with.
+pub const FIRST_ROOM: usize = 8;
+/// How much further in than the first place the window with this number opens: 24 pixels more than the one before, and
+/// after eight almost at the first place again, but so that none hides another.
+const fn cascade(number: usize) -> u32 {
+    (number % 8 * 24 + number / 8 % 3 * 8) as u32
+}
 const GRIP: u32 = 8;
 /// How far the frame of a floating window is drawn outside it at most (`window_style`).
 pub const FRAME: u32 = 6;
@@ -150,14 +157,19 @@ pub struct Placement {
     size: Point,
     /// The limits of a window whose app sent no size wish.
     default: Limits,
-    limits: [Limits; SLOTS],
+    limits: Slots<Limits>,
     /// What the apps wished for their windows.
-    specs: [Option<SizeSpec>; SLOTS],
-    homes: [Option<Home>; SLOTS],
+    specs: Slots<Option<SizeSpec>>,
+    homes: Slots<Option<Home>>,
     resizing: Option<ResizeDrag>,
     cursor: Point,
-    windows: [Option<Window>; SLOTS],
-    order: [usize; SLOTS],
+    windows: Slots<Option<Window>>,
+    /// Every slot, the topmost window last.
+    order: Slots<usize>,
+    /// Counts the changes of `order`.
+    order_changes: u64,
+    /// Where the windows were at the last [`Mark`].
+    marked: Slots<Option<Point>>,
     focus: Option<usize>,
     drag: Option<(usize, Point)>,
     left_down: bool,
@@ -172,13 +184,20 @@ pub struct Placement {
     /// and whatever would raise or focus the parent raises the dialog
     /// above it and focuses the dialog instead, so the parent gets no
     /// input until the dialog closes.
-    modal: [Option<usize>; SLOTS],
+    modal: Slots<Option<usize>>,
     /// Trusted system dialogs (ADR-0037): normal windows with only a close
     /// button and no dock entry, with or without a parent window.
-    dialogs: [bool; SLOTS],
+    dialogs: Slots<bool>,
     /// The height of each window's title bar: 0 for an app that draws its
     /// own (ADR-0070), which has its buttons and moves the window by request.
-    bars: [u32; SLOTS],
+    bars: Slots<u32>,
+}
+
+/// How the windows were, to repaint what is different later ([`Placement::mark`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Mark {
+    pub focus: Option<usize>,
+    order: u64,
 }
 
 /// Between a window and one that opens beside it.
@@ -197,22 +216,23 @@ impl Placement {
             || height
                 .checked_sub(TOP_ROW + TITLE + BOTTOM_ROW)
                 .is_none_or(|body| body < extent.1)
-            || count > SLOTS
             || (count as u32) * TASK + WIDTH > width
         {
             return None;
         }
         let default = Limits::fixed(extent);
-        Some(Self {
+        let mut layout = Self {
             size: Point(width, height),
             default,
-            limits: [default; SLOTS],
-            specs: [None; SLOTS],
-            homes: [None; SLOTS],
+            limits: Slots::new(),
+            specs: Slots::new(),
+            homes: Slots::new(),
             resizing: None,
             cursor: Point(0, 0),
-            windows: [None; SLOTS],
-            order: core::array::from_fn(|slot| slot),
+            windows: Slots::new(),
+            order: Slots::new(),
+            order_changes: 0,
+            marked: Slots::new(),
             focus: None,
             drag: None,
             left_down: false,
@@ -220,10 +240,67 @@ impl Placement {
             now: 0,
             title_press: None,
             autohide: false,
-            modal: [None; SLOTS],
-            dialogs: [false; SLOTS],
-            bars: [TITLE; SLOTS],
-        })
+            modal: Slots::new(),
+            dialogs: Slots::new(),
+            bars: Slots::new(),
+        };
+        layout.make_room(count.max(FIRST_ROOM)).ok()?;
+        Some(layout)
+    }
+
+    /// Have a place for this many windows.
+    pub fn make_room(&mut self, windows: usize) -> Result<(), NoRoom> {
+        let default = self.default;
+        self.limits.make_room_with(windows, || default)?;
+        self.specs.make_room(windows)?;
+        self.homes.make_room(windows)?;
+        self.windows.make_room(windows)?;
+        self.marked.make_room(windows)?;
+        self.modal.make_room(windows)?;
+        self.dialogs.make_room(windows)?;
+        self.bars.make_room_with(windows, || TITLE)?;
+        // Last, so that `count` is what every table has.
+        let old = self.order.len();
+        self.order.make_room(windows)?;
+        // The new ones are empty: below all others.
+        for (slot, place) in self.order.iter_mut().enumerate().skip(old) {
+            *place = slot;
+            self.limits[slot] = default;
+        }
+        let new = self.order.len() - old;
+        self.order.rotate_right(new);
+        Ok(())
+    }
+
+    /// How many windows there are places for.
+    fn count(&self) -> usize {
+        self.order.len()
+    }
+
+    /// Remember how the windows are now. There is one mark at a time.
+    pub fn mark(&mut self) -> Mark {
+        for slot in 0..self.count() {
+            self.marked[slot] = self.origin(slot);
+        }
+        self.mark_front()
+    }
+
+    /// The same without where they are, when none of them will move.
+    pub fn mark_front(&self) -> Mark {
+        Mark {
+            focus: self.focus,
+            order: self.order_changes,
+        }
+    }
+
+    /// Where the window was at the last [`mark`](Self::mark), if it was to be seen.
+    pub fn marked(&self, slot: usize) -> Option<Point> {
+        self.marked[slot]
+    }
+
+    /// A window came to the front since `mark`.
+    pub fn reordered(&self, mark: Mark) -> bool {
+        self.order_changes != mark.order
     }
 
     /// Give windows without a size wish this extent, resizable between
@@ -244,8 +321,8 @@ impl Placement {
                 max,
                 bounded: false,
             };
-            for (slot, limits) in self.limits.iter_mut().enumerate() {
-                if self.windows[slot].is_none() {
+            for (limits, window) in self.limits.iter_mut().zip(self.windows.iter()) {
+                if window.is_none() {
                     *limits = self.default;
                 }
             }
@@ -334,7 +411,7 @@ impl Placement {
         self.title_press = None;
         self.default = Limits::fixed(Point(WIDTH, HEIGHT));
         self.launcher_default();
-        for slot in 0..SLOTS {
+        for slot in 0..self.count() {
             let limits =
                 self.specs[slot].map_or(self.default, |spec| self.fit_below(spec, self.bar(slot)));
             let Some(mut window) = self.windows[slot] else {
@@ -690,7 +767,7 @@ impl Placement {
 
     pub fn open(&mut self, slot: usize) {
         if self.windows[slot].is_none() {
-            let offset = 16 + slot as u32 * 24;
+            let offset = 16 + cascade(slot);
             // A dialog opens centred over its parent's content.
             let over = self.modal[slot].and_then(|parent| {
                 let Point(x, y) = self.origin(parent)?;
@@ -719,7 +796,7 @@ impl Placement {
     /// the others, so that whoever started it sees it, but the keys stay where they are, and the system's dialogs and
     /// a full screen stay above it. `number` is how many are open already. Not `beside` but over the focused window if
     /// that is a Linux program's too.
-    pub fn open_unfocused(&mut self, slot: usize, number: u32, beside: bool) {
+    pub fn open_unfocused(&mut self, slot: usize, number: usize, beside: bool) {
         if self.windows[slot].is_some() {
             return;
         }
@@ -734,7 +811,7 @@ impl Placement {
             Some(Point(x + right, y))
         });
         if let Some(Point(x, y)) = place {
-            let step = number * 24;
+            let step = cascade(number);
             let origin = self.clamp(slot, Point(x + step, y + step));
             if let Some(window) = &mut self.windows[slot] {
                 window.origin = origin;
@@ -753,6 +830,7 @@ impl Placement {
             .unwrap_or(self.order.len());
         if from < to {
             self.order[from..to].rotate_left(1);
+            self.order_changes += 1;
         }
     }
 
@@ -761,9 +839,9 @@ impl Placement {
     /// its own.
     pub fn set_modal(&mut self, child: usize, parent: Option<usize>) {
         match parent {
-            _ if child >= SLOTS => {}
+            _ if child >= self.count() => {}
             // A parent that is not a window here (a client without one).
-            Some(p) if p >= SLOTS => {
+            Some(p) if p >= self.count() => {
                 self.dialogs[child] = true;
                 self.modal[child] = None;
             }
@@ -777,7 +855,8 @@ impl Placement {
 
     /// The dialog open for `parent`, if any.
     pub fn dialog_of(&self, parent: usize) -> Option<usize> {
-        (0..SLOTS).find(|&child| self.modal[child] == Some(parent) && self.windows[child].is_some())
+        let mut children = 0..self.count();
+        children.find(|&child| self.modal[child] == Some(parent) && self.windows[child].is_some())
     }
 
     pub fn remove(&mut self, slot: usize) {
@@ -790,7 +869,7 @@ impl Placement {
         {
             self.raise(parent);
         }
-        for child in &mut self.modal {
+        for child in self.modal.iter_mut() {
             if *child == Some(slot) {
                 *child = None;
             }
@@ -841,8 +920,9 @@ impl Placement {
 
     pub fn switch_window(&mut self) {
         let start = self.focus.map_or(0, |slot| slot + 1);
-        if let Some(slot) = (start..start + SLOTS)
-            .map(|slot| slot % SLOTS)
+        let count = self.count();
+        if let Some(slot) = (start..start + count)
+            .map(|slot| slot % count)
             .find(|&slot| self.windows[slot].is_some())
         {
             self.focus_window(slot);
@@ -918,8 +998,8 @@ impl Placement {
     pub fn focus(&self) -> Option<usize> {
         self.focus
     }
-    pub fn order(&self) -> [usize; SLOTS] {
-        self.order
+    pub fn order(&self) -> &[usize] {
+        &self.order
     }
     pub fn cursor(&self) -> Point {
         self.cursor
@@ -1288,12 +1368,7 @@ impl Placement {
     }
 
     fn raise(&mut self, slot: usize) {
-        let mut top = |slot: usize| {
-            if let Some(index) = self.order.iter().position(|&id| id == slot) {
-                self.order[index..].rotate_left(1);
-            }
-        };
-        top(slot);
+        self.bring_up(slot);
         // A parent comes up with its dialog on top, and the dialog keeps
         // the focus.
         let target = self.dialog_of(slot).unwrap_or(slot);
@@ -1301,11 +1376,18 @@ impl Placement {
             if let Some(window) = &mut self.windows[target] {
                 window.minimized = false;
             }
-            if let Some(index) = self.order.iter().position(|&id| id == target) {
-                self.order[index..].rotate_left(1);
-            }
+            self.bring_up(target);
         }
         self.focus = Some(target);
+    }
+
+    fn bring_up(&mut self, slot: usize) {
+        if let Some(index) = self.order.iter().position(|&id| id == slot)
+            && index + 1 != self.order.len()
+        {
+            self.order[index..].rotate_left(1);
+            self.order_changes += 1;
+        }
     }
 }
 
@@ -1313,6 +1395,44 @@ impl Placement {
 mod tests {
     use super::*;
     use crate::rect::Rect;
+
+    const SLOTS: usize = FIRST_ROOM;
+
+    #[test]
+    fn more_windows_get_places_below_those_that_are_open() {
+        let mut desktop = Placement::new(1280, 800, 1).unwrap();
+        desktop.open(3);
+        desktop.focus_window(3);
+        let mark = desktop.mark();
+        desktop.make_room(100).unwrap();
+        assert!(!desktop.reordered(mark));
+        assert_eq!((desktop.order().len(), desktop.order()[99]), (100, 3));
+        for slot in 8..100 {
+            desktop.open(slot);
+            desktop.focus_window(slot);
+        }
+        assert!(desktop.reordered(mark));
+        assert_eq!((mark.focus, desktop.focus()), (Some(3), Some(99)));
+        assert_eq!(desktop.marked(3), desktop.origin(3));
+        assert_eq!(desktop.marked(4), None);
+        // They open where the ones before did, not all in the last corner.
+        let Point(x, y) = desktop.origin(3).unwrap();
+        assert_eq!(desktop.origin(8 + 3), Some(Point(x + 8, y + 8)));
+        assert_eq!(desktop.origin(24 + 3), Some(Point(x, y)));
+        assert_eq!(desktop.extent(99), desktop.extent(3));
+        // A dialog over the last of them, and Alt+Tab through all.
+        desktop.make_room(101).unwrap();
+        desktop.set_modal(100, Some(99));
+        desktop.open(100);
+        assert_eq!(desktop.focus(), Some(100));
+        desktop.remove(100);
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..93 {
+            desktop.switch_window();
+            seen.insert(desktop.focus());
+        }
+        assert_eq!(seen.len(), 93);
+    }
 
     #[test]
     fn a_linux_window_opens_beside_and_above_without_the_focus() {
@@ -1374,7 +1494,7 @@ mod tests {
         assert_eq!(desktop.focus(), Some(1));
         desktop.focus_window(0);
         assert_eq!(desktop.focus(), Some(2));
-        let order = desktop.order();
+        let order = desktop.order().to_vec();
         assert_eq!(&order[SLOTS - 2..], &[0, 2]);
         desktop.switch_window();
         assert_ne!(desktop.focus(), Some(0));

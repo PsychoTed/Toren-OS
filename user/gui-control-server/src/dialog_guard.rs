@@ -11,24 +11,29 @@
 //! What counts is when the press was made, not when the compositor got to
 //! it: a press that waited in the queue while the dialog was drawn is old.
 
+use crate::slots::{NoRoom, Slots};
+
 /// Browsers wait about as long before their permission prompts take a click.
 pub const DELAY_NS: u64 = 500_000_000;
 
 #[derive(Default)]
 pub struct DialogGuard {
-    /// Trusted windows with a frame on screen, a bit per slot.
-    drawn: u8,
+    /// Trusted windows with a frame on screen, by slot.
+    drawn: Slots<bool>,
     /// The trusted window in front, and since when.
     front: Option<(usize, u64)>,
 }
 
 impl DialogGuard {
+    pub fn make_room(&mut self, windows: usize) -> Result<(), NoRoom> {
+        self.drawn.make_room(windows)
+    }
+
     /// A trusted window's frame is on screen. Only its first one counts.
     pub fn drawn(&mut self, slot: usize, now: u64) {
-        if self.drawn & (1 << slot) != 0 {
+        if core::mem::replace(&mut self.drawn[slot], true) {
             return;
         }
-        self.drawn |= 1 << slot;
         if let Some((front, since)) = &mut self.front
             && *front == slot
         {
@@ -37,7 +42,7 @@ impl DialogGuard {
     }
 
     pub fn closed(&mut self, slot: usize) {
-        self.drawn &= !(1 << slot);
+        self.drawn[slot] = false;
         self.front = self.front.filter(|&(front, _)| front != slot);
     }
 
@@ -51,7 +56,7 @@ impl DialogGuard {
     /// Whether to drop a press made at `pressed`.
     pub fn holds(&self, pressed: u64) -> bool {
         self.front.is_some_and(|(slot, since)| {
-            self.drawn & (1 << slot) == 0 || pressed < since.saturating_add(DELAY_NS)
+            !self.drawn[slot] || pressed < since.saturating_add(DELAY_NS)
         })
     }
 }
@@ -62,8 +67,14 @@ mod tests {
 
     const SHOWN: u64 = 7_000_000_000;
 
-    fn shown() -> DialogGuard {
+    fn empty() -> DialogGuard {
         let mut guard = DialogGuard::default();
+        guard.make_room(8).unwrap();
+        guard
+    }
+
+    fn shown() -> DialogGuard {
+        let mut guard = empty();
         guard.focused(Some(3), SHOWN - 90);
         guard.drawn(3, SHOWN);
         guard
@@ -85,7 +96,7 @@ mod tests {
 
     #[test]
     fn the_wait_starts_at_the_first_frame_and_later_frames_do_not_restart_it() {
-        let mut guard = DialogGuard::default();
+        let mut guard = empty();
         guard.focused(Some(3), 0);
         assert!(guard.holds(SHOWN), "nothing to see yet");
         guard.drawn(3, SHOWN);

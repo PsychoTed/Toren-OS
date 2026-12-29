@@ -304,8 +304,8 @@ record the last line, then try the relevant bypass independently.
 - `sound-tone=SECONDS` plays a tone through the sound guest and measures it, in an image that has that guest
   ([DRIVER_VM.md](DRIVER_VM.md), "Listening and measuring").
 - `cards=shielded` lends the driver VM only network cards that an IOMMU shields fully
-  ([ADR-0067](adr/0067-lending-a-network-card-to-the-driver-vm.md)). `cards = "shielded"` in `toren/boot.conf` does the same; the page Network
-  in Settings writes it.
+  ([ADR-0067](adr/0067-lending-a-network-card-to-the-driver-vm.md)). `cards = "shielded"` in `toren/boot.conf` does the same; the pages Network
+  and Security in Settings write it, and going back to all cards needs the password (ADR-0028 section 8).
 - `threads=one` lets one thread of each core work, `threads=apart` both but never on two programs at the same time, `threads=guard` both, but what runs foreign
   code has a core for itself, and `threads=shared` both on anything ([ADR-0075](adr/0075-the-threads-of-a-core.md)). Without it `threads = "..."` in `toren/boot.conf` decides, and
   without that it is `guard`. `security` shows what is used.
