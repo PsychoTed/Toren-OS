@@ -68,6 +68,12 @@ Wine and vkd3d-proton are LGPL, DXVK is zlib, and Valve's own parts are BSD. The
 that Windows programs ask for. Not clear are a part that Flathub calls proprietary, and the origin of some sounds in the bank for MIDI. As long as
 that is so, Proton is not in an image that others can download. Each computer gets it from Flathub.
 
+## Left out: a ready `C:` for new games
+
+Wine makes one `C:` that every new program begins as. The same for Proton was tried on Linux on 2026-12-29 and works, but it is not worth its price.
+The first game would wait 38 seconds instead of 32, each later one would save 11, and it takes 212 MB. A game that comes with an installer gains nothing:
+its `C:` was made for the installer, which runs in Wine.
+
 ## Not solved
 
 - **Speed.** Without a graphics card the processor draws, which is for tests and not for games. That is ADR-0071.
