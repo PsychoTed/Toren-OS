@@ -18,7 +18,7 @@ use libtoren::wire::MAX_MESSAGE;
 use libtoren::{Error, ExitStatus, KILL_ON_CLOSE, OwnedHandle, SpawnGrant, launch, rights};
 use libtoren::{Handle, process_label, process_spawn};
 use linux_image::input::FILE;
-use linux_image::places::{APP, DOWNLOADS, HOME, PROTON as PROTON_PROGRAM, RUNTIME};
+use linux_image::places::{APP, DOWNLOADS, HOME, LOG, PROTON as PROTON_PROGRAM, RUNTIME};
 use manifest::{Manifest, Search, file_arguments};
 use toren_gui_proto::installed::{Ending, Name, PROTON};
 use toren_net::{protocol as np, why};
@@ -182,8 +182,6 @@ pub(super) struct App<'a> {
     /// What [`Shell::downloads`] found.
     pub downloads: Option<Folder>,
     pub args: &'a str,
-    /// As [`Program::begin`].
-    pub begin: Option<&'a OwnedHandle>,
     /// The worker can bring files to it with this key while it runs ([`bring`]).
     pub picks: Option<&'a PickKey>,
     /// A file of the user's for it to open, with `picks`, and the app's id.
@@ -279,6 +277,13 @@ fn is_there(tfs: Handle, path: &str) -> Result<bool, Failed> {
     }
 }
 
+#[inline(never)]
+fn is_a_file(tfs: Handle, path: &str) -> bool {
+    let mut buf = [0; MAX_MESSAGE];
+    let path = [&[0; 8], path.as_bytes()];
+    ask(tfs, &mut buf, protocol::READ, path).is_ok()
+}
+
 /// `false`: something is there already.
 #[inline(never)]
 fn make_new(tfs: Handle, path: &str) -> Result<bool, Failed> {
@@ -288,6 +293,25 @@ fn make_new(tfs: Handle, path: &str) -> Result<bool, Failed> {
         Err(Failed::File(protocol::ERR_EXISTS)) => Ok(false),
         Err(e) => Err(e),
     }
+}
+
+/// Where what the app wrote is, from the last time that the desktop started it.
+fn log_of(own: &str) -> Result<Arguments, Failed> {
+    let [first, second, file] = LOG;
+    text(format_args!("{own}/cache/{first}/{second}/{file}"))
+}
+
+/// The name at place `index` in a folder, in their order.
+#[inline(never)]
+pub(super) fn name_at(tfs: Handle, folder: &str, index: u32) -> Option<Arguments> {
+    /// Before each name: its kind, how long it is, and the size of the file.
+    const HEAD: usize = 10;
+    let mut buf = [0; MAX_MESSAGE];
+    let path = [&index.to_le_bytes()[..], folder.as_bytes()];
+    let (reply, _) = ask(tfs, &mut buf, protocol::LIST, path).ok()?;
+    let len = usize::from(*reply.get(5)?);
+    let name = reply.get(4 + HEAD..)?.get(..len)?;
+    text(format_args!("{}", core::str::from_utf8(name).ok()?)).ok()
 }
 
 /// Make the folder at `path`, below `/user`, and those above it.
@@ -340,6 +364,9 @@ impl Shell {
             let (id, args) = program_and_args(what);
             return self.run_app(id, args);
         }
+        if command == "log" {
+            return self.app_log(what);
+        }
         let (is_good, done) = match command {
             "list" => (what.is_empty(), None),
             "find" => (!what.is_empty(), None),
@@ -390,6 +417,44 @@ impl Shell {
         }
     }
 
+    /// What an app or a Windows program wrote when it was last started from the desktop, which shows nobody that. Without a name: of
+    /// which there is something.
+    fn app_log(&mut self, name: &str) {
+        let Some(tfs) = self.tfs else {
+            return self.linux_failed(Error::CapDenied.into());
+        };
+        let mut found = false;
+        for kind in [super::wine::KIND, KIND] {
+            let Ok(folder) = text(format_args!("{DATA}/{kind}")) else {
+                continue;
+            };
+            for index in 0.. {
+                let Some(own) = name_at(tfs, folder.as_str(), index) else {
+                    break;
+                };
+                if !is_name(own.as_str()) || !name.is_empty() && name != own.as_str() {
+                    continue;
+                }
+                let place = text(format_args!("{}/{}", folder.as_str(), own.as_str()));
+                let Ok(log) = place.and_then(|place| log_of(place.as_str())) else {
+                    continue;
+                };
+                if !is_a_file(tfs, log.as_str()) {
+                    continue;
+                }
+                if !name.is_empty() {
+                    return self.file("cat", log.as_str());
+                }
+                found = true;
+                out!(self, "{}\n", own.as_str());
+            }
+        }
+        if !found {
+            let name = if name.is_empty() { "apps" } else { name };
+            out!(self, "{name}: {}\n", self.t(Msg::AppsNone));
+        }
+    }
+
     fn run_app(&mut self, id: &str, args: &str) {
         if self.launcher().is_none() {
             return;
@@ -410,7 +475,6 @@ impl Shell {
                 own: own.as_str(),
                 downloads,
                 args,
-                begin: None,
                 picks: None,
                 document: None,
             };
@@ -535,7 +599,6 @@ impl Shell {
             own,
             downloads,
             args,
-            begin,
             picks,
             document,
         } = app;
@@ -570,7 +633,6 @@ impl Shell {
             folders,
             reach: about.wants_network.then_some(np::rights::CONNECT),
             plays: about.wants_sound,
-            begin,
             desktop,
         };
         self.start_program(launcher, program, keyboard)
@@ -618,7 +680,6 @@ impl Shell {
             folders,
             reach: None,
             plays: true,
-            begin: None,
             desktop: Some(desktop),
         };
         self.start_program(launcher, program, keyboard)
