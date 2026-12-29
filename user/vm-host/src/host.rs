@@ -22,18 +22,19 @@
 //! With the argument `sound SECONDS[:PERIOD,PERIOD...][+THREADS]` the sound guest plays a tone for so long with each period instead. Then
 //! `vm-host` says how late the guest was, and ends.
 //!
-//! With the argument `graphics` it runs the graphics guest: `pci-device` is a graphics card, and nothing else is given. No program can use
-//! it yet. What it says of itself comes on the screen.
+//! With the argument `graphics` it runs the graphics guest: `pci-device` is a graphics card, `graphics` is the right to receive the calls of the
+//! programs that draw, and nothing else is given. What the guest says of itself comes on the screen.
 //!
 //! With the argument `check` it does not wait, and ends with 0 as soon as the guest's own program reports that it runs.
 
 use crate::boot::{self, Layout};
 use crate::console::{Held, Lines};
-use crate::devices::{self, CARDS, Devices, SOUND_CARDS};
+use crate::devices::{self, CARDS, Devices, GRAPHICS_CARDS, SOUND_CARDS};
 use crate::firmware::Firmware;
 use crate::memory::Memory;
 use crate::net;
 use crate::net_device::{Card, Link};
+use crate::painter::Painter;
 use crate::pci;
 use crate::sound::{News, Plan, Player};
 use crate::speaker::Speaker;
@@ -72,6 +73,8 @@ const BELL_STACK: u64 = 4 * PAGE;
 const STACK_VA: u64 = 0x2d40_0000;
 const STACK: u64 = 16 * PAGE;
 const BUSY_STACK_VA: u64 = 0x2d60_0000;
+/// Of the programs that draw: a page for each, and the books.
+const PAINTER_VA: [u64; 2] = [0x2d80_0000, 0x2e00_0000];
 /// What Linux printed: all of its start, and some more.
 const HELD_VA: u64 = 0x2d10_0000;
 const HELD: u64 = 8 * PAGE;
@@ -338,6 +341,7 @@ pub fn run(start: Startup<'_>) -> u32 {
         "tfs-secrets",
         "firmware",
         "sound-link",
+        "graphics",
     ]
     .map(|name| start.capability(name));
     let held = window(HELD_VA);
@@ -422,7 +426,7 @@ fn image(handle: Handle, at: u64) -> Result<&'static [u8], Error> {
 fn host(
     [creator, linux, ramdisk]: [Handle; 3],
     cards: [Option<Handle>; pci::CARDS],
-    [service, usb, wifi, secrets, firmware, speaker]: [Option<Handle>; 6],
+    [service, usb, wifi, secrets, firmware, speaker, programs]: [Option<Handle>; 7],
     own_memory: Option<(u64, Handle)>,
     held: &mut Held<'_>,
     args: &str,
@@ -443,6 +447,11 @@ fn host(
             None => &[],
         }),
         speaker: speaker.map(|service| Speaker::new(service, wake, LINK_VA)),
+        painter: programs
+            .map(|programs| {
+                Painter::new(programs, wake, window(PAINTER_VA[1]), window(PAINTER_VA[0]))
+            })
+            .transpose()?,
         sound: match args.strip_prefix("sound ") {
             Some(plan) => {
                 let plan = Plan::parse(plan).ok_or(Error::InvalidArgument)?;
@@ -528,7 +537,7 @@ fn host(
             "ath9k.use_msi=1 "
         },
         match (graphics, sound_guest) {
-            (true, _) => "",
+            (true, _) => GRAPHICS_CARDS,
             (_, true) => SOUND_CARDS,
             _ => CARDS,
         },
@@ -690,6 +699,7 @@ struct Outside {
     wifi: Option<Wifi>,
     firmware: Firmware<'static>,
     speaker: Option<Speaker>,
+    painter: Option<Painter>,
     /// The test with a tone.
     sound: Option<Player>,
     /// The sound guest has nothing more to do.
@@ -714,6 +724,11 @@ impl Outside {
     fn exchange(&mut self, vm: &Vm, devices: &mut Devices, ram: &mut Ram) -> Result<(), Error> {
         if let Some(speaker) = &mut self.speaker {
             speaker.exchange(&mut devices.sound, ram, clock_get()?)?;
+            interrupt(vm, devices);
+            return Ok(());
+        }
+        if let Some(painter) = &mut self.painter {
+            painter.exchange(vm, &mut devices.graphics, ram, clock_get()?)?;
             interrupt(vm, devices);
             return Ok(());
         }

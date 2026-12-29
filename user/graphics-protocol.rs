@@ -36,6 +36,9 @@ pub const DROP: u32 = 3;
 pub const SUBMIT: u32 = 4;
 /// Empty. Reply: empty. Ends the connection and drops all its areas.
 pub const CLOSE: u32 = 5;
+/// Empty. Reply: empty, with a capability (SEND | GRANT) of its own for a program that the caller starts, so that its connections
+/// and objects count apart from others'. Only for who got `graphics` from the kernel, others get [`ERR_MALFORMED`].
+pub const PROGRAM: u32 = 6;
 
 pub const OK: u32 = 0;
 pub const FAILURE: u32 = 0xffff_ffff;

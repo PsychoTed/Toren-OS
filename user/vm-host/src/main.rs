@@ -20,6 +20,16 @@ mod devices;
 mod feed;
 #[cfg(any(test, target_os = "none"))]
 mod firmware;
+#[cfg(any(test, target_os = "none"))]
+mod graphics;
+#[cfg(any(test, target_os = "none"))]
+#[path = "../../graphics-link.rs"]
+#[allow(dead_code)] // shared with the graphics guest's program
+mod graphics_link;
+#[cfg(any(test, target_os = "none"))]
+#[path = "../../graphics-protocol.rs"]
+#[allow(dead_code)] // shared with the programs
+mod graphics_protocol;
 #[cfg(target_os = "none")]
 mod host;
 #[cfg(any(test, target_os = "none"))]
@@ -44,6 +54,8 @@ mod net_device;
 #[path = "../../net-link.rs"]
 #[allow(dead_code)] // shared with net-service
 mod net_link;
+#[cfg(target_os = "none")]
+mod painter;
 #[cfg(any(test, target_os = "none"))]
 mod pci;
 #[cfg(any(test, target_os = "none"))]

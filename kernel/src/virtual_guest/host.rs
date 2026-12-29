@@ -47,6 +47,8 @@ static WIFI: Mutex<Option<TryArc<Endpoint>>> = Mutex::new(None);
 const SOUND_SERVICE: &str = "sound-service";
 static SOUND: Mutex<Option<TryArc<Endpoint>>> = Mutex::new(None);
 static SOUND_LINK: Mutex<Option<TryArc<Endpoint>>> = Mutex::new(None);
+/// Where programs that draw call `vm-host`. None before the graphics guest has started.
+static GRAPHICS: Mutex<Option<TryArc<Endpoint>>> = Mutex::new(None);
 
 fn grant(name: &'static str, at: &Mutex<Option<TryArc<Endpoint>>>, rights: u32) -> Option<Grant<'static>> {
     let mut endpoint = at.lock();
@@ -280,13 +282,14 @@ pub(crate) fn lends_graphics() -> bool {
     files(GRAPHICS_LINUX, GRAPHICS_RAMDISK).is_some() && super::vm::supported().is_some()
 }
 
-/// The graphics guest: it gets the first card that can be lent, and nothing else yet. It starts again when it ends.
+/// The graphics guest: it gets the first card that can be lent, and the calls of the programs that draw. It starts again when it ends.
 pub(crate) fn start_graphics_at_boot() {
     let start = || {
         let Some(Target::Module(program)) = crate::programs::find_any("vm-host") else { return None };
         let files = files(GRAPHICS_LINUX, GRAPHICS_RAMDISK)?;
         let card = cards(Purpose::Graphics).into_iter().next()?;
-        Some(start_with(program, "graphics", Vec::from([creator()]), &files, Vec::from([card])))
+        let grants = Vec::from([creator(), grant("graphics", &GRAPHICS, rights::RECEIVE)?]);
+        Some(start_with(program, "graphics", grants, &files, Vec::from([card])))
     };
     let guest = match start() {
         Some(Ok(guest)) => guest,
@@ -300,6 +303,8 @@ pub(crate) fn start_graphics_at_boot() {
             wait_for_cards();
             start().unwrap_or(Err(StartError::NoMemory))
         });
+        // Calls fail at once instead of waiting for nobody.
+        GRAPHICS.lock().as_ref().inspect(|endpoint| crate::ipc::close(endpoint));
     });
     if let Err(error) = watched {
         crate::println!("Graphics: it will not be started again if it ends: {error:?}");
@@ -310,6 +315,12 @@ pub(crate) fn start_graphics_at_boot() {
 pub(crate) fn sound_grant() -> Option<Grant<'static>> {
     SOUND.lock().as_ref()?;
     grant("sound", &SOUND, SOUND_RIGHTS)
+}
+
+/// For the shell, which gives a program that draws a sender of its own (user/graphics-protocol.rs). `None` without a graphics guest.
+pub(crate) fn graphics_grant() -> Option<Grant<'static>> {
+    GRAPHICS.lock().as_ref()?;
+    grant("graphics", &GRAPHICS, rights::SEND | rights::GRANT)
 }
 
 /// A program sends its shared memory and its notification along.
