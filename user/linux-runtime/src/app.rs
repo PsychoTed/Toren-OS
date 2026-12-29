@@ -6,7 +6,7 @@
 //! newer runtime shows too.
 
 use alloc::vec::Vec;
-use linux_image::places::{DOWNLOADS, HOME, RUNTIME};
+use linux_image::places::{APP, DOWNLOADS, HOME, RUNTIME};
 use toren_linux::{Files, HostError, Kind, Node};
 
 /// Settings of the whole system: here, and in the runtime.
@@ -139,10 +139,13 @@ pub fn prepare(files: &mut impl Files, random: [u8; 16]) -> Result<(), HostError
     downloads(files)
 }
 
-/// The folders of the app's own that [`ENVIRONMENT`] names. Flatpak makes them too, so some programs count on them.
+/// The folders of the app's own that [`ENVIRONMENT`] names. Flatpak makes them too, so some programs count on them. A
+/// program that is not installed begins with an empty home.
 fn own_folders(files: &mut impl Files) -> Result<(), HostError> {
     let root = files.root();
-    let Ok((home, _)) = files.lookup(root, HOME.as_bytes()) else {
+    let is_installed = files.lookup(root, APP.as_bytes()).is_ok();
+    let home = files.lookup(root, HOME.as_bytes());
+    let Some((home, _)) = home.ok().filter(|_| is_installed) else {
         return Ok(());
     };
     folder(files, home, b".config", 0o700)?;
@@ -270,7 +273,10 @@ mod tests {
         let root = files.root();
         own_folders(&mut files).unwrap();
         assert!(files.lookup(root, b"home").is_err());
-        files.create(root, b"home", Kind::Folder, 0o755).unwrap();
+        let home = files.create(root, b"home", Kind::Folder, 0o755).unwrap();
+        own_folders(&mut files).unwrap();
+        assert!(files.list(home).unwrap().is_empty());
+        files.create(root, b"app", Kind::Folder, 0o755).unwrap();
         for _ in 0..2 {
             own_folders(&mut files).unwrap();
         }
