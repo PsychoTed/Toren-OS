@@ -138,10 +138,15 @@ start() {
     while others; do sleep 5; done
     rm "$mark"
 }
-# Whether a Windows program runs besides those that Wine always has. They are not in this script's own line, which has their names too.
-wines_own='\\(services|winedevice|plugplay|svchost|rpcss|conhost|explorer|start)\.exe|echo up & pause'
+# Whether a Windows program runs besides those that Wine always has. Those are in the `C:`'s own Windows folder, and which they are
+# differs between Wines. An installer there counts, but not the service that waits for one. This script's own line has names too.
+wines_own='^[a-z]:\\windows\\|\\(explorer|start)\.exe|echo up & pause'
+installer='^[a-z]:\\windows\\[a-z0-9]+\\msiexec\.exe'
 others() {
-    [ "$(grep -aiEL "$wines_own" /proc/[0-9]*/cmdline 2>/dev/null | xargs -r grep -aiEl '\.(exe|com|scr|bat|cmd|msi)' 2>/dev/null)" ]
+    [ "$({
+        grep -aiEL "$wines_own" /proc/[0-9]*/cmdline | xargs -r grep -aiEl '\.(exe|com|scr|bat|cmd|msi)'
+        grep -aiEl "$installer" /proc/[0-9]*/cmdline | xargs -r grep -zixL /v
+    } 2>/dev/null)" ]
 }
 started() {
     set -- "$starts"/*
@@ -484,6 +489,9 @@ mod tests {
             ("3", "/app/bin/wineserver\0"),
             ("4", ""),
             ("5", "C:\\Program Files\\Late\\late.exe\0"),
+            ("6", "C:\\windows\\syswow64\\msiexec.exe\0/i\0C:\\a.msi\0"),
+            ("7", "C:\\windows\\system32\\lsass.exe\0"),
+            ("8", "C:\\windows\\system32\\msiexec.exe\0/V\0"),
         ] {
             let folder = home.join("proc").join(number);
             std::fs::create_dir_all(&folder).unwrap();
@@ -514,11 +522,13 @@ mod tests {
         while lines_in(&log) < 3 {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        assert_eq!(lines_in(&log), 3, "the desktop is still in use");
+        for late in ["proc/5", "proc/6"] {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert_eq!(lines_in(&log), 3, "{late} still uses the desktop");
+            std::fs::remove_dir_all(home.join(late)).unwrap();
+        }
         let mut log = std::fs::OpenOptions::new().append(true).open(log).unwrap();
         writeln!(log, "late").unwrap();
-        std::fs::remove_dir_all(home.join("proc/5")).unwrap();
         // `lines` stays open, as more could come.
         assert!(shell.wait().unwrap().success());
         let said = std::fs::read_to_string(home.join("log")).unwrap();
