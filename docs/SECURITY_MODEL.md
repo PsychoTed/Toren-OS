@@ -56,6 +56,7 @@ Checked against the code on 2026-12-22 (`main` at b76ac40), and the rows about a
 |Protection|State|What it does, and its limits|
 |-|-|-|
 |Encrypted disk|Works|AES-256-GCM-SIV, which also detects changed blocks. The installer suggests it, and unencrypted is a choice after a warning. It protects a computer that is off: keys stay in RAM while it runs, and there is no lock screen yet. The start partition is not encrypted ([CRYPTO.md](CRYPTO.md), [INSTALLER.md](INSTALLER.md)).|
+|Saved Wi-Fi passwords|Works|Only the service that joins networks reaches them, and nothing shows one. On an encrypted disk they are protected with everything else. On one that is not, they are in an encrypted file whose key lies on the same disk: that hides them from a search, not from someone who takes the disk ([ADR-0048](adr/0048-remembered-wifi-networks.md)).|
 |Password and 24-word recovery key|Works|Argon2id makes guessing the password slow. The recovery key is 256 random bits, and there is no back door: lose both and the data is gone.|
 |Read the disk without Toren|Works|[`tfs-recovery`](../tfs-recovery/README.md) reads it on Linux, Windows and macOS. A real disk has been tried on Linux only ([#650](https://github.com/PsychoTed/Toren-OS/issues/650)).|
 |Post-quantum: stored data|Works|The disk encryption uses only symmetric keys and hashes, with 256-bit keys. No known quantum attack breaks those, and there is no RSA or elliptic curve in it.|

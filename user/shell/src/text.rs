@@ -179,7 +179,8 @@ pub enum Msg {
     WifiPassword,
     WifiRemember,
     WifiRemembered,
-    WifiNotEncrypted,
+    WifiReadable,
+    WifiNoDisk,
     WifiOpen,
     WifiFull,
     WifiUnknown,
@@ -765,9 +766,13 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
             "Remembered. Toren joins it by itself after a start",
             "Sparat. Toren ansluter själv efter en start",
         ),
-        Msg::WifiNotEncrypted => (
-            "Not remembered: Toren keeps passwords only on an encrypted disk",
-            "Sparas inte: Toren sparar bara lösenord på en krypterad disk",
+        Msg::WifiReadable => (
+            "This disk is not encrypted: whoever takes it can read a saved password",
+            "Disken är inte krypterad: den som tar den kan läsa ett sparat lösenord",
+        ),
+        Msg::WifiNoDisk => (
+            "Not remembered: Toren runs without a disk, and forgets everything at power off",
+            "Sparas inte: Toren körs utan disk och glömmer allt när datorn stängs av",
         ),
         Msg::WifiOpen => (
             "Not remembered: without a password, anybody can have a network of that name",

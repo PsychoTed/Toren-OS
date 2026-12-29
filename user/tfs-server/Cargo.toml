@@ -8,9 +8,11 @@ publish = false
 [dependencies]
 libtoren = { path = "../libtoren" }
 sha2 = { version = "0.11", default-features = false }
+# The same cipher as TFS's blocks, for the passwords on a disk that is not encrypted (`under_key.rs`).
+aes-gcm-siv = { version = "0.12.1", default-features = false, features = ["aes", "zeroize"] }
 tfs = { path = "../../tfs", default-features = false }
 # Wipes the unlock request buffer (it held a password or the recovery key).
-zeroize = { version = "1.8", default-features = false }
+zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
 proptest = { version = "1.12", default-features = false, features = ["std"] }

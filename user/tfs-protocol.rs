@@ -39,6 +39,7 @@ pub const RENAME: u32 = 7;
 pub const UNLOCK: u32 = 8;
 /// Only on the `tfs-unlock` endpoint: empty. Reply: `u8` pool state (`STATE_*`), `u32` the
 /// Argon2id memory budget in KiB (0: a password slot cannot be opened on this computer).
+/// Also on `tfs-secrets`, where the reply is the state alone.
 pub const POOL_STATE: u32 = 9;
 /// Only unbadged on `tfs-powerbox`: `u8 rights` (`RIGHT_*`), `u64 app`, path of a file or
 /// folder. Reply: `u64 badge`, `u8 kind`, `u64 object` (its TFS object number, never reused),
@@ -416,8 +417,8 @@ pub const ERR_BUSY: u32 = 22;
 pub const ERR_IS_A_LINK: u32 = 23;
 /// Tree ops: changes that were already answered could not be written to the disk.
 pub const ERR_LOST: u32 = 24;
-/// Through `tfs-secrets`: nothing is written there unless the pool is encrypted (ADR-0048).
-pub const ERR_NOT_ENCRYPTED: u32 = 25;
+/// Through `tfs-secrets`: the pool is in RAM, where nothing is kept (ADR-0048).
+pub const ERR_NOT_KEPT: u32 = 25;
 /// `SYSTEM_CHANGE` and `SYSTEM_RESTORE`: the user has not unlocked the system.
 pub const ERR_SYSTEM_LOCKED: u32 = 26;
 /// `SYSTEM_UNLOCK`: too many wrong passwords; wait before the next.
@@ -451,7 +452,7 @@ pub fn error_text(code: u32) -> &'static str {
         ERR_BUSY => "busy, try again",
         ERR_IS_A_LINK => "is a symbolic link",
         ERR_LOST => "earlier changes could not be saved",
-        ERR_NOT_ENCRYPTED => "the disk is not encrypted",
+        ERR_NOT_KEPT => "there is no disk to keep it on",
         ERR_SYSTEM_LOCKED => "the system is locked for changes",
         ERR_TRY_LATER => "too many wrong passwords, wait a while",
         _ => "internal error",

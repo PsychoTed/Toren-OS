@@ -111,7 +111,7 @@ without virtualization `vm-host` does not start, and the USB driver uses the ada
 `Driver VM: ended (...); starting it again`. The programs at the other end of its links (`xhci-driver`, `net-service`)
 look every two seconds whether it still runs, with a `notify_signal` that signals nothing. So Toren says that there is
 no network instead of waiting for one, and the USB driver offers its device to the new guest. A Wi-Fi network that is
-remembered on an encrypted disk is joined again. Any other went with the old guest, password included: `wifi` then says that
+remembered on the disk is joined again. Any other went with the old guest, password included: `wifi` then says that
 Linux ended and that the network has to be named again. After the third time the network through Linux stays off
 until Toren restarts.
 
@@ -273,8 +273,10 @@ to be remembered. While a wired card with a cable carries the traffic, the panel
   copies the kernel makes on the way (console keys, messages) are not overwritten. The test looks for it in the log.
 * **Remembered networks** ([ADR-0048](adr/0048-remembered-wifi-networks.md)): after a login the shell asks if the network is
   to be remembered. `vm-host` keeps it in `/system/secrets/wifi`, which only it can reach, and joins the one used last after
-  the next start. Another one is tried when that is not in reach. `tfs-server` refuses to write there unless the disk is
-  encrypted. No call gives a password back. On a disk without encryption, or from a USB stick, nothing is remembered.
+  the next start. Another one is tried when that is not in reach. On a disk that is not
+  encrypted `tfs-server` encrypts that file itself, but with a key that lies on the same disk: **whoever takes the disk can read the
+  password**, and the shell and the panel say so before the user answers. No call gives a password back. Without a disk, as when Toren runs from the
+  installation image, nothing is remembered.
 * **The name of a network is called out only when the user says that it is hidden** (`wifi --hidden <network>`), because
   everybody nearby can hear it. All others are only listened for. Toren remembers which are hidden.
 * `wifi --scan` lists the networks in reach, the 32 strongest, with their strength. Whoever has an access point nearby

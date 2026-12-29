@@ -273,8 +273,7 @@ mod target {
     fn state(pool: &Pool) -> u8 {
         match (&pool.service, &pool.locked) {
             (_, Some(_)) => protocol::STATE_LOCKED,
-            (Some(s), None) if s.sealed() => protocol::STATE_OPEN_ENCRYPTED,
-            (Some(_), None) if BLOCK.load(Ordering::Acquire) != 0 => protocol::STATE_OPEN,
+            (Some(s), None) => s.state(),
             _ => protocol::STATE_RAM,
         }
     }
@@ -1255,7 +1254,8 @@ mod target {
                 Some(Opened::Locked(on_disk(disk)))
             }
             DiskKind::Tfs => match Service::mount(on_disk(disk), now) {
-                Ok(service) => {
+                Ok(mut service) => {
+                    service.set_on_disk();
                     say("tfs-server: mounted TFS volume 'home' from disk\n");
                     crate::block::mounted(block);
                     if !disk_is_test {
@@ -1295,7 +1295,8 @@ mod target {
                 });
                 let seed = seed()?;
                 match Service::create(on_disk(disk), seed, now) {
-                    Ok(service) => {
+                    Ok(mut service) => {
+                        service.set_on_disk();
                         say("tfs-server: TFS volume 'home' created on disk\n");
                         Some(Opened::Service(Box::new(service)))
                     }
