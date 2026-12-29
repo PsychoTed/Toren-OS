@@ -99,7 +99,8 @@ impl Gate {
 
 /// An unlock that has begun ([`Service::unlock_begin`]).
 pub struct Attempt {
-    badge: u64,
+    /// Whom it is for. `None` is only a check of the password, which opens nothing.
+    badge: Option<u64>,
     /// `NEEDS_*`.
     needs: u8,
     /// `None` in a pool that is not encrypted: there is no password.
@@ -160,11 +161,19 @@ impl<D: BlockDevice> Service<D> {
     /// What was typed is then checked without the service ([`Attempt::try_typed`]): it takes seconds, and files are
     /// to be had meanwhile.
     pub fn unlock_begin(&mut self) -> Result<Attempt, Code> {
-        let now = (self.clock)();
-        let badge = self.gate.asked(now).ok_or(ERR_NOT_FOUND)?;
+        let badge = self.gate.asked((self.clock)()).ok_or(ERR_NOT_FOUND)?;
         if !self.grants.has(badge) {
             return Err(ERR_NOT_FOUND);
         }
+        self.attempt(Some(badge))
+    }
+
+    /// `SYSTEM_CHECK`: the same, and [`Self::unlock_end`] then opens nothing.
+    pub fn check_begin(&mut self) -> Result<Attempt, Code> {
+        self.attempt(None)
+    }
+
+    fn attempt(&mut self, badge: Option<u64>) -> Result<Attempt, Code> {
         let needs = self.needs();
         if needs == NEEDS_NOTHING {
             let check = None;
@@ -179,7 +188,7 @@ impl<D: BlockDevice> Service<D> {
         let check = Some(keys.secret_check());
         // Nobody guesses a key of 256 bits, but a user can mistype one of 24 words more than five times.
         if needs == NEEDS_PASSWORD {
-            self.gate.try_password(now)?;
+            self.gate.try_password((self.clock)())?;
         }
         Ok(Attempt {
             badge,
@@ -192,9 +201,12 @@ impl<D: BlockDevice> Service<D> {
     pub fn unlock_end(&mut self, attempt: &Attempt, result: Result<(), Code>) -> Result<(), Code> {
         result?;
         self.gate.right_password();
+        let Some(badge) = attempt.badge else {
+            return Ok(());
+        };
         let now = (self.clock)();
         // The question may have been taken back or replaced meanwhile.
-        if self.gate.asked(now) != Some(attempt.badge) || !self.grants.has(attempt.badge) {
+        if self.gate.asked(now) != Some(badge) || !self.grants.has(badge) {
             return Err(ERR_NOT_FOUND);
         }
         if self.sealed {
@@ -202,10 +214,7 @@ impl<D: BlockDevice> Service<D> {
             self.save_new_changes()?;
         }
         self.gate.asked = None;
-        self.gate.open = Some((
-            attempt.badge,
-            now.saturating_add(SYSTEM_UNLOCK_SECONDS * SECOND),
-        ));
+        self.gate.open = Some((badge, now.saturating_add(SYSTEM_UNLOCK_SECONDS * SECOND)));
         Ok(())
     }
 
@@ -365,6 +374,33 @@ mod tests {
         call(&mut s, 0, REVOKE_APP, &8u64.to_le_bytes()).unwrap();
         assert_eq!(s.unlock_asked(), (false, NEEDS_PASSWORD));
         assert!(s.unlock_begin().is_err());
+    }
+
+    #[test]
+    fn a_check_of_the_password_opens_nothing_and_counts_as_a_try() {
+        let (mut s, badge) = sealed();
+        let check = |s: &mut Service, password: &[u8]| {
+            let attempt = s.check_begin()?;
+            let result = attempt.try_typed(password, unlock_limits(Argon2Params::MIN.m_kib));
+            s.unlock_end(&attempt, result)
+        };
+        // Nobody has to ask Files' question, and one that stands is not answered.
+        assert_eq!(check(&mut s, b"right"), Ok(()));
+        call(&mut s, badge, SYSTEM_ASK, &[1]).unwrap();
+        assert_eq!(check(&mut s, b"right"), Ok(()));
+        assert!(!open(&mut s, badge) && !s.any_unlocked());
+        assert_eq!(s.unlock_asked(), (true, NEEDS_PASSWORD));
+        assert_eq!(call(&mut s, 0, CHANGES_LIST, b""), Ok(Vec::new()));
+        for _ in 0..4 {
+            assert_eq!(check(&mut s, b"wrong"), Err(ERR_WRONG_SECRET));
+        }
+        assert_eq!(unlock(&mut s, b"wrong"), Err(ERR_WRONG_SECRET));
+        assert_eq!(check(&mut s, b"right"), Err(ERR_TRY_LATER));
+        assert_eq!(unlock(&mut s, b"right"), Err(ERR_TRY_LATER));
+
+        let mut s = Service::new(2048, [7; 32], 1).unwrap();
+        assert_eq!(check(&mut s, b""), Ok(()));
+        assert_eq!(check(&mut s, b"x"), Err(ERR_MALFORMED));
     }
 
     #[test]

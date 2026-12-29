@@ -4,7 +4,7 @@
 //! same reach as the GUI terminal: it cannot write desktop layout keys,
 //! which only the compositor's own endpoint accepts.
 
-use super::{BRIGHT, DIM, GREEN, NORMAL, RED, Shell};
+use super::{BRIGHT, DIM, GREEN, NORMAL, RED, Shell, YELLOW};
 use crate::text::{Lang, Msg};
 use core::fmt::Write;
 use libtoren::{Deadline, Endpoint, clock_get, launch};
@@ -95,6 +95,10 @@ impl Shell {
                     Msg::ThemeReserved
                 };
                 out!(self, "{RED}{}{NORMAL}\n", self.t(msg));
+                false
+            }
+            Err(ClientError::Service(Status::Asks)) => {
+                out!(self, "{YELLOW}{}{NORMAL}\n", self.t(Msg::SettingsAsks));
                 false
             }
             Err(e) => {

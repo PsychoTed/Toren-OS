@@ -16,6 +16,7 @@
 #![forbid(unsafe_code)]
 
 use crate::installed::AppId;
+use crate::slots::{NoRoom, Slots};
 use toren_gui_proto::pick::{MAX_FILTER_BYTES, MAX_FILTER_LABEL_BYTES, MAX_PICK_NAME_BYTES};
 use toren_gui_proto::{PickKind, PickRequest, PickTexts, Rejection};
 
@@ -28,6 +29,12 @@ const TEXT_BYTES: usize = MAX_PICK_NAME_BYTES + MAX_FILTER_LABEL_BYTES + MAX_FIL
 struct Texts {
     bytes: [u8; TEXT_BYTES],
     lens: [u16; 3],
+}
+
+impl Default for Texts {
+    fn default() -> Self {
+        Self::NONE
+    }
 }
 
 impl Texts {
@@ -108,9 +115,9 @@ pub const GRANT_FILES_RW: u32 = 1 << 3;
 /// (`apps::request`).
 pub const GRANT_HOME: u32 = 1 << 31;
 
-/// Open picks at a time, for all windows together. A window has at most
-/// one, and the session at most eight windows.
-const JOBS: usize = 8;
+/// Open picks at a time, besides one for each window. A window has at most
+/// one that it asked for, and those that a start brings are soon over.
+const SPARE: usize = 2;
 /// Permissions pages waiting for the powerbox (one per app).
 const PAGES: usize = 4;
 /// Most `FileChosen` one `RecentFiles` answer may bring (the powerbox sends
@@ -219,15 +226,15 @@ pub struct Closing {
 }
 
 pub struct Picker {
-    jobs: [Option<Job>; JOBS],
-    texts: [Texts; JOBS],
+    jobs: Slots<Option<Job>>,
+    texts: Slots<Texts>,
     /// The texts of the request being answered, until [`Self::start`].
     staged: Texts,
     next_serial: u64,
     powerbox: bool,
-    gone: [u64; GONE],
+    gone: Slots<u64>,
     gone_len: usize,
-    closing: [Option<Closing>; JOBS],
+    closing: Slots<Option<Closing>>,
     pages: [Option<Page>; PAGES],
     opening: Option<Opening>,
     /// The worker that starts Linux programs is there, and does not start one
@@ -240,19 +247,27 @@ pub struct Picker {
 impl Picker {
     pub const fn new() -> Self {
         Self {
-            jobs: [None; JOBS],
-            texts: [Texts::NONE; JOBS],
+            jobs: Slots::new(),
+            texts: Slots::new(),
             staged: Texts::NONE,
             next_serial: 1,
             powerbox: false,
-            gone: [0; GONE],
+            gone: Slots::new(),
             gone_len: 0,
-            closing: [None; JOBS],
+            closing: Slots::new(),
             pages: [None; PAGES],
             opening: None,
             can_start: false,
             has_openers: false,
         }
+    }
+
+    /// Have room for the picks of this many windows.
+    pub fn make_room(&mut self, windows: usize) -> Result<(), NoRoom> {
+        self.gone.make_room(windows + GONE)?;
+        self.closing.make_room(windows + SPARE)?;
+        self.texts.make_room(windows + SPARE)?;
+        self.jobs.make_room(windows + SPARE)
     }
 
     /// Keep the texts of the pick request being answered (from the
@@ -353,7 +368,7 @@ impl Picker {
         if self.gone[..self.gone_len].contains(&app) {
             return;
         }
-        if self.gone_len == GONE {
+        if self.gone_len == self.gone.len() {
             self.gone.copy_within(1.., 0);
             self.gone_len -= 1;
         }
@@ -585,6 +600,13 @@ impl Picker {
             .find(|job| job.client == client && job.request.kind != PickKind::OpenInApp)
     }
 
+    /// Whether there is a pick or a page that the powerbox has not seen.
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn waits(&self) -> bool {
+        self.pages.iter().any(Option::is_some)
+            || self.jobs.iter().flatten().any(|job| !job.dispatched)
+    }
+
     /// The oldest pick the powerbox has not seen yet, marked as seen. Without
     /// a free window slot only picks that show no dialog (`RecentFiles`).
     pub fn next_undispatched(&mut self, window_free: bool) -> Option<Job> {
@@ -601,7 +623,8 @@ impl Picker {
     /// The pick is over (the powerbox answered, or gave up). A dialog
     /// window still open for it is listed for [`Self::take_closing`].
     pub fn end(&mut self, serial: u64) -> Option<Job> {
-        let job = self.jobs[self.index(serial)?].take()?;
+        let index = self.index(serial)?;
+        let job = self.jobs[index].take()?;
         self.ended(&job);
         Some(job)
     }
@@ -625,7 +648,7 @@ impl Picker {
             self.gone_len = 0;
             self.pages = [None; PAGES];
             self.opening = None;
-            for index in 0..JOBS {
+            for index in 0..self.jobs.len() {
                 if let Some(job) = self.jobs[index].take() {
                     self.ended(&job);
                     ended(job);
@@ -648,8 +671,15 @@ mod tests {
     };
     const OPEN: PickRequest = PickRequest::open_file(false, false);
 
-    fn connected() -> Picker {
+    /// With room for eight picks.
+    fn unconnected() -> Picker {
         let mut picker = Picker::new();
+        picker.make_room(8 - SPARE).unwrap();
+        picker
+    }
+
+    fn connected() -> Picker {
+        let mut picker = unconnected();
         picker.set_powerbox(true, |_| unreachable!());
         picker
     }
@@ -768,7 +798,7 @@ mod tests {
 
     #[test]
     fn without_the_powerbox_an_allowed_pick_is_unavailable() {
-        let picker = Picker::new();
+        let picker = unconnected();
         assert_eq!(
             picker.admit(1, Some(EDITOR), true, &OPEN),
             Err(Rejection::Unavailable)
@@ -800,7 +830,7 @@ mod tests {
     #[test]
     fn the_table_is_bounded_and_dispatch_goes_oldest_first() {
         let mut picker = connected();
-        for client in 0..JOBS as u64 {
+        for client in 0..8 {
             assert!(picker.start(client, EDITOR, OPEN).is_some());
         }
         assert_eq!(
@@ -908,7 +938,7 @@ mod tests {
             app: own(id),
             parent: None,
         };
-        let mut picker = Picker::new();
+        let mut picker = unconnected();
         assert!(!picker.request_page(page("a")));
         picker.set_powerbox(true, |_| {});
         assert!(picker.request_page(page("a")));
@@ -945,7 +975,7 @@ mod tests {
         picker.app_exited(4);
         assert_eq!(picker.take_gone(), Some(4));
         assert_eq!(picker.take_gone(), None);
-        for app in 0..GONE as u64 + 2 {
+        for app in 0..picker.gone.len() as u64 + 2 {
             picker.app_exited(app);
         }
         assert_eq!(picker.take_gone(), Some(2));

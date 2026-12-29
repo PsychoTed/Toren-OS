@@ -7,7 +7,8 @@
 The other install cases (tests/run.sh) run a kernel that types for itself. This one starts the ISO of
 `make iso`, chooses "Install Toren OS" in its menu, installs an encrypted system (the recovery words
 are read off the screen and typed back), and then starts the disk alone twice: it is unlocked with the
-password, a file is written, two boot settings are changed, and after a power-off both apply and the file is still there. If the ISO has the apps that
+password, a file is written, two boot settings are changed, and after a power-off both apply and the file is still there. One of
+them gave more protection. To take it back needs the password behind Ctrl+Alt+Del (ADR-0028). If the ISO has the apps that
 come with Toren (`make iso LINUX_APPS=...`), they have to be there too. Every boot ends with the
 shell's `shutdown`, so QEMU must end by itself. Exit status 0 if all is well.
 
@@ -257,6 +258,27 @@ def pull_out(pc, out):
     say("ok: a new stick is not touched, and the keyboard works without the disk")
 
 
+def allow_less(pc):
+    """Less protection is saved only once the user has allowed it, with the password, behind Ctrl+Alt+Del."""
+    saved = rb"boot setting cards is now all"
+    pc.type("settings set network.cards all")
+    pc.wait(rb"Not saved yet: this is less protection")
+    pc.wait(PROMPT)
+    pc.type("settings get network.cards")
+    pc.wait(rb"\nshielded\n")
+    pc.wait(PROMPT)
+    pc.type("session --desktop gui-control-server")
+    pc.wait(rb"gui-launcher: ready", 90)
+    pc.key("ctrl-alt-delete")
+    time.sleep(3)  # Until it is known what is asked, a letter could be a shortcut key.
+    if saved in pc.text():
+        raise SystemExit("FAIL less protection was saved before anybody allowed it")
+    pc.type(PASSWORD)
+    pc.wait(rb"settings-server: the user allowed less protection", 90)
+    pc.wait(saved)
+    say("ok: less protection is saved after the password behind Ctrl+Alt+Del, and not before")
+
+
 def main():
     on_stick = sys.argv[1] == "--stick"
     on_usb = on_stick or sys.argv[1] == "--usb"
@@ -359,6 +381,9 @@ def main():
         if on_usb:
             inside.check(pc)
     say("ok: the file is there after a power-off")
+    with Machine(out, "allow", qemu, [*alone(), "-vga", "std"], disk) as pc:
+        pc.unlock()
+        allow_less(pc)
     return 0
 
 

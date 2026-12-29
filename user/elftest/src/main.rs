@@ -72,6 +72,7 @@ const MAP_ON_DEMAND: u64 = 4;
 const MAP_FILLED: u64 = 8;
 const MAP_TO_LEND: u64 = 16;
 const MAP_LENT: u64 = 32;
+const MAP_FOR_APPS: u64 = 64;
 const USER_END: u64 = 0x0000_8000_0000_0000;
 const INVALID_HANDLE: u64 = 1;
 const NO_MEMORY: u64 = 4;

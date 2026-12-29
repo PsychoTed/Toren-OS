@@ -5,6 +5,7 @@ use super::{
     close::Close,
     picker::{AppIdentity, Job, Picker},
     resize::{Geometry, Resize},
+    slots::{NoRoom, Slots},
 };
 use libtoren::Error;
 use toren_gui_proto::installed::is_windows_program;
@@ -390,6 +391,7 @@ pub trait PixelTransport<T> {
     /// and calls present only after delivering that reply.
     fn copy_and_check(
         &mut self,
+        client: u64,
         memory: &T,
         frame: u64,
         area: Damage,
@@ -427,7 +429,7 @@ pub enum CopyResult {
 /// most one pick open and none while results of an earlier one wait, and
 /// a pick has at most one `FileChosen`, so two entries per window fit, and
 /// two more for a window that started with a file from Files.
-const RESULTS: usize = 32;
+const RESULTS: usize = 4;
 
 struct PickResult<T> {
     client: u64,
@@ -443,25 +445,61 @@ struct PickResult<T> {
 
 /// The notification an app sleeps on (protocol 14).
 struct Wake<T> {
-    client: u64,
     notification: T,
     bits: u64,
     /// The app has read all its events since the last raise.
     armed: bool,
 }
 
-/// One per window.
-const WAKES: usize = 8;
+struct Results<T> {
+    list: Slots<Option<PickResult<T>>>,
+    /// Arrival order of `list`, so a window reads its own in order.
+    seq: Slots<u64>,
+    next_seq: u64,
+    /// How many there are: most of the time none, and every window is asked in every pass.
+    count: usize,
+}
+
+impl<T> Results<T> {
+    /// The index of a window's oldest one.
+    fn index(&self, client: u64) -> Option<usize> {
+        if self.count == 0 {
+            return None;
+        }
+        (0..self.list.len())
+            .filter(|&i| self.list[i].as_ref().is_some_and(|r| r.client == client))
+            .min_by_key(|&i| self.seq[i])
+    }
+
+    /// A window's oldest one.
+    fn first(&self, client: u64) -> Option<&PickResult<T>> {
+        self.list[self.index(client)?].as_ref()
+    }
+
+    fn take(&mut self, client: u64) -> Option<PickResult<T>> {
+        let index = self.index(client)?;
+        self.count -= 1;
+        self.list[index].take()
+    }
+
+    fn queue(&mut self, result: PickResult<T>) -> Result<(), Failure> {
+        let free = self.list.iter().position(Option::is_none);
+        let free = free.ok_or(Failure::Busy)?;
+        self.list[free] = Some(result);
+        self.seq[free] = self.next_seq;
+        self.next_seq += 1;
+        self.count += 1;
+        Ok(())
+    }
+}
 
 pub struct Compositor<T> {
-    wakes: [Option<Wake<T>>; WAKES],
+    /// By window.
+    wakes: Slots<Option<Wake<T>>>,
     buffers: Buffers<Registered<T>>,
     damage: Damage,
     picker: Picker,
-    results: [Option<PickResult<T>>; RESULTS],
-    /// Arrival order of `results`, so a window reads its own in order.
-    result_seq: [u64; RESULTS],
-    next_seq: u64,
+    results: Results<T>,
     /// The capability of the `FileChosen` just delivered: it moved with
     /// the reply ([`Self::take_delivered_handle`]).
     delivered_handle: Option<T>,
@@ -498,13 +536,16 @@ fn program_kind(job: &Job, name: &str) -> Option<ProgramKind> {
 impl<T> Compositor<T> {
     pub const fn new(damage: Damage) -> Self {
         Self {
-            wakes: [const { None }; WAKES],
+            wakes: Slots::new(),
             buffers: Buffers::new(),
             damage,
             picker: Picker::new(),
-            results: [const { None }; RESULTS],
-            result_seq: [0; RESULTS],
-            next_seq: 1,
+            results: Results {
+                list: Slots::new(),
+                seq: Slots::new(),
+                next_seq: 1,
+                count: 0,
+            },
             delivered_handle: None,
             program: None,
         }
@@ -514,11 +555,13 @@ impl<T> Compositor<T> {
         &mut self.picker
     }
 
-    /// The index of a window's oldest pick result.
-    fn result_index(&self, client: u64) -> Option<usize> {
-        (0..RESULTS)
-            .filter(|&i| self.results[i].as_ref().is_some_and(|r| r.client == client))
-            .min_by_key(|&i| self.result_seq[i])
+    /// Have room for this many windows, whose clients have the ids below that.
+    pub fn make_room(&mut self, windows: usize) -> Result<(), NoRoom> {
+        self.buffers.make_room(windows)?;
+        self.picker.make_room(windows)?;
+        self.results.seq.make_room(windows * RESULTS)?;
+        self.results.list.make_room(windows * RESULTS)?;
+        self.wakes.make_room(windows)
     }
 
     /// Raise the window's notification if an event waits and the app may be
@@ -527,10 +570,7 @@ impl<T> Compositor<T> {
     pub fn wake(&mut self, client: &Client, raise: impl FnOnce(&T, u64) -> bool) {
         let waits = client.waiting_event() != CompositorEvent::Rejected(Rejection::NoEvent)
             || self.has_pick_result(client.id);
-        if let Some(slot) = self
-            .wakes
-            .iter_mut()
-            .find(|slot| slot.as_ref().is_some_and(|w| w.client == client.id))
+        if let Some(slot) = self.wakes.get_mut(client.id as usize)
             && let Some(wake) = slot
             && wake.armed
             && waits
@@ -544,11 +584,11 @@ impl<T> Compositor<T> {
     }
 
     pub fn has_pick_result(&self, client: u64) -> bool {
-        self.result_index(client).is_some()
+        self.results.first(client).is_some()
     }
 
     fn result_event(&self, client: u64) -> Option<CompositorEvent> {
-        let result = self.results[self.result_index(client)?].as_ref()?;
+        let result = self.results.first(client)?;
         Some(match &result.chosen {
             Some((kind, _)) => CompositorEvent::FileChosen {
                 serial: result.serial,
@@ -563,7 +603,7 @@ impl<T> Compositor<T> {
 
     /// The name and capability of the window's next `FileChosen`.
     pub fn chosen(&self, client: u64) -> Option<(&str, &T)> {
-        let result = self.results[self.result_index(client)?].as_ref()?;
+        let result = self.results.first(client)?;
         let (_, handle) = result.chosen.as_ref()?;
         let name = core::str::from_utf8(&result.name[..result.name_len as usize]).ok()?;
         Some((name, handle))
@@ -573,18 +613,6 @@ impl<T> Compositor<T> {
     #[cfg_attr(test, allow(dead_code))]
     pub fn take_delivered_handle(&mut self) -> Option<T> {
         self.delivered_handle.take()
-    }
-
-    fn queue(&mut self, result: PickResult<T>) -> Result<(), Failure> {
-        let free = self
-            .results
-            .iter()
-            .position(Option::is_none)
-            .ok_or(Failure::Busy)?;
-        self.results[free] = Some(result);
-        self.result_seq[free] = self.next_seq;
-        self.next_seq += 1;
-        Ok(())
     }
 
     /// The powerbox chose an object for a pick: queue it for the window.
@@ -618,7 +646,7 @@ impl<T> Compositor<T> {
         }
         let mut stored = [0; MAX_PICK_NAME_BYTES];
         stored[..name.len()].copy_from_slice(name.as_bytes());
-        self.queue(PickResult {
+        self.results.queue(PickResult {
             client: job.client,
             serial,
             chosen: Some((kind, handle)),
@@ -645,7 +673,7 @@ impl<T> Compositor<T> {
             }
             return Ok(());
         }
-        self.queue(PickResult {
+        self.results.queue(PickResult {
             client: job.client,
             serial,
             chosen: None,
@@ -664,44 +692,30 @@ impl<T> Compositor<T> {
     /// The powerbox connected (its first call) or went away; going away
     /// ends every open pick with `Unavailable`.
     pub fn set_powerbox(&mut self, connected: bool) {
-        let mut ended = [None; 8];
-        let mut count = 0;
+        let results = &mut self.results;
         self.picker.set_powerbox(connected, |job| {
-            if program_kind(&job, "").is_none()
-                && let Some(slot) = ended.get_mut(count)
-            {
-                let given = job.request.kind == PickKind::OpenInApp;
-                *slot = Some((job.client, job.serial, given));
-                count += 1;
+            if program_kind(&job, "").is_none() {
+                let _ = results.queue(PickResult {
+                    client: job.client,
+                    serial: job.serial,
+                    chosen: None,
+                    ended: PickEnd::Unavailable,
+                    given: job.request.kind == PickKind::OpenInApp,
+                    name: [0; MAX_PICK_NAME_BYTES],
+                    name_len: 0,
+                });
             }
         });
-        for (client, serial, given) in ended.into_iter().flatten() {
-            let _ = self.queue(PickResult {
-                client,
-                serial,
-                chosen: None,
-                ended: PickEnd::Unavailable,
-                given,
-                name: [0; MAX_PICK_NAME_BYTES],
-                name_len: 0,
-            });
-        }
     }
 
     /// A window is gone: its undelivered results go with it (their
     /// capabilities close), its pick ends, and if it was a launched app
     /// the powerbox is told, so that the app's grants go.
     fn forget_client(&mut self, client: &Client) {
-        for slot in &mut self.wakes {
-            if slot.as_ref().is_some_and(|w| w.client == client.id) {
-                *slot = None;
-            }
+        if let Some(wake) = self.wakes.get_mut(client.id as usize) {
+            *wake = None;
         }
-        for slot in &mut self.results {
-            if slot.as_ref().is_some_and(|r| r.client == client.id) {
-                *slot = None;
-            }
-        }
+        while self.results.take(client.id).is_some() {}
         self.picker.close_window(client.id);
         if let Some(app) = client.app.filter(|app| !app.is_installed()) {
             self.picker.app_exited(app.instance);
@@ -833,10 +847,7 @@ impl<T> Compositor<T> {
             Request::SelectWake { bits } => match donated {
                 Some(notification)
                     if transport.validate_wake(&notification)
-                        && self
-                            .wakes
-                            .iter()
-                            .any(|slot| slot.as_ref().is_none_or(|w| w.client == client.id)) =>
+                        && (client.id as usize) < self.wakes.len() =>
                 {
                     reply.wake = Some((notification, bits));
                     client.session.response(CompositorEvent::WakeSelected)
@@ -880,10 +891,8 @@ impl<T> Compositor<T> {
             Request::Pick(request) => {
                 let recent = client.answers_input(now);
                 // A result of a pick it did not ask for (`OpenInApp`) may wait.
-                let waits = self
-                    .result_index(client.id)
-                    .and_then(|index| self.results[index].as_ref())
-                    .is_some_and(|result| !result.given);
+                let waits = self.results.first(client.id);
+                let waits = waits.is_some_and(|result| !result.given);
                 let admitted = if waits {
                     Err(Rejection::PickerBusy)
                 } else {
@@ -973,6 +982,7 @@ impl<T> Compositor<T> {
                         CopyResult::Copied
                     } else {
                         transport.copy_and_check(
+                            client.id,
                             &registration.memory,
                             frame,
                             geometry.area,
@@ -1048,8 +1058,7 @@ impl<T> Compositor<T> {
             self.picker.start(client.id, app, request);
         }
         if reply.pick_result
-            && let Some(index) = self.result_index(client.id)
-            && let Some(result) = self.results[index].take()
+            && let Some(result) = self.results.take(client.id)
         {
             self.delivered_handle = result.chosen.map(|(_, handle)| handle);
         }
@@ -1081,26 +1090,15 @@ impl<T> Compositor<T> {
             self.buffers.refresh(client.id, id, reply.now);
         }
         if let Some((notification, bits)) = reply.wake {
-            let own = |slot: &Option<Wake<T>>| slot.as_ref().is_some_and(|w| w.client == client.id);
-            let index = self
-                .wakes
-                .iter()
-                .position(own)
-                .or_else(|| self.wakes.iter().position(Option::is_none))
-                .ok_or(Error::InvalidArgument)?;
-            self.wakes[index] = Some(Wake {
-                client: client.id,
+            let wake = self.wakes.get_mut(client.id as usize);
+            *wake.ok_or(Error::InvalidArgument)? = Some(Wake {
                 notification,
                 bits,
                 armed: true,
             });
         }
         if reply.message.event == CompositorEvent::Rejected(Rejection::NoEvent)
-            && let Some(wake) = self
-                .wakes
-                .iter_mut()
-                .flatten()
-                .find(|w| w.client == client.id)
+            && let Some(Some(wake)) = self.wakes.get_mut(client.id as usize)
         {
             wake.armed = true;
         }
@@ -1239,6 +1237,7 @@ mod tests {
 
         fn copy_and_check(
             &mut self,
+            _: u64,
             memory: &Buffer,
             _: u64,
             _: Damage,
@@ -1279,8 +1278,10 @@ mod tests {
 
     impl Harness {
         fn new() -> Self {
+            let mut compositor = Compositor::new(DAMAGE);
+            compositor.make_room(8).unwrap();
             Self {
-                compositor: Compositor::new(DAMAGE),
+                compositor,
                 transport: HostPixels(
                     Cell::new(None),
                     [

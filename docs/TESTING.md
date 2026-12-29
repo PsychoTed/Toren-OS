@@ -80,7 +80,8 @@ disks. Those had grown to 68 KiB of it (732 KiB with them, 664 without).
 - **`install-by-hand`** (`tests/install_by_hand.py`) starts the ISO of `make iso` with nothing changed and has only a
   keyboard: it chooses "Install Toren OS" in the boot menu, installs an encrypted system with the 24 words read off the
   screen, and starts the disk alone twice. It unlocks it with the password, writes a file, turns the machine off with
-  `shutdown`, and finds the file again. The kernel on the disk must be the one of `make iso`, byte for byte.
+  `shutdown`, and finds the file again. In a third start it takes a protection back, which must wait for the password
+  behind Ctrl+Alt+Del. The kernel on the disk must be the one of `make iso`, byte for byte.
   `install-by-hand-usb` does the same on a USB disk, beside three disks inside the computer that must not change
   (docs/INSTALLER.md, "On a USB disk"), and `install-by-hand-stick` on the stick that has the ISO.
 - **Test code stays out.** `tests/check-shipped-kernel.py` looks at the kernel's symbols. It fails if there is a test
@@ -1086,8 +1087,11 @@ not. Without `-smap` Wine takes the same page fault over and over.
 
 The QEMU case `linux-windows` starts graphical Linux programs in the terminal window of the desktop and looks at the screen
 (`tests/linux_windows.py`): `linux/tests/programs/window.rs`, whose colours are known, and `weston-simple-shm` from the package
-`weston` (MIT), which is not in Toren. It checks the pictures, that a part of one can change, a half transparent part with a picture of its own (`wl_subsurface`), that a fifth window gets no room, the buttons to close and to maximize, that a click and the wheel of a USB mouse reach the program at the right place, that typed keys do, with Shift and without, that a text goes through the clipboard, that a menu opens, stays inside its window and closes, that a program can move, minimize and maximize its own window, and
+`weston` (MIT), which is not in Toren. It checks the pictures, that a part of one can change, a half transparent part with a picture of its own (`wl_subsurface`), five windows at once, the buttons to close and to maximize, that a click and the wheel of a USB mouse reach the program at the right place, that typed keys do, with Shift and without, that a text goes through the clipboard, that a menu opens, stays inside its window and closes, that a program can move, minimize and maximize its own window, and
 that the windows go with their program.
+
+The QEMU case `linux-many-windows` opens 24 of the same windows and looks for their buttons in the dock. A second terminal opens 40 more, after which each program must have
+one button for all its windows. The secure attention view must open and close over them. Ctrl+C must close the 40, and the others get their own buttons back (ADR-0074).
 
 The QEMU case `linux-gtk` does the same with `linux/tests/programs/gtk.rs`, a small program with GTK 4 (LGPL, only run), which is linked with the
 library of the computer that runs the tests (packages `libgtk-4-1`, `foot` and `fonts-dejavu-core`). It has colours that are easy to find. Checked are a text field, a
@@ -1101,7 +1105,7 @@ window. A text file must be refused, and so must a program without its libraries
 
 The QEMU case `memory-full` runs `elftest hoard`, which takes all the memory that a program can have, in the terminal window
 (`tests/memory_full.py`). Meanwhile the menu and the secure attention view must open and close, and the terminal must take a
-command. When the program has ended, another terminal window must open.
+command. Another terminal cannot start then, and a notice must say so. When the program has ended, another terminal window must open.
 
 The QEMU case `usb-log-save` types `log save` on a USB keyboard, the only keyboard there is (`tests/log_save.py`): with no
 stick, with the right one beside another, with two partitions named `TOREN-LOGS` on two sticks and on one, and with a slow

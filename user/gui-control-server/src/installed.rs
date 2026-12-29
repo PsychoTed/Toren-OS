@@ -2,6 +2,7 @@
 //! The installed Linux programs that the Apps menu shows (ADR-0065).
 #![forbid(unsafe_code)]
 
+use crate::slots::{NoRoom, Slots};
 use toren_gui_proto::installed::{ID, NAME, Name, Outcome, own_id};
 
 /// The most apps in the menu.
@@ -193,6 +194,12 @@ impl core::fmt::Debug for AppId {
     }
 }
 
+impl Default for AppId {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
 impl AppId {
     pub const EMPTY: Self = Self {
         bytes: [0; ID],
@@ -217,21 +224,34 @@ impl AppId {
 /// The windows of the apps that were started from the menu: which app each one is of.
 pub struct Started {
     /// The latest starts: the ticket that an app's windows come with, and its id. Ticket 0 is nobody's.
-    apps: [(u64, AppId); 8],
-    /// Which of them have ended, or never ran: a bit each.
-    ended: u8,
+    apps: Slots<Start>,
     next: usize,
     /// The ticket of each window.
-    windows: [u64; 8],
+    windows: Slots<u64>,
+}
+
+/// A start from the menu.
+#[derive(Clone, Copy, Default)]
+struct Start {
+    ticket: u64,
+    id: AppId,
+    /// It has ended, or never ran.
+    ended: bool,
 }
 
 impl Started {
     pub const EMPTY: Self = Self {
-        apps: [(0, AppId::EMPTY); 8],
-        ended: 0,
+        apps: Slots::new(),
         next: 0,
-        windows: [0; 8],
+        windows: Slots::new(),
     };
+    /// So many starts are known besides those of apps that have a window.
+    const BESIDE: usize = 8;
+
+    pub fn make_room(&mut self, windows: usize) -> Result<(), NoRoom> {
+        self.apps.make_room(windows + Self::BESIDE)?;
+        self.windows.make_room(windows)
+    }
 
     /// Set in the ticket of a program that is not installed, so that each of its windows says so.
     pub const LOOSE: u64 = 1 << 63;
@@ -244,59 +264,65 @@ impl Started {
     pub fn start(&mut self, ticket: u64, id: &str) {
         // Never the place of an app that has a window.
         let places = (0..self.apps.len()).map(|i| (self.next + i) % self.apps.len());
-        let free =
-            |&place: &usize| !self.windows.contains(&self.apps[place].0) || self.apps[place].0 == 0;
+        let free = |&place: &usize| {
+            let ticket = self.apps[place].ticket;
+            ticket == 0 || !self.windows.contains(&ticket)
+        };
         if let Some(place) = places.into_iter().find(free) {
-            self.apps[place] = (ticket, AppId::new(own_id(id)));
-            self.ended &= !(1 << place);
+            self.apps[place] = Start {
+                ticket,
+                id: AppId::new(own_id(id)),
+                ended: false,
+            };
             self.next = (place + 1) % self.apps.len();
         }
     }
 
     /// The app that was started last is this one, which only the worker knew. Empty: it has nothing to say about that.
     pub fn is_called(&mut self, id: &str) {
-        let latest = self.apps.iter_mut().max_by_key(|app| app.0);
+        let latest = self.apps.iter_mut().max_by_key(|app| app.ticket);
         if let Some(latest) = latest.filter(|_| !id.is_empty()) {
-            latest.1 = AppId::new(id);
+            latest.id = AppId::new(id);
         }
     }
 
     /// The app that was started last ran since before, so its windows come with an older ticket: that one, and the new one
     /// is nobody's. `None` if it is not known any more.
     pub fn ran_before(&mut self) -> Option<u64> {
-        let latest = self.apps.iter_mut().max_by_key(|app| app.0)?;
-        latest.0 = 0;
-        let id = latest.1;
-        let same = self.apps.iter().filter(|app| app.1.as_str() == id.as_str());
-        same.map(|app| app.0).max().filter(|&ticket| ticket != 0)
+        let latest = self.apps.iter_mut().max_by_key(|app| app.ticket)?;
+        latest.ticket = 0;
+        let id = latest.id;
+        let same = self.apps.iter();
+        let same = same.filter(|app| app.id.as_str() == id.as_str());
+        same.map(|app| app.ticket)
+            .max()
+            .filter(|&ticket| ticket != 0)
     }
 
     /// The app whose windows come with this ticket has ended, or did not start.
     pub fn ended(&mut self, ticket: u64) {
-        if let Some(place) = self.apps.iter().position(|app| app.0 == ticket) {
-            self.ended |= 1 << place;
+        if let Some(app) = self.apps.iter_mut().find(|app| app.ticket == ticket) {
+            app.ended = true;
         }
     }
 
     /// The ticket of an app that runs, which it gets the files that the user gives it with.
     pub fn running(&self, id: &str) -> Option<u64> {
-        let apps = self.apps.iter().enumerate();
-        let own = apps.filter(|(place, app)| {
-            app.0 != 0 && self.ended & (1 << place) == 0 && app.1.as_str() == own_id(id)
-        });
-        own.map(|(_, app)| app.0).max()
+        let apps = self.apps.iter();
+        let own = apps.filter(|app| app.ticket != 0 && !app.ended && app.id.as_str() == own_id(id));
+        own.map(|app| app.ticket).max()
     }
 
     /// The id of the app whose windows come with this ticket.
     pub fn id(&self, ticket: u64) -> Option<&str> {
-        let mut apps = self.apps.iter().filter(|app| app.0 != 0);
-        Some(apps.find(|app| app.0 == ticket)?.1.as_str())
+        let mut apps = self.apps.iter().filter(|app| app.ticket != 0);
+        Some(apps.find(|app| app.ticket == ticket)?.id.as_str())
     }
 
     /// The id of the app that was started last.
     pub fn latest(&self) -> &str {
-        let latest = self.apps.iter().max_by_key(|app| app.0);
-        latest.map_or("", |(_, id)| id.as_str())
+        let latest = self.apps.iter().max_by_key(|app| app.ticket);
+        latest.map_or("", |app| app.id.as_str())
     }
 
     pub fn opened(&mut self, ticket: u64, window: usize) {
@@ -312,10 +338,9 @@ impl Started {
         self.id(self.windows[window])
     }
 
-    /// The app's windows, a bit each.
-    pub fn windows(&self, id: &str) -> u8 {
-        let own = (0..self.windows.len()).filter(|&window| self.app(window) == Some(id));
-        own.fold(0, |bits, window| bits | 1 << window)
+    /// Whether the app has a window.
+    pub fn has_window(&self, id: &str) -> bool {
+        (0..self.windows.len()).any(|window| self.app(window) == Some(id))
     }
 }
 
@@ -352,6 +377,28 @@ mod tests {
     use super::*;
     use toren_gui_proto::installed::WINE;
 
+    fn started() -> Started {
+        let mut started = Started::EMPTY;
+        started.make_room(8).unwrap();
+        started
+    }
+
+    #[test]
+    fn each_of_many_apps_with_a_window_stays_known() {
+        let mut started = Started::EMPTY;
+        started.make_room(200).unwrap();
+        for window in 0..200 {
+            let ticket = window as u64 + 1;
+            started.start(ticket, &format!("app.{ticket}"));
+            started.opened(ticket, window);
+        }
+        started.start(999, "one.more");
+        assert_eq!(started.running("one.more"), Some(999));
+        for window in 0..200 {
+            assert_eq!(started.app(window), Some(&*format!("app.{}", window + 1)));
+        }
+    }
+
     fn name(text: &str) -> Name {
         Name::clean(text).unwrap()
     }
@@ -368,7 +415,7 @@ mod tests {
 
     #[test]
     fn an_app_that_runs_is_known_by_its_ticket() {
-        let mut started = Started::EMPTY;
+        let mut started = started();
         assert_eq!(started.running("windows.a"), None);
         started.start(3, "windows.a/x");
         started.start(4, "windows.b/x");
@@ -430,7 +477,7 @@ mod tests {
 
     #[test]
     fn an_app_that_runs_keeps_its_ticket() {
-        let mut started = Started::EMPTY;
+        let mut started = started();
         assert_eq!(started.ran_before(), None);
         started.start(4, "org.winehq.Wine");
         started.start(5, "org.kde.kmines");
@@ -453,12 +500,12 @@ mod tests {
 
     #[test]
     fn a_window_is_of_the_app_that_was_started() {
-        let mut started = Started::EMPTY;
+        let mut started = started();
         started.opened(Started::LOOSE | 9, 7);
         assert!(started.is_loose(7) && started.app(7).is_none());
         started.closed(7);
         assert!(!started.is_loose(7));
-        assert_eq!((started.app(3), started.windows("")), (None, 0));
+        assert_eq!((started.app(3), started.has_window("")), (None, false));
         started.start(1, "org.kde.kmines");
         // One from a command in a terminal.
         started.opened(2, 6);
@@ -468,7 +515,7 @@ mod tests {
             (started.app(7), started.app(6)),
             (Some("org.kde.kmines"), None)
         );
-        assert_eq!(started.windows("org.kde.kmines"), 0b1010_0000);
+        assert!(started.has_window("org.kde.kmines"));
         // Many starts later its windows are still its own.
         for ticket in 3..30 {
             started.start(ticket, "other");
@@ -477,7 +524,7 @@ mod tests {
         assert_eq!(started.latest(), "other");
         started.closed(5);
         started.closed(7);
-        assert_eq!(started.windows("org.kde.kmines"), 0);
+        assert!(!started.has_window("org.kde.kmines"));
         started.opened(29, 7);
         assert_eq!(started.app(7), Some("other"));
     }
