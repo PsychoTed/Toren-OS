@@ -289,11 +289,15 @@ extern "C" fn begin(startup: u64) -> ! {
     };
     // Where the name of the window server is.
     const RUNTIME_FOLDER: &[u8] = b"XDG_RUNTIME_DIR=/run";
+    let mut id = [0; linux_image::input::NAME];
+    let id = input.app(&mut id).filter(|_| is_app);
+    let id = id.map(|id| [app::ID, id].concat());
     let window_server = [b"WAYLAND_DISPLAY=", WINDOW_SERVER].concat();
     let mut env: Vec<&[u8]> = match is_app {
         true => {
             let mut env = Vec::from(app::ENVIRONMENT);
             env.push(locale.unwrap_or(app::NO_LANGUAGE));
+            env.extend(id.as_deref());
             if is_wine {
                 env.extend(wine::ENVIRONMENT);
             }

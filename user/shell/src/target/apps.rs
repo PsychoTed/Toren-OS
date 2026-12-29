@@ -525,6 +525,8 @@ impl Shell {
             picks,
             document,
         } = app;
+        // Its version is in the folder with its id.
+        keyboard.set_app(app.rsplit('/').nth(1).unwrap_or_default());
         let mut about = about(tfs, app)?;
         about.runtime = installed(tfs, about.runtime)?;
         let folders = folders(tfs, own, app, about.runtime.as_str())?;

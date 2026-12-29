@@ -10,6 +10,8 @@ const SIZE: usize = 2048;
 
 /// The longest that [`Input::give_document`] takes: an app's id and a path with a file's name, which have at most 255 bytes.
 const DOCUMENT: usize = 544;
+/// The longest name of a file, and so of an app's folder, which is its id.
+pub const NAME: usize = 255;
 /// The argument of an app's program that stands for the path in [`Input::give_document`], if there is one when it starts.
 pub const FILE: &str = "%f";
 
@@ -33,6 +35,8 @@ pub struct Input {
     /// How long [`Self::document`] is. 0: the launcher can write there. Else the runtime can read it.
     document_len: AtomicU32,
     document: [AtomicU8; DOCUMENT],
+    /// The id of the app that the programs belong to, and zeros. By the launcher, before they start.
+    app: [AtomicU8; NAME],
 }
 
 // The page that both sides map.
@@ -83,6 +87,7 @@ impl Input {
             bytes: [const { AtomicU8::new(0) }; SIZE],
             document_len: AtomicU32::new(0),
             document: [const { AtomicU8::new(0) }; DOCUMENT],
+            app: [const { AtomicU8::new(0) }; NAME],
         }
     }
 
@@ -102,6 +107,23 @@ impl Input {
     pub fn memory(&self) -> [u64; 2] {
         let [total, left] = self.memory.each_ref().map(|m| m.load(Ordering::Relaxed));
         [total, left.min(total)]
+    }
+
+    /// The launcher's side, before the programs start.
+    pub fn set_app(&self, id: &str) {
+        for (to, byte) in self.app.iter().zip(id.bytes()) {
+            to.store(byte, Ordering::Relaxed);
+        }
+    }
+
+    /// The runtime's side: the app's id, a name without a `/`, if it has one. Later the programs can have changed it.
+    pub fn app<'a>(&self, buf: &'a mut [u8; NAME]) -> Option<&'a [u8]> {
+        for (to, byte) in buf.iter_mut().zip(&self.app) {
+            *to = byte.load(Ordering::Relaxed);
+        }
+        let id = buf.split(|byte| *byte == 0).next()?;
+        let fits = |byte: &u8| byte.is_ascii_alphanumeric() || b"._-+".contains(byte);
+        (!id.is_empty() && !id.starts_with(b".") && id.iter().all(fits)).then_some(id)
     }
 
     /// The launcher's side: a file of the user's that the app is to open, as the app's id, a line feed and the path where the
@@ -273,6 +295,24 @@ mod tests {
         // What the programs write there does no harm.
         input.document_len.store(u32::MAX, Ordering::Relaxed);
         assert!(input.take_document().is_none());
+    }
+
+    #[test]
+    fn the_app() {
+        let mut buf = [0; NAME];
+        for (id, expected) in [
+            ("", None),
+            ("org.a.B-c_2", Some(&b"org.a.B-c_2"[..])),
+            ("../x", None),
+            ("a/b", None),
+        ] {
+            let input = Input::new();
+            input.set_app(id);
+            assert_eq!(input.app(&mut buf), expected, "{id}");
+        }
+        let (input, long) = (Input::new(), "x".repeat(300));
+        input.set_app(&long);
+        assert_eq!(input.app(&mut buf), Some(&long.as_bytes()[..NAME]));
     }
 
     #[test]

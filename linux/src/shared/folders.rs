@@ -132,6 +132,17 @@ impl Folders {
         self.fix(RUN, name, node);
     }
 
+    /// The folder `name` in the folder `outer` in `/run`, for programs to write in. Both stay.
+    pub fn folder_in_run(&mut self, outer: &[u8], name: &[u8]) {
+        let [parent, own] = [self.next, self.next.wrapping_add(1)];
+        self.next = self.next.wrapping_add(2);
+        for (node, permissions) in [(parent, 0o755), (own, 0o700)] {
+            self.items.insert(node, Item::folder(node, permissions));
+        }
+        self.fix(RUN, outer, parent);
+        self.fix(parent, name, own);
+    }
+
     fn item(&mut self, node: Node) -> Result<&mut Item, HostError> {
         self.items.get_mut(&node).ok_or(HostError::NotFound)
     }

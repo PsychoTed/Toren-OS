@@ -452,6 +452,11 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
         self.folders.link_from_run(name, target);
     }
 
+    /// A folder that programs find in one in `/run` from the start.
+    pub fn folder_in_run(&mut self, outer: &[u8], name: &[u8]) {
+        self.folders.folder_in_run(outer, name);
+    }
+
     /// The files in memory, which know how much room there is.
     pub(super) fn memories(&mut self) -> &mut Memories<M> {
         let taken = self.processes.len().saturating_mul(CAPABILITIES);
