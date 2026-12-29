@@ -1478,7 +1478,10 @@ pub fn test_user_protection() -> bool {
             (true, (with, without, others)) => with >= 100 && without == 0 && others == 0,
             (false, _) => true,
         };
-        crate::test::line(format_args!("user_protection guarded={status:?} entries={entries:?}"));
+        // Not in the middle of what `selftest --json` prints.
+        if crate::arch::cpu::pretends_ibrs() {
+            crate::test::line(format_args!("user_protection guarded={status:?} entries={entries:?}"));
+        }
         ok &= crate::arch::smp::set_branches(before);
     }
     ok && now() == start && crate::sched::wait_threads(threads, 3000) && crate::selftest::kept_frames() == kept
