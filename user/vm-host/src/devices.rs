@@ -48,9 +48,15 @@ pub const CARDS: &str = "virtio_mmio.device=0x200@0xd0000000:5 \
     virtio_mmio.device=0x200@0xd0001000:6 virtio_mmio.device=0x200@0xd0002000:7 \
     virtio_mmio.device=0x200@0xd0003000:8";
 pub const SOUND_CARDS: &str = "virtio_mmio.device=0x200@0xd0004000:9";
+/// A card that is lent has its registers below this, or from [`FREE`] to the I/O APIC.
+#[cfg(target_os = "none")]
+pub const FIRST: u64 = NET;
+/// The first address above them.
+pub const FREE: u64 = 0xe000_0000;
 /// The guest's end of the cable between it and Toren. Nobody else sees it.
 const NET_ADDRESS: [u8; 6] = [2, 0, 0, 0, 0, 1];
 const _: () = assert!(virtio::SIZE == 0x200 && NET == 0xd000_0000 && NET_LINE == 5);
+const _: () = assert!(SOUND + virtio::SIZE <= FREE && FREE < ioapic::ADDRESS);
 
 /// The old timer chip's speaker channel. Linux counts it down to measure the clock, and gives up at once only
 /// if it reads as finished.
@@ -125,7 +131,7 @@ impl Devices {
                 } else if let Some(offset) = Self::card(SOUND, address) {
                     self.sound.read(offset, width).into()
                 } else {
-                    u64::MAX
+                    self.pci.memory_read(address, width).unwrap_or(u64::MAX)
                 }
             }
         }

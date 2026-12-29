@@ -2,7 +2,7 @@
 //! Starts `vm-host`, the program that runs the driver VM (docs/DRIVER_VM.md), when the boot medium has a
 //! guest for it. The ordinary images have none yet.
 
-use crate::arch::pci;
+use crate::arch::pci::{self, Purpose};
 use crate::cap::{Endpoint, Object, Table, rights};
 use crate::mm::PAGE_SIZE;
 use crate::mm::memobj::MemObject;
@@ -21,8 +21,13 @@ const FIRMWARE: &str = "driver-vm-firmware";
 /// The guest for the built-in sound controller (ADR-0071): another Linux, without any network.
 const SOUND_LINUX: &str = "driver-vm-sound-linux";
 const SOUND_RAMDISK: &str = "driver-vm-sound-ramdisk";
+/// The guest for a graphics card beside the one with Toren's picture. Its RAM disk has Mesa's driver and the card's firmware.
+const GRAPHICS_LINUX: &str = "driver-vm-graphics-linux";
+const GRAPHICS_RAMDISK: &str = "driver-vm-graphics-ramdisk";
 const MAX_LINUX: usize = 32 << 20;
 const MAX_RAMDISK: usize = 16 << 20;
+/// As much as `vm-host` has room for.
+const MAX_GRAPHICS_RAMDISK: usize = 64 << 20;
 const MAX_FIRMWARE: usize = 48 << 20;
 
 /// Where the USB drivers offer `vm-host` a device for the guest (user/usb-link.rs).
@@ -67,7 +72,7 @@ fn guest() -> Option<[BootModuleGrant<'static>; 2]> {
 fn files(linux: &'static str, ramdisk: &'static str) -> Option<[BootModuleGrant<'static>; 2]> {
     Some([
         BootModuleGrant::find(linux, "linux", MAX_LINUX)?,
-        BootModuleGrant::find(ramdisk, "ramdisk", MAX_RAMDISK)?,
+        BootModuleGrant::find(ramdisk, "ramdisk", if ramdisk == GRAPHICS_RAMDISK { MAX_GRAPHICS_RAMDISK } else { MAX_RAMDISK })?,
     ])
 }
 
@@ -192,7 +197,7 @@ fn start(args: &str) -> Option<Result<Arc<crate::process::Process>, StartError>>
     grants.extend(grant("wifi", &WIFI, rights::RECEIVE));
     // Where it keeps the networks that the user wants remembered (ADR-0048).
     grants.extend(crate::fs::secrets_grant().ok());
-    let mut cards = cards(false);
+    let mut cards = cards(Purpose::Network);
     let mut place = None;
     if cards.iter().any(|(address, ..)| unshielded(*address)) {
         place = own_memory();
@@ -270,6 +275,37 @@ pub(crate) fn start_sound_at_boot() {
     }
 }
 
+/// Is there a guest that can have a graphics card? Then the card's other functions are not used for anything else.
+pub(crate) fn lends_graphics() -> bool {
+    files(GRAPHICS_LINUX, GRAPHICS_RAMDISK).is_some() && super::vm::supported().is_some()
+}
+
+/// The graphics guest: it gets the first card that can be lent, and nothing else yet. It starts again when it ends.
+pub(crate) fn start_graphics_at_boot() {
+    let start = || {
+        let Some(Target::Module(program)) = crate::programs::find_any("vm-host") else { return None };
+        let files = files(GRAPHICS_LINUX, GRAPHICS_RAMDISK)?;
+        let card = cards(Purpose::Graphics).into_iter().next()?;
+        Some(start_with(program, "graphics", Vec::from([creator()]), &files, Vec::from([card])))
+    };
+    let guest = match start() {
+        Some(Ok(guest)) => guest,
+        Some(Err(error)) => return crate::println!("Graphics: not started: {error:?}"),
+        None if lends_graphics() => return crate::println!("Graphics: no card beside the one with this picture can be lent"),
+        None => return,
+    };
+    crate::println!("Graphics: started as process {}", guest.id);
+    let watched = crate::sched::spawn("graphics-guest", move || {
+        crate::programs::keep_running("Graphics: the guest", "no graphics card until restart", MAX_RESTARTS, guest, &|| {
+            wait_for_cards();
+            start().unwrap_or(Err(StartError::NoMemory))
+        });
+    });
+    if let Err(error) = watched {
+        crate::println!("Graphics: it will not be started again if it ends: {error:?}");
+    }
+}
+
 /// For the shell and the desktop: they may play, and set the volume. `None` without a sound service.
 pub(crate) fn sound_grant() -> Option<Grant<'static>> {
     SOUND.lock().as_ref()?;
@@ -306,7 +342,7 @@ pub(crate) fn app_sound() -> Option<crate::net::AppSender> {
 fn start_sound(plan: &str) -> Option<Result<Arc<crate::process::Process>, StartError>> {
     let Some(Target::Module(program)) = crate::programs::find_any("vm-host") else { return None };
     let files = files(SOUND_LINUX, SOUND_RAMDISK)?;
-    let card = cards(true).into_iter().next()?;
+    let card = cards(Purpose::Sound).into_iter().next()?;
     let mut grants = Vec::from([creator()]);
     let mut arguments = alloc::string::String::from("sound");
     if plan.is_empty() {
@@ -382,13 +418,17 @@ type Assigned = ((u16, u8, u8, u8), TryArc<crate::arch::pci::Device>, &'static T
 /// What `vm-host` calls the cards that it gets. No more than a guest can have.
 const CARD_NAMES: [&str; 4] = ["pci-device", "pci-device-2", "pci-device-3", "pci-device-4"];
 
-/// The network cards that can be lent to the guest (ADR-0067), or the one sound controller. The log says why another cannot.
-fn cards(sound: bool) -> alloc::vec::Vec<Assigned> {
+/// The network cards that can be lent to the guest (ADR-0067), or the one sound controller or graphics card. The log says why another cannot.
+fn cards(purpose: Purpose) -> alloc::vec::Vec<Assigned> {
     if super::vm::supported().is_none() {
         return alloc::vec::Vec::new();
     }
-    let what = if sound { "sound controller" } else { "network card" };
-    crate::arch::pci::cards_for_guests(sound).into_iter().filter_map(|address| {
+    let (what, most) = match purpose {
+        Purpose::Network => ("network card", CARD_NAMES.len()),
+        Purpose::Sound => ("sound controller", 1),
+        Purpose::Graphics => ("graphics card", 1),
+    };
+    crate::arch::pci::cards_for_guests(purpose).into_iter().filter_map(|address| {
         let (device, table, root) = crate::arch::pci::assign(address).ok()?;
         let (s, b, d, f) = address;
         match pci::exposure(address) {
@@ -396,7 +436,7 @@ fn cards(sound: bool) -> alloc::vec::Vec<Assigned> {
             Some((why, _)) => crate::println!("Driver VM: gets the {what} {s:04x}:{b:02x}:{d:02x}.{f}, less protected: {}", why.text()),
         }
         Some((address, device, table, root))
-    }).take(if sound { 1 } else { CARD_NAMES.len() }).collect()
+    }).take(most).collect()
 }
 
 #[cfg(feature = "test-cases")]
@@ -416,7 +456,7 @@ pub(crate) fn test_refused() -> bool {
     let mut ok = true;
     let mut held = None;
     if let Some(usb) = pci::usb_controller() {
-        let Some((_, card, _, root)) = cards(false).pop() else { return false };
+        let Some((_, card, _, root)) = cards(Purpose::Network).pop() else { return false };
         let refused = matches!(pci::claim(usb), Err(pci::ClaimError::Unusable));
         pci::cancel_assignment(&card, root);
         drop(card);
@@ -425,7 +465,7 @@ pub(crate) fn test_refused() -> bool {
         ok = refused && back && held.is_some();
         crate::test::line(format_args!("driver_vm_refused other_way={refused} back={back} usb={}", held.is_some()));
     }
-    let none = cards(sound).is_empty();
+    let none = cards(if sound { Purpose::Sound } else { Purpose::Network }).is_empty();
     let why = pci::refusal();
     drop(held);
     crate::test::line(format_args!("driver_vm_refused none={none} why={why:?}"));

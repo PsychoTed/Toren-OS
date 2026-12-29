@@ -4,6 +4,9 @@
 //! can expect before a unit is lent to it.
 //!
 //! Its Linux has no driver for the disks inside the computer. The log goes to the stick, to the partition `TOREN-GPU`.
+//!
+//! As the first program of the graphics guest inside Toren ([`IN_TOREN`]) it draws with the card that it is lent, and then lets the guest crash
+//! in the middle of a drawing. Toren takes the card back, resets it and starts the next guest, which draws again.
 
 mod draw;
 
@@ -19,6 +22,8 @@ use std::{fs, io, ptr, thread};
 /// Mesa's drivers, as they lie in the image. The last draws on the CPU and is there only when the stick is tried in QEMU.
 const DRIVERS: [&str; 5] = ["nouveau", "radeon", "intel", "intel_hasvk", "lvp"];
 const ROUNDS: u32 = 3;
+/// This file is in the RAM disk of the guest inside Toren.
+const IN_TOREN: &str = "/in-toren";
 const PATIENCE: Duration = Duration::from_secs(45);
 
 fn mount(what: &str, at: &str, kind: &str, flags: libc::c_ulong) -> io::Result<()> {
@@ -431,6 +436,56 @@ fn survey() {
     }
 }
 
+/// Inside Toren. A line that begins with `graphics: ` comes on Toren's screen.
+fn guest() -> ! {
+    let say = |line: &str| println!("graphics: {line}");
+    let started = Instant::now();
+    say(&format!("Linux {}", read("/proc/sys/kernel/osrelease")));
+    for unit in entries("/sys/bus/pci/devices") {
+        say(&format!(
+            "{} {}:{} class {} driver {}",
+            name(&unit),
+            read(unit.join("vendor")),
+            read(unit.join("device")),
+            read(unit.join("class")),
+            link(unit.join("driver"))
+        ));
+    }
+    let card = "/dev/dri/renderD128";
+    while !Path::new(card).exists() && started.elapsed() < PATIENCE {
+        thread::sleep(Duration::from_millis(50));
+    }
+    let ready = Path::new(card).exists();
+    say(&format!(
+        "the card is {} after {} ms",
+        if ready { "ready" } else { "NOT ready" },
+        started.elapsed().as_millis()
+    ));
+    for line in draw_with("nouveau") {
+        say(&line);
+    }
+    let memory = read("/proc/meminfo");
+    let free = memory.lines().find(|line| line.starts_with("MemAvailable"));
+    say(free.unwrap_or("no memory figures"));
+    if ready {
+        say("draws again, and crashes in the middle of it");
+        let _drawing = Command::new("/proc/self/exe")
+            .args(["draw", &library("nouveau")])
+            .env("NVK_I_WANT_A_BROKEN_VULKAN_DRIVER", "1")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        // It takes about 5 seconds.
+        thread::sleep(Duration::from_secs(2));
+        // The kernel cannot go on without its first program: it stops at once, and no driver puts its card to rest.
+        std::process::exit(0);
+    }
+    say("DONE, without a crash");
+    loop {
+        thread::sleep(Duration::from_secs(3600));
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if let [_, what, library, rest @ ..] = args.as_slice()
@@ -454,6 +509,9 @@ fn main() {
         if let Err(error) = mount(kind, at, kind, 0) {
             println!("{at}: {error}");
         }
+    }
+    if Path::new(IN_TOREN).exists() {
+        guest();
     }
     // Only warnings and worse on the screen from here on; the log has everything.
     let _ = fs::write("/proc/sys/kernel/printk", "3");
