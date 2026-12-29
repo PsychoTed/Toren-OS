@@ -250,10 +250,20 @@ guest and the emulated card are the same in both. Not measured on a real compute
 |---|---|---|
 | 2 cores, idle | 9.8 MB/s | 10.6 MB/s |
 | 2 cores, both busy | 0.10 MB/s | 2.2 MB/s |
-| 2 cores with 2 threads each, idle (one run each) | 9.4 MB/s | 8.4 MB/s |
+| 2 cores with 2 threads each, idle (8 MB) | 7.9 to 8.3 MB/s | 7.7 to 8.3 MB/s |
 | 2 cores with 2 threads each, all busy | 0.30 MB/s | 1.6 MB/s |
 | Sound during a download, 2 cores, both cores busy, 5 ms periods | 246 missed, 1728 played | 121 and 124 missed, 2400 played |
 | Sound during a download, 2 cores, otherwise idle, 5 ms periods | 104 missed, 2400 played | 93 missed, 2400 played |
+
+What it costs, in the same way on 4 cores:
+
+| | before | after |
+|---|---|---|
+| A call between two programs on one core, and back | 15.9 µs | 16.4 µs |
+| There and back between two threads of a Linux program | 32.5 µs | 33.0 µs |
+| A Linux program looks a file up | 95.8 µs | 96.2 µs |
+| 3 threads compute, a 4th looks 200 files up | 111 to 112 ms | 111 ms |
+| A program that computes on all 4 threads of 2 cores (sorting) | 4242 rounds/s | 4243 rounds/s |
 
 The emulated sound guest misses periods even alone, so only the comparison says anything.
 
