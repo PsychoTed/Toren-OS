@@ -1768,7 +1768,7 @@ fn a_picture_from_the_graphics_card() {
     let ask = |s: &mut Session, offset, words: &[u32]| {
         s.send(DRAWN, 1, &[PARTS]);
         s.client.receive(&mut s.log, &[], [40_000]).unwrap();
-        s.send(PARTS, 1, &[0, offset, 400, 0, 0]);
+        s.send(PARTS, 1, &[0, offset, 400, 0x00ff_ffff, u32::MAX]);
         s.send(PARTS, 2, words);
         let events = s.events();
         s.send(PARTS, 0, &[]);

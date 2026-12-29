@@ -19,6 +19,9 @@ use core::cell::RefCell;
 const FORMATS: [(u32, u32); 2] = [(0x3432_5241, ARGB), (0x3432_5258, XRGB)];
 /// `DRM_FORMAT_MOD_LINEAR`: rows of pixels.
 const LINEAR: u64 = 0;
+/// `DRM_FORMAT_MOD_INVALID`: the driver does not say. Venus does this with a renderer that cannot name the order, and then
+/// makes rows as well.
+const UNNAMED: u64 = 0x00ff_ffff_ffff_ffff;
 /// The program is told of all formats at once.
 const LISTED: usize = FORMATS.len() * 16;
 
@@ -161,7 +164,7 @@ impl<H: Host> Client<H> {
         if plane != 0 {
             return fault(object, PLANE_INDEX, "a format with several parts");
         }
-        if modifier != LINEAR {
+        if !matches!(modifier, LINEAR | UNNAMED) {
             return fault(object, INVALID_FORMAT, "an order that was not offered");
         }
         // Each keeps a file open.
