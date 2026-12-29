@@ -166,8 +166,8 @@ pub(super) struct Program<'a> {
 /// What a program that the desktop starts gets from it.
 #[derive(Clone, Copy)]
 pub(super) struct Desktop<'a> {
-    /// The program's own way to ask for windows.
-    pub windows: Handle,
+    /// The program's own way to ask for windows. `None`: it has none.
+    pub windows: Option<Handle>,
     /// The keyboard layout's name.
     pub layout: &'a str,
     /// The user's language.
@@ -819,7 +819,7 @@ impl Shell {
         }
         let places = places.as_str();
         let (base, at) = (plan.program_base, plan.program_at);
-        let windows = desktop.map(|d| d.windows).or(self.windows);
+        let windows = desktop.map_or(self.windows, |desktop| desktop.windows);
         // Without the sound service the program runs too, and finds no sound server.
         let service = self.sound.filter(|_| plays);
         let sound = service.and_then(|service| toren_sound::player(Endpoint(service)).ok());
