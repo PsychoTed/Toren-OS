@@ -506,6 +506,7 @@ mod target {
             launch_app: 0,
             launch_place: "",
             launch_opens: false,
+            launch_shows: false,
             app_instances: 0,
             watch: super::app_end::Watch::default(),
             notice: None,
@@ -1803,6 +1804,35 @@ mod target {
                         }
                     }
                 }
+                // Files, to show a folder. While another app starts, it waits.
+                if compositor.picker().wants_files()
+                    && pixels.managed.as_ref().is_some_and(|m| m.launch.is_none())
+                {
+                    let files = super::apps::files();
+                    let slot = files.and_then(|index| {
+                        let slot = free_slot(For::App(index), slots, compositor, pixels);
+                        slot.map(|slot| (index, slot))
+                    });
+                    match (worker.as_mut(), slot, pixels.managed.as_deref_mut()) {
+                        (Some(worker), Some((index, slot)), Some(managed)) => {
+                            match worker.submit(index) {
+                                Ok(()) => {
+                                    managed.launch_focus.start();
+                                    managed.launch = Some(slot);
+                                    managed.launch_app = index;
+                                    managed.launch_place = super::picker::DOWNLOADS;
+                                    managed.launch_shows = true;
+                                }
+                                Err(Error::WouldBlock) => {}
+                                Err(error) => return Err(error.into()),
+                            }
+                        }
+                        _ => {
+                            compositor.picker().files_started(None);
+                            pixels.say_no_memory(!trusted.get())?;
+                        }
+                    }
+                }
                 // A program from a file: the user said yes, or it could not be asked.
                 if let Some(program) = compositor.take_program() {
                     let (name, for_windows) = (program.name, program.kind == ProgramKind::Windows);
@@ -1870,6 +1900,10 @@ mod target {
                         .managed
                         .as_deref_mut()
                         .is_some_and(|managed| core::mem::take(&mut managed.launch_opens));
+                    let shows = pixels
+                        .managed
+                        .as_deref_mut()
+                        .is_some_and(|managed| core::mem::take(&mut managed.launch_shows));
                     if !trusted.get()
                         && let Some(slot) = slot
                     {
@@ -1903,6 +1937,10 @@ mod target {
                                 connection.client.set_app(identity);
                                 if opens {
                                     compositor.picker().opened(slot as u64, identity);
+                                }
+                                if shows {
+                                    let started = Some(identity.instance);
+                                    compositor.picker().files_started(started);
                                 }
                             }
                             pixels.visible[slot] = WindowView::Normal;
@@ -4116,6 +4154,8 @@ mod target {
         launch_place: &'static str,
         /// It starts for a file from Files (`Picker::opening`).
         launch_opens: bool,
+        /// It is Files, for a folder that an app shows ([`Picker::wants_files`](super::picker::Picker::wants_files)).
+        launch_shows: bool,
         /// Apps launched so far: names each running app to the powerbox
         /// (ADR-0037), never reused in a session.
         app_instances: u64,

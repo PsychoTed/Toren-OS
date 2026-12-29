@@ -560,6 +560,34 @@ fn who_breaks_the_protocol_goes() {
     assert!(bus.has_ended(program));
 }
 
+/// The message, and that a file belongs to it.
+pub(crate) fn with_a_file(header: &Header, body: &[u8]) -> Vec<u8> {
+    let plain = header.write(body);
+    // One more field, for the number of files: `y`, `v` with `u`.
+    let fields = u32::from_le_bytes(plain[12..16].try_into().unwrap()) as usize;
+    let mut message = plain[..16 + fields].to_vec();
+    message.resize(message.len().next_multiple_of(8), 0);
+    message.extend([9, 1, b'u', 0, 1, 0, 0, 0]);
+    let fields = message.len() as u32 - 16;
+    message[12..16].copy_from_slice(&fields.to_le_bytes());
+    message.extend(body);
+    assert_eq!(wire::read(&message).unwrap().0.files, 1);
+    message
+}
+
+/// One that sends files without a message ends, and does not fill the memory.
+#[test]
+fn files_without_a_message() {
+    let mut bus = Bus::new([1; 16], 0);
+    let program = bus.connect(1);
+    for _ in 0..MAX_FILES {
+        assert!(!bus.has_ended(program));
+        bus.pass(program, b"/a");
+    }
+    bus.pass(program, b"/a");
+    assert!(bus.has_ended(program));
+}
+
 /// Of a message with a file nobody else gets anything, and only who sent it hears of it.
 #[test]
 fn files_go_nowhere() {
@@ -575,16 +603,9 @@ fn files_go_nowhere() {
     for (flags, serial) in [(0, 2), (NO_REPLY, 3)] {
         let mut call = call(&unique(reader), "/", "a.b", "C");
         (call.serial, call.flags) = (serial, flags);
-        let plain = call.write(&[]);
-        // One more field, for the number of files: `y`, `v` with `u`.
-        let fields = u32::from_le_bytes(plain[12..16].try_into().unwrap()) as usize;
-        let mut message = plain[..16 + fields].to_vec();
-        message.resize(message.len().next_multiple_of(8), 0);
-        message.extend([9, 1, b'u', 0, 1, 0, 0, 0]);
-        let fields = message.len() as u32 - 16;
-        message[12..16].copy_from_slice(&fields.to_le_bytes());
-        assert_eq!(wire::read(&message).unwrap().0.files, 1);
-        bus.receive(writer, &message);
+        bus.pass(writer, b"/a");
+        bus.receive(writer, &with_a_file(&call, &[]));
+        assert!(bus.files.is_empty());
         assert!(bus.output(reader).is_empty());
         let (header, _) = wire::read(bus.output(writer)).unwrap();
         let name = "org.freedesktop.DBus.Error.NotSupported";

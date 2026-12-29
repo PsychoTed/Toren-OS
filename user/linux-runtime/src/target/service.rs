@@ -20,6 +20,7 @@ use crate::app;
 use crate::files::Disk;
 use alloc::collections::BTreeMap;
 use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::convert::Infallible;
 use libtoren::startup::Startup;
@@ -31,7 +32,7 @@ use libtoren::{
 };
 use linux_image::input::{self, Input, KEYS};
 use linux_image::places::GRANTS;
-use toren_bus::portal::{self, Question, Scheme};
+use toren_bus::portal::{self, Question, Scheme, Shown};
 use toren_linux::shared::Group;
 use toren_linux::{Node, Server};
 use toren_wayland::Layout;
@@ -104,6 +105,8 @@ pub struct Service {
     bus: Option<AppBus>,
     /// So is this. Without it the user is not asked for files.
     pub picks: Option<PickKey>,
+    /// What the app's folder in the user's Downloads is called, if it has one.
+    pub downloads: Option<String>,
     /// The processes know that a program watches files.
     watched: bool,
     /// A file that the user wants to open with the app, which runs.
@@ -214,6 +217,7 @@ pub fn run(startup: &Startup<'_>, requests: Handle) -> ! {
         sound,
         bus,
         picks,
+        downloads: None,
         watched: false,
         document: None,
         layout,
@@ -237,6 +241,9 @@ pub fn run(startup: &Startup<'_>, requests: Handle) -> ! {
     if let Some(id) = input.and_then(|input| input.app(&mut id)) {
         service.group.folder_in_run(app::OWN_RUN, id);
     }
+    // Before a program runs, which could write another one.
+    let downloads = input.and_then(|input| Some(input.downloads(&mut id)?.into()));
+    service.downloads = downloads;
     // SAFETY: there is no other thread yet.
     if unsafe { SERVICE.fill(service) }.is_err() {
         fail("the service cannot start");
@@ -609,6 +616,9 @@ impl Service {
                     while let Some(question) = self.question() {
                         self.answer_question(question.number, portal::Answer::Failed);
                     }
+                    while let Some(shown) = self.shown() {
+                        self.has_shown(shown, false);
+                    }
                 }
             }
         }
@@ -640,6 +650,17 @@ impl Service {
     pub fn answer_question(&mut self, question: u32, answer: portal::Answer<'_>) {
         if let Some(bus) = &mut self.bus {
             bus.answer(&mut self.group, question, answer);
+        }
+    }
+
+    /// Files that a program wants the user to see.
+    pub fn shown(&mut self) -> Option<Shown> {
+        self.bus.as_mut()?.shown()
+    }
+
+    pub fn has_shown(&mut self, shown: Shown, does: bool) {
+        if let Some(bus) = &mut self.bus {
+            bus.has_shown(&mut self.group, shown, does);
         }
     }
 }

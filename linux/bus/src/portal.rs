@@ -27,6 +27,13 @@ pub(crate) const REQUEST: &str = "org.freedesktop.portal.Request";
 const VERSION: u32 = 4;
 pub(crate) const SETTINGS: &str = "org.freedesktop.portal.Settings";
 const SETTINGS_VERSION: u32 = 2;
+/// To [show where a file is](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.OpenURI.html), and nothing else of it.
+pub(crate) const OPENER: &str = "org.freedesktop.portal.OpenURI";
+const OPENER_VERSION: u32 = 3;
+/// Where programs ask the file manager to show their files, from the [specification](https://www.freedesktop.org/wiki/Specifications/file-manager-interface/).
+/// Also the name on the bus.
+pub(crate) const MANAGER: &str = "org.freedesktop.FileManager1";
+pub(crate) const MANAGER_PLACE: &str = "/org/freedesktop/FileManager1";
 /// The one group of settings that there is, and the setting in it.
 pub(crate) const APPEARANCE: &str = "org.freedesktop.appearance";
 pub(crate) const SCHEME: &str = "color-scheme";
@@ -59,6 +66,18 @@ pub struct Question {
     pub endings: Vec<String>,
     /// What the program calls these files.
     pub label: String,
+}
+
+/// A program wants the user to see where files are.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Shown {
+    /// The files, or the folders: whole paths, or what [`Bus::pass`] was told.
+    pub paths: Vec<Vec<u8>>,
+    from: String,
+    /// Of the call, if it wants an answer.
+    serial: Option<u32>,
+    /// Where the portal tells how it went.
+    handle: Option<String>,
 }
 
 /// How the user answered.
@@ -103,6 +122,8 @@ pub struct Portal {
     open: Vec<Open>,
     /// Those that the caller has not seen yet.
     new: VecDeque<Question>,
+    /// The same for these.
+    shown: VecDeque<Shown>,
     /// The number of the last call that gave the app a file, until there is an answer, and then whether it took it.
     given: Option<(u32, Option<bool>)>,
 }
@@ -118,6 +139,7 @@ impl Portal {
             count: 0,
             open: Vec::new(),
             new: VecDeque::new(),
+            shown: VecDeque::new(),
             given: None,
         };
         let digits = format!("{}", bus.user);
@@ -128,10 +150,12 @@ impl Portal {
         );
         bus.sent(program, bus.output(program).len());
         portal.ask_bus(bus, "Hello", Values::default());
-        let mut name = Values::text(NAME);
-        name.types.push('u');
-        name.values.u32(DO_NOT_QUEUE);
-        portal.ask_bus(bus, "RequestName", name);
+        for name in [NAME, MANAGER] {
+            let mut name = Values::text(name);
+            name.types.push('u');
+            name.values.u32(DO_NOT_QUEUE);
+            portal.ask_bus(bus, "RequestName", name);
+        }
         // Programs that end. Their questions go with them.
         let rule = "type='signal',member='NameOwnerChanged',arg2=''";
         portal.ask_bus(bus, "AddMatch", Values::text(rule));
@@ -208,6 +232,36 @@ impl Portal {
         self.given?.1
     }
 
+    /// Files that a program wants to show. It waits for [`Self::has_shown`].
+    pub fn shown(&mut self) -> Option<Shown> {
+        self.shown.pop_front()
+    }
+
+    /// Whether there are some that the caller has not seen.
+    pub fn wants_to_show(&self) -> bool {
+        !self.shown.is_empty()
+    }
+
+    /// Tell the program whether the user sees the files.
+    pub fn has_shown(&mut self, bus: &mut Bus, shown: Shown, does: bool) {
+        if !does {
+            let why = refusal(
+                "org.freedesktop.DBus.Error.Failed",
+                "these files cannot be shown",
+            );
+            return self.reply(bus, shown.from, shown.serial, Err(why));
+        }
+        let Some(handle) = shown.handle else {
+            return self.reply(bus, shown.from, shown.serial, Ok(Values::default()));
+        };
+        let object = Values {
+            types: "o".into(),
+            ..Values::text(&handle)
+        };
+        self.reply(bus, shown.from.clone(), shown.serial, Ok(object));
+        self.respond(bus, shown.from, handle, Answer::DONE, &[]);
+    }
+
     /// Whether there is one that the caller has not seen.
     pub fn has_question(&self) -> bool {
         !self.new.is_empty()
@@ -232,10 +286,14 @@ impl Portal {
             Answer::Cancelled => (Answer::CANCELLED, &[][..]),
             Answer::Failed => (Answer::OTHER, &[][..]),
         };
+        self.respond(bus, open.from, open.handle, how, files);
+    }
+
+    fn respond(&mut self, bus: &mut Bus, to: String, handle: String, how: u32, files: &[&[u8]]) {
         let mut values = Values::number(how);
         values.types.push_str("a{sv}");
         values.values.array(8, |list| {
-            if how == Answer::DONE {
+            if !files.is_empty() {
                 property(list, "uris", "as");
                 list.array(4, |list| files.iter().for_each(|f| list.string(&uri(f))));
             }
@@ -243,10 +301,10 @@ impl Portal {
         let header = Header {
             kind: SIGNAL,
             flags: NO_REPLY,
-            path: Some(open.handle),
+            path: Some(handle),
             interface: Some(REQUEST.into()),
             member: Some("Response".into()),
-            destination: Some(open.from),
+            destination: Some(to),
             ..Header::default()
         };
         self.send(bus, header, values);
@@ -266,6 +324,7 @@ impl Portal {
                 && let Some((_, _, gone)) = header.arguments(body).next()
             {
                 while self.close(|open| open.from == gone).is_some() {}
+                self.shown.retain(|shown| shown.from != gone);
             }
             return;
         }
@@ -277,15 +336,39 @@ impl Portal {
             }
             return;
         }
+        let serial = (header.flags & NO_REPLY == 0).then_some(header.serial);
+        let files = bus.files_of(from, header.serial);
+        if let Some(shown) = shows(header, body).or_else(|| self.opens(header, body, &files)) {
+            match shown {
+                Ok(shown) if self.shown.len() < MAX_QUESTIONS => self.shown.push_back(shown),
+                Ok(_) => {
+                    let why = limit("too many questions without an answer");
+                    self.reply(bus, from.into(), serial, Err(why));
+                }
+                Err(why) => self.reply(bus, from.into(), serial, Err(why)),
+            }
+            return;
+        }
         let answer = self.call(from, header, body);
-        if header.flags & NO_REPLY != 0 {
+        self.reply(bus, from.into(), serial, answer);
+    }
+
+    /// `serial`: of the call, if it wants an answer.
+    fn reply(
+        &mut self,
+        bus: &mut Bus,
+        to: String,
+        serial: Option<u32>,
+        answer: Result<Values, Refusal>,
+    ) {
+        if serial.is_none() {
             return;
         }
         let mut reply = Header {
             kind: RETURN,
             flags: NO_REPLY,
-            destination: Some(from.into()),
-            reply_to: Some(header.serial),
+            destination: Some(to),
+            reply_to: serial,
             ..Header::default()
         };
         let values = answer.unwrap_or_else(|Refusal(name, text)| {
@@ -392,13 +475,9 @@ impl Portal {
         values
     }
 
-    /// Note a question, and say where its answer is told.
-    fn ask(&mut self, from: &str, saves: bool, reader: Reader) -> Result<String, Refusal> {
-        let options = Options::read(reader).ok_or_else(not_so)?;
-        if self.open.len() >= MAX_QUESTIONS {
-            return Err(limit("too many questions without an answer"));
-        }
-        self.count = self.count.checked_add(1).ok_or_else(not_so)?;
+    /// The number of a new request, and where its answer is told.
+    fn handle(&mut self, from: &str, token: Option<&str>) -> Option<(u32, String)> {
+        self.count = self.count.checked_add(1)?;
         let number = self.count;
         let caller = from.trim_start_matches(':').replace('.', "_");
         let handle = |token: &str| format!("{PLACE}/request/{caller}/{token}");
@@ -406,11 +485,51 @@ impl Portal {
             let fits = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
             !token.is_empty() && token.len() <= MAX_TOKEN && token.bytes().all(fits)
         };
-        let wanted = options.token.filter(is_token).map(handle);
+        let wanted = token.filter(is_token).map(handle);
         let is_free = |handle: &String| self.open.iter().all(|open| open.handle != *handle);
         let handle = wanted
             .filter(is_free)
             .unwrap_or_else(|| handle(&format!("toren{number}")));
+        Some((number, handle))
+    }
+
+    /// As [`shows`], for the portal's way to ask: an open file, or folder.
+    fn opens(
+        &mut self,
+        header: &Header,
+        body: &[u8],
+        files: &[Vec<u8>],
+    ) -> Option<Result<Shown, Refusal>> {
+        let is_it = header.interface.as_deref() == Some(OPENER)
+            && header.path.as_deref() == Some(PLACE)
+            && header.member.as_deref() == Some("OpenDirectory");
+        is_it.then_some(())?;
+        let mut read = || {
+            (header.signature == "sha{sv}").then_some(())?;
+            let mut reader = Reader::new(body, header.big);
+            // Where the program's window is, as in `Options::read`.
+            reader.string()?;
+            let file = files.get(reader.u32()? as usize)?;
+            let options = Options::list(&mut reader)?;
+            let from = header.sender.clone()?;
+            let (_, handle) = self.handle(&from, options.token)?;
+            Some(Shown {
+                paths: [file.clone()].into(),
+                serial: (header.flags & NO_REPLY == 0).then_some(header.serial),
+                handle: Some(handle),
+                from,
+            })
+        };
+        Some(read().ok_or_else(not_so))
+    }
+
+    /// Note a question, and say where its answer is told.
+    fn ask(&mut self, from: &str, saves: bool, reader: Reader) -> Result<String, Refusal> {
+        let options = Options::read(reader).ok_or_else(not_so)?;
+        if self.open.len() >= MAX_QUESTIONS {
+            return Err(limit("too many questions without an answer"));
+        }
+        let (number, handle) = self.handle(from, options.token).ok_or_else(not_so)?;
         self.open.push(Open {
             number,
             from: from.into(),
@@ -433,6 +552,50 @@ impl Portal {
     }
 }
 
+/// What a call wants to show. `None`: it is another call.
+fn shows(header: &Header, body: &[u8]) -> Option<Result<Shown, Refusal>> {
+    let is_it = header.interface.as_deref() == Some(MANAGER)
+        && header.path.as_deref() == Some(MANAGER_PLACE)
+        && matches!(header.member.as_deref(), Some("ShowItems" | "ShowFolders"));
+    is_it.then_some(())?;
+    let read = || {
+        // The second one is for the window's focus, which Toren decides.
+        (header.signature == "as" || header.signature == "ass").then_some(())?;
+        let mut list = Reader::new(body, header.big).array(4)?;
+        let mut paths = Vec::new();
+        while !list.is_empty() {
+            paths.push(path(list.string()?)?);
+        }
+        Some(Shown {
+            paths,
+            from: header.sender.clone()?,
+            serial: (header.flags & NO_REPLY == 0).then_some(header.serial),
+            handle: None,
+        })
+    };
+    Some(read().ok_or_else(not_so))
+}
+
+/// The path in the address of a file on this computer.
+fn path(uri: &str) -> Option<Vec<u8>> {
+    let rest = uri.strip_prefix("file://")?;
+    // Before it can be the computer's name.
+    let mut rest = rest.get(rest.find('/')?..)?.bytes();
+    let mut path = Vec::new();
+    while let Some(byte) = rest.next() {
+        let byte = match byte {
+            b'%' => {
+                let mut half = || char::from(rest.next()?).to_digit(16);
+                let (high, low) = (half()?, half()?);
+                u8::try_from(high << 4 | low).ok()?
+            }
+            _ => byte,
+        };
+        path.push(byte);
+    }
+    (!path.contains(&0)).then_some(path)
+}
+
 /// A number in so many variants.
 fn variant(number: u32, depth: usize) -> Values {
     let mut values = Values {
@@ -450,6 +613,7 @@ fn version(interface: &str) -> Option<u32> {
     match interface {
         CHOOSER => Some(VERSION),
         SETTINGS => Some(SETTINGS_VERSION),
+        OPENER => Some(OPENER_VERSION),
         _ => None,
     }
 }
@@ -518,11 +682,15 @@ struct Filter<'a> {
 impl<'a> Options<'a> {
     /// `None` if it is not written as it should be.
     fn read(mut reader: Reader<'a>) -> Option<Options<'a>> {
-        let mut options = Options::default();
-        let (mut first, mut current) = (None, None);
         // Where the program's window is, which the caller knows, and a title that Toren's dialog does not show.
         reader.string()?;
         reader.string()?;
+        Options::list(&mut reader)
+    }
+
+    fn list(reader: &mut Reader<'a>) -> Option<Options<'a>> {
+        let mut options = Options::default();
+        let (mut first, mut current) = (None, None);
         let mut list = reader.array(8)?;
         while !list.is_empty() {
             list.align(8)?;
@@ -611,6 +779,10 @@ const INTROSPECTION: &str = r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS 
   <interface name="org.freedesktop.portal.FileChooser">
     <method name="OpenFile"><arg direction="in" type="s"/><arg direction="in" type="s"/><arg direction="in" type="a{sv}"/><arg direction="out" type="o"/></method>
     <method name="SaveFile"><arg direction="in" type="s"/><arg direction="in" type="s"/><arg direction="in" type="a{sv}"/><arg direction="out" type="o"/></method>
+    <property name="version" type="u" access="read"/>
+  </interface>
+  <interface name="org.freedesktop.portal.OpenURI">
+    <method name="OpenDirectory"><arg direction="in" type="s"/><arg direction="in" type="h"/><arg direction="in" type="a{sv}"/><arg direction="out" type="o"/></method>
     <property name="version" type="u" access="read"/>
   </interface>
   <interface name="org.freedesktop.portal.Settings">

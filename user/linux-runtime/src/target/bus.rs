@@ -3,11 +3,17 @@
 //! leads to nothing outside the app, except that the user can be asked for a file there (`windows.rs`). It answers in the thread that saw the request, because it never waits for anything.
 
 use super::USER;
+use super::host::FileService;
+use crate::app;
+use crate::files::Disk;
 use alloc::vec::Vec;
-use toren_bus::portal::{Answer, Portal, Question, Scheme};
+use linux_image::places::DOWNLOADS;
+use toren_bus::portal::{Answer, Portal, Question, Scheme, Shown};
 use toren_bus::{Bus, Program};
-use toren_linux::shared::{FromProgram, Group, HasOpenFiles, Memory, Served};
+use toren_linux::shared::{FromProgram, Group, Memory, Served};
 use toren_linux::{HostError, Server};
+
+type Files = Disk<FileService>;
 
 pub struct AppBus {
     bus: Bus,
@@ -17,8 +23,8 @@ pub struct AppBus {
 
 impl AppBus {
     /// Programs can connect from now on.
-    pub fn start<F: HasOpenFiles, M: Memory>(
-        group: &mut Group<F, M>,
+    pub fn start<M: Memory>(
+        group: &mut Group<Files, M>,
         random: [u8; 16],
         scheme: Scheme,
     ) -> Result<AppBus, HostError> {
@@ -32,7 +38,7 @@ impl AppBus {
     }
 
     /// Do everything that can be done now.
-    pub fn serve<F: HasOpenFiles, M: Memory>(&mut self, group: &mut Group<F, M>) {
+    pub fn serve<M: Memory>(&mut self, group: &mut Group<Files, M>) {
         while group.has_news(Server::Bus) {
             while let Some(program) = group.accept_for(Server::Bus) {
                 let number = self.bus.connect(program.program());
@@ -48,9 +54,9 @@ impl AppBus {
     }
 
     /// As [`Portal::open_file`].
-    pub fn open_file<F: HasOpenFiles, M: Memory>(
+    pub fn open_file<M: Memory>(
         &mut self,
-        group: &mut Group<F, M>,
+        group: &mut Group<Files, M>,
         id: &str,
         path: &[u8],
     ) -> bool {
@@ -64,18 +70,29 @@ impl AppBus {
         self.portal.has_taken()
     }
 
-    /// There is something to ask the user.
+    /// There is something to ask the user, or to show.
     pub fn has_question(&self) -> bool {
-        self.portal.has_question()
+        self.portal.has_question() || self.portal.wants_to_show()
+    }
+
+    /// As [`Portal::shown`].
+    pub fn shown(&mut self) -> Option<Shown> {
+        self.portal.shown()
+    }
+
+    /// As [`Portal::has_shown`].
+    pub fn has_shown<M: Memory>(&mut self, group: &mut Group<Files, M>, shown: Shown, does: bool) {
+        self.portal.has_shown(&mut self.bus, shown, does);
+        self.send(group);
     }
 
     pub fn question(&mut self) -> Option<Question> {
         self.portal.question()
     }
 
-    pub fn answer<F: HasOpenFiles, M: Memory>(
+    pub fn answer<M: Memory>(
         &mut self,
-        group: &mut Group<F, M>,
+        group: &mut Group<Files, M>,
         question: u32,
         answer: Answer<'_>,
     ) {
@@ -84,7 +101,7 @@ impl AppBus {
     }
 
     /// Those who are gone or have to go can leave something to say to the others.
-    fn send<F: HasOpenFiles, M: Memory>(&mut self, group: &mut Group<F, M>) {
+    fn send<M: Memory>(&mut self, group: &mut Group<Files, M>) {
         loop {
             self.portal.serve(&mut self.bus);
             for (program, number) in &self.programs {
@@ -105,18 +122,27 @@ impl AppBus {
     }
 }
 
-fn receive<F: HasOpenFiles, M: Memory>(
+fn receive<M: Memory>(
     bus: &mut Bus,
-    group: &mut Group<F, M>,
+    group: &mut Group<Files, M>,
     program: &Served,
     number: Program,
 ) -> Result<(), HostError> {
     let mut data = [0; 4096];
+    let mut files = Vec::new();
     while !bus.has_ended(number) {
-        match group.receive_from(program, &mut data) {
+        let received = group.receive_noting(program, &mut data, |file| files.push(file));
+        // Only one thing about them matters to anybody here.
+        for file in files.drain(..) {
+            let disk = group.files();
+            let is_fetched = |file| disk.place_name(file) == Some(DOWNLOADS.as_bytes());
+            let place = file.is_some_and(is_fetched).then_some(app::FETCHED.1);
+            bus.pass(number, place.unwrap_or_default());
+        }
+        match received {
             FromProgram::Nothing => break,
             FromProgram::Data(len, files) => {
-                // Programs are told that the bus passes no files on.
+                // The bus passes none on.
                 for file in files.into_iter().flatten() {
                     group.release_sent_file(file);
                 }
@@ -128,9 +154,9 @@ fn receive<F: HasOpenFiles, M: Memory>(
     Ok(())
 }
 
-fn send<F: HasOpenFiles, M: Memory>(
+fn send<M: Memory>(
     bus: &mut Bus,
-    group: &mut Group<F, M>,
+    group: &mut Group<Files, M>,
     program: &Served,
     number: Program,
 ) -> Result<(), HostError> {

@@ -1123,10 +1123,12 @@ fn windows() {
         let mut group = near.0.borrow_mut();
         assert!(group.has_news(Server::Windows) && !group.has_news(Server::Windows));
         let mut buf = [0; 100];
-        let received = group.receive_from(&server, &mut buf);
+        let mut noted = Vec::new();
+        let received = group.receive_noting(&server, &mut buf, |file| noted.push(file));
         let FromProgram::Data(5, files) = received else {
             panic!("{received:?}");
         };
+        assert_eq!(noted, [Some(on_disk), None]);
         assert!(matches!(files[..], [None, Some(SentFile::Memory(own))] if own == file));
         let nothing = group.receive_from(&server, &mut buf);
         assert!(matches!(nothing, FromProgram::Nothing));

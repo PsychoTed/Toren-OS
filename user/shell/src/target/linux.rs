@@ -284,6 +284,12 @@ impl Keyboard {
         unsafe { &*(self.map.at as *const Input) }.set_app(id);
     }
 
+    /// As [`Input::set_downloads`].
+    pub(super) fn set_downloads(&self, name: &str) {
+        // SAFETY: as in `parts`.
+        unsafe { &*(self.map.at as *const Input) }.set_downloads(name);
+    }
+
     /// As [`Input::give_document`].
     pub(super) fn give_document(&self, id: &str, path: &str) -> bool {
         // SAFETY: as in `parts`.

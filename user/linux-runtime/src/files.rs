@@ -228,6 +228,12 @@ impl<S: Service> Disk<S> {
         Ok((&place.service, node))
     }
 
+    /// What the place that `node` is in is called.
+    #[allow(dead_code)] // as above
+    pub fn place_name(&self, node: Node) -> Option<&[u8]> {
+        Some(&self.places.get(split(node).0)?.name)
+    }
+
     /// The place that has this name in `folder`.
     fn place_at(&self, folder: Node, name: &[u8]) -> Option<usize> {
         if folder != self.places[0].root {

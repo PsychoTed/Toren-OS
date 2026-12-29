@@ -8,7 +8,7 @@
 //!
 //! Every app has a bus of its own, with its own programs and nobody else. So there are no rules for who may do what, and no
 //! service is started by asking for it. Open files reach nobody: a message with one is refused, except to the [`portal`], which
-//! goes without the file.
+//! hears where the file is ([`Bus::pass`]).
 //!
 //! What a program sends is untrusted. One that breaks the protocol loses its connection. The body of a message is passed on as
 //! it came: the receiver has to check it, as with every bus that comes from another program.
@@ -47,6 +47,8 @@ const MAX_LINE: usize = 4096;
 const MAX_WAITING: usize = 2 * MAX_MESSAGE;
 const MAX_RULES: usize = 2048;
 const MAX_NAMES: usize = 256;
+/// Files that came before the messages that they belong to.
+const MAX_FILES: usize = 256;
 /// Calls of one program without an answer yet.
 const MAX_CALLS: usize = 4096;
 
@@ -80,6 +82,15 @@ struct Client {
     input: Vec<u8>,
     output: Vec<u8>,
     rules: Vec<Rule>,
+    /// Where the files are that came with the input, each before the first byte of its message.
+    files: VecDeque<Vec<u8>>,
+}
+
+/// Where the files of a message to the [`portal`] are.
+struct Files {
+    from: Program,
+    serial: u32,
+    paths: Vec<Vec<u8>>,
 }
 
 struct Name {
@@ -102,6 +113,7 @@ pub struct Bus {
     clients: Vec<Client>,
     names: Vec<Name>,
     calls: Vec<Call>,
+    files: Vec<Files>,
     /// How many programs there have been.
     count: u32,
     /// The number of the bus's own last message.
@@ -204,6 +216,7 @@ impl Bus {
             clients: Vec::new(),
             names: Vec::new(),
             calls: Vec::new(),
+            files: Vec::new(),
             count: 0,
             serial: 0,
         }
@@ -218,8 +231,28 @@ impl Bus {
             input: Vec::new(),
             output: Vec::new(),
             rules: Vec::new(),
+            files: VecDeque::new(),
         });
         self.count
+    }
+
+    /// An open file came from `program`, with what [`Self::receive`] gets next. `path`: where it is, for the [`portal`]. Empty if
+    /// that does not matter.
+    pub fn pass(&mut self, program: Program, path: &[u8]) {
+        if let Some(client) = self.client(program) {
+            if client.files.len() >= MAX_FILES {
+                client.state = State::Ended;
+                return;
+            }
+            client.files.push_back(path.into());
+        }
+    }
+
+    /// Where the files of this message to the portal are.
+    fn files_of(&mut self, from: &str, serial: u32) -> Vec<Vec<u8>> {
+        let is_it = |files: &Files| unique(files.from) == from && files.serial == serial;
+        let place = self.files.iter().position(is_it);
+        place.map_or_else(Vec::new, |place| self.files.swap_remove(place).paths)
     }
 
     /// What `program` sent. There can be output for every program after it.
@@ -335,6 +368,9 @@ impl Bus {
     /// `None` if it is no message that a program may send.
     fn message(&mut self, from: Program, message: &[u8]) -> Option<()> {
         let (mut header, body) = wire::read(message)?;
+        let files = &mut self.client(from)?.files;
+        let count = files.len().min(header.files as usize);
+        let paths: Vec<_> = files.drain(..count).collect();
         let to = header.destination.clone();
         let is_for_bus = match &to {
             Some(name) => name == BUS,
@@ -397,6 +433,13 @@ impl Bus {
                 self.calls.swap_remove(place);
             }
             _ => {}
+        }
+        if !paths.is_empty() {
+            self.files.push(Files {
+                from,
+                serial: header.serial,
+                paths,
+            });
         }
         self.deliver(to, &header.write(body));
         Some(())

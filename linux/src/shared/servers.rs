@@ -113,6 +113,16 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
     }
 
     pub fn receive_from(&mut self, program: &Served, buf: &mut [u8]) -> FromProgram {
+        self.receive_noting(program, buf, |_| {})
+    }
+
+    /// As [`Self::receive_from`]. `note` hears of every file that came, in their order: which file or folder of the disk it is, if it is one.
+    pub fn receive_noting(
+        &mut self,
+        program: &Served,
+        buf: &mut [u8],
+        mut note: impl FnMut(Option<Node>),
+    ) -> FromProgram {
         let received = match self.pipes.read(program.0.receive, buf) {
             Ok(None) => return FromProgram::Nothing,
             Ok(Some(received)) if received.bytes > 0 => received,
@@ -124,6 +134,12 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
         }
         let mut files = Vec::new();
         for passed in received.passed {
+            let node = match &passed.0.object {
+                Object::File(node) => Some(*node),
+                Object::Folder(folder) => Some(folder.node()),
+                _ => None,
+            };
+            note(node.filter(|node| !is_in_memory(*node)));
             let file = match &passed.0.object {
                 Object::File(node) if is_in_memory(*node) => {
                     // Only the file itself is of use here.

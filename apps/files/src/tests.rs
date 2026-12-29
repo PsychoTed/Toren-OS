@@ -993,6 +993,23 @@ fn the_apps_menu_opens_it_at_a_place() {
 }
 
 #[test]
+fn an_app_shows_its_folder() {
+    // Of a folder that is not there, and of a file, the place is shown.
+    let disk = everything();
+    for (place, folder) in [
+        ("documents:work", "Documents/work"),
+        ("documents:None", "Documents"),
+        ("documents:", "Documents"),
+        ("home:b.txt", ""),
+        ("nowhere:work", ""),
+    ] {
+        let window = open_at(&disk, place);
+        assert_eq!(window.folder(), folder, "{place}");
+        assert!(window.ui.app().back.is_empty());
+    }
+}
+
+#[test]
 fn a_new_folder_and_a_new_name_are_typed() {
     let disk = everything();
     let mut window = open(&disk);

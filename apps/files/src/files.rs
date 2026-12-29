@@ -1020,7 +1020,12 @@ impl App for Files {
         match message {
             Msg::Opened(Ok(home)) => {
                 self.access = Access::Open;
-                let place = PLACES.iter().position(|p| p.id == home.place());
+                // An app shows a folder of its own in one of the places.
+                let (place, folder) = match home.place().split_once(':') {
+                    Some((place, folder)) => (place, Some(folder.as_bytes().to_vec())),
+                    None => (home.place(), None),
+                };
+                let place = PLACES.iter().position(|p| p.id == place);
                 self.home = Some(home);
                 if core::mem::replace(&mut self.started, true) {
                     return match self.refresh() {
@@ -1028,7 +1033,14 @@ impl App for Files {
                         task => task,
                     };
                 }
-                let task = self.go_place(place.unwrap_or(0));
+                let mut task = self.go_place(place.unwrap_or(0));
+                let is_there = |folder: &Vec<u8>| {
+                    let is_it = |e: &HomeEntry| e.kind == EntryKind::Folder && e.name == *folder;
+                    self.entries.iter().any(is_it)
+                };
+                if let Some(folder) = folder.filter(is_there) {
+                    task = self.go(join(&self.folder, &folder));
+                }
                 self.back.clear();
                 return match task {
                     Task::ScrollTo(..) => Task::Focus("files"),

@@ -13,6 +13,7 @@ use super::lock::new_notification;
 use super::ranges::Range;
 use super::service::{SERVICE, Service, start_thread};
 use super::window::{Picked, ToplevelWindow, Wanted};
+use crate::app;
 use crate::picks::{self, Pick};
 use alloc::format;
 use alloc::string::String;
@@ -170,21 +171,38 @@ fn serve_dialog(dialog: &mut Option<Dialog>, programs: &mut [Program]) {
             None => tell(question.number, Picked::Failed),
         }
     }
+    while let Some(shown) = with_service(Service::shown) {
+        // The user has no way to the others.
+        let is_fetched = shown.paths.iter().any(|path| app::is_fetched(path));
+        let name = with_service(|service| service.downloads.clone()).filter(|_| is_fetched);
+        let does = name.is_some_and(|name| {
+            // If the window is lost, the next look says so.
+            let window = in_front(programs).map(|(_, _, open)| open.window.as_mut());
+            window
+                .flatten()
+                .is_some_and(|w| w.show_folder(&name).unwrap_or(false))
+        });
+        with_service(|service| service.has_shown(shown, does));
+    }
 }
 
 /// Over the window that the user works in.
 fn open_dialog(pick: &Pick, programs: &mut [Program]) -> Option<(u64, Window)> {
-    for program in programs {
-        for (name, open) in &mut program.desk.open {
-            if let Some(window) = open.window.as_mut().filter(|w| w.has_focus()) {
-                open.picked = None;
-                // If the window is lost, the next look says so.
-                let opened = window.pick(pick).unwrap_or(false);
-                return opened.then_some((program.number, *name));
-            }
-        }
-    }
-    None
+    let (program, name, open) = in_front(programs)?;
+    open.picked = None;
+    // If the window is lost, the next look says so.
+    let opened = open.window.as_mut()?.pick(pick).unwrap_or(false);
+    opened.then_some((program, name))
+}
+
+/// The window that the user works in: its program, its name there and itself.
+fn in_front(programs: &mut [Program]) -> Option<(u64, Window, &mut Open)> {
+    programs.iter_mut().find_map(|program| {
+        let mut open = program.desk.open.iter_mut();
+        let has_focus = |open: &Open| open.window.as_ref().is_some_and(|w| w.has_focus());
+        let (name, open) = open.find(|(_, open)| has_focus(open))?;
+        Some((program.number, *name, open))
+    })
 }
 
 /// Bring the files to the app, and tell it where they are.
