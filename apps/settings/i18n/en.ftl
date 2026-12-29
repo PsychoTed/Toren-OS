@@ -160,7 +160,7 @@ threads-apart-leaks = Two programs never use the same core at the same time. But
 threads-shared-hint = Full speed. One program may find out what another does on the same core.
 # A check box.
 barrier = Barrier when the processor changes program
-barrier-hint = Without it a hostile program can trick the processor into leaking from other programs. It cost 0.05 ms for each change on a slow AMD E2-9000e from 2017.
+barrier-hint = Without it a hostile program can trick the processor into leaking from other programs and virtual machines. It cost 0.05 ms for each change on a slow AMD E2-9000e from 2017.
 cards-hint = Without it such a card is not used, so built-in Wi-Fi and cable may stop working. With it, whoever takes over the card may read and change everything. It costs no speed.
 always-apart = Programs are kept apart
 always-apart-hint = Each program has its own memory and reaches only what it has been given.

@@ -314,6 +314,8 @@ the next start:
 
 No line, or a value that the kernel does not know, is as if nobody had chosen: `auto`, `on` and `all`. The kernel's part of `threads`
 and `barrier` is not built yet. Until it is, the page does not show them, because it asks the kernel which choices matter on this processor.
+For `threads` it also asks if the kernel can keep programs apart at all (bit 19 of `sys_info`'s security record), so that it never promises
+what an earlier kernel does not do.
 
 **No program can take a protection away.** The settings service compares a wish with what is saved. More protection is saved at
 once. If any part of the wish is less, the service saves nothing, answers `Asks`, and keeps the wish for two minutes. Then:

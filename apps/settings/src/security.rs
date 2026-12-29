@@ -22,6 +22,8 @@ pub const ONE_THREAD_WORKS: u32 = 1 << 13;
 pub const THREADS_KNOWN: u32 = 1 << 14;
 pub const THREADS_LEAK: u32 = 1 << 15;
 pub const HAS_BARRIER: u32 = 1 << 17;
+/// This kernel can keep two programs off the same core, whether or not it does so now.
+pub const CAN_KEEP_APART: u32 = 1 << 19;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Level {
@@ -132,9 +134,11 @@ impl<W: Worker<Request, Option<Answer>>> Security<W> {
         self.wishes.facts.unwrap_or(0) & bits != 0
     }
 
-    /// Two threads of a core exist, and this kernel knows them.
+    /// Two threads of a core exist, and this kernel can do all that the page offers for them.
     fn has_threads(&self) -> bool {
-        self.fact(THREADS_KNOWN) && self.fact(BOTH_THREADS_WORK | ONE_THREAD_WORKS)
+        self.fact(CAN_KEEP_APART)
+            && self.fact(THREADS_KNOWN)
+            && self.fact(BOTH_THREADS_WORK | ONE_THREAD_WORKS)
     }
 
     /// What the kernel does on this processor.
@@ -355,7 +359,8 @@ impl<W: Worker<Request, Option<Answer>>> Security<W> {
             (ids::MISSING_START, ids::MISSING_START_HINT),
             (ids::MISSING_GUESSES, ids::MISSING_GUESSES_HINT),
         ];
-        if !self.fact(THREADS_KNOWN) {
+        let shared = self.fact(BOTH_THREADS_WORK) && !self.fact(CAN_KEEP_APART);
+        if shared || !self.fact(THREADS_KNOWN) {
             items.push((ids::MISSING_THREADS, ids::MISSING_THREADS_HINT));
         }
         facts(items)

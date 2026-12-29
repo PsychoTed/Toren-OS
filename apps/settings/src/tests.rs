@@ -1385,14 +1385,31 @@ fn without_a_place_to_save_it_nothing_can_be_chosen() {
     }
 }
 
-const TWO_THREADS: u32 =
-    security::BOTH_THREADS_WORK | security::THREADS_KNOWN | security::HAS_BARRIER;
+const TWO_THREADS: u32 = security::BOTH_THREADS_WORK
+    | security::THREADS_KNOWN
+    | security::CAN_KEEP_APART
+    | security::HAS_BARRIER;
 /// An older Intel processor.
 const LEAKS: u32 = security::ONE_THREAD_WORKS
     | security::THREADS_KNOWN
     | security::THREADS_LEAK
+    | security::CAN_KEEP_APART
     | security::HAS_BARRIER
     | security::MELTDOWN;
+
+#[test]
+fn a_kernel_that_cannot_keep_programs_apart_is_not_said_to() {
+    let threads = security::BOTH_THREADS_WORK | security::THREADS_KNOWN;
+    for (facts, offered) in [(threads, false), (threads | security::CAN_KEEP_APART, true)] {
+        let mut page = ProtectionPage::security(facts);
+        assert_eq!(page.says("Fast"), offered);
+        page.click("Own choices");
+        assert_eq!(page.says("Kept apart"), offered);
+        page.click("Back");
+        page.click("Not protected yet");
+        assert_eq!(page.says("Two threads in one core"), !offered);
+    }
+}
 
 #[test]
 fn a_level_sets_every_choice_and_less_protection_waits_for_the_user() {
