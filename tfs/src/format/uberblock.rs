@@ -67,10 +67,10 @@ pub enum SlotContent {
     Empty,
     /// Ett giltigt överblock.
     Valid(Uberblock),
-    /// Ett överblock som är giltigt i allt utom att det använder `incompat`-funktioner som den
-    /// här koden inte känner till (skrivet av nyare kod). Det får inte användas, men det räknas:
-    /// poolen får inte monteras om det är nyast, och dess txg-nummer får inte återanvändas
-    /// (DFS-004, TFS_FORMAT.md "Återgång").
+    /// A superblock with `incompat` features that this code does not know, so written by newer
+    /// code. It must not be used, but it counts: the pool is not mounted if it is the newest, and
+    /// its txg number is never used again (DFS-004). Only its pool, number and features are sure
+    /// to mean what this code thinks. `root` is empty if this code cannot read it.
     Unsupported(Uberblock),
 }
 
@@ -89,7 +89,6 @@ impl Uberblock {
                 });
             }
         }
-        // Sist, så att `UnsupportedFeatures` betyder att allt annat är giltigt.
         self.features.mount_mode()?;
         Ok(())
     }
@@ -137,16 +136,35 @@ impl Uberblock {
         if (major, minor) != (FORMAT_MAJOR, FORMAT_MINOR) {
             return Err(FormatError::UnsupportedVersion { major, minor });
         }
-        require_zero(b, OFF_RSVD0, OFF_POOL_UUID, 0)?;
-        require_zero(b, OFF_RSVD1, OFF_MAC_KEY_GEN, 0)?;
-        require_zero(b, OFF_RESERVED, CHECKSUM_OFFSET, 0)?;
-
         let txg = get_u64(b, OFF_TXG);
         if txg == 0 {
             return Err(FormatError::InvalidField { field: "txg" });
         }
         if Self::slot_for(txg) != slot {
             return Err(FormatError::WrongSlot { slot, txg });
+        }
+        let pool_uuid = get_array(b, OFF_POOL_UUID);
+        let features = Features {
+            compat: get_u64(b, OFF_COMPAT),
+            ro_compat: get_u64(b, OFF_RO_COMPAT),
+            incompat: get_u64(b, OFF_INCOMPAT),
+        };
+        // Before the other fields: the unknown features may have given them another meaning. Taking
+        // such a superblock for a damaged one would drop its transaction (TFS-030).
+        if features.mount_mode().is_err() {
+            return Ok(SlotContent::Unsupported(Self {
+                pool_uuid,
+                txg,
+                features,
+                root: BlockPtr::decode(&get_array::<BLKPTR_SIZE>(b, OFF_ROOT)).unwrap_or(None),
+                mac_alg: MacAlg::None,
+            }));
+        }
+
+        require_zero(b, OFF_RSVD0, OFF_POOL_UUID, 0)?;
+        require_zero(b, OFF_RSVD1, OFF_MAC_KEY_GEN, 0)?;
+        if !features.uses_superblock_end() {
+            require_zero(b, OFF_RESERVED, CHECKSUM_OFFSET, 0)?;
         }
         let mac_alg = match get_u8(b, OFF_MAC_ALG) {
             0 => MacAlg::None,
@@ -161,11 +179,6 @@ impl Uberblock {
         require_zero(b, OFF_MAC_KEY_GEN, OFF_MAC, 0)?;
         require_zero(b, OFF_MAC, OFF_RESERVED, 0)?;
 
-        let features = Features {
-            compat: get_u64(b, OFF_COMPAT),
-            ro_compat: get_u64(b, OFF_RO_COMPAT),
-            incompat: get_u64(b, OFF_INCOMPAT),
-        };
         let root =
             BlockPtr::decode(&get_array::<BLKPTR_SIZE>(b, OFF_ROOT)).map_err(|e| match e {
                 FormatError::ReservedNotZero { offset } => FormatError::ReservedNotZero {
@@ -174,16 +187,13 @@ impl Uberblock {
                 other => other,
             })?;
         let u = Self {
-            pool_uuid: get_array(b, OFF_POOL_UUID),
+            pool_uuid,
             txg,
             features,
             root,
             mac_alg,
         };
-        match u.validate() {
-            Ok(()) => Ok(SlotContent::Valid(u)),
-            Err(FormatError::UnsupportedFeatures { .. }) => Ok(SlotContent::Unsupported(u)),
-            Err(e) => Err(e),
-        }
+        u.validate()?;
+        Ok(SlotContent::Valid(u))
     }
 }

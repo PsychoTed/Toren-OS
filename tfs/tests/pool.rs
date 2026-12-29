@@ -489,6 +489,8 @@ fn rewind_never_gains_write_access() {
 fn put_unsupported_ub(dev: &mut impl BlockDevice, g: &Geometry, txg: u64) {
     let mut b = ub(txg, 0, 0, 0).encode().unwrap();
     b[56..64].copy_from_slice(&UNKNOWN_INCOMPAT.to_le_bytes());
+    // Newer code may also use what this code keeps empty (TFS-030).
+    b[248] = 1;
     let sum = sha384(&b[..CHECKSUM_OFFSET]);
     b[CHECKSUM_OFFSET..].copy_from_slice(&sum);
     let slot = Uberblock::slot_for(txg) as u64;
@@ -510,6 +512,35 @@ fn newest_unsupported_uberblock_refuses_mount() {
         Pool::open(dev),
         Err(PoolError::Format(FormatError::UnsupportedFeatures { .. }))
     ));
+}
+
+/// TFS-030: the newest superblock has a part of the map of free space at its end. It is the one
+/// that is mounted, for writing; the next transactions have the feature bit and an empty end.
+#[test]
+fn a_map_of_free_space_in_the_superblock_is_ignored() {
+    let pool = Pool::create(MemDevice::new(BLOCKS), POOL, DEV).unwrap();
+    let g = pool.label().geometry;
+    let mut dev = pool.into_device();
+    let u = ub(2, 0, 0, COMPAT_SPACE_MAP);
+    let mut b = u.encode().unwrap();
+    b[248..CHECKSUM_OFFSET].fill(0xEE);
+    let sum = sha384(&b[..CHECKSUM_OFFSET]);
+    b[CHECKSUM_OFFSET..].copy_from_slice(&sum);
+    for ring in [g.ring_a, g.ring_b] {
+        dev.write(ring.start + 2, &b).unwrap();
+    }
+    let (mut pool, report) = Pool::open(dev).unwrap();
+    assert_eq!((pool.txg(), pool.mode()), (2, MountMode::ReadWrite));
+    assert_eq!((report.bad_slots, report.single_copy), (0, false));
+    assert_eq!(pool.commit(None), Ok(3));
+    let mut dev = pool.into_device();
+    for ring in [g.ring_a, g.ring_b] {
+        dev.read(ring.start + 3, &mut b).unwrap();
+        assert_eq!(b[40], COMPAT_SPACE_MAP as u8);
+        assert!(b[248..CHECKSUM_OFFSET].iter().all(|&x| x == 0));
+    }
+    let (pool, report) = Pool::open(dev).unwrap();
+    assert_eq!((pool.txg(), report.bad_slots), (3, 0));
 }
 
 /// DFS-004: ett äldre sådant överblock går inte att följa, så det går inte att veta vilka block

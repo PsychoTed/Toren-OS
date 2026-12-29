@@ -28,10 +28,18 @@ fuzz_target!(|data: &[u8]| {
             }
         }
         1 => {
-            let Some(b) = with_checksum(rest) else { return };
+            let Some(mut b) = with_checksum(rest) else {
+                return;
+            };
             let slot = u32::from(sel >> 2) % RING_SLOTS;
             if let Ok(SlotContent::Valid(ub)) = Uberblock::decode(&b, slot) {
                 assert_eq!(Uberblock::slot_for(ub.txg), slot);
+                // What a feature bit allows at the end is ignored, and not written back.
+                if ub.features.uses_superblock_end() {
+                    b[248..CHECKSUM_OFFSET].fill(0);
+                    let sum = sha384(&b[..CHECKSUM_OFFSET]);
+                    b[CHECKSUM_OFFSET..].copy_from_slice(&sum);
+                }
                 assert_eq!(
                     ub.encode().expect("godtaget måste gå att koda"),
                     b,

@@ -11,8 +11,11 @@
 
 use super::error::FormatError;
 
+/// Compat feature: the end of each superblock holds a part of the map of free space (ADR-0073).
+/// This version only knows that those bytes may be there: it neither reads nor writes them.
+pub const COMPAT_SPACE_MAP: u64 = 1 << 0;
 /// Kända compat-funktioner i den här versionen av koden.
-pub const KNOWN_COMPAT: u64 = 0;
+pub const KNOWN_COMPAT: u64 = COMPAT_SPACE_MAP;
 /// Kända ro_compat-funktioner i den här versionen av koden.
 pub const KNOWN_RO_COMPAT: u64 = 0;
 /// Incompat feature: the pool's blocks are encrypted (format v0.10). Code that does not know
@@ -58,5 +61,15 @@ impl Features {
             return Ok(MountMode::ReadOnly);
         }
         Ok(MountMode::ReadWrite)
+    }
+
+    /// Whether the end of the superblock (bytes 248 to 4047) may hold something: the map of free
+    /// space, or whatever a bit that this code does not know announces. It is then ignored. A
+    /// superblock without such a bit has only zeroes there.
+    pub fn uses_superblock_end(&self) -> bool {
+        self.compat & COMPAT_SPACE_MAP != 0
+            || self.compat & !KNOWN_COMPAT != 0
+            || self.ro_compat & !KNOWN_RO_COMPAT != 0
+            || self.incompat & !KNOWN_INCOMPAT != 0
     }
 }

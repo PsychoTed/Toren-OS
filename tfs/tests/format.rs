@@ -647,7 +647,7 @@ fn uberblock_field_rules() {
     // Okänd incompat gör inte ett annars ogiltigt överblock till `Unsupported`.
     assert_eq!(
         with(&|b| {
-            b[56] = 2;
+            b[56] = 4;
             b[32..40].copy_from_slice(&0u64.to_le_bytes());
         }),
         Err(FormatError::InvalidField { field: "txg" })
@@ -686,6 +686,68 @@ fn uberblock_field_rules() {
             with(&|b| b[off] = 1),
             Err(FormatError::ReservedNotZero { offset: off })
         );
+    }
+}
+
+/// TFS-030: what newer code writes in places that this code keeps empty does not make the
+/// superblock a damaged one, as long as a feature bit says that something may be there.
+#[test]
+fn uberblock_of_newer_code_is_not_damaged() {
+    let u = sample_uber(40);
+    let with = |bit: Option<usize>, edits: &[(usize, u8)]| {
+        let mut b = u.encode().unwrap();
+        if let Some(bit) = bit {
+            b[bit / 8] |= 1 << (bit % 8);
+        }
+        for &(at, value) in edits {
+            b[at] = value;
+        }
+        fix_checksum(&mut b);
+        Uberblock::decode(&b, 8)
+    };
+    let (compat, ro_compat, incompat) = (40 * 8, 48 * 8, 56 * 8);
+    let end = [(248, 1), (4047, 0xff)];
+    let damaged = |offset| Err(FormatError::ReservedNotZero { offset });
+    assert_eq!(with(None, &end), damaged(248));
+    // The features this code knows say nothing about those bytes.
+    assert_eq!(with(Some(incompat), &end), damaged(248));
+    assert_eq!(with(Some(incompat + 1), &end), damaged(248));
+
+    // The map of free space, and bits without a meaning so far.
+    for (bit, mode) in [
+        (compat, MountMode::ReadWrite),
+        (compat + 1, MountMode::ReadWrite),
+        (compat + 63, MountMode::ReadWrite),
+        (ro_compat, MountMode::ReadOnly),
+        (ro_compat + 63, MountMode::ReadOnly),
+    ] {
+        match with(Some(bit), &end) {
+            Ok(SlotContent::Valid(found)) => {
+                assert_eq!(found.features.mount_mode(), Ok(mode), "bit {bit}");
+                assert_eq!((found.txg, found.root), (u.txg, u.root));
+            }
+            other => panic!("bit {bit}: {other:?}"),
+        }
+        // Everything before the end keeps its meaning.
+        for at in [12, 64 + 58, 193, 196, 200] {
+            assert_eq!(with(Some(bit), &[(at, 1)]), damaged(at));
+        }
+    }
+
+    // After an unknown incompat bit no more than the pool, the number and the features count.
+    for bit in [incompat + 2, incompat + 63] {
+        for at in [12, 64 + 58, 192, 193, 196, 200, 248, 4047] {
+            match with(Some(bit), &[(at, 1)]) {
+                Ok(SlotContent::Unsupported(found)) => {
+                    assert_eq!((found.pool_uuid, found.txg), (u.pool_uuid, u.txg));
+                }
+                other => panic!("bit {bit}, byte {at}: {other:?}"),
+            }
+        }
+        assert!(matches!(
+            with(Some(bit), &[(32, 41)]),
+            Err(FormatError::WrongSlot { .. })
+        ));
     }
 }
 
@@ -739,6 +801,11 @@ proptest! {
         for (i, v) in edits { b[i] = v; }
         fix_checksum(&mut b);
         if let Ok(SlotContent::Valid(u)) = Uberblock::decode(&b, Uberblock::slot_for(txg)) {
+            // Only a feature bit allows something at the end, which this code does not write back.
+            if u.features.uses_superblock_end() {
+                b[248..CHECKSUM_OFFSET].fill(0);
+                fix_checksum(&mut b);
+            }
             prop_assert_eq!(u.encode().unwrap(), b);
         }
     }
