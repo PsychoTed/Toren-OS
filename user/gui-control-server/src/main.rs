@@ -5340,9 +5340,10 @@ mod target {
                 return Ok(());
             };
             let label = super::i18n::text(app.label);
-            let _ = debug_write("gui-desktop: app stopped unexpectedly: ");
-            let _ = debug_write(app.id);
-            let _ = debug_write("\n");
+            // One write, so that no other program's line comes in between.
+            extern crate alloc;
+            let line = alloc::format!("gui-desktop: app stopped unexpectedly: {}\n", app.id);
+            let _ = debug_write(&line);
             self.notify(super::app_end::MESSAGE, label, paint)
         }
 
