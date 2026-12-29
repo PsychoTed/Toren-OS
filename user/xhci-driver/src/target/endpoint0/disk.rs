@@ -286,7 +286,7 @@ extern "C" fn disk_main(_: u64) -> ! {
         let endpoint = libtoren::Endpoint(job.disk);
         let access = match job.wanted {
             Wanted::Running(_) => Access::Serve,
-            Wanted::Install(_) => Access::Install,
+            Wanted::Install(_) | Wanted::Stick(_) => Access::Install,
         };
         let chosen = find(&job);
         SHARED.wanted.store(false, Relaxed);
@@ -310,7 +310,7 @@ fn find(job: &Job) -> Option<UsbDisk<Beside>> {
     let start = clock_get().ok()?;
     let settle = match job.wanted {
         Wanted::Running(_) => start,
-        Wanted::Install(_) => start.saturating_add(SETTLE_NS),
+        Wanted::Install(_) | Wanted::Stick(_) => start.saturating_add(SETTLE_NS),
     };
     let latest = start.saturating_add(LATEST_NS);
     // SAFETY: mapped before this thread started, for it alone.
@@ -341,7 +341,10 @@ fn find(job: &Job) -> Option<UsbDisk<Beside>> {
                             (Wanted::Running(_), true) => "Toren was started from it",
                             (Wanted::Running(_), false) => "Toren was not started from it",
                             (Wanted::Install(_), true) => "Toren can be installed on it",
-                            (Wanted::Install(_), false) => "this is what the computer started from",
+                            (Wanted::Install(_), false) | (Wanted::Stick(_), true) => {
+                                "this is what the computer started from"
+                            }
+                            (Wanted::Stick(_), false) => "not the stick that was started from",
                         }
                     ));
                     fitting |= u32::from(fits) << number;

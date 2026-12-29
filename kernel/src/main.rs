@@ -136,8 +136,10 @@ extern "C" fn kmain2() -> ! {
     if update || has("install") {
         fs::set_install_boot(update);
     }
-    if has("disk=usb") {
-        fs::set_usb_disk();
+    match boot_option(cmdline, "disk=") {
+        Some("usb") => fs::set_usb_disk(),
+        Some("stick") => fs::set_start_stick(),
+        _ => {}
     }
     if has("original") {
         fs::set_original_boot();

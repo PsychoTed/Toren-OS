@@ -84,7 +84,7 @@ fi
 # Kernel: `selftest` (self-tests built in), `release` (the shipped one) or `cases` (the shipped
 # one plus the cases of kernel/src/test/cases.rs, which type into the shell and use disks).
 # `install-by-hand` starts the ISO of `make iso` itself, unchanged, and types everything;
-# `install-by-hand-usb` does it on a USB disk.
+# `install-by-hand-usb` does it on a USB disk, `install-by-hand-stick` on the stick that has the ISO.
 # The release cases boot the shipped kernel with the same checks minus the
 # self-tests; its idle RAM and per-thread cost are what the budget measures.
 CASES="
@@ -228,6 +228,7 @@ install-ahci             uefi max     2 install_ahci    cases
 install-nvme             uefi max     2 install_ahci    cases
 install-by-hand          uefi max     2 install_by_hand release
 install-by-hand-usb      uefi max     2 install_by_hand release
+install-by-hand-stick    uefi max     2 install_by_hand release
 install-cancel           uefi max     2 install_cancel  cases
 install-plain            uefi max     2 install_plain   cases
 install-refused          uefi max     2 install_refused cases
@@ -429,7 +430,7 @@ extra_boot() {
 # `install-by-hand`: the ISO of `make iso`, a disk, and a keyboard (tests/install_by_hand.py).
 install_by_hand_case() {
     local name=$1 cpu=$2 smp=$3 dir="$OUT/$1" start=$SECONDS verdict=OK usb=()
-    [ "$name" = install-by-hand-usb ] && usb=(--usb)
+    [[ "$name" = install-by-hand-@(usb|stick) ]] && usb=("--${name##*-}")
     rm -rf "$dir" && mkdir -p "$dir"
     timeout $((5 * TIMEOUT)) python3 -I tests/install_by_hand.py "${usb[@]}" "$dir" "$ISO" "$ISO_ROOT/boot/kernel" \
         qemu-system-x86_64 -M q35 -cpu "$cpu" -m 512M -smp "$smp" -bios "$OVMF" \

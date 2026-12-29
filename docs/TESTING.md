@@ -82,7 +82,7 @@ disks. Those had grown to 68 KiB of it (732 KiB with them, 664 without).
   screen, and starts the disk alone twice. It unlocks it with the password, writes a file, turns the machine off with
   `shutdown`, and finds the file again. The kernel on the disk must be the one of `make iso`, byte for byte.
   `install-by-hand-usb` does the same on a USB disk, beside three disks inside the computer that must not change
-  (docs/INSTALLER.md, "On a USB disk").
+  (docs/INSTALLER.md, "On a USB disk"), and `install-by-hand-stick` on the stick that has the ISO.
 - **Test code stays out.** `tests/check-shipped-kernel.py` looks at the kernel's symbols. It fails if there is a test
   function in the shipped kernel, or more than 12 KiB of test mode (`kernel::test`, `kernel::selftest`). `make iso` and
   `make update-file` run it, so no image can be made with `test-cases` on. `make iso-hwtest`
