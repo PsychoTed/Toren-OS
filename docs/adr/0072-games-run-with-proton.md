@@ -33,7 +33,7 @@ cancel. "Get Proton" opens Proton's page in the app library, where the user sees
 
 It is in `/apps/linux/`, as Wine is, and the package service installs, updates and removes it with the same code (`user/toren-packages/src/tool.rs`).
 On Flathub it is an extension of Steam, so Toren takes its runtime from there. Mesa's Vulkan driver for the same runtime is installed as a
-part of it, in `/app/graphics`. Together they are 674 MB to fetch, and the runtime is Wine's. The Apps menu does not show Proton, since it
+part of it, in `/app/graphics`. Together they are 758 MB to fetch (December 2026, as Flathub states it), and the runtime is Wine's. The Apps menu does not show Proton, since it
 starts nothing by itself.
 
 Because it is an ordinary app, it can also be put into an image with `tools/app-bundle`, as Wine is.
