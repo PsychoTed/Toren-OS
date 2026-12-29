@@ -315,6 +315,7 @@ impl<M: Memory> Tree<'_, M> {
             permissions,
             links,
             modified,
+            to_read: false,
         })
     }
 
