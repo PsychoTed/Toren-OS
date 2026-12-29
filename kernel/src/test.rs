@@ -434,6 +434,10 @@ pub fn run() -> ! {
         "cpu nx={} smep={} smap={} umip={} rdrand={} meltdown={} isolation={}",
         on(sec.nx), on(sec.smep), on(sec.smap), on(sec.umip), sec.hw_random, sec.meltdown, sec.isolation
     ));
+    line(format_args!(
+        "core_threads working={} resting={} shared={} known={} leak={}",
+        arch::smp::online_count(), sec.threads.resting, sec.threads.shared, sec.threads.known, sec.threads.leak
+    ));
     // Before anything else: the kernel stacks that exist after boot, on the
     // first core and on each of the others (`arch::BOOT_STACKS`). A stack
     // leaked by a failed core start shows here (DOS-023).
@@ -442,7 +446,7 @@ pub fn run() -> ! {
     let watcher = usize::from(arch::iommu::watched());
     #[cfg(not(target_arch = "x86_64"))]
     let watcher = 0;
-    let stacks_ok = boot_stacks == watcher + arch::BOOT_STACKS.0 + arch::BOOT_STACKS.1 * (arch::smp::online_count() - 1);
+    let stacks_ok = boot_stacks == watcher + arch::BOOT_STACKS.0 + arch::BOOT_STACKS.1 * (arch::smp::online_count() + arch::smp::resting_count() - 1);
     line(format_args!("boot_stacks {} count={}", if stacks_ok { "pass" } else { "fail" }, boot_stacks));
     resources("idle");
     if case == CASE_SELFTEST || case == CASE_BOOT {

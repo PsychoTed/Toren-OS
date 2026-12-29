@@ -167,7 +167,7 @@ extern "C" fn kmain2() -> ! {
     // Övriga kärnor väntar i bootladdarens minne: starta dem före återtagningen.
     mark("scheduler done");
     mark("AP startup begin");
-    let cpus = arch::smp::start_aps(single_cpu);
+    let cpus = arch::smp::start_aps(single_cpu, threads(boot_option(cmdline, "threads=")));
     if trace || single_cpu {
         crate::println!("Boot: AP startup done cpus={cpus} nosmp={single_cpu}");
     }
@@ -361,6 +361,15 @@ fn apply_boot_conf() {
     println!("Boot settings (toren/boot.conf): lang={lang} keymap={keymap} time={time} cards={cards} disk={disk}");
 }
 
+/// What the threads of a core may do: what the boot line says, else `toren/boot.conf`, which is read here before
+/// [`apply_boot_conf`], since the CPUs start before the bootloader's memory is taken over. Whoever can write the file
+/// can choose less protection, as by choosing another boot entry.
+#[inline(never)]
+fn threads(boot_line: Option<&str>) -> Option<cpu::Threads> {
+    let from_file = || limine::early_boot_conf(|conf| boot_conf(conf).filter(|(key, _)| *key == "threads").last().and_then(|(_, v)| cpu::Threads::from_code(v)));
+    boot_line.and_then(cpu::Threads::from_code).or_else(from_file)
+}
+
 /// `key = "value"` lines of `boot.conf` (the strict TOML subset of
 /// ADR-0028 section 3, as far as the boot tier needs it). Anything else,
 /// comments, other value types and over-long files are skipped: a bad
@@ -384,7 +393,7 @@ fn boot_events(cpus: usize, single_cpu: bool) {
             .emit();
     }
     // Varning om inte alla kärnor startade (fler än 16, eller ingen stack).
-    let expected = arch::smp::present_count() as u64;
+    let expected = arch::smp::present_count().saturating_sub(arch::smp::resting_count()) as u64;
     let severity = if !single_cpu && (cpus as u64) < expected { Severity::Warning } else { Severity::Info };
     Event::new(EventId::SmpStarted, severity).with(Key::Cpus, cpus as u64).with(Key::Expected, expected).emit();
     Event::new(EventId::BootComplete, Severity::Info)

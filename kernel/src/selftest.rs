@@ -514,8 +514,8 @@ fn test_cpu_index() -> bool {
 }
 
 /// CPU-uppgifter (crate::cpu): varje kärna som är igång är registrerad med
-/// sitt eget index och ett unikt hårdvaru-id, topologin är okänd (`None`, inte
-/// 0) och kapaciteten 1024. En andra registrering och ett index utanför
+/// sitt eget index och ett unikt hårdvaru-id, cachedomäner och NUMA är okända (`None`, inte
+/// 0) och kapaciteten 1024. Threads of one core know each other, and no others do. En andra registrering och ett index utanför
 /// tabellen vägras, och den befintliga posten är oförändrad.
 #[cfg(feature = "selftest")]
 fn test_cpu_info() -> bool {
@@ -523,12 +523,15 @@ fn test_cpu_info() -> bool {
     let mut ids = alloc::vec::Vec::new();
     for (i, _) in arch::smp::cpus() {
         let Some(c) = cpu::info(i) else { return false };
-        let unknown = c.package_id.is_none()
-            && c.core_id.is_none()
-            && c.thread_id.is_none()
-            && c.l2_domain.is_none()
+        let unknown = c.l2_domain.is_none()
             && c.llc_domain.is_none()
             && c.numa_node.is_none();
+        for (j, _) in arch::smp::cpus() {
+            let same = c.core_id.is_some() && cpu::info(j).is_some_and(|o| (o.package_id, o.core_id) == (c.package_id, c.core_id));
+            if (arch::smp::siblings(i) >> j & 1 != 0) != (same && i != j) {
+                return false;
+            }
+        }
         if c.cpu_id as usize != i || c.capacity != CAPACITY_DEFAULT || !unknown || ids.contains(&c.hw_id) {
             return false;
         }

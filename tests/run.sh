@@ -117,6 +117,11 @@ session-launcher         bios max     2 session_launcher selftest
 selftest-bios-epyc-rsb   bios EPYC,+ibpb 1 amd_rsb_fill  selftest
 selftest-bios-intel      bios Skylake-Client 4 selftest  selftest
 selftest-uefi-intel      uefi Skylake-Client 1 selftest  selftest
+core-threads-rest        bios Skylake-Client 4,cores=2,threads=2 selftest selftest
+core-threads-apart       uefi max     4,cores=2,threads=2 selftest selftest
+core-threads-one         bios max     4,cores=2,threads=2 core_threads_one release
+core-threads-shared      uefi Skylake-Client 4,cores=2,threads=2 core_threads_shared release
+core-threads-more        bios max     20,cores=10,threads=2 parked selftest
 stress-intel             bios Skylake-Client 4 stress    selftest
 crash-stack-intel        bios Skylake-Client 2 crash:stack selftest
 crash-panic-smp-intel    bios Skylake-Client 4 crash:panic_smp selftest
@@ -310,6 +315,9 @@ make_iso() {
         boot_diag_pci_off) cmdline="test=boot boottrace pci=off" ;;
         iommu_attack_off) cmdline="test=iommu_attack iommu=off" ;;
         boot_diag_nosmp) cmdline="test=boot boottrace nosmp" ;;
+        # From the file, below.
+        core_threads_one) cmdline="test=boot" ;;
+        core_threads_shared) cmdline="test=boot threads=shared" ;;
         boot_diag_no_i8042) cmdline="test=boot boottrace" ;;
         boot_diag_nops2) cmdline="test=boot boottrace nops2" ;;
         usb_hardware_log) cmdline="test=usb_keyboard_shell hwlog" ;;
@@ -359,6 +367,12 @@ make_iso() {
     local entry=
     [[ "$cmdline" = *" install" ]] && entry='/Install Toren OS'
     [[ "$cmdline" = *" update" ]] && entry='/Update Toren OS'
+    if [[ "$value" = @(core_threads_one|core_threads_shared) ]]; then
+        # The boot line wins over the file, which says the same in both.
+        mkdir -p "$dir/toren"
+        echo 'threads = "one"' > "$dir/toren/boot.conf"
+        echo '    module_path: boot():/toren/boot.conf' >> "$dir/boot/limine/limine.conf"
+    fi
     [ -n "$entry" ] && entry_modules "$entry" "$root/boot/limine/limine.conf" >> "$dir/boot/limine/limine.conf"
     # Kernel selftests measure resource ownership without desktop services.
     # The settings integration tests boot the normal GUI configuration.
@@ -1860,6 +1874,20 @@ sys.exit(0 if ok else 1)
                     verdict="FAIL (PCI was not bypassed)"
                 fi
                 ;;
+            core-threads-*)
+                # DOS-267. How many work and rest, whether two share a core, and whether the CPU leaks between them.
+                local want
+                case "$name" in
+                    core-threads-rest) want='working=2 resting=2 shared=false known=true leak=true' ;;
+                    core-threads-apart) want='working=4 resting=0 shared=true known=true leak=false' ;;
+                    core-threads-one) want='working=2 resting=2 shared=false known=true leak=false' ;;
+                    core-threads-shared) want='working=4 resting=0 shared=true known=true leak=true' ;;
+                    core-threads-more) want='working=16 resting=0 shared=true known=true leak=false' ;;
+                esac
+                if ! grep -aqF "TEST: core_threads $want" "$OUT/$name.log"; then
+                    verdict="FAIL (threads of a core: expected $want)"
+                fi
+                ;;
             boot-diag-nosmp)
                 if ! grep -aqF 'Boot: AP startup done cpus=1 nosmp=true' "$OUT/$name.log" ||
                     ! grep -aqF 'Boot: bootloader memory reclaim done retained=true' "$OUT/$name.log" ||
@@ -2256,8 +2284,8 @@ export ISO_ROOT TFS_RECOVERY SIGN_UPDATE UPDATE_KEYS TEST_UPDATER LINUX_PROGRAMS
 # Keep the timer and 20-vCPU parking cases away from the parallel batch.
 # DOS-192: the parking case has aborted in QEMU's host RAM code under load.
 # Keep the vCPU count and accelerator, and propagate any repeat abort.
-awk '$1 !~ /^timer-/ && $1 != "parked-bios-smp20"' <<< "$selected" | xargs -r -P "$JOBS" -L 1 bash -c 'run_case "$@"' _
-awk '$1 ~ /^timer-/ || $1 == "parked-bios-smp20"' <<< "$selected" | xargs -r -P 1 -L 1 bash -c 'run_case "$@"' _
+awk '$1 !~ /^timer-/ && $1 != "parked-bios-smp20" && $1 != "core-threads-more"' <<< "$selected" | xargs -r -P "$JOBS" -L 1 bash -c 'run_case "$@"' _
+awk '$1 ~ /^timer-/ || $1 == "parked-bios-smp20" || $1 == "core-threads-more"' <<< "$selected" | xargs -r -P 1 -L 1 bash -c 'run_case "$@"' _
 
 fail=0
 echo
