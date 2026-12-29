@@ -62,6 +62,8 @@ struct File<M> {
     modified: u64,
     /// Linux `F_SEAL_*`.
     seals: u32,
+    /// It is for the graphics card: all of it is there, and it never gets another size.
+    fixed: bool,
     /// By where they start. They do not overlap.
     pieces: BTreeMap<u64, Piece<M>>,
 }
@@ -276,6 +278,36 @@ impl<M: Memory> Memories<M> {
         self.add(Some(maker), permissions, raw::F_SEAL_SEAL, now, [0, 1])
     }
 
+    /// A file of `size` zeros, a multiple of 64 KiB, held once. All its memory is there from the start, piece after piece, and it
+    /// never gets another size.
+    pub fn create_fixed(&mut self, maker: u32, size: u64) -> Result<Node, HostError> {
+        if size == 0 || !size.is_multiple_of(STEP) {
+            return Err(HostError::BadName);
+        }
+        let mut may = self.may_make(Some(maker));
+        let node = self.create(Some(maker), 0o600, 0, 0);
+        let made = self.file(node).and_then(|file| {
+            let mut at = 0;
+            while at < size {
+                let (start, piece) = file.make(at, size, size, &mut may)?;
+                at = start.saturating_add(piece.len);
+            }
+            (file.size, file.fixed) = (size, true);
+            file.seals = raw::F_SEAL_SEAL | raw::F_SEAL_SHRINK | raw::F_SEAL_GROW;
+            Ok(())
+        });
+        if let Err(e) = made {
+            self.release(node);
+            return Err(e);
+        }
+        Ok(node)
+    }
+
+    /// Whether it is from [`Memories::create_fixed`].
+    pub fn is_fixed(&self, node: Node) -> bool {
+        self.files.get(&node).is_some_and(|file| file.fixed)
+    }
+
     fn add(
         &mut self,
         maker: Option<u32>,
@@ -294,6 +326,7 @@ impl<M: Memory> Memories<M> {
             permissions,
             modified: now,
             seals: seals & SEALS,
+            fixed: false,
             pieces: BTreeMap::new(),
         };
         self.files.insert(node, file);

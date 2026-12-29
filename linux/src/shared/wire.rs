@@ -8,7 +8,7 @@ use crate::netlink::Netlink;
 use crate::paths::Location;
 use crate::sockets::Socket;
 use crate::{
-    About, Address, Children, Connect, Connection, Counter, CounterState, Detail, End, Entry,
+    About, Address, Card, Children, Connect, Connection, Counter, CounterState, Detail, End, Entry,
     FileEvent, Flow, HostError, Info, Kind, Known, Listener, ListenerState, Lock, LockOwner,
     Metadata, News, Node, OpenFile, OpenState, Opened, PairChange, PairNumber, PairState, Passed,
     Peer, Pipe, PipeState, Seen, Server, Session, Side, Source, Status, Stream, Target, Terminal,
@@ -305,7 +305,7 @@ variants! {
     }
     Stream { 0 Output 1 Error }
     Device { 0 Null 1 Zero 2 Random }
-    Hold { 0 Node(0: node) 1 Open(0: open) 2 End(0: pipe, 1: end) 3 Listener(0: listener) 4 Counter(0: counter) 5 Pair(0: pair, 1: side) 6 Watcher(0: watcher) }
+    Hold { 0 Node(0: node) 1 Open(0: open) 2 End(0: pipe, 1: end) 3 Listener(0: listener) 4 Counter(0: counter) 5 Pair(0: pair, 1: side) 6 Watcher(0: watcher) 7 Card(0: card) }
     Call<'a> {
         0 Root
         1 Lookup(folder: folder, name: name)
@@ -399,6 +399,13 @@ variants! {
         89 News
         90 EndWithParent(signal: signal)
         91 Took(pipe: pipe, len: len)
+        92 OpenCard
+        93 Capset(card: card)
+        94 CreateBlob(card: card, size: size)
+        95 ImportBlob(card: card, file: file)
+        96 Blob(card: card, blob: blob)
+        97 CloseBlob(card: card, blob: blob)
+        98 Submit(card: card, timeline: timeline, commands: commands, fence: fence)
     }
 }
 
@@ -445,6 +452,14 @@ impl<'a> Wire<'a> for Object {
                 10u8.put(out);
                 watcher.put(out);
             }
+            Object::Card(card) => {
+                11u8.put(out);
+                card.put(out);
+            }
+            Object::Fence(counter) => {
+                12u8.put(out);
+                counter.put(out);
+            }
             Object::File(node) => {
                 5u8.put(out);
                 node.put(out);
@@ -479,6 +494,8 @@ impl<'a> Wire<'a> for Object {
             },
             9 => Object::Pair(Wire::take(from)?, Wire::take(from)?),
             10 => Object::Watcher(Wire::take(from)?),
+            11 => Object::Card(Wire::take(from)?),
+            12 => Object::Fence(Wire::take(from)?),
             _ => return None,
         })
     }
@@ -886,6 +903,33 @@ pub enum Call<'a> {
         pipe: Pipe,
         len: u64,
     },
+    // As in [`Cards`](crate::Cards).
+    OpenCard, // Result<Card>
+    Capset {
+        card: Card,
+    }, // Result<&[u8]>
+    CreateBlob {
+        card: Card,
+        size: u64,
+    }, // Result<u32>
+    ImportBlob {
+        card: Card,
+        file: Node,
+    }, // Result<u32>
+    Blob {
+        card: Card,
+        blob: u32,
+    }, // Result<(Node, u32, u64)>
+    CloseBlob {
+        card: Card,
+        blob: u32,
+    }, // Result<()>
+    Submit {
+        card: Card,
+        timeline: u32,
+        commands: &'a [u8],
+        fence: bool,
+    }, // Result<Option<Counter>>
     /// Held once.
     CreateMemory {
         permissions: u16,

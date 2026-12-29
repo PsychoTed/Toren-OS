@@ -8,7 +8,7 @@ use crate::paths::Location;
 use crate::ready::Epoll;
 use crate::sockets::Socket;
 use crate::{
-    Counter, End, Entry, Errno, Files, Host, Listener, LockOwner, Node, OpenFile, Opened,
+    Card, Counter, End, Entry, Errno, Files, Host, Listener, LockOwner, Node, OpenFile, Opened,
     PairNumber, Passed, Pipe, Pipes, Side, Stream, Watcher,
 };
 use alloc::collections::BTreeMap;
@@ -28,6 +28,7 @@ pub enum Hold {
     Counter(Counter),
     Pair(PairNumber, Side),
     Watcher(Watcher),
+    Card(Card),
 }
 
 impl Hold {
@@ -41,6 +42,7 @@ impl Hold {
             Hold::Counter(counter) => host.pipes().hold_counter(counter),
             Hold::Pair(pair, side) => host.pipes().hold_pair(pair, side),
             Hold::Watcher(watcher) => host.watching().hold_watcher(watcher),
+            Hold::Card(card) => drop(host.cards().map(|cards| cards.hold_card(card))),
         }
     }
 
@@ -53,6 +55,7 @@ impl Hold {
             Hold::Counter(counter) => host.pipes().release_counter(counter),
             Hold::Pair(pair, side) => host.pipes().release_pair(pair, side),
             Hold::Watcher(watcher) => host.watching().release_watcher(watcher),
+            Hold::Card(card) => drop(host.cards().map(|cards| cards.release_card(card))),
         }
     }
 }
@@ -91,6 +94,10 @@ pub enum Object {
     Epoll(Epoll),
     /// `inotify`.
     Watcher(Watcher),
+    /// The graphics card (`/dev/dri/renderD128`).
+    Card(Card),
+    /// `sync_file`: something that the card is doing. It is over when this counter is not 0.
+    Fence(Counter),
     File(Node),
     Folder(Location),
 }
@@ -121,9 +128,10 @@ impl Object {
             Object::Pair(pair, side) => (Some(Hold::Pair(*pair, *side)), None),
             Object::Watcher(watcher) => (Some(Hold::Watcher(*watcher)), None),
             Object::Socket(socket) => (None, Some(socket)),
-            Object::Counter { counter, .. } | Object::Timer { counter, .. } => {
-                (Some(Hold::Counter(*counter)), None)
-            }
+            Object::Card(card) => (Some(Hold::Card(*card)), None),
+            Object::Counter { counter, .. }
+            | Object::Timer { counter, .. }
+            | Object::Fence(counter) => (Some(Hold::Counter(*counter)), None),
             Object::Console { .. } | Object::Device(_) | Object::Epoll(_) | Object::Inet(_) => {
                 (None, None)
             }
