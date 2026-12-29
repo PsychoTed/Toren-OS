@@ -355,6 +355,13 @@ const SEC_THREADS_REST: u32 = 1 << 13;
 /// The processor says which threads share a core, and lets them read each other's data.
 const SEC_THREADS_KNOWN: u32 = 1 << 14;
 const SEC_THREADS_LEAK: u32 = 1 << 15;
+/// Programs that do not belong together are kept off the same core.
+const SEC_THREADS_APART: u32 = 1 << 16;
+/// Only programs that have locked themselves in and virtual machines are.
+const SEC_THREADS_GUARD: u32 = 1 << 20;
+/// The processor has the barrier between programs (IBPB), and it is used.
+const SEC_HAS_BARRIER: u32 = 1 << 17;
+const SEC_BARRIER: u32 = 1 << 18;
 
 /// How many lines `log system` shows when not told.
 const LOG_LINES: u64 = 40;
@@ -1384,15 +1391,29 @@ impl Shell {
             (false, true) => (false, self.t(Msg::SecIsolationMissing)),
         };
         self.status_line(Msg::SecIsolation, safe, format_args!("{isolation}"));
-        let (safe, threads) = match (bits & SEC_THREADS_SHARED != 0, bits & SEC_THREADS_LEAK != 0) {
-            _ if bits & SEC_THREADS_REST != 0 => (true, Msg::SecThreadsRest),
-            (true, true) => (false, Msg::SecThreadsLeak),
-            (true, false) => (false, Msg::SecThreadsShared),
-            _ if bits & SEC_THREADS_KNOWN == 0 => (false, Msg::SecThreadsUnknown),
-            _ => (true, Msg::SecThreadsNone),
+        // A processor that leaks does so from the kernel too, unless only one thread works.
+        let leak = bits & SEC_THREADS_LEAK != 0;
+        let (safe, threads) = match () {
+            () if bits & SEC_THREADS_REST != 0 => (true, Msg::SecThreadsRest),
+            () if bits & SEC_THREADS_APART != 0 => (!leak, Msg::SecThreadsApart),
+            () if bits & SEC_THREADS_GUARD != 0 => (!leak, Msg::SecThreadsGuard),
+            () if bits & SEC_THREADS_SHARED != 0 => (false, Msg::SecThreadsShared),
+            () if bits & SEC_THREADS_KNOWN == 0 => (false, Msg::SecThreadsUnknown),
+            () => (true, Msg::SecThreadsNone),
         };
         let threads = self.t(threads);
-        self.status_line(Msg::SecThreads, safe, format_args!("{threads}"));
+        let but = if leak && !safe {
+            self.t(Msg::SecThreadsLeak)
+        } else {
+            ""
+        };
+        self.status_line(Msg::SecThreads, safe, format_args!("{threads}{but}"));
+        let (safe, barrier) = match (bits & SEC_BARRIER != 0, bits & SEC_HAS_BARRIER != 0) {
+            (true, _) => (true, on),
+            (false, true) => (false, self.t(Msg::SecBarrierOff)),
+            (false, false) => (false, self.t(Msg::SecBarrierNone)),
+        };
+        self.status_line(Msg::SecBarrier, safe, format_args!("{barrier}"));
         if bits & SEC_KASLR_KNOWN != 0 {
             let kaslr = bits & SEC_KASLR != 0;
             // The kernel never reports where it is loaded (DOS-198).
@@ -1500,7 +1521,11 @@ impl Shell {
                 .field_bool("core_threads_known", bits & SEC_THREADS_KNOWN != 0)
                 .field_bool("core_threads_shared", bits & SEC_THREADS_SHARED != 0)
                 .field_bool("core_threads_rest", bits & SEC_THREADS_REST != 0)
-                .field_bool("core_threads_leak", bits & SEC_THREADS_LEAK != 0);
+                .field_bool("core_threads_apart", bits & SEC_THREADS_APART != 0)
+                .field_bool("core_threads_guard", bits & SEC_THREADS_GUARD != 0)
+                .field_bool("core_threads_leak", bits & SEC_THREADS_LEAK != 0)
+                .field_bool("barrier_available", bits & SEC_HAS_BARRIER != 0)
+                .field_bool("barrier", bits & SEC_BARRIER != 0);
             j.key("kaslr");
             if bits & SEC_KASLR_KNOWN != 0 {
                 j.begin_obj()

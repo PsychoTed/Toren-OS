@@ -11,6 +11,8 @@ const SYS_VM_CREATE: u64 = 51;
 const SYS_VM_RUN: u64 = 52;
 const SYS_VM_INTERRUPT: u64 = 53;
 const SYS_VM_LEND: u64 = 60;
+const SYS_VM_MAP: u64 = 63;
+const SYS_VM_UNMAP: u64 = 64;
 const CAP_REVOKED: u64 = 3;
 const RIGHT_EXECUTE: u64 = 1 << 2;
 
@@ -18,6 +20,11 @@ const PAGE: u64 = 4096;
 const PAGES: u64 = 4;
 const SECOND: u64 = 0x20_0000;
 const DEVICE: u64 = 0x30_0000;
+/// Memory that comes while the guest runs, and where the guest's page tables show it.
+const AREA: u64 = 64 << 30;
+const AREA_SEEN: u64 = 0x40_0000;
+/// More than 2 MiB, and not a whole number of them.
+const AREA_PAGES: u64 = 515;
 const ENTRY: u64 = 0x100;
 const BROKEN: u64 = 0x700;
 const TRAP: u64 = 0x710;
@@ -57,6 +64,8 @@ core::arch::global_asm!(
     "je 9f",
     "cmp esi, 3",
     "je 15f",
+    "cmp esi, 4",
+    "je 19f",
     // A device in ports, whose answer goes to the second object.
     "mov eax, 0x11223344",
     "out 0x10, eax",
@@ -96,6 +105,11 @@ core::arch::global_asm!(
     "8: jmp 8b",
     // Asleep, and nothing will wake it.
     "15: cli", "hlt", "jmp 15b",
+    // Counts in the area until its first word is not 0, and tells the program that word.
+    "19: xor ecx, ecx",
+    "20: inc ecx", "mov [{area} + 8], ecx",
+    "mov eax, [{area}]", "test eax, eax", "jz 20b",
+    "out 0x14, eax", "jmp 20b",
     // No memory and nothing to decode: the program is told where.
     "9: mov eax, {device}", "jmp rax",
     "10: mov ebx, 0x40", "jmp 12f",
@@ -129,6 +143,7 @@ core::arch::global_asm!(
     trap = const TRAP,
     second = const SECOND,
     device = const DEVICE,
+    area = const AREA_SEEN,
 );
 
 fn check(ok: bool, code: u64, what: &[u8]) {
@@ -190,6 +205,110 @@ extern "C" fn helper(vm: u64) -> ! {
     fail(111, b"thread_exit returned")
 }
 
+/// Takes the area from the guest, which writes there all the time: by the call first, then by revoking its memory.
+extern "C" fn taker(vm: u64) -> ! {
+    let counter = (AREA_AT + 8) as *const u32;
+    // SAFETY: `areas` has mapped the object there before it started this thread.
+    let count = || unsafe { counter.read_volatile() };
+    for step in [1, 2] {
+        while ROUND.load(Ordering::Acquire) != step {
+            syscall(SYS_YIELD, 0, 0, 0);
+        }
+        // The guest is at it.
+        let before = count();
+        while count() == before {
+            syscall(SYS_YIELD, 0, 0, 0);
+        }
+        let status = match step {
+            1 => syscall(SYS_VM_UNMAP, vm, AREA, 0).0,
+            _ => syscall(SYS_CAP_REVOKE, REVOKE.load(Ordering::Acquire), 0, 0).0,
+        };
+        let last = count();
+        for _ in 0..50 {
+            syscall(SYS_YIELD, 0, 0, 0);
+        }
+        DONE.store(if status == 0 && count() == last { step } else { u64::MAX }, Ordering::Release);
+    }
+    syscall(SYS_THREAD_EXIT, 0, 0, 0);
+    fail(111, b"thread_exit returned")
+}
+
+/// Memory that comes and goes while the guest runs. `forever`: the guest counts in it until the process is killed.
+fn areas(vm: u64, second: u64, forever: bool) {
+    let stack_at = AREA_AT + AREA_PAGES * PAGE;
+    let object = object(AREA_PAGES, AREA_AT);
+    let (status, lent) = syscall(SYS_CAP_DERIVE, object, RIGHT_READ | RIGHT_WRITE | RIGHT_MAP, 0);
+    check(status == 0, 180, b"area derive");
+    // SAFETY: mapped just above. The guest writes there too.
+    let set = |value: u32| unsafe { (AREA_AT as *mut u32).write_volatile(value) };
+    let sized = |handle, start, pages| syscall5(SYS_VM_MAP, vm, handle, start, pages, 0).0;
+    let map = |handle, start| sized(handle, start, if handle == second { 1 } else { AREA_PAGES });
+    let unmap = |start| syscall(SYS_VM_UNMAP, vm, start, 0).0;
+    let mut exit = Exit::default();
+    if forever {
+        check(map(lent, AREA) == 0, 181, b"vm_map");
+        write(b"elftest: vm runs until it is killed\n");
+        run(vm, &mut exit);
+        fail(114, b"vm_run returned");
+    }
+    // Before there is anything, the program answers.
+    let missing = |exit: &mut Exit, code| {
+        check(run(vm, exit) == 0 && exit.kind == MEMORY_WRITE && exit.address == AREA + 8, code, b"write without the area");
+        expect(vm, exit, MEMORY_READ, 4, AREA, 0, code);
+        exit.value = 0x77;
+        expect(vm, exit, PORT_WRITE, 4, 0x14, 0x77, code);
+    };
+    missing(&mut exit, 182);
+    let read_only = syscall(SYS_CAP_DERIVE, second, RIGHT_READ | RIGHT_MAP, 0).1;
+    for (handle, start, expected) in [
+        (lent, 0, INVALID_ARGUMENT), (lent, (4 << 30) - PAGE, INVALID_ARGUMENT), (lent, AREA + 1, INVALID_ARGUMENT),
+        (lent, 256 << 30, INVALID_ARGUMENT), (lent, (256 << 30) - PAGE, INVALID_ARGUMENT), (lent, 0u64.wrapping_sub(PAGE), INVALID_ARGUMENT),
+        (0, AREA, INVALID_HANDLE), (vm, AREA, CAP_DENIED), (read_only, AREA, CAP_DENIED),
+    ] {
+        check(map(handle, start) == expected, 183, b"wrong area accepted");
+    }
+    check(syscall5(SYS_VM_MAP, second, lent, AREA, AREA_PAGES, 0).0 == CAP_DENIED
+        && syscall5(SYS_VM_MAP, vm, lent, AREA, AREA_PAGES, 1).0 == INVALID_ARGUMENT
+        && [0, 1, AREA_PAGES - 1, AREA_PAGES + 1, u64::MAX].iter().all(|&pages| sized(lent, AREA, pages) == INVALID_ARGUMENT), 184, b"vm_map");
+    check(unmap(AREA) == INVALID_ARGUMENT && syscall(SYS_VM_UNMAP, second, AREA, 0).0 == CAP_DENIED, 185, b"nothing to take back");
+    // Two beside each other, in one table of the lowest level, and none over another.
+    let end = AREA + AREA_PAGES * PAGE;
+    check(map(lent, AREA) == 0 && map(second, end) == 0, 186, b"vm_map");
+    check([AREA, AREA + PAGE, end - PAGE, end].iter().all(|&start| map(second, start) == INVALID_ARGUMENT), 187, b"one area over another");
+    check(unmap(AREA + PAGE) == INVALID_ARGUMENT && unmap(end) == 0 && unmap(end) == INVALID_ARGUMENT, 188, b"vm_unmap");
+    set(0x1234_5678);
+    // From here on the guest does not leave for the area.
+    expect(vm, &mut exit, PORT_WRITE, 4, 0x14, 0x1234_5678, 189);
+    set(0);
+    check(syscall(SYS_MEM_MAP, stack_at, PAGE, MAP_WRITE).0 == 0
+        && syscall(SYS_THREAD_CREATE, taker as *const () as u64, stack_at + PAGE, vm).0 == 0, 190, b"thread");
+    let wait = |step| while DONE.load(Ordering::Acquire) != step {
+        check(DONE.load(Ordering::Acquire) != u64::MAX, 191, b"the guest reached what was taken from it");
+        syscall(SYS_YIELD, 0, 0, 0);
+    };
+    for step in [1, 2] {
+        REVOKE.store(object, Ordering::Release);
+        ROUND.store(step, Ordering::Release);
+        // Both ways the guest goes on, and the program answers for what is gone.
+        check(run(vm, &mut exit) == 0 && matches!(exit.kind, MEMORY_READ | MEMORY_WRITE), 192, b"left for the area");
+        wait(step);
+        while exit.kind != PORT_WRITE {
+            exit.value = 0x77;
+            check(run(vm, &mut exit) == 0, 193, b"vm_run after the area");
+        }
+        missing(&mut exit, 194);
+        check(unmap(AREA) == INVALID_ARGUMENT, 195, b"taken back twice");
+        if step == 1 {
+            check(map(lent, AREA) == 0, 196, b"vm_map again");
+        }
+    }
+    ROUND.store(0, Ordering::Release);
+    DONE.store(0, Ordering::Release);
+    // Its handle went with the revocation. The VM is closed with an area still there.
+    check(map(lent, AREA) == CAP_REVOKED && map(object, AREA) == 0 && syscall(SYS_CAP_CLOSE, vm, 0, 0).0 == 0, 197, b"last area");
+}
+
+const AREA_AT: u64 = SHARED + 0x100_0000;
 static REVOKE: AtomicU64 = AtomicU64::new(0);
 
 pub fn probe(creator: u64, mode: &[u8]) -> ! {
@@ -211,6 +330,7 @@ pub fn probe(creator: u64, mode: &[u8]) -> ! {
         table(2).write(3 * PAGE | 3);
         table(3).write(0x83);
         table(3).add(1).write(SECOND | 0x83);
+        table(3).add(2).write(AREA | 0x83);
     }
     // The guest's memory goes through a derived handle, so that revoking the first one takes it back.
     let (status, lent) = syscall(SYS_CAP_DERIVE, first, RIGHT_READ | RIGHT_WRITE | RIGHT_MAP, 0);
@@ -228,6 +348,7 @@ pub fn probe(creator: u64, mode: &[u8]) -> ! {
     let argument = match mode {
         b"spin" => 1,
         b"idle" => 3,
+        b"area" => 4,
         _ => 0,
     };
     let (status, vm, khz) = create(creator, with(3, argument));
@@ -237,6 +358,9 @@ pub fn probe(creator: u64, mode: &[u8]) -> ! {
     }
     check(status == 0 && khz > 1000, 113, b"vm_create");
     let mut answer = Exit::default();
+    if argument == 4 {
+        areas(vm, second, true);
+    }
     if argument != 0 {
         write(b"elftest: vm runs until it is killed\n");
         run(vm, &mut answer);
@@ -269,6 +393,10 @@ pub fn probe(creator: u64, mode: &[u8]) -> ! {
     check(lend(vm, second, DEVICE) == CAP_DENIED && lend(vm, 0, DEVICE) == INVALID_HANDLE, 172, b"lent what is no card");
     check(lend(vm, 0, DEVICE + 1) == INVALID_ARGUMENT && lend(second, 0, DEVICE) == CAP_DENIED, 173, b"lent wrongly");
     check(syscall5(SYS_VM_LEND, vm, 0, DEVICE, USER_END, 0).0 == INVALID_ARGUMENT, 174, b"address for the registers");
+
+    let (status, other, _) = create(creator, with(3, 4));
+    check(status == 0, 198, b"vm for areas");
+    areas(other, second, false);
 
     let exit_at = &mut answer;
     expect(vm, exit_at, PORT_WRITE, 4, 0x10, 0x1122_3344, 123);

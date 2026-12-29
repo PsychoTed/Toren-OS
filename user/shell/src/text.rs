@@ -327,9 +327,14 @@ pub enum Msg {
     SecThreads,
     SecThreadsRest,
     SecThreadsShared,
+    SecThreadsApart,
+    SecThreadsGuard,
     SecThreadsLeak,
     SecThreadsNone,
     SecThreadsUnknown,
+    SecBarrier,
+    SecBarrierOff,
+    SecBarrierNone,
     SecKaslr,
     SecGuard,
     SecZero,
@@ -1126,14 +1131,31 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
             "på (en arbetar, den andra vilar)",
         ),
         Msg::SecThreadsShared => ("NO, both work", "NEJ, båda arbetar"),
+        Msg::SecThreadsApart => (
+            "on (both work, on one program at a time)",
+            "på (båda arbetar, med ett program i taget)",
+        ),
+        Msg::SecThreadsGuard => (
+            "web pages and virtual machines, not other programs",
+            "webbsidor och virtuella maskiner, inte andra program",
+        ),
         Msg::SecThreadsLeak => (
-            "NO, both work and this processor leaks",
-            "NEJ, båda arbetar och processorn läcker",
+            "; this processor leaks between them",
+            "; processorn läcker mellan dem",
         ),
         Msg::SecThreadsNone => (
             "not needed, one thread per core",
             "behövs inte, en tråd per kärna",
         ),
+        Msg::SecBarrier => (
+            "Barrier between programs (IBPB)",
+            "Spärr mellan program (IBPB)",
+        ),
+        Msg::SecBarrierOff => (
+            "NO, turned off in the settings",
+            "NEJ, avstängd i inställningarna",
+        ),
+        Msg::SecBarrierNone => ("NO, the processor has none", "NEJ, processorn har ingen"),
         Msg::SecThreadsUnknown => (
             "unknown, the processor does not say",
             "okänt, processorn säger inget om det",
