@@ -151,6 +151,8 @@ static LOANS: Mutex<Vec<Loan>> = Mutex::new(Vec::new());
 #[cfg(target_arch = "x86_64")]
 struct Loan {
     address: Address,
+    /// The guest that has it ([`crate::virtual_guest`] numbers them).
+    guest: u64,
     memory: Vec<GuestMemory>,
     /// No IOMMU keeps the card to it: only the guest's driver does.
     direct: bool,
@@ -165,7 +167,7 @@ const NO_DMA_BELOW: u64 = 1 << 20;
 /// Let a card reach a guest's memory, and nothing else if an IOMMU stands before it. Without one the card uses real addresses,
 /// so the guest's must be the same. Once: a second guest needs a new assignment.
 #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
-pub(super) fn lend(address: Address, memory: &[GuestMemory]) -> Result<(), crate::cap::CapError> {
+pub(super) fn lend(address: Address, guest: u64, memory: &[GuestMemory]) -> Result<(), crate::cap::CapError> {
     use crate::cap::CapError;
     let mut held = Vec::new();
     held.try_reserve_exact(memory.len()).map_err(|_| CapError::NoMemory)?;
@@ -184,8 +186,59 @@ pub(super) fn lend(address: Address, memory: &[GuestMemory]) -> Result<(), crate
     } else {
         super::iommu::lend(address, memory).map_err(|_| CapError::NoMemory)?;
     }
-    loans.push(Loan { address, memory: held, direct, retained: None });
+    loans.push(Loan { address, guest, memory: held, direct, retained: None });
     Ok(())
+}
+
+/// More of a guest's memory, which comes while it runs: its cards may reach it once [`share`] has said where. Held here
+/// from now on, by a number of the caller's instead of the guest's address.
+#[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+pub(crate) fn hold(guest: u64, memory: &GuestMemory) -> Result<(), crate::cap::CapError> {
+    use crate::cap::CapError;
+    let mut loans = LOANS.lock();
+    for loan in loans.iter_mut().filter(|loan| loan.guest == guest) {
+        // Without an IOMMU the card uses real addresses, and nothing could take it back.
+        if loan.direct {
+            return Err(CapError::Denied);
+        }
+        loan.memory.try_reserve(1).map_err(|_| CapError::NoMemory)?;
+        loan.memory.push(memory.clone());
+    }
+    Ok(())
+}
+
+/// Let the guest's cards reach a part of what they [hold](hold). [`settle`] afterwards.
+#[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+pub(crate) fn share(guest: u64, at: u64, phys: u64, bytes: u64) -> Result<(), ()> {
+    // Under the lock nobody else can be given the card.
+    let loans = LOANS.lock();
+    loans.iter().filter(|loan| loan.guest == guest).try_for_each(|loan| super::iommu::share(loan.address, at, phys, bytes))
+}
+
+/// Take a part back. Nothing there is fine too.
+#[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+pub(crate) fn unshare(guest: u64, at: u64, bytes: u64) {
+    LOANS.lock().iter().filter(|loan| loan.guest == guest).for_each(|loan| super::iommu::unshare(loan.address, at, bytes));
+}
+
+/// Wait until the guest's cards have what they were given, and nothing of what was taken back. `false`: one of them may
+/// still reach it.
+#[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+pub(crate) fn settle(guest: u64) -> bool {
+    let mut done = true;
+    for loan in LOANS.lock().iter().filter(|loan| loan.guest == guest) {
+        done &= super::iommu::settle(loan.address);
+    }
+    done
+}
+
+/// End what [`hold`] began for the memory with the number `key`, once it is settled. The caller has the memory too, so nothing is
+/// freed under the lock.
+#[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+pub(crate) fn let_go(guest: u64, key: u64) {
+    for loan in LOANS.lock().iter_mut().filter(|loan| loan.guest == guest) {
+        loan.memory.retain(|memory| memory.0 != key);
+    }
 }
 
 pub(super) fn lent(address: Address) -> bool {

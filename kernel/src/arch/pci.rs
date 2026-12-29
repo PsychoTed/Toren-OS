@@ -2520,7 +2520,7 @@ impl Device {
     /// Let the card reach a guest's memory at the guest's addresses, once for each assignment. It starts
     /// with [`Self::enable_bus_master`].
     #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
-    pub(crate) fn lend(&self, pid: u64, memory: &[super::pci_dma::GuestMemory]) -> Result<(), crate::cap::CapError> {
+    pub(crate) fn lend(&self, pid: u64, guest: u64, memory: &[super::pci_dma::GuestMemory]) -> Result<(), crate::cap::CapError> {
         // As in `commit_dma`: retirement sees the loan, or there is none.
         let functions = FUNCTIONS.lock();
         let function = &functions[self.index];
@@ -2528,7 +2528,7 @@ impl Device {
         if !is_lent(function) {
             return Err(crate::cap::CapError::Denied);
         }
-        super::pci_dma::lend(function.address(), memory)
+        super::pci_dma::lend(function.address(), guest, memory)
     }
 
     /// Write to the real configuration of a card that a guest has: two registers of Broadcom's Wi-Fi, and one of a graphics card.

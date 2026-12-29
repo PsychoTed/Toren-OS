@@ -54,11 +54,15 @@ are never committed to the repository.
 Write the image to a USB stick whole (Rufus in "DD image" mode, Balena Etcher, or `dd`) and boot
 from it (BIOS or UEFI; Secure Boot off, as for the normal ISO). The test saves its log on the
 stick (below), so one stick can go through many machines. The ISO runs the same test but cannot
-keep a log. Two boot entries:
+keep a log. Three boot entries:
 
 - **Toren OS hardware test**: the run below.
 - **Toren OS hardware test (USB off)**: the same without the USB host driver (`nousb`), for a
   machine where the first entry stops at USB.
+- **Toren OS speed of the threads of a core**: measures for about half a minute what each way to use the two threads of a core
+  costs ([ADR-0075](adr/0075-the-threads-of-a-core.md)), and shows it. Photograph the screen: it saves no log. The lines with `%`
+  matter, where `shared` (no protection) is 100. A computer with one thread per core has nothing to measure and says so. A processor that
+  leaks between them is unprotected while it is measured.
 
 ## What it runs
 
