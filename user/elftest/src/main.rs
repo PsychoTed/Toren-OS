@@ -53,6 +53,7 @@ const SYS_MEM_MAP: u64 = 4;
 const SYS_RANDOM_FILL: u64 = 36;
 const SYS_MEM_READ_ONLY: u64 = 48;
 const SYS_MEM_PROTECT: u64 = 50;
+const SYS_PROTECTION_SET: u64 = 65;
 const SYS_THREAD_CREATE: u64 = 6;
 const SYS_CLOCK: u64 = 7;
 const SYS_THREAD_EXIT: u64 = 8;
@@ -727,6 +728,21 @@ extern "C" fn start(startup: *const u8) -> ! {
                 fail(61, b"boot-file");
             }
             exit(0);
+        }
+        if &e[..len] == b"protection" {
+            let handle = u64::from(u32_at(e, 24));
+            let &[which, b' ', value] = args.strip_prefix(b"protection ").unwrap_or(b"") else { fail(150, b"arguments") };
+            for (which, value, more) in [(0, 1, 0), (3, 1, 0), (1, 0, 0), (1, 5, 0), (2, 0, 0), (2, 3, 0), (1, 3, 1), (2, 1, 1)] {
+                if syscall5(SYS_PROTECTION_SET, handle, which, value, more, 0) != (INVALID_ARGUMENT, 0) {
+                    fail(151, b"bad protection accepted");
+                }
+            }
+            let (status, info) = syscall(SYS_CAP_INFO, handle, 0, 0);
+            if status != 0 || (info >> 40) & 0xff != 18 || syscall(SYS_PROTECTION_SET, handle + 1, 1, 4).0 == 0 {
+                fail(152, b"protection without the right");
+            }
+            // The kernel's test looks at what holds now.
+            exit(syscall(SYS_PROTECTION_SET, handle, (which - b'0').into(), (value - b'0').into()).0);
         }
         if &e[..len] == b"new-code" {
             let right = u64::from(u32_at(e, 24));

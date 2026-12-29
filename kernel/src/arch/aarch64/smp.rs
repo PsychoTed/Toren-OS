@@ -293,8 +293,8 @@ pub fn present_count() -> usize {
     PRESENT.load(Ordering::Relaxed) as usize
 }
 
-/// There is none to turn off.
-pub fn turn_off_barrier() {}
+/// There is none.
+pub fn want_barrier(_on: bool) {}
 
 pub fn barrier_unwanted() -> bool {
     false
