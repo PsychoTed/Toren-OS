@@ -326,10 +326,12 @@ None was tried on a real computer yet. They warn that there is no session bus (D
 
 It has what a program needs for ordinary windows with pictures in shared memory: `wl_compositor`, `wl_shm`, `wl_output`, `wl_seat` (mouse and keyboard), `wl_subcompositor` (parts of a window with pictures of their own), `wl_data_device_manager` (the clipboard),
 `xdg_wm_base`, `zwp_relative_pointer_manager_v1`, `zwp_pointer_constraints_v1`, `wp_viewporter` (a part of a picture, or a picture in another size), `zxdg_decoration_manager_v1` and, for GTK, the older `org_kde_kwin_server_decoration_manager`. The frame around a window is always Toren's
-([ADR-0024](adr/0024-window-decorations.md)), and so is the title bar if the program does not ask to draw it. Missing, roughly in the order in which programs need it:
+([ADR-0024](adr/0024-window-decorations.md)), and so is the title bar if the program does not ask to draw it. Missing are
+dragging between programs, and what is only selected and pasted with the middle button (`zwp_primary_selection_device_manager_v1`).
 
-* dragging between programs, and what is only selected and pasted with the middle button (`zwp_primary_selection_device_manager_v1`),
-* pictures from the graphics card.
+When programs have a graphics card, they also find `zwp_linux_dmabuf_v1` (version 4), to pass on the pictures that the card drew without a copy of their own. Only
+rows of 32-bit pixels are offered, because the host reads the pictures with the CPU, as those in shared memory. Tried on Linux on 2026-12-29: `vkcube`, drawn through Mesa's
+driver Venus, was right. On Toren there is no such card yet, so programs do not see it.
 
 Programs for X11 would need Xwayland on top of that.
 

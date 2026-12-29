@@ -20,6 +20,7 @@ pub const SCREEN: Screen = Screen {
     millimetres: (508, 286),
     refresh: 60_000,
     scale: 1,
+    card: None,
 };
 
 /// Memory of a program, mapped here for reading.
@@ -128,15 +129,14 @@ impl Host for Windows {
         Some(Mapped { file, address, len })
     }
 
-    fn text_file(&mut self, text: &str) -> Option<OwnedFd> {
+    fn new_file(&mut self, data: &[u8]) -> Option<OwnedFd> {
         // SAFETY: the name ends with a zero, and the descriptor is new.
         let mut file = unsafe {
             let fd = libc::memfd_create(c"text".as_ptr(), libc::MFD_CLOEXEC);
             assert!(fd >= 0);
             File::from_raw_fd(fd)
         };
-        file.write_all(text.as_bytes()).unwrap();
-        file.write_all(&[0]).unwrap();
+        file.write_all(data).unwrap();
         Some(file.into())
     }
 
