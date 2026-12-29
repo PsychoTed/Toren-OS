@@ -66,10 +66,10 @@ Not a decided order, only what is missing for somebody who wants to use Toren ev
 
 * **The browser and SMT.** The table below requires protection between two threads of a core before a browser runs foreign code (DOS-267,
   [#858](https://github.com/PsychoTed/Toren-OS/issues/858)). Nothing of it is built, but Chromium runs, and the app library
-  lets the user install browsers. Either the protection comes next, or the requirement changes to a warning.
-* **The kernel's size.** 756 KiB on `main` (CI, 2026-12-28), over the soft limit of 512 and 12 KiB below the hard limit of 768
-  (`tests/budget.txt`). The review of its size freed 84 KiB on 2026-12-25, and the IOMMU, lent devices and sound have used them since. The next larger
-  kernel change needs either space or a decision.
+  lets the user install browsers. The protection comes next (decided by John 2026-12-29). Until then browsers run without it.
+* **The kernel's size.** 756 KiB on `main` (CI, 2026-12-28), over the soft limit of 512. The hard limit was raised from 768 to 850 KiB for now
+  (decided by John 2026-12-29, `tests/budget.txt`), so there are 94 KiB left. The review of its size freed 84 KiB on 2026-12-25, and the IOMMU, lent
+  devices and sound have used them since.
 * **Decisions still marked as proposals.** Many ADRs whose code is on `main` still say "Proposal" ([list](adr/README.md)).
 
 ## Kernel track
