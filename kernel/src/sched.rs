@@ -27,7 +27,7 @@
 //!
 //! **Regler** (se också `sync` och ARCHITECTURE.md, Synkronisering):
 //! - Låsordning: `G.lock` först. Med `G.lock` taget tas inga andra lås, och
-//!   ingenting allokeras (DOS-011): trådtabellen har `MAX_THREADS` platser
+//!   ingenting allokeras (DOS-011): trådtabellen har [`limit`] platser
 //!   och allokeras en gång i `init`.
 //! - Stackar (sidtabeller, sidallokatorn) frigörs aldrig inne i
 //!   schemaläggningen, utan i `reap` med avbrott påslagna, och bara för en
@@ -56,13 +56,14 @@ use crate::mm;
 use crate::sync;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicPtr, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 
 /// Stackstorlek för kärntrådar (sidor à 4 KiB).
 pub const STACK_PAGES: u64 = 4;
 const MAX_CPUS: usize = sync::MAX_CPUS;
-/// Högst så många trådar samtidigt.
-pub const MAX_THREADS: usize = 512;
+/// How many threads there can be at once, on a computer with little and with much memory ([`limit`]).
+const FEWEST: usize = 512;
+pub const MOST: usize = 8192;
 /// Places that ordinary programs cannot take, so that Toren's own services and the kernel can always start a
 /// thread, whatever the programs do.
 pub const RESERVED: usize = 64;
@@ -126,7 +127,7 @@ impl State {
 pub enum SpawnError {
     /// Ingen stack (se `mm::stack::StackError`).
     Stack(mm::stack::StackError),
-    /// Trådtabellen är full (`MAX_THREADS`).
+    /// Trådtabellen är full ([`limit`]).
     TooManyThreads,
     /// Heapen räckte inte till trådens closure (DOS-033).
     NoMemory,
@@ -244,7 +245,7 @@ impl Thread {
 }
 
 struct Sched {
-    /// `MAX_THREADS` places, allocated once in `init`. A thread is in a box of its own, so its `rsp` field
+    /// [`limit`] places, allocated once in `init`. A thread is in a box of its own, so its `rsp` field
     /// stays where it is during a switch, and a place without a thread costs only a pointer.
     slots: Vec<Option<Box<Thread>>>,
     /// The places after the last used one are empty: the searches (with the lock, interrupts off) end here.
@@ -257,7 +258,7 @@ struct Sched {
     /// Not later than the first of those.
     next_until: u64,
     /// The threads that are ready, without the idle threads. One can still be `on_cpu`.
-    ready: [u64; MAX_THREADS / 64],
+    ready: Vec<u64>,
     /// How many threads are urgent: without any, nothing looks for them.
     urgent: usize,
     /// How many threads there are, and how many of them are dead.
@@ -301,7 +302,7 @@ static G: Global = Global {
         ids: Vec::new(),
         until: Vec::new(),
         next_until: u64::MAX,
-        ready: [0; MAX_THREADS / 64],
+        ready: Vec::new(),
         urgent: 0,
         count: 0,
         dead: 0,
@@ -405,6 +406,7 @@ impl Sched {
         self.dead -= usize::from(t.state == State::Dead);
         self.urgent -= usize::from(t.urgent.is_some());
         self.count -= 1;
+        count_in_family(&t, -1);
         self.ids[i] = FREE;
         self.until[i] = u64::MAX;
         self.ready[i / 64] &= !(1 << (i % 64));
@@ -421,12 +423,13 @@ impl Sched {
     /// Lägg in en tråd på en ledig plats. Ingen allokering.
     fn insert(&mut self, mut t: Box<Thread>) -> Result<(u64, usize), Box<Thread>> {
         let ordinary = t.process.as_ref().is_some_and(|p| p.account() == mm::frame::Account::Apps);
-        if ordinary && self.count >= MAX_THREADS - RESERVED {
+        if ordinary && !has_room(self.slots.len(), self.count, family(&t)) {
             return Err(t);
         }
         let Some(i) = self.ids.iter().position(|&id| id == FREE) else { return Err(t) };
         self.used = self.used.max(i + 1);
         self.count += 1;
+        count_in_family(&t, 1);
         t.id = self.next_id;
         self.next_id += 1;
         let (id, state) = (t.id, t.state);
@@ -437,19 +440,81 @@ impl Sched {
     }
 }
 
+/// How many threads there are in the process of `t` and its copies.
+/// Whether a program can have one more thread, with `places` in the table and `count` of them used, `family` by itself and its copies.
+/// One cannot take them all: with a quarter left the user can still start another, such as the one that ends it.
+const fn has_room(places: usize, count: usize, family: usize) -> bool {
+    let places = places - RESERVED;
+    count < places && family < places * 3 / 4
+}
+
+const _: () = {
+    assert!(has_room(FEWEST, 447, 335) && !has_room(FEWEST, 448, 0) && !has_room(FEWEST, 336, 336));
+    assert!(has_room(MOST, 8127, 6095) && !has_room(MOST, 8128, 0) && !has_room(MOST, 6096, 6096));
+};
+
+fn family(t: &Thread) -> usize {
+    t.process.as_ref().map_or(0, |p| p.family.load(Ordering::Relaxed) as usize)
+}
+
+/// Behind the scheduler's lock: a thread counts as long as it has its place.
+fn count_in_family(t: &Thread, change: i32) {
+    if let Some(p) = &t.process {
+        p.family.fetch_add(change, Ordering::Relaxed);
+    }
+}
+
+/// How many threads there can be at once: one for each MiB of memory, so that their stacks never take more than a
+/// sixtieth of it, but between [`FEWEST`] and [`MOST`]. A web browser alone can have several hundred. It never changes after `init`.
+pub fn limit() -> usize {
+    with(|s, _| s.slots.len())
+}
+
+/// One `T` for each place in the table, by its number. Allocated in `init`, since how many there are depends on the computer.
+pub struct PerPlace<T> {
+    first: AtomicPtr<T>,
+    /// 0 until `init`, and written after `first`.
+    len: AtomicUsize,
+}
+
+impl<T: Sync> PerPlace<T> {
+    pub const fn new() -> PerPlace<T> {
+        PerPlace { first: AtomicPtr::new(core::ptr::null_mut()), len: AtomicUsize::new(0) }
+    }
+
+    /// Once, before the second thread.
+    fn init(&self, places: usize, new: impl FnMut() -> T) {
+        let mut all = Vec::with_capacity(places);
+        all.resize_with(places, new);
+        self.first.store(all.leak().as_mut_ptr(), Ordering::Relaxed);
+        self.len.store(places, Ordering::Release);
+    }
+
+    pub fn at(&self, slot: u16) -> &T {
+        assert!((slot as usize) < self.len.load(Ordering::Acquire), "no such place");
+        // SAFETY: `init` stored a slice with `len` elements, which nothing frees or borrows for writing.
+        unsafe { &*self.first.load(Ordering::Relaxed).add(slot as usize) }
+    }
+}
+
 /// Starta schemaläggaren på BSP: den nuvarande tråden blir "main" (på
 /// kärnans stack om `main_stack_pages` sidor), och en tomgångstråd skapas.
 pub fn init(main_stack_pages: u64) {
     // Hela tabellen allokeras här, med avbrott påslagna.
-    let mut slots = Vec::with_capacity(MAX_THREADS);
-    slots.resize_with(MAX_THREADS, || None);
-    let (ids, until) = (alloc::vec![FREE; MAX_THREADS], alloc::vec![u64::MAX; MAX_THREADS]);
+    let mib = (mm::frame::stats().0 >> 8) as usize;
+    let places = mib.clamp(FEWEST, MOST).next_multiple_of(64);
+    let mut slots = Vec::with_capacity(places);
+    slots.resize_with(places, || None);
+    let (ids, until, ready) = (alloc::vec![FREE; places], alloc::vec![u64::MAX; places], alloc::vec![0; places / 64]);
+    NEXT.init(places, || AtomicU16::new(0));
+    crate::ipc::QUEUED.init(places, crate::ipc::Queued::none);
     let mut main = Box::new(Thread::new("main", State::Running));
     main.stack_pages = main_stack_pages;
     with(|s, c| {
         s.slots = slots;
         s.ids = ids;
         s.until = until;
+        s.ready = ready;
         let (_, i) = s.insert(main).ok().expect("empty table");
         c[arch::cpu_index()].current = i;
     });
@@ -908,7 +973,7 @@ pub struct Waiters {
 }
 
 /// The place after this one in the list that it is in, or `END`. Behind that list's lock.
-static NEXT: [AtomicU16; MAX_THREADS] = [const { AtomicU16::new(0) }; MAX_THREADS];
+static NEXT: PerPlace<AtomicU16> = PerPlace::new();
 const END: u16 = u16::MAX;
 
 impl Waiters {
@@ -928,7 +993,7 @@ impl Waiters {
                 return Some(before);
             }
             before = Some(at);
-            at = NEXT[at as usize].load(Ordering::Relaxed);
+            at = NEXT.at(at).load(Ordering::Relaxed);
         }
         None
     }
@@ -937,7 +1002,7 @@ impl Waiters {
     pub fn add_current(&mut self) {
         let slot = current_slot();
         if self.before(slot).is_none() {
-            NEXT[slot as usize].store(self.first, Ordering::Relaxed);
+            NEXT.at(slot).store(self.first, Ordering::Relaxed);
             self.first = slot;
         }
     }
@@ -945,9 +1010,9 @@ impl Waiters {
     pub fn remove_current(&mut self) {
         let slot = current_slot();
         if let Some(before) = self.before(slot) {
-            let next = NEXT[slot as usize].load(Ordering::Relaxed);
+            let next = NEXT.at(slot).load(Ordering::Relaxed);
             match before {
-                Some(before) => NEXT[before as usize].store(next, Ordering::Relaxed),
+                Some(before) => NEXT.at(before).store(next, Ordering::Relaxed),
                 None => self.first = next,
             }
         }
@@ -957,10 +1022,10 @@ impl Waiters {
     pub fn wake_all(&mut self) {
         let mut at = core::mem::replace(&mut self.first, END);
         while at != END {
-            let slot = at as usize;
+            let slot = at;
             // Before the wake: a thread that is awake may add itself again, but only once this lock is free.
-            at = NEXT[slot].load(Ordering::Relaxed);
-            wake_slot(slot);
+            at = NEXT.at(slot).load(Ordering::Relaxed);
+            wake_slot(slot as usize);
         }
     }
 }
@@ -1577,7 +1642,7 @@ pub struct Info {
 
 pub fn list() -> Vec<Info> {
     // Allokera före den låsta delen, plats för alla (DOS-011).
-    let mut out = Vec::with_capacity(MAX_THREADS);
+    let mut out = Vec::with_capacity(limit());
     with(|s, _| {
         for t in s.live().iter().flatten() {
             out.push(Info { id: t.id, pid: t.process.as_ref().map_or(0, |p| p.id), name: t.name, state: t.state, ticks: t.ticks, stack_kib: t.stack_pages * 4, cpu: t.cpu });
@@ -1591,7 +1656,7 @@ pub fn list() -> Vec<Info> {
 /// is reserved first, DOS-011) and deduplicated outside it; dropping the
 /// last one, if the process ends meanwhile, also happens outside it.
 pub fn processes() -> Vec<alloc::sync::Arc<crate::process::Process>> {
-    let mut out = Vec::with_capacity(MAX_THREADS);
+    let mut out = Vec::with_capacity(limit());
     with(|s, _| {
         for t in s.live().iter().flatten() {
             if let Some(p) = &t.process {
