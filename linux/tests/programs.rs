@@ -320,7 +320,8 @@ fn compare_in(folder: &Folder, path: &Path, args: &[&str], input: &[u8]) -> Fini
     };
     let (mut tree, node) = folder.tree();
     install(&mut tree, path);
-    let (ours, mut tree) = host::run(program, user(), input, tree).expect("load the program");
+    let (ours, mut tree) =
+        host::run(program, user(), input, tree, false).expect("load the program");
     let theirs = native(path, args, input, &folder.path);
     let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
     let lines = |b: &[u8]| text(b).lines().map(String::from).collect::<Vec<_>>();
@@ -620,6 +621,11 @@ fn has_namespaces() -> bool {
 
 /// What the program prints with this library, also where Linux would not let it.
 fn answers(program: &Path, args: &[&str]) -> String {
+    answers_with(program, args, false)
+}
+
+/// The same, with a graphics card or without one.
+fn answers_with(program: &Path, args: &[&str], card: bool) -> String {
     let file = fs::read(program).unwrap();
     let test = std::thread::current().name().unwrap().to_owned();
     let folder = Folder::new(&test);
@@ -637,9 +643,10 @@ fn answers(program: &Path, args: &[&str]) -> String {
         env: &[],
         folder: b"/",
     };
-    let (ours, _) = host::run(asked, user(), b"", tree).unwrap();
+    let (ours, _) = host::run(asked, user(), b"", tree, card).unwrap();
     let text = String::from_utf8(ours.stdout).unwrap();
-    assert_eq!(ours.status, Some(0), "{text}");
+    let errors = String::from_utf8_lossy(&ours.stderr);
+    assert_eq!(ours.status, Some(0), "{text}{errors}");
     text
 }
 
@@ -722,6 +729,15 @@ fn files_in_memory() {
     for linked in [Linked::Static, Linked::Dynamic] {
         let ours = compare(compile("memfd", linked), &[], b"");
         assert_eq!(ours.status, Some(0));
+    }
+}
+
+/// This computer may have none, or another.
+#[test]
+fn a_graphics_card() {
+    for linked in [Linked::Static, Linked::Dynamic] {
+        let program = compile("card", linked);
+        assert_eq!(answers_with(&program, &[], true), "done\n");
     }
 }
 
@@ -894,7 +910,7 @@ fn programs_that_cannot_start() {
             env: &[],
             folder: folder.as_bytes(),
         };
-        host::run(program, 1000, b"", host::no_files()).map(|_| ())
+        host::run(program, 1000, b"", host::no_files(), false).map(|_| ())
     };
     let dynamic = fs::read("/proc/self/exe").unwrap();
     assert_eq!(load(&dynamic, "/"), Err(LoadError::Interpreter));
@@ -1235,7 +1251,7 @@ fn wine() {
         env: &[],
         folder: f.path.as_os_str().as_bytes(),
     };
-    let (ours, _) = host::run(start, user(), b"", f.tree().0).expect("load the program");
+    let (ours, _) = host::run(start, user(), b"", f.tree().0, false).expect("load the program");
     let theirs = native(busybox, &args, b"", &f.path);
     let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
     assert_eq!(

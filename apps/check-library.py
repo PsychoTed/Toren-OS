@@ -9,7 +9,7 @@ the internet, and trusts the key of the repository in user/toren-flatpak/tests. 
 1. The window fetches the list and the apps' pictures by itself. A search finds the app by a word of its description, and the server hears nothing
    of it.
 2. The page says who publishes the app and what it asks for. The app is installed.
-3. After a restart the app is installed, and the list is shown without a question to the server.
+3. After a restart the app is installed, and the list is shown without a question to the server. It starts from the Apps menu.
 4. The server gets a newer version of the app. The window says so when the user updates the list, and fetches it. The app is
    removed.
 
@@ -120,6 +120,10 @@ def check(iso, pictures=None):
             assert Flathub.asked == before, Flathub.asked[len(before):]
             print("library: still there after a restart, without a question to anybody")
             toren.key("esc")
+            # It asks for the user's files, so it gets a folder in Downloads.
+            mark = toren.start_installed("org.example.Hello")
+            toren.wait_serial(b"bytes from the bus: ", after=mark)
+            print("library: the app starts from the menu")
             Flathub.has_newer = True
             click(toren, "Update the list")
             shows(toren, f"{APP}, Newer version")

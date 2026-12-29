@@ -4,6 +4,7 @@
 //! the program; the names follow the Linux manual pages, which are the specification.
 
 use crate::file_calls::fill;
+use crate::files::Object;
 use crate::layout::{self, bytes, words};
 use crate::memory::{Access, CHUNK, Place, SharedFile, Unloaded};
 use crate::{Clock, Errno, Files, Host, HostError, Process, Processes, Protection};
@@ -141,11 +142,6 @@ impl Process {
             return Err(Errno::EINVAL);
         }
         let access = protection(prot, self.config.faults)?;
-        let file = if flags & raw::MAP_ANONYMOUS != 0 {
-            None
-        } else {
-            Some(self.mapped_file(fd)?)
-        };
         let place = if flags & raw::MAP_FIXED_NOREPLACE != 0 {
             Place::Free(addr)
         } else if flags & raw::MAP_FIXED != 0 {
@@ -154,6 +150,21 @@ impl Process {
             Place::Any(addr)
         };
         let shared = flags & raw::MAP_TYPE != raw::MAP_PRIVATE;
+        if flags & raw::MAP_ANONYMOUS == 0
+            && let Object::Card(card) = self.files.get(fd)?.object
+        {
+            return match access.only() {
+                Some(prot) if shared && prot != Protection::ReadExecute => {
+                    self.map_card(host, card, place, [len, offset], prot)
+                }
+                _ => Err(Errno::EINVAL),
+            };
+        }
+        let file = if flags & raw::MAP_ANONYMOUS != 0 {
+            None
+        } else {
+            Some(self.mapped_file(fd)?)
+        };
         let Some((node, writable)) = file else {
             if shared {
                 return self.map_shared_memory(host, place, len, access);

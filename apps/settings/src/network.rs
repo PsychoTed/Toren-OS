@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The page Network: whether Toren uses a network card that this computer cannot fully shield (ADR-0067, the
-//! amendment). The log worker saves it, since this app may not, and the kernel reads it at the next start.
+//! amendment). The kernel reads it at the next start. The page Security has the same choice among the others.
 
-use crate::appearance::{Msg as PageMsg, Status, Worker};
+use crate::appearance::{Msg as PageMsg, Worker};
 use crate::ids;
-use alloc::boxed::Box;
-use alloc::string::String;
+use crate::protections::{Protections, Wishes};
 use alloc::vec;
 use alloc::vec::Vec;
 use toren_gui::app::{Align, Element, Length, Role, Text, checkbox, label};
@@ -17,62 +16,30 @@ pub enum Msg {
     /// The user opened the page.
     Open,
     Use(NetworkCards),
+    Tick,
 }
 
 pub struct Network<W> {
-    worker: W,
-    read: Box<dyn Fn() -> Option<NetworkCards>>,
-    /// `None` without an answer from the settings service.
-    cards: Option<NetworkCards>,
-    busy: bool,
-    pub status: Status,
+    pub wishes: Wishes<W>,
 }
 
 impl<W: Worker<Request, Option<Answer>>> Network<W> {
-    pub fn new(worker: W, read: impl Fn() -> Option<NetworkCards> + 'static) -> Self {
-        Self {
-            worker,
-            read: Box::new(read),
-            cards: None,
-            busy: false,
-            status: Status::None,
-        }
-    }
-
-    pub fn busy(&self) -> bool {
-        self.busy
+    pub fn new(wishes: Wishes<W>) -> Self {
+        Self { wishes }
     }
 
     pub fn update(&mut self, message: Msg) {
         match message {
-            Msg::Open => {
-                self.status = Status::None;
-                self.cards = (self.read)();
-            }
+            Msg::Open => self.wishes.open(),
             // The switch turns when the choice is saved, so a second press meanwhile would ask for the same.
-            Msg::Use(_) if self.busy => {}
+            Msg::Use(_) if self.wishes.busy() => {}
             Msg::Use(cards) => {
-                self.status = Status::None;
-                self.worker.start(Request::NetworkCards(cards));
-                self.busy = true;
+                if let Some(saved) = self.wishes.saved {
+                    self.wishes.ask(Protections { cards, ..saved });
+                }
             }
+            Msg::Tick => self.wishes.tick(),
         }
-    }
-
-    /// Look for the answer to the request that is running.
-    pub fn poll(&mut self) {
-        if !self.busy {
-            return;
-        }
-        let Some(answer) = self.worker.answer() else {
-            return;
-        };
-        self.busy = false;
-        self.cards = (self.read)();
-        self.status = match answer {
-            Some(Answer::Setting(true)) => Status::Good(ids::NETWORK_SAVED, String::new()),
-            _ => Status::Failed(ids::NETWORK_NOT_SAVED, String::new()),
-        };
     }
 
     pub fn view(&self) -> Vec<Element<'_, PageMsg>> {
@@ -81,9 +48,10 @@ impl<W: Worker<Request, Option<Answer>>> Network<W> {
                 .align(Align::Start)
                 .length(Length::Fixed(22 * lines))
         };
-        let used = self.cards == Some(NetworkCards::All);
+        let cards = self.wishes.saved.map(|saved| saved.cards);
+        let used = cards == Some(NetworkCards::All);
         let mut switch = checkbox(Text::id(ids::NETWORK_CARDS), used);
-        let other = match self.cards {
+        let other = match cards {
             Some(NetworkCards::All) => Some(NetworkCards::Shielded),
             Some(NetworkCards::Shielded) => Some(NetworkCards::All),
             _ => None,
@@ -97,7 +65,7 @@ impl<W: Worker<Request, Option<Answer>>> Network<W> {
             text(ids::NETWORK_RISK, 4).color(Role::TextDim),
             text(ids::NETWORK_OFF, 3).color(Role::TextDim),
         ];
-        if self.cards == Some(NetworkCards::Unknown) {
+        if cards == Some(NetworkCards::Unknown) {
             page.push(text(ids::NETWORK_NOT_INSTALLED, 3));
         }
         page

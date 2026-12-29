@@ -220,7 +220,7 @@ mod tests {
     /// The answer of our own bus and portal, a few bytes at a time.
     fn ask_portal(question: &Question, reply: Answer) -> (Question, Reply) {
         let mut bus = Bus::new([7; 16], 1000);
-        let mut portal = Portal::start(&mut bus);
+        let mut portal = Portal::start(&mut bus, Default::default());
         let program = bus.connect(2);
         let (mut asking, out) = Asking::new(question, 1000);
         for part in out.chunks(5) {

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use super::cards::AllCards;
 use super::confined;
 use super::direct::DirectPipe;
 use super::folders::{self, Folders, Tree};
@@ -64,6 +65,7 @@ pub struct Group<F, M: Memory> {
     pub(super) memories: Memories<M>,
     pub(super) folders: Folders,
     pub(super) pipes: PipeTable,
+    pub(super) cards: AllCards<M>,
     pub(super) programs: ProgramTable,
     terminal: Terminal,
     /// The process of each program that runs.
@@ -329,6 +331,12 @@ fn touches(call: &Call<'_>) -> Option<Touched> {
         | Call::CreatePipe { .. }
         | Call::CreateCounter { .. }
         | Call::CreateWatcher
+        | Call::OpenCard
+        | Call::CreateBlob { .. }
+        | Call::ImportBlob { .. }
+        | Call::CloseBlob { .. }
+        // Its fence is new, and what the card has done is noted when the host says so.
+        | Call::Submit { .. }
         | Call::Hold(_)
         | Call::Release(Hold::Node(_)) => None,
         Call::SetOpenState { open, .. } => Some(Touched::Flags(*open)),
@@ -400,6 +408,8 @@ pub(super) fn only_looks(call: &Call<'_>) -> bool {
             | Call::ThreadsEnded { .. }
             | Call::Seals { .. }
             | Call::Terminal
+            | Call::Capset { .. }
+            | Call::Blob { .. }
             | Call::AreReady { .. }
             | Call::WakeMe
             | Call::News
@@ -424,6 +434,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             memories: Memories::default(),
             folders: Folders::new(user),
             pipes: PipeTable::default(),
+            cards: AllCards::default(),
             programs: ProgramTable::new(pid, user),
             terminal: Terminal::default(),
             places: [(pid, 0)].into(),
@@ -786,7 +797,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             Call::Metadata { node } if is_in_memory(node) => tree.metadata(node).put(out),
             Call::ReadFile { file, offset, len } if is_in_memory(file) => {
                 let mut buf = piece(len);
-                put_read(tree.memories.read(file, offset, &mut buf), &buf, out);
+                put_read(tree.read(file, offset, &mut buf), &buf, out);
             }
             Call::WriteFile { file, offset, data } if is_in_memory(file) => {
                 tree.write(file, offset, data).put(out);
@@ -804,7 +815,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                 own.has(Hold::Open(open))?;
                 let mut buf = piece(len);
                 let position = &mut positions.state(open).position;
-                let read = tree.memories.read(file, *position, &mut buf);
+                let read = tree.read(file, *position, &mut buf);
                 *position = position.saturating_add(read.unwrap_or(0) as u64);
                 put_read(read, &buf, out);
             }
@@ -825,9 +836,11 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             }
             Call::Lookup { folder, name } => {
                 let found = match folders::enter(root, folder, name) {
-                    Some(node) => tree.metadata(node).map(|metadata| (node, metadata)),
-                    None if is_in_memory(folder) => tree.lookup(folder, name),
-                    None => return Ok(Some(call)),
+                    Some(node) if tree.folders.has(node) => {
+                        tree.metadata(node).map(|metadata| (node, metadata))
+                    }
+                    _ if is_in_memory(folder) => tree.lookup(folder, name),
+                    _ => return Ok(Some(call)),
                 };
                 found.put(out);
             }
@@ -1022,6 +1035,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                     Hold::Counter(counter) => pipes.hold_counter(counter),
                     Hold::Pair(pair, side) => pipes.hold_pair(pair, side),
                     Hold::Watcher(watcher) => files.open_files().hold_watcher(watcher),
+                    Hold::Card(card) => self.cards.hold(card),
                 }
                 own.add(hold);
             }
@@ -1211,6 +1225,54 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             Call::TakeRings { counter, now } => {
                 own.has(Hold::Counter(counter))?;
                 pipes.take_rings(counter, now).put(out);
+            }
+            Call::OpenCard => {
+                let card = self.cards.create();
+                card.iter().for_each(|card| own.add(Hold::Card(*card)));
+                card.put(out);
+            }
+            Call::Capset { card } => {
+                own.has(Hold::Card(card))?;
+                let capset = self.cards.capset(card);
+                capset.as_deref().map_err(|e| *e).put(out);
+            }
+            Call::CreateBlob { card, size, reader } => {
+                own.has(Hold::Card(card))?;
+                let memories = &mut self.memories;
+                let made = self
+                    .cards
+                    .create_blob(card, size, reader, process, memories);
+                made.put(out);
+            }
+            Call::ImportBlob { card, file } => {
+                own.has(Hold::Card(card))?;
+                own.has(Hold::Node(file))?;
+                let taken = self.cards.import_blob(card, file, &mut self.memories);
+                taken.put(out);
+            }
+            Call::Blob { card, blob } => {
+                own.has(Hold::Card(card))?;
+                self.cards.blob(card, blob).put(out);
+            }
+            Call::CloseBlob { card, blob } => {
+                own.has(Hold::Card(card))?;
+                let closed = self.cards.close_blob(card, blob);
+                closed.map(|node| self.release(Hold::Node(node))).put(out);
+            }
+            Call::Submit {
+                card,
+                timeline,
+                commands,
+                fence,
+            } => {
+                own.has(Hold::Card(card))?;
+                let sent = self.cards.submit(card, timeline, commands, fence, pipes);
+                if let Ok(Some(counter)) = sent {
+                    own.add(Hold::Counter(counter));
+                }
+                sent.put(out);
+                // It can have been done at once.
+                self.look_at_cards();
             }
             Call::Bind { address, flow } => {
                 if matches!(address, Address::Server(_)) {
@@ -1469,6 +1531,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             Hold::Counter(counter) => self.pipes.release_counter(counter),
             Hold::Pair(pair, side) => self.pipes.release_pair(pair, side),
             Hold::Watcher(watcher) => self.files.open_files().release_watcher(watcher),
+            Hold::Card(card) => self.release_card(card),
         }
     }
 

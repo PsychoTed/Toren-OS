@@ -127,9 +127,11 @@ See Synchronization below. Stacks for dead threads are freed outside scheduling,
 threads that are not running. The thread owns its stack (`KernelStack`, see MEMORY.md) and ownership is passed
 to `mm::stack::free` when reaped. `spawn` returns an error instead of panicking when there is no
 room for more stacks.
-* **The thread table is preallocated** (512 places, once at boot), so the scheduler never allocates
-with interrupts disabled. `spawn` returns `TooManyThreads` when full. Ordinary programs cannot take the last 64 places,
-so Toren's own services and the kernel can always start a thread.
+* **The thread table is preallocated** once at boot, so the scheduler never allocates
+with interrupts disabled. It has one place for each MiB of memory, at least 512 and at most 8,192, so that all stacks together never take more
+than a sixtieth of the memory. `spawn` returns `TooManyThreads` when full. Ordinary programs cannot take the last 64 places,
+so Toren's own services and the kernel can always start a thread. One program and its copies (`process_clone`), which is a whole Linux app,
+get at most three quarters of what programs have, so that one that never stops starting threads leaves room for others.
 * **Many threads cost only memory.** Next to the threads themselves the table has a bitmap of those that are ready, and the
 time of the first one that wakes by itself. So a switch and a timer tick do not go through the threads that wait. Threads
 that wait for the same thing are linked through their places in the table (`sched::Waiters`, `ipc::Queue`), so an endpoint
@@ -393,7 +395,7 @@ return stack buffer immediately after IBPB.
 
 **On by default, and the user may turn it off (John, 2026-12-29).** Without a choice the barrier runs on every CPU that has it, also where it is
 expensive (48 us per process switch on an AMD E2-9000e, DOS-209, [#475](https://github.com/PsychoTed/Toren-OS/issues/475)). `barrier = "off"` in
-`toren/boot.conf`, or `barrier=off` on the boot line, turns off both it and the fill of the return stack buffer from the next start, also between a program and a virtual machine. The boot line wins, so
+`toren/boot.conf`, or `barrier=off` on the boot line, turns off both it and the fill of the return stack buffer, also between a program and a virtual machine. `protection_set` ([ABI.md](ABI.md)) changes it while the computer runs. The boot line wins, so
 `barrier=on` there starts a computer with the barrier. Without it a program can steer what the next one on the CPU does speculatively, and learn
 from it (Spectre v2). `security` says when it is off. `VERW` and page table isolation below cannot be turned off. This replaces the decision of 2026-12-19, when there was no way to turn it off.
 

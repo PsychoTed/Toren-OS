@@ -254,7 +254,7 @@ granted objects and returns `PermissionDenied` elsewhere.
    powerbox runs); the results follow as events: zero or more `FileChosen` (each with one capability),
    then one `PickEnded { serial, reason }`. `RecentFiles` shows no dialog, so it needs no user input.
    The compositor records the launched app's instance ID and grant bits per window and keeps the open
-   picks (one per window, eight in all). The trusted window kind, the modal parent and the
+   picks (one per window; eight in all until ADR-0074). The trusted window kind, the modal parent and the
    compositor-to-powerbox transport move to step 4, where the powerbox exists to test them.
 4. **`powerbox`** (new user program) and **`toren-fs`** (L3 client crate). The per-app
    Permissions page (section 5) is drawn by `powerbox` too, opened from the compositor's title-bar

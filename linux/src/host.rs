@@ -3,7 +3,7 @@
 use crate::files::Open;
 use crate::shared::FileAccess;
 use crate::{
-    About, Info, Known, NetSocket, Network, Opened, Registers, SharedFile, Terminal, Timer,
+    About, Cards, Info, Known, NetSocket, Network, Opened, Registers, SharedFile, Terminal, Timer,
     Watcher, Watching,
 };
 use alloc::sync::Arc;
@@ -809,6 +809,10 @@ pub trait Host {
     fn processes(&mut self) -> &mut Self::Processes;
     /// Who watches the files.
     fn watching(&mut self) -> &mut dyn Watching;
+    /// `None` for a host that never has a graphics card.
+    fn cards(&mut self) -> Option<&mut dyn Cards> {
+        None
+    }
     /// `None` for a program without a network.
     fn network(&mut self) -> Option<&mut dyn Network> {
         None

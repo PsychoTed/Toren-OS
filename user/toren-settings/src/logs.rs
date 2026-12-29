@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Protocol 12: ask the log worker (`user/shell`, without a console) about the hardware log and to
 //! save the logs on a USB stick (ADR-0046), and to save the settings of the clock (ADR-0057), the
-//! language and the keyboard layout. No answer ever has a line of a log in it.
-use crate::{HardwareClock, Key, Keymap, Language, NetworkCards, Value, Zone};
+//! language and the keyboard layout. It asks for other protections likewise, and says what the kernel
+//! says about them. No answer ever has a line of a log in it.
+use crate::{Barrier, HardwareClock, Key, Keymap, Language, NetworkCards, Threads, Value, Zone};
 use libtoren::{
     Deadline, Endpoint, Error, Message,
     wire::{HEADER_SIZE, Packet, header},
@@ -17,7 +18,8 @@ const ZONE: u32 = 4;
 const HARDWARE_CLOCK: u32 = 5;
 const LANGUAGE: u32 = 6;
 const KEYMAP: u32 = 7;
-const NETWORK_CARDS: u32 = 8;
+const PROTECTION: u32 = 8;
+const SECURITY: u32 = 9;
 /// The longest file name.
 const NAME: usize = 160;
 /// Room for every request and reply.
@@ -40,8 +42,11 @@ pub enum Request {
     Language(Language),
     /// Save the keyboard layout.
     Keymap(Keymap),
-    /// Save which network cards are used from the next start.
-    NetworkCards(NetworkCards),
+    /// Save the protections from the next start. `Unknown` leaves one as it is. Less protection waits for the
+    /// user behind Ctrl+Alt+Del.
+    Protection(Threads, Barrier, NetworkCards),
+    /// What the kernel says about its protections.
+    Security,
 }
 
 impl Request {
@@ -63,8 +68,22 @@ impl Request {
                 Value::Keymap(keymap) => Some(Self::Keymap(keymap)),
                 _ => None,
             },
-            (NETWORK_CARDS, [1]) => Some(Self::NetworkCards(NetworkCards::All)),
-            (NETWORK_CARDS, [2]) => Some(Self::NetworkCards(NetworkCards::Shielded)),
+            (PROTECTION, [threads, barrier, cards]) => {
+                let value = |key: Key, raw: &u8| key.value((*raw).into());
+                match (
+                    value(Key::SecurityThreads, threads)?,
+                    value(Key::SecurityBarrier, barrier)?,
+                    value(Key::NetworkCards, cards)?,
+                ) {
+                    (
+                        Value::Threads(threads),
+                        Value::Barrier(barrier),
+                        Value::NetworkCards(cards),
+                    ) => Some(Self::Protection(threads, barrier, cards)),
+                    _ => None,
+                }
+            }
+            (SECURITY, []) => Some(Self::Security),
             _ => None,
         }
     }
@@ -78,7 +97,12 @@ impl Request {
             Self::HardwareClock(clock) => finish(buf, HARDWARE_CLOCK, &[clock as u8]),
             Self::Language(language) => finish(buf, LANGUAGE, &[language as u8]),
             Self::Keymap(keymap) => finish(buf, KEYMAP, &[keymap as u8]),
-            Self::NetworkCards(cards) => finish(buf, NETWORK_CARDS, &[cards as u8]),
+            Self::Protection(threads, barrier, cards) => finish(
+                buf,
+                PROTECTION,
+                &[threads as u8, barrier as u8, cards as u8],
+            ),
+            Self::Security => finish(buf, SECURITY, &[]),
         }
     }
 }
@@ -161,12 +185,28 @@ pub enum Answer {
     Save(Result<Name, Trouble>),
     /// Whether a setting of the clock, the language or the keyboard was saved.
     Setting(bool),
+    Protection(Protected),
+    /// `sys_info`'s bits (docs/ABI.md, `SECURITY`); `None`: the kernel did not say.
+    Security(Option<u32>),
+}
+
+/// What became of a wish for other protections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Protected {
+    No = 0,
+    Saved = 1,
+    /// It is less protection, and waits for the user.
+    Asks = 2,
 }
 
 impl Answer {
     fn write(&self, buf: &mut [u8; MESSAGE_BYTES]) -> Result<usize, Error> {
         match self {
             Self::Setting(saved) => finish(buf, ZONE, &[(*saved).into()]),
+            Self::Protection(what) => finish(buf, PROTECTION, &[*what as u8]),
+            Self::Security(None) => finish(buf, SECURITY, &[]),
+            Self::Security(Some(bits)) => finish(buf, SECURITY, &bits.to_le_bytes()),
             Self::State(on) => finish(buf, STATE, &[on.map_or(2, u8::from)]),
             Self::Turned { done, kept } => finish(buf, TURN, &[u8::from(*done), u8::from(*kept)]),
             Self::Save(Err(why)) => finish(buf, SAVE, &[1, *why as u8]),
@@ -187,6 +227,11 @@ impl Answer {
                 kept: *kept == 1,
             },
             (ZONE, [saved @ (0 | 1)]) => Self::Setting(*saved == 1),
+            (PROTECTION, [0]) => Self::Protection(Protected::No),
+            (PROTECTION, [1]) => Self::Protection(Protected::Saved),
+            (PROTECTION, [2]) => Self::Protection(Protected::Asks),
+            (SECURITY, []) => Self::Security(None),
+            (SECURITY, bits) => Self::Security(Some(u32::from_le_bytes(bits.try_into().ok()?))),
             (SAVE, [0, name @ ..]) => Self::Save(Ok(Name::new(name)?)),
             (SAVE, [1, why]) => Self::Save(Err(Trouble::from_number(*why))),
             _ => return None,
@@ -254,6 +299,9 @@ mod tests {
             answers.extend([false, true].map(|kept| Answer::Turned { done: on, kept }));
         }
         answers.push(Answer::State(None));
+        answers.push(Answer::Security(None));
+        answers.push(Answer::Security(Some(0x8000_0001)));
+        answers.extend([Protected::No, Protected::Saved, Protected::Asks].map(Answer::Protection));
         let mut buf = [0; MESSAGE_BYTES];
         for answer in answers {
             let len = answer.write(&mut buf).unwrap();
@@ -270,8 +318,9 @@ mod tests {
             Request::HardwareClock(HardwareClock::Local),
             Request::Language(Language::Swedish),
             Request::Keymap(Keymap::Us),
-            Request::NetworkCards(NetworkCards::All),
-            Request::NetworkCards(NetworkCards::Shielded),
+            Request::Protection(Threads::Shared, Barrier::Off, NetworkCards::Shielded),
+            Request::Protection(Threads::Unknown, Barrier::Unknown, NetworkCards::All),
+            Request::Security,
         ] {
             let len = request.write(&mut buf).unwrap();
             assert_eq!(Request::decode(&buf[..len]), Some(request));

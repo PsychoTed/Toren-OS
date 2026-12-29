@@ -159,7 +159,7 @@ pub fn this_cpu() -> &'static PerCpu {
 pub(crate) fn init_user_speculation() {
     let policy = cpu::user_speculation_policy();
     let local = this_cpu();
-    local.ibpb.store(policy.ibpb && !barrier_unwanted(), Ordering::Relaxed);
+    local.ibpb.store(policy.ibpb, Ordering::Relaxed);
     local.fill_rsb.store(policy.fill_rsb, Ordering::Relaxed);
     local.clear_user_buffers.store(policy.clear_buffers, Ordering::Relaxed);
 }
@@ -167,10 +167,10 @@ pub(crate) fn init_user_speculation() {
 /// The user has chosen speed before the barrier between programs (`barrier = "off"`).
 static BARRIER_UNWANTED: AtomicBool = AtomicBool::new(false);
 
-/// From now on no CPU issues the barrier (IBPB, and the fill of the return buffer that goes with it). Before the other CPUs start.
-pub fn turn_off_barrier() {
-    BARRIER_UNWANTED.store(true, Ordering::Relaxed);
-    init_user_speculation();
+/// Whether CPUs that have the barrier issue it (IBPB, and the fill of the return buffer that goes with it). Before the other CPUs
+/// start, or by `sched::set_barrier`.
+pub fn want_barrier(on: bool) {
+    BARRIER_UNWANTED.store(!on, Ordering::Relaxed);
 }
 
 pub fn barrier_unwanted() -> bool {
@@ -195,7 +195,7 @@ const _: () = {
 pub(crate) fn ibpb_cost() -> Option<(bool, u64)> {
     crate::sync::without_interrupts(|| {
         let local = this_cpu();
-        if !local.ibpb.load(Ordering::Relaxed) {
+        if !local.ibpb.load(Ordering::Relaxed) || barrier_unwanted() {
             return None;
         }
         let fill = local.fill_rsb.load(Ordering::Relaxed);
@@ -208,10 +208,10 @@ pub(crate) fn ibpb_cost() -> Option<(bool, u64)> {
 }
 
 /// Called by the scheduler with interrupts off. An intervening kernel or idle
-/// thread leaves the last user domain recorded on this CPU.
+/// thread leaves the last user domain recorded on this CPU. Under the scheduler's lock.
 pub(crate) fn switch_user_domain(pid: u64) {
     let local = this_cpu();
-    if local.ibpb.load(Ordering::Relaxed) {
+    if local.ibpb.load(Ordering::Relaxed) && !barrier_unwanted() {
         let previous = local.last_user.load(Ordering::Relaxed);
         if user_domain_changed(previous, pid) {
             cpu::ibpb(local.fill_rsb.load(Ordering::Relaxed));

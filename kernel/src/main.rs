@@ -173,7 +173,7 @@ extern "C" fn kmain2() -> ! {
         _ => None,
     };
     if early_setting(boot_option(cmdline, "barrier="), "barrier", on_off) == Some(false) {
-        arch::smp::turn_off_barrier();
+        arch::smp::want_barrier(false);
     }
     if let Some(how) = early_setting(boot_option(cmdline, "threads="), "threads", cpu::Threads::from_code) {
         sched::start_sharing(how);

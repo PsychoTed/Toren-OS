@@ -1409,6 +1409,57 @@ pub fn test_user_code() -> bool {
     ok & crate::sched::wait_threads(threads, 3000) & (crate::selftest::kept_frames() == kept)
 }
 
+/// Self-test of `protection_set` (ADR-0075), from a program: what is refused, then each choice, and that it holds. Without the
+/// right to send, and on a computer that lacks what is asked for, nothing changes.
+#[cfg(feature = "selftest")]
+pub fn test_user_protection() -> bool {
+    use crate::cap::rights;
+    use process::ExitStatus::Exited;
+    let Some(Target::Module(module)) = find_any("elftest") else { return false };
+    let kept = crate::selftest::kept_frames();
+    let threads = crate::sched::list().len();
+    let now = || (crate::sched::sharing() as u32, if crate::arch::security().barrier { 1 } else { 2 });
+    let start = now();
+    let security = crate::arch::security();
+    let run = |args: &str, right| {
+        let grant = Grant { name: "protection", object: Object::Protection, rights: right, under: None, flags: 0 };
+        start_image(Personality::Native, module.name.as_str(), module.bytes(), args, &[grant], &[], None).ok().and_then(|p| p.wait(20_000))
+    };
+    let mut ok = true;
+    for (args, which, value) in [
+        ("protection 1 1", 1, 1),
+        ("protection 1 2", 1, 2),
+        ("protection 1 4", 1, 4),
+        ("protection 1 3", 1, 3),
+        ("protection 2 2", 2, 2),
+        ("protection 2 1", 2, 1),
+    ] {
+        let has = if which == 1 { security.threads.known } else { security.has_barrier || value == 2 };
+        let before = now();
+        let status = run(args, rights::SEND);
+        let want = match (has, which) {
+            (false, _) => before,
+            (true, 1) => (value, before.1),
+            _ => (before.0, value),
+        };
+        let code = if has { crate::syscall::OK } else { crate::syscall::NOT_SUPPORTED } as u32;
+        if status != Some(Exited(code)) || now() != want {
+            crate::test::line(format_args!("user_protection {args:?} {status:?} {:?}, not {want:?}", now()));
+            ok = false;
+        }
+    }
+    // Every call that the program tries is refused then, so it ends at the first.
+    let before = now();
+    let mut status = None;
+    let out = crate::syscall::capture_debug_write(|| status = run("protection 1 4", rights::GRANT));
+    ok &= status == Some(Exited(151)) && !out.is_empty() && now() == before;
+    if let Some(how) = crate::cpu::Threads::from_number(start.0.into()) {
+        ok &= crate::sched::set_sharing(how);
+    }
+    crate::sched::set_barrier(start.1 == 1 || !security.has_barrier);
+    ok && now() == start && crate::sched::wait_threads(threads, 3000) && crate::selftest::kept_frames() == kept
+}
+
 /// Self-test of faults and interruptions that go to the program's runtime
 /// (`crate::upcall`): `elftest upcall check` goes through all kinds of faults and
 /// some hundred interruptions. The other cases end with a fault, and it must be
