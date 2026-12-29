@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! What one assigned device can reach (ADR-0062 section 2): page tables that only its IOMMU reads,
-//! and the addresses that the device sees. Pure logic: `tools/kernel-host-tests` runs the tests.
+//! and the addresses that the device sees. A virtual machine's own memory is described by the same kind of tables, for
+//! the CPU. Pure logic: `tools/kernel-host-tests` runs the tests.
 //!
 //! Intel: VT-d specification 5.20, sections 3.7 and 9.8 (second-stage tables, legacy mode). AMD:
 //! IOMMU specification 3.10, section 2.2.3.
 //!
-//! A domain only grows. Buffers go back all at once, when the device is detached and the IOMMU has
-//! confirmed it, so there is no way to take out a single page, and no such invalidation to get wrong.
+//! A driver's domain only grows: its buffers go back all at once, when the device is detached and the IOMMU has
+//! confirmed it. From a virtual machine memory is also taken while it runs ([`Domain::unmap`]). Then whoever reads the
+//! tables, a CPU or an IOMMU, may remember what was there, and a table that has become empty waits until that is forgotten.
 
 pub const PAGE: u64 = 4096;
 const ENTRIES: u64 = 512;
@@ -24,6 +26,11 @@ pub const WINDOW: core::ops::Range<u64> = 0x1000_0000..0xfe00_0000;
 pub enum Format {
     Intel,
     Amd,
+    /// A virtual machine's memory, for Intel's CPUs and AMD's.
+    #[cfg(feature = "hypervisor")]
+    Ept,
+    #[cfg(feature = "hypervisor")]
+    Npt,
 }
 
 impl Format {
@@ -33,22 +40,25 @@ impl Format {
         match self {
             Format::Intel => 0b11,
             Format::Amd => 0b11 << 61 | (level as u64) << 9 | 1,
+            // Reading, writing and code. A page says for itself which of them it allows.
+            #[cfg(feature = "hypervisor")]
+            Format::Ept | Format::Npt => 0b111,
         }
     }
 
-    /// For a page of 2 MiB. AMD needs no more than that no table follows.
+    /// What a page of 2 MiB has besides. AMD's IOMMU needs no more than that no table follows.
     const fn large(self) -> u64 {
-        self.entry(0) | match self {
-            Format::Intel => 1 << 7,
+        match self {
             Format::Amd => 0,
+            _ => 1 << 7,
         }
     }
 
     /// Does an entry in a table of `level` lead to another table?
     const fn is_table(self, entry: u64, level: u32) -> bool {
         level > 0 && match self {
-            Format::Intel => entry & 1 << 7 == 0,
             Format::Amd => entry & 0b111 << 9 != 0,
+            _ => entry & 1 << 7 == 0,
         }
     }
 }
@@ -89,13 +99,17 @@ pub struct Domain {
     large: bool,
     /// Where the search for the next buffer's address starts. Addresses are never used twice.
     next: u64,
+    /// The first of the tables that nothing leads to any more, or 0. Each begins with the address of the next, which as
+    /// an entry says that nothing is there.
+    #[cfg(feature = "hypervisor")]
+    unlinked: u64,
 }
 
 impl Domain {
     /// `levels` is 3 (39-bit addresses) or 4 (48-bit).
     pub fn new(memory: &mut impl Memory, format: Format, levels: u32, large: bool) -> Option<Domain> {
         debug_assert!(matches!(levels, 3 | 4));
-        Some(Domain { format, root: memory.page()?, levels, large, next: WINDOW.start })
+        Some(Domain { format, root: memory.page()?, levels, large, next: WINDOW.start, #[cfg(feature = "hypervisor")] unlinked: 0 })
     }
 
     /// The physical address of the top table.
@@ -127,9 +141,16 @@ impl Domain {
     }
 
     /// Let the device reach `bytes` at `phys` by the address `at`. All of it or, on an error,
-    /// nothing: every table is made before the first page can be reached. Only before the
-    /// domain is attached: some units would have to be told about more.
+    /// nothing: every table is made before the first page can be reached. Once the domain is attached, some units
+    /// have to be told.
     pub fn map(&mut self, memory: &mut impl Memory, at: u64, phys: u64, bytes: u64) -> Result<(), Error> {
+        self.map_as(memory, at, phys, bytes, self.format.entry(0), self.large)
+    }
+
+    /// As [`Self::map`], with what each entry has beside the address, and whether pages of 2 MiB may be used.
+    pub fn map_as(
+        &mut self, memory: &mut impl Memory, at: u64, phys: u64, bytes: u64, flags: u64, large: bool,
+    ) -> Result<(), Error> {
         let limit = 1u64 << (12 + 9 * self.levels);
         at.checked_add(bytes).filter(|&end| end <= limit).ok_or(Error::Range)?;
         let last = phys.checked_add(bytes).ok_or(Error::Range)?;
@@ -139,10 +160,10 @@ impl Domain {
         for write in [false, true] {
             let mut offset = 0;
             while offset < bytes {
-                let large = self.large && ((at + offset) | (phys + offset)).is_multiple_of(LARGE) && bytes - offset >= LARGE;
+                let large = large && ((at + offset) | (phys + offset)).is_multiple_of(LARGE) && bytes - offset >= LARGE;
                 let (entry, size) = self.leaf(memory, at + offset, large)?;
                 if write {
-                    memory.write(entry, (phys + offset) | if size == LARGE { self.format.large() } else { self.format.entry(0) });
+                    memory.write(entry, (phys + offset) | flags | if size == LARGE { self.format.large() } else { 0 });
                 } else if memory.read(entry) != 0 {
                     return Err(Error::Taken);
                 }
@@ -173,8 +194,56 @@ impl Domain {
         Ok((slot(table, at, 0), PAGE))
     }
 
+    /// Take what is mapped in a range away. Nothing there is fine too, but a page of 2 MiB must be in it as a whole. Whoever
+    /// reads the tables may go on using the pages, and the tables, until it has been made to forget them.
+    #[cfg(feature = "hypervisor")]
+    pub fn unmap(&mut self, memory: &mut impl Memory, at: u64, bytes: u64) {
+        let end = at + bytes;
+        let mut at = at;
+        while at < end {
+            // Down to the page, or to where there is nothing. The entries on the way, by the level of their table.
+            let mut way = [0; 4];
+            let (mut table, mut level) = (self.root, self.levels - 1);
+            let value = loop {
+                way[level as usize] = slot(table, at, level);
+                let value = memory.read(way[level as usize]);
+                if value == 0 || !self.format.is_table(value, level) {
+                    break value;
+                }
+                table = value & ADDRESS;
+                level -= 1;
+            };
+            if value != 0 {
+                memory.write(way[level as usize], 0);
+            }
+            let mut size = PAGE << (9 * level);
+            let next = (at | (size - 1)) + 1;
+            // Tables that this was the last of. The top one stays.
+            while level + 1 < self.levels && (next >= end || next.is_multiple_of(size * ENTRIES)) {
+                let table = way[level as usize] & !(PAGE - 1);
+                if (0..ENTRIES).any(|index| memory.read(table + index * 8) != 0) {
+                    break;
+                }
+                level += 1;
+                size *= ENTRIES;
+                memory.write(way[level as usize], 0);
+                memory.write(table, self.unlinked);
+                self.unlinked = table;
+            }
+            at = next;
+        }
+    }
+
+    /// The tables that [`Self::unmap`] has emptied so far, for [`free_unlinked`].
+    #[cfg(feature = "hypervisor")]
+    pub fn take_unlinked(&mut self) -> u64 {
+        core::mem::take(&mut self.unlinked)
+    }
+
     /// Give the tables back. Only after the IOMMU has confirmed that it does not use them.
     pub fn free(self, memory: &mut impl Memory) {
+        #[cfg(feature = "hypervisor")]
+        free_unlinked(memory, self.unlinked);
         fn table(memory: &mut impl Memory, format: Format, page: u64, level: u32) {
             if level > 0 {
                 for index in 0..ENTRIES {
@@ -187,6 +256,16 @@ impl Domain {
             memory.free(page);
         }
         table(memory, self.format, self.root, self.levels - 1);
+    }
+}
+
+/// Give back what [`Domain::take_unlinked`] answered, when nobody remembers it.
+#[cfg(feature = "hypervisor")]
+pub fn free_unlinked(memory: &mut impl Memory, mut table: u64) {
+    while table != 0 {
+        let next = memory.read(table);
+        memory.free(table);
+        table = next;
     }
 }
 
@@ -226,7 +305,7 @@ pub mod tests {
                     return None;
                 }
                 if level == 1 && !format.is_table(entry, level) {
-                    assert_eq!(entry & !(ADDRESS & !(LARGE - 1)), format.large(), "reserved bits");
+                    assert_eq!(entry & !(ADDRESS & !(LARGE - 1)), format.entry(0) | format.large(), "reserved bits");
                     return Some(entry & ADDRESS | at & (LARGE - PAGE) | at & 0xfff);
                 }
                 assert_eq!(entry & !ADDRESS, format.entry(level), "reserved bits");
@@ -377,6 +456,45 @@ pub mod tests {
             // Not aligned to each other: small ones.
             domain.map(&mut ram, 0x4000_0000, 0x1000_1000, LARGE).unwrap();
             assert_eq!(ram.walk(format, domain.root(), levels, 0x401f_f000), Some(0x1020_0000));
+            domain.free(&mut ram);
+            assert!(ram.pages.is_empty());
+        }
+    }
+
+    #[test]
+    fn what_is_taken_back_is_gone_and_the_rest_stays() {
+        for (format, levels) in [(Format::Intel, 3), (Format::Amd, 3), (Format::Ept, 4), (Format::Npt, 4)] {
+            let mut ram = Ram::new(100);
+            let mut domain = Domain::new(&mut ram, format, levels, true).unwrap();
+            domain.map(&mut ram, 0, 0x100_0000, 4 * PAGE).unwrap();
+            let low = ram.pages.len();
+            // In a GiB of its own: a page, two large ones, a page. Beside it, in the same lowest table, another.
+            let (at, phys, bytes) = ((8 << 30) + LARGE - PAGE, 0x7f_f000, 2 * LARGE + 2 * PAGE);
+            domain.map(&mut ram, at, phys, bytes).unwrap();
+            domain.map(&mut ram, at + bytes, 0x5000_0000, PAGE).unwrap();
+            let all = ram.pages.len();
+            domain.unmap(&mut ram, at, bytes);
+            // Whoever remembers the emptied table finds nothing in it, and it is not free yet.
+            assert_eq!(ram.pages.len(), all);
+            let gone = domain.take_unlinked();
+            assert_eq!(ram.pages[&gone].iter().filter(|&&entry| entry & 0b111 != 0).count(), 0);
+            free_unlinked(&mut ram, gone);
+            assert_eq!(ram.pages.len(), all - 1);
+            let first = (0..4).map(|page| (page * PAGE, 0x100_0000 + page * PAGE));
+            assert_eq!(reachable(&ram, &domain), first.clone().chain([(at + bytes, 0x5000_0000)]).collect::<Vec<_>>());
+            // A second time, with nothing there. Then the last one, and the tables above go too.
+            domain.unmap(&mut ram, at, bytes);
+            assert_eq!(domain.take_unlinked(), 0);
+            domain.unmap(&mut ram, at + bytes, PAGE);
+            let gone = domain.take_unlinked();
+            free_unlinked(&mut ram, gone);
+            assert_eq!((ram.pages.len(), reachable(&ram, &domain)), (low, first.collect()));
+            // Where small pages were, a large one fits again.
+            domain.map(&mut ram, 8 << 30, 0x4000_0000, 512 * LARGE).unwrap();
+            assert_eq!(ram.pages.len(), low + 1);
+            domain.unmap(&mut ram, 8 << 30, 512 * LARGE);
+            domain.unmap(&mut ram, 0, 4 * PAGE);
+            assert_eq!(reachable(&ram, &domain), []);
             domain.free(&mut ram);
             assert!(ram.pages.is_empty());
         }

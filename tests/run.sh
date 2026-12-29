@@ -777,7 +777,7 @@ run_case_once() {
             -device nvme-ns,bus=nvme-ctrl,nsid=2,drive=nvme-unused)
     fi
     # QEMU's teaching device, which copies to any address that it is told.
-    [[ "$name" = attack-* ]] && devices=(-device edu,dma_mask=0xffffffff)
+    [[ "$name" = attack-* ]] && devices=(-device edu,dma_mask=0x1fffffffff)
     if [[ "$name" = sdhci-driver ]]; then
         # A memory card of 4 MiB, which counts in bytes (tests/aarch64.sh has a large one).
         local scratch="$OUT/$name-disk.raw"

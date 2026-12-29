@@ -7,3 +7,8 @@ publish = false
 description = "Runs the unit tests of kernel modules that need no hardware on the build host"
 
 [workspace]
+
+# As in the kernel.
+[features]
+default = ["hypervisor"]
+hypervisor = []
