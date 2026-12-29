@@ -16,7 +16,7 @@ mod ring;
 use libtoren::{Deadline, Endpoint, Error, Notification, OwnedHandle};
 use link_device::{Connection, Peer, Terms};
 pub use protocol::Volume;
-pub use ring::{FRAMES, Frame, RATE};
+pub use ring::{FRAMES, Frame, RATE, SIGNAL};
 
 const TERMS: Terms = Terms {
     protocol: protocol::PROTOCOL,
@@ -32,17 +32,30 @@ pub struct Stream {
     writer: ring::Writer,
     connection: Connection,
     peer: Peer,
-    wake: OwnedHandle,
+    /// Its own, unless [`Stream::open_with`] got one.
+    _wake: Option<OwnedHandle>,
 }
 
 impl Stream {
     /// `windows`: two free ranges in [`libtoren::window`], 64 KiB each. Nothing else in the program may use them.
     /// `WouldBlock`: too many programs play already.
     pub fn open(service: Endpoint, windows: [u64; 2]) -> Result<Self, Error> {
-        let wake = Notification::create()?;
+        let own = Notification::create()?;
+        let mut stream = Self::open_with(service, windows, Notification(own.handle()))?;
+        stream._wake = Some(own);
+        Ok(stream)
+    }
+
+    /// For a program that waits for other things too: the service raises [`SIGNAL`] in `wake` when it has taken some. `wake`
+    /// must stay as long as this does.
+    pub fn open_with(
+        service: Endpoint,
+        windows: [u64; 2],
+        wake: Notification,
+    ) -> Result<Self, Error> {
         let peer = Peer {
             service,
-            wake: Notification(wake.handle()),
+            wake,
             windows,
             terms: TERMS,
         };
@@ -56,7 +69,7 @@ impl Stream {
             writer,
             connection,
             peer,
-            wake,
+            _wake: None,
         })
     }
 
@@ -80,7 +93,7 @@ impl Stream {
     /// Sleeps until the service has taken some. `PeerDead`: it has ended.
     pub fn wait(&self, until: Deadline) -> Result<(), Error> {
         self.signal()?;
-        Notification(self.wake.handle()).wait(until).map(|_| ())
+        self.peer.wake.wait(until).map(|_| ())
     }
 
     /// Nothing comes after what is written. It is played to its end when [`queued`](Self::queued) is 0.
@@ -106,6 +119,14 @@ fn ask(service: Endpoint, op: u32, payload: &[u8], reply: &mut [u8]) -> Result<u
     let mut buffer = [0; libtoren::wire::HEADER_SIZE + 8];
     let kind = (protocol::PROTOCOL, protocol::VERSION, op);
     toren_net::call(service, kind, payload, reply, &mut buffer)
+}
+
+/// A capability that may only play, for a program that the caller starts. The caller has to be allowed everything.
+pub fn player(service: Endpoint) -> Result<OwnedHandle, u32> {
+    let kind = (protocol::PROTOCOL, protocol::VERSION, protocol::PLAYER);
+    let mut buffer = [0; libtoren::wire::HEADER_SIZE];
+    let (_, player) = toren_net::call_with(service, kind, &[], None, &mut [], &mut buffer)?;
+    player.ok_or(toren_net::BROKEN)
 }
 
 /// How loud everything is, and whether there is something to play on. An error is one of [`protocol`]'s, or

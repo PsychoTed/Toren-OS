@@ -4,6 +4,7 @@
 /tfs/target
 /linux/target
 /linux/bus/target
+/linux/pulse/target
 /linux/wayland/target
 
 /gui/target

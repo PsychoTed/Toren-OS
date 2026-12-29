@@ -4,7 +4,7 @@ How a program's sound gets to the loudspeakers (ADR-0071). Read [DRIVER_VM.md](D
 has the sound controller, and for what was measured.
 
 **Today:** the images have the guest, the volume is set in the panel or with `sound`, and the app Music plays WAV and MP3 files. A computer whose sound controller
-cannot be lent is silent, and says so. Linux and Windows programs have no sound yet.
+cannot be lent is silent, and says so. Linux programs have sound, and Windows programs through Wine: tried in QEMU, not on a real computer yet.
 
 ```text
 program --+                                      +-- vm-host -- sound guest (Linux) -- controller
@@ -49,6 +49,8 @@ panel asks the service every five seconds, so it also shows what the shell has s
 The capability `sound` has a badge that says what its holder may do (`user/sound-protocol.rs`): play, set the volume, or everything (badge 0). The shell and the
 desktop have everything. An app whose manifest asks for `sound` may play, and not set the volume. A program with a badge has at most four streams of the sixteen.
 
+`PLAYER` makes a capability that may only play, for a program that the caller starts. The shell uses it for Linux programs.
+
 Nothing in Toren records sound, and the service has no way to ask for it.
 
 ## For programs
@@ -60,10 +62,42 @@ The crate `user/toren-audio` reads WAV files (8, 16, 24 and 32 bits, floating po
 It has no unsafe code and keeps only a small part of the file in memory. MP3 is decoded by `nanomp3-core`. What it does with a 125 second song, at 48 and at 44.1 kHz, agrees with
 ffmpeg to the rounding of a 16-bit sample. A file at 48 kHz with 16 bits goes through unchanged.
 
+## Linux and Windows programs
+
+Most programs for Linux can play through PulseAudio's library. Wine does, and for programs that use ALSA the Flatpak runtimes have a plugin that does.
+Toren answers as PulseAudio's server, with a library of its own (`linux/pulse`, crate `toren-pulse`), written from the protocol as programs use it and compared with
+a real server in its tests. None of PulseAudio's code is in it.
+
+```text
+Linux program --+
+Linux program --+-- the service that they share: linux/pulse --(one stream)-- sound-service
+           /run/flatpak/pulse/native
+```
+
+* The server runs in a thread of the service that the programs of one command or app share (`user/linux-runtime/src/target/sound.rs`), as the window server does.
+  The programs find it by `PULSE_SERVER`, and get no capability for it. They hear nothing of other apps, and cannot see that there are any.
+* It converts what they play to 48 kHz stereo, with whole numbers only: 8, 16, 24 and 32 bits, floating point, one to eight channels, up to 384 kHz. Noise from another rate is 75 dB below.
+* All streams of a command are one stream for Toren, which is there only while something plays. It is kept 60 ms ahead. With the 60 ms from there to the loudspeakers, which programs
+  are told, a video can keep its picture in step.
+* A program can set the volume of its own streams, not of the computer.
+* Without anything to play on, sound goes by the clock and is lost, so that a video goes on.
+* A `linux` command and a program that is started from Files can play. An installed app can if it says so (`sockets=pulseaudio`), as on Linux. Without the right, or without a sound service, there is no server.
+
+What a program finds missing: recording (there is no microphone, and no "monitor" of what others play), shared memory, compressed formats, choosing between loudspeakers, and PipeWire's
+and ALSA's own ways to the hardware.
+
 ## Tests
+
+`cargo test --manifest-path linux/pulse/Cargo.toml` asks this server and a real PulseAudio the same things, and has `paplay`, `aplay` and GStreamer play through it. It needs the packages
+`pulseaudio pulseaudio-utils alsa-utils libasound2-plugins gstreamer1.0-tools gstreamer1.0-pulseaudio gstreamer1.0-plugins-good`.
+
 
 ```text
 cargo test --locked --manifest-path user/Cargo.toml -p sound-service -p vm-host -p toren-audio
 ```
 
-`make test-sound-panel` uses the panel with the pointer and the keys, with `SCREENSHOTS=<directory>` for pictures. `make test-driver-vm-sound` plays through all of it in QEMU (`driver-vm-sound-play-iommu-intel`) and listens to the recording. `apps/check-music-player.py` plays files in Music on an ordinary image and listens in the same way.
+In QEMU without hardware help, programs that need many system calls for each piece of sound (mpv, Wine) play with gaps, because the emulated computer is too slow. `-icount shift=0,sleep=off`
+gives a fair clock instead, but it does not work with every program: QEMU 8.2 can then deliver an interrupt twice to the sound guest after one injection, the second time while the guest has
+interrupts off. The guest hangs and nothing plays. QEMU's log (`-d in_asm,int`) shows the two deliveries without a VM exit between them.
+
+`make test-sound-panel` uses the panel with the pointer and the keys, with `SCREENSHOTS=<directory>` for pictures. `make test-driver-vm-sound` plays through all of it in QEMU (`driver-vm-sound-play-iommu-intel`, and `driver-vm-sound-linux-iommu-intel` with `paplay` in an app) and listens to the recording. `apps/check-music-player.py` plays files in Music on an ordinary image and listens in the same way.

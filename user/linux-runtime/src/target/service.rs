@@ -15,7 +15,7 @@ use super::link::{
 };
 use super::lock::{Lock, new_notification};
 use super::memory::Object;
-use super::{PID, STACK_SIZE, USER, fail, heap, open_folders, threads, windows};
+use super::{PID, STACK_SIZE, USER, fail, heap, open_folders, sound, threads, windows};
 use crate::app;
 use crate::files::Disk;
 use alloc::collections::BTreeMap;
@@ -87,7 +87,7 @@ impl Place {
     }
 }
 
-/// For the threads of this process: this one, and the window server's (`windows.rs`).
+/// For the threads of this process: this one, and those that serve windows (`windows.rs`) and sound (`sound.rs`).
 pub static SERVICE: Lock<Service> = Lock::empty();
 
 pub struct Service {
@@ -97,6 +97,7 @@ pub struct Service {
     /// Raised for everything that is not a request.
     events: Notification,
     windows: WindowServer,
+    sound: SoundServer,
     /// Only for an installed app.
     bus: Option<AppBus>,
     /// So is this. Without it the user is not asked for files.
@@ -127,6 +128,16 @@ enum WindowServer {
     Runs(Notification),
 }
 
+/// The thread that plays programs' sound.
+enum SoundServer {
+    /// The programs may not play, or there is nothing to play on.
+    None,
+    /// The way to the sound service. No program has connected yet.
+    NotStarted(Endpoint),
+    /// What wakes it.
+    Runs(Notification),
+}
+
 /// What a request is answered with.
 struct Answer {
     op: u32,
@@ -135,8 +146,8 @@ struct Answer {
 }
 
 /// Of this process's capabilities, those that are not for programs' processes and files in memory: up to 4 for each of the
-/// desktop's 8 windows, 4 that have to be free to receive a request, and what the service itself has.
-const OWN_CAPABILITIES: usize = 48;
+/// desktop's 8 windows, 4 that have to be free to receive a request, 8 for the sound, and what the service itself has.
+const OWN_CAPABILITIES: usize = 56;
 /// How long the service waits when it could not receive a request, in nanoseconds.
 const AGAIN: u64 = 20_000_000;
 
@@ -169,6 +180,11 @@ pub fn run(startup: &Startup<'_>, requests: Handle) -> ! {
         Some(server) => WindowServer::NotStarted(server),
         None => WindowServer::None,
     };
+    let sound = startup.capability("sound").map(Endpoint);
+    let sound = match sound.filter(|_| group.serve(Server::Sound).is_ok()) {
+        Some(service) => SoundServer::NotStarted(service),
+        None => SoundServer::None,
+    };
     let mut random = [0; 16];
     let bus = match is_app && random_fill(&mut random).is_ok() {
         true => AppBus::start(&mut group, random).ok(),
@@ -187,6 +203,7 @@ pub fn run(startup: &Startup<'_>, requests: Handle) -> ! {
         requests,
         events,
         windows,
+        sound,
         bus,
         picks,
         watched: false,
@@ -555,6 +572,9 @@ impl Service {
         if self.group.has_news(Server::Windows) {
             self.wake_windows();
         }
+        if self.group.has_news(Server::Sound) {
+            self.wake_sound();
+        }
         if let Some(bus) = &mut self.bus {
             bus.serve(&mut self.group);
         }
@@ -639,6 +659,21 @@ impl Service {
         }
         if let WindowServer::Runs(events) = self.windows {
             let _ = events.signal(windows::PROGRAMS);
+        }
+    }
+
+    fn wake_sound(&mut self) {
+        if let SoundServer::NotStarted(service) = self.sound {
+            match sound::start(service) {
+                Ok(events) => self.sound = SoundServer::Runs(events),
+                // The program waits. The next change tries again.
+                Err(e) => {
+                    let _ = debug_write(&format!("linux: no sound server ({e:?})\n"));
+                }
+            }
+        }
+        if let SoundServer::Runs(events) = self.sound {
+            let _ = events.signal(sound::PROGRAMS);
         }
     }
 }

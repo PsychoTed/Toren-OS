@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """The sound guest plays on a sound controller that Toren lent it (ADR-0071), and Toren takes the controller back.
 
-    driver_vm_sound.py <QEMU monitor socket> <serial log> [play]
+    driver_vm_sound.py <QEMU monitor socket> <serial log> [play|linux]
 
-With `play` the shell plays through the sound service instead (docs/SOUND.md), and sets the volume.
+With `play` the shell plays through the sound service instead (docs/SOUND.md), and sets the volume. With `linux` it is
+the Linux program `paplay`, which uses PulseAudio, as an app that asks for sound and as one that does not.
 
 Exit status 0 if all is well; QEMU is stopped at the end in either case, in the orderly way that ends its recording. How late
 the guest was says nothing here: no hardware virtualization, and other tests beside it.
@@ -33,15 +34,21 @@ PLAYED = {
     "sound is turned off": r"Volume 100 %, off\n",
     "the guest rests after the tone": r"vm-host: sound rests: \d+ played, .*",
 }
-TYPED = ["sound", "sound 100", "sound 101", "sound test", "sound off"]
-KEYS = {" ": "spc", "\n": "ret"}
+LINUX = {what: PLAYED[what] for what in [
+    "the controller is lent", "the service has the controller", "the volume is set", "the guest rests after the tone"]} | {
+    "an app that does not ask for sound has none": r"Connection failure: Connection refused"}
+TYPED = {
+    "play": ["sound", "sound 100", "sound 101", "sound test", "sound off"],
+    "linux": ["sound 100", "apps run org.example.silent /app/tone.wav", "apps run org.example.loud /app/tone.wav"],
+}
+KEYS = {" ": "spc", "\n": "ret", ".": "dot", "/": "slash"}
 
 
-def type_all(monitor):
+def type_all(monitor, lines):
     """The service keeps what is played before Linux is ready."""
     with socket.socket(socket.AF_UNIX) as connection:
         connection.connect(monitor)
-        for line in TYPED:
+        for line in lines:
             for key in line + "\n":
                 connection.sendall(f"sendkey {KEYS.get(key, key)} 40\n".encode())
                 time.sleep(0.12)
@@ -50,9 +57,9 @@ def type_all(monitor):
 
 def main():
     monitor, log = sys.argv[1], Path(sys.argv[2])
-    play = sys.argv[3:] == ["play"]
-    wanted = PLAYED if play else WANTED
-    typed = not play
+    lines = TYPED.get(*sys.argv[3:]) if sys.argv[3:] else None
+    wanted = WANTED if lines is None else LINUX if sys.argv[3] == "linux" else PLAYED
+    typed = lines is None
     missing = wanted
     text = ""
     deadline = time.monotonic() + 100
@@ -61,7 +68,7 @@ def main():
         text = re.sub(rb"\x1b\[[0-9;]*m|\r", b"", log.read_bytes() if log.exists() else b"").decode(errors="replace")
         if not typed and re.search(PLAYED["the service has the controller"], text) and "toren:/>" in text:
             typed = True
-            type_all(monitor)
+            type_all(monitor, lines)
         missing = {what: line for what, line in wanted.items() if not re.search(line, text)}
     with socket.socket(socket.AF_UNIX) as connection:
         connection.connect(monitor)

@@ -138,7 +138,7 @@ fn judge(
         | Call::Rename { .. }
         // For all files.
         | Call::Sync
-        // Names of sockets, the window server and the bus.
+        // Names of sockets, the window server, the bus and the sound server.
         | Call::Bind { .. }
         | Call::Connect { .. }
         // Pseudoterminals, but for those that it holds.

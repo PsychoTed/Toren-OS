@@ -19,6 +19,10 @@ pub const HOME: &str = "home";
 /// The app's own folder in the user's Downloads, if it asked for that folder.
 pub const DOWNLOADS: &str = "downloads";
 
+/// What a program finds beside its files, in the number that the runtime gets: windows on the desktop, and sound.
+pub const HAS_WINDOWS: u64 = 1;
+pub const HAS_SOUND: u64 = 2;
+
 /// The capability for the folder with the `C:` that a new Windows program begins with. Only the runtime itself reads it.
 pub const WINDOWS: &str = "windows";
 /// The last file of a `C:` that is whole, beside it in Wine's folder [`PREFIX`]: for which version of Wine it was made.

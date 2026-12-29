@@ -1468,7 +1468,9 @@ dependencies = [
  "toren-bus",
  "toren-gui-proto",
  "toren-linux",
+ "toren-pulse",
  "toren-settings",
+ "toren-sound",
  "toren-wayland",
  "wine-look",
 ]
@@ -2676,6 +2678,10 @@ dependencies = [
  "toren-flatpak",
  "toren-shelf",
 ]
+
+[[package]]
+name = "toren-pulse"
+version = "0.1.0"
 
 [[package]]
 name = "toren-settings"

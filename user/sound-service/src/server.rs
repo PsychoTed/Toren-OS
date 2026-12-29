@@ -89,6 +89,9 @@ struct Controller {
 
 struct Service {
     wake: Notification,
+    /// Where the capabilities lead that only play, and how many there have been.
+    players: Endpoint,
+    player_count: u64,
     volume: Volume,
     mixer: Mixer,
     streams: [Option<Reader>; STREAMS],
@@ -101,8 +104,14 @@ fn serve(clients: Endpoint, drivers: Endpoint, volume: Volume) -> Result<(), Err
     let wake = Notification(bell.handle());
     clients.bind(Some((wake, CALLS)))?;
     drivers.bind(Some((wake, CALLS)))?;
+    // The kernel's endpoint cannot be used to make capabilities, so those that only play lead to one of our own.
+    let own = Endpoint::create()?;
+    let players = Endpoint(own.handle());
+    players.bind(Some((wake, CALLS)))?;
     let mut service = Service {
         wake,
+        players,
+        player_count: 0,
         volume,
         mixer: Mixer::new(volume),
         streams: [const { None }; STREAMS],
@@ -118,7 +127,7 @@ fn serve(clients: Endpoint, drivers: Endpoint, volume: Volume) -> Result<(), Err
         }
         service.mix();
         let mut again = false;
-        for (endpoint, driver) in [(drivers, true), (clients, false)] {
+        for (endpoint, driver) in [(drivers, true), (clients, false), (players, false)] {
             again |= service.answer(endpoint, driver)?;
         }
         // Nobody can go away while nobody is there.
@@ -233,6 +242,13 @@ impl Service {
                 (false, sp::PLAY, (Some(memory), Some(wake), true), []) => {
                     self.play(badge, &memory, wake)
                 }
+                (false, sp::PLAYER, (None, None, _), []) => match self.player(badge) {
+                    Ok(player) => {
+                        send(wire, token, sp::OK, &[], &[player]);
+                        continue;
+                    }
+                    Err(code) => Err(code),
+                },
                 (false, sp::VOLUME, (None, None, _), []) => {
                     let [percent, muted] = self.volume.encode();
                     let state = [percent, muted, self.controller.is_some().into()];
@@ -312,6 +328,17 @@ impl Service {
         self.streams[slot] = Some(unsafe { Reader::new(mine, theirs) });
         self.programs[slot] = Some(peer);
         Ok(answer)
+    }
+
+    fn player(&mut self, badge: u64) -> Result<OwnedHandle, u32> {
+        if badge != 0 {
+            return Err(sp::ERR_RIGHT);
+        }
+        self.player_count += 1;
+        let badge = may::PLAYER | self.player_count << 8 | may::PLAY;
+        let given = rights::SEND | rights::GRANT;
+        let player = self.players.mint(given, flags::TRANSFERABLE, badge);
+        player.map_err(|_| sp::ERR_BUSY)
     }
 }
 

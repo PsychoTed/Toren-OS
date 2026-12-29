@@ -221,7 +221,7 @@ cannot change itself, its runtime or another app, whatever happens in its proces
 (`user/linux-runtime/src/files.rs`): a node's number says which of them it is in. As between disks on Linux, a rename or a hard
 link from one to another gets `EXDEV`. At every start the runtime makes what is missing in `/` (`app.rs` there): the links
 `/bin`, `/lib` and so on into `/usr`, a user in `/etc/passwd`, a `machine-id` that is another one in each app, and a link in
-`/etc` to each of the runtime's settings. It reaches the internet only if it says that it wants to (`shared=network`). It gets the desktop's language in `LANG`
+`/etc` to each of the runtime's settings. It reaches the internet only if it says that it wants to (`shared=network`). It can play sound only if it says so (`sockets=pulseaudio`, [SOUND.md](SOUND.md)). It gets the desktop's language in `LANG`
 (`sv_SE.UTF-8`) if its runtime has that language, and `C.UTF-8`, English, if not. A program in an app that
 locks itself in as Chromium's do ([ADR-0063](adr/0063-confining-chromiums-processes.md)) loses all four capabilities, and gets
 a door to single files in place of each.
@@ -300,7 +300,7 @@ a new flower for each click), `weston-smoke` (smoke that follows the mouse) and 
 | Evince | GTK 3 | shows a PDF |
 | FeatherPad | Qt 5 | takes text |
 | KeePassXC | Qt 5 | its first window |
-| mpv, with `--vo=wlshm` | Wayland alone | plays a video, without sound |
+| mpv, with `--vo=wlshm` | Wayland alone | plays a video, tried without sound |
 
 None was tried on a real computer yet. They warn that there is no session bus (D-Bus), which only installed apps have, and no graphics card, and go on without. Known differences:
 
@@ -716,7 +716,10 @@ What is left:
 * Wine's own first start, which makes the `C:` drive (700 MB), works in the library's tests, in 54 seconds instead of 4. On Toren in QEMU it makes the
   same 844 files (2026-12-26, one processor, 4 GiB of memory), and `cmd.exe` runs from that drive afterwards. It takes 440 seconds there, so the program that started it gives up after about 5 minutes
   with status 53 (Wine's "DLL not found"), while the rest is written. The next program works. Not measured on a real computer yet.
-* 32-bit Windows programs, windows, sound and graphics cards have not been tried.
+* A Windows program's sound (`PlaySound`) comes out through Wine's driver for PulseAudio and Toren's sound service ([SOUND.md](SOUND.md)). In QEMU without
+  hardware help it plays to the end but with gaps, because each step takes too long there. With QEMU's clock tied to the instructions instead (`-icount shift=0`, about a slow
+  computer) the tone is whole but for two gaps of 30 and 49 ms (2026-12-29). Not heard on a real computer yet.
+* Graphics cards have not been tried.
 
 **Toren's look.** Windows programs that let Windows draw their controls get the colours of the user's theme, and Toren's font. That is written into Wine's own settings
 (`user.reg`, a text file) before the first Windows program starts, by the runtime, as the app itself (`user/wine-look`, `user/linux-runtime/src/wine.rs`). Wine is not changed, and nothing of

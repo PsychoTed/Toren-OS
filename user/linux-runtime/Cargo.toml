@@ -12,7 +12,9 @@ linux-image = { path = "../linux-image" }
 toren-bus = { path = "../../linux/bus" }
 toren-gui-proto = { path = "../../gui/proto" }
 toren-linux = { path = "../../linux" }
+toren-pulse = { path = "../../linux/pulse" }
 toren-settings = { path = "../toren-settings" }
+toren-sound = { path = "../toren-sound" }
 toren-wayland = { path = "../../linux/wayland" }
 wine-look = { path = "../wine-look" }
 

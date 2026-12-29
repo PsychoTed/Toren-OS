@@ -60,8 +60,8 @@ pub use host::{
     Address, BUS, Bases, Children, Clock, Connect, Connection, Counter, CounterState, End, Entry,
     ExtendedState, Files, Flow, Host, HostError, Kind, Listener, ListenerState, Lock, LockOwner,
     MAX_MESSAGE, Metadata, News, Node, OpenFile, OpenState, PairChange, PairNumber, PairState,
-    Passed, Peer, Pipe, PipeState, Pipes, Processes, Protection, Received, Seen, Server, Session,
-    Side, Source, Status, Stream, Target, WINDOW_SERVER, Walk, walk_one,
+    Passed, Peer, Pipe, PipeState, Pipes, Processes, Protection, Received, SOUND_SERVER, Seen,
+    Server, Session, Side, Source, Status, Stream, Target, WINDOW_SERVER, Walk, walk_one,
 };
 pub use memory::{AddressSpace, Mapping, Range, SharedFile};
 pub use namespaces::Namespaces;
