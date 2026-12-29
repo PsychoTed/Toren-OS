@@ -218,7 +218,7 @@ class Collection:
             # Their mirrors of files are folders called "raw" in repositories, those of repositories are not.
             is_git = name.endswith(".tar.zst")
             others = [there + own.removeprefix(here) for here, there in self.mirrors
-                      if check and own.startswith(here) and is_git == ("/raw/" not in there and "gitlab.com" in there)]
+                      if check and own.startswith(here) and is_git == (there.startswith("https://gitlab.com/") and "/raw/" not in there)]
             errors = []
             for url in [own, *others]:
                 try:
