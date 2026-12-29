@@ -89,6 +89,7 @@ window-trusted-mark = Système
 
 # Une application a planté (DOS-202). { $app } est son nom dans le menu.
 app-stopped-unexpectedly = { $app } s'est arrêté de manière inattendue
+window-no-memory = Il n'y a pas assez de mémoire pour une autre fenêtre
 
 linux-app-starting = { $app } démarre
 linux-app-running = { $app } est déjà en cours d'exécution

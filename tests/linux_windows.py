@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Start graphical Linux programs in the terminal window of Toren's desktop, and look at the screen.
 
-    linux_windows.py <QEMU monitor socket> <serial log> windows|gtk
+    linux_windows.py <QEMU monitor socket> <serial log> windows|many-windows|gtk
 
 The programs are on the Toren partition: `linux-window` of linux/tests/programs, whose colours are known, and
 `weston-simple-shm`, a real one with the usual library for windows. Checked are the pictures, that a part of one can
-change, that the program hears of the mouse and the keyboard, a menu, more windows than there is room for, the buttons to close
-and to maximize, that the windows go with their program, and that an open one follows another display scale. With `gtk` it is
+change, that the program hears of the mouse and the keyboard, a menu, the buttons to close and
+to maximize, that the windows go with their program, and that an open one follows another display scale. With `many-windows`
+64 are open at once, together with two terminals. With `gtk` it is
 `linux-gtk`, a program with GTK 4: typing, a drop-down list, a button, and the window's button to close it. Then the same with a title bar of its own, where Toren draws none. Then the Linux terminal `foot`, with a program in it that
 reads a line and hears of Ctrl+C. Exit status 0 if all of it was seen; QEMU is stopped at the end in either case.
 """
@@ -30,6 +31,8 @@ SQUARE = 16
 # Its menu.
 MENU = bytes.fromhex("2060f0")
 MENU_WIDTH, MENU_HEIGHT = 64, 32
+# The line under a button of the dock.
+DOCK_MARK = b"\x56\xc8\xe8"
 # Its part with a picture of its own, 40 by 40, over the yellow field and over the red one.
 OVER_YELLOW, OVER_RED = [bytes.fromhex(c) for c in ("706090", "681888")]
 PART = 40 * 40
@@ -311,7 +314,6 @@ def test_windows(toren):
     toren.click(toren.look().width - CLOSE, place(toren.look())[1] - BAR)
     toren.wait_until("And was closed with Toren's button", lambda s: s.count(RED) == 0)
     # The terminal has the keyboard again, without a click.
-    # There is room for four. The program closes the fifth when it is asked to.
     toren.type_line("linux /linux/bin/linux-window 5")
 
     def seen(count):
@@ -320,7 +322,7 @@ def test_windows(toren):
             return highest if now == count and highest and drawn else None
         return check
 
-    left, top = toren.wait_until("Four windows", seen(4))
+    left, top = toren.wait_until("Five windows", seen(5))
 
     def square(colour, x, y):
         """The square is whole, and around that place in the window."""
@@ -352,7 +354,7 @@ def test_windows(toren):
     toren.key("m")
     toren.wait_until("The next key closed it", lambda s: s.count(MENU) == 0)
     toren.click(left + WIDTH - CLOSE, top - BAR)
-    left, top = toren.wait_until("The highest one was closed with its button", seen(3))
+    left, top = toren.wait_until("The highest one was closed with its button", seen(4))
     toren.click(left + 290, top + 180)
     toren.key("m")
     toren.wait_until("Another menu", menu(left, top))
@@ -390,6 +392,44 @@ def test_windows(toren):
             time.sleep(1)
 
 
+def test_many(toren):
+    """As many windows as the user wants (ADR-0074), and the system still has the last word."""
+    toren.type_line("linux /linux/bin/linux-window 24")
+    toren.wait_until("Two dozen windows more, each with its button in the dock", lambda s: marks(s) == (1 + 24, 0))
+    toren.open_terminal(count=2)
+    time.sleep(1)
+    toren.type_line("linux /linux/bin/linux-window 40")
+    # Too many for a button each: one for the terminals and one for the others, each with three short lines.
+    toren.wait_until("And 40 more, together in the dock", lambda s: marks(s) == (0, 6))
+    # Until the last of them is there, and the picture stays as it is.
+    before = toren.look()
+    while time.sleep(3) or changed(before, now := toren.look()) > 0.001:
+        before = now
+    before = toren.look()
+    toren.key("ctrl-alt-delete")
+    toren.wait_until("The secure attention view opened", lambda s: changed(before, s) > 0.02)
+    toren.key("esc")
+    toren.wait_until("And closed", lambda s: changed(before, s) < 0.01)
+    toren.click(*TERMINAL)
+    toren.key("ctrl-c")
+    toren.wait_until("Ctrl+C closed the 40, and the others have their buttons again", lambda s: marks(s) == (2 + 24, 0))
+
+
+def marks(screen):
+    """How many lines there are under the buttons of the dock, at the bottom of the screen: one for a window, longer for the
+    one in front, and three short ones for a button that stands for several."""
+    at = (screen.height - 9) * screen.width
+    row = screen.pixels[at * 3:][:screen.width * 3]
+    runs = "".join("#" if row[x:x + 3] == DOCK_MARK else " " for x in range(0, len(row), 3)).split()
+    return sum(len(run) > 4 for run in runs), sum(len(run) <= 4 for run in runs)
+
+
+def changed(before, after):
+    """How much of the picture is another one, from every 16th pixel."""
+    places = range(0, len(before.pixels), 3 * 16)
+    return sum(before.pixels[at:at + 3] != after.pixels[at:at + 3] for at in places) / len(places)
+
+
 def run(test):
     """Open the desktop and its terminal window, and do `test` there. The exit status."""
     with socket.socket(socket.AF_UNIX) as monitor, tempfile.TemporaryDirectory() as folder:
@@ -412,4 +452,4 @@ def run(test):
 
 
 if __name__ == "__main__":
-    sys.exit(run({"windows": test_windows, "gtk": test_gtk}[sys.argv[3]]))
+    sys.exit(run({"windows": test_windows, "many-windows": test_many, "gtk": test_gtk}[sys.argv[3]]))

@@ -304,7 +304,7 @@ a new flower for each click), `weston-smoke` (smoke that follows the mouse) and 
 
 None was tried on a real computer yet. They warn that there is no session bus (D-Bus), which only installed apps have, and no graphics card, and go on without. Known differences:
 
-* At most four windows of Linux programs at a time, all programs together. The next one is closed at once, and the terminal says why.
+* There is no fixed number of windows ([ADR-0074](adr/0074-the-memory-decides-how-many-windows.md)). One that there is no memory for is closed at once, and the terminal says why.
 * What is transparent is black.
 * A program that asks to draw its title bar itself, as many with GTK do, has only that one ([ADR-0070](adr/0070-apps-draw-their-own-header-the-system-is-gold.md)). Its choice counts until the
   window is on the screen. The corners and edges stay Toren's: the program hears that something is at all four edges (`tiled`). Which buttons are in the bar is up to

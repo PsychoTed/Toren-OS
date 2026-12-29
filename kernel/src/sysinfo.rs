@@ -496,7 +496,7 @@ fn caps(out: &mut Out, pid: u64) {
             Rec::new(1)
                 .u64(p.id)
                 .u32(table.budget_used())
-                .u32(crate::cap::BUDGET)
+                .u32(table.budget_most())
                 .u32(u32::from(list.is_err()))
                 .u32(0)
                 .str(p.name(), 32),

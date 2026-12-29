@@ -89,6 +89,7 @@ window-trusted-mark = System
 
 # An app crashed (DOS-202): a fault, or a panic. { $app } is its menu label.
 app-stopped-unexpectedly = { $app } stopped unexpectedly
+window-no-memory = There is not enough memory for another window
 
 # An installed Linux program that did not start from the Apps menu (ADR-0065).
 linux-app-starting = { $app } is starting

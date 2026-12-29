@@ -15,15 +15,15 @@
 //!
 //! **Budget (creator pays).** Every node is charged to the process that
 //! created it, also when it is held by someone else, and a process can have
-//! at most `BUDGET` nodes at a time, and `MAX_MAPPED` more for its mappings of
-//! memory objects. The arena grows in chunks of
+//! at most `BUDGET` nodes at a time (one of Toren's own, `TRUSTED_BUDGET`), and
+//! `MAX_MAPPED` more for its mappings of memory objects. The arena grows in chunks of
 //! `CHUNK_NODES` nodes, allocated outside the lock, up to `MAX_CHUNKS`, and an
 //! empty chunk is given back. No allocation happens under a lock. Ordinary
 //! programs cannot take the last `RESERVED_NODES` nodes, so Toren's own
 //! services and the kernel go on working, whatever the programs do.
 //!
 //! **Table.** It starts with `FIRST_SLOTS` entries and doubles up to
-//! `TABLE_SLOTS` when a new capability finds none free. The longer one is
+//! `TABLE_SLOTS` (`TRUSTED_SLOTS`) when a new capability finds none free. The longer one is
 //! allocated outside the lock, and an entry keeps its index.
 //!
 //! **Generations.** A node's generation only grows. When an empty chunk is
@@ -44,19 +44,24 @@ use crate::mm::frame::Account;
 use crate::mm::tryarc::TryArc;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-/// The most entries of a process's table, index 0 unused (handle 0 is never valid).
-pub const TABLE_SLOTS: usize = 1024;
+/// The most entries of an ordinary process's table, index 0 unused (handle 0 is never valid).
+pub const TABLE_SLOTS: usize = 4096;
+/// The same for one of Toren's own programs: as many as a handle can name. The compositor has some for each
+/// window, and how many windows there are is the user's choice (ADR-0074).
+pub const TRUSTED_SLOTS: usize = 1 << 16;
 /// Entries that a table starts with. It doubles when they are not enough, and never shrinks.
 const FIRST_SLOTS: usize = 256;
-const _: () = assert!(TABLE_SLOTS.is_multiple_of(FIRST_SLOTS) && TABLE_SLOTS.is_power_of_two() && TABLE_SLOTS <= 1 << 16);
+const _: () = assert!(TABLE_SLOTS.is_multiple_of(FIRST_SLOTS) && TABLE_SLOTS.is_power_of_two() && TABLE_SLOTS <= TRUSTED_SLOTS);
 /// Nodes a process may have created at the same time, those of its mappings not counted.
 pub const BUDGET: u32 = TABLE_SLOTS as u32 - 1;
+/// The same for one of Toren's own programs.
+pub const TRUSTED_BUDGET: u32 = TRUSTED_SLOTS as u32 - 1;
 /// Mappings of memory objects that a process may have at the same time. Each has a node.
 pub const MAX_MAPPED: u32 = 1024;
 /// Deepest allowed derivation chain (requirement 3 in CAPABILITIES.md).
 pub const MAX_DEPTH: u8 = 64;
 const CHUNK_NODES: usize = 64;
-const MAX_CHUNKS: usize = 256;
+const MAX_CHUNKS: usize = 1024;
 /// Nodes that ordinary programs cannot take.
 const RESERVED_NODES: usize = MAX_CHUNKS * CHUNK_NODES / 4;
 const REVOKE_BATCH: usize = 64;
@@ -391,9 +396,11 @@ struct Arena {
     gen_base: [u32; MAX_CHUNKS],
     /// Nodes in use, all chunks.
     live: usize,
+    /// Every chunk before this one exists and is full, so that a search does not begin with them.
+    full: usize,
 }
 
-static ARENA: Mutex<Arena> = Mutex::new(Arena { chunks: [const { None }; MAX_CHUNKS], used: [0; MAX_CHUNKS], gen_base: [0; MAX_CHUNKS], live: 0 });
+static ARENA: Mutex<Arena> = Mutex::new(Arena { chunks: [const { None }; MAX_CHUNKS], used: [0; MAX_CHUNKS], gen_base: [0; MAX_CHUNKS], live: 0, full: 0 });
 
 impl Arena {
     fn node(&self, i: u32) -> Option<&Node> {
@@ -419,7 +426,7 @@ impl Arena {
             return Err(None);
         }
         let mut empty = None;
-        for (ci, (c, &used)) in self.chunks.iter().zip(&self.used).enumerate() {
+        for (ci, (c, &used)) in self.chunks.iter().zip(&self.used).enumerate().skip(self.full) {
             match c {
                 Some(c) if (used as usize) < CHUNK_NODES => {
                     let si = c.nodes.iter().position(|n| n.object.is_none() && n.generation != RETIRED).expect("cap: chunk count wrong");
@@ -445,6 +452,9 @@ impl Arena {
         *self.node_mut(i) = Node { generation, ..node };
         self.used[i as usize / CHUNK_NODES] += 1;
         self.live += 1;
+        while self.used.get(self.full).is_some_and(|&used| used as usize == CHUNK_NODES) {
+            self.full += 1;
+        }
     }
 
     fn link_child(&mut self, parent: u32, child: u32) {
@@ -501,6 +511,7 @@ impl Arena {
         let ci = i as usize / CHUNK_NODES;
         if !retired {
             self.used[ci] -= 1;
+            self.full = self.full.min(ci);
         }
         // Give an empty chunk back (dropped outside the lock), so the arena
         // only holds memory while capabilities exist. The next chunk in this
@@ -791,12 +802,24 @@ impl Table {
     pub fn for_process(owner: u64, account: Account) -> Result<Table, CapError> {
         let entries = Mutex::new(free_entries(FIRST_SLOTS)?);
         let budget = |most| TryArc::new(Budget::new(most)).map_err(|_| CapError::NoMemory);
-        Ok(Table { entries, budget: budget(BUDGET)?, mappings: budget(MAX_MAPPED)?, ordinary: account == Account::Apps, owner })
+        let ordinary = account == Account::Apps;
+        let most = if ordinary { BUDGET } else { TRUSTED_BUDGET };
+        Ok(Table { entries, budget: budget(most)?, mappings: budget(MAX_MAPPED)?, ordinary, owner })
+    }
+
+    /// The most nodes that this process may have created at the same time.
+    pub fn budget_most(&self) -> u32 {
+        self.budget.most
     }
 
     /// Nodes this process has created that still exist, those of its mappings not counted.
     pub fn budget_used(&self) -> u32 {
         self.budget.used()
+    }
+
+    /// The most entries that this table can have.
+    fn most_slots(&self) -> usize {
+        if self.ordinary { TABLE_SLOTS } else { TRUSTED_SLOTS }
     }
 
     /// Handles in use (including revoked ones not yet closed).
@@ -808,7 +831,7 @@ impl Table {
     /// Make the table twice as long if it still has `len` entries, all of them in use.
     /// `NoMemory` if it may not be longer, or there is no memory for that.
     fn grow(&self, len: usize) -> Result<(), CapError> {
-        if len >= TABLE_SLOTS {
+        if len >= self.most_slots() {
             return Err(CapError::NoMemory);
         }
         // Allocated before the lock is taken, and the old one is given back after it.
@@ -1169,7 +1192,7 @@ impl Table {
 
     /// Close every handle (the process is ending).
     pub fn close_all(&self) {
-        for i in 1..TABLE_SLOTS {
+        for i in 1..TRUSTED_SLOTS {
             let h = {
                 let entries = self.entries.lock();
                 let Some(e) = entries.get(i) else { break };
@@ -1392,7 +1415,7 @@ pub fn test_caps() -> bool {
         }
     };
     {
-        let Ok(t) = Table::new() else { return false };
+        let Ok(t) = Table::for_process(0, Account::Apps) else { return false };
         let all = SEND | RECEIVE | GRANT | REVOKE;
         let Ok(e) = endpoint_root(&t, all, flags::TRANSFERABLE) else { return false };
         // Rights and flags.
@@ -1517,6 +1540,9 @@ pub fn test_caps() -> bool {
             made += 1;
         }
         check("table_most", len() == TABLE_SLOTS && t.grow(TABLE_SLOTS) == Err(CapError::NoMemory));
+        // One of Toren's own goes on (`t2`), up to what a handle can name.
+        check("table_trusted", (FIRST_SLOTS..=TABLE_SLOTS).step_by(FIRST_SLOTS).filter(|len| len.is_power_of_two()).all(|len| t2.grow(len).is_ok()));
+        check("table_trusted_len", t2.entries.lock().len() == 2 * TABLE_SLOTS && t2.budget.most == TRUSTED_BUDGET && t2.grow(TRUSTED_SLOTS) == Err(CapError::NoMemory));
         check("table_list", t.list().is_ok_and(|l| l.len() == made as usize));
         check("budget_full", made == BUDGET && endpoint_root(&t, SEND, 0) == Err(CapError::NoMemory));
         check("budget_other", endpoint_root(&t2, SEND, 0).is_ok() && t2.budget_used() == 1);

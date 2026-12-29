@@ -182,6 +182,7 @@ linux-shell              uefi max     4 linux_shell     release
 linux-confine            uefi max     4 linux_shell     release
 linux-wine               uefi max,-smap 4 linux_wine    release
 linux-windows            uefi max     4 linux_windows   release
+linux-many-windows       uefi max     4 linux_windows   release
 linux-gtk                uefi max     4 linux_windows   release
 memory-full              uefi max     2 memory_full     release
 usb-net                  uefi max     2 usb_net         release
@@ -801,11 +802,11 @@ run_case_once() {
             -drive "if=none,id=tfs-disk,format=raw,file=$tfs_disk"
             -device virtio-blk-pci,bus=virtio-port,drive=tfs-disk,disable-legacy=on,disable-modern=off)
     fi
-    if [[ "$name" = @(linux-shell|linux-confine|linux-wine|linux-windows|linux-gtk|driver-vm-sound-linux-*) ]]; then
+    if [[ "$name" = @(linux-shell|linux-confine|linux-wine|linux-windows|linux-many-windows|linux-gtk|driver-vm-sound-linux-*) ]]; then
         # The files are already on the Toren partition: copying them there one by one takes minutes.
         local tfs_disk="$OUT/$name-disk.raw" pool="$OUT/$name-pool.raw" files="$LINUX_WINE"
         [[ "$name" = @(linux-shell|linux-confine) ]] && files="$LINUX_SHELL"
-        [[ "$name" = linux-windows ]] && files="$LINUX_WINDOWS"
+        [[ "$name" = @(linux-windows|linux-many-windows) ]] && files="$LINUX_WINDOWS"
         [[ "$name" = linux-gtk ]] && files="$LINUX_GTK"
         [[ "$name" = driver-vm-sound-linux-* ]] && files="$LINUX_SOUND"
         rm -f "$tfs_disk" "$pool"
@@ -1087,7 +1088,7 @@ run_case_once() {
         timeout "$TIMEOUT" python3 -I tests/linux_programs.py "$OUT/$name.mon" "$OUT/$name.log" "$LINUX_WINE" "$LINUX_WINE" wine >"$OUT/$name.input" 2>&1 &
         input_pid=$!
     fi
-    if [[ "$name" = @(linux-windows|linux-gtk) ]]; then
+    if [[ "$name" = @(linux-windows|linux-many-windows|linux-gtk) ]]; then
         timeout "$TIMEOUT" python3 -I tests/linux_windows.py "$OUT/$name.mon" "$OUT/$name.log" "${name#linux-}" >"$OUT/$name.input" 2>&1 &
         input_pid=$!
     fi
@@ -1152,7 +1153,7 @@ run_case_once() {
         wait "$input_pid" || input_rc=$?
     fi
     # These end when their input script has judged the run and stopped QEMU.
-    [[ "$name" = @(linux-programs|linux-libraries|linux-typing|linux-shell|linux-confine|linux-wine|linux-windows|linux-gtk|memory-full|usb-net|network-time|usb-log-save|driver-vm-usb|driver-vm-restart*|driver-vm-pci-*|driver-vm-attack-*|driver-vm-sound-*|driver-vm-wifi*) && "$rc" = 0 && "$input_rc" = 0 ]] && rc=33
+    [[ "$name" = @(linux-programs|linux-libraries|linux-typing|linux-shell|linux-confine|linux-wine|linux-windows|linux-many-windows|linux-gtk|memory-full|usb-net|network-time|usb-log-save|driver-vm-usb|driver-vm-restart*|driver-vm-pci-*|driver-vm-attack-*|driver-vm-sound-*|driver-vm-wifi*) && "$rc" = 0 && "$input_rc" = 0 ]] && rc=33
     [[ -n "$events_pid" ]] && wait "$events_pid"
     kill "$wpid" 2>/dev/null
     wait "$wpid" 2>/dev/null
@@ -1807,8 +1808,8 @@ sys.exit(0 if ok else 1)
     fi
     # The right kernel, and (self-test kernel) every self-test in it: a
     # self-test lost to a wrong `cfg` or a mixed-up ISO fails the case.
-    # `linux-programs`, `linux-libraries`, `linux-typing`, `linux-shell`, `linux-confine`, `linux-wine`, `linux-windows`, `linux-gtk`, `memory-full`, `usb-net`, `network-time`, `usb-log-save`, `driver-vm-usb` and `driver-vm-wifi` are ordinary boots, where the kernel prints no test lines. `no-serial-*` has nowhere to print them.
-    if [[ "$verdict" = OK && "$name" != @(no-serial-*|linux-programs|linux-libraries|linux-typing|linux-shell|linux-confine|linux-wine|linux-windows|linux-gtk|memory-full|usb-net|network-time|usb-log-save|driver-vm-usb|driver-vm-pci-*|driver-vm-attack-*|driver-vm-sound-*|driver-vm-wifi*) ]]; then
+    # `linux-programs`, `linux-libraries`, `linux-typing`, `linux-shell`, `linux-confine`, `linux-wine`, `linux-windows`, `linux-many-windows`, `linux-gtk`, `memory-full`, `usb-net`, `network-time`, `usb-log-save`, `driver-vm-usb` and `driver-vm-wifi` are ordinary boots, where the kernel prints no test lines. `no-serial-*` has nowhere to print them.
+    if [[ "$verdict" = OK && "$name" != @(no-serial-*|linux-programs|linux-libraries|linux-typing|linux-shell|linux-confine|linux-wine|linux-windows|linux-many-windows|linux-gtk|memory-full|usb-net|network-time|usb-log-save|driver-vm-usb|driver-vm-pci-*|driver-vm-attack-*|driver-vm-sound-*|driver-vm-wifi*) ]]; then
         local build want_built=0 want_tests=0 want_cases=0
         [ "$kernel" = cases ] && want_cases=1
         [ "$kernel" = selftest ] && { want_built=1; want_tests=$SELFTESTS; }
@@ -2153,9 +2154,9 @@ if grep -q '^linux-wine ' <<< "$selected"; then
     python3 -I tests/wine_files.py "$LINUX_WINE" "$OUT/windows.exe" ||
         { echo "Wine is missing (apt install wine64)." >&2; exit 2; }
 fi
-# And for `linux-windows`: a program that opens windows, and one of Weston's.
+# And for `linux-windows` and `linux-many-windows`: a program that opens windows, and one of Weston's.
 LINUX_WINDOWS=$OUT/linux-windows-disk
-if grep -q '^linux-windows ' <<< "$selected"; then
+if grep -qE '^linux-(many-)?windows ' <<< "$selected"; then
     rm -rf "$LINUX_WINDOWS"
     linux_programs "$OUT" <<< "linux-window window static"
     python3 -I tests/window_files.py "$LINUX_WINDOWS" "$OUT/linux-window" weston-simple-shm ||
@@ -2306,7 +2307,7 @@ while read -r name _; do
                 grep -aE '^(xhci-driver:|net-service:|Clock:|10\.)' "$OUT/$name.log" | tail -45 | sed 's/^/      /'
                 sed 's/^/      /' "$OUT/$name.input"
                 ;;
-            linux-programs|linux-libraries|linux-typing|linux-shell|linux-confine|linux-wine|linux-windows|linux-gtk|memory-full)
+            linux-programs|linux-libraries|linux-typing|linux-shell|linux-confine|linux-wine|linux-windows|linux-many-windows|linux-gtk|memory-full)
                 echo "      -- What each program printed --"
                 sed 's/^/      /' "$OUT/$name.input"
                 ;;
