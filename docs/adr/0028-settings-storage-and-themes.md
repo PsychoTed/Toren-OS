@@ -308,7 +308,7 @@ the next start:
 
 | Key | In `boot.conf` | Values, the most protection first |
 | --- | --- | --- |
-| `security.threads` | `threads` | `one`, `apart`, `guard`, `shared`: what the two threads of a core may run at the same time. One thread rests; never two programs; a browser or a virtual machine never beside anything else; anything. `guard` is the default on every processor (John, 2026-12-29) |
+| `security.threads` | `threads` | `one`, `apart`, `guard`, `shared`: what the two threads of a core may run at the same time. One thread rests; never two programs; a virtual machine, or a program that gave up system calls for good ([ADR-0063](0063-confining-chromiums-processes.md)), as Chromium does for web pages, never beside anything else; anything. `guard` is the default on every processor (John, 2026-12-29) |
 | `security.barrier` | `barrier` | `on`, `off`: IBPB when the processor goes from one program to another |
 | `network.cards` | `cards` | `shielded`, `all` |
 

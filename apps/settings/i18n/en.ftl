@@ -158,8 +158,8 @@ threads-shared = Shared
 threads-one-hint = Half of the threads rest, so nothing leaks between them. Work that uses the whole processor lost 24 to 39 percent in others' tests. Other work hardly notices.
 threads-apart-hint = Two programs never use the same core at the same time. It costs only when many programs work at once.
 threads-apart-leaks = Two programs never use the same core at the same time. But this processor also leaks from the system itself, which only one thread at a time stops.
-threads-guard-hint = A browser or a virtual machine never shares a core with anything else. Other programs share freely, so one may find out what another does.
-threads-guard-leaks = A browser or a virtual machine never shares a core. Other programs do, and this processor then leaks between them and from the system itself.
+threads-guard-hint = Virtual machines and programs that lock themselves in, as browsers do for web pages, never share a core. Others do, so one may find out what another does.
+threads-guard-leaks = Virtual machines and programs that lock themselves in, as browsers do for web pages, never share a core. The others do, and here they leak to each other and from the system.
 threads-shared-hint = Full speed. One program may find out what another does on the same core.
 # A check box.
 barrier = Barrier when the processor changes program

@@ -1474,7 +1474,7 @@ fn choices_of_the_users_own_show_what_the_processor_does() {
         let mut page = ProtectionPage::security(facts);
         page.click("Own choices");
         assert_eq!(page.chosen(), ["Balanced"]);
-        assert_eq!(page.says("from the system itself"), leaks);
+        assert_eq!(page.says("and from the system"), leaks);
         assert!(page.switch().name.starts_with("Barrier"));
         page.click("Balanced");
         assert!(!page.says("Undo"), "the same is no change");

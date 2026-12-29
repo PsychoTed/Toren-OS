@@ -16,7 +16,8 @@ pub enum Threads {
     One,
     /// Never two different programs.
     Apart,
-    /// A browser or a virtual machine never beside anything else. Toren's own choice.
+    /// A virtual machine, or a program that locked itself in as browsers do for web pages, never beside anything
+    /// else. Toren's own choice.
     Guard,
     /// Anything.
     Shared,
