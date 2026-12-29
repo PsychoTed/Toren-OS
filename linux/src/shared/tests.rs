@@ -700,6 +700,38 @@ proptest! {
     }
 }
 
+/// Firefox sends an open file among a hundred other messages, and that ends the memory each time.
+#[test]
+fn memory_that_was_used_much_is_there_again_soon() {
+    let near = group();
+    let (mut reader, mut writer, pipe) = reader_and_writer(&near);
+    let mut buf = [0; 1000];
+    let mut messages = |count: usize, until_direct: bool| {
+        for n in 0..count {
+            if until_direct && near.0.borrow().is_direct(pipe) {
+                return n;
+            }
+            writer.write(pipe, &[7; 1000], &mut Vec::new()).unwrap();
+            reader.state(pipe);
+            assert_eq!(reader.read(pipe, &mut buf).unwrap().unwrap().bytes, 1000);
+        }
+        count
+    };
+    for _ in 0..5 {
+        assert!(messages(1000, true) < 40);
+        messages(20, false);
+        near.0.borrow_mut().close_direct(pipe);
+    }
+    // Little went through it, so it takes longer each time.
+    let mut last = 0;
+    for _ in 0..4 {
+        let n = messages(10_000, true);
+        assert!(n > 2 * last && n < 10_000);
+        last = n;
+        near.0.borrow_mut().close_direct(pipe);
+    }
+}
+
 /// Whoever writes nonsense in the memory of a pipe has nonsense in the pipe, and nothing else happens.
 #[test]
 fn nonsense_in_the_memory() {

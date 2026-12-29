@@ -26,7 +26,8 @@ what is left is the way itself.
    - neither process is confined (ADR-0063)
 3. **Anything else ends it first.** A copy of a process, an end that is sent on, closed or shut, a write that does not fit, a process that locks itself in or dies: the
    service closes the memory, takes back what nobody has read, and the pipe is an ordinary one again. So the rules for all of that are still in one place, and
-   nothing has to be written twice. A pipe that had to be closed is offered again later, after four times as many writes each time.
+   nothing has to be written twice. A pipe that had to be closed is offered again later, after four times as many writes each time. That starts over
+   once 16 KiB went through the memory.
 4. **Closing cannot lose or double anything.** The two positions in the memory are only moved with compare-and-exchange, and closing sets a bit in both. After that no such
    exchange succeeds, so what was moved before counts, and what was not is done again through the service.
 5. **Nobody trusts what the other one wrote.** See the next section.
