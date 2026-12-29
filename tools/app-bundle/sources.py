@@ -249,6 +249,8 @@ def main():
     options = parser.parse_args()
     if options.out.exists():
         sys.exit(f"sources.py: {options.out} exists already")
+    # git runs in folders of its own.
+    options.out = options.out.resolve()
     work = options.out.with_name(options.out.name + ".work")
     shutil.rmtree(work, ignore_errors=True)
     files = work / "files"
