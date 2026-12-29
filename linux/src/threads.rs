@@ -77,8 +77,8 @@ pub struct Call {
     /// Signals that it waits for although they are blocked.
     pub signals: u64,
     pub futex: Option<Futex>,
-    /// The `epoll` that it waits with, and whether what that watches has changed.
-    pub epoll: Option<OpenFile>,
+    /// Each `epoll` that it waits for, and whether what one of them watches has changed.
+    pub epolls: Vec<OpenFile>,
     pub again: bool,
     /// `MSG_*` of a socket: do not wait, send no signal, wait for everything, leave the bytes there.
     pub now: bool,
@@ -233,10 +233,10 @@ impl Process {
         deadline
     }
 
-    /// Another call has changed what this `epoll` watches.
-    pub(crate) fn look_again(&mut self, epoll: OpenFile) {
+    /// Another call has changed what one of these watches.
+    pub(crate) fn look_again(&mut self, epolls: &[OpenFile]) {
         let calls = self.threads.values_mut().filter_map(|t| t.call.as_mut());
-        for call in calls.filter(|call| call.epoll == Some(epoll)) {
+        for call in calls.filter(|call| call.epolls.iter().any(|epoll| epolls.contains(epoll))) {
             call.again = true;
         }
     }

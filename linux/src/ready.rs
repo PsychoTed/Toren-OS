@@ -18,11 +18,15 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use linux_raw_sys::general as raw;
 
+/// The factor of the FNV-1a hash.
+const FNV: u64 = 0x100_0000_01b3;
 const PIPE_BUF: usize = raw::PIPE_BUF as usize;
 const POLLFD: usize = 8;
 const NS_PER_MS: u64 = 1_000_000;
 /// `struct epoll_event` has no padding on x86-64.
 const EVENT: usize = 12;
+/// How many can watch one another in a row, as on Linux.
+const MAX_NESTED: usize = 5;
 /// More than anybody asks for; Linux allows more.
 const MAX_EVENTS: u32 = 1 << 20;
 
@@ -60,6 +64,8 @@ struct Event {
     ready: u32,
     data: [u8; 8],
     changes: [u64; 2],
+    /// As in [`State`].
+    sources: Vec<Source>,
 }
 
 /// What [`Process::events`] found.
@@ -273,14 +279,27 @@ impl Process {
                 }
             }
             Object::Epoll(epoll) => {
-                let found = self.events(host, epoll, 1);
+                let found = self.events(host, epoll, usize::MAX);
                 let ready = !found.events.is_empty();
+                // Another number when anything in it has changed, for an `epoll` with `EPOLLET` that watches this one.
+                let changes = found.events.iter().fold(0u64, |all, event| {
+                    let [input, output] = event.changes;
+                    [event.key.0.into(), input, output]
+                        .iter()
+                        .fold(all, |all, n| (all ^ n).wrapping_mul(FNV))
+                });
+                let ready_ones = found.events.iter().map(|event| &event.sources);
                 let now = found.quiet.iter().map(|(_, sources)| sources);
                 let before = epoll.watched.values().filter_map(|i| i.quiet.as_ref());
                 State {
                     ready: when(ready, INPUT),
-                    changes: [0; 2],
-                    sources: now.chain(before).flatten().copied().collect(),
+                    changes: [changes, 0],
+                    sources: ready_ones
+                        .chain(now)
+                        .chain(before)
+                        .flatten()
+                        .copied()
+                        .collect(),
                 }
             }
             Object::Device(_) | Object::File(_) | Object::Folder(_) => {
@@ -322,6 +341,8 @@ impl Process {
         }
         let mut table = alloc::vec![0; (count as usize).saturating_mul(POLLFD)];
         self.memory.read(host, fds, &mut table)?;
+        let number = |[a, b, c, d, ..]: &[u8; POLLFD]| u32::from_le_bytes([*a, *b, *c, *d]).into();
+        self.waits_for_epolls(table.as_chunks().0.iter().map(number));
         let ready = loop {
             let mut sources = Vec::new();
             let ready = self.poll_once(host, &mut table, &mut sources);
@@ -439,6 +460,7 @@ impl Process {
                 self.memory.read(host, addr, bits)?;
             }
         }
+        self.waits_for_epolls(0..count);
         let (found, results) = loop {
             let mut results = [(); 3].map(|()| alloc::vec![0u8; size]);
             let (mut found, mut sources) = (0u64, Vec::new());
@@ -508,14 +530,12 @@ impl Process {
         let epoll = self.files.get(epoll_fd)?.shared;
         let open = self.files.get(fd)?;
         let watched = (int(fd), open.shared);
+        let is_epoll = matches!(open.object, Object::Epoll(_));
         match open.object {
             // These are always ready.
             Object::File(_) | Object::Folder(_) | Object::Device(_) => return Err(Errno::EPERM),
-            // Linux allows one inside another. No program in the tests does that.
-            Object::Epoll(_) => return Err(Errno::EINVAL),
             _ => {}
         }
-        let watching = &mut self.epoll_mut(epoll_fd)?.watched;
         let [e0, e1, e2, e3, data @ ..] = event;
         let interest = Interest {
             events: u32::from_le_bytes([e0, e1, e2, e3]) | ALWAYS,
@@ -524,6 +544,16 @@ impl Process {
             quiet: None,
         };
         let exclusive = interest.events & raw::EPOLLEXCLUSIVE != 0;
+        self.epoll_mut(epoll_fd)?;
+        if is_epoll {
+            if watched.1 == epoll || exclusive {
+                return Err(Errno::EINVAL);
+            }
+            if operation == raw::EPOLL_CTL_ADD && !self.can_nest(epoll, watched.1) {
+                return Err(Errno::ELOOP);
+            }
+        }
+        let watching = &mut self.epoll_mut(epoll_fd)?.watched;
         match (operation, watching.get(&watched)) {
             (raw::EPOLL_CTL_ADD, None) => watching.insert(watched, interest),
             (raw::EPOLL_CTL_ADD, Some(_)) => return Err(Errno::EEXIST),
@@ -537,8 +567,54 @@ impl Process {
             _ => return Err(Errno::EINVAL),
         };
         // Another thread can be waiting with what was watched before.
-        self.look_again(epoll);
+        let above: Vec<OpenFile> = self.rows(epoll, true).into_iter().flatten().collect();
+        self.files.look_at(&above);
+        self.look_again(&above);
         Ok(0)
+    }
+
+    /// `epoll`, then each that watches it or is watched by it (`up`), then those that do that with these, and so on.
+    fn rows(&self, epoll: OpenFile, up: bool) -> Vec<BTreeSet<OpenFile>> {
+        let epolls = || {
+            let opens = self.files.all();
+            opens.filter_map(|open| match &open.object {
+                Object::Epoll(epoll) => Some((open.shared, epoll)),
+                _ => None,
+            })
+        };
+        let mut rows = Vec::new();
+        let mut row = BTreeSet::from([epoll]);
+        // There is no ring, so this has an end.
+        while !row.is_empty() {
+            let next = if up {
+                let outer = epolls().filter(|(_, outer)| outer.watches(&row));
+                outer.map(|(own, _)| own).collect()
+            } else {
+                let inside = |own| {
+                    let mut outer = epolls().filter(|(outer, _)| row.contains(outer));
+                    outer.any(|(_, outer)| outer.watches(&BTreeSet::from([own])))
+                };
+                let inner = epolls().filter(|(own, _)| inside(*own));
+                inner.map(|(own, _)| own).collect()
+            };
+            rows.push(core::mem::replace(&mut row, next));
+        }
+        rows
+    }
+
+    /// Whether `outer` can watch `inner`: not if that makes a ring, or too many in a row.
+    fn can_nest(&self, outer: OpenFile, inner: OpenFile) -> bool {
+        let (above, below) = (self.rows(outer, true), self.rows(inner, false));
+        let is_ring = above.iter().any(|row| row.contains(&inner));
+        !is_ring && above.len().saturating_add(below.len()) <= MAX_NESTED
+    }
+
+    /// The call waits for what these watch, if they are `epoll` descriptors.
+    fn waits_for_epolls(&mut self, fds: impl Iterator<Item = u64>) {
+        let opens = fds.filter_map(|fd| self.files.get(fd).ok());
+        let epolls = opens.filter(|open| matches!(open.object, Object::Epoll(_)));
+        let epolls = epolls.map(|open| open.shared).collect();
+        self.call().epolls = epolls;
     }
 
     /// Up to `count` descriptors to report, with their events, and those that have none now. Those that had none before
@@ -585,6 +661,7 @@ impl Process {
                     ready,
                     data: interest.data,
                     changes: state.changes,
+                    sources: state.sources,
                 });
             } else {
                 found.quiet.push((*key, state.sources));
@@ -609,7 +686,7 @@ impl Process {
         let shared = self.files.get(fd)?.shared;
         self.epoll_mut(fd)?;
         let deadline = self.deadline(host, wait);
-        self.call().epoll = Some(shared);
+        self.call().epolls = alloc::vec![shared];
         loop {
             let Object::Epoll(epoll) = &self.files.get(fd)?.object else {
                 return Err(Errno::EINVAL);
@@ -692,6 +769,19 @@ impl Epoll {
             .wanted()
             .filter_map(|(_, interest)| interest.quiet.as_ref());
         quiet.flatten().copied()
+    }
+
+    fn watches(&self, any: &BTreeSet<OpenFile>) -> bool {
+        self.watched.keys().any(|(_, open)| any.contains(open))
+    }
+
+    /// What these stand for has changed in a way that the host does not know of.
+    pub fn look_at(&mut self, changed: &[OpenFile]) {
+        for ((_, open), interest) in &mut self.watched {
+            if changed.contains(open) {
+                interest.quiet = None;
+            }
+        }
     }
 
     /// The open file is gone.

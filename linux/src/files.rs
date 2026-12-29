@@ -589,6 +589,15 @@ impl Descriptors {
         }
     }
 
+    /// Every `epoll` that watches one of these has to look at it.
+    pub(crate) fn look_at(&mut self, changed: &[OpenFile]) {
+        for (open, _) in self.opens.iter_mut().flatten() {
+            if let Object::Epoll(epoll) = &mut open.object {
+                epoll.look_at(changed);
+            }
+        }
+    }
+
     /// This open file, which `fd` stood for, if another number still does.
     pub fn with_shared(&self, fd: u64, shared: OpenFile) -> Option<&Open> {
         let same = |open: &&Open| open.shared == shared;

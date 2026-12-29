@@ -494,6 +494,88 @@ fn epoll() {
     close(e);
 }
 
+/// One inside another, as Electron waits for what Node waits for.
+fn nested() {
+    let new = || call(EPOLL_CREATE1, [0; 6]) as usize;
+    let count = |fd| write(fd, &1u64.to_ne_bytes());
+    let [outer, inner] = [new(), new()];
+    let c = call(EVENTFD2, [0; 6]) as usize;
+    let names = &[(outer, "outer"), (inner, "inner"), (c, "c")];
+    println!("inside {}", control(outer, ADD, inner, IN));
+    println!("again {}", control(outer, ADD, inner, IN));
+    println!("a ring {}", control(inner, ADD, outer, IN));
+    println!("exclusive {}", control(inner, ADD, new(), IN | 1 << 28));
+    println!("{} {}", events(outer, names), events(inner, names));
+    println!("add {}: {}", control(inner, ADD, c, IN), events(outer, names));
+    count(c);
+    println!("{} {}", events(outer, names), events(outer, names));
+    println!("{} {}", events(inner, names), state(outer));
+    println!("{} {}", read(c).len() > 2, events(outer, names));
+    println!("other events {}", control(inner, MODIFY, c, OUT));
+    println!("{}", events(outer, names));
+    println!("less {}: {}", control(inner, DELETE, c, 0), events(outer, names));
+
+    println!("only news");
+    control(outer, MODIFY, inner, IN | EDGE);
+    control(inner, ADD, c, IN);
+    count(c);
+    println!("{} {}", events(outer, names), events(outer, names));
+    read(c);
+    println!("{}", events(outer, names));
+    count(c);
+    println!("{} {}", events(outer, names), events(outer, names));
+    read(c);
+    control(outer, MODIFY, inner, IN);
+
+    // Others change what is inside while a thread waits, in each way to wait.
+    for way in 0..3 {
+        control(inner, DELETE, c, 0);
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| match way {
+                0 => {
+                    let mut found = Event::default();
+                    let n = call(EPOLL_WAIT, [outer, &raw mut found as usize, 1, 10_000, 0, 0]);
+                    (n, found.data as usize == inner)
+                }
+                1 => {
+                    let mut fds = [outer as u64 | 1 << 32];
+                    let n = call(POLL, [fds.as_mut_ptr() as usize, 1, 10_000, 0, 0, 0]);
+                    (n, fds[0] >> 48 == 1)
+                }
+                _ => {
+                    let mut bits = [0u64; 16];
+                    bits[outer / 64] |= 1 << (outer % 64);
+                    let at = bits.as_mut_ptr() as usize;
+                    let time = [10usize, 0];
+                    let n = call(SELECT, [outer + 1, at, 0, 0, time.as_ptr() as usize, 0]);
+                    (n, bits[outer / 64] != 0)
+                }
+            });
+            std::thread::sleep(Duration::from_millis(5));
+            control(inner, ADD, c, IN);
+            std::thread::sleep(Duration::from_millis(5));
+            count(c);
+            println!("{:?}", waiter.join().unwrap());
+        });
+        read(c);
+    }
+
+    // How many in a row.
+    let row: Vec<_> = (0..8).map(|_| new()).collect();
+    for two in row.windows(2) {
+        print!("{} ", control(two[0], ADD, two[1], IN));
+    }
+    println!();
+    let row: Vec<_> = (0..8).map(|_| new()).collect();
+    for two in row.windows(2).rev() {
+        print!("{} ", control(two[0], ADD, two[1], IN));
+    }
+    println!();
+    close(inner);
+    println!("gone {}", events(outer, names));
+    [outer, c].into_iter().for_each(close);
+}
+
 fn many() {
     // A ring: every byte goes through all sockets, which are watched in one place.
     let e = call(EPOLL_CREATE1, [0; 6]) as usize;
@@ -527,5 +609,6 @@ fn main() {
     counters();
     select();
     epoll();
+    nested();
     many();
 }
