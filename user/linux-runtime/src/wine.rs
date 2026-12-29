@@ -67,6 +67,8 @@ renew() {
         ls "$theirs" | sort | comm -12 /tmp/own - | sed "s|^|$theirs/|" | xargs -r ln -s -t "$own"
     done
     draw
+    # Wine does the same by itself before its first program if this is not the time of its list of files. Then it would be done twice.
+    stat -c %Y "$wines/share/wine/wine.inf" > "$HOME/.wine/.update-timestamp"
     wine wineboot --update
     wineserver -w
     share_all
