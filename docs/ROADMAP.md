@@ -66,11 +66,12 @@ Not a decided order, only what is missing for somebody who wants to use Toren ev
 
 * **The browser and SMT.** The table below requires protection between two threads of a core before a browser runs foreign code (DOS-267,
   [#858](https://github.com/PsychoTed/Toren-OS/issues/858)). Nothing of it is built, but Chromium runs, and the app library
-  lets the user install browsers. Either the protection comes next, or the requirement changes to a warning.
-* **The kernel's size.** 756 KiB on `main` (CI, 2026-12-28), over the soft limit of 512 and 12 KiB below the hard limit of 768
-  (`tests/budget.txt`). The review of its size freed 84 KiB on 2026-12-25, and the IOMMU, lent devices and sound have used them since. The next larger
-  kernel change needs either space or a decision.
+  lets the user install browsers. The protection comes next (decided by John 2026-12-29). Until then browsers run without it.
+* **The kernel's size.** 756 KiB on `main` (CI, 2026-12-28), over the soft limit of 512. The hard limit was raised from 768 to 850 KiB for now
+  (decided by John 2026-12-29, `tests/budget.txt`), so there are 94 KiB left. The review of its size freed 84 KiB on 2026-12-25, and the IOMMU, lent
+  devices and sound have used them since.
 * **Decisions still marked as proposals.** Many ADRs whose code is on `main` still say "Proposal" ([list](adr/README.md)).
+  That was so until 2026-12-29, when John approved 25 of them together. What is left is to [review them one by one](adr/README.md#status-to-review).
 
 ## Kernel track
 
@@ -172,6 +173,6 @@ threads of sound priority, with a limit. The rest is needed for the 64 samples o
 * Before 1.0: is the hardware log still on from the start? It is while Toren is in development
   ([ADR-0046](adr/0046-logs-for-crashes-the-system-and-the-hardware.md)).
 * How much of the toolkit API in 0.7 must be frozen before the first outside apps are written?
-  Proposed in [ADR-0033](adr/0033-app-toolkit-api.md): SemVer `0.7.x` keeps the listed surface
+  Decided in [ADR-0033](adr/0033-app-toolkit-api.md): SemVer `0.7.x` keeps the listed surface
   unbroken; 1.0 only after three real apps, one built only from the public docs (or by an outside
   contributor), with every doc gap it hit fixed first.

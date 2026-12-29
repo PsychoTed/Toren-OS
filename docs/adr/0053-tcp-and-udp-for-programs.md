@@ -1,6 +1,7 @@
 # ADR-0053: TCP and UDP for programs
 
-- **Status:** Proposal; who gets which right (points 2 and 3) was decided by John on 2026-12-23
+- **Status:** Decided (John, 2026-12-29, approved together with others, to be reviewed one by one). Decided earlier: who gets which right (points 2 and 3) was decided by John on 2026-12-23
+- **Implementation:** Partly built (2026-12-29): connections, datagrams, names, and the grant `network` in app manifests. **Not built:** the question to the user about the home network (`local`), broadcast and multicast, and `listen` for apps.
 - **Type:** Architecture
 - **Supplements:** [ADR-0027](0027-app-sandboxing-policy.md) (network is a capability), [ADR-0032](0032-network-stack-and-browser-track.md) (all network code in user mode), [ADR-0036](0036-app-manifests-and-the-apps-menu.md) (manifests), [ADR-0037](0037-powerbox-file-open-and-save.md) (badges)
 - **Date:** 2026-12-23

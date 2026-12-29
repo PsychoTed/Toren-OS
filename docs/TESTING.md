@@ -309,12 +309,14 @@ code. First time: 0.4 step 3 reached 256 KiB, and John decided soft 300, hard 38
 (memory objects) reached 304 KiB, and John decided soft 400, hard 512 KiB: the limits are there to keep the
 kernel lean, not to stop needed work. For the driver ABI work, John revised the limits to
 512 KiB soft and 640 KiB hard on 2026-12-13, and to 768 KiB hard on 2026-12-22, so that virtual machines (the driver VM,
-which brings Wi-Fi) fit in the ordinary kernel. Review the release kernel's size after the
+which brings Wi-Fi) fit in the ordinary kernel. On 2026-12-29 John raised the hard limit to 850 KiB for now: the kernel was at 756,
+and protection between two threads of a core (DOS-267) and lending a graphics card ([ADR-0071](adr/0071-graphics-sound-and-other-devices.md))
+need room. The soft limit stayed. Review the release kernel's size after the
 first successful USB boot on real hardware.
 
 | Metric | What | Current limits |
 |---|---|---|
-| `kernel_kib` | The release kernel's image in memory (the ELF segments, page-rounded). Not the file size, which contains debug info. 0.2.1: 336 KiB. Before 0.5 the self-tests were included | soft 512, hard 768 (previous: 512/640, 0.5: 400/512, 0.4: 300/384, 0.3: 230/256) |
+| `kernel_kib` | The release kernel's image in memory (the ELF segments, page-rounded). Not the file size, which contains debug info. 0.2.1: 336 KiB. Before 0.5 the self-tests were included | soft 512, hard 850 (previous: 512/768, 512/640, 0.5: 400/512, 0.4: 300/384, 0.3: 230/256) |
 | `text_kib`, `rodata_kib`, `data_kib`, `bss_kib` | Same per section: code, constants, initialized data, zeroed data | measured |
 | `ram_used_kib` | Physical memory taken by the kernel from the allocator at rest after boot (heap, page tables, stacks), 512 MiB RAM, one core. 0.2.1: 1,244 KiB | measured (hard 1,370 until #592) |
 | `ram_kernel_kib` | `ram_used_kib` without page tables. The same on every run; the page tables are not (random heap and stack placement, boot module layout in the direct map) | hard 1,242 |

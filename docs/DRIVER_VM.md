@@ -21,7 +21,7 @@ A Linux guest needs these things that Toren does not have:
 The guest keeps x87/SSE only (AVX stays hidden), which 64-bit Linux accepts.
 
 **Size:** the release kernel is 672 KiB, and 616 KiB without `hypervisor` (measured on 2026-12-23). The hard limit went
-from 640 to 768 KiB for it (decided by John 2026-12-22), so that other kernel work has room.
+from 640 to 768 KiB for it (decided by John 2026-12-22), so that other kernel work has room. It has been 850 KiB since 2026-12-29.
 Everything that can live in user mode does.
 
 ## Steps
@@ -434,8 +434,8 @@ objects of 48 MiB each, fixed before it runs, below 4 GiB, and one CPU. **Propos
    all RAM. They are shown to the guest in a separate range of addresses, and taken away by the same steps as in 3 when the program ends.
 5. **Several CPUs,** last: shaders are compiled in the guest, but one CPU shows whether it works.
 
-1 and 2 come with lending the card, 3 and 4 with the first Toren program that draws on it, 5 after measurements. The kernel has little room left below its
-768 KiB, so each step says what it costs before it is built.
+1 and 2 come with lending the card, 3 and 4 with the first Toren program that draws on it, 5 after measurements. The kernel is at 756 of at most
+850 KiB (2026-12-29), so each step says what it costs before it is built.
 
 ## The guest image
 

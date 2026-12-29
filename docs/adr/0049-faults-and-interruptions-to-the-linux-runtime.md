@@ -1,6 +1,6 @@
 # ADR-0049: A Linux program's faults and interruptions go to its runtime, and the kernel takes nothing back
 
-- **Status:** Proposal
+- **Status:** Decided (John, 2026-12-29, approved together with others, to be reviewed one by one)
 - **Type:** Kernel interface, security policy
 - **Supplements:** [ADR-0017](0017-personalities-and-abi-preparations.md) (requirement 2 and its security contract), [ADR-0042](0042-linux-personality-library-and-process.md), [ADR-0047](0047-code-made-while-a-program-runs.md)
 - **Date:** 2026-12-22
