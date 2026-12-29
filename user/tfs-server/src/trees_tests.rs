@@ -1569,10 +1569,13 @@ fn several_places_in_one_root() {
 
     // Every node has a number of its own, and the same one from everywhere.
     let own = files.create(root, b"own", Kind::File, 0o644).unwrap();
+    // The permissions are as they are, also where nothing can be changed: a copy gets them too.
     let (usr, about) = files.lookup(root, b"usr").unwrap();
-    assert_eq!((about.kind, about.permissions), (Kind::Folder, 0o555));
+    assert_eq!((about.kind, about.permissions), (Kind::Folder, 0o755));
+    assert!(about.to_read);
     let (home, about) = files.lookup(root, b"home").unwrap();
     assert_eq!((about.kind, about.permissions), (Kind::Folder, 0o755));
+    assert!(!about.to_read);
     let list = files.list(root).unwrap();
     let mut list: Vec<_> = list.iter().map(|e| (&e.name[..], e.node)).collect();
     list.sort_unstable();
@@ -1581,7 +1584,8 @@ fn several_places_in_one_root() {
     let (link, _) = files.lookup(usr, b"link").unwrap();
     assert_eq!(files.read_link(link).unwrap(), b"lib");
     let (library, about) = files.lookup(lib, b"libc").unwrap();
-    assert_eq!((about.permissions, about.size), (0o555, 100_000));
+    assert_eq!((about.permissions, about.size), (0o755, 100_000));
+    assert!(about.to_read);
     assert_eq!(files.metadata(library), Ok(about));
     assert_eq!(files.list(lib).unwrap()[0].node, library);
     assert!([usr, home, lib, library].iter().all(|n| n >> 62 == 0));
