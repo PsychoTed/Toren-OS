@@ -560,6 +560,20 @@ pub fn usb_disk() -> bool {
     USB_DISK.load(Ordering::Relaxed)
 }
 
+/// `disk=stick`: the USB disk to install on is the stick that the computer was started from
+/// (docs/INSTALLER.md "On the stick itself"). Everything that is read from it is in memory by then.
+static START_STICK: AtomicBool = AtomicBool::new(false);
+
+/// Set before the USB drivers start. It means something only in the boot that installs.
+pub fn set_start_stick() {
+    set_usb_disk();
+    START_STICK.store(true, Ordering::Relaxed);
+}
+
+fn start_stick() -> bool {
+    START_STICK.load(Ordering::Relaxed) && install_boot() && !update_boot()
+}
+
 type UsbDisk = (TryArc<Endpoint>, Table);
 /// The endpoint each USB driver may serve a disk on, until [`start_usb_disk`] has chosen.
 static USB_DISKS: Mutex<Vec<UsbDisk>> = Mutex::new(Vec::new());
@@ -571,8 +585,15 @@ pub fn usb_disk_grant(address: (u16, u8, u8, u8)) -> Option<(alloc::string::Stri
         return None;
     }
     let guid = |guid: [u8; 16]| u128::from_be_bytes(guid);
-    let wanted = if install_boot() {
-        alloc::format!("disk=install not={:032x}", guid(crate::limine::boot_disk()))
+    let started = crate::limine::boot_disk();
+    let wanted = if start_stick() {
+        if started == [0; 16] {
+            crate::println!("Disk: the stick cannot be recognized: it has no GUID partition table");
+            return None;
+        }
+        alloc::format!("disk=install is={:032x}", guid(started))
+    } else if install_boot() {
+        alloc::format!("disk=install not={:032x}", guid(started))
     } else {
         alloc::format!("disk=serve has={:032x}", guid(crate::limine::boot_partition()?))
     };
@@ -971,7 +992,8 @@ pub fn install_code() -> [u8; 4] {
 /// code, the language and keyboard layout for the installed disk's
 /// `toren/boot.conf` (ADR-0028) and the typed text
 /// (`argon2-kib=<budget> lang=<code> keymap=<code> <code> <typed>`, and before the code `card=all` or `card=part` for a
-/// network card that is not fully shielded, ADR-0067, and `disk=usb` when the disk is a USB disk). It gets
+/// network card that is not fully shielded, ADR-0067, and `disk=usb` when the disk is a USB disk, or
+/// `disk=stick` when it is the stick that the computer was started from). It gets
 /// the partition server's endpoint only in the installer's boot; otherwise it
 /// says how to get there and writes nothing. In the "Update Toren OS" boot the
 /// arguments start with `mode=update`, and it updates the disk instead. To install it also gets
@@ -1003,7 +1025,11 @@ pub fn install_driven(typed: &str, console: Option<TryArc<Terminal>>, drive: Opt
     #[cfg(not(all(feature = "hypervisor", target_arch = "x86_64")))]
     let card: Option<bool> = None;
     let card = card.map_or("", |all| if all { "card=all " } else { "card=part " });
-    let disk = if usb_disk() { "disk=usb " } else { "" };
+    let disk = match usb_disk() {
+        true if start_stick() => "disk=stick ",
+        true => "disk=usb ",
+        false => "",
+    };
     let args = alloc::format!("{mode}{disk}argon2-kib={budget} lang={lang} keymap={keymap} {card}{code} {typed}");
     let block = INSTALL_DISK.lock().clone();
     let mut grants = alloc::vec::Vec::new();

@@ -368,7 +368,7 @@ clean music down to 5 ms.
 
 ## Graphics
 
-**Begun: Toren can lend a second NVIDIA card, but no real one has been lent yet, and no image has the guest** ([ADR-0071](adr/0071-graphics-sound-and-other-devices.md), step 5). First comes a test stick that starts the guest's Linux directly on a
+**Begun: Toren lends a second NVIDIA card and a guest draws with it, but no program of Toren can use it yet, and no image has the guest** ([ADR-0071](adr/0071-graphics-sound-and-other-devices.md), step 5). First comes a test stick that starts the guest's Linux directly on a
 computer, without Toren (`tools/driver-vm/try-graphics-stick.sh`). For each graphics unit it tells: numbers, IOMMU group, kinds of reset and memory
 windows; whether Linux starts it; and whether Mesa draws 1920 × 1080 on it without a screen, how fast, and how long the copy to ordinary memory
 takes. A second NVIDIA card is then taken from its driver, reset and started again three times, as when a guest ends. The log goes to the stick. Every run has a log of its own.
@@ -389,9 +389,19 @@ times of three. Linux turns the HP's IOMMU off, because the built-in unit flicke
 ([ADR-0071](adr/0071-graphics-sound-and-other-devices.md), source 15). That is about pictures and not about safety, so Toren leaves it on.
 
 For the RTX 2060: no wrong pictures, and the IOMMU reported no forbidden access. In both runs the NVIDIA card was taken from its driver, reset and started again three times, in 2.2
-to 2.4 s each, and drew as fast afterwards. The driver shut the card's own firmware down before each reset; **a guest that is killed will not, and that is not tried.**
+to 2.4 s each, and drew as fast afterwards. The driver shut the card's own firmware down before each reset; a guest that crashes does not, and that works too (below).
 The card's four functions are alone in their IOMMU group, but for the port that they are behind. The driver found the card's own firmware in the card and did
 not need ACPI. The copy is faster than the 1 to 3 ms that ADR-0071 estimated.
+
+**The same card lent by Toren (2026-12-29):** as fast as with Linux alone. Seen on two photos, of one run:
+
+| | Pictures a second | Drawing | Copy to ordinary memory | Wrong pictures |
+|---|---|---|---|---|
+| Linux alone, IOMMU on | 385 | 1.63 ms | 0.73 ms | 0 |
+| Lent by Toren, two of the guests | 390.5 and 387.0 | 1.65 and 1.68 ms | 0.74 and 0.73 ms | 0 |
+
+Each guest crashed on purpose in the middle of a drawing. Toren took the card back, reset it and started the next guest, which drew as before, up to the limit of three restarts.
+Of the guest's 192 MiB, 88 were free. The photos show only a part of the output, so they do not say whether the IOMMU reported anything.
 
 **NVIDIA's firmware may be passed on with Toren:** its licence lets the unmodified files be copied "solely for use on operating systems distributed under the
 terms of an OSI-approved open source license", with the licence beside them (`LICENCE.nvidia` in linux-firmware, section 2.1.2; read 2026-12-28). MIT and Apache-2.0 are such
@@ -399,7 +409,7 @@ licences. For the RTX 20 series one version is 14 MB packed. AMD's terms have no
 
 ### What lending a graphics card needs that a network card did not
 
-From the source of Linux 6.18.70's `nouveau` and of Toren. **Built** means tried in QEMU with an imitated card, not with a real one:
+From the source of Linux 6.18.70's `nouveau` and of Toren. **Built** means tried in QEMU with an imitated card, and on the RTX 2060:
 
 | | Why | Where |
 |---|---|---|
@@ -419,7 +429,8 @@ the card back, resets it and starts the guest again, three times. The boot modul
 ### Memory for the graphics guest
 
 Games, video editing and language models need much, so the limits are lifted by design and not raised to the next number. Today a guest has at most four memory
-objects of 48 MiB each, fixed before it runs, below 4 GiB, and one CPU. **Proposed, not decided:**
+objects, 192 MiB together for graphics, fixed before it runs, below 4 GiB, and one CPU. **Decided by John on 2026-12-29:** the guest's memory grows and shrinks as
+needed, one program may have nearly all RAM, and a guest that does not give back is ended and started again. The steps:
 
 1. **2 MiB pages** in the nested tables and in the IOMMU's, both for memory and for windows. One GiB then takes 512 entries instead of 262144.
    **Built.** The 64 MiB of today's guest take 5 tables. **Not for the memory of guests on many Intel CPUs:** there a guest that changes the size of a page that it
@@ -434,8 +445,84 @@ objects of 48 MiB each, fixed before it runs, below 4 GiB, and one CPU. **Propos
    all RAM. They are shown to the guest in a separate range of addresses, and taken away by the same steps as in 3 when the program ends.
 5. **Several CPUs,** last: shaders are compiled in the guest, but one CPU shows whether it works.
 
-1 and 2 come with lending the card, 3 and 4 with the first Toren program that draws on it, 5 after measurements. The kernel is at 756 of at most
-850 KiB (2026-12-29), so each step says what it costs before it is built.
+1 came with lending the card. 2 and the kernel's part of 3 and 4 come next, then the first Toren program that draws on it, and 5 after measurements. The kernel had
+756 KiB of its 850 when this was decided, and each step says what it costs.
+
+### How a program's drawing reaches the guest
+
+**Planned, not built.** Tried on 2026-12-29, only to see that the parts fit: in a small Linux in QEMU, Mesa's `virtio` driver sent the test drawing through Venus to
+`virglrenderer` 1.3.0, which had Mesa's software driver draw it. The picture was the same, byte for byte, as when the software driver drew it without Venus, and `virglrenderer` built
+without changes. That run used `virglrenderer`'s own test server over a Unix socket. It says nothing about NVIDIA's card, about speed, or about the way below for memory.
+
+```text
+program, with Mesa's virtio driver, unchanged
+   | ioctl on /dev/dri/renderD128
+Toren's Linux library                         answers as a virtio-gpu card
+   | IPC, with the memory objects themselves
+vm-host                                       checks every number, shows the memory to the guest
+   | short messages, virtio console port
+guest: one render process for each connection virglrenderer, then Mesa's NVK, then nouveau
+```
+
+**A connection** is one opening of `/dev/dri/renderD128`. A Windows game is many Linux processes, and several of them open the card. Each connection has an endpoint of
+its own to `vm-host`, so that nobody can name another's areas, and there is a limit on how many a program may have.
+
+**Memory: the program's side makes it, the guest only borrows it.** Mesa has a mode for this, where the card says that it has *guest VRAM* (`VIRTGPU_PARAM_GUEST_VRAM`):
+the driver first asks for a piece of memory, and then tells the renderer to import it (`VkImportMemoryResourceInfoMESA`). Without that mode the renderer picks the memory
+itself, which would put it in the guest's own memory and count it as nobody's. So:
+
+| Memory | Who makes it | Whose it is |
+|---|---|---|
+| What the program can reach (commands, data, finished pictures) | The Linux library, as one or more memory objects | The program's, counted as its own (ADR-0039) |
+| What only the card reaches (textures, most of a game) | The guest's driver, on the card | The card's own memory; never shown to Toren |
+
+**Where the guest sees it.** One range of guest addresses, from 64 GiB up to 256 GiB, holds nothing but such areas. The guest's own memory stays below it, and all of it is below
+2³⁹, which is as far as some Intel processors and IOMMUs count. `vm-host` places the areas, each on whole pages, and those of 2 MiB or more on a 2 MiB boundary so that they
+take large pages. Memory that consists of several objects is put in a row, and the guest sees one area. The areas are mapped without the right to run code, so the fault that keeps the guest's own memory on small pages (1 above) does not concern them.
+
+**Taking an area away,** when the program frees it or ends:
+
+1. `vm-host` tells the guest, whose render process lets go and answers.
+2. The kernel removes the area from the CPU's nested tables and from the IOMMU's, and waits for both to confirm. Only then can the memory be anybody else's.
+3. If the guest does not answer in time, step 2 is done anyway. The guest may then still have something pointing there, so it is ended and started again, and
+   the address is not used before that. Otherwise a new program's area could turn up where an old one was.
+
+The kernel relies on step 2 only, never on the guest's answer.
+
+**Messages** between `vm-host` and the guest. Each has a fixed head (kind, connection number, length), and at most 64 KiB follow:
+
+| To the guest | Contents |
+|---|---|
+| `begin`, `end` | A connection's number. `end` stops its render process |
+| `area` | Number, address in the range, size |
+| `drop` | Number; answered with `dropped` |
+| `submit` | Commands for `virglrenderer`, which queue, and a number to answer with when they are done |
+
+| From the guest | Contents |
+|---|---|
+| `ready` | What the renderer can do (Venus's `capset`, 160 bytes), passed on to the program |
+| `dropped`, `done` | The number |
+| `lost` | The connection's render process has ended; the program is told that the device is lost |
+
+Most commands never take this way. Venus puts them in a ring in one of the shared areas, which the render process reads by itself, and `submit` only wakes it when it has gone to sleep.
+
+**What the Linux library answers** as `/dev/dri/renderD128`. This is all that the driver asks for in Mesa 26.2.4 (`vn_renderer_virtgpu.c`):
+
+| Call | Answer |
+|---|---|
+| `GETPARAM`, `GET_CAPS`, `CONTEXT_INIT` | 3D, blobs, guest VRAM and the `capset`; the last one is `begin` |
+| `RESOURCE_CREATE_BLOB`, `MAP`, `RESOURCE_INFO`, `GEM_CLOSE` | New memory objects and `area`; the program's own mapping of it; its size; `drop` |
+| `EXECBUFFER` | `submit`, with sync objects that are signalled by `done`. It reaches the library as a notification, which can be waited for together with other events |
+| `PRIME_HANDLE_TO_FD`, `PRIME_FD_TO_HANDLE` | A descriptor for the memory object, which is how a finished picture goes to the window without a copy |
+| Sync objects (`DRM_IOCTL_SYNCOBJ_*`) | Kept in the library; the guest does not see them |
+
+**Not known yet:**
+
+* Whether NVK draws into imported memory of this kind, and at what speed. Its code takes it (`nvkmd_dev_import_dma_buf`), but only a real card can show it.
+* The guest needs a small driver of ours that turns an address in the range into the kind of descriptor that `nouveau` imports (a `dma-buf`). Linux's `udmabuf` does it only for memory
+  that Linux owns itself.
+* The range is not Linux's memory, so that driver has to see to it that the CPU's mapping of it is cached; otherwise reading commands is slow.
+* Venus on NVK is not among the combinations that Mesa lists as tested.
 
 ## The guest image
 

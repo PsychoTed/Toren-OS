@@ -1022,9 +1022,13 @@ pub fn convert<D: Sectors>(
 /// The GPT names of the two slots.
 pub const SLOT_NAMES: [&str; 2] = ["Toren system A", "Toren system B"];
 
+/// The descriptors of an ISO 9660 file system begin at 32 KiB.
+const ERASED_START: u64 = 64 * 1024;
+
 /// Overwrite every place a partition table of this module's shape can be found with zeros: the
 /// protective MBR, the primary header and entry array, and the backup array and header at the
 /// end of the disk. After this the disk has no table (mode A, step 1 of docs/INSTALLER.md).
+/// The start goes up to [`ERASED_START`], so that a stick with an ISO on it is not taken for a CD.
 pub fn erase(dev: &mut impl Sectors) -> Result<(), &'static str> {
     let size = dev.sector_size();
     let sectors = dev.sectors();
@@ -1036,7 +1040,7 @@ pub fn erase(dev: &mut impl Sectors) -> Result<(), &'static str> {
         return Err("disk too small");
     }
     let zero = &buf[..size as usize];
-    for lba in (0..head).chain(sectors - head + 1..sectors) {
+    for lba in (0..head.max(ERASED_START / size)).chain(sectors - head + 1..sectors) {
         dev.write(lba, zero)?;
     }
     Ok(())
@@ -2027,8 +2031,11 @@ mod tests {
         };
         let parts = [e(EFI_SYSTEM, 2048, 4095), e(MS_BASIC_DATA, 4096, 100_000)];
         write_table(&mut img, [1; 16], &parts).unwrap();
+        // Where an ISO says that it is one.
+        img.at(64)[1..6].copy_from_slice(b"CD001");
         assert_eq!(read(&mut img).unwrap().used, 2);
         erase(&mut img).unwrap();
+        assert!(img.data[..64 * 1024].iter().all(|&b| b == 0));
         assert_eq!(read(&mut img).unwrap().kind, Kind::None);
     }
 

@@ -129,7 +129,9 @@ pub fn init_interrupts() {
 
 /// Start the other cores and wait at most a second until they have left the boot loader's
 /// memory. Returns how many run.
-pub fn start_aps(single_cpu: bool) -> usize {
+///
+/// No core of ours has several threads (a Raspberry Pi 5 has none), and nothing here reads whether one does.
+pub fn start_aps(single_cpu: bool, _threads: Option<crate::cpu::Threads>) -> usize {
     let _ = crate::cpu::register(crate::cpu::CpuInfo::new(0, mpidr()));
     // No answer: there may be cores in the boot loader's memory, so it is kept.
     let Some(mp) = crate::limine::MP.request.response() else { return 1 };
@@ -289,6 +291,14 @@ pub fn shootdown_timeout_mask() -> u64 {
 /// How many cores the machine has, also those that do not run.
 pub fn present_count() -> usize {
     PRESENT.load(Ordering::Relaxed) as usize
+}
+
+pub fn resting_count() -> usize {
+    0
+}
+
+pub fn siblings(_cpu: usize) -> u16 {
+    0
 }
 
 pub fn parked_count() -> usize {
