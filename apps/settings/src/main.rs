@@ -4,11 +4,12 @@
 //! (docs/THEMES.md, ADR-0043). The page Display tries another scale. The page Logs turns the hardware log on or off
 //! and saves the logs on a USB stick (ADR-0046). The page Date and time chooses the time zone
 //! (ADR-0057), Language and keyboard the language and the layout, and Network
-//! whether a card that the computer cannot shield is used (ADR-0067). The app only reads settings
+//! whether a card that the computer cannot shield is used (ADR-0067). Security has that choice and the others
+//! between protection and speed (ADR-0028). The app only reads settings
 //! (`settings-read`); the rest goes through the import worker
 //! (`theme-import`), which cannot keep a look or a scale either, and the log worker
 //! (`logs`), which never tells what is in a log and also saves the time zone, the language, the layout
-//! and the network choice.
+//! and the protections. Less protection waits for the user behind Ctrl+Alt+Del.
 #![cfg_attr(target_os = "none", no_std)]
 #![cfg_attr(target_os = "none", no_main)]
 
@@ -34,6 +35,10 @@ mod logs;
 mod network;
 #[cfg(any(target_os = "none", test))]
 mod places;
+#[cfg(any(target_os = "none", test))]
+mod protections;
+#[cfg(any(target_os = "none", test))]
+mod security;
 #[cfg(test)]
 mod tests;
 #[cfg(any(target_os = "none", test))]
@@ -75,6 +80,8 @@ mod target {
     use crate::display::Display;
     use crate::locale::Locale;
     use crate::network::Network;
+    use crate::protections::{Protections, Wishes};
+    use crate::security::Security;
     use crate::time::{Reading, Time};
     use crate::{export, worker};
     use libtoren::{Deadline, Endpoint, clock_get, startup::Startup};
@@ -140,17 +147,39 @@ mod target {
         let locale = log_worker
             .and_then(worker::locale)
             .map(|worker| Locale::new(worker, || (toren_app::language(), toren_app::keyboard())));
-        let cards = move || {
+        let protections = move || {
             let deadline = Deadline::At(clock_get().ok()?.saturating_add(READ_NS));
-            match client?.get(Key::NetworkCards, deadline).ok()?.0 {
-                Value::NetworkCards(cards) => Some(cards),
+            let get = |key| Some(client?.get(key, deadline).ok()?.0);
+            match (
+                get(Key::SecurityThreads)?,
+                get(Key::SecurityBarrier)?,
+                get(Key::NetworkCards)?,
+            ) {
+                (Value::Threads(threads), Value::Barrier(barrier), Value::NetworkCards(cards)) => {
+                    Some(Protections {
+                        threads,
+                        barrier,
+                        cards,
+                    })
+                }
                 _ => None,
             }
         };
         let network = log_worker
             .and_then(worker::network)
-            .map(|worker| Network::new(worker, cards));
-        let page = Page::new(look, themes, display, time, locale, network, logs);
+            .map(|worker| Network::new(Wishes::new(worker, protections)));
+        let security = log_worker
+            .and_then(worker::security)
+            .map(|worker| Security::new(Wishes::new(worker, protections)));
+        let page = Page::new(
+            look,
+            themes,
+            display,
+            time,
+            locale,
+            (network, security),
+            logs,
+        );
         toren_app::run(start, "settings", page, &crate::TRANSLATIONS)
     }
 }

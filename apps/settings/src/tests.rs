@@ -7,6 +7,8 @@ use crate::display::Display;
 use crate::export::{snapshot, theme_file};
 use crate::locale::Locale;
 use crate::network::Network;
+use crate::protections::{Protections, Wishes};
+use crate::security::{self, Security};
 use crate::theme;
 use crate::time::{Reading, Time};
 use std::sync::{Arc, Mutex};
@@ -16,8 +18,8 @@ use toren_settings::import::{Look, Outcome, Trial};
 use toren_settings::logs::{self, Trouble};
 use toren_settings::reader::Rejection;
 use toren_settings::{
-    HardwareClock, Key, NetworkCards, Resolution, Scale, Theme, ThemeId, ThemeResult, Value,
-    Values, defaults,
+    Barrier, HardwareClock, Key, NetworkCards, Resolution, Scale, Theme, ThemeId, ThemeResult,
+    Threads, Value, Values, defaults,
 };
 use toren_time::Zone;
 
@@ -176,7 +178,7 @@ fn open_page<L: Fn() -> Option<Values>>(
     let now = Arc::new(Mutex::new(("en", Layout::Us)));
     let locale = logs.clone().map(|calls| locale(calls, now));
     Ui::new(
-        Page::new(look, worker, None, time, locale, None, logs),
+        Page::new(look, worker, None, time, locale, (None, None), logs),
         environment,
         size,
     )
@@ -941,7 +943,7 @@ impl LocalePage {
             None,
             Some(time),
             Some(locale),
-            None,
+            (None, None),
             Some(other),
         );
         let mut ui = Ui::new(page, environment, THEMES).unwrap();
@@ -1080,7 +1082,7 @@ impl DisplayPage {
         let logs = LogCalls::default();
         let time = Time::new(logs.clone(), || Reading::UNKNOWN);
         let locale = locale(logs.clone(), Arc::new(Mutex::new(("en", Layout::Us))));
-        let network = Network::new(logs.clone(), || None);
+        let network = Network::new(Wishes::new(logs.clone(), || None));
         let look: ReadLook = || Some(look());
         let page = Page::new(
             look,
@@ -1088,7 +1090,7 @@ impl DisplayPage {
             Some(display),
             Some(time),
             Some(locale),
-            Some(network),
+            (Some(network), None),
             Some(logs),
         );
         let mut ui = Ui::new(page, environment, THEMES).unwrap();
@@ -1204,17 +1206,26 @@ fn the_display_page_fits_in_every_language() {
     }
 }
 
-/// The page Network, with nothing else but Appearance and Logs.
-struct NetworkPage {
+/// The page Network or Security, with nothing else but Appearance and Logs.
+struct ProtectionPage {
     ui: Ui<Page<ReadLook, Calls, LogCalls>>,
     calls: LogCalls,
     /// What the settings service says.
-    cards: Arc<Mutex<Option<NetworkCards>>>,
+    saved: Arc<Mutex<Option<Protections>>>,
     time: std::time::Duration,
 }
 
-impl NetworkPage {
-    fn new(language: &'static str, cards: Option<NetworkCards>) -> Self {
+/// As on a new installation.
+const NEW: Protections = Protections {
+    threads: Threads::Automatic,
+    barrier: Barrier::On,
+    cards: NetworkCards::All,
+};
+const LEAVE: (Threads, Barrier, NetworkCards) =
+    (Threads::Unknown, Barrier::Unknown, NetworkCards::Unknown);
+
+impl ProtectionPage {
+    fn new(language: &'static str, saved: Option<Protections>, facts: Option<u32>) -> Self {
         let environment = Environment {
             language,
             translations: &crate::TRANSLATIONS,
@@ -1222,21 +1233,34 @@ impl NetworkPage {
             palette: Palette::NIGHT,
             fonts: Vec::new(),
         };
-        let (calls, cards) = (LogCalls::default(), Arc::new(Mutex::new(cards)));
-        let shown = cards.clone();
-        let network = Network::new(calls.clone(), move || *shown.lock().unwrap());
+        let (calls, saved) = (LogCalls::default(), Arc::new(Mutex::new(saved)));
+        let read = saved.clone();
+        let wishes = Wishes::new(calls.clone(), move || *read.lock().unwrap());
         let logs = Some(LogCalls::default());
         let look: ReadLook = || Some(look());
-        let page = Page::new(look, None, None, None, None, Some(network), logs);
+        let pages = match facts {
+            None => (Some(Network::new(wishes)), None),
+            Some(_) => (None, Some(Security::new(wishes))),
+        };
+        let page = Page::new(look, None, None, None, None, pages, logs);
         let mut ui = Ui::new(page, environment, THEMES).unwrap();
         go(&mut ui, 1);
         let time = std::time::Duration::ZERO;
-        Self {
+        let mut page = Self {
             ui,
             calls,
-            cards,
+            saved,
             time,
+        };
+        if facts.is_some() {
+            assert_eq!(page.jobs(), [logs::Request::Security]);
+            page.answer(Some(logs::Answer::Security(facts)));
         }
+        page
+    }
+
+    fn security(facts: u32) -> Self {
+        Self::new("en", Some(NEW), Some(facts))
     }
 
     fn switch(&self) -> SemanticNode {
@@ -1244,70 +1268,233 @@ impl NetworkPage {
         nodes.find(|n| n.checked.is_some()).unwrap()
     }
 
-    fn press(&mut self) {
-        let at = self.switch().bounds;
+    fn press_at(&mut self, at: Rect) {
         let (x, y) = ((at.x + at.width / 2) as i32, (at.y + at.height / 2) as i32);
         self.ui.pointer(x, y, Pointer::Press(Button::Primary));
         self.ui.pointer(x, y, Pointer::Release(Button::Primary));
+    }
+
+    fn press(&mut self) {
+        self.press_at(self.switch().bounds);
+    }
+
+    fn click(&mut self, name: &str) {
+        let nodes = self.ui.semantics();
+        let node = nodes
+            .iter()
+            .find(|n| n.name.starts_with(name) && !matches!(n.role, SemanticRole::Label));
+        let node = node.unwrap_or_else(|| panic!("no {name}: {nodes:?}"));
+        self.press_at(node.bounds);
     }
 
     fn jobs(&self) -> Vec<logs::Request> {
         std::mem::take(&mut self.calls.0.lock().unwrap().0)
     }
 
+    /// Let `seconds` pass.
+    fn wait(&mut self, seconds: u64) -> String {
+        for _ in 0..seconds {
+            self.ui.tick(self.time);
+            self.time += std::time::Duration::from_secs(1);
+            self.ui.tick(self.time);
+        }
+        status(&self.ui)
+    }
+
     fn answer(&mut self, answer: Option<logs::Answer>) -> String {
         self.calls.0.lock().unwrap().1.push(answer);
-        self.ui.tick(self.time);
-        self.time += std::time::Duration::from_secs(1);
-        self.ui.tick(self.time);
+        let status = self.wait(1);
         assert!(self.calls.0.lock().unwrap().1.is_empty(), "not polled");
-        status(&self.ui)
+        status
+    }
+
+    fn save(&mut self, saved: Protections) {
+        *self.saved.lock().unwrap() = Some(saved);
+    }
+
+    /// The buttons that show as chosen.
+    fn chosen(&self) -> Vec<String> {
+        let nodes = buttons(&self.ui).into_iter();
+        nodes.filter(|n| n.selected).map(|n| n.name).collect()
+    }
+
+    fn says(&self, text: &str) -> bool {
+        self.ui.semantics().iter().any(|n| n.name.contains(text))
     }
 }
 
+/// What a wish for only this asks for.
+fn wish(change: impl Fn(&mut (Threads, Barrier, NetworkCards))) -> logs::Request {
+    let mut wish = LEAVE;
+    change(&mut wish);
+    logs::Request::Protection(wish.0, wish.1, wish.2)
+}
+
+const SAVED: &str = "Saved. It applies from the next start.";
+const NOT_SAVED: &str = "The choice could not be saved. Try again.";
+const ASKS: &str = "Press Ctrl+Alt+Del and allow it there";
+
 #[test]
 fn the_network_switch_shows_what_is_saved() {
-    use logs::{Answer, Request};
-    let mut page = NetworkPage::new("en", Some(NetworkCards::All));
+    use logs::{Answer, Protected};
+    let mut page = ProtectionPage::new("en", Some(NEW), None);
+    let shielded = Protections {
+        cards: NetworkCards::Shielded,
+        ..NEW
+    };
     assert_eq!(page.switch().checked, Some(true));
     page.press();
     // A second press meanwhile does not ask again.
     page.press();
-    assert_eq!(page.jobs(), [Request::NetworkCards(NetworkCards::Shielded)]);
-    *page.cards.lock().unwrap() = Some(NetworkCards::Shielded);
-    let status = page.answer(Some(Answer::Setting(true)));
-    assert_eq!(status, "Saved. It applies from the next start.");
+    let ask = |cards| [wish(|wish| wish.2 = cards)];
+    assert_eq!(page.jobs(), ask(NetworkCards::Shielded));
+    page.save(shielded);
+    let status = page.answer(Some(Answer::Protection(Protected::Saved)));
+    assert_eq!(status, SAVED);
     assert_eq!(page.switch().checked, Some(false));
 
     page.press();
-    assert_eq!(page.jobs(), [Request::NetworkCards(NetworkCards::All)]);
-    for answer in [Some(Answer::Setting(false)), None] {
-        let status = page.answer(answer);
-        assert_eq!(status, "The choice could not be saved. Try again.");
+    assert_eq!(page.jobs(), ask(NetworkCards::All));
+    for answer in [Some(Answer::Protection(Protected::No)), None] {
+        assert_eq!(page.answer(answer), NOT_SAVED);
         assert_eq!(page.switch().checked, Some(false));
         page.press();
     }
+    // Less protection waits for the user, and the switch turns once they allowed it.
+    let status = page.answer(Some(Answer::Protection(Protected::Asks)));
+    assert!(status.starts_with(ASKS), "{status}");
+    assert_eq!(page.switch().checked, Some(false));
+    page.save(NEW);
+    assert_eq!(page.wait(2), SAVED);
+    assert_eq!(page.switch().checked, Some(true));
 }
 
 #[test]
-fn without_a_place_to_save_it_the_network_switch_is_off_limits() {
-    for (cards, says) in [(Some(NetworkCards::Unknown), true), (None, false)] {
-        let mut page = NetworkPage::new("en", cards);
+fn without_a_place_to_save_it_nothing_can_be_chosen() {
+    for (saved, says) in [(Some(Protections::UNKNOWN), true), (None, false)] {
+        let mut page = ProtectionPage::new("en", saved, None);
         assert!(page.switch().disabled);
         page.press();
         assert!(page.jobs().is_empty());
-        let nodes = page.ui.semantics();
-        let told = nodes
-            .iter()
-            .any(|n| n.name.contains("cannot be saved here"));
-        assert_eq!(told, says);
+        assert_eq!(page.says("cannot be saved here"), says);
+
+        let mut page = ProtectionPage::new("en", saved, Some(TWO_THREADS));
+        page.click("Fast");
+        assert!(page.chosen().is_empty() && !page.says("Save"));
+        assert_eq!(page.says("cannot be saved here"), says);
+    }
+}
+
+const TWO_THREADS: u32 =
+    security::BOTH_THREADS_WORK | security::THREADS_KNOWN | security::HAS_BARRIER;
+/// An older Intel processor.
+const LEAKS: u32 = security::ONE_THREAD_WORKS
+    | security::THREADS_KNOWN
+    | security::THREADS_LEAK
+    | security::HAS_BARRIER
+    | security::MELTDOWN;
+
+#[test]
+fn a_level_sets_every_choice_and_less_protection_waits_for_the_user() {
+    use logs::{Answer, Protected};
+    for facts in [TWO_THREADS, LEAKS] {
+        let mut page = ProtectionPage::security(facts);
+        assert_eq!(page.chosen(), ["Recommended"]);
+        assert!(!page.says("Undo"));
+
+        page.click("Fast");
+        assert_eq!(page.chosen(), ["Fast"]);
+        assert!(page.says("This is less protection."));
+        // Nothing is asked for until the user saves.
+        assert!(page.jobs().is_empty());
+        page.click("Undo");
+        assert_eq!(page.chosen(), ["Recommended"]);
+        page.click("Fast");
+        page.click("Save");
+        let asked = wish(|wish| {
+            wish.0 = Threads::Shared;
+            wish.1 = Barrier::Off;
+        });
+        assert_eq!(page.jobs(), [asked]);
+        let status = page.answer(Some(Answer::Protection(Protected::Asks)));
+        assert!(status.starts_with(ASKS), "{status}");
+        assert!(page.wait(100).starts_with(ASKS));
+        // The user did nothing, or said no.
+        assert!(page.wait(30).starts_with("It was not allowed in time"));
+
+        page.click("Locked");
+        assert!(page.says("This is more protection."));
+        page.click("Save");
+        let locked = wish(|wish| {
+            wish.0 = Threads::One;
+            wish.2 = NetworkCards::Shielded;
+        });
+        assert_eq!(page.jobs(), [locked]);
+        page.save(Protections {
+            threads: Threads::One,
+            barrier: Barrier::On,
+            cards: NetworkCards::Shielded,
+        });
+        let saved = page.answer(Some(Answer::Protection(Protected::Saved)));
+        assert_eq!(saved, SAVED);
+        assert_eq!(page.chosen(), ["Locked"]);
+        assert!(!page.says("Undo"));
     }
 }
 
 #[test]
-fn the_network_page_fits_in_every_language() {
-    for language in ["en", "sv", "de", "fr"] {
-        let page = NetworkPage::new(language, Some(NetworkCards::Unknown));
+fn choices_of_the_users_own_show_what_the_processor_does() {
+    // Automatic is one thread at a time where threads leak, and otherwise both, kept apart.
+    for (facts, now, other) in [
+        (TWO_THREADS, "Kept apart", "One at a time"),
+        (LEAKS, "One at a time", "Kept apart"),
+    ] {
+        let mut page = ProtectionPage::security(facts);
+        page.click("Own choices");
+        assert_eq!(page.chosen(), [now]);
+        assert!(page.switch().name.starts_with("Barrier"));
+        page.click(now);
+        assert!(!page.says("Undo"), "the same is no change");
+        page.click(other);
+        assert_eq!(page.chosen(), [other]);
+        assert_eq!(page.says("This is less protection."), facts == LEAKS);
+        page.click(now);
+        assert!(!page.says("Undo"));
+        page.press();
+        assert_eq!(page.switch().checked, Some(false));
+        page.click("Back");
+        assert!(page.chosen().is_empty() && page.says("Choices of your own."));
+        page.click("Recommended");
+        assert!(!page.says("Undo"));
+    }
+}
+
+#[test]
+fn only_what_matters_on_this_computer_shows() {
+    // A kernel or a processor without these choices: only the network card is left, which costs no speed.
+    let mut page = ProtectionPage::security(0);
+    assert!(!page.says("Fast"));
+    page.click("Own choices");
+    assert!(page.switch().name.starts_with("Use a network card"));
+    assert!(page.chosen().is_empty());
+    page.click("Back");
+    page.click("Always on");
+    assert!(!page.says("Meltdown"));
+    page.click("Back");
+    page.click("Not protected yet");
+    assert!(page.says("Two threads in one core"));
+
+    let mut page = ProtectionPage::security(LEAKS);
+    page.click("Always on");
+    assert!(page.says("Meltdown"));
+    page.click("Back");
+    page.click("Not protected yet");
+    assert!(!page.says("Two threads in one core"));
+}
+
+#[test]
+fn the_protection_pages_fit_in_every_language() {
+    let fits = |page: &ProtectionPage, language: &str| {
         let nodes = page.ui.semantics();
         for node in &nodes {
             let b = node.bounds;
@@ -1319,7 +1506,40 @@ fn the_network_page_fits_in_every_language() {
         for label in nodes.iter().filter(|n| n.role == SemanticRole::Label) {
             let lines = label.name.chars().count().div_ceil(59);
             let height = label.bounds.height as usize;
-            assert!(lines * 22 <= height, "{language}: {}", label.name);
+            // The small line of a button has one row.
+            let fits = lines * 22 <= height || lines == 1;
+            assert!(fits, "{language}: {}", label.name);
+        }
+        let status = nodes.iter().find(|n| n.role == SemanticRole::Status);
+        assert!(status.unwrap().bounds.height >= 44, "two lines: {status:?}");
+    };
+    for language in ["en", "sv", "de", "fr"] {
+        let saved = Some(Protections::UNKNOWN);
+        fits(&ProtectionPage::new(language, saved, None), language);
+        fits(&ProtectionPage::new(language, saved, Some(LEAKS)), language);
+        for facts in [0, TWO_THREADS, LEAKS] {
+            let mut page = ProtectionPage::new(language, Some(NEW), Some(facts));
+            // Each level, then each part of the page with a choice that is not saved.
+            let levels = if facts == 0 { 2 } else { 3 };
+            for level in (0..levels).rev() {
+                let at = buttons(&page.ui)[level].bounds;
+                page.press_at(at);
+                fits(&page, language);
+            }
+            for part in 0..3 {
+                let at = buttons(&page.ui)[levels + part].bounds;
+                page.press_at(at);
+                fits(&page, language);
+                if part == 0 && facts != 0 {
+                    for mode in 1..4 {
+                        let at = buttons(&page.ui)[mode].bounds;
+                        page.press_at(at);
+                        fits(&page, language);
+                    }
+                }
+                let at = buttons(&page.ui)[0].bounds;
+                page.press_at(at);
+            }
         }
     }
 }

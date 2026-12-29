@@ -71,6 +71,21 @@ trusted-unlock-wrong-words = Those are not the 24 words. Check the spelling.
 trusted-unlock-wait = Too many wrong passwords. Wait before you try again.
 trusted-unlock-gone = Files no longer asks. Start again from Files.
 trusted-unlock-failed = That did not work. Nothing is unlocked.
+# Somebody wants less protection (ADR-0028): what changes, one line each, and what allows it.
+trusted-protect-ask = Allow less protection?
+trusted-protect-threads-auto = Toren chooses how programs share the cores
+trusted-protect-threads-one = Only one thread of each core is used
+trusted-protect-threads-apart = Two programs never share a core at the same time
+trusted-protect-threads-shared = Programs may share a core at the same time
+trusted-protect-barrier-on = The barrier between programs is on
+trusted-protect-barrier-off = The barrier between programs is turned off
+trusted-protect-cards-all = Network cards that can reach all memory are used
+trusted-protect-cards-shielded = Network cards that can reach all memory are left out
+trusted-protect-confirm = It applies from the next start.
+trusted-protect-password = Your password allows it from the next start.
+trusted-protect-words = Your 24 recovery words allow it from the next start.
+trusted-protect-gone = Nobody asks any longer. Start again from Settings.
+trusted-protect-failed = That did not work. Nothing is changed.
 
 # Theme preview (ADR-0043): the question, with the seconds left after it.
 trusted-trial-question = Keep this look?

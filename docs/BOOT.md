@@ -304,8 +304,8 @@ record the last line, then try the relevant bypass independently.
 - `sound-tone=SECONDS` plays a tone through the sound guest and measures it, in an image that has that guest
   ([DRIVER_VM.md](DRIVER_VM.md), "Listening and measuring").
 - `cards=shielded` lends the driver VM only network cards that an IOMMU shields fully
-  ([ADR-0067](adr/0067-lending-a-network-card-to-the-driver-vm.md)). `cards = "shielded"` in `toren/boot.conf` does the same; the page Network
-  in Settings writes it.
+  ([ADR-0067](adr/0067-lending-a-network-card-to-the-driver-vm.md)). `cards = "shielded"` in `toren/boot.conf` does the same; the pages Network
+  and Security in Settings write it, and going back to all cards needs the password (ADR-0028 section 8).
 - `nosmp` leaves secondary CPUs parked and keeps Limine memory they may
   still use. The BSP still uses its local APIC and timer.
 

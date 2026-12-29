@@ -71,6 +71,20 @@ trusted-unlock-wrong-words = Ce ne sont pas les 24 mots. Vérifiez l'orthographe
 trusted-unlock-wait = Trop d'erreurs. Attendez avant de réessayer.
 trusted-unlock-gone = Fichiers ne demande plus. Recommencez depuis Fichiers.
 trusted-unlock-failed = Échec. Rien n'est déverrouillé.
+trusted-protect-ask = Autoriser moins de protection ?
+trusted-protect-threads-auto = Toren choisit le partage des cœurs entre programmes
+trusted-protect-threads-one = Un seul thread par cœur est utilisé
+trusted-protect-threads-apart = Deux programmes ne partagent jamais un cœur
+trusted-protect-threads-shared = Les programmes peuvent partager un cœur
+trusted-protect-barrier-on = La barrière entre programmes est active
+trusted-protect-barrier-off = La barrière entre programmes est désactivée
+trusted-protect-cards-all = Les cartes réseau qui voient toute la mémoire : oui
+trusted-protect-cards-shielded = Les cartes réseau qui voient toute la mémoire : non
+trusted-protect-confirm = Cela s'applique au prochain démarrage.
+trusted-protect-password = Le mot de passe l'autorise au prochain démarrage.
+trusted-protect-words = Vos 24 mots l'autorisent au prochain démarrage.
+trusted-protect-gone = Plus de demande. Recommencez depuis Paramètres.
+trusted-protect-failed = Échec. Rien n'est modifié.
 
 # Theme preview (ADR-0043): the question, with the seconds left after it.
 trusted-trial-question = Garder cette apparence ?

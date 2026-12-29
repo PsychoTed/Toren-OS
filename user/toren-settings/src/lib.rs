@@ -12,9 +12,11 @@ pub mod reader;
 mod theme_file;
 pub use theme_file::*;
 mod pins;
+mod protection;
 pub mod theme_text;
 mod trial;
 pub use pins::{MAX_PINS, PinCache, Pins};
+pub use protection::*;
 pub use trial::*;
 mod appearance;
 pub use appearance::*;
@@ -78,6 +80,8 @@ pub enum Key {
     NetworkCards = 45,
     SoundVolume = 46,
     SoundMuted = 47,
+    SecurityThreads = 48,
+    SecurityBarrier = 49,
 }
 
 /// A movable desktop component (ADR-0028 section 6).
@@ -343,6 +347,8 @@ pub enum Value {
     TimeZone(Zone),
     HardwareClock(HardwareClock),
     NetworkCards(NetworkCards),
+    Threads(Threads),
+    Barrier(Barrier),
     /// `sound.volume`, in percent: how loud sound is after a start (docs/SOUND.md).
     SoundVolume(u8),
     /// `sound.muted`: whether it is off after a start.
@@ -474,7 +480,7 @@ pub fn auto_scale(width: u32, height: u32, (width_cm, height_cm): (u8, u8)) -> u
 }
 
 impl Key {
-    pub const ALL: [Self; 48] = [
+    pub const ALL: [Self; 50] = [
         Self::Language,
         Self::Theme,
         Self::LayoutLocked,
@@ -523,6 +529,8 @@ impl Key {
         Self::NetworkCards,
         Self::SoundVolume,
         Self::SoundMuted,
+        Self::SecurityThreads,
+        Self::SecurityBarrier,
     ];
 
     /// The component whose placement this key stores.
@@ -546,6 +554,8 @@ impl Key {
             Self::TimeZone => "locale.timezone",
             Self::HardwareClock => "system.hardware_clock",
             Self::NetworkCards => "network.cards",
+            Self::SecurityThreads => "security.threads",
+            Self::SecurityBarrier => "security.barrier",
             Self::SoundVolume => "sound.volume",
             Self::SoundMuted => "sound.muted",
             Self::Keymap => "input.keymap",
@@ -620,6 +630,8 @@ impl Key {
             | Self::TimeZone
             | Self::HardwareClock
             | Self::NetworkCards
+            | Self::SecurityThreads
+            | Self::SecurityBarrier
             | Self::Keymap => Scope::System,
             Self::LayoutLocked
             | Self::ClockPosition
@@ -644,6 +656,8 @@ impl Key {
             Self::TimeZone => Value::TimeZone(Zone::UTC),
             Self::HardwareClock => Value::HardwareClock(HardwareClock::Utc),
             Self::NetworkCards => Value::NetworkCards(NetworkCards::Unknown),
+            Self::SecurityThreads => Value::Threads(Threads::Unknown),
+            Self::SecurityBarrier => Value::Barrier(Barrier::Unknown),
             Self::SoundVolume => Value::SoundVolume(60),
             Self::SoundMuted => Value::SoundMuted(false),
             Self::DockPins => Value::DockPins(Pins::DEFAULT),
@@ -683,6 +697,14 @@ impl Key {
             (Self::NetworkCards, 0) => Value::NetworkCards(NetworkCards::Unknown),
             (Self::NetworkCards, 1) => Value::NetworkCards(NetworkCards::All),
             (Self::NetworkCards, 2) => Value::NetworkCards(NetworkCards::Shielded),
+            (Self::SecurityThreads, 0) => Value::Threads(Threads::Unknown),
+            (Self::SecurityThreads, 1) => Value::Threads(Threads::Automatic),
+            (Self::SecurityThreads, 2) => Value::Threads(Threads::One),
+            (Self::SecurityThreads, 3) => Value::Threads(Threads::Apart),
+            (Self::SecurityThreads, 4) => Value::Threads(Threads::Shared),
+            (Self::SecurityBarrier, 0) => Value::Barrier(Barrier::Unknown),
+            (Self::SecurityBarrier, 1) => Value::Barrier(Barrier::On),
+            (Self::SecurityBarrier, 2) => Value::Barrier(Barrier::Off),
             (Self::SoundVolume, 0..=100) => Value::SoundVolume(raw as u8),
             (Self::SoundMuted, 0 | 1) => Value::SoundMuted(raw == 1),
             (key, _) if key.component().is_some() => {
@@ -723,6 +745,12 @@ impl Key {
             (Self::HardwareClock, "local") => 1,
             (Self::NetworkCards, "all") => 1,
             (Self::NetworkCards, "shielded") => 2,
+            (Self::SecurityThreads, "auto") => 1,
+            (Self::SecurityThreads, "one") => 2,
+            (Self::SecurityThreads, "apart") => 3,
+            (Self::SecurityThreads, "shared") => 4,
+            (Self::SecurityBarrier, "on") => 1,
+            (Self::SecurityBarrier, "off") => 2,
             (key, position) if key.component().is_some() => Placement::parse(position)?.raw(),
             (Self::ClockLook, "panel") => 0,
             (Self::ClockLook, "transparent") => 1,
@@ -752,6 +780,8 @@ impl Value {
             Self::TimeZone(_) => Key::TimeZone,
             Self::HardwareClock(_) => Key::HardwareClock,
             Self::NetworkCards(_) => Key::NetworkCards,
+            Self::Threads(_) => Key::SecurityThreads,
+            Self::Barrier(_) => Key::SecurityBarrier,
             Self::SoundVolume(_) => Key::SoundVolume,
             Self::SoundMuted(_) => Key::SoundMuted,
             Self::Keymap(_) => Key::Keymap,
@@ -775,6 +805,8 @@ impl Value {
             Self::TimeZone(zone) => zone.raw().into(),
             Self::HardwareClock(clock) => clock as u32,
             Self::NetworkCards(cards) => cards as u32,
+            Self::Threads(threads) => threads as u32,
+            Self::Barrier(barrier) => barrier as u32,
             Self::SoundVolume(percent) => percent.into(),
             Self::Keymap(map) => map as u32,
             Self::DockPins(_) => unreachable!("text setting"),
@@ -810,6 +842,15 @@ impl fmt::Display for Value {
             Self::NetworkCards(NetworkCards::Unknown) => text.write_str("unknown"),
             Self::NetworkCards(NetworkCards::All) => text.write_str("all"),
             Self::NetworkCards(NetworkCards::Shielded) => text.write_str("shielded"),
+            Self::Threads(Threads::Unknown) | Self::Barrier(Barrier::Unknown) => {
+                text.write_str("unknown")
+            }
+            Self::Threads(Threads::Automatic) => text.write_str("auto"),
+            Self::Threads(Threads::One) => text.write_str("one"),
+            Self::Threads(Threads::Apart) => text.write_str("apart"),
+            Self::Threads(Threads::Shared) => text.write_str("shared"),
+            Self::Barrier(Barrier::On) => text.write_str("on"),
+            Self::Barrier(Barrier::Off) => text.write_str("off"),
             Self::SoundVolume(percent) => percent.fmt(text),
             Self::DockPins(pins) => pins.fmt(text),
             Self::RepeatDelay(value) | Self::MenuHoverDelay(value) => value.fmt(text),
@@ -899,6 +940,10 @@ pub enum Request {
     },
     /// The running trial.
     Trial,
+    /// The changes that wait until the user allows less protection.
+    Asked,
+    /// The user allowed exactly these.
+    Allow(Changes),
     Get(Key),
     Set(Value),
     SetBatch(Batch),
@@ -970,6 +1015,8 @@ impl Request {
                     | Self::TryDisplay(_)
             ),
             Self::Snapshot => !desktop,
+            // Only the compositor, which the password went through.
+            Self::Asked | Self::Allow(_) => desktop,
             Self::ImportTheme(..)
             | Self::ThemeList(_)
             | Self::ThemeFile(..)
@@ -998,6 +1045,8 @@ impl Request {
             Self::EndTrial { .. } => 15,
             Self::Trial => 16,
             Self::TryDisplay(_) => 18,
+            Self::Asked => 19,
+            Self::Allow(_) => 20,
             Self::Get(_) => 1,
             Self::Set(_) => 2,
             Self::SetBatch(_) => 8,
@@ -1037,6 +1086,10 @@ impl Request {
                 .ok_or(Error::InvalidArgument),
             (15, [keep @ (0 | 1)]) => Ok(Self::EndTrial { keep: *keep == 1 }),
             (16, []) => Ok(Self::Trial),
+            (19, []) => Ok(Self::Asked),
+            (20, raw) => Changes::read(raw)
+                .map(Self::Allow)
+                .ok_or(Error::InvalidArgument),
             (18, raw) => display_value(raw)
                 .map(Self::TryDisplay)
                 .ok_or(Error::InvalidArgument),
@@ -1088,7 +1141,8 @@ impl Request {
                 buf[17..17 + name.len()].copy_from_slice(name);
                 1 + name.len()
             }
-            Self::Snapshot | Self::ResetTheme | Self::Trial => 0,
+            Self::Snapshot | Self::ResetTheme | Self::Trial | Self::Asked => 0,
+            Self::Allow(changes) => changes.write(&mut buf[16..]),
             Self::TryTheme(theme) => {
                 buf[16] = theme as u8;
                 1
@@ -1143,6 +1197,8 @@ pub enum Status {
     Expired = 4,
     Contrast = 5,
     ReservedColour = 6,
+    /// This is less protection. It waits until the user allows it behind Ctrl+Alt+Del.
+    Asks = 7,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1178,6 +1234,7 @@ impl Reply {
             4 => Status::Expired,
             5 => Status::Contrast,
             6 => Status::ReservedColour,
+            7 => Status::Asks,
             _ => return Err(Error::InvalidArgument),
         };
         let mut tail = &p[12..];
@@ -1248,6 +1305,11 @@ impl Client {
         Ok(self
             .call(Request::SetBatch(batch), None, deadline)?
             .revision)
+    }
+
+    /// The user allowed these behind Ctrl+Alt+Del (`settings-desktop`).
+    pub fn allow(self, changes: Changes, deadline: Deadline) -> Result<(), ClientError> {
+        self.call(Request::Allow(changes), None, deadline).map(drop)
     }
 
     pub fn set(self, value: Value, deadline: Deadline) -> Result<u64, ClientError> {

@@ -268,8 +268,8 @@ follows from its next line, when it also gives the layout to the kernel for the 
 `auto` until the user has chosen: then the boot line or `boot.conf` decides. The choice did not reach
 `boot.conf`, so the unlock prompt kept the layout that the installation gave it.
 
-*2026-12-28:* It does now, on a disk with the start menu of ADR-0058. The partition server changes one line of the file, and only `lang`, `keymap` and
-`cards` (the endpoint `block-conf`, docs/STORAGE_DRIVERS.md); the settings service has no access to the partition. `network.cards`
+*2026-12-28:* It does now, on a disk with the start menu of ADR-0058. The partition server changes one line of the file, and only `lang`, `keymap`,
+`cards`, and since section 8 `threads` and `barrier` (the endpoint `block-conf`, docs/STORAGE_DRIVERS.md); the settings service has no access to the partition. `network.cards`
 (ADR-0067) is kept only there, since nothing but the kernel reads it, before the disk is unlocked. Without such a disk it is `unknown` and
 cannot be set.
 
@@ -299,6 +299,40 @@ cannot be set.
 
 Later, not in the first step: a Settings app with a GUI, more image formats, widgets, per-app settings volumes and manifests, the privacy /
 permission views (ADR-0027), theme sharing, icon sets and fonts, per-workspace themes.
+
+### 8. Protections
+
+*2026-12-29 (John).* Some protections cost speed, or a network card. The user may choose, on the page Security in Settings,
+and sees what each choice costs. They are three keys, kept only in `toren/boot.conf` as `network.cards` is, and they apply from
+the next start:
+
+| Key | In `boot.conf` | Values, the most protection first |
+| --- | --- | --- |
+| `security.threads` | `threads` | `one`, `auto`, `apart`, `shared`: what the two threads of a core may run at the same time. `auto` is `one` on a processor that leaks between threads, and `apart` on others |
+| `security.barrier` | `barrier` | `on`, `off`: IBPB when the processor goes from one program to another |
+| `network.cards` | `cards` | `shielded`, `all` |
+
+No line, or a value that the kernel does not know, is as if nobody had chosen: `auto`, `on` and `all`. The kernel's part of `threads`
+and `barrier` is not built yet. Until it is, the page does not show them, because it asks the kernel which choices matter on this processor.
+
+**No program can take a protection away.** The settings service compares a wish with what is saved. More protection is saved at
+once. If any part of the wish is less, the service saves nothing, answers `Asks`, and keeps the wish for two minutes. Then:
+
+1. The user presses Ctrl+Alt+Del. The compositor asks the service over `settings-desktop`, which nobody else holds, what waits, and
+   shows each change on a line of its own.
+2. The user types the password, as for the unlock in [ADR-0064](0064-changing-system-files.md) section 3. `tfs-server` checks it
+   (`SYSTEM_CHECK`), with the same waits after wrong ones, and opens nothing.
+3. Only then the compositor tells the service that the user allowed exactly these changes. If another wish has come meanwhile, nothing is saved.
+
+The 24 words take the password's place on a disk without one, and on a disk that is not encrypted a yes is enough. The service does
+not know the processor, so it counts `auto` as less than `one` everywhere. A text console without the desktop can only add protection;
+the boot line can still say otherwise for one start.
+
+What it does not cover: whoever controls the compositor, `tfs-server` or the settings service can answer for the user, and whoever
+has the disk in hand can change `boot.conf`, which is not encrypted. Verified boot does not cover that file yet either.
+
+The levels on the page (Locked, Recommended, Fast) are names for sets of these choices. They are worked out from the choices and never saved, so that
+they cannot disagree.
 
 ## Alternatives considered
 
