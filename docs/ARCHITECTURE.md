@@ -160,8 +160,8 @@ wakes it takes a core from an ordinary thread at once instead of at the next tic
 take a core from everybody else. Only the kernel makes a thread urgent. The self-test `urgent_threads` measures both, with every core busy.
 * **Light threads** ([ADR-0071](adr/0071-graphics-sound-and-other-devices.md), "Proposal: programs that wait"): a thread that has
 used less than 10 ms of the last 40 mostly waits for something. When it wakes and no core is idle, it takes the core of a thread that
-has used more, instead of waiting for that core's next tick. This is no privilege: every thread is light until it has used its part, and each core
-gives light threads at most half of its time before others, so a flood of small work cannot shut out a program that computes. Urgent threads
+has used more, instead of waiting for that core's next tick. This is no privilege: every thread is light until it has used its part, has
+computed for half a tick without a pause or polls with `yield`, and each core gives light threads at most half of its time before others, so a flood of small work cannot shut out a program that computes. Urgent threads
 still go first and can take the core of a light one. The self-test `urgent_threads` measures this too.
 * **Real-time (goal,** [**ADR-0018**](adr/0018-realtime-and-audio.md)**):** apart from that the scheduler lacks priorities today,
 but shall gain classes (time-sharing, real-time with fixed priority as a capability and ceiling limit,

@@ -45,7 +45,8 @@
 //! **Light threads** have used less than [`LIGHT_NS`] of the last [`WINDOW_NS`]: they mostly wait for something. When one wakes and no core is
 //! idle, it takes the core of a thread that has used more, instead of waiting for that core's next tick. A packet from the network, a key or a
 //! file passes several programs on its way, and one program that computes would else hold up each step for a tick or more.
-//! It is no privilege: every thread is light until it has used its part. And a core gives light threads at most
+//! It is no privilege: every thread is light until it has used its part. One that a tick finds after half a tick without a pause computes, and one
+//! that calls `yield_now` polls, so neither is light for a window: it would be chosen again before the thread that it waits for. And a core gives light threads at most
 //! [`LIGHT_SHARE_NS`] of each window before others, so that many of them together cannot shut out one that computes.
 
 //! **Two threads of one core** (SMT, DOS-267, ADR-0075) share its caches and predictors, so what runs on both at the same time must
@@ -242,6 +243,11 @@ impl Used {
         }
         self.time += now.saturating_sub(since.max(self.window));
     }
+
+    /// Not light for a whole window from now.
+    fn fill(&mut self, now: u64) {
+        *self = Self { window: now, time: LIGHT_NS };
+    }
 }
 
 impl Thread {
@@ -316,8 +322,9 @@ struct Cpu {
     cursor: usize,
     /// The place of the core's idle thread.
     idle: usize,
-    /// When the time of the current thread was last counted.
+    /// When the time of the current thread was last counted, and when it got the core.
     since: u64,
+    got: u64,
     /// What light threads have had here before others, and whether the current one was chosen as such a thread.
     light: Used,
     is_light: bool,
@@ -348,7 +355,7 @@ static G: Global = Global {
         next_id: 0,
         switches: 0,
     }),
-    cpus: core::cell::UnsafeCell::new([Cpu { current: NONE, prev: NONE, cursor: 0, idle: NONE, since: 0, light: Used::NOTHING, is_light: false }; MAX_CPUS]),
+    cpus: core::cell::UnsafeCell::new([Cpu { current: NONE, prev: NONE, cursor: 0, idle: NONE, since: 0, got: 0, light: Used::NOTHING, is_light: false }; MAX_CPUS]),
     cores: core::cell::UnsafeCell::new([Core { group: ANYONE, since: 0, wanted: None }; MAX_CPUS]),
 };
 static STARTED: AtomicBool = AtomicBool::new(false);
@@ -841,6 +848,9 @@ pub fn yield_now() {
         sync::assert_may_schedule();
         sync::without_interrupts(|| {
             lock();
+            // Whoever polls does not wait, and must not be chosen again before those that it gives way to.
+            let (s, c) = data();
+            s.at(c[arch::cpu_index()].current).used.fill(arch::monotonic_ns());
             schedule_locked();
         });
     }
@@ -1239,6 +1249,11 @@ pub fn on_timer() {
         unlock();
         return;
     }
+    let now = arch::monotonic_ns();
+    // Nearly a whole tick without a pause: it computes, though it had a little less than its part as a light one.
+    if now.saturating_sub(c[arch::cpu_index()].got) >= LIGHT_NS / 2 {
+        s.at(cur).used.fill(now);
+    }
     let now = crate::time::ticks();
     s.at(cur).ticks += 1;
     if now >= s.next_until {
@@ -1319,6 +1334,7 @@ fn schedule_locked() {
         return;
     }
     s.switches += 1;
+    c[me].got = now;
     c[me].prev = cur;
     c[me].current = next;
     switch_address_space(s, cur, next, me);
