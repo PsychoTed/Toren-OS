@@ -5,6 +5,7 @@
 //! | In [`FOLDER`] | |
 //! |---|---|
 //! | `<id>/about` | the file that it came as: SHA-256, and the name in a line of its own. The program cannot reach it |
+//! | `<id>/engine` | what it runs in, if that is not Wine because of what it draws with, or the user has chosen: the [`Engine`]'s number |
 //! | `<id>/data/` | what it sees as its home, with Wine's folder and in that its `C:` |
 //! | `<id>/cache/` | as other apps have it |
 //! | `.old/` | those that the user removed, until their files are gone. |
@@ -17,13 +18,14 @@
 use super::apps::{clear, make_folders, text};
 use super::linux::{Arguments, Failed, Mapping, ask, open_tree, protocol};
 use crate::windows_file::{file_name, is_shortcut, kind, make_id};
+use crate::windows_graphics::{is_direct3d, libraries};
 use crate::windows_icon;
 use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE};
 use libtoren::{Error, Handle, OwnedHandle, mem_create};
 use linux_image::BundleError;
 use linux_image::places::{HOME, PREFIX, WINDOWS_VERSION};
 use sha2::{Digest, Sha256};
-use toren_gui_proto::installed::{Ending, ID, Name, WINDOWS};
+use toren_gui_proto::installed::{Ending, Engine, ID, Name, WINDOWS};
 
 pub(super) const FOLDER: &str = "/user/apps/windows";
 /// No id begins with a point.
@@ -32,6 +34,7 @@ const OLD: &str = ".old";
 const OPENS: &str = ".opens";
 const DATA: &str = "data";
 const ABOUT: &str = "about";
+const ENGINE: &str = "engine";
 const DRIVE: &str = "drive_c";
 /// Where the file that a program came as is, in its `C:`. A program that is not installed finds there what it saves beside
 /// itself, also the next time.
@@ -507,13 +510,7 @@ impl Programs {
         let link = self.walk(drive.node, path)?.ok_or_else(gone)?;
         let place = self.place(link.node)?.ok_or_else(gone)?;
         let file = self.walk_as_windows(drive.node, place.path())?;
-        let mut file = File {
-            programs: self,
-            node: file.ok_or_else(gone)?.node,
-            begins: 0,
-            len: 0,
-            bytes: [0; _],
-        };
+        let mut file = self.file(file.ok_or_else(gone)?.node);
         let icon = windows_icon::icon(&mut file, place.index).ok_or_else(gone)?;
         let len = icon.end - icon.start;
         if len == 0 || len > most {
@@ -533,6 +530,90 @@ impl Programs {
         Ok((object, len))
     }
 
+    fn file(&self, node: u64) -> File<'_> {
+        File {
+            programs: self,
+            node,
+            begins: 0,
+            len: 0,
+            bytes: [0; _],
+        }
+    }
+
+    /// What the program runs in, if that is decided.
+    #[inline(never)]
+    pub(super) fn engine(&self, program: &str) -> Result<Option<Engine>, Failed> {
+        let path = text(format_args!("{program}/{ENGINE}"))?;
+        let Some(file) = self.walk(self.root, path.as_str())? else {
+            return Ok(None);
+        };
+        let mut number = [0];
+        self.head(file.node, &mut number)?;
+        let all = [Engine::Wine, Engine::Proton];
+        Ok(all.into_iter().find(|engine| *engine as u8 == number[0]))
+    }
+
+    /// From now on the program runs in it.
+    #[inline(never)]
+    pub(super) fn set_engine(&self, program: &str, engine: Engine) -> Result<(), Failed> {
+        let folder = self.look(self.root, program)?;
+        let folder = folder.ok_or(Failed::File(protocol::ERR_NOT_FOUND))?.node;
+        let file = match self.look(folder, ENGINE)? {
+            Some(file) => file.node,
+            None => self.create(folder, ENGINE, protocol::KIND_FILE)?,
+        };
+        self.write(file, 0, &[engine as u8])
+    }
+
+    /// Whether the program at `path` in the `C:` of `program` draws with Direct3D: it, or a library beside it that it names. Many games
+    /// are a small program and one large library.
+    #[inline(never)]
+    pub(super) fn has_direct3d(&self, program: &str, path: &str) -> Result<bool, Failed> {
+        let drive = text(format_args!("{program}/{DATA}/{PREFIX}/{DRIVE}"))?;
+        let Some(drive) = self.walk(self.root, drive.as_str())? else {
+            return Ok(false);
+        };
+        let target = match is_shortcut(path) {
+            true => match self.walk(drive.node, path)? {
+                Some(link) => match self.target(link.node)? {
+                    Some(target) => text(format_args!("{}", target.path()))?,
+                    None => return Ok(false),
+                },
+                None => return Ok(false),
+            },
+            false => text(format_args!("{path}"))?,
+        };
+        let Some(file) = self.walk_as_windows(drive.node, target.as_str())? else {
+            return Ok(false);
+        };
+        let folder = match target.as_str().rsplit_once('/') {
+            Some((folder, _)) => self.walk_as_windows(drive.node, folder)?,
+            None => Some(drive),
+        };
+        let beside = |name: &str| {
+            let file = self.walk_as_windows(folder.as_ref()?.node, name).ok()??;
+            self.names_direct3d(file.node, |_| false)
+        };
+        // One that cannot be read has none that is known.
+        let found = self.names_direct3d(file.node, |name| beside(name).unwrap_or(false));
+        Ok(found.unwrap_or(false))
+    }
+
+    /// Whether the file names Direct3D, or a library that `other` says yes to.
+    #[inline(never)]
+    fn names_direct3d(&self, node: u64, other: impl Fn(&str) -> bool) -> Option<bool> {
+        let mut file = self.file(node);
+        libraries(&mut file, |name| is_direct3d(name) || other(name))
+    }
+
+    /// Which program the shortcut starts.
+    #[inline(never)]
+    fn target(&self, link: u64) -> Result<Option<windows_icon::Place>, Failed> {
+        let mut bytes = [0; PIECE];
+        let len = self.head(link, &mut bytes)?;
+        Ok(windows_icon::program(&bytes[..len]))
+    }
+
     /// Where the shortcut has its icon. Its own function, so that the shortcut is not on the stack for longer.
     #[inline(never)]
     fn place(&self, link: u64) -> Result<Option<windows_icon::Place>, Failed> {
@@ -543,6 +624,7 @@ impl Programs {
     }
 
     /// The program, and the line that starts it, of an id from [`Self::next`].
+    /// Also of one that [`own_file`] gave.
     pub(super) fn installed(&self, id: &str) -> Result<(Arguments, Arguments), Failed> {
         let gone = || Failed::File(protocol::ERR_NOT_FOUND);
         let (program, path) = shortcut_of(id)?;
@@ -573,10 +655,29 @@ pub(super) fn clear_removed(tfs: Handle) -> Result<bool, Failed> {
     Ok(false)
 }
 
+/// The id with which the program starts again without the file that it came as: what it runs in is to be chosen first. `line`: as
+/// from [`Programs::bring`].
+pub(super) fn own_file(program: &str, line: &str) -> Result<Arguments, Failed> {
+    text(format_args!("{WINDOWS}{program}/{}", path_in(line)))
+}
+
+/// The path in the `C:` that is in a line from [`line`].
+pub(super) fn path_in(line: &str) -> &str {
+    let mut names = line.trim_end().splitn(5, '/');
+    names.nth(4).unwrap_or_default()
+}
+
 /// The program in an id from [`Programs::next`], and the shortcut's path in its `C:`.
 fn shortcut_of(id: &str) -> Result<(&str, &str), Failed> {
     let parts = id.strip_prefix(WINDOWS).and_then(|id| id.split_once('/'));
-    let parts = parts.filter(|(program, path)| !program.starts_with('.') && is_shortcut(path));
+    let is_own = |path: &str| {
+        let file = path
+            .strip_prefix(DOWNLOADS)
+            .and_then(|rest| rest.strip_prefix('/'));
+        file.is_some_and(|name| !name.contains(['/', '\\', '\n']) && name != "..")
+    };
+    let parts = parts
+        .filter(|(program, path)| !program.starts_with('.') && (is_shortcut(path) || is_own(path)));
     parts.ok_or(Failed::File(protocol::ERR_NOT_FOUND))
 }
 

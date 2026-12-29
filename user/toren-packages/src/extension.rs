@@ -63,7 +63,7 @@ pub(crate) fn extensions<'a>(
         }
         Some(Extension::new(id, branch, &folder))
     });
-    own.chain(tool::drivers(app, manifest))
+    own.chain(tool::drivers_of(app, manifest))
 }
 
 impl<S: Server, D: Disk> Packages<'_, S, D> {

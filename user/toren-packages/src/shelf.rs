@@ -3,6 +3,7 @@
 //! server does not learn what somebody looks for or looks at.
 
 use crate::extension::extensions;
+use crate::tool::{self, PROTON};
 use crate::{Disk, Error, Kind, PROCESSOR, Packages, Result, Server, VERIFIED, newer};
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -16,8 +17,9 @@ use toren_shelf::{Wish, begin, write};
 
 /// The number goes up when a [`Condenser`] writes something else than before.
 const KEPT: &str = ".catalogue-1-";
-/// The whole list as it was made last, with the time in its first line.
-const SHELF: &str = ".shelf";
+/// The whole list as it was made last, with the time in its first line. The number goes up when more is in it.
+const SHELF: &str = ".shelf-2";
+const SHELVES: &str = ".shelf";
 const MADE: &str = "made ";
 const FILE: &str = "appstream.xml";
 /// Flathub's has 12 MB packed, and 4 MB when it is short.
@@ -44,10 +46,13 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
         ids.sort_unstable();
         let mut apps = Vec::new();
         let mut runtimes = BTreeMap::new();
+        let proton = tool::full_name(PROTON);
         for app in list.apps()? {
             let app = app?;
             if let Some(id) = app_id(app.name) {
                 apps.push((id, app));
+            } else if app.name == proton {
+                apps.push((PROTON, app));
             } else if let Some(name) = app.name.strip_prefix("runtime/") {
                 runtimes.insert(name, (app.installed, app.download));
             }
@@ -77,7 +82,7 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
             if manifest.get("Extra Data", "uri").is_some() {
                 out.push_str(&format!("{}\n", toren_shelf::INCOMPLETE));
             }
-            if let Some(name) = manifest.runtime() {
+            if let Some(name) = tool::runtime_of(id, manifest) {
                 let (size, download) = runtimes.get(name).copied().unwrap_or_default();
                 write(&mut out, toren_shelf::RUNTIME, name);
                 write(&mut out, toren_shelf::RUNTIME_SIZE, size);
@@ -90,9 +95,12 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
             if let Some(about) = about.ok().and_then(|at| known.get(at)) {
                 out.push_str(about.lines());
             }
+            if *id == PROTON {
+                out.push_str(tool::ABOUT_PROTON);
+            }
         }
         let kept = seal(format!("{MADE}{}\n{out}", self.now));
-        self.replace(SHELF, SHELF, kept.as_bytes())?;
+        self.replace(SHELVES, SHELF, kept.as_bytes())?;
         Ok(out)
     }
 

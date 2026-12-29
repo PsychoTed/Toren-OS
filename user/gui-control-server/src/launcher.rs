@@ -8,7 +8,7 @@ use crate::{
 };
 
 use libtoren::PowerAction;
-use toren_gui_proto::installed::WINDOWS;
+use toren_gui_proto::installed::{Engine, WINDOWS};
 
 use crate::installed::{Icon, List};
 use crate::menu_tree::{AUTOHIDE_ON, DEFAULT, Row, Target, Tree, TreeAction};
@@ -85,8 +85,10 @@ pub enum MenuAction {
     Permissions {
         index: u32,
     },
-    /// Start the installed Linux program at this place in [`Menu::apps`].
-    Installed(usize),
+    /// Start the installed Linux program at this place in [`Menu::apps`]. A Windows program runs from now on in what the user chose.
+    Installed(usize, Option<Engine>),
+    /// Start the program that [`Question::Proton`] was about without Proton.
+    WithoutProton,
     /// Remove the Windows program at this place in [`Menu::apps`], with its `C:`.
     Remove(usize),
     /// Open the file that it was asked about with the Windows program at this place in [`Menu::apps`].
@@ -95,12 +97,25 @@ pub enum MenuAction {
     OpenWithOwn(usize),
 }
 
+/// The answers to [`Question::Program`] and [`Question::Proton`].
+const PROGRAM_ANSWERS: [&str; 4] = [
+    "menu-start-wine",
+    "menu-start-proton",
+    "menu-remove-ask",
+    "menu-power-cancel",
+];
+const PROTON_ANSWERS: [&str; 3] = ["menu-proton-get", "menu-start-wine", "menu-power-cancel"];
+
 /// What the menu asks before it does it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Question {
     Power(PowerAction),
     /// Whether to remove the Windows program at this place in [`Menu::apps`].
     Remove(usize),
+    /// What to do with the Windows program at this place in [`Menu::apps`].
+    Program(usize),
+    /// Whether to get Proton for a program that draws with Direct3D.
+    Proton,
     /// Which app opens a file, and from now on others of its type: a Windows program, or this one of Toren's in [`APPS`].
     Open(Option<usize>),
 }
@@ -111,8 +126,17 @@ impl Question {
         match self {
             Question::Power(_) => 1,
             Question::Remove(_) => 3,
-            Question::Open(_) => 1,
+            Question::Program(_) | Question::Open(_) => 1,
+            Question::Proton => 2,
         }
+    }
+
+    /// Whether the answers are a list to choose from, and not no and yes.
+    fn is_list(self) -> bool {
+        matches!(
+            self,
+            Question::Program(_) | Question::Proton | Question::Open(_)
+        )
     }
 }
 
@@ -140,7 +164,7 @@ pub enum Line {
 pub struct Menu {
     pub visible: bool,
     pub confirm: Option<Question>,
-    /// The answer that Enter gives to [`Question::Open`]: a row below what explains it.
+    /// The answer that Enter gives to a question with a list ([`Question::is_list`]): a row below what explains it.
     answer: usize,
     power: bool,
     held_super: u8,
@@ -225,7 +249,7 @@ impl Menu {
             self.pressed = None;
             match self.confirm {
                 // It was about a program in the old list.
-                Some(Question::Remove(_)) => self.confirm = None,
+                Some(Question::Remove(_) | Question::Program(_)) => self.confirm = None,
                 Some(Question::Open(_)) => (self.answer, self.scroll) = (0, 0),
                 _ => {}
             }
@@ -275,6 +299,8 @@ impl Menu {
     fn answers(&self, question: Question) -> usize {
         match question {
             Question::Power(_) | Question::Remove(_) => 2,
+            Question::Program(_) => 4,
+            Question::Proton => 3,
             Question::Open(own) => self.apps.openers().count() + usize::from(own.is_some()) + 1,
         }
     }
@@ -288,9 +314,24 @@ impl Menu {
         self.open();
         // The list is new already.
         self.opened = false;
-        self.confirm = Some(Question::Open(own));
-        self.answer = 0;
+        self.ask(Question::Open(own));
         true
+    }
+
+    /// Ask whether to get Proton for a program that did not start without it.
+    pub fn ask_proton(&mut self) {
+        self.close();
+        self.open();
+        self.ask(Question::Proton);
+    }
+
+    fn ask(&mut self, question: Question) {
+        (self.confirm, self.answer, self.follow) = (Some(question), 0, true);
+    }
+
+    /// Whether the open question has a list of answers.
+    fn chooses(&self) -> bool {
+        self.confirm.is_some_and(Question::is_list)
     }
 
     /// Whether [`Self::ask_opener`] still waits for an answer.
@@ -301,7 +342,7 @@ impl Menu {
     /// The first line shown when `capacity` lines fit. Of the questions, only
     /// the one with a list of programs is ever longer than the menu.
     pub fn first_line(&self, capacity: usize) -> usize {
-        if self.confirm.is_some() && !self.asks_opener() {
+        if self.confirm.is_some() && !self.chooses() {
             return 0;
         }
         self.scroll.min(self.line_count().saturating_sub(capacity))
@@ -314,7 +355,7 @@ impl Menu {
         self.page = capacity.max(1);
         if let Some(question) = self.confirm {
             let row = question.headings() + self.answer;
-            if self.asks_opener() && self.follow && capacity > 0 {
+            if self.chooses() && self.follow && capacity > 0 {
                 // From the first answer the question is in view too.
                 let top = if self.answer == 0 { 0 } else { row };
                 self.scroll = self.scroll.clamp((row + 1).saturating_sub(capacity), top);
@@ -358,7 +399,7 @@ impl Menu {
             return false;
         }
         let menu = self.menu_rect(button, output);
-        let is_fixed = self.confirm.is_some() && !self.asks_opener();
+        let is_fixed = self.confirm.is_some() && !self.chooses();
         if is_fixed || menu.intersect(Rect(cursor.0, cursor.1, 1, 1)).is_none() {
             return true;
         }
@@ -415,7 +456,7 @@ impl Menu {
             self.visible,
             self.confirm,
             self.tree.group(),
-            match self.asks_opener() {
+            match self.chooses() {
                 true => Some(self.answer),
                 false => self.tree.row(),
             },
@@ -448,6 +489,7 @@ impl Menu {
             Some(Question::Open(own)) => Some(self.opener_lines(own)),
             _ => None,
         };
+        let choice = self.choice_lines();
         let confirm = self.confirm.and_then(|question| {
             let (first, more, yes) = match question {
                 Question::Power(PowerAction::PowerOff) => (
@@ -472,7 +514,7 @@ impl Menu {
                     )),
                     "menu-remove-confirm",
                 ),
-                Question::Open(_) => return None,
+                Question::Program(_) | Question::Proton | Question::Open(_) => return None,
             };
             let answer = |label, selected| Line::Entry {
                 label,
@@ -520,7 +562,34 @@ impl Menu {
             .into_iter()
             .flatten()
             .chain(opener.into_iter().flatten())
+            .chain(choice.into_iter().flatten())
             .chain(tree.into_iter().flatten())
+    }
+
+    /// The rows of [`Question::Program`] and [`Question::Proton`].
+    fn choice_lines(&self) -> Option<impl Iterator<Item = Line> + '_> {
+        type Rows = ([Option<Line>; 2], &'static [&'static str]);
+        let (headings, answers): Rows = match self.confirm? {
+            Question::Program(app) => {
+                let program = Line::Installed {
+                    name: self.apps.name(app),
+                    icon: self.apps.icon(app),
+                    selected: false,
+                };
+                ([Some(program), None], &PROGRAM_ANSWERS)
+            }
+            Question::Proton => {
+                let texts = ["menu-proton-question", "menu-proton-why"];
+                (texts.map(|text| Some(Line::Heading(text))), &PROTON_ANSWERS)
+            }
+            _ => return None,
+        };
+        let answers = answers.iter().enumerate().map(|(at, &label)| Line::Entry {
+            label,
+            selected: at == self.answer,
+            missing: false,
+        });
+        Some(headings.into_iter().flatten().chain(answers))
     }
 
     /// The rows of [`Question::Open`].
@@ -615,7 +684,7 @@ impl Menu {
             }
             TreeAction::Open(Target::Installed(app)) => {
                 self.close();
-                return Some(MenuAction::Installed(app));
+                return Some(MenuAction::Installed(app, None));
             }
             TreeAction::Open(Target::Permissions(app)) => {
                 let index = APPS.iter().position(|a| a.id == app)?;
@@ -640,6 +709,10 @@ impl Menu {
             self.close();
             return action;
         }
+        if question.is_list() {
+            let answer = row.checked_sub(question.headings())?;
+            return self.choose(question, answer);
+        }
         match row.checked_sub(question.headings()) {
             Some(0) => self.confirm = None,
             Some(1) => {
@@ -647,7 +720,7 @@ impl Menu {
                 return Some(match question {
                     Question::Power(action) => MenuAction::Power(action),
                     Question::Remove(app) => MenuAction::Remove(app),
-                    Question::Open(_) => return None,
+                    Question::Program(_) | Question::Proton | Question::Open(_) => return None,
                 });
             }
             _ => {}
@@ -655,14 +728,43 @@ impl Menu {
         None
     }
 
-    /// Ask whether to remove the program in this row, if it is one that is removed here: a Windows program. Others are in the
+    /// The answer in this row of [`PROGRAM_ANSWERS`] or [`PROTON_ANSWERS`].
+    fn choose(&mut self, question: Question, answer: usize) -> Option<MenuAction> {
+        let action = match (question, answer) {
+            (Question::Program(app), 0) => MenuAction::Installed(app, Some(Engine::Wine)),
+            (Question::Program(app), 1) => MenuAction::Installed(app, Some(Engine::Proton)),
+            (Question::Program(app), 2) => {
+                self.confirm = Some(Question::Remove(app));
+                return None;
+            }
+            // Back to the program in the menu.
+            (Question::Program(_), 3) => {
+                self.confirm = None;
+                return None;
+            }
+            (Question::Proton, 0) => MenuAction::Launch {
+                index: APPS.iter().position(|app| app.id == "library")? as u32,
+                place: "proton",
+            },
+            (Question::Proton, 1) => MenuAction::WithoutProton,
+            (Question::Proton, 2) => {
+                self.close();
+                return None;
+            }
+            _ => return None,
+        };
+        self.close();
+        Some(action)
+    }
+
+    /// Ask about the program in this row, if it is a Windows program: whether to remove it, or what to do with it. Others are in the
     /// app library.
-    fn ask_to_remove(&mut self, row: usize) {
+    fn ask_about(&mut self, row: usize, question: fn(usize) -> Question) {
         if let Some(Row::Installed(app)) = self.tree.row_at(row)
             && self.apps.id(app).starts_with(WINDOWS)
         {
             self.notice = false;
-            self.confirm = Some(Question::Remove(app));
+            self.ask(question(app));
         }
     }
 
@@ -688,7 +790,8 @@ impl Menu {
             && self.pressed.is_none()
         {
             let row = ((cursor.1 - menu.1) / ROW_HEIGHT) as usize;
-            self.ask_to_remove(row + self.first_line(self.capacity(button, output)));
+            let row = row + self.first_line(self.capacity(button, output));
+            self.ask_about(row, Question::Program);
         }
         true
     }
@@ -751,8 +854,10 @@ impl Menu {
                 self.close();
                 None
             }
-            ENTER if self.asks_opener() => self.confirm_row(1 + self.answer),
-            UP | DOWN if let Some(question @ Question::Open(_)) = self.confirm => {
+            ENTER if let Some(question) = self.confirm.filter(|q| q.is_list()) => {
+                self.confirm_row(question.headings() + self.answer)
+            }
+            UP | DOWN if let Some(question) = self.confirm.filter(|q| q.is_list()) => {
                 self.follow = true;
                 let last = self.answers(question) - 1;
                 self.answer = match event.scancode {
@@ -766,7 +871,7 @@ impl Menu {
             _ if self.confirm.is_some() => None,
             DELETE => {
                 if let Some(row) = self.tree.row() {
-                    self.ask_to_remove(row);
+                    self.ask_about(row, Question::Remove);
                 }
                 None
             }
@@ -838,7 +943,7 @@ impl Menu {
     pub fn motion(&mut self, point: Point, button: Rect, output: Output, now: u64, delay: u64) {
         let rect = self.menu_rect(button, output);
         let is_in = rect.intersect(Rect(point.0, point.1, 1, 1)).is_some();
-        if let Some(question @ Question::Open(_)) = self.confirm
+        if let Some(question) = self.confirm.filter(|q| q.is_list())
             && is_in
             && point.0 >= rect.0 + GROUPS_WIDTH
             && self.pressed.is_none()
@@ -1113,6 +1218,11 @@ mod tests {
         assert_eq!(menu.confirm, None);
         assert!(menu.right_button(row(0), b, o, true) && menu.confirm.is_none());
         assert!(menu.right_button(row(0), b, o, false));
+        assert_eq!(menu.confirm, Some(Question::Program(0)));
+        assert_eq!((menu.lines().count(), menu.line_count()), (5, 5));
+        for down in [true, false] {
+            assert_eq!(menu.pointer(row(3), b, o, down), (true, None));
+        }
         assert_eq!(menu.confirm, Some(Question::Remove(0)));
         let lines: Vec<_> = menu.lines().collect();
         let name = |line| matches!(line, Line::Installed { name, .. } if name == "Notepad++");
@@ -1127,11 +1237,45 @@ mod tests {
             menu.pointer(row(3), b, o, down);
         }
         assert!(menu.visible && menu.confirm.is_none());
-        menu.right_button(row(0), b, o, false);
+        menu.ask_about(0, Question::Remove);
         menu.pointer(row(4), b, o, true);
         let removed = Some(MenuAction::Remove(0));
         assert_eq!(menu.pointer(row(4), b, o, false), (true, removed));
         assert!(!menu.visible && !menu.right_button(row(0), b, o, true));
+    }
+
+    #[test]
+    fn the_user_chooses_what_a_windows_program_runs_in() {
+        let answer = |ask: &dyn Fn(&mut Menu), downs| {
+            let mut menu = menu_with(&["windows.game/a/Game"]);
+            ask(&mut menu);
+            assert_eq!(menu.lines().count(), menu.line_count());
+            for scancode in core::iter::repeat_n(DOWN, downs).chain([ENTER]) {
+                for pressed in [true, false] {
+                    let (_, action) = menu.key(KeyEvent { scancode, pressed });
+                    if action.is_some() {
+                        assert!(!menu.visible);
+                        return (action, None);
+                    }
+                }
+            }
+            (None, menu.confirm)
+        };
+        let program = |menu: &mut Menu| menu.ask_about(0, Question::Program);
+        let start = |engine| (Some(MenuAction::Installed(0, Some(engine))), None);
+        assert_eq!(answer(&program, 0), start(Engine::Wine));
+        assert_eq!(answer(&program, 1), start(Engine::Proton));
+        assert_eq!(answer(&program, 2), (None, Some(Question::Remove(0))));
+        assert_eq!(answer(&program, 3), (None, None));
+        let proton = Menu::ask_proton;
+        let library = APPS.iter().position(|app| app.id == "library").unwrap();
+        let get = MenuAction::Launch {
+            index: library as u32,
+            place: "proton",
+        };
+        assert_eq!(answer(&proton, 0), (Some(get), None));
+        assert_eq!(answer(&proton, 1), (Some(MenuAction::WithoutProton), None));
+        assert_eq!(answer(&proton, 2), (None, None));
     }
 
     #[test]
@@ -1314,7 +1458,7 @@ mod tests {
         menu.pointer(second, b, o, true);
         menu.set_apps(apps(&["Another", "Calc", "Mines"]));
         let (_, action) = menu.pointer(second, b, o, false);
-        assert_eq!(action, Some(MenuAction::Installed(1)));
+        assert_eq!(action, Some(MenuAction::Installed(1, None)));
         assert_eq!(menu.apps.id(1), "org.example.Calc");
         assert!(!menu.visible);
     }

@@ -14,6 +14,7 @@ use toren_gui::app::{
     SCROLL_BAR, Task, Text, TextSize, Timer, WindowSpec, button, canvas, column, every, label,
     list, row,
 };
+use toren_gui_proto::installed::PROTON;
 use toren_gui_proto::library::{Request, State, Work};
 use toren_shelf::{About, apps, at, find};
 
@@ -152,6 +153,7 @@ pub enum Msg {
     Erase,
     Select(usize),
     Open(usize),
+    OpenProton,
     Back,
     Install,
     UpdateAll,
@@ -652,6 +654,9 @@ pub fn room<'a>(width: u32) -> Element<'a, Msg> {
     label(Text::data("")).length(Length::Fixed(width)) // i18n: data (empty)
 }
 
+/// The page of the desktop's that asks for [`PROTON`].
+const PROTON_PAGE: &str = "proton";
+
 /// Small text of up to two lines.
 fn hint<'a>(text: Text, role: Role) -> Element<'a, Msg> {
     label(text)
@@ -727,6 +732,10 @@ impl<S: System> App for Library<S> {
                     self.ordered = None;
                 }
             }
+            Msg::OpenProton => {
+                self.page = Some(PROTON.into());
+                self.ordered = None;
+            }
             Msg::Back => {
                 self.ordered = None;
                 if self.page.take().is_none() && !self.typed.is_empty() {
@@ -796,6 +805,11 @@ impl<S: System> App for Library<S> {
             _ if held(Modifiers::CONTROL) || held(Modifiers::ALT) => None,
             _ => event.text.filter(|ch| !ch.is_control()).map(Msg::Type),
         }
+    }
+
+    /// The desktop has a program that needs it.
+    fn page_opened(&self, page: &str) -> Option<Msg> {
+        (page == PROTON_PAGE).then_some(Msg::OpenProton)
     }
 
     fn data_ready(&self, _: bool) -> Option<Msg> {

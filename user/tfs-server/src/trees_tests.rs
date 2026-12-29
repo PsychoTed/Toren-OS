@@ -1323,7 +1323,7 @@ fn import(files: &mut Disk<Client>, to: Node, from: &std::path::Path) {
 }
 
 #[test]
-#[ignore = "writes a QEMU test pool with the files of a folder, and installed apps if there are some"]
+#[ignore = "writes a QEMU test pool with the files of a folder, and installed apps and files of the user's if there are some"]
 fn write_linux_test_pool() {
     let var = |name| std::env::var(name).expect(name);
     let mut device = MemDevice::new(var("TFS_LINUX_BLOCKS").parse().unwrap());
@@ -1338,19 +1338,27 @@ fn write_linux_test_pool() {
     let mut files = open(&shared, 0);
     let root = files.root();
     import(&mut files, root, var("TFS_LINUX_FOLDER").as_ref());
-    if let Some(apps) = std::env::var_os("TFS_LINUX_APPS") {
+    let others = [("TFS_LINUX_APPS", "/apps"), ("TFS_LINUX_USER", "/user")];
+    for (client, (variable, place)) in (1..).zip(others) {
+        let Some(from) = std::env::var_os(variable) else {
+            continue;
+        };
+        let place = place.as_bytes();
         let root = {
             let (service, _) = &mut *shared.borrow_mut();
             let make = |fs: &mut tfs::fs::Fs<MemDevice>, vol, dir, name: &[u8]| {
                 fs.mkdir(vol, dir, name).map(drop)
             };
-            service.mutate(b"/apps", make).unwrap();
-            service.open_tree(1, b"/apps", 5, false).unwrap()
+            // The user's folder is there from the start.
+            if service.open_tree(client, place, 5, false).is_err() {
+                service.mutate(place, make).unwrap();
+            }
+            service.open_tree(client, place, 5, false).unwrap()
         };
         import(
-            &mut Disk::new(Client(shared.clone(), 1), root),
+            &mut Disk::new(Client(shared.clone(), client), root),
             root,
-            apps.as_ref(),
+            from.as_ref(),
         );
     }
     files.sync().unwrap();

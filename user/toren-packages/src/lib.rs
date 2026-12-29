@@ -15,7 +15,7 @@
 //! | `.list-*`, `.verified-*` | The last lists of apps, by their checksums |
 //! | `.catalogue-*` | What people read about the apps ([`toren_flatpak::Condenser`]) |
 //! | `.icons-*` | The apps' pictures ([`toren_shelf::icons`]) |
-//! | `.shelf` | All of it together, as the window of the app library reads it ([`toren_shelf`]) |
+//! | `.shelf-*` | All of it together, as the window of the app library reads it ([`toren_shelf`]) |
 //! | `.index` | When the newest index was signed. An older one is refused from then on |
 //!
 //! A version is the first 16 digits of the commit. An app is moved to its place when all of it is there and on the disk, and

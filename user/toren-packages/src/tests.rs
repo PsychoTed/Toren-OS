@@ -821,7 +821,7 @@ fn the_shelf_is_kept() {
         let shelf = with(&mut disk, Files::default(), |p| p.shelf()).0;
         assert_eq!(quiet(&mut disk), Some((NOW, shelf.unwrap())));
     }
-    let file = (&mut disk).lookup(0, ".shelf").unwrap().unwrap();
+    let file = (&mut disk).lookup(0, ".shelf-2").unwrap().unwrap();
     (&mut disk).write(file, 40, b"x").unwrap();
     assert_eq!(quiet(&mut disk), None);
 }

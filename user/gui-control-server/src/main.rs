@@ -206,7 +206,8 @@ mod target {
         clock_get, debug_write, input_bind, input_read, rights, startup::Startup,
     };
     use toren_gui_proto::installed::{
-        self, Ending, Name, Outcome as InstalledOutcome, WINDOWS as WINDOWS_ID, WINE, own_id,
+        self, Ending, Engine, Name, Outcome as InstalledOutcome, WINDOWS as WINDOWS_ID, WINE,
+        own_id,
     };
     use toren_gui_proto::{
         ClientEvent, ClientMessage, CompositorEvent, Damage, Output, PickKind, PointerButton,
@@ -473,6 +474,7 @@ mod target {
             launch_focus: LaunchFocus::default(),
             start_note: Default::default(),
             started: super::installed::Started::EMPTY,
+            without_proton: None,
             start_ticket: 0,
             start_opens: false,
             document: None,
@@ -1591,19 +1593,29 @@ mod target {
                                 let apps = menu.apps;
                                 installed.remove(apps.id(app), apps.name(app))?;
                             }
-                            if let Some(MenuAction::Installed(app)) = menu_action
+                            let start = match menu_action {
+                                Some(MenuAction::Installed(app, engine)) => {
+                                    let apps = menu.apps;
+                                    let name = Name::clean(apps.name(app)).unwrap_or(Name::EMPTY);
+                                    Some((AppId::new(apps.id(app)), name, engine))
+                                }
+                                Some(MenuAction::WithoutProton) => {
+                                    let asked = managed.without_proton.take();
+                                    asked.map(|(id, name)| (id, name, Some(Engine::Wine)))
+                                }
+                                _ => None,
+                            };
+                            if let Some((id, name, engine)) = start
                                 && let Some(commands) = commands.as_ref()
                             {
-                                let apps = menu.apps;
                                 let layout = linux_layout(layout);
                                 let (ticket, windows) = new_command(commands, managed, 0)?;
-                                let id = apps.id(app);
+                                let id = id.as_str();
                                 managed.launch_focus.installed(ticket);
                                 managed.started.start(ticket, id);
                                 (managed.start_ticket, managed.start_opens) = (ticket, false);
-                                let name = Name::clean(apps.name(app)).unwrap_or(Name::EMPTY);
                                 managed.start_note.start(ticket, name, clock_get()?);
-                                installed.launch(id, apps.name(app), layout, windows)?;
+                                installed.launch((id, engine), name.as_str(), layout, windows)?;
                             }
                         }
                         if let Some(MenuAction::Launch { index, place }) = menu_action
@@ -1933,6 +1945,11 @@ mod target {
                             if is_shown && let Some(managed) = pixels.managed.as_deref_mut() {
                                 managed.launch_focus.cancel();
                             }
+                            // Nothing is asked behind the secure attention view.
+                            let is_shown = is_shown
+                                || outcome == InstalledOutcome::NoProton
+                                    && !trusted.get()
+                                    && pixels.ask_proton((installed.called, name))?;
                             let message = super::installed::message(outcome);
                             if let Some(message) = message
                                 && !is_shown
@@ -3764,6 +3781,8 @@ mod target {
         start_note: super::start_note::StartNote,
         /// Which windows are of installed apps.
         started: super::installed::Started,
+        /// The program that the menu asks about Proton for, or asked last: its id and its name.
+        without_proton: Option<(AppId, Name)>,
         /// The ticket of the latest start.
         start_ticket: u64,
         /// It was to open a file.
@@ -5025,6 +5044,34 @@ mod target {
         }
 
         /// Show a notice about an app for a while.
+        /// Have the Apps menu ask whether to get Proton for this program. `false`: there is no menu.
+        fn ask_proton(&mut self, program: (AppId, Name)) -> Result<bool, Error> {
+            let Some(managed) = self.managed.as_deref_mut() else {
+                return Ok(false);
+            };
+            let Some(menu) = managed.menu.as_mut() else {
+                return Ok(false);
+            };
+            managed.without_proton = Some(program);
+            menu.ask_proton();
+            self.show_question()?;
+            Ok(true)
+        }
+
+        fn show_question(&mut self) -> Result<(), Error> {
+            let Some(managed) = self.managed.as_deref_mut() else {
+                return Ok(());
+            };
+            let (button, output) = (managed.desktop.apps_rect(), managed.desktop.output());
+            let Some(menu) = managed.menu.as_mut() else {
+                return Ok(());
+            };
+            menu.fit(button, output);
+            let rect = menu.menu_rect(button, output);
+            self.repaint_managed(button)?;
+            self.repaint_managed(rect)
+        }
+
         /// Have the Apps menu ask which app opens a file ([`Menu::ask_opener`]).
         fn ask_opener(&mut self, own: Option<usize>) -> Result<bool, Error> {
             let Some(managed) = self.managed.as_deref_mut() else {
@@ -5036,11 +5083,7 @@ mod target {
             if !menu.ask_opener(own) {
                 return Ok(false);
             }
-            let (button, output) = (managed.desktop.apps_rect(), managed.desktop.output());
-            menu.fit(button, output);
-            let rect = menu.menu_rect(button, output);
-            self.repaint_managed(button)?;
-            self.repaint_managed(rect)?;
+            self.show_question()?;
             Ok(true)
         }
 

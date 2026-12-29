@@ -61,7 +61,7 @@ mod wifi_protocol;
 #[cfg(any(test, target_os = "none"))]
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
 mod windows_file;
-#[cfg(test)]
+#[cfg(any(test, target_os = "none"))]
 mod windows_graphics;
 #[cfg(any(test, target_os = "none"))]
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
