@@ -912,6 +912,9 @@ fn a_program_with_a_title_bar_of_its_own() {
     s.send(SURFACE, 6, &[]);
     assert_eq!(s.lines(), ["open", "own bar true"]);
     s.events();
+    // It chooses the size itself, so nothing is said about edges yet.
+    s.client.configure(SURFACE, 0, 0, States::ACTIVE);
+    assert_eq!(s.events()[0], (TOPLEVEL, 0, vec![0, 0, 4, 4]));
     // The corners are the desktop's, so it hears that all edges are taken.
     s.client.configure(SURFACE, 400, 300, States::ACTIVE);
     let size = vec![400, 300, 5 * 4, 4, 5, 6, 7, 8];
