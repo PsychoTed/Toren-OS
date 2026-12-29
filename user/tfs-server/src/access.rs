@@ -34,13 +34,18 @@ pub const SETTINGS_ROOTS: &[&[u8]] = &[b"/system/settings", b"/user/settings"];
 /// that volume exists it is a directory of the one volume.
 pub const POWERBOX_ROOT: &[u8] = b"/config/powerbox";
 
-/// Passwords of Wi-Fi networks (ADR-0048). Nothing is written here unless the pool is encrypted
-/// (`service.rs`).
+/// Passwords of Wi-Fi networks (ADR-0048). In a pool that is not encrypted the files here are
+/// (`under_key.rs`), and in RAM nothing is kept.
 pub const SECRETS_ROOT: &[u8] = b"/system/secrets";
 
 /// Files that a tree client (`service/trees.rs`) has open but whose last name is gone. Only the
 /// server itself uses this directory, and empties it when it mounts the volume.
 pub const UNLINKED_ROOT: &[u8] = b"/config/unlinked";
+
+/// The key of the files in [`SECRETS_ROOT`] when the pool is not encrypted (`under_key.rs`). Only the
+/// server itself uses this directory.
+pub const KEYS_ROOT: &[u8] = b"/config/keys";
+pub const SECRETS_KEY: &[u8] = b"/config/keys/secrets";
 
 /// Every protected directory, for checks that only ask "protected or not" (`OPEN`, `CREATE`
 /// and `GRANT` below a folder never reach any of them).
@@ -50,6 +55,7 @@ pub const PROTECTED_ROOTS: &[&[u8]] = &[
     POWERBOX_ROOT,
     SECRETS_ROOT,
     UNLINKED_ROOT,
+    KEYS_ROOT,
 ];
 
 /// Where each app's private data is (ADR-0038 section 5). An ordinary client reaches it by path; a
@@ -121,7 +127,7 @@ enum Place {
     Private,
     /// [`SECRETS_ROOT`] or anything under it.
     Secret,
-    /// [`UNLINKED_ROOT`] or anything under it.
+    /// [`UNLINKED_ROOT`], [`KEYS_ROOT`] or anything under them.
     Hidden,
     /// [`ASSETS_ROOT`] or anything under it.
     Shipped,
@@ -206,6 +212,7 @@ fn place(path: &[u8]) -> Option<Place> {
         (POWERBOX_ROOT, Place::Private),
         (SECRETS_ROOT, Place::Secret),
         (UNLINKED_ROOT, Place::Hidden),
+        (KEYS_ROOT, Place::Hidden),
         (ASSETS_ROOT, Place::Shipped),
     ] {
         let (root, root_len) = parts(root)?;
@@ -356,14 +363,28 @@ mod tests {
             b"/config/powerbox",
             b"/config/unlinked",
             b"/config/unlinked/7",
+            b"/config/keys",
+            b"/config/keys/secrets",
             b"/system/secrets",
             b"/system/secrets/wifi",
             b"/system/assets",
         ] {
             assert_eq!(check_tree(path), Err(ERR_DENIED), "{path:?}");
         }
-        for access in [Access::General, Access::Settings, Access::Powerbox] {
+        for access in [
+            Access::General,
+            Access::Settings,
+            Access::Powerbox,
+            Access::Secrets,
+            Access::Apps,
+            Access::Packages,
+        ] {
             assert!(!ok(access, READ, &[b"/config/unlinked/7"]));
+            for op in [LIST, READ, WRITE, MKDIR, REMOVE] {
+                for path in [KEYS_ROOT, SECRETS_KEY] {
+                    assert!(!ok(access, op, &[path]), "{access:?} op {op}");
+                }
+            }
         }
     }
 
