@@ -11,7 +11,7 @@
 //! | `<id>/cache/` | as other apps have it |
 //! | `.old/` | those that the user removed, until their files are gone. |
 //! | `.opens/<ending>` | the shortcut that opens files with that ending, which the user has chosen: its id in the list |
-//! | `.new/` | the same for the `C:` that they all begin as, which Wine makes once for each of its versions |
+//! | `.new/` | the same for the `C:` that the next new one gets, which Wine makes before it is needed |
 //!
 //! The app's first program (`linux-runtime/src/wine.rs`) copies that one to a new program, and reads from its input what to
 //! start, a line for each, so one can start while others run.
@@ -29,6 +29,8 @@ use sha2::{Digest, Sha256};
 use toren_gui_proto::installed::{Ending, Engine, ID, Name, WINDOWS};
 
 pub(super) const FOLDER: &str = "/user/apps/windows";
+/// Its name.
+pub(super) const KIND: &str = "windows";
 /// No id begins with a point.
 pub(super) const NEW: &str = ".new";
 const OLD: &str = ".old";
@@ -37,6 +39,8 @@ const DATA: &str = "data";
 const ABOUT: &str = "about";
 const ENGINE: &str = "engine";
 const DRIVE: &str = "drive_c";
+/// The name beside [`PREFIX`] of a `C:` that is about to take its place.
+const TAKEN: &str = ".wine-new";
 /// Where the file that a program came as is, in its `C:`. A program that is not installed finds there what it saves beside
 /// itself, also the next time.
 const DOWNLOADS: &str = "downloads";
@@ -212,12 +216,17 @@ impl Programs {
         if program.starts_with('.') || program.contains('/') {
             return Err(Error::InvalidArgument.into());
         }
+        self.discard(self.root, program)
+    }
+
+    /// Move `name` out of `folder`, to where [`clear_removed`] finds it.
+    fn discard(&self, folder: u64, name: &str) -> Result<(), Failed> {
         let old = self.folder(self.root, OLD)?;
         // What is left of one that had the same id can still be there.
         for number in 0..u32::MAX {
-            let name = text(format_args!("{number}"))?;
-            if self.look(old, name.as_str())?.is_none() {
-                return self.rename(self.root, program, old, name.as_str());
+            let free = text(format_args!("{number}"))?;
+            if self.look(old, free.as_str())?.is_none() {
+                return self.rename(folder, name, old, free.as_str());
             }
         }
         Err(Failed::File(protocol::ERR_EXISTS))
@@ -354,6 +363,33 @@ impl Programs {
         let mut own = [0; 80];
         let len = self.head(file.node, &mut own)?;
         Ok(own[..len].trim_ascii_end() == version.as_bytes())
+    }
+
+    /// Give the program the `C:` that is ready for a new one, with what [`Self::bring`] has put in its place. Nothing is copied, so
+    /// it takes no time however slow the disk is. If it is interrupted, the next time goes on with the same one.
+    #[inline(never)]
+    pub(super) fn take_new(&self, program: &str) -> Result<(), Failed> {
+        let data = self.folder(self.root, text(format_args!("{program}/{DATA}"))?.as_str())?;
+        let new = match self.look(data, TAKEN)? {
+            Some(new) => new.node,
+            None => {
+                let from = self.folder(self.root, text(format_args!("{NEW}/{DATA}"))?.as_str())?;
+                self.rename(from, PREFIX, data, TAKEN)?;
+                self.folder(data, TAKEN)?
+            }
+        };
+        let old = self.look(data, PREFIX)?;
+        if let Some(old) = &old {
+            let drive = self.folder(new, DRIVE)?;
+            if let Some(from) = self.walk(old.node, DRIVE)?
+                && self.look(from.node, DOWNLOADS)?.is_some()
+                && self.look(drive, DOWNLOADS)?.is_none()
+            {
+                self.rename(from.node, DOWNLOADS, drive, DOWNLOADS)?;
+            }
+            self.discard(data, PREFIX)?;
+        }
+        self.rename(data, TAKEN, data, PREFIX)
     }
 
     /// The shortcut in the Start menu, or in a folder there, at `number`, of all that the program has: the path in its `C:`.

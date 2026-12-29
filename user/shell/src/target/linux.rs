@@ -161,8 +161,6 @@ pub(super) struct Program<'a> {
     pub reach: Option<u64>,
     /// The same for sound: whether it is heard.
     pub plays: Option<bool>,
-    /// For the runtime alone: the folder that a new Windows program begins with.
-    pub begin: Option<&'a OwnedHandle>,
     /// `None`: this shell asks the desktop, if it is in a terminal window.
     pub desktop: Option<Desktop<'a>>,
 }
@@ -850,7 +848,6 @@ impl Shell {
             folders: &[folder],
             reach: Some(reach),
             plays: Some(true),
-            begin: None,
             desktop: None,
         };
         self.start_program(launcher, program, keyboard)
@@ -873,7 +870,6 @@ impl Shell {
             folders,
             reach,
             plays,
-            begin,
             desktop,
         } = program;
         let (image, plan) = make_bundle((runtime.handle(), runtime_len), (program.handle(), len))?;
@@ -1026,7 +1022,6 @@ impl Shell {
             rights: rights::READ | rights::MAP,
             flags: 0,
         }));
-        grants.add(begin.map(|handle| own(places::WINDOWS, handle, rights::SEND)));
         let net = net.as_ref().map(OwnedHandle::handle);
         grants.add(net.map(|net| shared("net", net, rights::SEND)));
         let first = process_spawn_as(

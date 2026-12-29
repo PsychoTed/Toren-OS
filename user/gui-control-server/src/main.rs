@@ -2943,7 +2943,7 @@ mod target {
                 let app = super::picker::AppIdentity::installed(ticket);
                 compositor.picker().app_exited(app.instance);
                 managed.started.ended(ticket);
-                managed.start_note.over(ticket);
+                managed.start_note.ended(ticket, clock_get()?);
             }
             if request == Ok(Request::Refused) && ticket != 0 {
                 let _ = token.reply(reply);
