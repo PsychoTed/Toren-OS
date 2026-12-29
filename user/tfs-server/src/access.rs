@@ -38,8 +38,9 @@ pub const POWERBOX_ROOT: &[u8] = b"/config/powerbox";
 /// (`service.rs`).
 pub const SECRETS_ROOT: &[u8] = b"/system/secrets";
 
-/// Files that a tree client (`service/trees.rs`) has open but whose last name is gone. Only the
-/// server itself uses this directory, and empties it when it mounts the volume.
+/// Files whose last name is gone, but which a tree client (`service/trees.rs`) has open or whose
+/// content is still being removed. Only the server itself uses this directory, and goes on emptying it
+/// when it has mounted the volume.
 pub const UNLINKED_ROOT: &[u8] = b"/config/unlinked";
 
 /// Every protected directory, for checks that only ask "protected or not" (`OPEN`, `CREATE`

@@ -15,6 +15,7 @@ use crate::protocol::{
 use crate::service::doors::{MAX_DOOR_FILES, MAX_DOORS};
 use crate::service::kept::Lent;
 use crate::service::mapped::{PARTS_FOR_COPIES, Pages};
+use crate::service::trees::REMOVE_STEP;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::cell::RefCell;
@@ -2096,4 +2097,286 @@ fn picks_go_to_the_app_that_has_the_key() {
     assert_eq!(bring(&shared, folder, &KEY), Err(ERR_IS_A_DIRECTORY));
     shared.borrow_mut().0.close_tree(0);
     assert_eq!(bring(&shared, badge, &KEY), Err(ERR_NOT_FOUND));
+}
+
+/// Content of two steps and a half, as one byte in each chunk.
+const LARGE: u64 = 2 * REMOVE_STEP + REMOVE_STEP / 2 - 1;
+
+/// A service with the file `/linux/large` and no tree.
+fn with_large_file() -> Shared {
+    let mut service = Service::new(8192, [7; 32], 1).unwrap();
+    let make = |fs: &mut Fs<_>, vol, dir, name: &[u8]| fs.mkdir(vol, dir, name).map(drop);
+    service.mutate(b"/linux", make).unwrap();
+    make_large(&mut service, b"/linux/large");
+    Rc::new(RefCell::new((service, 5)))
+}
+
+fn make_large(service: &mut Service, path: &[u8]) {
+    let make = |fs: &mut Fs<_>, vol, dir, name: &[u8]| {
+        let file = fs.create_at(vol, dir, name, Some(CHUNK_LOG2))?;
+        for at in (0..LARGE).step_by(1 << CHUNK_LOG2) {
+            fs.write(vol, file, at, b"x")?;
+        }
+        fs.truncate(vol, file, LARGE)
+    };
+    service.mutate(path, make).unwrap();
+}
+
+/// How many steps it takes until nothing is left to remove.
+fn steps(service: &mut Service) -> usize {
+    let mut steps = 1;
+    while service.remove_step() {
+        steps += 1;
+    }
+    steps
+}
+
+fn used(service: &mut Service) -> u64 {
+    let (fs, vol) = service.fs().unwrap();
+    fs.volume_space(vol).unwrap().used
+}
+
+/// TFS-029: whichever way a large file goes, its name is gone at once and its content in steps.
+#[test]
+fn a_large_file_is_removed_in_steps() {
+    use crate::protocol::{REMOVE, RENAME, WRITE};
+    let small = {
+        let shared = with_large_file();
+        let service = &mut shared.borrow_mut().0;
+        let before = used(service);
+        service.remove(b"/linux/large").unwrap();
+        assert_eq!(unlinked(service), 1);
+        assert!(service.more_to_remove() && !service.more_to_remove());
+        assert_eq!(steps(service), 3);
+        assert_eq!(unlinked(service), 0);
+        assert!(used(service) < before / 4);
+        used(service)
+    };
+    let general = |service: &mut Service, op, payload: &[u8]| {
+        let mut out = [0; MAX_REPLY];
+        assert_eq!(
+            service.handle(Access::General, op, payload, &mut out, 5).0,
+            op
+        );
+    };
+    let ways: [&dyn Fn(&Shared); 5] = [
+        &|shared| general(&mut shared.borrow_mut().0, REMOVE, b"/linux/large"),
+        // Something else takes its place.
+        &|shared| {
+            let (service, _) = &mut *shared.borrow_mut();
+            let new = [&[0; 8][..], &[10, 0], b"/linux/newx"].concat();
+            general(service, WRITE, &new);
+            let names = [&[10, 0][..], b"/linux/new", b"/linux/large"].concat();
+            general(service, RENAME, &names);
+            assert_eq!(read(service, b"/linux/large"), Ok(b"x".to_vec()));
+        },
+        &|shared| {
+            let mut files = open(shared, 0);
+            let root = files.root();
+            let (file, _) = files.lookup(root, b"large").unwrap();
+            files.remove(root, b"large").unwrap();
+            assert_eq!(files.lookup(root, b"large"), Err(HostError::NotFound));
+            // The client knows its number, and nothing of it is there any more.
+            assert_eq!(files.metadata(file), Err(HostError::NotFound));
+            let node = file.to_le_bytes();
+            for (op, rest) in [
+                (TREE_READ, &[0; 12][..]),
+                (TREE_HOLD, &[]),
+                (TREE_SIZE, &[0; 8]),
+            ] {
+                let answer = request(shared, 0, op, &[&node, rest]);
+                assert_eq!(answer, refused(ERR_NOT_FOUND), "{op}");
+            }
+        },
+        // Open when its name goes, and closed later.
+        &|shared| {
+            let mut files = open(shared, 0);
+            let root = files.root();
+            let (file, _) = files.lookup(root, b"large").unwrap();
+            files.hold(file);
+            files.remove(root, b"large").unwrap();
+            assert!(!shared.borrow_mut().0.remove_step());
+            let last = LARGE / (1 << CHUNK_LOG2) * (1 << CHUNK_LOG2);
+            let mut byte = [0];
+            assert_eq!(files.read_file(file, last, &mut byte), Ok(1));
+            assert_eq!(byte, *b"x");
+            files.release(file);
+            assert_eq!(files.metadata(file), Err(HostError::NotFound));
+        },
+        // The same, but the program ends.
+        &|shared| {
+            let mut files = open(shared, 0);
+            let root = files.root();
+            let (file, _) = files.lookup(root, b"large").unwrap();
+            files.hold(file);
+            files.remove(root, b"large").unwrap();
+            shared.borrow_mut().0.close_tree(0);
+        },
+    ];
+    for (i, go) in ways.iter().enumerate() {
+        let shared = with_large_file();
+        go(&shared);
+        let service = &mut shared.borrow_mut().0;
+        assert!(service.more_to_remove(), "way {i}");
+        assert_eq!(steps(service), 3, "way {i}");
+        assert_eq!(unlinked(service), 0, "way {i}");
+        assert!(used(service) <= small + 32, "way {i}");
+    }
+}
+
+#[test]
+fn what_is_left_of_a_large_file_is_removed_after_a_crash() {
+    for taken in 0..3 {
+        let shared = with_large_file();
+        {
+            let service = &mut shared.borrow_mut().0;
+            service.remove(b"/linux/large").unwrap();
+            (0..taken).for_each(|_| assert!(service.remove_step()));
+        }
+        let mut service = after_crash(&shared);
+        // The mount itself takes one step.
+        let left = 2 - taken;
+        assert_eq!(service.more_to_remove(), left > 0);
+        assert_eq!(unlinked(&mut service), left.min(1));
+        assert_eq!(steps(&mut service), left.max(1));
+        assert_eq!(unlinked(&mut service), 0);
+        assert_eq!(read(&mut service, b"/linux/large"), Err(ERR_NOT_FOUND));
+    }
+}
+
+/// A removal that was not saved has not happened, also not in part.
+#[test]
+fn a_removal_that_fails_takes_nothing() {
+    let shared = with_large_file();
+    let service = &mut shared.borrow_mut().0;
+    let (fs, vol) = service.fs().unwrap();
+    let dir = fs.resolve(vol, b"/linux").unwrap();
+    let file = fs.resolve(vol, b"/linux/large").unwrap();
+    let before = used(service);
+    service.unlink(dir, b"large", file).unwrap();
+    assert_eq!(service.finish(Err(FsError::PoolFull)), Err(ERR_NO_SPACE));
+    // Even if somebody still counts on it.
+    service.trees.remove_later(file);
+    assert_eq!(steps(service), 1);
+    assert_eq!(used(service), before);
+    assert_eq!(read(service, b"/linux/large").unwrap()[0], b'x');
+}
+
+/// One that came back and was then opened and removed belongs to who has it open.
+#[test]
+fn an_open_file_keeps_its_content() {
+    let shared = with_large_file();
+    let mut files = open(&shared, 0);
+    let root = files.root();
+    let (file, _) = files.lookup(root, b"large").unwrap();
+    files.hold(file);
+    files.remove(root, b"large").unwrap();
+    {
+        let service = &mut shared.borrow_mut().0;
+        service.trees.remove_later(file);
+        assert_eq!(steps(service), 1);
+        // Nor does it go when somebody else's change fails.
+        assert!(service.finish(Err(FsError::PoolFull)).is_err());
+        assert_eq!(steps(service), 1);
+    }
+    let mut byte = [0];
+    assert_eq!(files.read_file(file, 0, &mut byte), Ok(1));
+    assert_eq!(byte, *b"x");
+}
+
+#[test]
+fn a_large_file_is_made_smaller_in_steps() {
+    const SIZE: u64 = 20_000;
+    let shared = with_large_file();
+    let mut files = open(&shared, 0);
+    let root = files.root();
+    let (file, _) = files.lookup(root, b"large").unwrap();
+    // Something of others that waits is not lost.
+    files.create(root, b"other", Kind::File, 0o600).unwrap();
+    let txg = |shared: &Shared| {
+        let service = &mut shared.borrow_mut().0;
+        service.fs().unwrap().0.tree().pool().txg()
+    };
+    let before = txg(&shared);
+    files.set_size(file, SIZE).unwrap();
+    let last = files.metadata(file).unwrap();
+    assert_eq!(last.size, SIZE);
+    files.sync().unwrap();
+    // What waited, two steps, and the last one with the change itself.
+    assert_eq!(txg(&shared) - before, 4);
+    files.set_size(file, LARGE).unwrap();
+    let mut data = alloc::vec![9; 3 << CHUNK_LOG2];
+    let len = files.read_file(file, 0, &mut data).unwrap();
+    let is = |i: usize| u8::from(i == 0 || i == 1 << CHUNK_LOG2) * b'x';
+    assert!(data[..len].iter().enumerate().all(|(i, b)| *b == is(i)));
+    assert!(files.lookup(root, b"other").is_ok());
+
+    // Holes cost nothing, however long they are.
+    files.set_size(file, 1 << 60).unwrap();
+    files.write_file(file, 1 << 59, b"far").unwrap();
+    let before = txg(&shared);
+    files.set_size(file, 1).unwrap();
+    files.sync().unwrap();
+    assert!(txg(&shared) - before <= 5);
+    assert_eq!(files.metadata(file).unwrap().size, 1);
+
+    // The file manager's way: writing at the start makes the file anew.
+    make_large(&mut shared.borrow_mut().0, b"/linux/again");
+    let before = txg(&shared);
+    write_path(&shared, 0, b"/linux/again", b"new");
+    assert_eq!(txg(&shared) - before, 3);
+    let again = read(&mut shared.borrow_mut().0, b"/linux/again");
+    assert_eq!(again, Ok(b"new".to_vec()));
+}
+
+/// A grant on the file ends with its name, as for a small one.
+#[test]
+fn a_grant_does_not_show_what_is_being_removed() {
+    for large in [true, false] {
+        let shared = with_large_file();
+        if !large {
+            write_path(&shared, 0, b"/linux/large", b"x");
+        }
+        let badge = grant(&shared, b"/linux/large", RIGHT_READ | RIGHT_WRITE);
+        let service = &mut shared.borrow_mut().0;
+        service.remove(b"/linux/large").unwrap();
+        let mut out = [0; MAX_REPLY];
+        for op in [
+            crate::protocol::STAT,
+            crate::protocol::READ_AT,
+            crate::protocol::REPLACE_COMMIT,
+        ] {
+            let payload: &[u8] = if op == crate::protocol::READ_AT {
+                &[0; 8]
+            } else {
+                &[]
+            };
+            let answer = service.handle_powerbox(badge, op, payload, &mut out, 5);
+            assert_eq!(answer.op, FAILURE, "{op}, large: {large}");
+        }
+    }
+}
+
+/// Files that each fit in one step do not do so together.
+#[test]
+fn many_files_are_removed_in_several_transactions() {
+    let shared = service();
+    let mut files = open(&shared, 0);
+    let root = files.root();
+    let names: Vec<_> = (0..8u8).map(|i| [b'a' + i]).collect();
+    for name in &names {
+        let file = files.create(root, name, Kind::File, 0o600).unwrap();
+        files.set_size(file, REMOVE_STEP / 2).unwrap();
+    }
+    files.sync().unwrap();
+    let txg = || {
+        let service = &mut shared.borrow_mut().0;
+        service.fs().unwrap().0.tree().pool().txg()
+    };
+    let before = txg();
+    for name in &names {
+        files.remove(root, name).unwrap();
+    }
+    files.sync().unwrap();
+    assert!(txg() - before >= 4);
 }

@@ -383,6 +383,21 @@ setting always wins.
 hard drive), shorter ones lose less on a crash. It should be a tunable with a per-medium default,
 not a hard-coded value (OpenZFS: `zfs_txg_timeout`, default 5 s \[11]).
 
+## Removing a large file
+
+A transaction remembers every block that it frees until it is committed. So removing a file in one transaction took memory that grew with
+the file: 54 MiB for one of 2 GiB (TFS-029). `tfs-server` takes away at most 64 MiB of content in one transaction, with 1.8 MiB of memory for any size of file:
+
+* **Removed or replaced:** the first transaction moves a file of more than 64 MiB to the hidden folder `/config/unlinked`. For
+  everybody it is gone then. The rest goes in the background, one transaction for each 64 MiB, with pauses as long as the steps, so that
+  other requests get their turn. After a crash or a restart it goes on where it was. The room comes back as the steps are done.
+* **Made smaller** (`truncate`, or writing the file anew): in the same steps from the end, but before the request is answered.
+  A crash in between leaves the file with a size between the old and the new.
+* **Many files at once:** files up to 64 MiB count towards the limit together.
+
+Nothing in the format is needed for this. Two things still take one transaction whatever their size: removing a snapshot, and replacing
+the content of a document through the powerbox (`REPLACE_COMMIT`), which must happen wholly or not at all.
+
 ## Memory at mount
 
 The disk has no map of its free space yet, so a mount reads every node of the tree and learns from that which blocks are used.
