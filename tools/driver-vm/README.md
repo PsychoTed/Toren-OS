@@ -71,6 +71,20 @@ tools/driver-vm/try-sound.sh $W/sound/arch/x86/boot/bzImage $W/sound.gz 1024 256
 CARD=ac97 tools/driver-vm/try-sound.sh $W/sound/arch/x86/boot/bzImage $W/sound.gz 1024
 ```
 
+**The graphics guest** (ADR-0071, step 5) is begun: `graphics.config` is its Linux. Whether a card starts with that Linux and Mesa, and draws, is
+tried first without Toren, on a stick that starts Linux directly ("Graphics" in [docs/DRIVER_VM.md](../../docs/DRIVER_VM.md)). It has no driver for the
+disks inside the computer.
+
+```sh
+tools/driver-vm/build-kernel.sh $W/linux $W/try-graphics graphics try-graphics
+tools/driver-vm/try-graphics-stick.sh $W/try-graphics/arch/x86/boot/bzImage MESA FIRMWARE vendor/limine $W/stick.img
+```
+
+`MESA` is a directory with Mesa's `libvulkan_*.so`. Built from Mesa 26.2.4 with `-Dvulkan-drivers=nouveau,amd,intel,intel_hasvk -Dgallium-drivers=
+-Damd-use-llvm=false -Dplatforms= -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dopengl=false` they need no LLVM on the stick. `FIRMWARE` has the files of
+Ubuntu's `linux-firmware-*-graphics` packages. To try the stick in QEMU, lay Ubuntu's `libvulkan_lvp.so`, which draws on the CPU, beside the others, and set
+`CMDLINE=STEPS=1` for less work in each picture. No script fetches these parts yet; that comes with the guest itself.
+
 Needs `gcc`, `make`, `flex`, `bison`, `bc`, `cpio`, the headers of libelf and OpenSSL, QEMU and the Rust target
 `x86_64-unknown-linux-musl`. The login program also needs `pkg-config` and the headers and static libraries of
 `libnl-3`, `libnl-genl-3` and OpenSSL, and the firmware `curl`, `dpkg-deb` and `zstd`. The kernel takes one to two minutes on four cores.
