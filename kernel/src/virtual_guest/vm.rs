@@ -621,10 +621,15 @@ impl Vm {
     }
 
     /// Let the guest reach the memory behind `handle` from `start` on.
-    fn map(&self, process: &crate::process::Process, handle: u32, start: u64) -> Result<(), u64> {
+    fn map(&self, process: &crate::process::Process, handle: u32, start: u64, pages: u64) -> Result<(), u64> {
         let name = Name { start, id: NEXT_ID.fetch_add(1, Ordering::Relaxed) };
         let stop = TryArc::new(Stop { id: self.id(), area: Some(name), space: self.space.clone() }).map_err(|_| NO_MEMORY)?;
         let (object, node) = derive(process, handle, &stop)?;
+        // Who gave the object may have told the caller another size than it has.
+        if object.pages() != pages {
+            cap::close_mapping_node(node);
+            return Err(INVALID_ARGUMENT);
+        }
         // Tables for it: those with its pages, and those above, one more of each if it is not aligned.
         let charged = object.pages() / ENTRIES + object.pages() / (ENTRIES * ENTRIES) + 4;
         let (used, charge) = process.space().object_charge();
@@ -1132,14 +1137,14 @@ pub fn sys_lend([value, device, base, at, rest @ ..]: [u64; 6]) -> (u64, u64) {
     })())
 }
 
-/// `vm_map(vm, memory, start)`: the guest, which may be running, and its cards reach the memory object too.
-pub fn sys_map([value, memory, start, rest @ ..]: [u64; 6]) -> (u64, u64) {
+/// `vm_map(vm, memory, start, pages)`: the guest, which may be running, and its cards reach the memory object too.
+pub fn sys_map([value, memory, start, pages, rest @ ..]: [u64; 6]) -> (u64, u64) {
     answer((|| {
         let process = crate::sched::current_process().ok_or(NOT_SUPPORTED)?;
-        if rest != [0; 3] || start % PAGE_SIZE != 0 || !(ADDRESS_END..AREAS_END).contains(&start) {
+        if rest != [0; 2] || start % PAGE_SIZE != 0 || !(ADDRESS_END..AREAS_END).contains(&start) {
             return Err(INVALID_ARGUMENT);
         }
-        vm(&process, value, rights::EXECUTE)?.map(&process, handle(memory)?, start).map(|()| 0)
+        vm(&process, value, rights::EXECUTE)?.map(&process, handle(memory)?, start, pages).map(|()| 0)
     })())
 }
 

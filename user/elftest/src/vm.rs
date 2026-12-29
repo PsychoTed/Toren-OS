@@ -241,7 +241,8 @@ fn areas(vm: u64, second: u64, forever: bool) {
     check(status == 0, 180, b"area derive");
     // SAFETY: mapped just above. The guest writes there too.
     let set = |value: u32| unsafe { (AREA_AT as *mut u32).write_volatile(value) };
-    let map = |handle, start| syscall(SYS_VM_MAP, vm, handle, start).0;
+    let sized = |handle, start, pages| syscall5(SYS_VM_MAP, vm, handle, start, pages, 0).0;
+    let map = |handle, start| sized(handle, start, if handle == second { 1 } else { AREA_PAGES });
     let unmap = |start| syscall(SYS_VM_UNMAP, vm, start, 0).0;
     let mut exit = Exit::default();
     if forever {
@@ -266,7 +267,9 @@ fn areas(vm: u64, second: u64, forever: bool) {
     ] {
         check(map(handle, start) == expected, 183, b"wrong area accepted");
     }
-    check(syscall(SYS_VM_MAP, second, lent, AREA).0 == CAP_DENIED && syscall5(SYS_VM_MAP, vm, lent, AREA, 1, 0).0 == INVALID_ARGUMENT, 184, b"vm_map");
+    check(syscall5(SYS_VM_MAP, second, lent, AREA, AREA_PAGES, 0).0 == CAP_DENIED
+        && syscall5(SYS_VM_MAP, vm, lent, AREA, AREA_PAGES, 1).0 == INVALID_ARGUMENT
+        && [0, 1, AREA_PAGES - 1, AREA_PAGES + 1, u64::MAX].iter().all(|&pages| sized(lent, AREA, pages) == INVALID_ARGUMENT), 184, b"vm_map");
     check(unmap(AREA) == INVALID_ARGUMENT && syscall(SYS_VM_UNMAP, second, AREA, 0).0 == CAP_DENIED, 185, b"nothing to take back");
     // Two beside each other, in one table of the lowest level, and none over another.
     let end = AREA + AREA_PAGES * PAGE;
