@@ -237,7 +237,8 @@ its own: it never waits for anything. It is written from the D-Bus specification
 Only the app's own processes are on it, so nothing outside the app can be reached through it, and it has no rules about who may do what. It differs from
 `dbus-daemon` in this:
 
-* It passes no open files from one program to another, and says so when a program asks.
+* It passes no open files from one program to another. A message with one is refused with an error (`NotSupported`). The portal takes the message and leaves the file. (The bus has to agree to files at
+  the start: if it does not, GLib ends a program as soon as that wants to send one. That is how Firefox ended when its download folder was opened.)
 * An answer to a call that nobody made goes nowhere.
 * It starts no services, and nobody sees what the others say to each other (`dbus-monitor`).
 * Of the portals it has two (`linux/bus/src/portal.rs`): the one that asks the user for files, and `org.freedesktop.portal.Settings`, which says whether the desktop is
