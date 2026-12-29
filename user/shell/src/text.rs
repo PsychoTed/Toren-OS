@@ -223,6 +223,7 @@ pub enum Msg {
     HelpSettings,
     NoSettings,
     SettingsSaved,
+    SettingsAsks,
     SettingsReset,
     SettingsFailed,
     ThemeUnused,
@@ -670,8 +671,8 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
             "Linux-appar från Flathub: sök, installera, starta och ta bort",
         ),
         Msg::ArgApps => (
-            "list | find <text> | install <app> | update | run <app> | remove <app>",
-            "list | find <text> | install <app> | update | run <app> | remove <app>",
+            "list | find <text> | install <app> | update | run <app> | log [app] | remove <app>",
+            "list | find <text> | install <app> | update | run <app> | log [app] | remove <app>",
         ),
         Msg::AppsMarks => (
             "+ Flathub has confirmed who publishes the app, ? it has not, (!) no longer maintained",
@@ -906,6 +907,10 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
             "Inställningstjänsten är inte tillgänglig",
         ),
         Msg::SettingsSaved => ("Saved:", "Sparat:"),
+        Msg::SettingsAsks => (
+            "Not saved yet: this is less protection. Press Ctrl+Alt+Del on the desktop within two minutes to allow it",
+            "Inte sparat än: det ger svagare skydd. Tryck Ctrl+Alt+Del på skrivbordet inom två minuter för att tillåta det",
+        ),
         Msg::SettingsReset => ("Reset to default:", "Återställt till standard:"),
         Msg::ThemeUnused => ("Not applied", "Används inte"),
         Msg::ThemeMalformed => ("Invalid theme document", "Ogiltig temafil"),

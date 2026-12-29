@@ -7,13 +7,11 @@
 //!
 //! What an app writes goes to the system's log. Nobody types to it: its input is at its end.
 
-use super::apps::{App as Installed, Brought, FOLDER, KIND, PickKey, bring, own_folder};
+use super::apps::{App as Installed, Brought, FOLDER, KIND, PickKey, bring, name_at, own_folder};
 use super::linux::{
-    Arguments, Desktop, Failed, Keyboard, MEMORY_TIME, ProgramInput, Programs, ask, open_tree,
-    protocol, read_file,
+    Arguments, Desktop, Failed, Keyboard, MEMORY_TIME, ProgramInput, Programs, protocol, read_file,
 };
 use super::{CHILD, KEYS, Shell, wine};
-use libtoren::wire::MAX_MESSAGE;
 use libtoren::{
     Deadline, Endpoint, Error, ExitStatus, Handle, KILL_ON_CLOSE, Message, Notification,
     OwnedHandle, SpawnGrant, clock_get, debug_write, flags, launch, mem_create, mem_map,
@@ -114,13 +112,14 @@ enum State {
     /// And the key that brings files to them.
     Runs(Programs, ProgramInput, PickKey),
     /// A Windows program, until there is a `C:` for new ones: the line that starts it.
-    Waits(Arguments, Words),
+    Waits(Arguments),
 }
 
 struct Running {
     /// Empty for a program that is not installed.
     id: Id,
     state: State,
+    words: Words,
     /// Its way to ask the desktop for windows.
     windows: OwnedHandle,
 }
@@ -266,17 +265,9 @@ fn say_ended(windows: OwnedHandle) -> Result<(), Error> {
 }
 
 /// The id at place `index` in the folder of the apps, in their order.
-#[inline(never)]
 fn id_of(tfs: Handle, index: u32) -> Option<Id> {
-    /// Before each name: its kind, how long it is, and the size of the file.
-    const HEAD: usize = 10;
-    let mut buf = [0; MAX_MESSAGE];
     let folder = super::apps::text(format_args!("{FOLDER}/{KIND}")).ok()?;
-    let path = [&index.to_le_bytes()[..], folder.as_str().as_bytes()];
-    let (reply, _) = ask(tfs, &mut buf, protocol::LIST, path).ok()?;
-    let len = usize::from(*reply.get(5)?);
-    let id = core::str::from_utf8(reply.get(4 + HEAD..)?.get(..len)?).ok()?;
-    Id::new(id)
+    Id::new(name_at(tfs, folder.as_str(), index)?.as_str())
 }
 
 /// The version of the app at `place`: Wine's, for its `C:`.
@@ -288,12 +279,23 @@ impl Shell {
     /// Let go of the apps whose first program has ended, and with it end what else they started. Windows programs that waited for
     /// a `C:` start when Wine has made it.
     fn end(&mut self, apps: &mut Apps) {
-        for place in &mut apps.places {
+        for number in 0..MOST {
+            let place = &mut apps.places[number];
             let ended = |app: &Running| matches!(&app.state, State::Runs(p, ..) if has_ended(p));
             if place.as_ref().is_some_and(ended)
                 && let Some(app) = place.take()
             {
+                let is_windows = |app: &Running| app.id.as_str().starts_with(WINDOWS);
+                let was_windows = is_windows(&app);
                 drop(app.state);
+                // The next new program does not have to wait. While others run it would only be in their way.
+                if was_windows && !apps.places.iter().flatten().any(is_windows) {
+                    let desktop = app.words.desktop(app.windows.handle(), self.font);
+                    if let Err(why) = self.make_new(&mut apps.making, desktop) {
+                        let line = super::apps::text(format_args!("apps: no new C: {why}\n"));
+                        let _ = line.map(|line| debug_write(line.as_str()));
+                    }
+                }
                 // Without a desktop nobody has to know.
                 let _ = say_ended(app.windows);
             }
@@ -302,13 +304,21 @@ impl Shell {
             return;
         }
         apps.making = None;
+        let mut is_taken = false;
         for place in &mut apps.places {
             let Some(app) = place else { continue };
-            let State::Waits(line, words) = &app.state else {
+            let State::Waits(line) = &app.state else {
                 continue;
             };
-            match self.start_windows(app.id.as_str(), Some(line), words, app.windows.handle()) {
-                Ok(state) => app.state = state,
+            let windows = app.windows.handle();
+            match self.start_windows(app.id.as_str(), Some(line), &app.words, windows) {
+                Ok(state) => (app.state, is_taken) = (state, true),
+                // Another one that waited has it.
+                Err(_)
+                    if is_taken && {
+                        let desktop = app.words.desktop(windows, self.font);
+                        self.make_new(&mut apps.making, desktop).is_ok()
+                    } => {}
                 Err(_) => {
                     let _ = debug_write("apps: a Windows program got no C: and did not start\n");
                     if let Some(app) = place.take() {
@@ -685,7 +695,11 @@ impl Shell {
                     Ok(state)
                 })
             }
-            (_, Some(line)) => self.windows_state(&mut apps.making, id, line, words, own),
+            (_, Some(line)) => {
+                // What a new `C:` takes the place of.
+                apps.has_removed = true;
+                self.windows_state(&mut apps.making, id, line, &words, own)
+            }
             (What::File(file), None) => {
                 self.start_file(file.handle(), number, words.desktop(own, self.font))
             }
@@ -700,7 +714,12 @@ impl Shell {
                     State::Runs(..) => Outcome::Started,
                     State::Waits(..) => Outcome::Preparing,
                 };
-                *place = Some(Running { id, state, windows });
+                *place = Some(Running {
+                    id,
+                    state,
+                    words,
+                    windows,
+                });
                 (outcome, said)
             }
             Err(why) => failed(why, &what),
@@ -818,19 +837,36 @@ impl Shell {
         making: &mut Option<(Programs, ProgramInput)>,
         id: Id,
         line: Arguments,
-        words: Words,
+        words: &Words,
         windows: Handle,
     ) -> Result<State, Failed> {
-        let place = self.find_app(WINE)?;
-        let version = version(place.as_str());
-        let tfs = self.tfs.ok_or(Error::CapDenied)?;
-        let programs = wine::Programs::open(tfs)?;
-        let own = id.as_str().strip_prefix(WINDOWS).unwrap_or_default();
-        if programs.is_ready(own)? || programs.has_new(version)? {
-            return self.start_windows(id.as_str(), Some(&line), &words, windows);
+        let is_ready = self.has_windows(id.as_str())?;
+        if is_ready || self.make_new(making, words.desktop(windows, self.font))? {
+            return self.start_windows(id.as_str(), Some(&line), words, windows);
         }
-        drop(programs);
+        Ok(State::Waits(line))
+    }
+
+    /// Whether the Windows program has its `C:`.
+    #[inline(never)]
+    fn has_windows(&self, id: &str) -> Result<bool, Failed> {
+        let programs = wine::Programs::open(self.tfs.ok_or(Error::CapDenied)?)?;
+        programs.is_ready(id.strip_prefix(WINDOWS).unwrap_or_default())
+    }
+
+    /// Have Wine make the `C:` for the next new program, unless it does already. `true`: there is one.
+    #[inline(never)]
+    fn make_new(
+        &mut self,
+        making: &mut Option<(Programs, ProgramInput)>,
+        desktop: Desktop<'_>,
+    ) -> Result<bool, Failed> {
         if making.is_none() {
+            let place = self.find_app(WINE)?;
+            let version = version(place.as_str());
+            if wine::Programs::open(self.tfs.ok_or(Error::CapDenied)?)?.has_new(version)? {
+                return Ok(true);
+            }
             let args = super::apps::text(format_args!("new {version}"))?;
             let folder = super::apps::text(format_args!("{}/{}", wine::FOLDER, wine::NEW))?;
             let app = Installed {
@@ -838,13 +874,12 @@ impl Shell {
                 own: folder.as_str(),
                 downloads: None,
                 args: args.as_str(),
-                begin: None,
                 picks: None,
                 document: None,
             };
-            *making = Some(self.start_with(app, words.desktop(windows, self.font))?);
+            *making = Some(self.start_with(app, desktop)?);
         }
-        Ok(State::Waits(line, words))
+        Ok(false)
     }
 
     /// Start a Windows program, for which there is a `C:`. Without a line it waits for one.
@@ -865,20 +900,16 @@ impl Shell {
             engine => Some(self.find_app(engine.app())?),
         };
         let place = place.as_ref().unwrap_or(&wine);
-        let begin = match programs.is_ready(program)? {
-            true => None,
+        if !programs.is_ready(program)? {
             // Only what Wine has made for this version is whole. Proton brings it up to date for itself.
-            false if programs.has_new(version(wine.as_str()))? => {
-                let from =
-                    super::apps::text(format_args!("{}/{}/data/.wine", wine::FOLDER, wine::NEW))?;
-                Some(open_tree(tfs, from.as_str(), true)?)
+            if !programs.has_new(version(wine.as_str()))? {
+                return Err(Failed::File(protocol::ERR_NOT_FOUND));
             }
-            false => return Err(Failed::File(protocol::ERR_NOT_FOUND)),
-        };
+            programs.take_new(program)?;
+        }
         drop(programs);
         let version = version(place.as_str());
-        let root = begin.as_ref().map_or(0, |(_, root)| *root);
-        let args = super::apps::text(format_args!("own {version} {root:x}"))?;
+        let args = super::apps::text(format_args!("own {version}"))?;
         let folder = super::apps::text(format_args!("{}/{program}", wine::FOLDER))?;
         let mut key = PickKey::default();
         random_fill(&mut key)?;
@@ -887,7 +918,6 @@ impl Shell {
             own: folder.as_str(),
             downloads: None,
             args: args.as_str(),
-            begin: begin.as_ref().map(|(folder, _)| folder),
             picks: Some(&key),
             document: None,
         };
@@ -933,7 +963,6 @@ impl Shell {
             own: own.as_str(),
             downloads: self.downloads(id, place.as_str())?,
             args: args.as_str(),
-            begin: None,
             picks: Some(&key),
             document: document.map(|(_, file)| (file, id)),
         };

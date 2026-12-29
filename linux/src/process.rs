@@ -810,6 +810,8 @@ impl Process {
             nr::__NR_unshare => self.unshare(a),
             nr::__NR_chroot => self.chroot(host, a),
             nr::__NR_seccomp => self.seccomp(host, a, b, c),
+            // Nobody has a limit on a disk here, which is what Firefox asks before it saves a file.
+            nr::__NR_quotactl => Err(Errno::ESRCH),
             nr::__NR_arch_prctl => self.arch_prctl(host, a, b),
             nr::__NR_prlimit64 => self.prlimit(host, a, b, c, d),
             nr::__NR_getrlimit => self.prlimit(host, 0, a, 0, b),

@@ -71,6 +71,20 @@ trusted-unlock-wrong-words = Ce ne sont pas les 24 mots. Vérifiez l'orthographe
 trusted-unlock-wait = Trop d'erreurs. Attendez avant de réessayer.
 trusted-unlock-gone = Fichiers ne demande plus. Recommencez depuis Fichiers.
 trusted-unlock-failed = Échec. Rien n'est déverrouillé.
+trusted-protect-ask = Autoriser moins de protection ?
+trusted-protect-threads-guard = Pages web et machines virtuelles à part
+trusted-protect-threads-one = Un seul thread par cœur est utilisé
+trusted-protect-threads-apart = Deux programmes ne partagent jamais un cœur
+trusted-protect-threads-shared = Les programmes peuvent partager un cœur
+trusted-protect-barrier-on = La barrière entre programmes est active
+trusted-protect-barrier-off = La barrière entre programmes est désactivée
+trusted-protect-cards-all = Les cartes réseau qui voient toute la mémoire : oui
+trusted-protect-cards-shielded = Les cartes réseau qui voient toute la mémoire : non
+trusted-protect-confirm = Cela s'applique au prochain démarrage.
+trusted-protect-password = Le mot de passe l'autorise au prochain démarrage.
+trusted-protect-words = Vos 24 mots l'autorisent au prochain démarrage.
+trusted-protect-gone = Plus de demande. Recommencez depuis Paramètres.
+trusted-protect-failed = Échec. Rien n'est modifié.
 
 # Theme preview (ADR-0043): the question, with the seconds left after it.
 trusted-trial-question = Garder cette apparence ?
@@ -89,8 +103,11 @@ window-trusted-mark = Système
 
 # Une application a planté (DOS-202). { $app } est son nom dans le menu.
 app-stopped-unexpectedly = { $app } s'est arrêté de manière inattendue
+window-no-memory = Il n'y a pas assez de mémoire pour une autre fenêtre
 
 linux-app-starting = { $app } démarre
+linux-app-slow = { $app } démarre encore. Depuis un disque lent, cela peut prendre des minutes
+linux-app-no-window = { $app } s’est terminé sans afficher de fenêtre
 linux-app-running = { $app } est déjà en cours d'exécution
 linux-app-one-file = { $app } est ouvert et n'accepte pas d'autre fichier. Fermez-le, puis ouvrez le fichier
 linux-app-full = { $app } ne peut pas démarrer : quatre applis installées sont déjà ouvertes
@@ -106,7 +123,7 @@ linux-file-no-program = { $app } n'est pas un programme que ce type d'ordinateur
 linux-file-no-wine = { $app } est un programme Windows. Il faut Wine, qui est dans la bibliothèque d'applications
 linux-app-no-proton = { $app } dessine avec Direct3D. Il faut Proton, qui est dans la bibliothèque d'applications
 linux-app-other-engine = { $app } est ouvert. Fermez-le d'abord, puis choisissez avec quoi le lancer
-linux-file-first = { $app } démarre bientôt. Le premier programme Windows prend environ une minute
+linux-file-first = { $app } démarre bientôt. Son disque C: est créé d’abord, ce qui prend une minute ou plus
 linux-file-no-libraries = { $app } a besoin de bibliothèques absentes ici. Elles viennent avec une application de la bibliothèque d'applications
 
 # Les fichiers du système propres à l'utilisateur sont écartés : le bureau n'a pas tenu une minute, deux fois (ADR-0064).

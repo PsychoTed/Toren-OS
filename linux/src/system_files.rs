@@ -261,6 +261,7 @@ pub fn metadata(programs: &ProgramTable, node: Node) -> Result<Metadata, HostErr
             _ => 1,
         },
         modified: 0,
+        to_read: false,
     })
 }
 

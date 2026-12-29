@@ -70,6 +70,20 @@ trusted-unlock-wrong-words = Det är inte de 24 orden. Kontrollera stavningen.
 trusted-unlock-wait = För många fel lösenord. Vänta innan du försöker igen.
 trusted-unlock-gone = Filer frågar inte längre. Börja om från Filer.
 trusted-unlock-failed = Det gick inte. Inget är upplåst.
+trusted-protect-ask = Tillåta svagare skydd?
+trusted-protect-threads-guard = Webbsidor och virtuella maskiner delar aldrig kärna
+trusted-protect-threads-one = Bara en tråd i varje kärna används
+trusted-protect-threads-apart = Två program delar aldrig en kärna samtidigt
+trusted-protect-threads-shared = Program får dela en kärna samtidigt
+trusted-protect-barrier-on = Spärren mellan program är på
+trusted-protect-barrier-off = Spärren mellan program stängs av
+trusted-protect-cards-all = Nätverkskort som når hela minnet används
+trusted-protect-cards-shielded = Nätverkskort som når hela minnet används inte
+trusted-protect-confirm = Det gäller från nästa start.
+trusted-protect-password = Lösenordet tillåter det från nästa start.
+trusted-protect-words = Dina 24 återställningsord tillåter det från nästa start.
+trusted-protect-gone = Ingen frågar längre. Börja om i Inställningar.
+trusted-protect-failed = Det gick inte. Inget är ändrat.
 
 # Theme preview (ADR-0043): the question, with the seconds left after it.
 trusted-trial-question = Behålla utseendet?
@@ -88,8 +102,11 @@ window-trusted-mark = System
 
 # En app kraschade (DOS-202): ett fel i programmet eller en panik. { $app } är dess namn i menyn.
 app-stopped-unexpectedly = { $app } avslutades oväntat
+window-no-memory = Det finns inte tillräckligt med minne för ett fönster till
 
 linux-app-starting = { $app } startar
+linux-app-slow = { $app } startar fortfarande. Från en långsam disk kan det ta flera minuter
+linux-app-no-window = { $app } avslutades utan att visa något fönster
 linux-app-running = { $app } är redan igång
 linux-app-one-file = { $app } är öppet och tar inte emot fler filer. Stäng det först och öppna sedan filen
 linux-app-full = { $app } kan inte starta: fyra installerade appar är redan igång
@@ -105,7 +122,7 @@ linux-file-no-program = { $app } är inget program som den här sortens dator ka
 linux-file-no-wine = { $app } är ett Windows-program. De behöver Wine, som finns i appbiblioteket
 linux-app-no-proton = { $app } ritar med Direct3D. Det behöver Proton, som finns i appbiblioteket
 linux-app-other-engine = { $app } är öppet. Stäng det först och välj sedan vad det ska startas med
-linux-file-first = { $app } startar strax. Det första Windows-programmet tar ungefär en minut
+linux-file-first = { $app } startar strax. Först görs dess C:-disk, vilket tar en minut eller mer
 linux-file-no-libraries = { $app } behöver bibliotek som inte finns här. De följer med en app från appbiblioteket
 
 # Användarens egna systemfiler används inte: skrivbordet varade två gånger inte en minut med dem (ADR-0064).

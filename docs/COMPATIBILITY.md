@@ -136,7 +136,7 @@ a shell in it. Not there: packet mode (`TIOCPKT`), and listing `/dev/pts`. `VTIM
 What a program does not have on the shell's own terminal yet:
 
 * a signal when the size of the terminal changes, and Ctrl+Z (both work in a terminal that a Linux program makes),
-* more than 128 threads (kernel item 7), and more than 32 processes for one shell,
+* more than 512 threads in one process, and more than 32 processes for one shell,
 * one step at a time: a program that sets the trap flag gets one `SIGTRAP`, and then runs on.
 
 Programs start others with `fork`, `vfork` and `execve`. In QEMU, BusyBox's `sh` runs scripts with pipelines, background jobs and
@@ -207,6 +207,10 @@ as the runtime follows it and the file service never does.
 | `/downloads`, and `/home/Downloads` is a link to it | `/user/Downloads/<name>` | only for an app that asks for Downloads (below) |
 | `/` with the rest | `/user/apps/linux/<id>/cache` | what the app or Toren can make again: `/tmp`, `/var/cache`, `/etc` |
 
+**What an app writes** to its output when it was started from the desktop is in `/var/log/app.txt` there, up to 256 KiB, until it starts the next time, together
+with how it ended if that was by a signal. `apps log` in a terminal says which apps and Windows programs have something, and `apps log <app>` shows it. It is the first
+place to look when one does not start. In a terminal (`apps run`) an app writes to that.
+
 **What an app downloads is in Files**, under Downloads, in a folder with the app's name. It is there for an app whose `metadata` asks for the
 folder (`filesystems` with `xdg-download`, `home` or `host`), as browsers do, and it is all that the app sees of Downloads: not what the user or another app has there. The name is a
 stranger's text, and two apps can have the same one. So `/user/apps/linux/.downloads/<name>/<id>` says whose folder it is, also after the user has
@@ -233,7 +237,8 @@ its own: it never waits for anything. It is written from the D-Bus specification
 Only the app's own processes are on it, so nothing outside the app can be reached through it, and it has no rules about who may do what. It differs from
 `dbus-daemon` in this:
 
-* It passes no open files from one program to another, and says so when a program asks.
+* It passes no open files from one program to another. A message with one is refused with an error (`NotSupported`). The portal takes the message and leaves the file. (The bus has to agree to files at
+  the start: if it does not, GLib ends a program as soon as that wants to send one. That is how Firefox ended when its download folder was opened.)
 * An answer to a call that nobody made goes nowhere.
 * It starts no services, and nobody sees what the others say to each other (`dbus-monitor`).
 * Of the portals it has two (`linux/bus/src/portal.rs`): the one that asks the user for files, and `org.freedesktop.portal.Settings`, which says whether the desktop is
@@ -241,8 +246,10 @@ Only the app's own processes are on it, so nothing outside the app can be reache
 * A program that leaves more than 8 MiB unread loses its connection, and no message is longer than 4 MiB.
 
 * A file that is removed or replaced while a program has it open stays until it is closed. Until then it
-  lies in `/config/unlinked`, which nobody can open, and which is emptied (except for the list of sockets below) when the disk is mounted.
-* Changes are visible to others at once, and are saved after at most a second or a megabyte, when
+  lies in `/config/unlinked`, which nobody can open, and which is emptied (except for the list of sockets below) after the disk is mounted.
+* A file of more than 64 MiB is gone at once when it is removed or replaced, but its room comes back little by little in
+  the background ([TFS.md](TFS.md), "Removing a large file").
+* Changes are visible to others at once, and are saved after at most a second or four megabytes, when
   another program changes something, or when the program asks (`fsync`). A power cut in between loses
   those changes, but not half of one. If saving fails, the program gets errors from then on.
 * A socket with a name is an empty file on the disk, and `tfs-server` keeps a list of which files are sockets, at most
@@ -306,7 +313,7 @@ a new flower for each click), `weston-smoke` (smoke that follows the mouse) and 
 
 None was tried on a real computer yet. They warn that there is no session bus (D-Bus), which only installed apps have, and no graphics card, and go on without. Known differences:
 
-* At most four windows of Linux programs at a time, all programs together. The next one is closed at once, and the terminal says why.
+* There is no fixed number of windows ([ADR-0074](adr/0074-the-memory-decides-how-many-windows.md)). One that there is no memory for is closed at once, and the terminal says why.
 * What is transparent is black.
 * A program that asks to draw its title bar itself, as many with GTK do, has only that one ([ADR-0070](adr/0070-apps-draw-their-own-header-the-system-is-gold.md)). Its choice counts until the
   window is on the screen. The corners and edges stay Toren's: the program hears that something is at all four edges (`tiled`). Which buttons are in the bar is up to
@@ -763,10 +770,11 @@ programs that need it do not run.
 
 **From Files.** A double click on a `.exe` or `.msi` asks whether it may start, and then Wine starts it, also when Wine runs already ([ADR-0045](adr/0045-the-file-managers-access-to-the-home-folder.md), section 8).
 Each program has a `C:` of its own, in `/user/apps/windows/<id>/`, and sees nothing of the user's or of other programs'. Wine makes the first one, which takes about a minute,
-once for each version of Wine; the others begin as a copy of it (`user/linux-runtime/src/wine.rs`, `user/shell/src/target/wine.rs`). When Wine gets a new version, a `C:` is updated the next
+for the first program, and the next one ahead of time, when no Windows program runs any more. A new program takes the one that is ready and copies nothing
+(`user/linux-runtime/src/wine.rs`, `user/shell/src/target/wine.rs`). When Wine gets a new version, a `C:` is updated the next
 time its program starts. A program gets a copy of its one file, so one that needs other files from its folder does not work from there. Ordinary installers are one file.
 Wine only waits some seconds for its own desktop, and on a slow or busy computer a program would then go on without a window. So Toren starts that desktop first and waits for it, and
-keeps it for a minute more, so that the program has time to begin using it.
+keeps it until no program runs that is not Wine's own, since from a USB stick one can take minutes to load before it begins using it.
 While an installed program starts, the desktop says so until its first window is there (`user/gui-control-server/src/start_note.rs`).
 A program that asks which file to open, or where to save, gets Toren's own file dialog, which starts in the user's Documents, and then that one file (`T:\<number>\<name>`) for as long as it
 runs. It goes for both of Windows' ways to ask, `GetOpenFileName` with `GetSaveFileName` and `IFileOpenDialog` with `IFileSaveDialog`, in 32-bit and 64-bit programs. A small `comdlg32.dll` of our

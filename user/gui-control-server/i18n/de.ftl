@@ -71,6 +71,20 @@ trusted-unlock-wrong-words = Das sind nicht die 24 Wörter. Schreibung prüfen.
 trusted-unlock-wait = Zu viele falsche Passwörter. Bitte warten.
 trusted-unlock-gone = Dateien fragt nicht mehr. Dort neu beginnen.
 trusted-unlock-failed = Das ging nicht. Nichts ist freigegeben.
+trusted-protect-ask = Weniger Schutz erlauben?
+trusted-protect-threads-guard = Webseiten und virtuelle Maschinen teilen keinen Kern
+trusted-protect-threads-one = Nur ein Thread jedes Kerns wird genutzt
+trusted-protect-threads-apart = Zwei Programme teilen nie gleichzeitig einen Kern
+trusted-protect-threads-shared = Programme dürfen gleichzeitig einen Kern teilen
+trusted-protect-barrier-on = Die Sperre zwischen Programmen ist an
+trusted-protect-barrier-off = Die Sperre zwischen Programmen wird ausgeschaltet
+trusted-protect-cards-all = Netzwerkkarten mit Zugriff auf allen Speicher: ja
+trusted-protect-cards-shielded = Netzwerkkarten mit Zugriff auf allen Speicher: nein
+trusted-protect-confirm = Es gilt ab dem nächsten Start.
+trusted-protect-password = Das Passwort erlaubt es ab dem nächsten Start.
+trusted-protect-words = Die 24 Wörter erlauben es ab dem nächsten Start.
+trusted-protect-gone = Niemand fragt mehr. In Einstellungen neu beginnen.
+trusted-protect-failed = Das ging nicht. Nichts ist geändert.
 
 # Theme preview (ADR-0043): the question, with the seconds left after it.
 trusted-trial-question = Dieses Aussehen behalten?
@@ -89,8 +103,11 @@ window-trusted-mark = System
 
 # Eine App ist abgestürzt (DOS-202). { $app } ist ihr Name im Menü.
 app-stopped-unexpectedly = { $app } wurde unerwartet beendet
+window-no-memory = Es ist nicht genug Speicher für ein weiteres Fenster vorhanden
 
 linux-app-starting = { $app } wird gestartet
+linux-app-slow = { $app } wird noch gestartet. Von einem langsamen Datenträger kann das Minuten dauern
+linux-app-no-window = { $app } wurde beendet, ohne ein Fenster zu zeigen
 linux-app-running = { $app } läuft bereits
 linux-app-one-file = { $app } ist offen und nimmt keine weiteren Dateien an. Erst schließen, dann die Datei öffnen
 linux-app-full = { $app } kann nicht starten: Es laufen schon vier installierte Apps
@@ -106,7 +123,7 @@ linux-file-no-program = { $app } ist kein Programm, das diese Art Computer ausf�
 linux-file-no-wine = { $app } ist ein Windows-Programm. Dafür braucht es Wine aus der App-Bibliothek
 linux-app-no-proton = { $app } zeichnet mit Direct3D. Dafür braucht es Proton aus der App-Bibliothek
 linux-app-other-engine = { $app } ist offen. Erst schließen, dann wählen, womit es startet
-linux-file-first = { $app } startet gleich. Das erste Windows-Programm braucht etwa eine Minute
+linux-file-first = { $app } startet gleich. Zuerst wird das Laufwerk C: angelegt, das dauert eine Minute oder länger
 linux-file-no-libraries = { $app } braucht Bibliotheken, die hier fehlen. Sie kommen mit einer App aus der App-Bibliothek
 
 # Die eigenen Systemdateien werden weggelassen: Der Desktop hielt damit zweimal keine Minute (ADR-0064).
