@@ -6,3 +6,5 @@
   a window. Until now nothing was shown.
 - `apps log <app>` in a terminal shows what an app or a Windows program wrote when it was last started from the desktop, also when it ended at once.
   `apps log` lists those that wrote something.
+- An installed Windows program that takes more than a minute to load, as from a USB stick, can no longer end without a window because Wine's desktop was closed by then. Now
+  that stays for as long as a program runs.

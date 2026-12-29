@@ -111,8 +111,9 @@ echo "$1" > "$HOME/.wine/toren-version"
 /// waits some seconds. On a slow or busy computer the program then goes on without, and never gets a window. So the desktop is
 /// started here, and has written down through what it draws before the first program starts. It ends a second after its last user,
 /// which can be while the next program still loads. So a `cmd` that waits for a key uses it as well. Its input ends when `starts`
-/// is empty: a minute after `wine start` for the last program that was started here has ended. That waits for a program, but not
-/// for one that a shortcut names. An installer that opens what it installed ends at once, and that one may need its time.
+/// is empty: when `wine start` for the last program that was started here has ended, and no program runs that is not Wine's own. It
+/// waits for a program, but not for one that a shortcut names, nor for what an installer opens as its last step. How long such a one
+/// takes until it uses the desktop nobody can say: from a USB stick it can be minutes.
 const START: &str = r#"
 exec 3<&0 </dev/null
 cd "$HOME/.wine/drive_c"
@@ -134,8 +135,13 @@ start() {
     set -- "$program"
     [ -z "$number" ] || set -- "$program" "T:\\$number\\$(ls -A "/picked/$number")"
     cd "${program%/*}" && wine start /wait /unix "$@"
-    sleep 60
+    while others; do sleep 5; done
     rm "$mark"
+}
+# Whether a Windows program runs besides those that Wine always has. They are not in this script's own line, which has their names too.
+wines_own='\\(services|winedevice|plugplay|svchost|rpcss|conhost|explorer|start)\.exe|echo up & pause'
+others() {
+    [ "$(grep -aiEL "$wines_own" /proc/[0-9]*/cmdline 2>/dev/null | xargs -r grep -aiEl '\.(exe|com|scr|bat|cmd|msi)' 2>/dev/null)" ]
 }
 started() {
     set -- "$starts"/*
@@ -440,7 +446,8 @@ mod tests {
         }
     }
 
-    /// With a Wine that writes down where it is and what it is asked, and a server that ends after the third program.
+    /// With a Wine that writes down where it is and what it is asked, and a server that ends after the third program and the one that a
+    /// shortcut names, which goes on when all three are done.
     #[test]
     fn the_desktop_starts_several_programs() {
         use std::io::Write;
@@ -460,7 +467,7 @@ mod tests {
             ),
             (
                 "wineserver",
-                "until [ $(wc -l < $HOME/log) = 4 ]; do sleep 0.02; done",
+                "until [ $(wc -l < $HOME/log) = 5 ]; do sleep 0.02; done",
             ),
             ("sleep", "exec /bin/sleep 0.02"),
         ] {
@@ -468,8 +475,25 @@ mod tests {
             std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+        for (number, line) in [
+            (
+                "1",
+                "/usr/bin/sh\0-c\0a.exe | wine cmd /c 'echo up & pause'",
+            ),
+            ("2", "C:\\windows\\system32\\services.exe\0"),
+            ("3", "/app/bin/wineserver\0"),
+            ("4", ""),
+            ("5", "C:\\Program Files\\Late\\late.exe\0"),
+        ] {
+            let folder = home.join("proc").join(number);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("cmdline"), line).unwrap();
+        }
         let args = arguments(&[WINE, b"own", b"v1"], true);
-        let args = args.iter().map(|arg| core::str::from_utf8(arg).unwrap());
+        let args = args.iter().map(|arg| {
+            let arg = core::str::from_utf8(arg).unwrap();
+            arg.replace("/proc/", "$HOME/proc/")
+        });
         let mut shell = std::process::Command::new("/bin/sh")
             .args(args.skip(1))
             .env("HOME", &home)
@@ -482,6 +506,19 @@ mod tests {
         let at = copies.display();
         let mut lines = shell.stdin.take().unwrap();
         writeln!(lines, "{at}/1/räkna ut.exe\n{at}/b.lnk\n{at}/2/a.msi").unwrap();
+        let log = home.join("log");
+        let lines_in = |log: &std::path::Path| {
+            let log = std::fs::read_to_string(log).unwrap_or_default();
+            log.lines().count()
+        };
+        while lines_in(&log) < 3 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(lines_in(&log), 3, "the desktop is still in use");
+        let mut log = std::fs::OpenOptions::new().append(true).open(log).unwrap();
+        writeln!(log, "late").unwrap();
+        std::fs::remove_dir_all(home.join("proc/5")).unwrap();
         // `lines` stays open, as more could come.
         assert!(shell.wait().unwrap().success());
         let said = std::fs::read_to_string(home.join("log")).unwrap();
@@ -491,6 +528,7 @@ mod tests {
             Some("held"),
             "the desktop was in use to the end"
         );
+        assert_eq!(said.pop(), Some("late"));
         said.sort_unstable();
         assert_eq!(
             said,
