@@ -12,13 +12,24 @@ pub struct Object {
     memory: OwnedHandle,
     /// What the capabilities of programs that write come from.
     writers: Option<OwnedHandle>,
+    /// The graphics card has it too, and uses it until it says otherwise.
+    is_on_card: bool,
 }
 
+const READ: u32 = rights::READ | rights::MAP;
+const WRITE: u32 = READ | rights::WRITE;
+
 impl Object {
+    /// The capability for the graphics guest. The memory is there until the guest lets go of it, also when nobody has the file any
+    /// more: what a program drew last is still being carried out then.
+    pub fn share_with_card(&mut self) -> Result<OwnedHandle, Error> {
+        let shared = self.memory.handle().derive(WRITE, flags::TRANSFERABLE)?;
+        self.is_on_card = true;
+        Ok(shared)
+    }
+
     /// The capability for a program.
     pub fn share(&mut self, writable: bool) -> Result<OwnedHandle, Error> {
-        const READ: u32 = rights::READ | rights::MAP;
-        const WRITE: u32 = READ | rights::WRITE;
         let memory = self.memory.handle();
         if !writable {
             return memory.derive(READ, flags::TRANSFERABLE);
@@ -84,6 +95,7 @@ impl Memory for Object {
         Some(Object {
             memory,
             writers: None,
+            is_on_card: false,
         })
     }
 
@@ -113,6 +125,9 @@ impl Memory for Object {
 impl Drop for Object {
     /// Nobody holds the file any more, but a process that ends may still have its pages.
     fn drop(&mut self) {
+        if self.is_on_card {
+            return self.take_writers();
+        }
         let _ = self.memory.handle().revoke();
     }
 }

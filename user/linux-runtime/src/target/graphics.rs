@@ -173,7 +173,7 @@ impl CardConnection<Object> for Connection {
     }
 
     fn show(&mut self, area: ShownArea, memory: &mut Object, len: u64) -> Result<(), HostError> {
-        let shared = memory.share(true).map_err(|_| HostError::NoMemory);
+        let shared = memory.share_with_card().map_err(|_| HostError::NoMemory);
         let shown = shared.and_then(|shared| {
             let head = Area {
                 number: area.number,
