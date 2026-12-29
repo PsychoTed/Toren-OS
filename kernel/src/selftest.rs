@@ -1266,8 +1266,9 @@ fn test_wake_ipi() -> bool {
     good
 }
 
-/// With two threads that never rest on every core, an urgent thread runs at once when it is woken, and an ordinary one waits for its
-/// turn. An urgent thread that never rests leaves at least a quarter of its core to the ordinary one beside it.
+/// With two threads that never rest on every core, an urgent thread runs at once when it is woken, and an ordinary one too. An urgent
+/// thread that never rests leaves at least a quarter of its core to the ordinary one beside it, and many that wake all the time leave time to
+/// each that computes.
 #[cfg(feature = "selftest")]
 fn test_urgent_threads() -> bool {
     use crate::sched;
@@ -1321,7 +1322,7 @@ fn test_urgent_threads() -> bool {
         late.sort_unstable();
         late[ROUNDS / 2] / 1000
     };
-    let (ordinary, urgent) = (median(false), median(true));
+    let (light, urgent) = (median(false), median(true));
     // Two on one core. Each counts the time in which it was not interrupted.
     STOP.store(false, Ordering::SeqCst);
     RAN.iter().for_each(|ran| ran.store(0, Ordering::SeqCst));
@@ -1344,10 +1345,39 @@ fn test_urgent_threads() -> bool {
     STOP.store(true, Ordering::SeqCst);
     ok &= sched::wait_threads(threads, 8000);
     let [beside, first] = [0, 1].map(|i| RAN[i].load(Ordering::SeqCst) / 1000);
-    let good = ok && urgent < 2000 && ordinary > urgent && beside * 4 >= beside + first;
+    // Two that compute, on one core with more threads that wake all the time than it has time for.
+    STOP.store(false, Ordering::SeqCst);
+    RAN.iter().for_each(|ran| ran.store(0, Ordering::SeqCst));
+    for ran in &RAN {
+        ok &= sched::spawn_on(0, "test-share", move || {
+            let mut last = arch::monotonic_ns();
+            while !STOP.load(Ordering::Relaxed) {
+                let now = arch::monotonic_ns();
+                if now - last < 1_000_000 {
+                    ran.fetch_add(now - last, Ordering::Relaxed);
+                }
+                last = now;
+            }
+        }).is_ok();
+    }
+    for _ in 0..6 {
+        ok &= sched::spawn_on(0, "test-light", || while !STOP.load(Ordering::Relaxed) {
+            let start = arch::monotonic_ns();
+            while arch::monotonic_ns() - start < 3_000_000 {
+                core::hint::spin_loop();
+            }
+            sched::sleep_ms(10);
+        }).is_ok();
+    }
+    crate::time::sleep_ms(1500);
+    STOP.store(true, Ordering::SeqCst);
+    ok &= sched::wait_threads(threads, 8000);
+    let computed = [0, 1].map(|i| RAN[i].load(Ordering::SeqCst) / 1000);
+    // Both are light and urgent threads that wake: neither waits for a tick. And each that computes has a twentieth of the core at least.
+    let good = ok && urgent < 2000 && light < 2000 && beside * 4 >= beside + first && computed.iter().all(|&ran| ran >= 75_000);
     // Only then: `selftest --json` has the console for itself.
     if !good {
-        crate::println!("TEST: urgent_threads ordinary_us={ordinary} urgent_us={urgent} beside_us={beside} first_us={first}");
+        crate::println!("TEST: urgent_threads light_us={light} urgent_us={urgent} beside_us={beside} first_us={first} computed_us={computed:?}");
     }
     good
 }
