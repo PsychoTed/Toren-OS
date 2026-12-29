@@ -513,8 +513,9 @@ Most commands never take this way. Venus puts them in a ring in one of the share
 |---|---|
 | `GETPARAM`, `GET_CAPS`, `CONTEXT_INIT` | 3D, blobs that the program can reach, sizes in steps of 64 KiB, and the `capset`; the last one only checks what is asked for |
 | `RESOURCE_CREATE_BLOB`, `MAP`, `RESOURCE_INFO`, `GEM_CLOSE` | New memory objects and `area`; the program's own mapping of it; its number and size; `drop`. Numbers rise and are not used again within a connection |
-| `EXECBUFFER` | `submit`, and a descriptor that is ready to read once `done` has come. It can be waited for together with other events, and sent to another process |
+| `EXECBUFFER` | `submit`, and a descriptor that is ready to read once `done` has come. It can be waited for together with other events, and sent to another process. `SYNC_IOC_FILE_INFO` says whether it is ready |
 | `PRIME_HANDLE_TO_FD`, `PRIME_FD_TO_HANDLE` | A descriptor for the memory, which is how a finished picture goes to the window without a copy |
+| `DMA_BUF_IOCTL_IMPORT_SYNC_FILE`, `EXPORT_SYNC_FILE`, `SYNC` on that memory | The first waits until the commands behind the descriptor have been carried out; the second gives a descriptor that is ready at once. So a window never gets a picture that the card is still drawing. Without these calls the driver shows it at once |
 | Sync objects (`DRM_IOCTL_SYNCOBJ_*`) | None. `GET_CAP` says so, and the driver then keeps its own, made of the descriptors from `EXECBUFFER` |
 
 The connection to `vm-host` opens with the first call that needs it: many programs open the card only to see what it is.

@@ -5,12 +5,17 @@
 //!
 //! The memory that a program shares with the card is a file in memory, which is also what it gets as a `dma-buf`. The card has no
 //! sync objects: Mesa then makes its own from `sync_file` descriptors, of which each says when some commands have been carried out.
+//!
+//! A `dma-buf` has nothing here that its readers have to wait for. Who gives it a `sync_file`, as Mesa does with a picture that it
+//! is about to show, waits for that at once. So whoever gets the memory after that finds what the card has written.
 
 use crate::calls::{Reply, int};
 use crate::files::{Object, Open};
 use crate::memory::{Place, SharedFile, check_user};
 use crate::shared::{CARD_STEP, is_in_memory};
-use crate::{Clock, Counter, Errno, Files, Host, HostError, Node, Process, Protection};
+use crate::{
+    Clock, Counter, Errno, Files, Host, HostError, Node, Pipes, Process, Protection, Source,
+};
 use alloc::vec::Vec;
 use linux_raw_sys::general as raw;
 
@@ -117,6 +122,19 @@ const PLACE: u32 = 40;
 /// How long to wait when the card has too much to do, in nanoseconds.
 const PAUSE: u64 = 500_000;
 
+/// The letter of the calls to a `dma-buf`, their numbers, and what they can name: reading, writing or both.
+const MEMORY_LETTER: u32 = b'b' as u32;
+const MEMORY_SYNC: u32 = 0;
+const EXPORT_SYNC_FILE: u32 = 2;
+const IMPORT_SYNC_FILE: u32 = 3;
+const BOTH_WAYS: u32 = 3;
+/// `DMA_BUF_SYNC_END`: the program has touched the memory, not that it will.
+const SYNC_END: u32 = 4;
+
+/// The letter of the calls to a `sync_file`, and the number of the one that is here (`struct sync_file_info`, 56 bytes).
+const FENCE_LETTER: u32 = b'>' as u32;
+const FENCE_INFO: u32 = 4;
+
 /// The driver's name, date and description.
 const NAMES: [&[u8]; 3] = [b"virtio_gpu", b"0", b"virtio GPU"];
 
@@ -163,6 +181,92 @@ impl Process {
         if request >> 31 != 0 {
             self.memory.write(host, arg, known)?;
         }
+        Ok(0)
+    }
+
+    /// `ioctl` for memory that can be a `dma-buf`. Linux takes these calls only for memory of a card; other memory has nothing to
+    /// wait for either.
+    pub(crate) fn shared_memory_ioctl(
+        &mut self,
+        host: &mut impl Host,
+        request: u32,
+        arg: u64,
+    ) -> Reply {
+        if request >> 8 & 0xff != MEMORY_LETTER || request >> 16 & 0x3fff != 8 {
+            return Err(Errno::ENOTTY);
+        }
+        let fd_at = arg.wrapping_add(4);
+        let flags = u32::from_le_bytes(self.get(host, arg)?);
+        let fd = u32::from_le_bytes(self.get(host, fd_at)?);
+        let is_known = flags & !BOTH_WAYS == 0 && flags != 0;
+        match request & 0xff {
+            // The card and the program see each other's writes without help.
+            MEMORY_SYNC if flags & !(BOTH_WAYS | SYNC_END) == 0 && flags & BOTH_WAYS != 0 => {}
+            EXPORT_SYNC_FILE if is_known => {
+                self.files.check_room(1, self.open_files())?;
+                let over = host.pipes().create_counter(1)?;
+                let new = self.open_new(host, Object::Fence(over), raw::O_CLOEXEC, false)?;
+                self.memory.write(host, fd_at, &int(new).to_le_bytes())?;
+            }
+            IMPORT_SYNC_FILE if is_known => {
+                let Object::Fence(counter) = self.files.get(fd.into())?.object else {
+                    return Err(Errno::EINVAL);
+                };
+                loop {
+                    let state = host.pipes().counter(counter);
+                    if state.value > 0 {
+                        break;
+                    }
+                    self.wait(
+                        host,
+                        &[Source::CounterChanged(counter, state.changes)],
+                        u64::MAX,
+                    )?;
+                }
+            }
+            MEMORY_SYNC | EXPORT_SYNC_FILE | IMPORT_SYNC_FILE => return Err(Errno::EINVAL),
+            _ => return Err(Errno::ENOTTY),
+        }
+        Ok(0)
+    }
+
+    /// `ioctl` for a `sync_file`: whether it is over. It consists of one thing that the card does, and there is no way to join two.
+    pub(crate) fn fence_ioctl(
+        &mut self,
+        host: &mut impl Host,
+        counter: Counter,
+        request: u32,
+        arg: u64,
+    ) -> Reply {
+        if request & 0x3fff_ffff != 56 << 16 | FENCE_LETTER << 8 | FENCE_INFO {
+            return Err(Errno::ENOTTY);
+        }
+        let mut fields = Fields([0; MOST]);
+        let known = fields.0.get_mut(..56).unwrap_or_default();
+        self.memory.read(host, arg, known)?;
+        let (flags, room, padding) = (fields.u32(36), fields.u32(40), fields.u32(44));
+        if flags != 0 || padding != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let is_over = u32::from(host.pipes().counter(counter).value > 0).to_le_bytes();
+        let [driver, ..] = NAMES;
+        if room > 0 {
+            // `struct sync_fence_info`: two names, and from byte 64 on what is known of it. The time is not kept.
+            let mut part = [0; 80];
+            let names = [driver, driver].into_iter();
+            for (name, to) in names.zip(part.chunks_mut(32)) {
+                to.iter_mut().zip(name).for_each(|(to, from)| *to = *from);
+            }
+            let to = part.iter_mut().skip(64);
+            to.zip(is_over).for_each(|(to, from)| *to = from);
+            self.memory.write(host, fields.u64(48), &part)?;
+        }
+        fields.set(0, &[0; 32]);
+        fields.set(0, driver);
+        fields.set(32, &is_over);
+        fields.set(40, &1u32.to_le_bytes());
+        let known = fields.0.get(..56).unwrap_or_default();
+        self.memory.write(host, arg, known)?;
         Ok(0)
     }
 
