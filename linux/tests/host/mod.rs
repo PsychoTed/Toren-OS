@@ -8,6 +8,7 @@
 //! The host itself makes system calls inside the process, to map memory there. It has one page
 //! with a `syscall` instruction for that, outside the program's address space.
 
+mod card;
 mod world;
 
 use std::collections::BTreeMap;
@@ -25,7 +26,7 @@ use std::time::Duration;
 pub use toren_linux::ram::Tree;
 use toren_linux::shared::{FileAccess, Member};
 use toren_linux::{
-    AddressSpace, Bases, Clock, Config, Exception, ExtendedState, Fault, Host, HostError,
+    AddressSpace, Bases, Cards, Clock, Config, Exception, ExtendedState, Fault, Host, HostError,
     LoadError, Mapping, Outcome, Process, Program, Protection, Range, Registers, SharedFile,
     Source, Spawn, Status, Stream, Terminal, Watching,
 };
@@ -512,6 +513,10 @@ impl Host for Tracee {
         &mut self.member
     }
 
+    fn cards(&mut self) -> Option<&mut dyn Cards> {
+        Some(&mut self.member)
+    }
+
     fn read_memory(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), HostError> {
         self.copy(false, addr, buf.as_mut_ptr(), buf.len())
     }
@@ -763,14 +768,18 @@ same_registers!(rax rbx rcx rdx rsi rdi rbp rsp r8 r9 r10 r11 r12 r13 r14 r15 ri
 
 /// Run a program through the library until it and all its children have ended. Unsupported system
 /// calls are printed, which shows with a failed test what is missing. Returns also the files as the
-/// programs left them.
+/// programs left them. With `card` there is a graphics card.
 pub fn run(
     program: Program,
     user: u32,
     input: &[u8],
     tree: Tree,
+    card: bool,
 ) -> Result<(Finished, Tree), LoadError> {
     let shared = Shared::new(input, tree, user);
+    if card {
+        shared.add_card();
+    }
     let mut host = Tracee::new(shared.process(0, PID)).expect("start a traced process");
     let config = Config {
         faults: true,

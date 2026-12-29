@@ -335,6 +335,15 @@ driver Venus, was right. On Toren there is no such card yet, so programs do not 
 
 Programs for X11 would need Xwayland on top of that.
 
+### The graphics card
+
+The library answers as a virtual graphics card (`virtio-gpu`) in `/dev/dri/renderD128`, with what Mesa's Vulkan driver for such cards (Venus) and `libdrm` look for in `/sys`. The
+memory of the card is ordinary shared memory, so a program maps it, sends it to another process and shows it as any other. What carries out the commands is the host's
+part, and Toren's is not built yet (see [DRIVER_VM.md](DRIVER_VM.md#how-a-programs-drawing-reaches-the-guest)). Until then there is no card, no `/dev/dri` and no `/sys`, and programs draw with the CPU.
+
+* A process that has locked itself in, as Chromium's have, cannot use the card, not even one that it opened before.
+* There are no sync objects, and nothing to choose a picture for the screen with: `/dev/dri/card0` does not exist.
+
 ### Signals
 
 The library builds the same stack frame for a handler as Linux does (`struct ucontext`, `struct siginfo`,
