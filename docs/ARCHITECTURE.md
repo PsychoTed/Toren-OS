@@ -3,23 +3,25 @@
 Status: target state, revised 2026-12-08 (rev. 3, after external review). DESIGN.md states *why*,
 this states *how* at a high level, and the detail documents below state the rest.
 
-**Current state (`main`, toward 0.5, 2026-12-17):** the kernel has its own memory management with W^X,
+**Current state (`main`, toward 0.5, 2026-12-29):** the kernel has its own memory management with W^X,
 KASLR and guard pages, interrupts, kernel threads and multiple cores (SMP), and is tested automatically
-in QEMU. Programs are static ELF files loaded from boot modules into their own address spaces (ABI 0.25,
-[ABI.md](ABI.md)); a fault in a program ends only that program. Capabilities, IPC, notifications and shared
-memory objects exist ([CAPABILITIES.md](CAPABILITIES.md), [IPC.md](IPC.md)). Drivers for xHCI (USB
-keyboard and mouse), virtio-blk and AHCI run in user mode with PCI, MMIO, DMA and interrupt
+in QEMU. Programs are static ELF files loaded from boot modules into their own address spaces
+([ABI.md](ABI.md)); a fault in a program ends only that program. Capabilities, IPC, notifications and shared
+memory objects exist ([CAPABILITIES.md](CAPABILITIES.md), [IPC.md](IPC.md)). Drivers for USB, disks
+(virtio-blk, AHCI, NVMe, SD cards) and I2C touchpads run in user mode with PCI, MMIO, DMA and interrupt
 capabilities ([ADR-0026](adr/0026-user-space-driver-abi.md)); TFS runs in the user-mode `tfs-server`
-on top of them; the compositor and desktop run in user mode. **Still in the kernel:** the shell and its
-translations, PS/2 and serial input, and a temporary session supervisor. Without an IOMMU,
-drivers that do DMA are trusted. **Still plan:** disk encryption in the running system, verified boot and updates, and networking.
+on top of them; the shell, the compositor and the desktop run in user mode, and so do the network, sound and settings services.
+Disks can be encrypted. Network cards and built-in sound are driven by Linux in small virtual machines
+([DRIVER_VM.md](DRIVER_VM.md)). Linux programs run unmodified, without a Linux kernel, and Windows programs on top of
+them with Wine ([COMPATIBILITY.md](COMPATIBILITY.md)). It also runs on aarch64 ([AARCH64.md](AARCH64.md)). **Still in the kernel:** PS/2 and serial input, and a temporary session supervisor. Without an IOMMU,
+drivers that do DMA are trusted. **Still plan:** verified boot, graphics cards and swap. [ROADMAP.md](ROADMAP.md) says what has been tried on real computers.
 
 ## Document map
 
 |Document|Contents|
 |-|-|
 |[DESIGN.md](DESIGN.md)|Principles 1–7 and why|
-|[ROADMAP.md](ROADMAP.md)|The single roadmap|
+|[ROADMAP.md](ROADMAP.md)|The single roadmap, and where we are on it|
 |[SECURITY\_MODEL.md](SECURITY_MODEL.md)|Guarantees (invariants) the system shall provide, and their boundaries|
 |[THREAT\_MODEL.md](THREAT_MODEL.md)|Attackers, lessons from real attacks, what is outside our control|
 |[CAPABILITIES.md](CAPABILITIES.md)|Capabilities: lifecycle, delegation, revocation|
@@ -37,6 +39,12 @@ drivers that do DMA are trusted. **Still plan:** disk encryption in the running 
 |[GUI.md](GUI.md)|Graphical interface and desktop environment (concept, not decision; the built parts follow ADR-0019, 0020, 0024, 0025)|
 |[API.md](API.md)|The app-facing Rust API above the syscall ABI|
 |[HARDWARE.md](HARDWARE.md), [BARE\_METAL.md](BARE_METAL.md), [HYPERVISOR\_TEST\_RESULTS.md](HYPERVISOR_TEST_RESULTS.md)|Machines tried, real-hardware bring-up, hypervisor test runs|
+|[DRIVER\_VM.md](DRIVER_VM.md), [NETWORK.md](NETWORK.md), [SOUND.md](SOUND.md)|Linux drivers in a virtual machine, networking, sound|
+|[AARCH64.md](AARCH64.md)|The port to 64-bit Arm and the Raspberry Pi 5|
+|[APPS.md](APPS.md), [RHAI\_API.md](RHAI_API.md)|Which apps we build, and what scripts can do|
+|[THEMES.md](THEMES.md)|Themes and their files|
+|[FOREIGN\_FS.md](FOREIGN_FS.md)|Disks from other systems: FAT, exFAT, ext4, NTFS|
+|[HWTEST.md](HWTEST.md)|The hardware test image|
 |[HARDWARE\_PORTABILITY.md](HARDWARE_PORTABILITY.md)|Assumptions about hardware that the code must not bake in (NUMA, DMA, IOMMU, interrupts, time, firmware, power)|
 |[TESTING.md](TESTING.md)|Automated verification, fuzzing, unsafe audit|
 |[RELEASE.md](RELEASE.md)|Making a release: the version, the button on GitHub, what is in it|
@@ -354,9 +362,10 @@ share execution resources. Therefore the fields for topology already exist, but 
 
 ## Graphics, honestly
 
-A driver for a modern graphics card is among the largest things in an OS. Path: framebuffer (exists)
-→ virtio-gpu in QEMU → V3D on Pi 5 (open documentation and open Mesa driver exist) → AMD/NVIDIA
-much later, possibly via the Linux layer.
+A driver for a modern graphics card is among the largest things in an OS, so Toren does not write one. Today everything is drawn by
+the processor into the firmware's framebuffer. The way to the graphics card is to lend it to a small Linux guest, and programs reach it
+through `virtio-gpu` ([ADR-0071](adr/0071-graphics-sound-and-other-devices.md), being built). The screen stays with Toren. How
+the Pi 5's V3D is reached is not decided.
 
 ## Outside an OS's control
 
