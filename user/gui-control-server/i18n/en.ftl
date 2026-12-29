@@ -92,6 +92,8 @@ app-stopped-unexpectedly = { $app } stopped unexpectedly
 
 # An installed Linux program that did not start from the Apps menu (ADR-0065).
 linux-app-starting = { $app } is starting
+linux-app-slow = { $app } is still starting. That can take minutes from a slow disk
+linux-app-no-window = { $app } ended without showing a window
 linux-app-running = { $app } is already running
 linux-app-one-file = { $app } is open and takes no more files. Close it first, then open the file
 linux-app-full = { $app } cannot start: four installed apps run already
@@ -107,7 +109,7 @@ linux-file-no-program = { $app } is not a program that this kind of computer can
 linux-file-no-wine = { $app } is a Windows program. Those need Wine, which is in the app library
 linux-app-no-proton = { $app } draws with Direct3D. That needs Proton, which is in the app library
 linux-app-other-engine = { $app } is open. Close it first, then choose what it starts with
-linux-file-first = { $app } starts soon. The first Windows program takes about a minute
+linux-file-first = { $app } starts soon. Its C: drive is made first, which takes a minute or more
 linux-file-no-libraries = { $app } needs libraries that are not here. They come with an app from the app library
 
 # The user's own system files are left out, because the desktop did not last a minute with them, twice (ADR-0064).

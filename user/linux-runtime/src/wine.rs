@@ -8,8 +8,8 @@
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use linux_image::places::{HOME, PREFIX, PROTON, WINDOWS_VERSION};
-use toren_linux::{Files, HostError, Kind, Metadata, Node};
+use linux_image::places::{HOME, PREFIX, PROTON};
+use toren_linux::{Files, HostError, Kind, Node};
 use toren_settings::Palette;
 
 /// The program of such an app.
@@ -252,67 +252,6 @@ pub fn colours(word: &str) -> Option<Palette> {
     Some(Palette::from_bytes(&bytes))
 }
 
-/// Copy the `C:` that all begin as, which is all there is in `given`, unless this one is whole. The file that says so comes last.
-pub fn begin(given: &mut impl Files, files: &mut impl Files) -> Result<(), HostError> {
-    let from = given.root();
-    let root = files.root();
-    let home = files.lookup(root, HOME.as_bytes())?.0;
-    let to = folder(files, home, PREFIX.as_bytes())?;
-    let version = WINDOWS_VERSION.as_bytes();
-    if files.lookup(to, version).is_ok() {
-        return Ok(());
-    }
-    let mut buf = vec![0; PIECE];
-    let mut left = vec![(from, to)];
-    while let Some((from, to)) = left.pop() {
-        for entry in given.list(from)? {
-            if entry.name == version {
-                continue;
-            }
-            let (node, about) = given.lookup(from, &entry.name)?;
-            match about.kind {
-                Kind::Folder => left.push((node, folder(files, to, &entry.name)?)),
-                Kind::Link => {
-                    let target = given.read_link(node)?;
-                    make_room(files, to, &entry.name)?;
-                    files.create_link(to, &entry.name, &target)?;
-                }
-                Kind::File => copy(given, (node, about), files, (to, &entry.name), &mut buf)?,
-                _ => {}
-            }
-        }
-    }
-    let file = given.lookup(from, version)?;
-    copy(given, file, files, (to, version), &mut buf)
-}
-
-/// How much of a file is copied at a time.
-const PIECE: usize = 128 << 10;
-
-fn copy(
-    given: &mut impl Files,
-    (from, about): (Node, Metadata),
-    files: &mut impl Files,
-    (folder, name): (Node, &[u8]),
-    buf: &mut [u8],
-) -> Result<(), HostError> {
-    make_room(files, folder, name)?;
-    let file = files.create(folder, name, Kind::File, about.permissions)?;
-    let mut at = 0;
-    while at < about.size {
-        let len = given.read_file(from, at, buf)?;
-        if len == 0 {
-            return Err(HostError::Io);
-        }
-        let mut done = 0;
-        while done < len {
-            done += files.write_file(file, at + done as u64, &buf[done..len])?;
-        }
-        at += len as u64;
-    }
-    Ok(())
-}
-
 /// Give Windows programs Toren's look, before the first of them starts. Without an error or a change if the user's Windows
 /// has it already.
 pub fn prepare(files: &mut impl Files, palette: &Palette, font: &[u8]) -> Result<(), HostError> {
@@ -434,55 +373,6 @@ mod tests {
             (node, size) = (next, about.size);
         }
         Some(read(files, node, size).unwrap())
-    }
-
-    #[test]
-    fn a_new_program_gets_a_windows_of_its_own() {
-        let mut files = Tree::new(|| 0);
-        let root = files.root();
-        let home = files.create(root, b"home", Kind::Folder, 0o755).unwrap();
-        let mut given = Tree::new(|| 0);
-        let from = given.root();
-        let drive = given.create(from, b"drive_c", Kind::Folder, 0o755).unwrap();
-        // Without what it says when it is whole.
-        assert!(begin(&mut given, &mut files).is_err());
-        let long = vec![7; PIECE + 5];
-        for (folder, name, text) in [
-            (from, &b"toren-version"[..], &b"one\n"[..]),
-            (from, b"user.reg", b"settings"),
-            (drive, b"long.dll", &long),
-        ] {
-            replace(&mut given, folder, name, text).unwrap();
-        }
-        let target = &b"/app/lib/wine/x86_64-windows/user32.dll"[..];
-        given.create_link(drive, b"user32.dll", target).unwrap();
-        begin(&mut given, &mut files).unwrap();
-        assert_eq!(
-            find(&mut files, "home/.wine/drive_c/long.dll").unwrap(),
-            long
-        );
-        assert_eq!(
-            find(&mut files, "home/.wine/toren-version").unwrap(),
-            b"one\n"
-        );
-        let prefix = files.lookup(home, b".wine").unwrap().0;
-        let own = files.lookup(prefix, b"drive_c").unwrap().0;
-        let link = files.lookup(own, b"user32.dll").unwrap().0;
-        assert_eq!(files.read_link(link).unwrap(), target);
-
-        // What the user has since stays, and one that was not finished is made again.
-        replace(&mut files, own, b"long.dll", b"mine").unwrap();
-        begin(&mut given, &mut files).unwrap();
-        assert_eq!(
-            find(&mut files, "home/.wine/drive_c/long.dll").unwrap(),
-            b"mine"
-        );
-        files.remove(prefix, b"toren-version").unwrap();
-        begin(&mut given, &mut files).unwrap();
-        assert_eq!(
-            find(&mut files, "home/.wine/drive_c/long.dll").unwrap(),
-            long
-        );
     }
 
     #[test]
