@@ -1446,10 +1446,13 @@ fn test_core_groups() -> bool {
         let good = changed && wrong == 0 && ran.iter().all(|&n| n >= 3)
             && (!apart || seconds == 0 || together > 0 && changes > 0)
             && (seconds == 0 || (how == Threads::One) == (ran_on & seconds == 0));
-        crate::test::line(format_args!(
-            "core_groups how={how:?} ticks={ran:?} cpus={ran_on:#x} together={together} changes={changes} wrong={wrong} {}",
-            if good { "ok" } else { "bad" }
-        ));
+        // Only then: `selftest --json` has the console for itself.
+        if !good || crate::test::takes_lines() {
+            crate::test::line(format_args!(
+                "core_groups how={how:?} ticks={ran:?} cpus={ran_on:#x} together={together} changes={changes} wrong={wrong} {}",
+                if good { "ok" } else { "bad" }
+            ));
+        }
         ok &= good;
     }
     STOP.store(true, Ordering::SeqCst);

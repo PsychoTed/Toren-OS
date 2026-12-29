@@ -256,6 +256,12 @@ pub fn active() -> bool {
     CASE.load(Ordering::Relaxed) != 0
 }
 
+/// Whether a self-test that passes may write a line: not into the answer of `selftest --json`.
+#[cfg(feature = "selftest")]
+pub fn takes_lines() -> bool {
+    !matches!(CASE.load(Ordering::Relaxed), 0 | CASE_JSON)
+}
+
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
 pub fn high_memory_case() -> bool {
     matches!(CASE.load(Ordering::Relaxed), CASE_HIGH_MEMORY | CASE_SPARSE_MEMORY)
