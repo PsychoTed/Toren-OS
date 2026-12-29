@@ -2243,6 +2243,25 @@ fn what_a_confined_process_is_refused() {
         },
         Call::CreatePair,
         Call::CreateWatcher,
+        Call::OpenCard,
+        Call::Capset { card: 1 },
+        Call::CreateBlob {
+            card: 1,
+            size: 65536,
+            reader: crate::Reader::Vulkan,
+        },
+        Call::ImportBlob {
+            card: 1,
+            file: memory,
+        },
+        Call::Blob { card: 1, blob: 1 },
+        Call::CloseBlob { card: 1, blob: 1 },
+        Call::Submit {
+            card: 1,
+            timeline: 0,
+            commands: b"",
+            fence: false,
+        },
         Call::Group { pid: PID },
         Call::SetGroup {
             pid: scene.pid,

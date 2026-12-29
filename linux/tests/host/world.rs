@@ -3,6 +3,7 @@
 //! What the programs of one test share: a [`Group`], the console, and the threads of this program that run
 //! them. On Toren the group is in a service; here it is behind one lock.
 
+use super::card::TestCard;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{Cursor, Read};
@@ -170,6 +171,12 @@ impl Shared {
         }
     }
 
+    /// Its programs find a graphics card.
+    pub fn add_card(&self) {
+        let card = TestCard(Arc::downgrade(&self.world));
+        self.state().group.set_graphics(Box::new(card));
+    }
+
     pub fn state(&self) -> MutexGuard<'_, State> {
         self.world
             .state
@@ -283,8 +290,23 @@ impl Shared {
     }
 }
 
+impl World {
+    /// The card has done something.
+    pub fn look_at_cards(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.group.look_at_cards();
+        state.after_change(self);
+    }
+}
+
 /// A part of a program's file that is only memory.
 pub struct MemoryFile(Arc<File>);
+
+impl MemoryFile {
+    pub fn file(&self) -> Arc<File> {
+        self.0.clone()
+    }
+}
 
 fn memory_file() -> File {
     // SAFETY: the name is a string that ends with a zero, and the descriptor is new.

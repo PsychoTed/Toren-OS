@@ -211,7 +211,8 @@ as the runtime follows it and the file service never does.
 folder (`filesystems` with `xdg-download`, `home` or `host`), as browsers do, and it is all that the app sees of Downloads: not what the user or another app has there. The name is a
 stranger's text, and two apps can have the same one. So `/user/apps/linux/.downloads/<name>/<id>` says whose folder it is, also after the user has
 thrown it away. Another app gets `<name> 2`, and so does one whose name is that of a folder that the user made.
-A folder `/home/Downloads` with files in it, from before, stays as it is.
+A folder `/home/Downloads` with files in it, from before, stays as it is. The worker that starts apps for the desktop can hand on any folder right in
+Downloads, but not Downloads itself (`check_apps` in `user/tfs-server/src/access.rs`).
 
 A file that the user picks for the app in Toren's file dialog appears as `/picked/<number>/<name>`, a folder that is not on the
 disk ([user/README.md](../user/README.md)). The app can only read it, unless the user picked it as the place to save to.
@@ -235,7 +236,8 @@ Only the app's own processes are on it, so nothing outside the app can be reache
 * It passes no open files from one program to another, and says so when a program asks.
 * An answer to a call that nobody made goes nowhere.
 * It starts no services, and nobody sees what the others say to each other (`dbus-monitor`).
-* There are no portals on it (for example to open files of the user) and no service for notifications or settings. An app that asks gets the usual error (`ServiceUnknown`).
+* Of the portals it has two (`linux/bus/src/portal.rs`): the one that asks the user for files, and `org.freedesktop.portal.Settings`, which says whether the desktop is
+  dark (`color-scheme`), as it was when the app started, and nothing else. An app that asks for another gets the usual error (`UnknownMethod`). There is no service for notifications.
 * A program that leaves more than 8 MiB unread loses its connection, and no message is longer than 4 MiB.
 
 * A file that is removed or replaced while a program has it open stays until it is closed. Until then it
@@ -334,6 +336,15 @@ rows of 32-bit pixels are offered, because the host reads the pictures with the 
 driver Venus, was right. On Toren there is no such card yet, so programs do not see it.
 
 Programs for X11 would need Xwayland on top of that.
+
+### The graphics card
+
+The library answers as a virtual graphics card (`virtio-gpu`) in `/dev/dri/renderD128`, with what Mesa's Vulkan driver for such cards (Venus) and `libdrm` look for in `/sys`. The
+memory of the card is ordinary shared memory, so a program maps it, sends it to another process and shows it as any other. What carries out the commands is the host's
+part, and Toren's is not built yet (see [DRIVER_VM.md](DRIVER_VM.md#how-a-programs-drawing-reaches-the-guest)). Until then there is no card, no `/dev/dri` and no `/sys`, and programs draw with the CPU.
+
+* A process that has locked itself in, as Chromium's have, cannot use the card, not even one that it opened before.
+* There are no sync objects, and nothing to choose a picture for the screen with: `/dev/dri/card0` does not exist.
 
 ### Signals
 

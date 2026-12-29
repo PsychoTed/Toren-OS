@@ -90,6 +90,12 @@ impl Store {
         }
     }
 
+    /// What the files are on: a `STATE_*`.
+    pub fn state(self) -> Result<u8, Code> {
+        self.call(files::POOL_STATE, &[], |answer| answer.first().copied())?
+            .ok_or(files::ERR_INTERNAL)
+    }
+
     /// Whether anything can be kept here. Makes the directory for it.
     pub fn prepare(self) -> Result<(), Code> {
         for path in DIRECTORIES {

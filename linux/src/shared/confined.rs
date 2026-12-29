@@ -146,6 +146,14 @@ fn judge(
         | Call::OpenPair { .. }
         // What others do with files.
         | Call::CreateWatcher
+        // The graphics card.
+        | Call::OpenCard
+        | Call::Capset { .. }
+        | Call::CreateBlob { .. }
+        | Call::ImportBlob { .. }
+        | Call::Blob { .. }
+        | Call::CloseBlob { .. }
+        | Call::Submit { .. }
         | Call::Watch { .. }
         // Out of its own programs, or into another's group.
         | Call::SetGroup { .. } => Verdict::Refuse,

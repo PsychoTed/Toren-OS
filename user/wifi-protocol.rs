@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The Wi-Fi protocol (protocol 11, version 1): the shell or the desktop's panel names a network, and `vm-host` hands name and password to
 //! Linux in the driver VM, which logs in (docs/DRIVER_VM.md, "Wi-Fi"). They go straight to `vm-host`: `net-service`
-//! never sees them. Neither side prints a password. `vm-host` keeps one on an encrypted disk if the user wants that
+//! never sees them. Neither side prints a password. `vm-host` keeps one on the disk if the user wants that
 //! (ADR-0048), and no operation gives one back.
 
 pub const PROTOCOL: u16 = 11;
@@ -49,8 +49,8 @@ pub const NEARBY_MAX: usize = 1 + IN_REACH_MAX * (3 + NAME_MAX);
 pub const KEPT: u8 = 0;
 /// It is not remembered, and can be.
 pub const POSSIBLE: u8 = 1;
-/// Passwords are kept only on an encrypted disk.
-pub const NOT_ENCRYPTED: u8 = 2;
+/// Toren runs without a disk, so nothing is kept.
+pub const NO_DISK: u8 = 2;
 /// The network has no password, so anybody can have one of that name.
 pub const OPEN: u8 = 3;
 /// There are [`REMEMBERED_MAX`] already.
@@ -59,6 +59,9 @@ pub const FULL: u8 = 4;
 pub const UNKNOWN: u8 = 5;
 /// The disk is locked or failed.
 pub const NOT_SAVED: u8 = 6;
+/// As [`POSSIBLE`], but the disk is not encrypted: whoever takes it can read the password. The user is told before
+/// they answer.
+pub const POSSIBLE_PLAIN: u8 = 7;
 pub const REMEMBERED_MAX: usize = 16;
 pub const LIST_MAX: usize = REMEMBERED_MAX * (1 + NAME_MAX);
 

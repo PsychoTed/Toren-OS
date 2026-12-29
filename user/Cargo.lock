@@ -1276,6 +1276,7 @@ dependencies = [
 name = "installer"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm-siv",
  "app-bundle",
  "foreign-fs",
  "libtoren",
@@ -2540,6 +2541,7 @@ dependencies = [
 name = "tfs-server"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm-siv",
  "libtoren",
  "linked_list_allocator",
  "proptest",

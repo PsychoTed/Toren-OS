@@ -8,11 +8,11 @@ use super::wire::{AnswerEnd, Call, FileAccess, Wire};
 use crate::files::Hold;
 use crate::ram::CAPACITY;
 use crate::{
-    About, Address, Children, Connect, Connection, Counter, CounterState, End, Entry, FileEvent,
-    Files, Flow, HostError, Info, Kind, Known, Listener, ListenerState, Lock, LockOwner, Metadata,
-    Namespaces, News, Node, OpenFile, OpenState, Opened, PairChange, PairNumber, PairState, Passed,
-    Peer, Pipe, PipeState, Pipes, Processes, Received, Seen, Session, Side, Source, Status, Target,
-    Terminal, Timer, Watcher, WatcherState, Watching,
+    About, Address, Card, Cards, Children, Connect, Connection, Counter, CounterState, End, Entry,
+    FileEvent, Files, Flow, HostError, Info, Kind, Known, Listener, ListenerState, Lock, LockOwner,
+    Metadata, Namespaces, News, Node, OpenFile, OpenState, Opened, PairChange, PairNumber,
+    PairState, Passed, Peer, Pipe, PipeState, Pipes, Processes, Reader, Received, Seen, Session,
+    Side, Source, Status, Target, Terminal, Timer, Watcher, WatcherState, Watching,
 };
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
@@ -962,6 +962,56 @@ impl<C: Channel> Files for Member<C> {
 
     fn space(&mut self) -> (u64, u64) {
         self.ask(&Call::Space)
+    }
+}
+
+impl<C: Channel> Cards for Member<C> {
+    fn open_card(&mut self) -> Result<Card, HostError> {
+        self.ask(&Call::OpenCard)
+    }
+
+    fn hold_card(&mut self, card: Card) {
+        self.tell(&Call::Hold(Hold::Card(card)));
+    }
+
+    fn release_card(&mut self, card: Card) {
+        self.tell(&Call::Release(Hold::Card(card)));
+    }
+
+    fn capset(&mut self, card: Card) -> Result<Vec<u8>, HostError> {
+        self.ask::<Result<&[u8], HostError>>(&Call::Capset { card })
+            .map(Vec::from)
+    }
+
+    fn create_blob(&mut self, card: Card, size: u64, reader: Reader) -> Result<u32, HostError> {
+        self.ask(&Call::CreateBlob { card, size, reader })
+    }
+
+    fn import_blob(&mut self, card: Card, file: Node) -> Result<u32, HostError> {
+        self.ask(&Call::ImportBlob { card, file })
+    }
+
+    fn blob(&mut self, card: Card, blob: u32) -> Result<(Node, u32, u64), HostError> {
+        self.ask(&Call::Blob { card, blob })
+    }
+
+    fn close_blob(&mut self, card: Card, blob: u32) -> Result<(), HostError> {
+        self.ask(&Call::CloseBlob { card, blob })
+    }
+
+    fn submit(
+        &mut self,
+        card: Card,
+        timeline: u32,
+        commands: &[u8],
+        fence: bool,
+    ) -> Result<Option<Counter>, HostError> {
+        self.ask(&Call::Submit {
+            card,
+            timeline,
+            commands,
+            fence,
+        })
     }
 }
 
