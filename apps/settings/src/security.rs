@@ -141,33 +141,12 @@ impl<W: Worker<Request, Option<Answer>>> Security<W> {
             && self.fact(BOTH_THREADS_WORK | ONE_THREAD_WORKS)
     }
 
-    /// What the kernel does on this processor.
-    fn effect(&self, threads: Threads) -> Threads {
-        match threads {
-            Threads::Automatic if self.fact(THREADS_LEAK) => Threads::One,
-            Threads::Automatic => Threads::Apart,
-            other => other,
-        }
-    }
-
-    /// The value for a mode. One that already does the same here stays, so that nobody is asked for nothing.
-    fn for_mode(&self, mode: Threads) -> Threads {
-        let saved = self.saved().map_or(Threads::Unknown, |saved| saved.threads);
-        if self.effect(saved) == mode {
-            saved
-        } else if self.effect(Threads::Automatic) == mode {
-            Threads::Automatic
-        } else {
-            mode
-        }
-    }
-
     /// The choices that make no difference here stay as they are.
     fn at_level(&self, mut p: Protections, level: Level) -> Protections {
         if self.has_threads() {
             p.threads = match level {
                 Level::Locked => Threads::One,
-                Level::Recommended => self.for_mode(self.effect(Threads::Automatic)),
+                Level::Recommended => Threads::Guard,
                 Level::Fast => Threads::Shared,
             };
         }
@@ -195,10 +174,8 @@ impl<W: Worker<Request, Option<Answer>>> Security<W> {
 
     /// `None`: choices of the user's own.
     fn level(&self, p: Protections) -> Option<Level> {
-        let same = |a: Protections| {
-            self.effect(a.threads) == self.effect(p.threads)
-                && (a.barrier, a.cards) == (p.barrier, p.cards)
-        };
+        let same =
+            |a: Protections| (a.threads, a.barrier, a.cards) == (p.threads, p.barrier, p.cards);
         // The recommended one first: on some processors two are the same.
         let mut levels = self.levels();
         levels.sort_by_key(|level| *level != Level::Recommended);
@@ -294,20 +271,21 @@ impl<W: Worker<Request, Option<Answer>>> Security<W> {
             return page;
         };
         if self.has_threads() {
-            let now = self.effect(shown.threads);
+            let now = shown.threads;
             let modes = [
                 (ids::THREADS_ONE, Threads::One),
                 (ids::THREADS_APART, Threads::Apart),
+                (ids::THREADS_GUARD, Threads::Guard),
                 (ids::THREADS_SHARED, Threads::Shared),
             ]
-            .map(|(name, mode)| {
-                press(name, Msg::Threads(self.for_mode(mode))).selected(now == mode)
-            });
+            .map(|(name, mode)| press(name, Msg::Threads(mode)).selected(now == mode));
             let about = match now {
                 Threads::One => ids::THREADS_ONE_HINT,
                 Threads::Shared => ids::THREADS_SHARED_HINT,
-                _ if self.fact(THREADS_LEAK) => ids::THREADS_APART_LEAKS,
-                _ => ids::THREADS_APART_HINT,
+                Threads::Apart if self.fact(THREADS_LEAK) => ids::THREADS_APART_LEAKS,
+                Threads::Apart => ids::THREADS_APART_HINT,
+                _ if self.fact(THREADS_LEAK) => ids::THREADS_GUARD_LEAKS,
+                _ => ids::THREADS_GUARD_HINT,
             };
             page.extend([
                 heading(ids::THREADS),
@@ -359,7 +337,12 @@ impl<W: Worker<Request, Option<Answer>>> Security<W> {
             (ids::MISSING_START, ids::MISSING_START_HINT),
             (ids::MISSING_GUESSES, ids::MISSING_GUESSES_HINT),
         ];
-        let shared = self.fact(BOTH_THREADS_WORK) && !self.fact(CAN_KEEP_APART);
+        // Only these two keep every program from finding out what another does.
+        let apart = matches!(
+            self.saved().map(|saved| saved.threads),
+            Some(Threads::One | Threads::Apart)
+        );
+        let shared = self.fact(BOTH_THREADS_WORK) && !(apart && self.fact(CAN_KEEP_APART));
         if shared || !self.fact(THREADS_KNOWN) {
             items.push((ids::MISSING_THREADS, ids::MISSING_THREADS_HINT));
         }

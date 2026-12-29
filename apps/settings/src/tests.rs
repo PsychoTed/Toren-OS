@@ -1217,7 +1217,7 @@ struct ProtectionPage {
 
 /// As on a new installation.
 const NEW: Protections = Protections {
-    threads: Threads::Automatic,
+    threads: Threads::Guard,
     barrier: Barrier::On,
     cards: NetworkCards::All,
 };
@@ -1407,6 +1407,14 @@ fn a_kernel_that_cannot_keep_programs_apart_is_not_said_to() {
         assert_eq!(page.says("Kept apart"), offered);
         page.click("Back");
         page.click("Not protected yet");
+        // The recommended level lets ordinary programs share a core.
+        assert!(page.says("Two threads in one core"));
+        let apart = Protections {
+            threads: Threads::Apart,
+            ..NEW
+        };
+        let mut page = ProtectionPage::new("en", Some(apart), Some(facts));
+        page.click("Not protected yet");
         assert_eq!(page.says("Two threads in one core"), !offered);
     }
 }
@@ -1461,21 +1469,25 @@ fn a_level_sets_every_choice_and_less_protection_waits_for_the_user() {
 
 #[test]
 fn choices_of_the_users_own_show_what_the_processor_does() {
-    // Automatic is one thread at a time where threads leak, and otherwise both, kept apart.
-    for (facts, now, other) in [
-        (TWO_THREADS, "Kept apart", "One at a time"),
-        (LEAKS, "One at a time", "Kept apart"),
-    ] {
+    // The middle way is Toren's own choice, also on a processor that leaks between threads.
+    for (facts, leaks) in [(TWO_THREADS, false), (LEAKS, true)] {
         let mut page = ProtectionPage::security(facts);
         page.click("Own choices");
-        assert_eq!(page.chosen(), [now]);
+        assert_eq!(page.chosen(), ["Balanced"]);
+        assert_eq!(page.says("from the system itself"), leaks);
         assert!(page.switch().name.starts_with("Barrier"));
-        page.click(now);
+        page.click("Balanced");
         assert!(!page.says("Undo"), "the same is no change");
-        page.click(other);
-        assert_eq!(page.chosen(), [other]);
-        assert_eq!(page.says("This is less protection."), facts == LEAKS);
-        page.click(now);
+        for (other, less) in [
+            ("One at a time", false),
+            ("Kept apart", false),
+            ("Shared", true),
+        ] {
+            page.click(other);
+            assert_eq!(page.chosen(), [other]);
+            assert_eq!(page.says("This is less protection."), less);
+        }
+        page.click("Balanced");
         assert!(!page.says("Undo"));
         page.press();
         assert_eq!(page.switch().checked, Some(false));

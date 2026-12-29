@@ -12,7 +12,7 @@ pub const TITLE: &str = "trusted-protect-ask";
 /// What a change means, on a line of its own. The user allows these and nothing else, so each says all of it.
 pub fn line(change: Change) -> &'static str {
     match change.to {
-        Value::Threads(Threads::Automatic) => "trusted-protect-threads-auto",
+        Value::Threads(Threads::Guard) => "trusted-protect-threads-guard",
         Value::Threads(Threads::One) => "trusted-protect-threads-one",
         Value::Threads(Threads::Apart) => "trusted-protect-threads-apart",
         Value::Threads(Threads::Shared) => "trusted-protect-threads-shared",
@@ -52,7 +52,7 @@ mod tests {
     fn every_change_has_a_line_that_fits_the_panel() {
         let mut lines = Vec::new();
         for to in [
-            Value::Threads(Threads::Automatic),
+            Value::Threads(Threads::Guard),
             Value::Threads(Threads::One),
             Value::Threads(Threads::Apart),
             Value::Threads(Threads::Shared),

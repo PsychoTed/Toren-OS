@@ -133,7 +133,7 @@ level-fast = Fast
 level-locked-hint = Every choice at its safest. Heavy work can be clearly slower, and a network card that this computer cannot shield is not used. A network adapter on USB still works.
 # The same where no choice costs speed.
 level-locked-cards = A network card that this computer cannot shield is not used, so built-in Wi-Fi and cable may stop working. A network adapter on USB still works. It costs no speed.
-level-recommended-hint = Toren's own choice for this processor. All network cards work. What Toren does not stop yet is listed below.
+level-recommended-hint = Toren's own choice, a middle way. All network cards work. What Toren does not stop yet is listed below.
 level-fast-hint = Full speed. A hostile program may read traces of what other programs do, such as passwords and keys. Choose it for a computer that only runs programs you trust.
 level-own-hint = Choices of your own. Press a level to go back to it.
 # Lines that lead to more, each with a hint below.
@@ -149,14 +149,17 @@ security-save = Save
 security-weaker = This is less protection. It needs your approval behind Ctrl+Alt+Del, and applies from the next start.
 security-stronger = This is more protection. It applies from the next start.
 security-not-installed = Toren was not started from a disk that it is installed on, so choices cannot be saved here. Toren uses the recommended level.
-# Two threads in one processor core. Three buttons in a row.
+# Two threads in one processor core. Four buttons in a row.
 threads = Two threads in one core
 threads-one = One at a time
 threads-apart = Kept apart
+threads-guard = Balanced
 threads-shared = Shared
 threads-one-hint = Half of the threads rest, so nothing leaks between them. Work that uses the whole processor lost 24 to 39 percent in others' tests. Other work hardly notices.
 threads-apart-hint = Two programs never use the same core at the same time. It costs only when many programs work at once.
 threads-apart-leaks = Two programs never use the same core at the same time. But this processor also leaks from the system itself, which only one thread at a time stops.
+threads-guard-hint = A browser or a virtual machine never shares a core with anything else. Other programs share freely, so one may find out what another does.
+threads-guard-leaks = A browser or a virtual machine never shares a core. Other programs do, and this processor then leaks between them and from the system itself.
 threads-shared-hint = Full speed. One program may find out what another does on the same core.
 # A check box.
 barrier = Barrier when the processor changes program

@@ -308,13 +308,13 @@ the next start:
 
 | Key | In `boot.conf` | Values, the most protection first |
 | --- | --- | --- |
-| `security.threads` | `threads` | `one`, `auto`, `apart`, `shared`: what the two threads of a core may run at the same time. `auto` is `one` on a processor that leaks between threads, and `apart` on others |
+| `security.threads` | `threads` | `one`, `apart`, `guard`, `shared`: what the two threads of a core may run at the same time. One thread rests; never two programs; a browser or a virtual machine never beside anything else; anything. `guard` is the default on every processor (John, 2026-12-29) |
 | `security.barrier` | `barrier` | `on`, `off`: IBPB when the processor goes from one program to another |
 | `network.cards` | `cards` | `shielded`, `all` |
 
-No line, or a value that the kernel does not know, is as if nobody had chosen: `auto`, `on` and `all`. The kernel's part of `threads`
+No line, or a value that the kernel does not know, is as if nobody had chosen: `guard`, `on` and `all`. The kernel's part of `threads`
 and `barrier` is not built yet. Until it is, the page does not show them, because it asks the kernel which choices matter on this processor.
-For `threads` it also asks if the kernel can keep programs apart at all (bit 19 of `sys_info`'s security record), so that it never promises
+For `threads` it also asks if the kernel can do all four (bit 19 of `sys_info`'s security record), so that it never promises
 what an earlier kernel does not do.
 
 **No program can take a protection away.** The settings service compares a wish with what is saved. More protection is saved at
@@ -326,8 +326,7 @@ once. If any part of the wish is less, the service saves nothing, answers `Asks`
    (`SYSTEM_CHECK`), with the same waits after wrong ones, and opens nothing.
 3. Only then the compositor tells the service that the user allowed exactly these changes. If another wish has come meanwhile, nothing is saved.
 
-The 24 words take the password's place on a disk without one, and on a disk that is not encrypted a yes is enough. The service does
-not know the processor, so it counts `auto` as less than `one` everywhere. A text console without the desktop can only add protection;
+The 24 words take the password's place on a disk without one, and on a disk that is not encrypted a yes is enough. A text console without the desktop can only add protection;
 the boot line can still say otherwise for one start.
 
 What it does not cover: whoever controls the compositor, `tfs-server` or the settings service can answer for the user, and whoever

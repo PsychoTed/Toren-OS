@@ -12,12 +12,12 @@ use libtoren::{Deadline, Endpoint, Error, Message};
 pub enum Threads {
     /// There is nowhere to keep it, as for [`NetworkCards::Unknown`]. Nobody can choose this.
     Unknown,
-    /// `One` on a processor that leaks between threads, `Apart` on others.
-    Automatic,
     /// One thread of each core works, and the others rest.
     One,
     /// Never two different programs.
     Apart,
+    /// A browser or a virtual machine never beside anything else. Toren's own choice.
+    Guard,
     /// Anything.
     Shared,
 }
@@ -45,9 +45,8 @@ pub const ASK_NS: u64 = 120_000_000_000;
 fn strength(value: Value) -> Option<u8> {
     Some(match value {
         Value::Threads(Threads::One) => 3,
-        // The settings service does not know the processor, so this is stronger than `Apart` also where it is the same.
-        Value::Threads(Threads::Automatic) => 2,
-        Value::Threads(Threads::Apart) => 1,
+        Value::Threads(Threads::Apart) => 2,
+        Value::Threads(Threads::Guard) => 1,
         Value::Threads(Threads::Shared) => 0,
         Value::Barrier(Barrier::On) | Value::NetworkCards(NetworkCards::Shielded) => 1,
         Value::Barrier(Barrier::Off) | Value::NetworkCards(NetworkCards::All) => 0,
@@ -179,7 +178,7 @@ mod tests {
     use super::*;
     use crate::{Authority, Request, defaults};
 
-    const AUTO: Value = Value::Threads(Threads::Automatic);
+    const GUARD: Value = Value::Threads(Threads::Guard);
     const SHARED: Value = Value::Threads(Threads::Shared);
     const ON: Value = Value::Barrier(Barrier::On);
     const OFF: Value = Value::Barrier(Barrier::Off);
@@ -198,8 +197,8 @@ mod tests {
     fn only_less_protection_needs_the_user() {
         let threads = [
             Threads::One,
-            Threads::Automatic,
             Threads::Apart,
+            Threads::Guard,
             Threads::Shared,
         ];
         for (a, from) in threads.into_iter().enumerate() {
@@ -210,19 +209,19 @@ mod tests {
                 assert_eq!(changes.lower(), b > a);
             }
         }
-        let now = saved([AUTO, ON, SHIELDED]);
+        let now = saved([GUARD, ON, SHIELDED]);
         for (to, lower) in [(OFF, true), (ALL, true), (ON, false), (SHIELDED, false)] {
             assert_eq!(Changes::between(&now, &[to]).unwrap().lower(), lower);
         }
         // One weaker choice is enough, also among stronger ones.
         let now = saved([SHARED, ON, ALL]);
-        let changes = Changes::between(&now, &[SHIELDED, AUTO, OFF]).unwrap();
+        let changes = Changes::between(&now, &[SHIELDED, GUARD, OFF]).unwrap();
         assert!(changes.lower());
         assert!(
             changes
                 .iter()
                 .map(|change| change.to)
-                .eq([AUTO, OFF, SHIELDED])
+                .eq([GUARD, OFF, SHIELDED])
         );
     }
 
@@ -233,7 +232,7 @@ mod tests {
             assert_eq!(strength(unknown[key as usize]), None);
         }
         assert_eq!(Changes::between(&unknown, &[OFF]), Err(Status::Storage));
-        let now = saved([AUTO, ON, ALL]);
+        let now = saved([GUARD, ON, ALL]);
         for wrong in [
             &[Value::Threads(Threads::Unknown)][..],
             &[OFF, ON],
@@ -245,7 +244,7 @@ mod tests {
 
     #[test]
     fn a_question_survives_the_wire_and_only_the_desktop_answers_it() {
-        let now = saved([AUTO, ON, SHIELDED]);
+        let now = saved([GUARD, ON, SHIELDED]);
         for wanted in [&[][..], &[OFF], &[SHARED, OFF, ALL]] {
             let changes = Changes::between(&now, wanted).unwrap();
             let mut buf = [0; BUFFER];
