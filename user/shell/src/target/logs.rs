@@ -6,8 +6,10 @@
 use super::{Shell, arg};
 use libtoren::{Deadline, Endpoint, Error, Handle, Message, Notification, startup::Startup};
 use libtoren::{clock_get, sysinfo::kind};
-use toren_settings::logs::{Answer, MESSAGE_BYTES, Name, Request, Trouble};
-use toren_settings::{Client, Key, Value};
+use toren_settings::logs::{Answer, MESSAGE_BYTES, Name, Protected, Request, Trouble};
+use toren_settings::{
+    Barrier, Batch, Client, ClientError, Key, NetworkCards, Status, Threads, Value,
+};
 
 /// As for the shell's own settings: a save writes a file and renames it.
 const SETTINGS_NS: u64 = 9_000_000_000;
@@ -74,6 +76,31 @@ impl Shell {
         })
     }
 
+    /// Ask for the protections that are not `Unknown`. This worker cannot allow less protection: only the user can, in
+    /// the compositor's own view.
+    fn protect(&self, threads: Threads, barrier: Barrier, cards: NetworkCards) -> Protected {
+        let mut wanted = [Value::Threads(threads); 3];
+        let mut count = 0;
+        for (value, known) in [
+            (Value::Threads(threads), threads != Threads::Unknown),
+            (Value::Barrier(barrier), barrier != Barrier::Unknown),
+            (Value::NetworkCards(cards), cards != NetworkCards::Unknown),
+        ] {
+            if known {
+                wanted[count] = value;
+                count += 1;
+            }
+        }
+        let (Some(settings), Ok(batch)) = (self.settings, Batch::new(&wanted[..count])) else {
+            return Protected::No;
+        };
+        match Client(Endpoint(settings)).set_batch(batch, deadline()) {
+            Ok(_) => Protected::Saved,
+            Err(ClientError::Service(Status::Asks)) => Protected::Asks,
+            Err(_) => Protected::No,
+        }
+    }
+
     fn answer(&mut self, request: Request) -> Answer {
         match request {
             Request::State => {
@@ -90,7 +117,10 @@ impl Shell {
             }
             Request::Language(language) => Answer::Setting(self.keep(Value::Language(language))),
             Request::Keymap(keymap) => Answer::Setting(self.keep(Value::Keymap(keymap))),
-            Request::NetworkCards(cards) => Answer::Setting(self.keep(Value::NetworkCards(cards))),
+            Request::Protection(threads, barrier, cards) => {
+                Answer::Protection(self.protect(threads, barrier, cards))
+            }
+            Request::Security => Answer::Security(self.security_bits()),
             Request::Save => Answer::Save(match self.launcher.map(|l| self.write_log(l)) {
                 Some(Ok((Ok(()), name))) => Name::new(name.bytes()).ok_or(Trouble::Other),
                 Some(Ok((Err(reason), _))) => Err(Trouble::from_number(reason)),

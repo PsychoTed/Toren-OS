@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use libtoren::{Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, clock_get};
 
 use crate::connections::LAUNCH_READY;
@@ -12,6 +12,8 @@ static REQUEST: AtomicU32 = AtomicU32::new(0);
 static RESULT: AtomicU32 = AtomicU32::new(0);
 /// The launched app's `process` handle (ABI 0.40, DOS-202), with `RESULT`.
 static PROCESS: AtomicU32 = AtomicU32::new(0);
+/// Without a `RESULT`: there was no memory for the app.
+static NO_MEMORY: AtomicBool = AtomicBool::new(false);
 static COMPLETION_NOTIFY: AtomicU32 = AtomicU32::new(0);
 
 pub struct Worker {
@@ -57,8 +59,9 @@ impl Worker {
     }
 
     /// The new app's GUI endpoint, and its `process` handle when the
-    /// kernel had memory for one (it tells how the app ended).
-    pub fn complete(&mut self) -> Option<(OwnedHandle, Option<OwnedHandle>)> {
+    /// kernel had memory for one (it tells how the app ended). `NoMemory` if there was none for the app, and
+    /// `NotSupported` for anything else that went wrong.
+    pub fn complete(&mut self) -> Result<(OwnedHandle, Option<OwnedHandle>), Error> {
         self.pending = false;
         let process = Handle::from_raw(PROCESS.swap(0, Ordering::AcqRel))
             .ok()
@@ -66,6 +69,11 @@ impl Worker {
         Handle::from_raw(RESULT.swap(0, Ordering::AcqRel))
             .ok()
             .map(|gui| (OwnedHandle::from_received(gui), process))
+            .ok_or(if NO_MEMORY.load(Ordering::Acquire) {
+                Error::NoMemory
+            } else {
+                Error::NotSupported
+            })
     }
 }
 
@@ -101,6 +109,8 @@ extern "C" fn worker_main(arg: u64) -> ! {
                 .ok()
                 .and_then(|(_, p)| p.as_ref())
                 .map_or(0, |p| p.handle().raw());
+            let no_memory = matches!(result, Err(Error::NoMemory));
+            NO_MEMORY.store(no_memory, Ordering::Release);
             // Hand the live handles to the compositor via the single-result
             // mailbox. Only it can submit another request, after consuming this.
             if let Ok(owned) = result {

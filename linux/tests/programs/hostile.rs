@@ -24,9 +24,11 @@ const ENDPOINT: u64 = 1;
 const NOTIFICATION: u64 = 2;
 const SEND: u64 = 1 << 6;
 /// The most entries in a table, without number 0.
-const ENTRIES: usize = 1023;
-/// No entry is used so often here. `nothing hidden in the table` says whether that is right.
-const MOST_USED: u32 = 1024;
+const ENTRIES: usize = 4095;
+/// No entry is used so often here: the first ones, which the kernel gives out first, and the others.
+/// `nothing hidden in the table` says whether that is right.
+const OFTEN: u32 = 1023;
+const MOST_USED: [u32; 2] = [1024, 64];
 
 /// Places in the runtime's code that make a system call. Its calls go to the kernel, and this program's do not.
 struct Kernel {
@@ -104,8 +106,10 @@ impl Kernel {
 
     /// Every handle that works. A handle is a number in the table, and how often that was used before.
     fn table(&self) -> Vec<(u32, (u64, u64, u64))> {
-        let handles =
-            (1..=ENTRIES as u32).flat_map(|at| (0..MOST_USED).map(move |used| at | used << 16));
+        let handles = (1..=ENTRIES as u32).flat_map(|at| {
+            let most = MOST_USED[usize::from(at > OFTEN)];
+            (0..most).map(move |used| at | used << 16)
+        });
         handles
             .filter_map(|handle| Some((handle, self.capability(handle)?)))
             .collect()

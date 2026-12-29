@@ -43,7 +43,7 @@ What somebody with `windows` can do at most, which is also the most that a Linux
 
 | | |
 |---|---|
-| Number | Four windows of Linux programs at a time, all commands together. The slots that are left are for the terminal, Toren's apps and the system's dialogs. |
+| Number | As many as there is memory for, all commands together ([ADR-0074](0074-the-memory-decides-how-many-windows.md); four before). A dialog of the system always has a place. |
 | Memory | For each window what an app has. The service pays for its own copies, within the limit that each process has. |
 | Name | The compositor puts "Linux: " before every title, or "Windows: " for a Windows program that Wine runs. The mark of the system's own dialogs (ADR-0037) cannot be had this way. |
 | Place | A new window opens beside the one that has the focus, or over it if that is a Linux program's too, below system dialogs and what fills the screen. It does not choose its place. |
@@ -74,7 +74,7 @@ its stack instead of 640.
 
 - Any program that is started with `linux` in a terminal window can open windows without a question, as on Linux. It cannot from the screen's shell without a desktop.
 - When the compositor starts again after a fault, the Linux windows are gone, and terminals that were open can open no new ones.
-- With four windows for all, a program with many windows does not work well. The limit is the compositor's eight slots.
+- A program can open so many windows that no other gets memory for one. The user can still end it, and the system's own views still open (ADR-0074).
 - A command gets no focus when its shell reads the Enter more than a second after it was pressed, because the shell was busy with the line before. The window opens
   and waits for a click.
 - When Linux programs can be started from the menu, that start can give the focus too, as with apps.

@@ -28,6 +28,8 @@ const AREA_PAGES: u64 = 515;
 const ENTRY: u64 = 0x100;
 const BROKEN: u64 = 0x700;
 const TRAP: u64 = 0x710;
+/// Code that the guest runs where the area shows its first object again.
+const AGAIN: u64 = 0x740;
 
 const PORT_READ: u32 = 1;
 const PORT_WRITE: u32 = 2;
@@ -56,6 +58,7 @@ core::arch::global_asm!(
     ".org guest_start + {entry}",
     "lgdt [rip + 5f]",
     "lidt [rip + 6f]",
+    "xor ebp, ebp",
     "mov esp, 0x1000",
     // The argument in RSI chooses the end.
     "cmp esi, 1",
@@ -66,6 +69,8 @@ core::arch::global_asm!(
     "je 15f",
     "cmp esi, 4",
     "je 19f",
+    "cmp esi, 5",
+    "je 21f",
     // A device in ports, whose answer goes to the second object.
     "mov eax, 0x11223344",
     "out 0x10, eax",
@@ -106,10 +111,13 @@ core::arch::global_asm!(
     // Asleep, and nothing will wake it.
     "15: cli", "hlt", "jmp 15b",
     // Counts in the area until its first word is not 0, and tells the program that word.
-    "19: xor ecx, ecx",
-    "20: inc ecx", "mov [{area} + 8], ecx",
+    "19: mov ebp, 1",
+    "20: inc dword ptr [{area} + 8]",
     "mov eax, [{area}]", "test eax, eax", "jz 20b",
     "out 0x14, eax", "jmp 20b",
+    // On with tables and code in the area.
+    "21: mov ebp, 1", "mov rax, {area_table}", "mov cr3, rax",
+    "mov eax, {area} + {again}", "jmp rax",
     // No memory and nothing to decode: the program is told where.
     "9: mov eax, {device}", "jmp rax",
     "10: mov ebx, 0x40", "jmp 12f",
@@ -117,8 +125,10 @@ core::arch::global_asm!(
     "12: xor eax, eax", "xor edx, edx",
     "mov ecx, 0x80b", "wrmsr",
     "iretq",
-    // #GP: past the RDMSR.
-    "18: add rsp, 8", "add qword ptr [rsp], 2", "iretq",
+    // #GP: with an area it is missing or has no code, and the program is told. Else past the RDMSR.
+    "18: test ebp, ebp", "jz 23f",
+    "mov esp, 0x1000", "mov eax, 1", "out 0x16, eax", "jmp 20b",
+    "23: add rsp, 8", "add qword ptr [rsp], 2", "iretq",
     // Null, unused, the 64-bit code segment that the guest starts with (0x10), data.
     ".balign 8",
     "4: .quad 0, 0, 0x00af9b000000ffff, 0x00cf93000000ffff",
@@ -136,6 +146,8 @@ core::arch::global_asm!(
     // A debug exception after each instruction.
     ".org guest_start + {trap}",
     "mov esp, 0x1000", "push 0x102", "popfq", "nop", "nop",
+    ".org guest_start + {again}",
+    "mov eax, [{device}]", "out 0x15, eax", "22: jmp 22b",
     "guest_end:",
     ".popsection",
     entry = const ENTRY,
@@ -144,6 +156,8 @@ core::arch::global_asm!(
     second = const SECOND,
     device = const DEVICE,
     area = const AREA_SEEN,
+    area_table = const AREA + PAGE,
+    again = const AGAIN,
 );
 
 fn check(ok: bool, code: u64, what: &[u8]) {
@@ -251,12 +265,11 @@ fn areas(vm: u64, second: u64, forever: bool) {
         run(vm, &mut exit);
         fail(114, b"vm_run returned");
     }
-    // Before there is anything, the program answers.
+    // Without it the guest gets a fault each time, and goes on. The access is no plain MOV: nobody has to understand it.
     let missing = |exit: &mut Exit, code| {
-        check(run(vm, exit) == 0 && exit.kind == MEMORY_WRITE && exit.address == AREA + 8, code, b"write without the area");
-        expect(vm, exit, MEMORY_READ, 4, AREA, 0, code);
-        exit.value = 0x77;
-        expect(vm, exit, PORT_WRITE, 4, 0x14, 0x77, code);
+        for _ in 0..2 {
+            expect(vm, exit, PORT_WRITE, 4, 0x16, 1, code);
+        }
     };
     missing(&mut exit, 182);
     let read_only = syscall(SYS_CAP_DERIVE, second, RIGHT_READ | RIGHT_MAP, 0).1;
@@ -268,7 +281,7 @@ fn areas(vm: u64, second: u64, forever: bool) {
         check(map(handle, start) == expected, 183, b"wrong area accepted");
     }
     check(syscall5(SYS_VM_MAP, second, lent, AREA, AREA_PAGES, 0).0 == CAP_DENIED
-        && syscall5(SYS_VM_MAP, vm, lent, AREA, AREA_PAGES, 1).0 == INVALID_ARGUMENT
+        && syscall5(SYS_VM_MAP, vm, lent, AREA, AREA_PAGES, 2).0 == INVALID_ARGUMENT
         && [0, 1, AREA_PAGES - 1, AREA_PAGES + 1, u64::MAX].iter().all(|&pages| sized(lent, AREA, pages) == INVALID_ARGUMENT), 184, b"vm_map");
     check(unmap(AREA) == INVALID_ARGUMENT && syscall(SYS_VM_UNMAP, second, AREA, 0).0 == CAP_DENIED, 185, b"nothing to take back");
     // Two beside each other, in one table of the lowest level, and none over another.
@@ -289,13 +302,9 @@ fn areas(vm: u64, second: u64, forever: bool) {
     for step in [1, 2] {
         REVOKE.store(object, Ordering::Release);
         ROUND.store(step, Ordering::Release);
-        // Both ways the guest goes on, and the program answers for what is gone.
-        check(run(vm, &mut exit) == 0 && matches!(exit.kind, MEMORY_READ | MEMORY_WRITE), 192, b"left for the area");
+        // Both ways the guest goes on, with a fault for what is gone.
+        expect(vm, &mut exit, PORT_WRITE, 4, 0x16, 1, 192);
         wait(step);
-        while exit.kind != PORT_WRITE {
-            exit.value = 0x77;
-            check(run(vm, &mut exit) == 0, 193, b"vm_run after the area");
-        }
         missing(&mut exit, 194);
         check(unmap(AREA) == INVALID_ARGUMENT, 195, b"taken back twice");
         if step == 1 {
@@ -397,6 +406,20 @@ pub fn probe(creator: u64, mode: &[u8]) -> ! {
     let (status, other, _) = create(creator, with(3, 4));
     check(status == 0, 198, b"vm for areas");
     areas(other, second, false);
+
+    // The guest's own memory: tables and code are there, and the kernel finds the instruction that reaches for a device. Without that, no code.
+    for code in [1, 0] {
+        let (status, own, _) = create(creator, with(3, 5));
+        check(status == 0 && syscall5(SYS_VM_MAP, own, lent, AREA, PAGES, code).0 == 0, 199, b"the guest's own memory");
+        if code == 0 {
+            expect(own, &mut answer, PORT_WRITE, 4, 0x16, 1, 200);
+        } else {
+            expect(own, &mut answer, MEMORY_READ, 4, DEVICE, 0, 201);
+            answer.value = 0x99;
+            expect(own, &mut answer, PORT_WRITE, 4, 0x15, 0x99, 202);
+        }
+        check(syscall(SYS_CAP_CLOSE, own, 0, 0).0 == 0, 203, b"close");
+    }
 
     let exit_at = &mut answer;
     expect(vm, exit_at, PORT_WRITE, 4, 0x10, 0x1122_3344, 123);

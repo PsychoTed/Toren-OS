@@ -268,3 +268,57 @@ fn peak_heap_at_mount_with_snapshots() {
     let peak = peak_when_full(20_000, 5000, 7, 20);
     assert!(peak < 1024, "peak heap {peak} KiB");
 }
+
+/// TFS-029: removing a file takes the same memory however large the file is, also when it goes with a
+/// transaction for each step or is made empty instead.
+#[test]
+fn peak_heap_when_a_large_file_goes() {
+    use crate::service::{CHUNK_LOG2, Service};
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let measure = |mib: u64, empty: bool| {
+        let mut disk = Sparse {
+            blocks: 1024 * 1024,
+            data: Default::default(),
+            keeps_data: false,
+        };
+        drop(Service::create(&mut disk, [5; 32], 1).unwrap());
+        let data = vec![0x33; 1 << 20];
+        let (mut fs, _) = tfs::fs::Fs::open(&mut disk, false).unwrap();
+        let vol = fs.volume_by_name(b"home").unwrap().unwrap();
+        let root = tfs::fs::ROOT_OBJ;
+        let file = fs.create_at(vol, root, b"large", Some(CHUNK_LOG2));
+        let file = file.unwrap();
+        for i in 0..mib {
+            fs.write(vol, file, i << 20, &data).unwrap();
+            if i.is_multiple_of(32) {
+                fs.commit().unwrap();
+            }
+        }
+        fs.commit().unwrap();
+        drop(fs);
+        let mut s = Service::mount(&mut disk, 3).unwrap();
+        NOW.store(1 << 30, Ordering::Relaxed);
+        PEAK.store(1 << 30, Ordering::Relaxed);
+        COUNTED.with(|c| c.set(true));
+        let mut out = [0; crate::service::MAX_REPLY];
+        let path = b"/large";
+        let write = [&[0; 8][..], &[6, 0], path, b"x"].concat();
+        let (op, payload) = if empty {
+            (crate::protocol::WRITE, &write[..])
+        } else {
+            (crate::protocol::REMOVE, &path[..])
+        };
+        let access = crate::access::Access::General;
+        assert_eq!(s.handle(access, op, payload, &mut out, 3).0, op);
+        while s.remove_step() {}
+        COUNTED.with(|c| c.set(false));
+        let peak = (PEAK.load(Ordering::Relaxed) - (1 << 30)) / 1024;
+        std::println!("{mib} MiB, emptied: {empty}: peak heap {peak} KiB");
+        peak
+    };
+    for empty in [false, true] {
+        let (small, large) = (measure(128, empty), measure(2048, empty));
+        assert!(large < 4096, "peak heap {large} KiB");
+        assert!(large < small + 1024, "{small} KiB, then {large} KiB");
+    }
+}

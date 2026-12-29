@@ -163,6 +163,7 @@ fn metadata(reply: &[u8]) -> Result<(Node, Metadata), HostError> {
                 (_, links) => links,
             },
             modified,
+            to_read: false,
         },
     ))
 }
@@ -275,7 +276,7 @@ impl<S: Service> Disk<S> {
     fn seen(&self, place: usize, reply: (Node, Metadata)) -> Result<(Node, Metadata), HostError> {
         let (node, mut metadata) = reply;
         if self.places[place].to_read && metadata.kind != Kind::Link {
-            metadata.permissions &= !0o222;
+            metadata.to_read = true;
         }
         Ok((join(place, node)?, metadata))
     }
