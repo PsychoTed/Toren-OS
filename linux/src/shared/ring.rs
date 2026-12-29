@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! A pipe between two processes in memory that both have, so that what they say does not go through the group (ADR-0069).
+//! A pipe between two processes in memory that both have, or inside one, so that what they say does not go through the group (ADR-0069).
 //!
-//! One process writes and one reads. The group starts it and can close it at any time: then nothing moves any more, and it
+//! One process writes and one reads, which can be the same. The group starts it and can close it at any time: then nothing moves any more, and it
 //! takes back what is left. Nobody trusts what the others wrote here.
 
 use alloc::vec::Vec;

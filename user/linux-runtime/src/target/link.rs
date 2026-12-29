@@ -238,7 +238,7 @@ impl Channel for Link {
             got = [caps.next(), caps.next()].map(|cap| cap.map(OwnedHandle::from_received));
         });
         let [memory, other] = got;
-        direct::Shared::new(memory?, other?)
+        direct::Shared::new(memory?, other)
     }
 }
 

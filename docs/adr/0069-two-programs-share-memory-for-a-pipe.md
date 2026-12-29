@@ -73,6 +73,25 @@ Notepad (Wine 9.0) on Toren in QEMU without hardware support, 4 processors, from
 What is left is the kernel for two thirds: each request still wakes the server, and each answer the program. **Not measured on real hardware,** where waking another processor costs much
 less than in QEMU.
 
+## Pipes inside one program (2026-12-29)
+
+The service offers the memory also to one process that has both ends, and to nobody else then. Programs with many threads wake each other through such pipes, and
+Firefox speaks to the desktop through a thread of its own. Each of those bytes went to the service and back while the library's only lock was held, so all other threads waited too.
+
+`linux-speed` on Toren in QEMU without hardware support, 2 processors, the shortest of ten rounds (of five in the last line), run twice:
+
+| | Through the service | In its own memory |
+|---|---|---|
+| A byte through a pipe | 366 and 391 us | 6 and 7 us |
+| There and back between two threads, through a pair of sockets | 1413 and 1421 us | 264 and 286 us |
+| 200 times that, while a third thread looks up 200 files | 355 and 380 ms | 129 and 145 ms |
+
+In Firefox the questions to the service became about half as many while a page loaded. No gain in how often it draws could be shown there: its main thread still waits for the lock about half of the
+time, for what other threads ask. **Not measured on real hardware.**
+
+Nothing in the table of what can go wrong changes: the only one who can write nonsense in that memory is the program that reads it. A confined process still gets none. A process does not wake itself,
+because the library looks at all its threads that sleep after every call.
+
 ## Alternatives considered
 
 - **A kernel call that answers one request and waits for the next.** Saves a call for each message, for everything on Toren. But the four messages for each request and its answer would still be sent.
