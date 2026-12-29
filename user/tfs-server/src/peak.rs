@@ -111,6 +111,8 @@ fn peak_heap() {
 struct Sparse {
     blocks: u64,
     data: std::collections::HashMap<u64, Box<[u8]>>,
+    /// Else it forgets every write of more than one block. Those are never TFS's own nodes.
+    keeps_data: bool,
 }
 
 impl Sparse {
@@ -139,6 +141,9 @@ impl tfs::dev::BlockDevice for Sparse {
     }
     fn write(&mut self, block: u64, buf: &[u8]) -> Result<(), tfs::dev::IoError> {
         tfs::dev::check_range(self.blocks, block, buf.len())?;
+        if !self.keeps_data && buf.len() > 4096 {
+            return Ok(());
+        }
         Self::uncounted(|| {
             for (i, b) in buf.chunks(4096).enumerate() {
                 self.data.insert(block + i as u64, b.into());
@@ -165,6 +170,7 @@ fn peak_heap_disk_pool() {
         let mut disk = Sparse {
             blocks,
             data: Default::default(),
+            keeps_data: true,
         };
         NOW.store(0, Ordering::Relaxed);
         PEAK.store(0, Ordering::Relaxed);
@@ -202,4 +208,62 @@ fn peak_heap_disk_pool() {
         );
         assert!(peak < 8 * 1024 * 1024, "peak heap {peak} bytes");
     }
+}
+
+/// The peak of the heap, in KiB, when a pool of 4 GiB is mounted that has `files` files of `size`
+/// bytes, some `snapshots`, and holes where every `gap`th file was removed.
+fn peak_when_full(files: u64, size: usize, gap: usize, snapshots: u64) -> usize {
+    use tfs::fs::Fs;
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut disk = Sparse {
+        blocks: 1024 * 1024,
+        data: Default::default(),
+        keeps_data: false,
+    };
+    let mut fs = Fs::create(&mut disk, [1; 16], [2; 16], false).unwrap();
+    let vol = fs.create_volume(b"home", [3; 16], [4; 32]).unwrap();
+    let data = vec![0x33; size];
+    let mut made = Vec::new();
+    for i in 1..=files {
+        let file = fs.create_file(vol, None).unwrap();
+        fs.write(vol, file, 0, &data).unwrap();
+        made.push(file);
+        if i.is_multiple_of(1000) {
+            fs.commit().unwrap();
+        }
+        if snapshots > 0 && i.is_multiple_of(files / snapshots) {
+            fs.commit().unwrap();
+            fs.snapshot(vol, format!("{i}").as_bytes()).unwrap();
+        }
+    }
+    fs.commit().unwrap();
+    for file in made.iter().step_by(gap) {
+        fs.remove_object(vol, *file).unwrap();
+    }
+    fs.commit().unwrap();
+    drop(fs);
+    NOW.store(0, Ordering::Relaxed);
+    PEAK.store(0, Ordering::Relaxed);
+    COUNTED.with(|c| c.set(true));
+    let opened = Fs::open(&mut disk, false);
+    COUNTED.with(|c| c.set(false));
+    assert!(opened.is_ok());
+    let peak = PEAK.load(Ordering::Relaxed) / 1024;
+    std::println!("{files} files of {size} bytes: peak heap {peak} KiB at mount");
+    peak
+}
+
+/// What a mount needs hardly grows with what is stored (TFS-028: a disk with 2.5 GB of files
+/// could not be unlocked). These took 2.9 MiB when every extent was in a
+/// list, and now 0.2. Files with holes between them are the worst, since nothing can be joined there.
+#[test]
+fn peak_heap_at_mount_when_full() {
+    let peak = peak_when_full(20_000, 5000, 2, 0);
+    assert!(peak < 1024, "peak heap {peak} KiB");
+}
+
+#[test]
+fn peak_heap_at_mount_with_snapshots() {
+    let peak = peak_when_full(20_000, 5000, 7, 20);
+    assert!(peak < 1024, "peak heap {peak} KiB");
 }
