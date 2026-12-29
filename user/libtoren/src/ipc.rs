@@ -2,7 +2,8 @@
 
 use crate::{Deadline, Error, Handle, OwnedHandle, call, wire::MAX_MESSAGE};
 
-const MAX_CAPS: usize = 4;
+/// The most capabilities in one message.
+pub const MAX_CAPS: usize = 4;
 
 #[repr(C)]
 struct Descriptor {

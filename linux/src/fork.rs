@@ -10,6 +10,7 @@ use crate::namespaces::{Namespaces, wanted};
 use crate::paths::{Found, Location, allowed, resolve};
 use crate::process::{ARGUMENT_SHARE, Contents, Loadable, Texts, joined};
 use crate::signals::{Detail, Info};
+use crate::starters::{self, Starter};
 use crate::{
     Bases, Children, Clock, Errno, ExtendedState, Files, Host, HostError, Image, Kind, LoadError,
     NetSocket, News, Node, Outcome, Process, Processes, Registers, Source, Status, Target,
@@ -519,6 +520,29 @@ impl Process {
         Ok((runnable(&found, self.config.user)?, found.path()))
     }
 
+    /// The program that `starter` starts and its arguments. `None` if there is none: the starter itself says it then.
+    fn started_by(
+        &self,
+        host: &mut impl Host,
+        starter: Starter,
+        args: &[Vec<u8>],
+    ) -> Option<Vec<Vec<u8>>> {
+        let mut program = match starter {
+            Starter::Program(program) => return Some(program),
+            Starter::Browser => {
+                let here = raw::AT_FDCWD as u64;
+                let settings = self.find(host, here, starters::SETTINGS, true).ok()?;
+                let file = settings.existing().ok()?.0;
+                let text = read_part(host, file, 0, starters::MAX_SETTINGS).ok()?;
+                let mut browsers = starters::browsers(&text).into_iter();
+                let there = browsers.find(|path| self.program_file(host, here, path).is_ok())?;
+                alloc::vec![there]
+            }
+        };
+        program.extend(args.iter().skip(1).cloned());
+        Some(program)
+    }
+
     /// `execve` and `execveat`: another program in this one's place. After an error the program
     /// goes on; when the old one is gone and the new one cannot start, it ends.
     pub(crate) fn exec(
@@ -545,6 +569,13 @@ impl Process {
         let mut left = (self.config.stack_size / ARGUMENT_SHARE).saturating_sub(STACK_EXTRA);
         let mut args = self.strings(host, args, &mut left)?;
         let mut env = self.strings(host, env, &mut left)?;
+        if let Some(starter) = starters::starter(&path, &args) {
+            // The same file that `args` begins with from now on.
+            if let Some(program) = self.started_by(host, starter, &args) {
+                args = program;
+                path = args.first().cloned().ok_or(Errno::EINVAL)?;
+            }
+        }
         let mut ends_with_parent = false;
         let helper = (path == bubblewrap::PATH).then_some(&args);
         let helper = helper.and_then(|args| bubblewrap::helper(args, env.clone()));

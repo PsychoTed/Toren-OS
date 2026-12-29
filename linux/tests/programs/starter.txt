@@ -1,0 +1,9 @@
+browser: ["/app/one/one", "--new"]
+/app/bin/zypak-wrapper: Some(0)
+/app/bin/zypak-wrapper.sh: error 2
+/app/bin/cobalt: error 2
+browser: ["/app/one/one", "--new", "page"]
+/app/bin/cobalt: Some(0)
+browser: ["/app/one/one", "--new", "page"]
+/app/bin/cobalt: Some(0)
+/app/bin/cobalt: error 2

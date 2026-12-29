@@ -46,9 +46,10 @@ pub const LOST: u32 = 6;
 /// which can be less than asked for. Empty, and without a capability, if there is none.
 pub const MAP: u32 = 7;
 pub const MAP_REQUEST: usize = 25;
-/// Only from a confined process, and once: the capabilities for the files that it may use (ADR-0063, point 4), one for each of its
-/// folders, instead of those for the folders themselves. The service keeps them in step with what the process holds. Without
-/// capabilities if one is missing.
+/// Only from a confined process: the capabilities for the files that it may use (ADR-0063, point 4), one for each of its
+/// folders, instead of those for the folders themselves. The service keeps them in step with what the process holds. An answer
+/// has as many as fit in a message, and the next request gets the next ones. Without capabilities there are no more, or one
+/// is missing.
 pub const DOOR: u32 = 8;
 /// The memory of a pipe (u64) that an answer offered, and what wakes the process at its other end, as capabilities. Without them
 /// if there is none any more.
@@ -188,10 +189,15 @@ impl Link {
     /// The ways to the files that this process, which is confined, may use.
     fn doors(&mut self) -> Vec<OwnedHandle> {
         let mut doors = Vec::new();
-        self.ask(DOOR, &[], None, |_, caps| {
-            doors.extend(caps.map(OwnedHandle::from_received));
-        });
-        doors
+        loop {
+            let before = doors.len();
+            self.ask(DOOR, &[], None, |_, caps| {
+                doors.extend(caps.map(OwnedHandle::from_received));
+            });
+            if doors.len() == before {
+                return doors;
+            }
+        }
     }
 
     fn lost(&mut self, process: u32) {

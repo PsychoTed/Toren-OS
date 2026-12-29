@@ -13,7 +13,7 @@ pub mod vm;
 pub mod wire;
 
 use core::sync::atomic::AtomicU32;
-pub use ipc::{Endpoint, Message, Notification, ReplyToken};
+pub use ipc::{Endpoint, MAX_CAPS, Message, Notification, ReplyToken};
 #[cfg(any(target_os = "none", toren))]
 pub use sys::relocate;
 pub use sys::{

@@ -135,7 +135,20 @@ pub fn prepare(files: &mut impl Files, random: [u8; 16]) -> Result<(), HostError
         let target = [b"/usr/etc/", &entry.name[..]].concat();
         files.create_link(etc, &entry.name, &target)?;
     }
+    own_folders(files)?;
     downloads(files)
+}
+
+/// The folders of the app's own that [`ENVIRONMENT`] names. Flatpak makes them too, so some programs count on them.
+fn own_folders(files: &mut impl Files) -> Result<(), HostError> {
+    let root = files.root();
+    let Ok((home, _)) = files.lookup(root, HOME.as_bytes()) else {
+        return Ok(());
+    };
+    folder(files, home, b".config", 0o700)?;
+    let local = folder(files, home, b".local", 0o700)?;
+    folder(files, local, b"share", 0o700)?;
+    folder(files, local, b"state", 0o700).map(drop)
 }
 
 /// What the app fetches goes to the user's Downloads, if it has a folder there.
@@ -249,6 +262,31 @@ mod tests {
         files.remove(root, &place[1..]).unwrap();
         downloads(&mut files).unwrap();
         assert!(files.lookup(home, name).is_err());
+    }
+
+    #[test]
+    fn the_folders_in_the_environment_are_there() {
+        let mut files = Tree::new(|| 0);
+        let root = files.root();
+        own_folders(&mut files).unwrap();
+        assert!(files.lookup(root, b"home").is_err());
+        files.create(root, b"home", Kind::Folder, 0o755).unwrap();
+        for _ in 0..2 {
+            own_folders(&mut files).unwrap();
+        }
+        let named = ENVIRONMENT.iter().filter_map(|line| {
+            let place = line.iter().position(|byte| *byte == b'=')? + 1;
+            line[place..].strip_prefix(b"/home/")
+        });
+        let mut count = 0;
+        for path in named {
+            let mut folder = files.lookup(root, b"home").unwrap().0;
+            for name in path.split(|byte| *byte == b'/') {
+                folder = files.lookup(folder, name).unwrap().0;
+            }
+            count += 1;
+        }
+        assert_eq!(count, 3);
     }
 
     #[test]
