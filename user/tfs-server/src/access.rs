@@ -6,7 +6,8 @@
 //! - `tfs-settings`, for `settings-server` alone: only the settings directories;
 //! - `tfs-secrets`, for `vm-host` alone: only [`SECRETS_ROOT`] (ADR-0048);
 //! - `tfs-apps`, for the worker that starts installed apps from the desktop (ADR-0065): it reads
-//!   [`INSTALLED_ROOT`] and makes and opens the apps' own folders in [`LINUX_APPS_ROOT`].
+//!   [`INSTALLED_ROOT`], makes and opens the apps' own folders in [`LINUX_APPS_ROOT`], and keeps what the user lets each
+//!   do ([`RIGHTS`]).
 //!
 //! The powerbox's own sender on `tfs-powerbox` (badge 0, ADR-0037) is an ordinary client that
 //! may also use the powerbox's private directory ([`POWERBOX_ROOT`]), where it keeps the grants
@@ -20,9 +21,11 @@
 //! exactly one parent, so a path that resolves at all names the same object as its normalized
 //! form; one that does not resolve fails in TFS anyway.
 
-use crate::protocol::{CLEAR, DISKS, ERR_DENIED, LIST, MKDIR, READ, REMOVE, TREE, TREE_TO_READ};
 #[cfg(test)]
-use crate::protocol::{RENAME, WRITE};
+use crate::protocol::RENAME;
+use crate::protocol::{
+    CLEAR, DISKS, ERR_DENIED, LIST, MKDIR, READ, REMOVE, TREE, TREE_TO_READ, WRITE,
+};
 
 /// The settings directories. Only `settings-server` reads or writes in them, and only there.
 /// `/user/settings` holds the one user's settings until there are user accounts (ADR-0028 puts
@@ -69,6 +72,16 @@ pub const LOOSE: &[u8] = b".files";
 
 /// The name in [`WINDOWS_APPS_ROOT`] of what is left of the programs that the user removed, with a folder for each.
 pub const REMOVED: &[u8] = b".old";
+
+/// The file in an app's folder in [`LINUX_APPS_ROOT`] or [`WINDOWS_APPS_ROOT`] with what the user lets it do (ADR-0065
+/// section 10). The app itself gets only folders beside it.
+pub const RIGHTS: &[u8] = b"rights";
+
+/// The user's folder for what comes from the internet, with one in it for each app that asks for it.
+pub const DOWNLOADS_ROOT: &[u8] = b"/user/Downloads";
+
+/// The name in [`LINUX_APPS_ROOT`] of the folder that says which app has which one in [`DOWNLOADS_ROOT`].
+pub const OWNERS: &[u8] = b".downloads";
 
 /// Installed programs (ADR-0065). Whoever installs has the whole folder as a tree, and only one at a time does.
 pub const INSTALLED_ROOT: &[u8] = b"/apps";
@@ -229,7 +242,9 @@ pub fn hidden(access: Access, path: &[u8]) -> Option<&'static [u8]> {
 /// May a request `op` on `path` come through `tfs-apps`? It reads the installed programs, of which it
 /// can hand on a folder that nobody changes, and hands on the folder of one app in
 /// [`LINUX_APPS_ROOT`], which it can make. It keeps the Windows programs in [`WINDOWS_APPS_ROOT`] itself, since
-/// nothing installs them for it, and so has that as a whole. It can clear one of those in [`LOOSE`] or [`REMOVED`].
+/// nothing installs them for it, and so has that as a whole. It can clear one of those in [`LOOSE`] or [`REMOVED`]. What the
+/// user lets an app do is in the file [`RIGHTS`] beside the app's own folders, for the worker to read and to write. It makes and
+/// hands on one of the folders in [`DOWNLOADS_ROOT`], after a look in [`OWNERS`].
 fn check_apps(op: u32, path: &[u8]) -> Option<bool> {
     let (path, len) = parts(path)?;
     let path = &path[..len];
@@ -244,14 +259,22 @@ fn check_apps(op: u32, path: &[u8]) -> Option<bool> {
     let (windows, windows_len) = parts(WINDOWS_APPS_ROOT)?;
     let in_windows = path.strip_prefix(&windows[..windows_len]);
     let windows = in_windows.is_some();
+    let (downloads, downloads_len) = parts(DOWNLOADS_ROOT)?;
+    let in_downloads = path.strip_prefix(&downloads[..downloads_len]);
+    let one_download = matches!(in_downloads, Some([_]));
+    let is_owner = matches!(path.strip_prefix(own), Some([OWNERS, _, _]));
+    // None of the other folders there.
+    let is_rights =
+        |path: Option<&[&[u8]]>| matches!(path, Some([app, RIGHTS]) if !app.starts_with(b"."));
     Some(match op {
+        READ | WRITE => is_rights(path.strip_prefix(own)) || is_rights(in_windows),
         CLEAR => {
             one_app && matches!(path[own_len..], [LOOSE, _])
                 || matches!(in_windows, Some([REMOVED, _]))
         }
-        MKDIR => one_app || above || windows,
-        TREE => one_app || windows,
-        TREE_TO_READ => windows,
+        MKDIR => one_app || above || windows || in_downloads.is_some_and(|path| path.len() < 2),
+        TREE => one_app || windows || one_download,
+        TREE_TO_READ => windows || one_download || is_owner,
         _ => false,
     })
 }
@@ -545,6 +568,53 @@ mod tests {
             assert!(tree(TREE, path) && tree(TREE_TO_READ, path), "{path:?}");
         }
         assert!(!tree(TREE, b"/user/apps/windows/../toren"));
+        // What the user lets an app do, in one file of each.
+        for (path, fits) in [
+            (&b"/user/apps/linux/org.kde.kmines/rights"[..], true),
+            (b"/user/apps/windows/npp/rights", true),
+            (b"/user/apps/linux/rights", false),
+            (b"/user/apps/linux/org.kde.kmines/data/rights", false),
+            (b"/user/apps/linux/org.kde.kmines/rights/x", false),
+            (b"/user/apps/linux/.files/rights", false),
+            (b"/user/apps/windows/.old/rights", false),
+            (b"/user/apps/toren/rights", false),
+            (b"/user/rights", false),
+        ] {
+            for op in [READ, WRITE] {
+                assert_eq!(ok(Access::Apps, op, &[path]), fits, "op {op} {path:?}");
+            }
+            for op in [REMOVE, LIST] {
+                assert!(!ok(Access::Apps, op, &[path]), "op {op} {path:?}");
+            }
+        }
+        // One folder in the user's Downloads, and whose it is. Not Downloads itself, nor a part of what is in it.
+        for (path, fits) in [
+            (&b"/user/Downloads/Firefox"[..], true),
+            (b"/user/Downloads", false),
+            (b"/user/Downloads/Firefox/page", false),
+            (b"/user/Documents/Firefox", false),
+        ] {
+            assert_eq!(
+                (tree(TREE, path), tree(TREE_TO_READ, path)),
+                (fits, fits),
+                "{path:?}"
+            );
+            for op in [LIST, READ, WRITE, REMOVE, CLEAR] {
+                assert!(!ok(Access::Apps, op, &[path]), "op {op} {path:?}");
+            }
+        }
+        for (path, fits) in [
+            (&b"/user/Downloads"[..], true),
+            (b"/user/Downloads/Firefox", true),
+            (b"/user/Downloads/Firefox/page", false),
+            (b"/user/Documents", false),
+        ] {
+            assert_eq!(ok(Access::Apps, MKDIR, &[path]), fits, "{path:?}");
+        }
+        assert!(tree(
+            TREE_TO_READ,
+            b"/user/apps/linux/.downloads/Firefox/org.mozilla.firefox"
+        ));
         // Cleared are only the folders of programs that are not installed or that were removed, and by nobody else.
         let loose = &b"/user/apps/linux/.files/0"[..];
         assert!(ok(Access::Apps, CLEAR, &[loose]) && tree(TREE, loose));

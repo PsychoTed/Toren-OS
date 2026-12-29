@@ -180,7 +180,7 @@ mod target {
     use super::launch_focus::{CommandWindows, LaunchFocus};
     use super::launch_worker::Worker;
     use super::launcher::{Menu, MenuAction};
-    use super::picker::Step;
+    use super::picker::{Page, PageApp, Step};
     use super::pixels::{BYTES, DAMAGE, Pixels, ROW};
     use super::placement::{Action, Frame, HEIGHT, Placement, Point, Refit, Side, TITLE, WIDTH};
     use super::pointer::{At, Deliveries};
@@ -636,7 +636,8 @@ mod target {
         super::theme::start(settings, notification);
         if let Some(m) = pixels.managed.as_mut() {
             m.desktop.sync_dock(&m.layout);
-            m.desktop.sync_chip(&m.layout);
+            // No installed app has a window yet.
+            m.desktop.sync_chip(&m.layout, |_| None);
         }
         let mut worker =
             launcher.and_then(|endpoint| match Worker::start(endpoint, notification) {
@@ -762,7 +763,15 @@ mod target {
                     managed.watch_front(trusted.get())?;
                 }
                 if !trusted.get() {
-                    opened = serve_powerbox(&mut link, slots, compositor, pixels, notification)?;
+                    let installed = installed.as_mut();
+                    opened = serve_powerbox(
+                        &mut link,
+                        slots,
+                        compositor,
+                        pixels,
+                        installed,
+                        notification,
+                    )?;
                 }
                 let title_deadline = if trusted.get() {
                     None
@@ -868,7 +877,15 @@ mod target {
                     result => result?,
                 } | opened;
                 if bits & POWERBOX_READY != 0 && !trusted.get() {
-                    bits |= serve_powerbox(&mut link, slots, compositor, pixels, notification)?;
+                    let installed = installed.as_mut();
+                    bits |= serve_powerbox(
+                        &mut link,
+                        slots,
+                        compositor,
+                        pixels,
+                        installed,
+                        notification,
+                    )?;
                 }
                 // Calls that arrived behind the secure attention view are answered after it.
                 if !trusted.get()
@@ -1273,18 +1290,29 @@ mod target {
                                             // page would stack on it.
                                             if let Some(Click::Permissions(slot)) = click
                                                 && managed.layout.dialog_of(slot).is_none()
-                                                && let Some(app) = slots[slot]
+                                            {
+                                                // An installed app has an identity too,
+                                                // for its picks, without a name in it.
+                                                let (id, _) = managed.installed_app(slot);
+                                                if !id.is_empty() {
+                                                    // The page opens when it is known what
+                                                    // the app may do.
+                                                    if let Some(installed) = installed.as_mut() {
+                                                        installed.look_rights(id, slot)?;
+                                                    }
+                                                } else if let Some(app) = slots[slot]
                                                     .as_ref()
                                                     .and_then(|c| c.client.app())
-                                            {
-                                                compositor.picker().request_page(
-                                                    super::picker::Page {
-                                                        id: app.id,
-                                                        label: app.label,
-                                                        grants: app.grants,
+                                                {
+                                                    compositor.picker().request_page(Page {
+                                                        app: PageApp::Own {
+                                                            id: app.id,
+                                                            label: app.label,
+                                                            grants: app.grants,
+                                                        },
                                                         parent: Some(slot as u64),
-                                                    },
-                                                );
+                                                    });
+                                                }
                                             }
                                             // The numbers open Performance, or show
                                             // the window it has.
@@ -1541,10 +1569,12 @@ mod target {
                         if let Some(MenuAction::Permissions { index }) = menu_action
                             && let Some(app) = super::apps::APPS.get(index as usize)
                         {
-                            compositor.picker().request_page(super::picker::Page {
-                                id: app.id,
-                                label: app.label,
-                                grants: app.grants,
+                            compositor.picker().request_page(Page {
+                                app: PageApp::Own {
+                                    id: app.id,
+                                    label: app.label,
+                                    grants: app.grants,
+                                },
                                 parent: None,
                             });
                         }
@@ -1895,6 +1925,25 @@ mod target {
                             }
                         }
                         Some(InstalledDone::Forgotten) => {}
+                        Some(InstalledDone::Rights(id, slot)) => {
+                            let managed = pixels.managed.as_deref();
+                            let still = managed.is_some_and(|managed| {
+                                managed.installed_app(slot).0 == id.as_str()
+                            });
+                            compositor.picker().request_page(Page {
+                                app: PageApp::Installed(id),
+                                parent: still.then_some(slot as u64),
+                            });
+                            // The next pass opens it.
+                            notification.signal(INPUT_READY)?;
+                        }
+                        Some(InstalledDone::NotChanged(id)) => {
+                            let managed = pixels.managed.as_deref();
+                            let name = managed.map_or("", |own| own.named_app(id.as_str()).1);
+                            let name = Name::clean(name).unwrap_or(Name::EMPTY);
+                            let paint = !trusted.get();
+                            pixels.notify("app-rights-not-changed", name.as_str(), paint)?;
+                        }
                         Some(InstalledDone::Start(outcome, name)) => {
                             compositor.picker().set_can_start(true);
                             if installed.called.as_str().starts_with(WINDOWS_ID) {
@@ -2254,10 +2303,11 @@ mod target {
         slots: &mut [Option<Connection>],
         compositor: &mut Compositor<OwnedHandle>,
         pixels: &mut NativePixels<'_>,
+        mut installed: Option<&mut InstalledWorker>,
         notification: Notification,
     ) -> Result<u64, Error> {
         use toren_gui_proto::powerbox::{
-            AppInfo, Event, Failure, Job, Request, app_label, encode_answer,
+            AppInfo, Event, Failure, Job, Request, app_label, encode_answer, encode_rights,
         };
         while let Some(closing) = compositor.picker().take_closing() {
             let slot = closing.dialog as usize;
@@ -2329,6 +2379,25 @@ mod target {
                     continue;
                 }
                 Ok(Request::Next | Request::WaitGone) => Err(Failure::Malformed),
+                Ok(Request::Rights { id }) => {
+                    match installed.as_ref().and_then(|own| own.rights(id)) {
+                        Some(rights) => {
+                            let mut reply = Message::new(storage)?;
+                            let len = encode_rights(rights, reply.buffer_mut());
+                            reply.set_len(len.map_err(|_| Error::InvalidArgument)?)?;
+                            let _ = token.reply(reply);
+                            continue;
+                        }
+                        None => Err(Failure::Unknown),
+                    }
+                }
+                Ok(Request::SetRights { id, has }) => {
+                    let taken = installed.as_mut().map(|own| own.set_rights(id, has));
+                    match taken.transpose()? {
+                        Some(true) => Ok(()),
+                        _ => Err(Failure::Busy),
+                    }
+                }
                 Ok(Request::Chosen { serial, kind, name }) => match handle {
                     Some(handle) => {
                         #[cfg(feature = "test-powerbox")]
@@ -2381,10 +2450,12 @@ mod target {
                             picker.stage_texts(&toren_gui_proto::PickTexts::NONE);
                             picker.start(99, app, toren_gui_proto::PickRequest::recent_files());
                         } else if serial == 3 {
-                            picker.request_page(super::picker::Page {
-                                id: app.id,
-                                label: app.label,
-                                grants: app.grants,
+                            picker.request_page(Page {
+                                app: PageApp::Own {
+                                    id: app.id,
+                                    label: app.label,
+                                    grants: app.grants,
+                                },
                                 parent: None,
                             });
                             picker.app_exited(app.instance);
@@ -2477,12 +2548,24 @@ mod target {
                 })
                 .encode(message.buffer_mut())
             }
-            (None, Some(page)) => Event::Page(AppInfo {
-                id: page.id,
-                label: app_label(super::i18n::text(page.label)),
-                grants: page.grants,
-            })
-            .encode(message.buffer_mut()),
+            (None, Some(page)) => {
+                let (id, label, grants) = match (&page.app, pixels.managed.as_ref()) {
+                    (PageApp::Own { id, label, grants }, _) => {
+                        (*id, super::i18n::text(label), *grants)
+                    }
+                    (PageApp::Installed(id), Some(managed)) => {
+                        let (id, label) = managed.named_app(id.as_str());
+                        (id, label, 0)
+                    }
+                    (PageApp::Installed(_), None) => return Ok(0),
+                };
+                Event::Page(AppInfo {
+                    id,
+                    label: app_label(label),
+                    grants,
+                })
+                .encode(message.buffer_mut())
+            }
             (None, None) => return Ok(0),
         };
         let len = match len {
@@ -3846,6 +3929,15 @@ mod target {
         volume_drawn: Option<Rect>,
     }
 
+    /// What the installed app is called.
+    fn app_name<'a>(apps: Option<&'a super::installed::List>, id: &'a str) -> &'a str {
+        // One that was removed runs on, but is not in the menu any more. A Windows program without an installer never was: it
+        // is called as its file was.
+        let name = apps.and_then(|apps| Some(apps.name(apps.find(id)?)));
+        let own = id.strip_prefix(toren_gui_proto::installed::WINDOWS);
+        name.or(own).unwrap_or(id)
+    }
+
     impl Managed {
         /// The topmost window of the app with this launch index, or the slot
         /// where it is starting.
@@ -3862,12 +3954,7 @@ mod target {
         }
 
         fn named_app<'a>(&'a self, id: &'a str) -> (&'a str, &'a str) {
-            let apps = self.menu.as_ref().map(|menu| menu.apps);
-            // One that was removed runs on, but is not in the menu any more. A Windows program without an installer never was: it
-            // is called as its file was.
-            let name = apps.and_then(|apps| Some(apps.name(apps.find(id)?)));
-            let own = id.strip_prefix(toren_gui_proto::installed::WINDOWS);
-            (id, name.or(own).unwrap_or(id))
+            (id, app_name(self.menu.as_ref().map(|menu| menu.apps), id))
         }
 
         /// Give the windows of installed apps their icons in the dock. True: some got one.
@@ -4913,7 +5000,14 @@ mod target {
                 return Ok(());
             };
             let dock = managed.desktop.sync_dock(&managed.layout);
-            let [old, new] = managed.desktop.sync_chip(&managed.layout);
+            let menu = managed.menu.as_ref();
+            let started = &managed.started;
+            let name = |slot| {
+                let id = started.app(slot).filter(|id| id.contains('.'))?;
+                let name = app_name(menu.map(|menu| menu.apps), id);
+                Name::clean(super::app_chip::short(name))
+            };
+            let [old, new] = managed.desktop.sync_chip(&managed.layout, name);
             for rect in [dock, old, new].into_iter().flatten() {
                 self.repaint_managed(rect)?;
             }

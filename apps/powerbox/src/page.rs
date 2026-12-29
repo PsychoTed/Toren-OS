@@ -10,6 +10,9 @@
 //! the app a folder ahead of time through the same dialog, and "Remove
 //! all". Every change takes effect at once through revocation.
 //!
+//! An installed app (ADR-0065) has switches for the internet, the home network and sound too, for as much of that as it asks for.
+//! It gets files only when the user picks them, so there is no "Add folder..." for it.
+//!
 //! The work behind the buttons goes through [`Grants`], so the tests run
 //! the page on fakes. Keyboard: Up/Down select a grant, Delete removes it,
 //! Esc closes.
@@ -26,6 +29,8 @@ use toren_gui::app::{
     WindowSpec, button, checkbox, column, every, label, row,
 };
 use toren_gui_proto::PickRequest;
+use toren_gui_proto::installed::rights;
+use toren_gui_proto::powerbox::AppInfo;
 
 /// Launch grant bits from `app.conf` (docs/ABI.md, "Session launcher").
 pub const GRANT_FILES: u32 = 1 << 2;
@@ -35,6 +40,8 @@ pub const GRANT_FILES_RW: u32 = 1 << 3;
 pub const GRANT_HOME: u32 = 1 << 31;
 /// Grants shown at once; the selection scrolls over the rest.
 const ROWS: usize = 6;
+/// Fewer when there are switches for more than files.
+const ROWS_INSTALLED: usize = 3;
 /// How often the page looks for grants that came or went meanwhile (an
 /// app that exited, a pick in another window).
 const REFRESH: Duration = Duration::from_secs(1);
@@ -45,6 +52,8 @@ pub enum PageMsg {
     Files,
     /// The "may change files and folders" switch.
     Write,
+    /// One of the [`rights`], on or off.
+    Right(u8),
     Select(usize),
     Move(isize),
     Remove,
@@ -80,6 +89,10 @@ pub trait Grants {
     fn remove_all(&mut self, app: &str);
     /// Keep a folder for the app, picked on this page.
     fn add_folder(&mut self, app: &str, path: &[u8], write: bool) -> Result<(), ()>;
+    /// What an installed app asks for, and what it has of that ([`rights`]). `None`: nobody knows.
+    fn rights(&self, app: &str) -> Option<[u8; 2]>;
+    /// From now on it has this.
+    fn set_rights(&mut self, app: &str, has: u8) -> Result<(), ()>;
 }
 
 impl<T: Grants + ?Sized> Grants for &mut T {
@@ -101,6 +114,12 @@ impl<T: Grants + ?Sized> Grants for &mut T {
     fn add_folder(&mut self, app: &str, path: &[u8], write: bool) -> Result<(), ()> {
         (**self).add_folder(app, path, write)
     }
+    fn rights(&self, app: &str) -> Option<[u8; 2]> {
+        (**self).rights(app)
+    }
+    fn set_rights(&mut self, app: &str, has: u8) -> Result<(), ()> {
+        (**self).set_rights(app, has)
+    }
 }
 
 pub struct Page<G, F> {
@@ -110,6 +129,9 @@ pub struct Page<G, F> {
     label: String,
     /// The manifest's grant bits.
     declared: u32,
+    installed: bool,
+    /// As [`Grants::rights`].
+    rights: Option<[u8; 2]>,
     selected: Option<usize>,
     /// "Add folder...": the folder dialog shown in the page's window.
     dialog: Option<Dialog<F>>,
@@ -117,8 +139,16 @@ pub struct Page<G, F> {
 }
 
 impl<G: Grants, F: Folders + Clone> Page<G, F> {
-    pub fn new(grants: G, folders: F, app: &str, label: &str, declared: u32) -> Self {
+    pub fn new(grants: G, folders: F, info: &AppInfo<'_>) -> Self {
+        let &AppInfo {
+            id: app,
+            label,
+            grants: declared,
+        } = info;
+        let installed = info.is_installed();
         Self {
+            rights: installed.then(|| grants.rights(app)).flatten(),
+            installed,
             grants,
             folders,
             app: String::from(app),
@@ -152,6 +182,15 @@ impl<G: Grants, F: Folders + Clone> Page<G, F> {
         match message {
             PageMsg::Files => self.grants.set_switches(&self.app, !files_off, write_off),
             PageMsg::Write => self.grants.set_switches(&self.app, files_off, !write_off),
+            PageMsg::Right(right) => {
+                if let Some([_, has]) = self.rights {
+                    let changed = self.grants.set_rights(&self.app, has ^ right);
+                    if changed.is_err() {
+                        self.error = Some(ids::PAGE_ERROR_RIGHTS);
+                    }
+                    self.look();
+                }
+            }
             PageMsg::Select(index) => self.selected = Some(index),
             PageMsg::Move(delta) => {
                 if !rows.is_empty() {
@@ -184,10 +223,17 @@ impl<G: Grants, F: Folders + Clone> Page<G, F> {
                     Offer::Nothing,
                 ));
             }
-            PageMsg::Refresh => {}
+            PageMsg::Refresh => self.look(),
             PageMsg::Close => return Task::Close,
         }
         Task::None
+    }
+
+    /// See what an installed app may do now. If nobody can tell, it is as it was.
+    fn look(&mut self) {
+        if self.installed {
+            self.rights = self.grants.rights(&self.app).or(self.rights);
+        }
     }
 
     /// The folder dialog finished: keep what the user chose.
@@ -276,14 +322,36 @@ impl<G: Grants, F: Folders + Clone> App for Page<G, F> {
             label(Text::id(ids::PAGE_INTRO).with("app", visible(&self.label))).align(Align::Start),
         ];
         let page = |m| Msg::Page(m);
-        if self.declared & GRANT_FILES != 0 {
+        if let Some([asks, has]) = self.rights {
+            for (right, text, id) in [
+                (rights::INTERNET, ids::PAGE_INTERNET, "internet"),
+                (rights::HOME, ids::PAGE_NETWORK, "network"),
+                (rights::SOUND, ids::PAGE_SOUND, "sound"),
+            ] {
+                if asks & right != 0 {
+                    items.push(
+                        checkbox(Text::id(text), has & right != 0)
+                            .on_press(page(PageMsg::Right(right)))
+                            .id(id),
+                    );
+                }
+            }
+        }
+        if self.installed {
+            items.push(
+                label(Text::id(ids::PAGE_NO_CAMERA))
+                    .align(Align::Start)
+                    .color(Role::TextDim),
+            );
+        }
+        if self.installed || self.declared & GRANT_FILES != 0 {
             items.push(
                 checkbox(Text::id(ids::PAGE_FILES), !files_off)
                     .on_press(page(PageMsg::Files))
                     .id("files"),
             );
         }
-        if self.declared & GRANT_FILES_RW != 0 {
+        if self.installed || self.declared & GRANT_FILES_RW != 0 {
             items.push(
                 checkbox(Text::id(ids::PAGE_WRITE), !write_off)
                     .on_press(page(PageMsg::Write))
@@ -302,23 +370,24 @@ impl<G: Grants, F: Folders + Clone> App for Page<G, F> {
                     .id("write"),
             );
         }
-        if self.declared & (GRANT_FILES | GRANT_FILES_RW | GRANT_HOME) == 0 {
+        if !self.installed && self.declared & (GRANT_FILES | GRANT_FILES_RW | GRANT_HOME) == 0 {
             items.push(label(Text::id(ids::PAGE_NOTHING_DECLARED)).color(Role::TextDim));
         }
         items.push(label(Text::id(ids::PAGE_GRANTED)).align(Align::Start));
         let rows = self.rows();
         let selected = self.selected.filter(|&i| i < rows.len());
         let mut list = Vec::new();
+        let most = if self.installed { ROWS_INSTALLED } else { ROWS };
         let first = selected
             .unwrap_or(0)
-            .saturating_sub(ROWS / 2)
-            .min(rows.len().saturating_sub(ROWS));
+            .saturating_sub(most / 2)
+            .min(rows.len().saturating_sub(most));
         if first > 0 {
             list.push(
                 label(Text::id(ids::MORE_ABOVE).with("count", first as i64)).color(Role::TextDim),
             );
         }
-        for (index, row) in rows.iter().enumerate().skip(first).take(ROWS) {
+        for (index, row) in rows.iter().enumerate().skip(first).take(most) {
             list.push(
                 button(Self::row_text(row))
                     .on_press(page(PageMsg::Select(index)))
@@ -326,7 +395,7 @@ impl<G: Grants, F: Folders + Clone> App for Page<G, F> {
                     .selected(selected == Some(index)),
             );
         }
-        let below = rows.len().saturating_sub(first + ROWS);
+        let below = rows.len().saturating_sub(first + most);
         if below > 0 {
             list.push(
                 label(Text::id(ids::MORE_BELOW).with("count", below as i64)).color(Role::TextDim),
@@ -357,7 +426,11 @@ impl<G: Grants, F: Folders + Clone> App for Page<G, F> {
         } else {
             all.on_press(page(PageMsg::RemoveAll))
         };
-        items.push(row(vec![remove, add.id("add"), all]).spacing(8));
+        let buttons = match self.installed {
+            true => vec![remove, all],
+            false => vec![remove, add.id("add"), all],
+        };
+        items.push(row(buttons).spacing(8));
         items.push(
             button(Text::id(ids::PAGE_CLOSE))
                 .on_press(page(PageMsg::Close))

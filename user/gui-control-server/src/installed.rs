@@ -181,10 +181,16 @@ fn name_in<'a>(text: &'a [u8; TEXT], app: &App) -> &'a str {
 }
 
 /// An app's id.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub struct AppId {
     bytes: [u8; ID],
     len: u8,
+}
+
+impl core::fmt::Debug for AppId {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.as_str().fmt(f)
+    }
 }
 
 impl AppId {

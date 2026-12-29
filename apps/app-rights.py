@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""Boot the ISO with an installed Linux app, and change what it may do on its permissions page while it runs
+(ADR-0065, section 10).
+
+Needs an ISO built with `make iso USER_FEATURES=gui-control-server/test-menu-trace APP_FEATURES=powerbox/test-trace`.
+The app (linux/tests/programs/rights.rs) has a window and all the time tries to reach two servers, which are this script
+(own_network.py): 192.0.2.7 counts as the internet, and 10.0.2.2 is an address of a home network.
+
+1. At its first start the app reaches the internet and not the home network.
+2. The padlock beside the dock opens its page, which has a switch for each. Without the internet the app loses the connection
+   it has and gets no new one, and with the home network it reaches that. None of it needs a new start.
+3. After a restart of Toren the app starts with what the user chose. The internet comes back with its switch.
+
+Usage: app-rights.py ISO [PICTURE]
+"""
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path[:0] = [str(ROOT / "apps")]
+from own_network import INSIDE, in_own_network  # noqa: E402
+from toren_qemu import Toren  # noqa: E402
+
+NETWORK = ("-device", "qemu-xhci,id=xhci", "-netdev", "user,id=net0", "-device", "usb-net,netdev=net0,bus=xhci.0")
+APP = "org.example.rights"
+INTERNET, HOME = "May use the internet", "May reach other devices on your home network"
+METADATA = f"""[Application]
+name={APP}
+runtime=org.example.Platform/x86_64/1
+command=rights
+
+[Context]
+shared=network;
+sockets=wayland;pulseaudio;
+filesystems=xdg-download;
+"""
+
+
+def make_disk(folder):
+    """A disk with the app on it, as the library leaves it."""
+    apps, empty, pool = folder / "apps", folder / "empty", folder / "pool.raw"
+    app = apps / "linux" / APP / "1"
+    (app / "files/bin").mkdir(parents=True)
+    (apps / "runtimes/org.example.Platform/1/1/files").mkdir(parents=True)
+    empty.mkdir()
+    (app / "metadata").write_text(METADATA)
+    for program in ("rights", "window"):
+        subprocess.run(["rustc", "--edition=2024", "-O", "--target", "x86_64-unknown-linux-musl", "-C", "strip=symbols",
+                        "-o", app / "files/bin" / program, ROOT / f"linux/tests/programs/{program}.rs"], check=True)
+    own = {"TFS_LINUX_APPS": apps, "TFS_LINUX_FOLDER": empty, "TFS_LINUX_POOL": pool, "TFS_LINUX_BLOCKS": "32768"}
+    subprocess.run(["cargo", "test", "--locked", "--quiet", "--release", "--manifest-path", ROOT / "user/Cargo.toml",
+                    "-p", "tfs-server", "write_linux_test_pool", "--", "--ignored"],
+                   env=os.environ | {name: str(value) for name, value in own.items()}, check=True,
+                   stdout=subprocess.DEVNULL)
+    disk = folder / "disk.raw"
+    subprocess.run([sys.executable, "-I", ROOT / "tests/gpt_disk.py", "sealed", disk, pool], check=True)
+    pool.unlink()
+    return disk
+
+
+class Quiet(BaseHTTPRequestHandler):
+    """Keeps a connection, and says nothing on it."""
+
+    def log_message(self, *_):
+        pass
+
+
+class Session:
+    def __init__(self, toren):
+        self.toren = toren
+        toren.wait_serial(b"net-service: online as", 120)
+        toren.shell("session --desktop gui-control-server")
+        toren.wait_serial(b"gui-launcher: ready", 90)
+        # The menu opens on the terminal. The installed apps are the group below, and this is the only one.
+        for key in ("meta_l", "left", "down", "right"):
+            mark = len(toren.transcript)
+            toren.key(key)
+            toren.wait_menu(after=mark)
+        assert toren.menu_line().endswith(f"app:{APP}"), toren.menu_line()
+        self.mark = len(toren.transcript)
+        toren.key("ret")
+        toren.app = "powerbox"
+
+    def says(self, *lines, timeout=60):
+        """Wait until the app has said all of it since the last call."""
+        until = time.monotonic() + timeout
+        wanted = [f"rights: {line}".encode() for line in lines]
+        while not all(line in (new := self.toren.transcript[self.mark:]) for line in wanted):
+            assert b"an installed app did not start" not in new
+            if time.monotonic() > until:
+                raise TimeoutError(f"the app did not say {lines}")
+            self.toren.pump()
+
+    def open_page(self):
+        """By the padlock."""
+        toren, until = self.toren, time.monotonic() + 60
+        while not (found := [line.split() for line in bytes(toren.transcript[self.mark:]).split(b"\n")[:-1]
+                             if line.startswith(b"gui-permissions: ") and b"none" not in line]):
+            assert time.monotonic() < until, "no padlock for the app"
+            toren.pump()
+        x, y = map(int, found[-1][1:3])
+        toren.home()
+        toren.move(x, y)
+        mark = len(toren.transcript)
+        toren.button(True)
+        toren.button(False)
+        nodes = toren.wait(lambda nodes: any(n.name == INTERNET for n in nodes), after=mark)
+        # A new system dialog hears nothing at first (GUI-171).
+        time.sleep(1)
+        return nodes
+
+    def has(self, name):
+        node = next(n for n in self.toren.tree() if n.name == name and n.role != "Label")
+        return "checked" in node.flags
+
+    def turn(self, name, on):
+        """With the keyboard. Then the switch has the new state."""
+        toren = self.toren
+        assert self.has(name) != on, f"{name} is {'on' if on else 'off'} already"
+        for _ in range(20):
+            before = toren.focused()
+            if before and before.name == name:
+                break
+            toren.key("tab")
+            toren.wait(lambda _, before=before: (now := toren.focused()) and now != before)
+        self.mark = len(toren.transcript)
+        toren.key("spc")
+        toren.wait(lambda _: self.has(name) == on)
+
+
+def check(iso, disk, picture=None):
+    server = ThreadingHTTPServer(("0.0.0.0", 80), Quiet)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    with Toren(iso, disk=disk, devices=NETWORK) as toren:
+        app = Session(toren)
+        app.says("internet yes", "home no")
+        print("app rights: at first the internet, and not the home network")
+        app.open_page()
+        assert app.has(INTERNET) and not app.has(HOME)
+        app.turn(INTERNET, False)
+        app.says("internet lost", "internet no")
+        print("app rights: without the internet the app loses its connection at once")
+        app.turn(HOME, True)
+        app.says("home yes")
+        print("app rights: with the home network the app reaches it at once")
+        if picture:
+            toren.qmp("screendump", {"filename": os.path.abspath(picture), "format": "png"})
+        # The disk has it before QEMU is stopped.
+        toren.shell("sync")
+        time.sleep(3)
+    with Toren(iso, disk=disk, devices=NETWORK) as toren:
+        app = Session(toren)
+        app.says("internet no", "home yes")
+        app.open_page()
+        assert app.has(HOME) and not app.has(INTERNET)
+        print("app rights: a new start of Toren keeps what the user chose")
+        app.turn(INTERNET, True)
+        app.says("internet yes")
+        print("app rights: the internet comes back at once")
+
+
+def main():
+    if sys.argv[1:2] == [INSIDE]:
+        return in_own_network(check)
+    if len(sys.argv) not in (2, 3):
+        sys.exit(__doc__)
+    folder = Path(tempfile.mkdtemp(prefix="toren-app-rights-"))
+    try:
+        sys.argv.insert(2, str(make_disk(folder)))
+        return in_own_network(check)
+    finally:
+        shutil.rmtree(folder)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

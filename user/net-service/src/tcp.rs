@@ -64,6 +64,8 @@ struct Connection {
     backlog: usize,
     /// Came in through that one, and is not accepted yet.
     listener: Option<usize>,
+    /// The other side began, also once it is accepted.
+    incoming: bool,
     /// When it did.
     since: u64,
     /// The owner is gone; the connection goes at this time at the latest.
@@ -356,6 +358,39 @@ impl Connections {
         }
     }
 
+    /// Breaks off what `owner` may not have any more: connections with a machine that it `may` not talk to, those that others made to
+    /// it, and the ports where it waits for them, unless it still `listens`.
+    pub fn cut(
+        &mut self,
+        owner: u64,
+        sockets: &mut SocketSet<'_>,
+        listens: bool,
+        may: impl Fn(Ipv4Address) -> bool,
+    ) {
+        for connection in self.0.iter_mut().flatten() {
+            if connection.owner != owner {
+                continue;
+            }
+            let keeps = match connection.phase {
+                Phase::Connecting(_) => may(connection.remote),
+                Phase::Connected if connection.incoming => listens,
+                Phase::Connected => may(connection.remote),
+                Phase::Arriving(_) | Phase::Listening => listens,
+                Phase::Unconnected | Phase::Ended(_) => true,
+            };
+            if keeps {
+                continue;
+            }
+            if connection.listener.is_some() {
+                connection.drop_arrival(sockets);
+            } else {
+                sockets.get_mut::<Socket<'_>>(connection.socket).abort();
+            }
+            connection.phase = Phase::Ended(ERR_RESET);
+            connection.note([true; 2]);
+        }
+    }
+
     /// The machine's address is gone, and the connections with it. Who listens goes on with the next one.
     pub fn offline(&mut self, sockets: &mut SocketSet<'_>) {
         for connection in self.0.iter_mut().flatten() {
@@ -511,6 +546,7 @@ impl Connections {
         connection.phase = Phase::Arriving(now.saturating_add(ARRIVE_NS));
         connection.remote = remote;
         connection.listener = Some(id);
+        connection.incoming = true;
         self.0[place] = Some(connection);
         Some(place)
     }
@@ -571,6 +607,7 @@ impl Connection {
             port: 0,
             backlog: 0,
             listener: None,
+            incoming: false,
             since: 0,
             goodbye: None,
         })

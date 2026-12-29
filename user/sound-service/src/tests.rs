@@ -65,6 +65,7 @@ struct Stage {
     mixer: Mixer,
     volume: Volume,
     streams: [Option<Reader>; STREAMS],
+    silent: [bool; STREAMS],
     fates: [Fate; STREAMS],
     out: Writer,
     controller: Reader,
@@ -77,6 +78,7 @@ impl Stage {
             mixer: Mixer::new(volume),
             volume,
             streams: [const { None }; STREAMS],
+            silent: [false; STREAMS],
             fates: [Fate::Waits; STREAMS],
             out,
             controller,
@@ -94,7 +96,7 @@ impl Stage {
         self.fates = [Fate::Waits; STREAMS];
         self.mixer
             .mix(
-                &mut self.streams,
+                (&mut self.streams, &self.silent),
                 &mut self.fates,
                 self.volume,
                 &mut self.out,
@@ -124,6 +126,30 @@ fn streams_are_added_and_kept_inside() {
     assert!(heard[..500].iter().all(|f| *f == [1234, i16::MIN]));
     // The shorter one is over.
     assert!(heard[500..].iter().all(|f| *f == [1000, -30000]));
+}
+
+#[test]
+fn a_silent_program_goes_on_unheard() {
+    let mut stage = Stage::new(FULL);
+    let _a = stage.play(0, &[[100, 100]; 2000]);
+    let _b = stage.play(1, &[[7, 7]; 2000]);
+    stage.silent[0] = true;
+    assert!(stage.mix());
+    // It is told that there is room for more, like the other.
+    assert_eq!((stage.fates[0], stage.fates[1]), (Fate::Took, Fate::Took));
+    assert!(stage.heard(PERIOD).iter().all(|f| *f == [7, 7]));
+    assert_eq!(stage.streams[0].as_mut().unwrap().waiting(), Ok(2000 - 960));
+    stage.silent[0] = false;
+    assert!(stage.mix());
+    assert_eq!(stage.heard(FRAMES)[480..], [[107, 107]; 480]);
+
+    // Alone it still has the controller for a clock.
+    let mut stage = Stage::new(FULL);
+    stage.silent[3] = true;
+    let _c = stage.play(3, &[[100, 100]; 2000]);
+    assert!(stage.mix());
+    assert!(stage.mixer.running());
+    assert_eq!(stage.heard(FRAMES), [[0, 0]; 960]);
 }
 
 #[test]

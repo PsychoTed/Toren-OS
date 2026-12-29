@@ -12,6 +12,7 @@
 //! | 7 `OPEN_WITH` | as `START` without the engine, and after the endpoint the file for it to open, to read and to write (`PICKED_FILE` of the file service). From now on it opens the files with that ending | as `START` |
 //! | 8 `OPENER` | the user's language in two letters and the ending of a file's name ([`Ending`]) | as `APP`: the app that the user has chosen for such files, or empty |
 //! | 9 `FORGET` | the ending: the user has chosen one of Toren's own apps | as `OPENER`, empty |
+//! | 10 `RIGHTS` | `u8` 0 to look, or 1 and `u8` the [`rights`] that the app has from now on, also if it is open, of those that it asks for, and its id. For a Windows program they are those of all that is on its `C:` | `u8` 1 if that was done, else 0, `u8` the rights that it asks for and `u8` those that it has |
 //! | 3 `ICON` | the app's id | nothing, with a memory object to read if it has an icon that can be shown: `u32` width, `u32` height, eight bytes of nothing, and four bytes (red, green, blue, opacity) for each pixel |
 //!
 //! The icon has [`EDGE`] pixels on each side. It is a stranger's picture, decoded by a process that gets nothing but the file.
@@ -21,7 +22,7 @@
 use libtoren::wire::{DecodeError, HEADER_SIZE, Packet, header};
 
 pub const PROTOCOL: u16 = 14;
-pub const VERSION: u16 = 7;
+pub const VERSION: u16 = 8;
 /// As long as a file's name can be.
 pub const ID: usize = 255;
 /// More than fits in a row of the menu.
@@ -55,6 +56,18 @@ const REMOVE: u32 = 6;
 const OPEN_WITH: u32 = 7;
 const OPENER: u32 = 8;
 const FORGET: u32 = 9;
+const RIGHTS: u32 = 10;
+
+/// What the user can let an app do or not, as bits (ADR-0065 section 10).
+pub mod rights {
+    /// Everything on the internet, but not on the home network.
+    pub const INTERNET: u8 = 1;
+    /// Other machines on the home network.
+    pub const HOME: u8 = 2;
+    /// Be heard.
+    pub const SOUND: u8 = 4;
+    pub const ALL: u8 = 7;
+}
 
 /// What the name of a file ends with, after its last point, in small letters: which kind of file it says that it is.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -202,6 +215,11 @@ pub enum Request<'a> {
     /// Remove a Windows program, with all that is on its `C:`.
     Remove {
         id: &'a str,
+    },
+    /// What the user lets the app do. `has`: from now on these of the [`rights`] that it asks for.
+    Rights {
+        id: &'a str,
+        has: Option<u8>,
     },
     /// A program that is not installed (ADR-0045 section 8).
     StartFile {
@@ -409,6 +427,13 @@ fn check_id(id: &str) -> Result<(), DecodeError> {
     }
 }
 
+fn check_rights(rights: u8) -> Result<(), DecodeError> {
+    match rights {
+        0..=rights::ALL => Ok(()),
+        _ => Err(DecodeError::Value),
+    }
+}
+
 fn check_layout(layout: &str) -> Result<(), DecodeError> {
     let is_good = layout.len() <= LAYOUT && layout.bytes().all(|b| b.is_ascii_alphanumeric());
     if is_good {
@@ -425,6 +450,7 @@ impl<'a> Request<'a> {
             Request::App { .. }
             | Request::Icon { .. }
             | Request::Remove { .. }
+            | Request::Rights { .. }
             | Request::Opener { .. }
             | Request::Forget { .. } => 0,
             Request::Start { .. } => 1,
@@ -479,6 +505,13 @@ impl<'a> Request<'a> {
             }
             Request::Icon { id } => encode_text(ICON, id, out),
             Request::Remove { id } => encode_text(REMOVE, id, out),
+            Request::Rights { id, has } => {
+                let len = header(out, PROTOCOL, VERSION, RIGHTS, 0, 2 + id.len())?;
+                let (first, rest) = out[HEADER_SIZE..len].split_at_mut(2);
+                first.copy_from_slice(&[has.is_some().into(), has.unwrap_or(0)]);
+                rest.copy_from_slice(id.as_bytes());
+                Ok(len)
+            }
             Request::StartFile {
                 colours,
                 language,
@@ -536,6 +569,18 @@ impl<'a> Request<'a> {
                 Ok(Request::Opener { language, ending })
             }
             (FORGET, ending) => decode_ending(ending).map(|ending| Request::Forget { ending }),
+            (RIGHTS, rest) => {
+                let (&[changes, has], id) = rest.split_first_chunk().ok_or(DecodeError::Length)?;
+                let id = core::str::from_utf8(id).map_err(|_| DecodeError::Value)?;
+                check_id(id)?;
+                check_rights(has)?;
+                let has = match changes {
+                    0 => None,
+                    1 => Some(has),
+                    _ => return Err(DecodeError::Value),
+                };
+                Ok(Request::Rights { id, has })
+            }
             (op @ (ICON | REMOVE), id) => {
                 let id = core::str::from_utf8(id).map_err(|_| DecodeError::Value)?;
                 check_id(id)?;
@@ -637,6 +682,35 @@ pub fn decode_outcome(bytes: &[u8]) -> Result<(Outcome, &str), DecodeError> {
             Ok((outcome.ok_or(DecodeError::Value)?, id))
         }
         (START, _) => Err(DecodeError::Length),
+        _ => Err(DecodeError::Operation),
+    }
+}
+
+/// The answer to `RIGHTS`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Rights {
+    /// What the app asks for, and what it has of that.
+    pub asks: u8,
+    pub has: u8,
+    /// It was changed, or there was nothing to change.
+    pub is_done: bool,
+}
+
+pub fn encode_rights(rights: Rights, out: &mut [u8]) -> Result<usize, DecodeError> {
+    let len = header(out, PROTOCOL, VERSION, RIGHTS, 0, 3)?;
+    out[HEADER_SIZE..len].copy_from_slice(&[rights.is_done.into(), rights.asks, rights.has]);
+    Ok(len)
+}
+
+pub fn decode_rights(bytes: &[u8]) -> Result<Rights, DecodeError> {
+    match payload(bytes)? {
+        (RIGHTS, &[done @ 0..=1, asks @ 0..=rights::ALL, has]) if has & !asks == 0 => Ok(Rights {
+            asks,
+            has,
+            is_done: done == 1,
+        }),
+        (RIGHTS, [_, _, _]) => Err(DecodeError::Value),
+        (RIGHTS, _) => Err(DecodeError::Length),
         _ => Err(DecodeError::Operation),
     }
 }
@@ -744,6 +818,13 @@ mod tests {
         let len = opener.encode(&mut bytes).unwrap();
         bytes[len - 1] = b'/';
         assert_eq!(Request::decode(&bytes[..len]), Err(DecodeError::Value));
+        let rights = |has| Request::Rights { id: KMINES, has };
+        for request in [rights(None), rights(Some(0)), rights(Some(rights::ALL))] {
+            let len = request.encode(&mut bytes).unwrap();
+            assert_eq!(Request::decode(&bytes[..len]), Ok(request));
+        }
+        let len = rights(Some(8)).encode(&mut bytes).unwrap();
+        assert_eq!(Request::decode(&bytes[..len]), Err(DecodeError::Value));
         for request in [app, start("se", KMINES), start("", &long), icon, remove] {
             let len = request.encode(&mut bytes).unwrap();
             assert_eq!(Request::decode(&bytes[..len]), Ok(request));
@@ -831,6 +912,17 @@ mod tests {
         bytes[HEADER_SIZE + 4] = 2;
         let len = encode_app(Some(app), &mut [0; MAX_ENCODED]).unwrap();
         assert_eq!(decode_app(&bytes[..len]), Err(DecodeError::Value));
+        let mut own = Rights {
+            asks: rights::INTERNET | rights::SOUND,
+            has: rights::SOUND,
+            is_done: true,
+        };
+        let len = encode_rights(own, &mut bytes).unwrap();
+        assert_eq!(decode_rights(&bytes[..len]), Ok(own));
+        // It has something that it does not ask for.
+        own.has = rights::HOME;
+        let len = encode_rights(own, &mut bytes).unwrap();
+        assert_eq!(decode_rights(&bytes[..len]), Err(DecodeError::Value));
         let len = encode_icon(&mut bytes).unwrap();
         assert_eq!(decode_icon(&bytes[..len]), Ok(()));
         assert!(decode_app(&bytes[..len]).is_err());

@@ -8,19 +8,19 @@
 use super::launch::program_and_args;
 use super::linux::{
     Arguments, Desktop, Failed, Folder, Keyboard, Program, Programs, ask, make_folder,
-    needs_libraries, open_folder, open_tree, protocol, read_given, starter,
+    needs_libraries, open_folder, open_tree, protocol, reach, read_given, starter,
 };
-use super::{NORMAL, RED, Shell};
+use super::{NORMAL, RED, Shell, app_rights};
 use crate::downloads;
 use crate::text::Msg;
 use core::fmt::Write;
 use libtoren::wire::MAX_MESSAGE;
-use libtoren::{Error, ExitStatus, KILL_ON_CLOSE, OwnedHandle, SpawnGrant, launch, rights};
+use libtoren::{Error, ExitStatus, KILL_ON_CLOSE, OwnedHandle, SpawnGrant, launch};
 use libtoren::{Handle, process_label, process_spawn};
 use linux_image::input::FILE;
 use linux_image::places::{APP, DOWNLOADS, HOME, PROTON as PROTON_PROGRAM, RUNTIME};
 use manifest::{Manifest, Search, file_arguments};
-use toren_gui_proto::installed::{Ending, Name, PROTON};
+use toren_gui_proto::installed::{Ending, Name, PROTON, rights};
 use toren_net::{protocol as np, why};
 
 #[path = "../../../packages-exit.rs"]
@@ -60,9 +60,9 @@ struct About {
     command: Arguments,
     /// The folder with the versions of its runtime.
     runtime: Arguments,
-    wants_network: bool,
+    /// The [`rights`] that it asks for.
+    asks: u8,
     wants_downloads: bool,
-    wants_sound: bool,
 }
 
 /// Whether it can be one name in a path.
@@ -143,6 +143,19 @@ fn about(tfs: Handle, app: &str) -> Result<About, Failed> {
     if ![command, base, branch].into_iter().all(is_name) {
         return Err(wrong());
     }
+    // Wine says so, and the programs are the same.
+    let network = is_proton
+        || about
+            .list("Context", "shared")
+            .any(|what| what == "network");
+    let sound = about
+        .list("Context", "sockets")
+        .any(|what| what == "pulseaudio");
+    let network = if network {
+        rights::INTERNET | rights::HOME
+    } else {
+        0
+    };
     Ok(About {
         command: match is_proton {
             true => text(format_args!(
@@ -152,16 +165,15 @@ fn about(tfs: Handle, app: &str) -> Result<About, Failed> {
             false => text(format_args!("bin/{command}"))?,
         },
         runtime: text(format_args!("{RUNTIMES}/{base}/{branch}"))?,
-        // Wine says so, and the programs are the same.
-        wants_network: is_proton
-            || about
-                .list("Context", "shared")
-                .any(|what| what == "network"),
+        asks: network | if sound { rights::SOUND } else { 0 },
         wants_downloads: downloads::wants(about.list("Context", "filesystems")),
-        wants_sound: about
-            .list("Context", "sockets")
-            .any(|what| what == "pulseaudio"),
     })
+}
+
+/// The [`rights`] that the app at `app` asks for.
+#[inline(never)]
+pub(super) fn asks(tfs: Handle, app: &str) -> Result<u8, Failed> {
+    about(tfs, app).map(|about| about.asks)
 }
 
 /// The program of the app at `app`, and how long it is. This and those below are functions of their own because the shell's
@@ -403,6 +415,7 @@ impl Shell {
             Err(why) => return self.linux_failed(why),
         };
         let started = own_folder(id).and_then(|own| {
+            let tfs = self.tfs.ok_or(Error::CapDenied)?;
             let keyboard = Keyboard::new(self.memory_for_programs())?;
             let downloads = self.downloads(id, app.as_str())?;
             let app = App {
@@ -414,10 +427,13 @@ impl Shell {
                 picks: None,
                 document: None,
             };
-            Ok((self.start_app(app, &keyboard, None)?, keyboard))
+            let asks = asks(tfs, app.place)?;
+            Ok((self.start_app(app, &keyboard, None)?, keyboard, own, asks))
         });
         match started {
-            Ok((programs, keyboard)) => self.wait_linux(programs, keyboard),
+            Ok((programs, keyboard, own, asks)) => {
+                self.wait_linux(programs, keyboard, Some((own.as_str(), asks)));
+            }
             Err(why) => self.linux_failed(why),
         }
     }
@@ -552,6 +568,7 @@ impl Shell {
                 self.remember(brought.ending, id);
             }
         }
+        let has = app_rights::has(tfs, own, about.asks)?;
         let file = program_file(tfs, app, about.command.as_str())?;
         let name = text(format_args!("/app/{}", about.command.as_str()))?;
         let with_downloads;
@@ -568,8 +585,8 @@ impl Shell {
             args,
             file,
             folders,
-            reach: about.wants_network.then_some(np::rights::CONNECT),
-            plays: about.wants_sound,
+            reach: (about.asks & (rights::INTERNET | rights::HOME) != 0).then_some(reach(has)),
+            plays: (about.asks & rights::SOUND != 0).then_some(has & rights::SOUND != 0),
             begin,
             desktop,
         };
@@ -617,7 +634,7 @@ impl Shell {
             file,
             folders,
             reach: None,
-            plays: true,
+            plays: Some(true),
             begin: None,
             desktop: Some(desktop),
         };
@@ -637,7 +654,7 @@ impl Shell {
         let grant = |name, handle| SpawnGrant {
             name,
             handle,
-            rights: rights::SEND,
+            rights: libtoren::rights::SEND,
             flags: 0,
         };
         let grants = [grant("net", net), grant("apps", folder.handle())];

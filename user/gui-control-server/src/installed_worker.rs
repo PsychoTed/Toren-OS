@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicU32, Ordering, fence};
 use libtoren::{Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, window};
 use toren_gui_proto::installed::{
     EDGE, Ending, Engine, ICON_BYTES, ICON_HEAD, Language, MAX_ENCODED, Name, Outcome, Request,
-    WINE, decode_app, decode_icon, decode_outcome, own_id,
+    Rights, WINE, decode_app, decode_icon, decode_outcome, decode_rights, own_id,
 };
 
 use crate::connections::INSTALLED_READY;
@@ -23,6 +23,10 @@ const PICTURE_BYTES: u64 = size_of::<Picture>() as u64;
 /// Where the worker looks at one that it was sent.
 const SENT: u64 = 0x2280_0000;
 const PAGE: u64 = 4096;
+/// Choices about what apps may do that wait for the worker.
+const CHOICES: usize = 4;
+/// Apps whose rights are known: of the Permissions page that is open and of those that wait.
+const KNOWN: usize = 5;
 /// The most icons at a time.
 const ICONS: usize = 4;
 
@@ -49,6 +53,16 @@ struct Start {
     engine: Option<Engine>,
 }
 
+/// What the user wants to know, or to change, about what an app may do.
+#[derive(Clone, Copy)]
+struct Choice {
+    id: AppId,
+    /// The new rights. `None`: look which it has.
+    has: Option<u8>,
+    /// Look for its Permissions page, which opens over this window.
+    window: usize,
+}
+
 /// The one request or its answer. It belongs to the desktop's thread while [`Worker::busy`] is `false`, and to the worker
 /// from the signal on `wake` to the one on `INSTALLED_READY`.
 struct Slot {
@@ -58,6 +72,8 @@ struct Slot {
     remove: Option<(AppId, Name)>,
     /// Look which app opens files with this ending, or with `true` forget it. `None`: as for `remove`.
     opener: Option<(Ending, bool)>,
+    /// As for `remove`.
+    choice: Option<Choice>,
     /// The list is the one that the menu has, with more icons.
     icons: bool,
     /// Which of [`LISTS`] to make: the one that the menu does not have.
@@ -76,6 +92,7 @@ enum Answer {
     /// `None`: there is none.
     Opener(Option<Name>),
     Forgotten,
+    Rights(Rights),
 }
 
 struct Shared<T>(UnsafeCell<T>);
@@ -87,6 +104,7 @@ static SLOT: Shared<Slot> = Shared(UnsafeCell::new(Slot {
     start: None,
     remove: None,
     opener: None,
+    choice: None,
     icons: false,
     list: 0,
     answer: None,
@@ -110,6 +128,10 @@ pub enum Done {
     Opener(Option<Name>),
     /// Nothing to tell.
     Forgotten,
+    /// What the app may do is known, for its Permissions page over this window.
+    Rights(AppId, usize),
+    /// What the user chose for this app is not so, or it does not stay so.
+    NotChanged(AppId),
 }
 
 pub struct Worker {
@@ -127,6 +149,12 @@ pub struct Worker {
     remove: Option<(AppId, Name)>,
     /// This is to be looked up, or forgotten.
     opener: Option<(Ending, bool)>,
+    /// What the user has chosen, the oldest first.
+    choices: [Option<Choice>; CHOICES],
+    /// The one that the worker has.
+    doing: Option<Choice>,
+    /// What is known of the apps that were asked about last, the latest first.
+    known: [Option<(AppId, Rights)>; KNOWN],
     /// The name of the app that was asked for last.
     name: Name,
     /// After [`Done::Start`]: which Windows program the file was, or what to start again with Proton, or empty. After [`Done::Opener`]: which one it is.
@@ -161,6 +189,9 @@ impl Worker {
             next: None,
             remove: None,
             opener: None,
+            choices: [None; CHOICES],
+            doing: None,
+            known: [None; KNOWN],
             name: Name::EMPTY,
             called: AppId::EMPTY,
         })
@@ -176,6 +207,55 @@ impl Worker {
     pub fn remove(&mut self, id: &str, name: &str) -> Result<(), Error> {
         self.remove = Some((AppId::new(id), Name::clean(name).unwrap_or(Name::EMPTY)));
         self.go_on()
+    }
+
+    /// What may this app do? For its Permissions page over `window`.
+    pub fn look_rights(&mut self, id: &str, window: usize) -> Result<(), Error> {
+        self.choose(Choice {
+            id: AppId::new(id),
+            has: None,
+            window,
+        });
+        self.go_on()
+    }
+
+    /// From now on it may do this. `false`: nothing is known of it, or too much waits.
+    pub fn set_rights(&mut self, id: &str, has: u8) -> Result<bool, Error> {
+        let Some([asks, _]) = self.rights(id) else {
+            return Ok(false);
+        };
+        let taken = self.choose(Choice {
+            id: AppId::new(id),
+            has: Some(has & asks),
+            window: 0,
+        });
+        self.go_on()?;
+        Ok(taken)
+    }
+
+    /// What the app asks for, and what it may do of that, or will when the worker has come to it.
+    pub fn rights(&self, id: &str) -> Option<[u8; 2]> {
+        let mut all = self.known.iter().flatten();
+        let (_, known) = all.find(|(own, _)| own.as_str() == id)?;
+        let waits = self.choices.iter().flatten().rev().chain(&self.doing);
+        let mut own = waits.filter(|choice| choice.id.as_str() == id);
+        let chosen = own.find_map(|choice| choice.has);
+        Some([known.asks, chosen.unwrap_or(known.has)])
+    }
+
+    /// `false`: there is no room. The same question about an app does not wait twice.
+    fn choose(&mut self, choice: Choice) -> bool {
+        let same = |own: &Choice| {
+            own.id.as_str() == choice.id.as_str() && own.has.is_some() == choice.has.is_some()
+        };
+        let mut places = self.choices.iter_mut();
+        match places.find(|own| own.as_ref().is_none_or(same)) {
+            Some(place) => {
+                *place = Some(choice);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Which installed app opens files with this ending?
@@ -245,25 +325,33 @@ impl Worker {
         self.go_on()
     }
 
-    /// Hand the worker what waits, a start first. After each [`Self::complete`], when the menu has the new list.
+    /// Hand the worker what waits, a choice about what an app may do first and then a start. After each [`Self::complete`], when the menu has the new list.
     pub fn go_on(&mut self) -> Result<(), Error> {
-        let is_asked = self.next.is_some() || self.remove.is_some() || self.opener.is_some();
+        let is_asked = self.choices[0].is_some()
+            || self.next.is_some()
+            || self.remove.is_some()
+            || self.opener.is_some();
         let has_work = is_asked || self.look || self.icons;
         if self.busy || !has_work {
             return Ok(());
         }
         // SAFETY: the worker is idle, so the slot is this thread's.
         let slot = unsafe { &mut *SLOT.0.get() };
-        slot.start = self.next.take();
-        slot.remove = match slot.start {
-            Some(_) => None,
-            None => self.remove.take(),
-        };
-        slot.opener = match (&slot.start, &slot.remove) {
-            (None, None) => self.opener.take(),
-            _ => None,
-        };
-        if slot.start.is_none() && slot.remove.is_none() && slot.opener.is_none() {
+        // First, so that an app that starts after it has what the user chose.
+        self.doing = self.choices[0].take();
+        self.choices.rotate_left(1);
+        slot.choice = self.doing;
+        (slot.start, slot.remove, slot.opener) = (None, None, None);
+        if slot.choice.is_none() {
+            slot.start = self.next.take();
+            if slot.start.is_none() {
+                slot.remove = self.remove.take();
+            }
+            if slot.start.is_none() && slot.remove.is_none() {
+                slot.opener = self.opener.take();
+            }
+        }
+        if !is_asked {
             slot.icons = !core::mem::take(&mut self.look);
             // A new list says itself whether icons are missing.
             self.icons = false;
@@ -303,6 +391,22 @@ impl Worker {
                 Done::Opener(name)
             }
             Answer::Forgotten => Done::Forgotten,
+            Answer::Rights(rights) => {
+                let choice = self.doing.take()?;
+                // Without an answer the page has nothing to choose.
+                let is_known = rights.is_done || rights.asks != 0;
+                let same = |own: &Option<(AppId, Rights)>| {
+                    own.is_some_and(|(id, _)| id.as_str() == choice.id.as_str())
+                };
+                let place = self.known.iter().position(same).unwrap_or(KNOWN - 1);
+                self.known[..=place].rotate_right(1);
+                self.known[0] = is_known.then_some((choice.id, rights));
+                match choice.has {
+                    None => Done::Rights(choice.id, choice.window),
+                    Some(_) if rights.is_done => Done::Forgotten,
+                    Some(_) => Done::NotChanged(choice.id),
+                }
+            }
         };
         Some(done)
     }
@@ -325,20 +429,21 @@ extern "C" fn worker_main(arg: u64) -> ! {
             // SAFETY: the desktop has handed the slot over with its signal.
             let slot = unsafe { &mut *SLOT.0.get() };
             let asked = (slot.start.take(), slot.remove.take(), slot.opener.take());
-            slot.answer = Some(match asked {
-                (Some(start), ..) => {
+            slot.answer = Some(match (slot.choice.take(), asked) {
+                (Some(choice), _) => Answer::Rights(choose(Endpoint(apps), &choice)),
+                (None, (Some(start), ..)) => {
                     let (outcome, id) = launch(Endpoint(apps), start);
                     slot.called = id;
                     Answer::Start(outcome)
                 }
-                (None, Some((id, name)), _) => {
+                (None, (None, Some((id, name)), _)) => {
                     Answer::Removed(remove(Endpoint(apps), id.as_str()), name)
                 }
-                (None, None, Some((ending, true))) => {
+                (None, (None, None, Some((ending, true)))) => {
                     opener(Endpoint(apps), Request::Forget { ending });
                     Answer::Forgotten
                 }
-                (None, None, Some((ending, false))) => {
+                (None, (None, None, Some((ending, false)))) => {
                     let language = Language::new(crate::i18n::code());
                     let request = language.map(|language| Request::Opener { language, ending });
                     let found = request.and_then(|request| opener(Endpoint(apps), request));
@@ -346,7 +451,7 @@ extern "C" fn worker_main(arg: u64) -> ! {
                     slot.called = id.unwrap_or(AppId::EMPTY);
                     Answer::Opener(name)
                 }
-                (None, None, None) => {
+                (None, (None, None, None)) => {
                     // SAFETY: the menu has the other one, which nobody writes to.
                     let (list, shown) = unsafe {
                         let [list, shown] = [slot.list, 1 - slot.list].map(|i| LISTS[i].0.get());
@@ -499,6 +604,18 @@ fn opener(apps: Endpoint, request: Request<'_>) -> Option<(AppId, Name)> {
     let (len, _) = ask(apps, request, [None; 2], &mut buf).ok()?;
     let app = decode_app(&buf[..len]).ok()??;
     Some((AppId::new(app.id), app.name))
+}
+
+/// Without an answer it is not done, and nothing is known.
+fn choose(apps: Endpoint, choice: &Choice) -> Rights {
+    let mut buf = [0; MAX_ENCODED];
+    let request = Request::Rights {
+        id: choice.id.as_str(),
+        has: choice.has,
+    };
+    let answer = ask(apps, request, [None; 2], &mut buf).ok();
+    let rights = answer.and_then(|(len, _)| decode_rights(&buf[..len]).ok());
+    rights.unwrap_or_default()
 }
 
 fn remove(apps: Endpoint, id: &str) -> Outcome {

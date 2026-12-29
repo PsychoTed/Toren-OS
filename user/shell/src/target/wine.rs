@@ -6,6 +6,7 @@
 //! |---|---|
 //! | `<id>/about` | the file that it came as: SHA-256, and the name in a line of its own. The program cannot reach it |
 //! | `<id>/engine` | what it runs in, if that is not Wine because of what it draws with, or the user has chosen: the [`Engine`]'s number |
+//! | `<id>/rights` | what the user lets it do, if that is not what programs may do at first (`app_rights.rs`) |
 //! | `<id>/data/` | what it sees as its home, with Wine's folder and in that its `C:` |
 //! | `<id>/cache/` | as other apps have it |
 //! | `.old/` | those that the user removed, until their files are gone. |
@@ -635,6 +636,14 @@ impl Programs {
             line(format_args!("{path}"))?,
         ))
     }
+}
+
+/// Whether there is a program with this id.
+#[inline(never)]
+pub(super) fn is_there(tfs: Handle, id: &str) -> Result<bool, Failed> {
+    let programs = Programs::open(tfs)?;
+    let program = id.strip_prefix(WINDOWS).unwrap_or_default();
+    Ok(programs.look(programs.root, program)?.is_some())
 }
 
 /// Remove a part of the files of the programs that were removed. `true`: there are no more.

@@ -15,6 +15,7 @@
 //! the compositor's side).
 #![forbid(unsafe_code)]
 
+use crate::installed::AppId;
 use toren_gui_proto::pick::{MAX_FILTER_BYTES, MAX_FILTER_LABEL_BYTES, MAX_PICK_NAME_BYTES};
 use toren_gui_proto::{PickKind, PickRequest, PickTexts, Rejection};
 
@@ -156,14 +157,28 @@ impl AppIdentity {
     }
 }
 
-/// A Permissions page to open (ADR-0037 section 5): for the app with this
-/// manifest ID, over the window `parent` (from its title bar) or on its
+/// Which app a Permissions page is about.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "there is no heap, and room for a few"
+)]
+pub enum PageApp {
+    /// One of Toren's own: its manifest ID and what the menu calls it.
+    Own {
+        id: &'static str,
+        label: &'static str,
+        grants: u32,
+    },
+    /// The installed app with this id (ADR-0065).
+    Installed(AppId),
+}
+
+/// A Permissions page to open (ADR-0037 section 5), over the window `parent` (from its title bar) or on its
 /// own (from the Settings menu).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Page {
-    pub id: &'static str,
-    pub label: &'static str,
-    pub grants: u32,
+    pub app: PageApp,
     pub parent: Option<u64>,
 }
 
@@ -305,7 +320,7 @@ impl Picker {
         if !self.powerbox {
             return false;
         }
-        if self.pages.iter().flatten().any(|p| p.id == page.id) {
+        if self.pages.iter().flatten().any(|p| p.app == page.app) {
             return true;
         }
         match self.pages.iter_mut().find(|p| p.is_none()) {
@@ -884,10 +899,13 @@ mod tests {
 
     #[test]
     fn permissions_pages_wait_one_per_app_and_go_with_the_powerbox() {
-        let page = |id| Page {
+        let own = |id| PageApp::Own {
             id,
             label: "menu-app-x",
             grants: GRANT_FILES,
+        };
+        let page = |id| Page {
+            app: own(id),
             parent: None,
         };
         let mut picker = Picker::new();
@@ -903,11 +921,18 @@ mod tests {
         }
         assert!(!picker.request_page(page("e")));
         assert_eq!(
-            picker.next_page().map(|p| (p.id, p.parent)),
-            Some(("a", None))
+            picker.next_page().map(|p| (p.app, p.parent)),
+            Some((own("a"), None))
         );
-        assert_eq!(picker.next_page().map(|p| p.id), Some("b"));
+        assert_eq!(picker.next_page().map(|p| p.app), Some(own("b")));
         assert!(picker.request_page(page("e")));
+        assert_eq!(picker.next_page().map(|p| p.app), Some(own("c")));
+        let installed = Page {
+            app: PageApp::Installed(AppId::new("org.kde.kmines")),
+            parent: Some(2),
+        };
+        assert!(picker.request_page(installed) && picker.request_page(installed));
+        assert_eq!(picker.pages.iter().flatten().count(), 3);
         picker.set_powerbox(false, |_| {});
         assert_eq!(picker.next_page(), None);
     }

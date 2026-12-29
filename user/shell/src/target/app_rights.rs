@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! What the user lets an installed app do (ADR-0065 section 10). The app says in its metadata what it wants. It has that, except for
+//! what the user has refused, and the home network only if the user has allowed it.
+//!
+//! What the user has changed is in the file [`FILE`] in the app's folder, beside those that the app itself gets: one digit,
+//! the sum of the [`rights`] that are the other way round than at first. An app without the file is as at first, and
+//! one with a file that makes no sense may do nothing.
+
+use super::apps::{asks, make_folders, own_folder, text};
+use super::linux::{Arguments, Failed, Programs, ask, protocol};
+use super::{Shell, wine};
+use libtoren::wire::MAX_MESSAGE;
+use libtoren::{Error, Handle};
+use toren_gui_proto::installed::{Engine, WINDOWS, WINE, own_id, rights};
+
+const FILE: &str = "rights";
+/// What an app that asks for everything has at first.
+const FIRST: u8 = rights::INTERNET | rights::SOUND;
+
+/// What the app with the folder `own` may do, of what it `asks` for.
+#[inline(never)]
+pub(super) fn has(tfs: Handle, own: &str, asks: u8) -> Result<u8, Failed> {
+    Ok(changed(tfs, own)?.map_or(0, |changed| (FIRST ^ changed) & asks))
+}
+
+/// What is the other way round than at first. `None`: nobody can tell.
+fn changed(tfs: Handle, own: &str) -> Result<Option<u8>, Failed> {
+    let path = text(format_args!("{own}/{FILE}"))?;
+    let mut buf = [0; MAX_MESSAGE];
+    let parts = [&[0; 8], path.as_str().as_bytes()];
+    let digits = match ask(tfs, &mut buf, protocol::READ, parts) {
+        Ok((reply, _)) => reply.get(8..).unwrap_or_default(),
+        Err(Failed::File(protocol::ERR_NOT_FOUND)) => return Ok(Some(0)),
+        Err(why) => return Err(why),
+    };
+    Ok(match digits {
+        [digit] => digit.checked_sub(b'0').filter(|own| *own <= rights::ALL),
+        _ => None,
+    })
+}
+
+/// From now on it has `has` of what it `asks` for. What it does not ask for stays as it was, for when it does.
+#[inline(never)]
+fn save(tfs: Handle, own: &str, asks: u8, has: u8) -> Result<(), Failed> {
+    let before = changed(tfs, own)?.unwrap_or(0);
+    let changed = before & !asks | (FIRST ^ has) & asks;
+    make_folders(tfs, format_args!("{own}"))?;
+    let path = text(format_args!("{own}/{FILE}"))?;
+    let len = u16::try_from(path.as_str().len()).map_err(|_| Error::InvalidArgument)?;
+    let mut head = [0; 10];
+    head[8..].copy_from_slice(&len.to_le_bytes());
+    let rest = text(format_args!("{}{changed}", path.as_str()))?;
+    let mut buf = [0; MAX_MESSAGE];
+    let parts = [&head[..], rest.as_str().as_bytes()];
+    ask(tfs, &mut buf, protocol::WRITE, parts).map(drop)
+}
+
+/// Where the choices for the app or the Windows program `id` are.
+fn folder(id: &str) -> Result<Arguments, Failed> {
+    match id.strip_prefix(WINDOWS) {
+        // Not one of the other folders there.
+        Some(program)
+            if program.is_empty() || program.starts_with('.') || program.contains('/') =>
+        {
+            Err(Failed::File(protocol::ERR_NOT_FOUND))
+        }
+        Some(program) => text(format_args!("{}/{program}", wine::FOLDER)),
+        None => own_folder(id),
+    }
+}
+
+impl Shell {
+    /// What the app or the Windows program `id` asks for, and what of that it may do.
+    #[inline(never)]
+    pub(super) fn rights_of(&self, id: &str) -> Result<[u8; 2], Failed> {
+        let id = own_id(id);
+        let tfs = self.tfs.ok_or(Error::CapDenied)?;
+        let place = match id.strip_prefix(WINDOWS) {
+            Some(program) => {
+                let runs_in = wine::Programs::open(tfs)?.engine(program)?;
+                self.find_app(runs_in.map_or(WINE, Engine::app))?
+            }
+            None => self.find_app(id)?,
+        };
+        let asks = asks(tfs, place.as_str())?;
+        Ok([asks, has(tfs, folder(id)?.as_str(), asks)?])
+    }
+
+    /// The user decides what it may do.
+    #[inline(never)]
+    pub(super) fn set_rights(&self, id: &str, has: u8) -> Result<(), Failed> {
+        let id = own_id(id);
+        let [asks, _] = self.rights_of(id)?;
+        let tfs = self.tfs.ok_or(Error::CapDenied)?;
+        let folder = folder(id)?;
+        if id.starts_with(WINDOWS) && !wine::is_there(tfs, id)? {
+            return Err(Failed::File(protocol::ERR_NOT_FOUND));
+        }
+        save(tfs, folder.as_str(), asks, has)
+    }
+
+    /// Have a running app do no more, and no less, than the user lets it now. An error: not all of it is so.
+    #[inline(never)]
+    pub(super) fn renew_rights(&self, id: &str, programs: &Programs) -> Result<(), Failed> {
+        let [_, has] = self.rights_of(id)?;
+        programs.set_rights(has)
+    }
+}

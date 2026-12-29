@@ -12,11 +12,12 @@ use crate::doors::Doors;
 use crate::net_link::{self as nl, Ring};
 use crate::ntp::Clock;
 use crate::protocol as np;
+use crate::rights::Rights;
 use crate::stack::{CLOCK, Link, Outcome, RANDOM, REQUESTS, Stack};
 use alloc::boxed::Box;
 use core::fmt::Write;
 use libtoren::startup::Startup;
-use libtoren::wire::{HEADER_SIZE, Packet, header, u32_at};
+use libtoren::wire::{HEADER_SIZE, Packet, header, u32_at, u64_at};
 use libtoren::{
     Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, ReplyToken, clock_get,
     debug_write, flags, mem_create, rights,
@@ -148,6 +149,7 @@ fn serve(clients: Endpoint, drivers: Endpoint, wall: Option<Handle>) -> Result<(
     let limited = Endpoint(own.handle());
     limited.bind(Some((wake, LIMITED)))?;
     let mut programs = 0;
+    let allowed = Rights::default();
     drivers.bind(Some((wake, DRIVERS)))?;
     let mut link: Option<Attached> = None;
     let mut waiting: [Option<ReplyToken>; REQUESTS] = [const { None }; REQUESTS];
@@ -215,11 +217,11 @@ fn serve(clients: Endpoint, drivers: Endpoint, wall: Option<Handle>) -> Result<(
                 doors.offline();
             }
         }
-        again |= serve_drivers(drivers, &mut link, wake, &mut waiting, &mut doors)?;
+        again |= serve_drivers(drivers, &mut link, wake, &mut waiting, &mut doors, &allowed)?;
         for endpoint in [clients, limited] {
             again |= serve_clients(
                 endpoint,
-                (limited, &mut programs),
+                (limited, &mut programs, &allowed),
                 &mut link,
                 wake,
                 &mut waiting,
@@ -328,10 +330,10 @@ fn send(wire: Wire, mut token: ReplyToken, op: u32, payload: &[u8], caps: &[Owne
 }
 
 /// `true`: more calls may wait, or the stack has something new to send.
-/// `limited`: where capabilities with fewer rights lead, and how many there have been.
+/// `limited`: where capabilities with fewer rights lead, how many there have been, and what the user changed since.
 fn serve_clients(
     clients: Endpoint,
-    (limited, programs): (Endpoint, &mut u64),
+    (limited, programs, allowed): (Endpoint, &mut u64, &Rights),
     link: &mut Option<Attached>,
     wake: Notification,
     waiting: &mut [Option<ReplyToken>; REQUESTS],
@@ -358,7 +360,7 @@ fn serve_clients(
         let badge = token.badge()?;
         let same = |token: &&ReplyToken| token.badge() == Ok(badge);
         let own = waiting.iter().flatten().filter(same).count();
-        let missing = |right| !np::rights::allows(badge, right);
+        let missing = |right| !allowed.allows(badge, right);
         let stack = link.as_mut().map(|link| &mut *link.stack);
         let started = match (packet.op, packet.payload) {
             (np::STATUS, []) => {
@@ -366,6 +368,10 @@ fn serve_clients(
                 if badge != 0 {
                     // It names the machine, wherever it is.
                     status.mac = [0; 6];
+                }
+                if allowed.of(badge) == 0 {
+                    // Programs say then that there is no network, instead of trying in vain.
+                    status = np::Status::default();
                 }
                 answer(CLIENT, token, &status.encode(), &[]);
                 continue;
@@ -378,7 +384,28 @@ fn serve_clients(
             (np::LIMIT, &[a, b, c, d, e, f, g, h]) => {
                 let rights = u64::from_le_bytes([a, b, c, d, e, f, g, h]);
                 match limit(limited, programs, badge, rights) {
-                    Ok(capability) => answer(CLIENT, token, &[], &[capability]),
+                    Ok((badge, capability)) => {
+                        answer(CLIENT, token, &badge.to_le_bytes(), &[capability]);
+                    }
+                    Err(code) => fail(CLIENT, token, code),
+                }
+                continue;
+            }
+            (np::CHANGE, words) if words.len() == 16 => {
+                let word = |at: usize| u64_at(words, at).unwrap_or(0);
+                let changed = match badge {
+                    0 => allowed.set(word(0), word(8)),
+                    _ => Err(np::ERR_RIGHT),
+                };
+                match changed {
+                    Ok(()) => {
+                        if let Some(stack) = stack {
+                            stack.cut(word(0));
+                            // What tells the other side goes out at once.
+                            started_any = true;
+                        }
+                        answer(CLIENT, token, &[], &[]);
+                    }
                     Err(code) => fail(CLIENT, token, code),
                 }
                 continue;
@@ -412,14 +439,14 @@ fn serve_clients(
     Ok(true)
 }
 
-/// A new capability with only `rights`, and a badge that no other has.
+/// A new capability with only `rights`, and its badge, which no other has.
 fn limit(
     limited: Endpoint,
     programs: &mut u64,
     badge: u64,
     rights: u64,
-) -> Result<OwnedHandle, u32> {
-    if rights == 0 || rights & !np::rights::ALL != 0 {
+) -> Result<(u64, OwnedHandle), u32> {
+    if rights & !np::rights::ALL != 0 {
         return Err(np::ERR_MALFORMED);
     }
     if badge != 0 {
@@ -429,6 +456,7 @@ fn limit(
     let badge = *programs << np::rights::BITS | rights;
     limited
         .mint(rights::SEND, flags::TRANSFERABLE, badge)
+        .map(|capability| (badge, capability))
         .map_err(|_| np::ERR_BUSY)
 }
 
@@ -451,6 +479,7 @@ fn serve_drivers(
     wake: Notification,
     waiting: &mut [Option<ReplyToken>; REQUESTS],
     doors: &mut Doors,
+    allowed: &Rights,
 ) -> Result<bool, Error> {
     let mut buffer = [0; HEADER_SIZE + nl::ATTACH_BYTES];
     let Some((message, token)) = next(drivers, &mut buffer)? else {
@@ -472,7 +501,8 @@ fn serve_drivers(
             }
             drop_link(link, waiting, doors);
             match attach(p.payload, &memory, driver_wake, wake, badge) {
-                Ok((attached, ours, bell)) => {
+                Ok((mut attached, ours, bell)) => {
+                    attached.stack.rights = allowed.clone();
                     // The driver goes on once it has both; frames may come from then on.
                     *link = Some(attached);
                     answer(DRIVER, token, &[], &[ours, bell]);
