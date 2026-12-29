@@ -1161,6 +1161,15 @@ impl Shell {
         totals
     }
 
+    /// The first word of `SECURITY`'s record: what the processor has and the kernel uses.
+    pub(super) fn security_bits(&mut self) -> Option<u32> {
+        let mut bits = None;
+        self.info(kind::SECURITY, 0, |_, mut records, _| {
+            bits = records.find(|r| r.tag == 1).map(|r| r.u32(0));
+        });
+        bits
+    }
+
     /// The `last` lines of the system or the hardware log (`sys_info` kinds 14 and 15, ADR-0046).
     fn log_lines(&mut self, json: bool, kind: u64, last: u64) {
         let Some((total, dropped, on)) = self.log_totals(kind) else {

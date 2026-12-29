@@ -87,3 +87,14 @@ echo '-- one copy of what is read'
 
 echo '-- a large file'
 seq 60000 > big; md5sum big; dd if=big bs=300000 2>/dev/null | md5sum
+
+echo '-- the room of a removed file comes back'
+# Larger than what one transaction removes (TFS-029), though most of it is a hole. TFS gives blocks back some
+# transactions later. On Linux others use the same disk, so there is nothing to compare.
+room() { stat -f -c %f .; }
+seq 600000 > gone; truncate -s 200M gone; sync; full=$(room)
+rm gone; ls gone 2>&1
+i=0; while [ "$(uname -v)" = '#1 Toren OS' ] && [ "$(room)" -lt $((full + 500)) ]; do
+    [ $i = 200 ] && echo "still $(room) blocks, $full before" && break
+    i=$((i + 1)); echo $i > tick; sync
+done; echo done

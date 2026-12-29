@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Asks the file service whether an unlock is wanted, hands it the password (ADR-0064 section 3) and
+//! Asks the file service whether an unlock is wanted, and the settings service whether somebody wants less protection
+//! (ADR-0028). Hands the password to the file service (ADR-0064 section 3), which alone can check it, and
 //! says that the desktop works (section 5), from a thread of its own: the check takes seconds, and the desktop must read its
 //! input meanwhile.
 
@@ -8,6 +9,8 @@ use core::sync::atomic::{AtomicU64, Ordering, fence};
 use libtoren::{
     Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, clock_get, wire::Packet,
 };
+
+use toren_settings::{Changes, Client};
 
 use crate::connections::UNLOCK_READY;
 use crate::unlock_view::{FAILED, GONE, MAX_PASSWORD, Needs, WAIT, WRONG, wipe};
@@ -24,6 +27,8 @@ const STACK_BYTES: u64 = 16 * 1024;
 const LOOK_NS: u64 = 1_000_000_000;
 /// As the `unlock` program waits at startup.
 const UNLOCK_NS: u64 = 600_000_000_000;
+/// The settings service writes the boot partition: three settings with a deadline of four seconds each.
+const ALLOW_NS: u64 = 15_000_000_000;
 
 const LOOK: u64 = 1;
 const UNLOCK: u64 = 2;
@@ -34,6 +39,8 @@ pub enum Answer {
     Look {
         /// `None`: nobody asks.
         asks: Option<Needs>,
+        /// What they ask for, if it is less protection.
+        changes: Changes,
         /// Whether the system is unlocked now; `None` if the file service did not say.
         unlocked: Option<bool>,
         /// The user's own system files are left out: the desktop did not start with them.
@@ -41,6 +48,8 @@ pub enum Answer {
     },
     /// A message ID of `unlock_view` if the system stays locked.
     Unlock(Result<(), &'static str>),
+    /// The same for less protection.
+    Allow(Result<(), &'static str>),
     /// Whether the file service knows now that the desktop works.
     Ran(bool),
 }
@@ -53,6 +62,8 @@ struct Slot {
     message: [u8; HEADER + MAX_PASSWORD],
     /// Of the password.
     len: usize,
+    /// What the user allows with it; empty for an unlock.
+    changes: Changes,
     answer: Option<Answer>,
 }
 
@@ -67,11 +78,14 @@ static SLOT: Shared = Shared(UnsafeCell::new(Slot {
     kind: 0,
     message: [0; HEADER + MAX_PASSWORD],
     len: 0,
+    changes: Changes::NONE,
     answer: None,
 }));
 
 /// The desktop's notification, for the worker.
 static COMPLETION: AtomicU64 = AtomicU64::new(0);
+/// `settings-desktop`, or 0.
+static SETTINGS: AtomicU64 = AtomicU64::new(0);
 
 pub struct Worker {
     wake: OwnedHandle,
@@ -80,8 +94,13 @@ pub struct Worker {
 }
 
 impl Worker {
-    /// `files`: the `tfs-unlock` capability.
-    pub fn start(files: Handle, completion: Notification) -> Result<Self, Error> {
+    /// `files`: the `tfs-unlock` capability. `settings`: `settings-desktop`.
+    pub fn start(
+        files: Handle,
+        settings: Option<Handle>,
+        completion: Notification,
+    ) -> Result<Self, Error> {
+        SETTINGS.store(settings.map_or(0, |s| s.raw().into()), Ordering::Release);
         let wake = Notification::create()?;
         COMPLETION.store(completion.0.raw().into(), Ordering::Release);
         let arg = u64::from(files.raw()) | (u64::from(wake.handle().raw()) << 32);
@@ -115,12 +134,12 @@ impl Worker {
     }
 
     pub fn look(&mut self) -> Result<(), Error> {
-        self.submit(LOOK, &[])
+        self.submit(LOOK, &[], Changes::NONE)
     }
 
     /// Say that the desktop has run for a while.
     pub fn ran(&mut self) -> Result<(), Error> {
-        self.submit(RAN, &[])
+        self.submit(RAN, &[], Changes::NONE)
     }
 
     /// The same without the worker: the computer goes off next. Waits a second at most.
@@ -128,12 +147,12 @@ impl Worker {
         let _ = ran(self.files);
     }
 
-    /// The caller wipes its own copy.
-    pub fn unlock(&mut self, password: &[u8]) -> Result<(), Error> {
-        self.submit(UNLOCK, password)
+    /// Unlock the system, or allow `changes` if there are any. The caller wipes its own copy of the password.
+    pub fn unlock(&mut self, password: &[u8], changes: Changes) -> Result<(), Error> {
+        self.submit(UNLOCK, password, changes)
     }
 
-    fn submit(&mut self, kind: u64, password: &[u8]) -> Result<(), Error> {
+    fn submit(&mut self, kind: u64, password: &[u8], changes: Changes) -> Result<(), Error> {
         if self.busy() {
             return Err(Error::WouldBlock);
         }
@@ -145,6 +164,7 @@ impl Worker {
             .copy_from_slice(password);
         slot.kind = kind;
         slot.len = password.len();
+        slot.changes = changes;
         slot.answer = None;
         fence(Ordering::Release);
         self.busy = Some(kind);
@@ -172,14 +192,19 @@ extern "C" fn worker_main(arg: u64) -> ! {
         Handle::from_raw((arg >> 32) as u32),
         Handle::from_raw(COMPLETION.load(Ordering::Acquire) as u32),
     ) {
+        let settings = Handle::from_raw(SETTINGS.load(Ordering::Acquire) as u32).ok();
+        let settings = settings.map(Endpoint);
         while Notification(wake).wait(Deadline::Never).is_ok() {
             fence(Ordering::Acquire);
             // SAFETY: the desktop signalled a request, and leaves the slot alone until it hears.
             let slot = unsafe { &mut *SLOT.0.get() };
             let answer = match slot.kind {
-                LOOK => look(files),
+                LOOK => look(files, settings),
                 RAN => Answer::Ran(ran(files)),
-                _ => Answer::Unlock(unlock(files, slot)),
+                _ if slot.changes.is_empty() => {
+                    Answer::Unlock(password(files, slot, protocol::SYSTEM_UNLOCK))
+                }
+                _ => Answer::Allow(allow(files, settings, slot)),
             };
             wipe(&mut slot.message);
             slot.answer = Some(answer);
@@ -192,21 +217,27 @@ extern "C" fn worker_main(arg: u64) -> ! {
     libtoren::thread_exit()
 }
 
-fn look(files: Handle) -> Answer {
+fn look(files: Handle, settings: Option<Endpoint>) -> Answer {
+    // Without an answer nobody asks.
+    let changes = settings
+        .and_then(|settings| toren_settings::asked(settings, within(LOOK_NS)?).ok())
+        .unwrap_or_default();
     let mut storage = [0; HEADER + 4];
     let packet = call(files, &mut storage, protocol::SYSTEM_ASKED, 0, LOOK_NS);
     match packet.as_ref().map(|packet| packet.payload) {
         Ok([asked, needs, open, skipped]) => Answer::Look {
-            asks: (*asked == 1).then_some(match *needs {
+            asks: (*asked == 1 || !changes.is_empty()).then_some(match *needs {
                 protocol::NEEDS_NOTHING => Needs::Yes,
                 protocol::NEEDS_WORDS => Needs::Words,
                 _ => Needs::Password,
             }),
+            changes,
             unlocked: Some(*open == 1),
             skipped: *skipped == 1,
         },
         _ => Answer::Look {
             asks: None,
+            changes: Changes::NONE,
             unlocked: None,
             skipped: false,
         },
@@ -218,21 +249,35 @@ fn ran(files: Handle) -> bool {
     call(files, &mut storage, protocol::SYSTEM_RAN, 0, LOOK_NS).is_ok()
 }
 
-fn unlock(files: Handle, slot: &mut Slot) -> Result<(), &'static str> {
-    call(
-        files,
-        &mut slot.message,
-        protocol::SYSTEM_UNLOCK,
-        slot.len,
-        UNLOCK_NS,
-    )
-    .map(|_| ())
-    .map_err(|code| match code {
-        protocol::ERR_WRONG_SECRET => WRONG,
-        protocol::ERR_TRY_LATER => WAIT,
-        protocol::ERR_NOT_FOUND => GONE,
-        _ => FAILED,
-    })
+fn within(nanoseconds: u64) -> Option<Deadline> {
+    let now = clock_get().ok()?;
+    Some(Deadline::At(now.saturating_add(nanoseconds)))
+}
+
+/// The file service says whether it is the user, and only then the settings service hears that they allow it.
+fn allow(files: Handle, settings: Option<Endpoint>, slot: &mut Slot) -> Result<(), &'static str> {
+    use toren_settings::{ClientError, Status};
+    let settings = Client(settings.ok_or(FAILED)?);
+    password(files, slot, protocol::SYSTEM_CHECK)?;
+    let deadline = within(ALLOW_NS).ok_or(FAILED)?;
+    settings
+        .allow(slot.changes, deadline)
+        .map_err(|error| match error {
+            ClientError::Service(Status::Expired) => GONE,
+            _ => FAILED,
+        })
+}
+
+/// `op`: `SYSTEM_UNLOCK` or `SYSTEM_CHECK`.
+fn password(files: Handle, slot: &mut Slot, op: u32) -> Result<(), &'static str> {
+    call(files, &mut slot.message, op, slot.len, UNLOCK_NS)
+        .map(|_| ())
+        .map_err(|code| match code {
+            protocol::ERR_WRONG_SECRET => WRONG,
+            protocol::ERR_TRY_LATER => WAIT,
+            protocol::ERR_NOT_FOUND => GONE,
+            _ => FAILED,
+        })
 }
 
 /// One request with the payload that lies behind the header; `Err` is a `protocol::ERR_*` code.

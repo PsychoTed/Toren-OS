@@ -2,7 +2,7 @@
 //! Where everything in the view behind Ctrl+Alt+Del is, in logical pixels: one panel in the
 //! middle of the screen. Drawing and clicks both ask here.
 //!
-//! The panel grows upwards when Files asks something. The buttons never move, so that nobody who
+//! The panel grows upwards when something is asked. The buttons never move, so that nobody who
 //! aims at one hits another.
 #![forbid(unsafe_code)]
 
@@ -27,6 +27,8 @@ pub struct Places {
     /// The whole screen's size.
     screen: (u32, u32),
     desktop: bool,
+    /// How much higher a question is because it has more lines.
+    more: u32,
 }
 
 pub const WIDTH: u32 = 472;
@@ -44,13 +46,24 @@ const POWER_ONLY: u32 = BUTTON.1 + PADDING;
 /// Between the header and the buttons.
 const LINES: u32 = 82;
 const FIELD: u32 = 130;
+/// The height of a line of text.
+const ROW: u32 = 16;
+/// The most lines between a question's title and what comes below.
+pub const MOST_LINES: u32 = 3;
 
 impl Places {
     pub fn new(width: u32, height: u32, desktop: bool) -> Self {
         Self {
             screen: (width, height),
             desktop,
+            more: 0,
         }
+    }
+
+    /// For a question with this many lines below its title, instead of one.
+    pub fn with_lines(mut self, lines: usize) -> Self {
+        self.more = ROW * (lines as u32).clamp(1, MOST_LINES) - ROW;
+        self
     }
 
     fn left(&self) -> u32 {
@@ -64,8 +77,14 @@ impl Places {
         } else {
             (HEADER + PADDING, POWER_ONLY)
         };
-        // The first eight rows are the marker's.
-        8 + self.screen.1.saturating_sub(8 + above + below) / 2 + above
+        // The first eight rows are the marker's. The highest question fits also on the smallest screen.
+        let middle = 8 + self.screen.1.saturating_sub(8 + above + below) / 2 + above;
+        let highest = if self.desktop {
+            8 + above + ROW * (MOST_LINES - 1)
+        } else {
+            0
+        };
+        middle.max(highest)
     }
 
     pub fn panel(&self, question: Question) -> Rect {
@@ -73,8 +92,8 @@ impl Places {
             // Files asks only where there is a desktop.
             _ if !self.desktop => PADDING,
             Question::None => PADDING,
-            Question::Lines => LINES,
-            Question::Field => FIELD,
+            Question::Lines => LINES + self.more,
+            Question::Field => FIELD + self.more,
         } + HEADER;
         let below = if self.desktop { BUTTONS } else { POWER_ONLY };
         Rect(self.left(), self.buttons() - above, WIDTH, above + below)
@@ -108,23 +127,24 @@ impl Places {
         self.line(question, 8, 22)
     }
 
-    pub fn detail(&self, question: Question) -> Rect {
-        self.line(question, 32, 16)
+    /// The lines below the title.
+    pub fn detail(&self, question: Question, line: usize) -> Rect {
+        self.line(question, 32 + ROW * line as u32, ROW)
     }
 
     /// Where the password is typed.
     pub fn field(&self) -> Rect {
-        self.line(Question::Field, 54, 30)
+        self.line(Question::Field, 54 + self.more, 30)
     }
 
     /// What went wrong the last time.
     pub fn note(&self, question: Question) -> Rect {
         let down = if question == Question::Field { 90 } else { 56 };
-        self.line(question, down, 16)
+        self.line(question, down + self.more, ROW)
     }
 
     pub fn caps(&self) -> Rect {
-        self.line(Question::Field, 108, 16)
+        self.line(Question::Field, 108 + self.more, ROW)
     }
 
     /// Everything between the header and the line: what changes with an answer.
@@ -167,8 +187,9 @@ mod tests {
 
     #[test]
     fn everything_is_in_the_panel_and_nothing_overlaps() {
-        for (w, h) in SCREENS {
-            let places = Places::new(w, h, true);
+        let screens = SCREENS.into_iter().flat_map(|s| [1, 2, 3].map(|n| (s, n)));
+        for ((w, h), lines) in screens {
+            let places = Places::new(w, h, true).with_lines(lines);
             for question in QUESTIONS {
                 let panel = places.panel(question);
                 assert!(holds(Rect(0, 8, w, h - 8), panel), "{w}x{h}: {panel:?}");
@@ -189,7 +210,7 @@ mod tests {
                 parts.extend(places.separator());
                 if question != Question::None {
                     parts.push(places.title(question));
-                    parts.push(places.detail(question));
+                    parts.extend((0..lines).map(|line| places.detail(question, line)));
                     parts.push(places.note(question));
                     for &part in &parts[SLOTS.len() + 1..] {
                         assert!(holds(places.answers(question), part));
@@ -225,6 +246,10 @@ mod tests {
 
     #[test]
     fn the_buttons_stay_when_a_question_comes() {
+        for (w, h) in SCREENS {
+            let button = |n| Places::new(w, h, true).with_lines(n).button(Slot(0, false));
+            assert_eq!(button(1), button(3));
+        }
         let places = Places::new(1280, 800, true);
         let bottom = |question| {
             let Rect(_, y, _, h) = places.panel(question);

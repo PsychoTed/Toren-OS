@@ -1778,7 +1778,11 @@ impl<H: X86HostOps> VmxVcpu<H> {
                         let info = self.nested_page_fault_info()?;
                         let write = info.access_flags.contains(X86AccessFlags::WRITE);
                         let read = info.access_flags.contains(X86AccessFlags::READ);
-                        if (read || write)
+                        // While an event was on its way to the guest another fault cannot be delivered: that is the caller's.
+                        if self.reinjection_event.is_none() && H::refuses_access(info.fault_guest_paddr) {
+                            self.queue_event(GENERAL_PROTECTION, Some(0));
+                            X86VmExit::Nothing
+                        } else if (read || write)
                             && let Some((mmio_exit, instruction_len)) = self.decode_ept_mmio_access(
                                 &exit_info,
                                 info.fault_guest_paddr,

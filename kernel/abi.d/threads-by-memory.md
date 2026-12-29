@@ -1,0 +1,1 @@
+A process can have 1,024 threads instead of 128 (6), and the system one for each MiB of memory, 512 to 8,192, instead of 512. One program and its copies (57) get at most three quarters of those that programs have.

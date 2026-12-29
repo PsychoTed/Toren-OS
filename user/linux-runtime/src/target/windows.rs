@@ -608,7 +608,7 @@ impl Host for Desk {
                 refused => {
                     log(&match refused {
                         Err(e) => format!("a window could not be opened ({e:?})"),
-                        Ok(_) => "a window could not be opened: there are too many".into(),
+                        Ok(_) => "a window could not be opened: there is no memory for it".into(),
                     });
                     (open.refused, open.was_refused) = (true, true);
                     return;

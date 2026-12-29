@@ -300,8 +300,7 @@ fn release() {
     resume_console();
 }
 
-/// Who owns the screen (self-tests): 0 = the console.
-#[cfg_attr(not(feature = "selftest"), allow(dead_code))]
+/// Who owns the screen: 0 = the console.
 pub fn holder() -> u64 {
     HOLDER.load(Ordering::Acquire)
 }
