@@ -474,7 +474,8 @@ machine has one CPU. The kernel enters and leaves the guest, has its page tables
 
 The objects may not overlap and must end at or below 4 GiB. They stay shared with everyone who has mapped them, so
 what the guest writes is hostile input and can change at any time: read each value once. Device memory is
-refused. The guest's page tables, one page for every 2 MiB and a few more, count against the caller's quota.
+refused. The guest's page tables, one page for every 2 MiB and a few more, count against the caller's quota. That is the
+most they can take: where 2 MiB of an object lie in one piece and both addresses are aligned, a single entry maps them, if the CPU allows it.
 
 `vm_run`'s `exit`, 24 bytes: u32 `kind`, u32 `width` (bytes: 1, 2, 4 or 8), u64 `address`, u64 `value`.
 

@@ -114,6 +114,21 @@ pub(crate) fn meltdown() -> bool {
     !(enumerated && rdmsr(IA32_ARCH_CAPABILITIES) & RDCL_NO != 0)
 }
 
+#[cfg(feature = "hypervisor")]
+fn arch_capabilities() -> u64 {
+    if cpuid(0, 0)[0] >= 7 && cpuid(7, 0)[3] & ARCH_CAPABILITIES != 0 { rdmsr(IA32_ARCH_CAPABILITIES) } else { 0 }
+}
+
+/// Can Intel's nested page tables have pages of 2 MiB? With `code` the guest may run what is in them: on many CPUs it could
+/// then stop the whole computer, by changing the size of a page that it runs (CVE-2018-12207).
+#[cfg(feature = "hypervisor")]
+pub(crate) fn ept_large_pages(code: bool) -> bool {
+    const IA32_VMX_EPT_VPID_CAP: u32 = 0x48c;
+    const LARGE_PAGES: u64 = 1 << 16;
+    const IF_PSCHANGE_MC_NO: u64 = 1 << 6;
+    rdmsr(IA32_VMX_EPT_VPID_CAP) & LARGE_PAGES != 0 && (!code || arch_capabilities() & IF_PSCHANGE_MC_NO != 0)
+}
+
 pub(crate) fn has_pcid() -> bool {
     cpuid(1, 0)[2] & (1 << 17) != 0
 }
@@ -131,9 +146,7 @@ pub(crate) fn flush_before_guest() {
         return;
     }
     let features = cpuid(7, 0)[3];
-    if features & L1D_FLUSH != 0
-        && (features & ARCH_CAPABILITIES == 0 || rdmsr(IA32_ARCH_CAPABILITIES) & (RDCL_NO | SKIP_L1DFL_VMENTRY) == 0)
-    {
+    if features & L1D_FLUSH != 0 && arch_capabilities() & (RDCL_NO | SKIP_L1DFL_VMENTRY) == 0 {
         wrmsr(IA32_FLUSH_CMD, 1);
     }
 }

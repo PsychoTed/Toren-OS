@@ -33,11 +33,12 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// Memory in one piece from 0.
+    /// `size` in all, as far down as it can be. The high part begins with a page of 2 MiB, so that the kernel can use such
+    /// pages for it.
     pub const fn low(size: u64) -> Self {
         Self {
-            high: HIGH_MEMORY,
-            end: size,
+            high: TWO_MIB,
+            end: TWO_MIB - HIGH_MEMORY + size,
         }
     }
 
@@ -45,8 +46,7 @@ impl Layout {
     /// has them all.
     pub fn offset(&self, address: u64, length: u64) -> Option<u64> {
         let end = address.checked_add(length)?;
-        let one_piece = self.high == HIGH_MEMORY && end <= self.end;
-        if end <= HIGH_MEMORY || one_piece {
+        if end <= HIGH_MEMORY {
             Some(address)
         } else {
             (address >= self.high && end <= self.end).then(|| address - self.high + HIGH_MEMORY)
@@ -251,13 +251,13 @@ mod tests {
 
     #[test]
     fn everything_is_where_linux_looks() {
-        let mut ram = Ram(vec![0; 64 << 20]);
+        let mut ram = Ram(vec![0; 65 << 20]);
         load(&mut ram, LOW, &linux(), b"disk", b"quiet").unwrap();
         assert_eq!(LOW.start().entry, 0x100_0200);
         assert_eq!(ram.0[0x100_0000], 0xaa);
         assert_eq!(&ram.0[0x2_0000..0x2_0006], b"quiet\0");
-        assert_eq!(&ram.0[0x3ff_f000..0x3ff_f004], b"disk");
-        assert_eq!(&ram.0[0x1_0218..0x1_0220], &[0, 0xf0, 0xff, 3, 4, 0, 0, 0]);
+        assert_eq!(&ram.0[0x40f_f000..0x40f_f004], b"disk");
+        assert_eq!(&ram.0[0x1_0218..0x1_0220], &[0, 0xf0, 0x0f, 4, 4, 0, 0, 0]);
         assert_eq!(ram.0[0x1_01e8], 2);
         // Both sums of the MP table are zero.
         assert_eq!(&ram.0[0x9_fc00..0x9_fc04], b"_MP_");
@@ -316,8 +316,10 @@ mod tests {
         ] {
             assert_eq!(layout.offset(address, length), None);
         }
-        assert_eq!(LOW.offset(0xf_ffff, 2), Some(0xf_ffff));
-        assert_eq!(LOW.offset((64 << 20) - 1, 2), None);
+        assert_eq!(LOW.offset(0xf_ffff, 2), None);
+        assert_eq!(LOW.offset(0x20_0000, 1), Some(0x10_0000));
+        assert_eq!(LOW.offset((65 << 20) - 1, 1), Some((64 << 20) - 1));
+        assert_eq!(LOW.offset((65 << 20) - 1, 2), None);
         // Not where Linux cannot be.
         let odd = Layout {
             high: high + 4096,
@@ -331,7 +333,7 @@ mod tests {
 
     #[test]
     fn refuses_what_it_cannot_start() {
-        let mut ram = Ram(vec![0; 64 << 20]);
+        let mut ram = Ram(vec![0; 65 << 20]);
         let mut old = linux();
         old[0x236] = 0;
         assert_eq!(load(&mut ram, LOW, &old, b"", b""), Err(Error::Unsupported));
@@ -359,7 +361,7 @@ mod tests {
     #[test]
     fn a_cut_or_damaged_kernel_cannot_panic() {
         let kernel = linux();
-        let mut ram = Ram(vec![0; 40 << 20]);
+        let mut ram = Ram(vec![0; 41 << 20]);
         for length in (0..0x420).chain([0x1000]) {
             let _ = load(
                 &mut ram,
