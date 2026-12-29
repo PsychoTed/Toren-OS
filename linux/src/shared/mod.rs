@@ -6,6 +6,7 @@
 //! [`Group`]. A host puts it where all its programs can reach it (on Toren in a service), and gives each
 //! program a [`Member`], which turns what the library asks the host into messages for the group.
 
+mod cards;
 mod confined;
 mod direct;
 mod folders;
@@ -24,8 +25,9 @@ use crate::{Entry, Node};
 use alloc::vec::Vec;
 
 pub use crate::system_files::is_system;
+pub use cards::{CARD_STEP, Connection as CardConnection, Graphics, ShownArea};
 pub use direct::MAX_DIRECT;
-pub(crate) use folders::over;
+pub(crate) use folders::{is_card, over};
 pub use group::{BadRequest, Group, HasOpenFiles};
 pub use member::{Channel, Direct, Member};
 pub use memory::{Memory, is_in_memory};
@@ -38,7 +40,7 @@ pub fn is_of_group(node: Node) -> bool {
     is_in_memory(node) || is_system(node)
 }
 
-/// What the group has in the root folder instead of the host's files: `/proc`, `/run` and `/dev`, if `name` in `folder` means
+/// What the group has in the root folder instead of the host's files: `/proc`, `/run`, `/dev` and `/sys`, if `name` in `folder` means
 /// one of them. `root` is the root folder.
 pub fn enter(root: Node, folder: Node, name: &[u8]) -> Option<Node> {
     system_files::enter(root, folder, name).or_else(|| folders::enter(root, folder, name))

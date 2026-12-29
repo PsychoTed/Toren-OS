@@ -132,10 +132,8 @@ pub enum Protection {
 /// The threads of one core (SMT, DOS-267).
 #[derive(Clone, Copy, Debug)]
 pub struct Threads {
-    /// Several of one core work.
-    pub shared: bool,
-    /// So many rest, so that every core works with one.
-    pub resting: usize,
+    /// Some core has several.
+    pub several: bool,
     /// The CPU says which threads share a core.
     pub known: bool,
     /// They can read what the other one works with (`cpu::threads_leak`).
@@ -155,6 +153,9 @@ pub struct Security {
     pub meltdown: bool,
     pub isolation: bool,
     pub threads: Threads,
+    /// The CPU has the barrier between programs (IBPB), and it is used: always, unless the user has turned it off.
+    pub has_barrier: bool,
+    pub barrier: bool,
     pub hw_random: bool,
     /// Minneskryptering som CPU:n stöder (inte påslagen av oss än).
     pub mem_encryption: Option<&'static str>,

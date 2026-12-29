@@ -66,15 +66,18 @@ impl CpuInfo {
 }
 
 /// What the threads of a core (SMT) may do at the same time (DOS-267, ADR-0075): `threads=` on the boot line and in
-/// `toren/boot.conf`.
+/// `toren/boot.conf`. The numbers are part of the ABI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Threads {
     /// One works, the others rest. The only full protection on processors that leak between them.
-    One,
-    /// All work, but only on what belongs together. Not built yet: as `Shared`.
-    Apart,
+    One = 1,
+    /// All work, but only on what belongs together (`crate::sched`).
+    Apart = 2,
+    /// All work. What runs foreign code, that is programs that have locked themselves in and virtual machines, has a core for itself.
+    /// This is what nothing chosen means.
+    Guard = 3,
     /// All work, on anything.
-    Shared,
+    Shared = 4,
 }
 
 impl Threads {
@@ -82,9 +85,14 @@ impl Threads {
         match code {
             "one" => Some(Threads::One),
             "apart" => Some(Threads::Apart),
+            "guard" => Some(Threads::Guard),
             "shared" => Some(Threads::Shared),
             _ => None,
         }
+    }
+
+    pub fn from_number(number: u64) -> Option<Threads> {
+        [Threads::One, Threads::Apart, Threads::Guard, Threads::Shared].into_iter().find(|&t| t as u64 == number)
     }
 }
 

@@ -278,6 +278,7 @@ impl Program {
             millimetres: (0, 0),
             refresh: REFRESH,
             scale: crate::pixels::whole_scale(screen.scale.into()),
+            card: None,
         };
         Program {
             number: 0,
@@ -536,8 +537,8 @@ impl Host for Desk {
         memory.grow(len).then_some(memory)
     }
 
-    fn text_file(&mut self, text: &str) -> Option<Option<File>> {
-        let file = with_service(|service| service.group.create_window_text(text));
+    fn new_file(&mut self, data: &[u8]) -> Option<Option<File>> {
+        let file = with_service(|service| service.group.create_window_file(data));
         file.ok().map(|file| Some(File::new(file)))
     }
 

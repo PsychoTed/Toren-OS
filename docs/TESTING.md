@@ -109,9 +109,10 @@ disks. Those had grown to 68 KiB of it (732 KiB with them, 664 without).
 - `test=parked` (the case `parked-bios-smp20`, 20 cores): the self-tests plus check that exactly 16
   cores started, that the rest were parked, that **none** of the bootloader's memory was reclaimed and that
   the warnings `SMP_STARTED` and `MEMORY_RECLAIMED` were logged (DOS-015). Takes approx. 10 s and runs every time.
-- `core-threads-*`: the two threads of a core (DOS-267, [ADR-0075](adr/0075-the-threads-of-a-core.md)) on QEMU CPUs that have two. How many work and rest without a
-  choice, on a processor that leaks and on one that does not, with a choice from the boot line and from `toren/boot.conf`, and with more CPUs than Toren uses.
-  Whether anything *leaks* is not tested.
+- `core-threads-*`: the two threads of a core (DOS-267, [ADR-0075](adr/0075-the-threads-of-a-core.md)) on QEMU CPUs that have two: what is used without a
+  choice, with one from the boot line and with one from `toren/boot.conf`, and with more CPUs than Toren uses. All self-tests also run with `threads=apart` and
+  with `threads=one`. The self-test `core_groups` changes between all four ways while programs run; the scheduler counts every time that two groups would share a core, there and in all other
+  tests: never. `core-threads-speed` only checks that the measurement works, since QEMU's CPUs share no cores. Whether anything *leaks* is not tested.
 - `test=selftest` runs all self-tests (their number is in `tests/selftests.txt`; including capabilities, `cap list` and IPC from the kernel, on several cores and from ring 3, and user mode: a program that makes
   syscalls and checks that registers are preserved, one that just spins and must be preempted by
   the timer in ring 3, eleven programs that fault (privileged instructions, I/O port, `int 0x20`,
@@ -1148,11 +1149,12 @@ the first two with a guest of your own. `make test-driver-vm-wifi` types `wifi` 
 too short, a network that is not there, the list of those in reach, one that hides its name, a wrong password and the right one, against an access point imitated in the guest.
 Its second case, `driver-vm-wifi-known`, has an encrypted disk: the network is remembered, joined again after a restart without a
 question, and forgotten. The password may not be readable on the disk, nor the file through `cat`.
-The third, `driver-vm-wifi-lent-iommu-intel`, has a network card that Linux gets from the start, and must search and join all the same.
+`driver-vm-wifi-plain` does the same on a disk that is not encrypted, where Toren must say so before it asks (ADR-0048).
+The last, `driver-vm-wifi-lent-iommu-intel`, has a network card that Linux gets from the start, and must search and join all the same.
 In the first, Linux's own test driver also asks Toren for firmware (`DRIVER_VM_FIRMWARE`, made by `build-test-guest.sh`), which must arrive whole.
 `make test-driver-vm-wifi-panel` does it on the desktop, with the pointer and the panel under the tray's network icon
 (`tests/driver_vm_wifi_panel.py`): the list, a wrong password and the right one, remembering, leaving, and joining again with
-one click. `SCREENSHOTS=<directory>` keeps pictures of it.
+one click, on an encrypted disk and on one that is not. `SCREENSHOTS=<directory>` keeps pictures of it.
 None of the passwords may be in the log. It needs a guest that is built first ([tools/driver-vm](../tools/driver-vm/README.md)), so
 CI runs it only when that directory changes.
 

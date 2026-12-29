@@ -117,6 +117,11 @@ pub const SYS_VM_LEND: u64 = 60;
 /// `pci_config_write` (ABI `pci-config-write`, ADR-0067).
 #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
 pub const SYS_PCI_CONFIG_WRITE: u64 = 62;
+/// `vm_map` and `vm_unmap` (ABI `vm-map`, ADR-0071).
+#[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+pub const SYS_VM_MAP: u64 = 63;
+#[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+pub const SYS_VM_UNMAP: u64 = 64;
 /// The hardware log (ABI 0.55, ADR-0046): a driver's step, or on and off.
 pub const SYS_HW_LOG: u64 = 55;
 
@@ -282,6 +287,10 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
         SYS_VM_LEND => crate::virtual_guest::vm::sys_lend(args),
         #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
         SYS_PCI_CONFIG_WRITE => pci_config_write(args),
+        #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+        SYS_VM_MAP => crate::virtual_guest::vm::sys_map(args),
+        #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+        SYS_VM_UNMAP => crate::virtual_guest::vm::sys_unmap(args),
         _ => (NOT_SUPPORTED, 0),
     }
 }

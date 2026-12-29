@@ -969,10 +969,12 @@ impl Panel {
         };
         let saved = asked == Some(Wish::Remember);
         match result {
-            wp::POSSIBLE if !saved => {
+            wp::POSSIBLE | wp::POSSIBLE_PLAIN if !saved => {
                 // Not over another password that is being typed.
                 if self.open && self.page == Page::List {
                     self.show(Page::Remember, now);
+                    // Said before the answer, not after.
+                    self.note = (result == wp::POSSIBLE_PLAIN).then_some("wifi-readable");
                 }
             }
             wp::KEPT if saved => {
@@ -980,7 +982,7 @@ impl Panel {
                 self.want_known = true;
             }
             wp::KEPT | wp::OPEN | wp::UNKNOWN => {}
-            wp::NOT_ENCRYPTED => self.note = Some("wifi-not-encrypted"),
+            wp::NO_DISK => self.note = Some("wifi-no-disk"),
             wp::FULL => self.note = Some("wifi-full"),
             _ => self.note = Some("wifi-not-saved"),
         }

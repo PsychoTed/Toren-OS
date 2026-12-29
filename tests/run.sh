@@ -117,10 +117,12 @@ session-launcher         bios max     2 session_launcher selftest
 selftest-bios-epyc-rsb   bios EPYC,+ibpb 1 amd_rsb_fill  selftest
 selftest-bios-intel      bios Skylake-Client 4 selftest  selftest
 selftest-uefi-intel      uefi Skylake-Client 1 selftest  selftest
-core-threads-rest        bios Skylake-Client 4,cores=2,threads=2 selftest selftest
-core-threads-apart       uefi max     4,cores=2,threads=2 selftest selftest
+core-threads-leak        bios Skylake-Client 4,cores=2,threads=2 selftest selftest
+core-threads-apart       uefi max     4,cores=2,threads=2 core_threads_apart selftest
+core-threads-one-tests   bios max     4,cores=2,threads=2 core_threads_one_tests selftest
 core-threads-one         bios max     4,cores=2,threads=2 core_threads_one release
 core-threads-shared      uefi Skylake-Client 4,cores=2,threads=2 core_threads_shared release
+core-threads-speed       uefi max     4,cores=2,threads=2 core_threads_speed selftest
 core-threads-more        bios max     20,cores=10,threads=2 parked selftest
 stress-intel             bios Skylake-Client 4 stress    selftest
 crash-stack-intel        bios Skylake-Client 2 crash:stack selftest
@@ -279,6 +281,7 @@ driver-vm-attack-sound-iommu-intel bios max,+svm,+npt 2 driver_vm_attack_sound r
         CASES="
 driver-vm-wifi             bios max,+svm,+npt 1 driver_vm_wifi             release
 driver-vm-wifi-known       bios max,+svm,+npt 1 driver_vm_wifi_known       release
+driver-vm-wifi-plain       bios max,+svm,+npt 1 driver_vm_wifi_plain       release
 driver-vm-wifi-lent-iommu-intel bios max,+svm,+npt 2 driver_vm_wifi_lent    release
 "
     elif [ "${TEST_GUEST_CASE:-}" = driver_vm_sound ]; then
@@ -317,7 +320,9 @@ make_iso() {
         boot_diag_nosmp) cmdline="test=boot boottrace nosmp" ;;
         # From the file, below.
         core_threads_one) cmdline="test=boot" ;;
-        core_threads_shared) cmdline="test=boot threads=shared" ;;
+        core_threads_shared) cmdline="test=boot threads=shared barrier=on" ;;
+        core_threads_apart) cmdline="test=selftest threads=apart" ;;
+        core_threads_one_tests) cmdline="test=selftest threads=one" ;;
         boot_diag_no_i8042) cmdline="test=boot boottrace" ;;
         boot_diag_nops2) cmdline="test=boot boottrace nops2" ;;
         usb_hardware_log) cmdline="test=usb_keyboard_shell hwlog" ;;
@@ -370,7 +375,7 @@ make_iso() {
     if [[ "$value" = @(core_threads_one|core_threads_shared) ]]; then
         # The boot line wins over the file, which says the same in both.
         mkdir -p "$dir/toren"
-        echo 'threads = "one"' > "$dir/toren/boot.conf"
+        printf '%s\n' 'threads = "one"' 'barrier = "off"' > "$dir/toren/boot.conf"
         echo '    module_path: boot():/toren/boot.conf' >> "$dir/boot/limine/limine.conf"
     fi
     [ -n "$entry" ] && entry_modules "$entry" "$root/boot/limine/limine.conf" >> "$dir/boot/limine/limine.conf"
@@ -792,7 +797,7 @@ run_case_once() {
             -device nvme-ns,bus=nvme-ctrl,nsid=2,drive=nvme-unused)
     fi
     # QEMU's teaching device, which copies to any address that it is told.
-    [[ "$name" = attack-* ]] && devices=(-device edu,dma_mask=0xffffffff)
+    [[ "$name" = attack-* ]] && devices=(-device edu,dma_mask=0x1fffffffff)
     if [[ "$name" = sdhci-driver ]]; then
         # A memory card of 4 MiB, which counts in bytes (tests/aarch64.sh has a large one).
         local scratch="$OUT/$name-disk.raw"
@@ -900,13 +905,16 @@ run_case_once() {
             -device virtio-blk-pci,bus=virtio-port,drive=tfs-disk,disable-legacy=on,disable-modern=off)
         # SeaBIOS would boot the disk (its protective MBR has a boot signature).
         [[ "$name" = tfs-disk-gpt-backup ]] && devices+=(-boot order=d)
-    elif [[ "$name" = tfs-unlock* || "$name" = driver-vm-wifi-known ]]; then
+    elif [[ "$name" = tfs-unlock* || "$name" = driver-vm-wifi-@(known|plain) ]]; then
         # An encrypted pool (password `test`, recovery key 0x42, made on the host by
         # tfs-server's ignored test `write_unlock_test_pool`) in the Toren partition of a GPT
         # disk; the kernel case types the password or the recovery words into `unlock`.
         local tfs_disk="$OUT/$name-disk.raw" pool="$OUT/$name-pool.raw"
         rm -f "$tfs_disk" "$pool"
-        TFS_UNLOCK_TEST_POOL="$PWD/$pool" cargo test --locked --quiet --manifest-path user/Cargo.toml \
+        # Not encrypted, for the one case.
+        local plain=()
+        [[ "$name" = driver-vm-wifi-plain ]] && plain=(TFS_UNLOCK_TEST_POOL_PLAIN=1)
+        env "${plain[@]}" TFS_UNLOCK_TEST_POOL="$PWD/$pool" cargo test --locked --quiet --manifest-path user/Cargo.toml \
             -p tfs-server write_unlock_test_pool -- --ignored > "$OUT/$name-pool.log" 2>&1 || return 1
         python3 -I tests/gpt_disk.py sealed "$tfs_disk" "$pool" || return 1
         rm -f "$pool"
@@ -1049,9 +1057,9 @@ run_case_once() {
     local qmp=()
     [[ "$name" = reboot* ]] && qmp=(-qmp "unix:$OUT/$name.qmp,server=on,wait=off")
     # The last one counts.
-    [[ "$name" = driver-vm-wifi-known ]] && qmp=(-action reboot=reset)
+    [[ "$name" = driver-vm-wifi-@(known|plain) ]] && qmp=(-action reboot=reset)
     # QEMU's own network card would start the guest at once. These need one that starts when somebody asks for Wi-Fi.
-    [[ "$name" = driver-vm-wifi || "$name" = driver-vm-wifi-known ]] && qmp+=(-nic none)
+    [[ "$name" = driver-vm-wifi?(-known|-plain) ]] && qmp+=(-nic none)
     # Most computers have no COM1 (DOS-295). The exit code is then all that such a case can tell.
     local serial="file:$OUT/$name.log"
     [[ "$name" = no-serial-* ]] && serial=none && : > "$OUT/$name.log"
@@ -1143,6 +1151,7 @@ run_case_once() {
     if [[ "$name" = driver-vm-wifi* ]]; then
         local known=()
         [[ "$name" = driver-vm-wifi-known ]] && known=("$OUT/$name-disk.raw")
+        [[ "$name" = driver-vm-wifi-plain ]] && known=("$OUT/$name-disk.raw" plain)
         [[ "$name" = driver-vm-wifi-lent-* ]] && known=(lent)
         timeout "$TIMEOUT" python3 -I tests/driver_vm_wifi.py "$OUT/$name.mon" "$OUT/$name.log" "${known[@]}" >"$OUT/$name.input" 2>&1 &
         input_pid=$!
@@ -1874,18 +1883,30 @@ sys.exit(0 if ok else 1)
                     verdict="FAIL (PCI was not bypassed)"
                 fi
                 ;;
+            core-threads-speed)
+                # What it says of the speed is worth nothing here: QEMU's CPUs share no cores.
+                if [ "$(grep -acE '^TEST: core_threads_speed programs? [a-z]+: one [0-9]+%, apart [0-9]+%' "$OUT/$name.log")" != 6 ]; then
+                    verdict="FAIL (not everything was measured)"
+                fi
+                ;;
             core-threads-*)
                 # DOS-267. How many work and rest, whether two share a core, and whether the CPU leaks between them.
                 local want
                 case "$name" in
-                    core-threads-rest) want='working=2 resting=2 shared=false known=true leak=true' ;;
-                    core-threads-apart) want='working=4 resting=0 shared=true known=true leak=false' ;;
-                    core-threads-one) want='working=2 resting=2 shared=false known=true leak=false' ;;
-                    core-threads-shared) want='working=4 resting=0 shared=true known=true leak=true' ;;
-                    core-threads-more) want='working=16 resting=0 shared=true known=true leak=false' ;;
+                    core-threads-leak) want='working=4 resting=0 several=true how=Guard known=true leak=true' ;;
+                    core-threads-apart) want='working=4 resting=0 several=true how=Apart known=true leak=false' ;;
+                    core-threads-one*) want='working=2 resting=2 several=true how=One known=true leak=false' ;;
+                    core-threads-shared) want='working=4 resting=0 several=true how=Shared known=true leak=true' ;;
+                    core-threads-more) want='working=16 resting=0 several=true how=Guard known=true leak=false' ;;
                 esac
                 if ! grep -aqF "TEST: core_threads $want" "$OUT/$name.log"; then
                     verdict="FAIL (threads of a core: expected $want)"
+                fi
+                # QEMU hides the barrier (IBPB) without KVM, so this shows only that the choice arrives.
+                want=false
+                [ "$name" = core-threads-one ] && want=true
+                if ! grep -aqE "^TEST: user_barrier cpu=(true|false) on=(true|false) unwanted=$want" "$OUT/$name.log"; then
+                    verdict="FAIL (barrier between programs: expected unwanted=$want)"
                 fi
                 ;;
             boot-diag-nosmp)
@@ -2285,8 +2306,8 @@ export ISO_ROOT TFS_RECOVERY SIGN_UPDATE UPDATE_KEYS TEST_UPDATER LINUX_PROGRAMS
 # Keep the timer and 20-vCPU parking cases away from the parallel batch.
 # DOS-192: the parking case has aborted in QEMU's host RAM code under load.
 # Keep the vCPU count and accelerator, and propagate any repeat abort.
-awk '$1 !~ /^timer-/ && $1 != "parked-bios-smp20" && $1 != "core-threads-more"' <<< "$selected" | xargs -r -P "$JOBS" -L 1 bash -c 'run_case "$@"' _
-awk '$1 ~ /^timer-/ || $1 == "parked-bios-smp20" || $1 == "core-threads-more"' <<< "$selected" | xargs -r -P 1 -L 1 bash -c 'run_case "$@"' _
+awk '$1 !~ /^(timer-|parked-bios-smp20$|core-threads-)/' <<< "$selected" | xargs -r -P "$JOBS" -L 1 bash -c 'run_case "$@"' _
+awk '$1 ~ /^(timer-|parked-bios-smp20$|core-threads-)/' <<< "$selected" | xargs -r -P 1 -L 1 bash -c 'run_case "$@"' _
 
 fail=0
 echo

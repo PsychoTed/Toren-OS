@@ -111,7 +111,7 @@ without virtualization `vm-host` does not start, and the USB driver uses the ada
 `Driver VM: ended (...); starting it again`. The programs at the other end of its links (`xhci-driver`, `net-service`)
 look every two seconds whether it still runs, with a `notify_signal` that signals nothing. So Toren says that there is
 no network instead of waiting for one, and the USB driver offers its device to the new guest. A Wi-Fi network that is
-remembered on an encrypted disk is joined again. Any other went with the old guest, password included: `wifi` then says that
+remembered on the disk is joined again. Any other went with the old guest, password included: `wifi` then says that
 Linux ended and that the network has to be named again. After the third time the network through Linux stays off
 until Toren restarts.
 
@@ -273,8 +273,10 @@ to be remembered. While a wired card with a cable carries the traffic, the panel
   copies the kernel makes on the way (console keys, messages) are not overwritten. The test looks for it in the log.
 * **Remembered networks** ([ADR-0048](adr/0048-remembered-wifi-networks.md)): after a login the shell asks if the network is
   to be remembered. `vm-host` keeps it in `/system/secrets/wifi`, which only it can reach, and joins the one used last after
-  the next start. Another one is tried when that is not in reach. `tfs-server` refuses to write there unless the disk is
-  encrypted. No call gives a password back. On a disk without encryption, or from a USB stick, nothing is remembered.
+  the next start. Another one is tried when that is not in reach. On a disk that is not
+  encrypted `tfs-server` encrypts that file itself, but with a key that lies on the same disk: **whoever takes the disk can read the
+  password**, and the shell and the panel say so before the user answers. No call gives a password back. Without a disk, as when Toren runs from the
+  installation image, nothing is remembered.
 * **The name of a network is called out only when the user says that it is hidden** (`wifi --hidden <network>`), because
   everybody nearby can hear it. All others are only listened for. Toren remembers which are hidden.
 * `wifi --scan` lists the networks in reach, the 32 strongest, with their strength. Whoever has an access point nearby
@@ -445,7 +447,8 @@ needed, one program may have nearly all RAM, and a guest that does not give back
    all RAM. They are shown to the guest in a separate range of addresses, and taken away by the same steps as in 3 when the program ends.
 5. **Several CPUs,** last: shaders are compiled in the guest, but one CPU shows whether it works.
 
-1 came with lending the card. 2 and the kernel's part of 3 and 4 come next, then the first Toren program that draws on it, and 5 after measurements. The kernel had
+1 came with lending the card. **The kernel's part of 2, 3 and 4 is built** (`vm_map` and `vm_unmap`, [ABI](ABI.md)) and took 12 KiB; nothing uses it yet. It has been tried in
+QEMU with AMD's kind of nested tables and with both makers' IOMMUs, but not on a real computer and not with Intel's nested tables, which QEMU does not imitate. Next come the first Toren program that draws on it, and 5 after measurements. The kernel had
 756 KiB of its 850 when this was decided, and each step says what it costs.
 
 ### How a program's drawing reaches the guest
@@ -467,8 +470,8 @@ guest: one render process for each connection virglrenderer, then Mesa's NVK, th
 **A connection** is one opening of `/dev/dri/renderD128`. A Windows game is many Linux processes, and several of them open the card. Each connection has an endpoint of
 its own to `vm-host`, so that nobody can name another's areas, and there is a limit on how many a program may have.
 
-**Memory: the program's side makes it, the guest only borrows it.** Mesa has a mode for this, where the card says that it has *guest VRAM* (`VIRTGPU_PARAM_GUEST_VRAM`):
-the driver first asks for a piece of memory, and then tells the renderer to import it (`VkImportMemoryResourceInfoMESA`). Without that mode the renderer picks the memory
+**Memory: the program's side makes it, the guest only borrows it.** Mesa has a mode for this, *guest VRAM*, which the Linux library turns on in the `capset` that it passes on (the last
+number, `use_guest_vram`): the driver first asks for a piece of memory, and then tells the renderer to import it (`VkImportMemoryResourceInfoMESA`). Without that mode the renderer picks the memory
 itself, which would put it in the guest's own memory and count it as nobody's. So:
 
 | Memory | Who makes it | Whose it is |
@@ -494,7 +497,7 @@ The kernel relies on step 2 only, never on the guest's answer.
 | To the guest | Contents |
 |---|---|
 | `begin`, `end` | A connection's number. `end` stops its render process |
-| `area` | Number, address in the range, size |
+| `area` | Number, address in the range, size, who uses it |
 | `drop` | Number; answered with `dropped` |
 | `submit` | Commands for `virglrenderer`, which queue, and a number to answer with when they are done |
 
@@ -506,15 +509,25 @@ The kernel relies on step 2 only, never on the guest's answer.
 
 Most commands never take this way. Venus puts them in a ring in one of the shared areas, which the render process reads by itself, and `submit` only wakes it when it has gone to sleep.
 
-**What the Linux library answers** as `/dev/dri/renderD128`. This is all that the driver asks for in Mesa 26.2.4 (`vn_renderer_virtgpu.c`):
+**What the Linux library answers** as `/dev/dri/renderD128` (`linux/src/cards.rs`; built, but nothing in Toren answers it yet). This is all that the driver asks for in Mesa 26.2.8
+(`vn_renderer_virtgpu.c`):
 
 | Call | Answer |
 |---|---|
-| `GETPARAM`, `GET_CAPS`, `CONTEXT_INIT` | 3D, blobs, guest VRAM and the `capset`; the last one is `begin` |
-| `RESOURCE_CREATE_BLOB`, `MAP`, `RESOURCE_INFO`, `GEM_CLOSE` | New memory objects and `area`; the program's own mapping of it; its size; `drop` |
-| `EXECBUFFER` | `submit`, with sync objects that are signalled by `done`. It reaches the library as a notification, which can be waited for together with other events |
-| `PRIME_HANDLE_TO_FD`, `PRIME_FD_TO_HANDLE` | A descriptor for the memory object, which is how a finished picture goes to the window without a copy |
-| Sync objects (`DRM_IOCTL_SYNCOBJ_*`) | Kept in the library; the guest does not see them |
+| `GETPARAM`, `GET_CAPS`, `CONTEXT_INIT` | 3D, blobs that the program can reach, sizes in steps of 64 KiB, and the `capset`; the last one only checks what is asked for |
+| `RESOURCE_CREATE_BLOB`, `MAP`, `RESOURCE_INFO`, `GEM_CLOSE` | New memory objects and `area`; the program's own mapping of it; its number and size; `drop`. Numbers rise and are not used again within a connection |
+| `EXECBUFFER` | `submit`, and a descriptor that is ready to read once `done` has come. It can be waited for together with other events, and sent to another process. `SYNC_IOC_FILE_INFO` says whether it is ready |
+| `PRIME_HANDLE_TO_FD`, `PRIME_FD_TO_HANDLE` | A descriptor for the memory, which is how a finished picture goes to the window without a copy |
+| `DMA_BUF_IOCTL_IMPORT_SYNC_FILE`, `EXPORT_SYNC_FILE`, `SYNC` on that memory | The first waits until the commands behind the descriptor have been carried out; the second gives a descriptor that is ready at once. So a window never gets a picture that the card is still drawing. Without these calls the driver shows it at once |
+| Sync objects (`DRM_IOCTL_SYNCOBJ_*`) | None. `GET_CAP` says so, and the driver then keeps its own, made of the descriptors from `EXECBUFFER` |
+
+The connection to `vm-host` opens with the first call that needs it: many programs open the card only to see what it is.
+
+This was tried on Linux on 2026-12-29: `linux/tests` ran a Vulkan program with Flathub's Mesa 26.2.8, unchanged, against `virglrenderer` 1.0.0 and Mesa's software driver. It filled 30 MiB
+and waited for that. `virglrenderer` had to be changed for the test: that version cannot import memory for its own use (rings) from outside, only memory for Vulkan.
+
+**Who uses an area in the guest** goes with it, because `virglrenderer` treats the two kinds differently: the renderer itself (rings, commands, replies; it maps them) or Vulkan (the memory of
+a device; it is imported as a `dma-buf`). The library tells them apart as `virglrenderer` does: only the second kind has a name in Vulkan (`blob_id`).
 
 **Not known yet:**
 

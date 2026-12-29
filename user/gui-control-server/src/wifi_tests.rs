@@ -211,9 +211,9 @@ fn a_new_network_takes_its_password_and_may_be_remembered() {
 }
 
 #[test]
-fn a_disk_without_encryption_says_why_nothing_is_remembered() {
+fn without_a_disk_it_says_why_nothing_is_remembered() {
     let mut service = Service::new(&[("home", 1, 50)]);
-    service.remember = wp::NOT_ENCRYPTED;
+    service.remember = wp::NO_DISK;
     let mut panel = opened(&mut service);
     click(&mut panel, Hit::Row(0), NOW);
     type_password(&mut panel, NOW);
@@ -223,12 +223,35 @@ fn a_disk_without_encryption_says_why_nothing_is_remembered() {
     service.serve(&mut panel, NOW + SECOND);
     assert_eq!(
         (panel.page(), panel.note()),
-        (Page::List, Some("wifi-not-encrypted"))
+        (Page::List, Some("wifi-no-disk"))
     );
     click(&mut panel, Hit::Button(Button::Leave), NOW + SECOND);
     service.serve(&mut panel, NOW + 2 * SECOND);
     assert_eq!(service.asked(wp::JOIN).last(), Some(&&[0, 0][..]));
     assert_eq!((panel.state().0, panel.sign()), ("wifi-idle", Wifi::Off));
+}
+
+#[test]
+fn a_disk_without_encryption_is_told_before_the_answer() {
+    for button in [Button::Remember, Button::Forgo] {
+        let mut service = Service::new(&[("home", 1, 50)]);
+        service.remember = wp::POSSIBLE_PLAIN;
+        let mut panel = opened(&mut service);
+        click(&mut panel, Hit::Row(0), NOW);
+        type_password(&mut panel, NOW);
+        click(&mut panel, Hit::Button(Button::Connect), NOW);
+        service.serve(&mut panel, NOW);
+        service.status = wp::JOINED;
+        service.serve(&mut panel, NOW + SECOND);
+        assert_eq!(
+            (panel.page(), panel.note()),
+            (Page::Remember, Some("wifi-readable"))
+        );
+        click(&mut panel, Hit::Button(button), NOW + 2 * SECOND);
+        service.serve(&mut panel, NOW + 2 * SECOND);
+        let after = (button == Button::Remember).then_some("wifi-remembered");
+        assert_eq!((panel.page(), panel.note()), (Page::List, after));
+    }
 }
 
 #[test]
@@ -445,7 +468,8 @@ fn every_text_fits() {
         "wifi-slow",
         "wifi-other",
         "wifi-remembered",
-        "wifi-not-encrypted",
+        "wifi-readable",
+        "wifi-no-disk",
         "wifi-full",
         "wifi-not-saved",
         "wifi-password",
