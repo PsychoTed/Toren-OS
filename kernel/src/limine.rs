@@ -467,15 +467,22 @@ impl Module {
     }
 }
 
-/// Copy the module list. A module that does not lie wholly in an
-/// "executable and modules" region, or has no name, is left out, and noted:
-/// the kernel would otherwise read memory it does not own.
+/// Copy the module list. What is left out is noted.
 fn copy_modules() -> alloc::vec::Vec<Module> {
+    let Some(r) = MODULES.response() else { return alloc::vec::Vec::new() };
+    let modules = usable_modules();
+    crate::skipped::note("boot modules", r.count, modules.len() as u64, "outside the modules' memory, empty or no name");
+    modules
+}
+
+/// The modules in the bootloader's answer, without those that do not lie wholly in an "executable and modules" region or
+/// have no name: the kernel would otherwise read memory it does not own.
+fn usable_modules() -> alloc::vec::Vec<Module> {
     let Some(r) = MODULES.response() else { return alloc::vec::Vec::new() };
     let hhdm = crate::mm::hhdm_offset();
     let regions: alloc::vec::Vec<MemmapEntry> =
         MEMMAP.response().map(|m| m.entries().filter(|e| e.kind == MEMMAP_EXECUTABLE_AND_MODULES).copied().collect()).unwrap_or_default();
-    let modules: alloc::vec::Vec<Module> = r.files()
+    r.files()
         .filter_map(|f| {
             let phys = (f.address as u64).checked_sub(hhdm)?;
             let end = phys.checked_add(f.size)?;
@@ -483,9 +490,7 @@ fn copy_modules() -> alloc::vec::Vec<Module> {
             let name = File::text(f.path).rsplit('/').next().unwrap_or("");
             (inside && f.size > 0 && !name.is_empty()).then(|| Module { name: name.into(), phys, size: f.size })
         })
-        .collect();
-    crate::skipped::note("boot modules", r.count, modules.len() as u64, "outside the modules' memory, empty or no name");
-    modules
+        .collect()
 }
 
 /// `toren/boot.conf` from the UEFI configuration table, for a start with Secure Boot on.
@@ -584,6 +589,14 @@ pub fn boot_disk() -> [u8; 16] {
 pub fn boot_conf() -> Option<&'static [u8]> {
     let module = modules().iter().find(|m| m.name == "boot.conf").map(Module::bytes);
     module.or_else(|| kept()?.boot_conf.as_ref().map(|bytes| &bytes[..]))
+}
+
+/// What `read` finds in `toren/boot.conf` before the answers are kept ([`boot_conf`]).
+pub fn early_boot_conf<T>(read: impl Fn(&[u8]) -> Option<T>) -> Option<T> {
+    match usable_modules().iter().find(|m| m.name == "boot.conf") {
+        Some(module) => read(module.bytes()),
+        None => read(&boot_conf_table()?),
+    }
 }
 
 /// The boot modules (empty before the bootloader memory is reclaimed).
