@@ -503,7 +503,7 @@ Known differences from Linux:
   socket that listens is shared as on Linux.
 * What an `epoll` watches belongs to the process. After `fork` parent and child each have their own copy, where
   Linux has one that they share.
-* An `epoll` cannot watch another one (`EINVAL`). `poll` and `select` can wait for one.
+* An `epoll` can watch another one, up to five in a row, as on Linux (`ELOOP` beyond that, and for a ring). Electron waits that way for what Node waits for.
 * `epoll_wait` looks at all watched descriptors, so its time grows with their number. On Linux it grows with the
   number that are ready. To be measured before a server with thousands of connections matters.
 * Closing a socket with unread data ends the stream for the other side, without `ECONNRESET`. The same goes for a
