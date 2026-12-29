@@ -1418,7 +1418,7 @@ pub fn test_user_protection() -> bool {
     let Some(Target::Module(module)) = find_any("elftest") else { return false };
     let kept = crate::selftest::kept_frames();
     let threads = crate::sched::list().len();
-    let now = || (crate::sched::sharing() as u32, if crate::arch::security().barrier { 1 } else { 2 });
+    let now = || (crate::sched::sharing() as u32, if crate::arch::security().barrier { 1 } else { 2 }, crate::arch::smp::branches() as u32);
     let start = now();
     let security = crate::arch::security();
     let run = |args: &str, right| {
@@ -1433,14 +1433,22 @@ pub fn test_user_protection() -> bool {
         ("protection 1 3", 1, 3),
         ("protection 2 2", 2, 2),
         ("protection 2 1", 2, 1),
+        ("protection 4 1", 4, 1),
+        ("protection 4 3", 4, 3),
+        ("protection 4 2", 4, 2),
     ] {
-        let has = if which == 1 { security.threads.known } else { security.has_barrier || value == 2 };
+        let has = match which {
+            1 => security.threads.known,
+            2 => security.has_barrier || value == 2,
+            _ => security.branches == crate::arch::KernelBranches::EachEntry,
+        };
         let before = now();
         let status = run(args, rights::SEND);
         let want = match (has, which) {
             (false, _) => before,
-            (true, 1) => (value, before.1),
-            _ => (before.0, value),
+            (true, 1) => (value, before.1, before.2),
+            (true, 2) => (before.0, value, before.2),
+            _ => (before.0, before.1, value),
         };
         let code = if has { crate::syscall::OK } else { crate::syscall::NOT_SUPPORTED } as u32;
         if status != Some(Exited(code)) || now() != want {
@@ -1457,6 +1465,22 @@ pub fn test_user_protection() -> bool {
         ok &= crate::sched::set_sharing(how);
     }
     crate::sched::set_barrier(start.1 == 1 || !security.has_barrier);
+    // A Linux program does nothing for it: the kernel is protected from it from its first call on, and only from it.
+    #[cfg(target_arch = "x86_64")]
+    {
+        let before = crate::arch::smp::branches();
+        ok &= crate::arch::smp::set_branches(crate::cpu::Branches::Guard);
+        crate::test::take_entries();
+        let started = start_image(Personality::Linux, module.name.as_str(), module.bytes(), "guarded", &[], &[], None);
+        let status = started.ok().and_then(|p| p.wait(20_000));
+        let entries = crate::test::take_entries();
+        ok &= status == Some(Exited(0)) && match (crate::arch::cpu::pretends_ibrs(), entries) {
+            (true, (with, without, others)) => with >= 100 && without == 0 && others == 0,
+            (false, _) => true,
+        };
+        crate::test::line(format_args!("user_protection guarded={status:?} entries={entries:?}"));
+        ok &= crate::arch::smp::set_branches(before);
+    }
     ok && now() == start && crate::sched::wait_threads(threads, 3000) && crate::selftest::kept_frames() == kept
 }
 

@@ -64,10 +64,21 @@ const SYSCALL_MARK: u64 = 0x100;
 
 global_asm!(
     ".section .entry.text,\"ax\"",
-    // The way in and out, twice: as is, and with isolated page tables
-    // (`isolation`). Two entries rather than a branch, so that a CPU that needs
-    // no isolation pays nothing, and none can guess wrong before `sysret`.
-    ".macro toren_syscall isolated",
+    // Before a program runs again: its own guesses may be as fast as they can. rsp is the thread's kernel stack.
+    ".macro toren_branches_free",
+    "cmp byte ptr gs:[{ibrs}], 0",
+    "je 90f",
+    "push rax", "push rcx", "push rdx",
+    "mov eax, gs:[{spec_program}]", "xor edx, edx",
+    "mov ecx, {spec_ctrl}",
+    "wrmsr",
+    "pop rdx", "pop rcx", "pop rax",
+    "90:",
+    ".endm",
+    // The way in and out, four times: as is, with isolated page tables
+    // (`isolation`), and each of them with IBRS (`cpu::KernelBranches`). Entries rather
+    // than branches, so that a CPU that needs nothing pays nothing, and none can guess wrong.
+    ".macro toren_syscall isolated, ibrs",
     "swapgs",
     "mov gs:[{user_rsp}], rsp",
     ".if \\isolated",
@@ -87,6 +98,13 @@ global_asm!(
     "push rax", "push rbx", "push rcx", "push rdx", "push rsi", "push rdi", "push rbp",
     "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
     "cld",
+    // From here on no branch follows what the program has taught the CPU. There is none before this.
+    ".if \\ibrs",
+    "mov ecx, {spec_ctrl}",
+    "mov eax, 1",
+    "xor edx, edx",
+    "wrmsr",
+    ".endif",
     // Kärnstacken är sidjusterad och 22 värden (176 byte) har lagts på:
     // rsp är 16-justerad vid `call`.
     "mov rdi, rsp",
@@ -95,6 +113,12 @@ global_asm!(
     "jnz 6f",
     // Avbrotten är avstängda igen (handler). Alla användarens register
     // tillbaka, utom rcx och r11 som `sysret` använder.
+    ".if \\ibrs",
+    "mov ecx, {spec_ctrl}",
+    "mov eax, gs:[{spec_program}]",
+    "xor edx, edx",
+    "wrmsr",
+    ".endif",
     "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10", "pop r9", "pop r8",
     "pop rbp", "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rbx", "pop rax",
     "add rsp, 16",
@@ -134,6 +158,7 @@ global_asm!(
     ".if \\isolated",
     "jmp toren_isolated_iret",
     ".else",
+    "toren_branches_free",
     "cmp byte ptr gs:[{clear_buffers}], 0",
     "je 7f",
     "verw word ptr [rip + {verw_selector}]",
@@ -144,10 +169,16 @@ global_asm!(
     ".endm",
     ".global toren_syscall_entry",
     "toren_syscall_entry:",
-    "toren_syscall 0",
+    "toren_syscall 0, 0",
+    ".global toren_syscall_entry_ibrs",
+    "toren_syscall_entry_ibrs:",
+    "toren_syscall 0, 1",
     ".global toren_syscall_entry_isolated",
     "toren_syscall_entry_isolated:",
-    "toren_syscall 1",
+    "toren_syscall 1, 0",
+    ".global toren_syscall_entry_isolated_ibrs",
+    "toren_syscall_entry_isolated_ibrs:",
+    "toren_syscall 1, 1",
     ".purgem toren_syscall",
     "",
     // Första hoppet till användarläge. rdi = ingång, rsi = stack, rdx =
@@ -169,6 +200,7 @@ global_asm!(
     "xor r12d, r12d", "xor r13d, r13d", "xor r14d, r14d", "xor r15d, r15d",
     "cmp qword ptr gs:[{kernel_cr3}], 0",
     "jne toren_isolated_iret",
+    "toren_branches_free",
     "cmp byte ptr gs:[{clear_buffers}], 0",
     "je 6f",
     "verw word ptr [rip + {verw_selector}]",
@@ -178,7 +210,11 @@ global_asm!(
     ".hidden toren_enter_user_iret",
     "toren_enter_user_iret:",
     "iretq",
+    ".purgem toren_branches_free",
     ".section .text",
+    ibrs = const super::smp::PERCPU_IBRS,
+    spec_program = const super::smp::PERCPU_SPEC_PROGRAM,
+    spec_ctrl = const cpu::IA32_SPEC_CTRL,
     clear_buffers = const super::smp::PERCPU_CLEAR_USER_BUFFERS,
     verw_selector = sym super::cpu::VERW_SELECTOR,
     user_rsp = const PERCPU_USER_RSP,
@@ -196,6 +232,8 @@ global_asm!(
 unsafe extern "C" {
     fn toren_syscall_entry();
     fn toren_syscall_entry_isolated();
+    fn toren_syscall_entry_ibrs();
+    fn toren_syscall_entry_isolated_ibrs();
     fn toren_enter_user(entry: u64, stack: u64, arg: u64, ss: u64) -> !;
     static toren_enter_user_iret: u8;
     static toren_irq_return_iret: u8;
@@ -217,8 +255,9 @@ pub fn init_cpu() {
     const _: () = assert!(USER_CS32 & 3 == 3);
     const _: () = assert!(USER_DS == USER_CS32 + 8 && USER_CS == USER_CS32 + 16);
     wrmsr(STAR, (sysret_base << 48) | ((KERNEL_CS as u64) << 32));
-    let entry = if super::isolation::on() { toren_syscall_entry_isolated } else { toren_syscall_entry };
-    wrmsr(LSTAR, entry as *const () as u64);
+    set_entry(false);
+    cpu::keep_branches_apart();
+    super::smp::refresh_branches();
     // From 32-bit code (`compat`), and only on AMD: refused.
     wrmsr(CSTAR, super::compat::toren_syscall_compat as *const () as u64);
     // `sysenter`, which 32-bit code could try, is a #GP while its CS is 0.
@@ -232,6 +271,31 @@ pub fn init_cpu() {
     cpu::enable_syscall();
     super::fpu::init_cpu();
     disable_fsgsbase();
+}
+
+/// This CPU (`local`) has IBRS at each entry from now on, or not (`cpu::KernelBranches`). Interrupts are off. A system call that is
+/// under way when it changes leaves the way it came in: at worst its program runs with IBRS until its next call.
+pub(super) fn guard_branches(local: &super::smp::PerCpu, on: bool) {
+    // The kernel on the core's other thread may be without IBRS, so this program must not reach it either (STIBP). With
+    // `Branches::All` it has IBRS too.
+    let apart = on && super::smp::branches() == crate::cpu::Branches::Guard && cpu::has_stibp();
+    local.spec_program.store(if apart { cpu::STIBP } else { 0 }, Ordering::Relaxed);
+    if on != local.ibrs.load(Ordering::Relaxed) {
+        // Now for the kernel; every way out turns it off for the program.
+        cpu::restrict_branches(on);
+        local.ibrs.store(on, Ordering::Release);
+        set_entry(on);
+    }
+}
+
+fn set_entry(ibrs: bool) {
+    let entry = match (super::isolation::on(), ibrs) {
+        (false, false) => toren_syscall_entry,
+        (false, true) => toren_syscall_entry_ibrs,
+        (true, false) => toren_syscall_entry_isolated,
+        (true, true) => toren_syscall_entry_isolated_ibrs,
+    };
+    wrmsr(LSTAR, entry as *const () as u64);
 }
 
 const CR4_FSGSBASE: u64 = 1 << 16;

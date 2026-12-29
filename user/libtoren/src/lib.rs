@@ -282,6 +282,11 @@ pub enum Protection {
     Shared,
     /// The barrier between programs (IBPB).
     Barrier(bool),
+    /// The kernel against Spectre v2, where the processor needs it at each entry: from all programs, only from Linux and
+    /// Windows programs and virtual machines, or from none.
+    KernelFromAll,
+    KernelFromGuarded,
+    KernelOpen,
 }
 
 /// Changes what programs are protected from, now (ABI `protection-set`, ADR-0075). When it returns, that holds on every core.
@@ -294,6 +299,9 @@ pub fn protection_set(protection: Handle, choice: Protection) -> Result<(), Erro
         Protection::Guard => (1, 3),
         Protection::Shared => (1, 4),
         Protection::Barrier(on) => (2, if on { 1 } else { 2 }),
+        Protection::KernelFromAll => (4, 1),
+        Protection::KernelFromGuarded => (4, 2),
+        Protection::KernelOpen => (4, 3),
     };
     call(65, [protection.0.into(), which, value, 0, 0, 0]).map(|_| ())
 }

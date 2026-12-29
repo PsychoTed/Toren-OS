@@ -405,6 +405,13 @@ drivers can access MMIO. AMD and Hygon do not use these Intel buffer-clearing
 mechanisms, though the processors from Zen 3 on would need `VERW` too (TSA, DOS-304). Selection depends on the CPU and microcode exposing the features.
 This does not cover retpoline or CET.
 
+### The kernel against Spectre v2 (DOS-303)
+
+A program can teach the processor where the kernel's indirect jumps go. Processors with enhanced (Intel) or automatic (AMD) IBRS prevent it once a bit is set at start. Older ones with IBRS
+must be told at each way into the kernel, and told off on the way out, which about doubles the cost of a system call. There it is done
+for Linux and Windows programs and virtual machines, unless the user chooses more or less with `branches=`. While the barrier between programs is off it is done for all.
+`switch_user_domain` decides when a CPU changes program, after the barrier. [ADR-0076](adr/0076-foreign-code-is-marked-by-toren.md) has the rules, what is not covered, and what it costs. `security` shows the state.
+
 ### The two threads of a core (SMT, DOS-267)
 
 What a CPU clears when it changes program does not help against a program that runs on the core's other thread at the same time.
