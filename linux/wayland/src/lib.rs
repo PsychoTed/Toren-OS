@@ -11,8 +11,8 @@
 //! Everything that a program sends is untrusted. One that breaks the protocol gets the error that the protocol has
 //! for it, and its connection ends.
 //!
-//! Written from the protocol's descriptions, `wayland.xml`, `xdg-shell.xml`, `viewporter.xml` and
-//! `xdg-decoration-unstable-v1.xml`.
+//! Written from the protocol's descriptions, `wayland.xml`, `xdg-shell.xml`, `viewporter.xml`,
+//! `linux-dmabuf-v1.xml` and `xdg-decoration-unstable-v1.xml`.
 //! The older `org_kde_kwin_server_decoration` has only three requests and two events, and is written from its interface.
 
 #![cfg_attr(not(test), no_std)]
@@ -51,6 +51,8 @@ pub struct Screen {
     pub refresh: i32,
     /// How many pixels a unit of the program's sizes should have.
     pub scale: i32,
+    /// The number of the graphics card (`st_rdev`), if programs have one.
+    pub card: Option<u64>,
 }
 
 /// Pixels of a picture. `x` and `y` are inside it.
@@ -227,9 +229,9 @@ pub trait Host {
     /// The first `len` bytes of the file, to read them. `None` if the file is no memory or not that long: a
     /// program must not be able to make it shorter later.
     fn map(&mut self, file: Self::File, len: u32) -> Option<Self::Memory>;
-    /// A new file with this text and a zero after it, which the program can read and map, but not change for others.
+    /// A new file with this in it, which the program can read and map, but not change for others.
     /// It gets it with [`Client::output_files`]. `None` without memory.
-    fn text_file(&mut self, text: &str) -> Option<Self::File>;
+    fn new_file(&mut self, data: &[u8]) -> Option<Self::File>;
     /// The program made the file longer and wants to use `len` bytes. If it cannot be, `memory` stays.
     fn grow(&mut self, memory: &mut Self::Memory, len: u32) -> bool;
 
