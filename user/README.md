@@ -128,8 +128,9 @@ Paths are checked after removing `.`, `..` and repeated `/`; TFS has no symbolic
 protocol no hard links, so the checked path is the path used (`tfs-server/src/access.rs`).
 
 **Secrets (ADR-0048).** `tfs-secrets` (RECEIVE, optional; its own thread) reaches only `/system/secrets`, where `vm-host` keeps
-the remembered Wi-Fi networks. No other endpoint reaches it, and `LIST` of `/system` does not show it there. On a pool that is
-not encrypted, or in RAM, every change through it fails with error 25.
+the remembered Wi-Fi networks. No other endpoint reaches it, and `LIST` of `/system` does not show it there. In RAM
+every change through it fails with error 25. On a disk that is not encrypted the server encrypts each file (`tfs-server/src/under_key.rs`) with a
+key in `/config/keys`, which no client can reach, and a file is written with one request. `POOL_STATE` answers here too, with the state alone.
 
 **Installed apps (ADR-0065).** `tfs-apps` (RECEIVE, optional; its own thread) serves the worker that starts installed apps for
 the desktop. It reads `/apps`, opens folders there to read, and makes and opens the apps' own folders in `/user/apps/linux`.
@@ -252,7 +253,7 @@ keeps no per-client state. Integers are little-endian.
 | 6 `DISKS` | `u32` start index | The disk driver's `DESCRIBE` reply, unchanged (`block-protocol.rs`): the disk and its partitions from the start index, for `lsblk`. Not on `tfs-settings` |
 | 7 `RENAME` | `u16` from length, from path, to path | Empty. One transaction: an existing file at the target is replaced atomically (write a temporary file, then rename it over the real one); an existing directory only by a directory, and only if it is empty |
 | 8 `UNLOCK` | `u8` kind (1 recovery key, 2 password), then the 32-byte key or the password (at most 1024 bytes) | Empty: the pool is mounted. Only on `tfs-unlock` |
-| 9 `POOL_STATE` | Empty | `u8` state (0 RAM, 1 locked, 2 open, 3 open and encrypted), `u32` Argon2id budget in KiB. Only on `tfs-unlock` |
+| 9 `POOL_STATE` | Empty | `u8` state (0 RAM, 1 locked, 2 open, 3 open and encrypted), `u32` Argon2id budget in KiB. Only on `tfs-unlock`, and on `tfs-secrets` without the budget |
 | 0xffffffff | Reply only | `u32` error code: 1 malformed, 2 not found, 3 exists, 4 not a directory, 5 is a directory, 6 not empty, 7 no space, 8 invalid name, 9 internal, 10 no disk, 11 the disk driver did not answer, 12 permission denied (settings directories), 13 a directory cannot move into itself, 14 the pool is encrypted and locked, 15 wrong password or recovery key, 16 the password needs more memory than this computer may spend, 17 not locked |
 
 A request that carries capabilities is malformed. Each changing request is one TFS transaction:

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """The shell's `wifi` joins an imitated Wi-Fi network through Linux in the driver VM (docs/DRIVER_VM.md).
 
-    driver_vm_wifi.py <QEMU monitor socket> <serial log> [disk image | lent]
+    driver_vm_wifi.py <QEMU monitor socket> <serial log> [disk image [plain] | lent]
 
 With the disk (encrypted, password `test`) Toren must remember the network across a restart, and tell nobody the
-password (ADR-0048).
+password (ADR-0048). With `plain` the disk is not encrypted: Toren must say so before it asks, and the password must still
+not be on the disk as text.
 
 With `lent` Linux has a network card of the machine from the start (ADR-0067), before anybody asks for Wi-Fi.
 
@@ -34,6 +35,7 @@ KEYS = {" ": "spc", "-": "minus", "/": "slash"}
 def main():
     monitor, log = sys.argv[1], Path(sys.argv[2])
     lent = sys.argv[3:] == ["lent"]
+    plain = sys.argv[4:] == ["plain"]
     disk = Path(sys.argv[3]) if sys.argv[3:] and not lent else None
 
     def text():
@@ -48,7 +50,7 @@ def main():
             time.sleep(0.05)
         raise TimeoutError(f"no {what} after {seconds} s; the output so far:\n{text()[start:].decode(errors='replace')}")
 
-    wait_for(rb"\nPassword: $" if disk else rb"toren:/> ", 0, 120)
+    wait_for(rb"\nPassword: $" if disk and not plain else rb"toren:/> ", 0, 120)
     with socket.socket(socket.AF_UNIX) as connection:
         connection.settimeout(3)
         connection.connect(monitor)
@@ -83,6 +85,8 @@ def main():
             wait_for(rb"\n" + answer + rb"\n(?s:.*)toren:/> $", start, seconds)
 
         def unlock():
+            if plain:
+                return
             start = len(text())
             send("test")
             wait_for(rb"\nUnlocked\.\n(?s:.*)toren:/> $", start, 60)
@@ -95,12 +99,16 @@ def main():
             for key, answer in (("n", rb"n\n"), ("y", rb"y\nRemembered[^\n]*\n")):
                 start = len(text())
                 join("toren-test", "correct horse", b"Connected")
-                wait_for(rb"\nRemember this network\? \[y/N\] $", start, 10)
+                told = rb"This disk is not encrypted: [^\n]*\n"
+                wait_for(rb"\n" + (told if plain else b"") + rb"Remember this network\? \[y/N\] $", start, 10)
+                if not plain and seen(told, text()[start:]):
+                    raise AssertionError("an encrypted disk is said not to be")
                 start = len(text())
                 connection.sendall(f"sendkey {key} 40\n".encode())
                 wait_for(answer + rb"(?s:.*)toren:/> $", start, 10)
             shell("wifi --list", b"toren-test")
-            shell("cat /system/secrets/wifi", rb"[^\n]*permission denied[^\n]*")
+            for path in ("/system/secrets/wifi", "/config/keys/secrets"):
+                shell(f"cat {path}", rb"[^\n]*permission denied[^\n]*")
             start = len(text())
             send("ls /system")
             wait_for(rb"\ntoren:/> $", start, 10)
@@ -109,7 +117,7 @@ def main():
 
             start = len(text())
             connection.sendall(b"system_reset\n")
-            wait_for(rb"\nPassword: $", start, 120)
+            wait_for(rb"\ntoren:/> $" if plain else rb"\nPassword: $", start, 120)
             start = len(text())
             unlock()
             # Nobody asks for it.
@@ -184,7 +192,7 @@ def main():
             join("toren-test", "wrong horse", b"Wrong password")
             start = len(text())
             join("toren-test", "correct horse", b"Connected")
-            wait_for(rb"\nNot remembered: [^\n]* encrypted disk\n", start, 10)
+            wait_for(rb"\nNot remembered: Toren runs without a disk[^\n]*\n", start, 10)
             in_log(rb"linux: driver-vm: wifi power saving off")
             # The card is Toren's now. Nobody gives out addresses in that network.
             wait_for(rb"net-service: asking for an address", start, 30)

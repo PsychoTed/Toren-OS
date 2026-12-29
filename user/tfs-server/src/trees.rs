@@ -49,7 +49,7 @@ const SOCKETS: &[u8] = b"sockets";
 /// The longest that a change waits.
 pub const SAVE_AFTER_NS: u64 = 1_000_000_000;
 /// The most that waits, which is memory of this server.
-pub(super) const SAVE_AFTER_BYTES: u64 = 1 << 20;
+pub(super) const SAVE_AFTER_BYTES: u64 = 4 << 20;
 /// What a request counts for besides its data: the parts of the tree that it changes.
 const REQUEST_BYTES: u64 = 4096;
 

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 """Join an imitated Wi-Fi network from the desktop: the panel under the tray's network icon (docs/DRIVER_VM.md).
 
-    driver_vm_wifi_panel.py ISO_ROOT LINUX RAMDISK POOL WORK [--screenshots DIR]
+    driver_vm_wifi_panel.py ISO_ROOT LINUX RAMDISK POOL WORK [--plain] [--screenshots DIR]
 
 ISO_ROOT is what `make iso USER_FEATURES=gui-control-server/test-menu-trace` put together; the compositor then prints
 where the icon, the networks and the buttons are. LINUX and RAMDISK are the guest with the access point `toren-test`,
@@ -10,7 +10,8 @@ as for driver_vm_wifi.py, and POOL is the encrypted pool of tfs-server's `write_
 WORK is a directory for the image and the disk. `make test-driver-vm-wifi-panel` does all of it.
 
 The network is picked with the pointer, a wrong password is told, the right one joins, and the network is remembered,
-left, and joined again without the password. The password is nowhere in the clear.
+left, and joined again without the password. The password is nowhere in the clear. With `--plain` POOL is not encrypted
+(`TFS_UNLOCK_TEST_POOL_PLAIN`), and the panel must say so before the answer (ADR-0048).
 """
 import argparse
 import re
@@ -48,9 +49,10 @@ def image(root, linux, ramdisk, work, names="driver-vm-"):
 
 
 class Desktop(Toren):
-    """Toren on an encrypted disk, in a computer that can run the driver VM."""
+    """Toren on a disk, encrypted if not `plain`, in a computer that can run the driver VM."""
 
-    def __init__(self, iso, disk):
+    def __init__(self, iso, disk, plain):
+        self.plain = plain
         super().__init__(str(iso), devices=[
             "-cpu", "max,+svm,+npt", "-device", "pcie-root-port,id=virtio-port",
             "-drive", f"if=none,id=tfs-disk,format=raw,file={disk}",
@@ -59,7 +61,7 @@ class Desktop(Toren):
             "-nic", "none", "-boot", "order=d"])
 
     def wait_serial(self, text, timeout=60):
-        if text == b"toren:/>" and b"Password: " not in self.transcript:
+        if text == b"toren:/>" and not self.plain and b"Password: " not in self.transcript:
             super().wait_serial(b"Password: ", timeout)
             self.shell("test")
         super().wait_serial(text, timeout)
@@ -132,7 +134,8 @@ def check(toren, picture):
     lit(toren, False)
     print("wifi panel: the screen is dark while it asks for the password")
     toren.key("ret")
-    _, buttons = toren.panel(lambda sign, page, state, note: page == "remember" and sign == "Joined", 90)
+    _, buttons = toren.panel(lambda sign, page, state, note: page == "remember" and sign == "Joined"
+                             and note == ("wifi-readable" if toren.plain else "-"), 90)
     picture("remember")
     lit(toren, True)
     # What comes at once was meant for something else.
@@ -159,13 +162,14 @@ def main():
     parser = argparse.ArgumentParser()
     for name in ("root", "linux", "ramdisk", "pool", "work"):
         parser.add_argument(name, type=Path)
+    parser.add_argument("--plain", action="store_true")
     parser.add_argument("--screenshots", type=Path)
     args = parser.parse_args()
     args.work.mkdir(parents=True, exist_ok=True)
     disk = args.work / "disk.raw"
     disk.unlink(missing_ok=True)
     subprocess.run([sys.executable, "-I", str(ROOT / "tests/gpt_disk.py"), "sealed", str(disk), str(args.pool)], check=True)
-    with Desktop(image(args.root, args.linux, args.ramdisk, args.work), disk) as toren:
+    with Desktop(image(args.root, args.linux, args.ramdisk, args.work), disk, args.plain) as toren:
         def picture(name):
             if args.screenshots:
                 path = (args.screenshots / f"{name}.png").resolve()

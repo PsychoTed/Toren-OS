@@ -439,6 +439,10 @@ test-driver-vm-wifi-panel:
 	    -p tfs-server write_unlock_test_pool -- --ignored
 	python3 -I tests/driver_vm_wifi_panel.py build/iso_root "$(DRIVER_VM_LINUX)" "$(DRIVER_VM_RAMDISK)" \
 	    build/wifi-panel-pool.raw build/test-virtual-guest/wifi-panel $(if $(SCREENSHOTS),--screenshots "$(SCREENSHOTS)")
+	TFS_UNLOCK_TEST_POOL_PLAIN=1 TFS_UNLOCK_TEST_POOL="$(CURDIR)/build/wifi-panel-pool.raw" cargo test --locked --quiet \
+	    --manifest-path user/Cargo.toml -p tfs-server write_unlock_test_pool -- --ignored
+	python3 -I tests/driver_vm_wifi_panel.py build/iso_root "$(DRIVER_VM_LINUX)" "$(DRIVER_VM_RAMDISK)" \
+	    build/wifi-panel-pool.raw build/test-virtual-guest/wifi-panel --plain
 
 # The desktop's volume panel (docs/SOUND.md), with the same guest as `-sound`. SCREENSHOTS=<directory> keeps pictures.
 test-sound-panel:

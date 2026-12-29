@@ -65,6 +65,10 @@ mod protocol;
 mod block;
 
 #[cfg(target_os = "none")]
+#[path = "../../tfs-server/src/together.rs"]
+mod together;
+
+#[cfg(target_os = "none")]
 mod slot;
 
 #[cfg(target_os = "none")]
@@ -144,6 +148,7 @@ mod target {
     use crate::image::{BLOCK, Image};
     use crate::service::{self, NewKeys, Service};
     use crate::settings::Settings;
+    use crate::together::WritesTogether;
     use alloc::string::String;
     use alloc::vec;
     use core::fmt::Write;
@@ -155,6 +160,9 @@ mod target {
     use tfs::crypto::{Entropy, EntropyError};
     use tfs::dev::BlockDevice;
     use tfs::keys::{Argon2Params, Secret};
+
+    /// The partition for TFS. Setup writes a lot in small pieces, which USB sticks are often slow at.
+    type Pool = WritesTogether<BlockClient>;
 
     libtoren::entry!(run);
 
@@ -731,17 +739,17 @@ mod target {
         // opened again (with each secret).
         let Some(secrets) = secrets else {
             say!("installer: 3/5 formatting the Toren partition (TFS, not encrypted)\n");
-            let tfs = BlockClient::open_with(block, &PART_TOREN.to_le_bytes())?;
+            let tfs = open_pool(block)?;
             let now = file_time_ns();
             drop(Service::create(tfs, seed()?, now).map_err(|_| "formatting TFS failed")?);
-            let tfs = BlockClient::open_with(block, &PART_TOREN.to_le_bytes())?;
+            let tfs = open_pool(block)?;
             let mut files =
                 Service::mount(tfs, now).map_err(|_| "the new TFS pool does not open")?;
             apps::install(&mut files);
             return finish(block);
         };
         say!("installer: 3/5 formatting the Toren partition (encrypted TFS)\n");
-        let tfs = BlockClient::open_with(block, &PART_TOREN.to_le_bytes())?;
+        let tfs = open_pool(block)?;
         let now = file_time_ns();
         let keys = NewKeys {
             recovery: &secrets.recovery,
@@ -764,7 +772,7 @@ mod target {
         ] {
             // One at a time.
             drop(files.take());
-            let tfs = BlockClient::open_with(block, &PART_TOREN.to_le_bytes())?;
+            let tfs = open_pool(block)?;
             let opened = Service::unlock(
                 tfs,
                 secret,
@@ -780,6 +788,12 @@ mod target {
         }
 
         finish(block)
+    }
+
+    /// The Toren partition, for TFS: what follows each other is written in one request.
+    fn open_pool(block: Handle) -> Result<Pool, &'static str> {
+        let tfs = BlockClient::open_with(block, &PART_TOREN.to_le_bytes())?;
+        Ok(WritesTogether::new(tfs, blockproto::WINDOW_BYTES as usize))
     }
 
     /// Steps 4 and 5: the partition table, read back.

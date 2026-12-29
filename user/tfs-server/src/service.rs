@@ -7,8 +7,9 @@ use crate::access::{self, Access};
 use crate::protocol::{
     CLEAR, ENTRY_HEADER, ERR_EXISTS, ERR_INTERNAL, ERR_INVALID_NAME, ERR_INVALID_RENAME,
     ERR_IS_A_DIRECTORY, ERR_IS_A_LINK, ERR_MALFORMED, ERR_NO_SPACE, ERR_NOT_A_DIRECTORY,
-    ERR_NOT_EMPTY, ERR_NOT_ENCRYPTED, ERR_NOT_FOUND, FAILURE, KIND_DIR, KIND_FILE, KIND_LINK, LIST,
-    MAPPED_BYTES, MKDIR, READ, REMOVE, RENAME, SYSTEM_OWN, SYSTEM_RAN, WRITE,
+    ERR_NOT_EMPTY, ERR_NOT_FOUND, ERR_NOT_KEPT, FAILURE, KIND_DIR, KIND_FILE, KIND_LINK, LIST,
+    MAPPED_BYTES, MKDIR, POOL_STATE, READ, REMOVE, RENAME, STATE_OPEN, STATE_OPEN_ENCRYPTED,
+    STATE_RAM, SYSTEM_OWN, SYSTEM_RAN, WRITE,
 };
 use alloc::boxed::Box;
 use alloc::vec;
@@ -45,6 +46,8 @@ pub mod trees;
 #[cfg(test)]
 #[path = "trees_tests.rs"]
 mod trees_tests;
+#[path = "under_key.rs"]
+mod under_key;
 
 /// The RAM pool: 2048 blocks of 4 KiB (8 MiB). About 4 MiB of it holds file data; the rest is
 /// TFS's fixed areas and reserve (measured 2026-12-15: 4 MiB pools hold only about 1 MiB).
@@ -102,6 +105,8 @@ pub struct Service<D: BlockDevice = MemDevice> {
     /// secret, so a failed superblock write leaves the service failing closed (see
     /// [`Service::finish`]).
     sealed: bool,
+    /// The pool is on a disk ([`Service::set_on_disk`]).
+    on_disk: bool,
     /// Per-object grants for `tfs-powerbox` ([`objects`]): in memory only, gone at restart.
     grants: objects::Grants,
     /// Clients that work in a folder by object number ([`trees`]).
@@ -474,6 +479,7 @@ impl<D: BlockDevice> Service<D> {
             fs: Some(fs),
             vol,
             sealed,
+            on_disk: false,
             grants: objects::Grants::default(),
             trees: trees::Trees::default(),
             last_read: LastRead::default(),
@@ -536,6 +542,7 @@ impl<D: BlockDevice> Service<D> {
             fs: Some(fs),
             vol,
             sealed,
+            on_disk: false,
             grants: objects::Grants::default(),
             trees: trees::Trees::default(),
             last_read: LastRead::default(),
@@ -585,8 +592,25 @@ impl<D: BlockDevice> Service<D> {
     }
 
     /// The pool is encrypted.
+    #[cfg(test)]
     pub fn sealed(&self) -> bool {
         self.sealed
+    }
+
+    /// The pool is on a disk and not in RAM, so what is written stays. Until this is said, no
+    /// passwords are taken.
+    #[allow(dead_code)] // the installer takes none
+    pub fn set_on_disk(&mut self) {
+        self.on_disk = true;
+    }
+
+    /// `STATE_*`, of a pool that is open.
+    pub fn state(&self) -> u8 {
+        match (self.sealed, self.on_disk) {
+            (true, _) => STATE_OPEN_ENCRYPTED,
+            (false, true) => STATE_OPEN,
+            (false, false) => STATE_RAM,
+        }
     }
 
     /// Handle one request (`op`, `payload`) that came through an endpoint with `access` and
@@ -617,6 +641,13 @@ impl<D: BlockDevice> Service<D> {
                 Err(code) => failure(out, code),
             };
         }
+        if op == POOL_STATE && access == Access::Secrets && payload.is_empty() && !out.is_empty() {
+            out[0] = self.state();
+            return (op, 1);
+        }
+        // Here and not in the client, so that no mistake there puts a password on an open disk.
+        let state = self.state();
+        let under_key = access == Access::Secrets && state != STATE_OPEN_ENCRYPTED;
         let result = Request::parse(op, payload)
             .and_then(|request| {
                 let (first, second) = request.paths();
@@ -624,16 +655,20 @@ impl<D: BlockDevice> Service<D> {
                     Some(second) => access::check(access, op, &[first, second]),
                     None => access::check(access, op, &[first]),
                 }?;
-                // Here and not in the client, so that no mistake there puts a password on an
-                // open disk.
-                if access == Access::Secrets && !self.sealed && !matches!(op, LIST | READ) {
-                    return Err(ERR_NOT_ENCRYPTED);
+                if under_key && state == STATE_RAM && !matches!(op, LIST | READ) {
+                    return Err(ERR_NOT_KEPT);
                 }
                 Ok(request)
             })
             .and_then(|request| match request {
                 Request::List { start, path } => self.list(access, start, path, out),
+                Request::Read { offset, path } if under_key => {
+                    self.read_under_key(offset, path, out)
+                }
                 Request::Read { offset, path } => self.read(offset, path, out),
+                Request::Write { offset, path, data } if under_key => {
+                    self.write_under_key(path, offset, data)
+                }
                 Request::Write { offset, path, data } => self.write(path, offset, data),
                 Request::Mkdir(path) => self.mutate(path, |fs, vol, dir, name| {
                     fs.mkdir(vol, dir, name).map(drop)
@@ -1044,7 +1079,7 @@ mod tests {
     }
 
     #[test]
-    fn secrets_are_written_only_in_an_encrypted_pool() {
+    fn secrets_are_kept_only_on_a_disk_and_never_as_text() {
         let path = b"/system/secrets/wifi";
         let mut request = 0u64.to_le_bytes().to_vec();
         request.extend_from_slice(&(path.len() as u16).to_le_bytes());
@@ -1061,20 +1096,91 @@ mod tests {
         let read = [&0u64.to_le_bytes()[..], path].concat();
 
         let mut open = Service::new(1024, [7; 32], 1).unwrap();
+        open.set_random(|| Some([3; 32]));
+        let state = |s: &mut Service| ask(s, Access::Secrets, POOL_STATE, b"");
+        assert_eq!(state(&mut open), Ok(vec![STATE_RAM]));
         for (op, payload) in [(MKDIR, &b"/system"[..]), (WRITE, &request)] {
             assert_eq!(
                 ask(&mut open, Access::Secrets, op, payload),
-                Err(ERR_NOT_ENCRYPTED)
+                Err(ERR_NOT_KEPT)
             );
         }
 
+        // On a disk that is not encrypted.
+        open.set_on_disk();
+        assert_eq!(state(&mut open), Ok(vec![STATE_OPEN]));
+        for path in [&b"/system"[..], b"/system/secrets"] {
+            ask(&mut open, Access::Secrets, MKDIR, path).unwrap();
+        }
+        let missing = ask(&mut open, Access::Secrets, READ, &read);
+        assert_eq!(missing, Err(ERR_NOT_FOUND));
+        ask(&mut open, Access::Secrets, WRITE, &request).unwrap();
+        let mut from = read.clone();
+        for (offset, rest) in [(0, &b"secret"[..]), (4, b"et"), (6, b""), (u64::MAX, b"")] {
+            from[..8].copy_from_slice(&offset.to_le_bytes());
+            let all = ask(&mut open, Access::Secrets, READ, &from).unwrap();
+            assert_eq!((&all[..8], &all[8..]), (&6u64.to_le_bytes()[..], rest));
+        }
+        let on_disk = |s: &mut Service, path: &[u8]| {
+            let mut out = [0; 256];
+            let len = s.read(0, path, &mut out).unwrap();
+            out[8..len].to_vec()
+        };
+        let first = on_disk(&mut open, path);
+        assert!(!first.windows(4).any(|part| part == b"secr"));
+        assert_eq!(on_disk(&mut open, access::SECRETS_KEY), [3; 32]);
+        // Every write has a nonce of its own, and the key stays.
+        open.set_random(|| Some([4; 32]));
+        ask(&mut open, Access::Secrets, WRITE, &request).unwrap();
+        assert_ne!(on_disk(&mut open, path), first);
+        assert_eq!(on_disk(&mut open, access::SECRETS_KEY), [3; 32]);
+        // After a restart.
+        let mut disk = open.fs.take().unwrap().into_device();
+        let mut again = Service::mount(&mut disk, 2).unwrap();
+        again.set_on_disk();
+        let mut out = [0; 256];
+        let answer = again.handle(Access::Secrets, READ, &read, &mut out, 2);
+        assert_eq!((answer, &out[8..14]), ((READ, 14), &b"secret"[..]));
+        drop(again);
+        let mut open = Service::mount(disk, 2).unwrap();
+        open.set_on_disk();
+        // Without random bytes nothing is written, and what was there stays.
+        let refused = ask(&mut open, Access::Secrets, WRITE, &request);
+        assert_eq!(refused, Err(ERR_INTERNAL));
+        assert!(ask(&mut open, Access::Secrets, READ, &read).is_ok());
+        open.set_random(|| Some([5; 32]));
+        // Damaged, cut off, or with another key or none: as if it were not there, until the next write.
+        let whole = on_disk(&mut open, path);
+        let mut damaged = whole.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        for (file, bad) in [
+            (&path[..], &damaged[..]),
+            (path, &whole[..20]),
+            (path, b"secret"),
+            (access::SECRETS_KEY, &[9; 32]),
+            (access::SECRETS_KEY, b"short"),
+        ] {
+            open.settle();
+            open.write(file, 0, bad).unwrap();
+            let gone = ask(&mut open, Access::Secrets, READ, &read);
+            assert_eq!(gone, Err(ERR_NOT_FOUND), "{file:?}");
+            ask(&mut open, Access::Secrets, WRITE, &request).unwrap();
+            assert!(ask(&mut open, Access::Secrets, READ, &read).is_ok());
+        }
+
+        // On an encrypted disk the file is as it was sent, and there is no key beside it.
+        let mut open = Service::new(1024, [7; 32], 1).unwrap();
+        open.set_on_disk();
         open.sealed = true;
+        assert_eq!(state(&mut open), Ok(vec![STATE_OPEN_ENCRYPTED]));
         for path in [&b"/system"[..], b"/system/secrets"] {
             ask(&mut open, Access::Secrets, MKDIR, path).unwrap();
         }
         ask(&mut open, Access::Secrets, WRITE, &request).unwrap();
         let all = ask(&mut open, Access::Secrets, READ, &read).unwrap();
         assert_eq!(&all[8..], b"secret");
+        assert_eq!(on_disk(&mut open, path), b"secret");
+        assert_eq!(open.look(access::KEYS_ROOT), Err(ERR_NOT_FOUND));
         // Nobody else sees that there is something.
         let list = [&0u32.to_le_bytes()[..], b"/system/"].concat();
         for access in [Access::General, Access::Powerbox] {
@@ -1658,7 +1764,8 @@ mod tests {
 /// The encrypted pool of the QEMU cases `tfs-unlock` and `tfs-unlock-recovery` (tests/run.sh
 /// runs this with `TFS_UNLOCK_TEST_POOL=<file>`, then `tests/gpt_disk.py sealed` puts it in a
 /// disk's Toren partition): 64 MiB, password `test` at the Argon2id floor, recovery key 0x42
-/// (its words are in kernel/src/test/cases.rs). Fixed, public secrets: a test disk only.
+/// (its words are in kernel/src/test/cases.rs). With `TFS_UNLOCK_TEST_POOL_PLAIN` set it is not
+/// encrypted, for `driver-vm-wifi-plain`. Fixed, public secrets: a test disk only.
 #[cfg(test)]
 mod unlock_test_pool {
     use super::*;
@@ -1682,6 +1789,10 @@ mod unlock_test_pool {
     fn write_unlock_test_pool() {
         let path = std::env::var("TFS_UNLOCK_TEST_POOL").expect("TFS_UNLOCK_TEST_POOL");
         let mut d = MemDevice::new(16384);
+        if std::env::var("TFS_UNLOCK_TEST_POOL_PLAIN").is_ok() {
+            drop(Service::create(&mut d, [0x17; 32], 1).unwrap());
+            return std::fs::write(path, d.into_image()).unwrap();
+        }
         let keys = NewKeys {
             recovery: &[0x42; 32],
             password: Some((b"test", Argon2Params::MIN)),

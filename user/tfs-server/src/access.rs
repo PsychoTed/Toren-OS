@@ -34,13 +34,18 @@ pub const SETTINGS_ROOTS: &[&[u8]] = &[b"/system/settings", b"/user/settings"];
 /// that volume exists it is a directory of the one volume.
 pub const POWERBOX_ROOT: &[u8] = b"/config/powerbox";
 
-/// Passwords of Wi-Fi networks (ADR-0048). Nothing is written here unless the pool is encrypted
-/// (`service.rs`).
+/// Passwords of Wi-Fi networks (ADR-0048). In a pool that is not encrypted the files here are
+/// (`under_key.rs`), and in RAM nothing is kept.
 pub const SECRETS_ROOT: &[u8] = b"/system/secrets";
 
 /// Files that a tree client (`service/trees.rs`) has open but whose last name is gone. Only the
 /// server itself uses this directory, and empties it when it mounts the volume.
 pub const UNLINKED_ROOT: &[u8] = b"/config/unlinked";
+
+/// The key of the files in [`SECRETS_ROOT`] when the pool is not encrypted (`under_key.rs`). Only the
+/// server itself uses this directory.
+pub const KEYS_ROOT: &[u8] = b"/config/keys";
+pub const SECRETS_KEY: &[u8] = b"/config/keys/secrets";
 
 /// Every protected directory, for checks that only ask "protected or not" (`OPEN`, `CREATE`
 /// and `GRANT` below a folder never reach any of them).
@@ -50,6 +55,7 @@ pub const PROTECTED_ROOTS: &[&[u8]] = &[
     POWERBOX_ROOT,
     SECRETS_ROOT,
     UNLINKED_ROOT,
+    KEYS_ROOT,
 ];
 
 /// Where each app's private data is (ADR-0038 section 5). An ordinary client reaches it by path; a
@@ -66,6 +72,12 @@ pub const WINDOWS_APPS_ROOT: &[u8] = b"/user/apps/windows";
 /// The name in [`LINUX_APPS_ROOT`] of what Linux programs that are not installed write (ADR-0045 section 8), with a folder for
 /// each that runs. No app has an id that starts with a dot.
 pub const LOOSE: &[u8] = b".files";
+
+/// The name in [`LINUX_APPS_ROOT`] of what says which app a folder in [`DOWNLOADS`] is of (docs/COMPATIBILITY.md).
+pub const OWNERS: &[u8] = b".downloads";
+
+/// Where an app that asks for it has a folder with its name.
+pub const DOWNLOADS: &[u8] = b"/user/Downloads";
 
 /// The name in [`WINDOWS_APPS_ROOT`] of what is left of the programs that the user removed, with a folder for each.
 pub const REMOVED: &[u8] = b".old";
@@ -121,7 +133,7 @@ enum Place {
     Private,
     /// [`SECRETS_ROOT`] or anything under it.
     Secret,
-    /// [`UNLINKED_ROOT`] or anything under it.
+    /// [`UNLINKED_ROOT`], [`KEYS_ROOT`] or anything under them.
     Hidden,
     /// [`ASSETS_ROOT`] or anything under it.
     Shipped,
@@ -206,6 +218,7 @@ fn place(path: &[u8]) -> Option<Place> {
         (POWERBOX_ROOT, Place::Private),
         (SECRETS_ROOT, Place::Secret),
         (UNLINKED_ROOT, Place::Hidden),
+        (KEYS_ROOT, Place::Hidden),
         (ASSETS_ROOT, Place::Shipped),
     ] {
         let (root, root_len) = parts(root)?;
@@ -229,7 +242,9 @@ pub fn hidden(access: Access, path: &[u8]) -> Option<&'static [u8]> {
 /// May a request `op` on `path` come through `tfs-apps`? It reads the installed programs, of which it
 /// can hand on a folder that nobody changes, and hands on the folder of one app in
 /// [`LINUX_APPS_ROOT`], which it can make. It keeps the Windows programs in [`WINDOWS_APPS_ROOT`] itself, since
-/// nothing installs them for it, and so has that as a whole. It can clear one of those in [`LOOSE`] or [`REMOVED`].
+/// nothing installs them for it, and so has that as a whole. It can clear one of those in [`LOOSE`] or [`REMOVED`]. It makes the
+/// apps' folders in [`DOWNLOADS`] and hands them on. That can be any folder right in there, as only [`OWNERS`] says which are the
+/// apps', and it keeps that itself.
 fn check_apps(op: u32, path: &[u8]) -> Option<bool> {
     let (path, len) = parts(path)?;
     let path = &path[..len];
@@ -244,14 +259,18 @@ fn check_apps(op: u32, path: &[u8]) -> Option<bool> {
     let (windows, windows_len) = parts(WINDOWS_APPS_ROOT)?;
     let in_windows = path.strip_prefix(&windows[..windows_len]);
     let windows = in_windows.is_some();
+    let owners = one_app && path[own_len] == OWNERS;
+    let (downloads, downloads_len) = parts(DOWNLOADS)?;
+    let in_downloads = path.strip_prefix(&downloads[..downloads_len]);
+    let for_app = matches!(in_downloads, Some([_]));
     Some(match op {
         CLEAR => {
             one_app && matches!(path[own_len..], [LOOSE, _])
                 || matches!(in_windows, Some([REMOVED, _]))
         }
-        MKDIR => one_app || above || windows,
-        TREE => one_app || windows,
-        TREE_TO_READ => windows,
+        MKDIR => one_app || above || windows || for_app || in_downloads == Some(&[]),
+        TREE => one_app || windows || for_app,
+        TREE_TO_READ => windows || owners || for_app,
         _ => false,
     })
 }
@@ -356,14 +375,28 @@ mod tests {
             b"/config/powerbox",
             b"/config/unlinked",
             b"/config/unlinked/7",
+            b"/config/keys",
+            b"/config/keys/secrets",
             b"/system/secrets",
             b"/system/secrets/wifi",
             b"/system/assets",
         ] {
             assert_eq!(check_tree(path), Err(ERR_DENIED), "{path:?}");
         }
-        for access in [Access::General, Access::Settings, Access::Powerbox] {
+        for access in [
+            Access::General,
+            Access::Settings,
+            Access::Powerbox,
+            Access::Secrets,
+            Access::Apps,
+            Access::Packages,
+        ] {
             assert!(!ok(access, READ, &[b"/config/unlinked/7"]));
+            for op in [LIST, READ, WRITE, MKDIR, REMOVE] {
+                for path in [KEYS_ROOT, SECRETS_KEY] {
+                    assert!(!ok(access, op, &[path]), "{access:?} op {op}");
+                }
+            }
         }
     }
 
@@ -531,6 +564,22 @@ mod tests {
             }
             assert_eq!(tree(TREE, path), path == DATA, "{path:?}");
             assert!(!tree(TREE_TO_READ, path), "{path:?}");
+        }
+        // The apps' folders in Downloads: made and handed on, but not Downloads itself, nor what is further in.
+        let downloads = &b"/user/Downloads"[..];
+        let (browser, inside) = (b"/user/Downloads/Browser", b"/user/Downloads/Browser/a");
+        assert!(ok(Access::Apps, MKDIR, &[downloads]) && ok(Access::Apps, MKDIR, &[browser]));
+        assert!(!ok(Access::Apps, MKDIR, &[inside]));
+        for op in [TREE, TREE_TO_READ] {
+            assert!(tree(op, browser) && !tree(op, downloads) && !tree(op, inside));
+        }
+        // And whose they are.
+        let owner = &b"/user/apps/linux/.downloads/Browser/org.example.Browser"[..];
+        assert!(ok(Access::Apps, MKDIR, &[owner]) && tree(TREE_TO_READ, owner));
+        for path in [downloads, browser, inside, owner] {
+            for op in [LIST, READ, WRITE, REMOVE, CLEAR] {
+                assert!(!ok(Access::Apps, op, &[path]), "op {op} {path:?}");
+            }
         }
         // The Windows programs, all of them.
         for path in [

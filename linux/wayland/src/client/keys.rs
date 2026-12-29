@@ -161,13 +161,13 @@ impl<H: Host> Client<H> {
 
     pub(super) fn new_keyboard(&mut self, host: &mut H, keyboard: u32, version: u32) -> Done {
         self.add(keyboard, Kind::Keyboard)?;
-        let text = keymap::text(self.keys.keyboard.layout());
-        let Some(file) = host.text_file(&text) else {
+        let mut text = keymap::text(self.keys.keyboard.layout()).into_bytes();
+        text.push(0);
+        let Some(file) = host.new_file(&text) else {
             return fault(DISPLAY, NO_MEMORY, "there is no memory for the keymap");
         };
         self.output_files.push(file);
-        // With the zero.
-        let size = u32::try_from(text.len()).unwrap_or(0).saturating_add(1);
+        let size = u32::try_from(text.len()).unwrap_or(0);
         event(&mut self.output, keyboard, 0, |e| {
             e.uint(XKB);
             e.uint(size);

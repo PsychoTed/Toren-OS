@@ -200,11 +200,11 @@ class Toren:
                 raise RuntimeError("QEMU exited")
             self.transcript.extend(chunk)
 
-    def wait_serial(self, text, timeout=60):
+    def wait_serial(self, text, timeout=60, after=0):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             self.pump()
-            if text in self.transcript:
+            if text in self.transcript[after:]:
                 return
         raise TimeoutError(f"no {text!r} on the serial port")
 
@@ -291,6 +291,33 @@ class Toren:
         top = LAUNCHED[1] - (40 if own else 0)
         self.content = LAUNCHED[0], min(top, screen - 40 - 8 - nodes[0].height)
         return nodes
+
+    def start_installed(self, app):
+        """Start the installed Linux app `app` on a desktop that is there already, from the Apps menu. Where it is in the
+        transcript: such an app has no tree."""
+        def press(key):
+            mark = len(self.transcript)
+            self.key(key)
+            self.wait_menu(after=mark)
+            return self.menu_line(after=mark)
+
+        press("meta_l")
+        line = press("left")
+        for _ in range(20):
+            if line.startswith("linux "):
+                break
+            line = press("down")
+        else:
+            raise LookupError(f"no installed apps in the Apps menu ({line})")
+        line, last = press("right"), None
+        while not line.endswith(f"app:{app}"):
+            if line == last:
+                raise LookupError(f"{app} is not in the Apps menu ({line})")
+            line, last = press("down"), line
+        mark = len(self.transcript)
+        self.key("ret")
+        self.cursor = None
+        return mark
 
     def menu_line(self, after=0):
         """The newest whole `gui-menu:` line after transcript offset `after`."""

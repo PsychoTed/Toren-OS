@@ -69,6 +69,8 @@ mod service;
 mod heap;
 #[cfg(any(target_os = "none", toren))]
 mod shared;
+#[cfg(any(test, target_os = "none", toren))]
+mod together;
 
 /// The client of the file trees, for the tests.
 #[cfg(all(test, not(any(target_os = "none", toren))))]
@@ -96,6 +98,7 @@ mod target {
         unlock_code, unlock_limits,
     };
     use crate::shared::Buffers;
+    use crate::together::WritesTogether;
     use alloc::boxed::Box;
     use alloc::vec::Vec;
     use core::cell::UnsafeCell;
@@ -273,8 +276,7 @@ mod target {
     fn state(pool: &Pool) -> u8 {
         match (&pool.service, &pool.locked) {
             (_, Some(_)) => protocol::STATE_LOCKED,
-            (Some(s), None) if s.sealed() => protocol::STATE_OPEN_ENCRYPTED,
-            (Some(_), None) if BLOCK.load(Ordering::Acquire) != 0 => protocol::STATE_OPEN,
+            (Some(s), None) => s.state(),
             _ => protocol::STATE_RAM,
         }
     }
@@ -1184,7 +1186,7 @@ mod target {
     /// The pool's device: one type for both, so TFS is compiled once.
     enum Device {
         Ram(MemDevice),
-        Disk(ReadsAhead<BlockClient>),
+        Disk(ReadsAhead<WritesTogether<BlockClient>>),
     }
 
     impl BlockDevice for Device {
@@ -1222,7 +1224,8 @@ mod target {
 
     fn on_disk(disk: BlockClient) -> Device {
         let most = crate::blockproto::WINDOW_BYTES as usize;
-        Device::Disk(ReadsAhead::new(disk, most))
+        let together = if disk.read_only() { 0 } else { most };
+        Device::Disk(ReadsAhead::new(WritesTogether::new(disk, together), most))
     }
 
     /// The pool on the disk behind `block`, or `None` (with a console line saying why) when
@@ -1255,7 +1258,8 @@ mod target {
                 Some(Opened::Locked(on_disk(disk)))
             }
             DiskKind::Tfs => match Service::mount(on_disk(disk), now) {
-                Ok(service) => {
+                Ok(mut service) => {
+                    service.set_on_disk();
                     say("tfs-server: mounted TFS volume 'home' from disk\n");
                     crate::block::mounted(block);
                     if !disk_is_test {
@@ -1295,7 +1299,8 @@ mod target {
                 });
                 let seed = seed()?;
                 match Service::create(on_disk(disk), seed, now) {
-                    Ok(service) => {
+                    Ok(mut service) => {
+                        service.set_on_disk();
                         say("tfs-server: TFS volume 'home' created on disk\n");
                         Some(Opened::Service(Box::new(service)))
                     }
