@@ -56,6 +56,7 @@ docs=https://github.com/PsychoTed/Toren-OS/blob/$commit
 
 - \`$iso\`: Toren OS for a PC with UEFI. Write it to a USB stick (Rufus: DD image mode) and start the computer from it. It can be tried
   without changing the computer. "Install Toren OS" in its menu **erases the disk that you choose**.
+  "Set up Toren OS on this stick" makes the stick keep apps, files and settings, and leaves the computer's own disks alone.
 - \`SHA256SUMS.txt\`: check the download with \`sha256sum --check --ignore-missing SHA256SUMS.txt\`.
 - \`*licenses.txt\`: the licenses, which are on the ISO too.
 - \`driver-vm-sources.tar\`: the source of the Linux that Toren runs its Wi-Fi, network cards and sound with ($guest).$wine_files

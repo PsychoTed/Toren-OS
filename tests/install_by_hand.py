@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 """Install Toren from the ISO that people get, as they do: with a keyboard, and nothing changed.
 
-    install_by_hand.py [--usb] <directory for its files> <ISO> <its kernel> <QEMU and its options...>
+    install_by_hand.py [--usb | --stick] <directory for its files> <ISO> <its kernel> <QEMU and its options...>
 
 The other install cases (tests/run.sh) run a kernel that types for itself. This one starts the ISO of
 `make iso`, chooses "Install Toren OS" in its menu, installs an encrypted system (the recovery words
@@ -16,8 +16,12 @@ With `--usb` it is "Install Toren OS on a USB disk" (docs/INSTALLER.md): the ISO
 disk and the keyboard are on the same USB controller, and there are three disks inside the computer, of
 which not one byte may change. Two USB disks must be refused. The installed Toren must find its files on
 the USB disk also when a disk inside has the same system and files, with the same identity.
+
+With `--stick` it is "Set up Toren OS on this stick": the same, but Toren is installed on the stick that has the
+ISO, and it is another USB disk that may not change.
 """
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -32,6 +36,7 @@ PASSWORD = "test"
 SLOT_A = 3
 ENTRY = "Install Toren OS"
 USB_ENTRY = "Install Toren OS on a USB disk"
+STICK_ENTRY = "Set up Toren OS on this stick"
 APPS = "/linux-apps.bundle"
 PROMPT = rb"toren:/> "  # What the drivers log may come right after it.
 START = time.monotonic()
@@ -275,7 +280,8 @@ def allow_less(pc):
 
 
 def main():
-    on_usb = sys.argv[1] == "--usb"
+    on_stick = sys.argv[1] == "--stick"
+    on_usb = on_stick or sys.argv[1] == "--usb"
     arguments = sys.argv[1 + on_usb:]
     out, iso, kernel = (Path(a) for a in arguments[:3])
     qemu = arguments[3:]
@@ -286,7 +292,16 @@ def main():
         file.truncate((6 if has_apps else 2) << 30)
 
     names = [line[1:].strip() for line in config.splitlines() if line.startswith("/")]
-    if on_usb:
+    if on_stick:
+        # The disk starts with the ISO, as a stick that it was written to.
+        with open(iso, "rb") as source, open(disk, "r+b") as file:
+            shutil.copyfileobj(source, file, 1 << 20)
+        inside = Inside(out)
+        other = out / "other.raw"
+        with open(other, "wb") as file:
+            file.truncate(2 << 30)
+        installer = usb(disk, other) + inside.options()
+    elif on_usb:
         # A stick can be written to, and the firmware does: not the ISO itself.
         stick = out / "stick.raw"
         subprocess.run(["cp", iso, stick], check=True)
@@ -311,11 +326,13 @@ def main():
     else:
         installer = virtio(disk) + cd(iso)
     with Machine(out, "installer", qemu, installer) as pc:
-        pc.choose(names, USB_ENTRY if on_usb else ENTRY)
+        pc.choose(names, STICK_ENTRY if on_stick else USB_ENTRY if on_usb else ENTRY)
         install(pc, has_apps)
         pc.shut_down()
         if on_usb:
             inside.check(pc)
+        if on_stick and other.stat().st_blocks:
+            raise SystemExit(f"FAIL {other.name} was written to")
     slot = gpt_disk.partition(disk, SLOT_A)[0] * 512
     installed = subprocess.run(["mtype", "-i", f"{disk}@@{slot}", "::/boot/kernel"], check=True, capture_output=True).stdout
     if installed != kernel.read_bytes():

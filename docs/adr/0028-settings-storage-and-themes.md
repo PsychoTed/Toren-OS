@@ -312,10 +312,9 @@ the next start:
 | `security.barrier` | `barrier` | `on`, `off`: IBPB when the processor goes from one program to another |
 | `network.cards` | `cards` | `shielded`, `all` |
 
-No line, or a value that the kernel does not know, is as if nobody had chosen: `guard`, `on` and `all`. The kernel's part of `threads`
-and `barrier` is not built yet. Until it is, the page does not show them, because it asks the kernel which choices matter on this processor.
-For `threads` it also asks if the kernel can do all four (bit 19 of `sys_info`'s security record), so that it never promises
-what an earlier kernel does not do.
+No line, or a value that the kernel does not know, is as if nobody had chosen: `guard`, `on` and `all`. The kernel follows `one` and `shared` ([ADR-0075](0075-the-threads-of-a-core.md)). `apart`, `guard` with its
+default, and `barrier` are not built in the kernel yet. Until they are, the page does not show these choices, because it asks the kernel which ones matter on this
+processor, and for `threads` also if it can do all four (bit 19 of `sys_info`'s security record). So the page never promises what the kernel does not do.
 
 **No program can take a protection away.** The settings service compares a wish with what is saved. More protection is saved at
 once. If any part of the wish is less, the service saves nothing, answers `Asks`, and keeps the wish for two minutes. Then:

@@ -485,6 +485,7 @@ pub fn security() -> Security {
         umip: Protection::Unsupported,
         meltdown: has_meltdown(),
         isolation: false,
+        threads: crate::arch::Threads { shared: false, resting: 0, known: false, leak: false },
         hw_random: rng::present(),
         mem_encryption: None,
     }

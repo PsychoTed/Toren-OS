@@ -745,8 +745,8 @@ own stands before Wine's (`user/wine-dialogs`), and asks through the portal that
 a folder. Toren's dialog gives one file at a time, and not the title, the first folder or the extra controls that a program wants.
 
 **Games.** A program that uses Direct3D starts with Proton instead, and Proton is fetched from Flathub when the user agrees
-([ADR-0072](adr/0072-games-run-with-proton.md)). Tried in QEMU with small programs of our own for Direct3D 11 and 12: they draw. No real game has been tried,
-nor a real computer, and there is no graphics card behind it yet: the processor draws, which is far too slow for most games.
+([ADR-0072](adr/0072-games-run-with-proton.md)). Tried in QEMU with small programs of our own for Direct3D 11 and 12: they draw,
+also in the Proton that Toren itself had fetched from Flathub and installed there (2026-12-29). No real game has been tried, nor a real computer, and there is no graphics card behind it yet: the processor draws, which is far too slow for most games.
 
 A document opens in a Windows program too: "Open with…" in Files, or a double click on a type that no app is known for, asks which of the installed ones it is for, and that is remembered for the
 type ([ADR-0045](adr/0045-the-file-managers-access-to-the-home-folder.md), section 7). The program gets the file as one from the dialog (`T:`), and opens it in the window that it has if it runs already. Not there yet: several files at a time, and programs without a shortcut.

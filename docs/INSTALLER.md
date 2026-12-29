@@ -455,6 +455,22 @@ at every start.
   may change. Two USB disks are refused. The disk inside then has the same system with the same GUIDs, and the files must still come from the
   USB disk. A stick put in later is left alone, and the keyboard works when the disk is pulled out. Not tried on real hardware.
 
+### On the stick itself
+
+"Set up Toren OS on this stick" needs no second disk: the stick that the ISO was written to becomes the USB disk of the section above
+(asked for by John, 2026-12-29). When the menu has started Toren, all that the installer needs is in memory, so it can erase the stick that it came
+from. After that Toren starts from it with room for apps, files and settings, encrypted or not, as chosen during the installation.
+
+* **Which stick:** the boot line says `disk=stick`, and the kernel asks the USB driver for the disk with the GUID that Limine started from, and
+  for no other. Two with the same ISO on them: none is used. A stick without a GUID partition table is refused. The ISO must be written to
+  it as an image ("DD image" in Rufus), not as files.
+* **The same questions and the same code** as for every installation. Nothing is written before the code is typed.
+* **The ISO is gone afterwards.** To install Toren from the stick on another computer, write the ISO to it again. If the
+  power goes during the installation the stick does not start, and that is the remedy too.
+* **Encryption** is chosen here and cannot be switched later ("Encryption" below). Setting the stick up again erases it.
+* **Room:** 1.6 GiB at the least, and about 1.4 GB more for Wine.
+* **Test:** `install-by-hand-stick`, with another USB disk and three disks inside that must not change. Not tried on real hardware.
+
 ### Apps that come with Toren
 
 Windows programs shall run on a new installation without anything to fetch first (decided, John 2026-12-27). So the ISO brings Wine, its
@@ -469,7 +485,7 @@ parts for .NET programs (Mono) and for web pages in programs (Gecko), and the ru
 * **`make iso` fetches them** when the ones in `vendor/` are more than a day old, so a new ISO has new versions.
   `make iso LINUX_APPS=` leaves them out, and so do the builds on GitHub. With Wine the ISO is about 610 MB instead of 130 MB,
   and the apps take about 1.4 GB on the disk.
-* **Only the entry "Install Toren OS" loads the bundle.** The kernel gives the installer a copy of it to read, if it needs no more than a
+* **Only the entries that install load the bundle.** The kernel gives the installer a copy of it to read, if it needs no more than a
   quarter of the free memory.
 * **It is done last, before the partition table is written.** If it fails, or if there is no room, Toren is installed without the
   apps, the installer says so, and the app library has them.
