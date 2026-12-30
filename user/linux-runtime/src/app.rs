@@ -6,7 +6,7 @@
 //! newer runtime shows too.
 
 use alloc::vec::Vec;
-use linux_image::places::{APP, DOWNLOADS, HOME, RUNTIME};
+use linux_image::places::{APP, DOWNLOADS, HOME, LOG, RUNTIME};
 use toren_linux::{Files, HostError, Kind, Node};
 
 /// Settings of the whole system: here, and in the runtime.
@@ -17,12 +17,18 @@ const FETCHED: (&[u8], &[u8]) = (b"Downloads", b"/downloads");
 const PASSWD: &[u8] =
     b"user:x:1000:1000:user:/home:/bin/sh\nnobody:x:65534:65534:nobody:/:/bin/false\n";
 const GROUP: &[u8] = b"user:x:1000:\nnogroup:x:65534:\n";
+/// This computer by the names that it has for programs (`uname`). Without it a program that looks up its own name asks the
+/// network for it, and stands still when nobody answers there.
+const HOSTS: &[u8] = b"127.0.0.1 localhost toren\n";
 const MACHINE: &[u8] = b"machine-id";
 /// Where Flatpak says what an app may see of the computer: a name in `/run`, which is only memory, and the folder of the
 /// app's own that it is a link to.
 pub const FROM_COMPUTER: (&[u8], &[u8]) = (b"host", b"/etc/host");
 /// Which fonts of the computer an app may see: `font-dirs.xml` there. The runtimes' settings for fonts ask for it.
 const FONTS: &[u8] = b"<?xml version=\"1.0\"?>\n<!DOCTYPE fontconfig SYSTEM \"urn:fontconfig:fonts.dtd\">\n<fontconfig/>\n";
+
+/// The most that is kept of what an app writes: some say the same again and again.
+const LONGEST_LOG: u64 = 256 << 10;
 
 /// As Flatpak has it for its apps, and what the runtimes of GNOME, KDE and freedesktop.org ask for (`[Environment]` in what
 /// they say about themselves). Without a graphics card GTK is faster when it draws by itself, and without a settings
@@ -115,9 +121,10 @@ pub fn prepare(files: &mut impl Files, random: [u8; 16]) -> Result<(), HostError
         .collect();
     machine.push(b'\n');
     let host = folder(files, etc, FROM_COMPUTER.0, 0o755)?;
-    let texts: [(Node, &[u8], &[u8]); 4] = [
+    let texts: [(Node, &[u8], &[u8]); 5] = [
         (etc, b"passwd", PASSWD),
         (etc, b"group", GROUP),
+        (etc, b"hosts", HOSTS),
         (etc, MACHINE, &machine),
         (host, b"font-dirs.xml", FONTS),
     ];
@@ -142,6 +149,35 @@ pub fn prepare(files: &mut impl Files, random: [u8; 16]) -> Result<(), HostError
     }
     own_folders(files)?;
     downloads(files)
+}
+
+/// Begin a new [`LOG`], for an app that writes where nobody reads. The old one shows why the last start failed until then.
+pub fn begin_log(files: &mut impl Files) -> Result<(), HostError> {
+    let [folders @ .., name] = LOG;
+    let mut at = files.root();
+    for name in folders {
+        at = folder(files, at, name.as_bytes(), 0o755)?;
+    }
+    match files.lookup(at, name.as_bytes()) {
+        Ok((file, _)) => files.set_size(file, 0),
+        Err(_) => files
+            .create(at, name.as_bytes(), Kind::File, 0o644)
+            .map(drop),
+    }
+}
+
+/// Add to the [`LOG`], if the app has one.
+pub fn log(files: &mut impl Files, text: &str) -> Result<(), HostError> {
+    let mut at = files.root();
+    let mut end = 0;
+    for name in LOG {
+        let (node, about) = files.lookup(at, name.as_bytes())?;
+        (at, end) = (node, about.size);
+    }
+    if !text.is_empty() && end < LONGEST_LOG {
+        files.append(at, text.as_bytes())?;
+    }
+    Ok(())
 }
 
 /// The folders of the app's own that [`ENVIRONMENT`] names. Flatpak makes them too, so some programs count on them. A
@@ -223,6 +259,7 @@ mod tests {
         let fonts = files.lookup(etc, b"fonts").unwrap().0;
         assert_eq!(files.read_link(fonts).unwrap(), b"/usr/etc/fonts");
         assert_eq!(text(&mut files, etc, b"passwd"), PASSWD);
+        assert_eq!(text(&mut files, etc, b"hosts"), HOSTS);
         let machine = [&b"5a".repeat(16)[..], b"\n"].concat();
         assert_eq!(text(&mut files, etc, MACHINE), machine);
 
@@ -239,7 +276,7 @@ mod tests {
         assert_eq!(text(&mut files, etc, MACHINE), machine);
         assert_eq!(text(&mut files, etc, b"group"), GROUP);
         assert!(files.lookup(etc, b"new").is_ok());
-        assert_eq!(files.list(etc).unwrap().len(), 6);
+        assert_eq!(files.list(etc).unwrap().len(), 7);
     }
 
     #[test]
@@ -298,6 +335,26 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, 3);
+    }
+
+    #[test]
+    fn what_an_app_writes_is_kept_until_it_starts_again() {
+        let mut files = Tree::new(|| 0);
+        assert!(log(&mut files, "nobody asked").is_err());
+        begin_log(&mut files).unwrap();
+        log(&mut files, "one\n").unwrap();
+        log(&mut files, "two\n").unwrap();
+        let root = files.root();
+        let folder = files.lookup(root, b"var").unwrap().0;
+        let folder = files.lookup(folder, b"log").unwrap().0;
+        assert_eq!(text(&mut files, folder, b"app.txt"), b"one\ntwo\n");
+        let long = "x".repeat(LONGEST_LOG as usize);
+        log(&mut files, &long).unwrap();
+        log(&mut files, "more").unwrap();
+        let len = files.lookup(folder, b"app.txt").unwrap().1.size;
+        assert_eq!(len, LONGEST_LOG + 8);
+        begin_log(&mut files).unwrap();
+        assert_eq!(text(&mut files, folder, b"app.txt"), b"");
     }
 
     #[test]

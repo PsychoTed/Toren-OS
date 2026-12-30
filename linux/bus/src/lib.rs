@@ -7,7 +7,8 @@
 //! tests, with real programs on an ordinary Linux machine.
 //!
 //! Every app has a bus of its own, with its own programs and nobody else. So there are no rules for who may do what, and no
-//! service is started by asking for it. Open files cannot be sent, which the programs are told when they connect.
+//! service is started by asking for it. Open files reach nobody: a message with one is refused, except to the [`portal`], which
+//! goes without the file.
 //!
 //! What a program sends is untrusted. One that breaks the protocol loses its connection. The body of a message is passed on as
 //! it came: the receiver has to check it, as with every bus that comes from another program.
@@ -364,6 +365,14 @@ impl Bus {
             self.refuse(from, header.serial, why);
             return Some(());
         };
+        if header.files != 0 && self.owner(portal::NAME) != Some(to) {
+            let why = refusal(
+                "org.freedesktop.DBus.Error.NotSupported",
+                "this bus passes no files on",
+            );
+            self.refuse(from, header.serial, why);
+            return Some(());
+        }
         match header.kind {
             CALL if wants_reply => {
                 if self.calls.iter().filter(|c| c.from == from).count() >= MAX_CALLS {
@@ -843,9 +852,10 @@ impl Client {
                 };
                 return;
             }
+            // The bus only throws files away, and says so when they are for somebody. But after a no here GLib breaks its
+            // connection as soon as a program wants to send one, and ends the program with it.
             (Some("NEGOTIATE_UNIX_FD"), _) => {
-                let answer = b"ERROR \"files cannot be sent\"\r\n";
-                self.output.extend(answer);
+                self.output.extend(b"AGREE_UNIX_FD\r\n");
                 return;
             }
             _ => {

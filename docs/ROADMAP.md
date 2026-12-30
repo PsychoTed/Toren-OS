@@ -64,9 +64,9 @@ Not a decided order, only what is missing for somebody who wants to use Toren ev
 
 ### Does not agree with the plan
 
-* **The browser and the kernel.** Web pages and virtual machines have a core for themselves now ([ADR-0075](adr/0075-the-threads-of-a-core.md)), which was required before a
-  browser runs foreign code. Reading the code for it showed that nothing protects the kernel against Spectre v2 from a program (DOS-303,
-  [#1119](https://github.com/PsychoTed/Toren-OS/issues/1119)). That is next. Chromium runs already, and the app library lets the user install browsers.
+* **The browser and the kernel.** Web pages in Chromium and virtual machines have a core for themselves ([ADR-0075](adr/0075-the-threads-of-a-core.md)), and the kernel is protected against Spectre v2 from Linux and Windows
+  programs ([ADR-0076](adr/0076-foreign-code-is-marked-by-toren.md)). Both were required before a browser runs foreign code. Left are AMD's TSA (DOS-304) and Firefox, which runs web pages without its
+  sandbox on Toren (DOS-306, [#1144](https://github.com/PsychoTed/Toren-OS/issues/1144)). Chromium runs already, and the app library lets the user install browsers.
 * **The kernel's size.** 756 KiB on `main` (CI, 2026-12-28), over the soft limit of 512. The hard limit was raised from 768 to 850 KiB for now
   (decided by John 2026-12-29, `tests/budget.txt`), so there are 94 KiB left. The review of its size freed 84 KiB on 2026-12-25, and the IOMMU, lent
   devices and sound have used them since.
@@ -94,7 +94,7 @@ Status reflects what is merged on `main`, not what is planned. Safety and perfor
 |0.10|aarch64 in QEMU `virt`, then Raspberry Pi 5 (V3D graphics) ([AARCH64.md](AARCH64.md))|works on a Pi 5, without V3D|
 |0.11|Audio ([ADR-0018](adr/0018-realtime-and-audio.md), [SOUND.md](SOUND.md)): Toren Audio Service, USB Audio Class 2, USB MIDI, exclusive channel access, shared buffers. Requirement: missed deadlines are measured with 64 samples at 48 kHz on real hardware|in progress: the service and built-in sound|
 |done, 0.6|Protection between two threads of the same core (SMT), DOS-267, [#858](https://github.com/PsychoTed/Toren-OS/issues/858): what runs foreign code never shares a core with other programs, and the user can choose more or less ([ADR-0075](adr/0075-the-threads-of-a-core.md)). To change it without a restart comes next||
-|later, before the browser|Protection of the kernel against Spectre v2 from a program, DOS-303, [#1119](https://github.com/PsychoTed/Toren-OS/issues/1119). **Required before a browser runs foreign code**||
+|done, 0.6|Protection of the kernel against Spectre v2 from Linux and Windows programs and virtual machines, DOS-303, [#1119](https://github.com/PsychoTed/Toren-OS/issues/1119) ([ADR-0076](adr/0076-foreign-code-is-marked-by-toren.md)). Toren's own programs are covered in the level Locked||
 |later|Toren's own browser, not begun ([ADR-0032](adr/0032-network-stack-and-browser-track.md)): one content process per site holding only a fetch endpoint and a surface. Stage 1 in pure Rust (Blitz + `vello_cpu`, Boa for JavaScript; needs 0.9 and the Rust `std` target, [ADR-0029](adr/0029-app-facing-rust-api.md)), stage 2 Servo (also needs mlibc and a C++ toolchain for SpiderMonkey)||
 |later, begun|**Protection against browser fingerprints** ([ADR-0068](adr/0068-protection-against-browser-fingerprints.md), decided): every Toren computer gives web pages the same common values. The amount of memory is done. Left: the processor's model, the number of processors, fonts and the screen. Not covered: the IP address, cookies, and how Chromium itself draws, computes and talks to servers||
 |later, begun early|Linux programs and Wine: far along ([COMPATIBILITY.md](COMPATIBILITY.md)). Graphics cards through a Linux guest and Proton: in progress ([ADR-0071](adr/0071-graphics-sound-and-other-devices.md)). Not begun: ASIO bridge for Wine (ADR-0018), bundled emulators. The checked-arithmetic lint ([#640](https://github.com/PsychoTed/Toren-OS/issues/640)) is introduced module by module||

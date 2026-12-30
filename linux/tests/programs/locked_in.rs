@@ -6,6 +6,7 @@
 //! With `leftovers`, only on Toren: whether something that it had read before is still in the memory of the runtime, which is
 //! in the same process.
 //! With `hostile`, only on Toren: goes past the library (`hostile.rs`).
+//! With one more word after either: it locks itself in with a filter for its system calls, and has other threads.
 //! With `app`, only as an installed app on Toren: the files of each of its folders.
 
 use std::arch::asm;
@@ -32,7 +33,8 @@ const CONNECT: usize = 42;
 const SOCKETPAIR: usize = 53;
 const CLONE: usize = 56;
 const EXECVE: usize = 59;
-const EXIT: usize = 60;
+/// Of all threads.
+const EXIT: usize = 231;
 const WAIT4: usize = 61;
 const KILL: usize = 62;
 const GETCWD: usize = 79;
@@ -42,12 +44,14 @@ const MKDIR: usize = 83;
 const UMASK: usize = 95;
 const SYSINFO: usize = 99;
 const CAPSET: usize = 126;
+const PRCTL: usize = 157;
 const CHROOT: usize = 161;
 const GETDENTS: usize = 217;
 const OPENAT: usize = 257;
 const NEWFSTATAT: usize = 262;
 const READLINKAT: usize = 267;
 const PIPE: usize = 293;
+const SECCOMP: usize = 317;
 const MEMFD_CREATE: usize = 319;
 
 const HERE: usize = -100isize as usize;
@@ -140,6 +144,40 @@ fn child(what: &str, flags: usize, run: impl FnOnce()) {
         [pid as usize, (&raw mut status) as usize, 0, 0, 0, 0],
     );
     println!("ended {} {status:x}", ended == pid);
+}
+
+/// With a filter for system calls and other threads that run, as Firefox locks itself in (`filtered.rs`). What the filter
+/// stops is what finds and changes files: the least that a filter has to stop to be taken for a lock.
+fn filtered_lock_in(threads: impl Fn() + Copy + Send + 'static) {
+    for i in 0..2 {
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            threads();
+            tell.send(()).unwrap();
+            // One runs, and one sleeps.
+            while i == 0 {
+                std::hint::spin_loop();
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1000));
+        });
+        told.recv().unwrap();
+    }
+    const STOPPED: [u64; 32] = [
+        2, 59, 76, 82, 83, 84, 85, 86, 87, 88, 90, 92, 94, 132, 133, 188, 235, 257, 258, 259, 260,
+        261, 263, 264, 265, 266, 268, 280, 304, 316, 322, 437,
+    ];
+    // Load the number, and for each: if it is that, "permission denied".
+    let mut code = vec![0x20u64];
+    code.extend(
+        STOPPED
+            .iter()
+            .flat_map(|n| [0x15 | 1 << 24 | n << 32, 6 | 0x5_000d << 32]),
+    );
+    code.push(6 | 0x7fff_0000 << 32);
+    let program = [code.len(), code.as_ptr() as usize];
+    call(PRCTL, [38, 1, 0, 0, 0, 0]);
+    let result = call(SECCOMP, [1, 1, program.as_ptr() as usize, 0, 0, 0]);
+    println!("filter: {result}");
 }
 
 /// With the memory of its parent, and thread-local storage that nobody has set up.
@@ -617,7 +655,7 @@ fn catch_faults() {
     show!("handler", 13, 11, action.as_ptr() as usize, 0, 8);
 }
 
-fn leftovers() {
+fn leftovers(with_filter: bool) {
     catch_faults();
     let secret = || {
         HIDDEN
@@ -651,7 +689,11 @@ fn leftovers() {
 
         let (stack, code) = runtime();
         println!("before: {}", look(stack, code).iter().sum::<usize>() > 0);
-        borrowed_lock_in(FS);
+        if with_filter {
+            filtered_lock_in(move || read_all(3000));
+        } else {
+            borrowed_lock_in(FS);
+        }
         println!("after: {:?}", look(stack, code));
         // What a program that it starts gets.
         child("its child", 0, || {
@@ -665,12 +707,13 @@ fn main() {
     let had_input = File::open("/dev/null").unwrap();
     call(DUP2, [had_input.as_raw_fd() as usize, 0, 0, 0, 0, 0]);
     drop(had_input);
+    let with_filter = std::env::args().nth(2).is_some();
     match std::env::args().nth(1).as_deref() {
         Some("refused") => refused(),
         Some("app") => return app(),
-        Some("hostile") => return hostile::run(),
+        Some("hostile") => return hostile::run(with_filter),
         Some("racing") => return hostile::racing(),
-        Some(_) => return leftovers(),
+        Some(_) => return leftovers(with_filter),
         None => {
             child("Chromium's zygote", NEWUSER | NEWNET, zygote);
             child("without the right", NEWUSER, || {

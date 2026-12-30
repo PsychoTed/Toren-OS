@@ -18,7 +18,7 @@
 //! lines, or each key at once if the program wants that (`Mode`). The program writes to the console itself.
 
 use super::launch::program_and_args;
-use super::{CHILD, DIM, NORMAL, PENDING, RED, Shell};
+use super::{CHILD, DIM, NORMAL, PENDING, RED, Shell, app_rights};
 use crate::line::{LINE_MAX, Line, Typing, key_bytes, keys, type_to_program};
 use crate::text::Msg;
 use core::fmt::{self, Write};
@@ -34,8 +34,9 @@ use linux_image::places::{self, GRANTS};
 use linux_image::starter::{STARTER, can_start};
 use linux_image::{Bundle, BundleError, PAGE, bundle, needs_loader};
 use toren_gui_proto::installed::Colours;
+use toren_gui_proto::installed::rights as installed;
 use toren_gui_proto::windows::{MAX_ENCODED, Request};
-use toren_net::{limit, protocol as np};
+use toren_net::{change, limit, protocol as np};
 use toren_settings::Palette;
 
 #[path = "../../../tfs-protocol.rs"]
@@ -155,14 +156,13 @@ pub(super) struct Program<'a> {
     pub file: (OwnedHandle, u64),
     /// At most [`places::MOST`].
     pub folders: &'a [Folder],
-    /// What the program may do in the network (`np::rights`). `None`: nothing.
+    /// What the program may do in the network at first (`np::rights`). It can be more or less while it runs, unless it is `None`:
+    /// nothing, and that stays.
     pub reach: Option<u64>,
-    /// It may play sound, if there is something to play on.
-    pub plays: bool,
+    /// The same for sound: whether it is heard.
+    pub plays: Option<bool>,
     /// It may draw with the graphics card, if there is one and it has windows.
     pub draws: bool,
-    /// For the runtime alone: the folder that a new Windows program begins with.
-    pub begin: Option<&'a OwnedHandle>,
     /// `None`: this shell asks the desktop, if it is in a terminal window.
     pub desktop: Option<Desktop<'a>>,
 }
@@ -170,8 +170,8 @@ pub(super) struct Program<'a> {
 /// What a program that the desktop starts gets from it.
 #[derive(Clone, Copy)]
 pub(super) struct Desktop<'a> {
-    /// The program's own way to ask for windows.
-    pub windows: Handle,
+    /// The program's own way to ask for windows. `None`: it has none.
+    pub windows: Option<Handle>,
     /// The keyboard layout's name.
     pub layout: &'a str,
     /// The user's language.
@@ -186,9 +186,62 @@ pub(super) struct Desktop<'a> {
 pub(super) struct Programs {
     first: OwnedHandle,
     _service: OwnedHandle,
+    // Last, when nobody can use them any more.
+    net: Reach,
+    sound: Sound,
+}
+
+/// What programs may do in the network: the network service, and the badge that it knows them by. They have nothing until it is
+/// told otherwise, and nothing again when this is dropped.
+struct Reach(Option<(Endpoint, u64)>);
+
+impl Reach {
+    fn set(&self, rights: u64) -> Result<(), Failed> {
+        let Some((service, badge)) = self.0 else {
+            return Ok(());
+        };
+        change(service, badge, rights).map_err(|_| Error::PeerDead.into())
+    }
+}
+
+impl Drop for Reach {
+    fn drop(&mut self) {
+        let _ = self.set(0);
+    }
+}
+
+/// The same for the sound service, where they are heard until it is told otherwise.
+struct Sound(Option<(Endpoint, u64)>);
+
+impl Sound {
+    fn set(&self, heard: bool) -> Result<(), Failed> {
+        let Some((service, badge)) = self.0 else {
+            return Ok(());
+        };
+        toren_sound::silence(service, badge, !heard).map_err(|_| Error::PeerDead.into())
+    }
+}
+
+impl Drop for Sound {
+    fn drop(&mut self) {
+        let _ = self.set(true);
+    }
+}
+
+/// What an app with these rights may do in the network (`np::rights`).
+pub(super) fn reach(has: u8) -> u64 {
+    let part = |own, right| if has & own != 0 { right } else { 0 };
+    part(installed::INTERNET, np::rights::CONNECT) | part(installed::HOME, np::rights::LOCAL)
 }
 
 impl Programs {
+    /// From now on they may do what is in `has`, of what they asked for.
+    pub(super) fn set_rights(&self, has: u8) -> Result<(), Failed> {
+        let net = self.net.set(reach(has));
+        let sound = self.sound.set(has & installed::SOUND != 0);
+        net.and(sound)
+    }
+
     /// The first process, with which the program ends.
     pub(super) fn first(&self) -> Handle {
         self.first.handle()
@@ -637,7 +690,7 @@ impl Shell {
             .map_err(Failed::Toren)
             .and_then(|k| Ok((self.start_linux(launcher, name, rest, reach, &k)?, k)));
         match started {
-            Ok((programs, keyboard)) => self.wait_linux(programs, keyboard),
+            Ok((programs, keyboard)) => self.wait_linux(programs, keyboard, None),
             Err(e) => self.linux_failed(e),
         }
     }
@@ -647,8 +700,14 @@ impl Shell {
         out!(self, "{RED}{text}: {why}{NORMAL}\n");
     }
 
-    /// Hand the program what is typed until it ends. Ctrl+C ends it.
-    pub(super) fn wait_linux(&mut self, programs: Programs, mut keyboard: Keyboard) {
+    /// Hand the program what is typed until it ends. Ctrl+C ends it. `app`: its own folder and what it asks for, if the user can
+    /// decide what it may do.
+    pub(super) fn wait_linux(
+        &mut self,
+        programs: Programs,
+        mut keyboard: Keyboard,
+        app: Option<(&str, u8)>,
+    ) {
         let child = &programs.first;
         let bound = process_bind(child.handle(), Some((self.wake, CHILD)));
         if bound.is_err() {
@@ -673,7 +732,15 @@ impl Shell {
             let wait = clock_get().map_or(Deadline::Never, |now| {
                 Deadline::At(now.saturating_add(longest))
             });
-            let _ = self.wake.wait(wait);
+            let waited = self.wake.wait(wait);
+            // The user decides at the desktop, whose worker knows only of its own programs.
+            if waited.is_err()
+                && self.count == 0
+                && let (Some((own, asks)), Some(tfs)) = (app, self.tfs)
+            {
+                let has = app_rights::has(tfs, own, asks).unwrap_or(0);
+                let _ = programs.set_rights(has);
+            }
             let interrupts = !keyboard.mode().no_interrupt;
             if self.read_keys_with(interrupts).1 {
                 interrupted = true;
@@ -782,9 +849,8 @@ impl Shell {
             file,
             folders: &[folder],
             reach: Some(reach),
-            plays: true,
-            draws: true,
-            begin: None,
+            plays: Some(true),
+            draws: false,
             desktop: None,
         };
         self.start_program(launcher, program, keyboard)
@@ -808,7 +874,6 @@ impl Shell {
             reach,
             plays,
             draws,
-            begin,
             desktop,
         } = program;
         let (image, plan) = make_bundle((runtime.handle(), runtime_len), (program.handle(), len))?;
@@ -827,10 +892,17 @@ impl Shell {
         }
         let places = places.as_str();
         let (base, at) = (plan.program_base, plan.program_at);
-        let windows = desktop.map(|d| d.windows).or(self.windows);
+        let windows = desktop.map_or(self.windows, |desktop| desktop.windows);
         // Without the sound service the program runs too, and finds no sound server.
-        let service = self.sound.filter(|_| plays);
-        let sound = service.and_then(|service| toren_sound::player(Endpoint(service)).ok());
+        let service = self.sound.zip(plays);
+        let sound = service.and_then(|(service, heard)| {
+            let service = Endpoint(service);
+            let (badge, player) = toren_sound::player(service).ok()?;
+            let own = Sound(Some((service, badge)));
+            own.set(heard).ok().map(|()| (own, player))
+        });
+        let (own_sound, sound) = sound.unzip();
+        let own_sound = own_sound.unwrap_or(Sound(None));
         let card = self.graphics.filter(|_| draws && windows.is_some());
         let card = card.and_then(super::graphics::for_program);
         let has = |there, what| if there { what } else { 0 };
@@ -931,8 +1003,13 @@ impl Shell {
         )?;
         let _ = process_label(service_process.handle(), RUNTIME);
         // Without a network service the program runs too, and has no network.
-        let net = self.net.zip(reach);
-        let net = net.and_then(|(net, reach)| limit(Endpoint(net), reach).ok());
+        let net = self.net.zip(reach).and_then(|(net, rights)| {
+            let service = Endpoint(net);
+            let (badge, limited) = limit(service, 0).ok()?;
+            let own = Reach(Some((service, badge)));
+            own.set(rights).ok().map(|()| (own, limited))
+        });
+        let (own_net, net) = net.unzip();
         let mut grants = Grants::new([
             own("program", &image, rights::READ | rights::MAP),
             own("service", &service, ask),
@@ -954,7 +1031,6 @@ impl Shell {
             rights: rights::READ | rights::MAP,
             flags: 0,
         }));
-        grants.add(begin.map(|handle| own(places::WINDOWS, handle, rights::SEND)));
         let net = net.as_ref().map(OwnedHandle::handle);
         grants.add(net.map(|net| shared("net", net, rights::SEND)));
         let first = process_spawn_as(
@@ -969,6 +1045,8 @@ impl Shell {
         Ok(Programs {
             first,
             _service: service_process,
+            net: own_net.unwrap_or(Reach(None)),
+            sound: own_sound,
         })
     }
 }

@@ -80,9 +80,9 @@ trusted-protect-barrier-on = La barrière entre programmes est active
 trusted-protect-barrier-off = La barrière entre programmes est désactivée
 trusted-protect-cards-all = Les cartes réseau qui voient toute la mémoire : oui
 trusted-protect-cards-shielded = Les cartes réseau qui voient toute la mémoire : non
-trusted-protect-confirm = Cela s'applique au prochain démarrage.
-trusted-protect-password = Le mot de passe l'autorise au prochain démarrage.
-trusted-protect-words = Vos 24 mots l'autorisent au prochain démarrage.
+trusted-protect-confirm = À n'autoriser que si vous l'avez choisi.
+trusted-protect-password = Le mot de passe l'autorise.
+trusted-protect-words = Vos 24 mots l'autorisent.
 trusted-protect-gone = Plus de demande. Recommencez depuis Paramètres.
 trusted-protect-failed = Échec. Rien n'est modifié.
 
@@ -106,6 +106,8 @@ app-stopped-unexpectedly = { $app } s'est arrêté de manière inattendue
 window-no-memory = Il n'y a pas assez de mémoire pour une autre fenêtre
 
 linux-app-starting = { $app } démarre
+linux-app-slow = { $app } démarre encore. Depuis un disque lent, cela peut prendre des minutes
+linux-app-no-window = { $app } s’est terminé sans afficher de fenêtre
 linux-app-running = { $app } est déjà en cours d'exécution
 linux-app-one-file = { $app } est ouvert et n'accepte pas d'autre fichier. Fermez-le, puis ouvrez le fichier
 linux-app-full = { $app } ne peut pas démarrer : quatre applis installées sont déjà ouvertes
@@ -116,12 +118,13 @@ linux-file-no-app = Aucune app ici n’ouvre { $app }
 linux-app-removed = { $app } est supprimé
 linux-app-open = { $app } est ouvert. Fermez-le avant de le supprimer
 linux-app-not-removed = { $app } n'a pas pu être supprimé
+app-rights-not-changed = Impossible de modifier ce que { $app } peut faire
 linux-file-title = Programme Linux inconnu
 linux-file-no-program = { $app } n'est pas un programme que ce type d'ordinateur peut exécuter
 linux-file-no-wine = { $app } est un programme Windows. Il faut Wine, qui est dans la bibliothèque d'applications
 linux-app-no-proton = { $app } dessine avec Direct3D. Il faut Proton, qui est dans la bibliothèque d'applications
 linux-app-other-engine = { $app } est ouvert. Fermez-le d'abord, puis choisissez avec quoi le lancer
-linux-file-first = { $app } démarre bientôt. Le premier programme Windows prend environ une minute
+linux-file-first = { $app } démarre bientôt. Son disque C: est créé d’abord, ce qui prend une minute ou plus
 linux-file-no-libraries = { $app } a besoin de bibliothèques absentes ici. Elles viennent avec une application de la bibliothèque d'applications
 
 # Les fichiers du système propres à l'utilisateur sont écartés : le bureau n'a pas tenu une minute, deux fois (ADR-0064).

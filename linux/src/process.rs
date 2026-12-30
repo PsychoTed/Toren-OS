@@ -9,7 +9,7 @@ use crate::files::Descriptors;
 use crate::fork::{Exec, Fork, Parent};
 use crate::layout::{bytes, words};
 use crate::memory::{PAGE, Place, Unloaded, align_up};
-use crate::namespaces::{Ids, Rights};
+use crate::namespaces::{ChildNumbers, Ids, Rights};
 use crate::paths::{Found, Location, resolve};
 use crate::signal_calls::Alarm;
 use crate::signals::Signals;
@@ -190,6 +190,11 @@ pub struct Process {
     pub(crate) folder: Location,
     /// Its `/`.
     pub(crate) root: Node,
+    /// A program in another process has the same two, also when one of them changes them.
+    pub(crate) shares_folder: bool,
+    pub(crate) child_numbers: ChildNumbers,
+    /// It and what it copies hear that there are no filters for system calls ([`crate::starters::has_no_filters`]).
+    pub(crate) no_filters: bool,
     pub(crate) umask: u16,
     /// What it says about its rights, which are always the same.
     pub(crate) rights: Rights,
@@ -467,6 +472,9 @@ impl Process {
             started: host.now(Clock::Monotonic),
             folder,
             root: root.node(),
+            shares_folder: false,
+            child_numbers: ChildNumbers::Same,
+            no_filters: false,
             umask: 0o022,
             rights: Rights::default(),
             first: 0,
@@ -509,6 +517,9 @@ impl Process {
         self.files.begin(thread);
         // Linux looks at the lower half of the register only.
         let number = registers.rax as u32;
+        if let Some(outcome) = self.filter(host, crate::bpf::X86_64, registers) {
+            return self.settle(host, registers, outcome);
+        }
         let outcome = match number {
             nr::__NR_exit_group => Outcome::Exit(registers.rdi as u8),
             nr::__NR_exit => self.exit_thread(host, registers.rdi as u8),
@@ -798,9 +809,9 @@ impl Process {
             nr::__NR_prctl => self.prctl(host, a, [b, c, d, e]),
             nr::__NR_unshare => self.unshare(a),
             nr::__NR_chroot => self.chroot(host, a),
-            // As from a Linux that was built without it. Chromium goes on then. There is something of Toren's own
-            // for the same (ADR-0063, point 6), and nobody may think that a filter works.
-            nr::__NR_seccomp => Err(Errno::EINVAL),
+            nr::__NR_seccomp => self.seccomp(host, a, b, c),
+            // Nobody has a limit on a disk here, which is what Firefox asks before it saves a file.
+            nr::__NR_quotactl => Err(Errno::ESRCH),
             nr::__NR_arch_prctl => self.arch_prctl(host, a, b),
             nr::__NR_prlimit64 => self.prlimit(host, a, b, c, d),
             nr::__NR_getrlimit => self.prlimit(host, 0, a, 0, b),

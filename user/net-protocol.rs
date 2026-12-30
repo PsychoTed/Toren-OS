@@ -40,7 +40,8 @@ pub const RECEIVE: u32 = 8;
 pub const STATE: u32 = 9;
 /// Empty: nothing more will be sent. Reply: empty. Only TCP.
 pub const FINISH: u32 = 10;
-/// `u64` rights ([`rights`]), at least one. Reply: a network capability with just those, to pass on
+/// `u64` rights ([`rights`]), or 0 for a program that may get some later. Reply: the `u64` badge that
+/// [`CHANGE`] knows the program by, and a network capability with just those rights, to pass on
 /// to one program and those that it starts, which count as one for the limits. Only for the holder
 /// of a capability without a badge: others would get around the limits.
 pub const LIMIT: u32 = 11;
@@ -62,6 +63,11 @@ pub const LISTEN: u32 = 16;
 /// Empty, to a socket that listens. Reply: a capability, the socket of the connection that has waited
 /// longest. It counts for the limits since it came in.
 pub const ACCEPT: u32 = 17;
+/// The `u64` badge of a program, from [`LIMIT`], and the `u64` rights that it has from now on. Connections that they do not
+/// allow break off, and its sockets do not hear from there any more. Whoever changed them gives back those
+/// from the start when the program has ended: there is only room for so many. Reply: empty. As `LIMIT` only for the holder of a
+/// capability without a badge.
+pub const CHANGE: u32 = 18;
 
 /// Send small pieces at once, instead of keeping them until the other side has everything before them.
 pub const NO_DELAY: u32 = 1;
@@ -109,7 +115,7 @@ pub const ERR_TOO_LONG: u32 = 12;
 /// Another socket listens on that port.
 pub const ERR_IN_USE: u32 = 13;
 
-/// What the owner of the network capability may do (ADR-0053): the low bits of its badge. The rest
+/// What the owner of the network capability may do (ADR-0053), until a [`CHANGE`]: the low bits of its badge. The rest
 /// of the badge tells programs apart. A capability without a badge, which only the system has, may
 /// do everything.
 pub mod rights {

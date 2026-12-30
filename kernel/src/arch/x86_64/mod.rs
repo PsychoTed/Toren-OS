@@ -226,6 +226,8 @@ pub fn security() -> Security {
         },
         has_barrier: cpu::user_speculation_policy().ibpb,
         barrier: cpu::user_speculation_policy().ibpb && !smp::barrier_unwanted(),
+        branches: cpu::kernel_branches(),
+        buffers: cpu::buffers(),
         hw_random: cpu::has_rdrand(),
         mem_encryption: if cpu::has_sme() {
             Some("AMD SME")

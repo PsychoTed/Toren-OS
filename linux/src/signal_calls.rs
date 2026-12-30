@@ -313,7 +313,12 @@ impl Process {
     }
 
     /// A signal the program cannot put off: without a handler that can run now, it ends.
-    fn force(&mut self, host: &mut impl Host, registers: &mut Registers, info: Info) -> Outcome {
+    pub(crate) fn force(
+        &mut self,
+        host: &mut impl Host,
+        registers: &mut Registers,
+        info: Info,
+    ) -> Outcome {
         match self.signals.delivery(info.signal) {
             Delivery::Handler(action) if !self.signals.is_blocked(info.signal) => {
                 self.start_handler(host, registers, info, action)

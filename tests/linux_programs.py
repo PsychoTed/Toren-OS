@@ -125,6 +125,8 @@ NAMESPACES = (PRINTED / "namespaces.txt").read_text()
 # library (ADR-0063 step 5). Only on Toren. Before the lock it reaches files and the service; after it, every attempt
 # is refused and the ones the library never makes end the process.
 HOSTILE = (PRINTED / "hostile.txt").read_text()
+# The same with a filter in place of `chroot`, and other threads that run.
+FILTERED_HOSTILE = (PRINTED / "hostile_filtered.txt").read_text()
 # What a program looks for that has locked itself in: its secret in the memory of the runtime, in the three parts of it.
 LEFTOVERS = b"""handler: 0
 -- leftovers
@@ -136,6 +138,7 @@ after: [0, 0, 0]
 ended true 0
 ended true 0
 """
+FILTERED_LEFTOVERS = LEFTOVERS.replace(b"locked in: true 0 chroot 0 chdir 0 umask 22 storage true", b"filter: 0")
 # As an app it has a capability for each of its folders, and keeps only the files that it had open. The numbers are errors
 # of Linux: EBADF, EACCES and ESRCH.
 IN_APP = b"""-- an app
@@ -172,11 +175,19 @@ LOCKED_IN = [
     ("apps run org.example.locked refused", (PRINTED / "locked_in_refused.txt").read_bytes()),
     ("apps run org.example.locked app", IN_APP),
 ]
+# With filters for system calls, of programs with several threads. In the `linux-filter` case, for the same reason.
+FILTERED = [
+    ("linux /linux/bin/linux-filtered", (PRINTED / "filtered.txt").read_bytes()),
+    ("linux /linux/bin/linux-filtered refused", (PRINTED / "filtered_refused.txt").read_bytes()),
+    ("linux /linux/bin/linux-locked-in leftovers filter", FILTERED_LEFTOVERS),
+]
 # What an app saves in Downloads is in the user's, in a folder of the app's own, which is the same at the next start.
 DOWNLOADED = [
     ("apps run org.example.fetcher cp /usr/etc/platform /home/Downloads/page", b""),
     ("apps run org.example.fetcher cat /home/Downloads/page", b"the runtime\n"),
     ("cat /user/Downloads/fetcher/page", b"the runtime\n"),
+    # Long enough that the shell looks again at what the user lets the app do.
+    ("apps run org.example.fetcher sleep 3", b""),
     ("ls /user/Downloads", b"   <DIR>  fetcher/\n0 file(s), 1 dir(s), 0 bytes\n"),
 ]
 
@@ -197,16 +208,17 @@ def told_of_memory(log, type_line):
     return right
 
 
-def stayed_confined(log, type_line):
+def stayed_confined(log, type_line, word="", expected=HOSTILE):
     """The hostile program (ADR-0063 step 5) goes past the library, straight to Toren's kernel and services, before and
-    after it locks itself in. Returns whether the lock held: nothing it tried after the lock worked."""
-    line = "linux /linux/bin/linux-locked-in hostile"
+    after it locks itself in, with `word` by a filter for its system calls. Returns whether the lock held: nothing it tried
+    after the lock worked."""
+    line = f"linux /linux/bin/linux-locked-in hostile {word}".rstrip()
     start = len(text(log))
     type_line(line)
     output = wait_for(log, start, 90).decode(errors="replace").splitlines()
     # The service writes a line to the console each time it ends such a process; those interleave with the piped output.
     shown = [l for l in output[1:] if l and not l.startswith("linux: the service refused")]
-    expected = HOSTILE.splitlines()
+    expected = expected.splitlines()
     if shown == expected:
         print(f"{line}: the lock held, {len(expected)} lines")
         return True
@@ -264,6 +276,12 @@ def confined(log, type_line):
         and ran_lines(log, type_line, DOWNLOADED)
         and raced_safely(log, type_line)
     )
+
+
+def filtered(log, type_line):
+    """The same lock taken with a filter for system calls, by programs with several threads (the `linux-filter` case;
+    ADR-0063, amendment): what filters answer, what is left in memory, and the hostile program. Returns whether all held."""
+    return ran_lines(log, type_line, FILTERED) and stayed_confined(log, type_line, "filter", FILTERED_HOSTILE)
 
 
 def in_shell(log, type_line, disk):
@@ -462,6 +480,8 @@ def main():
                 return 0 if in_shell(log, type_line, disk) else 1
             if sys.argv[5:] == ["confine"]:
                 return 0 if confined(log, type_line) else 1
+            if sys.argv[5:] == ["filter"]:
+                return 0 if filtered(log, type_line) else 1
             if sys.argv[5:] == ["wine"]:
                 return 0 if in_wine(log, type_line, disk) else 1
             start = len(text(log))

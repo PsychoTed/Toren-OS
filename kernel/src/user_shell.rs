@@ -645,6 +645,7 @@ pub fn test_case() -> bool {
     let keymap = arch::keymap();
     let mut pass = info_ok && launch_ok && recovery_ok && pty_unit && pty_ok;
     let mut shell = None;
+    const PROMPT: &str = "toren:/> \x1b[0m";
     let out = crate::syscall::capture_debug_write(|| {
         let p = match start(&t, false) {
             Ok(p) => p,
@@ -662,7 +663,13 @@ pub fn test_case() -> bool {
             t.push(k);
         };
         let lines = STEPS.iter().map(|s| s.0).chain(["exit"]);
-        for cmd in lines {
+        for (typed, cmd) in lines.enumerate() {
+            // At most one line ahead of the shell, as a quick person would: while a
+            // command runs it keeps 64 keys, and no line here is longer.
+            let deadline = crate::time::uptime_ms() + 10_000;
+            while crate::syscall::capture_count(PROMPT) < typed && crate::time::uptime_ms() < deadline {
+                crate::sched::sleep_ms(1);
+            }
             if cmd == "exit" {
                 // Up arrow brings back the last line; Ctrl+C drops it.
                 type_key(terminal::KEY_UP);
@@ -682,7 +689,6 @@ pub fn test_case() -> bool {
     // Each step's output follows its prompt and echoed line and comes
     // before the next prompt. A program that `run` or `pair` started may
     // print between a prompt and the echo of the next line.
-    const PROMPT: &str = "toren:/> \x1b[0m";
     let mut rest: &str = &out;
     for &(cmd, want) in STEPS {
         let typed = alloc::format!("{cmd}\n");

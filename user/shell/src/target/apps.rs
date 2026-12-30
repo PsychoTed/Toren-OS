@@ -8,19 +8,19 @@
 use super::launch::program_and_args;
 use super::linux::{
     Arguments, Desktop, Failed, Folder, Keyboard, Program, Programs, ask, make_folder,
-    needs_libraries, open_folder, open_tree, protocol, read_given, starter,
+    needs_libraries, open_folder, open_tree, protocol, reach, read_given, starter,
 };
-use super::{NORMAL, RED, Shell};
+use super::{NORMAL, RED, Shell, app_rights};
 use crate::downloads;
 use crate::text::Msg;
 use core::fmt::Write;
 use libtoren::wire::MAX_MESSAGE;
-use libtoren::{Error, ExitStatus, KILL_ON_CLOSE, OwnedHandle, SpawnGrant, launch, rights};
+use libtoren::{Error, ExitStatus, KILL_ON_CLOSE, OwnedHandle, SpawnGrant, launch};
 use libtoren::{Handle, process_label, process_spawn};
 use linux_image::input::FILE;
-use linux_image::places::{APP, DOWNLOADS, HOME, PROTON as PROTON_PROGRAM, RUNTIME};
+use linux_image::places::{APP, DOWNLOADS, HOME, LOG, PROTON as PROTON_PROGRAM, RUNTIME};
 use manifest::{Manifest, Search, file_arguments};
-use toren_gui_proto::installed::{Ending, Name, PROTON};
+use toren_gui_proto::installed::{Ending, Name, PROTON, rights};
 use toren_net::{protocol as np, why};
 
 #[path = "../../../packages-exit.rs"]
@@ -60,10 +60,11 @@ struct About {
     command: Arguments,
     /// The folder with the versions of its runtime.
     runtime: Arguments,
-    wants_network: bool,
+    /// The [`rights`] that it asks for.
+    asks: u8,
     wants_downloads: bool,
-    wants_sound: bool,
-    wants_card: bool,
+    /// It draws with the graphics card.
+    draws: bool,
 }
 
 /// Whether it can be one name in a path.
@@ -144,6 +145,19 @@ fn about(tfs: Handle, app: &str) -> Result<About, Failed> {
     if ![command, base, branch].into_iter().all(is_name) {
         return Err(wrong());
     }
+    // Wine says so, and the programs are the same.
+    let network = is_proton
+        || about
+            .list("Context", "shared")
+            .any(|what| what == "network");
+    let sound = about
+        .list("Context", "sockets")
+        .any(|what| what == "pulseaudio");
+    let network = if network {
+        rights::INTERNET | rights::HOME
+    } else {
+        0
+    };
     Ok(About {
         command: match is_proton {
             true => text(format_args!(
@@ -153,21 +167,17 @@ fn about(tfs: Handle, app: &str) -> Result<About, Failed> {
             false => text(format_args!("bin/{command}"))?,
         },
         runtime: text(format_args!("{RUNTIMES}/{base}/{branch}"))?,
-        // Wine says so, and the programs are the same.
-        wants_network: is_proton
-            || about
-                .list("Context", "shared")
-                .any(|what| what == "network"),
+        asks: network | if sound { rights::SOUND } else { 0 },
         wants_downloads: downloads::wants(about.list("Context", "filesystems")),
-        wants_sound: about
-            .list("Context", "sockets")
-            .any(|what| what == "pulseaudio"),
-        // Proton is there to draw, but Flathub has it as a part of Steam, which is the one that says it.
-        wants_card: is_proton
-            || about
-                .list("Context", "devices")
-                .any(|what| what == "dri" || what == "all"),
+        // Others may ask for it, but only Proton comes with a driver for the card (`toren-packages/src/tool.rs`).
+        draws: is_proton,
     })
+}
+
+/// The [`rights`] that the app at `app` asks for.
+#[inline(never)]
+pub(super) fn asks(tfs: Handle, app: &str) -> Result<u8, Failed> {
+    about(tfs, app).map(|about| about.asks)
 }
 
 /// The program of the app at `app`, and how long it is. This and those below are functions of their own because the shell's
@@ -188,8 +198,6 @@ pub(super) struct App<'a> {
     /// What [`Shell::downloads`] found.
     pub downloads: Option<Folder>,
     pub args: &'a str,
-    /// As [`Program::begin`].
-    pub begin: Option<&'a OwnedHandle>,
     /// The worker can bring files to it with this key while it runs ([`bring`]).
     pub picks: Option<&'a PickKey>,
     /// A file of the user's for it to open, with `picks`, and the app's id.
@@ -285,6 +293,13 @@ fn is_there(tfs: Handle, path: &str) -> Result<bool, Failed> {
     }
 }
 
+#[inline(never)]
+fn is_a_file(tfs: Handle, path: &str) -> bool {
+    let mut buf = [0; MAX_MESSAGE];
+    let path = [&[0; 8], path.as_bytes()];
+    ask(tfs, &mut buf, protocol::READ, path).is_ok()
+}
+
 /// `false`: something is there already.
 #[inline(never)]
 fn make_new(tfs: Handle, path: &str) -> Result<bool, Failed> {
@@ -294,6 +309,25 @@ fn make_new(tfs: Handle, path: &str) -> Result<bool, Failed> {
         Err(Failed::File(protocol::ERR_EXISTS)) => Ok(false),
         Err(e) => Err(e),
     }
+}
+
+/// Where what the app wrote is, from the last time that the desktop started it.
+fn log_of(own: &str) -> Result<Arguments, Failed> {
+    let [first, second, file] = LOG;
+    text(format_args!("{own}/cache/{first}/{second}/{file}"))
+}
+
+/// The name at place `index` in a folder, in their order.
+#[inline(never)]
+pub(super) fn name_at(tfs: Handle, folder: &str, index: u32) -> Option<Arguments> {
+    /// Before each name: its kind, how long it is, and the size of the file.
+    const HEAD: usize = 10;
+    let mut buf = [0; MAX_MESSAGE];
+    let path = [&index.to_le_bytes()[..], folder.as_bytes()];
+    let (reply, _) = ask(tfs, &mut buf, protocol::LIST, path).ok()?;
+    let len = usize::from(*reply.get(5)?);
+    let name = reply.get(4 + HEAD..)?.get(..len)?;
+    text(format_args!("{}", core::str::from_utf8(name).ok()?)).ok()
 }
 
 /// Make the folder at `path`, below `/user`, and those above it.
@@ -346,6 +380,9 @@ impl Shell {
             let (id, args) = program_and_args(what);
             return self.run_app(id, args);
         }
+        if command == "log" {
+            return self.app_log(what);
+        }
         let (is_good, done) = match command {
             "list" => (what.is_empty(), None),
             "find" => (!what.is_empty(), None),
@@ -396,6 +433,44 @@ impl Shell {
         }
     }
 
+    /// What an app or a Windows program wrote when it was last started from the desktop, which shows nobody that. Without a name: of
+    /// which there is something.
+    fn app_log(&mut self, name: &str) {
+        let Some(tfs) = self.tfs else {
+            return self.linux_failed(Error::CapDenied.into());
+        };
+        let mut found = false;
+        for kind in [super::wine::KIND, KIND] {
+            let Ok(folder) = text(format_args!("{DATA}/{kind}")) else {
+                continue;
+            };
+            for index in 0.. {
+                let Some(own) = name_at(tfs, folder.as_str(), index) else {
+                    break;
+                };
+                if !is_name(own.as_str()) || !name.is_empty() && name != own.as_str() {
+                    continue;
+                }
+                let place = text(format_args!("{}/{}", folder.as_str(), own.as_str()));
+                let Ok(log) = place.and_then(|place| log_of(place.as_str())) else {
+                    continue;
+                };
+                if !is_a_file(tfs, log.as_str()) {
+                    continue;
+                }
+                if !name.is_empty() {
+                    return self.file("cat", log.as_str());
+                }
+                found = true;
+                out!(self, "{}\n", own.as_str());
+            }
+        }
+        if !found {
+            let name = if name.is_empty() { "apps" } else { name };
+            out!(self, "{name}: {}\n", self.t(Msg::AppsNone));
+        }
+    }
+
     fn run_app(&mut self, id: &str, args: &str) {
         if self.launcher().is_none() {
             return;
@@ -409,6 +484,7 @@ impl Shell {
             Err(why) => return self.linux_failed(why),
         };
         let started = own_folder(id).and_then(|own| {
+            let tfs = self.tfs.ok_or(Error::CapDenied)?;
             let keyboard = Keyboard::new(self.memory_for_programs())?;
             let downloads = self.downloads(id, app.as_str())?;
             let app = App {
@@ -416,14 +492,16 @@ impl Shell {
                 own: own.as_str(),
                 downloads,
                 args,
-                begin: None,
                 picks: None,
                 document: None,
             };
-            Ok((self.start_app(app, &keyboard, None)?, keyboard))
+            let asks = asks(tfs, app.place)?;
+            Ok((self.start_app(app, &keyboard, None)?, keyboard, own, asks))
         });
         match started {
-            Ok((programs, keyboard)) => self.wait_linux(programs, keyboard),
+            Ok((programs, keyboard, own, asks)) => {
+                self.wait_linux(programs, keyboard, Some((own.as_str(), asks)));
+            }
             Err(why) => self.linux_failed(why),
         }
     }
@@ -541,7 +619,6 @@ impl Shell {
             own,
             downloads,
             args,
-            begin,
             picks,
             document,
         } = app;
@@ -558,6 +635,7 @@ impl Shell {
                 self.remember(brought.ending, id);
             }
         }
+        let has = app_rights::has(tfs, own, about.asks)?;
         let file = program_file(tfs, app, about.command.as_str())?;
         let name = text(format_args!("/app/{}", about.command.as_str()))?;
         let with_downloads;
@@ -574,10 +652,9 @@ impl Shell {
             args,
             file,
             folders,
-            reach: about.wants_network.then_some(np::rights::CONNECT),
-            plays: about.wants_sound,
-            draws: about.wants_card,
-            begin,
+            reach: (about.asks & (rights::INTERNET | rights::HOME) != 0).then_some(reach(has)),
+            plays: (about.asks & rights::SOUND != 0).then_some(has & rights::SOUND != 0),
+            draws: about.draws,
             desktop,
         };
         self.start_program(launcher, program, keyboard)
@@ -624,10 +701,8 @@ impl Shell {
             file,
             folders,
             reach: None,
-            plays: true,
-            // It would share the graphics guest with programs that the user has chosen to install.
+            plays: Some(true),
             draws: false,
-            begin: None,
             desktop: Some(desktop),
         };
         self.start_program(launcher, program, keyboard)
@@ -646,7 +721,7 @@ impl Shell {
         let grant = |name, handle| SpawnGrant {
             name,
             handle,
-            rights: rights::SEND,
+            rights: libtoren::rights::SEND,
             flags: 0,
         };
         let grants = [grant("net", net), grant("apps", folder.handle())];

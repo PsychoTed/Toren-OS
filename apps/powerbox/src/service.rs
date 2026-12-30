@@ -22,7 +22,7 @@ use toren_app::Host;
 use toren_fs::{Access, FileError, Granted, Grantor, Kind};
 use toren_gui_proto::installed::is_windows_program;
 use toren_gui_proto::powerbox::{
-    AppInfo, Event, Failure, Job, MAX_ENCODED, Request, decode_answer,
+    AppInfo, Event, Failure, Job, MAX_ENCODED, Request, decode_answer, decode_rights,
 };
 use toren_gui_proto::{ObjectKind, PickEnd, PickKind};
 
@@ -77,6 +77,7 @@ impl Folders for Volume<'_> {
 /// The UI thread's state: the file service and the kept grants.
 struct Ctx<'a> {
     files: &'a Grantor,
+    link: Endpoint,
     store: Store,
     /// The grant on the last program from a file ([`start_file`]).
     program: Option<u64>,
@@ -195,6 +196,24 @@ impl Grants for Ctx<'_> {
         self.save();
         Ok(())
     }
+
+    fn rights(&self, app: &str) -> Option<[u8; 2]> {
+        let mut storage = [0u8; MAX_ENCODED];
+        let mut message = Message::new(&mut storage).ok()?;
+        let request = Request::Rights { id: app };
+        let len = request.encode(message.buffer_mut()).ok()?;
+        message.set_len(len).ok()?;
+        self.link.call(&mut message, Deadline::Never).ok()?;
+        decode_rights(message.bytes()).ok()?
+    }
+
+    fn set_rights(&mut self, app: &str, has: u8) -> Result<(), ()> {
+        let request = Request::SetRights { id: app, has };
+        match send(&self.link, &request, None) {
+            Ok(Ok(())) => Ok(()),
+            _ => Err(()),
+        }
+    }
 }
 
 /// Serve picks and pages until the compositor goes away. Returns the exit
@@ -202,6 +221,7 @@ impl Grants for Ctx<'_> {
 pub fn run(host: &Host, link: Endpoint, files: Grantor) -> u32 {
     let mut ctx = Ctx {
         files: &files,
+        link,
         store: Ctx::load(&files),
         program: None,
     };
@@ -772,7 +792,7 @@ fn create(files: &Grantor, path: &[u8]) -> Result<(), FileError> {
 /// Show an app's Permissions page until the user closes it.
 fn show_page(host: &Host, ctx: &mut Ctx<'_>, info: &AppInfo<'_>, window: OwnedHandle) {
     let folders = Volume(ctx.files);
-    let page = Page::new(ctx, folders, info.id, info.label, info.grants);
+    let page = Page::new(ctx, folders, info);
     let _ = host.window(window, None, page);
 }
 

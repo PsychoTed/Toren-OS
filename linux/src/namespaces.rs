@@ -7,6 +7,9 @@
 //! itself, such as `chroot`. On Toren there is no user with more rights, so there is nothing to give: a program that "has all
 //! capabilities" can do what it could before.
 //!
+//! One for the shared memory, semaphores and message queues of System V and POSIX (`ipc_namespaces(7)`) gives a program
+//! those of its own. On Toren no program can share one with another, so every program has that already.
+//!
 //! Those for the numbers of programs are real: whoever keeps the programs ([`Processes`](crate::Processes)) decides whom a
 //! program can name. Here are only the numbers that it sees. So are those for the network: a child does not get its parent's
 //! network from the host. And so is `chroot`, but only to an empty folder: it locks the program in ([`Host::confine`]).
@@ -18,7 +21,7 @@ use crate::files::Object;
 use crate::memory::PAGE;
 use crate::shared::FileAccess;
 use crate::system_files::NOWHERE;
-use crate::{Errno, Files, Host, Node, Process};
+use crate::{Errno, Files, Host, Node, Process, Processes};
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
@@ -39,8 +42,7 @@ const UNUSED: u32 = i32::MAX as u32;
 const MAX_DEPTH: u32 = 32;
 
 /// The kinds that are not there. A program without them is not less locked in than it asked for: it gets an error.
-const OTHER_NAMESPACES: u32 =
-    raw::CLONE_NEWNS | raw::CLONE_NEWCGROUP | raw::CLONE_NEWUTS | raw::CLONE_NEWIPC;
+const OTHER_NAMESPACES: u32 = raw::CLONE_NEWNS | raw::CLONE_NEWCGROUP | raw::CLONE_NEWUTS;
 
 /// Whom the numbers of users or groups are for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -114,7 +116,7 @@ impl Rights {
         if new.users {
             self.new_users()?;
         }
-        if (new.numbers || new.network) && !self.is_administrator() {
+        if (new.numbers || new.network || new.messages) && !self.is_administrator() {
             return Err(Errno::EPERM);
         }
         Ok(())
@@ -125,6 +127,11 @@ impl Rights {
         self.capabilities.effective = 0;
         self.capabilities.permitted = 0;
         self.dumpable = true;
+    }
+
+    /// Whether the program may put a filter on its system calls.
+    pub fn may_filter(&self) -> bool {
+        self.no_new_privileges || self.is_administrator()
     }
 
     fn is_administrator(&self) -> bool {
@@ -226,10 +233,26 @@ pub struct Namespaces {
     pub numbers: bool,
     /// The child has no network, and does not find the sockets that others have named without a file.
     pub network: bool,
+    /// For the shared memory, semaphores and message queues that have names or numbers. No host has any.
+    pub messages: bool,
 }
 
 impl Namespaces {
-    pub(crate) const FLAGS: u32 = raw::CLONE_NEWUSER | raw::CLONE_NEWPID | raw::CLONE_NEWNET;
+    pub(crate) const FLAGS: u32 =
+        raw::CLONE_NEWUSER | raw::CLONE_NEWPID | raw::CLONE_NEWNET | raw::CLONE_NEWIPC;
+}
+
+/// Whose numbers the next child uses, after `unshare` with `CLONE_NEWPID`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum ChildNumbers {
+    /// Those that this program uses.
+    #[default]
+    Same,
+    /// Its own: it is the first of a new namespace.
+    New,
+    /// There are no more children. Linux puts them into the namespace of the first until that one ends, and refuses them
+    /// from then on.
+    Gone,
 }
 
 /// What these flags of `clone` or `unshare` ask for.
@@ -242,6 +265,7 @@ pub(crate) fn wanted(flags: u32) -> Result<Namespaces, Errno> {
         users: flags & raw::CLONE_NEWUSER != 0,
         numbers: flags & raw::CLONE_NEWPID != 0,
         network: flags & raw::CLONE_NEWNET != 0,
+        messages: flags & raw::CLONE_NEWIPC != 0,
     })
 }
 
@@ -256,10 +280,16 @@ impl Process {
             | raw::CLONE_THREAD
             | raw::CLONE_SIGHAND
             | raw::CLONE_VM;
-        if flags & !(alone | raw::CLONE_NEWUSER) != 0 || flags != 0 && !self.threads.is_empty() {
+        if flags & !(alone | raw::CLONE_NEWUSER | raw::CLONE_NEWPID) != 0
+            || flags != 0 && !self.threads.is_empty()
+            || new.numbers && self.child_numbers != ChildNumbers::Same
+        {
             return Err(Errno::EINVAL);
         }
         self.rights.enter(new)?;
+        if new.numbers {
+            self.child_numbers = ChildNumbers::New;
+        }
         Ok(0)
     }
 
@@ -286,9 +316,14 @@ impl Process {
         }
     }
 
-    /// Only to lock itself in for good: the new root has to be an empty folder, and the program, which can have no network
-    /// any more, loses everything but what it has open ([`Host::confine`]). Other root folders are refused, because a
-    /// program could believe that they protect something. The empty folder is then one that nobody can put a file in.
+    /// Only to lock itself in for good: the new root has to be an empty folder, and the program loses everything but what it
+    /// has open ([`Host::confine`]), and the network, which it keeps on Linux too if it has not given it up. Other root
+    /// folders are refused, because a program could believe that they protect something. The empty folder is then one that
+    /// nobody can put a file in.
+    ///
+    /// A program can also have a helper for this in another process that shares its root folder (`CLONE_FS`), as Firefox
+    /// does. This cannot change another process. So the helper hears yes only if all that share the folder have locked
+    /// themselves in, with a filter ([`Process::add_filter`]).
     pub(crate) fn chroot(&mut self, host: &mut impl Host, path: u64) -> Reply {
         let path = self.path(host, path)?;
         let folder = self
@@ -306,22 +341,31 @@ impl Process {
         if self.root == NOWHERE {
             return Ok(0);
         }
+        // Another thread would lose its files in the middle of something.
+        if !self.threads.is_empty() || !host.processes().sharers_are_confined() {
+            return Err(Errno::EPERM);
+        }
         self.lock_in(host)
     }
 
-    /// Take away all but what the process has open or in memory.
+    /// Take away all but what the process has open or in memory, and its network. From all its threads, so they must have
+    /// asked for that too.
     pub(crate) fn lock_in(&mut self, host: &mut impl Host) -> Reply {
-        // All that run in this process are locked in with it, so they must have asked for the same.
-        let is_alone = self
+        // All that run in this process are locked in with it.
+        let others_run = self
             .with_lenders()
-            .all(|process| process.threads.is_empty());
-        if !is_alone || !self.all_share_folder() || host.network().is_some() {
+            .skip(1)
+            .any(|lender| !lender.threads.is_empty());
+        if others_run || !self.all_share_folder() {
             return Err(Errno::EPERM);
         }
         host.confine(self.usable_files())
             .map_err(|_| Errno::EPERM)?;
         self.root = NOWHERE;
         // Not for programs that have locked themselves in.
+        for thread in self.threads.values_mut() {
+            thread.data32 = None;
+        }
         self.thread.data32 = None;
         Ok(0)
     }

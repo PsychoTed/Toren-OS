@@ -169,6 +169,37 @@ fn the_rights_decide_at_every_datagram() {
 }
 
 #[test]
+fn a_right_that_is_taken_away_counts_for_open_sockets() {
+    let mut w = World::new();
+    let (id, own) = w.known();
+    w.stack.rights.set(APP, rights::ALL).unwrap();
+    let router = Ipv4Address::new(10, 0, 2, 2);
+    w.send(id, router.octets(), PORT, b"x").unwrap();
+    w.from(OUTSIDE, (PORT, own), b"waits");
+    w.run(100);
+    w.news();
+    w.net.datagrams.clear();
+    w.stack.rights.set(APP, rights::LOCAL).unwrap();
+    w.stack.cut(APP);
+    assert_eq!(w.news(), [id]);
+    assert_eq!(w.receive(id), Err(ERR_WAIT));
+    w.from(OUTSIDE, (PORT, own), b"late");
+    w.from(router, (PORT, own), b"near");
+    w.run(100);
+    assert_eq!(w.receive(id).unwrap().2, b"near");
+    assert_eq!(w.receive(id), Err(ERR_WAIT));
+    assert_eq!(w.send(id, OUTSIDE.octets(), PORT, b"x"), Err(ERR_RIGHT));
+    assert_eq!(w.send(id, router.octets(), PORT, b"y"), Ok(1));
+    w.run(100);
+    let (to, _, from, data) = w.net.datagrams.pop().unwrap();
+    assert_eq!((to, from, &data[..]), (router, own, &b"y"[..]));
+    // The same port as before, with the internet back.
+    w.stack.rights.set(APP, rights::CONNECT).unwrap();
+    w.stack.cut(APP);
+    assert_eq!(w.send(id, OUTSIDE.octets(), PORT, b"z"), Ok(1));
+}
+
+#[test]
 fn the_longest_datagram_goes_and_a_longer_one_does_not() {
     let mut w = World::new();
     let (id, _) = w.known();

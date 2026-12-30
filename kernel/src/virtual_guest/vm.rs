@@ -785,14 +785,14 @@ impl Vm {
             cpu.vcpu.bind()?;
             set_guest_memory(&self.memory);
             // The guest is another process, and one that nobody trusts.
-            smp::switch_user_domain(1 << 63 | self.id());
+            smp::switch_user_domain(1 << 63 | self.id(), true);
             cpu::flush_before_guest();
             cpu.host_fpu.save();
             cpu.fpu.load();
             let result = self.turns(cpu, answer);
             cpu.fpu.save();
             cpu.host_fpu.load();
-            smp::switch_user_domain(pid);
+            smp::switch_user_domain(pid, crate::sched::current_process().is_some_and(|p| p.foreign()));
             set_guest_memory(core::ptr::null());
             cpu.vcpu.unbind()?;
             result
@@ -844,7 +844,9 @@ impl Vm {
                 }
             }
             cpu.halted = false;
-            let exit = match cpu.vcpu.run()? {
+            let exit = cpu.vcpu.run();
+            smp::after_guest();
+            let exit = match exit? {
                 X86VmExit::MsrRead { addr } => {
                     let msr = addr.addr() as u32;
                     let value = if LocalApic::owns(msr) { cpu.apic.read(msr).ok() } else { self.intel_register(msr) };

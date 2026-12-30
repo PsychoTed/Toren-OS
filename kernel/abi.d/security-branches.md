@@ -1,0 +1,1 @@
+`protection_set` (call 65) has `which` 4: from which programs the kernel is protected against Spectre v2, where the processor needs IBRS at each entry. `sys_info` kind 7 tells in bits 21 to 24 how it is protected and from whom, and in bits 25 and 26 whether the processor's buffers need clearing and are cleared. ADR-0076.

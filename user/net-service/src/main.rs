@@ -34,6 +34,8 @@ mod ntp;
 #[path = "../../net-protocol.rs"]
 #[allow(dead_code)] // shared with the clients
 mod protocol;
+#[cfg(any(test, target_os = "none"))]
+mod rights;
 #[cfg(target_os = "none")]
 mod server;
 #[cfg(any(test, target_os = "none"))]

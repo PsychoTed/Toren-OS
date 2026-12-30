@@ -296,7 +296,8 @@ granted objects and returns `PermissionDenied` elsewhere.
      "May change the files it opens, and folders" for `files-rw`), the granted rows (kept rows and
      this session's rows, each saying file or folder, read only or can change, always or until the
      app closes) with Remove, "Add folder..." (the folder dialog, then a kept folder grant), "Remove
-     all" and Close. Switching `files` off answers later picks `NotAllowed` and revokes the session
+     all" and Close. Installed Linux and Windows programs have the same page, with switches for the internet, the home network
+     and sound ([ADR-0065](0065-an-app-library-with-flathub.md#what-an-app-may-do)). Switching `files` off answers later picks `NotAllowed` and revokes the session
      rows at once; switching `files-rw` off refuses read-write picks and revokes read-write rows.
    - **The check box** is a new toolkit `checkbox` widget (role `CheckBox`). For a file: "Let <app>
      open this file again later"; for a folder pick: "Always allow <app> in <folder>". A kept folder

@@ -203,6 +203,12 @@ impl<M: Memory> AllCards<M> {
         Ok((blob.node, blob.area, blob.size))
     }
 
+    /// Whether this is memory of the open card.
+    pub fn has_memory(&self, card: Card, node: Node) -> bool {
+        let open = self.open.get(&card);
+        open.is_some_and(|open| open.blobs.values().any(|blob| blob.node == node))
+    }
+
     /// Returns the memory, to release it.
     pub fn close_blob(&mut self, card: Card, number: u32) -> Result<Node, HostError> {
         let open = self.open.get_mut(&card).ok_or(HostError::NotFound)?;

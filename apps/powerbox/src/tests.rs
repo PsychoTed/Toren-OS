@@ -606,6 +606,8 @@ fn the_powerbox_private_directory_is_never_listed() {
 mod page {
     use super::*;
     use crate::page::{GRANT_FILES, GRANT_FILES_RW, GRANT_HOME, Grants, Page, Row};
+    use toren_gui_proto::installed::rights;
+    use toren_gui_proto::powerbox::AppInfo;
 
     #[derive(Default)]
     struct FakeGrants {
@@ -614,6 +616,8 @@ mod page {
         rows: Vec<Row>,
         added: Vec<(Vec<u8>, bool)>,
         removed: Vec<u64>,
+        rights: Option<[u8; 2]>,
+        refuses: bool,
     }
 
     impl Grants for FakeGrants {
@@ -638,6 +642,17 @@ mod page {
             self.added.push((path.to_vec(), write));
             Ok(())
         }
+        fn rights(&self, _: &str) -> Option<[u8; 2]> {
+            self.rights
+        }
+        fn set_rights(&mut self, _: &str, has: u8) -> Result<(), ()> {
+            let [_, own] = self.rights.as_mut().ok_or(())?;
+            if self.refuses {
+                return Err(());
+            }
+            *own = has;
+            Ok(())
+        }
     }
 
     fn row(object: u64, name: &str, kept: bool) -> Row {
@@ -652,8 +667,22 @@ mod page {
     }
 
     fn page(grants: FakeGrants, declared: u32, language: &str) -> Ui<Page<FakeGrants, Fake>> {
+        page_of("notepad", grants, declared, language)
+    }
+
+    fn page_of(
+        id: &str,
+        grants: FakeGrants,
+        declared: u32,
+        language: &str,
+    ) -> Ui<Page<FakeGrants, Fake>> {
+        let info = AppInfo {
+            id,
+            label: "Notes",
+            grants: declared,
+        };
         Ui::new(
-            Page::new(grants, volume(), "notepad", "Notes", declared),
+            Page::new(grants, volume(), &info),
             Environment {
                 language,
                 translations: &crate::TRANSLATIONS,
@@ -753,6 +782,77 @@ mod page {
         assert_eq!(ui.app().grants_ref().switches(""), (false, true));
         press(&mut ui, &boxes[0]);
         assert_eq!(ui.app().grants_ref().switches(""), (true, true));
+    }
+
+    fn boxes(ui: &Ui<Page<FakeGrants, Fake>>) -> Vec<(String, bool)> {
+        let all = ui.semantics().into_iter();
+        let all = all.filter(|n| n.role == SemanticRole::CheckBox);
+        all.map(|n| (n.name, n.checked == Some(true))).collect()
+    }
+
+    #[test]
+    fn an_installed_app_has_a_switch_for_what_it_asks_for() {
+        const FIREFOX: &str = "org.mozilla.firefox";
+        let own = |rights, refuses| FakeGrants {
+            rights,
+            refuses,
+            ..grants()
+        };
+        let first = Some([rights::ALL, rights::INTERNET | rights::SOUND]);
+        let mut ui = page_of(FIREFOX, own(first, false), 0, "en");
+        let names = [
+            "May use the internet",
+            "May reach other devices on your home network",
+            "May play sound",
+            "May ask to open and save files",
+            "May change the files it opens, and folders",
+        ];
+        let expected = |on: [bool; 5]| -> Vec<(String, bool)> {
+            names.into_iter().map(String::from).zip(on).collect()
+        };
+        assert_eq!(boxes(&ui), expected([true, false, true, true, true]));
+        press(&mut ui, names[0]);
+        press(&mut ui, names[1]);
+        assert_eq!(boxes(&ui), expected([false, true, true, true, true]));
+        let has = rights::HOME | rights::SOUND;
+        assert_eq!(ui.app().grants_ref().rights, Some([rights::ALL, has]));
+        // It can only be given files when it asks.
+        assert!(ui.semantics().iter().all(|n| n.name != "Add folder..."));
+
+        // The box shows what is, not what was wanted.
+        let mut ui = page_of(FIREFOX, own(first, true), 0, "en");
+        press(&mut ui, names[2]);
+        assert!(boxes(&ui)[2].1);
+        let error = "That could not be changed.";
+        assert!(ui.semantics().iter().any(|n| n.name == error));
+
+        // A game without the internet, and one that nobody knows.
+        for (rights, count) in [(Some([rights::SOUND, 0]), 3), (None, 2)] {
+            let ui = page_of(FIREFOX, own(rights, false), 0, "en");
+            assert_eq!(boxes(&ui).len(), count);
+        }
+    }
+
+    #[test]
+    fn the_page_of_an_installed_app_fits_in_its_window_in_every_language() {
+        for (language, _) in crate::TRANSLATIONS {
+            let grants = FakeGrants {
+                rights: Some([rights::ALL, 0]),
+                rows: (1..9).map(|n| row(n, "notes.txt", true)).collect(),
+                ..FakeGrants::default()
+            };
+            let mut ui = page_of("org.mozilla.firefox", grants, 0, language);
+            // The most that it shows: more above and more below.
+            for _ in 0..4 {
+                tap_page(&mut ui, DOWN);
+            }
+            for node in ui.semantics() {
+                let b = node.bounds;
+                let fits = (b.x + b.width) as usize <= SIZE.width
+                    && (b.y + b.height) as usize <= SIZE.height;
+                assert!(fits, "{language}: {} at {b:?}", node.name);
+            }
+        }
     }
 
     #[test]

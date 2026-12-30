@@ -166,6 +166,12 @@ pub fn capture_drain() -> alloc::vec::Vec<u8> {
     CAPTURE.lock().as_mut().map(core::mem::take).unwrap_or_default()
 }
 
+/// Inside `capture_debug_write`: how often `text` has been printed.
+#[cfg(feature = "test-cases")]
+pub fn capture_count(text: &str) -> usize {
+    CAPTURE.lock().as_ref().map_or(0, |out| out.windows(text.len()).filter(|part| *part == text.as_bytes()).count())
+}
+
 /// Its frame lies under everything a system call does, on a kernel stack of 16 KiB (`sched::STACK_PAGES`).
 /// The handlers with much on the stack are therefore `#[inline(never)]`: inlined, all of them would
 /// count for every call. tests/check-kernel-stack.py measures it in the kernel that ships, by its symbol,
@@ -175,6 +181,8 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
     // A process that has given up this call (`give_up_syscalls`, ADR-0063) gets nothing. The mask is this
     // CPU's copy of the running process's, set by the scheduler; it is 0 for every process that has given up
     // nothing, so this costs one atomic load in the common case.
+    #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+    crate::test::count_entry();
     let given_up = crate::process::given_up_here();
     if given_up != 0 && nr < 64 && given_up & (1 << nr) != 0 {
         return (NOT_SUPPORTED, 0);
@@ -318,8 +326,10 @@ fn wall_clock_set([handle, unix_ns, at, rest @ ..]: [u64; 6]) -> (u64, u64) {
 }
 
 /// `protection_set(protection, which, value)`: what programs are protected from, from now on. `which` 1 is how the threads of a
-/// core share it (`Threads`), 2 the barrier between programs (1 on, 2 off). OK means that it holds on every core.
+/// core share it (`Threads`), 2 the barrier between programs (1 on, 2 off), 4 for whom the kernel is
+/// protected against Spectre v2 (`Branches`; 3 is kept free). OK means that it holds on every core.
 fn protection_set([handle, which, value, rest @ ..]: [u64; 6]) -> (u64, u64) {
+    use crate::arch::KernelBranches;
     use crate::cap::{Object, rights};
     let Ok(handle) = u32::try_from(handle) else { return (INVALID_HANDLE, 0) };
     let Some(p) = crate::sched::current_process() else { return (NOT_SUPPORTED, 0) };
@@ -337,6 +347,13 @@ fn protection_set([handle, which, value, rest @ ..]: [u64; 6]) -> (u64, u64) {
             crate::sched::set_barrier(value == 1);
             (OK, 0)
         }
+        (4, _, [0, 0, 0]) => match (crate::cpu::Branches::from_number(value), security.branches) {
+            (None, _) => (INVALID_ARGUMENT, 0),
+            (Some(who), KernelBranches::EachEntry) => (if crate::arch::smp::set_branches(who) { OK } else { TIMED_OUT }, 0),
+            // It is always on, whatever is chosen.
+            (Some(_), KernelBranches::Always) => (OK, 0),
+            _ => (NOT_SUPPORTED, 0),
+        },
         _ => (INVALID_ARGUMENT, 0),
     }
 }

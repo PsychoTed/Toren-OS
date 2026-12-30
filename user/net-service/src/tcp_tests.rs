@@ -389,6 +389,59 @@ fn a_program_reaches_only_what_its_rights_allow() {
 }
 
 #[test]
+fn what_the_user_takes_away_breaks_off_at_once() {
+    let mut w = World::new();
+    let (id, far) = w.pair();
+    w.listen();
+    let other = w.connect(APP + 0x100);
+    let home = w.open(APP).unwrap();
+    w.stack.rights.set(APP, rights::ALL).unwrap();
+    w.stack.cut(APP);
+    let near = w.stack.connect(home, [10, 0, 2, 99], PORT, [1; 10], w.now);
+    near.unwrap();
+    let server = w.serve(APP, 1);
+    let caller = w.call(80);
+    w.run(100 * MS);
+    let accepted = w.accept(server).unwrap();
+    w.news();
+    // Not the internet any more, but still the home network and those that connect to it.
+    let left = rights::LOCAL | rights::LISTEN;
+    w.stack.rights.set(APP, left).unwrap();
+    w.stack.cut(APP);
+    assert_eq!(w.news(), [id]);
+    let state = w.state(id);
+    assert_eq!((state.state, state.reason), (ENDED, ERR_RESET));
+    assert_eq!(w.send(id, b"x"), Err(ERR_RESET));
+    let again = w.open(APP).unwrap();
+    let connect = w
+        .stack
+        .connect(again, OUTSIDE.octets(), PORT, [2; 10], w.now);
+    assert_eq!(connect, Err(ERR_RIGHT));
+    assert_eq!(w.state(home).state, CONNECTING);
+    assert_eq!(w.state(accepted).state, CONNECTED);
+    w.run(100 * MS);
+    // The other machine heard of it. Another program noticed nothing.
+    assert_eq!(w.far(far).state(), tcp::State::Closed);
+    assert_eq!(w.state(other).state, CONNECTED);
+
+    w.stack.rights.set(APP, 0).unwrap();
+    w.stack.cut(APP);
+    for id in [home, accepted, server] {
+        assert_eq!(w.state(id).reason, ERR_RESET);
+    }
+    w.run(100 * MS);
+    assert_ne!(w.far(caller).state(), tcp::State::Established);
+
+    // And back again.
+    w.stack.rights.set(APP, APP & rights::ALL).unwrap();
+    let fresh = w.open(APP).unwrap();
+    let connect = w
+        .stack
+        .connect(fresh, OUTSIDE.octets(), PORT, [3; 10], w.now);
+    assert_eq!(connect, Ok(()));
+}
+
+#[test]
 fn one_program_cannot_take_all_connections() {
     let mut w = World::new();
     let open = |w: &mut World, owner| -> Vec<Socket> {

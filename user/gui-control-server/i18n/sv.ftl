@@ -79,9 +79,9 @@ trusted-protect-barrier-on = Spärren mellan program är på
 trusted-protect-barrier-off = Spärren mellan program stängs av
 trusted-protect-cards-all = Nätverkskort som når hela minnet används
 trusted-protect-cards-shielded = Nätverkskort som når hela minnet används inte
-trusted-protect-confirm = Det gäller från nästa start.
-trusted-protect-password = Lösenordet tillåter det från nästa start.
-trusted-protect-words = Dina 24 återställningsord tillåter det från nästa start.
+trusted-protect-confirm = Tillåt det bara om du själv har valt det.
+trusted-protect-password = Ditt lösenord tillåter det.
+trusted-protect-words = Dina 24 återställningsord tillåter det.
 trusted-protect-gone = Ingen frågar längre. Börja om i Inställningar.
 trusted-protect-failed = Det gick inte. Inget är ändrat.
 
@@ -105,6 +105,8 @@ app-stopped-unexpectedly = { $app } avslutades oväntat
 window-no-memory = Det finns inte tillräckligt med minne för ett fönster till
 
 linux-app-starting = { $app } startar
+linux-app-slow = { $app } startar fortfarande. Från en långsam disk kan det ta flera minuter
+linux-app-no-window = { $app } avslutades utan att visa något fönster
 linux-app-running = { $app } är redan igång
 linux-app-one-file = { $app } är öppet och tar inte emot fler filer. Stäng det först och öppna sedan filen
 linux-app-full = { $app } kan inte starta: fyra installerade appar är redan igång
@@ -115,12 +117,13 @@ linux-file-no-app = Ingen app här öppnar { $app }
 linux-app-removed = { $app } är borttaget
 linux-app-open = { $app } är öppet. Stäng det innan du tar bort det
 linux-app-not-removed = { $app } gick inte att ta bort
+app-rights-not-changed = Det gick inte att ändra vad { $app } får göra
 linux-file-title = Okänt Linux-program
 linux-file-no-program = { $app } är inget program som den här sortens dator kan köra
 linux-file-no-wine = { $app } är ett Windows-program. De behöver Wine, som finns i appbiblioteket
 linux-app-no-proton = { $app } ritar med Direct3D. Det behöver Proton, som finns i appbiblioteket
 linux-app-other-engine = { $app } är öppet. Stäng det först och välj sedan vad det ska startas med
-linux-file-first = { $app } startar strax. Det första Windows-programmet tar ungefär en minut
+linux-file-first = { $app } startar strax. Först görs dess C:-disk, vilket tar en minut eller mer
 linux-file-no-libraries = { $app } behöver bibliotek som inte finns här. De följer med en app från appbiblioteket
 
 # Användarens egna systemfiler används inte: skrivbordet varade två gånger inte en minut med dem (ADR-0064).
