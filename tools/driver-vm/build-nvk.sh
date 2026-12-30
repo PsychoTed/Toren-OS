@@ -4,16 +4,14 @@
 # Needs gcc, g++, flex, bison, cargo, python3 with venv, mako, yaml and packaging, glslang-tools, spirv-tools, libclang-dev, and the headers of LLVM 19,
 # libclc 19, the SPIR-V translator 19 and libdrm. LLVM works only while building: the driver has some programs for the card in OpenCL C.
 set -eu
-# Ubuntu's archive as it was on a day: it stays there when the packages have newer versions.
-snapshot=https://snapshot.ubuntu.com/ubuntu/20261229T000000Z
+here=$(cd "$(dirname "$0")" && pwd)
 version=26.2.4
 sum=bce5f7fbebb934373b86c999a064d52fb5065878dc57f287f95346648ec832e9
 meson=1.13.1
 meson_sum=a00d772ab99f1388b360f9641563927261b27856f61d0f34e3efee791967acf7
 mkdir -p "$1"
 out=$(realpath "$1")
-curl --fail --silent --show-error --location --output "$out/mesa.tar.xz" "$snapshot/pool/main/m/mesa/mesa_$version.orig.tar.xz"
-echo "$sum  $out/mesa.tar.xz" | sha256sum --check
+"$here/fetch-ubuntu.sh" "main/m/mesa/mesa_$version.orig.tar.xz" "$sum" "$out/mesa.tar.xz"
 src=$out/source build=$out/build tools=$out/tools
 rm -rf "$src" "$build"
 mkdir -p "$src"

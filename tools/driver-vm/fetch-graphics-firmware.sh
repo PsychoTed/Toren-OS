@@ -4,8 +4,7 @@
 # ("Graphics" in docs/DRIVER_VM.md). It stays packed: Linux unpacks it when the card needs it.
 # The RTX 30 and 40 series have one of 52 MB, which has no room in the RAM disk.
 set -eu
-# Ubuntu's archive as it was on a day: it stays there when the package has a newer version.
-snapshot=https://snapshot.ubuntu.com/ubuntu/20261229T000000Z
+here=$(cd "$(dirname "$0")" && pwd)
 package=linux-firmware-nvidia-graphics
 # This one has run on an RTX 2060.
 sum=994a42b479b3e1bb2e8cc8e3b130a6428f79ac7eef0410bd6f92029dd4596fc3
@@ -15,9 +14,7 @@ mkdir -p "$1"
 out=$(realpath "$1")
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-curl --fail --silent --show-error --location --output "$work/package.deb" \
-    "$snapshot/pool/main/l/$package/${package}_20260319.git217ca6e4-0ubuntu1_all.deb"
-echo "$sum  $work/package.deb" | sha256sum --check
+"$here/fetch-ubuntu.sh" "main/l/$package/${package}_20260319.git217ca6e4-0ubuntu1_all.deb" "$sum" "$work/package.deb"
 dpkg-deb --extract "$work/package.deb" "$work/files"
 from=$work/files/usr/lib/firmware/nvidia to=$out/lib/firmware/nvidia
 rm -rf "${out:?}/lib"
