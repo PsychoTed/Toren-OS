@@ -148,7 +148,7 @@ fn launch(module: &'static Module, endpoints: &Endpoints) -> Result<Arc<Process>
 }
 
 fn watch(module: &'static Module, endpoints: &Endpoints, server: Arc<Process>) {
-    crate::programs::keep_running("Network: the service", "no network until restart", MAX_RESTARTS, None, server, &|| launch(module, endpoints));
+    crate::programs::keep_running("Network: the service", "no network until restart", MAX_RESTARTS, &|_| false, server, &|| launch(module, endpoints));
     // Calls fail at once instead of waiting for nobody.
     crate::ipc::close(&endpoints.clients);
     crate::ipc::close(&endpoints.drivers);

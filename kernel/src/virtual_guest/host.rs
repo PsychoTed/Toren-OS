@@ -126,10 +126,11 @@ pub(crate) fn start_at_boot() {
         crate::println!("Driver VM: this machine has no virtualization, or it is turned off in the firmware setup");
         return;
     }
+    let only = only_shielded();
     match start("") {
         Some(Ok(process)) => {
             crate::println!("Driver VM: started as process {}", process.id);
-            if let Err(error) = crate::sched::spawn("vm-restart", move || watch(process)) {
+            if let Err(error) = crate::sched::spawn("vm-restart", move || watch(process, only)) {
                 crate::println!("Driver VM: it will not be started again if it ends: {error:?}");
             }
         }
@@ -138,14 +139,71 @@ pub(crate) fn start_at_boot() {
     }
 }
 
-/// The `vm-host` that runs, for the case `driver_vm_restart`.
-#[cfg(feature = "test-cases")]
-static RUNNING: Mutex<Option<Arc<crate::process::Process>>> = Mutex::new(None);
+/// The guest with the network cards, while the user may change which cards it gets.
+struct NetworkGuest {
+    /// `None` from its end until the next one has its cards and runs.
+    process: Option<Arc<crate::process::Process>>,
+    /// [`watch`] starts the next one.
+    kept: bool,
+    /// It was ended for another choice of cards, which does not count as a failure.
+    restart: bool,
+}
+static NETWORK_GUEST: Mutex<NetworkGuest> = Mutex::new(NetworkGuest { process: None, kept: false, restart: false });
+
+fn only_shielded() -> bool {
+    pci::ONLY_SHIELDED.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Does the guest have a card that it should not have, or lack one that it may have now?
+fn wrong_cards() -> bool {
+    let cards = pci::network_cards();
+    if only_shielded() { cards.exposed } else { cards.left_out }
+}
+
+/// The user's choice of network cards (`protection_set`), now and for every later guest. When it means another set of cards, the
+/// guest ends, and the next one starts as soon as the old cards have been reset. That is not waited for: [`cards_now`] tells.
+/// `false`: nobody starts a guest any more, so the choice does not hold before Toren starts again.
+pub(crate) fn set_only_shielded(only: bool) -> bool {
+    let old = {
+        let mut guest = NETWORK_GUEST.lock();
+        pci::ONLY_SHIELDED.store(only, core::sync::atomic::Ordering::Relaxed);
+        if !wrong_cards() {
+            return true;
+        }
+        if !guest.kept {
+            return false;
+        }
+        guest.restart = guest.process.is_some();
+        guest.process.take()
+    };
+    // Without one, the next is on its way: `runs` looks at what it got.
+    if let Some(old) = old {
+        crate::println!("Driver VM: other network cards are chosen");
+        old.kill();
+    }
+    true
+}
+
+/// For `sys_info`: 0 no guest can have network cards here, 1 it gets all, 2 only shielded ones, 3 it is being started. And whether
+/// the other choice would start it again.
+pub(crate) fn cards_now() -> (u32, bool) {
+    if guest().is_none() || super::vm::supported().is_none() {
+        return (0, false);
+    }
+    let (starting, kept) = {
+        let guest = NETWORK_GUEST.lock();
+        (guest.kept && guest.process.is_none(), guest.kept)
+    };
+    let cards = pci::network_cards();
+    let shielded = if only_shielded() { !cards.exposed } else { cards.left_out };
+    let state = if starting { 3 } else { 1 + u32::from(shielded) };
+    (state, kept && (cards.exposed || cards.left_out))
+}
 
 /// Ends `vm-host`. `false`: none runs.
 #[cfg(feature = "test-cases")]
 pub(crate) fn kill() -> bool {
-    let process = RUNNING.lock().take();
+    let process = NETWORK_GUEST.lock().process.clone();
     process.is_some_and(|process| {
         process.kill();
         true
@@ -154,18 +212,37 @@ pub(crate) fn kill() -> bool {
 
 /// Starts `vm-host` again when it ends, whatever the reason: Linux is not trusted to stay up. The drivers see that the
 /// old one is gone and offer their devices to the new one.
-fn watch(process: Arc<crate::process::Process>) {
-    running(&process);
-    crate::programs::keep_running("Driver VM:", "no Wi-Fi or other network through it until Toren restarts", MAX_RESTARTS, None, process, &|| {
+fn watch(process: Arc<crate::process::Process>, only: bool) {
+    NETWORK_GUEST.lock().kept = true;
+    runs(&process, only);
+    let meant = |_| core::mem::take(&mut NETWORK_GUEST.lock().restart);
+    crate::programs::keep_running("Driver VM:", "no Wi-Fi or other network through it until Toren restarts", MAX_RESTARTS, &meant, process, &|| {
+        {
+            let mut guest = NETWORK_GUEST.lock();
+            // The next one needs its memory.
+            guest.process = None;
+            guest.restart = false;
+        }
         wait_for_cards();
-        start("again").unwrap_or(Err(StartError::NoMemory)).inspect(running)
+        let only = only_shielded();
+        start("again").unwrap_or(Err(StartError::NoMemory)).inspect(|process| runs(process, only))
     });
+    NETWORK_GUEST.lock().kept = false;
     give_up();
 }
 
-fn running(_process: &Arc<crate::process::Process>) {
-    #[cfg(feature = "test-cases")]
-    RUNNING.lock().replace(_process.clone());
+/// The guest has its cards. `only`: as chosen when it was started. If that has changed since, it ends at once.
+fn runs(process: &Arc<crate::process::Process>, only: bool) {
+    let late = {
+        let mut guest = NETWORK_GUEST.lock();
+        let late = only != only_shielded() && wrong_cards();
+        guest.restart = late;
+        guest.process = (!late).then(|| process.clone());
+        late
+    };
+    if late {
+        process.kill();
+    }
 }
 
 /// A card that a guest had is reset first, and then the next guest can have it. That takes at most some seconds.
@@ -258,7 +335,7 @@ pub(crate) fn start_sound_at_boot() {
         Err(error) => return crate::println!("Sound: service not started: {error:?}"),
     };
     let watched = crate::sched::spawn("sound-restart", move || {
-        crate::programs::keep_running("Sound: the service", LOSS, MAX_RESTARTS, None, service, &start);
+        crate::programs::keep_running("Sound: the service", LOSS, MAX_RESTARTS, &|_| false, service, &start);
         // Calls fail at once instead of waiting for nobody.
         for endpoint in [&SOUND, &SOUND_LINK] {
             endpoint.lock().as_ref().inspect(|endpoint| crate::ipc::close(endpoint));
@@ -266,7 +343,7 @@ pub(crate) fn start_sound_at_boot() {
     })
     .and_then(|_| {
         crate::sched::spawn("sound-guest", move || {
-            crate::programs::keep_running("Sound: the guest", LOSS, MAX_RESTARTS, None, guest, &|| {
+            crate::programs::keep_running("Sound: the guest", LOSS, MAX_RESTARTS, &|_| false, guest, &|| {
                 wait_for_cards();
                 start_sound("").unwrap_or(Err(StartError::NoMemory))
             });
@@ -304,8 +381,8 @@ pub(crate) fn start_graphics_at_boot() {
     crate::println!("Graphics: started as process {}", guest.id);
     let watched = crate::sched::spawn("graphics-guest", move || {
         // It ends so when Linux does not give memory back that nobody draws with any more.
-        let meant = Some(crate::process::ExitStatus::Exited(0));
-        crate::programs::keep_running("Graphics: the guest", "no graphics card until restart", MAX_RESTARTS, meant, guest, &|| {
+        let meant = |status| status == crate::process::ExitStatus::Exited(0);
+        crate::programs::keep_running("Graphics: the guest", "no graphics card until restart", MAX_RESTARTS, &meant, guest, &|| {
             wait_for_cards();
             start().unwrap_or(Err(StartError::NoMemory))
         });
@@ -540,6 +617,45 @@ pub(crate) fn test_lend() -> bool {
         before = Some((threads, free));
     }
     true
+}
+
+/// The case `driver_vm_cards`: the user chooses only shielded network cards, and all of them again, more often than a guest is started
+/// again after failures. Where the card is shielded, no choice ends the guest.
+#[cfg(feature = "test-cases")]
+pub(crate) fn test_cards() -> bool {
+    start_at_boot();
+    let runs = || pci::lent_card_runs();
+    let id = || NETWORK_GUEST.lock().process.as_ref().map(|process| process.id);
+    let started = wait_until(60_000, || runs() && cards_now().0 == 1);
+    let exposed = pci::network_cards().exposed;
+    crate::test::line(format_args!("driver_vm_cards started={started} now={:?} exposed={exposed}", cards_now()));
+    if !started || cards_now() != (1, exposed) {
+        return false;
+    }
+    let first = id();
+    for round in 0..=MAX_RESTARTS + 3 {
+        let only = round % 2 == 0;
+        // The last time the user changes their mind before the guest is there.
+        let back = round == MAX_RESTARTS + 3;
+        let mut taken = set_only_shielded(only);
+        if back {
+            taken &= set_only_shielded(false);
+        }
+        let only = only && !back;
+        let state = if only { 2 } else { 1 };
+        let done = wait_until(60_000, || cards_now() == (state, exposed) && runs() == !(only && exposed));
+        // Only another set of cards needs another guest.
+        let same = id() == first;
+        crate::test::line(format_args!("driver_vm_cards round={round} only={only} taken={taken} done={done} now={:?} same={same}", cards_now()));
+        if !taken || !done || same == exposed {
+            return false;
+        }
+    }
+    // The user's changes were no failures: it still starts again after one.
+    let before = id();
+    let again = kill() && wait_until(60_000, || id().is_some_and(|id| Some(id) != before) && runs());
+    crate::test::line(format_args!("driver_vm_cards again={again}"));
+    again
 }
 
 /// The case `driver_vm`: Linux boots until its first program says that it runs.

@@ -90,7 +90,7 @@ network = Nätverk
 network-hint = Toren håller nätverkskortets drivrutin skild från allt annat. För att även hålla själva kortet borta från Torens minne behöver datorn en IOMMU.
 network-cards = Använd nätverkskort som datorn inte kan skärma av
 network-risk = Det ger Wi-Fi och kabel på datorer utan en fungerande IOMMU. Men den som tar över drivrutinen eller kortet, till exempel via Wi-Fi, kan då läsa och ändra allt på datorn.
-network-off = Utan det används inte ett sådant kort, men ett nätverkskort på USB fungerar ändå. Ett kort som är helt avskärmat används alltid.
+network-off = Utan det används inte ett sådant kort, men ett nätverkskort på USB fungerar ändå. En ändring kan starta om nätverket: det är borta några sekunder, och nedladdningar avbryts.
 network-not-installed = Toren startades inte från en disk där det är installerat, så valet kan inte sparas här. På startraden gör cards=shielded samma sak.
 
 security = Säkerhet
@@ -157,6 +157,7 @@ cards = Nätverkskort som inte kan skärmas av
 cards-all = Används
 cards-shielded = Används inte
 cards-hint = Utan det används inte ett sådant kort, så inbyggt Wi-Fi och kabel kan sluta fungera. Med det kan den som tar över kortet läsa och ändra allt. Det kostar ingen fart.
+cards-restart = När du sparar startas nätverket om. Wi-Fi och kabel är borta några sekunder, och nedladdningar avbryts.
 always-apart = Program hålls isär
 always-apart-hint = Varje program har sitt eget minne och når bara det som det har fått.
 always-code = Kod kan inte ändras medan den kan köras
@@ -173,7 +174,7 @@ missing-guesses-open = Ett skydd mot de läckorna är av eller saknas på den h�
 missing-threads = Två trådar i samma kärna
 missing-threads-hint = På processorer med två trådar i varje kärna kan ett program lista ut vad ett annat gör på samma kärna.
 protection-saved = Sparat. Det gäller nu.
-protection-saved-cards = Sparat. Valet av nätverkskort gäller från nästa start, de andra nu.
+protection-starts = Sparat. Nätverket startar om.
 protection-saved-later = Sparat. Det gäller från nästa start.
 protection-asks = Tryck Ctrl+Alt+Del och tillåt det där inom två minuter. Till dess ändras inget.
 protection-not-allowed = Det tilläts inte i tid, eller så kom en annan fråga. Inget ändrades.

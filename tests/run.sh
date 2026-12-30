@@ -239,6 +239,8 @@ driver-vm-pci-no-iommu bios max,+svm,+npt 2 driver_vm_pci release
 driver-vm-pci-link-no-iommu bios max,+svm,+npt 2 driver_vm_pci release
 driver-vm-lend-no-iommu bios max,+svm,+npt 2 driver_vm_lend cases
 driver-vm-lend-link-no-iommu bios max,+svm,+npt 2 driver_vm_lend cases
+driver-vm-cards-no-iommu bios max,+svm,+npt 2 driver_vm_cards cases
+driver-vm-cards-iommu-intel bios max,+svm,+npt 2 driver_vm_cards cases
 install-ahci             uefi max     2 install_ahci    cases
 install-nvme             uefi max     2 install_ahci    cases
 install-by-hand          uefi max     2 install_by_hand release
@@ -672,7 +674,7 @@ run_case_once() {
         # A sound controller in the chipset's chip, as in real computers. QEMU looks at its clock often enough for 512 frames.
         devices=(-nic none -device ich9-intel-hda,addr=0x1f.6 -device hda-output,audiodev=ears
             -audiodev "wav,id=ears,path=$OUT/$name.wav,out.frequency=48000,timer-period=1000")
-    elif [[ "$name" = driver-vm-@(pci|lend|attack|refused|restart-pci|wifi-lent)-* ]]; then
+    elif [[ "$name" = driver-vm-@(pci|lend|cards|attack|refused|restart-pci|wifi-lent)-* ]]; then
         # The same network behind a card on PCI, which can reset itself, or with `-link` is reset through its port.
         # (QEMU's e1000e has no reset of its own either, but its MSI fails Linux's test on plain QEMU too.)
         local card=igb

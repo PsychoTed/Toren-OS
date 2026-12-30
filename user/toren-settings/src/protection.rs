@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The protections that a user may trade for speed, or for a network card (ADR-0028 section 8). They are kept
-//! in `toren/boot.conf`, for the kernel's next start. All but the network cards also apply at once.
+//! in `toren/boot.conf`, for the kernel's next start, and also apply at once.
 //!
 //! The settings service saves a change that makes the protection stronger at once. One that makes it weaker waits
 //! until the user allows it behind Ctrl+Alt+Del, so no program can turn a protection off.

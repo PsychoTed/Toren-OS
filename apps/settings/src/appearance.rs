@@ -399,11 +399,11 @@ where
             let tick = Msg::Display(display::Msg::Tick);
             timers.push(every("scale", Duration::from_secs(1), tick));
         }
-        if self.network.as_ref().is_some_and(|n| n.wishes.waits()) {
+        if self.network.as_ref().is_some_and(|n| n.wishes.ticks()) {
             let tick = Msg::Network(network::Msg::Tick);
             timers.push(every("network", protections::TICK, tick));
         }
-        if self.security.as_ref().is_some_and(Security::waits) {
+        if self.security.as_ref().is_some_and(|s| s.wishes.ticks()) {
             let tick = Msg::Security(security::Msg::Tick);
             timers.push(every("security", protections::TICK, tick));
         }

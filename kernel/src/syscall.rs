@@ -326,8 +326,9 @@ fn wall_clock_set([handle, unix_ns, at, rest @ ..]: [u64; 6]) -> (u64, u64) {
 }
 
 /// `protection_set(protection, which, value)`: what programs are protected from, from now on. `which` 1 is how the threads of a
-/// core share it (`Threads`), 2 the barrier between programs (1 on, 2 off), 4 for whom the kernel is
-/// protected against Spectre v2 (`Branches`; 3 is kept free). OK means that it holds on every core.
+/// core share it (`Threads`), 2 the barrier between programs (1 on, 2 off), 3 the network cards that the driver VM
+/// gets (1 only fully shielded ones, 2 all), 4 for whom the kernel is protected against Spectre v2 (`Branches`). OK means that it holds on
+/// every core, but the driver VM may still be starting again.
 fn protection_set([handle, which, value, rest @ ..]: [u64; 6]) -> (u64, u64) {
     use crate::arch::KernelBranches;
     use crate::cap::{Object, rights};
@@ -347,6 +348,7 @@ fn protection_set([handle, which, value, rest @ ..]: [u64; 6]) -> (u64, u64) {
             crate::sched::set_barrier(value == 1);
             (OK, 0)
         }
+        (3, _, [0, 0, 0]) if matches!(value, 1 | 2) => (if only_shielded_cards(value == 1) { OK } else { NOT_SUPPORTED }, 0),
         (4, _, [0, 0, 0]) => match (crate::cpu::Branches::from_number(value), security.branches) {
             (None, _) => (INVALID_ARGUMENT, 0),
             (Some(who), KernelBranches::EachEntry) => (if crate::arch::smp::set_branches(who) { OK } else { TIMED_OUT }, 0),
@@ -356,6 +358,14 @@ fn protection_set([handle, which, value, rest @ ..]: [u64; 6]) -> (u64, u64) {
         },
         _ => (INVALID_ARGUMENT, 0),
     }
+}
+
+/// `false`: the choice does not hold before the next start.
+fn only_shielded_cards(_only: bool) -> bool {
+    #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+    return crate::virtual_guest::host::set_only_shielded(_only);
+    #[cfg(not(all(feature = "hypervisor", target_arch = "x86_64")))]
+    false
 }
 
 /// Validate the bounds of a user buffer before allocating or starting the operation.

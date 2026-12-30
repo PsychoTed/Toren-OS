@@ -120,7 +120,7 @@ network-hint = Toren keeps the driver of a network card apart from everything el
 # A check box.
 network-cards = Use a network card that this computer cannot shield
 network-risk = It gives you Wi-Fi and cable on computers without a working IOMMU. But whoever takes over the driver or the card, for example over Wi-Fi, may then read and change everything on the computer.
-network-off = Without it such a card is not used, and a USB network adapter still works. A card that is fully shielded is always used.
+network-off = Without it such a card is not used, and a USB network adapter still works. A change may restart the network: it is gone for some seconds, and downloads stop.
 network-not-installed = Toren was not started from a disk that it is installed on, so the choice cannot be saved here. On the boot line, cards=shielded does the same.
 
 # The page about protection and speed. It is also the button that opens it.
@@ -196,6 +196,7 @@ cards = Network cards that cannot be shielded
 cards-all = Used
 cards-shielded = Left out
 cards-hint = Without it such a card is not used, so built-in Wi-Fi and cable may stop working. With it, whoever takes over the card may read and change everything. It costs no speed.
+cards-restart = Saving restarts the network. Wi-Fi and cable are gone for some seconds, and downloads stop.
 always-apart = Programs are kept apart
 always-apart-hint = Each program has its own memory and reaches only what it has been given.
 always-code = Code cannot be changed while it can run
@@ -214,7 +215,7 @@ missing-threads-hint = On processors with two threads in each core, a program ma
 
 # For the pages Security and Network.
 protection-saved = Saved. It applies now.
-protection-saved-cards = Saved. The choice of network cards applies from the next start, the others now.
+protection-starts = Saved. The network is starting again.
 protection-saved-later = Saved. It applies from the next start.
 protection-asks = Press Ctrl+Alt+Del and allow it there within two minutes. Until then nothing changes.
 protection-not-allowed = It was not allowed in time, or something else was asked for. Nothing was changed.
