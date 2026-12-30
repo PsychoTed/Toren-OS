@@ -78,13 +78,16 @@ jobs:
         env:
           TEST_GROUP: general
           TEST_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+          # Not one for each of the four cores: most cases have four cores of their own, and on a slow machine the
+          # self-tests then ran out of time (DOS-312).
+          TEST_JOBS: 3
       # AMD virtualization emulated by QEMU; Intel's needs a real machine (docs/adr/0021).
       - name: Test guest of the hypervisor
         if: matrix.shard == 2
         run: make test-virtual-guest-emulated
       # In the shard whose cases take the least time.
       - name: Secure Boot, with keys made for the test
-        if: matrix.shard == 4
+        if: matrix.shard == 2
         run: python3 -I tests/secure_boot.py build/iso_root build/toren-x86_64.iso
       # On the budget's measurement, which only shard 1 makes.
       - name: Metrics history
