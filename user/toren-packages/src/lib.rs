@@ -103,6 +103,9 @@ pub trait Server {
         most: u64,
         give: &mut dyn FnMut(&[u8]) -> Result<()>,
     ) -> Result<()>;
+
+    /// The file that [`Self::get`] is asked for next. A server can begin to fetch it while the last one is written.
+    fn ahead(&mut self, _path: &str, _most: u64) {}
 }
 
 /// The number of a file or a folder.

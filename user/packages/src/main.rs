@@ -15,6 +15,8 @@
 fn main() {}
 
 #[cfg(target_os = "none")]
+mod ahead;
+#[cfg(target_os = "none")]
 mod disk;
 #[cfg(target_os = "none")]
 #[path = "../../packages-exit.rs"]
@@ -76,6 +78,12 @@ pub mod target {
     /// The worker thread's stack: checking signatures needs more than the 16 KiB of the first one.
     const STACK_BASE: u64 = 0x1000_1000;
     const STACK_SIZE: u64 = 1024 * 1024;
+    /// The stack of [`crate::ahead`]'s thread, with a page between them that is not there.
+    const FETCHER_STACK_BASE: u64 = STACK_BASE + STACK_SIZE + 0x1000;
+    /// What the threads are for: one command, the service, or to fetch ahead.
+    const COMMAND: u64 = 0;
+    const SERVICE: u64 = 1;
+    const FETCHER: u64 = 2;
     const ARGUMENTS_MAX: usize = 512;
     const MB: u64 = 1_000_000;
 
@@ -113,13 +121,23 @@ pub mod target {
 
     /// Starts the thread that does the work, once. The heap is there.
     pub fn start_worker(is_service: bool) -> core::result::Result<(), libtoren::Error> {
-        let base = libtoren::window(STACK_BASE);
+        let job = if is_service { SERVICE } else { COMMAND };
+        start_thread(STACK_BASE, job)
+    }
+
+    /// Starts [`crate::ahead`]'s thread, once.
+    pub fn start_fetcher() -> core::result::Result<(), libtoren::Error> {
+        start_thread(FETCHER_STACK_BASE, FETCHER)
+    }
+
+    fn start_thread(base: u64, job: u64) -> core::result::Result<(), libtoren::Error> {
+        let base = libtoren::window(base);
         let flags = crate::heap::MAP_WRITE | crate::heap::MAP_ON_DEMAND;
-        // SAFETY: STACK_BASE.. is reserved for the worker's stack.
+        // SAFETY: the range from `base` is reserved for the stack of this one thread.
         unsafe {
             libtoren::mem_map(base, STACK_SIZE, flags)?;
             let entry = worker_start as *const () as u64;
-            libtoren::thread_create(entry, base + STACK_SIZE, is_service.into())?;
+            libtoren::thread_create(entry, base + STACK_SIZE, job)?;
         }
         Ok(())
     }
@@ -130,9 +148,11 @@ pub mod target {
         fn worker_start();
     }
 
-    extern "C" fn worker_main(is_service: u64) -> ! {
-        if is_service != 0 {
-            crate::service::work()
+    extern "C" fn worker_main(job: u64) -> ! {
+        match job {
+            SERVICE => crate::service::work(),
+            FETCHER => crate::ahead::work(page(REPOSITORY)),
+            _ => {}
         }
         let length = LENGTH.load(Ordering::Acquire);
         // SAFETY: written before the worker started, read-only since.
@@ -235,12 +255,22 @@ pub mod target {
     }
 
     /// The server, or `None` without a network.
-    pub struct Flathub(Option<toren_web::Server<'static>>);
+    pub struct Flathub {
+        net: Option<Endpoint>,
+        server: Option<toren_web::Server<'static>>,
+    }
 
     impl Flathub {
         pub fn new(net: Option<Endpoint>) -> Result<Self> {
             let page = page(REPOSITORY).ok_or(Error::Disk(0))?;
-            Ok(Flathub(net.map(|net| toren_web::Server::new(net, page))))
+            let server = net.map(|net| toren_web::Server::new(net, page));
+            Ok(Flathub { net, server })
+        }
+    }
+
+    impl Drop for Flathub {
+        fn drop(&mut self) {
+            crate::ahead::end();
         }
     }
 
@@ -251,14 +281,23 @@ pub mod target {
             most: u64,
             give: &mut dyn FnMut(&[u8]) -> Result<()>,
         ) -> Result<()> {
-            let server = self.0.as_mut().ok_or(Error::Server(ERR_OFFLINE))?;
             let mut give = |piece: &[u8]| {
                 if crate::service::is_stopped() {
                     return Err(Error::Stopped);
                 }
                 give(piece)
             };
+            if let Some(result) = crate::ahead::get(path, &mut give) {
+                return result;
+            }
+            let server = self.server.as_mut().ok_or(Error::Server(ERR_OFFLINE))?;
             server.get(path, most, &mut give).map_err(Error::Server)?
+        }
+
+        fn ahead(&mut self, path: &str, most: u64) {
+            if let Some(net) = self.net {
+                crate::ahead::begin(net, path, most);
+            }
         }
     }
 

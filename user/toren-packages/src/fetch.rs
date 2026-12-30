@@ -9,7 +9,7 @@ use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use toren_flatpak::delta::{Delta, Object};
+use toren_flatpak::delta::{Delta, Loose, Object, Part};
 use toren_flatpak::tree::{Entry, walk};
 use toren_flatpak::{App, Checksum, Commit, LooseFile, path};
 
@@ -29,6 +29,27 @@ fn part_of(whole: u64, done: u64, all: u64) -> u64 {
 }
 
 const MISSING: Error = Error::Repository(toren_flatpak::Error::Malformed("a file is missing"));
+
+/// The file that is fetched after the part `number`, and how long it is at most.
+fn after(delta: &Delta<'_>, commit: &Checksum, number: usize) -> Result<Option<(String, u64)>> {
+    for (number, part) in delta
+        .parts
+        .iter()
+        .enumerate()
+        .skip(number.saturating_add(1))
+    {
+        let path = path::part(commit, number);
+        if delta.enclosed(&path)?.is_none() {
+            return Ok(Some((path, part.size)));
+        }
+    }
+    let first = delta.loose.first();
+    Ok(first.map(|file| (path::loose(&file.checksum), most_of(file))))
+}
+
+fn most_of(file: &Loose) -> u64 {
+    file.size.max(file.unpacked).saturating_add(PACKING_MAX)
+}
 
 /// What came, besides the files.
 #[derive(Default)]
@@ -81,10 +102,16 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
         self.folder(&[NEW, FILES])?;
         let mut came = Came::default();
         for (number, part) in delta.parts.iter().enumerate() {
-            self.fetch_part(&delta, &app.commit, number, part, &mut came, show)?;
+            let data = self.fetch_part(&delta, &app.commit, number, part, came.bytes, show)?;
+            if let Some((path, most)) = after(&delta, &app.commit, number)? {
+                self.server.ahead(&path, most);
+            }
+            self.write_part(part, &data, &mut came, show)?;
         }
         for file in &delta.loose {
-            let most = file.size.max(file.unpacked).saturating_add(PACKING_MAX);
+            let most = most_of(file);
+            // It can also come while what came before is written.
+            self.server.ahead(&path::loose(&file.checksum), most);
             let done = came.bytes.saturating_add(file.size);
             self.fetch_loose(&file.checksum, most, &mut came, show)?;
             came.bytes = done;
@@ -106,20 +133,29 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
         delta: &Delta<'_>,
         commit: &Checksum,
         number: usize,
-        part: &toren_flatpak::delta::Part<'_>,
+        part: &Part<'_>,
+        before: u64,
+        show: &mut dyn FnMut(Progress<'_>),
+    ) -> Result<Vec<u8>> {
+        // To write it takes as long as to fetch it, or much longer on a USB stick. So each is half of it for the user.
+        self.part(delta, commit, number, part.size, &mut |bytes| {
+            show(Progress::Done(before.saturating_add(bytes / 2)));
+        })
+    }
+
+    fn write_part(
+        &mut self,
+        part: &Part<'_>,
+        data: &[u8],
         came: &mut Came,
         show: &mut dyn FnMut(Progress<'_>),
     ) -> Result<()> {
-        // To write it takes as long as to fetch it, or much longer on a USB stick. So each is half of it for the user.
         let before = came.bytes;
         let half = part.size / 2;
-        let data = self.part(delta, commit, number, part.size, &mut |bytes| {
-            show(Progress::Done(before.saturating_add(bytes / 2)));
-        })?;
         let mut stored = 0u64;
         let files = self.folder(&[NEW, FILES])?;
         let mut failed = None;
-        let opened = part.open(&data, |checksum, object| {
+        let opened = part.open(data, |checksum, object| {
             if let Object::File(_, content) = &object {
                 stored = stored.saturating_add(content.len() as u64);
             }
