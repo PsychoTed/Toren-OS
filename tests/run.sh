@@ -87,6 +87,9 @@ fi
 # `install-by-hand-usb` does it on a USB disk, `install-by-hand-stick` on the stick that has the ISO.
 # The release cases boot the shipped kernel with the same checks minus the
 # self-tests; its idle RAM and per-thread cost are what the budget measures.
+# The shards of CI deal the cases out in turn: a new line in the middle moves every case after it to
+# another shard. `linux-filter` stands last, which keeps the longest case, `update-file`, out of the
+# shard that also runs Secure Boot.
 CASES="
 selftest-bios            bios max     4 selftest        selftest
 selftest-bios-smp1       bios max     1 selftest        selftest
@@ -187,7 +190,6 @@ linux-libraries          uefi max     2 linux_programs  release
 linux-typing             uefi max     2 linux_programs  release
 linux-shell              uefi max     4 linux_shell     release
 linux-confine            uefi max     4 linux_shell     release
-linux-filter             uefi max     4 linux_shell     release
 linux-wine               uefi max,-smap 4 linux_wine    release
 linux-windows            uefi max     4 linux_windows   release
 linux-many-windows       uefi max     4 linux_windows   release
@@ -249,6 +251,7 @@ reboot-uefi              uefi max     2 reboot          cases
 release-crash-wx         bios max     2 crash:wx        release
 release-crash-relro      bios max     1 crash:relro     release
 release-panic-smp        bios max     4 crash:panic_smp release
+linux-filter             uefi max     4 linux_shell     release
 "
 
 if [ "${TEST_RAM_MATRIX:-0}" = 1 ]; then
