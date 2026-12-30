@@ -483,6 +483,8 @@ pub fn run() -> ! {
     line(format_args!("user_barrier cpu={} on={} unwanted={}", sec.has_barrier, sec.barrier, arch::smp::barrier_unwanted()));
     #[cfg(target_arch = "x86_64")]
     line(format_args!("kernel_branches how={:?} for={:?}", arch::cpu::kernel_branches(), arch::smp::branches()));
+    #[cfg(all(target_arch = "x86_64", feature = "selftest"))]
+    line(format_args!("cpu_clock steady={} behind={} lfence_before_now={:?}", arch::cpu::has_invariant_tsc(), arch::cores_behind(), arch::cpu::lfence_state()));
     // Before anything else: the kernel stacks that exist after boot, on the
     // first core and on each of the others (`arch::BOOT_STACKS`). A stack
     // leaked by a failed core start shows here (DOS-023).

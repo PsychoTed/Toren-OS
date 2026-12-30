@@ -1564,8 +1564,10 @@ fn test_user_counter() -> bool {
     DONE.store(0, Ordering::SeqCst);
     WRONG.store(0, Ordering::SeqCst);
     let Some([zero, rate]) = arch::user_counter() else {
-        crate::test::line(format_args!("user_counter not offered"));
-        return false;
+        let behind = arch::cores_behind();
+        crate::test::line(format_args!("user_counter not offered behind={behind}"));
+        // Right on a computer whose cores do not count in step, or not steadily. QEMU's do.
+        return !arch::cpu::is_virtual() && (behind > 0 || !arch::cpu::has_invariant_tsc());
     };
     let threads = crate::sched::list().len();
     let cores = arch::smp::online_count();

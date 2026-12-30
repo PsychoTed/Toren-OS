@@ -388,6 +388,47 @@ pub(super) fn clear_buffers() {
     unsafe { asm!("verw word ptr [rip + {}]", sym VERW_SELECTOR, options(nostack, readonly)) };
 }
 
+/// `DE_CFG` on AMD's and Hygon's processors. With bit 1 `LFENCE` holds back all that comes after it, as on Intel's.
+const DE_CFG: u32 = 0xc001_1029;
+const LFENCE_SERIALIZES: u64 = 1 << 1;
+
+/// Does an AMD or Hygon processor need `DE_CFG` for `LFENCE`? `signature` is EAX of leaf 1, `features` that of leaf 0x8000_0021.
+const fn lfence_needs_bit(signature: u32, features: u32) -> bool {
+    let family = (signature >> 8 & 0xf) + (signature >> 20 & 0xff);
+    // Families 0Fh and 11h always do it, and do not have the register. Newer ones say when they always do it.
+    family >= 0x10 && family != 0x11 && features & (1 << 2) == 0
+}
+
+/// `DE_CFG` as the firmware left it on the first CPU that needed the bit, with bit 63 set to tell it from nothing.
+#[cfg(feature = "selftest")]
+static LFENCE_BEFORE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The barriers against speculation and `rdtsc_after_loads` count on this (DOS-317). On each CPU, before the others can look at its clock.
+fn serialize_lfence() {
+    let [_, ebx, ecx, edx] = cpuid(0, 0);
+    // In a virtual machine it is the host's, and the register may not be there.
+    if !is_amd_family_vendor(ebx, edx, ecx) || is_virtual() {
+        return;
+    }
+    let features = if max_ext_leaf() >= 0x8000_0021 { cpuid(0x8000_0021, 0)[0] } else { 0 };
+    if lfence_needs_bit(cpuid(1, 0)[0], features) {
+        let before = rdmsr(DE_CFG);
+        #[cfg(feature = "selftest")]
+        let _ = LFENCE_BEFORE.compare_exchange(0, before | 1 << 63, core::sync::atomic::Ordering::Relaxed, core::sync::atomic::Ordering::Relaxed);
+        if before & LFENCE_SERIALIZES == 0 {
+            wrmsr(DE_CFG, before | LFENCE_SERIALIZES);
+        }
+    }
+}
+
+/// For the log: whether `LFENCE` held back what comes after it before Toren saw to it, and whether it does now. `None` where nothing
+/// had to be done.
+#[cfg(feature = "selftest")]
+pub fn lfence_state() -> Option<(bool, bool)> {
+    let before = LFENCE_BEFORE.load(core::sync::atomic::Ordering::Relaxed);
+    (before != 0).then(|| (before & LFENCE_SERIALIZES != 0, rdmsr(DE_CFG) & LFENCE_SERIALIZES != 0))
+}
+
 pub(crate) fn has_pcid() -> bool {
     cpuid(1, 0)[2] & (1 << 17) != 0
 }
@@ -454,6 +495,12 @@ unsafe fn fill_return_buffer<const ISSUE_IBPB: bool>() {
 
 #[cfg(feature = "selftest")]
 const _: () = {
+    // Ryzen 7 3700X and 5700X3D, a Zen 4 that says that it always does it, families 0Fh and 11h.
+    assert!(lfence_needs_bit(0x0087_0f10, 0));
+    assert!(lfence_needs_bit(0x00a2_0f12, 0));
+    assert!(!lfence_needs_bit(0x00a6_0f12, 1 << 2));
+    assert!(!lfence_needs_bit(0x0002_0f12, 0));
+    assert!(!lfence_needs_bit(0x0020_0f31, 0));
     assert!(intel_clear_buffers(MD_CLEAR, 0, false));
     assert!(!intel_clear_buffers(0, 0, true));
     assert!(!intel_clear_buffers(MD_CLEAR, MDS_NO, true));
@@ -678,6 +725,7 @@ fn supported_cr4_pins() -> u64 {
 /// Enable and pin the supported host protections on the current CPU. It runs
 /// on the kernel's root (CR4.PCIDE can only be set with PCID 0 in CR3).
 pub fn enable_protections() {
+    serialize_lfence();
     let cr4 = supported_cr4_pins();
     // With isolation no kernel page may stay in the TLB while a program runs:
     // no global pages, also if the firmware or the bootloader had them on.

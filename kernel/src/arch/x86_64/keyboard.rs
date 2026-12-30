@@ -12,6 +12,9 @@ static MOUSE_QUEUE: Ring = Ring::new();
 static ARRIVED: AtomicU32 = AtomicU32::new(0);
 static DISABLED: AtomicBool = AtomicBool::new(false);
 static IRQ_MODE: AtomicBool = AtomicBool::new(false);
+/// The keyboard understood the commands to start from its defaults.
+#[cfg(feature = "selftest")]
+static KEYBOARD_OBEYS: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "selftest")]
 static STARTED_RIGHT: AtomicBool = AtomicBool::new(false);
 
@@ -346,6 +349,8 @@ fn keyboard_command(cmd: u8) -> Option<u8> {
 fn start_keyboard() {
     let defaults = keyboard_command(0xF6);
     let on = defaults.and_then(|_| keyboard_command(0xF4));
+    #[cfg(feature = "selftest")]
+    KEYBOARD_OBEYS.store((defaults, on) == (Some(0xFA), Some(0xFA)), Ordering::Relaxed);
     if (defaults, on) != (Some(0xFA), Some(0xFA)) {
         crate::println!("PS/2 keyboard: defaults {defaults:02x?}, on {on:02x?}");
     }
@@ -405,7 +410,8 @@ fn started_right() -> bool {
     crate::println!("ps2_start: settings {cfg:02x?}, codes {set:02x?}");
     cfg.is_ok_and(|cfg| {
         cfg & (config::KEY_IRQ | config::KEY_OFF | config::TRANSLATE) == config::KEY_IRQ | config::TRANSLATE
-    }) && set == Some(0x41)
+    // A computer without such a keyboard can only be asked for the settings. QEMU has one.
+    }) && (set == Some(0x41) || !KEYBOARD_OBEYS.load(Ordering::Relaxed) && !super::cpu::is_virtual())
 }
 
 /// Self-test `ps2_start`: the keyboard starts from a known state, whatever it was left in. True without an i8042.
