@@ -17,9 +17,17 @@ const FILE: &str = "rights";
 /// What an app that asks for everything has at first.
 const FIRST: u8 = rights::INTERNET | rights::SOUND;
 
-/// What the app with the folder `own` may do, of what it `asks` for.
+/// What the app with the folder `own` may do, of what it `asks` for. Nothing in a folder whose name begins with a dot, which is no app's own:
+/// there Wine makes the `C:` for the next new program (`wine::NEW`), and tfs-server has no choices of the user for it.
 #[inline(never)]
 pub(super) fn has(tfs: Handle, own: &str, asks: u8) -> Result<u8, Failed> {
+    if own
+        .rsplit('/')
+        .next()
+        .is_some_and(|name| name.starts_with('.'))
+    {
+        return Ok(0);
+    }
     Ok(changed(tfs, own)?.map_or(0, |changed| (FIRST ^ changed) & asks))
 }
 
