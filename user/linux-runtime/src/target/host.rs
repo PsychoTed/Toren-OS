@@ -29,8 +29,9 @@ use linux_image::input::{Input, Mode};
 use linux_image::places::{GRANTS, MOST};
 use toren_linux::shared::{FileAccess, Member, is_in_memory};
 use toren_linux::{
-    Bases, Cards, Clock, CounterClock, Exception, ExtendedState, Host, HostError, NetSocket,
-    Network, Node, Protection, Registers, SharedFile, Source, Spawn, Stream, Terminal, Watching,
+    Bases, Cards, Clock, CounterClock, Exception, ExtendedState, Host, HostError, NetError,
+    NetSocket, Network, Node, Protection, Registers, SentSocket, SharedFile, Source, Spawn, Stream,
+    Terminal, Transport, Watching,
 };
 
 /// The most that the kernel maps in one call.
@@ -667,6 +668,31 @@ impl Host for Toren {
 
     fn leave_network(&mut self) {
         self.net.leave();
+    }
+
+    fn send_socket(&mut self, socket: NetSocket) -> Result<SentSocket, NetError> {
+        let socket = self.net.share(socket)?;
+        let sent = self.shared.link().send_socket(socket);
+        sent.ok_or(NetError::Busy)
+    }
+
+    fn receive_socket(
+        &mut self,
+        sent: SentSocket,
+        transport: Transport,
+    ) -> Result<NetSocket, NetError> {
+        // The service has to know first that this process has it.
+        self.shared.member.flush();
+        let socket = self.shared.link().receive_socket(sent);
+        self.net.adopt(socket, transport)
+    }
+
+    fn hold_sent(&mut self, sent: SentSocket) {
+        self.shared.member.hold_sent(sent, true);
+    }
+
+    fn release_sent(&mut self, sent: SentSocket) {
+        self.shared.member.hold_sent(sent, false);
     }
 
     fn read_memory(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), HostError> {

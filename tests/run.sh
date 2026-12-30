@@ -6,7 +6,7 @@
 # feature `selftest` (`make iso-selftest`); `cases`, built with `test-cases`
 # (`make kernel-cases`); or `release`, the kernel that `make` puts on the ISO.
 # Each case checks that it ran on the kernel it names, and that the self-test
-# kernel has exactly the number of self-tests in tests/selftests.txt
+# kernel has exactly the self-tests in tests/selftests.txt
 # (docs/TESTING.md, "Three kernels"). The kernel exits QEMU through
 # isa-debug-exit: code 33 = pass, 35 = fail. Anything else (timeout, triple
 # fault, reboot) is also a failure. Logs end up in build/test/<case>.log.
@@ -45,7 +45,7 @@ KERNEL_CASES=kernel/target/test-cases/x86_64-unknown-none/release/kernel
 ISO_ROOT=build/iso_root
 ISO=build/toren-x86_64.iso
 ISO_ROOT_SELFTEST=build/iso_root_selftest
-SELFTESTS=$(awk '!/^#/ && NF { print $1; exit }' tests/selftests.txt)
+SELFTESTS=$(grep -c '^[a-z]' tests/selftests.txt)
 OUT=build/test
 BUDGET=tests/budget.txt
 if [ "$VIRTUAL_GUEST" = 1 ]; then
@@ -59,7 +59,11 @@ if [ "$LIST" != 1 ]; then
         # The timer cases need no kernel with test cases: CI's job for them does not build one.
         [ "$GROUP" = timer ] || [ -f "$KERNEL_CASES" ] || { echo "Missing $KERNEL_CASES: run 'make kernel-cases' first." >&2; exit 2; }
         [ -f "$ISO" ] || { echo "Missing $ISO: run 'make iso' first." >&2; exit 2; }
-        [ -n "$SELFTESTS" ] || { echo "Missing the self-test count in tests/selftests.txt." >&2; exit 2; }
+        # The kernel says only how many it has, so compare the names with its source first.
+        if ! diff <(grep '^[a-z]' tests/selftests.txt) <(grep -oE 'Test \{ id: "[a-z0-9_]+"' kernel/src/selftest.rs | cut -d'"' -f2 | LC_ALL=C sort) >&2; then
+            echo "tests/selftests.txt (<) and kernel/src/selftest.rs (>) have different self-tests. The file has them in alphabetical order." >&2
+            exit 2
+        fi
         [ -f "$OVMF" ] || { echo "Missing UEFI firmware $OVMF (set OVMF=...)." >&2; exit 2; }
     fi
     rm -rf "$OUT" && mkdir -p "$OUT"
