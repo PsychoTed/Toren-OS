@@ -73,7 +73,7 @@ pub enum Threads {
     One = 1,
     /// All work, but only on what belongs together (`crate::sched`).
     Apart = 2,
-    /// All work. What runs foreign code, that is programs that have locked themselves in and virtual machines, has a core for itself.
+    /// All work. A program that has locked itself in, as browsers do with web pages, and a virtual machine have a core for themselves.
     /// This is what nothing chosen means.
     Guard = 3,
     /// All work, on anything.
@@ -93,6 +93,33 @@ impl Threads {
 
     pub fn from_number(number: u64) -> Option<Threads> {
         [Threads::One, Threads::Apart, Threads::Guard, Threads::Shared].into_iter().find(|&t| t as u64 == number)
+    }
+}
+
+/// For whom the CPU gets IBRS at each entry, where it needs that against Spectre v2 (`arch::cpu::KernelBranches`, DOS-303): what the
+/// user has chosen (`branches` in `toren/boot.conf`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Branches {
+    /// Every program.
+    All = 1,
+    /// Linux and Windows programs and virtual machines, which run foreign code. This is what nothing chosen means.
+    Guard = 2,
+    /// None, for speed.
+    Off = 3,
+}
+
+impl Branches {
+    pub fn from_code(code: &str) -> Option<Branches> {
+        match code {
+            "all" => Some(Branches::All),
+            "guard" => Some(Branches::Guard),
+            "off" => Some(Branches::Off),
+            _ => None,
+        }
+    }
+
+    pub fn from_number(number: u64) -> Option<Branches> {
+        [Branches::All, Branches::Guard, Branches::Off].into_iter().find(|&b| b as u64 == number)
     }
 }
 

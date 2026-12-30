@@ -363,6 +363,31 @@ const SEC_THREADS_GUARD: u32 = 1 << 20;
 const SEC_HAS_BARRIER: u32 = 1 << 17;
 const SEC_BARRIER: u32 = 1 << 18;
 
+/// Whether the processor's buffers are cleared before a program goes on.
+fn buffers(bits: u32) -> Option<(&'static str, Msg)> {
+    Some(match bits >> 25 & 3 {
+        1 => ("unneeded", Msg::SecIsolationNotNeeded),
+        2 => ("cleared", Msg::SecOn),
+        3 => ("left", Msg::SecBuffersLeft),
+        // A kernel from before it, or another processor.
+        _ => return None,
+    })
+}
+
+/// How the kernel is kept from Spectre v2: two bits for what the processor has, and two for whom it is used, where that is a choice.
+fn kernel_branches(bits: u32) -> (&'static str, Msg) {
+    match (bits >> 21 & 3, bits >> 23 & 3) {
+        (3, _) => ("always", Msg::SecBranchesAlways),
+        (2, 1) => ("all", Msg::SecBranchesAll),
+        // Without the barrier the kernel does it for all programs.
+        (2, 2) if bits & SEC_BARRIER == 0 => ("all", Msg::SecBranchesAll),
+        (2, 2) => ("guard", Msg::SecBranchesGuard),
+        (2, _) => ("off", Msg::SecBranchesOff),
+        (1, _) => ("unavailable", Msg::SecBranchesNone),
+        _ => ("unknown", Msg::SecBranchesNone),
+    }
+}
+
 /// How many lines `log system` shows when not told.
 const LOG_LINES: u64 = 40;
 
@@ -1414,6 +1439,20 @@ impl Shell {
             (false, false) => (false, self.t(Msg::SecBarrierNone)),
         };
         self.status_line(Msg::SecBarrier, safe, format_args!("{barrier}"));
+        if let Some((code, buffers)) = buffers(bits) {
+            let buffers = self.t(buffers);
+            self.status_line(Msg::SecBuffers, code != "left", format_args!("{buffers}"));
+        }
+        // A kernel from before it, or for ARM, says nothing.
+        let (code, branches) = kernel_branches(bits);
+        if code != "unknown" {
+            let branches = self.t(branches);
+            self.status_line(
+                Msg::SecBranches,
+                matches!(code, "always" | "all" | "guard"),
+                format_args!("{branches}"),
+            );
+        }
         if bits & SEC_KASLR_KNOWN != 0 {
             let kaslr = bits & SEC_KASLR != 0;
             // The kernel never reports where it is loaded (DOS-198).
@@ -1525,7 +1564,9 @@ impl Shell {
                 .field_bool("core_threads_guard", bits & SEC_THREADS_GUARD != 0)
                 .field_bool("core_threads_leak", bits & SEC_THREADS_LEAK != 0)
                 .field_bool("barrier_available", bits & SEC_HAS_BARRIER != 0)
-                .field_bool("barrier", bits & SEC_BARRIER != 0);
+                .field_bool("barrier", bits & SEC_BARRIER != 0)
+                .field_str("kernel_branches", kernel_branches(bits).0)
+                .field_str("buffers", buffers(bits).map_or("unknown", |(code, _)| code));
             j.key("kaslr");
             if bits & SEC_KASLR_KNOWN != 0 {
                 j.begin_obj()

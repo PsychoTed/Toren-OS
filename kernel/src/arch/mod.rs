@@ -140,6 +140,38 @@ pub struct Threads {
     pub leak: bool,
 }
 
+/// How the kernel keeps a program from steering its indirect branches (Spectre v2, CVE-2017-5715, DOS-303).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KernelBranches {
+    /// Not looked at yet.
+    #[cfg_attr(target_arch = "x86_64", expect(dead_code, reason = "x86-64 looks"))]
+    Unknown = 0,
+    /// The CPU has nothing that is used for it.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code, reason = "only x86-64 looks yet"))]
+    Open = 1,
+    /// IBRS at each way in from the programs that `crate::cpu::Branches` names, and off again on the way out.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code, reason = "only x86-64 looks yet"))]
+    EachEntry = 2,
+    /// The CPU keeps them apart by itself, once it is told to (enhanced or automatic IBRS).
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code, reason = "only x86-64 looks yet"))]
+    Always = 3,
+}
+
+/// Whether a program can find what others left in the CPU's buffers (MDS, TAA, MMIO Stale Data, RFDS, TSA).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Buffers {
+    /// Not looked at yet, or a CPU from neither Intel nor AMD.
+    Unknown = 0,
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code, reason = "only x86-64 looks yet"))]
+    Unneeded = 1,
+    /// It could, so they are cleared before each program goes on (`VERW`).
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code, reason = "only x86-64 looks yet"))]
+    Cleared = 2,
+    /// It can: the microcode does not know how, or the kernel does not use it (DOS-304).
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code, reason = "only x86-64 looks yet"))]
+    Left = 3,
+}
+
 /// Vilka skydd processorn har och som är påslagna (för `security`).
 #[derive(Clone, Copy, Debug)]
 pub struct Security {
@@ -156,6 +188,8 @@ pub struct Security {
     /// The CPU has the barrier between programs (IBPB), and it is used: always, unless the user has turned it off.
     pub has_barrier: bool,
     pub barrier: bool,
+    pub branches: KernelBranches,
+    pub buffers: Buffers,
     pub hw_random: bool,
     /// Minneskryptering som CPU:n stöder (inte påslagen av oss än).
     pub mem_encryption: Option<&'static str>,

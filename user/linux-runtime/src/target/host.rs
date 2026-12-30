@@ -15,6 +15,7 @@ use crate::protocol::{
 };
 use crate::text::{Output, for_console};
 use alloc::boxed::Box;
+use alloc::format;
 use alloc::vec::Vec;
 use core::ops::Range;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
@@ -422,8 +423,10 @@ impl Toren {
         grants.extend(net.map(|net| pass("net", net, rights::SEND)));
         let sockets = if has_network { sockets } else { Vec::new() };
         let sockets = self.net.hand_over(sockets, MAX_GRANTS - grants.len());
-        let sockets = sockets.into_iter();
-        grants.extend(sockets.map(|door| pass("socket", door, rights::SEND | rights::GRANT)));
+        // The kernel takes each name only once.
+        let names: Vec<_> = (0..sockets.len()).map(|n| format!("socket-{n}")).collect();
+        let sockets = names.iter().zip(sockets);
+        grants.extend(sockets.map(|(name, door)| pass(name, door, rights::SEND | rights::GRANT)));
         self.start = Some(start);
         let at = self.threads.copy_start();
         // SAFETY: the copy starts on the stack of this thread's place, of which it needs nothing. The

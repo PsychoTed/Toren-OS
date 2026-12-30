@@ -732,7 +732,7 @@ extern "C" fn start(startup: *const u8) -> ! {
         if &e[..len] == b"protection" {
             let handle = u64::from(u32_at(e, 24));
             let &[which, b' ', value] = args.strip_prefix(b"protection ").unwrap_or(b"") else { fail(150, b"arguments") };
-            for (which, value, more) in [(0, 1, 0), (3, 1, 0), (1, 0, 0), (1, 5, 0), (2, 0, 0), (2, 3, 0), (1, 3, 1), (2, 1, 1)] {
+            for (which, value, more) in [(0, 1, 0), (3, 1, 0), (1, 0, 0), (1, 5, 0), (2, 0, 0), (2, 3, 0), (1, 3, 1), (2, 1, 1), (4, 0, 0), (4, 4, 0), (4, 2, 1)] {
                 if syscall5(SYS_PROTECTION_SET, handle, which, value, more, 0) != (INVALID_ARGUMENT, 0) {
                     fail(151, b"bad protection accepted");
                 }
@@ -789,6 +789,15 @@ extern "C" fn start(startup: *const u8) -> ! {
     }
     if args.starts_with(b"boot-file ") {
         exit(61);
+    }
+    if args == b"guarded" {
+        // The kernel's test counts them.
+        for _ in 0..200 {
+            if syscall(SYS_CAP_INFO, 0xffff, 0, 0).0 == 0 {
+                fail(154, b"info about nothing");
+            }
+        }
+        exit(0);
     }
     if args == b"layout" {
         // Where the kernel put the code, the stack and the startup page

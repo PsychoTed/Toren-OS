@@ -86,6 +86,8 @@ fn without_waiting(server: SocketAddr) -> io::Result<()> {
 
 /// A copy of this program asks on the connection that it was given, and this one reads the answer.
 fn with_a_copy(server: SocketAddr) -> io::Result<()> {
+    // It gets all that this program has, and this one too.
+    let _other = UdpSocket::bind("0.0.0.0:0")?;
     let mut stream = TcpStream::connect(server)?;
     // Each copy that ends leaves nothing behind in the network service, which has room for four at a time.
     for _ in 0..6 {

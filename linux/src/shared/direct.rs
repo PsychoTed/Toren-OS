@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The group's part of pipes that two processes have in memory of their own ([`super::ring`]).
+//! The group's part of pipes that two processes have in memory of their own, or one that has both ends ([`super::ring`]).
 //!
-//! The group offers it for a pipe that is used much. When both processes have the memory, what waits moves there. Every
+//! The group offers it for a pipe that is used much. When all of them have the memory, what waits moves there. Every
 //! call about such a pipe, from whomever, and everything that happens to one of its ends, brings it back first. So the
 //! rest of the group knows nothing of this.
 
@@ -19,7 +19,8 @@ pub const MAX_DIRECT: usize = 256;
 
 pub(super) struct DirectPipe<R> {
     ring: R,
-    /// The processes that read and write, and whether each has the memory.
+    /// The processes that read and write, and whether each has the memory. One can do both, such as a program with a thread
+    /// that waits for others.
     sides: [(u32, bool); 2],
     /// The counts of changes without what is counted in the memory, once that is the pipe.
     bases: Option<[u64; 2]>,
@@ -100,7 +101,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
     }
 
     /// `process` has written to the pipe. Offer it to both if that is worth it, and possible: one process has each end, and
-    /// they trust each other as much as programs of one user do.
+    /// two of them trust each other as much as programs of one user do.
     pub(super) fn offer_direct(&mut self, pipe: Pipe, process: u32) {
         let own = self.processes.get(&process);
         // Otherwise it was refused.
@@ -124,7 +125,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             return;
         };
         let is_all = self.pipes.is_held_only(pipe, [reader.1, writer.1]);
-        if reader.0 == writer.0 || writer.0 != process || reader.2 || writer.2 || !is_all {
+        if writer.0 != process || reader.2 || writer.2 || !is_all {
             return;
         }
         let Some(ring) = M::new_ring() else {
@@ -137,22 +138,31 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             bases: None,
         };
         self.direct.insert(pipe, direct);
-        for (process, _) in sides {
+        // Once, also if it has both.
+        let other = (reader.0 != process).then_some(reader.0);
+        for process in [Some(process), other].into_iter().flatten() {
             if let Some(process) = self.processes.get_mut(&process) {
                 process.offered.push(pipe);
             }
         }
     }
 
-    /// `process` takes what an answer offered. Returns the memory, and the process at the other end. Once both have come, it
-    /// is the pipe.
-    pub fn join(&mut self, process: u32, pipe: Pipe) -> Result<(&mut M::Ring, u32), HostError> {
+    /// `process` takes what an answer offered. Returns the memory, and the process at the other end if that is
+    /// another one. Once both have come, it is the pipe.
+    pub fn join(
+        &mut self,
+        process: u32,
+        pipe: Pipe,
+    ) -> Result<(&mut M::Ring, Option<u32>), HostError> {
         let is_plain = self.direct.contains_key(&pipe) && self.pipes.is_plain(pipe, ROOM);
         let direct = self.direct.get_mut(&pipe).ok_or(HostError::NotFound)?;
         let [(reader, _), (writer, _)] = direct.sides;
         let other = if process == reader { writer } else { reader };
-        let side = direct.sides.iter_mut().find(|(who, _)| *who == process);
-        side.ok_or(HostError::NotFound)?.1 = true;
+        if process != reader && process != writer {
+            return Err(HostError::NotFound);
+        }
+        let own = direct.sides.iter_mut().filter(|(who, _)| *who == process);
+        own.for_each(|(_, has)| *has = true);
         let is_complete = direct.sides.iter().all(|(_, has)| *has);
         if is_complete && direct.bases.is_none() {
             if !is_plain {
@@ -172,7 +182,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             self.wake_sides(&sides);
         }
         let direct = self.direct.get_mut(&pipe).ok_or(HostError::NotFound)?;
-        Ok((&mut direct.ring, other))
+        Ok((&mut direct.ring, (other != process).then_some(other)))
     }
 
     #[cfg(test)]
