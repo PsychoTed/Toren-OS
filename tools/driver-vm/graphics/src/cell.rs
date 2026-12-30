@@ -316,8 +316,9 @@ mod tests {
             let cell = Cell::start(Command::new(&program).args(arguments), user, theirs.into());
             (cell.unwrap(), ours)
         };
-        // Users that nobody has on the computer that builds.
-        let (first, second) = (700_001, 700_002);
+        // Users that nobody has on the computer that builds, and others each time: what an earlier run left may still count.
+        let first = 100_000 + 2 * std::process::id();
+        let second = first + 1;
         let (victim, mut victims) = start(first);
         let (attacker, mut attackers) = start(second);
         let mut ready = [0];
@@ -328,18 +329,26 @@ mod tests {
         };
 
         attackers.write_all(&target.to_le_bytes()).unwrap();
-        let mut found = String::new();
-        attackers.read_to_string(&mut found).unwrap();
-        assert_eq!(found, "done\n");
+        let mut found = [0; 512];
+        let mut length = 0;
+        while !found[..length].ends_with(b"done\n") {
+            let more = attackers.read(&mut found[length..]).unwrap();
+            assert_ne!(more, 0, "{}", String::from_utf8_lossy(&found[..length]));
+            length += more;
+        }
+        assert_eq!(String::from_utf8_lossy(&found[..length]), "done\n");
         assert_eq!(processes(first), [target].into());
 
-        // Its first process has ended, and its children replace themselves all the time.
-        until("no children", || !processes(second).is_empty());
+        // Its first process ends, and its children replace themselves all the time, too fast to be seen in `/proc`. But each has
+        // the socket, which ends with the last of them.
+        let mut wait = |time| {
+            attackers.set_read_timeout(Some(time)).unwrap();
+            attackers.read(&mut [0]).map_err(|error| error.kind())
+        };
+        let alive = Err(io::ErrorKind::WouldBlock);
+        assert_eq!(wait(Duration::from_secs(1)), alive, "no children");
         drop(attacker);
-        // One look can miss a process that is just being replaced.
-        until("something is left", || {
-            (0..20).all(|_| processes(second).is_empty())
-        });
+        assert_eq!(wait(Duration::from_secs(20)), Ok(0), "something is left");
         assert_eq!(processes(first), [target].into());
         drop(victim);
         until("the victim is left", || processes(first).is_empty());
@@ -410,7 +419,6 @@ mod tests {
         // SAFETY: the child only makes system calls.
         unsafe {
             if libc::fork() == 0 {
-                libc::close(0);
                 loop {
                     if libc::fork() > 0 {
                         libc::_exit(0);
