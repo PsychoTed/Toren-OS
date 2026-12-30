@@ -71,9 +71,10 @@ const FIRMWARE_VA: u64 = 0x3000_0000;
 const LINK_VA: [u64; 2] = [0x2800_0000, 0x2900_0000];
 const BELL_STACK_VA: u64 = 0x2d00_0000;
 const BELL_STACK: u64 = 4 * PAGE;
-/// The kernel's 16 KiB are too few for the frames, the guest's lines and the remembered networks together.
+/// The kernel's 16 KiB are too few for the frames, the guest's lines and the remembered networks together: with the
+/// graphics they take 65 KiB at most.
 const STACK_VA: u64 = 0x2d40_0000;
-const STACK: u64 = 16 * PAGE;
+const STACK: u64 = 32 * PAGE;
 const BUSY_STACK_VA: u64 = 0x2d60_0000;
 /// Of the programs that draw: a page for each, and the books.
 const PAINTER_VA: [u64; 2] = [0x2d80_0000, 0x2e00_0000];
