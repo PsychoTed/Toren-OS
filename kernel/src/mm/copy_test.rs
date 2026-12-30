@@ -386,6 +386,7 @@ pub fn test_map_filled() -> bool {
     use super::addrspace::MAX_FILLED;
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     static STOP: AtomicBool = AtomicBool::new(false);
+    static RUNS: AtomicBool = AtomicBool::new(false);
     static UNMAPPED: AtomicU64 = AtomicU64::new(0);
     const N: u64 = 16;
     const FROM: u64 = 100;
@@ -416,9 +417,11 @@ pub fn test_map_filled() -> bool {
     c.that("nothing changed", (4..8).all(|i| word(&a, i).is_none()) && a.pages() == pages && (kept_frames(), frame::promised()) == before);
 
     STOP.store(false, Ordering::SeqCst);
+    RUNS.store(false, Ordering::SeqCst);
     UNMAPPED.store(0, Ordering::SeqCst);
     let other = a.clone();
     let started = crate::sched::spawn_on(1 % crate::arch::smp::online_count(), "fill-race", move || {
+        RUNS.store(true, Ordering::SeqCst);
         while !STOP.load(Ordering::SeqCst) {
             if other.unmap_range(at(FROM + N / 2), 1) > 0 {
                 UNMAPPED.fetch_add(1, Ordering::SeqCst);
@@ -427,6 +430,11 @@ pub fn test_map_filled() -> bool {
         }
     });
     c.that("thread", started.is_ok());
+    // A CPU that rests can take until its next tick to start it, and a fast one does all the rounds before that.
+    let deadline = crate::arch::monotonic_ns() + 5_000_000_000;
+    while started.is_ok() && !RUNS.load(Ordering::SeqCst) && crate::arch::monotonic_ns() < deadline {
+        crate::sched::yield_now();
+    }
     for _ in 0..ROUNDS {
         a.unmap_range(at(FROM), N);
         if !source() && word(&a, FROM + N / 2 - 1).is_none() {

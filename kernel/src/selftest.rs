@@ -1595,7 +1595,8 @@ fn test_user_counter() -> bool {
     DONE.store(0, Ordering::SeqCst);
     WRONG.store(0, Ordering::SeqCst);
     let Some([zero, rate]) = arch::user_counter() else {
-        crate::test::line(format_args!("user_counter not offered"));
+        let behind = arch::cores_behind();
+        crate::test::line(format_args!("user_counter not offered behind={behind}"));
         return false;
     };
     let threads = crate::sched::list().len();

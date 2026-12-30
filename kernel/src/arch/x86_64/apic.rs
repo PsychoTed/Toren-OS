@@ -57,6 +57,16 @@ pub fn user_counter() -> Option<[u64; 2]> {
 
 /// No core has seen the TSC of another core ahead of its own.
 static IN_STEP: AtomicBool = AtomicBool::new(true);
+/// How far behind another core's a core's TSC was at most, for the log.
+#[cfg(feature = "selftest")]
+static BEHIND: AtomicU64 = AtomicU64::new(0);
+
+/// How many ticks a core was behind another at most, while they started.
+#[cfg(feature = "selftest")]
+pub fn cores_behind() -> u64 {
+    BEHIND.load(Ordering::Relaxed)
+}
+
 /// The highest TSC value that a core has read in `check_step`.
 static HIGHEST: AtomicU64 = AtomicU64::new(0);
 
@@ -67,6 +77,8 @@ pub fn check_step() {
     let now = super::cpu::rdtsc_after_loads();
     if now < seen {
         IN_STEP.store(false, Ordering::Release);
+        #[cfg(feature = "selftest")]
+        BEHIND.fetch_max(seen - now, Ordering::Relaxed);
     }
     HIGHEST.fetch_max(now, Ordering::AcqRel);
 }

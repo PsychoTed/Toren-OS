@@ -418,6 +418,9 @@ do not pay.
 Before a virtual machine runs, `VERW` clears on every processor that uses it. Selection depends on the CPU and microcode exposing the features.
 This does not cover retpoline or CET.
 
+`LFENCE` stops speculation in the kernel's entry code, and keeps the order when the clock is read. On AMD's and Hygon's processors it holds back what comes after it only with a
+bit set (`DE_CFG`, MSR C001_1029, bit 1). Each CPU sets it at start, where the processor does not say that it always does so (DOS-317). In a virtual machine that is up to the host.
+
 ### The kernel against Spectre v2 (DOS-303)
 
 A program can teach the processor where the kernel's indirect jumps go. Processors with enhanced (Intel) or automatic (AMD) IBRS prevent it once a bit is set at start. Older ones with IBRS
