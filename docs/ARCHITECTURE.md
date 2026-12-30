@@ -426,6 +426,16 @@ for Linux and Windows programs and virtual machines, unless the user chooses mor
 Some AMD processors do not have IBRS, as the Ryzen 7 3700X (Zen 2). There nothing protects the kernel (DOS-315, [#1178](https://github.com/PsychoTed/Toren-OS/issues/1178)).
 `switch_user_domain` decides when a CPU changes program, after the barrier. [ADR-0076](adr/0076-foreign-code-is-marked-by-toren.md) has the rules, what is not covered, and what it costs. `security` shows the state.
 
+An empty system call on John's Ryzen computers, in cycles, with `test=core_threads_speed` on the hardware test image on 2026-12-30 (two rounds):
+
+| Processor | Neither | IBRS | `VERW` | Both |
+|---|---|---|---|---|
+| Ryzen 7 5700X3D (Zen 3, microcode 0x0A201213) | 181 / 181 | 431 / 421 | 703 / 690 | 947 / 923 |
+| Ryzen 7 3700X (Zen 2, microcode 0x08701035) | 227 / 227 | has none | not needed | |
+
+On the 5700X3D both together add about 0.25 µs to a call from a Linux or Windows program, and `VERW` alone about 0.17 µs to one from Toren's own. A message there and back takes 7 µs on one CPU without them and 8 µs with both.
+Real programs have not been measured there. In the test of the core's two threads, one thread per core kept 51 to 97 % of the speed on the 5700X3D and 53 to 99 % on the 3700X, depending on the work.
+
 ### The two threads of a core (SMT, DOS-267)
 
 What a CPU clears when it changes program does not help against a program that runs on the core's other thread at the same time.
