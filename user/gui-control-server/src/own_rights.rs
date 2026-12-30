@@ -7,10 +7,6 @@ use crate::apps::{APPS, asks};
 use crate::slots::Slots;
 use toren_gui_proto::installed::rights;
 
-/// More than there are apps.
-const MOST: usize = 64;
-const _: () = assert!(APPS.len() <= MOST);
-
 /// One that is open.
 struct Runs {
     /// In [`APPS`].
@@ -37,7 +33,7 @@ pub struct Change {
 
 pub struct OwnRights {
     /// What the user has chosen for each in [`APPS`]. `None`: not known yet.
-    chosen: [Option<u8>; MOST],
+    chosen: [Option<u8>; APPS.len()],
     running: Slots<Option<Runs>>,
 }
 
@@ -49,7 +45,7 @@ fn place(id: &str) -> Option<usize> {
 impl OwnRights {
     pub const fn new() -> Self {
         Self {
-            chosen: [None; MOST],
+            chosen: [None; APPS.len()],
             running: Slots::new(),
         }
     }
