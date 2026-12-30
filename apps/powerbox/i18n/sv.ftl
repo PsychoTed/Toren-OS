@@ -38,6 +38,10 @@ start = Starta
 
 page-title = Behörigheter: { $app }
 page-intro = Det här får { $app } göra. Ändringar gäller direkt.
+page-internet = Får använda internet
+page-network = Får nå andra apparater i ditt hemnätverk
+page-sound = Får spela ljud
+page-no-camera = Kamera och mikrofon: Toren kan inte använda dem ännu.
 page-files = Får be om att öppna och spara filer
 page-write = Får ändra filer den öppnar, och mappar
 page-home = Får se allt i din hemmapp och titta på systemets filer, utom inställningar och det andra appar sparar åt sig själva
@@ -59,3 +63,4 @@ page-add-folder = Lägg till mapp...
 page-remove-all = Ta bort alla
 page-close = Stäng
 page-error-add = Mappen kunde inte läggas till.
+page-error-rights = Det gick inte att ändra.

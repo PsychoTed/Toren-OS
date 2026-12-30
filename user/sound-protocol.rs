@@ -15,9 +15,13 @@ pub const PLAY: u32 = 1;
 pub const VOLUME: u32 = 2;
 /// A [`Volume`]. Reply: empty.
 pub const SET_VOLUME: u32 = 3;
-/// Empty. Reply: empty, with a capability (SEND | GRANT) that may only play, for a program that the caller starts. Its streams
+/// Empty. Reply: the `u64` badge that [`SILENCE`] knows the program by, with a capability (SEND | GRANT) that may only play, for a program that the caller starts. Its streams
 /// count apart from others'. Only for who may do everything.
 pub const PLAYER: u32 = 4;
+/// The `u64` badge of a [`PLAYER`], and `u8` 1 if nothing that it plays is heard from now on, 0 if it is heard again. A silent program
+/// notices nothing: its sound is taken in time and thrown away, so that a film goes on. Whoever asked for silence takes it back
+/// when the program has ended: there is only room for so many. Reply: empty. Only for who may do everything.
+pub const SILENCE: u32 = 5;
 
 pub const LINK_PROTOCOL: u16 = 17;
 pub const LINK_VERSION: u16 = 1;

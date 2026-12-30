@@ -11,6 +11,8 @@
 //! | 1 `NEXT` | empty | `JOB` (op 10) or `PAGE` (op 12); the compositor holds the call until there is one |
 //! | 2 `CHOSEN` | `u64 serial`, `u64 kind` ([`ObjectKind`]), name + the chosen object's capability | `OK` (op 20) or `FAILED` (op 21, `u64` [`Failure`]) |
 //! | 3 `END` | `u64 serial`, `u64 reason` ([`PickEnd`]) | `OK` or `FAILED` |
+//! | 5 `RIGHTS` | the id of an installed app whose page is open | `RIGHTS` (op 22), or `FAILED`: nobody knows |
+//! | 6 `SET_RIGHTS` | `u64` what the user lets it do, and its id | `OK`, or `FAILED`. A choice that cannot be kept is told on the desktop, and `RIGHTS` says how it is |
 //! | 4 `WAIT_GONE` | empty | `APP_GONE` (op 11); held until an app exits |
 //!
 //! The powerbox keeps one `NEXT` and one `WAIT_GONE` open at a time, from
@@ -33,6 +35,8 @@
 //! (8 bits each: app ID, app label), the texts, and a window endpoint for
 //! the app's Permissions page (ADR-0037 section 5), opened from its title
 //! bar or from the Settings menu.
+//! `RIGHTS`: `u64` what the app asks for and `u64` what it has of that ([`crate::installed::rights`]; version 3).
+//! The worker for installed apps has the choice, and the compositor asks it before it opens the page.
 //! `APP_GONE`: `u64 app`, an app that exited: the powerbox removes its
 //! grants (`REVOKE_APP`).
 //!
@@ -45,12 +49,14 @@ use crate::pick::{self, ObjectKind, PickEnd, PickKind, PickRequest, PickTexts};
 use libtoren::wire::{DecodeError, HEADER_SIZE, Packet, header};
 
 pub const PROTOCOL: u16 = 7;
-pub const VERSION: u16 = 2;
+pub const VERSION: u16 = 3;
 
 const NEXT: u32 = 1;
 const CHOSEN: u32 = 2;
 const END: u32 = 3;
 const WAIT_GONE: u32 = 4;
+const GET_RIGHTS: u32 = 5;
+const SET_RIGHTS: u32 = 6;
 const JOB: u32 = 10;
 const APP_GONE: u32 = 11;
 const PAGE: u32 = 12;
@@ -64,6 +70,7 @@ const MAX_OWN_ID_BYTES: usize = 24;
 pub const MAX_APP_LABEL_BYTES: usize = 64;
 const OK: u32 = 20;
 const FAILED: u32 = 21;
+const RIGHTS: u32 = 22;
 
 /// The largest message in either direction (a `JOB` with the longest texts).
 pub const MAX_ENCODED: usize = HEADER_SIZE
@@ -88,6 +95,15 @@ pub enum Request<'a> {
         reason: PickEnd,
     },
     WaitGone,
+    /// What an installed app may do.
+    Rights {
+        id: &'a str,
+    },
+    /// The user decides that.
+    SetRights {
+        id: &'a str,
+        has: u8,
+    },
 }
 
 /// Which app a job or page is about: its manifest ID, its label in the
@@ -196,11 +212,44 @@ fn object_kind(word: u64) -> Result<ObjectKind, DecodeError> {
     }
 }
 
+/// The id of an installed app.
+fn installed_id(bytes: &[u8]) -> Result<&str, DecodeError> {
+    let id = core::str::from_utf8(bytes).map_err(|_| DecodeError::Value)?;
+    let info = AppInfo {
+        id,
+        label: "",
+        grants: 0,
+    };
+    if !info.is_installed() || !info.valid_id() {
+        return Err(DecodeError::Value);
+    }
+    Ok(id)
+}
+
+fn known_rights(word: u64) -> Result<u8, DecodeError> {
+    let rights = u8::try_from(word).map_err(|_| DecodeError::Value)?;
+    if rights & !crate::installed::rights::ALL != 0 {
+        return Err(DecodeError::Value);
+    }
+    Ok(rights)
+}
+
 impl<'a> Request<'a> {
     pub fn encode(&self, output: &mut [u8]) -> Result<usize, DecodeError> {
         match *self {
             Self::Next => header(output, PROTOCOL, VERSION, NEXT, 0, 0),
             Self::WaitGone => header(output, PROTOCOL, VERSION, WAIT_GONE, 0, 0),
+            Self::Rights { id } => {
+                let len = header(output, PROTOCOL, VERSION, GET_RIGHTS, 0, id.len())?;
+                output[HEADER_SIZE..len].copy_from_slice(id.as_bytes());
+                Ok(len)
+            }
+            Self::SetRights { id, has } => {
+                let len = header(output, PROTOCOL, VERSION, SET_RIGHTS, 0, 8 + id.len())?;
+                put(output, HEADER_SIZE, &[has.into()]);
+                output[HEADER_SIZE + 8..len].copy_from_slice(id.as_bytes());
+                Ok(len)
+            }
             Self::Chosen { serial, kind, name } => {
                 if serial == 0 || !pick::valid_name(name) {
                     return Err(DecodeError::Value);
@@ -247,6 +296,14 @@ impl<'a> Request<'a> {
                 Ok(Self::End {
                     serial,
                     reason: PickEnd::from_word(reason)?,
+                })
+            }
+            GET_RIGHTS => installed_id(p).map(|id| Self::Rights { id }),
+            SET_RIGHTS => {
+                let [has] = words(p)?;
+                Ok(Self::SetRights {
+                    id: installed_id(&p[8..])?,
+                    has: known_rights(has)?,
                 })
             }
             NEXT | END | WAIT_GONE => Err(DecodeError::Length),
@@ -438,6 +495,30 @@ pub fn encode_answer(answer: Answer, output: &mut [u8]) -> Result<usize, DecodeE
     }
 }
 
+/// The answer to `RIGHTS`: what the app asks for, and what it has of that.
+pub fn encode_rights([asks, has]: [u8; 2], output: &mut [u8]) -> Result<usize, DecodeError> {
+    let len = header(output, PROTOCOL, VERSION, RIGHTS, 0, 16)?;
+    put(output, HEADER_SIZE, &[asks.into(), has.into()]);
+    Ok(len)
+}
+
+/// `None`: nobody knows.
+pub fn decode_rights(bytes: &[u8]) -> Result<Option<[u8; 2]>, DecodeError> {
+    let packet = packet(bytes)?;
+    if packet.op != RIGHTS {
+        return decode_answer(bytes).map(|_| None);
+    }
+    if packet.payload.len() != 16 {
+        return Err(DecodeError::Length);
+    }
+    let [asks, has] = words(packet.payload)?.map(known_rights);
+    let (asks, has) = (asks?, has?);
+    if has & !asks != 0 {
+        return Err(DecodeError::Value);
+    }
+    Ok(Some([asks, has]))
+}
+
 pub fn decode_answer(bytes: &[u8]) -> Result<Answer, DecodeError> {
     let packet = packet(bytes)?;
     match (packet.op, packet.payload.len()) {
@@ -623,6 +704,32 @@ mod tests {
             let len = encode_answer(answer, &mut out).unwrap();
             assert_eq!(decode_answer(&out[..len]), Ok(answer));
         }
+    }
+
+    #[test]
+    fn rights_there_and_back() {
+        let mut out = [0; MAX_ENCODED];
+        let id = "org.mozilla.firefox";
+        for request in [Request::Rights { id }, Request::SetRights { id, has: 5 }] {
+            let len = request.encode(&mut out).unwrap();
+            assert_eq!(Request::decode(&out[..len]), Ok(request));
+            assert!(!request.takes_capability());
+        }
+        // One of Toren's own, nothing, and a path.
+        for id in ["notepad", "", "a.b/c"] {
+            for request in [Request::Rights { id }, Request::SetRights { id, has: 0 }] {
+                let len = request.encode(&mut out).unwrap();
+                assert_eq!(Request::decode(&out[..len]), Err(DecodeError::Value));
+            }
+        }
+        let len = Request::SetRights { id, has: 8 }.encode(&mut out).unwrap();
+        assert_eq!(Request::decode(&out[..len]), Err(DecodeError::Value));
+        let len = encode_rights([5, 4], &mut out).unwrap();
+        assert_eq!(decode_rights(&out[..len]), Ok(Some([5, 4])));
+        let len = encode_rights([5, 2], &mut out).unwrap();
+        assert_eq!(decode_rights(&out[..len]), Err(DecodeError::Value));
+        let len = encode_answer(Err(Failure::Unknown), &mut out).unwrap();
+        assert_eq!(decode_rights(&out[..len]), Ok(None));
     }
 
     #[test]

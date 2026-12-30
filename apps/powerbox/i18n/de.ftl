@@ -39,6 +39,10 @@ start = Starten
 
 page-title = Berechtigungen: { $app }
 page-intro = Was { $app } darf. Änderungen gelten sofort.
+page-internet = Darf das Internet verwenden
+page-network = Darf andere Geräte in deinem Heimnetz erreichen
+page-sound = Darf Ton abspielen
+page-no-camera = Kamera und Mikrofon: Toren kann sie noch nicht verwenden.
 page-files = Darf das Öffnen und Speichern von Dateien anfragen
 page-write = Darf geöffnete Dateien und Ordner ändern
 page-home = Darf alles in deinem persönlichen Ordner und die Dateien des Systems sehen, außer Einstellungen und was andere Apps für sich speichern
@@ -60,3 +64,4 @@ page-add-folder = Ordner hinzufügen...
 page-remove-all = Alle entfernen
 page-close = Schließen
 page-error-add = Der Ordner konnte nicht hinzugefügt werden.
+page-error-rights = Das konnte nicht geändert werden.

@@ -13,6 +13,7 @@ use crate::protocol::{
     QUESTION_MAX, REMOTE_BYTES, SocketState, Status, TCP, UDP, decode_remote, encode_remote,
     rights,
 };
+use crate::rights::Rights;
 use crate::tcp::{After, Connections, PER_OWNER, SOCKETS};
 use crate::udp::{Peer, Sockets};
 use alloc::{boxed::Box, vec, vec::Vec};
@@ -353,6 +354,8 @@ pub struct Stack {
     neighbours: Neighbours,
     connections: Connections,
     datagrams: Sockets,
+    /// What each program may do.
+    pub rights: Rights,
 }
 
 /// A link for `Interface::new`, which only asks for the capabilities.
@@ -488,6 +491,7 @@ impl Stack {
             neighbours: Neighbours::default(),
             connections: Connections::new(),
             datagrams: Sockets::new(),
+            rights: Rights::default(),
         }
     }
 
@@ -860,7 +864,7 @@ impl Stack {
             true => rights::LOCAL,
             false => rights::CONNECT,
         };
-        match rights::allows(owner, right) {
+        match self.rights.allows(owner, right) {
             true => Ok(network),
             false => Err(ERR_RIGHT),
         }
@@ -908,7 +912,7 @@ impl Stack {
             return Err(ERR_MALFORMED);
         };
         let owner = self.connections.owner(id).ok_or(ERR_OFFLINE)?;
-        if !rights::allows(owner, rights::LISTEN) {
+        if !self.rights.allows(owner, rights::LISTEN) {
             return Err(ERR_RIGHT);
         }
         let random = u16::from_le_bytes(random);
@@ -1020,14 +1024,43 @@ impl Stack {
             Socket::Tcp(id) => self.connections.release(id, &mut self.sockets, now),
             Socket::Udp(id) => {
                 self.datagrams.release(id);
-                for request in &mut self.requests {
-                    if let Some(Work::Lookup { asker, socket, .. }) =
-                        request.as_ref().map(|request| &request.work)
-                        && *asker == id
-                    {
-                        self.sockets.remove(*socket);
-                        *request = None;
-                    }
+                self.forget_lookups(id);
+            }
+        }
+    }
+
+    /// Nobody waits for the answers to the questions that the UDP socket `id` asked.
+    fn forget_lookups(&mut self, id: usize) {
+        for request in &mut self.requests {
+            if let Some(Work::Lookup { asker, socket, .. }) =
+                request.as_ref().map(|request| &request.work)
+                && *asker == id
+            {
+                self.sockets.remove(*socket);
+                *request = None;
+            }
+        }
+    }
+
+    /// Ends what the program with the badge `owner` has open and may not have any more.
+    pub fn cut(&mut self, owner: u64) {
+        let Some(config) = self.config else {
+            // Its connections are gone already, and a new one asks for the rights.
+            return;
+        };
+        let network = Ipv4Cidr::new(config.address.into(), config.prefix);
+        let now = self.rights.of(owner);
+        let may = |address| match is_local(address, network) {
+            true => now & rights::LOCAL != 0,
+            false => now & rights::CONNECT != 0,
+        };
+        let listens = now & rights::LISTEN != 0;
+        self.connections.cut(owner, &mut self.sockets, listens, may);
+        for id in 0..SOCKETS {
+            if self.datagrams.owner(id) == Some(owner) {
+                self.datagrams.cut(id, &mut self.sockets, may);
+                if now & rights::CONNECT == 0 {
+                    self.forget_lookups(id);
                 }
             }
         }
@@ -1082,7 +1115,7 @@ impl Stack {
         random: [u8; 4],
         now: u64,
     ) -> Result<(), u32> {
-        if !rights::allows(owner, rights::CONNECT) {
+        if !self.rights.allows(owner, rights::CONNECT) {
             return Err(ERR_RIGHT);
         }
         if message.len() > QUESTION_MAX {

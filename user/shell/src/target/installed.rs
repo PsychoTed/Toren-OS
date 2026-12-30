@@ -20,7 +20,8 @@ use libtoren::{
 };
 use toren_gui_proto::installed::{
     App, Colours, Ending, Engine, ICON_BYTES, ID, LAYOUT, Language, MAX_ENCODED, Name, Outcome,
-    PROTON, Request, WINDOWS, WINE, encode_app, encode_icon, encode_outcome,
+    PROTON, Request, Rights, WINDOWS, WINE, encode_app, encode_icon, encode_outcome, encode_rights,
+    own_id,
 };
 
 /// The most apps that it runs at a time: as many as there can be windows of Linux programs.
@@ -421,6 +422,9 @@ impl Shell {
                 Ok(Request::Remove { id }) => {
                     encode_outcome(self.remove_windows(apps, id), "", &mut out)
                 }
+                Ok(Request::Rights { id, has }) => {
+                    encode_rights(self.rights_for_desktop(apps, id, has), &mut out)
+                }
                 Ok(Request::Icon { id }) => {
                     icon = self.icon(id).ok();
                     encode_icon(&mut out)
@@ -576,6 +580,24 @@ impl Shell {
             }
             _ => Err(Error::InvalidArgument.into()),
         }
+    }
+
+    /// What the user lets an app do. `has`: now and from now on this. One that is open keeps nothing that was taken from it.
+    fn rights_for_desktop(&mut self, apps: &Apps, id: &str, has: Option<u8>) -> Rights {
+        let mut is_done = has.is_none_or(|has| self.set_rights(id, has).is_ok());
+        let running = apps.places.iter().flatten();
+        for app in running.filter(|app| has.is_some() && app.id.as_str() == own_id(id)) {
+            // One that waits for its `C:` reads them when it starts.
+            if let State::Runs(programs, ..) = &app.state
+                && self.renew_rights(id, programs).is_err()
+            {
+                is_done = false;
+            }
+        }
+        let own = self.rights_of(id);
+        is_done &= own.is_ok();
+        let [asks, has] = own.unwrap_or_default();
+        Rights { asks, has, is_done }
     }
 
     /// Remove a Windows program with its `C:`, unless it is open.

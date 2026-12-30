@@ -39,6 +39,10 @@ start = Lancer
 
 page-title = Autorisations : { $app }
 page-intro = Ce que { $app } peut faire. Les changements s'appliquent tout de suite.
+page-internet = Peut utiliser Internet
+page-network = Peut joindre les autres appareils de votre réseau domestique
+page-sound = Peut jouer du son
+page-no-camera = Caméra et microphone : Toren ne peut pas encore les utiliser.
 page-files = Peut demander à ouvrir et enregistrer des fichiers
 page-write = Peut modifier les fichiers qu'elle ouvre, et les dossiers
 page-home = Peut voir tout votre dossier personnel et regarder les fichiers du système, sauf les réglages et ce que les autres applis gardent pour elles
@@ -60,3 +64,4 @@ page-add-folder = Ajouter un dossier...
 page-remove-all = Tout supprimer
 page-close = Fermer
 page-error-add = Le dossier n'a pas pu être ajouté.
+page-error-rights = La modification a échoué.

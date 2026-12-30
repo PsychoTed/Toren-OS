@@ -66,7 +66,7 @@ impl Mixer {
     /// its driver.
     pub fn mix(
         &mut self,
-        streams: &mut [Option<Reader>; STREAMS],
+        (streams, silent): (&mut [Option<Reader>; STREAMS], &[bool; STREAMS]),
         fates: &mut [Fate; STREAMS],
         volume: Volume,
         out: &mut Writer,
@@ -97,7 +97,7 @@ impl Mixer {
         while left > 0 {
             let length = PART.min(left as usize);
             let part = &mut [[0; 2]; PART][..length];
-            let heard = self.part(streams, fates, volume, part);
+            let heard = self.part((&mut *streams, silent), fates, volume, part);
             self.quiet = if heard {
                 0
             } else {
@@ -115,14 +115,15 @@ impl Mixer {
     /// Up to [`PART`] frames. `false`: nobody had any.
     fn part(
         &mut self,
-        streams: &mut [Option<Reader>; STREAMS],
+        (streams, silent): (&mut [Option<Reader>; STREAMS], &[bool; STREAMS]),
         fates: &mut [Fate; STREAMS],
         volume: Volume,
         out: &mut [Frame],
     ) -> bool {
         let mut sum = [[0i32; 2]; PART];
         let mut heard = false;
-        for (stream, fate) in streams.iter_mut().zip(fates.iter_mut()) {
+        let streams = streams.iter_mut().zip(silent);
+        for ((stream, silent), fate) in streams.zip(fates.iter_mut()) {
             let Some(stream) = stream.as_mut().filter(|_| *fate != Fate::Over) else {
                 continue;
             };
@@ -130,8 +131,12 @@ impl Mixer {
             match stream.read(&mut sound[..out.len()]) {
                 Ok(0) => {}
                 Ok(count) => {
+                    // Also a silent one: the controller is the clock that it plays by.
                     heard = true;
                     *fate = Fate::Took;
+                    if *silent {
+                        continue;
+                    }
                     for (sum, frame) in sum.iter_mut().zip(&sound[..count]) {
                         sum[0] += i32::from(frame[0]);
                         sum[1] += i32::from(frame[1]);

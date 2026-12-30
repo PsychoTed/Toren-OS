@@ -116,17 +116,29 @@ impl Drop for Stream {
 }
 
 fn ask(service: Endpoint, op: u32, payload: &[u8], reply: &mut [u8]) -> Result<usize, u32> {
-    let mut buffer = [0; libtoren::wire::HEADER_SIZE + 8];
+    let mut buffer = [0; libtoren::wire::HEADER_SIZE + 9];
     let kind = (protocol::PROTOCOL, protocol::VERSION, op);
     toren_net::call(service, kind, payload, reply, &mut buffer)
 }
 
-/// A capability that may only play, for a program that the caller starts. The caller has to be allowed everything.
-pub fn player(service: Endpoint) -> Result<OwnedHandle, u32> {
+/// A capability that may only play, for a program that the caller starts, and the badge for [`silence`]. The caller has to be allowed
+/// everything.
+pub fn player(service: Endpoint) -> Result<(u64, OwnedHandle), u32> {
     let kind = (protocol::PROTOCOL, protocol::VERSION, protocol::PLAYER);
-    let mut buffer = [0; libtoren::wire::HEADER_SIZE];
-    let (_, player) = toren_net::call_with(service, kind, &[], None, &mut [], &mut buffer)?;
-    player.ok_or(toren_net::BROKEN)
+    let mut buffer = [0; libtoren::wire::HEADER_SIZE + 8];
+    let mut badge = [0; 8];
+    match toren_net::call_with(service, kind, &[], None, &mut badge, &mut buffer)? {
+        (8, Some(player)) => Ok((u64::from_le_bytes(badge), player)),
+        _ => Err(toren_net::BROKEN),
+    }
+}
+
+/// Whether what the [`player`] with this badge plays is thrown away instead of heard. Counts at once.
+pub fn silence(service: Endpoint, player: u64, silent: bool) -> Result<(), u32> {
+    let mut payload = [0; 9];
+    payload[..8].copy_from_slice(&player.to_le_bytes());
+    payload[8] = silent.into();
+    ask(service, protocol::SILENCE, &payload, &mut []).map(|_| ())
 }
 
 /// How loud everything is, and whether there is something to play on. An error is one of [`protocol`]'s, or
