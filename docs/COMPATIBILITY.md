@@ -226,7 +226,7 @@ There is one capability for each. The file service refuses every change to the a
 cannot change itself, its runtime or another app, whatever happens in its process. The runtime puts the folders together
 (`user/linux-runtime/src/files.rs`): a node's number says which of them it is in. As between disks on Linux, a rename or a hard
 link from one to another gets `EXDEV`. At every start the runtime makes what is missing in `/` (`app.rs` there): the links
-`/bin`, `/lib` and so on into `/usr`, a user in `/etc/passwd`, a `machine-id` that is another one in each app, and a link in
+`/bin`, `/lib` and so on into `/usr`, a user in `/etc/passwd`, this computer's names in `/etc/hosts`, a `machine-id` that is another one in each app, and a link in
 `/etc` to each of the runtime's settings. It reaches the internet only if it says that it wants to (`shared=network`). It can play sound only if it says so (`sockets=pulseaudio`, [SOUND.md](SOUND.md)). It gets the desktop's language in `LANG`
 (`sv_SE.UTF-8`) if its runtime has that language, and `C.UTF-8`, English, if not. A program in an app that
 locks itself in as Chromium's do ([ADR-0063](adr/0063-confining-chromiums-processes.md)) loses all four capabilities, and gets
