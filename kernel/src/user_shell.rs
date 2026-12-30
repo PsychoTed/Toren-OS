@@ -56,8 +56,9 @@ const RHAI: &str = "rhai-runner";
 /// Live children the shell may have at once.
 pub const CHILDREN: u32 = 16;
 /// Live copies that the Linux programs of one shell may have made of themselves, all together
-/// (`process_clone`, ADR-0050).
-pub const LINUX_COPIES: u32 = 32;
+/// (`process_clone`, ADR-0050). An app limits itself to 64 programs (`MAX_PROCESSES` in `linux/src/shared/group.rs`), so
+/// this only stops one that does not: it is never what stops one app because of what others do.
+pub const LINUX_COPIES: u32 = CHILDREN * 64;
 /// The largest program image the shell is given (a boot file is copied
 /// into a memory object of the shell's own).
 const IMAGE_MAX: usize = 4 * 1024 * 1024;

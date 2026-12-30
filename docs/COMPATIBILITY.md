@@ -136,7 +136,7 @@ a shell in it. Not there: packet mode (`TIOCPKT`), and listing `/dev/pts`. `VTIM
 What a program does not have on the shell's own terminal yet:
 
 * a signal when the size of the terminal changes, and Ctrl+Z (both work in a terminal that a Linux program makes),
-* more than 512 threads in one process, and more than 32 processes for one shell,
+* more than 512 threads in one process, and more than 64 processes in one app or command,
 * one step at a time: a program that sets the trap flag gets one `SIGTRAP`, and then runs on.
 
 Programs start others with `fork`, `vfork` and `execve`. In QEMU, BusyBox's `sh` runs scripts with pipelines, background jobs and
