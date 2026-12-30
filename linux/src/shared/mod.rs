@@ -28,7 +28,7 @@ pub use crate::system_files::is_system;
 pub use cards::{CARD_STEP, Connection as CardConnection, Graphics, ShownArea};
 pub use direct::MAX_DIRECT;
 pub(crate) use folders::{is_card, over};
-pub use group::{BadRequest, Group, HasOpenFiles};
+pub use group::{BadRequest, Group, HasOpenFiles, MAX_SENT};
 pub use member::{Channel, Direct, Member};
 pub use memory::{Memory, is_in_memory};
 pub use ring::Left;

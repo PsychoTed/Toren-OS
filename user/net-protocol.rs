@@ -25,7 +25,9 @@ pub const OPEN: u32 = 4;
 /// capability. Reply: empty.
 pub const WATCH: u32 = 5;
 /// An address (16 bytes, IPv4 as `::ffff:a.b.c.d`) and a `u16` port. Reply: empty, at once.
-/// `STATE` tells how it goes. Only TCP.
+/// `STATE` tells how it goes. For UDP it changes nothing but the answer to `ADDRESS`, for all who share the socket. With TCP to
+/// 127.0.0.0/8 the program reaches only itself and those that it started ([`BIND`]),
+/// and needs no right.
 pub const CONNECT: u32 = 6;
 /// `1..=DATA_MAX` bytes. Reply: `u32`, how many of them were taken. UDP: one datagram, an address
 /// and a port as in `CONNECT` and then at least one byte; it is taken whole. One to [`NAME_PORT`] of
@@ -46,7 +48,7 @@ pub const FINISH: u32 = 10;
 /// of a capability without a badge: others would get around the limits.
 pub const LIMIT: u32 = 11;
 /// Empty. Reply: the socket's own address and port and then the other side's, each as in
-/// `CONNECT`. 0.0.0.0 and 0 for what there is not (yet), and always for the other side of UDP.
+/// `CONNECT`. 0.0.0.0 and 0 for what there is not (yet), and for the other side of UDP what the last `CONNECT` said.
 pub const ADDRESS: u32 = 12;
 /// As `RECEIVE`, but what it answers with stays there for the next one.
 pub const PEEK: u32 = 13;
@@ -72,6 +74,11 @@ pub const CHANGE: u32 = 18;
 /// user is to be asked, else 0. 1 comes only once, until the program has lost that right and got it again. As `LIMIT` only
 /// for the holder of a capability without a badge.
 pub const TRIED: u32 = 19;
+
+/// An address of this machine for the program alone (127.0.0.0/8) and a port, as in `CONNECT`, 0 for any free one of the dynamic
+/// ports. Reply: empty. Only TCP, on a new socket. `LISTEN` lets only this program connect to it then, with those that it
+/// started, takes 0 for the port, and needs no right. `CONNECT` reaches it at once.
+pub const BIND: u32 = 19;
 
 /// Send small pieces at once, instead of keeping them until the other side has everything before them.
 pub const NO_DELAY: u32 = 1;

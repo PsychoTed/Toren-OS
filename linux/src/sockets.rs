@@ -844,16 +844,35 @@ impl Process {
         }
         let opens = fds.into_iter().map(|fd| self.files.get(fd));
         let opens = opens.collect::<Result<Vec<_>, _>>()?;
-        // What an epoll watches are numbers of this program, and a socket for the network is its own.
+        // What an epoll watches are numbers of this program.
         if opens
             .iter()
-            .any(|open| matches!(open.object, Object::Epoll(_) | Object::Inet(_)))
+            .any(|open| matches!(open.object, Object::Epoll(_)))
         {
             return Err(Errno::EOPNOTSUPP);
         }
-        let passed = opens.into_iter().map(|open| open.pass(host)).collect();
+        let sockets = opens.iter().filter_map(|open| match &open.object {
+            Object::Inet(inet) => Some(inet.socket),
+            _ => None,
+        });
+        let sockets: Vec<_> = sockets.collect();
+        let mut passed = Vec::new();
+        let mut result = Ok(());
+        for open in opens {
+            match open.pass(host) {
+                Ok(open) => passed.push(open),
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            }
+        }
+        self.files.inet_sockets_mut().for_each(|inet| {
+            inet.is_shared |= sockets.contains(&inet.socket);
+        });
+        // If not all could go, the call gives them back when it ends.
         self.call().passed = passed;
-        Ok(())
+        result
     }
 
     /// Write who sent a message as control data, if the program wants to know, and then the open files that came
@@ -937,7 +956,12 @@ impl Process {
             if self.files.check_room(1, limit).is_err() {
                 break;
             }
-            let Passed(open) = self.call().passed.remove(0);
+            let Passed(mut open) = self.call().passed.remove(0);
+            if open.received(host).is_err() {
+                // As one that has no room.
+                open.release(host);
+                break;
+            }
             let fd = self.files.open(open, limit, close_on_exec)?;
             let at = addr.saturating_add(control_size(i));
             if let Err(e) = self.memory.write(host, at, &(fd as u32).to_le_bytes()) {

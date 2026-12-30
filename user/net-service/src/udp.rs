@@ -34,6 +34,8 @@ struct Datagrams {
     socket: Option<SocketHandle>,
     owner: u64,
     port: u16,
+    /// Whom the program wants to talk to, which only those want to know who share the socket.
+    remote: Peer,
     /// The latest last.
     peers: Vec<Peer>,
     received: storage::PacketBuffer<'static, Peer>,
@@ -109,6 +111,16 @@ impl Sockets {
         self.0[id].as_ref().map(|socket| socket.port)
     }
 
+    pub fn remote(&self, id: usize) -> Option<Peer> {
+        self.0[id].as_ref().map(|socket| socket.remote)
+    }
+
+    pub fn set_remote(&mut self, id: usize, remote: Peer) {
+        if let Some(socket) = &mut self.0[id] {
+            socket.remote = remote;
+        }
+    }
+
     pub fn owner(&self, id: usize) -> Option<u64> {
         self.0[id].as_ref().map(|socket| socket.owner)
     }
@@ -131,6 +143,7 @@ impl Sockets {
             socket: Some(sockets.add(socket)),
             owner,
             port,
+            remote: (Ipv4Address::UNSPECIFIED, 0),
             peers,
             received,
             stuck: None,

@@ -888,10 +888,15 @@ impl Stack {
         random: [u8; 10],
         now: u64,
     ) -> Result<(), u32> {
-        let Socket::Tcp(id) = socket else {
-            return Err(ERR_MALFORMED);
-        };
         let address = Ipv4Address::from(address);
+        let id = match socket {
+            Socket::Tcp(id) => id,
+            // Every datagram has its address, which is checked then.
+            Socket::Udp(id) => {
+                self.datagrams.set_remote(id, (address, port));
+                return Ok(());
+            }
+        };
         let owner = self.connections.owner(id).ok_or(ERR_OFFLINE)?;
         let network = match self.allowed(owner, address, port) {
             Err(ERR_RIGHT) => {
@@ -1022,7 +1027,7 @@ impl Stack {
             Socket::Udp(id) => {
                 let own = self.config.zip(self.datagrams.port(id));
                 let own = own.map(|(own, port)| (Ipv4Address::from(own.address), port).into());
-                [own, None]
+                [own, self.datagrams.remote(id).map(Into::into)]
             }
         };
         known.map(|known| {

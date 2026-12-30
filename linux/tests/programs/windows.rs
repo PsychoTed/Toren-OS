@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! A small Windows program in text mode, which Wine runs. It uses only `kernel32.dll`, and needs neither
-//! the Windows SDK nor MinGW to build.
+//! A small Windows program in text mode, which Wine runs. It uses only `kernel32.dll` and `ws2_32.dll`, and needs neither
+//! the Windows SDK nor MinGW to build. With `offline` it leaves out the sockets.
 
 #![no_std]
 #![no_main]
@@ -38,6 +38,7 @@ unsafe extern "system" {
     fn DeleteFileA(name: *const i8) -> i32;
     fn ExitProcess(status: u32) -> !;
     fn GetExitCodeThread(thread: Handle, code: *mut u32) -> i32;
+    fn GetCommandLineA() -> *const i8;
     fn GetLastError() -> u32;
     fn GetStdHandle(which: u32) -> Handle;
     fn ReadFile(
@@ -62,6 +63,33 @@ unsafe extern "system" {
     ) -> i32;
 }
 
+/// `struct sockaddr_in`: the family, the port and the address, the first as this computer has it and the others as the network
+/// does.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Name {
+    family: u16,
+    port: u16,
+    address: [u8; 4],
+    zeros: [u8; 8],
+}
+
+#[link(name = "ws2_32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn WSAGetLastError() -> i32;
+    fn WSAStartup(version: u16, data: *mut [u8; 512]) -> i32;
+    fn accept(socket: usize, from: *mut Name, len: *mut i32) -> usize;
+    fn bind(socket: usize, to: *const Name, len: i32) -> i32;
+    fn closesocket(socket: usize) -> i32;
+    fn connect(socket: usize, to: *const Name, len: i32) -> i32;
+    fn getpeername(socket: usize, name: *mut Name, len: *mut i32) -> i32;
+    fn getsockname(socket: usize, name: *mut Name, len: *mut i32) -> i32;
+    fn listen(socket: usize, backlog: i32) -> i32;
+    fn recv(socket: usize, to: *mut u8, len: i32, flags: i32) -> i32;
+    fn send(socket: usize, from: *const u8, len: i32, flags: i32) -> i32;
+    fn socket(family: i32, kind: i32, protocol: i32) -> usize;
+}
+
 // What the compiler expects of a C runtime: these four, and two names.
 #[link(name = "ntdll", kind = "raw-dylib")]
 unsafe extern "C" {
@@ -69,6 +97,7 @@ unsafe extern "C" {
     fn memcpy(to: *mut c_void, from: *const c_void, len: usize) -> *mut c_void;
     fn memmove(to: *mut c_void, from: *const c_void, len: usize) -> *mut c_void;
     fn memset(at: *mut c_void, value: i32, len: usize) -> *mut c_void;
+    fn strlen(text: *const i8) -> usize;
 }
 type Copy = unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> *mut c_void;
 #[used]
@@ -77,6 +106,8 @@ static COPY: [Copy; 2] = [memcpy, memmove];
 static COMPARE: unsafe extern "C" fn(*const c_void, *const c_void, usize) -> i32 = memcmp;
 #[used]
 static FILL: unsafe extern "C" fn(*mut c_void, i32, usize) -> *mut c_void = memset;
+#[used]
+static LENGTH: unsafe extern "C" fn(*const i8) -> usize = strlen;
 #[unsafe(no_mangle)]
 static _fltused: i32 = 0;
 /// For exceptions, which the program does not have.
@@ -127,10 +158,22 @@ fn files() {
     let file = open(name, CREATE_ALWAYS);
     // SAFETY: all buffers live through the calls, with their right lengths.
     unsafe {
-        let ok = WriteFile(file, text.as_ptr(), text.len() as u32, &mut done, null_mut());
+        let ok = WriteFile(
+            file,
+            text.as_ptr(),
+            text.len() as u32,
+            &mut done,
+            null_mut(),
+        );
         say!("written: {ok}, {done} bytes");
         say!("back to: {}", SetFilePointer(file, 11, null_mut(), 0));
-        let ok = ReadFile(file, buf.as_mut_ptr(), buf.len() as u32, &mut done, null_mut());
+        let ok = ReadFile(
+            file,
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            &mut done,
+            null_mut(),
+        );
         let read = core::str::from_utf8(&buf[..done as usize]).unwrap();
         say!("read: {ok}, {read:?}");
         say!("closed: {}", CloseHandle(file));
@@ -191,12 +234,61 @@ fn code() {
     }
 }
 
+/// Both ends in this program, at 127.0.0.1. Wine makes each socket in another program, which hands it over.
+fn sockets() {
+    const LEN: i32 = size_of::<Name>() as i32;
+    let mut name = Name {
+        family: 2,
+        port: 0,
+        address: [127, 0, 0, 1],
+        zeros: [0; 8],
+    };
+    let mut peer = name;
+    let mut data = [0; 512];
+    let mut buf = [0u8; 16];
+    // SAFETY: all buffers live through the calls, with their right lengths.
+    unsafe {
+        say!("sockets: {}", WSAStartup(0x0202, &mut data));
+        let server = socket(2, 1, 0);
+        let bound = bind(server, &name, LEN);
+        let mut len = LEN;
+        getsockname(server, &mut name, &mut len);
+        say!("bound: {bound}, has a port: {}", name.port != 0);
+        say!("listens: {}", listen(server, 1));
+        let client = socket(2, 1, 0);
+        say!("connected: {}", connect(client, &name, LEN));
+        let other = accept(server, null_mut(), null_mut());
+        let sent = send(client, b"over the network".as_ptr(), 16, 0);
+        let came = recv(other, buf.as_mut_ptr(), 16, 0);
+        let text = core::str::from_utf8(&buf[..came.max(0) as usize]).unwrap();
+        say!("sent {sent}, came {came}: {text:?}");
+        len = LEN;
+        getpeername(client, &mut peer, &mut len);
+        say!(
+            "the other end: {:?}, {}",
+            peer.address,
+            peer.port == name.port
+        );
+        closesocket(client);
+        say!("the end: {}", recv(other, buf.as_mut_ptr(), 16, 0));
+        closesocket(server);
+        let client = socket(2, 1, 0);
+        let refused = connect(client, &name, LEN);
+        say!("nobody there: {refused}, error {}", WSAGetLastError());
+    }
+}
+
 #[unsafe(no_mangle)]
 extern "system" fn start() -> ! {
     say!("Hello from Windows");
     files();
     threads();
     code();
+    // SAFETY: the system keeps it, with a zero at the end.
+    let line = unsafe { CStr::from_ptr(GetCommandLineA()) };
+    if !line.to_bytes().ends_with(b"offline") {
+        sockets();
+    }
     // SAFETY: ends everything.
     unsafe { ExitProcess(3) }
 }

@@ -30,7 +30,7 @@ FONTS = """<?xml version="1.0"?>
 """
 # Wine's terminal, `conhost.exe`, needs all but the first four.
 WINDOWS = """kernel32.dll kernelbase.dll ntdll.dll apisetschema.dll conhost.exe advapi32.dll gdi32.dll msvcrt.dll sechost.dll
-    ucrtbase.dll user32.dll win32u.dll zlib1.dll""".split()
+    ucrtbase.dll user32.dll win32u.dll ws2_32.dll zlib1.dll""".split()
 RUN = """cd w/drive_c
 export WINEPREFIX=${PWD%/*} WINESERVER=/usr/lib/wine/wineserver64 WINEDEBUG=-all
 export WINEDLLOVERRIDES=services.exe,explorer.exe,wineboot.exe=
@@ -43,7 +43,7 @@ DRIVERS = "hidclass hidparse mountmgr ndis nsiproxy winebus winehid wineusb".spl
 MORE_WINDOWS = """actxprxy.dll cmd.exe combase.dll coml2.dll dnsapi.dll explorer.exe find.exe imm32.dll iphlpapi.dll
     ipconfig.exe nsi.dll ntoskrnl.exe ole32.dll oleaut32.dll plugplay.exe propsys.dll reg.exe rpcrt4.dll rpcss.exe services.exe
     setupapi.dll shcore.dll shell32.dll shlwapi.dll start.exe svchost.exe tzres.dll userenv.dll uxtheme.dll wevtsvc.dll
-    windowscodecs.dll wineboot.exe winedevice.exe winemenubuilder.exe ws2_32.dll""".split()
+    windowscodecs.dll wineboot.exe winedevice.exe winemenubuilder.exe""".split()
 SERVICES = """cd full/drive_c
 export WINEPREFIX=${PWD%/*} WINESERVER=/usr/lib/wine/wineserver64 WINEDEBUG=-all
 export WINEDLLOVERRIDES=mscoree,mshtml=
