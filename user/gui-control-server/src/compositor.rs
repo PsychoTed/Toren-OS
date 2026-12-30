@@ -912,6 +912,7 @@ impl<T> Compositor<T> {
                                 | PickKind::OpenWith
                                 | PickKind::StartFile
                                 | PickKind::ShowFolder
+                                | PickKind::ShowRights
                         ) {
                             CompositorEvent::StateRequested
                         } else {
@@ -1064,7 +1065,7 @@ impl<T> Compositor<T> {
         }
         if let (Some(request), Some(app)) = (reply.pick, client.app) {
             self.picker.start(client.id, app, request);
-            if request.kind == PickKind::ShowFolder {
+            if matches!(request.kind, PickKind::ShowFolder | PickKind::ShowRights) {
                 // One press opens one window.
                 client.input_at = None;
             }
@@ -2405,6 +2406,24 @@ mod tests {
             let again = host.call(&mut client, show, None);
             assert_eq!(again, CompositorEvent::Rejected(Rejection::NotAllowed));
         }
+    }
+
+    #[test]
+    fn one_press_in_settings_opens_the_list_of_rights_once() {
+        let mut host = Harness::new();
+        let mut client = ready(&mut host, 3);
+        client.set_app(crate::picker::SETTINGS_FOR_TESTS);
+        host.compositor.set_powerbox(true);
+        let show = ClientEvent::Pick(PickRequest::show_rights());
+        host.call(&mut client, ClientEvent::ReadKey, None);
+        client.key(0x1c, true);
+        host.call(&mut client, ClientEvent::ReadKey, None);
+        let shown = host.call(&mut client, show, None);
+        assert_eq!(shown, CompositorEvent::StateRequested);
+        assert!(host.compositor.picker.next_page().is_some());
+        let again = host.call(&mut client, show, None);
+        assert_eq!(again, CompositorEvent::Rejected(Rejection::NotAllowed));
+        assert!(host.compositor.picker.next_page().is_none());
     }
 
     #[test]

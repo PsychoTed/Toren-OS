@@ -105,6 +105,10 @@ pub enum PickKind {
     /// is the folder's; if there is none, Files shows Downloads. The answer is
     /// `StateRequested` or a rejection.
     ShowFolder = 57,
+    /// Op 58 (protocol 25): open the list of what every app may do, a window
+    /// of the powerbox. Only for Toren's Settings app, which gets nothing of
+    /// it. The answer is `StateRequested` or a rejection.
+    ShowRights = 58,
 }
 
 impl PickKind {
@@ -121,6 +125,7 @@ impl PickKind {
             55 => Self::StartFile,
             56 => Self::OpenWith,
             57 => Self::ShowFolder,
+            58 => Self::ShowRights,
             _ => return None,
         })
     }
@@ -135,13 +140,18 @@ impl PickKind {
                 | Self::OpenInApp
                 | Self::OpenWith
                 | Self::ShowFolder
+                | Self::ShowRights
                 | Self::System
         )
     }
 
     /// Only in answer to a user action: a dialog, or another app's window.
     pub fn needs_input(self) -> bool {
-        self.shows_dialog() || matches!(self, Self::OpenInApp | Self::OpenWith | Self::ShowFolder)
+        self.shows_dialog()
+            || matches!(
+                self,
+                Self::OpenInApp | Self::OpenWith | Self::ShowFolder | Self::ShowRights
+            )
     }
 }
 
@@ -236,6 +246,14 @@ impl PickRequest {
         }
     }
 
+    pub const fn show_rights() -> Self {
+        Self {
+            kind: PickKind::ShowRights,
+            write: false,
+            multiple: false,
+        }
+    }
+
     pub const fn open_in_app() -> Self {
         Self {
             kind: PickKind::OpenInApp,
@@ -269,6 +287,7 @@ impl PickRequest {
             PickKind::ShowFolder => {
                 !self.write && !self.multiple && valid_name(texts.name) && no_filter
             }
+            PickKind::ShowRights => !self.write && !self.multiple && no_name && no_filter,
             // The label is the compositor's word to the powerbox: the ID of
             // the app that asked.
             PickKind::OpenInApp | PickKind::OpenWith | PickKind::StartFile => {

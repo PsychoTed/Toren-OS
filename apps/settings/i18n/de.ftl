@@ -180,3 +180,9 @@ protection-saved-later = Gespeichert. Es gilt ab dem nächsten Start.
 protection-asks = Drücken Sie Strg+Alt+Entf und erlauben Sie es dort in zwei Minuten. Bis dahin ändert sich nichts.
 protection-not-allowed = Es wurde nicht rechtzeitig erlaubt, oder es kam eine andere Frage. Nichts wurde geändert.
 protection-not-saved = Die Auswahl konnte nicht gespeichert werden. Versuchen Sie es erneut.
+
+permissions = App-Berechtigungen
+permissions-hint = Jedem Programm kann erlaubt werden, das Internet, Ihr Heimnetz, Ton und Dateien zu nutzen, oder nicht. Änderungen gelten sofort.
+show-rights = Alle Apps anzeigen
+show-rights-hint = Was jedes Programm darf, in einem eigenen Fenster
+error-permissions = Das Fenster konnte nicht geöffnet werden. Versuchen Sie es erneut.

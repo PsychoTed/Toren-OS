@@ -180,3 +180,9 @@ protection-saved-later = Enregistré. Cela s'applique au prochain démarrage.
 protection-asks = Appuyez sur Ctrl+Alt+Suppr et autorisez-le dans les deux minutes. D'ici là, rien ne change.
 protection-not-allowed = Pas autorisé à temps, ou une autre demande est arrivée. Rien n'a été modifié.
 protection-not-saved = Le choix n'a pas pu être enregistré. Réessayez.
+
+permissions = Autorisations des apps
+permissions-hint = Chaque programme peut être autorisé ou non à utiliser Internet, votre réseau local, le son et les fichiers. Vos changements s’appliquent aussitôt.
+show-rights = Afficher toutes les apps
+show-rights-hint = Ce que chaque programme peut faire, dans une fenêtre à part
+error-permissions = La fenêtre n’a pas pu s’ouvrir. Réessayez.

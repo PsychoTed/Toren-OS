@@ -58,6 +58,7 @@ fn every_pick_kind_roundtrips_with_its_own_op() {
         (PickRequest::open_folder(false), PickTexts::NONE),
         (PickRequest::open_folder(true), PickTexts::NONE),
         (PickRequest::recent_files(), PickTexts::NONE),
+        (PickRequest::show_rights(), PickTexts::NONE),
         (PickRequest::app_data(), PickTexts::NONE),
         (PickRequest::open_in_app(), texts("Photos/a.png", "", "")),
         (PickRequest::open_in_app(), texts(&path, "files", "")),

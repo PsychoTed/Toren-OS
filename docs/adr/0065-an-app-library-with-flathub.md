@@ -150,7 +150,8 @@ John, 2026-12-29: the user decides what each app may do. On the desktop the padl
   `net-service` knows that an app has tried to reach the home network, and holds its connections (`ASK`). The worker looks every second (`TRIED`) and tells the compositor, which has the powerbox ask, once for each start of the app.
 - **The list of all apps** opens from the Settings group of the Apps menu, and shows what each app may do. One can go by app, and change everything about one of them, or by right, and see and change who has it.
   It is a window of the powerbox and not a page in the Settings app: whoever draws the switches can press them, and Settings is an app like the others.
-- **Not built:** switches for the internet and the sound of Toren's own apps (the list says that Weather and Music always have them), a way to the list from the Settings app, and access to all of the user's files. With only the home network an app reaches addresses, not names.
+- The page App permissions of the Settings app opens the same window (`ShowRights`, op 58 of the windows' protocol). Only that app may, after a key or a button press, and it neither sees the list nor hears what the user changes.
+- **Not built:** switches for the internet and the sound of Toren's own apps (the list says that Weather and Music always have them) and access to all of the user's files. With only the home network an app reaches addresses, not names.
   A program that is started from Files without being installed has no network and no page. Toren has no camera and no microphone, and the page says so.
 
 ### What real apps showed
