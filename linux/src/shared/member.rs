@@ -40,7 +40,8 @@ pub trait Channel {
 
 /// One process's access to the memory of a pipe.
 pub trait Direct: Words {
-    /// The process at the other end sleeps, and has something to do now.
+    /// The process at the other end sleeps, and has something to do now. If that is this one, its host finds out by itself: it
+    /// looks at the threads that sleep after every call.
     fn wake(&self);
     /// The process does not use it any more. Dropping it is for copies of the process, which do not have the memory.
     fn leave(self);
@@ -88,7 +89,7 @@ pub struct Member<C: Channel> {
     states: BTreeMap<Pipe, PipeState>,
     /// Everything that waits in some of those, for the next reads.
     ahead: BTreeMap<Pipe, Vec<u8>>,
-    /// Pipes in memory that this process shares with one other. While one of them is active, nothing else here counts for
+    /// Pipes in memory that this process shares with one other, or has for itself. While one of them is active, nothing else here counts for
     /// it, and the group is not asked about it.
     direct: BTreeMap<Pipe, C::Direct>,
     /// What the group said of these last. `known` says whether they are still the same.

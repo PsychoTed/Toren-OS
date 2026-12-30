@@ -47,7 +47,7 @@ thread_local! {
 }
 
 /// The memory of a pipe, and the process at the other end.
-struct NearRing(RingWords, u32);
+struct NearRing(RingWords, Option<u32>);
 
 impl Words for NearRing {
     fn words(&self) -> &[AtomicU64; WORDS] {
@@ -57,7 +57,7 @@ impl Words for NearRing {
 
 impl Direct for NearRing {
     fn wake(&self) {
-        WOKEN.with_borrow_mut(|woken| woken.insert(self.1));
+        WOKEN.with_borrow_mut(|woken| woken.extend(self.1));
     }
 
     fn leave(self) {}
@@ -606,6 +606,132 @@ fn talking_without_the_group() {
     );
 }
 
+/// A program whose threads wake each other through a pipe. After a while the group is not asked for that, and a child that gets
+/// the ends finds all of it.
+#[test]
+fn talking_to_itself() {
+    let near = group();
+    let asked = Rc::new(Cell::new(0));
+    let mut member = Member::new(Counts(near.clone(), asked.clone()), PID);
+    let pipe = Pipes::create(&mut member, Flow::Bytes).unwrap();
+    let mut buf = [0; 9];
+    for round in 0..50 {
+        asked.set(0);
+        let seen = Pipes::look(&mut member, &[(pipe, End::Read)], &[], &[]).pipes[0];
+        let quiet = Source::PipeChanged(pipe, End::Read, seen.reader_changes);
+        // One thread sleeps, and another one writes. Then the host looks for the first.
+        member.look(&[quiet]);
+        assert!(!member.is_ready(quiet));
+        assert!(matches!(member.read(pipe, &mut buf), Ok(None)));
+        assert_eq!(member.write(pipe, b"wake", &mut Vec::new()), Ok(Some(4)));
+        assert!(!member.has_news() || round < 40);
+        member.look(&[quiet]);
+        assert!(member.is_ready(quiet));
+        let read = member.read(pipe, &mut buf).unwrap().unwrap();
+        assert_eq!(&buf[..read.bytes], b"wake");
+        if round > 36 {
+            assert_eq!(asked.get(), 0, "in round {round}");
+            assert!(near.0.borrow().is_direct(pipe));
+            // It need not wake itself.
+            assert!(WOKEN.with_borrow(|woken| !woken.contains(&0)));
+        }
+    }
+    member.write(pipe, b"left", &mut Vec::new()).unwrap();
+    let holds = vec![Hold::End(pipe, End::Read)];
+    let (pid, process) = member.fork(holds, Namespaces::default()).unwrap();
+    assert!(near.0.borrow().direct_is_empty());
+    let mut child = Member::new(Near(near.0.clone(), process), pid);
+    let read = child.read(pipe, &mut buf).unwrap().unwrap();
+    assert_eq!(&buf[..read.bytes], b"left");
+}
+
+proptest! {
+    /// The same process writes and reads, in memory of its own, through the group, and on the way between. Nothing is lost, and
+    /// after every call it knows whether a thread that sleeps can go on.
+    #[test]
+    fn a_pipe_inside_one_process(steps in proptest::collection::vec((0..12u8, 1..200usize), 0..150)) {
+        let near = group();
+        let mut member = Member::new(near.clone(), PID);
+        let pipe = Pipes::create(&mut member, Flow::Bytes).unwrap();
+        let mut there: VecDeque<u8> = VecDeque::new();
+        let mut next = 0u8;
+        for (what, len) in steps {
+            let len = if len > 190 { len * 97 } else { len };
+            let seen = Pipes::look(&mut member, &[(pipe, End::Read)], &[], &[]).pipes[0];
+            let changed = Source::PipeChanged(pipe, End::Read, seen.reader_changes);
+            let sources = [changed, Source::PipeReadable(pipe), Source::PipeWritable(pipe)];
+            member.look(&sources);
+            let mut wrote = false;
+            match what {
+                0..5 => {
+                    let data: Vec<u8> = (0..len).map(|i| next.wrapping_add(i as u8)).collect();
+                    if let Some(n) = member.write(pipe, &data, &mut Vec::new()).unwrap() {
+                        next = next.wrapping_add(n as u8);
+                        there.extend(&data[..n]);
+                        wrote = true;
+                    }
+                }
+                5..9 => {
+                    let mut buf = vec![0; len];
+                    let n = member.read(pipe, &mut buf).unwrap().map_or(0, |read| read.bytes);
+                    prop_assert_eq!(n == 0, there.is_empty());
+                    let expected: Vec<u8> = there.drain(..n).collect();
+                    prop_assert_eq!(&buf[..n], &expected[..]);
+                }
+                9 | 10 => near.0.borrow_mut().make_busy(pipe),
+                _ => {
+                    let end = if len % 2 == 0 { End::Read } else { End::Write };
+                    Pipes::hold(&mut member, pipe, end);
+                    Pipes::release(&mut member, pipe, end);
+                }
+            }
+            if near.0.borrow_mut().woken().contains(&0) {
+                member.woken();
+            }
+            member.look(&sources);
+            let expected = [wrote, !there.is_empty(), there.len() + 4096 <= 65536];
+            let ready = member.are_ready(&sources);
+            // Only a write changes the pipe for the end that reads. Looking again without a reason is allowed.
+            prop_assert!(ready[0] || !expected[0]);
+            prop_assert_eq!(&ready[1..], &expected[1..]);
+        }
+        near.0.borrow_mut().process_ended(0);
+        prop_assert!(near.0.borrow().pipes_are_empty() && near.0.borrow().direct_is_empty());
+    }
+}
+
+/// Firefox sends an open file among a hundred other messages, and that ends the memory each time.
+#[test]
+fn memory_that_was_used_much_is_there_again_soon() {
+    let near = group();
+    let (mut reader, mut writer, pipe) = reader_and_writer(&near);
+    let mut buf = [0; 1000];
+    let mut messages = |count: usize, until_direct: bool| {
+        for n in 0..count {
+            if until_direct && near.0.borrow().is_direct(pipe) {
+                return n;
+            }
+            writer.write(pipe, &[7; 1000], &mut Vec::new()).unwrap();
+            reader.state(pipe);
+            assert_eq!(reader.read(pipe, &mut buf).unwrap().unwrap().bytes, 1000);
+        }
+        count
+    };
+    for _ in 0..5 {
+        assert!(messages(1000, true) < 40);
+        messages(20, false);
+        near.0.borrow_mut().close_direct(pipe);
+    }
+    // Little went through it, so it takes longer each time.
+    let mut last = 0;
+    for _ in 0..4 {
+        let n = messages(10_000, true);
+        assert!(n > 2 * last && n < 10_000);
+        last = n;
+        near.0.borrow_mut().close_direct(pipe);
+    }
+}
+
 /// Whoever writes nonsense in the memory of a pipe has nonsense in the pipe, and nothing else happens.
 #[test]
 fn nonsense_in_the_memory() {
@@ -624,7 +750,7 @@ fn nonsense_in_the_memory() {
             let (words, other) = group.join(0, pipe).unwrap();
             (words.clone(), other)
         };
-        assert_eq!(other, 1);
+        assert_eq!(other, Some(1));
         words.0[word].store(value, core::sync::atomic::Ordering::SeqCst);
         let mut buf = vec![0; 99_999];
         for member in [&mut reader, &mut writer] {

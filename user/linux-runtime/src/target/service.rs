@@ -495,12 +495,13 @@ impl Service {
                 // Without the capabilities the program goes on as before.
                 if let Ok((memory, other)) = self.group.join(process, pipe) {
                     let memory = memory.share();
-                    let other = self.places.get(&other).map(|other| {
-                        let wake = other.wake.0;
+                    // `None` for a pipe that the process has to itself.
+                    let other = other.map(|other| {
+                        let wake = self.places.get(&other).ok_or(Error::PeerDead)?.wake.0;
                         wake.derive(rights::SEND, flags::TRANSFERABLE)
                     });
-                    if let (Ok(memory), Some(Ok(other))) = (memory, other) {
-                        answer.caps = [Some(memory), Some(other), None, None];
+                    if let (Ok(memory), Ok(other)) = (memory, other.transpose()) {
+                        answer.caps = [Some(memory), other, None, None];
                     }
                 }
             }

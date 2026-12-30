@@ -71,10 +71,7 @@ impl Channel for Shared {
         let words = words.clone();
         state.after_change(&self.world);
         let world = self.world.clone();
-        let other = Shared {
-            world,
-            process: other,
-        };
+        let other = other.map(|process| Shared { world, process });
         Some(SharedRing { words, other })
     }
 }
@@ -91,8 +88,8 @@ impl Words for RingWords {
 
 pub struct SharedRing {
     words: RingWords,
-    /// The process at the other end.
-    other: Shared,
+    /// The process at the other end, if that is another one.
+    other: Option<Shared>,
 }
 
 impl Words for SharedRing {
@@ -103,8 +100,10 @@ impl Words for SharedRing {
 
 impl Direct for SharedRing {
     fn wake(&self) {
-        self.other.state().woken.insert(self.other.process);
-        self.other.world.changed.notify_all();
+        if let Some(other) = &self.other {
+            other.state().woken.insert(other.process);
+            other.world.changed.notify_all();
+        }
     }
 
     fn leave(self) {}
