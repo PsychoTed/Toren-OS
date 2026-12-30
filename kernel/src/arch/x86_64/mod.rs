@@ -3,7 +3,7 @@
 mod apic;
 pub use apic::timer_calibration;
 #[cfg(feature = "selftest")]
-pub use apic::{set_test_source, test_cpuid_reference, test_timer_consensus, tsc_per_ms as apic_tsc_per_ms};
+pub use apic::{cores_behind, set_test_source, test_cpuid_reference, test_timer_consensus, tsc_per_ms as apic_tsc_per_ms};
 mod cmos;
 pub mod compat;
 pub mod context;
@@ -131,6 +131,12 @@ pub(super) fn dma_ready(_phys: u64, _len: u64) {}
 /// Sov tills nästa avbrott (tangent, timer). `sti; hlt` i följd är atomiskt:
 /// ett avbrott kan inte smita in mellan kontrollen och sömnen.
 pub fn wait_for_interrupt() {
+    if smp::clears_before_sleep() {
+        // No interrupt in between leaves anything new: one that comes now wakes the CPU from `hlt` at once.
+        // SAFETY: `hlt` below turns them on again.
+        unsafe { core::arch::asm!("cli", options(nomem, nostack)) };
+        cpu::clear_buffers();
+    }
     unsafe { core::arch::asm!("sti; hlt", options(nomem, nostack)) };
 }
 

@@ -844,6 +844,7 @@ impl Vm {
                 }
             }
             cpu.halted = false;
+            smp::before_guest();
             let exit = cpu.vcpu.run();
             smp::after_guest();
             let exit = match exit? {
