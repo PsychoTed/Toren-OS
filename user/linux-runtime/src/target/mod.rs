@@ -413,8 +413,11 @@ impl Runtime {
     }
 
     /// Say how a Windows program ended. Wine tells nobody, and one that shows no window leaves nothing else to go by.
+    /// In a terminal the user sees the program's own words, and no more than those.
     fn say_ended(&mut self, how: &str) {
-        if let Some(name) = wine::program_name(self.process.arguments()) {
+        if self.host.has_log()
+            && let Some(name) = wine::program_name(self.process.arguments())
+        {
             let text = format!("toren: {name} ended {how}\n");
             self.host.note(&text);
         }

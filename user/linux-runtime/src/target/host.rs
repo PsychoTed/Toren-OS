@@ -601,10 +601,16 @@ impl Toren {
         }
     }
 
+    /// Whether the desktop started the program: what it writes goes to its log, and nobody sees it.
+    pub fn has_log(&self) -> bool {
+        let open = self.capabilities.open;
+        open.is_some_and(|open| open.console.is_none())
+    }
+
     /// Say something about the program where what it writes itself goes.
     pub fn note(&mut self, text: &str) {
         let _ = debug_write(text);
-        if let Some(OpenCapabilities { console: None, .. }) = self.capabilities.open {
+        if self.has_log() {
             let _ = app::log(&mut self.shared, text);
         }
     }
