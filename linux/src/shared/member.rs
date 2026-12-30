@@ -40,7 +40,8 @@ pub trait Channel {
 
 /// One process's access to the memory of a pipe.
 pub trait Direct: Words {
-    /// The process at the other end sleeps, and has something to do now.
+    /// The process at the other end sleeps, and has something to do now. If that is this one, its host finds out by itself: it
+    /// looks at the threads that sleep after every call.
     fn wake(&self);
     /// The process does not use it any more. Dropping it is for copies of the process, which do not have the memory.
     fn leave(self);
@@ -88,7 +89,7 @@ pub struct Member<C: Channel> {
     states: BTreeMap<Pipe, PipeState>,
     /// Everything that waits in some of those, for the next reads.
     ahead: BTreeMap<Pipe, Vec<u8>>,
-    /// Pipes in memory that this process shares with one other. While one of them is active, nothing else here counts for
+    /// Pipes in memory that this process shares with one other, or has for itself. While one of them is active, nothing else here counts for
     /// it, and the group is not asked about it.
     direct: BTreeMap<Pipe, C::Direct>,
     /// What the group said of these last. `known` says whether they are still the same.
@@ -424,7 +425,14 @@ impl<C: Channel> Member<C> {
     /// program and of the process. `new` from
     /// [`Process::new_namespaces`](crate::Process::new_namespaces). After an error in starting it, call
     /// [`Member::undo_fork`].
-    pub fn fork(&mut self, holds: Vec<Hold>, new: Namespaces) -> Result<(u32, u32), HostError> {
+    ///
+    /// `folder` from [`Process::shares_folder`](crate::Process::shares_folder).
+    pub fn fork(
+        &mut self,
+        holds: Vec<Hold>,
+        new: Namespaces,
+        folder: bool,
+    ) -> Result<(u32, u32), HostError> {
         self.give_back_all();
         self.share_all();
         self.share_pipes();
@@ -433,6 +441,7 @@ impl<C: Channel> Member<C> {
             holds,
             first,
             network,
+            folder,
         })
     }
 
@@ -1381,6 +1390,10 @@ impl<C: Channel> Processes for Member<C> {
 
     fn new_session(&mut self) -> Result<(), HostError> {
         self.ask(&Call::NewSession)
+    }
+
+    fn sharers_are_confined(&mut self) -> bool {
+        self.ask(&Call::SharersAreConfined)
     }
 
     fn end_with_parent(&mut self, signal: u32) {

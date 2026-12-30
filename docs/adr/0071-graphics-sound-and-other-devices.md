@@ -1,6 +1,6 @@
 # ADR-0071: Graphics, sound and other devices: one way to lend a device, one service for each kind
 
-- **Status:** Decided (John, 2026-12-28), with [priority for sound](#measured-sound-on-the-gl753vd) added
+- **Status:** Decided (John, 2026-12-28), with [priority for sound](#measured-sound-on-the-gl753vd) added; [Programs that wait](#proposal-programs-that-wait) is a proposal
 - **Type:** Architecture, security boundary
 - **Supplements:** [ADR-0018](0018-realtime-and-audio.md), [ADR-0022](0022-driver-strategy.md), [ADR-0067](0067-lending-a-network-card-to-the-driver-vm.md)
 - **Date:** 2026-12-28
@@ -223,6 +223,51 @@ The misses that there were came in the first step of a busy run, while the rest 
 and knows no priorities, so with more threads than processors the sound can wait for a whole period. That this is the cause is likely, not proven.
 **So the kernel gives the sound guest and the audio service priority over ordinary threads.** It comes with step 3, with a limit, so that a guest that
 never rests cannot take a processor from everything else, and with the same measurement during startup.
+
+### Proposal: programs that wait
+
+**Status: Proposal.** The rest of this ADR is decided; this section is not until John has said so.
+
+With every core busy, a download from a cable fell to 0.1 MB/s (figures below). A packet passes the driver guest, `vm-host`, the network service and the
+program, and each of them slept until the next tick of a busy core, 10 ms at a time. The same holds for anything that several
+programs do together: a key press, a file, a window.
+
+Priority for the network, as sound has, was tried and rejected. Anybody on the network could then take time from the desktop, it did not
+help enough (the program that downloads waits as well), and it could disturb the sound.
+
+**Instead, a thread that has used less than 10 ms of the last 40 takes a core from one that has used more, when it wakes.** It holds for every thread
+and asks nobody for a right.
+
+- **Sound is still first.** Urgent threads are chosen before all others and take a core from light ones too.
+- **Who computes or polls is not light.** A thread that a tick finds after at least half a tick without a pause, or that gives its core away with `yield`,
+  is an ordinary one for 40 ms. Without this, a program with two threads that take turns took 1.8 times as long on a computer with one core.
+- **Nobody can take whole cores.** A core gives light threads at most 20 ms of each 40 before others, however many they are. That also bounds a flood from the
+  network.
+- **The rules for a core's two threads (ADR-0075) are unchanged**: they are applied to what was chosen.
+
+Measured in QEMU with its clock tied to the number of instructions, one 1 MB download at a time, with programs that only compute on every core. The driver
+guest and the emulated card are the same in both. Not measured on a real computer.
+
+| | before | after |
+|---|---|---|
+| 2 cores, idle (8 MB, one run before, four after) | 9.8 MB/s | 6.7, 10.7, 11.2 and 11.8 MB/s |
+| 2 cores, both busy | 0.10 MB/s | 2.3 to 2.8 MB/s |
+| 2 cores with 2 threads each, idle (8 MB) | 7.9 to 8.3 MB/s | 7.9 to 8.6 MB/s |
+| 2 cores with 2 threads each, all busy | 0.28 to 0.30 MB/s | 1.8 to 2.1 MB/s |
+| Sound during a download, 2 cores, both busy, 5 ms periods | 246 missed, 1728 played; 214 missed, 1874 played | 97, 117 and 153 missed, 2400 played |
+| Sound during a download, 2 cores, otherwise idle, 5 ms periods | 69, 104 and 123 missed, 2400 played | 128 missed, 2400 played |
+
+What it costs, in the same way on 4 cores:
+
+| | before | after |
+|---|---|---|
+| A call between two programs on one core, and back | 17 µs | 18 µs |
+| There and back between two threads of a Linux program | 32.5 µs | 32.5 µs |
+| A Linux program looks a file up | 95.8 µs | 95.7 µs |
+| 3 threads compute, a 4th looks 200 files up | 111 to 112 ms | 111 ms |
+| A program that computes on all 4 threads of 2 cores (sorting) | 4242 rounds/s | 4238 rounds/s |
+
+The emulated sound guest misses periods even alone, so only the comparison says anything.
 
 ## Alternatives considered
 

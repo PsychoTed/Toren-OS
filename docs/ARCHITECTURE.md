@@ -160,6 +160,11 @@ when a single lock becomes a bottleneck.
 wakes it takes a core from an ordinary thread at once instead of at the next tick. Each may do so for 10 ms of every 40
 (counted when it is switched and at each tick), and is an ordinary thread for the rest of them, so a guest that never rests cannot
 take a core from everybody else. Only the kernel makes a thread urgent. The self-test `urgent_threads` measures both, with every core busy.
+* **Light threads** ([ADR-0071](adr/0071-graphics-sound-and-other-devices.md), "Proposal: programs that wait"): a thread that has
+used less than 10 ms of the last 40 mostly waits for something. When it wakes and no core is idle, it takes the core of a thread that
+has used more, instead of waiting for that core's next tick. This is no privilege: every thread is light until it has used its part, has
+computed for half a tick without a pause or polls with `yield`, and each core gives light threads at most half of its time before others, so a flood of small work cannot shut out a program that computes. Urgent threads
+still go first and can take the core of a light one. The self-test `urgent_threads` measures this too.
 * **Real-time (goal,** [**ADR-0018**](adr/0018-realtime-and-audio.md)**):** apart from that the scheduler lacks priorities today,
 but shall gain classes (time-sharing, real-time with fixed priority as a capability and ceiling limit,
 later reservation per period), priority inheritance, high-resolution one-shot timers, affinity
@@ -169,8 +174,8 @@ unbounded length. Latency is measured in worst case and jitter, not only average
 not lock the 100 Hz tick or the 10 ms resolution into any interface.
 * **Wake-up IPI (DOS-039):** `sched::wake` that makes a blocked thread ready sends a reschedule IPI
 (vector 0xF1) to an idle core that may run it (its pinned core, or any idle core), so the thread runs at
-once instead of at that core's next tick (up to 10 ms). A busy core takes it at its next tick, as before
-(round robin). Found by the IPC round-trip measurement: across cores a call took exactly one tick. A core
+once instead of at that core's next tick (up to 10 ms). A busy core takes it at its next tick
+(round robin), unless it is urgent or light. Found by the IPC round-trip measurement: across cores a call took exactly one tick. A core
 that is idle when a device interrupts it looks for ready threads itself after the handler (DOS-243).
 * **TLB shootdown:** when a mapping is removed on one core, the others receive an IPI (vector 0xF0) and
 flush the address from their TLB before `unmap` returns. `unmap\_range` removes an entire range
@@ -404,6 +409,13 @@ of MDS_NO. Toren clears on every user return on affected CPUs, since user-space
 drivers can access MMIO. AMD and Hygon do not use these Intel buffer-clearing
 mechanisms, though the processors from Zen 3 on would need `VERW` too (TSA, DOS-304). Selection depends on the CPU and microcode exposing the features.
 This does not cover retpoline or CET.
+
+### The kernel against Spectre v2 (DOS-303)
+
+A program can teach the processor where the kernel's indirect jumps go. Processors with enhanced (Intel) or automatic (AMD) IBRS prevent it once a bit is set at start. Older ones with IBRS
+must be told at each way into the kernel, and told off on the way out, which about doubles the cost of a system call. There it is done
+for Linux and Windows programs and virtual machines, unless the user chooses more or less with `branches=`. While the barrier between programs is off it is done for all.
+`switch_user_domain` decides when a CPU changes program, after the barrier. [ADR-0076](adr/0076-foreign-code-is-marked-by-toren.md) has the rules, what is not covered, and what it costs. `security` shows the state.
 
 ### The two threads of a core (SMT, DOS-267)
 

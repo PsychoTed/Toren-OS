@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Memory that two programs' processes share for a pipe between them, so that the service has nothing to do with what they
+//! Memory that two programs' processes share for a pipe between them, or that one has for a pipe to itself, so that the service has nothing to do with what they
 //! say there (ADR-0069). The service has it too, and can take it back at any time.
 
 use super::PAGE;
@@ -110,19 +110,16 @@ impl Drop for Memory {
 /// A program's side.
 pub struct Shared {
     place: Place,
-    /// Of the process at the other end.
-    other: Notification,
+    /// Of the process at the other end, if that is another one.
+    other: Option<Notification>,
 }
 
 impl Shared {
     /// With the capabilities from the service.
-    pub fn new(memory: OwnedHandle, other: OwnedHandle) -> Option<Shared> {
+    pub fn new(memory: OwnedHandle, other: Option<OwnedHandle>) -> Option<Shared> {
         let place = Place::map(memory.handle())?;
-        let other = core::mem::ManuallyDrop::new(other);
-        Some(Shared {
-            place,
-            other: Notification(other.handle()),
-        })
+        let other = other.map(|other| Notification(core::mem::ManuallyDrop::new(other).handle()));
+        Some(Shared { place, other })
     }
 }
 
@@ -135,11 +132,15 @@ impl Words for Shared {
 impl Direct for Shared {
     fn wake(&self) {
         // If it is gone, the service closes the pipe.
-        let _ = self.other.signal(DIRECT_NEWS);
+        if let Some(other) = self.other {
+            let _ = other.signal(DIRECT_NEWS);
+        }
     }
 
     fn leave(self) {
         self.place.unmap();
-        let _ = self.other.0.close();
+        if let Some(other) = self.other {
+            let _ = other.0.close();
+        }
     }
 }

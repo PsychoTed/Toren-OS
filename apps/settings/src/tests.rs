@@ -1330,7 +1330,8 @@ fn wish(change: impl Fn(&mut (Threads, Barrier, NetworkCards))) -> logs::Request
     logs::Request::Protection(wish.0, wish.1, wish.2)
 }
 
-const SAVED: &str = "Saved. It applies from the next start.";
+const SAVED: &str = "Saved. It applies now.";
+const SAVED_LATER: &str = "Saved. It applies from the next start.";
 const NOT_SAVED: &str = "The choice could not be saved. Try again.";
 const ASKS: &str = "Press Ctrl+Alt+Del and allow it there";
 
@@ -1349,8 +1350,13 @@ fn the_network_switch_shows_what_is_saved() {
     let ask = |cards| [wish(|wish| wish.2 = cards)];
     assert_eq!(page.jobs(), ask(NetworkCards::Shielded));
     page.save(shielded);
-    let status = page.answer(Some(Answer::Protection(Protected::Saved)));
-    assert_eq!(status, SAVED);
+    assert_eq!(page.answer(Some(Answer::Protection(Protected::Saved))), "");
+    assert_eq!(page.jobs(), [logs::Request::Security]);
+    // The kernel looks at the network cards only when it starts.
+    assert_eq!(
+        page.answer(Some(Answer::Security(Some(TWO_THREADS)))),
+        SAVED_LATER
+    );
     assert_eq!(page.switch().checked, Some(false));
 
     page.press();
@@ -1365,7 +1371,10 @@ fn the_network_switch_shows_what_is_saved() {
     assert!(status.starts_with(ASKS), "{status}");
     assert_eq!(page.switch().checked, Some(false));
     page.save(NEW);
-    assert_eq!(page.wait(2), SAVED);
+    page.jobs();
+    page.wait(2);
+    assert_eq!(page.jobs(), [logs::Request::Security]);
+    assert_eq!(page.answer(Some(Answer::Security(None))), SAVED_LATER);
     assert_eq!(page.switch().checked, Some(true));
 }
 
@@ -1387,10 +1396,14 @@ fn without_a_place_to_save_it_nothing_can_be_chosen() {
 
 const TWO_THREADS: u32 = security::BOTH_THREADS_WORK
     | security::THREADS_KNOWN
+    | security::GUARDED
     | security::CAN_KEEP_APART
-    | security::HAS_BARRIER;
+    | security::HAS_BARRIER
+    | security::BARRIER_USED;
 /// An older Intel processor.
-const LEAKS: u32 = security::ONE_THREAD_WORKS
+const LEAKS: u32 = security::BOTH_THREADS_WORK
+    | security::GUARDED
+    | security::BARRIER_USED
     | security::THREADS_KNOWN
     | security::THREADS_LEAK
     | security::CAN_KEEP_APART
@@ -1460,10 +1473,56 @@ fn a_level_sets_every_choice_and_less_protection_waits_for_the_user() {
             barrier: Barrier::On,
             cards: NetworkCards::Shielded,
         });
-        let saved = page.answer(Some(Answer::Protection(Protected::Saved)));
-        assert_eq!(saved, SAVED);
+        page.answer(Some(Answer::Protection(Protected::Saved)));
+        assert_eq!(page.jobs(), [logs::Request::Security]);
+        let one = facts & !(security::BOTH_THREADS_WORK | security::GUARDED);
+        let status = page.answer(Some(Answer::Security(Some(
+            one | security::ONE_THREAD_WORKS,
+        ))));
+        assert!(
+            status.starts_with("Saved. The choice of network cards applies from the next start")
+        );
         assert_eq!(page.chosen(), ["Locked"]);
         assert!(!page.says("Undo"));
+    }
+}
+
+#[test]
+fn what_is_saved_applies_now_only_if_the_kernel_says_so() {
+    use logs::{Answer, Protected};
+    let guard = TWO_THREADS;
+    let shared = guard & !security::GUARDED;
+    let apart = shared | security::KEPT_APART;
+    let one = shared & !security::BOTH_THREADS_WORK | security::ONE_THREAD_WORKS;
+    let none = one & !security::ONE_THREAD_WORKS;
+    for (name, threads, holds) in [
+        ("One at a time", Threads::One, one),
+        ("Kept apart", Threads::Apart, apart),
+        ("Shared", Threads::Shared, shared),
+    ] {
+        for facts in [
+            guard,
+            shared,
+            apart,
+            one,
+            none,
+            holds & !security::BARRIER_USED,
+        ] {
+            let mut page = ProtectionPage::security(guard);
+            page.click("Own choices");
+            page.click(name);
+            page.click("Save");
+            page.jobs();
+            page.save(Protections { threads, ..NEW });
+            page.answer(Some(Answer::Protection(Protected::Saved)));
+            let status = page.answer(Some(Answer::Security(Some(facts))));
+            let now = facts == holds || facts == none;
+            assert_eq!(
+                status,
+                if now { SAVED } else { SAVED_LATER },
+                "{name} {facts:x}"
+            );
+        }
     }
 }
 
@@ -1517,6 +1576,11 @@ fn only_what_matters_on_this_computer_shows() {
     page.click("Always on");
     assert!(page.says("Meltdown"));
     page.click("Back");
+    page.click("Not protected yet");
+    // Programs share a core at the recommended level, but not where the user has all but one thread rest.
+    assert!(page.says("Two threads in one core"));
+    let one = LEAKS & !(security::BOTH_THREADS_WORK | security::GUARDED);
+    let mut page = ProtectionPage::security(one | security::ONE_THREAD_WORKS);
     page.click("Not protected yet");
     assert!(!page.says("Two threads in one core"));
 }

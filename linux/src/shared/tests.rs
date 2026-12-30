@@ -47,7 +47,7 @@ thread_local! {
 }
 
 /// The memory of a pipe, and the process at the other end.
-struct NearRing(RingWords, u32);
+struct NearRing(RingWords, Option<u32>);
 
 impl Words for NearRing {
     fn words(&self) -> &[AtomicU64; WORDS] {
@@ -57,7 +57,7 @@ impl Words for NearRing {
 
 impl Direct for NearRing {
     fn wake(&self) {
-        WOKEN.with_borrow_mut(|woken| woken.insert(self.1));
+        WOKEN.with_borrow_mut(|woken| woken.extend(self.1));
     }
 
     fn leave(self) {}
@@ -74,7 +74,9 @@ fn a_greedy_program() {
     let near = group();
     near.0.borrow_mut().set_capabilities(100);
     let mut parent = Member::new(near.clone(), PID);
-    let (pid, process) = parent.fork(Vec::new(), Namespaces::default()).unwrap();
+    let (pid, process) = parent
+        .fork(Vec::new(), Namespaces::default(), false)
+        .unwrap();
     let mut child = Member::new(Near(near.0.clone(), process), pid);
     let take_all = |member: &mut Member<Near>| {
         let take = || {
@@ -106,16 +108,20 @@ fn a_greedy_program() {
     assert!(near.0.borrow_mut().create_window_file(b"keys\0").is_ok());
     // When both have what they can get, there is still room for new processes, but not without end.
     take_all(&mut parent);
-    let started = core::iter::repeat_with(|| parent.fork(Vec::new(), Namespaces::default()))
+    let started = core::iter::repeat_with(|| parent.fork(Vec::new(), Namespaces::default(), false))
         .take_while(Result::is_ok);
     assert_eq!(started.count(), 10);
     assert_eq!(
-        parent.fork(Vec::new(), Namespaces::default()),
+        parent.fork(Vec::new(), Namespaces::default(), false),
         Err(HostError::NoMemory)
     );
     // What the greedy one had is free when it ends.
     near.0.borrow_mut().process_ended(process);
-    assert!(parent.fork(Vec::new(), Namespaces::default()).is_ok());
+    assert!(
+        parent
+            .fork(Vec::new(), Namespaces::default(), false)
+            .is_ok()
+    );
     assert!(!take_all(&mut parent).is_empty());
 }
 
@@ -124,7 +130,9 @@ fn a_greedy_program() {
 fn a_child_that_is_taken_back() {
     let near = group();
     let mut parent = Member::new(near.clone(), PID);
-    let (pid, process) = parent.fork(Vec::new(), Namespaces::default()).unwrap();
+    let (pid, process) = parent
+        .fork(Vec::new(), Namespaces::default(), false)
+        .unwrap();
     let mut child = Member::new(Near(near.0.clone(), process), pid);
     let lock = |start| Lock {
         owner: LockOwner::Program,
@@ -161,7 +169,7 @@ fn a_process_that_dies() {
     // Like the library before `fork`, for one end of the pipe.
     let holds = vec![Hold::End(pipe, End::Write)];
     Pipes::hold(&mut parent, pipe, End::Write);
-    let (pid, process) = parent.fork(holds, Namespaces::default()).unwrap();
+    let (pid, process) = parent.fork(holds, Namespaces::default(), false).unwrap();
     Pipes::release(&mut parent, pipe, End::Write);
 
     let mut child = Member::new(Near(near.0.clone(), process), pid);
@@ -235,7 +243,7 @@ fn questions() {
     let [a, b] = [(); 2].map(|()| Pipes::create(&mut parent, Flow::Bytes).unwrap());
     let holds = vec![Hold::End(a, End::Write)];
     Pipes::hold(&mut parent, a, End::Write);
-    let (pid, process) = parent.fork(holds, Namespaces::default()).unwrap();
+    let (pid, process) = parent.fork(holds, Namespaces::default(), false).unwrap();
     let mut child = Member::new(Near(near.0.clone(), process), pid);
     let sources = [
         Source::PipeReadable(a),
@@ -324,7 +332,7 @@ fn flags_without_a_question() {
     let open = parent.open(raw::O_RDWR, None);
     (0..2).for_each(|_| parent.hold_open(open));
     let holds = vec![Hold::Open(open)];
-    let (pid, process) = parent.fork(holds, Namespaces::default()).unwrap();
+    let (pid, process) = parent.fork(holds, Namespaces::default(), false).unwrap();
     let mut child = Member::new(Near(near.0.clone(), process), pid);
     let questions = |parent: &mut Member<Counts>| {
         asked.set(0);
@@ -388,7 +396,11 @@ fn states_without_a_question() {
     let mut server = Member::new(Counts(near.clone(), asked.clone()), PID);
     let pipe = Pipes::create(&mut server, Flow::Bytes).unwrap();
     let (pid, process) = server
-        .fork(vec![Hold::End(pipe, End::Write)], Namespaces::default())
+        .fork(
+            vec![Hold::End(pipe, End::Write)],
+            Namespaces::default(),
+            false,
+        )
         .unwrap();
     let mut client = Member::new(Near(near.0.clone(), process), pid);
     near.0.borrow_mut().never_busy(pipe);
@@ -458,7 +470,7 @@ fn reads_without_a_question() {
     let to = Pipes::create(&mut server, Flow::Bytes).unwrap();
     let back = Pipes::create(&mut server, Flow::Bytes).unwrap();
     let holds = vec![Hold::End(to, End::Write), Hold::End(back, End::Read)];
-    let (pid, process) = server.fork(holds, Namespaces::default()).unwrap();
+    let (pid, process) = server.fork(holds, Namespaces::default(), false).unwrap();
     let questions = Rc::new(Cell::new(0));
     let there = Near(near.0.clone(), process);
     let mut client = Member::new(Counts(there, questions.clone()), pid);
@@ -516,7 +528,7 @@ fn reads_without_a_question() {
     assert_eq!(read(&mut server, to, 1), Some(b"a".to_vec()));
     Pipes::hold(&mut server, to, End::Read);
     let holds = vec![Hold::End(to, End::Read)];
-    let (pid, process) = server.fork(holds, Namespaces::default()).unwrap();
+    let (pid, process) = server.fork(holds, Namespaces::default(), false).unwrap();
     let mut child = Member::new(Counts(Near(near.0.clone(), process), asked), pid);
     assert_eq!(read(&mut child, to, 2), Some(b"bc".to_vec()));
     assert_eq!(read(&mut server, to, 9), Some(b"d".to_vec()));
@@ -536,7 +548,7 @@ fn reader_and_writer(near: &Near) -> (Member<Near>, Member<Near>, Pipe) {
     let mut reader = Member::new(near.clone(), PID);
     let pipe = Pipes::create(&mut reader, Flow::Bytes).unwrap();
     let holds = vec![Hold::End(pipe, End::Write)];
-    let (pid, process) = reader.fork(holds, Namespaces::default()).unwrap();
+    let (pid, process) = reader.fork(holds, Namespaces::default(), false).unwrap();
     let writer = Member::new(Near(near.0.clone(), process), pid);
     (reader, writer, pipe)
 }
@@ -552,7 +564,7 @@ fn talking_without_the_group() {
     let door = server.bind(Address::Name(b"x".to_vec()), Flow::Bytes);
     let door = door.unwrap();
     let holds = vec![Hold::End(to, End::Write), Hold::End(back, End::Read)];
-    let (pid, process) = server.fork(holds, Namespaces::default()).unwrap();
+    let (pid, process) = server.fork(holds, Namespaces::default(), false).unwrap();
     let there = Near(near.0.clone(), process);
     let mut client = Member::new(Counts(there, asked.clone()), pid);
     let news = |member: &mut Member<Counts>, number| {
@@ -606,6 +618,132 @@ fn talking_without_the_group() {
     );
 }
 
+/// A program whose threads wake each other through a pipe. After a while the group is not asked for that, and a child that gets
+/// the ends finds all of it.
+#[test]
+fn talking_to_itself() {
+    let near = group();
+    let asked = Rc::new(Cell::new(0));
+    let mut member = Member::new(Counts(near.clone(), asked.clone()), PID);
+    let pipe = Pipes::create(&mut member, Flow::Bytes).unwrap();
+    let mut buf = [0; 9];
+    for round in 0..50 {
+        asked.set(0);
+        let seen = Pipes::look(&mut member, &[(pipe, End::Read)], &[], &[]).pipes[0];
+        let quiet = Source::PipeChanged(pipe, End::Read, seen.reader_changes);
+        // One thread sleeps, and another one writes. Then the host looks for the first.
+        member.look(&[quiet]);
+        assert!(!member.is_ready(quiet));
+        assert!(matches!(member.read(pipe, &mut buf), Ok(None)));
+        assert_eq!(member.write(pipe, b"wake", &mut Vec::new()), Ok(Some(4)));
+        assert!(!member.has_news() || round < 40);
+        member.look(&[quiet]);
+        assert!(member.is_ready(quiet));
+        let read = member.read(pipe, &mut buf).unwrap().unwrap();
+        assert_eq!(&buf[..read.bytes], b"wake");
+        if round > 36 {
+            assert_eq!(asked.get(), 0, "in round {round}");
+            assert!(near.0.borrow().is_direct(pipe));
+            // It need not wake itself.
+            assert!(WOKEN.with_borrow(|woken| !woken.contains(&0)));
+        }
+    }
+    member.write(pipe, b"left", &mut Vec::new()).unwrap();
+    let holds = vec![Hold::End(pipe, End::Read)];
+    let (pid, process) = member.fork(holds, Namespaces::default(), false).unwrap();
+    assert!(near.0.borrow().direct_is_empty());
+    let mut child = Member::new(Near(near.0.clone(), process), pid);
+    let read = child.read(pipe, &mut buf).unwrap().unwrap();
+    assert_eq!(&buf[..read.bytes], b"left");
+}
+
+proptest! {
+    /// The same process writes and reads, in memory of its own, through the group, and on the way between. Nothing is lost, and
+    /// after every call it knows whether a thread that sleeps can go on.
+    #[test]
+    fn a_pipe_inside_one_process(steps in proptest::collection::vec((0..12u8, 1..200usize), 0..150)) {
+        let near = group();
+        let mut member = Member::new(near.clone(), PID);
+        let pipe = Pipes::create(&mut member, Flow::Bytes).unwrap();
+        let mut there: VecDeque<u8> = VecDeque::new();
+        let mut next = 0u8;
+        for (what, len) in steps {
+            let len = if len > 190 { len * 97 } else { len };
+            let seen = Pipes::look(&mut member, &[(pipe, End::Read)], &[], &[]).pipes[0];
+            let changed = Source::PipeChanged(pipe, End::Read, seen.reader_changes);
+            let sources = [changed, Source::PipeReadable(pipe), Source::PipeWritable(pipe)];
+            member.look(&sources);
+            let mut wrote = false;
+            match what {
+                0..5 => {
+                    let data: Vec<u8> = (0..len).map(|i| next.wrapping_add(i as u8)).collect();
+                    if let Some(n) = member.write(pipe, &data, &mut Vec::new()).unwrap() {
+                        next = next.wrapping_add(n as u8);
+                        there.extend(&data[..n]);
+                        wrote = true;
+                    }
+                }
+                5..9 => {
+                    let mut buf = vec![0; len];
+                    let n = member.read(pipe, &mut buf).unwrap().map_or(0, |read| read.bytes);
+                    prop_assert_eq!(n == 0, there.is_empty());
+                    let expected: Vec<u8> = there.drain(..n).collect();
+                    prop_assert_eq!(&buf[..n], &expected[..]);
+                }
+                9 | 10 => near.0.borrow_mut().make_busy(pipe),
+                _ => {
+                    let end = if len % 2 == 0 { End::Read } else { End::Write };
+                    Pipes::hold(&mut member, pipe, end);
+                    Pipes::release(&mut member, pipe, end);
+                }
+            }
+            if near.0.borrow_mut().woken().contains(&0) {
+                member.woken();
+            }
+            member.look(&sources);
+            let expected = [wrote, !there.is_empty(), there.len() + 4096 <= 65536];
+            let ready = member.are_ready(&sources);
+            // Only a write changes the pipe for the end that reads. Looking again without a reason is allowed.
+            prop_assert!(ready[0] || !expected[0]);
+            prop_assert_eq!(&ready[1..], &expected[1..]);
+        }
+        near.0.borrow_mut().process_ended(0);
+        prop_assert!(near.0.borrow().pipes_are_empty() && near.0.borrow().direct_is_empty());
+    }
+}
+
+/// Firefox sends an open file among a hundred other messages, and that ends the memory each time.
+#[test]
+fn memory_that_was_used_much_is_there_again_soon() {
+    let near = group();
+    let (mut reader, mut writer, pipe) = reader_and_writer(&near);
+    let mut buf = [0; 1000];
+    let mut messages = |count: usize, until_direct: bool| {
+        for n in 0..count {
+            if until_direct && near.0.borrow().is_direct(pipe) {
+                return n;
+            }
+            writer.write(pipe, &[7; 1000], &mut Vec::new()).unwrap();
+            reader.state(pipe);
+            assert_eq!(reader.read(pipe, &mut buf).unwrap().unwrap().bytes, 1000);
+        }
+        count
+    };
+    for _ in 0..5 {
+        assert!(messages(1000, true) < 40);
+        messages(20, false);
+        near.0.borrow_mut().close_direct(pipe);
+    }
+    // Little went through it, so it takes longer each time.
+    let mut last = 0;
+    for _ in 0..4 {
+        let n = messages(10_000, true);
+        assert!(n > 2 * last && n < 10_000);
+        last = n;
+        near.0.borrow_mut().close_direct(pipe);
+    }
+}
+
 /// Whoever writes nonsense in the memory of a pipe has nonsense in the pipe, and nothing else happens.
 #[test]
 fn nonsense_in_the_memory() {
@@ -624,7 +762,7 @@ fn nonsense_in_the_memory() {
             let (words, other) = group.join(0, pipe).unwrap();
             (words.clone(), other)
         };
-        assert_eq!(other, 1);
+        assert_eq!(other, Some(1));
         words.0[word].store(value, core::sync::atomic::Ordering::SeqCst);
         let mut buf = vec![0; 99_999];
         for member in [&mut reader, &mut writer] {
@@ -782,7 +920,7 @@ proptest! {
             let ends = [End::Read, End::Write];
             ends.iter().for_each(|end| Pipes::hold(&mut members[0], pipe, *end));
             let holds = ends.map(|end| Hold::End(pipe, end)).to_vec();
-            let (pid, process) = members[0].fork(holds, Namespaces::default()).unwrap();
+            let (pid, process) = members[0].fork(holds, Namespaces::default(), false).unwrap();
             members.push(Member::new(Near(near.0.clone(), process), pid));
         }
         let (mut reads, mut writes) = ([true; 3], [true; 3]);
@@ -860,7 +998,7 @@ proptest! {
                     reads[who] = false;
                     Pipes::hold(member, socket, End::Read);
                     let holds = vec![Hold::End(socket, End::Read)];
-                    let (pid, process) = member.fork(holds, Namespaces::default()).unwrap();
+                    let (pid, process) = member.fork(holds, Namespaces::default(), false).unwrap();
                     let mut new = Member::new(Near(near.0.clone(), process), pid);
                     let passed = new.read(socket, &mut [0]).unwrap().unwrap().passed;
                     prop_assert_eq!(passed.len(), 1);
@@ -909,7 +1047,7 @@ fn a_child_that_is_not_started() {
     let open = parent.open(0, None);
     parent.hold_open(open);
     let (child, process) = parent
-        .fork(vec![Hold::Open(open)], Namespaces::default())
+        .fork(vec![Hold::Open(open)], Namespaces::default(), false)
         .unwrap();
     assert_eq!(
         (near.0.borrow().holds(0), near.0.borrow().holds(process)),
@@ -955,7 +1093,7 @@ fn positions() {
 
     parent.hold_open(kept);
     let (pid, process) = parent
-        .fork(vec![Hold::Open(kept)], Namespaces::default())
+        .fork(vec![Hold::Open(kept)], Namespaces::default(), false)
         .unwrap();
     assert_eq!(shared(kept), 6);
     let mut child = Member::new(Near(near.0.clone(), process), pid);
@@ -981,7 +1119,7 @@ fn names_in_another_network() {
         ..Namespaces::default()
     };
     let fork = |of: &mut Member<Near>, new| {
-        let (pid, process) = of.fork(Vec::new(), new).unwrap();
+        let (pid, process) = of.fork(Vec::new(), new, false).unwrap();
         Member::new(Near(near.0.clone(), process), pid)
     };
     let mut inside = fork(&mut parent, network);
@@ -1012,7 +1150,9 @@ fn what_belongs_to_others() {
     let listener = parent
         .bind(Address::Name(b"x".into()), Flow::Bytes)
         .unwrap();
-    let (pid, process) = parent.fork(Vec::new(), Namespaces::default()).unwrap();
+    let (pid, process) = parent
+        .fork(Vec::new(), Namespaces::default(), false)
+        .unwrap();
     let peer = Peer::default();
     for call in [
         Call::Hold(Hold::End(pipe, End::Read)),
@@ -1034,6 +1174,7 @@ fn what_belongs_to_others() {
             holds: vec![Hold::Open(open)],
             first: false,
             network: false,
+            folder: false,
         },
         Call::UndoFork { child: pid },
     ] {
@@ -1466,6 +1607,7 @@ fn call() -> impl Strategy<Value = Call<'static>> {
         prop::collection::vec(hold(), 0..3).prop_map(|holds| Call::Fork {
             first: holds.len() == 1,
             network: holds.is_empty(),
+            folder: holds.len() == 2,
             holds,
         }),
         prop::collection::vec(hold(), 0..3).prop_map(|holds| Call::MoveOut { holds }),
@@ -1642,12 +1784,11 @@ proptest! {
             .browser
             .fork(
                 vec![Hold::End(grant_pipe, End::Read), Hold::End(smuggle_pipe, End::Write)],
-                Namespaces::default(),
-            )
+                Namespaces::default(), false)
             .unwrap();
         let (pid_b, proc_b) = scene
             .browser
-            .fork(vec![Hold::End(smuggle_pipe, End::Read)], Namespaces::default())
+            .fork(vec![Hold::End(smuggle_pipe, End::Read)], Namespaces::default(), false)
             .unwrap();
         scene.browser.flush();
         for (pid, process) in [(pid_a, proc_a), (pid_b, proc_b)] {
@@ -1725,7 +1866,10 @@ fn confined_with_a_pipe(scene: &mut Scene) -> (u32, u32) {
         Pipes::hold(&mut scene.browser, pipe, end);
     }
     let ends = vec![Hold::End(pipe, End::Read), Hold::End(pipe, End::Write)];
-    let (pid, process) = scene.browser.fork(ends, Namespaces::default()).unwrap();
+    let (pid, process) = scene
+        .browser
+        .fork(ends, Namespaces::default(), false)
+        .unwrap();
     scene.browser.flush();
     scene
         .near
@@ -1747,7 +1891,10 @@ fn a_released_hold_cannot_be_retaken() {
         Pipes::hold(&mut scene.browser, pipe, end);
     }
     let ends = vec![Hold::End(pipe, End::Read), Hold::End(pipe, End::Write)];
-    let (pid, process) = scene.browser.fork(ends, Namespaces::default()).unwrap();
+    let (pid, process) = scene
+        .browser
+        .fork(ends, Namespaces::default(), false)
+        .unwrap();
     (scene.pid, scene.process) = (pid, process);
     assert_eq!(
         scene.ask(process, pid, &Call::Confine { files: Vec::new() }),
@@ -1792,7 +1939,7 @@ fn pseudoterminals() {
     let pair = screen.create_pair().unwrap();
     assert_eq!(screen.open_pair(pair, false), Err(HostError::Io));
     screen.change_pair(pair, PairChange::Locked(false));
-    let (pid, process) = screen.fork(vec![], Namespaces::default()).unwrap();
+    let (pid, process) = screen.fork(vec![], Namespaces::default(), false).unwrap();
     let mut shell = Member::new(Near(near.0.clone(), process), pid);
     let mut bad = Vec::new();
     1000_u32.put(&mut bad);
@@ -1855,7 +2002,7 @@ fn watched_files() {
     program.flush();
     assert_eq!(asked.get(), before);
 
-    let (pid, process) = program.fork(vec![], Namespaces::default()).unwrap();
+    let (pid, process) = program.fork(vec![], Namespaces::default(), false).unwrap();
     let mut other = Member::new(Near(near.0.clone(), process), pid);
     let watcher = other.create_watcher().unwrap();
     assert_eq!(other.watch(watcher, root, raw::IN_ALL_EVENTS), Ok(1));
@@ -1926,7 +2073,9 @@ fn a_child_has_its_parents_name() {
         name: name.clone(),
         ..About::default()
     });
-    let (pid, _) = parent.fork(Vec::new(), Namespaces::default()).unwrap();
+    let (pid, _) = parent
+        .fork(Vec::new(), Namespaces::default(), false)
+        .unwrap();
     assert_eq!(parent.known(pid).unwrap().about.name, name);
 }
 
@@ -1935,7 +2084,9 @@ fn a_child_has_its_parents_name() {
 fn programs_as_files() {
     let near = group();
     let mut parent = Member::new(near.clone(), PID);
-    let (pid, process) = parent.fork(Vec::new(), Namespaces::default()).unwrap();
+    let (pid, process) = parent
+        .fork(Vec::new(), Namespaces::default(), false)
+        .unwrap();
     let mut child = Member::new(Near(near.0.clone(), process), pid);
     let about = About {
         name: b"a name that is too long".into(),
@@ -2114,7 +2265,9 @@ impl Scene {
             .unwrap();
         browser.listen(listener, 5, Peer::default());
         let pipe = Pipes::create(&mut browser, Flow::Bytes).unwrap();
-        let (pid, process) = browser.fork(Vec::new(), Namespaces::default()).unwrap();
+        let (pid, process) = browser
+            .fork(Vec::new(), Namespaces::default(), false)
+            .unwrap();
         browser.flush();
         let confine = Call::Confine { files: Vec::new() };
         let mut group = near.0.borrow_mut();
@@ -2398,7 +2551,10 @@ fn files_sent_to_a_confined_process() {
         Pipes::hold(&mut scene.browser, pipe, end);
     }
     let ends = vec![Hold::End(pipe, End::Read), Hold::End(pipe, End::Write)];
-    let (pid, process) = scene.browser.fork(ends, Namespaces::default()).unwrap();
+    let (pid, process) = scene
+        .browser
+        .fork(ends, Namespaces::default(), false)
+        .unwrap();
     (scene.pid, scene.process) = (pid, process);
     let nothing = Call::Confine { files: Vec::new() };
     assert_eq!(scene.ask(process, pid, &nothing), Some(vec![]));
@@ -2484,6 +2640,7 @@ fn files_sent_to_a_confined_process() {
                     holds,
                     first: false,
                     network: false,
+                    folder: false,
                 },
             )
             .unwrap();
@@ -2544,7 +2701,9 @@ fn with_folders() -> [Member<Near>; 2] {
     let near = Near(Rc::new(RefCell::new(Group::new(disk, 7, 0))), 0);
     let mut first = Member::new(near.clone(), 7);
     near.0.borrow_mut().set_clock(|| 5);
-    let (pid, process) = first.fork(Vec::new(), Namespaces::default()).unwrap();
+    let (pid, process) = first
+        .fork(Vec::new(), Namespaces::default(), false)
+        .unwrap();
     let second = Member::new(Near(near.0.clone(), process), pid);
     [first, second]
 }

@@ -140,7 +140,7 @@ fn start_module(name: &str, terminal: &crate::mm::tryarc::TryArc<Terminal>, wind
     let mut grants = alloc::vec::Vec::new();
     let info = crate::sysinfo::SystemInfoCap::create().ok_or(Error::NoMemory)?;
     let launcher = crate::launcher::LauncherCap::create().ok_or(Error::NoMemory)?;
-    grants.try_reserve_exact(15).map_err(|_| Error::NoMemory)?;
+    grants.try_reserve_exact(16).map_err(|_| Error::NoMemory)?;
     grants.push(Grant { name: "console", object: Object::Console(terminal.clone()), rights: rights::READ | rights::WRITE, under: None, flags: flags::TRANSFERABLE });
     grants.push(Grant { name: "spawner", object: Object::Spawner(spawner), rights: rights::SEND, under: None, flags: 0 });
     grants.push(Grant { name: crate::power::CAP, object: Object::Power(power), rights: rights::SEND, under: None, flags: 0 });
@@ -178,7 +178,7 @@ fn start_module(name: &str, terminal: &crate::mm::tryarc::TryArc<Terminal>, wind
         grants.extend(crate::virtual_guest::host::wifi_grant());
     }
     #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
-    grants.extend(crate::virtual_guest::host::sound_grant());
+    grants.extend(crate::virtual_guest::host::sound_grant().into_iter().chain(crate::virtual_guest::host::graphics_grant()));
     // Without a served disk there is nothing foreign to read: no `foreign` command.
     let foreign = crate::fs::foreign_grant();
     let fsread = foreign.as_ref().and_then(|_| BootModuleGrant::find(crate::fs::FSREAD, "image-fsread", IMAGE_MAX));
@@ -645,6 +645,7 @@ pub fn test_case() -> bool {
     let keymap = arch::keymap();
     let mut pass = info_ok && launch_ok && recovery_ok && pty_unit && pty_ok;
     let mut shell = None;
+    const PROMPT: &str = "toren:/> \x1b[0m";
     let out = crate::syscall::capture_debug_write(|| {
         let p = match start(&t, false) {
             Ok(p) => p,
@@ -662,7 +663,13 @@ pub fn test_case() -> bool {
             t.push(k);
         };
         let lines = STEPS.iter().map(|s| s.0).chain(["exit"]);
-        for cmd in lines {
+        for (typed, cmd) in lines.enumerate() {
+            // At most one line ahead of the shell, as a quick person would: while a
+            // command runs it keeps 64 keys, and no line here is longer.
+            let deadline = crate::time::uptime_ms() + 10_000;
+            while crate::syscall::capture_count(PROMPT) < typed && crate::time::uptime_ms() < deadline {
+                crate::sched::sleep_ms(1);
+            }
             if cmd == "exit" {
                 // Up arrow brings back the last line; Ctrl+C drops it.
                 type_key(terminal::KEY_UP);
@@ -682,7 +689,6 @@ pub fn test_case() -> bool {
     // Each step's output follows its prompt and echoed line and comes
     // before the next prompt. A program that `run` or `pair` started may
     // print between a prompt and the echo of the next line.
-    const PROMPT: &str = "toren:/> \x1b[0m";
     let mut rest: &str = &out;
     for &(cmd, want) in STEPS {
         let typed = alloc::format!("{cmd}\n");

@@ -16,6 +16,7 @@
 
 extern crate alloc;
 
+mod bpf;
 mod bubblewrap;
 mod calls;
 mod cards;
@@ -38,6 +39,7 @@ mod paths;
 mod process;
 pub mod ram;
 mod ready;
+mod seccomp;
 pub mod shared;
 mod signal_calls;
 mod signal_frame;

@@ -54,7 +54,16 @@ fn service() -> Shared {
             fs.mkdir(vol, dir, name).map(drop)
         })
         .unwrap();
+    service.keep_reads(|data| {
+        MADE.set(MADE.get() + 1);
+        Some(Box::new(Page(data.to_vec(), Seen::default())))
+    });
     Rc::new(RefCell::new((service, 5)))
+}
+
+std::thread_local! {
+    /// How many parts were kept for those who read.
+    static MADE: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
 fn open(shared: &Shared, id: usize) -> Disk<Client> {
@@ -1078,16 +1087,19 @@ fn a_mapped_file_and_its_memory_are_the_same() {
     assert!(all(&mut files, file) == wanted);
 }
 
-/// What is in the pages that were lent last. Each part that is kept has another one, and its bytes.
+/// Each part that is kept has another one, and its bytes.
 #[derive(Clone, Default)]
-struct Seen(Rc<RefCell<Vec<u8>>>);
+struct Seen(Rc<()>);
 
-struct Page(Vec<u8>, Seen);
+struct Page(Vec<u8>, #[allow(dead_code)] Seen);
 
 impl Lent for Page {
     fn lend(&self) -> Result<libtoren::OwnedHandle, libtoren::Error> {
-        self.1.0.replace(self.0.clone());
         Err(libtoren::Error::NotSupported)
+    }
+
+    fn read(&self, at: usize, out: &mut [u8]) {
+        out.copy_from_slice(&self.0[at..at + out.len()]);
     }
 }
 
@@ -1113,11 +1125,59 @@ impl Seen {
             made.then(|| Box::new(Page(data.to_vec(), self.clone())) as Box<dyn Lent>)
         })?;
         assert!(pages.lend().is_err());
-        let mut data = self.0.take();
-        assert_eq!(data.len(), MAPPED_BYTES);
+        // The ones that were kept for a read are not of `self`.
+        let mut data = vec![0; MAPPED_BYTES];
+        pages.read(0, &mut data);
         assert!(data[len as usize..].iter().all(|b| *b == 0));
         data.truncate(len as usize);
         Ok((data, made))
+    }
+}
+
+#[test]
+fn what_programs_read_is_kept() {
+    let shared = service();
+    let mut files = open(&shared, 0);
+    let mut other = open(&shared, 1);
+    let root = files.root();
+    let file = files.create(root, b"f", Kind::File, 0o644).unwrap();
+    let mut wanted: Vec<u8> = (0..2 * MAPPED_BYTES + 5000).map(|i| i as u8 | 1).collect();
+    files.write_file(file, 0, &wanted).unwrap();
+    assert_eq!(other.lookup(root, b"f").map(|found| found.0), Ok(file));
+    let read = |files: &mut Disk<Client>, file, from: usize, len, wanted: &[u8], made| {
+        let mut buf = vec![0; len];
+        let before = MADE.get();
+        let n = files.read_file(file, from as u64, &mut buf).unwrap();
+        assert!(buf[..n] == wanted[from.min(wanted.len())..wanted.len().min(from + len)]);
+        assert_eq!(MADE.get() - before, made, "{from}, {len}");
+    };
+    // A few bytes in the middle are not worth a whole part, until somebody comes back.
+    read(&mut files, file, 100, 10, &wanted, 0);
+    read(&mut files, file, 30_000, 10, &wanted, 1);
+    for made in [2, 0] {
+        read(&mut files, file, 0, MAPPED_BYTES * 3, &wanted, made);
+        read(&mut files, file, MAPPED_BYTES - 5, 10, &wanted, 0);
+        read(&mut files, file, wanted.len() - 5, 10, &wanted, 0);
+        read(&mut files, file, wanted.len(), 10, &wanted, 0);
+    }
+    // The client of another tree does not learn that somebody read it.
+    read(&mut other, file, 0, 10, &wanted, 1);
+
+    // What was written is there at once. It is not kept again as long as that was one of the last.
+    other.write_file(file, 10, b"new").unwrap();
+    wanted[10..13].copy_from_slice(b"new");
+    read(&mut files, file, 0, 100, &wanted, 0);
+    read(&mut other, file, 0, 100, &wanted, 0);
+    read(&mut files, file, MAPPED_BYTES, 100, &wanted, 0);
+    files.set_size(file, 5000).unwrap();
+    wanted.truncate(5000);
+    read(&mut files, file, 0, 6000, &wanted, 1);
+
+    // A short file takes as much memory as a long one.
+    let short = files.create(root, b"s", Kind::File, 0o644).unwrap();
+    files.write_file(short, 0, &wanted[..4095]).unwrap();
+    for _ in 0..3 {
+        read(&mut files, short, 0, 5000, &wanted[..4095], 0);
     }
 }
 

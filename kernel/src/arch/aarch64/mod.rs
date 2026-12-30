@@ -488,6 +488,8 @@ pub fn security() -> Security {
         threads: crate::arch::Threads { several: false, known: false, leak: false },
         has_barrier: false,
         barrier: false,
+        branches: crate::arch::KernelBranches::Unknown,
+        buffers: crate::arch::Buffers::Unknown,
         hw_random: rng::present(),
         mem_encryption: None,
     }

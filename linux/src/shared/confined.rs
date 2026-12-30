@@ -146,14 +146,8 @@ fn judge(
         | Call::OpenPair { .. }
         // What others do with files.
         | Call::CreateWatcher
-        // The graphics card.
+        // The graphics card, but for one that it holds.
         | Call::OpenCard
-        | Call::Capset { .. }
-        | Call::CreateBlob { .. }
-        | Call::ImportBlob { .. }
-        | Call::Blob { .. }
-        | Call::CloseBlob { .. }
-        | Call::Submit { .. }
         | Call::Watch { .. }
         // Out of its own programs, or into another's group.
         | Call::SetGroup { .. } => Verdict::Refuse,
@@ -178,6 +172,17 @@ fn judge(
             own.has(Hold::Listener(*listener))?;
             Verdict::Answer
         }
+
+        // A graphics card that it had open when it locked itself in, as the part of a browser that draws.
+        Call::Capset { card }
+        | Call::CreateBlob { card, .. }
+        | Call::Blob { card, .. }
+        | Call::CloseBlob { card, .. }
+        | Call::Submit { card, .. } => only_if(own.has(Hold::Card(*card)).is_ok()),
+        // The card can write to it.
+        Call::ImportBlob { card, file } => only_if(
+            own.has(Hold::Card(*card)).is_ok() && holds(*file) && files.may_map(*file, true),
+        ),
 
         // Only itself and what it has started.
         Call::Send { target, .. } | Call::Session { of: target } => {
@@ -245,7 +250,8 @@ fn judge(
         | Call::AreReady { .. }
         | Call::WakeMe
         | Call::CreateMemory { .. }
-        | Call::Confine { .. } => Verdict::Answer,
+        | Call::Confine { .. }
+        | Call::SharersAreConfined => Verdict::Answer,
     })
 }
 
@@ -260,6 +266,17 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
         out: &mut Vec<u8>,
     ) -> Result<Option<Call<'a>>, BadRequest> {
         let own = self.processes.entry(process).or_default();
+        // The memory of a card that it has.
+        if let Call::Hold(Hold::Node(node)) = call
+            && let Some(files) = &mut own.confined
+            && own
+                .holds
+                .keys()
+                .any(|hold| matches!(hold, Hold::Card(card) if self.cards.has_memory(*card, node)))
+        {
+            files.made(node);
+            return Ok(Some(call));
+        }
         let Some(files) = &own.confined else {
             return Ok(Some(call));
         };

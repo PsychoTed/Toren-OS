@@ -96,6 +96,9 @@ impl Process {
         if let Some(reply) = self.rights_control(int(option), args) {
             return reply;
         }
+        if let Some(reply) = self.filter_control(host, int(option), args) {
+            return reply;
+        }
         let [arg, ..] = args;
         match int(option) {
             prctl::PR_SET_NAME => {
@@ -546,6 +549,7 @@ impl Process {
     pub(crate) fn uname(&mut self, host: &mut impl Host, addr: u64) -> Reply {
         let names = [
             "Linux",
+            // Also in the apps' `/etc/hosts`.
             "toren",
             self.config.release,
             "#1 Toren OS",

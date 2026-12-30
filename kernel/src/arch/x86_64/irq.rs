@@ -62,6 +62,14 @@ global_asm!(
     "jz 4f",
     "cmp qword ptr gs:[{kernel_cr3}], 0",
     "jne toren_isolated_iret",
+    "cmp byte ptr gs:[{ibrs}], 0",
+    "je 6f",
+    "push rax", "push rcx", "push rdx",
+    "mov eax, gs:[{spec_program}]", "xor edx, edx",
+    "mov ecx, {spec_ctrl}",
+    "wrmsr",
+    "pop rdx", "pop rcx", "pop rax",
+    "6:",
     "cmp byte ptr gs:[{clear_buffers}], 0",
     "je 5f",
     "verw word ptr [rip + {verw_selector}]",
@@ -87,6 +95,9 @@ global_asm!(
     ".section .text",
     clear_buffers = const super::smp::PERCPU_CLEAR_USER_BUFFERS,
     verw_selector = sym super::cpu::VERW_SELECTOR,
+    ibrs = const super::smp::PERCPU_IBRS,
+    spec_program = const super::smp::PERCPU_SPEC_PROGRAM,
+    spec_ctrl = const super::cpu::IA32_SPEC_CTRL,
     dispatch = sym dispatch,
     kernel_cr3 = const super::smp::PERCPU_KERNEL_CR3,
 );
@@ -163,7 +174,10 @@ pub(super) fn dispatch_acknowledged(vector: u8) {
             count_irq(smp::IRQ_TLB);
             smp::poll()
         }
-        VEC_RESCHED => count_irq(smp::IRQ_RESCHED),
+        VEC_RESCHED => {
+            count_irq(smp::IRQ_RESCHED);
+            smp::refresh_branches();
+        }
         super::msi::FIRST..=super::msi::LAST => crate::arch::pci_irq::dispatch(usize::from(vector - super::msi::FIRST)),
         super::irq_line::FIRST..=super::irq_line::LAST => super::irq_line::dispatch(vector),
         // Falska avbrott (från APIC eller den avstängda gamla PIC:en): ingen EOI.

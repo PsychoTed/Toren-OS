@@ -14,9 +14,8 @@ use super::linux::{
 use super::{CHILD, KEYS, Shell, wine};
 use libtoren::{
     Deadline, Endpoint, Error, ExitStatus, Handle, KILL_ON_CLOSE, Message, Notification,
-    OwnedHandle, SpawnGrant, clock_get, debug_write, flags, launch, mem_create, mem_map,
-    process_bind, process_spawn, process_status, random_fill, rights, startup::Startup,
-    thread_create, window,
+    OwnedHandle, SpawnGrant, clock_get, debug_write, flags, launch, mem_create, process_bind,
+    process_spawn, process_status, random_fill, rights, startup::Startup,
 };
 use toren_gui_proto::installed::{
     App, Colours, Ending, Engine, ICON_BYTES, ID, LAYOUT, Language, MAX_ENCODED, Name, Outcome,
@@ -96,7 +95,7 @@ impl Words {
 
     fn desktop(&self, windows: Handle, font: Option<Handle>) -> Desktop<'_> {
         Desktop {
-            windows,
+            windows: Some(windows),
             layout: core::str::from_utf8(&self.layout[..self.layout_len]).unwrap_or_default(),
             language: self.language.as_str(),
             colours: self.colours,
@@ -131,6 +130,8 @@ struct Apps {
     places: [Option<Running>; MOST],
     /// Wine, while it makes the `C:` for new programs.
     making: Option<(Programs, ProgramInput)>,
+    /// When to look whether there is one, once after the start of the desktop.
+    looks_at: Option<u64>,
     /// There may be files of Windows programs that were removed.
     has_removed: bool,
 }
@@ -162,53 +163,11 @@ impl Apps {
     }
 }
 
-/// Offset of the worker's stack in the mapping window.
-const STACK_AT: u64 = 0x16_0000_0000;
-/// A start needs more than the 16 KiB of the first stack, which the shell's own state takes a part of.
-const STACK_BYTES: u64 = 64 * 1024;
+/// The user's own first programs come before the `C:` for the next Windows program.
+const LOOK_TIME: u64 = 20_000_000_000;
 
-/// What the worker's thread gets.
-struct Job<'a> {
-    startup: &'a Startup<'a>,
-    requests: Handle,
-}
-
-/// Serve the desktop from a thread with a larger stack. That one ends the process.
+/// Serve the desktop.
 pub fn run(startup: &Startup<'_>, requests: Handle) -> u32 {
-    let Ok(never) = Notification::create() else {
-        return 1;
-    };
-    let job = Job { startup, requests };
-    let stack = window(STACK_AT);
-    // SAFETY: nothing else uses this place in the window, and the page below it is not mapped. `job` stays where it is: this
-    // thread does not leave this function once the other one runs.
-    let started = unsafe {
-        mem_map(stack, STACK_BYTES, 1).and_then(|_| {
-            let entry = installed_apps_worker as *const () as u64;
-            thread_create(entry, stack + STACK_BYTES, &raw const job as u64)
-        })
-    };
-    if started.is_err() {
-        return 1;
-    }
-    loop {
-        let _ = Notification(never.handle()).wait(Deadline::Never);
-    }
-}
-
-libtoren::thread_entry!("installed_apps_worker", worker);
-
-unsafe extern "C" {
-    fn installed_apps_worker();
-}
-
-extern "C" fn worker(job: u64) -> ! {
-    // SAFETY: from `run`, which keeps it there and does not change it.
-    let job = unsafe { &*(job as *const Job<'_>) };
-    libtoren::exit(serve(job.startup, job.requests))
-}
-
-fn serve(startup: &Startup<'_>, requests: Handle) -> u32 {
     let Ok(wake) = Notification::create() else {
         return 1;
     };
@@ -220,7 +179,10 @@ fn serve(startup: &Startup<'_>, requests: Handle) -> u32 {
     if requests.bind(Some((notify, REQUESTS))).is_err() {
         return 1;
     }
-    let mut apps = Apps::default();
+    let mut apps = Apps {
+        looks_at: clock_get().map(|now| now.saturating_add(LOOK_TIME)).ok(),
+        ..Apps::default()
+    };
     let mut bits = REQUESTS;
     loop {
         if bits & CHILD != 0 {
@@ -240,11 +202,16 @@ fn serve(startup: &Startup<'_>, requests: Handle) -> u32 {
             apps.has_removed = matches!(done, Some(Ok(false)));
         }
         // With no app there is nothing to do until somebody asks.
-        let deadline = match apps.running().next() {
+        let now = clock_get().ok();
+        if now >= apps.looks_at && apps.looks_at.take().is_some() {
+            shell.look_for_new(&mut apps);
+        }
+        let memory = now.filter(|_| apps.running().next().is_some());
+        let memory = memory.map(|now| now.saturating_add(MEMORY_TIME));
+        let next = memory.into_iter().chain(apps.looks_at).min();
+        let deadline = match next {
             _ if apps.has_removed => Deadline::Now,
-            Some(_) => clock_get().map_or(Deadline::Never, |now| {
-                Deadline::At(now.saturating_add(MEMORY_TIME))
-            }),
+            Some(at) => Deadline::At(at),
             None => Deadline::Never,
         };
         bits = match notify.wait(deadline) {
@@ -303,11 +270,7 @@ impl Shell {
                 drop(app.state);
                 // The next new program does not have to wait. While others run it would only be in their way.
                 if was_windows && !apps.places.iter().flatten().any(is_windows) {
-                    let desktop = app.words.desktop(app.windows.handle(), self.font);
-                    if let Err(why) = self.make_new(&mut apps.making, desktop) {
-                        let line = super::apps::text(format_args!("apps: no new C: {why}\n"));
-                        let _ = line.map(|line| debug_write(line.as_str()));
-                    }
+                    self.look_for_new(apps);
                 }
                 // It takes back the files that the user picked for the app. Without a desktop nobody has to know.
                 let _ = say(&app.windows, windows::Request::Ended);
@@ -327,11 +290,7 @@ impl Shell {
             match self.start_windows(app.id.as_str(), Some(line), &app.words, windows) {
                 Ok(state) => (app.state, is_taken) = (state, true),
                 // Another one that waited has it.
-                Err(_)
-                    if is_taken && {
-                        let desktop = app.words.desktop(windows, self.font);
-                        self.make_new(&mut apps.making, desktop).is_ok()
-                    } => {}
+                Err(_) if is_taken && self.make_new(&mut apps.making).is_ok() => {}
                 Err(_) => {
                     let _ = debug_write("apps: a Windows program got no C: and did not start\n");
                     if let Some(app) = place.take() {
@@ -339,6 +298,18 @@ impl Shell {
                     }
                 }
             }
+        }
+    }
+
+    /// Have Wine make the `C:` for the next new Windows program if there is none, so that nobody has to wait for it. Without Wine
+    /// there is nothing to do.
+    #[inline(never)]
+    fn look_for_new(&mut self, apps: &mut Apps) {
+        if self.find_app(WINE).is_ok()
+            && let Err(why) = self.make_new(&mut apps.making)
+        {
+            let line = super::apps::text(format_args!("apps: no new C: {why}\n"));
+            let _ = line.map(|line| debug_write(line.as_str()));
         }
     }
 
@@ -875,7 +846,7 @@ impl Shell {
         windows: Handle,
     ) -> Result<State, Failed> {
         let is_ready = self.has_windows(id.as_str())?;
-        if is_ready || self.make_new(making, words.desktop(windows, self.font))? {
+        if is_ready || self.make_new(making)? {
             return self.start_windows(id.as_str(), Some(&line), words, windows);
         }
         Ok(State::Waits(line))
@@ -890,11 +861,7 @@ impl Shell {
 
     /// Have Wine make the `C:` for the next new program, unless it does already. `true`: there is one.
     #[inline(never)]
-    fn make_new(
-        &mut self,
-        making: &mut Option<(Programs, ProgramInput)>,
-        desktop: Desktop<'_>,
-    ) -> Result<bool, Failed> {
+    fn make_new(&mut self, making: &mut Option<(Programs, ProgramInput)>) -> Result<bool, Failed> {
         if making.is_none() {
             let place = self.find_app(WINE)?;
             let version = version(place.as_str());
@@ -910,6 +877,14 @@ impl Shell {
                 args: args.as_str(),
                 picks: None,
                 document: None,
+            };
+            // It needs nothing of the desktop, and Wine takes the colours when a program starts.
+            let desktop = Desktop {
+                windows: None,
+                layout: "",
+                language: self.lang.code(),
+                colours: [0; _],
+                font: None,
             };
             *making = Some(self.start_with(app, desktop)?);
         }

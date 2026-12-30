@@ -6,13 +6,14 @@ use crate::boot::Boot;
 use crate::document::{self, MAX_FILE};
 use crate::trial::Trial;
 use libtoren::{
-    Deadline, Endpoint, Error, Handle, Message, Notification, ReplyToken, clock_get, debug_write,
+    Deadline, Endpoint, Error, Handle, Message, Notification, Protection, ReplyToken, clock_get,
+    debug_write, protection_set,
     startup::Startup,
     wire::{HEADER_SIZE, MAX_MESSAGE},
 };
 use toren_settings::{
-    ASK_NS, Authority, BUFFER, Changes, KEYS, Key, MAX_WATCH_NS, Reply, Request, Scope, Status,
-    Value,
+    ASK_NS, Authority, BUFFER, Barrier, Changes, KEYS, Key, MAX_WATCH_NS, Reply, Request, Scope,
+    Status, Threads, Value,
 };
 use toren_settings::{MAX_THEMES, ThemeId, ThemeOp, ThemePage, ThemeReport, ThemeResult, Values};
 
@@ -94,6 +95,8 @@ struct Storage {
     message: [u8; MAX_MESSAGE],
     endpoint: Option<Endpoint>,
     boot: Boot,
+    /// The right to change the kernel's protections now (ADR-0075).
+    protection: Option<Handle>,
     /// The saved settings.
     values: [Value; Key::ALL.len()],
     /// A look or a scale shown over them (ADR-0043). Never saved unless kept.
@@ -110,6 +113,7 @@ static mut STORAGE: Storage = Storage {
     message: [0; MAX_MESSAGE],
     endpoint: None,
     boot: Boot(None),
+    protection: None,
     values: toren_settings::defaults(),
     trial: None,
     asks: None,
@@ -160,6 +164,7 @@ pub fn run(start: Startup<'_>) -> u32 {
         let store = unsafe { &mut *store };
         // Only on a disk that Toren is installed on.
         store.boot = Boot(start.capability("block-conf").map(Endpoint));
+        store.protection = start.capability("protection");
         initialize(Endpoint(files), Endpoint(settings), store)?;
         Notification(lock.handle()).signal(1)?;
         // A kernel from before #670 gives no import endpoint.
@@ -743,8 +748,30 @@ impl Storage {
                 return Status::Storage;
             }
             self.values[change.to.key() as usize] = change.to;
+            self.apply(change.to);
         }
         Status::Ok
+    }
+
+    /// Without a restart. What does not work here applies from the next start, since it is saved, and `sys_info`
+    /// says what holds now.
+    fn apply(&self, value: Value) {
+        let choice = match value {
+            Value::Threads(Threads::One) => Protection::OneThread,
+            Value::Threads(Threads::Apart) => Protection::ProgramsApart,
+            Value::Threads(Threads::Guard) => Protection::Guard,
+            Value::Threads(Threads::Shared) => Protection::Shared,
+            Value::Barrier(Barrier::On) => Protection::Barrier(true),
+            Value::Barrier(Barrier::Off) => Protection::Barrier(false),
+            // The kernel looks at the network cards when it starts.
+            _ => return,
+        };
+        let done = self
+            .protection
+            .is_some_and(|protection| protection_set(protection, choice).is_ok());
+        if !done {
+            let _ = debug_write("settings-server: a protection is saved, but does not hold now\n");
+        }
     }
 
     fn set(&mut self, endpoint: Endpoint, changes: &[Value]) -> Status {

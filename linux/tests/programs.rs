@@ -673,9 +673,8 @@ fn namespaces_for_users() {
         // What takes something away from a program on Linux must not seem to work here.
         let expected = "\
             -- NEWNS\nno child: -22\nunshare -22\n\
-            -- NEWIPC\nno child: -22\nunshare -22\n\
-            -- both\nno child: -22\nunshare -22\n\
-            seccomp: -22\nPR_SET_SECCOMP: -22\n";
+            -- NEWUTS\nno child: -22\nunshare -22\n\
+            -- both\nno child: -22\nunshare -22\n";
         assert_eq!(answers(&program, &["refused"]), expected);
     }
 }
@@ -692,6 +691,22 @@ fn programs_that_lock_themselves_in() {
         }
         assert_eq!(answers(&program, &[]), expected);
         let expected = include_str!("programs/locked_in_refused.txt");
+        assert_eq!(answers(&program, &["refused"]), expected);
+    }
+}
+
+/// As Firefox's processes for web pages: with a filter for system calls, threads, and a helper that changes the root.
+#[test]
+fn programs_that_filter_their_calls() {
+    for linked in [Linked::Static, Linked::Dynamic] {
+        let program = compile("filtered", linked);
+        let expected = include_str!("programs/filtered.txt");
+        if has_namespaces() {
+            let ours = compare(program.clone(), &[], b"");
+            assert_eq!(String::from_utf8(ours.stdout).unwrap(), expected);
+        }
+        assert_eq!(answers(&program, &[]), expected);
+        let expected = include_str!("programs/filtered_refused.txt");
         assert_eq!(answers(&program, &["refused"]), expected);
     }
 }

@@ -6,6 +6,7 @@
 use std::fs;
 use std::hint::black_box;
 use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Instant;
@@ -91,6 +92,30 @@ fn main() {
         into.write_all(&[1]).unwrap();
         from.read_exact(&mut byte).unwrap();
     });
+    // As browsers do it. Each of the two sleeps until the other one has written.
+    let (mut here, mut there) = UnixStream::pair().unwrap();
+    let other = thread::spawn(move || {
+        let mut byte = [0u8];
+        while there.read(&mut byte).unwrap() == 1 {
+            there.write_all(&byte).unwrap();
+        }
+    });
+    let mut there_and_back = || {
+        here.write_all(&[1]).unwrap();
+        here.read_exact(&mut byte).unwrap();
+    };
+    time("there and back through a pair of sockets", 10, 200, || {
+        there_and_back()
+    });
+    // All of a program's threads need what the library has for one of them at a time.
+    time("the same while a 3rd thread looks files up", 5, 1, || {
+        thread::scope(|s| {
+            s.spawn(|| (0..200).for_each(|_| look()));
+            (0..200).for_each(|_| there_and_back());
+        });
+    });
+    drop(here);
+    other.join().unwrap();
     let together = |threads: usize, f: &(dyn Fn(usize) + Sync)| {
         thread::scope(|s| {
             for n in 0..threads {
@@ -105,7 +130,9 @@ fn main() {
     time("3 threads count, a 4th looks files up", 10, 1, || {
         together(4, &|n| match n {
             0 => (0..200).for_each(|_| look()),
-            _ => drop(black_box((0..5_000_000u32).fold(0, |a, b| black_box(a ^ b)))),
+            _ => drop(black_box(
+                (0..5_000_000u32).fold(0, |a, b| black_box(a ^ b)),
+            )),
         });
     });
     fs::remove_file(FILE).unwrap();

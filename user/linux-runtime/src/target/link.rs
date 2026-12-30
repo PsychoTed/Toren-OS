@@ -238,7 +238,7 @@ impl Channel for Link {
             got = [caps.next(), caps.next()].map(|cap| cap.map(OwnedHandle::from_received));
         });
         let [memory, other] = got;
-        direct::Shared::new(memory?, other?)
+        direct::Shared::new(memory?, other)
     }
 }
 
@@ -570,6 +570,10 @@ impl Processes for Shared {
         self.member.new_session()
     }
 
+    fn sharers_are_confined(&mut self) -> bool {
+        self.member.sharers_are_confined()
+    }
+
     fn end_with_parent(&mut self, signal: u32) {
         self.member.end_with_parent(signal);
     }
@@ -625,9 +629,10 @@ impl Shared {
         &mut self,
         holds: Vec<toren_linux::Hold>,
         new: Namespaces,
+        folder: bool,
     ) -> Result<(u32, u32), HostError> {
         self.alone = false;
-        self.member.fork(holds, new)
+        self.member.fork(holds, new, folder)
     }
 
     /// There is no process for the child from [`Shared::fork`].

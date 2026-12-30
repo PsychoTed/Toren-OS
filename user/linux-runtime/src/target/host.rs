@@ -15,6 +15,7 @@ use crate::protocol::{
 };
 use crate::text::{Output, for_console};
 use alloc::boxed::Box;
+use alloc::format;
 use alloc::vec::Vec;
 use core::ops::Range;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
@@ -106,6 +107,10 @@ const GIVEN_UP: u64 = {
     mask
 };
 
+/// Those of [`GIVEN_UP`] that a program can still need before it locks itself in, with other threads: writing to the
+/// terminal and asking for its size. Both do nothing without the capability for a terminal, which goes with the lock.
+const LATER: u64 = 1 << 41 | 1 << 54;
+
 pub struct Toren {
     pages: Pages,
     /// The program's code, which the kernel mapped when it created the process.
@@ -123,6 +128,10 @@ pub struct Toren {
     memory: [u64; 2],
     /// The program has just locked itself in, and what its other threads left on their stacks has to go.
     pub must_wipe: bool,
+    /// The program is in a namespace for users of its own, so it is about to lock itself in.
+    pub will_lock: bool,
+    /// It has given up all of [`GIVEN_UP`] but [`LATER`].
+    gave_up: bool,
     pub threads: Threads,
     pub net: Net,
     /// When the library wants to look again ([`Host::interrupt_at`]), and whether that has changed
@@ -366,6 +375,8 @@ impl Toren {
             input: Some(input),
             memory: [0; 2],
             must_wipe: false,
+            will_lock: false,
+            gave_up: false,
             threads,
             net,
             deadline: u64::MAX,
@@ -422,8 +433,10 @@ impl Toren {
         grants.extend(net.map(|net| pass("net", net, rights::SEND)));
         let sockets = if has_network { sockets } else { Vec::new() };
         let sockets = self.net.hand_over(sockets, MAX_GRANTS - grants.len());
-        let sockets = sockets.into_iter();
-        grants.extend(sockets.map(|door| pass("socket", door, rights::SEND | rights::GRANT)));
+        // The kernel takes each name only once.
+        let names: Vec<_> = (0..sockets.len()).map(|n| format!("socket-{n}")).collect();
+        let sockets = names.iter().zip(sockets);
+        grants.extend(sockets.map(|(name, door)| pass(name, door, rights::SEND | rights::GRANT)));
         self.start = Some(start);
         let at = self.threads.copy_start();
         // SAFETY: the copy starts on the stack of this thread's place, of which it needs nothing. The
@@ -917,7 +930,10 @@ impl Host for Toren {
 
     fn set_data32(&mut self, base: u32) -> Result<(), HostError> {
         // SAFETY: the runtime uses neither FS nor 32-bit code.
-        unsafe { libtoren::thread_set_base(3, base.into()) }.map_err(host_error)
+        unsafe { libtoren::thread_set_base(3, base.into()) }.map_err(host_error)?;
+        // Whoever gives up calls loses this too. So such a program can only lock itself in while it has one thread.
+        self.will_lock = false;
+        Ok(())
     }
 
     fn extended_state(&mut self) -> Result<ExtendedState, HostError> {
@@ -1056,6 +1072,10 @@ impl Host for Toren {
     }
 
     fn new_thread(&mut self, registers: &Registers, bases: Bases) -> Result<u32, HostError> {
+        // The kernel takes calls only from a process with one thread, and Firefox locks itself in when it has more.
+        if self.will_lock && !self.gave_up && self.threads.are_others_gone() {
+            self.gave_up = libtoren::give_up_syscalls(GIVEN_UP & !LATER).is_ok();
+        }
         // No other program may have the same.
         let number = self.shared.member.new_number();
         self.threads.start(number, registers, bases)
@@ -1077,7 +1097,11 @@ impl Host for Toren {
 
     fn confine(&mut self, files: Vec<FileAccess>) -> Result<(), HostError> {
         // The first process has more capabilities than the library knows here, from the shell.
-        if self.shared.is_first() || self.net.service().is_some() {
+        if self.shared.is_first() {
+            return Err(HostError::NotSupported);
+        }
+        // Without the second layer there is no lock.
+        if !self.gave_up && !self.threads.are_others_gone() {
             return Err(HostError::NotSupported);
         }
         let Some(open) = self.capabilities.open else {
@@ -1104,8 +1128,9 @@ impl Host for Toren {
         // for devices, the screen, the console, what the user types, other machines, turning the computer
         // off, and starting programs from an image; a confined renderer holds no capability for any of them.
         // The runtime keeps the calls it still uses: messages, memory, its threads, the clock, randomness,
-        // and making copies of itself. The copies inherit what is given up.
-        if libtoren::give_up_syscalls(GIVEN_UP).is_err() {
+        // and making copies of itself. The copies inherit what is given up. A program with more threads did all but
+        // `LATER` of it before it had them.
+        if libtoren::give_up_syscalls(GIVEN_UP).is_err() && !self.gave_up {
             fail("a program that locked itself in could not give up system calls");
         }
         Ok(())

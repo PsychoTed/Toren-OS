@@ -102,6 +102,29 @@ const CASE_SESSION_LAUNCHER: u8 = 233;
 
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
 pub static BOOT_START_TSC: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Whether what has entered the kernel had IBRS there: by `Process::foreign`, then by whether it did.
+#[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+static ENTRIES: [[core::sync::atomic::AtomicU64; 2]; 2] = [const { [const { core::sync::atomic::AtomicU64::new(0) }; 2] }; 2];
+
+/// At each system call.
+#[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+pub fn count_entry() {
+    if !crate::arch::cpu::pretends_ibrs() {
+        return;
+    }
+    crate::sync::without_interrupts(|| {
+        let guarded = crate::sched::current_process().is_some_and(|p| p.foreign());
+        ENTRIES[usize::from(guarded)][usize::from(crate::arch::smp::ibrs_here())].fetch_add(1, Ordering::Relaxed);
+    });
+}
+
+/// The system calls of foreign programs with and without IBRS, and those of others with it, since the last time.
+#[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+pub fn take_entries() -> (u64, u64, u64) {
+    let take = |guarded: usize, ibrs: usize| ENTRIES[guarded][ibrs].swap(0, Ordering::Relaxed);
+    (take(1, 1), take(1, 0), take(0, 1))
+}
 #[cfg(all(feature = "hypervisor", feature = "selftest", target_arch = "x86_64"))]
 const CASE_VIRTUAL_CPU_CHECK: u8 = 248;
 #[cfg(all(feature = "hypervisor", feature = "selftest", target_arch = "x86_64"))]
@@ -458,6 +481,8 @@ pub fn run() -> ! {
         arch::smp::online_count() - crate::sched::resting_count(), crate::sched::resting_count(), sec.threads.several, crate::sched::sharing(), sec.threads.known, sec.threads.leak
     ));
     line(format_args!("user_barrier cpu={} on={} unwanted={}", sec.has_barrier, sec.barrier, arch::smp::barrier_unwanted()));
+    #[cfg(target_arch = "x86_64")]
+    line(format_args!("kernel_branches how={:?} for={:?}", arch::cpu::kernel_branches(), arch::smp::branches()));
     // Before anything else: the kernel stacks that exist after boot, on the
     // first core and on each of the others (`arch::BOOT_STACKS`). A stack
     // leaked by a failed core start shows here (DOS-023).
@@ -593,6 +618,18 @@ pub fn run() -> ! {
             None => {
                 line(format_args!("syscall_cost fail"));
                 ipc_ok = false;
+            }
+        }
+        // What IBRS at each entry costs, turned off and on while the kernel runs.
+        #[cfg(target_arch = "x86_64")]
+        if arch::cpu::kernel_branches() == arch::KernelBranches::EachEntry {
+            use crate::cpu::Branches;
+            let chosen = arch::smp::branches();
+            for who in [Branches::Off, Branches::All, Branches::Off, Branches::All, chosen] {
+                let changed = arch::smp::set_branches(who);
+                let (call, ipc) = (crate::usertest::syscall_tsc(), crate::usertest::ipc_roundtrip_us(0, 0));
+                line(format_args!("ibrs_cost for={who:?} changed={changed} syscall_tsc={call:?} ipc_us={ipc:?}"));
+                ipc_ok &= changed && call.is_some() && ipc.is_some();
             }
         }
         let same = crate::usertest::ipc_roundtrip_us(0, 0);
