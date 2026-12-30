@@ -650,7 +650,7 @@ fn talking_to_itself() {
     }
     member.write(pipe, b"left", &mut Vec::new()).unwrap();
     let holds = vec![Hold::End(pipe, End::Read)];
-    let (pid, process) = member.fork(holds, Namespaces::default()).unwrap();
+    let (pid, process) = member.fork(holds, Namespaces::default(), false).unwrap();
     assert!(near.0.borrow().direct_is_empty());
     let mut child = Member::new(Near(near.0.clone(), process), pid);
     let read = child.read(pipe, &mut buf).unwrap().unwrap();
