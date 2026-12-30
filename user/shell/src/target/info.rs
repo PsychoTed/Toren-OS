@@ -2048,6 +2048,12 @@ impl Shell {
                 f.u16(10)
             );
             self.hwinfo_driver(&f);
+            if kind == "sound" && f.u8(7) == 3 {
+                out!(
+                    self,
+                    "                    analogue outputs only, no sound over HDMI yet\n"
+                );
+            }
             // On its own line: the state is what one looks for, and terminals are narrow.
             if let Some((maker, device)) = crate::devices::name(f.u16(8), f.u16(10)) {
                 out!(

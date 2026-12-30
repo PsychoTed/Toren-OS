@@ -4,7 +4,7 @@ How a program's sound gets to the loudspeakers (ADR-0071). Read [DRIVER_VM.md](D
 has the sound controller, and for what was measured.
 
 **Today:** the images have the guest, the volume is set in the panel or with `sound`, and the app Music plays WAV and MP3 files. A computer whose sound controller
-cannot be lent is silent, and says so. Linux programs have sound, and Windows programs through Wine: tried in QEMU, not on a real computer yet.
+cannot be lent is silent, and says so. Linux programs have sound: Firefox played music on a real computer on 2026-12-30. Windows programs have it through Wine, tried in QEMU only.
 
 ```text
 program --+                                      +-- vm-host -- sound guest (Linux) -- controller
@@ -39,6 +39,9 @@ It is remembered over a restart, as `sound.volume` and `sound.muted` in the sett
 it starts. The first time it is 60. `settings set sound.volume` alone changes what the next start has.
 
 `sound` in the shell shows it, `sound 40`, `sound off` and `sound on` set it, and `sound test` plays 440 Hz at the left and 660 Hz at the right.
+
+**Only the analogue outputs work,** headphones and loudspeakers, all at once. Sound over HDMI and DisplayPort needs the driver of the graphics card ([ADR-0071](adr/0071-graphics-sound-and-other-devices.md#9-sound-two-ways-in-one-service)),
+and is not there yet. The panel and `hwinfo` say so.
 
 On the desktop, the loudspeaker in the tray opens a panel with a slider and a switch (`volume_view.rs` in `user/gui-control-server`). The wheel and the
 arrow keys change the volume by 5, Enter turns sound off and on, Esc closes. A cross at the loudspeaker means off, a question mark that there is no sound. The

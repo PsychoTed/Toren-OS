@@ -175,5 +175,6 @@ volume-title = Son
 volume-now = Volume
 volume-off = Le son est coupé
 volume-none = Aucune carte son utilisable
+volume-outputs = Pas encore de son par HDMI
 volume-turn-off = Couper le son (Entrée)
 volume-turn-on = Activer le son (Entrée)

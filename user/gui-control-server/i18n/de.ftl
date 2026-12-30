@@ -175,5 +175,6 @@ volume-title = Ton
 volume-now = Lautstärke
 volume-off = Der Ton ist aus
 volume-none = Kein nutzbares Tongerät
+volume-outputs = Noch kein Ton über HDMI
 volume-turn-off = Ton ausschalten (Enter)
 volume-turn-on = Ton einschalten (Enter)
