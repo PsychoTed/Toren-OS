@@ -135,6 +135,7 @@ John, 2026-12-29: the user decides what each app may do. On the desktop the padl
 | The internet | `shared=network` | On | No connection, no datagram, no names |
 | Other devices on the home network | `shared=network` | The user is asked when the app first tries | The same for private addresses |
 | Sound | `sockets=pulseaudio` | On | The app plays, and nobody hears it |
+| All of the user's files | `filesystems=home` or `host` | Off | The app sees only what the user picks for it, and its own folder in Downloads |
 
 - **A change takes effect at once,** also in an app that runs. `net-service` ends the connections that the app may no longer have, and lets it make new ones when it may again. No app has to start again.
 - **The question about the home network.** An app that is refused there without a word looks broken: Firefox only said that it could not reach the server (John, 2026-12-29). So the first time that an app tries to connect to a private address, a window of
@@ -142,7 +143,7 @@ John, 2026-12-29: the user decides what each app may do. On the desktop the padl
   change of mind. A window that is closed without an answer leaves it as it was, and the question comes back the next time that the app is started. Enter and the space bar do not answer, as the user may be typing in the app. Nobody is asked about an app whose
   internet the user has switched off, about broadcast and multicast, which do not work for programs, or about an app that was started in a terminal, which is refused at once.
 - **What was not asked for cannot be switched on.** Such an app has no capability for it, and the page does not show it.
-- **The choices are in a file `rights` beside the app's data,** `/user/apps/linux/<id>/rights`, or `/user/apps/windows/<program>/rights` for a Windows program, which has a page of its own and what Wine asks for. It holds one digit in base 16, with the
+- **The choices are in a file `rights` beside the app's data,** `/user/apps/linux/<id>/rights`, or `/user/apps/windows/<program>/rights` for a Windows program, which has a page of its own and what Wine asks for. It holds a number in base 16, of one or two digits, with the
   switches that are not as at first and whether the user has answered about the home network, so an app that asks for more after an update gets that as if it were new. The app gets only the folders beside the file and cannot reach it. A file that makes no sense means that the app may do nothing.
   `apps remove` leaves it, as it does the app's data.
 - **Who does what.** The page is the powerbox's, so no app can draw or press it. The powerbox tells the compositor, the compositor the worker that starts the apps, and that one saves the choice and tells `net-service` and
@@ -154,7 +155,12 @@ John, 2026-12-29: the user decides what each app may do. On the desktop the padl
 - **Toren's own apps** have the same switches for what they ask for in their manifest: Weather for the internet, Music for sound. The kernel starts these apps and gives them their capabilities, so it tells the desktop the badges, and the
   worker tells the services. An app whose internet is off is started without it, so nothing goes out before the services have been told. The choice is in `/user/apps/<app>/rights`.
   A service that has crashed and is started again does not know the choices. The kernel tells it how many apps there were before, and it gives those nothing until the user changes something for them or opens them again. Installed programs lose their capability with the service.
-- **Not built:** access to all of the user's files. With only the home network an app reaches addresses, not names.
+- **All of the user's files.** The app finds the home as `/user`, with links to its Documents, Music, Pictures, Videos and Desktop where programs look for those, and a Windows program as the drive `U:`. The settings, what
+  other apps keep, the trash and saved passwords are not there, and no app can put anything in their place. An app gets this folder at every start, closed or open, and the file service refuses every request while it is closed. So the
+  switch counts at once in a program that runs, also for a file that it has open. Files that programs have mapped into their memory are taken from them, and a program that goes on using one is ended by that.
+  With the right an app can change and delete everything in the home; one that asks only to read (`:ro`) cannot. Every Windows program has the switch, since they do not say what they want.
+  An app that asks for a few folders only, such as `xdg-music`, has no switch: it would get more than it asks for.
+- **Not built:** single folders such as Music as a right of their own. With only the home network an app reaches addresses, not names.
   A program that is started from Files without being installed has no network and no page. Toren has no camera and no microphone, and the page says so.
 
 ### What real apps showed

@@ -405,7 +405,7 @@ notification that can no longer be raised is dropped. Another capability is
 Malformed. An app should still wake now and then: the notification says
 nothing when the compositor itself is gone.
 
-### The powerbox link (protocol 7 version 5, ADR-0037 steps 4 and 4b)
+### The powerbox link (protocol 7 version 6, ADR-0037 steps 4 and 4b)
 
 The compositor's private link to the `powerbox`, the trusted file dialog
 (`gui/proto/src/powerbox.rs`); no app speaks it. The kernel gives the

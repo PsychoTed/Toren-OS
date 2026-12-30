@@ -211,10 +211,22 @@ impl<D: BlockDevice> Service<D> {
         if self.is_held(file) {
             return Ok(());
         }
-        let parts = self.trees.mapped.of(file);
-        let parts: Vec<_> = parts.map(|(start, part)| (start, part.writable)).collect();
         // What nobody can open again needs no writing.
         let keep = !self.trees.is_unlinked(file);
+        self.drop_memory(file, keep)
+    }
+
+    /// Nobody has the memory of `file` any more. What programs changed there is in the file.
+    /// A program that has mapped it faults when it goes there. It is the only way to take it from one of them, as they all have the same.
+    pub(super) fn take_memory(&mut self, file: u64) {
+        // If it cannot be written, it goes all the same.
+        let _ = self.drop_memory(file, true);
+    }
+
+    /// `keep`: what programs changed there goes to the file first.
+    fn drop_memory(&mut self, file: u64, keep: bool) -> Result<(), Code> {
+        let parts = self.trees.mapped.of(file);
+        let parts: Vec<_> = parts.map(|(start, part)| (start, part.writable)).collect();
         let mut result = Ok(());
         for (start, writable) in parts {
             if keep && writable {
