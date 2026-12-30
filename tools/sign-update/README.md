@@ -41,6 +41,17 @@ The first Toren with the key has to be installed the old way, from a stick ("Upd
 
 `sign-update check toren.pub toren.update` says what a file holds and whether the signatures are right.
 
+## The notice key
+
+A second, weaker key lies on GitHub and signs a dated "this is the latest version" every day (ADR-0058, section 8). It cannot sign
+an update. The workflow is not there yet, and no such key is needed until then. This is how it will be made:
+
+1. `./sign-update new-notice-key notice.secret notice.pub`, on any computer you trust.
+2. Put the line in `notice.secret` in the secret `TOREN_NOTICE_KEY` on GitHub, and delete the file. No copy is needed: a lost key is
+   replaced by a new one in the next release.
+
+`sign-update sign-notice toren.pub OUT FILE...` is what GitHub runs, and `sign-update check-notice notice.pub FILE` says what a notice holds.
+
 ## If something is lost
 
 | Lost | Do |
