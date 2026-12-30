@@ -494,6 +494,11 @@ impl Process {
         Ok((process, start))
     }
 
+    /// What it was started with, a zero after each argument.
+    pub fn arguments(&self) -> &[u8] {
+        &self.args
+    }
+
     /// System calls the program made that the library does not have. It got `ENOSYS`.
     pub fn unsupported(&self) -> impl Iterator<Item = u32> {
         self.unsupported.iter().copied()

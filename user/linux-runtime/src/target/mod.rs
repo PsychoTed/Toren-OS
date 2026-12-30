@@ -412,12 +412,22 @@ impl Runtime {
         self.host.shared.member.end(status);
     }
 
+    /// Say how a Windows program ended. Wine tells nobody, and one that shows no window leaves nothing else to go by.
+    fn say_ended(&mut self, how: &str) {
+        if let Some(name) = wine::program_name(self.process.arguments()) {
+            let text = format!("toren: {name} ended {how}\n");
+            self.host.note(&text);
+        }
+    }
+
     fn exit(&mut self, status: u8) -> ! {
+        self.say_ended(&format!("with {status}"));
         self.finish(Status::Exit(status));
         exit(status.into())
     }
 
     fn killed(&mut self, signal: u32) -> ! {
+        self.say_ended(&format!("by signal {signal}"));
         self.finish(Status::Killed(signal));
         // Who started another program is told, and says so itself.
         if self.is_first() {

@@ -209,7 +209,8 @@ as the runtime follows it and the file service never does.
 | `/` with the rest | `/user/apps/linux/<id>/cache` | what the app or Toren can make again: `/tmp`, `/var/cache`, `/etc` |
 
 **What an app writes** to its output when it was started from the desktop is in `/var/log/app.txt` there, up to 256 KiB, until it starts the next time, together
-with how it ended if that was by a signal. `apps log` in a terminal says which apps and Windows programs have something, and `apps log <app>` shows it. It is the first
+with how it ended if that was by a signal. `apps log` in a terminal says which apps and Windows programs have something, and `apps log <app>` shows it. A Windows program is there under the name of its
+installer, with its own after that, since both are in the same `C:`. Toren says there when each start began, how long it lasted, and how each Windows program that is not part of Wine ended. It is the first
 place to look when one does not start. In a terminal (`apps run`) an app writes to that.
 
 **What an app downloads is in Files**, under Downloads, in a folder with the app's name. It is there for an app whose `metadata` asks for the
