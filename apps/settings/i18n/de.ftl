@@ -91,7 +91,7 @@ network = Netzwerk
 network-hint = Toren hält den Treiber einer Netzwerkkarte von allem anderen getrennt. Um auch die Karte selbst von Torens Speicher fernzuhalten, braucht der Computer eine IOMMU.
 network-cards = Karten nutzen, die dieser Computer nicht abschirmen kann
 network-risk = Das ermöglicht WLAN und Kabel auf Computern ohne funktionierende IOMMU. Wer aber den Treiber oder die Karte übernimmt, etwa über WLAN, kann dann alles auf dem Computer lesen und ändern.
-network-off = Sonst wird eine solche Karte nicht genutzt, ein USB-Netzwerkadapter geht trotzdem. Eine voll abgeschirmte Karte wird immer genutzt.
+network-off = Sonst wird eine solche Karte nicht genutzt, ein USB-Netzwerkadapter geht trotzdem. Eine Änderung kann das Netzwerk neu starten: Es ist kurz weg, und Downloads brechen ab.
 network-not-installed = Toren wurde nicht von einer Festplatte gestartet, auf der es installiert ist. Die Auswahl lässt sich hier nicht speichern. In der Startzeile bewirkt cards=shielded dasselbe.
 
 security = Sicherheit
@@ -158,6 +158,7 @@ cards = Netzwerkkarten ohne Abschirmung
 cards-all = Werden genutzt
 cards-shielded = Werden nicht genutzt
 cards-hint = Ohne dies bleibt eine solche Karte aus, und eingebautes WLAN und Kabel gehen vielleicht nicht. Mit ihr kann, wer die Karte übernimmt, alles lesen und ändern. Es kostet nichts.
+cards-restart = Beim Speichern startet das Netzwerk neu. WLAN und Kabel sind einige Sekunden weg, und Downloads brechen ab.
 always-apart = Programme sind getrennt
 always-apart-hint = Jedes Programm hat seinen eigenen Speicher und erreicht nur, was es bekommen hat.
 always-code = Ausführbarer Code ist nicht änderbar
@@ -174,7 +175,7 @@ missing-guesses-open = Ein Schutz gegen diese Lecks ist aus oder fehlt hier, sie
 missing-threads = Zwei Threads in einem Kern
 missing-threads-hint = Hat jeder Kern zwei Threads, kann ein Programm erfahren, was ein anderes auf demselben Kern tut.
 protection-saved = Gespeichert. Es gilt jetzt.
-protection-saved-cards = Gespeichert. Die Wahl der Netzwerkkarten gilt ab dem nächsten Start, die anderen jetzt.
+protection-starts = Gespeichert. Das Netzwerk startet neu.
 protection-saved-later = Gespeichert. Es gilt ab dem nächsten Start.
 protection-asks = Drücken Sie Strg+Alt+Entf und erlauben Sie es dort in zwei Minuten. Bis dahin ändert sich nichts.
 protection-not-allowed = Es wurde nicht rechtzeitig erlaubt, oder es kam eine andere Frage. Nichts wurde geändert.

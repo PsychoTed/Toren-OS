@@ -256,7 +256,12 @@ system.
 On the desktop the panel under the network icon says it too, for as long as it is so. That is also what someone sees who starts Toren from USB without installing it.
 
 After the installation the choice is on the page Network in Settings (2026-12-28), or `settings set network.cards shielded` (or `all`) in a shell. Since 2026-12-29 going back to `all` needs the password (ADR-0028 section 8). It is
-kept only in `toren/boot.conf` (ADR-0028) and applies from the next start.
+kept only in `toren/boot.conf` (ADR-0028).
+
+*2026-12-30.* The choice applies at once, as John decided for all protections (ADR-0028 section 8). A guest keeps the cards that it was started with. So if the choice means other
+cards, the kernel ends the guest, waits until each card has been reset, and starts the next one with the cards that it may have. The network is gone for some seconds, and connections and downloads stop; Settings
+says so before. If every card is shielded, or there is none, nothing restarts. The guests for sound and graphics never have such a card and are not touched. A device that was not started because
+a card could reach it stays off until Toren restarts.
 
 **Tried** on two real computers with the IOMMU turned off (`iommu=off`), an Asus GL753VD and an HP with an AMD E2-9000e: Wi-Fi works (2026-12-28).
 

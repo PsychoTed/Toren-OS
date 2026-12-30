@@ -600,6 +600,11 @@ fn security(out: &mut Out) {
         bits |= (crate::arch::smp::branches() as u32) << 23;
     }
     bits |= (sec.buffers as u32) << 25;
+    #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+    {
+        let (cards, restart) = crate::virtual_guest::host::cards_now();
+        bits |= cards << 27 | u32::from(restart) << 29;
+    }
     let orphans = crate::arch::pci_dma::orphan_pages();
     out.push(
         Rec::new(1)

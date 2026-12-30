@@ -1135,7 +1135,8 @@ cannot reset itself, and its port does it. With `-reset` no port can either, and
 `vm-host` four times while Linux uses the card: all memory must come back, and the next guest gets the card. With `-link` it does so twice more with a port that resets nothing, as on some real computers. `driver-vm-refused-*` checks
 that with `cards=shielded` no guest gets it without an IOMMU, with one that does not check interrupts, or beside a USB controller that it can reach, and
 that `hwinfo` would give the right reason. Without that setting each of them is lent, and the log must say what is missing: the cases with `-no-iommu`, `-dma` and `-beside`.
-`install-plain` answers no when the installer asks about such a card, and the installed system must then start with `cards=shielded`; the other installs answer yes. In `driver-vm-restart-pci-iommu-intel` each new Linux
+`install-plain` answers no when the installer asks about such a card, and the installed system must then start with `cards=shielded`; the other installs answer yes. `driver-vm-cards-*` changes the choice seven times while Linux runs: without an IOMMU each change must
+take the card or give it back, and with one that shields it the same guest must go on. In `driver-vm-restart-pci-iommu-intel` each new Linux
 gets the card of the one before. `make test-driver-vm-attack` has a guest that tells the card to write and read outside its memory and
 writes all over its configuration (`tools/driver-vm/try-lend`); the same orders must work inside its memory. Without an IOMMU (`driver-vm-attack-no-iommu`) the attack must succeed, so that what the user is told stays true. It needs a guest that is built first, so
 only the workflow `driver-vm` runs it on GitHub. QEMU does not show real resets or how long anything takes.

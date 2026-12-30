@@ -3632,6 +3632,29 @@ pub(crate) fn exposure(address: (u16, u8, u8, u8)) -> Option<(NotLent, Option<(u
     exposed(&functions, functions.iter().find(|function| function.address() == address)?)
 }
 
+/// The network cards that a guest has or could have.
+#[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+#[derive(Clone, Copy)]
+pub(crate) struct NetworkCards {
+    /// A guest has one that is not fully shielded, or had it and nothing confirmed that it let go of the guest's memory.
+    pub exposed: bool,
+    /// One is not lent only because it is not fully shielded.
+    pub left_out: bool,
+}
+
+#[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+pub(crate) fn network_cards() -> NetworkCards {
+    let functions = FUNCTIONS.lock();
+    let cards = || functions.iter().filter(|function| driver_class(function) == Some(DriverClass::Lent));
+    NetworkCards {
+        exposed: cards().any(|card| (card.assigned || card.quarantine.is_some()) && exposed(&functions, card).is_some()),
+        left_out: cards().any(|card| {
+            !card.assigned && card.quarantine.is_none()
+                && matches!(card.note, Some(DriverNote::NotLent(NotLent::NoIommu | NotLent::PastIommu | NotLent::InterruptsUnchecked | NotLent::Neighbour, ..)))
+        }),
+    }
+}
+
 /// What the installer has to tell the user: is there a network card that a guest can have, without everything that should
 /// shield it? `true`: it then reaches all memory.
 #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]

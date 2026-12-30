@@ -203,7 +203,8 @@ A card is lent also where nothing shields it fully (ADR-0067, the amendment). Th
   inside the guest (`guest-memory`; `user/vm-host/src/boot.rs` puts Linux there), except for the first MiB. It is kept for the next guest and never given back.
 * **An IOMMU, but another device in use beside the card, or interrupts that nobody checks:** the memory is as shielded as otherwise.
 * **`cards = "shielded"`** in `toren/boot.conf`, or `cards=shielded` on the boot line: such a card is not lent, and `hwinfo` says why. A device that the card
-  can reach and the card are then not in use at the same time.
+  can reach and the card are then not in use at the same time. The user can change it while Toren runs: if that means other cards, `vm-host` ends and starts again with those
+  (`protection_set`, `set_only_shielded` in `kernel/src/virtual_guest/host.rs`), and this does not count toward the restarts after failures.
 
 ### Which cards
 
