@@ -184,6 +184,8 @@ DOWNLOADED = [
     ("apps run org.example.fetcher cp /usr/etc/platform /home/Downloads/page", b""),
     ("apps run org.example.fetcher cat /home/Downloads/page", b"the runtime\n"),
     ("cat /user/Downloads/fetcher/page", b"the runtime\n"),
+    # Long enough that the shell looks again at what the user lets the app do.
+    ("apps run org.example.fetcher sleep 3", b""),
     ("ls /user/Downloads", b"   <DIR>  fetcher/\n0 file(s), 1 dir(s), 0 bytes\n"),
 ]
 

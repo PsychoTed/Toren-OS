@@ -73,6 +73,7 @@ mod native {
     use crate::tray;
     use crate::usage::Usage;
     use libtoren::Error;
+    use toren_gui_proto::installed::Name;
     use toren_settings::{AutoHide as Mode, Component as Id, Look};
 
     // Every colour comes from the selected theme (ADR-0028 section 5).
@@ -91,6 +92,15 @@ mod native {
         Tray(tray::Item),
         /// The padlock with the name of the app that has the focus, in this window.
         Permissions(usize),
+    }
+
+    /// The app that [`Desktop::sync_chip`] shows.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ChipApp {
+        /// Toren's own, in `APPS`.
+        Own(usize),
+        /// An installed one, by its name.
+        Installed(Name),
     }
 
     pub struct Desktop {
@@ -118,9 +128,9 @@ mod native {
         dock_press: Option<Option<Entry>>,
         /// The window with the focus and its app, in `APPS`, beside the start
         /// button (`app_chip`).
-        chip: Option<(usize, usize)>,
+        chip: Option<(usize, ChipApp)>,
         chip_drawn: Option<Rect>,
-        chip_app: Option<usize>,
+        chip_app: Option<ChipApp>,
         /// The window whose padlock a press is on.
         chip_press: Option<usize>,
         usage_press: bool,
@@ -490,12 +500,17 @@ mod native {
         /// The place beside the start button, when an app has the focus.
         fn chip_rect(&self) -> Option<Rect> {
             let name = self.chip_name()?;
-            app_chip::place(self.apps_rect(), self.width, name)
+            app_chip::place(self.apps_rect(), self.width, name.as_str())
         }
 
-        fn chip_name(&self) -> Option<&'static str> {
+        fn chip_name(&self) -> Option<Name> {
             let (_, app) = self.chip?;
-            Some(crate::i18n::text(crate::apps::APPS.get(app)?.label))
+            match app {
+                ChipApp::Own(app) => {
+                    Name::clean(crate::i18n::text(crate::apps::APPS.get(app)?.label))
+                }
+                ChipApp::Installed(name) => Some(name),
+            }
         }
 
         /// The window whose padlock is at `cursor`.
@@ -507,11 +522,20 @@ mod native {
 
         /// Show the app that has the focus. Every launched app is there but
         /// the terminal (`APPS[0]`), which is part of the system and not
-        /// locked in (ADR-0037 section 5). Returns what to repaint when it changed.
-        pub fn sync_chip(&mut self, windows: &Windows) -> [Option<Rect>; 2] {
-            self.chip = windows
-                .dock_focus()
-                .and_then(|slot| Some((slot, self.dock_apps[slot].filter(|&app| app != 0)?)));
+        /// locked in (ADR-0037 section 5). `installed`: the name of the installed app that a
+        /// window is of. Returns what to repaint when it changed.
+        pub fn sync_chip(
+            &mut self,
+            windows: &Windows,
+            installed: impl Fn(usize) -> Option<Name>,
+        ) -> [Option<Rect>; 2] {
+            self.chip = windows.dock_focus().and_then(|slot| {
+                let app = match self.dock_apps[slot] {
+                    Some(app) => (app != 0).then_some(ChipApp::Own(app)),
+                    None => installed(slot).map(ChipApp::Installed),
+                };
+                Some((slot, app?))
+            });
             let new = self.chip_rect();
             let old = core::mem::replace(&mut self.chip_drawn, new);
             // Two windows of one app look the same.
@@ -522,9 +546,10 @@ mod native {
             #[cfg(feature = "test-menu-trace")]
             match (new, self.chip_name()) {
                 (Some(Rect(x, y, w, h)), Some(name)) => crate::input::trace_line(format_args!(
-                    "gui-permissions: {} {} {name}\n",
+                    "gui-permissions: {} {} {}\n",
                     x + w / 2,
-                    y + h / 2
+                    y + h / 2,
+                    name.as_str()
                 )),
                 _ => crate::input::trace_line(format_args!("gui-permissions: none\n")),
             }
@@ -541,7 +566,7 @@ mod native {
             self.status_panel(display, rect)?;
             display.shape(app_chip::icon(rect), crate::vector::PADLOCK, palette().text);
             let Rect(x, y, width, _) = app_chip::name(rect);
-            display.desktop_text(x, y, width, name)
+            display.desktop_text(x, y, width, name.as_str())
         }
 
         /// Have room for this many windows.

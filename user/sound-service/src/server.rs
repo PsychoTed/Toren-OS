@@ -13,7 +13,7 @@ use crate::protocol::{self as sp, Volume, rights as may};
 use crate::ring::{BYTES, PAGES, PLAYING, Reader, SIGNAL, Writer};
 use core::fmt::Write;
 use libtoren::startup::Startup;
-use libtoren::wire::{HEADER_SIZE, Packet, header, u32_at};
+use libtoren::wire::{HEADER_SIZE, Packet, header, u32_at, u64_at};
 use libtoren::{
     Deadline, Endpoint, Error, Message, Notification, OwnedHandle, ReplyToken, clock_get,
     debug_write, flags, mem_create, mem_map_object, mem_map_object_part, rights,
@@ -25,6 +25,8 @@ const CALLS: u64 = 1;
 const PLACES: u64 = 0x3000_0000;
 const PLACE: u64 = 0x10_0000;
 const _: () = assert!(BYTES as u64 <= PLACE / 2);
+/// Programs that the user does not want to hear.
+const SILENT: usize = 64;
 /// Streams of one program, of all [`STREAMS`].
 const PROGRAM_STREAMS: usize = 4;
 /// Calls answered before the sound gets its turn.
@@ -96,6 +98,8 @@ struct Service {
     mixer: Mixer,
     streams: [Option<Reader>; STREAMS],
     programs: [Option<Peer>; STREAMS],
+    /// Their badges; 0: a free place.
+    silent: [u64; SILENT],
     controller: Option<Controller>,
 }
 
@@ -116,6 +120,7 @@ fn serve(clients: Endpoint, drivers: Endpoint, volume: Volume) -> Result<(), Err
         mixer: Mixer::new(volume),
         streams: [const { None }; STREAMS],
         programs: [const { None }; STREAMS],
+        silent: [0; SILENT],
         controller: None,
     };
     let mut look = 0;
@@ -150,8 +155,12 @@ impl Service {
             return;
         };
         let mut fates = [Fate::Waits; STREAMS];
+        let silent = self.programs.each_ref().map(|program| {
+            let badge = program.as_ref().map_or(0, |program| program.badge);
+            badge != 0 && self.silent.contains(&badge)
+        });
         let mixed = self.mixer.mix(
-            &mut self.streams,
+            (&mut self.streams, &silent),
             &mut fates,
             self.volume,
             &mut controller.writer,
@@ -218,7 +227,7 @@ impl Service {
             (sp::PROTOCOL, sp::VERSION)
         };
         for _ in 0..CALL_BURST {
-            let mut buffer = [0; HEADER_SIZE + 8];
+            let mut buffer = [0; HEADER_SIZE + 9];
             let mut message = Message::new(&mut buffer)?;
             let token = match endpoint.recv(&mut message, Deadline::Now) {
                 Ok(token) => token,
@@ -243,12 +252,24 @@ impl Service {
                     self.play(badge, &memory, wake)
                 }
                 (false, sp::PLAYER, (None, None, _), []) => match self.player(badge) {
-                    Ok(player) => {
-                        send(wire, token, sp::OK, &[], &[player]);
+                    Ok((badge, player)) => {
+                        send(wire, token, sp::OK, &badge.to_le_bytes(), &[player]);
                         continue;
                     }
                     Err(code) => Err(code),
                 },
+                (false, sp::SILENCE, (None, None, _), &[ref player @ .., silent @ 0..=1])
+                    if player.len() == 8 =>
+                {
+                    let player = u64_at(player, 0).unwrap_or(0);
+                    match self.silence(badge, player, silent == 1) {
+                        Ok(()) => {
+                            send(wire, token, sp::OK, &[], &[]);
+                            continue;
+                        }
+                        Err(code) => Err(code),
+                    }
+                }
                 (false, sp::VOLUME, (None, None, _), []) => {
                     let [percent, muted] = self.volume.encode();
                     let state = [percent, muted, self.controller.is_some().into()];
@@ -330,7 +351,7 @@ impl Service {
         Ok(answer)
     }
 
-    fn player(&mut self, badge: u64) -> Result<OwnedHandle, u32> {
+    fn player(&mut self, badge: u64) -> Result<(u64, OwnedHandle), u32> {
         if badge != 0 {
             return Err(sp::ERR_RIGHT);
         }
@@ -338,7 +359,28 @@ impl Service {
         let badge = may::PLAYER | self.player_count << 8 | may::PLAY;
         let given = rights::SEND | rights::GRANT;
         let player = self.players.mint(given, flags::TRANSFERABLE, badge);
-        player.map_err(|_| sp::ERR_BUSY)
+        player
+            .map(|player| (badge, player))
+            .map_err(|_| sp::ERR_BUSY)
+    }
+
+    fn silence(&mut self, badge: u64, player: u64, silent: bool) -> Result<(), u32> {
+        if badge != 0 {
+            return Err(sp::ERR_RIGHT);
+        }
+        if player & may::PLAYER == 0 {
+            return Err(sp::ERR_MALFORMED);
+        }
+        let known = self.silent.iter().position(|badge| *badge == player);
+        match (known, silent) {
+            (Some(at), false) => self.silent[at] = 0,
+            (None, true) => {
+                let free = self.silent.iter().position(|badge| *badge == 0);
+                self.silent[free.ok_or(sp::ERR_BUSY)?] = player;
+            }
+            _ => {}
+        }
+        Ok(())
     }
 }
 

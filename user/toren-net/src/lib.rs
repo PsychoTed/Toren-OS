@@ -116,13 +116,26 @@ pub fn address_of(service: Endpoint, target: &str) -> Result<[u8; 4], u32> {
     }
 }
 
-/// Ask the network service for a capability with only `rights`.
-pub fn limit(service: Endpoint, rights: u64) -> Result<OwnedHandle, u32> {
+/// Ask the network service for a capability with only `rights`, and its badge for [`change`].
+pub fn limit(service: Endpoint, rights: u64) -> Result<(u64, OwnedHandle), u32> {
     let mut buffer = [0; HEADER_SIZE + 8];
     let request = (np::PROTOCOL, np::VERSION, np::LIMIT);
     let rights = rights.to_le_bytes();
-    let (_, capability) = call_with(service, request, &rights, None, &mut [], &mut buffer)?;
-    capability.ok_or(BROKEN)
+    let mut badge = [0; 8];
+    match call_with(service, request, &rights, None, &mut badge, &mut buffer)? {
+        (8, Some(capability)) => Ok((u64::from_le_bytes(badge), capability)),
+        _ => Err(BROKEN),
+    }
+}
+
+/// From now on the program with this badge has these `rights`, also for what it has open.
+pub fn change(service: Endpoint, badge: u64, rights: u64) -> Result<(), u32> {
+    let mut payload = [0; 16];
+    payload[..8].copy_from_slice(&badge.to_le_bytes());
+    payload[8..].copy_from_slice(&rights.to_le_bytes());
+    let mut buffer = [0; HEADER_SIZE + 16];
+    let request = (np::PROTOCOL, np::VERSION, np::CHANGE);
+    call(service, request, &payload, &mut [], &mut buffer).map(|_| ())
 }
 
 /// Bytes in one call for programs with a small stack.

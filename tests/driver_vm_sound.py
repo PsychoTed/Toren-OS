@@ -4,7 +4,8 @@
     driver_vm_sound.py <QEMU monitor socket> <serial log> [play|linux]
 
 With `play` the shell plays through the sound service instead (docs/SOUND.md), and sets the volume. With `linux` it is
-the Linux program `paplay`, which uses PulseAudio, as an app that asks for sound and as one that does not.
+the Linux program `paplay`, which uses PulseAudio: as an app that asks for sound, as one that does not, and as one that
+the user has refused it.
 
 Exit status 0 if all is well; QEMU is stopped at the end in either case, in the orderly way that ends its recording. How late
 the guest was says nothing here: no hardware virtualization, and other tests beside it.
@@ -39,7 +40,11 @@ LINUX = {what: PLAYED[what] for what in [
     "an app that does not ask for sound has none": r"Connection failure: Connection refused"}
 TYPED = {
     "play": ["sound", "sound 100", "sound 101", "sound test", "sound off"],
-    "linux": ["sound 100", "apps run org.example.silent /app/tone.wav", "apps run org.example.loud /app/tone.wav"],
+    # The user has refused the third one its sound (ADR-0065, "What an app may do"). Its tone is short: if it is heard, the recording
+    # begins with it and has a gap after it.
+    "linux": ["sound 100", "apps run org.example.silent /app/tone.wav", "mkdir /user/apps/linux/org.example.refused",
+              "write /user/apps/linux/org.example.refused/rights 4", "apps run org.example.refused /app/tone.wav",
+              "apps run org.example.loud /app/tone.wav"],
 }
 KEYS = {" ": "spc", "\n": "ret", ".": "dot", "/": "slash"}
 

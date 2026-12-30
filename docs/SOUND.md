@@ -50,6 +50,8 @@ The capability `sound` has a badge that says what its holder may do (`user/sound
 desktop have everything. An app whose manifest asks for `sound` may play, and not set the volume. A program with a badge has at most four streams of the sixteen.
 
 `PLAYER` makes a capability that may only play, for a program that the caller starts. The shell uses it for Linux programs.
+`SILENCE` takes the badge of such a capability, and from then on nobody hears what it plays, until it is undone. Its sound still goes by the clock, so a video goes on. Only the
+system (badge 0) may ask for it: it is the switch for sound on an app's Permissions page ([ADR-0065](adr/0065-an-app-library-with-flathub.md#what-an-app-may-do)).
 
 Nothing in Toren records sound, and the service has no way to ask for it.
 
@@ -81,7 +83,7 @@ Linux program --+-- the service that they share: linux/pulse --(one stream)-- so
   are told, a video can keep its picture in step.
 * A program can set the volume of its own streams, not of the computer.
 * Without anything to play on, sound goes by the clock and is lost, so that a video goes on.
-* A `linux` command and a program that is started from Files can play. An installed app can if it says so (`sockets=pulseaudio`), as on Linux. Without the right, or without a sound service, there is no server.
+* A `linux` command and a program that is started from Files can play. An installed app can if it says so (`sockets=pulseaudio`), as on Linux, and the user has not switched it off. Without the right, or without a sound service, there is no server.
 
 What a program finds missing: recording (there is no microphone, and no "monitor" of what others play), shared memory, compressed formats, choosing between loudspeakers, and PipeWire's
 and ALSA's own ways to the hardware.
@@ -100,4 +102,4 @@ In QEMU without hardware help, programs that need many system calls for each pie
 gives a fair clock instead, but it does not work with every program: QEMU 8.2 can then deliver an interrupt twice to the sound guest after one injection, the second time while the guest has
 interrupts off. The guest hangs and nothing plays. QEMU's log (`-d in_asm,int`) shows the two deliveries without a VM exit between them.
 
-`make test-sound-panel` uses the panel with the pointer and the keys, with `SCREENSHOTS=<directory>` for pictures. `make test-driver-vm-sound` plays through all of it in QEMU (`driver-vm-sound-play-iommu-intel`, and `driver-vm-sound-linux-iommu-intel` with `paplay` in an app) and listens to the recording. `apps/check-music-player.py` plays files in Music on an ordinary image and listens in the same way.
+`make test-sound-panel` uses the panel with the pointer and the keys, with `SCREENSHOTS=<directory>` for pictures. `make test-driver-vm-sound` plays through all of it in QEMU (`driver-vm-sound-play-iommu-intel`, and `driver-vm-sound-linux-iommu-intel` with `paplay` in three apps: one that may play, one that does not ask, and one that the user has refused it) and listens to the recording. `apps/check-music-player.py` plays files in Music on an ordinary image and listens in the same way.

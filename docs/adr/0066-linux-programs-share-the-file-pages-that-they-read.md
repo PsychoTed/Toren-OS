@@ -115,3 +115,27 @@ About 13,900 parts were lent and 3,400 of them read. None was refused. **Not mea
 - A page with 70 owners is copied for the 71st.
 - The process's lock is still held while a part is fetched, so its other threads can have to wait. In QEMU that queue is now the largest part of what
   Chromium's main thread waits for.
+
+## What programs read is kept too (2026-12-29)
+
+Wine does not map all of its files. It reads many of its libraries with `read`, in each of its processes, and starts a dozen of them for one
+Windows program. Each read went to the disk. So `tfs-server` now answers `TREE_READ` from the same parts, and keeps them when they are read.
+
+- **The bytes are copied to the program.** Nobody gets pages by reading, and what a program may read is decided as before.
+- **The same limits** as above: only within one opened folder, the same memory, the same order in which parts go.
+- **When a part is kept:** if a program reads from its beginning, or comes back to it. A few bytes in the middle of a large file are read alone, as before. So are
+  files that have less than 4 KiB in the part.
+- **What was written** is forgotten at once. A part that was written to lately is not kept again by a read, or a program that writes and reads small pieces in turn
+  would read 64 KiB each time.
+
+**Measured** by starting an installed Notepad++ after a restart. QEMU without KVM, 4 processors, 4 GiB, one run each. The slow disk is limited to 60 requests each second, about
+what a hard disk does when it has to move for each of them:
+
+| | Before | After |
+|---|---|---|
+| Read from the disk | 446 MB in 48,300 requests | 133 MB in 10,100 requests |
+| Until its window shows | 208 s | 135 s |
+| The same with the slow disk | 905 s | 281 s |
+
+With the slow disk most of Wine's services gave up waiting before the change (`service "Winedevice1" failed to start` and so on). After it one did.
+**Not measured on real hardware.**

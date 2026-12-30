@@ -18,6 +18,8 @@ const PAD: u32 = 8;
 const GAP: u32 = 8;
 /// At most this wide is a letter, at any scale (as in the usage panel).
 const LETTER: u32 = 8;
+/// The longest name, in letters. That of an installed app is a stranger's and can be longer.
+pub const LETTERS: usize = 32;
 
 /// Its place: right of the start `button`, or left of it where the right has
 /// no room. None where neither has: the Apps menu lists the same pages.
@@ -31,6 +33,12 @@ pub fn place(button: Rect, screen: u32, name: &str) -> Option<Rect> {
         x.checked_sub(GAP + wide)?
     };
     Some(Rect(left, y, wide, height))
+}
+
+/// The name of an app as it is here.
+pub fn short(name: &str) -> &str {
+    let end = name.char_indices().nth(LETTERS);
+    end.map_or(name, |(end, _)| name[..end].trim_end())
 }
 
 /// The padlock in a place from [`place`].
@@ -70,6 +78,14 @@ mod tests {
 
     #[test]
     fn every_app_has_room_on_the_smallest_screen() {
+        assert_eq!(short("Räknare"), "Räknare");
+        let long = "å".repeat(40);
+        assert_eq!(short(&long).chars().count(), LETTERS);
+        assert_eq!(
+            short(&format!("{} b", "a".repeat(LETTERS - 1))).len(),
+            LETTERS - 1
+        );
+        assert!(place(Rect(8, 8, 40, 24), 640, short(&long)).is_some());
         for app in crate::apps::APPS {
             let label = crate::i18n::text(app.label);
             assert!(place(Rect(8, 8, 40, 24), 640, label).is_some(), "{label}");

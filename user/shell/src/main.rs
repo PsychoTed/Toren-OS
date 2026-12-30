@@ -79,6 +79,7 @@ mod target {
         process_kill, process_label, process_spawn, process_status, rights, startup::Startup,
     };
 
+    mod app_rights;
     mod apps;
     mod clock;
     mod fetch;
