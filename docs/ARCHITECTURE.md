@@ -407,7 +407,15 @@ FB_CLEAR and the three MMIO immunity bits govern the MMIO Stale Data case.
 RFDS_CLEAR and RFDS_NO govern the RFDS case. Both are evaluated independently
 of MDS_NO. Toren clears on every user return on affected CPUs, since user-space
 drivers can access MMIO. AMD and Hygon do not use these Intel buffer-clearing
-mechanisms, though the processors from Zen 3 on would need `VERW` too (TSA, DOS-304). Selection depends on the CPU and microcode exposing the features.
+mechanisms.
+
+AMD's processors of families 19h (Zen 3 and Zen 4) and 1Ah (Zen 5) are open to TSA (DOS-304): a program can learn what the kernel or
+another program handled shortly before. `VERW` clears that too, with new enough microcode. Family 1Ah says when it does (`VERW_CLEAR`). Family 19h does not, so there the microcode's
+revision is compared with AMD's list [\[TSA\]](https://www.amd.com/content/dam/amd/en/documents/resources/bulletin/technical-guidance-for-mitigating-transient-scheduler-attacks.pdf). These processors also clear before
+they sleep, since the other thread of the core then gets their part of the buffers. Toren loads no microcode: it comes with the computer's firmware, and `security` says when that is too old. Processors that say that they are safe
+do not pay.
+
+Before a virtual machine runs, `VERW` clears on every processor that uses it. Selection depends on the CPU and microcode exposing the features.
 This does not cover retpoline or CET.
 
 ### The kernel against Spectre v2 (DOS-303)
@@ -415,7 +423,18 @@ This does not cover retpoline or CET.
 A program can teach the processor where the kernel's indirect jumps go. Processors with enhanced (Intel) or automatic (AMD) IBRS prevent it once a bit is set at start. Older ones with IBRS
 must be told at each way into the kernel, and told off on the way out, which about doubles the cost of a system call. There it is done
 for Linux and Windows programs and virtual machines, unless the user chooses more or less with `branches=`. While the barrier between programs is off it is done for all.
+Some AMD processors do not have IBRS, as the Ryzen 7 3700X (Zen 2). There nothing protects the kernel (DOS-315, [#1178](https://github.com/PsychoTed/Toren-OS/issues/1178)).
 `switch_user_domain` decides when a CPU changes program, after the barrier. [ADR-0076](adr/0076-foreign-code-is-marked-by-toren.md) has the rules, what is not covered, and what it costs. `security` shows the state.
+
+An empty system call on John's Ryzen computers, in cycles, with `test=core_threads_speed` on the hardware test image on 2026-12-30 (two rounds):
+
+| Processor | Neither | IBRS | `VERW` | Both |
+|---|---|---|---|---|
+| Ryzen 7 5700X3D (Zen 3, microcode 0x0A201213) | 181 / 181 | 431 / 421 | 703 / 690 | 947 / 923 |
+| Ryzen 7 3700X (Zen 2, microcode 0x08701035) | 227 / 227 | has none | not needed | |
+
+On the 5700X3D both together add about 0.25 µs to a call from a Linux or Windows program, and `VERW` alone about 0.17 µs to one from Toren's own. A message there and back takes 7 µs on one CPU without them and 8 µs with both.
+Real programs have not been measured there. In the test of the core's two threads, one thread per core kept 51 to 97 % of the speed on the 5700X3D and 53 to 99 % on the 3700X, depending on the work.
 
 ### The two threads of a core (SMT, DOS-267)
 

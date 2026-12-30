@@ -11,8 +11,8 @@ use crate::{
     About, Address, Card, Cards, Children, Connect, Connection, Counter, CounterState, End, Entry,
     FileEvent, Files, Flow, HostError, Info, Kind, Known, Listener, ListenerState, Lock, LockOwner,
     Metadata, Namespaces, News, Node, OpenFile, OpenState, Opened, PairChange, PairNumber,
-    PairState, Passed, Peer, Pipe, PipeState, Pipes, Processes, Reader, Received, Seen, Session,
-    Side, Source, Status, Target, Terminal, Timer, Watcher, WatcherState, Watching,
+    PairState, Passed, Peer, Pipe, PipeState, Pipes, Processes, Reader, Received, Seen, SentSocket,
+    Session, Side, Source, Status, Target, Terminal, Timer, Watcher, WatcherState, Watching,
 };
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
@@ -419,6 +419,16 @@ impl<C: Channel> Member<C> {
         while let Some((&open, _)) = self.own.first_key_value() {
             self.share(open);
         }
+    }
+
+    /// For [`Host::hold_sent`](crate::Host::hold_sent), and for the opposite.
+    pub fn hold_sent(&mut self, sent: SentSocket, more: bool) {
+        let hold = Hold::Sent(sent);
+        self.tell(&if more {
+            Call::Hold(hold)
+        } else {
+            Call::Release(hold)
+        });
     }
 
     /// A child in a process of its own, which gets these of what this one holds. Returns the numbers of the

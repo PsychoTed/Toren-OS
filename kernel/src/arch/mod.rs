@@ -167,7 +167,7 @@ pub enum Buffers {
     /// It could, so they are cleared before each program goes on (`VERW`).
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code, reason = "only x86-64 looks yet"))]
     Cleared = 2,
-    /// It can: the microcode does not know how, or the kernel does not use it (DOS-304).
+    /// It can: the CPU needs newer microcode, which comes with the computer's firmware.
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code, reason = "only x86-64 looks yet"))]
     Left = 3,
 }
