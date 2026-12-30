@@ -37,6 +37,10 @@ RUNTIME_ID = "org.freedesktop.Platform"
 FLATHUB = "https://github.com/flathub/{}.git"
 # WineHQ's finished parts, and the source beside them.
 WINEHQ = re.compile(r"(https://dl\.winehq\.org/wine/(wine-(?:mono|gecko))/([0-9.]+)/)\2-\3-x86(?:_64)?\.tar\.xz")
+# Others that keep archives. They have nothing to do with the makers of the runtime, but every file is checked.
+NIXOS = "https://tarballs.nixos.org/sha256/{}"
+GENTOO = "https://distfiles.gentoo.org/distfiles/{}/{}"
+MACPORTS = "https://distfiles.macports.org/{}/{}"
 # GitHub takes files under 2 GiB. A part that is itself longer than this is an error.
 VOLUME = 1900 << 20
 AT_ONCE = 12
@@ -169,6 +173,15 @@ def file_name(url, commit=None):
     return parts[-2] if parts[-1] == "download" else parts[-1]
 
 
+def keepers(url, sha256):
+    """Where other systems keep an archive, if they have it: NixOS under its SHA-256, Gentoo under its name in a folder named
+    after the start of the name's BLAKE2b, MacPorts, which keeps old ones too, in a folder named after the program."""
+    name = file_name(url)
+    program = re.match(r"(.+?)[-_]v?[0-9]", name)
+    return [NIXOS.format(sha256), GENTOO.format(hashlib.blake2b(name.encode()).hexdigest()[:2], name),
+            *([MACPORTS.format(program[1], name)] if program else [])]
+
+
 class Collection:
     def __init__(self, folder, only):
         self.folder = folder
@@ -219,6 +232,8 @@ class Collection:
             is_git = name.endswith(".tar.zst")
             others = [there + own.removeprefix(here) for here, there in self.mirrors
                       if check and own.startswith(here) and is_git == (there.startswith("https://gitlab.com/") and "/raw/" not in there)]
+            if check and not is_git:
+                others += keepers(own, check)
             errors = []
             for url in [own, *others]:
                 try:

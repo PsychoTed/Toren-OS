@@ -60,6 +60,9 @@ pub(crate) struct UserSpeculation {
     pub ibpb: bool,
     pub fill_rsb: bool,
     pub clear_buffers: bool,
+    /// Before it sleeps too: then the other thread of the core gets its part of the buffers (TSA). On Intel's processors that leak, the
+    /// threads can read from each other anyway (`threads_leak`).
+    pub clear_before_sleep: bool,
 }
 
 const fn amd_speculation_policy(features: u32) -> UserSpeculation {
@@ -68,6 +71,7 @@ const fn amd_speculation_policy(features: u32) -> UserSpeculation {
         ibpb,
         fill_rsb: ibpb && features & AMD_IBPB_RET == 0,
         clear_buffers: false,
+        clear_before_sleep: false,
     }
 }
 
@@ -88,10 +92,12 @@ pub(crate) fn user_speculation_policy() -> UserSpeculation {
                 ibpb: edx & (1 << 26) != 0,
                 fill_rsb: false,
                 clear_buffers: intel_clear_buffers(edx, arch, tsx),
+                clear_before_sleep: false,
             }
         }
         _ if is_amd_family_vendor(ebx, edx, ecx) && max_ext_leaf() >= 0x8000_0008 => {
-            amd_speculation_policy(cpuid(0x8000_0008, 0)[1])
+            let clears = matches!(buffers(), Buffers::Cleared);
+            UserSpeculation { clear_buffers: clears, clear_before_sleep: clears, ..amd_speculation_policy(cpuid(0x8000_0008, 0)[1]) }
         }
         _ => UserSpeculation::default(),
     }
@@ -107,14 +113,47 @@ const fn intel_buffers(features: u32, arch: u64, tsx_enabled: bool) -> Buffers {
     }
 }
 
-/// `eax` is leaf 1's: TSA is in family 19h (Zen 3 and Zen 4), except in what says otherwise in leaf 0x80000021.
-const fn amd_buffers(eax: u32, leaf_21: u32) -> Buffers {
-    let family = (eax >> 8 & 0xf) + (eax >> 20 & 0xff);
-    if family == 0x19 && leaf_21 & TSA_NO != TSA_NO { Buffers::Left } else { Buffers::Unneeded }
+const IA32_MICROCODE_REVISION: u32 = 0x8b;
+/// TSA_SQ_NO, TSA_L1_NO and TSA_FILL_NO, in ECX of leaf 0x80000021, and VERW_CLEAR, in its EAX.
+const TSA_SQ_L1_NO: u32 = 1 << 1 | 1 << 2;
+const TSA_FILL_NO: u32 = 1 << 7;
+const AMD_VERW_CLEAR: u32 = 1 << 5;
+/// The first microcode for each processor of family 19h with which `VERW` clears (AMD, "Technical guidance for mitigating transient
+/// scheduler attacks", appendix). They never say so themselves. All but the last two digits are the processor.
+const TSA_MICROCODE: [u32; 16] = [
+    0x0a00_11d7, 0x0a00_123b, 0x0a00_820d, 0x0a10_114c, 0x0a10_124c, 0x0a10_8109, 0x0a20_102e, 0x0a20_1211,
+    0x0a40_4108, 0x0a50_0012, 0x0a60_120a, 0x0a70_4108, 0x0a70_5208, 0x0a70_8008, 0x0a70_c008, 0x0aa0_0216,
+];
+
+/// The microcode that the CPU has. Only for Intel's and AMD's own.
+#[cfg(feature = "selftest")]
+pub fn microcode() -> u32 {
+    let [_, ebx, ecx, edx] = cpuid(0, 0);
+    // Intel's has the number in the upper half.
+    if is_amd_family_vendor(ebx, edx, ecx) { rdmsr(IA32_MICROCODE_REVISION) as u32 } else { (rdmsr(IA32_MICROCODE_REVISION) >> 32) as u32 }
 }
 
-/// TSA_SQ_NO and TSA_L1_NO.
-const TSA_NO: u32 = 1 << 1 | 1 << 2;
+/// TSA (CVE-2024-36350 and CVE-2024-36357) is in Zen 3 and Zen 4 (family 19h) and Zen 5 (a part of family 1Ah). `signature` is EAX of leaf 1, `eax`
+/// and `ecx` are of leaf 0x80000021, and `microcode` is the revision that the CPU has.
+const fn amd_buffers(signature: u32, eax: u32, ecx: u32, microcode: u32) -> Buffers {
+    let family = (signature >> 8 & 0xf) + (signature >> 20 & 0xff);
+    let model = signature >> 4 & 0xf | signature >> 12 & 0xf0;
+    let safe = match (family, model) {
+        (0x19, _) => TSA_SQ_L1_NO,
+        (0x1a, 0..=0x4f | 0x60..=0x7f) => TSA_SQ_L1_NO | TSA_FILL_NO,
+        _ => return Buffers::Unneeded,
+    };
+    if ecx & safe == safe {
+        return Buffers::Unneeded;
+    }
+    let mut known = eax & AMD_VERW_CLEAR != 0;
+    let mut i = 0;
+    while family == 0x19 && i < TSA_MICROCODE.len() {
+        known |= microcode >> 8 == TSA_MICROCODE[i] >> 8 && microcode >= TSA_MICROCODE[i];
+        i += 1;
+    }
+    if known { Buffers::Cleared } else { Buffers::Left }
+}
 
 pub(crate) fn buffers() -> Buffers {
     let [max, ebx, ecx, edx] = cpuid(0, 0);
@@ -124,8 +163,11 @@ pub(crate) fn buffers() -> Buffers {
             intel_buffers(cpuid(7, 0)[3], arch, tsx)
         }
         _ if is_amd_family_vendor(ebx, edx, ecx) => {
-            let leaf = if max_ext_leaf() >= 0x8000_0021 { cpuid(0x8000_0021, 0)[2] } else { 0 };
-            amd_buffers(cpuid(1, 0)[0], leaf)
+            let signature = cpuid(1, 0)[0];
+            let [eax, _, ecx, _] = if max_ext_leaf() >= 0x8000_0021 { cpuid(0x8000_0021, 0) } else { [0; 4] };
+            // Asked about only where it matters. A hypervisor may answer anything, which then counts as too old.
+            let affected = !matches!(amd_buffers(signature, 0, 0, 0), Buffers::Unneeded);
+            amd_buffers(signature, eax, ecx, if affected { rdmsr(IA32_MICROCODE_REVISION) as u32 } else { 0 })
         }
         _ => Buffers::Unknown,
     }
@@ -339,6 +381,13 @@ pub(crate) fn ept_large_pages(code: bool) -> bool {
     rdmsr(IA32_VMX_EPT_VPID_CAP) & LARGE_PAGES != 0 && (!code || arch_capabilities() & IF_PSCHANGE_MC_NO != 0)
 }
 
+/// Clears what the kernel left in the CPU's buffers. Only on a CPU where `VERW` does that.
+#[inline]
+pub(super) fn clear_buffers() {
+    // SAFETY: it reads a selector and changes ZF. Only the form with a memory operand clears.
+    unsafe { asm!("verw word ptr [rip + {}]", sym VERW_SELECTOR, options(nostack, readonly)) };
+}
+
 pub(crate) fn has_pcid() -> bool {
     cpuid(1, 0)[2] & (1 << 17) != 0
 }
@@ -420,11 +469,19 @@ const _: () = {
     assert!(matches!(intel_buffers(0, 0, false), Buffers::Left));
     assert!(matches!(intel_buffers(0, MDS_NO, true), Buffers::Left));
     assert!(matches!(intel_buffers(MD_CLEAR, NEW, true), Buffers::Unneeded));
-    // Zen 2, Zen 3, a newer one of its family, Zen 5.
-    assert!(matches!(amd_buffers(0x0087_0f10, 0), Buffers::Unneeded));
-    assert!(matches!(amd_buffers(0x00a2_0f12, 0), Buffers::Left));
-    assert!(matches!(amd_buffers(0x00a2_0f12, TSA_NO), Buffers::Unneeded));
-    assert!(matches!(amd_buffers(0x00b4_0f40, 0), Buffers::Unneeded));
+    // Zen 2.
+    assert!(matches!(amd_buffers(0x0087_0f10, 0, 0, 0), Buffers::Unneeded));
+    // Zen 3: microcode that is too old, new enough, or for another processor, and what a hypervisor or a later one can say.
+    assert!(matches!(amd_buffers(0x00a2_0f12, 0, 0, 0x0a20_1210), Buffers::Left));
+    assert!(matches!(amd_buffers(0x00a2_0f12, 0, 0, 0x0a20_1211), Buffers::Cleared));
+    assert!(matches!(amd_buffers(0x00a2_0f12, 0, 0, 0x0a20_1300), Buffers::Left));
+    assert!(matches!(amd_buffers(0x00a2_0f12, AMD_VERW_CLEAR, 0, 0), Buffers::Cleared));
+    assert!(matches!(amd_buffers(0x00a2_0f12, 0, TSA_SQ_L1_NO, 0), Buffers::Unneeded));
+    // Zen 5, and a model of its family that AMD does not name.
+    assert!(matches!(amd_buffers(0x00b4_0f40, 0, TSA_SQ_L1_NO, 0), Buffers::Left));
+    assert!(matches!(amd_buffers(0x00b4_0f40, AMD_VERW_CLEAR, 0, 0), Buffers::Cleared));
+    assert!(matches!(amd_buffers(0x00b4_0f40, 0, TSA_SQ_L1_NO | TSA_FILL_NO, 0), Buffers::Unneeded));
+    assert!(matches!(amd_buffers(0x00b5_0f00, 0, 0, 0), Buffers::Unneeded));
     assert!(intel_threads_leak(0, false));
     assert!(intel_threads_leak(RDCL_NO, false));
     assert!(intel_threads_leak(MDS_NO, false));

@@ -42,6 +42,7 @@ pub struct PerCpu {
     /// Användarens `rsp` under systemanropets första instruktioner (`gs:[16]`).
     pub user_rsp: AtomicU64,
     clear_user_buffers: AtomicBool,
+    clear_before_sleep: AtomicBool,
     ibpb: AtomicBool,
     fill_rsb: AtomicBool,
     /// IBRS is on in the kernel and off in programs (`cpu::KernelBranches::EachEntry`). `spec_program` is what programs have
@@ -86,6 +87,7 @@ impl PerCpu {
             kernel_rsp: AtomicU64::new(0),
             user_rsp: AtomicU64::new(0),
             clear_user_buffers: AtomicBool::new(false),
+            clear_before_sleep: AtomicBool::new(false),
             ibpb: AtomicBool::new(false),
             fill_rsb: AtomicBool::new(false),
             ibrs: AtomicBool::new(false),
@@ -176,6 +178,24 @@ pub(crate) fn init_user_speculation() {
     local.ibpb.store(policy.ibpb, Ordering::Relaxed);
     local.fill_rsb.store(policy.fill_rsb, Ordering::Relaxed);
     local.clear_user_buffers.store(policy.clear_buffers, Ordering::Relaxed);
+    local.clear_before_sleep.store(policy.clear_before_sleep, Ordering::Relaxed);
+}
+
+/// Clears the CPUs' buffers or does not, to measure what it costs. Only where they need it.
+#[cfg(feature = "selftest")]
+pub fn test_clearing(on: bool) {
+    let policy = cpu::user_speculation_policy();
+    for p in PERCPU {
+        p.clear_user_buffers.store(on && policy.clear_buffers, Ordering::Relaxed);
+        p.clear_before_sleep.store(on && policy.clear_before_sleep, Ordering::Relaxed);
+    }
+}
+
+/// Whether this CPU clears its buffers before it sleeps.
+#[inline]
+pub(super) fn clears_before_sleep() -> bool {
+    // The self-tests go this way on other CPUs too.
+    this_cpu().clear_before_sleep.load(Ordering::Relaxed) || (cfg!(feature = "selftest") && cpu::pretends_ibrs())
 }
 
 /// The user has chosen speed before the barrier between programs (`barrier = "off"`).
@@ -258,6 +278,14 @@ pub(super) fn refresh_branches() {
         super::user::guard_branches(local, wants);
     }
     local.refreshed.fetch_add(1, Ordering::Release);
+}
+
+/// A guest is about to run on this CPU: it gets no more to see of the kernel than a program does. Interrupts are off.
+#[cfg(feature = "hypervisor")]
+pub(crate) fn before_guest() {
+    if this_cpu().clear_user_buffers.load(Ordering::Relaxed) {
+        cpu::clear_buffers();
+    }
 }
 
 /// A guest has just stopped running on this CPU, and may have taught it branches. Interrupts are off.

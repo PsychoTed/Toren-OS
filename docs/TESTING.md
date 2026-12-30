@@ -94,8 +94,8 @@ disks. Those had grown to 68 KiB of it (732 KiB with them, 664 without).
   fails above 13.5 KiB. It does not see calls through pointers, so it complements the cases, not replaces them.
 - **Guards.** Each kernel prints `TEST: build selftest=<0|1> tests=<n> cases=<0|1>` first of all (also in cases that
   stop during boot), and `tests/run.sh` fails a case that ran on the wrong kernel. On the self-test kernel
-  `n` must equal `tests/selftests.txt` exactly, so a self-test cannot be lost to a wrong `cfg` without that
-  file changing in the same PR. A case that needs the self-tests (`selftest`, `stress`, `parked`, `ap_alloc_fail`)
+  `n` must be the number of names in `tests/selftests.txt`, and the names must be those in `kernel/src/selftest.rs`, so a self-test cannot be lost to a wrong `cfg` or by
+  mistake without that file changing in the same PR. It has names and not a number, since two PRs that both write 117 merge without a conflict when there are 118 (#1149). A case that needs the self-tests (`selftest`, `stress`, `parked`, `ap_alloc_fail`)
   fails on a kernel without them (`error selftests_not_built`), and one of `cases.rs` on a kernel without that (`error unknown_case`), never an empty pass.
 - `make check-arm` builds all three for aarch64.
 
@@ -114,7 +114,7 @@ disks. Those had grown to 68 KiB of it (732 KiB with them, 664 without).
   choice, with one from the boot line and with one from `toren/boot.conf`, and with more CPUs than Toren uses. All self-tests also run with `threads=apart` and
   with `threads=one`. The self-test `core_groups` changes between all four ways while programs run; the scheduler counts every time that two groups would share a core, there and in all other
   tests: never. `core-threads-speed` only checks that the measurement works, since QEMU's CPUs share no cores. Whether anything *leaks* is not tested.
-- `test=selftest` runs all self-tests (their number is in `tests/selftests.txt`; including capabilities, `cap list` and IPC from the kernel, on several cores and from ring 3, and user mode: a program that makes
+- `test=selftest` runs all self-tests (they are listed in `tests/selftests.txt`; including capabilities, `cap list` and IPC from the kernel, on several cores and from ring 3, and user mode: a program that makes
   syscalls and checks that registers are preserved, one that just spins and must be preempted by
   the timer in ring 3, eleven programs that fault (privileged instructions, I/O port, `int 0x20`,
   kernel memory, writing to own code, executing on the stack, invalid instruction, SSE, x87 and the
@@ -233,7 +233,7 @@ disks. Those had grown to 68 KiB of it (732 KiB with them, 664 without).
   QEMU's monitor and prints RIP and function (with inlined callers) per core (saved as
   `build/test/<case>.hang`, uploaded with the logs in CI); the KASLR offset
   comes from the line `TEST: kaslr exception=...` that test mode writes first (DOS-035). The case `ap-alloc-fail` also logs
-  every interrupt (`-d int`) and shows the exception chain before a triple fault. `TEST_FILTER=crash make test`
+  every interrupt (`-d int`) until the kernel has written its first line, and shows the exception chain before a triple fault. `TEST_FILTER=crash make test`
   runs only certain cases. General cases run in parallel (`TEST_JOBS`). Timer cases run serially afterward, and CI
   gives them a separate job. `TEST_GROUP=general` or `TEST_GROUP=timer` selects either set, and `TEST_LIST=1`
   prints the selected names without running them. Each self-test prints its duration

@@ -6,7 +6,7 @@
 # feature `selftest` (`make iso-selftest`); `cases`, built with `test-cases`
 # (`make kernel-cases`); or `release`, the kernel that `make` puts on the ISO.
 # Each case checks that it ran on the kernel it names, and that the self-test
-# kernel has exactly the number of self-tests in tests/selftests.txt
+# kernel has exactly the self-tests in tests/selftests.txt
 # (docs/TESTING.md, "Three kernels"). The kernel exits QEMU through
 # isa-debug-exit: code 33 = pass, 35 = fail. Anything else (timeout, triple
 # fault, reboot) is also a failure. Logs end up in build/test/<case>.log.
@@ -45,7 +45,7 @@ KERNEL_CASES=kernel/target/test-cases/x86_64-unknown-none/release/kernel
 ISO_ROOT=build/iso_root
 ISO=build/toren-x86_64.iso
 ISO_ROOT_SELFTEST=build/iso_root_selftest
-SELFTESTS=$(awk '!/^#/ && NF { print $1; exit }' tests/selftests.txt)
+SELFTESTS=$(grep -c '^[a-z]' tests/selftests.txt)
 OUT=build/test
 BUDGET=tests/budget.txt
 if [ "$VIRTUAL_GUEST" = 1 ]; then
@@ -59,7 +59,11 @@ if [ "$LIST" != 1 ]; then
         # The timer cases need no kernel with test cases: CI's job for them does not build one.
         [ "$GROUP" = timer ] || [ -f "$KERNEL_CASES" ] || { echo "Missing $KERNEL_CASES: run 'make kernel-cases' first." >&2; exit 2; }
         [ -f "$ISO" ] || { echo "Missing $ISO: run 'make iso' first." >&2; exit 2; }
-        [ -n "$SELFTESTS" ] || { echo "Missing the self-test count in tests/selftests.txt." >&2; exit 2; }
+        # The kernel says only how many it has, so compare the names with its source first.
+        if ! diff <(grep '^[a-z]' tests/selftests.txt) <(grep -oE 'Test \{ id: "[a-z0-9_]+"' kernel/src/selftest.rs | cut -d'"' -f2 | LC_ALL=C sort) >&2; then
+            echo "tests/selftests.txt (<) and kernel/src/selftest.rs (>) have different self-tests. The file has them in alphabetical order." >&2
+            exit 2
+        fi
         [ -f "$OVMF" ] || { echo "Missing UEFI firmware $OVMF (set OVMF=...)." >&2; exit 2; }
     fi
     rm -rf "$OUT" && mkdir -p "$OUT"
@@ -1031,7 +1035,7 @@ run_case_once() {
     [[ "$name" == timer-* ]] && accelerator=(-icount shift=2,sleep=off)
     [ "$fw" = uefi ] && fwflag=(-bios "$OVMF")
     local start=$SECONDS
-    rm -f "$OUT/$name.mon" "$OUT/$name.hang"
+    rm -f "$OUT/$name.mon" "$OUT/$name.hang" "$OUT/$name.log"
     local first_boot=33
     if [[ "$name" = poweroff-tfs ]]; then
         # First boot: write /s.txt and run `shutdown`. QEMU must end through
@@ -1060,8 +1064,8 @@ run_case_once() {
     # `ap-alloc-fail` has given sporadic triple faults in CI before the kernel
     # printed anything (DOS-035): also log every interrupt and exception
     # (`int`), so the end of the QEMU log shows the exception chain before the
-    # triple fault. Only here, and only until the self-tests begin: the log is
-    # large and slows the run down (DOS-312).
+    # triple fault. Only here, and only until the kernel has written its first line: every interrupt is a page
+    # of text, which made the self-tests after it take twice as long (DOS-312).
     local qmp=()
     [[ "$name" = reboot* ]] && qmp=(-qmp "unix:$OUT/$name.qmp,server=on,wait=off")
     # The last one counts.
@@ -1079,6 +1083,15 @@ run_case_once() {
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 "${fwflag[@]}" \
         -d "$dflags" -D "$OUT/$name.qemu.log" >/dev/null 2>"$OUT/$name.stderr" &
     local qpid=$!
+    if [ "$name" = ap-alloc-fail ]; then
+        (
+            until grep -aqs '^TEST: ' "$OUT/$name.log"; do
+                kill -0 "$qpid" 2>/dev/null || exit
+                sleep 0.2
+            done
+            python3 -I tests/qemu_log.py "$OUT/$name.mon" cpu_reset,guest_errors
+        ) &
+    fi
     # Shortly before the timeout: where is each core? (DOS-035)
     (
         sleep $((TIMEOUT - 30))
@@ -1087,11 +1100,6 @@ run_case_once() {
         fi
     ) &
     local wpid=$!
-    local log_pid=""
-    if [ "$name" = ap-alloc-fail ]; then
-        timeout "$TIMEOUT" python3 -I tests/qemu_log_start.py "$OUT/$name.mon" "$OUT/$name.log" > "$OUT/$name.log-start" 2>&1 &
-        log_pid=$!
-    fi
     # The scripts that type get as long as QEMU, so that one that hangs fails its case and not the whole run.
     local input_pid="" events_pid=""
     if [[ "$name" = reboot* ]]; then
@@ -1191,7 +1199,7 @@ run_case_once() {
     # These end when their input script has judged the run and stopped QEMU.
     [[ "$name" = @(linux-programs|linux-libraries|linux-typing|linux-shell|linux-confine|linux-filter|linux-wine|linux-windows|linux-many-windows|linux-gtk|memory-full|usb-net|network-time|usb-log-save|driver-vm-usb|driver-vm-restart*|driver-vm-pci-*|driver-vm-attack-*|driver-vm-sound-*|driver-vm-wifi*) && "$rc" = 0 && "$input_rc" = 0 ]] && rc=33
     [[ -n "$events_pid" ]] && wait "$events_pid"
-    kill "$wpid" ${log_pid:+"$log_pid"} 2>/dev/null
+    kill "$wpid" 2>/dev/null
     wait "$wpid" 2>/dev/null
     # The exit codes of QEMU itself, for `run_case`'s retry (DOS-192/194).
     echo "$rc $first_boot" > "$OUT/$name.rc"
