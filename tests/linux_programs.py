@@ -171,13 +171,15 @@ LOCKED_IN = [
     ("linux /linux/bin/linux-helper", (PRINTED / "helper.txt").read_bytes()),
     ("linux /linux/bin/linux-locked-in refused", (PRINTED / "locked_in_refused.txt").read_bytes()),
     ("linux /linux/bin/linux-locked-in leftovers", LEFTOVERS),
-    # With filters for system calls, of a program with several threads.
-    ("linux /linux/bin/linux-filtered", (PRINTED / "filtered.txt").read_bytes()),
-    ("linux /linux/bin/linux-filtered refused", (PRINTED / "filtered_refused.txt").read_bytes()),
-    ("linux /linux/bin/linux-locked-in leftovers filter", FILTERED_LEFTOVERS),
     ("apps run org.example.locked", (PRINTED / "locked_in.txt").read_bytes()),
     ("apps run org.example.locked refused", (PRINTED / "locked_in_refused.txt").read_bytes()),
     ("apps run org.example.locked app", IN_APP),
+]
+# With filters for system calls, of programs with several threads. In the `linux-filter` case, for the same reason.
+FILTERED = [
+    ("linux /linux/bin/linux-filtered", (PRINTED / "filtered.txt").read_bytes()),
+    ("linux /linux/bin/linux-filtered refused", (PRINTED / "filtered_refused.txt").read_bytes()),
+    ("linux /linux/bin/linux-locked-in leftovers filter", FILTERED_LEFTOVERS),
 ]
 # What an app saves in Downloads is in the user's, in a folder of the app's own, which is the same at the next start.
 DOWNLOADED = [
@@ -271,10 +273,15 @@ def confined(log, type_line):
     return (
         ran_lines(log, type_line, LOCKED_IN)
         and stayed_confined(log, type_line)
-        and stayed_confined(log, type_line, "filter", FILTERED_HOSTILE)
         and ran_lines(log, type_line, DOWNLOADED)
         and raced_safely(log, type_line)
     )
+
+
+def filtered(log, type_line):
+    """The same lock taken with a filter for system calls, by programs with several threads (the `linux-filter` case;
+    ADR-0063, amendment): what filters answer, what is left in memory, and the hostile program. Returns whether all held."""
+    return ran_lines(log, type_line, FILTERED) and stayed_confined(log, type_line, "filter", FILTERED_HOSTILE)
 
 
 def in_shell(log, type_line, disk):
@@ -473,6 +480,8 @@ def main():
                 return 0 if in_shell(log, type_line, disk) else 1
             if sys.argv[5:] == ["confine"]:
                 return 0 if confined(log, type_line) else 1
+            if sys.argv[5:] == ["filter"]:
+                return 0 if filtered(log, type_line) else 1
             if sys.argv[5:] == ["wine"]:
                 return 0 if in_wine(log, type_line, disk) else 1
             start = len(text(log))

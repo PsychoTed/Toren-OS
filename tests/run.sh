@@ -187,6 +187,7 @@ linux-libraries          uefi max     2 linux_programs  release
 linux-typing             uefi max     2 linux_programs  release
 linux-shell              uefi max     4 linux_shell     release
 linux-confine            uefi max     4 linux_shell     release
+linux-filter             uefi max     4 linux_shell     release
 linux-wine               uefi max,-smap 4 linux_wine    release
 linux-windows            uefi max     4 linux_windows   release
 linux-many-windows       uefi max     4 linux_windows   release
@@ -822,17 +823,17 @@ run_case_once() {
             -drive "if=none,id=tfs-disk,format=raw,file=$tfs_disk"
             -device virtio-blk-pci,bus=virtio-port,drive=tfs-disk,disable-legacy=on,disable-modern=off)
     fi
-    if [[ "$name" = @(linux-shell|linux-confine|linux-wine|linux-windows|linux-many-windows|linux-gtk|driver-vm-sound-linux-*) ]]; then
+    if [[ "$name" = @(linux-shell|linux-confine|linux-filter|linux-wine|linux-windows|linux-many-windows|linux-gtk|driver-vm-sound-linux-*) ]]; then
         # The files are already on the Toren partition: copying them there one by one takes minutes.
         local tfs_disk="$OUT/$name-disk.raw" pool="$OUT/$name-pool.raw" files="$LINUX_WINE"
-        [[ "$name" = @(linux-shell|linux-confine) ]] && files="$LINUX_SHELL"
+        [[ "$name" = @(linux-shell|linux-confine|linux-filter) ]] && files="$LINUX_SHELL"
         [[ "$name" = @(linux-windows|linux-many-windows) ]] && files="$LINUX_WINDOWS"
         [[ "$name" = linux-gtk ]] && files="$LINUX_GTK"
         [[ "$name" = driver-vm-sound-linux-* ]] && files="$LINUX_SOUND"
         rm -f "$tfs_disk" "$pool"
         local blocks=32768 apps=()
         [ "$name" = linux-wine ] && blocks=81920
-        [[ "$name" = @(linux-shell|linux-confine) ]] && apps=("TFS_LINUX_APPS=$PWD/$LINUX_APPS")
+        [[ "$name" = @(linux-shell|linux-confine|linux-filter) ]] && apps=("TFS_LINUX_APPS=$PWD/$LINUX_APPS")
         [[ "$name" = driver-vm-sound-linux-* ]] && apps=("TFS_LINUX_APPS=$PWD/$LINUX_SOUND_APPS")
         env "${apps[@]}" TFS_LINUX_BLOCKS=$blocks TFS_LINUX_FOLDER="$PWD/$files" TFS_LINUX_POOL="$PWD/$pool" cargo test --locked --quiet \
             --release --manifest-path user/Cargo.toml -p tfs-server write_linux_test_pool -- --ignored \
@@ -1103,8 +1104,8 @@ run_case_once() {
         timeout "$TIMEOUT" python3 -I tests/linux_programs.py "$OUT/$name.mon" "$OUT/$name.log" "$LINUX_SHELL" "$LINUX_SHELL" shell >"$OUT/$name.input" 2>&1 &
         input_pid=$!
     fi
-    if [[ "$name" = linux-confine ]]; then
-        timeout "$TIMEOUT" python3 -I tests/linux_programs.py "$OUT/$name.mon" "$OUT/$name.log" "$LINUX_SHELL" "$LINUX_SHELL" confine >"$OUT/$name.input" 2>&1 &
+    if [[ "$name" = @(linux-confine|linux-filter) ]]; then
+        timeout "$TIMEOUT" python3 -I tests/linux_programs.py "$OUT/$name.mon" "$OUT/$name.log" "$LINUX_SHELL" "$LINUX_SHELL" "${name#linux-}" >"$OUT/$name.input" 2>&1 &
         input_pid=$!
     fi
     if [[ "$name" = linux-wine ]]; then
@@ -1177,7 +1178,7 @@ run_case_once() {
         wait "$input_pid" || input_rc=$?
     fi
     # These end when their input script has judged the run and stopped QEMU.
-    [[ "$name" = @(linux-programs|linux-libraries|linux-typing|linux-shell|linux-confine|linux-wine|linux-windows|linux-many-windows|linux-gtk|memory-full|usb-net|network-time|usb-log-save|driver-vm-usb|driver-vm-restart*|driver-vm-pci-*|driver-vm-attack-*|driver-vm-sound-*|driver-vm-wifi*) && "$rc" = 0 && "$input_rc" = 0 ]] && rc=33
+    [[ "$name" = @(linux-programs|linux-libraries|linux-typing|linux-shell|linux-confine|linux-filter|linux-wine|linux-windows|linux-many-windows|linux-gtk|memory-full|usb-net|network-time|usb-log-save|driver-vm-usb|driver-vm-restart*|driver-vm-pci-*|driver-vm-attack-*|driver-vm-sound-*|driver-vm-wifi*) && "$rc" = 0 && "$input_rc" = 0 ]] && rc=33
     [[ -n "$events_pid" ]] && wait "$events_pid"
     kill "$wpid" 2>/dev/null
     wait "$wpid" 2>/dev/null
@@ -1832,8 +1833,8 @@ sys.exit(0 if ok else 1)
     fi
     # The right kernel, and (self-test kernel) every self-test in it: a
     # self-test lost to a wrong `cfg` or a mixed-up ISO fails the case.
-    # `linux-programs`, `linux-libraries`, `linux-typing`, `linux-shell`, `linux-confine`, `linux-wine`, `linux-windows`, `linux-many-windows`, `linux-gtk`, `memory-full`, `usb-net`, `network-time`, `usb-log-save`, `driver-vm-usb` and `driver-vm-wifi` are ordinary boots, where the kernel prints no test lines. `no-serial-*` has nowhere to print them.
-    if [[ "$verdict" = OK && "$name" != @(no-serial-*|linux-programs|linux-libraries|linux-typing|linux-shell|linux-confine|linux-wine|linux-windows|linux-many-windows|linux-gtk|memory-full|usb-net|network-time|usb-log-save|driver-vm-usb|driver-vm-pci-*|driver-vm-attack-*|driver-vm-sound-*|driver-vm-wifi*) ]]; then
+    # `linux-programs`, `linux-libraries`, `linux-typing`, `linux-shell`, `linux-confine`, `linux-filter`, `linux-wine`, `linux-windows`, `linux-many-windows`, `linux-gtk`, `memory-full`, `usb-net`, `network-time`, `usb-log-save`, `driver-vm-usb` and `driver-vm-wifi` are ordinary boots, where the kernel prints no test lines. `no-serial-*` has nowhere to print them.
+    if [[ "$verdict" = OK && "$name" != @(no-serial-*|linux-programs|linux-libraries|linux-typing|linux-shell|linux-confine|linux-filter|linux-wine|linux-windows|linux-many-windows|linux-gtk|memory-full|usb-net|network-time|usb-log-save|driver-vm-usb|driver-vm-pci-*|driver-vm-attack-*|driver-vm-sound-*|driver-vm-wifi*) ]]; then
         local build want_built=0 want_tests=0 want_cases=0
         [ "$kernel" = cases ] && want_cases=1
         [ "$kernel" = selftest ] && { want_built=1; want_tests=$SELFTESTS; }
@@ -2156,7 +2157,7 @@ fi
 # And for `linux-shell`: programs that start others, and BusyBox as the shell. It is GPL software, only run here.
 LINUX_SHELL=$OUT/linux-shell-disk
 LINUX_APPS=$OUT/linux-shell-apps
-if grep -qE '^(linux-shell|linux-confine) ' <<< "$selected"; then
+if grep -qE '^(linux-shell|linux-confine|linux-filter) ' <<< "$selected"; then
     rm -rf "$LINUX_SHELL"
     linux_programs "$LINUX_SHELL/bin" <<< "linux-processes processes static
 linux-pipes pipes pie
@@ -2359,7 +2360,7 @@ while read -r name _; do
                 grep -aE '^(xhci-driver:|net-service:|Clock:|10\.)' "$OUT/$name.log" | tail -45 | sed 's/^/      /'
                 sed 's/^/      /' "$OUT/$name.input"
                 ;;
-            linux-programs|linux-libraries|linux-typing|linux-shell|linux-confine|linux-wine|linux-windows|linux-many-windows|linux-gtk|memory-full)
+            linux-programs|linux-libraries|linux-typing|linux-shell|linux-confine|linux-filter|linux-wine|linux-windows|linux-many-windows|linux-gtk|memory-full)
                 echo "      -- What each program printed --"
                 sed 's/^/      /' "$OUT/$name.input"
                 ;;
