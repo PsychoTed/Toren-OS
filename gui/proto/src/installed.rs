@@ -12,7 +12,8 @@
 //! | 7 `OPEN_WITH` | as `START` without the engine, and after the endpoint the file for it to open, to read and to write (`PICKED_FILE` of the file service). From now on it opens the files with that ending | as `START` |
 //! | 8 `OPENER` | the user's language in two letters and the ending of a file's name ([`Ending`]) | as `APP`: the app that the user has chosen for such files, or empty |
 //! | 9 `FORGET` | the ending: the user has chosen one of Toren's own apps | as `OPENER`, empty |
-//! | 10 `RIGHTS` | `u8` 0 to look, or 1 and `u8` the [`rights`] that the app has from now on, also if it is open, of those that it asks for (and [`rights::SAID_HOME`]), and its id. For a Windows program they are those of all that is on its `C:` | `u8` 1 if that was done, else 0, `u8` the rights that it asks for and `u8` those that it has, with [`rights::SAID_HOME`] |
+//! | 10 `RIGHTS` | `u8` 0 to look, or 1 and `u8` the [`rights`] that the app has from now on, also if it is open, of those that it asks for (and [`rights::SAID_HOME`]), and its id. One of Toren's own apps, whose id has no point, asks for the internet and sound here, and the desktop knows whether it really does (`RUNS` is for those that are open). For a Windows program they are those of all that is on its `C:` | `u8` 1 if that was done, else 0, `u8` the rights that it asks for and `u8` those that it has, with [`rights::SAID_HOME`] |
+//! | 11 `RUNS` | about one of Toren's own apps that is open: `u64` the badge that the network service knows it by and `u64` the sound service's, each 0 if it has none, and `u8` the [`rights`] that it has from now on | as `RIGHTS`, where only whether it was done says anything |
 //! | 3 `ICON` | the app's id | nothing, with a memory object to read if it has an icon that can be shown: `u32` width, `u32` height, eight bytes of nothing, and four bytes (red, green, blue, opacity) for each pixel |
 //!
 //! The icon has [`EDGE`] pixels on each side. It is a stranger's picture, decoded by a process that gets nothing but the file.
@@ -22,7 +23,7 @@
 use libtoren::wire::{DecodeError, HEADER_SIZE, Packet, header};
 
 pub const PROTOCOL: u16 = 14;
-pub const VERSION: u16 = 10;
+pub const VERSION: u16 = 11;
 /// As long as a file's name can be.
 pub const ID: usize = 255;
 /// More than fits in a row of the menu.
@@ -57,6 +58,7 @@ const OPEN_WITH: u32 = 7;
 const OPENER: u32 = 8;
 const FORGET: u32 = 9;
 const RIGHTS: u32 = 10;
+const RUNS: u32 = 11;
 
 /// What the user can let an app do or not, as bits (ADR-0065, "What an app may do").
 pub mod rights {
@@ -223,6 +225,12 @@ pub enum Request<'a> {
     Rights {
         id: &'a str,
         has: Option<u8>,
+    },
+    /// One of Toren's own apps that is open has these [`rights`] from now on. The badges are the numbers by which the
+    /// network and the sound service know it, or 0.
+    Runs {
+        badges: [u64; 2],
+        has: u8,
     },
     /// A program that is not installed (ADR-0045 section 8).
     StartFile {
@@ -454,6 +462,7 @@ impl<'a> Request<'a> {
             | Request::Icon { .. }
             | Request::Remove { .. }
             | Request::Rights { .. }
+            | Request::Runs { .. }
             | Request::Opener { .. }
             | Request::Forget { .. } => 0,
             Request::Start { .. } => 1,
@@ -513,6 +522,13 @@ impl<'a> Request<'a> {
                 let (first, rest) = out[HEADER_SIZE..len].split_at_mut(2);
                 first.copy_from_slice(&[has.is_some().into(), has.unwrap_or(0)]);
                 rest.copy_from_slice(id.as_bytes());
+                Ok(len)
+            }
+            Request::Runs { badges, has } => {
+                let len = header(out, PROTOCOL, VERSION, RUNS, 0, 17)?;
+                let (known, last) = out[HEADER_SIZE..len].split_at_mut(16);
+                known.copy_from_slice(badges.map(u64::to_le_bytes).as_flattened());
+                last.copy_from_slice(&[has]);
                 Ok(len)
             }
             Request::StartFile {
@@ -583,6 +599,16 @@ impl<'a> Request<'a> {
                     _ => return Err(DecodeError::Value),
                 };
                 Ok(Request::Rights { id, has })
+            }
+            (RUNS, rest) => {
+                let (net, rest) = rest.split_first_chunk().ok_or(DecodeError::Length)?;
+                let (sound, rest) = rest.split_first_chunk().ok_or(DecodeError::Length)?;
+                let &[has] = rest else {
+                    return Err(DecodeError::Length);
+                };
+                check_rights(has)?;
+                let badges = [net, sound].map(|badge| u64::from_le_bytes(*badge));
+                Ok(Request::Runs { badges, has })
             }
             (op @ (ICON | REMOVE), id) => {
                 let id = core::str::from_utf8(id).map_err(|_| DecodeError::Value)?;

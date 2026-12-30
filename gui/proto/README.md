@@ -418,7 +418,7 @@ compositor the receive side (`powerbox`) and the powerbox the send side
 | 2 | Powerbox to compositor | CHOSEN | serial u64, kind u64 (File 0, Folder 1), name; one capability (the granted object) |
 | 3 | Powerbox to compositor | END | serial u64, reason u64 (as PickEnded) |
 | 4 | Powerbox to compositor | WAIT_GONE | empty; held until an app exits (the powerbox's exit thread, so revocation never waits behind a dialog) |
-| 5 | Powerbox to compositor | RIGHTS | the id of an installed app (ADR-0065): what may it do? |
+| 5 | Powerbox to compositor | RIGHTS | the id of an app (ADR-0065): what may it do? One of Toren's own that asks for neither the internet nor sound is not known |
 | 6 | Powerbox to compositor | SET_RIGHTS | what it may do from now on (u8), with 8 if the user has said whether it may reach the home network, then its id; OK or FAILED Busy |
 | 7 | Powerbox to compositor | APP | index u64: one app of the list, from 0 |
 | 10 | Compositor to powerbox | JOB | serial u64, app u64, flags u64 (bits 0-31 the pick op 35-38, bit 32 read-write, bit 33 multiple), lengths u64 (bits 0-15 name, 16-31 label, 32-47 filter, 48-55 app ID, 56-63 app label), grants u64 (the app's grant bits), then the texts: name, label, filter as in ops 35-38, the manifest app ID (at most 24 bytes) and its menu label in the desktop's language (at most 64); one capability: a new window endpoint (send and grant) for the dialog, none for RECENT_FILES, which the powerbox answers without a dialog |

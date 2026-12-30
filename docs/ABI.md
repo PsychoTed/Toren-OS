@@ -751,7 +751,7 @@ Call the endpoint with no capabilities and a request of 5–28 bytes (ABI 0.38;
 before, a `u32` index into a kernel list): a little-endian `u32` of grant bits,
 then the app's boot-module name (1–24 of `a-z`, `0-9`, `-`). The compositor
 takes both from the app's manifest at build time (ADR-0036); the kernel never
-reads a manifest. On success the reply has no bytes and one non-transferable
+reads a manifest. On success the reply has no bytes, or 16 (below), and one non-transferable
 RECEIVE capability for a fresh GUI endpoint, then (ABI 0.41) a non-transferable
 `process` capability for the started app with `READ` only: `process_ctl`
 status (1), bind (3) and id (4) work, kill (2) gives `CAP_DENIED`, and op 5
@@ -760,6 +760,12 @@ second capability is missing if the kernel had no memory for it; the app runs
 anyway. The desktop binds it to a notification and, when the app has ended
 with a fault, a bad return address or the panic exit code 101 (see "Process
 startup"), shows that the app stopped unexpectedly (DOS-202).
+
+Since ABI `app-switches`, the reply to a start of an app that got `net` or `sound` has two `u64`, the badges by which
+the network service and the sound service know it, 0 for the one that it has not got. They are numbers and give no
+access: who may tell a service what an app with a badge may do from now on (`CHANGE` in `user/net-protocol.rs`,
+`SILENCE` in `user/sound-protocol.rs`) has a capability for that service without a badge. The desktop hands them to the
+worker for installed apps, which has those (ADR-0065, "What an app may do").
 
 | Bit | Grant (manifest name) | The app gets |
 |---|---|---|
@@ -777,8 +783,9 @@ startup"), shows that the app stopped unexpectedly (DOS-202).
 | 8 | `log-read` (ABI 0.78) | `system-info` with `READ`, not transferable, that answers only the kinds 6 (events), 14 (system log) and 15 (hardware log). Any other kind, also one added later, and `hw_log` give `CAP_DENIED`: it cannot turn the hardware log on or off. The desktop's build allows it for the Event Viewer only (ADR-0046 section 6) |
 | 9 | `packages` (ABI `app-packages`) | `packages`: SEND to the package service, not transferable, when it runs ("Package service"). It installs and removes programs, so the desktop's build allows it for the app library only (ADR-0065) |
 | 10 | `sound` (ABI `app-sound`) | `sound`: SEND and GRANT to the sound service, not transferable, when it runs. Its badge has a number of the app's own and the one right `PLAY` (docs/SOUND.md): it can play, and not set the volume |
+| 11 | — (ABI `app-switches`) | no grant: with it the badge of `net` has no right, so the app begins without the internet, as the user chose, until the service is told otherwise. Needs bit 6 |
 
-Any other bit, or bit 3 without bit 2, gives `INVALID_ARGUMENT`: the set is closed, and a new grant kind
+Any other bit, bit 3 without bit 2, or bit 11 without bit 6, gives `INVALID_ARGUMENT`: the set is closed, and a new grant kind
 is a kernel change. The name `terminal` takes no bits and gets its own grants: the
 terminal receives `gui`, the `console-host` of a new shell on its own
 pseudo-console, its settings grant when available, and the session keyboard

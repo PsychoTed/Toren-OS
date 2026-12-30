@@ -137,6 +137,8 @@ mod installed_worker;
 mod latency;
 #[cfg(target_os = "none")]
 mod launch_worker;
+#[cfg(any(target_os = "none", test))]
+mod own_rights;
 #[cfg(target_os = "none")]
 mod window_store;
 
@@ -1720,8 +1722,9 @@ mod target {
                             && let Some(worker) = worker.as_mut()
                         {
                             // A pending launch already represents the same action.
+                            let off = is_without_internet(installed.as_ref(), index);
                             let slot = free_slot(For::App(index), slots, compositor, pixels);
-                            match slot.map(|slot| (slot, worker.submit(index))) {
+                            match slot.map(|slot| (slot, worker.submit(index, off))) {
                                 None => pixels.say_no_memory(!trusted.get())?,
                                 Some((slot, Ok(()))) => {
                                     if let Some(managed) = pixels.managed.as_deref_mut() {
@@ -1785,7 +1788,8 @@ mod target {
                     let slot = free_slot(For::App(index as u32), slots, compositor, pixels);
                     match (worker.as_mut(), slot, pixels.managed.as_deref_mut()) {
                         (Some(worker), Some(slot), Some(managed)) => {
-                            match worker.submit(index as u32) {
+                            let off = is_without_internet(installed.as_ref(), index as u32);
+                            match worker.submit(index as u32, off) {
                                 Ok(()) => {
                                     managed.launch_focus.start();
                                     managed.launch = Some(slot);
@@ -1814,7 +1818,9 @@ mod target {
                     });
                     match (worker.as_mut(), slot, pixels.managed.as_deref_mut()) {
                         (Some(worker), Some((index, slot)), Some(managed)) => {
-                            match worker.submit(index) {
+                            match worker
+                                .submit(index, is_without_internet(installed.as_ref(), index))
+                            {
                                 Ok(()) => {
                                     managed.launch_focus.start();
                                     managed.launch = Some(slot);
@@ -1884,6 +1890,8 @@ mod target {
                     && let Some(worker) = worker.as_mut()
                 {
                     let result = worker.complete();
+                    let off = worker.without_internet;
+                    let mut badges = [0; 2];
                     #[cfg(feature = "test-trace")]
                     if trusted.get() {
                         let _ = debug_write("gui-launcher: completion discarded in SAK\n");
@@ -1908,8 +1916,9 @@ mod target {
                     {
                         let mut process = None;
                         let no_memory = matches!(result, Err(Error::NoMemory));
-                        let connection = result.ok().and_then(|(handle, watch)| {
-                            process = watch;
+                        let connection = result.ok().and_then(|app| {
+                            let handle = app.gui;
+                            (process, badges) = (app.process, app.badges);
                             let extent = pixels.managed.as_ref()?.layout.extent(slot);
                             let connection =
                                 Connection::with_extent(handle, slot as u64, extent).ok()?;
@@ -1956,7 +1965,15 @@ mod target {
                                     )
                                     .is_ok()
                                 {
-                                    let _ = managed.watch.add(process, managed.launch_app as usize);
+                                    let (app, number) =
+                                        (managed.launch_app as usize, process.handle().raw());
+                                    // The services are told what the user has chosen since, or chooses while it runs.
+                                    if managed.watch.add(process, app).is_ok()
+                                        && let Some(installed) = installed.as_mut()
+                                    {
+                                        installed.own.starts(app, number, badges, off);
+                                        installed.go_on()?;
+                                    }
                                 }
                             }
                             bits |= bit;
@@ -2057,7 +2074,11 @@ mod target {
                         }
                         Some(InstalledDone::NotChanged(id)) => {
                             let managed = pixels.managed.as_deref();
-                            let name = managed.map_or("", |own| own.named_app(id.as_str()).1);
+                            let own = super::apps::APPS.iter().find(|app| app.id == id.as_str());
+                            let name = match own {
+                                Some(own) => super::i18n::text(own.label),
+                                None => managed.map_or("", |own| own.named_app(id.as_str()).1),
+                            };
                             let name = Name::clean(name).unwrap_or(Name::EMPTY);
                             let paint = !trusted.get();
                             pixels.notify("app-rights-not-changed", name.as_str(), paint)?;
@@ -2141,7 +2162,10 @@ mod target {
                 // In the secure attention view the notice is only kept: the
                 // repaint on leaving it shows it.
                 if bits & APP_ENDED != 0 {
-                    pixels.app_ended(!trusted.get())?;
+                    pixels.app_ended(!trusted.get(), installed.as_mut())?;
+                    if let Some(installed) = installed.as_mut() {
+                        installed.go_on()?;
+                    }
                 }
                 if bits & UNLOCK_READY != 0
                     && let Some(display) = pixels.displays.first()
@@ -2362,6 +2386,11 @@ mod target {
 
     /// When there are too few slots, so many more are made.
     const MORE_SLOTS: usize = 8;
+
+    /// Whether one of Toren's own apps is to start without the internet. Without the worker nobody can say so, or change it.
+    fn is_without_internet(installed: Option<&InstalledWorker>, app: u32) -> bool {
+        installed.is_some_and(|installed| installed.own.is_without_internet(app as usize))
+    }
 
     /// A free slot for a new window, in tables that have room for it. There are as many as the computer has memory for
     /// (ADR-0074). `None`: it has none for one more.
@@ -4305,7 +4334,8 @@ mod target {
                     label: app_label(super::i18n::text(app.label)),
                     grants: app.grants,
                 };
-                return Some((info, [0; 2]));
+                let rights = worker.and_then(|worker| worker.rights(app.id));
+                return Some((info, rights.unwrap_or_default()));
             }
             let apps = self.menu.as_ref()?.apps;
             let info = |id| AppInfo {
@@ -5445,13 +5475,23 @@ mod target {
         /// A watched app has ended: drop every ended app from the watch and,
         /// if one crashed, show the notice (DOS-202). The newest crash
         /// replaces an older notice.
-        fn app_ended(&mut self, paint: bool) -> Result<(), Error> {
+        fn app_ended(
+            &mut self,
+            paint: bool,
+            mut installed: Option<&mut InstalledWorker>,
+        ) -> Result<(), Error> {
             let Some(managed) = self.managed.as_deref_mut() else {
                 return Ok(());
             };
-            let crashed = managed
-                .watch
-                .collect(|process| libtoren::process_status(process.handle()));
+            let crashed = managed.watch.collect(|process| {
+                let status = libtoren::process_status(process.handle());
+                if !matches!(status, Ok(None))
+                    && let Some(installed) = installed.as_deref_mut()
+                {
+                    installed.own.ends(process.handle().raw());
+                }
+                status
+            });
             let Some(app) = crashed.and_then(|index| super::apps::APPS.get(index)) else {
                 return Ok(());
             };

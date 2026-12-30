@@ -95,7 +95,7 @@ pub trait Grants {
     fn add_folder(&mut self, app: &str, path: &[u8], write: bool) -> Result<(), ()>;
     /// All apps, for the list.
     fn apps(&self) -> Vec<Item>;
-    /// What an installed app asks for, and what it has of that ([`rights`]). `None`: nobody knows.
+    /// What the app asks for, and what it has of that ([`rights`]). `None`: nobody knows, and it does not ask for any of that or has no switch.
     fn rights(&self, app: &str) -> Option<[u8; 2]>;
     /// From now on it has this.
     fn set_rights(&mut self, app: &str, has: u8) -> Result<(), ()>;
@@ -159,7 +159,7 @@ impl<G: Grants, F: Folders + Clone> Page<G, F> {
         } = info;
         let installed = info.is_installed();
         Self {
-            rights: installed.then(|| grants.rights(app)).flatten(),
+            rights: grants.rights(app),
             installed,
             grants,
             folders,
@@ -247,11 +247,9 @@ impl<G: Grants, F: Folders + Clone> Page<G, F> {
         Task::None
     }
 
-    /// See what an installed app may do now. If nobody can tell, it is as it was.
+    /// See what the app may do now. If nobody can tell, it is as it was.
     fn look(&mut self) {
-        if self.installed {
-            self.rights = self.grants.rights(&self.app).or(self.rights);
-        }
+        self.rights = self.grants.rights(&self.app).or(self.rights);
     }
 
     /// The folder dialog finished: keep what the user chose.
@@ -388,7 +386,11 @@ impl<G: Grants, F: Folders + Clone> App for Page<G, F> {
                     .id("write"),
             );
         }
-        if !self.installed && self.declared & (GRANT_FILES | GRANT_FILES_RW | GRANT_HOME) == 0 {
+        let asks = self.rights.is_some_and(|[asks, _]| asks != 0);
+        if !self.installed
+            && !asks
+            && self.declared & (GRANT_FILES | GRANT_FILES_RW | GRANT_HOME) == 0
+        {
             items.push(label(Text::id(ids::PAGE_NOTHING_DECLARED)).color(Role::TextDim));
         }
         items.push(label(Text::id(ids::PAGE_GRANTED)).align(Align::Start));

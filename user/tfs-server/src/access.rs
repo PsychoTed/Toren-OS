@@ -265,23 +265,30 @@ fn check_apps(op: u32, path: &[u8]) -> Option<bool> {
     let own = &own[..own_len];
     let one_app = path.starts_with(own) && len > own_len;
     let above = own.starts_with(path) && len > 0;
-    let (windows, windows_len) = parts(WINDOWS_APPS_ROOT)?;
-    let in_windows = path.strip_prefix(&windows[..windows_len]);
+    let (windows_path, windows_len) = parts(WINDOWS_APPS_ROOT)?;
+    let in_windows = path.strip_prefix(&windows_path[..windows_len]);
     let windows = in_windows.is_some();
     // None of the other folders there.
     let is_rights =
         |path: Option<&[&[u8]]>| matches!(path, Some([app, RIGHTS]) if !app.starts_with(b"."));
+    // Toren's own apps have theirs beside the folders of the installed ones.
+    let (apps, apps_len) = parts(APPS_ROOT)?;
+    let in_apps = path.strip_prefix(&apps[..apps_len]);
+    let folders = [own.last(), windows_path[..windows_len].last()];
+    let is_torens = |name: &[u8]| !name.contains(&b'.') && !folders.contains(&Some(&name));
+    let torens_rights = matches!(in_apps, Some([app, RIGHTS]) if is_torens(app));
+    let for_torens = matches!(in_apps, Some([app]) if is_torens(app));
     let owners = one_app && path[own_len] == OWNERS;
     let (downloads, downloads_len) = parts(DOWNLOADS)?;
     let in_downloads = path.strip_prefix(&downloads[..downloads_len]);
     let for_app = matches!(in_downloads, Some([_]));
     Some(match op {
-        READ | WRITE => is_rights(path.strip_prefix(own)) || is_rights(in_windows),
+        READ | WRITE => is_rights(path.strip_prefix(own)) || is_rights(in_windows) || torens_rights,
         CLEAR => {
             one_app && matches!(path[own_len..], [LOOSE, _])
                 || matches!(in_windows, Some([REMOVED, _]))
         }
-        MKDIR => one_app || above || windows || for_app || in_downloads == Some(&[]),
+        MKDIR => one_app || above || windows || for_torens || for_app || in_downloads == Some(&[]),
         TREE => one_app || windows || for_app,
         TREE_TO_READ => windows || owners || for_app,
         _ => false,
@@ -616,7 +623,11 @@ mod tests {
             (b"/user/apps/linux/org.kde.kmines/rights/x", false),
             (b"/user/apps/linux/.files/rights", false),
             (b"/user/apps/windows/.old/rights", false),
-            (b"/user/apps/toren/rights", false),
+            (b"/user/apps/weather/rights", true),
+            (b"/user/apps/weather/data/rights", false),
+            (b"/user/apps/weather/other", false),
+            (b"/user/apps/.weather/rights", false),
+            (b"/user/apps/windows/rights", false),
             (b"/user/rights", false),
         ] {
             for op in [READ, WRITE] {

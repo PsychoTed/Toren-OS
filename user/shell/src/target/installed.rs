@@ -410,6 +410,11 @@ impl Shell {
                 Ok(Request::Rights { id, has }) => {
                     encode_rights(self.rights_for_desktop(apps, id, has), &mut out)
                 }
+                Ok(Request::Runs { badges, has }) => {
+                    let is_done = self.renew_own(badges, has).is_ok();
+                    let (asks, has) = (0, 0);
+                    encode_rights(Rights { asks, has, is_done }, &mut out)
+                }
                 Ok(Request::Icon { id }) => {
                     icon = self.icon(id).ok();
                     encode_icon(&mut out)

@@ -92,6 +92,10 @@ impl Stream {
 
     /// Sleeps until the service has taken some. `PeerDead`: it has ended.
     pub fn wait(&self, until: Deadline) -> Result<(), Error> {
+        // A signal is taken also when nobody is there to hear it.
+        if !Notification(self.connection.bell.handle()).is_heard() {
+            return Err(Error::PeerDead);
+        }
         self.signal()?;
         self.peer.wake.wait(until).map(|_| ())
     }

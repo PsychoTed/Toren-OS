@@ -8,3 +8,7 @@ publish = false
 [target.'cfg(target_os = "none")'.dependencies]
 libtoren = { path = "../libtoren" }
 toren-settings = { path = "../toren-settings" }
+
+[features]
+# For the tests: a call that ends the service as if it had crashed. Never in an image that somebody uses.
+test-end = []

@@ -22,6 +22,8 @@ mod protocol;
 mod ring;
 #[cfg(target_os = "none")]
 mod server;
+#[cfg(any(test, target_os = "none"))]
+mod silent;
 #[cfg(test)]
 mod tests;
 
