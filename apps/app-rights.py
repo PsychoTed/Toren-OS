@@ -12,9 +12,9 @@ The app (linux/tests/programs/rights.rs) has a window and all the time tries to 
 2. The padlock beside the dock opens its page, which has a switch for each. Without them the app loses the connections that it has
    and gets no new ones. None of it needs a new start.
 3. After a restart of Toren the app starts with what the user chose, and nobody is asked again. Both come back with their switches.
-4. The list of all apps, from the Settings group of the menu, says what the app may do, and changes it there too.
+4. The list of all apps, from the Settings group of the menu, says what the app may do, and changes it there too. The page "App permissions" of the Settings app opens the same list.
 
-Usage: app-rights.py ISO [PICTURE [PICTURE-OF-THE-LIST]]
+Usage: app-rights.py ISO [PICTURE [PICTURE-OF-THE-LIST [PICTURE-OF-SETTINGS]]]
 """
 import os
 import shutil
@@ -122,7 +122,7 @@ class Session:
         node = next(n for n in self.toren.tree() if n.name == name and n.role != "Label")
         return "checked" in node.flags
 
-    def press(self, name):
+    def focus(self, name):
         """With the keyboard."""
         toren = self.toren
         for _ in range(20):
@@ -131,8 +131,12 @@ class Session:
                 break
             toren.key("tab")
             toren.wait(lambda _, before=before: (now := toren.focused()) and now != before)
-        self.mark = len(toren.transcript)
-        toren.key("spc")
+
+    def press(self, name):
+        """With the keyboard."""
+        self.focus(name)
+        self.mark = len(self.toren.transcript)
+        self.toren.key("spc")
 
     def turn(self, name, on):
         """Then the switch has the new state."""
@@ -147,6 +151,33 @@ class Session:
             mark = len(toren.transcript)
             toren.key(key)
             toren.wait_menu(after=mark)
+        mark = len(toren.transcript)
+        toren.key("ret")
+        toren.wait(lambda nodes: nodes[0].name == "App permissions", after=mark)
+        time.sleep(1)
+
+    def open_list_from_settings(self, picture=None):
+        """The first entry of that group opens the Settings app."""
+        toren = self.toren
+        for key in ("meta_l", "left", "down", "down", "down", "right"):
+            mark = len(toren.transcript)
+            toren.key(key)
+            toren.wait_menu(after=mark)
+        toren.app = "settings"
+        mark = len(toren.transcript)
+        toren.key("ret")
+        toren.wait(lambda nodes: any(n.name == "App permissions" for n in nodes), after=mark, timeout=60)
+        pages = [n.name for n in toren.tree() if n.role == "ListItem" and n.x == 0]
+        self.focus("Pages")
+        # That entry of the menu begins on a page further down.
+        begun = next(n.name for n in toren.tree() if n.role == "ListItem" and "selected" in n.flags)
+        for name in pages[pages.index(begun) + 1:pages.index("App permissions") + 1]:
+            toren.key("down")
+            toren.wait_for("ListItem", name, "selected")
+        self.focus("Show all apps")
+        if picture:
+            toren.qmp("screendump", {"filename": os.path.abspath(picture), "format": "png"})
+        toren.app = "powerbox"
         mark = len(toren.transcript)
         toren.key("ret")
         toren.wait(lambda nodes: nodes[0].name == "App permissions", after=mark)
@@ -173,7 +204,7 @@ class Session:
         time.sleep(1)
 
 
-def check(iso, disk, picture=None, list_picture=None):
+def check(iso, disk, picture=None, list_picture=None, settings_picture=None):
     server = ThreadingHTTPServer(("0.0.0.0", 80), Quiet)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     with Toren(iso, disk=disk, devices=NETWORK) as toren:
@@ -230,12 +261,16 @@ def check(iso, disk, picture=None, list_picture=None):
         app.change("Allow", "Allowed")
         app.says("internet yes")
         print("app rights: the list of all apps says what it may do, and changes it at once")
+        app.press("Close")
+        app.open_list_from_settings(settings_picture)
+        assert app.row() == "Internet, Home network, Sound, Files", app.row()
+        print("app rights: the Settings app opens the same list")
 
 
 def main():
     if sys.argv[1:2] == [INSIDE]:
         return in_own_network(check)
-    if len(sys.argv) not in (2, 3, 4):
+    if len(sys.argv) not in (2, 3, 4, 5):
         sys.exit(__doc__)
     folder = Path(tempfile.mkdtemp(prefix="toren-app-rights-"))
     try:

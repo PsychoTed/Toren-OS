@@ -445,6 +445,8 @@ pub struct WantedPick {
     pub start: bool,
     /// As `in_app`, but the user chooses the app ([`Task::OpenWith`](super::Task::OpenWith)).
     pub choose: bool,
+    /// The list of what every app may do ([`Task::ShowRights`](super::Task::ShowRights)); nothing else is set then.
+    pub rights: bool,
     /// Read-write instead of read only. Always set for a save.
     pub write: bool,
     /// The suggested name of a save, as the app gave it.
@@ -463,6 +465,7 @@ impl WantedPick {
         in_app: false,
         start: false,
         choose: false,
+        rights: false,
         write: false,
         name: String::new(),
         label: String::new(),

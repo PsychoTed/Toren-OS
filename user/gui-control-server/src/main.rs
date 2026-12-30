@@ -1644,11 +1644,7 @@ mod target {
                             trusted_power.request(action);
                         }
                         if menu_action == Some(MenuAction::Permissions) {
-                            compositor.picker().request_page(Page {
-                                app: PageApp::All,
-                                parent: None,
-                                asks_home: false,
-                            });
+                            compositor.picker().request_page(Page::LIST);
                         }
                         if menu_action == Some(MenuAction::ToggleAutoHide)
                             && let Some(managed) = pixels.managed.as_deref_mut()

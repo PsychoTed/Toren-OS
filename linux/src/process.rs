@@ -206,6 +206,8 @@ pub struct Process {
     pub(crate) name: Vec<u8>,
     /// Its arguments, as [`About::args`](crate::About).
     pub(crate) args: Vec<u8>,
+    /// It came from `fork` and has started no program of its own yet, so the arguments are those of its parent.
+    pub(crate) is_copy: bool,
     /// The thread that the last call was about, and all others by their keys.
     pub(crate) thread: Thread,
     pub(crate) threads: BTreeMap<u32, Thread>,
@@ -481,6 +483,7 @@ impl Process {
             locks_at_start: false,
             name: program.name.into(),
             args: joined(program.args),
+            is_copy: false,
             thread: Thread::new(config.pid, crate::calls::short_name(program.name)),
             threads: BTreeMap::new(),
             futexes: 0,
@@ -494,9 +497,9 @@ impl Process {
         Ok((process, start))
     }
 
-    /// What it was started with, a zero after each argument.
-    pub fn arguments(&self) -> &[u8] {
-        &self.args
+    /// What it was started with, a zero after each argument. `None` for a copy of another process that has started no program.
+    pub fn arguments(&self) -> Option<&[u8]> {
+        (!self.is_copy).then_some(&self.args)
     }
 
     /// System calls the program made that the library does not have. It got `ENOSYS`.
