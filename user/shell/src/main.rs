@@ -101,7 +101,31 @@ mod target {
     mod wifi;
     mod wine;
 
-    libtoren::entry!(run);
+    /// The first stack has 16 KiB, and the start of an app took all but some bytes of it. The page below is not mapped.
+    const STACK_AT: u64 = 0x16_0000_0000;
+    const STACK_BYTES: u64 = 64 * 1024;
+
+    libtoren::entry_on_stack!(map_stack, enter);
+
+    extern "C" fn map_stack() -> u64 {
+        let stack = libtoren::window(STACK_AT);
+        // SAFETY: nothing else in this program uses this place in the window.
+        if unsafe { libtoren::mem_map(stack, STACK_BYTES, 1) }.is_err() {
+            let _ = libtoren::debug_write("shell: FAIL no memory for the stack\n");
+            libtoren::exit(1);
+        }
+        stack + STACK_BYTES
+    }
+
+    extern "C" fn enter(block: *const u8) -> ! {
+        // SAFETY: the entry kept the kernel's pointer to the startup block.
+        unsafe { libtoren::enter(block, run) }
+    }
+
+    #[panic_handler]
+    fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
+        libtoren::panic_exit(info)
+    }
 
     /// The user's home folder (ADR-0038: one until there are accounts), for `cd` alone.
     const HOME: &str = "/user";
@@ -635,7 +659,7 @@ mod target {
     }
 
     /// The typed lines (3 KiB), in the program's data instead of on its
-    /// 16 KiB first stack. Handed out once.
+    /// stack. Handed out once.
     fn history() -> Option<&'static mut History> {
         static TAKEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
         static mut HISTORY: History = History::new();
