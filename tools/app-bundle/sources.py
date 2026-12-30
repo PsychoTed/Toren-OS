@@ -36,6 +36,8 @@ RUNTIME = "https://gitlab.com/freedesktop-sdk/freedesktop-sdk.git"
 RUNTIME_ID = "org.freedesktop.Platform"
 FLATHUB = "https://github.com/flathub/{}.git"
 # WineHQ's finished parts, and the source beside them.
+# Not from the makers of the runtime, but every file is checked.
+MACPORTS = "https://distfiles.macports.org/{}/{}"
 WINEHQ = re.compile(r"(https://dl\.winehq\.org/wine/(wine-(?:mono|gecko))/([0-9.]+)/)\2-\3-x86(?:_64)?\.tar\.xz")
 # GitHub takes files under 2 GiB. A part that is itself longer than this is an error.
 VOLUME = 1900 << 20
@@ -169,6 +171,13 @@ def file_name(url, commit=None):
     return parts[-2] if parts[-1] == "download" else parts[-1]
 
 
+def macports(url):
+    """Where MacPorts keeps an archive with this name, if it has it: in a folder named after the program. It keeps old ones too."""
+    name = file_name(url)
+    program = re.match(r"(.+?)[-_]v?[0-9]", name)
+    return [MACPORTS.format(program[1], name)] if program else []
+
+
 class Collection:
     def __init__(self, folder, only):
         self.folder = folder
@@ -219,6 +228,8 @@ class Collection:
             is_git = name.endswith(".tar.zst")
             others = [there + own.removeprefix(here) for here, there in self.mirrors
                       if check and own.startswith(here) and is_git == (there.startswith("https://gitlab.com/") and "/raw/" not in there)]
+            if check and not is_git:
+                others += macports(own)
             errors = []
             for url in [own, *others]:
                 try:
