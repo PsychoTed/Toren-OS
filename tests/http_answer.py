@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """A web server for one question, on standard input and output: QEMU starts it for every connection to the addresses in
 tests/run.sh (`guestfwd`). With the name of a certificate in user/toren-tls/tests/certificates it speaks TLS (OpenSSL's).
-`/long` is a long page, `/records` one of some TLS records, `/cut` ends without the end that TLS has, what is in `/repository/` are files, any other path gets a short page with what the client sent."""
+`/long` is a long page, `/records` one of some TLS records, `/cut` ends without the end that TLS has, what is in `/repository/` are files,
+`/moved/` sends the client on to `/notice`, which is the file TOREN_TEST_NOTICE, any other path gets a short page with what the client sent."""
 import os
 import ssl
 import sys
@@ -100,12 +101,26 @@ def question(client):
     return head
 
 
+def notice(client, path):
+    """Sent on as by GitHub, whose answer comes in chunks, and then the file that the test has put there."""
+    if path.startswith(b"/moved/"):
+        client.write(b"HTTP/1.1 302 Found\r\nTransfer-Encoding: chunked\r\n"
+                     b"Location: https://10.0.2.100/notice\r\n\r\n0\r\n\r\n")
+    else:
+        body = Path(os.environ["TOREN_TEST_NOTICE"]).read_bytes()
+        client.write(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+    client.end()
+
+
 def main():
     client = Encrypted(sys.argv[1]) if sys.argv[1:] else Plain()
     if not (head := question(client)):
         return 1
     if head.startswith(b"GET /repository/"):
         files(client, head.split(b" ")[1].decode())
+        return 0
+    if head.startswith((b"GET /moved/", b"GET /notice ")):
+        notice(client, head.split(b" ")[1])
         return 0
     lines = head.decode("latin-1").split("\r\n")
     if count := PAGES.get(lines[0].removeprefix("GET ").removesuffix(" HTTP/1.0")):

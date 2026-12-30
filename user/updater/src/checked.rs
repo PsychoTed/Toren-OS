@@ -1,32 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Every check of an update file, free of system calls so that the host tests run them.
 
-use crate::built;
 use crate::image::{BLOCK, Image};
-use alloc::vec::Vec;
-use tfs::format::{FORMAT_MAJOR, FORMAT_MINOR, KNOWN_INCOMPAT, KNOWN_RO_COMPAT};
-use toren_update::{
-    Files, HEAD, Manifest, PublicKey, Refused, SECURITY_VERSION, System, Version, commit,
-};
-
-/// The version of Toren OS that this program is part of.
-pub fn running() -> System {
-    let number = |text: Option<&str>| text.and_then(|t| t.parse().ok()).unwrap_or(0);
-    System {
-        version: Version::parse(built::VERSION).expect("the version in kernel/Cargo.toml"),
-        security: SECURITY_VERSION,
-        made: number(option_env!("TOREN_COMMIT_TIME")),
-        commit: option_env!("TOREN_COMMIT")
-            .and_then(commit)
-            .unwrap_or_default(),
-        files: Files {
-            major: FORMAT_MAJOR,
-            minor: FORMAT_MINOR,
-            ro_compat: KNOWN_RO_COMPAT,
-            incompat: KNOWN_INCOMPAT,
-        },
-    }
-}
+use crate::this;
+use toren_update::{HEAD, Manifest, PublicKey, Refused, System};
 
 /// An update file that may be installed.
 #[derive(Debug)]
@@ -39,11 +16,7 @@ pub struct Update<'a> {
 
 /// Check the file in `memory`, which is whole pages with zeros after the file's end.
 pub fn check<'a>(memory: &'a [u8], running: &System) -> Result<Update<'a>, &'static str> {
-    let keys: Vec<_> = built::KEYS
-        .iter()
-        .filter_map(|file| PublicKey::parse(file))
-        .collect();
-    check_with(memory, running, &keys)
+    check_with(memory, running, &this::keys())
 }
 
 fn check_with<'a>(
@@ -79,9 +52,12 @@ pub fn code_letter(random: u8) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::built;
+    use crate::this::running;
+    use alloc::vec::Vec;
     use sha2::{Digest, Sha384};
     use std::vec;
-    use toren_update::SecretKey;
+    use toren_update::{SecretKey, Version};
 
     /// An image of 4 blocks with data in the first two.
     fn image() -> Vec<u8> {

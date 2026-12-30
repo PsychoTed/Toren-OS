@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! `fetch`: a page over HTTP or HTTPS, shown as it is sent. A program of its own (`user/fetch`) does it: what comes back is a
-//! stranger's, and that program has the network and nothing else.
+//! stranger's, and that program has the network and nothing else. `update check` starts `update-check` in the same way.
 
 use super::{NORMAL, RED, Shell};
 use crate::text::Msg;
+use crate::update_exit as exit;
 use core::fmt::Write;
 use libtoren::{Error, ExitStatus, KILL_ON_CLOSE, OwnedHandle, SpawnGrant, launch, rights};
 use libtoren::{Handle, process_label, process_spawn};
@@ -15,6 +16,7 @@ macro_rules! out {
 }
 
 const PROGRAM: &str = "fetch";
+const CHECK: &str = "update-check";
 
 impl Shell {
     /// `fetch <address of a page>`. Ctrl+C ends it.
@@ -32,7 +34,7 @@ impl Shell {
             return;
         };
         self.out.flush();
-        let child = match self.start_fetch(launcher, net.handle(), address) {
+        let child = match self.start_on_net(PROGRAM, launcher, net.handle(), address) {
             Ok(child) => child,
             Err(e) => {
                 out!(self, "{RED}{PROGRAM}: {e:?}{NORMAL}\n");
@@ -48,14 +50,47 @@ impl Shell {
         }
     }
 
-    fn start_fetch(
+    /// `update check` (ADR-0058, section 8): whether there is a newer version. Nothing is downloaded. Ctrl+C ends it.
+    pub(super) fn update_check(&mut self) {
+        let Some(net) = self.limited_net(super::apps::NET) else {
+            return;
+        };
+        let Some(launcher) = self.launcher() else {
+            return;
+        };
+        out!(self, "{}\n", self.t(Msg::UpdateAsking));
+        self.out.flush();
+        let child = match self.start_on_net(CHECK, launcher, net.handle(), "") {
+            Ok(child) => child,
+            // A Toren without `update-check`.
+            Err(Error::NotSupported) => return out!(self, "{}\n", self.t(Msg::UpdateNoKey)),
+            Err(e) => return out!(self, "{RED}{CHECK}: {e:?}{NORMAL}\n"),
+        };
+        let code = match self.wait_status(child.handle(), None) {
+            Some(ExitStatus::Exited(code)) if code != libtoren::PANIC_EXIT_CODE => code,
+            Some(ExitStatus::Killed) | None => return,
+            Some(status) => return self.show_status(status),
+        };
+        let text = match code {
+            exit::LATEST => Msg::UpdateLatest,
+            exit::NEWER => Msg::UpdateNewer,
+            exit::STALE => Msg::UpdateStale,
+            exit::UNUSABLE => Msg::UpdateUnusable,
+            exit::NO_KEY => Msg::UpdateNoKey,
+            code => return self.net_failed("github.com", code),
+        };
+        out!(self, "{}\n", self.t(text));
+    }
+
+    fn start_on_net(
         &self,
+        program: &str,
         launcher: Handle,
         net: Handle,
         address: &str,
     ) -> Result<OwnedHandle, Error> {
         let spawner = self.spawner.ok_or(Error::CapDenied)?;
-        let (image, length) = launch::image(launcher, PROGRAM)?;
+        let (image, length) = launch::image(launcher, program)?;
         let grants = [SpawnGrant {
             name: "net",
             handle: net,
@@ -64,7 +99,7 @@ impl Shell {
         }];
         let image = image.handle();
         let child = process_spawn(spawner, image, length, KILL_ON_CLOSE, &grants, address)?;
-        let _ = process_label(child.handle(), PROGRAM);
+        let _ = process_label(child.handle(), program);
         Ok(child)
     }
 }

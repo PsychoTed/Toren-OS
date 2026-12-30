@@ -180,7 +180,7 @@ fn a_system_has_a_name_for_people() {
 
 mod notices {
     use super::*;
-    use crate::notice::{DAY, MAX_AGE, Notice, NoticeKey, Unusable, is_stale};
+    use crate::notice::{DAY, MAX_AGE, News, Notice, NoticeKey, Unusable, is_stale};
 
     const SIGNED: u64 = 1_798_700_000;
 
@@ -281,6 +281,33 @@ mod notices {
             let file = secret.0.signed(&bytes, crate::notice::CONTEXT);
             assert_eq!(open(&file, 0, SIGNED), Err(Unusable::Unknown), "byte {at}");
         }
+    }
+
+    #[test]
+    fn a_fetched_file_says_what_is_new() {
+        let file = [&made().1, signed(0).1].concat();
+        let older = System {
+            made: 1,
+            ..running()
+        };
+        let read = |file: &[u8], main: u8, system: &System, now: u64| {
+            let notices = [NoticeKey::parse(&made().0).unwrap()];
+            crate::notice::read(file, &notices, &[key(main)], system, 0, now).map(|(_, news)| news)
+        };
+        assert_eq!(read(&file, 0, &running(), SIGNED), Ok(News::None));
+        assert_eq!(read(&file, 0, &older, SIGNED), Ok(News::Newer(running())));
+        let late = SIGNED + MAX_AGE + 1;
+        assert_eq!(read(&file, 0, &running(), late), Ok(News::Stale));
+        assert_eq!(read(&file, 0, &older, late), Ok(News::Newer(running())));
+        // A version that this Toren's main key did not sign is never told of, nor a head that was changed.
+        assert_eq!(read(&file, 1, &older, SIGNED), Err(Unusable::NotGenuine));
+        let mut changed = file.clone();
+        changed[HEAD + 40] ^= 1;
+        assert_eq!(read(&changed, 0, &older, SIGNED), Err(Unusable::NotGenuine));
+        assert_eq!(
+            read(&file[1..], 0, &older, SIGNED),
+            Err(Unusable::NotGenuine)
+        );
     }
 
     #[test]

@@ -20,7 +20,7 @@ use std::process::ExitCode;
 
 use sha2::{Digest, Sha384};
 use tfs::words;
-use toren_update::notice::{Notice, NoticeKey};
+use toren_update::notice::{self, Notice, NoticeKey};
 use toren_update::{
     Files, HEAD, Manifest, NoticeSecret, PublicKey, SECURITY_VERSION, SecretKey, System, Version,
 };
@@ -42,7 +42,7 @@ Usage: sign-update [--secret-stdin] COMMAND
                            line of text for the secret TOREN_NOTICE_KEY on GitHub, PUB is public
   sign-notice PUB OUT FILE...
                            what GitHub does every day: name the newest of the update files FILE that is
-                           signed with the main key PUB, and write the notice OUT, dated now
+                           signed with the main key PUB, and write a notice of it, dated now, and its head to OUT
   check-notice PUB FILE    say what is in the notice FILE, if it is signed with the notice key PUB
   pack IMAGE OUT VERSION COMMIT TIME
                            what `make update-file` does: put a system image in a file to sign
@@ -355,7 +355,7 @@ fn sign_notice(public: &str, out: &str, files: &[&str]) -> Result<()> {
     let secret = std::env::var(NOTICE_SECRET).map(Zeroizing::new);
     let secret = secret.ok().and_then(|line| notice_secret(&line));
     let secret = secret.ok_or_else(|| format!("{NOTICE_SECRET} does not hold a notice key"))?;
-    let notice = newest(public, files, now()?)?;
+    let (notice, head) = newest(public, files, now()?)?;
     let key = NoticeSecret::from_secret(&secret);
     let bytes = key.sign(&notice);
     let public = key.public();
@@ -363,7 +363,7 @@ fn sign_notice(public: &str, out: &str, files: &[&str]) -> Result<()> {
     if Notice::open(&bytes, &[trusted], notice.signed, notice.signed) != Ok(notice) {
         return Err("the signatures are wrong: nothing was written".into());
     }
-    write(out, false, &[&bytes])?;
+    write(out, false, &[&bytes, &head])?;
     println!(
         "{out}: the latest is {}, signed with the key {}",
         notice.version,
@@ -374,12 +374,12 @@ fn sign_notice(public: &str, out: &str, files: &[&str]) -> Result<()> {
 
 /// The newest of `files` that the main key signed. Only their heads are looked at, so a file may be cut after
 /// that: nothing is installed from here.
-fn newest(public: &str, files: &[&str], signed: u64) -> Result<Notice> {
+fn newest(public: &str, files: &[&str], signed: u64) -> Result<(Notice, Vec<u8>)> {
     let public = read(public)?;
     let key = PublicKey::parse(&public).ok_or("this is not a public key of sign-update")?;
-    let mut newest: Option<Notice> = None;
+    let mut newest: Option<(Notice, Vec<u8>)> = None;
     for path in files {
-        let bytes = read(path)?;
+        let mut bytes = read(path)?;
         let manifest = match toren_update::open(&bytes, &[key]) {
             Ok(manifest) => manifest,
             Err(why) => {
@@ -394,8 +394,12 @@ fn newest(public: &str, files: &[&str], signed: u64) -> Result<Notice> {
             head_sha384: Sha384::digest(&bytes[..HEAD]).into(),
             signed,
         };
-        if newest.is_none_or(|n| (n.version, n.made) < (notice.version, notice.made)) {
-            newest = Some(notice);
+        if newest
+            .as_ref()
+            .is_none_or(|(n, _)| (n.version, n.made) < (notice.version, notice.made))
+        {
+            bytes.truncate(HEAD);
+            newest = Some((notice, bytes));
         }
     }
     newest.ok_or_else(|| "none of the files is an update signed with that key".into())
@@ -404,7 +408,13 @@ fn newest(public: &str, files: &[&str], signed: u64) -> Result<Notice> {
 fn check_notice(public: &str, file: &str) -> Result<()> {
     let public = read(public)?;
     let key = NoticeKey::parse(&public).ok_or("this is not a public notice key")?;
-    let notice = Notice::open(&read(file)?, &[key], 0, now()?)
+    let bytes = read(file)?;
+    if bytes.len() != notice::FILE {
+        return Err(format!(
+            "{file} does not have the size of a notice and a head"
+        ));
+    }
+    let notice = Notice::open(bytes.get(..HEAD).unwrap_or_default(), &[key], 0, now()?)
         .map_err(|why| format!("{file} is not to be used: {why:?}"))?;
     let hours = now()?.saturating_sub(notice.signed) / 3600;
     println!(
@@ -491,8 +501,9 @@ mod tests {
         }
         let files = [path("forged"), path("new"), path("old")];
         let files = files.each_ref().map(String::as_str);
-        let notice = newest(&path("pub"), &files, 77).unwrap();
+        let (notice, head) = newest(&path("pub"), &files, 77).unwrap();
         assert_eq!((notice.version, notice.signed), (Version([0, 10, 0]), 77));
+        assert_eq!(notice.head_sha384[..], Sha384::digest(&head)[..]);
         assert!(newest(&path("pub"), &files[..1], 77).is_err());
         std::fs::remove_dir_all(folder).unwrap();
     }

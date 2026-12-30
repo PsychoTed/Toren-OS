@@ -2,7 +2,9 @@
 //! The dated "this is the latest version" (ADR-0058 section 8). A key on GitHub signs one every day. It can never sign
 //! an update: its key file, its signatures' context and what it signs are all of another kind.
 //!
-//! A notice is laid out as the head of an update file, with [`Notice`] in the manifest's place.
+//! A notice is laid out as the head of an update file, with [`Notice`] in the manifest's place. The file that Toren fetches
+//! is the notice and then the head of the update file that it names, [`FILE`] bytes. So everybody asks for the same thing,
+//! whether they have the latest version or not, and the two always belong together.
 
 use super::*;
 
@@ -15,6 +17,9 @@ const CHANNEL: &[u8; 16] = b"release\0\0\0\0\0\0\0\0\0";
 pub const DAY: u64 = 24 * 60 * 60;
 /// How old the newest notice may be before Toren says that it cannot know which version is the latest.
 pub const MAX_AGE: u64 = 7 * DAY;
+
+/// The size of the file with a notice and a head.
+pub const FILE: usize = 2 * HEAD;
 
 /// Which version is the latest, and since when that is known.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,6 +137,42 @@ impl Notice {
         let same = (manifest.system.version, manifest.system.made) == (self.version, self.made);
         same.then_some(manifest).ok_or(Refused::Malformed)
     }
+}
+
+/// What a fetched file says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum News {
+    /// `running` is the latest.
+    None,
+    /// The notice is genuine, but too old to say that nothing newer exists.
+    Stale,
+    /// There is a newer version, signed with the main key.
+    Newer(System),
+}
+
+/// Read a fetched file (see [`Notice::open`]). `main` are the keys for updates.
+pub fn read(
+    file: &[u8],
+    notices: &[NoticeKey<'_>],
+    main: &[PublicKey<'_>],
+    running: &System,
+    newest: u64,
+    now: u64,
+) -> Result<(Notice, News), Unusable> {
+    if file.len() != FILE {
+        return Err(Unusable::NotGenuine);
+    }
+    let (notice, head) = file.split_at(HEAD);
+    let notice = Notice::open(notice, notices, newest, now)?;
+    let news = if notice.is_news(running) {
+        let named = notice.named(head, main).map_err(|_| Unusable::NotGenuine)?;
+        News::Newer(named.system)
+    } else if is_stale(notice.signed, now) {
+        News::Stale
+    } else {
+        News::None
+    };
+    Ok((notice, news))
 }
 
 /// Is it so long since the newest notice was signed that it says nothing any more?

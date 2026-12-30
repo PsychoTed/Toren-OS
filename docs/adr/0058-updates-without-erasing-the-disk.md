@@ -169,8 +169,9 @@ updates close the way through the network and through a forged file. The way thr
 
 *Decided (John, 2026-12-27):* the files lie on GitHub Releases. The check is off until the user turns it on, and sends no identity. John's offline
 key signs every update, as in section 5. A second, weaker key on GitHub signs only a dated "this is the latest". John's key comes first,
-since nothing can be installed without it. *Built so far:* the notice and its rules (`user/toren-update/src/notice.rs`), and making and
-checking one with `tools/sign-update`. Nothing in Toren fetches one yet.
+since nothing can be installed without it. *Built so far (2026-12-31):* the notice and its rules (`user/toren-update/src/notice.rs`), making and
+checking one with `tools/sign-update`, and the shell command `update check` (`update-check`), which asks only when it is typed.
+*Not yet:* a notice key and the workflow that signs, the switch, the daily check, remembering the newest notice, and fetching the update itself.
 
 **Why a second key.** The signature on an update says that it is genuine, not that it is the newest. Somebody who controls what Toren gets can go on
 serving last year's version, whose holes are known. Only a statement that is renewed all the time shows that, and
@@ -190,8 +191,8 @@ be read as an update, even if the keys were mixed up.
 
 **What Toren does:**
 
-1. Once a day, at a random time, it fetches the notice. Everyone asks for the same address. The question holds no version, machine name, number or cookie.
-2. If the notice names a newer version, it fetches that file's head (36 KiB) and checks **the main key's** two signatures on it. Only
+1. Once a day, at a random time, it fetches one file of 72 KiB: the notice, and the head of the update file that it names. Everyone asks for the same address. The question holds no version, machine name, number or cookie.
+2. If the notice names a newer version, it checks that the head is the one named, and **the main key's** two signatures on it. Only
    then is the user told. So a thief with the notice key cannot even make Toren announce a version that does not exist.
 3. When the user asks for it, the file is fetched into memory and goes the way of a file from a stick (section 4): `updater` checks it, the user
    approves, and the idle slot is written. Nothing is downloaded or installed by itself.
