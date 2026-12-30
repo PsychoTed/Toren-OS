@@ -426,7 +426,10 @@ bit set (`DE_CFG`, MSR C001_1029, bit 1). Each CPU sets it at start, where the p
 A program can teach the processor where the kernel's indirect jumps go. Processors with enhanced (Intel) or automatic (AMD) IBRS prevent it once a bit is set at start. Older ones with IBRS
 must be told at each way into the kernel, and told off on the way out, which about doubles the cost of a system call. There it is done
 for Linux and Windows programs and virtual machines, unless the user chooses more or less with `branches=`. While the barrier between programs is off it is done for all.
-Some AMD processors do not have IBRS, as the Ryzen 7 3700X (Zen 2). There nothing protects the kernel (DOS-315, [#1178](https://github.com/PsychoTed/Toren-OS/issues/1178)).
+Some AMD processors of family 17h (Zen 1 and Zen 2) and Hygon's have no IBRS, as the Ryzen 7 3700X. There the barrier (IBPB) and a fill of the return buffer do the same work at each way in (DOS-315,
+[#1178](https://github.com/PsychoTed/Toren-OS/issues/1178)), for the same programs. That also makes the kernel's returns safe from what the program taught (Retbleed), which IBRS would not there. The program has STIBP meanwhile, if
+the processor has it. The program's own branches are forgotten as well, so it goes on more slowly after each call. Interrupts and exceptions meet a few branches before the barrier, which a system
+call does not. Older AMD processors without IBRS stay open: on an E2-9000e one barrier takes about 48 µs. `security` says so.
 `switch_user_domain` decides when a CPU changes program, after the barrier. [ADR-0076](adr/0076-foreign-code-is-marked-by-toren.md) has the rules, what is not covered, and what it costs. `security` shows the state.
 
 An empty system call on John's Ryzen computers, in cycles, with `test=core_threads_speed` on the hardware test image on 2026-12-30 (two rounds):
@@ -437,7 +440,8 @@ An empty system call on John's Ryzen computers, in cycles, with `test=core_threa
 | Ryzen 7 3700X (Zen 2, microcode 0x08701035) | 227 / 227 | has none | not needed | |
 
 On the 5700X3D both together add about 0.25 µs to a call from a Linux or Windows program, and `VERW` alone about 0.17 µs to one from Toren's own. A message there and back takes 7 µs on one CPU without them and 8 µs with both.
-Real programs have not been measured there. In the test of the core's two threads, one thread per core kept 51 to 97 % of the speed on the 5700X3D and 53 to 99 % on the 3700X, depending on the work.
+On the 3700X the barrier takes an empty system call from a Linux or Windows program from 225 to 1891 cycles, and a message there and back from 8 µs to 9 or 10 (the hardware test on 2026-12-30, two rounds). Toren's own programs stay at 225.
+Real programs have not been measured on either. In the test of the core's two threads, one thread per core kept 51 to 97 % of the speed on the 5700X3D and 53 to 99 % on the 3700X, depending on the work.
 
 ### The two threads of a core (SMT, DOS-267)
 

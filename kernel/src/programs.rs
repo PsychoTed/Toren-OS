@@ -1501,11 +1501,11 @@ pub fn test_user_protection() -> bool {
     {
         let before = crate::arch::smp::branches();
         ok &= crate::arch::smp::set_branches(crate::cpu::Branches::Guard);
-        crate::test::take_entries();
+        crate::test::take_entries(true);
         let started = start_image(Personality::Linux, module.name.as_str(), module.bytes(), "guarded", &[], &[], None);
         let status = started.ok().and_then(|p| p.wait(20_000));
-        let entries = crate::test::take_entries();
-        ok &= status == Some(Exited(0)) && match (crate::arch::cpu::pretends_ibrs(), entries) {
+        let entries = crate::test::take_entries(false);
+        ok &= status == Some(Exited(0)) && match (security.branches == crate::arch::KernelBranches::EachEntry, entries) {
             (true, (with, without, others)) => with >= 100 && without == 0 && others == 0,
             (false, _) => true,
         };

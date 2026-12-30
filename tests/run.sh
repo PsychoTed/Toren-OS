@@ -92,7 +92,7 @@ fi
 # The release cases boot the shipped kernel with the same checks minus the
 # self-tests; its idle RAM and per-thread cost are what the budget measures.
 # The shards of CI deal the cases out in turn: a new line in the middle moves every case after it to
-# another shard. Keep the longest case, `update-file`, out of the shard that also runs Secure Boot
+# another shard, so new ones go last. Keep the longest case, `update-file`, out of the shard that also runs Secure Boot
 # (.github/workflows/test.yml).
 CASES="
 selftest-bios            bios max     4 selftest        selftest
@@ -258,6 +258,7 @@ release-crash-wx         bios max     2 crash:wx        release
 release-crash-relro      bios max     1 crash:relro     release
 release-panic-smp        bios max     4 crash:panic_smp release
 linux-filter             uefi max     4 linux_shell     release
+core-threads-barrier     bios EPYC     4,cores=2,threads=2 core_threads_barrier selftest
 "
 
 if [ "${TEST_RAM_MATRIX:-0}" = 1 ]; then
@@ -333,6 +334,7 @@ make_iso() {
         core_threads_one) cmdline="test=boot" ;;
         # QEMU without KVM has no IBRS, so the kernel only counts what it would have done.
         core_threads_leak) cmdline="test=selftest ibrs=pretend" ;;
+        core_threads_barrier) cmdline="test=selftest ibrs=pretend-barrier" ;;
         core_threads_shared) cmdline="test=boot threads=shared barrier=on" ;;
         core_threads_apart) cmdline="test=selftest threads=apart" ;;
         core_threads_one_tests) cmdline="test=selftest threads=one" ;;
@@ -1917,13 +1919,14 @@ sys.exit(0 if ok else 1)
                 # DOS-267. How many work and rest, whether two share a core, and whether the CPU leaks between them.
                 local want
                 case "$name" in
+                    core-threads-barrier) want='working=4 resting=0 several=true how=Guard known=true leak=false' ;;
                     core-threads-leak) want='working=4 resting=0 several=true how=Guard known=true leak=true' ;;
                     core-threads-apart) want='working=4 resting=0 several=true how=Apart known=true leak=false' ;;
                     core-threads-one*) want='working=2 resting=2 several=true how=One known=true leak=false' ;;
                     core-threads-shared) want='working=4 resting=0 several=true how=Shared known=true leak=true' ;;
                     core-threads-more) want='working=16 resting=0 several=true how=Guard known=true leak=false' ;;
                 esac
-                if [ "$name" = core-threads-leak ] && ! grep -aqE '^TEST: user_protection guarded=.* entries=\([1-9][0-9]*, 0, 0\)' "$OUT/$name.log"; then
+                if [[ "$name" = core-threads-@(leak|barrier) ]] && ! grep -aqE '^TEST: user_protection guarded=.* entries=\([1-9][0-9]*, 0, 0\)' "$OUT/$name.log"; then
                     verdict="FAIL (no entries with the kernel protected)"
                 fi
                 if ! grep -aqF "TEST: core_threads $want" "$OUT/$name.log"; then

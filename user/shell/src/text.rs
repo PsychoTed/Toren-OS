@@ -1196,8 +1196,8 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         ),
         Msg::SecBarrierNone => ("NO, the processor has none", "NEJ, processorn har ingen"),
         Msg::SecBranches => (
-            "Kernel kept from Spectre v2 (IBRS)",
-            "Kärnan skyddad mot Spectre v2 (IBRS)",
+            "Kernel kept from Spectre v2",
+            "Kärnan skyddad mot Spectre v2",
         ),
         Msg::SecBranchesAll => (
             "on for all programs, at each entry",

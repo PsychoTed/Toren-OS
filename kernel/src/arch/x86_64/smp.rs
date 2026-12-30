@@ -45,9 +45,9 @@ pub struct PerCpu {
     clear_before_sleep: AtomicBool,
     ibpb: AtomicBool,
     fill_rsb: AtomicBool,
-    /// IBRS is on in the kernel and off in programs (`cpu::KernelBranches::EachEntry`). `spec_program` is what programs have
-    /// instead in the same register, and `refreshed` counts how often this was decided.
-    pub(super) ibrs: AtomicBool,
+    /// What is done at each way in from a program (`cpu::ENTRY_IBRS` and the others). With IBRS, `spec_program` is what programs have
+    /// instead in the same register. `refreshed` counts how often this was decided.
+    pub(super) at_entry: AtomicU8,
     pub(super) spec_program: AtomicU32,
     refreshed: AtomicU32,
     /// The program that ran here last runs foreign code (`Branches::Guard`).
@@ -69,7 +69,7 @@ pub struct PerCpu {
 pub const PERCPU_KERNEL_RSP: usize = 8;
 pub const PERCPU_USER_RSP: usize = 16;
 pub(crate) const PERCPU_CLEAR_USER_BUFFERS: usize = core::mem::offset_of!(PerCpu, clear_user_buffers);
-pub(super) const PERCPU_IBRS: usize = core::mem::offset_of!(PerCpu, ibrs);
+pub(super) const PERCPU_AT_ENTRY: usize = core::mem::offset_of!(PerCpu, at_entry);
 pub(super) const PERCPU_SPEC_PROGRAM: usize = core::mem::offset_of!(PerCpu, spec_program);
 pub(super) const PERCPU_KERNEL_CR3: usize = core::mem::offset_of!(PerCpu, kernel_cr3);
 pub(super) const PERCPU_USER_CR3: usize = core::mem::offset_of!(PerCpu, user_cr3);
@@ -80,6 +80,11 @@ const _: () = assert!(core::mem::offset_of!(PerCpu, kernel_rsp) == PERCPU_KERNEL
 const _: () = assert!(core::mem::offset_of!(PerCpu, user_rsp) == PERCPU_USER_RSP);
 
 impl PerCpu {
+    /// The kernel is protected from the program that ran here last, at each way in.
+    pub(super) fn guards_entry(&self) -> bool {
+        self.at_entry.load(Ordering::Relaxed) != cpu::ENTRY_OPEN
+    }
+
     const fn new(index: u32) -> PerCpu {
         PerCpu {
             index,
@@ -90,7 +95,7 @@ impl PerCpu {
             clear_before_sleep: AtomicBool::new(false),
             ibpb: AtomicBool::new(false),
             fill_rsb: AtomicBool::new(false),
-            ibrs: AtomicBool::new(false),
+            at_entry: AtomicU8::new(cpu::ENTRY_OPEN),
             spec_program: AtomicU32::new(0),
             refreshed: AtomicU32::new(0),
             guarded: AtomicBool::new(false),
@@ -224,8 +229,8 @@ pub fn start_branches(who: Branches) {
     crate::sync::without_interrupts(refresh_branches);
 }
 
-/// Whether `local` is to have IBRS at each entry, for the program that ran there last.
-fn wants_ibrs(local: &PerCpu) -> bool {
+/// Whether `local` is to guard each entry, for the program that ran there last.
+fn wants_guard(local: &PerCpu) -> bool {
     // Without the barrier, what a program taught the CPU is still there when the next one has it. Then it takes all of them.
     let has_barrier = local.ibpb.load(Ordering::Relaxed) || (cfg!(feature = "selftest") && cpu::pretends_ibrs());
     let barrier = has_barrier && !barrier_unwanted();
@@ -245,7 +250,7 @@ pub fn set_branches(who: Branches) -> bool {
 
 /// After a change of the choice, or of the barrier.
 pub fn refresh_all_branches() -> bool {
-    if !cpu::ibrs_at_entry() {
+    if cpu::way_in() == cpu::ENTRY_OPEN {
         return true;
     }
     let before: [u32; MAX_CPUS] = core::array::from_fn(|cpu| PERCPU[cpu].refreshed.load(Ordering::Acquire));
@@ -269,9 +274,9 @@ pub fn refresh_all_branches() -> bool {
 /// This CPU's part. Interrupts are off.
 pub(super) fn refresh_branches() {
     let local = this_cpu();
-    if cpu::ibrs_at_entry() {
-        let wants = wants_ibrs(local);
-        if !wants && local.ibrs.load(Ordering::Relaxed) && local.ibpb.load(Ordering::Relaxed) {
+    if cpu::way_in() != cpu::ENTRY_OPEN {
+        let wants = wants_guard(local);
+        if !wants && local.guards_entry() && local.ibpb.load(Ordering::Relaxed) {
             // The barrier may have been off until now.
             cpu::ibpb(local.fill_rsb.load(Ordering::Relaxed));
         }
@@ -291,15 +296,32 @@ pub(crate) fn before_guest() {
 /// A guest has just stopped running on this CPU, and may have taught it branches. Interrupts are off.
 #[cfg(feature = "hypervisor")]
 pub(crate) fn after_guest() {
-    if this_cpu().ibrs.load(Ordering::Relaxed) {
-        cpu::restrict_branches(true);
+    let way = this_cpu().at_entry.load(Ordering::Relaxed);
+    if way != cpu::ENTRY_OPEN {
+        cpu::restrict_branches(way);
     }
 }
 
-/// Whether this CPU has IBRS at each entry now.
+/// What a guarded system call does more than another one, in and out, whatever is chosen: to measure what a program loses by it, also after
+/// the call. Nothing on a CPU without.
 #[cfg(feature = "selftest")]
-pub fn ibrs_here() -> bool {
-    this_cpu().ibrs.load(Ordering::Relaxed)
+pub fn test_guarded_call() {
+    let way = cpu::way_in();
+    if way == cpu::ENTRY_OPEN {
+        return;
+    }
+    crate::sync::without_interrupts(|| {
+        cpu::restrict_branches(way);
+        if !this_cpu().guards_entry() {
+            cpu::free_branches(way);
+        }
+    });
+}
+
+/// Whether this CPU guards each entry now.
+#[cfg(feature = "selftest")]
+pub fn guards_entry() -> bool {
+    this_cpu().guards_entry()
 }
 
 const fn user_domain_changed(previous: u64, next: u64) -> bool {
@@ -344,10 +366,10 @@ pub(crate) fn switch_user_domain(pid: u64, guarded: bool) {
         }
         local.last_user.store(pid, Ordering::Relaxed);
     }
-    // After the barrier: what the last program taught the CPU must be gone before the kernel goes without IBRS.
+    // After the barrier: what the last program taught the CPU must be gone before the kernel goes unguarded.
     local.guarded.store(guarded, Ordering::Relaxed);
-    if cpu::ibrs_at_entry() && local.ibrs.load(Ordering::Relaxed) != wants_ibrs(local) {
-        super::user::guard_branches(local, wants_ibrs(local));
+    if cpu::way_in() != cpu::ENTRY_OPEN && local.guards_entry() != wants_guard(local) {
+        super::user::guard_branches(local, wants_guard(local));
     }
 }
 

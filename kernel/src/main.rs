@@ -178,7 +178,7 @@ extern "C" fn kmain2() -> ! {
     #[cfg(target_arch = "x86_64")]
     {
         #[cfg(feature = "selftest")]
-        arch::cpu::PRETEND_IBRS.store(boot_option(cmdline, "ibrs=") == Some("pretend"), core::sync::atomic::Ordering::Relaxed);
+        arch::cpu::pretend(boot_option(cmdline, "ibrs="));
         let who = early_setting(boot_option(cmdline, "branches="), "branches", cpu::Branches::from_code);
         arch::smp::start_branches(who.unwrap_or(cpu::Branches::Guard));
     }
