@@ -425,7 +425,30 @@ fn test_sleep() -> bool {
         crate::sched::sleep_ms(ms);
         ok &= arch::monotonic_ns() - t0 >= ms_ns;
     }
-    ok
+    ok && test_short_waits()
+}
+
+/// Waits of a program end on time and not at the next tick (DOS-326): never early, and in the middle far less than a tick late.
+#[cfg(feature = "selftest")]
+fn test_short_waits() -> bool {
+    use crate::time::NS_PER_TICK;
+    const WAIT_NS: u64 = 160_000;
+    let mut late = [u64::MAX; 31];
+    for late in &mut late {
+        let until = arch::monotonic_ns() + WAIT_NS;
+        let mut now = 0;
+        // `block` can return early, for a wake that was meant for another wait.
+        while now < until {
+            crate::sched::block(until);
+            now = arch::monotonic_ns();
+        }
+        *late = now - until;
+    }
+    late.sort_unstable();
+    let [least, middle, most] = [late[0], late[15], late[30]].map(|ns| ns / 1000);
+    crate::test::line(format_args!("short_waits late_us least={least} middle={middle} most={most}"));
+    // An emulator can hold everything up now and then, so the worst one says nothing.
+    middle * 1000 < NS_PER_TICK / 4
 }
 
 /// Time does not depend on CPU 0 (DOS-222): while a thread holds CPU 0 with interrupts
@@ -1262,7 +1285,7 @@ fn test_wake_ipi() -> bool {
     let mut ok = sched::spawn_on(1, "test-wake-target", move || {
         TARGET.store(sched::current_id(), Ordering::SeqCst);
         while (ROUND.load(Ordering::SeqCst) as usize) < ROUNDS && crate::time::ticks() < deadline {
-            sched::block(deadline);
+            sched::block(crate::time::start_of_tick(deadline));
             let t0 = WOKEN_AT.swap(0, Ordering::SeqCst);
             if t0 != 0 {
                 let r = ROUND.load(Ordering::SeqCst) as usize;
@@ -1330,7 +1353,7 @@ fn test_urgent_threads() -> bool {
             TARGET.store(sched::current_id(), Ordering::SeqCst);
             for late in &LATE {
                 let woken = loop {
-                    sched::block(sched::deadline_after_ms(1000));
+                    sched::block(crate::time::start_of_tick(sched::deadline_after_ms(1000)));
                     let at = WOKEN_AT.swap(0, Ordering::SeqCst);
                     if at != 0 || STOP.load(Ordering::SeqCst) { break at }
                 };
@@ -1662,7 +1685,7 @@ fn test_many_threads() -> bool {
                 } else {
                     waiters.add_current();
                     drop(waiters);
-                    sched::block(until);
+                    sched::block(crate::time::start_of_tick(until));
                     continue;
                 };
                 waiters.remove_current();

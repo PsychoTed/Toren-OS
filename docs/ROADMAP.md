@@ -146,7 +146,7 @@ Remaining (2026-12-29):
 ### Moved, not yet done
 
 From the old 0.5 and 0.6, scheduled when they are needed: the per-process capability budget, and the
-real-time work from ADR-0018 (scheduling classes, priority inheritance, one-shot timers,
+real-time work from ADR-0018 (scheduling classes, priority inheritance,
 affinity, locked memory). ADR-0018 wanted that before audio. Sound came first, with one part of it: the kernel gives the
 threads of sound priority, with a limit. The rest is needed for the 64 samples of 0.11.
 

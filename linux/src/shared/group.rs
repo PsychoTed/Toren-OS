@@ -130,9 +130,9 @@ pub(super) struct Process {
     pub(super) confined: Option<confined::Files>,
     /// The process that was the first in its namespace for the network, 0 if that is the one in which all are.
     network: u32,
-    /// The first of those that have the same root folder, also when one of them changes it. 0 if it shares its own with
-    /// nobody.
-    folder: u32,
+    /// The first of those that have the same root folder, also when one of them changes it. `None` if it shares
+    /// its own with nobody. 0 is the process of the first program.
+    folder: Option<u32>,
     /// How often it holds each thing.
     pub(super) holds: BTreeMap<Hold, u32>,
     /// It wants to be woken when one of these is different, unless it hears that in an answer.
@@ -1514,18 +1514,20 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                 }
                 if folder {
                     let own = self.process(process);
-                    if own.folder == 0 {
-                        own.folder = process;
-                    }
-                    let shared = own.folder;
-                    self.process(place).folder = shared;
+                    let shared = *own.folder.get_or_insert(process);
+                    self.process(place).folder = Some(shared);
                 }
                 Ok((child, place)).put(out);
             }
             Call::SharersAreConfined => {
                 let folder = self.process(process).folder;
+                // One whose programs have all ended does nothing more, but its process is gone a moment later.
+                let runs = |number| self.places.values().any(|place| *place == number);
                 let mut others = self.processes.iter().filter(|(number, other)| {
-                    folder != 0 && other.folder == folder && **number != process
+                    folder.is_some()
+                        && other.folder == folder
+                        && **number != process
+                        && runs(**number)
                 });
                 others.all(|(_, other)| other.confined.is_some()).put(out);
             }

@@ -1,7 +1,7 @@
 //! Time since boot. The monotonic clock (`arch::monotonic_ns`, the calibrated TSC on
 //! x86_64, the generic timer on aarch64) is the only source: no CPU's timer interrupt
 //! has to run for time to pass (DOS-222). Ticks are kept as a coarse unit for
-//! deadlines; the scheduler checks them at every core's timer interrupt.
+//! loops in the kernel; a program's waits end on time (`alarm`, DOS-326).
 
 use crate::arch::DateTime;
 use alloc::string::String;
@@ -20,6 +20,11 @@ pub fn ticks() -> u64 {
 /// The first tick at which at least `ns` nanoseconds have passed from now.
 pub fn tick_after_ns(ns: u64) -> u64 {
     crate::arch::monotonic_ns().saturating_add(ns).div_ceil(NS_PER_TICK)
+}
+
+/// When tick `tick` begins, in `monotonic_ns`.
+pub fn start_of_tick(tick: u64) -> u64 {
+    tick.saturating_mul(NS_PER_TICK)
 }
 
 pub fn uptime_ms() -> u64 {

@@ -159,8 +159,9 @@ pub fn cpu_index() -> usize {
     smp::cpu_index()
 }
 
-pub fn timer_latency_us() -> Option<(u64, u64, u64)> {
-    None
+/// For [`crate::alarm`] alone.
+pub fn set_timer(ns: u64) {
+    timer::set(ns);
 }
 
 pub fn smp_poll() {

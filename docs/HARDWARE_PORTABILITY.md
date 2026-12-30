@@ -30,7 +30,7 @@ This affects all layers below:
 | 4 | All devices have coherent DMA | x86 only: DMA buffers are granted per device assignment (ABI, [MEMORY.md](MEMORY.md) "DMA buffers"); x86 DMA is coherent, no cache maintenance yet | DMA interface with direction and owner, cache maintenance in the runtime library | Before the first non-coherent platform (aarch64) |
 | 5 | Physical address = DMA address | The published device address is the IOMMU's where one is on, otherwise the physical address | Three address types that must not be confused: virtual, physical, DMA address (IOVA) | Done for Intel VT-d |
 | 6 | All external interrupts go to CPU 0 | Keyboard and COM1 go to BSP via IOAPIC; user-mode drivers get MSI or MSI-X (`pci_irq_bind`) delivered as notifications | Generic interrupt layer with allocation, affinity, masking | Affinity early |
-| 7 | All cores must have periodic timer interrupts | LAPIC timer 100 Hz on each core; time (`time::ticks`, `uptime_ms`) comes from the clock source (TSC, aarch64 Generic Counter), not from one core's interrupts, and any core's tick wakes sleepers (DOS-222) | Separation ClockSource / ClockEvent / scheduler; tickless later | ClockSource separated (DOS-222); tickless later |
+| 7 | All cores must have periodic timer interrupts | A one-shot timer on each core, set to the next tick (100 Hz) or to an earlier end of a wait (`kernel/src/alarm.rs`, DOS-326); time (`time::ticks`, `uptime_ms`) comes from the clock source (TSC, aarch64 Generic Counter), not from one core's interrupts, and any core's tick wakes sleepers (DOS-222) | Separation ClockSource / ClockEvent / scheduler; tickless later | ClockSource (DOS-222) and ClockEvent (`arch::set_timer`, DOS-326) separated; tickless later |
 | 8 | TSC is synchronous between cores because it is invariant | TSC is used for the random seed and, calibrated against PIT, for `monotonic_ns` (timeouts); invariance is not checked yet | Clock source is checked per core before being trusted | With 7 |
 | 9 | All hardware information comes from ACPI | ACPI is read directly in `acpi.rs`, and its DMAR/IVRS in `arch/x86_64/iommu`; aarch64 reads the device tree in `arch/aarch64/platform.rs` (serial port, GIC, timer, PSCI) | Normalized hardware description from ACPI, Device Tree and CPUID | Step by step, at latest with aarch64 (0.10) |
 | 10 | x86_64 means UEFI | BIOS and UEFI are both tested (Limine) | Nothing in the kernel may require UEFI services | Applies already |
@@ -212,8 +212,7 @@ is constant, not that all cores' counters are synchronous: that must be verified
 `tsc_sync.c`, with `TSC_ADJUST` where available).
 
 **Tickless:** with 100 Hz and 16 cores there are 1,600 timer interrupts per second even when nothing happens.
-Tickless idle removes most of them. The working SMP timer is not changed now; stability comes first,
-especially after the `sti; ret` bug.
+Tickless idle removes most of them. The timer is set anew for each tick since DOS-326, so an idle core could leave ticks out. It does not yet.
 
 ## 9–10. Hardware description
 
