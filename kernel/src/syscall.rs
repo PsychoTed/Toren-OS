@@ -166,6 +166,12 @@ pub fn capture_drain() -> alloc::vec::Vec<u8> {
     CAPTURE.lock().as_mut().map(core::mem::take).unwrap_or_default()
 }
 
+/// Inside `capture_debug_write`: how often `text` has been printed.
+#[cfg(feature = "test-cases")]
+pub fn capture_count(text: &str) -> usize {
+    CAPTURE.lock().as_ref().map_or(0, |out| out.windows(text.len()).filter(|part| *part == text.as_bytes()).count())
+}
+
 /// Its frame lies under everything a system call does, on a kernel stack of 16 KiB (`sched::STACK_PAGES`).
 /// The handlers with much on the stack are therefore `#[inline(never)]`: inlined, all of them would
 /// count for every call. tests/check-kernel-stack.py measures it in the kernel that ships, by its symbol,
