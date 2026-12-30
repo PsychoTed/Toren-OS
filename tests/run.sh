@@ -1060,7 +1060,8 @@ run_case_once() {
     # `ap-alloc-fail` has given sporadic triple faults in CI before the kernel
     # printed anything (DOS-035): also log every interrupt and exception
     # (`int`), so the end of the QEMU log shows the exception chain before the
-    # triple fault. Only here: the log is large and slows the run down.
+    # triple fault. Only here, and only until the self-tests begin: the log is
+    # large and slows the run down (DOS-312).
     local qmp=()
     [[ "$name" = reboot* ]] && qmp=(-qmp "unix:$OUT/$name.qmp,server=on,wait=off")
     # The last one counts.
@@ -1086,6 +1087,11 @@ run_case_once() {
         fi
     ) &
     local wpid=$!
+    local log_pid=""
+    if [ "$name" = ap-alloc-fail ]; then
+        timeout "$TIMEOUT" python3 -I tests/qemu_log_start.py "$OUT/$name.mon" "$OUT/$name.log" > "$OUT/$name.log-start" 2>&1 &
+        log_pid=$!
+    fi
     # The scripts that type get as long as QEMU, so that one that hangs fails its case and not the whole run.
     local input_pid="" events_pid=""
     if [[ "$name" = reboot* ]]; then
@@ -1185,7 +1191,7 @@ run_case_once() {
     # These end when their input script has judged the run and stopped QEMU.
     [[ "$name" = @(linux-programs|linux-libraries|linux-typing|linux-shell|linux-confine|linux-filter|linux-wine|linux-windows|linux-many-windows|linux-gtk|memory-full|usb-net|network-time|usb-log-save|driver-vm-usb|driver-vm-restart*|driver-vm-pci-*|driver-vm-attack-*|driver-vm-sound-*|driver-vm-wifi*) && "$rc" = 0 && "$input_rc" = 0 ]] && rc=33
     [[ -n "$events_pid" ]] && wait "$events_pid"
-    kill "$wpid" 2>/dev/null
+    kill "$wpid" ${log_pid:+"$log_pid"} 2>/dev/null
     wait "$wpid" 2>/dev/null
     # The exit codes of QEMU itself, for `run_case`'s retry (DOS-192/194).
     echo "$rc $first_boot" > "$OUT/$name.rc"
