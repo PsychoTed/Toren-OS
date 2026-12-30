@@ -428,6 +428,7 @@ impl Process {
         child.signals = self.signals.clone().child();
         child.alone(pid);
         child.parent = None;
+        child.is_copy = true;
         child.child_numbers = ChildNumbers::Same;
         child.started = host.now(Clock::Monotonic);
         child.introduce(host);
@@ -645,6 +646,7 @@ impl Process {
         exec.files().for_each(|file| host.files().hold(file));
         self.name = name;
         self.args = joined(&exec.args);
+        self.is_copy = false;
         self.no_filters = starters::has_no_filters(&exec.args);
         self.thread.name = short_name(&exec.path);
         if self.parent.is_some() {

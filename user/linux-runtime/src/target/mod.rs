@@ -416,7 +416,9 @@ impl Runtime {
     /// In a terminal the user sees the program's own words, and no more than those.
     fn say_ended(&mut self, how: &str) {
         if self.host.has_log()
-            && let Some(name) = wine::program_name(self.process.arguments())
+            // Wine starts a program from a copy of the one that asks for it, and that copy ends at once.
+            && let Some(args) = self.process.arguments()
+            && let Some(name) = wine::program_name(args)
         {
             let text = format!("toren: {name} ended {how}\n");
             self.host.note(&text);
