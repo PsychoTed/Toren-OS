@@ -400,13 +400,24 @@ fn serve_clients(
                 match changed {
                     Ok(()) => {
                         if let Some(stack) = stack {
-                            stack.cut(word(0));
+                            stack.cut(word(0), now, &mut random);
                             // What tells the other side goes out at once.
                             started_any = true;
                         }
                         answer(CLIENT, token, &[], &[]);
                     }
                     Err(code) => fail(CLIENT, token, code),
+                }
+                continue;
+            }
+            (np::TRIED, &[a, b, c, d, e, f, g, h]) => {
+                let program = u64::from_le_bytes([a, b, c, d, e, f, g, h]);
+                match badge {
+                    0 => {
+                        let tried = u32::from(allowed.has_tried(program));
+                        answer(CLIENT, token, &tried.to_le_bytes(), &[]);
+                    }
+                    _ => fail(CLIENT, token, np::ERR_RIGHT),
                 }
                 continue;
             }
@@ -446,7 +457,7 @@ fn limit(
     badge: u64,
     rights: u64,
 ) -> Result<(u64, OwnedHandle), u32> {
-    if rights & !np::rights::ALL != 0 {
+    if rights & !np::rights::ALL != 0 || rights & np::rights::ASK != 0 {
         return Err(np::ERR_MALFORMED);
     }
     if badge != 0 {

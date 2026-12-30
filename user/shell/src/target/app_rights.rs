@@ -2,8 +2,8 @@
 //! What the user lets an installed app do (ADR-0065, "What an app may do"). The app says in its metadata what it wants. It has that, except for
 //! what the user has refused, and the home network only if the user has allowed it.
 //!
-//! What the user has changed is in the file [`FILE`] in the app's folder, beside those that the app itself gets: one digit,
-//! the sum of the [`rights`] that are the other way round than at first. An app without the file is as at first, and
+//! What the user has changed is in the file [`FILE`] in the app's folder, beside those that the app itself gets: one digit in base
+//! 16, the sum of the [`rights`] that are the other way round than at first, and [`rights::SAID_HOME`]. An app without the file is as at first, and
 //! one with a file that makes no sense may do nothing.
 
 use super::apps::{asks, make_folders, own_folder, text};
@@ -17,8 +17,8 @@ const FILE: &str = "rights";
 /// What an app that asks for everything has at first.
 const FIRST: u8 = rights::INTERNET | rights::SOUND;
 
-/// What the app with the folder `own` may do, of what it `asks` for. Nothing in a folder whose name begins with a dot, which is no app's own:
-/// there Wine makes the `C:` for the next new program (`wine::NEW`), and tfs-server has no choices of the user for it.
+/// What the app with the folder `own` may do, of what it `asks` for, and [`rights::SAID_HOME`]. Nothing in a folder whose name begins with a dot,
+/// which is no app's own: there Wine makes the `C:` for the next new program (`wine::NEW`), and tfs-server has no choices of the user for it.
 #[inline(never)]
 pub(super) fn has(tfs: Handle, own: &str, asks: u8) -> Result<u8, Failed> {
     if own
@@ -28,7 +28,14 @@ pub(super) fn has(tfs: Handle, own: &str, asks: u8) -> Result<u8, Failed> {
     {
         return Ok(0);
     }
-    Ok(changed(tfs, own)?.map_or(0, |changed| (FIRST ^ changed) & asks))
+    Ok(changed(tfs, own)?.map_or(0, |changed| (FIRST ^ changed) & (asks | rights::SAID_HOME)))
+}
+
+/// Whether the user is to be asked when the app tries to reach the home network. Not about one that may not even reach the
+/// internet: the user has thought of it already.
+pub(super) fn is_open(asks: u8, has: u8) -> bool {
+    asks & rights::HOME != 0
+        && has & (rights::INTERNET | rights::HOME | rights::SAID_HOME) == rights::INTERNET
 }
 
 /// What is the other way round than at first. `None`: nobody can tell.
@@ -42,7 +49,10 @@ fn changed(tfs: Handle, own: &str) -> Result<Option<u8>, Failed> {
         Err(why) => return Err(why),
     };
     Ok(match digits {
-        [digit] => digit.checked_sub(b'0').filter(|own| *own <= rights::ALL),
+        [digit] => {
+            let digit = char::from(*digit).to_digit(16);
+            digit.and_then(|digit| u8::try_from(digit).ok())
+        }
         _ => None,
     })
 }
@@ -51,13 +61,14 @@ fn changed(tfs: Handle, own: &str) -> Result<Option<u8>, Failed> {
 #[inline(never)]
 fn save(tfs: Handle, own: &str, asks: u8, has: u8) -> Result<(), Failed> {
     let before = changed(tfs, own)?.unwrap_or(0);
-    let changed = before & !asks | (FIRST ^ has) & asks;
+    let mine = asks | rights::SAID_HOME;
+    let changed = before & !mine | (FIRST ^ has) & mine;
     make_folders(tfs, format_args!("{own}"))?;
     let path = text(format_args!("{own}/{FILE}"))?;
     let len = u16::try_from(path.as_str().len()).map_err(|_| Error::InvalidArgument)?;
     let mut head = [0; 10];
     head[8..].copy_from_slice(&len.to_le_bytes());
-    let rest = text(format_args!("{}{changed}", path.as_str()))?;
+    let rest = text(format_args!("{}{changed:x}", path.as_str()))?;
     let mut buf = [0; MAX_MESSAGE];
     let parts = [&head[..], rest.as_str().as_bytes()];
     ask(tfs, &mut buf, protocol::WRITE, parts).map(drop)
@@ -110,7 +121,7 @@ impl Shell {
     /// Have a running app do no more, and no less, than the user lets it now. An error: not all of it is so.
     #[inline(never)]
     pub(super) fn renew_rights(&self, id: &str, programs: &Programs) -> Result<(), Failed> {
-        let [_, has] = self.rights_of(id)?;
-        programs.set_rights(has)
+        let [asks, has] = self.rights_of(id)?;
+        programs.set_rights(has, is_open(asks, has))
     }
 }

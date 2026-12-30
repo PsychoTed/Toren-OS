@@ -814,7 +814,7 @@ mod page {
         press(&mut ui, names[0]);
         press(&mut ui, names[1]);
         assert_eq!(boxes(&ui), expected([false, true, true, true, true]));
-        let has = rights::HOME | rights::SOUND;
+        let has = rights::HOME | rights::SOUND | rights::SAID_HOME;
         assert_eq!(ui.app().grants_ref().rights, Some([rights::ALL, has]));
         // It can only be given files when it asks.
         assert!(ui.semantics().iter().all(|n| n.name != "Add folder..."));
@@ -991,5 +991,54 @@ fn a_program_starts_only_from_its_button() {
         ui.pointer(x, y, Pointer::Press(Button::Primary));
         ui.pointer(x, y, Pointer::Release(Button::Primary));
         assert!(ui.closed() && ui.app().yes());
+    }
+}
+
+#[test]
+fn only_a_button_answers_about_the_home_network() {
+    const SIZE: Size = Size {
+        width: 520,
+        height: 184,
+    };
+    let ask = |language| {
+        let environment = Environment {
+            language,
+            translations: &crate::TRANSLATIONS,
+            keyboard: Layout::Us,
+            palette: Palette::NIGHT,
+            fonts: Vec::new(),
+        };
+        let name = String::from("Fire\u{202e}fox");
+        Ui::new(crate::home::AskHome::new(name), environment, SIZE).unwrap()
+    };
+    // The user may be typing in the app when it comes.
+    for (key, closes) in [(ENTER, false), (0x39, false), (ESC, true)] {
+        let mut ui = ask("en");
+        ui.key(key, true);
+        ui.key(key, false);
+        assert_eq!((ui.closed(), ui.app().answer()), (closes, None));
+    }
+    for (language, _) in crate::TRANSLATIONS.iter() {
+        for (at, answer) in [(0, false), (1, true)] {
+            let mut ui = ask(language);
+            let nodes = ui.semantics();
+            assert!(nodes.iter().any(|n| n.name.contains("Fire[U+202E]fox")));
+            assert!(
+                nodes.iter().all(|n| n.name.chars().count() < 64),
+                "{language}"
+            );
+            let bottom = |n: &toren_gui::app::SemanticNode| n.bounds.y + n.bounds.height;
+            assert!(
+                nodes.iter().all(|n| bottom(n) as usize <= SIZE.height),
+                "{language}"
+            );
+            let mut buttons = nodes.iter().filter(|n| n.role == SemanticRole::Button);
+            let b = buttons.nth(at).unwrap().bounds;
+            let (x, y) = ((b.x + b.width / 2) as i32, (b.y + b.height / 2) as i32);
+            ui.pointer(x, y, Pointer::Press(Button::Primary));
+            ui.pointer(x, y, Pointer::Release(Button::Primary));
+            assert!(ui.closed());
+            assert_eq!(ui.app().answer(), Some(answer), "{language}");
+        }
     }
 }

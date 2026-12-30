@@ -601,7 +601,7 @@ pass the service that the programs share. One bit in the process's notification 
 socket counts its changes, which `poll`, `select` and `epoll` compare.
 
 A program started from the shell reaches the internet. The home network (private addresses, the router, printers) answers
-`EACCES`, unless it was started with `linux --home <program>`. With `linux --listen <program>` it can be a TCP server. Where there is no network service, `socket` gives
+`EACCES`, unless it was started with `linux --home <program>`. For an app that was started from the menu the user is asked, and `connect` takes until the answer. With `linux --listen <program>` it can be a TCP server. Where there is no network service, `socket` gives
 `EAFNOSUPPORT`, as on a Linux without IPv4. Names need no `/etc/resolv.conf`: without one, musl and glibc ask 127.0.0.1, and
 `net-service` answers that.
 

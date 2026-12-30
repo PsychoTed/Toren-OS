@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicU32, Ordering, fence};
 use libtoren::{Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, window};
 use toren_gui_proto::installed::{
     EDGE, Ending, Engine, ICON_BYTES, ICON_HEAD, Language, MAX_ENCODED, Name, Outcome, Request,
-    Rights, WINE, decode_app, decode_icon, decode_outcome, decode_rights, own_id,
+    Rights, WINE, decode_app, decode_icon, decode_outcome, decode_rights, own_id, rights,
 };
 
 use crate::connections::INSTALLED_READY;
@@ -61,6 +61,8 @@ struct Choice {
     has: Option<u8>,
     /// Look for its Permissions page, which opens over this window.
     window: usize,
+    /// Look for the question about the home network instead.
+    question: bool,
 }
 
 /// The one request or its answer. It belongs to the desktop's thread while [`Worker::busy`] is `false`, and to the worker
@@ -130,6 +132,8 @@ pub enum Done {
     Forgotten,
     /// What the app may do is known, for its Permissions page over this window.
     Rights(AppId, usize),
+    /// The user is to be asked whether this app may reach the home network.
+    Question(AppId),
     /// What the user chose for this app is not so, or it does not stay so.
     NotChanged(AppId),
 }
@@ -215,6 +219,18 @@ impl Worker {
             id: AppId::new(id),
             has: None,
             window,
+            question: false,
+        });
+        self.go_on()
+    }
+
+    /// Is the user to be asked whether this app may reach the home network?
+    pub fn look_home(&mut self, id: AppId) -> Result<(), Error> {
+        self.choose(Choice {
+            id,
+            has: None,
+            window: 0,
+            question: true,
         });
         self.go_on()
     }
@@ -226,8 +242,9 @@ impl Worker {
         };
         let taken = self.choose(Choice {
             id: AppId::new(id),
-            has: Some(has & asks),
+            has: Some(has & (asks | rights::SAID_HOME)),
             window: 0,
+            question: false,
         });
         self.go_on()?;
         Ok(taken)
@@ -246,7 +263,9 @@ impl Worker {
     /// `false`: there is no room. The same question about an app does not wait twice.
     fn choose(&mut self, choice: Choice) -> bool {
         let same = |own: &Choice| {
-            own.id.as_str() == choice.id.as_str() && own.has.is_some() == choice.has.is_some()
+            own.id.as_str() == choice.id.as_str()
+                && own.has.is_some() == choice.has.is_some()
+                && own.question == choice.question
         };
         let mut places = self.choices.iter_mut();
         match places.find(|own| own.as_ref().is_none_or(same)) {
@@ -391,19 +410,27 @@ impl Worker {
                 Done::Opener(name)
             }
             Answer::Forgotten => Done::Forgotten,
-            Answer::Rights(rights) => {
+            Answer::Rights(own) => {
                 let choice = self.doing.take()?;
                 // Without an answer the page has nothing to choose.
-                let is_known = rights.is_done || rights.asks != 0;
-                let same = |own: &Option<(AppId, Rights)>| {
-                    own.is_some_and(|(id, _)| id.as_str() == choice.id.as_str())
+                let is_known = own.is_done || own.asks != 0;
+                let same = |known: &Option<(AppId, Rights)>| {
+                    known.is_some_and(|(id, _)| id.as_str() == choice.id.as_str())
                 };
                 let place = self.known.iter().position(same).unwrap_or(KNOWN - 1);
                 self.known[..=place].rotate_right(1);
-                self.known[0] = is_known.then_some((choice.id, rights));
+                self.known[0] = is_known.then_some((choice.id, own));
                 match choice.has {
+                    None if choice.question => {
+                        let known = rights::HOME | rights::SAID_HOME;
+                        let is_open = own.asks & rights::HOME != 0 && own.has & known == 0;
+                        match is_open {
+                            true => Done::Question(choice.id),
+                            false => Done::Forgotten,
+                        }
+                    }
                     None => Done::Rights(choice.id, choice.window),
-                    Some(_) if rights.is_done => Done::Forgotten,
+                    Some(_) if own.is_done => Done::Forgotten,
                     Some(_) => Done::NotChanged(choice.id),
                 }
             }

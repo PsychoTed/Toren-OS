@@ -13,18 +13,22 @@
 //! | 3 `START` | `u64` when the shell read the Enter that ended the line, on the monotonic clock | empty, with an endpoint for `SCREEN` and `OPEN` (send, transferable), or without |
 //! | 4 `ENDED` | empty | empty |
 //! | 5 `REFUSED` | empty | empty |
+//! | 6 `HOME` | empty | empty |
 //!
 //! `ENDED` is for the installed app that the endpoint belongs to: its first program has ended. The desktop takes back the files
 //! that the user picked for it. An app can say so itself, and then only loses them early.
 //!
 //! `REFUSED` is for that app too: it runs, and did not take the last file that the user wanted to open with it.
 //!
+//! `HOME` is for that app too: it tries to reach the home network, and the user has not said yet whether it may. The desktop asks,
+//! once for each time that the app was started.
+//!
 //! The answer has the request's op.
 
 use libtoren::wire::{DecodeError, HEADER_SIZE, Packet, header};
 
 pub const PROTOCOL: u16 = 13;
-pub const VERSION: u16 = 2;
+pub const VERSION: u16 = 3;
 /// The longest message in either direction.
 pub const MAX_ENCODED: usize = HEADER_SIZE + 16;
 
@@ -38,6 +42,7 @@ pub enum Request {
     },
     Ended,
     Refused,
+    Home,
 }
 
 const SCREEN: u32 = 1;
@@ -45,6 +50,7 @@ const OPEN: u32 = 2;
 const START: u32 = 3;
 const ENDED: u32 = 4;
 const REFUSED: u32 = 5;
+const HOME: u32 = 6;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Screen {
@@ -89,6 +95,7 @@ impl Request {
             Request::Start { .. } => START,
             Request::Ended => ENDED,
             Request::Refused => REFUSED,
+            Request::Home => HOME,
         };
         header(out, PROTOCOL, VERSION, op, 0, 0)
     }
@@ -107,6 +114,7 @@ impl Request {
             OPEN => Ok(Request::Open),
             ENDED => Ok(Request::Ended),
             REFUSED => Ok(Request::Refused),
+            HOME => Ok(Request::Home),
             _ => Err(DecodeError::Operation),
         }
     }
@@ -151,6 +159,7 @@ mod tests {
             start,
             Request::Ended,
             Request::Refused,
+            Request::Home,
         ] {
             let len = request.encode(&mut bytes).unwrap();
             assert_eq!(Request::decode(&bytes[..len]), Ok(request));

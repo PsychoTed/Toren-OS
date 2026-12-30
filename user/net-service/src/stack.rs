@@ -870,7 +870,16 @@ impl Stack {
         }
     }
 
-    /// Starts to connect; `random` must be really random. Only for TCP.
+    /// The program may not reach that address. Until when the user can still change that, if it is asked.
+    fn waits_for_user(&self, owner: u64, address: Ipv4Address, now: u64) -> Option<u64> {
+        let config = self.config?;
+        let network = Ipv4Cidr::new(config.address.into(), config.prefix);
+        is_local(address, network)
+            .then(|| self.rights.try_home(owner, now))
+            .flatten()
+    }
+
+    /// Starts to connect, or waits for the user; `random` must be really random. Only for TCP.
     pub fn connect(
         &mut self,
         socket: Socket,
@@ -889,7 +898,13 @@ impl Stack {
             }
         };
         let owner = self.connections.owner(id).ok_or(ERR_OFFLINE)?;
-        let network = self.allowed(owner, address, port)?;
+        let network = match self.allowed(owner, address, port) {
+            Err(ERR_RIGHT) => {
+                let until = self.waits_for_user(owner, address, now).ok_or(ERR_RIGHT)?;
+                return self.connections.hold(id, (address, port), until);
+            }
+            result => result?,
+        };
         let [low, high, seed @ ..] = random;
         let mut chance = interface(self.mac, self.mtu, seed, now);
         chance.update_ip_addrs(|list| {
@@ -963,7 +978,13 @@ impl Stack {
             self.lookup((id, owner), (address, port), payload, random, now)?;
             return Ok(data.len());
         }
-        self.allowed(owner, address, port)?;
+        if let Err(why) = self.allowed(owner, address, port) {
+            // A datagram does not wait: the program sends another one if it matters.
+            if why == ERR_RIGHT {
+                self.waits_for_user(owner, address, now);
+            }
+            return Err(why);
+        }
         self.datagrams
             .send(id, &mut self.sockets, (address, port), payload, self.mtu)?;
         Ok(data.len())
@@ -1047,8 +1068,9 @@ impl Stack {
         }
     }
 
-    /// Ends what the program with the badge `owner` has open and may not have any more.
-    pub fn cut(&mut self, owner: u64) {
+    /// The rights of the program with the badge `owner` are others: ends what it has open and may not have any more, and goes on with
+    /// what waited for the user.
+    pub fn cut(&mut self, owner: u64, time: u64, random: Random<'_>) {
         let Some(config) = self.config else {
             // Its connections are gone already, and a new one asks for the rights.
             return;
@@ -1067,6 +1089,22 @@ impl Stack {
                 if now & rights::CONNECT == 0 {
                     self.forget_lookups(id);
                 }
+            }
+        }
+        if now & rights::LOCAL == 0 && now & rights::ASK != 0 {
+            return;
+        }
+        while let Some((id, (address, port))) = self.connections.next_held(owner) {
+            let mut bytes = [0; 16];
+            let result = match random(&mut bytes) {
+                true => {
+                    let chance = core::array::from_fn(|at| bytes[at]);
+                    self.connect(Socket::Tcp(id), address.octets(), port, chance, time)
+                }
+                false => Err(ERR_BUSY),
+            };
+            if let Err(why) = result {
+                self.connections.refuse(id, why);
             }
         }
     }

@@ -12,6 +12,7 @@
 use crate::appdata::{APP_DATA, HOME, app_data_path, never_granted, opened_file};
 use crate::ask::Ask;
 use crate::dialog::{self, Dialog, Entry, Folders, Offer, Outcome};
+use crate::home::AskHome;
 use crate::page::{self, GRANT_FILES_RW, GRANT_HOME, Grants, Page};
 use crate::state::{Session, Shared};
 use crate::store::{Kept, Store};
@@ -20,7 +21,7 @@ use alloc::vec::Vec;
 use libtoren::{Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, clock_get};
 use toren_app::Host;
 use toren_fs::{Access, FileError, Granted, Grantor, Kind};
-use toren_gui_proto::installed::is_windows_program;
+use toren_gui_proto::installed::{is_windows_program, rights};
 use toren_gui_proto::powerbox::{
     AppInfo, Event, Failure, Job, MAX_ENCODED, Request, decode_answer, decode_rights,
 };
@@ -282,6 +283,11 @@ pub fn run(host: &Host, link: Endpoint, files: Grantor) -> u32 {
             Event::Page(info) => {
                 if let Some(window) = cap {
                     show_page(host, &mut ctx, &info, window);
+                }
+            }
+            Event::AskHome(info) => {
+                if let Some(window) = cap {
+                    ask_home(host, &mut ctx, &info, window);
                 }
             }
             // Only the exit thread asks for these.
@@ -794,6 +800,22 @@ fn show_page(host: &Host, ctx: &mut Ctx<'_>, info: &AppInfo<'_>, window: OwnedHa
     let folders = Volume(ctx.files);
     let page = Page::new(ctx, folders, info);
     let _ = host.window(window, None, page);
+}
+
+/// Ask whether an installed app may reach the home network, which it tries to. Without an answer nothing changes.
+fn ask_home(host: &Host, ctx: &mut Ctx<'_>, info: &AppInfo<'_>, window: OwnedHandle) {
+    let ask = AskHome::new(String::from(info.label));
+    let Ok(Some(may)) = host.window(window, None, ask).map(|ask| ask.answer()) else {
+        return;
+    };
+    // What else it may do can have changed while the question was there.
+    if let Some([_, has]) = ctx.rights(info.id) {
+        let home = if may { rights::HOME } else { 0 };
+        let now = has & !rights::HOME | home | rights::SAID_HOME;
+        if ctx.set_rights(info.id, now).is_err() {
+            let _ = libtoren::debug_write("powerbox: the answer about the home network is lost\n");
+        }
+    }
 }
 
 fn send(

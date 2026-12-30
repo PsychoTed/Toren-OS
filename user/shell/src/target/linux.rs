@@ -36,7 +36,7 @@ use linux_image::{Bundle, BundleError, PAGE, bundle, needs_loader};
 use toren_gui_proto::installed::Colours;
 use toren_gui_proto::installed::rights as installed;
 use toren_gui_proto::windows::{MAX_ENCODED, Request};
-use toren_net::{change, limit, protocol as np};
+use toren_net::{change, has_tried_home, limit, protocol as np};
 use toren_settings::Palette;
 
 #[path = "../../../tfs-protocol.rs"]
@@ -196,6 +196,7 @@ pub(super) struct Programs {
 struct Reach(Option<(Endpoint, u64)>);
 
 impl Reach {
+    /// [`np::rights`].
     fn set(&self, rights: u64) -> Result<(), Failed> {
         let Some((service, badge)) = self.0 else {
             return Ok(());
@@ -229,17 +230,27 @@ impl Drop for Sound {
 }
 
 /// What an app with these rights may do in the network (`np::rights`).
-pub(super) fn reach(has: u8) -> u64 {
+pub(super) fn reach(has: u8, asks: bool) -> u64 {
     let part = |own, right| if has & own != 0 { right } else { 0 };
-    part(installed::INTERNET, np::rights::CONNECT) | part(installed::HOME, np::rights::LOCAL)
+    let known =
+        part(installed::INTERNET, np::rights::CONNECT) | part(installed::HOME, np::rights::LOCAL);
+    known | if asks { np::rights::ASK } else { 0 }
 }
 
 impl Programs {
     /// From now on they may do what is in `has`, of what they asked for.
-    pub(super) fn set_rights(&self, has: u8) -> Result<(), Failed> {
-        let net = self.net.set(reach(has));
+    /// `asks`: the desktop asks the user when they try to reach the home network ([`Self::have_tried_home`]).
+    pub(super) fn set_rights(&self, has: u8, asks: bool) -> Result<(), Failed> {
+        let net = self.net.set(reach(has, asks));
         let sound = self.sound.set(has & installed::SOUND != 0);
         net.and(sound)
+    }
+
+    /// They have tried to, and wait for the user. `true` only once.
+    pub(super) fn have_tried_home(&self) -> bool {
+        self.net
+            .0
+            .is_some_and(|(service, badge)| has_tried_home(service, badge) == Ok(true))
     }
 
     /// The first process, with which the program ends.
@@ -745,7 +756,8 @@ impl Shell {
                 && let (Some((own, asks)), Some(tfs)) = (app, self.tfs)
             {
                 let has = app_rights::has(tfs, own, asks).unwrap_or(0);
-                let _ = programs.set_rights(has);
+                // Nobody can be asked here.
+                let _ = programs.set_rights(has, false);
             }
             let interrupts = !keyboard.mode().no_interrupt;
             if self.read_keys_with(interrupts).1 {

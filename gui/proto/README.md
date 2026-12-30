@@ -400,7 +400,7 @@ notification that can no longer be raised is dropped. Another capability is
 Malformed. An app should still wake now and then: the notification says
 nothing when the compositor itself is gone.
 
-### The powerbox link (protocol 7 version 3, ADR-0037 steps 4 and 4b)
+### The powerbox link (protocol 7 version 4, ADR-0037 steps 4 and 4b)
 
 The compositor's private link to the `powerbox`, the trusted file dialog
 (`gui/proto/src/powerbox.rs`); no app speaks it. The kernel gives the
@@ -414,11 +414,12 @@ compositor the receive side (`powerbox`) and the powerbox the send side
 | 3 | Powerbox to compositor | END | serial u64, reason u64 (as PickEnded) |
 | 4 | Powerbox to compositor | WAIT_GONE | empty; held until an app exits (the powerbox's exit thread, so revocation never waits behind a dialog) |
 | 5 | Powerbox to compositor | RIGHTS | the id of an installed app (ADR-0065): what may it do? |
-| 6 | Powerbox to compositor | SET_RIGHTS | what it may do from now on (u8), then its id; OK or FAILED Busy |
+| 6 | Powerbox to compositor | SET_RIGHTS | what it may do from now on (u8), with 8 if the user has said whether it may reach the home network, then its id; OK or FAILED Busy |
 | 10 | Compositor to powerbox | JOB | serial u64, app u64, flags u64 (bits 0-31 the pick op 35-38, bit 32 read-write, bit 33 multiple), lengths u64 (bits 0-15 name, 16-31 label, 32-47 filter, 48-55 app ID, 56-63 app label), grants u64 (the app's grant bits), then the texts: name, label, filter as in ops 35-38, the manifest app ID (at most 24 bytes) and its menu label in the desktop's language (at most 64); one capability: a new window endpoint (send and grant) for the dialog, none for RECENT_FILES, which the powerbox answers without a dialog |
 | 11 | Compositor to powerbox | APP_GONE | app u64: an app that exited; the powerbox removes its grants (only as the answer to WAIT_GONE) |
 | 12 | Compositor to powerbox | PAGE | grants u64, lengths u64 (bits 0-7 app ID, 8-15 app label), then the two texts; one capability: a new trusted window endpoint for the app's Permissions page |
-| 22 | Compositor to powerbox | RIGHTS | two u64: what the app asks for, and what it may do of that (internet 1, home network 2, sound 4). An app that is not known: FAILED Unknown |
+| 13 | Compositor to powerbox | ASK_HOME | as PAGE, for an installed app that tries to reach the home network: the window asks the user, and the answer comes as SET_RIGHTS |
+| 22 | Compositor to powerbox | RIGHTS | two u64: what the app asks for, and what it may do of that (internet 1, home network 2, sound 4), with 8 if the user has said whether it may have the 2. An app that is not known: FAILED Unknown |
 | 20 | Compositor to powerbox | OK | empty |
 | 21 | Compositor to powerbox | FAILED | u64: Unknown 1 (no such open pick), Busy 2 (a FileChosen for it is already queued), Malformed 3 |
 

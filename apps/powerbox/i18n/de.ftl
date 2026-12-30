@@ -37,6 +37,15 @@ start-windows = Es läuft in Wine: mit Internet, aber ohne Ihre Dateien.
 start-windows-folder = Es bekommt ein eigenes Laufwerk C:, das andere nicht sehen.
 start = Starten
 
+# The question when an installed app tries to reach the home network.
+home-title = Dein Heimnetz erreichen?
+home-app = „{ $name }“
+home-question = möchte ein Gerät in deinem Heimnetz erreichen.
+home-what = Dort sind dein Router, Drucker und Geräte von anderen.
+home-later = Mit dem Schloss oben am Bildschirm kannst du das ändern.
+home-allow = Erlauben
+home-deny = Nicht erlauben
+
 page-title = Berechtigungen: { $app }
 page-intro = Was { $app } darf. Änderungen gelten sofort.
 page-internet = Darf das Internet verwenden

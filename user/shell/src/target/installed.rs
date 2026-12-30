@@ -22,6 +22,7 @@ use toren_gui_proto::installed::{
     PROTON, Request, Rights, WINDOWS, WINE, encode_app, encode_icon, encode_outcome, encode_rights,
     own_id,
 };
+use toren_gui_proto::windows;
 
 /// The most apps that it runs at a time: as many as there can be windows of Linux programs.
 const MOST: usize = 4;
@@ -136,6 +137,17 @@ struct Apps {
 }
 
 impl Apps {
+    /// Have the desktop ask the user about each app that has tried to reach the home network, if that is not known.
+    fn ask_about_home(&self) {
+        for app in self.places.iter().flatten() {
+            if let State::Runs(programs, ..) = &app.state
+                && programs.have_tried_home()
+            {
+                let _ = say(&app.windows, windows::Request::Home);
+            }
+        }
+    }
+
     fn running(&self) -> impl Iterator<Item = (&Programs, &ProgramInput)> {
         let own = self.places.iter().flatten().filter_map(|app| {
             let State::Runs(programs, input, _) = &app.state else {
@@ -210,6 +222,7 @@ pub fn run(startup: &Startup<'_>, requests: Handle) -> u32 {
                 for (_, input) in apps.running() {
                     let _ = input.tell_memory(memory);
                 }
+                apps.ask_about_home();
                 0
             }
             Err(_) => return 1,
@@ -221,13 +234,12 @@ fn has_ended(programs: &Programs) -> bool {
     !matches!(process_status(programs.first()), Ok(None))
 }
 
-/// Tell the desktop, which takes back the files that the user picked for the app.
+/// Tell the desktop something about the app that has this way to ask for windows.
 #[inline(never)]
-fn say_ended(windows: OwnedHandle) -> Result<(), Error> {
-    use toren_gui_proto::windows;
+fn say(windows: &OwnedHandle, what: windows::Request) -> Result<(), Error> {
     let mut buf = [0; windows::MAX_ENCODED];
     let mut message = Message::new(&mut buf)?;
-    let len = windows::Request::Ended.encode(message.buffer_mut());
+    let len = what.encode(message.buffer_mut());
     message.set_len(len.map_err(|_| Error::InvalidArgument)?)?;
     Endpoint(windows.handle()).call(&mut message, Deadline::Never)
 }
@@ -260,8 +272,8 @@ impl Shell {
                 if was_windows && !apps.places.iter().flatten().any(is_windows) {
                     self.look_for_new(apps);
                 }
-                // Without a desktop nobody has to know.
-                let _ = say_ended(app.windows);
+                // It takes back the files that the user picked for the app. Without a desktop nobody has to know.
+                let _ = say(&app.windows, windows::Request::Ended);
             }
         }
         if !apps.making.as_ref().is_some_and(|(p, _)| has_ended(p)) {
@@ -282,7 +294,7 @@ impl Shell {
                 Err(_) => {
                     let _ = debug_write("apps: a Windows program got no C: and did not start\n");
                     if let Some(app) = place.take() {
-                        let _ = say_ended(app.windows);
+                        let _ = say(&app.windows, windows::Request::Ended);
                     }
                 }
             }

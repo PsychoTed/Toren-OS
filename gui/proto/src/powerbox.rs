@@ -8,7 +8,7 @@
 //!
 //! | Op | Request | Answer |
 //! |---|---|---|
-//! | 1 `NEXT` | empty | `JOB` (op 10) or `PAGE` (op 12); the compositor holds the call until there is one |
+//! | 1 `NEXT` | empty | `JOB` (op 10), `PAGE` (op 12) or `ASK_HOME` (op 13); the compositor holds the call until there is one |
 //! | 2 `CHOSEN` | `u64 serial`, `u64 kind` ([`ObjectKind`]), name + the chosen object's capability | `OK` (op 20) or `FAILED` (op 21, `u64` [`Failure`]) |
 //! | 3 `END` | `u64 serial`, `u64 reason` ([`PickEnd`]) | `OK` or `FAILED` |
 //! | 5 `RIGHTS` | the id of an installed app whose page is open | `RIGHTS` (op 22), or `FAILED`: nobody knows |
@@ -35,7 +35,10 @@
 //! (8 bits each: app ID, app label), the texts, and a window endpoint for
 //! the app's Permissions page (ADR-0037 section 5), opened from its title
 //! bar or from the Settings menu.
-//! `RIGHTS`: `u64` what the app asks for and `u64` what it has of that ([`crate::installed::rights`]; version 3).
+//! `ASK_HOME`: as `PAGE`, for the question whether an installed app may reach the home network (version 4). The answer comes
+//! as `SET_RIGHTS`, or not at all if the user closes the window.
+//! `RIGHTS`: `u64` what the app asks for and `u64` what it has of that, with
+//! [`SAID_HOME`](crate::installed::rights::SAID_HOME) ([`crate::installed::rights`]; version 3).
 //! The worker for installed apps has the choice, and the compositor asks it before it opens the page.
 //! `APP_GONE`: `u64 app`, an app that exited: the powerbox removes its
 //! grants (`REVOKE_APP`).
@@ -49,7 +52,7 @@ use crate::pick::{self, ObjectKind, PickEnd, PickKind, PickRequest, PickTexts};
 use libtoren::wire::{DecodeError, HEADER_SIZE, Packet, header};
 
 pub const PROTOCOL: u16 = 7;
-pub const VERSION: u16 = 3;
+pub const VERSION: u16 = 4;
 
 const NEXT: u32 = 1;
 const CHOSEN: u32 = 2;
@@ -60,6 +63,7 @@ const SET_RIGHTS: u32 = 6;
 const JOB: u32 = 10;
 const APP_GONE: u32 = 11;
 const PAGE: u32 = 12;
+const ASK_HOME: u32 = 13;
 
 /// The longest app ID. Toren's own apps have 1-24 of `a-z`, `0-9`, `-`
 /// (`app.conf`, ADR-0036), installed Linux apps (ADR-0065) a longer one, with
@@ -164,6 +168,9 @@ pub enum Event<'a> {
     Job(Job<'a>),
     /// An app's Permissions page; comes with its window endpoint.
     Page(AppInfo<'a>),
+    /// The question whether an installed app may reach the home network; comes
+    /// with its window endpoint.
+    AskHome(AppInfo<'a>),
     AppGone(u64),
 }
 
@@ -228,7 +235,7 @@ fn installed_id(bytes: &[u8]) -> Result<&str, DecodeError> {
 
 fn known_rights(word: u64) -> Result<u8, DecodeError> {
     let rights = u8::try_from(word).map_err(|_| DecodeError::Value)?;
-    if rights & !crate::installed::rights::ALL != 0 {
+    if rights & !(crate::installed::rights::ALL | crate::installed::rights::SAID_HOME) != 0 {
         return Err(DecodeError::Value);
     }
     Ok(rights)
@@ -361,8 +368,9 @@ impl<'a> Event<'a> {
                 }
                 Ok(len)
             }
-            Self::Page(info) => {
-                if !info.valid() {
+            Self::Page(info) | Self::AskHome(info) => {
+                let is_question = matches!(self, Self::AskHome(_));
+                if !info.valid() || is_question && !info.is_installed() {
                     return Err(DecodeError::Value);
                 }
                 let (id, label) = (info.id.as_bytes(), info.label.as_bytes());
@@ -370,7 +378,7 @@ impl<'a> Event<'a> {
                     output,
                     PROTOCOL,
                     VERSION,
-                    PAGE,
+                    if is_question { ASK_HOME } else { PAGE },
                     0,
                     16 + id.len() + label.len(),
                 )?;
@@ -444,7 +452,7 @@ impl<'a> Event<'a> {
                     info,
                 }))
             }
-            PAGE => {
+            PAGE | ASK_HOME => {
                 let [grants, lengths] = words(p)?;
                 let grants = u32::try_from(grants).map_err(|_| DecodeError::Value)?;
                 if lengths >> 16 != 0 {
@@ -465,7 +473,11 @@ impl<'a> Event<'a> {
                 if !info.valid() {
                     return Err(DecodeError::Value);
                 }
-                Ok(Self::Page(info))
+                match packet.op {
+                    PAGE => Ok(Self::Page(info)),
+                    _ if info.is_installed() => Ok(Self::AskHome(info)),
+                    _ => Err(DecodeError::Value),
+                }
             }
             APP_GONE if p.len() == 8 => Ok(Self::AppGone(words::<1>(p)?[0])),
             APP_GONE => Err(DecodeError::Length),
@@ -478,7 +490,7 @@ impl<'a> Event<'a> {
     pub fn takes_capability(&self) -> bool {
         match self {
             Self::Job(job) => job.request.kind.shows_dialog(),
-            Self::Page(_) => true,
+            Self::Page(_) | Self::AskHome(_) => true,
             Self::AppGone(_) => false,
         }
     }
@@ -513,7 +525,8 @@ pub fn decode_rights(bytes: &[u8]) -> Result<Option<[u8; 2]>, DecodeError> {
     }
     let [asks, has] = words(packet.payload)?.map(known_rights);
     let (asks, has) = (asks?, has?);
-    if has & !asks != 0 {
+    let said = crate::installed::rights::SAID_HOME;
+    if asks & said != 0 || has & !(asks | said) != 0 {
         return Err(DecodeError::Value);
     }
     Ok(Some([asks, has]))
@@ -639,6 +652,10 @@ mod tests {
             ..NOTES
         };
         assert!(mines.is_installed() && Event::Page(mines).encode(&mut out).is_ok());
+        let len = Event::AskHome(mines).encode(&mut out).unwrap();
+        assert_eq!(Event::decode(&out[..len]), Ok(Event::AskHome(mines)));
+        // Toren's own apps are not asked about.
+        assert!(Event::AskHome(NOTES).encode(&mut out).is_err());
         assert_eq!(app_label("abc"), "abc");
         let long = "\u{e5}".repeat(40);
         assert_eq!(app_label(&long).len(), 64);
@@ -722,10 +739,10 @@ mod tests {
                 assert_eq!(Request::decode(&out[..len]), Err(DecodeError::Value));
             }
         }
-        let len = Request::SetRights { id, has: 8 }.encode(&mut out).unwrap();
+        let len = Request::SetRights { id, has: 16 }.encode(&mut out).unwrap();
         assert_eq!(Request::decode(&out[..len]), Err(DecodeError::Value));
-        let len = encode_rights([5, 4], &mut out).unwrap();
-        assert_eq!(decode_rights(&out[..len]), Ok(Some([5, 4])));
+        let len = encode_rights([5, 12], &mut out).unwrap();
+        assert_eq!(decode_rights(&out[..len]), Ok(Some([5, 12])));
         let len = encode_rights([5, 2], &mut out).unwrap();
         assert_eq!(decode_rights(&out[..len]), Err(DecodeError::Value));
         let len = encode_answer(Err(Failure::Unknown), &mut out).unwrap();

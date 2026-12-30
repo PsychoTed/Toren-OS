@@ -237,6 +237,10 @@ struct Start {
     id: AppId,
     /// It has ended, or never ran.
     ended: bool,
+    /// It has tried to reach the home network.
+    tried_home: bool,
+    /// The user was asked about that.
+    asked: bool,
 }
 
 impl Started {
@@ -272,7 +276,7 @@ impl Started {
             self.apps[place] = Start {
                 ticket,
                 id: AppId::new(own_id(id)),
-                ended: false,
+                ..Start::default()
             };
             self.next = (place + 1) % self.apps.len();
         }
@@ -304,6 +308,23 @@ impl Started {
         if let Some(app) = self.apps.iter_mut().find(|app| app.ticket == ticket) {
             app.ended = true;
         }
+    }
+
+    /// The app whose windows come with this ticket has tried to reach the home network.
+    pub fn tried_home(&mut self, ticket: u64) {
+        // An app that says so again and again is not asked about again, until it is started again.
+        let mut apps = self.apps.iter_mut();
+        if let Some(app) = apps.find(|app| ticket != 0 && app.ticket == ticket) {
+            app.tried_home = true;
+        }
+    }
+
+    /// The next app to ask the user about, because it has tried that.
+    pub fn ask_about_home(&mut self) -> Option<AppId> {
+        let mut apps = self.apps.iter_mut();
+        let app = apps.find(|app| app.tried_home && !app.asked && !app.ended)?;
+        app.asked = true;
+        Some(app.id)
     }
 
     /// The ticket of an app that runs, which it gets the files that the user gives it with.
@@ -429,6 +450,31 @@ mod tests {
             started.start(ticket, "windows.a/x");
             assert_eq!(started.running("windows.a"), Some(ticket));
             started.ended(ticket);
+        }
+    }
+
+    #[test]
+    fn an_app_is_asked_about_once_for_each_start() {
+        let mut started = started();
+        started.start(3, "org.a.b");
+        started.start(4, "org.c.d");
+        assert!(started.ask_about_home().is_none());
+        for ticket in [0, 4, 77, 4] {
+            started.tried_home(ticket);
+        }
+        let mut next = || started.ask_about_home().map(|id| id.as_str().to_string());
+        assert_eq!(next().as_deref(), Some("org.c.d"));
+        assert_eq!(next(), None);
+        started.tried_home(4);
+        assert!(started.ask_about_home().is_none());
+        // It has ended before anybody was asked.
+        started.tried_home(3);
+        started.ended(3);
+        assert!(started.ask_about_home().is_none());
+        for ticket in 5..13 {
+            started.start(ticket, "org.c.d");
+            started.tried_home(ticket);
+            assert!(started.ask_about_home().is_some(), "{ticket}");
         }
     }
 
