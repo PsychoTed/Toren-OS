@@ -1035,7 +1035,7 @@ run_case_once() {
     [[ "$name" == timer-* ]] && accelerator=(-icount shift=2,sleep=off)
     [ "$fw" = uefi ] && fwflag=(-bios "$OVMF")
     local start=$SECONDS
-    rm -f "$OUT/$name.mon" "$OUT/$name.hang"
+    rm -f "$OUT/$name.mon" "$OUT/$name.hang" "$OUT/$name.log"
     local first_boot=33
     if [[ "$name" = poweroff-tfs ]]; then
         # First boot: write /s.txt and run `shutdown`. QEMU must end through
@@ -1064,7 +1064,8 @@ run_case_once() {
     # `ap-alloc-fail` has given sporadic triple faults in CI before the kernel
     # printed anything (DOS-035): also log every interrupt and exception
     # (`int`), so the end of the QEMU log shows the exception chain before the
-    # triple fault. Only here: the log is large and slows the run down.
+    # triple fault. Only here, and only until the kernel has written its first line: every interrupt is a page
+    # of text, which made the self-tests after it take twice as long (DOS-312).
     local qmp=()
     [[ "$name" = reboot* ]] && qmp=(-qmp "unix:$OUT/$name.qmp,server=on,wait=off")
     # The last one counts.
@@ -1082,6 +1083,15 @@ run_case_once() {
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 "${fwflag[@]}" \
         -d "$dflags" -D "$OUT/$name.qemu.log" >/dev/null 2>"$OUT/$name.stderr" &
     local qpid=$!
+    if [ "$name" = ap-alloc-fail ]; then
+        (
+            until grep -aqs '^TEST: ' "$OUT/$name.log"; do
+                kill -0 "$qpid" 2>/dev/null || exit
+                sleep 0.2
+            done
+            python3 -I tests/qemu_log.py "$OUT/$name.mon" cpu_reset,guest_errors
+        ) &
+    fi
     # Shortly before the timeout: where is each core? (DOS-035)
     (
         sleep $((TIMEOUT - 30))

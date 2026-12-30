@@ -233,7 +233,7 @@ disks. Those had grown to 68 KiB of it (732 KiB with them, 664 without).
   QEMU's monitor and prints RIP and function (with inlined callers) per core (saved as
   `build/test/<case>.hang`, uploaded with the logs in CI); the KASLR offset
   comes from the line `TEST: kaslr exception=...` that test mode writes first (DOS-035). The case `ap-alloc-fail` also logs
-  every interrupt (`-d int`) and shows the exception chain before a triple fault. `TEST_FILTER=crash make test`
+  every interrupt (`-d int`) until the kernel has written its first line, and shows the exception chain before a triple fault. `TEST_FILTER=crash make test`
   runs only certain cases. General cases run in parallel (`TEST_JOBS`). Timer cases run serially afterward, and CI
   gives them a separate job. `TEST_GROUP=general` or `TEST_GROUP=timer` selects either set, and `TEST_LIST=1`
   prints the selected names without running them. Each self-test prints its duration

@@ -920,6 +920,25 @@ fn test_table_quota() -> bool {
     ok && kept_frames() == kept_before
 }
 
+/// Until `done`. Gives up only when `progress` has stood still for `ms`: with more virtual cores than the host has, much
+/// work takes long although nothing is wrong (DOS-312).
+#[cfg(feature = "selftest")]
+pub fn wait_while_moving(ms: u64, progress: impl Fn() -> u64, done: impl Fn() -> bool) -> bool {
+    let mut seen = progress();
+    let mut deadline = crate::sched::deadline_after_ms(ms);
+    while !done() {
+        let now = progress();
+        if now != seen {
+            seen = now;
+            deadline = crate::sched::deadline_after_ms(ms);
+        } else if crate::time::ticks() >= deadline {
+            return false;
+        }
+        crate::sched::sleep_ms(1);
+    }
+    true
+}
+
 /// `map_new` på flera kärnor samtidigt (DOS-031):
 /// 1. Kvoten: lika många anrop som kärnor (minst 4) mappar var sitt
 ///    intervall på en gång. Gränsen räcker till exakt tre, så exakt tre
@@ -944,6 +963,8 @@ fn test_map_new_smp() -> bool {
     static WON: AtomicU64 = AtomicU64::new(0);
     static DONE: AtomicBool = AtomicBool::new(false);
     static BAD: AtomicU64 = AtomicU64::new(0);
+    static TRIED: AtomicU64 = AtomicU64::new(0);
+    static STOP: AtomicBool = AtomicBool::new(false);
     const CHUNK: u64 = 16;
     const ROUNDS: u64 = 20;
     let user_rw = MapFlags { user: true, ..MapFlags::RW };
@@ -1011,6 +1032,8 @@ fn test_map_new_smp() -> bool {
     // 3. Återställningen mot en tråd som mappar på samma adress.
     DONE.store(false, Ordering::SeqCst);
     BAD.store(0, Ordering::SeqCst);
+    TRIED.store(0, Ordering::SeqCst);
+    STOP.store(false, Ordering::SeqCst);
     let Ok(space) = AddressSpace::new() else { return false };
     let Some(p) = frame::alloc() else { return false };
     ok &= space.map(base + 3 * PAGE_SIZE, p, user_rw).is_ok();
@@ -1018,9 +1041,13 @@ fn test_map_new_smp() -> bool {
     ok &= crate::sched::spawn_on(0, "map-undo", move || {
         let fl = MapFlags { user: true, ..MapFlags::RW };
         for _ in 0..3000 {
+            if STOP.load(Ordering::SeqCst) {
+                break;
+            }
             if a.map_new(0x40_0000, 4, fl, 1 << 20).is_ok() {
                 BAD.fetch_or(1, Ordering::SeqCst);
             }
+            TRIED.fetch_add(1, Ordering::SeqCst);
         }
         DONE.store(true, Ordering::SeqCst);
     })
@@ -1054,9 +1081,13 @@ fn test_map_new_smp() -> bool {
         b.unmap(0x40_0000);
     })
     .is_ok();
-    ok &= crate::sched::wait_threads(threads, 20_000);
-    if BAD.load(Ordering::SeqCst) != 0 || !DONE.load(Ordering::SeqCst) {
-        crate::test::line(format_args!("map_new_smp rollback bad={:#x} done={}", BAD.load(Ordering::SeqCst), DONE.load(Ordering::SeqCst)));
+    wait_while_moving(20_000, || TRIED.load(Ordering::SeqCst), || DONE.load(Ordering::SeqCst));
+    // If it stands still: end both threads, so that the next test does not have them beside it.
+    STOP.store(true, Ordering::SeqCst);
+    ok &= crate::sched::wait_threads(threads, 5000);
+    let tried = TRIED.load(Ordering::SeqCst);
+    if BAD.load(Ordering::SeqCst) != 0 || tried != 3000 {
+        crate::test::line(format_args!("map_new_smp rollback bad={:#x} tried={tried}", BAD.load(Ordering::SeqCst)));
         ok = false;
     }
     ok &= space.pages() == 1 && (0..3).all(|i| space.translate(base + i * PAGE_SIZE).is_none());
