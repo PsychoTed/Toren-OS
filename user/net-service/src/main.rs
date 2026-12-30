@@ -19,6 +19,10 @@ mod doors;
 #[cfg(target_os = "none")]
 mod heap;
 #[cfg(any(test, target_os = "none"))]
+mod loopback;
+#[cfg(test)]
+mod loopback_tests;
+#[cfg(any(test, target_os = "none"))]
 mod names;
 #[cfg(test)]
 mod names_tests;

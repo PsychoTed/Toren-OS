@@ -208,7 +208,7 @@ impl Shell {
             .ok()
             .and_then(|now| now.checked_add(RUN_JSON_WAIT_NS));
         let status = deadline.and_then(|d| self.wait_status(child.handle(), Some(d)));
-        // The answer buffer, not the stack: the first stack is 16 KiB in all.
+        // The answer buffer, not the stack.
         let Some(buf) = self.info_buf.take() else {
             return;
         };

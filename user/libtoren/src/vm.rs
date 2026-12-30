@@ -101,6 +101,20 @@ impl Vm {
         Ok(bars)
     }
 
+    /// Let the guest, which may be running, and the cards it has been lent reach a memory object (READ | WRITE | MAP) from `start` on,
+    /// 4 GiB or higher (ABI `vm-map`). `pages` is its size, and another is refused. `own`: it is the guest's own memory, which may
+    /// hold code. `memory` can be closed afterwards.
+    pub fn map(&self, memory: Handle, start: u64, pages: u64, own: bool) -> Result<(), Error> {
+        let vm = self.0.handle().raw().into();
+        invoke(63, [vm, memory.raw().into(), start, pages, own.into(), 0]).map(|_| ())
+    }
+
+    /// Take back what [`map`](Self::map) gave at `start`. `CapRevoked`: a card did not let go, and the guest has been stopped for
+    /// good.
+    pub fn unmap(&self, start: u64) -> Result<(), Error> {
+        invoke(64, [self.0.handle().raw().into(), start, 0, 0, 0, 0]).map(|_| ())
+    }
+
     /// The calling thread is the guest's CPU until something needs the program. `answer` is for the read
     /// that the last call returned, and ignored after anything else.
     pub fn run(&self, answer: u64) -> Result<Exit, Error> {

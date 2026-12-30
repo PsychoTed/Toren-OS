@@ -323,6 +323,8 @@ None was tried on a real computer yet. They warn that there is no session bus (D
 * A program that changes the size of its window itself is cut off at the window's edge.
 * A program with a title bar of its own can move, maximize and minimize its window with it, and fill the screen, but only right after the user pressed
   a key or a button in the window. The edges are always Toren's to drag, so its own controls for those do nothing.
+* A program whose window is minimized is told to draw once a second, not with the screen, so it does not use the processor for pictures that nobody sees.
+  It draws at once when the window is back.
 * Menus and tooltips (`xdg_popup`) are drawn inside their window and cannot reach over its edge. Programs hear how much room there is, and
   move or shrink them. One that is still too large is cut off, which small windows with long menus show.
 * The clipboard is shared by the programs of one `linux` command. Toren's own programs, and other `linux` commands, do not see it. Only a program whose
@@ -415,35 +417,51 @@ Programs lock themselves in with these on Linux, and Chromium does
 * **Namespaces for users** (`CLONE_NEWUSER` in `clone` and `unshare`, `uid_map`, `gid_map` and `setgroups` in `/proc/self`,
   `capget`, `capset`) answer as on Linux, for a program that maps its own number to itself. This is bookkeeping: a program that "has all
   capabilities" there can do nothing that it could not do before.
-* **Namespaces for the numbers of programs** (`CLONE_NEWPID` in `clone`) are real: the first program has the number 1 there, gets the orphans, cannot be ended
+* **Namespaces for the numbers of programs** (`CLONE_NEWPID` in `clone` and `unshare`) are real: the first program has the number 1 there, gets the orphans, cannot be ended
   from inside, and takes all with it when it ends. The service that all share keeps whom a program can name, so the library cannot
   get around that. As on Linux, `/proc` still shows the numbers outside.
 * **Namespaces for the network** (`CLONE_NEWNET` in `clone`) are real too: the copy of the process does not get the `net`
   capability, so nothing in it can reach a network. It does not find the sockets that others have given an abstract name, and
   they do not find its own.
+* **Namespaces for messages** (`CLONE_NEWIPC` in `clone`) succeed, because each program is alone there already: no program can share System V or POSIX
+  semaphores, message queues or shared memory by name with another.
 * **The other kinds** take something away from a program too, and Toren does not do that yet. They get `EINVAL`, as from a Linux that was built without them, so
   that no program believes in a lock that is not there.
-* **`/proc/self/ns`** has `net`, `pid` and `user`, since Chromium looks there for what it can use, and ends if they are missing. They are
+* **`/proc/self/ns`** has `ipc`, `net`, `pid` and `user`, since browsers look there for what they can use, and Chromium ends if they are missing. They are
   empty files, not links: they do not tell whether two programs are in the same namespace.
-* **`chroot` to an empty folder is the lock** (`Process::chroot`, `Host::confine`). It works for a program with `CAP_SYS_CHROOT` in its namespace, one thread and no network,
+* **`chroot` to an empty folder is the lock** (`Process::chroot`, `Host::confine`). It works for a program with `CAP_SYS_CHROOT` in its namespace and one thread,
   as Chromium calls it: from a child that shares memory and folder with its parent (`CLONE_VM`, `CLONE_VFORK`, `CLONE_FS`). Then Toren takes the capabilities for the folder,
   the keyboard and the terminal from the process, for good and for all that it starts. It keeps what it has open, through a way to single files, and what
   others send it. What it writes to the terminal goes nowhere. What the runtime had in its memory of files and messages from before is wiped. Every other `chroot` gets
-  `EPERM`, also one to an empty folder by the first program of the command.
+  `EPERM`, also one to an empty folder by the first program of the command. A process can also ask a child that shares only its folder (`CLONE_FS`) to call `chroot`
+  for both, as Firefox does. The child hears yes only when every process that shares the folder is locked in already.
 * **`/usr/bin/bwrap`** is the library's own, whether the runtime has one or not (`linux/src/bubblewrap.rs`): it starts the program with that lock on, taken after the loader (`ld.so`) has put the libraries in memory
   and before the program's first instruction. It understands the options that glycin uses for the helpers that read pictures. `--unshare-all` has to be among them, and `--share-net`, `--bind` and those that are not known are not served.
-  The program finds none of the folders that the options name. `--seccomp` is taken and not used, see the next point.
+  The program finds none of the folders that the options name. `--seccomp` is taken and not used: the lock is there without it.
 * **`/app/bin/cobalt` and `/app/bin/zypak-wrapper`** in apps from Flathub are not run (`linux/src/starters.rs`). They have Chromium, or a program built on it, ask Flatpak
   to confine its processes, since Flatpak does not let an app use namespaces. Toren does, so the library starts the browser itself in their place and it uses the lock above.
   Not taken over from `cobalt`: the user's file with flags for the browser, and the features that the app turns on in `cobalt.ini`.
+* **Chromium's processes for graphics, sound and printing** are not locked in: on Linux they have only a filter, with a helper beside them whose filter lets it open files.
+  Toren refuses that one, see "Filters for system calls", and Chromium would end. So the zygote that they are copied from hears that there are no filters (`starters::has_no_filters`), and they have the rights of the browser, as before.
+  The processes for web pages come from the other zygote, with the lock and their filters.
 * **`PR_SET_PDEATHSIG`** works, but the parent is the whole program, not the thread that started the child.
-* **`seccomp`** gets `EINVAL` too. Instead, when a Linux program has locked itself in, the runtime gives up the Toren kernel calls it no longer needs
+* **Filters for system calls** (`seccomp`, `PR_SET_SECCOMP`; `linux/src/seccomp.rs`, `bpf.rs`) work as on Linux: the program for the filter, all its answers (`SIGSYS`, errors, ending the thread
+  or the process), for one thread or all (`SECCOMP_FILTER_FLAG_TSYNC`), and they stay for everything that the program starts. **The filter itself protects nothing**: it runs in the program's own process. So the first filter is accepted only as a request for
+  the lock above, and answers yes when Toren has taken the capabilities away:
+  * It must never allow a call that opens, runs, makes or changes something by its name, whatever the arguments are. Otherwise it gets `EINVAL` and nothing changes, as from a Linux without
+    filters. A filter that stops only `ptrace`, say, is refused: Toren would not make it true.
+  * It must hold for all threads, and not for the first program of a command.
+  * If it also never allows `socket` or never allows `connect`, the process loses the network. It keeps all of it otherwise.
+  * What such a program loses is what the lock takes, also where the filter would let it through: the terminal, sockets with names, signals to others.
+  * What a filter stops beyond that, such as `fork` or `mprotect`, is only the library's word. A program that was taken over can get around that part.
+  * Not there: `SECCOMP_RET_TRACE`, notifications (`SECCOMP_FILTER_FLAG_NEW_LISTENER`) and strict mode.
+* When a Linux program has locked itself in, the runtime gives up the Toren kernel calls it no longer needs
   (`give_up_syscalls`, syscall 59, [ADR-0063](adr/0063-confining-chromiums-processes.md) step 6): from then on each returns `NOT_SUPPORTED`, for the process and
-  for every copy it makes, and the confined code, its own runtime included, cannot take them back. This is Toren's equivalent of a seccomp filter, with a fixed
-  list instead of a program the kernel runs.
+  for every copy it makes, and the confined code, its own runtime included, cannot take them back. The kernel takes calls only from a process with one thread. So a program in a namespace
+  for users gives them up before its second thread starts, except the two for the terminal, which do nothing without its capability. A program with more threads that did not have such a namespace cannot lock itself in.
 * Differences: a map to another number, such as `unshare --map-root-user`, is refused (`EPERM`), and a program cannot write the map of its child.
   In a namespace for numbers all but the first program have numbers that do not begin at 2, and `SO_PEERCRED` gives the
-  number outside for a program that was started there later, where Linux gives 0. `unshare` does not know `CLONE_NEWPID` and `CLONE_NEWNET`.
+  number outside for a program that was started there later, where Linux gives 0. After `unshare` with `CLONE_NEWPID` a program can start only one child, and `unshare` does not know `CLONE_NEWNET`.
   With a new namespace for the network, internet sockets that are open are lost, and new ones get `EAFNOSUPPORT`: there is not even a loopback.
   A program that has locked itself in can do less than on Linux: a folder that it still has open leads to no files, a descriptor cannot be opened again for more than it was
   open for, and `/proc` shows only itself and what it started. `/proc/self/fdinfo` is always empty.
@@ -594,18 +612,21 @@ Known differences from Linux:
 
 * The card is always called `eth0`, and its hardware address is told as zeros: a program does not need it, and could recognize the
   machine by it. A program that wants to be told when something changes hears nothing. The options for strict checks and longer error messages are refused, as by an older Linux.
-* `listen` without `--listen` gives `EACCES`. That a port is taken is told by `listen`, not by `bind`, and after `bind` to port 0
+* `listen` without `--listen` gives `EACCES`. Except at 127.0.0.1, that a port is taken is told by `listen`, not by `bind`, and after `bind` to port 0
   `getsockname` knows the port only once the program listens. At most 16 connections wait for `accept`.
-* `bind` to one address of the machine gives `EADDRNOTAVAIL`, above all to 127.0.0.1: a program that wants to be reached only from
-  this machine must not be open to others. Connections to 127.0.0.1 are refused, also between the programs of one command.
+* 127.0.0.1 is the program's own, with those that it started: it cannot reach other apps there, and they cannot reach it. That is so for TCP.
+  A server that listens at all addresses (0.0.0.0) is not found there. Datagrams to 127.0.0.1 are refused, but for those to port 53, and `bind` gives
+  `EADDRNOTAVAIL` for UDP, as for any other address of the machine.
 * `connect` after `bind` to a port of one's own choice gives `EADDRNOTAVAIL`, and for UDP that `bind` gives `EACCES`.
 * No IPv6 (`EAFNOSUPPORT`), raw sockets, `ping`, broadcast or multicast.
 * A process gets at most 15 network sockets from the one that made it with `fork`, or that starts it, and more if there is no
   console to pass on. Any use of the others but closing them gives `EOPNOTSUPP`. Options and time limits that one process sets
-  later are not seen by the other. A network socket cannot be sent with `SCM_RIGHTS`.
+  later are not seen by the other. That goes for a socket that came with `SCM_RIGHTS` too, where the options of the sender at that moment
+  come along. The host's service has the socket while it is on its way, at most 64 at a time (`EOPNOTSUPP`). A program with
+  its own sandbox ([namespaces](#namespaces-and-capabilities)) can neither send nor receive one: the message comes without it (`MSG_CTRUNC`).
 * `SO_KEEPALIVE`, `SO_LINGER` and `TCP_CORK` are accepted and do nothing.
 * A UDP socket hears only the latest 16 machines and ports that it has sent to, and loses what does not fit in 64 KiB.
-* All programs of one command have 32 network sockets together.
+* All programs of one command have 32 sockets on the network together, and 128 others.
 
 ### Dynamically linked programs
 

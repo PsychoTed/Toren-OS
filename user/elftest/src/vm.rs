@@ -204,11 +204,8 @@ extern "C" fn helper(vm: u64) -> ! {
         }
     };
     step(1);
-    let mut exit = Exit::default();
-    // The guest has one CPU.
-    let busy = run(vm, &mut exit);
     let sent = syscall(SYS_VM_INTERRUPT, vm, 0x41, 0).0;
-    DONE.store(if busy == WOULD_BLOCK && sent == 0 { 1 } else { u64::MAX }, Ordering::Release);
+    DONE.store(if sent == 0 { 1 } else { u64::MAX }, Ordering::Release);
     step(2);
     syscall(SYS_VM_INTERRUPT, vm, 0, 0);
     step(3);
@@ -233,6 +230,8 @@ extern "C" fn taker(vm: u64) -> ! {
         while count() == before {
             syscall(SYS_YIELD, 0, 0, 0);
         }
+        // It has one CPU, and the other thread is in `vm_run` for certain: nothing else makes it count.
+        let busy = run(vm, &mut Exit::default());
         let status = match step {
             1 => syscall(SYS_VM_UNMAP, vm, AREA, 0).0,
             _ => syscall(SYS_CAP_REVOKE, REVOKE.load(Ordering::Acquire), 0, 0).0,
@@ -241,7 +240,7 @@ extern "C" fn taker(vm: u64) -> ! {
         for _ in 0..50 {
             syscall(SYS_YIELD, 0, 0, 0);
         }
-        DONE.store(if status == 0 && count() == last { step } else { u64::MAX }, Ordering::Release);
+        DONE.store(if busy == WOULD_BLOCK && status == 0 && count() == last { step } else { u64::MAX }, Ordering::Release);
     }
     syscall(SYS_THREAD_EXIT, 0, 0, 0);
     fail(111, b"thread_exit returned")

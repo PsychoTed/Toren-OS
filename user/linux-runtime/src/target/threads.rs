@@ -91,6 +91,8 @@ struct Known {
     has_stack: bool,
     /// It sleeps, and nobody has woken it.
     sleeps: bool,
+    /// The program has locked itself in, and what the runtime left on the stack of this thread before that has to go.
+    must_wipe: bool,
 }
 
 const NOBODY: Known = Known {
@@ -100,6 +102,7 @@ const NOBODY: Known = Known {
     wake: None,
     has_stack: false,
     sleeps: false,
+    must_wipe: false,
 };
 
 pub struct Threads {
@@ -233,6 +236,7 @@ impl Threads {
             number,
             asked: NEVER,
             sleeps: false,
+            must_wipe: false,
             ..*known
         };
         Ok(())
@@ -265,23 +269,66 @@ impl Threads {
         others.all(|place| PLACES[place].state.load(Ordering::Acquire) == FREE)
     }
 
-    /// Whether no thread but the current one is left, also for the kernel.
-    fn is_alone(&self) -> bool {
-        (0..THREADS).filter(|i| *i != self.current).all(|i| {
-            PLACES[i].state.load(Ordering::Acquire) == FREE
-                && libtoren::thread_interrupt(self.known[i].number, NEVER).is_err()
-        })
+    /// Whether no thread but the current one is left, also for the kernel. Waits for those that have left their place.
+    pub fn are_others_gone(&self) -> bool {
+        if !self.has_one() {
+            return false;
+        }
+        for i in (0..THREADS).filter(|i| *i != self.current) {
+            while !self.is_gone(i) {
+                let _ = libtoren::yield_now();
+            }
+        }
+        true
     }
 
-    /// Drop the stacks of all threads but the current one, which is alone, and what is on its own below here.
-    #[inline(never)]
-    fn drop_stacks(&mut self) -> Result<(), Error> {
-        for (i, known) in self.known.iter_mut().enumerate() {
-            if i != self.current && core::mem::take(&mut known.has_stack) {
+    /// Whether the last thread in this place is gone, also for the kernel.
+    fn is_gone(&self, i: usize) -> bool {
+        // Most places never had a thread. The kernel gives none of ours the number 0.
+        let number = self.known[i].number;
+        PLACES[i].state.load(Ordering::Acquire) == FREE
+            && (number == 0 || libtoren::thread_interrupt(number, NEVER).is_err())
+    }
+
+    /// Let every other thread wipe its stack the next time that it has the lock ([`Threads::wipe_own_stack`]), and see to it
+    /// that this is soon.
+    fn ask_to_wipe(&mut self, all: Notification) {
+        for i in 0..THREADS {
+            if i == self.current || PLACES[i].state.load(Ordering::Relaxed) != TAKEN {
+                continue;
+            }
+            self.known[i].must_wipe = true;
+            if self.known[i].sleeps {
+                self.wake(i, all);
+            }
+        }
+    }
+
+    /// Whether every other thread has done that or is gone. Drops the stacks of those that are gone.
+    fn all_are_wiped(&mut self) -> Result<bool, Error> {
+        let mut all = true;
+        for i in (0..THREADS).filter(|i| *i != self.current) {
+            if PLACES[i].state.load(Ordering::Acquire) == TAKEN {
+                all &= !self.known[i].must_wipe;
+                if self.known[i].must_wipe && PLACES[i].in_program.load(Ordering::Acquire) {
+                    // Until it gets there: it can have been on its way to the program the last time.
+                    let _ = libtoren::thread_interrupt(self.known[i].number, 0);
+                    self.known[i].asked = 0;
+                }
+            } else if !self.is_gone(i) {
+                all = false;
+            } else if core::mem::take(&mut self.known[i].has_stack) {
                 // SAFETY: mapped by `start_in`, and nobody runs on it any more.
                 unsafe { libtoren::mem_unmap(stack(i), STACK_SIZE)? };
             }
         }
+        Ok(all)
+    }
+
+    /// Drop what is on the current thread's stack below here, from calls that are over.
+    #[inline(never)]
+    fn wipe_own_stack(&mut self) -> Result<(), Error> {
+        self.known[self.current].must_wipe = false;
         let start = stack(self.current);
         let here: u64;
         // SAFETY: reads a register.
@@ -431,6 +478,7 @@ pub fn go_on(place: usize, number: u64, registers: &mut Registers) {
             if host.map_files().is_err() {
                 fail("a copy of the program cannot have the files that it maps");
             }
+            host.will_lock |= process.new_namespaces().users;
             *process = process.child(host, pid, registers);
         }
         Start::Program(_, spawn) => {
@@ -458,6 +506,9 @@ fn take(place: usize) -> Guard {
         leave(runtime, place);
     }
     runtime.host.threads.current = place;
+    if runtime.host.threads.known[place].must_wipe {
+        wipe_own_stack(&mut runtime);
+    }
     runtime
 }
 
@@ -530,19 +581,33 @@ pub fn answer(place: usize, registers: &mut Registers, mut event: Event) {
     }
 }
 
-/// The program in `place`, whose only thread this is, goes on as one that is not trusted with what the runtime did for it
-/// before. So nothing of that stays on the stacks. All else that the runtime has is wiped when it is given back.
+/// The program goes on as one that is not trusted with what the runtime did for it before. So nothing of that stays on the
+/// stacks when the thread in `place` returns to it. All else that the runtime has is wiped when it is given back.
+///
+/// Other threads still run the program meanwhile, each until it is interrupted. That is no gap: the lock counts from when
+/// the call returns, and by then all of them have wiped their stacks.
 fn wipe_stacks(mut runtime: Guard, place: usize) -> Guard {
-    // Threads that the program knows to be gone can be on their way out, for which they need the lock.
-    while !runtime.host.threads.is_alone() {
+    let all = runtime.host.shared.wake();
+    runtime.host.threads.ask_to_wipe(all);
+    loop {
+        match runtime.host.threads.all_are_wiped() {
+            Ok(true) => break,
+            Ok(false) => {}
+            Err(_) => fail("a program that wanted to lock itself in could not"),
+        }
+        // They need the lock, also those that the program knows to be gone, on their way out.
         drop(runtime);
         let _ = libtoren::yield_now();
         runtime = take(place);
     }
-    if runtime.host.threads.drop_stacks().is_err() {
+    wipe_own_stack(&mut runtime);
+    runtime
+}
+
+fn wipe_own_stack(runtime: &mut Guard) {
+    if runtime.host.threads.wipe_own_stack().is_err() {
         fail("a program that wanted to lock itself in could not");
     }
-    runtime
 }
 
 /// Sleep, without the lock, until the thread can go on. The library has just said that it cannot now.
@@ -586,6 +651,9 @@ fn wait(mut runtime: Guard, place: usize, key: u32) -> Guard {
             leave(runtime, place);
         }
         threads.current = place;
+        if threads.known[place].must_wipe {
+            wipe_own_stack(&mut runtime);
+        }
         runtime.look();
         // If it is the only one that sleeps, its call asks what is new. So one question less.
         let is_for_it = bits & CHANGED != 0 && !runtime.process.waits_for(key).is_empty();
@@ -616,7 +684,7 @@ impl Runtime {
         let new = process.new_namespaces();
         let child = host
             .shared
-            .fork(process.holds(), new)
+            .fork(process.holds(), new, process.shares_folder())
             .and_then(|(pid, place)| {
                 let network = !new.network;
                 host.copy(place, Start::Child { pid, network }, process.sockets())

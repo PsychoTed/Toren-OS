@@ -113,13 +113,20 @@ impl Net {
             let is_new = self.handed.iter().all(|(handed, _)| *handed != id);
             if self.handed.len() < most
                 && is_new
-                && let Some(door) = self.sockets.get(&id).map(|socket| socket.door.handle())
-                && let Ok((_, Some(door))) = self.call(door, np::SHARE, [&[]; 2], None)
+                && let Ok(door) = self.share(id)
             {
                 self.handed.push((id, door));
             }
         }
         self.handed.iter().map(|(_, door)| door.handle()).collect()
+    }
+
+    /// Another capability for a socket, for another program.
+    pub fn share(&mut self, id: NetSocket) -> Result<OwnedHandle, NetError> {
+        let socket = self.sockets.get(&id).ok_or(NetError::Elsewhere)?;
+        let door = socket.door.handle();
+        let (_, door) = self.call(door, np::SHARE, [&[]; 2], None)?;
+        door.ok_or(NetError::Offline)
     }
 
     /// The copy was made, or could not be.
@@ -234,7 +241,7 @@ impl Net {
     }
 
     /// A socket that the network service has made for us, held once.
-    fn adopt(
+    pub fn adopt(
         &mut self,
         door: Option<OwnedHandle>,
         transport: Transport,
@@ -304,6 +311,11 @@ impl Network for Net {
         self.adopt(door, transport)
     }
 
+    fn bind(&mut self, id: NetSocket, to: Remote) -> Result<(), NetError> {
+        let to = np::encode_remote(to.address, to.port);
+        self.ask(id, np::BIND, [&to, &[]]).map(drop)
+    }
+
     fn listen(&mut self, id: NetSocket, port: u16, backlog: u16) -> Result<(), NetError> {
         let (port, backlog) = (port.to_le_bytes(), backlog.to_le_bytes());
         self.ask(id, np::LISTEN, [&port, &backlog]).map(drop)
@@ -315,9 +327,8 @@ impl Network for Net {
         let (_, door) = self.call(listener, np::ACCEPT, [&[]; 2], None)?;
         let id = self.adopt(door, Transport::Tcp)?;
         // Nothing, if the other side is gone already.
-        let both = self.ask(id, np::ADDRESS, [&[]; 2]);
-        let peer = both.and_then(|both| remote(both.get(np::REMOTE_BYTES..).unwrap_or_default()));
-        Ok((id, peer.unwrap_or_default()))
+        let [_, peer] = self.addresses(id);
+        Ok((id, peer))
     }
 
     fn hold(&mut self, id: NetSocket) {
@@ -430,9 +441,9 @@ impl Network for Net {
         state
     }
 
-    fn own_address(&mut self, id: NetSocket) -> Remote {
-        let both = self.ask(id, np::ADDRESS, [&[]; 2]);
-        both.and_then(|both| remote(both.get(..np::REMOTE_BYTES).unwrap_or_default()))
-            .unwrap_or_default()
+    fn addresses(&mut self, id: NetSocket) -> [Remote; 2] {
+        let both = self.ask(id, np::ADDRESS, [&[]; 2]).unwrap_or_default();
+        let (own, peer) = both.split_at_checked(np::REMOTE_BYTES).unwrap_or_default();
+        [own, peer].map(|name| remote(name).unwrap_or_default())
     }
 }

@@ -14,7 +14,7 @@ use crate::system_files::{NOWHERE, is_system};
 use crate::watching::{folder_bit, opened};
 use crate::{
     Clock, End, Entry, Errno, FileEvent, Files, Flow, Host, HostError, Kind, Metadata, Node,
-    OpenFile, OpenState, PairNumber, Pipes, Process, Side, Source, Terminal, pair_calls,
+    OpenFile, OpenState, PairNumber, Pipes, Process, Processes, Side, Source, Terminal, pair_calls,
 };
 use alloc::vec::Vec;
 use core::cell::Cell;
@@ -1737,6 +1737,10 @@ impl Process {
     }
 
     fn enter(&mut self, host: &mut impl Host, folder: Location) -> Reply {
+        // The other program would not go along. If it is locked in, it finds nothing from its folder anyway.
+        if self.shares_folder && !host.processes().sharers_are_confined() {
+            return Err(Errno::EPERM);
+        }
         self.allowed(&host.files().metadata(folder.node())?, raw::X_OK)?;
         host.files().hold(folder.node());
         host.files().release(self.folder.node());

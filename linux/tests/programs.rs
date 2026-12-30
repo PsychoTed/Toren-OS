@@ -673,9 +673,8 @@ fn namespaces_for_users() {
         // What takes something away from a program on Linux must not seem to work here.
         let expected = "\
             -- NEWNS\nno child: -22\nunshare -22\n\
-            -- NEWIPC\nno child: -22\nunshare -22\n\
-            -- both\nno child: -22\nunshare -22\n\
-            seccomp: -22\nPR_SET_SECCOMP: -22\n";
+            -- NEWUTS\nno child: -22\nunshare -22\n\
+            -- both\nno child: -22\nunshare -22\n";
         assert_eq!(answers(&program, &["refused"]), expected);
     }
 }
@@ -692,6 +691,22 @@ fn programs_that_lock_themselves_in() {
         }
         assert_eq!(answers(&program, &[]), expected);
         let expected = include_str!("programs/locked_in_refused.txt");
+        assert_eq!(answers(&program, &["refused"]), expected);
+    }
+}
+
+/// As Firefox's processes for web pages: with a filter for system calls, threads, and a helper that changes the root.
+#[test]
+fn programs_that_filter_their_calls() {
+    for linked in [Linked::Static, Linked::Dynamic] {
+        let program = compile("filtered", linked);
+        let expected = include_str!("programs/filtered.txt");
+        if has_namespaces() {
+            let ours = compare(program.clone(), &[], b"");
+            assert_eq!(String::from_utf8(ours.stdout).unwrap(), expected);
+        }
+        assert_eq!(answers(&program, &[]), expected);
+        let expected = include_str!("programs/filtered_refused.txt");
         assert_eq!(answers(&program, &["refused"]), expected);
     }
 }
@@ -1209,7 +1224,9 @@ fn wine() {
     f.needs(&server);
     // The server's socket and files.
     f.system.create_folders("/tmp");
-    f.needs(&modules.join("x86_64-unix/ntdll.so"));
+    for name in ["ntdll.so", "ws2_32.so"] {
+        f.needs(&modules.join("x86_64-unix").join(name));
+    }
     f.needs(Path::new("/usr/share/wine/nls"));
     // The C library opens it by name when a thread ends.
     f.needs(Path::new("/usr/lib/x86_64-linux-gnu/libgcc_s.so.1"));
@@ -1222,7 +1239,13 @@ fn wine() {
     }
     f.folder("dosdevices");
     f.link("dosdevices/c:", "../drive_c");
-    for name in ["kernel32.dll", "kernelbase.dll", "ntdll.dll"] {
+    for name in [
+        "kernel32.dll",
+        "kernelbase.dll",
+        "ntdll.dll",
+        "ucrtbase.dll",
+        "ws2_32.dll",
+    ] {
         let module = modules.join("x86_64-windows").join(name);
         f.needs(&module);
         f.file(&format!("{path}{name}"), &fs::read(module).unwrap());
@@ -1239,6 +1262,8 @@ fn wine() {
         "WINEDLLOVERRIDES=services.exe,explorer.exe,conhost.exe,wineboot.exe=",
         wine.to_str().unwrap(),
         "C:\\test.exe",
+        // The network of these tests has no way back to this machine.
+        "offline",
     ];
     let argv: Vec<&[u8]> = std::iter::once(&"busybox")
         .chain(&args)
