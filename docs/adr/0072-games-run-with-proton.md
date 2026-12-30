@@ -16,10 +16,13 @@
 ## How Toren knows
 
 By the libraries that the program's file names (`user/shell/src/windows_graphics.rs`): `d3d8` to `d3d12`, or `dxgi`. Many games do not name them
-themselves but through a library beside them, such as `UnityPlayer.dll`, so those that the program names and that are in its own folder are looked
+themselves but through a library beside them, so those that the program names and that are in its own folder are looked
 into as well. Nothing in the files is run or trusted for this.
 
-It can be wrong in both directions: a program can load Direct3D by name while it runs, and an ordinary program can use it for its window. Therefore
+Games made with Unity name Direct3D nowhere, not even in `UnityPlayer.dll`: it is loaded by name while the game runs (seen in a game made with Unity 2019.4
+on 2026-12-30). They are known by the folder `<name>_Data` beside `<name>.exe`, with one of Unity's own files in it.
+
+It can still be wrong in both directions: any other program can load Direct3D by name while it runs, and an ordinary program can use it for its window. Therefore
 point 2 lets the user change it.
 
 An installer has no Direct3D. So the first start of a program looks at the file that its shortcut leads to, and not at the installer. Once
