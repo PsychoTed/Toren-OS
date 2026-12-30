@@ -78,6 +78,16 @@ fn restarts(number: u32) -> bool {
             // A program in the background that changes its terminal.
             | raw::__NR_ioctl
             | raw::__NR_flock
+            // Not with a time limit of the socket's, which makes the wait a limited one.
+            | raw::__NR_connect
+            | raw::__NR_accept
+            | raw::__NR_accept4
+            | raw::__NR_sendto
+            | raw::__NR_recvfrom
+            | raw::__NR_sendmsg
+            | raw::__NR_recvmsg
+            | raw::__NR_sendmmsg
+            | raw::__NR_recvmmsg
     )
 }
 
@@ -170,7 +180,8 @@ impl Process {
     }
 
     /// Whether one of `sources` is ready. False when that did not happen until `deadline`
-    /// (monotonic, `u64::MAX` for no limit), `EINTR` when a signal has to be delivered. With
+    /// (monotonic, `u64::MAX` for no limit), `EINTR` when a signal has to be delivered. A call that does not wait at all
+    /// has 0, and is not interrupted: programs take any other answer than `EAGAIN` for a broken connection. With
     /// [`Errno::WAIT`] the call ends for now, and is made again from the beginning.
     pub(crate) fn wait(
         &mut self,
@@ -179,7 +190,7 @@ impl Process {
         deadline: u64,
     ) -> Result<bool, Errno> {
         self.collect(host);
-        if self.signals.interrupt() {
+        if deadline != 0 && self.signals.interrupt() {
             return Err(Errno::EINTR);
         }
         if are_ready(host, sources).contains(&true) {

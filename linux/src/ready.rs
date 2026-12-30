@@ -697,7 +697,11 @@ impl Process {
         crate::memory::check_user(events, u64::from(count).saturating_mul(EVENT as u64))?;
         let shared = self.files.get(fd)?.shared;
         self.epoll_mut(fd)?;
-        let deadline = self.deadline(host, wait);
+        // Unlike `poll`, a look without waiting is not interrupted.
+        let deadline = match wait {
+            0 => 0,
+            _ => self.deadline(host, wait),
+        };
         self.call().epolls = alloc::vec![shared];
         loop {
             let Object::Epoll(epoll) = &self.files.get(fd)?.object else {
