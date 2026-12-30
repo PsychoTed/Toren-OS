@@ -208,6 +208,62 @@ fn private(name: &str) {
     println!("the file stays as it is: {}, {}", get(all + 1), in_file(&file, 1));
 }
 
+/// Wine lets a program without "data execution prevention" run code in all that it may read. That is also what `wineserver`
+/// tells the programs, in pages that it changes all the time.
+fn private_and_executable(name: &str) {
+    const PAGES: usize = 100;
+    // `mov eax, <number>; ret`
+    let code = |number: u8| [0xb8, number, 0, 0, 0, 0xc3];
+    fs::write(name, vec![1; PAGES * PAGE]).unwrap();
+    let file = File::options().read(true).write(true).open(name).unwrap();
+    let fd = file.as_raw_fd() as usize;
+    let all = mapped(PAGES, READ_WRITE, &file, 0);
+    set(all, 2);
+    let private = |access| {
+        let at = call(MMAP, [0, PAGES * PAGE, access, PRIVATE, fd, 0]);
+        assert!(at > 0, "mmap: {at}");
+        at as usize
+    };
+    let [later, first] = [READ_WRITE, READ_EXECUTE].map(private);
+    show!("as code", MPROTECT, later, PAGES * PAGE, READ_EXECUTE);
+    let change = |number| {
+        let changed = child(|| {
+            for (i, byte) in code(number).into_iter().enumerate() {
+                (0..PAGES).for_each(|page| set(all + page * PAGE + i, byte));
+            }
+            0
+        });
+        assert_eq!(changed, 0);
+    };
+    for number in [3, 4] {
+        change(number);
+        println!("changed: {}, {}", get(later + 1), get(first + PAGE + 1));
+    }
+    let run = |at: usize| {
+        // SAFETY: `change` wrote a function there.
+        let function: extern "C" fn() -> u32 = unsafe { std::mem::transmute(at) };
+        function()
+    };
+    println!("run: {}, {}", run(later), run(first + PAGE));
+    // Several threads run the same pages for the first time.
+    let started = std::sync::Barrier::new(4);
+    let sum: u32 = std::thread::scope(|scope| {
+        let run_all = || {
+            started.wait();
+            (0..PAGES).map(|page| run(later + page * PAGE)).sum::<u32>()
+        };
+        let threads = [(); 4].map(|()| scope.spawn(run_all));
+        threads.into_iter().map(|t| t.join().unwrap()).sum()
+    });
+    println!("threads: {sum}");
+    println!("a child: {}", child(|| run(first + 2 * PAGE) as u8));
+    show!("to write again", MPROTECT, later, PAGES * PAGE, READ_WRITE);
+    set(later + 1, 9);
+    show!("and to run", MPROTECT, later, PAGES * PAGE, READ_EXECUTE);
+    println!("my own: {}, {}", run(later), run(first));
+    fs::remove_file(name).unwrap();
+}
+
 fn main() {
     // Toren gives zeros after the end of the file, and this program is not among its files there.
     let on_toren = std::env::args().nth(1).as_deref() == Some("toren");
@@ -299,6 +355,7 @@ fn main() {
 
     large();
     private("private");
+    private_and_executable("private-code");
     // Files that are only memory.
     if fs::exists("/dev/shm").unwrap() {
         private("/dev/shm/toren-private");

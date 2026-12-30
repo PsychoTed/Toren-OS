@@ -1294,4 +1294,44 @@ mod tests {
         let take = |pipes: &mut PipeTable| assert_eq!(pipes.take(1, false), Some(u64::MAX - 1));
         at_any_moment(full, take, raw::__NR_write, [3, AT, 8], 8);
     }
+
+    /// An epoll that `poll` waits for knows what each file in it waited for before. When that has happened and the file
+    /// still has nothing to report, it must not end the next wait.
+    #[test]
+    fn waiting_for_an_epoll_does_not_end_at_once() {
+        let mut host = TestHost::default();
+        let mut p = start(&mut host);
+        let mut ask = |host: &mut TestHost, number: u32, args: [u64; 4]| {
+            let [rdi, rsi, rdx, r10] = args;
+            let mut registers = Registers {
+                rax: number.into(),
+                rdi,
+                rsi,
+                rdx,
+                r10,
+                ..Registers::default()
+            };
+            let thread = p.thread();
+            let outcome = p.syscall(host, thread, &mut registers);
+            (outcome == Outcome::Continue)
+                .then_some(registers.rax)
+                .ok_or_else(|| p.can_continue(host, thread))
+        };
+        assert_eq!(ask(&mut host, raw::__NR_socketpair, [1, 1, 0, AT]), Ok(0));
+        assert_eq!(ask(&mut host, raw::__NR_epoll_create1, [0; 4]), Ok(5));
+        host.write_memory(AT, &raw::EPOLLIN.to_le_bytes()).unwrap();
+        let add = [5, raw::EPOLL_CTL_ADD.into(), 3, AT];
+        assert_eq!(ask(&mut host, raw::__NR_epoll_ctl, add), Ok(0));
+        assert_eq!(ask(&mut host, raw::__NR_epoll_wait, [5, AT, 1, 0]), Ok(0));
+        // The other side takes what came, so there is room again: a change, but nothing to read.
+        assert_eq!(ask(&mut host, raw::__NR_write, [3, AT, 1, 0]), Ok(1));
+        assert_eq!(ask(&mut host, raw::__NR_read, [4, AT, 1, 0]), Ok(1));
+        let poll = [5u32.to_le_bytes(), raw::POLLIN.to_le_bytes()].concat();
+        host.write_memory(AT, &poll).unwrap();
+        let forever = u64::MAX;
+        assert_eq!(
+            ask(&mut host, raw::__NR_poll, [AT, 1, forever, 0]),
+            Err(false)
+        );
+    }
 }
