@@ -51,6 +51,12 @@ moved out of the data: 18
 the files of the user: 02
 bytes from the bus: 37
 toren:/>"""
+HERE = """twice: Err(AddrInUse)
+to itself: hello
+much: all of it
+the copy: 0
+nobody there: Err(ConnectionRefused)
+toren:/>"""
 SERVE_PORT = 8080
 
 # Before it the kernel may say what the guest did (kernel/src/virtual_guest/vm.rs).
@@ -186,6 +192,12 @@ def main():
             if output.rstrip() != LINUX:
                 raise ValueError(f"the Linux program wrote\n{output}")
 
+            start = command("linux linux-network here")
+            end = wait_for(rb"\ntoren:/>", start, 60)
+            output = text()[start:end].decode(errors="replace").split("\n", 1)[1]
+            if output.rstrip() != HERE:
+                raise ValueError(f"the Linux program wrote\n{output}")
+
         def serve():
             start = command(f"linux linux-network serve {SERVE_PORT}")
             wait_for(rb"\nfailed: PermissionDenied\n(.*\n)*toren:/>", start, 30)
@@ -195,7 +207,7 @@ def main():
                 port = probe.getsockname()[1]
             send(f"hostfwd_add net0 tcp:127.0.0.1:{port}-:{SERVE_PORT}")
             start = command(f"linux --listen linux-network serve {SERVE_PORT}")
-            wait_for(rb"\nfor this machine: Err\(AddrNotAvailable\)\ntwice: Err\(AddrInUse\)\n"
+            wait_for(rb"\nfor this machine: Ok\(\(\)\)\ntwice: Err\(AddrInUse\)\n"
                      rb"nobody yet: Err\(WouldBlock\)\nready\n", start, 60)
             for said in (b"hello", bytes(range(256)) * 400, b"copy"):
                 with socket.create_connection(("127.0.0.1", port), 30) as caller:

@@ -60,8 +60,8 @@ pub struct Inet {
     transport: Transport,
     /// Whom it is connected to, or was told to.
     peer: Option<Remote>,
-    /// The port that `bind` chose, for `listen`.
-    bound: Option<u16>,
+    /// What `bind` chose, for `listen`.
+    bound: Option<Remote>,
     /// The program knows that TCP is connected.
     announced: bool,
     /// The program has been told why the connection ended. That is told only once.
@@ -106,7 +106,7 @@ impl Remote {
     }
 }
 
-/// Connections inside this machine are not built, so nobody is there.
+/// Datagrams inside this machine are not built, so nobody is there.
 fn cannot_reach(e: NetError, to: Option<Remote>) -> Errno {
     if e == NetError::Address && to.is_some_and(Remote::is_loopback) {
         Errno::ECONNREFUSED
@@ -303,7 +303,11 @@ impl Process {
             let state = network(host)?.state(inet.socket);
             match state.phase {
                 // The network service picks the port of a connection to somebody else.
-                Phase::Unconnected if inet.bound.is_some_and(|port| port != 0) => {
+                Phase::Unconnected
+                    if inet
+                        .bound
+                        .is_some_and(|own| own.port != 0 && !own.is_loopback()) =>
+                {
                     return Err(Errno::EADDRNOTAVAIL);
                 }
                 Phase::Listening => return Err(Errno::EISCONN),
@@ -643,8 +647,8 @@ impl Process {
         Ok(count)
     }
 
-    /// For all addresses of the machine, not for one of them. TCP remembers the port for `listen`, and UDP
-    /// can only have one that the system picks.
+    /// For all addresses of the machine, or one that only this program and those that it started can reach. TCP remembers
+    /// the port for `listen`, and UDP can only have one that the system picks.
     pub(crate) fn bind_inet(
         &mut self,
         host: &mut impl Host,
@@ -654,18 +658,20 @@ impl Process {
     ) -> Reply {
         let to = self.read_inet_address(host, addr, len)?;
         let to = to.ok_or(Errno::EAFNOSUPPORT)?;
-        let inet = self.inet_mut(fd)?;
+        let inet = *self.inet_mut(fd)?;
         if inet.peer.is_some() || inet.bound.is_some() {
             return Err(Errno::EINVAL);
         }
-        if to.address != [0; 4] {
-            // Above all not 127.0.0.1: a program that chose it wants nobody else to reach it.
+        if to.is_loopback() && inet.transport == Transport::Tcp {
+            network(host)?.bind(inet.socket, to)?;
+        } else if to.address != [0; 4] {
+            // A program that chose one address wants nobody to reach it at the others.
             return Err(Errno::EADDRNOTAVAIL);
         }
         if inet.transport == Transport::Udp && to.port != 0 {
             return Err(Errno::EACCES);
         }
-        inet.bound = Some(to.port);
+        self.inet_mut(fd)?.bound = Some(to);
         Ok(0)
     }
 
@@ -682,7 +688,12 @@ impl Process {
         }
         // A negative number also means as many as possible.
         let backlog = u16::try_from(int(backlog)).unwrap_or(u16::MAX);
-        network(host)?.listen(inet.socket, inet.bound.unwrap_or(0), backlog)?;
+        let port = match inet.bound {
+            Some(own) if !own.is_loopback() => own.port,
+            // It has one already, or takes any.
+            _ => 0,
+        };
+        network(host)?.listen(inet.socket, port, backlog)?;
         Ok(0)
     }
 
@@ -783,7 +794,7 @@ impl Process {
             }
             inet.peer.ok_or(Errno::ENOTCONN)?
         } else {
-            let own = network(host)?.own_address(inet.socket);
+            let [own, _] = network(host)?.addresses(inet.socket);
             match (inet.transport, inet.peer) {
                 (Transport::Tcp, _) => own,
                 (_, None) => Remote {
@@ -923,6 +934,8 @@ mod tests {
         no_delay: bool,
         /// Those that wait for `accept`.
         visitors: u32,
+        /// What `bind` gave it.
+        own: Remote,
     }
 
     /// Everybody answers with what was sent, after so many more calls of the library.
@@ -999,6 +1012,7 @@ mod tests {
                 full: false,
                 no_delay: false,
                 visitors: 0,
+                own: Remote::default(),
             };
             self.sockets.insert(self.last, far);
             Ok(self.last)
@@ -1139,14 +1153,27 @@ mod tests {
             }
         }
 
-        fn own_address(&mut self, socket: NetSocket) -> Remote {
-            match self.at(socket).phase {
-                Phase::Unconnected => Remote::default(),
+        fn bind(&mut self, socket: NetSocket, to: Remote) -> Result<(), NetError> {
+            let far = self.at(socket);
+            assert_eq!(far.transport, Transport::Tcp);
+            if to.port == 81 {
+                return Err(NetError::InUse);
+            }
+            far.own = Remote { port: 50_000, ..to };
+            Ok(())
+        }
+
+        fn addresses(&mut self, socket: NetSocket) -> [Remote; 2] {
+            let far = self.at(socket);
+            let own = match far.phase {
+                _ if far.own != Remote::default() => far.own,
+                Phase::Unconnected => far.own,
                 _ => Remote {
                     address: [192, 0, 2, 1],
                     port: 50_000,
                 },
-            }
+            };
+            [own, Remote::default()]
         }
     }
 
@@ -1490,11 +1517,9 @@ mod tests {
             assert_eq!(w.bind(fd, [0; 4], port), 0);
             assert_eq!(w.call(__NR_listen, &[fd, 1]), error(e));
         }
-        // Only for this machine must not become for everybody.
+        // One address must not become all of them.
         let fd = w.socket(net::SOCK_STREAM);
-        for address in [[127, 0, 0, 1], FAR] {
-            assert_eq!(w.bind(fd, address, 80), error(Errno::EADDRNOTAVAIL));
-        }
+        assert_eq!(w.bind(fd, FAR, 80), error(Errno::EADDRNOTAVAIL));
         // The port of a connection is not the program's choice.
         assert_eq!(w.bind(fd, [0; 4], 80), 0);
         assert_eq!(w.connect(fd, FAR, 80), error(Errno::EADDRNOTAVAIL));
@@ -1503,6 +1528,34 @@ mod tests {
         assert_eq!(w.call(__NR_listen, &[fd, 1]), 0);
         assert_eq!(w.call(__NR_accept, &[fd, 8, 8]), error(Errno::EFAULT));
         assert_eq!(w.call(__NR_accept, &[fd, 0, 0]), fd as i64 + 1);
+    }
+
+    #[test]
+    fn a_server_for_this_program_alone() {
+        const HERE: [u8; 4] = [127, 0, 0, 1];
+        let mut w = World::new(0);
+        let fd = w.socket(net::SOCK_STREAM);
+        assert_eq!(w.bind(fd, HERE, 81), error(Errno::EADDRINUSE));
+        assert_eq!(w.bind(fd, HERE, 0), 0);
+        assert_eq!(w.bind(fd, HERE, 0), error(Errno::EINVAL));
+        // It has its port before others can connect.
+        w.write(AT + 32, &16u32.to_le_bytes());
+        assert_eq!(w.call(__NR_getsockname, &[fd, AT, AT + 32]), 0);
+        let own = Remote {
+            address: HERE,
+            port: 50_000,
+        };
+        assert_eq!(w.bytes(AT), own.to_bytes());
+        // `Echo` would refuse any port but 0 and 80: the network service knows it already.
+        assert_eq!(w.call(__NR_listen, &[fd, 1]), 0);
+        assert_eq!(w.call(__NR_accept, &[fd, 0, 0]), fd as i64 + 1);
+        // One with a port there can connect.
+        let fd = w.socket(net::SOCK_STREAM);
+        assert_eq!(w.bind(fd, HERE, 5000), 0);
+        assert_eq!(w.connect(fd, HERE, 80), error(Errno::ECONNREFUSED));
+        // Datagrams are not built.
+        let fd = w.socket(net::SOCK_DGRAM);
+        assert_eq!(w.bind(fd, HERE, 0), error(Errno::EADDRNOTAVAIL));
     }
 
     #[test]

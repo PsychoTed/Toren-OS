@@ -5,6 +5,7 @@
 //!
 //!     network get <address:port>         a page over TCP, in several ways
 //!     network ask <name:port> <text>     the name's address, and a datagram to it
+//!     network here                       two ends in this program, at 127.0.0.1
 //!     network serve <port>               answers three that connect: here, in a thread and in a copy of itself
 
 #[allow(unused_macros)]
@@ -246,6 +247,59 @@ fn echo(mut stream: TcpStream) -> io::Result<()> {
     stream.write_all(&said)
 }
 
+/// At 127.0.0.1, where nobody else gets in. Needs no network.
+fn here() -> io::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let own = listener.local_addr()?;
+    assert_ne!(own.port(), 0);
+    let twice = TcpListener::bind(own).map(|_| ());
+    println!("twice: {:?}", twice.map_err(|e| e.kind()));
+
+    // Both ends in one thread: the connection is there before anybody accepts it.
+    let mut one = TcpStream::connect(own)?;
+    let (mut other, from) = listener.accept()?;
+    assert_eq!((from, other.local_addr()?), (one.local_addr()?, own));
+    assert_eq!((one.peer_addr()?, other.peer_addr()?), (own, from));
+    one.write_all(b"hello")?;
+    let mut read = [0; 5];
+    other.read_exact(&mut read)?;
+    println!("to itself: {}", String::from_utf8_lossy(&read));
+
+    // More than there is room for, so both sides wait for each other.
+    let sent: Vec<u8> = (0..1_000_000u32).map(|n| (n / 7) as u8).collect();
+    let copy = sent.clone();
+    let writer = thread::spawn(move || {
+        one.write_all(&copy)?;
+        one.shutdown(Shutdown::Write)?;
+        let mut answer = String::new();
+        one.read_to_string(&mut answer).map(|_| answer)
+    });
+    let mut came = Vec::new();
+    other.read_to_end(&mut came)?;
+    assert!(came == sent);
+    other.write_all(b"all of it")?;
+    drop(other);
+    println!("much: {}", writer.join().expect("the thread is well")?);
+
+    // From a copy of this program, which waits in `accept` before anybody comes.
+    let pid = call(FORK, [0; 6]);
+    if pid == 0 {
+        let done = listener.accept().and_then(|(stream, _)| echo(stream));
+        exit(i32::from(done.is_err()));
+    }
+    let mut stream = TcpStream::connect(own)?;
+    stream.write_all(b"copy")?;
+    stream.shutdown(Shutdown::Write)?;
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer)?;
+    println!("the {answer}: {}", wait(pid));
+
+    drop(listener);
+    let nobody = TcpStream::connect(own).map(|_| ()).map_err(|e| e.kind());
+    println!("nobody there: {nobody:?}");
+    Ok(())
+}
+
 fn serve(port: u16) -> io::Result<()> {
     let only_here = TcpListener::bind(("127.0.0.1", port)).map(|_| ());
     println!("for this machine: {:?}", only_here.map_err(|e| e.kind()));
@@ -307,8 +361,9 @@ fn main() -> ExitCode {
     let done = match arguments[..] {
         ["get", server] => get(address(server)),
         ["ask", name, text] => ask(name, text),
+        ["here"] => here(),
         ["serve", port] => serve(port.parse().expect("a port")),
-        _ => panic!("usage: get <address:port> | ask <name:port> <text> | serve <port>"),
+        _ => panic!("usage: get <address:port> | ask <name:port> <text> | here | serve <port>"),
     };
     match done {
         Ok(()) => ExitCode::SUCCESS,

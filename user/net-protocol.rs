@@ -25,7 +25,8 @@ pub const OPEN: u32 = 4;
 /// capability. Reply: empty.
 pub const WATCH: u32 = 5;
 /// An address (16 bytes, IPv4 as `::ffff:a.b.c.d`) and a `u16` port. Reply: empty, at once.
-/// `STATE` tells how it goes. Only TCP.
+/// `STATE` tells how it goes. Only TCP. To 127.0.0.0/8 the program reaches only itself and those that it started ([`BIND`]),
+/// and needs no right.
 pub const CONNECT: u32 = 6;
 /// `1..=DATA_MAX` bytes. Reply: `u32`, how many of them were taken. UDP: one datagram, an address
 /// and a port as in `CONNECT` and then at least one byte; it is taken whole. One to [`NAME_PORT`] of
@@ -68,6 +69,11 @@ pub const ACCEPT: u32 = 17;
 /// from the start when the program has ended: there is only room for so many. Reply: empty. As `LIMIT` only for the holder of a
 /// capability without a badge.
 pub const CHANGE: u32 = 18;
+
+/// An address of this machine for the program alone (127.0.0.0/8) and a port, as in `CONNECT`, 0 for any free one of the dynamic
+/// ports. Reply: empty. Only TCP, on a new socket. `LISTEN` lets only this program connect to it then, with those that it
+/// started, takes 0 for the port, and needs no right. `CONNECT` reaches it at once.
+pub const BIND: u32 = 19;
 
 /// Send small pieces at once, instead of keeping them until the other side has everything before them.
 pub const NO_DELAY: u32 = 1;

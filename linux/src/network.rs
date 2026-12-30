@@ -103,9 +103,13 @@ pub trait Network {
     fn hold(&mut self, socket: NetSocket);
     /// The last one ends the socket. What was sent still goes out.
     fn release(&mut self, socket: NetSocket);
+    /// Give a TCP socket an address in 127.0.0.0/8, with any free port if that is 0. Only this program and those that it
+    /// started can connect to it then.
+    fn bind(&mut self, socket: NetSocket, to: Remote) -> Result<(), NetError>;
     /// Begin to connect a TCP socket. [`Network::state`] tells how it goes.
     fn connect(&mut self, socket: NetSocket, to: Remote) -> Result<(), NetError>;
-    /// Let others connect to this port of the machine, or to a free one if it is 0. At most `backlog` wait.
+    /// Let others connect to this port of the machine, or to a free one if it is 0. After [`Network::bind`] it has one, and
+    /// `port` is 0. At most `backlog` wait.
     fn listen(&mut self, socket: NetSocket, port: u16, backlog: u16) -> Result<(), NetError>;
     /// The connection that has waited longest, held once, and who made it.
     fn accept(&mut self, socket: NetSocket) -> Result<(NetSocket, Remote), NetError>;
@@ -129,6 +133,6 @@ pub trait Network {
     /// Send small pieces of a TCP connection at once, also while the other side has not answered to the one before.
     fn set_no_delay(&mut self, socket: NetSocket, on: bool) -> Result<(), NetError>;
     fn state(&mut self, socket: NetSocket) -> NetState;
-    /// The socket's own address, zeros if it has none yet.
-    fn own_address(&mut self, socket: NetSocket) -> Remote;
+    /// The socket's own address and the other side's, zeros as long as it has none.
+    fn addresses(&mut self, socket: NetSocket) -> [Remote; 2];
 }
