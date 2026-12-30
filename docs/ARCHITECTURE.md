@@ -407,7 +407,15 @@ FB_CLEAR and the three MMIO immunity bits govern the MMIO Stale Data case.
 RFDS_CLEAR and RFDS_NO govern the RFDS case. Both are evaluated independently
 of MDS_NO. Toren clears on every user return on affected CPUs, since user-space
 drivers can access MMIO. AMD and Hygon do not use these Intel buffer-clearing
-mechanisms, though the processors from Zen 3 on would need `VERW` too (TSA, DOS-304). Selection depends on the CPU and microcode exposing the features.
+mechanisms.
+
+AMD's processors of families 19h (Zen 3 and Zen 4) and 1Ah (Zen 5) are open to TSA (DOS-304): a program can learn what the kernel or
+another program handled shortly before. `VERW` clears that too, with new enough microcode. Family 1Ah says when it does (`VERW_CLEAR`). Family 19h does not, so there the microcode's
+revision is compared with AMD's list [\[TSA\]](https://www.amd.com/content/dam/amd/en/documents/resources/bulletin/technical-guidance-for-mitigating-transient-scheduler-attacks.pdf). These processors also clear before
+they sleep, since the other thread of the core then gets their part of the buffers. Toren loads no microcode: it comes with the computer's firmware, and `security` says when that is too old. Processors that say that they are safe
+do not pay.
+
+Before a virtual machine runs, `VERW` clears on every processor that uses it. Selection depends on the CPU and microcode exposing the features.
 This does not cover retpoline or CET.
 
 ### The kernel against Spectre v2 (DOS-303)

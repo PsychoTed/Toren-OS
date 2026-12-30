@@ -373,7 +373,7 @@ iso-hwtest: kernel-selftest user installer $(ISO_LIMINE)
 	          printf "/Toren OS hardware test\n%s", body; usb = body; sub(/test=hwtest/, "test=hwtest nousb", usb); \
 	          printf "/Toren OS hardware test (USB off)\n%s", usb; \
 	          sub(/test=hwtest/, "test=core_threads_speed", body); \
-	          printf "/Toren OS speed of the threads of a core\n%s", body }' limine.conf > $(LIMINE_CONFIG)
+	          printf "/Toren OS speed of the CPU protections\n%s", body }' limine.conf > $(LIMINE_CONFIG)
 	grep -q 'test=hwtest nousb' $(LIMINE_CONFIG)
 	grep -q 'test=core_threads_speed' $(LIMINE_CONFIG)
 	$(call make_iso,$(KERNEL_SELFTEST),build/iso_root_hwtest,$(ISO_HWTEST),$(SYMBOLS)/selftest)

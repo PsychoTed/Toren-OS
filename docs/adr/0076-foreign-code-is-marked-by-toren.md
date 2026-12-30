@@ -5,6 +5,7 @@
 - **Supplements:** [ADR-0075](0075-the-threads-of-a-core.md)
 - **Date:** 2026-12-29
 - **Issue:** DOS-303, [#1119](https://github.com/PsychoTed/Toren-OS/issues/1119)
+- **Since then:** `VERW` clears on Zen 3 to Zen 5 too (DOS-304, [ARCHITECTURE.md](../ARCHITECTURE.md#x86-64-speculation-barriers)). What is said below about TSA is from before that.
 
 ## Context
 
