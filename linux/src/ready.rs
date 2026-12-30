@@ -300,7 +300,14 @@ impl Process {
                 });
                 let ready_ones = found.events.iter().map(|event| &event.sources);
                 let now = found.quiet.iter().map(|(_, sources)| sources);
-                let before = epoll.watched.values().filter_map(|i| i.quiet.as_ref());
+                // Those that were not looked at now, since nothing had changed. What the others waited for is over, and would
+                // end every wait at once.
+                let looked_at: BTreeSet<&Watched> = (found.quiet.iter().map(|(key, _)| key))
+                    .chain(found.events.iter().map(|event| &event.key))
+                    .collect();
+                let before = epoll.watched.iter();
+                let before = before.filter(|(key, _)| !looked_at.contains(key));
+                let before = before.filter_map(|(_, interest)| interest.quiet.as_ref());
                 State {
                     ready: when(ready, INPUT),
                     changes: [changes, 0],
