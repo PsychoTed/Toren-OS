@@ -36,7 +36,7 @@ impl Shell {
     /// A network capability with only `rights`, for one command.
     pub(super) fn limited_net(&mut self, rights: u64) -> Option<OwnedHandle> {
         match limit(self.net_service()?, rights) {
-            Ok(capability) => Some(capability),
+            Ok((_, capability)) => Some(capability),
             Err(code) => {
                 out!(self, "{RED}{}{NORMAL}\n", self.net_error(code));
                 None

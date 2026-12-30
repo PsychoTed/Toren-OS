@@ -27,7 +27,7 @@ as Night's ordinary accent (ADR-0043 notes that the colour alone proves nothing)
 4. **While a system dialog has the focus, the rest of the screen is dark and nearly grey:** wallpaper, windows, dock, clock and start button. The dialog lies above all of it. The light
    comes back when it closes or loses the focus.
 5. **What the system says about an app is never in the app's window.** The padlock that opens the Permissions page moves from the title bar to a place beside the start button, with the name of the
-   app that has the focus. The compositor draws it. It follows the start button when the user moves that, and hides with it. The terminal is part of the system and has none, nor do programs that
+   app that has the focus. The compositor draws it. It follows the start button when the user moves that, and hides with it. Installed Linux and Windows programs have it too. The terminal is part of the system and has none, nor do programs that
    have no Permissions page. While the app has a dialog open it does nothing, as before.
 6. **System dialogs have fixed colours inside too:** Night with gold as the accent, or High Contrast for who uses that.
 7. **The compositor cuts the corners of every floating window to `theme.corner_radius`** (12 logical pixels unless the user has another), whoever drew what is in them (John, 2026-12-28).

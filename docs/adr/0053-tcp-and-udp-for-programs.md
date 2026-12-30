@@ -39,7 +39,8 @@
    | `SHARE` | Another capability for the same socket, for another process. The socket ends with the last one, and what one of them registered with `WATCH` goes when it ends |
    | `ADDRESS` | The socket's own address and port, and the other side's |
    | `SHUTDOWN`, `OPTIONS` | Ends one direction; no delay (keep alive is not built) |
-   | `LIMIT` | Answers with a new network capability that has only the rights asked for. Only for the system, which has all rights |
+   | `LIMIT` | Answers with a new network capability that has only the rights asked for, and its badge. Only for the system, which has all rights |
+   | `CHANGE` | From now on the capability with this badge has these rights. What it may no longer do ends at once: connections, sockets that listen, waiting questions about names. Only for the system |
 
    A change after the last `STATE`, `SEND` or `RECEIVE` raises the bits again, so a program that asks and then sleeps misses nothing. Addresses have 16 bytes from the start, so IPv6 needs no new protocol.
 7. **`net-service` looks up the names,** also for Linux programs: their resolver asks `127.0.0.1`, as it does without a `/etc/resolv.conf`. `net-service` takes a datagram to port 53 of this machine as a question for the network's name servers, checks it, and gives the answer to the same socket. That makes a later rule such as "only example.com" (ADR-0027) possible.
@@ -60,7 +61,8 @@
 1. The two points above.
 2. `connect` for TCP, with a shell command that fetches a page over HTTP. In the test a server in QEMU's own network answers.
 3. UDP, and the questions of a program's own resolver.
-4. The rights in the app manifest, the question for `local`, then `listen`. **Built:** the grant `network` in a manifest, which gives `connect`. Apps come with Toren today, so there is no installation yet to show it at. `LISTEN` and `ACCEPT` for TCP, which Linux programs use. Left: the question to the user, `listen` for apps, a UDP port of one's own choice.
+4. The rights in the app manifest, the question for `local`, then `listen`. **Built:** the grant `network` in a manifest, which gives `connect`. Apps come with Toren today, so there is no installation yet to show it at. `LISTEN` and `ACCEPT` for TCP, which Linux programs use. For installed Linux and Windows programs the user has a switch for the internet and one for the home network
+   ([ADR-0065](0065-an-app-library-with-flathub.md#what-an-app-may-do)). Left: the question to the user, `listen` for apps, a UDP port of one's own choice.
 5. The Linux library. **Built:** connections, datagrams and names. A process that `fork` makes gets its sockets as capabilities when it starts, one `SHARE` for each.
 6. IPv6.
 

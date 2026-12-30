@@ -120,6 +120,7 @@ linux-file-no-app = No app here opens { $app }
 linux-app-removed = { $app } is removed
 linux-app-open = { $app } is open. Close it before you remove it
 linux-app-not-removed = { $app } could not be removed
+app-rights-not-changed = What { $app } may do could not be changed
 linux-file-title = Unknown Linux program
 linux-file-no-program = { $app } is not a program that this kind of computer can run
 linux-file-no-wine = { $app } is a Windows program. Those need Wine, which is in the app library

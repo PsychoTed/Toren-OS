@@ -243,6 +243,33 @@ impl Sockets {
         }
     }
 
+    /// Forgets the machines that the owner `may` not talk to any more, and what came from them. What waits to go out goes too: it
+    /// cannot be told whom it is for.
+    pub fn cut(
+        &mut self,
+        id: usize,
+        sockets: &mut SocketSet<'static>,
+        may: impl Fn(Ipv4Address) -> bool,
+    ) {
+        let Some(own) = &mut self.0[id] else { return };
+        let nobody = (Ipv4Address::UNSPECIFIED, 0);
+        let is_cut = |peer: &Peer| *peer != nobody && !may(peer.0);
+        if !own.peers.iter().any(is_cut) {
+            return;
+        }
+        for peer in own.peers.iter_mut().filter(|peer| is_cut(peer)) {
+            *peer = nobody;
+        }
+        while own.received.dequeue().is_ok() {}
+        // Without memory for a new socket this one goes, as when the network does.
+        if let Some(handle) = own.socket.take() {
+            sockets.remove(handle);
+            own.socket = socket(own.port).map(|fresh| sockets.add(fresh));
+        }
+        own.stuck = None;
+        own.note([true; 2]);
+    }
+
     /// Takes in what came. To call after every frame and after the timers.
     pub fn check(&mut self, sockets: &mut SocketSet<'static>, after: After, now: u64) {
         for slot in self.0.iter_mut() {

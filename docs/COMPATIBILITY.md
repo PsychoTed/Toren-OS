@@ -205,6 +205,7 @@ as the runtime follows it and the file service never does.
 | `/usr` | `/apps/runtimes/<id>/<branch>/<version>/files` | only to read |
 | `/home` | `/user/apps/linux/<id>/data` | what the app keeps for the user; `apps remove` leaves it |
 | `/downloads`, and `/home/Downloads` is a link to it | `/user/Downloads/<name>` | only for an app that asks for Downloads (below) |
+| nothing | `/user/apps/linux/<id>/rights` | what the user lets the app do ([ADR-0065](adr/0065-an-app-library-with-flathub.md#what-an-app-may-do)) |
 | `/` with the rest | `/user/apps/linux/<id>/cache` | what the app or Toren can make again: `/tmp`, `/var/cache`, `/etc` |
 
 **What an app writes** to its output when it was started from the desktop is in `/var/log/app.txt` there, up to 256 KiB, until it starts the next time, together
@@ -225,7 +226,7 @@ There is one capability for each. The file service refuses every change to the a
 cannot change itself, its runtime or another app, whatever happens in its process. The runtime puts the folders together
 (`user/linux-runtime/src/files.rs`): a node's number says which of them it is in. As between disks on Linux, a rename or a hard
 link from one to another gets `EXDEV`. At every start the runtime makes what is missing in `/` (`app.rs` there): the links
-`/bin`, `/lib` and so on into `/usr`, a user in `/etc/passwd`, a `machine-id` that is another one in each app, and a link in
+`/bin`, `/lib` and so on into `/usr`, a user in `/etc/passwd`, this computer's names in `/etc/hosts`, a `machine-id` that is another one in each app, and a link in
 `/etc` to each of the runtime's settings. It reaches the internet only if it says that it wants to (`shared=network`). It can play sound only if it says so (`sockets=pulseaudio`, [SOUND.md](SOUND.md)). It gets the desktop's language in `LANG`
 (`sv_SE.UTF-8`) if its runtime has that language, and `C.UTF-8`, English, if not. A program in an app that
 locks itself in as Chromium's do ([ADR-0063](adr/0063-confining-chromiums-processes.md)) loses all four capabilities, and gets
@@ -753,8 +754,8 @@ Wine's parts for .NET Framework and for web pages inside programs (Mono and Geck
 programs that need it do not run.
 
 **From Files.** A double click on a `.exe` or `.msi` asks whether it may start, and then Wine starts it, also when Wine runs already ([ADR-0045](adr/0045-the-file-managers-access-to-the-home-folder.md), section 8).
-Each program has a `C:` of its own, in `/user/apps/windows/<id>/`, and sees nothing of the user's or of other programs'. Wine makes the first one, which takes about a minute,
-for the first program, and the next one ahead of time, when no Windows program runs any more. A new program takes the one that is ready and copies nothing
+Each program has a `C:` of its own, in `/user/apps/windows/<id>/`, and sees nothing of the user's or of other programs'. Wine makes them ahead of time, which takes about a minute: the
+first one 20 seconds after the desktop has started, and the next when no Windows program runs any more. A new program takes the one that is ready and copies nothing
 (`user/linux-runtime/src/wine.rs`, `user/shell/src/target/wine.rs`). When Wine gets a new version, a `C:` is updated the next
 time its program starts. A program gets a copy of its one file, so one that needs other files from its folder does not work from there. Ordinary installers are one file.
 Wine only waits some seconds for its own desktop, and on a slow or busy computer a program would then go on without a window. So Toren starts that desktop first and waits for it, and

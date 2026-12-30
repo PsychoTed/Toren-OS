@@ -101,7 +101,8 @@ USB adapter / phone          Linux driver VM         native driver, if any
   answer comes to the same socket, and has to fit in one packet. One program can have four questions waiting.
 * **A capability with fewer rights** (`LIMIT`) is what a program gets that the user starts. `net-service` makes it with the
   rights and a number of its own in the badge, and it cannot be turned into one with more. The program, with those it
-  starts, may have 32 sockets and four waiting requests. The shell's `udp` uses one too.
+  starts, may have 32 sockets and four waiting requests. The shell's `udp` uses one too. `CHANGE` gives it other rights while the
+  program runs, and ends at once what it may no longer do (`rights.rs`). That is how the user takes the internet from an app.
 * **`fetch` is a program of its own** (`user/fetch`), because what a server sends is a stranger's: it gets a capability for the
   internet and the home network, the page's address, and nothing else. What it receives is written as plain text, without control characters. Its
   exit code tells the shell what went wrong. `toren-net` (calls, no heap) and `toren-web` (connections with or without TLS) are for other programs too.
@@ -128,7 +129,8 @@ USB adapter / phone          Linux driver VM         native driver, if any
 * **Linux programs** started with `linux <program>` reach the internet, and the home network with `linux --home <program>`.
   With `linux --listen <program>` others can connect to it over TCP, until it ends. Whoever reaches the machine can, so also the internet if the
   machine has a public address. A port that somebody listens on belongs to one program at a time.
-  Their calls are translated in `linux/src/inet.rs` ([COMPATIBILITY.md](COMPATIBILITY.md#network)). In QEMU, Ubuntu's own `curl` fetched a page (2026-12-23).
+  An installed app that asks for the network reaches the internet, and the home network when the user allows it on its Permissions page
+  ([ADR-0065](adr/0065-an-app-library-with-flathub.md#what-an-app-may-do)). Their calls are translated in `linux/src/inet.rs` ([COMPATIBILITY.md](COMPATIBILITY.md#network)). In QEMU, Ubuntu's own `curl` fetched a page (2026-12-23).
 * Toren does not answer pings from others.
 * **The clock** (ADR-0056): `net-service` asks a time server when the machine comes online and every four to six hours,
   and sets the clock. It asks the servers that the network names (DHCP option 42), otherwise `time.cloudflare.com`, which

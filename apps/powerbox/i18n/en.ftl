@@ -46,6 +46,10 @@ start = Start
 
 page-title = Permissions: { $app }
 page-intro = What { $app } may do. Changes take effect at once.
+page-internet = May use the internet
+page-network = May reach other devices on your home network
+page-sound = May play sound
+page-no-camera = Camera and microphone: Toren cannot use them yet.
 page-files = May ask to open and save files
 page-write = May change the files it opens, and folders
 # For the file manager, which has the whole home folder (ADR-0045).
@@ -70,3 +74,4 @@ page-add-folder = Add folder...
 page-remove-all = Remove all
 page-close = Close
 page-error-add = The folder could not be added.
+page-error-rights = That could not be changed.
