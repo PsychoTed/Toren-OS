@@ -3,6 +3,7 @@
 mod bus;
 mod direct;
 mod enter;
+mod graphics;
 mod heap;
 mod host;
 mod link;
@@ -45,6 +46,8 @@ const PROGRAM: u64 = 0x3000_0000;
 const INPUT: u64 = 0x3800_0000;
 /// In the service: the two rings with the sound (`sound.rs`).
 const SOUND: [u64; 2] = [0x3880_0000, 0x3890_0000];
+/// In the service: a page for each open graphics card (`graphics.rs`).
+const CARDS: u64 = 0x38a0_0000;
 /// What the file service shares for a large read (`host.rs`).
 const SHARED: u64 = 0x3900_0000;
 /// The system's font, while an app is prepared.

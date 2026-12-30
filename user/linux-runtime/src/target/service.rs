@@ -15,9 +15,10 @@ use super::link::{
 };
 use super::lock::{Lock, new_notification};
 use super::memory::Object;
-use super::{PID, STACK_SIZE, USER, fail, heap, open_folders, sound, threads, windows};
+use super::{PID, STACK_SIZE, USER, fail, graphics, heap, open_folders, sound, threads, windows};
 use crate::app;
 use crate::files::Disk;
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::vec::Vec;
@@ -100,6 +101,8 @@ pub struct Service {
     events: Notification,
     windows: WindowServer,
     sound: SoundServer,
+    /// Programs have a graphics card.
+    pub has_card: bool,
     /// Of the network, on their way from one program to another.
     sockets: BTreeMap<u64, OwnedHandle>,
     /// Only for an installed app.
@@ -196,6 +199,14 @@ pub fn run(startup: &Startup<'_>, requests: Handle) -> ! {
         Some(service) => SoundServer::NotStarted(service),
         None => SoundServer::None,
     };
+    // Without a thread that hears of it, no program would learn that the card has finished.
+    let card = startup.capability("graphics").map(Endpoint);
+    let card = card.and_then(graphics::Card::new);
+    let card = card.filter(|card| card.watch().is_ok());
+    let has_card = card.is_some();
+    if let Some(card) = card {
+        group.set_graphics(Box::new(card));
+    }
     let mut random = [0; 16];
     let bus = match is_app && random_fill(&mut random).is_ok() {
         true => AppBus::start(&mut group, random, scheme).ok(),
@@ -215,6 +226,7 @@ pub fn run(startup: &Startup<'_>, requests: Handle) -> ! {
         events,
         windows,
         sound,
+        has_card,
         sockets: BTreeMap::new(),
         bus,
         picks,

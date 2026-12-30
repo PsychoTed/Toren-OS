@@ -60,7 +60,7 @@ pub trait Cards {
 }
 
 /// The device number of `/dev/dri/renderD128`.
-pub(crate) const DEVICE: u64 = 226 << 8 | 128;
+pub const DEVICE: u64 = 226 << 8 | 128;
 
 /// The letter of all calls to graphics cards, in an `ioctl` number.
 const LETTER: u32 = b'd' as u32;
