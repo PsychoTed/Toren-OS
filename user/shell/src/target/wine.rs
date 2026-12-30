@@ -505,6 +505,12 @@ impl Programs {
         Ok(None)
     }
 
+    /// What the Apps menu calls the program's shortcut at `number`.
+    #[inline(never)]
+    pub(super) fn menu_name(&self, program: &str, number: u32) -> Option<Name> {
+        name_of(self.shortcut(program, number).ok()??.as_str())
+    }
+
     /// The id of the app or the program that the user has chosen for files with this ending.
     #[inline(never)]
     pub(super) fn opener(&self, ending: Ending) -> Result<Option<Arguments>, Failed> {

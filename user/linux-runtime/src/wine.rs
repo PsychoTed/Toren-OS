@@ -137,8 +137,11 @@ start() {
     number=${number#?}
     set -- "$program"
     [ -z "$number" ] || set -- "$program" "T:\\$number\\$(ls -A "/picked/$number")"
+    echo "toren: started ${program##*/}"
+    begun=$(date +%s)
     cd "${program%/*}" && wine start /wait /unix "$@"
     while others; do sleep 5; done
+    echo "toren: ${program##*/} and what it started ended after $(($(date +%s) - begun)) s"
     rm "$mark"
 }
 # Whether a Windows program runs besides those that Wine always has. Those are in the `C:`'s own Windows folder, and which they are
@@ -249,6 +252,17 @@ pub fn arguments(args: &[&[u8]], is_desktop: bool) -> Vec<Vec<u8>> {
     .into_iter()
     .chain(given)
     .collect()
+}
+
+/// The name of the Windows program that a process is, from its arguments with a zero after each. `None` for one of Wine's own, and
+/// for what is no Windows program.
+pub fn program_name(args: &[u8]) -> Option<&str> {
+    let is_path = |arg: &&[u8]| matches!(arg, [_, b':', b'\\', ..]);
+    let path = args.split(|byte| *byte == 0).take(3).find(is_path)?;
+    let path = core::str::from_utf8(path).ok()?;
+    let folder = path.get(3..)?.split('\\').next()?;
+    let name = path.rsplit('\\').next()?;
+    (!folder.eq_ignore_ascii_case("windows") && !name.is_empty()).then_some(name)
 }
 
 /// The colours from the word that the shell wrote.
@@ -433,6 +447,31 @@ mod tests {
             node = files.lookup(node, name).unwrap().0;
         }
         assert_eq!(files.metadata(node).unwrap().permissions, 0o755);
+    }
+
+    #[test]
+    fn only_the_users_windows_programs_have_a_name() {
+        for (args, name) in [
+            (
+                &b"/app/bin/wine\0C:\\Program Files\\N\\n.exe\0-x\0"[..],
+                Some("n.exe"),
+            ),
+            (
+                b"/app/bin/wine-preloader\0/app/bin/wine\0d:\\r\xc3\xa4kna.exe\0",
+                Some("r\u{e4}kna.exe"),
+            ),
+            (
+                b"/app/bin/wine\0C:\\Windows\\system32\\start.exe\0C:\\a.exe\0",
+                None,
+            ),
+            (b"/app/bin/wine\0start\0/unix\0/home/a.exe\0", None),
+            (b"/usr/bin/sh\0-c\0echo\0C:\\a.exe\0", None),
+            (b"/app/bin/wine\0C:\\\0", None),
+            (b"C:\\\xff.exe\0", None),
+            (b"", None),
+        ] {
+            assert_eq!(program_name(args), name);
+        }
     }
 
     #[test]

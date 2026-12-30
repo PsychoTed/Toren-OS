@@ -464,7 +464,18 @@ impl Shell {
                     return self.file("cat", log.as_str());
                 }
                 found = true;
-                out!(self, "{}\n", own.as_str());
+                out!(self, "{}", own.as_str());
+                // It is there under the name of its installer, which few would look for.
+                if kind == super::wine::KIND
+                    && let Ok(programs) = super::wine::Programs::open(tfs)
+                {
+                    let names = (0..).map_while(|at| programs.menu_name(own.as_str(), at));
+                    for (at, name) in names.take(3).enumerate() {
+                        let before = if at == 0 { ": " } else { ", " };
+                        out!(self, "{before}{}", name.as_str());
+                    }
+                }
+                out!(self, "\n");
             }
         }
         if !found {
