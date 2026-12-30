@@ -2699,7 +2699,7 @@ fn sockets_of_the_network_on_their_way() {
     let mut parent = Member::new(near.clone(), PID);
     let pipe = Pipes::create(&mut parent, Flow::Bytes).unwrap();
     let ends = vec![Hold::End(pipe, End::Read)];
-    let (pid, process) = parent.fork(ends, Namespaces::default()).unwrap();
+    let (pid, process) = parent.fork(ends, Namespaces::default(), false).unwrap();
     parent.flush();
     let mut child = Member::new(Near(near.0.clone(), process), pid);
     let group = || near.0.borrow_mut();
