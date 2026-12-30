@@ -7,7 +7,7 @@ use crate::ids;
 use alloc::boxed::Box;
 use alloc::string::String;
 use toren_settings::logs::{Answer, Protected, Request};
-use toren_settings::{ASK_NS, Barrier, Change, NetworkCards, Threads, Value};
+use toren_settings::{ASK_NS, Barrier, Branches, Change, NetworkCards, Threads, Value};
 
 /// How often the settings are read again while a wish waits for the user.
 pub const TICK: core::time::Duration = core::time::Duration::from_secs(1);
@@ -17,6 +17,7 @@ pub const TICK: core::time::Duration = core::time::Duration::from_secs(1);
 pub struct Protections {
     pub threads: Threads,
     pub barrier: Barrier,
+    pub branches: Branches,
     pub cards: NetworkCards,
 }
 
@@ -24,6 +25,7 @@ impl Protections {
     pub const UNKNOWN: Self = Self {
         threads: Threads::Unknown,
         barrier: Barrier::Unknown,
+        branches: Branches::Unknown,
         cards: NetworkCards::Unknown,
     };
 
@@ -32,10 +34,11 @@ impl Protections {
         self.cards != NetworkCards::Unknown
     }
 
-    fn values(self) -> [Value; 3] {
+    fn values(self) -> [Value; 4] {
         [
             Value::Threads(self.threads),
             Value::Barrier(self.barrier),
+            Value::Branches(self.branches),
             Value::NetworkCards(self.cards),
         ]
     }
@@ -57,10 +60,13 @@ impl Protections {
         if self.barrier != saved.barrier {
             ask.barrier = self.barrier;
         }
+        if self.branches != saved.branches {
+            ask.branches = self.branches;
+        }
         if self.cards != saved.cards {
             ask.cards = self.cards;
         }
-        Request::Protection(ask.threads, ask.barrier, ask.cards)
+        Request::Protection(ask.threads, ask.barrier, ask.branches, ask.cards)
     }
 }
 
@@ -137,7 +143,10 @@ impl<W: Worker<Request, Option<Answer>>> Wishes<W> {
         self.next = None;
         self.changes = (
             wanted.cards != saved.cards,
-            (wanted.threads, wanted.barrier) != (saved.threads, saved.barrier),
+            Protections {
+                cards: saved.cards,
+                ..wanted
+            } != saved,
         );
         self.asked = Some((wanted, ASK_NS / 1_000_000_000));
         self.worker.start(wanted.request(saved));

@@ -32,10 +32,24 @@ pub enum Barrier {
     Off,
 }
 
+/// Whose guesses the kernel is kept from following (Spectre v2), on a processor that needs it done at each entry (ADR-0076).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Branches {
+    /// As [`Threads::Unknown`].
+    Unknown,
+    /// Every program's.
+    All,
+    /// Those of Linux and Windows programs, and virtual machines. Toren's own choice.
+    Guard,
+    /// Nobody's.
+    Off,
+}
+
 /// The protections, in the order the user sees them.
-pub const KEYS: [Key; 3] = [
+pub const KEYS: [Key; 4] = [
     Key::SecurityThreads,
     Key::SecurityBarrier,
+    Key::SecurityBranches,
     Key::NetworkCards,
 ];
 
@@ -49,6 +63,9 @@ fn strength(value: Value) -> Option<u8> {
         Value::Threads(Threads::Apart) => 2,
         Value::Threads(Threads::Guard) => 1,
         Value::Threads(Threads::Shared) => 0,
+        Value::Branches(Branches::All) => 2,
+        Value::Branches(Branches::Guard) => 1,
+        Value::Branches(Branches::Off) => 0,
         Value::Barrier(Barrier::On) | Value::NetworkCards(NetworkCards::Shielded) => 1,
         Value::Barrier(Barrier::Off) | Value::NetworkCards(NetworkCards::All) => 0,
         _ => return None,
@@ -183,10 +200,12 @@ mod tests {
     const SHARED: Value = Value::Threads(Threads::Shared);
     const ON: Value = Value::Barrier(Barrier::On);
     const OFF: Value = Value::Barrier(Barrier::Off);
+    const FOREIGN: Value = Value::Branches(Branches::Guard);
+    const OPEN: Value = Value::Branches(Branches::Off);
     const ALL: Value = Value::NetworkCards(NetworkCards::All);
     const SHIELDED: Value = Value::NetworkCards(NetworkCards::Shielded);
 
-    fn saved(values: [Value; 3]) -> Values {
+    fn saved(values: [Value; 4]) -> Values {
         let mut out = defaults();
         for value in values {
             out[value.key() as usize] = value;
@@ -204,18 +223,25 @@ mod tests {
         ];
         for (a, from) in threads.into_iter().enumerate() {
             for (b, to) in threads.into_iter().enumerate() {
-                let from = saved([Value::Threads(from), ON, ALL]);
+                let from = saved([Value::Threads(from), ON, FOREIGN, ALL]);
                 let changes = Changes::between(&from, &[Value::Threads(to)]).unwrap();
                 assert_eq!(changes.is_empty(), a == b);
                 assert_eq!(changes.lower(), b > a);
             }
         }
-        let now = saved([GUARD, ON, SHIELDED]);
-        for (to, lower) in [(OFF, true), (ALL, true), (ON, false), (SHIELDED, false)] {
+        let now = saved([GUARD, ON, FOREIGN, SHIELDED]);
+        for (to, lower) in [
+            (OFF, true),
+            (OPEN, true),
+            (ALL, true),
+            (ON, false),
+            (Value::Branches(Branches::All), false),
+            (SHIELDED, false),
+        ] {
             assert_eq!(Changes::between(&now, &[to]).unwrap().lower(), lower);
         }
         // One weaker choice is enough, also among stronger ones.
-        let now = saved([SHARED, ON, ALL]);
+        let now = saved([SHARED, ON, FOREIGN, ALL]);
         let changes = Changes::between(&now, &[SHIELDED, GUARD, OFF]).unwrap();
         assert!(changes.lower());
         assert!(
@@ -233,7 +259,7 @@ mod tests {
             assert_eq!(strength(unknown[key as usize]), None);
         }
         assert_eq!(Changes::between(&unknown, &[OFF]), Err(Status::Storage));
-        let now = saved([GUARD, ON, ALL]);
+        let now = saved([GUARD, ON, FOREIGN, ALL]);
         for wrong in [
             &[Value::Threads(Threads::Unknown)][..],
             &[OFF, ON],
@@ -245,8 +271,8 @@ mod tests {
 
     #[test]
     fn a_question_survives_the_wire_and_only_the_desktop_answers_it() {
-        let now = saved([GUARD, ON, SHIELDED]);
-        for wanted in [&[][..], &[OFF], &[SHARED, OFF, ALL]] {
+        let now = saved([GUARD, ON, FOREIGN, SHIELDED]);
+        for wanted in [&[][..], &[OFF], &[SHARED, OFF, OPEN, ALL]] {
             let changes = Changes::between(&now, wanted).unwrap();
             let mut buf = [0; BUFFER];
             let len = write_asked(&changes, &mut buf).unwrap();

@@ -12,8 +12,8 @@ use libtoren::{
     wire::{HEADER_SIZE, MAX_MESSAGE},
 };
 use toren_settings::{
-    ASK_NS, Authority, BUFFER, Barrier, Changes, KEYS, Key, MAX_WATCH_NS, Reply, Request, Scope,
-    Status, Threads, Value,
+    ASK_NS, Authority, BUFFER, Barrier, Branches, Changes, KEYS, Key, MAX_WATCH_NS, Reply, Request,
+    Scope, Status, Threads, Value,
 };
 use toren_settings::{MAX_THEMES, ThemeId, ThemeOp, ThemePage, ThemeReport, ThemeResult, Values};
 
@@ -763,6 +763,9 @@ impl Storage {
             Value::Threads(Threads::Shared) => Protection::Shared,
             Value::Barrier(Barrier::On) => Protection::Barrier(true),
             Value::Barrier(Barrier::Off) => Protection::Barrier(false),
+            Value::Branches(Branches::All) => Protection::KernelFromAll,
+            Value::Branches(Branches::Guard) => Protection::KernelFromGuarded,
+            Value::Branches(Branches::Off) => Protection::KernelOpen,
             // The kernel looks at the network cards when it starts.
             _ => return,
         };

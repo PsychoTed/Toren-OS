@@ -6,7 +6,9 @@
 use crate::server::FILE_DEADLINE_NS;
 use libtoren::wire::HEADER_SIZE;
 use libtoren::{Deadline, Endpoint, Message, clock_get};
-use toren_settings::{Barrier, KEYS, Key, Language, NetworkCards, Threads, Value, Values};
+use toren_settings::{
+    Barrier, Branches, KEYS, Key, Language, NetworkCards, Threads, Value, Values,
+};
 
 #[allow(dead_code)] // shared with the partition server
 #[path = "../../block-protocol.rs"]
@@ -59,6 +61,9 @@ impl Boot {
             Value::Threads(Threads::Shared) => Some("shared"),
             Value::Barrier(Barrier::On) => Some("on"),
             Value::Barrier(Barrier::Off) => Some("off"),
+            Value::Branches(Branches::All) => Some("all"),
+            Value::Branches(Branches::Guard) => Some("guard"),
+            Value::Branches(Branches::Off) => Some("off"),
             _ => return false,
         };
         // Not chosen: the file says what the installation gave.
@@ -100,6 +105,7 @@ fn name(key: Key) -> Option<&'static str> {
         Key::NetworkCards => "cards",
         Key::SecurityThreads => "threads",
         Key::SecurityBarrier => "barrier",
+        Key::SecurityBranches => "branches",
         _ => return None,
     })
 }
@@ -115,6 +121,9 @@ fn protection(key: Key, text: &[u8]) -> Value {
         (Key::SecurityThreads, _) => Value::Threads(Threads::Guard),
         (Key::SecurityBarrier, b"off") => Value::Barrier(Barrier::Off),
         (Key::SecurityBarrier, _) => Value::Barrier(Barrier::On),
+        (Key::SecurityBranches, b"all") => Value::Branches(Branches::All),
+        (Key::SecurityBranches, b"off") => Value::Branches(Branches::Off),
+        (Key::SecurityBranches, _) => Value::Branches(Branches::Guard),
         (key, _) => key.default_value(),
     }
 }

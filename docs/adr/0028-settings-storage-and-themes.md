@@ -303,17 +303,21 @@ permission views (ADR-0027), theme sharing, icon sets and fonts, per-workspace t
 ### 8. Protections
 
 *2026-12-29 (John).* Some protections cost speed, or a network card. The user may choose, on the page Security in Settings,
-and sees what each choice costs. They are three keys, kept only in `toren/boot.conf` as `network.cards` is:
+and sees what each choice costs. They are four keys, kept only in `toren/boot.conf` as `network.cards` is:
 
 | Key | In `boot.conf` | Values, the most protection first |
 | --- | --- | --- |
 | `security.threads` | `threads` | `one`, `apart`, `guard`, `shared`: what the two threads of a core may run at the same time. One thread rests; never two programs; a virtual machine, or a program that gave up system calls for good ([ADR-0063](0063-confining-chromiums-processes.md)), as Chromium does for web pages, never beside anything else; anything. `guard` is the default on every processor (John, 2026-12-29) |
 | `security.barrier` | `barrier` | `on`, `off`: IBPB when the processor goes from one program to another |
+| `security.branches` | `branches` | `all`, `guard`, `off`: from whom the kernel is protected against Spectre v2, on a processor that needs it done at each entry ([ADR-0076](0076-foreign-code-is-marked-by-toren.md)). `guard`, the default, means Linux and Windows programs and virtual machines |
 | `network.cards` | `cards` | `shielded`, `all` |
 
-No line, or a value that the kernel does not know, is as if nobody had chosen: `guard`, `on` and `all`. The page asks the kernel which choices matter
+No line, or a value that the kernel does not know, is as if nobody had chosen: `guard`, `on`, `guard` and `all`. The page asks the kernel which choices matter
 on this processor, and for `threads` also if it can do all four (bit 19 of `sys_info`'s security record, [ADR-0075](0075-the-threads-of-a-core.md)). A choice that the
-kernel does not follow is not shown, so the page never promises what is not done.
+kernel does not follow cannot be made, so the page never promises what is not done.
+
+The page also lists every protection against flaws of the processor (John, 2026-12-29), and says of each what the kernel says: this processor needs it and it is on, needs it but it is missing,
+does it itself, or does not have the flaw. Page table isolation (Meltdown) and the clearing of buffers (`VERW`) are in the list without a choice.
 
 **A choice applies at once** (John, 2026-12-29: no needless restarts), except `network.cards`, which the kernel reads only at the start. The service first saves
 the choice and then tells the kernel, with `protection_set` ([ADR-0075](0075-the-threads-of-a-core.md)). If the kernel does not take it, it still applies from the next start.

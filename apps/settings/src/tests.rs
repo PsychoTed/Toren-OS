@@ -18,8 +18,8 @@ use toren_settings::import::{Look, Outcome, Trial};
 use toren_settings::logs::{self, Trouble};
 use toren_settings::reader::Rejection;
 use toren_settings::{
-    Barrier, HardwareClock, Key, NetworkCards, Resolution, Scale, Theme, ThemeId, ThemeResult,
-    Threads, Value, Values, defaults,
+    Barrier, Branches, HardwareClock, Key, NetworkCards, Resolution, Scale, Theme, ThemeId,
+    ThemeResult, Threads, Value, Values, defaults,
 };
 use toren_time::Zone;
 
@@ -1219,10 +1219,9 @@ struct ProtectionPage {
 const NEW: Protections = Protections {
     threads: Threads::Guard,
     barrier: Barrier::On,
+    branches: Branches::Guard,
     cards: NetworkCards::All,
 };
-const LEAVE: (Threads, Barrier, NetworkCards) =
-    (Threads::Unknown, Barrier::Unknown, NetworkCards::Unknown);
 
 impl ProtectionPage {
     fn new(language: &'static str, saved: Option<Protections>, facts: Option<u32>) -> Self {
@@ -1287,6 +1286,12 @@ impl ProtectionPage {
         self.press_at(node.bounds);
     }
 
+    /// The page about one protection.
+    fn open(&mut self, name: &str) {
+        self.click("Protections");
+        self.click(name);
+    }
+
     fn jobs(&self) -> Vec<logs::Request> {
         std::mem::take(&mut self.calls.0.lock().unwrap().0)
     }
@@ -1324,10 +1329,10 @@ impl ProtectionPage {
 }
 
 /// What a wish for only this asks for.
-fn wish(change: impl Fn(&mut (Threads, Barrier, NetworkCards))) -> logs::Request {
-    let mut wish = LEAVE;
+fn wish(change: impl Fn(&mut Protections)) -> logs::Request {
+    let mut wish = Protections::UNKNOWN;
     change(&mut wish);
-    logs::Request::Protection(wish.0, wish.1, wish.2)
+    logs::Request::Protection(wish.threads, wish.barrier, wish.branches, wish.cards)
 }
 
 const SAVED: &str = "Saved. It applies now.";
@@ -1347,7 +1352,7 @@ fn the_network_switch_shows_what_is_saved() {
     page.press();
     // A second press meanwhile does not ask again.
     page.press();
-    let ask = |cards| [wish(|wish| wish.2 = cards)];
+    let ask = |cards| [wish(|wish| wish.cards = cards)];
     assert_eq!(page.jobs(), ask(NetworkCards::Shielded));
     page.save(shielded);
     assert_eq!(page.answer(Some(Answer::Protection(Protected::Saved))), "");
@@ -1408,7 +1413,14 @@ const LEAKS: u32 = security::BOTH_THREADS_WORK
     | security::THREADS_LEAK
     | security::CAN_KEEP_APART
     | security::HAS_BARRIER
-    | security::MELTDOWN;
+    | security::MELTDOWN
+    | security::HIDDEN
+    | security::EACH_ENTRY << security::BRANCHES
+    | 2 << security::BRANCHES_WHO
+    | security::CLEARED << security::BUFFERS;
+/// A newer one: it shields the kernel itself, and leaves no traces.
+const NEWER: u32 =
+    TWO_THREADS | security::ITSELF << security::BRANCHES | security::NO_TRACES << security::BUFFERS;
 
 #[test]
 fn a_kernel_that_cannot_keep_programs_apart_is_not_said_to() {
@@ -1416,8 +1428,9 @@ fn a_kernel_that_cannot_keep_programs_apart_is_not_said_to() {
     for (facts, offered) in [(threads, false), (threads | security::CAN_KEEP_APART, true)] {
         let mut page = ProtectionPage::security(facts);
         assert_eq!(page.says("Fast"), offered);
-        page.click("Own choices");
+        page.open("Two threads");
         assert_eq!(page.says("Kept apart"), offered);
+        page.click("Back");
         page.click("Back");
         page.click("Not protected yet");
         // The recommended level lets ordinary programs share a core.
@@ -1450,8 +1463,11 @@ fn a_level_sets_every_choice_and_less_protection_waits_for_the_user() {
         page.click("Fast");
         page.click("Save");
         let asked = wish(|wish| {
-            wish.0 = Threads::Shared;
-            wish.1 = Barrier::Off;
+            wish.threads = Threads::Shared;
+            wish.barrier = Barrier::Off;
+            if facts == LEAKS {
+                wish.branches = Branches::Off;
+            }
         });
         assert_eq!(page.jobs(), [asked]);
         let status = page.answer(Some(Answer::Protection(Protected::Asks)));
@@ -1464,18 +1480,29 @@ fn a_level_sets_every_choice_and_less_protection_waits_for_the_user() {
         assert!(page.says("This is more protection."));
         page.click("Save");
         let locked = wish(|wish| {
-            wish.0 = Threads::One;
-            wish.2 = NetworkCards::Shielded;
+            wish.threads = Threads::One;
+            if facts == LEAKS {
+                wish.branches = Branches::All;
+            }
+            wish.cards = NetworkCards::Shielded;
         });
         assert_eq!(page.jobs(), [locked]);
         page.save(Protections {
             threads: Threads::One,
             barrier: Barrier::On,
+            branches: if facts == LEAKS {
+                Branches::All
+            } else {
+                Branches::Guard
+            },
             cards: NetworkCards::Shielded,
         });
         page.answer(Some(Answer::Protection(Protected::Saved)));
         assert_eq!(page.jobs(), [logs::Request::Security]);
-        let one = facts & !(security::BOTH_THREADS_WORK | security::GUARDED);
+        let mut one = facts & !(security::BOTH_THREADS_WORK | security::GUARDED);
+        if facts == LEAKS {
+            one = one & !(3 << security::BRANCHES_WHO) | 1 << security::BRANCHES_WHO;
+        }
         let status = page.answer(Some(Answer::Security(Some(
             one | security::ONE_THREAD_WORKS,
         ))));
@@ -1509,7 +1536,7 @@ fn what_is_saved_applies_now_only_if_the_kernel_says_so() {
             holds & !security::BARRIER_USED,
         ] {
             let mut page = ProtectionPage::security(guard);
-            page.click("Own choices");
+            page.open("Two threads");
             page.click(name);
             page.click("Save");
             page.jobs();
@@ -1531,10 +1558,9 @@ fn choices_of_the_users_own_show_what_the_processor_does() {
     // The middle way is Toren's own choice, also on a processor that leaks between threads.
     for (facts, leaks) in [(TWO_THREADS, false), (LEAKS, true)] {
         let mut page = ProtectionPage::security(facts);
-        page.click("Own choices");
+        page.open("Two threads");
         assert_eq!(page.chosen(), ["Balanced"]);
         assert_eq!(page.says("and from the system"), leaks);
-        assert!(page.switch().name.starts_with("Barrier"));
         page.click("Balanced");
         assert!(!page.says("Undo"), "the same is no change");
         for (other, less) in [
@@ -1548,8 +1574,11 @@ fn choices_of_the_users_own_show_what_the_processor_does() {
         }
         page.click("Balanced");
         assert!(!page.says("Undo"));
+        page.click("Back");
+        page.click("Barrier");
         page.press();
         assert_eq!(page.switch().checked, Some(false));
+        page.click("Back");
         page.click("Back");
         assert!(page.chosen().is_empty() && page.says("Choices of your own."));
         page.click("Recommended");
@@ -1558,24 +1587,124 @@ fn choices_of_the_users_own_show_what_the_processor_does() {
 }
 
 #[test]
-fn only_what_matters_on_this_computer_shows() {
+fn the_shield_of_the_system_is_a_choice_where_it_costs_speed() {
+    use logs::{Answer, Protected};
+    let shield = "Shield the system";
+    let mut page = ProtectionPage::security(LEAKS);
+    page.open(shield);
+    assert_eq!(page.chosen(), ["From foreign programs"]);
+    page.click("From all");
+    assert!(page.says("This is more protection."));
+    page.click("Off");
+    assert!(page.says("This is less protection."));
+    // Without the barrier the kernel shields itself from all programs.
+    page.click("From foreign");
+    page.click("Back");
+    page.click("Barrier");
+    page.press();
+    page.click("Back");
+    page.click(shield);
+    assert!(page.says("this shields from all programs"));
+    page.click("Undo");
+
+    let off = LEAKS | 3 << security::BRANCHES_WHO;
+    for (facts, says) in [(LEAKS, SAVED_LATER), (off, SAVED)] {
+        let mut page = ProtectionPage::security(LEAKS);
+        page.open(shield);
+        page.click("Off");
+        page.click("Save");
+        assert_eq!(page.jobs(), [wish(|wish| wish.branches = Branches::Off)]);
+        page.save(Protections {
+            branches: Branches::Off,
+            ..NEW
+        });
+        page.answer(Some(Answer::Protection(Protected::Saved)));
+        assert_eq!(page.answer(Some(Answer::Security(Some(facts)))), says);
+        let later = says == SAVED_LATER;
+        assert_eq!(page.says("Chosen, and applies from the next start"), later);
+        page.click("Back");
+        page.click("Back");
+        page.click("Not protected yet");
+        assert_eq!(page.says("is off or missing"), !later);
+    }
+
+    for (facts, says) in [
+        (NEWER, "Done by the processor itself"),
+        (
+            security::NOTHING << security::BRANCHES,
+            "This processor has nothing for it",
+        ),
+        (0, "Toren cannot tell"),
+    ] {
+        let mut page = ProtectionPage::security(facts);
+        page.open(shield);
+        assert!(page.says(says), "{says}");
+        assert!(page.chosen().is_empty() && !page.says("From all programs"));
+    }
+}
+
+#[test]
+fn each_protection_says_if_the_processor_needs_it() {
+    let needed = "Needed by this processor, and on";
+    let unneeded = "This processor does not have the flaw";
+    let lacking = "Needed by this processor, but missing";
+    let left = NEWER | security::LEFT << security::BUFFERS;
+    for (facts, meltdown, buffers) in [
+        (LEAKS, needed, needed),
+        (NEWER, unneeded, unneeded),
+        (left, unneeded, lacking),
+        (LEAKS & !security::HIDDEN, lacking, needed),
+    ] {
+        let mut page = ProtectionPage::security(facts);
+        page.click("Protections");
+        for (name, says) in [("Hide the system", meltdown), ("Clear traces", buffers)] {
+            page.click(name);
+            assert!(page.says(says), "{facts:x} {name}");
+            // Nothing can turn these off.
+            assert!(page.ui.semantics().iter().all(|n| n.checked.is_none()));
+            page.click("Back");
+        }
+        page.click("Back");
+        page.click("Not protected yet");
+        let open = [meltdown, buffers].contains(&lacking);
+        assert_eq!(page.says("is off or missing"), open);
+    }
+}
+
+#[test]
+fn a_toren_that_is_not_installed_shows_what_the_kernel_does() {
+    let mut page = ProtectionPage::new("en", Some(Protections::UNKNOWN), Some(LEAKS));
+    page.open("Two threads");
+    assert!(page.says("Balanced") && page.says("cannot be saved here"));
+    assert!(page.chosen().is_empty());
+    page.click("Back");
+    page.click("Shield the system");
+    assert!(page.says("From foreign programs") && page.chosen().is_empty());
+    page.click("Back");
+    page.click("Hide the system");
+    assert!(!page.says("cannot be saved here"));
+}
+
+#[test]
+fn only_what_matters_on_this_computer_can_be_chosen() {
     // A kernel or a processor without these choices: only the network card is left, which costs no speed.
     let mut page = ProtectionPage::security(0);
     assert!(!page.says("Fast"));
-    page.click("Own choices");
+    page.click("Protections");
+    for name in ["Two threads", "Barrier", "Shield the system"] {
+        page.click(name);
+        assert!(page.chosen().is_empty());
+        assert!(page.ui.semantics().iter().all(|n| n.checked.is_none()));
+        page.click("Back");
+    }
+    page.click("Network cards");
     assert!(page.switch().name.starts_with("Use a network card"));
-    assert!(page.chosen().is_empty());
     page.click("Back");
-    page.click("Always on");
-    assert!(!page.says("Meltdown"));
     page.click("Back");
     page.click("Not protected yet");
     assert!(page.says("Two threads in one core"));
 
     let mut page = ProtectionPage::security(LEAKS);
-    page.click("Always on");
-    assert!(page.says("Meltdown"));
-    page.click("Back");
     page.click("Not protected yet");
     // Programs share a core at the recommended level, but not where the user has all but one thread rest.
     assert!(page.says("Two threads in one core"));
@@ -1610,28 +1739,39 @@ fn the_protection_pages_fit_in_every_language() {
         let saved = Some(Protections::UNKNOWN);
         fits(&ProtectionPage::new(language, saved, None), language);
         fits(&ProtectionPage::new(language, saved, Some(LEAKS)), language);
-        for facts in [0, TWO_THREADS, LEAKS] {
-            let mut page = ProtectionPage::new(language, Some(NEW), Some(facts));
+        let gone = NEWER & !security::BOTH_THREADS_WORK | security::LEFT << security::BUFFERS;
+        let unknown = ProtectionPage::new(language, saved, Some(LEAKS));
+        let nothing = security::NOTHING << security::BRANCHES | security::LEFT << security::BUFFERS;
+        let mut pages: Vec<_> = [0, TWO_THREADS, LEAKS, NEWER, gone, nothing]
+            .into_iter()
+            .map(|facts| ProtectionPage::new(language, Some(NEW), Some(facts)))
+            .collect();
+        pages.push(unknown);
+        for page in &mut pages {
+            fits(page, language);
+            let press = |page: &mut ProtectionPage, at: usize| {
+                let at = buttons(&page.ui)[at].bounds;
+                page.press_at(at);
+                fits(page, language);
+            };
             // Each level, then each part of the page with a choice that is not saved.
-            let levels = if facts == 0 { 2 } else { 3 };
-            for level in (0..levels).rev() {
-                let at = buttons(&page.ui)[level].bounds;
-                page.press_at(at);
-                fits(&page, language);
+            let levels = buttons(&page.ui).len() - 3;
+            for level in (0..levels.min(3)).rev() {
+                press(page, level);
             }
-            for part in 0..3 {
-                let at = buttons(&page.ui)[levels + part].bounds;
-                page.press_at(at);
-                fits(&page, language);
-                if part == 0 && facts != 0 {
-                    for mode in 1..4 {
-                        let at = buttons(&page.ui)[mode].bounds;
-                        page.press_at(at);
-                        fits(&page, language);
-                    }
+            for part in 1..3 {
+                press(page, levels + part);
+                press(page, 0);
+            }
+            press(page, levels);
+            for guard in 1..7 {
+                press(page, guard);
+                // Its own buttons and box. `Undo` and `Save` come last.
+                let modes = buttons(&page.ui).len().saturating_sub(3);
+                for mode in 1..=modes {
+                    press(page, mode);
                 }
-                let at = buttons(&page.ui)[0].bounds;
-                page.press_at(at);
+                press(page, 0);
             }
         }
     }

@@ -274,6 +274,10 @@ def allow_less(pc):
     pc.type("security")
     pc.wait(rb"one works, the other rests")
     pc.wait(PROMPT)
+    # QEMU's processor has nothing against Spectre v2, so the kernel does not take this one, and it is only saved.
+    pc.type("settings set security.branches all")
+    pc.wait(rb"boot setting branches is now all")
+    pc.wait(PROMPT)
     say("ok: more protection holds without a restart")
     saved = rb"boot setting threads is now guard"
     pc.type("settings set security.threads guard")
@@ -288,11 +292,12 @@ def allow_less(pc):
     time.sleep(3)  # Until it is known what is asked, a letter could be a shortcut key.
     if saved in pc.text():
         raise SystemExit("FAIL less protection was saved before anybody allowed it")
+    before = len(pc.text())
     pc.type(PASSWORD)
     pc.wait(rb"settings-server: the user allowed less protection", 90)
     pc.wait(saved)
     time.sleep(2)
-    if rb"does not hold now" in pc.text():
+    if rb"does not hold now" in pc.text()[before:]:
         raise SystemExit("FAIL the kernel did not take the choice")
     say("ok: less protection is saved after the password behind Ctrl+Alt+Del, and not before")
 

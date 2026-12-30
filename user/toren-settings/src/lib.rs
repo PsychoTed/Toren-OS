@@ -82,6 +82,7 @@ pub enum Key {
     SoundMuted = 47,
     SecurityThreads = 48,
     SecurityBarrier = 49,
+    SecurityBranches = 50,
 }
 
 /// A movable desktop component (ADR-0028 section 6).
@@ -349,6 +350,7 @@ pub enum Value {
     NetworkCards(NetworkCards),
     Threads(Threads),
     Barrier(Barrier),
+    Branches(Branches),
     /// `sound.volume`, in percent: how loud sound is after a start (docs/SOUND.md).
     SoundVolume(u8),
     /// `sound.muted`: whether it is off after a start.
@@ -480,7 +482,7 @@ pub fn auto_scale(width: u32, height: u32, (width_cm, height_cm): (u8, u8)) -> u
 }
 
 impl Key {
-    pub const ALL: [Self; 50] = [
+    pub const ALL: [Self; 51] = [
         Self::Language,
         Self::Theme,
         Self::LayoutLocked,
@@ -531,6 +533,7 @@ impl Key {
         Self::SoundMuted,
         Self::SecurityThreads,
         Self::SecurityBarrier,
+        Self::SecurityBranches,
     ];
 
     /// The component whose placement this key stores.
@@ -556,6 +559,7 @@ impl Key {
             Self::NetworkCards => "network.cards",
             Self::SecurityThreads => "security.threads",
             Self::SecurityBarrier => "security.barrier",
+            Self::SecurityBranches => "security.branches",
             Self::SoundVolume => "sound.volume",
             Self::SoundMuted => "sound.muted",
             Self::Keymap => "input.keymap",
@@ -632,6 +636,7 @@ impl Key {
             | Self::NetworkCards
             | Self::SecurityThreads
             | Self::SecurityBarrier
+            | Self::SecurityBranches
             | Self::Keymap => Scope::System,
             Self::LayoutLocked
             | Self::ClockPosition
@@ -658,6 +663,7 @@ impl Key {
             Self::NetworkCards => Value::NetworkCards(NetworkCards::Unknown),
             Self::SecurityThreads => Value::Threads(Threads::Unknown),
             Self::SecurityBarrier => Value::Barrier(Barrier::Unknown),
+            Self::SecurityBranches => Value::Branches(Branches::Unknown),
             Self::SoundVolume => Value::SoundVolume(60),
             Self::SoundMuted => Value::SoundMuted(false),
             Self::DockPins => Value::DockPins(Pins::DEFAULT),
@@ -705,6 +711,10 @@ impl Key {
             (Self::SecurityBarrier, 0) => Value::Barrier(Barrier::Unknown),
             (Self::SecurityBarrier, 1) => Value::Barrier(Barrier::On),
             (Self::SecurityBarrier, 2) => Value::Barrier(Barrier::Off),
+            (Self::SecurityBranches, 0) => Value::Branches(Branches::Unknown),
+            (Self::SecurityBranches, 1) => Value::Branches(Branches::All),
+            (Self::SecurityBranches, 2) => Value::Branches(Branches::Guard),
+            (Self::SecurityBranches, 3) => Value::Branches(Branches::Off),
             (Self::SoundVolume, 0..=100) => Value::SoundVolume(raw as u8),
             (Self::SoundMuted, 0 | 1) => Value::SoundMuted(raw == 1),
             (key, _) if key.component().is_some() => {
@@ -751,6 +761,9 @@ impl Key {
             (Self::SecurityThreads, "shared") => 4,
             (Self::SecurityBarrier, "on") => 1,
             (Self::SecurityBarrier, "off") => 2,
+            (Self::SecurityBranches, "all") => 1,
+            (Self::SecurityBranches, "guard") => 2,
+            (Self::SecurityBranches, "off") => 3,
             (key, position) if key.component().is_some() => Placement::parse(position)?.raw(),
             (Self::ClockLook, "panel") => 0,
             (Self::ClockLook, "transparent") => 1,
@@ -782,6 +795,7 @@ impl Value {
             Self::NetworkCards(_) => Key::NetworkCards,
             Self::Threads(_) => Key::SecurityThreads,
             Self::Barrier(_) => Key::SecurityBarrier,
+            Self::Branches(_) => Key::SecurityBranches,
             Self::SoundVolume(_) => Key::SoundVolume,
             Self::SoundMuted(_) => Key::SoundMuted,
             Self::Keymap(_) => Key::Keymap,
@@ -807,6 +821,7 @@ impl Value {
             Self::NetworkCards(cards) => cards as u32,
             Self::Threads(threads) => threads as u32,
             Self::Barrier(barrier) => barrier as u32,
+            Self::Branches(who) => who as u32,
             Self::SoundVolume(percent) => percent.into(),
             Self::Keymap(map) => map as u32,
             Self::DockPins(_) => unreachable!("text setting"),
@@ -842,15 +857,18 @@ impl fmt::Display for Value {
             Self::NetworkCards(NetworkCards::Unknown) => text.write_str("unknown"),
             Self::NetworkCards(NetworkCards::All) => text.write_str("all"),
             Self::NetworkCards(NetworkCards::Shielded) => text.write_str("shielded"),
-            Self::Threads(Threads::Unknown) | Self::Barrier(Barrier::Unknown) => {
-                text.write_str("unknown")
-            }
+            Self::Threads(Threads::Unknown)
+            | Self::Barrier(Barrier::Unknown)
+            | Self::Branches(Branches::Unknown) => text.write_str("unknown"),
             Self::Threads(Threads::Guard) => text.write_str("guard"),
             Self::Threads(Threads::One) => text.write_str("one"),
             Self::Threads(Threads::Apart) => text.write_str("apart"),
             Self::Threads(Threads::Shared) => text.write_str("shared"),
             Self::Barrier(Barrier::On) => text.write_str("on"),
             Self::Barrier(Barrier::Off) => text.write_str("off"),
+            Self::Branches(Branches::All) => text.write_str("all"),
+            Self::Branches(Branches::Guard) => text.write_str("guard"),
+            Self::Branches(Branches::Off) => text.write_str("off"),
             Self::SoundVolume(percent) => percent.fmt(text),
             Self::DockPins(pins) => pins.fmt(text),
             Self::RepeatDelay(value) | Self::MenuHoverDelay(value) => value.fmt(text),
