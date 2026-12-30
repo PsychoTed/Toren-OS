@@ -754,8 +754,8 @@ Wine's parts for .NET Framework and for web pages inside programs (Mono and Geck
 programs that need it do not run.
 
 **From Files.** A double click on a `.exe` or `.msi` asks whether it may start, and then Wine starts it, also when Wine runs already ([ADR-0045](adr/0045-the-file-managers-access-to-the-home-folder.md), section 8).
-Each program has a `C:` of its own, in `/user/apps/windows/<id>/`, and sees nothing of the user's or of other programs'. Wine makes the first one, which takes about a minute,
-for the first program, and the next one ahead of time, when no Windows program runs any more. A new program takes the one that is ready and copies nothing
+Each program has a `C:` of its own, in `/user/apps/windows/<id>/`, and sees nothing of the user's or of other programs'. Wine makes them ahead of time, which takes about a minute: the
+first one 20 seconds after the desktop has started, and the next when no Windows program runs any more. A new program takes the one that is ready and copies nothing
 (`user/linux-runtime/src/wine.rs`, `user/shell/src/target/wine.rs`). When Wine gets a new version, a `C:` is updated the next
 time its program starts. A program gets a copy of its one file, so one that needs other files from its folder does not work from there. Ordinary installers are one file.
 Wine only waits some seconds for its own desktop, and on a slow or busy computer a program would then go on without a window. So Toren starts that desktop first and waits for it, and
