@@ -36,14 +36,32 @@ fn slot_part(slot: Slot) -> u32 {
     [PART_SLOT_A, PART_SLOT_B][slot.index()]
 }
 
-/// Would the system have room in `slot`? Writes nothing.
-pub fn check_slot(block: Handle, slot: Slot, images: &Images) -> Result<(), &'static str> {
+/// Would the system have room in `slot`, and could it start there? Writes nothing.
+pub fn check_slot(
+    block: Handle,
+    slot: Slot,
+    images: &Images,
+    start: u8,
+) -> Result<(), &'static str> {
+    images.system.starts_from(start)?;
     fits(&open(block, slot_part(slot))?, &images.system, SPARE)
 }
 
-/// Write the system into `slot`. Until the last block is written nothing can start it.
-pub fn write_slot(block: Handle, slot: Slot, images: &Images) -> Result<(), &'static str> {
-    write_system(&mut open(block, slot_part(slot))?, &images.system, None)
+/// Write the system into `slot`, on a disk whose start partition has the number `start`. Until the
+/// last block is written nothing can start it.
+pub fn write_slot(
+    block: Handle,
+    slot: Slot,
+    images: &Images,
+    start: u8,
+) -> Result<(), &'static str> {
+    let named = images.system.starts_from(start)?;
+    write_system(
+        &mut open(block, slot_part(slot))?,
+        &images.system,
+        None,
+        &named,
+    )
 }
 
 /// Make `slot` one that nothing can start.

@@ -125,10 +125,11 @@ endif
 # Keep only module entries for wallpaper assets, the driver VM and the apps if they are actually packaged.
 # An installed disk takes language and keyboard layout from toren/boot.conf (ADR-0028), which
 # the installer writes: the default entries leave them off the boot line, which would win. The file
-# lies in the disk's first partition, the selector, and not in the system slot (ADR-0058).
+# lies in the selector, and not in the system slot (ADR-0058). That is the disk's partition 1, unless Toren was
+# installed beside other partitions: then the installer writes the number, in the three digits it has here.
 # With Secure Boot, Limine refuses a file that is written on the machine: boot/selector hands it over (docs/BOOT.md).
 boot_conf_config = sed -e 's/^\(    cmdline:.*\)lang=en keymap=us */\1/' -e '/^    cmdline: *$$/d' \
-	$(if $(SECURE_BOOT_KEY),,-e '/^    path: boot():\/boot\/kernel$$/a\    module_path: boot(1):/toren/boot.conf')
+	$(if $(SECURE_BOOT_KEY),,-e '/^    path: boot():\/boot\/kernel$$/a\    module_path: boot(001):/toren/boot.conf')
 # Expand the `# apps` line of every boot entry into one module per app manifest.
 apps_config = awk -v apps="$(APP_PROGRAMS) $(APP_SERVICES)" '/^    \# apps: /{ n = split(apps, a, " "); \
 	for (i = 1; i <= n; i++) print "    module_path: boot():/boot/user/" a[i]; next } 1'

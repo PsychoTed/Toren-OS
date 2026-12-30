@@ -171,6 +171,8 @@ class Machine:
     def choose(self, iso_entries, entry):
         """Press down to `entry` in the boot menu, and Enter."""
         self.wait(re.escape(entry).encode(), 60)
+        # The menu takes no keys before it is drawn, and this line is its last.
+        self.wait(rb"Booting automatically", 60)
         for _ in range(iso_entries.index(entry)):
             self.key("down")
         self.key("ret")
@@ -203,16 +205,17 @@ def menu(iso, out):
     return conf.read_text()
 
 
-def install(pc, has_apps):
+def install(pc, has_apps, size=""):
+    """Install encrypted, with the first choice everywhere, and `size` GiB if it asks."""
     pc.wait(PROMPT, 150)
     pc.type("install")
     code = pc.wait(rb"type this code[^\n]*\n\s*install ([A-Z2-9]{4})\n")[1].decode()
     pc.wait(PROMPT)
     pc.type(f"install {code}")
-    pc.wait(rb"\(Enter: 1\): ")
-    pc.type("")
+    # Where to put it, how much, encrypted or not: what is asked depends on the disk.
+    while (found := pc.wait(rb"Enter: (1|all)\): |Your recovery key"))[1]:
+        pc.type(size if found[1] == b"all" else "")
     # The grid of 24 numbered words, up to what the installer says of them.
-    pc.wait(rb"Your recovery key")
     grid = pc.wait(rb"(?s)(.*?)Write these 24 words")[1]
     words = {int(n): word.decode() for n, word in re.findall(rb"\b(\d+)\.? +([a-z]+)", grid)}
     if sorted(words) != list(range(1, 25)):
@@ -222,7 +225,7 @@ def install(pc, has_apps):
     pc.type("")
     asked = 0
     while True:
-        found = pc.wait(rb"Word (\d+): |Press Enter\.\n|New password: |Again: |Type weak|installer: done\.|FAIL|WARNING", 3600 if has_apps else 180)
+        found = pc.wait(rb"Word (\d+): |Press Enter\.\n|New password: |Again: |Type weak|Type the code (?=[A-Z2-9]{4} to begin)|installer: done\.|FAIL|WARNING", 3600 if has_apps else 180)
         if found[1]:
             asked += 1
             pc.type(words[int(found[1])])
@@ -232,6 +235,9 @@ def install(pc, has_apps):
             pc.type(PASSWORD)
         elif found[0] == b"Type weak":
             pc.type("weak")
+        elif found[0] == b"Type the code ":
+            pc.wait(rb"nothing is written\): ")
+            pc.type(code)
         else:
             break
     if found[0] != b"installer: done." or asked < 4:

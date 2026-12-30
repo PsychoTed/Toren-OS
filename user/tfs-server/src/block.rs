@@ -132,6 +132,16 @@ impl BlockClient {
         self.call(op, &[], None, &mut []).map(|_| ())
     }
 
+    /// The number of the start partition, from the slot endpoint.
+    #[allow(dead_code)] // only `updater` asks
+    pub fn start_partition(&mut self) -> Result<u8, u32> {
+        let mut reply = [0u8; 4];
+        let len = self.call(blockproto::START, &[], None, &mut reply)?;
+        u32_at(&reply[..len], 0)
+            .and_then(|number| u8::try_from(number).ok())
+            .ok_or(blockproto::ERR_MALFORMED)
+    }
+
     fn transfer(&mut self, op: u32, block: u64, count: u64) -> Result<(), IoError> {
         let mut payload = [0u8; 16];
         payload[..8].copy_from_slice(&block.to_le_bytes());

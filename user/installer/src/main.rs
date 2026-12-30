@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! `installer`: puts Toren OS on a disk (docs/INSTALLER.md, mode A: whole disk). The kernel
+//! `installer`: puts Toren OS on a disk (docs/INSTALLER.md; mode A: whole disk, mode B: beside other
+//! systems, `target/place.rs`). The kernel
 //! starts it for the shell's `install` command, and gives it the disk driver's `block`
 //! endpoint only when booted from the "Install Toren OS" boot entry (the driver then runs in
 //! install mode). Without that capability it explains how to get there and exits.
@@ -95,45 +96,6 @@ mod lock;
 #[allow(dead_code)] // shared with the package service
 mod disk;
 
-/// The typed confirmation matches `expected` (the code): ASCII case and every space ignored.
-/// An empty `expected` never matches.
-#[cfg_attr(not(target_os = "none"), allow(dead_code))]
-fn confirmed(typed: &str, expected: &str) -> bool {
-    fn squash(s: &str) -> impl Iterator<Item = char> + '_ {
-        s.chars()
-            .filter(|c| !c.is_whitespace())
-            .map(|c| c.to_ascii_lowercase())
-    }
-    squash(expected).next().is_some() && squash(typed).eq(squash(expected))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::confirmed;
-
-    #[test]
-    fn confirmation_ignores_case_and_spaces_only() {
-        assert!(confirmed("k7pq", "K7PQ"));
-        assert!(confirmed(" k 7 P q ", "K7PQ"));
-        assert!(!confirmed("K7P", "K7PQ"));
-        assert!(!confirmed("K7PQK7PQ", "K7PQ"));
-        assert!(confirmed("qemu harddisk", "QEMU HARDDISK"));
-        assert!(confirmed(
-            "  SanDisk SD8SBAT128G1002 ",
-            "SanDisk SD8SBAT128G1002"
-        ));
-        assert!(confirmed(
-            "sandisksd8sbat128g1002",
-            "SanDisk SD8SBAT128G1002"
-        ));
-        assert!(!confirmed("SanDisk", "SanDisk SD8SBAT128G1002"));
-        assert!(!confirmed("QEMU HARDDISK2", "QEMU HARDDISK"));
-        assert!(!confirmed("yes", "QEMU HARDDISK"));
-        assert!(!confirmed("", ""));
-        assert!(!confirmed("   ", " "));
-    }
-}
-
 #[cfg(target_os = "none")]
 mod target {
     use crate::ask::{self, Console, Protection, Secrets, Stop};
@@ -141,11 +103,12 @@ mod target {
     use crate::blockproto::{
         self, D_COUNT, D_DRIVER, D_MODEL, D_SECTOR_SIZE, D_SECTORS, D_STATUS, D_TABLE, D_TOTAL,
         D_UPDATE, DESCRIBE_HEADER, ERASE, PART_ESP, PART_OLD_ESP, PART_SLOT_A, PART_SLOT_B,
-        PART_TOREN, R_FIRST, R_LAST, R_MBR_TYPE, R_NUMBER, R_TYPE, RECORD, TABLE,
+        PART_TOREN, R_FIRST, R_LAST, R_MBR_TYPE, R_NAME, R_NUMBER, R_TYPE, RECORD, TABLE,
     };
-    use crate::boot_slots::{Menu, Other, SECTOR, Slot};
+    use crate::boot_slots::{Menu, Other, SECTOR, Slot, USUAL_NUMBERS};
     use crate::gpt;
     use crate::image::{BLOCK, Image};
+    use crate::secrets::confirmed;
     use crate::service::{self, NewKeys, Service};
     use crate::settings::Settings;
     use crate::together::WritesTogether;
@@ -251,6 +214,7 @@ mod target {
 
     // After `say!`, which it uses.
     mod apps;
+    mod place;
     mod update;
     mod write;
 
@@ -424,6 +388,24 @@ mod target {
             .map_or(0, u32::from_le_bytes)
     }
 
+    /// The name in a partition's entry (UTF-16). Anyone may have written it, so nothing in it can
+    /// control the screen.
+    fn partition_name(name: &[u8]) -> String {
+        let units = name
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&u| u16::from_le_bytes(u));
+        char::decode_utf16(units.take_while(|&u| u != 0))
+            .map(|c| match c {
+                Ok(c) if c.is_alphanumeric() || c == ' ' || c.is_ascii_graphic() => c,
+                _ => '?',
+            })
+            .collect::<String>()
+            .trim()
+            .into()
+    }
+
     /// `DESCRIBE`; with `list`, print the disk and its partitions.
     fn describe(block: Handle, list: bool) -> Result<Disk, u32> {
         let mut out = vec![0u8; MAX_MESSAGE];
@@ -483,6 +465,10 @@ mod target {
             let sectors = (u64_at(r, R_LAST) + 1).saturating_sub(u64_at(r, R_FIRST));
             say!("    {}: {name}, ", u32_at(r, R_NUMBER));
             size(sectors.saturating_mul(disk.sector_size));
+            let label = partition_name(&r[R_NAME..R_NAME + 72]);
+            if !label.is_empty() {
+                say!(" \"{label}\"");
+            }
             say!("\n");
         }
         if count < disk.partitions as usize {
@@ -497,14 +483,22 @@ mod target {
     }
 
     /// A size in MiB or GiB with one decimal.
-    fn size(bytes: u64) {
-        const MIB: u64 = 1 << 20;
-        if bytes >= 1 << 30 {
-            let tenths = bytes / ((1 << 30) / 10);
-            say!("{}.{} GiB", tenths / 10, tenths % 10);
-        } else {
-            say!("{} MiB", bytes / MIB);
+    struct Size(u64);
+
+    impl core::fmt::Display for Size {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            const MIB: u64 = 1 << 20;
+            if self.0 >= 1 << 30 {
+                let tenths = self.0 / ((1 << 30) / 10);
+                write!(f, "{}.{} GiB", tenths / 10, tenths % 10)
+            } else {
+                write!(f, "{} MiB", self.0 / MIB)
+            }
         }
+    }
+
+    fn size(bytes: u64) {
+        say!("{}", Size(bytes));
     }
 
     fn encryption_note() {
@@ -551,6 +545,17 @@ mod target {
             return 1;
         };
         let stick = STICK.load(core::sync::atomic::Ordering::Acquire);
+        // The stick has only the ISO on it.
+        let space = match place::look(block, stick || disk.partitions == 0) {
+            Ok(space) => space,
+            Err(why) => {
+                say!("installer: FAIL {why}: nothing written\n");
+                return 1;
+            }
+        };
+        if space == place::Space::Finish {
+            return place::finish_cut_off(block, &disk, expected, typed);
+        }
         if typed.is_empty() {
             if stick {
                 say!(
@@ -559,6 +564,11 @@ mod target {
                      To install Toren from this stick again later, write the ISO to it again.\n"
                 );
             }
+            if let place::Space::Room(room) = &space {
+                room.explain(&disk, expected);
+                return 0;
+            }
+            place::explain_no_room(&space);
             say!("\nInstalling erases the WHOLE disk: ");
             if disk.partitions > 0 {
                 say!(
@@ -578,6 +588,11 @@ mod target {
             say!(", Toren TFS partition ");
             sized(layout.toren);
             say!("\n");
+            if !stick && place::worth_asking(&disk, layout.esp.0, layout.toren.1) {
+                say!(
+                    "After the code you can give Toren a part of the disk and leave the rest free.\n"
+                );
+            }
             encryption_note();
             say!("To erase {} (", disk.name());
             size(disk.bytes());
@@ -586,7 +601,7 @@ mod target {
             );
             return 0;
         }
-        if !crate::confirmed(typed, expected) {
+        if !confirmed(typed, expected) {
             say!(
                 "installer: \"{typed}\" is not the code that `install` shows: nothing was written\n"
             );
@@ -630,15 +645,20 @@ mod target {
             }
         };
         let card = CARD.load(core::sync::atomic::Ordering::Acquire);
-        let answers = match card {
-            0 => Ok(true),
-            _ => ask::use_network_card(&console, card == 2),
-        }
-        .and_then(|used| Ok((used, ask::ask_install(&console, &mut HardwareEntropy)?)));
-        let protection = match answers {
-            Ok((used, protection)) => {
+        let answers = || {
+            let place = place::ask(&console, &disk, &space, &layout, stick)?;
+            let used = card == 0 || ask::use_network_card(&console, card == 2)?;
+            let protection = ask::ask_install(&console, &mut HardwareEntropy)?;
+            if place.asked {
+                let encrypted = matches!(protection, Protection::Encrypted(_));
+                ask::confirm_plan(&console, &place.plan(&disk, encrypted), expected)?;
+            }
+            Ok((place, used, protection))
+        };
+        let (place, protection) = match answers() {
+            Ok((place, used, protection)) => {
                 ONLY_SHIELDED.store(!used, core::sync::atomic::Ordering::Release);
-                protection
+                (place, protection)
             }
             Err(Stop::Cancelled) => {
                 say!("installer: cancelled: nothing was written\n");
@@ -654,7 +674,7 @@ mod target {
             Protection::Encrypted(secrets) => Some(secrets),
             Protection::Plain => None,
         };
-        match write_all(block, &disk, &images, secrets, params) {
+        match write_all(block, &disk, &place, &images, secrets, params) {
             Ok(()) => {
                 if stick {
                     say!(
@@ -667,6 +687,13 @@ mod target {
                          the stick that you started from, and choose the USB disk in the \
                          computer's own boot menu (UEFI, Secure Boot off).\n"
                     );
+                } else if place.room.is_some() {
+                    say!(
+                        "installer: done. Toren OS is installed beside what was on the disk. Remove \
+                         the USB stick and restart. If the other system starts, choose this disk's \
+                         other start partition in the computer's own boot menu (UEFI, Secure Boot \
+                         off).\n"
+                    );
                 } else {
                     say!(
                         "installer: done. Toren OS is installed. Remove the USB stick and restart: \
@@ -674,6 +701,13 @@ mod target {
                     );
                 }
                 0
+            }
+            Err(why) if place.room.is_some() => {
+                say!(
+                    "installer: FAIL {why}. Nothing that was on the disk has been changed. Run \
+                     `install` again: it starts over, or finishes what is left.\n"
+                );
+                1
             }
             Err(why) => {
                 say!(
@@ -704,6 +738,7 @@ mod target {
     fn write_all(
         block: Handle,
         disk: &Disk,
+        place: &place::Place,
         images: &write::Images,
         secrets: Option<&Secrets>,
         params: Argon2Params,
@@ -713,19 +748,20 @@ mod target {
         if now.sectors != disk.sectors || now.model != disk.model {
             return Err("the disk changed since it was shown");
         }
-        say!("installer: 1/5 erasing the partition table\n");
-        request(block, ERASE, &disk.sectors.to_le_bytes())?;
+        place.take(block, disk)?;
 
         // 2. The system in slot A, and the selector that starts it, with the language and
         // keyboard layout the unlock prompt needs in `toren/boot.conf` (the boot tier, ADR-0028).
         // Slot B stays empty until the first update. All of it read back.
         say!("installer: 2/5 writing the system\n");
         let settings = running_settings();
+        let (start, numbers) = place.numbers();
         let menu = Menu {
             usual: Slot::A,
             other: Other::Nothing,
+            numbers,
         };
-        write::write_slot(block, Slot::A, images)?;
+        write::write_slot(block, Slot::A, images, start)?;
         write::clear_slot(block, Slot::B)?;
         write::write_selector(block, images, menu, &settings)?;
         write::finish_selector(block, images)?;
@@ -746,7 +782,7 @@ mod target {
             let mut files =
                 Service::mount(tfs, now).map_err(|_| "the new TFS pool does not open")?;
             apps::install(&mut files);
-            return finish(block);
+            return finish(block, place.partitions(disk));
         };
         say!("installer: 3/5 formatting the Toren partition (encrypted TFS)\n");
         let tfs = open_pool(block)?;
@@ -787,7 +823,7 @@ mod target {
             apps::install(files);
         }
 
-        finish(block)
+        finish(block, place.partitions(disk))
     }
 
     /// The Toren partition, for TFS: what follows each other is written in one request.
@@ -797,7 +833,7 @@ mod target {
     }
 
     /// Steps 4 and 5: the partition table, read back.
-    fn finish(block: Handle) -> Result<(), &'static str> {
+    fn finish(block: Handle, partitions: u32) -> Result<(), &'static str> {
         // 4. The partition table.
         say!("installer: 4/5 writing the partition table\n");
         request(block, TABLE, &[])?;
@@ -805,7 +841,8 @@ mod target {
         // 5. Read back.
         say!("installer: 5/5 checking\n");
         let done = describe(block, true).map_err(|_| "the disk driver does not answer")?;
-        if done.table != blockproto::TABLE_GPT || done.status != 0 || done.partitions != 4 {
+        if done.table != blockproto::TABLE_GPT || done.status != 0 || done.partitions != partitions
+        {
             return Err("the new partition table does not read back");
         }
         Ok(())

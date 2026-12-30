@@ -54,6 +54,8 @@ class Files:
         # A small one for what is refused, or not written.
         small_image = out / "small.img"
         run("mformat", "-C", "-i", small_image, "-T", 40 * MIB // 512, "-h", "64", "-s", "32", "-F", "::")
+        run("mmd", "-i", small_image, "::/boot", "::/boot/limine")
+        run("mcopy", "-i", small_image, "build/limine-disk.conf", "::/boot/limine/limine.conf")
         small = self.signed("small", small_image, "0.99.0")
         other = self.signed("other-key", small_image, "0.99.0", key=other_key)
         self.files = {
@@ -280,7 +282,10 @@ def main():
     check("the start partition changed only in the menu", same_files(out, esp, partition_bytes(disk, ESP)))
     check("the menu offers the new version", menu(disk) == "a trial")
     data = partition_bytes(disk, SLOT_B)
-    system = files.system.read_bytes()
+    # As the image, but for the locator that tools/esp_sparse.py puts in the reserved sector 16.
+    system = bytearray(files.system.read_bytes())
+    system[16 * 512:17 * 512] = data[16 * 512:17 * 512]
+    check("the locator is in slot B", data[16 * 512:].startswith(b"TOREN-SYSTEM-001"))
     check("slot B holds the system", data[: len(system)] == system)
     check("and the signed head", data[-MIB:][:HEAD] == files.files["whole"][:HEAD])
 
