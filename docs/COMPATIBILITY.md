@@ -323,6 +323,8 @@ None was tried on a real computer yet. They warn that there is no session bus (D
 * A program that changes the size of its window itself is cut off at the window's edge.
 * A program with a title bar of its own can move, maximize and minimize its window with it, and fill the screen, but only right after the user pressed
   a key or a button in the window. The edges are always Toren's to drag, so its own controls for those do nothing.
+* A program whose window is minimized is told to draw once a second, not with the screen, so it does not use the processor for pictures that nobody sees.
+  It draws at once when the window is back.
 * Menus and tooltips (`xdg_popup`) are drawn inside their window and cannot reach over its edge. Programs hear how much room there is, and
   move or shrink them. One that is still too large is cut off, which small windows with long menus show.
 * The clipboard is shared by the programs of one `linux` command. Toren's own programs, and other `linux` commands, do not see it. Only a program whose
