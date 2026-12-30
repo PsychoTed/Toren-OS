@@ -83,7 +83,8 @@ tools/driver-vm/try-graphics-stick.sh $W/try-graphics/arch/x86/boot/bzImage MESA
 `MESA` is a directory with Mesa's `libvulkan_*.so`. Built from Mesa 26.2.4 with `-Dvulkan-drivers=nouveau,amd,intel,intel_hasvk -Dgallium-drivers=
 -Damd-use-llvm=false -Dplatforms= -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dopengl=false` they need no LLVM on the stick. `FIRMWARE` has the files of
 Ubuntu's `linux-firmware-*-graphics` packages. To try the stick in QEMU, lay Ubuntu's `libvulkan_lvp.so`, which draws on the CPU, beside the others, and set
-`CMDLINE=STEPS=1` for less work in each picture. No script fetches these parts yet; that comes with the guest itself.
+`CMDLINE=STEPS=1` for less work in each picture. `build-nvk.sh` and
+`fetch-graphics-firmware.sh`, below, get them for NVIDIA's cards only.
 
 To try a card that Toren lends, `build-kernel.sh $W/linux $W/graphics graphics` makes the guest's Linux, and `try-graphics-guest.sh MESA FIRMWARE $W/graphics.gz` a RAM disk
 whose program draws and then lets the guest crash. They are the boot modules `driver-vm-graphics-linux` and `driver-vm-graphics-ramdisk`. The RAM disk may have 64 MiB packed, and
@@ -93,7 +94,9 @@ The guest that Toren's programs draw through has the same boot modules, and its 
 
 ```sh
 tools/driver-vm/build-kernel.sh $W/linux $W/graphics graphics
-tools/driver-vm/build-graphics.sh $W/graphics-parts MESA FIRMWARE $W/graphics.gz
+tools/driver-vm/build-nvk.sh $W/nvk                          # Mesa's driver for NVIDIA's cards, four minutes on four cores
+tools/driver-vm/fetch-graphics-firmware.sh $W/nvidia         # for the RTX 20 and GTX 16 series
+tools/driver-vm/build-graphics.sh $W/graphics-parts $W/nvk $W/nvidia/lib/firmware $W/graphics.gz
 ```
 
 which also builds virglrenderer (`build-renderer.sh`). The shell command `graphics` tells whether it answers. To try it without a card, add `try-lavapipe` to the kernel's
