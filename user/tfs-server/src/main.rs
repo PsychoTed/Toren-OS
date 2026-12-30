@@ -927,7 +927,10 @@ mod target {
         out: &mut [u8],
     ) -> Result<(u32, usize), Error> {
         with_pool(|pool| match &mut pool.service {
-            Some(service) => service.handle_tree(id, op, payload, out, file_time_ns()),
+            Some(service) => {
+                service.keep_reads(crate::shared::kept);
+                service.handle_tree(id, op, payload, out, file_time_ns())
+            }
             None => failure(out, protocol::ERR_INTERNAL),
         })
     }

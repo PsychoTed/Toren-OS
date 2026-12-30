@@ -546,6 +546,7 @@ impl Process {
     pub(crate) fn uname(&mut self, host: &mut impl Host, addr: u64) -> Reply {
         let names = [
             "Linux",
+            // Also in the apps' `/etc/hosts`.
             "toren",
             self.config.release,
             "#1 Toren OS",

@@ -17,6 +17,9 @@ pub const FETCHED: (&[u8], &[u8]) = (b"Downloads", b"/downloads");
 const PASSWD: &[u8] =
     b"user:x:1000:1000:user:/home:/bin/sh\nnobody:x:65534:65534:nobody:/:/bin/false\n";
 const GROUP: &[u8] = b"user:x:1000:\nnogroup:x:65534:\n";
+/// This computer by the names that it has for programs (`uname`). Without it a program that looks up its own name asks the
+/// network for it, and stands still when nobody answers there.
+const HOSTS: &[u8] = b"127.0.0.1 localhost toren\n";
 const MACHINE: &[u8] = b"machine-id";
 /// Where Flatpak says what an app may see of the computer: a name in `/run`, which is only memory, and the folder of the
 /// app's own that it is a link to.
@@ -118,9 +121,10 @@ pub fn prepare(files: &mut impl Files, random: [u8; 16]) -> Result<(), HostError
         .collect();
     machine.push(b'\n');
     let host = folder(files, etc, FROM_COMPUTER.0, 0o755)?;
-    let texts: [(Node, &[u8], &[u8]); 4] = [
+    let texts: [(Node, &[u8], &[u8]); 5] = [
         (etc, b"passwd", PASSWD),
         (etc, b"group", GROUP),
+        (etc, b"hosts", HOSTS),
         (etc, MACHINE, &machine),
         (host, b"font-dirs.xml", FONTS),
     ];
@@ -265,6 +269,7 @@ mod tests {
         let fonts = files.lookup(etc, b"fonts").unwrap().0;
         assert_eq!(files.read_link(fonts).unwrap(), b"/usr/etc/fonts");
         assert_eq!(text(&mut files, etc, b"passwd"), PASSWD);
+        assert_eq!(text(&mut files, etc, b"hosts"), HOSTS);
         let machine = [&b"5a".repeat(16)[..], b"\n"].concat();
         assert_eq!(text(&mut files, etc, MACHINE), machine);
 
@@ -281,7 +286,7 @@ mod tests {
         assert_eq!(text(&mut files, etc, MACHINE), machine);
         assert_eq!(text(&mut files, etc, b"group"), GROUP);
         assert!(files.lookup(etc, b"new").is_ok());
-        assert_eq!(files.list(etc).unwrap().len(), 6);
+        assert_eq!(files.list(etc).unwrap().len(), 7);
     }
 
     #[test]

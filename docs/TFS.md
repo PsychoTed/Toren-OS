@@ -449,7 +449,7 @@ volume (then snapshots do not apply fully to that file, and that shall be visibl
 * **Intent log** (like ZFS ZIL) for fast `fsync`. The log is encrypted with the same nonce rule.
 * **Compression** (LZ4 default, zstd optional) often makes writes faster.
 * **Asynchronous I/O** via shared queues (see [IPC.md](IPC.md)), built for NVMe's many queues.
-* **Tree nodes in memory:** `tfs-server` keeps the 128 nodes (512 KiB) of the file tree that it used last, checked
+* **Tree nodes in memory:** `tfs-server` keeps the 1024 nodes (4 MiB) of the file tree that it used last, checked
 and opened. Without them each lookup reads its way from the root through the disk driver again.
   * A node is found by its whole pointer, with address, transaction, nonce and checksum, never by the address
   alone. A freed block that is used again has another pointer, and so has a changed node, so a discarded
@@ -485,7 +485,8 @@ each request is a command, its data and a status, one at a time, and many sticks
   |2 files of 24 MiB|102 requests, 4.0 flushes|19 requests, 1.0 flushes|
 
   Not measured: a real USB stick.
-* **Cache for file contents** (ARC-like), shared with programs via memory capabilities.
+* **File contents in memory:** `tfs-server` keeps parts of 64 KiB of the files that Linux programs map or read, and gives them to the next one that asks
+([ADR-0066](adr/0066-linux-programs-share-the-file-pages-that-they-read.md)). Native programs do not have this yet.
 
 ## Indexing
 
