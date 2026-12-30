@@ -147,7 +147,7 @@ pub enum News {
     /// The notice is genuine, but too old to say that nothing newer exists.
     Stale,
     /// There is a newer version, signed with the main key.
-    Newer(System),
+    Newer(Manifest),
 }
 
 /// Read a fetched file (see [`Notice::open`]). `main` are the keys for updates.
@@ -166,7 +166,7 @@ pub fn read(
     let notice = Notice::open(notice, notices, newest, now)?;
     let news = if notice.is_news(running) {
         let named = notice.named(head, main).map_err(|_| Unusable::NotGenuine)?;
-        News::Newer(named.system)
+        News::Newer(named)
     } else if is_stale(notice.signed, now) {
         News::Stale
     } else {

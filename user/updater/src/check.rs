@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! `update-check`: asks GitHub whether there is a newer Toren OS (ADR-0058 section 8). The shell starts it for `update check`
-//! with `net`, a network capability, as its only capability. It downloads no update and can write nowhere: what it fetches is
-//! a stranger's until the signatures are checked.
+//! with two capabilities: `net`, the network, and `size`, a page of memory where it puts how large the update file is.
+//! With the argument `get` it has a third, `file`: memory for the update file, which it downloads. It checks only that the file
+//! begins with the head that the notice names. `updater` checks it all, in a copy that this program cannot reach.
 //!
 //! It writes a line only for a newer version, with its name. The exit code is from `../../update-exit.rs`, or why the
 //! network failed (as for `fetch`).
@@ -36,29 +37,35 @@ mod target {
     use crate::{built, exit, this};
     use alloc::format;
     use alloc::vec::Vec;
+    use core::convert::Infallible as Never;
     use core::sync::atomic::{AtomicU32, Ordering};
     use libtoren::startup::Startup;
     use libtoren::{Endpoint, Handle, debug_write, unix_time_ns};
     use toren_net::web::Page;
     use toren_net::{BROKEN, SECOND, why};
     use toren_update::notice::{self, News, NoticeKey};
+    use toren_update::{ARCH, HEAD, Manifest};
 
     libtoren::entry!(run);
 
-    /// Everybody asks for the same file. `latest` is the release that has nothing but this.
-    const ADDRESS: &str = if cfg!(feature = "test-key") {
-        "https://10.0.2.100/moved/x86_64"
-    } else if cfg!(target_arch = "aarch64") {
-        "https://github.com/PsychoTed/Toren-OS/releases/download/latest/toren-aarch64.notice"
+    /// The files of all releases. In `latest` is nothing but the notices, and everybody asks for the same one.
+    const FILES: &str = if cfg!(feature = "test-key") {
+        "https://10.0.2.100/moved/"
     } else {
-        "https://github.com/PsychoTed/Toren-OS/releases/download/latest/toren-x86_64.notice"
+        "https://github.com/PsychoTed/Toren-OS/releases/download/"
     };
 
     /// The worker thread's stack: checking signatures needs more than the 16 KiB of the first one.
     const STACK_BASE: u64 = 0x3000_1000;
     const STACK_SIZE: u64 = 1024 * 1024;
 
+    /// The update file, and the page for its size.
+    const FILE_VA: u64 = 0x4000_0000;
+    const SIZE_VA: u64 = 0x3f00_0000;
+
     static NET: AtomicU32 = AtomicU32::new(0);
+    static SIZE: AtomicU32 = AtomicU32::new(0);
+    static FILE: AtomicU32 = AtomicU32::new(0);
 
     fn run(start: Startup<'_>) -> u32 {
         let Some(net) = start.capability("net") else {
@@ -68,6 +75,10 @@ mod target {
             return BROKEN;
         }
         NET.store(net.raw(), Ordering::Release);
+        for (name, to) in [("size", &SIZE), ("file", &FILE)] {
+            let handle = start.capability(name);
+            to.store(handle.map_or(0, |h| h.raw()), Ordering::Release);
+        }
         let base = libtoren::window(STACK_BASE);
         // SAFETY: STACK_BASE.. is reserved for the worker's stack.
         let started = unsafe {
@@ -107,23 +118,86 @@ mod target {
         if keys.is_empty() {
             return Ok(exit::NO_KEY);
         }
-        let answer = toren_web::get_moved(net, ADDRESS, is_github, notice::FILE)?;
-        if answer.status != 200 {
-            return Err(why::ANSWER);
-        }
+        let address = format!("{FILES}latest/toren-{ARCH}.notice");
+        let mut answer = Vec::new();
+        let mut keep = |piece: &[u8]| -> Result<(), Never> {
+            answer.extend_from_slice(piece);
+            Ok(())
+        };
+        let Ok(()) =
+            toren_web::get_moved(net, &address, is_github, notice::FILE as u64, &mut keep)?;
         let now = unix_time_ns().map_err(|_| why::TIME)? / SECOND;
         // Not kept between two checks yet: which notice was the newest so far (ADR-0058, section 8).
         let newest = 0;
         let running = this::running();
-        let read = notice::read(&answer.body, &keys, &this::keys(), &running, newest, now);
+        let read = notice::read(&answer, &keys, &this::keys(), &running, newest, now);
         Ok(match read {
             Err(_) => exit::UNUSABLE,
             Ok((_, News::None)) => exit::LATEST,
             Ok((_, News::Stale)) => exit::STALE,
-            Ok((_, News::Newer(system))) => {
-                let _ = debug_write(&format!("{system}\n"));
-                exit::NEWER
+            Ok((_, News::Newer(new))) => {
+                let size = (HEAD as u64).saturating_add(new.image_bytes);
+                match memory(&FILE, FILE_VA) {
+                    Some(room) => get(net, &new, size, &answer[HEAD..], room)?,
+                    None => {
+                        let _ = debug_write(&format!("{}\n", new.system));
+                        let page = memory(&SIZE, SIZE_VA).ok_or(BROKEN)?;
+                        page[..8].copy_from_slice(&size.to_le_bytes());
+                        exit::NEWER
+                    }
+                }
             }
+        })
+    }
+
+    /// The memory object that `from` holds, mapped at `at`. Called once for each.
+    fn memory(from: &AtomicU32, at: u64) -> Option<&'static mut [u8]> {
+        let object = Handle::from_raw(from.load(Ordering::Acquire)).ok()?;
+        let at = libtoren::window(at);
+        // SAFETY: the place is reserved for this object, which the shell does not touch while this program runs.
+        unsafe {
+            let pages = libtoren::mem_map_object(object, at, true).ok()?;
+            let length = usize::try_from(pages).ok()?.checked_mul(4096)?;
+            Some(core::slice::from_raw_parts_mut(at as *mut u8, length))
+        }
+    }
+
+    /// Download the update file of the version `new` into `room`: `size` bytes that begin with `head`.
+    fn get(
+        net: Endpoint,
+        new: &Manifest,
+        size: u64,
+        head: &[u8],
+        room: &mut [u8],
+    ) -> Result<u32, u32> {
+        let whole = usize::try_from(size).ok();
+        // A version from between the two questions, with another size, or none that fits.
+        let Some(room) = whole.and_then(|whole| room.get_mut(..whole)) else {
+            return Ok(exit::UNUSABLE);
+        };
+        let version = new.system.version;
+        let address = format!("{FILES}v{version}/toren-{ARCH}.update");
+        let (mut at, mut told) = (0, 0);
+        let mut keep = |piece: &[u8]| {
+            let place = room.get_mut(at..at + piece.len()).ok_or(())?;
+            place.copy_from_slice(piece);
+            at += piece.len();
+            // Another file is not worth waiting for.
+            if at >= HEAD && at - piece.len() < HEAD && room[..HEAD] != *head {
+                return Err(());
+            }
+            let tenths = at as u64 * 10 / size;
+            if tenths > told {
+                told = tenths;
+                let _ = debug_write(&format!("{} %\n", told * 10));
+            }
+            Ok(())
+        };
+        let got = toren_web::get_moved(net, &address, is_github, size, &mut keep)?;
+        Ok(if got.is_ok() && at as u64 == size {
+            exit::NEWER
+        } else {
+            exit::UNUSABLE
         })
     }
 }

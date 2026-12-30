@@ -25,7 +25,7 @@
 //!   key, password); the keys go to the installer until it ends.
 //! - [`OP_SAVE_LOG`]: write a text of the caller's to a USB stick (ABI 0.59, `crate::usb_log`).
 //! - [`OP_UPDATE`]: install the update file on a USB stick into the system slot that is not running
-//!   (ABI 0.68, ADR-0058). The caller only lends its console; `updater` checks and asks.
+//!   (ABI 0.68, ADR-0058), or the one in the caller's memory, of which the kernel makes a copy (ABI `update-from-memory`). The caller only lends its console; `updater` checks and asks.
 //!
 //! The kernel parses no command line here. The request is a fixed `u64`
 //! argument followed by zero or more UTF-8 strings separated by one zero
@@ -338,8 +338,17 @@ fn operate(caller: &crate::process::Process, op: u64, raw: &[u8], out_len: usize
             if !s.is_empty() {
                 return Err(INVALID_ARGUMENT);
             }
-            let console = lent_console(caller, req.arg)?;
-            match crate::fs::update(console).map_err(|e| install_error(&e))? {
+            let console = lent_console(caller, req.arg & u64::from(u32::MAX))?;
+            // The downloaded update file, or 0 for the one on a USB stick.
+            let file = match (req.arg >> 32) as u32 {
+                0 => None,
+                h => match caller.caps().object(h, rights::READ) {
+                    Ok(Object::Memory(file)) if !file.is_device() => Some(file),
+                    Ok(_) => return Err(CAP_DENIED),
+                    Err(e) => return Err(crate::ipc::cap_code(e)),
+                },
+            };
+            match crate::fs::update(console, file).map_err(|e| install_error(&e))? {
                 Ok(status) => Ok(Answer { out: Vec::new(), value: status.code() }),
                 // No exit status has this kind.
                 Err(why) => trouble(why, 5),
@@ -445,5 +454,5 @@ pub fn test_cap_and_requests() -> bool {
         && pci_address(0x20_00) .is_err()
         && pci_address(0x08).is_err()
         && pci_address(1 << 40).is_err();
-    caps_ok && parse_ok && pci_ok
+    caps_ok && parse_ok && pci_ok && crate::usb_log::test_copy_update()
 }

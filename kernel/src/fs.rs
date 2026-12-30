@@ -1147,10 +1147,10 @@ pub fn install_driven(typed: &str, console: Option<TryArc<Terminal>>, drive: Opt
     on_console(installer, &args, &grants, apps.as_slice(), console, drive)
 }
 
-/// `update` in an ordinary boot (ADR-0058 step 3): run `updater` with the update file on a USB
+/// `update` in an ordinary boot (ADR-0058 step 3): run `updater` with a copy of the `downloaded` update file, or the one on a USB
 /// stick, the system slot that is not running, and `console` for its question. It gets nothing
 /// else, and the file has been read by then: its memory has no writer any more.
-pub fn update(console: TryArc<Terminal>) -> Result<Result<ExitStatus, crate::usb_log::Trouble>, Error> {
+pub fn update(console: TryArc<Terminal>, downloaded: Option<TryArc<crate::mm::memobj::MemObject>>) -> Result<Result<ExitStatus, crate::usb_log::Trouble>, Error> {
     let updater = module(UPDATER)?;
     let turn = match crate::usb_log::Turn::take() {
         Ok(turn) => turn,
@@ -1161,7 +1161,7 @@ pub fn update(console: TryArc<Terminal>) -> Result<Result<ExitStatus, crate::usb
     ]);
     // Without a slot it says that Toren was not started from an installed disk.
     if let Some(slot) = endpoint_grant(&SLOT, SLOT_CAP) {
-        let file = match crate::usb_log::read_update(&turn) {
+        let file = match downloaded.map_or_else(|| crate::usb_log::read_update(&turn), |file| crate::usb_log::copy_update(&file)) {
             Ok(file) => file,
             Err(why) => return Ok(Err(why)),
         };

@@ -1132,16 +1132,20 @@ pub mod launch {
         })
     }
 
-    /// Install the update file on a USB stick beside the running system (ABI 0.68). `console` is
+    /// Install the update file in the memory object `file`, or without one the file on a USB stick, beside the running system
+    /// (ABI 0.68 and `update-from-memory`). `console` is
     /// lent to `updater`, which checks, asks and says everything itself. USB keyboards and mice are
     /// away while the file is read. `Ok(Err(reason))`: no such file was read
     /// (docs/ABI.md, "Launcher"), and `out` has the text of why, `len` bytes.
     pub fn update(
         launcher: Handle,
         console: Handle,
+        file: Option<Handle>,
         out: &mut [u8],
     ) -> Result<Result<super::ExitStatus, (u8, usize)>, Error> {
-        let value = raw(launcher, UPDATE, console.raw().into(), &[], out)?;
+        let file = file.map_or(0, |h| u64::from(h.raw()));
+        let arg = file << 32 | u64::from(console.raw());
+        let value = raw(launcher, UPDATE, arg, &[], out)?;
         Ok(if value >> 32 & 0xff == 5 {
             Err(((value >> 40) as u8, (value as u32 as usize).min(out.len())))
         } else {

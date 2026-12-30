@@ -170,8 +170,9 @@ updates close the way through the network and through a forged file. The way thr
 *Decided (John, 2026-12-27):* the files lie on GitHub Releases. The check is off until the user turns it on, and sends no identity. John's offline
 key signs every update, as in section 5. A second, weaker key on GitHub signs only a dated "this is the latest". John's key comes first,
 since nothing can be installed without it. *Built so far (2026-12-31):* the notice and its rules (`user/toren-update/src/notice.rs`), making and
-checking one with `tools/sign-update`, and the shell command `update check` (`update-check`), which asks only when it is typed.
-the workflow that signs every day (`.github/workflows/notice.yml`), which waits for the key. *Not yet:* a notice key, the switch, the daily check, remembering the newest notice, and fetching the update itself.
+checking one with `tools/sign-update`, the workflow that signs every day (`.github/workflows/notice.yml`), which waits for the key, and the shell
+commands `update check` and `update get` (`update-check`), which ask only when they are typed. *Not yet:* a notice key, the switch, the daily check, and
+remembering the newest notice.
 
 **Why a second key.** The signature on an update says that it is genuine, not that it is the newest. Somebody who controls what Toren gets can go on
 serving last year's version, whose holes are known. Only a statement that is renewed all the time shows that, and

@@ -123,12 +123,12 @@ impl Mapping {
         Ok(Mapping { at, len: PAGE })
     }
 
-    fn bytes(&self, len: u64) -> Result<&[u8], Error> {
+    pub(super) fn bytes(&self, len: u64) -> Result<&[u8], Error> {
         if len > self.len {
             return Err(Error::InvalidArgument);
         }
         // SAFETY: mapped as long as `self`, and only `bytes_mut` writes to it. The kernel made the
-        // object for this process, which has not given it to anybody yet.
+        // object for this process, and nobody else has it (yet, or any more).
         Ok(unsafe { core::slice::from_raw_parts(self.at as *const u8, len as usize) })
     }
 

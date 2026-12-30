@@ -3,7 +3,7 @@
 
 /// This is the latest version.
 pub const LATEST: u32 = 0;
-/// There is a newer one. The program has written its name.
+/// There is a newer one. The program has written its name, or downloaded it if it was asked to.
 pub const NEWER: u32 = 300;
 /// The notice is genuine, but too old to say that there is nothing newer.
 pub const STALE: u32 = 301;

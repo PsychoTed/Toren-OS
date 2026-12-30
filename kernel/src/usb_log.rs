@@ -144,6 +144,39 @@ pub fn save(text: &MemObject, len: u64) -> Result<String, Trouble> {
     .map(|()| name)
 }
 
+/// The largest update file that is copied.
+const UPDATE_MAX_PAGES: u64 = (512 << 20) / PAGE_SIZE;
+
+/// A copy of the caller's update file in memory that no program has. What the caller, or anybody it shares the memory with,
+/// writes from now on never reaches `updater`, so what that checks is what it installs.
+pub fn copy_update(file: &MemObject) -> Result<TryArc<MemObject>, Trouble> {
+    if file.pages() > UPDATE_MAX_PAGES {
+        return Err(Other("the update file is too large"));
+    }
+    copy_for(Account::Apps, file.pages(), |index, page| {
+        // SAFETY: as in `save`: a page of `file`, which is alive, to one that nobody else has.
+        unsafe { core::ptr::copy_nonoverlapping(phys_to_virt(file.frame(index)), page, PAGE_SIZE as usize) }
+    })
+}
+
+/// What somebody who still has the file writes to it later is not in the copy, for `test=user_shell`.
+#[cfg(feature = "test-cases")]
+pub fn test_copy_update() -> bool {
+    let file = MemObject::create(Account::Apps, 2, &Arc::new(AtomicU64::new(0)), 0, 2);
+    let Ok(file) = file else { return false };
+    let bytes = |object: &MemObject, page: u64| {
+        let place = phys_to_virt(object.frame(page));
+        // SAFETY: a whole page of an object that is alive and that only this function has.
+        unsafe { core::slice::from_raw_parts_mut(place, PAGE_SIZE as usize) }
+    };
+    bytes(&file, 0).fill(1);
+    bytes(&file, 1).fill(2);
+    let Ok(copy) = copy_update(&file) else { return false };
+    bytes(&file, 0).fill(9);
+    bytes(&file, 1).fill(9);
+    copy.pages() == 2 && bytes(&copy, 0).iter().all(|&b| b == 1) && bytes(&copy, 1).iter().all(|&b| b == 2)
+}
+
 /// The hardware test: before the USB keyboard's driver has started.
 #[cfg(feature = "selftest")]
 pub fn save_bytes(name: &str, text: &[u8]) -> Result<(), Trouble> {
@@ -158,8 +191,11 @@ pub fn save_bytes(name: &str, text: &[u8]) -> Result<(), Trouble> {
 
 /// A new memory object with room for `len` bytes, its pages filled by `fill`.
 fn copy(len: u64, fill: impl Fn(u64, *mut u8)) -> Result<TryArc<MemObject>, Trouble> {
-    let pages = len.div_ceil(PAGE_SIZE).max(1);
-    let object = MemObject::create(Account::Kernel, pages, &Arc::new(AtomicU64::new(0)), 0, pages).map_err(|_| NO_MEMORY)?;
+    copy_for(Account::Kernel, len.div_ceil(PAGE_SIZE).max(1), fill)
+}
+
+fn copy_for(account: Account, pages: u64, fill: impl Fn(u64, *mut u8)) -> Result<TryArc<MemObject>, Trouble> {
+    let object = MemObject::create(account, pages, &Arc::new(AtomicU64::new(0)), 0, pages).map_err(|_| NO_MEMORY)?;
     for index in 0..pages {
         // No capability or mapping of the object exists yet.
         fill(index, phys_to_virt(object.frame(index)));

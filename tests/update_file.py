@@ -2,10 +2,12 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 """A running Toren installs a signed update file from a USB stick (ADR-0058 step 3), and nothing else.
 
-    update_file.py <directory for its files> <TEST_UPDATER> <NEXT_UPDATER> <signing tool> <test key> <other key> <QEMU and its options...>
+    update_file.py <directory for its files> <TEST_UPDATER> <NEXT_UPDATER> <NEXT_CHECK> <TEST_SHELL> <signing tool>
+        <test key> <other key> <secret notice key> <QEMU and its options...>
 
 Every boot is one from an installed disk, whose `updater` trusts the test key (`make test-updater`). The update that it
-installs changes the key: the `updater` in it trusts the other one. The last boot has the `updater` that is released. Every key goes through a USB keyboard, the only one there is. The keys
+installs changes the key: the `updater` in it trusts the other one, and its `update-check` a notice key and the server in
+tests/http_answer.py, for `update get`. The last boot has the `updater` that is released. Every key goes through a USB keyboard, the only one there is. The keys
 are made for this run (tests/run.sh), with the passphrase in `PASSPHRASE`. Exit status 0 if all is well.
 """
 import os
@@ -43,14 +45,16 @@ def run(*args, **more):
 class Files:
     """The update files, each on a stick of its own."""
 
-    def __init__(self, out, updater, next_updater, tool, key, other_key):
+    def __init__(self, out, updater, next_programs, tool, key, other_key, notice_secret):
         self.out, self.tool, self.key, self.other_key = out, tool, key, other_key
         self.env = {**os.environ, "MTOOLS_SKIP_CHECK": "1"}
         # The system that is on the disk, and the one in the update: each with its `updater` for this test.
         self.first, self.system = out / "first.img", out / "system.img"
-        for image, its_updater in ((self.first, updater), (self.system, next_updater)):
+        for image, its_updater in ((self.first, updater), (self.system, next_programs["updater"])):
             shutil.copy("build/system.img", image)
-            self.put_updater(image, its_updater)
+            self.put(image, "updater", its_updater)
+        for name, program in next_programs.items():
+            self.put(self.system, name, program)
         whole = self.signed("whole", self.system, "0.99.0")
         # A small one for what is refused, or not written.
         small_image = out / "small.img"
@@ -70,9 +74,14 @@ class Files:
             self.files[name] = small[:at] + bytes([small[at] ^ 1]) + small[at + 1:]
         for name, data in self.files.items():
             self.stick(name, data)
+        # What the server has.
+        update, notice = (Path(os.environ[name]) for name in ("TOREN_TEST_UPDATE", "TOREN_TEST_NOTICE"))
+        update.write_bytes(other)
+        notice.unlink(missing_ok=True)
+        run(tool, "sign-notice", other_key.with_suffix(".pub"), notice, update, env={**os.environ, "TOREN_NOTICE_KEY": notice_secret.read_text()})
 
-    def put_updater(self, image, updater, at=""):
-        run("mcopy", "-o", "-i", f"{image}{at}", updater, "::/boot/user/updater", env=self.env)
+    def put(self, image, name, program, at=""):
+        run("mcopy", "-o", "-i", f"{image}{at}", program, f"::/boot/user/{name}", env=self.env)
 
     def signed(self, name, image, version, key=None):
         sparse, packed, done = (self.out / f"{name}.{kind}" for kind in ("sparse", "packed", "update"))
@@ -113,6 +122,8 @@ class Machine:
             "-device", "qemu-xhci,id=xhci,p2=8,p3=8", "-device", "usb-kbd,bus=xhci.0,port=1",
             "-drive", f"if=none,id=disk,format=raw,file={disk}", "-device", "pcie-root-port,id=disk-port",
             "-device", "virtio-blk-pci,bus=disk-port,drive=disk,disable-legacy=on,disable-modern=off",
+            "-netdev", "user,id=net0,restrict=on,guestfwd=tcp:10.0.2.100:443-cmd:python3 -I tests/http_answer.py p256",
+            "-device", "usb-net,netdev=net0,bus=xhci.0,port=2",
         ])
         try:
             self.wait(rb"toren:/>", 0, 150)
@@ -195,14 +206,20 @@ class Machine:
         self.plug(stick)
         start = self.type("update")
         began = time.monotonic()
+        self.answer(start, answer, from_stick=True)
+        say(f"{stick}: {time.monotonic() - began:.0f} s to the answer")
+        self.unplug(stick)
+        return start
+
+    def answer(self, start, answer, from_stick=False):
+        """Answer the question for the code (`None`: the right one). Only for a stick does the keyboard go away."""
         code = self.wait(rb"Type ([A-Z2-9]{4}) to install it|Not updated|nothing was written", start, 300)[1]
         if not code:
-            raise SystemExit(f"{stick}: it did not ask:\n{self.text()[start:].decode(errors='replace')[-3000:]}")
+            raise SystemExit(f"it did not ask:\n{self.text()[start:].decode(errors='replace')[-3000:]}")
         code = code.decode().lower()
-        say(f"{stick}: asked after {time.monotonic() - began:.0f} s")
-        self.keyboard(start)
+        if from_stick:
+            self.keyboard(start)
         self.type(code if answer is None else answer)
-        self.unplug(stick)
         return start
 
 
@@ -240,9 +257,9 @@ def check(what, right):
 
 
 def main():
-    out, updater, next_updater, tool, key, other_key = (Path(a) for a in sys.argv[1:7])
-    qemu = sys.argv[7:]
-    files = Files(out, updater, next_updater, tool, key, other_key)
+    out, updater, next_updater, next_check, shell, tool, key, other_key, secret = (Path(a) for a in sys.argv[1:10])
+    qemu = sys.argv[10:]
+    files = Files(out, updater, {"updater": next_updater, "update-check": next_check, "shell": shell}, tool, key, other_key, secret)
     disk = str(out / "disk.raw")
     gpt_disk.slots(disk, "build/selector.sparse", str(files.first))
 
@@ -302,8 +319,23 @@ def main():
         start = pc.ask("other-key", None)
         pc.wait(rb"updater: done\.", start, 300)
         check("an update signed with the new key is installed", menu(disk) == "b trial")
+        # The same file from the network. The code is asked for as with a stick, and nothing is written without it.
+        pc.wait(rb"net-service: online", 0, 60)
+        before = gpt_disk.outside_sha(disk, TFS)
+        start = pc.answer(pc.type("update get"), "no")
+        pc.wait(rb"updater: nothing was written", start, 20)
+        check("a downloaded update is not installed without the code", gpt_disk.outside_sha(disk, TFS) == before)
+        start = pc.answer(pc.type("update get"), None)
+        pc.wait(rb"updater: done\.", start, 300)
+        check("a downloaded update is installed", menu(disk) == "b trial")
+        update = Path(os.environ["TOREN_TEST_UPDATE"])
+        data = update.read_bytes()
+        update.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+        start = pc.type("update get")
+        pc.wait(rb"updater: the file is damaged or cut off", start, 60)
+        check("a changed one is refused", b"to install it" not in pc.text()[start:])
 
-    files.put_updater(disk, Path("user/target/x86_64-unknown-none/release/updater"), f"@@{slot_at(disk, SLOT_B)}")
+    files.put(disk, "updater", Path("user/target/x86_64-unknown-none/release/updater"), f"@@{slot_at(disk, SLOT_B)}")
     with Machine(out, "released", qemu, disk, files) as pc:
         start = pc.type("cat /a.txt")
         pc.wait(rb"\nkept\n", start, 30)

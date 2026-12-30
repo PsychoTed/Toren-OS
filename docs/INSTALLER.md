@@ -394,10 +394,15 @@ An older Toren has none and refuses every file, so the first one with the key is
 section 8). `update-check` has the network and nothing else. It fetches one file of 72 KiB, the same for everybody, and believes it only if the
 notice key signed the notice and the main key the version that it names. It follows GitHub's redirection only to GitHub's own servers over HTTPS.
 There is no notice key yet ([`user/updater/notice-keys`](../user/updater/notice-keys/README.md)), so today it says that it cannot check.
-Nothing is downloaded or installed, and the newest notice so far is not remembered yet. The QEMU case `usb-net` gives it a right answer with and without a newer
-version, one signed with another key, and one with another version's head.
+The newest notice so far is not remembered yet.
 
-**Not there yet:** the lowest security version kept on the encrypted disk, fetching over the network, and verified boot. With Secure Boot off, a
+`update get` asks the same, downloads the newer version's update file into memory, and hands that to the kernel, which gives `updater` a copy that no
+program can write. What the shell or `update-check` writes afterwards changes nothing, so what was checked is what is installed. From there it goes the way of a
+file from a stick, with the same checks and the same question. It takes twice the file's size in memory while it runs. The QEMU case `usb-net` gives it a right answer with and without a newer
+version, one signed with another key, and one with another version's head. `update-file` also downloads an update: nothing is written without the code, it is
+installed with it, and a changed file is refused.
+
+**Not there yet:** the lowest security version kept on the encrypted disk, asking for a new version by itself, and verified boot. With Secure Boot off, a
 person who holds the computer can still change either slot from another system (ADR-0058, section 5).
 
 **Tests:** the QEMU case `update-file` (`tests/update_file.py`) starts Toren from a disk with an `updater` that trusts a key made for that run.

@@ -260,13 +260,13 @@ impl Shell {
 
     /// `update [code]`: as `install`, in the "Update Toren OS" boot, where the same installer
     /// replaces only the system. In an ordinary boot it installs the update file on a USB stick
-    /// (`updater`, ADR-0058 step 3), or with `check` asks whether there is a newer version. Refused in the install boot, so that typing it there never
+    /// (`updater`, ADR-0058 step 3), with `check` asks whether there is a newer version, and with `get` downloads and installs that. Refused in the install boot, so that typing it there never
     /// leads to a code that erases the disk.
     pub(super) fn update(&mut self, args: &str) {
         match self.boot {
             Boot::Update => self.run_installer(args),
             Boot::Normal if args.trim() == "check" => self.update_check(),
-            Boot::Normal => self.update_from_file(),
+            Boot::Normal => self.update_from(args.trim() == "get"),
             Boot::Install => {
                 let text = self.t(Msg::UpdateElsewhere);
                 out!(self, "{text}\n");
@@ -274,18 +274,27 @@ impl Shell {
         }
     }
 
-    fn update_from_file(&mut self) {
-        let Some(launcher) = self.launcher() else {
-            return;
-        };
+    /// From the network, or from a USB stick.
+    fn update_from(&mut self, net: bool) {
         // The desktop's terminal has none to lend for the question.
         let Some(console) = self.out.console else {
             return out!(self, "{RED}{}{NORMAL}\n", self.t(Msg::NoLauncher));
         };
+        if net {
+            return self.update_get(console);
+        }
         out!(self, "{}\n", self.t(Msg::UpdateLooking));
+        self.install_update(console, None);
+    }
+
+    /// Let `updater` install the update in `file`, or without one that on a USB stick.
+    pub(super) fn install_update(&mut self, console: Handle, file: Option<Handle>) {
+        let Some(launcher) = self.launcher() else {
+            return;
+        };
         self.out.flush();
         let mut why = [0u8; 160];
-        match launch::update(launcher, console, &mut why) {
+        match launch::update(launcher, console, file, &mut why) {
             // `updater` explained a refusal itself.
             Ok(Ok(ExitStatus::Exited(_))) => {}
             Ok(Ok(other)) => out!(

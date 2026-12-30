@@ -295,10 +295,10 @@ mod notices {
             crate::notice::read(file, &notices, &[key(main)], system, 0, now).map(|(_, news)| news)
         };
         assert_eq!(read(&file, 0, &running(), SIGNED), Ok(News::None));
-        assert_eq!(read(&file, 0, &older, SIGNED), Ok(News::Newer(running())));
+        assert_eq!(read(&file, 0, &older, SIGNED), Ok(News::Newer(manifest())));
         let late = SIGNED + MAX_AGE + 1;
         assert_eq!(read(&file, 0, &running(), late), Ok(News::Stale));
-        assert_eq!(read(&file, 0, &older, late), Ok(News::Newer(running())));
+        assert_eq!(read(&file, 0, &older, late), Ok(News::Newer(manifest())));
         // A version that this Toren's main key did not sign is never told of, nor a head that was changed.
         assert_eq!(read(&file, 1, &older, SIGNED), Err(Unusable::NotGenuine));
         let mut changed = file.clone();
