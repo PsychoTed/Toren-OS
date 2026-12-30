@@ -15,13 +15,15 @@ use call::call;
 use std::fs::{self, Permissions};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
 use std::process::{Command, ExitCode, exit};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use std::{env, io, thread};
 
+const CONNECT: usize = 42;
 const FORK: usize = 57;
 const CLONE: usize = 56;
 const NEWUSER: usize = 0x1000_0000;
@@ -247,6 +249,76 @@ fn echo(mut stream: TcpStream) -> io::Result<()> {
     stream.write_all(&said)
 }
 
+const SOCKET: usize = 41;
+const SENDMSG: usize = 46;
+const RECVMSG: usize = 47;
+
+/// Send `fd` with one byte through the socket `through`, or receive one there.
+fn hand_over(number: usize, through: usize, fd: u32) -> u32 {
+    let byte = [0u8; 1];
+    let vector = [byte.as_ptr() as usize, 1];
+    let mut control = [20u64, 1 << 32 | 1, fd.into()];
+    let at = control.as_mut_ptr() as usize;
+    let message = [0, 0, vector.as_ptr() as usize, 1, at, 24, 0];
+    let done = call(number, [through, message.as_ptr() as usize, 0, 0, 0, 0]);
+    assert_eq!(done, 1);
+    control[2] as u32
+}
+
+/// A new socket goes to another program, and this one connects it only then. So does Wine with every one.
+fn passed_on(server: SocketAddr, listener: &TcpListener) -> io::Result<()> {
+    let (here, there) = UnixStream::pair()?;
+    let pid = call(FORK, [0; 6]);
+    if pid == 0 {
+        let fd = hand_over(RECVMSG, there.as_raw_fd() as usize, 0);
+        // It waits for what the other one connects.
+        let done = (&there).read_exact(&mut [0]).and_then(|()| {
+            // SAFETY: the descriptor came just now, and nothing else knows it.
+            let mut stream = unsafe { TcpStream::from_raw_fd(fd as i32) };
+            assert_eq!(stream.peer_addr()?, server);
+            stream.write_all(b"passed on")
+        });
+        exit(i32::from(done.is_err()));
+    }
+    let fd = call(SOCKET, [2, 1, 0, 0, 0, 0]);
+    hand_over(SENDMSG, here.as_raw_fd() as usize, fd as u32);
+    let mut address = [2, 0, 0, 0, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0u8];
+    address[2..4].copy_from_slice(&server.port().to_be_bytes());
+    let connected = call(
+        CONNECT,
+        [fd as usize, address.as_ptr() as usize, 16, 0, 0, 0],
+    );
+    assert_eq!(connected, 0);
+    // SAFETY: as above.
+    drop(unsafe { OwnedFd::from_raw_fd(fd as i32) });
+    (&here).write_all(b"!")?;
+    let (mut stream, _) = listener.accept()?;
+    let mut heard = String::new();
+    // It ends when the last of the two has closed it.
+    stream.read_to_string(&mut heard)?;
+    println!("{heard}: {}", wait(pid));
+
+    // One that nobody receives goes with the socket that it is in.
+    let stream = TcpStream::connect(server)?;
+    let (mut other, _) = listener.accept()?;
+    let (here, there) = UnixStream::pair()?;
+    hand_over(
+        SENDMSG,
+        here.as_raw_fd() as usize,
+        stream.as_raw_fd() as u32,
+    );
+    drop(stream);
+    other.set_read_timeout(Some(Duration::from_millis(50)))?;
+    let still_there = other.read(&mut [0; 1]).map_err(|e| e.kind());
+    drop((here, there));
+    other.set_read_timeout(Some(LONG))?;
+    println!(
+        "on its way: {still_there:?}, {:?}",
+        other.read(&mut [0; 1]).ok()
+    );
+    Ok(())
+}
+
 /// At 127.0.0.1, where nobody else gets in. Needs no network.
 fn here() -> io::Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
@@ -294,6 +366,7 @@ fn here() -> io::Result<()> {
     stream.read_to_string(&mut answer)?;
     println!("the {answer}: {}", wait(pid));
 
+    passed_on(own, &listener)?;
     drop(listener);
     let nobody = TcpStream::connect(own).map(|_| ()).map_err(|e| e.kind());
     println!("nobody there: {nobody:?}");

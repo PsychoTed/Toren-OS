@@ -6,7 +6,9 @@
 use crate::calls::{Reply, int};
 use crate::files::{Object, Open};
 use crate::layout::words;
-use crate::network::{NetError, NetSocket, NetState, Network, Phase, Remote, Transport};
+use crate::network::{
+    NetError, NetSocket, NetState, Network, Phase, Remote, SentSocket, Transport,
+};
 use crate::ready::{INPUT, OUTPUT, State, when};
 use crate::{Errno, Files, Host, Process, Source};
 use alloc::vec::Vec;
@@ -56,22 +58,27 @@ const UDP: u32 = net::IPPROTO_UDP as u32;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Inet {
+    /// Of this process. Nothing while it is on its way.
     pub(crate) socket: NetSocket,
-    transport: Transport,
-    /// Whom it is connected to, or was told to.
-    peer: Option<Remote>,
+    /// It is on its way to another program.
+    pub(crate) sent: Option<SentSocket>,
+    pub(crate) transport: Transport,
+    /// Whom it is connected to, or was told to. [`Inet::peer`] knows it too if another program did that.
+    pub(crate) peer: Option<Remote>,
     /// What `bind` chose, for `listen`.
-    bound: Option<Remote>,
+    pub(crate) bound: Option<Remote>,
     /// The program knows that TCP is connected.
-    announced: bool,
+    pub(crate) announced: bool,
     /// The program has been told why the connection ended. That is told only once.
-    told: bool,
+    pub(crate) told: bool,
     /// What `shutdown` has ended: receiving and sending.
-    shut: [bool; 2],
+    pub(crate) shut: [bool; 2],
     /// `TCP_NODELAY`.
-    no_delay: bool,
+    pub(crate) no_delay: bool,
     /// How long to wait at most for receiving and for sending (`SO_RCVTIMEO`), in nanoseconds.
-    patience: [u64; 2],
+    pub(crate) patience: [u64; 2],
+    /// Another program got it from this one, or the other way round.
+    pub(crate) is_shared: bool,
 }
 
 /// What a wait for a socket is for.
@@ -141,6 +148,35 @@ impl Inet {
         }
     }
 
+    /// The same socket, on its way to another program. This one keeps it.
+    pub(crate) fn send(&self, host: &mut impl Host) -> Result<Inet, Errno> {
+        Ok(Inet {
+            sent: Some(host.send_socket(self.socket)?),
+            socket: 0,
+            is_shared: true,
+            ..*self
+        })
+    }
+
+    /// It has arrived.
+    pub(crate) fn receive(&mut self, host: &mut impl Host) -> Result<(), Errno> {
+        if let Some(sent) = self.sent {
+            self.socket = host.receive_socket(sent, self.transport)?;
+            self.sent = None;
+            host.release_sent(sent);
+        }
+        Ok(())
+    }
+
+    /// Whom it is connected to, or a UDP socket was told to send to.
+    fn peer(&self, host: &mut impl Host) -> Result<Option<Remote>, Errno> {
+        if !self.is_shared {
+            return Ok(self.peer);
+        }
+        let [_, peer] = network(host)?.addresses(self.socket);
+        Ok((peer != Remote::default()).then_some(peer))
+    }
+
     fn source(&self, state: &NetState) -> Source {
         let [came, went] = state.changes;
         Source::NetChanged(self.socket, came, went)
@@ -188,6 +224,7 @@ impl Process {
         self.files.check_room(1, limit)?;
         let inet = Inet {
             socket: network.open(transport)?,
+            sent: None,
             transport,
             peer: None,
             bound: None,
@@ -196,6 +233,7 @@ impl Process {
             shut: [false; 2],
             no_delay: false,
             patience: [u64::MAX; 2],
+            is_shared: false,
         };
         let flags = raw::O_RDWR | options & raw::O_NONBLOCK;
         let open = Open::new(host, Object::Inet(inet), flags);
@@ -294,6 +332,8 @@ impl Process {
         let flags = self.inet_flags(host, fd)?;
         let mut inet = *self.inet_mut(fd)?;
         if inet.transport == Transport::Udp {
+            // For those who have the socket too.
+            network(host)?.connect(inet.socket, to.unwrap_or_default())?;
             self.inet_mut(fd)?.peer = to;
             return Ok(0);
         }
@@ -372,16 +412,17 @@ impl Process {
         let nobody = Remote::default();
         let peek = self.call().peek;
         let [no_input, _] = inet.shut;
+        // Only the one it is connected to counts.
+        let peer = match inet.transport {
+            Transport::Tcp => None,
+            Transport::Udp => inet.peer(host)?,
+        };
         loop {
             if no_input && network(host)?.state(inet.socket).waiting == 0 {
                 return Ok((0, nobody));
             }
             match network(host)?.receive(inet.socket, buf, peek) {
-                // Only the one it is connected to counts.
-                Ok((_, from))
-                    if inet.transport == Transport::Udp
-                        && inet.peer.is_some_and(|peer| peer != from) =>
-                {
+                Ok((_, from)) if peer.is_some_and(|peer| peer != from) => {
                     if peek {
                         // Out of the way.
                         network(host)?.receive(inet.socket, &mut [0], false)?;
@@ -414,7 +455,13 @@ impl Process {
     ) -> Result<usize, Errno> {
         let to = match inet.transport {
             Transport::Tcp => None,
-            Transport::Udp => Some(to.or(inet.peer).ok_or(Errno::EDESTADDRREQ)?),
+            Transport::Udp => {
+                let to = match to {
+                    None => inet.peer(host)?,
+                    to => to,
+                };
+                Some(to.ok_or(Errno::EDESTADDRREQ)?)
+            }
         };
         let [_, no_output] = inet.shut;
         loop {
@@ -731,6 +778,7 @@ impl Process {
         };
         let inet = Inet {
             socket,
+            sent: None,
             transport: Transport::Tcp,
             peer: Some(peer),
             bound: None,
@@ -739,6 +787,7 @@ impl Process {
             shut: [false; 2],
             no_delay: listener.no_delay,
             patience: listener.patience,
+            is_shared: false,
         };
         if addr != 0
             && let Err(e) = self.put_inet_address(host, peer, [addr, len])
@@ -763,7 +812,7 @@ impl Process {
         };
         let inet = *self.inet_mut(fd)?;
         let connected = match inet.transport {
-            Transport::Udp => inet.peer.is_some(),
+            Transport::Udp => inet.peer(host)?.is_some(),
             Transport::Tcp => network(host)?.state(inet.socket).phase == Phase::Connected,
         };
         if !connected {
@@ -792,10 +841,10 @@ impl Process {
             if tcp && network(host)?.state(inet.socket).phase != Phase::Connected {
                 return Err(Errno::ENOTCONN);
             }
-            inet.peer.ok_or(Errno::ENOTCONN)?
+            inet.peer(host)?.ok_or(Errno::ENOTCONN)?
         } else {
             let [own, _] = network(host)?.addresses(inet.socket);
-            match (inet.transport, inet.peer) {
+            match (inet.transport, inet.peer(host)?) {
                 (Transport::Tcp, _) => own,
                 (_, None) => Remote {
                     address: [0; 4],
@@ -907,6 +956,27 @@ impl Process {
     }
 }
 
+/// One that is on its way.
+#[cfg(test)]
+pub(crate) fn on_its_way(sent: SentSocket) -> Inet {
+    Inet {
+        socket: 0,
+        sent: Some(sent),
+        transport: Transport::Tcp,
+        peer: Some(Remote {
+            address: [192, 0, 2, 7],
+            port: 80,
+        }),
+        bound: None,
+        announced: true,
+        told: false,
+        shut: [true, false],
+        no_delay: true,
+        patience: [1, u64::MAX],
+        is_shared: true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -936,6 +1006,8 @@ mod tests {
         visitors: u32,
         /// What `bind` gave it.
         own: Remote,
+        /// Of the last `connect`.
+        peer: Remote,
     }
 
     /// Everybody answers with what was sent, after so many more calls of the library.
@@ -1013,6 +1085,7 @@ mod tests {
                 no_delay: false,
                 visitors: 0,
                 own: Remote::default(),
+                peer: Remote::default(),
             };
             self.sockets.insert(self.last, far);
             Ok(self.last)
@@ -1031,7 +1104,12 @@ mod tests {
         }
 
         fn connect(&mut self, socket: NetSocket, to: Remote) -> Result<(), NetError> {
-            assert_eq!(self.at(socket).phase, Phase::Unconnected);
+            let far = self.at(socket);
+            far.peer = to;
+            if far.transport == Transport::Udp {
+                return Ok(());
+            }
+            assert_eq!(far.phase, Phase::Unconnected);
             let end = match (to.address, to.port) {
                 ([127, ..], _) => return Err(NetError::Address),
                 ([10, ..], _) => return Err(NetError::Denied),
@@ -1173,7 +1251,7 @@ mod tests {
                     port: 50_000,
                 },
             };
-            [own, Remote::default()]
+            [own, far.peer]
         }
     }
 
@@ -1556,6 +1634,61 @@ mod tests {
         // Datagrams are not built.
         let fd = w.socket(net::SOCK_DGRAM);
         assert_eq!(w.bind(fd, HERE, 0), error(Errno::EADDRNOTAVAIL));
+    }
+
+    /// Through a pair of Unix sockets, back to the same program. Returns its new number.
+    fn pass(w: &mut World, fd: u64) -> u64 {
+        w.write(AT + 64, &[0; 8]);
+        assert_eq!(w.call(__NR_socketpair, &[1, 1, 0, AT + 64]), 0);
+        let pair = w.bytes::<8>(AT + 64);
+        let [here, there] =
+            [0, 4].map(|at| u64::from(u32::from_le_bytes(pair[at..at + 4].try_into().unwrap())));
+        let message = [0, 0, AT + 0x100, 1, AT + 0x120, 24, 0];
+        w.write(AT + 0x80, &message.map(u64::to_le_bytes).concat());
+        w.write(AT + 0x100, &[BUFFER, 1].map(u64::to_le_bytes).concat());
+        w.write(
+            AT + 0x120,
+            &[20, 1 << 32 | 1, fd].map(u64::to_le_bytes).concat(),
+        );
+        assert_eq!(w.call(__NR_sendmsg, &[here, AT + 0x80, 0]), 1);
+        w.write(AT + 0x130, &[0; 8]);
+        assert_eq!(w.call(__NR_recvmsg, &[there, AT + 0x80, 0]), 1);
+        for fd in [here, there] {
+            assert_eq!(w.call(__NR_close, &[fd]), 0);
+        }
+        u32::from_le_bytes(w.bytes(AT + 0x130)).into()
+    }
+
+    #[test]
+    fn a_socket_goes_to_another_program() {
+        let mut w = World::new(0);
+        let own = w.socket(net::SOCK_DGRAM);
+        let theirs = pass(&mut w, own);
+        assert_ne!(own, theirs);
+        // What one of them does, the other sees.
+        assert_eq!(
+            w.call(__NR_write, &[theirs, BUFFER, 1]),
+            error(Errno::EDESTADDRREQ)
+        );
+        assert_eq!(w.connect(own, FAR, 9), 0);
+        w.write(BUFFER, b"x");
+        assert_eq!(w.call(__NR_write, &[theirs, BUFFER, 1]), 1);
+        assert_eq!(w.call(__NR_read, &[theirs, BUFFER, 9]), 1);
+        // The socket stays as long as one has it.
+        assert_eq!(w.call(__NR_close, &[own]), 0);
+        assert_eq!(w.call(__NR_write, &[theirs, BUFFER, 1]), 1);
+        assert_eq!(w.call(__NR_close, &[theirs]), 0);
+
+        let own = w.socket(net::SOCK_STREAM);
+        let theirs = pass(&mut w, own);
+        assert_eq!(w.connect(own, FAR, 80), 0);
+        w.write(AT + 32, &16u32.to_le_bytes());
+        assert_eq!(w.call(__NR_getpeername, &[theirs, AT, AT + 32]), 0);
+        let far = Remote {
+            address: FAR,
+            port: 80,
+        };
+        assert_eq!(w.bytes(AT), far.to_bytes());
     }
 
     #[test]

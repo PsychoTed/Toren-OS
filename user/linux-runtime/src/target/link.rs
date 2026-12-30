@@ -54,6 +54,11 @@ pub const DOOR: u32 = 8;
 /// The memory of a pipe (u64) that an answer offered, and what wakes the process at its other end, as capabilities. Without them
 /// if there is none any more.
 pub const DIRECT: u32 = 9;
+/// The capability is a socket of the network for another program. The answer is its number (u64), or empty if there is no room or
+/// the process may not.
+pub const SEND_SOCKET: u32 = 10;
+/// The socket with this number (u64), which the process got from another program. Without a capability if somebody has it already.
+pub const RECEIVE_SOCKET: u32 = 11;
 
 /// In a process's notification: there may be something for a thread that waits.
 pub const CHANGED: u64 = 1;
@@ -184,6 +189,22 @@ impl Link {
             }
         });
         found
+    }
+
+    pub fn send_socket(&mut self, socket: OwnedHandle) -> Option<u64> {
+        let mut number = None;
+        self.ask(SEND_SOCKET, &[], Some(socket), |payload, _| {
+            number = payload.try_into().map(u64::from_le_bytes).ok();
+        });
+        number
+    }
+
+    pub fn receive_socket(&mut self, number: u64) -> Option<OwnedHandle> {
+        let mut socket = None;
+        self.ask(RECEIVE_SOCKET, &[&number.to_le_bytes()], None, |_, caps| {
+            socket = caps.next().map(OwnedHandle::from_received);
+        });
+        socket
     }
 
     /// The ways to the files that this process, which is confined, may use.

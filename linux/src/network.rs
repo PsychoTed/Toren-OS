@@ -6,6 +6,8 @@ use crate::Errno;
 
 /// The host's name for a socket. Never used again for another one.
 pub type NetSocket = u64;
+/// Its name for one on its way to another program. Never used again either, and the same for all programs.
+pub type SentSocket = u64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Transport {
@@ -106,7 +108,8 @@ pub trait Network {
     /// Give a TCP socket an address in 127.0.0.0/8, with any free port if that is 0. Only this program and those that it
     /// started can connect to it then.
     fn bind(&mut self, socket: NetSocket, to: Remote) -> Result<(), NetError>;
-    /// Begin to connect a TCP socket. [`Network::state`] tells how it goes.
+    /// Begin to connect a TCP socket. [`Network::state`] tells how it goes. For UDP only [`Network::addresses`] tells `to` from
+    /// now on, for all who share the socket.
     fn connect(&mut self, socket: NetSocket, to: Remote) -> Result<(), NetError>;
     /// Let others connect to this port of the machine, or to a free one if it is 0. After [`Network::bind`] it has one, and
     /// `port` is 0. At most `backlog` wait.

@@ -69,7 +69,9 @@ pub use host::{
 pub use memory::{AddressSpace, Mapping, Range, SharedFile};
 pub use namespaces::Namespaces;
 pub use netlink::Netlink;
-pub use network::{Interface, NetError, NetSocket, NetState, Network, Phase, Remote, Transport};
+pub use network::{
+    Interface, NetError, NetSocket, NetState, Network, Phase, Remote, SentSocket, Transport,
+};
 pub use process::{Config, LoadError, Outcome, Process, Program, Registers, Start};
 pub use signal_calls::Fault;
 pub use signals::{Detail, Info};

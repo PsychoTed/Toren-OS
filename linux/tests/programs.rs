@@ -1209,7 +1209,9 @@ fn wine() {
     f.needs(&server);
     // The server's socket and files.
     f.system.create_folders("/tmp");
-    f.needs(&modules.join("x86_64-unix/ntdll.so"));
+    for name in ["ntdll.so", "ws2_32.so"] {
+        f.needs(&modules.join("x86_64-unix").join(name));
+    }
     f.needs(Path::new("/usr/share/wine/nls"));
     // The C library opens it by name when a thread ends.
     f.needs(Path::new("/usr/lib/x86_64-linux-gnu/libgcc_s.so.1"));
@@ -1222,7 +1224,13 @@ fn wine() {
     }
     f.folder("dosdevices");
     f.link("dosdevices/c:", "../drive_c");
-    for name in ["kernel32.dll", "kernelbase.dll", "ntdll.dll"] {
+    for name in [
+        "kernel32.dll",
+        "kernelbase.dll",
+        "ntdll.dll",
+        "ucrtbase.dll",
+        "ws2_32.dll",
+    ] {
         let module = modules.join("x86_64-windows").join(name);
         f.needs(&module);
         f.file(&format!("{path}{name}"), &fs::read(module).unwrap());
@@ -1239,6 +1247,8 @@ fn wine() {
         "WINEDLLOVERRIDES=services.exe,explorer.exe,conhost.exe,wineboot.exe=",
         wine.to_str().unwrap(),
         "C:\\test.exe",
+        // The network of these tests has no way back to this machine.
+        "offline",
     ];
     let argv: Vec<&[u8]> = std::iter::once(&"busybox")
         .chain(&args)

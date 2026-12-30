@@ -2,7 +2,6 @@
 
 //! The program's file descriptors, and the open files they stand for.
 
-use crate::NetSocket;
 use crate::inet::Inet;
 use crate::paths::Location;
 use crate::ready::Epoll;
@@ -11,6 +10,7 @@ use crate::{
     Card, Counter, End, Entry, Errno, Files, Host, Listener, LockOwner, Node, OpenFile, Opened,
     PairNumber, Passed, Pipe, Pipes, Side, Stream, Watcher,
 };
+use crate::{NetSocket, SentSocket};
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use linux_raw_sys::general as raw;
@@ -29,6 +29,8 @@ pub enum Hold {
     Pair(PairNumber, Side),
     Watcher(Watcher),
     Card(Card),
+    /// A socket for the network on its way to another program.
+    Sent(SentSocket),
 }
 
 impl Hold {
@@ -43,6 +45,7 @@ impl Hold {
             Hold::Pair(pair, side) => host.pipes().hold_pair(pair, side),
             Hold::Watcher(watcher) => host.watching().hold_watcher(watcher),
             Hold::Card(card) => drop(host.cards().map(|cards| cards.hold_card(card))),
+            Hold::Sent(sent) => host.hold_sent(sent),
         }
     }
 
@@ -56,6 +59,7 @@ impl Hold {
             Hold::Pair(pair, side) => host.pipes().release_pair(pair, side),
             Hold::Watcher(watcher) => host.watching().release_watcher(watcher),
             Hold::Card(card) => drop(host.cards().map(|cards| cards.release_card(card))),
+            Hold::Sent(sent) => host.release_sent(sent),
         }
     }
 }
@@ -112,9 +116,10 @@ impl Object {
         }
     }
 
+    /// Of this process: not one on its way.
     fn inet_socket(&self) -> Option<NetSocket> {
         match self {
-            Object::Inet(inet) => Some(inet.socket),
+            Object::Inet(inet) if inet.sent.is_none() => Some(inet.socket),
             _ => None,
         }
     }
@@ -132,9 +137,8 @@ impl Object {
             Object::Counter { counter, .. }
             | Object::Timer { counter, .. }
             | Object::Fence(counter) => (Some(Hold::Counter(*counter)), None),
-            Object::Console { .. } | Object::Device(_) | Object::Epoll(_) | Object::Inet(_) => {
-                (None, None)
-            }
+            Object::Inet(inet) => (inet.sent.map(Hold::Sent), None),
+            Object::Console { .. } | Object::Device(_) | Object::Epoll(_) => (None, None),
         };
         one.into_iter()
             .chain(socket.into_iter().flat_map(Socket::holds))
@@ -143,10 +147,10 @@ impl Object {
     /// Hold the host's things once more.
     pub fn hold(&self, host: &mut impl Host) {
         self.holds().for_each(|hold| hold.add(host));
-        if let Object::Inet(inet) = self
+        if let Some(socket) = self.inet_socket()
             && let Some(network) = host.network()
         {
-            network.hold(inet.socket);
+            network.hold(socket);
         }
     }
 
@@ -170,10 +174,10 @@ impl Object {
 
     fn release_own(&self, host: &mut impl Host) {
         self.holds().for_each(|hold| hold.release(host));
-        if let Object::Inet(inet) = self
+        if let Some(socket) = self.inet_socket()
             && let Some(network) = host.network()
         {
-            network.release(inet.socket);
+            network.release(socket);
         }
     }
 }
@@ -223,13 +227,30 @@ impl Open {
     }
 
     /// The same open file for another program, held once more.
-    pub fn pass(&self, host: &mut impl Host) -> Passed {
-        self.hold(host);
-        Passed(Open {
+    pub fn pass(&self, host: &mut impl Host) -> Result<Passed, Errno> {
+        let object = match &self.object {
+            Object::Inet(inet) => Object::Inet(inet.send(host)?),
+            object => {
+                object.hold(host);
+                object.clone()
+            }
+        };
+        host.files().hold_open(self.shared);
+        Ok(Passed(Open {
+            object,
+            flags: self.flags,
+            shared: self.shared,
             listing: None,
             path: Vec::new(),
-            ..self.clone()
-        })
+        }))
+    }
+
+    /// One that came from another program is this one's now.
+    pub(crate) fn received(&mut self, host: &mut impl Host) -> Result<(), Errno> {
+        if let Object::Inet(inet) = &mut self.object {
+            inet.receive(host)?;
+        }
+        Ok(())
     }
 
     /// What it holds of the host's.
@@ -395,10 +416,10 @@ impl Descriptors {
     /// Give those back that were held for a copy of the table in another process, which has its own.
     pub(crate) fn release_inet(&self, host: &mut impl Host) {
         for (open, _) in self.opens.iter().flatten() {
-            if let Object::Inet(inet) = &open.object
+            if let Some(socket) = open.object.inet_socket()
                 && let Some(network) = host.network()
             {
-                network.release(inet.socket);
+                network.release(socket);
             }
         }
     }

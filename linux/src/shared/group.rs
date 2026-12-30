@@ -13,8 +13,8 @@ use crate::ram::{OpenFiles, PipeTable, ProgramTable};
 use crate::system_files::{self, MAX_ARGUMENTS, is_system};
 use crate::{
     Address, Connect, Connection, Counter, End, FileEvent, Files, HostError, LockOwner,
-    MAX_MESSAGE, Node, OpenFile, PairNumber, Passed, Pipe, PipeState, Pipes, Side, Source, Status,
-    Terminal, Watching,
+    MAX_MESSAGE, Node, OpenFile, PairNumber, Passed, Pipe, PipeState, Pipes, SentSocket, Side,
+    Source, Status, Terminal, Watching,
 };
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
@@ -24,6 +24,8 @@ use linux_raw_sys::general::SIGKILL;
 const MAX_PROCESSES: usize = 64;
 /// How many capabilities the host has for a process, and for each piece of a file in memory.
 const CAPABILITIES: usize = 2;
+/// The most sockets of the network that are on their way to another program. The host has a capability for each.
+pub const MAX_SENT: usize = 64;
 /// Files in memory leave this many for new processes.
 const FOR_PROCESSES: usize = 16;
 /// Of what a program tells about itself, for hosts with little memory.
@@ -77,8 +79,47 @@ pub struct Group<F, M: Memory> {
     /// What happened since [`Group::find_news`].
     pub(super) touched: Vec<Touched>,
     pub(super) servers: Servers,
+    /// Sockets of the network on their way to another program.
+    sent: Sent,
     /// Those that are not only in `pipes`.
     pub(super) direct: BTreeMap<Pipe, DirectPipe<M::Ring>>,
+}
+
+/// Sockets that are on their way, and how often each is held.
+#[derive(Default)]
+struct Sent {
+    holds: BTreeMap<SentSocket, u32>,
+    last: SentSocket,
+    /// For [`Group::sent_gone`].
+    gone: Vec<SentSocket>,
+}
+
+impl Sent {
+    /// `None` if there are too many.
+    fn add(&mut self) -> Option<SentSocket> {
+        if self.holds.len() >= MAX_SENT {
+            return None;
+        }
+        self.last = self.last.checked_add(1)?;
+        self.holds.insert(self.last, 1);
+        Some(self.last)
+    }
+
+    fn hold(&mut self, sent: SentSocket) {
+        if let Some(count) = self.holds.get_mut(&sent) {
+            *count = count.saturating_add(1);
+        }
+    }
+
+    fn release(&mut self, sent: SentSocket) {
+        if let Some(count) = self.holds.get_mut(&sent) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.holds.remove(&sent);
+                self.gone.push(sent);
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -435,6 +476,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             folders: Folders::new(user),
             pipes: PipeTable::default(),
             cards: AllCards::default(),
+            sent: Sent::default(),
             programs: ProgramTable::new(pid, user),
             terminal: Terminal::default(),
             places: [(pid, 0)].into(),
@@ -733,6 +775,30 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
     pub fn has_made(&self, maker: u32, new: u32) -> bool {
         let new = self.processes.get(&new);
         new.is_some_and(|new| new.maker == Some(maker))
+    }
+
+    /// A new number for a socket of the network that `process` puts on its way to another program, held once. The host keeps
+    /// it until it is received or [`Group::sent_gone`] tells the number. `None` if there are too many, or for a confined
+    /// process: whoever gets it could not know that it leads to the network.
+    pub fn new_sent(&mut self, process: u32) -> Option<SentSocket> {
+        let own = self.processes.get_mut(&process)?;
+        if own.confined.is_some() {
+            return None;
+        }
+        let sent = self.sent.add()?;
+        own.add(Hold::Sent(sent));
+        Some(sent)
+    }
+
+    /// Whether `process` may have it: it holds one that came to it.
+    pub fn has_sent(&self, process: u32, sent: SentSocket) -> bool {
+        let own = self.processes.get(&process);
+        own.is_some_and(|own| own.has(Hold::Sent(sent)).is_ok())
+    }
+
+    /// Those that nobody holds any more, since the last call.
+    pub fn sent_gone(&mut self) -> Vec<SentSocket> {
+        core::mem::take(&mut self.sent.gone)
     }
 
     /// How many different things the process holds.
@@ -1036,6 +1102,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                     Hold::Pair(pair, side) => pipes.hold_pair(pair, side),
                     Hold::Watcher(watcher) => files.open_files().hold_watcher(watcher),
                     Hold::Card(card) => self.cards.hold(card),
+                    Hold::Sent(sent) => self.sent.hold(sent),
                 }
                 own.add(hold);
             }
@@ -1532,6 +1599,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             Hold::Pair(pair, side) => self.pipes.release_pair(pair, side),
             Hold::Watcher(watcher) => self.files.open_files().release_watcher(watcher),
             Hold::Card(card) => self.release_card(card),
+            Hold::Sent(sent) => self.sent.release(sent),
         }
     }
 

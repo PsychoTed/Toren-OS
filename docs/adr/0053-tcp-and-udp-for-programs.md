@@ -32,7 +32,7 @@
    |---|---|
    | `OPEN` | A new socket, TCP or UDP. A local port of one's own choice comes with `listen` |
    | `WATCH` | Registers a notification and the bits to raise. Each holder has its own, so two processes that share a socket after `fork` are both woken. One notification can serve many sockets |
-   | `CONNECT` | An address or a name, and a port. Does not wait: `STATE` tells how it went. Only TCP: every datagram has its address |
+   | `CONNECT` | An address or a name, and a port. Does not wait: `STATE` tells how it went. For UDP it only notes the other side, for `ADDRESS`: another process with the socket can ask. Every datagram has its address all the same |
    | `BIND` | An address in 127.0.0.0/8 and a port, for TCP. `LISTEN` lets in only the program itself then, and needs no right |
    | `LISTEN`, `ACCEPT` | Needs `listen`. Only TCP. `ACCEPT` answers with a new socket, which counts for the limits since somebody connected |
    | `SEND`, `RECEIVE` | Never wait. UDP: one datagram a call, with its address. |
