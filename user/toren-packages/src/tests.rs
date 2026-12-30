@@ -34,6 +34,9 @@ struct Files {
     is_newer: bool,
     /// Hangs up after so many files.
     ends: Option<usize>,
+    /// What is to be asked for next, and how often it was said.
+    ahead: Option<(String, u64)>,
+    said: usize,
 }
 
 impl Server for Files {
@@ -45,6 +48,9 @@ impl Server for Files {
     ) -> Result<()> {
         if self.ends == Some(self.asked.len()) {
             return Err(Error::Server(1));
+        }
+        if let Some(ahead) = self.ahead.take() {
+            assert_eq!(ahead, (path.into(), most));
         }
         self.asked.push(path.into());
         let data = match self.instead.get(path) {
@@ -58,6 +64,14 @@ impl Server for Files {
         };
         assert!(data.len() as u64 <= most, "{path}");
         data.chunks(1000).try_for_each(give)
+    }
+
+    fn ahead(&mut self, path: &str, most: u64) {
+        let new = (path.into(), most);
+        if self.ahead.as_ref() != Some(&new) {
+            assert_eq!(self.ahead.replace(new), None);
+            self.said += 1;
+        }
     }
 }
 
@@ -759,6 +773,24 @@ fn an_older_index_is_refused() {
         .write(file, 0, &(NOW - 1).to_le_bytes())
         .unwrap();
     assert_eq!(install(&mut disk, HELLO), Err(Error::Old));
+}
+
+/// [`Files`] checks that what is said comes next.
+#[test]
+fn the_server_hears_what_comes_next() {
+    let (mut disk, keys) = (Memory::new(), keys());
+    let mut packages = Packages {
+        server: Files::default(),
+        disk: &mut disk,
+        keys: &keys,
+        now: NOW,
+        spare: SPARE,
+        language: "en",
+    };
+    assert_eq!(packages.install(HELLO, &mut |_| ()), Ok(true));
+    let Files { asked, said, .. } = packages.server;
+    let loose = asked.iter().filter(|p| p.ends_with(".filez")).count();
+    assert!(loose > 0 && said >= loose, "{said} of {asked:?}");
 }
 
 #[test]

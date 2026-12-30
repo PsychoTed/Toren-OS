@@ -69,6 +69,11 @@ impl<'a> Server<'a> {
         }
     }
 
+    /// Closes the connection. The next file gets a new one.
+    pub fn hang_up(&mut self) {
+        self.stream = None;
+    }
+
     /// Asks for the file at `path` and hands its bytes to `give` as they come. Any status but 200 is an error
     /// (`why::ANSWER`, or `ERR_NOT_FOUND` for 404), and so is a file with more than `most` bytes (`ERR_TOO_LONG`), which
     /// can be seen late. The outer error is the connection's, the inner one what `give` said.
