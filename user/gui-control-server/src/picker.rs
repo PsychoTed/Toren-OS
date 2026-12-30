@@ -204,6 +204,8 @@ pub enum PageApp {
     },
     /// The installed app with this id (ADR-0065).
     Installed(AppId),
+    /// None: the list of all.
+    All,
 }
 
 /// A Permissions page to open (ADR-0037 section 5), over the window `parent` (from its title bar) or on its
@@ -1036,6 +1038,16 @@ mod tests {
             ..installed
         };
         assert!(picker.request_page(question) && picker.request_page(question));
+        assert_eq!(picker.pages.iter().flatten().count(), 4);
+        // The list of all is one more, and only one.
+        let list = Page {
+            app: PageApp::All,
+            parent: None,
+            asks_home: false,
+        };
+        assert!(!picker.request_page(list));
+        picker.next_page();
+        assert!(picker.request_page(list) && picker.request_page(list));
         assert_eq!(picker.pages.iter().flatten().count(), 4);
         picker.set_powerbox(false, |_| {});
         assert_eq!(picker.next_page(), None);

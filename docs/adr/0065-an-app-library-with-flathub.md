@@ -148,7 +148,9 @@ John, 2026-12-29: the user decides what each app may do. On the desktop the padl
 - **Who does what.** The page is the powerbox's, so no app can draw or press it. The powerbox tells the compositor, the compositor the worker that starts the apps, and that one saves the choice and tells `net-service` and
   `sound-service`, which know the app by the badge of its capability. An app that was started in a terminal follows within a second.
   `net-service` knows that an app has tried to reach the home network, and holds its connections (`ASK`). The worker looks every second (`TRIED`) and tells the compositor, which has the powerbox ask, once for each start of the app.
-- **Not built:** the same switches for Toren's own apps, a list of all apps in Settings, and access to all of the user's files. With only the home network an app reaches addresses, not names.
+- **The list of all apps** opens from the Settings group of the Apps menu, and shows what each app may do. One can go by app, and change everything about one of them, or by right, and see and change who has it.
+  It is a window of the powerbox and not a page in the Settings app: whoever draws the switches can press them, and Settings is an app like the others.
+- **Not built:** switches for the internet and the sound of Toren's own apps (the list says that Weather and Music always have them), a way to the list from the Settings app, and access to all of the user's files. With only the home network an app reaches addresses, not names.
   A program that is started from Files without being installed has no network and no page. Toren has no camera and no microphone, and the page says so.
 
 ### What real apps showed

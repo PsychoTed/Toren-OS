@@ -22,6 +22,8 @@ mod dialog;
 #[cfg(any(target_os = "none", test))]
 mod home;
 #[cfg(any(target_os = "none", test))]
+mod list;
+#[cfg(any(target_os = "none", test))]
 mod page;
 #[cfg(target_os = "none")]
 mod service;

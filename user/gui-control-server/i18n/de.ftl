@@ -19,7 +19,6 @@ menu-heading-science = Wissenschaft
 menu-heading-settings = Einstellungen
 menu-heading-system = System
 menu-heading-utility = Zubehör
-menu-heading-app-permissions = App-Berechtigungen
 
 menu-app-terminal = Terminal
 
@@ -37,6 +36,8 @@ menu-settings-appearance-hint = Design und Farben
 menu-settings-autohide-off = Leisten weg: aus
 menu-settings-autohide-on = Leisten weg: an
 menu-settings-autohide-hint = Leisten ausblenden, solange ein Fenster maximiert ist
+menu-settings-permissions = App-Berechtigungen
+menu-settings-permissions-hint = Was jedes Programm darf
 
 menu-power-off = Ausschalten (P)
 menu-power-restart = Neu starten (R)

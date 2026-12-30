@@ -74,3 +74,25 @@ page-remove-all = Tout supprimer
 page-close = Fermer
 page-error-add = Le dossier n'a pas pu être ajouté.
 page-error-rights = La modification a échoué.
+page-back = Retour
+
+# The list of all apps and what each may do.
+list-title = Autorisations des apps
+list-intro = Ce que chaque programme peut faire. Effet immédiat.
+list-all = Tous
+list-internet = Internet
+list-home = Réseau local
+list-sound = Son
+list-files = Fichiers
+list-off = Non
+list-fixed = Toujours autorisé
+list-allowed = Autorisé
+list-denied = Non autorisé
+list-toren = { $app } fait partie de Toren.
+list-linux = { $app } est un programme Linux.
+list-windows = { $app } est un programme Windows.
+list-none = Aucun programme ne le demande.
+list-choose = Choisissez un programme pour changer ce qu’il peut faire.
+list-allow = Autoriser
+list-deny = Ne pas autoriser
+list-open = Modifier...

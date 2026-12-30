@@ -19,7 +19,6 @@ menu-heading-science = Sciences
 menu-heading-settings = Paramètres
 menu-heading-system = Système
 menu-heading-utility = Accessoires
-menu-heading-app-permissions = Autorisations des apps
 
 menu-app-terminal = Terminal
 
@@ -37,6 +36,8 @@ menu-settings-appearance-hint = Thème et couleurs
 menu-settings-autohide-off = Masquer barres : non
 menu-settings-autohide-on = Masquer barres : oui
 menu-settings-autohide-hint = Masquer les barres quand une fenêtre est agrandie
+menu-settings-permissions = Autorisations des apps
+menu-settings-permissions-hint = Ce que chaque programme peut faire
 
 menu-power-off = Éteindre (P)
 menu-power-restart = Redémarrer (R)

@@ -40,9 +40,9 @@ pub enum Target {
     Power(PowerAction),
     /// Turn `desktop.autohide` on or off; the menu stays open.
     AutoHide,
-    /// The Permissions page of the app with this ID, drawn by the
-    /// powerbox (ADR-0037 section 5).
-    Permissions(&'static str),
+    /// All apps and what each may do, drawn by the powerbox
+    /// (ADR-0037 section 5).
+    Permissions,
     /// An installed Linux program, by its place in the menu's list.
     Installed(usize),
 }
@@ -55,7 +55,7 @@ impl Target {
             Self::Place(_) => Some(FILES),
             Self::Settings(page) if SETTINGS_PAGES.contains(&page) => Some(SETTINGS),
             Self::Settings(_) => Some(NO_APP),
-            Self::Power(_) | Self::AutoHide | Self::Permissions(_) | Self::Installed(_) => None,
+            Self::Power(_) | Self::AutoHide | Self::Permissions | Self::Installed(_) => None,
         }
     }
 }
@@ -116,8 +116,8 @@ const fn place(label: &'static str, id: &'static str) -> Row {
 /// The app that Enter launches right after the menu opens.
 const DEFAULT_APP: &str = "terminal";
 
-/// The Settings group's own entries; the App permissions rows follow.
-const FIXED_SETTINGS: [Row; 3] = [
+/// The Settings group.
+const SETTINGS_ROWS: [Row; 4] = [
     Row::Entry {
         label: "menu-settings-localisation",
         hint: Some("menu-settings-localisation-hint"),
@@ -135,35 +135,12 @@ const FIXED_SETTINGS: [Row; 3] = [
         hint: Some("menu-settings-autohide-hint"),
         target: Target::AutoHide,
     },
+    Row::Entry {
+        label: "menu-settings-permissions",
+        hint: Some("menu-settings-permissions-hint"),
+        target: Target::Permissions,
+    },
 ];
-
-/// The heading over the App permissions rows (ADR-0037 section 5).
-pub const PERMISSIONS_HEADING: &str = "menu-heading-app-permissions";
-
-const PERMISSION_ROWS: &[Row] = crate::apps::PERMISSION_ROWS;
-const SETTINGS_LEN: usize = FIXED_SETTINGS.len()
-    + if PERMISSION_ROWS.is_empty() {
-        0
-    } else {
-        1 + PERMISSION_ROWS.len()
-    };
-
-/// The Settings group: its own entries, then a heading and one
-/// Permissions page per installed app, generated from the manifests.
-const SETTINGS_ROWS: [Row; SETTINGS_LEN] = {
-    let mut rows = [Row::Heading(PERMISSIONS_HEADING); SETTINGS_LEN];
-    let mut i = 0;
-    while i < FIXED_SETTINGS.len() {
-        rows[i] = FIXED_SETTINGS[i];
-        i += 1;
-    }
-    let mut j = 0;
-    while j < PERMISSION_ROWS.len() {
-        rows[FIXED_SETTINGS.len() + 1 + j] = PERMISSION_ROWS[j];
-        j += 1;
-    }
-    rows
-};
 
 /// The default tree. `[component.apps_menu]` in `desktop.conf` will be able
 /// to replace it later (ADR-0031 section 2); the IDs stay the same.

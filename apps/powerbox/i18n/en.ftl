@@ -84,3 +84,25 @@ page-remove-all = Remove all
 page-close = Close
 page-error-add = The folder could not be added.
 page-error-rights = That could not be changed.
+page-back = Back
+
+# The list of all apps and what each may do.
+list-title = App permissions
+list-intro = What each program may do. Changes take effect at once.
+list-all = All apps
+list-internet = Internet
+list-home = Home network
+list-sound = Sound
+list-files = Files
+list-off = Off
+list-fixed = Allowed, always
+list-allowed = Allowed
+list-denied = Not allowed
+list-toren = { $app } is a part of Toren.
+list-linux = { $app } is a Linux program.
+list-windows = { $app } is a Windows program.
+list-none = No program asks for this.
+list-choose = Choose a program to change what it may do.
+list-allow = Allow
+list-deny = Don’t allow
+list-open = Change...

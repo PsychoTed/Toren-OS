@@ -13,17 +13,19 @@ use crate::appdata::{APP_DATA, HOME, app_data_path, never_granted, opened_file};
 use crate::ask::Ask;
 use crate::dialog::{self, Dialog, Entry, Folders, Offer, Outcome};
 use crate::home::AskHome;
+use crate::list::{AppList, Item};
 use crate::page::{self, GRANT_FILES_RW, GRANT_HOME, Grants, Page};
 use crate::state::{Session, Shared};
 use crate::store::{Kept, Store};
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 use libtoren::{Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, clock_get};
 use toren_app::Host;
 use toren_fs::{Access, FileError, Granted, Grantor, Kind};
 use toren_gui_proto::installed::{is_windows_program, rights};
 use toren_gui_proto::powerbox::{
-    AppInfo, Event, Failure, Job, MAX_ENCODED, Request, decode_answer, decode_rights,
+    AppInfo, Event, Failure, Job, MAX_ENCODED, Request, decode_answer, decode_app, decode_rights,
 };
 use toren_gui_proto::{ObjectKind, PickEnd, PickKind};
 
@@ -85,6 +87,16 @@ struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
+    /// Ask the compositor, and `read` its answer.
+    fn ask<R>(&self, request: Request<'_>, read: impl Fn(&[u8]) -> Option<R>) -> Option<R> {
+        let mut storage = [0u8; MAX_ENCODED];
+        let mut message = Message::new(&mut storage).ok()?;
+        let len = request.encode(message.buffer_mut()).ok()?;
+        message.set_len(len).ok()?;
+        self.link.call(&mut message, Deadline::Never).ok()?;
+        read(message.bytes())
+    }
+
     fn load(files: &Grantor) -> Store {
         match files.read_file(STORE) {
             Ok(bytes) => Store::decode(&bytes).unwrap_or_else(|| {
@@ -198,14 +210,24 @@ impl Grants for Ctx<'_> {
         Ok(())
     }
 
+    fn apps(&self) -> Vec<Item> {
+        let app = |index| {
+            self.ask(Request::App { index }, |bytes| {
+                decode_app(bytes).ok()?.map(|(info, rights)| Item {
+                    id: String::from(info.id),
+                    label: String::from(info.label),
+                    grants: info.grants,
+                    rights,
+                })
+            })
+        };
+        (0..).map_while(app).collect()
+    }
+
     fn rights(&self, app: &str) -> Option<[u8; 2]> {
-        let mut storage = [0u8; MAX_ENCODED];
-        let mut message = Message::new(&mut storage).ok()?;
-        let request = Request::Rights { id: app };
-        let len = request.encode(message.buffer_mut()).ok()?;
-        message.set_len(len).ok()?;
-        self.link.call(&mut message, Deadline::Never).ok()?;
-        decode_rights(message.bytes()).ok()?
+        self.ask(Request::Rights { id: app }, |bytes| {
+            decode_rights(bytes).ok()?
+        })
     }
 
     fn set_rights(&mut self, app: &str, has: u8) -> Result<(), ()> {
@@ -283,6 +305,13 @@ pub fn run(host: &Host, link: Endpoint, files: Grantor) -> u32 {
             Event::Page(info) => {
                 if let Some(window) = cap {
                     show_page(host, &mut ctx, &info, window);
+                }
+            }
+            Event::List => {
+                if let Some(window) = cap {
+                    let folders = Volume(&files);
+                    let own = RefCell::new(&mut ctx);
+                    let _ = host.window(window, None, AppList::new(&own, folders));
                 }
             }
             Event::AskHome(info) => {
@@ -798,7 +827,8 @@ fn create(files: &Grantor, path: &[u8]) -> Result<(), FileError> {
 /// Show an app's Permissions page until the user closes it.
 fn show_page(host: &Host, ctx: &mut Ctx<'_>, info: &AppInfo<'_>, window: OwnedHandle) {
     let folders = Volume(ctx.files);
-    let page = Page::new(ctx, folders, info);
+    let own = RefCell::new(ctx);
+    let page = Page::new(&own, folders, info);
     let _ = host.window(window, None, page);
 }
 

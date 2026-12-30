@@ -4,7 +4,7 @@
 //!
 //! | Op | Request | Answer |
 //! |---|---|---|
-//! | 1 `APP` | the user's language in two letters (`sv`) and `u32` where to look: 0 for the first app | `u32` where to look for the next one, `u8` 1 if it opens files that the user chooses, else 0, `u8` the id's length, the id and the name, in that language if the app has one; empty if there are no more |
+//! | 1 `APP` | the user's language in two letters (`sv`) and `u32` where to look: 0 for the first app | `u32` where to look for the next one, `u8` 1 if it opens files that the user chooses, else 0, `u8` the [`rights`] that it asks for and `u8` those that it has, with [`rights::SAID_HOME`], `u8` the id's length, the id and the name, in that language if the app has one; empty if there are no more |
 //! | 2 `START` | the user's language in two letters (`sv`), `u8` the length of the keyboard layout's name, the name (`se`), the app's id, and before the language the theme's colours and after it `u8` what a Windows program runs in ([`Engine`], or 0 for what it says of itself), with an endpoint for its windows ([`crate::windows`], send) | `u8` an [`Outcome`], and with [`Outcome::NoProton`] the id to start it with |
 //! | 4 `START_FILE` | the theme's colours, the user's language in two letters and the name of the keyboard layout, with the endpoint for its windows and then the file that the user chose, to read (`READ_AT` of the file service) | as `START` |
 //! | 5 `OPEN` | as `START_FILE`, for a Windows program, and after the layout, with its length before it, the name of the file | as `START`, and then the id of the Windows program ([`own_id`]) |
@@ -22,7 +22,7 @@
 use libtoren::wire::{DecodeError, HEADER_SIZE, Packet, header};
 
 pub const PROTOCOL: u16 = 14;
-pub const VERSION: u16 = 9;
+pub const VERSION: u16 = 10;
 /// As long as a file's name can be.
 pub const ID: usize = 255;
 /// More than fits in a row of the menu.
@@ -620,7 +620,7 @@ impl<'a> Request<'a> {
     }
 }
 
-/// The answer to `APP`, and to `OPENER` and `FORGET`, where `next` says nothing: an app's id and name, and where to look for the next.
+/// The answer to `APP`, and to `OPENER` and `FORGET`, where `next`, `asks` and `has` say nothing: an app's id and name, and where to look for the next.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct App<'a> {
     pub next: u32,
@@ -628,6 +628,9 @@ pub struct App<'a> {
     pub name: Name,
     /// It opens files that the user chooses.
     pub opens: bool,
+    /// The [`rights`] that it asks for, and what it has of that.
+    pub asks: u8,
+    pub has: u8,
 }
 
 /// `None`: there are no more.
@@ -635,7 +638,7 @@ pub fn encode_app(app: Option<App<'_>>, out: &mut [u8]) -> Result<usize, DecodeE
     match app {
         Some(app) => {
             let [a, b, c, d] = app.next.to_le_bytes();
-            let before = [a, b, c, d, app.opens.into()];
+            let before = [a, b, c, d, app.opens.into(), app.asks, app.has];
             encode_two(APP, &before, (app.id, app.name.as_str()), out)
         }
         None => header(out, PROTOCOL, VERSION, APP, 0, 0),
@@ -653,6 +656,10 @@ pub fn decode_app(bytes: &[u8]) -> Result<Option<App<'_>>, DecodeError> {
                 [] => return Err(DecodeError::Length),
                 _ => return Err(DecodeError::Value),
             };
+            let (&[asks, has], rest) = rest.split_first_chunk().ok_or(DecodeError::Length)?;
+            if asks & !rights::ALL != 0 || has & !(asks | rights::SAID_HOME) != 0 {
+                return Err(DecodeError::Value);
+            }
             let (id, name) = decode_two(rest)?;
             check_id(id)?;
             let name = Name::clean(name).ok_or(DecodeError::Value)?;
@@ -661,6 +668,8 @@ pub fn decode_app(bytes: &[u8]) -> Result<Option<App<'_>>, DecodeError> {
                 id,
                 name,
                 opens,
+                asks,
+                has,
             }))
         }
         _ => Err(DecodeError::Operation),
@@ -908,6 +917,8 @@ mod tests {
             id: KMINES,
             name,
             opens: true,
+            asks: rights::INTERNET | rights::HOME,
+            has: rights::HOME | rights::SAID_HOME,
         };
         for app in [
             App {
@@ -923,6 +934,11 @@ mod tests {
         bytes[HEADER_SIZE + 4] = 2;
         let len = encode_app(Some(app), &mut [0; MAX_ENCODED]).unwrap();
         assert_eq!(decode_app(&bytes[..len]), Err(DecodeError::Value));
+        // It has something that it does not ask for, and asks for something that there is not.
+        for (asks, has) in [(rights::INTERNET, rights::SOUND), (rights::SAID_HOME, 0)] {
+            let len = encode_app(Some(App { asks, has, ..app }), &mut bytes).unwrap();
+            assert_eq!(decode_app(&bytes[..len]), Err(DecodeError::Value));
+        }
         let mut own = Rights {
             asks: rights::INTERNET | rights::SOUND,
             has: rights::SOUND | rights::SAID_HOME,

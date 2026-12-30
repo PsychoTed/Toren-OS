@@ -12,8 +12,9 @@ The app (linux/tests/programs/rights.rs) has a window and all the time tries to 
 2. The padlock beside the dock opens its page, which has a switch for each. Without them the app loses the connections that it has
    and gets no new ones. None of it needs a new start.
 3. After a restart of Toren the app starts with what the user chose, and nobody is asked again. Both come back with their switches.
+4. The list of all apps, from the Settings group of the menu, says what the app may do, and changes it there too.
 
-Usage: app-rights.py ISO [PICTURE]
+Usage: app-rights.py ISO [PICTURE [PICTURE-OF-THE-LIST]]
 """
 import os
 import shutil
@@ -139,6 +140,30 @@ class Session:
         self.press(name)
         self.toren.wait(lambda _: self.has(name) == on)
 
+    def open_list(self):
+        """The last entry of the Settings group, which is the fourth with an installed app."""
+        toren = self.toren
+        for key in ("meta_l", "left", "down", "down", "down", "right", "down", "down", "down"):
+            mark = len(toren.transcript)
+            toren.key(key)
+            toren.wait_menu(after=mark)
+        mark = len(toren.transcript)
+        toren.key("ret")
+        toren.wait(lambda nodes: nodes[0].name == "App permissions", after=mark)
+        time.sleep(1)
+
+    def row(self):
+        """What the list says of the app."""
+        # An app without a desktop file is called by the last part of its id.
+        start = APP.rsplit(".", 1)[1] + ", "
+        return next((n.name.removeprefix(start) for n in self.toren.tree()
+                     if n.role == "ListItem" and n.name.startswith(start)), None)
+
+    def change(self, button, now):
+        """The button for the row that is chosen. Then the row says `now`."""
+        self.press(button)
+        self.toren.wait(lambda _: self.row() == now)
+
     def is_asked(self):
         """The question about the home network is there. The app has no answer yet."""
         toren = self.toren
@@ -148,7 +173,7 @@ class Session:
         time.sleep(1)
 
 
-def check(iso, disk, picture=None):
+def check(iso, disk, picture=None, list_picture=None):
     server = ThreadingHTTPServer(("0.0.0.0", 80), Quiet)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     with Toren(iso, disk=disk, devices=NETWORK) as toren:
@@ -184,12 +209,33 @@ def check(iso, disk, picture=None):
         app.turn(INTERNET, True)
         app.says("internet yes")
         print("app rights: both come back at once")
+        app.press("Close")
+        app.open_list()
+        assert app.row() == "Internet, Home network, Sound, Files", app.row()
+        if list_picture:
+            toren.qmp("screendump", {"filename": os.path.abspath(list_picture), "format": "png"})
+        app.press("Internet")
+        toren.wait(lambda _: app.row() == "Allowed")
+        # From the first button to the list, whose last row it is.
+        for _ in range(20):
+            if (now := toren.focused()) and now.role.startswith("List"):
+                break
+            toren.key("tab")
+            time.sleep(0.5)
+            toren.pump()
+        toren.key("end")
+        toren.wait(lambda nodes: any(n.name == "Don’t allow" and "disabled" not in n.flags for n in nodes))
+        app.change("Don’t allow", "Not allowed")
+        app.says("internet lost", "internet no")
+        app.change("Allow", "Allowed")
+        app.says("internet yes")
+        print("app rights: the list of all apps says what it may do, and changes it at once")
 
 
 def main():
     if sys.argv[1:2] == [INSIDE]:
         return in_own_network(check)
-    if len(sys.argv) not in (2, 3):
+    if len(sys.argv) not in (2, 3, 4):
         sys.exit(__doc__)
     folder = Path(tempfile.mkdtemp(prefix="toren-app-rights-"))
     try:

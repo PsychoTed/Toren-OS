@@ -73,3 +73,25 @@ page-remove-all = Ta bort alla
 page-close = Stäng
 page-error-add = Mappen kunde inte läggas till.
 page-error-rights = Det gick inte att ändra.
+page-back = Tillbaka
+
+# The list of all apps and what each may do.
+list-title = Appbehörigheter
+list-intro = Vad varje program får göra. Ändringar gäller direkt.
+list-all = Alla program
+list-internet = Internet
+list-home = Hemnätet
+list-sound = Ljud
+list-files = Filer
+list-off = Av
+list-fixed = Får alltid
+list-allowed = Får
+list-denied = Får inte
+list-toren = { $app } är en del av Toren.
+list-linux = { $app } är ett Linuxprogram.
+list-windows = { $app } är ett Windowsprogram.
+list-none = Inget program ber om det här.
+list-choose = Välj ett program för att ändra vad det får göra.
+list-allow = Tillåt
+list-deny = Tillåt inte
+list-open = Ändra...

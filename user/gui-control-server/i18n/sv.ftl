@@ -18,7 +18,6 @@ menu-heading-science = Vetenskap
 menu-heading-settings = Inställningar
 menu-heading-system = System
 menu-heading-utility = Tillbehör
-menu-heading-app-permissions = Appbehörigheter
 
 menu-app-terminal = Terminal
 
@@ -36,6 +35,8 @@ menu-settings-appearance-hint = Tema och färger
 menu-settings-autohide-off = Dölj paneler: av
 menu-settings-autohide-on = Dölj paneler: på
 menu-settings-autohide-hint = Dölj panelerna när ett fönster är maximerat
+menu-settings-permissions = Appbehörigheter
+menu-settings-permissions-hint = Vad varje program får göra
 
 menu-power-off = Stäng av (P)
 menu-power-restart = Starta om (R)

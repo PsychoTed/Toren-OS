@@ -11,6 +11,7 @@
 //! entry starting with it; in a save dialog typing edits the file name.
 
 use crate::ids;
+use crate::list::ListMsg;
 use crate::page::PageMsg;
 use alloc::string::String;
 use alloc::vec;
@@ -91,6 +92,8 @@ pub enum Msg {
     Tick,
     /// A message of the Permissions page around a dialog.
     Page(PageMsg),
+    /// A message of the list of apps around a page.
+    List(ListMsg),
 }
 
 pub struct Dialog<F> {
@@ -398,7 +401,7 @@ impl<F: Folders> App for Dialog<F> {
                 // instead of unticking it.
                 return Task::Unfocus;
             }
-            Msg::Page(_) => {}
+            Msg::Page(_) | Msg::List(_) => {}
         }
         Task::None
     }
