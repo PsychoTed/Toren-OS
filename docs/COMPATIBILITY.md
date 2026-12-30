@@ -323,6 +323,8 @@ None was tried on a real computer yet. They warn that there is no session bus (D
 * A program that changes the size of its window itself is cut off at the window's edge.
 * A program with a title bar of its own can move, maximize and minimize its window with it, and fill the screen, but only right after the user pressed
   a key or a button in the window. The edges are always Toren's to drag, so its own controls for those do nothing.
+* A program whose window is minimized is told to draw once a second, not with the screen, so it does not use the processor for pictures that nobody sees.
+  It draws at once when the window is back.
 * Menus and tooltips (`xdg_popup`) are drawn inside their window and cannot reach over its edge. Programs hear how much room there is, and
   move or shrink them. One that is still too large is cut off, which small windows with long menus show.
 * The clipboard is shared by the programs of one `linux` command. Toren's own programs, and other `linux` commands, do not see it. Only a program whose
@@ -610,18 +612,21 @@ Known differences from Linux:
 
 * The card is always called `eth0`, and its hardware address is told as zeros: a program does not need it, and could recognize the
   machine by it. A program that wants to be told when something changes hears nothing. The options for strict checks and longer error messages are refused, as by an older Linux.
-* `listen` without `--listen` gives `EACCES`. That a port is taken is told by `listen`, not by `bind`, and after `bind` to port 0
+* `listen` without `--listen` gives `EACCES`. Except at 127.0.0.1, that a port is taken is told by `listen`, not by `bind`, and after `bind` to port 0
   `getsockname` knows the port only once the program listens. At most 16 connections wait for `accept`.
-* `bind` to one address of the machine gives `EADDRNOTAVAIL`, above all to 127.0.0.1: a program that wants to be reached only from
-  this machine must not be open to others. Connections to 127.0.0.1 are refused, also between the programs of one command.
+* 127.0.0.1 is the program's own, with those that it started: it cannot reach other apps there, and they cannot reach it. That is so for TCP.
+  A server that listens at all addresses (0.0.0.0) is not found there. Datagrams to 127.0.0.1 are refused, but for those to port 53, and `bind` gives
+  `EADDRNOTAVAIL` for UDP, as for any other address of the machine.
 * `connect` after `bind` to a port of one's own choice gives `EADDRNOTAVAIL`, and for UDP that `bind` gives `EACCES`.
 * No IPv6 (`EAFNOSUPPORT`), raw sockets, `ping`, broadcast or multicast.
 * A process gets at most 15 network sockets from the one that made it with `fork`, or that starts it, and more if there is no
   console to pass on. Any use of the others but closing them gives `EOPNOTSUPP`. Options and time limits that one process sets
-  later are not seen by the other. A network socket cannot be sent with `SCM_RIGHTS`.
+  later are not seen by the other. That goes for a socket that came with `SCM_RIGHTS` too, where the options of the sender at that moment
+  come along. The host's service has the socket while it is on its way, at most 64 at a time (`EOPNOTSUPP`). A program with
+  its own sandbox ([namespaces](#namespaces-and-capabilities)) can neither send nor receive one: the message comes without it (`MSG_CTRUNC`).
 * `SO_KEEPALIVE`, `SO_LINGER` and `TCP_CORK` are accepted and do nothing.
 * A UDP socket hears only the latest 16 machines and ports that it has sent to, and loses what does not fit in 64 KiB.
-* All programs of one command have 32 network sockets together.
+* All programs of one command have 32 sockets on the network together, and 128 others.
 
 ### Dynamically linked programs
 

@@ -1,4 +1,6 @@
 /kernel/target
+/kernel/third_party/*/target
+/kernel/third_party/*/Cargo.lock
 /build
 /vendor
 /tfs/target

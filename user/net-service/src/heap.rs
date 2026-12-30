@@ -16,8 +16,9 @@ const BASE: u64 = 0x2000_0000;
 const SIZE: u64 = 256 * 1024;
 /// More is mapped when it is needed, that much at a time, and kept.
 const STEP: u64 = 1024 * 1024;
-/// 64 TCP connections with 160 KiB each are 10 MiB (`crate::tcp`).
-const MAX: u64 = SIZE + 14 * STEP;
+/// 64 TCP connections with 160 KiB each are 10 MiB (`crate::tcp`), and 256 ends of those of programs to themselves with
+/// 32 KiB each 8 MiB (`crate::loopback`).
+const MAX: u64 = SIZE + 22 * STEP;
 
 struct Locked {
     busy: AtomicBool,

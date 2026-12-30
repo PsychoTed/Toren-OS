@@ -140,7 +140,7 @@ fn start_module(name: &str, terminal: &crate::mm::tryarc::TryArc<Terminal>, wind
     let mut grants = alloc::vec::Vec::new();
     let info = crate::sysinfo::SystemInfoCap::create().ok_or(Error::NoMemory)?;
     let launcher = crate::launcher::LauncherCap::create().ok_or(Error::NoMemory)?;
-    grants.try_reserve_exact(15).map_err(|_| Error::NoMemory)?;
+    grants.try_reserve_exact(16).map_err(|_| Error::NoMemory)?;
     grants.push(Grant { name: "console", object: Object::Console(terminal.clone()), rights: rights::READ | rights::WRITE, under: None, flags: flags::TRANSFERABLE });
     grants.push(Grant { name: "spawner", object: Object::Spawner(spawner), rights: rights::SEND, under: None, flags: 0 });
     grants.push(Grant { name: crate::power::CAP, object: Object::Power(power), rights: rights::SEND, under: None, flags: 0 });
@@ -178,7 +178,7 @@ fn start_module(name: &str, terminal: &crate::mm::tryarc::TryArc<Terminal>, wind
         grants.extend(crate::virtual_guest::host::wifi_grant());
     }
     #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
-    grants.extend(crate::virtual_guest::host::sound_grant());
+    grants.extend(crate::virtual_guest::host::sound_grant().into_iter().chain(crate::virtual_guest::host::graphics_grant()));
     // Without a served disk there is nothing foreign to read: no `foreign` command.
     let foreign = crate::fs::foreign_grant();
     let fsread = foreign.as_ref().and_then(|_| BootModuleGrant::find(crate::fs::FSREAD, "image-fsread", IMAGE_MAX));
@@ -444,6 +444,14 @@ fn wait_spawned_done() {
     }
 }
 
+/// How many crashes of programs the event log holds.
+#[cfg(feature = "test-cases")]
+fn faults_logged() -> usize {
+    let mut faults = 0;
+    crate::event::for_each(&mut |event| faults += usize::from(event.id == crate::event::EventId::UserFault));
+    faults
+}
+
 /// Test cases (`test.rs`): start the user shell, type `lines` and `exit`,
 /// and wait for it to end, at most 30 s. Its output goes to the console
 /// (and serial port), where tests/run.sh checks it. `reboot` and
@@ -628,6 +636,8 @@ pub fn test_case() -> bool {
     ];
     /// Steps that start programs which print and end on their own.
     const STARTS: &[&str] = &["run elftest from-user-shell", "pair ipc-demo ipc-demo-server ipc-demo-client"];
+    /// `run` returns when the program has started; the next line looks for its crash.
+    const CRASHES: &str = "run crash fault";
     if let Err(e) = crate::fs::start() {
         line(format_args!("user_shell fail fs {e:?}"));
         return false;
@@ -675,7 +685,14 @@ pub fn test_case() -> bool {
                 type_key(terminal::KEY_UP);
                 type_key(terminal::KEY_CTRL_C);
             }
+            let faults = faults_logged();
             type_line(&t, cmd);
+            if cmd == CRASHES {
+                let deadline = crate::time::uptime_ms() + 10_000;
+                while faults_logged() == faults && crate::time::uptime_ms() < deadline {
+                    crate::sched::sleep_ms(1);
+                }
+            }
             // Let the programs these lines start finish printing before
             // the next line is typed: output that lands inside an echoed
             // line hides it from the matcher below.
