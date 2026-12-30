@@ -678,8 +678,8 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
             "Linux-appar från Flathub: sök, installera, starta och ta bort",
         ),
         Msg::ArgApps => (
-            "list | find <text> | install <app> | update | run <app> | remove <app>",
-            "list | find <text> | install <app> | update | run <app> | remove <app>",
+            "list | find <text> | install <app> | update | run <app> | log [app] | remove <app>",
+            "list | find <text> | install <app> | update | run <app> | log [app] | remove <app>",
         ),
         Msg::AppsMarks => (
             "+ Flathub has confirmed who publishes the app, ? it has not, (!) no longer maintained",

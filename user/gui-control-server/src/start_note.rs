@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! What the desktop says while an installed app starts, until its first window is there.
 //!
-//! Most apps are quicker than [`QUIET_NS`], and then it says nothing. The first Windows program waits for Wine to make its
-//! `C:`, which takes about a minute, and it says that at once.
+//! Most apps are quicker than [`QUIET_NS`], and then it says nothing. A Windows program may have to wait for Wine to make its
+//! `C:`, which takes about a minute, and it says that at once. One that ends before it has shown anything is told of as well.
 //!
 //! Pure state, without drawing.
 #![forbid(unsafe_code)]
@@ -11,9 +11,13 @@ use toren_gui_proto::installed::Name;
 
 /// A start that takes no longer than this needs no word.
 const QUIET_NS: u64 = 2_000_000_000;
+/// After this long the user may think that nothing happens.
+const SLOW_NS: u64 = 20_000_000_000;
+/// How long it says that the app has ended.
+const ENDED_NS: u64 = 10_000_000_000;
 /// An app that has shown nothing after this long may have no window at all.
 const LAST_NS: u64 = 600_000_000_000;
-/// The first Windows program comes for certain, or ends, but Wine's work takes long on a slow computer.
+/// One that waits for its `C:` comes for certain, or ends, but Wine's work takes long on a slow computer.
 const LAST_FIRST_NS: u64 = 3_600_000_000_000;
 
 /// Which message shows, for the app with which ticket.
@@ -28,7 +32,16 @@ struct Start {
     /// When to say it, and when to stop.
     from: u64,
     until: u64,
-    is_first: bool,
+    is: Is,
+}
+
+#[derive(PartialEq)]
+enum Is {
+    Starting,
+    /// It is a Windows program and has no `C:` yet.
+    First,
+    /// It has ended without a window.
+    Ended,
 }
 
 impl StartNote {
@@ -39,15 +52,15 @@ impl StartNote {
             name,
             from: now.saturating_add(QUIET_NS),
             until: now.saturating_add(LAST_NS),
-            is_first: false,
+            is: Is::Starting,
         });
     }
 
-    /// It is the first Windows program, which has to wait.
+    /// It is a Windows program that has to wait for its `C:`.
     pub fn is_first(&mut self, ticket: u64) {
         if let Some(start) = self.0.as_mut().filter(|start| start.ticket == ticket) {
             start.until = start.from.saturating_add(LAST_FIRST_NS);
-            (start.from, start.is_first) = (0, true);
+            (start.from, start.is) = (0, Is::First);
         }
     }
 
@@ -60,7 +73,15 @@ impl StartNote {
         }
     }
 
-    /// The app has a window now, has ended, or did not start.
+    /// The app has ended.
+    pub fn ended(&mut self, ticket: u64, now: u64) {
+        if let Some(start) = self.0.as_mut().filter(|start| start.ticket == ticket) {
+            (start.from, start.until) = (0, now.saturating_add(ENDED_NS));
+            start.is = Is::Ended;
+        }
+    }
+
+    /// The app has a window now, or did not start.
     pub fn over(&mut self, ticket: u64) {
         self.0.take_if(|start| start.ticket == ticket);
     }
@@ -68,9 +89,11 @@ impl StartNote {
     /// What to say now.
     pub fn message(&self, now: u64) -> Option<Message> {
         let start = self.0.as_ref()?;
-        let id = match start.is_first {
-            true => "linux-file-first",
-            false => "linux-app-starting",
+        let id = match start.is {
+            Is::Ended => "linux-app-no-window",
+            Is::First => "linux-file-first",
+            Is::Starting if now >= start.slow() => "linux-app-slow",
+            Is::Starting => "linux-app-starting",
         };
         (start.from..start.until)
             .contains(&now)
@@ -84,7 +107,15 @@ impl StartNote {
     /// When [`StartNote::message`] has another answer.
     pub fn deadline(&self, now: u64) -> Option<u64> {
         let start = self.0.as_ref()?;
-        [start.from, start.until].into_iter().find(|&at| now < at)
+        let slow = (start.is == Is::Starting).then_some(start.slow());
+        let times = [Some(start.from), slow, Some(start.until)];
+        times.into_iter().flatten().find(|&at| now < at)
+    }
+}
+
+impl Start {
+    fn slow(&self) -> u64 {
+        self.from.saturating_add(SLOW_NS)
     }
 }
 
@@ -133,6 +164,36 @@ mod tests {
     }
 
     #[test]
+    fn a_very_slow_one_is_not_forgotten() {
+        let note = started();
+        let slow = 10 + QUIET_NS + SLOW_NS;
+        assert_eq!(note.deadline(10 + QUIET_NS), Some(slow));
+        assert_eq!(note.message(slow - 1), Some((7, "linux-app-starting")));
+        assert_eq!(note.message(slow), Some((7, "linux-app-slow")));
+    }
+
+    #[test]
+    fn one_that_ends_without_a_window_is_told_of() {
+        for is_first in [false, true] {
+            let mut note = started();
+            if is_first {
+                note.is_first(7);
+            }
+            note.ended(6, 20);
+            assert_ne!(note.message(20), Some((7, "linux-app-no-window")));
+            note.ended(7, 20);
+            assert_eq!(note.message(20), Some((7, "linux-app-no-window")));
+            assert_eq!(note.deadline(20), Some(20 + ENDED_NS));
+            assert_eq!(note.message(20 + ENDED_NS), None);
+        }
+        // One that had a window has ended as it should.
+        let mut note = started();
+        note.over(7);
+        note.ended(7, 20);
+        assert_eq!(note.message(20), None);
+    }
+
+    #[test]
     fn one_that_ran_before_is_waited_for_by_its_older_ticket() {
         let mut note = started();
         note.passed(Some(3));
@@ -149,7 +210,7 @@ mod tests {
     #[test]
     fn an_app_without_windows_is_not_waited_for_for_ever() {
         let note = started();
-        assert_eq!(note.deadline(10 + QUIET_NS), Some(10 + LAST_NS));
+        assert_eq!(note.deadline(10 + QUIET_NS + SLOW_NS), Some(10 + LAST_NS));
         assert_eq!(note.message(10 + LAST_NS), None);
         assert_eq!(note.deadline(10 + LAST_NS), None);
     }
@@ -162,7 +223,12 @@ mod tests {
             include_str!("../i18n/de.ftl"),
             include_str!("../i18n/fr.ftl"),
         ] {
-            for id in ["linux-app-starting", "linux-file-first"] {
+            for id in [
+                "linux-app-starting",
+                "linux-app-slow",
+                "linux-app-no-window",
+                "linux-file-first",
+            ] {
                 assert!(file.lines().any(|l| l.starts_with(&format!("{id} ="))));
             }
         }

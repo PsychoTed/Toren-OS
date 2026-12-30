@@ -539,7 +539,7 @@ fn who_breaks_the_protocol_goes() {
         assert!(bus.has_ended(program), "{bad:?}");
         bus.disconnect(program);
     }
-    // GLib asks like this, and sends no files after the answer.
+    // GLib asks like this. After a no it would end the program that wants to send a file.
     let program = bus.connect(1);
     bus.receive(
         program,
@@ -547,7 +547,7 @@ fn who_breaks_the_protocol_goes() {
     );
     let output = String::from_utf8(bus.output(program).to_vec()).unwrap();
     let id = "01".repeat(16);
-    let wanted = format!("REJECTED EXTERNAL\r\nOK {id}\r\nERROR \"files cannot be sent\"\r\n");
+    let wanted = format!("REJECTED EXTERNAL\r\nOK {id}\r\nAGREE_UNIX_FD\r\n");
     assert_eq!(output, wanted);
     bus.sent(program, output.len());
     // Before it has a name it can do nothing else.
@@ -558,6 +558,41 @@ fn who_breaks_the_protocol_goes() {
     };
     bus.receive(program, &signal.write(&[]));
     assert!(bus.has_ended(program));
+}
+
+/// Of a message with a file nobody else gets anything, and only who sent it hears of it.
+#[test]
+fn files_go_nowhere() {
+    let mut bus = Bus::new([1; 16], 0);
+    let [reader, writer] = [1, 2].map(|process| {
+        let program = bus.connect(process);
+        bus.receive(program, b"\0AUTH EXTERNAL 30\r\nBEGIN\r\n");
+        let hello = call(BUS, PATH, BUS, "Hello");
+        bus.receive(program, &Header { serial: 1, ..hello }.write(&[]));
+        bus.sent(program, bus.output(program).len());
+        program
+    });
+    for (flags, serial) in [(0, 2), (NO_REPLY, 3)] {
+        let mut call = call(&unique(reader), "/", "a.b", "C");
+        (call.serial, call.flags) = (serial, flags);
+        let plain = call.write(&[]);
+        // One more field, for the number of files: `y`, `v` with `u`.
+        let fields = u32::from_le_bytes(plain[12..16].try_into().unwrap()) as usize;
+        let mut message = plain[..16 + fields].to_vec();
+        message.resize(message.len().next_multiple_of(8), 0);
+        message.extend([9, 1, b'u', 0, 1, 0, 0, 0]);
+        let fields = message.len() as u32 - 16;
+        message[12..16].copy_from_slice(&fields.to_le_bytes());
+        assert_eq!(wire::read(&message).unwrap().0.files, 1);
+        bus.receive(writer, &message);
+        assert!(bus.output(reader).is_empty());
+        let (header, _) = wire::read(bus.output(writer)).unwrap();
+        let name = "org.freedesktop.DBus.Error.NotSupported";
+        assert_eq!(header.error.as_deref(), Some(name));
+        assert_eq!(header.reply_to, Some(serial));
+        bus.sent(writer, bus.output(writer).len());
+        assert!(!bus.has_ended(writer));
+    }
 }
 
 /// One that does not read cannot fill the memory.

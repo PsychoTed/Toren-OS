@@ -106,6 +106,8 @@ app-stopped-unexpectedly = { $app } s'est arrêté de manière inattendue
 window-no-memory = Il n'y a pas assez de mémoire pour une autre fenêtre
 
 linux-app-starting = { $app } démarre
+linux-app-slow = { $app } démarre encore. Depuis un disque lent, cela peut prendre des minutes
+linux-app-no-window = { $app } s’est terminé sans afficher de fenêtre
 linux-app-running = { $app } est déjà en cours d'exécution
 linux-app-one-file = { $app } est ouvert et n'accepte pas d'autre fichier. Fermez-le, puis ouvrez le fichier
 linux-app-full = { $app } ne peut pas démarrer : quatre applis installées sont déjà ouvertes
@@ -121,7 +123,7 @@ linux-file-no-program = { $app } n'est pas un programme que ce type d'ordinateur
 linux-file-no-wine = { $app } est un programme Windows. Il faut Wine, qui est dans la bibliothèque d'applications
 linux-app-no-proton = { $app } dessine avec Direct3D. Il faut Proton, qui est dans la bibliothèque d'applications
 linux-app-other-engine = { $app } est ouvert. Fermez-le d'abord, puis choisissez avec quoi le lancer
-linux-file-first = { $app } démarre bientôt. Le premier programme Windows prend environ une minute
+linux-file-first = { $app } démarre bientôt. Son disque C: est créé d’abord, ce qui prend une minute ou plus
 linux-file-no-libraries = { $app } a besoin de bibliothèques absentes ici. Elles viennent avec une application de la bibliothèque d'applications
 
 # Les fichiers du système propres à l'utilisateur sont écartés : le bureau n'a pas tenu une minute, deux fois (ADR-0064).
