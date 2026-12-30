@@ -2,7 +2,9 @@
 
 Extracts the text between the lines "TEST: json-begin <command>" and
 "TEST: json-end <command>" in the serial log and requires it to be exactly
-one valid JSON object. Prints one error per command and exits with 1 if
+one valid JSON object. A self-test may write lines of its own ("TEST: ...")
+in the middle, such as why it is slow; those are shown and are not part of the
+answer (DOS-312). Prints one error per command and exits with 1 if
 anything is wrong.
 """
 
@@ -11,6 +13,8 @@ import re
 import sys
 
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+# As `test::line` in the kernel writes it.
+NOTE = re.compile(r"\n(TEST: [^\n]*)\n")
 
 
 def main(path):
@@ -20,6 +24,10 @@ def main(path):
     if not blocks:
         print("      no JSON blocks in the log")
         return 1
+    for cmd, body in blocks:
+        for note in NOTE.findall(body):
+            print(f"      {cmd} --json: beside the answer: {note[:200]}")
+    blocks = [(cmd, NOTE.sub("", body)) for cmd, body in blocks]
     bad = 0
     for cmd, body in blocks:
         try:
