@@ -89,6 +89,17 @@ To try a card that Toren lends, `build-kernel.sh $W/linux $W/graphics graphics` 
 whose program draws and then lets the guest crash. They are the boot modules `driver-vm-graphics-linux` and `driver-vm-graphics-ramdisk`. The RAM disk may have 64 MiB packed, and
 the guest has 192 MiB for all of it, so `FIRMWARE` should have one card's files.
 
+The guest that Toren's programs draw through has the same boot modules, and its RAM disk comes from
+
+```sh
+tools/driver-vm/build-kernel.sh $W/linux $W/graphics graphics
+tools/driver-vm/build-graphics.sh $W/graphics-parts MESA FIRMWARE $W/graphics.gz
+```
+
+which also builds virglrenderer (`build-renderer.sh`). The shell command `graphics` tells whether it answers. To try it without a card, add `try-lavapipe` to the kernel's
+fragments, let `MESA` have only Ubuntu's `libvulkan_lvp.so`, and set `PACK=libdeflate,9`, which makes it small enough. It needs `meson`, `ninja`, `mkfs.erofs` (erofs-utils), Vulkan's
+loader, and the headers of libdrm, libepoxy and Vulkan.
+
 Needs `gcc`, `make`, `flex`, `bison`, `bc`, `cpio`, the headers of libelf and OpenSSL, QEMU and the Rust target
 `x86_64-unknown-linux-musl`. The login program also needs `pkg-config` and the headers and static libraries of
 `libnl-3`, `libnl-genl-3` and OpenSSL, and the firmware `curl`, `dpkg-deb` and `zstd`. The kernel takes one to two minutes on four cores.

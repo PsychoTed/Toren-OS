@@ -303,6 +303,10 @@ pub struct SvmVcpu<H: X86HostOps> {
     reinjection_event: Option<PendingEvent>,
     /// Guest Global Interrupt Flag when hardware virtual GIF is not enabled.
     guest_gif: bool,
+    /// See [`forgets_interrupt_shadow`].
+    forgets_shadow: bool,
+    /// How many times in a row the shadow was put back.
+    shadow_kept: u8,
     /// The XState of the VCpu. Both host and guest.
     xstate: XState,
 }
@@ -326,6 +330,8 @@ impl<H: X86HostOps> SvmVcpu<H> {
             injecting_event: None,
             reinjection_event: None,
             guest_gif: true,
+            forgets_shadow: forgets_interrupt_shadow(),
+            shadow_kept: 0,
             xstate,
         };
         info!("[HV] created SvmVcpu(vmcb: {:#x})", vcpu.vmcb.phys_addr());
@@ -645,6 +651,7 @@ impl<H: X86HostOps> SvmVcpu<H> {
     fn inner_run(&mut self) -> X86VcpuResult<super::vmcb::SvmExitInfo> {
         loop {
             self.inject_pending_events()?;
+            let shadow = self.forgotten_shadow();
             unsafe {
                 self.svm_run();
             }
@@ -654,6 +661,7 @@ impl<H: X86HostOps> SvmVcpu<H> {
             self.clear_event_inj();
 
             let exit_info = self.exit_info()?;
+            self.keep_shadow(shadow, &exit_info);
 
             // Consume exits that are fully handled inside the architecture
             // backend; only unresolved exits are forwarded to the VMM layer.
@@ -1005,6 +1013,25 @@ impl<H: X86HostOps> SvmVcpu<H> {
         )
     }
 
+    /// Where the guest is, if the next instruction is in an interrupt shadow that the CPU will not respect.
+    fn forgotten_shadow(&self) -> Option<u64> {
+        let vmcb = unsafe { self.vmcb.as_vmcb_ref() };
+        let shadow = vmcb.control.int_state.get() & SVM_INT_STATE_INTERRUPT_SHADOW != 0;
+        (self.forgets_shadow && shadow).then(|| vmcb.state.rip.get())
+    }
+
+    /// Puts the shadow back if the guest left again before the instruction in it was done.
+    fn keep_shadow(&mut self, entered: Option<u64>, exit: &super::vmcb::SvmExitInfo) {
+        let interrupted = matches!(exit.exit_code, Ok(SvmExitCode::INTR | SvmExitCode::VINTR));
+        if interrupted && still_in_shadow(entered, exit.guest_rip, self.shadow_kept) {
+            self.shadow_kept += 1;
+            let control = unsafe { &mut self.vmcb.as_vmcb().control };
+            control.int_state.set(control.int_state.get() | SVM_INT_STATE_INTERRUPT_SHADOW);
+        } else {
+            self.shadow_kept = 0;
+        }
+    }
+
     fn set_interrupt_window(&mut self, enable: bool) {
         let control = unsafe { &mut self.vmcb.as_vmcb().control };
         set_interrupt_window_control(control, enable);
@@ -1031,7 +1058,8 @@ impl<H: X86HostOps> SvmVcpu<H> {
                 );
                 self.commit_svm_injection(injection);
             } else {
-                self.set_interrupt_window(true);
+                // Where the shadow is forgotten the window would open in it: the event waits for the next exit.
+                self.set_interrupt_window(self.forgotten_shadow().is_none());
             }
             return Ok(());
         }
@@ -1477,6 +1505,19 @@ fn inject_external_interrupt_control(
     control.clean_bits.set(0);
 }
 
+/// QEMU without KVM saves the interrupt shadow of STI and MOV SS at a VM exit, but in 8.2 VMRUN does not load it (10.2
+/// does). An interrupt then comes between STI and HLT, and a guest that looked for work
+/// before them sleeps although it has been woken (DOS-309). No real CPU is like this.
+fn forgets_interrupt_shadow() -> bool {
+    raw_cpuid::cpuid!(0x4000_0000).ebx.to_le_bytes() == *b"TCGT"
+}
+
+/// Whether a guest that entered in a shadow at `entered` has done nothing since. A jump to itself looks the same, so
+/// that is believed a few times only.
+fn still_in_shadow(entered: Option<u64>, rip: u64, kept: u8) -> bool {
+    entered == Some(rip) && kept < 8
+}
+
 fn svm_external_interrupt_allowed(rflags: u64, int_state: u32, guest_gif: bool) -> bool {
     guest_gif
         && rflags & RFlags::INTERRUPT_FLAG.bits() != 0
@@ -1846,7 +1887,7 @@ mod tests {
         SVM_INT_CTL_V_IRQ_INJECTION_BITS, SVM_INT_STATE_INTERRUPT_SHADOW, SvmExitCode,
         enable_virtual_interrupt_masking_control, inject_external_interrupt_control,
         interrupted_injected_event, select_svm_injection,
-        set_interrupt_window_control, svm_external_interrupt_allowed,
+        set_interrupt_window_control, still_in_shadow, svm_external_interrupt_allowed,
         svm_external_interrupt_exit_vector, svm_guest_gif_after_exit, svm_hlt_exit_reason,
         svm_intr_exit_reason,
     };
@@ -1915,6 +1956,14 @@ mod tests {
             SVM_INT_STATE_INTERRUPT_SHADOW,
             true,
         ));
+    }
+
+    #[test]
+    fn svm_forgotten_shadow_lasts_until_an_instruction_is_done() {
+        assert!(still_in_shadow(Some(0x1000), 0x1000, 0));
+        assert!(!still_in_shadow(Some(0x1000), 0x1001, 0));
+        assert!(!still_in_shadow(None, 0x1000, 0));
+        assert!(!still_in_shadow(Some(0x1000), 0x1000, 8));
     }
 
     #[test]

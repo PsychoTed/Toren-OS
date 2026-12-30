@@ -47,6 +47,8 @@ static WIFI: Mutex<Option<TryArc<Endpoint>>> = Mutex::new(None);
 const SOUND_SERVICE: &str = "sound-service";
 static SOUND: Mutex<Option<TryArc<Endpoint>>> = Mutex::new(None);
 static SOUND_LINK: Mutex<Option<TryArc<Endpoint>>> = Mutex::new(None);
+/// Where programs that draw call `vm-host`. None before the graphics guest has started.
+static GRAPHICS: Mutex<Option<TryArc<Endpoint>>> = Mutex::new(None);
 
 fn grant(name: &'static str, at: &Mutex<Option<TryArc<Endpoint>>>, rights: u32) -> Option<Grant<'static>> {
     let mut endpoint = at.lock();
@@ -154,7 +156,7 @@ pub(crate) fn kill() -> bool {
 /// old one is gone and offer their devices to the new one.
 fn watch(process: Arc<crate::process::Process>) {
     running(&process);
-    crate::programs::keep_running("Driver VM:", "no Wi-Fi or other network through it until Toren restarts", MAX_RESTARTS, process, &|| {
+    crate::programs::keep_running("Driver VM:", "no Wi-Fi or other network through it until Toren restarts", MAX_RESTARTS, None, process, &|| {
         wait_for_cards();
         start("again").unwrap_or(Err(StartError::NoMemory)).inspect(running)
     });
@@ -256,7 +258,7 @@ pub(crate) fn start_sound_at_boot() {
         Err(error) => return crate::println!("Sound: service not started: {error:?}"),
     };
     let watched = crate::sched::spawn("sound-restart", move || {
-        crate::programs::keep_running("Sound: the service", LOSS, MAX_RESTARTS, service, &start);
+        crate::programs::keep_running("Sound: the service", LOSS, MAX_RESTARTS, None, service, &start);
         // Calls fail at once instead of waiting for nobody.
         for endpoint in [&SOUND, &SOUND_LINK] {
             endpoint.lock().as_ref().inspect(|endpoint| crate::ipc::close(endpoint));
@@ -264,7 +266,7 @@ pub(crate) fn start_sound_at_boot() {
     })
     .and_then(|_| {
         crate::sched::spawn("sound-guest", move || {
-            crate::programs::keep_running("Sound: the guest", LOSS, MAX_RESTARTS, guest, &|| {
+            crate::programs::keep_running("Sound: the guest", LOSS, MAX_RESTARTS, None, guest, &|| {
                 wait_for_cards();
                 start_sound("").unwrap_or(Err(StartError::NoMemory))
             });
@@ -280,13 +282,18 @@ pub(crate) fn lends_graphics() -> bool {
     files(GRAPHICS_LINUX, GRAPHICS_RAMDISK).is_some() && super::vm::supported().is_some()
 }
 
-/// The graphics guest: it gets the first card that can be lent, and nothing else yet. It starts again when it ends.
+/// The graphics guest: it gets the first card that can be lent, and the calls of the programs that draw. It starts again when it ends.
 pub(crate) fn start_graphics_at_boot() {
     let start = || {
         let Some(Target::Module(program)) = crate::programs::find_any("vm-host") else { return None };
         let files = files(GRAPHICS_LINUX, GRAPHICS_RAMDISK)?;
         let card = cards(Purpose::Graphics).into_iter().next()?;
-        Some(start_with(program, "graphics", Vec::from([creator()]), &files, Vec::from([card])))
+        // It makes a capability for each program that a program asks for, and hands it out.
+        let own = grant("graphics", &GRAPHICS, rights::RECEIVE | rights::SEND | rights::GRANT)?;
+        let grants = Vec::from([creator(), Grant { flags: crate::cap::flags::TRANSFERABLE, ..own }]);
+        // Its drivers get no more than half of the computer's memory for themselves. What programs draw with is theirs, and not in this.
+        let most = (crate::mm::frame::stats().0 * PAGE_SIZE / 2) >> 20;
+        Some(start_with(program, &alloc::format!("graphics {most}"), grants, &files, Vec::from([card])))
     };
     let guest = match start() {
         Some(Ok(guest)) => guest,
@@ -296,10 +303,14 @@ pub(crate) fn start_graphics_at_boot() {
     };
     crate::println!("Graphics: started as process {}", guest.id);
     let watched = crate::sched::spawn("graphics-guest", move || {
-        crate::programs::keep_running("Graphics: the guest", "no graphics card until restart", MAX_RESTARTS, guest, &|| {
+        // It ends so when Linux does not give memory back that nobody draws with any more.
+        let meant = Some(crate::process::ExitStatus::Exited(0));
+        crate::programs::keep_running("Graphics: the guest", "no graphics card until restart", MAX_RESTARTS, meant, guest, &|| {
             wait_for_cards();
             start().unwrap_or(Err(StartError::NoMemory))
         });
+        // Calls fail at once instead of waiting for nobody.
+        GRAPHICS.lock().as_ref().inspect(|endpoint| crate::ipc::close(endpoint));
     });
     if let Err(error) = watched {
         crate::println!("Graphics: it will not be started again if it ends: {error:?}");
@@ -310,6 +321,12 @@ pub(crate) fn start_graphics_at_boot() {
 pub(crate) fn sound_grant() -> Option<Grant<'static>> {
     SOUND.lock().as_ref()?;
     grant("sound", &SOUND, SOUND_RIGHTS)
+}
+
+/// For the shell, which gives a program that draws a sender of its own (user/graphics-protocol.rs). `None` without a graphics guest.
+pub(crate) fn graphics_grant() -> Option<Grant<'static>> {
+    GRAPHICS.lock().as_ref()?;
+    grant("graphics", &GRAPHICS, rights::SEND | rights::GRANT)
 }
 
 /// A program sends its shared memory and its notification along.

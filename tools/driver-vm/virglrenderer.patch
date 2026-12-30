@@ -1,0 +1,26 @@
+diff -ru a/src/venus/vkr_context.c b/src/venus/vkr_context.c
+--- a/src/venus/vkr_context.c	2026-12-29 13:12:47.976296633 +0000
++++ b/src/venus/vkr_context.c	2026-12-29 13:12:47.983179162 +0000
+@@ -269,6 +269,9 @@
+       return false;
+    }
+ 
++   /* the mapping keeps the memory, and ownership of the fd was transferred */
++   close(fd);
++
+    return true;
+ }
+ 
+diff -ru a/src/venus/vkr_renderer.c b/src/venus/vkr_renderer.c
+--- a/src/venus/vkr_renderer.c	2026-12-29 13:12:47.977025415 +0000
++++ b/src/venus/vkr_renderer.c	2026-12-29 13:12:47.984641828 +0000
+@@ -218,7 +218,8 @@
+    TRACE_FUNC();
+ 
+    assert(res_id);
+-   assert(fd_type == VIRGL_RESOURCE_FD_DMABUF || fd_type == VIRGL_RESOURCE_FD_OPAQUE);
++   assert(fd_type == VIRGL_RESOURCE_FD_DMABUF || fd_type == VIRGL_RESOURCE_FD_OPAQUE ||
++          fd_type == VIRGL_RESOURCE_FD_SHM);
+    assert(fd >= 0);
+    assert(size);
+ 

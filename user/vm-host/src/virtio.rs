@@ -183,6 +183,8 @@ pub struct Transport<const QUEUES: usize> {
     features_half: u32,
     accepted_half: u32,
     selected: u32,
+    /// Another number after each change of the device's own part, so that the driver does not mix the old and the new.
+    generation: u32,
     queues: [Queue; QUEUES],
 }
 
@@ -198,6 +200,7 @@ impl<const QUEUES: usize> Transport<QUEUES> {
             features_half: 0,
             accepted_half: 0,
             selected: 0,
+            generation: 0,
             queues: [Queue::default(); QUEUES],
         }
     }
@@ -247,6 +250,7 @@ impl<const QUEUES: usize> Transport<QUEUES> {
             0x70 => self.status,
             // There is no shared memory: its length reads as all ones.
             0xb0..=0xbc => u32::MAX,
+            0xfc => self.generation,
             _ => 0,
         }
     }
@@ -272,7 +276,10 @@ impl<const QUEUES: usize> Transport<QUEUES> {
             }
             0x64 => self.interrupt &= !value,
             0x70 if value == 0 => {
-                *self = Self::new(self.device, self.offered);
+                *self = Self {
+                    generation: self.generation,
+                    ..Self::new(self.device, self.offered)
+                };
             }
             0x70 => {
                 let mut value = value & 0xff | self.status & STATUS_NEEDS_RESET;
@@ -310,6 +317,14 @@ impl<const QUEUES: usize> Transport<QUEUES> {
             0xa0 => queue.used = low(queue.used),
             0xa4 => queue.used = high(queue.used),
             _ => {}
+        }
+    }
+
+    /// Something in the device's own part has another value.
+    pub fn changed(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        if self.running() {
+            self.interrupt |= INTERRUPT_CONFIG;
         }
     }
 
