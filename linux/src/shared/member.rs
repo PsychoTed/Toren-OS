@@ -425,7 +425,14 @@ impl<C: Channel> Member<C> {
     /// program and of the process. `new` from
     /// [`Process::new_namespaces`](crate::Process::new_namespaces). After an error in starting it, call
     /// [`Member::undo_fork`].
-    pub fn fork(&mut self, holds: Vec<Hold>, new: Namespaces) -> Result<(u32, u32), HostError> {
+    ///
+    /// `folder` from [`Process::shares_folder`](crate::Process::shares_folder).
+    pub fn fork(
+        &mut self,
+        holds: Vec<Hold>,
+        new: Namespaces,
+        folder: bool,
+    ) -> Result<(u32, u32), HostError> {
         self.give_back_all();
         self.share_all();
         self.share_pipes();
@@ -434,6 +441,7 @@ impl<C: Channel> Member<C> {
             holds,
             first,
             network,
+            folder,
         })
     }
 
@@ -1382,6 +1390,10 @@ impl<C: Channel> Processes for Member<C> {
 
     fn new_session(&mut self) -> Result<(), HostError> {
         self.ask(&Call::NewSession)
+    }
+
+    fn sharers_are_confined(&mut self) -> bool {
+        self.ask(&Call::SharersAreConfined)
     }
 
     fn end_with_parent(&mut self, signal: u32) {

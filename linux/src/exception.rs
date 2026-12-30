@@ -61,6 +61,9 @@ impl Process {
             return Outcome::Wait;
         }
         registers.rip = registers.rip.saturating_add(SYSTEM_CALL_32_SIZE);
+        if let Some(outcome) = self.filter(host, crate::bpf::I386, registers) {
+            return self.settle(host, registers, outcome);
+        }
         let number = registers.rax as u32;
         let result = if number == SET_THREAD_AREA_32 {
             self.set_thread_area(host, u64::from(registers.rbx as u32))

@@ -5,7 +5,9 @@
 //! They are there because of Flatpak, which does not let an app use namespaces. Chromium cannot confine its processes for
 //! web pages then, so these two have it ask Flatpak for that instead, over D-Bus. On Toren Chromium's own way works, with
 //! a lock that takes more away (ADR-0063). So the library starts the browser itself in place of them, and it confines its
-//! processes as it does outside Flatpak. Nothing here turns a protection off: a browser whose own way fails ends.
+//! processes as it does outside Flatpak. A browser whose own way fails ends.
+//!
+//! Chromium starts one more program for its own processes: [`has_no_filters`].
 
 use alloc::vec::Vec;
 
@@ -37,6 +39,16 @@ pub(crate) fn starter(path: &[u8], args: &[Vec<u8>]) -> Option<Starter> {
     });
     let program = program.filter(|_| ZYPAK.contains(&path))?;
     Some(Starter::Program(program.to_vec()))
+}
+
+/// Chromium's second zygote, from which it copies the processes that may still open files, such as the one for graphics.
+/// These have no lock but a filter, with a helper beside them that opens files for them and has a filter that allows that.
+/// Toren refuses such a filter, because it could not make it true (`seccomp.rs`), and Chromium would end. So these processes
+/// hear when they ask whether there are filters that there are none, and go on with the rights of the browser. The processes
+/// for web pages are copies of the first zygote, which has the real lock, and are not touched by this.
+pub(crate) fn has_no_filters(args: &[Vec<u8>]) -> bool {
+    let has = |wanted: &[u8]| args.iter().skip(1).any(|arg| arg == wanted);
+    has(b"--type=zygote") && has(b"--no-zygote-sandbox")
 }
 
 /// Where the browser may be, by the text of the settings. The first that is there counts.
@@ -96,6 +108,19 @@ mod tests {
         assert_eq!(program("/app/bin/cobalt", "cobalt"), Some(Starter::Browser));
         for other in ["/app/bin/code", "/usr/bin/cobalt", "/home/zypak-wrapper"] {
             assert_eq!(program(other, "a /app/code/code"), None);
+        }
+    }
+
+    #[test]
+    fn only_the_second_zygote_has_no_filters() {
+        for (args, expected) in [
+            ("chrome --type=zygote --no-zygote-sandbox --lang=sv", true),
+            ("chrome --type=zygote", false),
+            ("chrome --no-zygote-sandbox", false),
+            ("--type=zygote --no-zygote-sandbox", false),
+            ("", false),
+        ] {
+            assert_eq!(has_no_filters(&words(args)), expected, "{args}");
         }
     }
 
