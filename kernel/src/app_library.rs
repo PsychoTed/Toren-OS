@@ -40,7 +40,7 @@ fn with_files(files: Grant<'static>) -> Option<Worker> {
 fn launch(receive: Grant<'static>, files: &Grant<'static>) -> Result<Option<Arc<Process>>, StartError> {
     let Some(Target::Module(module)) = find_any(MODULE) else { return Ok(None) };
     // Without a network it still shows and removes what is installed.
-    match crate::net::app_grant() {
+    match crate::net::app_grant(false) {
         Some(net) => start_module(module, "", &[receive, files.clone(), net.grant()]),
         None => start_module(module, "", &[receive, files.clone()]),
     }

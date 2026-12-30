@@ -380,6 +380,43 @@ class Toren:
     def focused(self):
         return next((n for n in self.tree() or [] if "focused" in n.flags), None)
 
+    def tab_to(self, there):
+        """The keyboard to the widget that `there(node)` is true for."""
+        for _ in range(20):
+            self.pump()
+            if (at := self.focused()) and there(at):
+                return
+            self.key("tab")
+            time.sleep(0.5)
+        raise TimeoutError(f"no such widget: {self.tree()}")
+
+    def set_right(self, right, name, on):
+        """Allow the app `name` something, or not, in the list of what every app may do. It must be the first of those that
+        ask for this, and no app is installed. Needs powerbox/test-trace."""
+        app, button = self.app, "Allow" if on else "Don’t allow"
+        # The list is the last entry of the Settings group, the third in the menu.
+        for key in ("meta_l", "left", "down", "down", "right", "down", "down", "down"):
+            mark = len(self.transcript)
+            self.key(key)
+            self.wait_menu(after=mark)
+        self.app = "powerbox"
+        mark = len(self.transcript)
+        self.key("ret")
+        self.wait(lambda nodes: nodes[0].name == "App permissions", after=mark)
+        # A new system dialog hears nothing at first (GUI-171).
+        time.sleep(1)
+        self.tab_to(lambda node: node.name == right)
+        self.key("spc")
+        self.wait(lambda nodes: any(n.name.startswith(f"{name}, ") and "llowed" in n.name for n in nodes))
+        self.tab_to(lambda node: node.role.startswith("List"))
+        self.key("home")
+        self.wait(lambda nodes: any(n.name == button and "disabled" not in n.flags for n in nodes))
+        self.tab_to(lambda node: node.name == button)
+        self.key("spc")
+        self.wait_for("ListItem", f"{name}, {'Allowed' if on else 'Not allowed'}")
+        self.key("esc")
+        self.app = app
+
     # Input ----------------------------------------------------------------
 
     def qmp(self, command, arguments=None):

@@ -3,13 +3,16 @@
 """Boot the ISO on a computer with a sound controller, play files in Music, and listen to what comes out.
 
 Needs an ISO with the sound guest (tools/driver-vm/image.txt), built with
-`make iso USER_FEATURES=gui-control-server/test-menu-trace APP_FEATURES=music-player/test-trace,files/test-trace,powerbox/test-trace`.
+`make iso USER_FEATURES=gui-control-server/test-menu-trace,sound-service/test-end APP_FEATURES=music-player/test-trace,files/test-trace,powerbox/test-trace`.
 
 1. The shell copies an MP3 file, a WAV file and one that is neither from a FAT disk into the home folder.
 2. The WAV file is picked in the system's dialog. It pauses, and goes where the keys and the bar say.
 3. The file that is no sound is refused with a reason.
 4. The MP3 file, opened in Files, plays to its end.
-5. QEMU has recorded the loudspeakers: the tones of both files are in it, each at its own side.
+5. The user takes the sound from the app while it plays, in the list of what every app may do (ADR-0065), and gives it back. In
+   between the sound service crashes (`sound-service/test-end`).
+6. QEMU has recorded the loudspeakers: the tones of both files are in it, each at its own side, and nothing from the time
+   without the sound.
 
 Usage: check-music-player.py ISO [--qemu qemu-system-x86_64]
 """
@@ -123,6 +126,32 @@ def play(toren):
     print("Music: a file opened in Files plays to its end")
 
 
+def silence(toren, recording):
+    """Play without the right to it. The two places in the recording between which there must be no sound."""
+    pick(toren, 2)
+    toren.wait_for("Window", "aac.wav")
+    wait_place(toren, lambda now: now >= 2)
+    toren.set_right("Sound", "Music", False)
+    # What was on its way to the loudspeakers.
+    time.sleep(2)
+    begin = os.path.getsize(recording)
+    time.sleep(4)
+    # The app began with the right to it, and the new service has not seen that the user took it.
+    mark = len(toren.transcript)
+    toren.shell("sound 13")
+    wait_text(toren, mark, b"Sound: the service ended")
+    wait_text(toren, mark, b"sound-service: there is a controller")
+    # Music goes on by itself.
+    toren.pump()
+    before = place(toren.tree())[0]
+    wait_place(toren, lambda now: now >= before + 4)
+    end = os.path.getsize(recording)
+    toren.set_right("Sound", "Music", True)
+    time.sleep(4)
+    toren.pump()
+    return begin, end
+
+
 def strength(sound, frequency):
     """The amplitude of a tone in a list of samples."""
     turn = 2 * math.pi * frequency / RATE
@@ -131,7 +160,7 @@ def strength(sound, frequency):
     return 2 * math.hypot(re, im) / len(sound)
 
 
-def listen(recording):
+def listen(recording, begin, end):
     with open(recording, "rb") as file:
         file.seek(44)
         data = file.read()
@@ -141,16 +170,21 @@ def listen(recording):
     piece = RATE // 20
     # QEMU on a busy machine leaves gaps, so any clean twentieth of a second will do.
     for start in range(0, len(left) - piece, piece):
+        sides = left[start:start + piece], right[start:start + piece]
         for name, tones in (("mp3", (440, 660)), ("wav", (880, 1320))):
             if name in heard:
                 continue
-            sides = left[start:start + piece], right[start:start + piece]
             own = [strength(side, tone) for side, tone in zip(sides, tones)]
             other = [strength(side, tone) for side, tone in zip(sides, tones[::-1])]
             if min(own) > 500 and max(other) < min(own) / 20:
                 heard.add(name)
-    assert heard == {"mp3", "wav"}, f"{heard} in {len(left) / RATE:.1f} s of sound"
+        if begin <= 44 + 4 * start < end - 4 * piece:
+            assert max(*map(abs, sides[0]), *map(abs, sides[1])) == 0, "sound from an app that may not"
+        if 44 + 4 * start > end and strength(sides[0], 880) > 500:
+            heard.add("again")
+    assert heard == {"mp3", "wav", "again"}, f"{heard} in {len(left) / RATE:.1f} s of sound"
     print("Music: both files were heard, each tone at its own side")
+    print(f"Music: without the right to sound nothing is heard ({(end - begin) / 4 / RATE:.1f} s recorded), and with it again")
 
 
 def main():
@@ -176,10 +210,11 @@ def main():
             try:
                 fill_home(toren)
                 play(toren)
+                quiet = silence(toren, ears)
             finally:
                 if options.log:
                     pathlib.Path(options.log).write_bytes(toren.transcript)
-        listen(ears)
+        listen(ears, *quiet)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use libtoren::{Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, clock_get};
 
 use crate::connections::LAUNCH_READY;
@@ -9,7 +9,11 @@ const STACK_SIZE: u64 = 4 * 4096;
 const CALL_NS: u64 = 250_000_000;
 
 static REQUEST: AtomicU32 = AtomicU32::new(0);
+/// In `REQUEST`, beside the app: it begins without the internet.
+const WITHOUT_INTERNET: u32 = 1 << 31;
 static RESULT: AtomicU32 = AtomicU32::new(0);
+/// The numbers by which the network and the sound service know the app, with `RESULT`.
+static BADGES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// The launched app's `process` handle (ABI 0.40, DOS-202), with `RESULT`.
 static PROCESS: AtomicU32 = AtomicU32::new(0);
 /// Without a `RESULT`: there was no memory for the app.
@@ -19,6 +23,18 @@ static COMPLETION_NOTIFY: AtomicU32 = AtomicU32::new(0);
 pub struct Worker {
     wake: OwnedHandle,
     pending: bool,
+    /// The app that was asked for last begins without the internet.
+    pub without_internet: bool,
+}
+
+/// An app that has started.
+pub struct Launched {
+    /// Its GUI endpoint.
+    pub gui: OwnedHandle,
+    /// Its `process` handle (READ only, since ABI 0.40), when the kernel had memory for one. It tells how the app ended.
+    pub process: Option<OwnedHandle>,
+    /// The numbers by which the network and the sound service know it, or 0 (ABI `app-switches`).
+    pub badges: [u64; 2],
 }
 
 impl Worker {
@@ -45,30 +61,40 @@ impl Worker {
         Ok(Self {
             wake,
             pending: false,
+            without_internet: false,
         })
     }
 
-    pub fn submit(&mut self, index: u32) -> Result<(), Error> {
+    /// `without_internet`: the app gets the internet when the network service is told so.
+    pub fn submit(&mut self, index: u32, without_internet: bool) -> Result<(), Error> {
         if self.pending {
             return Err(Error::WouldBlock);
         }
-        REQUEST.store(index, Ordering::Release);
+        let off = if without_internet {
+            WITHOUT_INTERNET
+        } else {
+            0
+        };
+        REQUEST.store(index | off, Ordering::Release);
+        self.without_internet = without_internet;
         Notification(self.wake.handle()).signal(1)?;
         self.pending = true;
         Ok(())
     }
 
-    /// The new app's GUI endpoint, and its `process` handle when the
-    /// kernel had memory for one (it tells how the app ended). `NoMemory` if there was none for the app, and
-    /// `NotSupported` for anything else that went wrong.
-    pub fn complete(&mut self) -> Result<(OwnedHandle, Option<OwnedHandle>), Error> {
+    /// The new app. `NoMemory` if there was none for it, and `NotSupported` for anything else that went wrong.
+    pub fn complete(&mut self) -> Result<Launched, Error> {
         self.pending = false;
         let process = Handle::from_raw(PROCESS.swap(0, Ordering::AcqRel))
             .ok()
             .map(OwnedHandle::from_received);
         Handle::from_raw(RESULT.swap(0, Ordering::AcqRel))
             .ok()
-            .map(|gui| (OwnedHandle::from_received(gui), process))
+            .map(|gui| Launched {
+                gui: OwnedHandle::from_received(gui),
+                process,
+                badges: [0, 1].map(|at: usize| BADGES[at].load(Ordering::Acquire)),
+            })
             .ok_or(if NO_MEMORY.load(Ordering::Acquire) {
                 Error::NoMemory
             } else {
@@ -103,18 +129,21 @@ extern "C" fn worker_main(arg: u64) -> ! {
             let result = request(Endpoint(launcher), index);
             #[cfg(feature = "test-trace")]
             let _ = libtoren::debug_write("gui-launcher: worker finished\n");
-            let handle = result.as_ref().map_or(0, |(h, _)| h.handle().raw());
+            let handle = result.as_ref().map_or(0, |app| app.gui.handle().raw());
             let process = result
                 .as_ref()
                 .ok()
-                .and_then(|(_, p)| p.as_ref())
+                .and_then(|app| app.process.as_ref())
                 .map_or(0, |p| p.handle().raw());
             let no_memory = matches!(result, Err(Error::NoMemory));
             NO_MEMORY.store(no_memory, Ordering::Release);
             // Hand the live handles to the compositor via the single-result
             // mailbox. Only it can submit another request, after consuming this.
-            if let Ok(owned) = result {
-                core::mem::forget(owned);
+            if let Ok(app) = result {
+                for (place, badge) in BADGES.iter().zip(app.badges) {
+                    place.store(badge, Ordering::Release);
+                }
+                core::mem::forget(app);
             }
             PROCESS.store(process, Ordering::Release);
             RESULT.store(handle, Ordering::Release);
@@ -131,11 +160,12 @@ extern "C" fn worker_main(arg: u64) -> ! {
     libtoren::thread_exit()
 }
 
-/// The GUI endpoint and, since ABI 0.40, a READ-only `process` handle.
-fn request(launcher: Endpoint, index: u32) -> Result<(OwnedHandle, Option<OwnedHandle>), Error> {
+fn request(launcher: Endpoint, request: u32) -> Result<Launched, Error> {
+    let (index, off) = (request & !WITHOUT_INTERNET, request & WITHOUT_INTERNET != 0);
     // The app's module name and the grants its manifest asks for (ADR-0036).
     let mut storage = [0; 28];
-    let len = crate::apps::request(index as usize, &mut storage).ok_or(Error::InvalidArgument)?;
+    let len =
+        crate::apps::request(index as usize, off, &mut storage).ok_or(Error::InvalidArgument)?;
     let mut message = Message::new(&mut storage)?;
     message.set_len(len)?;
     launcher.call(
@@ -143,11 +173,22 @@ fn request(launcher: Endpoint, index: u32) -> Result<(OwnedHandle, Option<OwnedH
         Deadline::At(clock_get()?.saturating_add(CALL_NS)),
     )?;
     let mut caps = message.caps().map(OwnedHandle::from_received);
-    let handle = caps.next().ok_or(Error::InvalidArgument)?;
+    let gui = caps.next().ok_or(Error::InvalidArgument)?;
     let process = caps.next();
-    if !message.bytes().is_empty() || caps.next().is_some() {
+    let badges = match *message.bytes() {
+        [] => Some([0; 2]),
+        ref bytes => match bytes.as_chunks() {
+            (&[net, sound], []) => Some([net, sound].map(u64::from_le_bytes)),
+            _ => None,
+        },
+    };
+    let (Some(badges), None) = (badges, caps.next()) else {
         for _ in caps {}
         return Err(Error::InvalidArgument);
-    }
-    Ok((handle, process))
+    };
+    Ok(Launched {
+        gui,
+        process,
+        badges,
+    })
 }

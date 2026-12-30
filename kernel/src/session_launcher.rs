@@ -52,6 +52,8 @@ pub(super) const GRANT_LOG_READ: u32 = 1 << 8;
 pub(super) const GRANT_PACKAGES: u32 = 1 << 9;
 /// `sound` (ABI `app-sound`, docs/SOUND.md): the app may play sound, and not set the volume.
 pub(super) const GRANT_SOUND: u32 = 1 << 10;
+/// Not a grant, but how `network` begins: without the internet, until the user allows it (ABI `app-switches`).
+pub(super) const NETWORK_OFF: u32 = 1 << 11;
 pub(super) const GRANTS: u32 = GRANT_SETTINGS_READ
     | GRANT_KEYMAP
     | GRANT_FILES
@@ -62,7 +64,8 @@ pub(super) const GRANTS: u32 = GRANT_SETTINGS_READ
     | GRANT_USAGE
     | GRANT_LOG_READ
     | GRANT_PACKAGES
-    | GRANT_SOUND;
+    | GRANT_SOUND
+    | NETWORK_OFF;
 /// The longest module name a request may carry (a startup block name).
 const NAME_MAX: usize = 24;
 /// Between two starts, so that a held key or a fault in the desktop does not start one app after another. How
@@ -106,6 +109,7 @@ fn parse(data: &[u8]) -> Result<(&str, u32), u64> {
     let name = core::str::from_utf8(name).ok().filter(|_| valid).ok_or(syscall::INVALID_ARGUMENT)?;
     if grants & !GRANTS != 0
         || (grants & GRANT_FILES_RW != 0 && grants & GRANT_FILES == 0)
+        || (grants & NETWORK_OFF != 0 && grants & GRANT_NETWORK == 0)
         || (name == TERMINAL && grants != 0)
     {
         return Err(syscall::INVALID_ARGUMENT);
@@ -440,14 +444,17 @@ fn launch(
     let started = record.and_then(|record| {
         let app = if app == TERMINAL {
             start_terminal(module, arch::keymap().code(), &[gui], windows.map(Windows::shell_grant), Some(&record))
+                .map(|app| (app, [0; 2]))
         } else {
             start_app(module, grants, &[gui], importer, library.as_ref(), Some(&record))
         }
         .map_err(start_status)?;
-        Ok((app, record))
+        Ok((app.0, app.1, record))
     });
     let result = match started {
-        Ok((app, record)) => {
+        Ok((app, badges, record)) => {
+            // By these the desktop has the user's choices about the app followed while it runs.
+            let badges = if badges == [0; 2] { alloc::vec::Vec::new() } else { badges.map(u64::to_le_bytes).concat() };
             #[cfg(feature = "selftest")]
             admission.first.get_or_insert_with(|| Arc::downgrade(&app));
             // Without memory for the handle the app still runs; the
@@ -456,11 +463,11 @@ fn launch(
                 .and_then(|object| table.insert_root(object, rights::READ, 0).ok());
             match watch {
                 Some(watch) => {
-                    let result = ipc::reply_with_kernel_grants(table, pending, request.token, &[gui_receiver, watch]);
+                    let result = ipc::reply_with_kernel_grants(table, pending, request.token, badges, &[gui_receiver, watch]);
                     let _ = table.close(watch);
                     result
                 }
-                None => ipc::reply_with_kernel_grants(table, pending, request.token, &[gui_receiver]),
+                None => ipc::reply_with_kernel_grants(table, pending, request.token, badges, &[gui_receiver]),
             }
         }
         Err(error) => Err(error),
@@ -512,10 +519,11 @@ fn start_recorded(module: &'static Module, args: &str, grants: &[Grant], record:
 /// own, the package service, when `library` runs, the internet, when the network service runs, sound, when that service
 /// runs, what the programs use, and the logs.
 /// Nothing else, whatever the manifest says.
+/// With the app come its badges for the network and for sound, 0 for what it has not got.
 pub(super) fn start_app(
     module: &'static Module, requested: u32, gui: &[Grant], importer: Option<&Worker>, library: Option<&Worker>,
     record: Option<&ChildRecordRef>,
-) -> Result<Arc<Process>, StartError> {
+) -> Result<(Arc<Process>, [u64; 2]), StartError> {
     let mut grants = alloc::vec::Vec::new();
     grants.try_reserve_exact(gui.len() + 10).map_err(|_| StartError::NoMemory)?;
     grants.extend(gui.iter().map(|g| Grant { name: g.name, object: g.object.clone(), rights: g.rights, under: g.under, flags: g.flags }));
@@ -531,10 +539,12 @@ pub(super) fn start_app(
     // It ends with the app: from here on the app has the only sender.
     let logs = if requested & GRANT_LOGS != 0 { log_worker::start() } else { None };
     grants.extend(logs.as_ref().map(Worker::app_grant));
-    let network = if requested & GRANT_NETWORK != 0 { crate::net::app_grant() } else { None };
+    let network = if requested & GRANT_NETWORK != 0 { crate::net::app_grant(requested & NETWORK_OFF != 0) } else { None };
     grants.extend(network.as_ref().map(crate::net::AppSender::grant));
     #[cfg(all(target_arch = "x86_64", feature = "hypervisor"))]
     let sound = if requested & GRANT_SOUND != 0 { crate::virtual_guest::host::app_sound() } else { None };
+    #[cfg(not(all(target_arch = "x86_64", feature = "hypervisor")))]
+    let sound: Option<crate::net::AppSender> = None;
     #[cfg(all(target_arch = "x86_64", feature = "hypervisor"))]
     grants.extend(sound.as_ref().map(crate::net::AppSender::grant));
     if requested & GRANT_USAGE != 0 {
@@ -544,7 +554,8 @@ pub(super) fn start_app(
         grants.push(logs_grant().ok_or(StartError::NoMemory)?);
     }
     let args = if requested & GRANT_KEYMAP != 0 { arch::keymap().code() } else { "" };
-    start_recorded(module, args, &grants, record)
+    let badges = [&network, &sound].map(|own| own.as_ref().map_or(0, |own| own.badge));
+    start_recorded(module, args, &grants, record).map(|app| (app, badges))
 }
 
 /// The way to the package service, for an app that asked for it and no other.
@@ -761,7 +772,8 @@ pub(crate) fn test() -> bool {
         let parsed = parse(&request_bytes("some-app", all)) == Ok(("some-app", all))
             && parse(&request_bytes("app-2", 0)) == Ok(("app-2", 0))
             && [
-                request_bytes("some-app", 1 << 11),
+                request_bytes("some-app", 1 << 12),
+                request_bytes("some-app", NETWORK_OFF),
                 request_bytes("some-app", GRANT_FILES_RW),
                 request_bytes(TERMINAL, GRANT_SETTINGS_READ),
                 request_bytes("Some-App", 0),

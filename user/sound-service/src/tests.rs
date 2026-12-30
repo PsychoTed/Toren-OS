@@ -2,6 +2,7 @@
 use crate::mixer::{Fate, Mixer, STREAMS};
 use crate::protocol::{Volume, rights};
 use crate::ring::{BYTES, Broken, ENDED, FRAMES, Frame, RATE, Reader, Writer};
+use crate::silent::Silent;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 const PERIOD: u32 = 480;
@@ -254,4 +255,35 @@ fn volumes_and_rights() {
     assert!(rights::allows(0, rights::SET_VOLUME));
     assert!(rights::allows(1 << 63 | rights::PLAY, rights::PLAY));
     assert!(!rights::allows(1 << 63 | rights::PLAY, rights::SET_VOLUME));
+}
+
+#[test]
+fn any_one_program_can_be_silenced_and_not_the_system() {
+    use crate::protocol::rights::{PLAY, PLAYER, SET_VOLUME};
+    // One that the shell started, and one of Toren's own apps, which the kernel started.
+    let (shells, own) = (PLAYER | 1 << 8 | PLAY, 1 << 8 | PLAY);
+    let mut silent = Silent::new(0);
+    for badge in [shells, own] {
+        assert!(!silent.has(badge));
+        assert_eq!(silent.set(badge, true), Ok(()));
+        assert!(silent.has(badge));
+    }
+    assert_eq!(silent.set(own, false), Ok(()));
+    assert!(silent.has(shells) && !silent.has(own));
+    for badge in [0, PLAY, PLAY | SET_VOLUME, PLAYER | PLAY] {
+        assert!(silent.set(badge, true).is_err() && !silent.has(badge));
+    }
+}
+
+#[test]
+fn nobody_hears_older_apps_after_the_service_was_started_again_until_it_is_told() {
+    use crate::protocol::rights::{PLAY, PLAYER};
+    let app = |n: u64| n << 8 | PLAY;
+    let mut silent = Silent::new(2);
+    assert!(silent.has(app(1)) && silent.has(app(2)) && !silent.has(app(3)));
+    assert!(!silent.has(0) && !silent.has(PLAYER | app(1)));
+    silent.set(app(1), false).unwrap();
+    assert!(!silent.has(app(1)) && silent.has(app(2)));
+    silent.set(app(1), true).unwrap();
+    assert!(silent.has(app(1)));
 }

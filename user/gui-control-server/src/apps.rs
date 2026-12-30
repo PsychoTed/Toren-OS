@@ -6,6 +6,7 @@
 
 use crate::menu_tree::{Row, app};
 use crate::picker::GRANT_HOME;
+use toren_gui_proto::installed::rights;
 
 /// One app the launcher can start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +44,11 @@ pub fn files() -> Option<u32> {
     u32::try_from(index).ok()
 }
 
+/// The grants `network` and `sound`, and the bit with which an app begins without the internet (docs/ABI.md, "Session launcher").
+const GRANT_NETWORK: u32 = 1 << 6;
+const GRANT_SOUND: u32 = 1 << 10;
+const NETWORK_OFF: u32 = 1 << 11;
+
 /// The grant `packages` (docs/ABI.md, "Session launcher").
 const GRANT_PACKAGES: u32 = 1 << 9;
 
@@ -51,12 +57,23 @@ pub fn installer() -> Option<usize> {
     APPS.iter().position(|app| app.grants & GRANT_PACKAGES != 0)
 }
 
-/// The launch request for app `index`: grant bits, then the module name.
+/// What of the installed apps' [`rights`] an app of Toren's own asks for in its manifest.
+pub fn asks(app: &App) -> u8 {
+    let part = |grant, right| if app.grants & grant != 0 { right } else { 0 };
+    part(GRANT_NETWORK, rights::INTERNET) | part(GRANT_SOUND, rights::SOUND)
+}
+
+/// The launch request for app `index`: grant bits, then the module name. `without_internet`: it begins without it.
 /// Returns the used length of `out`.
-pub fn request(index: usize, out: &mut [u8; 28]) -> Option<usize> {
+pub fn request(index: usize, without_internet: bool, out: &mut [u8; 28]) -> Option<usize> {
     let app = APPS.get(index)?;
     let name = app.id.as_bytes();
-    out[..4].copy_from_slice(&(app.grants & !GRANT_HOME).to_le_bytes());
+    let off = if without_internet && app.grants & GRANT_NETWORK != 0 {
+        NETWORK_OFF
+    } else {
+        0
+    };
+    out[..4].copy_from_slice(&(app.grants & !GRANT_HOME | off).to_le_bytes());
     out.get_mut(4..4 + name.len())?.copy_from_slice(name);
     Some(4 + name.len())
 }
@@ -115,8 +132,17 @@ mod tests {
         let calculator = APPS.iter().position(|a| a.id == "calculator").unwrap();
         assert_eq!(APPS[calculator].grants, 0b11);
         let mut out = [0; 28];
-        let len = request(calculator, &mut out).unwrap();
-        assert_eq!(&out[..len], b"\x03\0\0\0calculator");
-        assert_eq!(request(APPS.len(), &mut out), None);
+        // It asks for no internet, so it cannot begin without.
+        for without_internet in [false, true] {
+            let len = request(calculator, without_internet, &mut out).unwrap();
+            assert_eq!(&out[..len], b"\x03\0\0\0calculator");
+        }
+        assert_eq!(request(APPS.len(), false, &mut out), None);
+        let weather = APPS.iter().position(|a| a.id == "weather").unwrap();
+        let mut bits = |without_internet| {
+            request(weather, without_internet, &mut out).unwrap();
+            u32::from_le_bytes([out[0], out[1], out[2], out[3]])
+        };
+        assert_eq!(bits(true) ^ bits(false), NETWORK_OFF);
     }
 }

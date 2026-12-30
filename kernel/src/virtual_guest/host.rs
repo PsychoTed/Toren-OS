@@ -325,7 +325,9 @@ pub(crate) fn start_sound_at_boot() {
         let mut grants = Vec::from([programs, drivers]);
         // The volume of the last time.
         grants.extend(crate::settings::read_grant());
-        let process = crate::programs::start_module(service, "", &grants)?;
+        // Started again it knows nothing of what the user has changed for the apps before, so it gives them nothing.
+        let apps = SOUND_APPS.lock().as_ref().map_or(0, |(.., count)| *count);
+        let process = crate::programs::start_module(service, &alloc::format!("apps={apps}"), &grants)?;
         crate::sched::make_urgent(&process);
         Ok(process)
     };
@@ -426,8 +428,9 @@ pub(crate) fn app_sound() -> Option<crate::net::AppSender> {
     }
     let (holder, root, count) = apps.as_mut()?;
     *count += 1;
-    let send = holder.mint_badge(*root, SOUND_RIGHTS, 0, *count << 8 | PLAY).ok()?;
-    Some(crate::net::AppSender { name: "sound", service, rights: SOUND_RIGHTS, holder, send })
+    let badge = *count << 8 | PLAY;
+    let send = holder.mint_badge(*root, SOUND_RIGHTS, 0, badge).ok()?;
+    Some(crate::net::AppSender { name: "sound", service, rights: SOUND_RIGHTS, holder, send, badge })
 }
 
 /// The sound guest: it gets the first sound controller that can be lent, and nothing else but the way to the sound service.

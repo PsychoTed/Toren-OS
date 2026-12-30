@@ -232,15 +232,15 @@ fn object_kind(word: u64) -> Result<ObjectKind, DecodeError> {
     }
 }
 
-/// The id of an installed app.
-fn installed_id(bytes: &[u8]) -> Result<&str, DecodeError> {
+/// The id of an app.
+fn app_id(bytes: &[u8]) -> Result<&str, DecodeError> {
     let id = core::str::from_utf8(bytes).map_err(|_| DecodeError::Value)?;
     let info = AppInfo {
         id,
         label: "",
         grants: 0,
     };
-    if !info.is_installed() || !info.valid_id() {
+    if !info.valid_id() {
         return Err(DecodeError::Value);
     }
     Ok(id)
@@ -367,11 +367,11 @@ impl<'a> Request<'a> {
                     reason: PickEnd::from_word(reason)?,
                 })
             }
-            GET_RIGHTS => installed_id(p).map(|id| Self::Rights { id }),
+            GET_RIGHTS => app_id(p).map(|id| Self::Rights { id }),
             SET_RIGHTS => {
                 let [has] = words(p)?;
                 Ok(Self::SetRights {
-                    id: installed_id(&p[8..])?,
+                    id: app_id(&p[8..])?,
                     has: known_rights(has)?,
                 })
             }
@@ -569,7 +569,7 @@ fn own_rights(words: [u64; 2]) -> Result<[u8; 2], DecodeError> {
     Ok([asks, has])
 }
 
-/// The answer to `APP`. `rights`: what it asks for and what it has of that, which for one of Toren's own is 0.
+/// The answer to `APP`. `rights`: what it asks for and what it has of that, which for one of Toren's own is 0 if it has no switches.
 pub fn encode_app(
     info: &AppInfo<'_>,
     rights: [u8; 2],
@@ -589,9 +589,6 @@ pub fn decode_app(bytes: &[u8]) -> Result<Option<(AppInfo<'_>, [u8; 2])>, Decode
     }
     let rights = own_rights(words(packet.payload)?)?;
     let info = decode_info(&packet.payload[16..])?;
-    if !info.is_installed() && rights != [0; 2] {
-        return Err(DecodeError::Value);
-    }
     Ok(Some((info, rights)))
 }
 
@@ -790,13 +787,15 @@ mod tests {
     fn rights_there_and_back() {
         let mut out = [0; MAX_ENCODED];
         let id = "org.mozilla.firefox";
-        for request in [Request::Rights { id }, Request::SetRights { id, has: 5 }] {
-            let len = request.encode(&mut out).unwrap();
-            assert_eq!(Request::decode(&out[..len]), Ok(request));
-            assert!(!request.takes_capability());
+        for id in [id, "weather"] {
+            for request in [Request::Rights { id }, Request::SetRights { id, has: 5 }] {
+                let len = request.encode(&mut out).unwrap();
+                assert_eq!(Request::decode(&out[..len]), Ok(request));
+                assert!(!request.takes_capability());
+            }
         }
-        // One of Toren's own, nothing, and a path.
-        for id in ["notepad", "", "a.b/c"] {
+        // Nothing, and paths.
+        for id in ["", "a/b", "a.b/c"] {
             for request in [Request::Rights { id }, Request::SetRights { id, has: 0 }] {
                 let len = request.encode(&mut out).unwrap();
                 assert_eq!(Request::decode(&out[..len]), Err(DecodeError::Value));
@@ -827,15 +826,15 @@ mod tests {
             label: &label,
             grants: 0,
         };
-        for (info, rights) in [(NOTES, [0, 0]), (longest, [7, 15])] {
+        for (info, rights) in [(NOTES, [0, 0]), (NOTES, [5, 1]), (longest, [7, 15])] {
             let len = encode_app(&info, rights, &mut out).unwrap();
             assert_eq!(decode_app(&out[..len]), Ok(Some((info, rights))));
             for cut in 0..len {
                 assert!(decode_app(&out[..cut]).is_err());
             }
         }
-        // It has something that it does not ask for, and one of Toren's own has none of these.
-        for (info, rights) in [(longest, [1, 2]), (NOTES, [1, 1])] {
+        // It has something that it does not ask for.
+        for (info, rights) in [(longest, [1, 2]), (NOTES, [0, 1])] {
             let len = encode_app(&info, rights, &mut out).unwrap();
             assert_eq!(decode_app(&out[..len]), Err(DecodeError::Value));
         }

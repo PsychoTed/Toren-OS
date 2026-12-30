@@ -21,17 +21,39 @@ struct Changed {
 
 /// The same for all that have a clone of it.
 #[derive(Clone, Default)]
-pub struct Rights(Rc<RefCell<Vec<Changed>>>);
+pub struct Rights {
+    changed: Rc<RefCell<Vec<Changed>>>,
+    /// The apps that the kernel started up to this number did so before this service, which was started again. Nobody has told it
+    /// what the user has changed for them, so they have nothing until somebody does. What other programs had led to the
+    /// service before, and is gone with it.
+    before: u64,
+}
 
 impl Rights {
+    pub fn new(before: u64) -> Self {
+        Self {
+            before,
+            ..Self::default()
+        }
+    }
+
+    /// What the program has if nobody has changed it.
+    fn at_first(&self, badge: u64) -> u64 {
+        let number = (badge & !rights::APP) >> rights::BITS;
+        match badge & rights::APP != 0 && number <= self.before {
+            true => 0,
+            false => badge & rights::ALL,
+        }
+    }
+
     /// All rights of the program with this badge; one without a badge has them all.
     pub fn of(&self, badge: u64) -> u64 {
-        let changed = self.0.borrow();
+        let changed = self.changed.borrow();
         let own = changed.iter().find(|own| own.badge == badge);
         match (badge, own) {
             (0, _) => rights::ALL,
             (_, Some(own)) => own.now,
-            (_, None) => badge & rights::ALL,
+            (_, None) => self.at_first(badge),
         }
     }
 
@@ -44,10 +66,10 @@ impl Rights {
         if badge == 0 || now & !rights::ALL != 0 {
             return Err(ERR_MALFORMED);
         }
-        let mut changed = self.0.borrow_mut();
+        let mut changed = self.changed.borrow_mut();
         let place = changed.iter().position(|own| own.badge == badge);
         match place {
-            Some(at) if now == badge & rights::ALL => {
+            Some(at) if now == self.at_first(badge) => {
                 changed.swap_remove(at);
             }
             Some(at) => {
@@ -57,7 +79,7 @@ impl Rights {
                     (own.tried, own.told) = (None, false);
                 }
             }
-            None if now == badge & rights::ALL => {}
+            None if now == self.at_first(badge) => {}
             None if changed.len() >= MOST || changed.try_reserve(1).is_err() => {
                 return Err(ERR_BUSY);
             }
@@ -73,7 +95,7 @@ impl Rights {
 
     /// It tries to reach the home network without the right to. Until when that waits for the user's answer, if it does.
     pub fn try_home(&self, badge: u64, time: u64) -> Option<u64> {
-        let mut changed = self.0.borrow_mut();
+        let mut changed = self.changed.borrow_mut();
         let mut asks = changed.iter_mut().filter(|own| own.now & rights::ASK != 0);
         let own = asks.find(|own| own.badge == badge)?;
         let until = own.tried.get_or_insert(time).saturating_add(HELD_NS);
@@ -82,7 +104,7 @@ impl Rights {
 
     /// Whether it has tried that. `true` only once.
     pub fn has_tried(&self, badge: u64) -> bool {
-        let mut changed = self.0.borrow_mut();
+        let mut changed = self.changed.borrow_mut();
         let mut tried = changed.iter_mut().filter(|own| own.tried.is_some());
         let own = tried.find(|own| own.badge == badge);
         own.is_some_and(|own| !core::mem::replace(&mut own.told, true))
@@ -108,10 +130,26 @@ mod tests {
         assert_eq!(own.of(WEB), 0);
         own.set(WEB, rights::CONNECT).unwrap();
         assert_eq!(own.of(WEB), rights::CONNECT);
-        assert!(own.0.borrow().is_empty());
+        assert!(own.changed.borrow().is_empty());
         assert_eq!(own.set(0, 0), Err(ERR_MALFORMED));
         assert_eq!(own.set(WEB, rights::ALL + 1), Err(ERR_MALFORMED));
         assert_eq!(own.of(0), rights::ALL);
+    }
+
+    #[test]
+    fn a_service_that_was_started_again_gives_older_apps_nothing_until_it_is_told() {
+        let app = |n: u64| rights::APP | n << rights::BITS | rights::CONNECT;
+        let own = Rights::new(2);
+        assert_eq!(own.of(app(1)) | own.of(app(2)), 0);
+        assert_eq!(own.of(app(3)), rights::CONNECT);
+        // The service's own numbers begin again.
+        assert_eq!(own.of(WEB & !rights::APP), rights::CONNECT);
+        own.set(app(2), rights::CONNECT).unwrap();
+        assert_eq!(own.of(app(2)), rights::CONNECT);
+        own.set(app(2), 0).unwrap();
+        assert_eq!(own.of(app(2)), 0);
+        assert!(own.changed.borrow().is_empty());
+        assert_eq!(Rights::new(0).of(app(1)), rights::CONNECT);
     }
 
     #[test]

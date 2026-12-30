@@ -55,6 +55,7 @@ pub fn run(start: Startup<'_>) -> u32 {
         Endpoint(clients),
         Endpoint(drivers),
         start.capability("clock"),
+        apps_before(start.args()),
     ) {
         Ok(()) => 0,
         Err(error) => {
@@ -62,6 +63,13 @@ pub fn run(start: Startup<'_>) -> u32 {
             1
         }
     }
+}
+
+/// `apps=`: how many apps the kernel started before this service, which is not the first one then.
+fn apps_before(args: &str) -> u64 {
+    let count = args.strip_prefix("apps=").map(str::parse);
+    // A kernel that says something else: none of them.
+    count.and_then(Result::ok).unwrap_or(u64::MAX)
 }
 
 /// An attached link: the ring, what keeps its memory alive, and the protocols on it.
@@ -139,7 +147,12 @@ fn unmap() {
     }
 }
 
-fn serve(clients: Endpoint, drivers: Endpoint, wall: Option<Handle>) -> Result<(), Error> {
+fn serve(
+    clients: Endpoint,
+    drivers: Endpoint,
+    wall: Option<Handle>,
+    apps_before: u64,
+) -> Result<(), Error> {
     let bell = Notification::create()?;
     let wake = Notification(bell.handle());
     clients.bind(Some((wake, CLIENTS)))?;
@@ -149,7 +162,7 @@ fn serve(clients: Endpoint, drivers: Endpoint, wall: Option<Handle>) -> Result<(
     let limited = Endpoint(own.handle());
     limited.bind(Some((wake, LIMITED)))?;
     let mut programs = 0;
-    let allowed = Rights::default();
+    let allowed = Rights::new(apps_before);
     drivers.bind(Some((wake, DRIVERS)))?;
     let mut link: Option<Attached> = None;
     let mut waiting: [Option<ReplyToken>; REQUESTS] = [const { None }; REQUESTS];
@@ -421,6 +434,9 @@ fn serve_clients(
                 }
                 continue;
             }
+            // For the tests: it ends as if it had crashed.
+            #[cfg(feature = "test-end")]
+            (np::PING, &[192, 0, 2, 254, ..]) if badge == 0 => return Err(Error::PeerDead),
             (np::RESOLVE | np::PING, _) if badge != 0 && own >= PROGRAM_REQUESTS => {
                 Err(np::ERR_BUSY)
             }
