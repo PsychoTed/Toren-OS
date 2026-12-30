@@ -21,6 +21,8 @@ const MESSAGE_COST: usize = 256;
 const WHOLE: usize = 4096;
 /// After so many writes a pipe is busy ([`PipeTable::is_busy`]).
 const FIRST: u32 = 32;
+/// So many bytes through the memory of two processes are worth the work of giving it to them.
+const WORTH_IT: u64 = 16 << 10;
 
 struct Message {
     data: Vec<u8>,
@@ -251,7 +253,8 @@ impl PipeTable {
     }
 
     /// Whether so much was written that the two processes should have the pipe in memory of their own. It takes longer each
-    /// time until this says so again: with some pipes that does not last.
+    /// time until this says so again: with some pipes that does not last. If it was worth it, it starts over
+    /// ([`PipeTable::take_back`]).
     pub fn is_busy(&mut self, pipe: Pipe) -> bool {
         const LAST_SHIFT: u32 = 12;
         let pipe = self.pipe(pipe);
@@ -293,6 +296,10 @@ impl PipeTable {
     pub fn take_back(&mut self, pipe: Pipe, left: Left) {
         let pipe = self.pipe(pipe);
         pipe.data = left.data.into();
+        // One message with an open file in it ends it, and Firefox sends one of those among a hundred others.
+        if left.reader_changes.wrapping_sub(pipe.reader_changes) >= WORTH_IT {
+            pipe.asked = 0;
+        }
         (pipe.reader_changes, pipe.writer_changes) = (left.reader_changes, left.writer_changes);
     }
 
