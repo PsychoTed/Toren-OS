@@ -510,7 +510,7 @@ The kernel relies on step 2 only, never on the guest's answer.
 
 | To the guest | Contents |
 |---|---|
-| `Begin`, `End` | A connection's number. `End` kills its render process; answered with `Ended` when all its areas are free |
+| `Begin`, `End` | A connection's number. `End` kills all that runs for it; answered with `Ended` when all its areas are free |
 | `Area` | Number, address in the range, size, and whether it is for the card or for the renderer itself |
 | `Drop` | Number; answered with `Dropped` |
 | `Submit` | Commands for `virglrenderer`, which queue, and a number to answer with when they are done |
@@ -526,6 +526,20 @@ The kernel relies on step 2 only, never on the guest's answer.
 commands have been read.
 
 Most commands never take this way. Venus puts them in a ring in one of the shared areas, which the render process reads by itself, and `Submit` only wakes it when it has gone to sleep.
+
+**What keeps the programs apart in the guest** (`tools/driver-vm/graphics/src/cell.rs`). A render process carries out commands that a program writes, in large libraries in C, so it counts
+as taken over. Each connection has a cell of its own, with a render server and its one process:
+
+| What | How |
+|---|---|
+| Nobody reaches another's process or its memory | Each cell has a user of its own, whose number is never used again. `/proc` shows a user only its own processes |
+| The card, and nothing else of the guest's | The card's file is open to a group that only cells are in. `/dev/toren-area` and Linux's log are for the first program alone, and there is no folder to write in |
+| Few ways into Linux | A list of the system calls that the renderer and Mesa need. All others answer `ENOSYS`: `ptrace`, `process_vm_readv`, new sockets, `bpf`, `mount` and so on. The guest's Linux has no name spaces |
+| It ends for sure | `End`, or the end of the process, kills everything that runs as that user, so nothing that it started lives on. If that cannot be done, the guest ends |
+| It cannot use up the guest's processes | At most 512 processes and threads |
+
+The card's driver in Linux is still shared by all (ADR-0071 section 7). `cell::tests::are_apart` is the test: one cell tries to stop, trace and read another, and leaves children that replace themselves
+all the time.
 
 **What the Linux library answers** as `/dev/dri/renderD128` (`linux/src/cards.rs`; built, but no image has it yet). This is all that the driver asks for in Mesa 26.2.8
 (`vn_renderer_virtgpu.c`):

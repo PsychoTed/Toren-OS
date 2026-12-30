@@ -2,33 +2,32 @@
 //! The first program in the graphics guest (ADR-0071): it stands between Toren's pipe `graphics` and the render processes, one for
 //! each connection (docs/DRIVER_VM.md, "How a program's drawing reaches the guest"). The messages are `user/graphics-link.rs`.
 //!
-//! It alone can open Toren's memory (`/dev/toren-area`). A render process gets descriptors for its own program's areas and nothing else.
+//! It alone can open Toren's memory (`/dev/toren-area`). A render process gets descriptors for its own program's areas and nothing else, and
+//! cannot reach the others' (`cell.rs`).
 //!
 //! Console lines for the host: `driver-vm: graphics ready`, and what goes wrong. When this program ends, the guest does.
 
+mod cell;
 #[path = "../../../../user/graphics-link.rs"]
 #[allow(dead_code)] // Toren's side
 mod link;
 mod renderer;
 mod system;
 
+use cell::Users;
 use link::{FromGuest, Head, ToGuest};
-use renderer::{Context, Server};
+use renderer::Context;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::fs::{OpenOptionsExt, chown};
-use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, chown};
+use std::path::Path;
 use std::time::{Duration, Instant};
 use std::{fs, thread};
 
 const SERVER: &str = "/usr/bin/virgl_render_server";
 /// What the renderer can do, written when the RAM disk was made (`capset.c`).
 const CAPSET: &str = "/etc/venus.capset";
-/// The render processes' user and group. They may use the card and none of this program's files.
-const RENDERER: u32 = 1000;
 /// The memory is looked at this often while a program draws.
 const LOOK: Duration = Duration::from_millis(50);
 const LOOK_IDLE: Duration = Duration::from_secs(2);
@@ -119,7 +118,7 @@ struct Connection {
 
 struct Painter {
     pipe: Pipe,
-    server: Server,
+    users: Users,
     memory: fs::File,
     connections: HashMap<u32, Connection>,
     looked: Instant,
@@ -140,9 +139,13 @@ impl Painter {
         let bad = io::ErrorKind::InvalidData;
         match message {
             ToGuest::Begin { connection } => {
-                let context = self.server.create(connection)?;
+                let context = Context::start(SERVER, self.users.next()?);
+                if let Err(error) = &context {
+                    println!("driver-vm: no render process {connection}: {error}");
+                    self.pipe.say(FromGuest::Lost { connection });
+                }
                 let new = Connection {
-                    context: Some(context),
+                    context: context.ok(),
                     areas: HashSet::new(),
                     ending: false,
                 };
@@ -151,7 +154,6 @@ impl Painter {
                 }
             }
             ToGuest::End { connection } => {
-                self.server.destroy(connection)?;
                 let place = self.connections.get_mut(&connection).ok_or(bad)?;
                 (place.context, place.ending) = (None, true);
                 self.finish(connection);
@@ -253,7 +255,6 @@ impl Painter {
             let mut files = vec![
                 entry(self.pipe.port.as_raw_fd(), !self.pipe.to.is_empty()),
                 entry(self.memory.as_raw_fd(), false),
-                entry(self.server.0.as_raw_fd(), false),
             ];
             let mut numbers = Vec::new();
             for (&number, connection) in &self.connections {
@@ -261,6 +262,7 @@ impl Painter {
                     numbers.push(number);
                     files.push(entry(context.event.as_raw_fd(), false));
                     files.push(entry(context.socket.as_raw_fd(), context.is_behind()));
+                    files.push(entry(context.server.as_raw_fd(), false));
                 }
             }
             let often = if self.connections.is_empty() {
@@ -272,11 +274,8 @@ impl Painter {
             if self.looked.elapsed() >= LOOK {
                 self.tell_memory()?;
             }
-            if files[2].revents != 0 {
-                // It says nothing unasked.
-                return Err(io::Error::other("the render server has ended"));
-            }
-            for (number, files) in numbers.into_iter().zip(files[3..].as_chunks::<2>().0) {
+            cell::reap();
+            for (number, files) in numbers.into_iter().zip(files[2..].as_chunks::<3>().0) {
                 let Some(connection) = self.connections.get_mut(&number) else {
                     continue;
                 };
@@ -291,8 +290,8 @@ impl Painter {
                         });
                     });
                 }
-                // A render process answers nothing here either: this is its end.
-                if files[1].revents & !libc::POLLOUT != 0 {
+                // Neither the render process nor its server says anything here: this is their end.
+                if (files[1].revents | files[2].revents) & !libc::POLLOUT != 0 {
                     Self::lose(&mut self.pipe, number, connection);
                 }
             }
@@ -328,7 +327,8 @@ fn give_card() -> io::Result<()> {
     };
     for unit in units.filter_map(Result::ok) {
         if unit.file_name().to_string_lossy().starts_with("renderD") {
-            chown(unit.path(), Some(RENDERER), Some(RENDERER))?;
+            chown(unit.path(), Some(0), Some(cell::CARD))?;
+            fs::set_permissions(unit.path(), fs::Permissions::from_mode(0o660))?;
         }
     }
     Ok(())
@@ -344,16 +344,8 @@ fn start() -> io::Result<Painter> {
         .custom_flags(libc::O_NONBLOCK)
         .open("/dev/toren-area")?;
     give_card()?;
-    let (server, theirs) = system::socket_pair()?;
-    // Descriptor 0 of the new program is a copy that stays open.
-    Command::new(PathBuf::from(SERVER))
-        .args(["--socket-fd", "0"])
-        .stdin(theirs)
-        .uid(RENDERER)
-        .gid(RENDERER)
-        .spawn()?;
-    let server = Server(server);
-    server.start()?;
+    // Linux's own messages can tell where things lie in its memory.
+    fs::set_permissions("/dev/kmsg", fs::Permissions::from_mode(0o600))?;
     let mut pipe = Pipe::open()?;
     let length = u32::try_from(capset.len()).unwrap_or(u32::MAX);
     if capset.len() > link::MORE_MAX {
@@ -365,7 +357,7 @@ fn start() -> io::Result<Painter> {
     println!("driver-vm: graphics ready");
     let mut painter = Painter {
         pipe,
-        server,
+        users: Users::new(),
         memory,
         connections: HashMap::new(),
         looked: Instant::now(),
@@ -377,13 +369,15 @@ fn start() -> io::Result<Painter> {
 }
 
 fn main() {
-    for (kind, at) in [
-        (c"proc", c"/proc"),
-        (c"sysfs", c"/sys"),
-        (c"devtmpfs", c"/dev"),
-        (c"tmpfs", c"/tmp"),
+    for (kind, at, options) in [
+        // A user sees its own processes only.
+        (c"proc", c"/proc", c"hidepid=2"),
+        (c"sysfs", c"/sys", c""),
+        (c"devtmpfs", c"/dev", c""),
+        // Render processes keep nothing here, so they cannot leave each other anything.
+        (c"tmpfs", c"/tmp", c"mode=755"),
     ] {
-        system::mount(kind, at);
+        system::mount(kind, at, options);
     }
     println!("driver-vm: started");
     if let Err(error) = start().and_then(|mut painter| painter.run()) {

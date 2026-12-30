@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The conversation with `virgl_render_server` (virglrenderer 1.3.0), which starts a process of its own for each connection.
-//! That process reads the program's commands and calls Mesa. Its messages are C structures and change with virglrenderer's versions
+//! The conversation with `virgl_render_server` (virglrenderer 1.3.0). Each connection has a server in a cell of its own ([`Cell`]), which starts
+//! one render process. That process reads the program's commands and calls Mesa. Its messages are C structures and change with virglrenderer's versions
 //! (`server/render_protocol.h`).
 
+use crate::cell::Cell;
 use crate::system::{self, Counters};
 use std::collections::VecDeque;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::process::Command;
 use std::sync::atomic::Ordering;
 
 /// Venus and nothing else, with threads that wait for fences.
@@ -16,7 +18,6 @@ const VENUS: u32 = 4;
 
 const SERVER_INIT: u32 = 1;
 const SERVER_CREATE: u32 = 3;
-const SERVER_DESTROY: u32 = 4;
 const INIT: u32 = 1;
 const IMPORT: u32 = 3;
 const DESTROY_RESOURCE: u32 = 4;
@@ -35,21 +36,24 @@ fn words<const N: usize>(values: [u32; N]) -> Vec<u8> {
     values.into_iter().flat_map(u32::to_le_bytes).collect()
 }
 
-pub struct Server(pub OwnedFd);
-
-impl Server {
-    pub fn start(&self) -> io::Result<()> {
-        system::send(&self.0, &words([SERVER_INIT, SERVER_FLAGS]), &[])
-    }
-
-    /// Starts a render process.
-    pub fn create(&self, number: u32) -> io::Result<Context> {
-        let mut request = words([SERVER_CREATE, number]);
+impl Context {
+    /// Starts a server and a render process as `user`.
+    pub fn start(program: &str, user: u32) -> io::Result<Self> {
+        let (server, theirs) = system::socket_pair()?;
+        // Descriptor 0 of the new program is a copy that stays open.
+        let cell = Cell::start(
+            Command::new(program).args(["--socket-fd", "0"]),
+            user,
+            theirs,
+        )?;
+        system::send(&server, &words([SERVER_INIT, SERVER_FLAGS]), &[])?;
+        // The server has no other.
+        let mut request = words([SERVER_CREATE, 1]);
         request.extend([0; 32]);
         request[8..13].copy_from_slice(b"toren");
-        system::send(&self.0, &request, &[])?;
+        system::send(&server, &request, &[])?;
         let mut reply = [0; 8];
-        let (length, socket) = system::receive(&self.0, &mut reply)?;
+        let (length, socket) = system::receive(&server, &mut reply)?;
         let (Some(socket), 1, 1) = (socket, length, reply[0]) else {
             return Err(io::ErrorKind::InvalidData.into());
         };
@@ -61,18 +65,15 @@ impl Server {
             &init,
             &[counters.file.as_raw_fd(), event.as_raw_fd()],
         )?;
-        Ok(Context {
+        Ok(Self {
+            _cell: cell,
+            server,
             socket,
             event,
             counters,
             timelines: (0..TIMELINES).map(|_| Timeline::default()).collect(),
             waiting: VecDeque::new(),
         })
-    }
-
-    /// Kills it and waits for its end.
-    pub fn destroy(&self, number: u32) -> io::Result<()> {
-        system::send(&self.0, &words([SERVER_DESTROY, number]), &[])
     }
 }
 
@@ -85,8 +86,11 @@ struct Timeline {
     fences: VecDeque<(u32, u64)>,
 }
 
-/// One render process.
+/// One render process and its server. Both are killed when this is dropped.
 pub struct Context {
+    _cell: Cell,
+    /// It says nothing unasked, and ends when this is closed.
+    pub server: OwnedFd,
     pub socket: OwnedFd,
     pub event: OwnedFd,
     counters: Counters,
