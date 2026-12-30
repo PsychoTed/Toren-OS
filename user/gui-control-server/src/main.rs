@@ -1643,15 +1643,9 @@ mod target {
                         if let Some(MenuAction::Power(action)) = menu_action {
                             trusted_power.request(action);
                         }
-                        if let Some(MenuAction::Permissions { index }) = menu_action
-                            && let Some(app) = super::apps::APPS.get(index as usize)
-                        {
+                        if menu_action == Some(MenuAction::Permissions) {
                             compositor.picker().request_page(Page {
-                                app: PageApp::Own {
-                                    id: app.id,
-                                    label: app.label,
-                                    grants: app.grants,
-                                },
+                                app: PageApp::All,
                                 parent: None,
                                 asks_home: false,
                             });
@@ -2546,7 +2540,8 @@ mod target {
         notification: Notification,
     ) -> Result<u64, Error> {
         use toren_gui_proto::powerbox::{
-            AppInfo, Event, Failure, Job, Request, app_label, encode_answer, encode_rights,
+            AppInfo, Event, Failure, Job, Request, app_label, encode_answer, encode_app,
+            encode_rights,
         };
         while let Some(closing) = compositor.picker().take_closing() {
             let slot = closing.dialog as usize;
@@ -2623,6 +2618,21 @@ mod target {
                         Some(rights) => {
                             let mut reply = Message::new(storage)?;
                             let len = encode_rights(rights, reply.buffer_mut());
+                            reply.set_len(len.map_err(|_| Error::InvalidArgument)?)?;
+                            let _ = token.reply(reply);
+                            continue;
+                        }
+                        None => Err(Failure::Unknown),
+                    }
+                }
+                Ok(Request::App { index }) => {
+                    let index = usize::try_from(index).unwrap_or(usize::MAX);
+                    let worker = installed.as_deref();
+                    let listed = pixels.managed.as_ref();
+                    match listed.and_then(|managed| managed.listed(index, worker)) {
+                        Some((info, rights)) => {
+                            let mut reply = Message::new(storage)?;
+                            let len = encode_app(&info, rights, reply.buffer_mut());
                             reply.set_len(len.map_err(|_| Error::InvalidArgument)?)?;
                             let _ = token.reply(reply);
                             continue;
@@ -2787,6 +2797,9 @@ mod target {
                 })
                 .encode(message.buffer_mut())
             }
+            (None, Some(page)) if page.app == PageApp::All => {
+                Event::List.encode(message.buffer_mut())
+            }
             (None, Some(page)) => {
                 let (id, label, grants) = match (&page.app, pixels.managed.as_ref()) {
                     (PageApp::Own { id, label, grants }, _) => {
@@ -2796,7 +2809,7 @@ mod target {
                         let (id, label) = managed.named_app(id.as_str());
                         (id, label, 0)
                     }
-                    (PageApp::Installed(_), None) => return Ok(0),
+                    (PageApp::Installed(_), None) | (PageApp::All, _) => return Ok(0),
                 };
                 let info = AppInfo {
                     id,
@@ -4280,6 +4293,37 @@ mod target {
 
         fn named_app<'a>(&'a self, id: &'a str) -> (&'a str, &'a str) {
             (id, app_name(self.menu.as_ref().map(|menu| menu.apps), id))
+        }
+
+        /// An app for the list of what all may do, and its rights: Toren's own first, but not the terminal, which is a part of the system.
+        fn listed<'a>(
+            &'a self,
+            index: usize,
+            worker: Option<&InstalledWorker>,
+        ) -> Option<(toren_gui_proto::powerbox::AppInfo<'a>, [u8; 2])> {
+            use toren_gui_proto::powerbox::{AppInfo, app_label};
+            let own = &super::apps::APPS[1..];
+            if let Some(app) = own.get(index) {
+                let info = AppInfo {
+                    id: app.id,
+                    label: app_label(super::i18n::text(app.label)),
+                    grants: app.grants,
+                };
+                return Some((info, [0; 2]));
+            }
+            let apps = self.menu.as_ref()?.apps;
+            let info = |id| AppInfo {
+                id,
+                label: app_label(self.named_app(id).1),
+                grants: 0,
+            };
+            // The link cannot carry another one.
+            let all = apps.owners().map(|app| info(own_id(apps.id(app))));
+            let info = all.filter(AppInfo::valid).nth(index - own.len())?;
+            let id = info.id;
+            // Nobody knows: then there is nothing to choose.
+            let rights = worker.and_then(|worker| worker.rights(id));
+            Some((info, rights.unwrap_or_default()))
         }
 
         /// Give the windows of installed apps their icons in the dock. True: some got one.

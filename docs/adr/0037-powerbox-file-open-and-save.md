@@ -289,7 +289,8 @@ granted objects and returns `PermissionDenied` elsewhere.
    *Amended in step 4b (2026-12-20):* the parts moved out of step 4, with these choices:
    - **Opening the page.** The compositor draws a padlock button left of minimize in every launched
      app's title bar (not the terminal's, not a dialog's) instead of a title-bar menu, since there is
-     no such menu yet; the Apps menu gets Settings > App permissions with one row per manifest app.
+     no such menu yet; the Apps menu gets Settings > App permissions, with one row per manifest app at first
+     and since 2026-12-30 a list of all apps ([ADR-0065](0065-an-app-library-with-flathub.md#what-an-app-may-do)).
      From the title bar the page is modal over that window, from the menu it stands alone. Link
      protocol 7 version 2: `PAGE` (op 12) carries the app's manifest ID, its label in the desktop's
      language and its grant bits, with a fresh trusted window; `JOB` carries the same three.

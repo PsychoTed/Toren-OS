@@ -16,6 +16,8 @@ struct App {
     id: u8,
     name: u8,
     opens: bool,
+    /// What it asks for, and what it had of that when the list was made (`toren_gui_proto::installed::rights`).
+    rights: [u8; 2],
     icon: Icon,
 }
 
@@ -50,6 +52,7 @@ impl List {
             id: 0,
             name: 0,
             opens: false,
+            rights: [0; 2],
             icon: Icon::Unknown,
         }; MOST],
         len: 0,
@@ -59,8 +62,8 @@ impl List {
         (self.used, self.len) = (0, 0);
     }
 
-    /// `opens`: it opens files. `false`: there is no room for more.
-    pub fn add(&mut self, id: &str, name: &Name, opens: bool) -> bool {
+    /// `opens`: it opens files. `rights`: what it asks for, and what it has of that. `false`: there is no room for more.
+    pub fn add(&mut self, id: &str, name: &Name, opens: bool, rights: [u8; 2]) -> bool {
         let at = self.used;
         let Some(app) = self.apps.get_mut(self.len) else {
             return false;
@@ -87,6 +90,7 @@ impl List {
             id: id.len() as u8,
             name: (end - at - id.len()) as u8,
             opens,
+            rights,
             icon: Icon::Unknown,
         };
         self.used = end;
@@ -155,6 +159,19 @@ impl List {
     pub fn openers(&self) -> impl Iterator<Item = usize> + '_ {
         let all = self.apps[..self.len].iter().enumerate();
         all.filter(|(_, app)| app.opens).map(|(index, _)| index)
+    }
+
+    /// What an app asks for, and what it had of that when the list was made.
+    pub fn rights(&self, index: usize) -> Option<[u8; 2]> {
+        self.apps[..self.len].get(index).map(|app| app.rights)
+    }
+
+    /// The places of the apps that have rights of their own: several programs on one `C:` are one.
+    pub fn owners(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.len).filter(|&index| {
+            let id = self.id(index);
+            own_id(id) == id || self.find(own_id(id)) == Some(index)
+        })
     }
 
     pub fn id(&self, index: usize) -> &str {
@@ -483,7 +500,7 @@ mod tests {
         let mut list = Box::new(List::EMPTY);
         assert_eq!(list.openers().count(), 0);
         for (id, opens) in [("a.b.D", true), ("a.b.C", false), ("windows.a/A", true)] {
-            list.add(id, &name(id), opens);
+            list.add(id, &name(id), opens, [0; 2]);
         }
         list.sort();
         let openers: Vec<_> = list.openers().map(|app| list.id(app)).collect();
@@ -493,8 +510,8 @@ mod tests {
     #[test]
     fn icons_follow_the_apps_and_not_their_places() {
         let mut old = Box::new(List::EMPTY);
-        old.add("b", &name("B"), false);
-        old.add("c", &name("C"), false);
+        old.add("b", &name("B"), false, [0; 2]);
+        old.add("c", &name("C"), false, [0; 2]);
         old.sort();
         assert_eq!(old.without_icon(), Some(0));
         old.set_icon(0, Icon::At(7));
@@ -504,7 +521,7 @@ mod tests {
 
         let mut new = Box::new(List::EMPTY);
         for (id, text) in [("a", "A"), ("b", "B"), ("c", "C")] {
-            new.add(id, &name(text), false);
+            new.add(id, &name(text), false, [0; 2]);
         }
         new.sort();
         new.take_icons(&old);
@@ -515,10 +532,29 @@ mod tests {
         assert_eq!((old.len(), old.id(2), old.name(0)), (3, "c", "A"));
         assert_eq!(icons(&old), icons(&new));
 
-        new.add("windows.npp/a.lnk", &name("D"), false);
-        new.add("windows.npp/b.lnk", &name("E"), false);
+        new.add("windows.npp/a.lnk", &name("D"), false, [0; 2]);
+        new.add("windows.npp/b.lnk", &name("E"), false, [0; 2]);
         let found = ["windows.npp", "windows.npp/b.lnk", "windows.np"].map(|id| new.find(id));
         assert_eq!(found, [Some(3), Some(4), None]);
+    }
+
+    #[test]
+    fn several_programs_on_one_drive_have_the_same_rights() {
+        let mut list = std::boxed::Box::new(List::EMPTY);
+        for (id, text, rights) in [
+            ("windows.npp/b.lnk", "Notepad++", [7, 1]),
+            ("org.kde.kmines", "KMines", [4, 0]),
+            ("windows.npp/a.lnk", "Help", [7, 1]),
+        ] {
+            assert!(list.add(id, &name(text), false, rights));
+        }
+        list.sort();
+        let owners: std::vec::Vec<_> = list.owners().map(|app| own_id(list.id(app))).collect();
+        assert_eq!(owners, ["windows.npp", "org.kde.kmines"]);
+        let rights = |id| list.rights(list.find(id)?);
+        assert_eq!(rights("windows.npp"), Some([7, 1]));
+        assert_eq!(rights("org.kde.kmines"), Some([4, 0]));
+        assert_eq!(rights("org.kde.kcalc"), None);
     }
 
     #[test]
@@ -585,7 +621,7 @@ mod tests {
             ("b.Notes", "Notes"),
             ("a.Notes", "Notes"),
         ] {
-            assert!(list.add(id, &name(text), false));
+            assert!(list.add(id, &name(text), false, [0; 2]));
         }
         list.sort();
         let ids: Vec<_> = (0..list.len()).map(|i| list.id(i)).collect();
@@ -599,18 +635,19 @@ mod tests {
     #[test]
     fn only_characters_that_the_font_has() {
         let mut list = Box::new(List::EMPTY);
-        assert!(list.add("a.b", &name("Räknare 计算"), false));
+        assert!(list.add("a.b", &name("Räknare 计算"), false, [0; 2]));
         assert_eq!(list.name(0), "Räknare ??");
     }
 
     #[test]
     fn a_full_list_takes_no_more() {
         let mut list = Box::new(List::EMPTY);
-        let added = (0..MOST + 1).take_while(|i| list.add(&format!("a.b{i}"), &name("B"), false));
+        let added =
+            (0..MOST + 1).take_while(|i| list.add(&format!("a.b{i}"), &name("B"), false, [0; 2]));
         assert_eq!(added.count(), MOST);
         let mut list = Box::new(List::EMPTY);
         let long = "a".repeat(ID);
-        while list.add(&long, &name("B"), false) {}
+        while list.add(&long, &name("B"), false, [0; 2]) {}
         assert_eq!(list.len(), TEXT / (ID + 1));
         assert_eq!((list.id(list.len() - 1), list.name(0)), (&long[..], "B"));
     }

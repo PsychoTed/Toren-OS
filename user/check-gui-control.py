@@ -934,7 +934,7 @@ def check_autohide(monitor, pixels_are, type_keys, move_to, frame):
 
     def toggle():
         # Apps menu: Settings is the third group, the toggle its third entry
-        # (the App permissions rows follow it).
+        # (App permissions follows it).
         type_keys(["meta_l", "left", "down", "down", "right", "down", "down", "ret", "esc"])
 
     move_to(*middle)

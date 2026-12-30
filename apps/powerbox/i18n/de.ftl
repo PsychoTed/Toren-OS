@@ -74,3 +74,25 @@ page-remove-all = Alle entfernen
 page-close = Schließen
 page-error-add = Der Ordner konnte nicht hinzugefügt werden.
 page-error-rights = Das konnte nicht geändert werden.
+page-back = Zurück
+
+# The list of all apps and what each may do.
+list-title = App-Berechtigungen
+list-intro = Was jedes Programm darf. Änderungen gelten sofort.
+list-all = Alle Programme
+list-internet = Internet
+list-home = Heimnetz
+list-sound = Ton
+list-files = Dateien
+list-off = Aus
+list-fixed = Immer erlaubt
+list-allowed = Erlaubt
+list-denied = Nicht erlaubt
+list-toren = { $app } ist ein Teil von Toren.
+list-linux = { $app } ist ein Linux-Programm.
+list-windows = { $app } ist ein Windows-Programm.
+list-none = Kein Programm fragt danach.
+list-choose = Wähle ein Programm, um zu ändern, was es darf.
+list-allow = Erlauben
+list-deny = Nicht erlauben
+list-open = Ändern...

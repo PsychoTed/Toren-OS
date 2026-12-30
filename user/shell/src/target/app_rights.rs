@@ -105,6 +105,12 @@ impl Shell {
         Ok([asks, has(tfs, folder(id)?.as_str(), asks)?])
     }
 
+    /// The same for the list of all apps, where one that nothing is known of asks for nothing.
+    #[inline(never)]
+    pub(super) fn listed_rights(&self, id: &str) -> [u8; 2] {
+        self.rights_of(id).unwrap_or([0; 2])
+    }
+
     /// The user decides what it may do.
     #[inline(never)]
     pub(super) fn set_rights(&self, id: &str, has: u8) -> Result<(), Failed> {

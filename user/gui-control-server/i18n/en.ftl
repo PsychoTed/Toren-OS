@@ -18,7 +18,6 @@ menu-heading-science = Science
 menu-heading-settings = Settings
 menu-heading-system = System
 menu-heading-utility = Accessories
-menu-heading-app-permissions = App permissions
 
 menu-app-terminal = Terminal
 
@@ -36,6 +35,8 @@ menu-settings-appearance-hint = Theme and colours
 menu-settings-autohide-off = Hide panels: off
 menu-settings-autohide-on = Hide panels: on
 menu-settings-autohide-hint = Hide the panels while a window is maximized
+menu-settings-permissions = App permissions
+menu-settings-permissions-hint = What each program may do
 
 menu-power-off = Power off (P)
 menu-power-restart = Restart (R)

@@ -253,11 +253,15 @@ impl Worker {
     /// What the app asks for, and what it may do of that, or will when the worker has come to it.
     pub fn rights(&self, id: &str) -> Option<[u8; 2]> {
         let mut all = self.known.iter().flatten();
-        let (_, known) = all.find(|(own, _)| own.as_str() == id)?;
+        let known = all.find(|(own, _)| own.as_str() == id);
+        let known = known.map(|(_, known)| [known.asks, known.has]);
+        // SAFETY: the menu has this one, which nobody writes to until the worker has made the other.
+        let list = unsafe { &*LISTS[self.shown].0.get() };
+        let [asks, has] = known.or_else(|| list.rights(list.find(id)?))?;
         let waits = self.choices.iter().flatten().rev().chain(&self.doing);
         let mut own = waits.filter(|choice| choice.id.as_str() == id);
         let chosen = own.find_map(|choice| choice.has);
-        Some([known.asks, chosen.unwrap_or(known.has)])
+        Some([asks, chosen.unwrap_or(has)])
     }
 
     /// `false`: there is no room. The same question about an app does not wait twice.
@@ -430,7 +434,11 @@ impl Worker {
                         }
                     }
                     None => Done::Rights(choice.id, choice.window),
-                    Some(_) if own.is_done => Done::Forgotten,
+                    Some(_) if own.is_done => {
+                        // The list says what it had.
+                        self.look = true;
+                        Done::Forgotten
+                    }
                     Some(_) => Done::NotChanged(choice.id),
                 }
             }
@@ -520,7 +528,7 @@ fn make_list(apps: Endpoint, list: &mut List) {
         // Or it would never end.
         && app.next > at
     {
-        if !list.add(app.id, &app.name, app.opens) {
+        if !list.add(app.id, &app.name, app.opens, [app.asks, app.has]) {
             let _ = libtoren::debug_write("gui-apps: no room in the menu for all installed apps\n");
             break;
         }

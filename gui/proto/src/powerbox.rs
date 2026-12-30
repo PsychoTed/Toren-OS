@@ -8,11 +8,12 @@
 //!
 //! | Op | Request | Answer |
 //! |---|---|---|
-//! | 1 `NEXT` | empty | `JOB` (op 10), `PAGE` (op 12) or `ASK_HOME` (op 13); the compositor holds the call until there is one |
+//! | 1 `NEXT` | empty | `JOB` (op 10), `PAGE` (op 12), `ASK_HOME` (op 13) or `LIST` (op 14); the compositor holds the call until there is one |
 //! | 2 `CHOSEN` | `u64 serial`, `u64 kind` ([`ObjectKind`]), name + the chosen object's capability | `OK` (op 20) or `FAILED` (op 21, `u64` [`Failure`]) |
 //! | 3 `END` | `u64 serial`, `u64 reason` ([`PickEnd`]) | `OK` or `FAILED` |
 //! | 5 `RIGHTS` | the id of an installed app whose page is open | `RIGHTS` (op 22), or `FAILED`: nobody knows |
 //! | 6 `SET_RIGHTS` | `u64` what the user lets it do, and its id | `OK`, or `FAILED`. A choice that cannot be kept is told on the desktop, and `RIGHTS` says how it is |
+//! | 7 `APP` | `u64` which one, from 0 | `APP` (op 23): an app of the list, or `FAILED`: there are no more |
 //! | 4 `WAIT_GONE` | empty | `APP_GONE` (op 11); held until an app exits |
 //!
 //! The powerbox keeps one `NEXT` and one `WAIT_GONE` open at a time, from
@@ -37,6 +38,9 @@
 //! bar or from the Settings menu.
 //! `ASK_HOME`: as `PAGE`, for the question whether an installed app may reach the home network (version 4). The answer comes
 //! as `SET_RIGHTS`, or not at all if the user closes the window.
+//! `LIST`: a window endpoint for the list of all apps and what each may do (version 5).
+//! `APP`: `u64` what the app asks for and `u64` what it has of that, as `RIGHTS`, or 0 for one of Toren's own, and
+//! then as `PAGE`.
 //! `RIGHTS`: `u64` what the app asks for and `u64` what it has of that, with
 //! [`SAID_HOME`](crate::installed::rights::SAID_HOME) ([`crate::installed::rights`]; version 3).
 //! The worker for installed apps has the choice, and the compositor asks it before it opens the page.
@@ -52,7 +56,7 @@ use crate::pick::{self, ObjectKind, PickEnd, PickKind, PickRequest, PickTexts};
 use libtoren::wire::{DecodeError, HEADER_SIZE, Packet, header};
 
 pub const PROTOCOL: u16 = 7;
-pub const VERSION: u16 = 4;
+pub const VERSION: u16 = 5;
 
 const NEXT: u32 = 1;
 const CHOSEN: u32 = 2;
@@ -60,10 +64,12 @@ const END: u32 = 3;
 const WAIT_GONE: u32 = 4;
 const GET_RIGHTS: u32 = 5;
 const SET_RIGHTS: u32 = 6;
+const GET_APP: u32 = 7;
 const JOB: u32 = 10;
 const APP_GONE: u32 = 11;
 const PAGE: u32 = 12;
 const ASK_HOME: u32 = 13;
+const LIST: u32 = 14;
 
 /// The longest app ID. Toren's own apps have 1-24 of `a-z`, `0-9`, `-`
 /// (`app.conf`, ADR-0036), installed Linux apps (ADR-0065) a longer one, with
@@ -75,6 +81,7 @@ pub const MAX_APP_LABEL_BYTES: usize = 64;
 const OK: u32 = 20;
 const FAILED: u32 = 21;
 const RIGHTS: u32 = 22;
+const APP: u32 = 23;
 
 /// The largest message in either direction (a `JOB` with the longest texts).
 pub const MAX_ENCODED: usize = HEADER_SIZE
@@ -107,6 +114,10 @@ pub enum Request<'a> {
     SetRights {
         id: &'a str,
         has: u8,
+    },
+    /// An app of the list.
+    App {
+        index: u64,
     },
 }
 
@@ -171,6 +182,8 @@ pub enum Event<'a> {
     /// The question whether an installed app may reach the home network; comes
     /// with its window endpoint.
     AskHome(AppInfo<'a>),
+    /// The list of all apps; comes with its window endpoint.
+    List,
     AppGone(u64),
 }
 
@@ -241,6 +254,50 @@ fn known_rights(word: u64) -> Result<u8, DecodeError> {
     Ok(rights)
 }
 
+/// `first`, and then the app.
+fn encode_info(
+    op: u32,
+    first: &[u64],
+    info: &AppInfo<'_>,
+    output: &mut [u8],
+) -> Result<usize, DecodeError> {
+    let (id, label) = (info.id.as_bytes(), info.label.as_bytes());
+    let before = 8 * first.len() + 16;
+    let long = before + id.len() + label.len();
+    let len = header(output, PROTOCOL, VERSION, op, 0, long)?;
+    put(output, HEADER_SIZE, first);
+    let lengths = id.len() as u64 | (label.len() as u64) << 8;
+    let at = HEADER_SIZE + before;
+    put(output, at - 16, &[u64::from(info.grants), lengths]);
+    output[at..at + id.len()].copy_from_slice(id);
+    output[at + id.len()..len].copy_from_slice(label);
+    Ok(len)
+}
+
+fn decode_info(p: &[u8]) -> Result<AppInfo<'_>, DecodeError> {
+    let [grants, lengths] = words(p)?;
+    let grants = u32::try_from(grants).map_err(|_| DecodeError::Value)?;
+    if lengths >> 16 != 0 {
+        return Err(DecodeError::Value);
+    }
+    let (id_len, label_len) = (lengths as u8 as usize, (lengths >> 8) as u8 as usize);
+    if p.len() != 16 + id_len + label_len {
+        return Err(DecodeError::Length);
+    }
+    let text = |range: core::ops::Range<usize>| {
+        core::str::from_utf8(&p[range]).map_err(|_| DecodeError::Value)
+    };
+    let info = AppInfo {
+        id: text(16..16 + id_len)?,
+        label: text(16 + id_len..p.len())?,
+        grants,
+    };
+    if !info.valid() {
+        return Err(DecodeError::Value);
+    }
+    Ok(info)
+}
+
 impl<'a> Request<'a> {
     pub fn encode(&self, output: &mut [u8]) -> Result<usize, DecodeError> {
         match *self {
@@ -249,6 +306,11 @@ impl<'a> Request<'a> {
             Self::Rights { id } => {
                 let len = header(output, PROTOCOL, VERSION, GET_RIGHTS, 0, id.len())?;
                 output[HEADER_SIZE..len].copy_from_slice(id.as_bytes());
+                Ok(len)
+            }
+            Self::App { index } => {
+                let len = header(output, PROTOCOL, VERSION, GET_APP, 0, 8)?;
+                put(output, HEADER_SIZE, &[index]);
                 Ok(len)
             }
             Self::SetRights { id, has } => {
@@ -313,7 +375,10 @@ impl<'a> Request<'a> {
                     has: known_rights(has)?,
                 })
             }
-            NEXT | END | WAIT_GONE => Err(DecodeError::Length),
+            GET_APP if p.len() == 8 => Ok(Self::App {
+                index: words::<1>(p)?[0],
+            }),
+            NEXT | END | WAIT_GONE | GET_APP => Err(DecodeError::Length),
             _ => Err(DecodeError::Value),
         }
     }
@@ -373,28 +438,14 @@ impl<'a> Event<'a> {
                 if !info.valid() || is_question && !info.is_installed() {
                     return Err(DecodeError::Value);
                 }
-                let (id, label) = (info.id.as_bytes(), info.label.as_bytes());
-                let len = header(
-                    output,
-                    PROTOCOL,
-                    VERSION,
+                encode_info(
                     if is_question { ASK_HOME } else { PAGE },
-                    0,
-                    16 + id.len() + label.len(),
-                )?;
-                put(
+                    &[],
+                    &info,
                     output,
-                    HEADER_SIZE,
-                    &[
-                        u64::from(info.grants),
-                        id.len() as u64 | (label.len() as u64) << 8,
-                    ],
-                );
-                let at = HEADER_SIZE + 16;
-                output[at..at + id.len()].copy_from_slice(id);
-                output[at + id.len()..len].copy_from_slice(label);
-                Ok(len)
+                )
             }
+            Self::List => header(output, PROTOCOL, VERSION, LIST, 0, 0),
             Self::AppGone(app) => {
                 let len = header(output, PROTOCOL, VERSION, APP_GONE, 0, 8)?;
                 put(output, HEADER_SIZE, &[app]);
@@ -453,34 +504,16 @@ impl<'a> Event<'a> {
                 }))
             }
             PAGE | ASK_HOME => {
-                let [grants, lengths] = words(p)?;
-                let grants = u32::try_from(grants).map_err(|_| DecodeError::Value)?;
-                if lengths >> 16 != 0 {
-                    return Err(DecodeError::Value);
-                }
-                let (id_len, label_len) = (lengths as u8 as usize, (lengths >> 8) as u8 as usize);
-                if p.len() != 16 + id_len + label_len {
-                    return Err(DecodeError::Length);
-                }
-                let text = |range: core::ops::Range<usize>| {
-                    core::str::from_utf8(&p[range]).map_err(|_| DecodeError::Value)
-                };
-                let info = AppInfo {
-                    id: text(16..16 + id_len)?,
-                    label: text(16 + id_len..p.len())?,
-                    grants,
-                };
-                if !info.valid() {
-                    return Err(DecodeError::Value);
-                }
+                let info = decode_info(p)?;
                 match packet.op {
                     PAGE => Ok(Self::Page(info)),
                     _ if info.is_installed() => Ok(Self::AskHome(info)),
                     _ => Err(DecodeError::Value),
                 }
             }
+            LIST if p.is_empty() => Ok(Self::List),
             APP_GONE if p.len() == 8 => Ok(Self::AppGone(words::<1>(p)?[0])),
-            APP_GONE => Err(DecodeError::Length),
+            LIST | APP_GONE => Err(DecodeError::Length),
             _ => Err(DecodeError::Value),
         }
     }
@@ -490,7 +523,7 @@ impl<'a> Event<'a> {
     pub fn takes_capability(&self) -> bool {
         match self {
             Self::Job(job) => job.request.kind.shows_dialog(),
-            Self::Page(_) | Self::AskHome(_) => true,
+            Self::Page(_) | Self::AskHome(_) | Self::List => true,
             Self::AppGone(_) => false,
         }
     }
@@ -523,13 +556,43 @@ pub fn decode_rights(bytes: &[u8]) -> Result<Option<[u8; 2]>, DecodeError> {
     if packet.payload.len() != 16 {
         return Err(DecodeError::Length);
     }
-    let [asks, has] = words(packet.payload)?.map(known_rights);
+    own_rights(words(packet.payload)?).map(Some)
+}
+
+fn own_rights(words: [u64; 2]) -> Result<[u8; 2], DecodeError> {
+    let [asks, has] = words.map(known_rights);
     let (asks, has) = (asks?, has?);
     let said = crate::installed::rights::SAID_HOME;
     if asks & said != 0 || has & !(asks | said) != 0 {
         return Err(DecodeError::Value);
     }
-    Ok(Some([asks, has]))
+    Ok([asks, has])
+}
+
+/// The answer to `APP`. `rights`: what it asks for and what it has of that, which for one of Toren's own is 0.
+pub fn encode_app(
+    info: &AppInfo<'_>,
+    rights: [u8; 2],
+    output: &mut [u8],
+) -> Result<usize, DecodeError> {
+    if !info.valid() {
+        return Err(DecodeError::Value);
+    }
+    encode_info(APP, &rights.map(u64::from), info, output)
+}
+
+/// `None`: there are no more.
+pub fn decode_app(bytes: &[u8]) -> Result<Option<(AppInfo<'_>, [u8; 2])>, DecodeError> {
+    let packet = packet(bytes)?;
+    if packet.op != APP {
+        return decode_answer(bytes).map(|_| None);
+    }
+    let rights = own_rights(words(packet.payload)?)?;
+    let info = decode_info(&packet.payload[16..])?;
+    if !info.is_installed() && rights != [0; 2] {
+        return Err(DecodeError::Value);
+    }
+    Ok(Some((info, rights)))
 }
 
 pub fn decode_answer(bytes: &[u8]) -> Result<Answer, DecodeError> {
@@ -747,6 +810,37 @@ mod tests {
         assert_eq!(decode_rights(&out[..len]), Err(DecodeError::Value));
         let len = encode_answer(Err(Failure::Unknown), &mut out).unwrap();
         assert_eq!(decode_rights(&out[..len]), Ok(None));
+    }
+
+    #[test]
+    fn the_list_there_and_back() {
+        let mut out = [0; MAX_ENCODED];
+        round_trip_event(Event::List);
+        assert!(Event::List.takes_capability());
+        let request = Request::App { index: 300 };
+        let len = request.encode(&mut out).unwrap();
+        assert_eq!(Request::decode(&out[..len]), Ok(request));
+        let id = [".", &"a".repeat(MAX_APP_ID_BYTES - 1)].concat();
+        let label = "l".repeat(MAX_APP_LABEL_BYTES);
+        let longest = AppInfo {
+            id: &id,
+            label: &label,
+            grants: 0,
+        };
+        for (info, rights) in [(NOTES, [0, 0]), (longest, [7, 15])] {
+            let len = encode_app(&info, rights, &mut out).unwrap();
+            assert_eq!(decode_app(&out[..len]), Ok(Some((info, rights))));
+            for cut in 0..len {
+                assert!(decode_app(&out[..cut]).is_err());
+            }
+        }
+        // It has something that it does not ask for, and one of Toren's own has none of these.
+        for (info, rights) in [(longest, [1, 2]), (NOTES, [1, 1])] {
+            let len = encode_app(&info, rights, &mut out).unwrap();
+            assert_eq!(decode_app(&out[..len]), Err(DecodeError::Value));
+        }
+        let len = encode_answer(Err(Failure::Unknown), &mut out).unwrap();
+        assert_eq!(decode_app(&out[..len]), Ok(None));
     }
 
     #[test]

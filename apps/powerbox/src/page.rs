@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! An app's Permissions page (ADR-0037 section 5): one place to see and
 //! change what the app may do. Opened from the padlock in the app window's
-//! title bar or from Settings > App permissions, drawn by the powerbox in a
+//! title bar or from the list of all apps ([`crate::list`]), drawn by the powerbox in a
 //! trusted window so no app can fake or cover it.
 //!
 //! It shows the switches for what the manifest declares (off: the app's
@@ -19,10 +19,12 @@
 
 use crate::dialog::{self, Dialog, Folders, Msg, Offer, Outcome, visible};
 use crate::ids;
+use crate::list::Item;
 use crate::store::Kept;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 use core::time::Duration;
 use toren_gui::app::{
     Align, App, Element, Key, KeyEvent, Modifiers, MsgId, Named, Role, Task, Text, Timer,
@@ -35,6 +37,8 @@ use toren_gui_proto::powerbox::AppInfo;
 /// Launch grant bits from `app.conf` (docs/ABI.md, "Session launcher").
 pub const GRANT_FILES: u32 = 1 << 2;
 pub const GRANT_FILES_RW: u32 = 1 << 3;
+pub const GRANT_NETWORK: u32 = 1 << 6;
+pub const GRANT_SOUND: u32 = 1 << 10;
 /// `home` (ADR-0045), from the compositor alone. An app with it has no
 /// `files` grant, so the two switches mean the home for it.
 pub const GRANT_HOME: u32 = 1 << 31;
@@ -89,36 +93,42 @@ pub trait Grants {
     fn remove_all(&mut self, app: &str);
     /// Keep a folder for the app, picked on this page.
     fn add_folder(&mut self, app: &str, path: &[u8], write: bool) -> Result<(), ()>;
+    /// All apps, for the list.
+    fn apps(&self) -> Vec<Item>;
     /// What an installed app asks for, and what it has of that ([`rights`]). `None`: nobody knows.
     fn rights(&self, app: &str) -> Option<[u8; 2]>;
     /// From now on it has this.
     fn set_rights(&mut self, app: &str, has: u8) -> Result<(), ()>;
 }
 
-impl<T: Grants + ?Sized> Grants for &mut T {
+/// For the list and the page that it shows.
+impl<T: Grants> Grants for &RefCell<&mut T> {
     fn switches(&self, app: &str) -> (bool, bool) {
-        (**self).switches(app)
+        self.borrow().switches(app)
     }
     fn set_switches(&mut self, app: &str, files_off: bool, write_off: bool) {
-        (**self).set_switches(app, files_off, write_off)
+        self.borrow_mut().set_switches(app, files_off, write_off)
     }
     fn rows(&self, app: &str) -> Vec<Row> {
-        (**self).rows(app)
+        self.borrow().rows(app)
     }
     fn remove(&mut self, app: &str, row: &Row) {
-        (**self).remove(app, row)
+        self.borrow_mut().remove(app, row)
     }
     fn remove_all(&mut self, app: &str) {
-        (**self).remove_all(app)
+        self.borrow_mut().remove_all(app)
     }
     fn add_folder(&mut self, app: &str, path: &[u8], write: bool) -> Result<(), ()> {
-        (**self).add_folder(app, path, write)
+        self.borrow_mut().add_folder(app, path, write)
+    }
+    fn apps(&self) -> Vec<Item> {
+        self.borrow().apps()
     }
     fn rights(&self, app: &str) -> Option<[u8; 2]> {
-        (**self).rights(app)
+        self.borrow().rights(app)
     }
     fn set_rights(&mut self, app: &str, has: u8) -> Result<(), ()> {
-        (**self).set_rights(app, has)
+        self.borrow_mut().set_rights(app, has)
     }
 }
 
@@ -136,6 +146,8 @@ pub struct Page<G, F> {
     /// "Add folder...": the folder dialog shown in the page's window.
     dialog: Option<Dialog<F>>,
     error: Option<MsgId>,
+    /// It was opened from the list, and closes to there.
+    in_list: bool,
 }
 
 impl<G: Grants, F: Folders + Clone> Page<G, F> {
@@ -157,7 +169,13 @@ impl<G: Grants, F: Folders + Clone> Page<G, F> {
             selected: None,
             dialog: None,
             error: None,
+            in_list: false,
         }
+    }
+
+    pub fn in_list(mut self) -> Self {
+        self.in_list = true;
+        self
     }
 
     fn rows(&self) -> Vec<Row> {
@@ -184,11 +202,7 @@ impl<G: Grants, F: Folders + Clone> Page<G, F> {
             PageMsg::Write => self.grants.set_switches(&self.app, files_off, !write_off),
             PageMsg::Right(right) => {
                 if let Some([_, has]) = self.rights {
-                    let said = match right {
-                        rights::HOME => rights::SAID_HOME,
-                        _ => 0,
-                    };
-                    let changed = self.grants.set_rights(&self.app, has ^ right | said);
+                    let changed = self.grants.set_rights(&self.app, turned(has, right));
                     if changed.is_err() {
                         self.error = Some(ids::PAGE_ERROR_RIGHTS);
                     }
@@ -436,9 +450,12 @@ impl<G: Grants, F: Folders + Clone> App for Page<G, F> {
         };
         items.push(row(buttons).spacing(8));
         items.push(
-            button(Text::id(ids::PAGE_CLOSE))
-                .on_press(page(PageMsg::Close))
-                .id("close"),
+            button(Text::id(match self.in_list {
+                true => ids::PAGE_BACK,
+                false => ids::PAGE_CLOSE,
+            }))
+            .on_press(page(PageMsg::Close))
+            .id("close"),
         );
         column(items).padding(12).spacing(4)
     }
@@ -446,6 +463,15 @@ impl<G: Grants, F: Folders + Clone> App for Page<G, F> {
     fn window(&self) -> WindowSpec {
         WindowSpec::new(520, 600).min(400, 600).uses_escape()
     }
+}
+
+/// `has` with this one of the [`rights`] on if it was off, and off if it was on.
+pub fn turned(has: u8, right: u8) -> u8 {
+    let said = match right {
+        rights::HOME => rights::SAID_HOME,
+        _ => 0,
+    };
+    has ^ right | said
 }
 
 /// The page's rows: session grants first (newest last), then kept grants

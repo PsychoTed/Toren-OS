@@ -382,6 +382,8 @@ impl Shell {
                         id: id.as_str(),
                         name: *name,
                         opens: true,
+                        asks: 0,
+                        has: 0,
                     });
                     encode_app(app, &mut out)
                 }
@@ -451,11 +453,14 @@ impl Shell {
                 && let Ok(place) = self.find_app(id)
             {
                 let name = self.name_of(id, place.as_str(), language);
+                let [asks, has] = self.listed_rights(id);
                 let app = App {
                     next: index + 1,
                     id,
                     name,
                     opens: self.file_arguments(id, place.as_str()).is_some(),
+                    asks,
+                    has,
                 };
                 return encode_app(Some(app), out);
             }
@@ -466,11 +471,14 @@ impl Shell {
         let found = programs.and_then(|own| own.next(index.saturating_sub(FIRST)).ok().flatten());
         match found {
             Some((next, id, name)) => {
+                let [asks, has] = self.listed_rights(id.as_str());
                 let app = App {
                     next: FIRST + next,
                     id: id.as_str(),
                     name,
                     opens: true,
+                    asks,
+                    has,
                 };
                 encode_app(Some(app), out)
             }

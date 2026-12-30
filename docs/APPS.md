@@ -82,7 +82,8 @@ the text editor, wait until the pending toolkit changes have landed. The first v
 Sections: **Time and date** (time zone, 24 h clock, set the clock), **Language and keyboard**
 (exists as settings keys), **Appearance** (themes and glass, [THEMES.md](THEMES.md)),
 **System info** (what `hwinfo` and `security` show today, including the security tier),
-**App permissions** (every grant per app, revocable, ADR-0027 item 5), **Storage** (links to
+**App permissions** (every grant per app, revocable, ADR-0027 item 5; the list exists as a window
+of the powerbox, from the Apps menu, [ADR-0065](adr/0065-an-app-library-with-flathub.md)), **Storage** (links to
 the Disk manager).
 
 The clock is set from the network ([ADR-0056](adr/0056-the-clock-from-the-network.md)). Gaps: the clock cannot be set by hand. The `system-info` capability is created only for the

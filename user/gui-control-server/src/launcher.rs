@@ -71,10 +71,8 @@ pub enum MenuAction {
     Power(PowerAction),
     /// Turn `desktop.autohide` on or off (issue #491).
     ToggleAutoHide,
-    /// Open the Permissions page of the app `APPS[index]` (ADR-0037).
-    Permissions {
-        index: u32,
-    },
+    /// Open the list of all apps and what each may do (ADR-0037).
+    Permissions,
     /// Start the installed Linux program at this place in [`Menu::apps`]. A Windows program runs from now on in what the user chose.
     Installed(usize, Option<Engine>),
     /// Start the program that [`Question::Proton`] was about without Proton.
@@ -676,12 +674,9 @@ impl Menu {
                 self.close();
                 return Some(MenuAction::Installed(app, None));
             }
-            TreeAction::Open(Target::Permissions(app)) => {
-                let index = APPS.iter().position(|a| a.id == app)?;
+            TreeAction::Open(Target::Permissions) => {
                 self.close();
-                return Some(MenuAction::Permissions {
-                    index: index as u32,
-                });
+                return Some(MenuAction::Permissions);
             }
         }
         None
@@ -1180,7 +1175,7 @@ mod tests {
             let name = toren_gui_proto::installed::Name::clean(id.rsplit('/').next().unwrap());
             // As those that say so, and all of Windows.
             let opens = id.starts_with(WINDOWS) || id.ends_with("Editor");
-            list.add(id, &name.unwrap(), opens);
+            list.add(id, &name.unwrap(), opens, [0; 2]);
         }
         let mut menu = Menu::new(true);
         menu.set_apps(Box::leak(list));
@@ -1409,7 +1404,7 @@ mod tests {
         for name in names {
             let id = format!("org.example.{name}");
             let name = toren_gui_proto::installed::Name::clean(name).unwrap();
-            assert!(list.add(&id, &name, false));
+            assert!(list.add(&id, &name, false, [0; 2]));
         }
         list.sort();
         Box::leak(list)
@@ -1579,8 +1574,7 @@ mod tests {
         let mut menu = Menu::new(true);
         menu.key(key(LEFT_SUPER, true));
         menu.key(key(LEFT_SUPER, false));
-        // Settings is the third group; the toggle is its third entry (the
-        // App permissions rows follow).
+        // Settings is the third group; the toggle is its third entry.
         for scancode in [0x14b, 0x150, 0x150, 0x14d, 0x150, 0x150] {
             assert_eq!(menu.key(key(scancode, true)), (true, None));
             menu.key(key(scancode, false));
@@ -1603,25 +1597,14 @@ mod tests {
         assert!(menu.visible);
         menu.autohide = true;
         assert_eq!(shown(&menu), Some((AUTOHIDE_ON, false)));
-        // Below it, past the heading: one Permissions page per app, opened
-        // by the powerbox, so the menu closes.
+        // Below it: the list of what all apps may do. The powerbox opens it, so the menu closes.
         menu.key(key(ENTER, false));
         menu.key(key(0x150, true));
         menu.key(key(0x150, false));
-        let first = crate::apps::PERMISSION_ROWS[0];
-        let crate::menu_tree::Row::Entry {
-            label,
-            target: crate::menu_tree::Target::Permissions(id),
-            ..
-        } = first
-        else {
-            panic!("not a permissions row");
-        };
-        assert_eq!(shown(&menu), Some((label, false)));
-        let index = APPS.iter().position(|a| a.id == id).unwrap() as u32;
+        assert_eq!(shown(&menu), Some(("menu-settings-permissions", false)));
         assert_eq!(
             menu.key(key(ENTER, true)),
-            (true, Some(MenuAction::Permissions { index }))
+            (true, Some(MenuAction::Permissions))
         );
         assert!(!menu.visible);
     }

@@ -642,6 +642,9 @@ mod page {
             self.added.push((path.to_vec(), write));
             Ok(())
         }
+        fn apps(&self) -> Vec<crate::list::Item> {
+            Vec::new()
+        }
         fn rights(&self, _: &str) -> Option<[u8; 2]> {
             self.rights
         }
@@ -916,6 +919,217 @@ mod page {
     fn tap_page(ui: &mut Ui<Page<FakeGrants, Fake>>, code: u16) {
         ui.key(code, true);
         ui.key(code, false);
+    }
+}
+
+mod list {
+    use super::*;
+    use crate::list::{AppList, Item};
+    use crate::page::{GRANT_FILES, GRANT_NETWORK, Grants, Row};
+    use core::cell::RefCell;
+    use toren_gui_proto::installed::rights;
+
+    /// The apps, and those that the user has switched files off for.
+    struct Own(Vec<Item>, Vec<String>);
+
+    impl Grants for Own {
+        fn switches(&self, app: &str) -> (bool, bool) {
+            (self.1.iter().any(|own| own == app), false)
+        }
+        fn set_switches(&mut self, app: &str, files_off: bool, _: bool) {
+            self.1.retain(|own| own != app);
+            if files_off {
+                self.1.push(String::from(app));
+            }
+        }
+        fn rows(&self, _: &str) -> Vec<Row> {
+            Vec::new()
+        }
+        fn remove(&mut self, _: &str, _: &Row) {}
+        fn remove_all(&mut self, _: &str) {}
+        fn add_folder(&mut self, _: &str, _: &[u8], _: bool) -> Result<(), ()> {
+            Err(())
+        }
+        fn apps(&self) -> Vec<Item> {
+            self.0.clone()
+        }
+        fn rights(&self, app: &str) -> Option<[u8; 2]> {
+            self.0
+                .iter()
+                .find(|own| own.id == app)
+                .map(|own| own.rights)
+        }
+        fn set_rights(&mut self, app: &str, has: u8) -> Result<(), ()> {
+            // One that the worker cannot save for.
+            let own = self
+                .0
+                .iter_mut()
+                .find(|own| own.id == app && own.label != "7-Zip");
+            own.ok_or(())?.rights[1] = has;
+            Ok(())
+        }
+    }
+
+    const FIREFOX: &str = "org.mozilla.firefox";
+    const LIST: Size = Size {
+        width: 640,
+        height: 600,
+    };
+
+    fn own() -> Own {
+        let item = |id, label, grants, rights| Item {
+            id: String::from(id),
+            label: String::from(label),
+            grants,
+            rights,
+        };
+        let first = [rights::ALL, rights::INTERNET | rights::SOUND];
+        let apps = alloc::vec![
+            item("notepad", "Notepad", GRANT_FILES, [0, 0]),
+            item("weather", "Weather", GRANT_NETWORK, [0, 0]),
+            item(FIREFOX, "Fire\u{202e}fox", 0, first),
+            item("org.kde.kmines", "KMines", 0, [0, 0]),
+            item("windows.7z", "7-Zip", 0, first),
+        ];
+        Own(apps, Vec::new())
+    }
+
+    type Window<'a> = Ui<AppList<&'a RefCell<&'a mut Own>, Fake>>;
+
+    fn window<'a>(own: &'a RefCell<&'a mut Own>, language: &str) -> Window<'a> {
+        let environment = Environment {
+            language,
+            translations: &crate::TRANSLATIONS,
+            keyboard: Layout::Us,
+            palette: Palette::NIGHT,
+            fonts: Vec::new(),
+        };
+        Ui::new(AppList::new(own, volume()), environment, LIST).unwrap()
+    }
+
+    fn rows(ui: &Window<'_>) -> Vec<String> {
+        let all = ui.semantics().into_iter();
+        let rows = all.filter(|n| n.role == SemanticRole::ListItem);
+        rows.map(|n| n.name).collect()
+    }
+
+    fn click(ui: &mut Window<'_>, name: &str) {
+        let all = ui.semantics();
+        let node = all.iter().find(|n| n.name == name && !n.disabled);
+        let b = node
+            .unwrap_or_else(|| panic!("no {name:?} in {all:?}"))
+            .bounds;
+        let (x, y) = ((b.x + b.width / 2) as i32, (b.y + b.height / 2) as i32);
+        ui.pointer(x, y, Pointer::Press(Button::Primary));
+        ui.pointer(x, y, Pointer::Release(Button::Primary));
+    }
+
+    #[test]
+    fn it_says_what_each_app_may_do() {
+        let mut own = own();
+        let own = RefCell::new(&mut own);
+        let ui = window(&own, "en");
+        assert_eq!(ui.title(), "App permissions");
+        assert_eq!(
+            rows(&ui),
+            [
+                "Notepad, Files",
+                "Weather, Internet",
+                "Fire[U+202E]fox, Internet, Off, Sound, Files",
+                "KMines, Files",
+                "7-Zip, Internet, Off, Sound, Files",
+            ]
+        );
+    }
+
+    #[test]
+    fn one_right_is_changed_for_each_app_that_asks_for_it() {
+        let mut own = own();
+        let own = RefCell::new(&mut own);
+        let mut ui = window(&own, "en");
+        click(&mut ui, "Home network");
+        let name = "Fire[U+202E]fox, Not allowed";
+        assert_eq!(rows(&ui), [name, "7-Zip, Not allowed"]);
+        // Only a choice of the user's changes anything.
+        let has = || own.borrow().rights(FIREFOX).unwrap()[1];
+        click(&mut ui, name);
+        assert_eq!(has() & rights::HOME, 0);
+        click(&mut ui, "Allow");
+        assert_eq!(rows(&ui)[0], "Fire[U+202E]fox, Allowed");
+        // The user is not asked about it any more.
+        assert_eq!(has(), rights::ALL | rights::SAID_HOME);
+        click(&mut ui, "Don’t allow");
+        assert_eq!(rows(&ui)[0], name);
+        // One that cannot be changed stays as it was, and that is said.
+        click(&mut ui, "7-Zip, Not allowed");
+        click(&mut ui, "Allow");
+        assert_eq!(rows(&ui)[1], "7-Zip, Not allowed");
+        let error = |ui: &Window<'_>| {
+            let all = ui.semantics();
+            all.iter().any(|n| n.name == "That could not be changed.")
+        };
+        assert!(error(&ui));
+
+        // The internet of one of Toren's own is shown, but it has no switch yet.
+        click(&mut ui, "Internet");
+        assert!(!error(&ui));
+        assert_eq!(rows(&ui)[0], "Weather, Allowed, always");
+        click(&mut ui, "Weather, Allowed, always");
+        let off = |n: &toren_gui::app::SemanticNode| n.name.contains("llow") && n.disabled;
+        assert!(ui.semantics().iter().any(off));
+
+        click(&mut ui, "Files");
+        assert_eq!(rows(&ui).len(), 4);
+        click(&mut ui, "Notepad, Allowed");
+        click(&mut ui, "Don’t allow");
+        assert_eq!(rows(&ui)[0], "Notepad, Not allowed");
+        assert_eq!(own.borrow().1, ["notepad"]);
+    }
+
+    #[test]
+    fn an_app_opens_its_page_and_closes_back_to_the_list() {
+        let mut own = own();
+        let own = RefCell::new(&mut own);
+        let mut ui = window(&own, "en");
+        click(&mut ui, "Fire[U+202E]fox, Internet, Off, Sound, Files");
+        click(&mut ui, "Change...");
+        assert_eq!(ui.title(), "Permissions: Fire[U+202E]fox");
+        click(&mut ui, "May use the internet");
+        click(&mut ui, "Back");
+        assert_eq!(ui.title(), "App permissions");
+        // The list has what was changed there.
+        assert_eq!(rows(&ui)[2], "Fire[U+202E]fox, Off, Off, Sound, Files");
+        assert!(!ui.closed());
+        ui.key(ENTER, true);
+        ui.key(ENTER, false);
+        click(&mut ui, "Change...");
+        ui.key(ESC, true);
+        ui.key(ESC, false);
+        assert_eq!((ui.title(), ui.closed()), ("App permissions", false));
+        ui.key(ESC, true);
+        ui.key(ESC, false);
+        assert!(ui.closed());
+    }
+
+    #[test]
+    fn it_fits_in_its_window_in_every_language() {
+        for (language, _) in crate::TRANSLATIONS {
+            let mut own = own();
+            let own = RefCell::new(&mut own);
+            let mut ui = window(&own, language);
+            for tab in 0..5 {
+                let all = ui.semantics();
+                let mut buttons = all.iter().filter(|n| n.role == SemanticRole::Button);
+                let name = buttons.nth(tab).unwrap().name.clone();
+                click(&mut ui, &name);
+                for node in ui.semantics() {
+                    let b = node.bounds;
+                    let fits = (b.x + b.width) as usize <= LIST.width
+                        && (b.y + b.height) as usize <= LIST.height;
+                    assert!(fits, "{language}: {} at {b:?}", node.name);
+                }
+            }
+        }
     }
 }
 
