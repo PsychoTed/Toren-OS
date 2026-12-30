@@ -252,7 +252,7 @@ disks. Those had grown to 68 KiB of it (732 KiB with them, 664 without).
   capability nodes that they can: one more is refused without any change, Toren's own services still get theirs, and
   everything is back afterwards. The line `many_objects_cost` shows the longest step with interrupts off, for information.
   The self-test `user_counter` computes the time from the processor's counter on every core, as programs may, and compares it
-  with the kernel's just before and after. On a real computer whose cores do not count in step the kernel does not offer the counter, and the test only checks that.
+  with the kernel's just before and after.
   The self-test `spawn_smp` creates and exits threads from all cores simultaneously and checks that
   no stack was freed while a core stood on it, `tlb_shootdown` that another core forgets an
   old mapping.
