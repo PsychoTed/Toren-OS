@@ -13,6 +13,7 @@ use crate::format::{BLOCK_SIZE, BlockPtr};
 use alloc::vec::Vec;
 use zeroize::Zeroize;
 
+#[derive(Clone, Copy)]
 struct Entry {
     ptr: BlockPtr,
     /// When it was used last.
@@ -26,6 +27,8 @@ pub(crate) struct NodeCache {
     entries: Vec<Entry>,
     /// What the entries have, in the same order. Its length is the most there can be.
     nodes: Vec<[u8; BLOCK_SIZE]>,
+    /// The first block of each entry, and which entry it is, in the order of the blocks.
+    places: Vec<(u64, usize)>,
 }
 
 impl core::fmt::Debug for NodeCache {
@@ -47,6 +50,7 @@ impl NodeCache {
         let mut cache = Self::default();
         if cache.entries.try_reserve_exact(limit).is_ok()
             && cache.nodes.try_reserve_exact(limit).is_ok()
+            && cache.places.try_reserve_exact(limit).is_ok()
         {
             cache.nodes.resize(limit, [0; BLOCK_SIZE]);
         }
@@ -55,39 +59,49 @@ impl NodeCache {
 
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
+        self.places.clear();
         self.nodes.iter_mut().for_each(Zeroize::zeroize);
+    }
+
+    /// Where the block is among `places`, or belongs.
+    fn find(&self, ptr: &BlockPtr) -> Result<usize, usize> {
+        self.places
+            .binary_search_by_key(&ptr.addr0.block, |(block, _)| *block)
     }
 
     pub(crate) fn get(&mut self, ptr: &BlockPtr) -> Option<&[u8; BLOCK_SIZE]> {
         self.clock = self.clock.saturating_add(1);
-        let i = self
-            .entries
-            .iter()
-            .position(|e| e.ptr.addr0 == ptr.addr0 && e.ptr == *ptr)?;
-        self.entries.get_mut(i)?.used = self.clock;
+        let (_, i) = *self.places.get(self.find(ptr).ok()?)?;
+        let entry = self.entries.get_mut(i).filter(|e| e.ptr == *ptr)?;
+        entry.used = self.clock;
         self.nodes.get(i)
     }
 
     pub(crate) fn put(&mut self, ptr: &BlockPtr, bytes: &[u8; BLOCK_SIZE]) {
         let used = self.clock;
-        let entry = || Entry { ptr: *ptr, used };
-        // The same place for a block that has been used again.
-        let again = self.entries.iter().position(|e| e.ptr.addr0 == ptr.addr0);
-        let i = match again {
-            Some(i) => i,
-            None if self.entries.len() < self.nodes.len() => {
-                self.entries.push(entry());
-                self.entries.len() - 1
-            }
-            None => {
-                let oldest = self.entries.iter().enumerate().min_by_key(|(_, e)| e.used);
-                let Some((i, _)) = oldest else { return };
-                i
-            }
+        let entry = Entry { ptr: *ptr, used };
+        let i = if let Ok(at) = self.find(ptr) {
+            // The same place for a block that has been used again.
+            self.places.get(at).map(|(_, i)| *i)
+        } else if self.entries.len() < self.nodes.len() {
+            self.entries.push(entry);
+            Some(self.entries.len() - 1)
+        } else {
+            let entries = self.entries.iter().enumerate();
+            let oldest = entries.min_by_key(|(_, e)| e.used);
+            oldest.map(|(i, _)| i)
         };
-        if let (Some(e), Some(node)) = (self.entries.get_mut(i), self.nodes.get_mut(i)) {
-            *e = entry();
-            *node = *bytes;
+        let Some(i) = i else { return };
+        let (Some(old), Some(node)) = (self.entries.get_mut(i), self.nodes.get_mut(i)) else {
+            return;
+        };
+        let old = core::mem::replace(old, entry);
+        *node = *bytes;
+        if let Ok(at) = self.find(&old.ptr) {
+            self.places.remove(at);
+        }
+        if let Err(at) = self.find(ptr) {
+            self.places.insert(at, (ptr.addr0.block, i));
         }
     }
 }

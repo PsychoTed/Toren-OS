@@ -265,6 +265,13 @@ impl Lent for KeptPart {
     fn lend(&self) -> Result<OwnedHandle, Error> {
         mem_lend(self.address(), PART_BYTES / PAGE)
     }
+
+    fn read(&self, at: usize, out: &mut [u8]) {
+        assert!(at <= MAPPED_BYTES && out.len() <= MAPPED_BYTES - at);
+        let from = (self.address() + at as u64) as *const u8;
+        // SAFETY: `kept` mapped the whole part, nobody can write to it, and the range is inside it.
+        unsafe { core::ptr::copy_nonoverlapping(from, out.as_mut_ptr(), out.len()) }
+    }
 }
 
 impl Drop for KeptPart {
