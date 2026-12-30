@@ -117,7 +117,7 @@ session-launcher         bios max     2 session_launcher selftest
 selftest-bios-epyc-rsb   bios EPYC,+ibpb 1 amd_rsb_fill  selftest
 selftest-bios-intel      bios Skylake-Client 4 selftest  selftest
 selftest-uefi-intel      uefi Skylake-Client 1 selftest  selftest
-core-threads-leak        bios Skylake-Client 4,cores=2,threads=2 selftest selftest
+core-threads-leak        bios Skylake-Client 4,cores=2,threads=2 core_threads_leak selftest
 core-threads-apart       uefi max     4,cores=2,threads=2 core_threads_apart selftest
 core-threads-one-tests   bios max     4,cores=2,threads=2 core_threads_one_tests selftest
 core-threads-one         bios max     4,cores=2,threads=2 core_threads_one release
@@ -322,6 +322,8 @@ make_iso() {
         boot_diag_nosmp) cmdline="test=boot boottrace nosmp" ;;
         # From the file, below.
         core_threads_one) cmdline="test=boot" ;;
+        # QEMU without KVM has no IBRS, so the kernel only counts what it would have done.
+        core_threads_leak) cmdline="test=selftest ibrs=pretend" ;;
         core_threads_shared) cmdline="test=boot threads=shared barrier=on" ;;
         core_threads_apart) cmdline="test=selftest threads=apart" ;;
         core_threads_one_tests) cmdline="test=selftest threads=one" ;;
@@ -1901,6 +1903,9 @@ sys.exit(0 if ok else 1)
                     core-threads-shared) want='working=4 resting=0 several=true how=Shared known=true leak=true' ;;
                     core-threads-more) want='working=16 resting=0 several=true how=Guard known=true leak=false' ;;
                 esac
+                if [ "$name" = core-threads-leak ] && ! grep -aqE '^TEST: user_protection guarded=.* entries=\([1-9][0-9]*, 0, 0\)' "$OUT/$name.log"; then
+                    verdict="FAIL (no entries with the kernel protected)"
+                fi
                 if ! grep -aqF "TEST: core_threads $want" "$OUT/$name.log"; then
                     verdict="FAIL (threads of a core: expected $want)"
                 fi

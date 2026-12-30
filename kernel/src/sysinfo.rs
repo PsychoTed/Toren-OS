@@ -594,6 +594,12 @@ fn security(out: &mut Out) {
     // This kernel has all four ways: those with bit 14 alone do not.
     bits |= u32::from(sec.threads.known) << 19;
     bits |= u32::from(sec.barrier) << 18;
+    // Spectre v2 against the kernel: what the CPU has, and for whom it is used where that is a choice.
+    bits |= (sec.branches as u32) << 21;
+    if sec.branches == crate::arch::KernelBranches::EachEntry {
+        bits |= (crate::arch::smp::branches() as u32) << 23;
+    }
+    bits |= (sec.buffers as u32) << 25;
     let orphans = crate::arch::pci_dma::orphan_pages();
     out.push(
         Rec::new(1)

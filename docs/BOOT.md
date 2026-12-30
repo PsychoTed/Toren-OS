@@ -311,6 +311,9 @@ record the last line, then try the relevant bypass independently.
   without that it is `guard`. `security` shows what is used.
 - `barrier=off` turns off the barrier between programs (IBPB), for speed, and `barrier=on` keeps it whatever `barrier = "off"` in `toren/boot.conf`
   says ([ARCHITECTURE.md](ARCHITECTURE.md#x86-64-speculation-barriers)).
+- `branches=all`, `branches=guard` or `branches=off` says from whom the kernel is protected against Spectre v2, on processors that must be told at each entry
+  (IBRS): all programs, only Linux and Windows programs and virtual machines, or nobody ([ADR-0076](adr/0076-foreign-code-is-marked-by-toren.md)). Without it `branches = "..."` in
+  `toren/boot.conf` decides, and without that it is `guard`. `security` shows what is used.
 - `nosmp` leaves secondary CPUs parked and keeps Limine memory they may
   still use. The BSP still uses its local APIC and timer.
 

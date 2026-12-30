@@ -2,6 +2,7 @@
 
 use core::arch::asm;
 use core::sync::atomic::{AtomicU32, Ordering};
+use crate::arch::Buffers;
 
 pub fn cpuid(leaf: u32, sub: u32) -> [u32; 4] {
     let r = core::arch::x86_64::__cpuid_count(leaf, sub);
@@ -26,6 +27,7 @@ fn max_ext_leaf() -> u32 {
     cpuid(0x8000_0000, 0)[0]
 }
 
+pub(super) const IA32_SPEC_CTRL: u32 = 0x48;
 const IA32_PRED_CMD: u32 = 0x49;
 const IA32_ARCH_CAPABILITIES: u32 = 0x10a;
 const IA32_TSX_CTRL: u32 = 0x122;
@@ -92,6 +94,40 @@ pub(crate) fn user_speculation_policy() -> UserSpeculation {
             amd_speculation_policy(cpuid(0x8000_0008, 0)[1])
         }
         _ => UserSpeculation::default(),
+    }
+}
+
+const fn intel_buffers(features: u32, arch: u64, tsx_enabled: bool) -> Buffers {
+    if intel_clear_buffers(features, arch, tsx_enabled) {
+        Buffers::Cleared
+    } else if arch & MDS_NO == 0 || tsx_enabled && arch & TAA_NO == 0 {
+        Buffers::Left
+    } else {
+        Buffers::Unneeded
+    }
+}
+
+/// `eax` is leaf 1's: TSA is in family 19h (Zen 3 and Zen 4), except in what says otherwise in leaf 0x80000021.
+const fn amd_buffers(eax: u32, leaf_21: u32) -> Buffers {
+    let family = (eax >> 8 & 0xf) + (eax >> 20 & 0xff);
+    if family == 0x19 && leaf_21 & TSA_NO != TSA_NO { Buffers::Left } else { Buffers::Unneeded }
+}
+
+/// TSA_SQ_NO and TSA_L1_NO.
+const TSA_NO: u32 = 1 << 1 | 1 << 2;
+
+pub(crate) fn buffers() -> Buffers {
+    let [max, ebx, ecx, edx] = cpuid(0, 0);
+    match (&ebx.to_le_bytes(), &edx.to_le_bytes(), &ecx.to_le_bytes()) {
+        (b"Genu", b"ineI", b"ntel") if max >= 7 => {
+            let (arch, tsx) = intel_leak_facts();
+            intel_buffers(cpuid(7, 0)[3], arch, tsx)
+        }
+        _ if is_amd_family_vendor(ebx, edx, ecx) => {
+            let leaf = if max_ext_leaf() >= 0x8000_0021 { cpuid(0x8000_0021, 0)[2] } else { 0 };
+            amd_buffers(cpuid(1, 0)[0], leaf)
+        }
+        _ => Buffers::Unknown,
     }
 }
 
@@ -166,6 +202,95 @@ pub(crate) fn topology() -> Option<Topology> {
     }
     let (package, cores) = (bits(logical >> 16 & 0xff), bits((cpuid(4, 0)[0] >> 26) + 1));
     Some(Topology { thread_bits: package.saturating_sub(cores), package_bits: Some(package) })
+}
+
+pub use crate::arch::KernelBranches;
+
+/// The self-tests can take the way of `EachEntry` on a CPU that has no IBRS (QEMU without KVM).
+#[cfg(feature = "selftest")]
+pub static PRETEND_IBRS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Never in a kernel without self-tests.
+pub fn pretends_ibrs() -> bool {
+    #[cfg(feature = "selftest")]
+    return PRETEND_IBRS.load(core::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(feature = "selftest"))]
+    false
+}
+
+const IBRS_ALL: u64 = 1 << 1;
+const EFER_AUTOMATIC_IBRS: u64 = 1 << 21;
+
+pub fn kernel_branches() -> KernelBranches {
+    if pretends_ibrs() {
+        return KernelBranches::EachEntry;
+    }
+    let [max, ebx, ecx, edx] = cpuid(0, 0);
+    if is_amd_family_vendor(ebx, edx, ecx) {
+        let automatic = max_ext_leaf() >= 0x8000_0021 && cpuid(0x8000_0021, 0)[0] & (1 << 8) != 0;
+        // The bits beside it say that some would rather have it on all the time. Then every program pays, so it is at each entry
+        // for them too, which is as safe.
+        return match max_ext_leaf() >= 0x8000_0008 && cpuid(0x8000_0008, 0)[1] & (1 << 14) != 0 {
+            _ if automatic => KernelBranches::Always,
+            true => KernelBranches::EachEntry,
+            false => KernelBranches::Open,
+        };
+    }
+    // Bit 26: IBRS and IBPB.
+    if max < 7 || cpuid(7, 0)[3] & (1 << 26) == 0 {
+        return KernelBranches::Open;
+    }
+    if intel_leak_facts().0 & IBRS_ALL != 0 { KernelBranches::Always } else { KernelBranches::EachEntry }
+}
+
+/// `KernelBranches::EachEntry`, found once.
+pub(super) fn ibrs_at_entry() -> bool {
+    use core::sync::atomic::{AtomicU8, Ordering};
+    // 0 not known yet, 1 no, 2 yes. It is the same on every CPU.
+    static KNOWN: AtomicU8 = AtomicU8::new(0);
+    if pretends_ibrs() {
+        return true;
+    }
+    match KNOWN.load(Ordering::Relaxed) {
+        0 => {
+            let yes = kernel_branches() == KernelBranches::EachEntry;
+            KNOWN.store(1 + u8::from(yes), Ordering::Relaxed);
+            yes
+        }
+        known => known == 2,
+    }
+}
+
+/// In `IA32_SPEC_CTRL`: on neither thread of the core, indirect branches follow what the other one has taught them.
+pub(super) const STIBP: u32 = 1 << 1;
+
+pub(super) fn has_stibp() -> bool {
+    let [max, ebx, ecx, edx] = cpuid(0, 0);
+    if is_amd_family_vendor(ebx, edx, ecx) {
+        max_ext_leaf() >= 0x8000_0008 && cpuid(0x8000_0008, 0)[1] & (1 << 15) != 0
+    } else {
+        max >= 7 && cpuid(7, 0)[3] & (1 << 27) != 0
+    }
+}
+
+/// IBRS on this CPU, for a kernel that has `ibrs_at_entry`. On again also starts afresh: older branches of programs count no more.
+pub(super) fn restrict_branches(on: bool) {
+    wrmsr(IA32_SPEC_CTRL, on.into());
+}
+
+/// This CPU's part of `KernelBranches::Always`.
+pub(super) fn keep_branches_apart() {
+    if kernel_branches() != KernelBranches::Always {
+        return;
+    }
+    let [_, ebx, ecx, edx] = cpuid(0, 0);
+    if is_amd_family_vendor(ebx, edx, ecx) {
+        wrmsr(EFER, rdmsr(EFER) | EFER_AUTOMATIC_IBRS);
+        return;
+    }
+    // Bit 10 also keeps the history of a program's branches from the kernel's (BHI, CVE-2022-0001), where the CPU can.
+    let history = cpuid(7, 0)[0] >= 2 && cpuid(7, 2)[3] & (1 << 4) != 0;
+    wrmsr(IA32_SPEC_CTRL, 1 | u64::from(history) << 10);
 }
 
 const fn intel_threads_leak(arch: u64, tsx_enabled: bool) -> bool {
@@ -291,6 +416,15 @@ const _: () = {
     assert!(intel_clear_buffers(0, MDS_NO | RFDS_CLEAR, false));
     assert!(!intel_clear_buffers(0, MDS_NO | RFDS_CLEAR | RFDS_NO, false));
     const NEW: u64 = RDCL_NO | MDS_NO | TAA_NO;
+    assert!(matches!(intel_buffers(MD_CLEAR, 0, false), Buffers::Cleared));
+    assert!(matches!(intel_buffers(0, 0, false), Buffers::Left));
+    assert!(matches!(intel_buffers(0, MDS_NO, true), Buffers::Left));
+    assert!(matches!(intel_buffers(MD_CLEAR, NEW, true), Buffers::Unneeded));
+    // Zen 2, Zen 3, a newer one of its family, Zen 5.
+    assert!(matches!(amd_buffers(0x0087_0f10, 0), Buffers::Unneeded));
+    assert!(matches!(amd_buffers(0x00a2_0f12, 0), Buffers::Left));
+    assert!(matches!(amd_buffers(0x00a2_0f12, TSA_NO), Buffers::Unneeded));
+    assert!(matches!(amd_buffers(0x00b4_0f40, 0), Buffers::Unneeded));
     assert!(intel_threads_leak(0, false));
     assert!(intel_threads_leak(RDCL_NO, false));
     assert!(intel_threads_leak(MDS_NO, false));

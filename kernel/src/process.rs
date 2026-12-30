@@ -422,12 +422,19 @@ impl Process {
         self.space.account()
     }
 
-    /// The personality the process was created with (never changes).
-    /// It has given up system calls for good, or is a copy of one that had.
+    /// It has given up system calls for good, or is a copy of one that had. Then it gets a core for itself (`cpu::Threads::Guard`).
     pub fn locked_in(&self) -> bool {
         self.given_up.load(Ordering::Relaxed) != 0
     }
 
+    /// Its code comes from others: every Linux and Windows program. Then the kernel is protected from it (`cpu::Branches::Guard`). Whoever
+    /// starts it decides that, before its first instruction, and nothing that it does changes it: a program that need only ask could also
+    /// leave it be.
+    pub fn foreign(&self) -> bool {
+        self.personality == Personality::Linux
+    }
+
+    /// The personality the process was created with (never changes).
     pub fn personality(&self) -> Personality {
         self.personality
     }
