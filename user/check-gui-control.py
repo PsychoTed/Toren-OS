@@ -335,12 +335,12 @@ def check_desktop_panel(monitor, wallpaper=False):
 def secure_panel(width, height):
     """The panel behind Ctrl+Alt+Del when nobody asks anything, at 100 %: its rectangle and its
     buttons, as in user/gui-control-server/src/secure_places.rs."""
-    header, field, below = 32, 130, 118
+    header, field, below = 32, 120, 112
     left = (width - 472) // 2
     row = 8 + (height - 8 - header - field - below) // 2 + header + field
     panel = (left, row - 12 - header, 472, header + 12 + below)
     buttons = {name: (left + 12 + column * 228, row + down, 220, 28) for name, column, down in (
-        ("back", 0, 0), ("power off", 0, 44), ("restart", 1, 44), ("reset", 0, 79))}
+        ("back", 0, 0), ("power off", 0, 40), ("restart", 1, 40), ("reset", 0, 73))}
     return panel, buttons
 
 
@@ -372,7 +372,7 @@ def check_secure_attention(monitor, power=False):
         put(px, py, pw, ph, SYSTEM_GOLD)
         put(px + 2, py + 2, pw - 4, ph - 4, ground)
         put(px + 2, py + 2, pw - 4, 30, raised)
-        put(px + 12, buttons["back"][1] + 35, 448, 1, raised)
+        put(px + 12, buttons["back"][1] + 33, 448, 1, raised)
         for button in buttons.values():
             put(*button, raised)
 

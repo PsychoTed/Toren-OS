@@ -134,11 +134,11 @@ level-locked-hint = Every choice at its safest. Heavy work can be clearly slower
 # The same where no choice costs speed.
 level-locked-cards = A network card that this computer cannot shield is not used, so built-in Wi-Fi and cable may stop working. A network adapter on USB still works. It costs no speed.
 level-recommended-hint = Toren's own choice, a middle way. All network cards work. What Toren does not stop yet is listed below.
-level-fast-hint = Full speed. A hostile program may read traces of what other programs do, such as passwords and keys. Choose it for a computer that only runs programs you trust.
+level-fast-hint = Full speed. A hostile program may read traces of other programs and the system, such as passwords and keys. Choose it for a computer that only runs programs you trust.
 level-own-hint = Choices of your own. Press a level to go back to it.
 # Lines that lead to more, each with a hint below.
-security-own = Own choices
-security-own-hint = Each protection, and what it costs
+security-guards = Protections
+security-guards-hint = What this processor needs, what is on, and what it costs
 security-always = Always on
 security-always-hint = What no program and no choice can turn off
 security-missing = Not protected yet
@@ -149,6 +149,18 @@ security-save = Save
 security-weaker = This is less protection. It needs your approval behind Ctrl+Alt+Del.
 security-stronger = This is more protection.
 security-not-installed = Toren was not started from a disk that it is installed on, so choices cannot be saved here. Toren uses the recommended level.
+# What a protection does now, below its name in the list, and also a box or a button.
+state-on = On
+state-off = Off
+state-needed = Needed by this processor, and on
+state-lacking = Needed by this processor, but missing
+state-unneeded = This processor does not have the flaw
+state-itself = Done by the processor itself
+state-nothing = This processor has nothing for it
+state-one-thread = This processor has one thread in each core
+state-unknown = Toren cannot tell on this computer
+state-later = Chosen, and applies from the next start
+state-unsaved = No choice is saved, so all are used
 # Two threads in one processor core. Four buttons in a row.
 threads = Two threads in one core
 threads-one = One at a time
@@ -158,12 +170,31 @@ threads-shared = Shared
 threads-one-hint = Half of the threads rest, so nothing leaks between them. At worst, heavy work on every core gets half the speed. Other work hardly notices.
 threads-apart-hint = Two programs never use the same core at the same time. When many work at once it can cost up to half the speed, otherwise nothing.
 threads-apart-leaks = Two programs never use the same core at the same time. But this processor also leaks from the system itself, which only one thread at a time stops.
-threads-guard-hint = Virtual machines and programs that lock themselves in, as browsers do for web pages, never share a core. Others do, so one may find out what another does.
-threads-guard-leaks = Virtual machines and programs that lock themselves in, as browsers do for web pages, never share a core. The others do, and here they leak to each other and from the system.
+threads-guard-hint = Virtual machines and programs that lock themselves in, as Chrome does for web pages but Firefox not yet, never share a core. Others do, so one may find out what another does.
+threads-guard-leaks = Virtual machines and programs that lock themselves in, as Chrome does for web pages but Firefox not yet, never share a core. The others do, and here they leak to each other and from the system.
 threads-shared-hint = Full speed. One program may find out what another does on the same core.
+# Where nothing can be chosen.
+threads-about = Two programs in the same core at the same time can find out what the other does. The mode above is what holds now.
 # A check box.
 barrier = Barrier when the processor changes program
 barrier-hint = Without it a hostile program can trick the processor into leaking from other programs and virtual machines. It cost 0.05 ms for each change on a slow AMD E2-9000e from 2017.
+# The system's own code follows no guesses that programs taught the processor. Three buttons in a row; the third is state-off.
+branches = Shield the system from programs (Spectre)
+branches-all = From all programs
+branches-guard = From foreign programs
+branches-all-hint = No program can trick the processor into leaking the system's memory, not even one of Toren's own that was taken over. Each call to the system gets slower. The cost for whole programs is not measured.
+branches-guard-hint = Linux and Windows programs and virtual machines cannot trick the processor into leaking the system's memory. Toren's own programs are trusted. Programs took 3 to 23 % longer on an Intel i5-3230M from 2013.
+branches-guard-all = While the barrier when the processor changes program is off, this shields from all programs, and costs as much.
+branches-off-hint = A hostile program may trick the processor into leaking the system's memory, with passwords and keys.
+branches-itself-hint = The processor shields the system from all programs, and by its maker's word it costs hardly anything. So there is nothing to choose.
+meltdown = Hide the system's memory (Meltdown)
+meltdown-hint = Some processors let any program read the system's memory (Meltdown). Toren hides it where that is needed, and nothing can turn it off. A call to the system took 0.17 millionths of a second longer on an Intel i5-3230M.
+buffers = Clear traces in the processor (MDS)
+buffers-hint = Some processors keep traces of what was read, where other programs can find them (such as MDS, TSA). Toren clears them where that is needed, and nothing can turn it off. What it costs alone is not measured.
+buffers-left-hint = Other programs can find traces in this processor. Toren can clear them only with newer microcode, which comes with a BIOS update from the computer's maker.
+cards = Network cards that cannot be shielded
+cards-all = Used
+cards-shielded = Left out
 cards-hint = Without it such a card is not used, so built-in Wi-Fi and cable may stop working. With it, whoever takes over the card may read and change everything. It costs no speed.
 always-apart = Programs are kept apart
 always-apart-hint = Each program has its own memory and reaches only what it has been given.
@@ -171,14 +202,13 @@ always-code = Code cannot be changed while it can run
 always-code-hint = This holds for the system and for programs, so an attacker cannot simply write new code into them.
 always-updates = Updates must be signed
 always-updates-hint = A running Toren installs only updates with two valid signatures.
-always-meltdown = The system's memory is hidden from programs
-always-meltdown-hint = This processor needs it (Meltdown). Each call to the system took 0.17 millionths of a second longer on an Intel i5-3230M.
 missing-lock = The screen cannot be locked
 missing-lock-hint = Whoever sits down at a computer that is on reaches everything. Turn it off when you leave it.
 missing-start = The start is not checked
 missing-start-hint = Someone with the computer in hand can replace Toren before it starts, and so get your password.
 missing-guesses = The processor's guesses (Spectre)
-missing-guesses-hint = Toren stops only some of these leaks. A hostile program may be able to read from the system's memory.
+missing-guesses-hint = Toren stops the best known of these leaks, as Protections shows, but not all. Retbleed remains on AMD Zen 1 and Zen 2, and new ones keep being found.
+missing-guesses-open = A protection against these leaks is off or missing on this computer, and Protections shows which. A hostile program may read from other programs and the system.
 missing-threads = Two threads in one core
 missing-threads-hint = On processors with two threads in each core, a program may find out what another does on the same core.
 

@@ -3,7 +3,9 @@
 //! save the logs on a USB stick (ADR-0046), and to save the settings of the clock (ADR-0057), the
 //! language and the keyboard layout. It asks for other protections likewise, and says what the kernel
 //! says about them. No answer ever has a line of a log in it.
-use crate::{Barrier, HardwareClock, Key, Keymap, Language, NetworkCards, Threads, Value, Zone};
+use crate::{
+    Barrier, Branches, HardwareClock, Key, Keymap, Language, NetworkCards, Threads, Value, Zone,
+};
 use libtoren::{
     Deadline, Endpoint, Error, Message,
     wire::{HEADER_SIZE, Packet, header},
@@ -42,9 +44,9 @@ pub enum Request {
     Language(Language),
     /// Save the keyboard layout.
     Keymap(Keymap),
-    /// Save the protections from the next start. `Unknown` leaves one as it is. Less protection waits for the
+    /// Save the protections. `Unknown` leaves one as it is. Less protection waits for the
     /// user behind Ctrl+Alt+Del.
-    Protection(Threads, Barrier, NetworkCards),
+    Protection(Threads, Barrier, Branches, NetworkCards),
     /// What the kernel says about its protections.
     Security,
 }
@@ -68,18 +70,20 @@ impl Request {
                 Value::Keymap(keymap) => Some(Self::Keymap(keymap)),
                 _ => None,
             },
-            (PROTECTION, [threads, barrier, cards]) => {
+            (PROTECTION, [threads, barrier, branches, cards]) => {
                 let value = |key: Key, raw: &u8| key.value((*raw).into());
                 match (
                     value(Key::SecurityThreads, threads)?,
                     value(Key::SecurityBarrier, barrier)?,
+                    value(Key::SecurityBranches, branches)?,
                     value(Key::NetworkCards, cards)?,
                 ) {
                     (
                         Value::Threads(threads),
                         Value::Barrier(barrier),
+                        Value::Branches(branches),
                         Value::NetworkCards(cards),
-                    ) => Some(Self::Protection(threads, barrier, cards)),
+                    ) => Some(Self::Protection(threads, barrier, branches, cards)),
                     _ => None,
                 }
             }
@@ -97,10 +101,10 @@ impl Request {
             Self::HardwareClock(clock) => finish(buf, HARDWARE_CLOCK, &[clock as u8]),
             Self::Language(language) => finish(buf, LANGUAGE, &[language as u8]),
             Self::Keymap(keymap) => finish(buf, KEYMAP, &[keymap as u8]),
-            Self::Protection(threads, barrier, cards) => finish(
+            Self::Protection(threads, barrier, branches, cards) => finish(
                 buf,
                 PROTECTION,
-                &[threads as u8, barrier as u8, cards as u8],
+                &[threads as u8, barrier as u8, branches as u8, cards as u8],
             ),
             Self::Security => finish(buf, SECURITY, &[]),
         }
@@ -318,8 +322,18 @@ mod tests {
             Request::HardwareClock(HardwareClock::Local),
             Request::Language(Language::Swedish),
             Request::Keymap(Keymap::Us),
-            Request::Protection(Threads::Shared, Barrier::Off, NetworkCards::Shielded),
-            Request::Protection(Threads::Unknown, Barrier::Unknown, NetworkCards::All),
+            Request::Protection(
+                Threads::Shared,
+                Barrier::Off,
+                Branches::Guard,
+                NetworkCards::Shielded,
+            ),
+            Request::Protection(
+                Threads::Unknown,
+                Barrier::Unknown,
+                Branches::Unknown,
+                NetworkCards::All,
+            ),
             Request::Security,
         ] {
             let len = request.write(&mut buf).unwrap();

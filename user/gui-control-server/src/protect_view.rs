@@ -5,7 +5,7 @@
 #![forbid(unsafe_code)]
 
 use crate::unlock_view::{FAILED, GONE, Needs};
-use toren_settings::{Barrier, Change, NetworkCards, Threads, Value};
+use toren_settings::{Barrier, Branches, Change, NetworkCards, Threads, Value};
 
 pub const TITLE: &str = "trusted-protect-ask";
 
@@ -18,6 +18,9 @@ pub fn line(change: Change) -> &'static str {
         Value::Threads(Threads::Shared) => "trusted-protect-threads-shared",
         Value::Barrier(Barrier::On) => "trusted-protect-barrier-on",
         Value::Barrier(Barrier::Off) => "trusted-protect-barrier-off",
+        Value::Branches(Branches::All) => "trusted-protect-branches-all",
+        Value::Branches(Branches::Guard) => "trusted-protect-branches-guard",
+        Value::Branches(Branches::Off) => "trusted-protect-branches-off",
         Value::NetworkCards(NetworkCards::All) => "trusted-protect-cards-all",
         Value::NetworkCards(NetworkCards::Shielded) => "trusted-protect-cards-shielded",
         // `Changes` holds nothing else.
@@ -58,6 +61,9 @@ mod tests {
             Value::Threads(Threads::Shared),
             Value::Barrier(Barrier::On),
             Value::Barrier(Barrier::Off),
+            Value::Branches(Branches::All),
+            Value::Branches(Branches::Guard),
+            Value::Branches(Branches::Off),
             Value::NetworkCards(NetworkCards::All),
             Value::NetworkCards(NetworkCards::Shielded),
         ] {

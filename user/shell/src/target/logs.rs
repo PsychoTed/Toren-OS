@@ -8,7 +8,7 @@ use libtoren::{Deadline, Endpoint, Error, Handle, Message, Notification, startup
 use libtoren::{clock_get, sysinfo::kind};
 use toren_settings::logs::{Answer, MESSAGE_BYTES, Name, Protected, Request, Trouble};
 use toren_settings::{
-    Barrier, Batch, Client, ClientError, Key, NetworkCards, Status, Threads, Value,
+    Barrier, Batch, Branches, Client, ClientError, Key, NetworkCards, Status, Threads, Value,
 };
 
 /// As for the shell's own settings: a save writes a file and renames it.
@@ -78,12 +78,19 @@ impl Shell {
 
     /// Ask for the protections that are not `Unknown`. This worker cannot allow less protection: only the user can, in
     /// the compositor's own view.
-    fn protect(&self, threads: Threads, barrier: Barrier, cards: NetworkCards) -> Protected {
-        let mut wanted = [Value::Threads(threads); 3];
+    fn protect(
+        &self,
+        threads: Threads,
+        barrier: Barrier,
+        branches: Branches,
+        cards: NetworkCards,
+    ) -> Protected {
+        let mut wanted = [Value::Threads(threads); 4];
         let mut count = 0;
         for (value, known) in [
             (Value::Threads(threads), threads != Threads::Unknown),
             (Value::Barrier(barrier), barrier != Barrier::Unknown),
+            (Value::Branches(branches), branches != Branches::Unknown),
             (Value::NetworkCards(cards), cards != NetworkCards::Unknown),
         ] {
             if known {
@@ -117,8 +124,8 @@ impl Shell {
             }
             Request::Language(language) => Answer::Setting(self.keep(Value::Language(language))),
             Request::Keymap(keymap) => Answer::Setting(self.keep(Value::Keymap(keymap))),
-            Request::Protection(threads, barrier, cards) => {
-                Answer::Protection(self.protect(threads, barrier, cards))
+            Request::Protection(threads, barrier, branches, cards) => {
+                Answer::Protection(self.protect(threads, barrier, branches, cards))
             }
             Request::Security => Answer::Security(self.security_bits()),
             Request::Save => Answer::Save(match self.launcher.map(|l| self.write_log(l)) {

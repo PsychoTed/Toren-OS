@@ -41,15 +41,15 @@ pub const RADIUS: u32 = 12;
 pub const LINE: u32 = 2;
 const BUTTON: (u32, u32) = ((INSIDE - 8) / 2, 28);
 /// From the first row of buttons to the panel's bottom, with and without a desktop to go back to.
-const BUTTONS: u32 = 118;
+const BUTTONS: u32 = 112;
 const POWER_ONLY: u32 = BUTTON.1 + PADDING;
 /// Between the header and the buttons.
-const LINES: u32 = 82;
-const FIELD: u32 = 130;
+const LINES: u32 = 72;
+const FIELD: u32 = 120;
 /// The height of a line of text.
 const ROW: u32 = 16;
 /// The most lines between a question's title and what comes below.
-pub const MOST_LINES: u32 = 3;
+pub const MOST_LINES: u32 = 4;
 
 impl Places {
     pub fn new(width: u32, height: u32, desktop: bool) -> Self {
@@ -105,7 +105,7 @@ impl Places {
         let down = match row {
             _ if !self.desktop => 0,
             0 => 0,
-            row => 9 + row * (BUTTON.1 + 7),
+            row => 7 + row * (BUTTON.1 + 5),
         };
         let x = self.left() + PADDING + if right { BUTTON.0 + 8 } else { 0 };
         Rect(x, self.buttons() + down, BUTTON.0, BUTTON.1)
@@ -113,7 +113,7 @@ impl Places {
 
     /// The line between the answer and what else the view can do.
     pub fn separator(&self) -> Option<Rect> {
-        let y = self.buttons() + BUTTON.1 + 7;
+        let y = self.buttons() + BUTTON.1 + 5;
         self.desktop
             .then_some(Rect(self.left() + PADDING, y, INSIDE, 1))
     }
@@ -124,27 +124,27 @@ impl Places {
     }
 
     pub fn title(&self, question: Question) -> Rect {
-        self.line(question, 8, 22)
+        self.line(question, 4, 22)
     }
 
     /// The lines below the title.
     pub fn detail(&self, question: Question, line: usize) -> Rect {
-        self.line(question, 32 + ROW * line as u32, ROW)
+        self.line(question, 27 + ROW * line as u32, ROW)
     }
 
     /// Where the password is typed.
     pub fn field(&self) -> Rect {
-        self.line(Question::Field, 54 + self.more, 30)
+        self.line(Question::Field, 47 + self.more, 30)
     }
 
     /// What went wrong the last time.
     pub fn note(&self, question: Question) -> Rect {
-        let down = if question == Question::Field { 90 } else { 56 };
+        let down = if question == Question::Field { 81 } else { 47 };
         self.line(question, down + self.more, ROW)
     }
 
     pub fn caps(&self) -> Rect {
-        self.line(Question::Field, 108 + self.more, ROW)
+        self.line(Question::Field, 98 + self.more, ROW)
     }
 
     /// Everything between the header and the line: what changes with an answer.
@@ -187,7 +187,9 @@ mod tests {
 
     #[test]
     fn everything_is_in_the_panel_and_nothing_overlaps() {
-        let screens = SCREENS.into_iter().flat_map(|s| [1, 2, 3].map(|n| (s, n)));
+        let screens = SCREENS
+            .into_iter()
+            .flat_map(|s| (1..=4).map(move |n| (s, n)));
         for ((w, h), lines) in screens {
             let places = Places::new(w, h, true).with_lines(lines);
             for question in QUESTIONS {
@@ -248,7 +250,7 @@ mod tests {
     fn the_buttons_stay_when_a_question_comes() {
         for (w, h) in SCREENS {
             let button = |n| Places::new(w, h, true).with_lines(n).button(Slot(0, false));
-            assert_eq!(button(1), button(3));
+            assert_eq!(button(1), button(4));
         }
         let places = Places::new(1280, 800, true);
         let bottom = |question| {

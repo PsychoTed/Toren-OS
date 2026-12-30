@@ -153,15 +153,20 @@ mod target {
             match (
                 get(Key::SecurityThreads)?,
                 get(Key::SecurityBarrier)?,
+                get(Key::SecurityBranches)?,
                 get(Key::NetworkCards)?,
             ) {
-                (Value::Threads(threads), Value::Barrier(barrier), Value::NetworkCards(cards)) => {
-                    Some(Protections {
-                        threads,
-                        barrier,
-                        cards,
-                    })
-                }
+                (
+                    Value::Threads(threads),
+                    Value::Barrier(barrier),
+                    Value::Branches(branches),
+                    Value::NetworkCards(cards),
+                ) => Some(Protections {
+                    threads,
+                    barrier,
+                    branches,
+                    cards,
+                }),
                 _ => None,
             }
         };
