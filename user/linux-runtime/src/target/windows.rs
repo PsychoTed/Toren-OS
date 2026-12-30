@@ -269,7 +269,7 @@ struct Program {
 
 impl Program {
     fn new(connection: Served, screen: Screen, server: Endpoint, events: Notification) -> Program {
-        let layout = with_service(|service| service.layout);
+        let (layout, has_card) = with_service(|service| (service.layout, service.has_card));
         let side = |n: u32| i32::try_from(n).unwrap_or(i32::MAX);
         let screen = toren_wayland::Screen {
             width: side(screen.width),
@@ -277,7 +277,7 @@ impl Program {
             millimetres: (0, 0),
             refresh: REFRESH,
             scale: crate::pixels::whole_scale(screen.scale.into()),
-            card: None,
+            card: has_card.then_some(toren_linux::CARD_DEVICE),
         };
         Program {
             number: 0,

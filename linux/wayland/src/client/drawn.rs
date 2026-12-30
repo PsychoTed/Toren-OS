@@ -3,8 +3,8 @@
 //! Pictures that the graphics card has drawn (`linux-dmabuf`, version 4). They are shown as those in shared memory are: the
 //! host reads them. So only rows of pixels one after the other are offered, which every card can write.
 //!
-//! The protocol says nothing about when the card has finished. Mesa's driver Venus waits for that before it shows a picture, since
-//! nothing here says that it need not.
+//! The protocol says nothing about when the card has finished. Mesa says it to the memory of the picture instead, before it shows
+//! that, and the library waits there (`linux/src/cards.rs`).
 
 use super::{
     ARGB, Client, DISPLAY, Done, Host, Kind, MAX_FILES, MAX_OBJECTS, NO_MEMORY, NO_METHOD,

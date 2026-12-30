@@ -18,14 +18,17 @@ const WINE: &[u8] = b"/app/bin/wine";
 const PLAIN: &str = "wines=/app\n";
 /// The same for Proton. Its own start script is in Python, wants Steam's folders and asks a server at each start, and none of what
 /// it does besides this is needed here. Its programs for drawing (Vulkan) say where they are with a path that is not theirs here.
-/// Without a graphics card for them it is the processor that draws. The runtime's libraries come before Proton's own copies: one of
-/// those is older than what the runtime's SDL needs, and then the service for game controllers never answers.
+/// The first is for a graphics card (`graphics.rs`), and without one the second draws with the processor. The runtime's libraries
+/// come before Proton's own copies: one of those is older than what the runtime's SDL needs, and then the service for game
+/// controllers never answers.
 const GAMES: &str = r#"wines=/app/files
 export PATH=$wines/lib/wine/x86_64-unix:$wines/bin:$PATH
 export LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu:$wines/lib/x86_64-linux-gnu:/app/graphics/lib:$LD_LIBRARY_PATH
 export WINEARCH=wow64 WINEDLLPATH=$wines/lib/vkd3d:$wines/lib/wine WINE_GRAPHICS_DRIVER=wayland
-export VK_DRIVER_FILES=/tmp/vulkan.json
-sed 's|"[^"]*/lib/\(libvulkan_\)|"/app/graphics/lib/\1|' /app/graphics/vulkan/icd.d/lvp_icd.x86_64.json > $VK_DRIVER_FILES
+export VK_DRIVER_FILES=/tmp/virtio.json:/tmp/lvp.json
+for each in virtio lvp; do
+    sed 's|"[^"]*/lib/\(libvulkan_\)|"/app/graphics/lib/\1|' /app/graphics/vulkan/icd.d/${each}_icd.x86_64.json > /tmp/$each.json
+done
 "#;
 /// The first program ends the app, and an installer often starts what it installed as its last step. So a shell waits for all
 /// Windows programs. The first start of all makes the user's `C:`. Wine itself waits only five minutes for that, and then starts
