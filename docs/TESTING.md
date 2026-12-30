@@ -84,6 +84,7 @@ disks. Those had grown to 68 KiB of it (732 KiB with them, 664 without).
   and to take it back must wait for the password behind Ctrl+Alt+Del. The kernel on the disk must be the one of `make iso`, byte for byte.
   `install-by-hand-usb` does the same on a USB disk, beside three disks inside the computer that must not change
   (docs/INSTALLER.md, "On a USB disk"), and `install-by-hand-stick` on the stick that has the ISO.
+  `install-beside` puts Toren in free space beside another system's partitions (docs/INSTALLER.md, "Beside another system").
 - **Test code stays out.** `tests/check-shipped-kernel.py` looks at the kernel's symbols. It fails if there is a test
   function in the shipped kernel, or more than 12 KiB of test mode (`kernel::test`, `kernel::selftest`). `make iso` and
   `make update-file` run it, so no image can be made with `test-cases` on. `make iso-hwtest`

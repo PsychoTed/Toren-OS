@@ -219,42 +219,61 @@ fn look<P: uefi::proto::ProtocolPointer + ?Sized>(
     unsafe { boot::open_protocol(params, OpenProtocolAttributes::GetProtocol) }
 }
 
-/// The slot's partition, on the disk that this program was started from.
+/// The slot's partition, on the disk that this program was started from. The slots lie right after
+/// this program's own partition, first A and then B (user/gpt.rs, `Layout`). Their numbers in the
+/// partition table depend on what else is on the disk.
 fn find(slot: Slot) -> uefi::Result<Handle> {
     let own = look::<LoadedImageDevicePath>(boot::image_handle())?;
+    let me = own
+        .node_iter()
+        .find_map(|node| hard_drive(node).map(end))
+        .ok_or(Status::NOT_FOUND)?;
+    let (a, after_a) = starting_at(&own, me)?;
+    match slot {
+        Slot::A => Ok(a),
+        Slot::B => Ok(starting_at(&own, after_a)?.0),
+    }
+}
+
+/// The block after a partition.
+fn end(partition: &HardDrive) -> u64 {
+    partition
+        .partition_start()
+        .saturating_add(partition.partition_size())
+}
+
+/// The partition of the disk that holds `own` which begins at block `start`, and the block after it.
+fn starting_at(own: &DevicePath, start: u64) -> uefi::Result<(Handle, u64)> {
     let handles = boot::locate_handle_buffer(SearchType::ByProtocol(&DevicePath::GUID))?;
     for &handle in handles.iter() {
         let Ok(path) = look::<DevicePath>(handle) else {
             continue;
         };
-        if is_partition(&path, &own, slot.partition_number()) {
-            return Ok(handle);
+        if let Some(partition) = partition_beside(&path, own)
+            && partition.partition_start() == start
+        {
+            return Ok((handle, end(partition)));
         }
     }
     Err(Status::NOT_FOUND.into())
 }
 
-/// Whether `path` is GPT partition `number` of the disk that holds `own`: the same way there up to
-/// the partition, and nothing after it.
-fn is_partition(path: &DevicePath, own: &DevicePath, number: u32) -> bool {
+/// The GPT partition that `path` is, if it is one of the disk that holds `own`: the same way there
+/// up to the partition, and nothing after it.
+fn partition_beside<'a>(path: &'a DevicePath, own: &DevicePath) -> Option<&'a HardDrive> {
     let mut nodes = path.node_iter();
     for mine in own.node_iter() {
-        let Some(node) = nodes.next() else {
-            return false;
-        };
+        let node = nodes.next()?;
         if hard_drive(mine).is_none() {
             if node != mine {
-                return false;
+                return None;
             }
             continue;
         }
-        return nodes.next().is_none()
-            && hard_drive(node).is_some_and(|partition| {
-                partition.partition_format() == PartitionFormat::GPT
-                    && partition.partition_number() == number
-            });
+        return hard_drive(node)
+            .filter(|p| p.partition_format() == PartitionFormat::GPT && nodes.next().is_none());
     }
-    false
+    None
 }
 
 fn hard_drive(node: &DevicePathNode) -> Option<&HardDrive> {

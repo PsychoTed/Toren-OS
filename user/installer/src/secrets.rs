@@ -53,6 +53,33 @@ pub fn encryption_choice(typed: &str) -> Option<bool> {
     }
 }
 
+/// The typed confirmation matches `expected` (the code): ASCII case and every space ignored.
+/// An empty `expected` never matches.
+pub fn confirmed(typed: &str, expected: &str) -> bool {
+    fn squash(s: &str) -> impl Iterator<Item = char> + '_ {
+        s.chars()
+            .filter(|c| !c.is_whitespace())
+            .map(|c| c.to_ascii_lowercase())
+    }
+    squash(expected).next().is_some() && squash(typed).eq(squash(expected))
+}
+
+/// The least that Toren is offered, in GiB: the start partition and two system slots take 0.6.
+pub const MIN_GIB: u64 = 2;
+
+/// The answer to "how much, in GiB", of at most `max`: `Some(None)` for just Enter (all of it),
+/// `Some(Some(n))` for a whole number in range, `None` for anything else (asked again).
+pub fn size_choice(typed: &str, max: u64) -> Option<Option<u64>> {
+    match typed.trim() {
+        "" => Some(None),
+        text if text.bytes().all(|b| b.is_ascii_digit()) => {
+            let gib = text.parse().ok()?;
+            (MIN_GIB..=max).contains(&gib).then_some(Some(gib))
+        }
+        _ => None,
+    }
+}
+
 /// What two typings of a new password amount to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PasswordCheck {
@@ -244,5 +271,48 @@ mod tests {
             l.key('x' as u32);
         }
         assert_eq!(l.bytes().len(), LINE_MAX);
+    }
+
+    #[test]
+    fn a_size_is_a_whole_number_in_range() {
+        assert_eq!(size_choice("", 100), Some(None));
+        assert_eq!(size_choice("  ", 100), Some(None));
+        assert_eq!(size_choice(" 100 ", 100), Some(Some(100)));
+        assert_eq!(size_choice("2", 100), Some(Some(2)));
+        for bad in [
+            "1",
+            "0",
+            "101",
+            "-5",
+            "+5",
+            "5.5",
+            "5 GB",
+            "all",
+            "99999999999999999999",
+        ] {
+            assert_eq!(size_choice(bad, 100), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn confirmation_ignores_case_and_spaces_only() {
+        assert!(confirmed("k7pq", "K7PQ"));
+        assert!(confirmed(" k 7 P q ", "K7PQ"));
+        assert!(!confirmed("K7P", "K7PQ"));
+        assert!(!confirmed("K7PQK7PQ", "K7PQ"));
+        assert!(confirmed("qemu harddisk", "QEMU HARDDISK"));
+        assert!(confirmed(
+            "  SanDisk SD8SBAT128G1002 ",
+            "SanDisk SD8SBAT128G1002"
+        ));
+        assert!(confirmed(
+            "sandisksd8sbat128g1002",
+            "SanDisk SD8SBAT128G1002"
+        ));
+        assert!(!confirmed("SanDisk", "SanDisk SD8SBAT128G1002"));
+        assert!(!confirmed("QEMU HARDDISK2", "QEMU HARDDISK"));
+        assert!(!confirmed("yes", "QEMU HARDDISK"));
+        assert!(!confirmed("", ""));
+        assert!(!confirmed("   ", " "));
     }
 }

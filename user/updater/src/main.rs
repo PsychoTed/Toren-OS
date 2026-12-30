@@ -183,6 +183,14 @@ mod target {
                 return REFUSED;
             }
         };
+        let start = part.start_partition().map_err(|_| slot::IO);
+        let start = match start.and_then(|number| update.image.starts_from(number)) {
+            Ok(start) => start,
+            Err(why) => {
+                say!("updater: {why}: nothing was written\n");
+                return REFUSED;
+            }
+        };
         say!(
             "\nThe file has   {}\nRunning now is {running}\n\nIt is signed and not damaged. It is \
              written beside the version that is running, over the other\nversion if there is one \
@@ -219,7 +227,7 @@ mod target {
             }
         }
         say!("updater: writing the new version, and reading it back ...\n");
-        let written = slot::write_system(&mut part, &update.image, Some(update.head))
+        let written = slot::write_system(&mut part, &update.image, Some(update.head), &start)
             .and_then(|()| part.request(OFFER).map_err(|_| slot::IO));
         if let Err(why) = written {
             say!(

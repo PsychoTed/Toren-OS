@@ -1,7 +1,8 @@
 # Installer plan (first step: a Toren partition on a real disk)
 
-Status: **mode A implemented** (2026-12-16, see "Implemented in 0.5" at the end); mode B and the
-rest are plan. It covers the first installer step: putting an EFI
+Status: **mode A implemented** (2026-12-16, see "Implemented in 0.5" at the end), **mode B
+implemented** (2026-12-30, see "Beside another system"); the
+rest is plan. It covers the first installer step: putting an EFI
 system partition and a Toren TFS partition on a real disk (AHCI or NVMe) and making the
 disk boot Toren on its own. The target machine is the Surface Pro 2 (UEFI only, internal SSD on
 SATA/AHCI, possibly still with Windows). Rules from [STORAGE_DRIVERS.md](STORAGE_DRIVERS.md) that
@@ -22,14 +23,15 @@ this plan keeps:
 
 | Mode | What it does | When |
 | --- | --- | --- |
-| **A: whole disk** | Erases the whole disk and writes a new GPT: EFI system partition + Toren TFS partition over the rest | First. The Surface Pro 2 as a dedicated Toren machine (Decided, John 2026-12-16: the Surface may be wiped completely) |
-| **B: free space** | Adds an EFI system partition (if needed, see below) and a Toren partition in unallocated space of an intact GPT. Never moves, shrinks or rewrites an existing partition | After A works on hardware |
+| **A: whole disk** | Erases the whole disk and writes a new GPT: EFI system partition, two system slots and a Toren TFS partition over the rest, or up to the chosen size | First. The Surface Pro 2 as a dedicated Toren machine (Decided, John 2026-12-16: the Surface may be wiped completely) |
+| **B: free space** | Adds the same four partitions in unallocated space of an intact GPT, all of it or the chosen size. Never moves, shrinks or rewrites an existing partition | "Beside another system" below |
 | **C: shrink** | Shrinks a foreign partition (NTFS) to make room | Not planned. Needs NTFS write support with the same testing as TFS; until then the user shrinks Windows' partition from Windows (Disk Management) and uses B |
 
 Mode B refuses, with a reason, when the GPT is not writable by the partition layer's rules (one
 damaged copy, copies that differ, no protective MBR, backup not at the end of the disk), when the
-disk has an MBR without GPT, or when the largest 1 MiB-aligned free region is smaller than the
-minimum (ESP if needed + 1 GiB TFS). It never offers "repair" in 0.5.
+disk has an MBR without GPT, when Toren is on it already, when the table has no four places left, or when
+the largest 1 MiB-aligned free region is smaller than the minimum (about 1.6 GiB). It repairs only what a
+cut-off installation of its own left.
 
 **Later goal (John, 2026-12-16): a full installer** where the user picks the target disk, and
 can delete and create partitions and pick the partition Toren goes on. It builds on modes A and B
@@ -129,7 +131,7 @@ shows, then asks:
    for erasing a disk; the code is random per boot, so it has to be read off the screen beside
    the description of the disk, and a command typed from memory or copied from an earlier
    install is refused. (Until 2026-12-17 the whole model name had to be typed; that proved
-   tedious for repeated test installs.) Mode B: the user types `install`.
+   tedious for repeated test installs.) Mode B has the same code, and types it once more under the finished plan.
 4. Anything else, or Esc, cancels; nothing has been written. The installer re-reads the disk
    (model, size, table) right before writing and stops if anything differs from what was shown.
 
@@ -161,20 +163,26 @@ never a table describing half-written contents. Every step ends with a `FLUSH`.
 
 **Mode B (free space):**
 
-1. Re-read and check the table: writable by the partition layer's rules and identical to what was
-   shown at confirmation.
-2. Write the ESP image (if needed) and format TFS into the free region. Nothing references that
+1. Re-read and check the table: writable by the partition layer's rules and identical (its checksum) to
+   what was shown at confirmation.
+2. Write the system, the start partition and TFS into the free region. Nothing references that
    space yet, so a crash leaves only unused garbage there.
 3. Write the backup entry array and header with the new entries added, then the primary array and
    header. Existing entries are copied byte for byte; only empty slots are filled; the disk GUID,
    usable range and entry count stay the same.
 4. Re-read: both copies valid and equal, every old entry byte-identical, new partitions as planned.
 
-A crash between the two copies in step 3 leaves copies that differ. Toren then serves read-only;
-the firmware or Windows may restore one copy from the other. Either result is safe: the old table
-(the space is free again) or the new one (its partitions are complete). The installer can be run
-again and detects its own half-done table ("copies differ, and the only difference is Toren's new
-entries") and finishes or rolls back step 3.
+A crash in step 3 leaves copies that differ. The firmware or Windows may restore one copy from the
+other. Either result is safe: the old table (the space is free again) or the new one (its partitions
+are complete). The installer can be run again and knows its own half-done table, whose only difference is
+Toren's four entries:
+
+* **The second copy is half-written, the first is as before.** The second is made like the first again, and
+  the installation starts over.
+* **The second copy is whole, the first is not yet changed.** The installation is complete but for that:
+  `install` says so, and with the code writes the first copy.
+
+A table that differs in anything else is refused.
 
 GPT code: the minimal writer in `user/gpt.rs` grows into a general one (add entries to an
 existing table, any entry count and size the reader accepts, 512 and 4096-byte sectors). It stays
@@ -254,7 +262,7 @@ Step 2 of [ADR-0058](adr/0058-updates-without-erasing-the-disk.md), built 2026-1
 
 | Partition | Number | New installation | Converted | Holds |
 | --- | --- | --- | --- | --- |
-| EFI system partition, the "selector" | 1 | 64 MiB | 36 MiB | Limine, a start menu of 512 bytes, `toren/boot.conf` |
+| EFI system partition, the "selector" | 1 (other numbers: "Beside another system") | 64 MiB | 36 MiB | Limine, a start menu of 512 bytes, `toren/boot.conf` |
 | Slot A | 3 | 256 MiB | 110 MiB | A complete system: its own Limine and menu, the kernel, the programs, the driver VM |
 | Slot B | 4 | 256 MiB | 110 MiB | The same, or nothing |
 | Toren TFS | 2 | the rest | unchanged | Files, settings, keys |
@@ -284,13 +292,13 @@ Starting the previous version from the menu never makes it the usual one again.
 ## Update from the stick
 
 The boot entry "Update Toren OS" on a
-stick with the new version replaces the system on a disk the installer made (mode A) and keeps the user's
+stick with the new version replaces the system on a disk the installer made and keeps the user's
 files. In that boot the shell's `update` shows the disk and a code, and `update <code>` writes. The program is the same
 `installer`, with the same images, started with `mode=update`.
 
 **What it can reach.** The partition server
 runs in `update` mode: it serves the system partitions, and the Toren partition read-only, and only
-on a disk with exactly the installer's partitions, today's or those from before the slots. The slot that the menu starts is served read-only
+on a disk with the installer's partitions, today's (also beside others) or exactly those from before the slots. The slot that the menu starts is served read-only
 too. The driver lets the partition table be written in this boot, and the partition server does that only to convert
 the older layout. Any other disk is refused, and nothing
 offers to format it. As in the install boot the installer is the disk's only client.
@@ -429,7 +437,42 @@ ISO for everything, no separate installer stick.
   chosen password, and the Toren partition must not contain the test file's text in plain.
   `install-cancel`, `install-refused`, `install-plain`. `install-by-hand` installs from the unchanged ISO with a
   keyboard, and starts the unchanged disk (docs/TESTING.md, "Three kernels"). Not yet: `install-crash`,
-  `install-4kn`, mode B cases.
+  `install-4kn`.
+
+### Beside another system
+
+Mode B (2026-12-30), in the same boot and program. `install` shows the partitions with their names from the partition table, how much space
+is free in one piece, and the code. After the code come at most two more questions than before: beside what is there or the whole
+disk, and how many GiB Toren gets (2 or more, Enter takes all). Both are asked only when there is something to choose: a free space of the
+minimum size, and at least 4 GiB of it. The size is asked in mode A too, so a new disk need not be all Toren's. When any of them
+was asked, the whole plan is shown last, with what is created, what is not changed and what is erased, and the same code is typed under
+it. Until then nothing is written.
+
+**The size is final.** TFS cannot grow or shrink a pool. Several free spaces are not put together: the largest one is used.
+
+**The partition server decides, not the installer.** `SPACE` finds the space, and `PLACE` takes a part of it that starts where the space
+starts, with the checksum of the table that the person saw. From there the server serves the four new ranges and nothing else, and
+`TABLE` adds four entries in the free places with the lowest numbers. Every other entry stays byte for byte the same.
+
+**Partition numbers.** Other partitions may have number 1 and the rest, so an installed disk is known by its layout: the start partition, slot A,
+slot B and the Toren partition, each of its type, one right after the other. Two places on the disk hold a number, because Limine counts
+partitions:
+
+* The start menu names the slots. When they are not 3 and 4 its second line is `# partitions 7 8`.
+* The menu in each slot names the start partition, for `toren/boot.conf`. The image has it as `boot(001)`, always three digits, and a
+  locator in the slot's reserved sector 16 says where that menu lies (`tools/esp_sparse.py`). `install`, `update` and `updater` write the
+  number there when it is not 1, before the block that makes the slot startable. So a disk with Toren alone holds the image unchanged. An
+  image without the locator, from before this, is refused on a disk where the number is another.
+
+The program for Secure Boot (`boot/selector`) finds the slots by their place instead.
+
+**Which system starts.** Toren cannot add itself to the firmware's boot list yet ("Boot entry" above). After an installation beside Windows the computer
+may go on starting Windows; Toren is then started from the firmware's boot menu, if the firmware lists the partition. The installer says so.
+
+**Tests.** `install-beside` (`tests/install_beside.py`): an 8 GiB disk laid out as Windows leaves it, with 5 GiB free in the middle. A cancelled
+plan changes no byte; an installation of 3 GiB leaves every byte outside its own partitions and the table as it was, also after a second
+copy that was cut off; a cut between the copies is finished; the disk starts alone, and an update goes into slot B and becomes the usual one.
+Host tests in `user/gpt.rs` cut the table's writing off after every single write, with sectors of 512 and 4096 bytes. Not tried: a real computer, and a real Windows.
 
 ### On a USB disk
 

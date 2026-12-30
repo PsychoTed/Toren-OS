@@ -89,6 +89,7 @@ fi
 # one plus the cases of kernel/src/test/cases.rs, which type into the shell and use disks).
 # `install-by-hand` starts the ISO of `make iso` itself, unchanged, and types everything;
 # `install-by-hand-usb` does it on a USB disk, `install-by-hand-stick` on the stick that has the ISO.
+# `install-beside` puts it in free space beside another system's partitions, in the same way.
 # The release cases boot the shipped kernel with the same checks minus the
 # self-tests; its idle RAM and per-thread cost are what the budget measures.
 # The shards of CI deal the cases out in turn: a new line in the middle moves every case after it to
@@ -259,6 +260,7 @@ release-crash-relro      bios max     1 crash:relro     release
 release-panic-smp        bios max     4 crash:panic_smp release
 linux-filter             uefi max     4 linux_shell     release
 core-threads-barrier     bios EPYC     4,cores=2,threads=2 core_threads_barrier selftest
+install-beside           uefi max     2 install_beside  release
 "
 
 if [ "${TEST_RAM_MATRIX:-0}" = 1 ]; then
@@ -474,6 +476,19 @@ install_by_hand_case() {
     echo "$name|$verdict|$((SECONDS - start))" > "$OUT/$name.result"
 }
 
+# `install-beside`: the same ISO and keyboard, on a disk that another system shares
+# (tests/install_beside.py).
+install_beside_case() {
+    local name=$1 cpu=$2 smp=$3 dir="$OUT/$1" start=$SECONDS verdict=OK
+    rm -rf "$dir" && mkdir -p "$dir"
+    timeout $((5 * TIMEOUT)) python3 -I tests/install_beside.py "$dir" "$ISO" \
+        qemu-system-x86_64 -M q35 -cpu "$cpu" -m 512M -smp "$smp" \
+        > "$OUT/$name.log" 2>&1 || verdict="FAIL (the end of $OUT/$name.log says where)"
+    rm -f "$dir"/*.raw "$dir"/*.fd
+    echo "33 33" > "$OUT/$name.rc"
+    echo "$name|$verdict|$((SECONDS - start))" > "$OUT/$name.result"
+}
+
 # One checksum for the installed disk $1: the files on its ESP and every byte outside it. Not the
 # whole image: OVMF without variable storage writes its variables to the file NvVars on the ESP.
 installed_sum() {
@@ -616,6 +631,7 @@ update_file_case() {
 
 run_case_once() {
     [[ "$1" = update-file ]] && { update_file_case "$1" "$3" "$4"; return; }
+    [[ "$1" = install-beside ]] && { install_beside_case "$1" "$3" "$4"; return; }
     [[ "$1" = install-by-hand* ]] && { install_by_hand_case "$1" "$3" "$4"; return; }
     local name=$1 fw=$2 cpu=$3 smp=$4 value=$5 kernel=$6 iso="$OUT/iso-$6-${5//:/-}.iso" elf=$KERNEL
     [ "$kernel" = selftest ] && elf=$KERNEL_SELFTEST
@@ -1687,7 +1703,7 @@ sys.exit(0 if ok else 1)
             ! python3 -I tests/gpt_disk.py extract "$disk" 3 "$esp" ||
             ! fsck.fat -n "$esp" >/dev/null ||
             ! mtype -i "$esp" ::/boot/limine/limine.conf | grep -qx '/Toren OS' ||
-            ! mtype -i "$esp" ::/boot/limine/limine.conf | grep -qx '    module_path: boot(1):/toren/boot.conf' ||
+            ! mtype -i "$esp" ::/boot/limine/limine.conf | grep -qx '    module_path: boot(001):/toren/boot.conf' ||
             mtype -i "$esp" ::/boot/limine/limine.conf | grep -q '^/Install' ||
             ! same_files "$esp" build/system.img; then
             boots_ok=0
@@ -2296,7 +2312,7 @@ fi
 
 # The install cases go on with an update (`update_check`), which boots ISOs of its own.
 {
-    awk '$1 != "update-file" && $1 !~ /^install-by-hand/ {print $5, $6}' <<< "$selected"
+    awk '$1 != "update-file" && $1 !~ /^install-(by-hand|beside)/ {print $5, $6}' <<< "$selected"
     grep -qE '^install-(nvme|plain|virtio) ' <<< "$selected" && echo "update cases"
     grep -q '^install-ahci ' <<< "$selected" && printf '%s cases\n' update_cancel update_refused
 } | sort -u | while read -r v k; do make_iso "$v" "$k"; done
@@ -2345,7 +2361,7 @@ run_case() {
     echo "$n|$verdict|$secs|retried: QEMU crashed, code $rc/$first_boot" > "$OUT/$name.result"
 }
 
-export -f run_case_once run_case update_file_case install_by_hand_case tfs_recovery_check extra_boot installed_sum same_files update_check menu_of new_system new_selector
+export -f run_case_once run_case update_file_case install_by_hand_case install_beside_case tfs_recovery_check extra_boot installed_sum same_files update_check menu_of new_system new_selector
 export ISO_ROOT TFS_RECOVERY SIGN_UPDATE UPDATE_KEYS TEST_UPDATER LINUX_PROGRAMS LINUX_DISK LINUX_SHELL LINUX_APPS LINUX_WINE LINUX_WINDOWS LINUX_WINDOWS_APPS LINUX_GTK LINUX_SOUND LINUX_SOUND_APPS OUT TIMEOUT OVMF ISO KERNEL KERNEL_SELFTEST KERNEL_CASES SELFTESTS VIRTUAL_GUEST VIRTUAL_GUEST_ACCEL
 # Keep the timer and 20-vCPU parking cases away from the parallel batch.
 # DOS-192: the parking case has aborted in QEMU's host RAM code under load.

@@ -22,6 +22,15 @@ pub const LOCATOR_AT: u64 = 16 * SECTOR as u64;
 /// Locator: this, then `u32` sector of the menu and `u32` sector of `toren/boot.conf`
 /// (512-byte sectors from the start of the selector, little-endian).
 pub const LOCATOR: &[u8; 16] = b"TOREN-SELECTOR-1";
+/// The locator of a system slot, in the same sector: this, then `u32` sector and `u32` bytes of the
+/// slot's own menu, which is in one piece. Zeros: that menu does not name the selector.
+pub const SLOT_LOCATOR: &[u8; 16] = b"TOREN-SYSTEM-001";
+/// How a slot's menu names the selector: by the number of its partition, always in three digits.
+pub const START: &[u8] = b"module_path: boot(001):/toren/boot.conf";
+/// Where the digits are in [`START`].
+pub const START_DIGITS: core::ops::Range<usize> = 18..21;
+/// Most bytes in a slot's menu.
+const SLOT_MENU_MAX: u32 = 1 << 20;
 /// The reserved sectors: neither file can be there.
 const RESERVED: u32 = 32;
 
@@ -52,16 +61,6 @@ impl Slot {
     fn letter(self) -> &'static str {
         ["a", "b"][self.index()]
     }
-
-    /// Its number among the disk's partitions, as Limine counts them (`gpt::SLOT_ENTRY` + 1).
-    fn partition(self) -> &'static str {
-        ["3", "4"][self.index()]
-    }
-
-    /// The same as a number.
-    pub fn partition_number(self) -> u32 {
-        [3, 4][self.index()]
-    }
 }
 
 /// What the slot that is not the usual one holds.
@@ -81,19 +80,43 @@ pub struct Menu {
     /// Started unless the person chooses the other one.
     pub usual: Slot,
     pub other: Other,
+    /// The numbers of slot A and slot B among the disk's partitions, as Limine counts them.
+    pub numbers: Numbers,
 }
 
+/// Partition numbers, from 1.
+pub type Numbers = [u8; 2];
+/// The numbers when Toren has the disk for itself (`gpt::SLOT_ENTRY` + 1). A menu with these has no
+/// line for them, and is byte for byte the one from before there could be others.
+pub const USUAL_NUMBERS: Numbers = [3, 4];
+
 const HEADER: &str = "# TOREN-SLOTS-1 ";
+/// The line after it, when the slots have other numbers.
+const NUMBERS: &str = "# partitions ";
 
 impl Menu {
-    /// The choice in a menu file, from its first line. `None` when it is not such a file.
+    /// The choice in a menu file, from its first two lines. `None` when it is not such a file.
     pub fn parse(file: &[u8]) -> Option<Menu> {
-        let line = file.get(..SECTOR)?.split(|&b| b == b'\n').next()?;
+        let mut lines = file.get(..SECTOR)?.split(|&b| b == b'\n');
+        let line = lines.next()?;
+        let numbers = match lines.next()?.strip_prefix(NUMBERS.as_bytes()) {
+            Some(rest) => {
+                let (a, b) = core::str::from_utf8(rest).ok()?.split_once(' ')?;
+                let number = |text: &str| text.parse().ok().filter(|&n| n > 0);
+                let numbers = [number(a)?, number(b)?];
+                (numbers[0] != numbers[1]).then_some(numbers)?
+            }
+            None => USUAL_NUMBERS,
+        };
         let words = line.strip_prefix(HEADER.as_bytes())?;
         [Slot::A, Slot::B]
             .into_iter()
             .flat_map(|usual| {
-                [Other::Nothing, Other::Trial, Other::Previous].map(|other| Menu { usual, other })
+                [Other::Nothing, Other::Trial, Other::Previous].map(|other| Menu {
+                    usual,
+                    other,
+                    numbers,
+                })
             })
             .find(|menu| {
                 let [slot, space, rest @ ..] = words else {
@@ -137,7 +160,13 @@ impl Menu {
                 at += part.len();
             }
         };
+        let mut digits = [[0u8; 3]; 2];
+        let [a, b] = &mut digits;
+        let numbers = [decimal(self.numbers[0], a), decimal(self.numbers[1], b)];
         put(&[HEADER, self.usual.letter(), " ", self.word(), "\n"]);
+        if self.numbers != USUAL_NUMBERS {
+            put(&[NUMBERS, numbers[0], " ", numbers[1], "\n"]);
+        }
         let wait = if self.other == Other::Nothing {
             "0"
         } else {
@@ -146,7 +175,7 @@ impl Menu {
         put(&["timeout: ", wait, "\n"]);
         for (name, slot) in self.choices().into_iter().flatten() {
             put(&["\n/", name, "\n    protocol: efi\n    path: boot("]);
-            put(&[slot.partition(), "):/EFI/BOOT/BOOTX64.EFI\n"]);
+            put(&[numbers[slot.index()], "):/EFI/BOOT/BOOTX64.EFI\n"]);
         }
         file
     }
@@ -158,8 +187,24 @@ impl Menu {
         (self.other == Other::Trial && running == self.usual.other()).then_some(Menu {
             usual: running,
             other: Other::Previous,
+            ..self
         })
     }
+}
+
+/// `number` in decimal digits, written into `out`.
+fn decimal(mut number: u8, out: &mut [u8; 3]) -> &str {
+    let mut at = out.len();
+    loop {
+        at -= 1;
+        out[at] = b'0' + number % 10;
+        number /= 10;
+        if number == 0 {
+            break;
+        }
+    }
+    // Only digits.
+    core::str::from_utf8(&out[at..]).unwrap_or("0")
 }
 
 /// Where the selector's two files are, in bytes from its start.
@@ -185,6 +230,21 @@ impl Locator {
         };
         (found.menu != found.boot_conf).then_some(found)
     }
+}
+
+/// Where a system slot's menu is, in bytes from the start of the slot, from its locator's sector, for
+/// a slot of `bytes` bytes: an empty range when it does not name the selector. `None` when it is not
+/// a locator, or points outside the slot's files.
+pub fn slot_menu(sector: &[u8], bytes: u64) -> Option<core::ops::Range<u64>> {
+    let rest = sector.strip_prefix(SLOT_LOCATOR)?;
+    let number = |at: usize| Some(u32::from_le_bytes(rest.get(at..at + 4)?.try_into().ok()?));
+    let (sector, len) = (number(0)?, number(4)?);
+    if (sector, len) == (0, 0) {
+        return Some(0..0);
+    }
+    let first = u64::from(sector) * SECTOR as u64;
+    let end = first + u64::from(len);
+    (sector >= RESERVED && (1..=SLOT_MENU_MAX).contains(&len) && end <= bytes).then_some(first..end)
 }
 
 /// The settings in `toren/boot.conf` that the settings service may change, with a value that the kernel could take
@@ -319,7 +379,11 @@ mod tests {
     fn every_menu_fits_and_reads_back() {
         for usual in [Slot::A, Slot::B] {
             for other in [Other::Nothing, Other::Trial, Other::Previous] {
-                let menu = Menu { usual, other };
+                let menu = Menu {
+                    usual,
+                    other,
+                    numbers: USUAL_NUMBERS,
+                };
                 assert_eq!(Menu::parse(&menu.file()), Some(menu));
                 let text = text(menu);
                 assert!(text.ends_with("\n\n"));
@@ -337,6 +401,7 @@ mod tests {
         let menu = Menu {
             usual: Slot::B,
             other: Other::Trial,
+            numbers: USUAL_NUMBERS,
         };
         assert_eq!(
             text(menu).trim_end(),
@@ -347,10 +412,42 @@ mod tests {
     }
 
     #[test]
+    fn slots_beside_other_systems_have_their_own_numbers() {
+        let menu = Menu {
+            usual: Slot::A,
+            other: Other::Previous,
+            numbers: [7, 128],
+        };
+        assert!(
+            text(menu).starts_with("# TOREN-SLOTS-1 a previous\n# partitions 7 128\ntimeout: 3\n")
+        );
+        assert!(text(menu).contains("path: boot(7):/"));
+        assert!(text(menu).contains("path: boot(128):/"));
+        for numbers in [[7, 128], [255, 254], [4, 3], USUAL_NUMBERS] {
+            let menu = Menu {
+                numbers,
+                other: Other::Trial,
+                ..menu
+            };
+            assert_eq!(Menu::parse(&menu.file()), Some(menu));
+            assert!(menu.file().ends_with(b"\n\n"));
+            assert_eq!(menu.worked(Slot::B).unwrap().numbers, numbers);
+        }
+        for line in ["7", "7 7", "0 4", "7 256", "7 8 9", "a b", ""] {
+            let text = std::format!("# TOREN-SLOTS-1 a none\n# partitions {line}\n");
+            assert_eq!(Menu::parse(&conf(&text)), None, "{line}");
+        }
+    }
+
+    #[test]
     fn only_a_new_version_that_ran_becomes_the_usual_one() {
         for usual in [Slot::A, Slot::B] {
             for other in [Other::Nothing, Other::Trial, Other::Previous] {
-                let menu = Menu { usual, other };
+                let menu = Menu {
+                    usual,
+                    other,
+                    numbers: USUAL_NUMBERS,
+                };
                 assert_eq!(menu.worked(usual), None);
                 let after = menu.worked(usual.other());
                 assert_eq!(after.is_some(), other == Other::Trial);
@@ -377,6 +474,26 @@ mod tests {
             file[..line.len()].copy_from_slice(line.as_bytes());
             assert_eq!(Menu::parse(&file), None, "{line}");
         }
+    }
+
+    #[test]
+    fn a_slots_locator_points_inside_the_files() {
+        assert_eq!(&START[START_DIGITS], b"001");
+        let parse = |sector: u32, len: u32| {
+            let mut s = [0u8; SECTOR];
+            s[..16].copy_from_slice(SLOT_LOCATOR);
+            s[16..20].copy_from_slice(&sector.to_le_bytes());
+            s[20..24].copy_from_slice(&len.to_le_bytes());
+            slot_menu(&s, 100 * SECTOR as u64)
+        };
+        assert_eq!(parse(40, 1000), Some(40 * 512..40 * 512 + 1000));
+        assert_eq!(parse(98, 1024), Some(98 * 512..100 * 512));
+        assert_eq!(parse(0, 0), Some(0..0));
+        for (sector, len) in [(98, 1025), (31, 10), (0, 10), (40, 0), (u32::MAX, u32::MAX)] {
+            assert_eq!(parse(sector, len), None);
+        }
+        assert_eq!(slot_menu(&[0; SECTOR], 1 << 20), None);
+        assert_eq!(slot_menu(SLOT_LOCATOR, 1 << 20), None);
     }
 
     #[test]

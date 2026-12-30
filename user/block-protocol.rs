@@ -65,11 +65,14 @@ pub const DISCARD: u32 = 5;
 /// `RECORDS_MAX` records of `RECORD` bytes (`R_*` offsets).
 pub const DESCRIBE: u32 = 6;
 /// Install mode only (the driver's `install` argument, docs/INSTALLER.md): `u64` sectors, the
-/// disk size the user confirmed. Overwrites the partition table with zeros and flushes. Only
-/// after it may `OPEN` (with a `PART_*` payload) serve one of the mode A layout's partitions.
+/// disk size the user confirmed, and optionally `u64` the last sector that Toren may use (else it
+/// gets the whole disk). Overwrites the partition table with zeros and flushes. Only after it, or
+/// after `PLACE`, may `OPEN` (with a `PART_*` payload) serve one of the new partitions.
 pub const ERASE: u32 = 7;
 /// Install mode, after `ERASE`: write the new GPT with the EFI system partition, the Toren
-/// partition and the two system slots, flush, and check that it reads back. Update mode, only
+/// partition and the two system slots, flush, and check that it reads back. After `PLACE`: add
+/// those four to the table that is there. Without either, when `SPACE` says `SPACE_FINISH`: finish
+/// the table that a cut-off installation left. Update mode, only
 /// with `UPDATE_CONVERT`: convert the old layout's table to one with two slots, without changing
 /// the Toren partition's entry. Empty payload and reply.
 pub const TABLE: u32 = 8;
@@ -91,6 +94,35 @@ pub const CONF_GET: u32 = 12;
 /// Boot settings endpoint: set one. Payload: `key=value`, the value 1 to 8 lower case letters and digits. Empty
 /// reply, when it is on the disk. `ERR_DENIED` when the file is not as the installer writes it.
 pub const CONF_SET: u32 = 13;
+/// Install mode: is there room beside the partitions on the disk? Empty payload; nothing is written.
+/// Reply: `SPACE_REPLY` bytes, `u32` one of `SPACE_*`; with `SPACE_ROOM` also `u32` checksum of the
+/// partition table, `u64` first and `u64` last sector of the largest free space (1 MiB aligned), and
+/// four `u32` partition numbers that the new partitions will get: start partition, Toren partition,
+/// slot A, slot B.
+pub const SPACE: u32 = 14;
+/// Install mode: install beside what is there (docs/INSTALLER.md, mode B), from the free space's
+/// first sector to the `u64` last one, on the disk whose table still has the `u32` checksum that
+/// `SPACE` gave; then `u32` 0. No partition table entry changes before `TABLE`. If an earlier
+/// installation was cut off while it wrote the table's second copy, that copy is first made like the
+/// valid one. Empty reply. `ERR_RANGE` when the table changed or the space is too small.
+pub const PLACE: u32 = 15;
+/// Slot endpoint, after `OPEN`: the number of the start partition, which the menu of the system in the
+/// slot names. Empty payload. Reply: `u32`.
+pub const START: u32 = 16;
+pub const SPACE_REPLY: usize = 40;
+pub const SPACE_ROOM: u32 = 0;
+/// No partition table that can be added to: none, or an MBR.
+pub const SPACE_NO_GPT: u32 = 1;
+/// The table is damaged, or not where it is usually.
+pub const SPACE_NOT_INTACT: u32 = 2;
+/// Toren is on the disk already.
+pub const SPACE_INSTALLED: u32 = 3;
+/// The table has no places left.
+pub const SPACE_FULL: u32 = 4;
+pub const SPACE_SMALL: u32 = 5;
+/// An earlier installation beside another system was complete but for the table's first copy:
+/// `TABLE` finishes it.
+pub const SPACE_FINISH: u32 = 6;
 /// `OPEN` payload in install mode: which new partition to serve. Another `OPEN` replaces it.
 /// Also in update mode (`part-server`'s `update` argument, ADR-0058), on a disk with exactly one
 /// of the installer's layouts: the EFI system partition, the Toren partition read-only, and the
