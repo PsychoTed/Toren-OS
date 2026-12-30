@@ -80,6 +80,8 @@ struct Memory {
     /// Changes that are left before the disk fails.
     changes: Option<usize>,
     free: u64,
+    /// Given back, and not free yet.
+    waits: u64,
     /// Files that a program has.
     used: Option<Node>,
     /// The user's.
@@ -94,6 +96,7 @@ impl Memory {
             known: VecDeque::new(),
             changes: None,
             free: 1 << 40,
+            waits: 0,
             used: None,
             language: "en",
         }
@@ -272,6 +275,12 @@ impl Disk for &mut Memory {
 
     fn free(&mut self) -> Result<u64> {
         Ok(self.free)
+    }
+
+    fn make_room(&mut self) -> Result<bool> {
+        let part = self.waits.min(SPARE);
+        (self.free, self.waits) = (self.free + part, self.waits - part);
+        Ok(self.waits > 0)
     }
 }
 
@@ -761,6 +770,18 @@ fn a_full_disk_is_seen_before() {
     });
     assert!(matches!(result, Err(Error::NoSpace(1..))));
     assert_eq!(asked.len(), 3);
+}
+
+/// Another app was removed a moment ago.
+#[test]
+fn room_that_was_just_given_back_is_used() {
+    for (waits, fits) in [(SPARE / 1024, false), (3 * SPARE, true)] {
+        let mut disk = Memory::new();
+        (disk.free, disk.waits) = (0, waits);
+        let result = install(&mut disk, HELLO);
+        assert_eq!(result.is_ok(), fits, "{result:?}");
+        assert_eq!(matches!(result, Err(Error::NoSpace(1..))), !fits);
+    }
 }
 
 #[test]

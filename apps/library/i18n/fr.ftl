@@ -89,5 +89,6 @@ not-there = Flathub n’a plus cette application. Actualisez la liste.
 is-not-installed = L’application n’est pas installée.
 terminal-busy = Le terminal installe quelque chose. Réessayez quand il aura fini.
 no-space = Le disque est plein : il manque { $mb } Mo.
+disk-full = Le disque s’est rempli avant que tout soit installé.
 no-memory = Mémoire insuffisante. Fermez quelques programmes et réessayez.
 disk-trouble = Les fichiers n’ont pas pu être écrits (erreur { $code }).

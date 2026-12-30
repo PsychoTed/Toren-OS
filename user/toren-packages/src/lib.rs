@@ -137,7 +137,12 @@ pub trait Disk {
     /// Returns when everything until now is on the disk.
     fn save(&mut self) -> Result<()>;
     fn free(&mut self) -> Result<u64>;
+    /// One step towards that what was removed is free. Whether there is more to do.
+    fn make_room(&mut self) -> Result<bool>;
 }
+
+/// There may be more to do as long as somebody else changes something.
+const ROOM_STEPS: u32 = 1000;
 
 /// What the user can be shown while it goes on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -221,9 +226,16 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
         let needed = missing.iter().map(|(app, _)| app.installed);
         let needed = needed.chain(extensions.iter().map(|(_, new)| new.installed));
         let needed = needed.fold(self.spare, u64::saturating_add);
-        let free = self.disk.free()?;
-        if !(missing.is_empty() && extensions.is_empty()) && needed > free {
-            return Err(Error::NoSpace(needed.saturating_sub(free)));
+        if !(missing.is_empty() && extensions.is_empty()) {
+            let mut free = self.disk.free()?;
+            let mut steps = 0..ROOM_STEPS;
+            while needed > free {
+                let more = steps.next().is_some() && self.disk.make_room()?;
+                free = self.disk.free()?;
+                if !more && needed > free {
+                    return Err(Error::NoSpace(needed.saturating_sub(free)));
+                }
+            }
         }
         if missing.iter().any(|(_, place)| *place == app_place) {
             let (checksum, verified) = self.list(&index, VERIFIED)?;

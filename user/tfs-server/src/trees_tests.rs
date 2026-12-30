@@ -8,9 +8,9 @@ use crate::protocol::{
     ERR_BUSY, ERR_DENIED, ERR_GRANTS_FULL, ERR_LOST, ERR_MALFORMED, ERR_REVOKED, GRANT, KIND_FILE,
     MAP_IF_WRITTEN, MAP_OR_COPY, PICKED, PICKED_FILE, RIGHT_READ, RIGHT_WRITE, SHARED_BYTES,
     TREE_ADD_NAME, TREE_CLOSE_DOOR, TREE_CREATE, TREE_CREATE_LINK, TREE_DOOR, TREE_DOOR_FILE,
-    TREE_HOLD, TREE_IN_USE, TREE_LIST, TREE_LOOKUP, TREE_MAP, TREE_MODIFIED, TREE_PAGES,
-    TREE_PERMISSIONS, TREE_PICKS, TREE_READ, TREE_READ_SHARED, TREE_RELEASE, TREE_REMOVE,
-    TREE_RENAME, TREE_SIZE, TREE_SPACE, TREE_STAT, TREE_SYNC, TREE_WALK, TREE_WRITE,
+    TREE_HOLD, TREE_IN_USE, TREE_LIST, TREE_LOOKUP, TREE_MAKE_ROOM, TREE_MAP, TREE_MODIFIED,
+    TREE_PAGES, TREE_PERMISSIONS, TREE_PICKS, TREE_READ, TREE_READ_SHARED, TREE_RELEASE,
+    TREE_REMOVE, TREE_RENAME, TREE_SIZE, TREE_SPACE, TREE_STAT, TREE_SYNC, TREE_WALK, TREE_WRITE,
 };
 use crate::service::doors::{MAX_DOOR_FILES, MAX_DOORS};
 use crate::service::kept::Lent;
@@ -2137,6 +2137,7 @@ fn a_picked_file_gets_no_other_name() {
     let about_none = [
         TREE_SYNC,
         TREE_SPACE,
+        TREE_MAKE_ROOM,
         TREE_DOOR,
         TREE_CLOSE_DOOR,
         TREE_PICKS,
@@ -2419,6 +2420,49 @@ fn what_is_left_of_a_large_file_is_removed_after_a_crash() {
 }
 
 /// A removal that was not saved has not happened, also not in part.
+/// The room of what was removed is there again without anybody changing anything more, both when a client asks for it and when
+/// the service does it in its own time.
+#[test]
+fn removed_files_give_their_room_back() {
+    for asks in [true, false] {
+        let mut service = Service::new(32_768, [7; 32], 1).unwrap();
+        let make = |fs: &mut Fs<_>, vol, dir, name: &[u8]| fs.mkdir(vol, dir, name).map(drop);
+        service.mutate(b"/linux", make).unwrap();
+        let shared = Rc::new(RefCell::new((service, 5)));
+        let mut files = open(&shared, 0);
+        let empty = files.space().1;
+        let root = files.root();
+        let file = files.create(root, b"large", Kind::File, 0o644).unwrap();
+        // It cannot be compressed.
+        let mut seed = 1_u64;
+        let mut part = vec![0; 64 << 10];
+        for at in 0..1200 {
+            for eight in part.as_chunks_mut::<8>().0 {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                *eight = (seed ^ seed >> 29).to_le_bytes();
+            }
+            files.write_file(file, at * (64 << 10), &part).unwrap();
+        }
+        assert!(files.space().1 < empty / 2);
+        files.remove(root, b"large").unwrap();
+        if asks {
+            let steps = (0..100).take_while(|_| {
+                let (op, more) = request(&shared, 0, TREE_MAKE_ROOM, &[]);
+                assert_eq!(op, TREE_MAKE_ROOM);
+                more == [1]
+            });
+            assert!((30..50).contains(&steps.count()));
+        } else {
+            let service = &mut shared.borrow_mut().0;
+            service.save().unwrap();
+            assert!(service.more_to_remove());
+            steps(service);
+            assert!(!service.more_to_remove());
+        }
+        assert!(files.space().1 > empty / 10 * 9, "{asks}");
+    }
+}
+
 #[test]
 fn a_removal_that_fails_takes_nothing() {
     let shared = with_large_file();

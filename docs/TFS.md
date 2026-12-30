@@ -49,7 +49,10 @@ transaction. The sum of quotas may exceed the pool (overbooking, as in ZFS); a *
 what guarantees a volume its space. The pool keeps a **reserve** (1/32 of the data region, at least
 64 blocks) that only removals may use, because a copy-on-write removal writes new nodes before the
 old ones are freed and freed blocks wait 32 transactions: without it a full pool could not even
-delete.
+delete. When at least 16 MiB wait, and more than a quarter of what is free, `tfs-server` makes those
+transactions itself as soon as nothing else is to be saved, so that a removed app gives its room back
+within seconds and not after 32 later changes. The older states can then no longer be mounted, as after
+any 32 saves.
 * **Snapshot policy** (John, 2026-12-10; policy layer above the format, not built yet): no fixed
 number of snapshots in the format. Default retention 24 hourly, 7 daily and 4 weekly; when space
 is tight the oldest automatic snapshots are removed first. The user can change all of it.

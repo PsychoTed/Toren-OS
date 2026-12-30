@@ -89,5 +89,6 @@ not-there = Flathub hat diese App nicht mehr. Aktualisieren Sie die Liste.
 is-not-installed = Die App ist nicht installiert.
 terminal-busy = Das Terminal installiert gerade etwas. Versuchen Sie es danach noch einmal.
 no-space = Die Festplatte ist voll: Es fehlen { $mb } MB.
+disk-full = Der Datenträger wurde voll, bevor alles installiert war.
 no-memory = Der Arbeitsspeicher reicht nicht aus. Schließen Sie einige Programme und versuchen Sie es noch einmal.
 disk-trouble = Die Dateien konnten nicht geschrieben werden (Fehler { $code }).

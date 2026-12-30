@@ -25,8 +25,9 @@ use crate::protocol::{
     ERR_NO_SPACE, ERR_NOT_A_DIRECTORY, ERR_NOT_FOUND, FAILURE, KIND_DIR, KIND_FILE, KIND_LINK,
     KIND_SOCKET, META_SIZE, NO_PERMISSIONS, TREE_ADD_NAME, TREE_CLOSE_DOOR, TREE_CREATE,
     TREE_CREATE_LINK, TREE_DOOR_FILE, TREE_HOLD, TREE_IN_USE, TREE_LIST, TREE_LOOKUP,
-    TREE_MODIFIED, TREE_PERMISSIONS, TREE_PICKS, TREE_READ, TREE_READ_LINK, TREE_RELEASE,
-    TREE_REMOVE, TREE_RENAME, TREE_SIZE, TREE_SPACE, TREE_STAT, TREE_SYNC, TREE_WALK, TREE_WRITE,
+    TREE_MAKE_ROOM, TREE_MODIFIED, TREE_PERMISSIONS, TREE_PICKS, TREE_READ, TREE_READ_LINK,
+    TREE_RELEASE, TREE_REMOVE, TREE_RENAME, TREE_SIZE, TREE_SPACE, TREE_STAT, TREE_SYNC, TREE_WALK,
+    TREE_WRITE,
 };
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
@@ -76,6 +77,9 @@ struct Waiting {
     /// The usual one, unless all are of the package service.
     limit: Limit,
 }
+
+/// So many blocks that wait to be free are worth saves of their own ([`Service::wants_room`]).
+const MUCH_ROOM: u64 = (16 << 20) / BLOCK_SIZE as u64;
 
 /// How much of the files' content one transaction takes away (TFS-029). It remembers every block that it frees,
 /// so without a limit the memory would grow with the files. A larger file is removed in steps
@@ -554,10 +558,37 @@ impl<D: BlockDevice> Service<D> {
     #[allow(dead_code)] // the installer removes nothing
     pub fn more_to_remove(&mut self) -> bool {
         core::mem::take(&mut self.trees.more_to_remove) && !self.trees.removing.is_empty()
+            || self.trees.waiting.is_none() && self.wants_room()
+    }
+
+    /// Whether a large part of the room that is left was given back and is not free yet. What a save gives back stays as it is
+    /// until every older state that a mount could choose is overwritten, `DEFER_TXGS` saves later. Without other changes those
+    /// saves never come, and the disk stays full after an app was removed.
+    fn wants_room(&mut self) -> bool {
+        self.fs().is_ok_and(|(fs, _)| {
+            let space = fs.tree().space();
+            let waits = space.pending_blocks();
+            waits >= MUCH_ROOM && waits > space.free_blocks().saturating_sub(fs.pool_reserve()) / 4
+        })
+    }
+
+    /// One step towards that all room that was given back is free. Whether there is more to do.
+    fn make_room(&mut self) -> Result<bool, Code> {
+        self.save()?;
+        if !self.trees.removing.is_empty() {
+            self.remove_step();
+            return Ok(true);
+        }
+        let waits = |service: &mut Self| Ok(service.fs()?.0.tree().space().pending_blocks() > 0);
+        // A save without changes gives nothing back itself, so this ends.
+        Ok(waits(self)? && self.finish(Ok(())).and_then(|_| waits(self))?)
     }
 
     /// Remove the next part of the files that are gone, in a transaction of its own. Whether there is more.
     pub fn remove_step(&mut self) -> bool {
+        if self.trees.removing.is_empty() && self.wants_room() {
+            return self.make_room().is_ok() && self.wants_room();
+        }
         // What waits is saved first: it must not be lost if this fails.
         if self.trees.removing.is_empty() || self.commit_waiting().is_err() {
             self.trees.removing.clear();
@@ -571,7 +602,7 @@ impl<D: BlockDevice> Service<D> {
             // Nothing is wrong but the room that they take. The next mount tries again.
             self.trees.removing.clear();
         }
-        !self.trees.removing.is_empty()
+        !self.trees.removing.is_empty() || self.wants_room()
     }
 
     fn remove_some(&mut self, most: u64) -> Result<(), Code> {
@@ -811,6 +842,11 @@ impl<D: BlockDevice> Service<D> {
                 ];
                 let [all, free] = blocks.map(|n| (n * BLOCK_SIZE as u64).to_le_bytes());
                 return put(out, 0, &all).and_then(|at| put(out, at, &free));
+            }
+            TREE_MAKE_ROOM => {
+                fields.end()?;
+                let more = self.make_room()?;
+                return put(out, 0, &[u8::from(more)]);
             }
             TREE_IN_USE => {
                 let folder = known(fields.u64()?)?;
