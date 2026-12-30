@@ -298,6 +298,19 @@ fn passed_on(server: SocketAddr, listener: &TcpListener) -> io::Result<()> {
     stream.read_to_string(&mut heard)?;
     println!("{heard}: {}", wait(pid));
 
+    // One that is received without a network does not come on Toren: a program could send it to itself, and lock itself in.
+    let (here, there) = UnixStream::pair()?;
+    let fd = call(SOCKET, [2, 1, 0, 0, 0, 0]);
+    hand_over(SENDMSG, here.as_raw_fd() as usize, fd as u32);
+    // SAFETY: as above.
+    drop(unsafe { OwnedFd::from_raw_fd(fd as i32) });
+    let pid = call(CLONE, [NEWUSER | NEWNET | SIGCHLD, 0, 0, 0, 0, 0]);
+    if pid == 0 {
+        let fd = hand_over(RECVMSG, there.as_raw_fd() as usize, u32::MAX);
+        exit(i32::from(fd != u32::MAX));
+    }
+    println!("came without a network: {}", wait(pid));
+
     // One that nobody receives goes with the socket that it is in.
     let stream = TcpStream::connect(server)?;
     let (mut other, _) = listener.accept()?;

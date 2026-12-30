@@ -605,7 +605,7 @@ Known differences from Linux:
   console to pass on. Any use of the others but closing them gives `EOPNOTSUPP`. Options and time limits that one process sets
   later are not seen by the other. That goes for a socket that came with `SCM_RIGHTS` too, where the options of the sender at that moment
   come along. The host's service has the socket while it is on its way, at most 64 at a time (`EOPNOTSUPP`). A program with
-  its own sandbox ([namespaces](#namespaces-and-capabilities)) cannot send one.
+  its own sandbox ([namespaces](#namespaces-and-capabilities)) can neither send nor receive one: the message comes without it (`MSG_CTRUNC`).
 * `SO_KEEPALIVE`, `SO_LINGER` and `TCP_CORK` are accepted and do nothing.
 * A UDP socket hears only the latest 16 machines and ports that it has sent to, and loses what does not fit in 64 KiB.
 * All programs of one command have 32 sockets on the network together, and 128 others.

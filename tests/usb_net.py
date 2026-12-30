@@ -56,6 +56,7 @@ to itself: hello
 much: all of it
 the copy: 0
 passed on: 0
+came without a network: 0
 on its way: Err(WouldBlock), Some(0)
 nobody there: Err(ConnectionRefused)
 toren:/>"""

@@ -790,10 +790,12 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
         Some(sent)
     }
 
-    /// Whether `process` may have it: it holds one that came to it.
+    /// Whether `process` may have it: it holds one that came to it. Not if it is confined or in another namespace for the
+    /// network: it could have sent the socket itself before it gave the network up.
     pub fn has_sent(&self, process: u32, sent: SentSocket) -> bool {
-        let own = self.processes.get(&process);
-        own.is_some_and(|own| own.has(Hold::Sent(sent)).is_ok())
+        self.processes.get(&process).is_some_and(|own| {
+            own.confined.is_none() && own.network == 0 && own.has(Hold::Sent(sent)).is_ok()
+        })
     }
 
     /// Those that nobody holds any more, since the last call.

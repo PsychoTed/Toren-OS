@@ -2706,13 +2706,15 @@ fn sockets_of_the_network_on_their_way() {
     group().process_ended(process);
     assert_eq!(group().sent_gone(), [sent]);
 
-    // Not all of them at once, and none from a process that is confined.
-    let all: Vec<_> = core::iter::from_fn(|| group().new_sent(0)).collect();
+    // Not all of them at once.
+    let mut all: Vec<_> = core::iter::from_fn(|| group().new_sent(0)).collect();
     assert_eq!(all.len(), super::MAX_SENT);
-    parent.hold_sent(all[0], false);
+    // A process that is confined can send none, and get none, also not the one that it sent to itself before.
+    parent.hold_sent(all.remove(0), false);
     parent.confine(Vec::new());
     parent.flush();
     assert_eq!(group().new_sent(0), None);
+    assert!(all.iter().all(|sent| !group().has_sent(0, *sent)));
 }
 
 /// Two programs with a disk that has a file, and `/run` with a file that the first has made.

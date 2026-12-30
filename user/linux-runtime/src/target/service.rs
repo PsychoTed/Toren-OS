@@ -519,10 +519,10 @@ impl Service {
             }
             RECEIVE_SOCKET => {
                 let number = u64::from_le_bytes(payload.try_into().ok()?);
-                if !self.group.has_sent(process, number) {
-                    return None;
+                // Without it, the message comes as one that is cut short.
+                if self.group.has_sent(process, number) {
+                    answer.caps[0] = self.sockets.remove(&number);
                 }
-                answer.caps[0] = self.sockets.remove(&number);
             }
             _ => return None,
         }
