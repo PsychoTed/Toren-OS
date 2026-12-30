@@ -22,8 +22,29 @@ pub const ONE_THREAD_WORKS: u32 = 1 << 13;
 pub const THREADS_KNOWN: u32 = 1 << 14;
 pub const THREADS_LEAK: u32 = 1 << 15;
 pub const HAS_BARRIER: u32 = 1 << 17;
+/// What holds now, if two threads of a core work: never two programs on one core, or only those that locked themselves in.
+pub const KEPT_APART: u32 = 1 << 16;
+pub const GUARDED: u32 = 1 << 20;
+pub const BARRIER_USED: u32 = 1 << 18;
 /// This kernel can keep two programs off the same core, whether or not it does so now.
 pub const CAN_KEEP_APART: u32 = 1 << 19;
+
+/// Whether the kernel, which says `facts`, already does what is `saved` about the threads and the barrier.
+pub fn holds(saved: Protections, facts: u32) -> bool {
+    let has = |bits| facts & bits != 0;
+    let now = if has(ONE_THREAD_WORKS) {
+        Threads::One
+    } else if has(KEPT_APART) {
+        Threads::Apart
+    } else if has(GUARDED) {
+        Threads::Guard
+    } else {
+        Threads::Shared
+    };
+    let threads = !has(BOTH_THREADS_WORK | ONE_THREAD_WORKS) || now == saved.threads;
+    let barrier = !has(HAS_BARRIER) || has(BARRIER_USED) == (saved.barrier == Barrier::On);
+    threads && barrier
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Level {

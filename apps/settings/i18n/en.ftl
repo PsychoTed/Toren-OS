@@ -146,8 +146,8 @@ security-missing-hint = What Toren does not stop today
 security-back = Back
 security-undo = Undo
 security-save = Save
-security-weaker = This is less protection. It needs your approval behind Ctrl+Alt+Del, and applies from the next start.
-security-stronger = This is more protection. It applies from the next start.
+security-weaker = This is less protection. It needs your approval behind Ctrl+Alt+Del.
+security-stronger = This is more protection.
 security-not-installed = Toren was not started from a disk that it is installed on, so choices cannot be saved here. Toren uses the recommended level.
 # Two threads in one processor core. Four buttons in a row.
 threads = Two threads in one core
@@ -183,7 +183,9 @@ missing-threads = Two threads in one core
 missing-threads-hint = On processors with two threads in each core, a program may find out what another does on the same core.
 
 # For the pages Security and Network.
-protection-saved = Saved. It applies from the next start.
+protection-saved = Saved. It applies now.
+protection-saved-cards = Saved. The choice of network cards applies from the next start, the others now.
+protection-saved-later = Saved. It applies from the next start.
 protection-asks = Press Ctrl+Alt+Del and allow it there within two minutes. Until then nothing changes.
 protection-not-allowed = It was not allowed in time, or something else was asked for. Nothing was changed.
 protection-not-saved = The choice could not be saved. Try again.
