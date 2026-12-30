@@ -302,6 +302,22 @@ pub(crate) fn after_guest() {
     }
 }
 
+/// What a guarded system call does more than another one, in and out, whatever is chosen: to measure what a program loses by it, also after
+/// the call. Nothing on a CPU without.
+#[cfg(feature = "selftest")]
+pub fn test_guarded_call() {
+    let way = cpu::way_in();
+    if way == cpu::ENTRY_OPEN {
+        return;
+    }
+    crate::sync::without_interrupts(|| {
+        cpu::restrict_branches(way);
+        if !this_cpu().guards_entry() {
+            cpu::free_branches(way);
+        }
+    });
+}
+
 /// Whether this CPU guards each entry now.
 #[cfg(feature = "selftest")]
 pub fn guards_entry() -> bool {

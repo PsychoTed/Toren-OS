@@ -125,6 +125,43 @@ fn report(what: &str, kind: &str, runs: &mut [[u64; REPEATS]; 3]) {
     ));
 }
 
+/// What a program loses that calls the kernel after each piece of work: its own branches must be learned anew after the barrier, which an
+/// empty call does not show. The same numbers are sorted each time, so that there is something to learn. In nanoseconds for one piece,
+/// without and with the guard.
+fn work_between_calls() {
+    let mut numbers = alloc::vec![0u64; WORDS];
+    let mut x = 1u64;
+    for w in &mut numbers {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *w = x;
+    }
+    let mut words = numbers.clone();
+    for size in [64, 256, 1024, WORDS] {
+        let mut best = [u64::MAX; 2];
+        for _ in 0..REPEATS {
+            for (guarded, best) in best.iter_mut().enumerate() {
+                let start = crate::arch::monotonic_ns();
+                let mut pieces = 0;
+                while crate::arch::monotonic_ns() - start < 50_000_000 {
+                    for _ in 0..8 {
+                        words[..size].copy_from_slice(&numbers[..size]);
+                        words[..size].sort_unstable();
+                        core::hint::black_box(&mut words);
+                        if guarded == 1 {
+                            smp::test_guarded_call();
+                        }
+                    }
+                    pieces += 8;
+                }
+                *best = (*best).min((crate::arch::monotonic_ns() - start) / pieces);
+            }
+        }
+        line(format_args!("protection_speed work between calls: {} ns without, {} ns guarded", best[0], best[1]));
+    }
+}
+
 /// What the kernel's protection against Spectre v2 at each entry (IBRS) and the clearing of buffers (`VERW`) cost, where this CPU has them.
 fn protections() -> bool {
     use crate::arch::{Buffers, KernelBranches, cpu};
@@ -136,6 +173,7 @@ fn protections() -> bool {
         "protection_speed kernel_branches={:?} buffers={:?} microcode={:#x} barrier={:?}",
         security.branches, security.buffers, cpu::microcode(), smp::ibpb_cost()
     ));
+    line(format_args!("cpu_clock steady={} behind={} lfence_before_now={:?}", cpu::has_invariant_tsc(), crate::arch::cores_behind(), cpu::lfence_state()));
     let chosen = smp::branches();
     let mut done = true;
     for repeat in 1..=2 {
@@ -153,6 +191,9 @@ fn protections() -> bool {
             line(format_args!("protection_speed {repeat} {name}: empty call {call:?} cycles, calls (mean, best us): same CPU {same:?}, next CPU {other:?}"));
             done &= call.is_some() && same.is_some();
         }
+    }
+    if guarded {
+        work_between_calls();
     }
     smp::test_clearing(true);
     done & smp::set_branches(chosen)

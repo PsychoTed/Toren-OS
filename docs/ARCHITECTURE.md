@@ -440,7 +440,8 @@ An empty system call on John's Ryzen computers, in cycles, with `test=core_threa
 | Ryzen 7 3700X (Zen 2, microcode 0x08701035) | 227 / 227 | has none | not needed | |
 
 On the 5700X3D both together add about 0.25 µs to a call from a Linux or Windows program, and `VERW` alone about 0.17 µs to one from Toren's own. A message there and back takes 7 µs on one CPU without them and 8 µs with both.
-Real programs have not been measured there. In the test of the core's two threads, one thread per core kept 51 to 97 % of the speed on the 5700X3D and 53 to 99 % on the 3700X, depending on the work.
+On the 3700X the barrier takes an empty system call from a Linux or Windows program from 225 to 1891 cycles, and a message there and back from 8 µs to 9 or 10 (the hardware test on 2026-12-30, two rounds). Toren's own programs stay at 225.
+Real programs have not been measured on either. In the test of the core's two threads, one thread per core kept 51 to 97 % of the speed on the 5700X3D and 53 to 99 % on the 3700X, depending on the work.
 
 ### The two threads of a core (SMT, DOS-267)
 

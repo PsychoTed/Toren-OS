@@ -92,7 +92,7 @@ fi
 # The release cases boot the shipped kernel with the same checks minus the
 # self-tests; its idle RAM and per-thread cost are what the budget measures.
 # The shards of CI deal the cases out in turn: a new line in the middle moves every case after it to
-# another shard. Keep the longest case, `update-file`, out of the shard that also runs Secure Boot
+# another shard, so new ones go last. Keep the longest case, `update-file`, out of the shard that also runs Secure Boot
 # (.github/workflows/test.yml).
 CASES="
 selftest-bios            bios max     4 selftest        selftest
