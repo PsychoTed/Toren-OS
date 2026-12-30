@@ -49,7 +49,10 @@ transaction. The sum of quotas may exceed the pool (overbooking, as in ZFS); a *
 what guarantees a volume its space. The pool keeps a **reserve** (1/32 of the data region, at least
 64 blocks) that only removals may use, because a copy-on-write removal writes new nodes before the
 old ones are freed and freed blocks wait 32 transactions: without it a full pool could not even
-delete.
+delete. When at least 16 MiB wait, and more than a quarter of what is free, `tfs-server` makes those
+transactions itself as soon as nothing else is to be saved, so that a removed app gives its room back
+within seconds and not after 32 later changes. The older states can then no longer be mounted, as after
+any 32 saves.
 * **Snapshot policy** (John, 2026-12-10; policy layer above the format, not built yet): no fixed
 number of snapshots in the format. Default retention 24 hourly, 7 daily and 4 weekly; when space
 is tight the oldest automatic snapshots are removed first. The user can change all of it.
@@ -540,7 +543,7 @@ frozen.
 
   Pointers in the superblock can save at most 2 of these per transaction (10 to 18 %), and cost a format change and a limit on
   volumes and snapshots. Sharing a transaction saves 50 to 87 % already at 8 changes, without a new format, and tfs-server does
-  that for Linux programs and for apps that are installed (at most a second or 4 MiB, with 4 KiB counted for each request). Not measured: a real SSD. John 2026-12-26: a change of
+  that for Linux programs and for apps that are installed (at most a second or 4 MiB, with 4 KiB counted for each request; what the package service does in `/apps` may wait for 10 seconds or 16 MiB, for what is left of an app that was not installed to its end is removed anyway). Not measured: a real SSD. John 2026-12-26: a change of
   the format waits; decide before it is frozen.
 * **TFS-017 (fixed): bounded reads.** `Fs::read_into` fills a buffer the caller provides and
 returns the count; `Fs::read` is a wrapper that allocates only up to the end of the file. Stored

@@ -12,8 +12,8 @@ use crate::protocol::{
     ERR_DENIED, ERR_EXISTS, ERR_GRANTS_FULL, ERR_INTERNAL, ERR_IS_A_DIRECTORY, ERR_LOST,
     ERR_MALFORMED, ERR_NOT_FOUND, ERR_REVOKED, KIND_DIR, KIND_FILE, PICKED, RIGHT_WRITE,
     TREE_ADD_NAME, TREE_CLOSE_DOOR, TREE_DOOR, TREE_DOOR_FILE, TREE_HOLD, TREE_LIST, TREE_LOOKUP,
-    TREE_MAP, TREE_MODIFIED, TREE_PAGES, TREE_PICKS, TREE_READ, TREE_READ_SHARED, TREE_RELEASE,
-    TREE_RENAME, TREE_SIZE, TREE_SPACE, TREE_STAT, TREE_SYNC, TREE_WALK, TREE_WRITE,
+    TREE_MAKE_ROOM, TREE_MAP, TREE_MODIFIED, TREE_PAGES, TREE_PICKS, TREE_READ, TREE_READ_SHARED,
+    TREE_RELEASE, TREE_RENAME, TREE_SIZE, TREE_SPACE, TREE_STAT, TREE_SYNC, TREE_WALK, TREE_WRITE,
 };
 use alloc::collections::BTreeMap;
 use alloc::string::ToString;
@@ -134,7 +134,8 @@ impl<D: BlockDevice> Service<D> {
         let second = number(8).unwrap_or(0);
         let node = match op {
             // They are about no file, or give something back.
-            TREE_SYNC | TREE_SPACE | TREE_DOOR | TREE_CLOSE_DOOR | TREE_PICKS | TREE_RELEASE => {
+            TREE_SYNC | TREE_SPACE | TREE_MAKE_ROOM | TREE_DOOR | TREE_CLOSE_DOOR | TREE_PICKS
+            | TREE_RELEASE => {
                 return Ok(());
             }
             TREE_DOOR_FILE => second,

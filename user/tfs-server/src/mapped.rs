@@ -9,7 +9,6 @@
 //! The memory is the server's, so a client that ends takes nothing from the others. It lives until no
 //! client holds the file ([`Service::let_go`]).
 
-use super::trees::SAVE_AFTER_BYTES;
 use super::{Code, Service, code};
 use crate::protocol::{
     ERR_GRANTS_FULL, ERR_INTERNAL, ERR_IS_A_DIRECTORY, ERR_LOST, ERR_MALFORMED, MAP_IF_WRITTEN,
@@ -201,7 +200,7 @@ impl<D: BlockDevice> Service<D> {
         if let Err(e) = written {
             return Err(self.failed(e));
         }
-        if self.trees.wait(0, bytes) >= SAVE_AFTER_BYTES {
+        if self.trees.wait(0, bytes) {
             self.commit_waiting()?;
         }
         Ok(())

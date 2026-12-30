@@ -83,7 +83,7 @@ fn make(
                 println!("app-bundle: {name}, {} MB", bytes.div_ceil(1_000_000));
             }
             Progress::EndOfLife { name, why } => println!("app-bundle: WARNING {name}: {why}"),
-            Progress::Publisher { .. } | Progress::Fetched(_) => {}
+            Progress::Publisher { .. } | Progress::Done(_) => {}
         })?;
     }
     let files = packages.server.files;

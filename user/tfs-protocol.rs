@@ -307,6 +307,9 @@ pub const PICKED: &[u8] = b"picked";
 /// is not a folder. Reply: the `META` of `folder` and of each that is there, fewer if they do not fit or something else goes
 /// wrong with the next, and one byte 0 at the end if nothing has the next name.
 pub const TREE_WALK: u32 = 66;
+/// Empty: one step towards that all room that was given back is free. TFS keeps the room of what was removed until
+/// some more saves are done. Reply: `u8`, 1 while there is more to do.
+pub const TREE_MAKE_ROOM: u32 = 67;
 /// The program is as well served with a copy of the file, so the last places are kept for others.
 pub const MAP_OR_COPY: u8 = 2;
 /// Without such a client: `ERR_GRANTS_FULL`, and a copy is as good.
