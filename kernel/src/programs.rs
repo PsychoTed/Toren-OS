@@ -1472,6 +1472,21 @@ pub fn test_user_protection() -> bool {
             ok = false;
         }
     }
+    // No guest runs here that would have to start again (`driver_vm_cards` has one).
+    #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+    {
+        use core::sync::atomic::Ordering::Relaxed;
+        let only = &crate::arch::pci::ONLY_SHIELDED;
+        let chosen = only.load(Relaxed);
+        for (args, want) in [("protection 3 1", true), ("protection 3 2", false)] {
+            let status = run(args, rights::SEND);
+            if status != Some(Exited(crate::syscall::OK as u32)) || only.load(Relaxed) != want {
+                crate::test::line(format_args!("user_protection {args:?} {status:?}"));
+                ok = false;
+            }
+        }
+        only.store(chosen, Relaxed);
+    }
     // Every call that the program tries is refused then, so it ends at the first.
     let before = now();
     let mut status = None;
