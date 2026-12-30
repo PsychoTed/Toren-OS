@@ -41,6 +41,13 @@
 //! and take a busy core at once when they wake. For at most [`URGENT_NS`] of every [`WINDOW_NS`] each: beyond that they
 //! are ordinary threads until the next window, so none of them can take a core from everybody else. Only the kernel makes a thread
 //! urgent. The other classes of ADR-0018 (fixed priorities as a capability, inheritance) do not exist yet.
+//!
+//! **Light threads** have used less than [`LIGHT_NS`] of the last [`WINDOW_NS`]: they mostly wait for something. When one wakes and no core is
+//! idle, it takes the core of a thread that has used more, instead of waiting for that core's next tick. A packet from the network, a key or a
+//! file passes several programs on its way, and one program that computes would else hold up each step for a tick or more.
+//! It is no privilege: every thread is light until it has used its part. One that a tick finds after half a tick without a pause computes, and one
+//! that calls `yield_now` polls, so neither is light for a window: it would be chosen again before the thread that it waits for. And a core gives light threads at most
+//! [`LIGHT_SHARE_NS`] of each window before others, so that many of them together cannot shut out one that computes.
 
 //! **Two threads of one core** (SMT, DOS-267, ADR-0075) share its caches and predictors, so what runs on both at the same time must
 //! belong together, as far as the user has chosen ([`Threads`]). Every thread has a [`Group`]: its process, or itself while it runs a guest. With
@@ -73,6 +80,10 @@ const FREE: u64 = u64::MAX;
 /// more.
 const URGENT_NS: u64 = 10_000_000;
 const WINDOW_NS: u64 = 40_000_000;
+/// A thread that has used less of the window is light. As urgent ones, it is counted when it is switched and at each tick.
+const LIGHT_NS: u64 = 10_000_000;
+/// The most of each window that a core gives to light threads before others.
+const LIGHT_SHARE_NS: u64 = WINDOW_NS / 2;
 const NONE: usize = usize::MAX;
 /// How long a group has a core before another may ask for it: a little less than a tick, so that the first tick after a
 /// change is not too early by a hair.
@@ -180,6 +191,8 @@ struct Thread {
     /// returns at once (no lost wake-up).
     wake_pending: bool,
     urgent: Option<Urgent>,
+    /// What it has used of the processor.
+    used: Used,
     /// Its group when all are kept apart, and whether it keeps it with [`Threads::Guard`] ([`group_of`]).
     group: Group,
     guarded: bool,
@@ -211,6 +224,33 @@ impl Urgent {
     }
 }
 
+/// Time on a processor in the window.
+#[derive(Clone, Copy)]
+struct Used {
+    window: u64,
+    time: u64,
+}
+
+impl Used {
+    const NOTHING: Self = Self { window: 0, time: 0 };
+
+    fn less_than(&self, most: u64, now: u64) -> bool {
+        self.time < most || now.saturating_sub(self.window) >= WINDOW_NS
+    }
+
+    fn add(&mut self, since: u64, now: u64) {
+        if now.saturating_sub(self.window) >= WINDOW_NS {
+            *self = Self { window: now, time: 0 };
+        }
+        self.time += now.saturating_sub(since.max(self.window));
+    }
+
+    /// Not light for a whole window from now.
+    fn fill(&mut self, now: u64) {
+        *self = Self { window: now, time: LIGHT_NS };
+    }
+}
+
 impl Thread {
     fn new(name: &'static str, state: State) -> Thread {
         Thread {
@@ -238,6 +278,7 @@ impl Thread {
             fpu: None,
             wake_pending: false,
             urgent: None,
+            used: Used::NOTHING,
             group: ANYONE,
             guarded: false,
         }
@@ -282,6 +323,12 @@ struct Cpu {
     cursor: usize,
     /// The place of the core's idle thread.
     idle: usize,
+    /// When the time of the current thread was last counted, and when it got the core.
+    since: u64,
+    got: u64,
+    /// What light threads have had here before others, and whether the current one was chosen as such a thread.
+    light: Used,
+    is_light: bool,
 }
 
 struct Global {
@@ -309,7 +356,7 @@ static G: Global = Global {
         next_id: 0,
         switches: 0,
     }),
-    cpus: core::cell::UnsafeCell::new([Cpu { current: NONE, prev: NONE, cursor: 0, idle: NONE }; MAX_CPUS]),
+    cpus: core::cell::UnsafeCell::new([Cpu { current: NONE, prev: NONE, cursor: 0, idle: NONE, since: 0, got: 0, light: Used::NOTHING, is_light: false }; MAX_CPUS]),
     cores: core::cell::UnsafeCell::new([Core { group: ANYONE, since: 0, wanted: None }; MAX_CPUS]),
 };
 static STARTED: AtomicBool = AtomicBool::new(false);
@@ -866,6 +913,9 @@ pub fn yield_now() {
         sync::assert_may_schedule();
         sync::without_interrupts(|| {
             lock();
+            // Whoever polls does not wait, and must not be chosen again before those that it gives way to.
+            let (s, c) = data();
+            s.at(c[arch::cpu_index()].current).used.fill(arch::monotonic_ns());
             schedule_locked();
         });
     }
@@ -1181,18 +1231,30 @@ fn held(s: &Sched, c: &[Cpu; MAX_CPUS], cpu: usize) -> Group {
         .unwrap_or(ANYONE)
 }
 
-/// The core that an urgent thread takes from an ordinary one, when none is idle: the one where it ran last, if it can. This core too: its
-/// interrupt comes when it may be switched.
+/// The core that a thread that wakes takes from another, when none is idle: an urgent one from an ordinary one, a light one from one that is not. The
+/// one where it ran last, if it can. This core too: its interrupt comes when it may be switched.
 fn cpu_to_take(s: &Sched, c: &[Cpu; MAX_CPUS], i: usize) -> Option<usize> {
     let thread = s.live()[i].as_ref()?;
-    if !thread.urgent.is_some_and(|urgent| urgent.may(arch::monotonic_ns())) {
+    let now = arch::monotonic_ns();
+    let urgent = thread.urgent.is_some_and(|urgent| urgent.may(now));
+    if !urgent && !thread.used.less_than(LIGHT_NS, now) {
         return None;
     }
-    let ordinary = |cpu: &usize| {
-        let current = c[*cpu].current;
-        thread.pinned.map_or(!rests(*cpu), |p| p == *cpu) && current != NONE && s.live()[current].as_ref().is_some_and(|t| t.urgent.is_none())
+    let gives_way = |cpu: &Cpu, current: &Thread| {
+        let mut used = current.used;
+        used.add(cpu.since, now);
+        urgent || !used.less_than(LIGHT_NS, now) && cpu.light.less_than(LIGHT_SHARE_NS, now)
     };
-    Some(thread.cpu).filter(ordinary).or_else(|| (0..MAX_CPUS).find(ordinary))
+    let takes = |&cpu: &usize| {
+        let current = c[cpu].current;
+        current != NONE && s.live()[current].as_ref().is_some_and(|t| t.urgent.is_none() && gives_way(&c[cpu], t))
+    };
+    // Every wake with no idle core comes here, so a thread that can run on one core only looks at that one.
+    if thread.pinned.is_some() {
+        return thread.pinned.filter(takes);
+    }
+    let takes = |cpu: &usize| !rests(*cpu) && takes(cpu);
+    Some(thread.cpu).filter(takes).or_else(|| (0..MAX_CPUS).find(takes))
 }
 
 /// The threads of `process` are urgent from now on, but not those that it starts later.
@@ -1263,6 +1325,11 @@ pub fn on_timer() {
         unlock();
         return;
     }
+    let now = arch::monotonic_ns();
+    // Nearly a whole tick without a pause: it computes, though it had a little less than its part as a light one.
+    if now.saturating_sub(c[arch::cpu_index()].got) >= LIGHT_NS / 2 {
+        s.at(cur).used.fill(now);
+    }
     let now = crate::time::ticks();
     s.at(cur).ticks += 1;
     if now >= s.next_until {
@@ -1293,7 +1360,12 @@ fn schedule_locked() {
     // senast (egen markör per kärna), den egna
     // tomgångstråden sist.
     let after = c[me].cursor + 1;
-    let now = if s.urgent > 0 { arch::monotonic_ns() } else { 0 };
+    let now = arch::monotonic_ns();
+    let since = core::mem::replace(&mut c[me].since, now);
+    s.at(cur).used.add(since, now);
+    if c[me].is_light {
+        c[me].light.add(since, now);
+    }
     if let Some(urgent) = &mut s.at(cur).urgent {
         urgent.count(now, true);
     }
@@ -1302,12 +1374,19 @@ fn schedule_locked() {
     } else {
         None
     };
-    let next = s.first_ready(after, s.used, runnable).or_else(|| s.first_ready(0, after.min(s.used), runnable));
+    let in_order = |may: &dyn Fn(&Thread) -> bool| s.first_ready(after, s.used, may).or_else(|| s.first_ready(0, after.min(s.used), may));
+    let light = if first.is_none() && c[me].light.less_than(LIGHT_SHARE_NS, now) {
+        in_order(&|t| t.used.less_than(LIGHT_NS, now) && runnable(t))
+    } else {
+        None
+    };
+    let next = light.or_else(|| in_order(&runnable));
     let siblings = siblings_apart(me);
     let (first, next) = if siblings == 0 { (first, next) } else { share_core(s, c, me, siblings, current_id, first, next) };
     let next = match next {
         // The others go on in their order afterwards.
         _ if let Some(i) = first => i,
+        Some(i) if light == next => i,
         Some(i) => {
             c[me].cursor = i;
             i
@@ -1319,6 +1398,7 @@ fn schedule_locked() {
         take_core(s, c, me, siblings, cur, next);
     }
     s.set_state(next, State::Running);
+    c[me].is_light = light == Some(next);
     let next_t = s.at(next);
     next_t.on_cpu = true;
     next_t.cpu = me;
@@ -1330,6 +1410,7 @@ fn schedule_locked() {
         return;
     }
     s.switches += 1;
+    c[me].got = now;
     c[me].prev = cur;
     c[me].current = next;
     switch_address_space(s, cur, next, me);
