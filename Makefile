@@ -203,6 +203,8 @@ $(SECURE_LIMINE_DIR):
 
 # The first program on a disk that is made with a key, instead of a Limine (ADR-0058).
 SELECTOR := boot/selector/target/x86_64-unknown-uefi/release/selector.efi
+# The program behind "Start Toren OS from the disk" on the ISO.
+START_DISK := boot/selector/target/x86_64-unknown-uefi/release/start-disk.efi
 .PHONY: selector
 selector:
 	cd boot/selector && cargo build --locked --release --target x86_64-unknown-uefi
@@ -221,7 +223,7 @@ esp-image: kernel user driver-vm-guest $(ISO_LIMINE) $(if $(SECURE_BOOT_KEY),sel
 	mformat -C -i $(SYSTEM_IMAGE) -T 223232 -h 64 -s 32 -c 2 -F -v TOREN-SYS ::
 	mmd -i $(SYSTEM_IMAGE) ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine ::/boot/user
 	mcopy -i $(SYSTEM_IMAGE) $(ISO_LIMINE)/BOOTX64.EFI ::/EFI/BOOT/BOOTX64.EFI
-	awk '/^\//{ skip = ($$0 ~ /^\/(Install|Update|Set up) /) } !skip' "$(LIMINE_CONFIG)" | $(wallpaper_config) | $(apps_config) | $(boot_conf_config) > build/limine-disk.conf
+	awk '/^\//{ skip = ($$0 ~ /^\/(Install|Update|Set up|Start) /) } !skip' "$(LIMINE_CONFIG)" | $(wallpaper_config) | $(apps_config) | $(boot_conf_config) > build/limine-disk.conf
 	mcopy -i $(SYSTEM_IMAGE) build/limine-disk.conf ::/boot/limine/limine.conf
 	rm -rf $(PACKED)
 	tools/strip-programs.sh $(PACKED) $(SYMBOLS) $(KERNEL)
@@ -320,12 +322,13 @@ endef
 
 # What the programs on an ISO are built from: their licenses are on it as licenses/toren.txt.
 LICENSED := kernel/Cargo.toml $(USER_PROGRAMS:%=user/%/Cargo.toml) user/Cargo.toml apps/Cargo.toml \
-	user/wine-dialogs/ask/Cargo.toml user/wine-dialogs/dll/Cargo.toml $(if $(SECURE_BOOT_KEY),boot/selector/Cargo.toml)
+	user/wine-dialogs/ask/Cargo.toml user/wine-dialogs/dll/Cargo.toml boot/selector/Cargo.toml
 
 # make_iso <kernel> <iso root directory> <ISO file> <folder for the kernel's symbols>
 define make_iso
 	rm -rf $(2)
-	mkdir -p $(2)/boot/limine $(2)/EFI/BOOT
+	mkdir -p $(2)/boot/limine $(2)/EFI/BOOT $(2)/EFI/toren
+	cp $(START_DISK) $(2)/EFI/toren/
 	tools/strip-programs.sh $(2)/boot $(4) $(1)
 	$(wallpaper_config) "$(LIMINE_CONFIG)" | $(apps_config) > $(2)/boot/limine/limine.conf
 	mkdir -p $(2)/boot/user
@@ -345,7 +348,7 @@ define make_iso
 	@echo "Done: $(3)"
 endef
 
-iso: kernel user installer driver-vm-guest linux-apps $(ISO_LIMINE)
+iso: kernel user installer selector driver-vm-guest linux-apps $(ISO_LIMINE)
 	$(call make_iso,$(KERNEL),$(ISO_ROOT),$(ISO),$(SYMBOLS))
 
 # An ISO of the folder ISO_ROOT as it is, for tests that change what is in it.
@@ -356,7 +359,7 @@ pack-iso: $(ISO_LIMINE)
 test-secure-boot: iso
 	python3 -I tests/secure_boot.py $(ISO_ROOT) $(ISO)
 
-iso-selftest: kernel-selftest user installer $(ISO_LIMINE)
+iso-selftest: kernel-selftest user installer selector $(ISO_LIMINE)
 	$(call make_iso,$(KERNEL_SELFTEST),build/iso_root_selftest,$(ISO_SELFTEST),$(SYMBOLS)/selftest)
 
 # The hardware test ISO (docs/HWTEST.md): the self-test kernel, booting straight into
@@ -366,7 +369,7 @@ iso-selftest: kernel-selftest user installer $(ISO_LIMINE)
 ISO_HWTEST := build/toren-$(ARCH)-hwtest.iso
 IMG_HWTEST := build/toren-$(ARCH)-hwtest.img
 iso-hwtest: LIMINE_CONFIG := build/limine-hwtest.conf
-iso-hwtest: kernel-selftest user installer $(ISO_LIMINE)
+iso-hwtest: kernel-selftest user installer selector $(ISO_LIMINE)
 	python3 -I tests/check-shipped-kernel.py --hwtest $(KERNEL_SELFTEST)
 	mkdir -p build
 	awk '/^\//{ n++ } n == 0 { print; next } n == 1 && !/^\// && !/\/(settings-server|net-service)$$/ { body = body $$0 "\n" } \

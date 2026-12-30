@@ -11,6 +11,10 @@ use crate::blockproto::{
 use crate::boot_slots::Numbers;
 use crate::gpt::Range;
 
+/// After an installation beside another system, which is the one that starts until then.
+pub const NEXT_STEP: &str = "One step is left, or the computer goes on starting the other system: leave the stick in, restart \
+     from it, and choose \"Start Toren OS from the disk\" in its menu (UEFI, Secure Boot off).";
+
 const GIB: u64 = 1 << 30;
 /// With less than this there is nothing to share, and all of it is taken without a question.
 const SHARED_FROM: u64 = 4 * GIB;
@@ -251,9 +255,7 @@ pub fn finish_cut_off(block: Handle, disk: &Disk, expected: &str, typed: &str) -
             .map_err(|_| "the disk driver does not answer")
     }) {
         Ok(()) => {
-            say!(
-                "installer: done. The installation is finished. Remove the USB stick and restart.\n"
-            );
+            say!("installer: done. The installation is finished. {NEXT_STEP}\n");
             0
         }
         Err(why) => {

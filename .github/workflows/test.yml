@@ -158,7 +158,7 @@ jobs:
             done
           done
           test -f build/iso_root/boot/user/installer || { echo "::error::installer binary missing from ISO"; exit 1; }
-          if grep -qE '^/(Install|Update) ' build/limine-disk.conf; then echo "::error::installed-disk limine.conf has an installer entry"; exit 1; fi
+          if grep -qE '^/(Install|Update|Start) ' build/limine-disk.conf; then echo "::error::installed-disk limine.conf has an installer entry"; exit 1; fi
           echo "Install and update entries present in ISO configs, absent from the disk config."
       - name: Run timer tests serially
         run: TEST_GROUP=timer tests/run.sh

@@ -82,6 +82,8 @@ pub struct Menu {
     pub other: Other,
     /// The numbers of slot A and slot B among the disk's partitions, as Limine counts them.
     pub numbers: Numbers,
+    /// Windows is on the disk too, and can be started from here.
+    pub windows: bool,
 }
 
 /// Partition numbers, from 1.
@@ -93,14 +95,23 @@ pub const USUAL_NUMBERS: Numbers = [3, 4];
 const HEADER: &str = "# TOREN-SLOTS-1 ";
 /// The line after it, when the slots have other numbers.
 const NUMBERS: &str = "# partitions ";
+/// The next line, on a disk with Windows.
+const WINDOWS: &str = "# windows";
+/// Restarts the computer into the first thing in its own list with this name, once. Windows is not
+/// started from here directly: disk encryption that watches the start (BitLocker) could ask for its
+/// recovery key.
+const WINDOWS_ENTRY: &str =
+    "\n/Windows\n    protocol: efi_boot_entry\n    entry: Windows Boot Manager\n";
 
 impl Menu {
-    /// The choice in a menu file, from its first two lines. `None` when it is not such a file.
+    /// The choice in a menu file, from its first lines. `None` when it is not such a file.
     pub fn parse(file: &[u8]) -> Option<Menu> {
         let mut lines = file.get(..SECTOR)?.split(|&b| b == b'\n');
         let line = lines.next()?;
-        let numbers = match lines.next()?.strip_prefix(NUMBERS.as_bytes()) {
+        let mut next = lines.next()?;
+        let numbers = match next.strip_prefix(NUMBERS.as_bytes()) {
             Some(rest) => {
+                next = lines.next()?;
                 let (a, b) = core::str::from_utf8(rest).ok()?.split_once(' ')?;
                 let number = |text: &str| text.parse().ok().filter(|&n| n > 0);
                 let numbers = [number(a)?, number(b)?];
@@ -108,6 +119,7 @@ impl Menu {
             }
             None => USUAL_NUMBERS,
         };
+        let windows = next == WINDOWS.as_bytes();
         let words = line.strip_prefix(HEADER.as_bytes())?;
         [Slot::A, Slot::B]
             .into_iter()
@@ -116,6 +128,7 @@ impl Menu {
                     usual,
                     other,
                     numbers,
+                    windows,
                 })
             })
             .find(|menu| {
@@ -167,17 +180,31 @@ impl Menu {
         if self.numbers != USUAL_NUMBERS {
             put(&[NUMBERS, numbers[0], " ", numbers[1], "\n"]);
         }
-        let wait = if self.other == Other::Nothing {
-            "0"
-        } else {
-            "3"
+        if self.windows {
+            put(&[WINDOWS, "\n"]);
+        }
+        let wait = match (self.windows, self.other) {
+            (true, _) => "5",
+            (false, Other::Nothing) => "0",
+            (false, _) => "3",
         };
         put(&["timeout: ", wait, "\n"]);
         for (name, slot) in self.choices().into_iter().flatten() {
             put(&["\n/", name, "\n    protocol: efi\n    path: boot("]);
             put(&[numbers[slot.index()], "):/EFI/BOOT/BOOTX64.EFI\n"]);
         }
+        if self.windows {
+            put(&[WINDOWS_ENTRY]);
+        }
         file
+    }
+
+    /// The same, with Windows in it if `there`. What is in it already stays.
+    pub fn with_windows(self, there: bool) -> Menu {
+        Menu {
+            windows: self.windows || there,
+            ..self
+        }
     }
 
     /// The menu once the version in slot `running` has worked: when that was the one on trial,
@@ -383,6 +410,7 @@ mod tests {
                     usual,
                     other,
                     numbers: USUAL_NUMBERS,
+                    windows: false,
                 };
                 assert_eq!(Menu::parse(&menu.file()), Some(menu));
                 let text = text(menu);
@@ -402,6 +430,7 @@ mod tests {
             usual: Slot::B,
             other: Other::Trial,
             numbers: USUAL_NUMBERS,
+            windows: false,
         };
         assert_eq!(
             text(menu).trim_end(),
@@ -417,6 +446,7 @@ mod tests {
             usual: Slot::A,
             other: Other::Previous,
             numbers: [7, 128],
+            windows: false,
         };
         assert!(
             text(menu).starts_with("# TOREN-SLOTS-1 a previous\n# partitions 7 128\ntimeout: 3\n")
@@ -440,6 +470,31 @@ mod tests {
     }
 
     #[test]
+    fn windows_is_the_last_choice() {
+        for numbers in [[127, 128], USUAL_NUMBERS] {
+            for other in [Other::Nothing, Other::Trial, Other::Previous] {
+                let menu = Menu {
+                    usual: Slot::B,
+                    other,
+                    numbers,
+                    windows: true,
+                };
+                let text = text(menu);
+                assert_eq!(Menu::parse(&menu.file()), Some(menu));
+                assert!(text.contains("\n# windows\ntimeout: 5\n"));
+                assert!(
+                    text.trim_end()
+                        .ends_with("\n    entry: Windows Boot Manager")
+                );
+                assert!(text.ends_with("\n\n"));
+                if let Some(after) = menu.worked(Slot::A) {
+                    assert!(after.windows);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn only_a_new_version_that_ran_becomes_the_usual_one() {
         for usual in [Slot::A, Slot::B] {
             for other in [Other::Nothing, Other::Trial, Other::Previous] {
@@ -447,6 +502,7 @@ mod tests {
                     usual,
                     other,
                     numbers: USUAL_NUMBERS,
+                    windows: false,
                 };
                 assert_eq!(menu.worked(usual), None);
                 let after = menu.worked(usual.other());

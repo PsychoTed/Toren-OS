@@ -38,6 +38,10 @@ mod secrets;
 #[cfg_attr(not(target_os = "none"), allow(dead_code))] // the host runs only its tests
 mod settings;
 
+// For its tests: the programs in `boot/selector` that use it have none.
+#[cfg(test)]
+#[path = "../../boot-list.rs"]
+mod boot_list;
 #[allow(dead_code)] // shared with the partition server
 #[path = "../../boot-slots.rs"]
 mod boot_slots;
@@ -350,6 +354,8 @@ mod target {
         driver: String,
         /// Update mode: what the partition server found and will serve (`UPDATE_*`).
         update: u8,
+        /// Windows made partitions on it.
+        windows: bool,
     }
 
     impl Disk {
@@ -414,6 +420,7 @@ mod target {
         if head.len() < DESCRIBE_HEADER {
             return Err(blockproto::ERR_MALFORMED);
         }
+        let (records, _) = head[DESCRIBE_HEADER..].as_chunks::<RECORD>();
         let disk = Disk {
             sectors: u64_at(head, D_SECTORS),
             sector_size: u64::from(u32_at(head, D_SECTOR_SIZE)),
@@ -423,8 +430,10 @@ mod target {
             model: text(&head[D_MODEL..D_MODEL + 40]),
             driver: text(&head[D_DRIVER..D_DRIVER + 12]),
             update: head[D_UPDATE],
+            windows: records
+                .iter()
+                .any(|r| r[R_TYPE..R_TYPE + 16] == gpt::MS_RESERVED),
         };
-        let (records, _) = head[DESCRIBE_HEADER..].as_chunks::<RECORD>();
         if !list {
             return Ok(disk);
         }
@@ -689,10 +698,8 @@ mod target {
                     );
                 } else if place.room.is_some() {
                     say!(
-                        "installer: done. Toren OS is installed beside what was on the disk. Remove \
-                         the USB stick and restart. If the other system starts, choose this disk's \
-                         other start partition in the computer's own boot menu (UEFI, Secure Boot \
-                         off).\n"
+                        "installer: done. Toren OS is installed beside what was on the disk. {}\n",
+                        place::NEXT_STEP
                     );
                 } else {
                     say!(
@@ -760,6 +767,7 @@ mod target {
             usual: Slot::A,
             other: Other::Nothing,
             numbers,
+            windows: place.room.is_some() && disk.windows,
         };
         write::write_slot(block, Slot::A, images, start)?;
         write::clear_slot(block, Slot::B)?;
