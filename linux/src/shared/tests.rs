@@ -2693,6 +2693,61 @@ fn a_file_is_passed_without_what_the_sender_says_of_its_place() {
     assert!(received.path.is_empty());
 }
 
+#[test]
+fn sockets_of_the_network_on_their_way() {
+    let near = group();
+    let mut parent = Member::new(near.clone(), PID);
+    let pipe = Pipes::create(&mut parent, Flow::Bytes).unwrap();
+    let ends = vec![Hold::End(pipe, End::Read)];
+    let (pid, process) = parent.fork(ends, Namespaces::default()).unwrap();
+    parent.flush();
+    let mut child = Member::new(Near(near.0.clone(), process), pid);
+    let group = || near.0.borrow_mut();
+    let send = |parent: &mut Member<Near>, sent| {
+        let object = Object::Inet(crate::inet::on_its_way(sent));
+        let open = Open {
+            object,
+            flags: 0,
+            shared: Files::open(parent, 0, None),
+            listing: None,
+            path: Vec::new(),
+        };
+        let mut passed = vec![Passed(open)];
+        assert_eq!(parent.write(pipe, b"x", &mut passed), Ok(Some(1)));
+        parent.flush();
+    };
+
+    let sent = group().new_sent(0).unwrap();
+    assert!(group().has_sent(0, sent));
+    send(&mut parent, sent);
+    // Nobody has it while it is in the pipe.
+    assert!(!group().has_sent(0, sent) && !group().has_sent(process, sent));
+    assert!(group().sent_gone().is_empty());
+    let mut came = child.read(pipe, &mut [0; 4]).unwrap().unwrap().passed;
+    let Passed(open) = came.remove(0);
+    assert_eq!(open.object, Object::Inet(crate::inet::on_its_way(sent)));
+    assert!(group().has_sent(process, sent));
+    child.hold_sent(sent, false);
+    child.flush();
+    assert_eq!(group().sent_gone(), [sent]);
+
+    // One that nobody receives goes with the last reader.
+    let sent = group().new_sent(0).unwrap();
+    send(&mut parent, sent);
+    group().process_ended(process);
+    assert_eq!(group().sent_gone(), [sent]);
+
+    // Not all of them at once.
+    let mut all: Vec<_> = core::iter::from_fn(|| group().new_sent(0)).collect();
+    assert_eq!(all.len(), super::MAX_SENT);
+    // A process that is confined can send none, and get none, also not the one that it sent to itself before.
+    parent.hold_sent(all.remove(0), false);
+    parent.confine(Vec::new());
+    parent.flush();
+    assert_eq!(group().new_sent(0), None);
+    assert!(all.iter().all(|sent| !group().has_sent(0, *sent)));
+}
+
 /// Two programs with a disk that has a file, and `/run` with a file that the first has made.
 fn with_folders() -> [Member<Near>; 2] {
     let mut disk = Tree::default();

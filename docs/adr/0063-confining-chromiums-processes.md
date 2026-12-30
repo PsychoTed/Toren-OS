@@ -77,6 +77,7 @@ check in the library stops nobody. Limits that hold are in other processes and i
    - `tfs-server` gets a new kind of capability: it reaches a list of files by number, each to read or to read and write. It cannot look up, list, create, rename or remove anything.
    - The service asks for it, with what the process has open or mapped at `chroot`.
    - When another process sends an open file over a socket, the service adds that file, but only with a right that the sender has itself.
+   - It can neither send nor receive a socket for the network. Otherwise it could send one to itself, lock itself in, and then receive it.
    - Each process has its own list. A copy gets a copy of the list. Otherwise one page could read a file that the user gave to another.
 
 5. **The browser as a whole is one box.** It gets a folder of its own as `/`, not the shared `/linux`, so that no other Linux program can read its cookies and it cannot read theirs. It gets

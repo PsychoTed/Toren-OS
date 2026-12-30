@@ -93,6 +93,9 @@ USB adapter / phone          Linux driver VM         native driver, if any
 * **A TCP connection is a capability** ([ADR-0053](adr/0053-tcp-and-udp-for-programs.md)) with an endpoint of its own in
   `net-service` (`user/net-service/src/doors.rs`), so the kernel tells when its last holder is gone. No call waits: a
   program asks, and sleeps on a notification when the answer is `ERR_WAIT`. A lost network ends the connections.
+* **127.0.0.1** (`user/net-service/src/loopback.rs`): a program can `BIND` a TCP socket there, and only the program itself and
+  those that it started can connect to it. Bytes go from one end straight to the other, also while the machine is offline. Every TCP socket
+  begins there, and moves to the network when it connects to another machine or listens for others.
 * **UDP sockets** work the same way, one datagram a call. A socket hears only those that it has sent to. A datagram for a
   machine nearby that is not there is dropped after three seconds, with what waits behind it.
 * **Questions to a name server that a program wrote itself** (`user/net-service/src/names.rs`): Linux programs bring their
@@ -101,7 +104,7 @@ USB adapter / phone          Linux driver VM         native driver, if any
   answer comes to the same socket, and has to fit in one packet. One program can have four questions waiting.
 * **A capability with fewer rights** (`LIMIT`) is what a program gets that the user starts. `net-service` makes it with the
   rights and a number of its own in the badge, and it cannot be turned into one with more. The program, with those it
-  starts, may have 32 sockets and four waiting requests. The shell's `udp` uses one too. `CHANGE` gives it other rights while the
+  starts, may have 32 sockets on the network, 128 others and four waiting requests. The shell's `udp` uses one too. `CHANGE` gives it other rights while the
   program runs, and ends at once what it may no longer do (`rights.rs`). That is how the user takes the internet from an app.
 * **`fetch` is a program of its own** (`user/fetch`), because what a server sends is a stranger's: it gets a capability for the
   internet and the home network, the page's address, and nothing else. What it receives is written as plain text, without control characters. Its
