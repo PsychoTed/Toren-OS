@@ -1136,6 +1136,8 @@ pub fn set_barrier(on: bool) {
         #[cfg(target_arch = "x86_64")]
         (0..MAX_CPUS).for_each(arch::smp::forget_user_domain);
     });
+    #[cfg(target_arch = "x86_64")]
+    arch::smp::refresh_all_branches();
 }
 
 /// `cpu` is not the first thread of its core, and only one works. It still takes interrupts, and runs what is pinned to it: no program.
@@ -1513,7 +1515,7 @@ fn switch_address_space(s: &mut Sched, cur: usize, next: usize, me: usize) {
     }
     #[cfg(target_arch = "x86_64")]
     if let Some(process) = &s.at(next).process {
-        arch::smp::switch_user_domain(process.id);
+        arch::smp::switch_user_domain(process.id, process.foreign());
     }
     let root = match &s.at(next).space {
         Some(sp) => {

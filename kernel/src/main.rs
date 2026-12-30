@@ -175,6 +175,13 @@ extern "C" fn kmain2() -> ! {
     if early_setting(boot_option(cmdline, "barrier="), "barrier", on_off) == Some(false) {
         arch::smp::want_barrier(false);
     }
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[cfg(feature = "selftest")]
+        arch::cpu::PRETEND_IBRS.store(boot_option(cmdline, "ibrs=") == Some("pretend"), core::sync::atomic::Ordering::Relaxed);
+        let who = early_setting(boot_option(cmdline, "branches="), "branches", cpu::Branches::from_code);
+        arch::smp::start_branches(who.unwrap_or(cpu::Branches::Guard));
+    }
     if let Some(how) = early_setting(boot_option(cmdline, "threads="), "threads", cpu::Threads::from_code) {
         sched::start_sharing(how);
     }

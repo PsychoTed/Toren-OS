@@ -296,6 +296,15 @@ pub fn present_count() -> usize {
 /// There is none.
 pub fn want_barrier(_on: bool) {}
 
+/// Nothing to choose yet.
+pub fn branches() -> crate::cpu::Branches {
+    crate::cpu::Branches::Off
+}
+
+pub fn set_branches(_who: crate::cpu::Branches) -> bool {
+    false
+}
+
 pub fn barrier_unwanted() -> bool {
     false
 }

@@ -336,6 +336,14 @@ pub enum Msg {
     SecBarrier,
     SecBarrierOff,
     SecBarrierNone,
+    SecBranches,
+    SecBranchesAll,
+    SecBranchesGuard,
+    SecBranchesAlways,
+    SecBranchesOff,
+    SecBranchesNone,
+    SecBuffers,
+    SecBuffersLeft,
     SecKaslr,
     SecGuard,
     SecZero,
@@ -1161,6 +1169,35 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
             "NEJ, avstängd i inställningarna",
         ),
         Msg::SecBarrierNone => ("NO, the processor has none", "NEJ, processorn har ingen"),
+        Msg::SecBranches => (
+            "Kernel kept from Spectre v2 (IBRS)",
+            "Kärnan skyddad mot Spectre v2 (IBRS)",
+        ),
+        Msg::SecBranchesAll => (
+            "on for all programs, at each entry",
+            "på för alla program, vid varje inträde",
+        ),
+        Msg::SecBranchesAlways => (
+            "on for all programs, by the processor itself",
+            "på för alla program, av processorn själv",
+        ),
+        Msg::SecBranchesGuard => (
+            "on for Linux and Windows programs and virtual machines",
+            "på för Linux- och Windowsprogram och virtuella maskiner",
+        ),
+        Msg::SecBranchesOff => (
+            "NO, turned off in the settings",
+            "NEJ, avstängt i inställningarna",
+        ),
+        Msg::SecBuffers => (
+            "Processor's buffers cleared (VERW)",
+            "Processorns buffertar töms (VERW)",
+        ),
+        Msg::SecBuffersLeft => (
+            "NO, programs may see traces of others",
+            "NEJ, program kan se spår av andra",
+        ),
+        Msg::SecBranchesNone => ("NO, the processor has none", "NEJ, processorn har inget"),
         Msg::SecThreadsUnknown => (
             "unknown, the processor does not say",
             "okänt, processorn säger inget om det",
