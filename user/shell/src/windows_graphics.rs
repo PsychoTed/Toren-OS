@@ -30,6 +30,14 @@ pub fn is_direct3d(library: &str) -> bool {
     stem.is_some_and(|(stem, _)| NAMES.iter().any(|name| name.eq_ignore_ascii_case(stem)))
 }
 
+/// The name of the program `file` without its ending. A game made with Unity has its data beside it in a folder with that name and
+/// `_Data`. Unity loads Direct3D by name while it runs, so neither the game nor `UnityPlayer.dll` names it (seen in 2019.4), and the
+/// oldest games have no such library either.
+pub fn unity_name(file: &str) -> Option<&str> {
+    let (name, ending) = file.rsplit_once('.')?;
+    (!name.is_empty() && ending.eq_ignore_ascii_case("exe")).then_some(name)
+}
+
 /// Tell `see` the libraries that the program or library `file` names, until it answers `true`. `None`: the file is no program, or
 /// damaged. What was told until then is right.
 pub fn libraries(file: &mut impl Read, mut see: impl FnMut(&str) -> bool) -> Option<bool> {
@@ -230,6 +238,15 @@ mod tests {
             "opengl32.dll",
         ] {
             assert!(!is_direct3d(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn names_of_unity() {
+        assert_eq!(unity_name("Game.exe"), Some("Game"));
+        assert_eq!(unity_name("My game 1.2.EXE"), Some("My game 1.2"));
+        for bad in ["Game", "Game.dll", ".exe", "", "Game.exe.lnk"] {
+            assert_eq!(unity_name(bad), None, "{bad}");
         }
     }
 

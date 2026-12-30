@@ -19,7 +19,7 @@
 use super::apps::{clear, make_folders, text};
 use super::linux::{Arguments, Failed, Mapping, ask, open_tree, protocol};
 use crate::windows_file::{file_name, is_shortcut, kind, make_id};
-use crate::windows_graphics::{is_direct3d, libraries};
+use crate::windows_graphics::{is_direct3d, libraries, unity_name};
 use crate::windows_icon;
 use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE};
 use libtoren::{Error, Handle, OwnedHandle, mem_create};
@@ -27,6 +27,10 @@ use linux_image::BundleError;
 use linux_image::places::{HOME, PREFIX, WINDOWS_VERSION};
 use sha2::{Digest, Sha256};
 use toren_gui_proto::installed::{Ending, Engine, ID, Name, WINDOWS};
+
+/// Files of which a game made with Unity has one in its folder `<name>_Data`: those before Unity 5, those since, and those with all
+/// in one compressed file.
+const UNITY: [&str; 3] = ["mainData", "globalgamemanagers", "data.unity3d"];
 
 pub(super) const FOLDER: &str = "/user/apps/windows";
 /// Its name.
@@ -609,7 +613,7 @@ impl Programs {
     }
 
     /// Whether the program at `path` in the `C:` of `program` draws with Direct3D: it, or a library beside it that it names. Many games
-    /// are a small program and one large library.
+    /// are a small program and one large library. Those made with Unity are known by their folder.
     #[inline(never)]
     pub(super) fn has_direct3d(&self, program: &str, path: &str) -> Result<bool, Failed> {
         let drive = text(format_args!("{program}/{DATA}/{PREFIX}/{DRIVE}"))?;
@@ -629,10 +633,15 @@ impl Programs {
         let Some(file) = self.walk_as_windows(drive.node, target.as_str())? else {
             return Ok(false);
         };
-        let folder = match target.as_str().rsplit_once('/') {
-            Some((folder, _)) => self.walk_as_windows(drive.node, folder)?,
-            None => Some(drive),
+        let (folder, name) = match target.as_str().rsplit_once('/') {
+            Some((folder, name)) => (self.walk_as_windows(drive.node, folder)?, name),
+            None => (Some(drive), target.as_str()),
         };
+        if let Some(folder) = &folder
+            && self.is_unity(folder.node, name)?
+        {
+            return Ok(true);
+        }
         let beside = |name: &str| {
             let file = self.walk_as_windows(folder.as_ref()?.node, name).ok()??;
             self.names_direct3d(file.node, |_| false)
@@ -640,6 +649,27 @@ impl Programs {
         // One that cannot be read has none that is known.
         let found = self.names_direct3d(file.node, |name| beside(name).unwrap_or(false));
         Ok(found.unwrap_or(false))
+    }
+
+    /// Whether the program `name` in `folder` is a game made with Unity.
+    #[inline(never)]
+    fn is_unity(&self, folder: u64, name: &str) -> Result<bool, Failed> {
+        let Some(name) = unity_name(name) else {
+            return Ok(false);
+        };
+        let data = text(format_args!("{name}_Data"))?;
+        let Some(data) = self.walk_as_windows(folder, data.as_str())? else {
+            return Ok(false);
+        };
+        if data.kind != protocol::KIND_DIR {
+            return Ok(false);
+        }
+        for file in UNITY {
+            if self.look(data.node, file)?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Whether the file names Direct3D, or a library that `other` says yes to.
