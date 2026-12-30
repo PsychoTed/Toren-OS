@@ -835,8 +835,20 @@ fn spawn_boxed(
         t.process = Some(p);
         t.user_start = Some(start);
     }
-    match with(|s, _| s.insert(t)) {
-        Ok((id, _)) => Ok(id),
+    let inserted = with(|s, c| {
+        let (id, i) = s.insert(t)?;
+        // As for one that wakes. A core's idle thread runs only when nothing else does.
+        let group = group_of(s.at(i));
+        let kick = if idle_for.is_none() { idle_cpu_for(s, c, pinned, group) } else { None };
+        Ok::<_, Box<Thread>>((id, kick))
+    });
+    match inserted {
+        Ok((id, kick)) => {
+            if let Some(cpu) = kick {
+                arch::smp::kick(cpu);
+            }
+            Ok(id)
+        }
         Err(mut t) => {
             // Tabellen full: lämna tillbaka det vi tog.
             if let Some(stack) = t.stack.take() {
