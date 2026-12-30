@@ -138,6 +138,7 @@ pub fn build(place: Place, restorer: u64, c: &Context, info: &Info) -> Vec<u8> {
 /// `struct siginfo`.
 pub fn info_bytes(info: &Info) -> [u8; INFO] {
     let mut words = [0; INFO / 8];
+    let mut error = 0;
     let detail = match info.detail {
         Detail::None => 0,
         Detail::Sender { pid, user } => u64::from(pid) | u64::from(user) << 32,
@@ -146,8 +147,18 @@ pub fn info_bytes(info: &Info) -> [u8; INFO] {
             words[3] = (status as u32).into();
             u64::from(pid) | u64::from(user) << 32
         }
+        Detail::Call {
+            address,
+            number,
+            architecture,
+            data,
+        } => {
+            words[3] = u64::from(number) | u64::from(architecture) << 32;
+            error = data;
+            address
+        }
     };
-    words[0] = info.signal.into();
+    words[0] = u64::from(info.signal) | u64::from(error) << 32;
     words[1] = (info.code as u32).into();
     words[2] = detail;
     bytes(words)

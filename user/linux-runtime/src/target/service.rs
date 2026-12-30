@@ -10,8 +10,8 @@
 use super::bus::AppBus;
 use super::host::{FileService, PickKey};
 use super::link::{
-    ACCESS, CHANGED, DIRECT, DOOR, LAST, LOST, MAP, MAP_REQUEST, MORE, PIECE, REFUSED, REST,
-    SIGNAL, STARTED, WATCHED, map_request, message, number, read,
+    ACCESS, CHANGED, DIRECT, DOOR, LAST, LOST, MAP, MAP_REQUEST, MORE, PIECE, RECEIVE_SOCKET,
+    REFUSED, REST, SEND_SOCKET, SIGNAL, STARTED, WATCHED, map_request, message, number, read,
 };
 use super::lock::{Lock, new_notification};
 use super::memory::Object;
@@ -33,7 +33,7 @@ use libtoren::{
 use linux_image::input::{self, Input, KEYS};
 use linux_image::places::GRANTS;
 use toren_bus::portal::{self, Question, Scheme, Shown};
-use toren_linux::shared::Group;
+use toren_linux::shared::{Group, MAX_SENT};
 use toren_linux::{Node, Server};
 use toren_wayland::Layout;
 
@@ -101,6 +101,8 @@ pub struct Service {
     events: Notification,
     windows: WindowServer,
     sound: SoundServer,
+    /// Of the network, on their way from one program to another.
+    sockets: BTreeMap<u64, OwnedHandle>,
     /// Only for an installed app.
     bus: Option<AppBus>,
     /// So is this. Without it the user is not asked for files.
@@ -151,8 +153,9 @@ struct Answer {
 }
 
 /// Of this process's capabilities, those that are not for programs' processes and files in memory: up to 4 for each of the
-/// desktop's 8 windows, 4 that have to be free to receive a request, 8 for the sound, and what the service itself has.
-const OWN_CAPABILITIES: usize = 56;
+/// desktop's 8 windows, 4 that have to be free to receive a request, 8 for the sound, what the service itself has, and
+/// sockets of the network on their way.
+const OWN_CAPABILITIES: usize = 56 + MAX_SENT;
 /// How long the service waits when it could not receive a request, in nanoseconds.
 const AGAIN: u64 = 20_000_000;
 
@@ -215,6 +218,7 @@ pub fn run(startup: &Startup<'_>, requests: Handle) -> ! {
         events,
         windows,
         sound,
+        sockets: BTreeMap::new(),
         bus,
         picks,
         downloads: None,
@@ -421,6 +425,7 @@ impl Service {
                     answer.len = total.len() + place.fetch(rest);
                     // Before it hears that it has a file, or that another one may have it for itself.
                     self.update_doors(process);
+                    self.forget_sockets();
                 }
             }
             REST => answer.len = place.fetch(reply),
@@ -512,9 +517,30 @@ impl Service {
                     }
                 }
             }
+            SEND_SOCKET => {
+                if let (Some(socket), Some(number)) = (cap, self.group.new_sent(process)) {
+                    self.sockets.insert(number, socket);
+                    reply[..8].copy_from_slice(&number.to_le_bytes());
+                    answer.len = 8;
+                }
+            }
+            RECEIVE_SOCKET => {
+                let number = u64::from_le_bytes(payload.try_into().ok()?);
+                // Without it, the message comes as one that is cut short.
+                if self.group.has_sent(process, number) {
+                    answer.caps[0] = self.sockets.remove(&number);
+                }
+            }
             _ => return None,
         }
         Some(answer)
+    }
+
+    /// Close those that nobody will receive any more.
+    fn forget_sockets(&mut self) {
+        for number in self.group.sent_gone() {
+            self.sockets.remove(&number);
+        }
     }
 
     /// Let the doors of `process` lead to what it may use now, and to nothing else.
@@ -593,6 +619,7 @@ impl Service {
                 let _ = self.group.files().close_door(place, *door);
             }
             self.group.process_ended(process);
+            self.forget_sockets();
         }
     }
 

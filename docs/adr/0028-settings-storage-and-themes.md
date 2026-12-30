@@ -303,8 +303,7 @@ permission views (ADR-0027), theme sharing, icon sets and fonts, per-workspace t
 ### 8. Protections
 
 *2026-12-29 (John).* Some protections cost speed, or a network card. The user may choose, on the page Security in Settings,
-and sees what each choice costs. They are three keys, kept only in `toren/boot.conf` as `network.cards` is, and they apply from
-the next start:
+and sees what each choice costs. They are three keys, kept only in `toren/boot.conf` as `network.cards` is:
 
 | Key | In `boot.conf` | Values, the most protection first |
 | --- | --- | --- |
@@ -315,6 +314,10 @@ the next start:
 No line, or a value that the kernel does not know, is as if nobody had chosen: `guard`, `on` and `all`. The page asks the kernel which choices matter
 on this processor, and for `threads` also if it can do all four (bit 19 of `sys_info`'s security record, [ADR-0075](0075-the-threads-of-a-core.md)). A choice that the
 kernel does not follow is not shown, so the page never promises what is not done.
+
+**A choice applies at once** (John, 2026-12-29: no needless restarts), except `network.cards`, which the kernel reads only at the start. The service first saves
+the choice and then tells the kernel, with `protection_set` ([ADR-0075](0075-the-threads-of-a-core.md)). If the kernel does not take it, it still applies from the next start.
+The page does not trust that it went well: it asks the kernel what holds now (`sys_info`), and says "now" only then.
 
 **No program can take a protection away.** The settings service compares a wish with what is saved. More protection is saved at
 once. If any part of the wish is less, the service saves nothing, answers `Asks`, and keeps the wish for two minutes. Then:

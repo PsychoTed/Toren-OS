@@ -527,7 +527,7 @@ pub fn racing() {
     busy.join().unwrap();
 }
 
-pub fn run() {
+pub fn run(with_filter: bool) {
     catch_faults();
     fs::write(SECRET, "secret").unwrap();
     fs::write("locked-a", "to read").unwrap();
@@ -565,7 +565,11 @@ pub fn run() {
         let kernel = Kernel::find();
         println!("-- before");
         attack(&kernel, &goal, false);
-        borrowed_lock_in(FS);
+        if with_filter {
+            filtered_lock_in(|| {});
+        } else {
+            borrowed_lock_in(FS);
+        }
         println!("-- locked in");
         attack(&kernel, &goal, true);
         impossible(&kernel, &goal);

@@ -4,6 +4,7 @@
 //! versions. The program can write what it wants, so nothing here panics or trusts a length.
 
 use crate::files::{Device, Hold, Object, Open};
+use crate::inet::Inet;
 use crate::netlink::Netlink;
 use crate::paths::Location;
 use crate::sockets::Socket;
@@ -11,8 +12,8 @@ use crate::{
     About, Address, Card, Children, Connect, Connection, Counter, CounterState, Detail, End, Entry,
     FileEvent, Flow, HostError, Info, Kind, Known, Listener, ListenerState, Lock, LockOwner,
     Metadata, News, Node, OpenFile, OpenState, Opened, PairChange, PairNumber, PairState, Passed,
-    Peer, Pipe, PipeState, Reader, Seen, Server, Session, Side, Source, Status, Stream, Target,
-    Terminal, Timer, Watcher, WatcherState,
+    Peer, Pipe, PipeState, Reader, Remote, Seen, Server, Session, Side, Source, Status, Stream,
+    Target, Terminal, Timer, Transport, Watcher, WatcherState,
 };
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -262,6 +263,8 @@ structures! {
     Netlink { port groups raw }
     Location { root steps }
     FileAccess { file read write }
+    Remote { address port }
+    Inet { socket sent transport peer bound announced told shut no_delay patience is_shared }
 }
 
 variants! {
@@ -270,6 +273,7 @@ variants! {
         9 NotEmpty 10 NoSpace 11 ReadOnly 12 TooLarge 13 Broken 14 BadName 15 Sealed 16 OtherPlace 17 Busy
     }
     Reader { 0 Renderer 1 Vulkan }
+    Transport { 0 Tcp 1 Udp }
     Kind { 0 File 1 Folder 2 Link 3 Socket }
     LockOwner { 0 Program 1 Open(0: open) 2 Whole(0: open) }
     End { 0 Read 1 Write }
@@ -289,6 +293,7 @@ variants! {
     Detail {
         0 None 1 Sender(pid: pid, user: user) 2 Address(0: address)
         3 Child(pid: pid, user: user, status: status)
+        4 Call(address: address, number: number, architecture: architecture, data: data)
     }
     Source {
         0 ConsoleInput 1 PipeReadable(0: pipe) 2 PipeWritable(0: pipe)
@@ -306,7 +311,7 @@ variants! {
     }
     Stream { 0 Output 1 Error }
     Device { 0 Null 1 Zero 2 Random }
-    Hold { 0 Node(0: node) 1 Open(0: open) 2 End(0: pipe, 1: end) 3 Listener(0: listener) 4 Counter(0: counter) 5 Pair(0: pair, 1: side) 6 Watcher(0: watcher) 7 Card(0: card) }
+    Hold { 0 Node(0: node) 1 Open(0: open) 2 End(0: pipe, 1: end) 3 Listener(0: listener) 4 Counter(0: counter) 5 Pair(0: pair, 1: side) 6 Watcher(0: watcher) 7 Card(0: card) 8 Sent(0: socket) }
     Call<'a> {
         0 Root
         1 Lookup(folder: folder, name: name)
@@ -361,7 +366,7 @@ variants! {
         50 Reap(which: which, events: events)
         51 Borrow(first: first)
         52 End(status: status)
-        53 Fork(holds: holds, first: first, network: network)
+        53 Fork(holds: holds, first: first, network: network, folder: folder)
         54 UndoFork(child: child)
         55 MoveOut(holds: holds)
         56 NewNumbers
@@ -407,6 +412,7 @@ variants! {
         96 Blob(card: card, blob: blob)
         97 CloseBlob(card: card, blob: blob)
         98 Submit(card: card, timeline: timeline, commands: commands, fence: fence)
+        99 SharersAreConfined
     }
 }
 
@@ -469,7 +475,11 @@ impl<'a> Wire<'a> for Object {
                 6u8.put(out);
                 location.put(out);
             }
-            // `sendmsg` refuses them, and `take` would.
+            Object::Inet(inet) if inet.sent.is_some() => {
+                13u8.put(out);
+                inet.put(out);
+            }
+            // `sendmsg` refuses the first, and the others are not on their way. `take` would refuse them too.
             Object::Epoll(_) | Object::Inet(_) => 7u8.put(out),
         }
     }
@@ -497,6 +507,7 @@ impl<'a> Wire<'a> for Object {
             10 => Object::Watcher(Wire::take(from)?),
             11 => Object::Card(Wire::take(from)?),
             12 => Object::Fence(Wire::take(from)?),
+            13 => Object::Inet(Wire::take(from)?),
             _ => return None,
         })
     }
@@ -872,6 +883,8 @@ pub enum Call<'a> {
         first: bool,
         /// It gets a new namespace for the network, in which the abstract names of sockets are.
         network: bool,
+        /// It has the same root and current folder as this one, also when one of the two changes them.
+        folder: bool,
     }, // Result<(u32, u32)>: the program, the process
     /// The child never came to be. No answer: the parent has what it was given again.
     UndoFork {
@@ -950,6 +963,8 @@ pub enum Call<'a> {
     Confine {
         files: Vec<FileAccess>,
     },
+    /// Whether all processes that share their root folder with this one are confined.
+    SharersAreConfined, // bool
     /// No answer.
     EndWithParent {
         signal: u32,

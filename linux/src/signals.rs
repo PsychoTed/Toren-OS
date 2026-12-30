@@ -29,9 +29,23 @@ pub struct Info {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Detail {
     None,
-    Sender { pid: u32, user: u32 },
+    Sender {
+        pid: u32,
+        user: u32,
+    },
     Address(u64),
-    Child { pid: u32, user: u32, status: i32 },
+    Child {
+        pid: u32,
+        user: u32,
+        status: i32,
+    },
+    /// A system call that a filter stopped: the address after it, its number, and what the filter added.
+    Call {
+        address: u64,
+        number: u32,
+        architecture: u32,
+        data: u32,
+    },
 }
 
 /// What happens when a signal reaches the program.

@@ -1,0 +1,264 @@
+-- questions
+mode: 0
+no filter: -14
+no filter: -14
+no filter, all threads: -14
+no such flag: -22
+no such operation: -22
+no such mode: -22
+answer: 0
+answer: 0
+answer: 0
+answer: 0
+answer: 0
+answer: 0
+answer: 0
+answer: -95
+answer with flags: -22
+without the right: -13
+empty: -22
+without an end: -22
+too long: -22
+long: 0
+many: Some(0) Some(-12)
+the old way: 0
+mode: 2
+ended true 0
+-- half
+filter: 0
+answer: -1
+ended true 0
+-- architecture
+filter: 0
+answer: -62
+ended true 0
+-- number
+filter: 0
+answer: -77
+ended true 0
+-- length
+filter: 0
+answer: -64
+ended true 0
+-- length in x
+filter: 0
+answer: -64
+ended true 0
+-- nothing
+filter: 0
+answer: 0
+ended true 0
+-- add
+filter: 0
+answer: -34
+ended true 0
+-- subtract
+filter: 0
+answer: -4095
+ended true 0
+-- multiply
+filter: 0
+answer: -99
+ended true 0
+-- divide
+filter: 0
+answer: -2464
+ended true 0
+-- divide x
+filter: 0
+answer: -1370
+ended true 0
+-- add x
+filter: 0
+answer: -39
+ended true 0
+-- exclusive or x
+filter: 0
+answer: -39
+ended true 0
+-- shift x
+filter: 0
+answer: -2112
+ended true 0
+-- shift back x
+filter: 0
+answer: 0
+ended true 0
+-- shift far
+filter: 0
+answer: -66
+ended true 0
+-- shift back far
+filter: 0
+answer: -16
+ended true 0
+-- negate
+filter: 0
+answer: -4063
+ended true 0
+-- memory
+filter: 0
+answer: -33
+ended true 0
+-- greater
+filter: 0
+answer: -5
+ended true 0
+-- not greater
+filter: 0
+answer: -33
+ended true 0
+-- or equal
+filter: 0
+answer: -5
+ended true 0
+-- bits
+filter: 0
+answer: -5
+ended true 0
+-- with x
+filter: 0
+answer: -9
+ended true 0
+-- jump
+filter: 0
+answer: -3
+ended true 0
+-- divide by zero
+filter: -22
+ended true 0
+-- shift all
+filter: -22
+ended true 0
+-- remainder
+filter: -22
+ended true 0
+-- half a word
+filter: -22
+ended true 0
+-- a byte
+filter: -22
+ended true 0
+-- relative
+filter: -22
+ended true 0
+-- between words
+filter: -22
+ended true 0
+-- behind the end
+filter: -22
+ended true 0
+-- empty memory
+filter: -22
+ended true 0
+-- memory on one way
+filter: -22
+ended true 0
+-- no such memory
+filter: -22
+ended true 0
+-- far away
+filter: -22
+ended true 0
+-- back
+filter: -22
+ended true 0
+-- return x
+filter: -22
+ended true 0
+-- another size
+filter: -22
+ended true 0
+-- divide by a zero in x
+filter: 0
+ended true 1f
+-- an error
+filter: 0
+goes on: -7
+ended true 0
+-- no error
+filter: 0
+goes on: 0
+ended true 0
+-- too large an error
+filter: 0
+goes on: -4095
+ended true 0
+-- nobody traces it
+filter: 0
+goes on: -38
+ended true 0
+-- nobody listens
+filter: 0
+goes on: -38
+ended true 0
+-- ends the only thread
+filter: 0
+ended true 1f
+-- ends the process
+filter: 0
+ended true 1f
+-- no such answer
+filter: 0
+ended true 1f
+-- stopped without a handler
+filter: 0
+ended true 1f
+-- allowed
+filter: 0
+goes on: true
+ended true 0
+-- stopped
+handler: 0
+filter: 0
+goes on: 1047
+[1f, 2a, 1, 6e, c000003e, 1]
+filter: 0
+goes on: 1048
+filter: 0
+goes on: 1048
+another: -45
+mode: 2
+block: -1
+filter: 0
+another: -45
+ended true 1f
+-- a thread ends
+filter: 0
+alive: 1
+the others too: 0
+ended true 0
+-- another filter in a thread
+filter: 0
+its filter: 0
+names it: true
+not changed: true
+in the thread: -9
+ended true 0
+-- as Firefox
+setgroups: true
+uid_map: true
+gid_map: true
+handler: 0
+no new privileges: 0
+filter: 0
+the helper: 24 [0, 0, 0] true 0
+a thread: (true, 2, -38)
+a thread: (true, 2, -38)
+a thread: (true, 2, -38)
+through the broker: "from the broker"
+what it had: from
+statx: -38
+socket: -38
+exec: -38
+fork: -1
+chdir: -38
+a later thread: (-38, true)
+stopped: 8
+-- its child
+statx: -38
+mode: 2
+ended true 0
+ended true 0
+Ok("from the broker")
+Ok("another")

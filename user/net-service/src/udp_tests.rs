@@ -88,6 +88,10 @@ fn a_datagram_and_its_answers() {
     assert_eq!((state.came, state.went), (before.came + 3, before.went));
     let addresses = [encode_remote(GIVEN.octets(), own), encode_remote([0; 4], 0)];
     assert_eq!(w.stack.addresses(id), addresses);
+    // Whom it is connected to matters only to those who share it.
+    assert_eq!(w.stack.connect(id, [192, 0, 2, 9], 7, [0; 10], 0), Ok(()));
+    let connected = [addresses[0], encode_remote([192, 0, 2, 9], 7)];
+    assert_eq!(w.stack.addresses(id), connected);
     let from = OUTSIDE.octets();
     let mut out = [0; REMOTE_BYTES + 5];
     assert_eq!(w.stack.receive(id, &mut out, true), Ok(REMOTE_BYTES + 3));
@@ -162,8 +166,6 @@ fn the_rights_decide_at_every_datagram() {
         w.stack.send(all, b"short", [0; 4], w.now),
         Err(ERR_MALFORMED)
     );
-    let connect = w.stack.connect(all, router, PORT, [0; 10], w.now);
-    assert_eq!(connect, Err(ERR_MALFORMED));
     assert_eq!(w.stack.finish(all), Err(ERR_MALFORMED));
     assert_eq!(w.stack.open(3, 0, [0; 2]), Err(ERR_MALFORMED));
 }

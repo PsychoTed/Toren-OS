@@ -14,6 +14,7 @@ use super::ranges::Range;
 use super::service::{SERVICE, Service, start_thread};
 use super::window::{Picked, ToplevelWindow, Wanted};
 use crate::app;
+use crate::pace::{self, PACE};
 use crate::picks::{self, Pick};
 use alloc::format;
 use alloc::string::String;
@@ -31,8 +32,6 @@ pub const PROGRAMS: u64 = 1;
 const DESKTOP: u64 = 2;
 /// So often in a row a program is read before the others get their turn.
 const TURNS: usize = 16;
-/// When a program that has drawn nothing new is told to draw the next picture, in nanoseconds.
-const PACE: u64 = 16_000_000;
 /// The refresh rate that programs are told, in thousandths of a hertz.
 const REFRESH: i32 = 60_000;
 
@@ -376,10 +375,11 @@ impl Program {
             log(&format!("a window was lost ({e:?})"));
             Gone
         };
-        let mut was_shown = false;
+        let (mut was_shown, mut is_hidden) = (false, false);
         if let Some(window) = &mut open.window {
             let news = window.look().map_err(lost)?;
             let has_focus = window.has_focus();
+            is_hidden = window.is_minimized();
             if news.closed {
                 return Err(Gone);
             }
@@ -421,23 +421,20 @@ impl Program {
                 open.waits = None;
                 return Ok(again);
             }
-            if was_shown {
-                // The best time for the next picture.
-                open.waits = Some(0);
-            }
         }
         if !self.client.wants_drawn(name) {
             open.waits = None;
             return Ok(again);
         }
-        // Nothing of it is on its way to the screen, so only time paces it.
-        let due = open.waits.get_or_insert(now.saturating_add(PACE));
-        if *due <= now {
+        // Nothing of it is on its way to the screen.
+        let due = pace::due(open.waits, now, is_hidden, was_shown);
+        open.waits = Some(due);
+        if due <= now {
             open.waits = None;
             self.client.drawn(name, (now / 1_000_000) as u32);
             return Ok(again);
         }
-        Ok(again.into_iter().chain([*due]).min())
+        Ok(again.into_iter().chain([due]).min())
     }
 
     /// Returns what that does to the clipboard.

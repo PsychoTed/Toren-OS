@@ -239,6 +239,7 @@ pub struct ToplevelWindow {
     frame: u64,
     state: WindowState,
     focused: bool,
+    minimized: bool,
     /// What the user has picked in the dialog that is open.
     chosen: Vec<OwnedHandle>,
 }
@@ -377,6 +378,7 @@ impl ToplevelWindow {
             frame: 1,
             state,
             focused: false,
+            minimized: false,
             chosen: Vec::new(),
         };
         window.set_title(name)?;
@@ -392,7 +394,9 @@ impl ToplevelWindow {
             CompositorEvent::PointerSelected,
         )?;
         match ask(ep, ClientEvent::SelectActivity, None)? {
-            Some(CompositorEvent::Activity { focused, .. }) => window.focused = focused,
+            Some(CompositorEvent::Activity { focused, minimized }) => {
+                (window.focused, window.minimized) = (focused, minimized);
+            }
             _ => return Err(Error::InvalidArgument),
         }
         Ok(Some(window))
@@ -469,6 +473,11 @@ impl ToplevelWindow {
     /// Whether it gets the keys.
     pub fn has_focus(&self) -> bool {
         self.focused
+    }
+
+    /// Whether nobody can see it.
+    pub fn is_minimized(&self) -> bool {
+        self.minimized
     }
 
     /// The scale that a program should draw for: pixels for each of its units.
@@ -564,7 +573,8 @@ impl ToplevelWindow {
                     ask(ep, ClientEvent::CloseAnswer { serial, decision }, None)?;
                     news.close = true;
                 }
-                Some(CompositorEvent::Activity { focused, .. }) => {
+                Some(CompositorEvent::Activity { focused, minimized }) => {
+                    self.minimized = minimized;
                     if focused != self.focused {
                         self.focused = focused;
                         news.told = Some(self.told());

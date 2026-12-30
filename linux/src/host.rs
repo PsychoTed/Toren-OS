@@ -3,8 +3,8 @@
 use crate::files::Open;
 use crate::shared::FileAccess;
 use crate::{
-    About, Cards, Info, Known, NetSocket, Network, Opened, Registers, SharedFile, Terminal, Timer,
-    Watcher, Watching,
+    About, Cards, Info, Known, NetError, NetSocket, Network, Opened, Registers, SentSocket,
+    SharedFile, Terminal, Timer, Transport, Watcher, Watching,
 };
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -686,6 +686,11 @@ pub trait Processes {
     fn new_session(&mut self) -> Result<(), HostError>;
     /// Send this program `signal` when its parent ends, 0 for none (`PR_SET_PDEATHSIG`). Its children start with none.
     fn end_with_parent(&mut self, signal: u32);
+    /// Whether all other processes that have the same root folder as this one, also when one of them changes it
+    /// ([`Process::shares_folder`]), are locked in ([`Host::confine`]).
+    ///
+    /// [`Process::shares_folder`]: crate::Process::shares_folder
+    fn sharers_are_confined(&mut self) -> bool;
     /// Signal 0 only checks that somebody is there (`NotFound`).
     fn send(&mut self, target: Target, info: Info) -> Result<(), HostError>;
     /// Take the next signal that somebody sent to this program, or to the thread with this number.
@@ -821,6 +826,17 @@ pub trait Host {
     }
     /// Take the network away from this process, which has no sockets there, and from all that it starts from now on.
     fn leave_network(&mut self) {}
+    /// Put a socket of the network on its way to another program, held once. It stays here too.
+    fn send_socket(&mut self, _: NetSocket) -> Result<SentSocket, NetError> {
+        Err(NetError::Elsewhere)
+    }
+    /// It has arrived: this process has it now, held once. That works once, and does not end the hold on `sent`.
+    fn receive_socket(&mut self, _sent: SentSocket, _: Transport) -> Result<NetSocket, NetError> {
+        Err(NetError::Elsewhere)
+    }
+    fn hold_sent(&mut self, _: SentSocket) {}
+    /// Without a hold it is gone, if nobody has received it.
+    fn release_sent(&mut self, _: SentSocket) {}
 
     fn read_memory(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), HostError>;
     fn write_memory(&mut self, addr: u64, data: &[u8]) -> Result<(), HostError>;
@@ -998,6 +1014,10 @@ pub mod testing {
 
         fn end_with_parent(&mut self, _signal: u32) {}
 
+        fn sharers_are_confined(&mut self) -> bool {
+            true
+        }
+
         fn send(&mut self, _target: Target, _info: Info) -> Result<(), HostError> {
             Err(HostError::NotFound)
         }
@@ -1119,6 +1139,28 @@ pub mod testing {
 
         fn leave_network(&mut self) {
             self.network = None;
+        }
+
+        fn send_socket(&mut self, socket: NetSocket) -> Result<SentSocket, NetError> {
+            self.hold_sent(socket);
+            Ok(socket)
+        }
+
+        fn receive_socket(
+            &mut self,
+            sent: SentSocket,
+            _: Transport,
+        ) -> Result<NetSocket, NetError> {
+            self.hold_sent(sent);
+            Ok(sent)
+        }
+
+        fn hold_sent(&mut self, sent: SentSocket) {
+            self.network.as_mut().unwrap().hold(sent);
+        }
+
+        fn release_sent(&mut self, sent: SentSocket) {
+            self.network.as_mut().unwrap().release(sent);
         }
 
         fn pipes(&mut self) -> &mut PipeTable {
