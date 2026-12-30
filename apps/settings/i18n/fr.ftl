@@ -91,7 +91,7 @@ network = Réseau
 network-hint = Toren sépare le pilote d'une carte réseau de tout le reste. Pour tenir aussi la carte elle-même à l'écart de la mémoire de Toren, l'ordinateur a besoin d'une IOMMU.
 network-cards = Utiliser une carte que cet ordinateur ne peut pas isoler
 network-risk = Cela donne le Wi-Fi et le câble sans IOMMU en service. Mais qui prend le contrôle du pilote ou de la carte, par exemple par Wi-Fi, peut alors lire et modifier tout ce qui est sur l'ordinateur.
-network-off = Sinon, une telle carte n'est pas utilisée, mais un adaptateur réseau USB fonctionne. Une carte bien isolée est toujours utilisée.
+network-off = Sinon, cette carte n'est pas utilisée ; un adaptateur réseau USB fonctionne. Un changement peut redémarrer le réseau : il s'arrête un instant, et les téléchargements aussi.
 network-not-installed = Toren n'a pas démarré depuis un disque où il est installé : le choix ne peut pas être enregistré ici. Sur la ligne de démarrage, cards=shielded fait la même chose.
 
 security = Sécurité
@@ -158,6 +158,7 @@ cards = Cartes réseau impossibles à isoler
 cards-all = Utilisées
 cards-shielded = Non utilisées
 cards-hint = Sans cela, une telle carte n'est pas utilisée : Wi-Fi intégré et câble peuvent s'arrêter. Avec, qui prend le contrôle de la carte peut tout lire et modifier. Aucun coût.
+cards-restart = L'enregistrement redémarre le réseau. Wi-Fi et câble s'arrêtent quelques secondes, et les téléchargements aussi.
 always-apart = Les programmes sont séparés
 always-apart-hint = Chaque programme a sa propre mémoire et n'atteint que ce qu'il a reçu.
 always-code = Le code exécutable ne peut pas être modifié
@@ -174,8 +175,14 @@ missing-guesses-open = Une protection contre ces fuites est inactive ou manque s
 missing-threads = Deux threads dans un cœur
 missing-threads-hint = Sur un processeur à deux threads par cœur, un programme peut découvrir ce qu'un autre fait sur le même cœur.
 protection-saved = Enregistré. Cela s'applique maintenant.
-protection-saved-cards = Enregistré. Le choix des cartes réseau s'applique au prochain démarrage, les autres maintenant.
+protection-starts = Enregistré. Le réseau redémarre.
 protection-saved-later = Enregistré. Cela s'applique au prochain démarrage.
 protection-asks = Appuyez sur Ctrl+Alt+Suppr et autorisez-le dans les deux minutes. D'ici là, rien ne change.
 protection-not-allowed = Pas autorisé à temps, ou une autre demande est arrivée. Rien n'a été modifié.
 protection-not-saved = Le choix n'a pas pu être enregistré. Réessayez.
+
+permissions = Autorisations des apps
+permissions-hint = Chaque programme peut être autorisé ou non à utiliser Internet, votre réseau local, le son et les fichiers. Vos changements s’appliquent aussitôt.
+show-rights = Afficher toutes les apps
+show-rights-hint = Ce que chaque programme peut faire, dans une fenêtre à part
+error-permissions = La fenêtre n’a pas pu s’ouvrir. Réessayez.

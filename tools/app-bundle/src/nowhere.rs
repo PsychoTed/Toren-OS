@@ -172,4 +172,8 @@ impl Disk for Nowhere {
     fn free(&mut self) -> Result<u64> {
         Ok(u64::MAX)
     }
+
+    fn make_room(&mut self) -> Result<bool> {
+        Ok(false)
+    }
 }

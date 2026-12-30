@@ -57,6 +57,12 @@ pub fn icon<M>(section: Section) -> Canvas<M> {
             LINE,
             INK,
         ),
+        // Two switches, one on and one off.
+        Section::Permissions => c
+            .stroke_rect(3.0, 4.5, 18.0, 6.0, LINE, INK)
+            .circle(17.5, 7.5, 1.8, INK)
+            .stroke_rect(3.0, 13.5, 18.0, 6.0, LINE, INK)
+            .stroke_circle(6.5, 16.5, 1.2, LINE, INK),
         Section::Logs => c
             .stroke_rect(4.0, 4.0, 16.0, 16.0, LINE, INK)
             .line(8.0, 9.0, 16.0, 9.0, LINE, INK)

@@ -103,25 +103,31 @@ const CASE_SESSION_LAUNCHER: u8 = 233;
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
 pub static BOOT_START_TSC: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// Whether what has entered the kernel had IBRS there: by `Process::foreign`, then by whether it did.
+/// Only for `take_entries`: it would make the measured calls slower.
+#[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+static COUNTS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Whether the kernel was guarded where it was entered: by `Process::foreign`, then by whether it did.
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
 static ENTRIES: [[core::sync::atomic::AtomicU64; 2]; 2] = [const { [const { core::sync::atomic::AtomicU64::new(0) }; 2] }; 2];
 
 /// At each system call.
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
 pub fn count_entry() {
-    if !crate::arch::cpu::pretends_ibrs() {
+    if !COUNTS.load(Ordering::Relaxed) {
         return;
     }
     crate::sync::without_interrupts(|| {
         let guarded = crate::sched::current_process().is_some_and(|p| p.foreign());
-        ENTRIES[usize::from(guarded)][usize::from(crate::arch::smp::ibrs_here())].fetch_add(1, Ordering::Relaxed);
+        ENTRIES[usize::from(guarded)][usize::from(crate::arch::smp::guards_entry())].fetch_add(1, Ordering::Relaxed);
     });
 }
 
-/// The system calls of foreign programs with and without IBRS, and those of others with it, since the last time.
+/// The system calls of foreign programs with and without a guard, and those of others with it, since the last time. `on`: they are counted
+/// from now on.
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
-pub fn take_entries() -> (u64, u64, u64) {
+pub fn take_entries(on: bool) -> (u64, u64, u64) {
+    COUNTS.store(on, Ordering::Relaxed);
     let take = |guarded: usize, ibrs: usize| ENTRIES[guarded][ibrs].swap(0, Ordering::Relaxed);
     (take(1, 1), take(1, 0), take(0, 1))
 }

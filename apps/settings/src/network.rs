@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The page Network: whether Toren uses a network card that this computer cannot fully shield (ADR-0067, the
-//! amendment). The kernel reads it at the next start. The page Security has the same choice among the others.
+//! amendment). The network restarts for it. The page Security has the same choice among the others.
 
 use crate::appearance::{Msg as PageMsg, Worker};
 use crate::ids;

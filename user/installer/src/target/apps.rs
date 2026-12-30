@@ -145,7 +145,7 @@ impl Shown {
                 (self.bytes, self.quarters) = (bytes, 0);
                 say!("installer:   {name}, {} MB\n", bytes.div_ceil(MB));
             }
-            Progress::Fetched(bytes) => {
+            Progress::Done(bytes) => {
                 let quarters = bytes.saturating_mul(4) / self.bytes.max(1);
                 if quarters > self.quarters {
                     self.quarters = quarters;

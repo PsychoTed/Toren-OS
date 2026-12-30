@@ -36,7 +36,7 @@ pub struct Part<'a> {
     /// How many bytes to fetch.
     pub size: u64,
     /// How long the file is unpacked, says the delta.
-    unpacked: u64,
+    pub unpacked: u64,
     /// The kind and the checksum of each object in it, 33 bytes.
     objects: &'a [u8],
 }

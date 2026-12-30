@@ -319,7 +319,7 @@ kernel does not follow cannot be made, so the page never promises what is not do
 The page also lists every protection against flaws of the processor (John, 2026-12-29), and says of each what the kernel says: this processor needs it and it is on, needs it but it is missing,
 does it itself, or does not have the flaw. Page table isolation (Meltdown) and the clearing of buffers (`VERW`) are in the list without a choice.
 
-**A choice applies at once** (John, 2026-12-29: no needless restarts), except `network.cards`, which the kernel reads only at the start. The service first saves
+**A choice applies at once** (John, 2026-12-29: no needless restarts). For other network cards the network restarts, and the page says so before the user saves ([ADR-0067](0067-lending-a-network-card-to-the-driver-vm.md)). The service first saves
 the choice and then tells the kernel, with `protection_set` ([ADR-0075](0075-the-threads-of-a-core.md)). If the kernel does not take it, it still applies from the next start.
 The page does not trust that it went well: it asks the kernel what holds now (`sys_info`), and says "now" only then.
 

@@ -110,13 +110,19 @@ global_asm!(
     "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
     "cld",
     // From here on no branch follows what the program has taught the CPU (`cpu::KernelBranches`).
-    "cmp byte ptr gs:[{ibrs}], 0",
+    "movzx eax, byte ptr gs:[{at_entry}]",
+    "test eax, eax",
     "je 8f",
+    "cmp eax, {entry_ibrs}",
+    "jne 9f",
     "mov ecx, {spec_ctrl}",
     "mov eax, 1",
     "xor edx, edx",
     "wrmsr",
-    // Also when the branch above was guessed wrong.
+    "jmp 8f",
+    "9:",
+    super::cpu::entry_barrier!(),
+    // Also when the branches above were guessed wrong.
     "8: lfence",
     "mov rdi, rsp",
     "mov rbp, rsp",
@@ -201,7 +207,8 @@ global_asm!(
     kernel_rsp = const super::smp::PERCPU_KERNEL_RSP,
     entry_stack = const super::smp::PERCPU_ENTRY_STACK,
     from_user = sym from_user,
-    ibrs = const super::smp::PERCPU_IBRS,
+    at_entry = const super::smp::PERCPU_AT_ENTRY,
+    entry_ibrs = const super::cpu::ENTRY_IBRS,
     spec_ctrl = const super::cpu::IA32_SPEC_CTRL,
 );
 

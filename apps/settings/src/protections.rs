@@ -12,6 +12,9 @@ use toren_settings::{ASK_NS, Barrier, Branches, Change, NetworkCards, Threads, V
 /// How often the settings are read again while a wish waits for the user.
 pub const TICK: core::time::Duration = core::time::Duration::from_secs(1);
 
+/// How long the network may take to start again. It is there after some seconds, and its old card is waited for up to ten.
+const START_SECONDS: u64 = 60;
+
 /// What is saved, or wished for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Protections {
@@ -82,10 +85,10 @@ pub struct Wishes<W> {
     next: Option<Protections>,
     /// What waits for the user, and for how many seconds more.
     asked: Option<(Protections, u64)>,
-    /// The wish changes the choice of network cards, which the kernel looks at only when it starts, and others.
-    changes: (bool, bool),
     /// The wish is saved, and the kernel is asked what holds now.
     settled: bool,
+    /// For so many seconds more the kernel is asked if the network has started again.
+    starting: u64,
     pub status: Status,
 }
 
@@ -99,8 +102,8 @@ impl<W: Worker<Request, Option<Answer>>> Wishes<W> {
             busy: false,
             next: None,
             asked: None,
-            changes: (false, false),
             settled: false,
+            starting: 0,
             status: Status::None,
         }
     }
@@ -114,9 +117,14 @@ impl<W: Worker<Request, Option<Answer>>> Wishes<W> {
         self.asked.is_some()
     }
 
+    /// Something is to happen each [`TICK`].
+    pub fn ticks(&self) -> bool {
+        self.waits() || self.starting > 0
+    }
+
     /// The user opened the page.
     pub fn open(&mut self) {
-        if !self.waits() {
+        if !self.ticks() {
             self.status = Status::None;
         }
         self.saved = (self.read)();
@@ -136,18 +144,13 @@ impl<W: Worker<Request, Option<Answer>>> Wishes<W> {
         };
         self.status = Status::None;
         self.asked = None;
+        self.starting = 0;
+        self.settled = false;
         if self.busy {
             self.next = Some(wanted);
             return;
         }
         self.next = None;
-        self.changes = (
-            wanted.cards != saved.cards,
-            Protections {
-                cards: saved.cards,
-                ..wanted
-            } != saved,
-        );
         self.asked = Some((wanted, ASK_NS / 1_000_000_000));
         self.worker.start(wanted.request(saved));
         self.busy = true;
@@ -181,8 +184,12 @@ impl<W: Worker<Request, Option<Answer>>> Wishes<W> {
         }
     }
 
-    /// Each [`TICK`] while a wish waits: the user may have allowed it.
+    /// Each [`TICK`] while a wish waits: the user may have allowed it. Or while the network restarts: it may be there.
     pub fn tick(&mut self) {
+        if self.starting > 0 && !self.busy {
+            self.starting -= 1;
+            self.look();
+        }
         let Some((wanted, left)) = self.asked.filter(|_| !self.busy) else {
             return;
         };
@@ -200,23 +207,31 @@ impl<W: Worker<Request, Option<Answer>>> Wishes<W> {
     fn settle(&mut self) {
         self.asked = None;
         self.settled = true;
+        self.starting = 0;
         self.status = Status::None;
         self.look();
     }
 
     fn tell_saved(&mut self) {
-        if !core::mem::take(&mut self.settled) {
+        let first = core::mem::take(&mut self.settled);
+        if !first && !matches!(self.status, Status::Good(ids::PROTECTION_STARTS, _)) {
             return;
+        }
+        if first {
+            self.starting = START_SECONDS;
         }
         let holds = match (self.saved, self.facts) {
             (Some(saved), Some(facts)) => crate::security::holds(saved, facts),
-            _ => false,
+            _ => Some(false),
         };
-        let says = match (holds, self.changes) {
-            (true, (false, _)) => ids::PROTECTION_SAVED,
-            (true, (true, true)) => ids::PROTECTION_SAVED_CARDS,
+        let says = match holds {
+            None if self.starting > 0 => ids::PROTECTION_STARTS,
+            Some(true) => ids::PROTECTION_SAVED,
             _ => ids::PROTECTION_SAVED_LATER,
         };
+        if says != ids::PROTECTION_STARTS {
+            self.starting = 0;
+        }
         self.status = Status::Good(says, String::new());
     }
 

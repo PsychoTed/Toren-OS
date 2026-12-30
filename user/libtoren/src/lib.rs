@@ -287,6 +287,8 @@ pub enum Protection {
     KernelFromAll,
     KernelFromGuarded,
     KernelOpen,
+    /// Only network cards that are fully shielded are used (`true`), or all. The network may restart for it, which is not waited for.
+    ShieldedCards(bool),
 }
 
 /// Changes what programs are protected from, now (ABI `protection-set`, ADR-0075). When it returns, that holds on every core.
@@ -299,6 +301,7 @@ pub fn protection_set(protection: Handle, choice: Protection) -> Result<(), Erro
         Protection::Guard => (1, 3),
         Protection::Shared => (1, 4),
         Protection::Barrier(on) => (2, if on { 1 } else { 2 }),
+        Protection::ShieldedCards(only) => (3, if only { 1 } else { 2 }),
         Protection::KernelFromAll => (4, 1),
         Protection::KernelFromGuarded => (4, 2),
         Protection::KernelOpen => (4, 3),

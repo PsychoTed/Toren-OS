@@ -732,7 +732,7 @@ extern "C" fn start(startup: *const u8) -> ! {
         if &e[..len] == b"protection" {
             let handle = u64::from(u32_at(e, 24));
             let &[which, b' ', value] = args.strip_prefix(b"protection ").unwrap_or(b"") else { fail(150, b"arguments") };
-            for (which, value, more) in [(0, 1, 0), (3, 1, 0), (1, 0, 0), (1, 5, 0), (2, 0, 0), (2, 3, 0), (1, 3, 1), (2, 1, 1), (4, 0, 0), (4, 4, 0), (4, 2, 1)] {
+            for (which, value, more) in [(0, 1, 0), (3, 0, 0), (3, 3, 0), (3, 1, 1), (5, 1, 0), (1, 0, 0), (1, 5, 0), (2, 0, 0), (2, 3, 0), (1, 3, 1), (2, 1, 1), (4, 0, 0), (4, 4, 0), (4, 2, 1)] {
                 if syscall5(SYS_PROTECTION_SET, handle, which, value, more, 0) != (INVALID_ARGUMENT, 0) {
                     fail(151, b"bad protection accepted");
                 }

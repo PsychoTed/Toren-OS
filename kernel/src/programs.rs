@@ -221,15 +221,15 @@ pub(crate) fn start_named(
 
 /// Start any native module with the boot files selected by its launcher.
 /// Waits until `process` ends, and starts it `again`, up to `times` times. Returns when nothing runs any more. `what` it is,
-/// and what is lost then, for the log. An end that is `meant` is not counted: the program wants to be started again.
+/// and what is lost then, for the log. An end that is `meant` is not counted: the program or the user wants it to be started again.
 pub(crate) fn keep_running(
-    what: &str, loss: &str, times: u32, meant: Option<process::ExitStatus>, mut process: Arc<Process>,
+    what: &str, loss: &str, times: u32, meant: &dyn Fn(process::ExitStatus) -> bool, mut process: Arc<Process>,
     again: &dyn Fn() -> Result<Arc<Process>, StartError>,
 ) {
     let mut ends = 0;
     loop {
         let status = process.wait_for_exit();
-        if meant != Some(status) {
+        if !meant(status) {
             ends += 1;
         }
         if ends > times {
@@ -1472,6 +1472,21 @@ pub fn test_user_protection() -> bool {
             ok = false;
         }
     }
+    // No guest runs here that would have to start again (`driver_vm_cards` has one).
+    #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+    {
+        use core::sync::atomic::Ordering::Relaxed;
+        let only = &crate::arch::pci::ONLY_SHIELDED;
+        let chosen = only.load(Relaxed);
+        for (args, want) in [("protection 3 1", true), ("protection 3 2", false)] {
+            let status = run(args, rights::SEND);
+            if status != Some(Exited(crate::syscall::OK as u32)) || only.load(Relaxed) != want {
+                crate::test::line(format_args!("user_protection {args:?} {status:?}"));
+                ok = false;
+            }
+        }
+        only.store(chosen, Relaxed);
+    }
     // Every call that the program tries is refused then, so it ends at the first.
     let before = now();
     let mut status = None;
@@ -1486,11 +1501,11 @@ pub fn test_user_protection() -> bool {
     {
         let before = crate::arch::smp::branches();
         ok &= crate::arch::smp::set_branches(crate::cpu::Branches::Guard);
-        crate::test::take_entries();
+        crate::test::take_entries(true);
         let started = start_image(Personality::Linux, module.name.as_str(), module.bytes(), "guarded", &[], &[], None);
         let status = started.ok().and_then(|p| p.wait(20_000));
-        let entries = crate::test::take_entries();
-        ok &= status == Some(Exited(0)) && match (crate::arch::cpu::pretends_ibrs(), entries) {
+        let entries = crate::test::take_entries(false);
+        ok &= status == Some(Exited(0)) && match (security.branches == crate::arch::KernelBranches::EachEntry, entries) {
             (true, (with, without, others)) => with >= 100 && without == 0 && others == 0,
             (false, _) => true,
         };

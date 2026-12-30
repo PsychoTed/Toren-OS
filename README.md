@@ -56,9 +56,9 @@ The reasons are in [docs/DESIGN.md](docs/DESIGN.md).
 **Works on real computers:** the desktop with movable windows, themes, a terminal, files, a calculator and a few games; a shell where commands
 have both DOS and Linux names; USB keyboards and mice, SATA disks, some laptop touchpads; installing to a disk;
 reading FAT, exFAT, ext4 and NTFS disks; built-in Wi-Fi on two laptops and a tablet, the ones where it has been tried; installing a Linux app from
-Flathub and using it; built-in sound on one laptop; and a [Raspberry Pi 5](docs/AARCH64.md) with the desktop, files and network.
+Flathub and using it; built-in sound on one laptop, and music in Firefox; and a [Raspberry Pi 5](docs/AARCH64.md) with the desktop, files and network.
 
-**Only tried in QEMU:** Windows programs with windows, through Wine, and their installers; sound from Linux and Windows programs; USB network adapters (CDC-ECM); writing to NVMe disks;
+**Only tried in QEMU:** Windows programs with windows, through Wine, and their installers; sound from Windows programs; USB network adapters (CDC-ECM); writing to NVMe disks;
 updating an installed Toren. The drivers of Linux for many more network cards are there, but nobody has tried them.
 
 **Does not work yet:** graphics acceleration, a lock screen, sleep, Bluetooth, and copy and paste

@@ -15,7 +15,7 @@ pub mod protocol;
 pub use protocol::Volume;
 
 const WIDTH: u32 = 300;
-const HEIGHT: u32 = 120;
+const HEIGHT: u32 = 144;
 const GAP: u32 = 4;
 /// Of a step with the wheel or the arrow keys.
 const STEP: u8 = 5;
@@ -407,7 +407,7 @@ mod tests {
             click(&mut panel, place, Point(place.0 + 50, place.1 + 64));
             assert_eq!(panel.next(), None);
         }
-        for line in ["volume-none", "volume-off", "volume-now"] {
+        for line in ["volume-none", "volume-off", "volume-now", "volume-outputs"] {
             assert_ne!(crate::i18n::text(line), line);
         }
     }

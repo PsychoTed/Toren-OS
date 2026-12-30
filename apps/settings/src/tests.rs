@@ -232,6 +232,23 @@ fn status<L: Fn() -> Option<Values>>(ui: &Ui<Page<L, Calls, LogCalls>>) -> Strin
     status.map(|n| n.name.clone()).unwrap_or_default()
 }
 
+/// The list is a window of the system, which this page only opens.
+#[test]
+fn the_page_about_apps_opens_the_list_of_rights() {
+    let logs = Some(LogCalls::default());
+    let mut ui = open_with(|| Some(look()), None, logs, "en");
+    press(&mut ui, "App permissions");
+    press(&mut ui, "Show all apps");
+    let wanted = ui.take_pick().unwrap();
+    assert!(wanted.rights && !wanted.in_app && wanted.name.is_empty());
+    ui.set_opened_in_app(Err(PickError::Failed));
+    assert_eq!(status(&ui), "The window could not be opened. Try again.");
+    press(&mut ui, "Show all apps");
+    assert!(ui.take_pick().is_some());
+    ui.set_opened_in_app(Ok(()));
+    assert_eq!(status(&ui), "");
+}
+
 #[test]
 fn export_writes_the_picked_file_and_says_so() {
     let mut ui = ui(|| Some(look()), "sv");
@@ -528,7 +545,7 @@ impl LogPage {
         let mut ui = open_with(look, None, Some(calls.clone()), language);
         // Nothing is asked before the page is open.
         assert_eq!(ui.next_timer(), None);
-        go(&mut ui, 3);
+        go(&mut ui, 4);
         Self {
             ui,
             calls,
@@ -1357,9 +1374,10 @@ fn the_network_switch_shows_what_is_saved() {
     page.save(shielded);
     assert_eq!(page.answer(Some(Answer::Protection(Protected::Saved))), "");
     assert_eq!(page.jobs(), [logs::Request::Security]);
-    // The kernel looks at the network cards only when it starts.
+    // What the kernel says counts, not that it is saved.
+    let facts = TWO_THREADS | security::ALL_CARDS << security::CARDS;
     assert_eq!(
-        page.answer(Some(Answer::Security(Some(TWO_THREADS)))),
+        page.answer(Some(Answer::Security(Some(facts)))),
         SAVED_LATER
     );
     assert_eq!(page.switch().checked, Some(false));
@@ -1503,12 +1521,8 @@ fn a_level_sets_every_choice_and_less_protection_waits_for_the_user() {
         if facts == LEAKS {
             one = one & !(3 << security::BRANCHES_WHO) | 1 << security::BRANCHES_WHO;
         }
-        let status = page.answer(Some(Answer::Security(Some(
-            one | security::ONE_THREAD_WORKS,
-        ))));
-        assert!(
-            status.starts_with("Saved. The choice of network cards applies from the next start")
-        );
+        let one = one | security::ONE_THREAD_WORKS | security::ONLY_SHIELDED << security::CARDS;
+        assert_eq!(page.answer(Some(Answer::Security(Some(one)))), SAVED);
         assert_eq!(page.chosen(), ["Locked"]);
         assert!(!page.says("Undo"));
     }
@@ -1584,6 +1598,68 @@ fn choices_of_the_users_own_show_what_the_processor_does() {
         page.click("Recommended");
         assert!(!page.says("Undo"));
     }
+}
+
+#[test]
+fn the_choice_of_network_cards_says_when_the_network_restarts() {
+    use logs::{Answer, Protected};
+    const STARTS: &str = "Saved. The network is starting again.";
+    const WARNS: &str = "Saving restarts the network.";
+    let cards = |state| TWO_THREADS | state << security::CARDS | security::CARDS_RESTART;
+    let all = cards(security::ALL_CARDS);
+    let shielded = Protections {
+        cards: NetworkCards::Shielded,
+        ..NEW
+    };
+    let saved = || {
+        let mut page = ProtectionPage::security(all);
+        page.open("Network cards");
+        assert!(!page.says(WARNS));
+        page.press();
+        assert!(page.says(WARNS));
+        page.click("Save");
+        page.jobs();
+        page.save(shielded);
+        page.answer(Some(Answer::Protection(Protected::Saved)));
+        assert_eq!(page.jobs(), [logs::Request::Security]);
+        page
+    };
+    // The page asks until the network is there.
+    let mut page = saved();
+    for _ in 0..3 {
+        let facts = Some(cards(security::STARTING));
+        assert_eq!(page.answer(Some(Answer::Security(facts))), STARTS);
+        page.wait(1);
+        assert_eq!(page.jobs(), [logs::Request::Security]);
+    }
+    let only = Some(cards(security::ONLY_SHIELDED));
+    assert_eq!(page.answer(Some(Answer::Security(only))), SAVED);
+    page.wait(5);
+    assert!(page.jobs().is_empty());
+    // It does not come, or the kernel says that the choice does not hold.
+    let mut page = saved();
+    let mut last = String::new();
+    for _ in 0..70 {
+        last = page.answer(Some(Answer::Security(Some(cards(security::STARTING)))));
+        page.wait(1);
+        if page.jobs().is_empty() {
+            break;
+        }
+    }
+    assert_eq!(last, SAVED_LATER);
+    assert_eq!(
+        saved().answer(Some(Answer::Security(Some(all)))),
+        SAVED_LATER
+    );
+    // Something else is no reason to warn, and neither is a computer where the choice changes nothing.
+    let mut page = ProtectionPage::security(all);
+    page.open("Two threads");
+    page.click("One at");
+    assert!(!page.says(WARNS));
+    let mut page = ProtectionPage::security(all & !security::CARDS_RESTART);
+    page.open("Network cards");
+    page.press();
+    assert!(!page.says(WARNS));
 }
 
 #[test]
@@ -1742,7 +1818,8 @@ fn the_protection_pages_fit_in_every_language() {
         let gone = NEWER & !security::BOTH_THREADS_WORK | security::LEFT << security::BUFFERS;
         let unknown = ProtectionPage::new(language, saved, Some(LEAKS));
         let nothing = security::NOTHING << security::BRANCHES | security::LEFT << security::BUFFERS;
-        let mut pages: Vec<_> = [0, TWO_THREADS, LEAKS, NEWER, gone, nothing]
+        let restart = LEAKS | security::ALL_CARDS << security::CARDS | security::CARDS_RESTART;
+        let mut pages: Vec<_> = [0, TWO_THREADS, LEAKS, NEWER, gone, nothing, restart]
             .into_iter()
             .map(|facts| ProtectionPage::new(language, Some(NEW), Some(facts)))
             .collect();

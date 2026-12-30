@@ -6,7 +6,8 @@ extern crate alloc;
 use crate::protocol::{
     ERR_INTERNAL, ERR_INVALID_NAME, ERR_NOT_FOUND, ERR_TOO_LARGE, KIND_DIR, KIND_FILE, META_SIZE,
     TREE_ADD_NAME, TREE_CREATE, TREE_CREATE_LINK, TREE_IN_USE, TREE_LIST, TREE_LOOKUP,
-    TREE_PERMISSIONS, TREE_READ, TREE_REMOVE, TREE_RENAME, TREE_SPACE, TREE_SYNC, TREE_WRITE,
+    TREE_MAKE_ROOM, TREE_PERMISSIONS, TREE_READ, TREE_REMOVE, TREE_RENAME, TREE_SPACE, TREE_SYNC,
+    TREE_WRITE,
 };
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -229,6 +230,13 @@ impl<F: Files> Disk for Folder<F> {
         self.ask(TREE_SPACE, &[], |answer| {
             let free = answer.get(8..).and_then(|rest| rest.first_chunk());
             free.map(|f| u64::from_le_bytes(*f)).ok_or(BROKEN)
+        })
+    }
+
+    fn make_room(&mut self) -> Result<bool> {
+        self.ask(TREE_MAKE_ROOM, &[], |answer| match answer {
+            [more] => Ok(*more != 0),
+            _ => Err(BROKEN),
         })
     }
 }

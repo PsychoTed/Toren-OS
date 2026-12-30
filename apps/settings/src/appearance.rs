@@ -47,6 +47,9 @@ pub enum Msg {
     Locale(locale::Msg),
     Network(network::Msg),
     Security(security::Msg),
+    /// Open the list of what every app may do, and whether it opened.
+    ShowRights,
+    RightsShown(Result<(), PickError>),
     Picked(Result<PickedFile, PickError>),
 }
 
@@ -58,6 +61,7 @@ pub enum Section {
     Locale,
     Network,
     Security,
+    Permissions,
     Logs,
 }
 
@@ -132,6 +136,8 @@ pub struct Page<L, W, G> {
     shown: Option<Theme>,
     picking: Picking,
     status: Status,
+    /// Of the page Permissions.
+    rights: Status,
 }
 
 impl<L, W, G> Page<L, W, G>
@@ -166,6 +172,7 @@ where
             shown: None,
             picking: Picking::No,
             status: Status::None,
+            rights: Status::None,
         };
         page.start(Job::List);
         page
@@ -259,6 +266,9 @@ where
         }
         if self.security.is_some() {
             pages.push((Section::Security, ids::SECURITY));
+        }
+        if self.has_pages() {
+            pages.push((Section::Permissions, ids::PERMISSIONS));
         }
         if self.logs.is_some() {
             pages.push((Section::Logs, ids::LOGS));
@@ -399,11 +409,11 @@ where
             let tick = Msg::Display(display::Msg::Tick);
             timers.push(every("scale", Duration::from_secs(1), tick));
         }
-        if self.network.as_ref().is_some_and(|n| n.wishes.waits()) {
+        if self.network.as_ref().is_some_and(|n| n.wishes.ticks()) {
             let tick = Msg::Network(network::Msg::Tick);
             timers.push(every("network", protections::TICK, tick));
         }
-        if self.security.as_ref().is_some_and(Security::waits) {
+        if self.security.as_ref().is_some_and(|s| s.wishes.ticks()) {
             let tick = Msg::Security(security::Msg::Tick);
             timers.push(every("security", protections::TICK, tick));
         }
@@ -486,6 +496,16 @@ where
                 if let Some(security) = &mut self.security {
                     security.update(message);
                 }
+            }
+            Msg::ShowRights => {
+                self.rights = Status::None;
+                return Task::ShowRights;
+            }
+            Msg::RightsShown(shown) => {
+                self.rights = match shown {
+                    Ok(()) => Status::None,
+                    Err(_) => Status::Failed(ids::ERROR_PERMISSIONS, String::new()),
+                };
             }
             Msg::Poll => {
                 if let Some(display) = &mut self.display {
@@ -573,6 +593,10 @@ where
         Some(Msg::Picked(result))
     }
 
+    fn opened_in_app(&self, result: Result<(), PickError>) -> Option<Msg> {
+        Some(Msg::RightsShown(result))
+    }
+
     fn key(&self, event: &KeyEvent) -> Option<Msg> {
         match self.section {
             Section::Time => time::key(event).map(Msg::Time),
@@ -625,6 +649,18 @@ where
             (Section::Security, ..) if let Some(security) = &self.security => {
                 page.extend(security.view());
                 security.status()
+            }
+            (Section::Permissions, ..) => {
+                let show = line(ids::SHOW_RIGHTS, ids::SHOW_RIGHTS_HINT, Msg::ShowRights);
+                page.extend([
+                    label(Text::id(ids::PERMISSIONS_HINT))
+                        .align(Align::Start)
+                        .length(Length::Fixed(66)),
+                    column(vec![show.id("show-rights")])
+                        .length(Length::Shrink)
+                        .panel(),
+                ]);
+                &self.rights
             }
             (Section::Logs, _, _, Some(logs)) => {
                 page.extend(logs.view());

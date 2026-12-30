@@ -44,6 +44,14 @@ pub const NO_TRACES: u32 = 1;
 pub const CLEARED: u32 = 2;
 pub const LEFT: u32 = 3;
 
+/// The two bits from here: which network cards are used now.
+pub const CARDS: u32 = 27;
+pub const ALL_CARDS: u32 = 1;
+pub const ONLY_SHIELDED: u32 = 2;
+pub const STARTING: u32 = 3;
+/// The other choice of network cards restarts the network.
+pub const CARDS_RESTART: u32 = 1 << 29;
+
 /// The number in the two bits from `at`.
 fn pair(facts: u32, at: u32) -> u32 {
     facts >> at & 3
@@ -85,11 +93,22 @@ fn branches_now(facts: u32) -> Option<Branches> {
     }
 }
 
-/// Whether the kernel, which says `facts`, already does what is `saved`, but for the network cards.
-pub fn holds(saved: Protections, facts: u32) -> bool {
-    threads_now(facts).is_none_or(|now| now == saved.threads)
+/// `None`: no network card depends on the choice here, or the network is just starting.
+fn cards_now(facts: u32) -> Option<NetworkCards> {
+    match pair(facts, CARDS) {
+        ALL_CARDS => Some(NetworkCards::All),
+        ONLY_SHIELDED => Some(NetworkCards::Shielded),
+        _ => None,
+    }
+}
+
+/// Whether the kernel, which says `facts`, already does what is `saved`. `None`: all but the network, which is starting.
+pub fn holds(saved: Protections, facts: u32) -> Option<bool> {
+    let holds = threads_now(facts).is_none_or(|now| now == saved.threads)
         && barrier_now(facts).is_none_or(|now| now == saved.barrier)
         && branches_now(facts).is_none_or(|now| now == saved.branches)
+        && cards_now(facts).is_none_or(|now| now == saved.cards);
+    (!holds || pair(facts, CARDS) != STARTING).then_some(holds)
 }
 
 /// One protection, with a page of its own.
@@ -334,8 +353,12 @@ impl<W: Worker<Request, Option<Answer>>> Security<W> {
             Part::Missing => self.missing(),
         };
         if matches!(self.part, Part::Levels | Part::Guards | Part::Guard(_))
-            && self.changed().is_some()
+            && let Some(draft) = self.changed()
         {
+            let cards = self.saved().is_some_and(|saved| saved.cards != draft.cards);
+            if cards && self.fact(CARDS_RESTART) {
+                page.push(text(ids::CARDS_RESTART, 2));
+            }
             page.push(
                 row(vec![
                     press(ids::SECURITY_UNDO, Msg::Undo),
@@ -429,7 +452,11 @@ impl<W: Worker<Request, Option<Answer>>> Security<W> {
             Guard::Branches => {
                 chosen.branches == saved.branches && branches_now(facts) != Some(saved.branches)
             }
-            Guard::Meltdown | Guard::Buffers | Guard::Cards => false,
+            Guard::Cards => {
+                chosen.cards == saved.cards
+                    && cards_now(facts).is_some_and(|now| now != saved.cards)
+            }
+            Guard::Meltdown | Guard::Buffers => false,
         }
     }
 

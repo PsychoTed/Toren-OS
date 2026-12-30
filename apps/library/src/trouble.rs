@@ -11,6 +11,8 @@ const ANSWER: u32 = 208;
 const OFFLINE: u32 = 2;
 /// The file service's code when somebody else has the folder.
 const BUSY: u32 = 22;
+/// Its code when the room ran out.
+const FULL: u32 = 7;
 
 pub fn explain(code: u32) -> Text {
     let detail = code & exit::DETAIL;
@@ -20,6 +22,7 @@ pub fn explain(code: u32) -> Text {
         exit::SERVER if DISTRUSTED.contains(&detail) => ids::DISTRUSTED,
         exit::SERVER => ids::NO_ANSWER,
         exit::DISK if detail == BUSY => ids::TERMINAL_BUSY,
+        exit::DISK if detail == FULL => ids::DISK_FULL,
         exit::REPOSITORY => ids::WRONG_SIGNATURE,
         exit::OLD => ids::OLD_LIST,
         exit::UNKNOWN => ids::NOT_THERE,
