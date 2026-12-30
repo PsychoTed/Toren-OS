@@ -277,36 +277,16 @@ pub fn init_ap() {
     lapic_write(LAPIC_TPR, 0);
     lapic_write(LAPIC_SVR, 0x100 | VEC_SPURIOUS as u32);
     lapic_write(LAPIC_TIMER_DIV, 0x3);
-    lapic_write(LAPIC_LVT_TIMER, VEC_TIMER as u32 | (1 << 17));
-    lapic_write(LAPIC_TIMER_INIT, TIMER_COUNT.load(Ordering::Relaxed) as u32);
+    lapic_write(LAPIC_LVT_TIMER, VEC_TIMER as u32);
+    crate::alarm::start();
 }
 
-/// Timerns fördröjning: hur långt timern hunnit räkna sedan den löste ut,
-/// när hanteraren väl körs (summa, största, antal). Bara information: under
-/// QEMU utan KVM är siffrorna brusiga och används inte som gräns.
-static LAT_SUM: AtomicU64 = AtomicU64::new(0);
-static LAT_MAX: AtomicU64 = AtomicU64::new(0);
-static LAT_N: AtomicU64 = AtomicU64::new(0);
-
-/// Anropas först i timerhanteraren.
-pub fn sample_timer_latency() {
-    let period = TIMER_COUNT.load(Ordering::Relaxed);
-    let current = lapic_read(LAPIC_TIMER_CURRENT) as u64;
-    if period == 0 || current > period {
-        return;
-    }
-    let ticks = period - current;
-    LAT_SUM.fetch_add(ticks, Ordering::Relaxed);
-    LAT_MAX.fetch_max(ticks, Ordering::Relaxed);
-    LAT_N.fetch_add(1, Ordering::Relaxed);
-}
-
-/// (medel, största) fördröjning i mikrosekunder, och antal mätningar.
-pub fn timer_latency_us() -> (u64, u64, u64) {
-    let per_10ms = TIMER_COUNT.load(Ordering::Relaxed).max(1);
-    let n = LAT_N.load(Ordering::Relaxed);
-    let us = |t: u64| t * 10_000 / per_10ms;
-    (us(LAT_SUM.load(Ordering::Relaxed) / n.max(1)), us(LAT_MAX.load(Ordering::Relaxed)), n)
+/// This CPU's timer interrupts once, in `ns` nanoseconds, and forgets what it was set to before.
+pub fn set_timer(ns: u64) {
+    // No tick is further away. Rounded up: too early would be an interrupt for nothing.
+    let ns = ns.min(2 * crate::time::NS_PER_TICK);
+    let count = ns * TIMER_COUNT.load(Ordering::Relaxed) / crate::time::NS_PER_TICK + 1;
+    lapic_write(LAPIC_TIMER_INIT, u32::try_from(count).unwrap_or(u32::MAX));
 }
 
 fn disable_pic() {
@@ -348,7 +328,7 @@ pub fn init(info: &acpi::Info, trace: bool) {
     lapic_write(LAPIC_TPR, 0);
     lapic_write(LAPIC_SVR, 0x100 | VEC_SPURIOUS as u32);
 
-    // Timer: periodisk, 100 Hz.
+    // The timer counts down once each time it is set (`crate::alarm`).
     let result = calibration::calibrate(info).unwrap_or_else(|| {
         crate::panic::bug_with(crate::panic::Bug::TimerCalibrationFailed, format_args!("no reliable CPU, ACPI or PIT clock source"))
     });
@@ -360,8 +340,8 @@ pub fn init(info: &acpi::Info, trace: bool) {
     if trace { crate::println!("Boot: LAPIC timer programming begin"); }
     TIMER_COUNT.store(per_10ms as u64, Ordering::Relaxed);
     lapic_write(LAPIC_TIMER_DIV, 0x3);
-    lapic_write(LAPIC_LVT_TIMER, VEC_TIMER as u32 | (1 << 17));
-    lapic_write(LAPIC_TIMER_INIT, per_10ms);
+    lapic_write(LAPIC_LVT_TIMER, VEC_TIMER as u32);
+    crate::alarm::start();
 
     if trace { crate::println!("Boot: LAPIC timer programming done"); }
     // Externa avbrott via I/O APIC till den här processorn.

@@ -1,7 +1,6 @@
 //! The generic timer: the virtual counter is the clock, and a compare
-//! register gives the scheduler its 100 interrupts a second.
+//! register gives an interrupt when the counter has come so far (`crate::alarm`).
 
-use crate::time::HZ;
 use core::arch::asm;
 
 pub fn frequency() -> u64 {
@@ -27,26 +26,9 @@ pub fn monotonic_ns() -> u64 {
     }
 }
 
-fn interval() -> u64 {
-    (frequency() / HZ).max(1)
-}
-
 // The compare registers: the virtual timer's in EL1. In EL2 the physical timer's, whose EL1
 // names lead to EL2's own (E2H); EL2's virtual timer would do too, but older device trees and
 // QEMU 8.2 do not have its interrupt.
-
-fn compare() -> u64 {
-    let v: u64;
-    // SAFETY: reads this CPU's own timer.
-    unsafe {
-        if super::in_el2() {
-            asm!("mrs {}, cntp_cval_el0", out(reg) v, options(nomem, nostack, preserves_flags));
-        } else {
-            asm!("mrs {}, cntv_cval_el0", out(reg) v, options(nomem, nostack, preserves_flags));
-        }
-    }
-    v
-}
 
 fn set_compare(at: u64) {
     // SAFETY: this CPU's own timer. The ISB takes the interrupt line down
@@ -60,8 +42,14 @@ fn set_compare(at: u64) {
     }
 }
 
+/// This CPU's timer interrupts once, in `ns` nanoseconds, and forgets what it was set to before.
+pub fn set(ns: u64) {
+    let left = u128::from(ns) * u128::from(frequency()) / 1_000_000_000 + 1;
+    set_compare(count().saturating_add(u64::try_from(left).unwrap_or(u64::MAX)));
+}
+
 pub fn start() {
-    set_compare(count() + interval());
+    crate::alarm::start();
     // SAFETY: turns this CPU's own timer on, unmasked; the interrupt handler exists already.
     unsafe {
         if super::in_el2() {
@@ -70,13 +58,4 @@ pub fn start() {
             asm!("msr cntv_ctl_el0, {}", "isb", in(reg) 1u64, options(nomem, nostack, preserves_flags));
         }
     }
-}
-
-/// The interrupt came: set the next one a whole number of intervals after the
-/// last, so that ticks neither drift nor pile up after a long stop.
-pub fn next() {
-    let last = compare();
-    let step = interval();
-    let missed = count().saturating_sub(last) / step;
-    set_compare(last.wrapping_add((missed + 1) * step));
 }

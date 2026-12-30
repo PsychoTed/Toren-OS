@@ -74,7 +74,8 @@ change to the calls.
 * x2APIC only, so the APIC is never reached through memory, and the timer has the deadline mode only.
 * Every interrupt from the program is edge triggered, so it never has to be told when the guest is done with one.
 * `vm_interrupt` interrupts the CPU that runs the guest, or wakes the thread that waits. It does not wait for a tick.
-* The guest's own timer is looked at on each entry and, when it is idle, at the tick. It can be up to 10 ms late.
+* The guest's own timer is looked at on each entry, and the CPU's timer is set to it, also while the guest runs. It can be up to 50 µs late
+  (10 ms until DOS-326).
 
 ### 6. Between the guest and everything else
 
@@ -97,7 +98,7 @@ change to the calls.
 
 ## Open questions
 
-1. Must the guest's timer be better than 10 ms? Wi-Fi drivers mostly wait for the card, but some use short delays.
+1. ~~Must the guest's timer be better than 10 ms?~~ It is since DOS-326: the graphics driver in a guest sleeps 160 µs at a time.
 2. A machine where the TSC stops or varies: refuse to start the guest, or offer another clock?
 3. Which protections against speculation can stay visible to Linux? Their CPUID bits are hidden today, since
    their MSRs are refused, and Linux then reports itself vulnerable.

@@ -336,7 +336,7 @@ fn fail(c: &Call, status: u64) {
 /// When a wait ends.
 #[derive(Clone, Copy)]
 pub struct Deadline {
-    /// Timer tick (`u64::MAX` = never).
+    /// In `monotonic_ns` (`u64::MAX` = never).
     until: u64,
     /// 0 was given: do not wait at all.
     now: bool,
@@ -352,14 +352,11 @@ impl Deadline {
         if ns == 0 {
             return Deadline { until: 0, now: true };
         }
-        let left = ns.saturating_sub(crate::arch::monotonic_ns());
-        let tick_ns = 1_000_000_000 / crate::time::HZ;
-        // Rounded up plus one tick, like `sleep_ms`: never early.
-        Deadline { until: crate::time::ticks().saturating_add(left.div_ceil(tick_ns)).saturating_add(1), now: false }
+        Deadline { until: ns, now: false }
     }
 
     fn passed(&self) -> bool {
-        self.now || crate::time::ticks() >= self.until
+        self.now || crate::arch::monotonic_ns() >= self.until
     }
 }
 
@@ -798,7 +795,7 @@ pub fn test_notify() -> bool {
                 // the deadline ends the wait.
                 let d = after_ms(1000);
                 match wait(&t, rcv, d, &never) {
-                    Ok(b) if crate::time::ticks() < d.until => got |= b,
+                    Ok(b) if crate::arch::monotonic_ns() < d.until => got |= b,
                     _ => break,
                 }
             }

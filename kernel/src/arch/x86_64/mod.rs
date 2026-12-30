@@ -140,9 +140,9 @@ pub fn wait_for_interrupt() {
     unsafe { core::arch::asm!("sti; hlt", options(nomem, nostack)) };
 }
 
-/// Timeravbrottens fördröjning (medel och största i µs, antal). Information.
-pub fn timer_latency_us() -> Option<(u64, u64, u64)> {
-    Some(apic::timer_latency_us())
+/// For [`crate::alarm`] alone.
+pub fn set_timer(ns: u64) {
+    apic::set_timer(ns);
 }
 
 /// Den här CPU:ns index (0 = den som startade). Se `smp::cpu_index`.

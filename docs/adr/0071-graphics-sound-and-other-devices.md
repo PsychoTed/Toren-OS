@@ -158,8 +158,8 @@ The Toren Audio Service of ADR-0018 mixes, and programs reach only it.
 - **USB sound cards for music: Toren's own driver,** as ADR-0018 says. One public standard covers most of them, and nothing stands between. It needs
   isochronous transfers, which `xhci-driver` does not have.
 
-The deadlines decide. A film or a game is content with 10–20 ms of buffer, music with 64 samples needs 1.3 ms. Today the guest's own timer can be 10 ms late when it is
-idle (ADR-0044), so ordinary sound must be driven by the controller's interrupt. The real-time work in ADR-0018 is required for music, not for ordinary sound.
+The deadlines decide. A film or a game is content with 10–20 ms of buffer, music with 64 samples needs 1.3 ms. The guest's own timer could be 10 ms late when it was
+idle until DOS-326 (ADR-0044), so ordinary sound is driven by the controller's interrupt. The real-time work in ADR-0018 is required for music, not for ordinary sound.
 
 **The sound controller has no reset of the PCI kind** as far as we know, only one in its own registers. It shares its slot with the chipset's
 ISA bridge, power control and SMBus, which then form one group [9]. None has a driver in Toren, so it can be lent by ADR-0067's rules. **Decided** (John,
