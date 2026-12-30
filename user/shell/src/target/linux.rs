@@ -161,6 +161,8 @@ pub(super) struct Program<'a> {
     pub reach: Option<u64>,
     /// The same for sound: whether it is heard.
     pub plays: Option<bool>,
+    /// It may draw with the graphics card, if there is one and it has windows.
+    pub draws: bool,
     /// `None`: this shell asks the desktop, if it is in a terminal window.
     pub desktop: Option<Desktop<'a>>,
 }
@@ -854,6 +856,7 @@ impl Shell {
             folders: &[folder],
             reach: Some(reach),
             plays: Some(true),
+            draws: false,
             desktop: None,
         };
         self.start_program(launcher, program, keyboard)
@@ -876,6 +879,7 @@ impl Shell {
             folders,
             reach,
             plays,
+            draws,
             desktop,
         } = program;
         let (image, plan) = make_bundle((runtime.handle(), runtime_len), (program.handle(), len))?;
@@ -905,6 +909,8 @@ impl Shell {
         });
         let (own_sound, sound) = sound.unzip();
         let own_sound = own_sound.unwrap_or(Sound(None));
+        let card = self.graphics.filter(|_| draws && windows.is_some());
+        let card = card.and_then(super::graphics::for_program);
         let has = |there, what| if there { what } else { 0 };
         let servers =
             has(windows.is_some(), places::HAS_WINDOWS) | has(sound.is_some(), places::HAS_SOUND);
@@ -987,6 +993,9 @@ impl Shell {
         // Its programs' sound goes through it alone, too.
         let sound = sound.as_ref();
         grants.add(sound.map(|sound| own("sound", sound, rights::SEND | rights::GRANT)));
+        // And what they draw with the graphics card.
+        let card = card.as_ref();
+        grants.add(card.map(|card| own("graphics", card, rights::SEND | rights::GRANT)));
         // Files for a running app come there.
         let page = rights::READ | rights::WRITE | rights::MAP;
         grants.add([own("input", &keyboard.object, page)]);

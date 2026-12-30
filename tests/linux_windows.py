@@ -6,7 +6,8 @@
 The programs are on the Toren partition: `linux-window` of linux/tests/programs, whose colours are known, and
 `weston-simple-shm`, a real one with the usual library for windows. Checked are the pictures, that a part of one can
 change, that the program hears of the mouse and the keyboard, a menu, the buttons to close and
-to maximize, that the windows go with their program, and that an open one follows another display scale. With `many-windows`
+to maximize, that the windows go with their program, and that an open one follows another display scale. And that the desktop makes a `C:` for
+the first Windows program, with an app that stands in for Wine. With `many-windows`
 64 are open at once, together with two terminals. With `gtk` it is
 `linux-gtk`, a program with GTK 4: typing, a drop-down list, a button, and the window's button to close it. Then the same with a title bar of its own, where Toren draws none. Then the Linux terminal `foot`, with a program in it that
 reads a line and hears of Ctrl+C. Exit status 0 if all of it was seen; QEMU is stopped at the end in either case.
@@ -390,6 +391,10 @@ def test_windows(toren):
         for _ in range(2):
             toren.key("alt-tab")
             time.sleep(1)
+
+    # The desktop asked for it 20 seconds after its start (linux/tests/programs/first_drive.rs).
+    toren.wait_for(b"a first C: for version 7")
+    print("A C: for the first Windows program", flush=True)
 
 
 def test_many(toren):

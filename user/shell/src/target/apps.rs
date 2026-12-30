@@ -63,6 +63,8 @@ struct About {
     /// The [`rights`] that it asks for.
     asks: u8,
     wants_downloads: bool,
+    /// It draws with the graphics card.
+    draws: bool,
 }
 
 /// Whether it can be one name in a path.
@@ -167,6 +169,8 @@ fn about(tfs: Handle, app: &str) -> Result<About, Failed> {
         runtime: text(format_args!("{RUNTIMES}/{base}/{branch}"))?,
         asks: network | if sound { rights::SOUND } else { 0 },
         wants_downloads: downloads::wants(about.list("Context", "filesystems")),
+        // Others may ask for it, but only Proton comes with a driver for the card (`toren-packages/src/tool.rs`).
+        draws: is_proton,
     })
 }
 
@@ -657,6 +661,7 @@ impl Shell {
             folders,
             reach: (about.asks & (rights::INTERNET | rights::HOME) != 0).then_some(reach(has)),
             plays: (about.asks & rights::SOUND != 0).then_some(has & rights::SOUND != 0),
+            draws: about.draws,
             desktop,
         };
         self.start_program(launcher, program, keyboard)
@@ -704,6 +709,7 @@ impl Shell {
             folders,
             reach: None,
             plays: Some(true),
+            draws: false,
             desktop: Some(desktop),
         };
         self.start_program(launcher, program, keyboard)

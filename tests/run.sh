@@ -92,8 +92,8 @@ fi
 # The release cases boot the shipped kernel with the same checks minus the
 # self-tests; its idle RAM and per-thread cost are what the budget measures.
 # The shards of CI deal the cases out in turn: a new line in the middle moves every case after it to
-# another shard. `linux-filter` stands last, which keeps the longest case, `update-file`, out of the
-# shard that also runs Secure Boot.
+# another shard. Keep the longest case, `update-file`, out of the shard that also runs Secure Boot
+# (.github/workflows/test.yml).
 CASES="
 selftest-bios            bios max     4 selftest        selftest
 selftest-bios-smp1       bios max     1 selftest        selftest
@@ -843,6 +843,7 @@ run_case_once() {
         local blocks=32768 apps=()
         [ "$name" = linux-wine ] && blocks=81920
         [[ "$name" = @(linux-shell|linux-confine|linux-filter) ]] && apps=("TFS_LINUX_APPS=$PWD/$LINUX_APPS")
+        [ "$name" = linux-windows ] && apps=("TFS_LINUX_APPS=$PWD/$LINUX_WINDOWS_APPS")
         [[ "$name" = driver-vm-sound-linux-* ]] && apps=("TFS_LINUX_APPS=$PWD/$LINUX_SOUND_APPS")
         env "${apps[@]}" TFS_LINUX_BLOCKS=$blocks TFS_LINUX_FOLDER="$PWD/$files" TFS_LINUX_POOL="$PWD/$pool" cargo test --locked --quiet \
             --release --manifest-path user/Cargo.toml -p tfs-server write_linux_test_pool -- --ignored \
@@ -1035,7 +1036,7 @@ run_case_once() {
     [[ "$name" == timer-* ]] && accelerator=(-icount shift=2,sleep=off)
     [ "$fw" = uefi ] && fwflag=(-bios "$OVMF")
     local start=$SECONDS
-    rm -f "$OUT/$name.mon" "$OUT/$name.hang"
+    rm -f "$OUT/$name.mon" "$OUT/$name.hang" "$OUT/$name.log"
     local first_boot=33
     if [[ "$name" = poweroff-tfs ]]; then
         # First boot: write /s.txt and run `shutdown`. QEMU must end through
@@ -1064,7 +1065,8 @@ run_case_once() {
     # `ap-alloc-fail` has given sporadic triple faults in CI before the kernel
     # printed anything (DOS-035): also log every interrupt and exception
     # (`int`), so the end of the QEMU log shows the exception chain before the
-    # triple fault. Only here: the log is large and slows the run down.
+    # triple fault. Only here, and only until the kernel has written its first line: every interrupt is a page
+    # of text, which made the self-tests after it take twice as long (DOS-312).
     local qmp=()
     [[ "$name" = reboot* ]] && qmp=(-qmp "unix:$OUT/$name.qmp,server=on,wait=off")
     # The last one counts.
@@ -1082,6 +1084,15 @@ run_case_once() {
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 "${fwflag[@]}" \
         -d "$dflags" -D "$OUT/$name.qemu.log" >/dev/null 2>"$OUT/$name.stderr" &
     local qpid=$!
+    if [ "$name" = ap-alloc-fail ]; then
+        (
+            until grep -aqs '^TEST: ' "$OUT/$name.log"; do
+                kill -0 "$qpid" 2>/dev/null || exit
+                sleep 0.2
+            done
+            python3 -I tests/qemu_log.py "$OUT/$name.mon" cpu_reset,guest_errors
+        ) &
+    fi
     # Shortly before the timeout: where is each core? (DOS-035)
     (
         sleep $((TIMEOUT - 30))
@@ -2226,6 +2237,19 @@ if grep -qE '^linux-(many-)?windows ' <<< "$selected"; then
     python3 -I tests/window_files.py "$LINUX_WINDOWS" "$OUT/linux-window" weston-simple-shm ||
         { echo "weston-simple-shm is missing (apt install weston)." >&2; exit 2; }
 fi
+# For `linux-windows` also an app in place of Wine, as `apps install` leaves it. The desktop has it make a `C:`, for the first
+# Windows program.
+LINUX_WINDOWS_APPS=$OUT/linux-windows-apps
+if grep -q '^linux-windows ' <<< "$selected"; then
+    rm -rf "$LINUX_WINDOWS_APPS"
+    runtime=$LINUX_WINDOWS_APPS/runtimes/org.example.Platform/1/1/files/bin
+    folder=$LINUX_WINDOWS_APPS/linux/org.winehq.Wine/7
+    mkdir -p "$runtime" "$folder/files/bin"
+    linux_programs "$OUT" <<< "linux-first-drive first_drive static"
+    cp "$OUT/linux-first-drive" "$runtime/sh"
+    cp "$OUT/linux-first-drive" "$folder/files/bin/wine"
+    printf '[Application]\nname=org.winehq.Wine\nruntime=org.example.Platform/x86_64/1\ncommand=wine\n[Context]\nshared=network;\nsockets=wayland;pulseaudio;\n' > "$folder/metadata"
+fi
 # And for `driver-vm-sound-linux-*`: a program of PulseAudio, which is LGPL software and only run here, and the tone at another
 # rate than Toren's.
 LINUX_SOUND=$OUT/linux-sound-disk
@@ -2317,7 +2341,7 @@ run_case() {
 }
 
 export -f run_case_once run_case update_file_case install_by_hand_case tfs_recovery_check extra_boot installed_sum same_files update_check menu_of new_system new_selector
-export ISO_ROOT TFS_RECOVERY SIGN_UPDATE UPDATE_KEYS TEST_UPDATER LINUX_PROGRAMS LINUX_DISK LINUX_SHELL LINUX_APPS LINUX_WINE LINUX_WINDOWS LINUX_GTK LINUX_SOUND LINUX_SOUND_APPS OUT TIMEOUT OVMF ISO KERNEL KERNEL_SELFTEST KERNEL_CASES SELFTESTS VIRTUAL_GUEST VIRTUAL_GUEST_ACCEL
+export ISO_ROOT TFS_RECOVERY SIGN_UPDATE UPDATE_KEYS TEST_UPDATER LINUX_PROGRAMS LINUX_DISK LINUX_SHELL LINUX_APPS LINUX_WINE LINUX_WINDOWS LINUX_WINDOWS_APPS LINUX_GTK LINUX_SOUND LINUX_SOUND_APPS OUT TIMEOUT OVMF ISO KERNEL KERNEL_SELFTEST KERNEL_CASES SELFTESTS VIRTUAL_GUEST VIRTUAL_GUEST_ACCEL
 # Keep the timer and 20-vCPU parking cases away from the parallel batch.
 # DOS-192: the parking case has aborted in QEMU's host RAM code under load.
 # Keep the vCPU count and accelerator, and propagate any repeat abort.

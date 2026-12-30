@@ -7,6 +7,8 @@
 //! - `program`: one program with as many threads as there are CPUs, as when something is built or a picture drawn.
 //! - `programs`: as many programs with one thread each.
 //! - `calls`: a program that asks another one, over and over, while the rest of the computer has nothing to do.
+//!
+//! And what the protections of the kernel cost (ADR-0076, DOS-304): an empty system call, and `calls`, with and without each.
 
 use super::line;
 use crate::arch::smp;
@@ -123,8 +125,46 @@ fn report(what: &str, kind: &str, runs: &mut [[u64; REPEATS]; 3]) {
     ));
 }
 
-/// Whether nothing failed. A computer without such cores has nothing to measure.
+/// What the kernel's protection against Spectre v2 at each entry (IBRS) and the clearing of buffers (`VERW`) cost, where this CPU has them.
+fn protections() -> bool {
+    use crate::arch::{Buffers, KernelBranches, cpu};
+    use crate::cpu::Branches;
+    let security = crate::arch::security();
+    let ibrs = security.branches == KernelBranches::EachEntry;
+    let verw = security.buffers == Buffers::Cleared;
+    line(format_args!(
+        "protection_speed kernel_branches={:?} buffers={:?} microcode={:#x}",
+        security.branches, security.buffers, cpu::microcode()
+    ));
+    let chosen = smp::branches();
+    let mut done = true;
+    for repeat in 1..=2 {
+        for (name, who, clear) in [
+            ("neither", Branches::Off, false), ("ibrs", Branches::All, false), ("verw", Branches::Off, true), ("both", Branches::All, true),
+        ] {
+            if who == Branches::All && !ibrs || clear && !verw {
+                continue;
+            }
+            done &= smp::set_branches(who);
+            smp::test_clearing(clear);
+            let call = crate::usertest::syscall_tsc();
+            let same = crate::usertest::ipc_roundtrip_us(0, 0);
+            let other = if smp::online_count() > 1 { crate::usertest::ipc_roundtrip_us(0, 1) } else { None };
+            line(format_args!("protection_speed {repeat} {name}: empty call {call:?} cycles, calls (mean, best us): same CPU {same:?}, next CPU {other:?}"));
+            done &= call.is_some() && same.is_some();
+        }
+    }
+    smp::test_clearing(true);
+    done & smp::set_branches(chosen)
+}
+
+/// Whether nothing failed. A computer without such cores has only the protections of the kernel to measure.
 pub fn run() -> bool {
+    // Last, so that the photograph of the screen has them.
+    threads() & protections()
+}
+
+fn threads() -> bool {
     let chosen = sched::sharing();
     let cpus = smp::online_count();
     let first: alloc::vec::Vec<usize> = (0..cpus).filter(|&cpu| smp::siblings(cpu) & ((1 << cpu) - 1) == 0).collect();

@@ -1328,7 +1328,17 @@ pub fn test_user_protect() -> bool {
         let mut status = None;
         let out = crate::syscall::capture_debug_write(|| {
             crate::usertest::expect_user_fault();
-            status = start_any(module, args).ok().and_then(|p| p.wait(20_000));
+            // Each of its 2000 rounds is a shootdown, and on a busy machine they take their time (DOS-312).
+            status = start_any(module, args).ok().and_then(|p| {
+                let ended = || p.status().is_some() && p.threads() == 0;
+                if !crate::selftest::wait_while_moving(20_000, crate::arch::smp::shootdowns, ended) {
+                    // The next test must not have it beside it.
+                    p.kill();
+                    p.wait(5000);
+                    return None;
+                }
+                p.status()
+            });
         });
         if status != Some(ExitStatus::Faulted(crate::arch::PAGE_FAULT)) || out != b"elftest: last access\n" {
             crate::test::line(format_args!("user_protect {:?} {:?} {:?}", args, status, core::str::from_utf8(&out)));

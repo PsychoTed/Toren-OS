@@ -355,7 +355,8 @@ Programs for X11 would need Xwayland on top of that.
 
 The library answers as a virtual graphics card (`virtio-gpu`) in `/dev/dri/renderD128`, with what Mesa's Vulkan driver for such cards (Venus) and `libdrm` look for in `/sys`. The
 memory of the card is ordinary shared memory, so a program maps it, sends it to another process and shows it as any other. What carries out the commands is the host's
-part, and Toren's is not built yet (see [DRIVER_VM.md](DRIVER_VM.md#how-a-programs-drawing-reaches-the-guest)). Until then there is no card, no `/dev/dri` and no `/sys`, and programs draw with the CPU.
+part. In Toren that is a graphics guest (see [DRIVER_VM.md](DRIVER_VM.md#how-a-programs-drawing-reaches-the-guest)), and only Proton gets the card. All others have no card, no `/dev/dri` and no
+`/sys`, and draw with the CPU. So does Proton where there is no graphics guest.
 
 * A process that has locked itself in, as Chromium's have, cannot use the card, not even one that it opened before.
 * There are no sync objects, and nothing to choose a picture for the screen with: `/dev/dri/card0` does not exist.
@@ -768,7 +769,7 @@ What is left:
 * A Windows program's sound (`PlaySound`) comes out through Wine's driver for PulseAudio and Toren's sound service ([SOUND.md](SOUND.md)). In QEMU without
   hardware help it plays to the end but with gaps, because each step takes too long there. With QEMU's clock tied to the instructions instead (`-icount shift=0`, about a slow
   computer) the tone is whole but for two gaps of 30 and 49 ms (2026-12-29). Not heard on a real computer yet.
-* Graphics cards have not been tried.
+* No real graphics card has been tried.
 
 **Toren's look.** Windows programs that let Windows draw their controls get the colours of the user's theme, and Toren's font. That is written into Wine's own settings
 (`user.reg`, a text file) before the first Windows program starts, by the runtime, as the app itself (`user/wine-look`, `user/linux-runtime/src/wine.rs`). Wine is not changed, and nothing of
@@ -793,7 +794,8 @@ a folder. Toren's dialog gives one file at a time, and not the title, the first 
 
 **Games.** A program that uses Direct3D starts with Proton instead, and Proton is fetched from Flathub when the user agrees
 ([ADR-0072](adr/0072-games-run-with-proton.md)). Tried in QEMU with small programs of our own for Direct3D 11 and 12: they draw,
-also in the Proton that Toren itself had fetched from Flathub and installed there (2026-12-29). No real game has been tried, nor a real computer, and there is no graphics card behind it yet: the processor draws, which is far too slow for most games.
+also in the Proton that Toren itself had fetched from Flathub and installed there (2026-12-29). No real game has been tried, nor a real computer. With a graphics guest
+Proton draws with the graphics card ([above](#the-graphics-card)); so far that guest is in no released image, and the processor draws, which is far too slow for most games.
 
 A document opens in a Windows program too: "Open with…" in Files, or a double click on a type that no app is known for, asks which of the installed ones it is for, and that is remembered for the
 type ([ADR-0045](adr/0045-the-file-managers-access-to-the-home-folder.md), section 7). The program gets the file as one from the dialog (`T:`), and opens it in the window that it has if it runs already. Not there yet: several files at a time, and programs without a shortcut.

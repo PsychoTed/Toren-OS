@@ -118,6 +118,7 @@ pub fn test_on_demand() -> bool {
 pub fn test_on_demand_smp() -> bool {
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     static STOP: AtomicBool = AtomicBool::new(false);
+    static RUNNING: AtomicU64 = AtomicU64::new(0);
     static TOUCHED: AtomicU64 = AtomicU64::new(0);
     const N: u64 = 96;
     let cpus = crate::arch::smp::online_count();
@@ -126,11 +127,14 @@ pub fn test_on_demand_smp() -> bool {
     let mut c = Checks(true);
     let Ok(space) = AddressSpace::new() else { return false };
     STOP.store(false, Ordering::SeqCst);
+    RUNNING.store(0, Ordering::SeqCst);
     TOUCHED.store(0, Ordering::SeqCst);
+    let racing = cpus.clamp(2, 4);
     c.that("mapped", space.map_on_demand(X, N, true, LIMIT).is_ok());
-    for i in 0..cpus.clamp(2, 4) {
+    for i in 0..racing {
         let s = space.clone();
         let started = crate::sched::spawn_on(i % cpus, "touch-race", move || {
+            RUNNING.fetch_add(1, Ordering::SeqCst);
             while !STOP.load(Ordering::SeqCst) {
                 for page in 0..N {
                     let touched = if page % 3 == i as u64 % 3 {
@@ -145,6 +149,12 @@ pub fn test_on_demand_smp() -> bool {
         });
         c.that("thread", started.is_ok());
     }
+    // A CPU that rests can take until its next tick to start its thread, and a fast one does all the rounds before that.
+    let deadline = crate::arch::monotonic_ns() + 5_000_000_000;
+    while RUNNING.load(Ordering::SeqCst) < racing as u64 && crate::arch::monotonic_ns() < deadline {
+        crate::sched::yield_now();
+    }
+    c.that("threads running", RUNNING.load(Ordering::SeqCst) == racing as u64);
     for round in 0..200u64 {
         let first = round % 40;
         c.that("closed", space.protect(at(first), 50, Access::None).is_ok());

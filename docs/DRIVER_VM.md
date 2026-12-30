@@ -458,9 +458,13 @@ restarts after which Toren gives up. In QEMU with the software driver the guest 
 
 ### How a program's drawing reaches the guest
 
-**Built, and tried in QEMU only.** The parts for `vm-host` and the guest are here; the Linux library's part comes with Proton's. In QEMU the guest had Mesa's software driver, and
-test programs for Direct3D 11 and 12 in Proton drew in a window of Toren through all of the way below. That says nothing about NVIDIA's card or about speed. The shell command `graphics` goes the same way without the Linux library: it opens a
-connection, shows memory, sends commands and takes the memory back.
+**Built, and tried in QEMU only.** There the guest had Mesa's software driver, and test programs for Direct3D 11 and 12 in Proton drew in a window of Toren through all of the way below. That
+says nothing about NVIDIA's card or about speed. The shell command `graphics` goes the same way without the Linux library: it opens a connection, shows memory, sends commands and takes the
+memory back.
+
+**Who gets the card:** only Windows programs that run in Proton. The shell asks `vm-host` for a way of its own for each app that starts, and gives it to that app's runtime
+(`user/linux-runtime/src/target/graphics.rs`). Other Linux programs have no driver for it, so they find no card. If the guest has not started yet, the first program waits for it, a minute at
+most. Without a guest, Proton draws with the processor.
 
 ```text
 program, with Mesa's virtio driver, unchanged
