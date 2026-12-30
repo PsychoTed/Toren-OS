@@ -173,5 +173,6 @@ volume-title = Ljud
 volume-now = Volym
 volume-off = Ljudet är avstängt
 volume-none = Ingen ljudkrets att använda
+volume-outputs = Inget ljud över HDMI än
 volume-turn-off = Stäng av ljudet (Enter)
 volume-turn-on = Slå på ljudet (Enter)

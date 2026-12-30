@@ -56,6 +56,8 @@ pub fn draw(display: &Display, panel: &Panel, place: Rect) -> Result<(), Error> 
         // The knob stays inside the panel at both ends.
         display.fill_rect(sx + filled - 4, sy - 6, 8, high + 12, TRUSTED.text_bright)?;
     }
+    // Somebody who listens through the screen would look for a fault otherwise.
+    line(left, y + 82, room, text("volume-outputs"), TRUSTED.text);
     if let Some((rect, label)) = panel.switch(place) {
         let pressed = panel.pressed() == Some(Hit::Switch);
         trusted_paint::button(display, rect, text(label), pressed)?;
