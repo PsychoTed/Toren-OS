@@ -30,10 +30,6 @@ pub fn is_direct3d(library: &str) -> bool {
     stem.is_some_and(|(stem, _)| NAMES.iter().any(|name| name.eq_ignore_ascii_case(stem)))
 }
 
-/// Files of which a game made with Unity has one in its folder `<name>_Data`: those before Unity 5, those since, and those with all
-/// in one compressed file.
-pub const UNITY: [&str; 3] = ["mainData", "globalgamemanagers", "data.unity3d"];
-
 /// The name of the program `file` without its ending. A game made with Unity has its data beside it in a folder with that name and
 /// `_Data`. Unity loads Direct3D by name while it runs, so neither the game nor `UnityPlayer.dll` names it (seen in 2019.4), and the
 /// oldest games have no such library either.

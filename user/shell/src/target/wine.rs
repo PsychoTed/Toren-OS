@@ -19,7 +19,7 @@
 use super::apps::{clear, make_folders, text};
 use super::linux::{Arguments, Failed, Mapping, ask, open_tree, protocol};
 use crate::windows_file::{file_name, is_shortcut, kind, make_id};
-use crate::windows_graphics::{UNITY, is_direct3d, libraries, unity_name};
+use crate::windows_graphics::{is_direct3d, libraries, unity_name};
 use crate::windows_icon;
 use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE};
 use libtoren::{Error, Handle, OwnedHandle, mem_create};
@@ -27,6 +27,10 @@ use linux_image::BundleError;
 use linux_image::places::{HOME, PREFIX, WINDOWS_VERSION};
 use sha2::{Digest, Sha256};
 use toren_gui_proto::installed::{Ending, Engine, ID, Name, WINDOWS};
+
+/// Files of which a game made with Unity has one in its folder `<name>_Data`: those before Unity 5, those since, and those with all
+/// in one compressed file.
+const UNITY: [&str; 3] = ["mainData", "globalgamemanagers", "data.unity3d"];
 
 pub(super) const FOLDER: &str = "/user/apps/windows";
 /// Its name.
