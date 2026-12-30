@@ -787,6 +787,9 @@ mod tests {
         // A child after fork keeps the setting, end to end.
         let mut registers = Registers::default();
         let child = p.child(&mut host, p.config.pid + 1, &mut registers);
+        // `/proc` shows a copy as its parent, but it has started nothing itself.
+        assert_eq!(p.arguments(), Some(&p.args[..]));
+        assert_eq!((child.arguments(), &child.args), (None, &p.args));
         assert_eq!(child.config.memory_cap, Some(cap));
         assert_eq!(meminfo_total(&child, &mut host), cap);
 
