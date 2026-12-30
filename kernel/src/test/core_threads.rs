@@ -130,19 +130,19 @@ fn protections() -> bool {
     use crate::arch::{Buffers, KernelBranches, cpu};
     use crate::cpu::Branches;
     let security = crate::arch::security();
-    let ibrs = security.branches == KernelBranches::EachEntry;
+    let guarded = security.branches == KernelBranches::EachEntry;
     let verw = security.buffers == Buffers::Cleared;
     line(format_args!(
-        "protection_speed kernel_branches={:?} buffers={:?} microcode={:#x}",
-        security.branches, security.buffers, cpu::microcode()
+        "protection_speed kernel_branches={:?} buffers={:?} microcode={:#x} barrier={:?}",
+        security.branches, security.buffers, cpu::microcode(), smp::ibpb_cost()
     ));
     let chosen = smp::branches();
     let mut done = true;
     for repeat in 1..=2 {
         for (name, who, clear) in [
-            ("neither", Branches::Off, false), ("ibrs", Branches::All, false), ("verw", Branches::Off, true), ("both", Branches::All, true),
+            ("neither", Branches::Off, false), ("branches", Branches::All, false), ("verw", Branches::Off, true), ("both", Branches::All, true),
         ] {
-            if who == Branches::All && !ibrs || clear && !verw {
+            if who == Branches::All && !guarded || clear && !verw {
                 continue;
             }
             done &= smp::set_branches(who);

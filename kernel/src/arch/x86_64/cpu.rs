@@ -41,6 +41,7 @@ const RFDS_NO: u64 = 1 << 27;
 const RFDS_CLEAR: u64 = 1 << 28;
 const AMD_IBPB: u32 = 1 << 12;
 const AMD_IBPB_RET: u32 = 1 << 30;
+const AMD_IBRS: u32 = 1 << 14;
 
 // Intel documents the memory-operand form for clearing CPU buffers.
 pub(crate) static VERW_SELECTOR: u16 = super::gdt::KERNEL_DS;
@@ -248,14 +249,26 @@ pub(crate) fn topology() -> Option<Topology> {
 
 pub use crate::arch::KernelBranches;
 
-/// The self-tests can take the way of `EachEntry` on a CPU that has no IBRS (QEMU without KVM).
+/// The self-tests can take a way of `EachEntry` on a CPU that has neither IBRS nor the barrier (QEMU without KVM): `ENTRY_IBRS` or
+/// `ENTRY_BARRIER`.
 #[cfg(feature = "selftest")]
-pub static PRETEND_IBRS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static PRETENDED: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(ENTRY_OPEN);
+
+/// Before the first program and the other CPUs: `ibrs=pretend` or `ibrs=pretend-barrier` on the boot line.
+#[cfg(feature = "selftest")]
+pub fn pretend(option: Option<&str>) {
+    let way = match option {
+        Some("pretend") => ENTRY_IBRS,
+        Some("pretend-barrier") => ENTRY_BARRIER,
+        _ => ENTRY_OPEN,
+    };
+    PRETENDED.store(way, core::sync::atomic::Ordering::Relaxed);
+}
 
 /// Never in a kernel without self-tests.
 pub fn pretends_ibrs() -> bool {
     #[cfg(feature = "selftest")]
-    return PRETEND_IBRS.load(core::sync::atomic::Ordering::Relaxed);
+    return PRETENDED.load(core::sync::atomic::Ordering::Relaxed) != ENTRY_OPEN;
     #[cfg(not(feature = "selftest"))]
     false
 }
@@ -272,9 +285,13 @@ pub fn kernel_branches() -> KernelBranches {
         let automatic = max_ext_leaf() >= 0x8000_0021 && cpuid(0x8000_0021, 0)[0] & (1 << 8) != 0;
         // The bits beside it say that some would rather have it on all the time. Then every program pays, so it is at each entry
         // for them too, which is as safe.
-        return match max_ext_leaf() >= 0x8000_0008 && cpuid(0x8000_0008, 0)[1] & (1 << 14) != 0 {
+        if max_ext_leaf() < 0x8000_0008 {
+            return KernelBranches::Open;
+        }
+        return match cpuid(0x8000_0008, 0)[1] & AMD_IBRS != 0 {
             _ if automatic => KernelBranches::Always,
             true => KernelBranches::EachEntry,
+            false if barrier_at_entry(cpuid(1, 0)[0], cpuid(0x8000_0008, 0)[1]) => KernelBranches::EachEntry,
             false => KernelBranches::Open,
         };
     }
@@ -285,21 +302,37 @@ pub fn kernel_branches() -> KernelBranches {
     if intel_leak_facts().0 & IBRS_ALL != 0 { KernelBranches::Always } else { KernelBranches::EachEntry }
 }
 
-/// `KernelBranches::EachEntry`, found once.
-pub(super) fn ibrs_at_entry() -> bool {
+/// Is the barrier what keeps programs' branches from the kernel on this AMD or Hygon processor (family 17h or 18h, Zen 1 and Zen 2, that has
+/// it but no IBRS)? Not on older ones: there one can take 48 µs (DOS-209), far too much for each system call.
+const fn barrier_at_entry(signature: u32, features: u32) -> bool {
+    let family = (signature >> 8 & 0xf) + (signature >> 20 & 0xff);
+    matches!(family, 0x17 | 0x18) && features & AMD_IBRS == 0 && features & AMD_IBPB != 0
+}
+
+/// How this CPU does `KernelBranches::EachEntry` (`ENTRY_OPEN` where it does not), found once.
+pub(super) fn way_in() -> u8 {
     use core::sync::atomic::{AtomicU8, Ordering};
-    // 0 not known yet, 1 no, 2 yes. It is the same on every CPU.
-    static KNOWN: AtomicU8 = AtomicU8::new(0);
+    const UNKNOWN: u8 = u8::MAX;
+    // It is the same on every CPU.
+    static KNOWN: AtomicU8 = AtomicU8::new(UNKNOWN);
+    #[cfg(feature = "selftest")]
     if pretends_ibrs() {
-        return true;
+        return PRETENDED.load(Ordering::Relaxed);
     }
     match KNOWN.load(Ordering::Relaxed) {
-        0 => {
-            let yes = kernel_branches() == KernelBranches::EachEntry;
-            KNOWN.store(1 + u8::from(yes), Ordering::Relaxed);
-            yes
+        UNKNOWN => {
+            let [_, ebx, ecx, edx] = cpuid(0, 0);
+            let way = if kernel_branches() != KernelBranches::EachEntry {
+                ENTRY_OPEN
+            } else if is_amd_family_vendor(ebx, edx, ecx) && barrier_at_entry(cpuid(1, 0)[0], cpuid(0x8000_0008, 0)[1]) {
+                ENTRY_BARRIER
+            } else {
+                ENTRY_IBRS
+            };
+            KNOWN.store(way, Ordering::Relaxed);
+            way
         }
-        known => known == 2,
+        way => way,
     }
 }
 
@@ -315,9 +348,25 @@ pub(super) fn has_stibp() -> bool {
     }
 }
 
-/// IBRS on this CPU, for a kernel that has `ibrs_at_entry`. On again also starts afresh: older branches of programs count no more.
-pub(super) fn restrict_branches(on: bool) {
-    wrmsr(IA32_SPEC_CTRL, on.into());
+/// For the kernel on this CPU, which has come from a program or a guest, or is about to let one in that it is protected from. It starts
+/// afresh: older branches of programs count no more. `way` is not `ENTRY_OPEN`.
+pub(super) fn restrict_branches(way: u8) {
+    if way == ENTRY_IBRS {
+        wrmsr(IA32_SPEC_CTRL, 1);
+        return;
+    }
+    if has_stibp() {
+        // It stays on in the program: the core's other thread must not teach this one new branches after the barrier.
+        wrmsr(IA32_SPEC_CTRL, STIBP.into());
+    }
+    ibpb(true);
+}
+
+/// The kernel on this CPU goes without from now on, after `way`.
+pub(super) fn free_branches(way: u8) {
+    if way == ENTRY_IBRS || has_stibp() {
+        wrmsr(IA32_SPEC_CTRL, 0);
+    }
 }
 
 /// This CPU's part of `KernelBranches::Always`.
@@ -452,6 +501,27 @@ pub(crate) fn flush_before_guest() {
     }
 }
 
+/// What the kernel does at each way in from a program that it is protected from (`KernelBranches::EachEntry`), as `PerCpu::at_entry` has it.
+pub(super) const ENTRY_OPEN: u8 = 0;
+/// IBRS, and off again for the program.
+pub(super) const ENTRY_IBRS: u8 = 1;
+/// The barrier (IBPB), which forgets all branches, the program's own too. For AMD's Zen 1 and Zen 2 without IBRS (DOS-315). They can also
+/// be made to mispredict returns (Retbleed), which IBRS would not stop there and the barrier does.
+pub(super) const ENTRY_BARRIER: u8 = 2;
+
+/// The entry code of `ENTRY_BARRIER`: as `ibpb` with `fill_rsb`, since these processors' barrier leaves the return buffer. It uses rax, rcx,
+/// rdx and r8. No branch before it.
+macro_rules! entry_barrier {
+    () => {
+        concat!(
+            "mov ecx, 0x49\n mov eax, 1\n xor edx, edx\n wrmsr\n mov r8d, 16\n",
+            "92: call 93f\n int3\n 93: call 94f\n int3\n 94: add rsp, 16\n dec r8d\n jnz 92b\n lfence\n"
+        )
+    };
+}
+pub(super) use entry_barrier;
+const _: () = assert!(IA32_PRED_CMD == 0x49);
+
 pub(crate) fn ibpb(fill_rsb: bool) {
     // The local CPU enumerated support for IA32_PRED_CMD.IBPB.
     if fill_rsb {
@@ -501,6 +571,12 @@ const _: () = {
     assert!(!lfence_needs_bit(0x00a6_0f12, 1 << 2));
     assert!(!lfence_needs_bit(0x0002_0f12, 0));
     assert!(!lfence_needs_bit(0x0020_0f31, 0));
+    // Ryzen 7 3700X, with and without IBRS; 5700X3D; E2-9000e.
+    assert!(barrier_at_entry(0x0087_0f10, AMD_IBPB));
+    assert!(!barrier_at_entry(0x0087_0f10, AMD_IBPB | AMD_IBRS));
+    assert!(!barrier_at_entry(0x0087_0f10, 0));
+    assert!(!barrier_at_entry(0x00a2_0f12, AMD_IBPB));
+    assert!(!barrier_at_entry(0x0067_0f00, AMD_IBPB));
     assert!(intel_clear_buffers(MD_CLEAR, 0, false));
     assert!(!intel_clear_buffers(0, 0, true));
     assert!(!intel_clear_buffers(MD_CLEAR, MDS_NO, true));
