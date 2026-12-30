@@ -1,6 +1,6 @@
 # GUI control protocol
 
-Protocol 2, version 24, with the 16-byte little-endian IPC header. Length counts
+Protocol 2, version 25, with the 16-byte little-endian IPC header. Length counts
 bytes after the header. Flags and padding are zero. The first eight payload
 bytes carry the connection generation.
 
@@ -306,6 +306,7 @@ for exactly the chosen object.
 | 55 | Client to compositor | StartFile | as 51 (protocol 21) |
 | 56 | Client to compositor | OpenWith | as 51 (protocol 23) |
 | 57 | Client to compositor | ShowFolder | as 35, name = a folder in Downloads (protocol 24) |
+| 58 | Client to compositor | ShowRights | as 35, no name (protocol 25) |
 | 39 | Compositor to client | PickStarted | serial u64 (nonzero) |
 | 40 | Compositor to client | FileChosen | serial u64, kind u32 (File 0, Folder 1), name length u32, then the name; one capability in IPC slot zero |
 | 41 | Compositor to client | PickEnded | serial u64, reason u64 (Done 0, Cancelled 1, NotAllowed 2, Unavailable 3) |
@@ -372,6 +373,10 @@ ShowFolder (op 57, version 24, ADR-0065) is for installed Linux apps alone, when
 clicks "show in folder": Files opens with the app's own folder in Downloads. It needs a key or a
 button press in the last second, and one press opens one folder. The name can only be that of a
 folder in Downloads, and the app gets nothing of what Files shows.
+
+ShowRights (op 58, version 25, ADR-0065) is for Toren's Settings app alone: the powerbox opens the
+list of what every app may do. The same rule about a key or a button press holds, and Settings
+neither sees the list nor hears what the user changes there.
 
 The texts are not part of the decoded enums: `ClientEvent::Pick` holds the
 kind and flags, `CompositorEvent::FileChosen` the serial and kind. The

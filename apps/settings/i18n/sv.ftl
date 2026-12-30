@@ -178,3 +178,9 @@ protection-saved-later = Sparat. Det gäller från nästa start.
 protection-asks = Tryck Ctrl+Alt+Del och tillåt det där inom två minuter. Till dess ändras inget.
 protection-not-allowed = Det tilläts inte i tid, eller så kom en annan fråga. Inget ändrades.
 protection-not-saved = Valet kunde inte sparas. Försök igen.
+
+permissions = Appbehörigheter
+permissions-hint = Varje program kan få använda internet, ditt hemnätverk, ljud och filer, eller inte. Det du ändrar gäller direkt.
+show-rights = Visa alla appar
+show-rights-hint = Vad varje program får göra, i ett eget fönster
+error-permissions = Fönstret kunde inte öppnas. Försök igen.

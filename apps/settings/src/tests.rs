@@ -232,6 +232,23 @@ fn status<L: Fn() -> Option<Values>>(ui: &Ui<Page<L, Calls, LogCalls>>) -> Strin
     status.map(|n| n.name.clone()).unwrap_or_default()
 }
 
+/// The list is a window of the system, which this page only opens.
+#[test]
+fn the_page_about_apps_opens_the_list_of_rights() {
+    let logs = Some(LogCalls::default());
+    let mut ui = open_with(|| Some(look()), None, logs, "en");
+    press(&mut ui, "App permissions");
+    press(&mut ui, "Show all apps");
+    let wanted = ui.take_pick().unwrap();
+    assert!(wanted.rights && !wanted.in_app && wanted.name.is_empty());
+    ui.set_opened_in_app(Err(PickError::Failed));
+    assert_eq!(status(&ui), "The window could not be opened. Try again.");
+    press(&mut ui, "Show all apps");
+    assert!(ui.take_pick().is_some());
+    ui.set_opened_in_app(Ok(()));
+    assert_eq!(status(&ui), "");
+}
+
 #[test]
 fn export_writes_the_picked_file_and_says_so() {
     let mut ui = ui(|| Some(look()), "sv");
@@ -528,7 +545,7 @@ impl LogPage {
         let mut ui = open_with(look, None, Some(calls.clone()), language);
         // Nothing is asked before the page is open.
         assert_eq!(ui.next_timer(), None);
-        go(&mut ui, 3);
+        go(&mut ui, 4);
         Self {
             ui,
             calls,

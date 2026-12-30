@@ -219,3 +219,10 @@ protection-saved-later = Saved. It applies from the next start.
 protection-asks = Press Ctrl+Alt+Del and allow it there within two minutes. Until then nothing changes.
 protection-not-allowed = It was not allowed in time, or something else was asked for. Nothing was changed.
 protection-not-saved = The choice could not be saved. Try again.
+
+# The page about what each app may do. The list itself is a window of the system.
+permissions = App permissions
+permissions-hint = Each program can be allowed to use the internet, your home network, sound and files, or not. What you change takes effect at once.
+show-rights = Show all apps
+show-rights-hint = What each program may do, in a window of its own
+error-permissions = The window could not be opened. Try again.

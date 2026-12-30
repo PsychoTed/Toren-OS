@@ -234,6 +234,9 @@ pub enum Task {
     /// Open the file at this path in an app that the user chooses, which the system asks for and remembers for files of that
     /// type. Otherwise as [`Task::OpenInApp`], also the answer.
     OpenWith(String),
+    /// Open the system's window with what every app may do. Only for the Settings app, after a press. The answer is as for
+    /// [`Task::OpenInApp`].
+    ShowRights,
 }
 
 /// An application.
@@ -489,7 +492,8 @@ pub trait App {
 
     /// The answer to [`Task::OpenInApp`], once each time: the app for the
     /// file starts, or why not. How it went there, that app shows. Also the
-    /// answer to [`Task::StartFile`]: the user is asked, or why not.
+    /// answer to [`Task::StartFile`]: the user is asked, or why not, and to
+    /// [`Task::ShowRights`].
     fn opened_in_app(&self, _result: Result<(), PickError>) -> Option<Self::Message> {
         None
     }
@@ -1116,6 +1120,10 @@ impl<A: App> Ui<A> {
                 name,
                 ..WantedPick::NONE
             }),
+            Task::ShowRights => self.ask(WantedPick {
+                rights: true,
+                ..WantedPick::NONE
+            }),
             task @ (Task::OpenHome | Task::OpenSystem) => self.ask(WantedPick {
                 home: matches!(task, Task::OpenHome),
                 system: matches!(task, Task::OpenSystem),
@@ -1155,7 +1163,7 @@ impl<A: App> Ui<A> {
                 self.pick = Pick::Open {
                     home: wanted.home,
                     system: wanted.system,
-                    in_app: wanted.in_app || wanted.start || wanted.choose,
+                    in_app: wanted.in_app || wanted.start || wanted.choose || wanted.rights,
                 };
                 Some(wanted)
             }

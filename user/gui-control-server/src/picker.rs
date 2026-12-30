@@ -169,6 +169,11 @@ pub struct AppIdentity {
 }
 
 impl AppIdentity {
+    /// Toren's Settings app. The names of installed apps are never in `id`.
+    fn is_settings(self) -> bool {
+        self.id == "settings"
+    }
+
     /// The installed Linux app (ADR-0065) whose windows come with `ticket`. It
     /// may ask for files to open, and for a place to save to.
     pub fn installed(ticket: u64) -> Self {
@@ -218,6 +223,29 @@ pub struct Page {
     /// home network.
     pub asks_home: bool,
 }
+
+impl Page {
+    /// The list of all apps.
+    pub const LIST: Self = Self {
+        app: PageApp::All,
+        parent: None,
+        asks_home: false,
+    };
+
+    /// The same window, whoever asked for it.
+    fn is_same(&self, other: &Self) -> bool {
+        self.app == other.app && self.asks_home == other.asks_home
+    }
+}
+
+#[cfg(test)]
+pub const SETTINGS_FOR_TESTS: AppIdentity = AppIdentity {
+    instance: 4,
+    grants: 0b11 | GRANT_FILES,
+    id: "settings",
+    label: "menu-app-settings",
+    place: "",
+};
 
 /// An admitted pick.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -367,8 +395,7 @@ impl Picker {
         if !self.powerbox {
             return false;
         }
-        let same = |p: &Page| p.app == page.app && p.asks_home == page.asks_home;
-        if self.pages.iter().flatten().any(same) {
+        if self.pages.iter().flatten().any(|p| p.is_same(&page)) {
             return true;
         }
         match self.pages.iter_mut().find(|p| p.is_none()) {
@@ -378,6 +405,12 @@ impl Picker {
             }
             None => false,
         }
+    }
+
+    /// Whether [`Self::request_page`] would take it.
+    fn has_room_for(&self, page: &Page) -> bool {
+        let fits = |p: &Option<Page>| p.as_ref().is_none_or(|p| p.is_same(page));
+        self.powerbox && self.pages.iter().any(fits)
     }
 
     /// The oldest Permissions page the powerbox has not seen.
@@ -461,6 +494,7 @@ impl Picker {
             // An installed app has its own folder already.
             PickKind::AppData => app.is_some_and(|app| !app.is_installed()),
             PickKind::ShowFolder => app.is_some_and(|app| app.is_installed()),
+            PickKind::ShowRights => app.is_some_and(AppIdentity::is_settings),
             PickKind::Home
             | PickKind::System
             | PickKind::OpenInApp
@@ -483,6 +517,12 @@ impl Picker {
         }
         if !self.powerbox {
             return Err(Rejection::Unavailable);
+        }
+        if request.kind == PickKind::ShowRights {
+            return match self.has_room_for(&Page::LIST) {
+                true => Ok(self.next_serial),
+                false => Err(Rejection::PickerBusy),
+            };
         }
         if self.jobs.iter().all(Option::is_some) {
             return Err(Rejection::PickerBusy);
@@ -614,6 +654,10 @@ impl Picker {
                 client,
                 from: app,
             });
+            return None;
+        }
+        if request.kind == PickKind::ShowRights {
+            self.request_page(Page::LIST);
             return None;
         }
         if request.kind == PickKind::ShowFolder {
@@ -1040,11 +1084,10 @@ mod tests {
         assert!(picker.request_page(question) && picker.request_page(question));
         assert_eq!(picker.pages.iter().flatten().count(), 4);
         // The list of all is one more, and only one.
-        let list = Page {
-            app: PageApp::All,
-            parent: None,
-            asks_home: false,
-        };
+        let list = Page::LIST;
+        let show = PickRequest::show_rights();
+        let busy = Err(Rejection::PickerBusy);
+        assert_eq!(picker.admit(1, Some(SETTINGS_FOR_TESTS), true, &show), busy);
         assert!(!picker.request_page(list));
         picker.next_page();
         assert!(picker.request_page(list) && picker.request_page(list));
@@ -1209,6 +1252,26 @@ mod tests {
         picker.cancel_opening();
         picker.opened(2, EDITOR);
         assert!(picker.next_undispatched(true).is_none());
+    }
+
+    #[test]
+    fn only_settings_opens_the_list_of_rights_and_only_after_a_press() {
+        let mut picker = connected();
+        let show = PickRequest::show_rights();
+        let no = Err(Rejection::NotAllowed);
+        let installed = AppIdentity::installed(5);
+        for app in [None, Some(EDITOR), Some(installed)] {
+            assert_eq!(picker.admit(1, app, true, &show), no);
+        }
+        let settings = Some(SETTINGS_FOR_TESTS);
+        assert_eq!(picker.admit(1, settings, false, &show), no);
+        assert!(picker.admit(1, settings, true, &show).is_ok());
+        assert_eq!(picker.start(1, SETTINGS_FOR_TESTS, show), None);
+        assert!(picker.next_undispatched(true).is_none());
+        assert_eq!(picker.next_page(), Some(Page::LIST));
+        picker.set_powerbox(false, |_| {});
+        let none = Err(Rejection::Unavailable);
+        assert_eq!(picker.admit(1, settings, true, &show), none);
     }
 
     #[test]
