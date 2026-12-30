@@ -925,7 +925,7 @@ mod page {
 mod list {
     use super::*;
     use crate::list::{AppList, Item};
-    use crate::page::{GRANT_FILES, GRANT_NETWORK, Grants, Row};
+    use crate::page::{GRANT_FILES, GRANT_NETWORK, GRANT_SOUND, Grants, Row};
     use core::cell::RefCell;
     use toren_gui_proto::installed::rights;
 
@@ -987,6 +987,7 @@ mod list {
         let apps = alloc::vec![
             item("notepad", "Notepad", GRANT_FILES, [0, 0]),
             item("weather", "Weather", GRANT_NETWORK, [0, 0]),
+            item("music-player", "Music", GRANT_SOUND, [rights::SOUND; 2]),
             item(FIREFOX, "Fire\u{202e}fox", 0, first),
             item("org.kde.kmines", "KMines", 0, [0, 0]),
             item("windows.7z", "7-Zip", 0, first),
@@ -1035,6 +1036,7 @@ mod list {
             [
                 "Notepad, Files",
                 "Weather, Internet",
+                "Music, Sound",
                 "Fire[U+202E]fox, Internet, Off, Sound, Files",
                 "KMines, Files",
                 "7-Zip, Internet, Off, Sound, Files",
@@ -1070,13 +1072,20 @@ mod list {
         };
         assert!(error(&ui));
 
-        // The internet of one of Toren's own is shown, but it has no switch yet.
+        // Where nobody keeps the choice, the internet of one of Toren's own is shown without a switch.
         click(&mut ui, "Internet");
         assert!(!error(&ui));
         assert_eq!(rows(&ui)[0], "Weather, Allowed, always");
         click(&mut ui, "Weather, Allowed, always");
         let off = |n: &toren_gui::app::SemanticNode| n.name.contains("llow") && n.disabled;
         assert!(ui.semantics().iter().any(off));
+
+        // Music has one.
+        click(&mut ui, "Sound");
+        assert_eq!(rows(&ui)[0], "Music, Allowed");
+        click(&mut ui, "Music, Allowed");
+        click(&mut ui, "Don’t allow");
+        assert_eq!(rows(&ui)[0], "Music, Not allowed");
 
         click(&mut ui, "Files");
         assert_eq!(rows(&ui).len(), 4);
@@ -1098,7 +1107,7 @@ mod list {
         click(&mut ui, "Back");
         assert_eq!(ui.title(), "App permissions");
         // The list has what was changed there.
-        assert_eq!(rows(&ui)[2], "Fire[U+202E]fox, Off, Off, Sound, Files");
+        assert_eq!(rows(&ui)[3], "Fire[U+202E]fox, Off, Off, Sound, Files");
         assert!(!ui.closed());
         ui.key(ENTER, true);
         ui.key(ENTER, false);

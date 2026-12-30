@@ -112,10 +112,10 @@ struct Core {
 pub enum State {
     Running,
     Ready,
-    /// Sover tills timern räknat till det här ticket.
+    /// Sleeps until this time in `monotonic_ns`.
     Sleeping(u64),
-    /// Waits for `wake` (IPC), at most until this tick (`u64::MAX` =
-    /// no limit).
+    /// Waits for `wake` (IPC), at most until this time in `monotonic_ns`
+    /// (`u64::MAX` = no limit).
     Blocked(u64),
     /// Klar, väntar på att städas bort.
     Dead,
@@ -285,6 +285,39 @@ impl Thread {
     }
 }
 
+/// One time for each place, `u64::MAX` for never. Above each two of them lies the earlier one, and so on up to the first of all in `0[1]`. So the first is
+/// known at once and a change takes a step for each doubling, 13 at most, however many threads sleep and however often one of them does.
+struct Ends(Vec<u64>);
+
+impl Ends {
+    fn first(&self) -> u64 {
+        self.0[1]
+    }
+
+    /// Whose time that is.
+    fn place(&self) -> usize {
+        let places = self.0.len() / 2;
+        let mut at = 1;
+        while at < places {
+            at = 2 * at + usize::from(self.0[2 * at] != self.0[at]);
+        }
+        at - places
+    }
+
+    fn set(&mut self, place: usize, end: u64) {
+        let mut at = self.0.len() / 2 + place;
+        self.0[at] = end;
+        while at > 1 {
+            at /= 2;
+            let first = self.0[2 * at].min(self.0[2 * at + 1]);
+            if self.0[at] == first {
+                return;
+            }
+            self.0[at] = first;
+        }
+    }
+}
+
 struct Sched {
     /// [`limit`] places, allocated once in `init`. A thread is in a box of its own, so its `rsp` field
     /// stays where it is during a switch, and a place without a thread costs only a pointer.
@@ -294,10 +327,8 @@ struct Sched {
     /// What the searches look at, each side by side in memory, so that a search does not have to touch every
     /// thread. The thread's id, or `FREE`:
     ids: Vec<u64>,
-    /// The tick at which a sleeping or blocked thread goes on by itself, or `u64::MAX`:
-    until: Vec<u64>,
-    /// Not later than the first of those.
-    next_until: u64,
+    /// When a sleeping or blocked thread goes on by itself.
+    ends: Ends,
     /// The threads that are ready, without the idle threads. One can still be `on_cpu`.
     ready: Vec<u64>,
     /// How many threads are urgent: without any, nothing looks for them.
@@ -329,6 +360,10 @@ struct Cpu {
     /// What light threads have had here before others, and whether the current one was chosen as such a thread.
     light: Used,
     is_light: bool,
+    /// The end of a wait that this CPU's timer is set to (`crate::alarm`), or `u64::MAX`. Some CPU's is never later than the first of all.
+    wakes_at: u64,
+    /// It rested and has been told to look for a thread, but has not done so yet. The next thread that wakes needs another CPU.
+    is_called: bool,
 }
 
 struct Global {
@@ -347,8 +382,7 @@ static G: Global = Global {
         slots: Vec::new(),
         used: 0,
         ids: Vec::new(),
-        until: Vec::new(),
-        next_until: u64::MAX,
+        ends: Ends(Vec::new()),
         ready: Vec::new(),
         urgent: 0,
         count: 0,
@@ -356,7 +390,7 @@ static G: Global = Global {
         next_id: 0,
         switches: 0,
     }),
-    cpus: core::cell::UnsafeCell::new([Cpu { current: NONE, prev: NONE, cursor: 0, idle: NONE, since: 0, got: 0, light: Used::NOTHING, is_light: false }; MAX_CPUS]),
+    cpus: core::cell::UnsafeCell::new([Cpu { current: NONE, prev: NONE, cursor: 0, idle: NONE, since: 0, got: 0, light: Used::NOTHING, is_light: false, wakes_at: u64::MAX, is_called: false }; MAX_CPUS]),
     cores: core::cell::UnsafeCell::new([Core { group: ANYONE, since: 0, wanted: None }; MAX_CPUS]),
 };
 static STARTED: AtomicBool = AtomicBool::new(false);
@@ -422,11 +456,10 @@ impl Sched {
         } else {
             self.ready[i / 64] &= !bit;
         }
-        self.until[i] = match state {
+        self.ends.set(i, match state {
             State::Sleeping(until) | State::Blocked(until) => until,
             _ => u64::MAX,
-        };
-        self.next_until = self.next_until.min(self.until[i]);
+        });
     }
 
     /// The first ready thread in the places `from..to` that `may` takes.
@@ -455,7 +488,7 @@ impl Sched {
         self.count -= 1;
         count_in_family(&t, -1);
         self.ids[i] = FREE;
-        self.until[i] = u64::MAX;
+        self.ends.set(i, u64::MAX);
         self.ready[i / 64] &= !(1 << (i % 64));
         while self.used > 0 && self.ids[self.used - 1] == FREE {
             self.used -= 1;
@@ -552,7 +585,7 @@ pub fn init(main_stack_pages: u64) {
     let places = mib.clamp(FEWEST, MOST).next_multiple_of(64);
     let mut slots = Vec::with_capacity(places);
     slots.resize_with(places, || None);
-    let (ids, until, ready) = (alloc::vec![FREE; places], alloc::vec![u64::MAX; places], alloc::vec![0; places / 64]);
+    let (ids, ends, ready) = (alloc::vec![FREE; places], Ends(alloc::vec![u64::MAX; 2 * places]), alloc::vec![0; places / 64]);
     NEXT.init(places, || AtomicU16::new(0));
     crate::ipc::QUEUED.init(places, crate::ipc::Queued::none);
     let mut main = Box::new(Thread::new("main", State::Running));
@@ -560,7 +593,7 @@ pub fn init(main_stack_pages: u64) {
     with(|s, c| {
         s.slots = slots;
         s.ids = ids;
-        s.until = until;
+        s.ends = ends;
         s.ready = ready;
         let (_, i) = s.insert(main).ok().expect("empty table");
         c[arch::cpu_index()].current = i;
@@ -837,9 +870,8 @@ fn spawn_boxed(
     }
     let inserted = with(|s, c| {
         let (id, i) = s.insert(t)?;
-        // As for one that wakes. A core's idle thread runs only when nothing else does.
-        let group = group_of(s.at(i));
-        let kick = if idle_for.is_none() { idle_cpu_for(s, c, pinned, group) } else { None };
+        // A CPU's idle thread runs only when nothing else does.
+        let kick = if idle_for.is_none() { call_idle_cpu(s, c, i) } else { None };
         Ok::<_, Box<Thread>>((id, kick))
     });
     match inserted {
@@ -936,9 +968,8 @@ pub fn yield_now() {
 /// The first tick at which at least `ms` milliseconds have passed from now (DOS-010).
 ///
 /// Ticks come from the monotonic clock (DOS-222), so the deadline is rounded up from
-/// the exact time: it lies at least `ms` and less than `ms` + 10 ms away. A sleeper is
-/// woken at the first timer interrupt on any core after that, up to one more timer
-/// period (10 ms) later, plus the time until the thread gets to run.
+/// the exact time: it lies at least `ms` and less than `ms` + 10 ms away. For loops that
+/// look again and again, and compare it with `time::ticks`. [`block`] takes nanoseconds.
 pub fn deadline_after_ms(ms: u64) -> u64 {
     crate::time::tick_after_ns(ms.saturating_mul(1_000_000))
 }
@@ -947,9 +978,10 @@ pub fn deadline_after_ms(ms: u64) -> u64 {
 /// Utan schemaläggare: vänta med `hlt`. Inte med ett lås hållet.
 pub fn sleep_ms(ms: u64) {
     sync::assert_may_schedule();
-    let until = deadline_after_ms(ms);
+    // The next tick is early enough for those that call this: they look whether some hardware or program is ready.
+    let until = crate::time::start_of_tick(deadline_after_ms(ms));
     if !started() {
-        while crate::time::ticks() < until {
+        while arch::monotonic_ns() < until {
             arch::wait_for_interrupt();
         }
         return;
@@ -957,6 +989,7 @@ pub fn sleep_ms(ms: u64) {
     with(|s, c| {
         let cur = c[arch::cpu_index()].current;
         s.set_state(cur, State::Sleeping(until));
+        wake_here(c, until);
     });
     yield_now();
 }
@@ -969,8 +1002,8 @@ pub fn current_id() -> u64 {
     with(|s, c| s.at(c[arch::cpu_index()].current).id)
 }
 
-/// Block the current thread until `wake` or the timer tick `until`
-/// (`u64::MAX` = no limit). Returns at once if a `wake` came since the last
+/// Block the current thread until `wake` or the time `until` in `monotonic_ns`
+/// (`u64::MAX` = no limit), which can be up to `alarm::GAP_NS` late. Returns at once if a `wake` came since the last
 /// `block`. Callers re-check their condition afterwards: a return is a hint,
 /// not a promise (a wake meant for an earlier wait can end this one). Not
 /// with a lock held.
@@ -984,14 +1017,24 @@ pub fn block(until: u64) {
         let (s, c) = data();
         let cur = c[arch::cpu_index()].current;
         let t = s.at(cur);
-        if t.wake_pending || crate::time::ticks() >= until {
+        if t.wake_pending || arch::monotonic_ns() >= until {
             t.wake_pending = false;
             unlock();
             return;
         }
         s.set_state(cur, State::Blocked(until));
+        wake_here(c, until);
         schedule_locked();
     });
+}
+
+/// The wait of a thread on this CPU ends at `until`. Under the scheduler's lock.
+fn wake_here(c: &mut [Cpu; MAX_CPUS], until: u64) {
+    let cpu = &mut c[arch::cpu_index()];
+    cpu.wakes_at = cpu.wakes_at.min(until);
+    if until != u64::MAX {
+        crate::alarm::at(until);
+    }
 }
 
 /// Make thread `id` runnable if it is blocked, otherwise make its next
@@ -1017,9 +1060,7 @@ fn wake_slot(slot: usize) {
 fn wake_found(find: impl FnOnce(&Sched) -> Option<usize>) {
     let kick = with(|s, c| {
         let i = find(s)?;
-        let pinned = s.at(i).pinned;
-        let group = group_of(s.at(i));
-        wake_thread(s, i).then(|| idle_cpu_for(s, c, pinned, group).or_else(|| cpu_to_take(s, c, i))).flatten()
+        wake_thread(s, i).then(|| cpu_for(s, c, i)).flatten()
     });
     if let Some(cpu) = kick {
         arch::smp::kick(cpu);
@@ -1134,7 +1175,7 @@ fn wake_thread(s: &mut Sched, i: usize) -> bool {
 /// whoever wakes a thread mostly waits for it next, and leaves the core by itself.
 fn idle_cpu_for(s: &Sched, c: &[Cpu; MAX_CPUS], pinned: Option<usize>, group: Group) -> Option<usize> {
     let me = arch::cpu_index();
-    let idle = |i: usize| i != me && c[i].current != NONE && s.live()[c[i].current].as_ref().is_some_and(|t| t.idle_for == Some(i));
+    let idle = |i: usize| i != me && !c[i].is_called && c[i].current != NONE && s.live()[c[i].current].as_ref().is_some_and(|t| t.idle_for == Some(i));
     match pinned {
         Some(p) => (p < MAX_CPUS && idle(p)).then_some(p),
         None => {
@@ -1243,6 +1284,19 @@ fn held(s: &Sched, c: &[Cpu; MAX_CPUS], cpu: usize) -> Group {
         .unwrap_or(ANYONE)
 }
 
+/// The CPU to tell that the thread `i` is ready, if there is one that should not wait for its next tick.
+fn cpu_for(s: &mut Sched, c: &mut [Cpu; MAX_CPUS], i: usize) -> Option<usize> {
+    call_idle_cpu(s, c, i).or_else(|| cpu_to_take(s, c, i))
+}
+
+/// An idle CPU to tell that the thread `i` is ready. Until it has looked, it is not chosen for another.
+fn call_idle_cpu(s: &mut Sched, c: &mut [Cpu; MAX_CPUS], i: usize) -> Option<usize> {
+    let (pinned, group) = (s.at(i).pinned, group_of(s.at(i)));
+    let idle = idle_cpu_for(s, c, pinned, group)?;
+    c[idle].is_called = true;
+    Some(idle)
+}
+
 /// The core that a thread that wakes takes from another, when none is idle: an urgent one from an ordinary one, a light one from one that is not. The
 /// one where it ran last, if it can. This core too: its interrupt comes when it may be switched.
 fn cpu_to_take(s: &Sched, c: &[Cpu; MAX_CPUS], i: usize) -> Option<usize> {
@@ -1331,29 +1385,58 @@ pub fn on_timer() {
     }
     lock();
     let (s, c) = data();
-    let cur = c[arch::cpu_index()].current;
+    let me = arch::cpu_index();
+    let cur = c[me].current;
     if cur == NONE {
         // Kärnan har inte gått in i schemaläggaren än.
         unlock();
         return;
     }
     let now = arch::monotonic_ns();
+    let takes = wake_expired(s, c, now);
+    if !crate::alarm::take_tick() {
+        // Between two ticks: whoever runs goes on, unless one of those that woke takes the CPU.
+        if takes { schedule_locked() } else { unlock() }
+        return;
+    }
     // Nearly a whole tick without a pause: it computes, though it had a little less than its part as a light one.
-    if now.saturating_sub(c[arch::cpu_index()].got) >= LIGHT_NS / 2 {
+    if now.saturating_sub(c[me].got) >= LIGHT_NS / 2 {
         s.at(cur).used.fill(now);
     }
-    let now = crate::time::ticks();
     s.at(cur).ticks += 1;
-    if now >= s.next_until {
-        s.next_until = u64::MAX;
-        for i in 0..s.used {
-            if now >= s.until[i] {
-                s.set_state(i, State::Ready);
-            }
-            s.next_until = s.next_until.min(s.until[i]);
+    schedule_locked();
+}
+
+/// Make ready who has waited long enough, on any CPU: one with interrupts off for long must not keep the others' threads asleep (DOS-222).
+/// As in [`wake`], a CPU that is idle or may be taken is told. `true` if that is this one.
+fn wake_expired(s: &mut Sched, c: &mut [Cpu; MAX_CPUS], now: u64) -> bool {
+    let me = arch::cpu_index();
+    let is_idle = s.at(c[me].current).idle_for == Some(me);
+    let mut takes = false;
+    while s.ends.first() <= now {
+        let i = s.ends.place();
+        s.set_state(i, State::Ready);
+        if is_idle && !takes && s.at(i).pinned.map_or(!rests(me), |cpu| cpu == me) {
+            takes = true;
+            continue;
+        }
+        match cpu_for(s, c, i) {
+            Some(cpu) if cpu == me => takes = true,
+            // It waits for the lock until this CPU has chosen.
+            Some(cpu) => arch::smp::kick(cpu),
+            None => {}
         }
     }
-    schedule_locked();
+    // The next one is for this CPU, unless another has it already: then this one is not interrupted for nothing.
+    let next = s.ends.first();
+    if now >= c[me].wakes_at {
+        c[me].wakes_at = u64::MAX;
+    }
+    if !c.iter().any(|cpu| cpu.wakes_at <= next) {
+        c[me].wakes_at = next;
+    }
+    crate::alarm::at(c[me].wakes_at);
+    takes
 }
 
 /// Välj nästa tråd och byt till den. Låset ska vara taget (med avbrott
@@ -1361,6 +1444,7 @@ pub fn on_timer() {
 fn schedule_locked() {
     let me = arch::cpu_index();
     let (s, c) = data();
+    c[me].is_called = false;
     let cur = c[me].current;
     if s.at(cur).state == State::Running {
         s.set_state(cur, State::Ready);

@@ -21,6 +21,13 @@ pub(crate) const FIRST_MAX: usize = 64 << 20;
 /// then it can be longer (one of Wine's is, by 168 bytes). So the limit is what it has unpacked, and this: the header, and 5
 /// bytes for every 16 KiB that do not get smaller, up to 3 GB.
 const PACKING_MAX: u64 = 1 << 20;
+/// As much of `whole` as `done` is of `all`, which a server says and need not be true.
+fn part_of(whole: u64, done: u64, all: u64) -> u64 {
+    let product = u128::from(whole).saturating_mul(done.min(all).into());
+    let part = product.checked_div(all.into());
+    part.and_then(|part| part.try_into().ok()).unwrap_or(whole)
+}
+
 const MISSING: Error = Error::Repository(toren_flatpak::Error::Malformed("a file is missing"));
 
 /// What came, besides the files.
@@ -81,7 +88,7 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
             let done = came.bytes.saturating_add(file.size);
             self.fetch_loose(&file.checksum, most, &mut came, show)?;
             came.bytes = done;
-            show(Progress::Fetched(done));
+            show(Progress::Done(done));
         }
         self.put_in_folders(&commit.root, &came)?;
         let files = self.folder(&[NEW, FILES])?;
@@ -103,24 +110,36 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
         came: &mut Came,
         show: &mut dyn FnMut(Progress<'_>),
     ) -> Result<()> {
+        // To write it takes as long as to fetch it, or much longer on a USB stick. So each is half of it for the user.
         let before = came.bytes;
+        let half = part.size / 2;
         let data = self.part(delta, commit, number, part.size, &mut |bytes| {
-            show(Progress::Fetched(before.saturating_add(bytes)));
+            show(Progress::Done(before.saturating_add(bytes / 2)));
         })?;
-        came.bytes = came.bytes.saturating_add(part.size);
-        show(Progress::Fetched(came.bytes));
+        let mut stored = 0u64;
         let files = self.folder(&[NEW, FILES])?;
         let mut failed = None;
         let opened = part.open(&data, |checksum, object| {
+            if let Object::File(_, content) = &object {
+                stored = stored.saturating_add(content.len() as u64);
+            }
             self.store(files, checksum, object, came).map_err(|error| {
                 failed = Some(error);
                 toren_flatpak::Error::Unsupported("the disk")
-            })
+            })?;
+            let written = part_of(half, stored, part.unpacked);
+            show(Progress::Done(
+                before.saturating_add(half).saturating_add(written),
+            ));
+            Ok(())
         });
-        match failed {
-            Some(error) => Err(error),
-            None => Ok(opened?),
+        if let Some(error) = failed {
+            return Err(error);
         }
+        opened?;
+        came.bytes = before.saturating_add(part.size);
+        show(Progress::Done(came.bytes));
+        Ok(())
     }
 
     /// The file with one part of a delta, which can be in the first file.
@@ -196,7 +215,7 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
                     })
                 });
                 came.bytes = came.bytes.saturating_add(piece.len() as u64);
-                show(Progress::Fetched(came.bytes));
+                show(Progress::Done(came.bytes));
                 match failed {
                     Some(error) => Err(error),
                     None => Ok(pushed?),

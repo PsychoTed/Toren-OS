@@ -25,7 +25,7 @@ pub struct Item {
     pub label: String,
     /// The manifest's grant bits, of one of Toren's own.
     pub grants: u32,
-    /// What an installed app asks for, and what it has of that.
+    /// What it asks for of the [`rights`], and what it has of that. Nothing for one of Toren's own that has no switch for them.
     pub rights: [u8; 2],
 }
 
@@ -99,12 +99,14 @@ impl<G: Grants + Clone, F: Folders + Clone> AppList<G, F> {
     fn has(&self, app: &Item, right: Right) -> Option<bool> {
         let own = |grant| (app.grants & grant != 0).then_some(true);
         let [asks, has] = app.rights;
+        if asks & right.bit() != 0 {
+            return Some(has & right.bit() != 0);
+        }
         match right {
             Right::Files => {
                 let asks = is_installed(app) || app.grants & (GRANT_FILES | GRANT_HOME) != 0;
                 asks.then(|| !self.grants.switches(&app.id).0)
             }
-            _ if is_installed(app) => (asks & right.bit() != 0).then_some(has & right.bit() != 0),
             Right::Internet => own(GRANT_NETWORK),
             Right::Sound => own(GRANT_SOUND),
             Right::Home => None,
@@ -154,7 +156,6 @@ impl<G: Grants + Clone, F: Folders + Clone> AppList<G, F> {
     /// See what the app may do now. If nobody can tell, it is as it was.
     fn look(&mut self, id: &str) {
         if let Some(app) = self.apps.iter_mut().find(|app| app.id == id)
-            && is_installed(app)
             && let Some(rights) = self.grants.rights(id)
         {
             app.rights = rights;
@@ -198,9 +199,9 @@ fn is_installed(app: &Item) -> bool {
     app.id.contains('.')
 }
 
-/// The network and the sound of Toren's own apps cannot be switched off yet.
+/// Not the internet and the sound of Toren's own apps where the worker that keeps the choices does not run.
 fn can_turn(app: &Item, right: Right) -> bool {
-    right == Right::Files || is_installed(app)
+    right == Right::Files || app.rights[0] & right.bit() != 0
 }
 
 /// Where the app comes from.

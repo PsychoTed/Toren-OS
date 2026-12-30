@@ -1,6 +1,6 @@
 # GUI control protocol
 
-Protocol 2, version 24, with the 16-byte little-endian IPC header. Length counts
+Protocol 2, version 25, with the 16-byte little-endian IPC header. Length counts
 bytes after the header. Flags and padding are zero. The first eight payload
 bytes carry the connection generation.
 
@@ -306,6 +306,7 @@ for exactly the chosen object.
 | 55 | Client to compositor | StartFile | as 51 (protocol 21) |
 | 56 | Client to compositor | OpenWith | as 51 (protocol 23) |
 | 57 | Client to compositor | ShowFolder | as 35, name = a folder in Downloads (protocol 24) |
+| 58 | Client to compositor | ShowRights | as 35, no name (protocol 25) |
 | 39 | Compositor to client | PickStarted | serial u64 (nonzero) |
 | 40 | Compositor to client | FileChosen | serial u64, kind u32 (File 0, Folder 1), name length u32, then the name; one capability in IPC slot zero |
 | 41 | Compositor to client | PickEnded | serial u64, reason u64 (Done 0, Cancelled 1, NotAllowed 2, Unavailable 3) |
@@ -373,6 +374,10 @@ clicks "show in folder": Files opens with the app's own folder in Downloads. It 
 button press in the last second, and one press opens one folder. The name can only be that of a
 folder in Downloads, and the app gets nothing of what Files shows.
 
+ShowRights (op 58, version 25, ADR-0065) is for Toren's Settings app alone: the powerbox opens the
+list of what every app may do. The same rule about a key or a button press holds, and Settings
+neither sees the list nor hears what the user changes there.
+
 The texts are not part of the decoded enums: `ClientEvent::Pick` holds the
 kind and flags, `CompositorEvent::FileChosen` the serial and kind. The
 texts stay in the message buffer (`PickTexts::of`, `pick::chosen_name`),
@@ -413,7 +418,7 @@ compositor the receive side (`powerbox`) and the powerbox the send side
 | 2 | Powerbox to compositor | CHOSEN | serial u64, kind u64 (File 0, Folder 1), name; one capability (the granted object) |
 | 3 | Powerbox to compositor | END | serial u64, reason u64 (as PickEnded) |
 | 4 | Powerbox to compositor | WAIT_GONE | empty; held until an app exits (the powerbox's exit thread, so revocation never waits behind a dialog) |
-| 5 | Powerbox to compositor | RIGHTS | the id of an installed app (ADR-0065): what may it do? |
+| 5 | Powerbox to compositor | RIGHTS | the id of an app (ADR-0065): what may it do? One of Toren's own that asks for neither the internet nor sound is not known |
 | 6 | Powerbox to compositor | SET_RIGHTS | what it may do from now on (u8), with 8 if the user has said whether it may reach the home network, then its id; OK or FAILED Busy |
 | 7 | Powerbox to compositor | APP | index u64: one app of the list, from 0 |
 | 10 | Compositor to powerbox | JOB | serial u64, app u64, flags u64 (bits 0-31 the pick op 35-38, bit 32 read-write, bit 33 multiple), lengths u64 (bits 0-15 name, 16-31 label, 32-47 filter, 48-55 app ID, 56-63 app label), grants u64 (the app's grant bits), then the texts: name, label, filter as in ops 35-38, the manifest app ID (at most 24 bytes) and its menu label in the desktop's language (at most 64); one capability: a new window endpoint (send and grant) for the dialog, none for RECENT_FILES, which the powerbox answers without a dialog |

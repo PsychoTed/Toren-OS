@@ -26,12 +26,14 @@ pub fn fits(part: &BlockClient, image: &Image<'_>, spare: u64) -> Result<(), &'s
     Ok(())
 }
 
-/// Write a system into a slot, with the head of its update file if it came from one. Until the last
-/// block is written nothing can start it.
+/// Write a system into a slot, with the head of its update file if it came from one. `start`: the
+/// blocks that name the start partition (`Image::starts_from`). Until the last block is written
+/// nothing can start it.
 pub fn write_system(
     part: &mut BlockClient,
     image: &Image<'_>,
     head: Option<&[u8]>,
+    start: &[(u64, [u8; BLOCK])],
 ) -> Result<(), &'static str> {
     fits(part, image, SPARE)?;
     let spare = part.block_count() - SPARE;
@@ -39,6 +41,9 @@ pub fn write_system(
     // Never the head of another system than the one in the slot.
     write_block(part, spare, &[0; BLOCK])?;
     write_image(part, image, 1)?;
+    for (at, data) in start {
+        write_block(part, *at, data)?;
+    }
     for (at, data) in (spare..).zip(head.unwrap_or(&[]).as_chunks::<BLOCK>().0) {
         write_block(part, at, data)?;
     }

@@ -150,7 +150,11 @@ John, 2026-12-29: the user decides what each app may do. On the desktop the padl
   `net-service` knows that an app has tried to reach the home network, and holds its connections (`ASK`). The worker looks every second (`TRIED`) and tells the compositor, which has the powerbox ask, once for each start of the app.
 - **The list of all apps** opens from the Settings group of the Apps menu, and shows what each app may do. One can go by app, and change everything about one of them, or by right, and see and change who has it.
   It is a window of the powerbox and not a page in the Settings app: whoever draws the switches can press them, and Settings is an app like the others.
-- **Not built:** switches for the internet and the sound of Toren's own apps (the list says that Weather and Music always have them), a way to the list from the Settings app, and access to all of the user's files. With only the home network an app reaches addresses, not names.
+- The page App permissions of the Settings app opens the same window (`ShowRights`, op 58 of the windows' protocol). Only that app may, after a key or a button press, and it neither sees the list nor hears what the user changes.
+- **Toren's own apps** have the same switches for what they ask for in their manifest: Weather for the internet, Music for sound. The kernel starts these apps and gives them their capabilities, so it tells the desktop the badges, and the
+  worker tells the services. An app whose internet is off is started without it, so nothing goes out before the services have been told. The choice is in `/user/apps/<app>/rights`.
+  A service that has crashed and is started again does not know the choices. The kernel tells it how many apps there were before, and it gives those nothing until the user changes something for them or opens them again. Installed programs lose their capability with the service.
+- **Not built:** access to all of the user's files. With only the home network an app reaches addresses, not names.
   A program that is started from Files without being installed has no network and no page. Toren has no camera and no microphone, and the page says so.
 
 ### What real apps showed

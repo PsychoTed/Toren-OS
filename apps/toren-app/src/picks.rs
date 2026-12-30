@@ -21,6 +21,9 @@ pub(crate) fn request(wanted: &WantedPick) -> Option<(PickRequest, String)> {
         let path = wanted.name.strip_prefix('/').unwrap_or(&wanted.name);
         return valid_path(path).then_some((request, String::new()));
     }
+    if wanted.rights {
+        return Some((PickRequest::show_rights(), String::new()));
+    }
     if wanted.system {
         return Some((PickRequest::system(), String::new()));
     }
@@ -185,6 +188,7 @@ mod tests {
             in_app: false,
             start: false,
             choose: false,
+            rights: false,
             save,
             write: save,
             name: String::from("mine.conf"),
@@ -324,6 +328,15 @@ mod tests {
         assert_eq!(asked, PickRequest::open_with());
         assert!(asked.valid(&texts(&open, &extensions)));
         assert_eq!(started(CompositorEvent::StateRequested), Ok(()));
+        let rights = WantedPick {
+            rights: true,
+            choose: false,
+            name: String::new(),
+            ..open
+        };
+        let (asked, extensions) = request(&rights).unwrap();
+        assert_eq!(asked, PickRequest::show_rights());
+        assert!(asked.valid(&texts(&rights, &extensions)));
         let no_app = CompositorEvent::Rejected(Rejection::NoApp);
         assert_eq!(started(no_app), Err(PickError::NoApp));
     }

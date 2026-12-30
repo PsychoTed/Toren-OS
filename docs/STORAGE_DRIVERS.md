@@ -267,7 +267,13 @@ protocol; client side: `user/tfs-server/src/block.rs`.
     partition (1), Toren partition (2) or system slot A or B (3, 4), and may be
     repeated; `TABLE` writes the new GPT and reads it back. Outside install
     mode, or before `ERASE`, they get `ERR_DENIED`. Nothing is served in
-    install mode until `ERASE`.
+    install mode until `ERASE`, which may also say where Toren's part ends, or
+    `PLACE`.
+  * Install mode, beside other partitions (docs/INSTALLER.md, "Beside another
+    system"): `SPACE` says how large the largest free space is, or why there is
+    none to use, and `PLACE(u64 last, u32 checksum)` takes it instead of `ERASE`,
+    if the table still has that checksum. `TABLE` then adds four entries to the
+    table that is there (`gpt::add`) and changes none.
   * Update mode only (the partition server's `update` argument, in the "Update
     Toren OS" boot, docs/INSTALLER.md): `OPEN(window, u32 part)` serves the same
     partitions on a disk with exactly the installer's layout, the Toren
@@ -479,7 +485,7 @@ part-server: user/gpt.rs + user/block-serve.rs, no DMA grant
   confirmation; [FOREIGN_FS.md](FOREIGN_FS.md), "Writing FAT"), and for the
   test cases (`fatcheck`, `fatdeny`).
 * **The other system slot.** `block-slot` (2026-12-24, ADR-0058 step 3) reads the system slot that Toren was not started from,
-  and writes it between `BEGIN` and `OFFER`, for `updater` only. The kernel creates it when Limine said which
+  and writes it between `BEGIN` and `OFFER`, for `updater` only. `START` says which number the start partition has. The kernel creates it when Limine said which
   partition the kernel came from, and the partition server refuses everything on it when that is not a slot of this disk. See
   [INSTALLER.md](INSTALLER.md), "Update files".
 * **The boot settings.** `block-conf` (2026-12-28, ADR-0028) reads and changes `lang`, `keymap`, `cards`, `threads` and `barrier` in `toren/boot.conf`, for `settings-server`

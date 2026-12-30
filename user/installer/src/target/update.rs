@@ -23,7 +23,8 @@
 use super::write::{self, Images};
 use super::*;
 use crate::blockproto::{UPDATE_CONVERT, UPDATE_NONE, UPDATE_SLOTS};
-use crate::boot_slots::{LOCATOR_AT, Locator};
+use crate::boot_slots::{LOCATOR_AT, Locator, Numbers};
+use alloc::vec::Vec;
 use tfs::keys::read_area;
 use tfs::pool::{Pool, PoolError};
 
@@ -193,8 +194,8 @@ pub fn update(block: Handle, expected: &str, typed: &str) -> u32 {
     if disk.update == UPDATE_NONE {
         say!(
             "\ninstaller: there is no complete Toren OS installation on this disk to update: \
-             nothing was written.\nAn update needs an intact partition table with exactly the \
-             partitions the installer makes. To install from the beginning, which erases the \
+             nothing was written.\nAn update needs an intact partition table with all the \
+             partitions that the installer makes. To install from the beginning, which erases the \
              disk, restart and choose \"Install Toren OS\".\n"
         );
         return 1;
@@ -210,10 +211,16 @@ pub fn update(block: Handle, expected: &str, typed: &str) -> u32 {
                 Plan::Slot(_, menu) => menu.usual.other(),
                 Plan::Whole { slot, .. } => *slot,
             };
-            write::check_slot(block, slot, &images)?;
-            Ok((found, plan))
+            let convert = matches!(plan, Plan::Whole { convert: true, .. });
+            let numbers = if convert {
+                (1, USUAL_NUMBERS)
+            } else {
+                numbers(block)?
+            };
+            write::check_slot(block, slot, &images, numbers.0)?;
+            Ok((found, plan, numbers))
         });
-    let (mut found, plan) = match ready {
+    let (mut found, plan, numbers) = match ready {
         Ok(ready) => ready,
         Err(why) => {
             say!("installer: {why}: nothing was written\n");
@@ -230,20 +237,20 @@ pub fn update(block: Handle, expected: &str, typed: &str) -> u32 {
         explain(&disk, &found, &plan, expected);
         return 0;
     }
-    if !crate::confirmed(typed, expected) {
+    if !confirmed(typed, expected) {
         say!("installer: \"{typed}\" is not the code that `update` shows: nothing was written\n");
         return 2;
     }
     say!("installer: updating Toren OS on {} ...\n", disk.name());
     let result = match plan {
-        Plan::Slot(at, menu) => write_trial(block, &images, at, menu).map_err(|why| {
+        Plan::Slot(at, menu) => write_trial(block, &images, at, menu, numbers.0).map_err(|why| {
             say!(
                 "installer: FAIL {why}. The version you had is still the one that starts. Your \
                  files were not touched.\n"
             )
         }),
         Plan::Whole { slot, convert } => {
-            write_whole(block, &images, &found.settings, slot, convert).map_err(|why| {
+            write_whole(block, &images, &found.settings, slot, convert, numbers).map_err(|why| {
                 say!(
                     "installer: FAIL {why}. The disk may not start until `update` has been run \
                      again. Your files were not touched.\n"
@@ -328,7 +335,13 @@ fn explain(disk: &Disk, found: &Found, plan: &Plan, expected: &str) {
 
 /// The new system into the slot that is not the usual one. The disk starts the usual one, whatever
 /// happens here.
-fn write_trial(block: Handle, images: &Images, at: u64, menu: Menu) -> Result<(), &'static str> {
+fn write_trial(
+    block: Handle,
+    images: &Images,
+    at: u64,
+    menu: Menu,
+    start: u8,
+) -> Result<(), &'static str> {
     let forget = Menu {
         other: Other::Nothing,
         ..menu
@@ -336,7 +349,7 @@ fn write_trial(block: Handle, images: &Images, at: u64, menu: Menu) -> Result<()
     say!("installer: 1/3 taking the other version out of the start menu\n");
     write::write_menu(block, at, forget)?;
     say!("installer: 2/3 writing the new system\n");
-    write::write_slot(block, menu.usual.other(), images)?;
+    write::write_slot(block, menu.usual.other(), images, start)?;
     say!("installer: 3/3 offering it in the start menu\n");
     write::write_menu(
         block,
@@ -348,6 +361,41 @@ fn write_trial(block: Handle, images: &Images, at: u64, menu: Menu) -> Result<()
     )
 }
 
+/// The numbers in the partition table of the start partition, and of the two system slots after it; the
+/// first of them is A.
+fn numbers(block: Handle) -> Result<(u8, Numbers), &'static str> {
+    const WHY: &str = "the disk's system partitions cannot be found";
+    let mut out = vec![0u8; MAX_MESSAGE];
+    let (mut all, mut slots) = (Vec::new(), Vec::new());
+    let mut from = 0;
+    loop {
+        let len = crate::block::describe(block, from, &mut out).map_err(|_| WHY)?;
+        let reply = out.get(..len).ok_or(WHY)?;
+        let records = reply
+            .get(DESCRIBE_HEADER..)
+            .ok_or(WHY)?
+            .as_chunks::<RECORD>()
+            .0;
+        for r in records {
+            let number = u8::try_from(u32_at(r, R_NUMBER)).map_err(|_| WHY)?;
+            all.push((u64_at(r, R_LAST).saturating_add(1), number));
+            if r[R_TYPE..R_TYPE + 16] == gpt::TOREN_SLOT {
+                slots.push((u64_at(r, R_FIRST), number));
+            }
+        }
+        from += records.len() as u32;
+        if records.is_empty() || from >= u32_at(reply, D_TOTAL) {
+            break;
+        }
+    }
+    slots.sort_unstable();
+    let [(first, a), (_, b)] = slots[..] else {
+        return Err(WHY);
+    };
+    let start = all.iter().find(|(end, _)| *end == first).ok_or(WHY)?.1;
+    Ok((start, [a, b]))
+}
+
 /// The new system into `slot` as the usual one, and a new selector; see the module's comment.
 fn write_whole(
     block: Handle,
@@ -355,16 +403,26 @@ fn write_whole(
     settings: &Settings,
     slot: Slot,
     convert: bool,
+    (start, numbers): (u8, Numbers),
 ) -> Result<(), &'static str> {
     say!("installer: 1/4 writing the new system\n");
-    write::write_slot(block, slot, images)?;
+    write::write_slot(block, slot, images, start)?;
     let other = if !convert && write::slot_whole(block, slot.other())? {
         Other::Previous
     } else {
         Other::Nothing
     };
     say!("installer: 2/4 writing the start partition\n");
-    write::write_selector(block, images, Menu { usual: slot, other }, settings)?;
+    write::write_selector(
+        block,
+        images,
+        Menu {
+            usual: slot,
+            other,
+            numbers,
+        },
+        settings,
+    )?;
     if other == Other::Nothing {
         write::clear_slot(block, slot.other())?;
     }

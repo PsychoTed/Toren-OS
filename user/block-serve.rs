@@ -20,8 +20,9 @@
 //!
 //! Install mode (the partition server's `install` argument, which the kernel gives only when booted from
 //! the "Install Toren OS" entry, docs/INSTALLER.md): nothing is served until the client erases
-//! the partition table (`ERASE`); it then writes the mode A layout's two partitions (`OPEN` with
-//! the partition) and finally the new table (`TABLE`).
+//! the partition table (`ERASE`), or chooses the free space beside other partitions (`PLACE`); it
+//! then writes the contents of the new partitions (`OPEN` with the partition) and finally the
+//! table (`TABLE`): a new one, or the old one with Toren's entries added (`gpt::add`).
 //!
 //! Update mode (`update`, only in the "Update Toren OS" boot, ADR-0058): only on a disk with
 //! exactly a layout the installer makes or made (`gpt::installed_layout`), the client may open the
@@ -50,8 +51,8 @@ use crate::protocol::{
     self, BEGIN, BLOCK, CONF_GET, CONF_SET, DISCARD, ERASE, ERR_BUSY, ERR_DENIED, ERR_IO,
     ERR_MALFORMED, ERR_NO_VOLUME, ERR_RANGE, ERR_READ_ONLY, FAILURE, FLAG_AUTO_FORMAT, FLAG_FLUSH,
     FLAG_READ_ONLY, FLUSH, MOUNTED, OFFER, OK, OPEN, PART_ESP, PART_OLD_ESP, PART_SLOT_A,
-    PART_SLOT_B, PART_TOREN, READ, TABLE, UPDATE_CONVERT, UPDATE_NONE, UPDATE_REPAIR, UPDATE_SLOTS,
-    WINDOW_BYTES, WRITE,
+    PART_SLOT_B, PART_TOREN, PLACE, READ, SPACE, START, TABLE, UPDATE_CONVERT, UPDATE_NONE,
+    UPDATE_REPAIR, UPDATE_SLOTS, WINDOW_BYTES, WRITE,
 };
 use crate::target::report;
 use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE, u32_at, u64_at};
@@ -140,6 +141,9 @@ struct State {
     /// The partitions the installer may open, always with slots: in install mode set by a
     /// successful `ERASE`, in update mode by `probe` when the disk is an installed one.
     layout: Option<Layout>,
+    /// Install mode, after `PLACE`: where Toren's entries go in the disk's own table. `None` after
+    /// `ERASE`: the table is a new one.
+    beside: Option<gpt::Room>,
     update: Update,
     trial: Option<Trial>,
     idle: Option<Idle>,
@@ -173,6 +177,8 @@ struct Trial {
 struct Idle {
     running: Slot,
     esp: gpt::Range,
+    /// The number of `esp` among the disk's partitions.
+    start: u32,
     /// Its first sector, and its size in protocol blocks.
     first: u64,
     blocks: u64,
@@ -220,6 +226,7 @@ pub fn serve(
         failed: false,
         mode,
         layout: None,
+        beside: None,
         update: Update {
             kind: UPDATE_NONE,
             old_esp: None,
@@ -537,14 +544,15 @@ fn find_slots(
     let Some((esp, slots)) = layout.and_then(|l| Some((l.esp, l.slots?))) else {
         return Ok(());
     };
-    let mut running = None;
+    let (mut running, mut start) = (None, 0);
     gpt::entries(&mut Raw(disk), &table, 0, scratch, |e| {
+        if (e.first, e.last) == esp {
+            start = e.slot + 1;
+        }
         if e.kind == gpt::TOREN_SLOT && e.guid == *partition {
-            running = match e.slot.checked_sub(gpt::SLOT_ENTRY) {
-                Some(0) => Some(Slot::A),
-                Some(1) => Some(Slot::B),
-                _ => None,
-            };
+            running = [Slot::A, Slot::B]
+                .into_iter()
+                .find(|slot| slots[slot.index()] == (e.first, e.last));
         }
         true
     })?;
@@ -555,6 +563,7 @@ fn find_slots(
     state.idle = Some(Idle {
         running,
         esp,
+        start,
         first,
         blocks: (last + 1 - first) / state.sectors_per_block,
         open: false,
@@ -873,6 +882,10 @@ fn serve_loop(
                 Some((TABLE, payload, len)) if window.is_none() => {
                     table(disk, state, &payload[..len], request, name)
                 }
+                Some((SPACE, _, 0)) if window.is_none() => space(disk, state, request, out, name),
+                Some((PLACE, payload, 16)) if window.is_none() => {
+                    place(disk, state, &payload, request, name)
+                }
                 Some((MOUNTED, _, 0)) if window.is_none() => {
                     if !state.open || state.mode != Mode::Serve {
                         Err(ERR_DENIED)
@@ -1062,6 +1075,10 @@ fn slot_request(
             let done = flush(disk);
             device(state, done, name)
         }
+        (START, 0) if out.len() >= 4 => {
+            out[..4].copy_from_slice(&idle.start.to_le_bytes());
+            Ok(4)
+        }
         (BEGIN, 0) if state.trial.is_some() => Err(ERR_BUSY),
         (BEGIN | OFFER, 0) => {
             if op == OFFER && !idle.begun {
@@ -1078,6 +1095,7 @@ fn slot_request(
                     menu.worked(idle.running).is_none().then_some(Menu {
                         usual: idle.running,
                         other,
+                        ..menu
                     })
                 })
             });
@@ -1710,8 +1728,140 @@ fn device(state: &mut State, done: Result<(), &'static str>, name: &str) -> Resu
     }
 }
 
-/// `ERASE` (install mode only): `u64` sectors, the disk size the installer showed the user. The
-/// disk must still have that size and room for the mode A layout. Overwrites the partition
+/// What `SPACE` found.
+enum Space {
+    Room(gpt::Room, Option<gpt::Half>),
+    /// `SPACE_*`.
+    None(u32),
+}
+
+/// Read the table again and look for free space beside the partitions. Nothing is written.
+#[inline(never)]
+fn find_space(
+    disk: &mut impl Device,
+    state: &mut State,
+    scratch: &mut [u8; MAX_MESSAGE],
+) -> Result<Space, &'static str> {
+    use crate::protocol::*;
+    let table = gpt::read_with(&mut Raw(disk), scratch)?;
+    state.table = table;
+    let half = gpt::half_added(&mut Raw(disk), &table, scratch)?;
+    if half == Some(gpt::Half::Forward) {
+        return Ok(Space::None(SPACE_FINISH));
+    }
+    let room = gpt::room(&mut Raw(disk), &table, half.is_some(), scratch)?;
+    Ok(match room {
+        Ok(room) => Space::Room(room, half),
+        Err(why) => Space::None(match why {
+            gpt::NoRoom::NoGpt => SPACE_NO_GPT,
+            gpt::NoRoom::NotIntact => SPACE_NOT_INTACT,
+            gpt::NoRoom::Installed => SPACE_INSTALLED,
+            gpt::NoRoom::Full => SPACE_FULL,
+            gpt::NoRoom::Small => SPACE_SMALL,
+        }),
+    })
+}
+
+/// Whether the installer may ask for changes to this disk now.
+fn installing(disk: &impl Device, state: &State) -> Result<(), u32> {
+    if state.mode != Mode::Install {
+        Err(ERR_DENIED)
+    } else if state.failed {
+        Err(ERR_IO)
+    } else if disk.is_read_only() {
+        Err(ERR_READ_ONLY)
+    } else {
+        Ok(())
+    }
+}
+
+/// `SPACE` (`block-protocol.rs`).
+fn space(
+    disk: &mut impl Device,
+    state: &mut State,
+    scratch: &mut [u8; MAX_MESSAGE],
+    out: &mut [u8],
+    name: &str,
+) -> Result<usize, u32> {
+    use crate::protocol::{SPACE_REPLY, SPACE_ROOM};
+    installing(disk, state)?;
+    let out = out.get_mut(..SPACE_REPLY).ok_or(ERR_MALFORMED)?;
+    out.fill(0);
+    let found = match find_space(disk, state, scratch) {
+        Ok(found) => found,
+        Err(error) => return device(state, Err(error), name),
+    };
+    match found {
+        Space::None(why) => out[..4].copy_from_slice(&why.to_le_bytes()),
+        Space::Room(room, _) => {
+            out[..4].copy_from_slice(&SPACE_ROOM.to_le_bytes());
+            out[4..8].copy_from_slice(&state.table.crc.to_le_bytes());
+            out[8..16].copy_from_slice(&room.area.0.to_le_bytes());
+            out[16..24].copy_from_slice(&room.area.1.to_le_bytes());
+            for (to, slot) in out[24..]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(room.entries)
+            {
+                *to = (slot + 1).to_le_bytes();
+            }
+        }
+    }
+    Ok(SPACE_REPLY)
+}
+
+/// `PLACE` (`block-protocol.rs`): from here on the installer may write in the free space.
+fn place(
+    disk: &mut impl Device,
+    state: &mut State,
+    payload: &[u8; 16],
+    scratch: &mut [u8; MAX_MESSAGE],
+    name: &str,
+) -> Result<usize, u32> {
+    installing(disk, state)?;
+    let (Some(last), Some(crc), Some(0)) =
+        (u64_at(payload, 0), u32_at(payload, 8), u32_at(payload, 12))
+    else {
+        return Err(ERR_MALFORMED);
+    };
+    (state.layout, state.beside, state.open) = (None, None, false);
+    let found = match find_space(disk, state, scratch) {
+        Ok(found) => found,
+        Err(error) => return device(state, Err(error), name),
+    };
+    let Space::Room(room, half) = found else {
+        return Err(ERR_RANGE);
+    };
+    let layout = gpt::layout_in(disk.sector_size(), (room.area.0, last))
+        .filter(|_| last <= room.area.1 && state.table.crc == crc)
+        .ok_or(ERR_RANGE)?;
+    if let Some(half) = half {
+        report(format_args!(
+            "{name}: install: an earlier installation was cut off; the table's second copy is made \
+             like the first again\n"
+        ));
+        let done = gpt::mend(&mut Raw(disk), half, |raw| flush(raw.0));
+        device(state, done, name)?;
+        let read = gpt::read_with(&mut Raw(disk), scratch);
+        device(state, read.map(|_| ()), name)?;
+        state.table = read.unwrap_or(Table::none());
+        if state.table.status != 0 || state.table.crc != crc {
+            return Err(ERR_IO);
+        }
+    }
+    report(format_args!(
+        "{name}: install: beside the {} partition(s) on the disk, in sectors {} to {last}\n",
+        state.table.used, room.area.0
+    ));
+    state.layout = Some(layout);
+    state.beside = Some(room);
+    Ok(0)
+}
+
+/// `ERASE` (install mode only): `u64` sectors, the disk size the installer showed the user, and
+/// optionally `u64` the last sector for Toren. The disk must still have that size and room for the
+/// mode A layout. Overwrites the partition
 /// table with zeros and flushes: from here on the disk has no table (docs/INSTALLER.md, "Write
 /// order and crash safety", step 1).
 #[inline(never)]
@@ -1722,25 +1872,22 @@ fn erase(
     scratch: &mut [u8; MAX_MESSAGE],
     name: &str,
 ) -> Result<usize, u32> {
-    let (Some(sectors), 8) = (u64_at(payload, 0), payload.len()) else {
+    let (Some(sectors), 8 | 16) = (u64_at(payload, 0), payload.len()) else {
         return Err(ERR_MALFORMED);
     };
-    if state.mode != Mode::Install {
-        return Err(ERR_DENIED);
-    }
-    if state.failed {
-        return Err(ERR_IO);
-    }
-    if disk.is_read_only() {
-        return Err(ERR_READ_ONLY);
-    }
+    installing(disk, state)?;
     if sectors != disk.sectors() {
         report(format_args!(
             "{name}: install: the disk's size changed since it was shown; nothing written\n"
         ));
         return Err(ERR_RANGE);
     }
-    let layout = gpt::install_layout(disk.sector_size(), sectors).ok_or(ERR_RANGE)?;
+    let size = disk.sector_size();
+    let (first, end) = gpt::new_partition(size, sectors).ok_or(ERR_RANGE)?;
+    let last = u64_at(payload, 8).unwrap_or(end);
+    let layout = gpt::layout_in(size, (first, last))
+        .filter(|_| last <= end)
+        .ok_or(ERR_RANGE)?;
     report(format_args!(
         "{name}: install: erasing the partition table\n"
     ));
@@ -1750,12 +1897,15 @@ fn erase(
     device(state, read.map(|_| ()), name)?;
     state.table = read.unwrap_or(Table::none());
     state.layout = Some(layout);
+    state.beside = None;
     Ok(0)
 }
 
 /// `TABLE`: write the partition table, flush, and read it back. In install mode, after `ERASE`: a
 /// new GPT with the selector, the Toren partition and the two slots; the installer has written and
-/// checked the partitions' contents before (step 4 of the write order). In update mode, on a disk
+/// checked the partitions' contents before (step 4 of the write order). After `PLACE`: the same
+/// four are added to the disk's own table (`gpt::add`). Without either: the second half of such an
+/// addition, when that was cut off (`gpt::half_added`). In update mode, on a disk
 /// with the old layout: the conversion of its table (`gpt::convert`).
 #[inline(never)]
 fn table(
@@ -1769,6 +1919,9 @@ fn table(
         return Err(ERR_MALFORMED);
     }
     let convert = state.mode == Mode::Update;
+    if state.mode == Mode::Install && state.layout.is_none() {
+        return finish_table(disk, state, scratch, name);
+    }
     let allowed = match state.mode {
         Mode::Install => true,
         Mode::Update => state.update.kind == UPDATE_CONVERT,
@@ -1788,6 +1941,11 @@ fn table(
             "{name}: update: converting the partition table; the Toren partition stays as it is\n"
         ));
         convert_table(disk)
+    } else if let Some(room) = state.beside {
+        report(format_args!(
+            "{name}: install: adding Toren's partitions to the table; the others stay as they are\n"
+        ));
+        add_to_table(disk, &state.table, &room, &layout)
     } else {
         report(format_args!(
             "{name}: install: writing the new partition table\n"
@@ -1808,6 +1966,48 @@ fn table(
         return Err(ERR_IO);
     }
     Ok(0)
+}
+
+/// `TABLE` without `ERASE` or `PLACE`: the partitions of a cut-off installation are complete, and
+/// one copy of the table has them. Write the other one.
+fn finish_table(
+    disk: &mut impl Device,
+    state: &mut State,
+    scratch: &mut [u8; MAX_MESSAGE],
+    name: &str,
+) -> Result<usize, u32> {
+    installing(disk, state)?;
+    match find_space(disk, state, scratch) {
+        Ok(Space::None(crate::protocol::SPACE_FINISH)) => {}
+        Ok(_) => return Err(ERR_DENIED),
+        Err(error) => return device(state, Err(error), name),
+    }
+    report(format_args!(
+        "{name}: install: finishing the partition table of a cut-off installation\n"
+    ));
+    let done = gpt::mend(&mut Raw(disk), gpt::Half::Forward, |raw| flush(raw.0));
+    device(state, done, name)?;
+    let read = gpt::read_with(&mut Raw(disk), scratch);
+    device(state, read.map(|_| ()), name)?;
+    state.table = read.unwrap_or(Table::none());
+    let found = gpt::installed_layout(&mut Raw(disk), &state.table, scratch);
+    device(state, found.map(|_| ()), name)?;
+    if state.table.status != 0 || found == Ok(None) {
+        return Err(ERR_IO);
+    }
+    Ok(0)
+}
+
+fn add_to_table(
+    disk: &mut impl Device,
+    table: &Table,
+    room: &gpt::Room,
+    layout: &Layout,
+) -> Result<(), &'static str> {
+    let guids = [(); 4].map(|()| random_guid());
+    gpt::add(&mut Raw(disk), table, room, layout, guids, |raw| {
+        flush(raw.0)
+    })
 }
 
 #[inline(never)] // its sector buffer must not sit in `table`'s frame (16 KiB stack)

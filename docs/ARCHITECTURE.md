@@ -132,13 +132,17 @@ with interrupts disabled. It has one place for each MiB of memory, at least 512 
 than a sixtieth of the memory. `spawn` returns `TooManyThreads` when full. Ordinary programs cannot take the last 64 places,
 so Toren's own services and the kernel can always start a thread. One program and its copies (`process_clone`), which is a whole Linux app,
 get at most three quarters of what programs have, so that one that never stops starting threads leaves room for others.
-* **Many threads cost only memory.** Next to the threads themselves the table has a bitmap of those that are ready, and the
-time of the first one that wakes by itself. So a switch and a timer tick do not go through the threads that wait. Threads
+* **Many threads cost only memory.** Next to the threads themselves the table has a bitmap of those that are ready, and a
+tree with the times at which threads wake by themselves, the first of all at its top. So a switch and a timer tick do not go through the threads that wait. Threads
 that wait for the same thing are linked through their places in the table (`sched::Waiters`, `ipc::Queue`), so an endpoint
 or a notification has the same small size however many wait. A reply finds its caller by place, without a search.
 * **`sleep\_ms(ms)` sleeps at least `ms`**, with 10 ms resolution: the deadline is calculated with one extra tick
 since the call can arrive anywhere in a tick interval. At most `ms` + 10 ms plus the time until
-the thread gets to run.
+the thread gets to run. That is for the kernel's own loops, which look whether something is ready.
+* **Waits of programs and guests end on time** (`sched::block`, `kernel/src/alarm.rs`, DOS-326). Each core's timer is set to one time: its next tick, or
+the end of a wait if that comes first. Such an interrupt wakes the thread, on an idle core if there is one, and otherwise takes a core only for an urgent
+or light thread. Whoever runs keeps its turn. A program chooses how long it waits and the interrupt may hit another program, so two of them lie at least
+50 µs apart on a core, whatever anybody asks for. The self-test `short_waits` measures how late they end.
 * **Multiple cores (SMP, 0.3 step 5).** Cores are started via Limine's MP request before
 bootloader memory is reclaimed. Each core gets its own GDT/TSS, IST stacks (double fault, NMI, machine check), LAPIC timer, boot stack (which
 becomes its idle thread) and per-CPU data via the GS base. At most 16 cores (`sync::MAX\_CPUS`):
@@ -167,7 +171,7 @@ computed for half a tick without a pause or polls with `yield`, and each core gi
 still go first and can take the core of a light one. The self-test `urgent_threads` measures this too.
 * **Real-time (goal,** [**ADR-0018**](adr/0018-realtime-and-audio.md)**):** apart from that the scheduler lacks priorities today,
 but shall gain classes (time-sharing, real-time with fixed priority as a capability and ceiling limit,
-later reservation per period), priority inheritance, high-resolution one-shot timers, affinity
+later reservation per period), priority inheritance, affinity
 and locked memory. These were planned for 0.5 and 0.6 and are now scheduled before audio
 ([ROADMAP.md](ROADMAP.md), "Moved, not yet done"). No work with interrupts disabled or under the scheduler's lock may have
 unbounded length. Latency is measured in worst case and jitter, not only average. What is built now must

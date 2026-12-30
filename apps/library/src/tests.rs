@@ -329,13 +329,13 @@ fn an_app_is_installed_and_removed_from_its_page() {
     test.goes_on(now.clone());
     assert_eq!(
         test.status(),
-        "Mailer: fetching what it runs on, 40 of 300 MB"
+        "Mailer: fetching and saving what it runs on, 40 of 300 MB"
     );
     // The rest of the window works meanwhile, and says what is going on.
     test.click("Back");
     assert_eq!(
         test.status(),
-        "Mailer: fetching what it runs on, 40 of 300 MB"
+        "Mailer: fetching and saving what it runs on, 40 of 300 MB"
     );
     test.press(ENTER);
     test.click("Install");

@@ -461,6 +461,22 @@ fn states_without_a_question() {
     assert!(!state.writers && server.state(pipe) == state);
 }
 
+/// `wait4` answers when the program ends, and its process is gone a moment later. In between it no longer shares the folder.
+#[test]
+fn a_helper_that_has_ended_shares_no_folder() {
+    let near = group();
+    let mut parent = Member::new(near.clone(), PID);
+    let (pid, process) = parent
+        .fork(Vec::new(), Namespaces::default(), true)
+        .unwrap();
+    let mut helper = Member::new(Near(near.0.clone(), process), pid);
+    assert!(!parent.sharers_are_confined());
+    helper.end(Status::Exit(0));
+    assert!(parent.sharers_are_confined());
+    near.0.borrow_mut().process_ended(process);
+    assert!(parent.sharers_are_confined());
+}
+
 /// What comes with an answer is read without a question, and so is a pipe with nothing in it.
 #[test]
 fn reads_without_a_question() {

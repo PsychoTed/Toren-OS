@@ -526,18 +526,18 @@ pub fn wake_pump() {
 /// and a keyboard without an interrupt wakes nobody.
 pub fn wait() {
     if crate::sched::started() {
-        wait_until(crate::sched::deadline_after_ms(1));
+        wait_until(crate::time::start_of_tick(crate::sched::deadline_after_ms(1)));
     } else {
         crate::arch::wait_for_interrupt();
     }
 }
 
-fn wait_until(tick: u64) {
+fn wait_until(at: u64) {
     let me = crate::sched::current_id();
     // A key may have come before this thread was known: look again first.
     // After that a wake-up between looking and sleeping is kept by `block`.
     if PUMP.swap(me, Ordering::AcqRel) == me {
-        crate::sched::block(tick);
+        crate::sched::block(at);
     }
 }
 

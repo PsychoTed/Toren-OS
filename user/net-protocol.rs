@@ -78,7 +78,7 @@ pub const TRIED: u32 = 19;
 /// An address of this machine for the program alone (127.0.0.0/8) and a port, as in `CONNECT`, 0 for any free one of the dynamic
 /// ports. Reply: empty. Only TCP, on a new socket. `LISTEN` lets only this program connect to it then, with those that it
 /// started, takes 0 for the port, and needs no right. `CONNECT` reaches it at once.
-pub const BIND: u32 = 19;
+pub const BIND: u32 = 20;
 
 /// Send small pieces at once, instead of keeping them until the other side has everything before them.
 pub const NO_DELAY: u32 = 1;
@@ -142,6 +142,8 @@ pub mod rights {
     /// from a `CHANGE`.
     pub const ASK: u64 = 16;
     pub const ALL: u64 = CONNECT | LOCAL | LISTEN | PING | ASK;
+    /// In the badge of an app that the kernel started, over its number. The service's own numbers never reach it.
+    pub const APP: u64 = 1 << 63;
     /// The rest of the badge begins here.
     pub const BITS: u32 = 8;
 

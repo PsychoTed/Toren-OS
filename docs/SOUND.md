@@ -14,7 +14,8 @@ program --+-- sound-service (mixer, volume) ---+
 
 * **`sound-service`** adds up what the programs play and sets the volume. It has no device, no files, no network and no heap. It can read the settings, not change them.
 * **The kernel** starts it, and the guest with it, when there is a sound controller that can be lent. Each is started again when it ends, three
-  times a boot. A program that plays meanwhile waits: its capability stays valid, but it has to open its stream again if the service ended.
+  times a boot. A program that plays meanwhile waits: its capability stays valid, but it has to open its stream again if the service ended, and
+  nobody hears it until the user allows it sound anew or opens it again: the new service does not know what the user has chosen ([ADR-0065](adr/0065-an-app-library-with-flathub.md#what-an-app-may-do)).
 * **Both are urgent threads** for the scheduler ([ARCHITECTURE.md](ARCHITECTURE.md)), with a limit.
 
 ## The sound
@@ -53,7 +54,7 @@ The capability `sound` has a badge that says what its holder may do (`user/sound
 desktop have everything. An app whose manifest asks for `sound` may play, and not set the volume. A program with a badge has at most four streams of the sixteen.
 
 `PLAYER` makes a capability that may only play, for a program that the caller starts. The shell uses it for Linux programs.
-`SILENCE` takes the badge of such a capability, and from then on nobody hears what it plays, until it is undone. Its sound still goes by the clock, so a video goes on. Only the
+`SILENCE` takes the badge of such a capability, or of an app that the kernel started (the session launcher tells it), and from then on nobody hears what it plays, until it is undone. Its sound still goes by the clock, so a video goes on. Only the
 system (badge 0) may ask for it: it is the switch for sound on an app's Permissions page ([ADR-0065](adr/0065-an-app-library-with-flathub.md#what-an-app-may-do)).
 
 Nothing in Toren records sound, and the service has no way to ask for it.

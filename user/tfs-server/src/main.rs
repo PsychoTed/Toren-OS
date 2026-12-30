@@ -90,12 +90,8 @@ mod target {
         TREE_READ_SHARED,
     };
     use crate::service::{
-        CHUNK_LOG2, DiskKind, POOL_BLOCKS, Service, classify,
-        objects::Answer,
-        parse_unlock, sealed,
-        shipped::Asset,
-        trees::{MAX_TREES, SAVE_AFTER_NS},
-        unlock_code, unlock_limits,
+        CHUNK_LOG2, DiskKind, POOL_BLOCKS, Service, classify, objects::Answer, parse_unlock,
+        sealed, shipped::Asset, trees::MAX_TREES, unlock_code, unlock_limits,
     };
     use crate::shared::Buffers;
     use crate::together::WritesTogether;
@@ -746,19 +742,20 @@ mod target {
                 serve_tree(id, true, &mut request, &mut reply, &mut buffers)?;
             }
             let now = clock_get()?;
-            let waiting = with_pool(|pool| {
+            let may_wait = with_pool(|pool| {
                 let service = pool.service.as_mut()?;
                 if save_at.is_some_and(|at| now >= at) {
                     // The clients are told in their next request if this fails.
                     let _ = service.save();
                 }
-                service.is_waiting().then_some(())
+                service.may_wait_ns()
             })?;
-            save_at = match (waiting, save_at) {
-                (None, _) => None,
-                (Some(()), Some(at)) if now < at => Some(at),
-                (Some(()), _) => Some(now.saturating_add(SAVE_AFTER_NS)),
-            };
+            save_at = may_wait.map(|ns| {
+                let latest = now.saturating_add(ns);
+                save_at
+                    .filter(|at| now < *at)
+                    .map_or(latest, |at| at.min(latest))
+            });
             if ready & TO_REMOVE != 0 {
                 remove_at.get_or_insert(now);
             }

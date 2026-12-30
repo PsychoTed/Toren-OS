@@ -155,6 +155,84 @@ pub fn use_network_card(console: &Console, all: bool) -> Result<bool, Stop> {
     }
 }
 
+/// Beside what is on the disk (1, or just Enter), or the whole disk (2). `room` and `disk` are sizes for
+/// the screen.
+pub fn choose_place(console: &Console, room: &str, disk: &str) -> Result<bool, Stop> {
+    let mut text = alloc::string::String::new();
+    let _ = core::fmt::Write::write_fmt(
+        &mut text,
+        format_args!(
+            "\n\x1b[97mWhere should Toren be?\x1b[0m\n\
+             \x20 1  Beside what is on the disk (recommended): only free space is used, {room}. No \
+             partition is changed.\n\
+             \x20 2  The whole disk, {disk}: everything that is on it is \x1b[91merased\x1b[0m.\n"
+        ),
+    );
+    console.say(&text);
+    let mut line = Line::new();
+    loop {
+        console.say("Type 1 or 2 (Enter: 1): ");
+        console.read_line(&mut line, None)?;
+        // The same answers as for the encryption.
+        let choice = secrets::encryption_choice(line.text());
+        line.clear();
+        match choice {
+            Some(beside) => return Ok(beside),
+            None => console.say("\x1b[91mType 1 or 2.\x1b[0m\n"),
+        }
+    }
+}
+
+/// How many GiB of the `max` that there are; `None` for all of it.
+pub fn choose_size(console: &Console, max: u64) -> Result<Option<u64>, Stop> {
+    let mut text = alloc::string::String::new();
+    let _ = core::fmt::Write::write_fmt(
+        &mut text,
+        format_args!(
+            "\n\x1b[97mHow much of the space should Toren have?\x1b[0m\n\
+             There is room for {max} GiB. The rest stays free for other systems and partitions.\n\
+             \x1b[33mToren's partition cannot be made larger or smaller later, so choose with \
+             room to spare.\x1b[0m\n"
+        ),
+    );
+    console.say(&text);
+    let mut line = Line::new();
+    loop {
+        text.clear();
+        let _ = core::fmt::Write::write_fmt(
+            &mut text,
+            format_args!("GiB, {} to {max} (Enter: all): ", secrets::MIN_GIB),
+        );
+        console.say(&text);
+        console.read_line(&mut line, None)?;
+        let choice = secrets::size_choice(line.text(), max);
+        line.clear();
+        match choice {
+            Some(size) => return Ok(size),
+            None => console.say("\x1b[91mType a whole number, or just Enter.\x1b[0m\n"),
+        }
+    }
+}
+
+/// Everything that was chosen, once more, and the code to begin.
+pub fn confirm_plan(console: &Console, plan: &str, code: &str) -> Result<(), Stop> {
+    console.say("\n\x1b[97mThis is what will happen\x1b[0m\n");
+    console.say(plan);
+    let mut line = Line::new();
+    loop {
+        console.say("Type the code ");
+        console.say(code);
+        console.say(" to begin (Ctrl+C: cancel, nothing is written): ");
+        console.read_line(&mut line, None)?;
+        let right = secrets::confirmed(line.text(), code);
+        line.clear();
+        if right {
+            return Ok(());
+        }
+        console.say("\x1b[91mThat is not the code.\x1b[0m\n");
+    }
+}
+
 /// Encrypted (1, or just Enter) or not (2).
 fn choose_encryption(console: &Console) -> Result<bool, Stop> {
     console.say(

@@ -9,7 +9,7 @@ use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc;
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 unsafe extern "C" {
     fn getppid() -> i32;
@@ -68,6 +68,10 @@ fn main() {
     });
     drop(to);
     other.join().unwrap();
+    // As a graphics driver does while it waits for the card.
+    time("a sleep of 160 us", 10, 20, || {
+        thread::sleep(Duration::from_micros(160));
+    });
 
     let data = vec![7u8; 64 << 10];
     let _ = fs::create_dir("tmp");

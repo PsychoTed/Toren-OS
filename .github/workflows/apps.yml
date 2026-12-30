@@ -209,7 +209,7 @@ jobs:
       - name: Run the apps in Toren
         run: |
           # The compositor's menu trace: Toren.launch walks the Apps menu by it (GUI-120).
-          make iso USER_FEATURES=gui-control-server/test-menu-trace,packages/test-service APP_FEATURES="$(python3 -I tools/app-ci.py features .),powerbox/test-trace"
+          make iso USER_FEATURES=gui-control-server/test-menu-trace,packages/test-service,net-service/test-end,sound-service/test-end APP_FEATURES="$(python3 -I tools/app-ci.py features .),powerbox/test-trace"
           python3 -I tools/check-apps.py --iso-root build/iso_root .
           python3 user/check-elf.py apps/target/x86_64-unknown-linux-musl/release/music-player
           python3 -I tools/app-ci.py qemu build/toren-x86_64.iso .

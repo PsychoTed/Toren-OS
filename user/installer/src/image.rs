@@ -10,7 +10,7 @@
 //! blocks inside files: the region ends with the last cluster in use, DOS-268); other uncovered
 //! blocks (free clusters) are not written at all.
 
-use crate::boot_slots::{LOCATOR_AT, Locator, SECTOR};
+use crate::boot_slots::{LOCATOR_AT, Locator, SECTOR, START, START_DIGITS, slot_menu};
 use alloc::vec::Vec;
 
 pub const MAGIC: &[u8; 16] = b"TOREN-ESP-SPARS3";
@@ -100,6 +100,56 @@ impl<'a> Image<'a> {
             blocks[index].1[(at % BLOCK as u64) as usize..][..SECTOR].copy_from_slice(file);
         }
         Some(blocks)
+    }
+
+    /// The blocks of a system image that name the start partition, changed for one with the number
+    /// `start`: `(block number, block)`. None for partition 1, which the image is made for.
+    pub fn starts_from(&self, start: u8) -> Result<Vec<(u64, [u8; BLOCK])>, &'static str> {
+        const WHY: &str = "this version of Toren OS cannot start from a disk with these partitions";
+        let mut blocks = Vec::new();
+        if start == 1 {
+            return Ok(blocks);
+        }
+        let at = (LOCATOR_AT % BLOCK as u64) as usize;
+        let sector = self.block(LOCATOR_AT / BLOCK as u64).ok_or(WHY)?;
+        let menu = slot_menu(&sector[at..at + SECTOR], self.blocks * BLOCK as u64).ok_or(WHY)?;
+        if menu.is_empty() {
+            return Ok(blocks);
+        }
+        // Whole blocks around the menu.
+        let first = menu.start / BLOCK as u64;
+        let mut text = Vec::new();
+        for number in first..menu.end.div_ceil(BLOCK as u64) {
+            text.extend_from_slice(self.block(number).ok_or(WHY)?);
+        }
+        let old = text.clone();
+        let digits = [start / 100, start / 10 % 10, start % 10].map(|digit| b'0' + digit);
+        let offset = |at: u64| (at - first * BLOCK as u64) as usize;
+        let mut at = offset(menu.start);
+        while let Some(found) = text[at..offset(menu.end)]
+            .windows(START.len())
+            .position(|text| text == START)
+        {
+            at += found;
+            text[at..][START_DIGITS].copy_from_slice(&digits);
+            at += START.len();
+        }
+        let pairs = old
+            .as_chunks::<BLOCK>()
+            .0
+            .iter()
+            .zip(text.as_chunks::<BLOCK>().0);
+        blocks.extend(
+            (first..)
+                .zip(pairs)
+                .filter(|(_, (a, b))| a != b)
+                .map(|(n, (_, b))| (n, *b)),
+        );
+        if blocks.is_empty() {
+            Err(WHY)
+        } else {
+            Ok(blocks)
+        }
     }
 
     /// Block `number` when the image has data for it.
@@ -227,6 +277,50 @@ mod tests {
         let mut lie = build(100, 0, &[(1, 1)]);
         lie[28] = 200; // more extents than the table holds
         assert!(Image::parse(&lie).is_err());
+    }
+
+    #[test]
+    fn a_system_starts_from_the_partition_it_is_told() {
+        // The menu begins in block 50 and ends in block 52, with a name across a block's end.
+        let system = |sector: u32, len: u32, places: &[usize]| {
+            let mut bytes = build(100, 0, &[(2, 1), (50, 3)]);
+            let at = HEAD + 2 * 8;
+            bytes[at..at + 16].copy_from_slice(crate::boot_slots::SLOT_LOCATOR);
+            bytes[at + 16..at + 20].copy_from_slice(&sector.to_le_bytes());
+            bytes[at + 20..at + 24].copy_from_slice(&len.to_le_bytes());
+            for place in places {
+                bytes[at + BLOCK + place..][..START.len()].copy_from_slice(START);
+            }
+            bytes
+        };
+        let across = BLOCK - 19;
+        let bytes = system(401, 9000, &[600, across, 9600]);
+        let image = Image::parse(&bytes).unwrap();
+        assert_eq!(image.starts_from(1), Ok(Vec::new()));
+        let blocks = image.starts_from(105).unwrap();
+        // The third one lies after the menu's end (512 + 9000).
+        let numbers: Vec<_> = blocks.iter().map(|b| b.0).collect();
+        assert_eq!(numbers, [50, 51]);
+        let mut expected: Vec<u8> = (50..52)
+            .flat_map(|n| image.block(n).unwrap().to_vec())
+            .collect();
+        for place in [600, across] {
+            expected[place + 18..place + 21].copy_from_slice(b"105");
+        }
+        assert_eq!([blocks[0].1, blocks[1].1].concat(), expected);
+        // A menu that does not name it (Secure Boot) needs no change.
+        let bytes = system(0, 0, &[600]);
+        assert_eq!(Image::parse(&bytes).unwrap().starts_from(5), Ok(Vec::new()));
+        // No name where the locator says there is one, a menu outside the data, no locator.
+        for bytes in [
+            system(401, 9000, &[]),
+            system(480, 9000, &[]),
+            build(100, 0, &[(2, 1), (50, 3)]),
+        ] {
+            let image = Image::parse(&bytes).unwrap();
+            assert!(image.starts_from(5).is_err());
+            assert_eq!(image.starts_from(1), Ok(Vec::new()));
+        }
     }
 
     /// An image whose locator, in block 2, names sectors `menu` and `conf`.

@@ -718,10 +718,9 @@ pub fn run() -> ! {
         line(format_args!("bad_event USER_FAULT count={} expected={}", user_faults, faults_expected));
     }
     line(format_args!("event_check {} warnings_or_errors={}", if bad_events == 0 { "pass" } else { "fail" }, bad_events));
-    if let Some((avg, max, n)) = arch::timer_latency_us() {
-        // Bara information: TCG ger brusiga tider (se TESTING.md).
-        line(format_args!("irq_latency_us avg={} max={} samples={}", avg, max, n));
-    }
+    // Only information: the times are noisy in QEMU without KVM (TESTING.md).
+    let (avg, max, n) = crate::alarm::latency_us();
+    line(format_args!("irq_latency_us avg={} max={} samples={}", avg, max, n));
     let mut ok = passed == total && leak_free && bad_events == 0 && stacks_ok && ipc_ok;
     if case == CASE_AP_ALLOC {
         // En kärna parkerad, de andra igång med index 0..online utan hål, och

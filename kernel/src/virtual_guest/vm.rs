@@ -748,18 +748,14 @@ impl Vm {
         }
     }
 
-    /// Waits until the idle guest may have something to do. The timer is as exact as the host's tick.
+    /// Waits until the idle guest may have something to do.
     fn sleep(&self, cpu: &Cpu) {
         self.space.sleeper.store(crate::sched::current_id(), Ordering::SeqCst);
         // The APIC has already let go of an interrupt that the CPU is to take. A guest that slept with one, because
         // it came between a look at its work and `sti; hlt`, would never wake (DOS-252).
         let idle = cpu.apic.pending().is_none() && !cpu.vcpu.has_pending_event();
         if idle && !self.has_requests() && !self.space.stopped.load(Ordering::SeqCst) {
-            let until = cpu.apic.deadline().map_or(u64::MAX, |deadline| {
-                let left = deadline.saturating_sub(cpu::rdtsc()) / arch::virtual_guest_tsc_per_ms().max(1);
-                if left == 0 { 0 } else { crate::sched::deadline_after_ms(left) }
-            });
-            crate::sched::block(until);
+            crate::sched::block(cpu.apic.deadline().map_or(u64::MAX, at_tsc));
         }
         self.space.sleeper.store(0, Ordering::SeqCst);
     }
@@ -844,6 +840,10 @@ impl Vm {
                 }
             }
             cpu.halted = false;
+            if let Some(deadline) = cpu.apic.deadline() {
+                // The host's interrupt ends the turn, and the next one begins with a look at the guest's timer.
+                crate::alarm::at(at_tsc(deadline));
+            }
             smp::before_guest();
             let exit = cpu.vcpu.run();
             smp::after_guest();
@@ -899,6 +899,12 @@ impl Vm {
             return Ok(Burst::Exit(exit));
         }
     }
+}
+
+/// When this CPU's TSC is `tsc`, in `monotonic_ns`. Not earlier.
+fn at_tsc(tsc: u64) -> u64 {
+    let left = u128::from(tsc.saturating_sub(cpu::rdtsc())) * 1_000_000 / u128::from(arch::virtual_guest_tsc_per_ms().max(1));
+    arch::monotonic_ns().saturating_add(u64::try_from(left).unwrap_or(u64::MAX)).saturating_add(1)
 }
 
 /// The low `width` bytes of `value`, with the rest of the 64 bits zero or copies of the sign.

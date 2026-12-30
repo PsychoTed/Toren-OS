@@ -155,7 +155,7 @@ pub(super) fn dispatch_acknowledged(vector: u8) {
     use super::smp::{self, count_irq};
     match vector {
         VEC_TIMER => {
-            apic::sample_timer_latency();
+            crate::alarm::interrupt();
             // Every core schedules and wakes sleepers; time itself comes from the
             // TSC, so no core's interrupt has to run for it to pass (DOS-222).
             count_irq(smp::IRQ_TIMER);

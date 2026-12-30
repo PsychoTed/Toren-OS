@@ -7,13 +7,16 @@
 //! one with a file that makes no sense may do nothing.
 
 use super::apps::{asks, make_folders, own_folder, text};
-use super::linux::{Arguments, Failed, Programs, ask, protocol};
+use super::linux::{Arguments, Failed, Programs, ask, protocol, reach};
 use super::{Shell, wine};
 use libtoren::wire::MAX_MESSAGE;
-use libtoren::{Error, Handle};
+use libtoren::{Endpoint, Error, Handle};
 use toren_gui_proto::installed::{Engine, WINDOWS, WINE, own_id, rights};
+use toren_net::change;
 
 const FILE: &str = "rights";
+/// With a folder for each of Toren's own apps in it, and one for each kind of the others.
+const DATA: &str = "/user/apps";
 /// What an app that asks for everything has at first.
 const FIRST: u8 = rights::INTERNET | rights::SOUND;
 
@@ -74,8 +77,17 @@ fn save(tfs: Handle, own: &str, asks: u8, has: u8) -> Result<(), Failed> {
     ask(tfs, &mut buf, protocol::WRITE, parts).map(drop)
 }
 
+/// One of Toren's own apps, by the name of its program. Every other id has a point in it.
+fn is_torens(id: &str) -> bool {
+    let is_name = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
+    !id.is_empty() && id.bytes().all(is_name)
+}
+
 /// Where the choices for the app or the Windows program `id` are.
 fn folder(id: &str) -> Result<Arguments, Failed> {
+    if is_torens(id) {
+        return text(format_args!("{DATA}/{id}"));
+    }
     match id.strip_prefix(WINDOWS) {
         // Not one of the other folders there.
         Some(program)
@@ -94,6 +106,10 @@ impl Shell {
     pub(super) fn rights_of(&self, id: &str) -> Result<[u8; 2], Failed> {
         let id = own_id(id);
         let tfs = self.tfs.ok_or(Error::CapDenied)?;
+        if is_torens(id) {
+            // Which of them it does ask for is in its manifest, which the desktop has.
+            return Ok([FIRST, has(tfs, folder(id)?.as_str(), FIRST)?]);
+        }
         let place = match id.strip_prefix(WINDOWS) {
             Some(program) => {
                 let runs_in = wine::Programs::open(tfs)?.engine(program)?;
@@ -122,6 +138,27 @@ impl Shell {
             return Err(Failed::File(protocol::ERR_NOT_FOUND));
         }
         save(tfs, folder.as_str(), asks, has)
+    }
+
+    /// The same for one of Toren's own apps, which the kernel started. The services know it by these `badges` (network, sound).
+    #[inline(never)]
+    pub(super) fn renew_own(&self, [net, sound]: [u64; 2], has: u8) -> Result<(), Failed> {
+        let failed = |_| Failed::from(Error::PeerDead);
+        // Both, also if one cannot be told.
+        let reached = match (net, self.net) {
+            (0, _) => Ok(()),
+            (_, None) => Err(Error::CapDenied.into()),
+            (_, Some(service)) => change(Endpoint(service), net, reach(has, false)).map_err(failed),
+        };
+        let heard = match (sound, self.sound) {
+            (0, _) => Ok(()),
+            (_, None) => Err(Error::CapDenied.into()),
+            (_, Some(service)) => {
+                toren_sound::silence(Endpoint(service), sound, has & rights::SOUND == 0)
+                    .map_err(failed)
+            }
+        };
+        reached.and(heard)
     }
 
     /// Have a running app do no more, and no less, than the user lets it now. An error: not all of it is so.

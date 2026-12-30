@@ -115,7 +115,7 @@ fn create(module: &'static Module) -> Result<Service, StartError> {
         .insert_root(Object::Endpoint(endpoints.drivers.clone()), DRIVER_RIGHTS | rights::RECEIVE, 0)
         .map_err(|_| StartError::NoMemory)?;
     let (clients, drivers) = (endpoints.clients.clone(), endpoints.drivers.clone());
-    let server = launch(module, &endpoints)?;
+    let server = launch(module, &endpoints, 0)?;
     crate::sched::spawn("net-restart", move || watch(module, &endpoints, server))
         .map_err(|error| StartError::Spawn(crate::process::SpawnError::Thread(error)))?;
     // Lives as long as the kernel, like the settings service's.
@@ -131,7 +131,9 @@ fn create(module: &'static Module) -> Result<Service, StartError> {
     })
 }
 
-fn launch(module: &'static Module, endpoints: &Endpoints) -> Result<Arc<Process>, StartError> {
+/// `apps`: how many apps have got a capability ([`app_grant`]). A service that is started again knows nothing of what the user has
+/// changed for them, so it gives them nothing (`apps=`, user/net-service/src/rights.rs).
+fn launch(module: &'static Module, endpoints: &Endpoints, apps: u64) -> Result<Arc<Process>, StartError> {
     let receive = |name, endpoint: &TryArc<Endpoint>| Grant {
         name,
         object: Object::Endpoint(endpoint.clone()),
@@ -144,11 +146,15 @@ fn launch(module: &'static Module, endpoints: &Endpoints) -> Result<Arc<Process>
     let clock = Grant { name: CLOCK_CAP, object: Object::Clock, rights: rights::SEND, under: None, flags: 0 };
     let grants = [receive(CAP, &endpoints.clients), receive(LINK_CAP, &endpoints.drivers), clock];
     let count = if NETWORK_TIME.load(Ordering::Relaxed) { grants.len() } else { grants.len() - 1 };
-    crate::programs::start_module(module, "", &grants[..count])
+    crate::programs::start_module(module, &alloc::format!("apps={apps}"), &grants[..count])
 }
 
 fn watch(module: &'static Module, endpoints: &Endpoints, server: Arc<Process>) {
-    crate::programs::keep_running("Network: the service", "no network until restart", MAX_RESTARTS, &|_| false, server, &|| launch(module, endpoints));
+    let again = || {
+        let apps = SERVICE.lock().as_ref().map_or(0, |service| service.apps);
+        launch(module, endpoints, apps)
+    };
+    crate::programs::keep_running("Network: the service", "no network until restart", MAX_RESTARTS, &|_| false, server, &again);
     // Calls fail at once instead of waiting for nobody.
     crate::ipc::close(&endpoints.clients);
     crate::ipc::close(&endpoints.drivers);
@@ -177,18 +183,21 @@ pub struct AppSender {
     pub rights: u32,
     pub holder: &'static Table,
     pub send: u32,
+    /// What the service knows the app by. A number, which gives no access by itself.
+    pub badge: u64,
 }
 
 /// For an app whose manifest asks for `network` (ADR-0053): connections to the internet, not to the home network, and
 /// nothing that listens. Its badge is its own, so the service counts its sockets apart. `None` when there is no service.
-pub fn app_grant() -> Option<AppSender> {
+/// `off`: it begins without the right to connect, until the service is told otherwise (`CHANGE` in user/net-protocol.rs).
+pub fn app_grant(off: bool) -> Option<AppSender> {
     start();
     let mut guard = SERVICE.lock();
     let service = guard.as_mut()?;
     service.apps += 1;
-    let badge = APP | service.apps << RIGHTS_BITS | RIGHT_CONNECT;
+    let badge = APP | service.apps << RIGHTS_BITS | if off { 0 } else { RIGHT_CONNECT };
     let send = service.holder.mint_badge(service.clients_root, rights::SEND, 0, badge).ok()?;
-    Some(AppSender { name: CAP, service: service.clients.clone(), rights: rights::SEND, holder: service.holder, send })
+    Some(AppSender { name: CAP, service: service.clients.clone(), rights: rights::SEND, holder: service.holder, send, badge })
 }
 
 impl AppSender {

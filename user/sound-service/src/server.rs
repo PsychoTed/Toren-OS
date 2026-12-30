@@ -11,6 +11,7 @@
 use crate::mixer::{Fate, Mixer, STREAMS};
 use crate::protocol::{self as sp, Volume, rights as may};
 use crate::ring::{BYTES, PAGES, PLAYING, Reader, SIGNAL, Writer};
+use crate::silent::Silent;
 use core::fmt::Write;
 use libtoren::startup::Startup;
 use libtoren::wire::{HEADER_SIZE, Packet, header, u32_at, u64_at};
@@ -25,8 +26,6 @@ const CALLS: u64 = 1;
 const PLACES: u64 = 0x3000_0000;
 const PLACE: u64 = 0x10_0000;
 const _: () = assert!(BYTES as u64 <= PLACE / 2);
-/// Programs that the user does not want to hear.
-const SILENT: usize = 64;
 /// Streams of one program, of all [`STREAMS`].
 const PROGRAM_STREAMS: usize = 4;
 /// Calls answered before the sound gets its turn.
@@ -48,7 +47,11 @@ pub fn run(start: Startup<'_>) -> u32 {
         .capability("settings-read")
         .and_then(|settings| saved(Client(Endpoint(settings))))
         .unwrap_or(Volume::FIRST);
-    match serve(Endpoint(clients), Endpoint(drivers), volume) {
+    // How many apps the kernel started before this service, which is not the first one then. A kernel that says something else:
+    // nobody hears any of them.
+    let before = start.args().strip_prefix("apps=").map(str::parse);
+    let before = before.and_then(Result::ok).unwrap_or(u64::MAX);
+    match serve(Endpoint(clients), Endpoint(drivers), volume, before) {
         Ok(()) => 0,
         Err(error) => {
             report(format_args!("sound-service: FAIL {error:?}\n"));
@@ -98,12 +101,16 @@ struct Service {
     mixer: Mixer,
     streams: [Option<Reader>; STREAMS],
     programs: [Option<Peer>; STREAMS],
-    /// Their badges; 0: a free place.
-    silent: [u64; SILENT],
+    silent: Silent,
     controller: Option<Controller>,
 }
 
-fn serve(clients: Endpoint, drivers: Endpoint, volume: Volume) -> Result<(), Error> {
+fn serve(
+    clients: Endpoint,
+    drivers: Endpoint,
+    volume: Volume,
+    apps_before: u64,
+) -> Result<(), Error> {
     let bell = Notification::create()?;
     let wake = Notification(bell.handle());
     clients.bind(Some((wake, CALLS)))?;
@@ -120,7 +127,7 @@ fn serve(clients: Endpoint, drivers: Endpoint, volume: Volume) -> Result<(), Err
         mixer: Mixer::new(volume),
         streams: [const { None }; STREAMS],
         programs: [const { None }; STREAMS],
-        silent: [0; SILENT],
+        silent: Silent::new(apps_before),
         controller: None,
     };
     let mut look = 0;
@@ -157,7 +164,7 @@ impl Service {
         let mut fates = [Fate::Waits; STREAMS];
         let silent = self.programs.each_ref().map(|program| {
             let badge = program.as_ref().map_or(0, |program| program.badge);
-            badge != 0 && self.silent.contains(&badge)
+            self.silent.has(badge)
         });
         let mixed = self.mixer.mix(
             (&mut self.streams, &silent),
@@ -270,6 +277,9 @@ impl Service {
                         Err(code) => Err(code),
                     }
                 }
+                // For the tests: it ends as if it had crashed.
+                #[cfg(feature = "test-end")]
+                (false, sp::SET_VOLUME, _, &[13, _]) if badge == 0 => return Err(Error::PeerDead),
                 (false, sp::VOLUME, (None, None, _), []) => {
                     let [percent, muted] = self.volume.encode();
                     let state = [percent, muted, self.controller.is_some().into()];
@@ -368,19 +378,7 @@ impl Service {
         if badge != 0 {
             return Err(sp::ERR_RIGHT);
         }
-        if player & may::PLAYER == 0 {
-            return Err(sp::ERR_MALFORMED);
-        }
-        let known = self.silent.iter().position(|badge| *badge == player);
-        match (known, silent) {
-            (Some(at), false) => self.silent[at] = 0,
-            (None, true) => {
-                let free = self.silent.iter().position(|badge| *badge == 0);
-                self.silent[free.ok_or(sp::ERR_BUSY)?] = player;
-            }
-            _ => {}
-        }
-        Ok(())
+        self.silent.set(player, silent)
     }
 }
 

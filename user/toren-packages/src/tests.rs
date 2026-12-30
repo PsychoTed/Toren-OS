@@ -80,6 +80,8 @@ struct Memory {
     /// Changes that are left before the disk fails.
     changes: Option<usize>,
     free: u64,
+    /// Given back, and not free yet.
+    waits: u64,
     /// Files that a program has.
     used: Option<Node>,
     /// The user's.
@@ -94,6 +96,7 @@ impl Memory {
             known: VecDeque::new(),
             changes: None,
             free: 1 << 40,
+            waits: 0,
             used: None,
             language: "en",
         }
@@ -273,6 +276,12 @@ impl Disk for &mut Memory {
     fn free(&mut self) -> Result<u64> {
         Ok(self.free)
     }
+
+    fn make_room(&mut self) -> Result<bool> {
+        let part = self.waits.min(SPARE);
+        (self.free, self.waits) = (self.free + part, self.waits - part);
+        Ok(self.waits > 0)
+    }
 }
 
 /// Does something with the disk, and gives back what was asked of the server too.
@@ -383,6 +392,27 @@ fn an_app_and_its_runtime_come_whole() {
     });
     assert_eq!(again.0, Ok(false));
     assert_eq!(again.1, ["summary.idx", "summary.idx.sig"]);
+}
+
+/// It goes on while files are written, and never back.
+#[test]
+fn the_progress_goes_from_nothing_to_all() {
+    let mut disk = Memory::new();
+    let mut shown: Vec<(u64, Vec<u64>)> = Vec::new();
+    let installed = with(&mut disk, Files::default(), |p| {
+        p.install(HELLO, &mut |progress| match progress {
+            Progress::Begins { bytes, .. } => shown.push((bytes, Vec::new())),
+            Progress::Done(bytes) => shown.last_mut().unwrap().1.push(bytes),
+            _ => {}
+        })
+    });
+    assert_eq!(installed.0, Ok(true));
+    assert!(shown.len() >= 2);
+    for (all, done) in shown {
+        assert!(done.is_sorted(), "{done:?}");
+        assert_eq!(done.last(), Some(&all));
+        assert!(done.iter().any(|d| (1..all).contains(d)), "{done:?}");
+    }
 }
 
 #[test]
@@ -740,6 +770,18 @@ fn a_full_disk_is_seen_before() {
     });
     assert!(matches!(result, Err(Error::NoSpace(1..))));
     assert_eq!(asked.len(), 3);
+}
+
+/// Another app was removed a moment ago.
+#[test]
+fn room_that_was_just_given_back_is_used() {
+    for (waits, fits) in [(SPARE / 1024, false), (3 * SPARE, true)] {
+        let mut disk = Memory::new();
+        (disk.free, disk.waits) = (0, waits);
+        let result = install(&mut disk, HELLO);
+        assert_eq!(result.is_ok(), fits, "{result:?}");
+        assert_eq!(matches!(result, Err(Error::NoSpace(1..))), !fits);
+    }
 }
 
 #[test]

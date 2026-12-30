@@ -17,6 +17,7 @@
 extern crate alloc;
 
 mod acpi;
+mod alarm;
 mod arch;
 mod boot_table;
 mod cap;

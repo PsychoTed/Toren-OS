@@ -426,7 +426,30 @@ fn test_sleep() -> bool {
         crate::sched::sleep_ms(ms);
         ok &= arch::monotonic_ns() - t0 >= ms_ns;
     }
-    ok
+    ok && test_short_waits()
+}
+
+/// Waits of a program end on time and not at the next tick (DOS-326): never early, and in the middle far less than a tick late.
+#[cfg(feature = "selftest")]
+fn test_short_waits() -> bool {
+    use crate::time::NS_PER_TICK;
+    const WAIT_NS: u64 = 160_000;
+    let mut late = [u64::MAX; 31];
+    for late in &mut late {
+        let until = arch::monotonic_ns() + WAIT_NS;
+        let mut now = 0;
+        // `block` can return early, for a wake that was meant for another wait.
+        while now < until {
+            crate::sched::block(until);
+            now = arch::monotonic_ns();
+        }
+        *late = now - until;
+    }
+    late.sort_unstable();
+    let [least, middle, most] = [late[0], late[15], late[30]].map(|ns| ns / 1000);
+    crate::test::line(format_args!("short_waits late_us least={least} middle={middle} most={most}"));
+    // An emulator can hold everything up now and then, so the worst one says nothing.
+    middle * 1000 < NS_PER_TICK / 4
 }
 
 /// Time does not depend on CPU 0 (DOS-222): while a thread holds CPU 0 with interrupts
@@ -1234,7 +1257,8 @@ fn test_timer() -> bool {
 /// hamnar tidigt i tabellen), sedan lika många obundna snurrande trådar som
 /// kärnor. När de bundna vaknar ska alla ha kört inom 2 s.
 /// A new thread runs at once on a core that rests, not at that core's next timer tick (DOS-319), whether it may run on any
-/// core or on one only. This core has no time for it: it spins until the thread has run. The median is as in `test_wake_ipi`.
+/// core or on one only. This core has no time for it: it spins until the thread has run. The rounds start all over the 10 ms between
+/// two ticks, so that without the interrupt the median is about 5 ms.
 #[cfg(feature = "selftest")]
 fn test_spawn_ipi() -> bool {
     use crate::sched;
@@ -1249,10 +1273,14 @@ fn test_spawn_ipi() -> bool {
     let mut ok = true;
     for pinned in [false, true] {
         let mut waits = [u64::MAX; ROUNDS];
-        for wait in &mut waits {
+        for (round, wait) in waits.iter_mut().enumerate() {
             // The thread before this one is gone, and the other cores rest.
             ok &= sched::wait_threads(threads, 5000);
             RAN_AT.store(0, Ordering::SeqCst);
+            let rested = arch::monotonic_ns() + round as u64 * 10_000_000 / ROUNDS as u64;
+            while arch::monotonic_ns() < rested {
+                core::hint::spin_loop();
+            }
             let run = || RAN_AT.store(arch::monotonic_ns(), Ordering::SeqCst);
             let start = arch::monotonic_ns();
             let other = (arch::cpu_index() + 1) % cpus;
@@ -1304,7 +1332,7 @@ fn test_wake_ipi() -> bool {
     let mut ok = sched::spawn_on(1, "test-wake-target", move || {
         TARGET.store(sched::current_id(), Ordering::SeqCst);
         while (ROUND.load(Ordering::SeqCst) as usize) < ROUNDS && crate::time::ticks() < deadline {
-            sched::block(deadline);
+            sched::block(crate::time::start_of_tick(deadline));
             let t0 = WOKEN_AT.swap(0, Ordering::SeqCst);
             if t0 != 0 {
                 let r = ROUND.load(Ordering::SeqCst) as usize;
@@ -1372,7 +1400,7 @@ fn test_urgent_threads() -> bool {
             TARGET.store(sched::current_id(), Ordering::SeqCst);
             for late in &LATE {
                 let woken = loop {
-                    sched::block(sched::deadline_after_ms(1000));
+                    sched::block(crate::time::start_of_tick(sched::deadline_after_ms(1000)));
                     let at = WOKEN_AT.swap(0, Ordering::SeqCst);
                     if at != 0 || STOP.load(Ordering::SeqCst) { break at }
                 };
@@ -1704,7 +1732,7 @@ fn test_many_threads() -> bool {
                 } else {
                     waiters.add_current();
                     drop(waiters);
-                    sched::block(until);
+                    sched::block(crate::time::start_of_tick(until));
                     continue;
                 };
                 waiters.remove_current();

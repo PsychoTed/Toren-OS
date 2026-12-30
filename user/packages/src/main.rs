@@ -284,7 +284,7 @@ pub mod target {
                     (self.bytes, self.tenths) = (bytes, 0);
                     write(&format!("{name}  {} MB\n", megabytes(bytes)));
                 }
-                Progress::Fetched(bytes) => {
+                Progress::Done(bytes) => {
                     let tenths = bytes.saturating_mul(10) / self.bytes.max(1);
                     if tenths > self.tenths {
                         self.tenths = tenths;

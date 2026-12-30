@@ -20,6 +20,10 @@ Toren's own parser and writer (user/gpt.rs), so the two cross-check each other.
       2 GiB laid out like a Windows install that fills the disk: EFI system 100 MiB,
       Microsoft reserved 16 MiB, basic data with an NTFS boot sector and pseudo-random data
       at both ends, recovery 500 MiB at the end. For the installer's cases.
+  gpt_disk.py windows-room IMG
+      8 GiB laid out like a Windows install whose own partition was made smaller: EFI system
+      partition 100 MiB (FAT32 with a file), reserved, basic data up to 1 GiB, 5 GiB free, recovery
+      (number 5, so 4 is empty), and the end free. For installing beside other systems.
   gpt_disk.py to-old IMG
       Make an installed disk one from before the two system slots (ADR-0058, step 2): 1 EFI system
       partition of 256 MiB with the whole system of slot A, but another kernel, a file no version
@@ -229,6 +233,38 @@ def windows(img):
             f.seek(first * SECTOR)
             # Where the installer puts its system: every block it leaves out shows (DOS-268).
             f.write(rng.randbytes(100 << 20 if n == 1 else 1 << 20))
+
+
+def windows_room(img):
+    with open(img, "wb") as f:
+        f.truncate(8 << 30)
+    gib = (1 << 30) // SECTOR
+    sgdisk(
+        "-o",
+        "-n", "1:2048:+100M", "-t", "1:EF00", "-c", "1:EFI system partition",
+        "-n", "2:0:+16M", "-t", "2:0C01", "-c", "2:Microsoft reserved partition",
+        "-n", f"3:0:{gib - 1}", "-t", "3:0700", "-c", "3:Basic data partition",
+        "-n", f"5:{6 * gib}:+500M", "-t", "5:2700", "-c", "5:Recovery",
+        img,
+    )
+    rng = random.Random(2026_12_30)
+    with open(img, "r+b") as f:
+        for n in (3, 5):
+            first, last, _ = partition(img, n)
+            for at in (first * SECTOR, (last + 1) * SECTOR - (4 << 20)):
+                f.seek(at)
+                f.write(rng.randbytes(4 << 20))
+        # The free space holds what was there before.
+        for at in (1 << 30, (1 << 30) + (577 << 20), (4 << 30) - (4 << 20)):
+            f.seek(at)
+            f.write(rng.randbytes(4 << 20))
+    with tempfile.TemporaryDirectory() as tmp:
+        with open(f"{tmp}/file", "w") as f:
+            f.write("another system starts here\n")
+        esp = f"{img}@@{2048 * SECTOR}"
+        for command in (["mformat", "-i", esp, "-F", "-T", str((100 << 20) // SECTOR), "-h", "16", "-s", "63", "::"],
+                        ["mcopy", "-i", esp, f"{tmp}/file", "::/file.txt"]):
+            subprocess.run(command, check=True, env={**os.environ, "MTOOLS_SKIP_CHECK": "1"})
 
 
 def installed(img, converted):
@@ -490,6 +526,9 @@ def main():
         return 0
     if cmd == "windows":
         windows(img)
+        return 0
+    if cmd == "windows-room":
+        windows_room(img)
         return 0
     if cmd == "installed":
         return 0 if installed(img, "converted" in sys.argv[3:]) else 1

@@ -320,6 +320,8 @@ pub struct Table {
     pub toren: Option<(u32, u64, u64)>,
     /// Toren TFS entries in all.
     pub toren_count: u32,
+    /// The checksum of the entry array, to see whether a table is still the one that was shown.
+    pub crc: u32,
     /// The four primary MBR entries, then the logical partitions of the first extended one
     /// (`Kind::Mbr` only; `MBR_SLOTS`). Unused slots have `kind` 0.
     pub mbr: [MbrEntry; MBR_SLOTS],
@@ -341,6 +343,7 @@ impl Table {
             used: 0,
             toren: None,
             toren_count: 0,
+            crc: 0,
             mbr: [MbrEntry {
                 kind: 0,
                 first: 0,
@@ -417,14 +420,23 @@ struct Header {
 }
 
 impl Header {
-    /// Both headers describe the same table.
-    fn agrees(&self, other: &Header) -> bool {
+    /// The size of the entry array.
+    fn array_bytes(&self) -> u64 {
+        u64::from(self.slots) * u64::from(self.entry_size)
+    }
+
+    /// Both headers describe a table of the same shape on the same disk, whatever is in it.
+    fn same_shape(&self, other: &Header) -> bool {
         self.first_usable == other.first_usable
             && self.last_usable == other.last_usable
             && self.disk_guid == other.disk_guid
             && self.slots == other.slots
             && self.entry_size == other.entry_size
-            && self.entries_crc == other.entries_crc
+    }
+
+    /// Both headers describe the same table.
+    fn agrees(&self, other: &Header) -> bool {
+        self.same_shape(other) && self.entries_crc == other.entries_crc
     }
 }
 
@@ -440,9 +452,9 @@ fn sector<'a>(
     Ok(&mut buf[..size as usize])
 }
 
-/// Read and check the header in sector `at` and its entry array. `Ok(None)`: not a valid
-/// header. `Err`: the disk failed to read.
-fn header(
+/// Read and check the header in sector `at`, without its entry array (`used` and `toren` stay
+/// empty). `Ok(None)`: not a valid header. `Err`: the disk failed to read.
+fn head(
     dev: &mut impl Sectors,
     buf: &mut [u8; MAX_SECTOR],
     at: u64,
@@ -465,7 +477,7 @@ fn header(
     }
     let mut disk_guid = [0; 16];
     disk_guid.copy_from_slice(&b[56..72]);
-    let mut h = Header {
+    let h = Header {
         alternate: u64_at(b, 32),
         first_usable: u64_at(b, 40),
         last_usable: u64_at(b, 48),
@@ -506,6 +518,23 @@ fn header(
     {
         return Ok(None);
     }
+    Ok(Some(h))
+}
+
+/// Read and check the header in sector `at` and its entry array. `Ok(None)`: not a valid
+/// header. `Err`: the disk failed to read.
+fn header(
+    dev: &mut impl Sectors,
+    buf: &mut [u8; MAX_SECTOR],
+    at: u64,
+) -> Result<Option<Header>, &'static str> {
+    let Some(mut h) = head(dev, buf, at)? else {
+        return Ok(None);
+    };
+    let size = dev.sector_size();
+    // `head` has bounded both.
+    let bytes = h.array_bytes();
+    let array_end = h.entries_lba + bytes.div_ceil(size);
     // The array: CRC over exactly `bytes`, used entries checked one by one. `ranges` holds the
     // used ones for the overlap check.
     let mut ranges = [(0u64, 0u64); MAX_USED];
@@ -672,6 +701,7 @@ pub fn read_with(
         used: used.used,
         toren: used.toren,
         toren_count: used.toren_count,
+        crc: used.entries_crc,
         mbr: [MbrEntry::default(); MBR_SLOTS],
     })
 }
@@ -878,8 +908,8 @@ pub struct Layout {
     pub slots: Option<[Range; 2]>,
 }
 
-fn layout(size: u64, sectors: u64, esp: u64, slot: Option<u64>) -> Option<Layout> {
-    let (first, last) = new_partition(size, sectors)?;
+/// The partitions in `area`, one after the other. The area is 1 MiB aligned.
+fn layout(size: u64, (first, last): Range, esp: u64, slot: Option<u64>) -> Option<Layout> {
     let mut at = first;
     let mut take = |bytes: u64| {
         let range = (at, at.checked_add(bytes / size)?.checked_sub(1)?);
@@ -903,24 +933,37 @@ fn layout(size: u64, sectors: u64, esp: u64, slot: Option<u64>) -> Option<Layout
 /// the two slots from the first aligned MiB, then the Toren partition over the rest of the usable
 /// range. `None` when the Toren partition would be smaller than [`MIN_TOREN_BYTES`].
 pub fn install_layout(size: u64, sectors: u64) -> Option<Layout> {
-    layout(size, sectors, NEW_SIZES.0, Some(NEW_SIZES.1))
+    layout_in(size, new_partition(size, sectors)?)
+}
+
+/// The same in a part of a disk: `area` is the first and last LBA of 1 MiB aligned space that
+/// nothing else uses.
+pub fn layout_in(size: u64, area: Range) -> Option<Layout> {
+    layout(size, area, NEW_SIZES.0, Some(NEW_SIZES.1))
 }
 
 /// The layout the installer made before the slots: one system in the EFI system partition.
 pub fn old_layout(size: u64, sectors: u64) -> Option<Layout> {
-    layout(size, sectors, OLD_ESP_BYTES, None)
+    layout(size, new_partition(size, sectors)?, OLD_ESP_BYTES, None)
 }
 
 /// [`old_layout`] after its conversion. The Toren partition is the same.
 pub fn converted_layout(size: u64, sectors: u64) -> Option<Layout> {
-    layout(size, sectors, CONVERTED_SIZES.0, Some(CONVERTED_SIZES.1))
+    let area = new_partition(size, sectors)?;
+    layout(size, area, CONVERTED_SIZES.0, Some(CONVERTED_SIZES.1))
 }
 
 /// The layout of a disk the installer made or `update` converted, read again with `buf` as the
-/// sector buffer: a GPT with exactly the partitions of one of the three layouts, each with its
-/// type. `None` for any other disk: an update writes only to one it knows completely (ADR-0058).
-/// The table may be damaged in the ways an interrupted [`convert`] leaves it
-/// ([`CONVERT_STATUS`]): the caller looks at [`Table::status`].
+/// sector buffer. `None` for any other disk: an update writes only to partitions it knows
+/// completely (ADR-0058). Two shapes count:
+///
+/// - The start partition, slot A, slot B and the only Toren partition, one right after the other,
+///   with the sizes of a new or a converted installation. They may lie anywhere among other
+///   partitions, and have any numbers.
+/// - The layout before the slots, which has the disk for itself.
+///
+/// The table may be damaged in the ways an interrupted [`convert`] leaves it ([`CONVERT_STATUS`]),
+/// but only on a disk that `convert` works on: the caller looks at [`Table::status`].
 pub fn installed_layout(
     dev: &mut impl Sectors,
     table: &Table,
@@ -929,29 +972,61 @@ pub fn installed_layout(
     if table.kind != Kind::Gpt || table.status & !CONVERT_STATUS != 0 || table.toren_count != 1 {
         return Ok(None);
     }
+    let Some((toren_slot, first, last)) = table.toren else {
+        return Ok(None);
+    };
+    let toren = (first, last);
     let (size, sectors) = (dev.sector_size(), dev.sectors());
-    let mut found: [Option<(Guid, Range)>; 4] = [None; 4];
+    let old = old_layout(size, sectors);
+    let mut is_old = false;
+    let mut slots = [None; 2];
+    let mut slot_count = 0usize;
     entries(dev, table, 0, buf, |e| {
-        match found.get_mut(e.slot as usize) {
-            Some(place) => *place = Some((e.kind, (e.first, e.last))),
-            // A partition outside the first four: `used` below does not add up.
-            None => return false,
+        let range = (e.first, e.last);
+        if e.kind == TOREN_SLOT {
+            if let Some(place) = slots.get_mut(slot_count) {
+                *place = Some(range);
+            }
+            slot_count += 1;
         }
+        is_old |=
+            e.slot == ESP_ENTRY && e.kind == EFI_SYSTEM && old.is_some_and(|o| o.esp == range);
         true
     })?;
-    let layouts = [
-        install_layout(size, sectors),
-        converted_layout(size, sectors),
-        old_layout(size, sectors),
-    ];
-    Ok(layouts.into_iter().flatten().find(|l| {
-        let [a, b] = match l.slots {
-            Some([a, b]) => [Some((TOREN_SLOT, a)), Some((TOREN_SLOT, b))],
-            None => [None, None],
-        };
-        found == [Some((EFI_SYSTEM, l.esp)), Some((TOREN_TFS, l.toren)), a, b]
-            && table.used as usize == found.iter().flatten().count()
-    }))
+    if is_old && old.is_some_and(|o| o.toren == toren) && table.used == 2 {
+        return Ok(old.filter(|_| toren_slot == TOREN_ENTRY));
+    }
+    let [Some(mut a), Some(mut b)] = slots else {
+        return Ok(None);
+    };
+    if slot_count != 2 {
+        return Ok(None);
+    }
+    if a.0 > b.0 {
+        core::mem::swap(&mut a, &mut b);
+    }
+    let mut esp = None;
+    entries(dev, table, 0, buf, |e| {
+        if e.kind == EFI_SYSTEM && e.last + 1 == a.0 {
+            esp = Some((e.first, e.last));
+        }
+        esp.is_none()
+    })?;
+    let Some(esp) = esp else {
+        return Ok(None);
+    };
+    let found = Layout {
+        esp,
+        toren,
+        slots: Some([a, b]),
+    };
+    let area = (esp.0, toren.1);
+    let aligned = (esp.0 * size).is_multiple_of(ALIGN);
+    let known = [NEW_SIZES, CONVERTED_SIZES]
+        .into_iter()
+        .any(|(esp, slot)| layout(size, area, esp, Some(slot)) == Some(found));
+    let sound = table.status == 0 || converted_layout(size, sectors) == Some(found);
+    Ok((aligned && known && sound).then_some(found))
 }
 
 /// The table status bits an interrupted [`convert`] can leave.
@@ -1017,6 +1092,308 @@ pub fn convert<D: Sectors>(
         flush(dev)?;
     }
     Ok(())
+}
+
+/// Free space that Toren can be installed in, beside the partitions of an intact table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Room {
+    /// The largest free space, 1 MiB aligned.
+    pub area: Range,
+    /// Free places in the entry array, 0-based, for the start partition, the Toren partition,
+    /// slot A and slot B.
+    pub entries: [u32; 4],
+}
+
+/// Why there is no [`Room`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoRoom {
+    /// No partition table that partitions can be added to (none at all, or an MBR).
+    NoGpt,
+    /// The table is damaged or not a usual one. It is not repaired and nothing is added to it.
+    NotIntact,
+    /// Toren is on the disk already.
+    Installed,
+    /// The entry array is full.
+    Full,
+    /// The largest free space is too small.
+    Small,
+}
+
+/// The largest free space on a disk with other systems. Reads the table again, and nothing is
+/// written. The caller has dealt with a table that a cut-off [`add`] left ([`half_added`]):
+/// `status` is ignored for the bits that it can leave when `half` is set.
+#[inline(never)] // the list of partitions is 2 KiB, on a small stack
+pub fn room(
+    dev: &mut impl Sectors,
+    table: &Table,
+    half: bool,
+    buf: &mut [u8; MAX_SECTOR],
+) -> Result<Result<Room, NoRoom>, &'static str> {
+    match table.kind {
+        Kind::Gpt => {}
+        Kind::None | Kind::Mbr => return Ok(Err(NoRoom::NoGpt)),
+        Kind::Damaged(_) => return Ok(Err(NoRoom::NotIntact)),
+    }
+    let ignored = if half { CONVERT_STATUS } else { 0 };
+    if table.status & !ignored != 0 {
+        return Ok(Err(NoRoom::NotIntact));
+    }
+    let size = dev.sector_size();
+    let last_lba = dev.sectors() - 1;
+    // The usable range is in both headers; the array's place says which one is in use.
+    let at = if table.status & PRIMARY_BAD != 0 {
+        last_lba
+    } else {
+        1
+    };
+    let Some(head) = head(dev, buf, at)? else {
+        return Ok(Err(NoRoom::NotIntact));
+    };
+    let mut used = [(0u64, 0u64); MAX_USED];
+    let mut count = 0usize;
+    let mut toren = false;
+    let mut free = [0u32; 4];
+    let mut free_count = 0usize;
+    let mut next = 0u32;
+    entries(dev, table, 0, buf, |e| {
+        while next < e.slot && free_count < 4 {
+            free[free_count] = next;
+            free_count += 1;
+            next += 1;
+        }
+        next = e.slot + 1;
+        toren |= e.kind == TOREN_TFS || e.kind == TOREN_SLOT;
+        if let Some(place) = used.get_mut(count) {
+            *place = (e.first, e.last);
+            count += 1;
+        }
+        true
+    })?;
+    while next < table.slots && free_count < 4 {
+        free[free_count] = next;
+        free_count += 1;
+        next += 1;
+    }
+    if toren {
+        return Ok(Err(NoRoom::Installed));
+    }
+    if free_count < 4 {
+        return Ok(Err(NoRoom::Full));
+    }
+    let used = &used[..count];
+    // A free space begins where the usable range or a partition's end is, and goes up to the next
+    // partition.
+    let starts = used.iter().map(|&(_, last)| last + 1);
+    let mut best: Option<Range> = None;
+    for start in core::iter::once(head.first_usable).chain(starts) {
+        if used.iter().any(|&(f, l)| f <= start && start <= l) {
+            continue;
+        }
+        let ends = used.iter().map(|&(first, _)| first);
+        let end = ends
+            .filter(|&first| first > start)
+            .fold(head.last_usable + 1, u64::min);
+        // On the disk, so no overflow in bytes.
+        let from = (start * size).div_ceil(ALIGN) * ALIGN / size;
+        let to = end * size / ALIGN * ALIGN / size;
+        if to > from && best.is_none_or(|(f, l)| to - from > l + 1 - f) {
+            best = Some((from, to - 1));
+        }
+    }
+    Ok(match best.filter(|&area| layout_in(size, area).is_some()) {
+        Some(area) => Ok(Room {
+            area,
+            entries: free,
+        }),
+        None => Err(NoRoom::Small),
+    })
+}
+
+/// Add the partitions of `layout` to the table of a disk with other systems (docs/INSTALLER.md,
+/// mode B), in the free places of `room`, with the GUIDs `guids` (the order of [`Room::entries`]).
+/// Every other entry, the disk's GUID and the shape of the table stay byte for byte. The protective
+/// MBR is not written.
+///
+/// `table` is what the user was shown: a table that is not the same any more is refused before
+/// anything is written. The backup copy is written first, then `flush`, then the primary, so one of
+/// the two is always valid, and [`half_added`] knows a table that was cut off.
+#[inline(never)] // its sector buffer must not sit in the caller's frame
+pub fn add<D: Sectors>(
+    dev: &mut D,
+    table: &Table,
+    room: &Room,
+    layout: &Layout,
+    guids: [Guid; 4],
+    mut flush: impl FnMut(&mut D) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    const CHANGED: &str = "the partition table changed since it was read";
+    let mut buf = [0u8; MAX_SECTOR];
+    let now = read_with(dev, &mut buf)?;
+    let still = self::room(dev, &now, false, &mut buf)?;
+    let inside = layout.esp.0 >= room.area.0 && layout.toren.1 <= room.area.1;
+    let asked = layout_in(dev.sector_size(), (layout.esp.0, layout.toren.1));
+    if now != *table || still != Ok(*room) || !inside || asked != Some(*layout) {
+        return Err(CHANGED);
+    }
+    let [a, b] = layout.slots.ok_or("no slots")?;
+    let last = dev.sectors() - 1;
+    let new = [
+        (EFI_SYSTEM, layout.esp, "EFI system partition"),
+        (TOREN_TFS, layout.toren, "Toren TFS"),
+        (TOREN_SLOT, a, SLOT_NAMES[0]),
+        (TOREN_SLOT, b, SLOT_NAMES[1]),
+    ];
+    let entry = |slot: u32| {
+        let i = room.entries.iter().position(|&e| e == slot)?;
+        let (kind, (first, last), name) = new[i];
+        Some(
+            NewEntry {
+                kind,
+                guid: guids[i],
+                first,
+                last,
+                name,
+            }
+            .raw(),
+        )
+    };
+    copy_table(dev, &mut buf, 1, last, entry)?;
+    flush(dev)?;
+    copy_table(dev, &mut buf, last, 1, |_| None)?;
+    flush(dev)
+}
+
+/// Write the copy of the table whose header is in sector `to` from the one in sector `from`, which
+/// is valid, with the entries that `change` gives in place of theirs. First the array, then the
+/// header. The copy that is written keeps its place, so its own header must be readable.
+fn copy_table(
+    dev: &mut impl Sectors,
+    buf: &mut [u8; MAX_SECTOR],
+    from: u64,
+    to: u64,
+    change: impl Fn(u32) -> Option<[u8; ENTRY]>,
+) -> Result<(), &'static str> {
+    const BAD: &str = "a copy of the partition table cannot be read";
+    let source = header(dev, buf, from)?.ok_or(BAD)?;
+    let target = head(dev, buf, to)?.ok_or(BAD)?;
+    if !source.same_shape(&target) || source.alternate != to || target.alternate != from {
+        return Err(BAD);
+    }
+    let size = dev.sector_size();
+    let mut left = source.array_bytes();
+    let mut crc = !0;
+    let mut slot = 0u32;
+    for i in 0..left.div_ceil(size) {
+        let b = sector(dev, buf)?;
+        dev.read(source.entries_lba + i, b)?;
+        let take = left.min(size) as usize;
+        left -= take as u64;
+        for e in b[..take].chunks_exact_mut(source.entry_size as usize) {
+            if let Some(new) = change(slot) {
+                e.fill(0);
+                e[..ENTRY].copy_from_slice(&new);
+            }
+            slot += 1;
+        }
+        crc = crc32_update(crc, &b[..take]);
+        dev.write(target.entries_lba + i, b)?;
+    }
+    let b = sector(dev, buf)?;
+    dev.read(from, b)?;
+    let length = u32_at(b, 12) as usize;
+    if !(92..=b.len()).contains(&length) {
+        return Err(BAD);
+    }
+    b[16..20].fill(0);
+    b[24..32].copy_from_slice(&to.to_le_bytes());
+    b[32..40].copy_from_slice(&from.to_le_bytes());
+    b[72..80].copy_from_slice(&target.entries_lba.to_le_bytes());
+    b[88..92].copy_from_slice(&(!crc).to_le_bytes());
+    let crc = crc32(&b[..length]);
+    b[16..20].copy_from_slice(&crc.to_le_bytes());
+    dev.write(to, b)
+}
+
+/// How a table that a cut-off [`add`] left is made whole again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Half {
+    /// Only the primary is valid, and it is the old table: the backup is written from it.
+    Back,
+    /// The backup is the whole new table, and the partitions were complete before it was written:
+    /// the primary is written from it.
+    Forward,
+}
+
+/// Whether the two copies of the table differ just as a cut-off [`add`] leaves them: both headers
+/// can be read and agree on the shape, and the backup has the primary's entries plus nothing but
+/// Toren's in places that are empty in the primary. `None` for every other damage, which is not
+/// this program's to repair, and for an intact table.
+#[inline(never)] // its sector buffer must not sit in the caller's frame
+pub fn half_added(
+    dev: &mut impl Sectors,
+    table: &Table,
+    buf: &mut [u8; MAX_SECTOR],
+) -> Result<Option<Half>, &'static str> {
+    if table.kind != Kind::Gpt || table.status == 0 || table.status & !CONVERT_STATUS != 0 {
+        return Ok(None);
+    }
+    let last = dev.sectors() - 1;
+    let (Some(p), Some(b)) = (head(dev, buf, 1)?, head(dev, buf, last)?) else {
+        return Ok(None);
+    };
+    if !p.same_shape(&b) || p.alternate != last || b.alternate != 1 {
+        return Ok(None);
+    }
+    let mut other = [0u8; MAX_SECTOR];
+    let size = dev.sector_size();
+    let mut left = p.array_bytes();
+    let mut added = 0;
+    for i in 0..left.div_ceil(size) {
+        let old = sector(dev, buf)?;
+        dev.read(p.entries_lba + i, old)?;
+        let new = sector(dev, &mut other)?;
+        dev.read(b.entries_lba + i, new)?;
+        let take = left.min(size) as usize;
+        left -= take as u64;
+        let entry = p.entry_size as usize;
+        for (o, n) in old[..take]
+            .chunks_exact(entry)
+            .zip(new[..take].chunks_exact(entry))
+        {
+            if o == n {
+                continue;
+            }
+            let kinds = [EFI_SYSTEM, TOREN_TFS, TOREN_SLOT];
+            if o.iter().any(|&x| x != 0) || !kinds.iter().any(|k| n[..16] == *k) {
+                return Ok(None);
+            }
+            added += 1;
+        }
+    }
+    if added > 4 {
+        return Ok(None);
+    }
+    if header(dev, buf, last)?.is_some_and(|b| b.toren.is_some()) {
+        return Ok(Some(Half::Forward));
+    }
+    Ok(header(dev, buf, 1)?.map(|_| Half::Back))
+}
+
+/// Make a table whole that [`half_added`] knows.
+#[inline(never)] // its sector buffer must not sit in the caller's frame
+pub fn mend<D: Sectors>(
+    dev: &mut D,
+    half: Half,
+    flush: impl FnOnce(&mut D) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    let mut buf = [0u8; MAX_SECTOR];
+    let last = dev.sectors() - 1;
+    let (from, to) = match half {
+        Half::Back => (1, last),
+        Half::Forward => (last, 1),
+    };
+    copy_table(dev, &mut buf, from, to, |_| None)?;
+    flush(dev)
 }
 
 /// The GPT names of the two slots.
@@ -1186,6 +1563,7 @@ fn write_copy(
 mod tests {
     use super::*;
     extern crate std;
+    use std::collections::BTreeMap;
     use std::vec;
     use std::vec::Vec;
 
@@ -1794,7 +2172,7 @@ mod tests {
         write_table(img, [7; 16], &parts).unwrap();
     }
 
-    fn installed(img: &mut Image) -> (u8, Option<Layout>) {
+    fn installed(img: &mut impl Sectors) -> (u8, Option<Layout>) {
         let t = read(img).unwrap();
         let found = installed_layout(img, &t, &mut [0; MAX_SECTOR]).unwrap();
         (t.status, found)
@@ -1832,10 +2210,12 @@ mod tests {
                 assert_eq!(t.toren, Some((TOREN_ENTRY, l.toren.0, l.toren.1)));
                 let e = entry(&mut img, &t, 0).unwrap().unwrap();
                 assert_eq!((e.kind, e.guid), (EFI_SYSTEM, [8; 16]));
-                // A damaged backup table is reported, for the caller to refuse.
+                // A damaged backup table is reported, for the caller to refuse. With a layout
+                // that no conversion works on it is not an installation at all.
                 let last = sectors - 1;
                 img.at(last)[0] ^= 1;
-                assert_eq!(installed(&mut img), (BACKUP_BAD, Some(l)));
+                let known = (esp != 64).then_some(l);
+                assert_eq!(installed(&mut img), (BACKUP_BAD, known));
                 // Erasing leaves no table and nothing but zeros where the table was.
                 erase(&mut img).unwrap();
                 assert_eq!(read(&mut img).unwrap().kind, Kind::None);
@@ -1872,7 +2252,7 @@ mod tests {
         let shorter = (l.toren.0, l.toren.1 - 4096);
         let extra = (l.toren.1 - 4095, l.toren.1);
         let new_shorter = (new.toren.0, new.toren.1 - 4096);
-        let others: [&[NewEntry<'_>]; 9] = [
+        let others: [&[NewEntry<'_>]; 7] = [
             // Another system's boot partition type, a smaller Toren partition, a third
             // partition, the types swapped, and a Toren partition without an ESP.
             &[e(MS_BASIC_DATA, l.esp), e(TOREN_TFS, l.toren)],
@@ -1884,16 +2264,10 @@ mod tests {
             ],
             &[e(TOREN_TFS, l.esp), e(EFI_SYSTEM, l.toren)],
             &[e(TOREN_TFS, l.toren)],
-            // With slots: one missing, the two swapped, one of another type, a fifth partition.
+            // With slots: one missing, one of another type.
             &[
                 e(EFI_SYSTEM, new.esp),
                 e(TOREN_TFS, new.toren),
-                e(TOREN_SLOT, a),
-            ],
-            &[
-                e(EFI_SYSTEM, new.esp),
-                e(TOREN_TFS, new.toren),
-                e(TOREN_SLOT, b),
                 e(TOREN_SLOT, a),
             ],
             &[
@@ -1902,13 +2276,6 @@ mod tests {
                 e(TOREN_SLOT, a),
                 e(MS_BASIC_DATA, b),
             ],
-            &[
-                e(EFI_SYSTEM, new.esp),
-                e(TOREN_TFS, new_shorter),
-                e(TOREN_SLOT, a),
-                e(TOREN_SLOT, b),
-                e(MS_BASIC_DATA, extra),
-            ],
         ];
         for (i, parts) in others.iter().enumerate() {
             write_table(&mut img, [1; 16], parts).unwrap();
@@ -1916,19 +2283,32 @@ mod tests {
         }
         install(&mut img, &new);
         assert_eq!(installed(&mut img), (0, Some(new)));
-        // An installer's table with an entry in a later place of the array.
+        // Another partition does not matter, nor the order in the array.
         add(&mut img, 9, MS_BASIC_DATA, 40, 50);
         assert_eq!(read(&mut img).unwrap().used, 5);
-        assert_eq!(installed(&mut img), (0, None));
+        assert_eq!(installed(&mut img), (0, Some(new)));
+        let parts = [
+            e(MS_BASIC_DATA, extra),
+            e(TOREN_SLOT, b),
+            e(TOREN_TFS, new_shorter),
+            e(TOREN_SLOT, a),
+            e(EFI_SYSTEM, new.esp),
+        ];
+        write_table(&mut img, [1; 16], &parts).unwrap();
+        let shorter = Layout {
+            toren: new_shorter,
+            ..new
+        };
+        assert_eq!(installed(&mut img), (0, Some(shorter)));
     }
 
     /// An image that stops taking writes after `left` of them, as when the power goes.
-    struct Cut<'a> {
-        img: &'a mut Image,
+    struct Cut<'a, D> {
+        img: &'a mut D,
         left: usize,
     }
 
-    impl Sectors for Cut<'_> {
+    impl<D: Sectors> Sectors for Cut<'_, D> {
         fn sector_size(&self) -> u64 {
             self.img.sector_size()
         }
@@ -2060,5 +2440,310 @@ mod tests {
             assert!(write_table(&mut img, [1; 16], bad).is_err());
         }
         assert!(img.data.iter().all(|&b| b == 0));
+    }
+
+    /// A large disk of which only the written sectors take memory.
+    #[derive(Clone, PartialEq, Eq)]
+    struct Sparse {
+        size: u64,
+        sectors: u64,
+        data: BTreeMap<u64, Vec<u8>>,
+    }
+
+    impl Sparse {
+        fn new(size: u64, sectors: u64) -> Sparse {
+            Sparse {
+                size,
+                sectors,
+                data: BTreeMap::new(),
+            }
+        }
+        fn at(&mut self, lba: u64) -> &mut [u8] {
+            assert!(lba < self.sectors);
+            let size = self.size as usize;
+            self.data.entry(lba).or_insert_with(|| vec![0; size])
+        }
+        /// Put an entry into both copies, as another system does it.
+        fn put(&mut self, slot: usize, kind: Guid, first: u64, last: u64) {
+            let last_lba = self.sectors - 1;
+            for at in [1, last_lba] {
+                let array = u64_at(self.at(at), 72);
+                let per = self.size as usize / ENTRY;
+                let e = &mut self.at(array + (slot / per) as u64)[slot % per * ENTRY..][..ENTRY];
+                e[..16].copy_from_slice(&kind);
+                e[32..40].copy_from_slice(&first.to_le_bytes());
+                e[40..48].copy_from_slice(&last.to_le_bytes());
+                let mut crc = !0;
+                for lba in array..array + STANDARD_ARRAY / self.size {
+                    crc = crc32_update(crc, self.at(lba));
+                }
+                let h = self.at(at);
+                h[88..92].copy_from_slice(&(!crc).to_le_bytes());
+                h[16..20].fill(0);
+                let crc = crc32(&h[..92]);
+                h[16..20].copy_from_slice(&crc.to_le_bytes());
+            }
+        }
+    }
+
+    impl Sectors for Sparse {
+        fn sector_size(&self) -> u64 {
+            self.size
+        }
+        fn sectors(&self) -> u64 {
+            self.sectors
+        }
+        fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), &'static str> {
+            assert_eq!(buf.len() as u64, self.size);
+            match self.data.get(&lba) {
+                Some(sector) => buf.copy_from_slice(sector),
+                None => buf.fill(0),
+            }
+            Ok(())
+        }
+        fn write(&mut self, lba: u64, buf: &[u8]) -> Result<(), &'static str> {
+            assert_eq!(buf.len() as u64, self.size);
+            self.at(lba).copy_from_slice(buf);
+            Ok(())
+        }
+    }
+
+    /// A disk like Windows leaves it: a start partition, reserved space, data, room, recovery, and
+    /// a little room at the end. Entry 4 (0-based 3) is empty, as after a partition was removed.
+    fn beside(size: u64) -> Sparse {
+        let mut img = Sparse::new(size, 6144 * MIB / size);
+        write_table(&mut img, [7; 16], &[part(size, EFI_SYSTEM, 1, 100)]).unwrap();
+        let at = |mib: u64| mib * MIB / size;
+        img.put(1, MS_RESERVED, at(101), at(117) - 1);
+        img.put(2, MS_BASIC_DATA, at(117), at(500) - 1);
+        // Neither starts nor ends on a whole MiB.
+        img.put(4, MS_BASIC_DATA, at(3500) - 3, at(4000) + 5);
+        assert_eq!(read(&mut img).unwrap().status, 0);
+        img
+    }
+
+    fn part(size: u64, kind: Guid, from: u64, mib: u64) -> NewEntry<'static> {
+        NewEntry {
+            kind,
+            guid: [9; 16],
+            first: from * MIB / size,
+            last: (from + mib) * MIB / size - 1,
+            name: "x",
+        }
+    }
+
+    fn find_room(img: &mut Sparse) -> Result<Room, NoRoom> {
+        let mut buf = [0; MAX_SECTOR];
+        let table = read(img).unwrap();
+        let half = half_added(img, &table, &mut buf).unwrap().is_some();
+        super::room(img, &table, half, &mut buf).unwrap()
+    }
+
+    const GUIDS: [Guid; 4] = [[21; 16], [22; 16], [23; 16], [24; 16]];
+
+    #[test]
+    fn the_largest_free_space_is_found_and_aligned() {
+        for size in [512, 4096] {
+            let mut img = beside(size);
+            let found = find_room(&mut img).unwrap();
+            assert_eq!(found.area, (500 * MIB / size, 3499 * MIB / size - 1));
+            assert_eq!(found.entries, [3, 5, 6, 7]);
+            // The space after the last partition, when the one between is taken.
+            let at = |mib: u64| mib * MIB / size;
+            img.put(3, MS_BASIC_DATA, at(500), at(3400));
+            let found = find_room(&mut img).unwrap();
+            assert_eq!(found.area, (at(4001), at(6143) - 1));
+            assert_eq!(found.entries, [5, 6, 7, 8]);
+            img.put(5, MS_BASIC_DATA, at(4500), at(4600));
+            assert_eq!(find_room(&mut img), Err(NoRoom::Small));
+        }
+    }
+
+    #[test]
+    fn disks_that_nothing_is_added_to() {
+        let mut img = Sparse::new(512, 2048 * MIB / 512);
+        assert_eq!(find_room(&mut img), Err(NoRoom::NoGpt));
+        img.at(0)[450] = 0x07;
+        img.at(0)[510..].copy_from_slice(&[0x55, 0xAA]);
+        assert_eq!(find_room(&mut img), Err(NoRoom::NoGpt));
+        // Damage that is not from a cut-off installation.
+        let break_it: [fn(&mut Sparse); 4] = [
+            |img| img.at(1)[40] ^= 1,
+            |img| {
+                let last = img.sectors - 1;
+                img.at(last)[40] ^= 1
+            },
+            |img| img.at(0).fill(0),
+            |img| img.at(2)[40] ^= 1,
+        ];
+        for change in break_it {
+            let mut img = beside(512);
+            change(&mut img);
+            assert_eq!(find_room(&mut img), Err(NoRoom::NotIntact));
+        }
+        // A disk that already has Toren, or a slot of it.
+        for kind in [TOREN_TFS, TOREN_SLOT] {
+            let mut img = beside(512);
+            img.put(5, kind, 4100 * 2048, 4200 * 2048);
+            assert_eq!(find_room(&mut img), Err(NoRoom::Installed));
+        }
+        // No places left in the array.
+        let mut img = beside(512);
+        for i in 5..126 {
+            let at = 4100 * 2048 + i as u64 * 8;
+            img.put(i, MS_BASIC_DATA, at, at + 7);
+        }
+        assert_eq!(find_room(&mut img), Err(NoRoom::Full));
+    }
+
+    /// Every entry, with its raw bytes.
+    fn raw_entries(img: &mut Sparse) -> Vec<Vec<u8>> {
+        let table = read(img).unwrap();
+        (table.entries_lba..table.entries_lba + STANDARD_ARRAY / img.size)
+            .flat_map(|lba| img.at(lba).to_vec())
+            .collect::<Vec<_>>()
+            .chunks(ENTRY)
+            .map(|e| e.to_vec())
+            .collect()
+    }
+
+    fn try_add(
+        dev: &mut impl Sectors,
+        table: &Table,
+        room: &Room,
+        layout: &Layout,
+    ) -> Result<(), &'static str> {
+        super::add(dev, table, room, layout, GUIDS, |_| Ok(()))
+    }
+
+    #[test]
+    fn toren_is_added_beside_the_others() {
+        for size in [512, 4096] {
+            let mut img = beside(size);
+            let before = raw_entries(&mut img);
+            let mbr = img.at(0).to_vec();
+            let table = read(&mut img).unwrap();
+            let room = find_room(&mut img).unwrap();
+            // Not all of it: 2 GiB.
+            let area = (room.area.0, room.area.0 + 2048 * MIB / size - 1);
+            let layout = layout_in(size, area).unwrap();
+            try_add(&mut img, &table, &room, &layout).unwrap();
+            let after = raw_entries(&mut img);
+            for (slot, (old, new)) in before.iter().zip(&after).enumerate() {
+                match room.entries.iter().position(|&e| e as usize == slot) {
+                    Some(i) => assert_eq!(new[16..32], GUIDS[i]),
+                    None => assert_eq!(old, new, "entry {slot}"),
+                }
+            }
+            assert_eq!(img.at(0), mbr);
+            assert_eq!(img.at(1)[56..72], [7; 16]);
+            assert_eq!(installed(&mut img), (0, Some(layout)));
+            assert_eq!(read(&mut img).unwrap().used, 8);
+            assert_eq!(find_room(&mut img), Err(NoRoom::Installed));
+        }
+    }
+
+    #[test]
+    fn a_table_that_changed_is_not_written() {
+        let mut img = beside(512);
+        let table = read(&mut img).unwrap();
+        let room = find_room(&mut img).unwrap();
+        let layout = layout_in(512, room.area).unwrap();
+        let wrong = Room {
+            area: (room.area.0 - 2048, room.area.1),
+            ..room
+        };
+        let outside = layout_in(512, (room.area.0, room.area.1 + 2048)).unwrap();
+        img.put(5, MS_BASIC_DATA, 4100 * 2048, 4200 * 2048);
+        let now = read(&mut img).unwrap();
+        let data = img.clone();
+        assert!(try_add(&mut img, &table, &room, &layout).is_err());
+        assert!(try_add(&mut img, &now, &wrong, &layout).is_err());
+        assert!(try_add(&mut img, &now, &room, &outside).is_err());
+        assert!(img == data);
+    }
+
+    #[test]
+    fn an_added_table_cut_off_at_any_write_is_mended() {
+        for size in [512, 4096] {
+            let start = beside(size);
+            let table = read(&mut beside(size)).unwrap();
+            let mut img = beside(size);
+            let old = raw_entries(&mut img);
+            let room = find_room(&mut img).unwrap();
+            let layout = layout_in(size, room.area).unwrap();
+            // The last sector of an array is the 32nd, or the 4th.
+            let writes = 2 * (16384 / size as usize + 1);
+            for left in 0..=writes {
+                img = start.clone();
+                let mut cut = Cut {
+                    img: &mut img,
+                    left,
+                };
+                let done = try_add(&mut cut, &table, &room, &layout);
+                assert_eq!(done.is_ok(), left == writes);
+                let now = read(&mut img).unwrap();
+                assert_eq!(now.kind, Kind::Gpt, "{left}");
+                // Whatever is valid is the old table or the new one.
+                let found = installed(&mut img).1;
+                assert!(found.is_none() || now.status == 0, "{left}");
+                let half = half_added(&mut img, &now, &mut [0; MAX_SECTOR]).unwrap();
+                assert_eq!(half.is_some(), now.status != 0, "{left}");
+                if let Some(half) = half {
+                    assert_eq!(half == Half::Forward, left > writes / 2 - 1, "{left}");
+                    // Cut off again while it is mended, and then done.
+                    for left in [1, 3, 100] {
+                        let mut cut = Cut {
+                            img: &mut img,
+                            left,
+                        };
+                        let _ = mend(&mut cut, half, |_| Ok(()));
+                        let now = read(&mut img).unwrap();
+                        let again = half_added(&mut img, &now, &mut [0; MAX_SECTOR]).unwrap();
+                        assert_eq!(again, (now.status != 0).then_some(half));
+                    }
+                }
+                let whole = read(&mut img).unwrap();
+                assert_eq!(whole.status, 0);
+                if raw_entries(&mut img) == old {
+                    assert_eq!(whole, table);
+                } else {
+                    assert_eq!(installed(&mut img), (0, Some(layout)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_installation_is_known_only_when_its_parts_fit_together() {
+        let size = 512;
+        let mut img = beside(size);
+        let room = find_room(&mut img).unwrap();
+        let table = read(&mut img).unwrap();
+        let layout = layout_in(size, room.area).unwrap();
+        try_add(&mut img, &table, &room, &layout).unwrap();
+        let ok = img.clone();
+        let [a, _] = layout.slots.unwrap();
+        let e = room.entries.map(|e| e as usize);
+        // A second start partition of another system is no hindrance.
+        img.put(20, EFI_SYSTEM, 4100 * 2048, 4200 * 2048);
+        assert_eq!(installed(&mut img), (0, Some(layout)));
+        let wrong: [(usize, Guid, u64, u64); 5] = [
+            (20, TOREN_TFS, 4100 * 2048, 4200 * 2048),
+            (20, TOREN_SLOT, 4100 * 2048, 4200 * 2048),
+            (e[0], MS_BASIC_DATA, layout.esp.0, layout.esp.1),
+            (e[2], TOREN_SLOT, a.0, a.1 - 2048),
+            (e[1], TOREN_TFS, layout.toren.0 + 2048, layout.toren.1),
+        ];
+        for (slot, kind, first, last) in wrong {
+            img = ok.clone();
+            img.put(slot, kind, first, last);
+            assert_eq!(installed(&mut img), (0, None), "{slot}");
+        }
+        // Damaged: only the layout that `convert` makes may be used then.
+        img = ok.clone();
+        let last = img.sectors - 1;
+        img.at(last)[40] ^= 1;
+        assert_eq!(installed(&mut img), (BACKUP_BAD, None));
     }
 }

@@ -58,7 +58,7 @@ Without a key the ISO is the same as before.
 build time can cover it. So on a disk from an ISO with a key, the first program is not a Limine but Toren's own, `boot/selector` (decided by John,
 2026-12-24):
 
-- It reads only the first line of that file, which can name slot A or B and nothing else. The firmware loads that slot's Limine and checks
+- It reads only the first line of that file, which can name slot A or B and nothing else. The slots are the two partitions right after its own. The firmware loads that slot's Limine and checks
   its signature. That Limine is signed with the hash of its own `limine.conf`, as on the ISO.
 - With one version on the disk it says nothing. With two it waits 3 seconds for a number, as the menu before it did.
 - If a slot is refused or missing, it says so and starts the other version after 10 seconds, if the menu has one.

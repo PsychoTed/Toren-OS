@@ -13,6 +13,7 @@ use toren_gui_proto::installed::{
 
 use crate::connections::INSTALLED_READY;
 use crate::installed::{AppId, Icon, List, MOST};
+use crate::own_rights::{Change, OwnRights};
 use crate::picture::Picture;
 
 const STACK: u64 = 0x2304_1000;
@@ -76,6 +77,8 @@ struct Slot {
     opener: Option<(Ending, bool)>,
     /// As for `remove`.
     choice: Option<Choice>,
+    /// As for `remove`: tell the services about one of Toren's own apps.
+    change: Option<Change>,
     /// The list is the one that the menu has, with more icons.
     icons: bool,
     /// Which of [`LISTS`] to make: the one that the menu does not have.
@@ -95,6 +98,8 @@ enum Answer {
     Opener(Option<Name>),
     Forgotten,
     Rights(Rights),
+    /// The services know what one of Toren's own apps may do, or not.
+    Told(Change, bool),
 }
 
 struct Shared<T>(UnsafeCell<T>);
@@ -107,6 +112,7 @@ static SLOT: Shared<Slot> = Shared(UnsafeCell::new(Slot {
     remove: None,
     opener: None,
     choice: None,
+    change: None,
     icons: false,
     list: 0,
     answer: None,
@@ -159,6 +165,8 @@ pub struct Worker {
     doing: Option<Choice>,
     /// What is known of the apps that were asked about last, the latest first.
     known: [Option<(AppId, Rights)>; KNOWN],
+    /// Of Toren's own apps.
+    pub own: OwnRights,
     /// The name of the app that was asked for last.
     name: Name,
     /// After [`Done::Start`]: which Windows program the file was, or what to start again with Proton, or empty. After [`Done::Opener`]: which one it is.
@@ -196,6 +204,7 @@ impl Worker {
             choices: [None; CHOICES],
             doing: None,
             known: [None; KNOWN],
+            own: OwnRights::new(),
             name: Name::EMPTY,
             called: AppId::EMPTY,
         })
@@ -257,6 +266,7 @@ impl Worker {
         let known = known.map(|(_, known)| [known.asks, known.has]);
         // SAFETY: the menu has this one, which nobody writes to until the worker has made the other.
         let list = unsafe { &*LISTS[self.shown].0.get() };
+        let known = known.or_else(|| self.own.of(id));
         let [asks, has] = known.or_else(|| list.rights(list.find(id)?))?;
         let waits = self.choices.iter().flatten().rev().chain(&self.doing);
         let mut own = waits.filter(|choice| choice.id.as_str() == id);
@@ -350,12 +360,31 @@ impl Worker {
 
     /// Hand the worker what waits, a choice about what an app may do first and then a start. After each [`Self::complete`], when the menu has the new list.
     pub fn go_on(&mut self) -> Result<(), Error> {
+        if self.busy {
+            return Ok(());
+        }
+        // What the user has chosen for Toren's own apps before.
+        if self.choices[0].is_none()
+            && let Some(id) = self.own.unknown()
+        {
+            self.choices[0] = Some(Choice {
+                id: AppId::new(id),
+                has: None,
+                window: 0,
+                question: false,
+            });
+        }
+        let change = match self.choices[0] {
+            Some(_) => None,
+            None => self.own.next(),
+        };
         let is_asked = self.choices[0].is_some()
+            || change.is_some()
             || self.next.is_some()
             || self.remove.is_some()
             || self.opener.is_some();
         let has_work = is_asked || self.look || self.icons;
-        if self.busy || !has_work {
+        if !has_work {
             return Ok(());
         }
         // SAFETY: the worker is idle, so the slot is this thread's.
@@ -364,8 +393,9 @@ impl Worker {
         self.doing = self.choices[0].take();
         self.choices.rotate_left(1);
         slot.choice = self.doing;
+        slot.change = change;
         (slot.start, slot.remove, slot.opener) = (None, None, None);
-        if slot.choice.is_none() {
+        if slot.choice.is_none() && slot.change.is_none() {
             slot.start = self.next.take();
             if slot.start.is_none() {
                 slot.remove = self.remove.take();
@@ -414,8 +444,22 @@ impl Worker {
                 Done::Opener(name)
             }
             Answer::Forgotten => Done::Forgotten,
+            Answer::Told(change, is_done) => {
+                self.own.told(change);
+                match is_done {
+                    true => Done::Forgotten,
+                    false => Done::NotChanged(AppId::new(crate::apps::APPS[change.app].id)),
+                }
+            }
             Answer::Rights(own) => {
                 let choice = self.doing.take()?;
+                // Without an answer it has nothing. What is open follows with the next request.
+                if self.own.choose(choice.id.as_str(), own.has) {
+                    return Some(match choice.has {
+                        Some(_) if !own.is_done => Done::NotChanged(choice.id),
+                        _ => Done::Forgotten,
+                    });
+                }
                 // Without an answer the page has nothing to choose.
                 let is_known = own.is_done || own.asks != 0;
                 let same = |known: &Option<(AppId, Rights)>| {
@@ -464,6 +508,21 @@ extern "C" fn worker_main(arg: u64) -> ! {
             // SAFETY: the desktop has handed the slot over with its signal.
             let slot = unsafe { &mut *SLOT.0.get() };
             let asked = (slot.start.take(), slot.remove.take(), slot.opener.take());
+            if let Some(change) = slot.change.take() {
+                let request = Request::Runs {
+                    badges: change.badges,
+                    has: change.has,
+                };
+                slot.answer = Some(Answer::Told(
+                    change,
+                    rights_of(Endpoint(apps), request).is_done,
+                ));
+                fence(Ordering::Release);
+                if Notification(completion).signal(INSTALLED_READY).is_err() {
+                    break;
+                }
+                continue;
+            }
             slot.answer = Some(match (slot.choice.take(), asked) {
                 (Some(choice), _) => Answer::Rights(choose(Endpoint(apps), &choice)),
                 (None, (Some(start), ..)) => {
@@ -641,13 +700,17 @@ fn opener(apps: Endpoint, request: Request<'_>) -> Option<(AppId, Name)> {
     Some((AppId::new(app.id), app.name))
 }
 
-/// Without an answer it is not done, and nothing is known.
 fn choose(apps: Endpoint, choice: &Choice) -> Rights {
-    let mut buf = [0; MAX_ENCODED];
     let request = Request::Rights {
         id: choice.id.as_str(),
         has: choice.has,
     };
+    rights_of(apps, request)
+}
+
+/// Without an answer it is not done, and nothing is known.
+fn rights_of(apps: Endpoint, request: Request<'_>) -> Rights {
+    let mut buf = [0; MAX_ENCODED];
     let answer = ask(apps, request, [None; 2], &mut buf).ok();
     let rights = answer.and_then(|(len, _)| decode_rights(&buf[..len]).ok());
     rights.unwrap_or_default()
