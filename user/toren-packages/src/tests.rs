@@ -385,6 +385,27 @@ fn an_app_and_its_runtime_come_whole() {
     assert_eq!(again.1, ["summary.idx", "summary.idx.sig"]);
 }
 
+/// It goes on while files are written, and never back.
+#[test]
+fn the_progress_goes_from_nothing_to_all() {
+    let mut disk = Memory::new();
+    let mut shown: Vec<(u64, Vec<u64>)> = Vec::new();
+    let installed = with(&mut disk, Files::default(), |p| {
+        p.install(HELLO, &mut |progress| match progress {
+            Progress::Begins { bytes, .. } => shown.push((bytes, Vec::new())),
+            Progress::Done(bytes) => shown.last_mut().unwrap().1.push(bytes),
+            _ => {}
+        })
+    });
+    assert_eq!(installed.0, Ok(true));
+    assert!(shown.len() >= 2);
+    for (all, done) in shown {
+        assert!(done.is_sorted(), "{done:?}");
+        assert_eq!(done.last(), Some(&all));
+        assert!(done.iter().any(|d| (1..all).contains(d)), "{done:?}");
+    }
+}
+
 #[test]
 fn a_runtime_stays_as_long_as_it_is_needed() {
     let mut disk = Memory::new();

@@ -540,7 +540,7 @@ frozen.
 
   Pointers in the superblock can save at most 2 of these per transaction (10 to 18 %), and cost a format change and a limit on
   volumes and snapshots. Sharing a transaction saves 50 to 87 % already at 8 changes, without a new format, and tfs-server does
-  that for Linux programs and for apps that are installed (at most a second or 4 MiB, with 4 KiB counted for each request). Not measured: a real SSD. John 2026-12-26: a change of
+  that for Linux programs and for apps that are installed (at most a second or 4 MiB, with 4 KiB counted for each request; what the package service does in `/apps` may wait for 10 seconds or 16 MiB, for what is left of an app that was not installed to its end is removed anyway). Not measured: a real SSD. John 2026-12-26: a change of
   the format waits; decide before it is frozen.
 * **TFS-017 (fixed): bounded reads.** `Fs::read_into` fills a buffer the caller provides and
 returns the count; `Fs::read` is a wrapper that allocates only up to the end of the file. Stored

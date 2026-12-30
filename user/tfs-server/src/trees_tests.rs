@@ -824,6 +824,45 @@ fn many_small_files_are_few_requests() {
     assert!(flushes < 2 * size, "{flushes} flushes for {size} MiB");
 }
 
+/// The package service's changes may wait longer, until somebody else changes something.
+#[test]
+fn an_app_that_is_installed_is_saved_less_often() {
+    let count = Rc::new(core::cell::Cell::new([0; 2]));
+    let device = Written(MemDevice::new(16384), count.clone());
+    let mut service = Service::create(device, [7; 32], 1).unwrap();
+    for folder in [&b"/apps"[..], b"/linux"] {
+        service
+            .mutate(folder, |fs, vol, dir, name| {
+                fs.mkdir(vol, dir, name).map(drop)
+            })
+            .unwrap();
+    }
+    let apps = service.open_tree(0, b"/apps", SECOND, false).unwrap();
+    let other = service.open_tree(1, b"/linux", SECOND, false).unwrap();
+    let mut out = [0; MAX_REPLY];
+    let mut make = |service: &mut Service<Written>, id, root: u64, name: &str, now| {
+        let before = count.get()[1];
+        let root = root.to_le_bytes();
+        let made = [&root[..], &[KIND_FILE], &[0o44, 1], name.as_bytes()].concat();
+        let answer = service.handle_tree(id, TREE_CREATE, &made, &mut out, now);
+        assert_eq!(answer.0, TREE_CREATE);
+        count.get()[1] > before
+    };
+    assert!(!make(&mut service, 0, apps, "a", 10 * SECOND));
+    assert_eq!(service.may_wait_ns(), Some(10 * SECOND));
+    assert!(!make(&mut service, 0, apps, "b", 19 * SECOND));
+    assert!(make(&mut service, 0, apps, "c", 20 * SECOND));
+    assert_eq!(service.may_wait_ns(), None);
+    // The other's change is saved after a second, with what waits.
+    assert!(!make(&mut service, 1, other, "d", 30 * SECOND));
+    assert!(!make(&mut service, 0, apps, "e", 30 * SECOND));
+    assert_eq!(service.may_wait_ns(), Some(SECOND));
+    assert!(make(&mut service, 0, apps, "f", 31 * SECOND));
+    // Also if it comes last.
+    assert!(!make(&mut service, 0, apps, "g", 40 * SECOND));
+    assert!(make(&mut service, 1, other, "h", 42 * SECOND));
+}
+
 #[test]
 fn a_file_read_in_order_is_read_once() {
     const SIZE: usize = 512 << 10;

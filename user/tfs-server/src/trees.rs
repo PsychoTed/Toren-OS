@@ -8,7 +8,7 @@
 //!
 //! **When changes are saved.** One commit per request, as for the other clients, would make each small
 //! write cost several flushes of the disk. Changes from here therefore wait in TFS's open transaction, for
-//! at most [`SAVE_AFTER_NS`] and [`SAVE_AFTER_BYTES`]. There is only one transaction for everybody, and a
+//! at most [`Limit::USUAL`], or [`Limit::APPS`] for what the package service does. There is only one transaction for everybody, and a
 //! request that fails can drop it. So [`Service::settle`] saves what waits before anybody else changes
 //! something, and nobody can lose the changes of others. When saving fails, or a failed request here has
 //! dropped what waited, the clients were told that changes were done which are gone, and new objects may
@@ -46,10 +46,37 @@ const MAX_SOCKETS: usize = 4096;
 /// The file in [`UNLINKED_ROOT`] with the numbers of the sockets, 8 bytes each. Programs leave their
 /// sockets behind when they are ended, and the next ones look whether it is a socket that is in the way.
 const SOCKETS: &[u8] = b"sockets";
-/// The longest that a change waits.
-pub const SAVE_AFTER_NS: u64 = 1_000_000_000;
-/// The most that waits, which is memory of this server.
-pub(super) const SAVE_AFTER_BYTES: u64 = 4 << 20;
+/// How long a change waits, and how many bytes of them, which is memory of this server.
+#[derive(Clone, Copy)]
+struct Limit {
+    ns: u64,
+    bytes: u64,
+}
+
+impl Limit {
+    const USUAL: Limit = Limit {
+        ns: 1_000_000_000,
+        bytes: 4 << 20,
+    };
+    /// In [`access::INSTALLED_ROOT`]. Nobody misses the last seconds of an app that was not installed to its end: what there is of
+    /// it is removed. The package service says itself when all must be on the disk. A USB stick can need a tenth of a second for
+    /// each time, and Firefox with its runtime was saved more than 500 times.
+    const APPS: Limit = Limit {
+        ns: 10_000_000_000,
+        bytes: 16 << 20,
+    };
+}
+
+/// Changes that are not saved.
+#[derive(Clone, Copy)]
+struct Waiting {
+    /// When the oldest was made.
+    since: u64,
+    bytes: u64,
+    /// The usual one, unless all are of the package service.
+    limit: Limit,
+}
+
 /// How much of the files' content one transaction takes away (TFS-029). It remembers every block that it frees,
 /// so without a limit the memory would grow with the files. A larger file is removed in steps
 /// ([`Service::remove_step`]).
@@ -67,6 +94,8 @@ pub(super) struct Tree {
     pub(super) root: u64,
     /// From `TREE_TO_READ`.
     only_to_read: bool,
+    /// Whether it is [`access::INSTALLED_ROOT`], for the package service.
+    is_apps: bool,
     /// Of an app, once it asked for them.
     pub(super) picks: Option<Picks>,
     held: BTreeSet<u64>,
@@ -91,8 +120,7 @@ pub struct Trees {
     sockets: BTreeSet<u64>,
     /// Whether [`SOCKETS`] is out of date.
     sockets_changed: bool,
-    /// When the oldest change was made that is not saved, and how many bytes wait.
-    waiting: Option<(u64, u64)>,
+    waiting: Option<Waiting>,
     pub(super) mapped: Mapped,
     pub(super) kept: Kept,
 }
@@ -137,11 +165,25 @@ impl Trees {
         self.unlinked.contains(&file)
     }
 
-    /// `bytes` more wait to be saved, since `now_ns`. Returns how many that is.
-    pub(super) fn wait(&mut self, now_ns: u64, bytes: u64) -> u64 {
-        let (_, waiting) = self.waiting.get_or_insert((now_ns, 0));
-        *waiting = waiting.saturating_add(bytes).saturating_add(REQUEST_BYTES);
-        *waiting
+    /// `bytes` more wait to be saved, since `now_ns`. Returns whether it is so much that it is time.
+    pub(super) fn wait(&mut self, now_ns: u64, bytes: u64) -> bool {
+        self.wait_for(Limit::USUAL, now_ns, bytes)
+    }
+
+    fn wait_for(&mut self, limit: Limit, now_ns: u64, bytes: u64) -> bool {
+        let waiting = self.waiting.get_or_insert(Waiting {
+            since: now_ns,
+            bytes: 0,
+            limit,
+        });
+        waiting.bytes = waiting
+            .bytes
+            .saturating_add(bytes)
+            .saturating_add(REQUEST_BYTES);
+        if limit.ns < waiting.limit.ns {
+            waiting.limit = limit;
+        }
+        waiting.bytes >= waiting.limit.bytes
     }
 }
 
@@ -290,7 +332,7 @@ pub(super) fn kind_of<D: BlockDevice>(
 
 /// What a change counts for that takes away `taken` bytes of content: [`REMOVE_STEP`] fills a transaction.
 fn cost(taken: u64) -> u64 {
-    taken / (REMOVE_STEP / SAVE_AFTER_BYTES)
+    taken / (REMOVE_STEP / Limit::USUAL.bytes)
 }
 
 /// The name of an object in [`UNLINKED_ROOT`].
@@ -331,6 +373,7 @@ impl<D: BlockDevice> Service<D> {
         let tree = Tree {
             root,
             only_to_read,
+            is_apps,
             ..Tree::default()
         };
         self.trees.list.insert(id, tree);
@@ -361,7 +404,7 @@ impl<D: BlockDevice> Service<D> {
                 let _ = self.let_go(node);
                 // If it cannot be removed now, the next mount does it.
                 if let Ok(Some(taken)) = self.drop_unlinked(node)
-                    && self.trees.wait(0, cost(taken)) >= SAVE_AFTER_BYTES
+                    && self.trees.wait(0, cost(taken))
                 {
                     let _ = self.commit_waiting();
                 }
@@ -370,9 +413,9 @@ impl<D: BlockDevice> Service<D> {
         let _ = self.save();
     }
 
-    /// Whether changes wait to be saved.
-    pub fn is_waiting(&self) -> bool {
-        self.trees.waiting.is_some()
+    /// How long the changes that wait to be saved may do so, if there are any.
+    pub fn may_wait_ns(&self) -> Option<u64> {
+        self.trees.waiting.map(|waiting| waiting.limit.ns)
     }
 
     /// Save what waits, and what programs changed in files that they map.
@@ -865,7 +908,7 @@ impl<D: BlockDevice> Service<D> {
                     Ok(None) => {}
                     result => {
                         let bytes = cost(result.unwrap_or_default().unwrap_or(0));
-                        self.changed(result.map(drop), bytes, now_ns)?;
+                        self.changed(id, result.map(drop), bytes, now_ns)?;
                     }
                 }
                 let_go.map(|()| 0)
@@ -1060,7 +1103,7 @@ impl<D: BlockDevice> Service<D> {
             }
             _ => return Err(ERR_MALFORMED),
         };
-        self.changed(result, bytes, now_ns)?;
+        self.changed(id, result, bytes, now_ns)?;
         if let Some((from, to)) = range {
             self.reload(node, from, to);
         }
@@ -1088,15 +1131,18 @@ impl<D: BlockDevice> Service<D> {
     /// After a change of a client here: it waits with the others, or is saved with them.
     fn changed(
         &mut self,
+        id: usize,
         result: Result<(), FsError>,
         bytes: u64,
         now_ns: u64,
     ) -> Result<(), Code> {
         result.map_err(|e| self.failed(e))?;
-        let waiting = self.trees.wait(now_ns, bytes);
-        let since = self.trees.waiting.map_or(now_ns, |(since, _)| since);
+        let is_apps = self.trees.list.get(&id).is_some_and(|tree| tree.is_apps);
+        let limit = if is_apps { Limit::APPS } else { Limit::USUAL };
+        let is_full = self.trees.wait_for(limit, now_ns, bytes);
         // The clock may have been set back.
-        if waiting >= SAVE_AFTER_BYTES || now_ns.abs_diff(since) >= SAVE_AFTER_NS {
+        let is_time = |w: Waiting| now_ns.abs_diff(w.since) >= w.limit.ns;
+        if is_full || self.trees.waiting.is_some_and(is_time) {
             self.save()?;
         }
         Ok(())

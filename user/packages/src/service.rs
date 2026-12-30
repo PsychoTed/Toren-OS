@@ -357,7 +357,7 @@ impl Board {
                 };
                 (self.done, self.of) = (0, bytes);
             }
-            Progress::Fetched(bytes) => {
+            Progress::Done(bytes) => {
                 self.done = bytes;
                 if bytes >= self.of {
                     // What is left is to put it in its place.

@@ -146,8 +146,8 @@ pub enum Progress<'a> {
     Publisher { id: &'a str, is_verified: bool },
     /// Fetching begins, of an app or of its runtime.
     Begins { name: &'a str, bytes: u64 },
-    /// So much of it is there.
-    Fetched(u64),
+    /// So much of it is fetched and on the disk. What is only fetched counts half.
+    Done(u64),
     /// Nobody looks after the app or the runtime any more, and why.
     EndOfLife { name: &'a str, why: &'a str },
 }
