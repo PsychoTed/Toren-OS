@@ -59,8 +59,9 @@ keep a log. Three boot entries:
 - **Toren OS hardware test**: the run below.
 - **Toren OS hardware test (USB off)**: the same without the USB host driver (`nousb`), for a
   machine where the first entry stops at USB.
-- **Toren OS speed of the threads of a core**: measures for about half a minute what each way to use the two threads of a core
-  costs ([ADR-0075](adr/0075-the-threads-of-a-core.md)), and shows it. Photograph the screen: it saves no log. The lines with `%`
+- **Toren OS speed of the CPU protections**: measures for about half a minute what each way to use the two threads of a core
+  costs ([ADR-0075](adr/0075-the-threads-of-a-core.md)), and what the kernel's protection against Spectre v2 (IBRS) and the clearing of buffers (`VERW`) cost where the processor needs
+  them ([ADR-0076](adr/0076-foreign-code-is-marked-by-toren.md)), and shows it. Photograph the screen: it saves no log. The lines with `%`
   matter, where `shared` (no protection) is 100. A computer with one thread per core has nothing to measure and says so. A processor that
   leaks between them is unprotected while it is measured.
 

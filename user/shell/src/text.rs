@@ -1220,8 +1220,8 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
             "Processorns buffertar töms (VERW)",
         ),
         Msg::SecBuffersLeft => (
-            "NO, programs may see traces of others",
-            "NEJ, program kan se spår av andra",
+            "NO, the computer needs newer firmware (BIOS)",
+            "NEJ, datorn behöver nyare firmware (BIOS)",
         ),
         Msg::SecBranchesNone => ("NO, the processor has none", "NEJ, processorn har inget"),
         Msg::SecThreadsUnknown => (
