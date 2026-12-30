@@ -5,7 +5,7 @@
 - **Supplements:** [ADR-0075](0075-the-threads-of-a-core.md)
 - **Date:** 2026-12-29
 - **Issue:** DOS-303, [#1119](https://github.com/PsychoTed/Toren-OS/issues/1119)
-- **Since then:** `VERW` clears on Zen 3 to Zen 5 too (DOS-304, [ARCHITECTURE.md](../ARCHITECTURE.md#x86-64-speculation-barriers)). What is said below about TSA is from before that.
+- **Since then:** `VERW` clears on Zen 3 to Zen 5 too (DOS-304, [ARCHITECTURE.md](../ARCHITECTURE.md#x86-64-speculation-barriers)). What is said below about TSA is from before that. The Ryzen 7 3700X (Zen 2) turned out to have no IBRS, so it belongs to the row "Neither" (DOS-315, [#1178](https://github.com/PsychoTed/Toren-OS/issues/1178)).
 
 ## Context
 

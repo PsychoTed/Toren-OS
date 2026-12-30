@@ -423,6 +423,7 @@ This does not cover retpoline or CET.
 A program can teach the processor where the kernel's indirect jumps go. Processors with enhanced (Intel) or automatic (AMD) IBRS prevent it once a bit is set at start. Older ones with IBRS
 must be told at each way into the kernel, and told off on the way out, which about doubles the cost of a system call. There it is done
 for Linux and Windows programs and virtual machines, unless the user chooses more or less with `branches=`. While the barrier between programs is off it is done for all.
+Some AMD processors do not have IBRS, as the Ryzen 7 3700X (Zen 2). There nothing protects the kernel (DOS-315, [#1178](https://github.com/PsychoTed/Toren-OS/issues/1178)).
 `switch_user_domain` decides when a CPU changes program, after the barrier. [ADR-0076](adr/0076-foreign-code-is-marked-by-toren.md) has the rules, what is not covered, and what it costs. `security` shows the state.
 
 ### The two threads of a core (SMT, DOS-267)
