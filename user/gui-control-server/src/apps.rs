@@ -37,6 +37,12 @@ pub fn opener(path: &str) -> Option<usize> {
         .position(|app| app.opens.iter().any(|t| t.eq_ignore_ascii_case(extension)))
 }
 
+/// Toren's file manager, in [`APPS`]. The build gives the grant for the home to that app alone.
+pub fn files() -> Option<u32> {
+    let index = APPS.iter().position(|app| app.grants & GRANT_HOME != 0)?;
+    u32::try_from(index).ok()
+}
+
 /// The grant `packages` (docs/ABI.md, "Session launcher").
 const GRANT_PACKAGES: u32 = 1 << 9;
 
@@ -63,6 +69,7 @@ mod tests {
     fn the_terminal_comes_first_and_every_app_has_a_menu_row() {
         assert_eq!(APPS[0].id, "terminal");
         assert_eq!(APPS[0].grants, 0);
+        assert_eq!(APPS[files().unwrap() as usize].id, "files");
         for app in APPS {
             assert!(PROGRAM_ROWS.iter().any(|row| matches!(
                 row,

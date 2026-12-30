@@ -874,7 +874,8 @@ impl Shell {
                 colours: [0; _],
                 font: None,
             };
-            *making = Some(self.start_with(app, desktop)?);
+            let keyboard = self.nothing_to_read()?;
+            *making = Some(self.start_with(app, keyboard, desktop)?);
         }
         Ok(false)
     }
@@ -928,14 +929,18 @@ impl Shell {
         Ok(State::Runs(programs, input, key))
     }
 
-    /// It has nothing to read.
+    fn nothing_to_read(&self) -> Result<Keyboard, Failed> {
+        let mut keyboard = Keyboard::new(self.memory_for_programs())?;
+        keyboard.end();
+        Ok(keyboard)
+    }
+
     fn start_with(
         &mut self,
         app: Installed<'_>,
+        keyboard: Keyboard,
         desktop: Desktop<'_>,
     ) -> Result<(Programs, ProgramInput), Failed> {
-        let mut keyboard = Keyboard::new(self.memory_for_programs())?;
-        keyboard.end();
         let programs = self.start_app(app, &keyboard, Some(desktop))?;
         self.hear_end(programs, keyboard)
     }
@@ -955,15 +960,16 @@ impl Shell {
         let args = args.unwrap_or(Arguments::EMPTY);
         let mut key = PickKey::default();
         random_fill(&mut key)?;
+        let keyboard = self.nothing_to_read()?;
         let app = Installed {
             place: place.as_str(),
             own: own.as_str(),
-            downloads: self.downloads(id, place.as_str())?,
+            downloads: self.downloads(id, place.as_str(), &keyboard)?,
             args: args.as_str(),
             picks: Some(&key),
             document: document.map(|(_, file)| (file, id)),
         };
-        let (programs, input) = self.start_with(app, desktop)?;
+        let (programs, input) = self.start_with(app, keyboard, desktop)?;
         Ok(State::Runs(programs, input, key))
     }
 

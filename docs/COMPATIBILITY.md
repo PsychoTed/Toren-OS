@@ -218,6 +218,9 @@ stranger's text, and two apps can have the same one. So `/user/apps/linux/.downl
 thrown it away. Another app gets `<name> 2`, and so does one whose name is that of a folder that the user made.
 A folder `/home/Downloads` with files in it, from before, stays as it is. The worker that starts apps for the desktop can hand on any folder right in
 Downloads, but not Downloads itself (`check_apps` in `user/tfs-server/src/access.rs`).
+A program can show the user what it has fetched, as Firefox does with "Show in folder": Files opens with the app's folder there. It asks for that as on Linux, at the portal with
+an open file (`org.freedesktop.portal.OpenURI.OpenDirectory`, Firefox's way) or at `org.freedesktop.FileManager1` (`ShowItems`, `ShowFolders`). It works only right after a click or a key in a window of the app, once for each, and for nothing but that folder: Files is
+never told a path by the app. Files shows the folder, and does not mark the file.
 
 A file that the user picks for the app in Toren's file dialog appears as `/picked/<number>/<name>`, a folder that is not on the
 disk ([user/README.md](../user/README.md)). The app can only read it, unless the user picked it as the place to save to.
@@ -238,12 +241,13 @@ its own: it never waits for anything. It is written from the D-Bus specification
 Only the app's own processes are on it, so nothing outside the app can be reached through it, and it has no rules about who may do what. It differs from
 `dbus-daemon` in this:
 
-* It passes no open files from one program to another. A message with one is refused with an error (`NotSupported`). The portal takes the message and leaves the file. (The bus has to agree to files at
+* It passes no open files from one program to another. A message with one is refused with an error (`NotSupported`). The portal takes the message, hears only whether the file lies in the app's downloads, and leaves it. (The bus has to agree to files at
   the start: if it does not, GLib ends a program as soon as that wants to send one. That is how Firefox ended when its download folder was opened.)
 * An answer to a call that nobody made goes nowhere.
 * It starts no services, and nobody sees what the others say to each other (`dbus-monitor`).
-* Of the portals it has two (`linux/bus/src/portal.rs`): the one that asks the user for files, and `org.freedesktop.portal.Settings`, which says whether the desktop is
+* Of the portals it has three (`linux/bus/src/portal.rs`): the one that asks the user for files, `org.freedesktop.portal.OpenURI` with only `OpenDirectory`, and `org.freedesktop.portal.Settings`, which says whether the desktop is
   dark (`color-scheme`), as it was when the app started, and nothing else. An app that asks for another gets the usual error (`UnknownMethod`). There is no service for notifications.
+* The same program answers for the file manager (`org.freedesktop.FileManager1`), see "What an app downloads is in Files" above.
 * A program that leaves more than 8 MiB unread loses its connection, and no message is longer than 4 MiB.
 
 * A file that is removed or replaced while a program has it open stays until it is closed. Until then it

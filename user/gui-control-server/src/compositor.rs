@@ -117,10 +117,10 @@ impl Client {
         }
     }
 
-    /// Whether the user pressed a key or a button in the window just now.
-    fn answers_input(&self, now: u64) -> bool {
+    /// Whether the user pressed a key or a button in the window less than `limit` ago.
+    fn answers_input(&self, now: u64, limit: u64) -> bool {
         self.input_at
-            .is_some_and(|at| now.saturating_sub(at) < USER_ACTION_NS)
+            .is_some_and(|at| now.saturating_sub(at) < limit)
     }
 
     pub fn clear_keys(&mut self) {
@@ -206,6 +206,10 @@ impl Client {
 /// How long after a key or pointer press an app may still ask for full
 /// screen or maximize (ADR-0033 section 8).
 pub const USER_ACTION_NS: u64 = 1_000_000_000;
+
+/// The same for a dialog or another app's window ([`ClientEvent::Pick`]). An app can have work to do first: Firefox on a busy
+/// computer asks seconds after the click. Browsers give web pages as long for theirs.
+pub const USER_PICK_NS: u64 = 5_000_000_000;
 
 const KEY_CAPACITY: usize = 64;
 const KEY_RELEASE: u16 = 0x8000;
@@ -874,12 +878,13 @@ impl<T> Compositor<T> {
             // still not change the window (a fixed size, a pending resize).
             Request::RequestState(state)
                 if state == WindowState::Normal
-                    || (state != WindowState::Tiled && client.answers_input(now)) =>
+                    || (state != WindowState::Tiled
+                        && client.answers_input(now, USER_ACTION_NS)) =>
             {
                 reply.wish = Some(Wish::State(state));
                 client.session.response(CompositorEvent::StateRequested)
             }
-            Request::RequestAction(action) if client.answers_input(now) => {
+            Request::RequestAction(action) if client.answers_input(now, USER_ACTION_NS) => {
                 reply.wish = Some(Wish::Action(action));
                 client.session.response(CompositorEvent::StateRequested)
             }
@@ -889,7 +894,7 @@ impl<T> Compositor<T> {
             // A file pick (ADR-0037): the same user-action rule, one per
             // window, then the powerbox draws the dialog.
             Request::Pick(request) => {
-                let recent = client.answers_input(now);
+                let recent = client.answers_input(now, USER_PICK_NS);
                 // A result of a pick it did not ask for (`OpenInApp`) may wait.
                 let waits = self.results.first(client.id);
                 let waits = waits.is_some_and(|result| !result.given);
@@ -903,7 +908,10 @@ impl<T> Compositor<T> {
                         reply.pick = Some(request);
                         if matches!(
                             request.kind,
-                            PickKind::OpenInApp | PickKind::OpenWith | PickKind::StartFile
+                            PickKind::OpenInApp
+                                | PickKind::OpenWith
+                                | PickKind::StartFile
+                                | PickKind::ShowFolder
                         ) {
                             CompositorEvent::StateRequested
                         } else {
@@ -1056,6 +1064,10 @@ impl<T> Compositor<T> {
         }
         if let (Some(request), Some(app)) = (reply.pick, client.app) {
             self.picker.start(client.id, app, request);
+            if request.kind == PickKind::ShowFolder {
+                // One press opens one window.
+                client.input_at = None;
+            }
         }
         if reply.pick_result
             && let Some(result) = self.results.take(client.id)
@@ -2374,6 +2386,37 @@ mod tests {
         client.request_close(2, 2);
         host.compositor.confirm_close(&mut client);
         assert!(host.compositor.picker.active(3).is_none());
+    }
+
+    #[test]
+    fn one_press_shows_one_folder() {
+        let mut host = Harness::new();
+        let mut client = ready(&mut host, 3);
+        client.set_app(AppIdentity::installed(5));
+        let show = ClientEvent::Pick(PickRequest::show_folder());
+        for _ in 0..2 {
+            host.call(&mut client, ClientEvent::ReadKey, None);
+            client.key(0x1c, true);
+            host.call(&mut client, ClientEvent::ReadKey, None);
+            let shown = host.call(&mut client, show, None);
+            assert_eq!(shown, CompositorEvent::StateRequested);
+            assert!(host.compositor.picker.wants_files());
+            host.compositor.picker.files_started(Some(9));
+            let again = host.call(&mut client, show, None);
+            assert_eq!(again, CompositorEvent::Rejected(Rejection::NotAllowed));
+        }
+    }
+
+    #[test]
+    fn a_press_counts_longer_for_a_dialog_than_for_the_window() {
+        let mut host = Harness::new();
+        let mut client = ready(&mut host, 1);
+        assert!(!client.answers_input(0, USER_PICK_NS));
+        client.input_at = Some(7);
+        let late = 7 + USER_PICK_NS;
+        assert!(client.answers_input(late - 1, USER_PICK_NS));
+        assert!(!client.answers_input(late, USER_PICK_NS));
+        assert!(!client.answers_input(late - 1, USER_ACTION_NS));
     }
 
     #[test]

@@ -82,8 +82,9 @@ The compositor itself does not list directories or parse file names. It stays wi
 1. The app sends `OpenFile` / `SaveFile` / `OpenFolder` on its window session (GUI protocol, new ops).
    Arguments: kind, an optional suggested name (save), optional type filters (extensions plus a
    message ID for the label), `multiple` (open only), wanted rights (read or read-write).
-2. The compositor checks the same rule as `RequestState`: the window had user input within the last
-   second, and has no other picker open. Otherwise `NotAllowed`. It then forwards the request to
+2. The compositor checks the same rule as `RequestState`: the window had user input just before, and has
+   no other picker open. "Just before" is 5 s here and not 1 s (2026-12-30): a program on a busy computer can ask seconds after the
+   click, and Firefox gives web pages as long. Otherwise `NotAllowed`. It then forwards the request to
    `powerbox` on a private compositor-to-powerbox endpoint, naming the app ID (from the launch, not
    from the app) and the parent window.
 3. `powerbox` opens its dialog as a child of that window. Cancel, closing the parent or the app

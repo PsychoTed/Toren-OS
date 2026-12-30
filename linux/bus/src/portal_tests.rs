@@ -91,6 +91,138 @@ fn text(list: &mut Writer, name: &str, value: &str) {
     list.string(value);
 }
 
+/// Ask the file manager. The answer, if there is one now.
+fn show(
+    bus: &mut Bus,
+    portal: &mut Portal,
+    app: &mut App,
+    what: &str,
+    uris: &[&str],
+) -> Option<u8> {
+    let mut values = Values {
+        types: "ass".into(),
+        ..Values::default()
+    };
+    let write = |list: &mut Writer| uris.iter().for_each(|uri| list.string(uri));
+    values.values.array(4, write);
+    values.values.string("");
+    app.call(bus, MANAGER, (MANAGER_PLACE, MANAGER, what), &values);
+    portal.serve(bus);
+    answered(bus, app)
+}
+
+fn answered(bus: &mut Bus, app: &App) -> Option<u8> {
+    let messages = app.messages(bus);
+    let (header, _) = messages.first()?;
+    assert_eq!(header.reply_to, Some(app.serial));
+    Some(header.kind)
+}
+
+#[test]
+fn a_program_shows_its_files() {
+    let (mut bus, mut portal, mut app) = start();
+    for (does, kind) in [(true, RETURN), (false, ERROR)] {
+        let uris = ["file:///home/a%20b%C3%a5", "file://toren/downloads/x"];
+        let answer = show(&mut bus, &mut portal, &mut app, "ShowItems", &uris);
+        assert_eq!((answer, portal.wants_to_show()), (None, true));
+        let shown = portal.shown().unwrap();
+        assert_eq!(
+            shown.paths,
+            ["/home/a bå", "/downloads/x"].map(str::as_bytes)
+        );
+        assert!(!portal.wants_to_show());
+        portal.has_shown(&mut bus, shown, does);
+        assert_eq!(answered(&mut bus, &app), Some(kind));
+    }
+    // What is no file here.
+    for uri in [
+        "http://a/b",
+        "file://a",
+        "file:///a%2",
+        "file:///a%zz",
+        "file:///%00",
+        "/a",
+    ] {
+        let answer = show(&mut bus, &mut portal, &mut app, "ShowFolders", &[uri]);
+        assert_eq!(answer, Some(ERROR), "{uri}");
+    }
+    let one = ["file:///a"];
+    let answer = show(&mut bus, &mut portal, &mut app, "ShowItemProperties", &one);
+    assert_eq!(answer, Some(ERROR));
+    // Only so many wait, and none for a program that is gone.
+    for at in 0..=MAX_QUESTIONS {
+        let answer = show(&mut bus, &mut portal, &mut app, "ShowItems", &one);
+        assert_eq!(answer.is_some(), at == MAX_QUESTIONS);
+    }
+    bus.disconnect(app.program);
+    portal.serve(&mut bus);
+    assert!(!portal.wants_to_show());
+}
+
+/// As [`show`], at the portal. `path`: of the file that comes with it.
+fn open(bus: &mut Bus, portal: &mut Portal, app: &mut App, path: Option<&[u8]>, index: u32) {
+    let mut values = Values::text("wayland:1");
+    values.types.push_str("ha{sv}");
+    values.values.u32(index);
+    values
+        .values
+        .array(8, |list| text(list, "handle_token", "mine"));
+    app.serial += 1;
+    let header = Header {
+        kind: CALL,
+        serial: app.serial,
+        path: Some(PLACE.into()),
+        interface: Some(OPENER.into()),
+        member: Some("OpenDirectory".into()),
+        destination: Some(NAME.into()),
+        signature: values.types.clone(),
+        ..Header::default()
+    };
+    let body = &values.values.data;
+    let message = match path {
+        Some(path) => {
+            bus.pass(app.program, path);
+            crate::tests::with_a_file(&header, body)
+        }
+        None => header.write(body),
+    };
+    bus.receive(app.program, &message);
+    portal.serve(bus);
+}
+
+#[test]
+fn a_program_shows_an_open_file() {
+    let (mut bus, mut portal, mut app) = start();
+    for (path, index) in [(None, 0), (Some(&b"/a"[..]), 1)] {
+        open(&mut bus, &mut portal, &mut app, path, index);
+        assert_eq!(answered(&mut bus, &app), Some(ERROR));
+    }
+    open(&mut bus, &mut portal, &mut app, Some(b"/a"), 0);
+    let shown = portal.shown().unwrap();
+    assert_eq!(shown.paths, [b"/a"]);
+    portal.has_shown(&mut bus, shown, false);
+    assert_eq!(answered(&mut bus, &app), Some(ERROR));
+    open(&mut bus, &mut portal, &mut app, Some(b"/b"), 0);
+    let shown = portal.shown().unwrap();
+    assert_eq!(shown.paths, [b"/b"]);
+    portal.has_shown(&mut bus, shown, true);
+    // Where it is told, and then that it is done.
+    let messages = app.messages(&mut bus);
+    let [(returned, handle), (told, how)] = &messages[..] else {
+        panic!("{messages:?}");
+    };
+    let handle = returned.arguments(handle).next().unwrap().2;
+    assert!(handle.ends_with("/mine"));
+    assert_eq!(
+        (returned.kind, returned.reply_to),
+        (RETURN, Some(app.serial))
+    );
+    assert_eq!((told.kind, told.path.as_deref()), (SIGNAL, Some(handle)));
+    let mut how = Reader::new(how, told.big);
+    assert_eq!(how.u32(), Some(Answer::DONE));
+    assert!(how.array(8).unwrap().is_empty());
+}
+
 #[test]
 fn a_running_app_opens_a_file() {
     let (mut bus, mut portal, mut app) = start();

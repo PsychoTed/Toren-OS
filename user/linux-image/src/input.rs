@@ -37,6 +37,8 @@ pub struct Input {
     document: [AtomicU8; DOCUMENT],
     /// The id of the app that the programs belong to, and zeros. By the launcher, before they start.
     app: [AtomicU8; NAME],
+    /// What its folder in the user's Downloads is called, and zeros. By the launcher too, before they start.
+    downloads: [AtomicU8; NAME],
 }
 
 // The page that both sides map.
@@ -88,6 +90,7 @@ impl Input {
             document_len: AtomicU32::new(0),
             document: [const { AtomicU8::new(0) }; DOCUMENT],
             app: [const { AtomicU8::new(0) }; NAME],
+            downloads: [const { AtomicU8::new(0) }; NAME],
         }
     }
 
@@ -124,6 +127,23 @@ impl Input {
         let id = buf.split(|byte| *byte == 0).next()?;
         let fits = |byte: &u8| byte.is_ascii_alphanumeric() || b"._-+".contains(byte);
         (!id.is_empty() && !id.starts_with(b".") && id.iter().all(fits)).then_some(id)
+    }
+
+    /// The launcher's side, before the programs start.
+    pub fn set_downloads(&self, name: &str) {
+        for (to, byte) in self.downloads.iter().zip(name.bytes()) {
+            to.store(byte, Ordering::Relaxed);
+        }
+    }
+
+    /// The runtime's side: what the app's folder in the user's Downloads is called, if it has one. Later the programs can have
+    /// changed it.
+    pub fn downloads<'a>(&self, buf: &'a mut [u8; NAME]) -> Option<&'a str> {
+        for (to, byte) in buf.iter_mut().zip(&self.downloads) {
+            *to = byte.load(Ordering::Relaxed);
+        }
+        let name = core::str::from_utf8(buf.split(|byte| *byte == 0).next()?).ok()?;
+        (!name.is_empty()).then_some(name)
     }
 
     /// The launcher's side: a file of the user's that the app is to open, as the app's id, a line feed and the path where the
@@ -277,6 +297,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_folder_for_downloads_is_told() {
+        let mut buf = [0; NAME];
+        for name in ["Hello World", "Påsk", &"x".repeat(NAME)] {
+            let input = Input::new();
+            assert_eq!(input.downloads(&mut buf), None);
+            input.set_downloads(name);
+            assert_eq!(input.downloads(&mut buf), Some(name));
+        }
+    }
+
+    #[test]
     fn one_document_at_a_time() {
         let input = Input::new();
         assert!(input.take_document().is_none());
@@ -308,6 +339,7 @@ mod tests {
         ] {
             let input = Input::new();
             input.set_app(id);
+            assert_eq!(input.downloads(&mut [0; NAME]), None);
             assert_eq!(input.app(&mut buf), expected, "{id}");
         }
         let (input, long) = (Input::new(), "x".repeat(300));

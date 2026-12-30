@@ -90,6 +90,31 @@ struct Opening {
     from: AppIdentity,
 }
 
+/// A folder in Downloads that an installed app wants to show the user
+/// (`ShowFolder`): Files starts for it, and hears which one it is with the home.
+struct Showing {
+    texts: Texts,
+    /// The Files that it is for ([`AppIdentity::instance`]), once that has started.
+    files: Option<u64>,
+}
+
+/// What Files shows first then. What follows it is the name of a folder there.
+pub const DOWNLOADS: &str = "downloads";
+
+/// [`DOWNLOADS`] with the folder there, as Files is told it. `None` if there is no folder, or it does not fit.
+fn folder_place<'a>(folder: &str, buf: &'a mut [u8; MAX_PICK_NAME_BYTES]) -> Option<&'a str> {
+    if folder.is_empty() {
+        return None;
+    }
+    let mut len = 0;
+    for part in [DOWNLOADS, ":", folder] {
+        let end = len + part.len();
+        buf.get_mut(len..end)?.copy_from_slice(part.as_bytes());
+        len = end;
+    }
+    core::str::from_utf8(&buf[..len]).ok()
+}
+
 /// What is next for a file to open.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Step {
@@ -237,6 +262,7 @@ pub struct Picker {
     closing: Slots<Option<Closing>>,
     pages: [Option<Page>; PAGES],
     opening: Option<Opening>,
+    showing: Option<Showing>,
     /// The worker that starts Linux programs is there, and does not start one
     /// from a file now.
     can_start: bool,
@@ -257,6 +283,7 @@ impl Picker {
             closing: Slots::new(),
             pages: [None; PAGES],
             opening: None,
+            showing: None,
             can_start: false,
             has_openers: false,
         }
@@ -427,6 +454,7 @@ impl Picker {
         let allowed = match request.kind {
             // An installed app has its own folder already.
             PickKind::AppData => app.is_some_and(|app| !app.is_installed()),
+            PickKind::ShowFolder => app.is_some_and(|app| app.is_installed()),
             PickKind::Home
             | PickKind::System
             | PickKind::OpenInApp
@@ -439,6 +467,13 @@ impl Picker {
         }
         if self.active(client).is_some() {
             return Err(Rejection::PickerBusy);
+        }
+        // The powerbox has nothing to do with it.
+        if request.kind == PickKind::ShowFolder {
+            return match self.wants_files() {
+                true => Err(Rejection::PickerBusy),
+                false => Ok(self.next_serial),
+            };
         }
         if !self.powerbox {
             return Err(Rejection::Unavailable);
@@ -466,6 +501,23 @@ impl Picker {
             }
         }
         Ok(self.next_serial)
+    }
+
+    /// Whether Files has to start, to show a folder.
+    pub fn wants_files(&self) -> bool {
+        matches!(self.showing, Some(Showing { files: None, .. }))
+    }
+
+    /// Files started for the folder, or could not.
+    pub fn files_started(&mut self, instance: Option<u64>) {
+        if self.wants_files()
+            && let Some(showing) = &mut self.showing
+        {
+            showing.files = instance;
+            if instance.is_none() {
+                self.showing = None;
+            }
+        }
     }
 
     /// Whether a program from a file can start now.
@@ -558,6 +610,11 @@ impl Picker {
             });
             return None;
         }
+        if request.kind == PickKind::ShowFolder {
+            let texts = core::mem::replace(&mut self.staged, Texts::NONE);
+            self.showing = Some(Showing { texts, files: None });
+            return None;
+        }
         let index = self.add(client, app, request)?;
         self.jobs[index].map(|job| job.serial)
     }
@@ -580,8 +637,12 @@ impl Picker {
         self.texts[index] = core::mem::replace(&mut self.staged, Texts::NONE);
         if request.kind == PickKind::Home {
             // The compositor's word for the place, whatever the app sent.
+            let is_for = |showing: &mut Showing| showing.files == Some(app.instance);
+            let shown = self.showing.take_if(is_for);
+            let name = shown.as_ref().map_or("", |shown| shown.texts.get().name);
+            let mut long = [0; MAX_PICK_NAME_BYTES];
             let place = PickTexts {
-                name: app.place,
+                name: folder_place(name, &mut long).unwrap_or(app.place),
                 ..PickTexts::NONE
             };
             self.texts[index] = Texts::NONE;
@@ -1123,6 +1184,51 @@ mod tests {
         picker.cancel_opening();
         picker.opened(2, EDITOR);
         assert!(picker.next_undispatched(true).is_none());
+    }
+
+    #[test]
+    fn files_starts_at_the_folder_that_an_app_shows() {
+        let mut picker = connected();
+        let show = PickRequest::show_folder();
+        let app = AppIdentity::installed(5);
+        let files = AppIdentity {
+            instance: 7,
+            grants: GRANT_HOME,
+            place: DOWNLOADS,
+            ..EDITOR
+        };
+        let long = "x".repeat(MAX_PICK_NAME_BYTES);
+        let no = Err(Rejection::NotAllowed);
+        assert_eq!(picker.admit(1, Some(files), true, &show), no);
+        assert_eq!(picker.admit(1, Some(app), false, &show), no);
+        for (name, place) in [("Firefox", "downloads:Firefox"), (&long, DOWNLOADS)] {
+            assert!(picker.admit(1, Some(app), true, &show).is_ok());
+            picker.stage_texts(&PickTexts {
+                name,
+                ..PickTexts::NONE
+            });
+            assert_eq!(picker.start(1, app, show), None);
+            assert!(picker.wants_files() && picker.next_undispatched(true).is_none());
+            let busy = Err(Rejection::PickerBusy);
+            assert_eq!(picker.admit(1, Some(app), true, &show), busy);
+            picker.files_started(Some(files.instance));
+            assert!(!picker.wants_files());
+            // Another Files, which was there before, and that one twice.
+            let other = AppIdentity {
+                instance: 6,
+                ..files
+            };
+            for (app, place) in [(other, DOWNLOADS), (files, place), (files, DOWNLOADS)] {
+                let serial = picker.start(2, app, PickRequest::home()).unwrap();
+                assert_eq!(picker.texts(serial).unwrap().name, place);
+                picker.end(serial);
+            }
+        }
+        // It could not start.
+        picker.start(1, app, show);
+        picker.files_started(None);
+        assert!(!picker.wants_files());
+        assert!(picker.admit(1, Some(app), true, &show).is_ok());
     }
 
     /// A Linux app from Flathub: files to open and a place to save to, and only

@@ -12,7 +12,7 @@ use toren_linux::{Files, HostError, Kind, Node};
 /// Settings of the whole system: here, and in the runtime.
 const SETTINGS: &[u8] = b"etc";
 /// Where programs save what they fetch: a folder in the home, and the place that it is a link to.
-const FETCHED: (&[u8], &[u8]) = (b"Downloads", b"/downloads");
+pub const FETCHED: (&[u8], &[u8]) = (b"Downloads", b"/downloads");
 /// The same user as in every process here (`USER`). D-Bus refuses a user that it finds no name for.
 const PASSWD: &[u8] =
     b"user:x:1000:1000:user:/home:/bin/sh\nnobody:x:65534:65534:nobody:/:/bin/false\n";
@@ -193,6 +193,16 @@ fn own_folders(files: &mut impl Files) -> Result<(), HostError> {
     let local = folder(files, home, b".local", 0o700)?;
     folder(files, local, b"share", 0o700)?;
     folder(files, local, b"state", 0o700).map(drop)
+}
+
+/// Whether a program means [`DOWNLOADS`], or something in it.
+pub fn is_fetched(path: &[u8]) -> bool {
+    let home = [b"/", HOME.as_bytes(), b"/", FETCHED.0].concat();
+    let mut rest = [&home[..], FETCHED.1]
+        .into_iter()
+        .filter_map(|folder| path.strip_prefix(folder));
+    let climbs = |rest: &[u8]| rest.split(|byte| *byte == b'/').any(|part| part == b"..");
+    rest.any(|rest| (rest.is_empty() || rest.starts_with(b"/")) && !climbs(rest))
 }
 
 /// What the app fetches goes to the user's Downloads, if it has a folder there.
@@ -380,6 +390,28 @@ mod tests {
         assert_eq!(locale(&mut files, "sv"), Some(&b"LANG=sv_SE.UTF-8"[..]));
         for other in ["en", "de", "xx", ""] {
             assert_eq!(locale(&mut files, other), None);
+        }
+    }
+
+    #[test]
+    fn what_was_fetched() {
+        for path in [
+            "/downloads",
+            "/downloads/a/b",
+            "/home/Downloads/",
+            "/home/Downloads/a..b",
+        ] {
+            assert!(is_fetched(path.as_bytes()), "{path}");
+        }
+        for path in [
+            "",
+            "/",
+            "/downloads2/a",
+            "/home/a",
+            "/home/Downloads/../a",
+            "downloads/a",
+        ] {
+            assert!(!is_fetched(path.as_bytes()), "{path}");
         }
     }
 

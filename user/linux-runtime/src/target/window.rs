@@ -14,8 +14,8 @@ use libtoren::{
 };
 use toren_gui_proto::{
     ClientEvent, ClientMessage, CloseDecision, CompositorEvent, CompositorMessage, Damage,
-    LogicalSize, MAX_ENCODED, MAX_TITLE_BYTES, PickEnd, Rejection, SizeSpec, Title, WindowAction,
-    WindowState, windows,
+    LogicalSize, MAX_ENCODED, MAX_TITLE_BYTES, PickEnd, PickRequest, PickTexts, Rejection,
+    SizeSpec, Title, WindowAction, WindowState, windows,
 };
 use toren_wayland::{Button, Content, Layer, PointerEvent, Rect, States, Wish};
 
@@ -440,6 +440,20 @@ impl ToplevelWindow {
         self.chosen.clear();
         let (answer, _) = call(self.endpoint.handle(), message)?;
         Ok(matches!(answer, Some(CompositorEvent::PickStarted { .. })))
+    }
+
+    /// Show the user this folder in Downloads. Returns whether the desktop does.
+    pub fn show_folder(&mut self, name: &str) -> Result<bool, Error> {
+        let mut storage = [0; MAX_ENCODED];
+        let mut message = Message::new(&mut storage)?;
+        let texts = PickTexts {
+            name,
+            ..PickTexts::NONE
+        };
+        ClientMessage::write_pick(&mut message, 0, PickRequest::show_folder(), &texts)
+            .map_err(|_| Error::InvalidArgument)?;
+        let (answer, _) = call(self.endpoint.handle(), message)?;
+        Ok(matches!(answer, Some(CompositorEvent::StateRequested)))
     }
 
     /// The next event, and the file that comes with it.

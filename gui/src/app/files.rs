@@ -313,7 +313,8 @@ impl Home {
 
     /// The place in the home that the user opened the app for in the Apps
     /// menu: `documents`, `pictures`, `downloads`, `music`, `videos`, or
-    /// anything else for the home itself.
+    /// anything else for the home itself. After a colon the name of a folder
+    /// in it, which may be missing (`downloads:Firefox`).
     pub fn place(&self) -> &str {
         &self.place
     }

@@ -301,6 +301,7 @@ impl<F: Folders> Dialog<F> {
             | PickKind::System
             | PickKind::OpenInApp
             | PickKind::OpenWith
+            | PickKind::ShowFolder
             | PickKind::StartFile => self.finish(Outcome::Cancelled),
         }
     }

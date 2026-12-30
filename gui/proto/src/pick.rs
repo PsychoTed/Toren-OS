@@ -100,6 +100,11 @@ pub enum PickKind {
     /// Op 56 (protocol 23): as [`Self::OpenInApp`], but the user chooses the
     /// app, which the desktop asks for and remembers for that type.
     OpenWith = 56,
+    /// Op 57 (protocol 24): show the user this folder of Downloads in Files.
+    /// Only for an installed Linux app, whose own folder there it is. The name
+    /// is the folder's; if there is none, Files shows Downloads. The answer is
+    /// `StateRequested` or a rejection.
+    ShowFolder = 57,
 }
 
 impl PickKind {
@@ -115,6 +120,7 @@ impl PickKind {
             52 => Self::System,
             55 => Self::StartFile,
             56 => Self::OpenWith,
+            57 => Self::ShowFolder,
             _ => return None,
         })
     }
@@ -128,13 +134,14 @@ impl PickKind {
                 | Self::Home
                 | Self::OpenInApp
                 | Self::OpenWith
+                | Self::ShowFolder
                 | Self::System
         )
     }
 
     /// Only in answer to a user action: a dialog, or another app's window.
     pub fn needs_input(self) -> bool {
-        self.shows_dialog() || matches!(self, Self::OpenInApp | Self::OpenWith)
+        self.shows_dialog() || matches!(self, Self::OpenInApp | Self::OpenWith | Self::ShowFolder)
     }
 }
 
@@ -221,6 +228,14 @@ impl PickRequest {
         }
     }
 
+    pub const fn show_folder() -> Self {
+        Self {
+            kind: PickKind::ShowFolder,
+            write: false,
+            multiple: false,
+        }
+    }
+
     pub const fn open_in_app() -> Self {
         Self {
             kind: PickKind::OpenInApp,
@@ -250,6 +265,9 @@ impl PickRequest {
             // The name is the compositor's word to the powerbox: a place.
             PickKind::Home => {
                 self.write && !self.multiple && (no_name || valid_name(texts.name)) && no_filter
+            }
+            PickKind::ShowFolder => {
+                !self.write && !self.multiple && valid_name(texts.name) && no_filter
             }
             // The label is the compositor's word to the powerbox: the ID of
             // the app that asked.
