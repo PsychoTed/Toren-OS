@@ -192,46 +192,12 @@ pub(super) struct App<'a> {
     /// The folder for its data and its cache.
     pub own: &'a str,
     /// What [`Shell::downloads`] found.
-    pub downloads: Option<Downloads>,
+    pub downloads: Option<Folder>,
     pub args: &'a str,
     /// The worker can bring files to it with this key while it runs ([`bring`]).
     pub picks: Option<&'a PickKey>,
     /// A file of the user's for it to open, with `picks`, and the app's id.
     pub document: Option<(Handle, &'a str)>,
-}
-
-/// The app's own folder in the user's Downloads, and what it is called there.
-pub(super) struct Downloads {
-    folder: Folder,
-    label: Label,
-}
-
-/// The name of a file.
-struct Label {
-    bytes: [u8; Self::LONGEST],
-    len: usize,
-}
-
-impl Label {
-    const LONGEST: usize = linux_image::input::NAME;
-    const EMPTY: Label = Label {
-        bytes: [0; Self::LONGEST],
-        len: 0,
-    };
-
-    fn as_str(&self) -> &str {
-        core::str::from_utf8(&self.bytes[..self.len]).unwrap_or_default()
-    }
-}
-
-impl core::fmt::Write for Label {
-    fn write_str(&mut self, text: &str) -> core::fmt::Result {
-        let end = self.len + text.len();
-        let to = self.bytes.get_mut(self.len..end);
-        to.ok_or(core::fmt::Error)?.copy_from_slice(text.as_bytes());
-        self.len = end;
-        Ok(())
-    }
 }
 
 /// As in the file service's `TREE_PICKS`.
@@ -288,25 +254,27 @@ fn folders(tfs: Handle, own: &str, app: &str, runtime: &str) -> Result<[Folder; 
 
 /// The app's own folder in the user's Downloads, by its name and with the same one at every start. Two apps with one name never share
 /// it: [`OWNERS`] says whose it is, also when the user has thrown the folder away.
+/// `keyboard`: its programs hear there what the folder is called.
 #[inline(never)]
-fn downloads(tfs: Handle, id: &str, name: &str) -> Result<Downloads, Failed> {
+fn downloads(tfs: Handle, id: &str, name: &str, keyboard: &Keyboard) -> Result<Folder, Failed> {
     /// Then something is wrong.
     const ATTEMPTS: u32 = 100;
     make_folders(tfs, format_args!("{OWNERS}"))?;
     make_folder(tfs, USERS_DOWNLOADS)?;
     for attempt in 1..=ATTEMPTS {
-        let mut label = Label::EMPTY;
+        let mut label = Arguments::EMPTY;
         downloads::write_label(&mut label, name, id, attempt)
             .map_err(|_| Failed::File(protocol::ERR_INVALID_NAME))?;
-        let place = text(format_args!("{USERS_DOWNLOADS}/{}", label.as_str()))?;
-        let owner = text(format_args!("{OWNERS}/{}", label.as_str()))?;
-        let own = text(format_args!("{}/{id}", owner.as_str()))?;
+        let label = label.as_str();
+        let place = text(format_args!("{USERS_DOWNLOADS}/{label}"))?;
+        let owner = text(format_args!("{OWNERS}/{label}"))?;
+        let own = text(format_args!("{OWNERS}/{label}/{id}"))?;
         let is_own = is_there(tfs, own.as_str())?;
         // One that was there before belongs to the user.
         if is_own || !is_there(tfs, place.as_str())? && make_new(tfs, owner.as_str())? {
             make_folder(tfs, own.as_str())?;
-            let folder = folder(tfs, DOWNLOADS, format_args!("{}", place.as_str()), false)?;
-            return Ok(Downloads { folder, label });
+            keyboard.set_downloads(label);
+            return folder(tfs, DOWNLOADS, format_args!("{}", place.as_str()), false);
         }
     }
     Err(Failed::File(protocol::ERR_EXISTS))
@@ -516,7 +484,7 @@ impl Shell {
         let started = own_folder(id).and_then(|own| {
             let tfs = self.tfs.ok_or(Error::CapDenied)?;
             let keyboard = Keyboard::new(self.memory_for_programs())?;
-            let downloads = self.downloads(id, app.as_str())?;
+            let downloads = self.downloads(id, app.as_str(), &keyboard)?;
             let app = App {
                 place: app.as_str(),
                 own: own.as_str(),
@@ -548,14 +516,19 @@ impl Shell {
     /// The folder in the user's Downloads of the app that is at `app`, if it asks for that folder. Not a part of
     /// [`Self::start_app`]: together they need more than the shell's stack.
     #[inline(never)]
-    pub(super) fn downloads(&self, id: &str, app: &str) -> Result<Option<Downloads>, Failed> {
+    pub(super) fn downloads(
+        &self,
+        id: &str,
+        app: &str,
+        keyboard: &Keyboard,
+    ) -> Result<Option<Folder>, Failed> {
         let tfs = self.tfs.ok_or(Error::CapDenied)?;
         if !about(tfs, app)?.wants_downloads {
             return Ok(None);
         }
         // In English: it is the same folder when the user changes the language.
         let name = self.name_of(id, app, "en");
-        downloads(tfs, id, name.as_str()).map(Some)
+        downloads(tfs, id, name.as_str(), keyboard).map(Some)
     }
 
     /// The app's name for people, which is a stranger's text, or the last part of its id. In `language` (`sv`) if it
@@ -672,9 +645,8 @@ impl Shell {
         let folders: &[Folder] = match downloads {
             None => &folders,
             Some(downloads) => {
-                keyboard.set_downloads(downloads.label.as_str());
                 let [root, home, app, runtime] = folders;
-                with_downloads = [root, home, app, runtime, downloads.folder];
+                with_downloads = [root, home, app, runtime, downloads];
                 &with_downloads
             }
         };
