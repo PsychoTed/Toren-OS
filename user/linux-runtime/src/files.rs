@@ -208,6 +208,12 @@ impl<S: Service> Disk<S> {
         self.places.len() == 1
     }
 
+    /// Whether a place has this name, also if nobody may go there now.
+    #[allow(dead_code)] // as below
+    pub fn has_place(&self, name: &[u8]) -> bool {
+        self.places.iter().any(|place| place.name == name)
+    }
+
     /// Forget the last request and its answer, which can hold what is in a file.
     #[allow(dead_code)] // as below
     pub fn wipe(&mut self) {

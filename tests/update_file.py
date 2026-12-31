@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 """A running Toren installs a signed update file from a USB stick (ADR-0058 step 3), and nothing else.
 
-    update_file.py <directory for its files> <TEST_UPDATER> <signing tool> <test key> <other key> <QEMU and its options...>
+    update_file.py <directory for its files> <TEST_UPDATER> <NEXT_UPDATER> <signing tool> <test key> <other key> <QEMU and its options...>
 
-Every boot is one from an installed disk, whose `updater` trusts the test key (`make test-updater`) until the last
-one, which has the `updater` that is released. Every key goes through a USB keyboard, the only one there is. The keys
+Every boot is one from an installed disk, whose `updater` trusts the test key (`make test-updater`). The update that it
+installs changes the key: the `updater` in it trusts the other one. The last boot has the `updater` that is released. Every key goes through a USB keyboard, the only one there is. The keys
 are made for this run (tests/run.sh), with the passphrase in `PASSPHRASE`. Exit status 0 if all is well.
 """
 import os
@@ -43,13 +43,14 @@ def run(*args, **more):
 class Files:
     """The update files, each on a stick of its own."""
 
-    def __init__(self, out, updater, tool, key, other_key):
+    def __init__(self, out, updater, next_updater, tool, key, other_key):
         self.out, self.tool, self.key, self.other_key = out, tool, key, other_key
         self.env = {**os.environ, "MTOOLS_SKIP_CHECK": "1"}
-        # The system that is on the disk, and in the update: with the `updater` for this test.
-        self.system = out / "system.img"
-        shutil.copy("build/system.img", self.system)
-        self.put_updater(self.system, updater)
+        # The system that is on the disk, and the one in the update: each with its `updater` for this test.
+        self.first, self.system = out / "first.img", out / "system.img"
+        for image, its_updater in ((self.first, updater), (self.system, next_updater)):
+            shutil.copy("build/system.img", image)
+            self.put_updater(image, its_updater)
         whole = self.signed("whole", self.system, "0.99.0")
         # A small one for what is refused, or not written.
         small_image = out / "small.img"
@@ -239,11 +240,11 @@ def check(what, right):
 
 
 def main():
-    out, updater, tool, key, other_key = (Path(a) for a in sys.argv[1:6])
-    qemu = sys.argv[6:]
-    files = Files(out, updater, tool, key, other_key)
+    out, updater, next_updater, tool, key, other_key = (Path(a) for a in sys.argv[1:7])
+    qemu = sys.argv[7:]
+    files = Files(out, updater, next_updater, tool, key, other_key)
     disk = str(out / "disk.raw")
-    gpt_disk.slots(disk, "build/selector.sparse", str(files.system))
+    gpt_disk.slots(disk, "build/selector.sparse", str(files.first))
 
     with Machine(out, "refused", qemu, disk, files) as pc:
         start = pc.type("write /a.txt kept")
@@ -291,18 +292,24 @@ def main():
 
     gpt_disk.choose(disk)
     with Machine(out, "trial", qemu, disk, files) as pc:
-        start = pc.ask("small", None)
+        start = pc.ask("other-key", None)
         pc.wait(rb"the version that is running is new itself", start, 20)
         check("a version on trial writes nothing over the old one", menu(disk) == "a trial")
         pc.wait(rb"the new version works and is the usual one", 0, 120)
         check("it took over", menu(disk) == "b previous")
+        # The update changed the key: the file that the version before it refused is now the right one.
+        pc.refuse("small", rb"the file is not signed with a key")
+        start = pc.ask("other-key", None)
+        pc.wait(rb"updater: done\.", start, 300)
+        check("an update signed with the new key is installed", menu(disk) == "b trial")
 
     files.put_updater(disk, Path("user/target/x86_64-unknown-none/release/updater"), f"@@{slot_at(disk, SLOT_B)}")
     with Machine(out, "released", qemu, disk, files) as pc:
         start = pc.type("cat /a.txt")
         pc.wait(rb"\nkept\n", start, 30)
-        pc.refuse("small", rb"without a key for update files, so it trusts none|not signed with a key")
-        check("a released updater does not trust the test key", menu(disk) == "b previous")
+        pc.refuse("small", rb"the file is not signed with a key")
+        pc.refuse("other-key", rb"the file is not signed with a key")
+        check("a released updater does not trust the test keys", menu(disk) == "b trial")
     return 0
 
 

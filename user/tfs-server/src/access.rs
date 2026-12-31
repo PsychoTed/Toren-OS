@@ -24,7 +24,8 @@
 #[cfg(test)]
 use crate::protocol::RENAME;
 use crate::protocol::{
-    CLEAR, DISKS, ERR_DENIED, LIST, MKDIR, READ, REMOVE, TREE, TREE_TO_READ, WRITE,
+    CLEAR, DISKS, ERR_DENIED, LIST, MKDIR, OPEN_HOME, READ, REMOVE, TREE, TREE_OF_HOME,
+    TREE_TO_READ, WRITE,
 };
 
 /// The settings directories. Only `settings-server` reads or writes in them, and only there.
@@ -99,6 +100,10 @@ pub const HOME_ROOT: &[u8] = b"/user";
 /// What the user removed in the file manager (`trash.rs`). As with [`APPS_ROOT`], a grant on a folder
 /// above it does not reach it.
 pub const TRASH_ROOT: &[u8] = b"/user/.trash";
+
+/// The names right in [`HOME_ROOT`] that an app does not see, also one that may have all of the user's files (`TREE_OF_HOME`):
+/// the settings, [`APPS_ROOT`] and [`TRASH_ROOT`].
+pub const NOT_FOR_APPS: [&[u8]; 3] = [b"settings", b"apps", b".trash"];
 
 /// What the endpoint a request came through may do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -306,7 +311,10 @@ fn is_installed_root(path: &[u8]) -> bool {
 /// May `TREE` or `TREE_TO_READ` (`op`) of `path` come through an endpoint with `access`? Whether the
 /// folder can be a tree at all is for [`check_tree`].
 pub fn check_open_tree(access: Access, op: u32, path: &[u8]) -> Result<(), u32> {
+    let is_starter = matches!(access, Access::General | Access::Apps);
     let allowed = match access {
+        // They have no path: it is always the home, without what is not for apps.
+        _ if matches!(op, TREE_OF_HOME | OPEN_HOME) => is_starter,
         Access::General => true,
         Access::Apps => check_apps(op, path).unwrap_or(false),
         Access::Packages => op == TREE && is_installed_root(path),
@@ -562,6 +570,17 @@ mod tests {
     }
 
     #[test]
+    fn what_no_app_sees_of_the_home() {
+        let closed = PROTECTED_ROOTS.iter().chain(&[APPS_ROOT, TRASH_ROOT]);
+        let mut count = 0;
+        for name in closed.filter_map(|path| path.strip_prefix(b"/user/")) {
+            assert!(NOT_FOR_APPS.contains(&name), "{name:?}");
+            count += 1;
+        }
+        assert_eq!(count, NOT_FOR_APPS.len());
+    }
+
+    #[test]
     fn the_worker_that_starts_apps_reaches_only_them() {
         const APP: &[u8] = b"/apps/linux/org.kde.kmines/1/metadata";
         const RUNTIME: &[u8] = b"/apps/runtimes/org.kde.Platform/6.10/1/files";
@@ -713,6 +732,19 @@ mod tests {
             assert!(check_open_tree(packages, TREE, path).is_err(), "{path:?}");
         }
         assert!(!ok(packages, RENAME, &[root, DATA]) && !ok(packages, DISKS, &[]));
+        // The home goes to an app only through those who start apps.
+        for (access, may) in [
+            (Access::General, true),
+            (Access::Apps, true),
+            (packages, false),
+            (Access::Settings, false),
+            (Access::Powerbox, false),
+            (Access::Secrets, false),
+        ] {
+            for op in [TREE_OF_HOME, OPEN_HOME] {
+                assert_eq!(check_open_tree(access, op, b"").is_ok(), may, "{access:?}");
+            }
+        }
         // The others open trees as before: an ordinary client, and nobody else.
         assert!(check_open_tree(Access::General, TREE, b"/linux").is_ok());
         for access in [Access::Settings, Access::Powerbox, Access::Secrets] {

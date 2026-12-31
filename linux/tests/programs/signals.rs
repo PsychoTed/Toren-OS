@@ -82,6 +82,14 @@ const PPOLL: usize = 271;
 const PIPE: usize = 22;
 const WRITE: usize = 1;
 const CLOSE: usize = 3;
+const PIPE2: usize = 293;
+const EPOLL_WAIT: usize = 232;
+const EPOLL_CREATE1: usize = 291;
+const SOCKETPAIR: usize = 53;
+const RECVFROM: usize = 45;
+const MSG_DONTWAIT: usize = 0x40;
+const O_NONBLOCK: usize = 0o4000;
+const EAGAIN: isize = -11;
 
 type Handler = extern "C" fn(c_int, *const [i32; 32], *mut Context);
 
@@ -370,11 +378,52 @@ fn waiting() {
     once(20 * MS);
     show!("read from a pipe", READ, fds[0] as usize, &raw mut byte as usize, 1);
     println!("{}", byte as char);
+    let mut pair = [0u32; 2];
+    // Streams and datagrams of `AF_UNIX`.
+    for kind in [1, 2] {
+        show!("socketpair", SOCKETPAIR, 1, kind, 0, pair.as_mut_ptr() as usize);
+        COUNT.store(pair[1] as i32, Relaxed);
+        once(20 * MS);
+        show!("receive from a socket", RECVFROM, pair[0] as usize, &raw mut byte as usize, 1, 0, 0, 0);
+        show!("close", CLOSE, pair[0] as usize);
+        show!("close", CLOSE, pair[1] as usize);
+    }
     handle(SIGALRM, count, SA_RESTART, 0);
     once(20 * MS);
     show!("a sleep never begins again", NANOSLEEP, [5u64, 0].as_ptr() as usize, 0);
     show!("close", CLOSE, fds[0] as usize);
     show!("close", CLOSE, fds[1] as usize);
+
+    println!("a call that does not wait is not interrupted");
+    // Silent, because there can be more signals than needed before the timer is stopped.
+    extern "C" fn tick(_: c_int, _: *const [i32; 32], _: *mut Context) {
+        COUNT.fetch_add(1, Relaxed);
+    }
+    handle(SIGALRM, tick, 0, 0);
+    show!("pipe", PIPE2, fds.as_mut_ptr() as usize, O_NONBLOCK);
+    show!("socketpair", SOCKETPAIR, 1, 1, 0, pair.as_mut_ptr() as usize);
+    let epoll = call::call(EPOLL_CREATE1, [0; 6]) as usize;
+    let mut event = [0u32; 3];
+    let (byte, event) = (&raw mut byte as usize, event.as_mut_ptr() as usize);
+    let mut others = [0; 3];
+    COUNT.store(0, Relaxed);
+    // SAFETY: valid times.
+    unsafe { setitimer(0, &[0, 2 * MS, 0, 2 * MS], null_mut()) };
+    while COUNT.load(Relaxed) < 60 {
+        let read = call::call(READ, [fds[0] as usize, byte, 1, 0, 0, 0]);
+        let receive = call::call(RECVFROM, [pair[0] as usize, byte, 1, MSG_DONTWAIT, 0, 0]);
+        let wait = call::call(EPOLL_WAIT, [epoll, event, 1, 0, 0, 0]);
+        for (other, wrong) in others.iter_mut().zip([read != EAGAIN, receive != EAGAIN, wait != 0]) {
+            *other += u32::from(wrong);
+        }
+    }
+    once(0);
+    println!("other answers from read, recvfrom and epoll_wait: {others:?}");
+    for fd in fds.into_iter().chain(pair) {
+        show!("close", CLOSE, fd as usize);
+    }
+    show!("close", CLOSE, epoll);
+    handle(SIGALRM, count, SA_RESTART, 0);
 
     println!("with another mask");
     block(true);

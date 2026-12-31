@@ -868,8 +868,19 @@ fn spawn_boxed(
         t.process = Some(p);
         t.user_start = Some(start);
     }
-    match with(|s, _| s.insert(t)) {
-        Ok((id, _)) => Ok(id),
+    let inserted = with(|s, c| {
+        let (id, i) = s.insert(t)?;
+        // A CPU's idle thread runs only when nothing else does.
+        let kick = if idle_for.is_none() { call_idle_cpu(s, c, i) } else { None };
+        Ok::<_, Box<Thread>>((id, kick))
+    });
+    match inserted {
+        Ok((id, kick)) => {
+            if let Some(cpu) = kick {
+                arch::smp::kick(cpu);
+            }
+            Ok(id)
+        }
         Err(mut t) => {
             // Tabellen full: lämna tillbaka det vi tog.
             if let Some(stack) = t.stack.take() {
@@ -1275,8 +1286,13 @@ fn held(s: &Sched, c: &[Cpu; MAX_CPUS], cpu: usize) -> Group {
 
 /// The CPU to tell that the thread `i` is ready, if there is one that should not wait for its next tick.
 fn cpu_for(s: &mut Sched, c: &mut [Cpu; MAX_CPUS], i: usize) -> Option<usize> {
+    call_idle_cpu(s, c, i).or_else(|| cpu_to_take(s, c, i))
+}
+
+/// An idle CPU to tell that the thread `i` is ready. Until it has looked, it is not chosen for another.
+fn call_idle_cpu(s: &mut Sched, c: &mut [Cpu; MAX_CPUS], i: usize) -> Option<usize> {
     let (pinned, group) = (s.at(i).pinned, group_of(s.at(i)));
-    let Some(idle) = idle_cpu_for(s, c, pinned, group) else { return cpu_to_take(s, c, i) };
+    let idle = idle_cpu_for(s, c, pinned, group)?;
     c[idle].is_called = true;
     Some(idle)
 }

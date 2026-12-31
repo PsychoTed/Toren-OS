@@ -15,7 +15,7 @@ pub const VEC_MOUSE: u8 = 44;
 /// IPI: glöm mappningar ur TLB (se `smp::tlb_shootdown`).
 pub const VEC_TLB: u8 = 0xF0;
 /// IPI: a thread this core may run became ready while the core was idle
-/// (see `sched::wake`). The handler only reschedules.
+/// (see `sched::wake` and `sched::spawn_boxed`). The handler only reschedules.
 pub const VEC_RESCHED: u8 = 0xF1;
 pub const VEC_SPURIOUS: u8 = 0xFF;
 

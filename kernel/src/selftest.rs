@@ -143,6 +143,7 @@ pub const TESTS: &[Test] = &[
     Test { id: "shootdown_stall", run: arch::smp::stall_check },
     Test { id: "pinned_fairness", run: test_pinned_fairness },
     Test { id: "wake_ipi", run: test_wake_ipi },
+    Test { id: "spawn_ipi", run: test_spawn_ipi },
     Test { id: "core_groups", run: test_core_groups },
     Test { id: "urgent_threads", run: test_urgent_threads },
     Test { id: "time_without_bsp", run: test_time_without_bsp },
@@ -1255,6 +1256,52 @@ fn test_timer() -> bool {
 /// Uppställning: först en bunden tråd per kärna som sover en stund (så den
 /// hamnar tidigt i tabellen), sedan lika många obundna snurrande trådar som
 /// kärnor. När de bundna vaknar ska alla ha kört inom 2 s.
+/// A new thread runs at once on a core that rests, not at that core's next timer tick (DOS-319), whether it may run on any
+/// core or on one only. This core has no time for it: it spins until the thread has run. The rounds start all over the 10 ms between
+/// two ticks, so that without the interrupt the median is about 5 ms.
+#[cfg(feature = "selftest")]
+fn test_spawn_ipi() -> bool {
+    use crate::sched;
+    use core::sync::atomic::{AtomicU64, Ordering};
+    const ROUNDS: usize = 21;
+    static RAN_AT: AtomicU64 = AtomicU64::new(0);
+    let cpus = arch::smp::online_count();
+    if cpus < 2 {
+        return true;
+    }
+    let threads = sched::list().len();
+    let mut ok = true;
+    for pinned in [false, true] {
+        let mut waits = [u64::MAX; ROUNDS];
+        for (round, wait) in waits.iter_mut().enumerate() {
+            // The thread before this one is gone, and the other cores rest.
+            ok &= sched::wait_threads(threads, 5000);
+            RAN_AT.store(0, Ordering::SeqCst);
+            let rested = arch::monotonic_ns() + round as u64 * 10_000_000 / ROUNDS as u64;
+            while arch::monotonic_ns() < rested {
+                core::hint::spin_loop();
+            }
+            let run = || RAN_AT.store(arch::monotonic_ns(), Ordering::SeqCst);
+            let start = arch::monotonic_ns();
+            let other = (arch::cpu_index() + 1) % cpus;
+            ok &= if pinned { sched::spawn_on(other, "test-spawn", run) } else { sched::spawn("test-spawn", run) }.is_ok();
+            while RAN_AT.load(Ordering::SeqCst) == 0 && arch::monotonic_ns() - start < 1_000_000_000 {
+                core::hint::spin_loop();
+            }
+            if let ran @ 1.. = RAN_AT.load(Ordering::SeqCst) {
+                *wait = ran - start;
+            }
+        }
+        waits.sort_unstable();
+        let (median, longest) = (waits[ROUNDS / 2], waits[ROUNDS - 1]);
+        if longest == u64::MAX || median >= 2_000_000 {
+            crate::test::line(format_args!("spawn_ipi pinned={pinned} median_ns={median} longest_ns={longest}"));
+            ok = false;
+        }
+    }
+    ok && sched::wait_threads(threads, 5000)
+}
+
 /// A thread woken on an idle core runs at once, not at that core's next
 /// timer tick (reschedule IPI). Rounds of: a thread pinned to core 1
 /// blocks, one pinned to core 0 wakes it; the median wake-to-run time must

@@ -75,6 +75,9 @@ jobs:
           cargo clippy --locked --all-targets --manifest-path tools/driver-vm/sound/Cargo.toml -- -D warnings
           cargo clippy --locked --all-targets --manifest-path tools/driver-vm/try-graphics/Cargo.toml -- -D warnings
           cargo test --locked --manifest-path tools/driver-vm/graphics/Cargo.toml
+          # Processes with users of their own, which only root can start.
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo cargo test --locked --manifest-path tools/driver-vm/graphics/Cargo.toml -- \
+            --ignored --exact cell::tests::are_apart
           cargo clippy --locked --all-targets --manifest-path tools/driver-vm/graphics/Cargo.toml -- -D warnings
       - name: Build the guest
         run: tools/driver-vm/build-release.sh build/driver-vm dist

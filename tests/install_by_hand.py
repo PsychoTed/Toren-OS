@@ -168,11 +168,22 @@ class Machine:
             self.key(KEYS.get(key, f"shift-{key.lower()}" if key.isupper() else key))
         self.key("ret")
 
+    def stop_countdown(self, entry):
+        """Wait for the boot menu with `entry` until it takes keys, with its first entry chosen."""
+        entry = re.escape(entry).encode()
+        self.wait(entry, 60)
+        self.wait(rb"Booting automatically", 60)
+        # The firmware can lose what is typed right after the menu is drawn. A key that arrived draws it again.
+        for _ in range(8):
+            self.key("home")
+            time.sleep(0.4)
+            if re.compile(entry).search(self.text(), self.read):
+                return
+        raise SystemExit(f"FAIL {self.name}: the boot menu takes no keys")
+
     def choose(self, iso_entries, entry):
         """Press down to `entry` in the boot menu, and Enter."""
-        self.wait(re.escape(entry).encode(), 60)
-        # The menu takes no keys before it is drawn, and this line is its last.
-        self.wait(rb"Booting automatically", 60)
+        self.stop_countdown(entry)
         for _ in range(iso_entries.index(entry)):
             self.key("down")
         self.key("ret")

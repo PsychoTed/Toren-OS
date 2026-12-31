@@ -82,6 +82,7 @@ slab
 sleep_contract
 smbios_parse
 smp
+spawn_ipi
 spawn_oom
 spawn_smp
 stacks
