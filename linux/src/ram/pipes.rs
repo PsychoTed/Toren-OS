@@ -103,6 +103,7 @@ impl Contents {
             let end = self.writers == 0 || self.shut_write || self.shut_read;
             return end.then(|| Received {
                 end,
+                named: self.named,
                 ..Received::default()
             });
         };
@@ -115,6 +116,7 @@ impl Contents {
             from: message.from.filter(|_| self.named),
             rest: message.data.len() - n,
             end: false,
+            named: self.named,
         })
     }
 
@@ -201,6 +203,11 @@ impl PipeTable {
     /// Whether nobody can read but those who hold the end for it `held` times together.
     pub fn is_read_only_by(&mut self, pipe: Pipe, held: u32) -> bool {
         self.pipe(pipe).readers == held
+    }
+
+    /// As [`PipeTable::is_read_only_by`], for writing.
+    pub fn is_written_only_by(&mut self, pipe: Pipe, held: u32) -> bool {
+        self.pipe(pipe).writers == held
     }
 
     /// Whether the read end is held only so many times, and the write end.
@@ -374,7 +381,10 @@ impl Pipes for PipeTable {
             return Ok(None);
         }
         let mut n = pipe.data.len().min(buf.len());
-        let mut received = Received::default();
+        let mut received = Received {
+            named: pipe.named,
+            ..Received::default()
+        };
         if let Some(mut beside) = pipe
             .beside
             .pop_front_if(|beside| beside.bytes.start < pipe.read + n as u64)

@@ -639,7 +639,7 @@ impl Process {
                 Err(HostError::NotFound | HostError::Broken) => return Err(Errno::EPIPE),
                 Err(e) => return Err(e.into()),
             }
-            let state = host.pipes().state(pipe);
+            let state = host.pipes().look_at(pipe, End::Write);
             if state.room >= data.len().max(1) || !state.readers {
                 continue;
             }
@@ -672,9 +672,10 @@ impl Process {
             {
                 let call = self.call();
                 (call.passed, call.from) = (received.passed, received.from);
+                call.named = Some(received.named);
                 break (received.bytes, received.bytes.saturating_add(received.rest));
             }
-            let state = host.pipes().state(pipe);
+            let state = host.pipes().look_at(pipe, End::Read);
             if let Some(next) = state.next {
                 if self.call().peek {
                     break (host.pipes().peek(pipe, &mut data), next);
@@ -887,7 +888,11 @@ impl Process {
     ) -> Result<(u64, bool), Errno> {
         let (from, end, user) = (self.call().from, self.call().end, self.config.user);
         // As Linux: the end of messages says nothing, and that of bytes only zeros.
-        let named = self.names_writers(host, fd)? && !(end && self.has_messages(fd));
+        let named = match self.call().named {
+            Some(named) => named,
+            None => self.names_writers(host, fd)?,
+        };
+        let named = named && !(end && self.has_messages(fd));
         let (used, cut) = if named {
             let who = match from {
                 Some(program) => [program, user, user],
