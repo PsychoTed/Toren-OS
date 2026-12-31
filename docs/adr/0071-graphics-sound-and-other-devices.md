@@ -133,7 +133,8 @@ This turns the usual arrangement around: normally the programs are in the guest 
 - **One card, many programs:** Linux's driver gives each its own address space on the card and takes turns. Toren limits what each may have in shared memory and
   how many can use it at once.
 - **What does not hold:** a program that can break into the guest through the card's driver sees the pictures of the others that use it. It does not get
-  Toren, files or network. A program that shows secrets can be kept on the CPU.
+  Toren, files or network. A program that shows secrets can be kept on the CPU. The driver is the only way: taking over one's own render process
+  is not enough, since each has a user of its own and a short list of system calls (docs/DRIVER_VM.md, "What keeps the programs apart in the guest").
 - **A program can hang the card for all.** Linux resets it after a while, and does not always succeed.
 - **Permission:** the card is something that a program is given, like the network. Toren's own dialogs never use it.
 
