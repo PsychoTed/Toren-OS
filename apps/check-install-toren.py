@@ -10,6 +10,8 @@ the ISO. The disk is laid out as Windows leaves it when its partition was made s
    words are read in the window and four of them typed back.
 3. Until the button with the code is pressed not one byte of the disk has changed. Afterwards every byte outside the new
    partitions and the table is as it was.
+   The ISO has a large bundle of apps, as the ones that people get. The window opens all the same, and says at the end that
+   its app is missing.
 4. The disk starts alone and is unlocked with the password. It has the time zone that was chosen, and the shared partition
    is an exFAT that Linux' own `fsck.exfat` finds nothing wrong with, if it is there.
 
@@ -17,6 +19,7 @@ Usage: check-install-toren.py ISO [PICTURES]
 """
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -33,6 +36,11 @@ from toren_qemu import Toren  # noqa: E402
 APP = "install-toren"
 ENTRY = "Install Toren OS"
 SIZE = 3
+# Bytes in the bundle of apps (the one with Wine has 600 MB), and the computer's memory. Copying it took longer than the
+# desktop waited for the window, from four times the bundle's size in free memory on.
+BUNDLE = 300 << 20
+MEMORY = "2G"
+NO_APPS = "not all apps that come with Toren are installed"
 # The free places of the table, in the order in which they are used.
 SHARED, ESP, TOREN, SLOT_A, SLOT_B = 4, 6, 7, 8, 9
 
@@ -48,6 +56,25 @@ def first_choice(iso, entry, to):
     data = bytearray(data)
     data[start:head + 12] = new + b"#" * (head + 11 - start - len(new)) + b"\n"
     to.write_bytes(data)
+
+
+def with_apps(iso, to):
+    """A copy of the ISO with a large bundle of apps, as the real one with Wine, which CI does not have. Its only app has no
+    files, so the installer must say that it is missing: then it has read the bundle."""
+    module = b"    module_path: boot():/boot/user/installer\n"
+    root = to.parent / "root"
+    subprocess.run(["xorriso", "-osirrox", "on", "-indev", iso, "-extract", "/", root], check=True, capture_output=True)
+    subprocess.run(["chmod", "-R", "u+w", root], check=True)
+    config = root / "boot/limine/limine.conf"
+    lines = config.read_bytes()
+    apps = module.replace(b"installer", b"linux-apps.bundle")
+    config.write_bytes(lines.replace(apps, b"").replace(module, module + apps))
+    app = b"org.toren.NotThere"
+    with open(root / "boot/user/linux-apps.bundle", "wb") as file:
+        file.write(b"TOREN-APPS-1\0\0\0\0" + struct.pack("<QI", int(time.time()), len(app)) + app + struct.pack("<I", 0))
+        file.truncate(BUNDLE)
+    subprocess.run(["make", "-C", ROOT, "pack-iso", f"ISO_ROOT={root}", f"ISO={to}"], check=True, stdout=subprocess.DEVNULL)
+    shutil.rmtree(root)
 
 
 class Window(Toren):
@@ -77,7 +104,7 @@ class Window(Toren):
 
 
 def install(iso, disk, before, pictures):
-    with Window(str(iso), devices=virtio(disk) + ["-boot", "d"]) as pc:
+    with Window(str(iso), memory=MEMORY, devices=virtio(disk) + ["-boot", "d"]) as pc:
         pc.pictures, pc.app = pictures, APP
         pc.placed(pc.says("Language and place", 120))
         pc.home()
@@ -138,6 +165,8 @@ def install(iso, disk, before, pictures):
                                           for n in nodes), 900)
         if not any(n.name == "Toren is installed" for n in nodes):
             raise SystemExit(f"FAIL {nodes}")
+        if not any(NO_APPS in n.name for n in nodes):
+            raise SystemExit(f"FAIL it does not say that an app is missing: {nodes}")
         pc.keep("8-done")
         print(f"ok: installed in {time.monotonic() - started:.0f} s", flush=True)
 
@@ -176,11 +205,13 @@ def main():
         disk, before, copy = out / "disk.raw", out / "before.raw", out / "install.iso"
         subprocess.run([sys.executable, ROOT / "tests/gpt_disk.py", "windows-room", disk], check=True)
         beside.copy(disk, before)
-        first_choice(iso, ENTRY, copy)
+        with_apps(iso, out / "apps.iso")
+        first_choice(out / "apps.iso", ENTRY, copy)
+        (out / "apps.iso").unlink()
         install(copy, disk, before, pictures)
         check_disk(disk, before)
         # As much memory as it was installed with: checking the password takes a part of that.
-        qemu = ["qemu-system-x86_64", "-M", "q35", "-cpu", "max", "-m", "1G", "-smp", "2"]
+        qemu = ["qemu-system-x86_64", "-M", "q35", "-cpu", "max", "-m", MEMORY, "-smp", "2"]
         with beside.Machine(out, "disk", qemu, virtio(disk)) as pc:
             pc.unlock()
             pc.type("settings get locale.timezone")

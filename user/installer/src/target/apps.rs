@@ -65,6 +65,7 @@ pub fn install(files: &mut Service<Pool>) {
     let at = libtoren::window(AT);
     // SAFETY: nothing else in this program is at `AT` or above it.
     let Ok(pages) = (unsafe { libtoren::mem_map_object(module, at, false) }) else {
+        window::warn("no memory for the apps that come with Toren. The app library has them too");
         say!("installer: WARNING no memory for the apps that come with Toren\n");
         return;
     };
