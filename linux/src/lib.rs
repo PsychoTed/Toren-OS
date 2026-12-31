@@ -38,6 +38,7 @@ mod other_memory;
 mod pair_calls;
 mod paths;
 mod process;
+mod quick;
 pub mod ram;
 mod ready;
 mod seccomp;
@@ -77,6 +78,7 @@ pub use network::{
     Interface, NetError, NetSocket, NetState, Network, Phase, Remote, SentSocket, Transport,
 };
 pub use process::{Config, LoadError, Outcome, Process, Program, Registers, Start};
+pub use quick::{Done, Quick, SteadyMemory, quick_memory};
 pub use signal_calls::Fault;
 pub use signals::{Detail, Info};
 pub use system_files::{About, Known};

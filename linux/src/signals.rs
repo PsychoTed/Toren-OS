@@ -3,10 +3,14 @@
 //! Signal state: what each signal does, which are blocked and which wait.
 
 use crate::Errno;
+use alloc::sync::Arc;
+use core::sync::atomic::{AtomicU64, Ordering};
 use linux_raw_sys::general as raw;
 
 /// The highest signal number.
 const LAST: u32 = 64;
+/// Of a set of signals, in bytes.
+pub const SIGNAL_SET: u64 = 8;
 /// `struct sigaltstack` flags.
 const SS_DISABLE: u64 = raw::SS_DISABLE as u64;
 const SS_ONSTACK: u64 = raw::SS_ONSTACK as u64;
@@ -90,10 +94,55 @@ impl Pending {
     }
 }
 
+/// The signals that a thread blocks. Only the thread itself changes it, also without the host's lock ([`crate::Quick`]).
+#[derive(Debug)]
+pub struct Mask(Arc<AtomicU64>);
+
+impl Mask {
+    fn new(mask: u64) -> Mask {
+        Mask(Arc::new(AtomicU64::new(mask)))
+    }
+
+    pub fn get(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    pub fn set(&self, mask: u64) {
+        self.0.store(mask & !unblockable(), Ordering::SeqCst);
+    }
+
+    /// The same one, not a copy.
+    pub fn share(&self) -> Mask {
+        Mask(self.0.clone())
+    }
+
+    pub fn is_same(&self, other: &Mask) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// Another one with the same signals, for another thread or program.
+impl Clone for Mask {
+    fn clone(&self) -> Mask {
+        Mask::new(self.get())
+    }
+}
+
+/// What `rt_sigprocmask` makes of `mask`. `None` if there is no such way to change it.
+pub fn changed_mask(mask: u64, how: u32, set: u64) -> Option<u64> {
+    let mask = match how {
+        raw::SIG_BLOCK => mask | set,
+        raw::SIG_UNBLOCK => mask & !set,
+        raw::SIG_SETMASK => set,
+        _ => return None,
+    };
+    Some(mask & !unblockable())
+}
+
 /// The part that each thread has for itself.
 #[derive(Clone, Debug)]
 pub struct Own {
-    mask: u64,
+    mask: Mask,
     /// The mask to go back to after the handler, when a system call set another one for its wait.
     pub mask_after: Option<u64>,
     /// Signals for this thread only.
@@ -117,7 +166,7 @@ pub struct Signals {
 impl Own {
     pub fn new() -> Own {
         Own {
-            mask: 0,
+            mask: Mask::new(0),
             mask_after: None,
             pending: Pending::NONE,
             alt_stack: [0, SS_DISABLE, 0],
@@ -125,7 +174,11 @@ impl Own {
     }
 
     pub fn mask(&self) -> u64 {
-        self.mask
+        self.mask.get()
+    }
+
+    pub fn shared_mask(&self) -> &Mask {
+        &self.mask
     }
 
     /// Drop the signals in `set`.
@@ -136,7 +189,7 @@ impl Own {
     /// A thread starts with the mask of the one that made it.
     pub fn for_new_thread(&self) -> Own {
         Own {
-            mask: self.mask,
+            mask: self.mask.clone(),
             ..Own::new()
         }
     }
@@ -247,25 +300,20 @@ impl Signals {
     }
 
     pub fn mask(&self) -> u64 {
-        self.own.mask
+        self.own.mask()
     }
 
     pub fn is_blocked(&self, signal: u32) -> bool {
-        self.own.mask & bit(signal) != 0
+        self.mask() & bit(signal) != 0
     }
 
     pub fn set_mask(&mut self, mask: u64) {
-        self.own.mask = mask & !unblockable();
+        self.own.mask.set(mask);
     }
 
     /// `rt_sigprocmask` with a new set.
     pub fn change_mask(&mut self, how: u32, set: u64) -> Result<(), Errno> {
-        self.set_mask(match how {
-            raw::SIG_BLOCK => self.own.mask | set,
-            raw::SIG_UNBLOCK => self.own.mask & !set,
-            raw::SIG_SETMASK => set,
-            _ => return Err(Errno::EINVAL),
-        });
+        self.set_mask(changed_mask(self.mask(), how, set).ok_or(Errno::EINVAL)?);
         Ok(())
     }
 
@@ -292,7 +340,7 @@ impl Signals {
     /// The same for one thread.
     pub fn send_to(&self, own: &mut Own, info: Info) -> Result<(), Errno> {
         index(info.signal)?;
-        let blocked = own.mask & bit(info.signal) != 0;
+        let blocked = own.mask() & bit(info.signal) != 0;
         if blocked || self.delivery(info.signal) != Delivery::Ignored {
             own.pending.put(info);
         }
@@ -317,12 +365,12 @@ impl Signals {
 
     /// Take a signal that is not blocked and does not stop the program.
     pub fn next(&mut self) -> Option<Info> {
-        self.take(!self.own.mask & !self.stopping())
+        self.take(!self.mask() & !self.stopping())
     }
 
     /// Take one that is not blocked and stops the program.
     pub fn next_stop(&mut self) -> Option<Info> {
-        self.take(!self.own.mask & self.stopping())
+        self.take(!self.mask() & self.stopping())
     }
 
     /// The signals that stop the program now.
@@ -342,7 +390,7 @@ impl Signals {
 
     /// Whether a thread has something to do because of a signal.
     pub fn interrupts(&self, own: &Own) -> bool {
-        self.disturbs(self.waiting(own) & !own.mask)
+        self.disturbs(self.waiting(own) & !own.mask())
     }
 
     /// Whether there is a signal in `set` that is not ignored.
@@ -367,7 +415,7 @@ impl Signals {
         let [_, flags, _, mask] = action;
         let has = |flag: u32| flags & u64::from(flag) != 0;
         let itself = if has(raw::SA_NODEFER) { 0 } else { bit(signal) };
-        self.set_mask(self.own.mask | mask | itself);
+        self.set_mask(self.mask() | mask | itself);
         if has(raw::SA_RESETHAND)
             && let Some(slot) = index(signal).ok().and_then(|i| self.actions.get_mut(i))
         {

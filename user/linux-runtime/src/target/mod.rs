@@ -10,6 +10,7 @@ mod link;
 mod lock;
 mod memory;
 mod network;
+mod quick;
 mod ranges;
 mod service;
 mod sound;

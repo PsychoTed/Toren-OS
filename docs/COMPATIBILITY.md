@@ -512,8 +512,15 @@ The threads of a program share one copy of the library's state, behind one lock 
 a call. So the library never waits: a call that has to wait ends with `Outcome::Wait`, the host releases
 the lock, and makes the same call again when the library says that the thread can continue. What a call has
 done so far is remembered, so a time limit does not start again and nothing is written twice. Work that
-needs no system call, such as taking a free mutex, does not touch the lock. Whether the lock is a problem
-for programs with many threads and many calls is to be measured on Toren.
+needs no system call, such as taking a free mutex, does not touch the lock.
+
+Three calls that programs make all the time, and that only the calling thread has to do with, do not wait for the lock
+either (`linux/src/quick.rs`): `rt_sigprocmask`, `getrusage` and `sched_yield`. For the other threads it looks as if the
+thread had not left the program. That needs care in two places. A signal must not be forgotten: whoever sends one first
+notes that it waits and then looks at the mask, and a thread that has changed its mask looks at the note after that. And
+memory must not go while such a call uses it: the thread only uses memory that it has used under the lock before, and
+whoever takes that away makes the threads forget it, and waits for those that are just using it. A thread with filters for
+its calls, or one that runs in the memory of another program (`vfork`), takes the lock every time.
 
 `futex` is a queue in the library, since only one program can reach the addresses until memory can be
 shared (`MAP_SHARED`). Waiting, waking, bit sets, moving waiters and the list of locks to release when a thread

@@ -98,7 +98,7 @@ impl Filters {
     }
 
     /// With one more, if there is room.
-    fn with(&self, filter: Filter) -> Result<Filters, Errno> {
+    pub fn with(&self, filter: Filter) -> Result<Filters, Errno> {
         let sizes = self.0.iter().map(|filter| filter.len());
         let sizes = sizes.chain([filter.len()]);
         let total = sizes.fold(0, |total: usize, size| {

@@ -518,6 +518,18 @@ impl AddressSpace {
             })
     }
 
+    /// See [`crate::Process::steady`].
+    pub fn steady(&self, addr: u64) -> Option<(Range, bool)> {
+        let (start, area) = self.touching(&(addr..addr.saturating_add(1))).next()?;
+        let Use::Program(access) = area.usage else {
+            return None;
+        };
+        let now = access.only()?;
+        let stays = area.unloaded.is_none() && area.follows.is_none() && area.file.is_none();
+        let is_there = start <= addr && stays && now.readable();
+        is_there.then_some((start..area.end, now.writable()))
+    }
+
     /// The program touched `at`: load the part around it, if that was all that was missing.
     pub fn load_part(&mut self, host: &mut impl Host, at: u64) -> Result<(), Missing> {
         self.load_as(host, at, true)

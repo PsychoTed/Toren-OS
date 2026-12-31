@@ -52,6 +52,7 @@ RUNS = [
     ("linux-many-files", [], 60, ""),
     ("linux-shared", ["toren"], 60, ""),
     ("linux-other-memory", [], 120, ""),
+    ("linux-quick", [], 120, ""),
     ("linux-memfd", [], 60, ""),
     ("linux-shm", [], 60, ""),
     ("linux-clock", [], 60, ""),

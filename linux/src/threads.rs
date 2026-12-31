@@ -263,6 +263,12 @@ impl Process {
             .is_some_and(|(_, own)| self.stopped || self.signals.interrupts(own))
     }
 
+    /// Whether a signal waits for a thread, blocked or not.
+    pub fn has_signal(&self, key: u32) -> bool {
+        self.other(key)
+            .is_some_and(|(_, own)| self.signals.waiting(own) != 0)
+    }
+
     /// Whether a thread that got [`Outcome::Wait`] can go on. The host repeats its call then.
     pub fn can_continue(&self, host: &mut impl Host, key: u32) -> bool {
         let Some((thread, own)) = self.other(key) else {

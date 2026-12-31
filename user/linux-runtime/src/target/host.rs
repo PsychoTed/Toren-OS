@@ -4,6 +4,7 @@
 use super::heap::{MAP_ON_DEMAND, MAP_WRITE};
 use super::link::{Link, Shared};
 use super::network::Net;
+use super::quick::take_away;
 use super::threads::Threads;
 use super::{COUNTS_PAGES, PAGE, SHARED, fail};
 use crate::app;
@@ -370,6 +371,7 @@ fn pieces(range: Range<u64>) -> impl Iterator<Item = (u64, u64)> {
 
 /// Give pages back to the kernel. It skips those that are not mapped.
 fn drop_pages(range: Range<u64>) {
+    take_away(&range);
     for (at, len) in pieces(range) {
         // SAFETY: the callers pass only pages of the program, which the runtime has no references
         // to. If the program still uses them that is its own fault.
@@ -610,6 +612,7 @@ impl Toren {
 
     /// Pages from `new_pages` become code, which cannot be written.
     fn make_code(&self, range: &Range<u64>) -> Result<(), HostError> {
+        take_away(range);
         // SAFETY: the program's own pages, which the runtime has no references to. What the code
         // does is as much the program's own doing as what the rest of its code does.
         unsafe {
@@ -635,6 +638,10 @@ impl Toren {
                 let _ = app::log(&mut self.shared, &text);
             }
         }
+    }
+
+    pub fn clock(&self) -> Option<CounterClock> {
+        self.clock
     }
 
     /// Whether the desktop started the program: what it writes goes to its log, and nobody sees it.
@@ -665,6 +672,14 @@ pub fn at_the_service(source: &Source) -> bool {
         source,
         Source::ConsoleInput | Source::NetChanged(..) | Source::Time(_)
     )
+}
+
+/// The time since the start of the computer.
+pub fn monotonic(clock: Option<&CounterClock>) -> u64 {
+    match clock {
+        Some(clock) => clock.nanoseconds(counter()),
+        None => clock_get().unwrap_or(0),
+    }
 }
 
 /// The processor's counter, not read ahead of what comes before it.
@@ -961,6 +976,7 @@ impl Host for Toren {
         if new == State::Writable && parts.iter().any(|(_, state)| *state == State::Code) {
             return Err(HostError::NotSupported);
         }
+        take_away(&(addr..addr + len));
         for (range, state) in parts {
             match state {
                 State::Code => continue,
@@ -1111,10 +1127,7 @@ impl Host for Toren {
     fn now(&mut self, clock: Clock) -> u64 {
         match clock {
             Clock::Real => file_time_ns(),
-            Clock::Monotonic => match &self.clock {
-                Some(clock) => clock.nanoseconds(counter()),
-                None => clock_get().unwrap_or(0),
-            },
+            Clock::Monotonic => monotonic(self.clock.as_ref()),
         }
     }
 

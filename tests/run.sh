@@ -2245,6 +2245,7 @@ linux-code32 code32 static
 linux-memory memory static
 linux-shared shared static
 linux-other-memory other_memory static
+linux-quick quick static
 linux-memfd memfd static
 linux-shm shm static
 linux-clock clock static

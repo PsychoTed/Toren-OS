@@ -29,6 +29,20 @@ const PRIO_PGRP: u32 = 1;
 const PRIO_USER: u32 = 2;
 const CAPABILITY_VERSIONS: [u32; 3] = [0x1998_0330, 0x2007_1026, 0x2008_0522];
 
+/// What `getrusage` tells about `who`, which has used `time`. `None` for nobody that there is.
+pub(crate) fn usage(who: i32, time: u64) -> Option<[u8; RUSAGE]> {
+    let time = match who {
+        RUSAGE_SELF | RUSAGE_THREAD => time,
+        RUSAGE_CHILDREN => 0,
+        _ => return None,
+    };
+    let mut usage = [0; RUSAGE];
+    for (to, from) in usage.iter_mut().zip(layout::timeval(time)) {
+        *to = from;
+    }
+    Some(usage)
+}
+
 impl Process {
     /// `setreuid` and the calls like it. There is one user, and no way to become another.
     pub(crate) fn set_users(&self, users: &[u64]) -> Reply {
@@ -107,15 +121,7 @@ impl Process {
     }
 
     pub(crate) fn getrusage(&mut self, host: &mut impl Host, who: u64, addr: u64) -> Reply {
-        let time = match int(who) as i32 {
-            RUSAGE_SELF | RUSAGE_THREAD => self.processor_time(host),
-            RUSAGE_CHILDREN => 0,
-            _ => return Err(Errno::EINVAL),
-        };
-        let mut usage = [0; RUSAGE];
-        for (to, from) in usage.iter_mut().zip(layout::timeval(time)) {
-            *to = from;
-        }
+        let usage = usage(int(who) as i32, self.processor_time(host)).ok_or(Errno::EINVAL)?;
         self.memory.write(host, addr, &usage)?;
         Ok(0)
     }

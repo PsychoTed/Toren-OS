@@ -6,6 +6,7 @@ use crate::calls::{Reply, int};
 use crate::layout::{self, bytes, words};
 use crate::memory::{Missing, PAGE, align_down};
 use crate::signal_frame::{self, Context, RED_ZONE};
+use crate::signals::SIGNAL_SET;
 use crate::signals::{Action, Delivery, Detail, Info};
 use crate::timer_files::are_ready;
 use crate::{
@@ -14,8 +15,6 @@ use crate::{
 };
 use linux_raw_sys::general as raw;
 
-/// `sizeof(sigset_t)` in the system calls.
-const SIGNAL_SET: u64 = 8;
 /// The processor's number for a page fault, and the bit of its error code for reading an instruction.
 const PAGE_FAULT: u32 = 14;
 /// In the error code: there was a page, but not for that access.

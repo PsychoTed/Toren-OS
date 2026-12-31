@@ -585,6 +585,14 @@ fn memory_of_other_programs() {
 }
 
 #[test]
+fn quick_calls() {
+    for linked in [Linked::Static, Linked::Dynamic] {
+        let ours = compare(compile("quick", linked), &["3"], b"");
+        assert_eq!(ours.status, Some(0));
+    }
+}
+
+#[test]
 fn timers_that_are_files() {
     for linked in [Linked::Static, Linked::Dynamic] {
         let ours = compare(compile("timers", linked), &[], b"");

@@ -7,21 +7,24 @@
 //! sleep is not lost, because a notification stays raised until somebody has waited for it.
 //!
 //! A thread that runs the program is interrupted instead. It is known to be in the runtime as soon as it has
-//! cleared `in_program`, and from then on it touches the program's memory only with the lock.
+//! cleared `in_program`, and from then on it touches the program's memory only with the lock. The few calls that it answers
+//! without the lock ([`super::quick`]) count as part of the program.
 
 use super::enter::{self, Area};
 use super::host::{Start, at_the_service};
 use super::link::{CHANGED, GO_ON};
 use super::lock::{self, Lock, new_notification};
+use super::quick::Desk;
 use super::{Runtime, STACK, STACK_SIZE, fail, heap};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use libtoren::{CopyStart, Deadline, Error, Notification, window};
 use linux_image::PAGE;
 use toren_linux::{
-    Bases, Clock, Exception, Host, HostError, Network, Outcome, Registers, Source, Status,
+    Bases, Clock, Done, Exception, Host, HostError, Network, Outcome, Registers, Source, Status,
+    quick_memory,
 };
 
 /// What a process can have (docs/ABI.md, `thread_create`).
@@ -63,6 +66,7 @@ pub struct Place {
     state: AtomicU32,
     /// The thread runs the program, or is about to.
     in_program: AtomicBool,
+    pub desk: Desk,
 }
 
 // SAFETY: a free place belongs to whoever holds the lock, one that is taken to its thread.
@@ -73,8 +77,16 @@ pub static PLACES: [Place; THREADS] = [const {
         jump: UnsafeCell::new([0; 2]),
         state: AtomicU32::new(FREE),
         in_program: AtomicBool::new(false),
+        desk: Desk::new(),
     }
 }; THREADS];
+
+/// No place from here on ever had a thread.
+static USED: AtomicUsize = AtomicUsize::new(0);
+
+pub fn places_used() -> usize {
+    USED.load(Ordering::SeqCst)
+}
 
 /// What the others have to know about a thread. All of it is behind the lock.
 #[derive(Clone, Copy)]
@@ -144,6 +156,7 @@ impl Threads {
                 has_stack,
                 ..NOBODY
             };
+            PLACES[i].desk.clear();
             if i == self.current {
                 known.wake = Some(new_notification()?);
             } else {
@@ -400,6 +413,7 @@ const _: () = assert!(size_of::<Area>().is_multiple_of(16) && align_of::<Area>()
 /// # Safety
 /// Nothing else uses `area`, which belongs to `place`.
 unsafe fn prepare(area: *mut Area, place: usize, registers: Registers, bases: Bases) {
+    USED.fetch_max(place + 1, Ordering::SeqCst);
     // SAFETY: from the contract. The memory is mapped, and its first use is here.
     unsafe {
         area.write(Area::EMPTY);
@@ -522,10 +536,18 @@ fn leave(mut runtime: Guard, place: usize) -> ! {
 
 /// The thread in `place` has left the program. Returns when it can go on.
 pub fn answer(place: usize, registers: &mut Registers, mut event: Event) {
+    let is_interrupted = matches!(event, Event::Interrupt);
+    let mut quick = None;
+    if let Event::Syscall = event {
+        quick = quick_memory(registers);
+        if quick.is_some() && answer_quickly(place, registers, &mut event) {
+            return;
+        }
+    }
     PLACES[place].in_program.store(false, Ordering::Release);
     let mut runtime = take(place);
     let key = runtime.host.threads.known[place].key;
-    if let Event::Interrupt = event {
+    if is_interrupted {
         runtime.host.threads.known[place].asked = NEVER;
     }
     runtime.look();
@@ -572,6 +594,10 @@ pub fn answer(place: usize, registers: &mut Registers, mut event: Event) {
     if core::mem::take(&mut runtime.host.must_wipe) {
         runtime = wipe_stacks(runtime, place);
     }
+    if let Some(addresses) = quick {
+        // SAFETY: this thread has the place and the lock.
+        unsafe { PLACES[place].desk.learn(&runtime.process, addresses) };
+    }
     registers.rflags &= !SINGLE_STEP;
     let yields = core::mem::take(&mut runtime.host.yields);
     runtime.go(place);
@@ -579,6 +605,30 @@ pub fn answer(place: usize, registers: &mut Registers, mut event: Event) {
     if yields {
         let _ = libtoren::yield_now();
     }
+}
+
+/// Make the call without the lock, if that can be. Returns whether the thread can go on in the program, where the others see it
+/// all the time. Otherwise `event` is what is left to do with the lock.
+fn answer_quickly(place: usize, registers: &mut Registers, event: &mut Event) -> bool {
+    let desk = &PLACES[place].desk;
+    // SAFETY: this thread has the place, and comes from the program.
+    let Some(done) = (unsafe { desk.answer(registers) }) else {
+        return false;
+    };
+    match done {
+        Done::Nothing => {}
+        // One that has come since the call began: whoever sent it may have seen the old mask.
+        Done::Mask if desk.has_signal() => {
+            *event = Event::Interrupt;
+            return false;
+        }
+        Done::Mask => {}
+        Done::Yield => {
+            let _ = libtoren::yield_now();
+        }
+    }
+    registers.rflags &= !SINGLE_STEP;
+    true
 }
 
 /// The program goes on as one that is not trusted with what the runtime did for it before. So nothing of that stays on the
@@ -722,6 +772,8 @@ impl Runtime {
 
     /// The thread in `place` goes on in the program when the lock is given back.
     fn go(&mut self, place: usize) {
+        // SAFETY: the thread in `place` calls this, with the lock.
+        unsafe { PLACES[place].desk.keep(&self.process, self.host.clock()) };
         PLACES[place].in_program.store(true, Ordering::Release);
         self.wake_others();
     }
@@ -780,6 +832,7 @@ impl Runtime {
             }
             used = place + 1;
             if PLACES[place].in_program.load(Ordering::Relaxed) {
+                PLACES[place].desk.say_signal(self.process.has_signal(key));
                 let time = if self.process.must_stop(key) {
                     0
                 } else if polls && (asked == NEVER || asked <= now) {
