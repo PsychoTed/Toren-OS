@@ -283,9 +283,11 @@ test-packages:
 
 # `updater` that trusts the key in the file TEST_UPDATE_KEY too, for the case `update-file` (tests/run.sh), as the file TEST_UPDATER.
 # And `update-check`, which also trusts the notice key TEST_NOTICE_KEY, for the case `usb-net`, as the file TEST_UPDATE_CHECK.
+# And `tfs-server` with a higher security version, for `update-file`, as the file TEST_FILES.
 test-updater:
 	TOREN_UPDATE_TEST_KEY="$(abspath $(TEST_UPDATE_KEY))" TOREN_NOTICE_TEST_KEY="$(abspath $(TEST_NOTICE_KEY))" RUSTFLAGS='$(USER_RUSTFLAGS)' cargo build --locked --manifest-path user/Cargo.toml --release --target $(USER_TARGET) --target-dir build/test-updater -p updater --features test-key
 	$(if $(TEST_UPDATER),cp build/test-updater/$(USER_TARGET)/release/updater "$(TEST_UPDATER)")
+	$(if $(TEST_FILES),RUSTFLAGS='$(SSE_RUSTFLAGS)' cargo build --locked --manifest-path user/Cargo.toml --release --target $(SSE_TARGET) --target-dir build/test-updater -p tfs-server --features test-security && cp build/test-updater/$(SSE_TARGET)/release/tfs-server "$(TEST_FILES)")
 	$(if $(TEST_UPDATE_CHECK),cp build/test-updater/$(USER_TARGET)/release/update-check "$(TEST_UPDATE_CHECK)")
 
 SIGN_UPDATE := tools/sign-update/target/release/sign-update

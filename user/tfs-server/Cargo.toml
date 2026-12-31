@@ -5,6 +5,10 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
 
+[features]
+# For the QEMU case `update-file`: a security version that is one higher.
+test-security = []
+
 [dependencies]
 libtoren = { path = "../libtoren" }
 sha2 = { version = "0.11", default-features = false }

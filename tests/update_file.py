@@ -2,12 +2,12 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 """A running Toren installs a signed update file from a USB stick (ADR-0058 step 3), and nothing else.
 
-    update_file.py <directory for its files> <TEST_UPDATER> <NEXT_UPDATER> <NEXT_CHECK> <TEST_SHELL> <signing tool>
+    update_file.py <directory for its files> <TEST_UPDATER> <NEXT_UPDATER> <NEXT_CHECK> <TEST_SHELL> <TEST_FILES> <signing tool>
         <test key> <other key> <secret notice key> <QEMU and its options...>
 
 Every boot is one from an installed disk, whose `updater` trusts the test key (`make test-updater`). The update that it
 installs changes the key: the `updater` in it trusts the other one, and its `update-check` a notice key and the server in
-tests/http_answer.py, for `update get`. The last boot has the `updater` that is released. Every key goes through a USB keyboard, the only one there is. The keys
+tests/http_answer.py, for `update get`. Then a boot has the `updater` that is released, and a `tfs-server` of a later security version (TEST_FILES). In the last one the user has gone back. Every key goes through a USB keyboard, the only one there is. The keys
 are made for this run (tests/run.sh), with the passphrase in `PASSPHRASE`. Exit status 0 if all is well.
 """
 import os
@@ -257,8 +257,8 @@ def check(what, right):
 
 
 def main():
-    out, updater, next_updater, next_check, shell, tool, key, other_key, secret = (Path(a) for a in sys.argv[1:10])
-    qemu = sys.argv[10:]
+    out, updater, next_updater, next_check, shell, later_files, tool, key, other_key, secret = (Path(a) for a in sys.argv[1:11])
+    qemu = sys.argv[11:]
     files = Files(out, updater, {"updater": next_updater, "update-check": next_check, "shell": shell}, tool, key, other_key, secret)
     disk = str(out / "disk.raw")
     gpt_disk.slots(disk, "build/selector.sparse", str(files.first))
@@ -276,6 +276,7 @@ def main():
         for stick in SIGNATURES:
             pc.refuse(stick, rb"the file is not signed with a key")
         pc.refuse("older", rb"the file has an older version")
+        pc.wait(rb"the lowest security version for updates is now 1", 0, 120)
         pc.refuse("cut", rb"the file is damaged or cut off")
         pc.plug("small")
         pc.refuse("whole", rb"more than one file named toren\.update")
@@ -335,13 +336,23 @@ def main():
         pc.wait(rb"updater: the file is damaged or cut off", start, 60)
         check("a changed one is refused", b"to install it" not in pc.text()[start:])
 
-    files.put(disk, "updater", Path("user/target/x86_64-unknown-none/release/updater"), f"@@{slot_at(disk, SLOT_B)}")
+    slot = f"@@{slot_at(disk, SLOT_B)}"
+    files.put(disk, "updater", Path("user/target/x86_64-unknown-none/release/updater"), slot)
+    files.put(disk, "tfs-server", later_files, slot)
     with Machine(out, "released", qemu, disk, files) as pc:
         start = pc.type("cat /a.txt")
         pc.wait(rb"\nkept\n", start, 30)
         pc.refuse("small", rb"the file is not signed with a key")
         pc.refuse("other-key", rb"the file is not signed with a key")
         check("a released updater does not trust the test keys", menu(disk) == "b trial")
+        pc.wait(rb"the lowest security version for updates is now 2", 0, 120)
+
+    # As if the user started the previous version from the menu: it is not what decides any more.
+    files.put(disk, "updater", next_updater, slot)
+    files.put(disk, "tfs-server", Path("user/target/x86_64-unknown-linux-musl/release/tfs-server"), slot)
+    with Machine(out, "back", qemu, disk, files) as pc:
+        pc.refuse("other-key", rb"security")
+        check("a version with a hole that a later one closed is not installed", menu(disk) == "b trial")
     return 0
 
 

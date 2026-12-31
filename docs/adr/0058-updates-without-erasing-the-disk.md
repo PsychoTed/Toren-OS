@@ -254,7 +254,7 @@ file in a browser. The switch in Settings says so.
 **For later:** test versions on a channel of their own, so that fixes can be tried before they are released (John, 2026-12-30). The notice
 names its channel, and `release` is the only one there is.
 
-**To be done first:** the lowest security version on the encrypted disk (step 3 below). With the network, holes in old versions matter more.
+**Done first:** the lowest security version on the encrypted disk (step 3 below). With the network, holes in old versions matter more.
 
 ## Order
 
@@ -284,8 +284,8 @@ names its channel, and `release` is the only one there is.
    - The whole file is read into memory first, and `updater` gets only that memory. So the stick cannot change it between check and write, and the
      program that decides never talks to a USB device. It costs about 60 MB of memory while it runs.
    - While the running version is on trial nothing is written, since the other slot holds the only version that is known to work.
-   - *Not built:* the lowest security version is only compared with the running version's, not yet kept on the encrypted disk. It
-     matters when a user goes back to the previous version and installs from there, and has to be there before the number is first raised.
+   - The lowest security version is on the encrypted disk since 2026-12-31: the highest one that has worked for a minute. `updater` asks for it. "Update Toren OS" from
+     a stick does not check it yet, since the disk is locked there. That matters first with verified boot.
    - John's public key is in the source since 2026-12-30 (`user/updater/keys`). An update can bring another key; the QEMU case `update-file` proves it.
 4. **The network** (section 8). *Decided 2026-12-27, not built.* What it waited for is there since 2026-12-30: John's key, the desktop's new look and the Wi-Fi menu.
 5. **Verified boot, and return after failed starts without a key press** (0.8).

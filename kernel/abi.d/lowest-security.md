@@ -1,0 +1,1 @@
+The kernel gives `updater` a sender `lowest-security` to the file service (badge 2 on `tfs-apps`), and raises bit 63 in the file service's notification `works` when a system that was started from its own disk has run for a minute (ADR-0058).

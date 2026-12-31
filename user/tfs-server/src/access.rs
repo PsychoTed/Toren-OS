@@ -51,6 +51,8 @@ pub const UNLINKED_ROOT: &[u8] = b"/config/unlinked";
 /// server itself uses this directory.
 pub const KEYS_ROOT: &[u8] = b"/config/keys";
 pub const SECRETS_KEY: &[u8] = b"/config/keys/secrets";
+/// The lowest security version for updates (`lowest.rs`).
+pub const LOWEST_SECURITY: &[u8] = b"/config/keys/lowest-security";
 
 /// Every protected directory, for checks that only ask "protected or not" (`OPEN`, `CREATE`
 /// and `GRANT` below a folder never reach any of them).
@@ -124,8 +126,12 @@ pub enum Access {
     Apps,
     /// `tfs-apps` with [`PACKAGES_BADGE`]: the package service, which gets [`INSTALLED_ROOT`] to change.
     Packages,
+    /// `tfs-apps` with [`UPDATES_BADGE`]: `updater`, which gets one number (`lowest.rs`) and no file.
+    Updates,
 }
 
+/// The kernel gives it to `updater` alone (`kernel/src/fs.rs`).
+pub const UPDATES_BADGE: u64 = 2;
 /// The kernel gives it to the package service alone (`kernel/src/fs.rs`).
 pub const PACKAGES_BADGE: u64 = 1;
 
@@ -134,6 +140,7 @@ impl Access {
     pub fn of(self, badge: u64) -> Self {
         match (self, badge) {
             (Access::Apps, PACKAGES_BADGE) => Access::Packages,
+            (Access::Apps, UPDATES_BADGE) => Access::Updates,
             _ => self,
         }
     }
@@ -326,7 +333,7 @@ pub fn check_open_tree(access: Access, op: u32, path: &[u8]) -> Result<(), u32> 
         Access::General => true,
         Access::Apps => check_apps(op, path).unwrap_or(false),
         Access::Packages => op == TREE && is_installed_root(path),
-        Access::Settings | Access::Powerbox | Access::Secrets => false,
+        Access::Settings | Access::Powerbox | Access::Secrets | Access::Updates => false,
     };
     if allowed { Ok(()) } else { Err(ERR_DENIED) }
 }
@@ -340,6 +347,9 @@ pub fn check(access: Access, op: u32, paths: &[&[u8]]) -> Result<(), u32> {
             [path] if check_apps(op, path) == Some(true) => Ok(()),
             _ => Err(ERR_DENIED),
         };
+    }
+    if access == Access::Updates {
+        return Err(ERR_DENIED);
     }
     if access == Access::Packages {
         // It is not there before the first app. All else goes through the tree.
@@ -373,7 +383,8 @@ pub fn check(access: Access, op: u32, paths: &[&[u8]]) -> Result<(), u32> {
             // A secret is for its one service, and that service has no other business here.
             (Access::Secrets, Place::Secret) => true,
             (Access::Secrets, Place::Above) => op == MKDIR,
-            (_, Place::Secret) | (Access::Secrets | Access::Apps | Access::Packages, _) => false,
+            (_, Place::Secret)
+            | (Access::Secrets | Access::Apps | Access::Packages | Access::Updates, _) => false,
         };
     }
     // The disk list is not these services' business.
