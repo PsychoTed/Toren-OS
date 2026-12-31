@@ -207,4 +207,22 @@ done-disk = The disk is changed
 done-disk-hint = You can go on with a disk, or install Toren. Otherwise take out the USB stick and restart the computer.
 more-disks = To the disks
 failed-disk = The disk was not changed as planned
-failed-disk-hint = What had been changed by then stays. What the plan did not touch is still there. This is what the installer says:
+failed-disk-hint = What had been changed by then stays. What the plan did not touch is still there. The reason:
+
+# The window that changes disks while Toren runs (apps/disks).
+disks-title = Disks
+no-way-here = Disks cannot be changed now
+no-disk-here = Toren found no disk that it can show here.
+no-answer-here = The disks do not answer. Another window may be changing them: close it, and open this one again. If you started the computer to install Toren, use the window for that.
+disks-hint = Choose a line, and what to do with it. Nothing is done before you allow it.
+damaged-hint = The two copies of the partition table are not the same, as after a power cut during a change. If that was it, Toren can make them the same again: the partitions are then the ones shown here, or the ones that were planned.
+repair = Repair the partition table
+runs = Toren runs from it
+runs-from = Toren runs from this, so it cannot be changed here.
+check-disks = This is what happens on { $disk }. What is erased cannot be brought back.
+check-keys = The button does nothing to the disk yet: the desktop shows you the same list, and you allow it there.
+asks = Allow the change
+asks-keys = Press Ctrl+Alt+Del
+asks-hint = The desktop shows what will happen, and a code. Read it, type the code, and press Enter. Only then is the disk changed. No program can see that view or press its buttons. If the list there is not what you wanted, press Esc, and nothing happens.
+not-allowed = The change was not allowed, so nothing was written.
+done-disks-hint = The disk is ready to use. Other programs may show it only after a restart.

@@ -56,25 +56,69 @@ def read(kernel):
     return names, frames, calls
 
 
+def groups(calls):
+    """The functions, each with those that it can come back to through its own calls (Tarjan's algorithm). What a group calls
+    comes before it."""
+    order, low, waiting, on, found = {}, {}, [], set(), []
+
+    def visit(at):
+        order[at] = low[at] = len(order)
+        waiting.append(at)
+        on.add(at)
+        for to in calls[at]:
+            if to not in order:
+                visit(to)
+                low[at] = min(low[at], low[to])
+            elif to in on:
+                low[at] = min(low[at], order[to])
+        if low[at] == order[at]:
+            first = waiting.index(at)
+            found.append(waiting[first:])
+            on.difference_update(waiting[first:])
+            del waiting[first:]
+
+    for at in calls:
+        if at not in order:
+            visit(at)
+    return found
+
+
+def deepest(frames, calls):
+    """address -> (bytes, chain) of the deepest chain of calls that begins there and has no function twice."""
+    known = {}
+    for group in groups(calls):
+        inside = set(group)
+        # What each needs with everything below that is not in the group.
+        ends = {}
+        for at in group:
+            size, chain = max((known[to] for to in calls[at] if to not in inside), default=(0, ()))
+            ends[at] = (frames[at] + size, (at, *chain))
+
+        def walk(at, above):
+            """All ways through the group. They are few: one cycle, of what is dropped with what."""
+            best = ends[at]
+            for to in calls[at]:
+                if to in inside and to not in above:
+                    size, chain = walk(to, above | {to})
+                    best = max(best, (frames[at] + size, (at, *chain)))
+            return best
+
+        known.update({at: walk(at, frozenset({at})) for at in group})
+    return known
+
+
 def main(args):
     if len(args) not in (1, 2) or args[1:] not in ([], ["--show"]):
         sys.exit(__doc__)
     sys.setrecursionlimit(20000)
     names, frames, calls = read(args[0])
-    known = {}
-
-    def deepest(at, above):
-        if at not in known:
-            below = [deepest(to, above | {to}) for to in calls[at]
-                     if to in frames and to not in above and not NOT_COUNTED.search(names[to])]
-            size, chain = max(below, default=(0, ()))
-            known[at] = (frames[at] + size, (at, *chain))
-        return known[at]
-
+    calls = {at: sorted(to for to in below if to in frames and to != at and not NOT_COUNTED.search(names[to]))
+             for at, below in calls.items()}
     starts = [at for at, name in names.items() if name == SYSCALL or THREAD.match(name)]
     if not any(names[at] == SYSCALL for at in starts) or len(starts) < 2:
         sys.exit(f"{args[0]}: `{SYSCALL}` or the threads' closures not found, so nothing can be said about it")
-    size, chain = max(deepest(at, frozenset({at})) for at in starts)
+    known = deepest(frames, calls)
+    size, chain = max(known[at] for at in starts)
     # A chain this short means that the rules above no longer fit what objdump prints.
     if len(chain) < 5:
         sys.exit(f"{args[0]}: the deepest chain has only {len(chain)} calls, so the measurement is broken")

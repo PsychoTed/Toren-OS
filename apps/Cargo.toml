@@ -5,6 +5,7 @@
 members = [
     "toren-app",
     "calculator",
+    "disks",
     "echo-grid",
     "event-viewer",
     "files",

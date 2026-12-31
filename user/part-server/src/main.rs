@@ -20,6 +20,8 @@
 //!   mode, with `boot=`);
 //! * `block-conf`: RECEIVE, some of the settings in `toren/boot.conf`, for `settings-server` (only in `serve` mode, with
 //!   `boot=`);
+//! * `block-manage`: RECEIVE, single partitions of the disk that Toren runs from, for the disk manager's engine (only in
+//!   `serve` mode, ADR-0078);
 //! * `found`: SEND, the notification with which this server says what is on the disk, before it
 //!   serves (`serve::FOUND_LOOKED` and the others; not in the installer's boots). The kernel starts
 //!   one server for each disk until it has found the one to use, and lets go of the others;
@@ -71,8 +73,8 @@ mod serve;
 mod target {
     use crate::disk_protocol::{
         self as dp, ATTACH, FLAG_AUTO_FORMAT, FLAG_FAILED, FLAG_FLUSH, FLAG_READ_ONLY,
-        FLAG_TABLE_WRITES, FLUSH, INFO, INFO_BYTES, MODEL, NAME, READ, SLOT_SCRATCH, WINDOW_BYTES,
-        WINDOW_PAGES, WRITE,
+        FLAG_TABLE_WRITES, FLUSH, INFO, INFO_BYTES, MODEL, NAME, PROOF, PROOF_BYTES, READ,
+        SLOT_SCRATCH, WINDOW_BYTES, WINDOW_PAGES, WRITE,
     };
     use crate::protocol::ERR_IO;
     use crate::serve::{Boot, Mode, Others};
@@ -102,6 +104,7 @@ mod target {
             "serve" => Mode::Serve,
             "install" => Mode::Install,
             "update" => Mode::Update,
+            "manage" => Mode::Manage,
             _ => {
                 report(format_args!("part-server: FAIL unknown mode\n"));
                 return 1;
@@ -119,6 +122,7 @@ mod target {
             fat: start.capability("block-fat").map(Endpoint),
             slot: start.capability("block-slot").map(Endpoint),
             conf: start.capability("block-conf").map(Endpoint),
+            manage: start.capability("block-manage").map(Endpoint),
         };
         let boot = partition
             .zip(start.capability("boot"))
@@ -138,7 +142,9 @@ mod target {
         // Which of the two the driver enforces (docs/STORAGE_DRIVERS.md "Partition layer").
         let table = match device.flags {
             f if f & FLAG_READ_ONLY != 0 => "read-only disk",
-            f if f & FLAG_TABLE_WRITES == 0 => "locked, written only from the install boot",
+            f if f & FLAG_TABLE_WRITES == 0 => {
+                "locked, written only from the install boot or by the disk manager"
+            }
             _ if mode == Mode::Install => "writable (install boot)",
             _ if mode == Mode::Update => "writable (update boot, to convert an older layout)",
             _ => "writable (virtual test disk)",
@@ -190,6 +196,8 @@ mod target {
         name_len: usize,
         /// After an error from the driver (or the driver's end) nothing is sent any more.
         failed: bool,
+        /// The table key, during a change that the disk manager makes.
+        key: Option<OwnedHandle>,
         /// Keeps the scratch window alive.
         _scratch: OwnedHandle,
     }
@@ -224,6 +232,7 @@ mod target {
                 name: [0; NAME],
                 name_len: 0,
                 failed: false,
+                key: None,
                 _scratch: memory,
             };
             let mut info = [0u8; INFO_BYTES];
@@ -266,12 +275,17 @@ mod target {
             let (Ok(count), Ok(offset)) = (u32::try_from(count), u32::try_from(offset)) else {
                 return Err("request too large");
             };
+            // The key opens nothing but the table: only what this server itself writes goes that way.
+            let endpoint = match &self.key {
+                Some(key) if op == WRITE && slot == SLOT_SCRATCH => &Endpoint(key.handle()),
+                _ => &self.endpoint,
+            };
             let mut payload = [0u8; 20];
             payload[..8].copy_from_slice(&sector.to_le_bytes());
             payload[8..12].copy_from_slice(&count.to_le_bytes());
             payload[12..16].copy_from_slice(&slot.to_le_bytes());
             payload[16..20].copy_from_slice(&offset.to_le_bytes());
-            call(&self.endpoint, op, &payload, None, &mut []).map_err(|code| {
+            call(endpoint, op, &payload, None, &mut []).map_err(|code| {
                 self.failed = true;
                 match code {
                     ERR_IO => "the disk driver reports a device error",
@@ -359,6 +373,33 @@ mod target {
                 "the disk driver could not flush"
             })?;
             Ok(())
+        }
+        fn unlock_table(&mut self, key: Handle) -> bool {
+            let key = OwnedHandle::from_received(key);
+            // Another disk's key would write this disk's table there. The driver shows what is in the window of the disk
+            // that the key opens: only this server knows the number.
+            let mut number = [0u8; PROOF_BYTES];
+            if libtoren::random_fill(&mut number).is_err() {
+                return false;
+            }
+            // SAFETY: the scratch window is mapped and larger.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    number.as_ptr(),
+                    libtoren::window(SCRATCH_VA) as *mut u8,
+                    PROOF_BYTES,
+                )
+            };
+            let mut shown = [0u8; PROOF_BYTES];
+            let told = call(&Endpoint(key.handle()), PROOF, &[], None, &mut shown);
+            let fits = told == Ok(PROOF_BYTES) && shown == number;
+            if fits {
+                self.key = Some(key);
+            }
+            fits
+        }
+        fn lock_table(&mut self) {
+            self.key = None;
         }
         fn read_buf(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), &'static str> {
             let count = self.scratch_count(sector, buf.len())?;

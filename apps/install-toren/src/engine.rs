@@ -183,7 +183,7 @@ fn run(shared: &Shared, job: Job) -> Option<Answer> {
         Request::Disk(_) => Answer::Disk(Disk::decode(&bytes).ok()?),
         Request::Secrets => Answer::Secrets(Secrets::decode(&bytes).ok()?),
         Request::Start(_) | Request::Finish { .. } => Answer::Begun(Refusal::decode(&bytes).ok()?),
-        Request::State => Answer::State(State::decode(&bytes).ok()?),
+        Request::State | Request::Cancel => Answer::State(State::decode(&bytes).ok()?),
         Request::Restart => Answer::Restarts(Refusal::decode(&bytes).ok()? == Refusal::None),
     })
 }

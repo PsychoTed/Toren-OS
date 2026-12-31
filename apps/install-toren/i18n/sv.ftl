@@ -207,4 +207,22 @@ done-disk = Disken är ändrad
 done-disk-hint = Du kan fortsätta med en disk, eller installera Toren. Ta annars ut USB-stickan och starta om.
 more-disks = Till diskarna
 failed-disk = Disken ändrades inte som planerat
-failed-disk-hint = Det som hann ändras är ändrat. Det som planen inte rörde finns kvar. Så här säger installeraren:
+failed-disk-hint = Det som hann ändras är ändrat. Det som planen inte rörde finns kvar. Orsaken:
+
+# The window that changes disks while Toren runs (apps/disks).
+disks-title = Diskar
+no-way-here = Diskarna kan inte ändras nu
+no-disk-here = Toren hittade ingen disk som den kan visa här.
+no-answer-here = Diskarna svarar inte. Kanske ändras de av ett annat fönster: stäng det och öppna det här igen. Om du startade datorn för att installera Toren använder du fönstret för det.
+disks-hint = Välj en rad och vad du vill göra med den. Inget görs innan du tillåter det.
+damaged-hint = De två kopiorna av partitionstabellen är inte lika, som efter ett strömavbrott mitt i en ändring. Om det var så kan Toren göra dem lika igen: partitionerna är då de som visas här, eller de som var planerade.
+repair = Reparera partitionstabellen
+runs = Toren körs härifrån
+runs-from = Toren körs härifrån, så det kan inte ändras här.
+check-disks = Det här händer på { $disk }. Det som raderas går inte att få tillbaka.
+check-keys = Knappen gör inget med disken än: skrivbordet visar samma lista, och du tillåter ändringen där.
+asks = Tillåt ändringen
+asks-keys = Tryck på Ctrl+Alt+Del
+asks-hint = Skrivbordet visar vad som ska hända och en kod. Läs, skriv koden och tryck på Enter. Först då ändras disken. Inget program kan se den vyn eller trycka på dess knappar. Om listan där inte är det du ville: tryck på Esc, så händer inget.
+not-allowed = Ändringen tilläts inte, så inget skrevs.
+done-disks-hint = Disken är klar att använda. Andra program visar den kanske först efter en omstart.

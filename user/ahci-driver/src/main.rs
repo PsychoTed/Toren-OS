@@ -14,7 +14,7 @@
 //!
 //! Modes (the startup arguments): `serve` serves every ATA disk over the
 //! endpoint `disk` (`../disk-serve.rs`), each to a client of its own, and
-//! tells the kernel through the notification `disks` how many there are; it
+//! tells the kernel through the notification `found-disks` how many there are; it
 //! never writes on its own. `selftest` and
 //! `selftest-abort` are the QEMU driver tests and only write to a disk whose
 //! first sector carries the test marker.
@@ -559,7 +559,7 @@ mod target {
                     device,
                     start.args(),
                     start.capability("disk"),
-                    start.capability("disks").map(Notification),
+                    start.capability("found-disks").map(Notification),
                 )
             }) {
             Ok(Mode::Selftest | Mode::Serve | Mode::Install) => 0,

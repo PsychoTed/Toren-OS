@@ -19,7 +19,8 @@
 use crate::disk_protocol::{
     self as protocol, ATTACH, ERR_BUSY, ERR_DENIED, ERR_IO, ERR_MALFORMED, ERR_READ_ONLY, FAILURE,
     FLAG_AUTO_FORMAT, FLAG_FAILED, FLAG_FLUSH, FLAG_READ_ONLY, FLAG_TABLE_WRITES, FLUSH, INFO,
-    INFO_BYTES, MODEL, NAME, OK, READ, SLOTS, WINDOW_BYTES, WINDOW_PAGES, WRITE, touches_table,
+    INFO_BYTES, MODEL, NAME, OK, PROOF, PROOF_BYTES, READ, SLOT_SCRATCH, SLOTS, TABLE_KEY,
+    WINDOW_BYTES, WINDOW_PAGES, WRITE, touches_table,
 };
 use crate::target::report;
 use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE, u32_at, u64_at};
@@ -182,10 +183,10 @@ pub fn serve<D: Disk>(
             _ => None,
         };
         // 1 is the first disk; 0, no badge, is the first too.
-        let index = token
-            .badge()
-            .ok()
-            .and_then(|badge| usize::try_from(badge.saturating_sub(1)).ok());
+        let badge = token.badge().ok();
+        let has_key = badge.is_some_and(|badge| badge & TABLE_KEY != 0);
+        let index =
+            badge.and_then(|badge| usize::try_from((badge & !TABLE_KEY).saturating_sub(1)).ok());
         let chosen = index.and_then(|index| Some((disks.get_mut(index)?, states.get_mut(index)?)));
         let capacity = token.capacity().max(HEADER_SIZE);
         let out = &mut reply[HEADER_SIZE..capacity];
@@ -194,10 +195,13 @@ pub fn serve<D: Disk>(
                 attach(state, window.take(), &payload[..len])
             }
             (Some((disk, state)), Some((INFO, _, 0))) if window.is_none() => {
-                info(disk, state, out, name)
+                info(disk, state, has_key, out, name)
             }
             (Some((disk, state)), Some((op @ (READ | WRITE), payload, 20))) if window.is_none() => {
-                transfer(disk, state, op, &payload, name)
+                transfer(disk, state, op, &payload, has_key, name)
+            }
+            (Some((_, state)), Some((PROOF, _, 0))) if window.is_none() && has_key => {
+                proof(state, out)
             }
             (Some((disk, state)), Some((FLUSH, _, 0))) if window.is_none() => {
                 if state.failed {
@@ -236,7 +240,13 @@ pub fn serve<D: Disk>(
 }
 
 /// `INFO`: the disk's size, sector size, flags, model and the driver's name.
-fn info(disk: &impl Disk, state: &State, out: &mut [u8], name: &str) -> Result<usize, u32> {
+fn info(
+    disk: &impl Disk,
+    state: &State,
+    has_key: bool,
+    out: &mut [u8],
+    name: &str,
+) -> Result<usize, u32> {
     if out.len() < INFO_BYTES {
         return Err(ERR_MALFORMED);
     }
@@ -253,7 +263,7 @@ fn info(disk: &impl Disk, state: &State, out: &mut [u8], name: &str) -> Result<u
     if state.failed {
         flags |= FLAG_FAILED;
     }
-    if state.table_writes {
+    if state.table_writes || has_key {
         flags |= FLAG_TABLE_WRITES;
     }
     let out = &mut out[..INFO_BYTES];
@@ -301,12 +311,26 @@ fn attach(state: &mut State, window: Option<Handle>, payload: &[u8]) -> Result<u
     Ok(0)
 }
 
+/// `PROOF`: the start of the partition server's own window.
+fn proof(state: &State, out: &mut [u8]) -> Result<usize, u32> {
+    let out = out.get_mut(..PROOF_BYTES).ok_or(ERR_MALFORMED)?;
+    if !state.attached[SLOT_SCRATCH as usize] {
+        return Err(ERR_BUSY);
+    }
+    let from = window_address(state, SLOT_SCRATCH.into()) as *const u8;
+    // SAFETY: the slot's window is mapped (`attached`) and larger. Its owner can write in it meanwhile, which only spoils
+    // its own proof.
+    unsafe { core::ptr::copy_nonoverlapping(from, out.as_mut_ptr(), PROOF_BYTES) };
+    Ok(PROOF_BYTES)
+}
+
 /// `READ` and `WRITE`: `u64 sector`, `u32 count`, `u32 slot`, `u32 window_offset`.
 fn transfer(
     disk: &mut impl Disk,
     state: &mut State,
     op: u32,
     payload: &[u8; 20],
+    has_key: bool,
     name: &str,
 ) -> Result<usize, u32> {
     let (Some(sector), Some(count), Some(slot), Some(offset)) = (
@@ -330,11 +354,12 @@ fn transfer(
     }
     if op == WRITE
         && !state.table_writes
+        && !has_key
         && touches_table(size, disk.sectors(), sector, u64::from(count))
     {
         report(format_args!(
             "{name}: WARNING write to sector {sector} ({count} sectors) refused: the \
-             partition table areas are written only from the install boot\n"
+             partition table areas are written only with their key, or from the install boot\n"
         ));
         return Err(ERR_DENIED);
     }

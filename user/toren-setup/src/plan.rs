@@ -2,7 +2,7 @@
 //! What a disk will look like, while the person still chooses. Nothing here reaches a disk: at the end the
 //! [`Plan`] gives the changes for an [`crate::Order`].
 
-use crate::{Change, Disk, Format, Part, Range, Use};
+use crate::{Change, Disk, Format, Part, Range, Room, Use};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -40,6 +40,8 @@ pub enum Refused {
     Small,
     /// More changes than fit in one order.
     Many,
+    /// Toren runs from it.
+    Runs,
 }
 
 /// The changes to one disk.
@@ -47,10 +49,13 @@ pub enum Refused {
 pub struct Plan {
     pub disk: Disk,
     emptied: bool,
+    repaired: bool,
     deleted: Vec<u32>,
     formatted: Vec<(u32, Format, String)>,
     created: Vec<(Range, Format, String)>,
     toren: Option<Range>,
+    /// The most changes in the order.
+    most: usize,
 }
 
 impl Plan {
@@ -58,10 +63,20 @@ impl Plan {
         Self {
             disk,
             emptied: false,
+            repaired: false,
             deleted: Vec::new(),
             formatted: Vec::new(),
             created: Vec::new(),
             toren: None,
+            most: crate::CHANGES_MAX,
+        }
+    }
+
+    /// For the disk manager, where the person allows each change on a line of its own.
+    pub fn asked(disk: Disk) -> Self {
+        Self {
+            most: crate::ASKED_MAX,
+            ..Self::new(disk)
         }
     }
 
@@ -70,16 +85,47 @@ impl Plan {
         self.emptied || self.disk.editable && self.disk.listed()
     }
 
+    /// Toren runs from this disk, so it cannot be emptied.
+    pub fn runs(&self) -> bool {
+        self.disk.parts.iter().any(|part| part.runs)
+    }
+
     /// Back to what is there.
     pub fn undo_all(&mut self) {
-        let disk = core::mem::take(&mut self.disk);
-        *self = Self::new(disk);
+        let (disk, most) = (core::mem::take(&mut self.disk), self.most);
+        *self = Self {
+            most,
+            ..Self::new(disk)
+        };
     }
 
     /// Everything on the disk goes.
-    pub fn empty(&mut self) {
+    pub fn empty(&mut self) -> Result<(), Refused> {
+        if self.runs() {
+            return Err(Refused::Runs);
+        }
         self.undo_all();
         self.emptied = true;
+        Ok(())
+    }
+
+    /// The table's copies differ, or one of them is damaged. That can be made whole, if a change that was cut off did it.
+    pub fn damaged(&self) -> bool {
+        self.disk.room == Room::Damaged
+    }
+
+    /// Only the table is made whole.
+    pub fn repair(&mut self) -> Result<(), Refused> {
+        if !self.damaged() {
+            return Err(Refused::Item);
+        }
+        self.undo_all();
+        self.repaired = true;
+        Ok(())
+    }
+
+    pub fn repaired(&self) -> bool {
+        self.repaired
     }
 
     /// Something of what is on the disk goes.
@@ -90,7 +136,7 @@ impl Plan {
     }
 
     pub fn changed(&self) -> bool {
-        self.emptied || self.toren.is_some() || self.changes().next().is_some()
+        self.emptied || self.repaired || self.toren.is_some() || self.changes().next().is_some()
     }
 
     pub fn emptied(&self) -> bool {
@@ -127,7 +173,12 @@ impl Plan {
     /// For the order: first what takes away, then what makes.
     pub fn order(&self) -> Vec<Change> {
         let empty = self.emptied.then_some(Change::Empty);
-        empty.into_iter().chain(self.changes()).collect()
+        let repair = self.repaired.then_some(Change::Repair);
+        empty
+            .into_iter()
+            .chain(repair)
+            .chain(self.changes())
+            .collect()
     }
 
     fn per_mib(&self) -> u64 {
@@ -270,7 +321,7 @@ impl Plan {
     fn may_change(&self) -> Result<(), Refused> {
         if !self.editable() {
             Err(Refused::Table)
-        } else if self.changes().count() + 1 >= crate::CHANGES_MAX {
+        } else if self.changes().count() + usize::from(self.emptied) >= self.most {
             Err(Refused::Many)
         } else {
             Ok(())
@@ -349,6 +400,9 @@ impl Plan {
     fn number(&self, area: Range) -> Result<u32, Refused> {
         let mut parts = self.disk.parts.iter().filter(|part| part.area == area);
         let there = parts.next().filter(|_| !self.emptied);
+        if there.is_some_and(|part| part.runs) {
+            return Err(Refused::Runs);
+        }
         there
             .map(|part| part.number)
             .filter(|number| !self.deleted.contains(number))
