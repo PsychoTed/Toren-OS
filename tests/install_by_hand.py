@@ -190,7 +190,8 @@ class Machine:
         self.key("ret")
 
     def unlock(self):
-        self.wait(rb"Password: $", 150)
+        # Not at the end of the output: the USB driver may write lines after it (DOS-352).
+        self.wait(rb"\nPassword: ", 150)
         self.type(PASSWORD)
         self.wait(rb"Unlocked\.", 150)
         self.wait(PROMPT)
