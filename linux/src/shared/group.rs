@@ -602,8 +602,8 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             _ => None,
         });
         let arrived: BTreeSet<Pipe> = arrived.collect();
-        let states = self.states(process, changed.chain(read).collect(), &arrived);
-        let ahead = self.ahead(process, &states);
+        let mut states = self.states(process, changed.chain(read).collect(), &arrived);
+        let ahead = self.ahead(process, &mut states);
         let own = self.processes.get_mut(&process);
         let direct = own.map_or_else(Vec::new, |own| core::mem::take(&mut own.offered));
         let news = AnswerEnd {
@@ -654,10 +654,10 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
         states
     }
 
-    /// For [`AnswerEnd::ahead`]: a process that waits for a pipe reads it next. With so little in a pipe no writer waits
-    /// for room, so nobody can tell that the process says only later what it took. Only itself could, if it writes there
-    /// too: `epoll` tells of every change.
-    fn ahead(&mut self, process: u32, states: &[(Pipe, PipeState)]) -> Vec<(Pipe, Vec<u8>)> {
+    /// For [`AnswerEnd::ahead`]: a process that waits for a pipe reads it next. The bytes need no room in the pipe any more,
+    /// so no writer can tell that the process says only later what it took. Only itself could, if it writes there too:
+    /// `epoll` tells of every change.
+    fn ahead(&mut self, process: u32, states: &mut [(Pipe, PipeState)]) -> Vec<(Pipe, Vec<u8>)> {
         let own = self.processes.get(&process);
         let mut room = MAX_AHEAD;
         let mut ahead = Vec::new();
@@ -667,8 +667,9 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             if state.bytes > room || writes {
                 continue;
             }
-            if let Some(data) = self.pipes.plain_bytes(*pipe) {
+            if let Some(data) = self.pipes.send_ahead(*pipe) {
                 room = room.saturating_sub(data.len());
+                state.room = self.pipes.state(*pipe).room;
                 ahead.push((*pipe, data));
             }
         }

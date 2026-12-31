@@ -796,6 +796,39 @@ fn nonsense_in_the_memory() {
     }
 }
 
+/// DOS-334: what a reader got ahead and took needs no room, although the group hears of that only later.
+#[test]
+fn room_for_what_was_taken() {
+    let near = group();
+    let (mut reader, mut writer, pipe) = reader_and_writer(&near);
+    near.0.borrow_mut().never_busy(pipe);
+    let mut write = |len| writer.write(pipe, &vec![7; len], &mut Vec::new()).unwrap();
+    let mut buf = [0; 70_000];
+    // The reader waits, so the next bytes come ahead.
+    assert!(reader.read(pipe, &mut buf).unwrap().is_none());
+    reader.look(&[Source::PipeReadable(pipe)]);
+    reader.flush();
+    assert_eq!(write(100), Some(100));
+    assert_eq!(near.0.borrow_mut().woken(), [0]);
+    reader.woken();
+    assert!(reader.is_ready(Source::PipeReadable(pipe)));
+    assert_eq!(
+        reader.read(pipe, &mut buf[..47]).unwrap().unwrap().bytes,
+        47
+    );
+    reader.flush_visible();
+    // Without a word from the reader: all that Linux has room for.
+    assert_eq!(write(65536 - 53), Some(65536 - 53));
+    // There is an end to it: the 53 bytes that it has not taken yet need no room either.
+    while write(1).is_some() {}
+    assert_eq!(reader.state(pipe).bytes, 65536 + 53);
+    // The room does not grow with that.
+    for left in [65536, 53] {
+        assert_eq!(reader.read(pipe, &mut buf).unwrap().unwrap().bytes, left);
+    }
+    assert_eq!(write(70_000), Some(65536));
+}
+
 proptest! {
     /// One process writes and one reads, in the memory that they share, out of it, and on the way between. Nothing is lost,
     /// and nobody sleeps who could go on.
@@ -845,7 +878,11 @@ proptest! {
                     let ready = member.is_ready(source);
                     match source {
                         Source::PipeReadable(_) => prop_assert_eq!(ready, !there.is_empty()),
-                        Source::PipeWritable(_) => prop_assert_eq!(ready, there.len() + 4096 <= 65536),
+                        // What the reader got ahead needs no room, whether it took that already or not.
+                        Source::PipeWritable(_) => {
+                            prop_assert!(ready || there.len() + 4096 > 65536);
+                            prop_assert!(!ready || there.len() + 4096 <= 65536 + 1024);
+                        }
                         _ => prop_assert!(!ready),
                     }
                     member.flush();
@@ -915,9 +952,16 @@ proptest! {
         }
         near.0.borrow_mut().process_ended(1);
         reader.woken();
-        let mut buf = vec![0; 70_000];
-        let n = reader.read(pipe, &mut buf).unwrap().unwrap().bytes;
-        prop_assert_eq!(&buf[..n], &there.into_iter().collect::<Vec<_>>()[..]);
+        let (mut buf, mut rest) = (vec![0; 70_000], Vec::new());
+        // One read gives 64 KiB at most.
+        loop {
+            let n = reader.read(pipe, &mut buf).unwrap().unwrap().bytes;
+            rest.extend_from_slice(&buf[..n]);
+            if n == 0 {
+                break;
+            }
+        }
+        prop_assert!(rest == there.into_iter().collect::<Vec<_>>());
         near.0.borrow_mut().process_ended(0);
         prop_assert!(near.0.borrow().pipes_are_empty() && near.0.borrow().direct_is_empty());
     }

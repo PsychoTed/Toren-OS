@@ -45,6 +45,8 @@ struct Contents {
     data: VecDeque<u8>,
     /// How many bytes were read before those.
     read: u64,
+    /// So many of `data`, from the front, a reader has already, and says later that it took them. They need no room.
+    early: usize,
     beside: VecDeque<Beside>,
     /// The reader wants to know who wrote.
     named: bool,
@@ -84,6 +86,11 @@ fn changed(changes: &mut u64) {
 }
 
 impl Contents {
+    /// How many more bytes fit.
+    fn room(&self) -> usize {
+        CAPACITY.saturating_sub(self.data.len().saturating_sub(self.early))
+    }
+
     /// The longest message that fits now.
     fn message_room(&self) -> usize {
         let used = self.messages.iter().map(|m| m.data.len() + MESSAGE_COST);
@@ -202,12 +209,17 @@ impl PipeTable {
         [pipe.readers, pipe.writers] == held
     }
 
-    /// Everything that waits in the pipe, if it is only bytes.
-    pub fn plain_bytes(&mut self, pipe: Pipe) -> Option<Vec<u8>> {
+    /// Everything that waits in the pipe, if it is only bytes. The reader gets it now, so a writer finds room as if it had
+    /// read all of it.
+    pub fn send_ahead(&mut self, pipe: Pipe) -> Option<Vec<u8>> {
         let pipe = self.pipe(pipe);
         let is_plain = pipe.flow == Flow::Bytes && pipe.beside.is_empty() && !pipe.named;
         let is_there = !pipe.data.is_empty() && !pipe.shut_read;
-        (is_plain && is_there).then(|| pipe.data.iter().copied().collect())
+        if !is_plain || !is_there {
+            return None;
+        }
+        pipe.early = pipe.data.len();
+        Some(pipe.data.iter().copied().collect())
     }
 
     /// [`Pipes::write`], by the program `from`.
@@ -227,7 +239,7 @@ impl PipeTable {
         if pipe.readers == 0 || pipe.shut_read || pipe.shut_write {
             return Err(HostError::Broken);
         }
-        let n = data.len().min(CAPACITY - pipe.data.len());
+        let n = data.len().min(pipe.room());
         if n == 0 || (n < data.len() && data.len() <= WHOLE) {
             return Ok(None);
         }
@@ -290,6 +302,7 @@ impl PipeTable {
     pub fn lend(&mut self, pipe: Pipe) -> (Vec<u8>, u64, u64) {
         let pipe = self.pipe(pipe);
         let data = core::mem::take(&mut pipe.data).into();
+        pipe.early = 0;
         (data, pipe.reader_changes, pipe.writer_changes)
     }
 
@@ -331,7 +344,7 @@ impl Pipes for PipeTable {
         let (bytes, next, room) = match pipe.flow {
             Flow::Bytes => {
                 let bytes = pipe.data.len();
-                (bytes, (bytes > 0).then_some(bytes), CAPACITY - bytes)
+                (bytes, (bytes > 0).then_some(bytes), pipe.room())
             }
             Flow::Messages => {
                 let bytes = pipe.messages.iter().map(|message| message.data.len());
@@ -379,6 +392,7 @@ impl Pipes for PipeTable {
         received.bytes = n;
         received.end = pipe.data.is_empty();
         pipe.read += n as u64;
+        pipe.early = pipe.early.saturating_sub(n);
         for (to, from) in buf.iter_mut().zip(pipe.data.drain(..n)) {
             *to = from;
         }
