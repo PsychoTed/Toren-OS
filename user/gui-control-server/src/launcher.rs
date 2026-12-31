@@ -227,6 +227,11 @@ impl Menu {
     /// desktop components (ADR-0031 section 1).
     pub const BUTTON: Rect = Rect(8, TRUST_MARGIN, 40, ROW_HEIGHT);
 
+    /// Toren was started to be installed.
+    pub fn set_setup(&mut self) {
+        self.tree.set_setup();
+    }
+
     /// Another list of installed programs. Forgets a press, which was on what the menu showed then.
     pub fn set_apps(&mut self, apps: &'static List) {
         let same = |i| (apps.id(i), apps.name(i)) == (self.apps.id(i), self.apps.name(i));
@@ -1408,6 +1413,25 @@ mod tests {
         }
         list.sort();
         Box::leak(list)
+    }
+
+    #[test]
+    fn the_window_that_installs_is_in_the_menu_only_in_that_boot() {
+        let index = crate::apps::setup().unwrap();
+        let id = crate::apps::APPS[index as usize].id;
+        let has = |menu: &mut Menu| {
+            (0..menu.tree.group_count()).any(|group| {
+                menu.tree.point_group(group);
+                let rows = (0..menu.tree.row_count()).filter_map(|row| menu.tree.row_at(row));
+                rows.into_iter().any(
+                    |row| matches!(row, Row::Entry { target: Target::App(app), .. } if app == id),
+                )
+            })
+        };
+        let mut menu = Menu::new(true);
+        assert!(!has(&mut menu));
+        menu.set_setup();
+        assert!(has(&mut menu));
     }
 
     #[test]

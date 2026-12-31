@@ -67,6 +67,25 @@ pub fn look(block: Handle, empty: bool) -> Result<Space, &'static str> {
     })
 }
 
+impl Space {
+    /// As the window hears it.
+    pub fn shown(&self) -> toren_setup::Room {
+        use toren_setup::Room as Shown;
+        match self {
+            Space::Room(_) => Shown::Free,
+            Space::Finish => Shown::CutOff,
+            Space::Empty => Shown::Empty,
+            Space::None(why) => match *why {
+                SPACE_INSTALLED => Shown::Installed,
+                SPACE_NOT_INTACT => Shown::Damaged,
+                SPACE_FULL => Shown::Full,
+                SPACE_SMALL => Shown::Small,
+                _ => Shown::NoTable,
+            },
+        }
+    }
+}
+
 impl Room {
     /// What `install` without a code says about a disk with room.
     pub fn explain(&self, disk: &Disk, expected: &str) {
@@ -173,6 +192,19 @@ pub fn ask(
 }
 
 impl Place {
+    /// What the window's plan has: this part of a free space, on a disk with a partition table.
+    pub fn at(block: Handle, area: Range) -> Result<Self, &'static str> {
+        let Space::Room(room) = look(block, false)? else {
+            return Err("there is no room for Toren on the disk");
+        };
+        Ok(Self {
+            room: Some(room),
+            area,
+            whole: false,
+            asked: true,
+        })
+    }
+
     /// The plan, for the screen.
     pub fn plan(&self, disk: &Disk, encrypted: bool) -> String {
         let mut text = String::new();
@@ -210,20 +242,25 @@ impl Place {
     /// Step 1 of the write order: from here on the partition server takes the new partitions'
     /// contents.
     pub fn take(&self, block: Handle, disk: &Disk) -> Result<(), &'static str> {
-        let mut payload = [0u8; 16];
+        let mut payload = [0u8; 24];
         if let Some(room) = self.room {
             say!("installer: 1/5 taking the free space\n");
             payload[..8].copy_from_slice(&self.area.1.to_le_bytes());
             payload[8..12].copy_from_slice(&room.crc.to_le_bytes());
+            payload[16..].copy_from_slice(&self.area.0.to_le_bytes());
             return request(block, PLACE, &payload);
         }
         say!("installer: 1/5 erasing the partition table\n");
         payload[..8].copy_from_slice(&disk.sectors.to_le_bytes());
-        payload[8..].copy_from_slice(&self.area.1.to_le_bytes());
+        payload[8..16].copy_from_slice(&self.area.1.to_le_bytes());
         request(
             block,
             ERASE,
-            if self.whole { &payload[..8] } else { &payload },
+            if self.whole {
+                &payload[..8]
+            } else {
+                &payload[..16]
+            },
         )
     }
 

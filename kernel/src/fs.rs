@@ -25,7 +25,7 @@ use crate::programs::{BootModuleGrant, Grant, StartError, Target};
 use crate::sync::Mutex;
 use crate::terminal::Terminal;
 use alloc::boxed::Box;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -1133,6 +1133,30 @@ pub fn install(typed: &str, console: Option<TryArc<Terminal>>) -> Result<ExitSta
 pub fn install_driven(typed: &str, console: Option<TryArc<Terminal>>, drive: Option<&mut dyn FnMut()>) -> Result<ExitStatus, Error> {
     let installer = module(INSTALLER)?;
     start()?;
+    let binding = console.as_ref().and_then(|t| t.binding());
+    let lent = console.as_ref().map(|t| Grant { name: "console", object: Object::Console(t.clone()), rights: rights::READ | rights::WRITE, under: None, flags: 0 });
+    let process = start_installer(installer, typed, lent)?;
+    wait_on_console(process, binding, console, drive)
+}
+
+/// The installer behind the window `setup` (docs/INSTALLER.md, "The window"), with the endpoint that the window asks it
+/// on in place of a console. The same capabilities otherwise, and only in the boot that installs.
+pub fn install_for_window(requests: Grant) -> Result<Arc<Process>, Error> {
+    if !install_boot() || update_boot() {
+        return Err(Error::NotInstalled);
+    }
+    start_installer(module(INSTALLER)?, "", Some(requests))
+}
+
+/// The installer that runs: one at a time, since two would write on the same disk.
+static INSTALLS: Mutex<Option<Weak<Process>>> = Mutex::new(None);
+
+/// `with`: the console or the window's endpoint.
+fn start_installer(installer: &'static crate::limine::Module, typed: &str, with: Option<Grant>) -> Result<Arc<Process>, Error> {
+    let mut runs = INSTALLS.lock();
+    if runs.as_ref().and_then(Weak::upgrade).is_some_and(|other| other.status().is_none()) {
+        return Err(Error::Busy);
+    }
     let code = install_code();
     let code = core::str::from_utf8(&code).unwrap_or("");
     let apps = BootModuleGrant::find(LINUX_APPS, "apps", LINUX_APPS_MAX).filter(|_| install_boot() && !update_boot());
@@ -1157,13 +1181,13 @@ pub fn install_driven(typed: &str, console: Option<TryArc<Terminal>>, drive: Opt
     let args = alloc::format!("{mode}{disk}argon2-kib={budget} lang={lang} keymap={keymap} {card}{code} {typed}");
     let mut grants = alloc::vec::Vec::new();
     grants.try_reserve_exact(INSTALL_CAPS.len() + 1).map_err(|_| Error::NoMemory)?;
+    grants.extend(with);
     for (block, name) in INSTALL_DISKS.lock().iter().cloned().zip(INSTALL_CAPS) {
         grants.push(Grant { name, object: Object::Endpoint(block), rights: rights::SEND | rights::GRANT, under: None, flags: 0 });
     }
-    if let Some(t) = &console {
-        grants.push(Grant { name: "console", object: Object::Console(t.clone()), rights: rights::READ | rights::WRITE, under: None, flags: 0 });
-    }
-    on_console(installer, &args, &grants, apps.as_slice(), console, drive)
+    let process = crate::programs::start_module_with_boot_modules(installer, &args, &grants, apps.as_slice()).map_err(Error::Start)?;
+    *runs = Some(Arc::downgrade(&process));
+    Ok(process)
 }
 
 /// `update` in an ordinary boot (ADR-0058 step 3): run `updater` with a copy of the `downloaded` update file, or the one on a USB
@@ -1193,17 +1217,17 @@ pub fn update(console: TryArc<Terminal>, downloaded: Option<TryArc<crate::mm::me
         }
         grants.push(Grant { name: "file", object: Object::Memory(file), rights: rights::READ | rights::MAP, under: None, flags: 0 });
     }
-    on_console(updater, "", &grants, &[], Some(console), None).map(Ok)
+    let binding = console.binding();
+    let process = crate::programs::start_module(updater, "", &grants).map_err(Error::Start)?;
+    wait_on_console(process, binding, Some(console), None).map(Ok)
 }
 
-/// Run `program` to its end with `console` lent to it (one of `grants`): it binds the console to
-/// its own notification, and the caller's binding comes back afterwards.
-fn on_console(
-    program: &'static crate::limine::Module, args: &str, grants: &[Grant], files: &[BootModuleGrant],
-    console: Option<TryArc<Terminal>>, mut drive: Option<&mut dyn FnMut()>,
+/// Wait for the end of a program that `console` was lent to: it binds the console to its own
+/// notification, and the caller's `binding` comes back afterwards.
+fn wait_on_console(
+    process: Arc<Process>, binding: Option<(TryArc<Notification>, u64)>, console: Option<TryArc<Terminal>>,
+    mut drive: Option<&mut dyn FnMut()>,
 ) -> Result<ExitStatus, Error> {
-    let binding = console.as_ref().and_then(|t| t.binding());
-    let process = crate::programs::start_module_with_boot_modules(program, args, grants, files).map_err(Error::Start)?;
     let status = match drive.as_mut() {
         None => process.wait(INSTALL_WAIT_MS),
         Some(drive) => {

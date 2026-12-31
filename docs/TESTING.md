@@ -78,7 +78,7 @@ disks. Those had grown to 68 KiB of it (732 KiB with them, 664 without).
   and with crash cases (W^X, RELRO, panic on several cores). The Linux, network, USB log, driver VM and `update-file` cases also run on it.
   The budget's sizes and idle RAM are measured on it, since it is what ships.
 - **`install-by-hand`** (`tests/install_by_hand.py`) starts the ISO of `make iso` with nothing changed and has only a
-  keyboard: it chooses "Install Toren OS" in the boot menu, installs an encrypted system with the 24 words read off the
+  keyboard: it chooses "Install Toren OS (text)" in the boot menu, installs an encrypted system with the 24 words read off the
   screen, and starts the disk alone twice. It unlocks it with the password, writes a file, turns the machine off with
   `shutdown`, and finds the file again. In a third start, with two threads per core, more protection holds at once,
   and to take it back must wait for the password behind Ctrl+Alt+Del. The kernel on the disk must be the one of `make iso`, byte for byte.
@@ -1120,6 +1120,9 @@ whole time with a partition of the same name. At the end they and the sticks tha
 the last byte, and the right stick must hold one whole file and no change outside that partition.
 `apps/check-settings.py` saves from the Settings app, with a USB keyboard, mouse and stick, and checks that the choice about
 the hardware log is there after a restart.
+
+`apps/check-install-toren.py` installs Toren with mouse and keyboard in the window of the boot entry "Install Toren OS",
+beside partitions like those of Windows, compares the disk before and after, and starts it on its own.
 
 The QEMU case `usb-net` boots Toren with a USB network adapter on a network inside QEMU. `tests/usb_net.py` waits for the
 address, pings the router, fetches a short page and one of 200 KB with `fetch`, over HTTP and HTTPS, finds, installs, lists and removes an app with `apps` (from the small repository in `user/toren-flatpak/tests`, with a `packages` and a `shell` built for it by `make test-packages`), does the same and more with a Linux program

@@ -57,6 +57,13 @@ pub fn installer() -> Option<usize> {
     APPS.iter().position(|app| app.grants & GRANT_PACKAGES != 0)
 }
 
+/// The app that installs Toren itself, in [`APPS`]. The build gives the grant `setup` to it alone.
+pub fn setup() -> Option<u32> {
+    const GRANT_SETUP: u32 = 1 << 12;
+    let index = APPS.iter().position(|app| app.grants & GRANT_SETUP != 0)?;
+    u32::try_from(index).ok()
+}
+
 /// What of the installed apps' [`rights`] an app of Toren's own asks for in its manifest.
 pub fn asks(app: &App) -> u8 {
     let part = |grant, right| if app.grants & grant != 0 { right } else { 0 };
@@ -89,7 +96,8 @@ mod tests {
         assert_eq!(APPS[0].grants, 0);
         assert_eq!(APPS[files().unwrap() as usize].id, "files");
         for app in APPS {
-            assert!(PROGRAM_ROWS.iter().any(|row| matches!(
+            let mut rows = PROGRAM_ROWS.iter().chain(SETUP_ROWS);
+            assert!(rows.any(|row| matches!(
                 row,
                 Row::Entry { label, target: Target::App(id), .. } if *id == app.id && *label == app.label
             )));

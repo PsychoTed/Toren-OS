@@ -391,7 +391,7 @@ make_iso() {
     # The install and update boots get exactly the programs of the real boot entry, so a disk
     # driver missing there fails its case (DOS-263).
     local entry=
-    [[ "$cmdline" = *" install" ]] && entry='/Install Toren OS'
+    [[ "$cmdline" = *" install" ]] && entry='/Install Toren OS (text)'
     [[ "$cmdline" = *" update" ]] && entry='/Update Toren OS'
     if [[ "$value" = @(core_threads_one|core_threads_shared) ]]; then
         # The boot line wins over the file, which says the same in both.

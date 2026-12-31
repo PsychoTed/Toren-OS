@@ -3,6 +3,7 @@
 
 menu-group-programs = Programme
 menu-group-linux = Installiert
+menu-group-setup = Toren installieren
 menu-group-places = Orte
 menu-group-settings = Einstellungen
 menu-group-power = Energie

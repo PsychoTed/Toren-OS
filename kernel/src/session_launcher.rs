@@ -52,6 +52,9 @@ pub(super) const GRANT_LOG_READ: u32 = 1 << 8;
 pub(super) const GRANT_PACKAGES: u32 = 1 << 9;
 /// `sound` (ABI `app-sound`, docs/SOUND.md): the app may play sound, and not set the volume.
 pub(super) const GRANT_SOUND: u32 = 1 << 10;
+/// `setup` (docs/INSTALLER.md, "The window"): the app may ask the installer, in the boot that installs. The desktop's
+/// build gives it to the app `setup` only.
+pub(super) const GRANT_SETUP: u32 = 1 << 12;
 /// Not a grant, but how `network` begins: without the internet, until the user allows it (ABI `app-switches`).
 pub(super) const NETWORK_OFF: u32 = 1 << 11;
 pub(super) const GRANTS: u32 = GRANT_SETTINGS_READ
@@ -65,6 +68,7 @@ pub(super) const GRANTS: u32 = GRANT_SETTINGS_READ
     | GRANT_LOG_READ
     | GRANT_PACKAGES
     | GRANT_SOUND
+    | GRANT_SETUP
     | NETWORK_OFF;
 /// The longest module name a request may carry (a startup block name).
 const NAME_MAX: usize = 24;
@@ -287,7 +291,9 @@ fn launch_compositor(
     #[cfg(all(target_arch = "x86_64", feature = "hypervisor"))]
     grants.extend(crate::virtual_guest::host::sound_grant());
     // The keyboard layout, for that password: as `start_app` tells an app.
-    let args = alloc::format!("--managed {}", arch::keymap().code());
+    // In the boot that installs, the window that does so is there from the start.
+    let first = if crate::fs::install_boot() && !crate::fs::update_boot() { " setup" } else { "" };
+    let args = alloc::format!("--managed {}{first}", arch::keymap().code());
     let compositor = launch_display(module, &args, claim, &grants)?;
     if let Some((object, module)) = powerbox {
         start_powerbox(module, object);
@@ -525,7 +531,7 @@ pub(super) fn start_app(
     record: Option<&ChildRecordRef>,
 ) -> Result<(Arc<Process>, [u64; 2]), StartError> {
     let mut grants = alloc::vec::Vec::new();
-    grants.try_reserve_exact(gui.len() + 10).map_err(|_| StartError::NoMemory)?;
+    grants.try_reserve_exact(gui.len() + 11).map_err(|_| StartError::NoMemory)?;
     grants.extend(gui.iter().map(|g| Grant { name: g.name, object: g.object.clone(), rights: g.rights, under: g.under, flags: g.flags }));
     grants.extend(font_grants());
     if requested & GRANT_SETTINGS_READ != 0 {
@@ -539,6 +545,8 @@ pub(super) fn start_app(
     // It ends with the app: from here on the app has the only sender.
     let logs = if requested & GRANT_LOGS != 0 { log_worker::start() } else { None };
     grants.extend(logs.as_ref().map(Worker::app_grant));
+    let setup = if requested & GRANT_SETUP != 0 { start_setup() } else { None };
+    grants.extend(setup.as_ref().map(Worker::app_grant));
     let network = if requested & GRANT_NETWORK != 0 { crate::net::app_grant(requested & NETWORK_OFF != 0) } else { None };
     grants.extend(network.as_ref().map(crate::net::AppSender::grant));
     #[cfg(all(target_arch = "x86_64", feature = "hypervisor"))]
@@ -556,6 +564,20 @@ pub(super) fn start_app(
     let args = if requested & GRANT_KEYMAP != 0 { arch::keymap().code() } else { "" };
     let badges = [&network, &sound].map(|own| own.as_ref().map_or(0, |own| own.badge));
     start_recorded(module, args, &grants, record).map(|app| (app, badges))
+}
+
+/// The installer, for the window that asks it. It ends with the window, but not before what it writes is done. `None` in
+/// every other boot, and while another one runs: then the window says so.
+fn start_setup() -> Option<Worker> {
+    let launch = |requests| match crate::fs::install_for_window(requests) {
+        Ok(process) => Ok(Some(process)),
+        Err(crate::fs::Error::Start(error)) => Err(error),
+        Err(_) => Ok(None),
+    };
+    Worker::start("setup", rights::SEND, launch).unwrap_or_else(|error| {
+        crate::println!("Installer not started: {:?}", error);
+        None
+    })
 }
 
 /// The way to the package service, for an app that asked for it and no other.
@@ -772,7 +794,7 @@ pub(crate) fn test() -> bool {
         let parsed = parse(&request_bytes("some-app", all)) == Ok(("some-app", all))
             && parse(&request_bytes("app-2", 0)) == Ok(("app-2", 0))
             && [
-                request_bytes("some-app", 1 << 12),
+                request_bytes("some-app", 1 << 31),
                 request_bytes("some-app", NETWORK_OFF),
                 request_bytes("some-app", GRANT_FILES_RW),
                 request_bytes(TERMINAL, GRANT_SETTINGS_READ),

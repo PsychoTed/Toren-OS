@@ -87,6 +87,8 @@ pub enum Row {
 
 /// The group with the installed Linux programs, which is hidden while there are none.
 pub const LINUX: &str = "linux";
+/// The group with the window that installs Toren.
+const SETUP: &str = "setup";
 
 pub struct Group {
     /// The group's ID in `[component.apps_menu]` (read once desktop.conf
@@ -158,6 +160,12 @@ pub const DEFAULT: &[Group] = &[
         rows: &[],
     },
     Group {
+        id: SETUP,
+        label: "menu-group-setup",
+        // Only in the boot that installs ([`Tree::set_setup`]).
+        rows: crate::apps::SETUP_ROWS,
+    },
+    Group {
         id: "places",
         label: "menu-group-places",
         rows: &[
@@ -215,6 +223,8 @@ pub struct Tree {
     shown: u8,
     /// How many Linux programs are installed.
     installed: usize,
+    /// Toren was started to be installed.
+    setup: bool,
     group: usize,
     row: Option<usize>,
     pane: Pane,
@@ -233,6 +243,7 @@ impl Tree {
             groups,
             shown: shown as u8,
             installed: 0,
+            setup: false,
             group: 0,
             row: None,
             pane: Pane::Groups,
@@ -241,9 +252,16 @@ impl Tree {
 
     /// The groups that are shown, with their places among all groups.
     fn visible(&self) -> impl DoubleEndedIterator<Item = (usize, &'static Group)> + use<> {
-        let hide_linux = self.installed == 0;
+        let (hide_linux, hide_setup) = (self.installed == 0, !self.setup);
         let groups = self.groups[..self.shown as usize].iter().enumerate();
-        groups.filter(move |(_, group)| !(hide_linux && group.id == LINUX))
+        groups.filter(move |(_, group)| {
+            !(hide_linux && group.id == LINUX || hide_setup && group.id == SETUP)
+        })
+    }
+
+    /// Toren was started to be installed: show the window that does it.
+    pub fn set_setup(&mut self) {
+        self.setup = true;
     }
 
     pub fn groups(&self) -> impl Iterator<Item = &'static Group> + use<> {

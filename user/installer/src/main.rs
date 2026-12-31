@@ -138,6 +138,7 @@ mod target {
     use tfs::crypto::{Entropy, EntropyError};
     use tfs::dev::BlockDevice;
     use tfs::keys::{Argon2Params, Secret};
+    use toren_setup::Phase;
 
     /// The partition for TFS. Setup writes a lot in small pieces, which USB sticks are often slow at.
     type Pool = WritesTogether<BlockClient>;
@@ -233,10 +234,15 @@ mod target {
     mod partitions;
     mod place;
     mod update;
+    mod window;
     mod write;
 
     fn run(start: Startup<'_>) -> u32 {
-        if !disks::take(&start) {
+        if let Some(window) = start.capability(window::CAP) {
+            window::ENDPOINT.store(window.raw(), core::sync::atomic::Ordering::Release);
+        }
+        // The window says itself that there is no disk.
+        if !disks::take(&start) && start.capability(window::CAP).is_none() {
             let has = |wanted| start.args().split(' ').any(|word| word == wanted);
             if has("disk=stick") {
                 let _ = debug_write(
@@ -346,6 +352,10 @@ mod target {
         let (bytes, len) = unsafe { &*TYPED.0.get() };
         let args = core::str::from_utf8(&bytes[..*len]).unwrap_or("");
         let (expected, typed) = args.split_once(' ').unwrap_or((args, ""));
+        let window = window::ENDPOINT.load(core::sync::atomic::Ordering::Acquire);
+        if let (1.., Ok(window)) = (window, Handle::from_raw(window)) {
+            exit(window::serve(window, expected));
+        }
         let update = UPDATE.load(core::sync::atomic::Ordering::Acquire);
         let code = match disks::choose(typed.trim(), update) {
             Ok((block, typed)) if update => update::update(block, expected, typed),
@@ -513,27 +523,31 @@ mod target {
         Ok(disk)
     }
 
-    /// The file system in partition `number`, and the name that its user gave it.
-    fn volume(block: Handle, number: u32) -> String {
-        let mut text = String::new();
+    /// The file system in partition `number`, and the name that its user gave it. Both are "" if not known.
+    fn volume_parts(block: Handle, number: u32) -> (&'static str, String) {
+        let none = ("", String::new());
         let mut out = [0u8; 1 + volume_label::NAME_MAX];
         let payload = number.to_le_bytes();
         let Ok(len) = call(&Endpoint(block), LABEL, &payload, None, &mut out) else {
-            return text;
+            return none;
         };
         let Some((&kind, name)) = out.get(..len).and_then(<[u8]>::split_first) else {
-            return text;
+            return none;
         };
-        let kind = volume_label::Kind::from_byte(kind).name();
+        // The partition server lets nothing through that controls the screen.
+        let name = core::str::from_utf8(name).unwrap_or("");
+        (volume_label::Kind::from_byte(kind).name(), name.into())
+    }
+
+    /// The same for the end of a line.
+    fn volume(block: Handle, number: u32) -> String {
+        let mut text = String::new();
+        let (kind, name) = volume_parts(block, number);
         if !kind.is_empty() {
             let _ = write!(text, ", {kind}");
         }
-        // The partition server lets nothing through that controls the screen.
-        match core::str::from_utf8(name) {
-            Ok(name) if !name.is_empty() => {
-                let _ = write!(text, ", named \"{name}\"");
-            }
-            _ => {}
+        if !name.is_empty() {
+            let _ = write!(text, ", named \"{name}\"");
         }
         text
     }
@@ -813,6 +827,7 @@ mod target {
         // keyboard layout the unlock prompt needs in `toren/boot.conf` (the boot tier, ADR-0028).
         // Slot B stays empty until the first update. All of it read back.
         say!("installer: 2/5 writing the system\n");
+        window::phase(Phase::WritesSystem, 255);
         let settings = running_settings();
         let (start, numbers) = place.numbers();
         let menu = Menu {
@@ -835,16 +850,19 @@ mod target {
         // opened again (with each secret).
         let Some(secrets) = secrets else {
             say!("installer: 3/5 formatting the Toren partition (TFS, not encrypted)\n");
+            window::phase(Phase::Formats, 255);
             let tfs = open_pool(block)?;
             let now = file_time_ns();
             drop(Service::create(tfs, seed()?, now).map_err(|_| "formatting TFS failed")?);
             let tfs = open_pool(block)?;
             let mut files =
                 Service::mount(tfs, now).map_err(|_| "the new TFS pool does not open")?;
+            window::save_zone(&mut files);
             apps::install(&mut files);
             return finish(block, place.partitions(disk));
         };
         say!("installer: 3/5 formatting the Toren partition (encrypted TFS)\n");
+        window::phase(Phase::Formats, 255);
         let tfs = open_pool(block)?;
         let now = file_time_ns();
         let keys = NewKeys {
@@ -880,6 +898,7 @@ mod target {
             files = Some(opened);
         }
         if let Some(files) = &mut files {
+            window::save_zone(files);
             apps::install(files);
         }
 
@@ -896,10 +915,12 @@ mod target {
     fn finish(block: Handle, partitions: u32) -> Result<(), &'static str> {
         // 4. The partition table.
         say!("installer: 4/5 writing the partition table\n");
+        window::phase(Phase::WritesTable, 255);
         request(block, TABLE, &[])?;
 
         // 5. Read back.
         say!("installer: 5/5 checking\n");
+        window::phase(Phase::Checks, 255);
         let done = describe(block, true).map_err(|_| "the disk driver does not answer")?;
         if done.table != blockproto::TABLE_GPT || done.status != 0 || done.partitions != partitions
         {

@@ -1293,6 +1293,7 @@ dependencies = [
  "tfs",
  "toren-flatpak",
  "toren-packages",
+ "toren-setup",
  "zeroize",
 ]
 
@@ -2699,6 +2700,14 @@ version = "0.1.0"
 dependencies = [
  "libtoren",
  "toren-time",
+]
+
+[[package]]
+name = "toren-setup"
+version = "0.1.0"
+dependencies = [
+ "libtoren",
+ "zeroize",
 ]
 
 [[package]]

@@ -85,7 +85,7 @@ make run
 
 `make` fetches the boot loader (Limine) the first time. The result, `build/toren-x86_64.iso`, can also be written
 to a USB stick. A normal start on a real computer never writes to disks that do not belong to Toren. The menu entry "Install Toren OS" erases a
-whole disk or uses the free space beside another system, after you type a code. "Start Toren OS from the disk" can put an installed Toren first in what the computer starts. "Install Toren OS on a USB disk" does it on an external disk and leaves the disks inside the computer alone. "Set up Toren OS on this stick" turns the stick itself into a Toren that keeps its apps and files. "Update Toren OS" replaces the system on a disk that already has Toren and keeps the files.
+whole disk or uses the free space beside another system, after you type a code, in a window; "Install Toren OS (text)" does the same with commands. "Start Toren OS from the disk" can put an installed Toren first in what the computer starts. "Install Toren OS on a USB disk" does it on an external disk and leaves the disks inside the computer alone. "Set up Toren OS on this stick" turns the stick itself into a Toren that keeps its apps and files. "Update Toren OS" replaces the system on a disk that already has Toren and keeps the files.
 
 Other ways to start it: `make run-uefi` (UEFI), `make run-serial` (in your terminal, Ctrl+A X exits) and `make test`
 (the automated tests, [docs/TESTING.md](docs/TESTING.md)).
@@ -121,7 +121,7 @@ It never writes to the computer's own disks, takes a few minutes, and saves a lo
 |`del`|`rm`, `rmdir`|removes a file or an empty directory|
 ||`mv <from> <to>`|renames or moves a file, replacing the target (only in the desktop's terminal window so far)|
 ||`lsblk`, `disks`|the disk and its partitions|
-||`install \[code]`|installs Toren OS on the disk (only in the "Install Toren OS" boot; lists the disk first, erasing needs the code it shows)|
+||`install \[code]`|installs Toren OS on the disk (only in the "Install Toren OS" boots; lists the disk first, erasing needs the code it shows)|
 ||`update \[code]`|writes the Toren OS on the USB stick to an installed disk, beside the version it has, and keeps the files (in the "Update Toren OS" boot; shows the disk and a code first). In an ordinary boot from a disk: installs the signed file `toren.update` from a USB stick|
 ||`hwinfo`|one-screen hardware report ([docs/HARDWARE.md](docs/HARDWARE.md))|
 |`ver`|`uname \[-a]`|version, bootloader, screen|
