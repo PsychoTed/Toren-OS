@@ -1099,7 +1099,9 @@ def program_rows():
             for k, _, v in (l.partition("=") for l in conf.read_text().splitlines())
             if k.strip() and not k.strip().startswith("#")
         )
-        apps.setdefault(keys.get("category"), []).append(keys["id"])
+        # The window that installs Toren is in the menu of the boot that installs only.
+        if "setup" not in keys.get("grants", "").split():
+            apps.setdefault(keys.get("category"), []).append(keys["id"])
     rows = list(apps.get(None, []))
     for category in categories:
         entries = (["files"] if category == "Utility" and "files" not in sum(apps.values(), []) else [])
