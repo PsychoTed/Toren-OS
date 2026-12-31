@@ -28,9 +28,9 @@ const TABLES_MAX: usize = 4 << 20;
 const NVS: u64 = 0x2300_0000;
 /// Largest NVS copy, the header page included. At least `acpi::NVS_SNAPSHOT_MAX` plus that
 /// page; the arena ends well below the stack.
-const NVS_MAX: usize = (16 << 20) + PAGE;
+const NVS_MAX: usize = (64 << 20) + PAGE;
 const PAGE: usize = 4096;
-const STACK_BASE: u64 = 0x2500_1000;
+const STACK_BASE: u64 = 0x2800_1000;
 const STACK_BYTES: u64 = 256 << 10;
 const _: () = assert!(NVS + (NVS_MAX as u64) < STACK_BASE);
 
