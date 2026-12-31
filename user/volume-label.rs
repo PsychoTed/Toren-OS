@@ -381,7 +381,9 @@ mod tests {
             assert_eq!(at % PIECE as u64, 0);
             let at = usize::try_from(at).unwrap_or(usize::MAX);
             let from = at.checked_add(PIECE).and_then(|end| data.get(at..end));
-            from.map(|from| buf.copy_from_slice(from));
+            if let Some(from) = from {
+                buf.copy_from_slice(from);
+            }
             Ok::<_, ()>(from.is_some())
         })
         .unwrap();
