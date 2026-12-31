@@ -40,14 +40,16 @@ fn with_files(files: Grant<'static>, net: Option<Grant<'static>>) -> Option<Work
 }
 
 fn launch(receive: Grant<'static>, files: &Grant<'static>, net: Option<&Grant<'static>>) -> Result<Option<Arc<Process>>, StartError> {
-    use crate::user_shell::{CHILDREN, LINUX_COPIES, MODULE, common_args};
+    use crate::user_shell::{MODULE, common_args};
     let Some(Target::Module(module)) = find_any(MODULE) else { return Ok(None) };
-    let spawner = Spawner::create(CHILDREN).ok_or(StartError::NoMemory)?;
-    let copier = Spawner::create(LINUX_COPIES).ok_or(StartError::NoMemory)?;
+    // Any number of apps (ADR-0074). Each process has a thread, and one app never gets all of those (`sched::has_room`).
+    let most = u32::try_from(crate::sched::limit()).unwrap_or(u32::MAX);
+    let spawner = Spawner::create(most).ok_or(StartError::NoMemory)?;
+    let copier = Spawner::create(most).ok_or(StartError::NoMemory)?;
     // The program that runs Linux programs.
     let launcher = LauncherCap::only(OP_IMAGE).ok_or(StartError::NoMemory)?;
-    // What the apps are told about the memory.
-    let memory = SystemInfoCap::memory().ok_or(StartError::NoMemory)?;
+    // What the apps are told about the computer.
+    let machine = SystemInfoCap::machine().ok_or(StartError::NoMemory)?;
     // As a shell's, which explains the two that are transferable (`crate::user_shell`).
     let own = |name, object, rights, flags| Grant { name, object, rights, under: None, flags };
     let mut grants = alloc::vec::Vec::new();
@@ -57,7 +59,7 @@ fn launch(receive: Grant<'static>, files: &Grant<'static>, net: Option<&Grant<'s
     grants.push(own("new-code", Object::NewCode, rights::EXECUTE, flags::TRANSFERABLE));
     grants.push(own("copier", Object::Spawner(copier), rights::EXECUTE, flags::TRANSFERABLE));
     grants.push(own(crate::launcher::CAP, Object::Launcher(launcher), rights::SEND, 0));
-    grants.push(own(crate::sysinfo::CAP, Object::SystemInfo(memory), rights::READ, 0));
+    grants.push(own(crate::sysinfo::CAP, Object::SystemInfo(machine), rights::READ, 0));
     grants.push(files.clone());
     grants.extend(net.cloned());
     // For the apps that may play sound.

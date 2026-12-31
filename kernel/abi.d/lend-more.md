@@ -1,0 +1,1 @@
+`mem_map` "to lend" (4): a program that Toren itself needs can have half of the machine's memory to lend instead of 256 MiB, and `mem_map_object` (21, 22) lets it map 4096 objects instead of 1024. The worker for installed apps gets a `system-info` that answers kind 2 (cpu) too (ADR-0066, ADR-0068, ADR-0074).

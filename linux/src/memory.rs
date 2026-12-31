@@ -13,8 +13,8 @@ use alloc::vec::Vec;
 pub const PAGE: u64 = 4096;
 /// The end of user addresses on x86-64 Linux.
 const USER_END: u64 = 0x7FFF_FFFF_F000;
-/// Linux allows 65,530 mappings by default (`vm.max_map_count`).
-const MAX_AREAS: usize = 65_530;
+/// `vm.max_map_count`. Linux itself has 65,530, which is too few for some games, so Fedora, Ubuntu and Arch have this number too.
+const MAX_AREAS: usize = 1 << 20;
 /// Copies between the program and the library go through a buffer of at most this size.
 pub const CHUNK: u64 = 128 * 1024;
 /// How much of a file is loaded when the program touches one page of it.

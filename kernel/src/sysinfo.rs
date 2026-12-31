@@ -93,8 +93,8 @@ const BAR: [u64; 1] = [TOTALS];
 /// What the Event Viewer may read (ABI 0.78): the logs, and nothing about what runs now.
 const LOGS: [u64; 3] = [EVENTS, SYSTEM_LOG, HARDWARE_LOG];
 
-/// What the worker that starts installed apps may read, to tell them about the memory.
-const MEMORY_ONLY: [u64; 1] = [MEMORY];
+/// What the worker that starts installed apps may read, to tell them about the memory and how many processors there are.
+const MACHINE: [u64; 2] = [MEMORY, CPU];
 
 /// The object behind a `system-info` capability: the right to read, everything or a few kinds.
 pub struct SystemInfoCap {
@@ -126,9 +126,9 @@ impl SystemInfoCap {
         Self::with(Some(&LOGS))
     }
 
-    /// Only the memory (`MEMORY_ONLY`), for `crate::programs::installed_apps`.
-    pub fn memory() -> Option<TryArc<SystemInfoCap>> {
-        Self::with(Some(&MEMORY_ONLY))
+    /// Only what the computer has (`MACHINE`), for `crate::programs::installed_apps`.
+    pub fn machine() -> Option<TryArc<SystemInfoCap>> {
+        Self::with(Some(&MACHINE))
     }
 
     fn with(only: Option<&'static [u64]>) -> Option<TryArc<SystemInfoCap>> {

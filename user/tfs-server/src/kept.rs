@@ -23,6 +23,10 @@ use tfs::dev::BlockDevice;
 use tfs::fs::ObjKind;
 
 const PART: u64 = MAPPED_BYTES as u64;
+/// So many parts go at a time when others need the memory: 64 MiB, which takes a few milliseconds. Fewer in tests.
+const STEP: usize = if cfg!(test) { 2 } else { 1024 };
+/// With more than this the kernel wants more memory left, and others may need it soon.
+const FEW: usize = 4096;
 /// Less than this in a part is not kept for those who read.
 const SHORT: u64 = 4096;
 
@@ -42,6 +46,18 @@ pub type Make = fn(&[u8]) -> Made;
 
 /// A file, where in it the part starts, and tree.
 type Key = (u64, u64, usize);
+
+/// When to look again whether others need the memory ([`Service::keeps_parts`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Look {
+    /// Nothing is kept.
+    Never,
+    Later,
+    /// Much is kept, so a program that takes memory quickly could run out of it before a later look.
+    Soon,
+    /// They need more. Clients may have their turn first.
+    Now,
+}
 
 /// The last parts that something happened to.
 #[derive(Default)]
@@ -74,6 +90,8 @@ struct Part {
 #[derive(Default)]
 pub struct Kept {
     parts: BTreeMap<Key, Part>,
+    /// The parts by [`Part::used`].
+    by_use: BTreeMap<u64, Key>,
     uses: u64,
     /// For what is read. Without it, that is not kept.
     make: Option<Make>,
@@ -99,7 +117,7 @@ impl Kept {
         });
         let old: Vec<_> = old.map(|(key, _)| *key).collect();
         for key in old {
-            self.parts.remove(&key);
+            self.remove(&key);
             // The others may only have a longer end now.
             if key.1 < to && from < key.1.saturating_add(PART) {
                 self.written.add(key);
@@ -114,27 +132,39 @@ impl Kept {
 
     pub(super) fn close(&mut self, id: usize) {
         self.parts.retain(|(_, _, tree), _| *tree != id);
+        self.by_use.retain(|_, (_, _, tree)| *tree != id);
     }
 
     pub(super) fn clear(&mut self) {
         self.parts.clear();
+        self.by_use.clear();
+    }
+
+    fn remove(&mut self, key: &Key) {
+        if let Some(part) = self.parts.remove(key) {
+            self.by_use.remove(&part.used);
+        }
     }
 
     /// The one that was not asked for the longest goes. False if there is none.
     fn drop_oldest(&mut self) -> bool {
-        let oldest = self.parts.iter().min_by_key(|(_, part)| part.used);
-        let oldest = oldest.map(|(key, _)| *key);
-        oldest.is_some_and(|key| self.parts.remove(&key).is_some())
+        let oldest = self.by_use.pop_first();
+        oldest.is_some_and(|(_, key)| self.parts.remove(&key).is_some())
     }
 
     /// `make` something that needs memory for ordinary programs. If there is none, or this server has all that it may,
-    /// the oldest part goes. If that does not help, others need the memory more, and all parts go.
+    /// the oldest part goes. If that does not help, others need the memory more, and the oldest go, [`STEP`] at most.
     fn with_room<T>(&mut self, mut make: impl FnMut() -> Option<T>) -> Option<T> {
         let made = make().or_else(|| self.drop_oldest().then(&mut make).flatten());
-        if made.is_none() {
-            self.clear();
+        if made.is_some() {
+            return made;
         }
-        made
+        for _ in 1..STEP {
+            if !self.drop_oldest() {
+                break;
+            }
+        }
+        make()
     }
 }
 
@@ -180,10 +210,13 @@ impl<D: BlockDevice> Service<D> {
             let pages = kept.with_room(|| make(&data)).ok_or(ERR_GRANTS_FULL)?;
             let (len, used) = (len as u32, kept.next_use());
             kept.parts.insert(key, Part { pages, len, used });
+            kept.by_use.insert(used, key);
         }
         let kept = &mut self.trees.kept;
         let now = kept.next_use();
         let part = kept.parts.get_mut(&key).ok_or(ERR_INTERNAL)?;
+        kept.by_use.remove(&part.used);
+        kept.by_use.insert(now, key);
         part.used = now;
         Ok(part)
     }
@@ -250,13 +283,16 @@ impl<D: BlockDevice> Service<D> {
         Some(len)
     }
 
-    /// From time to time: whether some parts are kept. If `has_room` says that others need the memory more, none.
+    /// From time to time: if `has_room` says that others need the memory more, some parts go. Says when to look again.
     #[allow(dead_code)] // as above
-    pub fn keeps_parts(&mut self, mut has_room: impl FnMut() -> bool) -> bool {
+    pub fn keeps_parts(&mut self, mut has_room: impl FnMut() -> bool) -> Look {
         let kept = &mut self.trees.kept;
-        if !kept.parts.is_empty() {
-            kept.with_room(|| has_room().then_some(()));
+        let room = kept.parts.is_empty() || kept.with_room(|| has_room().then_some(())).is_some();
+        match kept.parts.len() {
+            0 => Look::Never,
+            _ if !room => Look::Now,
+            FEW.. => Look::Soon,
+            _ => Look::Later,
         }
-        !kept.parts.is_empty()
     }
 }

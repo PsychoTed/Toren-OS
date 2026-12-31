@@ -158,6 +158,67 @@ pub fn locale(files: &mut impl Files, language: &str) -> Option<&'static [u8]> {
     Some(line)
 }
 
+/// The most of an app's entry for menus that is read. Those of browsers are long: they say everything in all languages.
+const LONGEST_ENTRY: u64 = 256 << 10;
+
+/// Whether an app shows web pages or other things that strangers send, which would know the computer again by its processors and
+/// memory (ADR-0068). `id` is the app's. Its entry for menus says what it is: Flathub asks every app with windows for one, and
+/// the app cannot change it. One that has none, or no id, counts as such an app.
+pub fn shows_pages(files: &mut impl Files, id: Option<&[u8]>) -> bool {
+    let entry = id.and_then(|id| {
+        let mut at = files.root();
+        for part in [APP.as_bytes(), b"share", b"applications"] {
+            at = files.lookup(at, part).ok()?.0;
+        }
+        let (file, about) = files.lookup(at, &[id, b".desktop"].concat()).ok()?;
+        if about.kind != Kind::File || about.size > LONGEST_ENTRY {
+            return None;
+        }
+        let mut text = vec![0; about.size as usize];
+        let len = files.read_file(file, 0, &mut text).ok()?;
+        text.truncate(len);
+        Some(text)
+    });
+    entry.is_none_or(|entry| is_for_pages(&entry))
+}
+
+fn is_for_pages(entry: &[u8]) -> bool {
+    let of = |key: &[u8]| {
+        // Only the first part is about the app itself.
+        let lines = entry.split(|byte| *byte == b'\n');
+        let mut own = lines
+            .skip_while(|line| line.trim_ascii() != b"[Desktop Entry]")
+            .skip(1);
+        let mut own = own.by_ref().take_while(|line| !line.starts_with(b"["));
+        let value = own.find_map(|line| {
+            let (name, value) =
+                line.split_at_checked(line.iter().position(|byte| *byte == b'=')?)?;
+            (name.trim_ascii() == key).then(|| &value[1..])
+        });
+        value.map(|value| value.split(|byte| *byte == b';').map(<[u8]>::trim_ascii))
+    };
+    let Some(kinds) = of(b"Categories") else {
+        return true;
+    };
+    let kinds: Vec<_> = kinds.collect();
+    let is = |kind: &[u8]| kinds.contains(&kind);
+    // Browsers, mail, news and chats are all `Network`, and so are some games.
+    let opens = of(b"MimeType").is_some_and(|mut types| {
+        types.any(|of| {
+            [
+                &b"text/html"[..],
+                b"x-scheme-handler/http",
+                b"x-scheme-handler/https",
+            ]
+            .contains(&of)
+        })
+    });
+    is(b"WebBrowser")
+        || is(b"Email")
+        || opens && !is(b"Development")
+        || is(b"Network") && !is(b"Game")
+}
+
 /// Make what is missing in `/`. `random` is for the number of this machine, which is another one for each app, so that they
 /// cannot tell that they are on the same. `has_users`: [`USER`] is there, which may be closed now.
 pub fn prepare(files: &mut impl Files, random: [u8; 16], has_users: bool) -> Result<(), HostError> {
@@ -601,6 +662,52 @@ mod tests {
         assert_eq!(len, LONGEST_LOG + 8);
         begin_log(&mut files).unwrap();
         assert_eq!(text(&mut files, folder, b"app.txt"), b"");
+    }
+
+    #[test]
+    fn the_entry_for_menus_says_whether_an_app_shows_pages() {
+        let of =
+            |lines: &str| is_for_pages(format!("[Desktop Entry]\nName=App\n{lines}\n").as_bytes());
+        assert!(of(
+            "Categories=Network;WebBrowser;\nMimeType=text/html;x-scheme-handler/http;"
+        ));
+        assert!(of("Categories=Office;Email"));
+        assert!(of("Categories=Network;InstantMessaging;"));
+        assert!(of(
+            "Categories=Utility;\nMimeType=image/png;x-scheme-handler/https"
+        ));
+        assert!(of("Categories=Game;WebBrowser"));
+        assert!(!of("Categories=Network;Game;"));
+        assert!(!of("Categories = Graphics; 3DGraphics;"));
+        assert!(!of(
+            "Categories=Development;TextEditor;\nMimeType=text/html;"
+        ));
+        // It has to say what it is, in the part that is about itself.
+        assert!(of("Comment=Categories=Game;"));
+        assert!(of("[Desktop Action new]\nCategories=Game;"));
+        assert!(is_for_pages(b"Categories=Game;"));
+        assert!(is_for_pages(b""));
+    }
+
+    #[test]
+    fn an_app_without_an_entry_counts_as_one_that_shows_pages() {
+        let mut files = Tree::new(|| 0);
+        let mut at = files.root();
+        let id = Some(&b"org.example.Game"[..]);
+        assert!(shows_pages(&mut files, id));
+        for name in [APP.as_bytes(), b"share", b"applications"] {
+            at = files.create(at, name, Kind::Folder, 0o755).unwrap();
+        }
+        let name = b"org.example.Game.desktop";
+        let file = files.create(at, name, Kind::File, 0o644).unwrap();
+        assert!(shows_pages(&mut files, id));
+        let text = b"[Desktop Entry]\nCategories=Game;\n";
+        files.write_file(file, 0, text).unwrap();
+        assert!(!shows_pages(&mut files, id));
+        assert!(shows_pages(&mut files, Some(b"org.example.Other")));
+        assert!(shows_pages(&mut files, None));
+        files.set_size(file, LONGEST_ENTRY + 1).unwrap();
+        assert!(shows_pages(&mut files, id));
     }
 
     #[test]

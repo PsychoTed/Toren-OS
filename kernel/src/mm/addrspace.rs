@@ -123,20 +123,34 @@ pub struct AddressSpace {
     to_lend: AtomicU64,
 }
 
-/// The pages that a trusted program may have to lend, beside its budget: an eighth of the machine's memory, and at most 256 MiB.
+/// The pages that a trusted program may have to lend, beside its budget: half of the machine's memory.
 /// Nothing else comes out of this, so a fault elsewhere in the program still meets the budget.
 pub fn most_to_lend() -> u64 {
-    (frame::stats().0 / 8).min((256 << 20) / PAGE_SIZE)
+    frame::stats().0 / 2
 }
 
-/// So much has to be left for ordinary programs when a trusted one asks for pages to lend: what it keeps is only a gain while there is
-/// plenty.
+/// How much has to be left for ordinary programs when a trusted one that has `lent` pages to lend asks for more, of a machine with `total`.
+/// The first of them help the most, so little has to be left. For the rest it is a quarter: the program that lends looks a few times a
+/// second whether to give pages back, and until then nobody else can have them.
+pub const fn left_beside(lent: u64, total: u64) -> u64 {
+    let first = if total / 8 < (256 << 20) / PAGE_SIZE { total / 8 } else { (256 << 20) / PAGE_SIZE };
+    if lent <= first { total / 16 } else { total / 4 }
+}
+const _: () = {
+    let gib = (1 << 30) / PAGE_SIZE;
+    assert!(left_beside(gib / 4, 16 * gib) == gib && left_beside(gib / 4 + 1, 16 * gib) == 4 * gib);
+    assert!(left_beside(gib / 8, gib) == gib / 16 && left_beside(gib / 8 + 1, gib) == gib / 4);
+};
+
+/// So much has to be left for ordinary programs when a trusted one asks for pages for their windows.
 pub fn left_beside_lent() -> u64 {
     frame::stats().0 / 16
 }
 
 /// At most this many different memory objects mapped in one space.
-pub const MAX_SHARED_OBJECTS: usize = 1024;
+pub const MAX_SHARED_OBJECTS: usize = crate::cap::MAX_MAPPED as usize;
+/// The same for one of Toren's own programs.
+const MOST_TRUSTED: usize = crate::cap::TRUSTED_MAPPED as usize;
 
 /// Why `map_object` was refused. Nothing is mapped when it returns an error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -284,7 +298,7 @@ impl AddressSpace {
     }
 
     /// Like `map_filled`, to read, in memory for ordinary programs, so that it can be lent. A trusted program has a room of its own for such
-    /// pages (`most_to_lend`), and gets none when little memory is left (`left_beside_lent`).
+    /// pages (`most_to_lend`), and gets none when little memory is left (`left_beside`).
     pub fn map_to_lend(&self, virt: u64, pages: u64, source: u64, limit: u64) -> Result<(), MapNewError> {
         if self.account == Account::Apps {
             return self.map_filled(virt, pages, source, Access::Read, limit);
@@ -294,7 +308,8 @@ impl AddressSpace {
         }
         page_range(virt, pages).ok_or(MapNewError::BadRange)?;
         let mut promise = Promise::new(Account::Apps);
-        if frame::available(Account::Apps) < left_beside_lent().saturating_add(pages) || !promise.add(pages) {
+        let left = left_beside(self.to_lend.load(Ordering::Acquire) + pages, frame::stats().0);
+        if frame::available(Account::Apps) < left.saturating_add(pages) || !promise.add(pages) {
             return Err(MapNewError::NoMemory);
         }
         self.to_lend.try_update(Ordering::AcqRel, Ordering::Acquire, |before| Some(before + pages).filter(|all| *all <= most_to_lend()))
@@ -962,7 +977,8 @@ impl AddressSpace {
         let mut t = self.tables.lock();
         let mut shared = self.shared.lock();
         let known = shared.iter().position(|(o, _)| TryArc::ptr_eq(o, obj));
-        if known.is_none() && (shared.len() == MAX_SHARED_OBJECTS || shared.try_reserve(1).is_err()) {
+        let most = if self.account == Account::Trusted { MOST_TRUSTED } else { MAX_SHARED_OBJECTS };
+        if known.is_none() && (shared.len() >= most || shared.try_reserve(1).is_err()) {
             return Err(MapObjectError::NoMemory);
         }
         let after = self.pages.load(Ordering::Relaxed)

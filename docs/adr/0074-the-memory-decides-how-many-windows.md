@@ -60,8 +60,10 @@ of them. Alt+Tab goes through all windows as before.
 
 - A handle can name 65535 capabilities. That is enough for about 8000 windows, and the memory ends long before: one window of 800 × 500 takes 1.5 MiB
   for each copy of its picture.
-- The system has 512 threads, of which 64 are kept for Toren's own. Every app has a process with a thread or more, so somewhat over 400 separately started programs can run. The next one does not start. One program can
+- The system has a thread for each MiB of memory, 512 to 8,192 (512 when this was decided), of which 64 are kept for Toren's own. Every app has a process with a thread or more, so somewhat over 400 separately started programs can run on the smallest computer. The next one does not start. One program can
   have any number of windows. That is a limit of the kernel's scheduler and stacks (docs/MEMORY.md), and not changed here.
+- Installed Linux and Windows apps had a limit of their own, four at a time. It is gone (2026-12-31): the desktop's worker that starts them, its spawner in
+  the kernel and the file service take as many as there is memory for. The file service serves 1,024 folders, and an app has at most six.
 
 ## Alternatives considered
 

@@ -294,8 +294,9 @@ pub(super) struct Keyboard {
 }
 
 impl Keyboard {
-    /// `memory` is what the programs are told ([`Shell::memory_for_programs`]), which they can ask for at once.
-    pub(super) fn new(memory: [u64; 2]) -> Result<Keyboard, Error> {
+    /// `memory` is what the programs are told ([`Shell::memory_for_programs`]), which they can ask for at once, and `processors` how
+    /// many of them the machine has.
+    pub(super) fn new(memory: [u64; 2], processors: u32) -> Result<Keyboard, Error> {
         let object = mem_create(1)?;
         let mut keyboard = Keyboard {
             map: Mapping::object(object.handle(), INPUT_AT, true)?,
@@ -305,6 +306,7 @@ impl Keyboard {
             line: Line::EMPTY,
         };
         keyboard.set_memory(memory);
+        keyboard.parts().0.set_processors(processors);
         Ok(keyboard)
     }
 
@@ -749,7 +751,8 @@ impl Shell {
         }
         let name = programs.find(name).unwrap_or(name);
         self.out.flush();
-        let started = Keyboard::new(self.memory_for_programs())
+        let started = self
+            .new_keyboard()
             .map_err(Failed::Toren)
             .and_then(|k| Ok((self.start_linux(launcher, name, rest, reach, &k)?, k)));
         match started {

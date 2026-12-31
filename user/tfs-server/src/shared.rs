@@ -15,7 +15,7 @@ use crate::service::mapped::{PARTS, PARTS_FOR_COPIES, Pages};
 use crate::service::told::Counts;
 use crate::service::trees::MAX_TREES;
 use alloc::boxed::Box;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering, fence};
 use libtoren::{Error, OwnedHandle, flags, mem_create, mem_lend, mem_map_to_lend, rights, window};
 
 /// Above the window of `block.rs`.
@@ -27,9 +27,9 @@ const OBJECTS: usize = 8;
 /// The parts of files that programs map, above [`PROBE`] and below the desktop picture (`main.rs`).
 const PARTS_START: u64 = 0x4b00_0000;
 const _: () = assert!(PARTS_FOR_COPIES < PARTS);
-/// A process can map 1024 objects.
+/// One of Toren's own programs can map 4096 objects.
 const _: () =
-    assert!(PARTS + OBJECTS + MAX_TREES < 1024 && MAPPED_BYTES.is_multiple_of(PAGE as usize));
+    assert!(PARTS + OBJECTS + MAX_TREES < 4096 && MAPPED_BYTES.is_multiple_of(PAGE as usize));
 
 /// An object that is mapped here.
 struct Memory {
@@ -231,10 +231,10 @@ impl Pages for Part {
     }
 }
 
-/// A page for each tree, between the buffers and the parts that are kept.
+/// A page for each tree, between the buffers and [`PROBE`].
 const COUNTS_START: u64 = 0x3980_0000;
 const _: () = assert!(START + OBJECTS as u64 * SHARED_PAGES * PAGE <= COUNTS_START);
-const _: () = assert!(COUNTS_START + MAX_TREES as u64 * PAGE <= KEPT_START);
+const _: () = assert!(COUNTS_START + MAX_TREES as u64 * PAGE <= PROBE);
 const _: () = assert!(COUNTS * WORD == PAGE as usize);
 
 static COUNTS_USED: [AtomicBool; MAX_TREES] = [const { AtomicBool::new(false) }; MAX_TREES];
@@ -277,16 +277,36 @@ impl Counts for CountsPage {
     }
 }
 
-const KEPT_START: u64 = 0x3a00_0000;
-/// 256 MiB, which is the most that the kernel lets this server have to lend. On a smaller machine it is less.
-const KEPT: usize = 4096;
+/// Far above the heap and its large ranges (`heap.rs`).
+const KEPT_START: u64 = 0x20_0000_0000;
+/// Places for 64 GiB. How many get used is up to the kernel: at most half of the machine's memory, and only while plenty is left.
+const KEPT: usize = 1 << 20;
 const PART_BYTES: u64 = MAPPED_BYTES as u64;
-/// One page more, for [`has_room`].
-const PROBE: u64 = KEPT_START + KEPT as u64 * PART_BYTES;
+/// A page for [`has_room`].
+const PROBE: u64 = 0x3a00_0000;
 const _: () =
     assert!(PROBE + PAGE <= PARTS_START && PARTS_START + PARTS as u64 * PART_BYTES <= 0x5000_0000);
 
-static KEPT_USED: [AtomicBool; KEPT] = [const { AtomicBool::new(false) }; KEPT];
+/// Which places from `KEPT_START` are used, one bit each.
+static KEPT_USED: [AtomicU64; KEPT / 64] = [const { AtomicU64::new(0) }; KEPT / 64];
+/// All places are used in the words before this one.
+static KEPT_FROM: AtomicUsize = AtomicUsize::new(0);
+
+/// The first free place, which is used from now on. Only the thread that has the pool comes here and to [`free_kept`].
+fn take_kept() -> Option<usize> {
+    let from = KEPT_FROM.load(Ordering::Acquire);
+    let free = |(_, word): &(usize, &AtomicU64)| word.load(Ordering::Acquire) != u64::MAX;
+    let (at, word) = KEPT_USED.iter().enumerate().skip(from).find(free)?;
+    KEPT_FROM.store(at, Ordering::Release);
+    let bit = word.load(Ordering::Acquire).trailing_ones();
+    word.fetch_or(1 << bit, Ordering::AcqRel);
+    Some(at * 64 + bit as usize)
+}
+
+fn free_kept(place: usize) {
+    KEPT_USED[place / 64].fetch_and(!(1 << (place % 64)), Ordering::AcqRel);
+    KEPT_FROM.fetch_min(place / 64, Ordering::AcqRel);
+}
 
 /// Pages to lend, at a place from `KEPT_START`. Nobody can write to them.
 struct KeptPart(usize);
@@ -299,13 +319,12 @@ impl KeptPart {
 
 /// `data`, as long as a part, in pages to lend.
 pub fn kept(data: &[u8]) -> Option<Box<dyn Lent>> {
-    let free = |used: &AtomicBool| !used.swap(true, Ordering::Acquire);
-    let place = KEPT_USED.iter().position(free)?;
+    let place = take_kept()?;
     let part = KeptPart(place);
     // SAFETY: the range is reserved for this place, which was free.
     if data.len() != MAPPED_BYTES || unsafe { mem_map_to_lend(part.address(), data) }.is_err() {
         core::mem::forget(part);
-        KEPT_USED[place].store(false, Ordering::Release);
+        free_kept(place);
         return None;
     }
     Some(Box::new(part))
@@ -328,7 +347,7 @@ impl Drop for KeptPart {
     fn drop(&mut self) {
         // SAFETY: mapped by `kept`, and nothing has references there.
         let _ = unsafe { libtoren::mem_unmap(self.address(), PART_BYTES) };
-        KEPT_USED[self.0].store(false, Ordering::Release);
+        free_kept(self.0);
     }
 }
 

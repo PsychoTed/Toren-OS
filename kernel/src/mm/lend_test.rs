@@ -3,7 +3,7 @@
 //! Self-tests of pages that one program lends to others (`AddressSpace::lend`, ADR-0066). What a program sees is in
 //! `elftest code`.
 
-use super::addrspace::{AddressSpace, MAX_FILLED, MapNewError, left_beside_lent, most_to_lend};
+use super::addrspace::{AddressSpace, MAX_FILLED, MapNewError, left_beside, left_beside_lent, most_to_lend};
 use super::frame::{self, Account};
 use super::memobj::{CreateError, MemObject};
 use super::tryarc::TryArc;
@@ -142,26 +142,35 @@ pub fn test_lend_limits() -> bool {
     c.that("as many as can be", same == usize::from(frame::MAX_OWNERS) - 2);
     drop(many);
 
-    // All that it may have to lend, and not a page more. The budget has room.
+    // All that it may have to lend, and not a page more, or as much as leaves the others enough. The budget has room.
+    let total = frame::stats().0;
     let room = most_to_lend() - N;
     let (mut got, mut next) = (0, 10_000);
     while got + N <= room && server.map_to_lend(at(next), N, at(FROM), LIMIT).is_ok() {
         (got, next) = (got + N, next + N);
     }
-    let rest = room - got;
-    c.that("all of it", rest < N && (rest == 0 || server.map_to_lend(at(next), rest, at(FROM), LIMIT).is_ok()));
-    c.that("no more", matches!(server.map_to_lend(at(next + N), 1, at(FROM), LIMIT), Err(MapNewError::Quota)));
+    let mut rest = room - got;
+    if rest < N {
+        c.that("all of it", rest == 0 || server.map_to_lend(at(next), rest, at(FROM), LIMIT).is_ok());
+        let more = server.map_to_lend(at(next + N), 1, at(FROM), LIMIT);
+        c.that("no more", matches!(more, Err(MapNewError::Quota | MapNewError::NoMemory)));
+    } else {
+        rest = 0;
+        let left = frame::available(Account::Apps);
+        c.that("a quarter is left", left < total / 4 + 2 * N && left + 2 * N >= total / 4);
+    }
+    c.that("more than the first of them", got + rest + N > total / 8 || got + rest + N > (256 << 20) / PAGE_SIZE);
     c.that("the same room again", server.unmap_range(at(10_000), next + rest - 10_000) == got + rest && server.map_to_lend(at(10_000), N, at(FROM), LIMIT).is_ok());
 
     // Little memory left for the programs: no more to lend, although it has had less than it may.
     let mut taken = 0;
-    while let Some(more) = frame::available(Account::Apps).checked_sub(left_beside_lent()).filter(|more| *more > 0) {
+    while let Some(more) = frame::available(Account::Apps).checked_sub(left_beside(2 * N, total)).filter(|more| *more > 0) {
         if a.map_on_demand(at(taken), more.min(512), true, u64::MAX).is_err() {
             break;
         }
         taken += more.min(512);
     }
-    c.that("little memory", frame::available(Account::Apps) <= left_beside_lent() && matches!(server.map_to_lend(at(20_000), 1, at(FROM), LIMIT), Err(MapNewError::NoMemory)));
+    c.that("little memory", frame::available(Account::Apps) <= left_beside(2 * N, total) && matches!(server.map_to_lend(at(20_000), 1, at(FROM), LIMIT), Err(MapNewError::NoMemory)));
     drop(a);
     c.that("enough again", server.map_to_lend(at(20_000), 1, at(FROM), LIMIT).is_ok());
     drop((object, server));

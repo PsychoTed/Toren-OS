@@ -136,7 +136,8 @@ a shell in it. Not there: packet mode (`TIOCPKT`), and listing `/dev/pts`. `VTIM
 What a program does not have on the shell's own terminal yet:
 
 * a signal when the size of the terminal changes, and Ctrl+Z (both work in a terminal that a Linux program makes),
-* more than 512 threads in one process, and more than 64 processes in one app or command,
+* more than 1,024 threads in one process, and more than 1,024 processes in one app or command (somewhat fewer when the app has many
+  connections and files that its processes share),
 * one step at a time: a program that sets the trap flag gets one `SIGTRAP`, and then runs on.
 
 Programs start others with `fork`, `vfork` and `execve`. In QEMU, BusyBox's `sh` runs scripts with pipelines, background jobs and
@@ -171,8 +172,9 @@ Each thread of the program is a thread of the process, with 256 KiB of stack for
 next one (`user/linux-runtime/src/target/threads.rs`). One that waits sleeps on a notification of its own, and
 the thread whose call lets it continue raises that. A slow call to the file service holds up
 the calls of the other threads, not the threads themselves. A signal
-from the same program interrupts a thread that computes at once. The program is told that there is one processor,
-since the kernel does not say how many there are.
+from the same program interrupts a thread that computes at once. The program is told how many processors
+the computer has. Apps that show web pages are told of four, whatever the computer has
+([ADR-0068](adr/0068-protection-against-browser-fingerprints.md)).
 
 ### Files
 
@@ -498,7 +500,7 @@ Programs lock themselves in with these on Linux, and Chromium does
 
 * There is one user, without privileges: `setresuid` and its relatives take that user only (`EPERM` for others), and `capget` says
   that there are no capabilities, unless the program made a [namespace](#namespaces-and-capabilities).
-* `sched_setaffinity` accepts every set with the one processor that programs are told of, and changes nothing.
+* `sched_setaffinity` accepts every set with one of the processors that the program is told of, and changes nothing.
 * All programs have the same priority. `getpriority` and `sched_getscheduler` say so, and another priority or policy gets `EACCES`
   or `EPERM`, where Linux lets every program lower its own.
 * `mlock` succeeds without doing anything, because Toren never writes a program's memory to a disk. When it does one day
@@ -527,7 +529,7 @@ Known differences from Linux:
 * While a child of `vfork` or `posix_spawn` borrows the memory, system calls of the other threads wait. That
   is until the child's `execve` or end.
 * A signal for the program goes to any thread that does not block it, not first to the first thread.
-* A program can have 1,024 files open, and 8,192 when it asks for that with `setrlimit`. Of files on the disk one app can have 4,096
+* A program can have 1,024 files open, and 65,536 when it asks for that with `setrlimit`. Of files on the disk one app can have 65,536
   different ones open.
 * `poll` and `select` read their list anew when the wait goes on. If another thread closed one of the descriptors meanwhile,
   the answer says so. On Linux they wait for the old file, and `select(2)` tells programs not to count on either. All other
