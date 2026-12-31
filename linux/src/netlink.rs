@@ -10,6 +10,8 @@ use crate::calls::{Reply, int};
 use crate::files::Object;
 use crate::sockets::{KIND, Socket};
 use crate::{Connection, End, Errno, Flow, Host, Interface, Peer, Pipe, Pipes, Process};
+use alloc::format;
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use linux_raw_sys::{general as raw, if_arp, ioctl, net, netlink};
@@ -19,6 +21,9 @@ const HEADER: usize = 16;
 /// `struct sockaddr_nl`.
 const ADDRESS: usize = 12;
 const SOL_NETLINK: u32 = 270;
+/// Flags of a route. Not in `linux-raw-sys`.
+const RTF_UP: u32 = 1;
+const RTF_GATEWAY: u32 = 2;
 /// The most in one request. Real ones are below 100 bytes.
 const MAX_REQUEST: usize = 65_536;
 /// `struct ifreq`, and the name in it.
@@ -69,6 +74,7 @@ fn cards(host: &mut impl Host) -> Vec<Card> {
         address: has_network.then_some(Interface {
             address: [127, 0, 0, 1],
             prefix: 8,
+            router: [0; 4],
         }),
     };
     let ethernet = has_network.then(|| Card {
@@ -92,6 +98,57 @@ impl Interface {
     fn broadcast(self) -> [u8; 4] {
         (u32::from_be_bytes(self.address) | !self.mask()).to_be_bytes()
     }
+}
+
+/// `/proc/net/dev`. How much was sent and received is not told.
+pub(crate) fn devices_text(host: &mut impl Host) -> String {
+    let mut out = String::from(
+        "Inter-|   Receive                                                |  Transmit\n \
+         face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs \
+         drop fifo colls carrier compressed\n",
+    );
+    for card in cards(host) {
+        out.push_str(&format!("{:>6}:", card.name));
+        for width in [8, 8, 5, 5, 5, 6, 11, 10, 9, 8, 5, 5, 5, 6, 8, 11] {
+            out.push_str(&format!("{:>width$}", 0));
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// `/proc/net/route`: the router, and the network that this machine is in.
+pub(crate) fn routes_text(host: &mut impl Host) -> String {
+    let heading =
+        "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT";
+    let mut lines = alloc::vec![String::from(heading)];
+    // Linux writes addresses as numbers of this machine, with the first byte last.
+    let number = |address: [u8; 4]| u32::from_le_bytes(address);
+    for card in cards(host)
+        .iter()
+        .filter(|card| card.kind == if_arp::ARPHRD_ETHER)
+    {
+        let Some(own) = card.address else { continue };
+        let mask = own.mask().to_be_bytes();
+        let network = (u32::from_be_bytes(own.address) & own.mask()).to_be_bytes();
+        let up = RTF_UP;
+        let router = (own.router, [0; 4], [0; 4], up | RTF_GATEWAY);
+        let near = ([0; 4], network, mask, up);
+        for (router, network, mask, flags) in [router, near] {
+            if flags != up && router == [0; 4] {
+                continue;
+            }
+            lines.push(format!(
+                "{}\t{:08X}\t{:08X}\t{flags:04X}\t0\t0\t0\t{:08X}\t0\t0\t0",
+                card.name,
+                number(network),
+                number(router),
+                number(mask),
+            ));
+        }
+    }
+    // All lines are as long, with spaces at the end.
+    lines.iter().map(|line| format!("{line:<127}\n")).collect()
 }
 
 /// Add one attribute, or a whole message, with what fills it up to a multiple of 4.

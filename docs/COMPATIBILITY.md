@@ -635,6 +635,9 @@ Which network interfaces there are is told by `AF_NETLINK` sockets (`linux/src/n
 answers itself, without a call to the network. Only `RTM_GETLINK` and `RTM_GETADDR` are answered. Routes and all other questions get `EOPNOTSUPP`, changes get `EPERM`, and
 other kinds of netlink sockets `EPROTONOSUPPORT`.
 
+`/proc/net/dev` and `/proc/net/route` say the same as files, with the router. How much was sent and received is zero there. Wine reads the routes
+before it tells a Windows program anything about network cards: without that file `GetAdaptersAddresses` fails with error 50.
+
 Known differences from Linux:
 
 * The card is always called `eth0`, and its hardware address is told as zeros: a program does not need it, and could recognize the
