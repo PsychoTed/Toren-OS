@@ -120,6 +120,10 @@ impl X86HostOps for Host {
         X86HostVirtAddr::from_usize(phys_to_virt(paddr.as_usize() as u64) as usize)
     }
 
+    fn verw_clears() -> bool {
+        host_cpu::verw_clears()
+    }
+
     // There is only memory that comes and goes. In the guest the program that uses it when it is gone ends, and nothing else.
     fn refuses_access(address: X86GuestPhysAddr) -> bool {
         address.as_usize() as u64 >= super::vm::ADDRESS_END

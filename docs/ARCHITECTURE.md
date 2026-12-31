@@ -420,7 +420,7 @@ revision is compared with AMD's list [\[TSA\]](https://www.amd.com/content/dam/a
 they sleep, since the other thread of the core then gets their part of the buffers. Toren loads no microcode: it comes with the computer's firmware, and `security` says when that is too old. Processors that say that they are safe
 do not pay.
 
-Before a virtual machine runs, `VERW` clears on every processor that uses it. Selection depends on the CPU and microcode exposing the features.
+Before a virtual machine runs, `VERW` clears on every processor that uses it. On AMD the guest is told that it clears, or that the processor is safe, so that it protects its own programs from each other (DOS-325). Selection depends on the CPU and microcode exposing the features.
 This does not cover retpoline or CET.
 
 `LFENCE` stops speculation in the kernel's entry code, and keeps the order when the clock is read. On AMD's and Hygon's processors it holds back what comes after it only with a

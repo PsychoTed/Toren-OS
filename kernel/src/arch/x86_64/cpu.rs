@@ -156,6 +156,12 @@ const fn amd_buffers(signature: u32, eax: u32, ecx: u32, microcode: u32) -> Buff
     if known { Buffers::Cleared } else { Buffers::Left }
 }
 
+/// Does `VERW` clear AMD's buffers here? What a guest is told: it cannot see the microcode.
+pub(crate) fn verw_clears() -> bool {
+    let [_, ebx, ecx, edx] = cpuid(0, 0);
+    is_amd_family_vendor(ebx, edx, ecx) && matches!(buffers(), Buffers::Cleared)
+}
+
 pub(crate) fn buffers() -> Buffers {
     let [max, ebx, ecx, edx] = cpuid(0, 0);
     match (&ebx.to_le_bytes(), &edx.to_le_bytes(), &ecx.to_le_bytes()) {
