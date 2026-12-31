@@ -139,8 +139,10 @@ details follow the AHCI 1.3.1 specification; Linux `libahci` and FreeBSD
   `ahci: result:` line (`OK port N model=... size=...`, `no ATA disk` or
   `FAIL ...`), and the kernel's `Disk: AHCI <BDF> ...` line names the
   controller.
-* Not yet: more
-  than one disk per controller, NCQ, TRIM, hotplug, error recovery (a
+* Every ATA disk on the controller is served, at most 8, each with DMA
+  pages of its own and one command in flight ("Which disks are served"
+  below).
+* Not yet: NCQ, TRIM, hotplug, error recovery (a
   failed command fails the device closed, as in the block service),
   port multipliers and ATAPI.
 
@@ -196,8 +198,8 @@ virtio-blk and AHCI. Read-only on real hardware first (ROADMAP 0.6).
   disable the controller and mask MSI-X) and a full run (blocks 1-4, a
   64 KiB PRP-list transfer, the last block, flush, range checks, read-only
   refusal, one interrupt per command; the host checks the image). The kernel
-  starts the driver at boot (the install boot included) when virtio-blk and AHCI found no disk (see
-  "Which disk the file service uses"); QEMU case `foreign-fs-mbr-nvme`
+  starts the driver at boot (the install boot included) when the search reaches NVMe (see
+  "Which disks are served"); QEMU case `foreign-fs-mbr-nvme`
   reads the foreign file systems of an MBR disk through it and checks that
   not one byte changed.
 * **Writes.** The driver serves the disk writable in `serve` and `install`
@@ -224,10 +226,9 @@ virtio-blk and AHCI. Read-only on real hardware first (ROADMAP 0.6).
 * **Not yet:** Dataset Management (deallocate) for discard: the raw disk
   protocol has no discard yet, and it is needed before the 0.6 wear
   measurements. No test on real NVMe hardware yet.
-* **Which disk.** With several disks the boot order stays virtio-blk, then
-  AHCI, then NVMe (open: prefer the disk with a Toren partition). Each
-  controller waits until the previous one's driver has ended and its
-  retirement (shutdown, reset, DMA reclaim) is finished before it is
+* **Which disk.** See "Which disks are served" below. A
+  controller whose driver ended without a disk is retired (shutdown, reset,
+  DMA reclaim) before the next one is
   prepared, since both use the kernel's single PCI register window
   (DOS-201; this replaced a 2 s retry on `Busy`).
 
@@ -352,23 +353,39 @@ Disks over 2 TiB use the 16-byte commands. Each disk has a page for its rings, a
 
 Not done: UASP, bursts on USB 3 (a transfer waits for each packet's answer), and a second USB disk while Toren runs from one.
 
-## Which disk the file service uses
+## Which disks are served, and which one has the files
 
-With `disk=usb` only a USB disk, and no other driver is started. Otherwise:
+With `disk=usb` only a USB disk, and no other driver is started. Otherwise
+Toren sees every disk in the computer:
 
-At boot the kernel starts `virtio-blk-driver` in `serve` mode on the first
-modern virtio-blk function, if there is one, and then `tfs-server` with the
-`block` endpoint; without one, `ahci-driver` on the first AHCI controller
-with an ATA disk, and without that `nvme-driver` on the first NVMe
-controller with an active namespace, and at last `sdhci-driver` on the
-first SD host controller with a card. Boot waits (up to 20 s) until the server is ready, so its
+* **One driver, several disks.** The kernel starts a driver in `serve` mode on
+  each controller, in the order virtio-blk, AHCI, NVMe, SD. An AHCI driver
+  serves every ATA disk on its controller on one endpoint. It raises the
+  notification `disks` before it serves, one bit for each disk, and the
+  kernel then makes a sender with a badge for each: badge n reaches disk n
+  only. The other drivers have one disk each. The kernel handles at most 16
+  disks.
+* **One partition server for each disk.** It reads the table and looks, without
+  writing, for what the start needs. It answers the kernel in the
+  notification `found`: that it has looked, whether the disk has Toren's
+  files, and whether it has the start partition that this start came from.
+* **The kernel chooses.** The disk with that start partition is used, so with
+  Toren on two disks each starts with its own files. When Toren was not
+  started from a disk (the ISO), it is the first disk that has Toren's files,
+  and without one the first disk. The search ends as soon as the answer is certain.
+  The other partition servers, and drivers that serve no chosen disk, are
+  ended.
+* **In the install boot nothing is chosen.** `installer` gets the endpoint of every
+  disk, `block`, `block2` and so on (docs/INSTALLER.md, "Several disks").
+
+Boot waits (up to 20 s) until the server is ready, so its
 console lines come before the shell.
 
-Before it serves, the driver reads the disk's partition table (the
+Before it serves, the partition server reads the disk's partition table (the
 partition layer, below). TFS lives only in a GPT partition of Toren's own
 type, and the server only ever sees that partition:
 
-| Disk | What happens | Console (driver, then `tfs-server`) |
+| Disk | What happens | Console (`part-server`, then `tfs-server`) |
 | --- | --- | --- |
 | GPT with a Toren TFS partition, table intact | That partition is served | `GPT with N partition(s); serving partition K (Toren TFS, ...)` |
 | The same, but the table was made for a smaller disk (an image copied to a larger card) | Served; the space after the table's end is not used | `the partition table was made for a smaller disk` |
@@ -376,7 +393,7 @@ type, and the server only ever sees that partition:
 | GPT without a Toren partition | Not served; files in RAM | `none of them Toren's: not serving the disk` |
 | MBR without GPT | Listed by `lsblk`, not served to `tfs-server`; readable by `foreign` | `MBR partition table without GPT ...` |
 | Damaged GPT (no valid header with a valid entry array, overlapping entries) | Not served | `WARNING damaged partition table (...)` |
-| No table, first and last 1 MiB zero or block 0 `TOREN-SCRATCH-DISK` (virtio-blk only) | A GPT with one Toren partition is written, then the partition is formatted | `blank virtual test disk: writing a GPT with one Toren partition` |
+| No table, first and last 1 MiB zero or block 0 `TOREN-SCRATCH-DISK` (virtio-blk only) | A GPT with one Toren partition is written when the file service opens the disk, so only on the chosen disk; then the partition is formatted | `blank virtual test disk: writing a GPT with one Toren partition` |
 | No table on a real disk (AHCI) | Not served, never partitioned | `Toren never writes one to a real disk on its own` |
 | No table and other data (virtio-blk) | Not served | `no partition table, and the disk is not blank` |
 
@@ -409,7 +426,7 @@ nothing. A failed
 format leaves a disk that is no longer empty and has no label, so it is
 then left alone. The pool's UUIDs and directory-hash salt come from the kernel's random
 generator (`random_fill`, syscall 36, TFS-026). Not yet done: encryption
-(0.6), more than one disk.
+(0.6).
 
 Tests: `tfs-disk` (QEMU boots twice on one blank 64 MiB image: the first
 writes a GPT, formats the Toren partition and writes `/a.txt`, the second
@@ -461,6 +478,11 @@ part-server: user/gpt.rs + user/block-serve.rs, no DMA grant
   cannot reach memory through the device. The parser still has no
   `unsafe`, no allocation, one sector of buffer, checked arithmetic, and
   host tests with hostile headers and random bytes.
+* **Volume names.** `LABEL` gives the name that a person gave the volume in a
+  partition, for the lists that people choose from. `user/volume-label.rs`
+  reads it from FAT, exFAT, NTFS, ext2/3/4, btrfs, XFS, LUKS 2 and Linux swap, and
+  recognizes BitLocker, whose name is encrypted, with a bounded number of reads, and it is only text to show: control characters become `?`, and
+  nothing is decided from it.
 * **No extra copy.** A client's window is passed on to the driver
   (`ATTACH` into a slot: 0 the partition server's own scratch window for
   the table, 1 `block`, 2 `block-ro`, 3 `block-fat`, 4 `block-slot`), so data is copied once, between the DMA buffer and the

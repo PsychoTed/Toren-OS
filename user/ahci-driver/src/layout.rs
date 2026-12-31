@@ -57,21 +57,24 @@ pub const ATA_WRITE_DMA_EXT: u8 = 0x35;
 pub const ATA_FLUSH_CACHE: u8 = 0xe7;
 pub const ATA_FLUSH_CACHE_EXT: u8 = 0xea;
 
-/// One DMA allocation of `DMA_PAGES`: page 0 holds the command list
-/// (1 KiB aligned), the received-FIS area (256 bytes aligned) and the one
+/// The disks that are served at most.
+pub const DISKS_MAX: usize = 8;
+
+/// One DMA allocation of `DMA_PAGES`: a page for each disk, with its port's
+/// command list (1 KiB aligned), received-FIS area (256 bytes aligned) and one
 /// command table (128 bytes aligned) with its single PRDT entry; the rest is
-/// the bounce buffer.
-pub const DMA_PAGES: u64 = 8;
+/// the bounce buffer, which the disks share (one command at a time).
+pub const DMA_PAGES: u64 = 16;
 pub const COMMAND_LIST: u64 = 0;
 pub const RECEIVED_FIS: u64 = 0x400;
 pub const COMMAND_TABLE: u64 = 0x800;
 pub const PRDT: u64 = COMMAND_TABLE + 0x80;
-pub const DATA: u64 = PAGE;
+pub const DATA: u64 = DISKS_MAX as u64 * PAGE;
 pub const DATA_BYTES: u64 = DMA_PAGES * PAGE - DATA;
 
 const _: () = assert!(COMMAND_LIST.is_multiple_of(1024) && COMMAND_LIST + 32 <= RECEIVED_FIS);
 const _: () = assert!(RECEIVED_FIS.is_multiple_of(256) && RECEIVED_FIS + 256 <= COMMAND_TABLE);
-const _: () = assert!(COMMAND_TABLE.is_multiple_of(128) && PRDT + 16 <= DATA);
+const _: () = assert!(COMMAND_TABLE.is_multiple_of(128) && PRDT + 16 <= PAGE);
 
 /// Where the ABAR lies in its mapped page, and how many bytes of it are
 /// mapped, from the BAR5 register. An ABAR of 4 KiB or more starts the page;
@@ -156,7 +159,7 @@ pub fn prd_count(bytes: u64) -> Option<u32> {
 }
 
 /// The disk as IDENTIFY DEVICE describes it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Identity {
     pub model: [u8; 40],
     pub serial: [u8; 20],

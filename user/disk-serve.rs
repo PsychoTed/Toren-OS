@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The raw disk service (`serve` mode), shared by the block drivers (included with `#[path]`):
-//! one client, the partition server (`part-server`), requests over the `disk` endpoint in disk
-//! sectors (`disk-protocol.rs`), data through the windows the client attaches. The driver never
+//! one client for each disk, a partition server (`part-server`), requests over the `disk` endpoint
+//! in disk sectors (`disk-protocol.rs`), data through the windows the client attaches. A driver
+//! with several disks (AHCI) serves them on the same endpoint: the badge on the client's
+//! capability, which only the kernel can give, says which disk it reaches. The driver never
 //! interprets what it reads or writes: the partition table is parsed in the partition server,
 //! which holds no DMA grant (DOS-180, docs/STORAGE_DRIVERS.md "Partition layer").
 //!
@@ -11,8 +13,8 @@
 //! mode (the driver's `install` argument, given only in the "Install Toren OS" boot), so a
 //! compromised partition server can write inside partitions but cannot rewrite the table.
 //!
-//! Fails closed: after one device error every later transfer gets `ERR_IO`, and the driver
-//! never touches the device again until it is restarted.
+//! Fails closed: after one device error every later transfer to that disk gets `ERR_IO`, and the
+//! driver never touches it again until it is restarted.
 
 use crate::disk_protocol::{
     self as protocol, ATTACH, ERR_BUSY, ERR_DENIED, ERR_IO, ERR_MALFORMED, ERR_READ_ONLY, FAILURE,
@@ -57,8 +59,12 @@ pub trait Disk {
     fn fail(&self);
 }
 
-/// The windows' addresses: slot `n` at `WINDOW_VA + n * WINDOW_STRIDE`. Nothing else is mapped
-/// there in this process, so a wrongly sized object maps there harmlessly and is unmapped again.
+/// The disks that one driver serves at most.
+pub const DISKS_MAX: usize = 8;
+
+/// The windows' addresses: slot `n` of disk `d` at `WINDOW_VA + (d * SLOTS + n) * WINDOW_STRIDE`.
+/// Nothing else is mapped there in this process, so a wrongly sized object maps there harmlessly
+/// and is unmapped again.
 const WINDOW_VA: u64 = 0x5000_0000;
 const WINDOW_STRIDE: u64 = 0x10_0000;
 
@@ -81,7 +87,10 @@ fn take_buffers() -> Option<&'static mut [[u8; MAX_MESSAGE]; 2]> {
     (!taken).then(|| unsafe { &mut *BUFFERS.0.get() })
 }
 
+#[derive(Clone, Copy)]
 struct State {
+    /// The disk's number in this driver.
+    disk: usize,
     /// Which slots hold a mapped window.
     attached: [bool; SLOTS as usize],
     failed: bool,
@@ -117,25 +126,35 @@ impl Access {
     }
 }
 
-/// Serve until the client is gone (`Ok`) or the endpoint fails. `name` prefixes console lines
-/// and is the driver's name in `INFO`.
-pub fn serve(
-    disk: &mut impl Disk,
+/// Serve until every client is gone (`Ok`) or the endpoint fails. `name` prefixes console lines
+/// and is the driver's name in `INFO`. At most [`DISKS_MAX`] disks; a call with badge `n` is for
+/// the `n`th of them, and one without a badge for the first.
+pub fn serve<D: Disk>(
+    disks: &mut [D],
     endpoint: Endpoint,
     name: &str,
     access: Access,
 ) -> Result<(), &'static str> {
-    let sector = disk.sector_size();
-    if sector == 0 || sector > 4096 || !4096u64.is_multiple_of(sector) {
-        return Err("sector size does not divide 4 KiB");
-    }
-    let [request, reply] = take_buffers().ok_or("serve buffers in use")?;
-    let mut state = State {
+    let mut states = [State {
+        disk: 0,
         attached: [false; SLOTS as usize],
         failed: false,
-        table_writes: access == Access::Install || disk.auto_format(),
-        read_only: access == Access::ReadOnly || disk.is_read_only(),
-    };
+        table_writes: false,
+        read_only: true,
+    }; DISKS_MAX];
+    if disks.is_empty() || disks.len() > DISKS_MAX {
+        return Err("no disk, or too many");
+    }
+    for (index, (state, disk)) in states.iter_mut().zip(disks.iter()).enumerate() {
+        let sector = disk.sector_size();
+        if sector == 0 || sector > 4096 || !4096u64.is_multiple_of(sector) {
+            return Err("sector size does not divide 4 KiB");
+        }
+        state.disk = index;
+        state.table_writes = access == Access::Install || disk.auto_format();
+        state.read_only = access == Access::ReadOnly || disk.is_read_only();
+    }
+    let [request, reply] = take_buffers().ok_or("serve buffers in use")?;
     loop {
         let mut message = Message::new(request).map_err(|_| "message buffer")?;
         let mut token = match endpoint.recv(&mut message, Deadline::Never) {
@@ -162,24 +181,32 @@ pub fn serve(
             }
             _ => None,
         };
+        // 1 is the first disk; 0, no badge, is the first too.
+        let index = token
+            .badge()
+            .ok()
+            .and_then(|badge| usize::try_from(badge.saturating_sub(1)).ok());
+        let chosen = index.and_then(|index| Some((disks.get_mut(index)?, states.get_mut(index)?)));
         let capacity = token.capacity().max(HEADER_SIZE);
         let out = &mut reply[HEADER_SIZE..capacity];
-        let result = match decoded {
-            Some((ATTACH, payload, len)) if !extra => {
-                attach(&mut state, window.take(), &payload[..len])
+        let result = match (chosen, decoded) {
+            (Some((_, state)), Some((ATTACH, payload, len))) if !extra => {
+                attach(state, window.take(), &payload[..len])
             }
-            Some((INFO, _, 0)) if window.is_none() => info(disk, &state, out, name),
-            Some((op @ (READ | WRITE), payload, 20)) if window.is_none() => {
-                transfer(disk, &mut state, op, &payload, name)
+            (Some((disk, state)), Some((INFO, _, 0))) if window.is_none() => {
+                info(disk, state, out, name)
             }
-            Some((FLUSH, _, 0)) if window.is_none() => {
+            (Some((disk, state)), Some((op @ (READ | WRITE), payload, 20))) if window.is_none() => {
+                transfer(disk, state, op, &payload, name)
+            }
+            (Some((disk, state)), Some((FLUSH, _, 0))) if window.is_none() => {
                 if state.failed {
                     Err(ERR_IO)
                 } else if !disk.can_flush() {
                     Ok(0)
                 } else {
                     let done = disk.flush();
-                    device(disk, &mut state, done, name)
+                    device(disk, state, done, name)
                 }
             }
             _ => Err(ERR_MALFORMED),
@@ -244,6 +271,10 @@ fn info(disk: &impl Disk, state: &State, out: &mut [u8], name: &str) -> Result<u
     Ok(INFO_BYTES)
 }
 
+fn window_address(state: &State, slot: u64) -> u64 {
+    libtoren::window(WINDOW_VA) + (state.disk as u64 * u64::from(SLOTS) + slot) * WINDOW_STRIDE
+}
+
 /// `ATTACH(window, u32 slot)`: map the window (exactly `WINDOW_PAGES`, writable) into the slot,
 /// replacing the window there.
 fn attach(state: &mut State, window: Option<Handle>, payload: &[u8]) -> Result<usize, u32> {
@@ -255,7 +286,7 @@ fn attach(state: &mut State, window: Option<Handle>, payload: &[u8]) -> Result<u
             return Err(ERR_MALFORMED);
         }
     };
-    let va = libtoren::window(WINDOW_VA) + slot as u64 * WINDOW_STRIDE;
+    let va = window_address(state, slot as u64);
     if state.attached[slot] {
         state.attached[slot] = false;
         // SAFETY: the window this slot mapped before.
@@ -310,7 +341,7 @@ fn transfer(
     if state.failed {
         return Err(ERR_IO);
     }
-    let at = libtoren::window(WINDOW_VA) + u64::from(slot) * WINDOW_STRIDE + u64::from(offset);
+    let at = window_address(state, u64::from(slot)) + u64::from(offset);
     let count = u64::from(count);
     // SAFETY: `check` keeps the range inside the slot's mapped window.
     let done = unsafe {

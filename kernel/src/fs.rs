@@ -91,21 +91,34 @@ pub const FSREAD: &str = "fsread";
 const FSREAD_WAIT_MS: u64 = 120_000;
 /// The boot module that drives a virtio-blk disk.
 const DISK_DRIVER: &str = "virtio-blk-driver";
-/// The boot module that drives an AHCI (SATA) controller's first disk.
+/// The driver's notification for how many disks it serves, one bit each. Disk `n` is reached through a
+/// sender with badge `n` on the driver's endpoint. A driver that does not raise it has one disk.
+const DISKS_CAP: &str = "disks";
+/// The most that a driver serves (`DISKS_MAX` in user/disk-serve.rs).
+const DRIVER_DISKS_MAX: usize = 8;
+/// The partition server's notification for what it found on its disk, in every boot but the installer's.
+const FOUND_CAP: &str = "found";
+/// The bits in it (user/block-serve.rs), besides one that says that it has looked: there is a place for the
+/// user's files; this system was started from a partition of the disk.
+const FOUND_FILES: u64 = 2;
+const FOUND_START: u64 = 4;
+/// How long it may take to look.
+const FOUND_WAIT_MS: u64 = 20_000;
+/// The boot module that drives an AHCI (SATA) controller's disks.
 const AHCI_DRIVER: &str = "ahci-driver";
 /// The boot module that drives an NVMe controller's first namespace, read-only
 /// (docs/STORAGE_DRIVERS.md "NVMe driver plan").
 const NVME_DRIVER: &str = "nvme-driver";
 /// The boot module that drives a memory card in an SD host controller.
 const SD_DRIVER: &str = "sdhci-driver";
-/// These three exit with this code when their controller has no disk (no ATA
+/// All but the first exit with this code when their controller has no disk (no ATA
 /// disk, no active namespace, no card).
 const AHCI_NO_DISK: u32 = 4;
 /// ... and with this one after `list` (the hardware test) named every disk they found.
 const DISKS_LISTED: u32 = 5;
 /// How long one of these drivers may take to bring up its ports or
 /// controller (link detection, disk spin-up, `CAP.TO`) before it serves.
-const AHCI_READY_MS: u64 = 15_000;
+const AHCI_READY_MS: u64 = 30_000;
 /// How long a file command may take.
 #[cfg(feature = "test-cases")]
 const CLIENT_WAIT_MS: u64 = 10_000;
@@ -131,8 +144,13 @@ static INSTALL_BOOT: AtomicBool = AtomicBool::new(false);
 /// installer write only the system partitions of a disk the installer made, and
 /// changes the partition table only to convert the old layout.
 static UPDATE_BOOT: AtomicBool = AtomicBool::new(false);
-/// The partition server's endpoint in the installer's boot, kept for `installer`.
-static INSTALL_DISK: Mutex<Option<TryArc<Endpoint>>> = Mutex::new(None);
+/// The partition servers' endpoints in the installer's boot, one for each disk, kept for `installer`.
+static INSTALL_DISKS: Mutex<Vec<TryArc<Endpoint>>> = Mutex::new(Vec::new());
+/// Their names in its startup block.
+const INSTALL_CAPS: [&str; 16] = [
+    BLOCK_CAP, "block2", "block3", "block4", "block5", "block6", "block7", "block8",
+    "block9", "block10", "block11", "block12", "block13", "block14", "block15", "block16",
+];
 
 /// The partition server's read-only endpoint and the kernel's sender on it (`foreign_grant`).
 struct ForeignDisk {
@@ -190,12 +208,14 @@ fn publish_foreign(to: &Mutex<Option<ForeignDisk>>, endpoint: Option<(TryArc<End
     }
 }
 
-/// Start block driver `driver` on `address` serving `endpoint` (`disk`, RECEIVE).
+/// Start block driver `driver` on `address` serving `endpoint` (`disk`, RECEIVE); it raises in `disks` which it has.
 fn start_block_driver(
     driver: &'static crate::limine::Module, address: (u16, u8, u8, u8), endpoint: &TryArc<Endpoint>,
+    disks: &TryArc<Notification>,
 ) -> Result<Arc<Process>, StartError> {
     let serve = Grant { name: DISK_CAP, object: Object::Endpoint(endpoint.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
-    crate::programs::start_pci_service(driver, address, driver_mode(), &[serve])
+    let disks = Grant { name: DISKS_CAP, object: Object::Notification(disks.clone()), rights: rights::SEND, under: None, flags: 0 };
+    crate::programs::start_pci_service(driver, address, driver_mode(), &[serve, disks])
 }
 
 /// A driver that ended (no disk, a failure) gives its controller back in its
@@ -218,13 +238,41 @@ pub(crate) fn wait_retired(process: &Process) {
 /// retirement worker waits for pending PCIe transactions.
 pub(crate) const RETIRE_WAIT_MS: u64 = 30_000;
 
-/// Start the partition server for the driver serving `disk`: SEND and GRANT on
-/// `disk` (to pass its clients' windows on), RECEIVE on a new `block` endpoint
-/// and, outside the install boot, on new `block-ro` and `block-fat` endpoints. Returns the
-/// `block` endpoint and a holder of a sender on it, so the server never sees
-/// "no sender" before the file service exists. `disk_holder` keeps the
-/// driver's endpoint alive until the partition server holds it.
-fn start_partition_server(disk: &TryArc<Endpoint>, disk_holder: Table) -> Option<(TryArc<Endpoint>, Table)> {
+/// A disk with its partition server. Whoever drops it lets go of the disk: then nobody can reach the server or
+/// the driver any more, and they end.
+struct Served {
+    block: TryArc<Endpoint>,
+    /// Holds a sender on `block`, so the server never sees "no sender" before the file service exists.
+    holder: Table,
+    foreign: Option<(TryArc<Endpoint>, Table, u32)>,
+    fat: Option<(TryArc<Endpoint>, Table, u32)>,
+    slot: Option<(TryArc<Endpoint>, Table, u32)>,
+    conf: Option<(TryArc<Endpoint>, Table, u32)>,
+    works: Option<TryArc<Notification>>,
+    /// `FOUND_*`.
+    found: u64,
+    /// The driver, unless it does more than disks.
+    driver: Option<Arc<Process>>,
+}
+
+impl Served {
+    /// This is the disk that the running system uses.
+    fn publish(self) -> (TryArc<Endpoint>, Table) {
+        publish_foreign(&FOREIGN, self.foreign);
+        publish_foreign(&FAT, self.fat);
+        publish_foreign(&SLOT, self.slot);
+        publish_foreign(&CONF, self.conf);
+        *WORKS.lock() = self.works;
+        (self.block, self.holder)
+    }
+}
+
+/// Start the partition server for a disk that `disk` leads to (a table with a sender on its driver's endpoint, and
+/// that sender): SEND and GRANT on `disk` (to pass its clients' windows on), RECEIVE on a new `block` endpoint
+/// and, outside the install boot, on new `block-ro` and `block-fat` endpoints, and on those for the system that
+/// is not running. `disk` keeps the driver's endpoint alive until the partition server holds it.
+#[inline(never)] // what it holds must not be in the frame below a driver's start (`start_controllers`)
+fn start_partition_server(disk: (&TryArc<Endpoint>, &Table, u32), driver: Option<Arc<Process>>) -> Option<Served> {
     let Ok(server) = module(PART_SERVER) else {
         crate::println!("Disk: {PART_SERVER} module missing, files stay in RAM");
         return None;
@@ -232,56 +280,67 @@ fn start_partition_server(disk: &TryArc<Endpoint>, disk_holder: Table) -> Option
     let block = Endpoint::create()?;
     let holder = Table::with_owner(0).ok()?;
     holder.insert_root(Object::Endpoint(block.clone()), rights::SEND, 0).ok()?;
+    let receive = |name, endpoint: &TryArc<Endpoint>| {
+        Grant { name, object: Object::Endpoint(endpoint.clone()), rights: rights::RECEIVE, under: None, flags: 0 }
+    };
+    let mut grants = Vec::new();
+    grants.try_reserve_exact(8).ok()?;
+    grants.push(Grant {
+        name: DISK_CAP,
+        object: Object::Endpoint(disk.0.clone()),
+        rights: rights::SEND | rights::GRANT,
+        under: Some((disk.1, disk.2)),
+        flags: 0,
+    });
+    grants.push(receive(BLOCK_CAP, &block));
+    let mut served = Served { block, holder, foreign: None, fat: None, slot: None, conf: None, works: None, found: 0, driver };
+    let mut args = alloc::string::String::from(partition_mode());
+    let mut found = None;
     // Both or neither (the install boot).
-    let (foreign, fat) = match (foreign_endpoint(), foreign_endpoint()) {
-        (Some(ro), Some(fat)) => (Some(ro), Some(fat)),
-        _ => (None, None),
-    };
-    let to_disk = Grant { name: DISK_CAP, object: Object::Endpoint(disk.clone()), rights: rights::SEND | rights::GRANT, under: None, flags: 0 };
-    let serve = Grant { name: BLOCK_CAP, object: Object::Endpoint(block.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
-    let started = match (&foreign, &fat) {
-        (Some((ro, _, _)), Some((fat, _, _))) => {
-            let ro = Grant { name: FOREIGN_CAP, object: Object::Endpoint(ro.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
-            let fat = Grant { name: FAT_CAP, object: Object::Endpoint(fat.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
-            // Started from a GPT partition: perhaps a new version on trial.
-            let slot = crate::limine::boot_partition().and_then(|guid| Some((guid, foreign_endpoint()?, foreign_endpoint()?)));
-            match (slot, Notification::create()) {
-                (Some((guid, slot, conf)), Some(works)) => {
-                    let boot = Grant {
-                        name: BOOT_CAP,
-                        object: Object::Notification(works.clone()),
-                        rights: rights::SEND | rights::RECEIVE,
-                        under: None,
-                        flags: 0,
-                    };
-                    let args = alloc::format!("{} boot={:032x}", partition_mode(), u128::from_be_bytes(guid));
-                    *WORKS.lock() = Some(works);
-                    let serve_slot = Grant { name: SLOT_CAP, object: Object::Endpoint(slot.0.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
-                    let serve_conf = Grant { name: CONF_CAP, object: Object::Endpoint(conf.0.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
-                    let started = crate::programs::start_module(server, &args, &[to_disk, serve, ro, fat, serve_slot, serve_conf, boot]);
-                    if started.is_ok() {
-                        publish_foreign(&SLOT, Some(slot));
-                        publish_foreign(&CONF, Some(conf));
-                    }
-                    started
-                }
-                _ => crate::programs::start_module(server, partition_mode(), &[to_disk, serve, ro, fat]),
-            }
+    if let (Some(foreign), Some(fat)) = (foreign_endpoint(), foreign_endpoint()) {
+        grants.push(receive(FOREIGN_CAP, &foreign.0));
+        grants.push(receive(FAT_CAP, &fat.0));
+        (served.foreign, served.fat) = (Some(foreign), Some(fat));
+        // Started from a GPT partition: perhaps a new version on trial.
+        let slot = crate::limine::boot_partition().and_then(|guid| Some((guid, foreign_endpoint()?, foreign_endpoint()?)));
+        if let (Some((guid, slot, conf)), Some(works)) = (slot, Notification::create()) {
+            args = alloc::format!("{args} boot={:032x}", u128::from_be_bytes(guid));
+            grants.push(receive(SLOT_CAP, &slot.0));
+            grants.push(receive(CONF_CAP, &conf.0));
+            grants.push(Grant {
+                name: BOOT_CAP,
+                object: Object::Notification(works.clone()),
+                rights: rights::SEND | rights::RECEIVE,
+                under: None,
+                flags: 0,
+            });
+            (served.slot, served.conf, served.works) = (Some(slot), Some(conf), Some(works));
         }
-        _ => crate::programs::start_module(server, partition_mode(), &[to_disk, serve]),
-    };
-    drop(disk_holder);
-    match started {
-        Ok(_) => {
-            publish_foreign(&FOREIGN, foreign);
-            publish_foreign(&FAT, fat);
-            Some((block, holder))
-        }
+        let looked = Notification::create()?;
+        grants.push(Grant { name: FOUND_CAP, object: Object::Notification(looked.clone()), rights: rights::SEND, under: None, flags: 0 });
+        found = Some(looked);
+    }
+    let process = match crate::programs::start_module(server, &args, &grants) {
+        Ok(process) => process,
         Err(e) => {
             crate::println!("Disk: {PART_SERVER} not started: {e:?}");
-            None
+            return None;
+        }
+    };
+    if let Some(found) = found {
+        let deadline = crate::sched::deadline_after_ms(FOUND_WAIT_MS);
+        while served.found == 0 && process.status().is_none() && crate::time::ticks() < deadline {
+            served.found = found.take_bits();
+            if served.found == 0 {
+                crate::sched::sleep_ms(1);
+            }
+        }
+        if served.found == 0 {
+            crate::println!("Disk: {PART_SERVER} does not say what is on the disk: it is not used");
+            return None;
         }
     }
+    Some(served)
 }
 
 /// The installer's boot: to install, or with `update` to update an installed disk.
@@ -427,16 +486,26 @@ fn create() -> Result<Service, Error> {
     // window) on the partition server's endpoint. Until the server exists, the
     // holder keeps a sender, so the partition server never sees "no sender" at
     // its first receive.
-    let mut disk = start_disk();
-    if install_boot() {
-        // The installer, not the file service, is the partition server's
-        // client: the service keeps its pool in RAM. The holder stays alive
-        // (leaked), so the partition server never sees "no sender".
-        if let Some((block, holder)) = disk.take() {
-            *INSTALL_DISK.lock() = Some(block);
+    let disk = if install_boot() {
+        // The installer, not the file service, is the partition servers'
+        // client: the service keeps its pool in RAM. The holders stay alive
+        // (leaked), so the partition servers never see "no sender".
+        let mut disks = start_disks();
+        if disks.len() > INSTALL_CAPS.len() {
+            crate::println!("Disk: more than {} disks: the last ones are not used", INSTALL_CAPS.len());
+            disks.truncate(INSTALL_CAPS.len());
+        }
+        let mut blocks = INSTALL_DISKS.lock();
+        blocks.try_reserve_exact(disks.len()).map_err(|_| Error::NoMemory)?;
+        for disk in disks {
+            let (block, holder) = disk.publish();
+            blocks.push(block);
             core::mem::forget(holder);
         }
-    }
+        None
+    } else {
+        start_disk()
+    };
     let budget = argon2_budget_kib(crate::mm::stats().phys_free);
     // The desktop's picture, for the file service to show among the files, read only
     // (user/tfs-server/src/shipped.rs). Without a desktop there is none.
@@ -508,42 +577,58 @@ fn server_args(budget_kib: u64, wallpaper: u64, original: bool, buf: &mut [u8; A
     core::str::from_utf8(&buf[..len]).unwrap_or("")
 }
 
-/// Start the virtio-blk driver on the first virtio-blk disk, serving the
-/// block service on a new endpoint. Returns the endpoint and a table holding
-/// a send capability to it, or `None` (with the reason on the console) when
-/// there is no disk or the driver did not start.
+/// The disk for the user's files, with its partition server's endpoint and a table holding a sender on it.
+/// `None` (with the reason on the console) when there is none.
+///
+/// It is the disk that this system was started from. When that has no disk of its own (a CD, or the stick with
+/// the installer) it is the first one with Toren's files, or else the first one, whose other partitions can
+/// be read.
 fn start_disk() -> Option<(TryArc<Endpoint>, Table)> {
+    choose_disk(start_disks())
+}
+
+#[inline(never)]
+fn choose_disk(mut disks: Vec<Served>) -> Option<(TryArc<Endpoint>, Table)> {
+    let best = (0..disks.len()).rev().max_by_key(|&at| disks[at].found)?;
+    let chosen = disks.swap_remove(best);
+    // Nothing reaches the others any more. Their controllers are reset now, not while another driver starts.
+    let unused: Vec<_> = disks.into_iter()
+        .filter_map(|other| other.driver)
+        .filter(|driver| !chosen.driver.as_ref().is_some_and(|used| Arc::ptr_eq(used, driver)))
+        .collect();
+    for driver in unused {
+        wait_retired(&driver);
+    }
+    Some(chosen.publish())
+}
+
+/// Whether the disk that [`start_disk`] looks for is the last of `disks`.
+fn decided(disks: &[Served]) -> bool {
+    let wanted = if crate::limine::boot_partition().is_some() { FOUND_START } else { FOUND_FILES };
+    disks.last().is_some_and(|disk| disk.found & wanted != 0)
+}
+
+/// Every disk in the computer, for the installer; in any other boot no more than it takes to find the right one.
+fn start_disks() -> Vec<Served> {
+    let mut disks = Vec::new();
     if usb_disk() {
-        return start_usb_disk();
+        disks.extend(start_usb_disk());
+        return disks;
     }
     crate::arch::pci::sata_mode_hints();
     if READ_ONLY_BOOT.load(Ordering::Relaxed) {
         list_disks();
     }
-    let Some(address) = crate::arch::pci::first_virtio_block() else {
-        // SATA first, then NVMe, then a memory card; in the install boot too.
-        return DISK_BUSES.into_iter().find_map(start_controllers);
-    };
-    let Ok(driver) = module(DISK_DRIVER) else {
-        crate::println!("Disk: {DISK_DRIVER} module missing, files stay in RAM");
-        return None;
-    };
-    let endpoint = Endpoint::create()?;
-    let holder = Table::with_owner(0).ok()?;
-    holder.insert_root(Object::Endpoint(endpoint.clone()), rights::SEND, 0).ok()?;
-    match start_block_driver(driver, address, &endpoint) {
-        Ok(_) => {
-            crate::arch::pci::note_driver(address, crate::arch::pci::DriverNote::Serving);
-            crate::println!("Disk: virtio-blk {:04x}:{:02x}:{:02x}.{} driver started",
-                address.0, address.1, address.2, address.3);
-            start_partition_server(&endpoint, holder)
+    for bus in DISK_BUSES {
+        if start_controllers(bus, &mut disks).is_none() {
+            crate::println!("Disk: no memory to use more disks");
+            break;
         }
-        Err(e) => {
-            crate::println!("Disk: virtio-blk {:04x}:{:02x}:{:02x}.{} driver not started: {e:?}",
-                address.0, address.1, address.2, address.3);
-            None
+        if decided(&disks) {
+            break;
         }
     }
+    disks
 }
 
 /// Toren is on a USB disk, or is to be installed on one (docs/INSTALLER.md "On a USB disk"):
@@ -615,7 +700,8 @@ const USB_DISK_WAIT_MS: u64 = 45_000;
 
 /// Wait for the USB disk with Toren on it, or for the one to install on. To install, every driver must
 /// have made up its mind, and two disks are one too many: it would be a guess which one is meant.
-fn start_usb_disk() -> Option<UsbDisk> {
+#[inline(never)]
+fn start_usb_disk() -> Option<Served> {
     let mut disks = core::mem::take(&mut *USB_DISKS.lock());
     let deadline = crate::sched::deadline_after_ms(USB_DISK_WAIT_MS);
     loop {
@@ -636,16 +722,18 @@ fn start_usb_disk() -> Option<UsbDisk> {
     };
     let (endpoint, holder) = disks.swap_remove(chosen);
     crate::println!("Disk: a USB disk is used. The disks inside the computer are not.");
-    start_partition_server(&endpoint, holder)
+    let sender = holder.insert_root(Object::Endpoint(endpoint.clone()), rights::SEND | rights::GRANT, 0).ok()?;
+    start_partition_server((&endpoint, &holder, sender), None)
 }
 
-/// The hardware test boot: a normal boot serves only the first disk found, so
-/// before that the driver of every controller in `DISK_BUSES` runs once with `list`. It
+/// The hardware test boot: a normal boot serves only the disk it needs, so
+/// before that the driver of every controller in `REAL_DISK_BUSES` runs once with `list`. It
 /// prints each disk's model and size (serial hidden), touches no sector and
 /// ends, so the log names all of the machine's disks (DOS-217).
+#[inline(never)]
 fn list_disks() {
     use crate::arch::pci::{DriverNote, note_driver};
-    for bus in DISK_BUSES {
+    for bus in REAL_DISK_BUSES {
         let controllers = crate::arch::pci::disk_controllers(bus);
         let (name, kind, _) = disk_driver(bus);
         if controllers.is_empty() {
@@ -685,36 +773,45 @@ fn list_disks() {
 }
 
 /// Where to look for a disk, in this order.
-const DISK_BUSES: [DiskBus; 3] = [DiskBus::Ahci, DiskBus::Nvme, DiskBus::Sd];
+const DISK_BUSES: [DiskBus; 4] = [DiskBus::Virtio, DiskBus::Ahci, DiskBus::Nvme, DiskBus::Sd];
+const REAL_DISK_BUSES: [DiskBus; 3] = [DiskBus::Ahci, DiskBus::Nvme, DiskBus::Sd];
 
 /// The driver's boot module, the controller's name, and what it lacks without a disk.
 fn disk_driver(bus: DiskBus) -> (&'static str, &'static str, &'static str) {
     match bus {
+        DiskBus::Virtio => (DISK_DRIVER, "virtio-blk", "no disk"),
         DiskBus::Ahci => (AHCI_DRIVER, "AHCI", "no ATA disk"),
         DiskBus::Nvme => (NVME_DRIVER, "NVMe", "no active namespace"),
         DiskBus::Sd => (SD_DRIVER, "SD", "no card"),
     }
 }
 
-/// Start the driver for `bus` on each such controller in turn until one
-/// finds a disk and serves it. None of them formats;
-/// `tfs-server` never formats a disk behind them (no `FLAG_AUTO_FORMAT`).
-fn start_controllers(bus: DiskBus) -> Option<(TryArc<Endpoint>, Table)> {
+/// Start the driver for `bus` on each such controller in turn, and a partition server for each of its disks,
+/// until the disk is found ([`decided`]). None of them formats a real disk;
+/// `tfs-server` never formats one behind them (no `FLAG_AUTO_FORMAT`). `None`: out of memory.
+fn start_controllers(bus: DiskBus, disks: &mut Vec<Served>) -> Option<()> {
     let controllers = crate::arch::pci::disk_controllers(bus);
     if controllers.is_empty() {
-        return None;
+        return Some(());
     }
     let (name, kind, empty) = disk_driver(bus);
     let Ok(driver) = module(name) else {
-        crate::println!("Disk: {name} module missing, files stay in RAM");
-        return None;
+        crate::println!("Disk: {name} module missing: no disk at {kind} is used");
+        return Some(());
     };
     for address in controllers {
         let endpoint = Endpoint::create()?;
+        let count = Notification::create()?;
         let holder = Table::with_owner(0).ok()?;
-        holder.insert_root(Object::Endpoint(endpoint.clone()), rights::SEND, 0).ok()?;
+        // RECEIVE only to make the badges, until they are made.
+        let root = holder.insert_root(Object::Endpoint(endpoint.clone()), rights::SEND | rights::GRANT | rights::RECEIVE, 0).ok()?;
+        let mut senders = [0; DRIVER_DISKS_MAX];
+        for (sender, badge) in senders.iter_mut().zip(1..) {
+            *sender = holder.mint_badge(root, rights::SEND | rights::GRANT, 0, badge).ok()?;
+        }
+        holder.close(root).ok()?;
         let (s, b, d, f) = address;
-        let process = match start_block_driver(driver, address, &endpoint) {
+        let process = match start_block_driver(driver, address, &endpoint, &count) {
             Ok(process) => process,
             Err(e) => {
                 crate::println!("Disk: {kind} {s:04x}:{b:02x}:{d:02x}.{f} driver not started: {e:?}");
@@ -740,8 +837,16 @@ fn start_controllers(bus: DiskBus) -> Option<(TryArc<Endpoint>, Table)> {
         }
         match status {
             _ if serving => {
-                crate::println!("Disk: {kind} {s:04x}:{b:02x}:{d:02x}.{f} driver serves its first disk");
-                return start_partition_server(&endpoint, holder);
+                // Raised before the driver served.
+                let count = (count.take_bits().count_ones() as usize).clamp(1, senders.len());
+                crate::println!("Disk: {kind} {s:04x}:{b:02x}:{d:02x}.{f} driver serves {count} disk(s)");
+                for &sender in &senders[..count] {
+                    disks.try_reserve(1).ok()?;
+                    disks.extend(start_partition_server((&endpoint, &holder, sender), Some(process.clone())));
+                    if decided(disks) {
+                        return Some(());
+                    }
+                }
             }
             Some(ExitStatus::Exited(AHCI_NO_DISK)) =>
                 crate::println!("Disk: {kind} {s:04x}:{b:02x}:{d:02x}.{f} has {empty}"),
@@ -753,7 +858,7 @@ fn start_controllers(bus: DiskBus) -> Option<(TryArc<Endpoint>, Table)> {
             wait_retired(&process);
         }
     }
-    None
+    Some(())
 }
 
 /// The partition server's argument: it learns a read-only disk from the driver's `INFO`.
@@ -994,7 +1099,7 @@ pub fn install_code() -> [u8; 4] {
 /// (`argon2-kib=<budget> lang=<code> keymap=<code> <code> <typed>`, and before the code `card=all` or `card=part` for a
 /// network card that is not fully shielded, ADR-0067, and `disk=usb` when the disk is a USB disk, or
 /// `disk=stick` when it is the stick that the computer was started from). It gets
-/// the partition server's endpoint only in the installer's boot; otherwise it
+/// the endpoint of every disk's partition server only in the installer's boot; otherwise it
 /// says how to get there and writes nothing. In the "Update Toren OS" boot the
 /// arguments start with `mode=update`, and it updates the disk instead. To install it also gets
 /// the apps that come with Toren, to read, if there is memory for its copy of them. `console` is lent to it for its
@@ -1031,11 +1136,10 @@ pub fn install_driven(typed: &str, console: Option<TryArc<Terminal>>, drive: Opt
         false => "",
     };
     let args = alloc::format!("{mode}{disk}argon2-kib={budget} lang={lang} keymap={keymap} {card}{code} {typed}");
-    let block = INSTALL_DISK.lock().clone();
     let mut grants = alloc::vec::Vec::new();
-    grants.try_reserve_exact(2).map_err(|_| Error::NoMemory)?;
-    if let Some(block) = block {
-        grants.push(Grant { name: BLOCK_CAP, object: Object::Endpoint(block), rights: rights::SEND | rights::GRANT, under: None, flags: 0 });
+    grants.try_reserve_exact(INSTALL_CAPS.len() + 1).map_err(|_| Error::NoMemory)?;
+    for (block, name) in INSTALL_DISKS.lock().iter().cloned().zip(INSTALL_CAPS) {
+        grants.push(Grant { name, object: Object::Endpoint(block), rights: rights::SEND | rights::GRANT, under: None, flags: 0 });
     }
     if let Some(t) = &console {
         grants.push(Grant { name: "console", object: Object::Console(t.clone()), rights: rights::READ | rights::WRITE, under: None, flags: 0 });

@@ -79,9 +79,10 @@ impl Room {
         encryption_note();
         say!(
             "To install Toren OS on {} ({}), type this code (valid until restart):\n    install \
-             {expected}\n",
+             {}\n",
             disk.name(),
-            Size(disk.bytes())
+            Size(disk.bytes()),
+            disks::Command(expected)
         );
     }
 }
@@ -138,7 +139,8 @@ pub fn ask(
     all: &gpt::Layout,
     stick: bool,
 ) -> Result<Place, Stop> {
-    let mut asked = false;
+    // The disk itself was a choice.
+    let mut asked = disks::several();
     let mut room = None;
     if let Space::Room(found) = space {
         asked = true;
@@ -174,7 +176,13 @@ impl Place {
     /// The plan, for the screen.
     pub fn plan(&self, disk: &Disk, encrypted: bool) -> String {
         let mut text = String::new();
-        let _ = writeln!(text, "  Disk: {} ({})", disk.name(), Size(disk.bytes()));
+        let _ = writeln!(
+            text,
+            "  {}: {} ({})",
+            disks::Heading,
+            disk.name(),
+            Size(disk.bytes())
+        );
         let _ = writeln!(
             text,
             "  Created: Toren OS, {}, {}",
@@ -239,9 +247,10 @@ pub fn finish_cut_off(block: Handle, disk: &Disk, expected: &str, typed: &str) -
              only one of the partition table's two copies has the new partitions. The installation \
              is complete otherwise, with the password and the recovery key that were chosen then.\n\
              To finish it on {} ({}), type this code (valid until restart):\n    install \
-             {expected}\n",
+             {}\n",
             disk.name(),
-            Size(disk.bytes())
+            Size(disk.bytes()),
+            disks::Command(expected)
         );
         return 0;
     }
