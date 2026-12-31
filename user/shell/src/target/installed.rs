@@ -100,6 +100,7 @@ impl Words {
             language: self.language.as_str(),
             colours: self.colours,
             font,
+            x11: false,
         }
     }
 }
@@ -898,6 +899,7 @@ impl Shell {
                 language: self.lang.code(),
                 colours: [0; _],
                 font: None,
+                x11: false,
             };
             let keyboard = self.nothing_to_read()?;
             *making = Some(self.start_with(app, keyboard, desktop)?);
@@ -930,6 +932,8 @@ impl Shell {
             }
             programs.take_new(program)?;
         }
+        let is_wine = core::ptr::eq(place, &wine);
+        let x11 = is_wine && programs.needs_x11(program)?;
         drop(programs);
         let version = version(place.as_str());
         let args = super::apps::text(format_args!("own {version}"))?;
@@ -948,7 +952,10 @@ impl Shell {
         if let Some(line) = line {
             keyboard.say(line.as_str());
         }
-        let desktop = words.desktop(windows, self.font);
+        let desktop = Desktop {
+            x11,
+            ..words.desktop(windows, self.font)
+        };
         let programs = self.start_app(app, &keyboard, Some(desktop))?;
         let (programs, input) = self.hear_end(programs, keyboard)?;
         Ok(State::Runs(programs, input, key))

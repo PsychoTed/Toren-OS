@@ -40,7 +40,8 @@ own that are not part of Toren. Their licenses are in `licenses/driver-vm.txt` o
 them ([tools/driver-vm/licenses.txt](tools/driver-vm/licenses.txt)).
 
 `tools/x11` builds the X server for apps ([ADR-0077](docs/adr/0077-windows-of-x11-programs.md)): Xwayland (MIT) and
-xwayland-satellite (MPL-2.0), unchanged programs of their own. They are published with their source and licenses. No image has them yet.
+xwayland-satellite (MPL-2.0), unchanged programs of their own. An image carries both. Their licenses are in `licenses/x11.txt` on the image, and
+their source is published with them.
 
 An image can also carry Linux apps for the installer to put on the disk ([docs/INSTALLER.md](docs/INSTALLER.md), "Apps that come
 with Toren"): Flathub's packages of Wine (`org.winehq.Wine`, LGPL-2.1-or-later), of its parts Wine Mono

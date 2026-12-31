@@ -36,8 +36,9 @@ Nobody has seen the version, so it keeps its number.
 |-|-|
 |`toren-os-<version>-x86_64.iso`|Toren. The licenses are on it, in `licenses/`|
 |`SHA256SUMS.txt`|To check a download. It protects against a damaged file, not against somebody who can change the release|
-|`licenses.txt`, `driver-vm-licenses.txt`|The same licenses, to read without the ISO. `tools/licenses.py` collects Toren's from what it is built with|
+|`licenses.txt`, `driver-vm-licenses.txt`, `x11-licenses.txt`|The same licenses, to read without the ISO. `tools/licenses.py` collects Toren's from what it is built with|
 |`driver-vm-sources.tar`|The source of the Linux in the driver VM. The GPL asks for it beside the programs|
+|`x11-sources.tar`|The source of the X server for apps (`tools/x11`)|
 |`linux-apps-sources-*.tar`, `linux-apps-sources.txt`, `linux-apps-licenses.txt`|The source of Wine and of everything that comes with it, what each part was built from, and the licenses. Not in a release without Wine|
 
 **Wine** comes with a release, unless the box "With Wine" is cleared: then the ISO is 630 MB smaller, and Windows programs need
