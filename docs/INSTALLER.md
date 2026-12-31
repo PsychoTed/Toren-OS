@@ -563,6 +563,8 @@ sections above describe. Both use the same installer, `user/installer`, with the
   all the changes, Toren's place, the password and the code that the person typed. The installer looks at the disk again, compares it with what the
   window was shown (its size and the checksum of its partition table), and refuses anything that does not fit before it writes. The partition server checks every change once
   more.
+* **Starting it takes time.** The kernel copies the installer, with the whole system in it, before the window is there: seconds on a slow computer. The
+  desktop waits up to 30 seconds for that.
 * **The window can be closed** during the installation, which goes on. A new window shows how far it is. There is one installer at a time: while
   the window's runs, `install` in a terminal is refused, and the other way round.
 * **The recovery key** stays in the installer, which gives the window the words to show. The window forgets them and the password when the installation begins.
@@ -630,8 +632,8 @@ parts for .NET programs (Mono) and for web pages in programs (Gecko), and the ru
 * **`make iso` fetches them** when the ones in `vendor/` are more than a day old, so a new ISO has new versions.
   `make iso LINUX_APPS=` leaves them out, and so do the builds on GitHub. With Wine the ISO is about 760 MB instead of 130 MB,
   and the apps take about 1.4 GB on the disk.
-* **Only the entries that install load the bundle.** The kernel gives the installer a copy of it to read, if it needs no more than a
-  quarter of the free memory.
+* **Only the entries that install load the bundle.** The installer reads it where the boot loader put it, so it takes no more memory than
+  that, and the window does not wait for a copy. For this `make iso` fills the file's last page with zeros.
 * **It is done last, before the partition table is written.** If it fails, or if there is no room, Toren is installed without the
   apps, the installer says so, and the app library has them.
 * A disk that is updated from the stick does not get them. They are in the app library.

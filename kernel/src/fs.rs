@@ -1160,10 +1160,15 @@ fn start_installer(installer: &'static crate::limine::Module, typed: &str, with:
     let code = install_code();
     let code = core::str::from_utf8(&code).unwrap_or("");
     let apps = BootModuleGrant::find(LINUX_APPS, "apps", LINUX_APPS_MAX).filter(|_| install_boot() && !update_boot());
-    // The copy may not take more than a quarter of what is free.
-    let free = crate::mm::stats().phys_free;
-    let apps = apps.filter(|apps| apps.len() as u64 <= free / 4);
-    let budget = argon2_budget_kib(free - apps.as_ref().map_or(0, BootModuleGrant::len) as u64);
+    // Hundreds of megabytes, which `make iso` ends with a whole page: a copy would take longer than the desktop waits for a window.
+    let apps = apps.and_then(|apps| {
+        let whole = apps.in_place();
+        if whole.is_none() {
+            crate::println!("Installer: {LINUX_APPS} does not end with a whole page, and is left out");
+        }
+        whole
+    });
+    let budget = argon2_budget_kib(crate::mm::stats().phys_free);
     let lang = crate::user_shell::lang();
     let lang = if lang.is_empty() { "en" } else { lang.as_str() };
     let keymap = crate::arch::keymap().code();

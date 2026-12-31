@@ -359,6 +359,8 @@ define make_iso
 	$(if $(X11),cp $(addprefix $(X11)/,$(X11_PROGRAMS)) $(2)/boot/user/)
 	$(if $(X11),cp $(X11)/x11-licenses.txt $(2)/licenses/x11.txt)
 	$(if $(LINUX_APPS),cp $(LINUX_APPS_BUNDLE) $(2)/boot/user/linux-apps.bundle)
+	# A whole number of pages: the installer reads it where the boot loader puts it (kernel/src/fs.rs).
+	$(if $(LINUX_APPS),truncate -s %4096 $(2)/boot/user/linux-apps.bundle)
 	$(if $(LINUX_APPS),cp tools/app-bundle/licenses.txt $(2)/licenses/linux-apps.txt)
 	$(call pack_iso,$(2),$(3))
 	@echo "Done: $(3)"
