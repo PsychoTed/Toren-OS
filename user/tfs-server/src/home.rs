@@ -122,6 +122,7 @@ impl<D: BlockDevice> Service<D> {
             if let Some(home) = &mut tree.home {
                 home.is_open = is_open;
             }
+            tree.tell_all();
             held.extend(tree.held());
         }
         if !is_open {

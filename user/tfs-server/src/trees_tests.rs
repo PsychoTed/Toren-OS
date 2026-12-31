@@ -3,14 +3,16 @@
 //! the same operations as on the library's own files in memory must give the same.
 
 use super::*;
+use crate::files::told::Counts;
 use crate::files::{Disk, Service as Channel};
 use crate::protocol::{
-    ERR_BUSY, ERR_DENIED, ERR_GRANTS_FULL, ERR_LOST, ERR_MALFORMED, ERR_REVOKED, GRANT, KIND_FILE,
-    MAP_IF_WRITTEN, MAP_OR_COPY, PICKED, PICKED_FILE, RIGHT_READ, RIGHT_WRITE, SHARED_BYTES,
-    TREE_ADD_NAME, TREE_CLOSE_DOOR, TREE_CREATE, TREE_CREATE_LINK, TREE_DOOR, TREE_DOOR_FILE,
-    TREE_HOLD, TREE_IN_USE, TREE_LIST, TREE_LOOKUP, TREE_MAKE_ROOM, TREE_MAP, TREE_MODIFIED,
-    TREE_PAGES, TREE_PERMISSIONS, TREE_PICKS, TREE_READ, TREE_READ_SHARED, TREE_RELEASE,
-    TREE_REMOVE, TREE_RENAME, TREE_SIZE, TREE_SPACE, TREE_STAT, TREE_SYNC, TREE_WALK, TREE_WRITE,
+    COUNTS, ERR_BUSY, ERR_DENIED, ERR_GRANTS_FULL, ERR_LOST, ERR_MALFORMED, ERR_REVOKED, GRANT,
+    KIND_FILE, MAP_IF_WRITTEN, MAP_OR_COPY, PICKED, PICKED_FILE, RIGHT_READ, RIGHT_WRITE,
+    SHARED_BYTES, TREE_ADD_NAME, TREE_CLOSE_DOOR, TREE_COUNTS, TREE_CREATE, TREE_CREATE_LINK,
+    TREE_DOOR, TREE_DOOR_FILE, TREE_HOLD, TREE_IN_USE, TREE_LIST, TREE_LOOKUP, TREE_MAKE_ROOM,
+    TREE_MAP, TREE_MODIFIED, TREE_PAGES, TREE_PERMISSIONS, TREE_PICKS, TREE_READ, TREE_READ_SHARED,
+    TREE_RELEASE, TREE_REMOVE, TREE_RENAME, TREE_SIZE, TREE_SPACE, TREE_STAT, TREE_SYNC, TREE_WALK,
+    TREE_WRITE, count_of,
 };
 use crate::service::doors::{MAX_DOOR_FILES, MAX_DOORS};
 use crate::service::kept::Lent;
@@ -18,7 +20,7 @@ use crate::service::mapped::{PARTS, PARTS_FOR_COPIES, Pages};
 use crate::service::trees::REMOVE_STEP;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use proptest::prelude::*;
 use std::format;
 use tfs::dev::{BlockDevice, IoError, MemDevice};
@@ -43,8 +45,49 @@ impl Channel for Client {
     ) -> Result<(u32, usize), HostError> {
         let (service, now) = &mut *self.0.borrow_mut();
         let request = message[..len].to_vec();
-        Ok(service.handle_tree(self.1, op, &request, message, *now))
+        let answer = service.handle_tree(self.1, op, &request, message, *now);
+        service.tell_changes();
+        Ok(answer)
     }
+
+    fn counts(&mut self, _place: usize) -> Option<Box<dyn Counts>> {
+        counts(&self.0, self.1)
+    }
+}
+
+struct CountsPage([Cell<u64>; COUNTS]);
+
+impl told::Counts for CountsPage {
+    fn raise(&self, at: usize) {
+        self.0[at].update(|count| count + 1);
+    }
+    fn share(&self) -> Result<libtoren::OwnedHandle, libtoren::Error> {
+        Err(libtoren::Error::NotSupported)
+    }
+    fn read(&self, at: usize) -> u64 {
+        self.0[at].get()
+    }
+}
+
+/// The page of tree `.1`, as its clients see it.
+struct ReadCounts(Shared, usize);
+
+impl Counts for ReadCounts {
+    fn read(&self, at: usize) -> u64 {
+        let service = &self.0.borrow().0;
+        let tree = service.trees.list.get(&self.1);
+        let counts = tree.and_then(|tree| tree.counts.as_ref());
+        counts.map_or(0, |counts| counts.read(at))
+    }
+}
+
+/// `TREE_COUNTS`, checked as the server does it.
+fn counts(shared: &Shared, id: usize) -> Option<Box<dyn Counts>> {
+    let service = &mut shared.borrow_mut().0;
+    service.check(id, None, TREE_COUNTS, b"").ok()?;
+    let make = || Some(Box::new(CountsPage([const { Cell::new(0) }; COUNTS])) as Box<_>);
+    service.lend_counts(id, b"", make).ok()?;
+    Some(Box::new(ReadCounts(shared.clone(), id)))
 }
 
 fn service() -> Shared {
@@ -79,6 +122,7 @@ fn request(shared: &Shared, id: usize, op: u32, parts: &[&[u8]]) -> (u32, Vec<u8
     let (service, now) = &mut *shared.borrow_mut();
     let mut out = [0; MAX_REPLY];
     let (op, len) = service.handle_tree(id, op, &parts.concat(), &mut out, *now);
+    service.tell_changes();
     (op, out[..len].to_vec())
 }
 
@@ -918,6 +962,10 @@ impl Channel for Sharing {
         len: usize,
     ) -> Result<(u32, usize), HostError> {
         self.0.call(op, message, len)
+    }
+
+    fn counts(&mut self, place: usize) -> Option<Box<dyn Counts>> {
+        self.0.counts(place)
     }
 
     fn read_shared(&mut self, file: Node, offset: u64, buf: &mut [u8]) -> Option<usize> {
@@ -2077,6 +2125,10 @@ impl Channel for Checked {
         message[..reply.len()].copy_from_slice(&reply);
         Ok((op, reply.len()))
     }
+
+    fn counts(&mut self, _place: usize) -> Option<Box<dyn Counts>> {
+        counts(&self.0, 0)
+    }
 }
 
 fn an_app() -> (Shared, Disk<Checked>) {
@@ -2837,4 +2889,303 @@ fn only_its_key_opens_a_home() {
     assert_eq!(service.set_home_open(&request), Err(ERR_NOT_FOUND));
     // Nobody has the home as an ordinary tree.
     assert_eq!(service.open_tree(1, b"/user", 5, false), Err(ERR_DENIED));
+}
+
+/// A client without counts, which asks for everything.
+struct Asking(Client);
+
+impl Channel for Asking {
+    fn call(
+        &mut self,
+        op: u32,
+        message: &mut [u8; 4080],
+        len: usize,
+    ) -> Result<(u32, usize), HostError> {
+        self.0.call(op, message, len)
+    }
+}
+
+/// Clients of the same files: 0 and 1 are two processes of one app, 2 has a folder of theirs, and 3 is somebody else who asks for everything.
+struct Many {
+    shared: Shared,
+    told: [Disk<Client>; 3],
+    asking: [Disk<Asking>; 2],
+}
+
+const NAMES: [&[u8]; 4] = [b"a", b"b", b"c", b"inner"];
+
+/// Names from the front of `path`, at most three.
+fn names(path: u8) -> Vec<&'static [u8]> {
+    let name = |shift: u8| NAMES[usize::from(path >> shift & 3)];
+    let len = usize::from(path >> 6).clamp(1, 3);
+    [name(0), name(2), name(4)][..len].to_vec()
+}
+
+fn full(names: &[&[u8]]) -> Vec<u8> {
+    [&b"/linux/"[..], &names.join(&b'/')].concat()
+}
+
+impl Many {
+    fn new() -> Many {
+        let shared = service();
+        let first = open(&shared, 0);
+        let root = shared.borrow().0.trees.list[&0].root;
+        let second = Disk::new(Client(shared.clone(), 0), root);
+        let mut other = Disk::new(Client(shared.clone(), 0), root);
+        let inner = other.create(root, b"inner", Kind::Folder, 0o755).unwrap();
+        let tree = |id, path: &[u8]| {
+            let opened = shared.borrow_mut().0.open_tree(id, path, 5, false);
+            opened.unwrap()
+        };
+        assert_eq!(tree(2, b"/linux/inner"), inner);
+        let third = Disk::new(Client(shared.clone(), 2), inner);
+        let asking = [(8, &b"/linux"[..]), (9, b"/linux/inner")].map(|(id, path)| {
+            let root = tree(id, path);
+            Disk::new(Asking(Client(shared.clone(), id)), root)
+        });
+        Many {
+            shared,
+            told: [first, second, third],
+            asking,
+        }
+    }
+
+    /// Every client gets the answer now that one gets who never keeps any.
+    fn compare(&mut self, path: u8) {
+        for (i, told) in self.told.iter_mut().enumerate() {
+            let asking = &mut self.asking[i / 2];
+            let root = told.root();
+            let names = names(path);
+            // What they do about a folder that is gone is up to the test of walks.
+            let (Ok(a), Ok(b)) = (
+                told.walk(root, None, &names),
+                asking.walk(root, None, &names),
+            ) else {
+                panic!("the root is always there");
+            };
+            assert_eq!(
+                (a.folder, &a.found, a.missing),
+                (b.folder, &b.found, b.missing),
+                "client {i}, {names:?}"
+            );
+            for (node, metadata) in a.found {
+                assert_eq!(told.metadata(node), asking.metadata(node));
+                if metadata.kind == Kind::Link {
+                    assert_eq!(told.read_link(node), asking.read_link(node));
+                }
+            }
+            let name = names[0];
+            assert_eq!(told.lookup(root, name), asking.lookup(root, name));
+        }
+    }
+
+    /// A change by client `who`, or by path if there is none. Many are refused, which is also a test.
+    fn change(&mut self, who: u8, what: u8, path: u8, other: u8) {
+        let (from, to) = (names(path), names(other));
+        let Some(client) = self.told.get_mut(usize::from(who)) else {
+            let service = &mut self.shared.borrow_mut().0;
+            // The folder that is a tree of its own stays.
+            if from == [b"inner"] || to == [b"inner"] {
+                return;
+            }
+            let (from, to) = (full(&from), full(&to));
+            service.settle();
+            let _ = match what % 5 {
+                0 => service.write(&from, 0, b"text"),
+                1 => service.remove(&from),
+                2 => service.rename(&from, &to),
+                3 => service.mutate(&from, |fs, vol, dir, name| {
+                    fs.symlink(vol, dir, name, b"b/c").map(drop)
+                }),
+                _ => service.mutate(&from, |fs, vol, dir, name| {
+                    fs.mkdir(vol, dir, name).map(drop)
+                }),
+            };
+            service.tell_changes();
+            return;
+        };
+        let root = client.root();
+        let mut folder_of = |names: &[&[u8]]| {
+            let (_, above) = names.split_last().unwrap();
+            let mut at = root;
+            for name in above {
+                at = client.lookup(at, name).ok()?.0;
+            }
+            Some(at)
+        };
+        let (Some(at), Some(there)) = (folder_of(&from), folder_of(&to)) else {
+            return;
+        };
+        let (name, new) = (from.last().unwrap(), to.last().unwrap());
+        let is_inner = |folder: Node, name: &[u8]| folder == root && name == b"inner";
+        if is_inner(at, name) || is_inner(there, new) {
+            return;
+        }
+        let node = client.lookup(at, name).map(|(node, _)| node);
+        let _ = match (what % 9, node) {
+            (0, _) => client.create(at, name, Kind::File, 0o644).map(drop),
+            (1, _) => client.create(at, name, Kind::Folder, 0o755).map(drop),
+            (2, _) => client.create_link(at, name, &to.join(&b'/')),
+            (3, _) => client.remove(at, name),
+            (4, _) => client.rename(at, name, there, new),
+            (5, Ok(node)) => client.add_name(node, there, new),
+            (6, Ok(node)) => client.set_permissions(node, 0o600 | u16::from(other & 7)),
+            (7, Ok(node)) => client.write_file(node, other.into(), b"more").map(drop),
+            (8, Ok(node)) => client.set_modified(node, other.into()),
+            _ => Ok(()),
+        };
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+    /// Whoever changes something, what clients keep of the answers never shows (ADR-0078).
+    #[test]
+    fn kept_answers_are_as_new_ones(
+        changes in prop::collection::vec(any::<(u8, u8, u8, u8, u8, u8)>(), 1..80)
+    ) {
+        let mut many = Many::new();
+        for (who, what, path, other, look, again) in changes {
+            many.compare(look);
+            many.change(who % 4, what, path, other);
+            for path in [look, path, other, again] {
+                many.compare(path);
+            }
+        }
+    }
+}
+
+fn all_counts(shared: &Shared, id: usize) -> Vec<u64> {
+    let page = ReadCounts(shared.clone(), id);
+    (0..COUNTS).map(|at| page.read(at)).collect()
+}
+
+/// The page says nothing of what others do with files that the client has not found.
+#[test]
+fn counts_are_about_what_the_client_knows() {
+    let shared = service();
+    let mut files = open(&shared, 0);
+    let root = files.root();
+    let known = files.create(root, b"known", Kind::File, 0o644).unwrap();
+    let hidden = files.create(root, b"hidden", Kind::Folder, 0o755).unwrap();
+    // As after a start: the client has asked for the root and one file.
+    shared.borrow_mut().0.close_tree(0);
+    let mut files = open(&shared, 0);
+    assert_eq!(files.lookup(root, b"known").unwrap().0, known);
+    files.metadata(root).unwrap();
+    let before = all_counts(&shared, 0);
+    assert_ne!(before[0], 0);
+    let change = |path: &[u8]| {
+        let service = &mut shared.borrow_mut().0;
+        service.write(path, 0, b"text").unwrap();
+        service.tell_changes();
+    };
+    change(b"/linux/hidden/new");
+    change(b"/elsewhere");
+    let badge = grant(&shared, b"/elsewhere", RIGHT_READ);
+    assert!(shared.borrow_mut().0.grants().revoke(badge));
+    shared.borrow_mut().0.tell_changes();
+    assert_eq!(all_counts(&shared, 0), before);
+    // Those that it knows are counted, and no others: a file, and a folder with a new name in it.
+    change(b"/linux/known");
+    let mut expected = before.clone();
+    expected[count_of(known)] += 1;
+    assert_eq!(all_counts(&shared, 0), expected);
+    change(b"/linux/new");
+    let after = all_counts(&shared, 0);
+    assert!(after[count_of(root)] > expected[count_of(root)]);
+    expected[count_of(root)] = after[count_of(root)];
+    assert_eq!(after, expected);
+    assert_ne!(count_of(hidden), count_of(root));
+}
+
+/// A client that asks for more than the service remembers still finds out about the first ones.
+#[test]
+fn what_is_forgotten_is_not_kept() {
+    let shared = service();
+    let mut files = open(&shared, 0);
+    let root = files.root();
+    let first = files.create(root, b"first", Kind::File, 0o644).unwrap();
+    assert_eq!(files.metadata(first).unwrap().size, 0);
+    // Another process of the same app.
+    let mut other = Disk::new(Client(shared.clone(), 0), root);
+    for i in 0..300u32 {
+        let name = format!("{i}");
+        other
+            .create(root, name.as_bytes(), Kind::File, 0o644)
+            .unwrap();
+    }
+    assert!(!shared.borrow().0.trees.list[&0].knows(first));
+    {
+        let service = &mut shared.borrow_mut().0;
+        service.write(b"/linux/first", 0, b"text").unwrap();
+        service.tell_changes();
+    }
+    // It has to find the file again, as any that it has not used for long.
+    assert_eq!(files.metadata(first), Err(HostError::NotFound));
+    assert_eq!(files.lookup(root, b"first").unwrap().1.size, 4);
+}
+
+/// Closing the home counts at once also for names that the program has just asked for, and so does the end of the tree.
+#[test]
+fn kept_answers_end_with_the_access() {
+    let (shared, mut app) = home();
+    let root = app.root();
+    set_open(&shared, true);
+    let (letter, metadata) = app.lookup(root, b"letter").unwrap();
+    assert_eq!(app.metadata(letter), Ok(metadata));
+    assert_eq!(app.lookup(root, b"apps"), Err(HostError::NotFound));
+    set_open(&shared, false);
+    assert_eq!(app.lookup(root, b"letter"), Err(HostError::Denied));
+    assert_eq!(app.metadata(letter), Err(HostError::Denied));
+    let walk = app.walk(root, None, &[b"letter"]);
+    assert_eq!(walk.unwrap_err(), HostError::Denied);
+    set_open(&shared, true);
+    assert_eq!(app.lookup(root, b"letter"), Ok((letter, metadata)));
+    shared.borrow_mut().0.close_tree(0);
+    assert_eq!(all_counts(&shared, 0), [0; COUNTS]);
+    assert!(app.lookup(root, b"letter").is_err());
+}
+
+/// What the user takes back of a picked file is seen in its permissions, also those that were kept.
+#[test]
+fn kept_permissions_of_picked_files_follow_the_grant() {
+    let (shared, mut app) = an_app();
+    let badge = grant(&shared, b"/film", RIGHT_READ | RIGHT_WRITE);
+    assert!(bring(&shared, badge, &KEY).is_ok());
+    let file = find(&mut app, &[PICKED, b"1", b"film"]).unwrap();
+    for _ in 0..2 {
+        assert_eq!(app.metadata(file).unwrap().permissions, 0o644);
+    }
+    shared.borrow_mut().0.grants().revoke(badge);
+    shared.borrow_mut().0.tell_changes();
+    let after = app.metadata(file).map(|metadata| metadata.permissions);
+    assert_ne!(after, Ok(0o644));
+}
+
+/// After a failed change is dropped, and after the disk had to be mounted again.
+#[test]
+fn a_failed_change_is_not_kept() {
+    let mut many = Many::new();
+    many.compare(0);
+    let service = &mut many.shared.clone();
+    let failed = service
+        .borrow_mut()
+        .0
+        .mutate(b"/linux/a", |fs, vol, dir, name| {
+            fs.create_at(vol, dir, name, None)?;
+            Err(FsError::PoolFull)
+        });
+    assert!(failed.is_err());
+    service.borrow_mut().0.tell_changes();
+    many.compare(0);
+    let before = all_counts(service, 0)[0];
+    service.borrow_mut().0.remount();
+    service.borrow_mut().0.drop_changes();
+    service.borrow_mut().0.tell_changes();
+    assert!(all_counts(service, 0)[0] > before);
+    many.change(3, 0, 0, 0);
+    many.compare(0);
+    let root = many.told[0].root();
+    assert_eq!(many.told[0].lookup(root, b"a").unwrap().1.size, 4);
 }

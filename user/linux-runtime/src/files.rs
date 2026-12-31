@@ -14,6 +14,7 @@ use crate::protocol::{
     TREE_READ_LINK, TREE_RELEASE, TREE_REMOVE, TREE_RENAME, TREE_SIZE, TREE_SPACE, TREE_STAT,
     TREE_SYNC, TREE_WALK, TREE_WRITE,
 };
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE};
@@ -23,6 +24,10 @@ use toren_linux::{
     Entry, Files, HostError, Kind, Lock, LockOwner, Metadata, Node, OpenFile, OpenState, Opened,
     Walk, walk_one,
 };
+
+#[path = "told.rs"]
+pub mod told;
+use told::{Counts, Told};
 
 /// The most that a request or a reply holds.
 const PAYLOAD: usize = MAX_MESSAGE - HEADER_SIZE;
@@ -51,6 +56,11 @@ pub trait Service {
     fn read_shared(&mut self, _file: Node, _offset: u64, _buf: &mut [u8]) -> Option<usize> {
         None
     }
+
+    /// The counts of what changes in the tree (`TREE_COUNTS`), which is the program's `place`. `None`: everything has to be asked.
+    fn counts(&mut self, _place: usize) -> Option<Box<dyn Counts>> {
+        None
+    }
 }
 
 /// A node's number has the place that it is in above these bits, and below bit 62, which marks what is not on a disk
@@ -66,6 +76,7 @@ struct Place<S> {
     name: Vec<u8>,
     /// The program changes nothing there. The service sees to that; here it gets the right answers.
     to_read: bool,
+    told: Told,
 }
 
 pub struct Disk<S> {
@@ -176,6 +187,7 @@ impl<S: Service> Disk<S> {
             root,
             name: Vec::new(),
             to_read: false,
+            told: Told::new(),
         };
         Disk {
             places: Vec::from([first]),
@@ -192,6 +204,7 @@ impl<S: Service> Disk<S> {
             root,
             name: name.into(),
             to_read,
+            told: Told::new(),
         });
     }
 
@@ -200,6 +213,8 @@ impl<S: Service> Disk<S> {
     pub fn set_services(&mut self, services: impl IntoIterator<Item = S>) {
         for (place, service) in self.places.iter_mut().zip(services) {
             place.service = service;
+            // Another capability may not lead to everything that the last one did.
+            place.told = Told::new();
         }
     }
 
@@ -316,6 +331,83 @@ impl<S: Service> Disk<S> {
             .map(drop)
     }
 
+    /// Before a question whose answer may be kept.
+    fn before(&mut self, node: Node) {
+        let at = split(node).0;
+        if let Some(place) = self.places.get_mut(at)
+            && place.told.asks()
+        {
+            let counts = place.service.counts(at);
+            place.told.count_with(counts);
+        }
+    }
+
+    fn told(&mut self, node: Node) -> Option<(&mut Told, Node)> {
+        let (place, node) = split(node);
+        Some((&mut self.places.get_mut(place)?.told, node))
+    }
+
+    fn keep_node(&mut self, node: Node, metadata: Metadata) {
+        if let Some((told, node)) = self.told(node) {
+            told.keep_node(node, metadata);
+        }
+    }
+
+    fn keep_name(&mut self, folder: Node, name: &[u8], node: Option<Node>) {
+        if let Some((told, folder)) = self.told(folder) {
+            told.keep_name(folder, name, node);
+        }
+    }
+
+    /// What the service said about `node`, if it would say the same now.
+    fn known(&mut self, node: Node) -> Option<Metadata> {
+        let (told, node) = self.told(node)?;
+        told.node(node)
+    }
+
+    fn known_name(&mut self, folder: Node, name: &[u8]) -> Option<Option<(Node, Metadata)>> {
+        let (told, folder) = self.told(folder)?;
+        match told.name(folder, name)? {
+            Some(node) => Some(Some((node, self.known(node)?))),
+            None => Some(None),
+        }
+    }
+
+    /// [`Files::walk`] as far as it is known. `None`: not even the first name is.
+    fn known_walk(
+        &mut self,
+        folder: Node,
+        known: Option<Metadata>,
+        names: &[&[u8]],
+    ) -> Option<Walk> {
+        let mut walk = Walk {
+            folder: match known {
+                Some(metadata) => metadata,
+                None => self.known(folder)?,
+            },
+            found: Vec::new(),
+            missing: false,
+        };
+        let mut at = folder;
+        for name in names {
+            match self.known_name(at, name) {
+                Some(Some((node, metadata))) => {
+                    walk.found.push((node, metadata));
+                    if metadata.kind != Kind::Folder {
+                        break;
+                    }
+                    at = node;
+                }
+                Some(None) => {
+                    walk.missing = true;
+                    break;
+                }
+                None => break,
+            }
+        }
+        (walk.missing || !walk.found.is_empty()).then_some(walk)
+    }
+
     /// Send a request about `node`, which goes first, to who has it, and get the reply's payload.
     fn call(&mut self, node: Node, op: u32, parts: &[&[u8]]) -> Result<&[u8], HostError> {
         let (place, node) = split(node);
@@ -406,8 +498,16 @@ impl<S: Service> Files for Disk<S> {
             let node = join(place, self.places[place].root)?;
             return Ok((node, self.metadata(node)?));
         }
+        if let Some(found) = self.known_name(folder, name) {
+            return found.ok_or(HostError::NotFound);
+        }
+        self.before(folder);
+        // That nothing has the name is not kept: the answer is the same if the folder is gone.
         let found = metadata(self.call(folder, TREE_LOOKUP, &[name])?)?;
-        self.seen(split(folder).0, found)
+        let (node, metadata) = self.seen(split(folder).0, found)?;
+        self.keep_node(node, metadata);
+        self.keep_name(folder, name, Some(node));
+        Ok((node, metadata))
     }
 
     fn walk(
@@ -420,6 +520,21 @@ impl<S: Service> Files for Disk<S> {
         if self.place_at(folder, first).is_some() {
             return walk_one(self, folder, known, names);
         }
+        if let Some(mut walk) = self.known_walk(folder, known, names) {
+            // The rest has to be asked for.
+            if !walk.missing
+                && let Some((last, metadata)) = walk.found.last().copied()
+                && metadata.kind == Kind::Folder
+                && let Some(rest @ [_, ..]) = names.get(walk.found.len()..)
+                && let Ok(more) = self.walk(last, Some(metadata), rest)
+            {
+                walk.found.extend(more.found);
+                walk.missing = more.missing;
+            }
+            return Ok(walk);
+        }
+        self.before(folder);
+        let from = folder;
         let place = split(folder).0;
         // As many as fit. The library asks for the others after these.
         let mut len = size_of::<Node>();
@@ -427,23 +542,41 @@ impl<S: Service> Files for Disk<S> {
             len += name.len() + 1;
             len <= PAYLOAD
         });
-        let path = names.copied().collect::<Vec<_>>().join(&b'/');
+        let names: Vec<&[u8]> = names.copied().collect();
+        let path = names.join(&b'/');
         let reply = self.call(folder, TREE_WALK, &[&path])?;
         let (parts, end) = reply.as_chunks::<META_SIZE>();
         let missing = !end.is_empty();
         let found: Result<Vec<_>, _> = parts.iter().map(|part| metadata(part)).collect();
         let mut found = found?.into_iter().map(|found| self.seen(place, found));
         let (_, folder) = found.next().ok_or(HostError::Io)??;
+        let found = found.collect::<Result<Vec<_>, _>>()?;
+        self.keep_node(from, folder);
+        let mut at = from;
+        for ((node, metadata), name) in found.iter().zip(&names) {
+            self.keep_node(*node, *metadata);
+            self.keep_name(at, name, Some(*node));
+            at = *node;
+        }
+        if missing && let Some(name) = names.get(found.len()) {
+            self.keep_name(at, name, None);
+        }
         Ok(Walk {
             folder,
-            found: found.collect::<Result<_, _>>()?,
+            found,
             missing,
         })
     }
 
     fn metadata(&mut self, node: Node) -> Result<Metadata, HostError> {
+        if let Some(metadata) = self.known(node) {
+            return Ok(metadata);
+        }
+        self.before(node);
         let found = metadata(self.call(node, TREE_STAT, &[])?)?;
-        Ok(self.seen(split(node).0, found)?.1)
+        let metadata = self.seen(split(node).0, found)?.1;
+        self.keep_node(node, metadata);
+        Ok(metadata)
     }
 
     fn list(&mut self, folder: Node) -> Result<Vec<Entry>, HostError> {
@@ -530,7 +663,17 @@ impl<S: Service> Files for Disk<S> {
     }
 
     fn read_link(&mut self, link: Node) -> Result<Vec<u8>, HostError> {
-        Ok(self.call(link, TREE_READ_LINK, &[])?.into())
+        if let Some((told, node)) = self.told(link)
+            && let Some(target) = told.link(node)
+        {
+            return Ok(target.into());
+        }
+        self.before(link);
+        let target = Vec::from(self.call(link, TREE_READ_LINK, &[])?);
+        if let Some((told, node)) = self.told(link) {
+            told.keep_link(node, &target);
+        }
+        Ok(target)
     }
 
     fn create(
