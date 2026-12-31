@@ -42,6 +42,7 @@ fn main() {}
 mod cwd;
 #[cfg(any(test, target_os = "none"))]
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
+#[path = "../../pci-names.rs"]
 mod devices;
 #[cfg(any(test, target_os = "none"))]
 #[cfg_attr(not(target_os = "none"), allow(dead_code))] // host: only the unit tests use it

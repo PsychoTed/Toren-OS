@@ -10,6 +10,7 @@ const TRAY: Rect = Rect(1060, 8, 104, 24);
 const NOW: u64 = 100 * SECOND;
 const ENTER: u16 = 0x1c;
 const ESCAPE: u16 = 0x01;
+const TAB: u16 = 0x0f;
 const DOWN: u16 = 0x150;
 
 /// Answers as `vm-host` would.
@@ -74,7 +75,7 @@ impl Service {
                     vec![wp::KEPT]
                 }
                 wp::REMEMBER if request == [1] => vec![wp::KEPT],
-                wp::REMEMBER => vec![self.remember],
+                wp::CAN_REMEMBER => vec![self.remember],
                 _ => vec![],
             };
             panel.answered(op, Some(&answer), now);
@@ -95,13 +96,13 @@ fn opened(service: &mut Service) -> Panel {
     panel
 }
 
-fn tap(panel: &mut Panel, scancode: u16, time: u64) {
+fn tap(panel: &mut Panel, scancode: u16) {
     for pressed in [true, false] {
-        assert!(panel.key(KeyEvent { scancode, pressed }, time));
+        assert!(panel.key(KeyEvent { scancode, pressed }));
     }
 }
 
-fn click(panel: &mut Panel, hit: Hit, time: u64) {
+fn click(panel: &mut Panel, hit: Hit) {
     let place = panel.place(TRAY, OUTPUT).unwrap();
     let Rect(x, y, w, h) = match hit {
         Hit::Row(number) => panel.rows(place).find(|row| row.0 == number).unwrap().1,
@@ -111,15 +112,15 @@ fn click(panel: &mut Panel, hit: Hit, time: u64) {
     };
     let at = Point(x + w / 2, y + h / 2);
     assert_eq!(panel.hit(place, at), hit);
-    assert!(panel.button(true, Some(place), at, time));
+    assert!(panel.button(true, Some(place), at));
     let place = panel.place(TRAY, OUTPUT);
-    assert!(panel.button(false, place, at, time));
+    assert!(panel.button(false, place, at));
 }
 
 /// "aaaaaaaa"
-fn type_password(panel: &mut Panel, time: u64) {
+fn type_password(panel: &mut Panel) {
     for _ in 0..8 {
-        tap(panel, 0x1e, time);
+        tap(panel, 0x1e);
     }
 }
 
@@ -162,24 +163,25 @@ fn a_closed_panel_only_asks_for_the_state_and_seldom() {
     nobody.open(Keyboard::new(Layout::Us), Layout::Us, NOW);
     assert_eq!(nobody.state().0, "wifi-no-service");
     assert_eq!(nobody.next(NOW, &mut [0; wp::JOIN_MAX]), None);
-    tap(&mut nobody, ESCAPE, NOW);
+    tap(&mut nobody, ESCAPE);
     assert!(!nobody.is_open());
 }
 
 #[test]
-fn a_new_network_takes_its_password_and_may_be_remembered() {
+fn a_new_network_is_remembered_however_long_it_takes_to_join() {
     let mut service = Service::new(&[("cafe", 0, 90), ("home", 1, 50)]);
     let mut panel = opened(&mut service);
-    click(&mut panel, Hit::Row(1), NOW);
+    click(&mut panel, Hit::Row(1));
     assert_eq!(panel.page(), Page::Password);
+    service.serve(&mut panel, NOW);
     // Too short.
-    tap(&mut panel, 0x1e, NOW);
-    tap(&mut panel, ENTER, NOW);
+    tap(&mut panel, 0x1e);
+    tap(&mut panel, ENTER);
     assert_eq!((panel.note(), panel.typed()), (Some("wifi-short"), 1));
-    tap(&mut panel, 0x0e, NOW);
+    tap(&mut panel, 0x0e);
     assert_eq!(panel.typed(), 0);
-    type_password(&mut panel, NOW);
-    tap(&mut panel, ENTER, NOW);
+    type_password(&mut panel);
+    tap(&mut panel, ENTER);
     service.serve(&mut panel, NOW);
     assert_eq!(service.asked(wp::JOIN), [b"\x04home\x08aaaaaaaa"]);
     assert_eq!((panel.page(), panel.password), (Page::List, [0; 63]));
@@ -188,70 +190,105 @@ fn a_new_network_takes_its_password_and_may_be_remembered() {
         ("wifi-joining", Wifi::Joining)
     );
 
+    // The panel is closed, and it takes longer than the panel waits for.
+    panel.close();
+    service.status = wp::JOINING;
+    service.serve(&mut panel, NOW + JOIN_NS + SECOND);
+    assert!(service.asked(wp::REMEMBER).is_empty());
     service.status = wp::JOINED;
-    let later = NOW + SECOND;
+    let later = NOW + 2 * JOIN_NS;
     service.serve(&mut panel, later);
-    assert_eq!((panel.page(), panel.sign()), (Page::Remember, Wifi::Joined));
-    // Meant for something else: the question has just come.
-    tap(&mut panel, ENTER, later + DELAY_NS - 1);
-    click(
-        &mut panel,
-        Hit::Button(Button::Remember),
-        later + DELAY_NS - 1,
-    );
-    assert_eq!(panel.page(), Page::Remember);
-    tap(&mut panel, ENTER, later + DELAY_NS);
-    service.serve(&mut panel, later + DELAY_NS);
-    assert_eq!(service.asked(wp::REMEMBER), [[0], [1]]);
-    assert_eq!(panel.note(), Some("wifi-remembered"));
-    assert_eq!(
-        panel.networks().nth(1).unwrap().label(),
-        Some("wifi-row-joined")
-    );
+    service.serve(&mut panel, later + JOIN_NS);
+    assert_eq!(service.asked(wp::REMEMBER), [[1]]);
+    assert_eq!(service.asked(wp::CAN_REMEMBER), [b"home"]);
 }
 
-#[test]
-fn without_a_disk_it_says_why_nothing_is_remembered() {
-    let mut service = Service::new(&[("home", 1, 50)]);
-    service.remember = wp::NO_DISK;
-    let mut panel = opened(&mut service);
-    click(&mut panel, Hit::Row(0), NOW);
-    type_password(&mut panel, NOW);
-    click(&mut panel, Hit::Button(Button::Connect), NOW);
+/// Picks the only network, types a password, and answers what the box is then.
+fn typed(service: &mut Service) -> (Panel, Option<bool>) {
+    let mut panel = opened(service);
+    click(&mut panel, Hit::Row(0));
     service.serve(&mut panel, NOW);
-    service.status = wp::JOINED;
-    service.serve(&mut panel, NOW + SECOND);
-    assert_eq!(
-        (panel.page(), panel.note()),
-        (Page::List, Some("wifi-no-disk"))
-    );
-    click(&mut panel, Hit::Button(Button::Leave), NOW + SECOND);
-    service.serve(&mut panel, NOW + 2 * SECOND);
-    assert_eq!(service.asked(wp::JOIN).last(), Some(&&[0, 0][..]));
-    assert_eq!((panel.state().0, panel.sign()), ("wifi-idle", Wifi::Off));
+    type_password(&mut panel);
+    let keeps = panel.keeps();
+    (panel, keeps)
 }
 
 #[test]
-fn a_disk_without_encryption_is_told_before_the_answer() {
-    for button in [Button::Remember, Button::Forgo] {
+fn the_box_decides_if_the_network_is_remembered() {
+    for (presses, kept) in [(0, true), (1, false), (2, true)] {
         let mut service = Service::new(&[("home", 1, 50)]);
         service.remember = wp::POSSIBLE_PLAIN;
-        let mut panel = opened(&mut service);
-        click(&mut panel, Hit::Row(0), NOW);
-        type_password(&mut panel, NOW);
-        click(&mut panel, Hit::Button(Button::Connect), NOW);
+        let (mut panel, keeps) = typed(&mut service);
+        assert_eq!((keeps, panel.note()), (Some(true), Some("wifi-readable")));
+        for press in 0..presses {
+            if press == 0 {
+                tap(&mut panel, TAB);
+                assert_eq!((panel.keeps(), panel.note()), (Some(false), None));
+            } else {
+                click(&mut panel, Hit::Button(Button::Keep));
+            }
+        }
+        assert_eq!((panel.keeps(), panel.typed()), (Some(kept), 8));
+        click(&mut panel, Hit::Button(Button::Connect));
+        service.serve(&mut panel, NOW);
+        // A wrong password leaves the box as it was.
+        service.status = wp::WRONG_PASSWORD;
+        service.serve(&mut panel, NOW + SECOND);
+        assert_eq!(
+            (panel.page(), panel.note(), panel.keeps()),
+            (Page::Password, Some("wifi-wrong"), Some(kept))
+        );
+        assert!(service.asked(wp::REMEMBER).is_empty());
+        type_password(&mut panel);
+        tap(&mut panel, ENTER);
+        service.serve(&mut panel, NOW + SECOND);
+        service.status = wp::JOINED;
+        service.serve(&mut panel, NOW + 2 * SECOND);
+        assert_eq!(service.asked(wp::REMEMBER).len(), usize::from(kept));
+        assert_eq!(
+            (panel.page(), panel.sign(), panel.note()),
+            (Page::List, Wifi::Joined, kept.then_some("wifi-remembered"))
+        );
+    }
+}
+
+#[test]
+fn a_disk_that_cannot_keep_it_has_no_box_and_says_why() {
+    for (why, note) in [
+        (wp::NO_DISK, "wifi-no-disk"),
+        (wp::FULL, "wifi-full"),
+        (wp::NOT_SAVED, "wifi-not-saved"),
+    ] {
+        let mut service = Service::new(&[("home", 1, 50)]);
+        service.remember = why;
+        let (mut panel, keeps) = typed(&mut service);
+        assert_eq!((keeps, panel.note()), (None, Some(note)));
+        let place = panel.place(TRAY, OUTPUT).unwrap();
+        assert!(panel.buttons(place).all(|b| b.1 != Button::Keep));
+        tap(&mut panel, TAB);
+        tap(&mut panel, ENTER);
         service.serve(&mut panel, NOW);
         service.status = wp::JOINED;
         service.serve(&mut panel, NOW + SECOND);
-        assert_eq!(
-            (panel.page(), panel.note()),
-            (Page::Remember, Some("wifi-readable"))
-        );
-        click(&mut panel, Hit::Button(button), NOW + 2 * SECOND);
+        assert!(service.asked(wp::REMEMBER).is_empty());
+        click(&mut panel, Hit::Button(Button::Leave));
         service.serve(&mut panel, NOW + 2 * SECOND);
-        let after = (button == Button::Remember).then_some("wifi-remembered");
-        assert_eq!((panel.page(), panel.note()), (Page::List, after));
+        assert_eq!(service.asked(wp::JOIN).last(), Some(&&[0, 0][..]));
+        assert_eq!((panel.state().0, panel.sign()), ("wifi-idle", Wifi::Off));
     }
+}
+
+#[test]
+fn another_network_that_is_joined_instead_is_not_remembered() {
+    let mut service = Service::new(&[("home", 1, 50)]);
+    let (mut panel, _) = typed(&mut service);
+    tap(&mut panel, ENTER);
+    service.serve(&mut panel, NOW);
+    // The terminal asked for this one meanwhile.
+    service.joined = b"cafe".to_vec();
+    service.status = wp::JOINED;
+    service.serve(&mut panel, NOW + SECOND);
+    assert!(service.asked(wp::REMEMBER).is_empty());
 }
 
 #[test]
@@ -259,12 +296,12 @@ fn known_and_open_networks_need_one_click_and_others_cannot_be_joined() {
     let mut service = Service::new(&[("home", 1, 90), ("cafe", 0, 50), ("office", 2, 20)]);
     service.known = b"\x04home".to_vec();
     let mut panel = opened(&mut service);
-    click(&mut panel, Hit::Row(2), NOW);
+    click(&mut panel, Hit::Row(2));
     assert_eq!(
         (panel.page(), panel.note()),
         (Page::List, Some("wifi-other"))
     );
-    click(&mut panel, Hit::Row(1), NOW);
+    click(&mut panel, Hit::Row(1));
     service.serve(&mut panel, NOW);
     assert_eq!(service.asked(wp::JOIN), [b"\x04cafe\x00"]);
     service.status = wp::JOINED;
@@ -272,9 +309,9 @@ fn known_and_open_networks_need_one_click_and_others_cannot_be_joined() {
     assert!(service.asked(wp::REMEMBER).is_empty());
 
     for _ in 0..2 {
-        tap(&mut panel, 0x148, NOW + SECOND);
+        tap(&mut panel, 0x148);
     }
-    tap(&mut panel, ENTER, NOW + SECOND);
+    tap(&mut panel, ENTER);
     service.serve(&mut panel, NOW + SECOND);
     assert_eq!(service.asked(wp::JOIN_KNOWN), [b"home"]);
     // The password was changed at the access point.
@@ -294,16 +331,16 @@ fn nothing_typed_is_left_or_sent_after_going_back() {
     let mut panel = opened(&mut service);
     for leave in 0..4 {
         panel.open(Keyboard::new(Layout::Us), Layout::Us, NOW);
-        click(&mut panel, Hit::Row(0), NOW);
-        type_password(&mut panel, NOW);
+        click(&mut panel, Hit::Row(0));
+        type_password(&mut panel);
         match leave {
-            0 => tap(&mut panel, ESCAPE, NOW),
-            1 => click(&mut panel, Hit::Outside, NOW),
+            0 => tap(&mut panel, ESCAPE),
+            1 => click(&mut panel, Hit::Outside),
             2 => panel.interrupt(),
             _ => {
                 // Before the worker had time to take it.
-                tap(&mut panel, ENTER, NOW);
-                tap(&mut panel, ESCAPE, NOW);
+                tap(&mut panel, ENTER);
+                tap(&mut panel, ESCAPE);
             }
         }
         assert_eq!((panel.password, panel.typed()), ([0; 63], 0));
@@ -318,25 +355,25 @@ fn keys_stay_with_the_panel_until_they_come_up() {
     let mut panel = opened(&mut service);
     let key = |scancode, pressed| KeyEvent { scancode, pressed };
     // This one went down in a window.
-    assert!(!panel.key(key(0x1e, false), NOW));
-    assert!(panel.key(key(ESCAPE, true), NOW));
+    assert!(!panel.key(key(0x1e, false)));
+    assert!(panel.key(key(ESCAPE, true)));
     assert!(!panel.is_open());
-    assert!(panel.key(key(ESCAPE, true), NOW));
-    assert!(panel.key(key(ESCAPE, false), NOW));
-    assert!(!panel.key(key(ESCAPE, true), NOW));
+    assert!(panel.key(key(ESCAPE, true)));
+    assert!(panel.key(key(ESCAPE, false)));
+    assert!(!panel.key(key(ESCAPE, true)));
 }
 
 #[test]
 fn a_held_enter_does_not_answer_the_next_page() {
     let mut service = Service::new(&[("home", 1, 90)]);
     let mut panel = opened(&mut service);
-    tap(&mut panel, DOWN, NOW);
+    tap(&mut panel, DOWN);
     for _ in 0..3 {
         let event = KeyEvent {
             scancode: ENTER,
             pressed: true,
         };
-        assert!(panel.key(event, NOW));
+        assert!(panel.key(event));
     }
     assert_eq!((panel.page(), panel.note()), (Page::Password, None));
 }
@@ -414,7 +451,7 @@ fn the_panel_stays_on_every_screen_and_many_networks_scroll() {
     let place = panel.place(TRAY, OUTPUT);
     assert_eq!(panel.rows(place.unwrap()).count(), ROWS);
     for _ in 0..12 {
-        tap(&mut panel, DOWN, NOW);
+        tap(&mut panel, DOWN);
     }
     assert_eq!((panel.selected(), panel.scroll), (Some(11), 4));
     let inside = Point(place.unwrap().0 + 50, place.unwrap().1 + 100);
@@ -429,14 +466,14 @@ fn the_panel_stays_on_every_screen_and_many_networks_scroll() {
 fn a_new_list_does_not_move_under_a_press() {
     let mut service = Service::new(&[("home", 1, 90), ("cafe", 0, 50)]);
     let mut panel = opened(&mut service);
-    tap(&mut panel, DOWN, NOW);
-    click(&mut panel, Hit::Button(Button::Search), NOW);
+    tap(&mut panel, DOWN);
+    click(&mut panel, Hit::Button(Button::Search));
     let place = panel.place(TRAY, OUTPUT);
     let Rect(x, y, ..) = panel.rows(place.unwrap()).next().unwrap().1;
-    panel.button(true, place, Point(x, y), NOW);
+    panel.button(true, place, Point(x, y));
     service.nearby = Service::new(&[("cafe", 0, 90), ("home", 1, 50)]).nearby;
     service.serve(&mut panel, NOW);
-    panel.button(false, place, Point(x, y), NOW);
+    panel.button(false, place, Point(x, y));
     service.serve(&mut panel, NOW);
     assert!(service.asked(wp::JOIN).is_empty());
     // The marked network is still the same one.
@@ -473,20 +510,13 @@ fn every_text_fits() {
         "wifi-full",
         "wifi-not-saved",
         "wifi-password",
-        "wifi-remember-ask",
     ] {
         assert!(letters(id).all(|width| width <= WIDTH - 24), "{id}");
     }
-    for id in [
-        "wifi-search",
-        "wifi-leave",
-        "wifi-connect",
-        "wifi-back",
-        "wifi-remember",
-        "wifi-forgo",
-    ] {
+    for id in ["wifi-search", "wifi-leave", "wifi-connect", "wifi-back"] {
         assert!(letters(id).all(|width| width <= BUTTON - 16), "{id}");
     }
+    assert!(letters("wifi-keep").all(|width| width <= WIDTH - 16 - 26));
     // Beside the longest name.
     for id in [
         "wifi-row-joined",

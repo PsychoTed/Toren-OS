@@ -41,11 +41,11 @@ source_of() {
     local release from sums
     release=$(sed -n 's/^release //p' "$1")
     from=${3:-https://github.com/PsychoTed/Toren-OS/releases/download/$release}
-    sums=$(curl --fail --silent --show-error --location --retry 3 "$from/SHA256SUMS.txt")
+    sums=$(curl --fail --silent --show-error --location --retry 3 --retry-all-errors "$from/SHA256SUMS.txt")
     grep -v '^#\|^release ' "$1" | while read -r line; do
         grep -qxF "$line" <<<"$sums" || { echo "release-files.sh: $release does not have what $1 names: $line" >&2; exit 1; }
     done
-    curl --fail --silent --show-error --location --retry 3 --output "$out/$2" "$from/$2"
+    curl --fail --silent --show-error --location --retry 3 --retry-all-errors --output "$out/$2" "$from/$2"
     grep " $2\$" <<<"$sums" | (cd "$out" && sha256sum --check --strict --quiet)
     echo "$release"
 }

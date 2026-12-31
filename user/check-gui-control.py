@@ -1132,6 +1132,18 @@ def pointer_button(monitor, down):
     time.sleep(0.1)
 
 
+def save_failure(monitor):
+    # The log does not hold what a terminal window shows, so a lost key looks like a frame that was never drawn (GUI-176).
+    folder = Path(__file__).resolve().parent.parent / "build" / "gui-failures"
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"{int(time.time())}.png"
+        qmp(monitor, "screendump", {"filename": str(path), "format": "png"})
+        print(f"The screen when the check failed: {path}")
+    except Exception as error:  # The check's own error is the one to report.
+        print(f"No picture of the screen when the check failed: {error}")
+
+
 def wait_for_frame(monitor, description, sample, timeout=5):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -2121,6 +2133,8 @@ def check_guest(args, idle, monitor, input_failure):
                     if settings_checked and b"settings-server: corrupt backup verified" in transcript:
                         if b"settings-server: read retry verified" not in transcript:
                             raise ValueError("settings service did not recover from the simulated read failure")
+                        if b"settings-server: late read verified" not in transcript:
+                            continue
                         grants_checked = transcript.count(b"gui-settings: endpoint isolation verified")
                         if not settings_restart_sent and grants_checked == 1:
                             inject_key(monitor, "f12")
@@ -2482,6 +2496,9 @@ def check_guest(args, idle, monitor, input_failure):
                         return True
                     return input_after is not None and not args.test_trace
             return False
+        except ValueError:
+            save_failure(monitor)
+            raise
         finally:
             sys.stdout.write(transcript.decode("utf-8", errors="replace"))
             if qemu.poll() is None:

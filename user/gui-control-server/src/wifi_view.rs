@@ -7,7 +7,7 @@
 #![forbid(unsafe_code)]
 
 use crate::components::{Output, TRUST_MARGIN};
-use crate::{dialog_guard::DELAY_NS, placement::Point, rect::Rect, sak::KeyEvent, tray::Wifi};
+use crate::{placement::Point, rect::Rect, sak::KeyEvent, tray::Wifi};
 use toren_keymap::{Key, Keyboard, Layout, Named};
 
 #[allow(dead_code)] // The whole protocol; forgetting is left to the shell.
@@ -35,6 +35,8 @@ const FOOT: u32 = 56;
 /// The line above the note that says how the card is protected, when it shows.
 pub const WARNING: u32 = 20;
 const ROWS: usize = 8;
+/// Where the box is on the password's page, below [`HEAD`]. Four rows have room for it.
+const KEEP: u32 = 72;
 const GAP: u32 = 4;
 const BUTTON: u32 = 180;
 
@@ -88,8 +90,6 @@ pub enum Page {
     Nothing,
     List,
     Password,
-    /// Remember the network?
-    Remember,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -98,8 +98,8 @@ pub enum Button {
     Leave,
     Connect,
     Back,
-    Remember,
-    Forgo,
+    /// The box that says if Toren is to remember the network.
+    Keep,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -147,8 +147,6 @@ enum Wish {
     /// `target`, with the password that Toren remembers.
     JoinKnown,
     Leave,
-    /// Whether it is possible.
-    MayRemember,
     Remember,
 }
 
@@ -156,8 +154,6 @@ enum Wish {
 #[derive(Clone, Copy)]
 struct Joining {
     since: u64,
-    /// With a password that was typed: Toren may offer to remember it.
-    typed: bool,
 }
 
 /// A search that goes on.
@@ -188,8 +184,13 @@ pub struct Panel {
     looking: Option<Looking>,
     joining: Option<Joining>,
     wish: Option<Wish>,
-    /// What is on its way, while it is `MayRemember` or `Remember`.
-    asked: Option<Wish>,
+    /// The box beside the password.
+    keep: bool,
+    /// Whether the disk can keep the password, once the service has said so.
+    can_keep: Option<u8>,
+    want_can_keep: bool,
+    /// To remember as soon as it is joined, however long that takes and whether or not the panel is open.
+    to_keep: Option<Name>,
     want_known: bool,
     want_look: bool,
     next_state: u64,
@@ -205,9 +206,6 @@ pub struct Panel {
     /// How many rows fit, as last laid out.
     rows: usize,
     pressed: Option<Hit>,
-    /// When the page came. The question to remember comes when the network answers, so a click or key that was meant
-    /// for something else must not answer it (as GUI-171).
-    since: u64,
     keyboard: Keyboard,
     /// Keys that went down here: they come up here too, also when the panel is closed by then.
     captured: [u64; 8],
@@ -232,7 +230,10 @@ impl Panel {
             looking: None,
             joining: None,
             wish: None,
-            asked: None,
+            keep: true,
+            can_keep: None,
+            want_can_keep: false,
+            to_keep: None,
             want_known: false,
             want_look: false,
             next_state: 0,
@@ -245,7 +246,6 @@ impl Panel {
             scroll: 0,
             rows: ROWS,
             pressed: None,
-            since: 0,
             keyboard: Keyboard::new(Layout::Us),
             captured: [0; 8],
         }
@@ -335,8 +335,27 @@ impl Panel {
             Page::Password if self.keyboard.caps_lock() => Some("trusted-unlock-caps"),
             Page::List if self.looking.is_some() || self.want_look => Some("wifi-searching"),
             Page::List if self.cable => self.note.or(Some("wifi-cable")),
+            Page::Password => self.note.or(self.keep_note()),
             _ => self.note,
         }
+    }
+
+    /// What the user has to know before they choose if the network is remembered.
+    fn keep_note(&self) -> Option<&'static str> {
+        match self.can_keep? {
+            wp::POSSIBLE_PLAIN if self.keep => Some("wifi-readable"),
+            wp::POSSIBLE | wp::POSSIBLE_PLAIN => None,
+            why => Some(not_kept(why)),
+        }
+    }
+
+    /// `None`: there is no box, because the password cannot be kept.
+    pub fn keeps(&self) -> Option<bool> {
+        let can = matches!(
+            self.can_keep,
+            None | Some(wp::POSSIBLE | wp::POSSIBLE_PLAIN)
+        );
+        can.then_some(self.keep)
     }
 
     fn list(&self) -> &[u8] {
@@ -393,29 +412,30 @@ impl Panel {
             Some(wp::JOINED | wp::JOINING | wp::WAITING | wp::NOT_FOUND)
         ) && self.current.len != 0;
         let buttons = match self.page {
-            Page::Nothing => [None, None],
+            Page::Nothing => [None, None, None],
             Page::List => [
                 Some((Button::Search, "wifi-search")),
                 leave.then_some((Button::Leave, "wifi-leave")),
+                None,
             ],
             Page::Password => [
                 Some((Button::Connect, "wifi-connect")),
                 Some((Button::Back, "wifi-back")),
-            ],
-            Page::Remember => [
-                Some((Button::Remember, "wifi-remember")),
-                Some((Button::Forgo, "wifi-forgo")),
+                self.keeps().map(|_| (Button::Keep, "wifi-keep")),
             ],
         };
         let Rect(x, y, width, height) = panel;
         let button = BUTTON.min(width.saturating_sub(24) / 2);
-        let places = [x + 8, x + width - 8 - button];
+        let low = y + height - 32;
+        let places = [
+            Rect(x + 8, low, button, 24),
+            Rect(x + width - 8 - button, low, button, 24),
+            Rect(x + 8, y + HEAD + KEEP, width - 16, 20),
+        ];
         buttons
             .into_iter()
             .zip(places)
-            .filter_map(move |(b, left)| {
-                b.map(|(b, label)| (Rect(left, y + height - 32, button, 24), b, label))
-            })
+            .filter_map(|(b, place)| b.map(|(b, label)| (place, b, label)))
     }
 
     /// Where the panel is, if it is open: at the icon's tray, on the side with more room.
@@ -427,7 +447,7 @@ impl Panel {
         let below = output.height.saturating_sub(y + height + 2 * GAP);
         let above = y.saturating_sub(TRUST_MARGIN + GAP);
         let room = below.max(above);
-        self.rows = ((room.saturating_sub(HEAD + self.foot()) / ROW) as usize).clamp(3, ROWS);
+        self.rows = ((room.saturating_sub(HEAD + self.foot()) / ROW) as usize).clamp(4, ROWS);
         let panel_height = (HEAD + self.foot() + self.rows as u32 * ROW).min(output.height);
         let panel_width = WIDTH.min(output.width);
         let left = (x + width)
@@ -464,7 +484,7 @@ impl Panel {
             self.page = Page::Nothing;
             return;
         }
-        self.show(Page::List, now);
+        self.show(Page::List);
         self.want_known = true;
         self.next_state = now;
         self.search();
@@ -491,13 +511,13 @@ impl Panel {
         self.captured = [0; 8];
     }
 
-    fn show(&mut self, page: Page, now: u64) {
+    fn show(&mut self, page: Page) {
         if self.page != page {
             self.pressed = None;
         }
         self.wipe();
         self.page = page;
-        self.since = now;
+        self.want_can_keep = page == Page::Password;
         self.changed = true;
     }
 
@@ -527,7 +547,7 @@ impl Panel {
         false
     }
 
-    fn pick(&mut self, number: usize, now: u64) {
+    fn pick(&mut self, number: usize) {
         let Some(network) = self.networks().nth(number) else {
             return;
         };
@@ -540,12 +560,14 @@ impl Panel {
         // The one picked before has its turn no more.
         self.wish = self.wish.filter(|wish| *wish == Wish::Remember);
         self.target = network.name;
+        self.keep = true;
+        self.can_keep = None;
         if network.known {
             self.joining = None;
             self.wish = Some(Wish::JoinKnown);
         } else {
             match network.login {
-                wp::PASSWORD_LOGIN => self.show(Page::Password, now),
+                wp::PASSWORD_LOGIN => self.show(Page::Password),
                 wp::NO_LOGIN => {
                     self.wipe();
                     self.joining = None;
@@ -556,7 +578,7 @@ impl Panel {
         }
     }
 
-    fn act(&mut self, button: Button, now: u64) {
+    fn act(&mut self, button: Button) {
         self.changed = true;
         self.note = None;
         match button {
@@ -575,19 +597,10 @@ impl Panel {
             }
             Button::Back => {
                 self.wish = None;
-                self.show(Page::List, now);
+                self.show(Page::List);
             }
-            Button::Remember => {
-                self.wish = Some(Wish::Remember);
-                self.show(Page::List, now);
-            }
-            Button::Forgo => self.show(Page::List, now),
+            Button::Keep => self.keep = !self.keep,
         }
-    }
-
-    /// Whether the user has had time to see what they answer.
-    fn ready(&self, time: u64) -> bool {
-        self.page != Page::Remember || time >= self.since.saturating_add(DELAY_NS)
     }
 
     pub fn hit(&self, panel: Rect, Point(x, y): Point) -> Hit {
@@ -602,17 +615,14 @@ impl Panel {
         row.map_or(Hit::Panel, |(number, ..)| Hit::Row(number))
     }
 
-    /// The left button, at `time`. `false`: it is not for the panel.
-    pub fn button(&mut self, down: bool, panel: Option<Rect>, at: Point, time: u64) -> bool {
+    /// The left button. `false`: it is not for the panel.
+    pub fn button(&mut self, down: bool, panel: Option<Rect>, at: Point) -> bool {
         let Some(panel) = panel.filter(|_| self.open) else {
             return !down && self.pressed.take().is_some();
         };
         let hit = self.hit(panel, at);
         if down {
-            self.pressed = (self.ready(time) || hit == Hit::Outside).then_some(hit);
-            if self.pressed.is_none() {
-                self.pressed = Some(Hit::Panel);
-            }
+            self.pressed = Some(hit);
             self.changed = true;
             return true;
         }
@@ -623,8 +633,8 @@ impl Panel {
         if pressed == hit {
             match hit {
                 Hit::Outside => self.close(),
-                Hit::Row(number) => self.pick(number, time),
-                Hit::Button(button) => self.act(button, time),
+                Hit::Row(number) => self.pick(number),
+                Hit::Button(button) => self.act(button),
                 Hit::Panel => {}
             }
         }
@@ -653,7 +663,7 @@ impl Panel {
     }
 
     /// `false`: the key is not for the panel.
-    pub fn key(&mut self, event: KeyEvent, time: u64) -> bool {
+    pub fn key(&mut self, event: KeyEvent) -> bool {
         let bit = 1u64 << (event.scancode % 64);
         let caps = self.keyboard.caps_lock();
         let key = self
@@ -676,18 +686,21 @@ impl Panel {
         self.changed |= caps != self.keyboard.caps_lock();
         let Some(key) = key else { return true };
         // Holding Enter must not answer the next page too.
-        let fresh = !held && self.ready(time);
+        let fresh = !held;
         match (key.key, self.page) {
             (Key::Named(Named::Escape), Page::List | Page::Nothing) if fresh => self.close(),
-            (Key::Named(Named::Escape), Page::Password) if fresh => self.act(Button::Back, time),
-            (Key::Named(Named::Escape), Page::Remember) if fresh => self.act(Button::Forgo, time),
+            (Key::Named(Named::Escape), Page::Password) if fresh => self.act(Button::Back),
             (Key::Named(Named::Enter), Page::List) if fresh => {
                 if let Some(number) = self.selected {
-                    self.pick(number, time);
+                    self.pick(number);
                 }
             }
-            (Key::Named(Named::Enter), Page::Password) if fresh => self.act(Button::Connect, time),
-            (Key::Named(Named::Enter), Page::Remember) if fresh => self.act(Button::Remember, time),
+            (Key::Named(Named::Enter), Page::Password) if fresh => self.act(Button::Connect),
+            (Key::Named(Named::Tab), Page::Password) => {
+                if fresh && self.keeps().is_some() {
+                    self.keep = !self.keep;
+                }
+            }
             (Key::Named(Named::ArrowDown), Page::List) => self.step(true),
             (Key::Named(Named::ArrowUp), Page::List) => self.step(false),
             (Key::Named(Named::Backspace), Page::Password) => {
@@ -728,7 +741,7 @@ impl Panel {
 
     fn add(&mut self, text: char) {
         self.changed = true;
-        // Enter and Tab come as text too.
+        // Enter comes as text too.
         if text.is_control() {
             return;
         }
@@ -749,9 +762,10 @@ impl Panel {
         if !self.service {
             return None;
         }
-        self.asked = None;
         if let Some(wish) = self.wish.take() {
-            self.asked = Some(wish);
+            if wish != Wish::Remember {
+                self.to_keep = None;
+            }
             let mut name = |name: &Name| {
                 out[..name.len].copy_from_slice(name.bytes());
                 name.len
@@ -762,23 +776,29 @@ impl Panel {
                     let leave = wish == Wish::Leave;
                     let name = if leave { &[] } else { self.target.bytes() };
                     let password = &self.password[..if leave { 0 } else { self.password_len }];
-                    let typed = !password.is_empty();
+                    let keep = !password.is_empty() && self.keeps() == Some(true);
                     let length = wp::encode(name, false, password, out);
                     if self.page == Page::Password {
-                        self.show(Page::List, now);
+                        self.show(Page::List);
                     }
                     self.wipe();
                     if let Some(length) = length {
-                        self.joining = (!leave).then_some(Joining { since: now, typed });
+                        self.joining = (!leave).then_some(Joining { since: now });
+                        self.to_keep = keep.then_some(self.target);
                         return Some((wp::JOIN, length));
                     }
                     self.note = Some("wifi-short");
                 }
-                Wish::MayRemember | Wish::Remember => {
-                    out[0] = u8::from(wish == Wish::Remember);
+                Wish::Remember => {
+                    out[0] = 1;
                     return Some((wp::REMEMBER, 1));
                 }
             }
+        }
+        if core::mem::take(&mut self.want_can_keep) {
+            let name = self.target.bytes();
+            out[..name.len()].copy_from_slice(name);
+            return Some((wp::CAN_REMEMBER, name.len()));
         }
         if core::mem::take(&mut self.want_known) {
             return Some((wp::LIST, 0));
@@ -804,7 +824,7 @@ impl Panel {
         if !self.service {
             return None;
         }
-        if self.wish.is_some() || self.want_known || self.want_look {
+        if self.wish.is_some() || self.want_can_keep || self.want_known || self.want_look {
             return Some(0);
         }
         let nearby = self.looking.map(|_| self.next_nearby);
@@ -813,7 +833,6 @@ impl Panel {
 
     /// `None`: the call failed.
     pub fn answered(&mut self, op: u32, answer: Option<&[u8]>, now: u64) {
-        let asked = self.asked.take();
         match (op, answer) {
             (wp::STATE, _) => self.state_answered(answer, now),
             (wp::LIST, _) => {
@@ -830,17 +849,14 @@ impl Panel {
                 self.changed = true;
             }
             (wp::JOIN_KNOWN, Some(&[wp::KEPT])) => {
-                self.joining = Some(Joining {
-                    since: now,
-                    typed: false,
-                });
+                self.joining = Some(Joining { since: now });
                 self.next_state = now;
                 self.changed = true;
             }
             (wp::JOIN_KNOWN, Some(_)) => {
                 // It was forgotten meanwhile, or the disk does not answer.
                 self.want_known = true;
-                self.ask_password(None, now);
+                self.ask_password(None);
             }
             (wp::JOIN, Some(_)) => {
                 self.next_state = now;
@@ -851,7 +867,11 @@ impl Panel {
                 self.note = Some("wifi-broken");
                 self.changed = true;
             }
-            (wp::REMEMBER, _) => self.remember_answered(asked, answer, now),
+            (wp::REMEMBER, _) => self.remember_answered(answer),
+            (wp::CAN_REMEMBER, _) => {
+                self.can_keep = Some(one(answer));
+                self.changed = true;
+            }
             _ => {}
         }
     }
@@ -881,6 +901,17 @@ impl Panel {
         if let (Some(joining), Some(status)) = (self.joining, self.status) {
             self.follow_login(joining, status, now);
         }
+        match self.status {
+            Some(wp::JOINED)
+                if self.wish.is_none() && self.to_keep.is_some_and(|name| name == self.current) =>
+            {
+                self.to_keep = None;
+                self.wish = Some(Wish::Remember);
+            }
+            // The password is gone.
+            Some(wp::WRONG_PASSWORD | wp::BAD_REQUEST | wp::LOST) => self.to_keep = None,
+            _ => {}
+        }
         let soon = self.joining.is_some() || self.status == Some(wp::JOINING);
         let wait = match (self.open, soon) {
             (_, true) => SOON_NS,
@@ -903,11 +934,8 @@ impl Panel {
         self.joining = None;
         self.changed = true;
         match status {
-            wp::JOINED if joining.typed && self.wish.is_none() => {
-                self.wish = Some(Wish::MayRemember)
-            }
             wp::JOINED => {}
-            wp::WRONG_PASSWORD => self.ask_password(Some("wifi-wrong"), now),
+            wp::WRONG_PASSWORD => self.ask_password(Some("wifi-wrong")),
             wp::NOT_FOUND => self.note = Some("wifi-not-found"),
             wp::WAITING | wp::JOINING => self.note = Some("wifi-slow"),
             wp::BAD_REQUEST => self.note = Some("wifi-short"),
@@ -916,10 +944,10 @@ impl Panel {
         }
     }
 
-    fn ask_password(&mut self, note: Option<&'static str>, now: u64) {
+    fn ask_password(&mut self, note: Option<&'static str>) {
         // Not over another network that the user is typing a password for.
         if self.open && self.page == Page::List {
-            self.show(Page::Password, now);
+            self.show(Page::Password);
         }
         self.note = note;
         self.changed = true;
@@ -961,31 +989,34 @@ impl Panel {
         }
     }
 
-    fn remember_answered(&mut self, asked: Option<Wish>, answer: Option<&[u8]>, now: u64) {
+    fn remember_answered(&mut self, answer: Option<&[u8]>) {
         self.changed = true;
-        let result = match answer {
-            Some(&[result]) => result,
-            _ => wp::NOT_SAVED,
-        };
-        let saved = asked == Some(Wish::Remember);
-        match result {
-            wp::POSSIBLE | wp::POSSIBLE_PLAIN if !saved => {
-                // Not over another password that is being typed.
-                if self.open && self.page == Page::List {
-                    self.show(Page::Remember, now);
-                    // Said before the answer, not after.
-                    self.note = (result == wp::POSSIBLE_PLAIN).then_some("wifi-readable");
-                }
-            }
-            wp::KEPT if saved => {
-                self.note = Some("wifi-remembered");
-                self.want_known = true;
-            }
-            wp::KEPT | wp::OPEN | wp::UNKNOWN => {}
-            wp::NO_DISK => self.note = Some("wifi-no-disk"),
-            wp::FULL => self.note = Some("wifi-full"),
-            _ => self.note = Some("wifi-not-saved"),
+        let result = one(answer);
+        self.want_known |= result == wp::KEPT;
+        // Not under the password of another network.
+        if self.page == Page::List {
+            self.note = Some(match result {
+                wp::KEPT => "wifi-remembered",
+                why => not_kept(why),
+            });
         }
+    }
+}
+
+/// The answer to `REMEMBER` or `CAN_REMEMBER`.
+fn one(answer: Option<&[u8]>) -> u8 {
+    match answer {
+        Some(&[result]) => result,
+        _ => wp::NOT_SAVED,
+    }
+}
+
+/// Why a network is not remembered, as a message ID.
+fn not_kept(why: u8) -> &'static str {
+    match why {
+        wp::NO_DISK => "wifi-no-disk",
+        wp::FULL => "wifi-full",
+        _ => "wifi-not-saved",
     }
 }
 

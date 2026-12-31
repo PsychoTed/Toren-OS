@@ -350,7 +350,7 @@ pub enum PowerAction {
 }
 
 /// Power off or restart the machine (ABI 0.24). Needs the `power`
-/// capability, which the kernel gives only to the desktop compositor. The
+/// capability, which the kernel gives only to the desktop compositor, the shell and the installer behind its window. The
 /// kernel saves the files and stops the drivers first; this returns at once
 /// and the program keeps running until the power goes.
 pub fn power(handle: Handle, action: PowerAction) -> Result<(), Error> {

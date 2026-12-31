@@ -37,6 +37,7 @@ mod shelf;
 #[cfg(test)]
 mod tests;
 mod tool;
+mod wanted;
 
 use alloc::format;
 use alloc::string::String;

@@ -555,7 +555,7 @@ Windows with a partition that was made here.
 "Install Toren OS" starts the desktop with a window that installs (`apps/install-toren`); "Install Toren OS (text)" is the installer with commands that the
 sections above describe. Both use the same installer, `user/installer`, with the same checks and the same order of writing.
 
-* **Steps:** language, keyboard and city; the disk; Toren's place and size; the password; the recovery key, of which four words are typed back; and a list of
+* **Steps:** language, keyboard and city; the network; what Toren can do with the computer's devices; the disk; Toren's place and size; programs; the password; the recovery key, of which four words are typed back; and a list of
   everything that is created, erased and left alone, also the disks that are not touched. A line at the foot says that nothing has been written yet.
 * **Place:** beside what is there (the largest free space), the whole disk, or a table of the partitions, where they are also created, deleted and formatted. The
   table is a plan (`user/toren-setup/src/plan.rs`): the disk stays as it is until the end. The text installer's commands act one at a time instead.
@@ -568,15 +568,35 @@ sections above describe. Both use the same installer, `user/installer`, with the
 * **The window can be closed** during the installation, which goes on. A new window shows how far it is. There is one installer at a time: while
   the window's runs, `install` in a terminal is refused, and the other way round.
 * **The recovery key** stays in the installer, which gives the window the words to show. The window forgets them and the password when the installation begins.
-* The language and the keyboard change at once, in RAM: this boot has no disk of its own for settings. They and the time zone are written on the new disk.
-* Left to do: the USB entries still use the text installer; an account with a name; the network and the choice of programs.
+* The language and the keyboard change at once, in RAM: this boot has no disk of its own for settings. They and the time zone are written in the new disk's settings, which the
+  desktop follows; `toren/boot.conf` has the first two as well, for the password prompt.
+* **How far it is:** the percent of the apps is how much of their bundle is done. How long the other parts take is not known: there something moves as long
+  as the installer answers.
+* **The last page** has the button "Restart". The kernel gives this installer the capability `power` for it (ABI `installer-power`), and it restarts only after an
+  installation that is done. The system runs from memory, so the stick can be out by then.
+* **Network:** this boot starts the network service and the driver VM (docs/DRIVER_VM.md), so a cable, a USB adapter and Wi-Fi work as on an installed Toren. The
+  other boots that install have no network. Nothing in the installation needs one: the page shows that it works, and that a Wi-Fi password is right. The network that was
+  joined goes to the new disk (`/system/secrets/wifi`, [ADR-0048](adr/0048-remembered-wifi-networks.md)), and the installed Toren joins it at its first start. An open network
+  is not remembered, as in ADR-0048, and one that hides its name cannot be typed here.
+* **A network card that the computer cannot shield fully** ([ADR-0067](adr/0067-lending-a-network-card-to-the-driver-vm.md)) is not used while installing, whatever is chosen: there is no saved answer yet, and the
+  disks of the computer are in reach. The page says so. Whether the installed Toren may use it is asked on the last page.
+* **Devices:** graphics, sound, network, disks and USB controllers, with what the kernel says about their drivers in this start (`sys_info`, kind 9, the only kind that the window can ask for).
+  It tells before the installation that, for example, a RAID controller or a Wi-Fi card has no driver. Toren's drivers come with Toren: there is nothing to download yet. Driver packages that are
+  fetched for the computer's devices are decided ([ADR-0071](adr/0071-graphics-sound-and-other-devices.md), section 3) and not built. What is on USB, as Bluetooth and cameras, is not listed.
+* **Programs:** Proton for Windows games, and Firefox. They are not fetched during the installation, which would take many minutes longer and need a network. The installer
+  notes them as empty files in `/apps/.wanted` on the new disk, and the package service of the installed Toren fetches them when it reaches the server
+  ([ADR-0065](adr/0065-an-app-library-with-flathub.md)): the first attempt 15 seconds after the desktop has started, then with longer pauses, at most 10 minutes. One that the user stops, or that
+  does not exist any more, is not tried again.
+* Left to do: the USB entries still use the text installer; an account with a name; driver packages.
 
 **A power cut** between two changes of the plan leaves the ones that were done. Toren's own place is taken last, as before, and what was cut off then can be finished
 in the window as well.
 
 **Tests.** Host tests of the plan, the protocol and every page in four languages. `apps/check-install-toren.py` installs with mouse and keyboard from the unchanged boot entry
 beside a disk laid out by Windows, with a shared partition: not one byte changes before the button is pressed, only the new partitions and the table
-afterwards, and the disk starts alone. Its ISO has a bundle of 300 MB whose app is missing, which the window has to say at the end. Not tried: a real computer, real Windows.
+afterwards, and the disk starts alone, in the language, with the keyboard and in the time zone that were chosen, and asks for the program that was chosen. The computer is
+restarted with the button, after the ISO was taken out. Its ISO has a bundle of 300 MB whose app is missing, which the window has to say at the end. `tests/driver_vm_wifi_install.py` joins an imitated Wi-Fi network in the window, with a wrong password first,
+and the installed Toren joins it by itself; the password is not in the clear on the disk or in the log. An encrypted disk in a Surface was installed with the window. Not tried: real Windows, a real Wi-Fi card.
 
 ### On a USB disk
 

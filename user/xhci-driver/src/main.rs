@@ -1151,6 +1151,20 @@ mod target {
             }
         }
 
+        /// Resets `port` without waiting for it. Its device's slot goes, and `hotplug` finds the device again.
+        fn start_over(&mut self, regs: &Registers, port: usize, now: u64) {
+            if port == 0 || port as u64 > self.count {
+                return;
+            }
+            let offset = self.start + (port as u64 - 1) * PORT_STRIDE;
+            let major = self.protocols[port - 1].major;
+            if let Action::Reset(value) =
+                self.states[port - 1].start_over(major, regs.read(offset), now)
+            {
+                regs.write(offset, value);
+            }
+        }
+
         fn handle_port_event(&mut self, io: &EventRegisters<'_>, event: Event) {
             let Ok(port) = event.port() else { return };
             if let Err(error) = self.advance(io.regs, port, true) {

@@ -134,7 +134,7 @@ linux-file-no-libraries = { $app } behöver bibliotek som inte finns här. De f�
 # Användarens egna systemfiler används inte: skrivbordet varade två gånger inte en minut med dem (ADR-0064).
 system-files-skipped = Dina egna systemfiler används inte: skrivbordet stannade två gånger. Se System i Filer.
 
-# The Wi-Fi panel under the tray's network icon. The name of the network comes after wifi-joined and wifi-joining, and under wifi-password and wifi-remember-ask.
+# The Wi-Fi panel under the tray's network icon. The name of the network comes after wifi-joined and wifi-joining, and under wifi-password.
 wifi-no-service = Wi-Fi finns inte på den här datorn
 wifi-broken = Wi-Fi-tjänsten svarar inte
 wifi-joined = Ansluten till
@@ -157,9 +157,7 @@ wifi-wrong = Fel lösenord
 wifi-not-found = Nätverket är utom räckhåll
 wifi-slow = Inget svar än. Försök igen, eller vänta.
 wifi-other = Toren kan inte logga in på den sortens nätverk
-wifi-remember-ask = Ansluten. Ska Toren minnas nätverket?
-wifi-remember = Kom ihåg (Enter)
-wifi-forgo = Inte nu (Esc)
+wifi-keep = Kom ihåg nätverket (Tabb)
 wifi-remembered = Toren ansluter själv efter en start
 wifi-readable = Den som tar disken kan läsa lösenordet
 wifi-no-disk = Inte sparat: Toren körs utan disk

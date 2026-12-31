@@ -11,7 +11,7 @@ cd "$1"
 if echo "$sums" | sha256sum --check --status 2>/dev/null; then exit 0; fi
 echo "Fetching $release"
 for file in $(echo "$sums" | awk '{ print $2 }'); do
-    curl --fail --silent --show-error --location --retry 3 --output "$file.new" \
+    curl --fail --silent --show-error --location --retry 3 --retry-all-errors --output "$file.new" \
         "https://github.com/PsychoTed/Toren-OS/releases/download/$release/$file" || {
         echo "fetch-guest.sh: no $file. To build Toren without the driver VM (no Wi-Fi): make DRIVER_VM=, and without X11 windows: make X11=" >&2
         exit 1

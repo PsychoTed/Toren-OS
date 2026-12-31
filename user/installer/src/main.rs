@@ -72,6 +72,11 @@ mod blockproto;
 mod protocol;
 
 #[cfg(target_os = "none")]
+#[path = "../../wifi-protocol.rs"]
+#[allow(dead_code)] // the driver VM's host answers the rest
+mod wifi;
+
+#[cfg(target_os = "none")]
 #[path = "../../tfs-server/src/block.rs"]
 #[allow(dead_code)] // shared with the file service
 mod block;
@@ -240,6 +245,9 @@ mod target {
     fn run(start: Startup<'_>) -> u32 {
         if let Some(window) = start.capability(window::CAP) {
             window::ENDPOINT.store(window.raw(), core::sync::atomic::Ordering::Release);
+        }
+        if let Some(power) = start.capability("power") {
+            window::POWER.store(power.raw(), core::sync::atomic::Ordering::Release);
         }
         // The window says itself that there is no disk.
         if !disks::take(&start) && start.capability(window::CAP).is_none() {
@@ -857,8 +865,9 @@ mod target {
             let tfs = open_pool(block)?;
             let mut files =
                 Service::mount(tfs, now).map_err(|_| "the new TFS pool does not open")?;
-            window::save_zone(&mut files);
+            window::save_choices(&mut files);
             apps::install(&mut files);
+            apps::want(&mut files);
             return finish(block, place.partitions(disk));
         };
         say!("installer: 3/5 formatting the Toren partition (encrypted TFS)\n");
@@ -898,8 +907,9 @@ mod target {
             files = Some(opened);
         }
         if let Some(files) = &mut files {
-            window::save_zone(files);
+            window::save_choices(files);
             apps::install(files);
+            apps::want(files);
         }
 
         finish(block, place.partitions(disk))

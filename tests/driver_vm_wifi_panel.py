@@ -11,7 +11,7 @@ WORK is a directory for the image and the disk. `make test-driver-vm-wifi-panel`
 
 The network is picked with the pointer, a wrong password is told, the right one joins, and the network is remembered,
 left, and joined again without the password. The password is nowhere in the clear. With `--plain` POOL is not encrypted
-(`TFS_UNLOCK_TEST_POOL_PLAIN`), and the panel must say so before the answer (ADR-0048).
+(`TFS_UNLOCK_TEST_POOL_PLAIN`), and the panel must say so beside the box that remembers the network (ADR-0048).
 """
 import argparse
 import re
@@ -43,9 +43,13 @@ def image(root, linux, ramdisk, work, names="driver-vm-"):
              "    kaslr: yes", "    cmdline: lang=en keymap=us"]
     entry += [f"    module_path: boot():/boot/user/{file.name}" for file in sorted(programs.iterdir()) if file.is_file()]
     (tree / "boot/limine/limine.conf").write_text("\n".join(entry) + "\n")
+    pack(tree, iso)
+    return iso
+
+
+def pack(tree, iso):
     subprocess.run(["xorriso", "-as", "mkisofs", "-quiet", "-R", "-r", "-J", "-b", "boot/limine/limine-bios-cd.bin",
                     "-no-emul-boot", "-boot-load-size", "4", "-boot-info-table", str(tree), "-o", str(iso)], check=True)
-    return iso
 
 
 class Desktop(Toren):
@@ -123,7 +127,15 @@ def check(toren, picture):
     print("wifi panel: a click on the icon finds the network, and not the one that hides its name")
 
     toren.click(*rows["toren-test"][:2])
-    toren.panel(lambda sign, page, state, note: page == "password")
+    warning = "wifi-readable" if toren.plain else "-"
+    _, buttons = toren.panel(lambda sign, page, state, note: page == "password" and note == warning)
+    if toren.plain:
+        for note in ("-", warning):
+            seen = len(toren.transcript)
+            toren.click(*buttons["wifi-keep"])
+            toren.panel(lambda sign, page, state, now, note=note: page == "password" and now == note, after=seen)
+        print("wifi panel: the box says that the disk is not encrypted, while it is chosen")
+    picture("box")
     toren.write("wrong horse")
     toren.key("ret")
     toren.panel(lambda sign, page, state, note: page == "password" and note == "wifi-wrong", 90)
@@ -134,17 +146,20 @@ def check(toren, picture):
     lit(toren, False)
     print("wifi panel: the screen is dark while it asks for the password")
     toren.key("ret")
-    _, buttons = toren.panel(lambda sign, page, state, note: page == "remember" and sign == "Joined"
-                             and note == ("wifi-readable" if toren.plain else "-"), 90)
-    picture("remember")
+    started = time.monotonic()
+    # Nobody has to wait for it with the panel open.
+    toren.key("esc")
+    toren.panel(lambda sign, page, state, note: sign == "Joined" and page == "closed", 90)
+    print(f"wifi panel: joined {time.monotonic() - started:.1f} s after the password")
     lit(toren, True)
-    # What comes at once was meant for something else.
-    time.sleep(1)
-    toren.click(*buttons["wifi-remember"])
-    rows, buttons = toren.panel(lambda sign, page, state, note: page == "list" and note == "wifi-remembered")
+    time.sleep(2)
+    seen = len(toren.transcript)
+    toren.click(x, y)
+    rows, buttons = toren.panel(lambda sign, page, state, note: page == "list" and state == "wifi-joined"
+                                and note == "-", after=seen)
     assert rows["toren-test"][2] == "wifi-row-joined", rows
     picture("joined")
-    print("wifi panel: the right password joins, and the network is remembered")
+    print("wifi panel: the right password joins with the panel closed, and the network is remembered")
 
     toren.click(*buttons["wifi-leave"])
     rows, _ = toren.panel(lambda sign, page, state, note: sign == "Off" and state == "wifi-idle")

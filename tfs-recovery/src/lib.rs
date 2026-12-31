@@ -13,7 +13,7 @@ use std::path::Path;
 use std::rc::Rc;
 
 use tfs::crypto::{Entropy, EntropyError};
-use tfs::fs::{Fs, FsError, VolId, VolumeInfo};
+use tfs::fs::{Fs, FsError, SnapshotInfo, VolId, VolumeInfo};
 use tfs::keys::{Argon2Params, KeysError, Secret, UnlockLimits};
 use tfs::tree::TreeError;
 use tfs::words;
@@ -242,21 +242,59 @@ pub fn default_volume(vols: &[VolumeInfo]) -> Option<&VolumeInfo> {
         .or(if vols.len() == 1 { vols.first() } else { None })
 }
 
-/// Finds the volume `p` names, and the object at its path.
-pub fn resolve(pool: &mut Pool, p: &PoolPath) -> Result<(VolId, u64), String> {
+/// The volume with this name, or the default one.
+pub fn volume(pool: &mut Pool, name: Option<&[u8]>) -> Result<VolumeInfo, String> {
     let vols = pool
         .fs
         .volumes()
         .map_err(|e| format!("listing volumes: {e}"))?;
-    let vol = match &p.volume {
+    match name {
         Some(name) => vols
-            .iter()
-            .find(|v| &v.name == name)
-            .ok_or_else(|| format!("no volume named {}", show::name(name)))?,
+            .into_iter()
+            .find(|v| v.name == name)
+            .ok_or_else(|| format!("no volume named {}", show::name(name))),
         None => default_volume(&vols)
-            .ok_or("several volumes and none named home: write VOLUME:/path")?,
+            .cloned()
+            .ok_or("several volumes and none named home: write VOLUME:/path".into()),
+    }
+}
+
+/// The volume's snapshots, oldest first.
+pub fn snapshots(pool: &mut Pool, vol: &VolumeInfo) -> Result<Vec<SnapshotInfo>, String> {
+    pool.fs
+        .snapshots(vol.id)
+        .map_err(|e| format!("listing the snapshots of {}: {e}", show::name(&vol.name)))
+}
+
+/// Finds the object that `p` names, in its volume or in that volume's snapshot `snapshot`: a
+/// name, or the number that [`snapshots`] gives for one whose name cannot be typed.
+pub fn resolve(
+    pool: &mut Pool,
+    p: &PoolPath,
+    snapshot: Option<&str>,
+) -> Result<(VolId, u64), String> {
+    let vol = volume(pool, p.volume.as_deref())?;
+    let id = match snapshot {
+        None => vol.id,
+        Some(wanted) => {
+            let all = snapshots(pool, &vol)?;
+            let named = all.iter().find(|s| s.name == wanted.as_bytes());
+            let found = named.or_else(|| {
+                let number = wanted.parse::<u64>().ok()?;
+                all.iter().find(|s| s.id == number)
+            });
+            let found = found.ok_or_else(|| {
+                format!(
+                    "{} has no snapshot {}",
+                    show::name(&vol.name),
+                    show::name(wanted.as_bytes())
+                )
+            })?;
+            pool.fs
+                .open_snapshot(vol.id, found.id)
+                .map_err(|e| format!("snapshot {}: {e}", show::name(&found.name)))?
+        }
     };
-    let id = vol.id;
     let obj = pool
         .fs
         .resolve(id, &p.path)

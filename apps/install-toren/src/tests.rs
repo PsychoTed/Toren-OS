@@ -3,6 +3,7 @@
 //! page there (PPM), to look at.
 
 use crate::setup::{Answer, Job, Setup, System};
+use crate::wifi;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -13,7 +14,7 @@ use toren_gui::Size;
 use toren_gui::app::{Button, Environment, Layout, Palette, Pointer, SemanticRole, Ui};
 use toren_settings::{Keymap, Language, logs};
 use toren_setup::{
-    Card, Change, Computer, Disk, Format, Order, Part, Phase, Range, Refusal, Request, Room,
+    Card, Change, Computer, Disk, Format, GAMES, Order, Part, Phase, Range, Refusal, Request, Room,
     Secrets, State, Use,
 };
 use zeroize::Zeroizing;
@@ -91,6 +92,21 @@ struct Inside {
     settings: Vec<logs::Request>,
     /// The installer answers nothing any more.
     is_gone: bool,
+    can_restart: bool,
+    /// Whether the driver VM answers, and what it says.
+    has_guest: bool,
+    status: u8,
+    about: Vec<u8>,
+}
+
+/// A device as the kernel tells about it, with what its driver does.
+pub fn function(vendor: u16, product: u16, class: u32, driver: u8) -> Vec<u8> {
+    let mut record = [&[2, 0, 72, 0, 0, 0, 0, 0][..], &[0; 64]].concat();
+    record[15] = driver;
+    record[16..18].copy_from_slice(&vendor.to_le_bytes());
+    record[18..20].copy_from_slice(&product.to_le_bytes());
+    record[20..24].copy_from_slice(&class.to_le_bytes());
+    record
 }
 
 #[derive(Clone)]
@@ -131,6 +147,20 @@ impl System for World {
                 Answer::Begun(inside.refusal)
             }
             Job::Installer(Request::State) => Answer::State(inside.state.clone()),
+            Job::Installer(Request::Restart) => Answer::Restarts(inside.can_restart),
+            Job::Wifi(op, payload) => {
+                if op == wifi::JOIN {
+                    // One that takes any password but this one.
+                    let is_right = !payload.ends_with(b"wrong guess");
+                    inside.status = if is_right { wifi::JOINED } else { wifi::WRONG_PASSWORD };
+                    inside.about = if is_right { wifi::name(&payload).into() } else { Vec::new() };
+                }
+                Answer::Wifi(inside.has_guest.then(|| match op {
+                    wifi::STATE => [&[inside.status][..], &inside.about].concat(),
+                    wifi::NEARBY => b"\x03\x04home\x01\x50\x04cafe\x00\x30\x04work\x02\x05".to_vec(),
+                    _ => Vec::new(),
+                }))
+            }
             Job::Setting(request) => {
                 match request {
                     logs::Request::Language(Language::Swedish) => inside.language = "sv",
@@ -149,6 +179,19 @@ impl System for World {
 
     fn keyboard(&self) -> Layout {
         self.0.borrow().keyboard
+    }
+
+    fn devices(&self) -> Vec<u8> {
+        [
+            function(0x8086, 0xa0ed, 0x0c_0330, 3),
+            function(0x10de, 0x1f08, 0x03_0000, 2),
+            function(0x10de, 0x10f9, 0x04_0300, 0),
+            function(0x8086, 0xa170, 0x04_0300, 1),
+            function(0x8086, 0x2723, 0x02_8000, 14),
+            function(0x10ec, 0x8168, 0x02_0000, 3),
+            function(0x144d, 0xa808, 0x01_0802, 4),
+        ]
+        .concat()
     }
 
     fn numbers(&self) -> [u8; 4] {
@@ -186,6 +229,10 @@ impl Test {
             finish: None,
             settings: Vec::new(),
             is_gone: false,
+            can_restart: true,
+            has_guest: true,
+            status: wifi::IDLE,
+            about: Vec::new(),
         })));
         let environment = Environment {
             language,
@@ -232,6 +279,11 @@ impl Test {
         self.ui.pointer(x, y, Pointer::Press(Button::Primary));
         self.ui.pointer(x, y, Pointer::Release(Button::Primary));
         self.wait();
+    }
+
+    /// From the first page, past the network and the devices.
+    fn go_to_the_disks(&mut self) {
+        (0..3).for_each(|_| self.click("Next"));
     }
 
     fn press(&mut self, key: u16) {
@@ -338,11 +390,15 @@ fn beside_windows_with_a_shared_partition() {
     let mut test = Test::new("en", [windows(), blank()].into());
     test.write("stockholm");
     assert!(test.has("Time zone: Stockholm"));
-    test.click("Next");
+    test.go_to_the_disks();
     assert!(test.rows()[0].contains("Partitions: 3 (Windows, Bilder)"));
     test.click("Next");
     test.write("20");
     test.click("Make the rest a partition");
+    test.click("Next");
+    test.click("Windows games");
+    test.click("Web browser");
+    test.click("Web browser");
     test.click("Next");
     encrypt(&mut test);
     let rows = test.rows();
@@ -375,6 +431,7 @@ fn beside_windows_with_a_shared_partition() {
     assert_eq!((*format, name.as_str()), (Format::ExFat, "SHARED"));
     assert_eq!(order.password.as_deref().unwrap(), "correct horse");
     assert_eq!(order.zone, "Europe/Stockholm");
+    assert_eq!(order.programs, GAMES);
     assert_eq!(
         (order.language.as_str(), order.keyboard.as_str()),
         ("en", "us")
@@ -391,13 +448,12 @@ fn beside_windows_with_a_shared_partition() {
 #[test]
 fn a_disk_with_nothing_to_be_beside_is_taken_whole_only_by_a_press() {
     let mut test = Test::new("en", [blank()].into());
-    test.click("Next");
+    test.go_to_the_disks();
     assert_eq!(test.status(), "Choose where on the disk Toren goes.");
     test.click("Next");
     assert!(test.has("The whole disk"), "it goes nowhere");
     test.click("The whole disk");
-    test.click("Next");
-    test.click("Next");
+    (0..3).for_each(|_| test.click("Next"));
     test.click("Not encrypted");
     test.click("Next");
     test.write("k7pq");
@@ -410,7 +466,7 @@ fn a_disk_with_nothing_to_be_beside_is_taken_whole_only_by_a_press() {
 #[test]
 fn partitions_are_planned_by_hand() {
     let mut test = Test::new("en", [windows()].into());
-    test.click("Next");
+    test.go_to_the_disks();
     test.click("Choose partitions");
     test.click("Next");
     assert!(test.status().starts_with("Choose free space"));
@@ -436,6 +492,7 @@ fn partitions_are_planned_by_hand() {
         "{rows:?}"
     );
     test.click("Next");
+    test.click("Next");
     test.click("Not encrypted");
     test.click("Next");
     let erased = |row: &String| row.contains("Erased") && row.contains("Bilder");
@@ -455,7 +512,7 @@ fn partitions_are_planned_by_hand() {
 #[test]
 fn what_starts_windows_is_not_removed_without_a_word() {
     let mut test = Test::new("en", [windows()].into());
-    test.click("Next");
+    test.go_to_the_disks();
     test.click("Choose partitions");
     test.click("Next");
     test.click("Start partition");
@@ -476,7 +533,7 @@ fn what_starts_windows_is_not_removed_without_a_word() {
 #[test]
 fn a_size_must_fit() {
     let mut test = Test::new("en", [windows()].into());
-    test.click("Next");
+    test.go_to_the_disks();
     test.click("Next");
     for (typed, why) in [
         ("1", "That is too small."),
@@ -489,13 +546,14 @@ fn a_size_must_fit() {
         (0..typed.len()).for_each(|_| test.press(0x0e));
     }
     test.press(ENTER);
+    test.press(ENTER);
     assert!(test.has("Password: "));
 }
 
 #[test]
 fn a_password_is_the_same_twice_and_a_short_one_is_confirmed() {
     let mut test = Test::new("en", [windows()].into());
-    (0..3).for_each(|_| test.click("Next"));
+    (0..6).for_each(|_| test.click("Next"));
     test.write("short");
     test.press(ENTER);
     test.write("shor");
@@ -522,7 +580,7 @@ fn a_refusal_is_told_and_a_changed_disk_is_looked_at_again() {
         test.write("k7pq");
         test.click("Install");
     };
-    (0..3).for_each(|_| test.click("Next"));
+    (0..6).for_each(|_| test.click("Next"));
     test.world.0.borrow_mut().refusal = Refusal::Memory;
     to_the_end(&mut test);
     assert!(
@@ -543,7 +601,7 @@ fn a_cut_off_installation_is_finished() {
         ..windows()
     };
     let mut test = Test::new("en", [disk].into());
-    test.click("Next");
+    test.go_to_the_disks();
     test.click("Next");
     assert!(test.has("Nothing is erased."));
     test.write("k7pq");
@@ -574,6 +632,44 @@ fn an_installation_goes_on_in_a_new_window_and_tells_why_it_failed() {
     test.fits("failed");
     test.click("Begin again");
     assert!(test.rows()[0].contains("Example 990"));
+}
+
+#[test]
+fn the_last_page_restarts_the_computer() {
+    let done = State {
+        phase: Phase::Done,
+        percent: 255,
+        why: "not all apps are installed".into(),
+    };
+    for language in ["en", "sv", "de", "fr"] {
+        let mut test = Test::with(language, [windows()].into(), done.clone(), Card::Shielded);
+        test.fits("done");
+    }
+    let mut test = Test::with("en", [windows()].into(), done, Card::Shielded);
+    assert!(test.has("Take out the USB stick and restart.") && test.has("not all apps"));
+    test.world.0.borrow_mut().can_restart = false;
+    test.click("Restart");
+    test.wait();
+    assert!(test.status().contains("did not restart"));
+    test.fits("not-restarted");
+    test.world.0.borrow_mut().can_restart = true;
+    test.click("Restart");
+    test.wait();
+    assert!(test.has("Restarting") && !test.has("did not restart"));
+}
+
+#[test]
+fn something_moves_while_the_installer_works() {
+    let state = State {
+        phase: Phase::Formats,
+        percent: 255,
+        ..State::default()
+    };
+    let mut test = Test::with("en", [windows()].into(), state, Card::Shielded);
+    test.fits("works-unknown");
+    let before = test.ui.app().beats;
+    test.wait();
+    assert!(test.ui.app().beats > before);
 }
 
 #[test]
@@ -623,24 +719,31 @@ fn every_page_fits_in_every_language() {
         test.fits("1-place");
         let next = app(&test, "next");
         test.click(&next);
-        test.fits("2-disk");
+        test.wait();
+        test.click("home");
+        test.write("password");
+        test.fits("2-network");
+        test.click(&next);
+        test.fits("3-devices");
+        test.click(&next);
+        test.fits("4-disk");
         let own = app(&test, "way-own");
         test.click(&own);
         test.click(&next);
         test.click("Bilder");
-        test.fits("3-table");
+        test.fits("5-table");
         let delete = app(&test, "delete");
         test.click(&delete);
         test.click("Windows");
         let format = app(&test, "act-format");
         test.click(&format);
-        test.fits("3-table-format");
+        test.fits("5-table-format");
         let cancel = app(&test, "cancel");
         test.click(&cancel);
         let start = app(&test, "use-start");
         test.click(&start);
         test.click(&delete);
-        test.fits("3-table-warns");
+        test.fits("5-table-warns");
         let back = app(&test, "back");
         test.click(&back);
         let beside = app(&test, "way-beside");
@@ -649,15 +752,17 @@ fn every_page_fits_in_every_language() {
         test.write("20");
         let share = app(&test, "share");
         test.click(&share);
-        test.fits("3-size");
+        test.fits("5-size");
+        test.click(&next);
+        test.fits("6-programs");
         test.click(&next);
         test.write("weak");
         let suggest = app(&test, "suggest");
         test.click(&suggest);
-        test.fits("4-password");
+        test.fits("7-password");
         let plain = app(&test, "not-encrypted");
         test.click(&plain);
-        test.fits("4-plain");
+        test.fits("7-plain");
         let encrypted = app(&test, "encrypted");
         test.click(&encrypted);
         test.press(ENTER);
@@ -665,16 +770,16 @@ fn every_page_fits_in_every_language() {
         let weak = app(&test, "password-weak-ok");
         test.click(&weak);
         test.click(&next);
-        test.fits("5-words");
+        test.fits("8-words");
         test.click(&next);
-        test.fits("5-repeat");
+        test.fits("8-repeat");
         for at in test.ui.app().asked_words {
             let word = String::from(test.ui.app().word(at));
             test.write(&word);
             test.press(ENTER);
         }
         test.wait();
-        test.fits("6-check");
+        test.fits("9-check");
         assert!(test.has("K7PQ"), "{language}");
     }
 }
@@ -702,4 +807,73 @@ fn sizes_are_short() {
     assert_eq!(size(3726 * GIB, "sv"), "3,6 TiB");
     assert_eq!(size(100 << 20, "sv"), "100 MiB");
     assert_eq!(size(GIB * 931 + GIB / 2, "en"), "931 GiB");
+}
+
+/// A test that has come to the page about the network, and what the order says about it in the end.
+fn network(card: Card) -> Test {
+    let mut test = Test::with("en", [windows()].into(), State::default(), card);
+    test.click("Next");
+    test.wait();
+    test
+}
+
+fn network_in_the_order(test: &mut Test) -> Vec<u8> {
+    (0..5).for_each(|_| test.click("Next"));
+    test.click("Not encrypted");
+    test.click("Next");
+    test.write("k7pq");
+    test.click("Install");
+    test.order().network.to_vec()
+}
+
+#[test]
+fn the_network_that_is_joined_goes_to_the_installed_toren() {
+    let mut test = network(Card::Shielded);
+    assert!(test.has("Choose your Wi-Fi network"));
+    // Too short for any network.
+    test.click("home");
+    test.write("short");
+    test.press(ENTER);
+    test.wait();
+    assert_eq!(test.world.0.borrow().status, wifi::IDLE);
+    (0..5).for_each(|_| test.press(0x0e));
+    test.write("wrong guess");
+    test.click("Join");
+    test.wait();
+    assert!(test.has("That password is not right."));
+    // It can be typed again at once.
+    test.write("password");
+    assert!(test.has("Wi-Fi password: ••••••••"));
+    test.press(ENTER);
+    test.wait();
+    assert!(test.has("Joined “home”."));
+    assert_eq!(network_in_the_order(&mut test), b"\x04home\x08password");
+    // Nothing of it is left in the window.
+    assert!(test.ui.app().network.kept().is_empty());
+}
+
+#[test]
+fn a_network_without_a_password_is_not_remembered() {
+    let mut test = network(Card::Shielded);
+    test.click("work");
+    assert!(!test.has("Wi-Fi password"), "it cannot be joined");
+    test.click("cafe");
+    test.click("Join");
+    test.wait();
+    assert!(test.has("Joined “cafe”."));
+    assert!(network_in_the_order(&mut test).is_empty());
+}
+
+#[test]
+fn it_goes_on_without_a_network() {
+    let mut test = network(Card::All);
+    assert!(test.has("that card is not used while installing"));
+    test.world.0.borrow_mut().has_guest = false;
+    test.wait();
+    assert!(test.has("No network yet."));
+    test.world.0.borrow_mut().has_guest = true;
+    test.world.0.borrow_mut().status = wifi::NO_CARD | wifi::CABLE;
+    test.wait();
+    assert!(test.has("A network cable is connected."));
+    assert!(network_in_the_order(&mut test).is_empty());
 }
