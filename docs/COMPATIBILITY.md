@@ -641,6 +641,7 @@ Known differences from Linux:
 * 127.0.0.1 is the program's own, with those that it started: it cannot reach other apps there, and they cannot reach it. That is so for TCP.
   A server that listens at all addresses (0.0.0.0) is not found there. Datagrams to 127.0.0.1 are refused, but for those to port 53, and `bind` gives
   `EADDRNOTAVAIL` for UDP, as for any other address of the machine.
+* A `connect` to 127.0.0.1 where nobody listens gives `ECONNREFUSED` at once, also to a program that does not wait. Linux says `EINPROGRESS` first.
 * `connect` after `bind` to a port of one's own choice gives `EADDRNOTAVAIL`, and for UDP that `bind` gives `EACCES`.
 * No IPv6 (`EAFNOSUPPORT`), raw sockets, `ping`, broadcast or multicast.
 * A process gets at most 15 network sockets from the one that made it with `fork`, or that starts it, and more if there is no
