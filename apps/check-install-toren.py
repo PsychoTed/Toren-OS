@@ -9,6 +9,7 @@ the ISO. The disk is laid out as Windows leaves it when its partition was made s
    is chosen, and changes its texts.
 2. Toren gets 3 of the 5 free GiB, and the rest becomes a partition that Windows can use too. The disk is encrypted: the 24
    words are read in the window and four of them typed back.
+   Before that a blank disk gets a partition with "Only change the disk", which installs nothing.
 3. Until the button with the code is pressed not one byte of the disk has changed. Afterwards every byte outside the new
    partitions and the table is as it was.
    The ISO has a large bundle of apps, as the ones that people get. The window opens all the same, and says at the end that
@@ -44,6 +45,8 @@ from toren_qemu import Toren  # noqa: E402
 APP = "install-toren"
 ADAPTER = ["-device", "qemu-xhci,id=xhci", "-netdev", "user,id=net0", "-device", "usb-net,netdev=net0,bus=xhci.0"]
 ENTRY = "Install Toren OS"
+# How the list of disks begins with the one of `blank`.
+BLANK = "QEMU NVMe"
 SIZE = 3
 # Bytes in the bundle of apps (the one with Wine has 600 MB), and the computer's memory. Copying it took longer than the
 # desktop waited for the window, from four times the bundle's size in free memory on.
@@ -119,10 +122,45 @@ def cable(pc):
     pc.says("En nätverkskabel är ansluten.", 120)
 
 
-def install(iso, disk, before, pictures, network=cable, devices=ADAPTER, apps=True):
+def type_code(pc):
+    nodes = pc.says("Skriv den här koden")
+    code = next(m[1] for n in nodes if (m := re.search(r"Skriv den här koden för att börja: ([A-Z2-9]{4})$", n.name)))
+    pc.write(code.lower())
+    pc.says("Kod: " + code.lower())
+    return nodes
+
+
+def change_only(pc, disk):
+    """A blank disk gets one partition, and Toren is not installed."""
+    pc.press(BLANK, "ListItem")
+    pc.press("Ändra bara disken")
+    pc.press("Nästa")
+    pc.press("Töm hela disken")
+    pc.press("Ledigt", "ListItem")
+    pc.press("Ny partition")
+    pc.write("1")
+    pc.press("Namn: ")
+    pc.write("games")
+    pc.press("OK")
+    pc.keep("5-only-disk")
+    pc.press("Nästa")
+    type_code(pc)
+    if any(disk.read_bytes()):
+        raise SystemExit("FAIL the blank disk changed before the button was pressed")
+    pc.press("Ändra disken")
+    pc.says("Disken är ändrad", 120)
+    pc.keep("11-only-disk")
+    pc.press("Till diskarna")
+    pc.says("QEMU NVMe Ctrl, Partitioner: 1 (games)")
+    print("ok: a disk was changed without installing", flush=True)
+
+
+def install(iso, disk, before, pictures, network=cable, devices=ADAPTER, apps=True, blank=None):
     """`network` does what there is to do on the page about it. `apps`: the ISO has the large
     bundle. Returns everything that the computer wrote."""
-    with Window(str(iso), memory=MEMORY, devices=virtio(disk) + devices + ["-boot", "d"]) as pc:
+    second = [] if blank is None else [
+        "-drive", f"if=none,id=blank,format=raw,file={blank}", "-device", "nvme,serial=blank,drive=blank"]
+    with Window(str(iso), memory=MEMORY, devices=virtio(disk) + second + devices + ["-boot", "d"]) as pc:
         pc.pictures, pc.app = pictures, APP
         pc.placed(pc.says("Language and place", 120))
         pc.home()
@@ -151,6 +189,10 @@ def install(iso, disk, before, pictures, network=cable, devices=ADAPTER, apps=Tr
         if not any(n.role == "ListItem" and "Windows" in n.name for n in nodes):
             raise SystemExit(f"FAIL the disk is not shown with Windows: {nodes}")
         pc.keep("4-disk")
+        if blank is not None:
+            change_only(pc, blank)
+            pc.press("virtio-blk", "ListItem")
+            pc.press("Bredvid det som finns")
         pc.press("Nästa")
         pc.says("GiB till Toren")
         pc.write(str(SIZE))
@@ -181,13 +223,10 @@ def install(iso, disk, before, pictures, network=cable, devices=ADAPTER, apps=Tr
         for number in asked:
             pc.write(words[number])
             pc.key("ret")
-        nodes = pc.says("Skriv den här koden")
-        code = next(m[1] for n in nodes if (m := re.search(r"Skriv den här koden för att börja: ([A-Z2-9]{4})$", n.name)))
+        nodes = type_code(pc)
         erased = [n.name for n in nodes if "Raderas" in n.name]
         if erased:
             raise SystemExit(f"FAIL it says that something is erased: {erased}")
-        pc.write(code.lower())
-        pc.says("Kod: " + code.lower())
         pc.keep("9-check")
         if not beside.same(disk, before):
             raise SystemExit("FAIL the disk changed before the button was pressed")
@@ -279,7 +318,15 @@ def check(iso, pictures=None):
         with_apps(iso, out / "apps.iso")
         first_choice(out / "apps.iso", ENTRY, copy)
         (out / "apps.iso").unlink()
-        install(copy, disk, before, pictures)
+        blank = out / "blank.raw"
+        with open(blank, "wb") as file:
+            file.truncate(2 << 30)
+        install(copy, disk, before, pictures, blank=blank)
+        start, end, _ = gpt_disk.partition(blank, 1)
+        with open(blank, "rb") as file:
+            file.seek(start * 512 + 3)
+            if file.read(8) != b"EXFAT   " or (end + 1 - start) * 512 != 1 << 30:
+                raise SystemExit("FAIL the partition that was made without installing is not as planned")
         check_disk(disk, before)
         # As much memory as it was installed with: checking the password takes a part of that.
         qemu = ["qemu-system-x86_64", "-M", "q35", "-cpu", "max", "-m", MEMORY, "-smp", "2"]

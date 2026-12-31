@@ -109,8 +109,11 @@ impl<S: System> Setup<S> {
             Page::Password => ids::PASSWORD_PAGE,
             Page::Words | Page::Repeat => ids::WORDS_PAGE,
             Page::Check => ids::CHECK,
+            Page::Works if self.only_disk() => ids::CHANGES_DISK,
             Page::Works => ids::WORKS,
+            Page::Done if self.only_disk() => ids::DONE_DISK,
             Page::Done => ids::DONE,
+            Page::Failed if self.only_disk() => ids::FAILED_DISK,
             Page::Failed => ids::FAILED,
         };
         let mut top = vec![left(Text::id(heading)).size(TextSize::Title).fill()];
@@ -144,13 +147,21 @@ impl<S: System> Setup<S> {
             Page::Check => self.check(&mut page),
             Page::Works => self.works(&mut page),
             Page::Done => {
-                page.push(line(ids::DONE_HINT));
+                let hint = match self.only_disk() {
+                    true => ids::DONE_DISK_HINT,
+                    false => ids::DONE_HINT,
+                };
+                page.push(left(Text::id(hint)).length(Length::Fixed(TWO_LINES)));
                 let (name, message) = match self.restarts {
                     true => (ids::RESTARTS, None),
                     false => (ids::RESTART, Some(Msg::Restart)),
                 };
-                let button = act(name, message).length(Length::Fixed(200));
-                page.push(row(vec![button, rest()]).length(Length::Fixed(38)));
+                let mut buttons = vec![act(name, message).length(Length::Fixed(200)), rest()];
+                if self.only_disk() {
+                    let again = (!self.restarts).then_some(Msg::Again);
+                    buttons.insert(0, act(ids::MORE_DISKS, again).length(Length::Fixed(200)));
+                }
+                page.push(row(buttons).length(Length::Fixed(38)));
                 if let Some(why) = self.trouble {
                     let why = left(Text::id(why)).status().color(Role::Warning);
                     page.push(why.length(Length::Fixed(TWO_LINES)));
@@ -162,7 +173,11 @@ impl<S: System> Setup<S> {
                 }
             }
             Page::Failed => {
-                page.push(left(Text::id(ids::FAILED_HINT)).length(Length::Fixed(100)));
+                let hint = match self.only_disk() {
+                    true => ids::FAILED_DISK_HINT,
+                    false => ids::FAILED_HINT,
+                };
+                page.push(left(Text::id(hint)).length(Length::Fixed(100)));
                 // i18n: data (the installer's own words, for who helps)
                 let why = left(Text::data(self.state.why.as_str()));
                 page.push(why.color(Role::Error).length(Length::Fixed(TWO_LINES)));
@@ -192,6 +207,7 @@ impl<S: System> Setup<S> {
         let back = (self.page != Page::Place).then_some(Msg::Back);
         let next = self.can_go_on().then_some(Msg::Next);
         let on = match self.page {
+            Page::Check if self.only_disk() => ids::CHANGE_DISK,
             Page::Check => ids::INSTALL,
             _ => ids::NEXT,
         };
@@ -370,6 +386,7 @@ impl<S: System> Setup<S> {
             (Way::Beside, ids::WAY_BESIDE, ids::WAY_BESIDE_HINT),
             (Way::Own, ids::WAY_OWN, ids::WAY_OWN_HINT),
             (Way::Whole, ids::WAY_WHOLE, ids::WAY_WHOLE_HINT),
+            (Way::Disk, ids::WAY_DISK, ids::WAY_DISK_HINT),
         ];
         for (way, name, about) in ways {
             let closed = self.closed(way);
@@ -513,13 +530,16 @@ impl<S: System> Setup<S> {
         // What is only planned is taken back.
         let planned = part.is_some_and(|(_, fate)| matches!(fate, Fate::Created(_) | Fate::Toren));
         let delete = if planned { ids::TAKE_BACK } else { ids::DELETE };
-        let buttons = row(vec![
-            act(ids::ACT_TOREN, is_free.then_some(Msg::Act(Act::Toren))),
+        let mut buttons = vec![
             act(ids::ACT_NEW, is_free.then_some(Msg::Act(Act::New))),
             act(ids::ACT_FORMAT, formats.then_some(Msg::Act(Act::Format))),
             act(delete, (can && part.is_some()).then_some(Msg::Delete)),
-        ]);
-        page.push(buttons.spacing(8).length(Length::Fixed(FIELD)));
+        ];
+        if !self.only_disk() {
+            let toren = is_free.then_some(Msg::Act(Act::Toren));
+            buttons.insert(0, act(ids::ACT_TOREN, toren));
+        }
+        page.push(row(buttons).spacing(8).length(Length::Fixed(FIELD)));
         let all = row(vec![
             act(ids::EMPTY, (!plan.emptied()).then_some(Msg::Empty)),
             act(ids::UNDO_ALL, plan.changed().then_some(Msg::UndoAll)),
@@ -688,10 +708,10 @@ impl<S: System> Setup<S> {
     fn check<'a>(&'a self, page: &mut Vec<View<'a>>) {
         let model = self.chosen().map_or("", |disk| disk.model.as_str());
         let finish = self.way == Some(Way::Finish);
-        let about = if finish {
-            ids::CHECK_FINISH
-        } else {
-            ids::CHECK_HINT
+        let about = match self.way {
+            Some(Way::Finish) => ids::CHECK_FINISH,
+            Some(Way::Disk) => ids::CHECK_DISK,
+            _ => ids::CHECK_HINT,
         };
         let about = Text::id(about).with("disk", String::from(model));
         page.push(left(about).length(Length::Fixed(TWO_LINES)));
@@ -716,7 +736,7 @@ impl<S: System> Setup<S> {
             let warning = left(Text::id(ids::LOSES_START)).color(Role::Error);
             page.push(warning.length(Length::Fixed(TWO_LINES)));
         }
-        if !finish {
+        if !finish && !self.only_disk() {
             let kept = if self.encrypted {
                 ids::CHECK_ENCRYPTED
             } else {
@@ -746,9 +766,16 @@ impl<S: System> Setup<S> {
             (Phase::WritesTable, ids::PHASE_TABLE),
             (Phase::Checks, ids::PHASE_CHECKS),
         ];
-        page.push(hint(ids::WORKS_HINT));
+        page.push(hint(match self.only_disk() {
+            true => ids::WORKS_DISK,
+            false => ids::WORKS_HINT,
+        }));
         let now = self.state.phase as u8;
-        for (phase, name) in PHASES {
+        let phases = match self.only_disk() {
+            true => &PHASES[..1],
+            false => &PHASES[..],
+        };
+        for &(phase, name) in phases {
             let mark = canvas(28.0, 28.0);
             let (mark, role) = match (phase as u8).cmp(&now) {
                 core::cmp::Ordering::Less => {

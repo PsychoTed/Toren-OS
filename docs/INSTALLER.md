@@ -559,6 +559,9 @@ sections above describe. Both use the same installer, `user/installer`, with the
   everything that is created, erased and left alone, also the disks that are not touched. A line at the foot says that nothing has been written yet.
 * **Place:** beside what is there (the largest free space), the whole disk, or a table of the partitions, where they are also created, deleted and formatted. The
   table is a plan (`user/toren-setup/src/plan.rs`): the disk stays as it is until the end. The text installer's commands act one at a time instead.
+* **Only change the disk:** the same table of partitions and the same list and code at the end, without installing Toren. The steps about programs, password and recovery key
+  are left out. An order without a place for Toren (`Order.area` is `None`) makes the installer do the changes and nothing else, on any disk that has a whole partition
+  table or none. Afterwards the window goes back to the disks, so Toren can be installed next.
 * **One order.** The window has no way to a disk. It asks the installer over protocol 19 (`user/toren-setup`), which the kernel connects them with, and sends one order with
   all the changes, Toren's place, the password and the code that the person typed. The installer looks at the disk again, compares it with what the
   window was shown (its size and the checksum of its partition table), and refuses anything that does not fit before it writes. The partition server checks every change once
@@ -594,7 +597,7 @@ in the window as well.
 
 **Tests.** Host tests of the plan, the protocol and every page in four languages. `apps/check-install-toren.py` installs with mouse and keyboard from the unchanged boot entry
 beside a disk laid out by Windows, with a shared partition: not one byte changes before the button is pressed, only the new partitions and the table
-afterwards, and the disk starts alone, in the language, with the keyboard and in the time zone that were chosen, and asks for the program that was chosen. The computer is
+afterwards, and the disk starts alone, in the language, with the keyboard and in the time zone that were chosen, and asks for the program that was chosen. Before that it makes a partition on a second, blank disk with "Only change the disk". The computer is
 restarted with the button, after the ISO was taken out. Its ISO has a bundle of 300 MB whose app is missing, which the window has to say at the end. `tests/driver_vm_wifi_install.py` joins an imitated Wi-Fi network in the window, with a wrong password first,
 and the installed Toren joins it by itself; the password is not in the clear on the disk or in the log. An encrypted disk in a Surface was installed with the window. Not tried: real Windows, a real Wi-Fi card.
 
