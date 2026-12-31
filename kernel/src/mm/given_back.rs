@@ -37,6 +37,11 @@ pub fn ask_from_now(notification: TryArc<Notification>, bits: u64) {
     let _old = ASK.lock().replace((notification, bits));
 }
 
+#[cfg(feature = "selftest")]
+pub(super) fn kept_now() -> u64 {
+    KEPT.load(Ordering::Acquire)
+}
+
 /// For a self-test, which puts back what it gets.
 #[cfg(feature = "selftest")]
 pub(super) fn ask_instead(ask: Option<(TryArc<Notification>, u64)>) -> Option<(TryArc<Notification>, u64)> {

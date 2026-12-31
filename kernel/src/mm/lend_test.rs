@@ -5,6 +5,7 @@
 
 use super::addrspace::{AddressSpace, MAX_FILLED, MapNewError, left_beside, left_beside_lent, most_to_lend};
 use super::frame::{self, Account};
+use super::given_back;
 use super::memobj::{CreateError, MemObject};
 use super::tryarc::TryArc;
 use super::{MapFlags, PAGE_SIZE};
@@ -69,6 +70,7 @@ fn everything(space: &AddressSpace, object: &MemObject, to: u64, access: Access)
 
 /// Who has which page, who pays, what each may do with it, and that the one who writes gets a page of its own.
 pub fn test_lend() -> bool {
+    let lent = given_back::kept_now();
     let (kept, promised, before) = (kept_frames(), frame::promised(), frame::charged());
     let mut c = Checks(true);
     let (Some(server), Ok(a), Ok(b)) = (lender(), AddressSpace::new(), AddressSpace::new()) else { return false };
@@ -105,6 +107,7 @@ pub fn test_lend() -> bool {
     drop((object, server));
     c.that("still there", (0..N).filter(|i| *i != 4).all(|i| word(&a, i) == Some(i + 1) && word(&child, i) == Some(i + 1)));
     drop((a, b, child));
+    c.that("nothing counts as lent", given_back::kept_now() == lent);
     c.that("the pages came back", kept_frames() == kept && frame::promised() == promised && frame::accounts_add_up());
     c.0
 }
@@ -112,6 +115,7 @@ pub fn test_lend() -> bool {
 /// What is refused, and that nothing is left of it: wrong pages, too many, the budget, the room beside it, and too little memory left.
 /// A page with as many owners as it can have is copied.
 pub fn test_lend_limits() -> bool {
+    let lent = given_back::kept_now();
     let (kept, promised) = (kept_frames(), frame::promised());
     let mut c = Checks(true);
     let (Some(server), Ok(a)) = (lender(), AddressSpace::new()) else { return false };
@@ -164,7 +168,7 @@ pub fn test_lend_limits() -> bool {
     if let Some(asked) = crate::ipc::Notification::create() {
         let wanted = frame::available(Account::Apps) + got / 2;
         let (given, refused) = (core::cell::Cell::new(false), core::cell::Cell::new(false));
-        let before = super::given_back::ask_instead(Some((asked.clone(), 4)));
+        let before = given_back::ask_instead(Some((asked.clone(), 4)));
         let lender = || {
             if !given.get() && asked.take_bits() == 4 {
                 refused.set(matches!(more(next + N, 1), Err(MapNewError::NoMemory)));
@@ -173,12 +177,12 @@ pub fn test_lend_limits() -> bool {
             false
         };
         let short = |e: &MapNewError| matches!(e, MapNewError::NoMemory);
-        let ask = |pages, killed: &dyn Fn() -> bool| super::given_back::wait_for(pages, short, killed, || a.map_on_demand(at(0), pages, true, u64::MAX));
+        let ask = |pages, killed: &dyn Fn() -> bool| given_back::wait_for(pages, short, killed, || a.map_on_demand(at(0), pages, true, u64::MAX));
         c.that("more than there is", ask(u64::from(u32::MAX), &|| false).is_err() && asked.take_bits() == 0);
         c.that("ended meanwhile", ask(wanted, &|| true).is_err());
         c.that("waited for it", ask(wanted, &lender).is_ok() && given.get());
         c.that("nothing to lend meanwhile", refused.get());
-        drop(super::given_back::ask_instead(before));
+        drop(given_back::ask_instead(before));
         c.that("given back by the program", a.unmap_range(at(0), wanted) == wanted);
     }
     c.that("the same room again", more(10_000, N).is_ok());
@@ -195,6 +199,7 @@ pub fn test_lend_limits() -> bool {
     drop(a);
     c.that("enough again", server.map_to_lend(at(20_000), 1, at(FROM), LIMIT).is_ok());
     drop((object, server));
+    c.that("nothing counts as lent", given_back::kept_now() == lent);
     c.that("the pages came back", kept_frames() == kept && frame::promised() == promised && frame::accounts_add_up());
     c.0
 }
@@ -202,6 +207,7 @@ pub fn test_lend_limits() -> bool {
 /// The memory for ordinary programs that the desktop keeps their windows in (ADR-0074): it is theirs, zeroed, and not in
 /// the desktop's budget; none is left to give long before they have none; and an ordinary program cannot ask.
 pub fn test_for_apps() -> bool {
+    let lent = given_back::kept_now();
     let (kept, promised) = (kept_frames(), frame::promised());
     let mut c = Checks(true);
     let (Some(desktop), Ok(a)) = (lender(), AddressSpace::new()) else { return false };
@@ -231,6 +237,7 @@ pub fn test_for_apps() -> bool {
     drop(a);
     c.that("enough again", desktop.map_for_apps(at(100), 1, LIMIT).is_ok());
     drop(desktop);
+    c.that("nothing counts as lent", given_back::kept_now() == lent);
     c.that("the pages came back", kept_frames() == kept && frame::promised() == promised && frame::accounts_add_up());
     c.0
 }
@@ -238,6 +245,7 @@ pub fn test_for_apps() -> bool {
 /// One CPU lends pages, takes them away and lends new ones, while another maps what is lent, writes to a page of its own and unmaps. The
 /// one that maps always sees whole pages of one round.
 pub fn test_lend_smp() -> bool {
+    let lent = given_back::kept_now();
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     static LENT: Mutex<Option<TryArc<MemObject>>> = Mutex::new(None);
     static STOP: AtomicBool = AtomicBool::new(false);
@@ -289,6 +297,7 @@ pub fn test_lend_smp() -> bool {
     c.that("whole pages", WRONG.load(Ordering::SeqCst) == 0 && MAPPED.load(Ordering::SeqCst) > 0);
     let last = LENT.lock().take();
     drop((last, server, a));
+    c.that("nothing counts as lent", given_back::kept_now() == lent);
     c.that("the pages came back", kept_frames() == kept && frame::promised() == promised && frame::accounts_add_up());
     c.0
 }

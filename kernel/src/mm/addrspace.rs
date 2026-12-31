@@ -321,9 +321,9 @@ impl AddressSpace {
         if mapped.is_err() {
             self.to_lend.fetch_sub(pages, Ordering::AcqRel);
         } else {
-            // One that lends has no pages for windows, so all of `to_lend` counts.
-            self.lends.store(true, Ordering::Release);
-            given_back::kept(pages);
+            // From the first time on all of `to_lend` counts, also pages for windows that it may have.
+            let before = self.lends.swap(true, Ordering::AcqRel);
+            given_back::kept(if before { pages } else { self.to_lend.load(Ordering::Acquire) });
         }
         mapped
     }
@@ -431,6 +431,8 @@ impl AddressSpace {
         let mapped = self.map_step(virt, pages, MapFlags::RW, limit, &mut promise, None, true);
         if mapped.is_err() {
             self.to_lend.fetch_sub(pages, Ordering::AcqRel);
+        } else if self.lends.load(Ordering::Acquire) {
+            given_back::kept(pages);
         }
         mapped
     }
