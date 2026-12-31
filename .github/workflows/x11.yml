@@ -1,0 +1,118 @@
+# Builds the X server for apps (tools/x11, ADR-0077) when a pull request changes it. On main it also publishes the one that
+# tools/x11/server.txt names, once: a pre-release with that tag, together with its source and licenses. What is published has the
+# checksums of server.txt, or the run fails. The same way as the driver VM's guest (driver-vm.yml).
+name: x11
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "tools/x11/**"
+      - ".github/workflows/x11.yml"
+  pull_request:
+    paths:
+      - "tools/x11/**"
+      - "tools/driver-vm/fetch-ubuntu.sh"
+      - ".github/workflows/x11.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  published:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.look.outputs.tag }}
+      missing: ${{ steps.look.outputs.missing }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Is the X server of server.txt published?
+        id: look
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          tag=$(sed -n 's/^release //p' tools/x11/server.txt)
+          [[ "$tag" =~ ^x11-[0-9a-z.-]+$ ]]
+          # The list, because asking for one release cannot tell "missing" from an error.
+          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate --jq '.[].tag_name' > tags.txt
+          if grep -qxF "$tag" tags.txt; then missing=false; else missing=true; fi
+          echo "$tag missing=$missing"
+          { echo "tag=$tag"; echo "missing=$missing"; } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: published
+    if: github.event_name == 'pull_request' || needs.published.outputs.missing == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/remove-microsoft-apt-source
+      - name: Tools
+        # The compiler by its full name, or the runner's older one stays, and with it other checksums than server.txt has.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-13 binutils meson ninja-build make pkg-config bison zstd libclang-dev \
+            libpixman-1-dev libdrm-dev libgbm-dev libepoxy-dev libgl-dev libssl-dev libffi-dev zlib1g-dev libxkbfile-dev libxshmfence-dev libxau-dev \
+            wayland-protocols libwayland-dev x11-xkb-utils xutils-dev libxcb1-dev libxcb-composite0-dev libxcb-randr0-dev libxcb-res0-dev libxcb-cursor-dev
+          dpkg-query --show gcc-13 binutils libc6-dev
+      - name: Build
+        run: tools/x11/build-release.sh "$RUNNER_TEMP/x11" dist
+      - name: It starts
+        run: |
+          sudo apt-get install -y --no-install-recommends libpixman-1-0 libgbm1 libepoxy0 libxcb-cursor0
+          dist/xwayland -version
+          ldd dist/xwayland-satellite | (! grep "not found")
+      - name: The checksums of server.txt
+        run: |
+          grep -v '^#\|^release ' tools/x11/server.txt > "$RUNNER_TEMP/server.sha256"
+          cd dist && sha256sum --check --strict "$RUNNER_TEMP/server.sha256"
+      - name: What differs, for a comparison with another build
+        if: failure()
+        run: tools/x11/parts.sh "$RUNNER_TEMP/x11"
+      - name: Hand it to the next job
+        if: github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v6
+        with:
+          name: x11
+          path: dist
+          retention-days: 1
+
+  # Apart from the build, so that nothing that was downloaded runs with the right to publish.
+  publish:
+    needs: [published, build]
+    if: github.ref == 'refs/heads/main' && needs.published.outputs.missing == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: x11
+          path: dist
+      - name: Publish the pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.published.outputs.tag }}
+        run: |
+          set -eu
+          (cd dist && sha256sum --check SHA256SUMS.txt)
+          cat > notes.md <<EOF
+          The X server that Toren gives to apps for X11, built from commit ${GITHUB_SHA:0:12}. \`make iso\` fetches it.
+
+          - \`xwayland\` and \`xwayland-satellite\`: the two programs, for Linux on x86-64.
+          - \`x11-sources.tar\`: their source and the scripts that build them.
+          - \`x11-licenses.txt\`: their licenses.
+          - \`SHA256SUMS.txt\`: check with \`sha256sum -c SHA256SUMS.txt\`.
+
+          Why: [ADR-0077](https://github.com/${GITHUB_REPOSITORY}/blob/$GITHUB_SHA/docs/adr/0077-windows-of-x11-programs.md).
+          EOF
+          gh release create "$TAG" --prerelease --target "$GITHUB_SHA" --title "X server ${TAG#x11-}" --notes-file notes.md dist/*

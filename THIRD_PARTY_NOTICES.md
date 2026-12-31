@@ -38,6 +38,9 @@ An image also carries the driver VM's guest: Linux, `wpa_supplicant` with its li
 own that are not part of Toren. Their licenses are in `licenses/driver-vm.txt` on the image, and their source is published with
 them ([tools/driver-vm/licenses.txt](tools/driver-vm/licenses.txt)).
 
+`tools/x11` builds the X server for apps ([ADR-0077](docs/adr/0077-windows-of-x11-programs.md)): Xwayland (MIT) and
+xwayland-satellite (MPL-2.0), unchanged programs of their own. They are published with their source and licenses. No image has them yet.
+
 An image can also carry Linux apps for the installer to put on the disk ([docs/INSTALLER.md](docs/INSTALLER.md), "Apps that come
 with Toren"): Flathub's packages of Wine (`org.winehq.Wine`, LGPL-2.1-or-later), of its parts Wine Mono
 (`org.winehq.Wine.mono-user`: MIT, LGPL, GPL, MPL and others) and Wine Gecko (`org.winehq.Wine.gecko-user`: MPL), and of what it needs
