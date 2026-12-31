@@ -303,8 +303,8 @@ pub struct SvmVcpu<H: X86HostOps> {
     reinjection_event: Option<PendingEvent>,
     /// Guest Global Interrupt Flag when hardware virtual GIF is not enabled.
     guest_gif: bool,
-    /// See [`forgets_interrupt_shadow`].
-    forgets_shadow: bool,
+    /// See [`is_qemu_without_kvm`].
+    is_emulated: bool,
     /// How many times in a row the shadow was put back.
     shadow_kept: u8,
     /// The XState of the VCpu. Both host and guest.
@@ -330,7 +330,7 @@ impl<H: X86HostOps> SvmVcpu<H> {
             injecting_event: None,
             reinjection_event: None,
             guest_gif: true,
-            forgets_shadow: forgets_interrupt_shadow(),
+            is_emulated: is_qemu_without_kvm(),
             shadow_kept: 0,
             xstate,
         };
@@ -1017,7 +1017,7 @@ impl<H: X86HostOps> SvmVcpu<H> {
     fn forgotten_shadow(&self) -> Option<u64> {
         let vmcb = unsafe { self.vmcb.as_vmcb_ref() };
         let shadow = vmcb.control.int_state.get() & SVM_INT_STATE_INTERRUPT_SHADOW != 0;
-        (self.forgets_shadow && shadow).then(|| vmcb.state.rip.get())
+        (self.is_emulated && shadow).then(|| vmcb.state.rip.get())
     }
 
     /// Puts the shadow back if the guest left again before the instruction in it was done.
@@ -1052,10 +1052,12 @@ impl<H: X86HostOps> SvmVcpu<H> {
         if event.vector >= 32 {
             if injection.reinjected || self.allow_external_interrupt() {
                 self.set_interrupt_window(false);
-                inject_external_interrupt_control(
-                    unsafe { &mut self.vmcb.as_vmcb().control },
-                    event,
-                );
+                let control = unsafe { &mut self.vmcb.as_vmcb().control };
+                if self.is_emulated {
+                    offer_virtual_interrupt_control(control, event);
+                } else {
+                    inject_external_interrupt_control(control, event);
+                }
                 self.commit_svm_injection(injection);
             } else {
                 // Where the shadow is forgotten the window would open in it: the event waits for the next exit.
@@ -1084,6 +1086,13 @@ impl<H: X86HostOps> SvmVcpu<H> {
         };
 
         let vmcb = unsafe { self.vmcb.as_vmcb() };
+        if self.is_emulated && injected.event.vector >= 32 {
+            // The guest did nothing before it: a CPU takes an interrupt that waits before the first instruction.
+            if take_back_virtual_interrupt_control(&mut vmcb.control) {
+                self.reinjection_event = Some(injected.event);
+            }
+            return;
+        }
         let exit_int_info = vmcb.control.exit_int_info.get();
         let exit_int_info_err = vmcb.control.exit_int_info_err.get();
 
@@ -1505,10 +1514,38 @@ fn inject_external_interrupt_control(
     control.clean_bits.set(0);
 }
 
-/// QEMU without KVM saves the interrupt shadow of STI and MOV SS at a VM exit, but in 8.2 VMRUN does not load it (10.2
-/// does). An interrupt then comes between STI and HLT, and a guest that looked for work
-/// before them sleeps although it has been woken (DOS-309). No real CPU is like this.
-fn forgets_interrupt_shadow() -> bool {
+/// Has the CPU itself deliver the interrupt, as soon as the guest runs. See [`is_qemu_without_kvm`].
+fn offer_virtual_interrupt_control(
+    control: &mut super::vmcb::VmcbControlArea,
+    event: PendingEvent,
+) {
+    control.int_vector.set(event.vector.into());
+    let priority = 0xf << SVM_INT_CTL_V_INTR_PRIO_SHIFT;
+    control
+        .int_control
+        .set(control.int_control.get() | SVM_INT_CTL_V_IRQ | priority | SVM_INT_CTL_V_IGN_TPR);
+    control.clean_bits.set(0);
+}
+
+/// `true`: the guest left before the CPU delivered it. It is not offered any more.
+fn take_back_virtual_interrupt_control(control: &mut super::vmcb::VmcbControlArea) -> bool {
+    let waits = control.int_control.get() & SVM_INT_CTL_V_IRQ != 0;
+    control
+        .int_control
+        .set(control.int_control.get() & !SVM_INT_CTL_V_IRQ_INJECTION_BITS);
+    control.clean_bits.set(0);
+    waits
+}
+
+/// QEMU without KVM, whose VMRUN is not as a real CPU's in two ways:
+///
+/// - It saves the interrupt shadow of STI and MOV SS at a VM exit, but in 8.2 VMRUN does not load it (10.2 does). An
+///   interrupt then comes between STI and HLT, and a guest that looked for work before them sleeps although it has been
+///   woken (DOS-309).
+/// - An interrupt in EVENTINJ is now and then delivered twice, the second time in the first instruction of its handler, where
+///   interrupts are off (8.2 to 10.2). Linux crashes by that, for it is there with the GS base of the program (DOS-330). A
+///   virtual interrupt (V_IRQ) goes another way in QEMU, and comes once.
+fn is_qemu_without_kvm() -> bool {
     raw_cpuid::cpuid!(0x4000_0000).ebx.to_le_bytes() == *b"TCGT"
 }
 
@@ -1887,9 +1924,9 @@ mod tests {
         SVM_INT_CTL_V_IRQ_INJECTION_BITS, SVM_INT_STATE_INTERRUPT_SHADOW, SvmExitCode,
         enable_virtual_interrupt_masking_control, inject_external_interrupt_control,
         interrupted_injected_event, select_svm_injection,
-        set_interrupt_window_control, still_in_shadow, svm_external_interrupt_allowed,
+        offer_virtual_interrupt_control, set_interrupt_window_control, still_in_shadow, svm_external_interrupt_allowed,
         svm_external_interrupt_exit_vector, svm_guest_gif_after_exit, svm_hlt_exit_reason,
-        svm_intr_exit_reason,
+        svm_intr_exit_reason, take_back_virtual_interrupt_control,
     };
     use crate::{
         X86VmExit,
@@ -2000,6 +2037,33 @@ mod tests {
             SVM_INT_CTL_V_INTR_MASKING
         );
         assert_eq!(control.intercept_vector3.get() & (1 << 4), 0);
+    }
+
+    #[test]
+    fn svm_virtual_interrupt_is_taken_back_if_it_was_not_delivered() {
+        let mut control = unsafe { MaybeUninit::<VmcbControlArea>::zeroed().assume_init() };
+        control.int_control.set(SVM_INT_CTL_V_INTR_MASKING);
+        let event = PendingEvent {
+            vector: 0x51,
+            err_code: None,
+            level_triggered: false,
+        };
+
+        offer_virtual_interrupt_control(&mut control, event);
+        assert_eq!(control.int_vector.get(), 0x51);
+        assert_eq!(control.event_inj.get(), 0);
+        // The CPU is to deliver it, not to leave the guest for it.
+        assert_eq!(control.intercept_vector3.get() & (1 << 4), 0);
+        assert!(take_back_virtual_interrupt_control(&mut control));
+        assert_eq!(control.int_control.get(), SVM_INT_CTL_V_INTR_MASKING);
+
+        // Delivered: the CPU has cleared the bit.
+        offer_virtual_interrupt_control(&mut control, event);
+        control
+            .int_control
+            .set(control.int_control.get() & !SVM_INT_CTL_V_IRQ);
+        assert!(!take_back_virtual_interrupt_control(&mut control));
+        assert_eq!(control.int_control.get(), SVM_INT_CTL_V_INTR_MASKING);
     }
 
     #[test]
