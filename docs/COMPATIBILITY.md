@@ -822,7 +822,7 @@ Wine can only do with X11. So Toren knows the installer and the client by their 
 ([ADR-0077](adr/0077-windows-of-x11-programs.md)). Its two programs are 6 MB, come with the image and are written into the app's folder at the first start. The web part of the client needs
 OpenGL, and closes over and over without it. It begins with its own setting "GPU accelerated rendering in web views" off (`user/wine-look`): Wine has no graphics card here, and the setting costs
 200 MB of memory. The user can turn it on in Steam, and Toren leaves that alone. Seen on a real computer on 2026-12-31, with 5 GB of memory: the installation, the client's own update, and its
-complete sign-in window, which has also stayed black once (DOS-335). 4 GB is too little. Not there yet: signing in, and a game out of the client.
+complete sign-in window, which has also stayed black once (DOS-335). With 4 GB that window takes 80 % of the memory. Not there yet: signing in, and a game out of the client.
 
 A document opens in a Windows program too: "Open with…" in Files, or a double click on a type that no app is known for, asks which of the installed ones it is for, and that is remembered for the
 type ([ADR-0045](adr/0045-the-file-managers-access-to-the-home-folder.md), section 7). The program gets the file as one from the dialog (`T:`), and opens it in the window that it has if it runs already. Not there yet: several files at a time, and programs without a shortcut.
