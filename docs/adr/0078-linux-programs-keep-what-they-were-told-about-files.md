@@ -3,7 +3,7 @@
 - **Status:** Proposal
 - **Type:** File protocol, security boundary, performance
 - **Date:** 2026-12-31
-- **Builds on:** [ADR-0063](0063-confining-chromiums-processes.md) (doors), [ADR-0065](0065-linux-apps-from-flathub.md) (apps, picked files, the home),
+- **Builds on:** [ADR-0063](0063-confining-chromiums-processes.md) (doors), [ADR-0065](0065-an-app-library-with-flathub.md) (apps, picked files, the home),
   [ADR-0066](0066-linux-programs-share-the-file-pages-that-they-read.md) (shared file pages)
 
 ## Why
@@ -38,7 +38,7 @@ The page is new knowledge for the app, so it matters what is on it.
 
 - **Changes to files that it has not been told about do not show**, neither in the node's count nor in the tree's. A test compares the whole page before and after such changes.
 - **For what it has been told about, it learns nothing new, but sooner.** It could ask about each of these files as often as it wanted before. Now it sees at once that something
-  changed, without asking, to within less than a microsecond instead of about a tenth of a millisecond. This matters where an app shares a folder with others, such as the user's files when the user
+  changed, without asking, and more exactly in time than the tenth of a millisecond that a question takes. This matters where an app shares a folder with others, such as the user's files when the user
   has opened them. It can then tell how often another app writes to a file there that it knows. It could see that before from the time of the change, but not each write.
 - **It does not see who changed something or what**, only that a count went up.
 - The tree's count goes up when the server forgets which nodes the program knows (after 2048 of them), when the home is opened or closed, and when an unsaved change had to be dropped
