@@ -336,7 +336,11 @@ impl Loopback {
     }
 
     pub fn state(&mut self, id: usize) -> Result<SocketState, u32> {
-        let waiting = self.waiting(id).count();
+        // Only then it is worth to look at all of them.
+        let waiting = match self.get(id)?.phase {
+            Phase::Listening => self.waiting(id).count(),
+            _ => 0,
+        };
         let room = self.other(id).map(|other| other.room());
         let end = self.get(id)?;
         let [came, went] = end.changes;
