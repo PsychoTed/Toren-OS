@@ -56,7 +56,7 @@ use crate::pick::{self, ObjectKind, PickEnd, PickKind, PickRequest, PickTexts};
 use libtoren::wire::{DecodeError, HEADER_SIZE, Packet, header};
 
 pub const PROTOCOL: u16 = 7;
-pub const VERSION: u16 = 5;
+pub const VERSION: u16 = 6;
 
 const NEXT: u32 = 1;
 const CHOSEN: u32 = 2;
@@ -801,7 +801,7 @@ mod tests {
                 assert_eq!(Request::decode(&out[..len]), Err(DecodeError::Value));
             }
         }
-        let len = Request::SetRights { id, has: 16 }.encode(&mut out).unwrap();
+        let len = Request::SetRights { id, has: 32 }.encode(&mut out).unwrap();
         assert_eq!(Request::decode(&out[..len]), Err(DecodeError::Value));
         let len = encode_rights([5, 12], &mut out).unwrap();
         assert_eq!(decode_rights(&out[..len]), Ok(Some([5, 12])));

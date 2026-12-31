@@ -227,16 +227,20 @@ fn with_signals(at: usize) {
 /// Both want something of each other at the same time.
 fn each_other(at: usize) {
     set(at, b"both");
-    let ready = Turn::new();
+    let (ready, go) = (Turn::new(), Turn::new());
     call(PRCTL, [LET_IN, usize::MAX, 0, 0, 0, 0]);
     let parent = pid();
     let child = fork(|| {
         call(PRCTL, [LET_IN, usize::MAX, 0, 0, 0, 0]);
         ready.give();
-        (0..300).filter(|_| read(parent, at, 4).1 != b"both").count().min(99)
+        let wrong = (0..300).filter(|_| read(parent, at, 4).1 != b"both").count();
+        // The other one is not done.
+        go.wait();
+        wrong.min(99)
     });
     ready.wait();
     let wrong = (0..100).filter(|_| read(child, at, 4).1 != b"both").count();
+    go.give();
     println!("each other: {wrong} wrong, {:x}", ended(child));
     call(PRCTL, [LET_IN, 0, 0, 0, 0, 0]);
 }

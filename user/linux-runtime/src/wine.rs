@@ -195,7 +195,7 @@ export WINEDLLOVERRIDES="comdlg32=native,builtin${off:+;${off#,}=}"
 const DIALOGS_FOLDER: [&[u8]; 2] = [b"etc", b"toren"];
 /// Its library stands where a `C:` has Wine's, which gets the name beside it that ours knows it by. At each start, since an older
 /// `C:` has Wine's own, and so does one that was just brought up to date. What the user picks comes in `/picked`, which programs
-/// find as `T:`.
+/// find as `T:`. All of the user's files are `U:`, which shows nothing unless the user lets the program have them.
 const DIALOGS: &str = r#"
 dialogs() {
     for each in system32:x86_64 syswow64:i386; do
@@ -206,6 +206,7 @@ dialogs() {
         ln -sf "$ours" "$own/comdlg32.dll"
         ln -sfn /picked "$HOME/.wine/dosdevices/t:"
     done
+    ln -sfn /user "$HOME/.wine/dosdevices/u:"
 }
 "#;
 

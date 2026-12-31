@@ -2,6 +2,7 @@
 //! The few things that Rust's library has no safe way to: descriptors sent over sockets, shared memory, and the device
 //! `/dev/toren-area` (`../toren-area.c`).
 
+use std::ffi::CStr;
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -9,7 +10,7 @@ use std::sync::atomic::AtomicU32;
 use std::time::Duration;
 use std::{mem, ptr};
 
-fn check(result: libc::c_int) -> io::Result<libc::c_int> {
+pub fn check(result: libc::c_int) -> io::Result<libc::c_int> {
     if result < 0 {
         Err(io::Error::last_os_error())
     } else {
@@ -189,18 +190,19 @@ pub fn wait(files: &mut [libc::pollfd], time: Duration) -> io::Result<()> {
 }
 
 /// Makes a file system visible. There may be one already.
-pub fn mount(kind: &std::ffi::CStr, at: &std::ffi::CStr) {
+pub fn mount(kind: &CStr, at: &CStr, options: &CStr) {
     let _ = std::fs::create_dir_all(at.to_str().unwrap_or("/"));
-    // SAFETY: all strings are zero-terminated, and these file systems take no data.
-    unsafe { libc::mount(kind.as_ptr(), at.as_ptr(), kind.as_ptr(), 0, ptr::null()) };
+    let options = options.as_ptr().cast();
+    // SAFETY: all strings are zero-terminated.
+    unsafe { libc::mount(kind.as_ptr(), at.as_ptr(), kind.as_ptr(), 0, options) };
 }
 
 /// Makes the files in `image` visible. Only what is in use is unpacked, and Linux can forget it again when memory is short.
-pub fn open_image(image: &std::ffi::CStr, at: &std::ffi::CStr) -> io::Result<()> {
+pub fn open_image(image: &CStr, at: &CStr) -> io::Result<()> {
     std::fs::create_dir_all(at.to_str().unwrap_or("/"))?;
     let flags = libc::MS_RDONLY | libc::MS_NODEV | libc::MS_NOSUID;
     let kind = c"erofs".as_ptr();
-    // SAFETY: as above.
+    // SAFETY: all strings are zero-terminated, and it takes no data.
     check(unsafe { libc::mount(image.as_ptr(), at.as_ptr(), kind, flags, ptr::null()) })?;
     Ok(())
 }

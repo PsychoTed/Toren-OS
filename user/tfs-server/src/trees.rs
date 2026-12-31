@@ -15,6 +15,7 @@
 //! get the numbers of lost ones. Every tree then ends: all its requests fail with `ERR_LOST`.
 
 use super::doors::Doors;
+use super::home::Home;
 use super::kept::Kept;
 use super::mapped::Mapped;
 use super::picked::Picks;
@@ -35,8 +36,8 @@ use tfs::dev::BlockDevice;
 use tfs::format::BLOCK_SIZE;
 use tfs::fs::{DirEntry, FsError, Inode, ObjKind, ROOT_OBJ};
 
-/// Trees served at once: an installed app has four.
-pub const MAX_TREES: usize = 24;
+/// Trees served at once: an installed app has up to six. Each has two bits of a notification (`main.rs`).
+pub const MAX_TREES: usize = 31;
 /// Objects that one client can hold.
 const MAX_HELD: usize = 4096;
 /// Objects that are known without being held: the ones that were used last. The client looks a path up again for each use, or
@@ -102,6 +103,8 @@ pub(super) struct Tree {
     is_apps: bool,
     /// Of an app, once it asked for them.
     pub(super) picks: Option<Picks>,
+    /// From `TREE_OF_HOME`.
+    pub(super) home: Option<Home>,
     held: BTreeSet<u64>,
     /// Folders that were removed while they were held, as they were.
     gone: BTreeMap<u64, Inode>,
@@ -205,6 +208,11 @@ impl Tree {
             self.recent.push_back(node);
         }
         true
+    }
+
+    /// What the client holds.
+    pub(super) fn held(&self) -> impl Iterator<Item = u64> {
+        self.held.iter().copied()
     }
 
     fn learn(&mut self, node: u64) {
@@ -356,6 +364,17 @@ impl<D: BlockDevice> Service<D> {
         only_to_read: bool,
     ) -> Result<u64, Code> {
         access::check_tree(super::path(path)?)?;
+        self.add_tree(id, path, now_ns, only_to_read)
+    }
+
+    /// `path` was checked.
+    pub(super) fn add_tree(
+        &mut self,
+        id: usize,
+        path: &[u8],
+        now_ns: u64,
+        only_to_read: bool,
+    ) -> Result<u64, Code> {
         if self.trees.list.len() >= MAX_TREES || self.trees.list.contains_key(&id) {
             return Err(ERR_GRANTS_FULL);
         }
@@ -896,6 +915,9 @@ impl<D: BlockDevice> Service<D> {
                 } else {
                     fs.read_dir(vol, node).map_err(code)?
                 };
+                if tree.home.is_some() && node == tree.root {
+                    entries.retain(|entry| !Home::hides(&entry.name));
+                }
                 entries.sort_by(|a, b| a.name.cmp(&b.name));
                 let sockets = &self.trees.sockets;
                 let total = u32::try_from(entries.len()).map_err(|_| ERR_INTERNAL)?;
@@ -994,7 +1016,10 @@ impl<D: BlockDevice> Service<D> {
             // One byte less than there is, for the end.
             let room = out.len().saturating_sub(1);
             let rest = out.get_mut(at..room).unwrap_or_default();
+            let tree = self.tree(id)?;
+            let is_hidden = tree.home.is_some() && folder == tree.root && Home::hides(name);
             let found = match self.find_pick(id, folder, name, rest) {
+                _ if is_hidden => Err(ERR_NOT_FOUND),
                 Some(found) => found,
                 None => {
                     let (fs, vol) = self.fs()?;

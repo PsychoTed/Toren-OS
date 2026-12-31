@@ -75,21 +75,30 @@ create:
 
 ### Boot entry
 
-Toren does not call UEFI runtime services, so it cannot add a `Boot####` NVRAM entry, and in 0.5
-it does not need to:
+Toren's kernel does not call UEFI runtime services, so an installed Toren cannot add itself to the computer's own list of what
+it can start (`BootOrder` and `Boot####` in NVRAM):
 
-* **Mode A** relies on the default path `\EFI\BOOT\BOOTX64.EFI` on the disk's only ESP. Windows'
-  old "Windows Boot Manager" entry stays in NVRAM, pointing at a partition that no longer exists;
-  Toren never deletes or reorders firmware entries. Whether the Surface firmware skips the stale
-  entry and boots the default path is **the first thing the hardware test checks**. Fallbacks if
-  it does not: add the entry once from the UEFI shell (`bcfg boot add`) or a Linux live USB
-  (`efibootmgr`), or give the kernel a narrow, audited `SetVariable` path later (also needed for
-  0.8 A/B updates).
-* **Mode B** needs an NVRAM entry for Toren's own ESP, and on the Surface Pro 2 that is awkward:
-  the firmware shows no boot menu and always boots the first entry, and Windows tends to put its
-  own entry back first ([javispedro, Surface Pro 2 notes](https://javispedro.com/linux/surface-pro-2.html)).
-  A Limine menu entry that chainloads Windows' boot manager is the likely answer; to be verified
-  when B is built.
+* **Alone on the disk** (mode A) it does not need to: firmware starts `\EFI\BOOT\BOOTX64.EFI` on the disk's only ESP. Windows' old
+  "Windows Boot Manager" entry may stay in the list, pointing at a partition that no longer exists.
+* **Beside another system** (mode B) the other one is first in the list, and firmware need not show a second ESP on the same disk at all.
+
+**"Start Toren OS from the disk"** (2026-12-30) in the boot menu of the stick is for that, and the installer says so when it is done. It
+starts no Toren but a small EFI program, `boot/selector/src/bin/start-disk.rs`:
+
+1. It looks for Toren's start partition on every disk that is not on USB, by the start menu in it. With more than one the person chooses.
+2. If Toren is not first in the computer's list already, it asks: put it first, or start it this time only.
+3. Put first: it writes one entry, "Toren OS", which names the partition by its GUID, and then the order with that entry first. Every other
+   entry stays in the list, in the order it had, and none is changed, except an entry "Toren OS" for a partition that is on no disk in the
+   computer: that one is used again. Both variables are read back. Then the computer restarts.
+
+Nothing on a disk is written. The same entry can be used again when another system has put itself first, which Windows is known to do on the
+Surface Pro 2 ([javispedro's notes](https://javispedro.com/linux/surface-pro-2.html)). Some firmware ignores or rewrites the list;
+the program can then still start Toren each time from the stick.
+
+**Windows in Toren's start menu.** When the disk has Windows' own reserved partition, the menu has "Windows" after the versions of Toren, and waits
+5 seconds. It does not start Windows' files itself: it sets `BootNext` to the entry "Windows Boot Manager" and restarts, so the computer starts Windows its
+usual way, once. Disk encryption that watches what is started before it (BitLocker) then sees nothing new. Without such an entry in the computer's list, Limine says that and goes back to
+its menu. A Linux beside Toren is not in the menu yet.
 
 ### Secure Boot
 
@@ -280,7 +289,7 @@ In QEMU an encrypted install works on a computer with 320 MB of memory; less was
 
 **The start menu** (`user/boot-slots.rs`) says in its first line which slot is the usual one and what the other one holds:
 nothing, a new version on trial, or the previous version. The first entry starts the usual one. With only one version
-there is no waiting. With two, the menu waits 3 seconds. The menu of the slot's own Limine comes next, as before.
+there is no waiting. With two, the menu waits 3 seconds, and with Windows on the disk 5. The menu of the slot's own Limine comes next, as before.
 
 **When a new version counts as working.** The kernel learns from Limine which partition it was read from, and tells
 the partition server. If that is the slot on trial, two things must happen: the file service has mounted the disk (so the
@@ -378,7 +387,8 @@ A Toren that was started from a stick or a CD has no such slot.
 **The file:** a head of 36 KiB with the manifest and its two signatures (`user/toren-update`), then the sparse system image that is also
 in the installer. `make update-file` makes it unsigned. The person with the key signs it with
 [`tools/sign-update`](../tools/sign-update/README.md) on a computer without a network. The public keys that a Toren trusts
-are the files in [`user/updater/keys`](../user/updater/keys/README.md) when it was built. There are none yet, so a Toren built today refuses every file.
+are the files in [`user/updater/keys`](../user/updater/keys/README.md) when it was built: one since 2026-12-30.
+An older Toren has none and refuses every file, so the first one with the key is installed from a stick (`update` in the boot entry "Update Toren OS").
 
 **Not there yet:** the lowest security version kept on the encrypted disk, fetching over the network, and verified boot. With Secure Boot off, a
 person who holds the computer can still change either slot from another system (ADR-0058, section 5).
@@ -386,7 +396,9 @@ person who holds the computer can still change either slot from another system (
 **Tests:** the QEMU case `update-file` (`tests/update_file.py`) starts Toren from a disk with an `updater` that trusts a key made for that run.
 Refused, with every byte outside the Toren partition unchanged: no file, another key, either signature wrong, an older version, a
 file cut short, two files, and a wrong code. Then QEMU is killed in the middle of the write, and the old version starts and installs the
-update again. Only the idle slot and the menu may have changed. The new version is chosen, writes nothing while it is on trial, becomes the usual one and has the files. Last, the
+update again. Only the idle slot and the menu may have changed. The new version is chosen, writes nothing while it is on trial, becomes the usual one and has the files.
+That update also changes the key: its `updater` trusts another one. The file signed with that key, which the old version refused, is then installed, and
+one signed with the old key is refused. Last, the
 `updater` that is released refuses the test key. Not tried on real hardware.
 
 ## Open questions
@@ -458,7 +470,8 @@ starts, with the checksum of the table that the person saw. From there the serve
 slot B and the Toren partition, each of its type, one right after the other. Two places on the disk hold a number, because Limine counts
 partitions:
 
-* The start menu names the slots. When they are not 3 and 4 its second line is `# partitions 7 8`.
+* The start menu names the slots. When they are not 3 and 4 its second line is `# partitions 7 8`. On a disk with
+  Windows the next line is `# windows`.
 * The menu in each slot names the start partition, for `toren/boot.conf`. The image has it as `boot(001)`, always three digits, and a
   locator in the slot's reserved sector 16 says where that menu lies (`tools/esp_sparse.py`). `install`, `update` and `updater` write the
   number there when it is not 1, before the block that makes the slot startable. So a disk with Toren alone holds the image unchanged. An
@@ -466,12 +479,13 @@ partitions:
 
 The program for Secure Boot (`boot/selector`) finds the slots by their place instead.
 
-**Which system starts.** Toren cannot add itself to the firmware's boot list yet ("Boot entry" above). After an installation beside Windows the computer
-may go on starting Windows; Toren is then started from the firmware's boot menu, if the firmware lists the partition. The installer says so.
+**Which system starts.** The other one, until Toren is first in the computer's list: "Boot entry" above. After that Toren's start menu
+comes first, and has Windows in it.
 
 **Tests.** `install-beside` (`tests/install_beside.py`): an 8 GiB disk laid out as Windows leaves it, with 5 GiB free in the middle. A cancelled
 plan changes no byte; an installation of 3 GiB leaves every byte outside its own partitions and the table as it was, also after a second
-copy that was cut off; a cut between the copies is finished; the disk starts alone, and an update goes into slot B and becomes the usual one.
+copy that was cut off; a cut between the copies is finished; the disk starts alone; from a list with Windows first, Toren is put first, starts
+Windows once from its menu, and itself the time after (Windows is a small program at the place and with the name that Windows has); and an update goes into slot B and becomes the usual one.
 Host tests in `user/gpt.rs` cut the table's writing off after every single write, with sectors of 512 and 4096 bytes. Not tried: a real computer, and a real Windows.
 
 ### On a USB disk

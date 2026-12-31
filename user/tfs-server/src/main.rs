@@ -648,10 +648,10 @@ mod target {
         Ok(())
     }
 
-    /// `TREE` and `TREE_TO_READ`: a new endpoint for the folder, and the capability to send there.
+    /// `TREE`, `TREE_TO_READ` and `TREE_OF_HOME` (`op`): a new endpoint for the folder, and the capability to send there.
     fn open_tree(
-        path: &[u8],
-        only_to_read: bool,
+        op: u32,
+        payload: &[u8],
         out: &mut [u8],
     ) -> Result<(usize, Option<OwnedHandle>), Error> {
         let root = Endpoint::create()?;
@@ -682,7 +682,12 @@ mod target {
             let Some(answer) = out.first_chunk_mut() else {
                 return Err(Error::InvalidArgument);
             };
-            let node = match service.open_tree(id, path, file_time_ns(), only_to_read) {
+            let now = file_time_ns();
+            let opened = match op {
+                protocol::TREE_OF_HOME => service.open_home_tree(id, payload, now),
+                _ => service.open_tree(id, payload, now, op == protocol::TREE_TO_READ),
+            };
+            let node = match opened {
                 Ok(node) => node,
                 Err(code) => return refuse(out, code),
             };
@@ -1406,6 +1411,13 @@ mod target {
         }
     }
 
+    fn opens_tree(op: u32) -> bool {
+        matches!(
+            op,
+            protocol::TREE | protocol::TREE_TO_READ | protocol::TREE_OF_HOME
+        )
+    }
+
     /// Answer requests on `endpoint` with the rights of `access`, one at a time, each under
     /// the pool's lock.
     fn serve(endpoint: Endpoint, access: Access, block: Option<Handle>) -> Result<(), Error> {
@@ -1428,9 +1440,9 @@ mod target {
             let out = &mut reply[HEADER_SIZE..capacity];
             let mut tree = None;
             let (op, len) = match protocol::decode(message.bytes()) {
-                Ok(p) if !has_caps && matches!(p.op, protocol::TREE | protocol::TREE_TO_READ) => {
+                Ok(p) if !has_caps && opens_tree(p.op) => {
                     match access::check_open_tree(access, p.op, p.payload) {
-                        Ok(()) => match open_tree(p.payload, p.op == protocol::TREE_TO_READ, out) {
+                        Ok(()) => match open_tree(p.op, p.payload, out) {
                             Ok((len, Some(sender))) => {
                                 tree = Some(sender);
                                 (p.op, len)
@@ -1438,6 +1450,21 @@ mod target {
                             Ok((len, None)) => (FAILURE, len),
                             Err(_) => failure(out, protocol::ERR_INTERNAL),
                         },
+                        Err(code) => failure(out, code),
+                    }
+                }
+                Ok(p) if !has_caps && p.op == protocol::OPEN_HOME => {
+                    let done = access::check_open_tree(access, p.op, &[]).and_then(|()| {
+                        with_pool(|pool| {
+                            let service = pool.service.as_mut();
+                            service
+                                .ok_or(protocol::ERR_INTERNAL)?
+                                .set_home_open(p.payload)
+                        })
+                        .map_err(|_| protocol::ERR_INTERNAL)?
+                    });
+                    match done {
+                        Ok(()) => (p.op, 0),
                         Err(code) => failure(out, code),
                     }
                 }

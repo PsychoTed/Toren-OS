@@ -71,6 +71,13 @@ pub const TREE: u32 = 14;
 /// As `TREE`, but the client changes nothing: tree ops that would get `ERR_DENIED`. For programs and what they share
 /// (ADR-0065).
 pub const TREE_TO_READ: u32 = 70;
+/// 16 bytes, chosen at random by the client, and `u8` 1 if the tree is only to be read, else 0: as `TREE`, for the user's home. The settings, the apps' own folders and the trash
+/// are not in it, and nothing can get their names there. It is closed at first: until `OPEN_HOME` every request but
+/// `TREE_RELEASE` gets `ERR_DENIED`. `ERR_EXISTS`: another tree has that key.
+pub const TREE_OF_HOME: u32 = 71;
+/// The 16 bytes from `TREE_OF_HOME`, and `u8` 1 to open that tree or 0 to close it. What its client holds stays held for when it is
+/// opened again, but the memory of the files that it has mapped is taken away. Reply: empty. `ERR_NOT_FOUND`: no tree has the key.
+pub const OPEN_HOME: u32 = 72;
 /// Ops 15-18: snapshots of the user's own changes to the system (ADR-0064 section 4), never of the
 /// user's files. Only unbadged on `tfs-powerbox`.
 ///

@@ -7,7 +7,7 @@
 
 use super::launch::program_and_args;
 use super::linux::{
-    Arguments, Desktop, Failed, Folder, Keyboard, Program, Programs, ask, make_folder,
+    Arguments, Desktop, Failed, Folder, Home, Keyboard, Program, Programs, ask, make_folder,
     needs_libraries, open_folder, open_tree, protocol, reach, read_given, starter,
 };
 use super::{NORMAL, RED, Shell, app_rights};
@@ -18,9 +18,9 @@ use libtoren::wire::MAX_MESSAGE;
 use libtoren::{Error, ExitStatus, KILL_ON_CLOSE, OwnedHandle, SpawnGrant, launch};
 use libtoren::{Handle, process_label, process_spawn};
 use linux_image::input::FILE;
-use linux_image::places::{APP, DOWNLOADS, HOME, LOG, PROTON as PROTON_PROGRAM, RUNTIME};
+use linux_image::places::{APP, DOWNLOADS, HOME, LOG, PROTON as PROTON_PROGRAM, RUNTIME, USER};
 use manifest::{Manifest, Search, file_arguments};
-use toren_gui_proto::installed::{Ending, Name, PROTON, rights};
+use toren_gui_proto::installed::{Ending, Name, PROTON, WINE, rights};
 use toren_net::{protocol as np, why};
 
 #[path = "../../../packages-exit.rs"]
@@ -63,6 +63,8 @@ struct About {
     /// The [`rights`] that it asks for.
     asks: u8,
     wants_downloads: bool,
+    /// It only wants to read the user's files ([`rights::FILES`]).
+    reads: bool,
     /// It draws with the graphics card.
     draws: bool,
 }
@@ -150,6 +152,12 @@ fn about(tfs: Handle, app: &str) -> Result<About, Failed> {
         || about
             .list("Context", "shared")
             .any(|what| what == "network");
+    // Programs for Windows say nothing about what they want.
+    let is_wine = is_proton || app.rsplit('/').nth(1) == Some(WINE);
+    let files = match is_wine {
+        true => Some(false),
+        false => downloads::wants_all(about.list("Context", "filesystems")),
+    };
     let sound = about
         .list("Context", "sockets")
         .any(|what| what == "pulseaudio");
@@ -167,7 +175,10 @@ fn about(tfs: Handle, app: &str) -> Result<About, Failed> {
             false => text(format_args!("bin/{command}"))?,
         },
         runtime: text(format_args!("{RUNTIMES}/{base}/{branch}"))?,
-        asks: network | if sound { rights::SOUND } else { 0 },
+        asks: network
+            | if sound { rights::SOUND } else { 0 }
+            | if files.is_some() { rights::FILES } else { 0 },
+        reads: files == Some(true),
         wants_downloads: downloads::wants(about.list("Context", "filesystems")),
         // Others may ask for it, but only Proton comes with a driver for the card (`toren-packages/src/tool.rs`).
         draws: is_proton,
@@ -282,6 +293,26 @@ fn downloads(tfs: Handle, id: &str, name: &str, keyboard: &Keyboard) -> Result<F
         }
     }
     Err(Failed::File(protocol::ERR_EXISTS))
+}
+
+/// All of the user's files for an app, closed or not. Its own function, as [`program_file`].
+#[inline(never)]
+fn users_files(tfs: Handle, reads: bool, is_open: bool) -> Result<(Folder, Home), Failed> {
+    let mut key = [0; 16];
+    libtoren::random_fill(&mut key)?;
+    let mut buf = [0; MAX_MESSAGE];
+    let request = [&key[..], &[u8::from(reads)]];
+    let (reply, handle) = ask(tfs, &mut buf, protocol::TREE_OF_HOME, request)?;
+    let root = reply.first_chunk().ok_or(Error::InvalidArgument)?;
+    let folder = Folder {
+        name: USER,
+        root: u64::from_le_bytes(*root),
+        handle: handle.ok_or(Error::InvalidArgument)?,
+        to_read: reads,
+    };
+    let home = Home(tfs, key);
+    home.open(is_open)?;
+    Ok((folder, home))
 }
 
 #[inline(never)]
@@ -656,13 +687,25 @@ impl Shell {
         let has = app_rights::has(tfs, own, about.asks)?;
         let file = program_file(tfs, app, about.command.as_str())?;
         let name = text(format_args!("/app/{}", about.command.as_str()))?;
-        let with_downloads;
-        let folders: &[Folder] = match downloads {
-            None => &folders,
-            Some(downloads) => {
-                let [root, home, app, runtime] = folders;
-                with_downloads = [root, home, app, runtime, downloads];
-                &with_downloads
+        let (files, home) = match about.asks & rights::FILES != 0 {
+            true => Some(users_files(tfs, about.reads, has & rights::FILES != 0)?),
+            false => None,
+        }
+        .unzip();
+        let [root, data, app, runtime] = folders;
+        let (alone, with_one, with_both);
+        let folders: &[Folder] = match (downloads, files) {
+            (None, None) => {
+                alone = [root, data, app, runtime];
+                &alone
+            }
+            (Some(one), None) | (None, Some(one)) => {
+                with_one = [root, data, app, runtime, one];
+                &with_one
+            }
+            (Some(downloads), Some(files)) => {
+                with_both = [root, data, app, runtime, downloads, files];
+                &with_both
             }
         };
         let program = Program {
@@ -675,6 +718,7 @@ impl Shell {
                 let asks = desktop.is_some() && app_rights::is_open(about.asks, has);
                 reach(has, asks)
             }),
+            home,
             plays: (about.asks & rights::SOUND != 0).then_some(has & rights::SOUND != 0),
             draws: about.draws,
             desktop,
@@ -724,6 +768,7 @@ impl Shell {
             folders,
             reach: None,
             plays: Some(true),
+            home: None,
             draws: false,
             desktop: Some(desktop),
         };

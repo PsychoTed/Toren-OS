@@ -161,6 +161,8 @@ pub(super) struct Program<'a> {
     pub reach: Option<u64>,
     /// The same for sound: whether it is heard.
     pub plays: Option<bool>,
+    /// Opens the folder with all of the user's files, which is one of `folders`.
+    pub home: Option<Home>,
     /// It may draw with the graphics card, if there is one and it has windows.
     pub draws: bool,
     /// `None`: this shell asks the desktop, if it is in a terminal window.
@@ -184,10 +186,24 @@ pub(super) struct Desktop<'a> {
     pub x11: bool,
 }
 
+/// All of the user's files as an app sees them, which are closed at first: the file service, and the key that opens them there.
+#[derive(Clone, Copy)]
+pub(super) struct Home(pub Handle, pub [u8; 16]);
+
+impl Home {
+    #[inline(never)]
+    pub(super) fn open(&self, is_open: bool) -> Result<(), Failed> {
+        let mut buf = [0; MAX_MESSAGE];
+        let request = [&self.1[..], &[u8::from(is_open)]];
+        ask(self.0, &mut buf, protocol::OPEN_HOME, request).map(drop)
+    }
+}
+
 /// Both end when this is dropped.
 pub(super) struct Programs {
     first: OwnedHandle,
     _service: OwnedHandle,
+    home: Option<Home>,
     // Last, when nobody can use them any more.
     net: Reach,
     sound: Sound,
@@ -245,7 +261,10 @@ impl Programs {
     pub(super) fn set_rights(&self, has: u8, asks: bool) -> Result<(), Failed> {
         let net = self.net.set(reach(has, asks));
         let sound = self.sound.set(has & installed::SOUND != 0);
-        net.and(sound)
+        let files = self
+            .home
+            .map_or(Ok(()), |home| home.open(has & installed::FILES != 0));
+        net.and(sound).and(files)
     }
 
     /// They have tried to, and wait for the user. `true` only once.
@@ -893,6 +912,7 @@ impl Shell {
             folders: &[folder],
             reach: Some(reach),
             plays: Some(true),
+            home: None,
             draws: false,
             desktop: None,
         };
@@ -916,6 +936,7 @@ impl Shell {
             folders,
             reach,
             plays,
+            home,
             draws,
             desktop,
         } = program;
@@ -1095,6 +1116,7 @@ impl Shell {
         Ok(Programs {
             first,
             _service: service_process,
+            home,
             net: own_net.unwrap_or(Reach(None)),
             sound: own_sound,
         })

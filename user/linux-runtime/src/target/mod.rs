@@ -198,6 +198,7 @@ extern "C" fn begin(startup: u64) -> ! {
         .collect();
     let mut files = open_folders(folders, folder_handles);
     let is_app = !files.has_one_place();
+    let has_users = files.has_place(places::USER.as_bytes());
     let is_wine = is_app && wine::is_wine(&name);
     let mut locale = None;
     let wine_args;
@@ -206,7 +207,7 @@ extern "C" fn begin(startup: u64) -> ! {
         locale = app::locale(&mut files, language);
         let mut machine = [0; 16];
         let made = libtoren::random_fill(&mut machine).map_err(|_| HostError::Io);
-        if let Err(e) = made.and_then(|_| app::prepare(&mut files, machine)) {
+        if let Err(e) = made.and_then(|_| app::prepare(&mut files, machine, has_users)) {
             fail(&format!("cannot prepare the app's folder ({e:?})"));
         }
         if capabilities.open.is_some_and(|open| open.console.is_none()) {

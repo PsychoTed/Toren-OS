@@ -196,7 +196,7 @@ for that folder only, and no path: it names objects by number, and the file serv
 links to elsewhere lead to nothing outside, whatever the runtime does. A link to `/a` means `/linux/a`,
 as the runtime follows it and the file service never does.
 
-**An installed app has a root of its own**, made of four or five folders (`apps run`,
+**An installed app has a root of its own**, made of four to six folders (`apps run`,
 [ADR-0065](adr/0065-an-app-library-with-flathub.md)):
 
 | The app sees | It is | |
@@ -205,6 +205,7 @@ as the runtime follows it and the file service never does.
 | `/usr` | `/apps/runtimes/<id>/<branch>/<version>/files` | only to read |
 | `/home` | `/user/apps/linux/<id>/data` | what the app keeps for the user; `apps remove` leaves it |
 | `/downloads`, and `/home/Downloads` is a link to it | `/user/Downloads/<name>` | only for an app that asks for Downloads (below) |
+| `/user`, and in `/home` links to its Documents, Music, Pictures, Videos and Desktop | `/user`, without the settings, the apps' data and the trash | only for an app that asks for all files, and closed until the user allows it |
 | nothing | `/user/apps/linux/<id>/rights` | what the user lets the app do ([ADR-0065](adr/0065-an-app-library-with-flathub.md#what-an-app-may-do)) |
 | `/` with the rest | `/user/apps/linux/<id>/cache` | what the app or Toren can make again: `/tmp`, `/var/cache`, `/etc` |
 
@@ -214,7 +215,7 @@ installer, with its own after that, since both are in the same `C:`. Toren says 
 place to look when one does not start. In a terminal (`apps run`) an app writes to that.
 
 **What an app downloads is in Files**, under Downloads, in a folder with the app's name. It is there for an app whose `metadata` asks for the
-folder (`filesystems` with `xdg-download`, `home` or `host`), as browsers do, and it is all that the app sees of Downloads: not what the user or another app has there. The name is a
+folder (`filesystems` with `xdg-download`, `home` or `host`), as browsers do, and it is all that the app sees of Downloads: not what the user or another app has there, unless the user lets it have all files. The name is a
 stranger's text, and two apps can have the same one. So `/user/apps/linux/.downloads/<name>/<id>` says whose folder it is, also after the user has
 thrown it away. Another app gets `<name> 2`, and so does one whose name is that of a folder that the user made.
 A folder `/home/Downloads` with files in it, from before, stays as it is. The worker that starts apps for the desktop can hand on any folder right in
@@ -452,6 +453,10 @@ Programs lock themselves in with these on Linux, and Chromium does
   Toren refuses that one, see "Filters for system calls", and Chromium would end. So the zygote that they are copied from hears that there are no filters (`starters::has_no_filters`), and they have the rights of the browser, as before.
   The processes for web pages come from the other zygote, with the lock and their filters.
 * **`PR_SET_PDEATHSIG`** works, but the parent is the whole program, not the thread that started the child.
+* **The memory of another program** (`process_vm_readv`, `process_vm_writev`; `linux/src/other_memory.rs`). The one that asks gets no access: the service passes on what it wants, at most 32 KiB
+  at a time, and the library of the other one does it when it would take a signal, in the middle of a call too. So each piece costs an interruption, and a program that has stopped answers too. Who may ask is decided by the service,
+  as Linux does with Yama at level 1: for the programs that it has started, and for those that named it, or a program that it descends from, with `PR_SET_PTRACER`. A program that has locked itself in may ask only for
+  those that it has started, whatever the others say. `PR_SET_DUMPABLE` with 0 closes a program for all. Signals wait until the call is done, except `SIGKILL`. `ptrace` and `/proc/<pid>/mem` are not there.
 * **Filters for system calls** (`seccomp`, `PR_SET_SECCOMP`; `linux/src/seccomp.rs`, `bpf.rs`) work as on Linux: the program for the filter, all its answers (`SIGSYS`, errors, ending the thread
   or the process), for one thread or all (`SECCOMP_FILTER_FLAG_TSYNC`), and they stay for everything that the program starts. **The filter itself protects nothing**: it runs in the program's own process. So the first filter is accepted only as a request for
   the lock above, and answers yes when Toren has taken the capabilities away:
@@ -809,6 +814,7 @@ type ([ADR-0045](adr/0045-the-file-managers-access-to-the-home-folder.md), secti
 Installed Linux apps are among the answers too, those whose desktop file says that they open files (`%f`, `%F`, `%u` or `%U` in `Exec`). Such an app gets the file in `/picked`, as one from the
 dialog: as an argument when it starts, and through `org.freedesktop.Application.Open` on its bus when it runs already. One that does not answer to that gets no second file until it is closed,
 and the desktop says so. `MimeType` is not looked at: the user can choose any of them for any file.
+`U:` is the user's home, and shows nothing until the user lets the program have all files.
 `W:` is Wine's folder with Mono and Gecko, since Wine finds Mono only on a drive.
 The shortcuts that an installer puts in the Start menu are in the Apps menu, with the icon that they name (`user/shell/src/windows_icon.rs` finds it, and `user/image-decoder` draws it,
 in a process without any rights). A Windows program is removed from the Apps menu: a click on it with the right button, or Delete, asks, and then it goes with its whole `C:` and what it saved there, unless it is open. What it saved through Toren's dialog is the user's and stays. Not there yet: removing one that put no shortcut in the menu, and starting a newer installer in the `C:` of the older one.

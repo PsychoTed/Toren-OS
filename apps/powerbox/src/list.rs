@@ -35,11 +35,22 @@ pub enum Right {
     Internet,
     Home,
     Sound,
+    /// Those that the user picks for it.
     Files,
+    /// The user's whole home.
+    AllFiles,
 }
 
 impl Right {
-    pub const ALL: [Self; 4] = [Self::Internet, Self::Home, Self::Sound, Self::Files];
+    pub const ALL: [Self; 5] = [
+        Self::Internet,
+        Self::Home,
+        Self::Sound,
+        Self::Files,
+        Self::AllFiles,
+    ];
+    /// With a column each where all apps are shown. The last one says it too when an app has all files.
+    const COLUMNS: [Self; 4] = [Self::Internet, Self::Home, Self::Sound, Self::Files];
 
     fn name(self) -> MsgId {
         match self {
@@ -47,6 +58,7 @@ impl Right {
             Self::Home => ids::LIST_HOME,
             Self::Sound => ids::LIST_SOUND,
             Self::Files => ids::LIST_FILES,
+            Self::AllFiles => ids::LIST_ALL_FILES,
         }
     }
 
@@ -57,6 +69,7 @@ impl Right {
             Self::Home => rights::HOME,
             Self::Sound => rights::SOUND,
             Self::Files => 0,
+            Self::AllFiles => rights::FILES,
         }
     }
 }
@@ -109,7 +122,7 @@ impl<G: Grants + Clone, F: Folders + Clone> AppList<G, F> {
             }
             Right::Internet => own(GRANT_NETWORK),
             Right::Sound => own(GRANT_SOUND),
-            Right::Home => None,
+            Right::Home | Right::AllFiles => None,
         }
     }
 
@@ -170,7 +183,12 @@ impl<G: Grants + Clone, F: Folders + Clone> AppList<G, F> {
         let word = |id| label(Text::id(id)).align(Align::Start);
         let mut cells = vec![name];
         match self.shown {
-            None => cells.extend(Right::ALL.map(|right| {
+            None => cells.extend(Right::COLUMNS.map(|right| {
+                let has_all = self.has(app, Right::AllFiles) == Some(true);
+                let right = match right {
+                    Right::Files if has_all => Right::AllFiles,
+                    right => right,
+                };
                 let cell = match self.has(app, right) {
                     Some(true) => word(right.name()),
                     // Nothing is shown for what it does not ask for.
@@ -283,7 +301,7 @@ impl<G: Grants + Clone, F: Folders + Clone> App for AppList<G, F> {
                 .selected(self.shown == right)
                 .id(id)
         };
-        let [internet, home, sound, files] = Right::ALL.map(Some);
+        let [internet, home, sound, files, all_files] = Right::ALL.map(Some);
         let rows = self.rows();
         let selected = self.selected.filter(|&row| row < rows.len());
         let chosen = selected.map(|row| rows[row]);
@@ -296,6 +314,7 @@ impl<G: Grants + Clone, F: Folders + Clone> App for AppList<G, F> {
             Some(Right::Home) => "apps-home",
             Some(Right::Sound) => "apps-sound",
             Some(Right::Files) => "apps-files",
+            Some(Right::AllFiles) => "apps-all-files",
         };
         let apps = list(count, move |at| self.line(rows[at]))
             .name(Text::id(self.shown.map_or(ids::LIST_ALL, Right::name)))
@@ -304,12 +323,17 @@ impl<G: Grants + Clone, F: Folders + Clone> App for AppList<G, F> {
             .on_activate(|row| Msg::List(ListMsg::Use(row)));
         let mut items = vec![
             label(Text::id(ids::LIST_INTRO)).align(Align::Start),
+            // Six in one row have no room for their names.
             row(vec![
                 tab(None, "show-all"),
                 tab(internet, "show-internet"),
                 tab(home, "show-home"),
+            ])
+            .spacing(4),
+            row(vec![
                 tab(sound, "show-sound"),
                 tab(files, "show-files"),
+                tab(all_files, "show-all-files"),
             ])
             .spacing(4),
             Element::from(apps).id(id).fill(),
@@ -317,6 +341,7 @@ impl<G: Grants + Clone, F: Folders + Clone> App for AppList<G, F> {
         let about = match chosen {
             Some(app) => Text::id(kind(app)).with("app", visible(&app.label)),
             None if count == 0 => Text::id(ids::LIST_NONE),
+            None if self.shown == all_files => Text::id(ids::PAGE_NOT_ALL),
             None => Text::id(ids::LIST_CHOOSE),
         };
         items.push(label(about).align(Align::Start).color(Role::TextDim));
@@ -345,6 +370,6 @@ impl<G: Grants + Clone, F: Folders + Clone> App for AppList<G, F> {
     }
 
     fn window(&self) -> WindowSpec {
-        WindowSpec::new(720, 600).min(720, 600).uses_escape()
+        WindowSpec::new(720, 644).min(720, 600).uses_escape()
     }
 }
