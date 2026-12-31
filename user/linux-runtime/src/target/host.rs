@@ -13,6 +13,7 @@ use crate::pages::{FilePages, Pages, State};
 use crate::protocol::{
     self, COUNTS, ERR_GRANTS_FULL, FAILURE, MAP_IF_WRITTEN, MAP_OR_COPY, MAPPED_BYTES, PICKED_FILE,
     SHARED_PAGES, TREE_COUNTS, TREE_DOOR, TREE_MAP, TREE_PAGES, TREE_PICKS, TREE_READ_SHARED,
+    TREE_WRITE_SHARED,
 };
 use crate::text::{Output, for_console};
 use alloc::boxed::Box;
@@ -23,8 +24,8 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE};
 use libtoren::{
     Deadline, Endpoint, Error, Handle, KILL_ON_CLOSE, MAX_GRANTS, Message, OwnedHandle, SpawnGrant,
-    clock_get, console_size, console_write, debug_write, file_time_ns, flags, process_clone,
-    rights, window,
+    clock_get, console_size, console_write, debug_write, file_time_ns, flags, mem_create,
+    process_clone, rights, window,
 };
 use linux_image::input::{Input, Mode};
 use linux_image::places::{GRANTS, MOST};
@@ -298,6 +299,37 @@ impl Service for FileService {
         // SAFETY: just mapped, and `copy_shared` left no references.
         unsafe { libtoren::mem_unmap(at, SHARED_PAGES * PAGE) }.ok()?;
         whole.then_some(len)
+    }
+
+    fn write_shared(&mut self, file: Node, offset: u64, data: &[u8]) -> Option<u64> {
+        const REQUEST: usize = 20;
+        let pages = (data.len() as u64).div_ceil(PAGE);
+        // A new one each time, so nobody sees more than this write.
+        let memory = mem_create(pages).ok()?;
+        let at = window(SHARED);
+        // SAFETY: the window is reserved for this, and nothing uses it between two calls.
+        unsafe { libtoren::mem_map_object_part(memory.handle(), at, true, 0, pages as u32) }
+            .ok()?;
+        // SAFETY: just mapped, writable and as long. Nobody else has the memory yet.
+        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), at as *mut u8, data.len()) };
+        // SAFETY: just mapped, and there are no references.
+        unsafe { libtoren::mem_unmap(at, pages * PAGE) }.ok()?;
+        let access = rights::READ | rights::MAP;
+        let lent = memory.handle().derive(access, flags::TRANSFERABLE).ok()?;
+        let mut bytes = [0; HEADER_SIZE + REQUEST];
+        let size = protocol::encode(&mut bytes, TREE_WRITE_SHARED, REQUEST).ok()?;
+        let payload = &mut bytes[HEADER_SIZE..size];
+        payload[..8].copy_from_slice(&file.to_le_bytes());
+        payload[8..16].copy_from_slice(&offset.to_le_bytes());
+        payload[16..].copy_from_slice(&u32::try_from(data.len()).ok()?.to_le_bytes());
+        let mut message = Message::new(&mut bytes).ok()?;
+        message.set_len(size).ok()?;
+        message.push_cap(lent.handle()).ok()?;
+        self.0.call(&mut message, Deadline::Never).ok()?;
+        let reply = protocol::decode(message.bytes()).ok()?;
+        let end = reply.payload.first_chunk();
+        end.filter(|_| reply.op == TREE_WRITE_SHARED)
+            .map(|end| u64::from_le_bytes(*end))
     }
 
     fn counts(&mut self, place: usize) -> Option<Box<dyn Counts>> {

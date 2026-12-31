@@ -327,6 +327,10 @@ pub const TREE_MAKE_ROOM: u32 = 67;
 /// what it would say again, for as long as these two are as they were *before* it was asked. Only answers about nodes below
 /// [`FIRST_OFF_DISK`] can be kept so. Not through a door.
 pub const TREE_COUNTS: u32 = 68;
+/// As `TREE_WRITE`, but the bytes are in memory that the client shares: `u64 file`, `u64 offset`, `u32` how many, up to
+/// [`SHARED_BYTES`], and a capability to map that object read-only. They are its first ones. Reply: as `TREE_WRITE`, once the server
+/// does not use the memory any more. After a failure some of the bytes may be in the file.
+pub const TREE_WRITE_SHARED: u32 = 69;
 pub const COUNTS: usize = 512;
 /// Nodes from here on are not on the disk ([`PICKED`]).
 pub const FIRST_OFF_DISK: u64 = 1 << 55;

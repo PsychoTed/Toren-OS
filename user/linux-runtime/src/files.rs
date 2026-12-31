@@ -57,6 +57,12 @@ pub trait Service {
         None
     }
 
+    /// Write `data`, at most [`SHARED_BYTES`], through shared memory, as `TREE_WRITE` does. Returns where it ends. `None`: it did not
+    /// work out, and messages have to do.
+    fn write_shared(&mut self, _file: Node, _offset: u64, _data: &[u8]) -> Option<u64> {
+        None
+    }
+
     /// The counts of what changes in the tree (`TREE_COUNTS`), which is the program's `place`. `None`: everything has to be asked.
     fn counts(&mut self, _place: usize) -> Option<Box<dyn Counts>> {
         None
@@ -451,6 +457,12 @@ impl<S: Service> Disk<S> {
         service.read_shared(file, offset, buf)
     }
 
+    fn write_shared(&mut self, file: Node, offset: u64, data: &[u8]) -> Option<u64> {
+        let (place, file) = split(file);
+        let service = &mut self.places.get_mut(place)?.service;
+        service.write_shared(file, offset, data)
+    }
+
     /// Write at `offset`, or with [`APPEND`] at the end. Returns how much, and where that ends.
     fn write_at(
         &mut self,
@@ -461,8 +473,18 @@ impl<S: Service> Disk<S> {
         self.may_change(file)?;
         let mut done = 0;
         let mut end = offset;
-        for piece in data.chunks(PIECE) {
+        while done < data.len() {
             let at = if offset == APPEND { APPEND } else { end };
+            let rest = &data[done..];
+            if rest.len() >= SHARED_FROM {
+                let piece = &rest[..rest.len().min(SHARED_BYTES)];
+                if let Some(now) = self.write_shared(file, at, piece) {
+                    end = now;
+                    done += piece.len();
+                    continue;
+                }
+            }
+            let piece = &rest[..rest.len().min(PIECE)];
             let reply = self.call(file, TREE_WRITE, &[&at.to_le_bytes(), piece]);
             end = match reply.and_then(|r| Fields(r).u64()) {
                 Ok(end) => end,

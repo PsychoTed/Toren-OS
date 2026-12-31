@@ -91,7 +91,7 @@ mod target {
     use crate::block::BlockClient;
     use crate::protocol::{
         self, ERR_MALFORMED, FAILURE, SHARED_BYTES, TREE_COUNTS, TREE_DOOR, TREE_MAP, TREE_PAGES,
-        TREE_READ, TREE_READ_SHARED,
+        TREE_READ, TREE_READ_SHARED, TREE_WRITE, TREE_WRITE_SHARED,
     };
     use crate::service::{
         CHUNK_LOG2, DiskKind, POOL_BLOCKS, Service, classify, objects::Answer, parse_unlock,
@@ -852,17 +852,16 @@ mod target {
                 }
                 Err(e) => return Err(e),
             };
-            let mut has_caps = false;
-            for handle in message.caps() {
-                has_caps = true;
-                let _ = handle.close();
-            }
+            let mut caps = message.caps().map(OwnedHandle::from_received);
+            let sent = caps.next();
+            let has_more = caps.map(drop).count() > 0;
             let capacity = token.capacity().max(HEADER_SIZE);
             let out = &mut reply[HEADER_SIZE..capacity];
             // A capability for the answer.
             let mut given = None;
             let allowed = match protocol::decode(message.bytes()) {
-                Ok(p) if !has_caps => {
+                // Only that one comes with a capability.
+                Ok(p) if !has_more && sent.is_some() == (p.op == TREE_WRITE_SHARED) => {
                     let door = if doors { Some(token.badge()?) } else { None };
                     with_pool(|pool| {
                         let service = pool.service.as_ref().ok_or(protocol::ERR_INTERNAL)?;
@@ -881,6 +880,9 @@ mod target {
                     let (op, len, object) = read_shared(id, p.payload, out, buffers)?;
                     given = object;
                     (op, len)
+                }
+                Ok(p) if p.op == TREE_WRITE_SHARED => {
+                    write_shared(id, p.payload, sent.as_ref(), out, buffers)?
                 }
                 Ok(p) if p.op == TREE_MAP => {
                     let (op, len, object) = map_part(id, p.payload, out)?;
@@ -1102,6 +1104,37 @@ mod target {
         };
         *count = (done as u32).to_le_bytes();
         Ok((TREE_READ_SHARED, 4, Some(memory)))
+    }
+
+    /// `TREE_WRITE_SHARED`: written piece by piece, as it is read.
+    fn write_shared(
+        id: usize,
+        payload: &[u8],
+        memory: Option<&OwnedHandle>,
+        out: &mut [u8],
+        buffers: &mut Buffers,
+    ) -> Result<(u32, usize), Error> {
+        let (Some(node), Some(offset), Some(len), Some(memory), 20) = (
+            u64_at(payload, 0),
+            u64_at(payload, 8),
+            u32_at(payload, 16),
+            memory,
+            payload.len(),
+        ) else {
+            return Ok(failure(out, ERR_MALFORMED));
+        };
+        let Ok(bytes) = buffers.read_client(memory, len as usize) else {
+            return Ok(failure(out, ERR_MALFORMED));
+        };
+        // Others can use the pool between two pieces.
+        let write = |request: &[u8], out: &mut [u8]| tree_request(id, TREE_WRITE, request, out);
+        let (op, n) = crate::service::trees::write_pieces(node, offset, &bytes, out, write)?;
+        let op = if op == TREE_WRITE {
+            TREE_WRITE_SHARED
+        } else {
+            op
+        };
+        Ok((op, n))
     }
 
     /// Remove the grant `badge` whose capability never reached anyone.
