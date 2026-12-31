@@ -200,7 +200,7 @@ ISO_LIMINE := $(if $(SECURE_BOOT_KEY),$(SECURE_LIMINE_DIR),$(LIMINE_DIR))
 $(SECURE_LIMINE_DIR):
 	rm -rf $@.part
 	mkdir -p $@.part
-	curl -fsSL --retry 3 -o $@.part/binary.tar.xz $(SECURE_LIMINE_URL)
+	curl -fsSL --retry 3 --retry-all-errors -o $@.part/binary.tar.xz $(SECURE_LIMINE_URL)
 	echo "$(SECURE_LIMINE_SHA256)  $@.part/binary.tar.xz" | sha256sum -c -
 	tar -xf $@.part/binary.tar.xz -C $@.part --strip-components=1
 	mv $@.part $@
