@@ -209,6 +209,12 @@ pub fn is_guard(addr: u64) -> bool {
     pages > 0 && addr < base + (slot as u64 + 1) * SLOT_SIZE - pages * PAGE_SIZE
 }
 
+/// Which stack's place the address is in: the same number for two addresses on one stack (self-tests).
+#[cfg(feature = "selftest")]
+pub fn slot_of(addr: u64) -> u64 {
+    addr.wrapping_sub(BASE.load(Ordering::Relaxed)) / SLOT_SIZE
+}
+
 /// Sidan precis under en stack (för självtestet).
 #[cfg(feature = "selftest")]
 pub fn guard_of(stack: &KernelStack) -> u64 {

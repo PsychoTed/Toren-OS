@@ -214,16 +214,18 @@ impl AddressSpace {
     pub fn new_for(account: Account) -> Result<Arc<AddressSpace>, MapError> {
         let tables = UserTables::new(account)?;
         let root = tables.root();
-        Ok(Arc::new(AddressSpace {
+        let object_pages = super::try_arc(AtomicU64::new(0)).map_err(|_| MapError::OutOfMemory)?;
+        super::try_arc(AddressSpace {
             tables: Mutex::new(tables),
             root,
             account,
             active: AtomicU64::new(0),
             pages: AtomicU64::new(0),
-            object_pages: Arc::new(AtomicU64::new(0)),
+            object_pages,
             shared: Mutex::new(alloc::vec::Vec::new()),
             to_lend: AtomicU64::new(0),
-        }))
+        })
+        .map_err(|_| MapError::OutOfMemory)
     }
 
     /// Mappa en ägd sida på `virt`. Rymden äger sidan efteråt. Vid fel får

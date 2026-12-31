@@ -274,6 +274,19 @@ pub fn try_box<T>(value: T) -> Result<alloc::boxed::Box<T>, T> {
     }
 }
 
+/// `Arc::new` that can fail, as `try_box`: `Err(value)` if the heap is out of memory. For what a program can make the kernel
+/// allocate and that needs `Weak` too; without it `tryarc::TryArc` is simpler.
+pub fn try_arc<T>(value: T) -> Result<alloc::sync::Arc<T>, T> {
+    use core::alloc::Layout;
+    // An `Arc` holds two counters and then the value. Should the standard library change that, it gets its memory as before.
+    let Ok((layout, _)) = Layout::new::<[usize; 2]>().extend(Layout::new::<T>()) else { return Err(value) };
+    let layout = layout.pad_to_align();
+    // SAFETY: its size is not 0, with two counters in it.
+    let Some(block) = core::ptr::NonNull::new(unsafe { alloc::alloc::alloc(layout) }) else { return Err(value) };
+    // SAFETY: allocated with this layout just now.
+    Ok(unsafe { heap::for_next_alloc(block, layout, || alloc::sync::Arc::new(value)) })
+}
+
 /// Like `try_box`, but the value is built where it will live: `init` gets
 /// the uninitialised allocation. For large values (kilobytes), which would
 /// otherwise be built on the small kernel stack and copied. `None` if the

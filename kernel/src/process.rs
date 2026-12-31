@@ -389,7 +389,7 @@ impl Process {
     fn new(name: &'static str, personality: Personality, space: Arc<AddressSpace>, place: StackPlace, image: core::ops::Range<u64>, family: Arc<AtomicI32>) -> Result<Arc<Process>, SpawnError> {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let caps = crate::cap::Table::for_process(id, space.account()).map_err(|_| SpawnError::NoMemory)?;
-        Ok(Arc::new(Process {
+        crate::mm::try_arc(Process {
             id,
             name,
             personality,
@@ -409,7 +409,8 @@ impl Process {
             label: crate::sync::Mutex::new(Label::NONE),
             child: crate::sync::Mutex::new(None),
             tty: crate::sync::Mutex::new(None),
-        }))
+        })
+        .map_err(|_| SpawnError::NoMemory)
     }
 
     /// Most pages the process may hold (see the field).
@@ -833,7 +834,8 @@ pub fn spawn_filled(
             SpawnError::Map(e)
         })?;
     }
-    let p = Process::new(name, personality, space, place, random_image(segments), Arc::new(AtomicI32::new(0)))?;
+    let family = crate::mm::try_arc(AtomicI32::new(0)).map_err(|_| SpawnError::NoMemory)?;
+    let p = Process::new(name, personality, space, place, random_image(segments), family)?;
     let arg = init(&p)?;
     crate::sched::spawn_user(p.clone(), cpu, name, (entry, place.top, arg), start).map_err(SpawnError::Thread)?;
     Ok(p)

@@ -73,6 +73,8 @@ personality
 pinned_fairness
 power_cap
 process_spawn
+process_spawn_changing
+process_spawn_no_memory
 program_ends
 programs
 ps2_start

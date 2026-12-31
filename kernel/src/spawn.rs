@@ -429,7 +429,12 @@ fn hand_over(p: &Process, child: Result<Arc<Process>, SpawnError>, record: TryAr
 #[inline(never)] // its own stack frame: see `syscall::dispatch`
 pub fn sys_spawn(spawner: u64, request: u64, request_len: u64) -> (u64, u64) {
     let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
-    match spawn(&p, spawner, request, request_len) {
+    #[cfg(feature = "selftest")]
+    let step = no_memory::arm();
+    let result = spawn(&p, spawner, request, request_len);
+    #[cfg(feature = "selftest")]
+    no_memory::disarm(step, &result);
+    match result {
         Ok(h) => (OK, h as u64),
         Err(code) => (code, 0),
     }
@@ -677,12 +682,82 @@ fn read_output(space: &crate::mm::addrspace::AddressSpace, record: &ChildRecord,
     (OK, taken.len() as u64 | flag)
 }
 
+/// `process_spawn` without memory at each of its steps (self-tests): each call fails one allocation later than the one before.
+#[cfg(feature = "selftest")]
+mod no_memory {
+    use super::*;
+    use crate::mm::heap::step_fault;
+
+    const OFF: u64 = u64::MAX;
+    static STEP: AtomicU64 = AtomicU64::new(OFF);
+    /// Calls in which an allocation failed, and those that then answered `NO_MEMORY`.
+    pub static FAILED: AtomicU64 = AtomicU64::new(0);
+    pub static ANSWERED: AtomicU64 = AtomicU64::new(0);
+
+    pub fn start() {
+        FAILED.store(0, Ordering::SeqCst);
+        ANSWERED.store(0, Ordering::SeqCst);
+        STEP.store(0, Ordering::SeqCst);
+    }
+
+    /// The step that would have been the next.
+    pub fn stop() -> u64 {
+        STEP.swap(OFF, Ordering::SeqCst)
+    }
+
+    pub fn arm() -> u64 {
+        let step = STEP.load(Ordering::SeqCst);
+        if step != OFF {
+            step_fault::arm(step);
+        }
+        step
+    }
+
+    pub fn disarm(step: u64, result: &Result<u32, u64>) {
+        if step == OFF {
+            return;
+        }
+        let failed = step_fault::disarm();
+        // The child before is still ending: the same step again.
+        if *result == Err(WOULD_BLOCK) {
+            return;
+        }
+        STEP.fetch_add(1, Ordering::SeqCst);
+        FAILED.fetch_add(failed.into(), Ordering::SeqCst);
+        ANSWERED.fetch_add((*result == Err(NO_MEMORY)).into(), Ordering::SeqCst);
+    }
+}
+
 /// Self-test (ADR-0030): `elftest` gets a spawner with a budget of two and
 /// its own file as `image`, starts copies of itself and checks the rules
 /// (grants, refusals, kill, `KILL_ON_CLOSE`, budget). Nothing may be left
 /// behind: threads, frames, capability nodes, and the budget is back at 0.
 #[cfg(feature = "selftest")]
 pub fn test_spawn() -> bool {
+    probe("spawn", "elftest: spawn OK\n", 2)
+}
+
+/// Self-test (#652): the same, but memory runs out in the first allocation of a start, then in the second and so on, until starts
+/// come through. Each answers `NO_MEMORY`, or manages without, and leaves nothing behind.
+#[cfg(feature = "selftest")]
+pub fn test_spawn_no_memory() -> bool {
+    no_memory::start();
+    let ok = probe("spawn-no-memory", "elftest: spawn without memory OK\n", 1);
+    let steps = no_memory::stop();
+    let (failed, answered) = (no_memory::FAILED.load(Ordering::SeqCst), no_memory::ANSWERED.load(Ordering::SeqCst));
+    crate::test::line(format_args!("process_spawn_oom steps={steps} failed={failed} no_memory={answered}"));
+    // It has far more than ten allocations, and the last calls had none left to fail.
+    ok && failed > 10 && failed < steps && answered > 10 && answered <= failed
+}
+
+/// Self-test (#652): another thread of the caller changes the program's header during the starts.
+#[cfg(feature = "selftest")]
+pub fn test_spawn_changing() -> bool {
+    probe("spawn-changing", "elftest: spawn changing OK\n", 1)
+}
+
+#[cfg(feature = "selftest")]
+fn probe(what: &str, says: &str, budget: u32) -> bool {
     use super::{BootModuleGrant, Grant, Target, find_any, start_module_with_boot_modules};
     let Some(Target::Module(module)) = find_any("elftest") else {
         crate::test::line(format_args!("spawn no module elftest"));
@@ -695,9 +770,9 @@ pub fn test_spawn() -> bool {
     let threads = crate::sched::list().len();
     let kept = crate::selftest::kept_frames();
     let base = (crate::cap::live_nodes(), crate::cap::live_endpoints(), crate::ipc::live_notifications());
-    let Some(spawner) = Spawner::create(2) else { return false };
+    let Some(spawner) = Spawner::create(budget) else { return false };
     let grant = Grant { name: "spawner", object: Object::Spawner(spawner.clone()), rights: rights::SEND, under: None, flags: 0 };
-    let args = alloc::format!("spawn {}", image.len());
+    let args = alloc::format!("{what} {}", image.len());
     let mut status = None;
     let out = crate::syscall::capture_debug_write(|| {
         if let Ok(p) = start_module_with_boot_modules(module, &args, &[grant], &[image]) {
@@ -705,19 +780,19 @@ pub fn test_spawn() -> bool {
         }
     });
     let out = alloc::string::String::from_utf8_lossy(&out);
-    let mut ok = status == Some(ExitStatus::Exited(0)) && out.contains("elftest: spawn OK\n") && !out.contains("FAIL");
+    let mut ok = status == Some(ExitStatus::Exited(0)) && out.contains(says) && !out.contains("FAIL");
     if !ok {
-        crate::test::line(format_args!("spawn status={:?} out={}", status, out));
+        crate::test::line(format_args!("{what} status={status:?} out={out}"));
     }
     ok &= crate::sched::wait_threads(threads, 3000) & (crate::selftest::kept_frames() == kept);
     if spawner.live() != 0 {
         ok = false;
-        crate::test::line(format_args!("spawn budget still {}", spawner.live()));
+        crate::test::line(format_args!("{what} budget still {}", spawner.live()));
     }
     let after = (crate::cap::live_nodes(), crate::cap::live_endpoints(), crate::ipc::live_notifications());
     if after != base {
         ok = false;
-        crate::test::line(format_args!("spawn objects {:?} -> {:?}", base, after));
+        crate::test::line(format_args!("{what} objects {base:?} -> {after:?}"));
     }
     ok
 }
