@@ -38,8 +38,7 @@ const CAPTION: i32 = 1;
 /// user's, who can change them in the program.
 ///
 /// Steam's "Enable GPU accelerated rendering in web views". Wine has no graphics card in Toren, so all this does there is to draw
-/// with the processor by a long way round, with 200 MB more memory, and the sign-in window stays black (DOS-335). Without it
-/// Steam's web part draws with the processor itself.
+/// with the processor by a long way round, with 200 MB more memory. Without it Steam's web part draws with the processor itself.
 const FIRST_SETTINGS: [(&str, &str, &str); 1] = [(
     r"Software\\Valve\\Steam",
     "\"GPUAccelWebViewsV3\"",
