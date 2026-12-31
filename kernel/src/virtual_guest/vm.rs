@@ -768,7 +768,13 @@ impl Vm {
             if self.not_on_first && arch::cpu_index() == 0 {
                 ON_FIRST.store(true, Ordering::Relaxed);
             }
+            #[cfg(feature = "selftest")]
+            LAST_ON.store(arch::cpu_index(), Ordering::SeqCst);
+            #[cfg(feature = "selftest")]
+            GUEST_ON.store(arch::cpu_index(), Ordering::SeqCst);
             let result = if self.space.stopped.load(Ordering::SeqCst) { Ok(Burst::Revoked) } else { self.enter(cpu, pid, answer) };
+            #[cfg(feature = "selftest")]
+            GUEST_ON.store(NO_CPU, Ordering::SeqCst);
             self.space.running_on.store(NO_CPU, Ordering::SeqCst);
             // An interrupt that the CPU has already taken. Any other waits until they are enabled.
             super::runner::finish_burst_irq();
@@ -1195,19 +1201,50 @@ pub fn sys_unmap([value, start, rest @ ..]: [u64; 6]) -> (u64, u64) {
 #[cfg(feature = "selftest")]
 static ON_FIRST: AtomicBool = AtomicBool::new(false);
 
-/// The case `crash:panic_guest`: a panic on the first CPU while a guest that never stops, nor leaves of itself, has another.
+/// The CPU that is in a guest now, or `NO_CPU`, and the last that was. For a test with one guest.
+#[cfg(feature = "selftest")]
+static GUEST_ON: AtomicUsize = AtomicUsize::new(NO_CPU);
+#[cfg(feature = "selftest")]
+static LAST_ON: AtomicUsize = AtomicUsize::new(NO_CPU);
+/// How many NMIs made a guest leave. AMD's processors hand them to the kernel without this.
+#[cfg(feature = "selftest")]
+pub(super) static NMI_EXITS: AtomicU64 = AtomicU64::new(0);
+
+/// The case `crash:panic_guest`: a panic while a guest that never stops, nor leaves of itself, has another CPU.
 #[cfg(feature = "selftest")]
 pub(crate) fn panic_beside_guest() {
     let Some(crate::programs::Target::Module(module)) = crate::programs::find_any("elftest") else { return };
-    let _ = crate::sched::spawn_on(0, "panic", move || {
-        let creator = crate::programs::Grant { name: "vm-creator", object: Object::VmCreator, rights: rights::SEND, under: None, flags: 0 };
-        let guest = crate::programs::start_module(module, "vm spin", &[creator]);
+    let creator = crate::programs::Grant { name: "vm-creator", object: Object::VmCreator, rights: rights::SEND, under: None, flags: 0 };
+    let Ok(_guest) = crate::programs::start_module(module, "vm spin", &[creator]) else { return };
+    // The guest may move, so the CPU to panic on is chosen again each time.
+    for _ in 0..10 {
         crate::sched::sleep_ms(200);
-        if guest.is_ok_and(|guest| guest.status().is_none()) {
-            crate::panic::bug(crate::panic::Bug::TestPanic);
+        let guest = LAST_ON.load(Ordering::SeqCst);
+        if guest == NO_CPU {
+            continue;
         }
-    });
-    crate::sched::sleep_ms(5000);
+        let _ = crate::sched::spawn_on(usize::from(guest == 0), "panic", || {
+            let until = crate::time::ticks() + crate::time::HZ / 10;
+            while crate::time::ticks() < until {
+                let guest = GUEST_ON.load(Ordering::SeqCst);
+                if guest != NO_CPU && guest != arch::cpu_index() {
+                    crate::test::line(format_args!("panic_guest guest_cpu={guest} panic_cpu={}", arch::cpu_index()));
+                    // Now it is well inside, also after a line that took its time.
+                    while GUEST_ON.load(Ordering::SeqCst) != guest {
+                        core::hint::spin_loop();
+                    }
+                    crate::panic::bug(crate::panic::Bug::TestPanic);
+                }
+                core::hint::spin_loop();
+            }
+        });
+    }
+}
+
+/// How many NMIs made a guest leave.
+#[cfg(feature = "selftest")]
+pub(crate) fn nmi_exits() -> u64 {
+    NMI_EXITS.load(Ordering::SeqCst)
 }
 
 #[cfg(feature = "selftest")]

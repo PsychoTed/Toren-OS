@@ -1061,7 +1061,10 @@ pub fn on_panic(info: &core::panic::PanicInfo) {
             ok &= frozen && expected_stop > 0 && stopped == expected_stop;
         }
         #[cfg(all(feature = "hypervisor", feature = "selftest", target_arch = "x86_64"))]
-        Some(Crash::PanicGuest) => ok &= expected_stop > 0 && stopped == expected_stop,
+        Some(Crash::PanicGuest) => {
+            line(format_args!("panic_guest nmi_exits={}", crate::virtual_guest::vm::nmi_exits()));
+            ok &= expected_stop > 0 && stopped == expected_stop;
+        }
         Some(Crash::TlbTimeout) => {
             // Kärnan som inte svarade är just den med avbrott avstängda.
             let mask = arch::smp::shootdown_timeout_mask();

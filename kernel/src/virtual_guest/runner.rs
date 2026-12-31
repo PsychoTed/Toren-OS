@@ -173,6 +173,8 @@ impl X86HostOps for Host {
     }
 
     fn handle_nmi() {
+        #[cfg(feature = "selftest")]
+        super::vm::NMI_EXITS.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
         // SAFETY: the kernel's own NMI handler, on its own stack, as if the NMI had come to the kernel.
         unsafe { core::arch::asm!("int 2") };
     }
