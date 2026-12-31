@@ -586,6 +586,9 @@ limits of `inotify` below `sys/fs`, and for each program `cmdline` (4,096 bytes 
 `task` with a folder for each thread (`comm`, `stat` and `status`). Browsers count their threads by the links of `task` before they give up
 rights, and end if it is missing.
 
+A program that writes over its arguments to say what it does (`setproctitle`) reads the new text in its own `cmdline` at once. The others get
+it when the program also sets its name (`PR_SET_NAME`): that is when it tells them.
+
 A program sees only the programs of its own `linux` command, not Toren's own and not those of another command.
 
 Known differences from Linux:

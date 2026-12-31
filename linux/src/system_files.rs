@@ -14,8 +14,10 @@ use crate::{
 };
 use alloc::format;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::Write;
+use core::ops::Range;
 
 /// Marks a node of `/proc`. The numbers of the thread and of the program follow, and the index in [`PLACES`].
 const MARK: Node = 1 << 62;
@@ -341,12 +343,36 @@ impl Process {
     /// Tell the other programs what this one is, after it has started or changed its name.
     pub(crate) fn introduce(&self, host: &mut impl Host) {
         let first = self.threads.get(&self.config.pid).unwrap_or(&self.thread);
+        let args = self.arguments_now(host);
         host.processes().introduce(&About {
             name: short_name(first),
             path: self.name.clone(),
-            args: self.args.clone(),
+            args,
             started: self.started,
         });
+    }
+
+    /// The memory where the arguments were at the start: a program changes them to say what it does (`setproctitle`).
+    /// See `proc_pid_cmdline(5)`.
+    fn arguments_now(&self, host: &mut impl Host) -> Vec<u8> {
+        let Range { start, end } = self.memory.arguments;
+        let len = end.saturating_sub(start);
+        let mut text = vec![0; len.min(MAX_ARGUMENTS as u64) as usize];
+        // A program may have unmapped them, or have none.
+        if text.is_empty() || self.memory.read(host, start, &mut text).is_err() {
+            return self.args.clone();
+        }
+        // A title that is longer than the arguments goes on over the environment, up to its first zero.
+        let whole = text.len() as u64 == len;
+        if whole
+            && text.last().is_some_and(|byte| *byte != 0)
+            && let Ok(title) = self.memory.read_text(host, start, MAX_ARGUMENTS as u64)
+        {
+            text = title;
+            text.push(0);
+            text.truncate(MAX_ARGUMENTS);
+        }
+        text
     }
 
     /// Read a file, also one of `/proc`.
@@ -491,6 +517,9 @@ impl Process {
             "version" => format!("Linux version {release} (toren) #1 Toren OS\n"),
             _ => {
                 let mut known = host.processes().known(program).ok_or(Errno::ESRCH)?;
+                if program == self.config.pid && path == "#/cmdline" {
+                    known.about.args = self.arguments_now(host);
+                }
                 if thread == 0 || program != self.config.pid {
                     return Ok(self.program_text(program, program, &known, path));
                 }

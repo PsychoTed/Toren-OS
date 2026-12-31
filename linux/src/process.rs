@@ -422,6 +422,7 @@ impl Process {
         )
         .ok_or(LoadError::Arguments)?;
         host.write_memory(initial.pointer, &initial.bytes)?;
+        memory.arguments = initial.arguments;
 
         Ok((
             memory,
