@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The heap's blocks. The library makes and drops hundreds of small ones for each system call, so those that were
 //! freed are kept by size, and the next one of that size is taken from there without a search.
+//! The file server's heap has them too.
 
 use core::alloc::Layout;
 use core::ptr::NonNull;
@@ -47,6 +48,20 @@ impl Blocks {
     pub unsafe fn init(&mut self, start: *mut u8, len: usize) {
         // SAFETY: the caller's promise.
         unsafe { self.heap.init(start, len) }
+    }
+
+    /// Where the heap ends. 0 before [`Blocks::init`].
+    #[allow(dead_code)] // The file server's.
+    pub fn end(&self) -> u64 {
+        self.heap.bottom() as u64 + self.heap.size() as u64
+    }
+
+    /// # Safety
+    /// The `more` bytes after [`Blocks::end`] are mapped, writable and used by nothing else, and `init` has been called.
+    #[allow(dead_code)] // The file server's.
+    pub unsafe fn extend(&mut self, more: usize) {
+        // SAFETY: the caller's promise.
+        unsafe { self.heap.extend(more) }
     }
 
     pub fn allocate(&mut self, layout: Layout) -> Option<NonNull<u8>> {
@@ -156,6 +171,22 @@ mod tests {
             }
             assert!(blocks.allocate(layout(LEN / 2)).is_some());
         });
+    }
+
+    #[test]
+    fn the_heap_grows() {
+        let mut memory = vec![0u128; LEN / 8];
+        let mut blocks = Blocks::empty();
+        assert_eq!(blocks.end(), 0);
+        let start = memory.as_mut_ptr().cast::<u8>();
+        // SAFETY: `memory` is used by nothing else, and outlives `blocks`' use of it.
+        unsafe { blocks.init(start, LEN) };
+        assert_eq!(blocks.end(), (start.addr() + LEN) as u64);
+        assert_eq!(blocks.allocate(layout(LEN + 1)), None);
+        // SAFETY: the second half follows the first.
+        unsafe { blocks.extend(LEN) };
+        assert_eq!(blocks.end(), (start.addr() + 2 * LEN) as u64);
+        assert!(blocks.allocate(layout(LEN + 1)).is_some());
     }
 
     #[test]

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The server's heap: one range of private pages, mapped at start and handed to
-//! `linked_list_allocator`. TFS needs `alloc`; libtoren stays heap-free.
+//! `linked_list_allocator`. TFS needs `alloc`; libtoren stays heap-free. Freed small blocks are kept
+//! by size (`blocks.rs`): each request makes and drops many, and a search for each took a third of
+//! this program's time while Steam started.
 //!
 //! The range grows when it is full. What TFS remembers about the space on the disk needs up to
 //! about 100 MiB for each TiB while the disk is unlocked, if it is full of small files, and much
@@ -11,11 +13,11 @@
 //! memory is that large (64 MiB to 1 GiB while a password slot is opened, then nothing), so
 //! the memory is the system's again as soon as the unlock is done.
 
+use crate::blocks::Blocks;
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use linked_list_allocator::Heap;
 
 /// `mem_map` flag: writable (docs/ABI.md).
 pub const MAP_WRITE: u64 = 1;
@@ -83,15 +85,15 @@ fn dealloc_large(ptr: *mut u8, layout: Layout) {
 }
 
 /// Maps more pages at the end of the heap, at least enough for `layout`.
-fn grow(heap: &mut Heap, layout: Layout) -> Result<(), ()> {
+fn grow(heap: &mut Blocks, layout: Layout) -> Result<(), ()> {
     // Not before `init`.
-    if heap.size() == 0 {
+    if heap.end() == 0 {
         return Err(());
     }
     let more = (layout.size() as u64 + layout.align() as u64 + PAGE)
         .next_multiple_of(PAGE)
         .max(STEP);
-    let end = heap.bottom() as u64 + heap.size() as u64;
+    let end = heap.end();
     if end + more > libtoren::window(LARGE_BASE) {
         return Err(());
     }
@@ -104,14 +106,14 @@ fn grow(heap: &mut Heap, layout: Layout) -> Result<(), ()> {
 
 struct Locked {
     busy: AtomicBool,
-    heap: UnsafeCell<Heap>,
+    heap: UnsafeCell<Blocks>,
 }
 
 // SAFETY: `heap` is only touched while `busy` is held.
 unsafe impl Sync for Locked {}
 
 impl Locked {
-    fn with<R>(&self, f: impl FnOnce(&mut Heap) -> R) -> R {
+    fn with<R>(&self, f: impl FnOnce(&mut Blocks) -> R) -> R {
         while self.busy.swap(true, Ordering::Acquire) {
             core::hint::spin_loop();
         }
@@ -125,10 +127,10 @@ impl Locked {
 #[global_allocator]
 static HEAP: Locked = Locked {
     busy: AtomicBool::new(false),
-    heap: UnsafeCell::new(Heap::empty()),
+    heap: UnsafeCell::new(Blocks::empty()),
 };
 
-// SAFETY: small allocations come from `Heap`, which hands out disjoint, aligned blocks of the
+// SAFETY: small allocations come from `Blocks`, which hands out disjoint, aligned blocks of the
 // range mapped in `init` (before `init` it is empty and every allocation fails). Large ones each
 // own a whole slot of address space, mapped page-aligned and claimed atomically in `LARGE_USED`.
 unsafe impl GlobalAlloc for Locked {
@@ -137,10 +139,10 @@ unsafe impl GlobalAlloc for Locked {
             return alloc_large(layout);
         }
         self.with(|h| {
-            h.allocate_first_fit(layout)
-                .or_else(|()| {
-                    grow(h, layout)?;
-                    h.allocate_first_fit(layout)
+            h.allocate(layout)
+                .or_else(|| {
+                    grow(h, layout).ok()?;
+                    h.allocate(layout)
                 })
                 .map_or(core::ptr::null_mut(), NonNull::as_ptr)
         })
@@ -153,6 +155,24 @@ unsafe impl GlobalAlloc for Locked {
         if let Some(p) = NonNull::new(ptr) {
             // SAFETY: `ptr` came from `alloc` with this `layout` (GlobalAlloc contract).
             self.with(|h| unsafe { h.deallocate(p, layout) })
+        }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        if Blocks::fits(layout, new_size) {
+            return ptr;
+        }
+        let Ok(new_layout) = Layout::from_size_align(new_size, layout.align()) else {
+            return core::ptr::null_mut();
+        };
+        // SAFETY: the caller's promise; both blocks have at least the bytes that are copied.
+        unsafe {
+            let new = self.alloc(new_layout);
+            if !new.is_null() {
+                ptr.copy_to_nonoverlapping(new, layout.size().min(new_size));
+                self.dealloc(ptr, layout);
+            }
+            new
         }
     }
 }
