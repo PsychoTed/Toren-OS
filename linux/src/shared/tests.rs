@@ -1080,6 +1080,124 @@ proptest! {
     }
 }
 
+/// A process that looks at the socket that it writes to, again and again, asks only when something has changed.
+#[test]
+fn the_state_of_what_one_writes_to() {
+    let near = group();
+    let asked = Rc::new(Cell::new(0));
+    let mut writer = Member::new(Counts(near.clone(), asked.clone()), PID);
+    let pipe = Pipes::create(&mut writer, Flow::Bytes).unwrap();
+    let holds = vec![Hold::End(pipe, End::Read)];
+    let (pid, process) = writer.fork(holds, Namespaces::default(), false).unwrap();
+    let mut reader = Member::new(Near(near.0.clone(), process), pid);
+    near.0.borrow_mut().never_busy(pipe);
+    let look = |writer: &mut Member<Counts>| writer.look_at(pipe, End::Write);
+    look(&mut writer);
+    asked.set(0);
+    for _ in 0..40 {
+        let before = look(&mut writer);
+        assert_eq!(writer.write(pipe, b"xy", &mut Vec::new()), Ok(Some(2)));
+        let after = look(&mut writer);
+        assert_eq!(after.room, before.room - 2);
+        assert_eq!(after, look(&mut writer));
+        assert!(!writer.is_ready(Source::PipeChanged(pipe, End::Write, after.writer_changes)));
+        assert!(reader.read(pipe, &mut [0; 9]).unwrap().is_some());
+        reader.flush();
+        assert_eq!(near.0.borrow_mut().woken(), [0]);
+        writer.woken();
+        assert_eq!(look(&mut writer).room, before.room);
+    }
+    // The writes, one after each time that it was woken, and a few more, of 160 looks.
+    assert!((80..95).contains(&asked.get()), "{}", asked.get());
+    // The end of the last reader is heard too.
+    reader.end(Status::Exit(0));
+    near.0.borrow_mut().process_ended(process);
+    assert_eq!(near.0.borrow_mut().woken(), [0]);
+    writer.woken();
+    assert!(!look(&mut writer).readers);
+}
+
+proptest! {
+    /// Several processes write to one pipe or socket and give the end to each other. Whatever each of them knows without
+    /// asking is what a question would tell.
+    #[test]
+    fn a_writer_knows_what_a_question_tells(
+        flow in 0..3usize,
+        steps in proptest::collection::vec((0..3usize, 0..12u8, 1..40_000usize), 0..80),
+    ) {
+        let near = group();
+        let mut first = Member::new(near.clone(), PID);
+        let flow = [Flow::Bytes, Flow::Messages, Flow::Datagrams][flow];
+        let pipe = Pipes::create(&mut first, flow).unwrap();
+        near.0.borrow_mut().never_busy(pipe);
+        let mut members = vec![first];
+        for _ in 0..2 {
+            Pipes::hold(&mut members[0], pipe, End::Read);
+            let holds = vec![Hold::End(pipe, End::Read)];
+            let (pid, process) = members[0].fork(holds, Namespaces::default(), false).unwrap();
+            members.push(Member::new(Near(near.0.clone(), process), pid));
+        }
+        let mut writes = [true, false, false];
+        for (who, what, len) in steps {
+            let member = &mut members[who];
+            match what {
+                0..3 if writes[who] => drop(member.write(pipe, &vec![7; len], &mut Vec::new())),
+                3..6 => drop(member.read(pipe, &mut vec![0; len]).unwrap()),
+                // The next one gets the end too, as over a socket.
+                6 | 7 if writes[who] && !writes[(who + 1) % 3] => {
+                    let to = (who + 1) % 3;
+                    let shared = member.open(0, None);
+                    let object = Object::Pipe(pipe, End::Write);
+                    let socket = Pipes::create(member, Flow::Bytes).unwrap();
+                    let open = Open { object, flags: 0, shared, listing: None, path: Vec::new() };
+                    if what == 6 {
+                        Pipes::hold(member, pipe, End::Write);
+                    } else {
+                        writes[who] = false;
+                    }
+                    member.write(socket, b"x", &mut vec![Passed(open)]).unwrap();
+                    Pipes::hold(member, socket, End::Read);
+                    Pipes::hold(member, pipe, End::Read);
+                    let holds = [socket, pipe].map(|pipe| Hold::End(pipe, End::Read)).to_vec();
+                    let (pid, process) = member.fork(holds, Namespaces::default(), false).unwrap();
+                    let mut new = Member::new(Near(near.0.clone(), process), pid);
+                    let passed = new.read(socket, &mut [0]).unwrap().unwrap().passed;
+                    prop_assert_eq!(passed.len(), 1);
+                    // It takes the place of the one that was there.
+                    let mut old = std::mem::replace(&mut members[to], new);
+                    old.flush();
+                    writes[to] = true;
+                }
+                8 if writes[who] && writes.iter().filter(|writes| **writes).count() > 1 => {
+                    Pipes::release(member, pipe, End::Write);
+                    writes[who] = false;
+                }
+                9 if len < 2_000 && writes[who] => Pipes::shut(member, pipe, End::Write),
+                _ => {}
+            }
+            for member in &mut members {
+                member.flush_visible();
+            }
+            for woken in near.0.borrow_mut().woken() {
+                let mut members = members.iter_mut();
+                if let Some(member) = members.find(|m| m.channel().1 == woken) {
+                    member.woken();
+                }
+            }
+            for (member, writes) in members.iter_mut().zip(writes) {
+                if writes {
+                    let known = member.look_at(pipe, End::Write);
+                    let mut now = near.0.borrow_mut().state(pipe);
+                    // What went ahead to a reader leaves room, and nobody is told.
+                    prop_assert!(known.room <= now.room && now.room - known.room <= 1024);
+                    now.room = known.room;
+                    prop_assert_eq!(known, now);
+                }
+            }
+        }
+    }
+}
+
 /// A child that borrowed the process and got its own leaves nothing of what it was told to the parent.
 #[test]
 fn what_a_borrower_was_told() {

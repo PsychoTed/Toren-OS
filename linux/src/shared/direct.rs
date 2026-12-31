@@ -196,6 +196,11 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
     }
 
     #[cfg(test)]
+    pub fn state(&mut self, pipe: Pipe) -> crate::PipeState {
+        crate::Pipes::state(&mut self.pipes, pipe)
+    }
+
+    #[cfg(test)]
     pub fn is_direct(&self, pipe: Pipe) -> bool {
         self.direct.get(&pipe).is_some_and(|d| d.bases.is_some())
     }

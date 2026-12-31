@@ -155,9 +155,9 @@ struct Asked {
     changed: BTreeSet<Source>,
     /// One of them is ready now, so it was woken, or will be.
     woken: bool,
-    /// The pipes that it looked at as a reader, and how many more times it is told their state without asking. One that
-    /// it does not wait for any more must not wake it for ever.
-    looked: BTreeMap<Pipe, u8>,
+    /// The ends of pipes that it looked at, and how many more times it is told their state without asking. One that it
+    /// does not wait for any more must not wake it for ever.
+    looked: BTreeMap<(Pipe, End), u8>,
 }
 
 /// Where a call can have changed whether something is ready.
@@ -274,7 +274,7 @@ impl Process {
                 asked.answers.remove(&source);
                 asked.changed.remove(&source);
             }
-            asked.looked.remove(&pipe);
+            asked.looked.retain(|(looked, _), _| *looked != pipe);
         }
     }
 
@@ -541,7 +541,8 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
     pub fn call(&mut self, process: u32, request: &[u8]) -> Result<Vec<u8>, BadRequest> {
         let mut rest = request;
         let mut answer = Vec::new();
-        let mut read = Vec::new();
+        // The ends that it used, or looks at now.
+        let mut used = Vec::new();
         while !rest.is_empty() {
             let pid = u32::take(&mut rest).ok_or(BadRequest)?;
             let call = Call::take(&mut rest).ok_or(BadRequest)?;
@@ -555,8 +556,15 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             self.close_direct_of(process, &call);
             let mut written = None;
             match call {
-                Call::ReadPipe { pipe, .. } => read.push(pipe),
-                Call::WritePipe { pipe, .. } => written = Some(pipe),
+                Call::ReadPipe { pipe, .. } => used.push((pipe, End::Read)),
+                Call::WritePipe { pipe, .. } => {
+                    used.push((pipe, End::Write));
+                    written = Some(pipe);
+                }
+                // It looks at these again and again, and they seldom change.
+                Call::Look(ref ends, ..) => {
+                    used.extend(ends.iter().filter(|(_, end)| *end == End::Write));
+                }
                 _ => {}
             }
             self.answer(process, pid, call, &mut answer)?;
@@ -594,16 +602,16 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             .iter()
             .flatten()
             .filter_map(|(source, _)| match source {
-                Source::PipeChanged(pipe, End::Read, _) => Some(*pipe),
+                Source::PipeChanged(pipe, end, _) => Some((*pipe, *end)),
                 _ => None,
             });
         // It waited to read these.
         let arrived = news.iter().flatten().filter_map(|told| match told {
-            (Source::PipeReadable(pipe), true) => Some(*pipe),
+            (Source::PipeReadable(pipe), true) => Some((*pipe, End::Read)),
             _ => None,
         });
-        let arrived: BTreeSet<Pipe> = arrived.collect();
-        let mut states = self.states(process, changed.chain(read).collect(), &arrived);
+        let arrived: BTreeSet<(Pipe, End)> = arrived.collect();
+        let mut states = self.states(process, changed.chain(used).collect(), &arrived);
         let ahead = self.ahead(process, &mut states);
         let own = self.processes.get_mut(&process);
         let direct = own.map_or_else(Vec::new, |own| core::mem::take(&mut own.offered));
@@ -618,39 +626,43 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
         Ok(answer)
     }
 
-    /// For [`AnswerEnd::states`]: those of `pipes` that the process looked at, and those that have `arrived`.
+    /// For [`AnswerEnd::states`]: those of `ends` that the process looked at, and those that have `arrived`.
     fn states(
         &mut self,
         process: u32,
-        pipes: BTreeSet<Pipe>,
-        arrived: &BTreeSet<Pipe>,
-    ) -> Vec<(Pipe, PipeState)> {
+        ends: BTreeSet<(Pipe, End)>,
+        arrived: &BTreeSet<(Pipe, End)>,
+    ) -> Vec<((Pipe, End), PipeState)> {
         let Some(own) = self.processes.get_mut(&process) else {
             return Vec::new();
         };
         let mut states = Vec::new();
-        for pipe in pipes.union(arrived).copied() {
-            let held = own.holds.get(&Hold::End(pipe, End::Read)).copied();
+        for (pipe, end) in ends.union(arrived).copied() {
+            let held = own.holds.get(&Hold::End(pipe, end)).copied();
             let Some(asked) = own.asked.as_mut() else {
                 break;
             };
-            match asked.looked.get_mut(&pipe) {
-                _ if arrived.contains(&pipe) => {}
+            match asked.looked.get_mut(&(pipe, end)) {
+                _ if arrived.contains(&(pipe, end)) => {}
                 Some(left) if *left > 0 && held.is_some() => *left = left.saturating_sub(1),
                 Some(_) => {
-                    asked.looked.remove(&pipe);
+                    asked.looked.remove(&(pipe, end));
                     continue;
                 }
                 None => continue,
             }
             let state = self.pipes.state(pipe);
-            // Another process could read it, and that is no change for a reader.
-            if state.next.is_some() && !self.pipes.is_read_only_by(pipe, held.unwrap_or(0)) {
+            // Another process could do the same with it, and that is no change for this end.
+            let held = held.unwrap_or(0);
+            let is_shared = match end {
+                End::Read => state.next.is_some() && !self.pipes.is_read_only_by(pipe, held),
+                End::Write => !self.pipes.is_written_only_by(pipe, held),
+            };
+            if is_shared {
                 continue;
             }
-            let source = Source::PipeChanged(pipe, End::Read, state.reader_changes);
-            own.told(source, false);
-            states.push((pipe, state));
+            own.told(Source::PipeChanged(pipe, end, state.changes(end)), false);
+            states.push(((pipe, end), state));
         }
         states
     }
@@ -658,11 +670,16 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
     /// For [`AnswerEnd::ahead`]: a process that waits for a pipe reads it next. The bytes need no room in the pipe any more,
     /// so no writer can tell that the process says only later what it took. Only itself could, if it writes there too:
     /// `epoll` tells of every change.
-    fn ahead(&mut self, process: u32, states: &mut [(Pipe, PipeState)]) -> Vec<(Pipe, Vec<u8>)> {
+    fn ahead(
+        &mut self,
+        process: u32,
+        states: &mut [((Pipe, End), PipeState)],
+    ) -> Vec<(Pipe, Vec<u8>)> {
         let own = self.processes.get(&process);
         let mut room = MAX_AHEAD;
         let mut ahead = Vec::new();
-        for (pipe, state) in states {
+        let to_read = states.iter_mut().filter(|((_, end), _)| *end == End::Read);
+        for ((pipe, _), state) in to_read {
             // No other process reads those.
             let writes = own.is_none_or(|own| own.has(Hold::End(*pipe, End::Write)).is_ok());
             if state.bytes > room || writes {
@@ -1193,10 +1210,8 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                     let state = pipes.state(pipe);
                     state.put(out);
                     own.told(Source::PipeChanged(pipe, end, state.changes(end)), false);
-                    if end == End::Read
-                        && let Some(asked) = &mut own.asked
-                    {
-                        asked.looked.insert(pipe, UNASKED);
+                    if let Some(asked) = &mut own.asked {
+                        asked.looked.insert((pipe, end), UNASKED);
                     }
                 }
                 counters.len().put(out);
@@ -1227,7 +1242,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                     own.add_all(&received.passed);
                     let data = buf.get(..received.bytes).unwrap_or_default();
                     let rest = (received.from, received.rest);
-                    Some((data, received.passed, rest, received.end))
+                    Some((data, received.passed, rest, (received.end, received.named)))
                 });
                 received.put(out);
             }

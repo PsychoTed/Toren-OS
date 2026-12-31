@@ -376,6 +376,8 @@ pub struct Received {
     pub rest: usize,
     /// There was nothing, and there will never be more.
     pub end: bool,
+    /// The pipe names writers now ([`PipeState::named`]).
+    pub named: bool,
 }
 
 /// The host's name for a counter, which `eventfd` makes. One of `timerfd` has a timer, and no value.
@@ -526,6 +528,11 @@ pub trait Pipes {
             counters: counters.iter().map(|c| self.counter(*c)).collect(),
             listeners: listeners.iter().map(|l| self.listener(*l)).collect(),
         }
+    }
+    /// [`Pipes::look`] at one end.
+    fn look_at(&mut self, pipe: Pipe, end: End) -> PipeState {
+        let state = self.look(&[(pipe, end)], &[], &[]).pipes.pop();
+        state.unwrap_or_else(|| self.state(pipe))
     }
     /// `None` when there is nothing yet, 0 bytes when there will never be more. Stops where a write
     /// with open files ends, so that the program gets the files of one write at a time.
