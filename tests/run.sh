@@ -224,6 +224,7 @@ install-virtio           uefi max     2 install_virtio  cases
 driver-vm                uefi max,+svm,+npt 2 driver_vm     release
 driver-vm-usb            bios max,+svm,+npt 2 driver_vm_usb release
 driver-vm-restart        bios max,+svm,+npt 2 driver_vm_restart cases
+driver-vm-restart-hub    bios max,+svm,+npt 2 driver_vm_restart cases
 driver-vm-restart-pci-iommu-intel bios max,+svm,+npt 2 driver_vm_restart cases
 driver-vm-pci-iommu-intel bios max,+svm,+npt 2 driver_vm_pci release
 driver-vm-pci-iommu-amd  uefi max,+svm,+npt 2 driver_vm_pci release
@@ -712,13 +713,14 @@ run_case_once() {
             -device usb-mouse,bus=xhci.0,port=1.3.3 -device usb-mouse,bus=xhci.0,port=1.3.4
             -device usb-mouse,bus=xhci.0,port=1.3.5 -device usb-mouse,bus=xhci.0,port=1.3.6
             -device usb-mouse,bus=xhci.0,port=1.3.7)
-    elif [[ "$name" = @(usb-net|driver-vm-usb|driver-vm-restart) ]]; then
+    elif [[ "$name" = @(usb-net|driver-vm-usb|driver-vm-restart|driver-vm-restart-hub) ]]; then
         # QEMU's own network behind the adapter, which nothing outside sees, with a web server on three ports: HTTP,
         # and HTTPS with a certificate from the authority that TEST_FETCH trusts and from another.
         local web="guestfwd=tcp:10.0.2.100" answer="cmd:python3 -I tests/http_answer.py"
         devices=(-device qemu-xhci,id=xhci
             -netdev "user,id=net0,restrict=on,$web:80-$answer,$web:443-$answer p256,$web:444-$answer rsa"
             -device usb-net,id=adapter,netdev=net0,bus=xhci.0)
+        [[ "$name" = *-hub ]] && devices=("${devices[@]:0:2}" -device usb-hub,bus=xhci.0,port=1 "${devices[@]:2}") && devices[-1]+=,port=1.2
     elif [[ "$name" = driver-vm-@(*-sound|sound)-* ]]; then
         # A sound controller in the chipset's chip, as in real computers. QEMU looks at its clock often enough for 512 frames.
         devices=(-nic none -device ich9-intel-hda,addr=0x1f.6 -device hda-output,audiodev=ears
