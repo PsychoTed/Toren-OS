@@ -260,11 +260,12 @@ impl Shell {
 
     /// `update [code]`: as `install`, in the "Update Toren OS" boot, where the same installer
     /// replaces only the system. In an ordinary boot it installs the update file on a USB stick
-    /// (`updater`, ADR-0058 step 3). Refused in the install boot, so that typing it there never
+    /// (`updater`, ADR-0058 step 3), or with `check` asks whether there is a newer version. Refused in the install boot, so that typing it there never
     /// leads to a code that erases the disk.
     pub(super) fn update(&mut self, args: &str) {
         match self.boot {
             Boot::Update => self.run_installer(args),
+            Boot::Normal if args.trim() == "check" => self.update_check(),
             Boot::Normal => self.update_from_file(),
             Boot::Install => {
                 let text = self.t(Msg::UpdateElsewhere);

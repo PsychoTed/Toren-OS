@@ -8,7 +8,7 @@ extern crate alloc;
 
 mod response;
 
-pub use response::{Response, Server, get};
+pub use response::{Response, Server, get, get_moved};
 
 use alloc::boxed::Box;
 use alloc::vec;

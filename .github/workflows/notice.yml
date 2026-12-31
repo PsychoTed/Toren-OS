@@ -1,0 +1,105 @@
+# Signs the notice that says which version of Toren OS is the latest (ADR-0058, section 8), every day, and puts it on the
+# release `latest`. Toren believes it for 7 days. The notice key can sign nothing else: no update, and nothing that Toren
+# would install. It is the secret TOREN_NOTICE_KEY of the environment `notice`, which only `main` may use
+# (tools/sign-update/README.md). Without the key, or before there is a release with an update file, this does nothing.
+name: notice
+
+on:
+  schedule:
+    # Not at a full hour, when GitHub is late or leaves runs out.
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: notice
+  cancel-in-progress: false
+
+jobs:
+  # Without the key, so that no build script of a library runs beside it.
+  build:
+    if: github.repository == 'PsychoTed/Toren-OS' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Rust (per rust-toolchain.toml)
+        run: rustup show
+      - name: Build the signing tool
+        run: |
+          set -eu
+          cargo build --locked --release --manifest-path tools/sign-update/Cargo.toml
+          mkdir tool tool/notice-keys
+          cp tools/sign-update/target/release/sign-update user/updater/keys/toren.pub tool/
+          find user/updater/notice-keys -name '*.pub' -exec cp -t tool/notice-keys {} +
+      - uses: actions/upload-artifact@v6
+        with:
+          name: sign-update
+          path: tool
+          retention-days: 1
+
+  sign:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: notice
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: sign-update
+          path: tool
+      - name: Fetch the signed heads of the released update files
+        # The first 36 KiB hold the version and the signatures. Drafts are not released, and neither are other files.
+        run: |
+          set -euo pipefail
+          mkdir heads
+          gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
+            --jq '.[] | select(.draft | not) | select(.tag_name | test("^v[0-9]+(\\.[0-9]+)*$"))
+                  | .assets[] | select(.name == "toren-x86_64.update") | .browser_download_url' > urls
+          n=0
+          while read -r url; do
+            n=$((n + 1))
+            curl --fail --silent --show-error --location --proto '=https' --retry 3 --range 0-36863 --max-filesize 36864 --output "heads/$n" "$url"
+          done < urls
+          echo "$n release(s) with an update file"
+      - name: Sign
+        id: sign
+        env:
+          TOREN_NOTICE_KEY: ${{ secrets.TOREN_NOTICE_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOREN_NOTICE_KEY" ]; then
+            echo "::notice::There is no notice key yet, so nothing is signed."; exit 0
+          fi
+          if [ -z "$(ls heads)" ]; then
+            echo "::notice::No release has an update file yet, so nothing is signed."; exit 0
+          fi
+          chmod +x tool/sign-update
+          tool/sign-update sign-notice tool/toren.pub toren-x86_64.notice heads/*
+          echo "signed=yes" >> "$GITHUB_OUTPUT"
+      - name: Check it with the public keys in the source
+        if: steps.sign.outputs.signed == 'yes'
+        run: |
+          set -eu
+          for key in tool/notice-keys/*.pub; do
+            if tool/sign-update check-notice "$key" toren-x86_64.notice; then exit 0; fi
+          done
+          echo "::error::No version of Toren OS on main trusts the key TOREN_NOTICE_KEY"; exit 1
+      - name: Publish
+        if: steps.sign.outputs.signed == 'yes'
+        run: |
+          set -eu
+          gh release view latest > /dev/null 2>&1 || gh release create latest --prerelease --target "$GITHUB_SHA" \
+            --title "Which version is the latest" \
+            --notes "For running Toren OS systems: a small file, signed every day, that names the latest version. There is nothing to download here for people."
+          gh release upload latest toren-x86_64.notice --clobber

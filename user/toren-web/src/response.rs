@@ -6,7 +6,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use libtoren::Endpoint;
 use toren_net::protocol as np;
-use toren_net::web::Page;
+use toren_net::web::{Page, page};
 use toren_net::why;
 
 /// The status line and the headers together.
@@ -50,6 +50,49 @@ pub fn get(
     question += "\r\n";
     stream.send(question.as_bytes())?;
     collect(most, || stream.receive())
+}
+
+/// How many times a server may send us on.
+const MOVES: usize = 3;
+
+/// As [`get`], but goes on to where the server says that the page is, if `may` allows that place. An encrypted page is
+/// never followed to one that is not.
+pub fn get_moved(
+    service: Endpoint,
+    address: &str,
+    may: fn(&Page<'_>) -> bool,
+    most: usize,
+) -> Result<Response, u32> {
+    let mut address = String::from(address);
+    for _ in 0..=MOVES {
+        let page = page(&address).ok_or(np::ERR_ADDRESS)?;
+        let answer = get(service, &page, None, most)?;
+        match next(&page, &answer, may)? {
+            Some(moved) => address = moved,
+            None => return Ok(answer),
+        }
+    }
+    Err(why::ANSWER)
+}
+
+/// Where to go on from `page`, if `answer` says that it is elsewhere.
+fn next(
+    from: &Page<'_>,
+    answer: &Response,
+    may: fn(&Page<'_>) -> bool,
+) -> Result<Option<String>, u32> {
+    if !is_moved(answer.status) {
+        return Ok(None);
+    }
+    let to = answer.header("location").ok_or(why::ANSWER)?;
+    // Only a whole address, or `page` would take its first folder for a server.
+    let place = page(to).filter(|_| to.contains("://"));
+    let place = place.filter(|to| (to.is_secure || !from.is_secure) && may(to));
+    place.map(|_| Some(to.into())).ok_or(why::ANSWER)
+}
+
+fn is_moved(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
 }
 
 /// Several files of one server, one after the other over the same connection.
@@ -164,6 +207,11 @@ fn pass_on<E>(
 /// `more` gives the next bytes, none at the end.
 fn collect(most: usize, mut more: impl FnMut() -> Result<Vec<u8>, u32>) -> Result<Response, u32> {
     let (head, status, length, mut body) = read_head(&mut more)?;
+    // What it shows to people beside the new address is nothing to wait for.
+    if is_moved(status) {
+        body.clear();
+        return Ok(Response { status, head, body });
+    }
     // A server that has said how much it sends does not have to say that it is done.
     while length.is_none_or(|length| body.len() < length) {
         if length.unwrap_or(body.len()) > most {
@@ -211,7 +259,7 @@ fn read_head(more: &mut impl FnMut() -> Result<Vec<u8>, u32>) -> Result<Head, u3
 }
 
 /// The status, and the length of the content if the server says it. `None` for what is not HTTP, and for a content in
-/// chunks, which nobody may send to a question in version 1.0.
+/// chunks, which nobody may send to a question in version 1.0. GitHub does when it sends us on, where the content is not read.
 fn head(bytes: &[u8]) -> Option<(u16, Option<usize>)> {
     let mut lines = core::str::from_utf8(bytes).ok()?.split("\r\n");
     let (version, rest) = lines.next()?.split_once(' ')?;
@@ -219,6 +267,7 @@ fn head(bytes: &[u8]) -> Option<(u16, Option<usize>)> {
     if !version.starts_with("HTTP/1.") || !status.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
+    let status = status.parse().ok()?;
     let mut length = None;
     for line in lines {
         let (name, value) = line.split_once(':')?;
@@ -227,11 +276,11 @@ fn head(bytes: &[u8]) -> Option<(u16, Option<usize>)> {
             if length.replace(value).is_some_and(|other| other != value) {
                 return None;
             }
-        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+        } else if name.eq_ignore_ascii_case("transfer-encoding") && !is_moved(status) {
             return None;
         }
     }
-    Some((status.parse().ok()?, length))
+    Some((status, length))
 }
 
 #[cfg(test)]
@@ -274,6 +323,43 @@ mod tests {
         assert_eq!(answer.header("date"), Some("Thu, 24 Dec 2026 10:30:42 GMT"));
         assert_eq!(answer.header("A"), Some("b"));
         assert_eq!(answer.header("C"), None);
+    }
+
+    #[test]
+    fn a_moved_page() {
+        let from = page("https://a.example/x").unwrap();
+        let may = |to: &Page<'_>| to.host.ends_with(".example");
+        let next = |status: u16, to: &str| {
+            let text = format!(
+                "HTTP/1.1 {status} x\r\nTransfer-Encoding: chunked\r\n{to}\r\n\r\n9\r\nsome text"
+            );
+            next(&from, &answer(&text, 1000, 0)?, may)
+        };
+        let there = "https://b.example/y?z=1";
+        for status in [301, 302, 303, 307, 308] {
+            assert_eq!(
+                next(status, &format!("Location: {there}")),
+                Ok(Some(there.into()))
+            );
+        }
+        for to in [
+            "A: b",
+            "Location: /y",
+            "Location: b.example/y",
+            "Location: http://b.example/y",
+            "Location: https://b.example.com/y",
+            "Location: https://user@b.example/y",
+        ] {
+            assert_eq!(next(302, to), Err(why::ANSWER), "{to}");
+        }
+        // Only when it is moved are chunks passed over.
+        assert_eq!(next(200, "A: b"), Err(why::ANSWER));
+        let here = answer(
+            "HTTP/1.1 200 OK\r\nLocation: https://b.example\r\n\r\n",
+            99,
+            9,
+        );
+        assert_eq!(super::next(&from, &here.unwrap(), may), Ok(None));
     }
 
     #[test]
