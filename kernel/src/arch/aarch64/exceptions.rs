@@ -259,15 +259,17 @@ extern "C" fn user_sync(f: &mut Frame) {
     const SVC: u64 = 0x15;
     let class = f.esr >> 26 & 0x3f;
     if class == SVC {
+        let given_up = crate::process::given_up_here();
         // SAFETY: interrupts and SError on during the call, as on x86_64: it may take
         // time and be scheduled away. The frame is on this thread's own stack.
         unsafe { asm!("msr daifclr, #7", options(nostack, preserves_flags)) };
+        crate::testhook::moved();
         crate::process::check_killed();
         // The number is in x8 and the arguments in x0-x5; status and value go back in x0
         // and x1. The return address needs no check: an address outside the user half is
         // an instruction abort in EL0.
         let [a, b, c, d, e, g, ..] = f.x;
-        (f.x[0], f.x[1]) = crate::syscall::dispatch(f.x[8], [a, b, c, d, e, g]);
+        (f.x[0], f.x[1]) = crate::syscall::dispatch(f.x[8], [a, b, c, d, e, g], given_up);
         crate::process::check_killed();
         // SAFETY: masks this CPU's interrupts until `eret`.
         unsafe { asm!("msr daifset, #0xf", options(nostack, preserves_flags)) };

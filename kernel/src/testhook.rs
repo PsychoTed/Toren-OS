@@ -27,6 +27,11 @@ pub enum Point {
 #[inline(always)]
 pub fn pause(_: Point) {}
 
+/// Inside a system call: the thread may move to another CPU here, if interrupts are on.
+#[cfg(not(feature = "selftest"))]
+#[inline(always)]
+pub fn moved() {}
+
 #[cfg(feature = "selftest")]
 pub use imp::*;
 
@@ -79,5 +84,34 @@ mod imp {
     /// Let a paused thread go on, or disarm one that never got there.
     pub fn release() {
         STATE.store(IDLE, Ordering::Release);
+    }
+
+    /// The process whose thread `moved` moves (0 = none), the mask that it leaves behind, and how often it has moved one.
+    static MOVES: AtomicU64 = AtomicU64::new(0);
+    static BEHIND: AtomicU64 = AtomicU64::new(0);
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+
+    /// From now on the threads of `process` move to another CPU wherever `moved` lets them, and a program that has given
+    /// up `mask` takes over the one that they leave. 0 for none. Returns how often it has happened since the last time.
+    pub fn move_threads(process: u64, mask: u64) -> u64 {
+        MOVES.store(0, Ordering::SeqCst);
+        BEHIND.store(mask, Ordering::SeqCst);
+        let count = COUNT.swap(0, Ordering::SeqCst);
+        MOVES.store(process, Ordering::SeqCst);
+        count
+    }
+
+    /// Inside a system call: the thread may move to another CPU here, if interrupts are on.
+    pub fn moved() {
+        let process = MOVES.load(Ordering::SeqCst);
+        if process == 0 || !crate::arch::interrupts_enabled() || crate::sched::current_process().is_none_or(|p| p.id != process) {
+            return;
+        }
+        let from = crate::arch::cpu_index();
+        crate::sched::stay_on(from);
+        crate::process::test_given_up(from, BEHIND.load(Ordering::SeqCst));
+        crate::sched::stay_on((from + 1) % crate::arch::smp::online_count());
+        crate::sched::roam();
+        COUNT.fetch_add(1, Ordering::SeqCst);
     }
 }

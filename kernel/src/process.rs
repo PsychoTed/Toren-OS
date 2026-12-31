@@ -187,11 +187,19 @@ pub fn set_current_redirect(cpu: usize, p: &Process) {
 static CURRENT_GIVEN_UP: [AtomicU64; crate::sync::MAX_CPUS] =
     [const { AtomicU64::new(0) }; crate::sync::MAX_CPUS];
 
-/// The given-up mask of the process running on this CPU, for `syscall::dispatch`. Interrupts are off.
+/// The given-up mask of the process running on this CPU, for `syscall::dispatch`. The caller has interrupts off, and
+/// has not had them on since the program's call: otherwise the thread can move between the two steps here, and gets the
+/// mask of whatever runs on the CPU that it left (DOS-341).
 pub fn given_up_here() -> u64 {
-    CURRENT_GIVEN_UP
-        .get(crate::arch::cpu_index())
-        .map_or(0, |slot| slot.load(Ordering::Relaxed))
+    let cpu = crate::arch::cpu_index();
+    crate::testhook::moved();
+    CURRENT_GIVEN_UP.get(cpu).map_or(0, |slot| slot.load(Ordering::Relaxed))
+}
+
+/// Self-test: as if a program that has given up `mask` ran on `cpu` now. The scheduler puts the next one's there.
+#[cfg(feature = "selftest")]
+pub fn test_given_up(cpu: usize, mask: u64) {
+    CURRENT_GIVEN_UP[cpu].store(mask, Ordering::Relaxed);
 }
 
 /// `give_up_syscalls(mask)`: the running process gives up every call whose bit is set, for good and for

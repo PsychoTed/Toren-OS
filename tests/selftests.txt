@@ -32,6 +32,7 @@ frame_ownership
 frame_promise
 frames
 fsgsbase
+given_up_moves
 guard_pages
 heap
 heap_grow_fault

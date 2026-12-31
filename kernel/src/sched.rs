@@ -923,8 +923,14 @@ pub fn exit() -> ! {
     unreachable!("dead thread ran again")
 }
 
+/// Self-test: the current thread runs on any CPU again.
+#[cfg(feature = "selftest")]
+pub fn roam() {
+    with(|s, c| s.at(c[arch::cpu_index()].current).pinned = None);
+}
+
 /// From now on the current thread runs on `cpu` alone, which has to be on. It runs there when this returns.
-#[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+#[cfg(any(feature = "selftest", all(feature = "hypervisor", target_arch = "x86_64")))]
 pub fn stay_on(cpu: usize) {
     with(|s, c| {
         let current = c[arch::cpu_index()].current;
