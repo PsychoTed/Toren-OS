@@ -220,10 +220,10 @@ impl Drop for AppSender {
 }
 
 /// For a driver of a device that can be a network adapter: it may offer a
-/// link. Starts the service if nobody has; `None` when there is none, as on
-/// the install boot.
+/// link. Starts the service if nobody has; `None` when there is none, as in a
+/// boot that installs with commands.
 pub fn driver_grant(driver: Driver) -> Option<Grant<'static>> {
-    if crate::fs::install_boot() {
+    if crate::fs::offline_boot() {
         return None;
     }
     start();

@@ -195,9 +195,9 @@ pub(super) fn start(module: &'static Module) -> Result<Arc<Process>, StartError>
         let mut budget = RestartBudget::default();
         let (mut current, mut receiver, mut started) = (original, receiver, started);
         let (mut importer, mut windows, mut installed) = (importer, windows, installed);
-        // Started when an app first asks for it, since few need it.
-        let mut library = None;
         loop {
+            // It fetches what was chosen when Toren was installed, whether or not anybody opens its window.
+            let mut library = app_library::start();
             serve(&table, receiver, &mut admission, importer.as_ref(), &mut library, windows.as_ref(), &|| {
                 current.status().is_some()
             });
@@ -531,7 +531,7 @@ pub(super) fn start_app(
     record: Option<&ChildRecordRef>,
 ) -> Result<(Arc<Process>, [u64; 2]), StartError> {
     let mut grants = alloc::vec::Vec::new();
-    grants.try_reserve_exact(gui.len() + 11).map_err(|_| StartError::NoMemory)?;
+    grants.try_reserve_exact(gui.len() + 13).map_err(|_| StartError::NoMemory)?;
     grants.extend(gui.iter().map(|g| Grant { name: g.name, object: g.object.clone(), rights: g.rights, under: g.under, flags: g.flags }));
     grants.extend(font_grants());
     if requested & GRANT_SETTINGS_READ != 0 {
@@ -547,6 +547,12 @@ pub(super) fn start_app(
     grants.extend(logs.as_ref().map(Worker::app_grant));
     let setup = if requested & GRANT_SETUP != 0 { start_setup() } else { None };
     grants.extend(setup.as_ref().map(Worker::app_grant));
+    if setup.is_some() {
+        grants.push(SystemInfoCap::devices().map(info_grant).ok_or(StartError::NoMemory)?);
+    }
+    // The window that installs asks which network to join too.
+    #[cfg(all(target_arch = "x86_64", feature = "hypervisor"))]
+    grants.extend(setup.as_ref().and_then(|_| crate::virtual_guest::host::wifi_grant()));
     let network = if requested & GRANT_NETWORK != 0 { crate::net::app_grant(requested & NETWORK_OFF != 0) } else { None };
     grants.extend(network.as_ref().map(crate::net::AppSender::grant));
     #[cfg(all(target_arch = "x86_64", feature = "hypervisor"))]
@@ -818,8 +824,9 @@ pub(crate) fn test() -> bool {
             )
         };
         let (usage, totals, logs) = (limited(usage_grant()?)?, limited(totals_grant()?)?, limited(logs_grant()?)?);
-        if !(usage && totals && logs) {
-            crate::test::line(format_args!("session_launcher system info usage={usage} totals={totals} logs={logs}"));
+        let devices = limited(info_grant(SystemInfoCap::devices()?))?;
+        if !(usage && totals && logs && devices) {
+            crate::test::line(format_args!("session_launcher system info usage={usage} totals={totals} logs={logs} devices={devices}"));
         }
         // The window's shell gets the file service, as the screen's does.
         crate::fs::start().ok()?;
@@ -982,7 +989,7 @@ pub(crate) fn test() -> bool {
             crate::test::line(format_args!("session_launcher process handle watch={watch} ended={ended}"));
         }
         let crashes = test_crash_reports();
-        Some(rate_limit && parsed && usage && totals && restricted && dead && isolated && reaped && watch && ended && crashes)
+        Some(rate_limit && parsed && usage && totals && devices && restricted && dead && isolated && reaped && watch && ended && crashes)
     };
     let errors = start_status(StartError::NoMemory) == syscall::NO_MEMORY
         && start_status(StartError::Elf(crate::elf::ElfError::BadMagic))

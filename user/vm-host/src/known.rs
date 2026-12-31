@@ -3,10 +3,10 @@
 //! `../../wifi-protocol.rs` writes it, the one used last first.
 
 use super::login::wipe;
-use super::wifi_protocol::{JOIN_MAX, LIST_MAX, REMEMBERED_MAX, is_join, name};
+use super::wifi_protocol::{JOIN_MAX, KNOWN_MARK, LIST_MAX, REMEMBERED_MAX, is_join, name};
 
 pub const FILE_MAX: usize = MARK.len() + REMEMBERED_MAX * JOIN_MAX;
-const MARK: &[u8] = b"wifi1\n";
+const MARK: &[u8] = KNOWN_MARK;
 
 /// The passwords are here only for as long as something is looked up or changed.
 pub struct Known {

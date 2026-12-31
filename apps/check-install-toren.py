@@ -5,7 +5,8 @@
 The boot entry "Install Toren OS" of the ISO is started as it is; only which entry is the first choice is changed, in a copy of
 the ISO. The disk is laid out as Windows leaves it when its partition was made smaller (`tests/gpt_disk.py windows-room`).
 
-1. The window is there by itself, and shows the disk with what is on it. Swedish is chosen, and changes its texts.
+1. The window is there by itself, says that a network cable is connected, and shows the disk with what is on it. Swedish
+   is chosen, and changes its texts.
 2. Toren gets 3 of the 5 free GiB, and the rest becomes a partition that Windows can use too. The disk is encrypted: the 24
    words are read in the window and four of them typed back.
 3. Until the button with the code is pressed not one byte of the disk has changed. Afterwards every byte outside the new
@@ -15,6 +16,8 @@ the ISO. The disk is laid out as Windows leaves it when its partition was made s
 4. The button on the last page restarts the computer, with the ISO already taken out.
 5. The disk starts alone and is unlocked with the password. It has the language, keyboard and time zone that were chosen, and the shared partition
    is an exFAT that Linux' own `fsck.exfat` finds nothing wrong with, if it is there.
+6. Its desktop asks the server for the web browser that was chosen, by itself. The server is this script, as for
+   check-library.py: the ISO has `packages/test-service`.
 
 Usage: check-install-toren.py ISO [PICTURES]
 """
@@ -25,22 +28,29 @@ import subprocess
 import sys
 import tempfile
 import time
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Thread
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT / "apps"), str(ROOT / "tests")]
 import gpt_disk  # noqa: E402
 import install_beside as beside  # noqa: E402
 from install_by_hand import PROMPT, virtio  # noqa: E402
+from own_network import SERVER, in_own_network  # noqa: E402
 from toren_qemu import Toren  # noqa: E402
 
 APP = "install-toren"
+ADAPTER = ["-device", "qemu-xhci,id=xhci", "-netdev", "user,id=net0", "-device", "usb-net,netdev=net0,bus=xhci.0"]
 ENTRY = "Install Toren OS"
 SIZE = 3
 # Bytes in the bundle of apps (the one with Wine has 600 MB), and the computer's memory. Copying it took longer than the
 # desktop waited for the window, from four times the bundle's size in free memory on.
 BUNDLE = 300 << 20
 MEMORY = "2G"
+# QEMU presses the keys of a US keyboard, and the installed Toren has the Swedish one, where "-" is on the key of "/".
+DESKTOP = "session --desktop gui-control-server".replace("-", "/")
 NO_APPS = "not all apps that come with Toren are installed"
 # The free places of the table, in the order in which they are used.
 SHARED, ESP, TOREN, SLOT_A, SLOT_B = 4, 6, 7, 8, 9
@@ -104,8 +114,15 @@ class Window(Toren):
         (self.pictures / f"{name}.ppm").write_bytes(b"P6 %d %d 255\n" % (width, height) + pixels)
 
 
-def install(iso, disk, before, pictures):
-    with Window(str(iso), memory=MEMORY, devices=virtio(disk) + ["-boot", "d"]) as pc:
+def cable(pc):
+    """Through the driver VM, as an adapter on a real computer."""
+    pc.says("En nätverkskabel är ansluten.", 120)
+
+
+def install(iso, disk, before, pictures, network=cable, devices=ADAPTER, apps=True):
+    """`network` does what there is to do on the page about it. `apps`: the ISO has the large
+    bundle. Returns everything that the computer wrote."""
+    with Window(str(iso), memory=MEMORY, devices=virtio(disk) + devices + ["-boot", "d"]) as pc:
         pc.pictures, pc.app = pictures, APP
         pc.placed(pc.says("Language and place", 120))
         pc.home()
@@ -117,23 +134,40 @@ def install(iso, disk, before, pictures):
         pc.says("Tidszon: Stockholm")
         pc.keep("1-place")
         pc.press("Nästa")
+        pc.says("Toren går att installera utan nätverk.")
+        network(pc)
+        pc.keep("2-network")
+        pc.press("Nästa")
+        nodes = pc.says("Vad Toren kan göra med den här datorn i dag.")
+        expected = [("Grafik", "Visar bilden, ingen 3D än"), ("Diskar, Virtio", "Fungerar")]
+        if any("xhci" in option for option in devices):
+            expected.append(("USB", "Fungerar"))
+        for start, end in expected:
+            if not any(n.role == "ListItem" and n.name.startswith(start) and n.name.endswith(end) for n in nodes):
+                raise SystemExit(f"FAIL the devices do not say {start} … {end}: {nodes}")
+        pc.keep("3-devices")
+        pc.press("Nästa")
         nodes = pc.says("Bredvid det som finns")
         if not any(n.role == "ListItem" and "Windows" in n.name for n in nodes):
             raise SystemExit(f"FAIL the disk is not shown with Windows: {nodes}")
-        pc.keep("2-disk")
+        pc.keep("4-disk")
         pc.press("Nästa")
         pc.says("GiB till Toren")
         pc.write(str(SIZE))
         pc.press("Gör resten till en partition", "CheckBox")
         pc.says("SHARED")
-        pc.keep("3-size")
+        pc.keep("5-size")
+        pc.press("Nästa")
+        pc.says("Proton")
+        pc.press("Webbläsare", "CheckBox")
+        pc.keep("6-programs")
         pc.press("Nästa")
         pc.says("Lösenord: ")
         pc.write("test")
         pc.key("ret")
         pc.write("test")
         pc.press("Använd det fast det är kort", "CheckBox")
-        pc.keep("4-password")
+        pc.keep("7-password")
         pc.press("Nästa")
         nodes = pc.says("24. ")
         words = dict(m.groups() for n in nodes if (m := re.fullmatch(r"(\d+)\. ([a-z]+)", n.name)))
@@ -154,27 +188,28 @@ def install(iso, disk, before, pictures):
             raise SystemExit(f"FAIL it says that something is erased: {erased}")
         pc.write(code.lower())
         pc.says("Kod: " + code.lower())
-        pc.keep("6-check")
+        pc.keep("9-check")
         if not beside.same(disk, before):
             raise SystemExit("FAIL the disk changed before the button was pressed")
         print("ok: nothing is written before the last button", flush=True)
         pc.press("Installera")
         pc.says("Stäng inte av datorn")
-        pc.keep("7-works")
+        pc.keep("10-works")
         started = time.monotonic()
         nodes = pc.wait(lambda nodes: any(n.name in ("Toren är installerat", "Installationen blev inte klar")
                                           for n in nodes), 900)
         if not any(n.name == "Toren är installerat" for n in nodes):
             raise SystemExit(f"FAIL {nodes}")
-        if not any(NO_APPS in n.name for n in nodes):
+        if apps and not any(NO_APPS in n.name for n in nodes):
             raise SystemExit(f"FAIL it does not say that an app is missing: {nodes}")
-        pc.keep("8-done")
+        pc.keep("11-done")
         print(f"ok: installed in {time.monotonic() - started:.0f} s", flush=True)
         pc.qmp("eject", {"device": "ide2-cd0", "force": True})
         pc.press("Starta om")
         if pc.qemu.wait(60) != 0:
             raise SystemExit("FAIL the computer did not restart")
         print("ok: it restarts though the stick is out", flush=True)
+        return bytes(pc.transcript)
 
 
 def check_disk(disk, before):
@@ -204,8 +239,38 @@ def check_disk(disk, before):
     print("ok: only the new partitions and the table changed", flush=True)
 
 
-def main():
-    iso, pictures = Path(sys.argv[1]).resolve(), Path(sys.argv[2]) if len(sys.argv) > 2 else None
+class Flathub(SimpleHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    asked = []
+
+    def do_GET(self):
+        self.asked.append(self.path)
+        super().do_GET()
+
+    def log_message(self, *_):
+        pass
+
+
+def tail(pc):
+    """The last that it wrote, without what the desktop measures each second."""
+    lines = pc.text().decode(errors="replace").splitlines()
+    return "\n".join(line for line in lines if line and not line.startswith("gui-usage: "))[-4000:]
+
+
+def is_asked_for(pc):
+    """The desktop asks for the list of apps, which nobody has opened a window for."""
+    deadline = time.monotonic() + 120
+    while not any("/summaries/" in path for path in Flathub.asked):
+        if time.monotonic() > deadline:
+            raise SystemExit(f"FAIL the web browser is not asked for: {Flathub.asked}\n{tail(pc)}")
+        time.sleep(0.5)
+    print("ok: the program that was chosen is asked for", flush=True)
+
+
+def check(iso, pictures=None):
+    iso, pictures = Path(iso).resolve(), pictures and Path(pictures)
+    server = ThreadingHTTPServer((SERVER, 80), partial(Flathub, directory=ROOT / "user/toren-flatpak/tests"))
+    Thread(target=server.serve_forever, daemon=True).start()
     with tempfile.TemporaryDirectory(prefix="install-toren-") as folder:
         out = Path(folder)
         disk, before, copy = out / "disk.raw", out / "before.raw", out / "install.iso"
@@ -218,15 +283,16 @@ def main():
         check_disk(disk, before)
         # As much memory as it was installed with: checking the password takes a part of that.
         qemu = ["qemu-system-x86_64", "-M", "q35", "-cpu", "max", "-m", MEMORY, "-smp", "2"]
-        with beside.Machine(out, "disk", qemu, virtio(disk)) as pc:
+        with beside.Machine(out, "disk", qemu, virtio(disk) + ADAPTER + ["-device", "VGA"]) as pc:
             pc.unlock()
             for key, value in (("locale.language", b"sv"), ("input.keymap", b"se"), ("locale.timezone", b"Europe/Stockholm")):
                 pc.type(f"settings get {key}")
                 pc.wait(rb"\n" + value + rb"\n")
                 pc.wait(PROMPT)
-            pc.shut_down()
-    print("ok: the disk starts alone, and has the language, the keyboard and the time zone")
+            print("ok: the disk starts alone, and has the language, the keyboard and the time zone", flush=True)
+            pc.type(DESKTOP)
+            is_asked_for(pc)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(in_own_network(check))

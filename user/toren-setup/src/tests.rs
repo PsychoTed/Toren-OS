@@ -73,6 +73,8 @@ fn order() -> Order {
         language: "sv".into(),
         keyboard: "se".into(),
         zone: "Europe/Stockholm".into(),
+        network: Zeroizing::new(b"\x04home\x08password".to_vec()),
+        programs: GAMES | BROWSER,
         code: "K7PQ".into(),
     }
 }
@@ -120,6 +122,11 @@ fn requests_there_and_back() {
         ..order()
     };
     assert!(Request::Start(many).encode().is_err());
+    let long = Order {
+        network: Zeroizing::new(vec![0; NETWORK_MAX + 1]),
+        ..order()
+    };
+    assert!(Request::Start(long).encode().is_err());
     // An area that ends before it begins, and one whose length is not a number.
     for area in [(9, 8), (0, u64::MAX)] {
         let wrong = Order { area, ..order() };

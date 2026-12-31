@@ -43,9 +43,13 @@ def image(root, linux, ramdisk, work, names="driver-vm-"):
              "    kaslr: yes", "    cmdline: lang=en keymap=us"]
     entry += [f"    module_path: boot():/boot/user/{file.name}" for file in sorted(programs.iterdir()) if file.is_file()]
     (tree / "boot/limine/limine.conf").write_text("\n".join(entry) + "\n")
+    pack(tree, iso)
+    return iso
+
+
+def pack(tree, iso):
     subprocess.run(["xorriso", "-as", "mkisofs", "-quiet", "-R", "-r", "-J", "-b", "boot/limine/limine-bios-cd.bin",
                     "-no-emul-boot", "-boot-load-size", "4", "-boot-info-table", str(tree), "-o", str(iso)], check=True)
-    return iso
 
 
 class Desktop(Toren):

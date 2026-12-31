@@ -22,10 +22,12 @@ pub enum Field {
     Password,
     Again,
     Code,
+    /// The password of a Wi-Fi network.
+    Wifi,
     Word(usize),
 }
 
-const COUNT: usize = 7 + WORDS;
+const COUNT: usize = 8 + WORDS;
 
 impl Field {
     fn place(self) -> usize {
@@ -37,7 +39,8 @@ impl Field {
             Field::Password => 4,
             Field::Again => 5,
             Field::Code => 6,
-            Field::Word(at) => 7 + at.min(WORDS - 1),
+            Field::Wifi => 7,
+            Field::Word(at) => 8 + at.min(WORDS - 1),
         }
     }
 
@@ -46,6 +49,7 @@ impl Field {
         match self {
             // 4 bytes each at most, and 255 bytes in all.
             Field::Password | Field::Again => 63,
+            Field::Wifi => crate::wifi::PASSWORD_MAX,
             Field::Size | Field::Part => 6,
             Field::Name => fat_format::NAME_MAX,
             Field::Word(_) => 8,
@@ -57,6 +61,7 @@ impl Field {
         match self {
             Field::Size | Field::Part => letter.is_ascii_digit(),
             Field::Word(_) => letter.is_alphabetic(),
+            Field::Wifi => matches!(letter, ' '..='~'),
             _ => !letter.is_control(),
         }
     }
@@ -111,7 +116,7 @@ pub fn field<'a>(
 ) -> Element<'a, Msg> {
     let text = fields.get(field);
     let mut shown = match field {
-        Field::Password | Field::Again => "•".repeat(text.chars().count()),
+        Field::Password | Field::Again | Field::Wifi => "•".repeat(text.chars().count()),
         _ => String::from(text),
     };
     let is_typed = typed == Some(field);
