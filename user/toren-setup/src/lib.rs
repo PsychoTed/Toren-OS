@@ -269,8 +269,9 @@ pub struct Order {
     pub sectors: u64,
     /// In this order, before Toren.
     pub changes: Vec<Change>,
-    /// Toren's part, in what is free after the changes.
-    pub area: Range,
+    /// Toren's part, in what is free after the changes. `None`: only the changes are made, and nothing of what follows but the
+    /// code matters.
+    pub area: Option<Range>,
     /// With the key of the last [`Secrets`], and this password. `None`: not encrypted.
     pub password: Option<Zeroizing<String>>,
     /// Use a network card that is not shielded.
@@ -289,6 +290,8 @@ pub struct Order {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct State {
     pub phase: Phase,
+    /// Only partitions are changed, without Toren ([`Order::area`]).
+    pub only_disk: bool,
     /// Of the phase. 255: not known.
     pub percent: u8,
     /// Why it failed, in English, for the log and for someone who helps. With [`Phase::Done`]: what did not go well.
@@ -430,7 +433,10 @@ impl Order {
         for change in &self.changes {
             change.write(out);
         }
-        write_range(out, self.area);
+        out.flag(self.area.is_some());
+        if let Some(area) = self.area {
+            write_range(out, area);
+        }
         out.flag(self.password.is_some());
         out.text(self.password.as_deref().map_or("", String::as_str));
         out.flag(self.card);
@@ -448,7 +454,10 @@ impl Order {
             table: from.u32()?,
             sectors: from.u64()?,
             changes: read_list(from, CHANGES_MAX, Change::read)?,
-            area: read_range(from)?,
+            area: match from.flag()? {
+                true => Some(read_range(from)?),
+                false => None,
+            },
             password: {
                 let encrypted = from.flag()?;
                 let password = Zeroizing::new(from.text()?);
@@ -644,6 +653,7 @@ impl State {
     pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>, DecodeError> {
         message(STATE, |out| {
             out.u8(self.phase as u8);
+            out.flag(self.only_disk);
             out.u8(self.percent);
             out.text(&self.why);
         })
@@ -653,6 +663,7 @@ impl State {
         answer(STATE, bytes, |from| {
             Ok(State {
                 phase: Phase::read(from)?,
+                only_disk: from.flag()?,
                 percent: from.u8()?,
                 why: from.text()?,
             })
