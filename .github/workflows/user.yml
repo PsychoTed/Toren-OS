@@ -120,7 +120,8 @@ jobs:
 
   user:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    # The same steps take between 8 and 15 minutes, depending on the machine that the job gets.
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v6
       - run: rustup component add rustfmt clippy
