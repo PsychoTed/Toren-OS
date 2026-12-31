@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Asks the file service whether an unlock is wanted, and the settings service whether somebody wants less protection
 //! (ADR-0028). Hands the password to the file service (ADR-0064 section 3), which alone can check it, and
-//! says that the desktop works (section 5), from a thread of its own: the check takes seconds, and the desktop must read its
+//! says that the desktop works (section 5). It also asks the disk manager for its plan, and says what was typed for it
+//! (ADR-0078, `toren-ask`). All of this from a thread of its own: the check takes seconds, and the desktop must read its
 //! input meanwhile.
 
 use core::cell::UnsafeCell;
@@ -10,6 +11,7 @@ use libtoren::{
     Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, clock_get, wire::Packet,
 };
 
+use toren_ask::{Question, Verdict};
 use toren_settings::{Changes, Client};
 
 use crate::connections::UNLOCK_READY;
@@ -33,6 +35,7 @@ const ALLOW_NS: u64 = 15_000_000_000;
 const LOOK: u64 = 1;
 const UNLOCK: u64 = 2;
 const RAN: u64 = 3;
+const PLAN: u64 = 4;
 
 /// What the worker found out.
 pub enum Answer {
@@ -50,6 +53,8 @@ pub enum Answer {
     Unlock(Result<(), &'static str>),
     /// The same for less protection.
     Allow(Result<(), &'static str>),
+    /// The same for a plan.
+    Plan(Result<(), &'static str>),
     /// Whether the file service knows now that the desktop works.
     Ran(bool),
 }
@@ -57,13 +62,17 @@ pub enum Answer {
 /// The one request or its answer. It belongs to the desktop's thread while [`Worker::busy`] is
 /// `None`, and to the worker from the signal on `wake` to the one on `UNLOCK_READY`.
 struct Slot {
-    /// `LOOK`, `UNLOCK` or `RAN`.
+    /// `LOOK`, `UNLOCK`, `RAN` or `PLAN`.
     kind: u64,
     message: [u8; HEADER + MAX_PASSWORD],
     /// Of the password.
     len: usize,
     /// What the user allows with it; empty for an unlock.
     changes: Changes,
+    /// The number of the plan that they allow.
+    plan: u32,
+    /// With the answer to `LOOK`: what the disk manager wants to change.
+    asked: Option<Question>,
     answer: Option<Answer>,
 }
 
@@ -79,6 +88,8 @@ static SLOT: Shared = Shared(UnsafeCell::new(Slot {
     message: [0; HEADER + MAX_PASSWORD],
     len: 0,
     changes: Changes::NONE,
+    plan: 0,
+    asked: None,
     answer: None,
 }));
 
@@ -86,6 +97,8 @@ static SLOT: Shared = Shared(UnsafeCell::new(Slot {
 static COMPLETION: AtomicU64 = AtomicU64::new(0);
 /// `settings-desktop`, or 0.
 static SETTINGS: AtomicU64 = AtomicU64::new(0);
+/// `disk-plan`, or 0.
+static PLANS: AtomicU64 = AtomicU64::new(0);
 
 pub struct Worker {
     wake: OwnedHandle,
@@ -94,13 +107,14 @@ pub struct Worker {
 }
 
 impl Worker {
-    /// `files`: the `tfs-unlock` capability. `settings`: `settings-desktop`.
+    /// `files`: the `tfs-unlock` capability. `settings`: `settings-desktop`. `plans`: `disk-plan`.
     pub fn start(
         files: Handle,
-        settings: Option<Handle>,
+        [settings, plans]: [Option<Handle>; 2],
         completion: Notification,
     ) -> Result<Self, Error> {
         SETTINGS.store(settings.map_or(0, |s| s.raw().into()), Ordering::Release);
+        PLANS.store(plans.map_or(0, |p| p.raw().into()), Ordering::Release);
         let wake = Notification::create()?;
         COMPLETION.store(completion.0.raw().into(), Ordering::Release);
         let arg = u64::from(files.raw()) | (u64::from(wake.handle().raw()) << 32);
@@ -134,12 +148,12 @@ impl Worker {
     }
 
     pub fn look(&mut self) -> Result<(), Error> {
-        self.submit(LOOK, &[], Changes::NONE)
+        self.submit(LOOK, &[], Changes::NONE, 0)
     }
 
     /// Say that the desktop has run for a while.
     pub fn ran(&mut self) -> Result<(), Error> {
-        self.submit(RAN, &[], Changes::NONE)
+        self.submit(RAN, &[], Changes::NONE, 0)
     }
 
     /// The same without the worker: the computer goes off next. Waits a second at most.
@@ -149,10 +163,21 @@ impl Worker {
 
     /// Unlock the system, or allow `changes` if there are any. The caller wipes its own copy of the password.
     pub fn unlock(&mut self, password: &[u8], changes: Changes) -> Result<(), Error> {
-        self.submit(UNLOCK, password, changes)
+        self.submit(UNLOCK, password, changes, 0)
     }
 
-    fn submit(&mut self, kind: u64, password: &[u8], changes: Changes) -> Result<(), Error> {
+    /// The person typed this for the plan with this number.
+    pub fn allow_plan(&mut self, number: u32, typed: &[u8]) -> Result<(), Error> {
+        self.submit(PLAN, typed, Changes::NONE, number)
+    }
+
+    fn submit(
+        &mut self,
+        kind: u64,
+        password: &[u8],
+        changes: Changes,
+        plan: u32,
+    ) -> Result<(), Error> {
         if self.busy() {
             return Err(Error::WouldBlock);
         }
@@ -165,6 +190,7 @@ impl Worker {
         slot.kind = kind;
         slot.len = password.len();
         slot.changes = changes;
+        slot.plan = plan;
         slot.answer = None;
         fence(Ordering::Release);
         self.busy = Some(kind);
@@ -177,6 +203,15 @@ impl Worker {
         fence(Ordering::Acquire);
         // SAFETY: the worker signalled that it is done with the slot.
         unsafe { (*SLOT.0.get()).answer.take() }
+    }
+
+    /// The plan that waits for the user, right after an [`Answer::Look`]. They answer it before the rest.
+    pub fn plan(&mut self) -> Option<Question> {
+        if self.busy() {
+            return None;
+        }
+        // SAFETY: the worker is idle, so the slot is this thread's.
+        unsafe { (*SLOT.0.get()).asked.take() }
     }
 }
 
@@ -194,12 +229,15 @@ extern "C" fn worker_main(arg: u64) -> ! {
     ) {
         let settings = Handle::from_raw(SETTINGS.load(Ordering::Acquire) as u32).ok();
         let settings = settings.map(Endpoint);
+        let plans = Handle::from_raw(PLANS.load(Ordering::Acquire) as u32).ok();
+        let plans = plans.map(Endpoint);
         while Notification(wake).wait(Deadline::Never).is_ok() {
             fence(Ordering::Acquire);
             // SAFETY: the desktop signalled a request, and leaves the slot alone until it hears.
             let slot = unsafe { &mut *SLOT.0.get() };
             let answer = match slot.kind {
-                LOOK => look(files, settings),
+                LOOK => look(files, settings, plans, &mut slot.asked),
+                PLAN => Answer::Plan(allow_plan(plans, slot)),
                 RAN => Answer::Ran(ran(files)),
                 _ if slot.changes.is_empty() => {
                     Answer::Unlock(password(files, slot, protocol::SYSTEM_UNLOCK))
@@ -217,7 +255,14 @@ extern "C" fn worker_main(arg: u64) -> ! {
     libtoren::thread_exit()
 }
 
-fn look(files: Handle, settings: Option<Endpoint>) -> Answer {
+fn look(
+    files: Handle,
+    settings: Option<Endpoint>,
+    plans: Option<Endpoint>,
+    plan: &mut Option<Question>,
+) -> Answer {
+    *plan = plans.and_then(|plans| toren_ask::look(plans, within(LOOK_NS)?));
+    let code = plan.as_ref().map(|_| Needs::Code);
     // Without an answer nobody asks.
     let changes = settings
         .and_then(|settings| toren_settings::asked(settings, within(LOOK_NS)?).ok())
@@ -226,21 +271,35 @@ fn look(files: Handle, settings: Option<Endpoint>) -> Answer {
     let packet = call(files, &mut storage, protocol::SYSTEM_ASKED, 0, LOOK_NS);
     match packet.as_ref().map(|packet| packet.payload) {
         Ok([asked, needs, open, skipped]) => Answer::Look {
-            asks: (*asked == 1 || !changes.is_empty()).then_some(match *needs {
-                protocol::NEEDS_NOTHING => Needs::Yes,
-                protocol::NEEDS_WORDS => Needs::Words,
-                _ => Needs::Password,
-            }),
+            asks: code.or(
+                (*asked == 1 || !changes.is_empty()).then_some(match *needs {
+                    protocol::NEEDS_NOTHING => Needs::Yes,
+                    protocol::NEEDS_WORDS => Needs::Words,
+                    _ => Needs::Password,
+                }),
+            ),
             changes,
             unlocked: Some(*open == 1),
             skipped: *skipped == 1,
         },
         _ => Answer::Look {
-            asks: None,
+            asks: code,
             changes: Changes::NONE,
             unlocked: None,
             skipped: false,
         },
+    }
+}
+
+/// Compares the code there, and hears when it has begun, not when it is done.
+fn allow_plan(plans: Option<Endpoint>, slot: &Slot) -> Result<(), &'static str> {
+    let typed = slot.message.get(HEADER..HEADER + slot.len).ok_or(FAILED)?;
+    let (plans, deadline) = plans.zip(within(ALLOW_NS)).ok_or(FAILED)?;
+    match toren_ask::allow(plans, slot.plan, typed, deadline) {
+        Some(Verdict::Allowed) => Ok(()),
+        Some(Verdict::WrongCode) => Err(WRONG),
+        // The window has closed, and what it asked with it.
+        Some(Verdict::Gone) | None => Err(GONE),
     }
 }
 

@@ -90,6 +90,19 @@ trusted-protect-password = Le mot de passe l'autorise.
 trusted-protect-words = Vos 24 mots l'autorisent.
 trusted-protect-gone = Plus de demande. Recommencez depuis Paramètres.
 trusted-protect-failed = Échec. Rien n'est modifié.
+# The disk manager has a plan (ADR-0078): the title, which the code follows, and how each line begins.
+trusted-plan-disk = Modifier ce disque ? Tapez
+trusted-plan-which = Disque
+trusted-plan-empty = Tout sera effacé. Partitions :
+trusted-plan-delete = Supprimer
+trusted-plan-format = Effacer et formater
+trusted-plan-new = Nouvelle partition
+trusted-plan-repair = Réparer la table des partitions
+trusted-plan-hint = C'est définitif. Tapez le code ci-dessus.
+trusted-plan-wrong = Ce n'est pas le code ci-dessus.
+trusted-plan-gone = Plus de demande. Recommencez depuis Disques.
+trusted-plan-failed = Échec. Rien n'est modifié.
+trusted-plan-long = Trop de modifications pour l'écran. Faites-en moins.
 
 # Theme preview (ADR-0043): the question, with the seconds left after it.
 trusted-trial-question = Garder cette apparence ?

@@ -603,6 +603,26 @@ afterwards, and the disk starts alone, in the language, with the keyboard and in
 restarted with the button, after the ISO was taken out. Its ISO has a bundle of 300 MB whose app is missing, which the window has to say at the end. `tests/driver_vm_wifi_install.py` joins an imitated Wi-Fi network in the window, with a wrong password first,
 and the installed Toren joins it by itself; the password is not in the clear on the disk or in the log. An encrypted disk in a Surface was installed with the window. Not tried: real Windows, a real Wi-Fi card.
 
+### Disks in the running system
+
+The app Disks (`apps/disks`) shows the computer's disks in the desktop of an installed Toren, and makes, formats and deletes partitions on them. Why it may, and who can do what, is
+[ADR-0078](adr/0078-disks-are-changed-from-the-desktop.md).
+
+* **The page** is the installer's own table of partitions, with the same limits: no partition is moved or made smaller, NTFS and ext4 are left to their own systems, and only an intact GPT is
+  changed one partition at a time. "Toren runs from it" stands beside what cannot be changed. At most seven changes are asked for at once, or as many as the screen has room for.
+* **Allowing it.** "Change the disk" writes nothing. The view behind Ctrl+Alt+Del shows the disk, a line for each change, and a code to type. The desktop gets them from the engine over protocol 20 (`user/toren-ask`),
+  which is made for other services with such questions too.
+* **The engine** (`user/disk-manager`) speaks protocol 19 with the window, as the installer does. The kernel starts it with the window, and there is one at a time. It
+  gives each disk's partition server a copy of the disk's table key with each change (docs/STORAGE_DRIVERS.md, "The table key").
+* **After a power cut** during a change the disk's line says that the table's two copies differ, and "Repair the partition table" makes them the same, as `install repair` does. In a change of several steps the
+  ones before the cut stay.
+* When Toren runs from a USB disk, only that disk is shown.
+
+**Tests.** `apps/check-disks.py`, on disk images: nothing is written before the code or after a wrong one; every write that QEMU saw went to the table or to the new partition, and the disk has a whole
+copy of the table after each of them; two disks that a power cut left half changed are repaired; a disk that somebody else changed or that was pulled out before the code was typed is not
+written to; a window that closes takes its question with it; and the engine can die between two changes. In that build the engine also tries what it must not be able to
+(`user/disk-manager/src/guard.rs`): without a key, with another disk's key, and with the right one for what Toren runs from. Not tried: a real computer.
+
 ### On a USB disk
 
 "Install Toren OS on a USB disk" is for trying Toren on a computer whose own disks have something else on them. It is the same

@@ -128,6 +128,10 @@ group_trace() {
     check $ISO --test-trace
     check $ISO --test-launcher-sak
     check $ISO --test-launcher-focus
+    # The desktop dies while it asks about a change of a disk (ADR-0078).
+    make iso USER_FEATURES=gui-control-server/test-trace,disk-manager/test-guard APP_FEATURES="$(python3 -I tools/app-ci.py features .)" \
+        ISO=build/toren-disks.iso
+    python3 apps/check-disks.py build/toren-disks.iso desktop
     make iso USER_FEATURES=gui-control-server/test-clock-layout
     new_disk build/settings-test.raw
     check $ISO --test-settings clock-save --settings-disk build/settings-test.raw

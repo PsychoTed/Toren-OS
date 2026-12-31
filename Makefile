@@ -62,7 +62,7 @@ AAVMF      ?= /usr/share/qemu-efi-aarch64/QEMU_EFI.fd
 # flags for static PIE are given here: the kernel loads each program at a random
 # address (docs/ABI.md "Process startup").
 USER_PROGRAMS := elftest
-USER_WORKSPACE_PROGRAMS := ipc-demo-server ipc-demo-client gui-control-server gui-control-client gui-control-client-alt xhci-driver virtio-blk-driver ahci-driver nvme-driver sdhci-driver gem-driver part-server updater update-check tfs-server tfs-client terminal fsread rhai-runner settings-server theme-reader theme-importer shell unlock hello ticker crash acpi-server i2c-hid-driver linux-runtime net-service sound-service fetch packages
+USER_WORKSPACE_PROGRAMS := ipc-demo-server ipc-demo-client gui-control-server gui-control-client gui-control-client-alt xhci-driver virtio-blk-driver ahci-driver nvme-driver sdhci-driver gem-driver part-server disk-manager updater update-check tfs-server tfs-client terminal fsread rhai-runner settings-server theme-reader theme-importer shell unlock hello ticker crash acpi-server i2c-hid-driver linux-runtime net-service sound-service fetch packages
 # The driver VM (docs/DRIVER_VM.md): its program, and the Linux that it runs, which is published apart from Toren and
 # fetched into this directory. `make DRIVER_VM=` leaves both out. Test images have it only where a case needs it.
 DRIVER_VM ?= vendor/driver-vm
@@ -503,12 +503,12 @@ check-arm:
 	cd kernel && cargo build --locked --release --target $(TARGET_ARM) --features test-cases --target-dir target/test-cases
 
 # The user programs for aarch64, collected in one folder. Not the ones that are x86-64 only:
-# linux-runtime (runs x86-64 Linux programs), vm-host, the installer, updater and update-check.
+# linux-runtime (runs x86-64 Linux programs), vm-host, the installer, disk-manager, updater and update-check.
 # core and alloc are built without position-independent code for this target, so their tables
 # need relocations where the linker script puts them: user/aarch64.ld.
 USER_TARGET_ARM := aarch64-unknown-none
 USER_DIR_ARM := build/arm-user
-USER_PROGRAMS_ARM := $(filter-out linux-runtime vm-host updater update-check,$(USER_WORKSPACE_PROGRAMS))
+USER_PROGRAMS_ARM := $(filter-out linux-runtime vm-host disk-manager updater update-check,$(USER_WORKSPACE_PROGRAMS))
 USER_RUSTFLAGS_ARM := $(USER_RUSTFLAGS) $(foreach a,-pie --no-dynamic-linker -znotext -T$(abspath user/aarch64.ld) -zrelro -znow -zmax-page-size=4096,-C link-args=$(a))
 user-arm: export RUSTFLAGS := $(USER_RUSTFLAGS_ARM)
 user-arm:

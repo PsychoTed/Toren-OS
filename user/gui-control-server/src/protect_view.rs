@@ -33,7 +33,8 @@ pub fn hint(needs: Needs) -> &'static str {
     match needs {
         Needs::Yes => "trusted-protect-confirm",
         Needs::Password => "trusted-protect-password",
-        Needs::Words => "trusted-protect-words",
+        // Never asked for here.
+        Needs::Words | Needs::Code => "trusted-protect-words",
     }
 }
 

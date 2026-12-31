@@ -1100,7 +1100,7 @@ def program_rows():
             if k.strip() and not k.strip().startswith("#")
         )
         # The window that installs Toren is in the menu of the boot that installs only.
-        if "setup" not in keys.get("grants", "").split():
+        if keys["id"] != "install-toren":
             apps.setdefault(keys.get("category"), []).append(keys["id"])
     rows = list(apps.get(None, []))
     for category in categories:

@@ -48,8 +48,9 @@ const LINES: u32 = 72;
 const FIELD: u32 = 120;
 /// The height of a line of text.
 const ROW: u32 = 16;
-/// The most lines between a question's title and what comes below.
-pub const MOST_LINES: u32 = 4;
+/// The most lines between a question's title and what comes below, on the smallest screen and on one with room for more.
+const FEWEST: u32 = 4;
+const MOST: u32 = toren_ask::LINES_MAX as u32;
 
 impl Places {
     pub fn new(width: u32, height: u32, desktop: bool) -> Self {
@@ -62,8 +63,14 @@ impl Places {
 
     /// For a question with this many lines below its title, instead of one.
     pub fn with_lines(mut self, lines: usize) -> Self {
-        self.more = ROW * (lines as u32).clamp(1, MOST_LINES) - ROW;
+        self.more = ROW * (lines as u32).clamp(1, self.most_lines()) - ROW;
         self
+    }
+
+    /// How many lines a question can have on this screen.
+    pub fn most_lines(&self) -> u32 {
+        let room = self.screen.1.saturating_sub(8 + HEADER + FIELD + BUTTONS);
+        (1 + room / ROW).clamp(FEWEST, MOST)
     }
 
     fn left(&self) -> u32 {
@@ -80,7 +87,7 @@ impl Places {
         // The first eight rows are the marker's. The highest question fits also on the smallest screen.
         let middle = 8 + self.screen.1.saturating_sub(8 + above + below) / 2 + above;
         let highest = if self.desktop {
-            8 + above + ROW * (MOST_LINES - 1)
+            8 + above + ROW * (self.most_lines() - 1)
         } else {
             0
         };
@@ -181,6 +188,15 @@ mod tests {
         Slot(2, false),
     ];
 
+    fn most(width: u32, height: u32) -> usize {
+        Places::new(width, height, true).most_lines() as usize
+    }
+
+    #[test]
+    fn all_but_the_smallest_screens_have_room_for_the_longest_question() {
+        assert_eq!(SCREENS.map(|(w, h)| most(w, h)), [4, 8, 8, 8, 8]);
+    }
+
     fn holds(outer: Rect, inner: Rect) -> bool {
         outer.intersect(inner) == Some(inner)
     }
@@ -189,7 +205,7 @@ mod tests {
     fn everything_is_in_the_panel_and_nothing_overlaps() {
         let screens = SCREENS
             .into_iter()
-            .flat_map(|s| (1..=4).map(move |n| (s, n)));
+            .flat_map(|(w, h)| (1..=most(w, h)).map(move |n| ((w, h), n)));
         for ((w, h), lines) in screens {
             let places = Places::new(w, h, true).with_lines(lines);
             for question in QUESTIONS {
@@ -250,7 +266,7 @@ mod tests {
     fn the_buttons_stay_when_a_question_comes() {
         for (w, h) in SCREENS {
             let button = |n| Places::new(w, h, true).with_lines(n).button(Slot(0, false));
-            assert_eq!(button(1), button(4));
+            assert_eq!(button(1), button(most(w, h)));
         }
         let places = Places::new(1280, 800, true);
         let bottom = |question| {
