@@ -5,7 +5,7 @@
 - **Supplements:** [ADR-0075](0075-the-threads-of-a-core.md)
 - **Date:** 2026-12-29
 - **Issue:** DOS-303, [#1119](https://github.com/PsychoTed/Toren-OS/issues/1119)
-- **Since then:** `VERW` clears on Zen 3 to Zen 5 too (DOS-304, [ARCHITECTURE.md](../ARCHITECTURE.md#x86-64-speculation-barriers)). What is said below about TSA is from before that. The Ryzen 7 3700X (Zen 2) turned out to have no IBRS, so the barrier (IBPB) is used at each way in instead (DOS-315, [#1178](https://github.com/PsychoTed/Toren-OS/issues/1178)).
+- **Since then:** `VERW` clears on Zen 3 to Zen 5 too (DOS-304, [ARCHITECTURE.md](../ARCHITECTURE.md#x86-64-speculation-barriers)). What is said below about TSA is from before that. The Ryzen 7 3700X (Zen 2) turned out to have no IBRS, so the barrier (IBPB) is used at each way in instead (DOS-315, [#1178](https://github.com/PsychoTed/Toren-OS/issues/1178)), and since DOS-324 ([#1198](https://github.com/PsychoTed/Toren-OS/issues/1198)) on all of Zen 1 and Zen 2, which closes Retbleed there.
 
 ## Context
 
@@ -96,7 +96,7 @@ The last row starts many small programs that send each other messages, which is 
   for it, can attack.
 - **Foreign programs from each other** on the same core, when they have not locked themselves in (ADR-0075). That includes Firefox, whose web pages run without a sandbox until DOS-306 is done.
 - **The kernel beside a program,** with all but `threads=one` (ADR-0075).
-- **AMD Zen 1 and Zen 2** can also be made to mispredict returns (Retbleed). IBRS does not stop that there, and nothing is done about it.
+- **AMD Zen 1 and Zen 2** can also be made to mispredict returns (Retbleed). IBRS does not stop that there. Until DOS-324 nothing was done about it where the processor has IBRS.
 - **Interrupts that cannot be masked** (NMI) that arrive in the first instructions of an entry, before IBRS is on.
 - **TSA on AMD from Zen 3 on** (DOS-304).
 - No attack has been run against any of it. The tests see that IBRS is on when it should be.
