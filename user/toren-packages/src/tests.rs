@@ -1235,3 +1235,34 @@ fn a_language_that_does_not_come_is_asked_for_again() {
     assert_eq!(install(&mut disk, HELLO), Ok(true));
     assert_eq!(translations(&disk), SWEDISH);
 }
+
+#[test]
+fn what_is_wanted_stays_until_it_came() {
+    let mut disk = Memory::new();
+    let offline = |disk: &mut Memory| {
+        with(disk, Files::default(), |p| p.still_wanted())
+            .0
+            .unwrap()
+    };
+    assert!(offline(&mut disk).is_empty());
+    for id in [
+        "org.example.Editor",
+        "org.example.Browser",
+        "org.example.Editor",
+    ] {
+        with(&mut disk, Files::default(), |p| p.want(id)).0.unwrap();
+    }
+    // Neither cleaning nor another app takes them away.
+    with(&mut disk, Files::default(), |p| p.clean()).0.unwrap();
+    assert!(installed(&mut disk).is_empty());
+    assert_eq!(
+        offline(&mut disk),
+        ["org.example.Browser", "org.example.Editor"]
+    );
+    let (done, asked) = with(&mut disk, Files::default(), |p| {
+        p.not_wanted("org.example.Editor")
+    });
+    done.unwrap();
+    assert!(asked.is_empty(), "the server is not asked: {asked:?}");
+    assert_eq!(offline(&mut disk), ["org.example.Browser"]);
+}

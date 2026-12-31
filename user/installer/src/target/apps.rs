@@ -96,8 +96,36 @@ pub fn install(files: &mut Service<Pool>) {
     }
 }
 
-fn install_all(files: &mut Service<Pool>, bytes: &[u8]) -> Result<()> {
-    let bundle = Bundle::parse(bytes).ok_or(BROKEN)?;
+/// What the person chose, for the new system's package service to fetch.
+pub fn want(files: &mut Service<Pool>) {
+    if window::programs().next().is_none() {
+        return;
+    }
+    let result = with_packages(files, NoServer, 0, |packages| {
+        window::programs().try_for_each(|id| packages.want(id))
+    });
+    if let Err(error) = result {
+        window::warn("the programs that were chosen will not be fetched. The app library has them");
+        say!("installer: WARNING the programs that were chosen are not noted ({error:?})\n");
+    }
+}
+
+/// Nothing is fetched here.
+struct NoServer;
+
+impl toren_packages::Server for NoServer {
+    fn get(&mut self, _: &str, _: u64, _: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        Err(BROKEN)
+    }
+}
+
+/// Does something with the folder `/apps` of the new disk, which is made if need be.
+fn with_packages<S: toren_packages::Server>(
+    files: &mut Service<Pool>,
+    server: S,
+    made: u64,
+    work: impl FnOnce(&mut Packages<'_, S, Folder<Own<'_>>>) -> Result<()>,
+) -> Result<()> {
     let mut out = [0; MAX_MESSAGE];
     let (answer, len) = files.handle(
         Access::Packages,
@@ -112,35 +140,50 @@ fn install_all(files: &mut Service<Pool>, bytes: &[u8]) -> Result<()> {
     }
     let root = files.open_tree(TREE, INSTALLED_ROOT, file_time_ns(), false);
     let root = root.map_err(Error::Disk)?;
-    let keys = Keys::parse(KEY)?;
-    let mut packages = Packages {
-        server: &bundle,
-        disk: Folder::new(Own { files, out }, root),
-        keys: &keys,
-        // A computer whose clock has stopped still knows that it is later than when the apps were packed.
-        now: unix_time_ns()
-            .map_or(0, |now| now / 1_000_000_000)
-            .max(bundle.made),
-        spare: SPARE,
-        // What there is in the user's language comes from the app library.
-        language: "",
-    };
-    let mut result = Ok(());
-    // Not known before the first percent: a large app's list of files is read and checked first.
-    window::phase(Phase::Apps, 255);
-    // One of them can take minutes, so what counts is how much of the bundle is done.
-    let mut shown = Shown::of(bytes.len() as u64);
-    for id in bundle.apps() {
-        say!("installer: installing {id}, which comes with Toren\n");
-        let installed = packages.install(id, &mut |progress| shown.show(progress));
-        result = result.and(installed.map(drop));
-    }
-    if result.is_err() {
-        // Hundreds of megabytes, perhaps. If this fails, the app library does it.
-        let _ = packages.clean();
-    }
+    let result = Keys::parse(KEY).map_err(Error::from).and_then(|keys| {
+        let mut packages = Packages {
+            server,
+            disk: Folder::new(
+                Own {
+                    files: &mut *files,
+                    out,
+                },
+                root,
+            ),
+            keys: &keys,
+            // A computer whose clock has stopped still knows that it is later than when the apps were packed.
+            now: unix_time_ns()
+                .map_or(0, |now| now / 1_000_000_000)
+                .max(made),
+            spare: SPARE,
+            // What there is in the user's language comes from the app library.
+            language: "",
+        };
+        work(&mut packages)
+    });
     files.close_tree(TREE);
     result
+}
+
+fn install_all(files: &mut Service<Pool>, bytes: &[u8]) -> Result<()> {
+    let bundle = Bundle::parse(bytes).ok_or(BROKEN)?;
+    with_packages(files, &bundle, bundle.made, |packages| {
+        let mut result = Ok(());
+        // Not known before the first percent: a large app's list of files is read and checked first.
+        window::phase(Phase::Apps, 255);
+        // One of them can take minutes, so what counts is how much of the bundle is done.
+        let mut shown = Shown::of(bytes.len() as u64);
+        for id in bundle.apps() {
+            say!("installer: installing {id}, which comes with Toren\n");
+            let installed = packages.install(id, &mut |progress| shown.show(progress));
+            result = result.and(installed.map(drop));
+        }
+        if result.is_err() {
+            // Hundreds of megabytes, perhaps. If this fails, the app library does it.
+            let _ = packages.clean();
+        }
+        result
+    })
 }
 
 /// How far it is: a line for each quarter of a part, and the percent of everything in the window.
