@@ -26,6 +26,8 @@
 //! The segments returned borrow the file; `process::spawn` checks the whole
 //! image again (`check_image`) and copies it into the new address space.
 
+#![deny(clippy::arithmetic_side_effects)] // DOS-229
+
 use crate::mm::{MapFlags, PAGE_SIZE};
 use crate::process::{IMAGE_REGION, MAX_SEGMENTS, STACK_REGION, Segment};
 use alloc::vec::Vec;
@@ -91,16 +93,20 @@ pub struct Image<'a> {
 }
 
 fn u16_at(b: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes([b[off], b[off + 1]])
+    let mut a = [0u8; 2];
+    a.copy_from_slice(&b[off..][..2]);
+    u16::from_le_bytes(a)
 }
 
 fn u32_at(b: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+    let mut a = [0u8; 4];
+    a.copy_from_slice(&b[off..][..4]);
+    u32::from_le_bytes(a)
 }
 
 fn u64_at(b: &[u8], off: usize) -> u64 {
     let mut a = [0u8; 8];
-    a.copy_from_slice(&b[off..off + 8]);
+    a.copy_from_slice(&b[off..][..8]);
     u64::from_le_bytes(a)
 }
 
@@ -222,10 +228,10 @@ pub fn layout(header: &Header, phdrs: &[u8], file_len: u64, random: u64, out: &m
         if filesz > memsz || offset % PAGE_SIZE != pad {
             return Err(ElfError::BadSegment);
         }
-        let from = offset - pad;
+        let from = offset & !(PAGE_SIZE - 1);
         let to = offset.checked_add(filesz).filter(|&t| t <= file_len).ok_or(ElfError::BadSegment)?;
         let pages = memsz.checked_add(pad).and_then(|n| n.checked_add(PAGE_SIZE - 1)).ok_or(ElfError::BadSegment)? / PAGE_SIZE;
-        let base = vaddr - pad;
+        let base = vaddr & !(PAGE_SIZE - 1);
         if header.pie {
             // 0 and 1 mean no alignment (ELF).
             let want = u64_at(ph, 48).max(1);

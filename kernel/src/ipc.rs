@@ -28,6 +28,9 @@
 //! capabilities are dropped only after these locks are released (closing a
 //! capability can lock an endpoint).
 
+// Not where the self-tests are in the file too: their own sums would need a reason each.
+#![cfg_attr(not(feature = "selftest"), deny(clippy::arithmetic_side_effects))] // DOS-229
+
 #[cfg(feature = "selftest")]
 use crate::cap;
 use crate::cap::{CapError, Detached, Endpoint, MAX_TRANSFER, Object, Table, rights};

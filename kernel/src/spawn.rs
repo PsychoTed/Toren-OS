@@ -18,6 +18,8 @@
 //! The kernel gives a spawner to the shell (`crate::user_shell`) and to the
 //! self-test.
 
+#![deny(clippy::arithmetic_side_effects)] // DOS-229
+
 use super::{StartError, startup_block, STARTUP_MAX_CAPS, STARTUP_NAME};
 use crate::cap::{CapError, Object, flags, rights};
 use crate::elf::{self, ElfError};
@@ -121,7 +123,7 @@ impl Spawner {
     }
 
     fn take(&self) -> bool {
-        self.live.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < self.limit).then(|| n + 1)).is_ok()
+        self.live.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1).filter(|&n| n <= self.limit)).is_ok()
     }
 
     fn give_back(&self) {
@@ -183,12 +185,12 @@ impl ChildRecord {
     pub(crate) fn capture(&self, text: &str) -> Option<()> {
         let mut output = self.output.lock();
         let (buf, cut) = output.as_mut()?;
-        let room = OUTPUT_MAX - buf.len();
+        let room = OUTPUT_MAX.saturating_sub(buf.len());
         let n = text.len().min(room);
         if n < text.len() || buf.try_reserve(n).is_err() {
             *cut = true;
         }
-        if buf.capacity() - buf.len() >= n {
+        if buf.capacity().saturating_sub(buf.len()) >= n {
             buf.extend_from_slice(&text.as_bytes()[..n]);
         }
         Some(())
@@ -262,17 +264,20 @@ impl Drop for ProcessHandle {
 }
 
 fn le32(b: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+    let mut a = [0u8; 4];
+    a.copy_from_slice(&b[at..][..4]);
+    u32::from_le_bytes(a)
 }
 
 fn le64(b: &[u8], at: usize) -> u64 {
     let mut a = [0u8; 8];
-    a.copy_from_slice(&b[at..at + 8]);
+    a.copy_from_slice(&b[at..][..8]);
     u64::from_le_bytes(a)
 }
 
 /// Copy `out.len()` bytes at `offset` from the object. The caller checked
 /// that the range lies within the object.
+#[expect(clippy::arithmetic_side_effects, reason = "the range lies within the object")]
 fn read_object(m: &MemObject, offset: u64, out: &mut [u8]) {
     let mut done = 0usize;
     while done < out.len() {
@@ -474,7 +479,7 @@ fn spawn(p: &Process, spawner: u64, request: u64, request_len: u64) -> Result<u3
     let n = (image_len as usize).min(ELF_HEADER);
     read_object(&image, 0, &mut head[..n]);
     let header = elf::header(&head[..n], image_len).map_err(|e| start_err(StartError::Elf(e)))?;
-    let table_len = header.table.end - header.table.start;
+    let table_len = header.table.len();
     if table_len > MAX_TABLE {
         return Err(start_err(StartError::Elf(ElfError::BadHeader)));
     }
@@ -515,7 +520,7 @@ fn spawn(p: &Process, spawner: u64, request: u64, request_len: u64) -> Result<u3
         if off >= l.to {
             return;
         }
-        let n = (l.to - off).min(PAGE_SIZE) as usize;
+        let n = l.to.saturating_sub(off).min(PAGE_SIZE) as usize;
         // SAFETY: `dst` is a fresh, zeroed, kernel-only page of PAGE_SIZE.
         let out = unsafe { core::slice::from_raw_parts_mut(dst, n) };
         read_object(&image, off, out);
@@ -560,7 +565,7 @@ fn clone(p: &Process, spawner: u64, request: u64, request_len: u64) -> Result<u3
         for (handle, g) in handles.chunks_exact_mut(4).zip(&grants) {
             handle.copy_from_slice(&give(p, g, child)?.to_le_bytes());
         }
-        child.space().copy_to_user(handles_ptr, &handles[..grants.len() * 4]).map_err(|_| SpawnError::BadRange)?;
+        child.space().copy_to_user(handles_ptr, handles.as_chunks::<4>().0[..grants.len()].as_flattened()).map_err(|_| SpawnError::BadRange)?;
         join(p, child, &record);
         // Still the same program.
         child.set_label(p.label());
