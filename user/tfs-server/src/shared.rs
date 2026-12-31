@@ -11,7 +11,7 @@
 
 use crate::protocol::{MAPPED_BYTES, SHARED_BYTES, SHARED_PAGES};
 use crate::service::kept::Lent;
-use crate::service::mapped::{PARTS_FOR_COPIES, Pages};
+use crate::service::mapped::{PARTS, PARTS_FOR_COPIES, Pages};
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering, fence};
 use libtoren::{Error, OwnedHandle, flags, mem_create, mem_lend, mem_map_to_lend, rights, window};
@@ -22,11 +22,11 @@ const PAGE: u64 = 4096;
 const WORD: usize = 8;
 /// So many clients can read at the same time. One more only makes the slowest start over.
 const OBJECTS: usize = 8;
-const PARTS_START: u64 = START + OBJECTS as u64 * SHARED_PAGES * PAGE;
-/// The parts of files that can be mapped at the same time: 6 MiB.
-const PARTS: usize = 96;
+/// The parts of files that programs map, above [`PROBE`] and below the desktop picture (`main.rs`).
+const PARTS_START: u64 = 0x4b00_0000;
 const _: () = assert!(PARTS_FOR_COPIES < PARTS);
-const _: () = assert!(PARTS + OBJECTS < 1024 && MAPPED_BYTES.is_multiple_of(PAGE as usize));
+/// A process can map 1024 objects.
+const _: () = assert!(PARTS + OBJECTS < 1000 && MAPPED_BYTES.is_multiple_of(PAGE as usize));
 
 /// An object that is mapped here.
 struct Memory {
@@ -234,7 +234,9 @@ const KEPT: usize = 4096;
 const PART_BYTES: u64 = MAPPED_BYTES as u64;
 /// One page more, for [`has_room`].
 const PROBE: u64 = KEPT_START + KEPT as u64 * PART_BYTES;
-const _: () = assert!(PARTS_START + PARTS as u64 * PART_BYTES <= KEPT_START);
+const _: () = assert!(START + OBJECTS as u64 * SHARED_PAGES * PAGE <= KEPT_START);
+const _: () =
+    assert!(PROBE + PAGE <= PARTS_START && PARTS_START + PARTS as u64 * PART_BYTES <= 0x5000_0000);
 
 static KEPT_USED: [AtomicBool; KEPT] = [const { AtomicBool::new(false) }; KEPT];
 

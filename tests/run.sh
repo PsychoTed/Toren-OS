@@ -2198,6 +2198,7 @@ linux-hello-pie hello pie
 linux-edges edges static
 linux-lines lines pie
 linux-disk disk static
+linux-many-files many_files static
 linux-threads threads static
 linux-signals signals static
 linux-code32 code32 static

@@ -21,7 +21,8 @@ On Toren the files are in `tfs-server`, an ordinary process. The kernel knows no
    the same memory.
 2. **While a part exists, it is what the file holds there.** The server reads the file from it, also for Toren's own programs,
    and copies every write and every new size into it.
-3. **Nobody tells the server what programs store.** Before it saves, the server compares the parts that some program may write with the file,
+3. **Nobody tells the server what programs store.** Before it saves, the server compares the parts that some program may write with the file
+   (*2026-12-31:* with a copy of what the file holds there, in its own memory, so that nothing is read from the disk for it),
    page by page, and writes those that differ. That happens for `fsync`, `msync` and `sync`, when other changes are saved, and
    when the last program lets go of the file. A part without changes costs a comparison and no write to the disk.
 4. **A part goes with the last program that holds the file.** The server then revokes the capabilities. If changes are lost because the
@@ -29,6 +30,8 @@ On Toren the files are in `tfs-server`, an ordinary process. The kernel knows no
 5. **There are at most 96 parts** (6 MiB). When they are used up, the runtime gives a program that only opened the file for reading a copy,
    and any other program an error. *2026-12-24:* programs that would get a copy can take at most 64 of the parts, and get one at once of
    more than 1 MiB. Otherwise the fonts and tables that a large program only reads leave nothing for files that it writes to.
+   *2026-12-31:* 896 parts (56 MiB). The browser in Steam's client maps 100 parts to write, 64 of them for one file. An app gets at most
+   three times what is left for the others, so one that takes all it can gets 672.
 6. **The kernel maps a part of an object** (`mem_map_object`, argument 6, ABI 0.61), because programs map, unmap and protect single pages.
    A process can map 128 objects instead of 16 (1024 since ABI 0.71).
 7. **Other access means mapping again.** For `mprotect` the runtime maps the pages anew, with a capability that has the right for it. A thread
