@@ -216,7 +216,13 @@ fn show_table(table: &[(u32, (u64, u64, u64))]) {
         "new code",
         "clock",
     ];
-    for (_, (rights, flags, kind)) in table {
+    // Which number a capability has in the table depends on what else the service gives away at that moment.
+    let mut held: Vec<_> = table
+        .iter()
+        .map(|(_, (rights, flags, kind))| (kind, rights, flags))
+        .collect();
+    held.sort_unstable();
+    for (kind, rights, flags) in held {
         println!("has {} {rights:#x} {flags}", kinds[*kind as usize]);
     }
 }
