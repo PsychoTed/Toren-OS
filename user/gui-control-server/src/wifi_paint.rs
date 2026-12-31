@@ -6,7 +6,7 @@ use crate::i18n::text;
 use crate::rect::Rect;
 use crate::trusted_colors::TRUSTED;
 use crate::trusted_paint;
-use crate::wifi_view::{HEAD, Hit, Name, Page, Panel, ROW, WARNING, protocol::NAME_MAX};
+use crate::wifi_view::{Button, HEAD, Hit, Name, Page, Panel, ROW, WARNING, protocol::NAME_MAX};
 use libtoren::Error;
 
 /// One letter of the font, at most: the space between two texts.
@@ -114,10 +114,6 @@ pub fn draw(display: &Display, panel: &Panel, place: Rect) -> Result<(), Error> 
             let cursor = display.text_width(&STARS[..stars]);
             display.fill_rect(field + cursor + 1, top + 48, 1, 16, TRUSTED.accent)?;
         }
-        Page::Remember => {
-            line(left, top, room, text("wifi-remember-ask"), TRUSTED.text);
-            name_line(left, top + 20, room, panel.target(), TRUSTED.text_bright);
-        }
     }
 
     if let Some(warning) = panel.warning() {
@@ -129,6 +125,22 @@ pub fn draw(display: &Display, panel: &Panel, place: Rect) -> Result<(), Error> 
     }
     for (rect, button, label) in panel.buttons(place) {
         let pressed = panel.pressed() == Some(Hit::Button(button));
+        if button == Button::Keep {
+            // A box, filled when it is chosen, and what it means.
+            let Rect(x, y, width, _) = rect;
+            display.fill_rect(x + 4, y + 3, 14, 14, TRUSTED.text)?;
+            display.fill_rect(x + 5, y + 4, 12, 12, TRUSTED.background)?;
+            if panel.keeps() == Some(true) {
+                display.fill_rect(x + 7, y + 6, 8, 8, TRUSTED.accent)?;
+            }
+            let ink = if pressed {
+                TRUSTED.text_bright
+            } else {
+                TRUSTED.text
+            };
+            line(x + 26, y + 2, width - 26, text(label), ink);
+            continue;
+        }
         trusted_paint::button(display, rect, text(label), pressed)?;
     }
     Ok(())

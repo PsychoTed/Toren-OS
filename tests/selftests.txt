@@ -73,6 +73,7 @@ personality
 pinned_fairness
 power_cap
 process_spawn
+program_ends
 programs
 ps2_start
 reclaim

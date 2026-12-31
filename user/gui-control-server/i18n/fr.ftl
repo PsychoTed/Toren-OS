@@ -135,7 +135,7 @@ linux-file-no-libraries = { $app } a besoin de bibliothèques absentes ici. Elle
 # Les fichiers du système propres à l'utilisateur sont écartés : le bureau n'a pas tenu une minute, deux fois (ADR-0064).
 system-files-skipped = Vos fichiers du système ne servent pas : le bureau s'est arrêté deux fois. Voir Système dans Fichiers.
 
-# The Wi-Fi panel under the tray's network icon. The name of the network comes after wifi-joined and wifi-joining, and under wifi-password and wifi-remember-ask.
+# The Wi-Fi panel under the tray's network icon. The name of the network comes after wifi-joined and wifi-joining, and under wifi-password.
 wifi-no-service = Pas de Wi-Fi sur cet ordinateur
 wifi-broken = Le service Wi-Fi ne répond pas
 wifi-joined = Connecté à
@@ -158,9 +158,7 @@ wifi-wrong = Mot de passe incorrect
 wifi-not-found = Le réseau est hors de portée
 wifi-slow = Pas encore de réponse. Réessayez.
 wifi-other = Toren ne gère pas ce type de réseau
-wifi-remember-ask = Connecté. Mémoriser ce réseau ?
-wifi-remember = Mémoriser (Entrée)
-wifi-forgo = Non merci (Échap)
+wifi-keep = Mémoriser ce réseau (Tab)
 wifi-remembered = Toren s'y connectera au démarrage
 wifi-readable = Qui prend le disque peut lire le mot de passe
 wifi-no-disk = Non mémorisé : Toren tourne sans disque

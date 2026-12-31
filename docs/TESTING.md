@@ -1159,7 +1159,7 @@ the controller without an IOMMU. In `driver-vm-attack-sound-iommu-intel` the att
 
 The case `driver-vm-usb` runs the same script: there the adapter must reach Toren through Linux in the driver VM, on AMD
 virtualization that QEMU emulates. In `driver-vm-restart`, and in `driver-vm-restart-hub` with the adapter behind a hub, the kernel kills `vm-host` four times (`tests/driver_vm_restart.py`): three times Toren
-must say that there is no network, start Linux again and be online through it, and the fourth time say that it gives up. `driver-vm` waits for Linux to start, and `install-virtio` ends by starting it from the installed
+must say that there is no network, start Linux again and be online through it, and the fourth time wait ten seconds first (DOS-344). `driver-vm` waits for Linux to start, and `install-virtio` ends by starting it from the installed
 disk. The other cases have no guest on their medium. `make test-driver-vm-emulated` and `make test-driver-vm` (with KVM) run
 the first two with a guest of your own. `make test-driver-vm-wifi` types `wifi` into the shell (`tests/driver_vm_wifi.py`): a password that is
 too short, a network that is not there, the list of those in reach, one that hides its name, a wrong password and the right one, against an access point imitated in the guest.
@@ -1169,7 +1169,7 @@ question, and forgotten. The password may not be readable on the disk, nor the f
 The last, `driver-vm-wifi-lent-iommu-intel`, has a network card that Linux gets from the start, and must search and join all the same.
 In the first, Linux's own test driver also asks Toren for firmware (`DRIVER_VM_FIRMWARE`, made by `build-test-guest.sh`), which must arrive whole.
 `make test-driver-vm-wifi-panel` does it on the desktop, with the pointer and the panel under the tray's network icon
-(`tests/driver_vm_wifi_panel.py`): the list, a wrong password and the right one, remembering, leaving, and joining again with
+(`tests/driver_vm_wifi_panel.py`): the list, a wrong password and the right one, the box that remembers the network, a panel that is closed while it connects, leaving, and joining again with
 one click, on an encrypted disk and on one that is not. `SCREENSHOTS=<directory>` keeps pictures of it.
 None of the passwords may be in the log. It needs a guest that is built first ([tools/driver-vm](../tools/driver-vm/README.md)), so
 CI runs it only when that directory changes.

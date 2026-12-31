@@ -107,13 +107,13 @@ Linux prints goes to the hardware log (`log hw`), which also gets the latest 32 
 Half of each network address, and USB serial numbers, are replaced with `x`. On the screen it comes only if the guest ends by itself. On a machine
 without virtualization `vm-host` does not start, and the USB driver uses the adapters it can itself.
 
-**When Linux ends, it is started again**, at most three times. The kernel starts a new `vm-host`, and the log says
+**When Linux ends, it is started again**, as long as Toren runs (DOS-344): three times in a row at once, and after that with a pause first,
+10 seconds and then twice as long each time, up to five minutes. A Linux that has run for ten minutes starts from the beginning. The kernel starts a new `vm-host`, and the log says
 `Driver VM: ended (...); starting it again`. The programs at the other end of its links (`xhci-driver`, `net-service`)
 look every two seconds whether it still runs, with a `notify_signal` that signals nothing. So Toren says that there is
 no network instead of waiting for one, and the USB driver offers its device to the new guest. A Wi-Fi network that is
 remembered on the disk is joined again. Any other went with the old guest, password included: `wifi` then says that
-Linux ended and that the network has to be named again. After the third time the network through Linux stays off
-until Toren restarts.
+Linux ended and that the network has to be named again. During a pause there is no network through Linux.
 
 ## USB devices
 
@@ -263,8 +263,8 @@ desktop's compositor (ABI `desktop-wifi`), to nobody else, and only when the boo
 
 **On the desktop** the network icon in the tray shows the state: a cross without a network, dots while joining, nothing beside
 it when joined, and a question mark when no card is known. A click opens a panel with the networks in reach. One that is
-remembered or open is joined at once, and any other asks for its password there. After that the panel asks if the network is
-to be remembered. While a wired card with a cable carries the traffic, the panel and `wifi` say so. It also searches again and disconnects. Hidden networks, and forgetting one, need the shell's `wifi`.
+remembered or open is joined at once, and any other asks for its password there. A box beside the password, chosen from the start,
+says if the network is to be remembered (Tab or a click changes it). It is remembered once it is joined, also if the panel is closed by then. While a wired card with a cable carries the traffic, the panel and `wifi` say so. It also searches again and disconnects. Hidden networks, and forgetting one, need the shell's `wifi`.
 
 * **The compositor draws the panel and takes its keys,** so no program can read the password. It lies above every window, has
   the fixed colours and the mark `System` of a trusted surface, and closes when the secure attention key is pressed. A program
@@ -275,7 +275,7 @@ to be remembered. While a wired card with a cable carries the traffic, the panel
   for each character and does not put it in its history. Our programs overwrite their copies once it is passed on; the
   copies the kernel makes on the way (console keys, messages) are not overwritten. The test looks for it in the log.
 * **Remembered networks** ([ADR-0048](adr/0048-remembered-wifi-networks.md)): after a login the shell asks if the network is
-  to be remembered. `vm-host` keeps it in `/system/secrets/wifi`, which only it can reach, and joins the one used last after
+  to be remembered; the panel has a box for it beside the password. `vm-host` keeps it in `/system/secrets/wifi`, which only it can reach, and joins the one used last after
   the next start. Another one is tried when that is not in reach. On a disk that is not
   encrypted `tfs-server` encrypts that file itself, but with a key that lies on the same disk: **whoever takes the disk can read the
   password**, and the shell and the panel say so before the user answers. No call gives a password back. Without a disk, as when Toren runs from the
