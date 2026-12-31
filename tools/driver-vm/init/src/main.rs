@@ -53,8 +53,14 @@ fn serve(card: &Card, toren: &OwnedFd) -> io::Result<()> {
             events: libc::POLLIN,
             revents: 0,
         });
-        // SAFETY: two valid entries. A second at most, to look at the carrier again.
-        check(unsafe { libc::poll(waiting.as_mut_ptr(), 2, 1000) })?;
+        // Not long, to look at the carrier again. Whoever has just joined a network waits for it.
+        let time = if kind == "wifi" && carrier.as_deref() != Some("1") {
+            100
+        } else {
+            1000
+        };
+        // SAFETY: two valid entries.
+        check(unsafe { libc::poll(waiting.as_mut_ptr(), 2, time) })?;
         forward(&uplink, toren)?;
         forward(toren, &uplink)?;
     }

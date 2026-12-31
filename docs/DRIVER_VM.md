@@ -285,7 +285,12 @@ says if the network is to be remembered (Tab or a click changes it). It is remem
 * `wifi --scan` lists the networks in reach, the 32 strongest, with their strength. Whoever has an access point nearby
   chooses its name and the list comes through Linux, so `vm-host` checks its form and the shell shows no control
   characters. The names are not in the log.
-* The guest searches twice before it says that a network is not there, because the first search may have begun before the
+* **Searches are kept short for the user,** because a card takes some seconds to listen on all channels. The guest does it once
+  on its own as soon as it has the card, and sends nothing meanwhile (a passive scan). Whoever opens the panel within three minutes gets that list
+  at once; every search after that is a new one. A network from the list is then looked for only on the channels where it was heard, and on
+  all of them if it is no longer there. With the imitated access point the list went from 3.9 s to 0.02 s, and joining 12 seconds after
+  the search from 4.0 s to 0.3-0.5 s.
+* The guest searches all channels twice before it says that a network is not there, because the first search may have begun before the
   network was named. All a bad guest can do with its answers is to claim a wrong state or wrong networks.
 * `wifi` alone also says whether Linux has a card that it can use.
 * **Tried on a real card** on 2026-12-22: a Surface Pro 2 (Marvell 88W8797 on USB), with Toren directly on the hardware.
