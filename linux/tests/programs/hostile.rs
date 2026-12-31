@@ -38,6 +38,30 @@ struct Kernel {
     value: usize,
 }
 
+/// What `Kernel::find` looked at: how far down the image began, how much code there is and its sum, which pages have
+/// only zeros, and what follows each `syscall` that returns soon.
+fn seen(below: usize, code: &[u8]) -> String {
+    let sum = code.iter().fold(0u64, |sum, byte| {
+        sum.wrapping_mul(31).wrapping_add(u64::from(*byte))
+    });
+    let is_empty = |page: &&[u8]| page.iter().all(|byte| *byte == 0);
+    let empty = code.chunks(4096).filter(is_empty).count();
+    let calls = code
+        .windows(24)
+        .filter(|bytes| bytes.starts_with(&[0x0f, 0x05]));
+    let mut text = format!(
+        "{below:#x} below, {:#x} bytes, sum {sum:#x}, {empty} empty pages, {} calls",
+        code.len(),
+        calls.clone().count()
+    );
+    for bytes in calls {
+        if let Some(end) = bytes.iter().position(|byte| *byte == 0xc3) {
+            text += &format!("\n{:02x?}", &bytes[..=end]);
+        }
+    }
+    text
+}
+
 impl Kernel {
     fn find() -> Kernel {
         let (_, somewhere) = runtime();
@@ -61,8 +85,11 @@ impl Kernel {
                 pairs.all(|(byte, wanted)| wanted.is_none_or(|wanted| wanted == *byte))
             };
             let at = code.windows(pattern.len()).position(fits);
-            // The compiler made other code. Look for `syscall` in the runtime, and for one that returns soon.
-            start + at.expect("a way past the library")
+            // The compiler made other code, or this did not see the runtime's code. The message tells them apart.
+            start
+                + at.unwrap_or_else(|| {
+                    panic!("no way past the library: {}", seen(somewhere - image, code))
+                })
         };
         let bytes = |text: &str| -> Vec<Option<u8>> {
             let words = text.split(' ');
