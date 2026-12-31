@@ -267,9 +267,9 @@ Only the app's own processes are on it, so nothing outside the app can be reache
 Programs that map a file with `MAP_SHARED` see each other's changes, and so do those that read and write it. On
 Toren `tfs-server` owns that memory, in parts of 64 KiB ([ADR-0052](adr/0052-the-file-service-owns-shared-file-pages.md)):
 
-* All programs together can have 96 parts (6 MiB) mapped. After that a file that a program opened only for reading
-  is copied, and a mapping of any other gets `ENOMEM`. Files that are only read can take 64 of the parts, and more than 1 MiB
-  of one is always copied. A copy does not show what others change in the file later.
+* All programs together can have 896 parts (56 MiB) mapped, and an app gets at most three times what is left for the others.
+  After that a file that a program opened only for reading is copied, and a mapping of any other gets `ENOMEM`. Files that are
+  only read can take 64 of the parts, and more than 1 MiB of one is always copied. A copy does not show what others change in the file later.
 * A private mapping shows what other programs change in the file through a shared one, as on Linux, until the program writes to the page.
   That holds for files in memory, and on the disk for parts that some program can write to when this one first touches them.
 * What a program stores there is on the disk after `fsync`, `msync` or `sync`, when no program has the file any more, or when
@@ -514,6 +514,8 @@ Known differences from Linux:
 * While a child of `vfork` or `posix_spawn` borrows the memory, system calls of the other threads wait. That
   is until the child's `execve` or end.
 * A signal for the program goes to any thread that does not block it, not first to the first thread.
+* A program can have 1,024 files open, and 8,192 when it asks for that with `setrlimit`. Of files on the disk one app can have 4,096
+  different ones open.
 * `poll` and `select` read their list anew when the wait goes on. If another thread closed one of the descriptors meanwhile,
   the answer says so. On Linux they wait for the old file, and `select(2)` tells programs not to count on either. All other
   calls keep the file that they wait with, as on Linux.

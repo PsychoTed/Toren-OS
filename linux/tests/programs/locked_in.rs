@@ -562,8 +562,10 @@ fn runtime() -> (usize, usize) {
         if is_address && load(value + at) == Some(value as u64) {
             // The heap begins this far below the first stack, which has 256 KiB with this at its end.
             let stack = value.next_multiple_of(4096) - (256 << 10);
-            // Other addresses in there are of its code, and of what it always has, which is behind that.
-            let words = (0..64).filter_map(|i| load(value + i * 8));
+            // Other addresses in there are of its code, and of what it always has, which is behind that. They are from the
+            // stack on. Before it are this program's registers, and after it what it calculated with. If it is interrupted
+            // while the number below is in one of them, that looks like the address of the code (DOS-332).
+            let words = (at / 8 - 1..at / 8 + 7).filter_map(|i| load(value + i * 8));
             let image = words
                 .map(|word| word as usize)
                 .filter(|word| (0x5000_0000_0000..0x6000_0000_0000).contains(word));

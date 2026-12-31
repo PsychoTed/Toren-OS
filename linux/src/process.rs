@@ -37,7 +37,9 @@ pub(crate) const ARGUMENT_SHARE: u64 = 4;
 const CLOCK_TICKS: u64 = 100;
 /// `struct rlimit` value for "no limit".
 const UNLIMITED: u64 = u64::MAX;
-const OPEN_FILES: u64 = 1024;
+/// How many files a program can have open, and how many when it asks for more with `setrlimit`, as `wineserver` does: it has those of all
+/// Windows programs, 1,400 while Steam asks who signs in. On Linux it is 1024 too, and at most 4096 or many more.
+const OPEN_FILES: [u64; 2] = [1024, 8192];
 
 /// Everything about the process that the host decides.
 #[derive(Clone, Debug)]
@@ -456,12 +458,12 @@ impl Process {
 
         let mut limits = [[UNLIMITED; 2]; nr::RLIM_NLIMITS as usize];
         for (resource, limit) in [
-            (nr::RLIMIT_STACK, config.stack_size),
+            (nr::RLIMIT_STACK, [config.stack_size; 2]),
             (nr::RLIMIT_NOFILE, OPEN_FILES),
-            (nr::RLIMIT_CORE, 0),
+            (nr::RLIMIT_CORE, [0; 2]),
         ] {
             if let Some(slot) = limits.get_mut(resource as usize) {
-                *slot = [limit; 2];
+                *slot = limit;
             }
         }
         let process = Process {
@@ -854,7 +856,7 @@ impl Process {
             .limits
             .get(nr::RLIMIT_NOFILE as usize)
             .map_or(0, |l| l[0]);
-        limit.min(OPEN_FILES) as usize
+        limit.min(OPEN_FILES[1]) as usize
     }
 }
 

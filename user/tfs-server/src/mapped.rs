@@ -23,8 +23,12 @@ use tfs::fs::ObjKind;
 
 const PART: u64 = MAPPED_BYTES as u64;
 const PAGE: usize = 4096;
-/// Of all parts there can be (`shared.rs`), these can come from programs that a copy would serve as well.
+/// All parts there can be: 56 MiB. They are made when a program maps them. The web part of Steam alone maps 100.
+pub const PARTS: usize = 896;
+/// Of those, these can come from programs that a copy would serve as well.
 pub const PARTS_FOR_COPIES: usize = 64;
+/// No client may have made more parts than this many times what is left for the others, so none takes everything.
+const SHARE: usize = 3;
 
 /// The memory of one part, all zeros at first. Dropped, no client can reach it any more.
 pub trait Pages {
@@ -37,6 +41,11 @@ pub trait Pages {
 
 struct Part {
     pages: Box<dyn Pages>,
+    /// What the file holds there, if a program can change `pages`: to find out what it changed without the disk. `None` when that
+    /// is not known, or there was no memory for it.
+    saved: Option<Vec<u8>>,
+    /// The tree that it was made for.
+    maker: usize,
     /// Some client can change it.
     writable: bool,
 }
@@ -59,6 +68,12 @@ impl Mapped {
         self.parts
             .range((file, 0)..=(file, u64::MAX))
             .map(|((_, start), part)| (*start, part))
+    }
+
+    /// Whether the client of tree `id` may make one more.
+    fn has_room(&self, id: usize) -> bool {
+        let own = self.parts.values().filter(|part| part.maker == id).count();
+        own < SHARE * PARTS.saturating_sub(self.parts.len())
     }
 
     /// Whether some client can change the part of `file` from `start`.
@@ -106,6 +121,9 @@ impl<D: BlockDevice> Service<D> {
             if or_copy && self.trees.mapped.parts.len() >= PARTS_FOR_COPIES {
                 return Err(ERR_GRANTS_FULL);
             }
+            if !self.trees.mapped.has_room(id) {
+                return Err(ERR_GRANTS_FULL);
+            }
             let (fs, vol) = self.fs()?;
             if fs.stat(vol, node).map_err(code)?.kind != ObjKind::File {
                 return Err(ERR_IS_A_DIRECTORY);
@@ -116,6 +134,8 @@ impl<D: BlockDevice> Service<D> {
             pages.write(0, &data);
             let part = Part {
                 pages,
+                saved: writable.then_some(data),
+                maker: id,
                 writable: false,
             };
             self.trees.mapped.parts.insert(key, part);
@@ -135,7 +155,13 @@ impl<D: BlockDevice> Service<D> {
             return;
         };
         let mut unreadable = Vec::new();
-        for (start, part) in self.trees.mapped.of(file) {
+        let parts = self
+            .trees
+            .mapped
+            .parts
+            .range_mut((file, 0)..=(file, u64::MAX));
+        for ((_, start), part) in parts {
+            let start = *start;
             let from = from.clamp(start, start + PART);
             let to = to.clamp(start, start + PART);
             if from >= to {
@@ -147,7 +173,13 @@ impl<D: BlockDevice> Service<D> {
                 Ok(data)
             });
             match read {
-                Ok(data) => part.pages.write((from - start) as usize, &data),
+                Ok(data) => {
+                    let at = (from - start) as usize;
+                    part.pages.write(at, &data);
+                    if let Some(saved) = &mut part.saved {
+                        saved[at..at + data.len()].copy_from_slice(&data);
+                    }
+                }
                 Err(_) => unreadable.push((file, start)),
             }
         }
@@ -170,7 +202,7 @@ impl<D: BlockDevice> Service<D> {
     }
 
     fn collect_part(&mut self, file: u64, start: u64) -> Result<(), Code> {
-        let Some((pages, 0)) = self.trees.mapped.find(file, start) else {
+        let Some(part) = self.trees.mapped.parts.get_mut(&(file, start)) else {
             // An earlier one failed, and everything is lost.
             return Err(ERR_LOST);
         };
@@ -180,18 +212,30 @@ impl<D: BlockDevice> Service<D> {
         if len == 0 {
             return Ok(());
         }
-        let (mut now, mut before) = (buffer(len)?, buffer(len)?);
-        pages.read(0, &mut now);
-        fs.read_into(vol, file, start, &mut before).map_err(code)?;
+        let mut now = buffer(len)?;
+        part.pages.read(0, &mut now);
+        // If anything below fails, it is read from the file the next time.
+        let mut saved = match part.saved.take() {
+            Some(saved) => saved,
+            None => {
+                let mut saved = buffer(MAPPED_BYTES)?;
+                fs.read_into(vol, file, start, &mut saved).map_err(code)?;
+                saved
+            }
+        };
         let mut bytes = 0;
         let mut written = Ok(());
-        let both = now.chunks(PAGE).zip(before.chunks(PAGE));
-        for (i, (now, _)) in both.enumerate().filter(|(_, (now, before))| now != before) {
+        let both = now.chunks(PAGE).zip(saved[..len].chunks_mut(PAGE));
+        for (i, (now, saved)) in both.enumerate().filter(|(_, (now, saved))| now != saved) {
             bytes += now.len() as u64;
             written = fs.write(vol, file, start + (i * PAGE) as u64, now);
             if written.is_err() {
                 break;
             }
+            saved.copy_from_slice(now);
+        }
+        if written.is_ok() {
+            part.saved = Some(saved);
         }
         if bytes == 0 {
             return Ok(());
