@@ -19,8 +19,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering, fence};
 use libtoren::{
-    Error, Handle, OwnedHandle, flags, mem_create, mem_lend, mem_map_object_part, mem_map_to_lend,
-    mem_map_to_lend_until_told, mem_unmap, rights, window,
+    Error, Handle, OwnedHandle, flags, mem_create, mem_create_for_apps, mem_lend,
+    mem_map_object_part, mem_map_to_lend, mem_map_to_lend_until_told, mem_unmap, rights, window,
 };
 
 /// Above the window of `block.rs`.
@@ -29,12 +29,14 @@ const PAGE: u64 = 4096;
 const WORD: usize = 8;
 /// So many clients can read at the same time. One more only makes the slowest start over.
 const OBJECTS: usize = 8;
-/// The parts of files that programs map, above [`PROBE`] and below the desktop picture (`main.rs`).
-const PARTS_START: u64 = 0x4b00_0000;
+/// The parts of files that programs map, above the pages to lend.
+const PARTS_START: u64 = KEPT_START + KEPT as u64 * PART_BYTES;
+/// Each part may need a second one, for what the file held ([`crate::service::mapped`]).
+const PLACES: usize = 2 * PARTS;
 const _: () = assert!(PARTS_FOR_COPIES < PARTS);
 /// One of Toren's own programs can map 4096 objects.
 const _: () =
-    assert!(PARTS + OBJECTS + MAX_TREES < 4096 && MAPPED_BYTES.is_multiple_of(PAGE as usize));
+    assert!(PLACES + OBJECTS + MAX_TREES < 4096 && MAPPED_BYTES.is_multiple_of(PAGE as usize));
 
 /// An object that is mapped here.
 struct Memory {
@@ -47,7 +49,13 @@ impl Memory {
     /// # Safety
     /// The range must be reserved for this object.
     unsafe fn new(address: u64, pages: u64) -> Result<Memory, Error> {
-        let object = mem_create(pages)?;
+        // SAFETY: see the function's contract.
+        unsafe { Memory::map(mem_create(pages)?, address, pages) }
+    }
+
+    /// # Safety
+    /// The range must be reserved for this object, which has `pages` pages.
+    unsafe fn map(object: OwnedHandle, address: u64, pages: u64) -> Result<Memory, Error> {
         // SAFETY: see the function's contract. Only `at` leads there.
         unsafe { libtoren::mem_map_object(object.handle(), address, true)? };
         Ok(Memory {
@@ -220,7 +228,7 @@ impl Buffers {
 }
 
 /// Which places from `PARTS_START` are used.
-static USED: [AtomicBool; PARTS] = [const { AtomicBool::new(false) }; PARTS];
+static USED: [AtomicBool; PLACES] = [const { AtomicBool::new(false) }; PLACES];
 
 /// A place that is used.
 struct Place(usize);
@@ -237,13 +245,16 @@ struct Part {
     _place: Place,
 }
 
-/// Memory for one part of a file.
+/// Memory for one part of a file. It is the ordinary programs', who mapped the file: else they could use up what is there for
+/// the desktop (DOS-351).
 pub fn part() -> Option<Box<dyn Pages>> {
     let free = |used: &AtomicBool| !used.swap(true, Ordering::Acquire);
     let place = Place(USED.iter().position(free)?);
     let address = window(PARTS_START) + (place.0 * MAPPED_BYTES) as u64;
+    let pages = MAPPED_BYTES as u64 / PAGE;
+    let object = mem_create_for_apps(pages).ok()?;
     // SAFETY: the range is reserved for this place, which was free.
-    let memory = unsafe { Memory::new(address, MAPPED_BYTES as u64 / PAGE) }.ok()?;
+    let memory = unsafe { Memory::map(object, address, pages) }.ok()?;
     Some(Box::new(Part {
         memory,
         _place: place,
@@ -318,8 +329,7 @@ const KEPT: usize = 1 << 20;
 const PART_BYTES: u64 = MAPPED_BYTES as u64;
 /// A page for [`has_room`].
 const PROBE: u64 = 0x3a00_0000;
-const _: () =
-    assert!(PROBE + PAGE <= PARTS_START && PARTS_START + PARTS as u64 * PART_BYTES <= 0x5000_0000);
+const _: () = assert!(PARTS_START + PLACES as u64 * PART_BYTES <= libtoren::WINDOW_SPAN);
 
 /// Which places from `KEPT_START` are used, one bit each.
 static KEPT_USED: [AtomicU64; KEPT / 64] = [const { AtomicU64::new(0) }; KEPT / 64];

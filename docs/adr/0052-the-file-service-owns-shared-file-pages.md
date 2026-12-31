@@ -32,6 +32,8 @@ On Toren the files are in `tfs-server`, an ordinary process. The kernel knows no
    more than 1 MiB. Otherwise the fonts and tables that a large program only reads leave nothing for files that it writes to.
    *2026-12-31:* 896 parts (56 MiB). The browser in Steam's client maps 100 parts to write, 64 of them for one file. An app gets at most
    three times what is left for the others, so one that takes all it can gets 672.
+   *DOS-351:* the parts, and what the file held in those that can be written, are in the memory for ordinary programs, not in the
+   system's reserve. There are fewer while less than a sixteenth of the memory is left.
 6. **The kernel maps a part of an object** (`mem_map_object`, argument 6, ABI 0.61), because programs map, unmap and protect single pages.
    A process can map 128 objects instead of 16 (1024 since ABI 0.71).
 7. **Other access means mapping again.** For `mprotect` the runtime maps the pages anew, with a capability that has the right for it. A thread

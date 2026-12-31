@@ -42,8 +42,8 @@ pub trait Pages {
 struct Part {
     pages: Box<dyn Pages>,
     /// What the file holds there, if a program can change `pages`: to find out what it changed without the disk. `None` when that
-    /// is not known, or there was no memory for it.
-    saved: Option<Vec<u8>>,
+    /// is not known, or there was no memory for it. It is of the same kind as `pages`, and no client gets it.
+    saved: Option<Box<dyn Pages>>,
     /// The tree that it was made for.
     maker: usize,
     /// Some client can change it.
@@ -89,13 +89,13 @@ impl Mapped {
 
 impl<D: BlockDevice> Service<D> {
     /// `TREE_MAP` from the client of tree `id`: the memory that it gets a capability for, and whether it
-    /// may write there. `make` makes a part's memory, or gives `None` when there is no more.
+    /// may write there. `make` makes a part's memory, or gives `None` when there is no more. Kept pages of files then go first.
     #[allow(dead_code)] // the installer, which shares this file, serves nobody
     pub fn map_part(
         &mut self,
         id: usize,
         payload: &[u8],
-        make: impl FnOnce() -> Option<Box<dyn Pages>>,
+        mut make: impl FnMut() -> Option<Box<dyn Pages>>,
     ) -> Result<(&dyn Pages, bool), Code> {
         let (node, rest) = payload.split_first_chunk().ok_or(ERR_MALFORMED)?;
         let (start, rest) = rest.split_first_chunk().ok_or(ERR_MALFORMED)?;
@@ -130,18 +130,28 @@ impl<D: BlockDevice> Service<D> {
             }
             let mut data = buffer(MAPPED_BYTES)?;
             fs.read_into(vol, node, start, &mut data).map_err(code)?;
-            let pages = make().ok_or(ERR_GRANTS_FULL)?;
+            let kept = &mut self.trees.kept;
+            let pages = kept.with_room(&mut make).ok_or(ERR_GRANTS_FULL)?;
             pages.write(0, &data);
             let part = Part {
                 pages,
-                saved: writable.then_some(data),
+                saved: None,
                 maker: id,
                 writable: false,
             };
             self.trees.mapped.parts.insert(key, part);
         }
         let part = self.trees.mapped.parts.get_mut(&key).ok_or(ERR_INTERNAL)?;
-        part.writable |= writable;
+        if writable && !part.writable {
+            // Nobody could change the memory until now, so it is what the file holds.
+            let mut data = buffer(MAPPED_BYTES)?;
+            part.pages.read(0, &mut data);
+            part.saved = make();
+            if let Some(saved) = &part.saved {
+                saved.write(0, &data);
+            }
+            part.writable = true;
+        }
         if writable {
             self.trees.kept.changed(node, start, start + PART);
         }
@@ -176,8 +186,8 @@ impl<D: BlockDevice> Service<D> {
                 Ok(data) => {
                     let at = (from - start) as usize;
                     part.pages.write(at, &data);
-                    if let Some(saved) = &mut part.saved {
-                        saved[at..at + data.len()].copy_from_slice(&data);
+                    if let Some(saved) = &part.saved {
+                        saved.write(at, &data);
                     }
                 }
                 Err(_) => unreadable.push((file, start)),
@@ -215,27 +225,29 @@ impl<D: BlockDevice> Service<D> {
         let mut now = buffer(len)?;
         part.pages.read(0, &mut now);
         // If anything below fails, it is read from the file the next time.
-        let mut saved = match part.saved.take() {
-            Some(saved) => saved,
+        let saved = part.saved.take();
+        let mut before = buffer(len)?;
+        match &saved {
+            Some(saved) => saved.read(0, &mut before),
             None => {
-                let mut saved = buffer(MAPPED_BYTES)?;
-                fs.read_into(vol, file, start, &mut saved).map_err(code)?;
-                saved
+                fs.read_into(vol, file, start, &mut before).map_err(code)?;
             }
-        };
+        }
         let mut bytes = 0;
         let mut written = Ok(());
-        let both = now.chunks(PAGE).zip(saved[..len].chunks_mut(PAGE));
-        for (i, (now, saved)) in both.enumerate().filter(|(_, (now, saved))| now != saved) {
+        let both = now.chunks(PAGE).zip(before.chunks(PAGE));
+        for (i, (now, _)) in both.enumerate().filter(|(_, (now, before))| now != before) {
             bytes += now.len() as u64;
             written = fs.write(vol, file, start + (i * PAGE) as u64, now);
             if written.is_err() {
                 break;
             }
-            saved.copy_from_slice(now);
+            if let Some(saved) = &saved {
+                saved.write(i * PAGE, now);
+            }
         }
         if written.is_ok() {
-            part.saved = Some(saved);
+            part.saved = saved;
         }
         if bytes == 0 {
             return Ok(());
