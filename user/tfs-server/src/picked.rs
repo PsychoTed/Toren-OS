@@ -6,14 +6,16 @@
 //! and one that the user picked to be read is never written. Only what a program had mapped before stays in its memory. And
 //! the file does not get a name on the disk where the app has its own files, which would last longer than the grant.
 
+use super::objects::Grants;
 use super::trees::{Fields, put, put_entry, put_numbers};
 use super::{Code, Service, code};
 use crate::protocol::{
     ERR_DENIED, ERR_EXISTS, ERR_GRANTS_FULL, ERR_INTERNAL, ERR_IS_A_DIRECTORY, ERR_LOST,
-    ERR_MALFORMED, ERR_NOT_FOUND, ERR_REVOKED, KIND_DIR, KIND_FILE, PICKED, RIGHT_WRITE,
-    TREE_ADD_NAME, TREE_CLOSE_DOOR, TREE_DOOR, TREE_DOOR_FILE, TREE_HOLD, TREE_LIST, TREE_LOOKUP,
-    TREE_MAKE_ROOM, TREE_MAP, TREE_MODIFIED, TREE_PAGES, TREE_PICKS, TREE_READ, TREE_READ_SHARED,
-    TREE_RELEASE, TREE_RENAME, TREE_SIZE, TREE_SPACE, TREE_STAT, TREE_SYNC, TREE_WALK, TREE_WRITE,
+    ERR_MALFORMED, ERR_NOT_FOUND, ERR_REVOKED, FIRST_OFF_DISK, KIND_DIR, KIND_FILE, PICKED,
+    RIGHT_WRITE, TREE_ADD_NAME, TREE_CLOSE_DOOR, TREE_DOOR, TREE_DOOR_FILE, TREE_HOLD, TREE_LIST,
+    TREE_LOOKUP, TREE_MAKE_ROOM, TREE_MAP, TREE_MODIFIED, TREE_PAGES, TREE_PICKS, TREE_READ,
+    TREE_READ_SHARED, TREE_RELEASE, TREE_RENAME, TREE_SIZE, TREE_SPACE, TREE_STAT, TREE_SYNC,
+    TREE_WALK, TREE_WRITE,
 };
 use alloc::collections::BTreeMap;
 use alloc::string::ToString;
@@ -22,7 +24,7 @@ use tfs::dev::BlockDevice;
 use tfs::fs::ObjKind;
 
 /// The number of the folder with the picks, and after it those of the folders in it. The disk's objects count up from 1.
-const FOLDER: u64 = 1 << 55;
+const FOLDER: u64 = FIRST_OFF_DISK;
 /// One for the desktop's worker, which brings files that an app is started with, and one for the app's own service.
 const MAX_KEYS: usize = 2;
 /// Picks of one app while it runs.
@@ -37,12 +39,36 @@ pub(super) struct Picks {
     /// The grants of each file, the latest last: the user can pick one twice, once to be read and once to be written. One
     /// without grants stays here, or it would count as a file of the app's own.
     files: BTreeMap<u64, Vec<u64>>,
+    /// Whether the client may write each, as it could be told last, and `Grants::changes` then.
+    told: BTreeMap<u64, Option<bool>>,
+    told_at: Option<u64>,
 }
 
 impl Picks {
     /// Whether it is one of those that are not on the disk.
     pub(super) fn is_folder(node: u64) -> bool {
         node >= FOLDER
+    }
+
+    /// See [`Service::is_writable`].
+    fn is_writable(&self, grants: &Grants, file: u64) -> Option<bool> {
+        let badges = self.files.get(&file)?.iter();
+        let mut found = badges.rev().filter_map(|badge| grants.file(*badge));
+        found.next().map(|(_, _, write)| write)
+    }
+
+    /// The files where that is another than the last time.
+    pub(super) fn changed(&mut self, grants: &Grants) -> Vec<u64> {
+        if self.told_at.replace(grants.changes) == Some(grants.changes) {
+            return Vec::new();
+        }
+        let files = self.files.keys();
+        let now = files.map(|file| (*file, self.is_writable(grants, *file)));
+        let now: BTreeMap<_, _> = now.collect();
+        let is_new = |(file, now): &(&u64, &Option<bool>)| self.told.get(file) != Some(now);
+        let changed = now.iter().filter(is_new).map(|(file, _)| *file).collect();
+        self.told = now;
+        changed
     }
 }
 
@@ -54,7 +80,10 @@ impl<D: BlockDevice> Service<D> {
         if picks.any(|picks| picks.keys.contains(&key)) {
             return Err(ERR_EXISTS);
         }
-        let picks = &mut self.tree(id)?.picks;
+        let tree = self.tree(id)?;
+        // The folder [`PICKED`] comes.
+        tree.tell(tree.root);
+        let picks = &mut tree.picks;
         match picks {
             Some(picks) if picks.keys.len() >= MAX_KEYS => return Err(ERR_EXISTS),
             Some(picks) => picks.keys.push(key),
@@ -63,6 +92,8 @@ impl<D: BlockDevice> Service<D> {
                     keys: [key].into(),
                     folders: Vec::new(),
                     files: BTreeMap::new(),
+                    told: BTreeMap::new(),
+                    told_at: None,
                 });
             }
         }
@@ -102,15 +133,14 @@ impl<D: BlockDevice> Service<D> {
         let grants = picks.files.entry(file).or_default();
         grants.retain(|grant| self.grants.has(*grant) && *grant != badge);
         grants.push(badge);
+        picks.told_at = None;
         let number = u32::try_from(folder + 1).map_err(|_| ERR_INTERNAL)?;
         Ok((number, name))
     }
 
     /// Whether `file` is there to be written, or only to be read: what the user said last counts. `None`: its grants are gone.
     fn is_writable(&self, picks: &Picks, file: u64) -> Option<bool> {
-        let grants = picks.files.get(&file)?.iter();
-        let mut grants = grants.rev().filter_map(|badge| self.grants.file(*badge));
-        grants.next().map(|(_, _, write)| write)
+        picks.is_writable(&self.grants, file)
     }
 
     /// Whether the client of tree `id` may ask for this, or through `door` one that has only a part of it.

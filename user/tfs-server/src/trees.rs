@@ -19,6 +19,7 @@ use super::home::Home;
 use super::kept::Kept;
 use super::mapped::Mapped;
 use super::picked::Picks;
+use super::told::Counts;
 use super::{Code, Service, code};
 use crate::access::{self, UNLINKED_ROOT};
 use crate::protocol::{
@@ -30,7 +31,8 @@ use crate::protocol::{
     TREE_RELEASE, TREE_REMOVE, TREE_RENAME, TREE_SIZE, TREE_SPACE, TREE_STAT, TREE_SYNC, TREE_WALK,
     TREE_WRITE,
 };
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use tfs::dev::BlockDevice;
 use tfs::format::BLOCK_SIZE;
@@ -42,7 +44,7 @@ pub const MAX_TREES: usize = 31;
 const MAX_HELD: usize = 4096;
 /// Objects that are known without being held: the ones that were used last. The client looks a path up again for each use, or
 /// uses the same folder again and again.
-const MAX_RECENT: usize = 4096;
+const MAX_RECENT: usize = if cfg!(test) { 256 } else { 4096 };
 /// Sockets with names.
 const MAX_SOCKETS: usize = 4096;
 /// The file in [`UNLINKED_ROOT`] with the numbers of the sockets, 8 bytes each. Programs leave their
@@ -108,7 +110,11 @@ pub(super) struct Tree {
     held: BTreeSet<u64>,
     /// Folders that were removed while they were held, as they were.
     gone: BTreeMap<u64, Inode>,
-    recent: VecDeque<u64>,
+    /// The nodes that were used last, up to half of [`MAX_RECENT`], and those before them.
+    recent: BTreeSet<u64>,
+    older: BTreeSet<u64>,
+    /// From `TREE_COUNTS`.
+    pub(super) counts: Option<Box<dyn Counts>>,
     pub(super) lost: bool,
     pub(super) doors: Doors,
 }
@@ -195,19 +201,32 @@ impl Trees {
 }
 
 impl Tree {
-    /// Whether the client may name it. One that is used is not forgotten for the next half of [`MAX_RECENT`].
+    /// Whether the client may name it.
+    pub(super) fn knows(&self, node: u64) -> bool {
+        node == self.root
+            || [&self.held, &self.recent, &self.older]
+                .iter()
+                .any(|nodes| nodes.contains(&node))
+    }
+
+    /// The same for one that it names now, which is then not forgotten for the next half of [`MAX_RECENT`].
     fn uses(&mut self, node: u64) -> bool {
-        if node == self.root || self.held.contains(&node) {
-            return true;
+        let known = self.knows(node);
+        if self.older.contains(&node) {
+            self.remember(node);
         }
-        let Some(at) = self.recent.iter().rposition(|n| *n == node) else {
-            return false;
-        };
-        if at < self.recent.len() / 2 {
-            self.recent.remove(at);
-            self.recent.push_back(node);
+        known
+    }
+
+    fn remember(&mut self, node: u64) {
+        if self.recent.len() >= MAX_RECENT / 2 {
+            self.older = core::mem::take(&mut self.recent);
+            // The client is not told of changes to what is forgotten. It must not use its answers about that any more, and has
+            // the time until the next half is full to be done with those that it uses now.
+            self.tell_all();
         }
-        true
+        self.older.remove(&node);
+        self.recent.insert(node);
     }
 
     /// What the client holds.
@@ -217,15 +236,14 @@ impl Tree {
 
     fn learn(&mut self, node: u64) {
         if !self.uses(node) {
-            if self.recent.len() >= MAX_RECENT {
-                self.recent.pop_front();
-            }
-            self.recent.push_back(node);
+            self.remember(node);
         }
     }
 
     fn forget(&mut self, node: u64) {
-        self.recent.retain(|n| *n != node);
+        self.tell(node);
+        self.recent.remove(&node);
+        self.older.remove(&node);
     }
 }
 
@@ -951,7 +969,6 @@ impl<D: BlockDevice> Service<D> {
                     return Err(ERR_GRANTS_FULL);
                 }
                 tree.held.insert(node);
-                tree.forget(node);
                 Ok(0)
             }
             TREE_RELEASE => {
@@ -960,6 +977,8 @@ impl<D: BlockDevice> Service<D> {
                 tree.held.remove(&node);
                 if tree.gone.remove(&node).is_none() && !self.trees.unlinked.contains(&node) {
                     tree.learn(node);
+                } else {
+                    tree.forget(node);
                 }
                 let let_go = self.let_go(node);
                 match self.drop_unlinked(node) {

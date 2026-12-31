@@ -90,8 +90,8 @@ mod target {
     use crate::ahead::ReadsAhead;
     use crate::block::BlockClient;
     use crate::protocol::{
-        self, ERR_MALFORMED, FAILURE, SHARED_BYTES, TREE_DOOR, TREE_MAP, TREE_PAGES, TREE_READ,
-        TREE_READ_SHARED,
+        self, ERR_MALFORMED, FAILURE, SHARED_BYTES, TREE_COUNTS, TREE_DOOR, TREE_MAP, TREE_PAGES,
+        TREE_READ, TREE_READ_SHARED,
     };
     use crate::service::{
         CHUNK_LOG2, DiskKind, POOL_BLOCKS, Service, classify, objects::Answer, parse_unlock,
@@ -255,6 +255,9 @@ mod target {
         // SAFETY: this thread holds the lock (see `Shared`).
         let pool = unsafe { &mut *POOL.0.get() };
         let result = f(pool);
+        if let Some(service) = &mut pool.service {
+            service.tell_changes();
+        }
         let service = pool.service.as_mut();
         let more_to_remove = service.is_some_and(|service| service.more_to_remove());
         lock.signal(FREE)?;
@@ -884,6 +887,11 @@ mod target {
                     given = object;
                     (op, len)
                 }
+                Ok(p) if p.op == TREE_COUNTS => {
+                    let (op, len, object) = lend_counts(id, p.payload, out)?;
+                    given = object;
+                    (op, len)
+                }
                 Ok(p) if p.op == TREE_PAGES => {
                     let (op, len, object) = lend_part(id, p.payload, out, buffers)?;
                     given = object;
@@ -965,6 +973,27 @@ mod target {
                 service.handle_tree(id, op, payload, out, file_time_ns())
             }
             None => failure(out, protocol::ERR_INTERNAL),
+        })
+    }
+
+    /// `TREE_COUNTS`.
+    fn lend_counts(
+        id: usize,
+        payload: &[u8],
+        out: &mut [u8],
+    ) -> Result<(u32, usize, Option<OwnedHandle>), Error> {
+        let lent = with_pool(|pool| {
+            let service = pool.service.as_mut().ok_or(protocol::ERR_INTERNAL)?;
+            let counts = service.lend_counts(id, payload, crate::shared::counts)?;
+            // Only a full table of capabilities refuses.
+            counts.share().map_err(|_| protocol::ERR_GRANTS_FULL)
+        })?;
+        Ok(match lent {
+            Ok(object) => (TREE_COUNTS, 0, Some(object)),
+            Err(code) => {
+                let (op, len) = failure(out, code);
+                (op, len, None)
+            }
         })
     }
 

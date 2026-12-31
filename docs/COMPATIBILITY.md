@@ -154,6 +154,9 @@ What it costs in QEMU without hardware virtualization, so only the relations say
 Most of the last one is reading the file. Reads of 16 KiB and more go through memory that the file service shares, 128 KiB at a
 time (`TREE_READ_SHARED`); with 4 KiB messages it was 330 ms. It has not been measured on a real computer yet.
 
+What the file service has said about names and files is kept in the program for as long as nothing has changed
+([ADR-0079](adr/0079-linux-programs-keep-what-they-were-told-about-files.md)). Opening a file always asks the service.
+
 `linux /linux/...` starts a small program of ours, which calls `execve` with the file (`user/linux-image/src/starter.rs`). So
 the size of the file does not matter, only the parts in use are read, and scripts and links work as from any other program. As
 on Linux the file must be executable; a file whose permission bits were never set is. A program outside `/linux` is read

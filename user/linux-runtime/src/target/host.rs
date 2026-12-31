@@ -5,13 +5,14 @@ use super::heap::{MAP_ON_DEMAND, MAP_WRITE};
 use super::link::{Link, Shared};
 use super::network::Net;
 use super::threads::Threads;
-use super::{PAGE, SHARED, fail};
+use super::{COUNTS_PAGES, PAGE, SHARED, fail};
 use crate::app;
 use crate::files::Service;
+use crate::files::told::Counts;
 use crate::pages::{FilePages, Pages, State};
 use crate::protocol::{
-    self, ERR_GRANTS_FULL, FAILURE, MAP_IF_WRITTEN, MAP_OR_COPY, MAPPED_BYTES, PICKED_FILE,
-    SHARED_PAGES, TREE_DOOR, TREE_MAP, TREE_PAGES, TREE_PICKS, TREE_READ_SHARED,
+    self, COUNTS, ERR_GRANTS_FULL, FAILURE, MAP_IF_WRITTEN, MAP_OR_COPY, MAPPED_BYTES, PICKED_FILE,
+    SHARED_PAGES, TREE_COUNTS, TREE_DOOR, TREE_MAP, TREE_PAGES, TREE_PICKS, TREE_READ_SHARED,
 };
 use crate::text::{Output, for_console};
 use alloc::boxed::Box;
@@ -297,6 +298,41 @@ impl Service for FileService {
         // SAFETY: just mapped, and `copy_shared` left no references.
         unsafe { libtoren::mem_unmap(at, SHARED_PAGES * PAGE) }.ok()?;
         whole.then_some(len)
+    }
+
+    fn counts(&mut self, place: usize) -> Option<Box<dyn Counts>> {
+        let mut bytes = [0; HEADER_SIZE];
+        let size = protocol::encode(&mut bytes, TREE_COUNTS, 0).ok()?;
+        let mut message = Message::new(&mut bytes).ok()?;
+        message.set_len(size).ok()?;
+        self.0.call(&mut message, Deadline::Never).ok()?;
+        let memory = message.caps().next().map(OwnedHandle::from_received)?;
+        if place >= MOST {
+            return None;
+        }
+        let at = window(COUNTS_PAGES) + place as u64 * PAGE;
+        // SAFETY: the page of the window is reserved for this place.
+        unsafe { libtoren::mem_map_object_part(memory.handle(), at, false, 0, 1) }.ok()?;
+        Some(Box::new(CountsPage(at)))
+    }
+}
+
+/// The counts of a place, mapped at this address.
+struct CountsPage(u64);
+
+impl Counts for CountsPage {
+    fn read(&self, at: usize) -> u64 {
+        assert!(at < COUNTS);
+        // SAFETY: inside the page, which stays mapped until this is dropped. Only the service writes there, whole words at a time. If
+        // it revokes the mapping there are zeros.
+        unsafe { AtomicU64::from_ptr((self.0 as *mut u64).add(at)) }.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for CountsPage {
+    fn drop(&mut self) {
+        // SAFETY: mapped by `counts`, and nothing has references there. In a copy of the process there is nothing.
+        let _ = unsafe { libtoren::mem_unmap(self.0, PAGE) };
     }
 }
 

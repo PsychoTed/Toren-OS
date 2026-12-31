@@ -50,6 +50,8 @@ const SOUND: [u64; 2] = [0x3880_0000, 0x3890_0000];
 const CARDS: u64 = 0x38a0_0000;
 /// What the file service shares for a large read (`host.rs`).
 const SHARED: u64 = 0x3900_0000;
+/// A page for each place that the program has files in.
+const COUNTS_PAGES: u64 = 0x3980_0000;
 /// The system's font, while an app is prepared.
 const FONT: u64 = 0x3a00_0000;
 /// The programs of the app's own X server, while it is prepared.

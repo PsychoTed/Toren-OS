@@ -320,6 +320,22 @@ pub const TREE_WALK: u32 = 66;
 /// Empty: one step towards that all room that was given back is free. TFS keeps the room of what was removed until
 /// some more saves are done. Reply: `u8`, 1 while there is more to do.
 pub const TREE_MAKE_ROOM: u32 = 67;
+/// Empty: the tree's counts (ADR-0079). Reply: empty, and a capability to map one page read-only, the same for all clients of
+/// the tree. It holds [`COUNTS`] `u64`. The first is 0 when the counts are worth nothing any more, and goes up when all answers may
+/// have changed. That at [`count_of`] a node goes up when something about the node has: its `META`, where a link leads, or which names there
+/// are in a folder. Each goes up before anybody gets an answer that shows the change. So what the server said about a node is
+/// what it would say again, for as long as these two are as they were *before* it was asked. Only answers about nodes below
+/// [`FIRST_OFF_DISK`] can be kept so. Not through a door.
+pub const TREE_COUNTS: u32 = 68;
+pub const COUNTS: usize = 512;
+/// Nodes from here on are not on the disk ([`PICKED`]).
+pub const FIRST_OFF_DISK: u64 = 1 << 55;
+
+/// Where `node` is counted. Others can be too.
+pub const fn count_of(node: u64) -> usize {
+    1 + (node % (COUNTS as u64 - 1)) as usize
+}
+
 /// The program is as well served with a copy of the file, so the last places are kept for others.
 pub const MAP_OR_COPY: u8 = 2;
 /// Without such a client: `ERR_GRANTS_FULL`, and a copy is as good.
