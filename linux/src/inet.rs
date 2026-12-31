@@ -362,6 +362,11 @@ impl Process {
                 }
                 Phase::Connecting => {}
                 Phase::Connected if inet.announced => return Err(Errno::EISCONN),
+                // Also when it is there at once, as in the program itself. Linux says so every time, and Chromium in Wine waits for
+                // an event that comes only then.
+                Phase::Connected if began && flags & raw::O_NONBLOCK != 0 => {
+                    return Err(Errno::EINPROGRESS);
+                }
                 Phase::Connected => {
                     self.inet_mut(fd)?.announced = true;
                     return Ok(0);
@@ -1405,6 +1410,21 @@ mod tests {
             assert_eq!(w.call(__NR_recvfrom, &[fd, BUFFER, 8, peek]), 1);
             assert_eq!(w.call(__NR_read, &[fd, BUFFER, 8]), 1);
         }
+    }
+
+    #[test]
+    fn a_connection_that_is_there_at_once_is_on_its_way_for_who_does_not_wait() {
+        let mut w = World::new(0);
+        let fd = w.socket(net::SOCK_STREAM | raw::O_NONBLOCK);
+        assert_eq!(w.connect(fd, FAR, 80), error(Errno::EINPROGRESS));
+        assert_eq!(w.poll(fd, raw::POLLOUT), raw::POLLOUT);
+        assert_eq!(w.option(fd, net::SO_ERROR), 0);
+        assert_eq!(w.connect(fd, FAR, 80), 0);
+        assert_eq!(w.connect(fd, FAR, 80), error(Errno::EISCONN));
+        // It can also be used without asking once more.
+        let fd = w.socket(net::SOCK_STREAM | raw::O_NONBLOCK);
+        assert_eq!(w.connect(fd, FAR, 80), error(Errno::EINPROGRESS));
+        assert_eq!(w.send(fd, b"x"), 1);
     }
 
     #[test]

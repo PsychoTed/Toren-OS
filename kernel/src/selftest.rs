@@ -1259,6 +1259,9 @@ fn test_timer() -> bool {
 /// A new thread runs at once on a core that rests, not at that core's next timer tick (DOS-319), whether it may run on any
 /// core or on one only. This core has no time for it: it spins until the thread has run. The rounds start all over the 10 ms between
 /// two ticks, so that without the interrupt the median is about 5 ms.
+///
+/// A slow round alone is no fault: a processor of QEMU can stand still for a second (DOS-336). That the thread does not run although
+/// its core ticks and has nothing to do is one, see [`spawned_ran`].
 #[cfg(feature = "selftest")]
 fn test_spawn_ipi() -> bool {
     use crate::sched;
@@ -1272,10 +1275,10 @@ fn test_spawn_ipi() -> bool {
     let threads = sched::list().len();
     let mut ok = true;
     for pinned in [false, true] {
-        let mut waits = [u64::MAX; ROUNDS];
+        let mut waits = [0; ROUNDS];
         for (round, wait) in waits.iter_mut().enumerate() {
             // The thread before this one is gone, and the other cores rest.
-            ok &= sched::wait_threads(threads, 5000);
+            let mut ran = sched::wait_threads(threads, 5000);
             RAN_AT.store(0, Ordering::SeqCst);
             let rested = arch::monotonic_ns() + round as u64 * 10_000_000 / ROUNDS as u64;
             while arch::monotonic_ns() < rested {
@@ -1284,22 +1287,56 @@ fn test_spawn_ipi() -> bool {
             let run = || RAN_AT.store(arch::monotonic_ns(), Ordering::SeqCst);
             let start = arch::monotonic_ns();
             let other = (arch::cpu_index() + 1) % cpus;
-            ok &= if pinned { sched::spawn_on(other, "test-spawn", run) } else { sched::spawn("test-spawn", run) }.is_ok();
-            while RAN_AT.load(Ordering::SeqCst) == 0 && arch::monotonic_ns() - start < 1_000_000_000 {
-                core::hint::spin_loop();
+            ran &= if pinned { sched::spawn_on(other, "test-spawn", run) } else { sched::spawn("test-spawn", run) }.is_ok();
+            if !ran || !spawned_ran(&RAN_AT, pinned.then_some(other)) {
+                crate::test::line(format_args!("spawn_ipi pinned={pinned} round={round} did not run"));
+                return false;
             }
-            if let ran @ 1.. = RAN_AT.load(Ordering::SeqCst) {
-                *wait = ran - start;
-            }
+            *wait = RAN_AT.load(Ordering::SeqCst) - start;
         }
         waits.sort_unstable();
         let (median, longest) = (waits[ROUNDS / 2], waits[ROUNDS - 1]);
-        if longest == u64::MAX || median >= 2_000_000 {
+        if median >= 2_000_000 {
             crate::test::line(format_args!("spawn_ipi pinned={pinned} median_ns={median} longest_ns={longest}"));
             ok = false;
         }
     }
     ok && sched::wait_threads(threads, 5000)
+}
+
+/// Spins until the new thread has stored when it ran. `false` if it has not after a second, and the idle thread of `core` (or, if the new
+/// one may run on any, those of all other cores) then gets 100 more timer ticks: a core that stands still gets none, and one that works
+/// takes the new thread at its first. After 30 s it is `false` in any case.
+#[cfg(feature = "selftest")]
+fn spawned_ran(ran_at: &core::sync::atomic::AtomicU64, core: Option<usize>) -> bool {
+    use core::sync::atomic::Ordering;
+    let ran_within = |ns: u64| {
+        let start = arch::monotonic_ns();
+        while ran_at.load(Ordering::SeqCst) == 0 && arch::monotonic_ns() - start < ns {
+            core::hint::spin_loop();
+        }
+        ran_at.load(Ordering::SeqCst) != 0
+    };
+    if ran_within(1_000_000_000) {
+        return true;
+    }
+    let me = arch::cpu_index();
+    // How many idle threads there are, and their ticks.
+    let idle = || {
+        let threads = crate::sched::list();
+        let idle = threads.iter().filter(|t| t.name.starts_with("idle/") && core.map_or(t.cpu != me, |core| t.cpu == core));
+        idle.fold((0, 0), |(cores, ticks), t| (cores + 1, ticks + t.ticks))
+    };
+    let (cores, before) = idle();
+    for _ in 0..300 {
+        if ran_within(100_000_000) {
+            return true;
+        }
+        if idle().1 >= before + 100 * cores {
+            return false;
+        }
+    }
+    false
 }
 
 /// A thread woken on an idle core runs at once, not at that core's next
