@@ -257,6 +257,8 @@ disks. Those had grown to 68 KiB of it (732 KiB with them, 664 without).
   The self-test `user_counter` computes the time from the processor's counter on every core, as programs may, and compares it
   with the kernel's just before and after.
   The self-test `spawn_ipi` checks that a new thread runs at once on a core that rests, and not at its next tick.
+  The median of 21 starts counts, so a processor of QEMU that stands still for a second does not fail it. A thread that does not run although
+  its core gets timer ticks and has nothing to do fails it at once.
   The self-test `spawn_smp` creates and exits threads from all cores simultaneously and checks that
   no stack was freed while a core stood on it, `tlb_shootdown` that another core forgets an
   old mapping.
