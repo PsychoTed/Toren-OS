@@ -276,8 +276,20 @@ impl Network {
         });
         if let Some(ring) = self.link.ring() {
             let mut broken = false;
-            while let Some(length) = card.sent(ram, &mut self.frame) {
-                // A full ring loses the frame, as a network may.
+            loop {
+                // What there is no room for stays with the guest (DOS-346): the service signals when it has taken some. To lose it
+                // here would make every connection slow, because TCP takes that for a crowded network.
+                match ring.can_send() {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(_) => {
+                        broken = true;
+                        break;
+                    }
+                }
+                let Some(length) = card.sent(ram, &mut self.frame) else {
+                    break;
+                };
                 broken |= ring.send(&self.frame[..length]).is_err();
             }
             if broken {
