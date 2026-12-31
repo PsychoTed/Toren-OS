@@ -630,8 +630,8 @@ parts for .NET programs (Mono) and for web pages in programs (Gecko), and the ru
 * **`make iso` fetches them** when the ones in `vendor/` are more than a day old, so a new ISO has new versions.
   `make iso LINUX_APPS=` leaves them out, and so do the builds on GitHub. With Wine the ISO is about 760 MB instead of 130 MB,
   and the apps take about 1.4 GB on the disk.
-* **Only the entries that install load the bundle.** The kernel gives the installer a copy of it to read, if it needs no more than a
-  quarter of the free memory.
+* **Only the entries that install load the bundle.** The installer reads it where the boot loader put it, so it takes no more memory than
+  that, and the window does not wait for a copy. For this `make iso` fills the file's last page with zeros.
 * **It is done last, before the partition table is written.** If it fails, or if there is no room, Toren is installed without the
   apps, the installer says so, and the app library has them.
 * A disk that is updated from the stick does not get them. They are in the app library.
