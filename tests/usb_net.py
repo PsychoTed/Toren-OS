@@ -57,6 +57,7 @@ HERE = """twice: Err(AddrInUse)
 to itself: hello
 much: all of it
 the copy: 0
+without waiting: [-115, 0, -106]
 passed on: 0
 came without a network: 0
 on its way: Err(WouldBlock), Some(0)
