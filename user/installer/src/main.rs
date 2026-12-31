@@ -107,6 +107,9 @@ mod lock;
 #[allow(dead_code)] // shared with the package service
 mod disk;
 
+#[cfg_attr(not(target_os = "none"), allow(dead_code))]
+mod commands;
+
 #[cfg(target_os = "none")]
 mod target {
     use crate::ask::{self, Console, Protection, Secrets, Stop};
@@ -227,6 +230,7 @@ mod target {
     // After `say!`, which it uses.
     mod apps;
     mod disks;
+    mod partitions;
     mod place;
     mod update;
     mod write;
@@ -497,6 +501,7 @@ mod target {
                 say!("    the whole disk{volume}\n");
             }
         }
+        partitions::list_free(block, disk.sector_size);
         if count < disk.partitions as usize {
             say!("    ... and {} more\n", disk.partitions as usize - count);
         }
@@ -589,6 +594,9 @@ mod target {
                 return 1;
             }
         };
+        if let Some(change) = crate::commands::parse(typed) {
+            return partitions::change(block, &disk, change, expected);
+        }
         let Some(layout) = gpt::install_layout(disk.sector_size, disk.sectors) else {
             say!(
                 "installer: the disk is too small (at least 1.6 GiB is needed): nothing written\n"
@@ -645,6 +653,7 @@ mod target {
                 );
             }
             encryption_note();
+            say!("To make partitions first: `install partitions`.\n");
             say!("To erase {} (", disk.name());
             size(disk.bytes());
             say!(

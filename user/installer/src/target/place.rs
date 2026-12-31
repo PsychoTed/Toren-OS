@@ -78,7 +78,7 @@ impl Room {
         );
         encryption_note();
         say!(
-            "To install Toren OS on {} ({}), type this code (valid until restart):\n    install \
+            "To make partitions first: `install partitions`.\nTo install Toren OS on {} ({}), type this code (valid until restart):\n    install \
              {}\n",
             disk.name(),
             Size(disk.bytes()),

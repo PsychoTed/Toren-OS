@@ -45,6 +45,13 @@ pub const EFI_SYSTEM: Guid = guid(
     0x11D2,
     [0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B],
 );
+/// Linux' own file systems.
+pub const LINUX_FS: Guid = guid(
+    0x0FC6_3DAF,
+    0x8483,
+    0x4772,
+    [0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47, 0x7D, 0xE4],
+);
 pub const MS_BASIC_DATA: Guid = guid(
     0xEBD0_A0A2,
     0xB9E5,
@@ -1119,6 +1126,25 @@ pub enum NoRoom {
     Small,
 }
 
+/// The free spaces between the partitions `used`, 1 MiB aligned, in no order.
+fn spaces(size: u64, usable: Range, used: &[Range]) -> impl Iterator<Item = Range> {
+    // One begins where the usable range or a partition's end is, and goes up to the next partition.
+    let starts = used.iter().map(|&(_, last)| last + 1);
+    core::iter::once(usable.0)
+        .chain(starts)
+        .filter(|&start| !used.iter().any(|&(f, l)| f <= start && start <= l))
+        .filter_map(move |start| {
+            let ends = used.iter().map(|&(first, _)| first);
+            let end = ends
+                .filter(|&first| first > start)
+                .fold(usable.1 + 1, u64::min);
+            // On the disk, so no overflow in bytes.
+            let from = (start * size).div_ceil(ALIGN) * ALIGN / size;
+            let to = end * size / ALIGN * ALIGN / size;
+            (to > from).then(|| (from, to - 1))
+        })
+}
+
 /// The largest free space on a disk with other systems. Reads the table again, and nothing is
 /// written. The caller has dealt with a table that a cut-off [`add`] left ([`half_added`]):
 /// `status` is ignored for the bits that it can leave when `half` is set.
@@ -1181,23 +1207,10 @@ pub fn room(
         return Ok(Err(NoRoom::Full));
     }
     let used = &used[..count];
-    // A free space begins where the usable range or a partition's end is, and goes up to the next
-    // partition.
-    let starts = used.iter().map(|&(_, last)| last + 1);
     let mut best: Option<Range> = None;
-    for start in core::iter::once(head.first_usable).chain(starts) {
-        if used.iter().any(|&(f, l)| f <= start && start <= l) {
-            continue;
-        }
-        let ends = used.iter().map(|&(first, _)| first);
-        let end = ends
-            .filter(|&first| first > start)
-            .fold(head.last_usable + 1, u64::min);
-        // On the disk, so no overflow in bytes.
-        let from = (start * size).div_ceil(ALIGN) * ALIGN / size;
-        let to = end * size / ALIGN * ALIGN / size;
-        if to > from && best.is_none_or(|(f, l)| to - from > l + 1 - f) {
-            best = Some((from, to - 1));
+    for space in spaces(size, (head.first_usable, head.last_usable), used) {
+        if best.is_none_or(|(f, l)| space.1 - space.0 > l - f) {
+            best = Some(space);
         }
     }
     Ok(match best.filter(|&area| layout_in(size, area).is_some()) {
@@ -1396,6 +1409,142 @@ pub fn mend<D: Sectors>(
     flush(dev)
 }
 
+/// A change that a person asked for, of a disk's table that is intact.
+#[derive(Clone, Copy, Debug)]
+pub enum Edit<'a> {
+    /// A new partition in a free space, 1 MiB aligned at both ends. It gets the first empty place.
+    Create(NewEntry<'a>),
+    /// The partition with this 0-based place and GUID goes. What is in it stays on the disk, but nothing
+    /// finds it any more.
+    Delete(u32, Guid),
+}
+
+/// Every free space that [`Edit::Create`] can use, in the order of the disk. Nothing for a table that
+/// cannot be changed.
+#[inline(never)] // the list of partitions is 2 KiB, on a small stack
+pub fn free(
+    dev: &mut impl Sectors,
+    table: &Table,
+    buf: &mut [u8; MAX_SECTOR],
+    mut visit: impl FnMut(Range),
+) -> Result<(), &'static str> {
+    if table.kind != Kind::Gpt || table.status != 0 {
+        return Ok(());
+    }
+    let Some(head) = head(dev, buf, 1)? else {
+        return Ok(());
+    };
+    let mut used = [(0u64, 0u64); MAX_USED];
+    let mut count = 0usize;
+    entries(dev, table, 0, buf, |e| {
+        if let Some(place) = used.get_mut(count) {
+            *place = (e.first, e.last);
+            count += 1;
+        }
+        true
+    })?;
+    let used = &used[..count];
+    let usable = (head.first_usable, head.last_usable);
+    let mut from = 0;
+    while let Some(next) = spaces(dev.sector_size(), usable, used)
+        .filter(|space| space.0 >= from)
+        .min()
+    {
+        visit(next);
+        from = next.1 + 1;
+    }
+    Ok(())
+}
+
+/// Make one change, and return the place of the entry. Every other entry stays byte for byte, and so does the
+/// protective MBR.
+///
+/// `table` is what the person was shown: one that is not the same any more is refused before anything is
+/// written. As in [`add`] the backup copy is written first. A change that was cut off is known by [`half_edited`].
+pub fn edit<D: Sectors>(
+    dev: &mut D,
+    table: &Table,
+    edit: &Edit<'_>,
+    buf: &mut [u8; MAX_SECTOR],
+    mut flush: impl FnMut(&mut D) -> Result<(), &'static str>,
+) -> Result<u32, &'static str> {
+    let now = read_with(dev, buf)?;
+    if now != *table || now.kind != Kind::Gpt || now.status != 0 {
+        return Err("the partition table changed since it was read, or is damaged");
+    }
+    let (slot, raw) = match edit {
+        Edit::Create(new) => {
+            let size = dev.sector_size();
+            let aligned = |lba: u64| {
+                lba.checked_mul(size)
+                    .is_some_and(|at| at.is_multiple_of(ALIGN))
+            };
+            let mut fits = false;
+            free(dev, &now, buf, |(first, last)| {
+                fits |= first <= new.first && new.first <= new.last && new.last <= last;
+            })?;
+            if !fits || !aligned(new.first) || !aligned(new.last + 1) {
+                return Err("there is no such free space");
+            }
+            if new.kind == [0; 16] || new.guid == [0; 16] || new.name.encode_utf16().count() > 36 {
+                return Err("not a partition");
+            }
+            let mut place = 0;
+            entries(dev, &now, 0, buf, |e| {
+                let taken = e.slot == place;
+                place += u32::from(taken);
+                taken
+            })?;
+            if place >= now.slots {
+                return Err("the partition table is full");
+            }
+            (place, new.raw())
+        }
+        Edit::Delete(slot, guid) => {
+            let mut known = false;
+            entries(dev, &now, 0, buf, |e| {
+                known = e.slot == *slot && e.guid == *guid;
+                e.slot < *slot
+            })?;
+            if !known {
+                return Err("there is no such partition");
+            }
+            (*slot, [0; ENTRY])
+        }
+    };
+    let last = dev.sectors() - 1;
+    copy_table(dev, buf, 1, last, |n| (n == slot).then_some(raw))?;
+    flush(dev)?;
+    copy_table(dev, buf, last, 1, |_| None)?;
+    flush(dev)?;
+    Ok(slot)
+}
+
+/// How [`mend`] makes a table whole of which one copy is damaged, or whose copies differ, as a cut-off
+/// [`edit`] leaves it. `None` for an intact table and every other damage. While the primary is valid it counts,
+/// because every system goes by it: then the change was not made. For a person to decide, since the
+/// damage can have another cause. [`half_added`] is asked first: an installation is finished instead.
+pub fn half_edited(
+    dev: &mut impl Sectors,
+    table: &Table,
+    buf: &mut [u8; MAX_SECTOR],
+) -> Result<Option<Half>, &'static str> {
+    if table.kind != Kind::Gpt || table.status == 0 || table.status & !CONVERT_STATUS != 0 {
+        return Ok(None);
+    }
+    let last = dev.sectors() - 1;
+    let (Some(p), Some(b)) = (head(dev, buf, 1)?, head(dev, buf, last)?) else {
+        return Ok(None);
+    };
+    if !p.same_shape(&b) || p.alternate != last || b.alternate != 1 {
+        return Ok(None);
+    }
+    Ok(Some(match table.status & PRIMARY_BAD {
+        0 => Half::Back,
+        _ => Half::Forward,
+    }))
+}
+
 /// The GPT names of the two slots.
 pub const SLOT_NAMES: [&str; 2] = ["Toren system A", "Toren system B"];
 
@@ -1473,7 +1622,7 @@ pub fn write_table(
     let mut buf = [0u8; MAX_SECTOR];
     sector(dev, &mut buf)?;
     let (first_usable, last_usable) = usable(dev)?;
-    if entries.is_empty() || entries.len() > NEW_SLOTS as usize {
+    if entries.len() > NEW_SLOTS as usize {
         return Err("bad entry count");
     }
     for (i, e) in entries.iter().enumerate() {
@@ -2435,11 +2584,14 @@ mod tests {
             &[e(2048, last + 1)],
             &[e(4096, 2048)],
             &[e(2048, 4095), e(4000, 8000)],
-            &[],
         ] {
             assert!(write_table(&mut img, [1; 16], bad).is_err());
         }
         assert!(img.data.iter().all(|&b| b == 0));
+        // None at all is a table too, that partitions are added to later.
+        write_table(&mut img, [1; 16], &[]).unwrap();
+        let table = read(&mut img).unwrap();
+        assert_eq!((table.kind, table.status, table.used), (Kind::Gpt, 0, 0));
     }
 
     /// A large disk of which only the written sectors take memory.
@@ -2505,6 +2657,12 @@ mod tests {
             assert_eq!(buf.len() as u64, self.size);
             self.at(lba).copy_from_slice(buf);
             Ok(())
+        }
+    }
+
+    impl Sparse {
+        fn guid(&mut self, slot: usize) -> Guid {
+            raw_entries(self)[slot][16..32].try_into().unwrap()
         }
     }
 
@@ -2709,6 +2867,140 @@ mod tests {
                     assert_eq!(whole, table);
                 } else {
                     assert_eq!(installed(&mut img), (0, Some(layout)));
+                }
+            }
+        }
+    }
+
+    fn free_spaces(img: &mut Sparse) -> Vec<Range> {
+        let table = read(img).unwrap();
+        let mut all = Vec::new();
+        free(img, &table, &mut [0; MAX_SECTOR], |space| all.push(space)).unwrap();
+        all
+    }
+
+    fn new_part(size: u64, from: u64, mib: u64) -> Edit<'static> {
+        Edit::Create(NewEntry {
+            guid: [31; 16],
+            name: "Games",
+            ..part(size, MS_BASIC_DATA, from, mib)
+        })
+    }
+
+    #[test]
+    fn partitions_come_and_go() {
+        for size in [512, 4096] {
+            let at = |mib: u64| mib * MIB / size;
+            let mut img = beside(size);
+            let start = img.clone();
+            let spaces = vec![(at(500), at(3499) - 1), (at(4001), at(6143) - 1)];
+            assert_eq!(free_spaces(&mut img), spaces);
+            let table = read(&mut img).unwrap();
+            let before = raw_entries(&mut img);
+            // In the middle of the second space, in the first empty place.
+            let new = new_part(size, 4100, 1000);
+            assert_eq!(
+                edit(&mut img, &table, &new, &mut [0; MAX_SECTOR], |_| Ok(())),
+                Ok(3)
+            );
+            let now = read(&mut img).unwrap();
+            assert_eq!((now.status, now.used), (0, 5));
+            let after = raw_entries(&mut img);
+            for (slot, (old, new)) in before.iter().zip(&after).enumerate() {
+                assert_eq!(old == new, slot != 3, "entry {slot}");
+            }
+            let (a, b) = ((at(4001), at(4100) - 1), (at(5100), at(6143) - 1));
+            assert_eq!(free_spaces(&mut img), [spaces[0], a, b]);
+            // Shown before, or not what is there: nothing is written.
+            let data = img.clone();
+            for (table, wrong) in [
+                (&table, Edit::Delete(3, [31; 16])),
+                (&now, Edit::Delete(3, [32; 16])),
+                (&now, Edit::Delete(5, [0; 16])),
+                (&now, new_part(size, 5000, 200)),
+                (&now, new_part(size, 6000, 144)),
+                (&now, new_part(size, 0, 1)),
+                (&now, new_part(size, 5200, 0)),
+            ] {
+                assert!(
+                    edit(&mut img, table, &wrong, &mut [0; MAX_SECTOR], |_| Ok(())).is_err(),
+                    "{wrong:?}"
+                );
+            }
+            let Edit::Create(mut odd) = new_part(size, 5200, 100) else {
+                unreachable!()
+            };
+            odd.first += 1;
+            assert!(
+                edit(
+                    &mut img,
+                    &now,
+                    &Edit::Create(odd),
+                    &mut [0; MAX_SECTOR],
+                    |_| Ok(())
+                )
+                .is_err()
+            );
+            assert!(img == data);
+            // Away again: byte for byte as it was.
+            assert_eq!(
+                edit(
+                    &mut img,
+                    &now,
+                    &Edit::Delete(3, [31; 16]),
+                    &mut [0; MAX_SECTOR],
+                    |_| Ok(())
+                ),
+                Ok(3)
+            );
+            assert!(raw_entries(&mut img) == before && read(&mut img).unwrap() == table);
+            assert!(img.at(1) == start.clone().at(1));
+        }
+    }
+
+    #[test]
+    fn a_change_cut_off_at_any_write_is_made_or_not() {
+        for size in [512, 4096] {
+            let start = beside(size);
+            let table = read(&mut beside(size)).unwrap();
+            let old = raw_entries(&mut beside(size));
+            for change in [
+                new_part(size, 1000, 500),
+                Edit::Delete(2, start.clone().guid(2)),
+            ] {
+                let mut img = start.clone();
+                edit(&mut img, &table, &change, &mut [0; MAX_SECTOR], |_| Ok(())).unwrap();
+                let new = raw_entries(&mut img);
+                let writes = 2 * (16384 / size as usize + 1);
+                for left in 0..=writes {
+                    let mut img = start.clone();
+                    let mut cut = Cut {
+                        img: &mut img,
+                        left,
+                    };
+                    let done = edit(&mut cut, &table, &change, &mut [0; MAX_SECTOR], |_| Ok(()));
+                    assert_eq!(done.is_ok(), left == writes);
+                    let mut now = read(&mut img).unwrap();
+                    assert_eq!(now.kind, Kind::Gpt, "{left}");
+                    while let Some(half) =
+                        half_edited(&mut img, &now, &mut [0; MAX_SECTOR]).unwrap()
+                    {
+                        // Cut off again while it is mended, and then done.
+                        let mut cut = Cut {
+                            img: &mut img,
+                            left: 2,
+                        };
+                        let _ = mend(&mut cut, half, |_| Ok(()));
+                        let _ = mend(&mut img, half, |_| Ok(()));
+                        now = read(&mut img).unwrap();
+                    }
+                    assert_eq!(now.status, 0, "{left}");
+                    let found = raw_entries(&mut img);
+                    let made = left > writes / 2 && found != old;
+                    assert!(
+                        found == if made { new.clone() } else { old.clone() },
+                        "{left}"
+                    );
                 }
             }
         }
