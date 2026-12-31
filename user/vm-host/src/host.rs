@@ -669,9 +669,10 @@ fn host(
     let mut lines = Lines::new();
     let mut started = false;
     hang_bell(&vm, wake)?;
+    let pause = Notification::create()?;
     let mut answer = 0;
     while !outside.done {
-        match vm.run(answer).map_err(Failure::Run)? {
+        match run_guest(&vm, answer, &pause).map_err(Failure::Run)? {
             Exit::PortRead { port, width } => answer = devices.port_read(port, width).into(),
             Exit::PortWrite { port, width, value } => {
                 let effect = devices.port_write(port, width, value);
@@ -752,6 +753,21 @@ fn host(
         }
     }
     Ok(())
+}
+
+/// The guest's CPU runs. The kernel needs a page to enter the guest. When the computer has none, nothing has happened yet, and the
+/// network must not end because of it (DOS-343): the guest waits. Nobody signals `pause`.
+fn run_guest(vm: &Vm, answer: u64, pause: &OwnedHandle) -> Result<Exit, Error> {
+    const AGAIN_NS: u64 = 10_000_000;
+    loop {
+        match vm.run(answer) {
+            Err(Error::NoMemory) => {
+                let end = clock_get()?.saturating_add(AGAIN_NS);
+                let _ = Notification(pause.handle()).wait(Deadline::At(end));
+            }
+            result => return result,
+        }
+    }
 }
 
 /// Writes to the real configuration of a card what has to reach it. `refused`: it has been said that one was not written.

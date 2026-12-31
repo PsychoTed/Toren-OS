@@ -470,6 +470,7 @@ impl Guest {
             (self.retry, self.pause) = (0, 0);
             self.controller = Controller::new();
         }
+        let mut start_over = false;
         if let Some((_, connection)) = &self.link {
             if now >= self.look {
                 self.look = now.saturating_add(LOOK_NS);
@@ -480,9 +481,19 @@ impl Guest {
                     self.disconnect();
                     // The next one never had the device.
                     self.owes_detach = false;
+                    start_over = true;
                 }
             }
             *end = (*end).min(self.look);
+        }
+        if start_over {
+            if let Some(device) = device {
+                let location = device.location();
+                device.queue_retirement();
+                begin_anew(io, ports, slots, location, now);
+            }
+            *end = now;
+            return;
         }
         if self.link.is_none() && (self.owes_detach || device.is_some()) {
             if now < self.retry {
@@ -548,7 +559,10 @@ impl Guest {
                 report(format_args!(
                     "xhci-driver: the driver VM broke the protocol, connecting again\n"
                 ));
+                let location = device.location();
+                device.queue_retirement();
                 self.disconnect();
+                begin_anew(io, ports, slots, location, now);
                 *end = now;
             }
         }
@@ -625,6 +639,26 @@ impl Guest {
                 _ => Err(Fault::Other),
             });
         }
+    }
+}
+
+/// The device goes to another guest, whose driver expects one that has just been plugged in, as Linux does after a computer has started.
+/// This one still runs what the last guest loaded into it, in the middle of that guest's work (DOS-342). So it is reset, and
+/// found again. The caller has given up its slot.
+fn begin_anew(
+    io: &EventRegisters<'_>,
+    ports: &mut RootPorts,
+    slots: &mut super::Slots,
+    location: crate::hub::Location,
+    now: u64,
+) {
+    report(format_args!(
+        "xhci-driver: {location} is reset for the next driver VM\n"
+    ));
+    if location.depth == 0 {
+        ports.start_over(io.regs, usize::from(location.root_port), now);
+    } else {
+        super::hub::start_over(slots, location, now);
     }
 }
 

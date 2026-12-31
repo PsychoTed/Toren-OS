@@ -5,7 +5,7 @@
 
 The kernel case `driver_vm_restart` kills `vm-host` for each Enter, which nothing in Toren expects. Every time Toren must say
 that there is no network, and be online through the next Linux without help. The fourth time it gives up, and says so.
-With `pci` in the name of the case the network is a card on PCI, which Toren lends to each Linux in turn (ADR-0067). Exit status 0 if all is well; QEMU is stopped at the end in either case.
+With `hub` in the name of the case the USB adapter is behind a hub, and with `pci` the network is a card on PCI, which Toren lends to each Linux in turn (ADR-0067). Exit status 0 if all is well; QEMU is stopped at the end in either case.
 """
 import re
 import socket
@@ -36,8 +36,12 @@ def main():
             time.sleep(0.05)
         raise TimeoutError(f"no {what} after {seconds} s; the output so far:\n{text()[start:].decode(errors='replace')}")
 
-    def online(start):
-        wait_for(device, start, 60)
+    # A USB device still has in it what the last Linux told it (DOS-342): it is reset, and comes as if it had just been plugged in.
+    location = rb"(hub port [\d.]+)" if "hub" in sys.argv[3] else rb"(root port \d+)"
+    anew = location + rb" is reset for the next driver VM\n[\s\S]*\1 device descriptor [\s\S]*\1 handed to the driver VM"
+
+    def online(start, again=False):
+        wait_for(anew if again and "pci" not in sys.argv[3] else device, start, 60)
         wait_for(rb"net-service: online as 10\.0\.2\.15/24", start, 120)
 
     with_monitor = socket.socket(socket.AF_UNIX)
@@ -63,7 +67,7 @@ def main():
                 wait_for(rb"net-service: no network device", start, 30)
                 if again:
                     wait_for(rb"vm-host: started again", start, 30)
-                    online(start)
+                    online(start, True)
                 print(f"{time.monotonic() - began:5.1f} s  " + ("online again" if again else "given up"), flush=True)
             time.sleep(3)
             if b"vm-host: started again" in text()[start:]:

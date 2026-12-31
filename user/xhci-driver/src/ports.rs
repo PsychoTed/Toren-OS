@@ -104,6 +104,23 @@ impl PortState {
         matches!(self, Self::Recover(_))
     }
 
+    /// Resets the port although its device is in order, so that the device forgets what it has been told. It then comes back like one
+    /// that has just been plugged in. The write for it, if there is a device to reset.
+    pub fn start_over(&mut self, major: u8, status: u32, now: u64) -> Action {
+        if !matches!(self, Self::Ready) || status & CONNECTED == 0 {
+            return Action::None;
+        }
+        self.reset(status, major == 3, now)
+    }
+
+    fn reset(&mut self, status: u32, warm: bool, now: u64) -> Action {
+        *self = Self::Reset {
+            deadline: now.saturating_add(RESET_TIMEOUT_NS),
+            warm,
+        };
+        Action::Reset((status & PORT_RW_STATE) | if warm { WARM_RESET } else { RESET })
+    }
+
     pub fn observe(&mut self, major: u8, status: u32, now: u64) -> Action {
         if status & CONNECTED == 0 {
             *self = Self::Detached;
@@ -158,11 +175,7 @@ impl PortState {
             }
             _ => return Action::None,
         };
-        *self = Self::Reset {
-            deadline: now.saturating_add(RESET_TIMEOUT_NS),
-            warm,
-        };
-        Action::Reset((status & PORT_RW_STATE) | if warm { WARM_RESET } else { RESET })
+        self.reset(status, warm, now)
     }
 }
 
@@ -245,6 +258,33 @@ mod tests {
         );
         assert_eq!(power_write(0, state), None);
         assert_eq!(power_write(PORT_POWER_CONTROL, state | PORT_POWER), None);
+    }
+
+    #[test]
+    fn a_device_can_start_over() {
+        let up = PORT_POWER | CONNECTED | ENABLED;
+        for (major, strobe, change) in
+            [(2, RESET, RESET_CHANGE), (3, WARM_RESET, WARM_RESET_CHANGE)]
+        {
+            let mut port = PortState::Ready;
+            // Enabled is not written back: that would turn the port off.
+            assert_eq!(
+                port.start_over(major, up, 5),
+                Action::Reset(PORT_POWER | strobe)
+            );
+            // It does not count as ready before the reset has ended, also when it still looks so.
+            assert_eq!(port.observe(major, up, 6), Action::None);
+            assert!(!matches!(port, PortState::Ready));
+            assert_eq!(port.observe(major, up | change, 7), Action::ResetComplete);
+            port.observe(major, up, 7 + RESET_RECOVERY_NS);
+            assert!(matches!(port, PortState::Ready));
+        }
+        // Nothing to reset, or it is under way already.
+        let mut port = PortState::Ready;
+        assert_eq!(port.start_over(2, PORT_POWER, 0), Action::None);
+        let mut port = PortState::Debounce(9);
+        assert_eq!(port.start_over(2, up, 0), Action::None);
+        assert!(matches!(port, PortState::Debounce(9)));
     }
 
     #[test]
