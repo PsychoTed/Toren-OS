@@ -54,7 +54,9 @@ with_make() {
 }
 with_meson xorgproto
 with_make xtrans
-with_make libfontenc
+# Else the folder with fonts depends on whether this computer has `xfonts-utils`.
+fonts=/usr/share/fonts/X11
+with_make libfontenc --with-fontrootdir=$fonts
 with_make libxfont --disable-freetype --disable-fc --disable-devel-docs --without-xmlto --without-fop
 # What a library inside the program needs, the program needs.
 sed -i 's/^\(Requires\|Libs\)\.private:/\1:/; /^Requires: *$/d' "$out"/deps/lib/pkgconfig/*font*.pc
@@ -62,7 +64,7 @@ sed -i 's/shared_library(/library(/' "$out/src/libxcvt/lib/meson.build"
 with_meson libxcvt
 with_meson wayland -Dtests=false -Ddocumentation=false -Ddtd_validation=false
 # Not the network, and no login over it. The runtime has the keyboard's files.
-with_meson xwayland --bindir="$out/root" -Dxvfb=false -Dglamor=true -Dxdmcp=false -Dxdm-auth-1=false -Dipv6=false -Dlisten_tcp=false -Dsha1=libcrypto \
+with_meson xwayland --bindir="$out/root" -Dxvfb=false -Dglamor=true -Dxdmcp=false -Dxdm-auth-1=false -Dipv6=false -Dlisten_tcp=false -Dsha1=libcrypto -Dfontrootdir=$fonts \
     -Dxselinux=false -Dxwayland_ei=false -Dlibdecor=false -Dsystemd_notify=false -Dlibunwind=false -Ddocs=false -Ddevel-docs=false \
     -Dxkb_dir=/usr/share/X11/xkb -Dxkb_bin_dir=/usr/bin -Dxkb_output_dir=/tmp -Dc_link_args="$LDFLAGS"
 
