@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 use std::{env, io, thread};
 
 const CONNECT: usize = 42;
+const NONBLOCK: usize = 0o4000;
 const FORK: usize = 57;
 const CLONE: usize = 56;
 const NEWUSER: usize = 0x1000_0000;
@@ -332,6 +333,22 @@ fn passed_on(server: SocketAddr, listener: &TcpListener) -> io::Result<()> {
     Ok(())
 }
 
+/// Who does not wait is told that the connection is on its way, also when nothing is between the two ends.
+fn not_there_at_once(to: SocketAddr) {
+    let SocketAddr::V4(to) = to else {
+        unreachable!("the listener has an address of the old kind")
+    };
+    // SAFETY: a new socket, which nobody else has.
+    let socket = unsafe { OwnedFd::from_raw_fd(call(SOCKET, [2, 1 | NONBLOCK, 0, 0, 0, 0]) as i32) };
+    let mut name = [0u8; 16];
+    name[0] = 2;
+    name[2..4].copy_from_slice(&to.port().to_be_bytes());
+    name[4..8].copy_from_slice(&to.ip().octets());
+    let args = [socket.as_raw_fd() as usize, name.as_ptr() as usize, name.len(), 0, 0, 0];
+    let results = [(); 3].map(|()| call(CONNECT, args));
+    println!("without waiting: {results:?}");
+}
+
 /// At 127.0.0.1, where nobody else gets in. Needs no network.
 fn here() -> io::Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
@@ -379,6 +396,8 @@ fn here() -> io::Result<()> {
     stream.read_to_string(&mut answer)?;
     println!("the {answer}: {}", wait(pid));
 
+    not_there_at_once(own);
+    let _ = listener.accept()?;
     passed_on(own, &listener)?;
     drop(listener);
     let nobody = TcpStream::connect(own).map(|_| ()).map_err(|e| e.kind());

@@ -341,7 +341,7 @@ impl<C: Channel> Member<C> {
         if let Some(state) = self.states.get_mut(&pipe) {
             state.bytes = state.bytes.saturating_sub(n);
             state.next = (!is_all).then_some(state.bytes);
-            state.room = state.room.saturating_add(n);
+            // The group counts no room for what came ahead, so there is no more now.
             state.writer_changes = state.writer_changes.wrapping_add(1);
         }
         if is_all {
