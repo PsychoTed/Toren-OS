@@ -5,7 +5,7 @@
 use crate::extension::Extension;
 use alloc::format;
 use alloc::string::String;
-use toren_flatpak::{Manifest, PROCESSOR};
+use toren_flatpak::{Manifest, PROCESSOR, is_name};
 
 /// Runs Windows programs that draw with Direct3D (ADR-0072). For Flathub it is a part of Steam, which it does not need.
 pub const PROTON: &str = "com.valvesoftware.Steam.CompatibilityTool.Proton-GE";
@@ -32,8 +32,10 @@ paragraph.fr Wine avec d’autres bibliothèques pour Direct3D 8 à 12. Toren y 
 paragraph.fr Dans le menu Apps, le bouton droit de la souris sur un programme Windows permet de choisir l’un des deux.
 ";
 /// The programs that draw for it (Vulkan), for all graphics hardware and for none. A runtime only says where they would be.
-const DRIVERS: &str = "org.freedesktop.Platform.GL.default";
-/// Where they are among its files.
+pub(crate) const DRIVERS: &str = "org.freedesktop.Platform.GL.default";
+/// What a runtime says about them.
+const DRIVERS_HEADING: &str = "Extension org.freedesktop.Platform.GL";
+/// Where they are among the files of [`PROTON`].
 const DRIVERS_FOLDER: &str = "graphics";
 
 /// What the server's list calls the app `id`.
@@ -54,6 +56,17 @@ pub(crate) fn runtime_of<'a>(id: &str, manifest: Manifest<'a>) -> Option<&'a str
 pub(crate) fn drivers_of(id: &str, manifest: Manifest<'_>) -> Option<Extension> {
     let (_, branch) = crate::runtime(runtime_of(id, manifest).filter(|_| id == PROTON)?)?;
     Some(Extension::new(DRIVERS, branch, &[DRIVERS_FOLDER]))
+}
+
+/// The branch of the drivers that apps on this runtime share.
+pub(crate) fn shared_drivers<'a>(runtime: Manifest<'a>) -> Option<&'a str> {
+    let first = runtime.list(DRIVERS_HEADING, "versions").next();
+    first.filter(|branch| is_name(branch))
+}
+
+/// What the server's list calls them.
+pub(crate) fn drivers_name(branch: &str) -> String {
+    format!("runtime/{DRIVERS}/{PROCESSOR}/{branch}")
 }
 
 #[cfg(test)]

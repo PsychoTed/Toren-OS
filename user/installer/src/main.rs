@@ -6,7 +6,9 @@
 //! install mode). Without that capability it explains how to get there and exits.
 //!
 //! `install` (no arguments) lists the disk, says exactly what would be erased and shows a
-//! four-character code; nothing is written. The kernel makes the code, random and fixed for the
+//! four-character code; nothing is written. With several disks it lists them all, by model, size,
+//! partitions and the names of the volumes, and the person says which one with its number
+//! (`install 2`, then `install 2 <code>`; `target/disks.rs`). The kernel makes the code, random and fixed for the
 //! boot, and passes it after the Argon2id budget (`argon2-kib=<n> <code> <typed>`).
 //! `install <code>`: the typed text must be that code (case and spaces ignored); then the
 //! questions on the lent console (`ask.rs`: the 24-word recovery key, four of its words typed
@@ -45,6 +47,11 @@ mod boot_list;
 #[allow(dead_code)] // shared with the partition server
 #[path = "../../boot-slots.rs"]
 mod boot_slots;
+
+#[cfg(target_os = "none")]
+#[path = "../../volume-label.rs"]
+#[allow(dead_code)] // the partition server reads the names
+mod volume_label;
 
 #[cfg(target_os = "none")]
 mod ask;
@@ -106,7 +113,7 @@ mod target {
     use crate::block::{BlockClient, call};
     use crate::blockproto::{
         self, D_COUNT, D_DRIVER, D_MODEL, D_SECTOR_SIZE, D_SECTORS, D_STATUS, D_TABLE, D_TOTAL,
-        D_UPDATE, DESCRIBE_HEADER, ERASE, PART_ESP, PART_OLD_ESP, PART_SLOT_A, PART_SLOT_B,
+        D_UPDATE, DESCRIBE_HEADER, ERASE, LABEL, PART_ESP, PART_OLD_ESP, PART_SLOT_A, PART_SLOT_B,
         PART_TOREN, R_FIRST, R_LAST, R_MBR_TYPE, R_NAME, R_NUMBER, R_TYPE, RECORD, TABLE,
     };
     use crate::boot_slots::{Menu, Other, SECTOR, Slot, USUAL_NUMBERS};
@@ -116,6 +123,7 @@ mod target {
     use crate::service::{self, NewKeys, Service};
     use crate::settings::Settings;
     use crate::together::WritesTogether;
+    use crate::volume_label;
     use alloc::string::String;
     use alloc::vec;
     use core::fmt::Write;
@@ -218,12 +226,13 @@ mod target {
 
     // After `say!`, which it uses.
     mod apps;
+    mod disks;
     mod place;
     mod update;
     mod write;
 
     fn run(start: Startup<'_>) -> u32 {
-        let Some(block) = start.capability("block") else {
+        if !disks::take(&start) {
             let has = |wanted| start.args().split(' ').any(|word| word == wanted);
             if has("disk=stick") {
                 let _ = debug_write(
@@ -246,7 +255,7 @@ mod target {
                  \"Install Toren OS\": restart, choose it, then run `install` again.\n",
             );
             return 2;
-        };
+        }
         // `[mode=update] [disk=usb|stick] argon2-kib=<budget> lang=<code> keymap=<code> <code> <typed>`, from the
         // kernel's `install` command; the `key=value` words come first, in any order.
         let mut args = start.args().trim();
@@ -311,7 +320,7 @@ mod target {
                 libtoren::thread_create(
                     work_start as *const () as u64,
                     libtoren::window(STACK_BASE) + STACK_SIZE,
-                    u64::from(block.raw()),
+                    0,
                 )
             })
         };
@@ -328,17 +337,16 @@ mod target {
         fn work_start();
     }
 
-    extern "C" fn work_main(arg: u64) -> ! {
+    extern "C" fn work_main(_: u64) -> ! {
         // SAFETY: written before this thread was created, never again.
         let (bytes, len) = unsafe { &*TYPED.0.get() };
         let args = core::str::from_utf8(&bytes[..*len]).unwrap_or("");
         let (expected, typed) = args.split_once(' ').unwrap_or((args, ""));
-        let code = match Handle::from_raw(arg as u32) {
-            Ok(block) if UPDATE.load(core::sync::atomic::Ordering::Acquire) => {
-                update::update(block, expected, typed.trim())
-            }
-            Ok(block) => install(block, expected, typed.trim()),
-            Err(_) => 1,
+        let update = UPDATE.load(core::sync::atomic::Ordering::Acquire);
+        let code = match disks::choose(typed.trim(), update) {
+            Ok((block, typed)) if update => update::update(block, expected, typed),
+            Ok((block, typed)) => install(block, expected, typed),
+            Err(code) => code,
         };
         exit(code)
     }
@@ -438,7 +446,8 @@ mod target {
             return Ok(disk);
         }
         say!(
-            "Disk: {} ({}), {} bytes, {}-byte sectors\n",
+            "{}: {} ({}), {} bytes, {}-byte sectors\n",
+            disks::Heading,
             if disk.model.is_empty() {
                 "no model name"
             } else {
@@ -455,6 +464,8 @@ mod target {
             blockproto::TABLE_NONE => "none",
             blockproto::TABLE_GPT if disk.status == 0 => "GPT",
             blockproto::TABLE_GPT => "GPT (not intact)",
+            // A volume on the whole disk looks like this.
+            blockproto::TABLE_MBR if disk.partitions == 0 => "none",
             blockproto::TABLE_MBR => "MBR",
             _ => "damaged",
         };
@@ -478,7 +489,13 @@ mod target {
             if !label.is_empty() {
                 say!(" \"{label}\"");
             }
-            say!("\n");
+            say!("{}\n", volume(block, u32_at(r, R_NUMBER)));
+        }
+        if disk.partitions == 0 {
+            let volume = volume(block, 0);
+            if !volume.is_empty() {
+                say!("    the whole disk{volume}\n");
+            }
         }
         if count < disk.partitions as usize {
             say!("    ... and {} more\n", disk.partitions as usize - count);
@@ -489,6 +506,31 @@ mod target {
             }
         }
         Ok(disk)
+    }
+
+    /// The file system in partition `number`, and the name that its user gave it.
+    fn volume(block: Handle, number: u32) -> String {
+        let mut text = String::new();
+        let mut out = [0u8; 1 + volume_label::NAME_MAX];
+        let payload = number.to_le_bytes();
+        let Ok(len) = call(&Endpoint(block), LABEL, &payload, None, &mut out) else {
+            return text;
+        };
+        let Some((&kind, name)) = out.get(..len).and_then(<[u8]>::split_first) else {
+            return text;
+        };
+        let kind = volume_label::Kind::from_byte(kind).name();
+        if !kind.is_empty() {
+            let _ = write!(text, ", {kind}");
+        }
+        // The partition server lets nothing through that controls the screen.
+        match core::str::from_utf8(name) {
+            Ok(name) if !name.is_empty() => {
+                let _ = write!(text, ", named \"{name}\"");
+            }
+            _ => {}
+        }
+        text
     }
 
     /// A size in MiB or GiB with one decimal.
@@ -606,7 +648,8 @@ mod target {
             say!("To erase {} (", disk.name());
             size(disk.bytes());
             say!(
-                ") and install Toren OS, type this code (valid until restart):\n    install {expected}\n"
+                ") and install Toren OS, type this code (valid until restart):\n    install {}\n",
+                disks::Command(expected)
             );
             return 0;
         }

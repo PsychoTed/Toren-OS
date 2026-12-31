@@ -137,6 +137,7 @@ John, 2026-12-29: the user decides what each app may do. On the desktop the padl
 | Other devices on the home network | `shared=network` | The user is asked when the app first tries | The same for private addresses |
 | Sound | `sockets=pulseaudio` | On | The app plays, and nobody hears it |
 | All of the user's files | `filesystems=home` or `host` | Off | The app sees only what the user picks for it, and its own folder in Downloads |
+| The graphics card, on computers that can lend one | `devices=dri` or `all`, and Proton | Toren decides: on for Proton | The processor draws |
 
 - **A change takes effect at once,** also in an app that runs. `net-service` ends the connections that the app may no longer have, and lets it make new ones when it may again. No app has to start again.
 - **The question about the home network.** An app that is refused there without a word looks broken: Firefox only said that it could not reach the server (John, 2026-12-29). So the first time that an app tries to connect to a private address, a window of
@@ -145,7 +146,7 @@ John, 2026-12-29: the user decides what each app may do. On the desktop the padl
   internet the user has switched off, about broadcast and multicast, which do not work for programs, or about an app that was started in a terminal, which is refused at once.
 - **What was not asked for cannot be switched on.** Such an app has no capability for it, and the page does not show it.
 - **The choices are in a file `rights` beside the app's data,** `/user/apps/linux/<id>/rights`, or `/user/apps/windows/<program>/rights` for a Windows program, which has a page of its own and what Wine asks for. It holds a number in base 16, of one or two digits, with the
-  switches that are not as at first and whether the user has answered about the home network, so an app that asks for more after an update gets that as if it were new. The app gets only the folders beside the file and cannot reach it. A file that makes no sense means that the app may do nothing.
+  switches that are not as at first and what the user has answered about the home network and the card, so an app that asks for more after an update gets that as if it were new. The app gets only the folders beside the file and cannot reach it. A file that makes no sense means that the app may do nothing.
   `apps remove` leaves it, as it does the app's data.
 - **Who does what.** The page is the powerbox's, so no app can draw or press it. The powerbox tells the compositor, the compositor the worker that starts the apps, and that one saves the choice and tells `net-service` and
   `sound-service`, which know the app by the badge of its capability. An app that was started in a terminal follows within a second.
@@ -156,6 +157,9 @@ John, 2026-12-29: the user decides what each app may do. On the desktop the padl
 - **Toren's own apps** have the same switches for what they ask for in their manifest: Weather for the internet, Music for sound. The kernel starts these apps and gives them their capabilities, so it tells the desktop the badges, and the
   worker tells the services. An app whose internet is off is started without it, so nothing goes out before the services have been told. The choice is in `/user/apps/<app>/rights`.
   A service that has crashed and is started again does not know the choices. The kernel tells it how many apps there were before, and it gives those nothing until the user changes something for them or opens them again. Installed programs lose their capability with the service.
+- **Who draws** is a choice of three and not a switch: Automatic, the graphics card or the processor ([ADR-0071](0071-graphics-sound-and-other-devices.md) section 5). It counts from the app's next start, and the page says what draws then.
+  The app needs a driver for it, which several share as they do a runtime. The app library fetches that as an update of the app, and until it is there the processor draws. The shell tells the package service with a file for the
+  app in `/apps/draw`, which is all that it may write in `/apps`.
 - **All of the user's files.** The app finds the home as `/user`, with links to its Documents, Music, Pictures, Videos and Desktop where programs look for those, and a Windows program as the drive `U:`. The settings, what
   other apps keep, the trash and saved passwords are not there, and no app can put anything in their place. An app gets this folder at every start, closed or open, and the file service refuses every request while it is closed. So the
   switch counts at once in a program that runs, also for a file that it has open. Files that programs have mapped into their memory are taken from them, and a program that goes on using one is ended by that.

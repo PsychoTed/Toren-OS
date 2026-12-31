@@ -216,13 +216,14 @@ def menu(iso, out):
     return conf.read_text()
 
 
-def install(pc, has_apps, size=""):
-    """Install encrypted, with the first choice everywhere, and `size` GiB if it asks."""
+def install(pc, has_apps, size="", disk=None):
+    """Install encrypted, with the first choice everywhere, and `size` GiB if it asks. `disk`: the number of one of several."""
+    command = "install" if disk is None else f"install {disk}"
     pc.wait(PROMPT, 150)
-    pc.type("install")
-    code = pc.wait(rb"type this code[^\n]*\n\s*install ([A-Z2-9]{4})\n")[1].decode()
+    pc.type(command)
+    code = pc.wait(rb"type this code[^\n]*\n\s*" + command.encode() + rb" ([A-Z2-9]{4})\n")[1].decode()
     pc.wait(PROMPT)
-    pc.type(f"install {code}")
+    pc.type(f"{command} {code}")
     # Where to put it, how much, encrypted or not: what is asked depends on the disk.
     while (found := pc.wait(rb"Enter: (1|all)\): |Your recovery key"))[1]:
         pc.type(size if found[1] == b"all" else "")

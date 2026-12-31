@@ -425,9 +425,7 @@ ISO for everything, no separate installer stick.
   driver in install mode and keep the driver's endpoint for `installer`; the file service keeps
   its files in RAM in that boot. In any other boot `installer` gets no disk capability and only
   explains how to reach the install entry (test `install-refused`).
-* **Which disk:** the one the kernel's driver serves (the first virtio-blk disk, else the first
-  AHCI controller with an ATA disk), or the USB disk ("On a USB disk" below). Choosing among several disks comes with the partition
-  process (DOS-180).
+* **Which disk:** the only one, the one whose number is typed ("Several disks" below), or the USB disk ("On a USB disk" below).
 * **Confirmation:** `install` lists the disk (model, size, table, partitions), what will be
   destroyed, the new layout and a note that the next question is encrypted or not, and ends with the exact command to
   type: `install <code>`, a four-character code (case and spaces ignored). The kernel makes the
@@ -494,6 +492,22 @@ plan changes no byte; an installation of 3 GiB leaves every byte outside its own
 copy that was cut off; a cut between the copies is finished; the disk starts alone; from a list with Windows first, Toren is put first, starts
 Windows once from its menu, and itself the time after (Windows is a small program at the place and with the name that Windows has); and an update goes into slot B and becomes the usual one.
 Host tests in `user/gpt.rs` cut the table's writing off after every single write, with sectors of 512 and 4096 bytes. Not tried: a real computer, and a real Windows.
+
+### Several disks
+
+With one disk everything is as above. With more, `install` lists them all, each with a number, model, size, transport,
+partitions and the names of the volumes on them. `install 2` shows the plan and the code for disk 2, and `install 2 CODE` goes on.
+
+* A code without a number is refused. The code is the same for all disks, so the number is typed each time and decides which one.
+* With several disks the finished plan, which names the disk, is always shown and confirmed with the code once more.
+* `update` takes the only disk that has Toren. When there are several it lists them and asks for a number.
+* No other disk is written to. At the next start the disk that the computer started from is used (docs/STORAGE_DRIVERS.md, "Which disks are
+  served").
+* USB disks are not in the list. They have their own boot entry, below, which does not start the drivers of the disks inside.
+
+**Tests.** `install-disks` (`tests/install_disks.py`): three disks on two kinds of controller. The names are shown, a wrong or missing number changes
+nothing, two installations end up on the disks that were chosen, each starts with its own files, and every byte of the disks that were not
+chosen stays the same. Not tried on a real computer.
 
 ### On a USB disk
 

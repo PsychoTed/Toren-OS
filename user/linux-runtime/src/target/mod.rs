@@ -198,6 +198,7 @@ extern "C" fn begin(startup: u64) -> ! {
     let is_app = !files.has_one_place();
     let has_users = files.has_place(places::USER.as_bytes());
     let is_wine = is_app && wine::is_wine(&name);
+    let mut has_card = is_app && files.has_place(places::GRAPHICS.as_bytes());
     let mut locale = None;
     let wine_args;
     let document;
@@ -207,6 +208,10 @@ extern "C" fn begin(startup: u64) -> ! {
         let made = libtoren::random_fill(&mut machine).map_err(|_| HostError::Io);
         if let Err(e) = made.and_then(|_| app::prepare(&mut files, machine, has_users)) {
             fail(&format!("cannot prepare the app's folder ({e:?})"));
+        }
+        if has_card && let Err(e) = app::prepare_card(&mut files) {
+            let _ = debug_write(&format!("linux: no driver for the graphics card ({e:?})\n"));
+            has_card = false;
         }
         if capabilities.open.is_some_and(|open| open.console.is_none()) {
             let _ = app::begin_log(&mut files);
@@ -290,7 +295,7 @@ extern "C" fn begin(startup: u64) -> ! {
     let window_server = [b"WAYLAND_DISPLAY=", WINDOW_SERVER].concat();
     let mut env: Vec<&[u8]> = match is_app {
         true => {
-            let mut env = Vec::from(app::ENVIRONMENT);
+            let mut env = app::environment(has_card);
             env.push(locale.unwrap_or(app::NO_LANGUAGE));
             env.extend(id.as_deref());
             if is_wine {

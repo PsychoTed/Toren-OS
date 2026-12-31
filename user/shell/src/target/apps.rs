@@ -18,7 +18,9 @@ use libtoren::wire::MAX_MESSAGE;
 use libtoren::{Error, ExitStatus, KILL_ON_CLOSE, OwnedHandle, SpawnGrant, launch};
 use libtoren::{Handle, process_label, process_spawn};
 use linux_image::input::FILE;
-use linux_image::places::{APP, DOWNLOADS, HOME, LOG, PROTON as PROTON_PROGRAM, RUNTIME, USER};
+use linux_image::places::{
+    APP, DOWNLOADS, GRAPHICS, HOME, LOG, MOST, PROTON as PROTON_PROGRAM, RUNTIME, USER,
+};
 use manifest::{Manifest, Search, file_arguments};
 use toren_gui_proto::installed::{Ending, Name, PROTON, WINE, rights};
 use toren_net::{protocol as np, why};
@@ -37,6 +39,12 @@ macro_rules! out {
 const PROGRAM: &str = "packages";
 pub(super) const FOLDER: &str = "/apps";
 const RUNTIMES: &str = "/apps/runtimes";
+/// The programs that draw for an app (Mesa), which several share as they do a runtime.
+const DRIVERS: &str = "/apps/runtimes/org.freedesktop.Platform.GL.default";
+/// What a runtime says about them.
+const DRIVERS_HEADING: &str = "Extension org.freedesktop.Platform.GL";
+/// With a file for each app that is to have them, by its id. The package service sees only `/apps`.
+const DRAW: &str = "/apps/draw";
 /// What programs that are not installed write (`CLEAR` of the file service).
 const LOOSE: &str = "/user/apps/linux/.files";
 /// The longest program that is read into memory. An installed one is not.
@@ -60,13 +68,21 @@ struct About {
     command: Arguments,
     /// The folder with the versions of its runtime.
     runtime: Arguments,
-    /// The [`rights`] that it asks for.
-    asks: u8,
+    asks: Asks,
     wants_downloads: bool,
     /// It only wants to read the user's files ([`rights::FILES`]).
     reads: bool,
-    /// It draws with the graphics card.
-    draws: bool,
+    /// It has a driver for the graphics card among its own files.
+    has_driver: bool,
+}
+
+/// What an app asks for.
+#[derive(Clone, Copy)]
+pub(super) struct Asks {
+    /// The [`rights`].
+    pub rights: u8,
+    /// Whether it draws with the graphics card as long as the user has not said.
+    pub draws: bool,
 }
 
 /// Whether it can be one name in a path.
@@ -121,16 +137,57 @@ fn any_runtime(tfs: Handle) -> Result<Arguments, Failed> {
     installed(tfs, branch)
 }
 
-/// What the app in the folder `app` says about itself, from the start of the file, where the most important things are.
-#[inline(never)]
-fn about(tfs: Handle, app: &str) -> Result<About, Failed> {
-    let path = text(format_args!("{app}/metadata"))?;
+/// What the app or the runtime in `folder` says about itself, from the start of the file, where the most important things are.
+fn metadata<'b>(
+    tfs: Handle,
+    folder: &str,
+    buf: &'b mut [u8; MAX_MESSAGE],
+) -> Result<Manifest<'b>, Failed> {
+    let path = text(format_args!("{folder}/metadata"))?;
     let path = [&[0; 8], path.as_str().as_bytes()];
-    let mut buf = [0; MAX_MESSAGE];
-    let (reply, _) = ask(tfs, &mut buf, protocol::READ, path)?;
+    let (reply, _) = ask(tfs, buf, protocol::READ, path)?;
     let about = reply.get(8..).unwrap_or_default();
     let about = about.utf8_chunks().next().map_or("", |c| c.valid());
-    let about = Manifest::new(about);
+    Ok(Manifest::new(about))
+}
+
+/// What draws with the graphics card for apps on this `runtime`, if it is installed.
+#[inline(never)]
+fn driver(tfs: Handle, runtime: &str) -> Result<Folder, Failed> {
+    let mut buf = [0; MAX_MESSAGE];
+    let about = metadata(tfs, runtime, &mut buf)?;
+    let mut branches = about.list(DRIVERS_HEADING, "versions");
+    let branch = branches.next().filter(|branch| is_name(branch));
+    let branch = branch.ok_or(Failed::File(protocol::ERR_NOT_FOUND))?;
+    let files = installed(tfs, text(format_args!("{DRIVERS}/{branch}"))?)?;
+    folder(
+        tfs,
+        GRAPHICS,
+        format_args!("{}/files", files.as_str()),
+        true,
+    )
+}
+
+/// Tell the package service whether the app `id` is to have that. It is not told what the app may do: without this the app only
+/// draws as if there was no card.
+#[inline(never)]
+pub(super) fn want_driver(tfs: Handle, id: &str, wants: bool) -> Result<(), Failed> {
+    make_folder(tfs, DRAW)?;
+    let path = text(format_args!("{DRAW}/{id}"))?;
+    let len = u16::try_from(path.as_str().len()).map_err(|_| Error::InvalidArgument)?;
+    let mut head = [0; 10];
+    head[8..].copy_from_slice(&len.to_le_bytes());
+    let rest = text(format_args!("{}{}", path.as_str(), u8::from(wants)))?;
+    let mut buf = [0; MAX_MESSAGE];
+    let parts = [&head[..], rest.as_str().as_bytes()];
+    ask(tfs, &mut buf, protocol::WRITE, parts).map(drop)
+}
+
+/// What the app in the folder `app` says about itself.
+#[inline(never)]
+fn about(tfs: Handle, app: &str) -> Result<About, Failed> {
+    let mut buf = [0; MAX_MESSAGE];
+    let about = metadata(tfs, app, &mut buf)?;
     let wrong = || Failed::File(protocol::ERR_MALFORMED);
     // It was made as a part of another app, so it says less.
     let is_proton = app.rsplit('/').nth(1) == Some(PROTON);
@@ -161,6 +218,12 @@ fn about(tfs: Handle, app: &str) -> Result<About, Failed> {
     let sound = about
         .list("Context", "sockets")
         .any(|what| what == "pulseaudio");
+    // Proton does not say so, and Wine alone draws what windows need without the card.
+    let draws = is_proton
+        || !is_wine
+            && about
+                .list("Context", "devices")
+                .any(|what| matches!(what, "dri" | "all"));
     let network = if network {
         rights::INTERNET | rights::HOME
     } else {
@@ -175,19 +238,23 @@ fn about(tfs: Handle, app: &str) -> Result<About, Failed> {
             false => text(format_args!("bin/{command}"))?,
         },
         runtime: text(format_args!("{RUNTIMES}/{base}/{branch}"))?,
-        asks: network
-            | if sound { rights::SOUND } else { 0 }
-            | if files.is_some() { rights::FILES } else { 0 },
+        asks: Asks {
+            rights: network
+                | if sound { rights::SOUND } else { 0 }
+                | if files.is_some() { rights::FILES } else { 0 }
+                | if draws { rights::GRAPHICS } else { 0 },
+            // Browsers can follow when they have been tried on real cards (ADR-0071 section 8).
+            draws: is_proton,
+        },
         reads: files == Some(true),
         wants_downloads: downloads::wants(about.list("Context", "filesystems")),
-        // Others may ask for it, but only Proton comes with a driver for the card (`toren-packages/src/tool.rs`).
-        draws: is_proton,
+        has_driver: is_proton,
     })
 }
 
-/// The [`rights`] that the app at `app` asks for.
+/// What the app at `app` asks for.
 #[inline(never)]
-pub(super) fn asks(tfs: Handle, app: &str) -> Result<u8, Failed> {
+pub(super) fn asks(tfs: Handle, app: &str) -> Result<Asks, Failed> {
     about(tfs, app).map(|about| about.asks)
 }
 
@@ -684,43 +751,47 @@ impl Shell {
                 self.remember(brought.ending, id);
             }
         }
-        let has = app_rights::has(tfs, own, about.asks)?;
+        let asks = self.can_draw(about.asks);
+        let has = app_rights::has(tfs, own, asks)?;
+        let asks = asks.rights;
+        let mut draws = has & rights::GRAPHICS != 0;
+        let mut driver_folder = None;
+        // Without windows there is nothing to draw in.
+        draws &= desktop.is_some() || self.windows.is_some();
+        if draws && !about.has_driver {
+            driver_folder = driver(tfs, about.runtime.as_str()).ok();
+            draws = driver_folder.is_some();
+            if !draws {
+                // The app library fetches it. Until then the processor draws.
+                let id = app.rsplit('/').nth(1).unwrap_or_default();
+                let _ = want_driver(tfs, id, true);
+            }
+        }
         let file = program_file(tfs, app, about.command.as_str())?;
         let name = text(format_args!("/app/{}", about.command.as_str()))?;
-        let (files, home) = match about.asks & rights::FILES != 0 {
+        let (files, home) = match asks & rights::FILES != 0 {
             true => Some(users_files(tfs, about.reads, has & rights::FILES != 0)?),
             false => None,
         }
         .unzip();
-        let [root, data, app, runtime] = folders;
-        let (alone, with_one, with_both);
-        let folders: &[Folder] = match (downloads, files) {
-            (None, None) => {
-                alone = [root, data, app, runtime];
-                &alone
-            }
-            (Some(one), None) | (None, Some(one)) => {
-                with_one = [root, data, app, runtime, one];
-                &with_one
-            }
-            (Some(downloads), Some(files)) => {
-                with_both = [root, data, app, runtime, downloads, files];
-                &with_both
-            }
-        };
+        let mut all: [Option<Folder>; MOST] = [const { None }; MOST];
+        let more = [downloads, files, driver_folder].into_iter().flatten();
+        for (place, folder) in all.iter_mut().zip(folders.into_iter().chain(more)) {
+            *place = Some(folder);
+        }
         let program = Program {
             name: name.as_str(),
             args,
             file,
-            folders,
-            reach: (about.asks & (rights::INTERNET | rights::HOME) != 0).then(|| {
+            folders: &all,
+            reach: (asks & (rights::INTERNET | rights::HOME) != 0).then(|| {
                 // Only the desktop can ask.
-                let asks = desktop.is_some() && app_rights::is_open(about.asks, has);
-                reach(has, asks)
+                let can_ask = desktop.is_some() && app_rights::is_open(asks, has);
+                reach(has, can_ask)
             }),
             home,
-            plays: (about.asks & rights::SOUND != 0).then_some(has & rights::SOUND != 0),
-            draws: about.draws,
+            plays: (asks & rights::SOUND != 0).then_some(has & rights::SOUND != 0),
+            draws,
             desktop,
         };
         self.start_program(launcher, program, keyboard)
@@ -749,15 +820,16 @@ impl Shell {
         make_folders(tfs, format_args!("{own}"))?;
         let root = folder(tfs, "", format_args!("{own}/files"), false)?;
         let (alone, with_libraries);
-        let folders: &[Folder] = match runtime {
+        let folders: &[Option<Folder>] = match runtime {
             None => {
-                alone = [root];
+                alone = [Some(root)];
                 &alone
             }
             Some(runtime) => {
                 let home = folder(tfs, HOME, format_args!("{own}/home"), false)?;
                 let files = format_args!("{}/files", runtime.as_str());
-                with_libraries = [root, home, folder(tfs, RUNTIME, files, true)?];
+                let runtime = folder(tfs, RUNTIME, files, true)?;
+                with_libraries = [Some(root), Some(home), Some(runtime)];
                 &with_libraries
             }
         };

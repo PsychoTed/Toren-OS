@@ -90,6 +90,7 @@ fi
 # `install-by-hand` starts the ISO of `make iso` itself, unchanged, and types everything;
 # `install-by-hand-usb` does it on a USB disk, `install-by-hand-stick` on the stick that has the ISO.
 # `install-beside` puts it in free space beside another system's partitions, in the same way.
+# `install-disks` chooses among three disks, and starts from two of them (tests/install_disks.py).
 # The release cases boot the shipped kernel with the same checks minus the
 # self-tests; its idle RAM and per-thread cost are what the budget measures.
 # The shards of CI deal the cases out in turn: a new line in the middle moves every case after it to
@@ -261,6 +262,7 @@ release-panic-smp        bios max     4 crash:panic_smp release
 linux-filter             uefi max     4 linux_shell     release
 core-threads-barrier     bios EPYC     4,cores=2,threads=2 core_threads_barrier selftest
 install-beside           uefi max     2 install_beside  release
+install-disks            uefi max     2 install_disks   release
 "
 
 if [ "${TEST_RAM_MATRIX:-0}" = 1 ]; then
@@ -489,6 +491,18 @@ install_beside_case() {
     echo "$name|$verdict|$((SECONDS - start))" > "$OUT/$name.result"
 }
 
+# `install-disks`: the same, in a computer with three disks (tests/install_disks.py).
+install_disks_case() {
+    local name=$1 cpu=$2 smp=$3 dir="$OUT/$1" start=$SECONDS verdict=OK
+    rm -rf "$dir" && mkdir -p "$dir"
+    timeout $((5 * TIMEOUT)) python3 -I tests/install_disks.py "$dir" "$ISO" user/foreign-fs/tests/images \
+        qemu-system-x86_64 -M q35 -cpu "$cpu" -m 512M -smp "$smp" \
+        > "$OUT/$name.log" 2>&1 || verdict="FAIL (the end of $OUT/$name.log says where)"
+    rm -f "$dir"/*.raw "$dir"/*.fd
+    echo "33 33" > "$OUT/$name.rc"
+    echo "$name|$verdict|$((SECONDS - start))" > "$OUT/$name.result"
+}
+
 # One checksum for the installed disk $1: the files on its ESP and every byte outside it. Not the
 # whole image: OVMF without variable storage writes its variables to the file NvVars on the ESP.
 installed_sum() {
@@ -631,6 +645,7 @@ update_file_case() {
 
 run_case_once() {
     [[ "$1" = update-file ]] && { update_file_case "$1" "$3" "$4"; return; }
+    [[ "$1" = install-disks ]] && { install_disks_case "$1" "$3" "$4"; return; }
     [[ "$1" = install-beside ]] && { install_beside_case "$1" "$3" "$4"; return; }
     [[ "$1" = install-by-hand* ]] && { install_by_hand_case "$1" "$3" "$4"; return; }
     local name=$1 fw=$2 cpu=$3 smp=$4 value=$5 kernel=$6 iso="$OUT/iso-$6-${5//:/-}.iso" elf=$KERNEL
@@ -1642,7 +1657,7 @@ sys.exit(0 if ok else 1)
                 fails=1
             fi
         fi
-        if [[ "$driver" = nvme ]] && { ! grep -aqE '^Disk: NVMe [0-9a-f:.]+ driver serves its first disk' "$OUT/$name.log" ||
+        if [[ "$driver" = nvme ]] && { ! grep -aqE '^Disk: NVMe [0-9a-f:.]+ driver serves 1 disk\(s\)' "$OUT/$name.log" ||
             ! grep -aqE '^Disk: AHCI [0-9a-f:.]+ has no ATA disk' "$OUT/$name.log" ||
             ! grep -aqE '^nvme: disk model="QEMU NVMe Ctrl" serial="TOREN0002" ' "$OUT/$name.log"; }; then
             fails=1
@@ -1764,7 +1779,7 @@ sys.exit(0 if ok else 1)
         if [[ "$name" = install-nvme && "$verdict" = OK ]]; then
             for n in "$name" "$name-disk1" "$name-disk2"; do
                 if ! grep -aqE '^Disk: AHCI [0-9a-f:.]+ has no ATA disk' "$OUT/$n.log" ||
-                    ! grep -aqE '^Disk: NVMe [0-9a-f:.]+ driver serves its first disk' "$OUT/$n.log" ||
+                    ! grep -aqE '^Disk: NVMe [0-9a-f:.]+ driver serves 1 disk\(s\)' "$OUT/$n.log" ||
                     ! grep -aqE '^nvme: disk model="QEMU NVMe Ctrl" serial="TOREN0003" ' "$OUT/$n.log" ||
                     grep -aqF 'still being reset' "$OUT/$n.log" ||
                     grep -aqF 'assignment denied: Busy' "$OUT/$n.log"; then
@@ -2385,7 +2400,7 @@ run_case() {
     echo "$n|$verdict|$secs|retried: QEMU crashed, code $rc/$first_boot" > "$OUT/$name.result"
 }
 
-export -f run_case_once run_case update_file_case install_by_hand_case install_beside_case tfs_recovery_check extra_boot installed_sum same_files update_check menu_of new_system new_selector
+export -f run_case_once run_case update_file_case install_by_hand_case install_beside_case install_disks_case tfs_recovery_check extra_boot installed_sum same_files update_check menu_of new_system new_selector
 export TEST_UPDATE_CHECK ISO_ROOT TFS_RECOVERY SIGN_UPDATE UPDATE_KEYS TEST_UPDATER NEXT_UPDATER LINUX_PROGRAMS LINUX_DISK LINUX_SHELL LINUX_APPS LINUX_WINE LINUX_WINDOWS LINUX_WINDOWS_APPS LINUX_GTK LINUX_SOUND LINUX_SOUND_APPS OUT TIMEOUT OVMF ISO KERNEL KERNEL_SELFTEST KERNEL_CASES SELFTESTS VIRTUAL_GUEST VIRTUAL_GUEST_ACCEL
 # Keep the timer and 20-vCPU parking cases away from the parallel batch.
 # DOS-192: the parking case has aborted in QEMU's host RAM code under load.

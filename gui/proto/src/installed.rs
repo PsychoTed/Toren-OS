@@ -4,7 +4,7 @@
 //!
 //! | Op | Request | Answer |
 //! |---|---|---|
-//! | 1 `APP` | the user's language in two letters (`sv`) and `u32` where to look: 0 for the first app | `u32` where to look for the next one, `u8` 1 if it opens files that the user chooses, else 0, `u8` the [`rights`] that it asks for and `u8` those that it has, with [`rights::SAID_HOME`], `u8` the id's length, the id and the name, in that language if the app has one; empty if there are no more |
+//! | 1 `APP` | the user's language in two letters (`sv`) and `u32` where to look: 0 for the first app | `u32` where to look for the next one, `u8` 1 if it opens files that the user chooses, else 0, `u8` the [`rights`] that it asks for and `u8` those that it has, with [`rights::SAID`], `u8` the id's length, the id and the name, in that language if the app has one; empty if there are no more |
 //! | 2 `START` | the user's language in two letters (`sv`), `u8` the length of the keyboard layout's name, the name (`se`), the app's id, and before the language the theme's colours and after it `u8` what a Windows program runs in ([`Engine`], or 0 for what it says of itself), with an endpoint for its windows ([`crate::windows`], send) | `u8` an [`Outcome`], and with [`Outcome::NoProton`] the id to start it with |
 //! | 4 `START_FILE` | the theme's colours, the user's language in two letters and the name of the keyboard layout, with the endpoint for its windows and then the file that the user chose, to read (`READ_AT` of the file service) | as `START` |
 //! | 5 `OPEN` | as `START_FILE`, for a Windows program, and after the layout, with its length before it, the name of the file | as `START`, and then the id of the Windows program ([`own_id`]) |
@@ -12,7 +12,7 @@
 //! | 7 `OPEN_WITH` | as `START` without the engine, and after the endpoint the file for it to open, to read and to write (`PICKED_FILE` of the file service). From now on it opens the files with that ending | as `START` |
 //! | 8 `OPENER` | the user's language in two letters and the ending of a file's name ([`Ending`]) | as `APP`: the app that the user has chosen for such files, or empty |
 //! | 9 `FORGET` | the ending: the user has chosen one of Toren's own apps | as `OPENER`, empty |
-//! | 10 `RIGHTS` | `u8` 0 to look, or 1 and `u8` the [`rights`] that the app has from now on, also if it is open, of those that it asks for (and [`rights::SAID_HOME`]), and its id. One of Toren's own apps, whose id has no point, asks for the internet and sound here, and the desktop knows whether it really does (`RUNS` is for those that are open). For a Windows program they are those of all that is on its `C:` | `u8` 1 if that was done, else 0, `u8` the rights that it asks for and `u8` those that it has, with [`rights::SAID_HOME`] |
+//! | 10 `RIGHTS` | `u8` 0 to look, or 1 and `u8` the [`rights`] that the app has from now on, also if it is open, of those that it asks for (and [`rights::SAID`]), and its id. One of Toren's own apps, whose id has no point, asks for the internet and sound here, and the desktop knows whether it really does (`RUNS` is for those that are open). For a Windows program they are those of all that is on its `C:` | `u8` 1 if that was done, else 0, `u8` the rights that it asks for and `u8` those that it has, with [`rights::SAID`] |
 //! | 11 `RUNS` | about one of Toren's own apps that is open: `u64` the badge that the network service knows it by and `u64` the sound service's, each 0 if it has none, and `u8` the [`rights`] that it has from now on | as `RIGHTS`, where only whether it was done says anything |
 //! | 3 `ICON` | the app's id | nothing, with a memory object to read if it has an icon that can be shown: `u32` width, `u32` height, eight bytes of nothing, and four bytes (red, green, blue, opacity) for each pixel |
 //!
@@ -23,7 +23,7 @@
 use libtoren::wire::{DecodeError, HEADER_SIZE, Packet, header};
 
 pub const PROTOCOL: u16 = 14;
-pub const VERSION: u16 = 12;
+pub const VERSION: u16 = 13;
 /// As long as a file's name can be.
 pub const ID: usize = 255;
 /// More than fits in a row of the menu.
@@ -70,10 +70,17 @@ pub mod rights {
     pub const SOUND: u8 = 4;
     /// All of the user's files, but for the settings and what other apps keep for themselves. Off at first.
     pub const FILES: u8 = 16;
-    pub const ALL: u8 = INTERNET | HOME | SOUND | FILES;
+    /// Draw with the graphics card, where there is one to lend. Unless the user has said so or not (`SAID_GRAPHICS`), Toren decides,
+    /// and says here what it decides now.
+    pub const GRAPHICS: u8 = 32;
+    pub const ALL: u8 = INTERNET | HOME | SOUND | FILES | GRAPHICS;
     /// No right, but beside those that an app has: the user has said whether it may have `HOME`. Without it the user is asked when
     /// the app tries to reach the home network. The app does not ask for it.
     pub const SAID_HOME: u8 = 8;
+    /// The same for `GRAPHICS`: always or never. Without it Toren decides.
+    pub const SAID_GRAPHICS: u8 = 64;
+    /// What the user has said, beside the rights.
+    pub const SAID: u8 = SAID_HOME | SAID_GRAPHICS;
 }
 
 /// What the name of a file ends with, after its last point, in small letters: which kind of file it says that it is.
@@ -442,7 +449,7 @@ fn check_id(id: &str) -> Result<(), DecodeError> {
 
 fn check_rights(rights: u8) -> Result<(), DecodeError> {
     match rights {
-        has if has & !(rights::ALL | rights::SAID_HOME) == 0 => Ok(()),
+        has if has & !(rights::ALL | rights::SAID) == 0 => Ok(()),
         _ => Err(DecodeError::Value),
     }
 }
@@ -685,7 +692,7 @@ pub fn decode_app(bytes: &[u8]) -> Result<Option<App<'_>>, DecodeError> {
                 _ => return Err(DecodeError::Value),
             };
             let (&[asks, has], rest) = rest.split_first_chunk().ok_or(DecodeError::Length)?;
-            if asks & !rights::ALL != 0 || has & !(asks | rights::SAID_HOME) != 0 {
+            if asks & !rights::ALL != 0 || has & !(asks | rights::SAID) != 0 {
                 return Err(DecodeError::Value);
             }
             let (id, name) = decode_two(rest)?;
@@ -745,7 +752,7 @@ pub fn encode_rights(rights: Rights, out: &mut [u8]) -> Result<usize, DecodeErro
 pub fn decode_rights(bytes: &[u8]) -> Result<Rights, DecodeError> {
     match payload(bytes)? {
         (RIGHTS, &[done @ 0..=1, asks, has])
-            if asks & !rights::ALL == 0 && has & !(asks | rights::SAID_HOME) == 0 =>
+            if asks & !rights::ALL == 0 && has & !(asks | rights::SAID) == 0 =>
         {
             Ok(Rights {
                 asks,
@@ -866,12 +873,12 @@ mod tests {
         for request in [
             rights(None),
             rights(Some(0)),
-            rights(Some(rights::ALL | rights::SAID_HOME)),
+            rights(Some(rights::ALL | rights::SAID)),
         ] {
             let len = request.encode(&mut bytes).unwrap();
             assert_eq!(Request::decode(&bytes[..len]), Ok(request));
         }
-        let len = rights(Some(32)).encode(&mut bytes).unwrap();
+        let len = rights(Some(128)).encode(&mut bytes).unwrap();
         assert_eq!(Request::decode(&bytes[..len]), Err(DecodeError::Value));
         for request in [app, start("se", KMINES), start("", &long), icon, remove] {
             let len = request.encode(&mut bytes).unwrap();
