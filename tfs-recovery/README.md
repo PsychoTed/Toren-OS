@@ -15,7 +15,12 @@ tfs-recovery DISK ls /            # list a directory in the volume `home`
 tfs-recovery DISK ls home:/docs   # VOLUME:/path names another volume
 tfs-recovery DISK cp / ~/rescued  # everything in `home`, into ~/rescued/home
 tfs-recovery DISK cp /docs/a.txt b.txt
+tfs-recovery DISK snapshots       # the snapshots of `home`: number, time and name
+tfs-recovery --snapshot NAME DISK cp /docs/a.txt b.txt   # the file as it was then
 ```
+
+A snapshot is the volume as it was at one moment. If a file was removed or changed after it, `--snapshot`
+still finds the old one, by the snapshot's name or number.
 
 `cp` copies a file, or a directory with everything in it. It never overwrites a file or
 directory that already exists, and keeps each file's modification time. If a file cannot be

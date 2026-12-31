@@ -25,7 +25,7 @@ use libtoren::{
 
 /// Our object of the link, and the driver's.
 const MINE_VA: u64 = 0x3000_0000;
-const THEIRS_VA: u64 = 0x3800_0000;
+pub const THEIRS_VA: u64 = 0x3800_0000;
 
 const CLIENTS: u64 = 1;
 const DRIVERS: u64 = 2;
@@ -209,6 +209,8 @@ fn serve(
                     "net-service: no answer to a name lookup from {servers:?} ({frames} frames came)\n"
                 ));
             }
+            // Whoever is woken finds it.
+            doors.say_states(Some(&mut attached.stack));
             while let Some(socket) = attached.stack.changed() {
                 doors.ring(socket);
             }

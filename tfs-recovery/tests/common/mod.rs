@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use tfs::crypto::{Entropy, EntropyError};
 use tfs::dev::MemDevice;
 use tfs::dev::sim::SimRng;
-use tfs::fs::{Fs, ROOT_OBJ, VolumeOptions};
+use tfs::fs::{Fs, ROOT_OBJ, VolId, VolumeOptions};
 use tfs::keys::{Argon2Params, Keystore, Secret};
 use tfs::words;
 
@@ -59,6 +59,11 @@ pub const LINK_TARGET: &str = "../../nowhere";
 
 /// An encrypted pool of `blocks` 4 KiB blocks.
 pub fn sealed_pool(blocks: u64) -> Vec<u8> {
+    sealed_pool_then(blocks, |_, _| {})
+}
+
+/// The same after `change`, which gets the volume `home`.
+pub fn sealed_pool_then(blocks: u64, change: impl FnOnce(&mut Fs<MemDevice>, VolId)) -> Vec<u8> {
     let mut rng = TestRng(Arc::new(Mutex::new(SimRng::new(5))));
     let pool = [1; 16];
     let mut ks = Keystore::create(pool, &RECOVERY, &mut rng).unwrap();
@@ -107,6 +112,8 @@ pub fn sealed_pool(blocks: u64) -> Vec<u8> {
     }
     fs.symlink(vol, ROOT_OBJ, b"link", LINK_TARGET.as_bytes())
         .unwrap();
+    fs.commit().unwrap();
+    change(&mut fs, vol);
     fs.commit().unwrap();
     fs.into_device().into_image()
 }

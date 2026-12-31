@@ -26,6 +26,7 @@ The Toren partition is found in the disk's GPT.
 Commands:
   info              where the pool is, its key slots and volumes
   ls [PATH]         list a directory (default /)
+  snapshots [VOL]   list the snapshots of a volume (default `home`), oldest first
   cp PATH DEST      copy a file, or a directory with everything in it, to DEST on this
                     computer (into DEST if it is a directory). Existing files are never
                     overwritten; unreadable files are reported and the copy goes on.
@@ -33,6 +34,8 @@ Commands:
 PATH is /a/b in the volume `home` (where Toren keeps your files), or VOLUME:/a/b.
 
 Options:
+  --snapshot NAME   ls and cp read this snapshot of the volume (its name, or its number from
+                    `snapshots`) instead of what is in the volume now
   --secret-stdin    read the recovery key or password as one line from standard input
                     (for scripts; normally it is asked for without showing what you type)
   -h, --help        this text
@@ -42,6 +45,7 @@ Exit status: 0 done, 1 error, 2 wrong usage, 3 wrong recovery key or password.";
 
 struct Args {
     secret_stdin: bool,
+    snapshot: Option<String>,
     disk: PathBuf,
     command: String,
     rest: Vec<String>,
@@ -49,9 +53,11 @@ struct Args {
 
 fn parse_args() -> Result<Option<Args>, String> {
     let mut secret_stdin = false;
+    let mut snapshot = None;
     let mut positional = Vec::new();
     let mut options_done = false;
-    for a in std::env::args().skip(1) {
+    let mut words = std::env::args().skip(1);
+    while let Some(a) = words.next() {
         if options_done || !a.starts_with('-') || a == "-" {
             positional.push(a);
             continue;
@@ -67,6 +73,7 @@ fn parse_args() -> Result<Option<Args>, String> {
                 return Ok(None);
             }
             "--secret-stdin" => secret_stdin = true,
+            "--snapshot" => snapshot = Some(words.next().ok_or("--snapshot needs a NAME")?),
             other => return Err(format!("unknown option {other}")),
         }
     }
@@ -75,6 +82,7 @@ fn parse_args() -> Result<Option<Args>, String> {
     let command = it.next().ok_or("no COMMAND given")?;
     Ok(Some(Args {
         secret_stdin,
+        snapshot,
         disk,
         command,
         rest: it.collect(),
@@ -122,7 +130,7 @@ impl From<String> for Failure {
 fn run(args: &Args) -> Result<(), Failure> {
     let max_args = match args.command.as_str() {
         "info" => 0,
-        "ls" => 1,
+        "ls" | "snapshots" => 1,
         "cp" => 2,
         other => return Err(Failure::Usage(format!("unknown command {other}"))),
     };
@@ -135,11 +143,23 @@ fn run(args: &Args) -> Result<(), Failure> {
             args.command
         )));
     }
+    let snapshot = args.snapshot.as_deref();
+    if snapshot.is_some() && !matches!(args.command.as_str(), "ls" | "cp") {
+        return Err(Failure::Usage(format!(
+            "--snapshot does not go with {}",
+            args.command
+        )));
+    }
     let mut pool = open(args)?;
     match args.command.as_str() {
         "info" => info(&mut pool)?,
-        "ls" => ls(&mut pool, args.rest.first().map_or("/", String::as_str))?,
-        "cp" => cp(&mut pool, &args.rest[0], Path::new(&args.rest[1]))?,
+        "ls" => ls(
+            &mut pool,
+            args.rest.first().map_or("/", String::as_str),
+            snapshot,
+        )?,
+        "snapshots" => list_snapshots(&mut pool, args.rest.first().map(String::as_str))?,
+        "cp" => cp(&mut pool, &args.rest[0], Path::new(&args.rest[1]), snapshot)?,
         _ => unreachable!(),
     }
     note_refused(&pool);
@@ -156,17 +176,12 @@ fn note_refused(pool: &Pool) {
     }
 }
 
-fn cp(pool: &mut Pool, src: &str, dest: &Path) -> Result<(), Failure> {
+fn cp(pool: &mut Pool, src: &str, dest: &Path, snapshot: Option<&str>) -> Result<(), Failure> {
     let p = PoolPath::parse(src);
-    let (vol, obj) = tfs_recovery::resolve(pool, &p)?;
+    let (vol, obj) = tfs_recovery::resolve(pool, &p, snapshot)?;
     let name: Vec<u8> = match p.path.rsplit(|&c| c == b'/').find(|s| !s.is_empty()) {
         Some(n) => n.to_vec(),
-        None => {
-            let vols = pool.fs.volumes().map_err(|e| e.to_string())?;
-            vols.into_iter()
-                .find(|v| v.id == vol)
-                .map_or(b"volume".to_vec(), |v| v.name)
-        }
+        None => tfs_recovery::volume(pool, p.volume.as_deref())?.name,
     };
     let (target, renamed) =
         copy::target(dest, &name).map_err(|e| format!("{}: {e}", dest.display()))?;
@@ -307,9 +322,24 @@ fn info(pool: &mut Pool) -> Result<(), String> {
     Ok(())
 }
 
-fn ls(pool: &mut Pool, path: &str) -> Result<(), String> {
+fn list_snapshots(pool: &mut Pool, volume: Option<&str>) -> Result<(), String> {
+    // As in a path, a colon may follow the name.
+    let name = volume.map(|v| v.strip_suffix(':').unwrap_or(v).as_bytes());
+    let vol = tfs_recovery::volume(pool, name)?;
+    for s in tfs_recovery::snapshots(pool, &vol)? {
+        println!(
+            "{:>10}  {}  {}",
+            s.id,
+            show::time(s.created_ns),
+            show::name(&s.name)
+        );
+    }
+    Ok(())
+}
+
+fn ls(pool: &mut Pool, path: &str, snapshot: Option<&str>) -> Result<(), String> {
     let p = PoolPath::parse(path);
-    let (vol, obj) = tfs_recovery::resolve(pool, &p)?;
+    let (vol, obj) = tfs_recovery::resolve(pool, &p, snapshot)?;
     let ino = pool.fs.stat(vol, obj).map_err(|e| format!("{path}: {e}"))?;
     if ino.kind != ObjKind::Dir {
         println!("{}", line(ino.kind, ino.size, ino.mtime_ns, &p.path));
