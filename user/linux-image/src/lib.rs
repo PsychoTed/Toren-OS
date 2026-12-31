@@ -17,6 +17,7 @@ extern crate alloc;
 pub mod input;
 pub mod places;
 pub mod starter;
+pub mod x_server;
 
 use core::ops::Range;
 

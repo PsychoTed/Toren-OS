@@ -32,6 +32,7 @@ third-party components are used:
 |[libcrux-ml-kem](https://crates.io/crates/libcrux-ml-kem) (Cryspen) with `libcrux-sha3` and its other parts|0.0.13|Apache-2.0|Post-quantum key exchange in `user/toren-tls`|
 |[rhai](https://crates.io/crates/rhai) with `rhai_codegen`, `ahash`, `hashbrown`, `compact_str`, `smallvec`, `thin-vec`, `num-traits`, `libm` (MIT), `bitflags`, `once_cell`, `no-std-compat` (MIT), `core-error`, `foldhash` (Zlib), `const-random` and `tiny-keccak` (CC0-1.0, build time only) and their helpers|1.27.0|MIT OR Apache-2.0 (helpers listed in `user/Cargo.lock`; `smartstring` (MPL-2.0) is a dependency but not linked, ADR-0040)|The Rhai script engine in `user/rhai-runner`; `tools/rhai-api` builds it for the host with `std`, `metadata` and `serde_json` to write `docs/RHAI_API.md`|
 |[linux-raw-sys](https://crates.io/crates/linux-raw-sys) (Bytecode Alliance)|0.12.1|MIT OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception|Linux constants and structure layouts in `linux/`|
+|The recommended up-case table of the [exFAT file system specification](https://learn.microsoft.com/en-us/windows/win32/fileio/exfat-specification) (Microsoft)|table checksum `E619D30D`|Published in the specification for every implementation to use|Written into each new exFAT file system, `user/fat-format/src/upcase.bin`|
 |[BIP-39 English word list](https://github.com/bitcoin/bips/blob/master/bip-0039/english.txt) (Palatinus, Rusnak, Voisine, Bowe)|SHA-256 `2f5eed53…24dbda`|MIT|Recovery key words and passphrase suggestions, `tfs/src/bip39-english.txt`|
 
 An image also carries the driver VM's guest: Linux, `wpa_supplicant` with its libraries and firmware from Marvell, Realtek, MediaTek, Qualcomm Atheros, Broadcom, Cypress and Intel, programs of their
@@ -39,7 +40,8 @@ own that are not part of Toren. Their licenses are in `licenses/driver-vm.txt` o
 them ([tools/driver-vm/licenses.txt](tools/driver-vm/licenses.txt)).
 
 `tools/x11` builds the X server for apps ([ADR-0077](docs/adr/0077-windows-of-x11-programs.md)): Xwayland (MIT) and
-xwayland-satellite (MPL-2.0), unchanged programs of their own. They are published with their source and licenses. No image has them yet.
+xwayland-satellite (MPL-2.0), unchanged programs of their own. An image carries both. Their licenses are in `licenses/x11.txt` on the image, and
+their source is published with them.
 
 An image can also carry Linux apps for the installer to put on the disk ([docs/INSTALLER.md](docs/INSTALLER.md), "Apps that come
 with Toren"): Flathub's packages of Wine (`org.winehq.Wine`, LGPL-2.1-or-later), of its parts Wine Mono

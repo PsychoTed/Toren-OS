@@ -1,6 +1,6 @@
 # ADR-0077: Programs for X11 get an X server of their own, inside their app
 
-- **Status:** Proposal
+- **Status:** Proposal, built for Steam for Windows
 - **Type:** Architecture, compatibility
 - **Date:** 2026-12-30
 - **Builds on:** ADR-0055 (windows of Linux programs), ADR-0065 (Flathub), ADR-0072 (Wine and Proton)

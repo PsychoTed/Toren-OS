@@ -210,6 +210,24 @@ dialogs() {
 }
 "#;
 
+/// An X server of the app's own, for Windows programs that need one ([`put_x_server`]). Wine takes X11 before Wayland if it finds both, so
+/// without the server the programs start as others do. It has to be there before Wine's desktop, which decides for all windows.
+/// `-ac`: whoever is in the app may use it, and nobody else can reach it. What an earlier start has left behind in `/tmp` would be
+/// taken for a server that runs.
+const X_SERVER: &str = r#"
+x_server=/etc/toren/x11
+if [ -x "$x_server/xwayland-satellite" ]; then
+    rm -f /tmp/.X0-lock /tmp/.X11-unix/X0
+    PATH=$x_server:$PATH "$x_server/xwayland-satellite" :0 -ac -nolisten tcp </dev/null &
+    server=$!
+    until [ -S /tmp/.X11-unix/X0 ] || ! kill -0 $server; do sleep 0.1; done
+    if kill -0 $server; then export DISPLAY=:0; else echo "toren: no X server"; fi
+fi
+"#;
+/// Where its two programs are, by the names that the second one knows the first by.
+const X_SERVER_FOLDER: [&[u8]; 3] = [DIALOGS_FOLDER[0], DIALOGS_FOLDER[1], b"x11"];
+const X_SERVER_PROGRAMS: [&[u8]; 2] = [b"Xwayland", b"xwayland-satellite"];
+
 /// No notes about what Wine itself lacks, of which there are many.
 pub const ENVIRONMENT: [&[u8]; 1] = [b"WINEDEBUG=fixme-all"];
 
@@ -231,11 +249,12 @@ pub fn makes_windows(args: &[&[u8]]) -> bool {
 }
 
 /// The script for Wine, and its arguments, from those that begin with [`WINE`]. `is_desktop`: the desktop starts it, and not a
-/// command in a terminal.
-pub fn arguments(args: &[&[u8]], is_desktop: bool) -> Vec<Vec<u8>> {
+/// command in a terminal. `x11`: the programs need an X server.
+pub fn arguments(args: &[&[u8]], is_desktop: bool, x11: bool) -> Vec<Vec<u8>> {
+    let server = if x11 { X_SERVER } else { "" };
     let (script, given) = match is_desktop {
         true if makes_windows(args) => ([PARTS, SHARE, DRAW, MAKE].concat(), 2),
-        true => ([PARTS, SHARE, DRAW, DIALOGS, START].concat(), 2),
+        true => ([PARTS, SHARE, DRAW, DIALOGS, server, START].concat(), 2),
         false => ([PARTS, DIALOGS, TERMINAL].concat(), 1),
     };
     let place = match args.first() {
@@ -317,20 +336,47 @@ pub fn prepare(files: &mut impl Files, palette: &Palette, font: &[u8]) -> Result
 
 /// Put the program and the libraries of `user/wine-dialogs` in the app's folder, by their names, unless they are there.
 pub fn put_dialogs(files: &mut impl Files, parts: &[(&[u8], &[u8])]) -> Result<(), HostError> {
+    put(files, &DIALOGS_FOLDER, parts)
+}
+
+/// Put the two programs of the X server (`tools/x11`) where [`X_SERVER`] looks for them.
+pub fn put_x_server(files: &mut impl Files, programs: [&[u8]; 2]) -> Result<(), HostError> {
+    let [server, windows] = X_SERVER_PROGRAMS;
+    let parts = [(server, programs[0]), (windows, programs[1])];
+    put(files, &X_SERVER_FOLDER, &parts)
+}
+
+/// Put programs in a folder, which is made if it is missing. One that is there already is left alone, and an empty one is none.
+fn put(files: &mut impl Files, path: &[&[u8]], parts: &[(&[u8], &[u8])]) -> Result<(), HostError> {
     let mut to = files.root();
-    for name in DIALOGS_FOLDER {
+    for name in path {
         to = folder(files, to, name)?;
     }
     for (name, bytes) in parts.iter().filter(|(_, bytes)| !bytes.is_empty()) {
-        let old = match files.lookup(to, name) {
-            Ok((file, about)) if about.size == bytes.len() as u64 => read(files, file, about.size)?,
-            _ => Vec::new(),
+        let is_there = match files.lookup(to, name) {
+            Ok((file, about)) if about.size == bytes.len() as u64 => holds(files, file, bytes)?,
+            _ => false,
         };
-        if old != *bytes {
+        if !is_there {
             replace_as(files, to, name, bytes, 0o755)?;
         }
     }
     Ok(())
+}
+
+/// Whether the file begins with `bytes`. In parts, because the runtime has little memory of its own.
+fn holds(files: &mut impl Files, file: Node, bytes: &[u8]) -> Result<bool, HostError> {
+    let mut part = vec![0; 64 << 10];
+    let mut at = 0;
+    while let Some(rest) = bytes.get(at..).filter(|rest| !rest.is_empty()) {
+        let room = rest.len().min(part.len());
+        let len = files.read_file(file, at as u64, &mut part[..room])?;
+        if len == 0 || part[..len] != rest[..len] {
+            return Ok(false);
+        }
+        at += len;
+    }
+    Ok(true)
 }
 
 fn folder(files: &mut impl Files, above: Node, name: &[u8]) -> Result<Node, HostError> {
@@ -451,6 +497,27 @@ mod tests {
     }
 
     #[test]
+    fn the_x_server_is_that_of_this_toren() {
+        let mut files = Tree::new(|| 0);
+        let mut server = vec![7; 200_000];
+        for _ in 0..2 {
+            // Only the end differs the second time.
+            *server.last_mut().unwrap() += 1;
+            put_x_server(&mut files, [&server, b"windows"]).unwrap();
+            assert_eq!(find(&mut files, "etc/toren/x11/Xwayland").unwrap(), server);
+        }
+        let path = "etc/toren/x11/xwayland-satellite";
+        assert_eq!(find(&mut files, path).unwrap(), b"windows");
+        let start: &[&[u8]] = &[WINE, b"own", b"v1"];
+        let script = |x11| String::from_utf8(arguments(start, true, x11)[2].clone()).unwrap();
+        let (with, without) = (script(true), script(false));
+        assert_eq!(with.replace(X_SERVER, ""), without);
+        for path in [X_SERVER_FOLDER[2], X_SERVER_PROGRAMS[1]] {
+            assert!(X_SERVER.contains(core::str::from_utf8(path).unwrap()));
+        }
+    }
+
+    #[test]
     fn only_the_users_windows_programs_have_a_name() {
         for (args, name) in [
             (
@@ -549,7 +616,7 @@ mod tests {
             std::fs::create_dir_all(&folder).unwrap();
             std::fs::write(folder.join("cmdline"), line).unwrap();
         }
-        let args = arguments(&[WINE, b"own", b"v1"], true);
+        let args = arguments(&[WINE, b"own", b"v1"], true, false);
         let args = args.iter().map(|arg| {
             let arg = core::str::from_utf8(arg).unwrap();
             arg.replace("/proc/", "$HOME/proc/")
@@ -612,10 +679,10 @@ mod tests {
         for bad in ["-", "", &word[1..], &word[2..], &word.replace("10", "+1")] {
             assert_eq!(colours(bad), None, "{bad}");
         }
-        let args = arguments(&[WINE, b"a.exe", b"-x"], false);
+        let args = arguments(&[WINE, b"a.exe", b"-x"], false, false);
         assert_eq!(args[3..], [&b"wine"[..], b"a.exe", b"-x"]);
         let new: &[&[u8]] = &[WINE, NEW, b"v1"];
         assert!(makes_windows(new) && !makes_windows(&[WINE]) && !makes_windows(&[WINE, b"own"]));
-        assert_eq!(arguments(new, true)[3..], [&b"wine"[..], b"v1"]);
+        assert_eq!(arguments(new, true, false)[3..], [&b"wine"[..], b"v1"]);
     }
 }

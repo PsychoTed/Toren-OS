@@ -27,8 +27,8 @@ use host::{Capabilities, FileService, OpenCapabilities, Toren};
 use libtoren::{Endpoint, Handle, debug_write, exit, startup::Startup, window};
 use link::Shared;
 use linux_image::input::Input;
-use linux_image::places;
 use linux_image::{PAGE, PROGRAM_REGION, PROGRAM_SPACE, RUNTIME_REGION};
+use linux_image::{places, x_server};
 use network::Net;
 use threads::Threads;
 use toren_linux::{
@@ -52,6 +52,8 @@ const CARDS: u64 = 0x38a0_0000;
 const SHARED: u64 = 0x3900_0000;
 /// The system's font, while an app is prepared.
 const FONT: u64 = 0x3a00_0000;
+/// The programs of the app's own X server, while it is prepared.
+const X_SERVER: u64 = 0x3b00_0000;
 /// In the service: the memory of windows (`ranges.rs`).
 const RANGES: u64 = 0x10_0000_0000;
 /// The part of the window that the program cannot use.
@@ -231,7 +233,8 @@ extern "C" fn begin(startup: u64) -> ! {
             if !wine::makes_windows(&args) {
                 prepare_wine(&mut files, colours, startup.capability("font-regular"));
             }
-            wine_args = wine::arguments(&args, wine::colours(colours).is_some());
+            let x11 = prepare_x_server(&mut files, startup.capability("x-server"));
+            wine_args = wine::arguments(&args, wine::colours(colours).is_some(), x11);
             args = wine_args.iter().map(Vec::as_slice).collect();
         } else {
             // The file that the app is to open. One for an app that runs is not for the programs that it starts.
@@ -366,6 +369,31 @@ const WINE_DIALOGS: [(&[u8], &[u8]); 3] = [
         include_bytes!(concat!(env!("OUT_DIR"), "/comdlg32-i386.dll")),
     ),
 ];
+
+/// Put the X server in the app's folder, if the shell gave one (ADR-0077). Without it the Windows programs start too.
+fn prepare_x_server(files: &mut Disk<FileService>, object: Option<Handle>) -> bool {
+    let Some(object) = object else {
+        return false;
+    };
+    let at = window(X_SERVER);
+    // SAFETY: nothing else uses this part of the window. The shell's object is a few MiB, and 80 are left.
+    let Ok(pages) = (unsafe { libtoren::mem_map_object(object, at, false) }) else {
+        return false;
+    };
+    let len = pages * PAGE;
+    // SAFETY: just mapped, and the shell does not write to it any more.
+    let bytes = unsafe { core::slice::from_raw_parts(at as *const u8, len as usize) };
+    let put = x_server::programs(bytes)
+        .ok_or(HostError::Io)
+        .and_then(|programs| wine::put_x_server(files, programs));
+    if let Err(e) = put {
+        let _ = debug_write(&format!("linux: no X server ({e:?})\n"));
+    }
+    // SAFETY: `bytes` is not used any more.
+    let _ = unsafe { libtoren::mem_unmap(at, len) };
+    let _ = object.close();
+    put.is_ok()
+}
 
 /// Toren's look for Windows programs, if the desktop started them. Without it they look as Wine has them.
 fn prepare_wine(files: &mut Disk<FileService>, colours: &str, font: Option<Handle>) {

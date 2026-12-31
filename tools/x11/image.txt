@@ -1,0 +1,5 @@
+# The X server that goes into an image. A copy of server.txt, once main has published what it names.
+release x11-26.1.0-1
+8f62a218ec5ff60590d7f8f07434fb40babe27c4e4004c757956fb82de028015  xwayland
+b6f8451cebbabc4a031b04379c2fea396029becf870ef08d836e045ce91213ac  xwayland-satellite
+e0985735ab29e6a0bf674adfddd928b108b8e456e4ec89b27eb62d491f16e89f  x11-licenses.txt

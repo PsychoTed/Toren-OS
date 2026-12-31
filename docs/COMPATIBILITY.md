@@ -352,7 +352,8 @@ When programs have a graphics card, they also find `zwp_linux_dmabuf_v1` (versio
 rows of 32-bit pixels are offered, because the host reads the pictures with the CPU, as those in shared memory. Tried on Linux on 2026-12-29: `vkcube`, drawn through Mesa's
 driver Venus, was right. On Toren there is no such card yet, so programs do not see it.
 
-Programs for X11 would need Xwayland on top of that.
+Programs for X11 need an X server on top of that ([ADR-0077](adr/0077-windows-of-x11-programs.md)). An image has one, Xwayland with xwayland-satellite (`tools/x11`), but only
+Steam gets it so far ([Windows](#windows-wine)). Linux programs that know only X11 still have no windows.
 
 ### The graphics card
 
@@ -815,6 +816,11 @@ a folder. Toren's dialog gives one file at a time, and not the title, the first 
 ([ADR-0072](adr/0072-games-run-with-proton.md)). Tried in QEMU with small programs of our own for Direct3D 11 and 12: they draw,
 also in the Proton that Toren itself had fetched from Flathub and installed there (2026-12-29). No real game has been tried, nor a real computer. With a graphics guest
 Proton draws with the graphics card ([above](#the-graphics-card)); so far that guest is in no released image, and the processor draws, which is far too slow for most games.
+
+**Steam.** The client for Windows runs in Wine, not in Proton. The user downloads its installer from Valve; it is not on any image, and Toren does not change it. One process draws the windows for another there, which
+Wine can only do with X11. So Toren knows the installer and the client by their names (`user/shell/src/windows_file.rs`) and starts an X server for them inside their app, before Wine's desktop
+([ADR-0077](adr/0077-windows-of-x11-programs.md)). Its two programs are 6 MB, come with the image and are written into the app's folder at the first start. The web part of the client needs
+OpenGL, and closes over and over without it. Not there yet: a game out of the client, and a real computer.
 
 A document opens in a Windows program too: "Open with…" in Files, or a double click on a type that no app is known for, asks which of the installed ones it is for, and that is remembered for the
 type ([ADR-0045](adr/0045-the-file-managers-access-to-the-home-folder.md), section 7). The program gets the file as one from the dialog (`T:`), and opens it in the window that it has if it runs already. Not there yet: several files at a time, and programs without a shortcut.

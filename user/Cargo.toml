@@ -43,6 +43,7 @@ members = [
     "fetch",
     "packages",
     "foreign-fs",
+    "fat-format",
     "fsread",
     "rhai-runner",
     "acpi-server",

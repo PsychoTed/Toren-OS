@@ -33,7 +33,7 @@ use libtoren::{
 use linux_image::input::{Input, KEYS, Mode, Writer};
 use linux_image::places::{self, GRANTS};
 use linux_image::starter::{STARTER, can_start};
-use linux_image::{Bundle, BundleError, PAGE, bundle, needs_loader};
+use linux_image::{Bundle, BundleError, PAGE, bundle, needs_loader, x_server};
 use toren_gui_proto::installed::Colours;
 use toren_gui_proto::installed::rights as installed;
 use toren_gui_proto::windows::{MAX_ENCODED, Request};
@@ -184,6 +184,8 @@ pub(super) struct Desktop<'a> {
     pub colours: Colours,
     /// The system's font, to read.
     pub font: Option<Handle>,
+    /// Whether the program's windows need an X server (ADR-0077).
+    pub x11: bool,
 }
 
 /// All of the user's files as an app sees them, which are closed at first: the file service, and the key that opens them there.
@@ -678,6 +680,29 @@ fn make_bundle(
     Ok((object, plan))
 }
 
+/// The two programs that are an app's own X server (`linux_image::x_server`), in one object. This image of Toren may have been built
+/// without them.
+#[inline(never)]
+fn x_server(launcher: Handle) -> Result<OwnedHandle, Failed> {
+    let mut end = x_server::HEAD;
+    let mut parts = [[0; 2]; 2];
+    let mut files = [None, None];
+    for ((name, part), file) in x_server::NAMES.iter().zip(&mut parts).zip(&mut files) {
+        let (image, len) = launch::image(launcher, name)?;
+        *part = [end, len];
+        *file = Some(image);
+        end += len;
+    }
+    let object = mem_create(end.div_ceil(PAGE))?;
+    let mut out = Mapping::object(object.handle(), BUNDLE_AT, true)?;
+    out.bytes_mut()[..x_server::HEAD as usize].copy_from_slice(&x_server::head(parts));
+    for (file, [at, len]) in files.iter().flatten().zip(parts) {
+        let from = Mapping::object(file.handle(), PROGRAM_AT, false)?;
+        out.bytes_mut()[at as usize..][..len as usize].copy_from_slice(from.bytes(len)?);
+    }
+    Ok(object)
+}
+
 /// This command's own way to ask the desktop for windows. The first of them gets the focus if the user has just typed
 /// the command and does nothing else meanwhile (ADR-0055). `None`: it gets the shell's, and no focus.
 fn start_command(windows: Handle, read: u64) -> Option<OwnedHandle> {
@@ -1073,6 +1098,13 @@ impl Shell {
             rights: rights::READ | rights::MAP,
             flags: 0,
         }));
+        let server = match desktop {
+            // Without it the program has windows too, as far as it can do without.
+            Some(desktop) if desktop.x11 => x_server(launcher).ok(),
+            _ => None,
+        };
+        let server = server.as_ref();
+        grants.add(server.map(|server| own("x-server", server, rights::READ | rights::MAP)));
         let net = net.as_ref().map(OwnedHandle::handle);
         grants.add(net.map(|net| shared("net", net, rights::SEND)));
         let first = process_spawn_as(
