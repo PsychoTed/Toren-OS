@@ -177,13 +177,14 @@ pub fn test_lend_limits() -> bool {
             false
         };
         let short = |e: &MapNewError| matches!(e, MapNewError::NoMemory);
-        let ask = |pages, killed: &dyn Fn() -> bool| given_back::wait_for(pages, short, killed, || a.map_on_demand(at(0), pages, true, u64::MAX));
+        let ask = |pages, killed: &dyn Fn() -> bool| given_back::wait_for(given_back::Need::Pages(pages), short, killed, || a.map_on_demand(at(0), pages, true, u64::MAX));
         c.that("more than there is", ask(u64::from(u32::MAX), &|| false).is_err() && asked.take_bits() == 0);
         c.that("ended meanwhile", ask(wanted, &|| true).is_err());
         c.that("waited for it", ask(wanted, &lender).is_ok() && given.get());
         c.that("nothing to lend meanwhile", refused.get());
-        drop(given_back::ask_instead(before));
         c.that("given back by the program", a.unmap_range(at(0), wanted) == wanted);
+        c.that("a copy waits too", copy_waits(&server, &asked, tables));
+        drop(given_back::ask_instead(before));
     }
     c.that("the same room again", more(10_000, N).is_ok());
 
@@ -202,6 +203,32 @@ pub fn test_lend_limits() -> bool {
     c.that("nothing counts as lent", given_back::kept_now() == lent);
     c.that("the pages came back", kept_frames() == kept && frame::promised() == promised && frame::accounts_add_up());
     c.0
+}
+
+/// A program of 6,000 pages, of which it can write to 2,000, is copied when 1,000 are free and 2,000 lent. That is enough, although the
+/// program has more pages than both (DOS-349).
+fn copy_waits(server: &AddressSpace, asked: &TryArc<crate::ipc::Notification>, limit: u64) -> bool {
+    const LENT: u64 = 2_000;
+    let (Ok(program), Ok(others)) = (AddressSpace::new(), AddressSpace::new()) else { return false };
+    let lent = (0..LENT / N).all(|i| server.map_to_lend(at(10_000 + i * N), N, at(FROM), limit).is_ok());
+    let source = at(5_000);
+    let made = program.map_new(source, 2_000, MapFlags::RW, u64::MAX).is_ok()
+        && (0..20).all(|i| program.map_filled(at(10_000 + i * 200), 200, source, Access::Read, u64::MAX).is_ok());
+    let rest = frame::available(Account::Apps).saturating_sub(1_000);
+    // In steps, for the page tables.
+    let full = (0..rest).step_by(512).all(|i| others.map_on_demand(at(i), (rest - i).min(512), true, u64::MAX).is_ok());
+    let given = core::cell::Cell::new(false);
+    let lender = || {
+        if !given.get() && asked.take_bits() != 0 {
+            given.set(server.unmap_range(at(10_000), LENT) == LENT);
+        }
+        false
+    };
+    let short = |e: &MapNewError| matches!(e, MapNewError::NoMemory);
+    let need = given_back::Need::AtMost(program.pages());
+    let refused = matches!(program.copy(u64::MAX), Err(MapNewError::NoMemory));
+    let copied = given_back::wait_for(need, short, &lender, || program.copy(u64::MAX)).is_ok();
+    lent && made && full && refused && copied && given.get()
 }
 
 /// The memory for ordinary programs that the desktop keeps their windows in (ADR-0074): it is theirs, zeroed, and not in

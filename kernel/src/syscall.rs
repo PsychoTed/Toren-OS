@@ -776,7 +776,7 @@ fn mem_map([addr, len, flags, source, code, rest]: [u64; 6]) -> (u64, u64) {
     let mapped = if p.account() == crate::mm::frame::Account::Apps {
         use crate::mm::addrspace::MapNewError;
         let short = |e: &MapNewError| matches!(e, MapNewError::NoMemory | MapNewError::Map(crate::mm::MapError::OutOfMemory));
-        crate::mm::given_back::wait_for(pages, short, &|| p.status().is_some(), map)
+        crate::mm::given_back::wait_for(crate::mm::given_back::Need::Pages(pages), short, &|| p.status().is_some(), map)
     } else {
         map()
     };
@@ -844,7 +844,7 @@ fn mem_create(pages: u64, source: u64) -> (u64, u64) {
         p.space().lend(source, pages, p.page_limit())
     } else if p.account() == crate::mm::frame::Account::Apps {
         let short = |e: &CreateError| matches!(e, CreateError::NoMemory);
-        crate::mm::given_back::wait_for(pages, short, &|| p.status().is_some(), || p.space().create_object(pages, p.page_limit()))
+        crate::mm::given_back::wait_for(crate::mm::given_back::Need::Pages(pages), short, &|| p.status().is_some(), || p.space().create_object(pages, p.page_limit()))
     } else {
         p.space().create_object(pages, p.page_limit())
     };
@@ -1205,7 +1205,11 @@ fn mem_protect([addr, len, access, code, rest @ ..]: [u64; 6]) -> (u64, u64) {
     if access == Access::ReadExecute && let Err(e) = may_make_code(&p, code) {
         return (e, 0);
     }
-    match p.space().protect(addr, pages, access) {
+    // Pages that it shares with others need new ones when it may write there.
+    let need = crate::mm::given_back::Need::AtMost(pages);
+    let ordinary = p.account() == crate::mm::frame::Account::Apps;
+    let short = |e: &ProtectError| ordinary && matches!(e, ProtectError::NoMemory);
+    match crate::mm::given_back::wait_for(need, short, &|| p.status().is_some(), || p.space().protect(addr, pages, access)) {
         Ok(()) => (OK, pages),
         Err(ProtectError::NotChangeable) => (INVALID_ARGUMENT, 0),
         Err(ProtectError::NoMemory) => (NO_MEMORY, 0),

@@ -18,6 +18,9 @@ const END: u64 = super::HEAP.end;
 /// From the start, and it grows by at least this much at a time. Pages on demand count as the program's memory at once.
 const STEP: u64 = 4 << 20;
 
+/// So often a thread looks whether the heap is free before it lets others work.
+const ROUNDS: u32 = 200;
+
 struct Locked {
     busy: AtomicBool,
     heap: UnsafeCell<Blocks>,
@@ -28,13 +31,25 @@ unsafe impl Sync for Locked {}
 
 impl Locked {
     fn with<R>(&self, f: impl FnOnce(&mut Blocks) -> R) -> R {
-        while self.busy.swap(true, Ordering::Acquire) {
-            core::hint::spin_loop();
-        }
+        self.take();
         // SAFETY: `busy` gives this thread exclusive access.
         let r = f(unsafe { &mut *self.heap.get() });
         self.busy.store(false, Ordering::Release);
         r
+    }
+
+    fn take(&self) {
+        let mut rounds = 0;
+        while self.busy.swap(true, Ordering::Acquire) {
+            if rounds < ROUNDS {
+                rounds += 1;
+                core::hint::spin_loop();
+            } else {
+                // Whoever has it makes the heap larger, and the kernel may wait for memory meanwhile. The one that gives that back
+                // needs a processor (DOS-350).
+                let _ = libtoren::yield_now();
+            }
+        }
     }
 }
 
@@ -110,6 +125,20 @@ fn grow(heap: &mut Blocks, layout: Layout) -> Option<()> {
     // SAFETY: just mapped writable, directly after the heap's last page.
     unsafe { heap.extend(more as usize) };
     Some(())
+}
+
+/// `copy` makes a copy of the process, in which nobody was at work in the heap. Nothing in `copy` may allocate, and the copy calls
+/// [`free_in_copy`] first.
+pub fn while_still<R>(copy: impl FnOnce() -> R) -> R {
+    HEAP.with(|_| copy())
+}
+
+/// In a copy of the process, which has one thread: the heap was taken when the copy was made.
+///
+/// # Safety
+/// Only there, once, before anything is allocated.
+pub unsafe fn free_in_copy() {
+    HEAP.busy.store(false, Ordering::Release);
 }
 
 /// Map the heap's pages and give them to the allocator. Called once, before any allocation.
