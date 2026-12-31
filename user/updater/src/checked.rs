@@ -14,14 +14,20 @@ pub struct Update<'a> {
     pub image: Image<'a>,
 }
 
-/// Check the file in `memory`, which is whole pages with zeros after the file's end.
-pub fn check<'a>(memory: &'a [u8], running: &System) -> Result<Update<'a>, &'static str> {
-    check_with(memory, running, &this::keys())
+/// Check the file in `memory`, which is whole pages with zeros after the file's end. No security version below `lowest`
+/// is accepted.
+pub fn check<'a>(
+    memory: &'a [u8],
+    running: &System,
+    lowest: u32,
+) -> Result<Update<'a>, &'static str> {
+    check_with(memory, running, lowest, &this::keys())
 }
 
 fn check_with<'a>(
     memory: &'a [u8],
     running: &System,
+    lowest: u32,
     keys: &[PublicKey<'_>],
 ) -> Result<Update<'a>, &'static str> {
     let manifest = toren_update::open(memory, keys).map_err(Refused::text)?;
@@ -34,6 +40,10 @@ fn check_with<'a>(
     }
     manifest.check_image(image).map_err(Refused::text)?;
     manifest.may_follow(running).map_err(Refused::text)?;
+    // This one may be the previous version, to which the user went back.
+    if manifest.system.security < lowest {
+        return Err(Refused::Security.text());
+    }
     let image = Image::parse(image)?;
     // Without a first block it could never be made startable.
     image.block(0).ok_or("the system image is not complete")?;
@@ -91,12 +101,12 @@ mod tests {
         let keys = [PublicKey::parse(&public).unwrap()];
         let image = image();
         let good = file(&key, &image, |_| ());
-        let update = check_with(&good, &running(), &keys).unwrap();
+        let update = check_with(&good, &running(), 0, &keys).unwrap();
         assert_eq!((update.head.len(), update.image.blocks), (HEAD, 4));
 
         // The keys of this version: a test key is not one of them.
-        assert!(check(&good, &running()).is_err());
-        let refused = |file: &[u8]| check_with(file, &running(), &keys).unwrap_err();
+        assert!(check(&good, &running(), 0).is_err());
+        let refused = |file: &[u8]| check_with(file, &running(), 0, &keys).unwrap_err();
         // More after the file, less of it, and a changed image.
         for bytes in [
             [&good[..], &[0; BLOCK]].concat(),
@@ -115,6 +125,11 @@ mod tests {
         // Signed, but not what may be installed.
         let old = file(&key, &image, |m| m.system.version = Version([0, 0, 1]));
         assert_eq!(refused(&old), Refused::Older.text());
+        // Of the same security version as the running one, but a later one has worked here.
+        let lowest = |number| check_with(&good, &running(), number, &keys).map(|_| ());
+        let security = running().security;
+        assert_eq!(lowest(security), Ok(()));
+        assert_eq!(lowest(security + 1), Err(Refused::Security.text()));
         let empty = file(&key, b"nothing", |_| ());
         assert!(refused(&empty).contains("no system image"));
     }

@@ -5,6 +5,7 @@
 //! - `file`: the file, already read from the USB stick into memory. Nobody can change it any more,
 //!   so what was checked is what is written;
 //! - `block-slot`: the system slot that is not running, and nothing else of the disk;
+//! - `lowest-security`: a sender to the file service, which answers one number and nothing else;
 //! - `console`: the caller's, for the one question.
 //!
 //! In this order: both signatures, then the image against the signed manifest, then whether that
@@ -62,6 +63,11 @@ mod slot;
 mod blockproto;
 
 #[cfg(target_os = "none")]
+#[path = "../../tfs-protocol.rs"]
+#[allow(dead_code)] // shared with the file service
+mod protocol;
+
+#[cfg(target_os = "none")]
 #[path = "../../tfs-server/src/block.rs"]
 #[allow(dead_code)] // shared with the file service
 mod block;
@@ -76,13 +82,17 @@ mod target {
     use crate::block::BlockClient;
     use crate::blockproto::{BEGIN, ERR_BUSY, OFFER};
     use crate::checked;
+    use crate::protocol::{self, ERR_INTERNAL, ERR_LOCKED};
     use crate::secrets::Line;
     use crate::slot;
     use crate::this;
     use alloc::string::String;
     use core::fmt::Write;
     use core::sync::atomic::{AtomicU32, Ordering};
-    use libtoren::{Handle, debug_write, exit, random_fill, startup::Startup};
+    use libtoren::{
+        Deadline, Endpoint, Error, Handle, Message, clock_get, debug_write, exit, random_fill,
+        startup::Startup,
+    };
     use tfs::dev::BlockDevice;
 
     libtoren::entry!(run);
@@ -114,12 +124,14 @@ mod target {
     static FILE: AtomicU32 = AtomicU32::new(0);
     static SLOT: AtomicU32 = AtomicU32::new(0);
     static CONSOLE: AtomicU32 = AtomicU32::new(0);
+    static LOWEST: AtomicU32 = AtomicU32::new(0);
 
     fn run(start: Startup<'_>) -> u32 {
         for (name, to) in [
             ("file", &FILE),
             ("block-slot", &SLOT),
             ("console", &CONSOLE),
+            ("lowest-security", &LOWEST),
         ] {
             if let Some(handle) = start.capability(name) {
                 to.store(handle.raw(), Ordering::Release);
@@ -161,9 +173,27 @@ mod target {
         if cfg!(feature = "test-key") {
             say!("updater: TEST BUILD, which trusts a test key\n");
         }
+        let lowest = match capability(&LOWEST)
+            .ok_or(ERR_INTERNAL)
+            .and_then(lowest_security)
+        {
+            Ok(number) => number,
+            Err(ERR_LOCKED) => {
+                say!(
+                    "updater: unlock the disk first. It holds the lowest security version that may be installed: nothing was written\n"
+                );
+                return REFUSED;
+            }
+            Err(code) => {
+                say!(
+                    "updater: the disk does not say which security version is the lowest that may be installed (error {code}). A USB stick with \"Update Toren OS\" works without it: nothing was written\n"
+                );
+                return REFUSED;
+            }
+        };
         say!("updater: checking the signatures ...\n");
         let running = this::running();
-        let update = match checked::check(file, &running) {
+        let update = match checked::check(file, &running, lowest) {
             Ok(update) => update,
             Err(why) => {
                 say!("updater: {why}: nothing was written\n");
@@ -247,6 +277,28 @@ mod target {
              version you have now.\n"
         );
         DONE
+    }
+
+    /// Ask the file service. An error code of its protocol if it does not say.
+    fn lowest_security(files: Handle) -> Result<u32, u32> {
+        const WAIT_NS: u64 = 10_000_000_000;
+        let ask = || {
+            let mut storage = [0; 64];
+            let mut message = Message::new(&mut storage)?;
+            let len = protocol::encode(message.buffer_mut(), protocol::LOWEST_SECURITY, 0)
+                .map_err(|_| Error::InvalidArgument)?;
+            message.set_len(len)?;
+            let end = clock_get()?.saturating_add(WAIT_NS);
+            Endpoint(files).call(&mut message, Deadline::At(end))?;
+            let reply = protocol::decode(message.bytes()).map_err(|_| Error::InvalidArgument)?;
+            let number = <[u8; 4]>::try_from(reply.payload).map_err(|_| Error::InvalidArgument)?;
+            Ok::<_, Error>((reply.op, u32::from_le_bytes(number)))
+        };
+        match ask() {
+            Ok((protocol::LOWEST_SECURITY, number)) => Ok(number),
+            Ok((protocol::FAILURE, code)) => Err(code),
+            _ => Err(ERR_INTERNAL),
+        }
     }
 
     /// The whole memory object. The kernel gives it read-only, after its only writer has ended.

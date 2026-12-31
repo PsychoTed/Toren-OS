@@ -649,7 +649,8 @@ update_check() {
 update_file_case() {
     local name=$1 cpu=$2 smp=$3 dir="$OUT/$1" start=$SECONDS verdict=OK
     rm -rf "$dir" && mkdir -p "$dir"
-    timeout $((5 * TIMEOUT)) python3 -I tests/update_file.py "$dir" "$TEST_UPDATER" "$NEXT_UPDATER" "$SIGN_UPDATE" "$UPDATE_KEYS"/{test,other}.key \
+    timeout $((5 * TIMEOUT)) python3 -I tests/update_file.py "$dir" "$TEST_UPDATER" "$NEXT_UPDATER" "$NEXT_CHECK" "$TEST_SHELL" "$TEST_FILES" "$SIGN_UPDATE" \
+        "$UPDATE_KEYS"/{test,other}.key "$NOTICES/secret" \
         qemu-system-x86_64 -M q35,i8042=off -cpu "$cpu" -m 512M -smp "$smp" -bios "$OVMF" -no-reboot -display none \
         > "$OUT/$name.log" 2>&1 || verdict="FAIL (the end of $OUT/$name.log says where)"
     rm -f "$dir"/*.raw "$dir"/*.img
@@ -2184,7 +2185,7 @@ linux_programs() {
             { echo "A Linux test program failed to build (rustup target add x86_64-unknown-linux-musl)." >&2; exit 2; }
     done
 }
-if grep -q '^usb-net ' <<< "$selected"; then
+if grep -qE '^(update-file|usb-net) ' <<< "$selected"; then
     make --no-print-directory TEST_FETCH="$TEST_FETCH" test-fetch || { echo "The test's \`fetch\` failed to build." >&2; exit 2; }
     make --no-print-directory TEST_PACKAGES="$TEST_PACKAGES" TEST_SHELL="$TEST_SHELL" test-packages || { echo "The test's \`packages\` failed to build." >&2; exit 2; }
 fi
@@ -2194,9 +2195,11 @@ UPDATE_KEYS=$OUT/update-keys
 TEST_UPDATER=$OUT/updater
 NEXT_UPDATER=$OUT/next-updater
 TEST_UPDATE_CHECK=$OUT/update-check
-# The answers for `update check` in `usb-net`, of which tests/usb_net.py puts one at a time in the file TOREN_TEST_NOTICE.
+NEXT_CHECK=$OUT/next-update-check
+TEST_FILES=$OUT/tfs-server
+# Notice keys, and the answers for `update check` in `usb-net`, of which tests/usb_net.py puts one at a time in the file TOREN_TEST_NOTICE.
 NOTICES=$OUT/notices
-export TOREN_TEST_NOTICE=$NOTICES/answer
+export TOREN_TEST_NOTICE=$NOTICES/answer TOREN_TEST_UPDATE=$NOTICES/update
 make_notices() {
     local name version key
     rm -rf "$NOTICES" && mkdir -p "$NOTICES" || return
@@ -2221,8 +2224,8 @@ if grep -qE '^(update-file|usb-net) ' <<< "$selected"; then
                 <<< "only for this test run" >/dev/null || exit 2
         done &&
         make --no-print-directory TEST_UPDATE_KEY="$UPDATE_KEYS/test.pub" TEST_UPDATER="$TEST_UPDATER" test-updater &&
-        make --no-print-directory TEST_UPDATE_KEY="$UPDATE_KEYS/other.pub" TEST_UPDATER="$NEXT_UPDATER" test-updater &&
         make_notices &&
+        make --no-print-directory TEST_UPDATE_KEY="$UPDATE_KEYS/other.pub" TEST_NOTICE_KEY="$NOTICES/pub" TEST_UPDATER="$NEXT_UPDATER" TEST_UPDATE_CHECK="$NEXT_CHECK" TEST_FILES="$TEST_FILES" test-updater &&
         make --no-print-directory TEST_UPDATE_KEY="$UPDATE_KEYS/test.pub" TEST_NOTICE_KEY="$NOTICES/pub" TEST_UPDATE_CHECK="$TEST_UPDATE_CHECK" test-updater ||
         { echo "The test's \`updater\` or the signing tool failed to build." >&2; exit 2; }
 fi
@@ -2418,7 +2421,7 @@ run_case() {
 }
 
 export -f run_case_once run_case update_file_case install_by_hand_case install_beside_case install_disks_case install_partitions_case tfs_recovery_check extra_boot installed_sum same_files update_check menu_of new_system new_selector
-export TEST_UPDATE_CHECK ISO_ROOT TFS_RECOVERY SIGN_UPDATE UPDATE_KEYS TEST_UPDATER NEXT_UPDATER LINUX_PROGRAMS LINUX_DISK LINUX_SHELL LINUX_APPS LINUX_WINE LINUX_WINDOWS LINUX_WINDOWS_APPS LINUX_GTK LINUX_SOUND LINUX_SOUND_APPS OUT TIMEOUT OVMF ISO KERNEL KERNEL_SELFTEST KERNEL_CASES SELFTESTS VIRTUAL_GUEST VIRTUAL_GUEST_ACCEL
+export TEST_FILES TEST_UPDATE_CHECK NEXT_CHECK TEST_SHELL NOTICES ISO_ROOT TFS_RECOVERY SIGN_UPDATE UPDATE_KEYS TEST_UPDATER NEXT_UPDATER LINUX_PROGRAMS LINUX_DISK LINUX_SHELL LINUX_APPS LINUX_WINE LINUX_WINDOWS LINUX_WINDOWS_APPS LINUX_GTK LINUX_SOUND LINUX_SOUND_APPS OUT TIMEOUT OVMF ISO KERNEL KERNEL_SELFTEST KERNEL_CASES SELFTESTS VIRTUAL_GUEST VIRTUAL_GUEST_ACCEL
 # Keep the timer and 20-vCPU parking cases away from the parallel batch.
 # DOS-192: the parking case has aborted in QEMU's host RAM code under load.
 # Keep the vCPU count and accelerator, and propagate any repeat abort.

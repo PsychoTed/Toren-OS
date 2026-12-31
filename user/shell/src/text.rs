@@ -110,6 +110,7 @@ pub enum Msg {
     UpdateAsking,
     UpdateLatest,
     UpdateNewer,
+    UpdateGetting,
     UpdateStale,
     UpdateUnusable,
     UpdateNoKey,
@@ -567,8 +568,8 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
             "Installerar Toren OS på disken (listar den och visar en kod först; radering kräver att koden skrivs)",
         ),
         Msg::HelpUpdate => (
-            "Update the Toren OS on the disk from a USB stick, keeping the files (asks for a code first). `check`: is there a newer version?",
-            "Uppdaterar Toren OS på disken från en USB-sticka och behåller filerna (ber om en kod först). `check`: finns det en nyare version?",
+            "Update the Toren OS on the disk from a USB stick, keeping the files (asks for a code first). `check`: is there a newer version? `get`: download it",
+            "Uppdaterar Toren OS på disken från en USB-sticka och behåller filerna (ber om en kod först). `check`: finns det en nyare version? `get`: hämta den",
         ),
         Msg::InstallElsewhere => (
             "This boot only updates. To install and erase the disk, restart and choose \"Install Toren OS\" in the boot menu.",
@@ -591,7 +592,7 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
             "Ingen USB-sticka har en fil som heter toren.update, så det finns inget att installera. Filen ska ligga överst på stickan, inte i en mapp.",
         ),
         Msg::UpdateFailed => ("Not updated", "Inte uppdaterad"),
-        Msg::ArgUpdate => ("[check | code]", "[check | kod]"),
+        Msg::ArgUpdate => ("[check | get | code]", "[check | get | kod]"),
         Msg::UpdateAsking => (
             "Asking GitHub, which sees this computer's internet address but not which version it has...",
             "Frågar GitHub, som ser datorns internetadress men inte vilken version den har...",
@@ -601,9 +602,10 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
             "Det här är den senaste versionen.",
         ),
         Msg::UpdateNewer => (
-            "That version is newer than this one. Toren cannot download it by itself yet: it is installed from a USB stick.",
-            "Den versionen är nyare än den här. Toren kan inte hämta den själv än: den installeras från en USB-sticka.",
+            "That version is newer than this one. `update get` downloads it, and asks before anything is installed.",
+            "Den versionen är nyare än den här. `update get` hämtar den, och frågar innan något installeras.",
         ),
+        Msg::UpdateGetting => ("Downloading", "Hämtar"),
         Msg::UpdateStale => (
             "No newer version was found, but the answer is more than 7 days old. There may be one that somebody is hiding.",
             "Ingen nyare version hittades, men svaret är mer än 7 dagar gammalt. Det kan finnas en som någon döljer.",

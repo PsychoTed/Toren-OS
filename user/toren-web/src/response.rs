@@ -24,11 +24,15 @@ pub struct Response {
 impl Response {
     /// The first header with this name.
     pub fn header(&self, name: &str) -> Option<&str> {
-        let headers = self.head.split("\r\n").skip(1);
-        let mut headers = headers.filter_map(|line| line.split_once(':'));
-        let named = headers.find(|(other, _)| other.eq_ignore_ascii_case(name));
-        named.map(|(_, value)| value.trim())
+        header(&self.head, name)
     }
+}
+
+fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    let headers = head.split("\r\n").skip(1);
+    let mut headers = headers.filter_map(|line| line.split_once(':'));
+    let named = headers.find(|(other, _)| other.eq_ignore_ascii_case(name));
+    named.map(|(_, value)| value.trim())
 }
 
 /// Asks for `page` with `GET`. An answer with more than `most` bytes is refused (`ERR_TOO_LONG`). Redirections are not
@@ -40,6 +44,12 @@ pub fn get(
     agent: Option<&str>,
     most: usize,
 ) -> Result<Response, u32> {
+    let mut stream = ask(service, page, agent)?;
+    collect(most, || stream.receive())
+}
+
+/// Connects and asks for `page`.
+fn ask(service: Endpoint, page: &Page<'_>, agent: Option<&str>) -> Result<Stream, u32> {
     let mut stream = Stream::open(service, page)?;
     let path = if page.path.is_empty() { "/" } else { page.path };
     // Version 1.0: the server hangs up after its answer, and does not send it in chunks.
@@ -49,42 +59,42 @@ pub fn get(
     }
     question += "\r\n";
     stream.send(question.as_bytes())?;
-    collect(most, || stream.receive())
+    Ok(stream)
 }
 
 /// How many times a server may send us on.
 const MOVES: usize = 3;
 
-/// As [`get`], but goes on to where the server says that the page is, if `may` allows that place. An encrypted page is
-/// never followed to one that is not.
-pub fn get_moved(
+/// Asks for the page at `address`, goes on to where the server says that it is, if `may` allows that place, and hands its
+/// bytes to `give` as they come. An encrypted page is never followed to one that is not. Otherwise as [`Server::get`].
+pub fn get_moved<E>(
     service: Endpoint,
     address: &str,
     may: fn(&Page<'_>) -> bool,
-    most: usize,
-) -> Result<Response, u32> {
+    most: u64,
+    give: &mut dyn FnMut(&[u8]) -> Result<(), E>,
+) -> Result<Result<(), E>, u32> {
     let mut address = String::from(address);
     for _ in 0..=MOVES {
         let page = page(&address).ok_or(np::ERR_ADDRESS)?;
-        let answer = get(service, &page, None, most)?;
-        match next(&page, &answer, may)? {
+        let mut stream = ask(service, &page, None)?;
+        let mut more = || stream.receive();
+        let head = read_head(&mut more)?;
+        match next(&page, &head, may)? {
             Some(moved) => address = moved,
-            None => return Ok(answer),
+            None => return pass_body(head, most, more, give).map(|(given, _)| given),
         }
     }
     Err(why::ANSWER)
 }
 
 /// Where to go on from `page`, if `answer` says that it is elsewhere.
-fn next(
-    from: &Page<'_>,
-    answer: &Response,
-    may: fn(&Page<'_>) -> bool,
-) -> Result<Option<String>, u32> {
-    if !is_moved(answer.status) {
+fn next(from: &Page<'_>, answer: &Head, may: fn(&Page<'_>) -> bool) -> Result<Option<String>, u32> {
+    let (head, status, ..) = answer;
+    if !is_moved(*status) {
         return Ok(None);
     }
-    let to = answer.header("location").ok_or(why::ANSWER)?;
+    let to = header(head, "location").ok_or(why::ANSWER)?;
     // Only a whole address, or `page` would take its first folder for a server.
     let place = page(to).filter(|_| to.contains("://"));
     let place = place.filter(|to| (to.is_secure || !from.is_secure) && may(to));
@@ -171,7 +181,17 @@ fn pass_on<E>(
     mut more: impl FnMut() -> Result<Vec<u8>, u32>,
     give: &mut dyn FnMut(&[u8]) -> Result<(), E>,
 ) -> Result<(Result<(), E>, bool), u32> {
-    let (_, status, length, mut piece) = read_head(&mut more)?;
+    let head = read_head(&mut more)?;
+    pass_body(head, most, more, give)
+}
+
+/// The rest of [`pass_on`], when the head has been read.
+fn pass_body<E>(
+    (_, status, length, mut piece): Head,
+    most: u64,
+    mut more: impl FnMut() -> Result<Vec<u8>, u32>,
+    give: &mut dyn FnMut(&[u8]) -> Result<(), E>,
+) -> Result<(Result<(), E>, bool), u32> {
     match status {
         200 => {}
         404 => return Err(np::ERR_NOT_FOUND),
@@ -207,11 +227,6 @@ fn pass_on<E>(
 /// `more` gives the next bytes, none at the end.
 fn collect(most: usize, mut more: impl FnMut() -> Result<Vec<u8>, u32>) -> Result<Response, u32> {
     let (head, status, length, mut body) = read_head(&mut more)?;
-    // What it shows to people beside the new address is nothing to wait for.
-    if is_moved(status) {
-        body.clear();
-        return Ok(Response { status, head, body });
-    }
     // A server that has said how much it sends does not have to say that it is done.
     while length.is_none_or(|length| body.len() < length) {
         if length.unwrap_or(body.len()) > most {
@@ -329,11 +344,15 @@ mod tests {
     fn a_moved_page() {
         let from = page("https://a.example/x").unwrap();
         let may = |to: &Page<'_>| to.host.ends_with(".example");
+        let read = |text: &str| {
+            let mut text = Some(text.as_bytes().to_vec());
+            read_head(&mut || Ok(text.take().unwrap_or_default()))
+        };
         let next = |status: u16, to: &str| {
             let text = format!(
                 "HTTP/1.1 {status} x\r\nTransfer-Encoding: chunked\r\n{to}\r\n\r\n9\r\nsome text"
             );
-            next(&from, &answer(&text, 1000, 0)?, may)
+            next(&from, &read(&text)?, may)
         };
         let there = "https://b.example/y?z=1";
         for status in [301, 302, 303, 307, 308] {
@@ -354,11 +373,7 @@ mod tests {
         }
         // Only when it is moved are chunks passed over.
         assert_eq!(next(200, "A: b"), Err(why::ANSWER));
-        let here = answer(
-            "HTTP/1.1 200 OK\r\nLocation: https://b.example\r\n\r\n",
-            99,
-            9,
-        );
+        let here = read("HTTP/1.1 200 OK\r\nLocation: https://b.example\r\n\r\n");
         assert_eq!(super::next(&from, &here.unwrap(), may), Ok(None));
     }
 

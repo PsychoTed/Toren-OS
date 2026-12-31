@@ -8,8 +8,8 @@ use crate::protocol::{
     CLEAR, ENTRY_HEADER, ERR_EXISTS, ERR_INTERNAL, ERR_INVALID_NAME, ERR_INVALID_RENAME,
     ERR_IS_A_DIRECTORY, ERR_IS_A_LINK, ERR_MALFORMED, ERR_NO_SPACE, ERR_NOT_A_DIRECTORY,
     ERR_NOT_EMPTY, ERR_NOT_FOUND, ERR_NOT_KEPT, FAILURE, KIND_DIR, KIND_FILE, KIND_LINK, LIST,
-    MAPPED_BYTES, MKDIR, POOL_STATE, READ, REMOVE, RENAME, STATE_OPEN, STATE_OPEN_ENCRYPTED,
-    STATE_RAM, SYSTEM_OWN, SYSTEM_RAN, WRITE,
+    LOWEST_SECURITY, MAPPED_BYTES, MKDIR, POOL_STATE, READ, REMOVE, RENAME, STATE_OPEN,
+    STATE_OPEN_ENCRYPTED, STATE_RAM, SYSTEM_OWN, SYSTEM_RAN, WRITE,
 };
 use alloc::boxed::Box;
 use alloc::vec;
@@ -31,6 +31,8 @@ pub mod gate;
 mod home;
 #[path = "kept.rs"]
 pub mod kept;
+#[path = "lowest.rs"]
+mod lowest;
 #[path = "mapped.rs"]
 pub mod mapped;
 #[path = "objects.rs"]
@@ -640,6 +642,15 @@ impl<D: BlockDevice> Service<D> {
         if op == SYSTEM_RAN && access == Access::General && payload.is_empty() {
             self.desktop_ran();
             return (op, 0);
+        }
+        if op == LOWEST_SECURITY && access == Access::Updates && payload.is_empty() {
+            return match (self.lowest(), out.first_chunk_mut()) {
+                (Ok(number), Some(answer)) => {
+                    *answer = number.to_le_bytes();
+                    (op, answer.len())
+                }
+                (result, _) => failure(out, result.err().unwrap_or(ERR_INTERNAL)),
+            };
         }
         if op == SYSTEM_OWN {
             return match self.own_size(access, payload, out) {

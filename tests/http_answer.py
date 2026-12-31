@@ -2,7 +2,7 @@
 """A web server for one question, on standard input and output: QEMU starts it for every connection to the addresses in
 tests/run.sh (`guestfwd`). With the name of a certificate in user/toren-tls/tests/certificates it speaks TLS (OpenSSL's).
 `/long` is a long page, `/records` one of some TLS records, `/cut` ends without the end that TLS has, what is in `/repository/` are files,
-`/moved/` sends the client on to `/notice`, which is the file TOREN_TEST_NOTICE, any other path gets a short page with what the client sent."""
+`/moved/` sends the client on to `/files/`, where the files TOREN_TEST_NOTICE and TOREN_TEST_UPDATE are, any other path gets a short page with what the client sent."""
 import os
 import ssl
 import sys
@@ -102,12 +102,15 @@ def question(client):
 
 
 def notice(client, path):
-    """Sent on as by GitHub, whose answer comes in chunks, and then the file that the test has put there."""
+    """Sent on as by GitHub, whose answer comes in chunks, and then the file that the test has put there: the notice, or for
+    the version 0.99.0 the update."""
     if path.startswith(b"/moved/"):
         client.write(b"HTTP/1.1 302 Found\r\nTransfer-Encoding: chunked\r\n"
-                     b"Location: https://10.0.2.100/notice\r\n\r\n0\r\n\r\n")
+                     b"Location: https://10.0.2.100/files/" + path.removeprefix(b"/moved/") + b"\r\n\r\n0\r\n\r\n")
     else:
-        body = Path(os.environ["TOREN_TEST_NOTICE"]).read_bytes()
+        name = {b"/files/latest/toren-x86_64.notice": "TOREN_TEST_NOTICE",
+                b"/files/v0.99.0/toren-x86_64.update": "TOREN_TEST_UPDATE"}[path]
+        body = Path(os.environ[name]).read_bytes()
         client.write(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
     client.end()
 
@@ -119,7 +122,7 @@ def main():
     if head.startswith(b"GET /repository/"):
         files(client, head.split(b" ")[1].decode())
         return 0
-    if head.startswith((b"GET /moved/", b"GET /notice ")):
+    if head.startswith((b"GET /moved/", b"GET /files/")):
         notice(client, head.split(b" ")[1])
         return 0
     lines = head.decode("latin-1").split("\r\n")

@@ -59,7 +59,7 @@ fn open(key: &[u8; KEY], file: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
 
 impl<D: BlockDevice> Service<D> {
     /// All of a small file. `None`: there is none.
-    fn whole(&mut self, path: &[u8]) -> Result<Option<Zeroizing<Vec<u8>>>, Code> {
+    pub(super) fn whole(&mut self, path: &[u8]) -> Result<Option<Zeroizing<Vec<u8>>>, Code> {
         let obj = match self.look(path) {
             Ok(obj) => obj,
             Err(ERR_NOT_FOUND) => return Ok(None),

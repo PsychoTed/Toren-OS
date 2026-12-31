@@ -58,6 +58,10 @@ const SECRETS_CAP: &str = "tfs-secrets";
 const APPS_CAP: &str = "tfs-apps";
 /// The package service's badge there (`user/tfs-server/src/access.rs`).
 const PACKAGES_BADGE: u64 = 1;
+/// `updater`'s there: it gets the lowest security version that may be installed, and nothing else.
+const UPDATES_BADGE: u64 = 2;
+/// Its name for that sender.
+const LOWEST_CAP: &str = "lowest-security";
 /// The partition server's block service endpoint (the Toren partition), in its
 /// and the file server's startup blocks.
 const BLOCK_CAP: &str = "block";
@@ -165,13 +169,22 @@ const BOOT_CAP: &str = "boot";
 const BOOT_WORKS: u64 = 1 << 8;
 /// That notification, until it has been raised.
 static WORKS: Mutex<Option<TryArc<Notification>>> = Mutex::new(None);
+/// The file service's, in its startup block. It keeps the security version of a system that works (ADR-0058).
+const WORKS_CAP: &str = "works";
+/// The bit that says so (`WORKS` in user/tfs-server/src/main.rs).
+const FILES_WORK: u64 = 1 << 63;
+static FILES: Mutex<Option<TryArc<Notification>>> = Mutex::new(None);
 
 /// The shell or desktop has run for a while (`user_shell`): tell the partition
 /// server. If this is a new version on trial, and its disk is mounted, the
-/// server makes it the one the start menu starts (ADR-0058, step 2).
+/// server makes it the one the start menu starts (ADR-0058, step 2). The file service hears it too, if the system was
+/// started from an installed disk: a stick that somebody tries says nothing about what that disk may get.
 pub fn system_works() {
     if let Some(works) = WORKS.lock().take() {
         works.raise(BOOT_WORKS);
+        if let Some(files) = FILES.lock().take() {
+            files.raise(FILES_WORK);
+        }
     }
 }
 
@@ -393,6 +406,8 @@ struct Service {
     apps_send: u32,
     /// The same with [`PACKAGES_BADGE`].
     packages_send: u32,
+    /// The same with [`UPDATES_BADGE`].
+    updates_send: u32,
     /// The unlock endpoint and the kernel's sender on it ([`unlock_grant`]).
     unlock: TryArc<Endpoint>,
     unlock_send: u32,
@@ -473,8 +488,11 @@ fn create() -> Result<Service, Error> {
     // Only a holder of RECEIVE can make it, and it stays when that one goes.
     let apps_root = holder.insert_root(Object::Endpoint(apps.clone()), rights::SEND | rights::RECEIVE, 0).map_err(|_| Error::NoMemory)?;
     let packages_send = holder.mint_badge(apps_root, rights::SEND, 0, PACKAGES_BADGE).map_err(|_| Error::NoMemory)?;
+    let updates_send = holder.mint_badge(apps_root, rights::SEND, 0, UPDATES_BADGE).map_err(|_| Error::NoMemory)?;
     holder.close(apps_root).map_err(|_| Error::NoMemory)?;
     let apps_grant = Grant { name: APPS_CAP, object: Object::Endpoint(apps.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
+    let works = Notification::create().ok_or(Error::NoMemory)?;
+    let works_grant = Grant { name: WORKS_CAP, object: Object::Notification(works.clone()), rights: rights::SEND | rights::RECEIVE, under: None, flags: 0 };
     let unlock = Endpoint::create().ok_or(Error::NoMemory)?;
     let unlock_send = holder.insert_root(Object::Endpoint(unlock.clone()), rights::SEND, 0).map_err(|_| Error::NoMemory)?;
     let unlock_grant = Grant { name: UNLOCK_CAP, object: Object::Endpoint(unlock.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
@@ -516,9 +534,9 @@ fn create() -> Result<Service, Error> {
     let server = match &disk {
         Some((block, _)) => {
             let to_disk = Grant { name: BLOCK_CAP, object: Object::Endpoint(block.clone()), rights: rights::SEND | rights::GRANT, under: None, flags: 0 };
-            crate::programs::start_module_with_boot_modules(server, args, &[grant, settings_grant, secrets_grant, apps_grant, unlock_grant, powerbox_grant, to_disk], wallpaper.as_slice())
+            crate::programs::start_module_with_boot_modules(server, args, &[grant, settings_grant, secrets_grant, apps_grant, unlock_grant, powerbox_grant, works_grant, to_disk], wallpaper.as_slice())
         }
-        None => crate::programs::start_module_with_boot_modules(server, args, &[grant, settings_grant, secrets_grant, apps_grant, unlock_grant, powerbox_grant], wallpaper.as_slice()),
+        None => crate::programs::start_module_with_boot_modules(server, args, &[grant, settings_grant, secrets_grant, apps_grant, unlock_grant, powerbox_grant, works_grant], wallpaper.as_slice()),
     }
     .map_err(Error::Start)?;
     // Argon2id's working memory is mapped only while a password slot is
@@ -526,6 +544,7 @@ fn create() -> Result<Service, Error> {
     // allocator maps in 16 MiB steps, so one step more.
     server.raise_page_limit(crate::process::TRUSTED_PAGES + budget / 4 + HEAP_STEP_PAGES + shown.div_ceil(4096));
     drop(disk);
+    *FILES.lock() = Some(works);
     // Wait until the server receives: its console lines about the disk then
     // come before the boot line, never inside a captured command's output.
     let deadline = crate::sched::deadline_after_ms(READY_WAIT_MS);
@@ -534,7 +553,7 @@ fn create() -> Result<Service, Error> {
     }
     // Lives as long as the kernel: the service is never torn down.
     let holder = Box::leak(Box::new(holder));
-    Ok(Service { endpoint, holder, send, settings, settings_send, secrets, secrets_send, apps, apps_send, packages_send, unlock, unlock_send, powerbox, powerbox_send, server })
+    Ok(Service { endpoint, holder, send, settings, settings_send, secrets, secrets_send, apps, apps_send, packages_send, updates_send, unlock, unlock_send, powerbox, powerbox_send, server })
 }
 
 /// What the heap of `tfs-server` maps at a time (user/tfs-server/src/heap.rs).
@@ -1147,10 +1166,10 @@ pub fn install_driven(typed: &str, console: Option<TryArc<Terminal>>, drive: Opt
     on_console(installer, &args, &grants, apps.as_slice(), console, drive)
 }
 
-/// `update` in an ordinary boot (ADR-0058 step 3): run `updater` with the update file on a USB
+/// `update` in an ordinary boot (ADR-0058 step 3): run `updater` with a copy of the `downloaded` update file, or the one on a USB
 /// stick, the system slot that is not running, and `console` for its question. It gets nothing
 /// else, and the file has been read by then: its memory has no writer any more.
-pub fn update(console: TryArc<Terminal>) -> Result<Result<ExitStatus, crate::usb_log::Trouble>, Error> {
+pub fn update(console: TryArc<Terminal>, downloaded: Option<TryArc<crate::mm::memobj::MemObject>>) -> Result<Result<ExitStatus, crate::usb_log::Trouble>, Error> {
     let updater = module(UPDATER)?;
     let turn = match crate::usb_log::Turn::take() {
         Ok(turn) => turn,
@@ -1161,11 +1180,17 @@ pub fn update(console: TryArc<Terminal>) -> Result<Result<ExitStatus, crate::usb
     ]);
     // Without a slot it says that Toren was not started from an installed disk.
     if let Some(slot) = endpoint_grant(&SLOT, SLOT_CAP) {
-        let file = match crate::usb_log::read_update(&turn) {
+        let file = match downloaded.map_or_else(|| crate::usb_log::read_update(&turn), |file| crate::usb_log::copy_update(&file)) {
             Ok(file) => file,
             Err(why) => return Ok(Err(why)),
         };
         grants.push(Grant { flags: 0, ..slot });
+        // It installs nothing without the answer.
+        if let Ok(grant) = apps_grant()
+            && let Some(service) = SERVICE.lock().as_ref()
+        {
+            grants.push(Grant { name: LOWEST_CAP, under: Some((service.holder, service.updates_send)), ..grant });
+        }
         grants.push(Grant { name: "file", object: Object::Memory(file), rights: rights::READ | rights::MAP, under: None, flags: 0 });
     }
     on_console(updater, "", &grants, &[], Some(console), None).map(Ok)

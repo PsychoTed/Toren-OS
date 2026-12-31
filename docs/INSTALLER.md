@@ -370,14 +370,21 @@ the shell's `update` installs the file `toren.update` from the top folder of a U
 1. The kernel stops the drivers of USB keyboards and mice, looks for the file on every USB disk (FAT, exFAT and the other file systems
    Toren reads), copies it into memory and starts the drivers again. It is the way of `log save` (ADR-0046), but reading. Two
    sticks with the file are refused, since it would be a guess which one is meant.
-2. `updater` starts with three capabilities: that memory (read-only, and no program can change it), the endpoint `block-slot`, and the
-   console. It has no files, no USB and no network.
+2. `updater` starts with four capabilities: that memory (read-only, and no program can change it), the endpoint `block-slot`, the
+   console, and a sender to the file service that answers only the lowest security version. It has no files, no USB and no network.
 3. It checks both signatures, then the image's length and SHA-384, then that the version may follow the running one: not older (version,
    then commit time), no lower security version, the same processor architecture, and that it reads everything this version may have put
    in TFS. Nothing in the file is used before the signatures are right.
 4. It shows both versions and asks for a code of four letters that is new each time. Anything else changes nothing.
 5. It writes as `update` from the stick does ("On a disk with two slots"), with the same code (`installer/src/slot.rs`).
    The file's signed head goes into the slot's last MiB, for verified boot later.
+
+**The lowest security version.** The previous version stays on the disk. If the user goes back to it, it must not take in a version with a hole
+that a later one closed. So the file service keeps the highest security version (`user/security-version.rs`) that has worked on this computer, in the file
+`/config/keys/lowest-security` in TFS, which no program can reach. It writes there when the kernel says that the system, started from its own disk,
+has worked for a minute (the same moment as the new version becomes the usual one), or when the disk is unlocked after that. `updater` gets the number and nothing else, and
+refuses a file below it. Without an answer (a locked disk, no files on the disk, a damaged number) nothing is installed. "Update Toren OS" from a stick
+does not ask: whoever can start the computer from a stick can also write to its disk.
 
 **What it can reach.** The partition server enforces it (`user/block-serve.rs`): `block-slot` is the slot that the running system was *not*
 started from, by what the bootloader told the kernel. The request `BEGIN` makes the menu forget that slot, and only after it is a write accepted. `OFFER`
@@ -394,10 +401,15 @@ An older Toren has none and refuses every file, so the first one with the key is
 section 8). `update-check` has the network and nothing else. It fetches one file of 72 KiB, the same for everybody, and believes it only if the
 notice key signed the notice and the main key the version that it names. It follows GitHub's redirection only to GitHub's own servers over HTTPS.
 There is no notice key yet ([`user/updater/notice-keys`](../user/updater/notice-keys/README.md)), so today it says that it cannot check.
-Nothing is downloaded or installed, and the newest notice so far is not remembered yet. The QEMU case `usb-net` gives it a right answer with and without a newer
-version, one signed with another key, and one with another version's head.
+The newest notice so far is not remembered yet.
 
-**Not there yet:** the lowest security version kept on the encrypted disk, fetching over the network, and verified boot. With Secure Boot off, a
+`update get` asks the same, downloads the newer version's update file into memory, and hands that to the kernel, which gives `updater` a copy that no
+program can write. What the shell or `update-check` writes afterwards changes nothing, so what was checked is what is installed. From there it goes the way of a
+file from a stick, with the same checks and the same question. It takes twice the file's size in memory while it runs. The QEMU case `usb-net` gives it a right answer with and without a newer
+version, one signed with another key, and one with another version's head. `update-file` also downloads an update: nothing is written without the code, it is
+installed with it, and a changed file is refused.
+
+**Not there yet:** asking for a new version by itself, and verified boot. With Secure Boot off, a
 person who holds the computer can still change either slot from another system (ADR-0058, section 5).
 
 **Tests:** the QEMU case `update-file` (`tests/update_file.py`) starts Toren from a disk with an `updater` that trusts a key made for that run.
@@ -405,8 +417,8 @@ Refused, with every byte outside the Toren partition unchanged: no file, another
 file cut short, two files, and a wrong code. Then QEMU is killed in the middle of the write, and the old version starts and installs the
 update again. Only the idle slot and the menu may have changed. The new version is chosen, writes nothing while it is on trial, becomes the usual one and has the files.
 That update also changes the key: its `updater` trusts another one. The file signed with that key, which the old version refused, is then installed, and
-one signed with the old key is refused. Last, the
-`updater` that is released refuses the test key. Not tried on real hardware.
+one signed with the old key is refused. Then the
+`updater` that is released refuses the test key. Last, after a start with a later security version, the version before it no longer installs a file that it would have taken. Not tried on real hardware.
 
 ## Open questions
 

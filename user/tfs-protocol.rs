@@ -205,6 +205,9 @@ pub const SYSTEM_UNLOCK: u32 = 73;
 /// with the same wait after wrong ones, and opens nothing: the view behind Ctrl+Alt+Del asks before it allows less
 /// protection (ADR-0028). Reply: empty. `ERR_WRONG_SECRET`, `ERR_UNLOCK_COST`, `ERR_TRY_LATER`.
 pub const SYSTEM_CHECK: u32 = 80;
+/// Only through `tfs-apps` as `updater`. Empty. Reply: `u32`, the highest security version that has worked on this
+/// computer, 0 if there is none yet: a system with a lower one is not installed (ADR-0058). `ERR_LOCKED`, `ERR_NOT_KEPT`.
+pub const LOWEST_SECURITY: u32 = 81;
 /// Path op on the `tfs` endpoint, for the desktop's start. Path of a file in `/system/assets`. Reply: `u64`, the
 /// size of the user's file that is shown there, or 0: the original is.
 pub const SYSTEM_OWN: u32 = 74;

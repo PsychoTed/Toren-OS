@@ -47,9 +47,9 @@ pub const ARCH: &str = if cfg!(target_arch = "aarch64") {
     "x86_64"
 };
 
-/// Raised only by a release that closes a hole so serious that no older system may be installed
-/// over it (docs/BOOT.md, "Versions").
-pub const SECURITY_VERSION: u32 = 1;
+#[path = "../../security-version.rs"]
+mod security_version;
+pub use security_version::SECURITY_VERSION;
 
 /// A release, `major.minor.patch`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

@@ -66,6 +66,10 @@ mod block;
 mod service;
 
 #[cfg(any(target_os = "none", toren))]
+#[path = "../../security-version.rs"]
+mod security_version;
+
+#[cfg(any(target_os = "none", toren))]
 mod heap;
 #[cfg(any(target_os = "none", toren))]
 mod shared;
@@ -98,7 +102,7 @@ mod target {
     use alloc::boxed::Box;
     use alloc::vec::Vec;
     use core::cell::UnsafeCell;
-    use core::sync::atomic::{AtomicU32, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use libtoren::{
         Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, RandomQuality,
         clock_get, debug_write, exit, file_time_ns, random_fill,
@@ -227,6 +231,15 @@ mod target {
 
     /// The bit in [`TREES`] that says that files are to be removed.
     const TO_REMOVE: u64 = 1 << (2 * MAX_TREES);
+    /// The kernel's bit there: the shell or the desktop has run for a while (`FILES_WORK` in kernel/src/fs.rs).
+    const WORKS: u64 = 1 << 63;
+    const _: () = assert!(TO_REMOVE < WORKS);
+    /// It has come. If the disk is locked then, the security version is kept when it is unlocked.
+    static HAS_WORKED: AtomicBool = AtomicBool::new(false);
+
+    /// The running version's. In the QEMU case `update-file` one has a later number.
+    const SECURITY: u32 =
+        crate::security_version::SECURITY_VERSION + cfg!(feature = "test-security") as u32;
 
     /// The lock bit in [`LOCK`]: set while the lock is free.
     const FREE: u64 = 1;
@@ -324,6 +337,10 @@ mod target {
                 .and_then(|n| n.parse().ok())
                 .unwrap_or(0)
         };
+        TREES.store(
+            start.capability("works").map_or(0, |h| h.raw()),
+            Ordering::Release,
+        );
         ARGON2_KIB.store(argument("argon2-kib="), Ordering::Release);
         ORIGINAL.store(argument("original="), Ordering::Release);
         if map_wallpaper(&start, argument("wallpaper=")).is_err() {
@@ -630,10 +647,16 @@ mod target {
     }
 
     fn start_trees() -> Result<(), Error> {
-        let wake = Notification::create()?;
+        // The kernel's says when the system works ([`WORKS`]), if it was started from its own disk.
+        let wake = match Handle::from_raw(TREES.load(Ordering::Acquire)) {
+            Ok(_) => None,
+            Err(_) => Some(Notification::create()?),
+        };
+        if let Some(wake) = &wake {
+            TREES.store(wake.handle().raw(), Ordering::Release);
+        }
         // SAFETY: the range is reserved for this stack and owned by the new thread.
         unsafe {
-            TREES.store(wake.handle().raw(), Ordering::Release);
             let started = start_thread(
                 libtoren::window(TREES_STACK_BASE),
                 trees_start as *const () as u64,
@@ -761,6 +784,14 @@ mod target {
                     .filter(|at| now < *at)
                     .map_or(latest, |at| at.min(latest))
             });
+            if ready & WORKS != 0 {
+                HAS_WORKED.store(true, Ordering::Release);
+                with_pool(|pool| {
+                    if let Some(service) = &mut pool.service {
+                        service.system_works(SECURITY);
+                    }
+                })?;
+            }
             if ready & TO_REMOVE != 0 {
                 remove_at.get_or_insert(now);
             }
@@ -1109,6 +1140,9 @@ mod target {
                     match Service::unlock(device, secret, limits, Box::new(KernelEntropy), now) {
                         Ok(mut service) => {
                             set_up(&mut service);
+                            if HAS_WORKED.load(Ordering::Acquire) {
+                                service.system_works(SECURITY);
+                            }
                             pool.service = Some(service);
                             let _ = debug_write("tfs-server: encrypted pool unlocked\n");
                             if let Ok(block) = block {
