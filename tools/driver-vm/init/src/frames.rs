@@ -9,6 +9,8 @@ use std::{fs, io, mem};
 const TO_TOREN: &str = "virtio_net";
 /// An Ethernet frame with a VLAN tag; what is longer is not for a 1500 byte link.
 const FRAME_MAX: usize = 1518;
+/// For the frames that wait at a card, with what Linux adds to each: about 900 of the largest.
+static WAITING_BYTES: libc::c_int = 1 << 20;
 /// Wi-Fi login messages (EAPOL, and the ones for roaming) are the guest's own business: Toren
 /// neither sees nor sends them.
 const LOGIN: [[u8; 2]; 2] = [[0x88, 0x8e], [0x88, 0xc7]];
@@ -124,6 +126,20 @@ pub fn open(card: &Card, everything: bool) -> io::Result<OwnedFd> {
         let kind = libc::SOCK_RAW | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK;
         OwnedFd::from_raw_fd(check(libc::socket(libc::AF_PACKET, kind, all.into()))?)
     };
+    // What comes in one go waits here until the other side has room. Linux's own choice is about 90 frames, and a page with
+    // many connections sends more at once: each lost frame makes its connection slow (DOS-346).
+    for buffer in [libc::SO_RCVBUFFORCE, libc::SO_SNDBUFFORCE] {
+        // SAFETY: the value is as long as the call is told.
+        check(unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                buffer,
+                (&raw const WAITING_BYTES).cast(),
+                mem::size_of_val(&WAITING_BYTES) as u32,
+            )
+        })?;
+    }
     // SAFETY: both structures are plain data, valid when zero, and outlive the calls that get
     // their addresses and sizes.
     unsafe {

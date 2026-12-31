@@ -260,7 +260,12 @@ impl Connections {
     }
 
     pub fn state(&mut self, id: usize, sockets: &SocketSet<'_>) -> Result<SocketState, u32> {
-        let waiting = self.waiting(id).count() as u32;
+        let phase = self.0[id].as_ref().map(|connection| connection.phase);
+        // Only then it is worth to look at all of them.
+        let waiting = match phase {
+            Some(Phase::Listening) => self.waiting(id).count() as u32,
+            _ => 0,
+        };
         let connection = self.0[id].as_mut().ok_or(ERR_NOT_CONNECTED)?;
         let socket = sockets.get::<Socket<'_>>(connection.socket);
         connection.look(socket);
