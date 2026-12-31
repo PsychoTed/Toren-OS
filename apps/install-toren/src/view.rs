@@ -147,9 +147,11 @@ impl<S: System> Setup<S> {
             Page::Check => self.check(&mut page),
             Page::Works => self.works(&mut page),
             Page::Done => {
-                let hint = match self.only_disk() {
-                    true => ids::DONE_DISK_HINT,
-                    false => ids::DONE_HINT,
+                let hint = match (self.only_disk(), &self.computer) {
+                    (true, _) => ids::DONE_DISK_HINT,
+                    (_, computer) if computer.stick => ids::DONE_STICK_HINT,
+                    (_, computer) if computer.usb => ids::DONE_USB_HINT,
+                    _ => ids::DONE_HINT,
                 };
                 page.push(left(Text::id(hint)).length(Length::Fixed(TWO_LINES)));
                 let (name, message) = match self.restarts {
@@ -375,17 +377,21 @@ impl<S: System> Setup<S> {
         page.push(
             Element::from(disks)
                 .id("disks")
-                .length(Length::Fixed(rows * ROW)),
+                .length(Length::Fixed((rows * ROW).max(56))),
         );
         if let Some(plan) = &self.plan {
             let now = Plan::new(plan.disk.clone());
             page.push(self.bar(&now, None, ids::BAR_NOW));
         }
+        let whole = match self.computer.stick {
+            true => ids::WAY_WHOLE_STICK,
+            false => ids::WAY_WHOLE_HINT,
+        };
         let ways = [
             (Way::Finish, ids::WAY_FINISH, ids::WAY_FINISH_HINT),
             (Way::Beside, ids::WAY_BESIDE, ids::WAY_BESIDE_HINT),
             (Way::Own, ids::WAY_OWN, ids::WAY_OWN_HINT),
-            (Way::Whole, ids::WAY_WHOLE, ids::WAY_WHOLE_HINT),
+            (Way::Whole, ids::WAY_WHOLE, whole),
             (Way::Disk, ids::WAY_DISK, ids::WAY_DISK_HINT),
         ];
         for (way, name, about) in ways {

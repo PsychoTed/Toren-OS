@@ -212,15 +212,20 @@ impl Test {
     }
 
     fn with(language: &'static str, disks: Vec<Disk>, state: State, card: Card) -> Self {
+        let computer = Computer {
+            disks: disks.len() as u8,
+            card,
+            code: "K7PQ".into(),
+            ..Computer::default()
+        };
+        Self::on(language, disks, state, computer)
+    }
+
+    fn on(language: &'static str, disks: Vec<Disk>, state: State, computer: Computer) -> Self {
         let world = World(Rc::new(RefCell::new(Inside {
             language,
             keyboard: Layout::Us,
-            computer: Computer {
-                disks: disks.len() as u8,
-                card,
-                code: "K7PQ".into(),
-                ..Computer::default()
-            },
+            computer,
             disks,
             refusal: Refusal::None,
             state,
@@ -750,6 +755,48 @@ fn only_the_partitions_are_changed() {
 fn no_disk_is_said() {
     let test = Test::new("en", Vec::new());
     assert!(test.has("Toren found no disk"));
+}
+
+#[test]
+fn a_usb_disk_and_the_stick_have_their_own_words() {
+    for language in LANGUAGES {
+        for (stick, none, done, name) in [
+            (false, "no-disk-usb", "done-usb-hint", "usb"),
+            (true, "no-disk-stick", "done-stick-hint", "stick"),
+        ] {
+            let on = |disks: Vec<Disk>, phase| {
+                let state = State {
+                    phase,
+                    ..State::default()
+                };
+                let computer = Computer {
+                    disks: disks.len() as u8,
+                    stick,
+                    usb: true,
+                    code: "K7PQ".into(),
+                    ..Computer::default()
+                };
+                Test::on(language, disks, state, computer)
+            };
+            let mut test = on(Vec::new(), State::default().phase);
+            assert!(test.has(&toren_text(&test, none)), "{language} {name}");
+            test.fits(&format!("0-{name}"));
+            let mut test = on([blank()].into(), Phase::Done);
+            assert!(test.has(&toren_text(&test, done)), "{language} {name}");
+            test.fits(&format!("11-{name}"));
+        }
+        let computer = Computer {
+            disks: 1,
+            stick: true,
+            usb: true,
+            ..Computer::default()
+        };
+        let mut test = Test::on(language, [windows()].into(), State::default(), computer);
+        let next = toren_text(&test, "next");
+        (0..3).for_each(|_| test.click(&next));
+        assert!(test.has(&toren_text(&test, "way-whole-stick")));
+        test.fits("4-stick");
+    }
 }
 
 #[test]

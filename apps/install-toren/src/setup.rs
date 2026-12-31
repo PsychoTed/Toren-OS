@@ -305,16 +305,32 @@ impl<S: System> Setup<S> {
                 };
                 self.state = state;
                 match page {
-                    Some(page) => self.page = page,
+                    Some(page) => {
+                        // A window that is opened during it does not know the computer.
+                        if self.page == Page::Looks {
+                            self.ask(Asked::Computer, Request::Computer);
+                        }
+                        self.page = page;
+                    }
                     None if self.page == Page::Looks => {
                         self.ask(Asked::Computer, Request::Computer);
                     }
                     None => {}
                 }
             }
+            // An installation goes on, or has ended: its disk is not looked at.
+            Answer::Computer(computer)
+                if matches!(self.page, Page::Works | Page::Done | Page::Failed) =>
+            {
+                self.computer = computer;
+            }
             Answer::Computer(computer) => {
                 if computer.disks == 0 {
-                    self.trouble = Some(ids::NO_DISK);
+                    self.trouble = Some(match (computer.stick, computer.usb) {
+                        (true, _) => ids::NO_DISK_STICK,
+                        (_, true) => ids::NO_DISK_USB,
+                        _ => ids::NO_DISK,
+                    });
                     self.page = Page::NoWay;
                 }
                 self.computer = computer;
