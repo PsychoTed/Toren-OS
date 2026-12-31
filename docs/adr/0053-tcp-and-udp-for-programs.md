@@ -38,6 +38,7 @@
    | `SEND`, `RECEIVE` | Never wait. UDP: one datagram a call, with its address. |
    | `PEEK` | `RECEIVE` without taking |
    | `STATE` | What can be done now (read, write, accept), how many bytes wait, and why it ended: refused, unreachable, reset and timed out are different answers. With it come two counts of what changed, one for each direction, so that a program sees if something happened since it last asked |
+   | `LEND_STATE` | A page of memory to read, where the service keeps the answer to `STATE`, so that a program that looks at its sockets all the time does not have to ask. The page is written before the call that changed something is answered, and before the bits of `WATCH` are raised. It has only this socket, and its holder cannot write there. Added 2026-12-31, measured with Firefox |
    | `SHARE` | Another capability for the same socket, for another process. The socket ends with the last one, and what one of them registered with `WATCH` goes when it ends |
    | `ADDRESS` | The socket's own address and port, and the other side's |
    | `SHUTDOWN`, `OPTIONS` | Ends one direction; no delay (keep alive is not built) |
