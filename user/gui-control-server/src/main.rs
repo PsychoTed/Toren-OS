@@ -295,6 +295,7 @@ mod target {
         let mut words = start.args().split(' ');
         let is_managed = words.next() == Some("--managed");
         let layout = words.next().and_then(Layout::from_name).unwrap_or_default();
+        let setup = words.next() == Some("setup");
         let launcher = if is_managed && connections.iter().all(Option::is_none) {
             start.capability("session-launcher").map(Endpoint)
         } else {
@@ -328,12 +329,18 @@ mod target {
         if launcher.is_some() {
             verify_desktop_settings_grants(&start)?;
         }
-        let managed = if is_managed {
+        let mut managed = if is_managed {
             let display = display.as_ref().ok_or(Error::InvalidArgument)?;
             Some(manage(&start, connections, display, launcher, power)?)
         } else {
             None
         };
+        if setup && let Some(managed) = &mut managed {
+            managed.first = super::apps::setup();
+            if let Some(menu) = &mut managed.menu {
+                menu.set_setup();
+            }
+        }
         let managed_desktop = managed.is_some();
         let mut pixels = NativePixels {
             displays: display.as_slice(),
@@ -509,6 +516,7 @@ mod target {
             launch_place: "",
             launch_opens: false,
             launch_shows: false,
+            first: None,
             app_instances: 0,
             watch: super::app_end::Watch::default(),
             notice: None,
@@ -1805,6 +1813,23 @@ mod target {
                             compositor.picker().cancel_opening();
                             pixels.say_no_memory(!trusted.get())?;
                         }
+                    }
+                }
+                // The window that installs Toren, in the boot for that.
+                if let Some(index) = pixels.managed.as_deref_mut().and_then(|m| m.first.take())
+                    && let Some(slot) = free_slot(For::App(index), slots, compositor, pixels)
+                    && let Some(worker) = worker.as_mut()
+                    && let Some(managed) = pixels.managed.as_deref_mut()
+                {
+                    match worker.submit(index, false) {
+                        Ok(()) => {
+                            managed.launch_focus.start();
+                            managed.launch = Some(slot);
+                            managed.launch_app = index;
+                            managed.launch_place = "";
+                        }
+                        Err(Error::WouldBlock) => managed.first = Some(index),
+                        Err(error) => return Err(error.into()),
                     }
                 }
                 // Files, to show a folder. While another app starts, it waits.
@@ -4214,6 +4239,8 @@ mod target {
         commands: u64,
         /// The slot reserved for the launch in progress.
         launch: Option<usize>,
+        /// The app to start by itself (index into `apps::APPS`).
+        first: Option<u32>,
         /// The app (index into `apps::APPS`) of the launch in progress.
         launch_app: u32,
         /// The place in the home the pending launch is for, or empty.

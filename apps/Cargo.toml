@@ -10,6 +10,7 @@ members = [
     "files",
     "powerbox",
     "halo-deal",
+    "install-toren",
     "ion-weave",
     "library",
     "music-player",

@@ -3,6 +3,7 @@
 
 menu-group-programs = Programmes
 menu-group-linux = Installées
+menu-group-setup = Installer Toren
 menu-group-places = Emplacements
 menu-group-settings = Paramètres
 menu-group-power = Alimentation

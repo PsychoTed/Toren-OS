@@ -778,13 +778,14 @@ worker for installed apps, which has those (ADR-0065, "What an app may do").
 | 2 | `files` (ABI 0.40) | nothing from the kernel: the compositor lets the app ask for a file pick (open read-only, save; ADR-0037) |
 | 3 | `files-rw` (ABI 0.40) | nothing from the kernel: the compositor also allows read-write opens and folder picks. Needs bit 2 |
 | 4 | `theme-import` (ABI 0.47) | `theme-import`: SEND and GRANT to the theme import worker, not transferable, when it runs (ADR-0043). The desktop's build allows it for the Settings app only |
-| 5 | `logs` (ABI 0.62) | `logs`: SEND to a log worker of its own, not transferable, when the settings service runs (ADR-0046 section 5). The desktop's build allows it for the Settings app only |
+| 5 | `logs` (ABI 0.62) | `logs`: SEND to a log worker of its own, not transferable, when the settings service runs (ADR-0046 section 5). The desktop's build allows it for the Settings app, and for the app that installs Toren, only |
 | 6 | `network` (ABI 0.67) | `net`: SEND to the network service, not transferable, when it runs. Its badge has a number of the app's own and the one right `connect` (ADR-0053): the internet and name lookup, not the home network, and nothing that listens |
 | 7 | `usage` (ABI 0.73) | `system-info` with `READ`, not transferable, that answers only the kinds 1 (memory), 2 (cpu), 4 (processes) and 12 (clock). Any other kind, also one added later, and `hw_log` give `CAP_DENIED`. The list of programs is sensitive (ADR-0027 item 6), so the desktop's build allows it for the Performance app only |
 | 8 | `log-read` (ABI 0.78) | `system-info` with `READ`, not transferable, that answers only the kinds 6 (events), 14 (system log) and 15 (hardware log). Any other kind, also one added later, and `hw_log` give `CAP_DENIED`: it cannot turn the hardware log on or off. The desktop's build allows it for the Event Viewer only (ADR-0046 section 6) |
 | 9 | `packages` (ABI `app-packages`) | `packages`: SEND to the package service, not transferable, when it runs ("Package service"). It installs and removes programs, so the desktop's build allows it for the app library only (ADR-0065) |
 | 10 | `sound` (ABI `app-sound`) | `sound`: SEND and GRANT to the sound service, not transferable, when it runs. Its badge has a number of the app's own and the one right `PLAY` (docs/SOUND.md): it can play, and not set the volume |
 | 11 | — (ABI `app-switches`) | no grant: with it the badge of `net` has no right, so the app begins without the internet, as the user chose, until the service is told otherwise. Needs bit 6 |
+| 12 | `setup` (ABI `app-setup`) | `setup`: SEND to an installer of its own, not transferable, in the boot that installs and while no other installer runs (docs/INSTALLER.md, "The window"). It can erase disks, once the person has typed the code, so the desktop's build allows it for the app that installs only, and never with `network` |
 
 Any other bit, bit 3 without bit 2, or bit 11 without bit 6, gives `INVALID_ARGUMENT`: the set is closed, and a new grant kind
 is a kernel change. The name `terminal` takes no bits and gets its own grants: the

@@ -550,6 +550,32 @@ With several disks the number of the disk is first (`install 2 new ...`). `insta
 `sgdisk -v`, `fsck.exfat` and `fsck.fat`; a cut-off change is undone; and Toren is installed in what is left without a byte changed in the others. Not tried: a real computer, or
 Windows with a partition that was made here.
 
+### The window
+
+"Install Toren OS" starts the desktop with a window that installs (`apps/install-toren`); "Install Toren OS (text)" is the installer with commands that the
+sections above describe. Both use the same installer, `user/installer`, with the same checks and the same order of writing.
+
+* **Steps:** language, keyboard and city; the disk; Toren's place and size; the password; the recovery key, of which four words are typed back; and a list of
+  everything that is created, erased and left alone, also the disks that are not touched. A line at the foot says that nothing has been written yet.
+* **Place:** beside what is there (the largest free space), the whole disk, or a table of the partitions, where they are also created, deleted and formatted. The
+  table is a plan (`user/toren-setup/src/plan.rs`): the disk stays as it is until the end. The text installer's commands act one at a time instead.
+* **One order.** The window has no way to a disk. It asks the installer over protocol 19 (`user/toren-setup`), which the kernel connects them with, and sends one order with
+  all the changes, Toren's place, the password and the code that the person typed. The installer looks at the disk again, compares it with what the
+  window was shown (its size and the checksum of its partition table), and refuses anything that does not fit before it writes. The partition server checks every change once
+  more.
+* **The window can be closed** during the installation, which goes on. A new window shows how far it is. There is one installer at a time: while
+  the window's runs, `install` in a terminal is refused, and the other way round.
+* **The recovery key** stays in the installer, which gives the window the words to show. The window forgets them and the password when the installation begins.
+* The language and the keyboard change at once, in RAM: this boot has no disk of its own for settings. They and the time zone are written on the new disk.
+* Left to do: the USB entries still use the text installer; an account with a name; the network and the choice of programs.
+
+**A power cut** between two changes of the plan leaves the ones that were done. Toren's own place is taken last, as before, and what was cut off then can be finished
+in the window as well.
+
+**Tests.** Host tests of the plan, the protocol and every page in four languages. `apps/check-install-toren.py` installs with mouse and keyboard from the unchanged boot entry
+beside a disk laid out by Windows, with a shared partition: not one byte changes before the button is pressed, only the new partitions and the table
+afterwards, and the disk starts alone. Not tried: a real computer, real Windows.
+
 ### On a USB disk
 
 "Install Toren OS on a USB disk" is for trying Toren on a computer whose own disks have something else on them. It is the same

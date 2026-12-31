@@ -23,6 +23,7 @@ members = [
     "toren-fs",
     "terminal",
     "toren-settings",
+    "toren-setup",
     "toren-time",
     "toren-net",
     "toren-audio",

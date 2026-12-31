@@ -1,0 +1,1 @@
+Bit 12 of a launch request to the session launcher gives an app `setup`, the way to the installer, in the boot that installs and in no other. The compositor's arguments end with `setup` in that boot (docs/INSTALLER.md, "The window").

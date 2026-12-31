@@ -5,7 +5,7 @@
     install_by_hand.py [--usb | --stick] <directory for its files> <ISO> <its kernel> <QEMU and its options...>
 
 The other install cases (tests/run.sh) run a kernel that types for itself. This one starts the ISO of
-`make iso`, chooses "Install Toren OS" in its menu, installs an encrypted system (the recovery words
+`make iso`, chooses "Install Toren OS (text)" in its menu, installs an encrypted system (the recovery words
 are read off the screen and typed back), and then starts the disk alone twice: it is unlocked with the
 password, a file is written, two boot settings are changed, and after a power-off both apply and the file is still there. On a
 third start more protection holds at once, and to take it back needs the password behind Ctrl+Alt+Del (ADR-0028). If the ISO has the apps that
@@ -34,7 +34,7 @@ import gpt_disk  # noqa: E402
 KEYS = {" ": "spc", "/": "slash", ".": "dot", "-": "minus"}
 PASSWORD = "test"
 SLOT_A = 3
-ENTRY = "Install Toren OS"
+ENTRY = "Install Toren OS (text)"
 USB_ENTRY = "Install Toren OS on a USB disk"
 STICK_ENTRY = "Set up Toren OS on this stick"
 APPS = "/linux-apps.bundle"

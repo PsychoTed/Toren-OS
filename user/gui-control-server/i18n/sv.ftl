@@ -2,6 +2,7 @@
 
 menu-group-programs = Program
 menu-group-linux = Installerade
+menu-group-setup = Installera Toren
 menu-group-places = Platser
 menu-group-settings = Inställningar
 menu-group-power = Ström

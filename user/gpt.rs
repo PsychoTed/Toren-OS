@@ -58,6 +58,13 @@ pub const MS_BASIC_DATA: Guid = guid(
     0x4433,
     [0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7],
 );
+/// Windows' recovery tools.
+pub const MS_RECOVERY: Guid = guid(
+    0xDE94_BBA4,
+    0x06D1,
+    0x4D40,
+    [0xA1, 0x6A, 0xBF, 0xD5, 0x01, 0x79, 0xD6, 0xAC],
+);
 pub const MS_RESERVED: Guid = guid(
     0xE3C9_E316,
     0x0B5C,
@@ -1104,7 +1111,7 @@ pub fn convert<D: Sectors>(
 /// Free space that Toren can be installed in, beside the partitions of an intact table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Room {
-    /// The largest free space, 1 MiB aligned.
+    /// The largest free space, or the one that was asked for, 1 MiB aligned.
     pub area: Range,
     /// Free places in the entry array, 0-based, for the start partition, the Toren partition,
     /// slot A and slot B.
@@ -1147,12 +1154,14 @@ fn spaces(size: u64, usable: Range, used: &[Range]) -> impl Iterator<Item = Rang
 
 /// The largest free space on a disk with other systems. Reads the table again, and nothing is
 /// written. The caller has dealt with a table that a cut-off [`add`] left ([`half_added`]):
-/// `status` is ignored for the bits that it can leave when `half` is set.
+/// `status` is ignored for the bits that it can leave when `half` is set. With `from`, not the largest
+/// but what is free from that sector on.
 #[inline(never)] // the list of partitions is 2 KiB, on a small stack
 pub fn room(
     dev: &mut impl Sectors,
     table: &Table,
     half: bool,
+    from: Option<u64>,
     buf: &mut [u8; MAX_SECTOR],
 ) -> Result<Result<Room, NoRoom>, &'static str> {
     match table.kind {
@@ -1209,6 +1218,13 @@ pub fn room(
     let used = &used[..count];
     let mut best: Option<Range> = None;
     for space in spaces(size, (head.first_usable, head.last_usable), used) {
+        let space = match from {
+            None => space,
+            Some(at) if space.0 <= at && at < space.1 && (at * size).is_multiple_of(ALIGN) => {
+                (at, space.1)
+            }
+            Some(_) => continue,
+        };
         if best.is_none_or(|(f, l)| space.1 - space.0 > l - f) {
             best = Some(space);
         }
@@ -1242,7 +1258,7 @@ pub fn add<D: Sectors>(
     const CHANGED: &str = "the partition table changed since it was read";
     let mut buf = [0u8; MAX_SECTOR];
     let now = read_with(dev, &mut buf)?;
-    let still = self::room(dev, &now, false, &mut buf)?;
+    let still = self::room(dev, &now, false, Some(room.area.0), &mut buf)?;
     let inside = layout.esp.0 >= room.area.0 && layout.toren.1 <= room.area.1;
     let asked = layout_in(dev.sector_size(), (layout.esp.0, layout.toren.1));
     if now != *table || still != Ok(*room) || !inside || asked != Some(*layout) {
@@ -2694,7 +2710,7 @@ mod tests {
         let mut buf = [0; MAX_SECTOR];
         let table = read(img).unwrap();
         let half = half_added(img, &table, &mut buf).unwrap().is_some();
-        super::room(img, &table, half, &mut buf).unwrap()
+        super::room(img, &table, half, None, &mut buf).unwrap()
     }
 
     const GUIDS: [Guid; 4] = [[21; 16], [22; 16], [23; 16], [24; 16]];
@@ -2714,6 +2730,23 @@ mod tests {
             assert_eq!(found.entries, [5, 6, 7, 8]);
             img.put(5, MS_BASIC_DATA, at(4500), at(4600));
             assert_eq!(find_room(&mut img), Err(NoRoom::Small));
+        }
+    }
+
+    #[test]
+    fn a_free_space_that_is_asked_for() {
+        for size in [512, 4096] {
+            let mut img = beside(size);
+            let at = |mib: u64| mib * MIB / size;
+            let mut buf = [0; MAX_SECTOR];
+            let table = read(&mut img).unwrap();
+            let mut from = |lba| super::room(&mut img, &table, false, Some(lba), &mut buf).unwrap();
+            assert_eq!(from(at(4001)).map(|r| r.area), Ok((at(4001), at(6143) - 1)));
+            assert_eq!(from(at(600)).map(|r| r.area), Ok((at(600), at(3499) - 1)));
+            // In a partition, not on a whole MiB, and too near the end.
+            for lba in [at(200), at(4001) + 1, at(6000), at(6143)] {
+                assert_eq!(from(lba), Err(NoRoom::Small));
+            }
         }
     }
 

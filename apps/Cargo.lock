@@ -452,6 +452,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "fat-format"
+version = "0.1.0"
+
+[[package]]
 name = "ff"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -718,6 +722,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9"
 dependencies = [
  "hybrid-array",
+]
+
+[[package]]
+name = "install-toren"
+version = "0.1.0"
+dependencies = [
+ "fat-format",
+ "libtoren",
+ "toren-app",
+ "toren-gui",
+ "toren-i18n",
+ "toren-settings",
+ "toren-setup",
+ "toren-time",
+ "zeroize",
 ]
 
 [[package]]
@@ -1669,6 +1688,14 @@ version = "0.1.0"
 dependencies = [
  "libtoren",
  "toren-time",
+]
+
+[[package]]
+name = "toren-setup"
+version = "0.1.0"
+dependencies = [
+ "libtoren",
+ "zeroize",
 ]
 
 [[package]]
