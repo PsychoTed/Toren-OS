@@ -1141,6 +1141,8 @@ pub mod testing {
         pub threads: u32,
         /// No page is left for `map_filled`.
         pub full: bool,
+        /// How much less is free than at first ([`Host::memory`]).
+        pub taken: u64,
         /// How often `map_same` worked, if it does.
         pub same: Option<u32>,
         /// Another program, and how often this one uses the pipes before it does.
@@ -1394,7 +1396,7 @@ pub mod testing {
         }
 
         fn memory(&mut self) -> [u64; 2] {
-            [1 << 30, 1 << 29]
+            [1 << 30, (1 << 29) - self.taken]
         }
 
         fn now(&mut self, clock: Clock) -> u64 {

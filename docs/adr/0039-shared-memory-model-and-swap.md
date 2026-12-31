@@ -104,7 +104,9 @@ Toren keeps **strict commit accounting** (the Windows model), not overcommit:
 - **Address space** can be reserved without commit (`mem_reserve`, below). A JIT, Wine, emulators or
   a Linux program that reserves terabytes of `PROT_NONE` address space costs nothing until it
   commits. This is what keeps the Linux compatibility layer (ADR-0017) workable under strict commit.
-- **Exception (DOS-287):** the Linux library asks the kernel for a mapping of more than 32 MiB only when the program touches it.
+- **Exception (DOS-287):** the Linux library asks the kernel for a mapping of more than 1 MiB only when the program touches it, 256 KiB at a time (until
+  2026-12-31: more than 32 MiB, 2 MiB at a time). Up to 32 MiB the program gets nothing if there is not as much free when it asks, so it can still handle that.
+  Steam's sign-in window has 1.9 GiB of such memory in 16 processes and touches 0.7: thread stacks and heaps, most of them of a few MiB.
   Browsers make 512 MiB writable in each process and use a few of them, so strict commit stopped Chromium in a machine with
   4 GiB. The kernel's accounting stays strict: no promise that it made is broken, and only the program that touches its own
   memory can end, never another one.

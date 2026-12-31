@@ -21,12 +21,15 @@ pub const CHUNK: u64 = 128 * 1024;
 const PART: u64 = 64 * 1024;
 /// Shorter mappings are loaded at once: a few faults would take longer than that.
 const LOAD_AT_ONCE: u64 = 4 * PART;
-/// Programs ask for more than this at once without using most of it: V8 makes 512 MiB for code ready in every process.
-/// So pages without contents in a longer mapping are made when the program touches them, as on Linux, and there can be
-/// too little memory then. Shorter ones are there when the call returns.
-const LARGE: u64 = 32 << 20;
-/// How much is made then.
-const LARGE_PART: u64 = 2 << 20;
+/// Programs ask for more than this at once without using most of it: every thread has a stack of some MiB, and V8 makes 512 MiB for
+/// code ready in every process. So pages without contents in a longer mapping are made when the program touches them, as on Linux,
+/// and there can be too little memory then. Shorter ones are there when the call returns.
+const LARGE: u64 = 1 << 20;
+/// How much is made then. With 2 MiB, Steam's sign-in window took 1.6 GiB of such memory, with this 1.1, and it uses 0.7.
+const LARGE_PART: u64 = 256 << 10;
+/// Up to this a program is taken at its word: it gets nothing if there is not as much left now, and can still do something about it.
+/// Whoever asks for more only wants the addresses, so then it only has to be less than the machine has.
+const MEANT: u64 = 32 << 20;
 
 pub type Range = core::ops::Range<u64>;
 
@@ -660,8 +663,9 @@ impl AddressSpace {
         let later = len > self.large && host.can_map_filled();
         if later && access.now != Protection::None {
             // 0 if the host does not know.
-            let [total, _] = host.memory();
-            if total != 0 && len > total {
+            let [total, free] = host.memory();
+            let most = if len > MEANT { total } else { free };
+            if total != 0 && len > most {
                 return Err(Errno::ENOMEM);
             }
         }
@@ -1558,6 +1562,9 @@ mod tests {
         assert_eq!((byte, h.pages.len()), ([0], 0x10));
         assert!(!m.is_loaded(at + 0x2_0000, Protection::readable));
         assert_eq!(m.load_part(&mut h, at + 0x2_0000), Ok(()));
+        // Up to where the next part begins.
+        assert_eq!(h.pages.len(), 0x20);
+        assert_eq!(m.load_part(&mut h, at + 0x3_0000), Ok(()));
         assert_eq!(h.pages.len(), 0x30);
         m.write(&mut h, at + 0x2_0000, &[7]).unwrap();
         // Given back, and zeros again.
@@ -1589,6 +1596,23 @@ mod tests {
             m.is_made_later(&mut h, 2 << 30, Protection::None.into()),
             Ok(true)
         );
+        // Less than that, but more than is left: not for a program that means it.
+        for (len, free, is_there) in [
+            (MEANT, MEANT, true),
+            (MEANT, MEANT - 1, false),
+            (MEANT + PAGE, 0, true),
+        ] {
+            h.taken = (1 << 29) - free;
+            let made = m.is_made_later(&mut h, len, RW.into());
+            assert_eq!(
+                made,
+                if is_there {
+                    Ok(true)
+                } else {
+                    Err(Errno::ENOMEM)
+                }
+            );
+        }
     }
 
     #[test]
