@@ -8,6 +8,7 @@
     reason = "counts of things in memory, and sizes that were checked against the limits here"
 )]
 
+mod errands;
 mod locks;
 mod opens;
 mod pairs;
@@ -16,6 +17,7 @@ mod programs;
 mod tree;
 mod watches;
 
+pub use errands::{Errands, MAX_ERRAND};
 pub use locks::LockTable;
 pub use opens::OpenFiles;
 pub use pairs::PairTable;

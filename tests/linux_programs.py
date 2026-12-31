@@ -50,6 +50,7 @@ RUNS = [
     ("linux-code32", [], 120, "linux: system call 205 is not supported\n"),
     ("linux-memory", [], 60, ""),
     ("linux-shared", ["toren"], 60, ""),
+    ("linux-other-memory", [], 120, ""),
     ("linux-memfd", [], 60, ""),
     ("linux-shm", [], 60, ""),
     ("linux-clock", [], 60, ""),

@@ -669,6 +669,45 @@ pub enum News {
     Continued,
 }
 
+/// What one program sends another.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Letter {
+    /// A signal for the program, or for the thread with this number.
+    Signal(Option<u32>, Info),
+    /// Somebody wants this of the program's memory, and waits for [`Processes::answer`].
+    Errand(ErrandId, Errand),
+}
+
+/// No other errand ever gets the same.
+pub type ErrandId = u64;
+
+/// For [`Processes::let_in`].
+pub const ANYONE: u32 = u32::MAX;
+
+/// What a program wants with the memory of another (`process_vm_readv` and `process_vm_writev`). The other one does it: only
+/// its own library knows what is there.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Errand {
+    Read { at: u64, len: u64 },
+    Write { at: u64, data: Vec<u8> },
+}
+
+impl Errand {
+    pub(crate) fn len(&self) -> u64 {
+        match self {
+            Errand::Read { len, .. } => *len,
+            Errand::Write { data, .. } => data.len() as u64,
+        }
+    }
+}
+
+/// How many bytes of an [`Errand`] were read or written, up to the first that could not be, and those that were read.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Carried {
+    pub len: u64,
+    pub data: Vec<u8>,
+}
+
 /// The Linux programs that know of each other, from the point of view of one of them. The host
 /// notices when a program ends, tells its parent with `SIGCHLD`, and gives its children away.
 /// It also continues a program that has stopped when somebody sends it `SIGCONT`.
@@ -693,8 +732,29 @@ pub trait Processes {
     fn sharers_are_confined(&mut self) -> bool;
     /// Signal 0 only checks that somebody is there (`NotFound`).
     fn send(&mut self, target: Target, info: Info) -> Result<(), HostError>;
-    /// Take the next signal that somebody sent to this program, or to the thread with this number.
-    fn next_signal(&mut self) -> Option<(Option<u32>, Info)>;
+    /// Take the next thing that somebody sent to this program.
+    fn next_letter(&mut self) -> Option<Letter>;
+    /// Let `who`, a program that this one can name, and all that it starts at the memory of this program, as those that
+    /// have started it are: [`ANYONE`], or 0 for nobody more.
+    fn let_in(&mut self, _who: u32) -> Result<(), HostError> {
+        Err(HostError::NotSupported)
+    }
+    /// `thread` of this program wants this of the program with the thread `of`, instead of what it wanted before.
+    /// `NotFound` when there is none that it can name, `Denied` when it may not do that.
+    fn send_errand(
+        &mut self,
+        _thread: u32,
+        _of: u32,
+        _errand: Errand,
+    ) -> Result<ErrandId, HostError> {
+        Err(HostError::NotSupported)
+    }
+    /// What came of it, once. `None` if that is not known yet, and `NotFound` when the other program has ended.
+    fn take_answer(&mut self, _id: ErrandId) -> Option<Result<Carried, HostError>> {
+        Some(Err(HostError::NotSupported))
+    }
+    /// What came of [`Letter::Errand`].
+    fn answer(&mut self, _id: ErrandId, _result: Result<Carried, HostError>) {}
     /// These threads have ended, and nobody can send them signals any more.
     fn threads_ended(&mut self, numbers: &[u32]);
     /// Take the news from one of these children: `WEXITED`, `WSTOPPED` and `WCONTINUED` in `events`
@@ -758,6 +818,8 @@ pub enum Source {
     Child(Children, u32),
     /// [`Files::lock`] has nothing in its way.
     Unlocked(Node, Lock),
+    /// [`Processes::take_answer`] has one.
+    Answered(ErrandId),
     /// [`NetState::changes`] are not these numbers any more.
     NetChanged(NetSocket, u32, u32),
     /// This time of [`Clock::Monotonic`] is there. The library never asks the host for it.
@@ -784,6 +846,7 @@ impl Source {
                 | Source::ListenerChanged(..)
                 | Source::PairChanged(..)
                 | Source::WatcherChanged(..)
+                | Source::Answered(_)
         )
     }
 }
@@ -1024,7 +1087,7 @@ pub mod testing {
 
         fn threads_ended(&mut self, _: &[u32]) {}
 
-        fn next_signal(&mut self) -> Option<(Option<u32>, Info)> {
+        fn next_letter(&mut self) -> Option<Letter> {
             None
         }
 
@@ -1345,6 +1408,7 @@ pub mod testing {
             match source {
                 Source::ConsoleInput => !self.input.is_empty(),
                 Source::Unlocked(file, lock) => self.tree.find_lock(file, lock).is_none(),
+                Source::Answered(_) => true,
                 Source::WatcherChanged(watcher, seen) => {
                     self.tree.opens.watcher(watcher).changes != seen
                 }

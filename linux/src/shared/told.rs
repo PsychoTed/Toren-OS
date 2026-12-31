@@ -31,6 +31,7 @@ fn slot(source: &Source) -> usize {
         Source::Unlocked(node, _) => (15, node, 0),
         Source::NetChanged(_, read, write) => (16, read.into(), write.into()),
         Source::Time(time) => (17, time, 0),
+        Source::Answered(id) => (18, id, 0),
     };
     // Odd numbers with bits everywhere spread them.
     let mixed = number

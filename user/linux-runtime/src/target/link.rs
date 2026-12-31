@@ -18,9 +18,9 @@ use libtoren::{
 };
 use toren_linux::shared::{Channel, FileAccess, Member, add_entries, enter, is_of_group};
 use toren_linux::{
-    About, Children, Entry, Files, HostError, Info, Kind, Known, Lock, LockOwner, Metadata,
-    Namespaces, News, Node, OpenFile, OpenState, Opened, Pipe, Processes, Session, Status, Target,
-    Walk, walk_one,
+    About, Carried, Children, Entry, Errand, ErrandId, Files, HostError, Info, Kind, Known, Letter,
+    Lock, LockOwner, Metadata, Namespaces, News, Node, OpenFile, OpenState, Opened, Pipe,
+    Processes, Session, Status, Target, Walk, walk_one,
 };
 
 const PROTOCOL: u16 = 0x4C58;
@@ -609,14 +609,30 @@ impl Processes for Shared {
         self.member.threads_ended(numbers);
     }
 
-    fn next_signal(&mut self) -> Option<(Option<u32>, Info)> {
+    fn let_in(&mut self, who: u32) -> Result<(), HostError> {
+        self.member.let_in(who)
+    }
+
+    fn send_errand(&mut self, thread: u32, of: u32, errand: Errand) -> Result<ErrandId, HostError> {
+        self.member.send_errand(thread, of, errand)
+    }
+
+    fn take_answer(&mut self, id: ErrandId) -> Option<Result<Carried, HostError>> {
+        self.member.take_answer(id)
+    }
+
+    fn answer(&mut self, id: ErrandId, result: Result<Carried, HostError>) {
+        self.member.answer(id, result);
+    }
+
+    fn next_letter(&mut self) -> Option<Letter> {
         self.signals |= self.member.may_signal_itself();
         if !self.signals {
             return None;
         }
-        let signal = self.member.next_signal();
-        self.signals = signal.is_some();
-        signal
+        let letter = self.member.next_letter();
+        self.signals = letter.is_some();
+        letter
     }
 
     fn borrow(&mut self, first: bool) -> Result<u32, HostError> {
