@@ -12,7 +12,7 @@ use crate::protocol::{
     TREE_DOOR, TREE_DOOR_FILE, TREE_HOLD, TREE_IN_USE, TREE_LIST, TREE_LOOKUP, TREE_MAKE_ROOM,
     TREE_MAP, TREE_MODIFIED, TREE_PAGES, TREE_PERMISSIONS, TREE_PICKS, TREE_READ, TREE_READ_SHARED,
     TREE_RELEASE, TREE_REMOVE, TREE_RENAME, TREE_SIZE, TREE_SPACE, TREE_STAT, TREE_SYNC, TREE_WALK,
-    TREE_WRITE, count_of,
+    TREE_WRITE, TREE_WRITE_SHARED, count_of,
 };
 use crate::service::doors::{MAX_DOOR_FILES, MAX_DOORS};
 use crate::service::kept::{Lent, Look};
@@ -1029,6 +1029,77 @@ fn large_reads_use_shared_memory_when_it_works() {
     assert_eq!(*reads.borrow(), [(7, 20_000)]);
 }
 
+/// Shared memory for writes that works every second time, and how often it did.
+struct SharingWrites(Client, usize, Rc<Cell<usize>>);
+
+impl Channel for SharingWrites {
+    fn call(
+        &mut self,
+        op: u32,
+        message: &mut [u8; 4080],
+        len: usize,
+    ) -> Result<(u32, usize), HostError> {
+        self.0.call(op, message, len)
+    }
+
+    fn write_shared(
+        &mut self,
+        file: Node,
+        offset: u64,
+        data: &[u8],
+    ) -> Option<Result<u64, HostError>> {
+        assert!((16_320..=SHARED_BYTES).contains(&data.len()));
+        self.1 += 1;
+        if !self.1.is_multiple_of(2) {
+            return Some(Err(HostError::Io));
+        }
+        let Client(shared, id) = &self.0;
+        let mut out = [0; 64];
+        // As the server does it.
+        let write = |request: &[u8], out: &mut [u8]| {
+            let (service, now) = &mut *shared.borrow_mut();
+            let answer = service.handle_tree(*id, TREE_WRITE, request, out, *now);
+            Ok::<_, HostError>(answer)
+        };
+        let answer = trees::write_pieces(file, offset, data, &mut out, write);
+        assert_eq!(answer, Ok((TREE_WRITE, 8)));
+        self.2.set(self.2.get() + 1);
+        Some(Ok(u64::from_le_bytes(*out.first_chunk().unwrap())))
+    }
+}
+
+#[test]
+fn large_writes_through_shared_memory_are_the_same() {
+    let shared = service();
+    let opened = shared.borrow_mut().0.open_tree(0, b"/linux", 5, false);
+    let root = opened.unwrap();
+    let times = Rc::new(Cell::new(0));
+    let client = SharingWrites(Client(shared.clone(), 0), 0, times.clone());
+    let mut files = Disk::new(client, root);
+    let file = files.create(root, b"big", Kind::File, 0o644).unwrap();
+    let mut model = Vec::new();
+    let mut rng = tfs::dev::sim::SimRng::new(7);
+    for turn in 0..40_u8 {
+        let len = rng.below(200_000) as usize + 1;
+        let data: Vec<u8> = (0..len).map(|i| (i / 5) as u8 ^ turn).collect();
+        let at = if turn % 4 == 0 {
+            let end = model.len();
+            assert_eq!(files.append(file, &data), Ok((len, (end + len) as u64)));
+            end
+        } else {
+            let at = rng.below(400_000) as usize;
+            assert_eq!(files.write_file(file, at as u64, &data), Ok(len));
+            at
+        };
+        model.resize(model.len().max(at + len), 0);
+        model[at..at + len].copy_from_slice(&data);
+    }
+    let mut back = std::vec![1; model.len() + 1];
+    assert_eq!(files.read_file(file, 0, &mut back), Ok(model.len()));
+    assert!(back[..model.len()] == model);
+    assert!(times.get() > 20);
+}
+
 /// A part's memory, which the test reaches as a program does.
 #[derive(Clone)]
 struct Memory(Rc<RefCell<Vec<u8>>>);
@@ -1677,6 +1748,7 @@ fn sample(op: u32, node: Node, writable: bool) -> Vec<u8> {
         TREE_LIST => &[&[0; 4]],
         TREE_READ | TREE_READ_SHARED => &[&[0; 8], &[4, 0, 0, 0]],
         TREE_WRITE => &[&[0; 8], b"evil"],
+        TREE_WRITE_SHARED => &[&[0; 8], &[4, 0, 0, 0]],
         TREE_SIZE | TREE_MODIFIED => &[&[3, 0, 0, 0, 0, 0, 0, 0]],
         TREE_CREATE => &[&[KIND_FILE, 0, 0], b"new"],
         TREE_CREATE_LINK => &[&[3], b"new", b"/"],
@@ -1934,7 +2006,13 @@ fn a_door_leads_only_to_its_files() {
 
     let (reads, writes) = (
         [TREE_READ, TREE_READ_SHARED, TREE_PAGES],
-        [TREE_WRITE, TREE_SIZE, TREE_PERMISSIONS, TREE_MODIFIED],
+        [
+            TREE_WRITE,
+            TREE_WRITE_SHARED,
+            TREE_SIZE,
+            TREE_PERMISSIONS,
+            TREE_MODIFIED,
+        ],
     );
     let check = |door, op, node, writable| {
         let request = sample(op, node, writable);
@@ -2243,6 +2321,7 @@ fn a_picked_file_gets_no_other_name() {
         TREE_READ_SHARED,
         TREE_PAGES,
         TREE_WRITE,
+        TREE_WRITE_SHARED,
         TREE_SIZE,
         TREE_MODIFIED,
         TREE_HOLD,

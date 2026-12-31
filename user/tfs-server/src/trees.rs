@@ -371,6 +371,40 @@ fn unlinked_name(obj: u64) -> [u8; 16] {
     core::array::from_fn(digit)
 }
 
+/// Write `data` to `node` from `offset` with `write`, which takes the payload of a `TREE_WRITE` and answers as that does. Returns
+/// the last answer: that to the first that fails, if one does.
+#[allow(dead_code)] // the installer, which shares this file, has no trees
+pub fn write_pieces<E>(
+    node: u64,
+    mut offset: u64,
+    data: &[u8],
+    out: &mut [u8],
+    mut write: impl FnMut(&[u8], &mut [u8]) -> Result<(u32, usize), E>,
+) -> Result<(u32, usize), E> {
+    const PIECE: u64 = 1 << super::CHUNK_LOG2;
+    let mut rest = data;
+    let mut request = Vec::with_capacity(16 + PIECE as usize);
+    loop {
+        // Up to where one of the file's pieces ends, which makes the least work.
+        let room = match offset {
+            APPEND => PIECE,
+            offset => PIECE - offset % PIECE,
+        };
+        let (piece, more) = rest.split_at(rest.len().min(room as usize));
+        request.clear();
+        request.extend_from_slice(&node.to_le_bytes());
+        request.extend_from_slice(&offset.to_le_bytes());
+        request.extend_from_slice(piece);
+        let (op, len) = write(&request, out)?;
+        // The answer is where the piece ends.
+        match out.first_chunk().filter(|_| op == TREE_WRITE) {
+            Some(end) if !more.is_empty() => offset = u64::from_le_bytes(*end),
+            _ => return Ok((op, len)),
+        }
+        rest = more;
+    }
+}
+
 impl<D: BlockDevice> Service<D> {
     /// `TREE`, or `TREE_TO_READ` if `only_to_read`: serve the folder at `path` as tree `id`, which is not in use. Returns its
     /// number.

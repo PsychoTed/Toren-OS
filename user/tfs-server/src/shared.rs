@@ -15,10 +15,12 @@ use crate::service::mapped::{PARTS, PARTS_FOR_COPIES, Pages};
 use crate::service::told::Counts;
 use crate::service::trees::MAX_TREES;
 use alloc::boxed::Box;
+use alloc::vec;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering, fence};
 use libtoren::{
-    Error, Handle, OwnedHandle, flags, mem_create, mem_lend, mem_map_to_lend,
-    mem_map_to_lend_until_told, rights, window,
+    Error, Handle, OwnedHandle, flags, mem_create, mem_lend, mem_map_object_part, mem_map_to_lend,
+    mem_map_to_lend_until_told, mem_unmap, rights, window,
 };
 
 /// Above the window of `block.rs`.
@@ -185,6 +187,35 @@ impl Buffer<'_> {
         }
         self.0.word(0).store(1, Ordering::Release);
         self.0.client(rights::READ)
+    }
+}
+
+/// Where the bytes of a `TREE_WRITE_SHARED` are while they are copied, above the buffers.
+const WRITES_START: u64 = 0x3970_0000;
+const _: () = assert!(START + OBJECTS as u64 * SHARED_PAGES * PAGE <= WRITES_START);
+const _: () = assert!(WRITES_START + SHARED_BYTES as u64 <= COUNTS_START);
+
+impl Buffers {
+    /// The first `len` bytes of a client's object. Only one thread has the buffers, and with them this place.
+    pub fn read_client(&mut self, memory: &OwnedHandle, len: usize) -> Result<Vec<u8>, Error> {
+        if len == 0 || len > SHARED_BYTES {
+            return Err(Error::InvalidArgument);
+        }
+        let pages = (len as u64).div_ceil(PAGE);
+        let start = window(WRITES_START);
+        // SAFETY: the range is reserved for this, and nothing is there between two calls.
+        unsafe { mem_map_object_part(memory.handle(), start, false, 0, pages as u32)? };
+        let mut bytes = vec![0; len.next_multiple_of(WORD)];
+        for (i, out) in bytes.as_chunks_mut::<WORD>().0.iter_mut().enumerate() {
+            // SAFETY: inside what was just mapped, and aligned. The client may write there, so all access is atomic. If it takes the
+            // memory back there are zeros.
+            let word = unsafe { AtomicU64::from_ptr((start as *mut u64).add(i)) };
+            *out = word.load(Ordering::Relaxed).to_ne_bytes();
+        }
+        // SAFETY: from above, and there are no references.
+        unsafe { mem_unmap(start, pages * PAGE)? };
+        bytes.truncate(len);
+        Ok(bytes)
     }
 }
 

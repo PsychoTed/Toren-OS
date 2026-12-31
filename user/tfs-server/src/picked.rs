@@ -15,7 +15,7 @@ use crate::protocol::{
     RIGHT_WRITE, TREE_ADD_NAME, TREE_CLOSE_DOOR, TREE_DOOR, TREE_DOOR_FILE, TREE_HOLD, TREE_LIST,
     TREE_LOOKUP, TREE_MAKE_ROOM, TREE_MAP, TREE_MODIFIED, TREE_PAGES, TREE_PICKS, TREE_READ,
     TREE_READ_SHARED, TREE_RELEASE, TREE_RENAME, TREE_SIZE, TREE_SPACE, TREE_STAT, TREE_SYNC,
-    TREE_WALK, TREE_WRITE,
+    TREE_WALK, TREE_WRITE, TREE_WRITE_SHARED,
 };
 use alloc::collections::BTreeMap;
 use alloc::string::ToString;
@@ -188,7 +188,7 @@ impl<D: BlockDevice> Service<D> {
         let third = payload.get(16).copied().unwrap_or(0);
         let write = match op {
             TREE_STAT | TREE_HOLD | TREE_READ | TREE_READ_SHARED | TREE_PAGES => false,
-            TREE_WRITE | TREE_SIZE | TREE_MODIFIED => true,
+            TREE_WRITE | TREE_WRITE_SHARED | TREE_SIZE | TREE_MODIFIED => true,
             TREE_MAP => third == 1,
             // To close it is always possible.
             TREE_DOOR_FILE if third == 0 => return Ok(()),

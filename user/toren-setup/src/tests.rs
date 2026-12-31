@@ -67,7 +67,7 @@ fn order() -> Order {
                 name: "SHARED".into(),
             },
         ],
-        area: (4096, 1 << 30),
+        area: Some((4096, 1 << 30)),
         password: Some(Zeroizing::new("lösen".into())),
         card: true,
         language: "sv".into(),
@@ -96,6 +96,11 @@ fn requests_there_and_back() {
             disk: 1,
             code: "K7PQ".into(),
         },
+        Request::Start(Order {
+            area: None,
+            password: None,
+            ..order()
+        }),
         Request::State,
         Request::Restart,
     ] {
@@ -129,7 +134,10 @@ fn requests_there_and_back() {
     assert!(Request::Start(long).encode().is_err());
     // An area that ends before it begins, and one whose length is not a number.
     for area in [(9, 8), (0, u64::MAX)] {
-        let wrong = Order { area, ..order() };
+        let wrong = Order {
+            area: Some(area),
+            ..order()
+        };
         let bytes = Request::Start(wrong).encode().unwrap();
         assert_eq!(Request::decode(&bytes), Err(DecodeError::Value));
     }
@@ -170,6 +178,7 @@ fn answers_there_and_back() {
     }
     for phase in Phase::ALL {
         let state = State {
+            only_disk: true,
             phase: *phase,
             percent: 40,
             why: "å".repeat(200),
