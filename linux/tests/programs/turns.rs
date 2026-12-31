@@ -1,0 +1,151 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Several threads that read and write the same files at the same time. A descriptor's position belongs to one of them at a
+//! time, as on Linux: nothing is read or written twice, and nothing is lost. Then the program starts itself anew while they
+//! are busy, and copies itself.
+
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::FileExt;
+use std::os::unix::process::CommandExt;
+use std::process::{Command, exit};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use std::{env, thread};
+
+const FILE: &str = "turns-file";
+const THREADS: u32 = 4;
+/// A small message, several of them, and memory that is shared with the file service. The last one is more than one piece.
+const SIZES: [usize; 4] = [100, 6000, 40_000, 150_000];
+
+/// The record `n`: its number again and again.
+fn record(n: u32, size: usize) -> Vec<u8> {
+    n.to_le_bytes().into_iter().cycle().take(size).collect()
+}
+
+/// The number of a whole record.
+fn number(bytes: &[u8]) -> u32 {
+    let n = u32::from_le_bytes(*bytes.first_chunk().unwrap());
+    assert!(bytes == record(n, bytes.len()), "a mix of {n} and others");
+    n
+}
+
+fn all_once(mut numbers: Vec<u32>, most: u32) {
+    numbers.sort_unstable();
+    assert_eq!(numbers, (0..most).collect::<Vec<_>>());
+}
+
+/// Every thread writes its own records through the same descriptor.
+fn write(size: usize, each: u32) {
+    let file = File::create(FILE).unwrap();
+    thread::scope(|s| {
+        for thread in 0..THREADS {
+            let mut file = &file;
+            s.spawn(move || {
+                for n in 0..each {
+                    let record = record(thread * each + n, size);
+                    assert_eq!(file.write(&record).unwrap(), size);
+                }
+            });
+        }
+    });
+    let bytes = fs::read(FILE).unwrap();
+    assert_eq!(bytes.len(), size * (THREADS * each) as usize);
+    all_once(bytes.chunks(size).map(number).collect(), THREADS * each);
+}
+
+/// Whoever reads gets the next one.
+fn read(size: usize, each: u32) {
+    let file = File::open(FILE).unwrap();
+    let read = || {
+        let (mut file, mut numbers, mut buf) = (&file, Vec::new(), vec![0; size]);
+        loop {
+            match file.read(&mut buf).unwrap() {
+                0 => return numbers,
+                n => assert_eq!(n, size),
+            }
+            numbers.push(number(&buf));
+        }
+    };
+    let readers = thread::scope(|s| {
+        let readers: Vec<_> = (0..THREADS).map(|_| s.spawn(read)).collect();
+        readers.into_iter().flat_map(|r| r.join().unwrap()).collect()
+    });
+    all_once(readers, THREADS * each);
+}
+
+/// While others open and close, so that the numbers of the descriptors go around.
+fn many_descriptors(size: usize, each: u32) {
+    thread::scope(|s| {
+        for thread in 0..THREADS {
+            s.spawn(move || {
+                let mut buf = vec![0; size];
+                for i in 0..50u32 {
+                    let mut file = File::open(FILE).unwrap();
+                    let at = u64::from((i * 7 + thread) % (THREADS * each)) * size as u64;
+                    file.read_exact_at(&mut buf, at).unwrap();
+                    let there = number(&buf);
+                    file.seek(SeekFrom::Start(at)).unwrap();
+                    file.read_exact(&mut buf).unwrap();
+                    assert_eq!(number(&buf), there);
+                }
+            });
+        }
+    });
+}
+
+/// Threads that read and write until the program ends.
+fn keep_busy() {
+    static BEGAN: [AtomicBool; THREADS as usize] = [const { AtomicBool::new(false) }; 4];
+    for (thread, began) in BEGAN.iter().enumerate() {
+        thread::spawn(move || {
+            let file = File::options().read(true).write(true).open(FILE).unwrap();
+            let size = SIZES[thread];
+            let mut buf = vec![0; size];
+            loop {
+                file.read_exact_at(&mut buf, 0).unwrap();
+                // The same bytes.
+                file.write_all_at(&buf, 0).unwrap();
+                began.store(true, Ordering::Relaxed);
+                // The host of the library's own tests lets a thread that is always busy go first.
+                thread::sleep(Duration::from_micros(100));
+            }
+        });
+    }
+    while BEGAN.iter().any(|began| !began.load(Ordering::Relaxed)) {
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn check(before: &[u8]) {
+    assert!(fs::read(FILE).unwrap() == before);
+}
+
+fn main() {
+    // How often it still has to start itself.
+    if let Some(left) = env::args().nth(1) {
+        let left: u32 = left.parse().unwrap();
+        check(&record(5, 300_000));
+        if left == 0 {
+            println!("started again and again");
+            exit(0);
+        }
+        keep_busy();
+        let me = env::current_exe().unwrap();
+        panic!("{}", Command::new(me).arg((left - 1).to_string()).exec());
+    }
+    for size in SIZES {
+        let each = if size > 10_000 { 3 } else { 25 };
+        write(size, each);
+        read(size, each);
+        many_descriptors(size, each);
+        println!("{size} bytes at a time");
+    }
+    fs::write(FILE, record(5, 300_000)).unwrap();
+    keep_busy();
+    let me = env::current_exe().unwrap();
+    let copy = Command::new(&me).arg("5").status().unwrap();
+    println!("a copy: {copy}");
+    check(&record(5, 300_000));
+    fs::remove_file(FILE).unwrap();
+}

@@ -2302,6 +2302,7 @@ if grep -qE '^(linux-shell|linux-confine|linux-filter) ' <<< "$selected"; then
     linux_programs "$LINUX_SHELL/bin" <<< "linux-processes processes static
 linux-pipes pipes pie
 linux-locks locks static
+linux-turns turns static
 linux-sockets sockets static
 linux-timers timers static
 linux-names names static

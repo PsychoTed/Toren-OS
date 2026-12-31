@@ -32,9 +32,9 @@ use told::{Counts, Told};
 /// The most that a request or a reply holds.
 const PAYLOAD: usize = MAX_MESSAGE - HEADER_SIZE;
 /// Reads from this size go through shared memory. Smaller ones cost less as messages.
-const SHARED_FROM: usize = 4 * PAYLOAD;
+pub const SHARED_FROM: usize = 4 * PAYLOAD;
 /// File contents in one request, after the node and the offset.
-const PIECE: usize = PAYLOAD - 16;
+pub const PIECE: usize = PAYLOAD - 16;
 /// For files that came from somewhere without permissions, such as another program of Toren. They
 /// may be run: that is up to the user, and a program can do nothing that this one cannot.
 const NEVER_SET: u16 = 0o755;
@@ -100,7 +100,7 @@ pub struct Disk<S> {
     opens: OpenFiles,
 }
 
-fn host_error(code: u32) -> HostError {
+pub fn host_error(code: u32) -> HostError {
     match code {
         ERR_NOT_FOUND => HostError::NotFound,
         ERR_DENIED => HostError::Denied,
@@ -270,6 +270,14 @@ impl<S: Service> Disk<S> {
         let (place, node) = split(node);
         let place = self.places.get(place).ok_or(HostError::NotFound)?;
         Ok((&place.service, node))
+    }
+
+    /// Whether large writes to `node` go through shared memory. An error if the program may not change it.
+    #[allow(dead_code)] // as above
+    pub fn shares_writes(&self, node: Node) -> Result<bool, HostError> {
+        self.may_change(node)?;
+        let place = self.places.get(split(node).0);
+        Ok(place.is_some_and(|place| place.shares_writes))
     }
 
     /// What the place that `node` is in is called.

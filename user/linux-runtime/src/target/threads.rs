@@ -11,6 +11,7 @@
 
 use super::enter::{self, Area};
 use super::host::{Start, at_the_service};
+use super::later::{self, Job};
 use super::link::{CHANGED, GO_ON};
 use super::lock::{self, Lock, new_notification};
 use super::{Runtime, STACK, STACK_SIZE, fail, heap};
@@ -263,6 +264,11 @@ impl Threads {
         }
     }
 
+    /// The place of the thread that has the lock.
+    pub fn current(&self) -> usize {
+        self.current
+    }
+
     /// Whether the program has no other thread than the current one.
     pub fn has_one(&self) -> bool {
         let mut others = (0..self.used).filter(|place| *place != self.current);
@@ -501,7 +507,11 @@ pub fn wait_for_start(place: usize) {
 
 /// The lock, for the thread in `place`. Does not return if the thread has ended meanwhile.
 fn take(place: usize) -> Guard {
-    let mut runtime = LOCK.take();
+    arrive(LOCK.take(), place)
+}
+
+/// The thread in `place` has just got the lock.
+fn arrive(mut runtime: Guard, place: usize) -> Guard {
     if PLACES[place].state.load(Ordering::Relaxed) == ENDING {
         leave(runtime, place);
     }
@@ -513,6 +523,7 @@ fn take(place: usize) -> Guard {
 }
 
 fn leave(mut runtime: Guard, place: usize) -> ! {
+    runtime.host.jobs.forget(place);
     runtime.wake_others();
     drop(runtime);
     // SAFETY: the library does not know the thread any more, and nothing here has a destructor that
@@ -545,7 +556,18 @@ pub fn answer(place: usize, registers: &mut Registers, mut event: Event) {
         match outcome {
             Outcome::Continue if runtime.process.must_stop(key) => event = Event::Interrupt,
             Outcome::Continue => break,
-            Outcome::Wait => runtime = wait(runtime, place, key),
+            Outcome::Wait => {
+                runtime = if let Some(job) = runtime.host.jobs.take(place) {
+                    run_outside(runtime, place, job)
+                } else if core::mem::take(&mut runtime.host.jobs.is_busy) {
+                    // For no longer than one question. The other thread needs the lock to go on.
+                    drop(runtime);
+                    let _ = libtoren::yield_now();
+                    take(place)
+                } else {
+                    wait(runtime, place, key)
+                }
+            }
             Outcome::Stop => {
                 event = Event::Interrupt;
                 runtime = wait(runtime, place, key);
@@ -569,6 +591,7 @@ pub fn answer(place: usize, registers: &mut Registers, mut event: Event) {
             }
         }
     }
+    runtime.host.jobs.forget(place);
     if core::mem::take(&mut runtime.host.must_wipe) {
         runtime = wipe_stacks(runtime, place);
     }
@@ -608,6 +631,17 @@ fn wipe_own_stack(runtime: &mut Guard) {
     if runtime.host.threads.wipe_own_stack().is_err() {
         fail("a program that wanted to lock itself in could not");
     }
+}
+
+/// Let the others go on while `job` runs. What has changed until now they hear as soon as anybody gives the lock back at the
+/// end of a call: this thread soon does.
+fn run_outside(runtime: Guard, place: usize, mut job: Box<Job>) -> Guard {
+    drop(runtime);
+    job.run();
+    later::has_run();
+    let mut runtime = LOCK.take();
+    runtime.host.jobs.done(place, job);
+    arrive(runtime, place)
 }
 
 /// Sleep, without the lock, until the thread can go on. The library has just said that it cannot now.
