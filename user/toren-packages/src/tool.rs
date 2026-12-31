@@ -9,6 +9,9 @@ use toren_flatpak::{Manifest, PROCESSOR, is_name};
 
 /// Runs Windows programs that draw with Direct3D (ADR-0072). For Flathub it is a part of Steam, which it does not need.
 pub const PROTON: &str = "com.valvesoftware.Steam.CompatibilityTool.Proton-GE";
+/// Runs all other Windows programs. Those that draw with OpenGL or Direct3D need what draws for that, which Wine does not ask for: Flatpak
+/// gives it to every app.
+const WINE: &str = "org.winehq.Wine";
 /// What the app library says about it, in the form of `toren-shelf`. The server's catalogue has no parts of apps.
 pub(crate) const ABOUT_PROTON: &str = "\
 name Proton
@@ -58,6 +61,11 @@ pub(crate) fn drivers_of(id: &str, manifest: Manifest<'_>) -> Option<Extension> 
     Some(Extension::new(DRIVERS, branch, &[DRIVERS_FOLDER]))
 }
 
+/// Whether the app `id` shares the drivers of its runtime also when it does not draw with the graphics card. Proton has its own.
+pub(crate) fn always_draws(id: &str) -> bool {
+    id == WINE
+}
+
 /// The branch of the drivers that apps on this runtime share.
 pub(crate) fn shared_drivers<'a>(runtime: Manifest<'a>) -> Option<&'a str> {
     let first = runtime.list(DRIVERS_HEADING, "versions").next();
@@ -86,6 +94,8 @@ mod tests {
         assert_eq!(parts.len(), 1);
         let drivers = "runtime/org.freedesktop.Platform.GL.default/x86_64/26.08";
         assert_eq!(parts[0].name, drivers);
+
+        assert!(!always_draws(PROTON));
 
         // Nobody else becomes one by saying the same.
         assert_eq!(runtime_of("org.example.Other", manifest), None);

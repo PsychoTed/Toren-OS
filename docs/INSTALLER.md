@@ -554,7 +554,7 @@ parts for .NET programs (Mono) and for web pages in programs (Gecko), and the ru
   installer runs the package service's code with the bundle in the place of the server, so it checks Flathub's signature and
   every checksum itself, and trusts nothing on the way.
 * **`make iso` fetches them** when the ones in `vendor/` are more than a day old, so a new ISO has new versions.
-  `make iso LINUX_APPS=` leaves them out, and so do the builds on GitHub. With Wine the ISO is about 610 MB instead of 130 MB,
+  `make iso LINUX_APPS=` leaves them out, and so do the builds on GitHub. With Wine the ISO is about 760 MB instead of 130 MB,
   and the apps take about 1.4 GB on the disk.
 * **Only the entries that install load the bundle.** The kernel gives the installer a copy of it to read, if it needs no more than a
   quarter of the free memory.

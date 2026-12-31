@@ -367,8 +367,11 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
         Ok(found)
     }
 
-    /// Whether the app is to have what draws with the graphics card.
+    /// Whether the app is to have what draws with the graphics card, or with the processor as if it was one.
     fn draws(&mut self, id: &str) -> Result<bool> {
+        if tool::always_draws(id) {
+            return Ok(true);
+        }
         let Some(file) = self.find_folder(&[DRAW], id)? else {
             return Ok(false);
         };

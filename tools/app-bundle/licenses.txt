@@ -6,6 +6,9 @@ as apps of their own. They are Flathub's packages, unchanged and with Flathub's 
   org.winehq.Wine.gecko-user Wine Gecko, which shows web pages in Windows programs. MPL.
   org.freedesktop.Platform   The programs and libraries that Wine and other Linux apps need, each with its own
                              license, among them the GPL and the LGPL.
+  org.freedesktop.Platform.GL.default
+                             Mesa, which draws with OpenGL and Vulkan, and what it needs. MIT, and for LLVM
+                             Apache-2.0 with the LLVM exception.
 
 On an installed disk the licenses are in /apps, in each package's folder files/share/licenses.
 Where the source is: a release of Toren OS has it beside the ISO, as linux-apps-sources. For other ISOs see

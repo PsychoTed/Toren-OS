@@ -45,7 +45,8 @@ their source is published with them.
 An image can also carry Linux apps for the installer to put on the disk ([docs/INSTALLER.md](docs/INSTALLER.md), "Apps that come
 with Toren"): Flathub's packages of Wine (`org.winehq.Wine`, LGPL-2.1-or-later), of its parts Wine Mono
 (`org.winehq.Wine.mono-user`: MIT, LGPL, GPL, MPL and others) and Wine Gecko (`org.winehq.Wine.gecko-user`: MPL), and of what it needs
-(`org.freedesktop.Platform`, about 340 programs and libraries under their own licenses, among them the GPL and the LGPL). They
+(`org.freedesktop.Platform`, about 340 programs and libraries under their own licenses, among them the GPL and the LGPL), with its Mesa
+(`org.freedesktop.Platform.GL.default`: MIT, and LLVM under Apache-2.0 with the LLVM exception). They
 are unchanged programs of their own, and no part of Toren is linked with them. Whoever builds an image gets them from Flathub;
 of the builds on GitHub only a release passes them on. **Whoever gives such an image to others has to give the source of
 exactly those versions with it.** Flathub has Wine's (`runtime/org.winehq.Wine.Sources`), but for Mono and Gecko

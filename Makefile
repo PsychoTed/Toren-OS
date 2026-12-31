@@ -75,7 +75,7 @@ USER_WORKSPACE_PROGRAMS += vm-host
 # The X server for apps (tools/x11), fetched in the same way. `make X11=` leaves it out: then Steam has no windows that can be read.
 X11 ?= vendor/x11
 X11_PROGRAMS := xwayland xwayland-satellite
-# The apps that the installer puts on the disk, by their ids on Flathub (tools/app-bundle). They are about 480 MB, so CI leaves
+# The apps that the installer puts on the disk, by their ids on Flathub (tools/app-bundle). They are about 630 MB, so CI leaves
 # them out, and so does `make LINUX_APPS=`.
 LINUX_APPS ?= $(if $(CI),,org.winehq.Wine)
 LINUX_APPS_BUNDLE ?= vendor/linux-apps.bundle
