@@ -102,6 +102,8 @@ pub struct Call {
     /// Who sent it, if the program asked for that. And that nobody will send anything more.
     pub from: Option<u32>,
     pub end: bool,
+    /// Whether it did, if a read said that.
+    pub named: Option<bool>,
     /// What it waits for another program to do.
     pub errand: Option<ErrandId>,
 }

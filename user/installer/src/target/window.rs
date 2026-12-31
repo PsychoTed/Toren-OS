@@ -36,6 +36,7 @@ const NAME: usize = 44;
 /// What the thread that installs does, for the window.
 static NOW: Lock<State> = Lock::new(State {
     phase: Phase::Waits,
+    only_disk: false,
     percent: 255,
     why: String::new(),
 });
@@ -63,12 +64,15 @@ struct Job {
 enum Work {
     /// Boxed, since it is much larger.
     Install(alloc::boxed::Box<Install>),
+    /// Only the partitions, without Toren.
+    Changes(alloc::boxed::Box<Order>),
     /// The last write of an installation that was cut off.
     Finish,
 }
 
 struct Install {
     order: Order,
+    area: toren_setup::Range,
     secrets: Option<Secrets>,
     params: Argon2Params,
 }
@@ -308,7 +312,13 @@ fn begin(order: Order, code: &str) -> Result<Refusal, Refusal> {
     if disk.sectors != order.sectors || table != order.table {
         return Err(Refusal::Changed);
     }
-    if gpt::layout_in(disk.sector_size, order.area).is_none() || order.area.1 >= disk.sectors {
+    let fits = |area| gpt::layout_in(disk.sector_size, area).is_some() && area.1 < disk.sectors;
+    // Without Toren there is nothing to encrypt, and something else to do.
+    let is_whole = match order.area {
+        Some(area) => fits(area),
+        None => !order.changes.is_empty() && order.password.is_none(),
+    };
+    if !is_whole {
         return Err(Refusal::Order);
     }
     for change in &order.changes {
@@ -331,6 +341,12 @@ fn begin(order: Order, code: &str) -> Result<Refusal, Refusal> {
             return Err(Refusal::Order);
         }
     }
+    let Some(area) = order.area else {
+        return start(Job {
+            block,
+            work: Work::Changes(alloc::boxed::Box::new(order)),
+        });
+    };
     if order.programs & !(GAMES | BROWSER) != 0 {
         return Err(Refusal::Order);
     }
@@ -366,6 +382,7 @@ fn begin(order: Order, code: &str) -> Result<Refusal, Refusal> {
         block,
         work: Work::Install(alloc::boxed::Box::new(Install {
             order,
+            area,
             secrets,
             params,
         })),
@@ -416,6 +433,8 @@ fn start(job: Job) -> Result<Refusal, Refusal> {
         core::mem::forget(owner);
         WAKE.store(wake, Ordering::Release);
     }
+    let only_disk = matches!(job.work, Work::Changes(_));
+    NOW.with(|now| now.only_disk = only_disk);
     JOB.with(|next| *next = Some(job));
     phase(Phase::Partitions, 255);
     warn("");
@@ -449,7 +468,8 @@ fn run() {
         return;
     };
     let done = match &job.work {
-        Work::Install(job_) => install(job.block, job_),
+        Work::Install(install_) => install(job.block, install_),
+        Work::Changes(order) => change(job.block, order),
         Work::Finish => {
             phase(Phase::WritesTable, 255);
             request(job.block, TABLE, &[])
@@ -466,21 +486,16 @@ fn run() {
         }
         Err(why) => {
             say!("installer: FAIL {why}\n");
-            NOW.with(|now| {
-                *now = State {
-                    phase: Phase::Failed,
-                    percent: 255,
-                    why: why.into(),
-                }
-            });
+            phase(Phase::Failed, 255);
+            warn(why);
         }
     }
 }
 
 const SILENT: &str = "the disk driver does not answer";
 
-fn install(block: Handle, job: &Install) -> Result<(), &'static str> {
-    let order = &job.order;
+/// Everything about the disk's partitions but Toren.
+fn change(block: Handle, order: &Order) -> Result<(), &'static str> {
     for (at, change) in order.changes.iter().enumerate() {
         phase(
             Phase::Partitions,
@@ -524,8 +539,13 @@ fn install(block: Handle, job: &Install) -> Result<(), &'static str> {
         };
         carry_out(block, &disk, &step)?;
     }
+    Ok(())
+}
+
+fn install(block: Handle, job: &Install) -> Result<(), &'static str> {
+    change(block, &job.order)?;
     let disk = describe(block, false).map_err(|_| SILENT)?;
-    let place = place::Place::at(block, order.area)?;
+    let place = place::Place::at(block, job.area)?;
     let images = write::images().ok_or("the installer is not complete")?;
     write_all(
         block,

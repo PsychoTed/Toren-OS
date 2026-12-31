@@ -86,8 +86,9 @@ pub struct Member<C: Channel> {
     /// The flags of open files that other processes have too. `known` says whether they are still the same.
     flags: BTreeMap<OpenFile, u32>,
     /// Pipes as a reader finds them, from the group's last answer. Of earlier ones only those with nothing to read: when
-    /// that is over, their count changes, and `known` says so.
-    states: BTreeMap<Pipe, PipeState>,
+    /// that is over, their count changes, and `known` says so. As a writer finds them only while no other process writes
+    /// there: then every change but this process's own is in the count.
+    states: BTreeMap<(Pipe, End), PipeState>,
     /// Everything that waits in some of those, for the next reads.
     ahead: BTreeMap<Pipe, Vec<u8>>,
     /// Pipes in memory that this process shares with one other, or has for itself. While one of them is active, nothing else here counts for
@@ -186,22 +187,25 @@ impl<C: Channel> Member<C> {
                 self.listeners.clear();
             }
             let ahead = &self.ahead;
-            self.states
-                .retain(|pipe, state| state.next.is_none() || ahead.contains_key(pipe));
+            self.states.retain(|(pipe, end), state| {
+                *end == End::Write || state.next.is_none() || ahead.contains_key(pipe)
+            });
             match end.changed {
                 Some(changed) => {
                     self.listens = true;
                     self.news |= !changed.is_empty();
                     self.known.extend(changed);
-                    for (pipe, state) in end.states {
-                        let source = Source::PipeChanged(pipe, End::Read, state.reader_changes);
+                    for ((pipe, end), state) in end.states {
+                        let source = Source::PipeChanged(pipe, end, state.changes(end));
                         self.known.insert(source, false);
-                        self.states.insert(pipe, state);
-                        self.ahead.remove(&pipe);
+                        self.states.insert((pipe, end), state);
+                        if end == End::Read {
+                            self.ahead.remove(&pipe);
+                        }
                     }
                     self.ahead.extend(end.ahead);
                     for pipe in self.direct.keys() {
-                        self.states.remove(pipe);
+                        forget_states(&mut self.states, *pipe);
                         self.ahead.remove(pipe);
                     }
                 }
@@ -235,7 +239,7 @@ impl<C: Channel> Member<C> {
         }
         let is_other = |source: &Source| source.pipe().is_none_or(|(of, _)| of != pipe);
         self.known.retain(|source, _| is_other(source));
-        self.states.remove(&pipe);
+        forget_states(&mut self.states, pipe);
         self.ahead.remove(&pipe);
     }
 
@@ -294,7 +298,7 @@ impl<C: Channel> Member<C> {
         if self.does_something {
             return None;
         }
-        self.still(pipe).filter(|_| end == End::Read)
+        self.still(pipe, end)
     }
 
     /// Whether the group said that `source` has not changed yet, and that still counts.
@@ -306,12 +310,12 @@ impl<C: Channel> Member<C> {
     }
 
     /// The state of the pipe that the group said last, if it can still be so: a change would have woken this process.
-    fn still(&self, pipe: Pipe) -> Option<PipeState> {
+    fn still(&self, pipe: Pipe, end: End) -> Option<PipeState> {
         if !self.listens || self.woken {
             return None;
         }
-        let state = self.states.get(&pipe)?;
-        let source = Source::PipeChanged(pipe, End::Read, state.reader_changes);
+        let state = self.states.get(&(pipe, end))?;
+        let source = Source::PipeChanged(pipe, end, state.changes(end));
         (self.known.get(&source) == Some(false)).then_some(*state)
     }
 
@@ -321,13 +325,13 @@ impl<C: Channel> Member<C> {
             return false;
         }
         let is_empty = |state: PipeState| state.next.is_none() && state.writers && state.readers;
-        self.still(pipe).is_some_and(is_empty)
+        self.still(pipe, End::Read).is_some_and(is_empty)
             || self.known_now(&[Source::PipeReadable(pipe)]) == Some([false].into())
     }
 
     /// Read what the group sent ahead.
     fn read_ahead(&mut self, pipe: Pipe, buf: &mut [u8]) -> Option<usize> {
-        self.still(pipe)?;
+        self.still(pipe, End::Read)?;
         let data = self.ahead.get_mut(&pipe)?;
         let n = copy(data, buf);
         if n == 0 {
@@ -338,7 +342,7 @@ impl<C: Channel> Member<C> {
         if is_all {
             self.ahead.remove(&pipe);
         }
-        if let Some(state) = self.states.get_mut(&pipe) {
+        if let Some(state) = self.states.get_mut(&(pipe, End::Read)) {
             state.bytes = state.bytes.saturating_sub(n);
             state.next = (!is_all).then_some(state.bytes);
             // The group counts no room for what came ahead, so there is no more now.
@@ -365,7 +369,8 @@ impl<C: Channel> Member<C> {
     /// Others can read what this process reads from now on, or it can write there itself.
     fn share_pipes(&mut self) {
         self.ahead.clear();
-        self.states.retain(|_, state| state.next.is_none());
+        self.states
+            .retain(|(_, end), state| *end == End::Read && state.next.is_none());
     }
 
     /// The next answer comes from a group that wakes this process.
@@ -714,6 +719,12 @@ fn fill<S>(known: Vec<Option<S>>, more: Vec<S>) -> Vec<S> {
 }
 
 /// As the group would say it.
+/// Of both ends.
+fn forget_states(states: &mut BTreeMap<(Pipe, End), PipeState>, pipe: Pipe) {
+    states.remove(&(pipe, End::Read));
+    states.remove(&(pipe, End::Write));
+}
+
 fn state_of(filled: Filled) -> PipeState {
     PipeState {
         bytes: filled.bytes,
@@ -1177,7 +1188,7 @@ impl<C: Channel> Pipes for Member<C> {
 
     fn read(&mut self, pipe: Pipe, buf: &mut [u8]) -> Result<Option<Received>, HostError> {
         type Answer<'a> =
-            Result<Option<(&'a [u8], Vec<Passed>, (Option<u32>, usize), bool)>, HostError>;
+            Result<Option<(&'a [u8], Vec<Passed>, (Option<u32>, usize), (bool, bool))>, HostError>;
         if !buf.is_empty()
             && let Some((direct, _)) = self.direct(pipe)
         {
@@ -1214,12 +1225,13 @@ impl<C: Channel> Pipes for Member<C> {
             self.is_not_ready(Source::PipeReadable(pipe));
             return Ok(None);
         }
-        let received = received.map(|(data, passed, (from, rest), end)| Received {
+        let received = received.map(|(data, passed, (from, rest), (end, named))| Received {
             bytes: copy(data, buf),
             passed,
             from,
             rest,
             end,
+            named,
         });
         if received.as_ref().is_some_and(|r| !r.passed.is_empty()) {
             self.share_pipes();
@@ -1254,6 +1266,8 @@ impl<C: Channel> Pipes for Member<C> {
         if !passed.is_empty() {
             self.share_pipes();
         }
+        // The answer has the new state, unless others write there too.
+        self.states.remove(&(pipe, End::Write));
         let call = Call::WritePipe {
             pipe,
             // More than that is not promised to stay together.
@@ -1270,6 +1284,7 @@ impl<C: Channel> Pipes for Member<C> {
     fn name_writers(&mut self, pipe: Pipe, named: bool) {
         self.give_back(pipe);
         self.ahead.remove(&pipe);
+        forget_states(&mut self.states, pipe);
         self.tell(&Call::NameWriters { pipe, named });
     }
 
@@ -1286,7 +1301,7 @@ impl<C: Channel> Pipes for Member<C> {
     }
 
     fn release(&mut self, pipe: Pipe, end: End) {
-        self.states.remove(&pipe);
+        forget_states(&mut self.states, pipe);
         self.ahead.remove(&pipe);
         self.give_back(pipe);
         self.tell(&Call::Release(Hold::End(pipe, end)));
@@ -1303,7 +1318,7 @@ impl<C: Channel> Pipes for Member<C> {
     }
 
     fn shut(&mut self, pipe: Pipe, end: End) {
-        self.states.remove(&pipe);
+        forget_states(&mut self.states, pipe);
         self.ahead.remove(&pipe);
         self.known.remove(&Source::PipeReadable(pipe));
         self.give_back(pipe);

@@ -482,7 +482,7 @@ impl Process {
                 }
                 if let Some(received) = host.pipes().read(pipe, part)? {
                     let call = self.call();
-                    call.end = received.end;
+                    (call.end, call.named) = (received.end, Some(received.named));
                     if let Some(rest) = &mut call.rest {
                         *rest = rest.saturating_sub(received.bytes);
                     } else if !received.passed.is_empty() || received.from.is_some() {

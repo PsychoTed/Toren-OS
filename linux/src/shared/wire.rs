@@ -525,9 +525,10 @@ pub struct AnswerEnd {
     /// What is different from what the process was told since [`Call::WakeMe`]. `None` if it has to ask for everything
     /// again.
     pub changed: Option<Vec<(Source, bool)>>,
-    /// Pipes as a reader finds them now, that the process looked at before and that have changed or were read since. It
-    /// has been told that their counts are still the same, as after [`Call::Look`].
-    pub states: Vec<(Pipe, PipeState)>,
+    /// Pipes as this end finds them now, that the process looked at before and that have changed or were used since. It
+    /// has been told that their counts are still the same, as after [`Call::Look`]. For a writer only if no other process
+    /// is one.
+    pub states: Vec<((Pipe, End), PipeState)>,
     /// All the bytes in some of them, of which this process is the only reader. They stay there until it says how much it
     /// took ([`Call::Took`]).
     pub ahead: Vec<(Pipe, Vec<u8>)>,

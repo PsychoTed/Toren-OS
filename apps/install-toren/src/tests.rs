@@ -212,15 +212,20 @@ impl Test {
     }
 
     fn with(language: &'static str, disks: Vec<Disk>, state: State, card: Card) -> Self {
+        let computer = Computer {
+            disks: disks.len() as u8,
+            card,
+            code: "K7PQ".into(),
+            ..Computer::default()
+        };
+        Self::on(language, disks, state, computer)
+    }
+
+    fn on(language: &'static str, disks: Vec<Disk>, state: State, computer: Computer) -> Self {
         let world = World(Rc::new(RefCell::new(Inside {
             language,
             keyboard: Layout::Us,
-            computer: Computer {
-                disks: disks.len() as u8,
-                card,
-                code: "K7PQ".into(),
-                ..Computer::default()
-            },
+            computer,
             disks,
             refusal: Refusal::None,
             state,
@@ -422,7 +427,7 @@ fn beside_windows_with_a_shared_partition() {
     let toren = mib(41 * G, 61 * G);
     assert_eq!(
         (order.disk, order.table, order.area),
-        (0, 0x1234_5678, toren)
+        (0, 0x1234_5678, Some(toren))
     );
     let [Change::New { area, format, name }] = &order.changes[..] else {
         panic!("{:?}", order.changes)
@@ -460,7 +465,10 @@ fn a_disk_with_nothing_to_be_beside_is_taken_whole_only_by_a_press() {
     test.click("Install");
     let order = test.order();
     assert_eq!(order.changes, [Change::Empty]);
-    assert_eq!((order.area, order.password), (mib(1, 8 * G - 1), None));
+    assert_eq!(
+        (order.area.unwrap(), order.password),
+        (mib(1, 8 * G - 1), None)
+    );
 }
 
 #[test]
@@ -506,7 +514,7 @@ fn partitions_are_planned_by_hand() {
         name: String::new(),
     };
     assert_eq!(order.changes, [Change::Delete(3), windows]);
-    assert_eq!(order.area, mib(40 * G, 70 * G));
+    assert_eq!(order.area.unwrap(), mib(40 * G, 70 * G));
 }
 
 #[test]
@@ -614,6 +622,7 @@ fn a_cut_off_installation_is_finished() {
 fn an_installation_goes_on_in_a_new_window_and_tells_why_it_failed() {
     let state = State {
         phase: Phase::Apps,
+        only_disk: false,
         percent: 40,
         why: String::new(),
     };
@@ -622,6 +631,7 @@ fn an_installation_goes_on_in_a_new_window_and_tells_why_it_failed() {
     test.fits("works");
     test.world.0.borrow_mut().state = State {
         phase: Phase::Failed,
+        only_disk: false,
         percent: 255,
         why: "the disk is full".into(),
     };
@@ -638,6 +648,7 @@ fn an_installation_goes_on_in_a_new_window_and_tells_why_it_failed() {
 fn the_last_page_restarts_the_computer() {
     let done = State {
         phase: Phase::Done,
+        only_disk: false,
         percent: 255,
         why: "not all apps are installed".into(),
     };
@@ -676,6 +687,7 @@ fn something_moves_while_the_installer_works() {
 fn an_installer_that_ends_is_noticed() {
     let state = State {
         phase: Phase::Formats,
+        only_disk: false,
         ..State::default()
     };
     let mut test = Test::with("en", [windows()].into(), state, Card::Shielded);
@@ -701,9 +713,90 @@ fn the_window_follows_the_language_and_the_keyboard() {
 }
 
 #[test]
+fn only_the_partitions_are_changed() {
+    let mut test = Test::new("en", [windows()].into());
+    test.go_to_the_disks();
+    test.click("Only change the disk");
+    test.click("Next");
+    assert!(test.status().starts_with("Nothing is changed yet."));
+    assert!(!test.has("Toren here"));
+    let free = test
+        .rows()
+        .iter()
+        .position(|row| row.starts_with("Free"))
+        .unwrap();
+    test.click(&test.rows()[free].clone());
+    test.click("New partition");
+    test.write("5");
+    test.click("OK");
+    // Neither programs nor a password: straight to the end.
+    test.click("Next");
+    assert!(test.has("Toren is not installed."));
+    assert!(!test.has("Your files are"));
+    test.write("k7pq");
+    test.click("Change the disk");
+    let order = test.order();
+    assert_eq!((order.area, order.password), (None, None));
+    assert!(matches!(order.changes[..], [Change::New { .. }]));
+    test.world.0.borrow_mut().state = State {
+        phase: Phase::Done,
+        only_disk: true,
+        ..State::default()
+    };
+    test.wait();
+    assert!(test.has("The disk is changed") && !test.has("Toren is installed"));
+    assert!(test.has("Restart"));
+    test.world.0.borrow_mut().state = State::default();
+    test.click("To the disks");
+    assert!(test.has("Choose where on the disk Toren goes.") || test.has("Beside what is there"));
+}
+
+#[test]
 fn no_disk_is_said() {
     let test = Test::new("en", Vec::new());
     assert!(test.has("Toren found no disk"));
+}
+
+#[test]
+fn a_usb_disk_and_the_stick_have_their_own_words() {
+    for language in LANGUAGES {
+        for (stick, none, done, name) in [
+            (false, "no-disk-usb", "done-usb-hint", "usb"),
+            (true, "no-disk-stick", "done-stick-hint", "stick"),
+        ] {
+            let on = |disks: Vec<Disk>, phase| {
+                let state = State {
+                    phase,
+                    ..State::default()
+                };
+                let computer = Computer {
+                    disks: disks.len() as u8,
+                    stick,
+                    usb: true,
+                    code: "K7PQ".into(),
+                    ..Computer::default()
+                };
+                Test::on(language, disks, state, computer)
+            };
+            let mut test = on(Vec::new(), State::default().phase);
+            assert!(test.has(&toren_text(&test, none)), "{language} {name}");
+            test.fits(&format!("0-{name}"));
+            let mut test = on([blank()].into(), Phase::Done);
+            assert!(test.has(&toren_text(&test, done)), "{language} {name}");
+            test.fits(&format!("11-{name}"));
+        }
+        let computer = Computer {
+            disks: 1,
+            stick: true,
+            usb: true,
+            ..Computer::default()
+        };
+        let mut test = Test::on(language, [windows()].into(), State::default(), computer);
+        let next = toren_text(&test, "next");
+        (0..3).for_each(|_| test.click(&next));
+        assert!(test.has(&toren_text(&test, "way-whole-stick")));
+        test.fits("4-stick");
+    }
 }
 
 #[test]
@@ -781,6 +874,36 @@ fn every_page_fits_in_every_language() {
         test.wait();
         test.fits("9-check");
         assert!(test.has("K7PQ"), "{language}");
+    }
+}
+
+#[test]
+fn the_pages_of_the_disk_alone_fit_in_every_language() {
+    for language in LANGUAGES {
+        let mut test = Test::new(language, [windows(), blank()].into());
+        let next = toren_text(&test, "next");
+        (0..3).for_each(|_| test.click(&next));
+        for id in ["way-disk", "next", "empty"] {
+            let name = toren_text(&test, id);
+            test.click(&name);
+        }
+        test.fits("5-only-disk");
+        test.click(&next);
+        test.fits("9-only-disk");
+        // A window that is opened during it, or afterwards, knows what it was.
+        for (phase, name) in [
+            (Phase::Partitions, "10-only-disk"),
+            (Phase::Failed, "11-only-disk-failed"),
+            (Phase::Done, "11-only-disk"),
+        ] {
+            let state = State {
+                phase,
+                only_disk: true,
+                percent: 40,
+                why: "the disk driver does not answer".into(),
+            };
+            Test::with(language, [windows()].into(), state, Card::Shielded).fits(name);
+        }
     }
 }
 

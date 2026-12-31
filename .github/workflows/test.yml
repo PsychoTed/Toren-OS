@@ -153,10 +153,13 @@ jobs:
                 grep -q "module_path: boot():/boot/user/$module\$" <<< "$entry" \
                   || { echo "::error::$conf $title lacks $module"; exit 1; }
               done
-              [ "$flag" = "install gui-desktop" ] && continue
-              title="/${flag^} Toren OS on a USB disk"
+              case $flag in
+                install) title="/Install Toren OS on a USB disk (text)" usb="install disk=usb" ;;
+                *gui-desktop) title="/Install Toren OS on a USB disk" usb="install disk=usb gui-desktop" ;;
+                update) title="/Update Toren OS on a USB disk" usb="update disk=usb" ;;
+              esac
               entry=$(awk -v title="$title" '/^\//{ e = ($0 == title) } e' "$conf")
-              grep -q "cmdline:.* $flag disk=usb\$" <<< "$entry" \
+              grep -q "cmdline:.* $usb\$" <<< "$entry" \
                 || { echo "::error::$conf has no '$title' entry with its cmdline flags"; exit 1; }
               grep -q "module_path: boot():/boot/user/installer\$" <<< "$entry" \
                 || { echo "::error::$conf $title lacks installer"; exit 1; }

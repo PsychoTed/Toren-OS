@@ -193,7 +193,8 @@ def main(root, unsigned):
     ]
     disks = Disks(key, cert)
     names = [line for line in config.read_text().splitlines() if line.startswith("/")]
-    start_disk = str(names.index("/Start Toren OS from the disk") + 1)
+    # Down to it, and Enter: the menu takes one digit only, and it is not among the first nine.
+    start_disk = "\x1b[B" * names.index("/Start Toren OS from the disk") + "\r"
     good, bad = disks.system, disks.unsigned
     refused, one = "refused by Secure Boot", "# TOREN-SLOTS-1 a none"
     ask, nothing = "Press a number", "No Toren OS on this disk can start"
