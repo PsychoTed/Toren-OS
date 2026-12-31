@@ -73,6 +73,20 @@ comes. As before, whoever knows that a change is done also sees it.
 - All other tests of the Linux library against the server run with the counts on.
 - There are tests of their own for each part of "When access is taken away" and for what an app can find out.
 
+## What it gives
+
+Steam for Windows on the ThinkPad above, from the same disk with 5 GB, seconds after the click (one start of each, 2026-12-31):
+
+| | Before | After |
+|---|---|---|
+| First window | 412 | 188 |
+| Sign-in window drawn | 562 | 318 |
+| QR code in it | 607 | 358 |
+| Processor time of the whole virtual machine at the sign-in window | 1696 | 1028 |
+| Memory in use then | 67 % | 68 % |
+
+It costs one page for each tree in `tfs-server`, and in each program that asks much at most a few hundred KiB for the answers.
+
 ## Considered
 
 - **Keep answers for a short time**, such as a second. Simple, but wrong for that second. Programs that make a file and look for it from another process would fail now and then.
