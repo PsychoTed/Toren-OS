@@ -7,7 +7,8 @@
 //! copied, and nothing of Microsoft's is in it.
 //!
 //! What a look consists of is noted in the file too. So it is written once, and what the user changes
-//! afterwards in Wine's own settings stays until Toren's theme changes.
+//! afterwards in Wine's own settings stays until Toren's theme changes. A few settings of programs come along
+//! ([`FIRST_SETTINGS`]), and those are never written over.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -22,8 +23,8 @@ use toren_settings::Palette;
 
 /// The first line of the files that this was made for.
 const HEADER: &str = "WINE REGISTRY Version 2";
-/// To be raised when [`sections`] changes, so that it is written once more.
-const VERSION: u32 = 1;
+/// To be raised when [`sections`] or [`FIRST_SETTINGS`] changes, so that it is written once more.
+const VERSION: u32 = 2;
 const NOTE: &str = r"Software\\Toren";
 /// A larger file is left alone. Wine makes one of 30 KiB.
 pub const LONGEST: u64 = 512 << 10;
@@ -32,6 +33,18 @@ pub const LONGEST: u64 = 512 << 10;
 const TEXT: i32 = 13;
 /// Toren's own title bar has the title, so Wine's is as small as it can be.
 const CAPTION: i32 = 1;
+
+/// Settings of programs that begin with another value than the program's own: key, name and value. One that is there already is the
+/// user's, who can change them in the program.
+///
+/// Steam's "Enable GPU accelerated rendering in web views". Wine has no graphics card in Toren, so all this does there is to draw
+/// with the processor by a long way round, with 200 MB more memory, and the sign-in window stays black (DOS-335). Without it
+/// Steam's web part draws with the processor itself.
+const FIRST_SETTINGS: [(&str, &str, &str); 1] = [(
+    r"Software\\Valve\\Steam",
+    "\"GPUAccelWebViewsV3\"",
+    "dword:00000000",
+)];
 
 /// A value as the file has it, after the `=`.
 type Values = Vec<(String, String)>;
@@ -61,6 +74,11 @@ pub fn apply(registry: &str, palette: &Palette, font: &str) -> Option<String> {
     };
     for (key, values) in sections(palette, font) {
         text = with(&text, key, &values);
+    }
+    for (key, name, first) in FIRST_SETTINGS {
+        if value(&text, key, name).is_none() {
+            text = with(&text, key, &[(name.to_owned(), first.to_owned())]);
+        }
     }
     let note = [("\"Look\"".to_owned(), note)];
     Some(with(&text, NOTE, &note))
