@@ -294,6 +294,22 @@ cache and rules as FAT writing above, with these exFAT specifics:
   so file contents are checked by Toren's own read-back CRC, structures by
   `fsck.exfat`.
 
+## Making a file system
+
+`user/fat-format` makes an empty FAT32 or exFAT file system in a partition, for the installer (docs/INSTALLER.md, "Partitions") and, later, the disk manager.
+
+* **Sizes.** FAT32 from about 33 MiB to 2 TiB (from 260 MiB to 16 TiB with sectors of 4096 bytes), exFAT from 8 MiB. The clusters have the
+  sizes that Windows gives them, and begin at multiples of their size. From 1 GiB on, exFAT's table and files begin at whole MiB.
+* **Order.** Both ends of the partition are cleared first (1 MiB each), so no older file system is recognized there. The first block is
+  written last. A power cut leaves no FAT or exFAT there, or a complete one.
+* **Memory:** the buffer that the caller lends, 4 KiB or more. `hadris-fat` can make both too, but keeps the whole table in memory.
+* **Names** have at most 11 characters. FAT32's are ASCII, in capitals.
+* **exFAT's letter table** is the one in Microsoft's specification, checked by the checksum that is printed there.
+* **Tests** (`tests/format.rs`): 60 combinations of size and sector, up to 4 TB, pass `fsck.fat -n` and `fsck.exfat -n`; Toren writes and
+  reads files in them; and a cut after every single write. Not tried: Windows.
+
+NTFS and ext4 are not made. A partition for them is left empty, for Windows or Linux to format.
+
 ## Next steps
 
 1. Fuzzing the FAT and exFAT write paths; rename; a

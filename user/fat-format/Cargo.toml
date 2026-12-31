@@ -1,0 +1,10 @@
+[package]
+name = "fat-format"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Makes an empty FAT32 or exFAT file system in a partition"
+
+[dev-dependencies]
+foreign-fs = { path = "../foreign-fs" }
