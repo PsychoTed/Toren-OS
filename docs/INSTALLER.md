@@ -574,7 +574,7 @@ in the window as well.
 
 **Tests.** Host tests of the plan, the protocol and every page in four languages. `apps/check-install-toren.py` installs with mouse and keyboard from the unchanged boot entry
 beside a disk laid out by Windows, with a shared partition: not one byte changes before the button is pressed, only the new partitions and the table
-afterwards, and the disk starts alone. Not tried: a real computer, real Windows.
+afterwards, and the disk starts alone. Its ISO has a bundle of 300 MB whose app is missing, which the window has to say at the end. Not tried: a real computer, real Windows.
 
 ### On a USB disk
 
