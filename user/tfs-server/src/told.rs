@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! What clients of the trees were told and may use again, until it changes (`TREE_COUNTS`, ADR-0078).
+//! What clients of the trees were told and may use again, until it changes (`TREE_COUNTS`, ADR-0079).
 //!
 //! Each tree has a page of counts that its clients can read. TFS notes every object that changes, and the counts of those that the
 //! tree's client knows ([`Tree::knows`]) go up. Those of others do not: the client could find out what somebody else does.

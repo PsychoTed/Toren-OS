@@ -320,7 +320,7 @@ pub const TREE_WALK: u32 = 66;
 /// Empty: one step towards that all room that was given back is free. TFS keeps the room of what was removed until
 /// some more saves are done. Reply: `u8`, 1 while there is more to do.
 pub const TREE_MAKE_ROOM: u32 = 67;
-/// Empty: the tree's counts (ADR-0078). Reply: empty, and a capability to map one page read-only, the same for all clients of
+/// Empty: the tree's counts (ADR-0079). Reply: empty, and a capability to map one page read-only, the same for all clients of
 /// the tree. It holds [`COUNTS`] `u64`. The first is 0 when the counts are worth nothing any more, and goes up when all answers may
 /// have changed. That at [`count_of`] a node goes up when something about the node has: its `META`, where a link leads, or which names there
 /// are in a folder. Each goes up before anybody gets an answer that shows the change. So what the server said about a node is

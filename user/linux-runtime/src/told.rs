@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! What the file service said about nodes and names, to use again for as long as nothing has changed (ADR-0078). The
+//! What the file service said about nodes and names, to use again for as long as nothing has changed (ADR-0079). The
 //! service counts changes on a page that this program can read. An answer is worth something while the counts are as they
 //! were before the question.
 //!

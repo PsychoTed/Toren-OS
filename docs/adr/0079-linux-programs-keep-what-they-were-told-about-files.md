@@ -1,4 +1,4 @@
-# ADR-0078: Linux programs keep what they were told about files, until it changes
+# ADR-0079: Linux programs keep what they were told about files, until it changes
 
 - **Status:** Proposal
 - **Type:** File protocol, security boundary, performance

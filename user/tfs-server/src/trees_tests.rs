@@ -3039,7 +3039,7 @@ impl Many {
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
-    /// Whoever changes something, what clients keep of the answers never shows (ADR-0078).
+    /// Whoever changes something, what clients keep of the answers never shows (ADR-0079).
     #[test]
     fn kept_answers_are_as_new_ones(
         changes in prop::collection::vec(any::<(u8, u8, u8, u8, u8, u8)>(), 1..80)

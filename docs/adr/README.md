@@ -7,7 +7,7 @@ Every decision: why it was made, which alternatives existed and which drawbacks 
 - **Decided ADRs are historical documents and are not modified.** A new decision that changes an old one
   gets a new ADR with the field "Replaces: ADR-XXXX", and the old one gets only the status
   "Superseded by ADR-YYYY" (and a link). That way one can follow the entire reasoning, e.g.
-  ADR-0009 → ADR-0042 (new signature combination) → ADR-0078 (phase-out), without digging in the Git history.
+  ADR-0009 → ADR-0042 (new signature combination) → ADR-0079 (phase-out), without digging in the Git history.
 - **Clarifications without change in substance** also get a new ADR, with the field "Supplements: ADR-XXXX". The
   old one then gets only a reference in the status line ("Supplemented by ADR-YYYY"), so nobody reads it
   without the clarifications.
@@ -117,4 +117,4 @@ treats the choice of scripting language as equally sacred as the user's right of
 | [0075](0075-the-threads-of-a-core.md) | The two threads of a core: web pages and virtual machines never share a core with anything else, and all other programs share freely; the user can choose one thread per core, all programs apart, or nothing apart | Security boundary, performance | Decided |
 | [0076](0076-foreign-code-is-marked-by-toren.md) | Every Linux and Windows program is foreign, by Toren's own mark that no program can remove, and the kernel is protected against Spectre v2 from it; cores are shared as in 0075 | Security boundary, performance | Decided |
 | [0077](0077-windows-of-x11-programs.md) | An app that needs X11, such as Steam for Windows in Wine, gets Xwayland and xwayland-satellite inside the app itself, so no X server is shared between apps and Toren's window server stays as it is; Wayland stays the first choice | Architecture, compatibility | Proposal |
-| [0078](0078-linux-programs-keep-what-they-were-told-about-files.md) | Linux programs keep what the file service said about names and files, for as long as a page of counts that only the service can write shows no change; opening and every use still go to the service, and an app sees nothing of files that it has not been told about | File protocol, security boundary, performance | Proposal |
+| [0079](0079-linux-programs-keep-what-they-were-told-about-files.md) | Linux programs keep what the file service said about names and files, for as long as a page of counts that only the service can write shows no change; opening and every use still go to the service, and an app sees nothing of files that it has not been told about | File protocol, security boundary, performance | Proposal |
