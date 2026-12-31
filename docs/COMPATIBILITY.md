@@ -452,6 +452,10 @@ Programs lock themselves in with these on Linux, and Chromium does
   Toren refuses that one, see "Filters for system calls", and Chromium would end. So the zygote that they are copied from hears that there are no filters (`starters::has_no_filters`), and they have the rights of the browser, as before.
   The processes for web pages come from the other zygote, with the lock and their filters.
 * **`PR_SET_PDEATHSIG`** works, but the parent is the whole program, not the thread that started the child.
+* **The memory of another program** (`process_vm_readv`, `process_vm_writev`; `linux/src/other_memory.rs`). The one that asks gets no access: the service passes on what it wants, at most 32 KiB
+  at a time, and the library of the other one does it when it would take a signal, in the middle of a call too. So each piece costs an interruption, and a program that has stopped answers too. Who may ask is decided by the service,
+  as Linux does with Yama at level 1: for the programs that it has started, and for those that named it, or a program that it descends from, with `PR_SET_PTRACER`. A program that has locked itself in may ask only for
+  those that it has started, whatever the others say. `PR_SET_DUMPABLE` with 0 closes a program for all. Signals wait until the call is done, except `SIGKILL`. `ptrace` and `/proc/<pid>/mem` are not there.
 * **Filters for system calls** (`seccomp`, `PR_SET_SECCOMP`; `linux/src/seccomp.rs`, `bpf.rs`) work as on Linux: the program for the filter, all its answers (`SIGSYS`, errors, ending the thread
   or the process), for one thread or all (`SECCOMP_FILTER_FLAG_TSYNC`), and they stay for everything that the program starts. **The filter itself protects nothing**: it runs in the program's own process. So the first filter is accepted only as a request for
   the lock above, and answers yes when Toren has taken the capabilities away:
