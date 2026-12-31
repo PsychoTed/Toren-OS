@@ -1,3 +1,4 @@
-### The self-test `spawn_ipi` allows a processor of QEMU that stands still (DOS-336)
+### The self-test `spawn_ipi` no longer fails on a busy computer (DOS-336)
 
-- One slow start in 42 failed it on a busy runner. Now the median decides, and a thread that never runs although its core gets timer ticks still fails it.
+- It measured how long a new thread took to start, and that is long when QEMU's processors wait for their turn. Now the thread looks at what woke its
+  core: the interrupt that tells of it, or only the next timer tick. A thread that never runs still fails it.
