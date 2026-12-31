@@ -469,7 +469,7 @@ test-driver-vm-wifi-panel:
 # The same network, joined in the installer's window (docs/INSTALLER.md, "The window"), and by the Toren that it installs.
 test-driver-vm-wifi-install:
 	@test -f "$(DRIVER_VM_LINUX)" && test -f "$(DRIVER_VM_RAMDISK)" || { echo "Set DRIVER_VM_LINUX and DRIVER_VM_RAMDISK (tools/driver-vm/README.md)." >&2; exit 2; }
-	$(MAKE) iso ARCH=x86_64 USER_FEATURES=gui-control-server/test-menu-trace
+	$(MAKE) iso ARCH=x86_64 LINUX_APPS= USER_FEATURES=gui-control-server/test-menu-trace APP_FEATURES=install-toren/test-trace
 	python3 -I tests/driver_vm_wifi_install.py build/iso_root "$(DRIVER_VM_LINUX)" "$(DRIVER_VM_RAMDISK)" \
 	    build/test-virtual-guest/wifi-install $(SCREENSHOTS)
 
