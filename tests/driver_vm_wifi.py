@@ -40,7 +40,8 @@ def main():
 
     def text():
         data = log.read_bytes() if log.exists() else b""
-        return re.sub(rb"\x1b\[[0-9;]*m", b"", data).replace(b"\r", b"")
+        # A colour of which only a part is written yet does not count (DOS-337): it would move the places of what comes after it.
+        return re.sub(rb"\x1b(\[[0-9;]*m|(\[[0-9;]*)?\Z)", b"", data).replace(b"\r", b"")
 
     def wait_for(what, start, seconds):
         deadline = time.monotonic() + seconds
