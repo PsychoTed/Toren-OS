@@ -2495,6 +2495,10 @@ while read -r name _; do
         # show the end of the serial console and QEMU's own log (resets with
         # register dump, guest errors), so the failure can be understood
         # straight from the CI log. Artifacts can't always be downloaded.
+        # What a self-test that failed said of it: `TEST: <its id> ...`.
+        sed -n 's/^TEST: selftest \([a-z0-9_]*\) fail.*/\1/p' "$OUT/$name.log" | sort -u | while read -r id; do
+            grep -a "^TEST: $id " "$OUT/$name.log" | tail -5 | sed 's/^/      /'
+        done
         # An unexpected exception in the kernel: show the registers (`exception_regs`).
         grep -a '^TEST: exception_regs' "$OUT/$name.log" | sed 's/^/      /'
         case $verdict in
