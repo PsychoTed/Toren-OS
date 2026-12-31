@@ -126,12 +126,12 @@ fn install_all(files: &mut Service<Pool>, bytes: &[u8]) -> Result<()> {
         language: "",
     };
     let mut result = Ok(());
-    window::phase(Phase::Apps, 0);
-    let count = bundle.apps().count().max(1);
-    for (at, id) in bundle.apps().enumerate() {
-        window::phase(Phase::Apps, (at * 100 / count) as u8);
+    // Not known before the first percent: a large app's list of files is read and checked first.
+    window::phase(Phase::Apps, 255);
+    // One of them can take minutes, so what counts is how much of the bundle is done.
+    let mut shown = Shown::of(bytes.len() as u64);
+    for id in bundle.apps() {
         say!("installer: installing {id}, which comes with Toren\n");
-        let mut shown = Shown::default();
         let installed = packages.install(id, &mut |progress| shown.show(progress));
         result = result.and(installed.map(drop));
     }
@@ -143,21 +143,39 @@ fn install_all(files: &mut Service<Pool>, bytes: &[u8]) -> Result<()> {
     result
 }
 
-/// A line for each quarter.
+/// How far it is: a line for each quarter of a part, and the percent of everything in the window.
 #[derive(Default)]
 struct Shown {
+    /// The whole bundle, and the parts of it before this one.
+    total: u64,
+    before: u64,
+    percent: u8,
     bytes: u64,
     quarters: u64,
 }
 
 impl Shown {
+    fn of(total: u64) -> Self {
+        Self {
+            total,
+            ..Self::default()
+        }
+    }
+
     fn show(&mut self, progress: Progress<'_>) {
         match progress {
             Progress::Begins { name, bytes } => {
+                self.before = self.before.saturating_add(self.bytes);
                 (self.bytes, self.quarters) = (bytes, 0);
                 say!("installer:   {name}, {} MB\n", bytes.div_ceil(MB));
             }
             Progress::Done(bytes) => {
+                let done = self.before.saturating_add(bytes).saturating_mul(100);
+                let percent = (done / self.total.max(1)).min(99) as u8;
+                if percent > self.percent {
+                    self.percent = percent;
+                    window::phase(Phase::Apps, percent);
+                }
                 let quarters = bytes.saturating_mul(4) / self.bytes.max(1);
                 if quarters > self.quarters {
                     self.quarters = quarters;

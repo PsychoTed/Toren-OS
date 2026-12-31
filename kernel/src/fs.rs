@@ -1140,19 +1140,22 @@ pub fn install_driven(typed: &str, console: Option<TryArc<Terminal>>, drive: Opt
 }
 
 /// The installer behind the window `setup` (docs/INSTALLER.md, "The window"), with the endpoint that the window asks it
-/// on in place of a console. The same capabilities otherwise, and only in the boot that installs.
+/// on in place of a console, and `power` for its button "Restart". The same capabilities otherwise, and only in the boot
+/// that installs.
 pub fn install_for_window(requests: Grant) -> Result<Arc<Process>, Error> {
     if !install_boot() || update_boot() {
         return Err(Error::NotInstalled);
     }
-    start_installer(module(INSTALLER)?, "", Some(requests))
+    let power = crate::power::PowerCap::create().ok_or(Error::NoMemory)?;
+    let power = Grant { name: crate::power::CAP, object: Object::Power(power), rights: rights::SEND, under: None, flags: 0 };
+    start_installer(module(INSTALLER)?, "", [requests, power])
 }
 
 /// The installer that runs: one at a time, since two would write on the same disk.
 static INSTALLS: Mutex<Option<Weak<Process>>> = Mutex::new(None);
 
-/// `with`: the console or the window's endpoint.
-fn start_installer(installer: &'static crate::limine::Module, typed: &str, with: Option<Grant>) -> Result<Arc<Process>, Error> {
+/// `with`: the console, or the window's endpoint and `power`.
+fn start_installer<'a>(installer: &'static crate::limine::Module, typed: &str, with: impl IntoIterator<Item = Grant<'a>>) -> Result<Arc<Process>, Error> {
     let mut runs = INSTALLS.lock();
     if runs.as_ref().and_then(Weak::upgrade).is_some_and(|other| other.status().is_none()) {
         return Err(Error::Busy);
@@ -1185,7 +1188,7 @@ fn start_installer(installer: &'static crate::limine::Module, typed: &str, with:
     };
     let args = alloc::format!("{mode}{disk}argon2-kib={budget} lang={lang} keymap={keymap} {card}{code} {typed}");
     let mut grants = alloc::vec::Vec::new();
-    grants.try_reserve_exact(INSTALL_CAPS.len() + 1).map_err(|_| Error::NoMemory)?;
+    grants.try_reserve_exact(INSTALL_CAPS.len() + 2).map_err(|_| Error::NoMemory)?;
     grants.extend(with);
     for (block, name) in INSTALL_DISKS.lock().iter().cloned().zip(INSTALL_CAPS) {
         grants.push(Grant { name, object: Object::Endpoint(block), rights: rights::SEND | rights::GRANT, under: None, flags: 0 });

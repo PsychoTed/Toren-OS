@@ -95,6 +95,7 @@ fn requests_there_and_back() {
             code: "K7PQ".into(),
         },
         Request::State,
+        Request::Restart,
     ] {
         let bytes = request.encode().unwrap();
         assert_eq!(Request::decode(&bytes), Ok(request));
