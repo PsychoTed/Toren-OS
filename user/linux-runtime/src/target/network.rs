@@ -4,12 +4,16 @@
 //! A socket is a capability of this process, so what goes through it does not pass the programs' service.
 //! The `net` capability says whom the program may reach; the network service checks that, not this file.
 
+use super::{PAGE, SOCKET_STATES};
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::mem::ManuallyDrop;
+use core::sync::atomic::AtomicU64;
 use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE, Packet, header};
-use libtoren::{Deadline, Endpoint, Handle, Message, Notification, OwnedHandle, flags, rights};
+use libtoren::{
+    Deadline, Endpoint, Handle, Message, Notification, OwnedHandle, flags, rights, window,
+};
 use protocol as np;
 use toren_linux::{Interface, NetError, NetSocket, NetState, Network, Phase, Remote, Transport};
 
@@ -23,6 +27,55 @@ pub const NETWORK: u64 = 1 << 62;
 /// The most data beside an address.
 const DATAGRAM: usize = np::DATA_MAX - np::REMOTE_BYTES;
 
+/// So many sockets of a process have their state in memory. For the others it is asked for.
+const STATES: usize = 128;
+const _: () = assert!(SOCKET_STATES + STATES as u64 * PAGE <= super::FONT);
+/// So many questions about a socket before that: many are done sooner.
+const FEW: u8 = 8;
+
+/// The state of a socket, which the network service keeps in memory for this process (`LEND_STATE`).
+struct Lent(usize);
+
+impl Lent {
+    fn new(memory: &OwnedHandle, place: usize) -> Option<Lent> {
+        let lent = Lent(place);
+        // SAFETY: the page is reserved for this place, and nobody has it.
+        let mapped =
+            unsafe { libtoren::mem_map_object_part(memory.handle(), lent.address(), false, 0, 1) };
+        match mapped {
+            Ok(()) => Some(lent),
+            Err(_) => {
+                // Nothing is there.
+                core::mem::forget(lent);
+                None
+            }
+        }
+    }
+
+    fn address(&self) -> u64 {
+        window(SOCKET_STATES) + self.0 as u64 * PAGE
+    }
+
+    fn read(&self) -> Option<np::SocketState> {
+        // SAFETY: mapped by `new` until this is dropped. The service writes there, whole words at a time. If it takes the memory
+        // back there are zeros.
+        np::read_state(unsafe { &*(self.address() as *const [AtomicU64; np::STATE_WORDS]) })
+    }
+}
+
+impl Drop for Lent {
+    fn drop(&mut self) {
+        // SAFETY: mapped by `new`, and there are no references. A copy of the process does not drop those that it has not.
+        let _ = unsafe { libtoren::mem_unmap(self.address(), PAGE) };
+    }
+}
+
+enum State {
+    /// Asked for so many times.
+    Asked(u8),
+    Lent(Lent),
+}
+
 struct Socket {
     door: OwnedHandle,
     transport: Transport,
@@ -31,6 +84,7 @@ struct Socket {
     holds: u32,
     /// The state when it was last asked for, and [`Net::news`] then.
     seen: Option<(u64, NetState)>,
+    state: State,
 }
 
 pub struct Net {
@@ -156,6 +210,7 @@ impl Net {
                     is_watched: false,
                     holds,
                     seen: None,
+                    state: State::Asked(0),
                 };
                 self.sockets.insert(*id, socket);
             }
@@ -185,7 +240,14 @@ impl Net {
 
     /// Whether a socket is not as it was with these counts.
     pub fn has_changed(&mut self, id: NetSocket, changes: [u32; 2]) -> bool {
-        let known = self.sockets.get(&id).and_then(|socket| socket.seen);
+        let known = self.sockets.get(&id).and_then(|socket| match socket {
+            // That costs as little.
+            Socket {
+                state: State::Lent(_),
+                ..
+            } => None,
+            socket => socket.seen,
+        });
         let state = match known {
             Some((news, state)) if news == self.news => state,
             _ => self.state(id),
@@ -254,6 +316,7 @@ impl Net {
             is_watched: false,
             holds: 1,
             seen: None,
+            state: State::Asked(0),
         };
         self.sockets.insert(id, socket);
         self.watch(id).inspect_err(|_| self.release(id))?;
@@ -265,22 +328,53 @@ impl Net {
         Ok(socket.transport)
     }
 
+    /// The state from memory, if the service has it there.
+    fn lent(&mut self, id: NetSocket) -> Option<NetState> {
+        let socket = self.sockets.get_mut(&id)?;
+        match &mut socket.state {
+            State::Lent(lent) => return lent.read().map(net_state),
+            // Not again after it did not work.
+            State::Asked(times) if *times > FEW => return None,
+            State::Asked(times) => *times += 1,
+        }
+        if !matches!(socket.state, State::Asked(times) if times > FEW) {
+            return None;
+        }
+        let door = socket.door.handle();
+        let (_, memory) = self.call(door, np::LEND_STATE, [&[]; 2], None).ok()?;
+        let taken = |place: &usize| {
+            let is_it = |socket: &Socket| matches!(&socket.state, State::Lent(l) if l.0 == *place);
+            self.sockets.values().any(is_it)
+        };
+        let place = (0..STATES).find(|place| !taken(place))?;
+        let lent = Lent::new(&memory?, place)?;
+        let state = lent.read().map(net_state);
+        self.sockets.get_mut(&id)?.state = State::Lent(lent);
+        state
+    }
+
     fn look(&mut self, id: NetSocket) -> Result<NetState, NetError> {
+        if let Some(state) = self.lent(id) {
+            return Ok(state);
+        }
         let state = np::SocketState::decode(self.ask(id, np::STATE, [&[]; 2])?);
-        let state = state.ok_or(NetError::Offline)?;
-        Ok(NetState {
-            phase: match state.state {
-                np::UNCONNECTED => Phase::Unconnected,
-                np::CONNECTING => Phase::Connecting,
-                np::CONNECTED => Phase::Connected,
-                np::LISTENING => Phase::Listening,
-                _ => Phase::Ended((state.reason != 0).then(|| error(state.reason))),
-            },
-            can_receive: state.can & np::CAN_READ != 0,
-            can_send: state.can & np::CAN_WRITE != 0,
-            waiting: state.waiting,
-            changes: [state.came, state.went],
-        })
+        state.map(net_state).ok_or(NetError::Offline)
+    }
+}
+
+fn net_state(state: np::SocketState) -> NetState {
+    NetState {
+        phase: match state.state {
+            np::UNCONNECTED => Phase::Unconnected,
+            np::CONNECTING => Phase::Connecting,
+            np::CONNECTED => Phase::Connected,
+            np::LISTENING => Phase::Listening,
+            _ => Phase::Ended((state.reason != 0).then(|| error(state.reason))),
+        },
+        can_receive: state.can & np::CAN_READ != 0,
+        can_send: state.can & np::CAN_WRITE != 0,
+        waiting: state.waiting,
+        changes: [state.came, state.went],
     }
 }
 

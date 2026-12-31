@@ -4,6 +4,7 @@
 //! share a socket have a door each (`SHARE`), so that what one of them leaves behind goes when it ends.
 
 use crate::loopback::{ENDS, Loopback, is_loopback};
+use crate::pages::Page;
 use crate::protocol as np;
 use crate::server::{CLIENT, answer, fail, random};
 use crate::stack::{Socket, Stack};
@@ -16,7 +17,7 @@ use libtoren::{Endpoint, Error, Message, Notification, OwnedHandle, ReplyToken, 
 /// server's; the doors share the others.
 const FIRST_BIT: u32 = 3;
 /// All of them: more than one for a socket that is shared.
-const DOORS: usize = SOCKETS + ENDS + 64;
+pub const DOORS: usize = SOCKETS + ENDS + 64;
 /// Those of one program, with the ones that it started.
 const PROGRAM_DOORS: usize = 384;
 /// Calls through one door before the next one gets its turn.
@@ -41,6 +42,8 @@ struct Door {
     /// The badge of the program that opened it.
     owner: u64,
     watchers: Vec<(OwnedHandle, u64)>,
+    /// Where the holder reads the state (`LEND_STATE`).
+    page: Option<Page>,
 }
 
 pub struct Doors {
@@ -138,7 +141,7 @@ impl Doors {
                 _ => return Err(np::ERR_OFFLINE),
             };
             let (door, sender) = door(id, Some(place), owner, wake).map_err(|_| np::ERR_BUSY)?;
-            match (place, stack) {
+            match (place, &mut stack) {
                 (Place::Here(id), _) => self.here.take(id),
                 (Place::Link(socket), Some(stack)) => stack.take(socket),
                 _ => {}
@@ -146,9 +149,37 @@ impl Doors {
             self.doors[id] = Some(door);
             Ok(sender)
         });
+        self.say_states(stack);
         match accepted {
             Ok(sender) => answer(CLIENT, token, &[], &[sender]),
             Err(code) => fail(CLIENT, token, code),
+        }
+    }
+
+    /// Write what has changed in the pages of the sockets. Before anybody can know of it in another way: before a call is
+    /// answered, and before a holder is woken.
+    pub fn say_states(&mut self, mut stack: Option<&mut Stack>) {
+        for door in self.doors.iter_mut().flatten() {
+            if let Some(page) = &mut door.page {
+                let stack = stack.as_deref_mut();
+                page.say(state(door.socket, &mut self.here, stack).ok());
+            }
+        }
+    }
+
+    /// Answers `LEND_STATE` for the door `id`.
+    fn lend_state(&mut self, id: usize, stack: Option<&mut Stack>, token: ReplyToken) {
+        let Some(door) = &mut self.doors[id] else {
+            return;
+        };
+        if door.page.is_none() {
+            door.page = Page::new(id).ok();
+        }
+        let lent = door.page.as_ref().map(Page::share);
+        self.say_states(stack);
+        match lent {
+            Some(Ok(page)) => answer(CLIENT, token, &[], &[page]),
+            _ => fail(CLIENT, token, np::ERR_BUSY),
         }
     }
 
@@ -157,9 +188,13 @@ impl Doors {
         for door in self.doors.iter_mut().flatten() {
             if matches!(door.socket, Some(Place::Link(_))) {
                 door.socket = None;
-                door.ring();
             }
         }
+        self.say_states(None);
+        let doors = self.doors.iter_mut().flatten();
+        doors
+            .filter(|door| door.socket.is_none())
+            .for_each(Door::ring);
     }
 
     /// Tells the holders of `socket` that there is something new.
@@ -174,6 +209,18 @@ impl Doors {
             .for_each(Door::ring);
     }
 
+    /// Tells the holders of the sockets of programs to themselves that there is something new.
+    fn ring_here(&mut self, stack: Option<&mut Stack>) {
+        let mut next = self.here.changed();
+        if next.is_some() {
+            self.say_states(stack);
+        }
+        while let Some(end) = next {
+            self.ring_at(Place::Here(end));
+            next = self.here.changed();
+        }
+    }
+
     /// Answers the calls through the doors in `ready`, bits of the service's notification.
     /// Returns those with more calls.
     pub fn serve(
@@ -186,9 +233,7 @@ impl Doors {
         let mut more = 0;
         for id in (0..DOORS).filter(|id| ready & bit(*id) != 0) {
             for turn in 0..=TURN {
-                while let Some(end) = self.here.changed() {
-                    self.ring_at(Place::Here(end));
-                }
+                self.ring_here(stack.as_deref_mut());
                 let watchers = self.doors.iter().flatten();
                 let watchers = watchers.map(|door| door.watchers.len()).sum::<usize>();
                 let Some(door) = &mut self.doors[id] else {
@@ -219,6 +264,10 @@ impl Doors {
                 let (socket, owner) = (door.socket, door.owner);
                 if is_plain(&message, np::SHARE) {
                     self.share(socket, owner, wake, token);
+                    continue;
+                }
+                if is_plain(&message, np::LEND_STATE) {
+                    self.lend_state(id, stack.as_deref_mut(), token);
                     continue;
                 }
                 if is_plain(&message, np::ACCEPT) {
@@ -266,12 +315,11 @@ impl Doors {
                         self.here.release_place(there, stack.as_deref_mut(), now);
                     }
                 }
+                self.say_states(stack.as_deref_mut());
                 reply(&mut self.output, token, result);
             }
         }
-        while let Some(end) = self.here.changed() {
-            self.ring_at(Place::Here(end));
-        }
+        self.ring_here(stack);
         Ok(more)
     }
 }
@@ -318,6 +366,7 @@ fn door(
         socket,
         owner,
         watchers: Vec::new(),
+        page: None,
     };
     Ok((door, sender))
 }
@@ -350,6 +399,31 @@ fn goes_out(message: &Message<'_>) -> bool {
             _ => false,
         })
 }
+
+/// What the holders of a socket are told of it.
+fn state(
+    socket: Option<Place>,
+    here: &mut Loopback,
+    stack: Option<&mut Stack>,
+) -> Result<np::SocketState, u32> {
+    match (socket, stack) {
+        (Some(Place::Here(end)), _) => here.state(end),
+        (Some(Place::Link(socket)), Some(stack)) => stack.state(socket),
+        (Some(Place::Link(_)), None) | (None, _) => Ok(GONE),
+    }
+}
+
+/// The state of a socket whose link is gone.
+const GONE: np::SocketState = np::SocketState {
+    state: np::ENDED,
+    reason: np::ERR_OFFLINE,
+    can: np::CAN_READ | np::CAN_WRITE,
+    waiting: 0,
+    room: 0,
+    // Nobody counts that far.
+    came: u32::MAX,
+    went: u32::MAX,
+};
 
 /// What a call is for.
 enum At<'a> {
@@ -395,17 +469,8 @@ fn call(
         return Err(np::ERR_MALFORMED);
     }
     let Some(place) = place else {
-        let ended = np::SocketState {
-            state: np::ENDED,
-            reason: np::ERR_OFFLINE,
-            can: np::CAN_READ | np::CAN_WRITE,
-            // Nobody counts that far.
-            came: u32::MAX,
-            went: u32::MAX,
-            ..Default::default()
-        };
         return match (packet.op, payload) {
-            (np::STATE, []) => put(&ended.encode()),
+            (np::STATE, []) => put(&GONE.encode()),
             _ => Err(np::ERR_OFFLINE),
         };
     };
