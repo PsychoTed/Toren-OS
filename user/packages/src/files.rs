@@ -4,11 +4,15 @@
 use crate::disk::{BROKEN, Files, Folder, put};
 use crate::protocol::{self, FAILURE};
 use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE};
-use libtoren::{Deadline, Endpoint, Message, OwnedHandle, clock_get};
+use libtoren::{Deadline, Endpoint, Message, Notification, OwnedHandle, clock_get};
 use toren_packages::{Error, Result};
 
 /// Saving can take a while on a slow disk.
 const PATIENCE: u64 = 120_000_000_000;
+/// How long the folder may be taken before somebody else is changing the apps.
+const TAKEN: u64 = 3_000_000_000;
+/// Between two questions whether it still is.
+const AGAIN: u64 = 20_000_000;
 
 /// The endpoint for the folder.
 pub struct Service {
@@ -36,15 +40,38 @@ pub fn open(files: Endpoint) -> Result<Folder<Service>> {
         Ok(_) | Err(Error::Disk(protocol::ERR_EXISTS)) => {}
         Err(error) => return Err(error),
     }
-    let end = put(&mut buffer, &[APPS])?;
-    let (answer, own) = ask(files, protocol::TREE, &mut buffer, end)?;
-    let root = u64::from_le_bytes(*answer.first_chunk().ok_or(BROKEN)?);
-    let own = own.ok_or(BROKEN)?;
+    // The file service hears on a thread of its own that this program's last endpoint is gone, so the folder can still be
+    // taken by that one.
+    let until = now()?.saturating_add(TAKEN);
+    let (root, own) = loop {
+        let end = put(&mut buffer, &[APPS])?;
+        match ask(files, protocol::TREE, &mut buffer, end) {
+            Ok((answer, own)) => {
+                let root = u64::from_le_bytes(*answer.first_chunk().ok_or(BROKEN)?);
+                break (root, own.ok_or(BROKEN)?);
+            }
+            Err(Error::Disk(protocol::ERR_BUSY)) if now()? < until => pause(AGAIN)?,
+            Err(error) => return Err(error),
+        }
+    };
     let service = Service {
         endpoint: Endpoint(own.handle()),
         _own: Some(own),
     };
     Ok(Folder::new(service, root))
+}
+
+fn now() -> Result<u64> {
+    clock_get().map_err(|_| BROKEN)
+}
+
+fn pause(time: u64) -> Result<()> {
+    let nobody = Notification::create().map_err(|_| BROKEN)?;
+    let until = Deadline::At(now()?.saturating_add(time));
+    match Notification(nobody.handle()).wait(until) {
+        Ok(_) | Err(libtoren::Error::TimedOut) => Ok(()),
+        Err(_) => Err(BROKEN),
+    }
 }
 
 impl Files for Service {
@@ -68,8 +95,7 @@ fn ask(
     let size = protocol::encode(buffer, op, end - HEADER_SIZE).map_err(|_| BROKEN)?;
     let mut message = Message::new(buffer).map_err(|_| BROKEN)?;
     message.set_len(size).map_err(|_| BROKEN)?;
-    let now = clock_get().map_err(|_| BROKEN)?;
-    let deadline = Deadline::At(now.saturating_add(PATIENCE));
+    let deadline = Deadline::At(now()?.saturating_add(PATIENCE));
     let sent = service.call(&mut message, deadline);
     sent.map_err(|_| BROKEN)?;
     let own = message.caps().map(OwnedHandle::from_received).last();
