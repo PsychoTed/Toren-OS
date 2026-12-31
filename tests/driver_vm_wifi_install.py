@@ -58,10 +58,10 @@ def main():
     slot = f"{disk}@@{gpt_disk.partition(disk, window['SLOT_A'])[0] * 512}"
     for file, name in ((linux, "driver-vm-linux"), (ramdisk, "driver-vm-ramdisk")):
         subprocess.run(["mcopy", "-o", "-i", slot, file, f"::/boot/user/{name}"], check=True, env={**os.environ, "MTOOLS_SKIP_CHECK": "1"})
-    qemu = ["qemu-system-x86_64", "-M", "q35", "-cpu", CPU, "-m", "1G", "-smp", "2"]
+    qemu = ["qemu-system-x86_64", "-M", "q35", "-cpu", CPU, "-m", window["MEMORY"], "-smp", "2"]
     with beside.Machine(work, "disk", qemu, window["virtio"](disk) + ["-device", "VGA"]) as pc:
         pc.unlock()
-        pc.type("session --desktop gui-control-server")
+        pc.type(window["DESKTOP"])
         pc.wait(rb"gui-wifi: \d+ \d+ Joined ", 90)
         log += pc.text()
     print("ok: the installed Toren joins the network by itself", flush=True)

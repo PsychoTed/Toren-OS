@@ -49,6 +49,8 @@ SIZE = 3
 # desktop waited for the window, from four times the bundle's size in free memory on.
 BUNDLE = 300 << 20
 MEMORY = "2G"
+# QEMU presses the keys of a US keyboard, and the installed Toren has the Swedish one, where "-" is on the key of "/".
+DESKTOP = "session --desktop gui-control-server".replace("-", "/")
 NO_APPS = "not all apps that come with Toren are installed"
 # The free places of the table, in the order in which they are used.
 SHARED, ESP, TOREN, SLOT_A, SLOT_B = 4, 6, 7, 8, 9
@@ -288,7 +290,7 @@ def check(iso, pictures=None):
                 pc.wait(rb"\n" + value + rb"\n")
                 pc.wait(PROMPT)
             print("ok: the disk starts alone, and has the language, the keyboard and the time zone", flush=True)
-            pc.type("session --desktop gui-control-server")
+            pc.type(DESKTOP)
             is_asked_for(pc)
 
 
