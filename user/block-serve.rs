@@ -48,11 +48,12 @@ use crate::boot_slots::{
 use crate::disk_protocol::{SLOT_FAT, SLOT_FOREIGN, SLOT_MAIN, SLOT_SYSTEM};
 use crate::gpt::{self, Kind, Layout, Table};
 use crate::protocol::{
-    self, BEGIN, BLOCK, CONF_GET, CONF_SET, DISCARD, ERASE, ERR_BUSY, ERR_DENIED, ERR_IO,
-    ERR_MALFORMED, ERR_NO_VOLUME, ERR_RANGE, ERR_READ_ONLY, FAILURE, FLAG_AUTO_FORMAT, FLAG_FLUSH,
-    FLAG_READ_ONLY, FLUSH, LABEL, MOUNTED, OFFER, OK, OPEN, PART_ESP, PART_OLD_ESP, PART_SLOT_A,
-    PART_SLOT_B, PART_TOREN, PLACE, READ, SPACE, START, TABLE, UPDATE_CONVERT, UPDATE_NONE,
-    UPDATE_REPAIR, UPDATE_SLOTS, WINDOW_BYTES, WRITE,
+    self, BEGIN, BLOCK, CONF_GET, CONF_SET, CREATE, DATA_BASIC, DATA_LINUX, DELETE, DISCARD, EMPTY,
+    ERASE, ERR_BUSY, ERR_DENIED, ERR_IO, ERR_MALFORMED, ERR_NO_VOLUME, ERR_RANGE, ERR_READ_ONLY,
+    FAILURE, FLAG_AUTO_FORMAT, FLAG_FLUSH, FLAG_READ_ONLY, FLUSH, FREE, LABEL, MEND, MOUNTED,
+    OFFER, OK, OPEN, PART_DATA, PART_ESP, PART_OLD_ESP, PART_SLOT_A, PART_SLOT_B, PART_TOREN,
+    PLACE, READ, SPACE, START, TABLE, UPDATE_CONVERT, UPDATE_NONE, UPDATE_REPAIR, UPDATE_SLOTS,
+    WINDOW_BYTES, WRITE,
 };
 use crate::target::report;
 use crate::volume_label;
@@ -846,10 +847,10 @@ fn serve_loop(
                 let _ = handle.close();
             }
         }
-        // Every request payload is at most 16 bytes: copy it out, which frees `request`.
+        // Every request payload is at most 24 bytes: copy it out, which frees `request`.
         let decoded = match protocol::decode(message.bytes()) {
-            Ok(packet) if packet.payload.len() <= 16 => {
-                let mut payload = [0u8; 16];
+            Ok(packet) if packet.payload.len() <= 24 => {
+                let mut payload = [0u8; 24];
                 payload[..packet.payload.len()].copy_from_slice(packet.payload);
                 Some((packet.op, payload, packet.payload.len()))
             }
@@ -932,7 +933,15 @@ fn serve_loop(
                         let prepared = prepare(disk, state, request, name);
                         let _ = device(state, prepared, name);
                     }
-                    open(disk, state, window.take(), &payload[..len], out)
+                    open(
+                        disk,
+                        state,
+                        window.take(),
+                        &payload[..len],
+                        request,
+                        out,
+                        name,
+                    )
                 }
                 Some((LABEL, payload, 4)) if window.is_none() => {
                     label(disk, state, &payload, request, out, name)
@@ -948,7 +957,12 @@ fn serve_loop(
                 }
                 Some((SPACE, _, 0)) if window.is_none() => space(disk, state, request, out, name),
                 Some((PLACE, payload, 16)) if window.is_none() => {
-                    place(disk, state, &payload, request, name)
+                    place(disk, state, &payload[..16], request, name)
+                }
+                Some((op @ (FREE | CREATE | DELETE | EMPTY | MEND), payload, len))
+                    if window.is_none() =>
+                {
+                    partitions(disk, state, op, &payload[..len], request, out, name)
                 }
                 Some((MOUNTED, _, 0)) if window.is_none() => {
                     if !state.open || state.mode != Mode::Serve {
@@ -998,7 +1012,9 @@ fn open(
     state: &mut State,
     window: Option<Handle>,
     payload: &[u8],
+    scratch: &mut [u8; MAX_MESSAGE],
     out: &mut [u8],
+    name: &str,
 ) -> Result<usize, u32> {
     let window = window.ok_or(ERR_MALFORMED)?;
     if state.mode != Mode::Serve {
@@ -1007,6 +1023,9 @@ fn open(
         let update = state.mode == Mode::Update;
         let chosen = match (state.layout, u32_at(payload, 0), payload.len()) {
             _ if state.failed => Err(ERR_IO),
+            (_, Some(PART_DATA), 12) if !update => {
+                data_partition(disk, state, payload, scratch, name).map(|range| (range, false))
+            }
             (None, _, _) if update => Err(ERR_NO_VOLUME),
             (None, _, _) => Err(ERR_DENIED),
             (Some(l), Some(PART_ESP), 4) => Ok((l.esp, false)),
@@ -1073,6 +1092,213 @@ fn open(
     out[8..12].copy_from_slice(&(BLOCK as u32).to_le_bytes());
     out[12..16].copy_from_slice(&flags.to_le_bytes());
     Ok(16)
+}
+
+/// `PART_DATA`: where the partition is that gets a new file system. Nothing but one that is for people's
+/// files, in the table that the person was shown.
+fn data_partition(
+    disk: &mut impl Device,
+    state: &mut State,
+    payload: &[u8],
+    scratch: &mut [u8; MAX_MESSAGE],
+    name: &str,
+) -> Result<gpt::Range, u32> {
+    let (Some(number), Some(crc)) = (u32_at(payload, 4), u32_at(payload, 8)) else {
+        return Err(ERR_MALFORMED);
+    };
+    changeable(disk, state, Some(crc))?;
+    let table = state.table;
+    let mut found = None;
+    let listed = gpt::entries(&mut Raw(disk), &table, 0, scratch, |e| {
+        if e.slot + 1 == number && e.kind == gpt::MS_BASIC_DATA {
+            found = Some((e.first, e.last));
+        }
+        e.slot + 1 < number
+    });
+    device(state, listed, name)?;
+    found.ok_or(ERR_NO_VOLUME)
+}
+
+/// Whether the installer may change the disk's table: an intact GPT, and still the one with the checksum
+/// `crc`.
+fn changeable(disk: &impl Device, state: &State, crc: Option<u32>) -> Result<(), u32> {
+    installing(disk, state)?;
+    if state.table.kind != Kind::Gpt || state.table.status != 0 {
+        return Err(ERR_DENIED);
+    }
+    match crc {
+        Some(crc) if crc != state.table.crc => Err(ERR_RANGE),
+        _ => Ok(()),
+    }
+}
+
+/// `FREE`, `CREATE`, `DELETE`, `EMPTY` and `MEND` (`block-protocol.rs`): single partitions, that a person asked for.
+#[inline(never)]
+fn partitions(
+    disk: &mut impl Device,
+    state: &mut State,
+    op: u32,
+    payload: &[u8],
+    scratch: &mut [u8; MAX_MESSAGE],
+    out: &mut [u8],
+    name: &str,
+) -> Result<usize, u32> {
+    installing(disk, state)?;
+    let out = out.get_mut(..20).ok_or(ERR_MALFORMED)?;
+    let table = state.table;
+    if op == FREE {
+        let (Some(wanted), 4) = (u32_at(payload, 0), payload.len()) else {
+            return Err(ERR_MALFORMED);
+        };
+        changeable(disk, state, None)?;
+        out[..4].copy_from_slice(&table.crc.to_le_bytes());
+        let (mut n, mut len) = (0, 4);
+        let listed = gpt::free(&mut Raw(disk), &table, scratch, |(first, last)| {
+            if n == wanted {
+                out[4..12].copy_from_slice(&first.to_le_bytes());
+                out[12..20].copy_from_slice(&last.to_le_bytes());
+                len = 20;
+            }
+            n += 1;
+        });
+        device(state, listed, name)?;
+        return Ok(len);
+    }
+    // What an installation had begun is not valid any more.
+    (state.layout, state.beside, state.open) = (None, None, false);
+    let mut number = 0;
+    let done = match (op, payload.len()) {
+        (CREATE, 24) => {
+            let (Some(crc), Some(first), Some(last), Some(kind)) = (
+                u32_at(payload, 0),
+                u64_at(payload, 4),
+                u64_at(payload, 12),
+                u32_at(payload, 20),
+            ) else {
+                return Err(ERR_MALFORMED);
+            };
+            changeable(disk, state, Some(crc))?;
+            let (kind, called) = match kind {
+                DATA_BASIC => (gpt::MS_BASIC_DATA, "Basic data partition"),
+                DATA_LINUX => (gpt::LINUX_FS, "Linux filesystem"),
+                _ => return Err(ERR_MALFORMED),
+            };
+            let mut inside = false;
+            let listed = gpt::free(&mut Raw(disk), &table, scratch, |space| {
+                inside |= space.0 <= first && first <= last && last <= space.1;
+            });
+            device(state, listed, name)?;
+            if !inside {
+                return Err(ERR_RANGE);
+            }
+            report(format_args!(
+                "{name}: install: a new partition in sectors {first} to {last}\n"
+            ));
+            let new = gpt::NewEntry {
+                kind,
+                guid: random_guid(),
+                first,
+                last,
+                name: called,
+            };
+            clear_ends(disk, first, last)
+                .and_then(|()| flush(disk))
+                .and_then(|()| change_table(disk, &table, &gpt::Edit::Create(new), scratch))
+                .map(|slot| number = slot + 1)
+        }
+        (DELETE, 8) => {
+            let (Some(crc), Some(wanted)) = (u32_at(payload, 0), u32_at(payload, 4)) else {
+                return Err(ERR_MALFORMED);
+            };
+            changeable(disk, state, Some(crc))?;
+            let mut found = None;
+            let listed = gpt::entries(&mut Raw(disk), &table, 0, scratch, |e| {
+                if e.slot + 1 == wanted {
+                    found = Some((e.slot, e.guid));
+                }
+                e.slot + 1 < wanted
+            });
+            device(state, listed, name)?;
+            let (slot, guid) = found.ok_or(ERR_NO_VOLUME)?;
+            report(format_args!(
+                "{name}: install: partition {wanted} is taken out of the table\n"
+            ));
+            change_table(disk, &table, &gpt::Edit::Delete(slot, guid), scratch).map(|_| ())
+        }
+        (EMPTY, 8) => {
+            if u64_at(payload, 0) != Some(disk.sectors())
+                || gpt::new_partition(disk.sector_size(), disk.sectors()).is_none()
+            {
+                return Err(ERR_RANGE);
+            }
+            report(format_args!(
+                "{name}: install: a new partition table without partitions\n"
+            ));
+            gpt::erase(&mut Raw(disk))
+                .and_then(|()| flush(disk))
+                .and_then(|()| empty_table(disk))
+                .and_then(|()| flush(disk))
+        }
+        (MEND, 0) => {
+            let half = match gpt::half_edited(&mut Raw(disk), &table, scratch) {
+                Ok(half) => half.ok_or(ERR_NO_VOLUME)?,
+                Err(error) => return device(state, Err(error), name),
+            };
+            report(format_args!(
+                "{name}: install: the partition table's {} copy is made like the other\n",
+                match half {
+                    gpt::Half::Back => "second",
+                    gpt::Half::Forward => "first",
+                }
+            ));
+            gpt::mend(&mut Raw(disk), half, |raw| flush(raw.0))
+        }
+        _ => return Err(ERR_MALFORMED),
+    };
+    device(state, done, name)?;
+    let read = gpt::read_with(&mut Raw(disk), scratch);
+    device(state, read.map(|_| ()), name)?;
+    state.table = read.unwrap_or(Table::none());
+    if state.table.kind != Kind::Gpt || state.table.status != 0 {
+        report(format_args!(
+            "{name}: install: the partition table does not read back as written\n"
+        ));
+        return Err(ERR_IO);
+    }
+    if op != CREATE {
+        return Ok(0);
+    }
+    out[..4].copy_from_slice(&number.to_le_bytes());
+    out[4..8].copy_from_slice(&state.table.crc.to_le_bytes());
+    Ok(8)
+}
+
+/// Clear both ends of what becomes a partition, where every file system has what it is recognized by.
+#[inline(never)] // its sector buffer must not sit in the caller's frame
+fn clear_ends(disk: &mut impl Device, first: u64, last: u64) -> Result<(), &'static str> {
+    let size = disk.sector_size();
+    let (start, end) = (first * size, (last + 1) * size);
+    zero(disk, start, PROBE_BYTES.min(end - start))?;
+    zero(
+        disk,
+        end.saturating_sub(PROBE_BYTES).max(start),
+        PROBE_BYTES,
+    )
+}
+
+#[inline(never)] // apart from the frame of `clear_ends`
+fn change_table(
+    disk: &mut impl Device,
+    table: &Table,
+    edit: &gpt::Edit<'_>,
+    scratch: &mut [u8; MAX_MESSAGE],
+) -> Result<u32, &'static str> {
+    gpt::edit(&mut Raw(disk), table, edit, scratch, |raw| flush(raw.0))
+}
+
+#[inline(never)] // as above
+fn empty_table(disk: &mut impl Device) -> Result<(), &'static str> {
+    gpt::write_table(&mut Raw(disk), random_guid(), &[])
 }
 
 /// The slot endpoint (`block-protocol.rs`). `scratch` is the request's buffer, free by now.
@@ -1937,7 +2163,7 @@ fn space(
 fn place(
     disk: &mut impl Device,
     state: &mut State,
-    payload: &[u8; 16],
+    payload: &[u8],
     scratch: &mut [u8; MAX_MESSAGE],
     name: &str,
 ) -> Result<usize, u32> {

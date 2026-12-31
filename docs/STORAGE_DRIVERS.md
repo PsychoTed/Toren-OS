@@ -478,6 +478,9 @@ part-server: user/gpt.rs + user/block-serve.rs, no DMA grant
   cannot reach memory through the device. The parser still has no
   `unsafe`, no allocation, one sector of buffer, checked arithmetic, and
   host tests with hostile headers and random bytes.
+* **Changing a table.** `gpt::edit` makes one change, a new partition in a free space or one that goes, in a table that is intact and still the one
+  that the person was shown. Every other entry stays byte for byte. The backup copy is written first, so after a power cut one copy is
+  whole, and `half_edited` and `mend` finish or undo the change. Only the installer's boot can ask for it (`CREATE`, `DELETE`, `EMPTY`, `MEND`).
 * **Volume names.** `LABEL` gives the name that a person gave the volume in a
   partition, for the lists that people choose from. `user/volume-label.rs`
   reads it from FAT, exFAT, NTFS, ext2/3/4, btrfs, XFS, LUKS 2 and Linux swap, and

@@ -829,6 +829,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "fat-format"
+version = "0.1.0"
+dependencies = [
+ "foreign-fs",
+]
+
+[[package]]
 name = "fetch"
 version = "0.1.0"
 dependencies = [
@@ -1278,6 +1285,7 @@ version = "0.1.0"
 dependencies = [
  "aes-gcm-siv",
  "app-bundle",
+ "fat-format",
  "foreign-fs",
  "libtoren",
  "linked_list_allocator",

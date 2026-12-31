@@ -115,6 +115,26 @@ pub const START: u32 = 16;
 /// then the name that its user gave it, UTF-8 without anything that controls a screen, up to the reply's
 /// end; empty without one. `ERR_NO_VOLUME`: there is no such partition.
 pub const LABEL: u32 = 17;
+/// Install mode, with an intact GPT (`ERR_DENIED` otherwise): the table's checksum, which `CREATE`, `DELETE` and
+/// `PART_DATA` want, and the free space with the `u32` number, from 0 on in the disk's order. Reply: `u32` checksum,
+/// and if there is such a space `u64` first and `u64` last sector, 1 MiB aligned.
+pub const FREE: u32 = 18;
+/// Install mode: a new partition. `u32` checksum, `u64` first and `u64` last sector, whole MiB inside a free space,
+/// `u32` one of `DATA_*`. Its ends are cleared before it is in the table, so nothing that was there once is
+/// taken for its contents. Reply: `u32` partition number, `u32` the new checksum.
+pub const CREATE: u32 = 19;
+/// Install mode: take a partition out of the table. `u32` checksum, `u32` partition number. Empty reply.
+pub const DELETE: u32 = 20;
+/// Install mode: `u64` sectors, the disk size the user confirmed. Whatever is on the disk goes; it gets a GPT
+/// without partitions. Empty reply.
+pub const EMPTY: u32 = 21;
+/// Install mode: make a GPT whole of which one copy is damaged, or whose copies differ (`gpt::half_edited`).
+/// Empty payload and reply. `ERR_NO_VOLUME`: there is nothing that can be mended.
+pub const MEND: u32 = 22;
+/// For files that Windows and most others read: FAT, exFAT, NTFS.
+pub const DATA_BASIC: u32 = 0;
+/// For Linux' own file systems.
+pub const DATA_LINUX: u32 = 1;
 pub const SPACE_REPLY: usize = 40;
 pub const SPACE_ROOM: u32 = 0;
 /// No partition table that can be added to: none, or an MBR.
@@ -137,6 +157,9 @@ pub const PART_ESP: u32 = 1;
 pub const PART_TOREN: u32 = 2;
 pub const PART_SLOT_A: u32 = 3;
 pub const PART_SLOT_B: u32 = 4;
+/// `OPEN` payload in install mode, followed by the `u32` partition number and the `u32` checksum of the table: a
+/// partition of the kind `DATA_BASIC`, to make a file system in it.
+pub const PART_DATA: u32 = 6;
 /// Update mode, on a disk that still has the old layout: its whole system partition, read-only.
 /// `PART_ESP` and the slots are parts of the same space.
 pub const PART_OLD_ESP: u32 = 5;

@@ -509,6 +509,35 @@ partitions and the names of the volumes on them. `install 2` shows the plan and 
 nothing, two installations end up on the disks that were chosen, each starts with its own files, and every byte of the disks that were not
 chosen stays the same. Not tried on a real computer.
 
+### Partitions
+
+Before Toren is installed, or without installing it, a person can make partitions in the same boot (`install partitions` lists the commands):
+
+| Command | What it does |
+| --- | --- |
+| `install new 100 exfat Games` | A partition of 100 GiB (`500m`: MiB, `all`) at the start of the largest free space, with FAT32 or exFAT and a name |
+| `install new 200 windows`, `linux` | An empty one, for that system to format: Toren makes neither NTFS nor ext4 |
+| `install format 3 exfat Games` | A new file system in a partition for ordinary files |
+| `install delete 3` | The partition is taken out of the table |
+| `install empty` | A new GPT without partitions, on any disk |
+| `install repair` | Makes the table's two copies the same again, after a change that was cut off |
+
+With several disks the number of the disk is first (`install 2 new ...`). `install` shows the free spaces below the partitions.
+
+* **Nothing without the code.** Each command shows a plan that names the disk and the partition, with its size and the volume's name, and says what
+  is erased and what is not changed. The code is typed under it.
+* **No partition is moved, shrunk or made larger.** To have room beside Windows, make its partition smaller in Windows first.
+* **The partition server decides.** `CREATE`, `DELETE` and `PART_DATA` in `user/block-protocol.rs` name the checksum of the table that the person saw, and a table that
+  is not the same is refused. A new partition's ends are cleared, so nothing that was there once is taken for its contents.
+* **A power cut** leaves the old table or the new one in one of its two copies. While the first one is whole it counts, as in every other system, so the change is
+  undone; else it is finished. An empty partition can be left when it happens during formatting: format it again.
+* Only an intact GPT is changed. On an MBR disk nothing but `install empty` works.
+* TFS is not offered: Toren uses one Toren partition, the one that the installation makes.
+
+**Tests.** `install-partitions` (`tests/install_partitions.py`): refused and cancelled commands write nothing; partitions are made, formatted and deleted, and pass
+`sgdisk -v`, `fsck.exfat` and `fsck.fat`; a cut-off change is undone; and Toren is installed in what is left without a byte changed in the others. Not tried: a real computer, or
+Windows with a partition that was made here.
+
 ### On a USB disk
 
 "Install Toren OS on a USB disk" is for trying Toren on a computer whose own disks have something else on them. It is the same

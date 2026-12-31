@@ -73,7 +73,7 @@ pub fn choose(typed: &str, update: bool) -> Result<(Handle, &str), u32> {
     let count = blocks().count();
     if count == 1 {
         // Its number is not asked for, but it is no mistake either.
-        let typed = if typed == "1" { "" } else { typed };
+        let typed = if word == "1" { rest.trim() } else { typed };
         return blocks().next().map(|block| (block, typed)).ok_or(1);
     }
     // A code has four characters.
