@@ -106,6 +106,9 @@ fn keep_busy() {
                 file.read_exact_at(&mut buf, 0).unwrap();
                 // The same bytes.
                 file.write_all_at(&buf, 0).unwrap();
+                if thread == 0 {
+                    file.sync_data().unwrap();
+                }
                 began.store(true, Ordering::Relaxed);
                 // The host of the library's own tests lets a thread that is always busy go first.
                 thread::sleep(Duration::from_micros(100));

@@ -16,7 +16,7 @@ the lock of Firefox's main process was taken 87 % of the time, four fifths of th
 
 ## Decision
 
-1. Reading and writing a file on the disk, and receiving and sending over the network, go in three parts: **prepare** with the lock, **ask** without it, and **use the
+1. Reading, writing and saving (`fsync`) a file on the disk, and receiving and sending over the network, go in three parts: **prepare** with the lock, **ask** without it, and **use the
    answer** with it again.
 2. The library runs with the lock only, as before. The host answers a step with "soon", and the call ends as one that waits. The same thread asks the service, and then
    **makes its call again from the start**, which comes to the same step and finds the answer. This is how a call that waits for a pipe has always gone on, so the library needed

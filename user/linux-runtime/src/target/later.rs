@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Steps of system calls that the program's other threads need not wait for: reading and writing files, and receiving and
-//! sending over the network.
+//! Steps of system calls that the program's other threads need not wait for: reading, writing and saving files, and receiving
+//! and sending over the network.
 //!
 //! The library has one lock for all threads. A thread that asks a service with it makes all others wait for the answer. So here
 //! a step goes in three parts: it is prepared with the lock, asked without it ([`Running::run`]), and its result is used with the
@@ -29,6 +29,8 @@ static RUNNING: AtomicU32 = AtomicU32::new(0);
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Place {
     File(Node, Spot),
+    /// Everything on the disk.
+    Disk,
     Receive(NetSocket),
     Send(NetSocket),
 }
@@ -39,7 +41,7 @@ impl Place {
         match (self, other) {
             // A position moves along. Other reads and writes say where.
             (Place::File(_, Spot::Next(one)), Place::File(_, Spot::Next(other))) => one == other,
-            (Place::File(..), _) => false,
+            (Place::File(..) | Place::Disk, _) => false,
             _ => self == other,
         }
     }
@@ -53,6 +55,7 @@ enum Ask {
     Write(Direct, u64),
     /// The bytes are in the memory.
     WriteShared(Direct, u64, usize, OwnedHandle),
+    Sync(FileService),
     Receive(Way),
     Send(Way, Option<Remote>),
 }
@@ -98,6 +101,7 @@ impl Job {
                     _ => Answer::Nothing,
                 }
             }
+            Ask::Sync(service) => Answer::File(service.sync().map(|()| 0)),
             Ask::Receive(way) => Answer::Network(way.receive(data, false)),
             Ask::Send(way, to) => {
                 Answer::Network(way.send(*to, data).map(|n| (n, Remote::default())))
@@ -247,6 +251,24 @@ impl Jobs {
         });
     }
 
+    /// As [`Jobs::file`], for [`Work::Sync`].
+    pub fn sync(&mut self, thread: usize) -> Step<Result<usize, HostError>> {
+        match self.step(thread, Place::Disk) {
+            Step::Now => Step::Now,
+            Step::Busy => Step::Busy,
+            Step::New => Step::New,
+            Step::Done(job) => match job.answer {
+                Answer::File(done) => Step::Done(done),
+                _ => Step::Now,
+            },
+        }
+    }
+
+    pub fn add_sync(&mut self, thread: usize, service: FileService) {
+        let job = Job::new(Ask::Sync(service), Vec::new());
+        self.add(thread, Place::Disk, State::New(job));
+    }
+
     /// Where the library is with `work` of `thread`. When it is done: from where in the file, and how much, which is in the
     /// buffer.
     pub fn file(
@@ -254,7 +276,9 @@ impl Jobs {
         thread: usize,
         work: &mut Work<'_>,
     ) -> Step<(u64, Result<usize, HostError>)> {
-        let (Work::Read(file, spot, _) | Work::Write(file, spot, _)) = work;
+        let (Work::Read(file, spot, _) | Work::Write(file, spot, _)) = work else {
+            return Step::Now;
+        };
         let job = match self.step(thread, Place::File(*file, *spot)) {
             Step::Now => return Step::Now,
             Step::Busy => return Step::Busy,
@@ -322,6 +346,7 @@ impl Jobs {
                 };
                 (Place::File(*node, *spot), job)
             }
+            Work::Sync => return false,
         };
         self.add(thread, place, State::New(job));
         true

@@ -2167,8 +2167,15 @@ impl Process {
     }
 
     pub(crate) fn fsync(&mut self, host: &mut impl Host, fd: u64) -> Reply {
-        self.node(fd)?;
-        host.files().sync()?;
+        if is_in_memory(self.node(fd)?) {
+            return Ok(0);
+        }
+        // The disk takes its time, and only this thread asked for that.
+        match self.call().may_be_later.then(|| host.later(Work::Sync)) {
+            Some(Later::Soon) => return Err(self.soon()),
+            Some(Later::Done(done)) => drop(done?),
+            Some(Later::Now) | None => host.files().sync()?,
+        }
         Ok(0)
     }
 

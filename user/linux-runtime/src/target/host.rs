@@ -14,7 +14,7 @@ use crate::pages::{FilePages, Pages, State};
 use crate::protocol::{
     self, COUNTS, ERR_GRANTS_FULL, ERR_MALFORMED, FAILURE, MAP_IF_WRITTEN, MAP_OR_COPY,
     MAPPED_BYTES, PICKED_FILE, SHARED_PAGES, TREE_COUNTS, TREE_DOOR, TREE_MAP, TREE_PAGES,
-    TREE_PICKS, TREE_READ, TREE_READ_SHARED, TREE_WRITE, TREE_WRITE_SHARED,
+    TREE_PICKS, TREE_READ, TREE_READ_SHARED, TREE_SYNC, TREE_WRITE, TREE_WRITE_SHARED,
 };
 use crate::text::{Output, for_console};
 use alloc::boxed::Box;
@@ -198,6 +198,24 @@ impl FileService {
         let reply = protocol::decode(message.bytes()).map_err(|_| HostError::Io)?;
         match (pages, reply.op, reply.payload.first_chunk()) {
             (Some(pages), TREE_PAGES, Some(len)) => Ok((pages, u32::from_le_bytes(*len))),
+            _ => Err(HostError::Io),
+        }
+    }
+
+    /// Everything that was written is on the disk when this returns. Uses no heap.
+    pub fn sync(&self) -> Result<(), HostError> {
+        // Room for a failure's code.
+        let mut bytes = [0; HEADER_SIZE + 4];
+        let size = protocol::encode(&mut bytes, TREE_SYNC, 0).map_err(|_| HostError::Io)?;
+        let mut message = Message::new(&mut bytes).map_err(host_error)?;
+        message.set_len(size).map_err(host_error)?;
+        self.0
+            .call(&mut message, Deadline::Never)
+            .map_err(host_error)?;
+        let reply = protocol::decode(message.bytes()).map_err(|_| HostError::Io)?;
+        match (reply.op, reply.payload.first_chunk()) {
+            (TREE_SYNC, _) => Ok(()),
+            (FAILURE, Some(code)) => Err(files::host_error(u32::from_le_bytes(*code))),
             _ => Err(HostError::Io),
         }
     }
@@ -884,6 +902,20 @@ impl Host for Toren {
         let (node, spot, writes) = match &work {
             Work::Read(node, spot, _) => (*node, *spot, false),
             Work::Write(node, spot, _) => (*node, *spot, true),
+            Work::Sync => {
+                return match self.jobs.sync(thread) {
+                    Step::Now => Later::Now,
+                    Step::Busy => Later::Soon,
+                    Step::Done(done) => Later::Done(done),
+                    Step::New => match self.shared.disk_service() {
+                        Some(service) => {
+                            self.jobs.add_sync(thread, service);
+                            Later::Soon
+                        }
+                        None => Later::Now,
+                    },
+                };
+            }
         };
         match self.jobs.file(thread, &mut work) {
             Step::Now => Later::Now,

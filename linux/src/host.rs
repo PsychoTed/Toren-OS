@@ -812,6 +812,8 @@ pub enum Work<'a> {
     Read(Node, Spot, &'a mut [u8]),
     /// [`Files::write_file`] and [`Files::write_next`].
     Write(Node, Spot, &'a [u8]),
+    /// [`Files::sync`]. It comes to 0 bytes.
+    Sync,
 }
 
 /// The same for [`Network::receive`], not to look only, and [`Network::send`].
@@ -1274,6 +1276,7 @@ pub mod testing {
                 Work::Write(file, spot, data) => {
                     (format!("write {file} {spot:?} {data:?}"), Vec::new())
                 }
+                Work::Sync => ("sync".into(), Vec::new()),
             };
             if let Some((step, Done::File(done), bytes)) = self.step.take() {
                 assert_eq!(step, what);
@@ -1287,6 +1290,7 @@ pub mod testing {
                 Work::Read(file, Spot::Next(open), _) => self.tree.read_next(open, file, &mut buf),
                 Work::Write(file, Spot::At(at), data) => self.tree.write_file(file, at, data),
                 Work::Write(file, Spot::Next(open), data) => self.tree.write_next(open, file, data),
+                Work::Sync => self.tree.sync().map(|()| 0),
             };
             self.step = Some((what, Done::File(done), buf));
             Later::Soon

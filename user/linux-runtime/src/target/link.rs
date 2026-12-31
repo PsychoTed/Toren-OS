@@ -445,6 +445,12 @@ impl Shared {
         Some((file, at))
     }
 
+    /// As [`Self::direct`], for what [`Files::sync`] asks.
+    pub fn disk_service(&self) -> Option<FileService> {
+        let (FileService(Endpoint(service)), _) = self.disk.service_of(0).ok()?;
+        Some(FileService(Endpoint(*service)))
+    }
+
     /// So much was read or written at the position `at` of this open file.
     pub fn move_on(&mut self, open: OpenFile, at: u64, by: usize) {
         let next = at.saturating_add(by as u64);

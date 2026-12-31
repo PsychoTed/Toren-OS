@@ -105,6 +105,8 @@ fn waits_with(number: u32, registers: &Registers) -> [Option<u64>; 2] {
         | raw::__NR_writev
         | raw::__NR_pread64
         | raw::__NR_pwrite64
+        | raw::__NR_fsync
+        | raw::__NR_fdatasync
         | raw::__NR_fcntl
         | raw::__NR_ioctl
         | raw::__NR_flock
@@ -134,6 +136,8 @@ pub(crate) fn may_be_later(number: u32) -> bool {
             | raw::__NR_writev
             | raw::__NR_pread64
             | raw::__NR_pwrite64
+            | raw::__NR_fsync
+            | raw::__NR_fdatasync
             | raw::__NR_recvfrom
             | raw::__NR_recvmsg
             | raw::__NR_sendto
