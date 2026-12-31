@@ -76,6 +76,25 @@ fn it_is_written_once_for_each_look() {
 }
 
 #[test]
+fn a_programs_first_setting_is_written_once_and_never_over_the_users() {
+    let (key, name, first) = FIRST_SETTINGS[0];
+    let text = look(FILE);
+    assert_eq!(value(&text, key, name), Some(first));
+    // Steam has the box ticked again, and later Toren looks different.
+    let line = format!("{name}={first}");
+    let own = text.replace(&line, &format!("{name}=dword:00000001"));
+    let own = with(&own, NOTE, &[("\"Look\"".to_owned(), "\"old\"".to_owned())]);
+    let newer = look(&own);
+    assert_eq!(value(&newer, key, name), Some("dword:00000001"));
+    // A `C:` from before this, with Steam in it.
+    let old = format!("{FILE}\n[{key}] 1798390823\n#time=1\n\"Language\"=\"english\"\n");
+    let old = look(&old);
+    assert_eq!(value(&old, key, name), Some(first));
+    assert_eq!(value(&old, key, "\"Language\""), Some("\"english\""));
+    assert_eq!(old.matches(&format!("\n[{key}]")).count(), 1);
+}
+
+#[test]
 fn without_a_file_there_is_a_new_one() {
     let text = look("");
     assert!(text.starts_with("WINE REGISTRY Version 2\n\n"));
