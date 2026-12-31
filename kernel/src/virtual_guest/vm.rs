@@ -1195,6 +1195,21 @@ pub fn sys_unmap([value, start, rest @ ..]: [u64; 6]) -> (u64, u64) {
 #[cfg(feature = "selftest")]
 static ON_FIRST: AtomicBool = AtomicBool::new(false);
 
+/// The case `crash:panic_guest`: a panic on the first CPU while a guest that never stops, nor leaves of itself, has another.
+#[cfg(feature = "selftest")]
+pub(crate) fn panic_beside_guest() {
+    let Some(crate::programs::Target::Module(module)) = crate::programs::find_any("elftest") else { return };
+    let _ = crate::sched::spawn_on(0, "panic", move || {
+        let creator = crate::programs::Grant { name: "vm-creator", object: Object::VmCreator, rights: rights::SEND, under: None, flags: 0 };
+        let guest = crate::programs::start_module(module, "vm spin", &[creator]);
+        crate::sched::sleep_ms(200);
+        if guest.is_ok_and(|guest| guest.status().is_none()) {
+            crate::panic::bug(crate::panic::Bug::TestPanic);
+        }
+    });
+    crate::sched::sleep_ms(5000);
+}
+
 #[cfg(feature = "selftest")]
 /// The case `virtual_machine`: the program `elftest` runs guests, and three are killed: one that never stops,
 /// one that sleeps for good and one that writes in memory that came later. All memory comes back, and no guest ran on a CPU where the emulator can break it.
