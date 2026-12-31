@@ -3,7 +3,7 @@
 //! sending over the network.
 //!
 //! The library has one lock for all threads. A thread that asks a service with it makes all others wait for the answer. So here
-//! a step goes in three parts: it is prepared with the lock, asked without it ([`Job::run`]), and its result is used with the
+//! a step goes in three parts: it is prepared with the lock, asked without it ([`Running::run`]), and its result is used with the
 //! lock, by the thread's repeated call ([`Host::later`]). Without the lock a job touches nothing but itself.
 //!
 //! What it asks through, a capability of this process, stays: the thread's call holds its descriptor, and whoever takes
@@ -17,6 +17,7 @@ use crate::files::SHARED_FROM;
 use crate::protocol::{APPEND, SHARED_BYTES};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU32, Ordering};
 use libtoren::OwnedHandle;
 use toren_linux::{HostError, NetError, NetSocket, NetWork, Node, Remote, Spot, Work};
@@ -80,8 +81,8 @@ impl Job {
         })
     }
 
-    /// Without the lock.
-    pub fn run(&mut self) {
+    /// Without the lock. Uses no heap: a copy of the process that is made meanwhile would find it locked.
+    fn run(&mut self) {
         let data = &mut self.data;
         self.answer = match &self.ask {
             Ask::Read(file, at) => Answer::File(file.read(*at, data)),
@@ -105,6 +106,32 @@ impl Job {
     }
 }
 
+impl Job {
+    /// In a copy of the process: the capabilities are numbers in the other process, and must not be closed here. All else is
+    /// wiped with the heap that it gives back.
+    fn abandon(self) {
+        if let Ask::WriteShared(.., memory) = self.ask {
+            core::mem::forget(memory);
+        }
+        if let Answer::Memory(memory, _) = self.answer {
+            core::mem::forget(memory);
+        }
+    }
+}
+
+/// A job that its thread runs. [`Jobs`] has the same pointer, so that a copy of the process can wipe the job.
+pub struct Running(NonNull<Job>);
+
+impl Running {
+    /// Without the lock.
+    pub fn run(&mut self) {
+        // SAFETY: from `Box::leak` in `Jobs::take`, which hands it out once. The entry does not touch it before
+        // `Jobs::done`, and in a copy of the process this thread does not go on.
+        unsafe { self.0.as_mut() }.run();
+        RUNNING.fetch_sub(1, Ordering::Release);
+    }
+}
+
 struct Entry {
     /// The place of its thread.
     thread: usize,
@@ -114,7 +141,7 @@ struct Entry {
 
 enum State {
     New(Box<Job>),
-    Running,
+    Running(NonNull<Job>),
     Done(Box<Job>),
     /// The thread's call goes on at this position. A call that needs several steps is one read or one write for the others.
     Held,
@@ -139,15 +166,15 @@ pub struct Jobs {
 
 impl Jobs {
     /// A job for `thread` that is to be run. Give it back with [`Jobs::done`].
-    pub fn take(&mut self, thread: usize) -> Option<Box<Job>> {
-        let entry = self
-            .entries
-            .iter_mut()
-            .find(|entry| entry.thread == thread)?;
-        match core::mem::replace(&mut entry.state, State::Running) {
+    pub fn take(&mut self, thread: usize) -> Option<Running> {
+        let of = |entry: &&mut Entry| entry.thread == thread;
+        let entry = self.entries.iter_mut().find(of)?;
+        match core::mem::replace(&mut entry.state, State::Held) {
             State::New(job) => {
+                let job = NonNull::from(Box::leak(job));
+                entry.state = State::Running(job);
                 RUNNING.fetch_add(1, Ordering::Relaxed);
-                Some(job)
+                Some(Running(job))
             }
             other => {
                 entry.state = other;
@@ -156,7 +183,10 @@ impl Jobs {
         }
     }
 
-    pub fn done(&mut self, thread: usize, job: Box<Job>) {
+    /// The job of `thread` was run.
+    pub fn done(&mut self, thread: usize, job: Running) {
+        // SAFETY: from `Box::leak` in `take`, and whoever ran it has given it back.
+        let job = unsafe { Box::from_raw(job.0.as_ptr()) };
         if let Some(entry) = self.entries.iter_mut().find(|entry| entry.thread == thread) {
             entry.state = State::Done(job);
         }
@@ -174,10 +204,16 @@ impl Jobs {
         }
     }
 
-    /// In a copy of the process, which has no other thread. The capabilities of their jobs are numbers in the other process,
-    /// and must not be closed here.
+    /// In a copy of the process, which has no other thread.
     pub fn became(&mut self) {
-        core::mem::forget(core::mem::take(&mut self.entries));
+        for entry in core::mem::take(&mut self.entries) {
+            match entry.state {
+                State::New(job) | State::Done(job) => job.abandon(),
+                // SAFETY: from `Box::leak` in `take`, and the thread that runs it is not in the copy.
+                State::Running(job) => unsafe { Box::from_raw(job.as_ptr()) }.abandon(),
+                State::Held => {}
+            }
+        }
         self.is_busy = false;
         RUNNING.store(0, Ordering::Relaxed);
     }
@@ -338,9 +374,4 @@ impl Jobs {
         };
         self.add(thread, place, State::New(job));
     }
-}
-
-/// A job that was run is over for [`Jobs::wait_for_all`]: it uses no capability any more.
-pub fn has_run() {
-    RUNNING.fetch_sub(1, Ordering::Release);
 }

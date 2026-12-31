@@ -11,7 +11,7 @@
 
 use super::enter::{self, Area};
 use super::host::{Start, at_the_service};
-use super::later::{self, Job};
+use super::later::Running;
 use super::link::{CHANGED, GO_ON};
 use super::lock::{self, Lock, new_notification};
 use super::{Runtime, STACK, STACK_SIZE, fail, heap};
@@ -635,10 +635,9 @@ fn wipe_own_stack(runtime: &mut Guard) {
 
 /// Let the others go on while `job` runs. What has changed until now they hear as soon as anybody gives the lock back at the
 /// end of a call: this thread soon does.
-fn run_outside(runtime: Guard, place: usize, mut job: Box<Job>) -> Guard {
+fn run_outside(runtime: Guard, place: usize, mut job: Running) -> Guard {
     drop(runtime);
     job.run();
-    later::has_run();
     let mut runtime = LOCK.take();
     runtime.host.jobs.done(place, job);
     arrive(runtime, place)
