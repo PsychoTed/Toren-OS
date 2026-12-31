@@ -539,7 +539,10 @@ impl Toren {
         let at = self.threads.copy_start();
         // SAFETY: the copy starts on the stack of this thread's place, of which it needs nothing. The
         // lock is held, so the state is whole, and `become_copy` replaces the handles.
-        let child = unsafe { process_clone(copier, at, KILL_ON_CLOSE, &grants, &HANDLES) };
+        // And so is the heap, which other threads use without the lock.
+        let child = super::heap::while_still(|| unsafe {
+            process_clone(copier, at, KILL_ON_CLOSE, &grants, &HANDLES)
+        });
         self.start = None;
         self.net.handed_over();
         let child = child.map_err(host_error)?;

@@ -432,6 +432,17 @@ impl Shell {
         sums.map_or([0; 2], |r| [r.u64(0), r.u64(8).saturating_sub(r.u64(112))])
     }
 
+    /// How many processors work, for Linux programs. 0: not known.
+    pub(super) fn processors_for_programs(&self) -> u32 {
+        // Only the first record, the summary.
+        let mut buf = [0; 256];
+        let answer = self
+            .system_info
+            .and_then(|handle| libtoren::sys_info(handle, kind::CPU, &mut buf, 0).ok());
+        let summary = answer.and_then(|needed| Records::new(&buf[..needed.min(buf.len())]).next());
+        summary.filter(|r| r.tag == 1).map_or(0, |r| r.u32(4))
+    }
+
     fn truncated(&mut self, cut: bool) {
         if cut {
             out!(self, "{YELLOW}{}{NORMAL}\n", self.t(Msg::Truncated));

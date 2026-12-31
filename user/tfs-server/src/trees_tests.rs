@@ -15,7 +15,7 @@ use crate::protocol::{
     TREE_WRITE, TREE_WRITE_SHARED, count_of,
 };
 use crate::service::doors::{MAX_DOOR_FILES, MAX_DOORS};
-use crate::service::kept::Lent;
+use crate::service::kept::{Lent, Look};
 use crate::service::mapped::{PARTS, PARTS_FOR_COPIES, Pages};
 use crate::service::trees::REMOVE_STEP;
 use alloc::rc::Rc;
@@ -1439,7 +1439,7 @@ fn what_is_kept_makes_room_for_others() {
         let service = &mut shared.borrow_mut().0;
         service.keeps_parts(|| seen.kept() < room)
     };
-    assert!(!keeps(ROOM));
+    assert_eq!(keeps(ROOM), Look::Never);
     for part in [0, 1, 2] {
         assert_eq!(made(part, ROOM), Ok(true));
     }
@@ -1450,9 +1450,12 @@ fn what_is_kept_makes_room_for_others() {
     assert_eq!(still, [Ok(false); 3]);
     assert_eq!(made(1, ROOM), Ok(true));
     // All that there may be is no reason to drop everything.
-    assert!(keeps(ROOM) && seen.kept() == ROOM - 1);
-    // Others need the memory.
-    assert!(!keeps(0) && seen.kept() == 0);
+    assert_eq!((keeps(ROOM), seen.kept()), (Look::Later, ROOM - 1));
+    // Others need the memory: the oldest go, some at a time.
+    assert_eq!(made(0, ROOM), Ok(true));
+    assert_eq!((keeps(0), seen.kept()), (Look::Now, 1));
+    assert_eq!(made(0, ROOM), Ok(false));
+    assert_eq!((keeps(0), seen.kept()), (Look::Never, 0));
     assert_eq!(made(0, ROOM), Ok(true));
     assert_eq!(made(1, 0), Err(ERR_GRANTS_FULL));
     assert_eq!(seen.kept(), 0);

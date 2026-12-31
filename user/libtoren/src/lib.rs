@@ -19,9 +19,9 @@ pub use sys::relocate;
 pub use sys::{
     Access, INTERRUPTED, MAP_FOR_APPS, PANIC_EXIT_CODE, PANIC_TEXT_MAX, WINDOW_SPAN, display_info,
     end_with_fault, enter, give_up_syscalls, mem_make_code, mem_map, mem_map_filled, mem_map_lent,
-    mem_map_object, mem_map_object_part, mem_map_to_lend, mem_protect, mem_read_only, mem_unmap,
-    panic_exit, panic_text, syscall_redirect, thread_create, thread_exit, thread_interrupt,
-    thread_set_base, thread_upcall, window,
+    mem_map_object, mem_map_object_part, mem_map_to_lend, mem_map_to_lend_until_told, mem_protect,
+    mem_read_only, mem_unmap, panic_exit, panic_text, syscall_redirect, thread_create, thread_exit,
+    thread_interrupt, thread_set_base, thread_upcall, window,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

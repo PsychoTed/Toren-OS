@@ -731,7 +731,9 @@ fn mem_map([addr, len, flags, source, code, rest]: [u64; 6]) -> (u64, u64) {
     if exec && !filled {
         return (NOT_SUPPORTED, 0);
     }
-    if filled && (rest != 0 || !exec && code != 0 || !user_buffer(source, len)) {
+    // To lend: the notification for when programs wait for memory, and its bits.
+    let to_lend = flags & MAP_TO_LEND != 0;
+    if filled && (!to_lend && (rest != 0 || !exec && code != 0) || !user_buffer(source, len)) {
         return (INVALID_ARGUMENT, 0);
     }
     let Some((addr, pages)) = user_pages(addr, len) else { return (INVALID_ARGUMENT, 0) };
@@ -743,7 +745,19 @@ fn mem_map([addr, len, flags, source, code, rest]: [u64; 6]) -> (u64, u64) {
     // Kvot, mappning och återställning under ett grepp om rymdens lås
     // (DOS-031): samtidiga anrop kan inte tillsammans gå över gränsen, och
     // ett misslyckat anrop tar bara bort sina egna sidor.
-    let mapped = if filled {
+    if to_lend && (code, rest) != (0, 0) {
+        use crate::cap::{Object, rights};
+        if p.account() != crate::mm::frame::Account::Trusted || rest == 0 {
+            return (INVALID_ARGUMENT, 0);
+        }
+        let Ok(told) = handle_arg(code) else { return (INVALID_HANDLE, 0) };
+        match p.caps().object(told, rights::SEND) {
+            Ok(Object::Notification(n)) => crate::mm::given_back::ask_from_now(n, rest),
+            Ok(_) => return (CAP_DENIED, 0),
+            Err(e) => return (crate::ipc::cap_code(e), 0),
+        }
+    }
+    let map = || if filled {
         let access = match (exec, fl.write) {
             (true, _) => Access::ReadExecute,
             (false, true) => Access::ReadWrite,
@@ -758,6 +772,13 @@ fn mem_map([addr, len, flags, source, code, rest]: [u64; 6]) -> (u64, u64) {
         p.space().map_on_demand(addr, pages, fl.write, p.page_limit())
     } else {
         p.space().map_new(addr, pages, fl, p.page_limit())
+    };
+    let mapped = if p.account() == crate::mm::frame::Account::Apps {
+        use crate::mm::addrspace::MapNewError;
+        let short = |e: &MapNewError| matches!(e, MapNewError::NoMemory | MapNewError::Map(crate::mm::MapError::OutOfMemory));
+        crate::mm::given_back::wait_for(crate::mm::given_back::Need::Pages(pages), short, &|| p.status().is_some(), map)
+    } else {
+        map()
     };
     new_pages(mapped, pages)
 }
@@ -819,7 +840,14 @@ fn mem_create(pages: u64, source: u64) -> (u64, u64) {
     use crate::mm::memobj::CreateError;
     let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
     let lent = source != 0;
-    let made = if lent { p.space().lend(source, pages, p.page_limit()) } else { p.space().create_object(pages, p.page_limit()) };
+    let made = if lent {
+        p.space().lend(source, pages, p.page_limit())
+    } else if p.account() == crate::mm::frame::Account::Apps {
+        let short = |e: &CreateError| matches!(e, CreateError::NoMemory);
+        crate::mm::given_back::wait_for(crate::mm::given_back::Need::Pages(pages), short, &|| p.status().is_some(), || p.space().create_object(pages, p.page_limit()))
+    } else {
+        p.space().create_object(pages, p.page_limit())
+    };
     let obj = match made {
         Ok(o) => o,
         Err(CreateError::BadSize) => return (INVALID_ARGUMENT, 0),
@@ -1177,7 +1205,11 @@ fn mem_protect([addr, len, access, code, rest @ ..]: [u64; 6]) -> (u64, u64) {
     if access == Access::ReadExecute && let Err(e) = may_make_code(&p, code) {
         return (e, 0);
     }
-    match p.space().protect(addr, pages, access) {
+    // Pages that it shares with others need new ones when it may write there.
+    let need = crate::mm::given_back::Need::AtMost(pages);
+    let ordinary = p.account() == crate::mm::frame::Account::Apps;
+    let short = |e: &ProtectError| ordinary && matches!(e, ProtectError::NoMemory);
+    match crate::mm::given_back::wait_for(need, short, &|| p.status().is_some(), || p.space().protect(addr, pages, access)) {
         Ok(()) => (OK, pages),
         Err(ProtectError::NotChangeable) => (INVALID_ARGUMENT, 0),
         Err(ProtectError::NoMemory) => (NO_MEMORY, 0),
