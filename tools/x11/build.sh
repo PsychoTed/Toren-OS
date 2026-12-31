@@ -29,7 +29,8 @@ python3 -I "$here/fetch-satellite.py" "$out/src/satellite"
 
 export PKG_CONFIG_PATH=$out/deps/lib/pkgconfig:$out/deps/share/pkgconfig
 export CFLAGS="-O2 -fPIC -fstack-protector-strong -D_FORTIFY_SOURCE=2 -ffile-prefix-map=$out=."
-export LDFLAGS='-Wl,-z,relro,-z,now'
+# No build ID: it also depends on what `strip` takes away.
+export LDFLAGS='-Wl,-z,relro,-z,now,--build-id=none'
 run() {
     "$@" >"$out/build.log" 2>&1 || {
         tail -30 "$out/build.log"
@@ -63,7 +64,7 @@ with_meson wayland -Dtests=false -Ddocumentation=false -Ddtd_validation=false
 # Not the network, and no login over it. The runtime has the keyboard's files.
 with_meson xwayland --bindir="$out/root" -Dxvfb=false -Dglamor=true -Dxdmcp=false -Dxdm-auth-1=false -Dipv6=false -Dlisten_tcp=false -Dsha1=libcrypto \
     -Dxselinux=false -Dxwayland_ei=false -Dlibdecor=false -Dsystemd_notify=false -Dlibunwind=false -Ddocs=false -Ddevel-docs=false \
-    -Dxkb_dir=/usr/share/X11/xkb -Dxkb_bin_dir=/usr/bin -Dxkb_output_dir=/tmp -Dc_link_args="-Wl,-z,relro,-z,now"
+    -Dxkb_dir=/usr/share/X11/xkb -Dxkb_bin_dir=/usr/bin -Dxkb_output_dir=/tmp -Dc_link_args="$LDFLAGS"
 
 cd "$out/src/satellite"
 RUSTFLAGS="--remap-path-prefix=$out=. --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=." CARGO_TARGET_DIR=$out/build/satellite \
