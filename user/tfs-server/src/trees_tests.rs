@@ -14,7 +14,7 @@ use crate::protocol::{
 };
 use crate::service::doors::{MAX_DOOR_FILES, MAX_DOORS};
 use crate::service::kept::Lent;
-use crate::service::mapped::{PARTS_FOR_COPIES, Pages};
+use crate::service::mapped::{PARTS, PARTS_FOR_COPIES, Pages};
 use crate::service::trees::REMOVE_STEP;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
@@ -1422,6 +1422,64 @@ fn programs_that_only_read_leave_room_for_others() {
         [0, last, last + 1, last + 2].map(changing),
         [none, none, None, none]
     );
+}
+
+#[test]
+fn one_app_cannot_take_all_parts() {
+    const PART: u64 = MAPPED_BYTES as u64;
+    let shared = service();
+    let mut files = open(&shared, 0);
+    let mut others = open(&shared, 1);
+    let root = files.root();
+    let file = files.create(root, b"f", Kind::File, 0o644).unwrap();
+    files.hold(file);
+    let root = others.root();
+    let same = others.lookup(root, b"f").unwrap().0;
+    others.hold(same);
+    let most = |id: usize, from: u64| {
+        let got = (from..).take_while(|part| map(&shared, id, file, part * PART, true).is_ok());
+        got.count()
+    };
+    let first = most(0, 0);
+    assert_eq!(first, PARTS / 4 * 3);
+    let second = most(1, first as u64);
+    assert_eq!(second, (PARTS - first) / 4 * 3);
+    // What is there costs nobody anything.
+    assert!(matches!(map(&shared, 0, file, 0, true), Ok(None)));
+}
+
+#[test]
+fn what_programs_change_back_is_saved_too() {
+    let shared = service();
+    let mut files = open(&shared, 0);
+    let root = files.root();
+    let file = files.create(root, b"f", Kind::File, 0o644).unwrap();
+    files.write_file(file, 0, &[1; 9000]).unwrap();
+    files.hold(file);
+    let memory = map(&shared, 0, file, 0, true).unwrap().unwrap();
+    let saved = || {
+        let service = &mut shared.borrow_mut().0;
+        service.save().unwrap();
+        let (fs, vol) = (service.fs.as_mut().unwrap(), service.vol);
+        let mut data = [0; 9010];
+        let len = fs.read_into(vol, file, 0, &mut data).unwrap();
+        (len, data[0], data[8999], data[9005])
+    };
+    memory.write(8999, &[2]);
+    assert_eq!(saved(), (9000, 1, 2, 0));
+    memory.write(8999, &[1]);
+    assert_eq!(saved(), (9000, 1, 1, 0));
+    // Somebody else changes it, and the program changes it back.
+    files.write_file(file, 0, &[3]).unwrap();
+    assert_eq!(saved(), (9000, 3, 1, 0));
+    memory.write(0, &[1]);
+    // What it wrote after the end comes with the new size as zeros.
+    memory.write(9005, &[5]);
+    assert_eq!(saved(), (9000, 1, 1, 0));
+    files.set_size(file, 9010).unwrap();
+    assert_eq!(saved(), (9010, 1, 1, 0));
+    memory.write(9005, &[5]);
+    assert_eq!(saved(), (9010, 1, 1, 5));
 }
 
 #[test]
