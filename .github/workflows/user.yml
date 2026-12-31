@@ -217,3 +217,10 @@ jobs:
       - uses: ./.github/actions/qemu-build-setup
       - name: Run GUI control IPC in Toren
         run: user/gui-checks.sh ${{ matrix.group }}
+      - name: Save the screens of failed checks
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: gui-failures-${{ matrix.group }}
+          path: build/gui-failures/*.png
+          if-no-files-found: ignore
