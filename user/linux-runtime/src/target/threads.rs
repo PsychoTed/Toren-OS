@@ -26,9 +26,10 @@ use toren_linux::{
 };
 
 /// What a process can have (docs/ABI.md, `thread_create`).
-pub const THREADS: usize = 512;
+pub const THREADS: usize = 1024;
 /// Between two stacks is a page without memory.
 const STRIDE: u64 = STACK_SIZE + PAGE;
+const _: () = assert!(STACK + THREADS as u64 * STRIDE <= super::WINDOW.end);
 /// `thread_exit` (docs/ABI.md).
 pub const LAST_CALL: u32 = 8;
 
@@ -107,7 +108,7 @@ const NOBODY: Known = Known {
 };
 
 pub struct Threads {
-    known: [Known; THREADS],
+    known: Box<[Known]>,
     /// No place from here on is taken.
     used: usize,
     /// The thread that sleeps on the process's notification (`Shared::wake`) instead of its own. One does as
@@ -121,7 +122,7 @@ impl Threads {
     /// With the first thread, which has the number `key`.
     pub fn new(key: u32) -> Result<Threads, Error> {
         let mut threads = Threads {
-            known: [NOBODY; THREADS],
+            known: alloc::vec![NOBODY; THREADS].into(),
             used: 1,
             listener: None,
             current: 0,

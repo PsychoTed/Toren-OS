@@ -4,6 +4,8 @@
 - **Type:** Security policy, privacy
 - **Supplements:** [ADR-0032](0032-network-stack-and-browser-track.md) (section 4), [ADR-0063](0063-confining-chromiums-processes.md)
 - **Date:** 2026-12-25
+- **Changed:** 2026-12-31 (John): the common values are for apps that show web pages. Games and other programs get the computer's own.
+  See "Who gets the common values" below.
 
 ## Context
 
@@ -169,6 +171,13 @@ it is a timing claim, not a privacy one.
      choice is a mark, so changing it should warn.
    - **Graphics card:** keep the software-renderer string (already uniform); do not invent a GPU name,
      which would have to match driver behaviour it cannot.
+
+   - **Who gets the common values (decided, John 2026-12-31; replaces the scope above):** an app that shows web pages: told of four
+     processors, flat, and of at most 8 GiB. That is every app whose desktop entry has the category `WebBrowser`, `Email` or `Network`
+     (a game with `Network` excepted), or says that it opens `http`, `https` or HTML (an editor in `Development` excepted), and every app
+     without a desktop entry or categories, since nothing is known of it. All others, and Windows programs, are told of the computer's own
+     processors and memory: a game that is told of one processor uses one. An app that shows pages without saying so, such as a game with
+     an advertisement in it, shows them the computer's own values. That is the price.
 
 3. **The real values stay inside Toren.** The scheduler still uses every core; the memory manager
    still uses all the RAM. Only what a *page* (through a Linux program) is told is made common. A

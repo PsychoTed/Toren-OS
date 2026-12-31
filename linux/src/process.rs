@@ -38,8 +38,8 @@ const CLOCK_TICKS: u64 = 100;
 /// `struct rlimit` value for "no limit".
 const UNLIMITED: u64 = u64::MAX;
 /// How many files a program can have open, and how many when it asks for more with `setrlimit`, as `wineserver` does: it has those of all
-/// Windows programs, 1,400 while Steam asks who signs in. On Linux it is 1024 too, and at most 4096 or many more.
-const OPEN_FILES: [u64; 2] = [1024, 8192];
+/// Windows programs, 1,400 while Steam asks who signs in. On Linux it is 1024 too, and at most 524,288 with systemd.
+const OPEN_FILES: [u64; 2] = [1024, 65_536];
 
 /// Everything about the process that the host decides.
 #[derive(Clone, Debug)]

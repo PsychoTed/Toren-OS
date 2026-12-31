@@ -49,6 +49,18 @@ impl Blocks {
         unsafe { self.heap.init(start, len) }
     }
 
+    /// Where more pages would have to be. `None` before [`Blocks::init`].
+    pub fn end(&self) -> Option<usize> {
+        (self.heap.size() > 0).then(|| self.heap.bottom() as usize + self.heap.size())
+    }
+
+    /// # Safety
+    /// The `more` bytes at [`Blocks::end`], a multiple of the page size, are mapped, writable and used by nothing else.
+    pub unsafe fn extend(&mut self, more: usize) {
+        // SAFETY: the caller's promise.
+        unsafe { self.heap.extend(more) }
+    }
+
     pub fn allocate(&mut self, layout: Layout) -> Option<NonNull<u8>> {
         let Some(size) = size(layout) else {
             return self.take_from_heap(layout);
@@ -156,6 +168,24 @@ mod tests {
             }
             assert!(blocks.allocate(layout(LEN / 2)).is_some());
         });
+    }
+
+    #[test]
+    fn a_full_heap_goes_on_in_what_it_gets() {
+        let mut memory = vec![0u128; LEN / 16];
+        let mut blocks = Blocks::empty();
+        assert_eq!(blocks.end(), None);
+        let start = memory.as_mut_ptr().cast::<u8>();
+        // SAFETY: `memory` is used by nothing else, and outlives `blocks`' use of it.
+        unsafe { blocks.init(start, LEN / 2) };
+        assert_eq!(blocks.end(), Some(start as usize + LEN / 2));
+        while blocks.allocate(layout(1000)).is_some() {}
+        assert_eq!(blocks.allocate(layout(LEN / 4)), None);
+        // SAFETY: the second half of `memory`.
+        unsafe { blocks.extend(LEN / 2) };
+        assert_eq!(blocks.end(), Some(start as usize + LEN));
+        assert!(blocks.allocate(layout(LEN / 4)).is_some());
+        assert!(blocks.allocate(layout(1000)).is_some());
     }
 
     #[test]

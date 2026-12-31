@@ -38,10 +38,10 @@ use tfs::dev::BlockDevice;
 use tfs::format::BLOCK_SIZE;
 use tfs::fs::{DirEntry, FsError, Inode, ObjKind, ROOT_OBJ};
 
-/// Trees served at once: an installed app has up to six. Each has two bits of a notification (`main.rs`).
-pub const MAX_TREES: usize = 31;
+/// Trees served at once: an installed app has up to six. Only Toren's shell opens any, so no app can take them from the others.
+pub const MAX_TREES: usize = 1024;
 /// Objects that one client can hold.
-const MAX_HELD: usize = 4096;
+const MAX_HELD: usize = 65_536;
 /// Objects that are known without being held: the ones that were used last. The client looks a path up again for each use, or
 /// uses the same folder again and again.
 const MAX_RECENT: usize = if cfg!(test) { 256 } else { 4096 };

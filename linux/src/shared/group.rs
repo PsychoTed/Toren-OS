@@ -20,8 +20,9 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use linux_raw_sys::general::SIGKILL;
 
-/// The most processes in a group, as `RLIMIT_NPROC` would limit them.
-const MAX_PROCESSES: usize = 64;
+/// The most processes in a group, as `RLIMIT_NPROC` would limit them. Steam has about 40 before a game starts, and a web browser one
+/// for each site. The host can have capabilities for fewer.
+const MAX_PROCESSES: usize = 1024;
 /// How many capabilities the host has for a process, and for each piece of a file in memory.
 const CAPABILITIES: usize = 2;
 /// The most sockets of the network that are on their way to another program. The host has a capability for each.

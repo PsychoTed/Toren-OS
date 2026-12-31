@@ -599,7 +599,7 @@ impl Shell {
         };
         let started = own_folder(id).and_then(|own| {
             let tfs = self.tfs.ok_or(Error::CapDenied)?;
-            let keyboard = Keyboard::new(self.memory_for_programs())?;
+            let keyboard = self.new_keyboard()?;
             let downloads = self.downloads(id, app.as_str(), &keyboard)?;
             let app = App {
                 place: app.as_str(),

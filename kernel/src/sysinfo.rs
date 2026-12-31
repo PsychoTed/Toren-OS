@@ -93,8 +93,8 @@ const BAR: [u64; 1] = [TOTALS];
 /// What the Event Viewer may read (ABI 0.78): the logs, and nothing about what runs now.
 const LOGS: [u64; 3] = [EVENTS, SYSTEM_LOG, HARDWARE_LOG];
 
-/// What the worker that starts installed apps may read, to tell them about the memory.
-const MEMORY_ONLY: [u64; 1] = [MEMORY];
+/// What the worker that starts installed apps may read, to tell them about the memory and how many processors there are.
+const MACHINE: [u64; 2] = [MEMORY, CPU];
 
 /// What the window that installs Toren may read, to tell what it can do with the computer.
 const DEVICES: [u64; 1] = [PCI];
@@ -129,9 +129,9 @@ impl SystemInfoCap {
         Self::with(Some(&LOGS))
     }
 
-    /// Only the memory (`MEMORY_ONLY`), for `crate::programs::installed_apps`.
-    pub fn memory() -> Option<TryArc<SystemInfoCap>> {
-        Self::with(Some(&MEMORY_ONLY))
+    /// Only what the computer has (`MACHINE`), for `crate::programs::installed_apps`.
+    pub fn machine() -> Option<TryArc<SystemInfoCap>> {
+        Self::with(Some(&MACHINE))
     }
 
     /// Only the devices (`DEVICES`), for the launch grant `setup`.
