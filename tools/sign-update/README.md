@@ -41,6 +41,22 @@ The first Toren with the key has to be installed the old way, from a stick ("Upd
 
 `sign-update check toren.pub toren.update` says what a file holds and whether the signatures are right.
 
+## The notice key
+
+A second, weaker key lies on GitHub and signs a dated "this is the latest version" every day (ADR-0058, section 8). It cannot sign
+an update. [notice.yml](../../.github/workflows/notice.yml) does it, and does nothing until the key is there:
+
+1. On GitHub, Settings > Environments > New environment, with the name `notice`. Under "Deployment branches and tags" choose "Selected
+   branches and tags" and add `main`, so that no other branch can use the key.
+2. `./sign-update new-notice-key notice.secret notice.pub`, on any computer you trust.
+3. In the same environment, "Add environment secret": the name is `TOREN_NOTICE_KEY`, and the value the line in `notice.secret`. Then delete that
+   file. No copy is needed: a lost key is replaced by a new one in the next release.
+4. Commit `notice.pub` to `user/updater/notice-keys/`. The next version of Toren trusts it.
+
+Toren sees a release when it has the tag `v` and the version, and the signed file with the name `toren-x86_64.update`.
+
+`sign-update sign-notice toren.pub OUT FILE...` is what GitHub runs, and `sign-update check-notice notice.pub FILE` says what a notice holds.
+
 ## If something is lost
 
 | Lost | Do |

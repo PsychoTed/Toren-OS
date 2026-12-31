@@ -7,8 +7,17 @@ publish = false
 build = "build.rs"
 
 [features]
-# Trusts the key in the file TOREN_UPDATE_TEST_KEY too, for tests/run.sh. Never in a release.
-test-key = []
+# Trusts the keys in the files TOREN_UPDATE_TEST_KEY and TOREN_NOTICE_TEST_KEY too, and asks the test's server, for
+# tests/run.sh. Never in a release.
+test-key = ["toren-web/test-authority"]
+
+[[bin]]
+name = "updater"
+path = "src/main.rs"
+
+[[bin]]
+name = "update-check"
+path = "src/check.rs"
 
 [dependencies]
 toren-update = { path = "../toren-update" }
@@ -18,6 +27,12 @@ zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
 [target.'cfg(target_os = "none")'.dependencies]
 libtoren = { path = "../libtoren" }
 linked_list_allocator = { version = "0.10", default-features = false }
+toren-net = { path = "../toren-net" }
+toren-web = { path = "../toren-web" }
+
+# Only so that the feature above exists everywhere.
+[target.'cfg(not(target_os = "none"))'.dependencies]
+toren-web = { path = "../toren-web" }
 
 [dev-dependencies]
 toren-update = { path = "../toren-update", features = ["sign"] }

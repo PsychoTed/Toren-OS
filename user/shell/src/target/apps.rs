@@ -56,7 +56,7 @@ const USERS_DOWNLOADS: &str = "/user/Downloads";
 const OWNERS: &str = "/user/apps/linux/.downloads";
 pub(super) const KIND: &str = "linux";
 /// The internet, not the home network, where the server of the test is.
-const NET: u64 = if cfg!(feature = "test-repository") {
+pub(super) const NET: u64 = if cfg!(feature = "test-repository") {
     np::rights::CONNECT | np::rights::LOCAL
 } else {
     np::rights::CONNECT

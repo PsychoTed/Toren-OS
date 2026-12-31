@@ -18,10 +18,11 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+pub mod notice;
 #[cfg(feature = "sign")]
 mod sign;
 #[cfg(feature = "sign")]
-pub use sign::SecretKey;
+pub use sign::{NoticeSecret, SecretKey};
 
 use ml_dsa::MlDsa87;
 use sha2::{Digest, Sha384};
@@ -34,7 +35,7 @@ const ML_AT: usize = MANIFEST + SLH_SIGNATURE;
 const SIGNED_END: usize = ML_AT + ML_SIGNATURE;
 /// The bytes before the image: 9 blocks of 4 KiB.
 pub const HEAD: usize = 9 * 4096;
-/// Both signatures are made for this purpose only (the context of FIPS 204 and 205).
+/// Both signatures of an update are made for this purpose only (the context of FIPS 204 and 205).
 const CONTEXT: &[u8] = b"toren-update-1";
 
 const MAGIC: &[u8; 16] = b"TOREN-UPDATE-1\0\0";
@@ -334,7 +335,11 @@ impl<'a> PublicKey<'a> {
 
     /// Read a key file: 16 bytes that say what it is, then the SLH-DSA and the ML-DSA key.
     pub fn parse(file: &'a [u8]) -> Option<PublicKey<'a>> {
-        let keys = file.strip_prefix(KEY_MAGIC)?;
+        PublicKey::with_magic(file, KEY_MAGIC)
+    }
+
+    fn with_magic(file: &'a [u8], magic: &[u8; 16]) -> Option<PublicKey<'a>> {
+        let keys = file.strip_prefix(magic)?;
         let (slh, ml) = keys.split_first_chunk::<SLH_KEY>()?;
         let ml = ml.try_into().ok()?;
         Some(PublicKey { slh, ml })
@@ -351,22 +356,22 @@ impl<'a> PublicKey<'a> {
         first
     }
 
-    fn signed(&self, head: &[u8; HEAD]) -> bool {
-        self.slh_signed(head) && self.ml_signed(head)
+    fn signed(&self, head: &[u8; HEAD], context: &[u8]) -> bool {
+        self.slh_signed(head, context) && self.ml_signed(head, context)
     }
 
-    fn slh_signed(&self, head: &[u8; HEAD]) -> bool {
+    fn slh_signed(&self, head: &[u8; HEAD], context: &[u8]) -> bool {
         let (Ok(key), Ok(signature)) = (
             slh_dsa::VerifyingKey::<Sha2_256s>::try_from(&self.slh[..]),
             slh_dsa::Signature::<Sha2_256s>::try_from(&head[MANIFEST..ML_AT]),
         ) else {
             return false;
         };
-        key.try_verify_with_context(&head[..MANIFEST], CONTEXT, &signature)
+        key.try_verify_with_context(&head[..MANIFEST], context, &signature)
             .is_ok()
     }
 
-    fn ml_signed(&self, head: &[u8; HEAD]) -> bool {
+    fn ml_signed(&self, head: &[u8; HEAD], context: &[u8]) -> bool {
         let (Ok(key), Ok(signature)) = (
             ml_dsa::EncodedVerifyingKey::<MlDsa87>::try_from(&self.ml[..]),
             ml_dsa::EncodedSignature::<MlDsa87>::try_from(&head[ML_AT..SIGNED_END]),
@@ -375,7 +380,7 @@ impl<'a> PublicKey<'a> {
         };
         let key = ml_dsa::VerifyingKey::<MlDsa87>::decode(&key);
         ml_dsa::Signature::<MlDsa87>::decode(&signature)
-            .is_some_and(|s| key.verify_with_context(&head[..MANIFEST], CONTEXT, &s))
+            .is_some_and(|s| key.verify_with_context(&head[..MANIFEST], context, &s))
     }
 }
 
@@ -392,7 +397,9 @@ pub fn open(head: &[u8], keys: &[PublicKey<'_>]) -> Result<Manifest, Refused> {
     if keys.is_empty() {
         return Err(Refused::NoKeys);
     }
-    if head[SIGNED_END..].iter().any(|&b| b != 0) || !keys.iter().any(|key| key.signed(head)) {
+    if head[SIGNED_END..].iter().any(|&b| b != 0)
+        || !keys.iter().any(|key| key.signed(head, CONTEXT))
+    {
         return Err(Refused::Signature);
     }
     Manifest::unproven(head)

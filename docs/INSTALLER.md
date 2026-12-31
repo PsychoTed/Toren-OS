@@ -390,6 +390,13 @@ in the installer. `make update-file` makes it unsigned. The person with the key 
 are the files in [`user/updater/keys`](../user/updater/keys/README.md) when it was built: one since 2026-12-30.
 An older Toren has none and refuses every file, so the first one with the key is installed from a stick (`update` in the boot entry "Update Toren OS").
 
+**Is there a newer version?** `update check` in an ordinary boot asks GitHub, only when it is typed ([ADR-0058](adr/0058-updates-without-erasing-the-disk.md)
+section 8). `update-check` has the network and nothing else. It fetches one file of 72 KiB, the same for everybody, and believes it only if the
+notice key signed the notice and the main key the version that it names. It follows GitHub's redirection only to GitHub's own servers over HTTPS.
+There is no notice key yet ([`user/updater/notice-keys`](../user/updater/notice-keys/README.md)), so today it says that it cannot check.
+Nothing is downloaded or installed, and the newest notice so far is not remembered yet. The QEMU case `usb-net` gives it a right answer with and without a newer
+version, one signed with another key, and one with another version's head.
+
 **Not there yet:** the lowest security version kept on the encrypted disk, fetching over the network, and verified boot. With Secure Boot off, a
 person who holds the computer can still change either slot from another system (ADR-0058, section 5).
 

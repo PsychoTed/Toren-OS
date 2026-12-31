@@ -15,6 +15,7 @@ Toren's own driver.
 QEMU's `usb-net` (CDC-ECM), id `adapter` on network `net0`, leads to a small network inside QEMU, which nothing
 outside sees. The monitor gets the keys. Exit status 0 if all is well; QEMU is stopped at the end in either case.
 """
+import os
 import re
 import socket
 import sys
@@ -158,6 +159,20 @@ def main():
             start = command(f"fetch https://{SERVER}:444/a")
             wait_for(REFUSED, start, 60)
 
+        def update_check():
+            """`update check`, with one answer of the server after the other (tests/run.sh, `make_notices`)."""
+            answer = Path(os.environ["TOREN_TEST_NOTICE"])
+            for name, said in {
+                "same": rb"\nThis is the latest version\.",
+                "newer": rb"\nToren OS 0\.99\.0 \(2033-05-18, commit abc\)\nThat version is newer than this one\.",
+                # Of another notice key, and with a head that is not the one the notice names.
+                "forged": rb"\nThe answer cannot be trusted:",
+                "changed": rb"\nThe answer cannot be trusted:",
+            }.items():
+                answer.write_bytes((answer.parent / name).read_bytes())
+                start = command("update check")
+                wait_for(said + rb".*\ntoren:/>", start, 60)
+
         def apps():
             """The app of toren-flatpak's test repository, with its runtime: installed, there, and removed."""
             app = "org.example.Hello"
@@ -237,6 +252,8 @@ def main():
             encrypted()
             step("the certificate refused" if guest else "the same over https, and another authority refused")
             if not guest:
+                update_check()
+                step("a newer version found, and false answers refused")
                 apps()
                 step("an app installed, listed and removed")
                 linux()

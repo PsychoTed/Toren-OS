@@ -106,6 +106,13 @@ pub enum Msg {
     UpdateLooking,
     UpdateNoFile,
     UpdateFailed,
+    ArgUpdate,
+    UpdateAsking,
+    UpdateLatest,
+    UpdateNewer,
+    UpdateStale,
+    UpdateUnusable,
+    UpdateNoKey,
     ArgCode,
     InstallFailed,
     TimerCalibration,
@@ -560,8 +567,8 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
             "Installerar Toren OS på disken (listar den och visar en kod först; radering kräver att koden skrivs)",
         ),
         Msg::HelpUpdate => (
-            "Update the Toren OS on the disk from a USB stick, keeping the files (asks for a code first)",
-            "Uppdaterar Toren OS på disken från en USB-sticka och behåller filerna (ber om en kod först)",
+            "Update the Toren OS on the disk from a USB stick, keeping the files (asks for a code first). `check`: is there a newer version?",
+            "Uppdaterar Toren OS på disken från en USB-sticka och behåller filerna (ber om en kod först). `check`: finns det en nyare version?",
         ),
         Msg::InstallElsewhere => (
             "This boot only updates. To install and erase the disk, restart and choose \"Install Toren OS\" in the boot menu.",
@@ -584,6 +591,31 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
             "Ingen USB-sticka har en fil som heter toren.update, så det finns inget att installera. Filen ska ligga överst på stickan, inte i en mapp.",
         ),
         Msg::UpdateFailed => ("Not updated", "Inte uppdaterad"),
+        Msg::ArgUpdate => ("[check | code]", "[check | kod]"),
+        Msg::UpdateAsking => (
+            "Asking GitHub, which sees this computer's internet address but not which version it has...",
+            "Frågar GitHub, som ser datorns internetadress men inte vilken version den har...",
+        ),
+        Msg::UpdateLatest => (
+            "This is the latest version.",
+            "Det här är den senaste versionen.",
+        ),
+        Msg::UpdateNewer => (
+            "That version is newer than this one. Toren cannot download it by itself yet: it is installed from a USB stick.",
+            "Den versionen är nyare än den här. Toren kan inte hämta den själv än: den installeras från en USB-sticka.",
+        ),
+        Msg::UpdateStale => (
+            "No newer version was found, but the answer is more than 7 days old. There may be one that somebody is hiding.",
+            "Ingen nyare version hittades, men svaret är mer än 7 dagar gammalt. Det kan finnas en som någon döljer.",
+        ),
+        Msg::UpdateUnusable => (
+            "The answer cannot be trusted: it is not signed as it should be, or this computer's clock is wrong.",
+            "Svaret går inte att lita på: det är inte rätt signerat, eller så går datorns klocka fel.",
+        ),
+        Msg::UpdateNoKey => (
+            "This Toren cannot check for new versions yet.",
+            "Den här versionen av Toren kan inte leta efter nya versioner än.",
+        ),
         Msg::ArgCode => ("[code]", "[kod]"),
         Msg::InstallFailed => (
             "Could not run the installer:",

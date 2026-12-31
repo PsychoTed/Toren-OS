@@ -378,7 +378,7 @@ make_iso() {
         cp "$LINUX_PROGRAMS"/* "$dir/boot/user/"
     fi
     [[ "$value" = @(usb_net|network_time) ]] && { cp "$LINUX_NETWORK"/* "$dir/boot/user/" || exit 2; }
-    [ "$value" = usb_net ] && { cp "$TEST_FETCH" "$dir/boot/user/fetch" && cp "$TEST_PACKAGES" "$dir/boot/user/packages" && cp "$TEST_SHELL" "$dir/boot/user/shell" || exit 2; }
+    [ "$value" = usb_net ] && { cp "$TEST_FETCH" "$dir/boot/user/fetch" && cp "$TEST_PACKAGES" "$dir/boot/user/packages" && cp "$TEST_SHELL" "$dir/boot/user/shell" && cp "$TEST_UPDATE_CHECK" "$dir/boot/user/update-check" || exit 2; }
     [[ "$value" = @(linux_shell|linux_wine|linux_windows|memory_full) ]] && cmdline="lang=en keymap=us"
     # The ordinary boot: the network service starts with the desktop's services.
     [[ "$value" = @(usb_net|network_time|usb_log_save|driver_vm_usb|driver_vm_pci|driver_vm_attack*|driver_vm_sound|driver_vm_play_sound|driver_vm_linux_sound|driver_vm_wifi*) ]] && cmdline="lang=en keymap=us"
@@ -2188,12 +2188,32 @@ if grep -q '^usb-net ' <<< "$selected"; then
     make --no-print-directory TEST_FETCH="$TEST_FETCH" test-fetch || { echo "The test's \`fetch\` failed to build." >&2; exit 2; }
     make --no-print-directory TEST_PACKAGES="$TEST_PACKAGES" TEST_SHELL="$TEST_SHELL" test-packages || { echo "The test's \`packages\` failed to build." >&2; exit 2; }
 fi
-# For `update-file`: the signing tool, two keys that are made now and thrown away, and an `updater` for each that trusts it.
+# For `update-file` and `usb-net`: the signing tool, two keys that are made now and thrown away, and an `updater` for each that trusts it.
 SIGN_UPDATE=$PWD/tools/sign-update/target/release/sign-update
 UPDATE_KEYS=$OUT/update-keys
 TEST_UPDATER=$OUT/updater
 NEXT_UPDATER=$OUT/next-updater
-if grep -q '^update-file ' <<< "$selected"; then
+TEST_UPDATE_CHECK=$OUT/update-check
+# The answers for `update check` in `usb-net`, of which tests/usb_net.py puts one at a time in the file TOREN_TEST_NOTICE.
+NOTICES=$OUT/notices
+export TOREN_TEST_NOTICE=$NOTICES/answer
+make_notices() {
+    local name version key
+    rm -rf "$NOTICES" && mkdir -p "$NOTICES" || return
+    "$SIGN_UPDATE" new-notice-key "$NOTICES/secret" "$NOTICES/pub" > /dev/null &&
+        "$SIGN_UPDATE" new-notice-key "$NOTICES/other-secret" "$NOTICES/other-pub" > /dev/null || return
+    while read -r name version key; do
+        "$SIGN_UPDATE" pack build/system.sparse "$NOTICES/packed" "$version" abc 2000000000 > /dev/null &&
+            "$SIGN_UPDATE" --secret-stdin sign "$UPDATE_KEYS/test.key" "$NOTICES/packed" "$NOTICES/signed" <<< "only for this test run" > /dev/null &&
+            TOREN_NOTICE_KEY=$(< "$NOTICES/$key") "$SIGN_UPDATE" sign-notice "$UPDATE_KEYS/test.pub" "$NOTICES/$name" "$NOTICES/signed" > /dev/null || return
+        rm "$NOTICES/signed" "$NOTICES/packed"
+    done <<< "same 0.0.1 secret
+newer 0.99.0 secret
+forged 0.99.0 other-secret"
+    # The notice of one and the head of the other.
+    { head -c 36864 "$NOTICES/newer"; tail -c 36864 "$NOTICES/same"; } > "$NOTICES/changed"
+}
+if grep -qE '^(update-file|usb-net) ' <<< "$selected"; then
     mkdir -p "$UPDATE_KEYS"
     cargo build --quiet --locked --release --manifest-path tools/sign-update/Cargo.toml &&
         for key in test other; do
@@ -2201,7 +2221,9 @@ if grep -q '^update-file ' <<< "$selected"; then
                 <<< "only for this test run" >/dev/null || exit 2
         done &&
         make --no-print-directory TEST_UPDATE_KEY="$UPDATE_KEYS/test.pub" TEST_UPDATER="$TEST_UPDATER" test-updater &&
-        make --no-print-directory TEST_UPDATE_KEY="$UPDATE_KEYS/other.pub" TEST_UPDATER="$NEXT_UPDATER" test-updater ||
+        make --no-print-directory TEST_UPDATE_KEY="$UPDATE_KEYS/other.pub" TEST_UPDATER="$NEXT_UPDATER" test-updater &&
+        make_notices &&
+        make --no-print-directory TEST_UPDATE_KEY="$UPDATE_KEYS/test.pub" TEST_NOTICE_KEY="$NOTICES/pub" TEST_UPDATE_CHECK="$TEST_UPDATE_CHECK" test-updater ||
         { echo "The test's \`updater\` or the signing tool failed to build." >&2; exit 2; }
 fi
 if grep -qE '^(usb-net|network-time) ' <<< "$selected"; then
@@ -2394,7 +2416,7 @@ run_case() {
 }
 
 export -f run_case_once run_case update_file_case install_by_hand_case install_beside_case install_disks_case install_partitions_case tfs_recovery_check extra_boot installed_sum same_files update_check menu_of new_system new_selector
-export ISO_ROOT TFS_RECOVERY SIGN_UPDATE UPDATE_KEYS TEST_UPDATER NEXT_UPDATER LINUX_PROGRAMS LINUX_DISK LINUX_SHELL LINUX_APPS LINUX_WINE LINUX_WINDOWS LINUX_WINDOWS_APPS LINUX_GTK LINUX_SOUND LINUX_SOUND_APPS OUT TIMEOUT OVMF ISO KERNEL KERNEL_SELFTEST KERNEL_CASES SELFTESTS VIRTUAL_GUEST VIRTUAL_GUEST_ACCEL
+export TEST_UPDATE_CHECK ISO_ROOT TFS_RECOVERY SIGN_UPDATE UPDATE_KEYS TEST_UPDATER NEXT_UPDATER LINUX_PROGRAMS LINUX_DISK LINUX_SHELL LINUX_APPS LINUX_WINE LINUX_WINDOWS LINUX_WINDOWS_APPS LINUX_GTK LINUX_SOUND LINUX_SOUND_APPS OUT TIMEOUT OVMF ISO KERNEL KERNEL_SELFTEST KERNEL_CASES SELFTESTS VIRTUAL_GUEST VIRTUAL_GUEST_ACCEL
 # Keep the timer and 20-vCPU parking cases away from the parallel batch.
 # DOS-192: the parking case has aborted in QEMU's host RAM code under load.
 # Keep the vCPU count and accelerator, and propagate any repeat abort.

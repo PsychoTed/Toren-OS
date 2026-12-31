@@ -169,7 +169,9 @@ updates close the way through the network and through a forged file. The way thr
 
 *Decided (John, 2026-12-27):* the files lie on GitHub Releases. The check is off until the user turns it on, and sends no identity. John's offline
 key signs every update, as in section 5. A second, weaker key on GitHub signs only a dated "this is the latest". John's key comes first,
-since nothing can be installed without it. *Not built.*
+since nothing can be installed without it. *Built so far (2026-12-31):* the notice and its rules (`user/toren-update/src/notice.rs`), making and
+checking one with `tools/sign-update`, and the shell command `update check` (`update-check`), which asks only when it is typed.
+the workflow that signs every day (`.github/workflows/notice.yml`), which waits for the key. *Not yet:* a notice key, the switch, the daily check, remembering the newest notice, and fetching the update itself.
 
 **Why a second key.** The signature on an update says that it is genuine, not that it is the newest. Somebody who controls what Toren gets can go on
 serving last year's version, whose holes are known. Only a statement that is renewed all the time shows that, and
@@ -182,15 +184,15 @@ the main key cannot sign one every day without being online.
 | Trusted by | `updater` | The program that checks, and never by `updater` |
 | Stolen | The thief can make Toren run anything | The thief can hide a new version (below) |
 
-**The notice** has a fixed size, and says only: product, architecture, the latest version with its commit time and the SHA-384 of its signed head, and the
+**The notice** has a fixed size, and says only: product, architecture, channel, the latest version with its commit time and the SHA-384 of its signed head, and the
 time it was signed. It has no text, no address and no command, so nobody can use it to show the user a message or to send Toren somewhere else.
 It has the same two signature algorithms as an update, but signs a different kind of record, under a context of its own: a notice can never
 be read as an update, even if the keys were mixed up.
 
 **What Toren does:**
 
-1. Once a day, at a random time, it fetches the notice. Everyone asks for the same address. The question holds no version, machine name, number or cookie.
-2. If the notice names a newer version, it fetches that file's head (36 KiB) and checks **the main key's** two signatures on it. Only
+1. Once a day, at a random time, it fetches one file of 72 KiB: the notice, and the head of the update file that it names. Everyone asks for the same address. The question holds no version, machine name, number or cookie.
+2. If the notice names a newer version, it checks that the head is the one named, and **the main key's** two signatures on it. Only
    then is the user told. So a thief with the notice key cannot even make Toren announce a version that does not exist.
 3. When the user asks for it, the file is fetched into memory and goes the way of a file from a stick (section 4): `updater` checks it, the user
    approves, and the idle slot is written. Nothing is downloaded or installed by itself.
@@ -248,8 +250,8 @@ file in a browser. The switch in Settings says so.
 - On a disk with Secure Boot (BOOT.md) the update must also hold a Limine signed for it. How the release has both kinds has to be settled when this is built.
 - How the user approves in the desktop. Today the question is asked only in the text console. It must be a window that only the system can draw.
 
-**For later:** test versions on a channel of their own, so that fixes can be tried before they are released (John, 2026-12-30). The notice should then name its
-channel, so leave room for it in the format.
+**For later:** test versions on a channel of their own, so that fixes can be tried before they are released (John, 2026-12-30). The notice
+names its channel, and `release` is the only one there is.
 
 **To be done first:** the lowest security version on the encrypted disk (step 3 below). With the network, holes in old versions matter more.
 

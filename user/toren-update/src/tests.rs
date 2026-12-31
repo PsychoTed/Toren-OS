@@ -177,3 +177,161 @@ fn a_system_has_a_name_for_people() {
     assert_eq!(commit("0123456789abcdef0"), None);
     assert_eq!(commit("a b"), None);
 }
+
+mod notices {
+    use super::*;
+    use crate::notice::{DAY, MAX_AGE, News, Notice, NoticeKey, Unusable, is_stale};
+
+    const SIGNED: u64 = 1_798_700_000;
+
+    fn notice() -> Notice {
+        Notice {
+            version: running().version,
+            made: running().made,
+            head_sha384: Sha384::digest(signed(0).1).into(),
+            signed: SIGNED,
+        }
+    }
+
+    /// The notice key's public file and a notice.
+    fn made() -> &'static (Vec<u8>, Vec<u8>) {
+        static MADE: OnceLock<(Vec<u8>, Vec<u8>)> = OnceLock::new();
+        MADE.get_or_init(|| {
+            // The secret of a main key: the two keys differ all the same.
+            let key = NoticeSecret::from_secret(&[0; 32]);
+            (key.public(), key.sign(&notice()))
+        })
+    }
+
+    fn open(file: &[u8], newest: u64, now: u64) -> Result<Notice, Unusable> {
+        Notice::open(file, &[NoticeKey::parse(&made().0).unwrap()], newest, now)
+    }
+
+    #[test]
+    fn a_notice_opens_with_its_key_only() {
+        let file = &made().1;
+        assert_eq!(open(file, 0, SIGNED), Ok(notice()));
+        assert_eq!(
+            Notice::open(file, &[], 0, SIGNED),
+            Err(Unusable::NotGenuine)
+        );
+        assert_eq!(open(&file[1..], 0, SIGNED), Err(Unusable::NotGenuine));
+        let places = (0..MANIFEST)
+            .step_by(37)
+            .chain((MANIFEST..HEAD).step_by(1_201));
+        for at in places.chain([ML_AT, SIGNED_END - 1, SIGNED_END, HEAD - 1]) {
+            let mut file = file.clone();
+            file[at] ^= 1;
+            assert_eq!(
+                open(&file, 0, SIGNED),
+                Err(Unusable::NotGenuine),
+                "byte {at}"
+            );
+        }
+    }
+
+    /// Neither key can do the other's work.
+    #[test]
+    fn a_notice_key_cannot_sign_an_update() {
+        let (public, file) = made();
+        assert!(PublicKey::parse(public).is_none());
+        assert!(NoticeKey::parse(signed(0).0).is_none());
+        // Even if somebody changed what a key file says it is.
+        let as_main = [&KEY_MAGIC[..], &public[16..]].concat();
+        let as_main = PublicKey::parse(&as_main).unwrap();
+        assert!(as_main != key(0));
+        assert_eq!(super::open(file, &[as_main]), Err(Refused::NotAnUpdate));
+        let update = NoticeSecret::from_secret(&[0; 32]).sign(&notice());
+        let mut update = update;
+        update[..MANIFEST].copy_from_slice(&manifest().to_bytes());
+        assert_eq!(super::open(&update, &[as_main]), Err(Refused::Signature));
+        // An update's head, signed with the main key, is no notice.
+        let as_notice = [&crate::notice::KEY_MAGIC[..], &signed(0).0[16..]].concat();
+        let as_notice = NoticeKey::parse(&as_notice).unwrap();
+        assert_eq!(
+            Notice::open(signed(0).1, &[as_notice], 0, SIGNED),
+            Err(Unusable::NotGenuine)
+        );
+    }
+
+    #[test]
+    fn time_goes_only_forward() {
+        let file = &made().1;
+        assert!(open(file, SIGNED, SIGNED).is_ok());
+        assert_eq!(open(file, SIGNED + 1, SIGNED + 1), Err(Unusable::Older));
+        assert!(open(file, 0, SIGNED - DAY).is_ok());
+        assert_eq!(open(file, 0, SIGNED - DAY - 1), Err(Unusable::Future));
+        // A clock that was set back does not refuse what follows on the newest notice.
+        assert!(open(file, SIGNED - DAY, 0).is_ok());
+        // An old notice is still genuine; that it is old is said apart.
+        assert!(open(file, 0, SIGNED + 100 * DAY).is_ok());
+        assert!(!is_stale(SIGNED, SIGNED + MAX_AGE));
+        assert!(is_stale(SIGNED, SIGNED + MAX_AGE + 1));
+        assert!(!is_stale(SIGNED, 0));
+    }
+
+    /// Signed, but with something in it that this version does not know.
+    #[test]
+    fn what_is_not_known_is_not_passed_over() {
+        let secret = NoticeSecret::from_secret(&[0; 32]);
+        // The product, the processor, the channel, the number that is 0, and the end.
+        for at in [20, 35, 50, 76, MANIFEST - 1] {
+            let mut bytes = notice().to_bytes();
+            bytes[at] ^= 1;
+            let file = secret.0.signed(&bytes, crate::notice::CONTEXT);
+            assert_eq!(open(&file, 0, SIGNED), Err(Unusable::Unknown), "byte {at}");
+        }
+    }
+
+    #[test]
+    fn a_fetched_file_says_what_is_new() {
+        let file = [&made().1, signed(0).1].concat();
+        let older = System {
+            made: 1,
+            ..running()
+        };
+        let read = |file: &[u8], main: u8, system: &System, now: u64| {
+            let notices = [NoticeKey::parse(&made().0).unwrap()];
+            crate::notice::read(file, &notices, &[key(main)], system, 0, now).map(|(_, news)| news)
+        };
+        assert_eq!(read(&file, 0, &running(), SIGNED), Ok(News::None));
+        assert_eq!(read(&file, 0, &older, SIGNED), Ok(News::Newer(running())));
+        let late = SIGNED + MAX_AGE + 1;
+        assert_eq!(read(&file, 0, &running(), late), Ok(News::Stale));
+        assert_eq!(read(&file, 0, &older, late), Ok(News::Newer(running())));
+        // A version that this Toren's main key did not sign is never told of, nor a head that was changed.
+        assert_eq!(read(&file, 1, &older, SIGNED), Err(Unusable::NotGenuine));
+        let mut changed = file.clone();
+        changed[HEAD + 40] ^= 1;
+        assert_eq!(read(&changed, 0, &older, SIGNED), Err(Unusable::NotGenuine));
+        assert_eq!(
+            read(&file[1..], 0, &older, SIGNED),
+            Err(Unusable::NotGenuine)
+        );
+    }
+
+    #[test]
+    fn only_what_the_main_key_signed_is_named() {
+        let head = signed(0).1;
+        assert_eq!(notice().named(head, &[key(0)]), Ok(manifest()));
+        assert_eq!(notice().named(head, &[key(1)]), Err(Refused::Signature));
+        assert_eq!(
+            notice().named(signed(1).1, &[key(1)]),
+            Err(Refused::Damaged)
+        );
+        let lie = Notice {
+            version: Version([9, 0, 0]),
+            ..notice()
+        };
+        assert_eq!(lie.named(head, &[key(0)]), Err(Refused::Malformed));
+        assert!(!notice().is_news(&running()));
+        assert!(lie.is_news(&running()));
+        assert!(
+            !Notice {
+                made: 1,
+                ..notice()
+            }
+            .is_news(&running())
+        );
+    }
+}

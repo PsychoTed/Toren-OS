@@ -55,9 +55,12 @@ mod json;
 #[cfg(any(test, target_os = "none"))]
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
 mod line;
-#[cfg(any(test, target_os = "none"))]
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
 mod text;
+#[cfg(target_os = "none")]
+#[path = "../../update-exit.rs"]
+mod update_exit;
+#[cfg(any(test, target_os = "none"))]
 #[cfg(target_os = "none")]
 #[path = "../../wifi-protocol.rs"]
 #[allow(dead_code)] // the service's side
@@ -251,7 +254,7 @@ mod target {
         },
         Command {
             names: &["update"],
-            usage: Usage::Arg(Msg::ArgCode),
+            usage: Usage::Arg(Msg::ArgUpdate),
             help: Msg::HelpUpdate,
             run: Shell::update,
         },

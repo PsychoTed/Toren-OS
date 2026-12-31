@@ -24,8 +24,11 @@ fn main() {}
 
 #[cfg_attr(not(target_os = "none"), allow(dead_code))] // the host runs only its tests
 mod checked;
+#[cfg_attr(not(target_os = "none"), allow(dead_code))]
+mod this;
 
 /// `VERSION` and `KEYS`, from `build.rs`.
+#[allow(dead_code)] // `NOTICE_KEYS` are for `update-check`
 mod built {
     include!(concat!(env!("OUT_DIR"), "/built.rs"));
 }
@@ -75,6 +78,7 @@ mod target {
     use crate::checked;
     use crate::secrets::Line;
     use crate::slot;
+    use crate::this;
     use alloc::string::String;
     use core::fmt::Write;
     use core::sync::atomic::{AtomicU32, Ordering};
@@ -158,7 +162,7 @@ mod target {
             say!("updater: TEST BUILD, which trusts a test key\n");
         }
         say!("updater: checking the signatures ...\n");
-        let running = checked::running();
+        let running = this::running();
         let update = match checked::check(file, &running) {
             Ok(update) => update,
             Err(why) => {
