@@ -609,6 +609,11 @@ mod page {
     use toren_gui_proto::installed::rights;
     use toren_gui_proto::powerbox::AppInfo;
 
+    const SIZE: Size = Size {
+        width: 520,
+        height: 644,
+    };
+
     #[derive(Default)]
     struct FakeGrants {
         files_off: bool,
@@ -838,6 +843,46 @@ mod page {
     }
 
     #[test]
+    fn who_draws_is_torens_choice_until_the_user_makes_one() {
+        const NEXT: &str = "From its next start it draws with the graphics card.";
+        let asks = rights::SOUND | rights::GRAPHICS;
+        let own = FakeGrants {
+            rights: Some([asks, rights::SOUND | rights::GRAPHICS]),
+            ..grants()
+        };
+        let mut ui = page_of("windows.game", own, 0, "en");
+        let shown = |ui: &Ui<Page<FakeGrants, Fake>>| {
+            let all = ui.semantics();
+            let draws = all.iter().any(|n| n.name == NEXT);
+            let names = ["Automatic", "Graphics card", "Processor"];
+            let mut chosen = all.into_iter().filter(|n| n.selected);
+            let name = chosen.find(|n| names.contains(&n.name.as_str()));
+            (name.map(|n| n.name), draws)
+        };
+        let has = |ui: &Ui<Page<FakeGrants, Fake>>| ui.app().grants_ref().rights.unwrap()[1];
+        assert_eq!(shown(&ui), (Some("Automatic".into()), true));
+        press(&mut ui, "Processor");
+        assert_eq!(shown(&ui), (Some("Processor".into()), false));
+        assert_eq!(has(&ui), rights::SOUND | rights::SAID_GRAPHICS);
+        press(&mut ui, "Graphics card");
+        assert_eq!(shown(&ui), (Some("Graphics card".into()), true));
+        assert_eq!(has(&ui), asks | rights::SAID_GRAPHICS);
+        // Another choice leaves this one as it is.
+        press(&mut ui, "May play sound");
+        assert_eq!(has(&ui), rights::GRAPHICS | rights::SAID_GRAPHICS);
+        press(&mut ui, "Automatic");
+        assert_eq!(has(&ui) & rights::SAID_GRAPHICS, 0);
+
+        // Nothing to choose without a card, or for an app that does not want one.
+        let own = FakeGrants {
+            rights: Some([rights::SOUND; 2]),
+            ..grants()
+        };
+        let ui = page_of("org.kde.kmines", own, 0, "en");
+        assert!(ui.semantics().iter().all(|n| n.name != "Automatic"));
+    }
+
+    #[test]
     fn the_page_of_an_installed_app_fits_in_its_window_in_every_language() {
         for (language, _) in crate::TRANSLATIONS {
             let grants = FakeGrants {
@@ -974,7 +1019,7 @@ mod list {
     const FIREFOX: &str = "org.mozilla.firefox";
     const LIST: Size = Size {
         width: 640,
-        height: 600,
+        height: 644,
     };
 
     fn own() -> Own {
@@ -1076,7 +1121,10 @@ mod list {
         click(&mut ui, "Allow");
         assert_eq!(rows(&ui)[0], "Fire[U+202E]fox, Allowed");
         // The user is not asked about it any more.
-        assert_eq!(has(), rights::ALL & !rights::FILES | rights::SAID_HOME);
+        assert_eq!(
+            has(),
+            rights::INTERNET | rights::SOUND | rights::HOME | rights::SAID_HOME
+        );
         click(&mut ui, "Don’t allow");
         assert_eq!(rows(&ui)[0], name);
         // One that cannot be changed stays as it was, and that is said.

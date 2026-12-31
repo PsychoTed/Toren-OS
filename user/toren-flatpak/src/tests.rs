@@ -13,6 +13,7 @@ use toren_shelf::Block;
 
 const HELLO: &str = "app/org.example.Hello/x86_64/stable";
 const WORDS: &str = "runtime/org.example.Hello.Words/x86_64/stable";
+const DRIVERS: &str = "runtime/org.freedesktop.Platform.GL.default/x86_64/1";
 const OTHER: &str = "app/org.example.Other/x86_64/stable";
 const PLATFORM: &str = "runtime/org.example.Platform/x86_64/1";
 /// After the signatures were made.
@@ -109,11 +110,11 @@ fn open_loose(checksum: Checksum, data: &[u8], piece: usize) -> Result<(bool, Ve
     Ok((info.is_executable, content))
 }
 
-/// All files of all three, as `ostree ls` shows them, without what we do not read: owners and folders' checksums.
+/// All files of all of them, as `ostree ls` shows them, without what we do not read: owners and folders' checksums.
 #[test]
 fn everything_is_as_the_tools_see_it() {
     let mut ours = Vec::new();
-    for name in [PLATFORM, HELLO, OTHER, WORDS] {
+    for name in [PLATFORM, HELLO, OTHER, WORDS, DRIVERS] {
         let (checksum, store) = Store::fetch(name);
         ours.push(format!("{name} {checksum}"));
         let commit = Commit::parse(&checksum, &store.metadata[&checksum]).unwrap();

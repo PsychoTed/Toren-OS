@@ -8,7 +8,8 @@
 //! |---|---|
 //! | `linux/<id>/<version>/` | An app: `metadata`, what it says about itself, and `files`, which it sees as `/app` |
 //! | `linux/<id>/<version>/extensions/<part>/<version>/` | Which version of a part, that Flathub has apart, is among its files |
-//! | `runtimes/<id>/<branch>/<version>/` | What several apps share: `metadata`, and `files`, which they see as `/usr` |
+//! | `runtimes/<id>/<branch>/<version>/` | What several apps share: `metadata`, and `files`, which they see as `/usr`. What draws with the graphics card is one too, which they see as `/graphics` |
+//! | `draw/<id>` | `1` if the app is to have that: the shell writes it, from what the user lets the app do |
 //! | `files/share/runtime/locale/<language>/` in both | What they say in the user's language |
 //! | `.new/` | What is being installed. Emptied first by every command that changes something |
 //! | `.old/` | What was removed or replaced. The files go when no program that runs has them any more |
@@ -50,6 +51,7 @@ use toren_flatpak::{Checksum, Index, Keys, Manifest, PROCESSOR, Summary, is_name
 const VERIFIED: &str = "verified-";
 const APPS: &str = "linux";
 const RUNTIMES: &str = "runtimes";
+const DRAW: &str = "draw";
 const NEW: &str = ".new";
 const OLD: &str = ".old";
 const INDEX: &str = ".index";
@@ -169,7 +171,11 @@ pub struct Installed {
     pub runtime: String,
     /// Which one of that is there.
     pub runtime_version: String,
-    /// What of the two is there without the user's language, which the server may have.
+    /// What draws for it with the graphics card, as `runtime/org.freedesktop.Platform.GL.default/x86_64/25.08`, and which one of that is
+    /// there. Both are empty for an app that does not have it.
+    pub driver: String,
+    pub driver_version: String,
+    /// What of the app and its runtime is there without the user's language, which the server may have.
     pub untranslated: Vec<Untranslated>,
     /// The app's parts that Flathub has apart from it.
     pub extensions: Vec<Extension>,
@@ -212,10 +218,24 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
         let runtime_place = [RUNTIMES, base, branch];
         let app_place = [APPS, id];
         let mut missing = Vec::new();
-        for (app, place) in [(&shared, &runtime_place[..]), (&app, &app_place)] {
+        for (app, place) in [(shared, &runtime_place[..]), (app, &app_place)] {
             if self.find_folder(place, &version(&app.commit))?.is_none() {
                 missing.push((app, place));
             }
+        }
+        let driver = match self.draws(id)? {
+            true => tool::shared_drivers(Manifest::new(shared.manifest)),
+            false => None,
+        };
+        let driver_place = [RUNTIMES, tool::DRIVERS, driver.unwrap_or_default()];
+        let driver = driver.map(tool::drivers_name);
+        if let Some(name) = &driver
+            && let Some(new) = list.find(name)?
+            && self
+                .find_folder(&driver_place, &version(&new.commit))?
+                .is_none()
+        {
+            missing.push((new, &driver_place[..]));
         }
         let own = version(&app.commit);
         let mut extensions = Vec::new();
@@ -286,6 +306,11 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
         let apps = self.disk.lookup(root, APPS)?.ok_or(Error::NotInstalled)?;
         self.disk.lookup(apps, id)?.ok_or(Error::NotInstalled)?;
         self.discard(&[APPS], id)?;
+        if let Some(draw) = self.disk.lookup(root, DRAW)?
+            && self.disk.lookup(draw, id)?.is_some()
+        {
+            self.disk.remove(draw, id)?;
+        }
         self.remove_unused_runtimes()?;
         self.clean()
     }
@@ -302,7 +327,7 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
                 None => continue,
             };
             for (version, _) in versions {
-                let manifest = self.manifest_of(&id, &version)?;
+                let manifest = self.manifest_of(&[APPS, &id, &version])?;
                 let manifest = Manifest::new(&manifest);
                 let extensions = self.extensions_of(&id, &version, manifest)?;
                 let runtime = tool::runtime_of(&id, manifest).unwrap_or_default().into();
@@ -312,6 +337,8 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
                     version,
                     runtime,
                     runtime_version: String::new(),
+                    driver: String::new(),
+                    driver_version: String::new(),
                     untranslated: Vec::new(),
                     extensions,
                 });
@@ -328,13 +355,28 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
                 let name = format!("runtime/{id}{ENDS}/{PROCESSOR}/{branch}");
                 let place = [RUNTIMES, id, branch, &app.runtime_version];
                 app.untranslated.extend(self.untranslated(&place, name)?);
+                if self.draws(&app.id)? {
+                    let manifest = self.manifest_of(&place)?;
+                    if let Some(branch) = tool::shared_drivers(Manifest::new(&manifest)) {
+                        app.driver_version = self.version_at(tool::DRIVERS, branch)?;
+                        app.driver = tool::drivers_name(branch);
+                    }
+                }
             }
         }
         Ok(found)
     }
 
-    fn manifest_of(&mut self, id: &str, version: &str) -> Result<String> {
-        let file = self.find_folder(&[APPS, id, version], "metadata")?;
+    /// Whether the app is to have what draws with the graphics card.
+    fn draws(&mut self, id: &str) -> Result<bool> {
+        let Some(file) = self.find_folder(&[DRAW], id)? else {
+            return Ok(false);
+        };
+        Ok(self.disk.read(file, 1)? == b"1")
+    }
+
+    fn manifest_of(&mut self, place: &[&str]) -> Result<String> {
+        let file = self.find_folder(place, "metadata")?;
         let file = file.ok_or(GONE)?;
         let text = self.disk.read(file, INDEX_MAX)?;
         String::from_utf8(text).map_err(|_| GONE)
@@ -342,9 +384,13 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
 
     /// The version of a runtime that is there, or nothing.
     fn version_of(&mut self, name: &str) -> Result<String> {
-        let Some((id, branch)) = runtime(name) else {
-            return Ok(String::new());
-        };
+        match runtime(name) {
+            Some((id, branch)) => self.version_at(id, branch),
+            None => Ok(String::new()),
+        }
+    }
+
+    fn version_at(&mut self, id: &str, branch: &str) -> Result<String> {
         let Some(folder) = self.find_folder(&[RUNTIMES, id], branch)? else {
             return Ok(String::new());
         };
@@ -446,7 +492,7 @@ fn append(all: &mut Vec<u8>, piece: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// How much there is to fetch if the list has a newer version of the app, of its parts or of its runtime, or what one of them lacks in the
+/// How much there is to fetch if the list has a newer version of the app, of its parts, of its runtime or of what draws for it, or what one of them lacks in the
 /// user's language. One that is no longer in the list stays as it is.
 pub(crate) fn newer(list: &(Checksum, Vec<u8>), app: &Installed) -> Result<Option<u64>> {
     let list = Summary::parse(&list.0, &list.1)?;
@@ -458,6 +504,7 @@ pub(crate) fn newer(list: &(Checksum, Vec<u8>), app: &Installed) -> Result<Optio
     for (name, own) in [
         (app_name, &app.version),
         (format!("runtime/{}", app.runtime), &app.runtime_version),
+        (app.driver.clone(), &app.driver_version),
     ] {
         if let Some(found) = list.find(&name)?
             && version(&found.commit) != *own

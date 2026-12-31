@@ -93,6 +93,8 @@ pub const RIGHTS: &[u8] = b"rights";
 
 /// Installed programs (ADR-0065). Whoever installs has the whole folder as a tree, and only one at a time does.
 pub const INSTALLED_ROOT: &[u8] = b"/apps";
+/// In it: which apps are to have what draws with the graphics card, a file for each by its id. Of all there only this is the shell's to write.
+const DRAW: &[u8] = b"draw";
 
 /// The home of the one user there is until there are accounts (ADR-0038).
 pub const HOME_ROOT: &[u8] = b"/user";
@@ -253,7 +255,7 @@ pub fn hidden(access: Access, path: &[u8]) -> Option<&'static [u8]> {
 }
 
 /// May a request `op` on `path` come through `tfs-apps`? It reads the installed programs, of which it
-/// can hand on a folder that nobody changes, and hands on the folder of one app in
+/// can hand on a folder that nobody changes, says in [`DRAW`] which of them draw with the graphics card, and hands on the folder of one app in
 /// [`LINUX_APPS_ROOT`], which it can make. It keeps the Windows programs in [`WINDOWS_APPS_ROOT`] itself, since
 /// nothing installs them for it, and so has that as a whole. It can clear one of those in [`LOOSE`] or [`REMOVED`]. What the
 /// user lets an app do is in the file [`RIGHTS`] beside the app's own folders, for the worker to read and to write. It makes the
@@ -263,8 +265,14 @@ fn check_apps(op: u32, path: &[u8]) -> Option<bool> {
     let (path, len) = parts(path)?;
     let path = &path[..len];
     let (installed, installed_len) = parts(INSTALLED_ROOT)?;
-    if path.starts_with(&installed[..installed_len]) {
-        return Some(matches!(op, LIST | READ | TREE_TO_READ));
+    if let Some(inside) = path.strip_prefix(&installed[..installed_len]) {
+        return Some(match op {
+            LIST | READ | TREE_TO_READ => true,
+            // For the package service to know, which has no other folder.
+            MKDIR => matches!(inside, [DRAW]),
+            WRITE => matches!(inside, [DRAW, app] if !app.starts_with(b".")),
+            _ => false,
+        });
     }
     let (own, own_len) = parts(LINUX_APPS_ROOT)?;
     let own = &own[..own_len];
@@ -595,6 +603,21 @@ mod tests {
             }
             assert!(tree(TREE_TO_READ, path) && !tree(TREE, path), "{path:?}");
         }
+        // Which apps are to have what draws with the graphics card, for the package service.
+        for (op, path, may) in [
+            (MKDIR, &b"/apps/draw"[..], true),
+            (WRITE, b"/apps/draw/org.kde.kmines", true),
+            (WRITE, b"/apps/draw", false),
+            (WRITE, b"/apps/draw/.new", false),
+            (WRITE, b"/apps/draw/org.kde.kmines/x", false),
+            (WRITE, b"/apps/draw/../linux", false),
+            (WRITE, b"/apps/linux/org.kde.kmines", false),
+            (MKDIR, b"/apps/draw/org.kde.kmines", false),
+            (REMOVE, b"/apps/draw/org.kde.kmines", false),
+        ] {
+            assert_eq!(ok(Access::Apps, op, &[path]), may, "op {op} {path:?}");
+        }
+        assert!(!tree(TREE, b"/apps/draw"));
         // The apps' own folders: made and handed on, and not looked into.
         for path in [&b"/user"[..], b"/user/apps", b"/user/apps/linux", DATA] {
             assert!(ok(Access::Apps, MKDIR, &[path]), "{path:?}");

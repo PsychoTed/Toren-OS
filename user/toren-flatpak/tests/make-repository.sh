@@ -21,7 +21,7 @@ sign=(--gpg-sign="$key" --gpg-homedir="$work/keys")
 
 runtime=$work/runtime
 mkdir -p "$runtime/files/bin" "$runtime/files/etc" "$runtime/files/lib/empty"
-printf '[Runtime]\nname=org.example.Platform\nruntime=org.example.Platform/x86_64/1\nsdk=org.example.Platform/x86_64/1\n\n[Extension org.example.Platform.Locale]\ndirectory=share/runtime/locale\n' > "$runtime/metadata"
+printf '[Runtime]\nname=org.example.Platform\nruntime=org.example.Platform/x86_64/1\nsdk=org.example.Platform/x86_64/1\n\n[Extension org.example.Platform.Locale]\ndirectory=share/runtime/locale\n\n[Extension org.freedesktop.Platform.GL]\nversions=1;1-extra;1.4\nversion=1.4\ndirectory=lib/GL\nsubdirectories=true\nno-autodownload=true\n' > "$runtime/metadata"
 # Too large for a delta, and small when it is packed.
 { yes 'a line of a large library' || true; } | head -c 3000000 > "$runtime/files/lib/large.so"
 printf '#!/bin/busybox sh\n' > "$runtime/files/bin/sh"
@@ -67,6 +67,11 @@ mkdir -p "$app/files/share/more/words" "$app/files/lib/debug" "$work/words/files
 printf '[Runtime]\nname=org.example.Hello.Words\n\n[ExtensionOf]\nref=app/org.example.Hello/x86_64/stable\n' > "$work/words/metadata"
 printf 'yes\nno\n' > "$work/words/files/short/list"
 
+# What draws with the graphics card, for all apps on this runtime.
+mkdir -p "$work/drivers/files/lib"
+printf '[Runtime]\nname=org.freedesktop.Platform.GL.default\n\n[ExtensionOf]\nref=runtime/org.example.Platform/x86_64/1\n' > "$work/drivers/metadata"
+printf 'draws\n' > "$work/drivers/files/lib/libdriver.so"
+
 repository=$work/repository
 export_it() {
     local time
@@ -78,6 +83,7 @@ export_it --subset=verified "$repository" "$app" stable
 export_it --runtime --files=files "$repository" "$work/org.example.Platform.Locale" 1
 export_it --runtime --files=files "$repository" "$work/org.example.Hello.Locale" stable
 export_it --runtime --files=files "$repository" "$work/words" stable
+export_it --runtime --files=files "$repository" "$work/drivers" 1
 # This one says that it has translations and another part, and the server has none.
 sed -i s/org.example.Hello/org.example.Other/g "$app/metadata"
 # Nothing is known of this one but its name.
@@ -117,7 +123,7 @@ publish() {
 }
 publish repository
 gpg --homedir "$work/keys" --export "$key" > key.gpg
-for name in runtime/org.example.Platform/x86_64/1 app/org.example.{Hello,Other}/x86_64/stable runtime/org.example.Hello.Words/x86_64/stable; do
+for name in runtime/org.example.Platform/x86_64/1 app/org.example.{Hello,Other}/x86_64/stable runtime/org.{example.Hello.Words/x86_64/stable,freedesktop.Platform.GL.default/x86_64/1}; do
     commit=$(cat "$repository/refs/heads/$name")
     echo "$name $commit"
     ostree --repo="$repository" ls -R -C "$commit"
