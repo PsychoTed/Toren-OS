@@ -1,3 +1,3 @@
-### Tests: the hostile Linux program says what it saw when it finds no way past the library (DOS-353)
+### Tests: the hostile Linux program knows more than one way past the library (DOS-353)
 
-- It happened once in CI and the cause is not known. The message now has the size and a sum of the code, and what follows each `syscall` that returns soon.
+- `linux-confine` and `linux-filter` failed when the compiler made the library's code a little different, because one way was in a single place. If there is none, the message says what the code looked like.
