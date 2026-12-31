@@ -1048,7 +1048,7 @@ impl Shell {
             // It gives a copy to programs that share the memory of a pipe with the first one.
             shared("wake", wake.handle(), rights::SEND),
         ]);
-        grants.add(named().map(|(name, folder)| own(name, &folder.handle, rights::SEND)));
+        grants.add(named().map(|(name, folder)| own(name, &folder.handle, ask)));
         // The way to the desktop (ADR-0055), for the service alone, and only if there is one.
         grants.add(windows);
         // Its programs' sound goes through it alone, too.
@@ -1088,8 +1088,7 @@ impl Shell {
         ]);
         let console = self.out.console;
         grants.add(console.map(|console| shared("console", console, rights::WRITE)));
-        grants
-            .add(named().map(|(name, folder)| shared(name, folder.handle.handle(), rights::SEND)));
+        grants.add(named().map(|(name, folder)| shared(name, folder.handle.handle(), ask)));
         // For the runtime itself, while it prepares the start.
         let font = desktop.and_then(|desktop| desktop.font);
         grants.add(font.map(|handle| SpawnGrant {
