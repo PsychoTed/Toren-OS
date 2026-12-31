@@ -755,7 +755,10 @@ proptest! {
                     let there = all(&mut disk, *file);
                     // One part more than the file has, which must not be there.
                     for start in (0..=there.len()).step_by(MAPPED_BYTES) {
-                        let kept = seen.pages(&shared, 0, *file, start as u64, 3);
+                        // The first time the server may only have dropped a part that was kept for a read. Those
+                        // are not of `seen`, so that makes no room for it.
+                        let kept = || seen.pages(&shared, 0, *file, start as u64, 3);
+                        let kept = kept().or_else(|_| kept());
                         let kept = kept.map(|(data, _)| data).unwrap_or_default();
                         let end = there.len().min(start + MAPPED_BYTES);
                         prop_assert_eq!(&kept, &there[start..end]);
