@@ -47,7 +47,7 @@ fn problems_besides_the_link(r: &Report, dest: &Path) -> Vec<(String, String)> {
 fn whole_volume_copies_and_a_second_copy_overwrites_nothing() {
     let img = write_temp("cp-all", &sealed_disk());
     let mut pool = open(&img, Unlock::Typed(PASSWORD)).unwrap();
-    let (vol, obj) = resolve(&mut pool, &PoolPath::parse("/")).unwrap();
+    let (vol, obj) = resolve(&mut pool, &PoolPath::parse("/"), None).unwrap();
     let out = fresh_dir("cp-all");
     let dest = out.join("home");
     let mut seen = Vec::new();
@@ -81,7 +81,7 @@ fn whole_volume_copies_and_a_second_copy_overwrites_nothing() {
         "the root itself exists: {:?}",
         r.problems
     );
-    let (_, a) = resolve(&mut pool, &PoolPath::parse("/a.txt")).unwrap();
+    let (_, a) = resolve(&mut pool, &PoolPath::parse("/a.txt"), None).unwrap();
     let r = copy_out(
         &mut pool,
         vol,
@@ -123,7 +123,7 @@ fn damaged_data_is_reported_and_the_rest_is_copied() {
             std::fs::remove_file(img).unwrap();
             continue;
         };
-        let (vol, obj) = resolve(&mut pool, &PoolPath::parse("/")).unwrap();
+        let (vol, obj) = resolve(&mut pool, &PoolPath::parse("/"), None).unwrap();
         let out = fresh_dir(&format!("cp-damaged-{block}"));
         let dest = out.join("home");
         let r = copy_out(&mut pool, vol, obj, "/", &dest, &mut |_| {});

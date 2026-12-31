@@ -8,10 +8,11 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use common::*;
+use tfs::fs::ROOT_OBJ;
 use tfs_recovery::{OpenError, PoolPath, Unlock, open, resolve};
 
 fn read_file(pool: &mut tfs_recovery::Pool, path: &str) -> Vec<u8> {
-    let (vol, obj) = resolve(pool, &PoolPath::parse(path)).unwrap();
+    let (vol, obj) = resolve(pool, &PoolPath::parse(path), None).unwrap();
     let size = pool.fs.stat(vol, obj).unwrap().size;
     pool.fs.read(vol, obj, 0, size as usize).unwrap()
 }
@@ -128,6 +129,52 @@ fn command_line_info_and_ls() {
     assert_eq!(code, 3, "{err}");
     let (code, _, _) = cli(&[p, "frobnicate"], "");
     assert_eq!(code, 2);
+    std::fs::remove_file(path).unwrap();
+}
+
+/// What was removed or changed after a snapshot is still found in it, by its name or its number.
+#[test]
+fn a_snapshot_has_what_the_volume_had() {
+    let mut number = 0;
+    let image = sealed_pool_then(4096, |fs, vol| {
+        number = fs.snapshot(vol, b"before").unwrap();
+        let docs = fs.lookup(vol, ROOT_OBJ, b"docs").unwrap().unwrap().obj;
+        fs.unlink(vol, docs, b"notes.md").unwrap();
+        let a = fs.lookup(vol, ROOT_OBJ, b"a.txt").unwrap().unwrap().obj;
+        fs.write(vol, a, 0, b"HELLO").unwrap();
+        fs.snapshot(vol, b"after").unwrap();
+    });
+    let path = write_temp("snapshot", &image);
+    let p = path.to_str().unwrap();
+    let run = |args: &[&str]| cli(&[&["--secret-stdin"], args].concat(), PASSWORD);
+
+    let (code, out, err) = run(&[p, "snapshots"]);
+    assert_eq!(code, 0, "{err}");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 2, "{out}");
+    assert!(lines[0].trim_start().starts_with(&format!("{number} ")));
+    assert!(lines[0].ends_with(" before") && lines[1].ends_with(" after"));
+    assert_eq!(run(&[p, "snapshots", "home:"]).1, out);
+
+    let number = number.to_string();
+    for (snapshot, has_notes) in [("before", true), (&number, true), ("after", false)] {
+        let (code, out, err) = run(&["--snapshot", snapshot, p, "ls", "/docs"]);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(out.contains("notes.md"), has_notes, "{snapshot}: {out}");
+    }
+    let to = path.with_extension("copy");
+    let to = to.to_str().unwrap();
+    let (code, _, err) = run(&["--snapshot", "before", p, "cp", "/a.txt", to]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(std::fs::read(to).unwrap(), b"hello from Toren\n");
+    let (code, _, err) = run(&["--snapshot", "never", p, "ls"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("home has no snapshot never"), "{err}");
+    assert_eq!(run(&["--snapshot", "before", p, "info"]).0, 2);
+    assert_eq!(run(&[p, "ls", "--snapshot"]).0, 2);
+
+    assert_eq!(std::fs::read(&path).unwrap(), image, "the image changed");
+    std::fs::remove_file(to).unwrap();
     std::fs::remove_file(path).unwrap();
 }
 
