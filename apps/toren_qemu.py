@@ -165,7 +165,7 @@ class Toren:
                         f"VGA,xres={self.screen[0]},yres={self.screen[1]},vgamem_mb=256"]
         self.qemu = subprocess.Popen(
             [self.qemu_binary, "-M", "q35", "-cpu", "max", "-m", self.memory, "-smp", "2",
-             "-nic", "none", "-cdrom", self.iso, "-display", "none",
+             "-nic", "none", *(["-cdrom", self.iso] if self.iso else []), "-display", "none",
              "-serial", "stdio", "-monitor", "none",
              "-qmp", f"unix:{self.monitor},server,nowait", "-no-reboot", *devices],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
