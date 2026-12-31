@@ -2598,3 +2598,185 @@ fn many_files_are_removed_in_several_transactions() {
     files.sync().unwrap();
     assert!(txg() - before >= 4);
 }
+
+/// A home with files in it, as an app's tree 0 that is closed.
+fn home() -> (Shared, Disk<Checked>) {
+    let shared = service();
+    {
+        let service = &mut shared.borrow_mut().0;
+        let make = |fs: &mut tfs::fs::Fs<MemDevice>, vol, dir, name: &[u8]| {
+            fs.mkdir(vol, dir, name).map(drop)
+        };
+        for path in [
+            &b"/user"[..],
+            b"/user/apps",
+            b"/user/settings",
+            b"/user/.trash",
+            b"/user/Music",
+            b"/user/Music/apps",
+        ] {
+            service.mutate(path, make).unwrap();
+        }
+        service.write(b"/user/letter", 0, b"text").unwrap();
+    }
+    let root = shared
+        .borrow_mut()
+        .0
+        .open_home_tree(0, &[&KEY[..], &[0]].concat(), 5)
+        .unwrap();
+    (shared.clone(), Disk::new(Checked(shared), root))
+}
+
+fn set_open(shared: &Shared, is_open: bool) {
+    let request = [&KEY[..], &[u8::from(is_open)]].concat();
+    shared.borrow_mut().0.set_home_open(&request).unwrap();
+}
+
+#[test]
+fn the_home_is_closed_until_the_user_opens_it() {
+    let (shared, mut app) = home();
+    let root = app.root();
+    let denied = refused(ERR_DENIED);
+    let letter = {
+        let (service, _) = &mut *shared.borrow_mut();
+        let (fs, vol) = service.fs().unwrap();
+        fs.resolve(vol, b"/user/letter").unwrap()
+    };
+    // Every operation there is, also the ones that come later.
+    let refuses_all = || {
+        for op in 40..70 {
+            for node in [root, letter] {
+                let payload = [&node.to_le_bytes()[..], &root.to_le_bytes(), &[0; 20]].concat();
+                if op != TREE_RELEASE {
+                    assert_eq!(asked(&shared, None, op, &payload), denied, "op {op}");
+                }
+            }
+        }
+    };
+    refuses_all();
+    set_open(&shared, true);
+    let file = find(&mut app, &[b"letter"]).unwrap();
+    app.hold(file);
+    assert_eq!(contents(&mut app, file).unwrap(), b"text");
+    app.write_file(file, 0, b"T").unwrap();
+    set_open(&shared, false);
+    refuses_all();
+    assert!(contents(&mut app, file).is_err() && app.write_file(file, 0, b"no").is_err());
+    // A program that has the file open goes on with it.
+    set_open(&shared, true);
+    assert_eq!(contents(&mut app, file).unwrap(), b"Text");
+}
+
+#[test]
+fn closing_the_home_takes_the_memory_of_its_files() {
+    let (shared, mut app) = home();
+    set_open(&shared, true);
+    let file = find(&mut app, &[b"letter"]).unwrap();
+    app.hold(file);
+    let memory = map(&shared, 0, file, 0, true).unwrap().unwrap();
+    memory.0.borrow_mut()[0] = b'n';
+    set_open(&shared, false);
+    assert!(!lives(&memory));
+    // What the program did before counts, and nothing after it.
+    memory.0.borrow_mut()[1] = b'o';
+    set_open(&shared, true);
+    assert_eq!(contents(&mut app, file).unwrap(), b"next");
+}
+
+#[test]
+fn a_door_to_a_file_in_the_home_closes_with_it() {
+    let (shared, mut app) = home();
+    set_open(&shared, true);
+    let file = find(&mut app, &[b"letter"]).unwrap();
+    app.hold(file);
+    let door = shared.borrow_mut().0.open_door(0).unwrap();
+    app.set_door_file(&[door], file, true, true).unwrap();
+    let read = [&file.to_le_bytes()[..], &[0; 8], &4u32.to_le_bytes()].concat();
+    let ask = || asked(&shared, Some(door), TREE_READ, &read);
+    assert_eq!(ask(), (TREE_READ, b"text".to_vec()));
+    set_open(&shared, false);
+    assert_eq!(ask(), refused(ERR_DENIED));
+}
+
+#[test]
+fn what_is_not_for_apps_is_not_in_the_home() {
+    let (shared, mut app) = home();
+    set_open(&shared, true);
+    let root = app.root();
+    let names = |app: &mut Disk<Checked>, folder| -> Vec<_> {
+        let entries = app.list(folder).unwrap().into_iter();
+        entries.map(|entry| entry.name).collect()
+    };
+    assert_eq!(names(&mut app, root), [&b"Music"[..], b"letter"]);
+    let total = asked(
+        &shared,
+        None,
+        TREE_LIST,
+        &[&root.to_le_bytes()[..], &[0; 4]].concat(),
+    );
+    assert_eq!(total.1[..4], 2u32.to_le_bytes());
+    let music = find(&mut app, &[b"Music"]).unwrap();
+    let letter = find(&mut app, &[b"letter"]).unwrap();
+    let missing = HostError::NotFound;
+    let denied = asked(&shared, None, TREE_DOOR_FILE, &[0; 16]).0;
+    assert_eq!(denied, FAILURE);
+    for name in [&b"apps"[..], b"settings", b".trash"] {
+        assert_eq!(find(&mut app, &[name]), Err(missing));
+        assert_eq!(find(&mut app, &[name, b"x"]), Err(missing));
+        assert_eq!(app.remove(root, name), Err(missing));
+        // Not taken out, and nothing put in its place.
+        assert_eq!(app.rename(root, name, music, b"mine"), Err(missing));
+        assert!(app.rename(root, b"Music", root, name).is_err());
+        assert!(app.create(root, name, Kind::Folder, 0o755).is_err());
+        assert!(app.create(root, name, Kind::File, 0o644).is_err());
+        assert!(app.create_link(root, name, b"/x").is_err());
+        assert!(app.add_name(letter, root, name).is_err());
+    }
+    // The same names further in are the user's.
+    let own = find(&mut app, &[b"Music", b"apps"]).unwrap();
+    app.create(own, b"settings", Kind::File, 0o644).unwrap();
+    app.rename(root, b"letter", music, b"settings").unwrap();
+    assert_eq!(names(&mut app, music), [&b"apps"[..], b"settings"]);
+    // Nor can they come back when there is none.
+    let service = &mut shared.borrow_mut().0;
+    let (fs, vol) = service.fs().unwrap();
+    let user = fs.resolve(vol, b"/user").unwrap();
+    fs.rmdir(vol, user, b".trash").unwrap();
+    let request = [&user.to_le_bytes()[..], &[1, 0, 0], b".trash"].concat();
+    assert_eq!(
+        service.check(0, None, TREE_CREATE, &request),
+        Err(ERR_DENIED)
+    );
+}
+
+#[test]
+fn only_its_key_opens_a_home() {
+    let (shared, _app) = home();
+    let service = &mut shared.borrow_mut().0;
+    assert_eq!(
+        service.open_home_tree(1, &[&KEY[..], &[0]].concat(), 5),
+        Err(crate::protocol::ERR_EXISTS)
+    );
+    assert_eq!(service.open_home_tree(1, b"short", 5), Err(ERR_MALFORMED));
+    for (request, code) in [
+        ([[8; 16].as_slice(), &[1]].concat(), ERR_NOT_FOUND),
+        ([&KEY[..], &[2]].concat(), ERR_MALFORMED),
+        ([&KEY[1..], &[1]].concat(), ERR_MALFORMED),
+        (Vec::new(), ERR_MALFORMED),
+    ] {
+        assert_eq!(service.set_home_open(&request), Err(code));
+    }
+    // One that only reads.
+    let request = [&[8; 16][..], &[1]].concat();
+    let root = service.open_home_tree(1, &request, 5).unwrap();
+    service.set_home_open(&request).unwrap();
+    let request = [&root.to_le_bytes()[..], &[1, 0, 0], b"new"].concat();
+    let made = service.handle_tree(1, TREE_CREATE, &request, &mut [0; MAX_REPLY], 5);
+    assert_eq!(made.0, FAILURE);
+    // The app is gone, and its key with it.
+    service.close_tree(0);
+    let request = [&KEY[..], &[1]].concat();
+    assert_eq!(service.set_home_open(&request), Err(ERR_NOT_FOUND));
+    // Nobody has the home as an ordinary tree.
+    assert_eq!(service.open_tree(1, b"/user", 5, false), Err(ERR_DENIED));
+}

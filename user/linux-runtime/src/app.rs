@@ -6,13 +6,25 @@
 //! newer runtime shows too.
 
 use alloc::vec::Vec;
-use linux_image::places::{APP, DOWNLOADS, HOME, LOG, RUNTIME};
+use linux_image::places::{APP, DOWNLOADS, HOME, LOG, RUNTIME, USER};
 use toren_linux::{Files, HostError, Kind, Node};
 
 /// Settings of the whole system: here, and in the runtime.
 const SETTINGS: &[u8] = b"etc";
 /// Where programs save what they fetch: a folder in the home, and the place that it is a link to.
 pub const FETCHED: (&[u8], &[u8]) = (b"Downloads", b"/downloads");
+/// The user's folders by the names that programs know them by, for an app that can have all files: in its home, links to those in
+/// [`USER`]. Not the one for what it fetches.
+const USERS: [(&[u8], &[u8]); 5] = [
+    (b"Desktop", b"DESKTOP"),
+    (b"Documents", b"DOCUMENTS"),
+    (b"Music", b"MUSIC"),
+    (b"Pictures", b"PICTURES"),
+    (b"Videos", b"VIDEOS"),
+];
+/// Where programs read which folder is for what. Without the file GLib knows only the first.
+const USERS_LIST: &[u8] = b"user-dirs.dirs";
+
 /// The same user as in every process here (`USER`). D-Bus refuses a user that it finds no name for.
 const PASSWD: &[u8] =
     b"user:x:1000:1000:user:/home:/bin/sh\nnobody:x:65534:65534:nobody:/:/bin/false\n";
@@ -96,8 +108,8 @@ pub fn locale(files: &mut impl Files, language: &str) -> Option<&'static [u8]> {
 }
 
 /// Make what is missing in `/`. `random` is for the number of this machine, which is another one for each app, so that they
-/// cannot tell that they are on the same.
-pub fn prepare(files: &mut impl Files, random: [u8; 16]) -> Result<(), HostError> {
+/// cannot tell that they are on the same. `has_users`: [`USER`] is there, which may be closed now.
+pub fn prepare(files: &mut impl Files, random: [u8; 16], has_users: bool) -> Result<(), HostError> {
     let root = files.root();
     let links: [(&[u8], &[u8]); 4] = [
         (b"bin", b"usr/bin"),
@@ -148,7 +160,41 @@ pub fn prepare(files: &mut impl Files, random: [u8; 16]) -> Result<(), HostError
         files.create_link(etc, &entry.name, &target)?;
     }
     own_folders(files)?;
-    downloads(files)
+    downloads(files)?;
+    users(files, has_users)
+}
+
+/// The ways from the app's home to the user's folders. What the app has made there itself stays.
+fn users(files: &mut impl Files, has_users: bool) -> Result<(), HostError> {
+    let root = files.root();
+    let Ok((home, _)) = files.lookup(root, HOME.as_bytes()) else {
+        return Ok(());
+    };
+    for (name, _) in USERS {
+        let target = [b"/", USER.as_bytes(), b"/", name].concat();
+        match files.lookup(home, name) {
+            Err(_) if has_users => files.create_link(home, name, &target).map(drop)?,
+            // The app no longer asks for them.
+            Ok((link, about)) if !has_users && about.kind == Kind::Link => {
+                if files.read_link(link)? == target {
+                    files.remove(home, name)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Ok((settings, _)) = files.lookup(home, b".config") else {
+        return Ok(());
+    };
+    if !has_users || files.lookup(settings, USERS_LIST).is_ok() {
+        return Ok(());
+    }
+    let line =
+        |(name, what): (&[u8], &[u8])| [b"XDG_", what, b"_DIR=\"$HOME/", name, b"\"\n"].concat();
+    let fetched = (FETCHED.0, &b"DOWNLOAD"[..]);
+    let text: Vec<u8> = USERS.into_iter().chain([fetched]).flat_map(line).collect();
+    let file = files.create(settings, USERS_LIST, Kind::File, 0o644)?;
+    files.write_file(file, 0, &text).map(drop)
 }
 
 /// Begin a new [`LOG`], for an app that writes where nobody reads. The old one shows why the last start failed until then.
@@ -264,7 +310,7 @@ mod tests {
         for name in [&b"fonts"[..], b"passwd"] {
             files.create(shared, name, Kind::Folder, 0o755).unwrap();
         }
-        prepare(&mut files, [0x5a; 16]).unwrap();
+        prepare(&mut files, [0x5a; 16], false).unwrap();
         let etc = files.lookup(root, b"etc").unwrap().0;
         let fonts = files.lookup(etc, b"fonts").unwrap().0;
         assert_eq!(files.read_link(fonts).unwrap(), b"/usr/etc/fonts");
@@ -282,7 +328,7 @@ mod tests {
         let group = files.lookup(etc, b"group").unwrap().0;
         files.set_size(group, 0).unwrap();
         files.create(shared, b"new", Kind::File, 0o644).unwrap();
-        prepare(&mut files, [1; 16]).unwrap();
+        prepare(&mut files, [1; 16], false).unwrap();
         assert_eq!(text(&mut files, etc, MACHINE), machine);
         assert_eq!(text(&mut files, etc, b"group"), GROUP);
         assert!(files.lookup(etc, b"new").is_ok());
@@ -317,6 +363,29 @@ mod tests {
         files.remove(root, &place[1..]).unwrap();
         downloads(&mut files).unwrap();
         assert!(files.lookup(home, name).is_err());
+    }
+
+    #[test]
+    fn an_app_that_can_have_all_files_finds_the_users_folders() {
+        let mut files = Tree::new(|| 0);
+        let root = files.root();
+        let home = files.create(root, b"home", Kind::Folder, 0o755).unwrap();
+        let settings = files.create(home, b".config", Kind::Folder, 0o700).unwrap();
+        // One that the app has made itself stays.
+        let own = files.create(home, b"Music", Kind::Folder, 0o755).unwrap();
+        users(&mut files, false).unwrap();
+        assert_eq!(files.list(home).unwrap().len(), 2);
+        for _ in 0..2 {
+            users(&mut files, true).unwrap();
+            let link = files.lookup(home, b"Documents").unwrap().0;
+            assert_eq!(files.read_link(link).unwrap(), b"/user/Documents");
+            assert_eq!(files.lookup(home, b"Music").unwrap().0, own);
+        }
+        let list = text(&mut files, settings, USERS_LIST);
+        assert!(list.starts_with(b"XDG_DESKTOP_DIR=\"$HOME/Desktop\"\n"));
+        assert!(list.ends_with(b"XDG_DOWNLOAD_DIR=\"$HOME/Downloads\"\n"));
+        users(&mut files, false).unwrap();
+        assert_eq!(files.list(home).unwrap().len(), 2);
     }
 
     #[test]

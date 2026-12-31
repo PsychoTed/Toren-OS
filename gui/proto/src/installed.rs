@@ -23,7 +23,7 @@
 use libtoren::wire::{DecodeError, HEADER_SIZE, Packet, header};
 
 pub const PROTOCOL: u16 = 14;
-pub const VERSION: u16 = 11;
+pub const VERSION: u16 = 12;
 /// As long as a file's name can be.
 pub const ID: usize = 255;
 /// More than fits in a row of the menu.
@@ -68,7 +68,9 @@ pub mod rights {
     pub const HOME: u8 = 2;
     /// Be heard.
     pub const SOUND: u8 = 4;
-    pub const ALL: u8 = 7;
+    /// All of the user's files, but for the settings and what other apps keep for themselves. Off at first.
+    pub const FILES: u8 = 16;
+    pub const ALL: u8 = INTERNET | HOME | SOUND | FILES;
     /// No right, but beside those that an app has: the user has said whether it may have `HOME`. Without it the user is asked when
     /// the app tries to reach the home network. The app does not ask for it.
     pub const SAID_HOME: u8 = 8;
@@ -742,8 +744,8 @@ pub fn encode_rights(rights: Rights, out: &mut [u8]) -> Result<usize, DecodeErro
 
 pub fn decode_rights(bytes: &[u8]) -> Result<Rights, DecodeError> {
     match payload(bytes)? {
-        (RIGHTS, &[done @ 0..=1, asks @ 0..=rights::ALL, has])
-            if has & !(asks | rights::SAID_HOME) == 0 =>
+        (RIGHTS, &[done @ 0..=1, asks, has])
+            if asks & !rights::ALL == 0 && has & !(asks | rights::SAID_HOME) == 0 =>
         {
             Ok(Rights {
                 asks,
@@ -869,7 +871,7 @@ mod tests {
             let len = request.encode(&mut bytes).unwrap();
             assert_eq!(Request::decode(&bytes[..len]), Ok(request));
         }
-        let len = rights(Some(16)).encode(&mut bytes).unwrap();
+        let len = rights(Some(32)).encode(&mut bytes).unwrap();
         assert_eq!(Request::decode(&bytes[..len]), Err(DecodeError::Value));
         for request in [app, start("se", KMINES), start("", &long), icon, remove] {
             let len = request.encode(&mut bytes).unwrap();

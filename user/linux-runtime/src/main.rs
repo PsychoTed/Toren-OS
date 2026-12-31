@@ -5,7 +5,7 @@
 //! The launcher (`linux` in the shell) starts it from a file that it bundles with `../linux-image`,
 //! with the personality for Linux and the capabilities `program` (that same file), `input`
 //! (a page with what the user types, `linux_image::input`), `console` (to write to, also with the cursor moved),
-//! `files` (the folder that is the program's `/`, `files.rs`, and up to three more for folders in it,
+//! `files` (the folder that is the program's `/`, `files.rs`, and up to five more for folders in it,
 //! `linux_image::places`), `new-code` (to make code, ADR-0047), `copier` (to copy this
 //! process for `fork`, ADR-0050), `service` (what the programs share) and `wake` (raised when something of that or the
 //! input changes; the runtime raises it too, to wake its own thread that waits for it). For an installed app that the desktop starts there is also `font-regular`, the system's font (`wine.rs`). The arguments are seven words: where in

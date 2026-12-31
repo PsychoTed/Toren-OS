@@ -807,16 +807,17 @@ mod page {
             "May use the internet",
             "May reach other devices on your home network",
             "May play sound",
+            "May use all your files: see, change and delete them",
             "May ask to open and save files",
             "May change the files it opens, and folders",
         ];
-        let expected = |on: [bool; 5]| -> Vec<(String, bool)> {
+        let expected = |on: [bool; 6]| -> Vec<(String, bool)> {
             names.into_iter().map(String::from).zip(on).collect()
         };
-        assert_eq!(boxes(&ui), expected([true, false, true, true, true]));
+        assert_eq!(boxes(&ui), expected([true, false, true, false, true, true]));
         press(&mut ui, names[0]);
         press(&mut ui, names[1]);
-        assert_eq!(boxes(&ui), expected([false, true, true, true, true]));
+        assert_eq!(boxes(&ui), expected([false, true, true, false, true, true]));
         let has = rights::HOME | rights::SOUND | rights::SAID_HOME;
         assert_eq!(ui.app().grants_ref().rights, Some([rights::ALL, has]));
         // It can only be given files when it asks.
@@ -1045,6 +1046,22 @@ mod list {
     }
 
     #[test]
+    fn all_files_are_off_until_the_user_says_so() {
+        let mut own = own();
+        let own = RefCell::new(&mut own);
+        let mut ui = window(&own, "en");
+        click(&mut ui, "All my files");
+        let name = "Fire[U+202E]fox, Not allowed";
+        assert_eq!(rows(&ui), [name, "7-Zip, Not allowed"]);
+        click(&mut ui, name);
+        click(&mut ui, "Allow");
+        assert_eq!(rows(&ui)[0], "Fire[U+202E]fox, Allowed");
+        click(&mut ui, "All apps");
+        let all = "Fire[U+202E]fox, Internet, Off, Sound, All my files";
+        assert_eq!(rows(&ui)[3], all);
+    }
+
+    #[test]
     fn one_right_is_changed_for_each_app_that_asks_for_it() {
         let mut own = own();
         let own = RefCell::new(&mut own);
@@ -1059,7 +1076,7 @@ mod list {
         click(&mut ui, "Allow");
         assert_eq!(rows(&ui)[0], "Fire[U+202E]fox, Allowed");
         // The user is not asked about it any more.
-        assert_eq!(has(), rights::ALL | rights::SAID_HOME);
+        assert_eq!(has(), rights::ALL & !rights::FILES | rights::SAID_HOME);
         click(&mut ui, "Don’t allow");
         assert_eq!(rows(&ui)[0], name);
         // One that cannot be changed stays as it was, and that is said.
