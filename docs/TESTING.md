@@ -27,10 +27,11 @@ Rule: a milestone in [ROADMAP.md](ROADMAP.md) is complete when its tests exist a
 - **When.** Every workflow runs once per pull request (whatever its base branch, so stacked pull
   requests are tested too) and once on `main` after the merge. A branch without a pull request is
   not tested. A new push to a pull request cancels the checks of the commit it replaces.
-- **QEMU cases** run in four `qemu-cases` jobs, `TEST_SHARD=1/4` to `4/4`; `tests/check_shards.sh`
+- **QEMU cases** run in five `qemu-cases` jobs, `TEST_SHARD=1/5` to `5/5`; `tests/check_shards.sh`
   checks that every case is in exactly one of them or in the timer job. The cases the resource budget
-  is measured on stay together in shard 1. To repeat a shard:
-  `TEST_GROUP=general TEST_SHARD=2/4 tests/run.sh`. The timer cases stay in their own job, one at a time.
+  is measured on stay together in shard 1, and the others are dealt so that all jobs take about as long, the
+  longest cases first. `SECONDS_IN_CI` in `tests/run.sh` says how long they take: a new case of more than 50
+  seconds is added there. To repeat a shard: `TEST_GROUP=general TEST_SHARD=2/5 tests/run.sh`. The timer cases stay in their own job, one at a time.
 - **`qemu`** is the check that `main` requires. It runs no test itself: it passes only when
   `kernel-lint` (clippy, aarch64 and compile checks) and every `qemu-cases` job passed.
 - **Documentation only:** when a pull request changes nothing but `docs/**.md`, `changelog.d/*.md` and
