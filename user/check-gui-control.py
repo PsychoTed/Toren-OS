@@ -2121,6 +2121,8 @@ def check_guest(args, idle, monitor, input_failure):
                     if settings_checked and b"settings-server: corrupt backup verified" in transcript:
                         if b"settings-server: read retry verified" not in transcript:
                             raise ValueError("settings service did not recover from the simulated read failure")
+                        if b"settings-server: late read verified" not in transcript:
+                            continue
                         grants_checked = transcript.count(b"gui-settings: endpoint isolation verified")
                         if not settings_restart_sent and grants_checked == 1:
                             inject_key(monitor, "f12")

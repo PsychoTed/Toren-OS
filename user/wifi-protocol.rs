@@ -27,6 +27,9 @@ pub const LOOK: u32 = 7;
 /// point nearby chose the names, and the list comes through Linux: nothing in it is certain.
 pub const NEARBY: u32 = 8;
 
+/// How the file with the remembered networks begins (ADR-0048). Each of them follows as [`encode`] writes it.
+pub const KNOWN_MARK: &[u8] = b"wifi1\n";
+
 /// Empty. Reply: a status as for [`STATUS`], with [`CABLE`] and [`EXPOSED`] added if they are so, then the name of the network that it is about: the one that was asked for
 /// last, unless it was left or its password was wrong.
 pub const STATE: u32 = 9;
@@ -143,7 +146,7 @@ pub fn nearby_end(list: &[u8]) -> Result<Option<usize>, ()> {
     for _ in 0..count {
         match list.get(end) {
             None => return Ok(None),
-            Some(&length) if (1..=NAME_MAX).contains(&length.into()) => {
+            Some(&length) if (1..=NAME_MAX).contains(&usize::from(length)) => {
                 end += 3 + usize::from(length)
             }
             Some(_) => return Err(()),

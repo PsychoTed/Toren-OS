@@ -136,6 +136,12 @@ extern "C" fn kmain2() -> ! {
     let update = has("update");
     if update || has("install") {
         fs::set_install_boot(update);
+        if gui_desktop && !update {
+            fs::set_window_boot();
+            // Until the person has said that a card may be used which this computer cannot fully shield (ADR-0067).
+            #[cfg(target_arch = "x86_64")]
+            arch::pci::ONLY_SHIELDED.store(true, core::sync::atomic::Ordering::Relaxed);
+        }
     }
     match boot_option(cmdline, "disk=") {
         Some("usb") => fs::set_usb_disk(),
@@ -247,17 +253,20 @@ extern "C" fn kmain2() -> ! {
         }
         Err(e) => crate::println!("Boot: no file service ({:?})", e),
     }
-    if !fs::install_boot() {
+    if !fs::offline_boot() {
         net::start();
         arch::pci::start_network();
         #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
         {
             virtual_guest::host::start_at_boot();
-            match sound_tone {
-                Some(plan) => virtual_guest::host::play_tone(&plan),
-                None => virtual_guest::host::start_sound_at_boot(),
+            // Installing needs neither, and the memory is for the disk's key.
+            if !fs::install_boot() {
+                match sound_tone {
+                    Some(plan) => virtual_guest::host::play_tone(&plan),
+                    None => virtual_guest::host::start_sound_at_boot(),
+                }
+                virtual_guest::host::start_graphics_at_boot();
             }
-            virtual_guest::host::start_graphics_at_boot();
         }
     }
     // Firmware AML runs only in its own process; it reports, answers the I2C touchpad

@@ -96,6 +96,9 @@ const LOGS: [u64; 3] = [EVENTS, SYSTEM_LOG, HARDWARE_LOG];
 /// What the worker that starts installed apps may read, to tell them about the memory and how many processors there are.
 const MACHINE: [u64; 2] = [MEMORY, CPU];
 
+/// What the window that installs Toren may read, to tell what it can do with the computer.
+const DEVICES: [u64; 1] = [PCI];
+
 /// The object behind a `system-info` capability: the right to read, everything or a few kinds.
 pub struct SystemInfoCap {
     /// For `cap list`.
@@ -129,6 +132,11 @@ impl SystemInfoCap {
     /// Only what the computer has (`MACHINE`), for `crate::programs::installed_apps`.
     pub fn machine() -> Option<TryArc<SystemInfoCap>> {
         Self::with(Some(&MACHINE))
+    }
+
+    /// Only the devices (`DEVICES`), for the launch grant `setup`.
+    pub fn devices() -> Option<TryArc<SystemInfoCap>> {
+        Self::with(Some(&DEVICES))
     }
 
     fn with(only: Option<&'static [u64]>) -> Option<TryArc<SystemInfoCap>> {

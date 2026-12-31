@@ -12,6 +12,7 @@ test-trace = ["toren-app/test-trace"]
 
 [dependencies]
 fat-format = { path = "../../user/fat-format" }
+libtoren = { path = "../../user/libtoren" }
 toren-gui = { path = "../../gui", default-features = false, features = ["app"] }
 toren-i18n = { path = "../../gui/i18n" }
 toren-settings = { path = "../../user/toren-settings" }
@@ -25,7 +26,6 @@ toren-gui = { path = "../../gui", default-features = false, features = ["app", "
 
 [target.'cfg(target_os = "none")'.dependencies]
 toren-app = { path = "../toren-app" }
-libtoren = { path = "../../user/libtoren" }
 
 [build-dependencies]
 toren-i18n = { path = "../../gui/i18n" }

@@ -157,7 +157,7 @@ QEMU_FLAGS := -M q35 -cpu max -m 512M -cdrom $(ISO) -no-reboot
 
 .PHONY: all driver-vm-guest linux-apps user user-sse test-fetch test-packages test-updater update-file installer esp-image kernel kernel-selftest kernel-cases iso iso-selftest iso-hwtest img-hwtest pack-iso test-secure-boot run run-selftest run-uefi run-serial check-arm user-arm test-arm run-arm kernel-lint app-docs test test-build-checks metrics metrics-add \
         changelog-check changelog-preview changelog-release release-prepare test-virtual-guest test-virtual-guest-extended test-virtual-guest-restrictions test-virtual-machine \
-        test-virtual-guest-emulated test-driver-vm test-driver-vm-emulated test-driver-vm-wifi test-driver-vm-wifi-panel test-driver-vm-attack test-driver-vm-sound test-sound-panel clean
+        test-virtual-guest-emulated test-driver-vm test-driver-vm-emulated test-driver-vm-wifi test-driver-vm-wifi-panel test-driver-vm-wifi-install test-driver-vm-attack test-driver-vm-sound test-sound-panel clean
 
 all: iso
 
@@ -200,7 +200,7 @@ ISO_LIMINE := $(if $(SECURE_BOOT_KEY),$(SECURE_LIMINE_DIR),$(LIMINE_DIR))
 $(SECURE_LIMINE_DIR):
 	rm -rf $@.part
 	mkdir -p $@.part
-	curl -fsSL --retry 3 -o $@.part/binary.tar.xz $(SECURE_LIMINE_URL)
+	curl -fsSL --retry 3 --retry-all-errors -o $@.part/binary.tar.xz $(SECURE_LIMINE_URL)
 	echo "$(SECURE_LIMINE_SHA256)  $@.part/binary.tar.xz" | sha256sum -c -
 	tar -xf $@.part/binary.tar.xz -C $@.part --strip-components=1
 	mv $@.part $@
@@ -465,6 +465,13 @@ test-driver-vm-wifi-panel:
 	    --manifest-path user/Cargo.toml -p tfs-server write_unlock_test_pool -- --ignored
 	python3 -I tests/driver_vm_wifi_panel.py build/iso_root "$(DRIVER_VM_LINUX)" "$(DRIVER_VM_RAMDISK)" \
 	    build/wifi-panel-pool.raw build/test-virtual-guest/wifi-panel --plain
+
+# The same network, joined in the installer's window (docs/INSTALLER.md, "The window"), and by the Toren that it installs.
+test-driver-vm-wifi-install:
+	@test -f "$(DRIVER_VM_LINUX)" && test -f "$(DRIVER_VM_RAMDISK)" || { echo "Set DRIVER_VM_LINUX and DRIVER_VM_RAMDISK (tools/driver-vm/README.md)." >&2; exit 2; }
+	$(MAKE) iso ARCH=x86_64 LINUX_APPS= USER_FEATURES=gui-control-server/test-menu-trace APP_FEATURES=install-toren/test-trace
+	python3 -I tests/driver_vm_wifi_install.py build/iso_root "$(DRIVER_VM_LINUX)" "$(DRIVER_VM_RAMDISK)" \
+	    build/test-virtual-guest/wifi-install $(SCREENSHOTS)
 
 # The desktop's volume panel (docs/SOUND.md), with the same guest as `-sound`. SCREENSHOTS=<directory> keeps pictures.
 test-sound-panel:

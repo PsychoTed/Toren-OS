@@ -11,12 +11,13 @@ use crate::blockproto::{ERR_DENIED, TABLE_GPT, TABLE_NONE};
 use crate::commands::Contents;
 use crate::lock::Lock;
 use crate::protocol::{MKDIR, WRITE};
+use crate::wifi;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use fat_format::Kind;
 use libtoren::{Deadline, Error, Message, Notification, PowerAction};
 use toren_setup::{
-    Card, Change, Computer, Disk as Shown, Format, Order, PARTS_MAX, Part, Phase, Refusal, Request,
-    Secrets as NewSecrets, State, Use,
+    BROWSER, Card, Change, Computer, Disk as Shown, Format, GAMES, Order, PARTS_MAX, Part, Phase,
+    Refusal, Request, Secrets as NewSecrets, State, Use,
 };
 use zeroize::Zeroizing;
 
@@ -44,6 +45,10 @@ static JOB: Lock<Option<Job>> = Lock::new(None);
 static KEY: Lock<Option<Zeroizing<[u8; 32]>>> = Lock::new(None);
 /// The time zone for the new system. Empty: none was chosen.
 static ZONE: Lock<String> = Lock::new(String::new());
+/// What the new system fetches when it has a network.
+static PROGRAMS: AtomicU32 = AtomicU32::new(0);
+/// The Wi-Fi network for the new system, as a request to join it.
+static NETWORK: Lock<Option<Zeroizing<alloc::vec::Vec<u8>>>> = Lock::new(None);
 
 /// What wakes the thread that installs. 0: it has not been made.
 static WAKE: AtomicU32 = AtomicU32::new(0);
@@ -326,8 +331,11 @@ fn begin(order: Order, code: &str) -> Result<Refusal, Refusal> {
             return Err(Refusal::Order);
         }
     }
+    if order.programs & !(GAMES | BROWSER) != 0 {
+        return Err(Refusal::Order);
+    }
     let settings = Settings::new(&order.language, &order.keyboard);
-    if settings.is_none() || !zone_ok(&order.zone) {
+    if settings.is_none() || !zone_ok(&order.zone) || !network_ok(&order.network) {
         return Err(Refusal::Order);
     }
     if write::images().is_none() {
@@ -352,6 +360,8 @@ fn begin(order: Order, code: &str) -> Result<Refusal, Refusal> {
         Ordering::Release,
     );
     ZONE.with(|zone| zone.clone_from(&order.zone));
+    PROGRAMS.store(order.programs.into(), Ordering::Release);
+    NETWORK.with(|network| *network = Some(order.network.clone()));
     start(Job {
         block,
         work: Work::Install(alloc::boxed::Box::new(Install {
@@ -446,6 +456,7 @@ fn run() {
         }
     };
     KEY.with(|kept| *kept = None);
+    NETWORK.with(|network| *network = None);
     // Its secrets are wiped before the window hears that it is over.
     drop(job);
     match done {
@@ -533,10 +544,18 @@ fn zone_ok(zone: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'+'))
 }
 
-/// The language, the keyboard layout and the time zone, where the settings service of the new system looks for them
-/// (ADR-0028). `toren/boot.conf` has the first two only for what comes before the desktop.
-pub fn save_settings(files: &mut Service<Pool>) {
+/// A network that Toren remembers: it has a name, and a password too, since anybody can have an open one of its name.
+fn network_ok(network: &[u8]) -> bool {
+    let name = wifi::name(network);
+    network.is_empty()
+        || wifi::is_join(network) && !name.is_empty() && network.len() > 2 + name.len()
+}
+
+/// What the person chose for the new system, where its services look for it.
+pub fn save_choices(files: &mut Service<Pool>) {
     use crate::access::Access;
+    // The language, the keyboard layout and the time zone, for the settings service (ADR-0028). `toren/boot.conf` has the
+    // first two only for what comes before the desktop.
     let (mut lang, mut keymap) = ([0; 8], [0; 8]);
     let mut text = String::new();
     let _ = write!(
@@ -545,27 +564,72 @@ pub fn save_settings(files: &mut Service<Pool>) {
         unpack(LANG.load(Ordering::Acquire), "en", &mut lang),
         unpack(KEYMAP.load(Ordering::Acquire), "us", &mut keymap),
     );
-    let zone = ZONE.with(|zone| zone.clone());
+    let zone = ZONE.with(core::mem::take);
     if !zone.is_empty() {
         let _ = writeln!(text, "locale.timezone = \"{zone}\"");
     }
-    const FILE: &str = "/system/settings/settings.conf";
-    let mut request = vec![0u8; 8];
-    request.extend_from_slice(&(FILE.len() as u16).to_le_bytes());
-    request.extend_from_slice(FILE.as_bytes());
-    request.extend_from_slice(text.as_bytes());
-    let mut out = vec![0u8; MAX_MESSAGE];
-    let mut ask = |op, payload: &[u8]| {
-        let (answer, _) = files.handle(Access::Settings, op, payload, &mut out, file_time_ns());
-        answer == op
-    };
-    // The folders can be there already; if they are not, the file cannot be written.
-    ask(MKDIR, b"/system");
-    ask(MKDIR, b"/system/settings");
-    if !ask(WRITE, &request) {
+    let folders = ["/system", "/system/settings"];
+    let file = "/system/settings/settings.conf";
+    if !save(files, Access::Settings, folders, file, &[text.as_bytes()]) {
         say!(
             "installer: WARNING the language, the keyboard layout and the time zone were not saved\n"
         );
         warn("the language, the keyboard layout and the time zone were not saved");
     }
+    let network = NETWORK.with(Option::take).unwrap_or_default();
+    if !network.is_empty() {
+        // The driver VM's host (ADR-0048).
+        let folders = ["/system", "/system/secrets"];
+        let parts = [wifi::KNOWN_MARK, &network];
+        if !save(
+            files,
+            Access::Secrets,
+            folders,
+            "/system/secrets/wifi",
+            &parts,
+        ) {
+            say!("installer: WARNING the Wi-Fi network was not saved\n");
+            warn("the Wi-Fi network was not saved");
+        }
+    }
+}
+
+/// The ids of the programs that the new system is to fetch.
+pub fn programs() -> impl Iterator<Item = &'static str> {
+    let wanted = PROGRAMS.load(Ordering::Acquire) as u8;
+    let all = [
+        (GAMES, toren_packages::PROTON),
+        (BROWSER, "org.mozilla.firefox"),
+    ];
+    all.into_iter()
+        .filter(move |(bit, _)| wanted & bit != 0)
+        .map(|(_, id)| id)
+}
+
+fn save(
+    files: &mut Service<Pool>,
+    access: crate::access::Access,
+    folders: [&str; 2],
+    file: &str,
+    parts: &[&[u8]],
+) -> bool {
+    let len = 10 + file.len() + parts.iter().map(|part| part.len()).sum::<usize>();
+    // It never grows, so that no copy of a password is left behind.
+    let mut request = Zeroizing::new(alloc::vec::Vec::with_capacity(len));
+    request.extend_from_slice(&0u64.to_le_bytes());
+    request.extend_from_slice(&(file.len() as u16).to_le_bytes());
+    request.extend_from_slice(file.as_bytes());
+    for part in parts {
+        request.extend_from_slice(part);
+    }
+    let mut out = vec![0u8; MAX_MESSAGE];
+    let mut ask = |op, payload: &[u8]| {
+        let (answer, _) = files.handle(access, op, payload, &mut out, file_time_ns());
+        answer == op
+    };
+    // The folders can be there already; if they are not, the file cannot be written.
+    for folder in folders {
+        ask(MKDIR, folder.as_bytes());
+    }
+    ask(WRITE, &request)
 }

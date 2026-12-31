@@ -125,6 +125,9 @@ So one signature covers everything, and it does not matter which server or cache
 13. **Wine comes with Toren** (decided, the owner 2026-12-27), so that Windows programs run on a new installation without anything to fetch first. It is Flathub's package, unchanged, with the parts for .NET (Mono) and for web pages in programs (Gecko): building Wine is not
     Toren's work, and the app library can update it. The installer puts it into `/apps` from a file on the ISO that holds what Flathub sent, with the package service's own code and checks
     ([INSTALLER.md](../INSTALLER.md), "Apps that come with Toren"). It is an app like any other and no part of the system in its slots, which stay small, and so do their updates.
+14. **What was chosen when Toren was installed is fetched by itself: done** (asked for by the owner, 2026-12-30). The installer writes an empty file per app in `/apps/.wanted`, named by the app's id. The package service, which therefore starts with the desktop and not
+    with the library's window, installs them as if the user had pressed the button, one at a time. While there is no network it waits longer each time, at most 10 minutes, and says nothing. An app leaves the list when it is there, when the user stops it, and when Flathub does
+    not have it. So Toren asks Flathub for its list without a window open only until what was chosen is there.
 
 ### What an app may do
 

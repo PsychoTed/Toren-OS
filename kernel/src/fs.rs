@@ -387,6 +387,19 @@ pub fn install_boot() -> bool {
 pub fn update_boot() -> bool {
     UPDATE_BOOT.load(Ordering::Relaxed)
 }
+
+/// The boot that installs from a window. The person can join a network there, so it has the network's services.
+static WINDOW_BOOT: AtomicBool = AtomicBool::new(false);
+
+pub fn set_window_boot() {
+    WINDOW_BOOT.store(true, Ordering::Relaxed);
+}
+
+/// The installer's boots with commands: no network and no guest for its drivers.
+pub fn offline_boot() -> bool {
+    install_boot() && !WINDOW_BOOT.load(Ordering::Relaxed)
+}
+
 /// How long `start` waits for the server to set up its pool (mount or
 /// format a disk) and wait for requests.
 const READY_WAIT_MS: u64 = 20_000;

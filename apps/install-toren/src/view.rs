@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The pages.
 
+use crate::devices::Works;
 use crate::field::{Field, WORDS, field};
 use crate::ids;
 use crate::setup::{Act, Msg, Page, Setup, System, Way, asks_about_card};
 use crate::shown;
+use crate::wifi;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -14,7 +16,7 @@ use toren_gui::app::{
 };
 use toren_settings::{Keymap, Language};
 use toren_setup::plan::{Fate, Plan};
-use toren_setup::{Card, Format, Phase, Use};
+use toren_setup::{BROWSER, Card, Format, GAMES, Phase, Use};
 
 type View<'a> = Element<'a, Msg>;
 
@@ -67,6 +69,30 @@ fn cell<'a>(text: Text, width: u32) -> View<'a> {
     left(text).truncate().length(Length::Fixed(width))
 }
 
+fn room_beside<'a>(width: u32) -> View<'a> {
+    left(Text::data("")).length(Length::Fixed(width)) // i18n: data (empty)
+}
+
+/// A network's name can be any bytes.
+fn readable(name: &[u8]) -> String {
+    let name = String::from_utf8_lossy(name);
+    name.chars().filter(|c| !c.is_control()).collect()
+}
+
+/// Four bars, as many of them bright as the network is strong.
+fn strength<'a>(of: u8) -> View<'a> {
+    let bars = (0..4u8).fold(canvas(26.0, 20.0), |canvas, bar| {
+        let height = 5.0 + 4.0 * f32::from(bar);
+        let role = if of > bar * 25 {
+            Role::Accent
+        } else {
+            Role::SurfaceRaised
+        };
+        canvas.fill_rect(1.0 + 6.0 * f32::from(bar), 19.0 - height, 4.0, height, role)
+    });
+    Element::from(bars).length(Length::Fixed(26))
+}
+
 impl<S: System> Setup<S> {
     pub fn show(&self) -> View<'_> {
         let mut page = vec![];
@@ -74,9 +100,12 @@ impl<S: System> Setup<S> {
             Page::Looks => ids::LOOKS,
             Page::NoWay => ids::NO_WAY,
             Page::Place => ids::PLACE,
+            Page::Network => ids::NETWORK,
             Page::Disk => ids::DISK,
             Page::Size => ids::SIZE,
             Page::Table => ids::TABLE,
+            Page::Devices => ids::DEVICES,
+            Page::Programs => ids::PROGRAMS,
             Page::Password => ids::PASSWORD_PAGE,
             Page::Words | Page::Repeat => ids::WORDS_PAGE,
             Page::Check => ids::CHECK,
@@ -103,9 +132,12 @@ impl<S: System> Setup<S> {
                 page.push(left(Text::id(why)).length(Length::Fixed(100)));
             }
             Page::Place => self.place(&mut page),
+            Page::Network => self.network_page(&mut page),
+            Page::Devices => self.devices_page(&mut page),
             Page::Disk => self.disk_page(&mut page),
             Page::Size => self.size(&mut page),
             Page::Table => self.table(&mut page),
+            Page::Programs => self.programs_page(&mut page),
             Page::Password => self.password(&mut page),
             Page::Words => self.words(&mut page),
             Page::Repeat => self.repeat(&mut page),
@@ -140,7 +172,7 @@ impl<S: System> Setup<S> {
         // A list takes the room that is left.
         if !matches!(
             self.page,
-            Page::Place | Page::Size | Page::Table | Page::Check
+            Page::Place | Page::Network | Page::Devices | Page::Size | Page::Table | Page::Check
         ) {
             page.push(rest());
         }
@@ -220,6 +252,59 @@ impl<S: System> Setup<S> {
         // i18n: data (a name from CLDR in the user's language)
         let zone = Text::id(ids::ZONE).with("city", String::from(self.zone_city()));
         page.push(left(zone).length(Length::Fixed(LINE)));
+    }
+
+    fn network_page<'a>(&'a self, page: &mut Vec<View<'a>>) {
+        let network = &self.network;
+        page.push(hint(ids::NETWORK_HINT));
+        let named = |id| Text::id(id).with("name", readable(&network.about));
+        let (said, role) = match network.status {
+            None => (Text::id(ids::NETWORK_SILENT), Role::TextDim),
+            Some(wifi::JOINED) => (named(ids::NETWORK_JOINED), Role::Ok),
+            Some(wifi::JOINING) => (named(ids::NETWORK_JOINING), Role::Text),
+            Some(wifi::WRONG_PASSWORD) => (Text::id(ids::NETWORK_WRONG_PASSWORD), Role::Warning),
+            Some(wifi::NOT_FOUND) => (Text::id(ids::NETWORK_NOT_FOUND), Role::Warning),
+            _ if network.cable => (Text::id(ids::NETWORK_CABLE), Role::Ok),
+            Some(wifi::WAITING) => (Text::id(ids::NETWORK_STARTS), Role::TextDim),
+            Some(wifi::NO_CARD) => (Text::id(ids::NETWORK_NO_CARD), Role::TextDim),
+            _ => (Text::id(ids::NETWORK_CHOOSE), Role::Text),
+        };
+        page.push(left(said).color(role).length(Length::Fixed(TWO_LINES)));
+        if asks_about_card(&self.computer) {
+            page.push(hint(ids::NETWORK_CARD));
+        }
+        let near = list(network.near.len(), |at| {
+            let near = &network.near[at];
+            let login = match near.login {
+                wifi::NO_LOGIN => ids::LOGIN_OPEN,
+                wifi::PASSWORD_LOGIN => ids::LOGIN_PASSWORD,
+                _ => ids::LOGIN_OTHER,
+            };
+            row(vec![
+                edge(),
+                // i18n: data (the network's own name)
+                left(Text::data(readable(&near.name))).truncate().fill(),
+                cell(Text::id(login), 220).color(Role::TextDim),
+                strength(near.strength),
+                room_beside(SCROLL_BAR),
+            ])
+            .spacing(8)
+        })
+        .name(Text::id(ids::NETWORKS))
+        .selected(network.chosen)
+        .on_select(Msg::Near);
+        page.push(Element::from(near).id("networks"));
+        let join = (network.request(self.fields.get(Field::Wifi))).map(|_| Msg::Join);
+        let join = act(ids::JOIN, join).length(Length::Fixed(200));
+        let field = match network.needs_password() {
+            true => self.field(Field::Wifi, ids::WIFI_PASSWORD).fill(),
+            false => rest(),
+        };
+        page.push(
+            row(vec![field, join])
+                .spacing(8)
+                .length(Length::Fixed(FIELD)),
+        );
     }
 
     fn disk_page<'a>(&'a self, page: &mut Vec<View<'a>>) {
@@ -306,6 +391,46 @@ impl<S: System> Setup<S> {
     fn bar<'a>(&self, plan: &Plan, chosen: Option<usize>, said: MsgId) -> View<'a> {
         let bar = shown::bar(&plan.disk, &plan.items(), chosen, Text::id(said));
         Element::from(bar).length(Length::Fixed(26))
+    }
+
+    fn devices_page<'a>(&'a self, page: &mut Vec<View<'a>>) {
+        page.push(hint(ids::DEVICES_HINT));
+        let all = list(self.devices.len(), |at| {
+            let device = &self.devices[at];
+            let role = match device.works {
+                Works::Yes | Works::HasDriver => Role::Ok,
+                Works::No => Role::Warning,
+                _ => Role::Text,
+            };
+            row(vec![
+                edge(),
+                cell(Text::id(device.kind.said()), 150),
+                // i18n: data (the maker's own name)
+                left(Text::data(device.name.as_str()))
+                    .color(Role::TextDim)
+                    .truncate()
+                    .fill(),
+                cell(Text::id(device.works.said()), 300).color(role),
+                room_beside(SCROLL_BAR),
+            ])
+            .spacing(8)
+        })
+        .name(Text::id(ids::DEVICES));
+        page.push(Element::from(all).id("devices"));
+        page.push(hint(ids::DEVICES_MORE));
+    }
+
+    fn programs_page<'a>(&'a self, page: &mut Vec<View<'a>>) {
+        page.push(hint(ids::PROGRAMS_HINT));
+        for (which, name, about) in [
+            (GAMES, ids::PROGRAM_GAMES, ids::PROGRAM_GAMES_HINT),
+            (BROWSER, ids::PROGRAM_BROWSER, ids::PROGRAM_BROWSER_HINT),
+        ] {
+            let chosen = checkbox(Text::id(name), self.programs & which != 0);
+            let chosen = chosen.on_press(Msg::Program(which));
+            page.push(chosen.length(Length::Fixed(FIELD)));
+            page.push(hint(about));
+        }
     }
 
     fn size<'a>(&'a self, page: &mut Vec<View<'a>>) {

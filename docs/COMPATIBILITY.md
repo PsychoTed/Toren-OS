@@ -659,7 +659,7 @@ Known differences from Linux:
   its own sandbox ([namespaces](#namespaces-and-capabilities)) can neither send nor receive one: the message comes without it (`MSG_CTRUNC`).
 * `SO_KEEPALIVE`, `SO_LINGER` and `TCP_CORK` are accepted and do nothing.
 * A UDP socket hears only the latest 16 machines and ports that it has sent to, and loses what does not fit in 64 KiB.
-* All programs of one command have 32 sockets on the network together, and 128 others.
+* All programs of one command have 192 sockets on the network together, and 128 others.
 
 ### Dynamically linked programs
 

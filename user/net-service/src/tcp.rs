@@ -14,9 +14,9 @@ use smoltcp::time::Duration;
 use smoltcp::wire::{IpAddress, IpEndpoint, Ipv4Address};
 
 /// TCP and UDP sockets in all, those included that only say goodbye.
-pub const SOCKETS: usize = 64;
-/// Of them, for one program.
-pub const PER_OWNER: usize = 32;
+pub const SOCKETS: usize = 256;
+/// Of them, for one program. Firefox holds about 30 for one page with many pictures (DOS-345).
+pub const PER_OWNER: usize = 192;
 /// What arrives in one round trip at most: 128 KiB in 20 ms are 50 Mbit/s.
 const RECEIVE_BYTES: usize = 128 * 1024;
 const SEND_BYTES: usize = 32 * 1024;

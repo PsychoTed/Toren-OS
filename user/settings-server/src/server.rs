@@ -24,6 +24,17 @@ mod files;
 const DIR: &[u8] = b"/user/settings/themes";
 const WATCHERS: usize = 8;
 pub const FILE_DEADLINE_NS: u64 = 4_000_000_000;
+/// How long a read may take when nobody waits for it ([`read_late`]).
+const LATE_DEADLINE_NS: u64 = 30_000_000_000;
+/// The pause before the first late read. Each one after it is twice as long.
+/// The test's desktop changes a setting as soon as it has started, which reads the file too.
+const LATE_PAUSE_NS: u64 = if cfg!(feature = "test-corrupt") {
+    10_000_000
+} else {
+    1_000_000_000
+};
+/// With their pauses about two minutes, and more if the reads themselves are slow.
+const LATE_READS: u32 = 7;
 
 struct Path<'a> {
     parent: &'a [u8],
@@ -32,8 +43,15 @@ struct Path<'a> {
     temp: &'a [u8],
     bad: &'a [u8],
     invalid: &'static str,
+    missing: &'static str,
     unavailable: &'static str,
+    late: &'static str,
 }
+
+/// What the test of a late read has saved.
+const LOCKED: usize = Key::LayoutLocked as usize;
+
+const SCOPES: [Scope; PATHS.len()] = [Scope::System, Scope::User, Scope::Desktop];
 
 const PATHS: [Path<'static>; 3] = [
     Path {
@@ -43,7 +61,9 @@ const PATHS: [Path<'static>; 3] = [
         temp: b"/system/settings/settings.tmp",
         bad: b"/system/settings/settings.conf.bad",
         invalid: "settings-server: invalid system settings; using defaults\n",
+        missing: "settings-server: no saved system settings; using defaults\n",
         unavailable: "settings-server: system settings unavailable; using defaults\n",
+        late: "settings-server: system settings read after the start\n",
     },
     Path {
         parent: b"/user",
@@ -52,7 +72,9 @@ const PATHS: [Path<'static>; 3] = [
         temp: b"/user/settings/settings.tmp",
         bad: b"/user/settings/settings.conf.bad",
         invalid: "settings-server: invalid user settings; using defaults\n",
+        missing: "settings-server: no saved user settings; using defaults\n",
         unavailable: "settings-server: user settings unavailable; using defaults\n",
+        late: "settings-server: user settings read after the start\n",
     },
     Path {
         parent: b"/user",
@@ -61,7 +83,9 @@ const PATHS: [Path<'static>; 3] = [
         temp: b"/user/settings/desktop.tmp",
         bad: b"/user/settings/desktop.conf.bad",
         invalid: "settings-server: invalid desktop settings; using defaults\n",
+        missing: "settings-server: no saved desktop settings; using defaults\n",
         unavailable: "settings-server: desktop settings unavailable; using defaults\n",
+        late: "settings-server: desktop settings read after the start\n",
     },
 ];
 
@@ -121,6 +145,17 @@ static mut STORAGE: Storage = Storage {
     watchers: [const { None }; WATCHERS],
 };
 
+/// What [`read_late`] reads into, without the lock: the file service may be slow, and programs ask for settings meanwhile.
+struct Late {
+    text: [u8; MAX_FILE],
+    message: [u8; MAX_MESSAGE],
+}
+
+static mut LATE: Late = Late {
+    text: [0; MAX_FILE],
+    message: [0; MAX_MESSAGE],
+};
+
 struct Watch {
     token: ReplyToken,
     until: u64,
@@ -176,6 +211,9 @@ pub fn run(start: Startup<'_>) -> u32 {
             // The first stack (16 KiB) is too small for theme work.
             (Some(settings), Kind::General),
         ];
+        let unread = with_store(|store| store.has_unread())?;
+        let late = (unread.then_some(files), Kind::Late);
+        let receivers = receivers.into_iter().chain([late]);
         let _ = debug_write("settings-server: ready\n");
         for (index, (endpoint, kind)) in (0..).zip(receivers) {
             let Some(endpoint) = endpoint else { continue };
@@ -198,7 +236,7 @@ pub fn run(start: Startup<'_>) -> u32 {
     u32::from(result.is_err())
 }
 
-/// Which endpoint a receiver serves (the high half of its argument).
+/// Which endpoint a receiver serves (the high half of its argument). `Late` serves none, and has the file service.
 #[derive(Clone, Copy)]
 #[repr(u64)]
 enum Kind {
@@ -206,16 +244,27 @@ enum Kind {
     Desktop = 1,
     Read = 2,
     Import = 3,
+    Late = 4,
 }
 
 extern "C" fn receiver_main(raw: u64) -> ! {
     const GENERAL: u64 = Kind::General as u64;
     const READ: u64 = Kind::Read as u64;
     const IMPORT: u64 = Kind::Import as u64;
+    const LATE: u64 = Kind::Late as u64;
     let authority = match raw >> 32 {
         GENERAL => Authority::General,
         READ => Authority::Read,
         IMPORT => Authority::Import,
+        LATE => {
+            if Handle::from_raw(raw as u32)
+                .and_then(|files| read_late(Endpoint(files)))
+                .is_err()
+            {
+                libtoren::exit(1);
+            }
+            libtoren::thread_exit()
+        }
         _ => Authority::Desktop,
     };
     if Handle::from_raw(raw as u32)
@@ -225,6 +274,47 @@ extern "C" fn receiver_main(raw: u64) -> ! {
         libtoren::exit(1);
     }
     libtoren::thread_exit()
+}
+
+/// Read the settings that could not be read at the start (DOS-298), such as from a disk that was still spinning up. Until then
+/// the defaults hold. Whoever watches is told, as if the user had just chosen them.
+fn read_late(files: Endpoint) -> Result<(), Error> {
+    let late = &raw mut LATE;
+    // SAFETY: only this thread uses it, and there is one such thread.
+    let late = unsafe { &mut *late };
+    let nothing = Notification::create()?;
+    let nothing = Notification(nothing.handle());
+    let mut pause = LATE_PAUSE_NS;
+    for _ in 0..LATE_READS {
+        match nothing.wait(Deadline::At(clock_get()?.saturating_add(pause))) {
+            Err(Error::TimedOut) => {}
+            other => other.map(drop)?,
+        }
+        pause = pause.saturating_mul(2);
+        for scope in SCOPES {
+            // A change by the user reads the file as well.
+            if !with_store(|store| store.is_unread(scope))? {
+                continue;
+            }
+            let path = PATHS[scope as usize].file;
+            let result = read_document(
+                files,
+                &mut late.message,
+                path,
+                &mut late.text,
+                LATE_DEADLINE_NS,
+            );
+            let is_read = !matches!(result, Err(FileError::Code(_) | FileError::Protocol));
+            if is_read {
+                with_store(|store| store.take_late(scope, result, &late.text))??;
+            }
+        }
+        if !with_store(|store| store.has_unread())? {
+            return Ok(());
+        }
+    }
+    let _ = debug_write("settings-server: saved settings could not be read; using defaults\n");
+    Ok(())
 }
 
 fn initialize(
@@ -245,11 +335,20 @@ fn initialize(
         )
         .map_err(|_| Error::InvalidArgument)?;
         let _ = debug_write("settings-server: corrupt fixture saved\n");
+        write_document(
+            endpoint,
+            &mut store.message,
+            &PATHS[Scope::Desktop as usize],
+            b"[settings]\nschema=1\ndesktop.layout_locked=true\n",
+            false,
+        )
+        .map_err(|_| Error::InvalidArgument)?;
     }
-    for scope in [Scope::System, Scope::User, Scope::Desktop] {
-        let reader = if cfg!(feature = "test-corrupt") && scope == Scope::System {
+    for scope in SCOPES {
+        let reader = if cfg!(feature = "test-corrupt") && scope != Scope::User {
             // A receive-only handle simulates a failed startup READ without
-            // touching the persisted document.
+            // touching the persisted document. A change reads the system's
+            // document again (below), and `read_late` the desktop's.
             receive_only
         } else {
             endpoint
@@ -561,7 +660,14 @@ impl Storage {
                 _ => Err(FileError::Protocol),
             };
         }
-        let length = match read_document(endpoint, &mut self.message, file, &mut self.staging) {
+        let read = read_document(
+            endpoint,
+            &mut self.message,
+            file,
+            &mut self.staging,
+            FILE_DEADLINE_NS,
+        );
+        let length = match read {
             Err(FileError::Corrupt) => match op {
                 ThemeOp::Export(_) => return Ok(ThemeReport::new(ThemeResult::Exists)),
                 ThemeOp::Replace => Some(0),
@@ -658,11 +764,73 @@ impl Storage {
         Ok(report)
     }
 
-    fn inspect(&mut self, endpoint: Endpoint, scope: Scope, values: &mut [Value; Key::ALL.len()]) {
+    fn is_unread(&self, scope: Scope) -> bool {
+        self.files[scope as usize].inspection == Inspection::Unavailable
+    }
+
+    fn has_unread(&self) -> bool {
+        SCOPES.into_iter().any(|scope| self.is_unread(scope))
+    }
+
+    /// The settings that [`read_late`] has read, unless a change by the user came first and read them itself.
+    fn take_late(
+        &mut self,
+        scope: Scope,
+        result: Result<Option<usize>, FileError>,
+        text: &[u8; MAX_FILE],
+    ) -> Result<(), Error> {
+        if !self.is_unread(scope) {
+            return Ok(());
+        }
+        if let Ok(Some(len)) = result {
+            self.files[scope as usize].text[..len].copy_from_slice(&text[..len]);
+        }
+        let previous = self.shown();
+        let mut values = self.values;
+        self.accept(scope, result, &mut values);
+        // These are only in `toren/boot.conf`.
+        for key in KEYS {
+            values[key as usize] = self.values[key as usize];
+        }
+        self.values = values;
+        let _ = debug_write(PATHS[scope as usize].late);
+        if cfg!(feature = "test-corrupt")
+            && scope == Scope::Desktop
+            && previous[LOCKED] != self.values[LOCKED]
+        {
+            let _ = debug_write("settings-server: late read verified\n");
+        }
+        if scope == Key::Language.scope() && self.boot.0.is_some() {
+            // As at the start.
+            for key in [Key::Language, Key::Keymap] {
+                self.boot.save(self.values[key as usize]);
+            }
+        }
+        self.notify_changes(previous, false)
+    }
+
+    fn inspect(&mut self, endpoint: Endpoint, scope: Scope, values: &mut Values) {
+        let index = scope as usize;
+        let result = read_document(
+            endpoint,
+            &mut self.message,
+            PATHS[index].file,
+            &mut self.files[index].text,
+            FILE_DEADLINE_NS,
+        );
+        self.accept(scope, result, values);
+    }
+
+    /// `result` of reading the document, whose text is in its place.
+    fn accept(
+        &mut self,
+        scope: Scope,
+        result: Result<Option<usize>, FileError>,
+        values: &mut Values,
+    ) {
         let index = scope as usize;
         let path = &PATHS[index];
         let doc = &mut self.files[index];
-        let result = read_document(endpoint, &mut self.message, path.file, &mut doc.text);
         doc.len = 0;
         let (inspection, loaded) = match result {
             Ok(Some(len)) => match document::load(&doc.text[..len], scope) {
@@ -680,7 +848,7 @@ impl Storage {
                 None => (Inspection::Corrupt, document::defaults()),
             },
             Ok(None) => {
-                let _ = debug_write(path.unavailable);
+                let _ = debug_write(path.missing);
                 (Inspection::Clean, document::defaults())
             }
             Err(FileError::Corrupt) => (Inspection::Corrupt, document::defaults()),
@@ -869,6 +1037,7 @@ impl Storage {
                 &mut self.message,
                 PATHS[index].bad,
                 &mut self.staging,
+                FILE_DEADLINE_NS,
             )?;
             if length.map(|len| &self.staging[..len]) != Some(b"broken settings\n") {
                 return Err(FileError::Corrupt);
@@ -910,10 +1079,14 @@ fn log_file_error(op: u32, kind: &str, error: impl core::fmt::Debug) {
 }
 
 fn file_deadline() -> Result<Deadline, FileError> {
+    deadline_in(FILE_DEADLINE_NS)
+}
+
+fn deadline_in(ns: u64) -> Result<Deadline, FileError> {
     Ok(Deadline::At(
         clock_get()
             .map_err(|_| FileError::Protocol)?
-            .saturating_add(FILE_DEADLINE_NS)
+            .saturating_add(ns)
             .min(u64::MAX - 1),
     ))
 }
@@ -1023,8 +1196,9 @@ fn read_document(
     buf: &mut [u8; MAX_MESSAGE],
     path: &[u8],
     output: &mut [u8],
+    within: u64,
 ) -> Result<Option<usize>, FileError> {
-    let deadline = file_deadline()?;
+    let deadline = deadline_in(within)?;
     let mut offset = 0usize;
     let mut length = None;
     loop {

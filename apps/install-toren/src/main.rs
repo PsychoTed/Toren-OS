@@ -8,10 +8,17 @@
 #[cfg(any(target_os = "none", test))]
 extern crate alloc;
 
+#[cfg(any(target_os = "none", test))]
+mod devices;
 #[cfg(target_os = "none")]
 mod engine;
 #[cfg(any(target_os = "none", test))]
 mod field;
+#[cfg(any(target_os = "none", test))]
+mod network;
+#[cfg(any(target_os = "none", test))]
+#[path = "../../../user/pci-names.rs"]
+mod pci_names;
 #[cfg(any(target_os = "none", test))]
 #[path = "../../settings/src/places.rs"]
 mod places;
@@ -23,6 +30,10 @@ mod shown;
 mod tests;
 #[cfg(any(target_os = "none", test))]
 mod view;
+#[cfg(any(target_os = "none", test))]
+#[path = "../../../user/wifi-protocol.rs"]
+#[allow(dead_code)] // The panel of the desktop uses the rest.
+mod wifi;
 
 /// Message IDs from `i18n/en.ftl`.
 #[cfg(any(target_os = "none", test))]
@@ -53,6 +64,8 @@ mod target {
         let engine = Engine::new(
             start.capability("setup").map(Endpoint),
             start.capability("logs").map(Endpoint),
+            start.capability("wifi").map(Endpoint),
+            start.capability("system-info"),
         );
         let app = crate::setup::Setup::new(engine);
         toren_app::run(start, "install-toren", app, &crate::TRANSLATIONS)

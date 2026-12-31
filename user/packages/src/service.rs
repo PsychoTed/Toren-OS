@@ -14,11 +14,12 @@ use crate::files;
 use crate::lock::Lock;
 use crate::target::{Flathub, KEY, SPARE, code, now, start_worker};
 use alloc::string::String;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use libtoren::startup::Startup;
 use libtoren::{
-    Deadline, Endpoint, Error as SystemError, Handle, Message, Notification, OwnedHandle, flags,
-    mem_create, mem_map_object, mem_unmap, rights, window,
+    Deadline, Endpoint, Error as SystemError, Handle, Message, Notification, OwnedHandle,
+    clock_get, flags, mem_create, mem_map_object, mem_unmap, rights, window,
 };
 use toren_flatpak::Keys;
 use toren_gui_proto::library::{MAX_ENCODED, Request, State, Work};
@@ -27,6 +28,10 @@ use toren_packages::{Error, Packages, Progress, Result};
 /// How long the list of apps is good without asking the server. Flathub's changes many times a day, and is 14 MB.
 const FRESH: u64 = 24 * 60 * 60;
 const PAGE: u64 = 4096;
+/// Between two attempts to fetch what the user wanted when Toren was installed: at first, and at most. There may be no
+/// network yet, or for a long time.
+const PAUSE: u64 = 15_000_000_000;
+const PAUSE_MAX: u64 = 600_000_000_000;
 /// Where a text is written before others can read it.
 const TEXT_AT: u64 = 0x6000_0000;
 
@@ -220,12 +225,14 @@ impl Board {
 
 /// The second thread.
 pub fn work() -> ! {
+    let mut wanted = Wanted::default();
     // What is installed, and the room that something took that was never finished.
     if let Ok(keys) = Keys::parse(KEY)
         && let Ok(mut packages) = packages(&keys, "")
     {
         let _ = packages.clean();
         let _ = show_installed(&mut packages);
+        wanted.ids = packages.still_wanted().unwrap_or_default();
     }
     loop {
         let (new, work, now, id) = BOARD.with(|board| {
@@ -237,13 +244,71 @@ pub fn work() -> ! {
         });
         if !new {
             let wake = Handle::from_raw(WAKE.load(Ordering::Acquire));
-            if wake.map(|wake| Notification(wake).wait(Deadline::Never)) != Ok(Ok(1)) {
-                libtoren::exit(1);
+            match wake.map(|wake| Notification(wake).wait(wanted.until())) {
+                Ok(Ok(1)) => {}
+                Ok(Err(SystemError::TimedOut)) => wanted.order(),
+                _ => libtoren::exit(1),
             }
             continue;
         }
         let result = do_it(work, now, &id);
-        BOARD.with(|board| board.ends(work, result));
+        let is_quiet = work == Work::Installs && wanted.heard(&id, result);
+        BOARD.with(|board| board.ends(work, if is_quiet { Ok(()) } else { result }));
+    }
+}
+
+/// The apps that the user wanted when Toren was installed (`toren_packages`, `want`).
+#[derive(Default)]
+struct Wanted {
+    ids: Vec<String>,
+    /// How long it waits now. 0: [`PAUSE`].
+    pause: u64,
+    /// The service itself asked for the one that is being fetched.
+    asked: bool,
+}
+
+impl Wanted {
+    fn until(&self) -> Deadline {
+        if self.ids.is_empty() {
+            return Deadline::Never;
+        }
+        let now = clock_get().unwrap_or(0);
+        Deadline::At(now.saturating_add(self.pause.max(PAUSE)))
+    }
+
+    /// Orders the first one, as the window does.
+    fn order(&mut self) {
+        if let Some(id) = self.ids.first() {
+            self.asked = BOARD.with(|board| board.order(Request::Install(id)));
+        }
+    }
+
+    /// What became of `id`, whoever asked for it. `true`: nobody waits for it, and it is tried again.
+    fn heard(&mut self, id: &str, result: Result<()>) -> bool {
+        let asked = core::mem::take(&mut self.asked);
+        let Some(at) = self.ids.iter().position(|wanted| wanted == id) else {
+            return false;
+        };
+        match result {
+            // It is there, the user stopped it, or it will never come.
+            Ok(()) | Err(Error::Stopped | Error::Unknown | Error::Incomplete) => {
+                self.ids.remove(at);
+                self.pause = 0;
+                if let Ok(keys) = Keys::parse(KEY)
+                    && let Ok(mut packages) = packages(&keys, "")
+                {
+                    // Else it is asked for again after the next start, and is there.
+                    let _ = packages.not_wanted(id);
+                }
+                false
+            }
+            Err(_) => {
+                self.pause = self.pause.max(PAUSE).saturating_mul(2).min(PAUSE_MAX);
+                // The next one may be smaller, or on a server that answers.
+                self.ids.rotate_left(1);
+                asked && matches!(result, Err(Error::Server(_)))
+            }
+        }
     }
 }
 
