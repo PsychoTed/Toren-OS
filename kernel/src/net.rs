@@ -11,8 +11,8 @@
 //! ([`driver_grant`]): the USB driver, that of the wired port, and the driver VM's monitor.
 //!
 //! The service has no device, no files and no display. A crashed one is
-//! started again on the same endpoints, at most [`MAX_RESTARTS`] times per
-//! boot, so clients keep their capability.
+//! started again on the same endpoints, at most [`MAX_RESTARTS`] times in
+//! a row, so clients keep their capability.
 
 use crate::cap::{Endpoint, Object, Table, rights};
 use crate::limine::Module;
@@ -154,7 +154,7 @@ fn watch(module: &'static Module, endpoints: &Endpoints, server: Arc<Process>) {
         let apps = SERVICE.lock().as_ref().map_or(0, |service| service.apps);
         launch(module, endpoints, apps)
     };
-    crate::programs::keep_running("Network: the service", "no network until restart", MAX_RESTARTS, &|_| false, server, &again);
+    crate::programs::keep_running("Network: the service", "no network until restart", crate::programs::Tries::UpTo(MAX_RESTARTS), &|_| false, server, &again);
     // Calls fail at once instead of waiting for nobody.
     crate::ipc::close(&endpoints.clients);
     crate::ipc::close(&endpoints.drivers);

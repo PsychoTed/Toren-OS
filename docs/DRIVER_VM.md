@@ -107,13 +107,13 @@ Linux prints goes to the hardware log (`log hw`), which also gets the latest 32 
 Half of each network address, and USB serial numbers, are replaced with `x`. On the screen it comes only if the guest ends by itself. On a machine
 without virtualization `vm-host` does not start, and the USB driver uses the adapters it can itself.
 
-**When Linux ends, it is started again**, at most three times. The kernel starts a new `vm-host`, and the log says
+**When Linux ends, it is started again**, as long as Toren runs (DOS-344): three times in a row at once, and after that with a pause first,
+10 seconds and then twice as long each time, up to five minutes. A Linux that has run for ten minutes starts from the beginning. The kernel starts a new `vm-host`, and the log says
 `Driver VM: ended (...); starting it again`. The programs at the other end of its links (`xhci-driver`, `net-service`)
 look every two seconds whether it still runs, with a `notify_signal` that signals nothing. So Toren says that there is
 no network instead of waiting for one, and the USB driver offers its device to the new guest. A Wi-Fi network that is
 remembered on the disk is joined again. Any other went with the old guest, password included: `wifi` then says that
-Linux ended and that the network has to be named again. After the third time the network through Linux stays off
-until Toren restarts.
+Linux ended and that the network has to be named again. During a pause there is no network through Linux.
 
 ## USB devices
 
