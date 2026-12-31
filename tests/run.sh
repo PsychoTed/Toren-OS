@@ -318,7 +318,10 @@ virtual-guest-extended     bios max,+svm,+npt 1 virtual_guest_extended     selft
 virtual-guest-restrictions bios max,+svm,+npt 1 virtual_guest_restrictions selftest
 virtual-machine            bios max,+svm,+npt 1 virtual_machine            selftest
 virtual-machine-smp        bios max,+svm,+npt 2 virtual_machine            selftest
+crash-panic-guest          bios max,+svm,+npt 2 crash:panic_guest          selftest
 "
+    elif [ "${TEST_GUEST_CASE:-}" = crash:panic_guest ]; then
+        CASES="crash-panic-guest bios host 2 crash:panic_guest selftest"
     else
         CASES="virtual-guest bios host 1 ${TEST_GUEST_CASE:-virtual_guest} selftest"
     fi

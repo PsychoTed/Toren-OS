@@ -171,6 +171,11 @@ impl X86HostOps for Host {
             crate::arch::virtual_guest_host_irq(vector);
         }
     }
+
+    fn handle_nmi() {
+        // SAFETY: the kernel's own NMI handler, on its own stack, as if the NMI had come to the kernel.
+        unsafe { core::arch::asm!("int 2") };
+    }
 }
 
 pub(super) const CR0_LEGACY_FPU_DISABLE: u64 = (1 << 2) | (1 << 3);

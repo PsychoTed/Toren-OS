@@ -156,7 +156,7 @@ SYMBOLS := build/symbols/$(or $(TOREN_COMMIT),unknown)
 QEMU_FLAGS := -M q35 -cpu max -m 512M -cdrom $(ISO) -no-reboot
 
 .PHONY: all driver-vm-guest linux-apps user user-sse test-fetch test-packages test-updater update-file installer esp-image kernel kernel-selftest kernel-cases iso iso-selftest iso-hwtest img-hwtest pack-iso test-secure-boot run run-selftest run-uefi run-serial check-arm user-arm test-arm run-arm kernel-lint app-docs test test-build-checks metrics metrics-add \
-        changelog-check changelog-preview changelog-release release-prepare test-virtual-guest test-virtual-guest-extended test-virtual-guest-restrictions test-virtual-machine \
+        changelog-check changelog-preview changelog-release release-prepare test-virtual-guest test-virtual-guest-extended test-virtual-guest-restrictions test-virtual-machine test-virtual-guest-panic \
         test-virtual-guest-emulated test-driver-vm test-driver-vm-emulated test-driver-vm-wifi test-driver-vm-wifi-panel test-driver-vm-wifi-install test-driver-vm-attack test-driver-vm-sound test-sound-panel clean
 
 all: iso
@@ -428,7 +428,9 @@ test-virtual-guest-extended: GUEST_CASE := virtual_guest_extended
 test-virtual-guest-restrictions: GUEST_CASE := virtual_guest_restrictions
 # Guests started by a program, through the calls of ADR-0044.
 test-virtual-machine: GUEST_CASE := virtual_machine
-test-virtual-guest test-virtual-guest-extended test-virtual-guest-restrictions test-virtual-machine:
+# A panic while a guest runs on the other CPU.
+test-virtual-guest-panic: GUEST_CASE := crash:panic_guest
+test-virtual-guest test-virtual-guest-extended test-virtual-guest-restrictions test-virtual-machine test-virtual-guest-panic:
 	@test -r /dev/kvm && test -w /dev/kvm || { echo "The guest test requires access to /dev/kvm." >&2; exit 2; }
 	@command -v qemu-system-x86_64 >/dev/null || { echo "The guest test requires qemu-system-x86_64." >&2; exit 2; }
 	$(MAKE) iso-selftest ARCH=x86_64
