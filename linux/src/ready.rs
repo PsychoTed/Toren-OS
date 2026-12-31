@@ -300,7 +300,14 @@ impl Process {
                 });
                 let ready_ones = found.events.iter().map(|event| &event.sources);
                 let now = found.quiet.iter().map(|(_, sources)| sources);
-                let before = epoll.watched.values().filter_map(|i| i.quiet.as_ref());
+                // Those that were not looked at now, since nothing had changed. What the others waited for is over, and would
+                // end every wait at once.
+                let looked_at: BTreeSet<&Watched> = (found.quiet.iter().map(|(key, _)| key))
+                    .chain(found.events.iter().map(|event| &event.key))
+                    .collect();
+                let before = epoll.watched.iter();
+                let before = before.filter(|(key, _)| !looked_at.contains(key));
+                let before = before.filter_map(|(_, interest)| interest.quiet.as_ref());
                 State {
                     ready: when(ready, INPUT),
                     changes: [changes, 0],
@@ -697,7 +704,11 @@ impl Process {
         crate::memory::check_user(events, u64::from(count).saturating_mul(EVENT as u64))?;
         let shared = self.files.get(fd)?.shared;
         self.epoll_mut(fd)?;
-        let deadline = self.deadline(host, wait);
+        // Unlike `poll`, a look without waiting is not interrupted.
+        let deadline = match wait {
+            0 => 0,
+            _ => self.deadline(host, wait),
+        };
         self.call().epolls = alloc::vec![shared];
         loop {
             let Object::Epoll(epoll) = &self.files.get(fd)?.object else {
