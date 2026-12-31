@@ -42,7 +42,7 @@
 //! `APP`: `u64` what the app asks for and `u64` what it has of that, as `RIGHTS`, or 0 for one of Toren's own, and
 //! then as `PAGE`.
 //! `RIGHTS`: `u64` what the app asks for and `u64` what it has of that, with
-//! [`SAID_HOME`](crate::installed::rights::SAID_HOME) ([`crate::installed::rights`]; version 3).
+//! [`SAID`](crate::installed::rights::SAID) ([`crate::installed::rights`]; version 3, the graphics card version 7).
 //! The worker for installed apps has the choice, and the compositor asks it before it opens the page.
 //! `APP_GONE`: `u64 app`, an app that exited: the powerbox removes its
 //! grants (`REVOKE_APP`).
@@ -56,7 +56,7 @@ use crate::pick::{self, ObjectKind, PickEnd, PickKind, PickRequest, PickTexts};
 use libtoren::wire::{DecodeError, HEADER_SIZE, Packet, header};
 
 pub const PROTOCOL: u16 = 7;
-pub const VERSION: u16 = 6;
+pub const VERSION: u16 = 7;
 
 const NEXT: u32 = 1;
 const CHOSEN: u32 = 2;
@@ -248,7 +248,7 @@ fn app_id(bytes: &[u8]) -> Result<&str, DecodeError> {
 
 fn known_rights(word: u64) -> Result<u8, DecodeError> {
     let rights = u8::try_from(word).map_err(|_| DecodeError::Value)?;
-    if rights & !(crate::installed::rights::ALL | crate::installed::rights::SAID_HOME) != 0 {
+    if rights & !(crate::installed::rights::ALL | crate::installed::rights::SAID) != 0 {
         return Err(DecodeError::Value);
     }
     Ok(rights)
@@ -562,7 +562,7 @@ pub fn decode_rights(bytes: &[u8]) -> Result<Option<[u8; 2]>, DecodeError> {
 fn own_rights(words: [u64; 2]) -> Result<[u8; 2], DecodeError> {
     let [asks, has] = words.map(known_rights);
     let (asks, has) = (asks?, has?);
-    let said = crate::installed::rights::SAID_HOME;
+    let said = crate::installed::rights::SAID;
     if asks & said != 0 || has & !(asks | said) != 0 {
         return Err(DecodeError::Value);
     }
@@ -801,7 +801,9 @@ mod tests {
                 assert_eq!(Request::decode(&out[..len]), Err(DecodeError::Value));
             }
         }
-        let len = Request::SetRights { id, has: 32 }.encode(&mut out).unwrap();
+        let len = Request::SetRights { id, has: 128 }
+            .encode(&mut out)
+            .unwrap();
         assert_eq!(Request::decode(&out[..len]), Err(DecodeError::Value));
         let len = encode_rights([5, 12], &mut out).unwrap();
         assert_eq!(decode_rights(&out[..len]), Ok(Some([5, 12])));

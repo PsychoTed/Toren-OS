@@ -106,6 +106,18 @@ Intel if measurements show that Venus costs too much.
 
 This turns the usual arrangement around: normally the programs are in the guest and the card outside. The protocol does not mind, since both ends only see shared memory.
 
+**Which app gets the card (John, 2026-12-30).** It should choose by itself, and the user can change it for each app. So the Permissions page of an app that can use a card says who draws
+([ADR-0065](0065-an-app-library-with-flathub.md), "What an app may do"): *Automatic* at first, or always the card, or always the processor. Automatic means:
+
+| The computer has | The desktop and ordinary apps | Proton |
+|---|---|---|
+| No graphics unit that Toren can lend | Processor | Processor |
+| One built in and a card | The built-in one | The card |
+| Only one | That one | That one |
+
+Built so far: the card for Proton, and for others only when the user has chosen it. Browsers follow when they have been tried on a real card. The desktop on the built-in unit, and
+computers with only one (section 8), come later; the choice can then name the built-in unit too.
+
 ### 6. Pictures without copies, and what they cost
 
 - **Shared memory is ordinary RAM that Toren owns,** never the card's own memory. The card's memory stays with the guest. Vulkan allows this:

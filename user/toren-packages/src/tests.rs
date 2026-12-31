@@ -591,6 +591,65 @@ fn a_part_of_an_app_can_be_new_alone() {
     );
 }
 
+/// What the shell writes when the user lets an app draw with the graphics card, or no longer does.
+fn let_draw(disk: &mut Memory, id: &str, may: &[u8]) {
+    let mut disk = disk;
+    let draw = match disk.lookup(0, DRAW).unwrap() {
+        Some(draw) => draw,
+        None => disk.create(0, DRAW, Kind::Folder).unwrap(),
+    };
+    let file = match disk.lookup(draw, id).unwrap() {
+        Some(file) => file,
+        None => disk.create(draw, id, Kind::File(false)).unwrap(),
+    };
+    disk.write(file, 0, may).unwrap();
+}
+
+#[test]
+fn what_draws_comes_to_the_apps_that_are_to_have_it() {
+    let (version, files) = expected("runtime/org.freedesktop.Platform.GL.default");
+    let place = format!("/runtimes/{}/1/{version}", tool::DRIVERS);
+    let outdated = |disk: &mut Memory| with(disk, Files::default(), |p| p.outdated()).0.unwrap();
+    let mut disk = Memory::new();
+    assert_eq!(install(&mut disk, HELLO), Ok(true));
+    assert_eq!(install(&mut disk, OTHER), Ok(true));
+    assert_eq!(disk.folder_names("/runtimes"), [PLATFORM]);
+
+    let_draw(&mut disk, HELLO, b"1");
+    assert_eq!(outdated(&mut disk), [HELLO]);
+    let shelf = with(&mut disk, Files::default(), |p| p.installed_shelf()).0;
+    let shelf = shelf.unwrap();
+    let waits = toren_shelf::apps(&shelf).filter(|app| app.outdated().is_some());
+    assert_eq!(waits.count(), 1);
+    let (updated, asked) = with(&mut disk, Files::default(), |p| {
+        p.install(HELLO, &mut |_| ())
+    });
+    assert_eq!(updated, Ok(true));
+    let deltas = asked.iter().filter(|path| path.ends_with("superblock"));
+    assert_eq!(deltas.count(), 1);
+    assert_eq!(below(&disk, &place), files);
+    assert!(outdated(&mut disk).is_empty());
+    assert_eq!(install(&mut disk, HELLO), Ok(false));
+
+    // Another app on the same runtime has the same, and nothing is fetched for it.
+    let_draw(&mut disk, OTHER, b"1");
+    assert!(outdated(&mut disk).is_empty());
+    let_draw(&mut disk, HELLO, b"0");
+    assert_eq!(remove(&mut disk, HELLO), Ok(()));
+    assert!(below(&disk, &format!("/{DRAW}/{HELLO}")).is_empty());
+    assert_eq!(below(&disk, &place), files);
+    // With the last that is to have it, it goes.
+    let_draw(&mut disk, OTHER, b"0");
+    assert_eq!(install(&mut disk, HELLO), Ok(true));
+    assert_eq!(disk.folder_names("/runtimes"), [PLATFORM]);
+
+    // An app that is to have it already comes with it.
+    assert_eq!(remove(&mut disk, HELLO), Ok(()));
+    let_draw(&mut disk, HELLO, b"1");
+    assert_eq!(install(&mut disk, HELLO), Ok(true));
+    assert_eq!(below(&disk, &place), files);
+}
+
 #[test]
 fn parts_that_an_app_always_has() {
     let names = |rest: &str| -> Vec<String> {

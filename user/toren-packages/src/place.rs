@@ -46,7 +46,8 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
         let apps = self.installed()?;
         let used: Vec<_> = apps
             .iter()
-            .filter_map(|app| runtime(&app.runtime))
+            .flat_map(|app| [Some(&*app.runtime), app.driver.strip_prefix("runtime/")])
+            .filter_map(|name| runtime(name?))
             .collect();
         let runtimes = self.folder(&[RUNTIMES])?;
         for (id, _) in self.disk.list(runtimes)? {

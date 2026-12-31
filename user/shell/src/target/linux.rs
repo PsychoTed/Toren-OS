@@ -17,6 +17,7 @@
 //! The shell is the keyboard side of the program's terminal: it shows what is typed and hands over whole
 //! lines, or each key at once if the program wants that (`Mode`). The program writes to the console itself.
 
+use super::apps::Asks;
 use super::launch::program_and_args;
 use super::{CHILD, DIM, NORMAL, PENDING, RED, Shell, app_rights};
 use crate::line::{LINE_MAX, Line, Typing, key_bytes, keys, type_to_program};
@@ -155,7 +156,8 @@ pub(super) struct Program<'a> {
     /// The first process's file, and how long it is.
     pub file: (OwnedHandle, u64),
     /// At most [`places::MOST`].
-    pub folders: &'a [Folder],
+    /// The first ones are there.
+    pub folders: &'a [Option<Folder>],
     /// What the program may do in the network at first (`np::rights`). It can be more or less while it runs, unless it is `None`:
     /// nothing, and that stays.
     pub reach: Option<u64>,
@@ -742,7 +744,7 @@ impl Shell {
         &mut self,
         programs: Programs,
         mut keyboard: Keyboard,
-        app: Option<(&str, u8)>,
+        app: Option<(&str, Asks)>,
     ) {
         let child = &programs.first;
         let bound = process_bind(child.handle(), Some((self.wake, CHILD)));
@@ -884,7 +886,7 @@ impl Shell {
             name: inside.unwrap_or(name),
             args,
             file,
-            folders: &[folder],
+            folders: &[Some(folder)],
             reach: Some(reach),
             plays: Some(true),
             home: None,
@@ -917,7 +919,8 @@ impl Shell {
         } = program;
         let (image, plan) = make_bundle((runtime.handle(), runtime_len), (program.handle(), len))?;
         let mut line = Arguments::EMPTY;
-        let (first, others) = folders.split_first().ok_or(Error::InvalidArgument)?;
+        let mut others = folders.iter().flatten();
+        let first = others.next().ok_or(Error::InvalidArgument)?;
         let mut places = Arguments::EMPTY;
         write!(places, "{:x}", first.root).map_err(|_| Error::InvalidArgument)?;
         for folder in others {
@@ -1012,7 +1015,7 @@ impl Shell {
             rights: rights::SEND,
             flags: 0,
         });
-        let named = || GRANTS.into_iter().zip(folders);
+        let named = || GRANTS.into_iter().zip(folders.iter().flatten());
         let mut grants = Grants::new([
             // It makes the ways to ask for the other programs.
             shared("requests", requests.handle(), rights::RECEIVE | ask),

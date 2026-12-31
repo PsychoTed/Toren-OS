@@ -251,7 +251,7 @@ impl Worker {
         };
         let taken = self.choose(Choice {
             id: AppId::new(id),
-            has: Some(has & (asks | rights::SAID_HOME)),
+            has: Some(has & (asks | rights::SAID)),
             window: 0,
             question: false,
         });
