@@ -231,11 +231,16 @@ impl Process {
         let mut fault = fault;
         if fault.trap == PAGE_FAULT && fault.signal == raw::SIGSEGV {
             let retried = self.thread.retried.take();
-            // What the program may read and has a page for can only have been a write; not every host says so.
+            // What the program may read and has a page for can only have been a write, or code that it runs; not every host
+            // says which writes were.
             let error = fault.error;
-            let writes = error & (PRESENT | WRITE) != 0 && error & FETCH == 0;
-            let loaded = match writes {
-                true => self.memory.write_to_own(host, fault.address),
+            let takes = error & (PRESENT | WRITE) != 0;
+            let may = match error & FETCH {
+                0 => Protection::writable,
+                _ => Protection::executable,
+            };
+            let loaded = match takes {
+                true => self.memory.take_own(host, fault.address, may),
                 false => Ok(false),
             };
             let loaded = loaded.and_then(|own| match own {
@@ -253,12 +258,12 @@ impl Process {
                 {
                     return Outcome::Continue;
                 }
-                // Another thread may just have got the page of its own that this one wanted to write to. The same address
+                // Another thread may just have got the page of its own that this one wanted. The same address
                 // twice is something else, such as no memory for the kernel's copy of a page.
                 Err(Missing::Nothing)
-                    if writes
+                    if takes
                         && retried != Some(fault.address)
-                        && self.memory.is_loaded(fault.address, Protection::writable) =>
+                        && self.memory.is_loaded(fault.address, may) =>
                 {
                     self.thread.retried = Some(fault.address);
                     return Outcome::Continue;
