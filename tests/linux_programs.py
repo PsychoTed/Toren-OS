@@ -51,6 +51,7 @@ RUNS = [
     ("linux-memory", [], 60, ""),
     ("linux-many-files", [], 60, ""),
     ("linux-shared", ["toren"], 60, ""),
+    ("linux-other-memory", [], 120, ""),
     ("linux-memfd", [], 60, ""),
     ("linux-shm", [], 60, ""),
     ("linux-clock", [], 60, ""),
@@ -230,7 +231,8 @@ def stayed_confined(log, type_line, word="", expected=HOSTILE):
 # The per-CPU-copy race of give_up_syscalls (ADR-0063 step 6) on 4 CPUs: giving up a call alone takes (0) and it
 # is then refused (9) here, on a thread started afterwards, and in a copy; giving up while a second thread runs is
 # refused (9), so no CPU ever keeps a stale copy of the mask. 9 is NOT_SUPPORTED.
-RACING = """give up alone: 0
+RACING = """handler: 0
+give up alone: 0
 dropped here: 9
 dropped on a later thread: 9
 give up with two threads: 9"""

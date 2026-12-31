@@ -1515,6 +1515,16 @@ fn access() -> impl Strategy<Value = FileAccess> {
 
 const NAMES: &[&[u8]] = &[b"7", b"stat", b"fd", b"proc"];
 
+fn errand() -> impl Strategy<Value = Errand> {
+    prop_oneof![
+        Just(Errand::Read { at: 4096, len: 4 }),
+        Just(Errand::Write {
+            at: 4096,
+            data: b"abcd".to_vec()
+        }),
+    ]
+}
+
 fn call() -> impl Strategy<Value = Call<'static>> {
     let id = 1..6u64;
     // Also places that do not exist.
@@ -1646,7 +1656,20 @@ fn call() -> impl Strategy<Value = Call<'static>> {
             },
             info
         }),
-        Just(Call::NextSignal),
+        Just(Call::NextLetter),
+        (0..12u32).prop_map(|who| Call::LetIn { who }),
+        Just(Call::LetIn { who: ANYONE }),
+        (PID..PID + 3, 0..12u32, errand()).prop_map(|(thread, of, errand)| Call::Ask {
+            thread,
+            of,
+            errand
+        }),
+        (1..4u64).prop_map(|id| Call::TakeAnswer { id }),
+        (1..4u64, prop_oneof![Just(0), 3..5usize]).prop_map(|(id, len)| {
+            let (len, data) = (len as u64, vec![1; len]);
+            let result = Ok(Carried { len, data });
+            Call::Answer { id, result }
+        }),
         Just(Call::NewNumbers),
         prop::collection::vec(PID..PID + 40, 0..3)
             .prop_map(|numbers| Call::ThreadsEnded { numbers }),
@@ -1692,7 +1715,7 @@ proptest! {
         (0..80).for_each(|process| group.process_ended(process));
         prop_assert_eq!(group.files().held(), 0);
         prop_assert!(group.files().opens.is_empty() && group.pipes_are_empty());
-        prop_assert!(group.memories_are_empty());
+        prop_assert!(group.memories_are_empty() && group.errands_are_empty());
     }
 
     /// A confined process that holds nothing asks for everything, by every number. It changes and learns nothing of
@@ -1979,14 +2002,14 @@ fn pseudoterminals() {
         Ok(Some(4))
     );
     assert_eq!(near.0.borrow_mut().signalled(), [process]);
-    assert_eq!(shell.next_signal().map(|(_, info)| info.signal), Some(2));
+    assert_eq!(next_signal(&mut shell), Some(2));
     // The interrupt took the line away.
     assert!(!shell.is_ready(Source::PairReadable(pair, side)));
 
     near.0.borrow_mut().process_ended(0);
     assert_eq!(near.0.borrow_mut().woken(), [process]);
     assert_eq!(near.0.borrow_mut().signalled(), [process, process]);
-    assert_eq!(shell.next_signal().map(|(_, info)| info.signal), Some(1));
+    assert_eq!(next_signal(&mut shell), Some(1));
     assert_eq!(shell.read_pair(pair, side, &mut [0; 9]), Ok(Some(0)));
     assert_eq!(shell.write_pair(pair, side, b"x"), Err(HostError::Io));
     shell.release_pair(pair, side);
@@ -2319,8 +2342,8 @@ impl Scene {
         assert_eq!(browser.seals(self.memory), Ok(0));
         assert_eq!(browser.accept(self.listener).map(|_| ()), None);
         assert_eq!(browser.state(self.pipe).bytes, 0);
-        while let Some((_, info)) = browser.next_signal() {
-            assert_eq!(info.signal, raw::SIGCHLD);
+        while let Some(signal) = next_signal(browser) {
+            assert_eq!(signal, raw::SIGCHLD);
         }
     }
 
@@ -2352,6 +2375,61 @@ impl Scene {
             path: Vec::new(),
         })
     }
+}
+
+/// Fails if it is an errand.
+fn next_signal(member: &mut Member<Near>) -> Option<u32> {
+    member.next_letter().map(|letter| match letter {
+        Letter::Signal(_, info) => info.signal,
+        Letter::Errand(..) => panic!("{letter:?}"),
+    })
+}
+
+/// A program has something done with the memory of its child, and is woken when that is done or cannot be any more.
+#[test]
+fn errands() {
+    let near = group();
+    let mut parent = Member::new(near.clone(), PID);
+    let (pid, process) = parent
+        .fork(Vec::new(), Namespaces::default(), false)
+        .unwrap();
+    let mut child = Member::new(Near(near.0.clone(), process), pid);
+    parent.look(&[]);
+    let read = Errand::Read { at: 4096, len: 4 };
+    let signalled = || near.0.borrow_mut().signalled();
+    let woken = || near.0.borrow_mut().woken();
+    let id = parent.send_errand(PID, pid, read.clone()).unwrap();
+    assert_eq!((signalled(), signalled()), (vec![process], vec![]));
+    assert!(!parent.is_ready(Source::Answered(id)));
+    parent.flush();
+    assert_eq!(parent.take_answer(id), None);
+    assert_eq!(child.next_letter(), Some(Letter::Errand(id, read.clone())));
+    assert_eq!(child.next_letter(), None);
+    let done = Ok(Carried {
+        len: 4,
+        data: b"abcd".to_vec(),
+    });
+    child.answer(id, done.clone());
+    child.flush();
+    assert_eq!(woken(), [0]);
+    parent.woken();
+    assert!(parent.is_ready(Source::Answered(id)));
+    assert_eq!(parent.take_answer(id), Some(done));
+
+    // The child may not, until the parent lets it.
+    let denied = child.send_errand(pid, PID, read.clone());
+    assert_eq!(denied, Err(HostError::Denied));
+    assert_eq!(parent.let_in(99), Err(HostError::NotFound));
+    assert_eq!(parent.let_in(pid), Ok(()));
+    assert!(child.send_errand(pid, PID, read.clone()).is_ok());
+
+    let id = parent.send_errand(PID, pid, read).unwrap();
+    assert!(!parent.is_ready(Source::Answered(id)));
+    parent.flush();
+    near.0.borrow_mut().process_ended(process);
+    assert_eq!(woken(), [0]);
+    let gone = Some(Err(HostError::NotFound));
+    assert_eq!(parent.take_answer(id), gone);
 }
 
 #[test]
@@ -2456,6 +2534,11 @@ fn what_a_confined_process_is_refused() {
                 thread: PID,
             },
             info: TERMINATE,
+        },
+        Call::Ask {
+            thread: scene.pid,
+            of: PID,
+            errand: Errand::Read { at: 4096, len: 4 },
         },
         // Also when it does not say whose thread it is.
         Call::Send {

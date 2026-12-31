@@ -2204,6 +2204,7 @@ linux-signals signals static
 linux-code32 code32 static
 linux-memory memory static
 linux-shared shared static
+linux-other-memory other_memory static
 linux-memfd memfd static
 linux-shm shm static
 linux-clock clock static

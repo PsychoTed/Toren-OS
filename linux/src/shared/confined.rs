@@ -192,6 +192,7 @@ fn judge(
             })
         }
         Call::Group { pid } => only_if(is_own(*pid)),
+        Call::Ask { of, .. } => only_if(is_own(*of)),
 
         // These have other answers than errors.
         Call::Known { .. }
@@ -237,7 +238,10 @@ fn judge(
         | Call::ReadEvents { .. }
         | Call::Parent
         | Call::Introduce { .. }
-        | Call::NextSignal
+        | Call::NextLetter
+        | Call::LetIn { .. }
+        | Call::TakeAnswer { .. }
+        | Call::Answer { .. }
         | Call::Reap { .. }
         | Call::Stop { .. }
         | Call::Borrow { .. }

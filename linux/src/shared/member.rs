@@ -8,11 +8,12 @@ use super::wire::{AnswerEnd, Call, FileAccess, Wire};
 use crate::files::Hold;
 use crate::ram::CAPACITY;
 use crate::{
-    About, Address, Card, Cards, Children, Connect, Connection, Counter, CounterState, End, Entry,
-    FileEvent, Files, Flow, HostError, Info, Kind, Known, Listener, ListenerState, Lock, LockOwner,
-    Metadata, Namespaces, News, Node, OpenFile, OpenState, Opened, PairChange, PairNumber,
-    PairState, Passed, Peer, Pipe, PipeState, Pipes, Processes, Reader, Received, Seen, SentSocket,
-    Session, Side, Source, Status, Target, Terminal, Timer, Watcher, WatcherState, Watching,
+    About, Address, Card, Cards, Carried, Children, Connect, Connection, Counter, CounterState,
+    End, Entry, Errand, ErrandId, FileEvent, Files, Flow, HostError, Info, Kind, Known, Letter,
+    Listener, ListenerState, Lock, LockOwner, Metadata, Namespaces, News, Node, OpenFile,
+    OpenState, Opened, PairChange, PairNumber, PairState, Passed, Peer, Pipe, PipeState, Pipes,
+    Processes, Reader, Received, Seen, SentSocket, Session, Side, Source, Status, Target, Terminal,
+    Timer, Watcher, WatcherState, Watching,
 };
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
@@ -1426,8 +1427,24 @@ impl<C: Channel> Processes for Member<C> {
         self.ask(&Call::Send { target, info })
     }
 
-    fn next_signal(&mut self) -> Option<(Option<u32>, Info)> {
-        self.ask(&Call::NextSignal)
+    fn next_letter(&mut self) -> Option<Letter> {
+        self.ask(&Call::NextLetter)
+    }
+
+    fn let_in(&mut self, who: u32) -> Result<(), HostError> {
+        self.ask(&Call::LetIn { who })
+    }
+
+    fn send_errand(&mut self, thread: u32, of: u32, errand: Errand) -> Result<ErrandId, HostError> {
+        self.ask(&Call::Ask { thread, of, errand })
+    }
+
+    fn take_answer(&mut self, id: ErrandId) -> Option<Result<Carried, HostError>> {
+        self.ask(&Call::TakeAnswer { id })
+    }
+
+    fn answer(&mut self, id: ErrandId, result: Result<Carried, HostError>) {
+        self.tell(&Call::Answer { id, result });
     }
 
     fn threads_ended(&mut self, numbers: &[u32]) {

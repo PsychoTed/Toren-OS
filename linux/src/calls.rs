@@ -115,6 +115,7 @@ impl Process {
                 }
                 host.processes().end_with_parent(signal);
             }
+            prctl::PR_SET_PTRACER => self.let_in(host, arg)?,
             prctl::PR_GET_NAME => self.memory.write(host, arg, &self.thread.name)?,
             _ => return Err(Errno::EINVAL),
         }

@@ -816,6 +816,8 @@ impl Process {
             nr::__NR_setgroups => Err(Errno::EPERM),
             nr::__NR_capget => self.capget(host, a, b),
             nr::__NR_capset => self.capset(host, a, b),
+            nr::__NR_process_vm_readv => self.other_memory(host, [a, b, c, d, e, f], false),
+            nr::__NR_process_vm_writev => self.other_memory(host, [a, b, c, d, e, f], true),
             nr::__NR_prctl => self.prctl(host, a, [b, c, d, e]),
             nr::__NR_unshare => self.unshare(a),
             nr::__NR_chroot => self.chroot(host, a),

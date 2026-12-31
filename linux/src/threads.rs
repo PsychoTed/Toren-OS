@@ -13,7 +13,8 @@ use crate::signal_calls::Alarm;
 use crate::signals::{Info, Own, cancelled};
 use crate::timer_files::are_ready;
 use crate::{
-    Bases, Clock, Errno, Host, OpenFile, Outcome, Passed, Process, Processes, Registers, Source,
+    Bases, Clock, ErrandId, Errno, Host, OpenFile, Outcome, Passed, Process, Processes, Registers,
+    Source,
 };
 use alloc::vec::Vec;
 use linux_raw_sys::general as raw;
@@ -97,6 +98,8 @@ pub struct Call {
     /// Who sent it, if the program asked for that. And that nobody will send anything more.
     pub from: Option<u32>,
     pub end: bool,
+    /// What it waits for another program to do.
+    pub errand: Option<ErrandId>,
 }
 
 /// A place in the queue of those that wait for a `futex`.
@@ -271,7 +274,12 @@ impl Process {
         let Some(call) = thread.call.as_ref().filter(|call| call.waits) else {
             return true;
         };
-        self.signals.interrupts(own)
+        // Linux does not wait for another program here, so signals wait until it is done.
+        let interrupted = match call.errand {
+            Some(_) => self.signals.is_killed(own),
+            None => self.signals.interrupts(own),
+        };
+        interrupted
             || call.again
             || self.signals.waiting(own) & call.signals != 0
             || thread.is_woken()
