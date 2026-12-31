@@ -8,7 +8,10 @@ use crate::memory::{Missing, PAGE, align_down};
 use crate::signal_frame::{self, Context, RED_ZONE};
 use crate::signals::{Action, Delivery, Detail, Info};
 use crate::timer_files::are_ready;
-use crate::{Clock, Errno, Host, Outcome, Process, Processes, Protection, Registers, Source};
+use crate::{
+    Clock, Errno, Host, HostError, Letter, Outcome, Process, Processes, Protection, Registers,
+    Source,
+};
 use linux_raw_sys::general as raw;
 
 /// `sizeof(sigset_t)` in the system calls.
@@ -138,7 +141,18 @@ impl Process {
 
     /// Take what others sent, and look at the timer.
     pub(crate) fn collect(&mut self, host: &mut impl Host) {
-        while let Some((thread, mut info)) = host.processes().next_signal() {
+        while let Some(letter) = host.processes().next_letter() {
+            let (thread, mut info) = match letter {
+                Letter::Signal(thread, info) => (thread, info),
+                Letter::Errand(id, errand) => {
+                    let result = match self.rights.is_dumpable() {
+                        true => self.run_errand(host, &errand),
+                        false => Err(HostError::Denied),
+                    };
+                    host.processes().answer(id, result);
+                    continue;
+                }
+            };
             if let Detail::Sender { pid, .. } = &mut info.detail {
                 *pid = self.shown(*pid);
             }

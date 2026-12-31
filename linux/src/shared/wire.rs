@@ -9,11 +9,11 @@ use crate::netlink::Netlink;
 use crate::paths::Location;
 use crate::sockets::Socket;
 use crate::{
-    About, Address, Card, Children, Connect, Connection, Counter, CounterState, Detail, End, Entry,
-    FileEvent, Flow, HostError, Info, Kind, Known, Listener, ListenerState, Lock, LockOwner,
-    Metadata, News, Node, OpenFile, OpenState, Opened, PairChange, PairNumber, PairState, Passed,
-    Peer, Pipe, PipeState, Reader, Remote, Seen, Server, Session, Side, Source, Status, Stream,
-    Target, Terminal, Timer, Transport, Watcher, WatcherState,
+    About, Address, Card, Carried, Children, Connect, Connection, Counter, CounterState, Detail,
+    End, Entry, Errand, ErrandId, FileEvent, Flow, HostError, Info, Kind, Known, Letter, Listener,
+    ListenerState, Lock, LockOwner, Metadata, News, Node, OpenFile, OpenState, Opened, PairChange,
+    PairNumber, PairState, Passed, Peer, Pipe, PipeState, Reader, Remote, Seen, Server, Session,
+    Side, Source, Status, Stream, Target, Terminal, Timer, Transport, Watcher, WatcherState,
 };
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -258,6 +258,7 @@ structures! {
     Connection { receive send peer }
     Peer { name program }
     Info { signal code detail }
+    Carried { len data }
     Passed { 0 }
     Socket { name listener connection flow lost named netlink }
     Netlink { port groups raw }
@@ -301,8 +302,10 @@ variants! {
         5 ListenerChanged(0: listener, 1: seen) 6 Child(0: children, 1: events) 7 Unlocked(0: file, 1: lock)
         8 Time(0: time) 9 NetChanged(0: socket, 1: came, 2: went) 10 PairReadable(0: pair, 1: side)
         11 PairWritable(0: pair, 1: side) 12 PairChanged(0: pair, 1: side, 2: seen)
-        13 WatcherChanged(0: watcher, 1: seen) 14 FlagsChanged(0: open, 1: flags)
+        13 WatcherChanged(0: watcher, 1: seen) 14 FlagsChanged(0: open, 1: flags) 15 Answered(0: id)
     }
+    Letter { 0 Signal(0: thread, 1: info) 1 Errand(0: id, 1: errand) }
+    Errand { 0 Read(at: at, len: len) 1 Write(at: at, data: data) }
     FileEvent<'a> {
         0 Open(open: open, events: events) 1 Node(node: node, place: place, events: events)
         2 Created(place: place, is_folder: is_folder)
@@ -362,7 +365,7 @@ variants! {
         46 Group(pid: pid)
         47 SetGroup(pid: pid, group: group)
         48 Send(target: target, info: info)
-        49 NextSignal
+        49 NextLetter
         50 Reap(which: which, events: events)
         51 Borrow(first: first)
         52 End(status: status)
@@ -413,6 +416,10 @@ variants! {
         97 CloseBlob(card: card, blob: blob)
         98 Submit(card: card, timeline: timeline, commands: commands, fence: fence)
         99 SharersAreConfined
+        100 LetIn(who: who)
+        101 Ask(thread: thread, of: of, errand: errand)
+        102 TakeAnswer(id: id)
+        103 Answer(id: id, result: result)
     }
 }
 
@@ -859,7 +866,23 @@ pub enum Call<'a> {
         target: Target,
         info: Info,
     }, // Result<()>
-    NextSignal,    // Option<(Option<u32>, Info)>
+    NextLetter,    // Option<Letter>
+    LetIn {
+        who: u32,
+    }, // Result<()>
+    Ask {
+        thread: u32,
+        of: u32,
+        errand: Errand,
+    }, // Result<ErrandId>
+    TakeAnswer {
+        id: ErrandId,
+    }, // Option<Result<Carried>>
+    /// No answer.
+    Answer {
+        id: ErrandId,
+        result: Result<Carried, HostError>,
+    },
     Reap {
         which: Children,
         events: u32,

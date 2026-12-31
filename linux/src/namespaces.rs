@@ -129,6 +129,11 @@ impl Rights {
         self.dumpable = true;
     }
 
+    /// Whether other programs may look into it, if they may at all.
+    pub fn is_dumpable(&self) -> bool {
+        self.dumpable
+    }
+
     /// Whether the program may put a filter on its system calls.
     pub fn may_filter(&self) -> bool {
         self.no_new_privileges || self.is_administrator()

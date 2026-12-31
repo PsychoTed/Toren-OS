@@ -34,6 +34,7 @@ mod memory;
 mod namespaces;
 mod netlink;
 mod network;
+mod other_memory;
 mod pair_calls;
 mod paths;
 mod process;
@@ -62,11 +63,12 @@ pub use exception::Exception;
 pub use files::Hold;
 pub use fork::Spawn;
 pub use host::{
-    Address, BUS, Bases, Children, Clock, Connect, Connection, Counter, CounterState, End, Entry,
-    ExtendedState, Files, Flow, Host, HostError, Kind, Listener, ListenerState, Lock, LockOwner,
-    MAX_MESSAGE, Metadata, News, Node, OpenFile, OpenState, PairChange, PairNumber, PairState,
-    Passed, Peer, Pipe, PipeState, Pipes, Processes, Protection, Received, SOUND_SERVER, Seen,
-    Server, Session, Side, Source, Status, Stream, Target, WINDOW_SERVER, Walk, walk_one,
+    ANYONE, Address, BUS, Bases, Carried, Children, Clock, Connect, Connection, Counter,
+    CounterState, End, Entry, Errand, ErrandId, ExtendedState, Files, Flow, Host, HostError, Kind,
+    Letter, Listener, ListenerState, Lock, LockOwner, MAX_MESSAGE, Metadata, News, Node, OpenFile,
+    OpenState, PairChange, PairNumber, PairState, Passed, Peer, Pipe, PipeState, Pipes, Processes,
+    Protection, Received, SOUND_SERVER, Seen, Server, Session, Side, Source, Status, Stream,
+    Target, WINDOW_SERVER, Walk, walk_one,
 };
 pub use memory::{AddressSpace, Mapping, Range, SharedFile};
 pub use namespaces::Namespaces;

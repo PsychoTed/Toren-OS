@@ -451,6 +451,17 @@ impl ProgramTable {
         core::mem::take(&mut self.signalled)
     }
 
+    /// There is something for the program to do, so the host interrupts it as for a signal.
+    pub fn notice(&mut self, pid: u32) {
+        self.signalled.push(pid);
+    }
+
+    /// The program that `pid` means with this number, which can be that of a thread. `None` if it does not run.
+    pub fn named(&self, pid: u32, number: u32) -> Option<u32> {
+        let of = self.with_thread(0, number)?;
+        (self.runs(of) && self.sees(pid, of)).then_some(of)
+    }
+
     /// With the thread that it is for, if it is not for the program.
     pub fn next_signal(&mut self, pid: u32) -> Option<(Option<u32>, Info)> {
         self.get(pid).signals.pop_front()

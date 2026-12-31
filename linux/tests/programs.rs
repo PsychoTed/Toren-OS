@@ -569,6 +569,14 @@ fn shared_files() {
 }
 
 #[test]
+fn memory_of_other_programs() {
+    for linked in [Linked::Static, Linked::Dynamic] {
+        let ours = compare(compile("other_memory", linked), &[], b"");
+        assert_eq!(ours.status, Some(0));
+    }
+}
+
+#[test]
 fn timers_that_are_files() {
     for linked in [Linked::Static, Linked::Dynamic] {
         let ours = compare(compile("timers", linked), &[], b"");

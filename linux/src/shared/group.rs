@@ -9,12 +9,12 @@ use super::servers::Servers;
 use super::wire::{AnswerEnd, Call, Wire};
 use crate::files::Hold;
 use crate::pair_calls;
-use crate::ram::{OpenFiles, PipeTable, ProgramTable};
+use crate::ram::{Errands, OpenFiles, PipeTable, ProgramTable};
 use crate::system_files::{self, MAX_ARGUMENTS, is_system};
 use crate::{
-    Address, Connect, Connection, Counter, End, FileEvent, Files, HostError, LockOwner,
-    MAX_MESSAGE, Node, OpenFile, PairNumber, Passed, Pipe, PipeState, Pipes, SentSocket, Side,
-    Source, Status, Terminal, Watching,
+    ANYONE, Address, Connect, Connection, Counter, End, FileEvent, Files, HostError, Letter,
+    LockOwner, MAX_MESSAGE, Node, OpenFile, PairNumber, Passed, Pipe, PipeState, Pipes, SentSocket,
+    Side, Source, Status, Terminal, Watching,
 };
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
@@ -69,6 +69,7 @@ pub struct Group<F, M: Memory> {
     pub(super) pipes: PipeTable,
     pub(super) cards: AllCards<M>,
     pub(super) programs: ProgramTable,
+    errands: Errands,
     terminal: Terminal,
     /// The process of each program that runs.
     places: BTreeMap<u32, u32>,
@@ -341,7 +342,8 @@ impl Process {
             Source::PairReadable(pair, side)
             | Source::PairWritable(pair, side)
             | Source::PairChanged(pair, side, _) => self.has(Hold::Pair(pair, side)),
-            Source::ListenerChanged(..) | Source::Child(..) => Ok(()),
+            // For another's errand it hears only that it has none.
+            Source::ListenerChanged(..) | Source::Child(..) | Source::Answered(_) => Ok(()),
             Source::ConsoleInput | Source::NetChanged(..) | Source::Time(_) => Err(BadRequest),
         }
     }
@@ -370,7 +372,7 @@ fn touches(call: &Call<'_>) -> Option<Touched> {
         | Call::AddSeals { .. }
         | Call::SetTerminal { .. }
         | Call::Introduce { .. }
-        | Call::NextSignal
+        | Call::NextLetter
         // Nobody can have asked about what is new, and one who holds more waits for the same.
         | Call::CreatePipe { .. }
         | Call::CreateCounter { .. }
@@ -407,13 +409,14 @@ fn touches(call: &Call<'_>) -> Option<Touched> {
 fn is_ready(
     files: &mut impl HasOpenFiles,
     pipes: &mut PipeTable,
-    programs: &ProgramTable,
+    (programs, errands): (&ProgramTable, &Errands),
     pid: u32,
     source: Source,
 ) -> bool {
     match source {
         Source::Child(which, events) => programs.can_reap(pid, which, events),
         Source::Unlocked(file, lock) => files.open_files().locks.find(pid, file, lock).is_none(),
+        Source::Answered(id) => errands.is_done(pid, id),
         Source::WatcherChanged(watcher, seen) => {
             files.open_files().watcher(watcher).changes != seen
         }
@@ -481,6 +484,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             cards: AllCards::default(),
             sent: Sent::default(),
             programs: ProgramTable::new(pid, user),
+            errands: Errands::default(),
             terminal: Terminal::default(),
             places: [(pid, 0)].into(),
             processes: [(0, Process::default())].into(),
@@ -695,11 +699,12 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             };
             let told = touched.iter().flat_map(|t| t.among(&asked.answers));
             let (files, pipes) = (&mut self.files, &mut self.pipes);
+            let known = (&self.programs, &self.errands);
             let different = told.filter_map(|(source, told)| {
                 if let Err(e) = process.may_ask(*source) {
                     return Some(Err(e));
                 }
-                let ready = is_ready(files, pipes, &self.programs, asked.pid, *source);
+                let ready = is_ready(files, pipes, known, asked.pid, *source);
                 (ready != *told).then_some(Ok((*source, ready)))
             });
             let different: Result<Vec<_>, _> = different.collect();
@@ -765,6 +770,11 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
     #[cfg(test)]
     pub fn pipes_are_empty(&self) -> bool {
         self.pipes.is_empty()
+    }
+
+    #[cfg(test)]
+    pub fn errands_are_empty(&self) -> bool {
+        self.errands.is_empty()
     }
 
     #[cfg(test)]
@@ -1479,7 +1489,30 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                 self.programs.set_group(pid, of, group).put(out);
             }
             Call::Send { target, info } => self.programs.send(pid, target, info).put(out),
-            Call::NextSignal => self.programs.next_signal(pid).put(out),
+            Call::NextLetter => {
+                let signal = self.programs.next_signal(pid);
+                let signal = signal.map(|(thread, info)| Letter::Signal(thread, info));
+                let letter = signal.or_else(|| {
+                    let (id, errand) = self.errands.next(pid)?;
+                    Some(Letter::Errand(id, errand))
+                });
+                letter.put(out);
+            }
+            Call::LetIn { who } => {
+                let who = match who {
+                    ANYONE | 0 => Some(who),
+                    who => self.programs.named(pid, who),
+                };
+                let who = who.ok_or(HostError::NotFound);
+                who.map(|who| self.errands.let_in(pid, who)).put(out);
+            }
+            Call::Ask { thread, of, errand } => {
+                let programs = &mut self.programs;
+                let asked = self.errands.ask(programs, (pid, thread), of, errand);
+                asked.put(out);
+            }
+            Call::TakeAnswer { id } => self.errands.take(pid, id).put(out),
+            Call::Answer { id, result } => self.errands.answer(pid, id, result),
             Call::Reap { which, events } => self.programs.reap(pid, which, events).put(out),
             Call::Stop { signal } => self.programs.stop(pid, signal).put(out),
             Call::Borrow { first } => {
@@ -1539,6 +1572,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                 // Also those that it started and that borrow its process.
                 for (pid, _) in self.places.extract_if(.., |_, other| *other == place) {
                     files.open_files().locks.release_program(pid);
+                    self.errands.ended(pid);
                     self.programs.forget(pid);
                 }
                 let child = self.processes.remove(&place).unwrap_or_default();
@@ -1560,12 +1594,16 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                 Ok(place).put(out);
             }
             Call::NewNumbers => self.programs.new_threads(pid, NUMBERS).put(out),
-            Call::ThreadsEnded { numbers } => self.programs.threads_ended(pid, &numbers),
+            Call::ThreadsEnded { numbers } => {
+                self.errands.threads_ended(pid, &numbers);
+                self.programs.threads_ended(pid, &numbers);
+            }
             Call::AreReady { sources } => {
                 sources.len().put(out);
                 for source in sources {
                     own.may_ask(source)?;
-                    let ready = is_ready(files, pipes, &self.programs, pid, source);
+                    let ready =
+                        is_ready(files, pipes, (&self.programs, &self.errands), pid, source);
                     ready.put(out);
                     own.told(source, ready);
                 }
@@ -1629,6 +1667,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
     fn end(&mut self, pid: u32, status: Status) {
         self.files.open_files().locks.release_program(pid);
         self.places.remove(&pid);
+        self.errands.ended(pid);
         self.programs.end(pid, status);
         self.pipes.pairs.session_ended(pid);
         self.deliver_signals(0);
