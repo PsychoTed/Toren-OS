@@ -214,9 +214,18 @@ fn copy_waits(server: &AddressSpace, asked: &TryArc<crate::ipc::Notification>, l
     let source = at(5_000);
     let made = program.map_new(source, 2_000, MapFlags::RW, u64::MAX).is_ok()
         && (0..20).all(|i| program.map_filled(at(10_000 + i * 200), 200, source, Access::Read, u64::MAX).is_ok());
-    let rest = frame::available(Account::Apps).saturating_sub(1_000);
-    // In steps, for the page tables.
-    let full = (0..rest).step_by(512).all(|i| others.map_on_demand(at(i), (rest - i).min(512), true, u64::MAX).is_ok());
+    // In steps, and asked again after each: the page tables take of the same memory, and more of it on a large machine.
+    let mut next = 0;
+    let full = loop {
+        let step = frame::available(Account::Apps).saturating_sub(1_000).min(512);
+        if step == 0 {
+            break true;
+        }
+        if others.map_on_demand(at(next), step, true, u64::MAX).is_err() {
+            break false;
+        }
+        next += step;
+    };
     let given = core::cell::Cell::new(false);
     let lender = || {
         if !given.get() && asked.take_bits() != 0 {
