@@ -670,7 +670,7 @@ the command writes it in the page for the keyboard, and again once a second. `Sh
 that decides what they see.
 
 Memory that a program asks for is counted at once, so that a lack of it is an error that the program can handle. The
-exception is a mapping of more than 32 MiB without a file, which gets its memory when the program touches it, 2 MiB at a time.
+exception is a mapping of more than 1 MiB without a file, which gets its memory when the program touches it, 256 KiB at a time. Up to 32 MiB there must be as much left when it asks.
 V8 makes 512 MiB for code writable in every process, and uses a few of them. If nothing is left at a touch, that program ends
 with `SIGKILL`, and no other. As on Linux, one mapping cannot be larger than the machine's memory, except with `PROT_NONE`.
 
