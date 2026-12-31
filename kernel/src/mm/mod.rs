@@ -20,6 +20,7 @@
 //! | 511        | kärnans kod och data (slumpad av Limine, KASLR) |
 
 pub mod addrspace;
+pub mod given_back;
 #[cfg(feature = "selftest")]
 pub mod account_test;
 #[cfg(feature = "selftest")]

@@ -867,10 +867,14 @@ impl Start {
 #[cfg(target_arch = "x86_64")]
 pub fn copy(original: &Process, name: &'static str, start_at: Start, init: impl FnOnce(&Process) -> Result<(), SpawnError>) -> Result<Arc<Process>, SpawnError> {
     use crate::mm::addrspace::MapNewError;
+    use crate::mm::given_back::Need;
     if !start_at.valid() {
         return Err(SpawnError::BadEntry);
     }
-    let space = original.space.copy(original.page_limit()).map_err(|e| match e {
+    // The copy may need a page of its own for each that the original can write to.
+    let short = |e: &MapNewError| matches!(e, MapNewError::NoMemory | MapNewError::Map(crate::mm::MapError::OutOfMemory));
+    let copied = crate::mm::given_back::wait_for(Need::AtMost(original.space.pages()), short, &|| original.status().is_some(), || original.space.copy(original.page_limit()));
+    let space = copied.map_err(|e| match e {
         MapNewError::Map(e) => SpawnError::Map(e),
         MapNewError::Quota => SpawnError::TooLarge,
         MapNewError::BadRange | MapNewError::NoMemory => SpawnError::NoMemory,

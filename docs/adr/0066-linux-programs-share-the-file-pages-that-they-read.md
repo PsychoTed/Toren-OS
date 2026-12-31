@@ -40,17 +40,18 @@ pages that `tfs-server` has let go. So `tfs-server`, which has a fixed budget as
 
 | Memory in the computer | At most lent | Refused when ordinary programs have less left than |
 |---|---|---|
-| 1 GiB | 128 MiB | 64 MiB |
-| 2 GiB | 256 MiB | 128 MiB |
-| 4 GiB | 256 MiB | 256 MiB |
-| 8 GiB | 256 MiB | 512 MiB |
+| 1 GiB | 512 MiB | 64 MiB for the first 128 MiB, then 256 MiB |
+| 4 GiB | 2 GiB | 256 MiB for the first 256 MiB, then 1 GiB |
+| 16 GiB | 8 GiB | 1 GiB for the first 256 MiB, then 4 GiB |
 
-That is an eighth of the memory, never more than 256 MiB, and a sixteenth that must be left. Both are set in the kernel, so a fault in `tfs-server` cannot
+That is half of the memory, and a quarter that must be left. For the first eighth, or 256 MiB if that is less, a sixteenth is enough. Until 2026-12-31 that first
+part was all, so a computer with 32 GiB read the files of a game from the disk again and again (John: programs should use what the computer has). Both are set in the kernel, so a fault in `tfs-server` cannot
 pass them. The budget for everything else in `tfs-server` is as before.
 
-- **When it is full,** the part that nobody has asked for the longest goes. If that does not help, others need the memory more, and all parts go.
-- **When memory runs short,** `tfs-server` finds out by asking for one page every two seconds, as long as it keeps parts. The kernel does not tell it. A program that takes
-  a lot of memory within those two seconds can be refused memory that would have been free a moment later.
+- **When it is full,** the part that nobody has asked for the longest goes. If that does not help, others need the memory more, and the oldest go, 64 MiB at a time, until there is enough.
+- **When memory runs short,** `tfs-server` finds out by asking for one page every two seconds, as long as it keeps parts. A program that takes more than what must be left before that is not
+  refused (2026-12-31): the kernel tells `tfs-server`, and the program's call waits until enough has come back, at most five seconds. Meanwhile there is
+  nothing more to lend. It is refused at once when all that is lent would not be enough (`kernel/src/mm/given_back.rs`).
 - **What it gives back** are the pages that no program has mapped. Those that are mapped stay with their programs, as their copies did before.
 - **Every program pays for the whole page** in its own limit, as after `fork`.
 - When the last program of a command lets go of the folder, all of its parts go.

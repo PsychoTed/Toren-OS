@@ -26,7 +26,8 @@ pub(super) struct Worker {
     send: u32,
     pub(super) object: Object,
     #[cfg(feature = "selftest")]
-    pub(super) process: Arc<crate::sync::Mutex<Arc<Process>>>,
+    /// `None` for one that starts late.
+    process: Arc<crate::sync::Mutex<Option<Arc<Process>>>>,
 }
 
 impl Worker {
@@ -43,14 +44,14 @@ impl Worker {
         let start = move || launch(Grant { name: cap, object: endpoint.clone(), rights: rights::RECEIVE, under: None, flags: 0 });
         let Some(worker) = start()? else { return Ok(None) };
         #[cfg(feature = "selftest")]
-        let process = Arc::new(crate::sync::Mutex::new(worker.clone()));
+        let process = Arc::new(crate::sync::Mutex::new(Some(worker.clone())));
         #[cfg(feature = "selftest")]
         let current = process.clone();
         crate::sched::spawn(cap, move || {
             watch(cap, &start, worker, &|_worker| {
                 #[cfg(feature = "selftest")]
                 {
-                    *current.lock() = _worker.clone();
+                    *current.lock() = Some(_worker.clone());
                 }
             });
         })
@@ -64,6 +65,43 @@ impl Worker {
             #[cfg(feature = "selftest")]
             process,
         }))
+    }
+
+    /// Like [`Worker::start`] for a worker that takes its time to start: the app gets its end at once, and what it asks
+    /// waits. A worker that crashes is not started again. If there is none, the app hears that nobody answers.
+    pub(super) fn start_late(
+        cap: &'static str, app: u32,
+        launch: impl FnOnce(Grant<'static>) -> Result<Arc<Process>, crate::fs::Error> + Send + 'static,
+    ) -> Result<Self, StartError> {
+        let object = Object::Endpoint(Endpoint::create().ok_or(StartError::NoMemory)?);
+        let table = Table::with_owner(0).map_err(|_| StartError::NoMemory)?;
+        let send = table.insert_root(object.clone(), app, 0).map_err(|_| StartError::NoMemory)?;
+        // Until the worker has its own.
+        let waiting = Table::with_owner(0).map_err(|_| StartError::NoMemory)?;
+        waiting.insert_root(object.clone(), rights::RECEIVE, 0).map_err(|_| StartError::NoMemory)?;
+        let endpoint = object.clone();
+        crate::sched::spawn(cap, move || {
+            let _waiting = waiting;
+            if let Err(error) = launch(Grant { name: cap, object: endpoint, rights: rights::RECEIVE, under: None, flags: 0 }) {
+                crate::println!("{cap}: not started: {error:?}");
+            }
+        })
+        .map_err(|error| StartError::Spawn(crate::process::SpawnError::Thread(error)))?;
+        Ok(Self {
+            cap,
+            rights: app,
+            table,
+            send,
+            object,
+            #[cfg(feature = "selftest")]
+            process: Arc::new(crate::sync::Mutex::new(None)),
+        })
+    }
+
+    /// The process that works now.
+    #[cfg(feature = "selftest")]
+    pub(super) fn process(&self) -> Option<Arc<Process>> {
+        self.process.lock().clone()
     }
 
     /// An app's end. It cannot pass the endpoint on.

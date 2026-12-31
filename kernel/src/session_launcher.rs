@@ -52,8 +52,8 @@ pub(super) const GRANT_LOG_READ: u32 = 1 << 8;
 pub(super) const GRANT_PACKAGES: u32 = 1 << 9;
 /// `sound` (ABI `app-sound`, docs/SOUND.md): the app may play sound, and not set the volume.
 pub(super) const GRANT_SOUND: u32 = 1 << 10;
-/// `setup` (docs/INSTALLER.md, "The window"): the app may ask the installer, in the boot that installs. The desktop's
-/// build gives it to the app `setup` only.
+/// `setup`: the app may ask the installer, in the boot that installs (docs/INSTALLER.md, "The window"), or else the engine
+/// that changes the disks' partitions (ADR-0078). The desktop's build gives it to the apps for that only.
 pub(super) const GRANT_SETUP: u32 = 1 << 12;
 /// Not a grant, but how `network` begins: without the internet, until the user allows it (ABI `app-switches`).
 pub(super) const NETWORK_OFF: u32 = 1 << 11;
@@ -258,7 +258,7 @@ fn launch_compositor(
     // and `settings-desktop`, the only way to write the desktop layout. The
     // managed compositor alone gets the latter, again at every restart.
     let mut grants = alloc::vec::Vec::new();
-    if grants.try_reserve_exact(11).is_err() {
+    if grants.try_reserve_exact(12).is_err() {
         display::abandon();
         return Err(StartError::NoMemory);
     }
@@ -290,6 +290,8 @@ fn launch_compositor(
     grants.extend(crate::virtual_guest::host::wifi_grant());
     #[cfg(all(target_arch = "x86_64", feature = "hypervisor"))]
     grants.extend(crate::virtual_guest::host::sound_grant());
+    // Where the same view asks what the disk manager wants to change.
+    grants.extend(plan_grant(PLAN_CAP, rights::SEND));
     // The keyboard layout, for that password: as `start_app` tells an app.
     // In the boot that installs, the window that does so is there from the start.
     let first = if crate::fs::install_boot() && !crate::fs::update_boot() { " setup" } else { "" };
@@ -547,12 +549,15 @@ pub(super) fn start_app(
     grants.extend(logs.as_ref().map(Worker::app_grant));
     let setup = if requested & GRANT_SETUP != 0 { start_setup() } else { None };
     grants.extend(setup.as_ref().map(Worker::app_grant));
-    if setup.is_some() {
+    let installs = setup.is_some() && crate::fs::install_boot();
+    if installs {
         grants.push(SystemInfoCap::devices().map(info_grant).ok_or(StartError::NoMemory)?);
     }
     // The window that installs asks which network to join too.
     #[cfg(all(target_arch = "x86_64", feature = "hypervisor"))]
-    grants.extend(setup.as_ref().and_then(|_| crate::virtual_guest::host::wifi_grant()));
+    if installs {
+        grants.extend(crate::virtual_guest::host::wifi_grant());
+    }
     let network = if requested & GRANT_NETWORK != 0 { crate::net::app_grant(requested & NETWORK_OFF != 0) } else { None };
     grants.extend(network.as_ref().map(crate::net::AppSender::grant));
     #[cfg(all(target_arch = "x86_64", feature = "hypervisor"))]
@@ -572,18 +577,35 @@ pub(super) fn start_app(
     start_recorded(module, args, &grants, record).map(|app| (app, badges))
 }
 
-/// The installer, for the window that asks it. It ends with the window, but not before what it writes is done. `None` in
-/// every other boot, and while another one runs: then the window says so.
+/// The endpoint where the desktop asks the disk manager's engine for its plan, and allows it. The desktop is there first, and
+/// the engine comes and goes; without one nobody answers.
+static PLAN: Mutex<Option<(Object, Table, u32)>> = Mutex::new(None);
+const PLAN_CAP: &str = "disk-plan";
+
+fn plan_grant(name: &'static str, rights: u32) -> Option<Grant<'static>> {
+    let mut plan = PLAN.lock();
+    if plan.is_none() {
+        // It is never without a sender, or the engine would see that the desktop has gone.
+        let object = Object::Endpoint(Endpoint::create()?);
+        let table = Table::with_owner(0).ok()?;
+        let send = table.insert_root(object.clone(), rights::SEND, 0).ok()?;
+        *plan = Some((object, table, send));
+    }
+    let object = plan.as_ref()?.0.clone();
+    Some(Grant { name, object, rights, under: None, flags: 0 })
+}
+
+/// The installer, for the window that asks it. It ends with the window, but not before what it writes is done. In a normal
+/// boot, the engine of the disk manager. The window hears that nobody answers when there is none, as while another one runs.
 fn start_setup() -> Option<Worker> {
-    let launch = |requests| match crate::fs::install_for_window(requests) {
-        Ok(process) => Ok(Some(process)),
-        Err(crate::fs::Error::Start(error)) => Err(error),
-        Err(_) => Ok(None),
-    };
-    Worker::start("setup", rights::SEND, launch).unwrap_or_else(|error| {
-        crate::println!("Installer not started: {:?}", error);
-        None
-    })
+    let late = Worker::start_late("setup", rights::SEND, |requests| {
+        if crate::fs::install_boot() {
+            return crate::fs::install_for_window(requests);
+        }
+        let asked = plan_grant(PLAN_CAP, rights::RECEIVE).ok_or(crate::fs::Error::NoMemory)?;
+        crate::fs::manage_disks(requests, asked)
+    });
+    late.inspect_err(|error| crate::println!("setup: not started: {error:?}")).ok()
 }
 
 /// The way to the package service, for an app that asked for it and no other.

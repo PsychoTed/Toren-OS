@@ -21,6 +21,7 @@ fn part(number: u32, area: Range, usage: Use, system: &str, name: &str) -> Part 
         usage,
         system,
         name,
+        runs: false,
     }
 }
 
@@ -55,6 +56,7 @@ fn order() -> Order {
         sectors: 1 << 40,
         changes: vec![
             Change::Empty,
+            Change::Repair,
             Change::Delete(3),
             Change::New {
                 area: (2048, 4095),
@@ -67,7 +69,7 @@ fn order() -> Order {
                 name: "SHARED".into(),
             },
         ],
-        area: (4096, 1 << 30),
+        area: Some((4096, 1 << 30)),
         password: Some(Zeroizing::new("lösen".into())),
         card: true,
         language: "sv".into(),
@@ -96,8 +98,14 @@ fn requests_there_and_back() {
             disk: 1,
             code: "K7PQ".into(),
         },
+        Request::Start(Order {
+            area: None,
+            password: None,
+            ..order()
+        }),
         Request::State,
         Request::Restart,
+        Request::Cancel,
     ] {
         let bytes = request.encode().unwrap();
         assert_eq!(Request::decode(&bytes), Ok(request));
@@ -129,7 +137,10 @@ fn requests_there_and_back() {
     assert!(Request::Start(long).encode().is_err());
     // An area that ends before it begins, and one whose length is not a number.
     for area in [(9, 8), (0, u64::MAX)] {
-        let wrong = Order { area, ..order() };
+        let wrong = Order {
+            area: Some(area),
+            ..order()
+        };
         let bytes = Request::Start(wrong).encode().unwrap();
         assert_eq!(Request::decode(&bytes), Err(DecodeError::Value));
     }
@@ -138,6 +149,7 @@ fn requests_there_and_back() {
 #[test]
 fn answers_there_and_back() {
     let computer = Computer {
+        manages: true,
         disks: 2,
         stick: false,
         usb: true,
@@ -170,6 +182,7 @@ fn answers_there_and_back() {
     }
     for phase in Phase::ALL {
         let state = State {
+            only_disk: true,
             phase: *phase,
             percent: 40,
             why: "å".repeat(200),
@@ -237,7 +250,7 @@ fn what_goes_makes_room() {
     assert_eq!(plan.removed().count(), 2);
     plan.undo_all();
     assert_eq!(plan.items().len(), 4);
-    plan.empty();
+    plan.empty().unwrap();
     assert_eq!(plan.order(), [Change::Empty]);
     assert_eq!(plan.removed().count(), 3);
     assert_eq!(plan.items().len(), 1);
@@ -292,7 +305,7 @@ fn what_cannot_be_done_is_refused() {
     let mut plan = Plan::new(disk);
     assert_eq!(plan.place(space, None), Err(Refused::Table));
     assert_eq!(plan.delete(mib(1, 101)), Err(Refused::Table));
-    plan.empty();
+    plan.empty().unwrap();
     assert_eq!(plan.place(plan.largest().unwrap(), None), Ok(()));
 
     let mut plan = Plan::new(windows());
@@ -306,5 +319,36 @@ fn what_cannot_be_done_is_refused() {
             }
         }
     }
-    assert!(made < CHANGES_MAX && plan.order().len() < CHANGES_MAX);
+    assert_eq!((made, plan.order().len()), (CHANGES_MAX, CHANGES_MAX));
+}
+
+#[test]
+fn what_toren_runs_from_stays() {
+    let mut disk = windows();
+    disk.parts[1].runs = true;
+    let area = disk.parts[1].area;
+    let mut plan = Plan::asked(disk);
+    assert!(plan.runs());
+    assert_eq!(plan.empty(), Err(Refused::Runs));
+    assert_eq!(plan.delete(area), Err(Refused::Runs));
+    assert_eq!(plan.format(area, Format::ExFat, ""), Err(Refused::Runs));
+    assert!(plan.order().is_empty());
+}
+
+/// The person allows each change on a line of its own, so there are only as many as there are lines.
+#[test]
+fn an_order_that_is_asked_for_is_short() {
+    let mut plan = Plan::asked(windows());
+    for start_over in [false, true] {
+        plan.undo_all();
+        if start_over {
+            plan.empty().unwrap();
+        }
+        while let Some(space) = plan.largest() {
+            if plan.create(space, Some(GIB), Format::Linux, "").is_err() {
+                break;
+            }
+        }
+        assert_eq!(plan.order().len(), ASKED_MAX);
+    }
 }

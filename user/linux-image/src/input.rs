@@ -31,6 +31,8 @@ pub struct Input {
     mode: AtomicU32,
     /// Of the machine and what programs can still get, in bytes, by the launcher.
     memory: [AtomicU64; 2],
+    /// How many processors the machine has, by the launcher, before the programs start. 0: it does not know.
+    processors: AtomicU32,
     bytes: [AtomicU8; SIZE],
     /// How long [`Self::document`] is. 0: the launcher can write there. Else the runtime can read it.
     document_len: AtomicU32,
@@ -86,6 +88,7 @@ impl Input {
             ended: AtomicU32::new(0),
             mode: AtomicU32::new(0),
             memory: [const { AtomicU64::new(0) }; 2],
+            processors: AtomicU32::new(0),
             bytes: [const { AtomicU8::new(0) }; SIZE],
             document_len: AtomicU32::new(0),
             document: [const { AtomicU8::new(0) }; DOCUMENT],
@@ -110,6 +113,16 @@ impl Input {
     pub fn memory(&self) -> [u64; 2] {
         let [total, left] = self.memory.each_ref().map(|m| m.load(Ordering::Relaxed));
         [total, left.min(total)]
+    }
+
+    /// The launcher's side, before the programs start.
+    pub fn set_processors(&self, count: u32) {
+        self.processors.store(count, Ordering::Relaxed);
+    }
+
+    /// The runtime's side: how many processors the machine has, at least one. Later the programs can have changed it.
+    pub fn processors(&self) -> u32 {
+        self.processors.load(Ordering::Relaxed).max(1)
     }
 
     /// The launcher's side, before the programs start.
@@ -417,6 +430,14 @@ mod tests {
         assert_eq!(input.memory(), [8 << 30, 5 << 30]);
         input.set_memory([1 << 30, 2 << 30]);
         assert_eq!(input.memory(), [1 << 30, 1 << 30]);
+    }
+
+    #[test]
+    fn processors() {
+        let input = Input::new();
+        assert_eq!(input.processors(), 1);
+        input.set_processors(16);
+        assert_eq!(input.processors(), 16);
     }
 
     #[test]

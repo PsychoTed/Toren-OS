@@ -12,11 +12,13 @@ use super::linux::{
     Arguments, Desktop, Failed, Keyboard, MEMORY_TIME, ProgramInput, Programs, protocol, read_file,
 };
 use super::{CHILD, KEYS, Shell, wine};
+use core::ops::{Deref, DerefMut};
 use libtoren::{
     Deadline, Endpoint, Error, ExitStatus, Handle, KILL_ON_CLOSE, Message, Notification,
-    OwnedHandle, SpawnGrant, clock_get, debug_write, flags, launch, mem_create, process_bind,
-    process_spawn, process_status, random_fill, rights, startup::Startup,
+    OwnedHandle, SpawnGrant, clock_get, debug_write, flags, launch, mem_create, mem_map,
+    process_bind, process_spawn, process_status, random_fill, rights, startup::Startup, window,
 };
+use linux_image::PAGE;
 use toren_gui_proto::installed::{
     App, Colours, Ending, Engine, ICON_BYTES, ID, LAYOUT, Language, MAX_ENCODED, Name, Outcome,
     PROTON, Request, Rights, WINDOWS, WINE, encode_app, encode_icon, encode_outcome, encode_rights,
@@ -24,8 +26,8 @@ use toren_gui_proto::installed::{
 };
 use toren_gui_proto::windows;
 
-/// The most apps that it runs at a time: as many as there can be windows of Linux programs.
-const MOST: usize = 4;
+/// Where the table of the apps that run is. Nothing else in this program uses the window from here on.
+const APPS_AT: u64 = 0x19_0000_0000;
 const DECODER: &str = "image-decoder";
 /// The longest file for an icon. The largest that Flathub's apps have are about 20 KiB.
 const ICON_FILE: u64 = 512 * 1024;
@@ -107,7 +109,7 @@ impl Words {
 
 #[expect(
     clippy::large_enum_variant,
-    reason = "there is no heap, and room for all four"
+    reason = "there is no heap, and few that wait"
 )]
 enum State {
     /// With where the programs read how much memory there is, an app which file to open, and Wine which program to start next.
@@ -126,9 +128,68 @@ struct Running {
     windows: OwnedHandle,
 }
 
+/// One place for each app that runs. The memory decides how many there can be (ADR-0074): there is no heap here, so the table has
+/// pages of its own, one more each time that it is full. A place that is free is used again.
+#[derive(Default)]
+struct Places {
+    /// How many there are, all of them written.
+    count: usize,
+    pages: u64,
+}
+
+impl Places {
+    /// A free place and its number. `None`: there is no memory for one more.
+    fn free(&mut self) -> Option<(usize, &mut Option<Running>)> {
+        let number = match self.iter().position(Option::is_none) {
+            Some(number) => number,
+            None => self.add()?,
+        };
+        let place = self.get_mut(number)?;
+        Some((number, place))
+    }
+
+    fn add(&mut self) -> Option<usize> {
+        const SIZE: u64 = size_of::<Option<Running>>() as u64;
+        const { assert!(align_of::<Running>() <= 4096) };
+        let (at, number) = (window(APPS_AT), self.count);
+        let end = SIZE.checked_mul(number as u64 + 1)?;
+        while self.pages * PAGE < end {
+            // SAFETY: the page after the last one, which nothing uses (`APPS_AT`).
+            unsafe { mem_map(at + self.pages * PAGE, PAGE, 1) }.ok()?;
+            self.pages += 1;
+        }
+        // SAFETY: the pages up to `end` are mapped and writable, and nobody has a reference to this place: it is after the last one.
+        unsafe { (at as *mut Option<Running>).add(number).write(None) };
+        self.count += 1;
+        Some(number)
+    }
+}
+
+impl Deref for Places {
+    type Target = [Option<Running>];
+
+    fn deref(&self) -> &Self::Target {
+        if self.count == 0 {
+            return &[];
+        }
+        // SAFETY: `add` has mapped and written this many, they stay mapped, and only the one `Places` leads to them.
+        unsafe { core::slice::from_raw_parts(window(APPS_AT) as *const _, self.count) }
+    }
+}
+
+impl DerefMut for Places {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        if self.count == 0 {
+            return &mut [];
+        }
+        // SAFETY: as in `deref`, and `self` is borrowed for writing.
+        unsafe { core::slice::from_raw_parts_mut(window(APPS_AT) as *mut _, self.count) }
+    }
+}
+
 #[derive(Default)]
 struct Apps {
-    places: [Option<Running>; MOST],
+    places: Places,
     /// Wine, while it makes the `C:` for new programs.
     making: Option<(Programs, ProgramInput)>,
     /// When to look whether there is one, once after the start of the desktop.
@@ -260,7 +321,7 @@ impl Shell {
     /// Let go of the apps whose first program has ended, and with it end what else they started. Windows programs that waited for
     /// a `C:` start when Wine has made it.
     fn end(&mut self, apps: &mut Apps) {
-        for number in 0..MOST {
+        for number in 0..apps.places.len() {
             let place = &mut apps.places[number];
             let ended = |app: &Running| matches!(&app.state, State::Runs(p, ..) if has_ended(p));
             if place.as_ref().is_some_and(ended)
@@ -282,7 +343,7 @@ impl Shell {
         }
         apps.making = None;
         let mut is_taken = false;
-        for place in &mut apps.places {
+        for place in apps.places.iter_mut() {
             let Some(app) = place else { continue };
             let State::Waits(line) = &app.state else {
                 continue;
@@ -674,8 +735,7 @@ impl Shell {
             };
             return (outcome, said);
         }
-        let mut places = apps.places.iter_mut().enumerate();
-        let Some((number, place)) = places.find(|(_, app)| app.is_none()) else {
+        let Some((number, place)) = apps.places.free() else {
             return (Outcome::Full, Id::EMPTY);
         };
         let Some(windows) = windows else {
@@ -948,7 +1008,7 @@ impl Shell {
             picks: Some(&key),
             document: None,
         };
-        let mut keyboard = Keyboard::new(self.memory_for_programs())?;
+        let mut keyboard = self.new_keyboard()?;
         if let Some(line) = line {
             keyboard.say(line.as_str());
         }
@@ -961,8 +1021,13 @@ impl Shell {
         Ok(State::Runs(programs, input, key))
     }
 
+    /// The page for programs that are about to start, with what they are told of the machine.
+    pub(super) fn new_keyboard(&self) -> Result<Keyboard, Error> {
+        Keyboard::new(self.memory_for_programs(), self.processors_for_programs())
+    }
+
     fn nothing_to_read(&self) -> Result<Keyboard, Failed> {
-        let mut keyboard = Keyboard::new(self.memory_for_programs())?;
+        let mut keyboard = self.new_keyboard()?;
         keyboard.end();
         Ok(keyboard)
     }
@@ -1011,7 +1076,7 @@ impl Shell {
         number: usize,
         desktop: Desktop<'_>,
     ) -> Result<State, Failed> {
-        let mut keyboard = Keyboard::new(self.memory_for_programs())?;
+        let mut keyboard = self.new_keyboard()?;
         keyboard.end();
         let programs = self.start_loose(file, number, &keyboard, desktop)?;
         let (programs, input) = self.hear_end(programs, keyboard)?;

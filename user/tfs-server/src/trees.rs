@@ -38,10 +38,10 @@ use tfs::dev::BlockDevice;
 use tfs::format::BLOCK_SIZE;
 use tfs::fs::{DirEntry, FsError, Inode, ObjKind, ROOT_OBJ};
 
-/// Trees served at once: an installed app has up to six. Each has two bits of a notification (`main.rs`).
-pub const MAX_TREES: usize = 31;
+/// Trees served at once: an installed app has up to six. Only Toren's shell opens any, so no app can take them from the others.
+pub const MAX_TREES: usize = 1024;
 /// Objects that one client can hold.
-const MAX_HELD: usize = 4096;
+const MAX_HELD: usize = 65_536;
 /// Objects that are known without being held: the ones that were used last. The client looks a path up again for each use, or
 /// uses the same folder again and again.
 const MAX_RECENT: usize = if cfg!(test) { 256 } else { 4096 };
@@ -369,6 +369,40 @@ fn cost(taken: u64) -> u64 {
 fn unlinked_name(obj: u64) -> [u8; 16] {
     let digit = |i: usize| b"0123456789abcdef"[(obj >> (60 - 4 * i)) as usize & 15];
     core::array::from_fn(digit)
+}
+
+/// Write `data` to `node` from `offset` with `write`, which takes the payload of a `TREE_WRITE` and answers as that does. Returns
+/// the last answer: that to the first that fails, if one does.
+#[allow(dead_code)] // the installer, which shares this file, has no trees
+pub fn write_pieces<E>(
+    node: u64,
+    mut offset: u64,
+    data: &[u8],
+    out: &mut [u8],
+    mut write: impl FnMut(&[u8], &mut [u8]) -> Result<(u32, usize), E>,
+) -> Result<(u32, usize), E> {
+    const PIECE: u64 = 1 << super::CHUNK_LOG2;
+    let mut rest = data;
+    let mut request = Vec::with_capacity(16 + PIECE as usize);
+    loop {
+        // Up to where one of the file's pieces ends, which makes the least work.
+        let room = match offset {
+            APPEND => PIECE,
+            offset => PIECE - offset % PIECE,
+        };
+        let (piece, more) = rest.split_at(rest.len().min(room as usize));
+        request.clear();
+        request.extend_from_slice(&node.to_le_bytes());
+        request.extend_from_slice(&offset.to_le_bytes());
+        request.extend_from_slice(piece);
+        let (op, len) = write(&request, out)?;
+        // The answer is where the piece ends.
+        match out.first_chunk().filter(|_| op == TREE_WRITE) {
+            Some(end) if !more.is_empty() => offset = u64::from_le_bytes(*end),
+            _ => return Ok((op, len)),
+        }
+        rest = more;
+    }
 }
 
 impl<D: BlockDevice> Service<D> {

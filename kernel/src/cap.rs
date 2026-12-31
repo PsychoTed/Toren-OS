@@ -59,6 +59,8 @@ pub const BUDGET: u32 = TABLE_SLOTS as u32 - 1;
 pub const TRUSTED_BUDGET: u32 = TRUSTED_SLOTS as u32 - 1;
 /// Mappings of memory objects that a process may have at the same time. Each has a node.
 pub const MAX_MAPPED: u32 = 1024;
+/// The same for one of Toren's own programs: the file service has a page for each folder of each app that runs.
+pub const TRUSTED_MAPPED: u32 = 4096;
 /// Deepest allowed derivation chain (requirement 3 in CAPABILITIES.md).
 pub const MAX_DEPTH: u8 = 64;
 const CHUNK_NODES: usize = 64;
@@ -813,8 +815,8 @@ impl Table {
         let entries = Mutex::new(free_entries(FIRST_SLOTS)?);
         let budget = |most| TryArc::new(Budget::new(most)).map_err(|_| CapError::NoMemory);
         let ordinary = account == Account::Apps;
-        let most = if ordinary { BUDGET } else { TRUSTED_BUDGET };
-        Ok(Table { entries, budget: budget(most)?, mappings: budget(MAX_MAPPED)?, ordinary, owner })
+        let (most, mapped) = if ordinary { (BUDGET, MAX_MAPPED) } else { (TRUSTED_BUDGET, TRUSTED_MAPPED) };
+        Ok(Table { entries, budget: budget(most)?, mappings: budget(mapped)?, ordinary, owner })
     }
 
     /// The most nodes that this process may have created at the same time.

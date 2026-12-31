@@ -5,19 +5,17 @@
 //!
 //! One thread answers. An installation runs on another, and goes on if the window is closed.
 
-use super::partitions::{Step, carry_out, unfit};
 use super::*;
-use crate::blockproto::{ERR_DENIED, TABLE_GPT, TABLE_NONE};
-use crate::commands::Contents;
+use crate::blockproto::TABLE_NONE;
+use crate::disk_changes::check;
 use crate::lock::Lock;
 use crate::protocol::{MKDIR, WRITE};
 use crate::wifi;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use fat_format::Kind;
 use libtoren::{Deadline, Error, Message, Notification, PowerAction};
 use toren_setup::{
-    BROWSER, Card, Change, Computer, Disk as Shown, Format, GAMES, Order, PARTS_MAX, Part, Phase,
-    Refusal, Request, Secrets as NewSecrets, State, Use,
+    BROWSER, Card, Computer, Disk as Shown, GAMES, Order, Phase, Refusal, Request,
+    Secrets as NewSecrets, State,
 };
 use zeroize::Zeroizing;
 
@@ -30,12 +28,11 @@ pub static POWER: AtomicU32 = AtomicU32::new(0);
 
 /// The stack of the thread that installs, above the working thread's with a page between.
 const STACK_BASE: u64 = 0x3020_1000;
-/// Names are cut here, so that every disk fits in an answer.
-const NAME: usize = 44;
 
 /// What the thread that installs does, for the window.
 static NOW: Lock<State> = Lock::new(State {
     phase: Phase::Waits,
+    only_disk: false,
     percent: 255,
     why: String::new(),
 });
@@ -63,12 +60,15 @@ struct Job {
 enum Work {
     /// Boxed, since it is much larger.
     Install(alloc::boxed::Box<Install>),
+    /// Only the partitions, without Toren.
+    Changes(alloc::boxed::Box<Order>),
     /// The last write of an installation that was cut off.
     Finish,
 }
 
 struct Install {
     order: Order,
+    area: toren_setup::Range,
     secrets: Option<Secrets>,
     params: Argon2Params,
 }
@@ -154,6 +154,8 @@ fn answer(request: Request, code: &str) -> Option<Zeroizing<alloc::vec::Vec<u8>>
         }
         Request::State => NOW.with(|now| now.encode()),
         Request::Restart => restart().encode(),
+        // Nothing here waits for a yes.
+        Request::Cancel => return None,
     }
     .ok()
 }
@@ -170,6 +172,7 @@ fn restart() -> Refusal {
 
 fn computer(code: &str) -> Computer {
     Computer {
+        manages: false,
         disks: disks::count() as u8,
         stick: STICK.load(Ordering::Acquire),
         usb: USB_DISK.load(Ordering::Acquire),
@@ -202,96 +205,12 @@ fn secrets() -> Option<NewSecrets> {
     })
 }
 
-fn short(name: &str) -> String {
-    let mut end = name.len().min(NAME);
-    while !name.is_char_boundary(end) {
-        end -= 1;
-    }
-    name[..end].into()
-}
-
-fn usage(kind: &[u8; 16]) -> Use {
-    match *kind {
-        gpt::EFI_SYSTEM => Use::Start,
-        gpt::MS_RESERVED => Use::Reserved,
-        gpt::MS_BASIC_DATA => Use::Data,
-        gpt::LINUX_FS => Use::Linux,
-        gpt::TOREN_TFS => Use::Toren,
-        gpt::TOREN_SLOT => Use::System,
-        gpt::MS_RECOVERY => Use::Recovery,
-        _ => Use::Other,
-    }
-}
-
-/// The table's checksum, and the free spaces. `None` for a disk whose partitions cannot be changed one by one.
-fn free(block: Handle) -> Option<(u32, alloc::vec::Vec<gpt::Range>)> {
-    let mut spaces = alloc::vec::Vec::new();
-    loop {
-        let (crc, space) = partitions::free(block, spaces.len() as u32).ok()?;
-        match space {
-            Some(space) if spaces.len() <= PARTS_MAX => spaces.push(space),
-            _ => return Some((crc, spaces)),
-        }
-    }
-}
-
 fn look(block: Handle) -> Option<Shown> {
-    let disk = describe(block, false).ok()?;
-    let mut parts = alloc::vec::Vec::new();
-    let mut out = vec![0u8; MAX_MESSAGE];
-    while parts.len() < PARTS_MAX.min(disk.partitions as usize) {
-        let len = crate::block::describe(block, parts.len() as u32, &mut out).ok()?;
-        let records = out.get(DESCRIBE_HEADER..len)?.as_chunks::<RECORD>().0;
-        if records.is_empty() {
-            break;
-        }
-        for r in records.iter().take(PARTS_MAX - parts.len()) {
-            let mut kind = [0u8; 16];
-            kind.copy_from_slice(&r[R_TYPE..R_TYPE + 16]);
-            let number = u32_at(r, R_NUMBER);
-            let (system, name) = volume_parts(block, number);
-            let area = (u64_at(r, R_FIRST), u64_at(r, R_LAST));
-            parts.push(Part {
-                number,
-                area: (area.0, area.1.max(area.0)),
-                usage: if r[R_MBR_TYPE] != 0 {
-                    Use::Other
-                } else {
-                    usage(&kind)
-                },
-                system: system.into(),
-                name: short(&name),
-            });
-        }
-    }
-    let space = place::look(
-        block,
-        STICK.load(Ordering::Acquire) || disk.partitions == 0 || disk.table == TABLE_NONE,
-    );
-    let table = free(block).filter(|_| disk.table == TABLE_GPT && disk.status == 0);
-    Some(Shown {
-        model: short(disk.name()),
-        driver: short(&disk.driver),
-        sectors: disk.sectors,
-        sector_size: disk.sector_size as u32,
-        room: space.ok()?.shown(),
-        editable: table.is_some(),
-        windows: disk.windows,
-        table: table.as_ref().map_or(0, |(crc, _)| *crc),
-        partitions: disk.partitions,
-        parts,
-        free: table.map_or_else(Default::default, |(_, spaces)| spaces),
-        whole: gpt::new_partition(disk.sector_size, disk.sectors).unwrap_or((0, 0)),
+    let stick = STICK.load(Ordering::Acquire);
+    disk_changes::look(block, |disk| {
+        let is_empty = stick || disk.partitions == 0 || disk.table == TABLE_NONE;
+        Some(place::look(block, is_empty).ok()?.shown())
     })
-}
-
-fn contents(format: Format, name: &str) -> Contents<'_> {
-    match format {
-        Format::ExFat => Contents::New(Kind::ExFat, name),
-        Format::Fat32 => Contents::New(Kind::Fat32, name),
-        Format::Windows => Contents::Windows,
-        Format::Linux => Contents::Linux,
-    }
 }
 
 /// Every reason not to begin, before anything is written.
@@ -303,34 +222,22 @@ fn begin(order: Order, code: &str) -> Result<Refusal, Refusal> {
         return Err(Refusal::Code);
     }
     let block = disks::nth(order.disk.into()).ok_or(Refusal::Disk)?;
-    let disk = describe(block, false).map_err(|_| Refusal::Disk)?;
-    let table = free(block).map_or(0, |(crc, _)| crc);
-    if disk.sectors != order.sectors || table != order.table {
-        return Err(Refusal::Changed);
-    }
-    if gpt::layout_in(disk.sector_size, order.area).is_none() || order.area.1 >= disk.sectors {
+    let disk = check(block, &order)?;
+    let fits = |area| gpt::layout_in(disk.sector_size, area).is_some() && area.1 < disk.sectors;
+    // Without Toren there is nothing to encrypt, and something else to do.
+    let is_whole = match order.area {
+        Some(area) => fits(area),
+        None => !order.changes.is_empty() && order.password.is_none(),
+    };
+    if !is_whole {
         return Err(Refusal::Order);
     }
-    for change in &order.changes {
-        // The partition server checks the rest, against the table.
-        let (sectors, format, name) = match change {
-            Change::Empty | Change::Delete(_) => continue,
-            Change::New { area, format, name } => (area.1 + 1 - area.0, format, name),
-            Change::Format {
-                number,
-                format,
-                name,
-            } => {
-                let sectors = partitions::partition(block, &disk, *number);
-                (sectors.ok_or(Refusal::Order)?.0, format, name)
-            }
-        };
-        if let Contents::New(kind, name) = contents(*format, name)
-            && unfit(&disk, kind, name, sectors).is_some()
-        {
-            return Err(Refusal::Order);
-        }
-    }
+    let Some(area) = order.area else {
+        return start(Job {
+            block,
+            work: Work::Changes(alloc::boxed::Box::new(order)),
+        });
+    };
     if order.programs & !(GAMES | BROWSER) != 0 {
         return Err(Refusal::Order);
     }
@@ -366,6 +273,7 @@ fn begin(order: Order, code: &str) -> Result<Refusal, Refusal> {
         block,
         work: Work::Install(alloc::boxed::Box::new(Install {
             order,
+            area,
             secrets,
             params,
         })),
@@ -416,6 +324,8 @@ fn start(job: Job) -> Result<Refusal, Refusal> {
         core::mem::forget(owner);
         WAKE.store(wake, Ordering::Release);
     }
+    let only_disk = matches!(job.work, Work::Changes(_));
+    NOW.with(|now| now.only_disk = only_disk);
     JOB.with(|next| *next = Some(job));
     phase(Phase::Partitions, 255);
     warn("");
@@ -449,7 +359,8 @@ fn run() {
         return;
     };
     let done = match &job.work {
-        Work::Install(job_) => install(job.block, job_),
+        Work::Install(install_) => install(job.block, install_),
+        Work::Changes(order) => change(job.block, order),
         Work::Finish => {
             phase(Phase::WritesTable, 255);
             request(job.block, TABLE, &[])
@@ -466,66 +377,24 @@ fn run() {
         }
         Err(why) => {
             say!("installer: FAIL {why}\n");
-            NOW.with(|now| {
-                *now = State {
-                    phase: Phase::Failed,
-                    percent: 255,
-                    why: why.into(),
-                }
-            });
+            phase(Phase::Failed, 255);
+            warn(why);
         }
     }
 }
 
 const SILENT: &str = "the disk driver does not answer";
 
+/// Everything about the disk's partitions but Toren.
+fn change(block: Handle, order: &Order) -> Result<(), &'static str> {
+    let way = disk_changes::Way { block, key: None };
+    disk_changes::change(way, order, |percent| phase(Phase::Partitions, percent))
+}
+
 fn install(block: Handle, job: &Install) -> Result<(), &'static str> {
-    let order = &job.order;
-    for (at, change) in order.changes.iter().enumerate() {
-        phase(
-            Phase::Partitions,
-            (at * 100 / order.changes.len().max(1)) as u8,
-        );
-        let disk = describe(block, false).map_err(|_| SILENT)?;
-        // The table is this program's own work from the second change on; the first was compared in `begin`,
-        // and the partition server compares it again.
-        let crc = match partitions::free(block, 0) {
-            Ok((crc, _)) => crc,
-            Err(ERR_DENIED) if *change == Change::Empty => 0,
-            Err(_) => return Err(SILENT),
-        };
-        if at == 0 && *change != Change::Empty && crc != order.table {
-            return Err("the disk changed since it was shown");
-        }
-        let step = match change {
-            Change::Empty => Step::Empty,
-            Change::Delete(number) => Step::Delete {
-                crc,
-                number: *number,
-            },
-            Change::New { area, format, name } => Step::New {
-                crc,
-                area: *area,
-                contents: contents(*format, name),
-            },
-            Change::Format {
-                number,
-                format,
-                name,
-            } => match contents(*format, name) {
-                Contents::New(kind, name) => Step::Format {
-                    crc,
-                    number: *number,
-                    kind,
-                    name,
-                },
-                _ => return Err("not a file system that the installer makes"),
-            },
-        };
-        carry_out(block, &disk, &step)?;
-    }
+    change(block, &job.order)?;
     let disk = describe(block, false).map_err(|_| SILENT)?;
-    let place = place::Place::at(block, order.area)?;
+    let place = place::Place::at(block, job.area)?;
     let images = write::images().ok_or("the installer is not complete")?;
     write_all(
         block,

@@ -91,6 +91,19 @@ trusted-protect-password = Your password allows it.
 trusted-protect-words = Your 24 recovery words allow it.
 trusted-protect-gone = Nobody asks any longer. Start again from Settings.
 trusted-protect-failed = That did not work. Nothing is changed.
+# The disk manager has a plan (ADR-0078): the title, which the code follows, and how each line begins.
+trusted-plan-disk = Change this disk? Type
+trusted-plan-which = Disk
+trusted-plan-empty = Everything goes. Partitions:
+trusted-plan-delete = Delete
+trusted-plan-format = Erase and format
+trusted-plan-new = New partition
+trusted-plan-repair = Repair the partition table
+trusted-plan-hint = This cannot be undone. Type the code above.
+trusted-plan-wrong = That is not the code above.
+trusted-plan-gone = Nobody asks any longer. Start again from Disks.
+trusted-plan-failed = That did not work. Nothing is changed.
+trusted-plan-long = Too many changes for this screen. Take fewer at a time.
 
 # Theme preview (ADR-0043): the question, with the seconds left after it.
 trusted-trial-question = Keep this look?
@@ -117,7 +130,7 @@ linux-app-slow = { $app } is still starting. That can take minutes from a slow d
 linux-app-no-window = { $app } ended without showing a window
 linux-app-running = { $app } is already running
 linux-app-one-file = { $app } is open and takes no more files. Close it first, then open the file
-linux-app-full = { $app } cannot start: four installed apps run already
+linux-app-full = { $app } cannot start: not enough memory is free. Close another app first
 linux-app-gone = { $app } is no longer installed
 linux-app-failed = { $app } could not be started
 linux-file-not-opened = { $app } could not be opened

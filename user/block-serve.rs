@@ -41,11 +41,17 @@
 //! changes the menu for it, so that at every moment the menu starts a whole version. It serves
 //! neither the running slot nor the start partition, and nothing at all when it is not certain which
 //! slot is running.
+//!
+//! The disk manager (ADR-0078, docs/INSTALLER.md "Disks in the running system"): its engine changes single partitions with
+//! the operations of install mode, on the `block-manage` endpoint of the disk that Toren runs from, or on the main endpoint
+//! of another disk (`manage` argument: nothing else is served there). Each change of the table comes with the driver's table
+//! key, which is used for that change and closed. This server refuses the partitions that Toren runs from, whatever the
+//! engine asks.
 
 use crate::boot_slots::{
     CUT_OFF, LOCATOR_AT, Locator, Menu, Other, SECTOR, Slot, conf_get, conf_set,
 };
-use crate::disk_protocol::{SLOT_FAT, SLOT_FOREIGN, SLOT_MAIN, SLOT_SYSTEM};
+use crate::disk_protocol::{SLOT_FAT, SLOT_FOREIGN, SLOT_MAIN, SLOT_MANAGE, SLOT_SYSTEM};
 use crate::gpt::{self, Kind, Layout, Table};
 use crate::protocol::{
     self, BEGIN, BLOCK, CONF_GET, CONF_SET, CREATE, DATA_BASIC, DATA_LINUX, DELETE, DISCARD, EMPTY,
@@ -66,6 +72,8 @@ pub enum Mode {
     Serve,
     Install,
     Update,
+    /// A disk that Toren does not run from, for the disk manager alone.
+    Manage,
 }
 
 /// The kernel's bit in the `boot` notification: the shell or desktop has run for a minute. The
@@ -117,6 +125,11 @@ pub trait Device {
         offset: u64,
     ) -> Result<(), &'static str>;
     fn flush(&mut self) -> Result<(), &'static str>;
+    /// Use the table key for what [`Device::write_buf`] writes, until [`Device::lock_table`]. The handle is consumed. `false`:
+    /// it is not this disk's key.
+    fn unlock_table(&mut self, key: Handle) -> bool;
+    /// Close the key.
+    fn lock_table(&mut self);
     /// Read whole sectors from `sector` into `buf`, through the partition server's own window.
     fn read_buf(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), &'static str>;
     /// Write whole sectors from `buf` to `sector`, through the partition server's own window.
@@ -161,6 +174,12 @@ struct State {
     foreign: Foreign,
     /// The partition the FAT/exFAT write endpoint serves.
     fat: Foreign,
+    /// The partition that the disk manager writes a new file system in.
+    managed: Foreign,
+    /// The partition that the kernel was read from.
+    started: Option<gpt::Guid>,
+    /// The disk manager's change is being made: the table key is there.
+    has_key: bool,
 }
 
 /// What `probe` found in update mode.
@@ -210,6 +229,8 @@ pub struct Others {
     pub slot: Option<Endpoint>,
     /// `block-conf`: some of the settings in `toren/boot.conf`.
     pub conf: Option<Endpoint>,
+    /// `block-manage`: the disk manager's.
+    pub manage: Option<Endpoint>,
 }
 
 /// Serve until the client is gone (`Ok`) or the endpoint fails. `name` prefixes console lines.
@@ -249,6 +270,9 @@ pub fn serve(
         idle: None,
         foreign: Foreign::default(),
         fat: Foreign::default(),
+        managed: Foreign::default(),
+        started: boot.map(|boot| boot.partition),
+        has_key: false,
     };
     let buffers = take_buffers().ok_or("serve buffers in use")?;
     // A device error while reading the table: fail closed, but keep answering (with ERR_IO).
@@ -288,6 +312,7 @@ pub fn serve(
         (Source::Fat, others.fat),
         (Source::Slot, others.slot),
         (Source::Conf, others.conf),
+        (Source::Manage, others.manage),
     ]
     .map(|(source, endpoint)| Some((source, endpoint.filter(|_| mode == Mode::Serve)?)));
     let works = boot.map(|b| b.works);
@@ -362,6 +387,10 @@ fn probe(
         return Ok(());
     }
     state.table = table;
+    if state.mode == Mode::Manage {
+        report(format_args!("{name}: only for the disk manager\n"));
+        return Ok(());
+    }
     if table.kind == Kind::None && disk.auto_format() && !disk.is_read_only() && blank(disk)? {
         state.blank = gpt::new_partition(disk.sector_size(), disk.sectors()).is_some();
         if state.blank {
@@ -818,7 +847,7 @@ fn serve_loop(
     state: &mut State,
     buffers: &mut [[u8; MAX_MESSAGE]; 2],
     endpoint: Endpoint,
-    others: [Option<(Source, Endpoint)>; 4],
+    others: [Option<(Source, Endpoint)>; 5],
     works: Option<Notification>,
     name: &str,
 ) -> Result<(), &'static str> {
@@ -827,6 +856,9 @@ fn serve_loop(
     loop {
         let mut message = Message::new(request).map_err(|_| "message buffer")?;
         let (source, mut token) = match sources.next(&mut message)? {
+            Event::Call(Source::Main, token) if state.mode == Mode::Manage => {
+                (Source::Manage, token)
+            }
             Event::Call(source, token) => (source, token),
             Event::Gone => return Ok(()),
             Event::Works => {
@@ -927,6 +959,17 @@ fn serve_loop(
                 boot_conf(disk, state, op, &payload[..len], request, out, name)
             }
             (Source::Conf, _) => Err(ERR_MALFORMED),
+            (Source::Manage, Some((op, payload, len))) if !extra => manage_request(
+                disk,
+                state,
+                op,
+                &payload[..len],
+                &mut window,
+                request,
+                out,
+                name,
+            ),
+            (Source::Manage, _) => Err(ERR_MALFORMED),
             (Source::Main, decoded) => match decoded {
                 Some((OPEN, payload, len)) if !extra => {
                     if state.blank {
@@ -1106,7 +1149,7 @@ fn data_partition(
     let (Some(number), Some(crc)) = (u32_at(payload, 4), u32_at(payload, 8)) else {
         return Err(ERR_MALFORMED);
     };
-    changeable(disk, state, Some(crc))?;
+    whole_table(disk, state, Some(crc))?;
     let table = state.table;
     let mut found = None;
     let listed = gpt::entries(&mut Raw(disk), &table, 0, scratch, |e| {
@@ -1123,7 +1166,19 @@ fn data_partition(
 /// `crc`.
 fn changeable(disk: &impl Device, state: &State, crc: Option<u32>) -> Result<(), u32> {
     installing(disk, state)?;
-    if state.table.kind != Kind::Gpt || state.table.status != 0 {
+    whole_table(disk, state, crc)
+}
+
+/// Whether the table is an intact GPT, on a disk that can be written, and still the one with the checksum `crc`.
+fn whole_table(disk: &impl Device, state: &State, crc: Option<u32>) -> Result<(), u32> {
+    if state.failed {
+        return Err(ERR_IO);
+    }
+    if disk.is_read_only() {
+        return Err(ERR_READ_ONLY);
+    }
+    let serves = matches!(state.mode, Mode::Install | Mode::Serve | Mode::Manage);
+    if !serves || state.table.kind != Kind::Gpt || state.table.status != 0 {
         return Err(ERR_DENIED);
     }
     match crc {
@@ -1143,14 +1198,13 @@ fn partitions(
     out: &mut [u8],
     name: &str,
 ) -> Result<usize, u32> {
-    installing(disk, state)?;
     let out = out.get_mut(..20).ok_or(ERR_MALFORMED)?;
     let table = state.table;
     if op == FREE {
         let (Some(wanted), 4) = (u32_at(payload, 0), payload.len()) else {
             return Err(ERR_MALFORMED);
         };
-        changeable(disk, state, None)?;
+        whole_table(disk, state, None)?;
         out[..4].copy_from_slice(&table.crc.to_le_bytes());
         let (mut n, mut len) = (0, 4);
         let listed = gpt::free(&mut Raw(disk), &table, scratch, |(first, last)| {
@@ -1164,8 +1218,11 @@ fn partitions(
         device(state, listed, name)?;
         return Ok(len);
     }
-    // What an installation had begun is not valid any more.
-    (state.layout, state.beside, state.open) = (None, None, false);
+    installing(disk, state)?;
+    if state.mode == Mode::Install {
+        // What an installation had begun is not valid any more.
+        (state.layout, state.beside, state.open) = (None, None, false);
+    }
     let mut number = 0;
     let done = match (op, payload.len()) {
         (CREATE, 24) => {
@@ -1211,19 +1268,11 @@ fn partitions(
                 return Err(ERR_MALFORMED);
             };
             changeable(disk, state, Some(crc))?;
-            let mut found = None;
-            let listed = gpt::entries(&mut Raw(disk), &table, 0, scratch, |e| {
-                if e.slot + 1 == wanted {
-                    found = Some((e.slot, e.guid));
-                }
-                e.slot + 1 < wanted
-            });
-            device(state, listed, name)?;
-            let (slot, guid) = found.ok_or(ERR_NO_VOLUME)?;
+            let (_, guid) = partition(disk, state, wanted, scratch, name)?;
             report(format_args!(
                 "{name}: install: partition {wanted} is taken out of the table\n"
             ));
-            change_table(disk, &table, &gpt::Edit::Delete(slot, guid), scratch).map(|_| ())
+            change_table(disk, &table, &gpt::Edit::Delete(wanted - 1, guid), scratch).map(|_| ())
         }
         (EMPTY, 8) => {
             if u64_at(payload, 0) != Some(disk.sectors())
@@ -1301,6 +1350,208 @@ fn empty_table(disk: &mut impl Device) -> Result<(), &'static str> {
     gpt::write_table(&mut Raw(disk), random_guid(), &[])
 }
 
+/// The disk manager's requests (ADR-0078): the operations of install mode for single partitions, with the table key beside
+/// each that changes the table. `window`: the one capability that came. `scratch` is the request's buffer, free by now.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn manage_request(
+    disk: &mut impl Device,
+    state: &mut State,
+    op: u32,
+    payload: &[u8],
+    window: &mut Option<Handle>,
+    scratch: &mut [u8; MAX_MESSAGE],
+    out: &mut [u8],
+    name: &str,
+) -> Result<usize, u32> {
+    let brings = matches!(op, OPEN | CREATE | DELETE | EMPTY | MEND);
+    if window.is_some() != brings {
+        return Err(ERR_MALFORMED);
+    }
+    match (op, payload.len()) {
+        (protocol::DESCRIBE, _) => describe(disk, state, payload, scratch, out, name),
+        (LABEL, 4) => label(disk, state, payload, scratch, out, name),
+        (FREE, _) => partitions(disk, state, op, payload, scratch, out, name),
+        (CREATE | DELETE | EMPTY | MEND, _) => {
+            let area = match op {
+                DELETE => {
+                    let number = u32_at(payload, 4).ok_or(ERR_MALFORMED)?;
+                    Some(partition(disk, state, number, scratch, name)?.0)
+                }
+                EMPTY => Some((0, disk.sectors() - 1)),
+                CREATE => {
+                    let (first, last) = (u64_at(payload, 4), u64_at(payload, 12));
+                    Some((first.ok_or(ERR_MALFORMED)?, last.ok_or(ERR_MALFORMED)?))
+                }
+                // It changes no partition.
+                _ => None,
+            };
+            if let Some(area) = area {
+                let_go(disk, state, area, scratch, name)?;
+            }
+            let key = window.take().ok_or(ERR_MALFORMED)?;
+            if !disk.unlock_table(key) {
+                return Err(ERR_DENIED);
+            }
+            // From here on nothing returns before the key is closed.
+            state.has_key = true;
+            let done = partitions(disk, state, op, payload, scratch, out, name);
+            state.has_key = false;
+            disk.lock_table();
+            done
+        }
+        (OPEN, 12) if u32_at(payload, 0) == Some(PART_DATA) && out.len() >= 16 => {
+            state.managed.open = false;
+            let (first, last) = data_partition(disk, state, payload, scratch, name)?;
+            let_go(disk, state, (first, last), scratch, name)?;
+            attach(
+                disk,
+                state,
+                SLOT_MANAGE,
+                window.take().ok_or(ERR_MALFORMED)?,
+            )?;
+            state.managed = Foreign {
+                first,
+                sectors: last + 1 - first,
+                open: true,
+            };
+            let flags = if disk.can_flush() { FLAG_FLUSH } else { 0 };
+            let blocks = state.managed.sectors / state.sectors_per_block;
+            out[..8].copy_from_slice(&blocks.to_le_bytes());
+            out[8..12].copy_from_slice(&(BLOCK as u32).to_le_bytes());
+            out[12..16].copy_from_slice(&flags.to_le_bytes());
+            Ok(16)
+        }
+        _ if !state.managed.open => Err(ERR_BUSY),
+        (READ | WRITE, 16) => {
+            let Foreign { first, sectors, .. } = state.managed;
+            let blocks = sectors / state.sectors_per_block;
+            block_io(disk, state, op, payload, (first, blocks), SLOT_MANAGE, name)
+        }
+        (FLUSH, 0) if !state.failed => {
+            let done = flush(disk);
+            device(state, done, name)
+        }
+        (FLUSH, 0) => Err(ERR_IO),
+        // Advisory: nothing is discarded.
+        (DISCARD, 16) => Ok(0),
+        _ => Err(ERR_MALFORMED),
+    }
+}
+
+/// `READ` and `WRITE` in a whole partition of `blocks` blocks from sector `first`, through window `slot`.
+fn block_io(
+    disk: &mut impl Device,
+    state: &mut State,
+    op: u32,
+    payload: &[u8],
+    (first, blocks): (u64, u64),
+    slot: u32,
+    name: &str,
+) -> Result<usize, u32> {
+    let (Some(block), Some(count), Some(offset)) =
+        (u64_at(payload, 0), u32_at(payload, 8), u32_at(payload, 12))
+    else {
+        return Err(ERR_MALFORMED);
+    };
+    protocol::check(blocks, block, count, offset)?;
+    if state.failed {
+        return Err(ERR_IO);
+    }
+    let sector = first + block * state.sectors_per_block;
+    let (count, offset) = (
+        u64::from(count) * state.sectors_per_block,
+        u64::from(offset),
+    );
+    let done = if op == READ {
+        disk.read(sector, count, slot, offset)
+    } else {
+        disk.write(sector, count, slot, offset)
+    };
+    device(state, done, name)
+}
+
+/// Where the partition with this number is, and its GUID.
+fn partition(
+    disk: &mut impl Device,
+    state: &mut State,
+    number: u32,
+    scratch: &mut [u8; MAX_MESSAGE],
+    name: &str,
+) -> Result<(gpt::Range, gpt::Guid), u32> {
+    let table = state.table;
+    let mut found = None;
+    let listed = gpt::entries(&mut Raw(disk), &table, 0, scratch, |e| {
+        if e.slot + 1 == number {
+            found = Some(((e.first, e.last), e.guid));
+        }
+        e.slot + 1 < number
+    });
+    device(state, listed, name)?;
+    found.ok_or(ERR_NO_VOLUME)
+}
+
+/// Where Toren runs from, on the disk that it runs from: its files, the start partition, both copies of the system, and
+/// what the kernel was read from.
+type Runs = [Option<gpt::Range>; 6];
+
+fn runs_from(
+    disk: &mut impl Device,
+    state: &mut State,
+    scratch: &mut [u8; MAX_MESSAGE],
+    name: &str,
+) -> Result<Runs, u32> {
+    let mut runs = Runs::default();
+    if state.mode != Mode::Serve {
+        return Ok(runs);
+    }
+    // What the file service has, though there may be no such entry any more.
+    let sectors = state.blocks * state.sectors_per_block;
+    runs[0] = (sectors > 0).then(|| (state.first, state.first + sectors - 1));
+    let table = state.table;
+    let layout = gpt::installed_layout(&mut Raw(disk), &table, scratch);
+    device(state, layout.map(|_| ()), name)?;
+    if let Ok(Some(layout)) = layout {
+        let [a, b] = layout.slots.map_or([None; 2], |slots| slots.map(Some));
+        runs[1..5].copy_from_slice(&[Some(layout.esp), Some(layout.toren), a, b]);
+    }
+    let started = state.started;
+    let listed = gpt::entries(&mut Raw(disk), &table, 0, scratch, |e| {
+        if started == Some(e.guid) {
+            runs[5] = Some((e.first, e.last));
+        }
+        true
+    });
+    device(state, listed, name)?;
+    Ok(runs)
+}
+
+fn meet(a: gpt::Range, b: gpt::Range) -> bool {
+    a.0 <= b.1 && b.0 <= a.1
+}
+
+/// Before something in `area` goes: `ERR_BUSY` if Toren runs from any of it. A program that reads or writes files there
+/// (`foreign`) is cut off, so that nothing of it is written afterwards.
+fn let_go(
+    disk: &mut impl Device,
+    state: &mut State,
+    area: gpt::Range,
+    scratch: &mut [u8; MAX_MESSAGE],
+    name: &str,
+) -> Result<(), u32> {
+    let runs = runs_from(disk, state, scratch, name)?;
+    if runs.into_iter().flatten().any(|run| meet(run, area)) {
+        report(format_args!(
+            "{name}: refused: Toren runs from what would be changed\n"
+        ));
+        return Err(ERR_BUSY);
+    }
+    for user in [&mut state.foreign, &mut state.fat, &mut state.managed] {
+        user.open &= user.sectors == 0 || !meet((user.first, user.first + user.sectors - 1), area);
+    }
+    Ok(())
+}
+
 /// The slot endpoint (`block-protocol.rs`). `scratch` is the request's buffer, free by now.
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
@@ -1343,23 +1594,8 @@ fn slot_request(
             if op == WRITE && !idle.begun {
                 return Err(ERR_DENIED);
             }
-            let (Some(block), Some(count), Some(offset)) =
-                (u64_at(payload, 0), u32_at(payload, 8), u32_at(payload, 12))
-            else {
-                return Err(ERR_MALFORMED);
-            };
-            protocol::check(idle.blocks, block, count, offset)?;
-            let sector = idle.first + block * state.sectors_per_block;
-            let (count, offset) = (
-                u64::from(count) * state.sectors_per_block,
-                u64::from(offset),
-            );
-            let done = if op == READ {
-                disk.read(sector, count, SLOT_SYSTEM, offset)
-            } else {
-                disk.write(sector, count, SLOT_SYSTEM, offset)
-            };
-            device(state, done, name)
+            let place = (idle.first, idle.blocks);
+            block_io(disk, state, op, payload, place, SLOT_SYSTEM, name)
         }
         (FLUSH, 0) => {
             let done = flush(disk);
@@ -1468,6 +1704,8 @@ enum Source {
     Slot,
     /// `block-conf`: some of the settings in `toren/boot.conf`.
     Conf,
+    /// `block-manage`: the disk manager's changes.
+    Manage,
 }
 
 /// The endpoints the loop receives from. With only the main one it blocks in `recv` there, as
@@ -1476,7 +1714,7 @@ enum Source {
 /// when all are empty.
 struct Sources {
     /// `(source, endpoint)`; the main endpoint first. `None` once an endpoint has no sender.
-    all: [Option<(Source, Endpoint)>; 5],
+    all: [Option<(Source, Endpoint)>; 6],
     notify: Option<Notification>,
     /// Where the next round starts (fairness: no client starves another).
     next: usize,
@@ -1498,13 +1736,13 @@ enum Event {
 impl Sources {
     fn new(
         main: Endpoint,
-        others: [Option<(Source, Endpoint)>; 4],
+        others: [Option<(Source, Endpoint)>; 5],
         works: Option<Notification>,
         name: &str,
     ) -> Self {
-        let [a, b, c, d] = others;
+        let [a, b, c, d, e] = others;
         let mut sources = Sources {
-            all: [Some((Source::Main, main)), a, b, c, d],
+            all: [Some((Source::Main, main)), a, b, c, d, e],
             notify: None,
             next: 0,
             _notify: None,
@@ -1969,10 +2207,13 @@ fn describe(
             }
         }
         Kind::Gpt if !state.failed && room > 0 => {
+            let runs = runs_from(disk, state, scratch, name)?;
             let listed = gpt::entries(&mut Raw(disk), &table, from, scratch, |e| {
                 let r = &mut records[count * RECORD..(count + 1) * RECORD];
                 r.fill(0);
                 r[R_NUMBER..R_NUMBER + 4].copy_from_slice(&(e.slot + 1).to_le_bytes());
+                let area = (e.first, e.last);
+                r[R_RUNS] = u8::from(runs.iter().flatten().any(|run| meet(*run, area)));
                 r[R_TYPE..R_TYPE + 16].copy_from_slice(&e.kind);
                 r[R_FIRST..R_FIRST + 8].copy_from_slice(&e.first.to_le_bytes());
                 r[R_LAST..R_LAST + 8].copy_from_slice(&e.last.to_le_bytes());
@@ -2114,7 +2355,7 @@ fn find_space(
 
 /// Whether the installer may ask for changes to this disk now.
 fn installing(disk: &impl Device, state: &State) -> Result<(), u32> {
-    if state.mode != Mode::Install {
+    if state.mode != Mode::Install && !state.has_key {
         Err(ERR_DENIED)
     } else if state.failed {
         Err(ERR_IO)
@@ -2276,7 +2517,7 @@ fn table(
     let allowed = match state.mode {
         Mode::Install => true,
         Mode::Update => state.update.kind == UPDATE_CONVERT,
-        Mode::Serve => false,
+        Mode::Serve | Mode::Manage => false,
     };
     let Some(layout) = state.layout.filter(|_| allowed) else {
         return Err(ERR_DENIED);

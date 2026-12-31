@@ -83,7 +83,7 @@ pub(super) fn test() -> bool {
         let info = app.info(send).ok()?;
         let narrow = info.rights == rights::SEND && info.flags == 0 && app.detach(&[send]).is_err();
         let own = worker.object.id();
-        let process = worker.process.lock().clone();
+        let process = worker.process().unwrap();
         // As when the app has started.
         drop(worker);
         // Not a request: the worker answers with nothing, which shows it runs.

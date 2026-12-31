@@ -37,11 +37,11 @@
 use super::frame::{self, Account, PhysicalBlock, Promise};
 use super::memobj::{CreateError, MemObject, PageSet, Part};
 use super::tryarc::TryArc;
-use super::{MapError, MapFlags, PAGE_SIZE, Search};
+use super::{MapError, MapFlags, PAGE_SIZE, Search, given_back};
 use crate::arch::paging::{Access, Removed, Share, USER_END, UserPage, UserTables};
 use crate::sync::Mutex;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Lägsta adress som får mappas i användarhalvan (64 KiB, som Linux
 /// `mmap_min_addr`): en nollpekare plus en liten förskjutning hamnar aldrig
@@ -121,22 +121,38 @@ pub struct AddressSpace {
     shared: Mutex<alloc::vec::Vec<(TryArc<MemObject>, u64)>>,
     /// In a trusted program's space: its pages of the memory for ordinary programs (`map_to_lend`, `map_for_apps`). Not in `pages`.
     to_lend: AtomicU64,
+    /// Those pages can be asked for (`given_back`): it has called `map_to_lend`.
+    lends: AtomicBool,
 }
 
-/// The pages that a trusted program may have to lend, beside its budget: an eighth of the machine's memory, and at most 256 MiB.
+/// The pages that a trusted program may have to lend, beside its budget: half of the machine's memory.
 /// Nothing else comes out of this, so a fault elsewhere in the program still meets the budget.
 pub fn most_to_lend() -> u64 {
-    (frame::stats().0 / 8).min((256 << 20) / PAGE_SIZE)
+    frame::stats().0 / 2
 }
 
-/// So much has to be left for ordinary programs when a trusted one asks for pages to lend: what it keeps is only a gain while there is
-/// plenty.
+/// How much has to be left for ordinary programs when a trusted one that has `lent` pages to lend asks for more, of a machine with `total`.
+/// The first of them help the most, so little has to be left. For the rest it is a quarter: the program that lends looks a few times a
+/// second whether to give pages back, and until then nobody else can have them.
+pub const fn left_beside(lent: u64, total: u64) -> u64 {
+    let first = if total / 8 < (256 << 20) / PAGE_SIZE { total / 8 } else { (256 << 20) / PAGE_SIZE };
+    if lent <= first { total / 16 } else { total / 4 }
+}
+const _: () = {
+    let gib = (1 << 30) / PAGE_SIZE;
+    assert!(left_beside(gib / 4, 16 * gib) == gib && left_beside(gib / 4 + 1, 16 * gib) == 4 * gib);
+    assert!(left_beside(gib / 8, gib) == gib / 16 && left_beside(gib / 8 + 1, gib) == gib / 4);
+};
+
+/// So much has to be left for ordinary programs when a trusted one asks for pages for their windows.
 pub fn left_beside_lent() -> u64 {
     frame::stats().0 / 16
 }
 
 /// At most this many different memory objects mapped in one space.
-pub const MAX_SHARED_OBJECTS: usize = 1024;
+pub const MAX_SHARED_OBJECTS: usize = crate::cap::MAX_MAPPED as usize;
+/// The same for one of Toren's own programs.
+const MOST_TRUSTED: usize = crate::cap::TRUSTED_MAPPED as usize;
 
 /// Why `map_object` was refused. Nothing is mapped when it returns an error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -224,6 +240,7 @@ impl AddressSpace {
             object_pages,
             shared: Mutex::new(alloc::vec::Vec::new()),
             to_lend: AtomicU64::new(0),
+            lends: AtomicBool::new(false),
         })
         .map_err(|_| MapError::OutOfMemory)
     }
@@ -286,7 +303,7 @@ impl AddressSpace {
     }
 
     /// Like `map_filled`, to read, in memory for ordinary programs, so that it can be lent. A trusted program has a room of its own for such
-    /// pages (`most_to_lend`), and gets none when little memory is left (`left_beside_lent`).
+    /// pages (`most_to_lend`), and gets none when little memory is left (`left_beside`).
     pub fn map_to_lend(&self, virt: u64, pages: u64, source: u64, limit: u64) -> Result<(), MapNewError> {
         if self.account == Account::Apps {
             return self.map_filled(virt, pages, source, Access::Read, limit);
@@ -296,7 +313,8 @@ impl AddressSpace {
         }
         page_range(virt, pages).ok_or(MapNewError::BadRange)?;
         let mut promise = Promise::new(Account::Apps);
-        if frame::available(Account::Apps) < left_beside_lent().saturating_add(pages) || !promise.add(pages) {
+        let left = left_beside(self.to_lend.load(Ordering::Acquire) + pages, frame::stats().0).max(given_back::wanted());
+        if frame::available(Account::Apps) < left.saturating_add(pages) || !promise.add(pages) {
             return Err(MapNewError::NoMemory);
         }
         self.to_lend.try_update(Ordering::AcqRel, Ordering::Acquire, |before| Some(before + pages).filter(|all| *all <= most_to_lend()))
@@ -304,6 +322,10 @@ impl AddressSpace {
         let mapped = self.map_step(virt, pages, MapFlags::READ, limit, &mut promise, Some(Filled { source, access: Access::Read }), true);
         if mapped.is_err() {
             self.to_lend.fetch_sub(pages, Ordering::AcqRel);
+        } else {
+            // From the first time on all of `to_lend` counts, also pages for windows that it may have.
+            let before = self.lends.swap(true, Ordering::AcqRel);
+            given_back::kept(if before { pages } else { self.to_lend.load(Ordering::Acquire) });
         }
         mapped
     }
@@ -411,6 +433,8 @@ impl AddressSpace {
         let mapped = self.map_step(virt, pages, MapFlags::RW, limit, &mut promise, None, true);
         if mapped.is_err() {
             self.to_lend.fetch_sub(pages, Ordering::AcqRel);
+        } else if self.lends.load(Ordering::Acquire) {
+            given_back::kept(pages);
         }
         mapped
     }
@@ -767,6 +791,7 @@ impl AddressSpace {
                 crate::arch::smp::tlb_shootdown(start, n);
                 let lent = if self.account == Account::Apps { 0 } else { phys[..count].iter().filter(|p| frame::is_for_apps(**p)).count() };
                 self.to_lend.fetch_sub(lent as u64, Ordering::AcqRel);
+                let kept = if self.lends.load(Ordering::Acquire) { lent as u64 } else { 0 };
                 self.pages.fetch_sub((count - lent) as u64, Ordering::Relaxed);
                 for &p in &phys[..count] {
                     // SAFETY: the page was given to the tables in `map`
@@ -774,6 +799,7 @@ impl AddressSpace {
                     // its TLB any more (shootdown above).
                     unsafe { frame::free_raw(p, 0) };
                 }
+                given_back::gave_back(kept);
             }
             crate::testhook::pause(crate::testhook::Point::UnmapBeforeReap);
             for o in emptied.iter_mut().filter_map(Option::take) {
@@ -964,7 +990,8 @@ impl AddressSpace {
         let mut t = self.tables.lock();
         let mut shared = self.shared.lock();
         let known = shared.iter().position(|(o, _)| TryArc::ptr_eq(o, obj));
-        if known.is_none() && (shared.len() == MAX_SHARED_OBJECTS || shared.try_reserve(1).is_err()) {
+        let most = if self.account == Account::Trusted { MOST_TRUSTED } else { MAX_SHARED_OBJECTS };
+        if known.is_none() && (shared.len() >= most || shared.try_reserve(1).is_err()) {
             return Err(MapObjectError::NoMemory);
         }
         let after = self.pages.load(Ordering::Relaxed)
@@ -1205,6 +1232,9 @@ impl Drop for AddressSpace {
         // någon kärna roten i CR3 är det en bugg: tabellerna får inte frigöras.
         if self.active.load(Ordering::Acquire) != 0 {
             crate::panic::bug(crate::panic::Bug::AddressSpaceActive);
+        }
+        if *self.lends.get_mut() {
+            given_back::gave_back(*self.to_lend.get_mut());
         }
         // `UserTables::drop` lämnar tillbaka sidor, tabeller och rot.
         // The objects still mapped forget this space (their records would

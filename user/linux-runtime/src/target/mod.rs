@@ -39,9 +39,8 @@ use toren_linux::{
 libtoren::entry!(run);
 
 // Offsets in the mapping window.
-const HEAP: u64 = 0x1000_0000;
-/// The runtime's stacks, one for each thread (`threads.rs`).
-const STACK: u64 = 0x2000_0000;
+/// As much of it as the runtime needs (`heap.rs`). With a million mappings in the program that is about 200 MiB.
+const HEAP: Range<u64> = 0x1000_0000..0x3000_0000;
 const PROGRAM: u64 = 0x3000_0000;
 const INPUT: u64 = 0x3800_0000;
 /// In the service: the two rings with the sound (`sound.rs`).
@@ -58,10 +57,12 @@ const SOCKET_STATES: u64 = 0x39c0_0000;
 const FONT: u64 = 0x3a00_0000;
 /// The programs of the app's own X server, while it is prepared.
 const X_SERVER: u64 = 0x3b00_0000;
+/// The runtime's stacks, one for each thread (`threads.rs`).
+const STACK: u64 = 0x4000_0000;
 /// In the service: the memory of windows (`ranges.rs`).
 const RANGES: u64 = 0x10_0000_0000;
 /// The part of the window that the program cannot use.
-const WINDOW: Range<u64> = 0..0x4000_0000;
+const WINDOW: Range<u64> = 0..0x6000_0000;
 
 /// The kernel puts the first stack and the startup page in parts of this size, with nothing else.
 const FIRST_PAGES: u64 = 2 << 20;
@@ -72,6 +73,8 @@ const STACK_SIZE: u64 = 256 << 10;
 const PROGRAM_STACK: u64 = 1 << 20;
 /// The end of the program's addresses is up to this many pages lower, at random.
 const RANDOM_PAGES: u64 = 1 << 28;
+/// How many processors a program that shows web pages is told of, on every machine (ADR-0068). It is a common number.
+const PROCESSORS_FOR_PAGES: u32 = 4;
 /// The first program's number.
 const PID: u32 = 100;
 const USER: u32 = 1000;
@@ -257,6 +260,10 @@ extern "C" fn begin(startup: u64) -> ! {
             let _ = files.create(root, b"tmp", Kind::Folder, 0o1777);
         }
     }
+    let mut id = [0; linux_image::input::NAME];
+    let id = input.app(&mut id).filter(|_| is_app);
+    // Windows programs are games and the like, and what they are is not written anywhere.
+    let shows_pages = is_app && !is_wine && app::shows_pages(&mut files, id);
     let threads = match Threads::new(PID) {
         Ok(threads) => threads,
         Err(e) => fail(&format!("no notification ({e:?})")),
@@ -288,22 +295,24 @@ extern "C" fn begin(startup: u64) -> ! {
         stack_size: PROGRAM_STACK,
         pid: PID,
         user: USER,
-        cpus: 1,
+        // ADR-0068: for a web page every machine has the same number of processors. The threads run on all that there are in either
+        // case. This is how many of them a program starts.
+        cpus: match shows_pages {
+            true => PROCESSORS_FOR_PAGES,
+            false => input.processors(),
+        },
         faults: true,
         hwcap: core::arch::x86_64::__cpuid(1).edx,
         clock,
         release: "5.15.0-toren",
-        // ADR-0068: an app (anything with more than one folder, which includes any app that can show
-        // web pages, not only a dedicated browser) is told a memory cap of 8 GiB, so every machine with
-        // at least that much looks alike to a page (same deviceMemory, /proc/meminfo, JS heap limit). An
-        // ordinary `linux` command keeps its real size. The cap only lowers the reported total, never
-        // raises it, so it can starve no program; free and available stay real.
-        memory_cap: if is_app { Some(8 << 30) } else { None },
+        // ADR-0068: an app that shows web pages is told a memory cap of 8 GiB, so every machine with at
+        // least that much looks alike to a page (same deviceMemory, /proc/meminfo, JS heap limit). Others
+        // are told the real size, by which games choose their settings. The cap only lowers the reported
+        // total, never raises it, so it can starve no program; free and available stay real.
+        memory_cap: shows_pages.then_some(8 << 30),
     };
     // Where the name of the window server is.
     const RUNTIME_FOLDER: &[u8] = b"XDG_RUNTIME_DIR=/run";
-    let mut id = [0; linux_image::input::NAME];
-    let id = input.app(&mut id).filter(|_| is_app);
     let id = id.map(|id| [app::ID, id].concat());
     let window_server = [b"WAYLAND_DISPLAY=", WINDOW_SERVER].concat();
     let mut env: Vec<&[u8]> = match is_app {

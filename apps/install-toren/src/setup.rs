@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! What the person has answered so far, and what follows from it. Nothing is written before the last page.
 
+use crate::MANAGES;
 use crate::devices::{Device, devices};
 use crate::field::{Field, Fields, WORDS};
 use crate::ids;
@@ -105,6 +106,8 @@ pub enum Way {
     Whole,
     /// Only the last write of an installation that was cut off is missing.
     Finish,
+    /// Toren gets none: the partitions are changed, and nothing is installed.
+    Disk,
 }
 
 /// What is asked about one item of the table.
@@ -144,9 +147,12 @@ pub enum Msg {
     Format(Format),
     Apply,
     Cancel,
+    /// Not to be allowed behind Ctrl+Alt+Del after all.
+    NotNow,
     Delete,
     Empty,
     UndoAll,
+    Repair,
     Encrypted(bool),
     Suggest,
     Weak,
@@ -303,16 +309,38 @@ impl<S: System> Setup<S> {
                 };
                 self.state = state;
                 match page {
-                    Some(page) => self.page = page,
+                    Some(page) => {
+                        // A window that is opened during it does not know the computer.
+                        if self.page == Page::Looks {
+                            self.ask(Asked::Computer, Request::Computer);
+                        }
+                        self.page = page;
+                    }
+                    // Nobody allowed it, or the person took it back.
+                    None if MANAGES && self.page == Page::Works => {
+                        self.go(Page::Check);
+                        self.trouble = Some(ids::NOT_ALLOWED);
+                    }
                     None if self.page == Page::Looks => {
                         self.ask(Asked::Computer, Request::Computer);
                     }
                     None => {}
                 }
             }
+            // An installation goes on, or has ended: its disk is not looked at.
+            Answer::Computer(computer)
+                if matches!(self.page, Page::Works | Page::Done | Page::Failed) =>
+            {
+                self.computer = computer;
+            }
             Answer::Computer(computer) => {
                 if computer.disks == 0 {
-                    self.trouble = Some(ids::NO_DISK);
+                    self.trouble = Some(match (computer.stick, computer.usb) {
+                        _ if MANAGES => ids::NO_DISK_HERE,
+                        (true, _) => ids::NO_DISK_STICK,
+                        (_, true) => ids::NO_DISK_USB,
+                        _ => ids::NO_DISK,
+                    });
                     self.page = Page::NoWay;
                 }
                 self.computer = computer;
@@ -346,6 +374,7 @@ impl<S: System> Setup<S> {
                     Refusal::Random => ids::REFUSED_RANDOM,
                     Refusal::Disk => ids::REFUSED_DISK,
                     Refusal::Image => ids::REFUSED_IMAGE,
+                    Refusal::Runs => ids::RUNS_FROM,
                     Refusal::Order | Refusal::None => ids::REFUSED_ORDER,
                 });
                 self.fields.clear(Field::Code);
@@ -374,7 +403,12 @@ impl<S: System> Setup<S> {
                 Asked::State if self.page == Page::Works => {
                     self.silent += 1;
                     if self.silent == SILENT {
-                        self.state.why = "the installer has ended".into();
+                        self.state.why = if MANAGES {
+                            "the program that changes disks has ended"
+                        } else {
+                            "the installer has ended"
+                        }
+                        .into();
                         self.page = Page::Failed;
                     }
                 }
@@ -389,7 +423,10 @@ impl<S: System> Setup<S> {
                     self.look_at_the_next_disk();
                 }
                 _ => {
-                    self.trouble = Some(ids::NO_ANSWER);
+                    self.trouble = Some(match MANAGES {
+                        true => ids::NO_ANSWER_HERE,
+                        false => ids::NO_ANSWER,
+                    });
                     self.page = Page::NoWay;
                 }
             },
@@ -399,6 +436,11 @@ impl<S: System> Setup<S> {
     fn look_at_the_next_disk(&mut self) {
         if self.disks.len() < usize::from(self.computer.disks) {
             self.ask(Asked::Disk, Request::Disk(self.disks.len() as u8));
+        } else if MANAGES {
+            if self.page == Page::Looks {
+                self.go(Page::Table);
+                self.choose_disk(self.disk.min(self.disks.len().saturating_sub(1)));
+            }
         } else if self.page == Page::Looks {
             self.page = Page::Place;
             self.typed = Some(Field::City);
@@ -415,7 +457,7 @@ impl<S: System> Setup<S> {
         self.disks.clear();
         self.plan = None;
         self.way = None;
-        self.go(Page::Disk);
+        self.go(if MANAGES { Page::Looks } else { Page::Disk });
         // A window that was opened during an installation has not asked before.
         self.ask(Asked::Computer, Request::Computer);
     }
@@ -423,7 +465,10 @@ impl<S: System> Setup<S> {
     /// Nothing secret is kept longer than it is of use.
     fn forget(&mut self) {
         self.secrets = None;
-        self.network.forget();
+        // The network is for the Toren that may still be installed.
+        if !self.only_disk() {
+            self.network.forget();
+        }
         let words = (0..WORDS).map(Field::Word);
         for field in words.chain([Field::Password, Field::Again, Field::Code, Field::Wifi]) {
             self.fields.clear(field);
@@ -517,11 +562,16 @@ impl<S: System> Setup<S> {
 
     fn choose_disk(&mut self, at: usize) {
         self.disk = at;
-        self.plan = self.chosen().cloned().map(Plan::new);
+        let plan = if MANAGES { Plan::asked } else { Plan::new };
+        self.plan = self.chosen().cloned().map(plan);
         let is_open = |way: &Way| self.closed(*way).is_none();
         // What takes nothing away is chosen at once, and nothing that does.
         let mut ways = [Way::Finish, Way::Beside].into_iter();
-        self.way = ways.find(is_open);
+        self.way = if MANAGES {
+            Some(Way::Disk)
+        } else {
+            ways.find(is_open)
+        };
         self.begin_way();
     }
 
@@ -539,6 +589,8 @@ impl<S: System> Setup<S> {
             Way::Own if disk.size() < TOREN_MIN => Some(ids::CLOSED_SMALL),
             Way::Own if disk.room == Room::Damaged => Some(ids::CLOSED_DAMAGED),
             Way::Own => None,
+            // There it can be repaired.
+            Way::Disk => (disk.room == Room::Damaged && !MANAGES).then_some(ids::CLOSED_DAMAGED),
             Way::Finish => (disk.room != Room::CutOff).then_some(ids::CLOSED_NOT_CUT_OFF),
             Way::Beside => match disk.room {
                 Room::Free if disk.editable => None,
@@ -547,6 +599,7 @@ impl<S: System> Setup<S> {
                 Room::Damaged => Some(ids::CLOSED_DAMAGED),
                 Room::Installed => Some(ids::CLOSED_INSTALLED),
                 Room::Full => Some(ids::CLOSED_FULL),
+                Room::Small if disk.windows => Some(ids::CLOSED_NO_SPACE_WINDOWS),
                 Room::Small => Some(ids::CLOSED_NO_SPACE),
                 Room::CutOff => Some(ids::CLOSED_CUT_OFF),
             },
@@ -571,7 +624,7 @@ impl<S: System> Setup<S> {
         let mut empty = plan.clone();
         match self.way {
             Some(Way::Beside) => empty.undo_all(),
-            _ => empty.empty(),
+            _ => empty.empty().unwrap_or_default(),
         }
         empty.largest().map_or(0, |area| empty.disk.bytes(area))
     }
@@ -586,7 +639,8 @@ impl<S: System> Setup<S> {
         let most = self.most();
         let Some(plan) = &mut self.plan else { return };
         if whole {
-            plan.empty();
+            // Nothing runs from a disk in the boot that installs.
+            plan.empty().unwrap_or_default();
         } else {
             plan.undo_all();
         }
@@ -682,6 +736,7 @@ impl<S: System> Setup<S> {
             Refused::Item => ids::NOT_THIS_ONE,
             Refused::Small => ids::SIZE_TOO_SMALL,
             Refused::Many => ids::TOO_MANY,
+            Refused::Runs => ids::RUNS_FROM,
         });
         if self.trouble.is_none() {
             self.act = None;
@@ -714,14 +769,28 @@ impl<S: System> Setup<S> {
         let again = self.fields.get(Field::Again);
         match self.page {
             Page::Disk if self.way.is_none() => Some(ids::CHOOSE_WAY),
-            Page::Table if self.act.is_none() && self.toren().is_none() => Some(ids::CHOOSE_TOREN),
+            Page::Table if self.act.is_some() => None,
+            Page::Table if self.only_disk() => {
+                let is_changed = self.plan.as_ref().is_some_and(Plan::changed);
+                (!is_changed).then_some(ids::CHOOSE_CHANGE)
+            }
+            Page::Table if self.toren().is_none() => Some(ids::CHOOSE_TOREN),
             Page::Password if !self.encrypted => None,
             Page::Password if password.is_empty() => Some(ids::PASSWORD_EMPTY),
             Page::Password if password != again => Some(ids::PASSWORD_DIFFERS),
             Page::Password if self.password_is_weak() && !self.weak => Some(ids::PASSWORD_WEAK),
             Page::Repeat if !(0..WORDS).all(|at| self.word_is_right(at)) => Some(ids::WORDS_WRONG),
-            Page::Check if !self.code_is_right() => Some(ids::CODE_MISSING),
+            // The desktop asks for it, where no program can see it.
+            Page::Check if !MANAGES && !self.code_is_right() => Some(ids::CODE_MISSING),
             _ => None,
+        }
+    }
+
+    /// The partitions are changed, and Toren is not installed. When it is under way the installer knows: the window can be a new one.
+    pub fn only_disk(&self) -> bool {
+        match self.page {
+            Page::Works | Page::Done | Page::Failed => self.state.only_disk,
+            _ => self.way == Some(Way::Disk),
         }
     }
 
@@ -743,7 +812,7 @@ impl<S: System> Setup<S> {
             Page::Place => self.disks.len() == usize::from(self.computer.disks),
             Page::Disk => self.disks.len() == usize::from(self.computer.disks),
             Page::Size => self.toren().is_some() && self.trouble.is_none(),
-            Page::Table => self.act.is_none(),
+            Page::Table => self.act.is_none() && !(MANAGES && self.disks.is_empty()),
             Page::Password => !self.encrypted || self.secrets.is_some(),
             Page::Check => self.asked.is_none(),
             Page::Network | Page::Devices | Page::Programs | Page::Words | Page::Repeat => true,
@@ -763,7 +832,7 @@ impl<S: System> Setup<S> {
             Page::Size => Some(Field::Size),
             Page::Password if self.encrypted => Some(Field::Password),
             Page::Repeat => Some(Field::Word(0)),
-            Page::Check => Some(Field::Code),
+            Page::Check if !MANAGES => Some(Field::Code),
             _ => None,
         };
     }
@@ -783,6 +852,15 @@ impl<S: System> Setup<S> {
                 Page::Disk,
                 Page::Check,
             ],
+            _ if MANAGES => &[Page::Table, Page::Check],
+            _ if self.only_disk() => &[
+                Page::Place,
+                Page::Network,
+                Page::Devices,
+                Page::Disk,
+                Page::Table,
+                Page::Check,
+            ],
             (_, true) => &[
                 Page::Place,
                 Page::Network,
@@ -795,7 +873,7 @@ impl<S: System> Setup<S> {
                 Page::Repeat,
                 Page::Check,
             ],
-            _ => &[
+            (_, false) => &[
                 Page::Place,
                 Page::Network,
                 Page::Devices,
@@ -857,10 +935,9 @@ impl<S: System> Setup<S> {
             self.ask(Asked::Begin, Request::Finish { disk, code });
             return;
         }
-        let Some((plan, area)) = self.plan.as_ref().zip(self.toren()) else {
-            return;
-        };
-        let password = self.encrypted.then(|| {
+        let Some(plan) = &self.plan else { return };
+        let area = self.toren();
+        let password = (self.encrypted && area.is_some()).then(|| {
             let typed = self.fields.get(Field::Password);
             let mut password = Zeroizing::new(String::with_capacity(typed.len()));
             password.push_str(typed);
@@ -971,7 +1048,11 @@ impl<S: System> App for Setup<S> {
     type Message = Msg;
 
     fn title(&self) -> Text {
-        Text::id(ids::SETUP_TITLE)
+        Text::id(if MANAGES {
+            ids::DISKS_TITLE
+        } else {
+            ids::SETUP_TITLE
+        })
     }
 
     fn window(&self) -> WindowSpec {
@@ -1090,6 +1171,7 @@ impl<S: System> App for Setup<S> {
                 self.typed = None;
                 self.trouble = None;
             }
+            Msg::NotNow => self.ask(Asked::State, Request::Cancel),
             Msg::Delete => {
                 if let (Some(item), Some(plan)) = (self.chosen_item(), &mut self.plan) {
                     let done = plan.delete(item.area);
@@ -1098,9 +1180,15 @@ impl<S: System> App for Setup<S> {
             }
             Msg::Empty => {
                 if let Some(plan) = &mut self.plan {
-                    plan.empty();
+                    let done = plan.empty();
+                    self.after_change(done);
                 }
-                self.after_change(Ok(()));
+            }
+            Msg::Repair => {
+                if let Some(plan) = &mut self.plan {
+                    let done = plan.repair();
+                    self.after_change(done);
+                }
             }
             Msg::UndoAll => {
                 if let Some(plan) = &mut self.plan {

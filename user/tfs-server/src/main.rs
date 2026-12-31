@@ -91,8 +91,9 @@ mod target {
     use crate::block::BlockClient;
     use crate::protocol::{
         self, ERR_MALFORMED, FAILURE, SHARED_BYTES, TREE_COUNTS, TREE_DOOR, TREE_MAP, TREE_PAGES,
-        TREE_READ, TREE_READ_SHARED,
+        TREE_READ, TREE_READ_SHARED, TREE_WRITE, TREE_WRITE_SHARED,
     };
+    use crate::service::kept::Look;
     use crate::service::{
         CHUNK_LOG2, DiskKind, POOL_BLOCKS, Service, classify, objects::Answer, parse_unlock,
         sealed, shipped::Asset, trees::MAX_TREES, unlock_code, unlock_limits,
@@ -102,7 +103,7 @@ mod target {
     use alloc::boxed::Box;
     use alloc::vec::Vec;
     use core::cell::UnsafeCell;
-    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
     use libtoren::{
         Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, RandomQuality,
         clock_get, debug_write, exit, file_time_ns, random_fill,
@@ -146,9 +147,28 @@ mod target {
     static SECRETS: AtomicU32 = AtomicU32::new(0);
     /// The `tfs-apps` endpoint (0: none).
     static APPS: AtomicU32 = AtomicU32::new(0);
-    /// Raised for the trees' thread: bit `i` when tree `i` has a request or lost its client, and bit
-    /// `MAX_TREES + i` when one came through its doors (0: there is no such thread).
+    /// Raised for the trees' thread: [`bit_of`] a tree when it has a request or lost its client, or one came through its doors (0:
+    /// there is no such thread).
     static TREES: AtomicU32 = AtomicU32::new(0);
+    /// Above the number of every tree there is. Changed under the lock.
+    static TREES_END: AtomicUsize = AtomicUsize::new(0);
+    /// So many bits there are for trees, and as many for their doors. Trees whose numbers differ by a multiple of this share theirs. A new
+    /// one takes the lowest free number, so none do while there are no more than this.
+    const TREE_BITS: usize = 30;
+    /// Raised by the kernel when a program waits for memory that is kept here.
+    const MEMORY: u64 = 1 << 61;
+    const _: () = assert!(MEMORY >= 1 << (2 * TREE_BITS));
+
+    /// The number of the bit in [`TREES`] for a tree, or for its doors.
+    fn bit_of(id: usize, doors: bool) -> usize {
+        id % TREE_BITS + if doors { TREE_BITS } else { 0 }
+    }
+
+    /// The trees that one of the bits in `ready` can be for.
+    fn trees_of(ready: u64, doors: bool) -> impl Iterator<Item = usize> {
+        let all = 0..TREES_END.load(Ordering::Acquire);
+        all.filter(move |id| ready & (1 << bit_of(*id, doors)) != 0)
+    }
     /// Argon2id memory this program may use, in KiB (`argon2-kib=` argument; 0: none).
     static ARGON2_KIB: AtomicU32 = AtomicU32::new(0);
 
@@ -225,12 +245,13 @@ mod target {
     static POOL: Shared = Shared(UnsafeCell::new(Pool {
         service: None,
         locked: None,
-        trees: [const { None }; MAX_TREES],
-        doors: [const { None }; MAX_TREES],
+        trees: NO_TREES,
+        doors: NO_TREES,
     }));
+    const NO_TREES: [Option<OwnedHandle>; MAX_TREES] = [const { None }; MAX_TREES];
 
     /// The bit in [`TREES`] that says that files are to be removed.
-    const TO_REMOVE: u64 = 1 << (2 * MAX_TREES);
+    const TO_REMOVE: u64 = 1 << (2 * TREE_BITS);
     /// The kernel's bit there: the shell or the desktop has run for a while (`FILES_WORK` in kernel/src/fs.rs).
     const WORKS: u64 = 1 << 63;
     const _: () = assert!(TO_REMOVE < WORKS);
@@ -424,15 +445,15 @@ mod target {
                     Pool {
                         service: Some(*service),
                         locked: None,
-                        trees: Default::default(),
-                        doors: Default::default(),
+                        trees: NO_TREES,
+                        doors: NO_TREES,
                     }
                 }
                 Some(Opened::Locked(device)) => Pool {
                     service: None,
                     locked: Some(device),
-                    trees: Default::default(),
-                    doors: Default::default(),
+                    trees: NO_TREES,
+                    doors: NO_TREES,
                 },
                 None => {
                     let _ = debug_write("tfs-server: FAIL could not create the RAM pool\n");
@@ -682,10 +703,11 @@ mod target {
     ) -> Result<(usize, Option<OwnedHandle>), Error> {
         let root = Endpoint::create()?;
         let receiver = root.handle().derive(libtoren::rights::RECEIVE, 0)?;
-        let sender = root
-            .handle()
-            .derive(libtoren::rights::SEND, libtoren::flags::TRANSFERABLE)?;
-        // Only the client can send now, so the endpoint tells when it is gone.
+        let sender = root.handle().derive(
+            libtoren::rights::SEND | libtoren::rights::GRANT,
+            libtoren::flags::TRANSFERABLE,
+        )?;
+        // `GRANT`: `TREE_WRITE_SHARED` carries memory. Only the client can send now, so the endpoint tells when it is gone.
         drop(root);
         with_pool(|pool| {
             let refuse = |out: &mut [u8], code| Ok((failure(out, code).1, None));
@@ -717,11 +739,14 @@ mod target {
                 Ok(node) => node,
                 Err(code) => return refuse(out, code),
             };
-            if let Err(e) = Endpoint(receiver.handle()).bind(Some((Notification(wake), 1 << id))) {
+            if let Err(e) =
+                Endpoint(receiver.handle()).bind(Some((Notification(wake), 1 << bit_of(id, false))))
+            {
                 service.close_tree(id);
                 return Err(e);
             }
             pool.trees[id] = Some(receiver);
+            TREES_END.fetch_max(id + 1, Ordering::AcqRel);
             *answer = node.to_le_bytes();
             Ok((8, Some(sender)))
         })?
@@ -738,7 +763,7 @@ mod target {
         // come: without a receiver, their calls fail.
         let _ = with_pool(|pool| {
             TREES.store(0, Ordering::Release);
-            (pool.trees, pool.doors) = Default::default();
+            (pool.trees, pool.doors) = (NO_TREES, NO_TREES);
             if let Some(service) = &mut pool.service {
                 (0..MAX_TREES).for_each(|id| service.close_tree(id));
             }
@@ -765,11 +790,11 @@ mod target {
                 Err(Error::TimedOut) => 0,
                 Err(e) => return Err(e),
             };
-            for id in (0..MAX_TREES).filter(|id| ready & (1 << id) != 0) {
+            for id in trees_of(ready, false) {
                 serve_tree(id, false, &mut request, &mut reply, &mut buffers)?;
             }
             // After the clients, who say what the doors lead to.
-            for id in (0..MAX_TREES).filter(|id| ready & (1 << (MAX_TREES + id)) != 0) {
+            for id in trees_of(ready, true) {
                 serve_tree(id, true, &mut request, &mut reply, &mut buffers)?;
             }
             let now = clock_get()?;
@@ -808,12 +833,18 @@ mod target {
                 remove_at = more.then(|| end.saturating_add(end.saturating_sub(now)));
             }
             // The pages of files that are kept to lend are memory that programs may need.
-            if look_at.is_none_or(|at| now >= at) {
-                let keeps = with_pool(|pool| {
+            if ready & MEMORY != 0 || look_at.is_none_or(|at| now >= at) {
+                let look = with_pool(|pool| {
                     let service = pool.service.as_mut();
-                    service.is_some_and(|s| s.keeps_parts(crate::shared::has_room))
+                    service.map_or(Look::Never, |s| {
+                        s.keeps_parts(|| crate::shared::has_room(wake.0, MEMORY))
+                    })
                 })?;
-                look_at = keeps.then(|| now.saturating_add(LOOK_AFTER_NS));
+                look_at = match look {
+                    Look::Never => None,
+                    Look::Later => Some(now.saturating_add(LOOK_AFTER_NS)),
+                    Look::Now => Some(now),
+                };
             }
         }
     }
@@ -845,24 +876,25 @@ mod target {
                         if let Some(service) = &mut pool.service {
                             service.close_tree(id);
                         }
-                        if pool.trees.iter().all(Option::is_none) {
+                        let last = pool.trees.iter().rposition(Option::is_some);
+                        TREES_END.store(last.map_or(0, |last| last + 1), Ordering::Release);
+                        if last.is_none() {
                             buffers.clear();
                         }
                     });
                 }
                 Err(e) => return Err(e),
             };
-            let mut has_caps = false;
-            for handle in message.caps() {
-                has_caps = true;
-                let _ = handle.close();
-            }
+            let mut caps = message.caps().map(OwnedHandle::from_received);
+            let sent = caps.next();
+            let has_more = caps.map(drop).count() > 0;
             let capacity = token.capacity().max(HEADER_SIZE);
             let out = &mut reply[HEADER_SIZE..capacity];
             // A capability for the answer.
             let mut given = None;
             let allowed = match protocol::decode(message.bytes()) {
-                Ok(p) if !has_caps => {
+                // Only that one comes with a capability.
+                Ok(p) if !has_more && sent.is_some() == (p.op == TREE_WRITE_SHARED) => {
                     let door = if doors { Some(token.badge()?) } else { None };
                     with_pool(|pool| {
                         let service = pool.service.as_ref().ok_or(protocol::ERR_INTERNAL)?;
@@ -881,6 +913,9 @@ mod target {
                     let (op, len, object) = read_shared(id, p.payload, out, buffers)?;
                     given = object;
                     (op, len)
+                }
+                Ok(p) if p.op == TREE_WRITE_SHARED => {
+                    write_shared(id, p.payload, sent.as_ref(), out, buffers)?
                 }
                 Ok(p) if p.op == TREE_MAP => {
                     let (op, len, object) = map_part(id, p.payload, out)?;
@@ -915,8 +950,8 @@ mod target {
             }
         }
         // Look at this one again: the kernel raises the bit only for what comes from now on.
-        let bit = if doors { MAX_TREES + id } else { id };
-        Notification(Handle::from_raw(TREES.load(Ordering::Acquire))?).signal(1 << bit)
+        Notification(Handle::from_raw(TREES.load(Ordering::Acquire))?)
+            .signal(1 << bit_of(id, doors))
     }
 
     /// `TREE_DOOR`. All doors of a tree have one endpoint. The server keeps the right to send there, so it does
@@ -953,10 +988,11 @@ mod target {
         if endpoint.is_none() {
             let new = Endpoint::create()?;
             let wake = Notification(Handle::from_raw(TREES.load(Ordering::Acquire))?);
-            Endpoint(new.handle()).bind(Some((wake, 1 << (MAX_TREES + id))))?;
+            Endpoint(new.handle()).bind(Some((wake, 1 << bit_of(id, true))))?;
             *endpoint = Some(new);
         }
         let endpoint = endpoint.as_ref().ok_or(Error::InvalidArgument)?;
+        // Without `GRANT`, and so without `TREE_WRITE_SHARED`: whoever is locked in sends no capabilities.
         let (send, pass_on) = (libtoren::rights::SEND, libtoren::flags::TRANSFERABLE);
         Endpoint(endpoint.handle()).mint(send, pass_on, door)
     }
@@ -1102,6 +1138,37 @@ mod target {
         };
         *count = (done as u32).to_le_bytes();
         Ok((TREE_READ_SHARED, 4, Some(memory)))
+    }
+
+    /// `TREE_WRITE_SHARED`: written piece by piece, as it is read.
+    fn write_shared(
+        id: usize,
+        payload: &[u8],
+        memory: Option<&OwnedHandle>,
+        out: &mut [u8],
+        buffers: &mut Buffers,
+    ) -> Result<(u32, usize), Error> {
+        let (Some(node), Some(offset), Some(len), Some(memory), 20) = (
+            u64_at(payload, 0),
+            u64_at(payload, 8),
+            u32_at(payload, 16),
+            memory,
+            payload.len(),
+        ) else {
+            return Ok(failure(out, ERR_MALFORMED));
+        };
+        let Ok(bytes) = buffers.read_client(memory, len as usize) else {
+            return Ok(failure(out, ERR_MALFORMED));
+        };
+        // Others can use the pool between two pieces.
+        let write = |request: &[u8], out: &mut [u8]| tree_request(id, TREE_WRITE, request, out);
+        let (op, n) = crate::service::trees::write_pieces(node, offset, &bytes, out, write)?;
+        let op = if op == TREE_WRITE {
+            TREE_WRITE_SHARED
+        } else {
+            op
+        };
+        Ok((op, n))
     }
 
     /// Remove the grant `badge` whose capability never reached anyone.

@@ -740,6 +740,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "disk-manager"
+version = "0.1.0"
+dependencies = [
+ "fat-format",
+ "libtoren",
+ "linked_list_allocator",
+ "tfs",
+ "toren-ask",
+ "toren-setup",
+]
+
+[[package]]
 name = "displaydoc"
 version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1046,6 +1058,7 @@ dependencies = [
  "libtoren",
  "noto-sans-mono-bitmap",
  "skrifa",
+ "toren-ask",
  "toren-gui-proto",
  "toren-i18n",
  "toren-keymap",
@@ -2611,6 +2624,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2c9d3793400a45f954c52e73d068316d76b6f4e36977e3fcebb13a2721e80237"
 dependencies = [
  "crunchy",
+]
+
+[[package]]
+name = "toren-ask"
+version = "0.1.0"
+dependencies = [
+ "libtoren",
 ]
 
 [[package]]

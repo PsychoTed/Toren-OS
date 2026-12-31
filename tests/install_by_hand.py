@@ -12,12 +12,12 @@ third start more protection holds at once, and to take it back needs the passwor
 come with Toren (`make iso LINUX_APPS=...`), they have to be there too. Every boot ends with the
 shell's `shutdown`, so QEMU must end by itself. Exit status 0 if all is well.
 
-With `--usb` it is "Install Toren OS on a USB disk" (docs/INSTALLER.md): the ISO is on a USB stick, the
+With `--usb` it is "Install Toren OS on a USB disk (text)" (docs/INSTALLER.md): the ISO is on a USB stick, the
 disk and the keyboard are on the same USB controller, and there are three disks inside the computer, of
 which not one byte may change. Two USB disks must be refused. The installed Toren must find its files on
 the USB disk also when a disk inside has the same system and files, with the same identity.
 
-With `--stick` it is "Set up Toren OS on this stick": the same, but Toren is installed on the stick that has the
+With `--stick` it is "Set up Toren OS on this stick (text)": the same, but Toren is installed on the stick that has the
 ISO, and it is another USB disk that may not change.
 """
 import re
@@ -35,8 +35,8 @@ KEYS = {" ": "spc", "/": "slash", ".": "dot", "-": "minus"}
 PASSWORD = "test"
 SLOT_A = 3
 ENTRY = "Install Toren OS (text)"
-USB_ENTRY = "Install Toren OS on a USB disk"
-STICK_ENTRY = "Set up Toren OS on this stick"
+USB_ENTRY = "Install Toren OS on a USB disk (text)"
+STICK_ENTRY = "Set up Toren OS on this stick (text)"
 APPS = "/linux-apps.bundle"
 PROMPT = rb"toren:/> "  # What the drivers log may come right after it.
 START = time.monotonic()

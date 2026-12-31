@@ -34,6 +34,7 @@ skrifa = { version = "=0.50.0", default-features = false, features = ["std"] }
 
 [dependencies]
 libtoren = { path = "../libtoren" }
+toren-ask = { path = "../toren-ask" }
 toren-settings = { path = "../toren-settings" }
 toren-gui-proto = { path = "../../gui/proto" }
 toren-keymap = { path = "../../gui/keymap" }

@@ -313,7 +313,7 @@ pub enum Outcome {
     Started = 0,
     /// It runs since before. An app and its data are not made for two at a time.
     Running = 1,
-    /// As many run as can.
+    /// There is no memory for one more.
     Full = 2,
     /// It or what it needs is not there any more.
     NotInstalled = 3,

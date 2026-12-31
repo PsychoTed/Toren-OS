@@ -294,8 +294,9 @@ pub(super) struct Keyboard {
 }
 
 impl Keyboard {
-    /// `memory` is what the programs are told ([`Shell::memory_for_programs`]), which they can ask for at once.
-    pub(super) fn new(memory: [u64; 2]) -> Result<Keyboard, Error> {
+    /// `memory` is what the programs are told ([`Shell::memory_for_programs`]), which they can ask for at once, and `processors` how
+    /// many of them the machine has.
+    pub(super) fn new(memory: [u64; 2], processors: u32) -> Result<Keyboard, Error> {
         let object = mem_create(1)?;
         let mut keyboard = Keyboard {
             map: Mapping::object(object.handle(), INPUT_AT, true)?,
@@ -305,6 +306,7 @@ impl Keyboard {
             line: Line::EMPTY,
         };
         keyboard.set_memory(memory);
+        keyboard.parts().0.set_processors(processors);
         Ok(keyboard)
     }
 
@@ -749,7 +751,8 @@ impl Shell {
         }
         let name = programs.find(name).unwrap_or(name);
         self.out.flush();
-        let started = Keyboard::new(self.memory_for_programs())
+        let started = self
+            .new_keyboard()
             .map_err(Failed::Toren)
             .and_then(|k| Ok((self.start_linux(launcher, name, rest, reach, &k)?, k)));
         match started {
@@ -1048,7 +1051,7 @@ impl Shell {
             // It gives a copy to programs that share the memory of a pipe with the first one.
             shared("wake", wake.handle(), rights::SEND),
         ]);
-        grants.add(named().map(|(name, folder)| own(name, &folder.handle, rights::SEND)));
+        grants.add(named().map(|(name, folder)| own(name, &folder.handle, ask)));
         // The way to the desktop (ADR-0055), for the service alone, and only if there is one.
         grants.add(windows);
         // Its programs' sound goes through it alone, too.
@@ -1088,8 +1091,7 @@ impl Shell {
         ]);
         let console = self.out.console;
         grants.add(console.map(|console| shared("console", console, rights::WRITE)));
-        grants
-            .add(named().map(|(name, folder)| shared(name, folder.handle.handle(), rights::SEND)));
+        grants.add(named().map(|(name, folder)| shared(name, folder.handle.handle(), ask)));
         // For the runtime itself, while it prepares the start.
         let font = desktop.and_then(|desktop| desktop.font);
         grants.add(font.map(|handle| SpawnGrant {

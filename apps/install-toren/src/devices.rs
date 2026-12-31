@@ -126,7 +126,7 @@ pub fn devices(answer: &[u8], network: &Network) -> Vec<Device> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::function;
+    use crate::world::function;
 
     #[test]
     fn what_a_person_asks_about() {

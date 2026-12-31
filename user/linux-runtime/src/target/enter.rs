@@ -381,6 +381,7 @@ unsafe extern "C" fn copy_started(area: *mut Area) -> ! {
     // SAFETY: this is the only thread here, and the area is the one of the thread that it goes on for. As
     // in `program` and `started`.
     unsafe {
+        super::heap::free_in_copy();
         let ready = own_code()
             .ok_or(Error::NotSupported)
             .and_then(|(code, len)| {

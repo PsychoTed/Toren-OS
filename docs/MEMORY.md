@@ -190,7 +190,7 @@ isolation"). Both count against its memory quota.
   of an object it forgets its records (`MemObject::forget`), also in `Drop` (after moving the objects
   out of `shared`). Lock order `tables` → `shared` → an object's records, a leaf lock: the capability
   arena and notifications are never taken under it, and a node is closed only without a space's
-  locks. A space can map 1024 objects. `unmap_range` looks for the object of a page among all of them, with interrupts off,
+  locks. A space can map 1024 objects, and that of a program that Toren needs 4096. `unmap_range` looks for the object of a page among all of them, with interrupts off,
   so a batch ends after four such searches. Self-tests `mem_revoke`, `mem_stale_record`, `mem_parts`, `many_objects`; `elftest` checks it end to end.
 - **The screen as a memory object (ABI 0.9, `display.rs`):** `MemObject::device` covers the
   framebuffer's physical pages (not owned, never freed, charged to nobody) with cache mode
@@ -356,8 +356,10 @@ Linux runtime uses it to load a part of a file while other threads of the progra
 ([ADR-0066](adr/0066-linux-programs-share-the-file-pages-that-they-read.md)). The sharing is the one of the next section. Only how an owner is added is new.
 
 - **`AddressSpace::map_to_lend`** is `map_filled` with memory from `Account::Apps`, since only such pages can have several owners. In a
-  trusted program they are counted in `to_lend` and not in `pages`: at most `most_to_lend()`, and none while ordinary programs have less than `left_beside_lent()`
+  trusted program they are counted in `to_lend` and not in `pages`: at most `most_to_lend()`, and none while ordinary programs have less than `left_beside()`
   left. When a trusted program unmaps pages, the frame's byte says which count each belongs to (`frame::is_for_apps`).
+- **`given_back::wait_for`**: when an ordinary program is refused memory that is only lent, its call asks the lender by a notification and
+  tries again when the pages have come back. No lock is held meanwhile, and a trusted program never waits.
 - **`AddressSpace::lend`** makes a `MemObject` that is one more owner of each page. The lender's entry gets the bit `SHARED`, so that a later write there makes a copy
   too. The lender's table is locked meanwhile, and all CPUs forget the pages before it is given back, since another thread may have
   closed them for writing just now.

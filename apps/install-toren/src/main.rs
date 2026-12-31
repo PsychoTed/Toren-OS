@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! `install-toren`: the window that installs Toren (docs/INSTALLER.md, "The window"). It asks the person, draws what the disk
 //! will look like, and hands one order to the installer (`user/installer`), which alone reaches the disks.
+//!
+//! `apps/disks` is built of the same modules: it has the page with the partitions, and hands its order to `user/disk-manager`.
 #![cfg_attr(target_os = "none", no_std)]
 #![cfg_attr(target_os = "none", no_main)]
 
@@ -34,6 +36,13 @@ mod view;
 #[path = "../../../user/wifi-protocol.rs"]
 #[allow(dead_code)] // The panel of the desktop uses the rest.
 mod wifi;
+
+#[cfg(test)]
+mod world;
+
+/// This is the window that installs, not the one that changes disks in a running Toren.
+#[cfg(any(target_os = "none", test))]
+pub const MANAGES: bool = false;
 
 /// Message IDs from `i18n/en.ftl`.
 #[cfg(any(target_os = "none", test))]

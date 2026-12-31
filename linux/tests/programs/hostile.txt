@@ -1,8 +1,8 @@
 handler: 0
 -- taken over
 -- before
-has endpoint 0x40 1
 has endpoint 0x50 0
+has endpoint 0x50 1
 has notification 0xc0 1
 has notification 0xe0 1
 has notification 0xe0 1

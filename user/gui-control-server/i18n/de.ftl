@@ -90,6 +90,19 @@ trusted-protect-password = Das Passwort erlaubt es.
 trusted-protect-words = Die 24 Wörter erlauben es.
 trusted-protect-gone = Niemand fragt mehr. In Einstellungen neu beginnen.
 trusted-protect-failed = Das ging nicht. Nichts ist geändert.
+# The disk manager has a plan (ADR-0078): the title, which the code follows, and how each line begins.
+trusted-plan-disk = Datenträger ändern? Code:
+trusted-plan-which = Datenträger
+trusted-plan-empty = Alles wird gelöscht. Partitionen:
+trusted-plan-delete = Löschen
+trusted-plan-format = Löschen und formatieren
+trusted-plan-new = Neue Partition
+trusted-plan-repair = Partitionstabelle reparieren
+trusted-plan-hint = Nicht umkehrbar. Geben Sie den Code oben ein.
+trusted-plan-wrong = Das ist nicht der Code oben.
+trusted-plan-gone = Niemand fragt mehr. In Datenträger neu beginnen.
+trusted-plan-failed = Das ging nicht. Nichts ist geändert.
+trusted-plan-long = Zu viele Änderungen für den Bildschirm. Bitte weniger.
 
 # Theme preview (ADR-0043): the question, with the seconds left after it.
 trusted-trial-question = Dieses Aussehen behalten?
@@ -115,7 +128,7 @@ linux-app-slow = { $app } wird noch gestartet. Von einem langsamen Datenträger 
 linux-app-no-window = { $app } wurde beendet, ohne ein Fenster zu zeigen
 linux-app-running = { $app } läuft bereits
 linux-app-one-file = { $app } ist offen und nimmt keine weiteren Dateien an. Erst schließen, dann die Datei öffnen
-linux-app-full = { $app } kann nicht starten: Es laufen schon vier installierte Apps
+linux-app-full = { $app } kann nicht starten: Es ist zu wenig Speicher frei. Schließen Sie zuerst eine andere App
 linux-app-gone = { $app } ist nicht mehr installiert
 linux-app-failed = { $app } konnte nicht gestartet werden
 linux-file-not-opened = { $app } konnte nicht geöffnet werden

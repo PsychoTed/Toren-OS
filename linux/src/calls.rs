@@ -437,7 +437,7 @@ impl Process {
         u64::MAX >> 64u32.saturating_sub(self.config.cpus.clamp(1, 64))
     }
 
-    /// The program is told of one processor, so there is nothing to choose. The host decides which one it really is.
+    /// Nothing is chosen: the host decides on which processor a thread runs. A choice without any that the program knows of is refused.
     pub(crate) fn sched_setaffinity(
         &mut self,
         host: &mut impl Host,

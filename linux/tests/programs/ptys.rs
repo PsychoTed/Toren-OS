@@ -356,8 +356,16 @@ fn output() {
     );
     show("going", b"now");
     let mut total = 0;
-    while let n @ 1.. = write(program, &[b'x'; 1000]) {
-        total += n;
+    // Linux moves what was written to the screen's side a little later, which makes room again. So it is full when it stays full.
+    loop {
+        let before = total;
+        while let n @ 1.. = write(program, &[b'x'; 1000]) {
+            total += n;
+        }
+        if total == before {
+            break;
+        }
+        settle();
     }
     println!("full: {} {:x}", total >= 4096, poll(program, 0));
     let mut got = 0;

@@ -89,6 +89,19 @@ trusted-protect-password = Ditt lösenord tillåter det.
 trusted-protect-words = Dina 24 återställningsord tillåter det.
 trusted-protect-gone = Ingen frågar längre. Börja om i Inställningar.
 trusted-protect-failed = Det gick inte. Inget är ändrat.
+# The disk manager has a plan (ADR-0078): the title, which the code follows, and how each line begins.
+trusted-plan-disk = Ändra disken? Skriv
+trusted-plan-which = Disk
+trusted-plan-empty = Allt försvinner. Partitioner:
+trusted-plan-delete = Ta bort
+trusted-plan-format = Radera och formatera
+trusted-plan-new = Ny partition
+trusted-plan-repair = Reparera partitionstabellen
+trusted-plan-hint = Det går inte att ångra. Skriv koden ovan.
+trusted-plan-wrong = Det är inte koden ovan.
+trusted-plan-gone = Ingen frågar längre. Börja om från Diskar.
+trusted-plan-failed = Det gick inte. Inget är ändrat.
+trusted-plan-long = För många ändringar för skärmen. Ta färre åt gången.
 
 # Theme preview (ADR-0043): the question, with the seconds left after it.
 trusted-trial-question = Behålla utseendet?
@@ -114,7 +127,7 @@ linux-app-slow = { $app } startar fortfarande. Från en långsam disk kan det ta
 linux-app-no-window = { $app } avslutades utan att visa något fönster
 linux-app-running = { $app } är redan igång
 linux-app-one-file = { $app } är öppet och tar inte emot fler filer. Stäng det först och öppna sedan filen
-linux-app-full = { $app } kan inte starta: fyra installerade appar är redan igång
+linux-app-full = { $app } kan inte starta: det finns för lite ledigt minne. Stäng en annan app först
 linux-app-gone = { $app } är inte installerad längre
 linux-app-failed = { $app } gick inte att starta
 linux-file-not-opened = { $app } kunde inte öppnas
