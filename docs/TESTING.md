@@ -443,8 +443,8 @@ removes it, and a second build of the same commit writes over it. The files that
 ## Checked arithmetic (`make kernel-lint`)
 
 The kernel modules where system calls arrive (`syscall.rs`, `arch/x86_64/user.rs`, `sysinfo.rs`,
-`launcher.rs`, `terminal.rs`, `input.rs`, `ipc.rs`, `spawn.rs`, `elf.rs` and the ring index in `ring.rs`) deny clippy's
-`arithmetic_side_effects` (DOS-229). Plain arithmetic that could overflow does not pass CI there: values
+`launcher.rs`, `terminal.rs`, `input.rs`, `ipc.rs`, `spawn.rs`, `elf.rs`, `process.rs`, `cap.rs` and the ring index in `ring.rs`) deny clippy's
+`arithmetic_side_effects` (DOS-229). `mm/addrspace.rs` does not: it counts pages in ranges that `page_range` and `user_range_end` checked first. Plain arithmetic that could overflow does not pass CI there: values
 from user space use `checked_*` and return an error, intended wrapping is written `wrapping_*`, and an
 exception is an `#[expect]` with its reason. `make kernel-lint` runs clippy on all three kernels and the
 aarch64 kernel; unused code and values fail too, because in a self-test that can be a check
