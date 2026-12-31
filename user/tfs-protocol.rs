@@ -428,7 +428,8 @@ pub const ERR_GRANTS_FULL: u32 = 19;
 pub const ERR_REPLACE_STATE: u32 = 20;
 /// `REPLACE_BEGIN`: larger than [`MAX_REPLACE`].
 pub const ERR_TOO_LARGE: u32 = 21;
-/// `REPLACE_BEGIN`: other saves hold the staging memory; try again.
+/// `REPLACE_BEGIN`: other saves hold the staging memory; try again. `TREE`: another client has the folder of the installed apps,
+/// or had it until now: that it is gone is heard a moment later.
 pub const ERR_BUSY: u32 = 22;
 /// The path or name is a symbolic link ([`KIND_LINK`]), which this op does not take.
 pub const ERR_IS_A_LINK: u32 = 23;
