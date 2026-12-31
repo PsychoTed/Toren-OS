@@ -277,8 +277,9 @@ fn a_program_that_does_not_read_fills_only_its_own_socket() {
 fn sockets_are_counted_together_and_given_back() {
     let mut w = World::new();
     let mut all = vec![];
-    for owner in [APP, HOME] {
-        for n in 0..PER_OWNER {
+    // The first program takes as many as one may have, and the second the rest.
+    for (owner, count) in [(APP, PER_OWNER), (HOME, SOCKETS - PER_OWNER)] {
+        for n in 0..count {
             let kind = if n % 2 == 0 { TCP } else { UDP };
             all.push(w.stack.open(kind, owner, [0; 2]).unwrap());
         }
