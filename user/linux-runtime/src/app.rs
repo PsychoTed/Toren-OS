@@ -5,8 +5,9 @@
 //! `/` is a folder of the app's own, for what can be made again. It is made here, each time the app starts, so that a
 //! newer runtime shows too.
 
+use alloc::vec;
 use alloc::vec::Vec;
-use linux_image::places::{APP, DOWNLOADS, HOME, LOG, RUNTIME, USER};
+use linux_image::places::{APP, DOWNLOADS, GRAPHICS, HOME, LOG, RUNTIME, USER};
 use toren_linux::{Files, HostError, Kind, Node};
 
 /// Settings of the whole system: here, and in the runtime.
@@ -70,6 +71,32 @@ pub const ENVIRONMENT: &[&[u8]] = &[
     b"GSETTINGS_BACKEND=memory",
     b"TERM=ansi",
 ];
+
+/// What [`ENVIRONMENT`] has instead, and what comes to it, for an app that draws with the graphics card: where the programs for
+/// that are (Mesa, in [`GRAPHICS`]), which say themselves that they are in the runtime. OpenGL goes over Vulkan (Zink), which is what the graphics guest
+/// understands. Mesa would take the processor instead if it was not told, and its thread of its own for showing windows ends the
+/// app now and then when a window closes.
+const WITH_CARD: [&[u8]; 9] = [
+    b"LD_LIBRARY_PATH=/app/lib:/graphics/lib",
+    b"__EGL_VENDOR_LIBRARY_FILENAMES=/graphics/glvnd/egl_vendor.d/50_mesa.json",
+    b"LIBGL_DRIVERS_PATH=/graphics/lib/dri",
+    b"GBM_BACKENDS_PATH=/graphics/lib/gbm",
+    b"DRIRC_CONFIGDIR=/graphics/share/drirc.d",
+    b"VK_DRIVER_FILES=/etc/host/graphics.json",
+    b"MESA_LOADER_DRIVER_OVERRIDE=zink",
+    b"VN_PERF=no_async_present",
+    // GTK chooses, and takes the card.
+    b"GSK_RENDERER=",
+];
+/// What Vulkan's own library reads about the driver, among Mesa's files (where `vulkan` beside `lib` is only a link) and for the app.
+const DRIVER: [&[u8]; 5] = [
+    GRAPHICS.as_bytes(),
+    b"lib",
+    b"vulkan",
+    b"icd.d",
+    b"virtio_icd.x86_64.json",
+];
+const OWN_DRIVER: &[u8] = b"graphics.json";
 
 /// Before the app's id. Scripts that start apps from Flathub ask for it, and some do not find the app's files without it.
 pub const ID: &[u8] = b"FLATPAK_ID=";
@@ -162,6 +189,53 @@ pub fn prepare(files: &mut impl Files, random: [u8; 16], has_users: bool) -> Res
     own_folders(files)?;
     downloads(files)?;
     users(files, has_users)
+}
+
+/// The environment of an app: `has_card`: [`GRAPHICS`] is there, and it was [prepared](prepare_card).
+pub fn environment(has_card: bool) -> Vec<&'static [u8]> {
+    let name = |line: &[u8]| line.split(|byte| *byte == b'=').next().map(<[u8]>::to_vec);
+    let mut env = Vec::from(ENVIRONMENT);
+    if has_card {
+        env.retain(|line| WITH_CARD.iter().all(|own| name(own) != name(line)));
+        env.extend(WITH_CARD.iter().filter(|line| !line.ends_with(b"=")));
+    }
+    env
+}
+
+/// Say where the driver for the graphics card is, at each start: a newer one can say something else.
+pub fn prepare_card(files: &mut impl Files) -> Result<(), HostError> {
+    let root = files.root();
+    let mut at = (root, 0);
+    for name in DRIVER {
+        let (node, about) = files.lookup(at.0, name)?;
+        at = (node, about.size);
+    }
+    let mut text = vec![0; usize::try_from(at.1.min(4096)).map_err(|_| HostError::Io)?];
+    let len = files.read_file(at.0, 0, &mut text)?;
+    text.truncate(len);
+    let text = driver_at(&text).ok_or(HostError::Io)?;
+    let etc = folder(files, root, SETTINGS, 0o755)?;
+    let host = folder(files, etc, FROM_COMPUTER.0, 0o755)?;
+    let own = match files.lookup(host, OWN_DRIVER) {
+        Ok((own, _)) => {
+            files.set_size(own, 0)?;
+            own
+        }
+        Err(_) => files.create(host, OWN_DRIVER, Kind::File, 0o644)?,
+    };
+    files.write_file(own, 0, &text).map(drop)
+}
+
+/// `about` with the driver's library in [`GRAPHICS`] instead of where it says that it is.
+fn driver_at(about: &[u8]) -> Option<Vec<u8>> {
+    const KEY: &str = "\"library_path\"";
+    let about = core::str::from_utf8(about).ok()?;
+    let (before, rest) = about.split_once(KEY)?;
+    let (between, rest) = rest.split_once('"')?;
+    let (path, after) = rest.split_once('"')?;
+    let name = path.rsplit('/').next()?;
+    let parts = [before, KEY, between, "\"/graphics/lib/", name, "\"", after];
+    Some(parts.concat().into_bytes())
 }
 
 /// The ways from the app's home to the user's folders. What the app has made there itself stays.
@@ -333,6 +407,53 @@ mod tests {
         assert_eq!(text(&mut files, etc, b"group"), GROUP);
         assert!(files.lookup(etc, b"new").is_ok());
         assert_eq!(files.list(etc).unwrap().len(), 7);
+    }
+
+    #[test]
+    fn an_app_with_the_card_finds_its_driver() {
+        let mut files = Tree::new(|| 0);
+        let root = files.root();
+        assert!(prepare_card(&mut files).is_err());
+        let mut at = root;
+        let [folders @ .., name] = DRIVER;
+        for name in folders {
+            at = files.create(at, name, Kind::Folder, 0o755).unwrap();
+        }
+        // As Mesa has it.
+        let theirs = "{\n    \"ICD\": {\n        \"api_version\": \"1.4.335\",\n        \"library_arch\": \"64\",\n        \"library_path\": \"/usr/lib/x86_64-linux-gnu/GL/default/lib/libvulkan_virtio.so\"\n    },\n    \"file_format_version\": \"1.0.1\"\n}";
+        let file = files.create(at, name, Kind::File, 0o644).unwrap();
+        files.write_file(file, 0, theirs.as_bytes()).unwrap();
+        let ours = theirs.replace("/usr/lib/x86_64-linux-gnu/GL/default/", "/graphics/");
+        for _ in 0..2 {
+            prepare_card(&mut files).unwrap();
+            let etc = files.lookup(root, SETTINGS).unwrap().0;
+            let host = files.lookup(etc, FROM_COMPUTER.0).unwrap().0;
+            assert_eq!(text(&mut files, host, OWN_DRIVER), ours.as_bytes());
+        }
+        assert_eq!(driver_at(b"{}"), None);
+        assert_eq!(driver_at(b"\"library_path\": \"x"), None);
+    }
+
+    #[test]
+    fn the_card_changes_the_environment() {
+        assert_eq!(environment(false), ENVIRONMENT);
+        let env = environment(true);
+        let of = |name: &[u8]| -> Vec<_> {
+            let own = env.iter().filter(|line| line.starts_with(name));
+            own.copied().collect()
+        };
+        assert_eq!(of(b"LD_LIBRARY_PATH="), [WITH_CARD[0]]);
+        assert!(of(b"GSK_RENDERER").is_empty());
+        assert_eq!(of(b"HOME="), [b"HOME=/home"]);
+        assert_eq!(env.len(), ENVIRONMENT.len() - 2 + WITH_CARD.len() - 1);
+        for line in WITH_CARD {
+            let place = line.split(|byte| *byte == b'=').nth(1).unwrap();
+            if place.starts_with(b"/graphics") {
+                assert_eq!(&place[1..][..GRAPHICS.len()], GRAPHICS.as_bytes());
+            }
+        }
+        let file = [FROM_COMPUTER.1, b"/", OWN_DRIVER].concat();
+        assert!(WITH_CARD.contains(&&[b"VK_DRIVER_FILES=", &file[..]].concat()[..]));
     }
 
     #[test]

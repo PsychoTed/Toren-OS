@@ -203,6 +203,7 @@ as the runtime follows it and the file service never does.
 |---|---|---|
 | `/app` | `/apps/linux/<id>/<version>/files` | only to read |
 | `/usr` | `/apps/runtimes/<id>/<branch>/<version>/files` | only to read |
+| `/graphics` | `/apps/runtimes/org.freedesktop.Platform.GL.default/<branch>/<version>/files` | only to read, and only for an app that [draws with the graphics card](#the-graphics-card) |
 | `/home` | `/user/apps/linux/<id>/data` | what the app keeps for the user; `apps remove` leaves it |
 | `/downloads`, and `/home/Downloads` is a link to it | `/user/Downloads/<name>` | only for an app that asks for Downloads (below) |
 | `/user`, and in `/home` links to its Documents, Music, Pictures, Videos and Desktop | `/user`, without the settings, the apps' data and the trash | only for an app that asks for all files, and closed until the user allows it |
@@ -358,8 +359,15 @@ Steam gets it so far ([Windows](#windows-wine)). Linux programs that know only X
 
 The library answers as a virtual graphics card (`virtio-gpu`) in `/dev/dri/renderD128`, with what Mesa's Vulkan driver for such cards (Venus) and `libdrm` look for in `/sys`. The
 memory of the card is ordinary shared memory, so a program maps it, sends it to another process and shows it as any other. What carries out the commands is the host's
-part. In Toren that is a graphics guest (see [DRIVER_VM.md](DRIVER_VM.md#how-a-programs-drawing-reaches-the-guest)), and only Proton gets the card. All others have no card, no `/dev/dri` and no
-`/sys`, and draw with the CPU. So does Proton where there is no graphics guest.
+part. In Toren that is a graphics guest (see [DRIVER_VM.md](DRIVER_VM.md#how-a-programs-drawing-reaches-the-guest)), and an app has the card if the user or
+Toren has chosen it (see [ADR-0071](adr/0071-graphics-sound-and-other-devices.md) section 5): Proton at first, and others that ask for it (`devices=dri` or `all`) when the user says so on the app's
+Permissions page. All others have no card, no `/dev/dri` and no `/sys`, and draw with the CPU. So does every app where there is no graphics guest.
+
+* The driver for the card is a part of Flathub's own runtimes (`org.freedesktop.Platform.GL.default`), and Proton has one of its own. Other apps get the one of their runtime, which the
+  app library fetches as an update of the app once it is to have the card. They share it, find it in `/graphics`, and it goes when no app is to have it any more.
+* OpenGL works too, through Mesa's Zink on top of Vulkan. Firefox draws its pages and WebGL so, and chooses it by itself (tried in QEMU with a driver that says that it is an RTX 2060; no
+  browser has been tried on a real card).
+* Video is still unpacked by the CPU: Venus has no way for that.
 
 * A process that has locked itself in, as Chromium's have, cannot use the card, not even one that it opened before.
 * There are no sync objects, and nothing to choose a picture for the screen with: `/dev/dri/card0` does not exist.

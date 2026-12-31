@@ -370,6 +370,6 @@ impl<G: Grants + Clone, F: Folders + Clone> App for AppList<G, F> {
     }
 
     fn window(&self) -> WindowSpec {
-        WindowSpec::new(720, 644).min(720, 600).uses_escape()
+        WindowSpec::new(720, 644).min(720, 644).uses_escape()
     }
 }

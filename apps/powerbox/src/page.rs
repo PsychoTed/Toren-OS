@@ -11,6 +11,7 @@
 //! all". Every change takes effect at once through revocation.
 //!
 //! An installed app (ADR-0065) has switches for the internet, the home network and sound too, for as much of that as it asks for.
+//! With one that can draw with the graphics card the user chooses whether Toren decides it, or always, or never.
 //! It gets files only when the user picks them, so there is no "Add folder..." for it.
 //!
 //! The work behind the buttons goes through [`Grants`], so the tests run
@@ -31,7 +32,7 @@ use toren_gui::app::{
     WindowSpec, button, checkbox, column, every, label, row,
 };
 use toren_gui_proto::PickRequest;
-use toren_gui_proto::installed::rights;
+use toren_gui_proto::installed::{WINDOWS, rights};
 use toren_gui_proto::powerbox::AppInfo;
 
 /// Launch grant bits from `app.conf` (docs/ABI.md, "Session launcher").
@@ -45,7 +46,7 @@ pub const GRANT_HOME: u32 = 1 << 31;
 /// Grants shown at once; the selection scrolls over the rest.
 const ROWS: usize = 6;
 /// Fewer when there are switches for more than files.
-const ROWS_INSTALLED: usize = 3;
+const ROWS_INSTALLED: usize = 2;
 /// How often the page looks for grants that came or went meanwhile (an
 /// app that exited, a pick in another window).
 const REFRESH: Duration = Duration::from_secs(1);
@@ -58,6 +59,8 @@ pub enum PageMsg {
     Write,
     /// One of the [`rights`], on or off.
     Right(u8),
+    /// Draw with the graphics card: always, never, or as Toren decides.
+    Graphics(Option<bool>),
     Select(usize),
     Move(isize),
     Remove,
@@ -202,11 +205,17 @@ impl<G: Grants, F: Folders + Clone> Page<G, F> {
             PageMsg::Write => self.grants.set_switches(&self.app, files_off, !write_off),
             PageMsg::Right(right) => {
                 if let Some([_, has]) = self.rights {
-                    let changed = self.grants.set_rights(&self.app, turned(has, right));
-                    if changed.is_err() {
-                        self.error = Some(ids::PAGE_ERROR_RIGHTS);
-                    }
-                    self.look();
+                    self.set_rights(turned(has, right));
+                }
+            }
+            PageMsg::Graphics(choice) => {
+                if let Some([_, has]) = self.rights {
+                    let said = match choice {
+                        Some(true) => rights::SAID_GRAPHICS | rights::GRAPHICS,
+                        Some(false) => rights::SAID_GRAPHICS,
+                        None => 0,
+                    };
+                    self.set_rights(has & !(rights::SAID_GRAPHICS | rights::GRAPHICS) | said);
                 }
             }
             PageMsg::Select(index) => self.selected = Some(index),
@@ -247,6 +256,13 @@ impl<G: Grants, F: Folders + Clone> Page<G, F> {
         Task::None
     }
 
+    fn set_rights(&mut self, has: u8) {
+        if self.grants.set_rights(&self.app, has).is_err() {
+            self.error = Some(ids::PAGE_ERROR_RIGHTS);
+        }
+        self.look();
+    }
+
     /// See what the app may do now. If nobody can tell, it is as it was.
     fn look(&mut self) {
         self.rights = self.grants.rights(&self.app).or(self.rights);
@@ -263,6 +279,38 @@ impl<G: Grants, F: Folders + Clone> Page<G, F> {
                 self.error = Some(ids::PAGE_ERROR_ADD);
             }
         }
+    }
+
+    /// Who decides whether the app draws with the graphics card, and what that means now.
+    fn graphics<'a>(&self, has: u8) -> [Element<'a, Msg>; 2] {
+        let draws = has & rights::GRAPHICS != 0;
+        let chosen = (has & rights::SAID_GRAPHICS != 0).then_some(draws);
+        let choice = |what, text, id| {
+            button(Text::id(text))
+                .on_press(Msg::Page(PageMsg::Graphics(what)))
+                .selected(chosen == what)
+                .id(id)
+        };
+        let now = match draws {
+            // Proton comes with what it needs for that.
+            true if self.app.starts_with(WINDOWS) => ids::PAGE_GRAPHICS_CARD,
+            true => ids::PAGE_GRAPHICS_FETCH,
+            false => ids::PAGE_GRAPHICS_PROCESSOR,
+        };
+        [
+            row(vec![
+                label(Text::id(ids::PAGE_GRAPHICS))
+                    .align(Align::Start)
+                    .fill(),
+                choice(None, ids::PAGE_GRAPHICS_AUTOMATIC, "graphics-automatic"),
+                choice(Some(true), ids::PAGE_GRAPHICS_ALWAYS, "graphics-always"),
+                choice(Some(false), ids::PAGE_GRAPHICS_NEVER, "graphics-never"),
+            ])
+            .spacing(4),
+            label(Text::id(now))
+                .align(Align::Start)
+                .color(Role::TextDim),
+        ]
     }
 
     fn row_text(row: &Row) -> Text {
@@ -366,6 +414,11 @@ impl<G: Grants, F: Folders + Clone> App for Page<G, F> {
                     .align(Align::Start)
                     .color(Role::TextDim),
             );
+        }
+        if let Some([asks, has]) = self.rights
+            && asks & rights::GRAPHICS != 0
+        {
+            items.extend(self.graphics(has));
         }
         if self.installed {
             items.push(
@@ -477,7 +530,7 @@ impl<G: Grants, F: Folders + Clone> App for Page<G, F> {
     }
 
     fn window(&self) -> WindowSpec {
-        WindowSpec::new(520, 600).min(400, 600).uses_escape()
+        WindowSpec::new(520, 644).min(400, 644).uses_escape()
     }
 }
 

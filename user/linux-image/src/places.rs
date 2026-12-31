@@ -9,10 +9,10 @@ use core::fmt::{self, Display, Formatter};
 
 /// The capabilities for the folders, in this order.
 pub const GRANTS: [&str; MOST] = [
-    "files", "files-1", "files-2", "files-3", "files-4", "files-5",
+    "files", "files-1", "files-2", "files-3", "files-4", "files-5", "files-6",
 ];
 /// The first one too. Every process of the command has a capability for each.
-pub const MOST: usize = 6;
+pub const MOST: usize = 7;
 
 /// Where an installed app sees its own files, its runtime and its data, which is the user's.
 pub const APP: &str = "app";
@@ -22,6 +22,8 @@ pub const HOME: &str = "home";
 pub const DOWNLOADS: &str = "downloads";
 /// All of the user's files, if the app can have them: closed as long as the user does not let it.
 pub const USER: &str = "user";
+/// The programs that draw with the graphics card (Mesa), if the app draws with it and has none of its own.
+pub const GRAPHICS: &str = "graphics";
 
 /// Where in the first folder is what an app wrote since its last start from the desktop, which shows nobody that text: a folder,
 /// one in it, and the file.

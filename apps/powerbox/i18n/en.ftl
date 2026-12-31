@@ -60,6 +60,15 @@ page-network = May reach other devices on your home network
 page-sound = May play sound
 page-all-files = May use all your files: see, change and delete them
 page-not-all = Never settings, saved passwords or what other apps keep.
+# Where the app's pictures are made. The middle ones are always and never the card.
+page-graphics = Draws with:
+page-graphics-automatic = Automatic
+page-graphics-always = Graphics card
+page-graphics-never = Processor
+page-graphics-card = From its next start it draws with the graphics card.
+# The same, for one that needs a part of its own for that, which the app library fetches as an update.
+page-graphics-fetch = It draws with the graphics card once the App library has updated it.
+page-graphics-processor = From its next start it draws with the processor.
 page-no-camera = Camera and microphone: Toren cannot use them yet.
 page-files = May ask to open and save files
 page-write = May change the files it opens, and folders
