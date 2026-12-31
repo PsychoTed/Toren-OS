@@ -3,9 +3,17 @@ name = "selector"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
-description = "Starts one of the two systems on a disk with Toren OS, under UEFI Secure Boot too"
+description = "Starts Toren OS from a disk with it, under UEFI Secure Boot too"
 license = "MIT OR Apache-2.0"
 publish = false
+
+[[bin]]
+name = "selector"
+path = "src/main.rs"
+
+[[bin]]
+name = "start-disk"
+path = "src/bin/start-disk.rs"
 
 [dependencies]
 uefi = { version = "0.42.0", default-features = false, features = ["panic_handler"] }

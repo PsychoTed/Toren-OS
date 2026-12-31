@@ -243,20 +243,34 @@ pub fn update(block: Handle, expected: &str, typed: &str) -> u32 {
     }
     say!("installer: updating Toren OS on {} ...\n", disk.name());
     let result = match plan {
-        Plan::Slot(at, menu) => write_trial(block, &images, at, menu, numbers.0).map_err(|why| {
+        Plan::Slot(at, menu) => write_trial(
+            block,
+            &images,
+            at,
+            menu.with_windows(disk.windows),
+            numbers.0,
+        )
+        .map_err(|why| {
             say!(
                 "installer: FAIL {why}. The version you had is still the one that starts. Your \
                  files were not touched.\n"
             )
         }),
-        Plan::Whole { slot, convert } => {
-            write_whole(block, &images, &found.settings, slot, convert, numbers).map_err(|why| {
-                say!(
-                    "installer: FAIL {why}. The disk may not start until `update` has been run \
+        Plan::Whole { slot, convert } => write_whole(
+            block,
+            &images,
+            &found.settings,
+            slot,
+            convert,
+            numbers,
+            disk.windows,
+        )
+        .map_err(|why| {
+            say!(
+                "installer: FAIL {why}. The disk may not start until `update` has been run \
                      again. Your files were not touched.\n"
-                )
-            })
-        }
+            )
+        }),
     };
     if result.is_err() {
         return 1;
@@ -404,6 +418,7 @@ fn write_whole(
     slot: Slot,
     convert: bool,
     (start, numbers): (u8, Numbers),
+    windows: bool,
 ) -> Result<(), &'static str> {
     say!("installer: 1/4 writing the new system\n");
     write::write_slot(block, slot, images, start)?;
@@ -420,6 +435,7 @@ fn write_whole(
             usual: slot,
             other,
             numbers,
+            windows,
         },
         settings,
     )?;
