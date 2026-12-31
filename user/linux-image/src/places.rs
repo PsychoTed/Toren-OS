@@ -22,7 +22,8 @@ pub const HOME: &str = "home";
 pub const DOWNLOADS: &str = "downloads";
 /// All of the user's files, if the app can have them: closed as long as the user does not let it.
 pub const USER: &str = "user";
-/// The programs that draw with the graphics card (Mesa), if the app draws with it and has none of its own.
+/// The programs that draw with the graphics card (Mesa), if the app draws with it and has none of its own. Wine always has them, and draws
+/// with the processor.
 pub const GRAPHICS: &str = "graphics";
 
 /// Where in the first folder is what an app wrote since its last start from the desktop, which shows nobody that text: a folder,

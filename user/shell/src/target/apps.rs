@@ -74,6 +74,8 @@ struct About {
     reads: bool,
     /// It has a driver for the graphics card among its own files.
     has_driver: bool,
+    /// It gets the driver also without the card: then that draws with the processor.
+    needs_driver: bool,
 }
 
 /// What an app asks for.
@@ -218,7 +220,7 @@ fn about(tfs: Handle, app: &str) -> Result<About, Failed> {
     let sound = about
         .list("Context", "sockets")
         .any(|what| what == "pulseaudio");
-    // Proton does not say so, and Wine alone draws what windows need without the card.
+    // Proton does not say so, and Wine alone draws without the card.
     let draws = is_proton
         || !is_wine
             && about
@@ -249,6 +251,7 @@ fn about(tfs: Handle, app: &str) -> Result<About, Failed> {
         reads: files == Some(true),
         wants_downloads: downloads::wants(about.list("Context", "filesystems")),
         has_driver: is_proton,
+        needs_driver: is_wine && !is_proton,
     })
 }
 
@@ -758,7 +761,10 @@ impl Shell {
         let mut driver_folder = None;
         // Without windows there is nothing to draw in.
         draws &= desktop.is_some() || self.windows.is_some();
-        if draws && !about.has_driver {
+        if about.needs_driver {
+            // The package service has it for Wine at once. Without it only programs that draw with OpenGL or Direct3D notice.
+            driver_folder = driver(tfs, about.runtime.as_str()).ok();
+        } else if draws && !about.has_driver {
             driver_folder = driver(tfs, about.runtime.as_str()).ok();
             draws = driver_folder.is_some();
             if !draws {

@@ -8,7 +8,7 @@
 
 ## Decision
 
-1. A program that uses Direct3D is run by **Proton** (GE-Proton, as Flathub has it). Every other one is run by Wine, as today.
+1. A program that uses Direct3D is run by **Proton** (GE-Proton, as Flathub has it). Every other one is run by Wine, as today. (*2026-12-31:* one that is run by Wine and draws with Direct3D or OpenGL after all draws too, with the CPU: Wine has Mesa as well.)
 2. Toren chooses by itself. The user can change it for each program, and that choice stays.
 3. Proton is fetched from Flathub the first time it is needed, after Toren has said how large it is. It is built so that it can come with
    the installer later, as Wine does. That waits for the licences (below).

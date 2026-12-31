@@ -72,7 +72,7 @@ DRIVER_VM_GUEST += $(shell sed -n 's/.* \(driver-vm-firmware\)$$/\1/p' tools/dri
 # The guest for sound (docs/SOUND.md). Those before driver-vm-6.18.70-9 have none.
 DRIVER_VM_GUEST += $(shell sed -n 's/.* \(driver-vm-sound-[a-z]*\)$$/\1/p' tools/driver-vm/image.txt)
 USER_WORKSPACE_PROGRAMS += vm-host
-# The apps that the installer puts on the disk, by their ids on Flathub (tools/app-bundle). They are about 480 MB, so CI leaves
+# The apps that the installer puts on the disk, by their ids on Flathub (tools/app-bundle). They are about 630 MB, so CI leaves
 # them out, and so does `make LINUX_APPS=`.
 LINUX_APPS ?= $(if $(CI),,org.winehq.Wine)
 LINUX_APPS_BUNDLE ?= vendor/linux-apps.bundle
