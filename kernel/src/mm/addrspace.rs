@@ -123,10 +123,10 @@ pub struct AddressSpace {
     to_lend: AtomicU64,
 }
 
-/// The pages that a trusted program may have to lend, beside its budget: an eighth of the machine's memory, and at most 256 MiB.
+/// The pages that a trusted program may have to lend, beside its budget: an eighth of the machine's memory, and at most 512 MiB.
 /// Nothing else comes out of this, so a fault elsewhere in the program still meets the budget.
 pub fn most_to_lend() -> u64 {
-    (frame::stats().0 / 8).min((256 << 20) / PAGE_SIZE)
+    (frame::stats().0 / 8).min((512 << 20) / PAGE_SIZE)
 }
 
 /// So much has to be left for ordinary programs when a trusted one asks for pages to lend: what it keeps is only a gain while there is
