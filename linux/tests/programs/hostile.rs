@@ -497,6 +497,8 @@ pub fn racing() {
     // A call a confined program gives up (see `given_up_calls`). Once it is given up every attempt returns
     // NOT_SUPPORTED (9), whatever capabilities the caller holds, so the check does not depend on them.
     const DROPPED: u64 = 55;
+    // `Kernel::find` goes down from the runtime's code to where it begins, and there can be a page without anything between its parts.
+    catch_faults();
     let kernel = Kernel::find();
 
     // Alone, giving up a call takes (0), and the call is then refused (9) on this CPU.
