@@ -38,6 +38,18 @@ Everything else (names, `stat`, pipes, memory files, `sendfile`, `recvmmsg`, `O_
 | `execve`, or locks the program in | Whoever takes capabilities away from the process first waits until no question is under way. The thread's answer is dropped or, if the program goes on, used: the question was allowed when it was asked. |
 | `fork` | The copy has no such thread. It wipes the jobs, and does not close their capabilities, which are numbers in the other process. |
 
+## Measured
+
+A film of 1080p from a server that sends at 1.25 times its bitrate, on the same ThinkPad, two starts each. The pictures that Firefox showed in the first 60 seconds:
+
+| Network card | without this | with it |
+|---|---|---|
+| driven by Toren itself (USB) | 1,009 and 997 | 1,339 and 1,294 |
+| driven in the driver machine | 1,274 (one start) | 1,218 (one start) |
+
+The lock of Firefox's main process was taken 50 % of the time instead of 69 %, and all threads together waited for it half as long. With the driver machine inside QEMU there is no
+gain: that machine is a virtual one inside another there, and takes the processor's time that is left.
+
 ## Tests
 
 - `linux/src`: the host of the unit tests does every such step later, and checks that the repeated call comes to the same one.
