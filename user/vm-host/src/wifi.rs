@@ -156,6 +156,24 @@ impl Wifi {
         }
     }
 
+    /// What would become of `REMEMBER` for the network `name`, before it is joined.
+    fn can_remember(&self, name: &[u8]) -> u8 {
+        let Some(store) = self.store else {
+            return wp::NOT_SAVED;
+        };
+        match store.prepare().and_then(|()| store.load()) {
+            Ok(known)
+                if known.networks().count() == wp::REMEMBERED_MAX
+                    && known.networks().all(|old| wp::name(old) != name) =>
+            {
+                wp::FULL
+            }
+            Ok(_) => possible(store),
+            Err(ERR_NOT_KEPT) => wp::NO_DISK,
+            Err(_) => wp::NOT_SAVED,
+        }
+    }
+
     /// `save` false: only says what would become of it.
     fn remember(&mut self, save: bool) -> u8 {
         let Some(network) = self.login.joined() else {
@@ -179,11 +197,7 @@ impl Wifi {
             return wp::FULL;
         }
         if !save {
-            return match store.state() {
-                Ok(STATE_OPEN_ENCRYPTED) => wp::POSSIBLE,
-                Ok(_) => wp::POSSIBLE_PLAIN,
-                Err(_) => wp::NOT_SAVED,
-            };
+            return possible(store);
         }
         if store.save(&known).is_err() {
             return wp::NOT_SAVED;
@@ -248,6 +262,7 @@ impl Wifi {
             }
             Some((wp::JOIN_KNOWN, name)) => byte(self.join_known(name)),
             Some((wp::REMEMBER, &[save @ 0..=1])) => byte(self.remember(save == 1)),
+            Some((wp::CAN_REMEMBER, name)) => byte(self.can_remember(name)),
             Some((wp::FORGET, name)) => byte(self.forget(name)),
             Some((wp::LIST, [])) => match self.store.map(Store::load) {
                 Some(Ok(known)) => reply.first_chunk_mut().map(|names| known.names(names)),
@@ -282,5 +297,14 @@ impl Wifi {
         // A caller that is gone gets no answer.
         let _ = token.reply(message);
         Ok(true)
+    }
+}
+
+/// Whether the disk that keeps the passwords is encrypted.
+fn possible(store: Store) -> u8 {
+    match store.state() {
+        Ok(STATE_OPEN_ENCRYPTED) => wp::POSSIBLE,
+        Ok(_) => wp::POSSIBLE_PLAIN,
+        Err(_) => wp::NOT_SAVED,
     }
 }

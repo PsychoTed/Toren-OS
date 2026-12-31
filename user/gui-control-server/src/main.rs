@@ -1064,7 +1064,7 @@ mod target {
                                     let menu = managed.menu.as_ref();
                                     if !matches!(key.scancode, SUPER | OTHER_SUPER)
                                         && !menu.is_some_and(Menu::super_held)
-                                        && (managed.wifi.key(key, time) || managed.volume.key(key))
+                                        && (managed.wifi.key(key) || managed.volume.key(key))
                                     {
                                         return Ok(());
                                     }
@@ -1319,7 +1319,7 @@ mod target {
                                     }
                                     let cursor = managed.layout.cursor();
                                     let place = managed.wifi_place();
-                                    if managed.wifi.button(pressed, place, cursor, time) {
+                                    if managed.wifi.button(pressed, place, cursor) {
                                         return Ok(());
                                     }
                                     let place = managed.volume_place();
@@ -4447,7 +4447,6 @@ mod target {
                 (_, Page::Nothing) => "nothing",
                 (_, Page::List) => "list",
                 (_, Page::Password) => "password",
-                (_, Page::Remember) => "remember",
             };
             let (sign, note) = (self.wifi.sign(), self.wifi.note().unwrap_or("-"));
             let state = self.wifi.state().0;

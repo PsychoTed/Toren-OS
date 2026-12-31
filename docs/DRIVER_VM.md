@@ -261,8 +261,8 @@ desktop's compositor (ABI `desktop-wifi`), to nobody else, and only when the boo
 
 **On the desktop** the network icon in the tray shows the state: a cross without a network, dots while joining, nothing beside
 it when joined, and a question mark when no card is known. A click opens a panel with the networks in reach. One that is
-remembered or open is joined at once, and any other asks for its password there. After that the panel asks if the network is
-to be remembered. While a wired card with a cable carries the traffic, the panel and `wifi` say so. It also searches again and disconnects. Hidden networks, and forgetting one, need the shell's `wifi`.
+remembered or open is joined at once, and any other asks for its password there. A box beside the password, chosen from the start,
+says if the network is to be remembered (Tab or a click changes it). It is remembered once it is joined, also if the panel is closed by then. While a wired card with a cable carries the traffic, the panel and `wifi` say so. It also searches again and disconnects. Hidden networks, and forgetting one, need the shell's `wifi`.
 
 * **The compositor draws the panel and takes its keys,** so no program can read the password. It lies above every window, has
   the fixed colours and the mark `System` of a trusted surface, and closes when the secure attention key is pressed. A program
@@ -273,7 +273,7 @@ to be remembered. While a wired card with a cable carries the traffic, the panel
   for each character and does not put it in its history. Our programs overwrite their copies once it is passed on; the
   copies the kernel makes on the way (console keys, messages) are not overwritten. The test looks for it in the log.
 * **Remembered networks** ([ADR-0048](adr/0048-remembered-wifi-networks.md)): after a login the shell asks if the network is
-  to be remembered. `vm-host` keeps it in `/system/secrets/wifi`, which only it can reach, and joins the one used last after
+  to be remembered; the panel has a box for it beside the password. `vm-host` keeps it in `/system/secrets/wifi`, which only it can reach, and joins the one used last after
   the next start. Another one is tried when that is not in reach. On a disk that is not
   encrypted `tfs-server` encrypts that file itself, but with a key that lies on the same disk: **whoever takes the disk can read the
   password**, and the shell and the panel say so before the user answers. No call gives a password back. Without a disk, as when Toren runs from the

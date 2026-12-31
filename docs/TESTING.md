@@ -1168,7 +1168,7 @@ question, and forgotten. The password may not be readable on the disk, nor the f
 The last, `driver-vm-wifi-lent-iommu-intel`, has a network card that Linux gets from the start, and must search and join all the same.
 In the first, Linux's own test driver also asks Toren for firmware (`DRIVER_VM_FIRMWARE`, made by `build-test-guest.sh`), which must arrive whole.
 `make test-driver-vm-wifi-panel` does it on the desktop, with the pointer and the panel under the tray's network icon
-(`tests/driver_vm_wifi_panel.py`): the list, a wrong password and the right one, remembering, leaving, and joining again with
+(`tests/driver_vm_wifi_panel.py`): the list, a wrong password and the right one, the box that remembers the network, a panel that is closed while it connects, leaving, and joining again with
 one click, on an encrypted disk and on one that is not. `SCREENSHOTS=<directory>` keeps pictures of it.
 None of the passwords may be in the log. It needs a guest that is built first ([tools/driver-vm](../tools/driver-vm/README.md)), so
 CI runs it only when that directory changes.
