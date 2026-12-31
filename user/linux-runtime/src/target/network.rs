@@ -4,6 +4,7 @@
 //! A socket is a capability of this process, so what goes through it does not pass the programs' service.
 //! The `net` capability says whom the program may reach; the network service checks that, not this file.
 
+use crate::news::{Bit, News};
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -17,19 +18,16 @@ use toren_linux::{Interface, NetError, NetSocket, NetState, Network, Phase, Remo
 #[allow(dead_code)] // Shared with the network service and its other users.
 mod protocol;
 
-/// In the process's notification: something new for one of the sockets.
-pub const NETWORK: u64 = 1 << 62;
-
 /// The most data beside an address.
 const DATAGRAM: usize = np::DATA_MAX - np::REMOTE_BYTES;
 
 struct Socket {
     door: OwnedHandle,
     transport: Transport,
-    /// [`NETWORK`] is raised when something changes. In a copy of a process only once it asks for the state.
-    is_watched: bool,
+    /// Raised when something changes. In a copy of a process only once it asks for the state.
+    watched: Option<Bit>,
     holds: u32,
-    /// The state when it was last asked for, and [`Net::news`] then.
+    /// The state when it was last asked for, and what [`Net::news`] said of its bit then.
     seen: Option<(u64, NetState)>,
 }
 
@@ -41,9 +39,7 @@ pub struct Net {
     last: NetSocket,
     /// Those that go to the copy of the process that is being made, in the order of its handles.
     handed: Vec<(NetSocket, OwnedHandle)>,
-    /// How often [`NETWORK`] was raised. While it is the same, so are the sockets that a thread sleeps for:
-    /// a change after that raises it again.
-    news: u64,
+    news: News,
     buffer: Box<[u8; MAX_MESSAGE]>,
 }
 
@@ -82,7 +78,7 @@ impl Net {
             sockets: BTreeMap::new(),
             last: 0,
             handed: Vec::new(),
-            news: 0,
+            news: News::default(),
             buffer: Box::new([0; MAX_MESSAGE]),
         }
     }
@@ -153,7 +149,7 @@ impl Net {
                 let socket = Socket {
                     door,
                     transport: socket.transport,
-                    is_watched: false,
+                    watched: None,
                     holds,
                     seen: None,
                 };
@@ -165,29 +161,36 @@ impl Net {
     /// Have [`NETWORK`] raised from now on.
     fn watch(&mut self, id: NetSocket) -> Result<(), NetError> {
         let socket = self.sockets.get(&id).ok_or(NetError::Elsewhere)?;
-        if socket.is_watched {
+        if socket.watched.is_some() {
             return Ok(());
         }
+        let bit = Bit::least_used(self.sockets.values().filter_map(|socket| socket.watched));
         let door = socket.door.handle();
         let wake = self.wake.0.derive(rights::SEND, flags::TRANSFERABLE);
         let wake = wake.map_err(|_| NetError::Busy)?;
-        self.call(door, np::WATCH, [&NETWORK.to_le_bytes(), &[]], Some(&wake))?;
+        self.call(
+            door,
+            np::WATCH,
+            [&bit.mask().to_le_bytes(), &[]],
+            Some(&wake),
+        )?;
         if let Some(socket) = self.sockets.get_mut(&id) {
-            socket.is_watched = true;
+            socket.watched = Some(bit);
         }
         Ok(())
     }
 
     /// `bits` were raised for this process.
     pub fn note(&mut self, bits: u64) {
-        self.news += u64::from(bits & NETWORK != 0);
+        self.news.note(bits);
     }
 
     /// Whether a socket is not as it was with these counts.
     pub fn has_changed(&mut self, id: NetSocket, changes: [u32; 2]) -> bool {
-        let known = self.sockets.get(&id).and_then(|socket| socket.seen);
-        let state = match known {
-            Some((news, state)) if news == self.news => state,
+        let socket = self.sockets.get(&id);
+        let news = socket.and_then(|socket| Some(self.news.of(socket.watched?)));
+        let state = match socket.and_then(|socket| socket.seen) {
+            Some((before, state)) if Some(before) == news => state,
             _ => self.state(id),
         };
         state.changes != changes
@@ -251,7 +254,7 @@ impl Net {
         let socket = Socket {
             door: door.ok_or(NetError::Offline)?,
             transport,
-            is_watched: false,
+            watched: None,
             holds: 1,
             seen: None,
         };
@@ -435,9 +438,8 @@ impl Network for Net {
                 ..GONE
             },
         };
-        let news = self.news;
         if let Some(socket) = self.sockets.get_mut(&id) {
-            socket.seen = Some((news, state));
+            socket.seen = socket.watched.map(|bit| (self.news.of(bit), state));
         }
         state
     }
