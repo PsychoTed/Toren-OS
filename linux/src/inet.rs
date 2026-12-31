@@ -10,7 +10,7 @@ use crate::network::{
     NetError, NetSocket, NetState, Network, Phase, Remote, SentSocket, Transport,
 };
 use crate::ready::{INPUT, OUTPUT, State, when};
-use crate::{Errno, Files, Host, Process, Source};
+use crate::{Errno, Files, Host, Later, NetWork, Process, Source};
 use alloc::vec::Vec;
 use linux_raw_sys::{general as raw, net};
 
@@ -427,7 +427,16 @@ impl Process {
             if no_input && network(host)?.state(inet.socket).waiting == 0 {
                 return Ok((0, nobody));
             }
-            match network(host)?.receive(inet.socket, buf, peek) {
+            let later = match !peek && self.call().may_be_later {
+                true => host.later_in_network(NetWork::Receive(inet.socket, &mut *buf)),
+                false => Later::Now,
+            };
+            let received = match later {
+                Later::Now => network(host)?.receive(inet.socket, buf, peek),
+                Later::Soon => return Err(self.soon()),
+                Later::Done(received) => received,
+            };
+            match received {
                 Ok((_, from)) if peer.is_some_and(|peer| peer != from) => {
                     if peek {
                         // Out of the way.
@@ -474,7 +483,15 @@ impl Process {
             let result = if no_output {
                 Err(NetError::NotConnected)
             } else {
-                network(host)?.send(inet.socket, to, data)
+                let later = match self.call().may_be_later {
+                    true => host.later_in_network(NetWork::Send(inet.socket, to, data)),
+                    false => Later::Now,
+                };
+                match later {
+                    Later::Now => network(host)?.send(inet.socket, to, data),
+                    Later::Soon => return Err(self.soon()),
+                    Later::Done(sent) => sent.map(|(n, _)| n),
+                }
             };
             let error = match result {
                 Ok(n) => return Ok(n),

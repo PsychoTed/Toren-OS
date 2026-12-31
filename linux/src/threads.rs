@@ -73,6 +73,10 @@ pub struct Call {
     pub deadline: Option<u64>,
     /// It has returned [`Outcome::Wait`].
     pub waits: bool,
+    /// The host may do its steps while other threads go on: when it is repeated, it comes to the same step again.
+    pub may_be_later: bool,
+    /// The last one waits for [`Later::Soon`](crate::Later::Soon), and for nothing else.
+    pub soon: bool,
     /// Bytes that it has transferred, and how many of them the repeated call still has to pass over.
     pub done: u64,
     pub skip: u64,
@@ -229,6 +233,14 @@ impl Process {
         self.thread.call.get_or_insert_default()
     }
 
+    /// The current call goes on when the host has done a step of it, whatever else comes.
+    pub(crate) fn soon(&mut self) -> Errno {
+        let call = self.call();
+        call.soon = true;
+        call.sources = Vec::new();
+        Errno::WAIT
+    }
+
     /// The end of a wait of this length (nanoseconds) that the current call makes. Stays the same when
     /// the call is repeated.
     pub(crate) fn deadline(&mut self, host: &mut impl Host, time: u64) -> u64 {
@@ -274,6 +286,9 @@ impl Process {
         let Some(call) = thread.call.as_ref().filter(|call| call.waits) else {
             return true;
         };
+        if call.soon {
+            return true;
+        }
         // Linux does not wait for another program here, so signals wait until it is done.
         let interrupted = match call.errand {
             Some(_) => self.signals.is_killed(own),

@@ -3,7 +3,7 @@
 use crate::files::Open;
 use crate::shared::FileAccess;
 use crate::{
-    About, Cards, Info, Known, NetError, NetSocket, Network, Opened, Registers, SentSocket,
+    About, Cards, Info, Known, NetError, NetSocket, Network, Opened, Registers, Remote, SentSocket,
     SharedFile, Terminal, Timer, Transport, Watcher, Watching,
 };
 use alloc::sync::Arc;
@@ -790,6 +790,44 @@ pub trait Processes {
     fn prepare(&mut self) -> Result<(), HostError>;
 }
 
+/// Where in a file a [`Work`] is.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Spot {
+    At(u64),
+    /// At the position of the open file, which moves along.
+    Next(OpenFile),
+}
+
+/// One step of a system call that has to ask somebody, and that the host can do while other threads go on ([`Host::later`]).
+#[derive(Debug)]
+pub enum Work<'a> {
+    /// [`Files::read_file`] and [`Files::read_next`].
+    Read(Node, Spot, &'a mut [u8]),
+    /// [`Files::write_file`] and [`Files::write_next`].
+    Write(Node, Spot, &'a [u8]),
+}
+
+/// The same for [`Network::receive`], not to look only, and [`Network::send`].
+#[derive(Debug)]
+pub enum NetWork<'a> {
+    Receive(NetSocket, &'a mut [u8]),
+    Send(NetSocket, Option<Remote>, &'a [u8]),
+}
+
+/// What becomes of a [`Work`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Later<T> {
+    /// Do it now, in the usual way.
+    Now,
+    /// It is about to be done, or somebody else is busy at the same place. The thread's call ends with [`Outcome::Wait`]
+    /// and is repeated, and then the host is told of the same step again.
+    ///
+    /// [`Outcome::Wait`]: crate::Outcome::Wait
+    Soon,
+    /// It was done. It can be less than was asked for, as with the usual way.
+    Done(T),
+}
+
 /// Something to wait for.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Source {
@@ -900,6 +938,15 @@ pub trait Host {
     fn hold_sent(&mut self, _: SentSocket) {}
     /// Without a hold it is gone, if nobody has received it.
     fn release_sent(&mut self, _: SentSocket) {}
+
+    /// Whether the host does this step while other threads go on. After [`Later::Soon`] the thread's call is made again until
+    /// the step is done, also if a signal has come; the host forgets a step whose call ended without asking for it.
+    fn later(&mut self, _: Work<'_>) -> Later<Result<usize, HostError>> {
+        Later::Now
+    }
+    fn later_in_network(&mut self, _: NetWork<'_>) -> Later<Result<(usize, Remote), NetError>> {
+        Later::Now
+    }
 
     fn read_memory(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), HostError>;
     fn write_memory(&mut self, addr: u64, data: &[u8]) -> Result<(), HostError>;
@@ -1147,6 +1194,16 @@ pub mod testing {
         pub same: Option<u32>,
         /// Another program, and how often this one uses the pipes before it does.
         pub other: Option<(u32, Other)>,
+        /// A step that was done while the call waits for it, and what the program will be told.
+        pub step: Option<(String, Done, Vec<u8>)>,
+        /// Do every step at once.
+        pub at_once: bool,
+    }
+
+    #[derive(Clone, Copy)]
+    pub enum Done {
+        File(Result<usize, HostError>),
+        Network(Result<(usize, Remote), NetError>),
     }
 
     /// One system call of the only thread. Time passes at once while it waits.
@@ -1196,6 +1253,67 @@ pub mod testing {
 
         fn watching(&mut self) -> &mut dyn Watching {
             &mut self.tree.opens
+        }
+
+        /// Every step is done later, and the call has to come to the same one again.
+        fn later(&mut self, work: Work<'_>) -> Later<Result<usize, HostError>> {
+            if self.at_once {
+                return Later::Now;
+            }
+            let (what, mut buf) = match &work {
+                Work::Read(file, spot, buf) => {
+                    (format!("read {file} {spot:?}"), vec![0; buf.len()])
+                }
+                Work::Write(file, spot, data) => {
+                    (format!("write {file} {spot:?} {data:?}"), Vec::new())
+                }
+            };
+            if let Some((step, Done::File(done), bytes)) = self.step.take() {
+                assert_eq!(step, what);
+                if let (Work::Read(_, _, buf), Ok(n)) = (work, done) {
+                    buf[..n].copy_from_slice(&bytes[..n]);
+                }
+                return Later::Done(done);
+            }
+            let done = match work {
+                Work::Read(file, Spot::At(at), _) => self.tree.read_file(file, at, &mut buf),
+                Work::Read(file, Spot::Next(open), _) => self.tree.read_next(open, file, &mut buf),
+                Work::Write(file, Spot::At(at), data) => self.tree.write_file(file, at, data),
+                Work::Write(file, Spot::Next(open), data) => self.tree.write_next(open, file, data),
+            };
+            self.step = Some((what, Done::File(done), buf));
+            Later::Soon
+        }
+
+        fn later_in_network(
+            &mut self,
+            work: NetWork<'_>,
+        ) -> Later<Result<(usize, Remote), NetError>> {
+            if self.at_once {
+                return Later::Now;
+            }
+            let (what, mut buf) = match &work {
+                NetWork::Receive(socket, buf) => (format!("receive {socket}"), vec![0; buf.len()]),
+                NetWork::Send(socket, to, data) => {
+                    (format!("send {socket} {to:?} {data:?}"), Vec::new())
+                }
+            };
+            if let Some((step, Done::Network(done), bytes)) = self.step.take() {
+                assert_eq!(step, what);
+                if let (NetWork::Receive(_, buf), Ok((n, _))) = (work, done) {
+                    buf[..n].copy_from_slice(&bytes[..n]);
+                }
+                return Later::Done(done);
+            }
+            let network = self.network.as_mut().expect("a network");
+            let done = match work {
+                NetWork::Receive(socket, _) => network.receive(socket, &mut buf, false),
+                NetWork::Send(socket, to, data) => network
+                    .send(socket, to, data)
+                    .map(|n| (n, Remote::default())),
+            };
+            self.step = Some((what, Done::Network(done), buf));
+            Later::Soon
         }
 
         fn network(&mut self) -> Option<&mut dyn Network> {

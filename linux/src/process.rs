@@ -11,7 +11,7 @@ use crate::layout::{bytes, words};
 use crate::memory::{PAGE, Place, Unloaded, align_up};
 use crate::namespaces::{ChildNumbers, Ids, Rights};
 use crate::paths::{Found, Location, resolve};
-use crate::signal_calls::Alarm;
+use crate::signal_calls::{Alarm, may_be_later};
 use crate::signals::Signals;
 use crate::small_calls::priorities;
 use crate::stack;
@@ -546,6 +546,9 @@ impl Process {
             },
             crate::bubblewrap::LOCK if self.locks_at_start => self.lock_helper(host),
             _ => {
+                if may_be_later(number) {
+                    self.call().may_be_later = true;
+                }
                 let result = self.answer(host, number, registers);
                 self.release_passed(host);
                 self.finish(host, registers, number, result)

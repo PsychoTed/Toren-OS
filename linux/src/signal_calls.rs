@@ -103,6 +103,8 @@ fn waits_with(number: u32, registers: &Registers) -> [Option<u64>; 2] {
         | raw::__NR_readv
         | raw::__NR_write
         | raw::__NR_writev
+        | raw::__NR_pread64
+        | raw::__NR_pwrite64
         | raw::__NR_fcntl
         | raw::__NR_ioctl
         | raw::__NR_flock
@@ -120,6 +122,23 @@ fn waits_with(number: u32, registers: &Registers) -> [Option<u64>; 2] {
         raw::__NR_sendfile => [first, Some(registers.rsi)],
         _ => [None; 2],
     }
+}
+
+/// Calls that find what they have done when they are made again, at every step that the host may do later.
+pub(crate) fn may_be_later(number: u32) -> bool {
+    matches!(
+        number,
+        raw::__NR_read
+            | raw::__NR_readv
+            | raw::__NR_write
+            | raw::__NR_writev
+            | raw::__NR_pread64
+            | raw::__NR_pwrite64
+            | raw::__NR_recvfrom
+            | raw::__NR_recvmsg
+            | raw::__NR_sendto
+            | raw::__NR_sendmsg
+    )
 }
 
 impl Process {
@@ -214,6 +233,7 @@ impl Process {
             return Ok(false);
         }
         let call = self.call();
+        call.soon = false;
         call.sources = sources.into();
         call.again = false;
         call.deadline = Some(deadline);
