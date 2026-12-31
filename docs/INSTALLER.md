@@ -563,6 +563,8 @@ sections above describe. Both use the same installer, `user/installer`, with the
   all the changes, Toren's place, the password and the code that the person typed. The installer looks at the disk again, compares it with what the
   window was shown (its size and the checksum of its partition table), and refuses anything that does not fit before it writes. The partition server checks every change once
   more.
+* **Starting it takes time.** The kernel copies the installer, with the whole system in it, before the window is there: seconds on a slow computer. The
+  desktop waits up to 30 seconds for that.
 * **The window can be closed** during the installation, which goes on. A new window shows how far it is. There is one installer at a time: while
   the window's runs, `install` in a terminal is refused, and the other way round.
 * **The recovery key** stays in the installer, which gives the window the words to show. The window forgets them and the password when the installation begins.

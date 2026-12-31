@@ -6,7 +6,9 @@ use libtoren::{Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHa
 use crate::connections::LAUNCH_READY;
 const STACK_BASE: u64 = 0x2300_1000;
 const STACK_SIZE: u64 = 4 * 4096;
-const CALL_NS: u64 = 250_000_000;
+/// An app is there within milliseconds, but with the installer's window the kernel also copies the installer, which holds
+/// the whole system (over 100 MB): seconds on a slow computer. Only this thread waits.
+const CALL_NS: u64 = 30_000_000_000;
 
 static REQUEST: AtomicU32 = AtomicU32::new(0);
 /// In `REQUEST`, beside the app: it begins without the internet.
