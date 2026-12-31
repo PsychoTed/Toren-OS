@@ -222,7 +222,10 @@ impl Wifi {
         let mut message = Message::new(&mut buffer)?;
         let mut token = match self.clients.recv(&mut message, Deadline::Now) {
             Ok(token) => token,
-            Err(Error::TimedOut | Error::WouldBlock | Error::PeerDead) => return Ok(false),
+            // Without memory it is taken later (DOS-343).
+            Err(Error::TimedOut | Error::WouldBlock | Error::PeerDead | Error::NoMemory) => {
+                return Ok(false);
+            }
             Err(error) => return Err(error),
         };
         // Nobody has to send a capability along: those are closed.

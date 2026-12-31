@@ -134,7 +134,10 @@ impl Usb {
         let mut message = Message::new(&mut buffer)?;
         let token = match self.drivers.recv(&mut message, Deadline::Now) {
             Ok(token) => token,
-            Err(Error::TimedOut | Error::WouldBlock | Error::PeerDead) => return Ok(false),
+            // Without memory it is taken later (DOS-343).
+            Err(Error::TimedOut | Error::WouldBlock | Error::PeerDead | Error::NoMemory) => {
+                return Ok(false);
+            }
             Err(error) => return Err(error),
         };
         let driver = token.badge()?;
