@@ -72,30 +72,54 @@ pub const ENVIRONMENT: &[&[u8]] = &[
     b"TERM=ansi",
 ];
 
-/// What [`ENVIRONMENT`] has instead, and what comes to it, for an app that draws with the graphics card: where the programs for
-/// that are (Mesa, in [`GRAPHICS`]), which say themselves that they are in the runtime. OpenGL goes over Vulkan (Zink), which is what the graphics guest
-/// understands. Mesa would take the processor instead if it was not told, and its thread of its own for showing windows ends the
-/// app now and then when a window closes.
-const WITH_CARD: [&[u8]; 9] = [
+/// What draws in an app with [`GRAPHICS`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Drawing {
+    Card,
+    Processor,
+}
+
+/// What [`ENVIRONMENT`] has instead, and what comes to it, for an app with [`GRAPHICS`]: where the programs that draw are (Mesa), which say
+/// themselves that they are in the runtime.
+const WITH_DRIVER: [&[u8]; 6] = [
     b"LD_LIBRARY_PATH=/app/lib:/graphics/lib",
     b"__EGL_VENDOR_LIBRARY_FILENAMES=/graphics/glvnd/egl_vendor.d/50_mesa.json",
     b"LIBGL_DRIVERS_PATH=/graphics/lib/dri",
     b"GBM_BACKENDS_PATH=/graphics/lib/gbm",
     b"DRIRC_CONFIGDIR=/graphics/share/drirc.d",
     b"VK_DRIVER_FILES=/etc/host/graphics.json",
+];
+/// And with the graphics card. OpenGL goes over Vulkan (Zink), which is what the graphics guest understands. Mesa would take the processor
+/// instead if it was not told, and its thread of its own for showing windows ends the app now and then when a window closes.
+const WITH_CARD: [&[u8]; 3] = [
     b"MESA_LOADER_DRIVER_OVERRIDE=zink",
     b"VN_PERF=no_async_present",
     // GTK chooses, and takes the card.
     b"GSK_RENDERER=",
 ];
-/// What Vulkan's own library reads about the driver, among Mesa's files (where `vulkan` beside `lib` is only a link) and for the app.
-const DRIVER: [&[u8]; 5] = [
-    GRAPHICS.as_bytes(),
-    b"lib",
-    b"vulkan",
-    b"icd.d",
-    b"virtio_icd.x86_64.json",
-];
+/// Without it, Mesa looks for a card first, and says that it finds none.
+const WITH_PROCESSOR: [&[u8]; 1] = [b"LIBGL_ALWAYS_SOFTWARE=true"];
+
+impl Drawing {
+    fn environment(self) -> impl Iterator<Item = &'static [u8]> + Clone {
+        let own = match self {
+            Self::Card => &WITH_CARD[..],
+            Self::Processor => &WITH_PROCESSOR,
+        };
+        WITH_DRIVER.iter().chain(own).copied()
+    }
+
+    /// What Vulkan's own library reads about the driver, in [`DRIVERS`].
+    fn driver(self) -> &'static [u8] {
+        match self {
+            Self::Card => b"virtio_icd.x86_64.json",
+            Self::Processor => b"lvp_icd.x86_64.json",
+        }
+    }
+}
+
+/// The folder for that among Mesa's files, where `vulkan` beside `lib` is only a link, and the file for the app.
+const DRIVERS: [&[u8]; 4] = [GRAPHICS.as_bytes(), b"lib", b"vulkan", b"icd.d"];
 const OWN_DRIVER: &[u8] = b"graphics.json";
 
 /// Before the app's id. Scripts that start apps from Flathub ask for it, and some do not find the app's files without it.
@@ -191,22 +215,23 @@ pub fn prepare(files: &mut impl Files, random: [u8; 16], has_users: bool) -> Res
     users(files, has_users)
 }
 
-/// The environment of an app: `has_card`: [`GRAPHICS`] is there, and it was [prepared](prepare_card).
-pub fn environment(has_card: bool) -> Vec<&'static [u8]> {
+/// The environment of an app. With `drawing`, [`GRAPHICS`] is there, and it was [prepared](prepare_driver) for that.
+pub fn environment(drawing: Option<Drawing>) -> Vec<&'static [u8]> {
     let name = |line: &[u8]| line.split(|byte| *byte == b'=').next().map(<[u8]>::to_vec);
     let mut env = Vec::from(ENVIRONMENT);
-    if has_card {
-        env.retain(|line| WITH_CARD.iter().all(|own| name(own) != name(line)));
-        env.extend(WITH_CARD.iter().filter(|line| !line.ends_with(b"=")));
+    if let Some(drawing) = drawing {
+        let mut all = drawing.environment();
+        env.retain(|line| all.clone().all(|own| name(own) != name(line)));
+        env.extend(all.by_ref().filter(|line| !line.ends_with(b"=")));
     }
     env
 }
 
-/// Say where the driver for the graphics card is, at each start: a newer one can say something else.
-pub fn prepare_card(files: &mut impl Files) -> Result<(), HostError> {
+/// Say where the driver for Vulkan is, at each start: a newer one can say something else.
+pub fn prepare_driver(files: &mut impl Files, drawing: Drawing) -> Result<(), HostError> {
     let root = files.root();
     let mut at = (root, 0);
-    for name in DRIVER {
+    for name in DRIVERS.into_iter().chain([drawing.driver()]) {
         let (node, about) = files.lookup(at.0, name)?;
         at = (node, about.size);
     }
@@ -410,22 +435,33 @@ mod tests {
     }
 
     #[test]
-    fn an_app_with_the_card_finds_its_driver() {
+    fn an_app_finds_the_driver_that_draws_for_it() {
+        let both = [Drawing::Card, Drawing::Processor];
         let mut files = Tree::new(|| 0);
         let root = files.root();
-        assert!(prepare_card(&mut files).is_err());
+        assert!(prepare_driver(&mut files, Drawing::Card).is_err());
         let mut at = root;
-        let [folders @ .., name] = DRIVER;
-        for name in folders {
+        for name in DRIVERS {
             at = files.create(at, name, Kind::Folder, 0o755).unwrap();
         }
         // As Mesa has it.
-        let theirs = "{\n    \"ICD\": {\n        \"api_version\": \"1.4.335\",\n        \"library_arch\": \"64\",\n        \"library_path\": \"/usr/lib/x86_64-linux-gnu/GL/default/lib/libvulkan_virtio.so\"\n    },\n    \"file_format_version\": \"1.0.1\"\n}";
-        let file = files.create(at, name, Kind::File, 0o644).unwrap();
-        files.write_file(file, 0, theirs.as_bytes()).unwrap();
-        let ours = theirs.replace("/usr/lib/x86_64-linux-gnu/GL/default/", "/graphics/");
-        for _ in 0..2 {
-            prepare_card(&mut files).unwrap();
+        let theirs = |of: Drawing| {
+            let name = str::from_utf8(of.driver()).unwrap();
+            let name = name.strip_suffix("_icd.x86_64.json").unwrap();
+            format!(
+                "{{\n    \"ICD\": {{\n        \"api_version\": \"1.4.335\",\n        \"library_arch\": \"64\",\n        \"library_path\": \"/usr/lib/x86_64-linux-gnu/GL/default/lib/libvulkan_{name}.so\"\n    }},\n    \"file_format_version\": \"1.0.1\"\n}}"
+            )
+        };
+        for drawing in both {
+            let kind = Kind::File;
+            let file = files.create(at, drawing.driver(), kind, 0o644).unwrap();
+            let theirs = theirs(drawing);
+            files.write_file(file, 0, theirs.as_bytes()).unwrap();
+        }
+        for drawing in both.into_iter().chain(both) {
+            let ours =
+                theirs(drawing).replace("/usr/lib/x86_64-linux-gnu/GL/default/", "/graphics/");
+            prepare_driver(&mut files, drawing).unwrap();
             let etc = files.lookup(root, SETTINGS).unwrap().0;
             let host = files.lookup(etc, FROM_COMPUTER.0).unwrap().0;
             assert_eq!(text(&mut files, host, OWN_DRIVER), ours.as_bytes());
@@ -435,25 +471,35 @@ mod tests {
     }
 
     #[test]
-    fn the_card_changes_the_environment() {
-        assert_eq!(environment(false), ENVIRONMENT);
-        let env = environment(true);
-        let of = |name: &[u8]| -> Vec<_> {
+    fn what_draws_changes_the_environment() {
+        assert_eq!(environment(None), ENVIRONMENT);
+        let of = |env: &[&'static [u8]], name: &[u8]| -> Vec<_> {
             let own = env.iter().filter(|line| line.starts_with(name));
             own.copied().collect()
         };
-        assert_eq!(of(b"LD_LIBRARY_PATH="), [WITH_CARD[0]]);
-        assert!(of(b"GSK_RENDERER").is_empty());
-        assert_eq!(of(b"HOME="), [b"HOME=/home"]);
-        assert_eq!(env.len(), ENVIRONMENT.len() - 2 + WITH_CARD.len() - 1);
-        for line in WITH_CARD {
+        for drawing in [Drawing::Card, Drawing::Processor] {
+            let env = environment(Some(drawing));
+            assert_eq!(of(&env, b"LD_LIBRARY_PATH="), [WITH_DRIVER[0]]);
+            assert_eq!(of(&env, b"HOME="), [b"HOME=/home"]);
+        }
+        // GTK draws by itself without a card, also with a driver.
+        let env = environment(Some(Drawing::Card));
+        assert!(of(&env, b"GSK_RENDERER").is_empty());
+        let len = ENVIRONMENT.len() - 1 + WITH_DRIVER.len();
+        assert_eq!(env.len(), len - 1 + WITH_CARD.len() - 1);
+        let env = environment(Some(Drawing::Processor));
+        assert_eq!(of(&env, b"GSK_RENDERER"), of(ENVIRONMENT, b"GSK_RENDERER"));
+        assert!(of(&env, b"MESA_LOADER_DRIVER_OVERRIDE").is_empty());
+        assert_eq!(env.len(), len + WITH_PROCESSOR.len());
+
+        for line in WITH_DRIVER {
             let place = line.split(|byte| *byte == b'=').nth(1).unwrap();
             if place.starts_with(b"/graphics") {
                 assert_eq!(&place[1..][..GRAPHICS.len()], GRAPHICS.as_bytes());
             }
         }
         let file = [FROM_COMPUTER.1, b"/", OWN_DRIVER].concat();
-        assert!(WITH_CARD.contains(&&[b"VK_DRIVER_FILES=", &file[..]].concat()[..]));
+        assert!(WITH_DRIVER.contains(&&[b"VK_DRIVER_FILES=", &file[..]].concat()[..]));
     }
 
     #[test]

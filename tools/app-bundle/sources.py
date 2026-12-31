@@ -15,6 +15,9 @@ OUT, a new folder, gets linux-apps-sources-1.tar and so on, each small enough fo
 linux-apps-sources.txt, which says what each part was built from. If anything is missing, nothing is written
 there, and the program says what.
 
+Mesa, in a runtime of its own (org.freedesktop.Platform.GL.default), has no manifest. Its licenses do not ask for the source to come
+along. The runtime's release has its build files (elements/extensions/mesa), which name it.
+
 Options: --only TEXT fetches only from addresses with TEXT in them, to try it. The result is then not complete, and says so.
 """
 import argparse
@@ -334,7 +337,8 @@ def main():
         if options.only:
             text.write(f"NOT COMPLETE: only what is from {options.only}\n\n")
         text.write("The source of the Linux apps on the ISO of Toren OS (boot/user/linux-apps.bundle), which are Flathub's\n"
-                   "packages, unchanged. For each part: the files it was built from. In which archive a file is stands at the end.\n")
+                   "packages, unchanged. For each part: the files it was built from. In which archive a file is stands at the end.\n"
+                   "Mesa (org.freedesktop.Platform.GL.default, MIT) is not among them. The runtime's build files name its source.\n")
         text.write("\n".join(collection.lines) + "\n\n== Where the files are ==\n\n")
         for name, number in where.items():
             text.write(f"{number}  {name}\n")

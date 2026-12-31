@@ -203,7 +203,7 @@ as the runtime follows it and the file service never does.
 |---|---|---|
 | `/app` | `/apps/linux/<id>/<version>/files` | only to read |
 | `/usr` | `/apps/runtimes/<id>/<branch>/<version>/files` | only to read |
-| `/graphics` | `/apps/runtimes/org.freedesktop.Platform.GL.default/<branch>/<version>/files` | only to read, and only for an app that [draws with the graphics card](#the-graphics-card) |
+| `/graphics` | `/apps/runtimes/org.freedesktop.Platform.GL.default/<branch>/<version>/files` | only to read, and only for Wine and for an app that [draws with the graphics card](#the-graphics-card) |
 | `/home` | `/user/apps/linux/<id>/data` | what the app keeps for the user; `apps remove` leaves it |
 | `/downloads`, and `/home/Downloads` is a link to it | `/user/Downloads/<name>` | only for an app that asks for Downloads (below) |
 | `/user`, and in `/home` links to its Documents, Music, Pictures, Videos and Desktop | `/user`, without the settings, the apps' data and the trash | only for an app that asks for all files, and closed until the user allows it |
@@ -366,6 +366,8 @@ Permissions page. All others have no card, no `/dev/dri` and no `/sys`, and draw
   app library fetches as an update of the app once it is to have the card. They share it, find it in `/graphics`, and it goes when no app is to have it any more.
 * OpenGL works too, through Mesa's Zink on top of Vulkan. Firefox draws its pages and WebGL so, and chooses it by itself (tried in QEMU with a driver that says that it is an RTX 2060; no
   browser has been tried on a real card).
+* Wine always gets it, with the app and as an update of an older one, but not the card: Mesa's `llvmpipe` and `lavapipe` draw with the CPU. Without them Wine can open windows, but a program
+  that draws with OpenGL, or with Direct3D in Wine and not in Proton, fails. Programs that do neither do not load them.
 * Video is still unpacked by the CPU: Venus has no way for that.
 
 * A process that has locked itself in, as Chromium's have, cannot use the card, not even one that it opened before.

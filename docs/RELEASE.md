@@ -40,7 +40,7 @@ Nobody has seen the version, so it keeps its number.
 |`driver-vm-sources.tar`|The source of the Linux in the driver VM. The GPL asks for it beside the programs|
 |`linux-apps-sources-*.tar`, `linux-apps-sources.txt`, `linux-apps-licenses.txt`|The source of Wine and of everything that comes with it, what each part was built from, and the licenses. Not in a release without Wine|
 
-**Wine** comes with a release, unless the box "With Wine" is cleared: then the ISO is 480 MB smaller, and Windows programs need
+**Wine** comes with a release, unless the box "With Wine" is cleared: then the ISO is 630 MB smaller, and Windows programs need
 Wine from the app library first. Whoever passes on Flathub's packages has to pass on the source of exactly those versions
 ([THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)), so the workflow collects it
 ([sources.py](../tools/app-bundle/sources.py)): about 1,750 archives and git commits from some 50 servers, each checked against the
