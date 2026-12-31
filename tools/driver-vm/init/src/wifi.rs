@@ -28,6 +28,8 @@ const LOOK: u8 = 0xff;
 const NETWORKS: u8 = 0x80;
 /// After this Toren gets what is known by then.
 const LOOK_TIME: Duration = Duration::from_secs(10);
+/// So old may the list be that the card made on its own when it started. `wpa_supplicant` forgets networks then.
+const AHEAD_TIME: Duration = Duration::from_secs(180);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 #[repr(u8)]
@@ -108,6 +110,8 @@ struct Login {
     process: Child,
     control: UnixDatagram,
     events: VecDeque<Event>,
+    /// The search under way is only on the channels where the network was before.
+    limited: bool,
 }
 
 impl Login {
@@ -122,6 +126,7 @@ impl Login {
                 process,
                 control,
                 events: VecDeque::new(),
+                limited: false,
             }),
             Err(error) => {
                 let _ = process.kill();
@@ -187,6 +192,9 @@ impl Login {
     }
 
     fn select(&mut self, network: &Network) -> io::Result<()> {
+        // The card listens on all channels for some seconds. The name was picked from a list, so the channels are known.
+        let mut channels = Vec::new();
+        self.networks(|answer| nearby::channels(answer, &network.name, &mut channels))?;
         self.ask(b"ADD_NETWORK")?;
         let name: String = network.name.iter().map(|b| format!("{b:02x}")).collect();
         self.ask(format!("SET_NETWORK 0 ssid {name}").as_bytes())?;
@@ -205,19 +213,33 @@ impl Login {
             let command = [b"SET_NETWORK 0 psk \"", &network.password[..], b"\""].concat();
             self.ask(&command)?;
         }
-        self.ask(b"SELECT_NETWORK 0").map(drop)
+        // Only the next search is limited to them: if the network has moved, the one after finds it.
+        let mut command = "SELECT_NETWORK 0".to_owned();
+        for (number, channel) in channels.iter().enumerate() {
+            command += if number == 0 { " freq=" } else { "," };
+            command += &channel.to_string();
+        }
+        self.ask(command.as_bytes())?;
+        self.limited = !channels.is_empty();
+        Ok(())
     }
 
     /// The networks that the card has heard. An answer has room for some of them.
     fn nearby(&mut self) -> io::Result<Vec<Nearby>> {
         let mut found = Vec::new();
+        self.networks(|answer| nearby::parse(answer, &mut found))?;
+        Ok(found)
+    }
+
+    /// Hands every answer about the networks to `read`, which says the last id in it.
+    fn networks(&mut self, mut read: impl FnMut(&str) -> Option<u32>) -> io::Result<()> {
         let mut next = 0;
         loop {
             let command = format!("BSS RANGE={next}- MASK={}", nearby::FIELDS);
             let answer = self.ask(command.as_bytes())?;
-            match nearby::parse(&String::from_utf8_lossy(&answer), &mut found) {
+            match read(&String::from_utf8_lossy(&answer)) {
                 Some(last) if last >= next => next = last.saturating_add(1),
-                _ => return Ok(found),
+                _ => return Ok(()),
             }
         }
     }
@@ -269,6 +291,8 @@ pub fn serve(port: fs::File) -> io::Error {
         told: None,
         looking: None,
         missed: false,
+        ahead: true,
+        heard: None,
     };
     loop {
         if let Err(error) = wifi.step() {
@@ -295,6 +319,11 @@ struct Wifi {
     /// One search has missed the network. It may have started before the network was named, or have
     /// been unlucky, so there is another one before Toren hears of it.
     missed: bool,
+    /// The card has not listened yet. It does so once on its own, sending nothing, so that there is a list when the
+    /// user wants one.
+    ahead: bool,
+    /// When it had done that. The list is good for one [`LOOK`]; the next one is a search.
+    heard: Option<Instant>,
 }
 
 impl Wifi {
@@ -327,11 +356,13 @@ impl Wifi {
             .is_some_and(|login| attribute(&login.card, "ifindex").is_none())
         {
             self.login = None;
+            (self.ahead, self.heard) = (true, None);
         }
         if self.looking.is_some_and(|end| Instant::now() >= end) {
             self.tell_nearby()?;
         }
-        if self.login.is_none() && (self.network.is_some() || self.looking.is_some()) {
+        if self.login.is_none() && (self.ahead || self.network.is_some() || self.looking.is_some())
+        {
             match wifi_card() {
                 Some(card) => self.start_login(card)?,
                 None => self.tell_nearby()?,
@@ -349,8 +380,14 @@ impl Wifi {
             events: libc::POLLIN,
             revents: 0,
         });
-        // SAFETY: two valid entries. A second at most, to look for the card again.
-        check(unsafe { libc::poll(waiting.as_mut_ptr(), 2, 1000) })?;
+        // Not long, to look for the card again.
+        let time = if self.told == Some(Status::NoCard) {
+            100
+        } else {
+            1000
+        };
+        // SAFETY: two valid entries.
+        check(unsafe { libc::poll(waiting.as_mut_ptr(), 2, time) })?;
         if waiting[0].revents & libc::POLLHUP != 0 {
             // Nobody at the other end; the network stays.
             thread::sleep(Duration::from_millis(100));
@@ -359,7 +396,10 @@ impl Wifi {
                 Request::Join(network) => self.join(network)?,
                 Request::Look => {
                     self.looking = Some(Instant::now() + LOOK_TIME);
-                    if let Some(login) = &mut self.login {
+                    let heard = self.heard.take();
+                    if heard.is_some_and(|heard| heard.elapsed() < AHEAD_TIME) {
+                        self.tell_nearby()?;
+                    } else if let Some(login) = &mut self.login {
                         // Busy means that it is looking already.
                         login.ask(b"SCAN")?;
                     }
@@ -375,6 +415,8 @@ impl Wifi {
     }
 
     fn start_login(&mut self, card: String) -> io::Result<()> {
+        // Once: a card that cannot is left alone until somebody asks.
+        let ahead = std::mem::take(&mut self.ahead);
         let mut login = Login::start(card)?;
         login.ask(b"ATTACH")?;
         // A card that saves power sleeps between two packets, and answers can come late (DOS-249).
@@ -384,6 +426,8 @@ impl Wifi {
         }
         if self.looking.is_some() {
             login.ask(b"SCAN")?;
+        } else if ahead && self.network.is_none() {
+            login.ask(b"SCAN passive=1")?;
         }
         let mut status = Status::Idle;
         self.missed = false;
@@ -420,13 +464,18 @@ impl Wifi {
     fn events(&mut self) -> io::Result<()> {
         while let Some(event) = self.login.as_mut().and_then(|l| l.events.pop_front()) {
             match event {
+                Event::Looked if self.looking.is_none() && self.network.is_none() => {
+                    self.heard = Some(Instant::now());
+                }
                 Event::Looked => self.tell_nearby()?,
                 // Trying again after a wrong password is not news.
                 Event::About(Status::Joining) if self.told == Some(Status::WrongPassword) => {}
                 Event::About(_) if self.network.is_none() => {}
-                Event::About(Status::NotFound) if !self.missed => {
-                    self.missed = true;
+                Event::About(Status::NotFound)
+                    if !self.missed || self.login.as_ref().is_some_and(|l| l.limited) =>
+                {
                     if let Some(login) = &mut self.login {
+                        self.missed = !std::mem::take(&mut login.limited);
                         login.ask(b"SCAN")?;
                     }
                 }

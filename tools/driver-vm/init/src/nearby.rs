@@ -5,8 +5,8 @@
 
 /// No more than this many go to Toren, the strongest ones.
 pub const MAX: usize = 32;
-/// The fields that [`parse`] wants: id, level, flags, name and a line between two networks.
-pub const FIELDS: &str = "21881";
+/// The fields that [`parse`] and [`channels`] want: id, frequency, level, flags, name and a line between two networks.
+pub const FIELDS: &str = "21885";
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 #[repr(u8)]
@@ -44,6 +44,25 @@ pub fn parse(answer: &str, found: &mut Vec<Nearby>) -> Option<u32> {
                     let strength = (level.clamp(-100, -50) + 100) * 2;
                     add(found, name, login(flags), strength as u8);
                 }
+            }
+            _ => {}
+        }
+    }
+    last
+}
+
+/// Adds the frequencies of the access points in one answer that have this name. Answers as [`parse`].
+pub fn channels(answer: &str, wanted: &[u8], found: &mut Vec<u32>) -> Option<u32> {
+    let (mut last, mut frequency) = (None, None);
+    for line in answer.lines() {
+        match line.split_once('=') {
+            Some(("id", id)) => {
+                last = id.parse().ok().or(last);
+                frequency = None;
+            }
+            Some(("freq", value)) => frequency = value.parse().ok(),
+            Some(("ssid", value)) if plain(value) == wanted => {
+                found.extend(frequency.filter(|f| !found.contains(f)));
             }
             _ => {}
         }
@@ -136,6 +155,17 @@ mod tests {
         assert_eq!(parse("", &mut found), None);
         let bytes = encode(found);
         assert_eq!(&bytes[..8], b"\x02\x04home\x01\x64");
+    }
+
+    #[test]
+    fn channels_of_a_name() {
+        let answer = "id=3\nfreq=2412\nlevel=-60\nssid=home\n====\n\
+                      id=4\nfreq=5180\nssid=home\n====\nid=5\nfreq=2412\nssid=home\n====\n\
+                      id=6\nfreq=2437\nssid=cafe\n====\nid=8\nssid=home\n####\n";
+        let mut found = Vec::new();
+        assert_eq!(channels(answer, b"home", &mut found), Some(8));
+        assert_eq!(found, [2412, 5180]);
+        assert_eq!(channels("", b"home", &mut found), None);
     }
 
     #[test]

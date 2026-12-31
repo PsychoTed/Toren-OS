@@ -11,6 +11,7 @@
 //! | 4 `START` | [`Order`] | `u8` a [`Refusal`]. [`Refusal::None`]: it has begun |
 //! | 5 `STATE` | | [`State`] |
 //! | 6 `FINISH` | `u8` which disk, and the code | as for `START`: the last write of an installation that was cut off ([`Room::CutOff`]) |
+//! | 7 `RESTART` | | as for `START`: the computer restarts now. Only after an installation, and [`Refusal::Busy`] otherwise |
 //!
 //! Nothing is written to a disk before `START` or `FINISH`, and they carry the code that the person typed. The window plans
 //! with [`plan`], on what `DISK` said; the installer looks at the disk again before it writes, and stops if the
@@ -39,6 +40,7 @@ const SECRETS: u32 = 3;
 const START: u32 = 4;
 const STATE: u32 = 5;
 const FINISH: u32 = 6;
+const RESTART: u32 = 7;
 
 /// More partitions than this are counted and not listed, and such a disk is not changed one by one.
 pub const PARTS_MAX: usize = 40;
@@ -46,6 +48,12 @@ pub const PARTS_MAX: usize = 40;
 pub const CHANGES_MAX: usize = 24;
 /// The longest password, in bytes.
 pub const PASSWORD_MAX: usize = 255;
+/// What Windows games need.
+pub const GAMES: u8 = 1;
+/// A web browser.
+pub const BROWSER: u8 = 2;
+/// The longest network: a name and a password.
+pub const NETWORK_MAX: usize = 255;
 
 macro_rules! numbered {
     ($(#[$doc:meta])* $name:ident { $($(#[$line:meta])* $case:ident = $number:literal,)* }) => {
@@ -271,6 +279,10 @@ pub struct Order {
     pub keyboard: String,
     /// As `toren-time` names it.
     pub zone: String,
+    /// The Wi-Fi network for the installed Toren, as a request to join it (`user/wifi-protocol.rs`). Empty: none.
+    pub network: Zeroizing<Vec<u8>>,
+    /// To fetch when the installed Toren has a network: [`GAMES`] and [`BROWSER`].
+    pub programs: u8,
     pub code: String,
 }
 
@@ -291,6 +303,7 @@ pub enum Request {
     Start(Order),
     Finish { disk: u8, code: String },
     State,
+    Restart,
 }
 
 fn message(op: u32, write: impl FnOnce(&mut Writer)) -> Result<Zeroizing<Vec<u8>>, DecodeError> {
@@ -421,9 +434,12 @@ impl Order {
         out.flag(self.password.is_some());
         out.text(self.password.as_deref().map_or("", String::as_str));
         out.flag(self.card);
-        for text in [&self.language, &self.keyboard, &self.zone, &self.code] {
+        for text in [&self.language, &self.keyboard, &self.zone] {
             out.text(text);
         }
+        out.short(&self.network);
+        out.u8(self.programs);
+        out.text(&self.code);
     }
 
     fn read(from: &mut Reader<'_>) -> Result<Self, DecodeError> {
@@ -445,6 +461,8 @@ impl Order {
             language: from.text()?,
             keyboard: from.text()?,
             zone: from.text()?,
+            network: Zeroizing::new(from.short()?.into()),
+            programs: from.u8()?,
             code: from.text()?,
         })
     }
@@ -458,6 +476,7 @@ impl Request {
             Request::Secrets => message(SECRETS, |_| {}),
             Request::Start(order) => {
                 if order.changes.len() > CHANGES_MAX
+                    || order.network.len() > NETWORK_MAX
                     || (order.password.as_ref()).is_some_and(|text| text.len() > PASSWORD_MAX)
                 {
                     return Err(DecodeError::Length);
@@ -469,6 +488,7 @@ impl Request {
                 out.text(code);
             }),
             Request::State => message(STATE, |_| {}),
+            Request::Restart => message(RESTART, |_| {}),
         }
     }
 
@@ -484,6 +504,7 @@ impl Request {
                 code: from.text()?,
             },
             STATE => Request::State,
+            RESTART => Request::Restart,
             _ => return Err(DecodeError::Operation),
         };
         from.end()?;

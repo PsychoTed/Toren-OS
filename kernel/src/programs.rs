@@ -219,32 +219,95 @@ pub(crate) fn start_named(
     start_image(Personality::Native, name, module.bytes(), args, grants, &[], None)
 }
 
-/// Start any native module with the boot files selected by its launcher.
-/// Waits until `process` ends, and starts it `again`, up to `times` times. Returns when nothing runs any more. `what` it is,
+/// How long a program must have run for its earlier ends to be forgotten: it works, and something rare ended it.
+const RUNS_WELL_NS: u64 = 600_000_000_000;
+/// The first pause before a program that keeps ending is tried again. The next is twice as long, up to the last.
+const PAUSE_MS: u64 = 10_000;
+const MAX_PAUSE_MS: u64 = 300_000;
+
+/// How often a program that ends is started again.
+#[derive(Clone, Copy)]
+pub(crate) enum Tries {
+    /// At once, this many times in a row. After that never again.
+    UpTo(u32),
+    /// This many times in a row at once, and after that with ever longer pauses, as long as Toren runs.
+    Always(u32),
+}
+
+/// The ends of one program in a row.
+struct Ends(u32);
+
+impl Ends {
+    /// The program has ended after `ran_ns`. How long to wait before it is started again, in milliseconds; `None`: not at all.
+    fn next(&mut self, tries: Tries, ran_ns: u64) -> Option<u64> {
+        if ran_ns >= RUNS_WELL_NS {
+            self.0 = 0;
+        }
+        self.0 = self.0.saturating_add(1);
+        match tries {
+            Tries::UpTo(times) | Tries::Always(times) if self.0 <= times => Some(0),
+            Tries::UpTo(_) => None,
+            // Five times doubled is above the longest.
+            Tries::Always(times) => Some((PAUSE_MS << (self.0 - times - 1).min(5)).min(MAX_PAUSE_MS)),
+        }
+    }
+}
+
+/// Self-test: who keeps ending is tried ever more seldom or given up, and who ran well starts from the beginning.
+#[cfg(feature = "selftest")]
+pub(crate) fn test_ends() -> bool {
+    let pauses = |tries, ran: &[u64]| {
+        let mut ends = Ends(0);
+        ran.iter().map(|ran| ends.next(tries, *ran)).collect::<Vec<_>>()
+    };
+    let (soon, well) = (RUNS_WELL_NS - 1, RUNS_WELL_NS);
+    let always = [0, 0, 10_000, 20_000, 40_000, 80_000, 160_000, 300_000, 300_000].map(Some);
+    pauses(Tries::Always(2), &[soon; 9]) == always
+        && pauses(Tries::Always(2), &[0, 0, 0, well, 0, 0]) == [0, 0, 10_000, 0, 0, 10_000].map(Some)
+        && pauses(Tries::UpTo(2), &[0, 0, well, soon, 0]) == [Some(0), Some(0), Some(0), Some(0), None]
+        && Ends(u32::MAX).next(Tries::Always(2), 0) == Some(MAX_PAUSE_MS)
+}
+
+/// Waits until `process` ends, and starts it `again` as `tries` says. Returns when nothing runs any more. `what` it is,
 /// and what is lost then, for the log. An end that is `meant` is not counted: the program or the user wants it to be started again.
 pub(crate) fn keep_running(
-    what: &str, loss: &str, times: u32, meant: &dyn Fn(process::ExitStatus) -> bool, mut process: Arc<Process>,
+    what: &str, loss: &str, tries: Tries, meant: &dyn Fn(process::ExitStatus) -> bool, mut process: Arc<Process>,
     again: &dyn Fn() -> Result<Arc<Process>, StartError>,
 ) {
-    let mut ends = 0;
+    let mut ends = Ends(0);
     loop {
+        let began = crate::arch::monotonic_ns();
         let status = process.wait_for_exit();
-        if !meant(status) {
-            ends += 1;
-        }
-        if ends > times {
-            return crate::println!("{what} ended ({status:?}); {loss}");
-        }
+        let ran = crate::arch::monotonic_ns().saturating_sub(began);
+        let mut pause = if meant(status) { Some(0) } else { ends.next(tries, ran) };
         // Its memory comes back before the next one needs as much.
         drop(process);
-        crate::println!("{what} ended ({status:?}); starting it again");
-        process = match again() {
-            Ok(process) => process,
-            Err(error) => return crate::println!("{what} was not started again: {error:?}; {loss}"),
+        match pause {
+            None => return crate::println!("{what} ended ({status:?}); {loss}"),
+            Some(0) => crate::println!("{what} ended ({status:?}); starting it again"),
+            Some(ms) => crate::println!("{what} ended ({status:?}) again; starting it again in {} s", ms / 1000),
+        }
+        process = loop {
+            if let Some(ms @ 1..) = pause {
+                crate::sched::sleep_ms(ms);
+            }
+            match again() {
+                Ok(process) => break process,
+                // There may be memory for it later.
+                Err(error) => match (tries, ends.next(tries, 0)) {
+                    (Tries::Always(_), Some(ms)) => {
+                        let ms = ms.max(PAUSE_MS);
+                        crate::println!("{what} was not started again: {error:?}; trying again in {} s", ms / 1000);
+                        pause = Some(ms);
+                    }
+                    _ => return crate::println!("{what} was not started again: {error:?}; {loss}"),
+                },
+            }
         };
     }
 }
 
+/// Start any native module with the boot files selected by its launcher.
 pub fn start_module_with_boot_modules(
     module: &'static Module, args: &str, grants: &[Grant], files: &[BootModuleGrant],
 ) -> Result<Arc<Process>, StartError> {

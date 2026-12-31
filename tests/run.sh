@@ -94,9 +94,7 @@ fi
 # `install-partitions` makes, formats and removes partitions, and then installs beside them (tests/install_partitions.py).
 # The release cases boot the shipped kernel with the same checks minus the
 # self-tests; its idle RAM and per-thread cost are what the budget measures.
-# The shards of CI deal the cases out in turn: a new line in the middle moves every case after it to
-# another shard, so new ones go last. Keep the longest case, `update-file`, out of the shard that also runs Secure Boot
-# (.github/workflows/test.yml).
+# The shards of CI are dealt by `SECONDS_IN_CI` below, so the order here does not matter to them.
 CASES="
 selftest-bios            bios max     4 selftest        selftest
 selftest-bios-smp1       bios max     1 selftest        selftest
@@ -224,6 +222,7 @@ install-virtio           uefi max     2 install_virtio  cases
 driver-vm                uefi max,+svm,+npt 2 driver_vm     release
 driver-vm-usb            bios max,+svm,+npt 2 driver_vm_usb release
 driver-vm-restart        bios max,+svm,+npt 2 driver_vm_restart cases
+driver-vm-restart-hub    bios max,+svm,+npt 2 driver_vm_restart cases
 driver-vm-restart-pci-iommu-intel bios max,+svm,+npt 2 driver_vm_restart cases
 driver-vm-pci-iommu-intel bios max,+svm,+npt 2 driver_vm_pci release
 driver-vm-pci-iommu-amd  uefi max,+svm,+npt 2 driver_vm_pci release
@@ -712,13 +711,14 @@ run_case_once() {
             -device usb-mouse,bus=xhci.0,port=1.3.3 -device usb-mouse,bus=xhci.0,port=1.3.4
             -device usb-mouse,bus=xhci.0,port=1.3.5 -device usb-mouse,bus=xhci.0,port=1.3.6
             -device usb-mouse,bus=xhci.0,port=1.3.7)
-    elif [[ "$name" = @(usb-net|driver-vm-usb|driver-vm-restart) ]]; then
+    elif [[ "$name" = @(usb-net|driver-vm-usb|driver-vm-restart|driver-vm-restart-hub) ]]; then
         # QEMU's own network behind the adapter, which nothing outside sees, with a web server on three ports: HTTP,
         # and HTTPS with a certificate from the authority that TEST_FETCH trusts and from another.
         local web="guestfwd=tcp:10.0.2.100" answer="cmd:python3 -I tests/http_answer.py"
         devices=(-device qemu-xhci,id=xhci
             -netdev "user,id=net0,restrict=on,$web:80-$answer,$web:443-$answer p256,$web:444-$answer rsa"
             -device usb-net,id=adapter,netdev=net0,bus=xhci.0)
+        [[ "$name" = *-hub ]] && devices=("${devices[@]:0:2}" -device usb-hub,bus=xhci.0,port=1 "${devices[@]:2}") && devices[-1]+=,port=1.2
     elif [[ "$name" = driver-vm-@(*-sound|sound)-* ]]; then
         # A sound controller in the chipset's chip, as in real computers. QEMU looks at its clock often enough for 512 frames.
         devices=(-nic none -device ich9-intel-hda,addr=0x1f.6 -device hda-output,audiodev=ears
@@ -2151,12 +2151,44 @@ sys.exit(0 if ok else 1)
 selected=$(echo "$CASES" | awk -v f="$FILTER" -v g="$GROUP" '
     NF==6 && index($1, f) && (g=="all" || (g=="timer" && $1 ~ /^timer-/) || (g=="general" && $1 !~ /^timer-/))
 ')
-# A shard: the cases the resource budget is measured on (tests/measure.sh) stay
-# together in shard 1, the others are dealt out in turn, so every case is in
-# exactly one shard (tests/check_shards.sh).
-selected=$(awk -v shard="${SHARD%/*}" -v shards="${SHARD#*/}" '
-    $1=="release-boot-bios-smp1" || $1=="release-boot-bios" || $1=="selftest-bios" { if (shard==1) print; next }
-    n++ % shards == shards - shard
+# How long the longest cases take in CI, in seconds (measured 2026-12-31); any other counts as 25. A new long case is added here.
+# Only the split into shards and the order depend on it: a wrong number makes a shard slower and loses no case.
+SECONDS_IN_CI="
+update-file=412 install-beside=256 install-disks=208 install-by-hand-usb=169 install-by-hand-stick=152
+install-partitions=151 linux-programs=139 usb-net=126 linux-shell=120 install-by-hand=105 linux-windows=102
+linux-confine=98 selftest-uefi-intel=96 linux-wine=92 selftest-uefi=86 high-memory=84 selftest-no-i8042=81
+hwtest-skipped-acpi=77 linux-filter=76 selftest-bios-intel=76 linux-gtk=72 selftest-bios-qemu64=72
+selftest-bios-smp1=70 selftest-bios=69 linux-libraries=67 core-threads-more=64 usb-log-save=64
+parked-bios-smp20=63 memory-full=62 hwtest-usb-log=59 linux-many-windows=59 json-bios=56 ap-alloc-fail=52
+driver-vm-usb=52
+"
+# The longest first, so that none of them runs alone at the end. A shard (tests/check_shards.sh) then is dealt cases so that all take
+# about as long: each goes to the one with the least so far. The cases that the resource budget is measured on (tests/measure.sh) stay
+# together in shard 1. Those that run alone (below) count for the three that run at once, and shard 2 also has what
+# .github/workflows/test.yml runs after the cases (the hypervisor's guest and Secure Boot, 190 s).
+selected=$(awk -v shard="${SHARD%/*}" -v shards="${SHARD#*/}" -v known="$SECONDS_IN_CI" '
+    BEGIN {
+        split(known, pairs); for (i in pairs) { split(pairs[i], pair, "="); takes[pair[1]] = pair[2] }
+        load[2] = 3 * 190
+    }
+    {
+        line[NR] = $0; name[NR] = $1; time[NR] = $1 in takes ? takes[$1] : 25
+        cost[NR] = $1 ~ /^(timer-|parked-bios-smp20$|core-threads-)/ ? 3 * time[NR] : time[NR]
+        if ($1 == "release-boot-bios-smp1" || $1 == "release-boot-bios" || $1 == "selftest-bios") { in_shard[NR] = 1; load[1] += cost[NR] }
+    }
+    END {
+        for (n = 1; n <= NR; n++) {
+            next_one = 0
+            for (i = 1; i <= NR; i++) if (!(i in done) && (!next_one || time[i] > time[next_one])) next_one = i
+            i = next_one; done[i] = 1
+            if (!(i in in_shard)) {
+                least = 1
+                for (k = 2; k <= shards; k++) if (load[k] + 0 < load[least] + 0) least = k
+                in_shard[i] = least; load[least] += cost[i]
+            }
+            if (in_shard[i] == shard) print line[i]
+        }
+    }
 ' <<< "$selected")
 [ -n "$selected" ] || { echo "No cases match '$FILTER' in shard $SHARD." >&2; exit 2; }
 if [ "$LIST" = 1 ]; then
@@ -2493,6 +2525,10 @@ while read -r name _; do
         # show the end of the serial console and QEMU's own log (resets with
         # register dump, guest errors), so the failure can be understood
         # straight from the CI log. Artifacts can't always be downloaded.
+        # What a self-test that failed said of it: `TEST: <its id> ...`.
+        sed -n 's/^TEST: selftest \([a-z0-9_]*\) fail.*/\1/p' "$OUT/$name.log" | sort -u | while read -r id; do
+            grep -a "^TEST: $id " "$OUT/$name.log" | tail -5 | sed 's/^/      /'
+        done
         # An unexpected exception in the kernel: show the registers (`exception_regs`).
         grep -a '^TEST: exception_regs' "$OUT/$name.log" | sed 's/^/      /'
         case $verdict in

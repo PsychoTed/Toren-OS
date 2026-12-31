@@ -104,7 +104,7 @@ USB adapter / phone          Linux driver VM         native driver, if any
   answer comes to the same socket, and has to fit in one packet. One program can have four questions waiting.
 * **A capability with fewer rights** (`LIMIT`) is what a program gets that the user starts. `net-service` makes it with the
   rights and a number of its own in the badge, and it cannot be turned into one with more. The program, with those it
-  starts, may have 32 sockets on the network, 128 others and four waiting requests. The shell's `udp` uses one too. `CHANGE` gives it other rights while the
+  starts, may have 192 sockets on the network, 128 others and four waiting requests. The shell's `udp` uses one too. `CHANGE` gives it other rights while the
   program runs, and ends at once what it may no longer do (`rights.rs`). That is how the user takes the internet from an app.
 * **`fetch` is a program of its own** (`user/fetch`), because what a server sends is a stranger's: it gets a capability for the
   internet and the home network, the page's address, and nothing else. What it receives is written as plain text, without control characters. Its

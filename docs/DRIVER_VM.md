@@ -107,13 +107,13 @@ Linux prints goes to the hardware log (`log hw`), which also gets the latest 32 
 Half of each network address, and USB serial numbers, are replaced with `x`. On the screen it comes only if the guest ends by itself. On a machine
 without virtualization `vm-host` does not start, and the USB driver uses the adapters it can itself.
 
-**When Linux ends, it is started again**, at most three times. The kernel starts a new `vm-host`, and the log says
+**When Linux ends, it is started again**, as long as Toren runs (DOS-344): three times in a row at once, and after that with a pause first,
+10 seconds and then twice as long each time, up to five minutes. A Linux that has run for ten minutes starts from the beginning. The kernel starts a new `vm-host`, and the log says
 `Driver VM: ended (...); starting it again`. The programs at the other end of its links (`xhci-driver`, `net-service`)
 look every two seconds whether it still runs, with a `notify_signal` that signals nothing. So Toren says that there is
 no network instead of waiting for one, and the USB driver offers its device to the new guest. A Wi-Fi network that is
 remembered on the disk is joined again. Any other went with the old guest, password included: `wifi` then says that
-Linux ended and that the network has to be named again. After the third time the network through Linux stays off
-until Toren restarts.
+Linux ended and that the network has to be named again. During a pause there is no network through Linux.
 
 ## USB devices
 
@@ -135,6 +135,8 @@ Linux: driver, vhci-hcd -- init program -- virtio port `usb` | vm-host -- user/u
   endpoint. For them the driver also tells the controller to start those endpoints over, as the device does. Setting the
   address is refused: the address is Toren's.
 * **A closed port means unplugged.** The init program closes its end too, and only then does the next device come.
+* **A new guest gets a new device.** When the guest has ended or broke the protocol, `xhci-driver` resets the device's port, on
+  the controller or on a hub, and finds the device again. It would otherwise still have in it what the last Linux told it (DOS-342).
 * **A USB driver that is started again** (`log save`) offers its device anew. `vm-host` knows the driver by the badge of
   its capability, and unplugs the old device first.
 
@@ -261,8 +263,8 @@ desktop's compositor (ABI `desktop-wifi`), to nobody else, and only when the boo
 
 **On the desktop** the network icon in the tray shows the state: a cross without a network, dots while joining, nothing beside
 it when joined, and a question mark when no card is known. A click opens a panel with the networks in reach. One that is
-remembered or open is joined at once, and any other asks for its password there. After that the panel asks if the network is
-to be remembered. While a wired card with a cable carries the traffic, the panel and `wifi` say so. It also searches again and disconnects. Hidden networks, and forgetting one, need the shell's `wifi`.
+remembered or open is joined at once, and any other asks for its password there. A box beside the password, chosen from the start,
+says if the network is to be remembered (Tab or a click changes it). It is remembered once it is joined, also if the panel is closed by then. While a wired card with a cable carries the traffic, the panel and `wifi` say so. It also searches again and disconnects. Hidden networks, and forgetting one, need the shell's `wifi`.
 
 * **The compositor draws the panel and takes its keys,** so no program can read the password. It lies above every window, has
   the fixed colours and the mark `System` of a trusted surface, and closes when the secure attention key is pressed. A program
@@ -273,7 +275,7 @@ to be remembered. While a wired card with a cable carries the traffic, the panel
   for each character and does not put it in its history. Our programs overwrite their copies once it is passed on; the
   copies the kernel makes on the way (console keys, messages) are not overwritten. The test looks for it in the log.
 * **Remembered networks** ([ADR-0048](adr/0048-remembered-wifi-networks.md)): after a login the shell asks if the network is
-  to be remembered. `vm-host` keeps it in `/system/secrets/wifi`, which only it can reach, and joins the one used last after
+  to be remembered; the panel has a box for it beside the password. `vm-host` keeps it in `/system/secrets/wifi`, which only it can reach, and joins the one used last after
   the next start. Another one is tried when that is not in reach. On a disk that is not
   encrypted `tfs-server` encrypts that file itself, but with a key that lies on the same disk: **whoever takes the disk can read the
   password**, and the shell and the panel say so before the user answers. No call gives a password back. Without a disk, as when Toren runs from the
@@ -283,7 +285,12 @@ to be remembered. While a wired card with a cable carries the traffic, the panel
 * `wifi --scan` lists the networks in reach, the 32 strongest, with their strength. Whoever has an access point nearby
   chooses its name and the list comes through Linux, so `vm-host` checks its form and the shell shows no control
   characters. The names are not in the log.
-* The guest searches twice before it says that a network is not there, because the first search may have begun before the
+* **Searches are kept short for the user,** because a card takes some seconds to listen on all channels. The guest does it once
+  on its own as soon as it has the card, and sends nothing meanwhile (a passive scan). Whoever opens the panel within three minutes gets that list
+  at once; every search after that is a new one. A network from the list is then looked for only on the channels where it was heard, and on
+  all of them if it is no longer there. With the imitated access point the list went from 3.9 s to 0.02 s, and joining 12 seconds after
+  the search from 4.0 s to 0.3-0.5 s.
+* The guest searches all channels twice before it says that a network is not there, because the first search may have begun before the
   network was named. All a bad guest can do with its answers is to claim a wrong state or wrong networks.
 * `wifi` alone also says whether Linux has a card that it can use.
 * **Tried on a real card** on 2026-12-22: a Surface Pro 2 (Marvell 88W8797 on USB), with Toren directly on the hardware.

@@ -19,12 +19,13 @@ const FIRST_BIT: u32 = 3;
 /// All of them: more than one for a socket that is shared.
 pub const DOORS: usize = SOCKETS + ENDS + 64;
 /// Those of one program, with the ones that it started.
-const PROGRAM_DOORS: usize = 192;
+const PROGRAM_DOORS: usize = 384;
 /// Calls through one door before the next one gets its turn.
 const TURN: usize = 16;
 /// Notifications of all sockets together. Each is an entry in this program's table, as the sockets
-/// and the link are.
-const WATCHERS: usize = DOORS;
+/// and the link are, and that table has room for 1023.
+const WATCHERS: usize = 384;
+const _: () = assert!(DOORS + WATCHERS < 1000);
 
 /// Where a socket is.
 #[derive(Clone, Copy, Eq, PartialEq)]

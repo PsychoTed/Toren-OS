@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! What the person has answered so far, and what follows from it. Nothing is written before the last page.
 
+use crate::devices::{Device, devices};
 use crate::field::{Field, Fields, WORDS};
 use crate::ids;
+use crate::network::Network;
 use crate::places::{Place, fold, places};
 use alloc::collections::VecDeque;
 use alloc::string::{String, ToString};
@@ -32,6 +34,8 @@ const SHARED: &str = "SHARED";
 pub enum Job {
     Installer(Request),
     Setting(logs::Request),
+    /// To the driver VM: the operation of protocol 11, and what goes with it.
+    Wifi(u32, Zeroizing<Vec<u8>>),
 }
 
 pub enum Answer {
@@ -41,8 +45,12 @@ pub enum Answer {
     /// The installation has begun, or why it has not.
     Begun(Refusal),
     State(State),
+    /// Whether the computer restarts now.
+    Restarts(bool),
     /// Whether the language or the keyboard layout was changed.
     Setting(bool),
+    /// The driver VM's. `None`: it does not answer.
+    Wifi(Option<Vec<u8>>),
     /// There is no answer.
     None,
 }
@@ -56,6 +64,8 @@ pub trait System {
     /// That this window uses now.
     fn language(&self) -> &'static str;
     fn keyboard(&self) -> Layout;
+    /// What the kernel knows about the devices (`sys_info`, kind 9).
+    fn devices(&self) -> Vec<u8>;
     /// For which words of the recovery key are asked for. Not secret.
     fn numbers(&self) -> [u8; WORDS];
 }
@@ -67,10 +77,16 @@ pub enum Page {
     /// It does not answer, or there is no disk.
     NoWay,
     Place,
+    /// The network. Everything works without.
+    Network,
+    /// What Toren can do with this computer.
+    Devices,
     Disk,
     Size,
     /// Every partition by itself.
     Table,
+    /// What the installed Toren fetches.
+    Programs,
     Password,
     Words,
     /// Four of the words are typed back.
@@ -106,9 +122,16 @@ pub enum Msg {
     Look,
     /// How far is it?
     Ask,
+    /// Look at the network.
+    Listen,
+    Near(usize),
+    Join,
+    /// [`GAMES`] or [`BROWSER`].
+    Program(u8),
     Next,
     Back,
     Again,
+    Restart,
     Language(Language),
     Keymap(Keymap),
     City(usize),
@@ -142,7 +165,9 @@ enum Asked {
     Secrets,
     Begin,
     State,
+    Restart,
     Setting,
+    Wifi(u32),
 }
 
 pub struct Setup<S> {
@@ -177,10 +202,17 @@ pub struct Setup<S> {
     pub suggests: bool,
     pub weak: bool,
     pub card: bool,
+    pub network: Network,
+    pub devices: Vec<Device>,
+    pub programs: u8,
     pub secrets: Option<Secrets>,
     /// Which words are asked for, from 0.
     pub asked_words: [usize; WORDS],
     pub state: State,
+    /// How many times the installer has answered: what moves on the page moves with it.
+    pub beats: u32,
+    /// The computer was asked to restart.
+    pub restarts: bool,
     /// How many times in a row there was no state.
     silent: u8,
     /// Why it does not go on.
@@ -214,9 +246,14 @@ impl<S: System> Setup<S> {
             suggests: false,
             weak: false,
             card: false,
+            network: Network::default(),
+            devices: Vec::new(),
+            programs: 0,
             secrets: None,
             asked_words: [0; WORDS],
             state: State::default(),
+            beats: 0,
+            restarts: false,
             silent: 0,
             trouble: None,
         };
@@ -257,6 +294,7 @@ impl<S: System> Setup<S> {
         match answer {
             Answer::State(state) => {
                 self.silent = 0;
+                self.beats = self.beats.wrapping_add(1);
                 let page = match state.phase {
                     Phase::Waits => None,
                     Phase::Done => Some(Page::Done),
@@ -288,6 +326,11 @@ impl<S: System> Setup<S> {
                 self.choose_words(&secrets);
                 self.secrets = Some(secrets);
             }
+            Answer::Restarts(true) => {}
+            Answer::Restarts(false) => {
+                self.restarts = false;
+                self.trouble = Some(ids::NOT_RESTARTED);
+            }
             Answer::Begun(Refusal::None) => {
                 self.forget();
                 self.state = State::default();
@@ -310,9 +353,22 @@ impl<S: System> Setup<S> {
                     self.look_again();
                 }
             }
+            Answer::Wifi(answer) => {
+                if let Asked::Wifi(op) = asked
+                    && self.network.take(op, answer.as_deref())
+                    && self.page == Page::Network
+                    && self.network.needs_password()
+                {
+                    // To type it again.
+                    self.typed = Some(Field::Wifi);
+                }
+            }
             Answer::Setting(true) => self.trouble = None,
             Answer::Setting(false) => self.trouble = Some(ids::NOT_CHANGED),
             Answer::None => match asked {
+                Asked::Wifi(op) => {
+                    self.network.take(op, None);
+                }
                 Asked::Setting => self.trouble = Some(ids::NOT_CHANGED),
                 // Asked again in a while, but not for ever: it can have ended.
                 Asked::State if self.page == Page::Works => {
@@ -367,8 +423,9 @@ impl<S: System> Setup<S> {
     /// Nothing secret is kept longer than it is of use.
     fn forget(&mut self) {
         self.secrets = None;
+        self.network.forget();
         let words = (0..WORDS).map(Field::Word);
-        for field in words.chain([Field::Password, Field::Again, Field::Code]) {
+        for field in words.chain([Field::Password, Field::Again, Field::Code, Field::Wifi]) {
             self.fields.clear(field);
         }
     }
@@ -689,7 +746,7 @@ impl<S: System> Setup<S> {
             Page::Table => self.act.is_none(),
             Page::Password => !self.encrypted || self.secrets.is_some(),
             Page::Check => self.asked.is_none(),
-            Page::Words | Page::Repeat => true,
+            Page::Network | Page::Devices | Page::Programs | Page::Words | Page::Repeat => true,
             _ => false,
         };
         ready && self.missing().is_none()
@@ -698,6 +755,9 @@ impl<S: System> Setup<S> {
     fn go(&mut self, page: Page) {
         self.page = page;
         self.act = None;
+        if page == Page::Devices {
+            self.devices = devices(&self.system.devices(), &self.network);
+        }
         self.typed = match page {
             Page::Place => Some(Field::City),
             Page::Size => Some(Field::Size),
@@ -716,17 +776,35 @@ impl<S: System> Setup<S> {
             _ => Page::Size,
         };
         let pages: &[Page] = match (finish, self.encrypted) {
-            (true, _) => &[Page::Place, Page::Disk, Page::Check],
+            (true, _) => &[
+                Page::Place,
+                Page::Network,
+                Page::Devices,
+                Page::Disk,
+                Page::Check,
+            ],
             (_, true) => &[
                 Page::Place,
+                Page::Network,
+                Page::Devices,
                 Page::Disk,
                 space,
+                Page::Programs,
                 Page::Password,
                 Page::Words,
                 Page::Repeat,
                 Page::Check,
             ],
-            _ => &[Page::Place, Page::Disk, space, Page::Password, Page::Check],
+            _ => &[
+                Page::Place,
+                Page::Network,
+                Page::Devices,
+                Page::Disk,
+                space,
+                Page::Programs,
+                Page::Password,
+                Page::Check,
+            ],
         };
         let at = pages.iter().position(|page| *page == self.page)?;
         let next = if forward {
@@ -741,13 +819,16 @@ impl<S: System> Setup<S> {
     pub fn step(&self) -> (usize, usize) {
         let place = match self.page {
             Page::Place => 1,
-            Page::Disk => 2,
-            Page::Size | Page::Table => 3,
-            Page::Password => 4,
-            Page::Words | Page::Repeat => 5,
-            _ => 6,
+            Page::Network => 2,
+            Page::Devices => 3,
+            Page::Disk => 4,
+            Page::Size | Page::Table => 5,
+            Page::Programs => 6,
+            Page::Password => 7,
+            Page::Words | Page::Repeat => 8,
+            _ => 9,
         };
-        (place, 6)
+        (place, 9)
     }
 
     fn next(&mut self) {
@@ -799,6 +880,8 @@ impl<S: System> Setup<S> {
                 _ => "us".into(),
             },
             zone: self.zone.name().into(),
+            network: self.network.kept(),
+            programs: self.programs,
             code,
         };
         self.ask(Asked::Begin, Request::Start(order));
@@ -820,6 +903,16 @@ impl<S: System> Setup<S> {
         }
     }
 
+    fn join(&mut self) {
+        if let Some((op, request)) = self.network.join(self.fields.get(Field::Wifi)) {
+            self.fields.clear(Field::Wifi);
+            self.typed = None;
+            self.queue
+                .push_back((Asked::Wifi(op), Job::Wifi(op, request)));
+            self.go_on();
+        }
+    }
+
     /// Enter goes to the next field that is empty, and then on.
     fn enter(&mut self) {
         let next = match (self.page, self.typed) {
@@ -829,6 +922,8 @@ impl<S: System> Setup<S> {
         };
         if self.act.is_some() {
             self.apply();
+        } else if self.page == Page::Network && self.typed.is_some() {
+            self.join();
         } else if next.is_some() {
             self.typed = next;
         } else if self.page != Page::Check {
@@ -902,6 +997,27 @@ impl<S: System> App for Setup<S> {
                 }
                 return Task::None;
             }
+            Msg::Listen => {
+                if !self.busy() {
+                    let op = self.network.question();
+                    let job = Job::Wifi(op, Zeroizing::default());
+                    self.queue.push_back((Asked::Wifi(op), job));
+                    self.go_on();
+                }
+                return Task::None;
+            }
+            Msg::Near(at) => {
+                if self.network.chosen != Some(at) {
+                    self.fields.clear(Field::Wifi);
+                }
+                self.network.chosen = Some(at);
+                self.typed = self.network.needs_password().then_some(Field::Wifi);
+            }
+            Msg::Join => self.join(),
+            Msg::Program(which) => {
+                self.programs ^= which;
+                return Task::None;
+            }
             Msg::Next => self.next(),
             Msg::Back => {
                 self.trouble = None;
@@ -913,6 +1029,13 @@ impl<S: System> App for Setup<S> {
                 // Everything is looked at anew: the disk is not as it was.
                 self.forget();
                 self.look_again();
+            }
+            Msg::Restart => {
+                if !self.restarts {
+                    self.restarts = true;
+                    self.trouble = None;
+                    self.ask(Asked::Restart, Request::Restart);
+                }
             }
             Msg::Language(language) => {
                 let request = logs::Request::Language(language);
@@ -1027,6 +1150,9 @@ impl<S: System> App for Setup<S> {
         match self.page {
             Page::Place => {
                 timers.push(every("language", Duration::from_millis(250), Msg::Look));
+            }
+            Page::Network => {
+                timers.push(every("network", Duration::from_millis(500), Msg::Listen));
             }
             Page::Works => timers.push(every("state", Duration::from_millis(400), Msg::Ask)),
             _ => {}

@@ -27,14 +27,19 @@ impl Writer {
         self.bytes.extend_from_slice(&value.to_le_bytes());
     }
 
+    /// At most 255 bytes, which the caller sees to.
+    pub fn short(&mut self, bytes: &[u8]) {
+        self.u8(bytes.len() as u8);
+        self.bytes.extend_from_slice(bytes);
+    }
+
     /// At most 255 bytes: what is longer is cut between two characters.
     pub fn text(&mut self, text: &str) {
         let mut end = text.len().min(255);
         while !text.is_char_boundary(end) {
             end -= 1;
         }
-        self.u8(end as u8);
-        self.bytes.extend_from_slice(&text.as_bytes()[..end]);
+        self.short(&text.as_bytes()[..end]);
     }
 }
 
@@ -71,9 +76,13 @@ impl<'a> Reader<'a> {
         self.array().map(u64::from_le_bytes)
     }
 
-    pub fn text(&mut self) -> Result<String, DecodeError> {
+    pub fn short(&mut self) -> Result<&'a [u8], DecodeError> {
         let len = self.u8()?;
-        let text = core::str::from_utf8(self.take(len.into())?);
+        self.take(len.into())
+    }
+
+    pub fn text(&mut self) -> Result<String, DecodeError> {
+        let text = core::str::from_utf8(self.short()?);
         text.map(String::from).map_err(|_| DecodeError::Value)
     }
 

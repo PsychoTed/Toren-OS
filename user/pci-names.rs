@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Readable names for the PCI devices `hwinfo` lists: common network, Wi-Fi and storage
+//! Readable names for PCI devices, as `hwinfo` and the installer's window list them: common network, Wi-Fi and storage
 //! controllers, and the maker of others. The IDs were checked against pci.ids (2025-03); the
 //! names are our own short forms. A missing device costs nothing but its name.
 

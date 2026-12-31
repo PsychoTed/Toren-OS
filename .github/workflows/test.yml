@@ -85,7 +85,7 @@ jobs:
       - name: Test guest of the hypervisor
         if: matrix.shard == 2
         run: make test-virtual-guest-emulated
-      # In the shard whose cases take the least time.
+      # `tests/run.sh` gives this shard fewer cases for it.
       - name: Secure Boot, with keys made for the test
         if: matrix.shard == 2
         run: python3 -I tests/secure_boot.py build/iso_root build/toren-x86_64.iso

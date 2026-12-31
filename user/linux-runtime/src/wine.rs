@@ -159,18 +159,26 @@ started() {
     set -- "$starts"/*
     [ -e "$1" ]
 }
+has_driver() {
+    wine reg query 'HKLM\System\CurrentControlSet\Control\Video' /s /v GraphicsDriver >/dev/null 2>&1
+}
 up=$(mktemp)
 : > "$starts/desktop"
 # By its name alone, Wine's `start` starts it, which uses the desktop itself.
 while started; do sleep 5; done 3<&- | wine cmd /c 'echo up & pause' 3<&- >"$up" &
 holder=$!
 until [ -s "$up" ] || ! kill -0 $holder; do sleep 0.1; done
-wine 'C:\windows\system32\explorer.exe' /desktop 3<&- &
-desktop=$!
-until wine reg query 'HKLM\System\CurrentControlSet\Control\Video' /s /v GraphicsDriver >/dev/null 2>&1; do
-    kill -0 $desktop || break
-    sleep 0.1
+# It can end before that, when it has waited too long for the rest of Wine, or finds another one that is not done either.
+for try in $(seq 30); do
+    wine 'C:\windows\system32\explorer.exe' /desktop 3<&- &
+    desktop=$!
+    until has_driver; do
+        kill -0 $desktop 2>/dev/null || { sleep 1; has_driver && break 2; continue 2; }
+        sleep 0.1
+    done
+    break
 done
+has_driver || echo "toren: Wine has no desktop"
 IFS= read -r program <&3
 while IFS= read -r next <&3; do (start "$next") 3<&- & done &
 (start "$program") 3<&-
@@ -563,7 +571,7 @@ mod tests {
     }
 
     /// With a Wine that writes down where it is and what it is asked, and a server that ends after the third program and the one that a
-    /// shortcut names, which goes on when all three are done.
+    /// shortcut names, which goes on when all three are done. Wine's desktop ends the first time before it is ready (DOS-322).
     #[test]
     fn the_desktop_starts_several_programs() {
         use std::io::Write;
@@ -579,7 +587,7 @@ mod tests {
         for (name, script) in [
             (
                 "wine",
-                "case $1 in\ncmd) echo up; cat; echo held >> $HOME/log ;;\nstart) echo \"${PWD##*/}: $*\" >> $HOME/log; cat ;;\nesac",
+                "case $1 in\ncmd) echo up; cat; echo held >> $HOME/log ;;\nstart) [ -e $HOME/driver ] || echo early >> $HOME/log; echo \"${PWD##*/}: $*\" >> $HOME/log; cat ;;\nreg) [ -e $HOME/driver ] ;;\n*explorer.exe) echo >> $HOME/desktops; [ $(wc -l < $HOME/desktops) = 1 ] || : > $HOME/driver ;;\nesac",
             ),
             (
                 "wineserver",
@@ -667,6 +675,8 @@ mod tests {
                 format!("downloads: start /wait /unix {at}/b.lnk"),
             ]
         );
+        let desktops = std::fs::read_to_string(home.join("desktops")).unwrap();
+        assert_eq!(desktops.lines().count(), 2);
         let parts = std::fs::read_link(home.join(".wine/dosdevices/w:")).unwrap();
         assert_eq!(parts.as_os_str(), "/app/share/wine");
         std::fs::remove_dir_all(home).unwrap();

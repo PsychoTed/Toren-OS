@@ -19,6 +19,8 @@ use crate::target::{EventRegisters, Rings, RootPorts, dma_read, dma_write, repor
 /// The hub fields xHCI keeps in the Slot Context arrived with 0.96 (Linux
 /// xhci_update_hub_device); 0.95 sets only the Hub bit, by Evaluate Context.
 const HUB_FIELDS_VERSION: u16 = 0x96;
+/// Time for a device's slot to go before its port is reset (`start_over`).
+const START_OVER_NS: u64 = 100_000_000;
 
 impl Endpoint0 {
     /// The Slot Context's first three words for this device: route string,
@@ -259,6 +261,25 @@ pub(in crate::target) fn retire_below(slots: &mut Slots, location: Location) {
         if location.contains(slot.location()) && !slot.retiring() {
             slot.queue_retirement();
         }
+    }
+}
+
+/// Resets the hub port that the device at `location` is on, a little later, so that its slot can go first. Then it comes
+/// back like one that has just been plugged in. Nothing for a device without a hub.
+pub(in crate::target) fn start_over(slots: &mut Slots, location: Location, now: u64) {
+    let Some(above) = location.depth.checked_sub(1) else {
+        return;
+    };
+    let port = (location.route >> (4 * u32::from(above))) as usize & 15;
+    let hub = slots
+        .iter_mut()
+        .flatten()
+        .filter(|slot| slot.location().depth == above && slot.location().contains(location))
+        .find_map(ActiveSlot::hub_mut);
+    if let Some(state) = hub.and_then(|hub| hub.states.get_mut(port.checked_sub(1)?))
+        && matches!(state, HubPort::Present)
+    {
+        *state = HubPort::Debounce(now.saturating_add(START_OVER_NS));
     }
 }
 

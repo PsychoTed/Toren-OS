@@ -3,12 +3,15 @@
 //! the window must go on drawing meanwhile.
 
 use crate::setup::{Answer, Job, System};
+use crate::wifi;
 use alloc::boxed::Box;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicPtr, Ordering};
-use libtoren::wire::MAX_MESSAGE;
-use libtoren::{Deadline, Endpoint, Message, Notification, clock_get};
+use libtoren::sysinfo::{self, kind};
+use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE, Packet, header};
+use libtoren::{Deadline, Endpoint, Handle, Message, Notification, clock_get, sys_info};
 use toren_gui::app::Layout;
 use toren_settings::logs::{self, Logs};
 use toren_setup::{Computer, Disk, Refusal, Request, Secrets, State};
@@ -20,6 +23,8 @@ const STACK_BYTES: u64 = 64 * 1024;
 const MAP_WRITE: u64 = 1;
 /// The installer answers when it has found the disks, and a USB disk takes its time.
 const TIME: u64 = 60_000_000_000;
+/// The driver VM answers at once, or there is none on this computer.
+const WIFI_TIME: u64 = 3_000_000_000;
 
 /// The next job, or the last answer: a `Box`, taken with a swap.
 struct Slot<T>(AtomicPtr<T>);
@@ -51,19 +56,37 @@ struct Shared {
     wake: Notification,
     installer: Option<Endpoint>,
     settings: Option<Endpoint>,
+    /// The driver VM, for the network.
+    wifi: Option<Endpoint>,
 }
 
 /// `None` if the thread could not be started.
-pub struct Engine(Option<&'static Shared>);
+pub struct Engine {
+    shared: Option<&'static Shared>,
+    /// Tells which devices the computer has, and nothing else.
+    info: Option<Handle>,
+}
 
 impl Engine {
     /// Called once.
-    pub fn new(installer: Option<Endpoint>, settings: Option<Endpoint>) -> Self {
-        Self(start(installer, settings))
+    pub fn new(
+        installer: Option<Endpoint>,
+        settings: Option<Endpoint>,
+        wifi: Option<Endpoint>,
+        info: Option<Handle>,
+    ) -> Self {
+        Self {
+            shared: start(installer, settings, wifi),
+            info,
+        }
     }
 }
 
-fn start(installer: Option<Endpoint>, settings: Option<Endpoint>) -> Option<&'static Shared> {
+fn start(
+    installer: Option<Endpoint>,
+    settings: Option<Endpoint>,
+    wifi: Option<Endpoint>,
+) -> Option<&'static Shared> {
     let stack = libtoren::window(STACK);
     let wake = Notification::create().ok()?;
     // SAFETY: nothing else uses the place, and `new` is called once.
@@ -75,6 +98,7 @@ fn start(installer: Option<Endpoint>, settings: Option<Endpoint>) -> Option<&'st
         wake: Notification(wake.handle()),
         installer,
         settings,
+        wifi,
     }));
     core::mem::forget(wake);
     let entry = setup_engine_entry as *const () as u64;
@@ -86,14 +110,14 @@ fn start(installer: Option<Endpoint>, settings: Option<Endpoint>) -> Option<&'st
 
 impl System for Engine {
     fn start(&mut self, job: Job) {
-        if let Some(shared) = self.0 {
+        if let Some(shared) = self.shared {
             shared.job.put(job);
             let _ = shared.wake.signal(1);
         }
     }
 
     fn answer(&mut self) -> Option<Answer> {
-        self.0
+        self.shared
             .map_or(Some(Answer::None), |shared| shared.answer.take())
     }
 
@@ -103,6 +127,14 @@ impl System for Engine {
 
     fn keyboard(&self) -> Layout {
         toren_app::keyboard()
+    }
+
+    fn devices(&self) -> Vec<u8> {
+        let mut answer = vec![0; sysinfo::MAX];
+        let length = (self.info).and_then(|info| sys_info(info, kind::PCI, &mut answer, 0).ok());
+        // Cut or not, what is there are whole records.
+        answer.truncate(length.unwrap_or(0));
+        answer
     }
 
     fn numbers(&self) -> [u8; 4] {
@@ -138,6 +170,11 @@ fn run(shared: &Shared, job: Job) -> Option<Answer> {
             let is_set = matches!(answer, Some(logs::Answer::Setting(true)));
             return Some(Answer::Setting(is_set));
         }
+        Job::Wifi(op, payload) => {
+            return Some(Answer::Wifi(
+                shared.wifi.and_then(|to| ask_wifi(to, op, &payload)),
+            ));
+        }
         Job::Installer(request) => request,
     };
     let bytes = ask(shared.installer?, &request)?;
@@ -147,7 +184,26 @@ fn run(shared: &Shared, job: Job) -> Option<Answer> {
         Request::Secrets => Answer::Secrets(Secrets::decode(&bytes).ok()?),
         Request::Start(_) | Request::Finish { .. } => Answer::Begun(Refusal::decode(&bytes).ok()?),
         Request::State => Answer::State(State::decode(&bytes).ok()?),
+        Request::Restart => Answer::Restarts(Refusal::decode(&bytes).ok()? == Refusal::None),
     })
+}
+
+/// `None`: no answer, or the request made no sense to it.
+fn ask_wifi(to: Endpoint, op: u32, payload: &[u8]) -> Option<Vec<u8>> {
+    // With room for any answer from the start, so that a password leaves no copy behind.
+    let mut buf = Zeroizing::new(vec![0; HEADER_SIZE + wifi::NEARBY_MAX]);
+    buf.get_mut(HEADER_SIZE..HEADER_SIZE + payload.len())?
+        .copy_from_slice(payload);
+    let version = wifi::VERSION;
+    let len = header(&mut buf, wifi::PROTOCOL, version, op, 0, payload.len()).ok()?;
+    let mut message = Message::new(&mut buf).ok()?;
+    message.set_len(len).ok()?;
+    let until = clock_get().ok()?.saturating_add(WIFI_TIME);
+    to.call(&mut message, Deadline::At(until)).ok()?;
+    let packet = Packet::decode(message.bytes()).ok()?;
+    let is_answer =
+        (packet.protocol, packet.version, packet.op) == (wifi::PROTOCOL, version, wifi::OK);
+    is_answer.then(|| packet.payload.into())
 }
 
 fn ask(installer: Endpoint, request: &Request) -> Option<Zeroizing<Vec<u8>>> {
