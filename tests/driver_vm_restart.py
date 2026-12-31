@@ -4,7 +4,8 @@
     driver_vm_restart.py <QEMU monitor socket> <serial log> <case>
 
 The kernel case `driver_vm_restart` kills `vm-host` for each Enter, which nothing in Toren expects. Every time Toren must say
-that there is no network, and be online through the next Linux without help. The fourth time it gives up, and says so.
+that there is no network, and be online through the next Linux without help. The fourth time in a row it waits for ten
+seconds first, and says so (DOS-344).
 With `hub` in the name of the case the USB adapter is behind a hub, and with `pci` the network is a card on PCI, which Toren lends to each Linux in turn (ADR-0067). Exit status 0 if all is well; QEMU is stopped at the end in either case.
 """
 import re
@@ -13,7 +14,8 @@ import sys
 import time
 from pathlib import Path
 
-RESTARTS = 3
+AT_ONCE = 3
+PAUSE = 10
 
 
 def main():
@@ -58,20 +60,20 @@ def main():
             wait_for(rb"driver_vm_restart ready", 0, 120)
             online(0)
             print(f"{time.monotonic() - began:5.1f} s  online", flush=True)
-            for ended in range(RESTARTS + 1):
+            for ended in range(AT_ONCE + 1):
                 start = len(text())
                 connection.sendall(b"sendkey ret 40\n")
                 wait_for(rb"driver_vm_restart killed=true", start, 30)
-                again = ended < RESTARTS
-                wait_for(rb"Driver VM: ended \(Killed\); " + (b"starting it again" if again else b"no Wi-Fi"), start, 30)
+                pause = PAUSE if ended == AT_ONCE else 0
+                wait_for(rb"Driver VM: ended \(Killed\)" + (b" again; starting it again in %d s\n" % pause if pause else b"; starting it again\n"), start, 30)
+                said = time.monotonic()
                 wait_for(rb"net-service: no network device", start, 30)
-                if again:
-                    wait_for(rb"vm-host: started again", start, 30)
-                    online(start, True)
-                print(f"{time.monotonic() - began:5.1f} s  " + ("online again" if again else "given up"), flush=True)
-            time.sleep(3)
-            if b"vm-host: started again" in text()[start:]:
-                raise ValueError("the driver VM was started again after the last time")
+                wait_for(rb"vm-host: started again", start, 60)
+                # The guest's clock is not slower than ours, and it can be a little ahead when we see the line.
+                if time.monotonic() - said < pause - 1:
+                    raise ValueError(f"started again after {time.monotonic() - said:.1f} s, not {pause}")
+                online(start, True)
+                print(f"{time.monotonic() - began:5.1f} s  online again", flush=True)
         finally:
             connection.sendall(b"quit\n")
             time.sleep(0.5)

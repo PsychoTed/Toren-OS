@@ -1158,7 +1158,7 @@ the controller without an IOMMU. In `driver-vm-attack-sound-iommu-intel` the att
 
 The case `driver-vm-usb` runs the same script: there the adapter must reach Toren through Linux in the driver VM, on AMD
 virtualization that QEMU emulates. In `driver-vm-restart`, and in `driver-vm-restart-hub` with the adapter behind a hub, the kernel kills `vm-host` four times (`tests/driver_vm_restart.py`): three times Toren
-must say that there is no network, start Linux again and be online through it, and the fourth time say that it gives up. `driver-vm` waits for Linux to start, and `install-virtio` ends by starting it from the installed
+must say that there is no network, start Linux again and be online through it, and the fourth time wait ten seconds first (DOS-344). `driver-vm` waits for Linux to start, and `install-virtio` ends by starting it from the installed
 disk. The other cases have no guest on their medium. `make test-driver-vm-emulated` and `make test-driver-vm` (with KVM) run
 the first two with a guest of your own. `make test-driver-vm-wifi` types `wifi` into the shell (`tests/driver_vm_wifi.py`): a password that is
 too short, a network that is not there, the list of those in reach, one that hides its name, a wrong password and the right one, against an access point imitated in the guest.
