@@ -72,7 +72,7 @@ fn main() -> ExitCode {
         ["restore-key", key, public] => restore_key(&ask, key, public),
         ["sign", key, file, out] => sign(&ask, key, file, out),
         ["check", public, file] => check(public, file),
-        ["new-notice-key", secret, public] => new_notice_key(secret, public),
+        ["new-notice-key", file, public] => new_notice_key(file, public),
         ["sign-notice", public, out, ref files @ ..] if !files.is_empty() => {
             sign_notice(public, out, files)
         }
@@ -319,15 +319,15 @@ fn now() -> Result<u64> {
 }
 
 /// No passphrase and no paper: it is easily replaced, and a thief of it can install nothing.
-fn new_notice_key(secret_file: &str, public: &str) -> Result<()> {
-    nothing_there(&[secret_file, public])?;
+fn new_notice_key(file: &str, public: &str) -> Result<()> {
+    nothing_there(&[file, public])?;
     let secret: key::Secret = key::random()?;
     let line = Zeroizing::new(hex(&secret[..]) + "\n");
     let bytes = NoticeSecret::from_secret(&secret).public();
-    write(secret_file, true, &[line.as_bytes()])?;
+    write(file, true, &[line.as_bytes()])?;
     write(public, false, &[&bytes])?;
     println!(
-        "{secret_file}: put its line in the secret {NOTICE_SECRET} on GitHub, and then delete the file."
+        "{file}: put its line in the secret {NOTICE_SECRET} on GitHub, and then delete the file."
     );
     println!("{public}: the public key {}", notice_fingerprint(&bytes)?);
     Ok(())
