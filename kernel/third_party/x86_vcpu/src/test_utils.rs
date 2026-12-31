@@ -238,9 +238,5 @@ pub mod mock {
         fn dispatch_acknowledged_host_interrupt(vector: u8) {
             GLOBAL_LOCK.lock().unwrap().acknowledged_host_interrupt = Some(vector);
         }
-
-        fn handle_nmi() {
-            GLOBAL_LOCK.lock().unwrap().acknowledged_host_interrupt = Some(2);
-        }
     }
 }

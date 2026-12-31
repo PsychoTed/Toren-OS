@@ -698,8 +698,7 @@ impl<H: X86HostOps> VmxVcpu<H> {
         is_guest: bool,
         config: X86VcpuSetupConfig,
     ) -> X86VcpuResult {
-        // Intercept external interrupts and NMIs, and use the VMX preemption timer. An NMI is always the host's: that is how a
-        // panic stops this CPU (DOS-257).
+        // Intercept external interrupts and use the VMX preemption timer.
         use PinbasedControls as PinCtrl;
 
         use super::vmcs::controls::*;
@@ -709,10 +708,7 @@ impl<H: X86HostOps> VmxVcpu<H> {
             VmcsControl32::PINBASED_EXEC_CONTROLS,
             Msr::IA32_VMX_TRUE_PINBASED_CTLS,
             Msr::IA32_VMX_PINBASED_CTLS.read() as u32,
-            (PinCtrl::EXTERNAL_INTERRUPT_EXITING
-                | PinCtrl::NMI_EXITING
-                | PinCtrl::VMX_PREEMPTION_TIMER)
-                .bits(),
+            (PinCtrl::EXTERNAL_INTERRUPT_EXITING | PinCtrl::VMX_PREEMPTION_TIMER).bits(),
             0,
         )?;
 
@@ -1524,22 +1520,6 @@ fn vmx_external_interrupt_exit<H: X86HostOps>(info: VmxInterruptInfo) -> X86Vcpu
     Ok(X86VmExit::Nothing)
 }
 
-/// An exception in the guest, for the caller, or an NMI, which the host handles at once. The CPU holds back other NMIs until the
-/// host's handler has returned.
-fn vmx_exception_or_nmi_exit<H: X86HostOps>(info: VmxInterruptInfo) -> X86VcpuResult<X86VmExit> {
-    match info.int_type {
-        _ if !info.valid => Err(X86VcpuError::InvalidData),
-        VmxInterruptionType::HardException => {
-            Ok(X86VmExit::GuestException { vector: info.vector })
-        }
-        VmxInterruptionType::NMI => {
-            H::handle_nmi();
-            Ok(X86VmExit::Nothing)
-        }
-        _ => Err(X86VcpuError::InvalidData),
-    }
-}
-
 impl<H: X86HostOps> Drop for VmxVcpu<H> {
     fn drop(&mut self) {
         // Unbound: already cleared, and VMX may be off.
@@ -1761,7 +1741,11 @@ impl<H: X86HostOps> VmxVcpu<H> {
             } else {
                 match exit_info.exit_reason {
                     VmxExitReason::EXCEPTION_NMI => {
-                        vmx_exception_or_nmi_exit::<H>(vmcs::interrupt_exit_info()?)?
+                        let info = vmcs::interrupt_exit_info()?;
+                        if !info.valid || info.int_type != VmxInterruptionType::HardException {
+                            return Err(X86VcpuError::InvalidData);
+                        }
+                        X86VmExit::GuestException { vector: info.vector }
                     }
                     VmxExitReason::VMCALL => {
                         self.advance_rip(exit_info.exit_instruction_length as _)?;
@@ -2061,26 +2045,6 @@ mod tests {
                 crate::test_utils::mock::MockMmHal::acknowledged_host_interrupt(),
                 Some(0x20)
             );
-        });
-    }
-
-    #[test]
-    fn an_nmi_goes_to_the_host_and_an_exception_to_the_caller() {
-        use crate::test_utils::mock::MockMmHal;
-        let info = |int_type, valid| VmxInterruptInfo { vector: 2, int_type, err_code: None, valid };
-        MockMmHal::run_test(|| {
-            let exit =
-                vmx_exception_or_nmi_exit::<MockMmHal>(info(VmxInterruptionType::HardException, true));
-            assert!(matches!(exit, Ok(X86VmExit::GuestException { vector: 2 })));
-            for (int_type, valid) in
-                [(VmxInterruptionType::NMI, false), (VmxInterruptionType::External, true)]
-            {
-                assert!(vmx_exception_or_nmi_exit::<MockMmHal>(info(int_type, valid)).is_err());
-            }
-            assert_eq!(MockMmHal::acknowledged_host_interrupt(), None);
-            let exit = vmx_exception_or_nmi_exit::<MockMmHal>(info(VmxInterruptionType::NMI, true));
-            assert!(matches!(exit, Ok(X86VmExit::Nothing)));
-            assert_eq!(MockMmHal::acknowledged_host_interrupt(), Some(2));
         });
     }
 

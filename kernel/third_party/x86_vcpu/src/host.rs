@@ -61,10 +61,6 @@ pub trait X86HostOps: Sized + 'static {
     /// this call returns. The caller keeps local IRQs disabled and the vCPU
     /// pinned for the complete operation.
     fn dispatch_acknowledged_host_interrupt(vector: u8);
-
-    /// Runs the host's NMI handler for an NMI that made a VMX guest leave. The CPU holds back other NMIs until that handler
-    /// returns with `IRET`.
-    fn handle_nmi();
 }
 
 /// RAII host frame used by x86 VMX/SVM structures.

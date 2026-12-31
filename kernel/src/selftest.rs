@@ -2338,9 +2338,6 @@ pub enum Crash {
     Smep,
     #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
     ControlPin,
-    /// A panic while a guest that never stops has the other CPU: that one is stopped too (DOS-257).
-    #[cfg(all(feature = "hypervisor", feature = "selftest", target_arch = "x86_64"))]
-    PanicGuest,
 }
 
 /// Vilket fel kärnan ska rapportera för en framkallad krasch.
@@ -2358,8 +2355,6 @@ impl Crash {
     pub const ALL: &[Crash] = &[Crash::Ud, Crash::Wx, Crash::Hhdm, Crash::Relro, Crash::Nx, Crash::Null, Crash::Stack, Crash::YieldLocked, Crash::DoubleFree, Crash::BadOrder, Crash::SwitchState, Crash::PanicSmp, Crash::TlbTimeout, Crash::Smap, Crash::Smep,
         #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
         Crash::ControlPin,
-        #[cfg(all(feature = "hypervisor", feature = "selftest", target_arch = "x86_64"))]
-        Crash::PanicGuest,
     ];
 
     pub fn code(self) -> &'static str {
@@ -2381,8 +2376,6 @@ impl Crash {
             Crash::Smep => "smep",
             #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
             Crash::ControlPin => "control_pin",
-            #[cfg(all(feature = "hypervisor", feature = "selftest", target_arch = "x86_64"))]
-            Crash::PanicGuest => "panic_guest",
         }
     }
 
@@ -2402,8 +2395,6 @@ impl Crash {
             Crash::BadOrder => Expected::Bug(crate::panic::Bug::FrameInvalid),
             Crash::SwitchState => Expected::Bug(crate::panic::Bug::SwitchStateMisuse),
             Crash::PanicSmp => Expected::Bug(crate::panic::Bug::TestPanic),
-            #[cfg(all(feature = "hypervisor", feature = "selftest", target_arch = "x86_64"))]
-            Crash::PanicGuest => Expected::Bug(crate::panic::Bug::TestPanic),
             Crash::TlbTimeout => Expected::Bug(crate::panic::Bug::TlbShootdownTimeout),
             Crash::Smap => Expected::Reason(crate::panic::FaultReason::UserAccess),
             Crash::Smep => Expected::Reason(crate::panic::FaultReason::UserExec),
@@ -2472,8 +2463,6 @@ pub fn trigger(crash: Crash) {
                 }
             }
         }
-        #[cfg(all(feature = "hypervisor", feature = "selftest", target_arch = "x86_64"))]
-        Crash::PanicGuest => crate::virtual_guest::vm::panic_beside_guest(),
         Crash::PanicSmp => {
             // Kärna 1 tar konsolens lås och räknar för evigt; sedan panik här.
             use core::sync::atomic::Ordering;

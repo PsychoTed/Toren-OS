@@ -183,7 +183,6 @@ patch and rerun the Intel and AMD guest tests when updating this dependency.
 | `src/svm/vcpu.rs` | Keep the interrupt shadow in QEMU without KVM, whose VMRUN forgets it (DOS-309). |
 | `src/svm/vcpu.rs` | In QEMU without KVM, interrupts go to the guest as virtual ones, for one that VMRUN is given can come twice (DOS-330). |
 | `src/vmx/vcpu.rs` | Load the host's GDT register again after every VM exit, and clear the host's data segment selectors (DOS-297). |
-| `src/host.rs`, `src/vmx/vcpu.rs` | On Intel, an NMI leaves the guest and goes to the host's handler, as on AMD (DOS-257). |
 | `src/host.rs`, `src/vmx/vcpu.rs`, `src/svm/vcpu.rs` | Require a host protection check after VM exit and before restoring interrupts or dispatching the exit (DOS-054). |
 
 ## GUI component research spike
