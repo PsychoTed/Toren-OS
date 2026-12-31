@@ -378,7 +378,8 @@ A Toren that was started from a stick or a CD has no such slot.
 **The file:** a head of 36 KiB with the manifest and its two signatures (`user/toren-update`), then the sparse system image that is also
 in the installer. `make update-file` makes it unsigned. The person with the key signs it with
 [`tools/sign-update`](../tools/sign-update/README.md) on a computer without a network. The public keys that a Toren trusts
-are the files in [`user/updater/keys`](../user/updater/keys/README.md) when it was built. There are none yet, so a Toren built today refuses every file.
+are the files in [`user/updater/keys`](../user/updater/keys/README.md) when it was built: one since 2026-12-30.
+An older Toren has none and refuses every file, so the first one with the key is installed from a stick (`update` in the boot entry "Update Toren OS").
 
 **Not there yet:** the lowest security version kept on the encrypted disk, fetching over the network, and verified boot. With Secure Boot off, a
 person who holds the computer can still change either slot from another system (ADR-0058, section 5).
@@ -386,7 +387,9 @@ person who holds the computer can still change either slot from another system (
 **Tests:** the QEMU case `update-file` (`tests/update_file.py`) starts Toren from a disk with an `updater` that trusts a key made for that run.
 Refused, with every byte outside the Toren partition unchanged: no file, another key, either signature wrong, an older version, a
 file cut short, two files, and a wrong code. Then QEMU is killed in the middle of the write, and the old version starts and installs the
-update again. Only the idle slot and the menu may have changed. The new version is chosen, writes nothing while it is on trial, becomes the usual one and has the files. Last, the
+update again. Only the idle slot and the menu may have changed. The new version is chosen, writes nothing while it is on trial, becomes the usual one and has the files.
+That update also changes the key: its `updater` trusts another one. The file signed with that key, which the old version refused, is then installed, and
+one signed with the old key is refused. Last, the
 `updater` that is released refuses the test key. Not tried on real hardware.
 
 ## Open questions
