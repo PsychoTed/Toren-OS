@@ -298,6 +298,7 @@ impl Network for Net {
         (status.state == np::ONLINE).then_some(Interface {
             address: status.address,
             prefix: status.prefix,
+            router: status.router,
         })
     }
 

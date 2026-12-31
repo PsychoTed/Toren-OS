@@ -36,6 +36,7 @@ const PLACES: &[(&str, Kind)] = &[
     ("loadavg", Kind::File),
     ("meminfo", Kind::File),
     ("mounts", Kind::Link),
+    ("net", Kind::Link),
     ("self", Kind::Link),
     ("stat", Kind::File),
     ("sys", Kind::Folder),
@@ -60,6 +61,9 @@ const PLACES: &[(&str, Kind)] = &[
     ("#/maps", Kind::File),
     ("#/mountinfo", Kind::File),
     ("#/mounts", Kind::File),
+    ("#/net", Kind::Folder),
+    ("#/net/dev", Kind::File),
+    ("#/net/route", Kind::File),
     // Links on Linux, to what tells one namespace from another. Here they only say which kinds there are.
     ("#/ns", Kind::Folder),
     ("#/ns/ipc", Kind::File),
@@ -317,6 +321,7 @@ pub fn read_link(programs: &ProgramTable, asking: u32, link: Node) -> Result<Vec
     match path {
         "self" => Ok(format!("{asking}").into_bytes()),
         "mounts" => Ok(b"self/mounts".into()),
+        "net" => Ok(b"self/net".into()),
         // An ended program has none.
         "#/exe" => match programs.about(program) {
             Some(about) if !about.path.is_empty() => Ok(about.path.clone()),
@@ -465,6 +470,9 @@ impl Process {
                 self.config.memory_cap,
                 host.memory(),
             )),
+            // The same for all programs of a command.
+            "#/net/dev" => crate::netlink::devices_text(host),
+            "#/net/route" => crate::netlink::routes_text(host),
             "stat" => {
                 let started = host.now(Clock::Real) / 1_000_000_000;
                 let started = started.saturating_sub(uptime / 100);

@@ -30,7 +30,7 @@ const KIND: u32 = 0xF;
 const BUFFER: u32 = 65_536;
 
 /// Options that change nothing here, or only how fast something goes.
-const HARMLESS: [(u32, u32); 20] = [
+const HARMLESS: [(u32, u32); 21] = [
     (net::SOL_SOCKET, net::SO_SNDBUF),
     (net::SOL_SOCKET, net::SO_RCVBUF),
     (net::SOL_SOCKET, net::SO_REUSEADDR),
@@ -44,6 +44,7 @@ const HARMLESS: [(u32, u32); 20] = [
     (TCP, net::TCP_KEEPINTVL),
     (TCP, net::TCP_KEEPCNT),
     (TCP, net::TCP_USER_TIMEOUT),
+    (TCP, net::TCP_SYNCNT),
     (TCP, net::TCP_QUICKACK),
     (IP, net::IP_TOS),
     (IP, net::IP_TTL),
@@ -1072,6 +1073,7 @@ mod tests {
             Some(Interface {
                 address: [192, 0, 2, 66],
                 prefix: 26,
+                router: [192, 0, 2, 65],
             })
         }
 
@@ -1497,6 +1499,39 @@ mod tests {
             assert_eq!(w.connect(fd, [127, 0, 0, 1], 5353), 0);
             assert_eq!(w.send(fd, b"x"), error(Errno::ECONNREFUSED));
         }
+    }
+
+    /// Wine tells Windows programs of no network card without these.
+    #[test]
+    fn a_program_sees_the_way_to_other_networks() {
+        let mut w = World::new(0);
+        let routes = crate::netlink::routes_text(&mut w.host);
+        assert!(routes.split_inclusive('\n').all(|line| line.len() == 128));
+        let lines: Vec<Vec<&str>> = routes
+            .lines()
+            .skip(1)
+            .map(|line| line.split_whitespace().collect())
+            .collect();
+        let zeros = ["0", "0", "0"];
+        let router = [
+            &["eth0", "00000000", "410200C0", "0003"][..],
+            &zeros,
+            &["00000000"],
+            &zeros,
+        ];
+        let near = [
+            &["eth0", "400200C0", "00000000", "0001"][..],
+            &zeros,
+            &["C0FFFFFF"],
+            &zeros,
+        ];
+        assert_eq!(lines, [router.concat(), near.concat()]);
+        let devices = crate::netlink::devices_text(&mut w.host);
+        let names = devices
+            .lines()
+            .skip(2)
+            .map(|line| line.split_whitespace().next());
+        assert_eq!(names.collect::<Vec<_>>(), [Some("lo:"), Some("eth0:")]);
     }
 
     #[test]

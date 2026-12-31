@@ -95,6 +95,8 @@ pub struct NetState {
 pub struct Interface {
     pub address: [u8; 4],
     pub prefix: u8,
+    /// The way to all other networks. 0.0.0.0: there is none.
+    pub router: [u8; 4],
 }
 
 /// Sockets for TCP and UDP. No function waits.
