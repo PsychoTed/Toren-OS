@@ -658,8 +658,8 @@ fn every_page_fits_in_every_language() {
         let plain = app(&test, "not-encrypted");
         test.click(&plain);
         test.fits("4-plain");
-        let secret = app(&test, "encrypted");
-        test.click(&secret);
+        let encrypted = app(&test, "encrypted");
+        test.click(&encrypted);
         test.press(ENTER);
         test.write("weak");
         let weak = app(&test, "password-weak-ok");
