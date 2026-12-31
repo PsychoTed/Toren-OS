@@ -71,6 +71,8 @@ pub const TESTS: &[Test] = &[
     Test { id: "user_tls", run: crate::usertest::test_user_tls },
     #[cfg(target_arch = "x86_64")]
     Test { id: "user_compat", run: crate::usertest::compat::test_user_compat },
+    #[cfg(target_arch = "x86_64")]
+    Test { id: "given_up_moves", run: crate::usertest::test_given_up_moves },
     Test { id: "personality", run: crate::usertest::test_personality },
     Test { id: "programs", run: crate::programs::test_programs },
     Test { id: "elf_load", run: crate::programs::test_elf_load },

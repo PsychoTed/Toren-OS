@@ -1623,6 +1623,81 @@ pub fn test_user_tls() -> bool {
     ok & crate::sched::wait_threads(threads, 3000) & (crate::selftest::kept_frames() == kept)
 }
 
+// asks: calls `cap_info(0)` for ever and ends with 1 when the answer is not `INVALID_HANDLE`. asks_locked: gives that call up
+// first, and ends with 1 when the answer is not `NOT_SUPPORTED`, or with 2 if it could not give it up.
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    ".section .rodata.toren_usertest,\"a\"",
+    ".global toren_ut_asks_locked_start",
+    "toren_ut_asks_locked_start:",
+    "mov ebx, {not_supported}",
+    "mov eax, {give_up}", "mov edi, 1 << {cap_info}", "xor esi, esi", "xor edx, edx", "xor r10d, r10d", "xor r8d, r8d", "xor r9d, r9d", "syscall",
+    "mov edi, 2", "test rax, rax", "jnz 3f", "jmp 2f",
+    ".global toren_ut_asks_start",
+    "toren_ut_asks_start:",
+    "mov ebx, {invalid_handle}",
+    "2:", "mov eax, {cap_info}", "xor edi, edi", "syscall", "cmp rax, rbx", "je 2b",
+    "mov edi, 1",
+    "3:", "mov eax, 1", "syscall", "ud2",
+    ".global toren_ut_asks_end",
+    "toren_ut_asks_end:",
+    ".text",
+    not_supported = const crate::syscall::NOT_SUPPORTED,
+    invalid_handle = const crate::syscall::INVALID_HANDLE,
+    give_up = const crate::syscall::SYS_GIVE_UP_SYSCALLS,
+    cap_info = const crate::syscall::SYS_CAP_INFO,
+);
+
+#[cfg(target_arch = "x86_64")]
+unsafe extern "C" {
+    static toren_ut_asks_locked_start: u8;
+    static toren_ut_asks_start: u8;
+    static toren_ut_asks_end: u8;
+}
+
+/// What a program has given up (`give_up_syscalls`) goes with it when it moves to another CPU in the middle of a call
+/// (DOS-341). One that gave up nothing is not refused what the next program on its old CPU gave up, and one that gave up a
+/// call does not get it when the next program there gave up nothing.
+#[cfg(target_arch = "x86_64")]
+pub fn test_given_up_moves() -> bool {
+    use crate::testhook::move_threads;
+    const MOVES: u64 = 200;
+    if crate::arch::smp::online_count() < 2 {
+        return true;
+    }
+    // SAFETY: symbols from the global_asm above, in this order.
+    let (locked, free) = unsafe { (bytes(&toren_ut_asks_locked_start, &toren_ut_asks_end), bytes(&toren_ut_asks_start, &toren_ut_asks_end)) };
+    let mut ok = true;
+    for (name, personality, program, behind) in
+        [("wrongly_refused", process::Personality::Native, free, u64::MAX), ("wrongly_allowed", process::Personality::Linux, locked, 0)]
+    {
+        let segment = Segment { vaddr: CODE, bytes: program, pages: 1, flags: MapFlags::RX };
+        let Ok(p) = process::spawn("user-asks", personality, &[segment], CODE, None) else { return false };
+        // Not before it has given up its call.
+        while p.status().is_none() && personality == process::Personality::Linux && !p.locked_in() {
+            crate::sched::sleep_ms(1);
+        }
+        move_threads(p.id, behind);
+        let mut moves = 0;
+        for _ in 0..5000 {
+            if p.status().is_some() || moves >= MOVES {
+                break;
+            }
+            crate::sched::sleep_ms(2);
+            moves += move_threads(p.id, behind);
+        }
+        move_threads(0, 0);
+        let status = p.status();
+        p.kill();
+        if status.is_some() || moves < MOVES {
+            crate::test::line(format_args!("given_up_moves {name}: status={status:?} moves={moves}"));
+            ok = false;
+        }
+        p.wait(5000);
+    }
+    ok
+}
+
 /// Personality per process (ADR-0017 requirement 1) and `syscall_redirect`
 /// (ABI 0.46): a process with the Linux personality redirects its calls while
 /// native programs on the same CPUs work at the same time, and those cannot

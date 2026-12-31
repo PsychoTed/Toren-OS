@@ -477,6 +477,10 @@ pub fn run(start: Startup<'_>) -> u32 {
 enum Failure {
     System(Error),
     Create(Error),
+    /// `vm_run`.
+    Run(Error),
+    /// What the guest's cards lead to, while it ran.
+    Outside(Error),
     Load(boot::Error),
     Guest(Exit),
     /// Linux did not start the driver of the network card.
@@ -667,7 +671,7 @@ fn host(
     hang_bell(&vm, wake)?;
     let mut answer = 0;
     while !outside.done {
-        match vm.run(answer)? {
+        match vm.run(answer).map_err(Failure::Run)? {
             Exit::PortRead { port, width } => answer = devices.port_read(port, width).into(),
             Exit::PortWrite { port, width, value } => {
                 let effect = devices.port_write(port, width, value);
@@ -703,7 +707,9 @@ fn host(
                     let _ = vm.interrupt(vector);
                 }
                 if called {
-                    outside.exchange(&vm, &mut devices, &mut ram)?;
+                    outside
+                        .exchange(&vm, &mut devices, &mut ram)
+                        .map_err(Failure::Outside)?;
                 }
                 if check && started {
                     return if devices.net.running() {
@@ -725,7 +731,9 @@ fn host(
                     &mut refused,
                 );
                 if devices.memory_write(address, width, value) {
-                    outside.exchange(&vm, &mut devices, &mut ram)?;
+                    outside
+                        .exchange(&vm, &mut devices, &mut ram)
+                        .map_err(Failure::Outside)?;
                 } else {
                     interrupt(&vm, &devices);
                 }
@@ -736,7 +744,9 @@ fn host(
                 if hwlog::is_on() {
                     held.take(|line| hwlog::write(format_args!("linux: {line}")));
                 }
-                outside.exchange(&vm, &mut devices, &mut ram)?;
+                outside
+                    .exchange(&vm, &mut devices, &mut ram)
+                    .map_err(Failure::Outside)?;
             }
             exit => return Err(Failure::Guest(exit)),
         }

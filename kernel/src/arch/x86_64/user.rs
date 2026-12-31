@@ -449,11 +449,13 @@ extern "C" fn syscall_handler(f: &mut Frame) -> bool {
         crate::sched::enter_runtime();
         return true;
     }
+    let given_up = crate::process::given_up_here();
     // Avbrott på under själva anropet: det kan ta tid och får schemaläggas.
     super::context::enable_interrupts();
+    crate::testhook::moved();
     // Har en annan tråd avslutat processen slutar den här också.
     crate::process::check_killed();
-    let (status, value) = crate::syscall::dispatch(f.rax, [f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9]);
+    let (status, value) = crate::syscall::dispatch(f.rax, [f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9], given_up);
     f.rax = status;
     f.rdx = value;
     // Returadressen måste ligga i användarhalvan, annars kunde `sysret` ge

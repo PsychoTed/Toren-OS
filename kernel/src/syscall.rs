@@ -176,14 +176,15 @@ pub fn capture_count(text: &str) -> usize {
 /// The handlers with much on the stack are therefore `#[inline(never)]`: inlined, all of them would
 /// count for every call. tests/check-kernel-stack.py measures it in the kernel that ships, by its symbol,
 /// so it stays one.
+///
+/// `given_up` is `process::given_up_here` from before interrupts were on.
 #[inline(never)]
-pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
-    // A process that has given up this call (`give_up_syscalls`, ADR-0063) gets nothing. The mask is this
+pub fn dispatch(nr: u64, args: [u64; 6], given_up: u64) -> (u64, u64) {
+    // A process that has given up this call (`give_up_syscalls`, ADR-0063) gets nothing. The mask is the
     // CPU's copy of the running process's, set by the scheduler; it is 0 for every process that has given up
     // nothing, so this costs one atomic load in the common case.
     #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
     crate::test::count_entry();
-    let given_up = crate::process::given_up_here();
     if given_up != 0 && nr < 64 && given_up & (1 << nr) != 0 {
         return (NOT_SUPPORTED, 0);
     }
@@ -450,8 +451,7 @@ fn thread_set_base(which: u64, value: u64) -> (u64, u64) {
     #[cfg(target_arch = "x86_64")]
     if which == 3
         && let Ok(base) = u32::try_from(value)
-        && crate::process::given_up_here() == 0
-        && crate::sched::current_process().is_some_and(|p| p.personality() == crate::process::Personality::Linux)
+        && crate::sched::current_process().is_some_and(|p| p.personality() == crate::process::Personality::Linux && !p.locked_in())
     {
         crate::sched::set_compat(Some(base));
         return (OK, 0);
