@@ -95,6 +95,8 @@ mod usage;
 mod window_switch;
 
 #[cfg(any(target_os = "none", test))]
+mod plan_view;
+#[cfg(any(target_os = "none", test))]
 mod power_view;
 #[cfg(any(target_os = "none", test))]
 mod protect_view;
@@ -199,6 +201,7 @@ mod target {
     use super::placement::{
         Action, FIRST_ROOM, Frame, HEIGHT, Mark, Placement, Point, Refit, Side, TITLE, WIDTH,
     };
+    use super::plan_view;
     use super::pointer::{At, Deliveries};
     use super::power_view::{Controls, TrustedAction, buttons};
     use super::protect_view;
@@ -381,7 +384,11 @@ mod target {
             .then(|| start.capability("tfs-unlock"))
             .flatten()
             // What the same password allows besides (ADR-0028).
-            .map(|files| (files, start.capability("settings-desktop")));
+            .map(|files| {
+                // And what the disk manager wants to change (ADR-0078).
+                let others = ["settings-desktop", "disk-plan"];
+                (files, others.map(|name| start.capability(name)))
+            });
         let installed = pixels
             .managed
             .is_some()
@@ -794,8 +801,8 @@ mod target {
         let trusted = Cell::new(false);
         let mut trusted_power = TrustedPower::new(power, service.1.managed.is_some());
         trusted_power.layout = layout;
-        trusted_power.files = files.and_then(|(files, settings)| {
-            let worker = UnlockWorker::start(files, settings, notification);
+        trusted_power.files = files.and_then(|(files, others)| {
+            let worker = UnlockWorker::start(files, others, notification);
             if worker.is_err() {
                 let _ = debug_write("gui-control-server: no unlock of system files (worker)\n");
             }
@@ -3288,8 +3295,8 @@ mod target {
         SessionError::Input
     }
 
-    /// `tfs-unlock`, and `settings-desktop` for what the same password allows besides.
-    type UnlockWays = (Handle, Option<Handle>);
+    /// `tfs-unlock`, `settings-desktop` for what the same password allows besides, and `disk-plan`.
+    type UnlockWays = (Handle, [Option<Handle>; 2]);
 
     struct TrustedPower {
         handle: Option<Handle>,
@@ -3303,6 +3310,8 @@ mod target {
         prompt: &'static mut Prompt,
         /// Somebody asks for less protection instead (ADR-0028).
         changes: Changes,
+        /// Or the disk manager has a plan (ADR-0078), which comes before the others.
+        plan: &'static mut Option<toren_ask::Question>,
         /// The way to the file service, for the managed desktop.
         files: Option<UnlockWorker>,
         /// The view opened again before the last request was answered: ask anew after it.
@@ -3335,6 +3344,10 @@ mod target {
             // SAFETY: The sole entry invocation makes one view. The password's buffer lives off
             // the four-page user stack.
             let prompt = unsafe { &mut *prompt };
+            static mut PLAN: Option<toren_ask::Question> = None;
+            let plan = &raw mut PLAN;
+            // SAFETY: as for the prompt.
+            let plan = unsafe { &mut *plan };
             Self {
                 handle,
                 view: Controls::new(desktop),
@@ -3343,6 +3356,7 @@ mod target {
                 left: false,
                 prompt,
                 changes: Changes::NONE,
+                plan,
                 files: None,
                 ask_again: false,
                 shows: Question::None,
@@ -3379,6 +3393,7 @@ mod target {
             self.view = Controls::new(self.desktop);
             self.shows = Question::None;
             self.changes = Changes::NONE;
+            *self.plan = None;
             let Some(files) = &mut self.files else { return };
             let layout = super::theme::chosen_layout().unwrap_or(self.layout);
             self.prompt.open(files.checking(), layout);
@@ -3426,8 +3441,35 @@ mod target {
             }
             match answer {
                 Some(UnlockAnswer::Look { asks, changes, .. }) => {
-                    self.changes = changes;
-                    let held = self.prompt.looked(asks);
+                    *self.plan = files.plan();
+                    self.changes = match self.plan {
+                        Some(_) => Changes::NONE,
+                        None => changes,
+                    };
+                    let most = self.places(display).most_lines() as usize;
+                    // All of it is shown, or nothing is asked.
+                    let whole = self.plan.as_ref().is_none_or(|plan| {
+                        let known = |line| plan_view::line(plan.subject, line).is_some();
+                        plan.lines().len() <= most && plan.lines().iter().all(known)
+                    });
+                    if !whole {
+                        *self.plan = None;
+                    }
+                    #[cfg(feature = "test-menu-trace")]
+                    if let Some(plan) = self.plan.as_ref() {
+                        for line in plan.lines() {
+                            let text = line.text();
+                            super::input::trace_line(format_args!(
+                                "gui-plan: {} {text}",
+                                line.what
+                            ));
+                        }
+                        super::input::trace_line(format_args!("gui-plan: code {}", plan.code()));
+                    }
+                    let held = self.prompt.looked(asks.filter(|_| whole));
+                    if !whole {
+                        self.prompt.cannot_ask(plan_view::LONG);
+                    }
                     if let Some(action) = held
                         && self.act(action)
                     {
@@ -3438,13 +3480,19 @@ mod target {
                         let _ = debug_write("gui-control-server: unlock asked\n");
                     }
                 }
-                Some(UnlockAnswer::Unlock(Ok(())) | UnlockAnswer::Allow(Ok(()))) => {
+                Some(
+                    UnlockAnswer::Unlock(Ok(()))
+                    | UnlockAnswer::Allow(Ok(()))
+                    | UnlockAnswer::Plan(Ok(())),
+                ) => {
                     self.leave();
                     return Ok(true);
                 }
-                Some(UnlockAnswer::Unlock(Err(why)) | UnlockAnswer::Allow(Err(why))) => {
-                    self.prompt.refused(why)
-                }
+                Some(
+                    UnlockAnswer::Unlock(Err(why))
+                    | UnlockAnswer::Allow(Err(why))
+                    | UnlockAnswer::Plan(Err(why)),
+                ) => self.prompt.refused(why),
                 Some(UnlockAnswer::Ran(_)) | None => return Ok(false),
             }
             self.repaint_question(display)?;
@@ -3470,8 +3518,12 @@ mod target {
 
         fn places(&self, display: &Display) -> Places {
             let output = display.output();
-            Places::new(output.width, output.height, self.desktop)
-                .with_lines(self.changes.iter().count())
+            Places::new(output.width, output.height, self.desktop).with_lines(
+                match self.plan.as_ref() {
+                    Some(plan) => plan.lines().len(),
+                    None => self.changes.iter().count(),
+                },
+            )
         }
 
         /// Everything in the view but its background, marker and pointer. Trusted surface: fixed
@@ -3532,7 +3584,9 @@ mod target {
         /// What went wrong the last time.
         fn note(&self) -> Option<&'static str> {
             let note = self.prompt.note()?;
-            Some(if self.changes.is_empty() {
+            Some(if self.plan.is_some() {
+                plan_view::note(note)
+            } else if self.changes.is_empty() {
                 note
             } else {
                 protect_view::note(note)
@@ -3553,13 +3607,22 @@ mod target {
                 self.draw_field(display, places.field())?;
             }
             match self.prompt.phase() {
+                Phase::Asks(_) if let Some(plan) = self.plan.as_ref() => {
+                    self.draw_plan(display, places, plan)?;
+                    let (note, colour) = match self.note() {
+                        Some(note) => (note, TRUSTED.text_bright),
+                        None => ("trusted-plan-hint", TRUSTED.text),
+                    };
+                    line(places.note(question), note, colour)?;
+                }
                 Phase::Asks(needs) => {
                     if self.changes.is_empty() {
                         title("trusted-unlock-ask");
                         let what = match needs {
                             Needs::Yes => "trusted-unlock-confirm",
                             Needs::Password => "trusted-unlock-password",
-                            Needs::Words => "trusted-unlock-words",
+                            // Only a plan has a code, and it is drawn above.
+                            Needs::Words | Needs::Code => "trusted-unlock-words",
                         };
                         line(places.detail(question, 0), what, TRUSTED.text)?;
                     } else {
@@ -3589,6 +3652,42 @@ mod target {
                     }
                 }
                 Phase::Looking => {}
+            }
+            Ok(())
+        }
+
+        /// All of what will be done, and the code that allows it.
+        fn draw_plan(
+            &self,
+            display: &Display,
+            places: &Places,
+            plan: &toren_ask::Question,
+        ) -> Result<(), Error> {
+            use super::i18n::text;
+            let question = self.prompt.question();
+            let title = text(plan_view::title(plan.subject));
+            let room = places.title(question);
+            let after = Display::title_width(title) + 8;
+            display.on(TRUSTED.background, || {
+                display.title(room, title, TRUSTED.text_bright);
+                let Rect(x, y, w, h) = room;
+                let code = Rect(x + after, y, w.saturating_sub(after), h);
+                display.title(code, plan.code(), TRUSTED.accent);
+            });
+            for (at, line) in plan.lines().iter().enumerate() {
+                let Some(verb) = plan_view::line(plan.subject, line).map(text) else {
+                    continue;
+                };
+                let Rect(x, y, w, _) = places.detail(question, at);
+                let before = display.text_width(verb) + 8;
+                display.text_in(x, y, w, verb, TRUSTED.text)?;
+                let (x, w) = (x + before, w.saturating_sub(before));
+                let (what, is_cut) = plan_view::cut(line.text(), (w / 8) as usize);
+                display.text_in(x, y, w, what, TRUSTED.text_bright)?;
+                if is_cut {
+                    let used = what.chars().count() as u32 * 8;
+                    display.text_in(x + used, y, w - used, "...", TRUSTED.text_bright)?;
+                }
             }
             Ok(())
         }
@@ -3669,7 +3768,11 @@ mod target {
                     if let Some(files) = &mut self.files
                         && self.prompt.may_submit()
                     {
-                        let sent = files.unlock(self.prompt.password(), self.changes);
+                        let typed = self.prompt.password();
+                        let sent = match self.plan.as_ref() {
+                            Some(plan) => files.allow_plan(plan.number, typed),
+                            None => files.unlock(typed, self.changes),
+                        };
                         self.prompt.submitted();
                         if sent.is_err() {
                             self.prompt.refused(super::unlock_view::FAILED);

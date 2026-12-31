@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! How the window that installs Toren (`apps/install-toren`) asks the installer (`user/installer`), which alone reaches the
 //! disks: protocol 19 on the endpoint `setup`, which the kernel gives the window (send) and the installer (receive) in the
-//! boot that installs, and in no other.
+//! boot that installs. In a normal boot it is the way from the disk manager's window to the same program, which then changes
+//! partitions and nothing else, after the person has allowed it in the view behind Ctrl+Alt+Del (ADR-0078, `toren-ask`).
 //!
 //! | Op | Request | Answer |
 //! |---|---|---|
@@ -12,6 +13,7 @@
 //! | 5 `STATE` | | [`State`] |
 //! | 6 `FINISH` | `u8` which disk, and the code | as for `START`: the last write of an installation that was cut off ([`Room::CutOff`]) |
 //! | 7 `RESTART` | | as for `START`: the computer restarts now. Only after an installation, and [`Refusal::Busy`] otherwise |
+//! | 8 `CANCEL` | | [`State`]: what was to be allowed is not asked for any more |
 //!
 //! Nothing is written to a disk before `START` or `FINISH`, and they carry the code that the person typed. The window plans
 //! with [`plan`], on what `DISK` said; the installer looks at the disk again before it writes, and stops if the
@@ -41,11 +43,14 @@ const START: u32 = 4;
 const STATE: u32 = 5;
 const FINISH: u32 = 6;
 const RESTART: u32 = 7;
+const CANCEL: u32 = 8;
 
 /// More partitions than this are counted and not listed, and such a disk is not changed one by one.
 pub const PARTS_MAX: usize = 40;
 /// The most changes in one order.
 pub const CHANGES_MAX: usize = 24;
+/// The most in one order for the disk manager: each has a line of its own where the person allows it.
+pub const ASKED_MAX: usize = 7;
 /// The longest password, in bytes.
 pub const PASSWORD_MAX: usize = 255;
 /// What Windows games need.
@@ -164,6 +169,8 @@ numbered! {
         Disk = 7,
         /// The installer itself is not complete.
         Image = 8,
+        /// Toren runs from what would be changed.
+        Runs = 9,
     }
 }
 
@@ -183,11 +190,15 @@ numbered! {
         Done = 7,
         /// It could not go on.
         Failed = 8,
+        /// Waits until the person allows it behind Ctrl+Alt+Del. Nothing is written yet.
+        Asks = 9,
     }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Computer {
+    /// Toren runs, and only partitions can be changed. There is no code here: the person sees it behind Ctrl+Alt+Del.
+    pub manages: bool,
     pub disks: u8,
     /// The one disk is the stick that the computer was started from.
     pub stick: bool,
@@ -211,6 +222,8 @@ pub struct Part {
     pub system: String,
     /// What its user named it.
     pub name: String,
+    /// Toren runs from it, so it stays as it is.
+    pub runs: bool,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -258,6 +271,8 @@ pub enum Change {
         format: Format,
         name: String,
     },
+    /// Makes the table's two copies the same again, after a change that was cut off.
+    Repair,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -307,6 +322,7 @@ pub enum Request {
     Finish { disk: u8, code: String },
     State,
     Restart,
+    Cancel,
 }
 
 fn message(op: u32, write: impl FnOnce(&mut Writer)) -> Result<Zeroizing<Vec<u8>>, DecodeError> {
@@ -402,6 +418,7 @@ impl Change {
                 out.u8(*format as u8);
                 out.text(name);
             }
+            Change::Repair => out.u8(4),
         }
     }
 
@@ -419,6 +436,7 @@ impl Change {
                 format: Format::read(from)?,
                 name: from.text()?,
             },
+            4 => Change::Repair,
             _ => return Err(DecodeError::Value),
         })
     }
@@ -498,6 +516,7 @@ impl Request {
             }),
             Request::State => message(STATE, |_| {}),
             Request::Restart => message(RESTART, |_| {}),
+            Request::Cancel => message(CANCEL, |_| {}),
         }
     }
 
@@ -514,6 +533,7 @@ impl Request {
             },
             STATE => Request::State,
             RESTART => Request::Restart,
+            CANCEL => Request::Cancel,
             _ => return Err(DecodeError::Operation),
         };
         from.end()?;
@@ -524,6 +544,7 @@ impl Request {
 impl Computer {
     pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>, DecodeError> {
         message(COMPUTER, |out| {
+            out.flag(self.manages);
             out.u8(self.disks);
             out.flag(self.stick);
             out.flag(self.usb);
@@ -535,6 +556,7 @@ impl Computer {
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
         answer(COMPUTER, bytes, |from| {
             Ok(Computer {
+                manages: from.flag()?,
                 disks: from.u8()?,
                 stick: from.flag()?,
                 usb: from.flag()?,
@@ -567,6 +589,7 @@ impl Disk {
                 out.u8(part.usage as u8);
                 out.text(&part.system);
                 out.text(&part.name);
+                out.flag(part.runs);
             }
             // There is at most one before each partition and one after the last.
             out.u8(self.free.len().min(PARTS_MAX + 1) as u8);
@@ -599,6 +622,7 @@ impl Disk {
                         usage: Use::read(from)?,
                         system: from.text()?,
                         name: from.text()?,
+                        runs: from.flag()?,
                     })
                 })?,
                 free: read_list(from, PARTS_MAX + 1, read_range)?,

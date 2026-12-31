@@ -89,6 +89,19 @@ trusted-protect-password = Ditt lösenord tillåter det.
 trusted-protect-words = Dina 24 återställningsord tillåter det.
 trusted-protect-gone = Ingen frågar längre. Börja om i Inställningar.
 trusted-protect-failed = Det gick inte. Inget är ändrat.
+# The disk manager has a plan (ADR-0078): the title, which the code follows, and how each line begins.
+trusted-plan-disk = Ändra disken? Skriv
+trusted-plan-which = Disk
+trusted-plan-empty = Allt försvinner. Partitioner:
+trusted-plan-delete = Ta bort
+trusted-plan-format = Radera och formatera
+trusted-plan-new = Ny partition
+trusted-plan-repair = Reparera partitionstabellen
+trusted-plan-hint = Det går inte att ångra. Skriv koden ovan.
+trusted-plan-wrong = Det är inte koden ovan.
+trusted-plan-gone = Ingen frågar längre. Börja om från Diskar.
+trusted-plan-failed = Det gick inte. Inget är ändrat.
+trusted-plan-long = För många ändringar för skärmen. Ta färre åt gången.
 
 # Theme preview (ADR-0043): the question, with the seconds left after it.
 trusted-trial-question = Behålla utseendet?

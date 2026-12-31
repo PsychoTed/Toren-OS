@@ -15,6 +15,7 @@ fn main() {
         "scroll-text",
         "package",
         "music",
+        "hard-drive",
     ] {
         raster(&format!("../../assets/dock/{name}.alpha"), name);
     }
@@ -465,8 +466,10 @@ mod apps {
     const LOG_READ: &str = "event-viewer";
     /// The one app that may have programs installed and removed (ADR-0065).
     const PACKAGES: &str = "library";
-    /// The one app that may ask the installer (docs/INSTALLER.md).
+    /// The app that installs Toren (docs/INSTALLER.md), and the one that changes disks while Toren runs (ADR-0078). No other may
+    /// ask the programs that write on disks.
     const SETUP: &str = "install-toren";
+    const DISKS: &str = "disks";
     /// The one app that may have the whole home folder (ADR-0045).
     const HOME: &str = "files";
     /// The freedesktop.org main categories (Desktop Menu Specification),
@@ -556,6 +559,7 @@ mod apps {
                     | "scroll-text"
                     | "package"
                     | "music"
+                    | "hard-drive"
             ),
             "{name}: unknown icon {icon}"
         );
@@ -642,8 +646,8 @@ mod apps {
             "{name}: `packages` is for `{PACKAGES}` only, and never with `network`"
         );
         assert!(
-            bits & 1 << 12 == 0 || (id == SETUP && bits & 1 << 6 == 0),
-            "{name}: `setup` is for `{SETUP}` only, and never with `network`"
+            bits & 1 << 12 == 0 || ([SETUP, DISKS].contains(&id.as_str()) && bits & 1 << 6 == 0),
+            "{name}: `setup` is for `{SETUP}` and `{DISKS}` only, and never with `network`"
         );
         assert!(
             bits & 1 << 31 == 0 || (id == HOME && bits & 1 << 2 == 0),
@@ -684,7 +688,7 @@ mod apps {
 
     /// Not a program among the others: the menu has it in the boot that installs, and in no other.
     fn installs(app: &App) -> bool {
-        app.grants & 1 << 12 != 0
+        app.id == SETUP
     }
 
     pub fn generate(apps: &[App]) {
@@ -749,7 +753,7 @@ mod apps {
                 .map(|(id, _)| format!("app(\"menu-app-{id}\", {id:?})"));
             let in_category = apps
                 .iter()
-                .filter(|a| a.category.as_deref() == Some(category));
+                .filter(|a| a.category.as_deref() == Some(category) && !installs(a));
             let mut rows: Vec<String> = placeholders.chain(in_category.map(row)).collect();
             // The terminal is built in and always closes the System group.
             if category == "System" {

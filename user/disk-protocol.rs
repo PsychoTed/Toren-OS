@@ -25,13 +25,20 @@ pub const WINDOW_PAGES: u64 = 16;
 pub const WINDOW_BYTES: u64 = WINDOW_PAGES * 4096;
 /// Window slots. 0: the partition server's scratch window; 1: the Toren partition's client
 /// (`tfs-server` or `installer`); 2: the read-only foreign endpoint's client (`fsread`); 3:
-/// the FAT/exFAT write endpoint's client (`block-fat`); 4: the system slot's client (`updater`).
-pub const SLOTS: u32 = 5;
+/// the FAT/exFAT write endpoint's client (`block-fat`); 4: the system slot's client (`updater`); 5: the disk
+/// manager's (`block-manage`).
+pub const SLOTS: u32 = 6;
 pub const SLOT_SCRATCH: u32 = 0;
 pub const SLOT_MAIN: u32 = 1;
 pub const SLOT_FOREIGN: u32 = 2;
 pub const SLOT_FAT: u32 = 3;
 pub const SLOT_SYSTEM: u32 = 4;
+pub const SLOT_MANAGE: u32 = 5;
+
+/// A call's badge is the number of the disk, from 1 (0: the first). With this bit too it may write the GPT metadata zones
+/// of that disk, whatever the boot: the *table key* (ADR-0078). The kernel gives it to the disk manager's engine alone,
+/// which lends it to the partition server for each change that the person confirmed.
+pub const TABLE_KEY: u64 = 1 << 8;
 
 /// Empty. Reply: `u64` sectors, `u32` sector size (512 or 4096), `u32` flags (`FLAG_*`),
 /// the model (`MODEL` bytes, ASCII, zero-padded) and the driver's name (`NAME` bytes).
@@ -47,6 +54,10 @@ pub const READ: u32 = 3;
 pub const WRITE: u32 = 4;
 /// Empty. Reply: empty, once every earlier write is durable.
 pub const FLUSH: u32 = 5;
+/// Only with the table key; empty. Reply: the first `PROOF_BYTES` bytes of the window in `SLOT_SCRATCH`. The partition server
+/// has put a random number there, so it knows from the answer that the key is its own disk's.
+pub const PROOF: u32 = 6;
+pub const PROOF_BYTES: usize = 16;
 
 /// Bytes of an `INFO` reply.
 pub const INFO_BYTES: usize = 16 + MODEL + NAME;
@@ -62,7 +73,7 @@ pub const FLAG_AUTO_FORMAT: u32 = 4;
 /// The device failed: every later `READ`, `WRITE` and `FLUSH` gets `ERR_IO`.
 pub const FLAG_FAILED: u32 = 8;
 /// The GPT metadata zones may be written: install mode (the kernel's install boot) or a
-/// virtual test disk. Without it every write that touches them gets `ERR_DENIED`.
+/// virtual test disk, or the caller has the table key. Without it every write that touches them gets `ERR_DENIED`.
 pub const FLAG_TABLE_WRITES: u32 = 16;
 
 /// Reply to a successful request.
@@ -76,7 +87,7 @@ pub const ERR_RANGE: u32 = 2;
 pub const ERR_READ_ONLY: u32 = 3;
 pub const ERR_IO: u32 = 4;
 pub const ERR_BUSY: u32 = 5;
-/// A write to the partition table's zones outside install mode.
+/// A write to the partition table's zones outside install mode, without the table key.
 pub const ERR_DENIED: u32 = 7;
 
 /// The GPT metadata zones of a disk of `sectors` sectors of `size` bytes: sectors
