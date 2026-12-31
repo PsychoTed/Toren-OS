@@ -682,10 +682,11 @@ mod target {
     ) -> Result<(usize, Option<OwnedHandle>), Error> {
         let root = Endpoint::create()?;
         let receiver = root.handle().derive(libtoren::rights::RECEIVE, 0)?;
-        let sender = root
-            .handle()
-            .derive(libtoren::rights::SEND, libtoren::flags::TRANSFERABLE)?;
-        // Only the client can send now, so the endpoint tells when it is gone.
+        let sender = root.handle().derive(
+            libtoren::rights::SEND | libtoren::rights::GRANT,
+            libtoren::flags::TRANSFERABLE,
+        )?;
+        // `GRANT`: `TREE_WRITE_SHARED` carries memory. Only the client can send now, so the endpoint tells when it is gone.
         drop(root);
         with_pool(|pool| {
             let refuse = |out: &mut [u8], code| Ok((failure(out, code).1, None));
@@ -959,6 +960,7 @@ mod target {
             *endpoint = Some(new);
         }
         let endpoint = endpoint.as_ref().ok_or(Error::InvalidArgument)?;
+        // Without `GRANT`, and so without `TREE_WRITE_SHARED`: whoever is locked in sends no capabilities.
         let (send, pass_on) = (libtoren::rights::SEND, libtoren::flags::TRANSFERABLE);
         Endpoint(endpoint.handle()).mint(send, pass_on, door)
     }

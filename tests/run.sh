@@ -1250,6 +1250,11 @@ run_case_once() {
     fi
     # These end when their input script has judged the run and stopped QEMU.
     [[ "$name" = @(linux-programs|linux-libraries|linux-typing|linux-shell|linux-confine|linux-filter|linux-wine|linux-windows|linux-many-windows|linux-gtk|memory-full|usb-net|network-time|usb-log-save|driver-vm-usb|driver-vm-restart*|driver-vm-pci-*|driver-vm-attack-*|driver-vm-sound-*|driver-vm-wifi*) && "$rc" = 0 && "$input_rc" = 0 ]] && rc=33
+    # A file service that refuses the memory only makes everything slower, which no other check sees.
+    if [[ "$name" = linux-* && "$rc" = 33 ]] && grep -qa "linux: large writes take the slow way" "$log"; then
+        echo "$name: large writes did not go through shared memory"
+        rc=35
+    fi
     [[ -n "$events_pid" ]] && wait "$events_pid"
     kill "$wpid" 2>/dev/null
     wait "$wpid" 2>/dev/null

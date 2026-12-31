@@ -336,6 +336,7 @@ impl Shared {
         let doors = doors.into_iter().map(core::mem::ManuallyDrop::new);
         self.disk
             .set_services(doors.map(|door| FileService(Endpoint(door.handle()))));
+        self.disk.write_in_messages();
     }
 
     /// This is the process of the program that the shell started.

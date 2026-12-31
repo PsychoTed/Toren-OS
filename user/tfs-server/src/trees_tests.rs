@@ -1042,11 +1042,16 @@ impl Channel for SharingWrites {
         self.0.call(op, message, len)
     }
 
-    fn write_shared(&mut self, file: Node, offset: u64, data: &[u8]) -> Option<u64> {
+    fn write_shared(
+        &mut self,
+        file: Node,
+        offset: u64,
+        data: &[u8],
+    ) -> Option<Result<u64, HostError>> {
         assert!((16_320..=SHARED_BYTES).contains(&data.len()));
         self.1 += 1;
         if !self.1.is_multiple_of(2) {
-            return None;
+            return Some(Err(HostError::Io));
         }
         let Client(shared, id) = &self.0;
         let mut out = [0; 64];
@@ -1059,7 +1064,7 @@ impl Channel for SharingWrites {
         let answer = trees::write_pieces(file, offset, data, &mut out, write);
         assert_eq!(answer, Ok((TREE_WRITE, 8)));
         self.2.set(self.2.get() + 1);
-        Some(u64::from_le_bytes(*out.first_chunk().unwrap()))
+        Some(Ok(u64::from_le_bytes(*out.first_chunk().unwrap())))
     }
 }
 

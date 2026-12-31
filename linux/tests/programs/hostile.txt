@@ -5,7 +5,7 @@ has endpoint 0x50 0
 has notification 0xc0 1
 has new code 0x4 1
 has spawner 0x4 1
-has endpoint 0x40 1
+has endpoint 0x50 1
 has memory 0xb 1
 has console 0x2 1
 has notification 0xe0 1
