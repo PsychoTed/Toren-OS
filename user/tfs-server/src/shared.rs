@@ -9,9 +9,11 @@
 //! The pages for `TREE_PAGES` ([`kept`]) are memory for ordinary programs, beside this server's own, and each client that
 //! maps them has them as its own. The server only answers for the objects that they come in, a few at a time ([`Buffers::lend`]).
 
-use crate::protocol::{MAPPED_BYTES, SHARED_BYTES, SHARED_PAGES};
+use crate::protocol::{COUNTS, MAPPED_BYTES, SHARED_BYTES, SHARED_PAGES};
 use crate::service::kept::Lent;
 use crate::service::mapped::{PARTS, PARTS_FOR_COPIES, Pages};
+use crate::service::told::Counts;
+use crate::service::trees::MAX_TREES;
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering, fence};
 use libtoren::{Error, OwnedHandle, flags, mem_create, mem_lend, mem_map_to_lend, rights, window};
@@ -26,7 +28,8 @@ const OBJECTS: usize = 8;
 const PARTS_START: u64 = 0x4b00_0000;
 const _: () = assert!(PARTS_FOR_COPIES < PARTS);
 /// A process can map 1024 objects.
-const _: () = assert!(PARTS + OBJECTS < 1000 && MAPPED_BYTES.is_multiple_of(PAGE as usize));
+const _: () =
+    assert!(PARTS + OBJECTS + MAX_TREES < 1024 && MAPPED_BYTES.is_multiple_of(PAGE as usize));
 
 /// An object that is mapped here.
 struct Memory {
@@ -228,13 +231,58 @@ impl Pages for Part {
     }
 }
 
+/// A page for each tree, between the buffers and the parts that are kept.
+const COUNTS_START: u64 = 0x3980_0000;
+const _: () = assert!(START + OBJECTS as u64 * SHARED_PAGES * PAGE <= COUNTS_START);
+const _: () = assert!(COUNTS_START + MAX_TREES as u64 * PAGE <= KEPT_START);
+const _: () = assert!(COUNTS * WORD == PAGE as usize);
+
+static COUNTS_USED: [AtomicBool; MAX_TREES] = [const { AtomicBool::new(false) }; MAX_TREES];
+
+/// The memory goes before its place is free.
+struct CountsPage {
+    memory: Memory,
+    _place: CountsPlace,
+}
+
+struct CountsPlace(usize);
+
+impl Drop for CountsPlace {
+    fn drop(&mut self) {
+        COUNTS_USED[self.0].store(false, Ordering::Release);
+    }
+}
+
+/// The counts of one tree. When they are dropped, its clients see zeros.
+pub fn counts() -> Option<Box<dyn Counts>> {
+    let free = |used: &AtomicBool| !used.swap(true, Ordering::Acquire);
+    let place = CountsPlace(COUNTS_USED.iter().position(free)?);
+    let address = window(COUNTS_START) + place.0 as u64 * PAGE;
+    // SAFETY: the range is reserved for this place, which was free.
+    let memory = unsafe { Memory::new(address, 1) }.ok()?;
+    Some(Box::new(CountsPage {
+        memory,
+        _place: place,
+    }))
+}
+
+impl Counts for CountsPage {
+    fn raise(&self, at: usize) {
+        // A count of 64 bits never comes back to where it was.
+        self.memory.word(at * WORD).fetch_add(1, Ordering::Release);
+    }
+
+    fn share(&self) -> Result<OwnedHandle, Error> {
+        self.memory.client(rights::READ)
+    }
+}
+
 const KEPT_START: u64 = 0x3a00_0000;
 /// 256 MiB, which is the most that the kernel lets this server have to lend. On a smaller machine it is less.
 const KEPT: usize = 4096;
 const PART_BYTES: u64 = MAPPED_BYTES as u64;
 /// One page more, for [`has_room`].
 const PROBE: u64 = KEPT_START + KEPT as u64 * PART_BYTES;
-const _: () = assert!(START + OBJECTS as u64 * SHARED_PAGES * PAGE <= KEPT_START);
 const _: () =
     assert!(PROBE + PAGE <= PARTS_START && PARTS_START + PARTS as u64 * PART_BYTES <= 0x5000_0000);
 

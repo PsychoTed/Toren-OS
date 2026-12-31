@@ -1258,24 +1258,35 @@ fn test_timer() -> bool {
 /// kärnor. När de bundna vaknar ska alla ha kört inom 2 s.
 /// A new thread runs at once on a core that rests, not at that core's next timer tick (DOS-319), whether it may run on any
 /// core or on one only. This core has no time for it: it spins until the thread has run. The rounds start all over the 10 ms between
-/// two ticks, so that without the interrupt the median is about 5 ms.
+/// two ticks.
 ///
-/// A slow round alone is no fault: a processor of QEMU can stand still for a second (DOS-336). That the thread does not run although
-/// its core ticks and has nothing to do is one, see [`spawned_ran`].
+/// What counts is what the core was woken by, and not how long it took: on a busy computer QEMU's processors wait for their turn, and
+/// most rounds can take longer than 2 ms (DOS-336). The thread itself looks: its core has had the interrupt that tells of it, and no
+/// timer interrupt since before it was made. A third of the rounds must be so, for a tick can come just then: it is 20 or 21 of 21 in
+/// QEMU, 16 on a computer with much else to do, and 0 without the interrupt.
 #[cfg(feature = "selftest")]
 fn test_spawn_ipi() -> bool {
     use crate::sched;
+    use arch::smp::{IRQ_RESCHED, IRQ_TIMER};
     use core::sync::atomic::{AtomicU64, Ordering};
     const ROUNDS: usize = 21;
     static RAN_AT: AtomicU64 = AtomicU64::new(0);
+    static CALLED: AtomicU64 = AtomicU64::new(0);
     let cpus = arch::smp::online_count();
     if cpus < 2 {
         return true;
     }
+    // The timer interrupts and the calls that each core has had.
+    let interrupts = || {
+        let mut had = [(0, 0); crate::sync::MAX_CPUS];
+        arch::smp::cpus().for_each(|(cpu, n)| had[cpu] = (n[IRQ_TIMER], n[IRQ_RESCHED]));
+        had
+    };
     let threads = sched::list().len();
     let mut ok = true;
     for pinned in [false, true] {
         let mut waits = [0; ROUNDS];
+        CALLED.store(0, Ordering::SeqCst);
         for (round, wait) in waits.iter_mut().enumerate() {
             // The thread before this one is gone, and the other cores rest.
             let mut ran = sched::wait_threads(threads, 5000);
@@ -1284,7 +1295,15 @@ fn test_spawn_ipi() -> bool {
             while arch::monotonic_ns() < rested {
                 core::hint::spin_loop();
             }
-            let run = || RAN_AT.store(arch::monotonic_ns(), Ordering::SeqCst);
+            let before = interrupts();
+            let run = move || {
+                let cpu = arch::cpu_index();
+                let ((ticks, calls), (ticks_before, calls_before)) = (interrupts()[cpu], before[cpu]);
+                if ticks == ticks_before && calls > calls_before {
+                    CALLED.fetch_add(1, Ordering::SeqCst);
+                }
+                RAN_AT.store(arch::monotonic_ns(), Ordering::SeqCst);
+            };
             let start = arch::monotonic_ns();
             let other = (arch::cpu_index() + 1) % cpus;
             ran &= if pinned { sched::spawn_on(other, "test-spawn", run) } else { sched::spawn("test-spawn", run) }.is_ok();
@@ -1295,9 +1314,10 @@ fn test_spawn_ipi() -> bool {
             *wait = RAN_AT.load(Ordering::SeqCst) - start;
         }
         waits.sort_unstable();
-        let (median, longest) = (waits[ROUNDS / 2], waits[ROUNDS - 1]);
-        if median >= 2_000_000 {
-            crate::test::line(format_args!("spawn_ipi pinned={pinned} median_ns={median} longest_ns={longest}"));
+        let called = CALLED.load(Ordering::SeqCst);
+        if called < ROUNDS as u64 / 3 {
+            let (median, longest) = (waits[ROUNDS / 2], waits[ROUNDS - 1]);
+            crate::test::line(format_args!("spawn_ipi pinned={pinned} called={called} of {ROUNDS} median_ns={median} longest_ns={longest}"));
             ok = false;
         }
     }

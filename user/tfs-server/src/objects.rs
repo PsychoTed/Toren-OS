@@ -71,6 +71,8 @@ pub struct Grants {
     last: u64,
     /// Bytes reserved by unfinished saves.
     staged: usize,
+    /// Goes up when one comes or goes.
+    pub(super) changes: u64,
 }
 
 impl Grants {
@@ -81,6 +83,7 @@ impl Grants {
         }
         let badge = self.last.checked_add(1).ok_or(ERR_GRANTS_FULL)?;
         self.last = badge;
+        self.changes += 1;
         self.rows.insert(badge, grant);
         Ok(badge)
     }
@@ -117,6 +120,7 @@ impl Grants {
     pub fn remove(&mut self, badge: u64) -> bool {
         match self.rows.remove(&badge) {
             Some(g) => {
+                self.changes += 1;
                 self.unstage(&g);
                 true
             }

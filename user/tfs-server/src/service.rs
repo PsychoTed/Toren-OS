@@ -43,6 +43,8 @@ mod picked;
 pub mod shipped;
 #[path = "starts.rs"]
 mod starts;
+#[path = "told.rs"]
+pub mod told;
 #[path = "trash.rs"]
 mod trash;
 #[path = "trees.rs"]
@@ -940,6 +942,8 @@ impl<D: BlockDevice> Service<D> {
         if self.fs.as_mut().is_some_and(|fs| fs.discard().is_err()) {
             self.remount();
         }
+        // Not only what was noted: also what others changed and nobody had saved.
+        self.begin_again();
         // It may have been about files that were to be removed.
         self.find_removed();
     }

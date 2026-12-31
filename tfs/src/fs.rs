@@ -731,9 +731,28 @@ pub struct Fs<D> {
     next_handle: u64,
     /// See [`FsError::Aborted`].
     aborted: bool,
+    /// See [`Self::note_changes`].
+    noted: Option<(VolId, Vec<u64>)>,
 }
 
 impl<D: BlockDevice> Fs<D> {
+    /// From now on the objects of `vol` whose inode changes are noted: files and folders that are written, renamed, given
+    /// other attributes, made or removed, and folders where a name comes or goes. Also those of a change that fails or is
+    /// discarded, but not what [`Self::rollback`] does. Whoever asks for this has to take them with [`Self::take_noted`].
+    pub fn note_changes(&mut self, vol: VolId) {
+        if self.noted.as_ref().is_none_or(|(noted, _)| *noted != vol) {
+            self.noted = Some((vol, Vec::new()));
+        }
+    }
+
+    /// What was noted since the last time, in order, some more than once.
+    pub fn take_noted(&mut self) -> Vec<u64> {
+        let noted = self.noted.as_mut();
+        noted
+            .map(|(_, noted)| core::mem::take(noted))
+            .unwrap_or_default()
+    }
+
     /// Creates a pool with no volumes and commits it.
     pub fn create(dev: D, pool_uuid: Uuid, device_uuid: Uuid, trim: bool) -> Result<Self, FsError> {
         Self::init(Tree::create(dev, pool_uuid, device_uuid, trim)?)
@@ -763,6 +782,7 @@ impl<D: BlockDevice> Fs<D> {
             now_ns: 0,
             next_handle: SNAPSHOT_HANDLE_BASE,
             aborted: false,
+            noted: None,
         })
     }
 
@@ -823,6 +843,7 @@ impl<D: BlockDevice> Fs<D> {
             now_ns: 0,
             next_handle: SNAPSHOT_HANDLE_BASE,
             aborted: false,
+            noted: None,
         };
         fs.load_volumes()?;
         Ok((fs, report))
@@ -1318,6 +1339,11 @@ impl<D: BlockDevice> Fs<D> {
             tree: &mut self.tree,
             st: self.vols.get_mut(&vol).expect("inserted above"),
             now_ns: self.now_ns,
+            noted: self
+                .noted
+                .as_mut()
+                .filter(|(noted, _)| *noted == vol)
+                .map(|(_, noted)| noted),
         })
     }
 
@@ -1867,12 +1893,22 @@ struct View<'a, D> {
     tree: &'a mut Tree<D>,
     st: &'a mut VolState,
     now_ns: u64,
+    noted: Option<&'a mut Vec<u64>>,
 }
 
 impl<D: BlockDevice> View<'_, D> {
     /// The volume's subtree.
     fn t(&mut self) -> Subtree<'_, D> {
         self.tree.sub(self.st.root)
+    }
+
+    /// For [`Fs::note_changes`]. A file that is written piece by piece is noted once.
+    fn note(&mut self, obj: u64) {
+        if let Some(noted) = &mut self.noted
+            && noted.last() != Some(&obj)
+        {
+            noted.push(obj);
+        }
     }
 
     /// Skapar en tom fil med styckstorlek `2^chunk_log2` (standard 128 KiB). Returnerar
@@ -1895,7 +1931,7 @@ impl<D: BlockDevice> View<'_, D> {
             btime_ns: self.now_ns,
             permissions: None,
         };
-        self.t().insert(inode_key(obj), &ino.encode())?;
+        self.put_inode(obj, &ino)?;
         self.st.next_obj = next;
         self.st.meta_dirty = true;
         Ok(obj)
@@ -1919,6 +1955,7 @@ impl<D: BlockDevice> View<'_, D> {
     }
 
     fn put_inode(&mut self, obj: u64, ino: &Inode) -> Result<(), FsError> {
+        self.note(obj);
         self.t().insert(inode_key(obj), &ino.encode())?;
         Ok(())
     }
@@ -2220,6 +2257,7 @@ impl<D: BlockDevice> View<'_, D> {
     }
 
     fn destroy(&mut self, obj: u64) -> Result<(), FsError> {
+        self.note(obj);
         self.remove_keys(Key::new(obj, 0, 0), Key::new(obj, u8::MAX, u64::MAX))
     }
 
