@@ -50,6 +50,8 @@ pub struct PerCpu {
     pub(super) at_entry: AtomicU8,
     pub(super) spec_program: AtomicU32,
     refreshed: AtomicU32,
+    /// `cpu::has_stibp`: 0 until this CPU has asked.
+    pub(super) stibp: AtomicU8,
     /// The program that ran here last runs foreign code (`Branches::Guard`).
     guarded: AtomicBool,
     last_user: AtomicU64,
@@ -98,6 +100,7 @@ impl PerCpu {
             at_entry: AtomicU8::new(cpu::ENTRY_OPEN),
             spec_program: AtomicU32::new(0),
             refreshed: AtomicU32::new(0),
+            stibp: AtomicU8::new(0),
             guarded: AtomicBool::new(false),
             last_user: AtomicU64::new(0),
             kernel_cr3: AtomicU64::new(0),

@@ -339,7 +339,22 @@ pub(super) fn way_in() -> u8 {
 /// In `IA32_SPEC_CTRL`: on neither thread of the core, indirect branches follow what the other one has taught them.
 pub(super) const STIBP: u32 = 1 << 1;
 
+/// Each CPU asks once, for itself: programs are switched often, and under a hypervisor each CPUID leaves the guest. Interrupts are off.
 pub(super) fn has_stibp() -> bool {
+    use core::sync::atomic::Ordering;
+    const NO: u8 = 1;
+    const YES: u8 = 2;
+    let known = &super::smp::this_cpu().stibp;
+    if known.load(Ordering::Relaxed) == 0 {
+        known.store(if finds_stibp() { YES } else { NO }, Ordering::Relaxed);
+    }
+    let has = known.load(Ordering::Relaxed) == YES;
+    #[cfg(feature = "selftest")]
+    assert_eq!(has, finds_stibp(), "the CPU changed its answer");
+    has
+}
+
+fn finds_stibp() -> bool {
     let [max, ebx, ecx, edx] = cpuid(0, 0);
     if is_amd_family_vendor(ebx, edx, ecx) {
         max_ext_leaf() >= 0x8000_0008 && cpuid(0x8000_0008, 0)[1] & (1 << 15) != 0
