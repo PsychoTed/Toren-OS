@@ -1665,6 +1665,7 @@ pub fn test_given_up_moves() -> bool {
     if crate::arch::smp::online_count() < 2 {
         return true;
     }
+    let threads = crate::sched::list().len();
     // SAFETY: symbols from the global_asm above, in this order.
     let (locked, free) = unsafe { (bytes(&toren_ut_asks_locked_start, &toren_ut_asks_end), bytes(&toren_ut_asks_start, &toren_ut_asks_end)) };
     let mut ok = true;
@@ -1695,7 +1696,8 @@ pub fn test_given_up_moves() -> bool {
         }
         p.wait(5000);
     }
-    ok
+    // The next test counts threads and pages.
+    ok & crate::sched::wait_threads(threads, 5000)
 }
 
 /// Personality per process (ADR-0017 requirement 1) and `syscall_redirect`

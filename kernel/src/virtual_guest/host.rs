@@ -7,7 +7,7 @@ use crate::cap::{Endpoint, Object, Table, rights};
 use crate::mm::PAGE_SIZE;
 use crate::mm::memobj::MemObject;
 use crate::mm::tryarc::TryArc;
-use crate::programs::{BootModuleGrant, Grant, StartError, Target};
+use crate::programs::{BootModuleGrant, Grant, StartError, Target, Tries};
 use crate::sync::Mutex;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -117,7 +117,7 @@ pub(crate) fn exposed_card() -> Option<bool> {
     pci::exposed_card()
 }
 
-/// How often the guest is started again after it has ended.
+/// How often in a row a guest is started again at once after it has ended.
 const MAX_RESTARTS: u32 = 3;
 
 /// The ordinary boot.
@@ -216,7 +216,7 @@ fn watch(process: Arc<crate::process::Process>, only: bool) {
     NETWORK_GUEST.lock().kept = true;
     runs(&process, only);
     let meant = |_| core::mem::take(&mut NETWORK_GUEST.lock().restart);
-    crate::programs::keep_running("Driver VM:", "no Wi-Fi or other network through it until Toren restarts", MAX_RESTARTS, &meant, process, &|| {
+    crate::programs::keep_running("Driver VM:", "no Wi-Fi or other network through it until Toren restarts", Tries::Always(MAX_RESTARTS), &meant, process, &|| {
         {
             let mut guest = NETWORK_GUEST.lock();
             // The next one needs its memory.
@@ -337,7 +337,7 @@ pub(crate) fn start_sound_at_boot() {
         Err(error) => return crate::println!("Sound: service not started: {error:?}"),
     };
     let watched = crate::sched::spawn("sound-restart", move || {
-        crate::programs::keep_running("Sound: the service", LOSS, MAX_RESTARTS, &|_| false, service, &start);
+        crate::programs::keep_running("Sound: the service", LOSS, Tries::UpTo(MAX_RESTARTS), &|_| false, service, &start);
         // Calls fail at once instead of waiting for nobody.
         for endpoint in [&SOUND, &SOUND_LINK] {
             endpoint.lock().as_ref().inspect(|endpoint| crate::ipc::close(endpoint));
@@ -345,7 +345,7 @@ pub(crate) fn start_sound_at_boot() {
     })
     .and_then(|_| {
         crate::sched::spawn("sound-guest", move || {
-            crate::programs::keep_running("Sound: the guest", LOSS, MAX_RESTARTS, &|_| false, guest, &|| {
+            crate::programs::keep_running("Sound: the guest", LOSS, Tries::UpTo(MAX_RESTARTS), &|_| false, guest, &|| {
                 wait_for_cards();
                 start_sound("").unwrap_or(Err(StartError::NoMemory))
             });
@@ -384,7 +384,7 @@ pub(crate) fn start_graphics_at_boot() {
     let watched = crate::sched::spawn("graphics-guest", move || {
         // It ends so when Linux does not give memory back that nobody draws with any more.
         let meant = |status| status == crate::process::ExitStatus::Exited(0);
-        crate::programs::keep_running("Graphics: the guest", "no graphics card until restart", MAX_RESTARTS, &meant, guest, &|| {
+        crate::programs::keep_running("Graphics: the guest", "no graphics card until restart", Tries::UpTo(MAX_RESTARTS), &meant, guest, &|| {
             wait_for_cards();
             start().unwrap_or(Err(StartError::NoMemory))
         });
