@@ -12,7 +12,7 @@ use fat_format::Kind;
 const MIB: u64 = 1 << 20;
 
 /// The table's checksum and its free space number `n`, if there is one.
-fn free(block: Handle, n: u32) -> Result<(u32, Option<gpt::Range>), u32> {
+pub fn free(block: Handle, n: u32) -> Result<(u32, Option<gpt::Range>), u32> {
     let mut out = [0u8; 20];
     let len = call(&Endpoint(block), FREE, &n.to_le_bytes(), None, &mut out)?;
     let space = (len == out.len()).then(|| (u64_at(&out, 4), u64_at(&out, 12)));
@@ -67,7 +67,7 @@ impl core::fmt::Display for Named<'_> {
 }
 
 /// Why this file system cannot be made here, before anything is written.
-fn unfit(disk: &Disk, kind: Kind, name: &str, sectors: u64) -> Option<&'static str> {
+pub fn unfit(disk: &Disk, kind: Kind, name: &str, sectors: u64) -> Option<&'static str> {
     if !fat_format::name_fits(kind, name) {
         return Some(match kind {
             Kind::Fat32 => "a FAT32 name has at most 11 letters, digits and spaces, from A to Z",
@@ -87,7 +87,7 @@ fn unfit(disk: &Disk, kind: Kind, name: &str, sectors: u64) -> Option<&'static s
 }
 
 /// A partition's sectors, and a line about it for the plan.
-fn partition(block: Handle, disk: &Disk, wanted: u32) -> Option<(u64, [u8; 16], String)> {
+pub fn partition(block: Handle, disk: &Disk, wanted: u32) -> Option<(u64, [u8; 16], String)> {
     let mut out = vec![0u8; MAX_MESSAGE];
     let mut from = 0;
     while from < disk.partitions {
@@ -119,7 +119,7 @@ fn partition(block: Handle, disk: &Disk, wanted: u32) -> Option<(u64, [u8; 16], 
 }
 
 /// What was asked for, checked, with the plan for the screen.
-enum Step<'a> {
+pub enum Step<'a> {
     New {
         crc: u32,
         area: gpt::Range,
@@ -340,7 +340,7 @@ fn format(
     })
 }
 
-fn carry_out(block: Handle, disk: &Disk, step: &Step<'_>) -> Result<(), &'static str> {
+pub fn carry_out(block: Handle, disk: &Disk, step: &Step<'_>) -> Result<(), &'static str> {
     match *step {
         Step::New {
             crc,

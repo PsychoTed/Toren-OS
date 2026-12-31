@@ -37,6 +37,15 @@ fn blocks() -> impl Iterator<Item = Handle> {
         .filter_map(|raw| Handle::from_raw(raw).ok())
 }
 
+/// The disk with this number, from 0.
+pub fn nth(at: usize) -> Option<Handle> {
+    blocks().nth(at)
+}
+
+pub fn count() -> usize {
+    blocks().count()
+}
+
 pub fn several() -> bool {
     NUMBER.load(Ordering::Acquire) != 0
 }

@@ -439,7 +439,7 @@ mod apps {
     /// (docs/ABI.md, "Session launcher"). `window` is the reason an app is
     /// launched from the desktop at all, so it must be asked for.
     /// `home` is `picker::GRANT_HOME`, which the kernel never gets.
-    const GRANTS: [(&str, u32); 13] = [
+    const GRANTS: [(&str, u32); 14] = [
         ("window", 0),
         ("settings-read", 1 << 0),
         ("keymap", 1 << 1),
@@ -452,18 +452,21 @@ mod apps {
         ("log-read", 1 << 8),
         ("packages", 1 << 9),
         ("sound", 1 << 10),
+        ("setup", 1 << 12),
         ("home", 1 << 31),
     ];
     /// The one app that may ask the import worker (ADR-0043).
     const THEME_IMPORT: &str = "settings";
     /// The one app that may ask the log worker (ADR-0046).
-    const LOGS: &str = "settings";
+    const LOGS: [&str; 2] = ["settings", SETUP];
     /// The one app that may see which programs run (ADR-0027 item 6).
     const USAGE: &str = "usage";
     /// The one app that may read the logs (ADR-0046 section 6).
     const LOG_READ: &str = "event-viewer";
     /// The one app that may have programs installed and removed (ADR-0065).
     const PACKAGES: &str = "library";
+    /// The one app that may ask the installer (docs/INSTALLER.md).
+    const SETUP: &str = "install-toren";
     /// The one app that may have the whole home folder (ADR-0045).
     const HOME: &str = "files";
     /// The freedesktop.org main categories (Desktop Menu Specification),
@@ -622,8 +625,8 @@ mod apps {
             "{name}: `theme-import` is for `{THEME_IMPORT}` only"
         );
         assert!(
-            bits & 1 << 5 == 0 || id == LOGS,
-            "{name}: `logs` is for `{LOGS}` only"
+            bits & 1 << 5 == 0 || LOGS.contains(&id.as_str()),
+            "{name}: `logs` is for {LOGS:?} only"
         );
         assert!(
             bits & 1 << 7 == 0 || id == USAGE,
@@ -637,6 +640,10 @@ mod apps {
         assert!(
             bits & 1 << 9 == 0 || (id == PACKAGES && bits & 1 << 6 == 0),
             "{name}: `packages` is for `{PACKAGES}` only, and never with `network`"
+        );
+        assert!(
+            bits & 1 << 12 == 0 || (id == SETUP && bits & 1 << 6 == 0),
+            "{name}: `setup` is for `{SETUP}` only, and never with `network`"
         );
         assert!(
             bits & 1 << 31 == 0 || (id == HOME && bits & 1 << 2 == 0),
@@ -673,6 +680,11 @@ mod apps {
             opens,
             labels,
         }
+    }
+
+    /// Not a program among the others: the menu has it in the boot that installs, and in no other.
+    fn installs(app: &App) -> bool {
+        app.grants & 1 << 12 != 0
     }
 
     pub fn generate(apps: &[App]) {
@@ -727,7 +739,7 @@ mod apps {
         );
         let row = |a: &App| format!("app({:?}, {:?})", a.label_id(), a.id);
         // Apps without a category come first, under Programs itself.
-        for app in apps.iter().filter(|a| a.category.is_none()) {
+        for app in apps.iter().filter(|a| a.category.is_none() && !installs(a)) {
             writeln!(out, "    {},", row(app)).unwrap();
         }
         for category in CATEGORIES {
@@ -750,6 +762,12 @@ mod apps {
                     writeln!(out, "    {row},").unwrap();
                 }
             }
+        }
+        out.push_str(
+            "];\n/// The window that installs Toren.\npub const SETUP_ROWS: &[Row] = &[\n",
+        );
+        for app in apps.iter().filter(|a| installs(a)) {
+            writeln!(out, "    {},", row(app)).unwrap();
         }
         out.push_str("];\n");
         let target = Path::new(&env::var_os("OUT_DIR").unwrap()).join("apps.rs");

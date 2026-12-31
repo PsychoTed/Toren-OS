@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""Install Toren with the window that does so, beside another system, and start what it made (docs/INSTALLER.md, "The window").
+
+The boot entry "Install Toren OS" of the ISO is started as it is; only which entry is the first choice is changed, in a copy of
+the ISO. The disk is laid out as Windows leaves it when its partition was made smaller (`tests/gpt_disk.py windows-room`).
+
+1. The window is there by itself, and shows the disk with what is on it. Swedish and back changes its texts.
+2. Toren gets 3 of the 5 free GiB, and the rest becomes a partition that Windows can use too. The disk is encrypted: the 24
+   words are read in the window and four of them typed back.
+3. Until the button with the code is pressed not one byte of the disk has changed. Afterwards every byte outside the new
+   partitions and the table is as it was.
+4. The disk starts alone and is unlocked with the password. It has the time zone that was chosen, and the shared partition
+   is an exFAT that Linux' own `fsck.exfat` finds nothing wrong with, if it is there.
+
+Usage: check-install-toren.py ISO [PICTURES]
+"""
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path[:0] = [str(ROOT / "apps"), str(ROOT / "tests")]
+import gpt_disk  # noqa: E402
+import install_beside as beside  # noqa: E402
+from install_by_hand import PROMPT, virtio  # noqa: E402
+from toren_qemu import Toren  # noqa: E402
+
+APP = "install-toren"
+ENTRY = "Install Toren OS"
+SIZE = 3
+# The free places of the table, in the order in which they are used.
+SHARED, ESP, TOREN, SLOT_A, SLOT_B = 4, 6, 7, 8, 9
+
+
+def first_choice(iso, entry, to):
+    """A copy of the ISO that starts `entry` at once: its own menu, with that as the first choice."""
+    data = iso.read_bytes()
+    start = data.index(b"# Limine configuration\n")
+    head = data.index(b"\ntimeout: 5\n", start)
+    number = re.findall(rb"^/(.*)$", data[head:head + 65536], re.M).index(entry.encode()) + 1
+    # In the place of comments, so that the file is as long as it was.
+    new = b"timeout: 0\ndefault_entry: %d\n" % number
+    data = bytearray(data)
+    data[start:head + 12] = new + b"#" * (head + 11 - start - len(new)) + b"\n"
+    to.write_bytes(data)
+
+
+class Window(Toren):
+    pictures = None
+
+    def press(self, name, role="Button"):
+        """Click what begins so."""
+        def there(nodes):
+            return any(n.role == role and n.name.startswith(name) and "disabled" not in n.flags for n in nodes)
+        nodes = self.wait(there, 60)
+        self.click(next(n for n in nodes if n.role == role and n.name.startswith(name)))
+
+    def says(self, text, timeout=60):
+        return self.wait(lambda nodes: any(text in n.name for n in nodes), timeout)
+
+    def write(self, text):
+        for letter in text:
+            self.key({" ": "spc"}.get(letter, letter))
+
+    def keep(self, name):
+        if self.pictures is None:
+            return
+        time.sleep(1)
+        width, pixels = self.picture()
+        height = len(pixels) // 3 // width
+        (self.pictures / f"{name}.ppm").write_bytes(b"P6 %d %d 255\n" % (width, height) + pixels)
+
+
+def install(iso, disk, before, pictures):
+    with Window(str(iso), devices=virtio(disk) + ["-boot", "d"]) as pc:
+        pc.pictures, pc.app = pictures, APP
+        pc.placed(pc.says("Language and place", 120))
+        pc.home()
+        pc.press("Svenska")
+        pc.says("Språk och plats")
+        pc.press("English")
+        pc.says("Language and place")
+        pc.write("stockholm")
+        pc.says("Time zone: Stockholm")
+        pc.keep("1-place")
+        pc.press("Next")
+        nodes = pc.says("Beside what is there")
+        if not any(n.role == "ListItem" and "Windows" in n.name for n in nodes):
+            raise SystemExit(f"FAIL the disk is not shown with Windows: {nodes}")
+        pc.keep("2-disk")
+        pc.press("Next")
+        pc.says("GiB for Toren")
+        pc.write(str(SIZE))
+        pc.press("Make the rest a partition", "CheckBox")
+        pc.says("SHARED")
+        pc.keep("3-size")
+        pc.press("Next")
+        pc.says("Password: ")
+        pc.write("test")
+        pc.key("ret")
+        pc.write("test")
+        pc.press("Use it though it is short", "CheckBox")
+        pc.keep("4-password")
+        pc.press("Next")
+        nodes = pc.says("24. ")
+        words = dict(m.groups() for n in nodes if (m := re.fullmatch(r"(\d+)\. ([a-z]+)", n.name)))
+        if len(words) != 24:
+            raise SystemExit(f"FAIL not 24 words: {nodes}")
+        pc.press("Next")
+        nodes = pc.says("Type these four words")
+        asked = [m[1] for n in nodes if (m := re.match(r"Word (\d+): ", n.name))]
+        if len(asked) != 4:
+            raise SystemExit(f"FAIL not four words are asked for: {nodes}")
+        for number in asked:
+            pc.write(words[number])
+            pc.key("ret")
+        nodes = pc.says("type this code")
+        code = next(m[1] for n in nodes if (m := re.search(r"type this code: ([A-Z2-9]{4})$", n.name)))
+        erased = [n.name for n in nodes if "Erased" in n.name]
+        if erased:
+            raise SystemExit(f"FAIL it says that something is erased: {erased}")
+        pc.write(code.lower())
+        pc.says("Code: " + code.lower())
+        pc.keep("6-check")
+        if not beside.same(disk, before):
+            raise SystemExit("FAIL the disk changed before the button was pressed")
+        print("ok: nothing is written before the last button", flush=True)
+        pc.press("Install")
+        pc.says("Installing")
+        pc.keep("7-works")
+        started = time.monotonic()
+        nodes = pc.wait(lambda nodes: any(n.name in ("Toren is installed", "The installation did not finish")
+                                          for n in nodes), 900)
+        if not any(n.name == "Toren is installed" for n in nodes):
+            raise SystemExit(f"FAIL {nodes}")
+        pc.keep("8-done")
+        print(f"ok: installed in {time.monotonic() - started:.0f} s", flush=True)
+
+
+def check_disk(disk, before):
+    text = subprocess.run(["sgdisk", "-v", disk], capture_output=True, text=True).stdout
+    if "No problems found" not in text:
+        raise SystemExit(f"FAIL sgdisk: {text}")
+    mib = 1 << 20
+    first = beside.GIB
+    for number, size in ((ESP, 64), (SLOT_A, 256), (SLOT_B, 256), (TOREN, SIZE * 1024 - 576), (SHARED, None)):
+        start, end, _ = gpt_disk.partition(disk, number)
+        if start * 512 != first or size not in (None, (end + 1 - start) * 512 // mib):
+            raise SystemExit(f"FAIL partition {number} is at {start}..{end}, not {size} MiB from {first}")
+        first = (end + 1) * 512
+    size = disk.stat().st_size
+    table = 34 * 512
+    if not beside.same(before, disk, [(0, table), (beside.GIB, first), (size - table, size)]):
+        raise SystemExit("FAIL something else on the disk changed")
+    start, end, _ = gpt_disk.partition(disk, SHARED)
+    part = disk.parent / "shared.raw"
+    subprocess.run(["dd", f"if={disk}", f"of={part}", "bs=1M", f"skip={start // 2048}", f"count={(end + 1 - start) // 2048}",
+                    "conv=sparse", "status=none"], check=True)
+    if part.read_bytes()[3:11] != b"EXFAT   ":
+        raise SystemExit("FAIL the shared partition is no exFAT")
+    if shutil.which("fsck.exfat"):
+        subprocess.run(["fsck.exfat", "-n", part], check=True, stdout=subprocess.DEVNULL)
+    part.unlink()
+    print("ok: only the new partitions and the table changed", flush=True)
+
+
+def main():
+    iso, pictures = Path(sys.argv[1]).resolve(), Path(sys.argv[2]) if len(sys.argv) > 2 else None
+    with tempfile.TemporaryDirectory(prefix="install-toren-") as folder:
+        out = Path(folder)
+        disk, before, copy = out / "disk.raw", out / "before.raw", out / "install.iso"
+        subprocess.run([sys.executable, ROOT / "tests/gpt_disk.py", "windows-room", disk], check=True)
+        beside.copy(disk, before)
+        first_choice(iso, ENTRY, copy)
+        install(copy, disk, before, pictures)
+        check_disk(disk, before)
+        # As much memory as it was installed with: checking the password takes a part of that.
+        qemu = ["qemu-system-x86_64", "-M", "q35", "-cpu", "max", "-m", "1G", "-smp", "2"]
+        with beside.Machine(out, "disk", qemu, virtio(disk)) as pc:
+            pc.unlock()
+            pc.type("settings get locale.timezone")
+            pc.wait(rb"\nEurope/Stockholm\n")
+            pc.wait(PROMPT)
+            pc.shut_down()
+    print("ok: the disk starts alone, and has the time zone")
+
+
+if __name__ == "__main__":
+    main()

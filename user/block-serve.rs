@@ -956,7 +956,7 @@ fn serve_loop(
                     table(disk, state, &payload[..len], request, name)
                 }
                 Some((SPACE, _, 0)) if window.is_none() => space(disk, state, request, out, name),
-                Some((PLACE, payload, 16)) if window.is_none() => {
+                Some((PLACE, payload, 16 | 24)) if window.is_none() => {
                     place(disk, state, &payload[..16], request, name)
                 }
                 Some((op @ (FREE | CREATE | DELETE | EMPTY | MEND), payload, len))
@@ -2083,11 +2083,13 @@ enum Space {
     None(u32),
 }
 
-/// Read the table again and look for free space beside the partitions. Nothing is written.
+/// Read the table again and look for free space beside the partitions, from sector `from` on or the
+/// largest there is. Nothing is written.
 #[inline(never)]
 fn find_space(
     disk: &mut impl Device,
     state: &mut State,
+    from: Option<u64>,
     scratch: &mut [u8; MAX_MESSAGE],
 ) -> Result<Space, &'static str> {
     use crate::protocol::*;
@@ -2097,7 +2099,7 @@ fn find_space(
     if half == Some(gpt::Half::Forward) {
         return Ok(Space::None(SPACE_FINISH));
     }
-    let room = gpt::room(&mut Raw(disk), &table, half.is_some(), scratch)?;
+    let room = gpt::room(&mut Raw(disk), &table, half.is_some(), from, scratch)?;
     Ok(match room {
         Ok(room) => Space::Room(room, half),
         Err(why) => Space::None(match why {
@@ -2135,7 +2137,7 @@ fn space(
     installing(disk, state)?;
     let out = out.get_mut(..SPACE_REPLY).ok_or(ERR_MALFORMED)?;
     out.fill(0);
-    let found = match find_space(disk, state, scratch) {
+    let found = match find_space(disk, state, None, scratch) {
         Ok(found) => found,
         Err(error) => return device(state, Err(error), name),
     };
@@ -2173,8 +2175,9 @@ fn place(
     else {
         return Err(ERR_MALFORMED);
     };
+    let from = u64_at(payload, 16);
     (state.layout, state.beside, state.open) = (None, None, false);
-    let found = match find_space(disk, state, scratch) {
+    let found = match find_space(disk, state, from, scratch) {
         Ok(found) => found,
         Err(error) => return device(state, Err(error), name),
     };
@@ -2325,7 +2328,7 @@ fn finish_table(
     name: &str,
 ) -> Result<usize, u32> {
     installing(disk, state)?;
-    match find_space(disk, state, scratch) {
+    match find_space(disk, state, None, scratch) {
         Ok(Space::None(crate::protocol::SPACE_FINISH)) => {}
         Ok(_) => return Err(ERR_DENIED),
         Err(error) => return device(state, Err(error), name),

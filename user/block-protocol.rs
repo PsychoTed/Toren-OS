@@ -102,7 +102,8 @@ pub const CONF_SET: u32 = 13;
 pub const SPACE: u32 = 14;
 /// Install mode: install beside what is there (docs/INSTALLER.md, mode B), from the free space's
 /// first sector to the `u64` last one, on the disk whose table still has the `u32` checksum that
-/// `SPACE` gave; then `u32` 0. No partition table entry changes before `TABLE`. If an earlier
+/// `SPACE` gave; then `u32` 0, and optionally `u64` another first sector, whole MiB and in any free space. No
+/// partition table entry changes before `TABLE`. If an earlier
 /// installation was cut off while it wrote the table's second copy, that copy is first made like the
 /// valid one. Empty reply. `ERR_RANGE` when the table changed or the space is too small.
 pub const PLACE: u32 = 15;

@@ -1,0 +1,31 @@
+[package]
+name = "install-toren"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "The window that installs Toren (docs/INSTALLER.md)"
+
+[features]
+# Print the semantic tree after each frame (QEMU tests).
+test-trace = ["toren-app/test-trace"]
+
+[dependencies]
+fat-format = { path = "../../user/fat-format" }
+toren-gui = { path = "../../gui", default-features = false, features = ["app"] }
+toren-i18n = { path = "../../gui/i18n" }
+toren-settings = { path = "../../user/toren-settings" }
+toren-setup = { path = "../../user/toren-setup" }
+toren-time = { path = "../../user/toren-time" }
+zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+# On Toren the system hands over its font.
+toren-gui = { path = "../../gui", default-features = false, features = ["app", "bundled-font"] }
+
+[target.'cfg(target_os = "none")'.dependencies]
+toren-app = { path = "../toren-app" }
+libtoren = { path = "../../user/libtoren" }
+
+[build-dependencies]
+toren-i18n = { path = "../../gui/i18n" }

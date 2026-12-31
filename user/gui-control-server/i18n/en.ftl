@@ -2,6 +2,7 @@
 
 menu-group-programs = Programs
 menu-group-linux = Installed
+menu-group-setup = Install Toren
 menu-group-places = Places
 menu-group-settings = Settings
 menu-group-power = Power

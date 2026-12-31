@@ -76,14 +76,22 @@ pub fn install(files: &mut Service<Pool>) {
     let _ = unsafe { libtoren::mem_unmap(at, len) };
     match result {
         Ok(()) => {}
-        Err(Error::NoSpace(missing)) => say!(
-            "installer: WARNING the disk is {} MB too small for the apps that come with Toren\n",
-            missing.div_ceil(MB)
-        ),
-        Err(error) => say!(
-            "installer: WARNING not all apps that come with Toren are installed ({error:?}). \
-             The app library has them too.\n"
-        ),
+        Err(Error::NoSpace(missing)) => {
+            window::warn("the disk is too small for the apps that come with Toren");
+            say!(
+                "installer: WARNING the disk is {} MB too small for the apps that come with Toren\n",
+                missing.div_ceil(MB)
+            )
+        }
+        Err(error) => {
+            window::warn(
+                "not all apps that come with Toren are installed. The app library has them too",
+            );
+            say!(
+                "installer: WARNING not all apps that come with Toren are installed ({error:?}). \
+                 The app library has them too.\n"
+            )
+        }
     }
 }
 
@@ -117,7 +125,10 @@ fn install_all(files: &mut Service<Pool>, bytes: &[u8]) -> Result<()> {
         language: "",
     };
     let mut result = Ok(());
-    for id in bundle.apps() {
+    window::phase(Phase::Apps, 0);
+    let count = bundle.apps().count().max(1);
+    for (at, id) in bundle.apps().enumerate() {
+        window::phase(Phase::Apps, (at * 100 / count) as u8);
         say!("installer: installing {id}, which comes with Toren\n");
         let mut shown = Shown::default();
         let installed = packages.install(id, &mut |progress| shown.show(progress));

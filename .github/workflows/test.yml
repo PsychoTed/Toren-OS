@@ -130,14 +130,21 @@ jobs:
       - name: Build both kernels
         run: make iso iso-selftest
       - name: Check the ISO boot menu has the install and update entries
-        # The ISO must offer "Install Toren OS" and "Update Toren OS" (with the installer module
+        # The ISO must offer "Install Toren OS", the same as text, and "Update Toren OS" (with the installer module
         # and every disk driver, DOS-263), and both for a USB disk, without a driver for any other; an installed disk's ESP config must have neither.
         # Guards against an entry silently disappearing in a merge.
         run: |
           set -e
           for conf in build/iso_root/boot/limine/limine.conf build/iso_root_selftest/boot/limine/limine.conf; do
-            for flag in install update; do
+            for flag in install "install gui-desktop" update; do
               title="/${flag^} Toren OS"
+              case $flag in
+                install) title+=" (text)" ;;
+                *gui-desktop)
+                  title="/Install Toren OS"
+                  awk -v title="$title" '/^\//{ e = ($0 == title) } e' "$conf" | grep -q 'user/install-toren$' \
+                    || { echo "::error::$conf $title lacks its window"; exit 1; } ;;
+              esac
               entry=$(awk -v title="$title" '/^\//{ e = ($0 == title) } e' "$conf")
               [ -n "$entry" ] || { echo "::error::$conf has no '$title' entry"; exit 1; }
               grep -q "cmdline:.* $flag\$" <<< "$entry" \
@@ -146,7 +153,8 @@ jobs:
                 grep -q "module_path: boot():/boot/user/$module\$" <<< "$entry" \
                   || { echo "::error::$conf $title lacks $module"; exit 1; }
               done
-              title+=" on a USB disk"
+              [ "$flag" = "install gui-desktop" ] && continue
+              title="/${flag^} Toren OS on a USB disk"
               entry=$(awk -v title="$title" '/^\//{ e = ($0 == title) } e' "$conf")
               grep -q "cmdline:.* $flag disk=usb\$" <<< "$entry" \
                 || { echo "::error::$conf has no '$title' entry with its cmdline flags"; exit 1; }
