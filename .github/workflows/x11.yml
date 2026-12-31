@@ -75,11 +75,7 @@ jobs:
           cd dist && sha256sum --check --strict "$RUNNER_TEMP/server.sha256"
       - name: What differs, for a comparison with another build
         if: failure()
-        run: |
-          for section in $(readelf -SW dist/xwayland | grep -oE '\] \.[a-z_.-]+' | cut -c3-); do
-            echo "$section $(objcopy -O binary --only-section="$section" dist/xwayland /dev/stdout | sha256sum | cut -c1-16)"
-          done
-          dpkg-query --show
+        run: tools/x11/parts.sh "$RUNNER_TEMP/x11"
       - name: Hand it to the next job
         if: github.ref == 'refs/heads/main'
         uses: actions/upload-artifact@v6

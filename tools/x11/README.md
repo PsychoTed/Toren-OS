@@ -19,3 +19,5 @@ compilers are fixed for that: `gcc-13` and one version of Rust.
 - **A new version.** Change the archive and its checksum in `sources.txt`, or the address and the checksum in `fetch-satellite.py`,
   give `server.txt` a new name and the checksums that `build-release.sh` prints. Merging that publishes it. X.Org announces security
   fixes for Xwayland several times a year.
+- **Other checksums than another computer.** `parts.sh /tmp/x11` prints the checksum of each part and what the configuration found. The
+  workflow prints the same when its programs are not those of `server.txt`.
