@@ -23,6 +23,8 @@ use toren_packages::{Error, Packages, Progress, Server};
 const FLATHUB: &str = "https://dl.flathub.org/repo/";
 const KEY: &[u8] = include_bytes!("../../../user/packages/flathub.gpg");
 const FRESH: u64 = 24 * 60 * 60;
+/// The kernel gives the installer no larger bundle (`LINUX_APPS_MAX` in kernel/src/fs.rs), and then no app at all.
+const MOST: usize = 1 << 30;
 
 type Files = BTreeMap<String, Vec<u8>>;
 
@@ -155,6 +157,7 @@ fn run(out: &Path, ids: &[&str]) -> Result<(), String> {
             ));
         }
     };
+    fits(bytes.len())?;
     let new = out.with_extension("new");
     let written = std::fs::File::create(&new)
         .and_then(|mut file| file.write_all(&bytes))
@@ -162,6 +165,17 @@ fn run(out: &Path, ids: &[&str]) -> Result<(), String> {
     written.map_err(|error| format!("{}: {error}", out.display()))?;
     println!("app-bundle: {} MB", bytes.len().div_ceil(1_000_000));
     Ok(())
+}
+
+fn fits(bytes: usize) -> Result<(), String> {
+    if bytes <= MOST {
+        return Ok(());
+    }
+    Err(format!(
+        "the apps are {} MB, and the installer takes at most {} MB. Choose fewer with LINUX_APPS",
+        bytes.div_ceil(1_000_000),
+        MOST / 1_000_000
+    ))
 }
 
 /// Writes the build manifests of everything in `bundle` into the folder `out`. Flatpak's build program puts one into every app
@@ -216,6 +230,12 @@ mod tests {
 
     const HELLO: &str = "org.example.Hello";
     const NOW: u64 = 1_900_000_000;
+
+    #[test]
+    fn a_bundle_that_the_installer_would_not_get_is_refused() {
+        assert_eq!(fits(MOST), Ok(()));
+        assert!(fits(MOST + 1).unwrap_err().contains("LINUX_APPS"));
+    }
 
     /// The repository that Flatpak's own tools made for `toren-flatpak`.
     fn fixture() -> PathBuf {
