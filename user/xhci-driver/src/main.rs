@@ -726,7 +726,7 @@ mod target {
                 };
                 let mut usb = storage::Alone::open(&interrupts, &mut rings, &mut ports, slot)?;
                 return crate::serve::serve(
-                    &mut usb,
+                    core::slice::from_mut(&mut usb),
                     libtoren::Endpoint(disk),
                     "usb-storage",
                     crate::serve::Access::Serve,

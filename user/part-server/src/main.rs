@@ -20,6 +20,9 @@
 //!   mode, with `boot=`);
 //! * `block-conf`: RECEIVE, some of the settings in `toren/boot.conf`, for `settings-server` (only in `serve` mode, with
 //!   `boot=`);
+//! * `found`: SEND, the notification with which this server says what is on the disk, before it
+//!   serves (`serve::FOUND_LOOKED` and the others; not in the installer's boots). The kernel starts
+//!   one server for each disk until it has found the one to use, and lets go of the others;
 //! * `boot`: RECEIVE and SEND, the notification with which the kernel says that the shell or
 //!   desktop has run for a while (`serve::BOOT_WORKS`; only in `serve` mode, with `boot=`).
 //!
@@ -54,6 +57,11 @@ mod gpt;
 #[path = "../../boot-slots.rs"]
 #[allow(dead_code)] // shared with the installer
 mod boot_slots;
+
+#[cfg(any(test, target_os = "none"))]
+#[path = "../../volume-label.rs"]
+#[allow(dead_code)] // the kinds' names are for the clients
+mod volume_label;
 
 #[cfg(target_os = "none")]
 #[path = "../../block-serve.rs"]
@@ -136,7 +144,16 @@ mod target {
             _ => "writable (virtual test disk)",
         };
         report(format_args!("{name}: partition table: {table}\n"));
-        match crate::serve::serve(&mut device, Endpoint(block), others, name, mode, boot) {
+        let found = start.capability("found").map(Notification);
+        match crate::serve::serve(
+            &mut device,
+            Endpoint(block),
+            others,
+            name,
+            mode,
+            boot,
+            found,
+        ) {
             Ok(()) => 0,
             Err(error) => {
                 report(format_args!("{name}: FAIL {error}\n"));

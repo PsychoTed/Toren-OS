@@ -598,7 +598,12 @@ mod target {
             Mode::Serve(access) => {
                 let endpoint = Endpoint(endpoint.ok_or("serve without a disk endpoint")?);
                 speed(&mut disk)?;
-                let result = crate::serve::serve(&mut disk, endpoint, "sdhci", access);
+                let result = crate::serve::serve(
+                    core::slice::from_mut(&mut disk),
+                    endpoint,
+                    "sdhci",
+                    access,
+                );
                 disk.controller.stop();
                 result?;
                 return Ok(0);
