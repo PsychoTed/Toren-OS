@@ -353,6 +353,20 @@ impl<G: Grants, F: Folders + Clone> App for Page<G, F> {
                 }
             }
         }
+        if let Some([asks, has]) = self.rights
+            && asks & rights::FILES != 0
+        {
+            items.push(
+                checkbox(Text::id(ids::PAGE_ALL_FILES), has & rights::FILES != 0)
+                    .on_press(page(PageMsg::Right(rights::FILES)))
+                    .id("all-files"),
+            );
+            items.push(
+                label(Text::id(ids::PAGE_NOT_ALL))
+                    .align(Align::Start)
+                    .color(Role::TextDim),
+            );
+        }
         if self.installed {
             items.push(
                 label(Text::id(ids::PAGE_NO_CAMERA))

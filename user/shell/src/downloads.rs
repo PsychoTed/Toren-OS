@@ -13,6 +13,17 @@ pub fn wants<'a>(mut asked_for: impl Iterator<Item = &'a str>) -> bool {
     })
 }
 
+/// Whether an app that asks for this can have all of the user's files, and then whether it only wants to read them. Not one that
+/// asks for a few folders: it would get more than it wants.
+pub fn wants_all<'a>(asked_for: impl Iterator<Item = &'a str>) -> Option<bool> {
+    let all = asked_for.filter_map(|folder| match folder.split_once(':') {
+        Some(("home" | "host", how)) => Some(how == "ro"),
+        None if matches!(folder, "home" | "host") => Some(false),
+        _ => None,
+    });
+    all.reduce(|before, to_read| before && to_read)
+}
+
 /// What the app's folder is called at the `attempt`, from 1 on. The name is a stranger's text, and other apps can have it too.
 pub fn write_label(out: &mut impl Write, name: &str, id: &str, attempt: u32) -> fmt::Result {
     let fits = !name.is_empty() && !name.starts_with('.') && !name.contains(['/', '\\', ':', '\0']);
@@ -43,6 +54,20 @@ mod tests {
             "!home",
         ] {
             assert!(!wants(asked_for.split(';')), "{asked_for}");
+        }
+    }
+
+    #[test]
+    fn apps_that_ask_for_all_files() {
+        for (asked_for, wants) in [
+            ("home", Some(false)),
+            ("xdg-run/x;host:ro", Some(true)),
+            ("host:ro;home:create", Some(false)),
+            ("xdg-music", None),
+            ("home/.local;host-etc;!home;~/x", None),
+            ("", None),
+        ] {
+            assert_eq!(wants_all(asked_for.split(';')), wants, "{asked_for}");
         }
     }
 

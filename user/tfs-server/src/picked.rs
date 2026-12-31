@@ -122,6 +122,9 @@ impl<D: BlockDevice> Service<D> {
         if tree.lost {
             return Err(ERR_LOST);
         }
+        if let Some(home) = &tree.home {
+            home.check(tree.root, op, payload)?;
+        }
         let Some(picks) = &tree.picks else {
             return Ok(());
         };

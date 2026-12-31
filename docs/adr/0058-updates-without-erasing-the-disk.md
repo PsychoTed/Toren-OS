@@ -1,6 +1,6 @@
 # ADR-0058: An installed Toren is updated without erasing the disk
 
-- **Status:** Decided (John, 2026-12-23): the design and its order, starting with step 1. Decided before step 3 (John, 2026-12-24): a running Toren may write the slot it does not run from, after the user has approved each time (section 4), and John alone keeps the private signing key, offline on a USB stick (section 5). Decided (John, 2026-12-27): updates over the network from GitHub Releases, with a second, weaker key that only says which version is the latest (section 8; the points marked *proposed* there are not decided yet)
+- **Status:** Decided (John, 2026-12-23): the design and its order, starting with step 1. Decided before step 3 (John, 2026-12-24): a running Toren may write the slot it does not run from, after the user has approved each time (section 4), and John alone keeps the private signing key, offline on a USB stick (section 5). Decided (John, 2026-12-27): updates over the network from GitHub Releases, with a second, weaker key that only says which version is the latest (section 8)
 - **Type:** Architecture, security policy
 - **Supplements:** [ADR-0005](0005-limine.md), [ADR-0009](0009-post-quantum-cryptography.md), [ADR-0038](0038-filesystem-layout-and-volume-names.md) section 3, [BOOT.md](../BOOT.md) "A/B updates"
 - **Date:** 2026-12-23
@@ -198,11 +198,15 @@ be read as an update, even if the keys were mixed up.
 The program that fetches has the network and room for the file, but not the slot. `updater` has the slot, but not the network.
 Both keep the rights they have today, and an app gets neither.
 
-**How old the notice may be.** *Proposed: 7 days,* with one signed every day. Toren then says that it cannot know whether there is a newer version, when it last could, and
+**How old the notice may be.** *Decided (John, 2026-12-30): 7 days,* with one signed every day; Toren checks by itself, and the warning must not become an
+annoyance. When it is older, Toren says that it cannot know whether there is a newer version, when it last could, and
 that somebody may be hiding one. The rules:
 
 - The warning comes when the newest right notice is more than 7 days old and Toren has tried to get a newer one. A computer that was off for a month
-  checks first. That Toren gets no answer counts in the same way as an old notice, since blocking is easier than replaying.
+  checks first. That Toren gets no answer while it is online counts in the same way as an old notice, since blocking is easier than replaying. Offline it waits, and says nothing.
+- A long time without a new *release* never warns. The daily notice then says that the version the user has is still the latest.
+- The warning is one quiet line where updates are shown, never a dialog, and it does not come back when it has been read. It goes away by itself with
+  the next right notice.
 - Seven days, because a scheduled run on GitHub can be late or left out \[9], so one or two missed days must not alarm anybody. A warning that is often
   false is soon ignored. For comparison, Sigstore's daily one is valid for about a week \[10], and PyPI's plan says one day \[11].
 - Toren remembers the time of the newest notice on the encrypted disk, and accepts no older one. A clock that is behind that time is
@@ -244,7 +248,10 @@ file in a browser. The switch in Settings says so.
 - On a disk with Secure Boot (BOOT.md) the update must also hold a Limine signed for it. How the release has both kinds has to be settled when this is built.
 - How the user approves in the desktop. Today the question is asked only in the text console. It must be a window that only the system can draw.
 
-**To be done first:** John's main key, and the lowest security version on the encrypted disk (step 3 below). With the network, holes in old versions matter more.
+**For later:** test versions on a channel of their own, so that fixes can be tried before they are released (John, 2026-12-30). The notice should then name its
+channel, so leave room for it in the format.
+
+**To be done first:** the lowest security version on the encrypted disk (step 3 below). With the network, holes in old versions matter more.
 
 ## Order
 
@@ -276,8 +283,8 @@ file in a browser. The switch in Settings says so.
    - While the running version is on trial nothing is written, since the other slot holds the only version that is known to work.
    - *Not built:* the lowest security version is only compared with the running version's, not yet kept on the encrypted disk. It
      matters when a user goes back to the previous version and installs from there, and has to be there before the number is first raised.
-   - *Not done:* no public key is in the source yet, so a Toren built today trusts no update file and says so.
-4. **The network** (section 8). *Decided 2026-12-27, not built.* It starts when John's key is there and the desktop's new look and Wi-Fi menu are done.
+   - John's public key is in the source since 2026-12-30 (`user/updater/keys`). An update can bring another key; the QEMU case `update-file` proves it.
+4. **The network** (section 8). *Decided 2026-12-27, not built.* What it waited for is there since 2026-12-30: John's key, the desktop's new look and the Wi-Fi menu.
 5. **Verified boot, and return after failed starts without a key press** (0.8).
 
 The rules for TFS in section 3 apply from step 1.

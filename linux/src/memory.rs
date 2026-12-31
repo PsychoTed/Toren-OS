@@ -87,8 +87,9 @@ struct Area {
     file: Option<SharedFile>,
     /// The host has no pages here yet, and what they will hold.
     unloaded: Option<Contents>,
-    /// The pages are the file's, which other programs change in their memory, and the program sees that. It gets a page of
-    /// its own when it writes there.
+    /// The pages are the file's, which other programs change in their memory, and the program sees that. The host has them
+    /// only to read. The program gets a page of its own when it writes there, or runs code: no page that another program can
+    /// write to is ever code (ADR-0015).
     follows: Option<Unloaded>,
 }
 
@@ -443,14 +444,20 @@ impl AddressSpace {
         Ok(())
     }
 
-    /// The program writes to `at`: give it a page of its own if it had one there that follows the file. Returns whether it had.
-    pub fn write_to_own(&mut self, host: &mut impl Host, at: u64) -> Result<bool, Missing> {
+    /// The program writes to `at`, or runs code there: give it a page of its own if it had one that follows the file, which
+    /// allows neither. `may` says which of the two its mapping has to allow. Returns whether it had one.
+    pub fn take_own(
+        &mut self,
+        host: &mut impl Host,
+        at: u64,
+        may: fn(Protection) -> bool,
+    ) -> Result<bool, Missing> {
         let page = align_down(at)..align_down(at).saturating_add(PAGE);
         let Some((start, area)) = self.touching(&page).next() else {
             return Ok(false);
         };
-        let writable = matches!(area.usage, Use::Program(access) if access.now.writable());
-        if area.follows.is_none() || !writable {
+        let allowed = matches!(area.usage, Use::Program(access) if may(access.now));
+        if area.follows.is_none() || !allowed {
             return Ok(false);
         }
         // The program gets more than the page if there would be too many mappings.
@@ -532,7 +539,7 @@ impl AddressSpace {
                 .fill_in(host, &range, access)
                 .map_err(|_| Missing::Memory);
         };
-        let may_follow = may_follow && access.now != Protection::ReadExecute && !access.both;
+        let may_follow = may_follow && !access.both;
         // A file in memory is there anyway, so all of it at once: the host can have only so many mappings of the same memory.
         if may_follow && file.zeros_from.is_none() && is_in_memory(file.node) {
             let size = host.files().metadata(file.node).map_or(0, |m| m.size);
@@ -1086,7 +1093,7 @@ impl AddressSpace {
         {
             return Err(Errno::EACCES);
         }
-        if access.now == Protection::ReadExecute || access.both {
+        if access.both {
             self.stop_following(host, &range)?;
         }
         for (start, area) in self.cut(&range) {
@@ -1094,8 +1101,12 @@ impl AddressSpace {
             let len = area.end.saturating_sub(start);
             let mut area = area;
             match area.unloaded {
-                // The program gets its own page when it writes.
-                None if area.follows.is_some() && access.now.writable() => {
+                // The program gets its own page when it writes or runs code there. Until then the
+                // pages still show what others change: Wine lets old programs run code in all that they may read, also in
+                // what `wineserver` tells them.
+                None if area.follows.is_some()
+                    && (access.now.writable() || access.now.executable()) =>
+                {
                     host.protect(start, len, Protection::Read)?;
                 }
                 None if !same => host.protect(start, len, access.now)?,

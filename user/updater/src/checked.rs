@@ -145,6 +145,7 @@ mod tests {
 
     #[test]
     fn every_key_file_can_be_read() {
+        assert!(!built::KEYS.is_empty(), "no update file could be installed");
         assert!(
             built::KEYS
                 .iter()

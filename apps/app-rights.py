@@ -11,6 +11,9 @@ The app (linux/tests/programs/rights.rs) has a window and all the time tries to 
    succeeds with the button "Allow".
 2. The padlock beside the dock opens its page, which has a switch for each. Without them the app loses the connections that it has
    and gets no new ones. None of it needs a new start.
+   The same goes for all of the user's files, which are off at first. Then a file that the app has open says nothing more, the
+   memory of one that it has mapped is gone, and
+   with them it still finds neither the settings nor what other apps keep.
 3. After a restart of Toren the app starts with what the user chose, and nobody is asked again. Both come back with their switches.
 4. The list of all apps, from the Settings group of the menu, says what the app may do, and changes it there too. The page "App permissions" of the Settings app opens the same list.
 
@@ -34,6 +37,7 @@ from toren_qemu import Toren  # noqa: E402
 NETWORK = ("-device", "qemu-xhci,id=xhci", "-netdev", "user,id=net0", "-device", "usb-net,netdev=net0,bus=xhci.0")
 APP = "org.example.rights"
 INTERNET, HOME = "May use the internet", "May reach other devices on your home network"
+FILES = "May use all your files: see, change and delete them"
 METADATA = f"""[Application]
 name={APP}
 runtime=org.example.Platform/x86_64/1
@@ -42,6 +46,7 @@ command=rights
 [Context]
 shared=network;
 sockets=wayland;pulseaudio;
+filesystems=home;
 """
 
 
@@ -75,8 +80,11 @@ class Quiet(BaseHTTPRequestHandler):
 
 
 class Session:
-    def __init__(self, toren):
+    def __init__(self, toren, letter=False):
         self.toren = toren
+        if letter:
+            toren.shell("mkdir /user/Documents")
+            toren.shell("write /user/Documents/letter.txt hello")
         toren.wait_serial(b"net-service: online as", 120)
         toren.shell("session --desktop gui-control-server")
         toren.wait_serial(b"gui-launcher: ready", 90)
@@ -208,8 +216,8 @@ def check(iso, disk, picture=None, list_picture=None, settings_picture=None):
     server = ThreadingHTTPServer(("0.0.0.0", 80), Quiet)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     with Toren(iso, disk=disk, devices=NETWORK) as toren:
-        app = Session(toren)
-        app.says("internet yes")
+        app = Session(toren, letter=True)
+        app.says("files no", "internet yes")
         app.is_asked()
         if picture:
             toren.qmp("screendump", {"filename": os.path.abspath(picture), "format": "png"})
@@ -219,6 +227,15 @@ def check(iso, disk, picture=None, list_picture=None, settings_picture=None):
         print("app rights: the first try to reach the home network waits for the user's yes")
         app.open_page()
         assert app.has(INTERNET) and app.has(HOME)
+        assert not app.has(FILES)
+        app.turn(FILES, True)
+        app.says("files yes", "files mapped")
+        app.turn(FILES, False)
+        app.says("files lost", "files no", "files unmapped")
+        app.turn(FILES, True)
+        app.says("files yes")
+        assert b"files too many" not in toren.transcript
+        print("app rights: with a switch the app has the user's files at once, and loses them at once")
         app.turn(INTERNET, False)
         app.says("internet lost", "internet no")
         print("app rights: without the internet the app loses its connection at once")
@@ -231,9 +248,9 @@ def check(iso, disk, picture=None, list_picture=None, settings_picture=None):
     with Toren(iso, disk=disk, devices=NETWORK) as toren:
         app = Session(toren)
         # A question would hold up the second one.
-        app.says("internet no", "home no")
+        app.says("internet no", "home no", "files yes")
         app.open_page()
-        assert not app.has(HOME) and not app.has(INTERNET)
+        assert app.has(FILES) and not app.has(HOME) and not app.has(INTERNET)
         print("app rights: a new start of Toren keeps what the user chose, and does not ask again")
         app.turn(HOME, True)
         app.says("home yes")
@@ -242,7 +259,7 @@ def check(iso, disk, picture=None, list_picture=None, settings_picture=None):
         print("app rights: both come back at once")
         app.press("Close")
         app.open_list()
-        assert app.row() == "Internet, Home network, Sound, Files", app.row()
+        assert app.row() == "Internet, Home network, Sound, All my files", app.row()
         if list_picture:
             toren.qmp("screendump", {"filename": os.path.abspath(list_picture), "format": "png"})
         app.press("Internet")
@@ -263,7 +280,7 @@ def check(iso, disk, picture=None, list_picture=None, settings_picture=None):
         print("app rights: the list of all apps says what it may do, and changes it at once")
         app.press("Close")
         app.open_list_from_settings(settings_picture)
-        assert app.row() == "Internet, Home network, Sound, Files", app.row()
+        assert app.row() == "Internet, Home network, Sound, All my files", app.row()
         print("app rights: the Settings app opens the same list")
 
 

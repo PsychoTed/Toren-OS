@@ -14,11 +14,18 @@ leaves it when its partition was made smaller (`gpt_disk.py windows-room`). In o
 3. The disk starts alone, is unlocked, and keeps a file.
 4. With the first copy of the table as it was before (the power went between the two), `install`
    offers to finish that, and the disk is then byte for byte as after 2.
-5. "Update Toren OS" puts a new version in the other slot, and the start menu starts it.
+5. The computer's own list has "Windows" first. "Start Toren OS from the disk" on the CD puts Toren first and
+   keeps the rest. Toren's start menu then starts "Windows" once, and Toren the time after. Without the list,
+   the same entry starts Toren once.
+6. "Update Toren OS" puts a new version in the other slot, and the start menu starts it.
+
+"Windows" is a program of Toren's own that says it finds no Toren beside itself (boot/selector), at the place and
+with the name in the computer's list that Windows has.
 
 Exit status 0 if all is well. The firmware's variables are in a file of their own (OVMF_CODE, OVMF_VARS):
 without one OVMF writes them to the other system's EFI system partition.
 """
+import json
 import os
 import shutil
 import subprocess
@@ -38,17 +45,105 @@ SIZE = 3
 # Where Toren's partitions must be: the free places of the table, in this order.
 ESP, TOREN, SLOT_A, SLOT_B = 4, 6, 7, 8
 TABLE = 34 * SECTOR
+SELECTOR = "boot/selector/target/x86_64-unknown-uefi/release/selector.efi"
+START_DISK = "Start Toren OS from the disk"
+WINDOWS = rb"The start menu of this disk cannot be read"
+WINDOWS_NUMBER = 7
+GLOBAL = "8be4df61-93ca-11d2-aa0d-00e098032b8c"
 
 
 class Machine(hand.Machine):
-    """Each start with a firmware that has never seen the disk."""
+    """Each start with a firmware that has never seen the disk, or with the variables in `kept`."""
 
-    def __init__(self, out, name, qemu, devices):
-        shutil.copy(VARS, out / "vars.fd")
+    def __init__(self, out, name, qemu, devices, kept=None):
+        shutil.copy(kept or VARS, out / "vars.fd")
         super().__init__(out, name, [
             *qemu, "-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={CODE}",
-            "-drive", f"if=pflash,format=raw,unit=1,file={out / 'vars.fd'}",
+            "-drive", f"if=pflash,format=raw,unit=1,file={kept or out / 'vars.fd'}",
         ], devices)
+
+
+def restarted(pc):
+    """The program restarted the computer, which ends QEMU here."""
+    if pc.qemu.wait(60) != 0:
+        raise SystemExit(f"FAIL {pc.name}: QEMU ended with an error")
+    say(f"{pc.name}: restarted")
+
+
+def put_windows(disk):
+    for command in (["mmd", "-i", f"{disk}@@1M", "::/EFI", "::/EFI/Microsoft", "::/EFI/Microsoft/Boot"],
+                    ["mcopy", "-i", f"{disk}@@1M", SELECTOR, "::/EFI/Microsoft/Boot/bootmgfw.efi"]):
+        subprocess.run(command, check=True, env={**os.environ, "MTOOLS_SKIP_CHECK": "1"})
+
+
+def variables(out, disk):
+    """The firmware's variables of a computer that has only Windows in its list."""
+    first, last, _ = gpt_disk.partition(disk, 1)
+    guid = entries(disk)[0][16:32]
+    program = "\\EFI\\Microsoft\\Boot\\bootmgfw.efi\0".encode("utf-16le")
+    path = (b"\x04\x01\x2a\0" + (1).to_bytes(4, "little") + first.to_bytes(8, "little")
+            + (last + 1 - first).to_bytes(8, "little") + guid + b"\x02\x02"
+            + b"\x04\x04" + (4 + len(program)).to_bytes(2, "little") + program + b"\x7f\xff\x04\0")
+    option = ((1).to_bytes(4, "little") + len(path).to_bytes(2, "little")
+              + "Windows Boot Manager\0".encode("utf-16le") + path + b"WINDOWS\0more")
+    data = {f"Boot{WINDOWS_NUMBER:04X}": option, "BootOrder": WINDOWS_NUMBER.to_bytes(2, "little")}
+    dump, kept = out / "windows.json", out / "kept.fd"
+    dump.write_text(json.dumps({"version": 2, "variables": [
+        {"name": name, "guid": GLOBAL, "attr": 7, "data": value.hex()} for name, value in data.items()]}))
+    subprocess.run(["virt-fw-vars", "-i", VARS, "--set-json", dump, "-o", kept], check=True, capture_output=True)
+    return kept
+
+
+def start_order(out, kept):
+    """The names in the computer's list, in its order, and each option's bytes."""
+    dump = out / "kept.json"
+    subprocess.run(["virt-fw-vars", "-i", kept, "--output-json", dump], check=True, capture_output=True)
+    found = {v["name"]: bytes.fromhex(v["data"]) for v in json.loads(dump.read_text())["variables"]
+             if v["guid"] == GLOBAL}
+    order = found["BootOrder"]
+    options = [found[f"Boot{int.from_bytes(order[at:at + 2], 'little'):04X}"] for at in range(0, len(order), 2)]
+    return [option[6:].decode("utf-16le", errors="ignore").split("\0")[0] for option in options], options
+
+
+def the_computers_list(out, qemu, names, disk, iso):
+    kept = variables(out, disk)
+    windows = start_order(out, kept)[1][0]
+    devices = virtio(disk) + ["-drive", f"if=none,id=cd,media=cdrom,readonly=on,file={iso}", "-device", "ide-cd,drive=cd"]
+    with Machine(out, "list", qemu, devices, kept) as pc:
+        pc.wait(WINDOWS)
+        # It gives up, and the computer goes on to the CD.
+        for key in ("1", "2", "ret"):
+            pc.wait(rb"Press a (number|key)")
+            pc.key(key)
+        pc.choose(names, START_DISK)
+        pc.wait(rb"Toren OS is on this computer: disk of 8 GiB, partition %d\." % ESP)
+        pc.wait(rb"Press a number")
+        pc.key("1")
+        pc.wait(rb"Toren OS is first in the computer's list")
+        pc.wait(rb"Press a key to restart")
+        pc.key("ret")
+        restarted(pc)
+    listed, options = start_order(out, kept)
+    if listed[:2] != ["Toren OS", "Windows Boot Manager"] or options[1] != windows or listed.count("Toren OS") != 1:
+        raise SystemExit(f"FAIL the computer's list is {listed}")
+    with Machine(out, "choose-windows", qemu, devices, kept) as pc:
+        pc.stop_countdown("Windows")
+        pc.key("down")
+        pc.key("ret")
+        restarted(pc)
+    with Machine(out, "windows", qemu, devices, kept) as pc:
+        pc.wait(WINDOWS)
+    with Machine(out, "after-windows", qemu, devices, kept) as pc:
+        pc.unlock()
+        pc.shut_down()
+    if start_order(out, kept)[0][:2] != ["Toren OS", "Windows Boot Manager"]:
+        raise SystemExit("FAIL the order did not stay")
+    with Machine(out, "once", qemu, virtio(disk) + hand.cd(iso)) as pc:
+        pc.choose(names, START_DISK)
+        pc.wait(rb"Press a number")
+        pc.key("2")
+        pc.wait(rb"Password: $", 150)
+    say("ok: Toren and Windows start each other, and Toren is first in the computer's list")
 
 
 def copy(disk, to):
@@ -117,6 +212,7 @@ def main():
     names = [line[1:].strip() for line in config.splitlines() if line.startswith("/")]
     disk, before = out / "disk.raw", out / "before.raw"
     gpt_disk.windows_room(disk)
+    put_windows(disk)
     copy(disk, before)
     installer = virtio(disk) + hand.cd(iso)
 
@@ -191,6 +287,8 @@ def main():
         pc.wait(PROMPT)
         pc.shut_down()
 
+    the_computers_list(out, qemu, names, disk, iso)
+
     with Machine(out, "update", qemu, installer) as pc:
         pc.choose(names, "Update Toren OS")
         pc.wait(PROMPT, 150)
@@ -202,8 +300,7 @@ def main():
         pc.wait(PROMPT)
         pc.shut_down()
     with Machine(out, "trial", qemu, virtio(disk)) as pc:
-        pc.wait(rb"new version \(not tried\)")
-        pc.wait(rb"Booting automatically")
+        pc.stop_countdown("Toren OS, new version (not tried)")
         pc.key("down")
         pc.key("ret")
         pc.wait(rb"this is a new version of Toren OS, started for a try", 150)

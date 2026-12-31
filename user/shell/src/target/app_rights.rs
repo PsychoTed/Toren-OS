@@ -2,8 +2,8 @@
 //! What the user lets an installed app do (ADR-0065, "What an app may do"). The app says in its metadata what it wants. It has that, except for
 //! what the user has refused, and the home network only if the user has allowed it.
 //!
-//! What the user has changed is in the file [`FILE`] in the app's folder, beside those that the app itself gets: one digit in base
-//! 16, the sum of the [`rights`] that are the other way round than at first, and [`rights::SAID_HOME`]. An app without the file is as at first, and
+//! What the user has changed is in the file [`FILE`] in the app's folder, beside those that the app itself gets: a number in base
+//! 16 of one or two digits, the sum of the [`rights`] that are the other way round than at first, and [`rights::SAID_HOME`]. An app without the file is as at first, and
 //! one with a file that makes no sense may do nothing.
 
 use super::apps::{asks, make_folders, own_folder, text};
@@ -51,13 +51,9 @@ fn changed(tfs: Handle, own: &str) -> Result<Option<u8>, Failed> {
         Err(Failed::File(protocol::ERR_NOT_FOUND)) => return Ok(Some(0)),
         Err(why) => return Err(why),
     };
-    Ok(match digits {
-        [digit] => {
-            let digit = char::from(*digit).to_digit(16);
-            digit.and_then(|digit| u8::try_from(digit).ok())
-        }
-        _ => None,
-    })
+    let is_number = matches!(digits.len(), 1 | 2) && digits.iter().all(u8::is_ascii_hexdigit);
+    let digits = core::str::from_utf8(digits).ok().filter(|_| is_number);
+    Ok(digits.and_then(|digits| u8::from_str_radix(digits, 16).ok()))
 }
 
 /// From now on it has `has` of what it `asks` for. What it does not ask for stays as it was, for when it does.

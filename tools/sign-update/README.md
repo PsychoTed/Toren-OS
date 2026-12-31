@@ -51,7 +51,9 @@ The first Toren with the key has to be installed the old way, from a stick ("Upd
 | Everything | Updates from a stick with "Update Toren OS" still work, and one with a new key makes update files work again |
 | The words or the stick with its passphrase, to somebody else | They can sign updates. Remove the `.pub` file, release at once, and tell everybody |
 
-To change keys, put the new `.pub` beside the old one, release, and remove the old one a release later.
+To change keys, put the new `.pub` beside the old one, release that in an update signed with the old key, and sign with the new key from
+then on. Remove the old `.pub` a release later. A Toren trusts the old key until it has installed an update without it: a stolen key
+cannot be taken back from a distance.
 
 ## How the key is kept
 

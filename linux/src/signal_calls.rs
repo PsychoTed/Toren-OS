@@ -81,6 +81,16 @@ fn restarts(number: u32) -> bool {
             // A program in the background that changes its terminal.
             | raw::__NR_ioctl
             | raw::__NR_flock
+            // Not with a time limit of the socket's, which makes the wait a limited one.
+            | raw::__NR_connect
+            | raw::__NR_accept
+            | raw::__NR_accept4
+            | raw::__NR_sendto
+            | raw::__NR_recvfrom
+            | raw::__NR_sendmsg
+            | raw::__NR_recvmsg
+            | raw::__NR_sendmmsg
+            | raw::__NR_recvmmsg
     )
 }
 
@@ -184,7 +194,8 @@ impl Process {
     }
 
     /// Whether one of `sources` is ready. False when that did not happen until `deadline`
-    /// (monotonic, `u64::MAX` for no limit), `EINTR` when a signal has to be delivered. With
+    /// (monotonic, `u64::MAX` for no limit), `EINTR` when a signal has to be delivered. A call that does not wait at all
+    /// has 0, and is not interrupted: programs take any other answer than `EAGAIN` for a broken connection. With
     /// [`Errno::WAIT`] the call ends for now, and is made again from the beginning.
     pub(crate) fn wait(
         &mut self,
@@ -193,7 +204,7 @@ impl Process {
         deadline: u64,
     ) -> Result<bool, Errno> {
         self.collect(host);
-        if self.signals.interrupt() {
+        if deadline != 0 && self.signals.interrupt() {
             return Err(Errno::EINTR);
         }
         if are_ready(host, sources).contains(&true) {
@@ -234,11 +245,16 @@ impl Process {
         let mut fault = fault;
         if fault.trap == PAGE_FAULT && fault.signal == raw::SIGSEGV {
             let retried = self.thread.retried.take();
-            // What the program may read and has a page for can only have been a write; not every host says so.
+            // What the program may read and has a page for can only have been a write, or code that it runs; not every host
+            // says which writes were.
             let error = fault.error;
-            let writes = error & (PRESENT | WRITE) != 0 && error & FETCH == 0;
-            let loaded = match writes {
-                true => self.memory.write_to_own(host, fault.address),
+            let takes = error & (PRESENT | WRITE) != 0;
+            let may = match error & FETCH {
+                0 => Protection::writable,
+                _ => Protection::executable,
+            };
+            let loaded = match takes {
+                true => self.memory.take_own(host, fault.address, may),
                 false => Ok(false),
             };
             let loaded = loaded.and_then(|own| match own {
@@ -256,12 +272,12 @@ impl Process {
                 {
                     return Outcome::Continue;
                 }
-                // Another thread may just have got the page of its own that this one wanted to write to. The same address
+                // Another thread may just have got the page of its own that this one wanted. The same address
                 // twice is something else, such as no memory for the kernel's copy of a page.
                 Err(Missing::Nothing)
-                    if writes
+                    if takes
                         && retried != Some(fault.address)
-                        && self.memory.is_loaded(fault.address, Protection::writable) =>
+                        && self.memory.is_loaded(fault.address, may) =>
                 {
                     self.thread.retried = Some(fault.address);
                     return Outcome::Continue;

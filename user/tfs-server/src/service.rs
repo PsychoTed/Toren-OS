@@ -27,6 +27,8 @@ mod changes;
 pub mod doors;
 #[path = "gate.rs"]
 pub mod gate;
+#[path = "home.rs"]
+mod home;
 #[path = "kept.rs"]
 pub mod kept;
 #[path = "mapped.rs"]
