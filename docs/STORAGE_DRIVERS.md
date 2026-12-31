@@ -361,7 +361,7 @@ Toren sees every disk in the computer:
 * **One driver, several disks.** The kernel starts a driver in `serve` mode on
   each controller, in the order virtio-blk, AHCI, NVMe, SD. An AHCI driver
   serves every ATA disk on its controller on one endpoint. It raises the
-  notification `disks` before it serves, one bit for each disk, and the
+  notification `found-disks` before it serves, one bit for each disk, and the
   kernel then makes a sender with a badge for each: badge n reaches disk n
   only. The other drivers have one disk each. The kernel handles at most 16
   disks.
@@ -480,7 +480,7 @@ part-server: user/gpt.rs + user/block-serve.rs, no DMA grant
   host tests with hostile headers and random bytes.
 * **Changing a table.** `gpt::edit` makes one change, a new partition in a free space or one that goes, in a table that is intact and still the one
   that the person was shown. Every other entry stays byte for byte. The backup copy is written first, so after a power cut one copy is
-  whole, and `half_edited` and `mend` finish or undo the change. Only the installer's boot can ask for it (`CREATE`, `DELETE`, `EMPTY`, `MEND`).
+  whole, and `half_edited` and `mend` finish or undo the change. Only the installer's boot and the disk manager can ask for it (`CREATE`, `DELETE`, `EMPTY`, `MEND`).
 * **Volume names.** `LABEL` gives the name that a person gave the volume in a
   partition, for the lists that people choose from. `user/volume-label.rs`
   reads it from FAT, exFAT, NTFS, ext2/3/4, btrfs, XFS, LUKS 2 and Linux swap, and
@@ -488,7 +488,7 @@ part-server: user/gpt.rs + user/block-serve.rs, no DMA grant
   nothing is decided from it.
 * **No extra copy.** A client's window is passed on to the driver
   (`ATTACH` into a slot: 0 the partition server's own scratch window for
-  the table, 1 `block`, 2 `block-ro`, 3 `block-fat`, 4 `block-slot`), so data is copied once, between the DMA buffer and the
+  the table, 1 `block`, 2 `block-ro`, 3 `block-fat`, 4 `block-slot`, 5 `block-manage`), so data is copied once, between the DMA buffer and the
   client's window, as before. The cost is one IPC round trip more per
   request; it counts in the 0.6 performance gate.
 * **Per-partition write rights.** `block` reads and writes the Toren
@@ -516,6 +516,11 @@ part-server: user/gpt.rs + user/block-serve.rs, no DMA grant
 * **The boot settings.** `block-conf` (2026-12-28, ADR-0028) reads and changes `lang`, `keymap`, `cards`, `threads` and `barrier` in `toren/boot.conf`, for `settings-server`
   only. It takes a key and a value of at most eight letters and digits, no sector numbers. The file's 512 bytes are written once, in place, so a
   power cut leaves the old or the new one. It exists as `block-slot` does, and is refused when the file is not as the installer writes it.
+* **The table key** (2026-12-31, [ADR-0078](adr/0078-disks-are-changed-from-the-desktop.md)). A call on `disk` whose badge has `TABLE_KEY` beside the disk's number may write the table's sectors in any
+  boot. Only the kernel can make such a badge, and only `disk-manager` gets it. On `block-manage`, and on `block` of a partition server that was started in the mode `manage`, each of the four operations that change the
+  table takes one capability, the key. The partition server puts a random number in its scratch window and asks the driver for it with `PROOF` through the key: only the driver of its own disk, asked with that
+  disk's key, has the answer. It uses the key for its own writes during this one change, and closes it. Everything that Toren runs from is refused with `ERR_BUSY`, and
+  programs that have something else open in the area are cut off first.
 * **The table is locked in normal use.** The driver refuses every write
   that touches the GPT metadata zones (sectors `0..2 + 16 KiB/sector`: the
   protective MBR, primary header and a standard entry array; the last

@@ -101,14 +101,14 @@ pub(super) fn test() -> bool {
                 && count(&|c| c.kind == Kind::Spawner && c.rights == rights::SEND) == 1
                 && count(&|c| c.kind == Kind::Memory && c.rights == rights::READ | rights::MAP) == 1)
         };
-        let first = importer.process.lock().clone();
+        let first = importer.process().unwrap();
         let four = exact(&first)?;
         first.kill();
         first.wait(5_000)?;
         // The watcher starts another on the same endpoint.
         let second = (0..500).find_map(|_| {
             crate::sched::sleep_ms(10);
-            let worker = importer.process.lock().clone();
+            let worker = importer.process().unwrap();
             (worker.id != first.id).then_some(worker)
         })?;
         let again = answers() && exact(&second)?;

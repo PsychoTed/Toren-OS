@@ -198,6 +198,12 @@ class Session:
         return next((n.name.removeprefix(start) for n in self.toren.tree()
                      if n.role == "ListItem" and n.name.startswith(start)), None)
 
+    def to_last_row(self):
+        """From the first button to the list, and to its last row, the app's. The list has more rows than it shows."""
+        self.toren.tab_to(lambda node: node.role.startswith("List"))
+        self.toren.key("end")
+        self.toren.wait(lambda _: self.row())
+
     def change(self, button, now):
         """The button for the row that is chosen. Then the row says `now`."""
         self.press(button)
@@ -259,19 +265,13 @@ def check(iso, disk, picture=None, list_picture=None, settings_picture=None):
         print("app rights: both come back at once")
         app.press("Close")
         app.open_list()
+        app.to_last_row()
         assert app.row() == "Internet, Home network, Sound, All my files", app.row()
         if list_picture:
             toren.qmp("screendump", {"filename": os.path.abspath(list_picture), "format": "png"})
         app.press("Internet")
         toren.wait(lambda _: app.row() == "Allowed")
-        # From the first button to the list, whose last row it is.
-        for _ in range(20):
-            if (now := toren.focused()) and now.role.startswith("List"):
-                break
-            toren.key("tab")
-            time.sleep(0.5)
-            toren.pump()
-        toren.key("end")
+        app.to_last_row()
         toren.wait(lambda nodes: any(n.name == "Don’t allow" and "disabled" not in n.flags for n in nodes))
         app.change("Don’t allow", "Not allowed")
         app.says("internet lost", "internet no")
@@ -280,6 +280,7 @@ def check(iso, disk, picture=None, list_picture=None, settings_picture=None):
         print("app rights: the list of all apps says what it may do, and changes it at once")
         app.press("Close")
         app.open_list_from_settings(settings_picture)
+        app.to_last_row()
         assert app.row() == "Internet, Home network, Sound, All my files", app.row()
         print("app rights: the Settings app opens the same list")
 

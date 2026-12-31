@@ -16,6 +16,8 @@ pub const MAX_PASSWORD: usize = 1024;
 pub const WRONG: &str = "trusted-unlock-wrong";
 /// Said instead of `WRONG` where the recovery words are typed.
 pub const WRONG_WORDS: &str = "trusted-unlock-wrong-words";
+/// And where the code is.
+pub const WRONG_CODE: &str = "trusted-plan-wrong";
 pub const WAIT: &str = "trusted-unlock-wait";
 pub const GONE: &str = "trusted-unlock-gone";
 pub const FAILED: &str = "trusted-unlock-failed";
@@ -28,6 +30,8 @@ pub enum Needs {
     Password,
     /// The 24 recovery words, on a disk without a password. They show as they are typed, as at startup.
     Words,
+    /// The code that the view shows itself (`toren-ask`): it proves that a person has read what is asked.
+    Code,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -138,7 +142,7 @@ impl Prompt {
     /// What the field shows, where text has room for `most` characters.
     pub fn shown(&self, most: usize) -> Shown<'_> {
         match self.needs {
-            Needs::Words => Shown::Text(self.tail(most)),
+            Needs::Words | Needs::Code => Shown::Text(self.tail(most)),
             Needs::Yes | Needs::Password => Shown::Dots(self.characters()),
         }
     }
@@ -172,7 +176,7 @@ impl Prompt {
         let caps_changed = caps != self.caps_lock();
         let takes = matches!(
             self.phase,
-            Phase::Looking | Phase::Asks(Needs::Password | Needs::Words)
+            Phase::Looking | Phase::Asks(Needs::Password | Needs::Words | Needs::Code)
         );
         let Some(key) = key.filter(|key| in_view && takes && key.pressed) else {
             return in_view && caps_changed;
@@ -270,11 +274,19 @@ impl Prompt {
         self.phase = Phase::Checking;
     }
 
+    /// Something is asked that cannot be shown here.
+    pub fn cannot_ask(&mut self, why: &'static str) {
+        if self.phase == Phase::Quiet {
+            self.note = Some(why);
+        }
+    }
+
     /// The password did not open the system.
     pub fn refused(&mut self, why: &'static str) {
         if self.phase == Phase::Checking {
             self.note = Some(match why {
                 WRONG if self.needs == Needs::Words => WRONG_WORDS,
+                WRONG if self.needs == Needs::Code => WRONG_CODE,
                 _ => why,
             });
             self.phase = if why == GONE {
@@ -440,6 +452,33 @@ mod tests {
         );
         prompt.close();
         assert!(prompt.text.iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn a_code_shows_as_it_is_typed_and_a_wrong_one_is_typed_again() {
+        let mut prompt = opened(Layout::Us);
+        prompt.looked(Some(Needs::Code));
+        assert!(prompt.typing() && !prompt.may_submit());
+        assert_eq!(prompt.question(), Question::Field);
+        tap(&mut prompt, &[0x1e, 0x02]); // a 1
+        assert_eq!(prompt.shown(8), Shown::Text("a1"));
+        prompt.submitted();
+        prompt.refused(WRONG);
+        assert_eq!(
+            (prompt.phase(), prompt.note(), prompt.password()),
+            (Phase::Asks(Needs::Code), Some(WRONG_CODE), &b""[..])
+        );
+        prompt.refused(GONE);
+        assert_eq!(prompt.note(), Some(WRONG_CODE));
+    }
+
+    #[test]
+    fn what_has_no_room_is_told_and_not_asked() {
+        let mut prompt = opened(Layout::Us);
+        prompt.looked(None);
+        prompt.cannot_ask(FAILED);
+        assert_eq!(prompt.question(), Question::Lines);
+        assert!(!prompt.may_submit());
     }
 
     #[test]

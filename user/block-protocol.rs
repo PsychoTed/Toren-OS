@@ -131,6 +131,11 @@ pub const DELETE: u32 = 20;
 pub const EMPTY: u32 = 21;
 /// Install mode: make a GPT whole of which one copy is damaged, or whose copies differ (`gpt::half_edited`).
 /// Empty payload and reply. `ERR_NO_VOLUME`: there is nothing that can be mended.
+///
+/// The disk manager's endpoint (`block-manage`, or `block` of a server that was started for it, ADR-0078) has `FREE`, `CREATE`,
+/// `DELETE`, `EMPTY`, `MEND` and `OPEN` with `PART_DATA` too. There the four that change the table take one capability, the
+/// driver's table key (`disk-protocol.rs`), which is closed before the reply; `ERR_DENIED`: it is not this disk's.
+/// `ERR_BUSY`: Toren runs from what would be changed.
 pub const MEND: u32 = 22;
 /// For files that Windows and most others read: FAT, exFAT, NTFS.
 pub const DATA_BASIC: u32 = 0;
@@ -158,7 +163,7 @@ pub const PART_ESP: u32 = 1;
 pub const PART_TOREN: u32 = 2;
 pub const PART_SLOT_A: u32 = 3;
 pub const PART_SLOT_B: u32 = 4;
-/// `OPEN` payload in install mode, followed by the `u32` partition number and the `u32` checksum of the table: a
+/// `OPEN` payload in install mode and for the disk manager, followed by the `u32` partition number and the `u32` checksum of the table: a
 /// partition of the kind `DATA_BASIC`, to make a file system in it.
 pub const PART_DATA: u32 = 6;
 /// Update mode, on a disk that still has the old layout: its whole system partition, read-only.
@@ -228,11 +233,12 @@ pub const TABLE_GPT: u8 = 1;
 pub const TABLE_MBR: u8 = 2;
 pub const TABLE_DAMAGED: u8 = 3;
 /// One partition: `u32` number (GPT slot + 1, MBR entry 1-4), `u8` MBR type byte (0 for GPT),
-/// 3 bytes 0, GPT type GUID (16 bytes, zero for MBR), `u64` first LBA, `u64` last LBA, `u64` GPT
+/// `u8` 1 when Toren runs from it (never in the installer's boots), 2 bytes 0, GPT type GUID (16 bytes, zero for MBR), `u64` first LBA, `u64` last LBA, `u64` GPT
 /// attributes, GPT name (72 bytes UTF-16LE).
 pub const RECORD: usize = 120;
 pub const R_NUMBER: usize = 0;
 pub const R_MBR_TYPE: usize = 4;
+pub const R_RUNS: usize = 5;
 pub const R_TYPE: usize = 8;
 pub const R_FIRST: usize = 24;
 pub const R_LAST: usize = 32;

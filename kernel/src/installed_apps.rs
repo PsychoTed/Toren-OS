@@ -95,7 +95,7 @@ pub(super) fn test() -> bool {
         let info = desktop.info(send).ok()?;
         let narrow = info.rights == rights::SEND | rights::GRANT && info.flags == 0 && desktop.detach(&[send]).is_err();
         let own = worker.object.id();
-        let process = worker.process.lock().clone();
+        let process = worker.process().unwrap();
         // As when the desktop has ended, but for its own capability.
         drop(worker);
         // Not a request: the worker answers with nothing, which shows it runs.

@@ -398,6 +398,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "disks"
+version = "0.1.0"
+dependencies = [
+ "fat-format",
+ "libtoren",
+ "toren-app",
+ "toren-gui",
+ "toren-i18n",
+ "toren-settings",
+ "toren-setup",
+ "toren-time",
+ "zeroize",
+]
+
+[[package]]
 name = "ecdsa"
 version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

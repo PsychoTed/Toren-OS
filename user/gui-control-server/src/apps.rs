@@ -57,10 +57,9 @@ pub fn installer() -> Option<usize> {
     APPS.iter().position(|app| app.grants & GRANT_PACKAGES != 0)
 }
 
-/// The app that installs Toren itself, in [`APPS`]. The build gives the grant `setup` to it alone.
+/// The app that installs Toren itself, in [`APPS`].
 pub fn setup() -> Option<u32> {
-    const GRANT_SETUP: u32 = 1 << 12;
-    let index = APPS.iter().position(|app| app.grants & GRANT_SETUP != 0)?;
+    let index = APPS.iter().position(|app| app.id == "install-toren")?;
     u32::try_from(index).ok()
 }
 

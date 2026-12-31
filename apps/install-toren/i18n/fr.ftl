@@ -207,4 +207,22 @@ done-disk = Le disque est modifié
 done-disk-hint = Vous pouvez continuer avec un disque, ou installer Toren. Sinon, retirez la clé USB et redémarrez.
 more-disks = Vers les disques
 failed-disk = Le disque n’a pas été modifié comme prévu
-failed-disk-hint = Ce qui était déjà modifié le reste. Ce que le plan ne touchait pas est toujours là. Voici ce que dit l’installateur :
+failed-disk-hint = Ce qui était déjà modifié le reste. Ce que le plan ne touchait pas est toujours là. La raison :
+
+# The window that changes disks while Toren runs (apps/disks).
+disks-title = Disques
+no-way-here = Les disques ne peuvent pas être modifiés maintenant
+no-disk-here = Toren n'a trouvé aucun disque qu'il puisse montrer ici.
+no-answer-here = Les disques ne répondent pas. Une autre fenêtre les modifie peut-être : fermez-la, puis rouvrez celle-ci. Si vous avez démarré l'ordinateur pour installer Toren, utilisez la fenêtre prévue pour cela.
+disks-hint = Choisissez une ligne et ce qu'il faut en faire. Rien n'est fait avant votre accord.
+damaged-hint = Les deux copies de la table des partitions ne sont pas identiques, comme après une coupure de courant pendant une modification. Si c’est le cas, Toren peut les rendre identiques : les partitions sont alors celles affichées ici, ou celles qui étaient prévues.
+repair = Réparer la table des partitions
+runs = Toren fonctionne d'ici
+runs-from = Toren fonctionne à partir d'ici : cela ne peut pas être modifié ici.
+check-disks = Voici ce qui se passe sur { $disk }. Ce qui est effacé ne revient pas.
+check-keys = Le bouton ne touche pas encore au disque : le bureau vous montre la même liste, et c'est là que vous donnez votre accord.
+asks = Autoriser la modification
+asks-keys = Appuyez sur Ctrl+Alt+Suppr
+asks-hint = Le bureau montre ce qui va se passer, et un code. Lisez, tapez le code et appuyez sur Entrée. C'est seulement alors que le disque est modifié. Aucun programme ne voit cette vue ni n'appuie sur ses boutons. Si la liste n'est pas ce que vous vouliez : Échap, et rien ne se passe.
+not-allowed = La modification n'a pas été autorisée, rien n'a été écrit.
+done-disks-hint = Le disque est prêt. D'autres programmes ne le montreront peut-être qu'après un redémarrage.

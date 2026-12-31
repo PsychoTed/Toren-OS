@@ -207,4 +207,22 @@ done-disk = Der Datenträger ist geändert
 done-disk-hint = Sie können mit einem Datenträger weitermachen oder Toren installieren. Sonst ziehen Sie den USB-Stick ab und starten neu.
 more-disks = Zu den Datenträgern
 failed-disk = Der Datenträger wurde nicht wie geplant geändert
-failed-disk-hint = Was bis dahin geändert war, bleibt so. Was der Plan nicht berührt, ist noch da. Das Installationsprogramm sagt:
+failed-disk-hint = Was bis dahin geändert war, bleibt so. Was der Plan nicht berührt, ist noch da. Der Grund:
+
+# The window that changes disks while Toren runs (apps/disks).
+disks-title = Datenträger
+no-way-here = Die Datenträger können jetzt nicht geändert werden
+no-disk-here = Toren hat keinen Datenträger gefunden, den es hier zeigen kann.
+no-answer-here = Die Datenträger antworten nicht. Vielleicht ändert sie ein anderes Fenster: Schließen Sie es und öffnen Sie dieses noch einmal. Wenn Sie den Computer gestartet haben, um Toren zu installieren, nutzen Sie das Fenster dafür.
+disks-hint = Wählen Sie eine Zeile und was damit geschehen soll. Nichts geschieht, bevor Sie es erlauben.
+damaged-hint = Die beiden Kopien der Partitionstabelle sind nicht gleich, wie nach einem Stromausfall während einer Änderung. War es das, kann Toren sie wieder gleich machen: Dann gibt es die hier gezeigten Partitionen oder die geplanten.
+repair = Partitionstabelle reparieren
+runs = Toren läuft von hier
+runs-from = Toren läuft von hier, deshalb kann es hier nicht geändert werden.
+check-disks = Das geschieht auf { $disk }. Was gelöscht wird, kommt nicht zurück.
+check-keys = Der Knopf ändert noch nichts: Der Desktop zeigt Ihnen dieselbe Liste, und Sie erlauben es dort.
+asks = Änderung erlauben
+asks-keys = Drücken Sie Strg+Alt+Entf
+asks-hint = Der Desktop zeigt, was geschehen wird, und einen Code. Lesen Sie es, geben Sie den Code ein und drücken Sie die Eingabetaste. Erst dann wird der Datenträger geändert. Kein Programm kann diese Ansicht sehen oder bedienen. Ist die Liste dort nicht, was Sie wollten: Esc, und nichts geschieht.
+not-allowed = Die Änderung wurde nicht erlaubt, nichts wurde geschrieben.
+done-disks-hint = Der Datenträger ist bereit. Andere Programme zeigen ihn vielleicht erst nach einem Neustart.

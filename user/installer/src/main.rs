@@ -86,6 +86,10 @@ mod block;
 mod together;
 
 #[cfg(target_os = "none")]
+#[path = "../../disk-changes.rs"]
+mod disk_changes;
+
+#[cfg(target_os = "none")]
 mod slot;
 
 #[cfg(target_os = "none")]
@@ -120,18 +124,18 @@ mod target {
     use crate::ask::{self, Console, Protection, Secrets, Stop};
     use crate::block::{BlockClient, call};
     use crate::blockproto::{
-        self, D_COUNT, D_DRIVER, D_MODEL, D_SECTOR_SIZE, D_SECTORS, D_STATUS, D_TABLE, D_TOTAL,
-        D_UPDATE, DESCRIBE_HEADER, ERASE, LABEL, PART_ESP, PART_OLD_ESP, PART_SLOT_A, PART_SLOT_B,
-        PART_TOREN, R_FIRST, R_LAST, R_MBR_TYPE, R_NAME, R_NUMBER, R_TYPE, RECORD, TABLE,
+        self, D_COUNT, D_TOTAL, DESCRIBE_HEADER, ERASE, PART_ESP, PART_OLD_ESP, PART_SLOT_A,
+        PART_SLOT_B, PART_TOREN, R_FIRST, R_LAST, R_MBR_TYPE, R_NAME, R_NUMBER, R_TYPE, RECORD,
+        TABLE,
     };
     use crate::boot_slots::{Menu, Other, SECTOR, Slot, USUAL_NUMBERS};
+    use crate::disk_changes::{self, Disk, Size, u32_at, u64_at, volume_parts};
     use crate::gpt;
     use crate::image::{BLOCK, Image};
     use crate::secrets::confirmed;
     use crate::service::{self, NewKeys, Service};
     use crate::settings::Settings;
     use crate::together::WritesTogether;
-    use crate::volume_label;
     use alloc::string::String;
     use alloc::vec;
     use core::fmt::Write;
@@ -373,57 +377,6 @@ mod target {
         exit(code)
     }
 
-    /// The disk as `DESCRIBE` shows it.
-    struct Disk {
-        sectors: u64,
-        sector_size: u64,
-        table: u8,
-        status: u8,
-        partitions: u32,
-        model: String,
-        driver: String,
-        /// Update mode: what the partition server found and will serve (`UPDATE_*`).
-        update: u8,
-        /// Windows made partitions on it.
-        windows: bool,
-    }
-
-    impl Disk {
-        fn bytes(&self) -> u64 {
-            self.sectors.saturating_mul(self.sector_size)
-        }
-        /// What the disk is called on screen: the model, or the driver's name without one.
-        fn name(&self) -> &str {
-            if self.model.is_empty() {
-                &self.driver
-            } else {
-                &self.model
-            }
-        }
-    }
-
-    fn text(bytes: &[u8]) -> String {
-        bytes
-            .iter()
-            .take_while(|&&b| b != 0)
-            .map(|&b| b as char)
-            .collect::<String>()
-            .trim()
-            .into()
-    }
-
-    fn u64_at(b: &[u8], at: usize) -> u64 {
-        b.get(at..at + 8)
-            .and_then(|s| s.try_into().ok())
-            .map_or(0, u64::from_le_bytes)
-    }
-
-    fn u32_at(b: &[u8], at: usize) -> u32 {
-        b.get(at..at + 4)
-            .and_then(|s| s.try_into().ok())
-            .map_or(0, u32::from_le_bytes)
-    }
-
     /// The name in a partition's entry (UTF-16). Anyone may have written it, so nothing in it can
     /// control the screen.
     fn partition_name(name: &[u8]) -> String {
@@ -444,26 +397,8 @@ mod target {
 
     /// `DESCRIBE`; with `list`, print the disk and its partitions.
     fn describe(block: Handle, list: bool) -> Result<Disk, u32> {
-        let mut out = vec![0u8; MAX_MESSAGE];
-        let len = crate::block::describe(block, 0, &mut out)?;
-        let head = &out[..len.min(out.len())];
-        if head.len() < DESCRIBE_HEADER {
-            return Err(blockproto::ERR_MALFORMED);
-        }
+        let (disk, head) = disk_changes::describe(block)?;
         let (records, _) = head[DESCRIBE_HEADER..].as_chunks::<RECORD>();
-        let disk = Disk {
-            sectors: u64_at(head, D_SECTORS),
-            sector_size: u64::from(u32_at(head, D_SECTOR_SIZE)),
-            table: head[D_TABLE],
-            status: head[D_STATUS],
-            partitions: u32_at(head, D_TOTAL),
-            model: text(&head[D_MODEL..D_MODEL + 40]),
-            driver: text(&head[D_DRIVER..D_DRIVER + 12]),
-            update: head[D_UPDATE],
-            windows: records
-                .iter()
-                .any(|r| r[R_TYPE..R_TYPE + 16] == gpt::MS_RESERVED),
-        };
         if !list {
             return Ok(disk);
         }
@@ -495,7 +430,7 @@ mod target {
             "  partition table: {table}, {} partition(s)\n",
             disk.partitions
         );
-        let count = u32_at(head, D_COUNT) as usize;
+        let count = u32_at(&head, D_COUNT) as usize;
         for r in records.iter().take(count.min(blockproto::RECORDS_MAX)) {
             let mut kind = [0u8; 16];
             kind.copy_from_slice(&r[R_TYPE..R_TYPE + 16]);
@@ -531,22 +466,6 @@ mod target {
         Ok(disk)
     }
 
-    /// The file system in partition `number`, and the name that its user gave it. Both are "" if not known.
-    fn volume_parts(block: Handle, number: u32) -> (&'static str, String) {
-        let none = ("", String::new());
-        let mut out = [0u8; 1 + volume_label::NAME_MAX];
-        let payload = number.to_le_bytes();
-        let Ok(len) = call(&Endpoint(block), LABEL, &payload, None, &mut out) else {
-            return none;
-        };
-        let Some((&kind, name)) = out.get(..len).and_then(<[u8]>::split_first) else {
-            return none;
-        };
-        // The partition server lets nothing through that controls the screen.
-        let name = core::str::from_utf8(name).unwrap_or("");
-        (volume_label::Kind::from_byte(kind).name(), name.into())
-    }
-
     /// The same for the end of a line.
     fn volume(block: Handle, number: u32) -> String {
         let mut text = String::new();
@@ -558,21 +477,6 @@ mod target {
             let _ = write!(text, ", named \"{name}\"");
         }
         text
-    }
-
-    /// A size in MiB or GiB with one decimal.
-    struct Size(u64);
-
-    impl core::fmt::Display for Size {
-        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-            const MIB: u64 = 1 << 20;
-            if self.0 >= 1 << 30 {
-                let tenths = self.0 / ((1 << 30) / 10);
-                write!(f, "{}.{} GiB", tenths / 10, tenths % 10)
-            } else {
-                write!(f, "{} MiB", self.0 / MIB)
-            }
-        }
     }
 
     fn size(bytes: u64) {
