@@ -344,7 +344,10 @@ fn explain(disk: &Disk, found: &Found, plan: &Plan, expected: &str) {
              have run the update from the stick again.\n"
         );
     }
-    say!("To update, type this code (valid until restart):\n    update {expected}\n");
+    say!(
+        "To update, type this code (valid until restart):\n    update {}\n",
+        disks::Command(expected)
+    );
 }
 
 /// The new system into the slot that is not the usual one. The disk starts the usual one, whatever

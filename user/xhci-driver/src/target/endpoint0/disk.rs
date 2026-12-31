@@ -291,7 +291,8 @@ extern "C" fn disk_main(_: u64) -> ! {
         let chosen = find(&job);
         SHARED.wanted.store(false, Relaxed);
         if let Some(mut disk) = chosen
-            && let Err(error) = crate::serve::serve(&mut disk, endpoint, NAME, access)
+            && let Err(error) =
+                crate::serve::serve(core::slice::from_mut(&mut disk), endpoint, NAME, access)
         {
             report(format_args!(
                 "xhci-driver: USB disk service ended: {error}\n"

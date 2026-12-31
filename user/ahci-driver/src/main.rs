@@ -12,9 +12,10 @@
 //! MSI (or MSI-X) interrupt, which the kernel routes to a notification; if
 //! the controller has neither, the driver polls.
 //!
-//! Modes (the startup arguments): `serve` serves the first ATA disk to one
-//! client over the block service endpoint `block` (protocol 4,
-//! `../block-protocol.rs`); it never writes on its own. `selftest` and
+//! Modes (the startup arguments): `serve` serves every ATA disk over the
+//! endpoint `disk` (`../disk-serve.rs`), each to a client of its own, and
+//! tells the kernel through the notification `disks` how many there are; it
+//! never writes on its own. `selftest` and
 //! `selftest-abort` are the QEMU driver tests and only write to a disk whose
 //! first sector carries the test marker.
 #![cfg_attr(target_os = "none", no_std)]
@@ -145,6 +146,11 @@ mod target {
         }
     }
 
+    /// The port whose interrupts are on (its register block): the one that
+    /// ran the last command. So one port never answers for another.
+    static LISTENING: AtomicU32 = AtomicU32::new(0);
+
+    #[derive(Clone, Copy)]
     pub(crate) struct Disk {
         abar: Mmio,
         /// The port's register block (offset in the ABAR) and number.
@@ -162,10 +168,55 @@ mod target {
         /// causes one extra recheck in the next wait.
         late_irq_ns: u64,
         dma: u64,
+        /// The disk's own page in the DMA allocation (its offset).
+        page: u64,
         id: Identity,
     }
 
     impl Disk {
+        /// The disk that would be on `port`, before it is identified.
+        fn new(abar: Mmio, port: u32, dma: u64, irq: Option<Notification>, mode: Mode) -> Self {
+            Disk {
+                abar,
+                port: l::port_base(port),
+                port_bit: 1 << port,
+                irq,
+                requests: 0,
+                interrupts: 0,
+                owed: false,
+                late_irq_ns: if mode == Mode::Selftest {
+                    LATE_IRQ_NS
+                } else {
+                    0
+                },
+                dma,
+                page: 0,
+                id: Identity {
+                    model: [b' '; 40],
+                    serial: [b' '; 20],
+                    sectors: 0,
+                    sector_size: 512,
+                    physical_sector_size: 512,
+                    flush_ext: false,
+                },
+            }
+        }
+
+        /// Let this port interrupt, and no other.
+        fn listen(&self) {
+            // Port registers are in the first page.
+            let port = self.port as u32;
+            let before = LISTENING.swap(port, Ordering::Relaxed);
+            if self.irq.is_none() || before == port {
+                return;
+            }
+            if before != 0 {
+                self.abar.write(u64::from(before) + l::P_IE, 0);
+            }
+            self.clear_status();
+            self.set(l::P_IE, l::IS_DONE | l::IS_ERRORS);
+        }
+
         fn reg(&self, offset: u64) -> u32 {
             self.abar.read(self.port + offset)
         }
@@ -223,28 +274,35 @@ mod target {
                 return Err("port busy before command");
             }
             let entries = if bytes == 0 { 0 } else { 1 };
-            dma_write::<u32>(l::COMMAND_LIST, l::command_header(write, entries));
-            dma_write::<u32>(l::COMMAND_LIST + 4, 0);
-            let table = self.dma + l::COMMAND_TABLE;
-            dma_write::<u32>(l::COMMAND_LIST + 8, table as u32);
-            dma_write::<u32>(l::COMMAND_LIST + 12, (table >> 32) as u32);
+            dma_write::<u32>(
+                self.page + l::COMMAND_LIST,
+                l::command_header(write, entries),
+            );
+            dma_write::<u32>(self.page + l::COMMAND_LIST + 4, 0);
+            let table = self.dma + self.page + l::COMMAND_TABLE;
+            dma_write::<u32>(self.page + l::COMMAND_LIST + 8, table as u32);
+            dma_write::<u32>(self.page + l::COMMAND_LIST + 12, (table >> 32) as u32);
             let fis = l::h2d_fis(ata, lba, count);
             for (index, chunk) in fis.as_chunks::<4>().0.iter().enumerate() {
                 let word = u32::from_le_bytes(*chunk);
-                dma_write::<u32>(l::COMMAND_TABLE + 4 * index as u64, word);
+                dma_write::<u32>(self.page + l::COMMAND_TABLE + 4 * index as u64, word);
             }
             if bytes != 0 {
                 let data = self.dma + DATA;
-                dma_write::<u32>(l::PRDT, data as u32);
-                dma_write::<u32>(l::PRDT + 4, (data >> 32) as u32);
-                dma_write::<u32>(l::PRDT + 8, 0);
-                dma_write::<u32>(l::PRDT + 12, l::prd_count(bytes).ok_or("transfer size")?);
+                dma_write::<u32>(self.page + l::PRDT, data as u32);
+                dma_write::<u32>(self.page + l::PRDT + 4, (data >> 32) as u32);
+                dma_write::<u32>(self.page + l::PRDT + 8, 0);
+                dma_write::<u32>(
+                    self.page + l::PRDT + 12,
+                    l::prd_count(bytes).ok_or("transfer size")?,
+                );
             }
             // The previous command's interrupt, if it trails its completion.
             // The selftest waits for it before issuing: one notification bit
             // cannot tell two interrupts apart, so a late one landing during
             // this command's wait would be counted as this command's (DOS-182).
             self.collect_owed(Deadline::At(now()? + self.late_irq_ns));
+            self.listen();
             self.clear_status();
             // Command structures before the issue register.
             fence(Ordering::SeqCst);
@@ -496,8 +554,14 @@ mod target {
         match start
             .capability("pci-device")
             .ok_or(Failure::Error("missing PCI capability"))
-            .and_then(|device| probe(device, start.args(), start.capability("disk")))
-        {
+            .and_then(|device| {
+                probe(
+                    device,
+                    start.args(),
+                    start.capability("disk"),
+                    start.capability("disks").map(Notification),
+                )
+            }) {
             Ok(Mode::Selftest | Mode::Serve | Mode::Install) => 0,
             Ok(Mode::Abort) => ABORT_EXIT,
             Ok(Mode::List) => LISTED_EXIT,
@@ -545,7 +609,12 @@ mod target {
     }
 
     #[inline(never)]
-    fn probe(device: Handle, args: &str, block: Option<Handle>) -> Result<Mode, Failure> {
+    fn probe(
+        device: Handle,
+        args: &str,
+        block: Option<Handle>,
+        count: Option<Notification>,
+    ) -> Result<Mode, Failure> {
         let mode = match args {
             "selftest" => Mode::Selftest,
             "selftest-abort" => Mode::Abort,
@@ -619,7 +688,10 @@ mod target {
             if irq.is_some() { "msi" } else { "polling" }
         ));
 
-        let disk = find_disk(abar, cap, pi, dma, irq, mode)?;
+        // An empty one stands for "none".
+        let mut disks = [Disk::new(abar, 0, dma, irq, mode); l::DISKS_MAX];
+        let found = find_disks(abar, cap, pi, dma, irq, mode, &mut disks)?;
+        let disks = &mut disks[..found];
         let listed = LISTED.load(Ordering::Relaxed);
         if mode == Mode::List && listed > 0 {
             report(format_args!(
@@ -630,7 +702,7 @@ mod target {
         }
         // One summary line per controller, for real-hardware boot photos
         // (#308); the kernel's `Disk: AHCI` line names the controller.
-        let Some(mut disk) = disk else {
+        let Some(disk) = disks.first_mut() else {
             report(format_args!(
                 "ahci: result: no ATA disk (ports={} implemented={pi:#x})\n",
                 (cap & 0x1f) + 1
@@ -638,7 +710,7 @@ mod target {
             return Err(Failure::NoDisk);
         };
         report(format_args!(
-            "ahci: result: OK port {} model=\"{}\" size={} MiB ports={} interrupts={}\n",
+            "ahci: result: OK disks={found}, first: port {} model=\"{}\" size={} MiB ports={} interrupts={}\n",
             disk.port_bit.trailing_zeros(),
             disk.id.model(),
             disk.id.sectors.saturating_mul(disk.id.sector_size) >> 20,
@@ -652,15 +724,24 @@ mod target {
             return Ok(mode);
         }
         let result = match block {
-            Some(endpoint) => crate::serve::serve(
-                &mut disk,
-                endpoint,
-                "ahci",
-                crate::serve::Access::from_arg(args).unwrap_or(crate::serve::Access::Serve),
-            ),
-            None => selftest(&mut disk),
+            Some(endpoint) => {
+                if let Some(count) = count {
+                    // One bit for each disk.
+                    count
+                        .signal((1 << found) - 1)
+                        .map_err(|_| "the kernel does not listen")?;
+                }
+                crate::serve::serve(
+                    disks,
+                    endpoint,
+                    "ahci",
+                    crate::serve::Access::from_arg(args).unwrap_or(crate::serve::Access::Serve),
+                )
+            }
+            None => selftest(disk),
         };
-        let stopped = disk.stop();
+        // Every port, also after one that does not stop.
+        let stopped = disks.iter().map(Disk::stop).fold(Ok(()), Result::and);
         result.and(stopped)?;
         if mode == Mode::Selftest {
             report(format_args!("ahci: port stopped after test\n"));
@@ -685,16 +766,18 @@ mod target {
     }
 
     /// Bring up every implemented port (10.1.2), wait for the links, and
-    /// return the first ATA disk (in `selftest` modes: the first one whose
+    /// put the ATA disks in `disks` (in `selftest` modes: the first one whose
     /// sector 0 carries the test marker). Other ports are stopped again.
-    fn find_disk(
+    /// Returns how many there are.
+    fn find_disks(
         abar: Mmio,
         cap: u32,
         pi: u32,
         dma: u64,
         irq: Option<Notification>,
         mode: Mode,
-    ) -> Result<Option<Disk>, &'static str> {
+        disks: &mut [Disk],
+    ) -> Result<usize, &'static str> {
         let ports = || l::ports(cap, pi, abar.len);
         let mut started = 0u32;
         for port in ports() {
@@ -703,12 +786,6 @@ mod target {
                 report(format_args!("ahci: port {port} does not stop; skipped\n"));
                 continue;
             }
-            // Every port shares the one received-FIS area: only the port in
-            // use keeps FIS receive on after detection.
-            abar.write(base + l::P_CLB, (dma + l::COMMAND_LIST) as u32);
-            abar.write(base + l::P_CLBU, ((dma + l::COMMAND_LIST) >> 32) as u32);
-            abar.write(base + l::P_FB, (dma + l::RECEIVED_FIS) as u32);
-            abar.write(base + l::P_FBU, ((dma + l::RECEIVED_FIS) >> 32) as u32);
             abar.write(base + l::P_SERR, u32::MAX);
             abar.write(base + l::P_IS, u32::MAX);
             abar.write(base + l::P_IE, 0);
@@ -732,7 +809,11 @@ mod target {
                     det == 3 || (det == 0 && elapsed >= EMPTY_NS) || det == 4
                 })
         })?;
-        let mut chosen = None;
+        let wanted = match mode {
+            Mode::Serve | Mode::Install => disks.len(),
+            Mode::Selftest | Mode::Abort | Mode::List => 1,
+        };
+        let mut found = 0;
         for port in ports().filter(|port| started & (1 << port) != 0) {
             let base = l::port_base(port);
             let ssts = abar.read(base + l::P_SSTS);
@@ -745,6 +826,20 @@ mod target {
             if ssts & 0xf != 3 {
                 continue;
             }
+            if found == wanted {
+                report(format_args!(
+                    "ahci: port {port}: not used: {found} disk(s) are in use already\n"
+                ));
+                continue;
+            }
+            // The page that the next disk keeps. A port that keeps none is
+            // stopped below, before another one uses the page.
+            let page = found as u64 * PAGE;
+            let at = dma + page;
+            abar.write(base + l::P_CLB, (at + l::COMMAND_LIST) as u32);
+            abar.write(base + l::P_CLBU, ((at + l::COMMAND_LIST) >> 32) as u32);
+            abar.write(base + l::P_FB, (at + l::RECEIVED_FIS) as u32);
+            abar.write(base + l::P_FBU, ((at + l::RECEIVED_FIS) >> 32) as u32);
             // The device's first D2H FIS carries its signature.
             let cmd = abar.read(base + l::P_CMD);
             abar.write(base + l::P_CMD, cmd | l::CMD_FRE);
@@ -752,21 +847,22 @@ mod target {
                 abar.read(base + l::P_TFD) & (l::TFD_BSY | l::TFD_DRQ) == 0
             })?;
             let kind = l::attached(ssts, abar.read(base + l::P_SIG));
-            // `list` opens every ATA disk; `open_disk` gives none back.
-            let keep = chosen.is_none() && ready && kind == Attached::Ata;
-            if keep {
-                match open_disk(abar, port, dma, irq, mode) {
-                    Ok(Some(disk)) => {
-                        chosen = Some(disk);
+            // `list` opens every ATA disk; `open_disk` keeps none of them.
+            if ready && kind == Attached::Ata {
+                let mut disk = Disk::new(abar, port, dma, irq, mode);
+                disk.page = page;
+                match open_disk(&mut disk, port, mode) {
+                    Ok(true) => {
+                        disks[found] = disk;
+                        found += 1;
                         continue;
                     }
-                    Ok(None) => {}
+                    Ok(false) => {}
                     Err(error) => report(format_args!("ahci: port {port}: {error}\n")),
                 }
             } else {
                 let what = match kind {
-                    Attached::Ata if !ready => "ATA device not ready",
-                    Attached::Ata => "ATA disk (not used)",
+                    Attached::Ata => "ATA device not ready",
                     Attached::Atapi => "ATAPI device (not supported)",
                     Attached::Other(_) => "port multiplier or bridge (not supported)",
                     Attached::Empty => "no device",
@@ -775,49 +871,18 @@ mod target {
             }
             let _ = stop_port(abar, base);
         }
-        Ok(chosen)
+        Ok(found)
     }
 
     /// Start one port's command engine, identify the disk and (self-test
-    /// modes) check the marker. `None`: not the disk for this mode.
-    fn open_disk(
-        abar: Mmio,
-        port: u32,
-        dma: u64,
-        irq: Option<Notification>,
-        mode: Mode,
-    ) -> Result<Option<Disk>, &'static str> {
-        let base = l::port_base(port);
+    /// modes) check the marker. `false`: not a disk for this mode.
+    fn open_disk(disk: &mut Disk, port: u32, mode: Mode) -> Result<bool, &'static str> {
+        let (abar, base) = (disk.abar, disk.port);
         abar.write(base + l::P_SERR, u32::MAX);
         let cmd = abar.read(base + l::P_CMD);
         abar.write(base + l::P_CMD, cmd | l::CMD_FRE | l::CMD_ST);
-        let identity = Identity {
-            model: [b' '; 40],
-            serial: [b' '; 20],
-            sectors: 0,
-            sector_size: 512,
-            physical_sector_size: 512,
-            flush_ext: false,
-        };
-        let mut disk = Disk {
-            abar,
-            port: base,
-            port_bit: 1 << port,
-            irq,
-            requests: 0,
-            interrupts: 0,
-            owed: false,
-            late_irq_ns: if mode == Mode::Selftest {
-                LATE_IRQ_NS
-            } else {
-                0
-            },
-            dma,
-            id: identity,
-        };
         disk.clear_status();
-        if irq.is_some() {
-            abar.write(base + l::P_IE, l::IS_DONE | l::IS_ERRORS);
+        if disk.irq.is_some() {
             abar.write(l::GHC, l::GHC_AE | l::GHC_IE);
         }
         disk.command(l::ATA_IDENTIFY, 0, 0, 512, false)?;
@@ -838,8 +903,7 @@ mod target {
         ));
         if mode == Mode::List {
             LISTED.fetch_add(1, Ordering::Relaxed);
-            abar.write(base + l::P_IE, 0);
-            return Ok(None);
+            return Ok(false);
         }
         if !matches!(mode, Mode::Serve | Mode::Install) {
             let mut sector = [0u8; 512];
@@ -851,11 +915,10 @@ mod target {
                 report(format_args!(
                     "ahci: port {port}: no test marker; not touched\n"
                 ));
-                abar.write(base + l::P_IE, 0);
-                return Ok(None);
+                return Ok(false);
             }
         }
-        Ok(Some(disk))
+        Ok(true)
     }
 
     /// The QEMU test: the host puts the marker in sector 0 and checks

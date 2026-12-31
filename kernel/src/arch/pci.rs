@@ -6098,16 +6098,11 @@ fn test_mmio_ecam_guard() -> bool {
         && bar(before, PAGE_SIZE).mmio_interval(0, PAGE_SIZE) == Ok(before..base)
 }
 
-/// The first modern virtio-blk function, for the file service's disk.
-pub fn first_virtio_block() -> Option<(u16, u8, u8, u8)> {
-    FUNCTIONS.lock().iter()
-        .find(|f| driver_class(f) == Some(DriverClass::VirtioBlock))
-        .map(|f| (f.segment, f.bus, f.device, f.function))
-}
-
-/// The kinds of controller that a real disk can sit behind.
+/// The kinds of controller that a disk can sit behind.
 #[derive(Clone, Copy)]
 pub enum DiskBus {
+    /// A virtual machine's.
+    Virtio,
     Ahci,
     Nvme,
     /// A memory card.
@@ -6117,6 +6112,7 @@ pub enum DiskBus {
 /// The controllers for one kind of disk, in enumeration order.
 pub fn disk_controllers(bus: DiskBus) -> alloc::vec::Vec<(u16, u8, u8, u8)> {
     let class = match bus {
+        DiskBus::Virtio => DriverClass::VirtioBlock,
         DiskBus::Ahci => DriverClass::Ahci,
         DiskBus::Nvme => DriverClass::Nvme,
         DiskBus::Sd => DriverClass::Sdhci,

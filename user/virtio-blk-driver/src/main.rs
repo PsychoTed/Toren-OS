@@ -596,7 +596,7 @@ mod target {
         }
         let result = start(&mut disk, &mut bars, notify, config).and_then(|()| match block {
             Some(endpoint) => crate::serve::serve(
-                &mut disk,
+                core::slice::from_mut(&mut disk),
                 endpoint,
                 "virtio-blk",
                 crate::serve::Access::from_arg(args).unwrap_or(crate::serve::Access::Serve),

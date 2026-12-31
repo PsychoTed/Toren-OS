@@ -109,6 +109,12 @@ pub const PLACE: u32 = 15;
 /// Slot endpoint, after `OPEN`: the number of the start partition, which the menu of the system in the
 /// slot names. Empty payload. Reply: `u32`.
 pub const START: u32 = 16;
+/// Main and foreign endpoint, in every mode and without `OPEN`: what is in the partition with the `u32`
+/// number that `DESCRIBE` gives (0: the whole disk, only when it has no partitions), for a person to
+/// recognize it. Nothing is written. Reply: `u8` kind of file system (`../volume-label.rs`, 0: not known),
+/// then the name that its user gave it, UTF-8 without anything that controls a screen, up to the reply's
+/// end; empty without one. `ERR_NO_VOLUME`: there is no such partition.
+pub const LABEL: u32 = 17;
 pub const SPACE_REPLY: usize = 40;
 pub const SPACE_ROOM: u32 = 0;
 /// No partition table that can be added to: none, or an MBR.

@@ -796,7 +796,7 @@ mod target {
             }
             match block {
                 Some(endpoint) => crate::serve::serve(
-                    &mut disk,
+                    core::slice::from_mut(&mut disk),
                     endpoint,
                     "nvme",
                     crate::serve::Access::from_arg(args).unwrap_or(crate::serve::Access::Serve),

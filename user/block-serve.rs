@@ -50,11 +50,12 @@ use crate::gpt::{self, Kind, Layout, Table};
 use crate::protocol::{
     self, BEGIN, BLOCK, CONF_GET, CONF_SET, DISCARD, ERASE, ERR_BUSY, ERR_DENIED, ERR_IO,
     ERR_MALFORMED, ERR_NO_VOLUME, ERR_RANGE, ERR_READ_ONLY, FAILURE, FLAG_AUTO_FORMAT, FLAG_FLUSH,
-    FLAG_READ_ONLY, FLUSH, MOUNTED, OFFER, OK, OPEN, PART_ESP, PART_OLD_ESP, PART_SLOT_A,
+    FLAG_READ_ONLY, FLUSH, LABEL, MOUNTED, OFFER, OK, OPEN, PART_ESP, PART_OLD_ESP, PART_SLOT_A,
     PART_SLOT_B, PART_TOREN, PLACE, READ, SPACE, START, TABLE, UPDATE_CONVERT, UPDATE_NONE,
     UPDATE_REPAIR, UPDATE_SLOTS, WINDOW_BYTES, WRITE,
 };
 use crate::target::report;
+use crate::volume_label;
 use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE, u32_at, u64_at};
 use libtoren::{Deadline, Endpoint, Error, Handle, Message, Notification, ReplyToken};
 
@@ -69,6 +70,13 @@ pub enum Mode {
 /// The kernel's bit in the `boot` notification: the shell or desktop has run for a minute. The
 /// bits below it are the endpoints' (`Sources`).
 pub const BOOT_WORKS: u64 = 1 << 8;
+
+/// The bits in the `found` notification, raised together: the server has looked at the disk;
+pub const FOUND_LOOKED: u64 = 1;
+/// the disk has a place for the user's files: a Toren partition, or it is a blank virtual test disk;
+pub const FOUND_FILES: u64 = 2;
+/// the running system was started from one of its partitions.
+pub const FOUND_START: u64 = 4;
 
 /// What the kernel gives in serve mode to a system that was started from a GPT partition.
 #[derive(Clone, Copy)]
@@ -137,6 +145,8 @@ struct State {
     sectors_per_block: u64,
     open: bool,
     failed: bool,
+    /// A blank virtual test disk, which gets a partition table when the file service opens it.
+    blank: bool,
     mode: Mode,
     /// The partitions the installer may open, always with slots: in install mode set by a
     /// successful `ERASE`, in update mode by `probe` when the disk is an installed one.
@@ -210,6 +220,7 @@ pub fn serve(
     name: &str,
     mode: Mode,
     boot: Option<Boot>,
+    found: Option<Notification>,
 ) -> Result<(), &'static str> {
     let sector = disk.sector_size();
     if sector == 0 || !BLOCK.is_multiple_of(sector) || sector > gpt::MAX_SECTOR as u64 {
@@ -224,6 +235,7 @@ pub fn serve(
         sectors_per_block: BLOCK / sector,
         open: false,
         failed: false,
+        blank: false,
         mode,
         layout: None,
         beside: None,
@@ -250,6 +262,25 @@ pub fn serve(
     if let Some(boot) = boot.filter(|_| !state.failed) {
         let found = find_slots(disk, &mut state, &boot.partition, &mut buffers[0], name);
         let _ = device(&mut state, found, name);
+    }
+    if let Some(found) = found {
+        let mut bits = FOUND_LOOKED;
+        if state.blocks > 0 || state.blank {
+            bits |= FOUND_FILES;
+        }
+        if let Some(boot) = boot.filter(|_| !state.failed) {
+            let table = state.table;
+            let listed = gpt::entries(&mut Raw(disk), &table, 0, &mut buffers[0], |e| {
+                if e.guid == boot.partition {
+                    bits |= FOUND_START;
+                }
+                bits & FOUND_START == 0
+            });
+            let _ = device(&mut state, listed, name);
+        }
+        found
+            .signal(bits)
+            .map_err(|_| "the kernel does not listen")?;
     }
     let others = [
         (Source::Foreign, others.foreign),
@@ -308,8 +339,7 @@ impl<D: Device> gpt::Sectors for Raw<'_, D> {
     }
 }
 
-/// Read the partition table, write one first if this is a blank virtual test disk, and choose
-/// the partition to serve. `Err`: the device failed.
+/// Read the partition table and choose the partition to serve. `Err`: the device failed.
 #[inline(never)]
 fn probe(
     disk: &mut impl Device,
@@ -317,7 +347,7 @@ fn probe(
     scratch: &mut [u8; MAX_MESSAGE],
     name: &str,
 ) -> Result<(), &'static str> {
-    let mut table = gpt::read_with(&mut Raw(disk), scratch)?;
+    let table = gpt::read_with(&mut Raw(disk), scratch)?;
     if state.mode == Mode::Update {
         state.table = table;
         return probe_update(disk, state, scratch, name);
@@ -330,34 +360,58 @@ fn probe(
         ));
         return Ok(());
     }
-    if table.kind == Kind::None && disk.auto_format() && !disk.is_read_only() && blank(disk)? {
-        let size = disk.sector_size();
-        match gpt::new_partition(size, disk.sectors()) {
-            Some((first, last)) => {
-                report(format_args!(
-                    "{name}: blank virtual test disk: writing a GPT with one Toren partition\n"
-                ));
-                // The file service formats the partition only when its ends are zero: clear
-                // what a scratch disk may hold there.
-                let end = (last + 1) * size;
-                zero(disk, first * size, PROBE_BYTES)?;
-                zero(
-                    disk,
-                    end.saturating_sub(PROBE_BYTES).max(first * size),
-                    PROBE_BYTES,
-                )?;
-                gpt::create(&mut Raw(disk), random_guid(), random_guid())?;
-                if disk.can_flush() {
-                    disk.flush()?;
-                }
-                table = gpt::read_with(&mut Raw(disk), scratch)?;
-            }
-            None => report(format_args!(
-                "{name}: the disk is too small for a Toren partition: not serving it\n"
-            )),
-        }
-    }
     state.table = table;
+    if table.kind == Kind::None && disk.auto_format() && !disk.is_read_only() && blank(disk)? {
+        state.blank = gpt::new_partition(disk.sector_size(), disk.sectors()).is_some();
+        if state.blank {
+            // Not before it is the disk that is used (`prepare`).
+            report(format_args!("{name}: blank virtual test disk\n"));
+        } else {
+            report(format_args!(
+                "{name}: the disk is too small for a Toren partition: not serving it\n"
+            ));
+        }
+        return Ok(());
+    }
+    choose(disk, state, name)
+}
+
+/// The file service opens a blank virtual test disk: write its partition table.
+#[inline(never)]
+fn prepare(
+    disk: &mut impl Device,
+    state: &mut State,
+    scratch: &mut [u8; MAX_MESSAGE],
+    name: &str,
+) -> Result<(), &'static str> {
+    state.blank = false;
+    let size = disk.sector_size();
+    let Some((first, last)) = gpt::new_partition(size, disk.sectors()) else {
+        return Ok(());
+    };
+    report(format_args!(
+        "{name}: blank virtual test disk: writing a GPT with one Toren partition\n"
+    ));
+    // The file service formats the partition only when its ends are zero: clear
+    // what a scratch disk may hold there.
+    let end = (last + 1) * size;
+    zero(disk, first * size, PROBE_BYTES)?;
+    zero(
+        disk,
+        end.saturating_sub(PROBE_BYTES).max(first * size),
+        PROBE_BYTES,
+    )?;
+    gpt::create(&mut Raw(disk), random_guid(), random_guid())?;
+    if disk.can_flush() {
+        disk.flush()?;
+    }
+    state.table = gpt::read_with(&mut Raw(disk), scratch)?;
+    choose(disk, state, name)
+}
+
+/// The partition that the file service gets, from the table that was read.
+fn choose(disk: &mut impl Device, state: &mut State, name: &str) -> Result<(), &'static str> {
+    let table = state.table;
     let used = table.used;
     match (table.kind, table.toren) {
         (Kind::Gpt, Some((slot, first, last))) => {
@@ -818,6 +872,9 @@ fn serve_loop(
                 Some((protocol::DESCRIBE, payload, len)) if window.is_none() => {
                     describe(disk, state, &payload[..len], request, out, name)
                 }
+                Some((LABEL, payload, 4)) if window.is_none() => {
+                    label(disk, state, &payload, request, out, name)
+                }
                 Some((op @ (READ | WRITE), payload, len)) if window.is_none() => {
                     if op == WRITE && source == Source::Foreign {
                         Err(ERR_READ_ONLY)
@@ -871,7 +928,14 @@ fn serve_loop(
             (Source::Conf, _) => Err(ERR_MALFORMED),
             (Source::Main, decoded) => match decoded {
                 Some((OPEN, payload, len)) if !extra => {
+                    if state.blank {
+                        let prepared = prepare(disk, state, request, name);
+                        let _ = device(state, prepared, name);
+                    }
                     open(disk, state, window.take(), &payload[..len], out)
+                }
+                Some((LABEL, payload, 4)) if window.is_none() => {
+                    label(disk, state, &payload, request, out, name)
                 }
                 Some((protocol::DESCRIBE, payload, len)) if window.is_none() => {
                     describe(disk, state, &payload[..len], request, out, name)
@@ -1184,7 +1248,7 @@ enum Source {
 /// before. With more, each raises its own bit of one notification when a call is queued or its
 /// last sender leaves; the loop takes calls from them in turn and waits on the notification
 /// when all are empty.
-struct Sources<'a> {
+struct Sources {
     /// `(source, endpoint)`; the main endpoint first. `None` once an endpoint has no sender.
     all: [Option<(Source, Endpoint)>; 5],
     notify: Option<Notification>,
@@ -1194,7 +1258,6 @@ struct Sources<'a> {
     _notify: Option<libtoren::OwnedHandle>,
     /// The notification is the kernel's, which raises [`BOOT_WORKS`] in it.
     works: bool,
-    name: &'a str,
 }
 
 /// What the loop has to do next.
@@ -1206,12 +1269,12 @@ enum Event {
     Gone,
 }
 
-impl<'a> Sources<'a> {
+impl Sources {
     fn new(
         main: Endpoint,
         others: [Option<(Source, Endpoint)>; 4],
         works: Option<Notification>,
-        name: &'a str,
+        name: &str,
     ) -> Self {
         let [a, b, c, d] = others;
         let mut sources = Sources {
@@ -1220,7 +1283,6 @@ impl<'a> Sources<'a> {
             next: 0,
             _notify: None,
             works: works.is_some(),
-            name,
         };
         if others.iter().all(Option::is_none) && works.is_none() {
             return sources;
@@ -1284,10 +1346,6 @@ impl<'a> Sources<'a> {
                         // Nobody can reach this endpoint any more: stop waiting on it.
                         let _ = endpoint.bind(None);
                         self.all[i] = None;
-                        report(format_args!(
-                            "{}: a partition endpoint has no sender any more\n",
-                            self.name
-                        ));
                     }
                     Err(_) => return Err("receive failed"),
                 }
@@ -1703,6 +1761,70 @@ fn describe(
     }
     out[D_COUNT..D_COUNT + 4].copy_from_slice(&(count as u32).to_le_bytes());
     Ok(DESCRIBE_HEADER + count * RECORD)
+}
+
+/// `LABEL`: the kind of file system in a partition, and its name.
+#[inline(never)]
+fn label(
+    disk: &mut impl Device,
+    state: &mut State,
+    payload: &[u8],
+    scratch: &mut [u8; MAX_MESSAGE],
+    out: &mut [u8],
+    name: &str,
+) -> Result<usize, u32> {
+    let number = u32_at(payload, 0).ok_or(ERR_MALFORMED)?;
+    if state.failed {
+        return Err(ERR_IO);
+    }
+    let table = state.table;
+    let mut range = None;
+    match (table.kind, number) {
+        // The first sector of a FAT or exFAT is often taken for an MBR without partitions.
+        (Kind::None | Kind::Mbr, 0) if table.used == 0 => range = Some((0, disk.sectors())),
+        (_, 0) => {}
+        (Kind::Mbr, number) => {
+            let entry = table.mbr.get(number as usize - 1);
+            range = entry
+                .filter(|m| m.kind != 0)
+                .map(|m| (m.first, m.first.saturating_add(m.sectors)));
+        }
+        (Kind::Gpt, number) => {
+            let listed = gpt::entries(&mut Raw(disk), &table, 0, scratch, |e| {
+                if e.slot + 1 == number {
+                    range = Some((e.first, e.last.saturating_add(1)));
+                }
+                range.is_none()
+            });
+            device(state, listed, name)?;
+        }
+        _ => {}
+    }
+    let (first, end) = range.ok_or(ERR_NO_VOLUME)?;
+    let size = disk.sector_size();
+    let looked = volume_label::look(|at, buf| {
+        let sector = first.saturating_add(at / size);
+        if sector >= end.min(disk.sectors()) {
+            return Ok(false);
+        }
+        let whole = &mut scratch[..size as usize];
+        disk.read_buf(sector, whole)?;
+        let from = (at % size) as usize;
+        buf.copy_from_slice(&whole[from..from + volume_label::PIECE]);
+        Ok(true)
+    });
+    let (kind, label) = match looked {
+        Ok(found) => found,
+        Err(error) => {
+            device(state, Err(error), name)?;
+            return Err(ERR_IO);
+        }
+    };
+    let text = label.as_str().as_bytes();
+    let to = out.get_mut(..1 + text.len()).ok_or(ERR_MALFORMED)?;
+    to[0] = kind as u8;
+    to[1..].copy_from_slice(text);
+    Ok(to.len())
 }
 
 /// Pass a client's window on to the driver. A dead driver fails the disk closed.
