@@ -10,7 +10,7 @@
 //! Callers: the shell's `shutdown` and `reboot`, and the `power` syscall
 //! (ABI 0.24) with a `power` capability. The kernel gives that capability
 //! only to the desktop compositor (its Apps menu and the SAK view of
-//! ADR-0025), with SEND alone: it cannot be passed on or derived into a
+//! ADR-0025), the user shell, and the installer behind its window, with SEND alone: it cannot be passed on or derived into a
 //! transferable copy, and no syscall creates one.
 
 use crate::cap::{Object, Table, rights};

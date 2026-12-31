@@ -5,14 +5,15 @@
 The boot entry "Install Toren OS" of the ISO is started as it is; only which entry is the first choice is changed, in a copy of
 the ISO. The disk is laid out as Windows leaves it when its partition was made smaller (`tests/gpt_disk.py windows-room`).
 
-1. The window is there by itself, and shows the disk with what is on it. Swedish and back changes its texts.
+1. The window is there by itself, and shows the disk with what is on it. Swedish is chosen, and changes its texts.
 2. Toren gets 3 of the 5 free GiB, and the rest becomes a partition that Windows can use too. The disk is encrypted: the 24
    words are read in the window and four of them typed back.
 3. Until the button with the code is pressed not one byte of the disk has changed. Afterwards every byte outside the new
    partitions and the table is as it was.
    The ISO has a large bundle of apps, as the ones that people get. The window opens all the same, and says at the end that
    its app is missing.
-4. The disk starts alone and is unlocked with the password. It has the time zone that was chosen, and the shared partition
+4. The button on the last page restarts the computer, with the ISO already taken out.
+5. The disk starts alone and is unlocked with the password. It has the language, keyboard and time zone that were chosen, and the shared partition
    is an exFAT that Linux' own `fsck.exfat` finds nothing wrong with, if it is there.
 
 Usage: check-install-toren.py ISO [PICTURES]
@@ -110,65 +111,70 @@ def install(iso, disk, before, pictures):
         pc.home()
         pc.press("Svenska")
         pc.says("Språk och plats")
-        pc.press("English")
-        pc.says("Language and place")
+        pc.press("Svenskt")
+        pc.wait(lambda nodes: any(n.name == "Svenskt" and "selected" in n.flags for n in nodes))
         pc.write("stockholm")
-        pc.says("Time zone: Stockholm")
+        pc.says("Tidszon: Stockholm")
         pc.keep("1-place")
-        pc.press("Next")
-        nodes = pc.says("Beside what is there")
+        pc.press("Nästa")
+        nodes = pc.says("Bredvid det som finns")
         if not any(n.role == "ListItem" and "Windows" in n.name for n in nodes):
             raise SystemExit(f"FAIL the disk is not shown with Windows: {nodes}")
         pc.keep("2-disk")
-        pc.press("Next")
-        pc.says("GiB for Toren")
+        pc.press("Nästa")
+        pc.says("GiB till Toren")
         pc.write(str(SIZE))
-        pc.press("Make the rest a partition", "CheckBox")
+        pc.press("Gör resten till en partition", "CheckBox")
         pc.says("SHARED")
         pc.keep("3-size")
-        pc.press("Next")
-        pc.says("Password: ")
+        pc.press("Nästa")
+        pc.says("Lösenord: ")
         pc.write("test")
         pc.key("ret")
         pc.write("test")
-        pc.press("Use it though it is short", "CheckBox")
+        pc.press("Använd det fast det är kort", "CheckBox")
         pc.keep("4-password")
-        pc.press("Next")
+        pc.press("Nästa")
         nodes = pc.says("24. ")
         words = dict(m.groups() for n in nodes if (m := re.fullmatch(r"(\d+)\. ([a-z]+)", n.name)))
         if len(words) != 24:
             raise SystemExit(f"FAIL not 24 words: {nodes}")
-        pc.press("Next")
-        nodes = pc.says("Type these four words")
-        asked = [m[1] for n in nodes if (m := re.match(r"Word (\d+): ", n.name))]
+        pc.press("Nästa")
+        nodes = pc.says("Skriv de här fyra orden")
+        asked = [m[1] for n in nodes if (m := re.match(r"Ord (\d+): ", n.name))]
         if len(asked) != 4:
             raise SystemExit(f"FAIL not four words are asked for: {nodes}")
         for number in asked:
             pc.write(words[number])
             pc.key("ret")
-        nodes = pc.says("type this code")
-        code = next(m[1] for n in nodes if (m := re.search(r"type this code: ([A-Z2-9]{4})$", n.name)))
-        erased = [n.name for n in nodes if "Erased" in n.name]
+        nodes = pc.says("Skriv den här koden")
+        code = next(m[1] for n in nodes if (m := re.search(r"Skriv den här koden för att börja: ([A-Z2-9]{4})$", n.name)))
+        erased = [n.name for n in nodes if "Raderas" in n.name]
         if erased:
             raise SystemExit(f"FAIL it says that something is erased: {erased}")
         pc.write(code.lower())
-        pc.says("Code: " + code.lower())
+        pc.says("Kod: " + code.lower())
         pc.keep("6-check")
         if not beside.same(disk, before):
             raise SystemExit("FAIL the disk changed before the button was pressed")
         print("ok: nothing is written before the last button", flush=True)
-        pc.press("Install")
-        pc.says("Installing")
+        pc.press("Installera")
+        pc.says("Stäng inte av datorn")
         pc.keep("7-works")
         started = time.monotonic()
-        nodes = pc.wait(lambda nodes: any(n.name in ("Toren is installed", "The installation did not finish")
+        nodes = pc.wait(lambda nodes: any(n.name in ("Toren är installerat", "Installationen blev inte klar")
                                           for n in nodes), 900)
-        if not any(n.name == "Toren is installed" for n in nodes):
+        if not any(n.name == "Toren är installerat" for n in nodes):
             raise SystemExit(f"FAIL {nodes}")
         if not any(NO_APPS in n.name for n in nodes):
             raise SystemExit(f"FAIL it does not say that an app is missing: {nodes}")
         pc.keep("8-done")
         print(f"ok: installed in {time.monotonic() - started:.0f} s", flush=True)
+        pc.qmp("eject", {"device": "ide2-cd0", "force": True})
+        pc.press("Starta om")
+        if pc.qemu.wait(60) != 0:
+            raise SystemExit("FAIL the computer did not restart")
+        print("ok: it restarts though the stick is out", flush=True)
 
 
 def check_disk(disk, before):
@@ -214,11 +220,12 @@ def main():
         qemu = ["qemu-system-x86_64", "-M", "q35", "-cpu", "max", "-m", MEMORY, "-smp", "2"]
         with beside.Machine(out, "disk", qemu, virtio(disk)) as pc:
             pc.unlock()
-            pc.type("settings get locale.timezone")
-            pc.wait(rb"\nEurope/Stockholm\n")
-            pc.wait(PROMPT)
+            for key, value in (("locale.language", b"sv"), ("input.keymap", b"se"), ("locale.timezone", b"Europe/Stockholm")):
+                pc.type(f"settings get {key}")
+                pc.wait(rb"\n" + value + rb"\n")
+                pc.wait(PROMPT)
             pc.shut_down()
-    print("ok: the disk starts alone, and has the time zone")
+    print("ok: the disk starts alone, and has the language, the keyboard and the time zone")
 
 
 if __name__ == "__main__":

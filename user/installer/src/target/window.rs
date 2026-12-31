@@ -13,7 +13,7 @@ use crate::lock::Lock;
 use crate::protocol::{MKDIR, WRITE};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use fat_format::Kind;
-use libtoren::{Deadline, Error, Message, Notification};
+use libtoren::{Deadline, Error, Message, Notification, PowerAction};
 use toren_setup::{
     Card, Change, Computer, Disk as Shown, Format, Order, PARTS_MAX, Part, Phase, Refusal, Request,
     Secrets as NewSecrets, State, Use,
@@ -24,6 +24,8 @@ use zeroize::Zeroizing;
 pub const CAP: &str = "setup";
 /// The endpoint, set by the first thread before the working thread exists. 0: this is the text installer.
 pub static ENDPOINT: AtomicU32 = AtomicU32::new(0);
+/// For the restart afterwards.
+pub static POWER: AtomicU32 = AtomicU32::new(0);
 
 /// The stack of the thread that installs, above the working thread's with a page between.
 const STACK_BASE: u64 = 0x3020_1000;
@@ -146,8 +148,19 @@ fn answer(request: Request, code: &str) -> Option<Zeroizing<alloc::vec::Vec<u8>>
             finish(disk, &typed, code).unwrap_or_else(|e| e).encode()
         }
         Request::State => NOW.with(|now| now.encode()),
+        Request::Restart => restart().encode(),
     }
     .ok()
+}
+
+/// The files are closed and the disk's writes are flushed by then, and the system runs from memory: the stick can be out.
+fn restart() -> Refusal {
+    let power = Handle::from_raw(POWER.load(Ordering::Acquire));
+    match power {
+        _ if NOW.with(|now| now.phase) != Phase::Done => Refusal::Busy,
+        Ok(power) if libtoren::power(power, PowerAction::Restart).is_ok() => Refusal::None,
+        _ => Refusal::Image,
+    }
 }
 
 fn computer(code: &str) -> Computer {
@@ -520,18 +533,22 @@ fn zone_ok(zone: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'+'))
 }
 
-/// The time zone, where the settings service of the new system looks for it (ADR-0028).
-pub fn save_zone(files: &mut Service<Pool>) {
+/// The language, the keyboard layout and the time zone, where the settings service of the new system looks for them
+/// (ADR-0028). `toren/boot.conf` has the first two only for what comes before the desktop.
+pub fn save_settings(files: &mut Service<Pool>) {
     use crate::access::Access;
-    let zone = ZONE.with(|zone| zone.clone());
-    if zone.is_empty() {
-        return;
-    }
+    let (mut lang, mut keymap) = ([0; 8], [0; 8]);
     let mut text = String::new();
     let _ = write!(
         text,
-        "[settings]\nschema = 1\nlocale.timezone = \"{zone}\"\n"
+        "[settings]\nschema = 1\nlocale.language = \"{}\"\ninput.keymap = \"{}\"\n",
+        unpack(LANG.load(Ordering::Acquire), "en", &mut lang),
+        unpack(KEYMAP.load(Ordering::Acquire), "us", &mut keymap),
     );
+    let zone = ZONE.with(|zone| zone.clone());
+    if !zone.is_empty() {
+        let _ = writeln!(text, "locale.timezone = \"{zone}\"");
+    }
     const FILE: &str = "/system/settings/settings.conf";
     let mut request = vec![0u8; 8];
     request.extend_from_slice(&(FILE.len() as u16).to_le_bytes());
@@ -546,7 +563,9 @@ pub fn save_zone(files: &mut Service<Pool>) {
     ask(MKDIR, b"/system");
     ask(MKDIR, b"/system/settings");
     if !ask(WRITE, &request) {
-        say!("installer: WARNING the time zone was not saved\n");
-        warn("the time zone was not saved");
+        say!(
+            "installer: WARNING the language, the keyboard layout and the time zone were not saved\n"
+        );
+        warn("the language, the keyboard layout and the time zone were not saved");
     }
 }

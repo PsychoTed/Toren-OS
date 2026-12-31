@@ -41,6 +41,8 @@ pub enum Answer {
     /// The installation has begun, or why it has not.
     Begun(Refusal),
     State(State),
+    /// Whether the computer restarts now.
+    Restarts(bool),
     /// Whether the language or the keyboard layout was changed.
     Setting(bool),
     /// There is no answer.
@@ -109,6 +111,7 @@ pub enum Msg {
     Next,
     Back,
     Again,
+    Restart,
     Language(Language),
     Keymap(Keymap),
     City(usize),
@@ -142,6 +145,7 @@ enum Asked {
     Secrets,
     Begin,
     State,
+    Restart,
     Setting,
 }
 
@@ -181,6 +185,10 @@ pub struct Setup<S> {
     /// Which words are asked for, from 0.
     pub asked_words: [usize; WORDS],
     pub state: State,
+    /// How many times the installer has answered: what moves on the page moves with it.
+    pub beats: u32,
+    /// The computer was asked to restart.
+    pub restarts: bool,
     /// How many times in a row there was no state.
     silent: u8,
     /// Why it does not go on.
@@ -217,6 +225,8 @@ impl<S: System> Setup<S> {
             secrets: None,
             asked_words: [0; WORDS],
             state: State::default(),
+            beats: 0,
+            restarts: false,
             silent: 0,
             trouble: None,
         };
@@ -257,6 +267,7 @@ impl<S: System> Setup<S> {
         match answer {
             Answer::State(state) => {
                 self.silent = 0;
+                self.beats = self.beats.wrapping_add(1);
                 let page = match state.phase {
                     Phase::Waits => None,
                     Phase::Done => Some(Page::Done),
@@ -287,6 +298,11 @@ impl<S: System> Setup<S> {
             Answer::Secrets(secrets) => {
                 self.choose_words(&secrets);
                 self.secrets = Some(secrets);
+            }
+            Answer::Restarts(true) => {}
+            Answer::Restarts(false) => {
+                self.restarts = false;
+                self.trouble = Some(ids::NOT_RESTARTED);
             }
             Answer::Begun(Refusal::None) => {
                 self.forget();
@@ -913,6 +929,13 @@ impl<S: System> App for Setup<S> {
                 // Everything is looked at anew: the disk is not as it was.
                 self.forget();
                 self.look_again();
+            }
+            Msg::Restart => {
+                if !self.restarts {
+                    self.restarts = true;
+                    self.trouble = None;
+                    self.ask(Asked::Restart, Request::Restart);
+                }
             }
             Msg::Language(language) => {
                 let request = logs::Request::Language(language);

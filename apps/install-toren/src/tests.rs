@@ -91,6 +91,7 @@ struct Inside {
     settings: Vec<logs::Request>,
     /// The installer answers nothing any more.
     is_gone: bool,
+    can_restart: bool,
 }
 
 #[derive(Clone)]
@@ -131,6 +132,7 @@ impl System for World {
                 Answer::Begun(inside.refusal)
             }
             Job::Installer(Request::State) => Answer::State(inside.state.clone()),
+            Job::Installer(Request::Restart) => Answer::Restarts(inside.can_restart),
             Job::Setting(request) => {
                 match request {
                     logs::Request::Language(Language::Swedish) => inside.language = "sv",
@@ -186,6 +188,7 @@ impl Test {
             finish: None,
             settings: Vec::new(),
             is_gone: false,
+            can_restart: true,
         })));
         let environment = Environment {
             language,
@@ -574,6 +577,44 @@ fn an_installation_goes_on_in_a_new_window_and_tells_why_it_failed() {
     test.fits("failed");
     test.click("Begin again");
     assert!(test.rows()[0].contains("Example 990"));
+}
+
+#[test]
+fn the_last_page_restarts_the_computer() {
+    let done = State {
+        phase: Phase::Done,
+        percent: 255,
+        why: "not all apps are installed".into(),
+    };
+    for language in ["en", "sv", "de", "fr"] {
+        let mut test = Test::with(language, [windows()].into(), done.clone(), Card::Shielded);
+        test.fits("done");
+    }
+    let mut test = Test::with("en", [windows()].into(), done, Card::Shielded);
+    assert!(test.has("Take out the USB stick and restart.") && test.has("not all apps"));
+    test.world.0.borrow_mut().can_restart = false;
+    test.click("Restart");
+    test.wait();
+    assert!(test.status().contains("did not restart"));
+    test.fits("not-restarted");
+    test.world.0.borrow_mut().can_restart = true;
+    test.click("Restart");
+    test.wait();
+    assert!(test.has("Restarting") && !test.has("did not restart"));
+}
+
+#[test]
+fn something_moves_while_the_installer_works() {
+    let state = State {
+        phase: Phase::Formats,
+        percent: 255,
+        ..State::default()
+    };
+    let mut test = Test::with("en", [windows()].into(), state, Card::Shielded);
+    test.fits("works-unknown");
+    let before = test.ui.app().beats;
+    test.wait();
+    assert!(test.ui.app().beats > before);
 }
 
 #[test]

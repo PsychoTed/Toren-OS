@@ -112,7 +112,17 @@ impl<S: System> Setup<S> {
             Page::Check => self.check(&mut page),
             Page::Works => self.works(&mut page),
             Page::Done => {
-                page.push(left(Text::id(ids::DONE_HINT)).length(Length::Fixed(100)));
+                page.push(line(ids::DONE_HINT));
+                let (name, message) = match self.restarts {
+                    true => (ids::RESTARTS, None),
+                    false => (ids::RESTART, Some(Msg::Restart)),
+                };
+                let button = act(name, message).length(Length::Fixed(200));
+                page.push(row(vec![button, rest()]).length(Length::Fixed(38)));
+                if let Some(why) = self.trouble {
+                    let why = left(Text::id(why)).status().color(Role::Warning);
+                    page.push(why.length(Length::Fixed(TWO_LINES)));
+                }
                 if !self.state.why.is_empty() {
                     // i18n: data (the installer's own words, for who helps)
                     let why = left(Text::data(self.state.why.as_str()));
@@ -622,7 +632,9 @@ impl<S: System> Setup<S> {
                     (mark.stroke_path(tick, 2.5, Role::Ok), Role::Ok)
                 }
                 core::cmp::Ordering::Equal => {
-                    (mark.circle(14.0, 14.0, 6.0, Role::Accent), Role::Accent)
+                    // It beats as long as the installer answers.
+                    let radius = [4.0, 6.0, 8.0, 6.0][self.beats as usize % 4];
+                    (mark.circle(14.0, 14.0, radius, Role::Accent), Role::Accent)
                 }
                 core::cmp::Ordering::Greater => (
                     mark.stroke_circle(14.0, 14.0, 5.0, 1.5, Role::TextDim),
@@ -648,17 +660,18 @@ impl<S: System> Setup<S> {
             );
         }
         page.push(room(8));
-        let part = f32::from(self.state.percent.min(100)) * 8.0;
+        // How long some parts take is not known. Then a piece of the bar goes to and fro.
+        let (from, width) = match self.state.percent {
+            percent @ 0..=100 => (0.0, f32::from(percent) * 8.0),
+            _ => {
+                let at = self.beats % 16;
+                (at.min(16 - at) as f32 * 80.0, 160.0)
+            }
+        };
         let bar = canvas(800.0, 8.0)
             .fit(toren_gui::app::Fit::Stretch)
             .fill_rect(0.0, 0.0, 800.0, 8.0, Role::SurfaceRaised)
-            .fill_rect(
-                0.0,
-                0.0,
-                if self.state.percent > 100 { 0.0 } else { part },
-                8.0,
-                Role::Accent,
-            );
+            .fill_rect(from, 0.0, width, 8.0, Role::Accent);
         page.push(Element::from(bar).length(Length::Fixed(8)));
     }
 }

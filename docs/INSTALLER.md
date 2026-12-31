@@ -568,7 +568,12 @@ sections above describe. Both use the same installer, `user/installer`, with the
 * **The window can be closed** during the installation, which goes on. A new window shows how far it is. There is one installer at a time: while
   the window's runs, `install` in a terminal is refused, and the other way round.
 * **The recovery key** stays in the installer, which gives the window the words to show. The window forgets them and the password when the installation begins.
-* The language and the keyboard change at once, in RAM: this boot has no disk of its own for settings. They and the time zone are written on the new disk.
+* The language and the keyboard change at once, in RAM: this boot has no disk of its own for settings. They and the time zone are written in the new disk's settings, which the
+  desktop follows; `toren/boot.conf` has the first two as well, for the password prompt.
+* **How far it is:** the percent of the apps is how much of their bundle is done. How long the other parts take is not known: there something moves as long
+  as the installer answers.
+* **The last page** has the button "Restart". The kernel gives this installer the capability `power` for it (ABI `installer-power`), and it restarts only after an
+  installation that is done. The system runs from memory, so the stick can be out by then.
 * Left to do: the USB entries still use the text installer; an account with a name; the network and the choice of programs.
 
 **A power cut** between two changes of the plan leaves the ones that were done. Toren's own place is taken last, as before, and what was cut off then can be finished
@@ -576,7 +581,8 @@ in the window as well.
 
 **Tests.** Host tests of the plan, the protocol and every page in four languages. `apps/check-install-toren.py` installs with mouse and keyboard from the unchanged boot entry
 beside a disk laid out by Windows, with a shared partition: not one byte changes before the button is pressed, only the new partitions and the table
-afterwards, and the disk starts alone. Its ISO has a bundle of 300 MB whose app is missing, which the window has to say at the end. Not tried: a real computer, real Windows.
+afterwards, and the disk starts alone, in the language, with the keyboard and in the time zone that were chosen. The computer is restarted with the button, after the ISO was taken
+out. Its ISO has a bundle of 300 MB whose app is missing, which the window has to say at the end. An encrypted disk in a Surface was installed with it. Not tried: real Windows.
 
 ### On a USB disk
 

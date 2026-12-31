@@ -11,6 +11,7 @@
 //! | 4 `START` | [`Order`] | `u8` a [`Refusal`]. [`Refusal::None`]: it has begun |
 //! | 5 `STATE` | | [`State`] |
 //! | 6 `FINISH` | `u8` which disk, and the code | as for `START`: the last write of an installation that was cut off ([`Room::CutOff`]) |
+//! | 7 `RESTART` | | as for `START`: the computer restarts now. Only after an installation, and [`Refusal::Busy`] otherwise |
 //!
 //! Nothing is written to a disk before `START` or `FINISH`, and they carry the code that the person typed. The window plans
 //! with [`plan`], on what `DISK` said; the installer looks at the disk again before it writes, and stops if the
@@ -39,6 +40,7 @@ const SECRETS: u32 = 3;
 const START: u32 = 4;
 const STATE: u32 = 5;
 const FINISH: u32 = 6;
+const RESTART: u32 = 7;
 
 /// More partitions than this are counted and not listed, and such a disk is not changed one by one.
 pub const PARTS_MAX: usize = 40;
@@ -291,6 +293,7 @@ pub enum Request {
     Start(Order),
     Finish { disk: u8, code: String },
     State,
+    Restart,
 }
 
 fn message(op: u32, write: impl FnOnce(&mut Writer)) -> Result<Zeroizing<Vec<u8>>, DecodeError> {
@@ -469,6 +472,7 @@ impl Request {
                 out.text(code);
             }),
             Request::State => message(STATE, |_| {}),
+            Request::Restart => message(RESTART, |_| {}),
         }
     }
 
@@ -484,6 +488,7 @@ impl Request {
                 code: from.text()?,
             },
             STATE => Request::State,
+            RESTART => Request::Restart,
             _ => return Err(DecodeError::Operation),
         };
         from.end()?;
