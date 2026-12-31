@@ -171,7 +171,7 @@ updates close the way through the network and through a forged file. The way thr
 key signs every update, as in section 5. A second, weaker key on GitHub signs only a dated "this is the latest". John's key comes first,
 since nothing can be installed without it. *Built so far (2026-12-31):* the notice and its rules (`user/toren-update/src/notice.rs`), making and
 checking one with `tools/sign-update`, and the shell command `update check` (`update-check`), which asks only when it is typed.
-*Not yet:* a notice key and the workflow that signs, the switch, the daily check, remembering the newest notice, and fetching the update itself.
+the workflow that signs every day (`.github/workflows/notice.yml`), which waits for the key. *Not yet:* a notice key, the switch, the daily check, remembering the newest notice, and fetching the update itself.
 
 **Why a second key.** The signature on an update says that it is genuine, not that it is the newest. Somebody who controls what Toren gets can go on
 serving last year's version, whose holes are known. Only a statement that is renewed all the time shows that, and
