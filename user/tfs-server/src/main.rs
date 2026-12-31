@@ -70,6 +70,9 @@ mod service;
 mod security_version;
 
 #[cfg(any(target_os = "none", toren))]
+#[path = "../../linux-runtime/src/blocks.rs"]
+mod blocks;
+#[cfg(any(target_os = "none", toren))]
 mod heap;
 #[cfg(any(target_os = "none", toren))]
 mod shared;
