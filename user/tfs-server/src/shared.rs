@@ -16,7 +16,10 @@ use crate::service::told::Counts;
 use crate::service::trees::MAX_TREES;
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering, fence};
-use libtoren::{Error, OwnedHandle, flags, mem_create, mem_lend, mem_map_to_lend, rights, window};
+use libtoren::{
+    Error, Handle, OwnedHandle, flags, mem_create, mem_lend, mem_map_to_lend,
+    mem_map_to_lend_until_told, rights, window,
+};
 
 /// Above the window of `block.rs`.
 const START: u64 = 0x3900_0000;
@@ -351,12 +354,14 @@ impl Drop for KeptPart {
     }
 }
 
-/// Whether there is plenty of memory, so that this server may have some more to lend.
-pub fn has_room() -> bool {
+/// Whether there is plenty of memory, so that this server may have some more to lend. From now on `bits` in `told` are raised when a
+/// program waits for memory.
+pub fn has_room(told: Handle, bits: u64) -> bool {
     static ZEROS: [u8; PAGE as usize] = [0; PAGE as usize];
     let address = window(PROBE);
     // SAFETY: the page is reserved for this, and only the thread that has the pool comes here.
     unsafe {
-        mem_map_to_lend(address, &ZEROS).is_ok() && libtoren::mem_unmap(address, PAGE).is_ok()
+        mem_map_to_lend_until_told(address, &ZEROS, told, bits).is_ok()
+            && libtoren::mem_unmap(address, PAGE).is_ok()
     }
 }

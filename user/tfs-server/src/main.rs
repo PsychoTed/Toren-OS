@@ -154,7 +154,10 @@ mod target {
     static TREES_END: AtomicUsize = AtomicUsize::new(0);
     /// So many bits there are for trees, and as many for their doors. Trees whose numbers differ by a multiple of this share theirs. A new
     /// one takes the lowest free number, so none do while there are no more than this.
-    const TREE_BITS: usize = 31;
+    const TREE_BITS: usize = 30;
+    /// Raised by the kernel when a program waits for memory that is kept here.
+    const MEMORY: u64 = 1 << 61;
+    const _: () = assert!(MEMORY >= 1 << (2 * TREE_BITS));
 
     /// The number of the bit in [`TREES`] for a tree, or for its doors.
     fn bit_of(id: usize, doors: bool) -> usize {
@@ -769,8 +772,6 @@ mod target {
 
     /// While parts of files are kept, so often somebody looks whether there is still plenty of memory.
     const LOOK_AFTER_NS: u64 = 2_000_000_000;
-    /// The same when much is kept.
-    const LOOK_SOON_NS: u64 = 250_000_000;
 
     /// Serve every tree, and save their changes when they have waited long enough.
     fn serve_trees(wake: Notification) -> Result<(), Error> {
@@ -831,15 +832,16 @@ mod target {
                 remove_at = more.then(|| end.saturating_add(end.saturating_sub(now)));
             }
             // The pages of files that are kept to lend are memory that programs may need.
-            if look_at.is_none_or(|at| now >= at) {
+            if ready & MEMORY != 0 || look_at.is_none_or(|at| now >= at) {
                 let look = with_pool(|pool| {
                     let service = pool.service.as_mut();
-                    service.map_or(Look::Never, |s| s.keeps_parts(crate::shared::has_room))
+                    service.map_or(Look::Never, |s| {
+                        s.keeps_parts(|| crate::shared::has_room(wake.0, MEMORY))
+                    })
                 })?;
                 look_at = match look {
                     Look::Never => None,
                     Look::Later => Some(now.saturating_add(LOOK_AFTER_NS)),
-                    Look::Soon => Some(now.saturating_add(LOOK_SOON_NS)),
                     Look::Now => Some(now),
                 };
             }

@@ -37,11 +37,11 @@
 use super::frame::{self, Account, PhysicalBlock, Promise};
 use super::memobj::{CreateError, MemObject, PageSet, Part};
 use super::tryarc::TryArc;
-use super::{MapError, MapFlags, PAGE_SIZE, Search};
+use super::{MapError, MapFlags, PAGE_SIZE, Search, given_back};
 use crate::arch::paging::{Access, Removed, Share, USER_END, UserPage, UserTables};
 use crate::sync::Mutex;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Lägsta adress som får mappas i användarhalvan (64 KiB, som Linux
 /// `mmap_min_addr`): en nollpekare plus en liten förskjutning hamnar aldrig
@@ -121,6 +121,8 @@ pub struct AddressSpace {
     shared: Mutex<alloc::vec::Vec<(TryArc<MemObject>, u64)>>,
     /// In a trusted program's space: its pages of the memory for ordinary programs (`map_to_lend`, `map_for_apps`). Not in `pages`.
     to_lend: AtomicU64,
+    /// Those pages can be asked for (`given_back`): it has called `map_to_lend`.
+    lends: AtomicBool,
 }
 
 /// The pages that a trusted program may have to lend, beside its budget: half of the machine's memory.
@@ -237,6 +239,7 @@ impl AddressSpace {
             object_pages: Arc::new(AtomicU64::new(0)),
             shared: Mutex::new(alloc::vec::Vec::new()),
             to_lend: AtomicU64::new(0),
+            lends: AtomicBool::new(false),
         }))
     }
 
@@ -308,7 +311,7 @@ impl AddressSpace {
         }
         page_range(virt, pages).ok_or(MapNewError::BadRange)?;
         let mut promise = Promise::new(Account::Apps);
-        let left = left_beside(self.to_lend.load(Ordering::Acquire) + pages, frame::stats().0);
+        let left = left_beside(self.to_lend.load(Ordering::Acquire) + pages, frame::stats().0).max(given_back::wanted());
         if frame::available(Account::Apps) < left.saturating_add(pages) || !promise.add(pages) {
             return Err(MapNewError::NoMemory);
         }
@@ -317,6 +320,10 @@ impl AddressSpace {
         let mapped = self.map_step(virt, pages, MapFlags::READ, limit, &mut promise, Some(Filled { source, access: Access::Read }), true);
         if mapped.is_err() {
             self.to_lend.fetch_sub(pages, Ordering::AcqRel);
+        } else {
+            // One that lends has no pages for windows, so all of `to_lend` counts.
+            self.lends.store(true, Ordering::Release);
+            given_back::kept(pages);
         }
         mapped
     }
@@ -780,6 +787,7 @@ impl AddressSpace {
                 crate::arch::smp::tlb_shootdown(start, n);
                 let lent = if self.account == Account::Apps { 0 } else { phys[..count].iter().filter(|p| frame::is_for_apps(**p)).count() };
                 self.to_lend.fetch_sub(lent as u64, Ordering::AcqRel);
+                let kept = if self.lends.load(Ordering::Acquire) { lent as u64 } else { 0 };
                 self.pages.fetch_sub((count - lent) as u64, Ordering::Relaxed);
                 for &p in &phys[..count] {
                     // SAFETY: the page was given to the tables in `map`
@@ -787,6 +795,7 @@ impl AddressSpace {
                     // its TLB any more (shootdown above).
                     unsafe { frame::free_raw(p, 0) };
                 }
+                given_back::gave_back(kept);
             }
             crate::testhook::pause(crate::testhook::Point::UnmapBeforeReap);
             for o in emptied.iter_mut().filter_map(Option::take) {
@@ -1219,6 +1228,9 @@ impl Drop for AddressSpace {
         // någon kärna roten i CR3 är det en bugg: tabellerna får inte frigöras.
         if self.active.load(Ordering::Acquire) != 0 {
             crate::panic::bug(crate::panic::Bug::AddressSpaceActive);
+        }
+        if *self.lends.get_mut() {
+            given_back::gave_back(*self.to_lend.get_mut());
         }
         // `UserTables::drop` lämnar tillbaka sidor, tabeller och rot.
         // The objects still mapped forget this space (their records would

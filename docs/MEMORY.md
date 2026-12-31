@@ -358,6 +358,8 @@ Linux runtime uses it to load a part of a file while other threads of the progra
 - **`AddressSpace::map_to_lend`** is `map_filled` with memory from `Account::Apps`, since only such pages can have several owners. In a
   trusted program they are counted in `to_lend` and not in `pages`: at most `most_to_lend()`, and none while ordinary programs have less than `left_beside()`
   left. When a trusted program unmaps pages, the frame's byte says which count each belongs to (`frame::is_for_apps`).
+- **`given_back::wait_for`**: when an ordinary program is refused memory that is only lent, its call asks the lender by a notification and
+  tries again when the pages have come back. No lock is held meanwhile, and a trusted program never waits.
 - **`AddressSpace::lend`** makes a `MemObject` that is one more owner of each page. The lender's entry gets the bit `SHARED`, so that a later write there makes a copy
   too. The lender's table is locked meanwhile, and all CPUs forget the pages before it is given back, since another thread may have
   closed them for writing just now.

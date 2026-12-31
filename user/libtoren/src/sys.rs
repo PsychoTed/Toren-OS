@@ -528,11 +528,33 @@ pub unsafe fn mem_map_filled(
 /// # Safety
 /// As for [`mem_map`].
 pub unsafe fn mem_map_to_lend(address: u64, data: &[u8]) -> Result<u64, Error> {
+    // SAFETY: the caller's promise.
+    unsafe { map_to_lend(address, data, 0, 0) }
+}
+
+/// Like [`mem_map_to_lend`]. From now on the kernel raises `bits` in `told` when a program waits for memory that this one
+/// could give back (ABI `lend-more`). Until it has enough, there is no more to lend: `NoMemory`.
+///
+/// # Safety
+/// As for [`mem_map`].
+pub unsafe fn mem_map_to_lend_until_told(
+    address: u64,
+    data: &[u8],
+    told: crate::Handle,
+    bits: u64,
+) -> Result<u64, Error> {
+    // SAFETY: the caller's promise.
+    unsafe { map_to_lend(address, data, u64::from(told.raw()), bits) }
+}
+
+/// # Safety
+/// As for [`mem_map`].
+unsafe fn map_to_lend(address: u64, data: &[u8], told: u64, bits: u64) -> Result<u64, Error> {
     const FILLED: u64 = 1 << 3;
     const TO_LEND: u64 = 1 << 4;
     let source = data.as_ptr() as u64;
     let flags = FILLED | TO_LEND;
-    invoke(4, [address, data.len() as u64, flags, source, 0, 0])
+    invoke(4, [address, data.len() as u64, flags, source, told, bits])
 }
 
 /// Map pages that somebody lends ([`mem_lend`](crate::mem_lend)), from page `first` of `object`, as if they were new ones

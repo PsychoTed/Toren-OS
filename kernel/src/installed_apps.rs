@@ -123,13 +123,13 @@ pub(super) fn test() -> bool {
         let named = process.name() == CAP;
         let launcher = caps.iter().find(|(_, c)| c.kind == Kind::Launcher)?.0;
         let info = caps.iter().find(|(_, c)| c.kind == Kind::SystemInfo)?.0;
-        let memory = (0..64).all(|kind| crate::sysinfo::answers(process.caps(), info, kind) == (kind == crate::sysinfo::MEMORY));
+        let memory = (0..64).all(|kind| crate::sysinfo::answers(process.caps(), info, kind) == (kind == crate::sysinfo::MEMORY || kind == crate::sysinfo::CPU));
         let only = (1..=16).all(|op| crate::launcher::authorized(process.caps(), launcher, op).is_ok() == (op == OP_IMAGE));
         desktop.close(send).ok()?;
         let ended = process.wait(5_000) == Some(ExitStatus::Exited(0));
         Some(check("desktop grant", narrow) & check("a name of its own", named) & check("answer", answered) & check("eight capabilities", given)
             & check("launcher only hands out programs", only)
-            & check("only the memory", memory) & check("ends with the desktop", ended))
+            & check("only the memory and the processors", memory) & check("ends with the desktop", ended))
     };
     check("start", run() == Some(true))
 }

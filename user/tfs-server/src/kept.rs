@@ -25,8 +25,6 @@ use tfs::fs::ObjKind;
 const PART: u64 = MAPPED_BYTES as u64;
 /// So many parts go at a time when others need the memory: 64 MiB, which takes a few milliseconds. Fewer in tests.
 const STEP: usize = if cfg!(test) { 2 } else { 1024 };
-/// With more than this the kernel wants more memory left, and others may need it soon.
-const FEW: usize = 4096;
 /// Less than this in a part is not kept for those who read.
 const SHORT: u64 = 4096;
 
@@ -53,8 +51,6 @@ pub enum Look {
     /// Nothing is kept.
     Never,
     Later,
-    /// Much is kept, so a program that takes memory quickly could run out of it before a later look.
-    Soon,
     /// They need more. Clients may have their turn first.
     Now,
 }
@@ -291,7 +287,6 @@ impl<D: BlockDevice> Service<D> {
         match kept.parts.len() {
             0 => Look::Never,
             _ if !room => Look::Now,
-            FEW.. => Look::Soon,
             _ => Look::Later,
         }
     }

@@ -49,8 +49,9 @@ part was all, so a computer with 32 GiB read the files of a game from the disk a
 pass them. The budget for everything else in `tfs-server` is as before.
 
 - **When it is full,** the part that nobody has asked for the longest goes. If that does not help, others need the memory more, and the oldest go, 64 MiB at a time, until there is enough.
-- **When memory runs short,** `tfs-server` finds out by asking for one page every two seconds, as long as it keeps parts, and four times a second when it keeps more than 256 MiB. The kernel does not tell it. A program that takes
-  more than what must be left within that time, or in one call, can be refused memory that would have been free a moment later.
+- **When memory runs short,** `tfs-server` finds out by asking for one page every two seconds, as long as it keeps parts. A program that takes more than what must be left before that is not
+  refused (2026-12-31): the kernel tells `tfs-server`, and the program's call waits until enough has come back, at most five seconds. Meanwhile there is
+  nothing more to lend. It is refused at once when all that is lent would not be enough (`kernel/src/mm/given_back.rs`).
 - **What it gives back** are the pages that no program has mapped. Those that are mapped stay with their programs, as their copies did before.
 - **Every program pays for the whole page** in its own limit, as after `fork`.
 - When the last program of a command lets go of the folder, all of its parts go.

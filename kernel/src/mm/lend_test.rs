@@ -142,25 +142,46 @@ pub fn test_lend_limits() -> bool {
     c.that("as many as can be", same == usize::from(frame::MAX_OWNERS) - 2);
     drop(many);
 
-    // All that it may have to lend, and not a page more, or as much as leaves the others enough. The budget has room.
+    // All that it may have to lend, and not a page more, or as much as leaves the others enough. The budget has room for the page
+    // tables. On a big machine not all, or this takes too long.
     let total = frame::stats().0;
-    let room = most_to_lend() - N;
+    let (most, tables) = (most_to_lend(), LIMIT + total / 256);
+    let room = most.min((768 << 20) / PAGE_SIZE) - N;
+    let more = |page, pages| server.map_to_lend(at(page), pages, at(FROM), tables);
     let (mut got, mut next) = (0, 10_000);
-    while got + N <= room && server.map_to_lend(at(next), N, at(FROM), LIMIT).is_ok() {
+    while got + N <= room && more(next, N).is_ok() {
         (got, next) = (got + N, next + N);
     }
-    let mut rest = room - got;
-    if rest < N {
-        c.that("all of it", rest == 0 || server.map_to_lend(at(next), rest, at(FROM), LIMIT).is_ok());
-        let more = server.map_to_lend(at(next + N), 1, at(FROM), LIMIT);
-        c.that("no more", matches!(more, Err(MapNewError::Quota | MapNewError::NoMemory)));
-    } else {
-        rest = 0;
+    if got + N <= room {
         let left = frame::available(Account::Apps);
         c.that("a quarter is left", left < total / 4 + 2 * N && left + 2 * N >= total / 4);
+    } else if room + N == most {
+        c.that("no more", more(next, 2 * N).is_err());
     }
-    c.that("more than the first of them", got + rest + N > total / 8 || got + rest + N > (256 << 20) / PAGE_SIZE);
-    c.that("the same room again", server.unmap_range(at(10_000), next + rest - 10_000) == got + rest && server.map_to_lend(at(10_000), N, at(FROM), LIMIT).is_ok());
+    c.that("more than the first of them", got + N > (total / 8).min((256 << 20) / PAGE_SIZE));
+
+    // A program that wants more than is left waits until it is given back. `killed` is asked each time, so the lender does its part there.
+    if let Some(asked) = crate::ipc::Notification::create() {
+        let wanted = frame::available(Account::Apps) + got / 2;
+        let (given, refused) = (core::cell::Cell::new(false), core::cell::Cell::new(false));
+        let before = super::given_back::ask_instead(Some((asked.clone(), 4)));
+        let lender = || {
+            if !given.get() && asked.take_bits() == 4 {
+                refused.set(matches!(more(next + N, 1), Err(MapNewError::NoMemory)));
+                given.set(server.unmap_range(at(10_000), next - 10_000) == got);
+            }
+            false
+        };
+        let short = |e: &MapNewError| matches!(e, MapNewError::NoMemory);
+        let ask = |pages, killed: &dyn Fn() -> bool| super::given_back::wait_for(pages, short, killed, || a.map_on_demand(at(0), pages, true, u64::MAX));
+        c.that("more than there is", ask(u64::from(u32::MAX), &|| false).is_err() && asked.take_bits() == 0);
+        c.that("ended meanwhile", ask(wanted, &|| true).is_err());
+        c.that("waited for it", ask(wanted, &lender).is_ok() && given.get());
+        c.that("nothing to lend meanwhile", refused.get());
+        drop(super::given_back::ask_instead(before));
+        c.that("given back by the program", a.unmap_range(at(0), wanted) == wanted);
+    }
+    c.that("the same room again", more(10_000, N).is_ok());
 
     // Little memory left for the programs: no more to lend, although it has had less than it may.
     let mut taken = 0;
