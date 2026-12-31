@@ -32,6 +32,7 @@ fn serve(card: &Card, toren: &OwnedFd) -> io::Result<()> {
     println!("driver-vm: link {} {kind}", card.mac);
     let mut carrier = None;
     let mut looked = Instant::now();
+    let mut asked = None::<Instant>;
     loop {
         // A cable was plugged in or out, or a Wi-Fi network joined: another card may be better now.
         if looked.elapsed() >= Duration::from_secs(1) {
@@ -40,7 +41,14 @@ fn serve(card: &Card, toren: &OwnedFd) -> io::Result<()> {
                 return Ok(());
             }
         }
-        let now = attribute(&card.name, "carrier");
+        // Not for each frame: it opens a file.
+        let due = asked.is_none_or(|asked| asked.elapsed() >= Duration::from_millis(100));
+        let now = if due {
+            asked = Some(Instant::now());
+            attribute(&card.name, "carrier")
+        } else {
+            carrier.clone()
+        };
         if now != carrier {
             if attribute(&card.name, "ifindex") != Some(card.index.to_string()) {
                 return Ok(());

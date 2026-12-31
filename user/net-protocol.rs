@@ -6,6 +6,8 @@
 //! there, at the latest after its own time limit, and other requests are served meanwhile.
 //! IPv4 addresses are four bytes in network order. Everything else is little-endian.
 
+use core::sync::atomic::{AtomicU64, Ordering, fence};
+
 pub const PROTOCOL: u16 = 8;
 pub const VERSION: u16 = 1;
 
@@ -79,6 +81,11 @@ pub const TRIED: u32 = 19;
 /// ports. Reply: empty. Only TCP, on a new socket. `LISTEN` lets only this program connect to it then, with those that it
 /// started, takes 0 for the port, and needs no right. `CONNECT` reaches it at once.
 pub const BIND: u32 = 20;
+
+/// Empty. Reply: a page of memory to read, where the service keeps what `STATE` would say now ([`read_state`]): it is there
+/// before the answer to whatever changed it, and before [`WATCH`]'s bits are raised. Ends with the capability of the socket.
+/// `ERR_BUSY`: there is none for it, and `STATE` still answers.
+pub const LEND_STATE: u32 = 21;
 
 /// Send small pieces at once, instead of keeping them until the other side has everything before them.
 pub const NO_DELAY: u32 = 1;
@@ -166,6 +173,55 @@ pub const CAN_READ: u32 = 1;
 pub const CAN_WRITE: u32 = 2;
 
 pub const SOCKET_STATE_BYTES: usize = 28;
+
+/// The words at the start of the page from [`LEND_STATE`]. The first is odd while the others change, and 0 before there is
+/// anything and when the service is gone. The last has a bit that says whether the state is known.
+pub const STATE_WORDS: usize = 5;
+const KNOWN: u64 = 1 << 32;
+
+/// For the one who writes there. Without a state the reader has to ask.
+pub fn write_state(page: &[AtomicU64; STATE_WORDS], state: Option<&SocketState>) {
+    let [turn, words @ ..] = page;
+    let pair = |low: u32, high: u32| u64::from(low) | u64::from(high) << 32;
+    let new = state.map_or([0; STATE_WORDS - 1], |state| {
+        [
+            pair(state.state, state.reason),
+            pair(state.can, state.waiting),
+            pair(state.room, state.came),
+            u64::from(state.went) | KNOWN,
+        ]
+    });
+    let now = turn.load(Ordering::Relaxed);
+    turn.store(now.wrapping_add(1), Ordering::Relaxed);
+    // Whoever sees one of the new words sees that the first is odd, or later.
+    fence(Ordering::Release);
+    for (word, new) in words.iter().zip(new) {
+        word.store(new, Ordering::Relaxed);
+    }
+    turn.store(now.wrapping_add(2), Ordering::Release);
+}
+
+/// The state as a whole, unless the service writes it just now or does not know it: then `STATE` tells.
+pub fn read_state(page: &[AtomicU64; STATE_WORDS]) -> Option<SocketState> {
+    let [turn, words @ ..] = page;
+    let before = turn.load(Ordering::Acquire);
+    let [first, second, third, last] = words.each_ref().map(|word| word.load(Ordering::Relaxed));
+    // If one of them was new, this sees that too.
+    fence(Ordering::Acquire);
+    let is_whole = before != 0 && before % 2 == 0 && turn.load(Ordering::Relaxed) == before;
+    let split = |word: u64| (word as u32, (word >> 32) as u32);
+    let ((state, reason), (can, waiting), (room, came)) =
+        (split(first), split(second), split(third));
+    (is_whole && last & KNOWN != 0).then_some(SocketState {
+        state,
+        reason,
+        can,
+        waiting,
+        room,
+        came,
+        went: last as u32,
+    })
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SocketState {
