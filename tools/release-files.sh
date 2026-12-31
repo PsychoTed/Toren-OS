@@ -7,6 +7,8 @@
 # If the ISO has Wine, its source has to be in the release too. That takes gigabytes, so it is a step of its own:
 # this one writes build/linux-apps-manifests, and tools/app-bundle/sources.py makes the source from that.
 set -euo pipefail
+# Also inside $(...), where source_of below runs.
+shopt -s inherit_errexit
 cd "$(dirname "$0")/.."
 version=${1:?usage: release-files.sh VERSION DIR}
 out=${2:?usage: release-files.sh VERSION DIR}
@@ -31,15 +33,24 @@ cp build/toren-x86_64.iso "$out/$iso"
 cp "$root/licenses/toren.txt" "$out/licenses.txt"
 cp "$root/licenses/driver-vm.txt" "$out/driver-vm-licenses.txt"
 
-# The guest and its source were published together, with sums. Those of the guest have to be the ones that image.txt names.
-guest=$(sed -n 's/^release //p' tools/driver-vm/image.txt)
-from=${GUEST_RELEASE_URL:-https://github.com/PsychoTed/Toren-OS/releases/download/$guest}
-sums=$(curl --fail --silent --show-error --location --retry 3 "$from/SHA256SUMS.txt")
-grep -v '^#\|^release ' tools/driver-vm/image.txt | while read -r line; do
-    grep -qxF "$line" <<<"$sums" || { echo "release-files.sh: $guest does not have the guest of image.txt: $line" >&2; exit 1; }
-done
-curl --fail --silent --show-error --location --retry 3 --output "$out/driver-vm-sources.tar" "$from/driver-vm-sources.tar"
-grep ' driver-vm-sources.tar$' <<<"$sums" | (cd "$out" && sha256sum --check --strict --quiet)
+cp "$root/licenses/x11.txt" "$out/x11-licenses.txt"
+
+# source_of PIN FILE [URL]: programs and their source were published together, with sums. Those of the programs have to be the ones
+# that PIN names. Prints the name of that release.
+source_of() {
+    local release from sums
+    release=$(sed -n 's/^release //p' "$1")
+    from=${3:-https://github.com/PsychoTed/Toren-OS/releases/download/$release}
+    sums=$(curl --fail --silent --show-error --location --retry 3 "$from/SHA256SUMS.txt")
+    grep -v '^#\|^release ' "$1" | while read -r line; do
+        grep -qxF "$line" <<<"$sums" || { echo "release-files.sh: $release does not have what $1 names: $line" >&2; exit 1; }
+    done
+    curl --fail --silent --show-error --location --retry 3 --output "$out/$2" "$from/$2"
+    grep " $2\$" <<<"$sums" | (cd "$out" && sha256sum --check --strict --quiet)
+    echo "$release"
+}
+guest=$(source_of tools/driver-vm/image.txt driver-vm-sources.tar "${GUEST_RELEASE_URL:-}")
+x_server=$(source_of tools/x11/image.txt x11-sources.tar "${X11_RELEASE_URL:-}")
 
 for file in "$out"/*; do
     # GitHub takes files under 2 GiB.
@@ -59,7 +70,8 @@ docs=https://github.com/PsychoTed/Toren-OS/blob/$commit
   "Set up Toren OS on this stick" makes the stick keep apps, files and settings, and leaves the computer's own disks alone.
 - \`SHA256SUMS.txt\`: check the download with \`sha256sum --check --ignore-missing SHA256SUMS.txt\`.
 - \`*licenses.txt\`: the licenses, which are on the ISO too.
-- \`driver-vm-sources.tar\`: the source of the Linux that Toren runs its Wi-Fi, network cards and sound with ($guest).$wine_files
+- \`driver-vm-sources.tar\`: the source of the Linux that Toren runs its Wi-Fi, network cards and sound with ($guest).
+- \`x11-sources.tar\`: the source of the X server that Steam's windows need ($x_server).$wine_files
 
 Toren is an early prototype: do not trust it with your only copy of anything. The computer's Secure Boot has to be off.
 $wine

@@ -18,7 +18,7 @@
 
 use super::apps::{clear, make_folders, text};
 use super::linux::{Arguments, Failed, Mapping, ask, open_tree, protocol};
-use crate::windows_file::{file_name, is_shortcut, kind, make_id};
+use crate::windows_file::{NEED_X11, file_name, is_shortcut, kind, make_id, needs_x11};
 use crate::windows_graphics::{is_direct3d, libraries, unity_name};
 use crate::windows_icon;
 use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE};
@@ -585,6 +585,31 @@ impl Programs {
             len: 0,
             bytes: [0; _],
         }
+    }
+
+    /// Whether the windows of the program, or of what is on its `C:`, need an X server ([`needs_x11`]). Wine has one kind of window for
+    /// all that is on a `C:`.
+    #[inline(never)]
+    pub(super) fn needs_x11(&self, program: &str) -> Result<bool, Failed> {
+        if let Some(about) = self.about(program)? {
+            // After the hash.
+            let mut said = [0; HASH + 1 + 255];
+            let len = self.head(about, &mut said)?;
+            let name = said[..len].get(HASH + 1..).unwrap_or_default();
+            if core::str::from_utf8(name).is_ok_and(|name| needs_x11(name.trim_end())) {
+                return Ok(true);
+            }
+        }
+        let drive = text(format_args!("{program}/{DATA}/{PREFIX}/{DRIVE}"))?;
+        let Some(drive) = self.walk(self.root, drive.as_str())? else {
+            return Ok(false);
+        };
+        for path in NEED_X11 {
+            if self.walk_as_windows(drive.node, path)?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// What the program runs in, if that is decided.

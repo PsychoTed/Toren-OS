@@ -69,6 +69,9 @@ DRIVER_VM ?= vendor/driver-vm
 DRIVER_VM_GUEST := driver-vm-linux driver-vm-ramdisk
 # What Linux asks for when a card needs it. Guests before driver-vm-6.18.70-5 have none.
 DRIVER_VM_GUEST += $(shell sed -n 's/.* \(driver-vm-firmware\)$$/\1/p' tools/driver-vm/image.txt)
+# The X server for apps (tools/x11), fetched in the same way. `make X11=` leaves it out: then Steam has no windows that can be read.
+X11 ?= vendor/x11
+X11_PROGRAMS := xwayland xwayland-satellite
 # The guest for sound (docs/SOUND.md). Those before driver-vm-6.18.70-9 have none.
 DRIVER_VM_GUEST += $(shell sed -n 's/.* \(driver-vm-sound-[a-z]*\)$$/\1/p' tools/driver-vm/image.txt)
 USER_WORKSPACE_PROGRAMS += vm-host
@@ -77,6 +80,7 @@ USER_WORKSPACE_PROGRAMS += vm-host
 LINUX_APPS ?= $(if $(CI),,org.winehq.Wine)
 LINUX_APPS_BUNDLE ?= vendor/linux-apps.bundle
 iso-selftest iso-hwtest: DRIVER_VM :=
+iso-selftest iso-hwtest: X11 :=
 iso-selftest iso-hwtest: LINUX_APPS :=
 # Built on their own they leave the images of `make iso` alone, which tests/run.sh compares with
 # what the installer wrote.
@@ -133,7 +137,7 @@ boot_conf_config = sed -e 's/^\(    cmdline:.*\)lang=en keymap=us */\1/' -e '/^ 
 # Expand the `# apps` line of every boot entry into one module per app manifest.
 apps_config = awk -v apps="$(APP_PROGRAMS) $(APP_SERVICES)" '/^    \# apps: /{ n = split(apps, a, " "); \
 	for (i = 1; i <= n; i++) print "    module_path: boot():/boot/user/" a[i]; next } 1'
-wallpaper_config = sed $(if $(WALLPAPER_PNG),,-e '/module_path:.*\/wallpaper\.png$$/d' -e '/module_path:.*\/image-decoder$$/d') $(if $(WALLPAPER_OVERLAY),,-e '/module_path:.*\/overlay\.png$$/d') $(if $(DRIVER_VM),,-e '/module_path:.*\/vm-host$$/d' -e '/module_path:.*\/driver-vm-[a-z-]*$$/d') $(if $(LINUX_APPS),,-e '/module_path:.*\/linux-apps\.bundle$$/d') $(if $(filter driver-vm-firmware,$(DRIVER_VM_GUEST)),,-e '/module_path:.*\/driver-vm-firmware$$/d') $(if $(filter driver-vm-sound-linux,$(DRIVER_VM_GUEST)),,-e '/module_path:.*\/driver-vm-sound-[a-z]*$$/d') -e ''
+wallpaper_config = sed $(if $(WALLPAPER_PNG),,-e '/module_path:.*\/wallpaper\.png$$/d' -e '/module_path:.*\/image-decoder$$/d') $(if $(WALLPAPER_OVERLAY),,-e '/module_path:.*\/overlay\.png$$/d') $(if $(DRIVER_VM),,-e '/module_path:.*\/vm-host$$/d' -e '/module_path:.*\/driver-vm-[a-z-]*$$/d') $(if $(X11),,-e '/module_path:.*\/xwayland\(-satellite\)*$$/d') $(if $(LINUX_APPS),,-e '/module_path:.*\/linux-apps\.bundle$$/d') $(if $(filter driver-vm-firmware,$(DRIVER_VM_GUEST)),,-e '/module_path:.*\/driver-vm-firmware$$/d') $(if $(filter driver-vm-sound-linux,$(DRIVER_VM_GUEST)),,-e '/module_path:.*\/driver-vm-sound-[a-z]*$$/d') -e ''
 # The target has no vector registers for the compiler: AVX2 code in curve25519-dalek crashes it, and
 # libcrux would build its own (user/toren-tls).
 USER_RUSTFLAGS := -C relocation-model=pic --cfg curve25519_dalek_backend="serial"
@@ -215,7 +219,7 @@ selector:
 # slots of a converted disk too (110 MiB, of which the last one is kept for a manifest). The
 # selector, for the EFI system partition: Limine, the menu that starts a slot, and boot.conf. The
 # installer replaces both of those files, so the menu here is only a place of the right size.
-esp-image: kernel user driver-vm-guest $(ISO_LIMINE) $(if $(SECURE_BOOT_KEY),selector)
+esp-image: kernel user driver-vm-guest x-server $(ISO_LIMINE) $(if $(SECURE_BOOT_KEY),selector)
 	mkdir -p build
 	python3 -I tests/check-shipped-kernel.py $(KERNEL)
 	python3 -I tests/check-kernel-stack.py $(KERNEL)
@@ -237,7 +241,9 @@ esp-image: kernel user driver-vm-guest $(ISO_LIMINE) $(if $(SECURE_BOOT_KEY),sel
 	mcopy -i $(SYSTEM_IMAGE) $(FONT_BOLD) ::/boot/user/font-bold.ttf
 	$(if $(WALLPAPER_PNG),mcopy -i $(SYSTEM_IMAGE) "assets/wallpaper/$(WALLPAPER_PNG)" ::/boot/user/wallpaper.png)
 	$(if $(WALLPAPER_OVERLAY),mcopy -i $(SYSTEM_IMAGE) "assets/logo/$(WALLPAPER_OVERLAY)" ::/boot/user/overlay.png)
-	$(if $(DRIVER_VM),mmd -i $(SYSTEM_IMAGE) ::/licenses)
+	$(if $(DRIVER_VM)$(X11),mmd -i $(SYSTEM_IMAGE) ::/licenses)
+	$(if $(X11),mcopy -i $(SYSTEM_IMAGE) $(addprefix $(X11)/,$(X11_PROGRAMS)) ::/boot/user/)
+	$(if $(X11),mcopy -i $(SYSTEM_IMAGE) $(X11)/x11-licenses.txt ::/licenses/x11.txt)
 	$(if $(DRIVER_VM),mcopy -i $(SYSTEM_IMAGE) $(addprefix $(DRIVER_VM)/,$(DRIVER_VM_GUEST)) ::/boot/user/)
 	$(if $(DRIVER_VM),mcopy -i $(SYSTEM_IMAGE) $(DRIVER_VM)/driver-vm-licenses.txt ::/licenses/driver-vm.txt)
 	$(if $(SECURE_BOOT_KEY),rm -rf build/slot-signed && mkdir -p build/slot-signed)
@@ -263,6 +269,10 @@ esp-image: kernel user driver-vm-guest $(ISO_LIMINE) $(if $(SECURE_BOOT_KEY),sel
 # Fetched once and checked every time.
 driver-vm-guest:
 	$(if $(DRIVER_VM),tools/driver-vm/fetch-guest.sh $(DRIVER_VM))
+
+.PHONY: x-server
+x-server:
+	$(if $(X11),tools/driver-vm/fetch-guest.sh $(X11) tools/x11/image.txt)
 
 # Asks Flathub for newer ones at most once a day.
 linux-apps:
@@ -342,13 +352,15 @@ define make_iso
 	python3 -I tools/licenses.py $(2)/licenses/toren.txt $(ISO_LIMINE) $(LICENSED)
 	$(if $(DRIVER_VM),cp $(addprefix $(DRIVER_VM)/,$(DRIVER_VM_GUEST)) $(2)/boot/user/)
 	$(if $(DRIVER_VM),cp $(DRIVER_VM)/driver-vm-licenses.txt $(2)/licenses/driver-vm.txt)
+	$(if $(X11),cp $(addprefix $(X11)/,$(X11_PROGRAMS)) $(2)/boot/user/)
+	$(if $(X11),cp $(X11)/x11-licenses.txt $(2)/licenses/x11.txt)
 	$(if $(LINUX_APPS),cp $(LINUX_APPS_BUNDLE) $(2)/boot/user/linux-apps.bundle)
 	$(if $(LINUX_APPS),cp tools/app-bundle/licenses.txt $(2)/licenses/linux-apps.txt)
 	$(call pack_iso,$(2),$(3))
 	@echo "Done: $(3)"
 endef
 
-iso: kernel user installer selector driver-vm-guest linux-apps $(ISO_LIMINE)
+iso: kernel user installer selector driver-vm-guest x-server linux-apps $(ISO_LIMINE)
 	$(call make_iso,$(KERNEL),$(ISO_ROOT),$(ISO),$(SYMBOLS))
 
 # An ISO of the folder ISO_ROOT as it is, for tests that change what is in it.

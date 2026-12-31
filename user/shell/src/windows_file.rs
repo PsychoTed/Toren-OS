@@ -39,6 +39,20 @@ fn is_device(stem: &str) -> bool {
     is(&["con", "prn", "aux", "nul"], word) || port.is_some_and(|port| is(&["com", "lpt"], port))
 }
 
+/// Where programs are in their `C:` whose windows Wine can only show with an X server (ADR-0077). Steam draws its windows in another
+/// program than the one that has them, and Wine cannot do that in Wayland.
+pub const NEED_X11: [&str; 1] = ["Program Files (x86)/Steam/steam.exe"];
+
+/// Whether the file of that name, as the user fetched it, installs one of those, or is one. Browsers write a number after a name
+/// that they have saved before.
+pub fn needs_x11(name: &str) -> bool {
+    const NAMES: [&str; 2] = ["SteamSetup", "steam.exe"];
+    NAMES.iter().any(|known| {
+        let start = name.get(..known.len());
+        start.is_some_and(|start| start.eq_ignore_ascii_case(known))
+    })
+}
+
 /// Write the name of a program's folder, from that of its file: at most 24 of `a-z`, `0-9` and `-` (ADR-0038 section 4a).
 /// `number`: 1, or a higher one if there is one with that name.
 pub fn make_id(out: &mut impl Write, name: &str, number: u32) -> Result {
@@ -82,6 +96,32 @@ pub fn is_shortcut(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn who_needs_an_x_server() {
+        for name in [
+            "SteamSetup.exe",
+            "steamsetup (1).exe",
+            "SteamSetup(2).EXE",
+            "Steam.exe",
+        ] {
+            assert!(needs_x11(name), "{name}");
+        }
+        for name in [
+            "",
+            "Steam",
+            "steamworld.exe",
+            "my SteamSetup.exe",
+            "Ste\u{e5}m.exe",
+        ] {
+            assert!(!needs_x11(name), "{name}");
+        }
+        assert!(
+            NEED_X11
+                .iter()
+                .all(|path| needs_x11(path.rsplit('/').next().unwrap()))
+        );
+    }
 
     #[test]
     fn names() {
